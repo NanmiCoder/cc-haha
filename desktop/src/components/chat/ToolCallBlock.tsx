@@ -1035,7 +1035,7 @@ function ShellTerminal({
           <>
             {/* Commands that emit image paths (screenshots, plots) still get a
                 gallery, as the generic result box used to provide. */}
-            <InlineImageGallery text={output.full} />
+            <InlineImageGallery text={output.full} deduplicateMarkdownImages={false} />
             <pre
               data-shell-output=""
               tabIndex={0}
@@ -1348,7 +1348,7 @@ function renderResultOutput(
 
   return (
     <>
-      <InlineImageGallery text={text} />
+      <InlineImageGallery text={text} deduplicateMarkdownImages={false} />
       {isBlockingError ? (
         <div
           data-tool-detail-surface="error"

@@ -77,7 +77,7 @@ export const ToolResultBlock = memo(function ToolResultBlock({ content, isError,
       ) : null}
 
       {/* Inline image gallery from detected paths */}
-      <InlineImageGallery text={text} />
+      <InlineImageGallery text={text} deduplicateMarkdownImages={false} />
 
       {expanded && hasText ? (
         <div className="mt-1 overflow-hidden rounded-[var(--radius-md)] border border-[var(--color-border)]">
