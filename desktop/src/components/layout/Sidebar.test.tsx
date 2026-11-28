@@ -3725,7 +3725,7 @@ describe('Sidebar', () => {
         useUIStore.setState({ sidebarOpen: true } as Partial<ReturnType<typeof useUIStore.getState>>)
         const { rerender } = render(<Sidebar />)
         expect(screen.getByTestId('sidebar-title-region')).toHaveClass('pl-2.5')
-        expect(screen.getByTestId('sidebar-title-region')).not.toHaveClass('pl-[76px]')
+        expect(screen.getByTestId('sidebar-title-region').style.paddingLeft).toBe('')
 
         act(() => {
           useUIStore.setState({ sidebarOpen: false } as Partial<ReturnType<typeof useUIStore.getState>>)
@@ -3734,7 +3734,9 @@ describe('Sidebar', () => {
         expect(screen.getByTestId('sidebar-title-region')).toHaveClass('pt-3')
         expect(screen.getByTestId('sidebar-title-region')).not.toHaveClass('pt-[52px]')
 
-        // Contrast with macOS desktop, which reserves traffic-light inset in both states.
+        // Contrast with macOS desktop, which reserves a zoom-compensated inset wide
+        // enough to clear macOS 26+ traffic lights (x ≈ 16..76 DIPs) when expanded
+        // and top inset when collapsed.
         Object.defineProperty(window.navigator, 'platform', { configurable: true, value: 'MacIntel' })
         Object.defineProperty(window.navigator, 'userAgent', {
           configurable: true,
@@ -3744,13 +3746,15 @@ describe('Sidebar', () => {
           useUIStore.setState({ sidebarOpen: true } as Partial<ReturnType<typeof useUIStore.getState>>)
         })
         rerender(<Sidebar />)
-        expect(screen.getByTestId('sidebar-title-region')).toHaveClass('pl-[76px]')
+        expect(screen.getByTestId('sidebar-title-region')).not.toHaveClass('pl-2.5')
+        expect(screen.getByTestId('sidebar-title-region').style.paddingLeft).toBe('calc(88px / var(--app-zoom, 1))')
 
         act(() => {
           useUIStore.setState({ sidebarOpen: false } as Partial<ReturnType<typeof useUIStore.getState>>)
         })
         rerender(<Sidebar />)
         expect(screen.getByTestId('sidebar-title-region')).toHaveClass('pt-[52px]')
+        expect(screen.getByTestId('sidebar-title-region').style.paddingLeft).toBe('')
       } finally {
         window.desktopHost = previousHost
         if (previousPlatform) {

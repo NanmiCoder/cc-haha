@@ -1233,25 +1233,27 @@ export function Sidebar({
       <div
         data-testid="sidebar-title-region"
         data-desktop-drag-region
+        style={expanded && isMacDesktop ? { paddingLeft: 'calc(88px / var(--app-zoom, 1))' } : undefined}
         className={
           expanded
-            ? `flex h-[52px] shrink-0 items-center pr-2 ${isMacDesktop ? 'pl-[76px]' : 'pl-2.5'}`
+            ? `flex h-[52px] shrink-0 items-center pr-2 ${isMacDesktop ? '' : 'pl-2.5'}`
             : `px-2 pb-2 ${isMacDesktop ? 'pt-[52px]' : 'pt-3'}`
         }
       >
         <div className={`flex w-full ${expanded ? 'items-center justify-between gap-2' : 'flex-col items-center gap-2'}`}>
           {/* The mark only stands in for the wordmark on the rail. Expanded,
-              the name sits cleanly beside the macOS traffic lights (x ≈ 16..68px)
-              inside the shared 52px window topbar. */}
+              the name sits cleanly beside the macOS traffic lights (x ≈ 16..76 DIPs
+              on macOS 26+, 16..68 DIPs on earlier releases, unscaled by webContents
+              zoom) inside the shared 52px window topbar. */}
           <div className={`flex min-w-0 items-center ${expanded ? 'gap-2' : 'justify-center'}`}>
             {!expanded ? <BrandSeal size="sm" /> : null}
             <span
-              className={`sidebar-copy ${expanded ? 'sidebar-copy--visible' : 'sidebar-copy--hidden'} text-[15px] font-semibold leading-5 tracking-tight text-[var(--color-text-primary)]`}
+              className={`sidebar-copy ${expanded ? 'sidebar-copy--visible' : 'sidebar-copy--hidden'} truncate text-[15px] font-semibold leading-5 tracking-tight text-[var(--color-text-primary)]`}
             >
               cc-<span className="text-[var(--color-brand)]">haha</span>
             </span>
           </div>
-          <div className={`flex items-center ${expanded ? 'gap-0.5' : 'flex-col gap-2'}`}>
+          <div className={`flex shrink-0 items-center ${expanded ? 'gap-0.5' : 'flex-col gap-2'}`}>
             <a
               href="https://github.com/NanmiCoder/cc-haha"
               target="_blank"
