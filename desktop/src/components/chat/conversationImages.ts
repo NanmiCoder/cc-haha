@@ -3,7 +3,7 @@ import type { UIMessage } from '@/types/chat'
 import { attachmentImageSource, isManagedGeneratedImagePath, localImageFileUrl } from '@/lib/attachmentImages'
 import { extractAssistantOutputTargets, type AssistantOutputTarget } from '@/lib/assistantOutputTargets'
 import { createAssistantMarkdownImageResolver, localPathFromMarkdownImageUrl } from '@/lib/markdownImages'
-import { isRootedLocalPath } from '@/lib/handlePreviewLink'
+import { filesystemImageUrl, isAbsoluteLocalPath, isRootedLocalPath, previewFsUrl } from '@/lib/handlePreviewLink'
 import { toolResultImagesFor } from '@/lib/toolResultContent'
 import { extractImagePaths } from '@/components/chat/InlineImageGallery'
 import { parseImageGenerationResult } from '@/components/chat/ImageGenerationBlock'
@@ -23,7 +23,7 @@ function assistantTargets(messages: readonly UIMessage[], context: Context, incl
     } else if (message.type === 'assistant_text') {
       targets.set(message.id, extractAssistantOutputTargets(message.content, {
         workDir: context.workDir, changedFiles, includeUnconfirmedNames,
-      }).filter((target) => target.kind === 'image' && target.source !== 'markdown-link'))
+      }).filter((target) => target.kind === 'image' && !target.isMarkdownImage))
     }
   }
   return targets
@@ -65,10 +65,19 @@ export function collectConversationImages(messages: readonly UIMessage[], contex
         if (!isManagedGeneratedImagePath(path)) addPath(path)
       }
       for (const target of targets.get(message.id) ?? []) {
-        if (target.kind !== 'image' || target.source === 'markdown-link' || isManagedGeneratedImagePath(target.href)) continue
-        const src = resolveMarkdownImage(target.normalizedPath ?? target.href)
-        if (!src) continue
-        const path = localPathFromMarkdownImageUrl(src, context) ?? undefined
+        const relPath = target.normalizedPath ?? target.href
+        if (target.kind !== 'image' || target.isMarkdownImage || isManagedGeneratedImagePath(relPath)) continue
+        // `target.normalizedPath` is already URL-decoded by `classifyPreviewLink`;
+        // build the server URL directly (matching InlineImageGallery) so literal
+        // `%` and `#` characters in filenames are not decoded or split a second time.
+        const src = isAbsoluteLocalPath(relPath)
+          ? filesystemImageUrl(context.baseUrl, relPath)
+          : previewFsUrl(context.baseUrl, context.sessionId, relPath)
+        const path = isAbsoluteLocalPath(relPath)
+          ? relPath
+          : context.workDir
+            ? `${context.workDir.replace(/[\\/]+$/, '')}/${relPath.replace(/^[\\/]+/, '')}`
+            : undefined
         add({ src, name: target.title, ...(path ? { path } : {}) })
       }
     } else if (message.type === 'tool_result') {
