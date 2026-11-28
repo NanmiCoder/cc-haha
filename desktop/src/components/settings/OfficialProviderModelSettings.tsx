@@ -120,7 +120,7 @@ export function OfficialProviderModelSettings({ providerId }: OfficialProviderMo
         setError(t('settings.providers.officialModelsLoadError'))
       }
       if (catalogResult.status === 'fulfilled') {
-        if (catalogResult.value.models.length > 0) {
+        if (catalogResult.value.models.length > 0 && !catalogResult.value.fallback) {
           useProviderStore.getState().setOfficialCatalog(providerId, catalogResult.value.models)
         }
         setAvailableModelIds(catalogResult.value.models.map((model) => model.id))

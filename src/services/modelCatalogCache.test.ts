@@ -302,4 +302,40 @@ describe('model catalog cache', () => {
 
     expect(calls).toBe(2)
   })
+
+  test('resolveDetailed distinguishes fallback listings from live and cached listings', async () => {
+    const cache = makeCache()
+    const reply = Promise.withResolvers<string[]>()
+
+    const cold = await cache.resolveDetailed({
+      accountKey: 'a',
+      fetchCatalog: () => reply.promise,
+      fallback: FALLBACK,
+    })
+    expect(cold).toEqual({ models: FALLBACK, isFallback: true })
+
+    const waitedPromise = cache.resolveDetailed({
+      accountKey: 'a',
+      fetchCatalog: () => reply.promise,
+      fallback: FALLBACK,
+      waitForInitial: true,
+    })
+    reply.resolve(REMOTE)
+    expect(await waitedPromise).toEqual({ models: REMOTE, isFallback: false })
+
+    const warm = await cache.resolveDetailed({
+      accountKey: 'a',
+      fetchCatalog: async () => ['unused'],
+      fallback: FALLBACK,
+    })
+    expect(warm).toEqual({ models: REMOTE, isFallback: false })
+
+    const failed = await cache.resolveDetailed({
+      accountKey: 'b',
+      fetchCatalog: async () => { throw new Error('offline') },
+      fallback: FALLBACK,
+      waitForInitial: true,
+    })
+    expect(failed).toEqual({ models: FALLBACK, isFallback: true })
+  })
 })

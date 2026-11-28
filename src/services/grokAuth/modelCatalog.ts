@@ -4,7 +4,7 @@ import {
   buildGrokIdentityHeaders,
   GROK_CLI_BASE_URL,
 } from './fetch.js'
-import { createModelCatalogCache } from '../modelCatalogCache.js'
+import { createModelCatalogCache, type CatalogResolution } from '../modelCatalogCache.js'
 import { ensureFreshGrokTokens } from './refresh.js'
 import { getGrokOAuthTokens } from './storage.js'
 import {
@@ -72,7 +72,7 @@ export function readCachedGrokModelCatalog(
   return catalogCache.peek(grokCatalogAccountKey(accessToken, accountKey)) ?? GROK_MODEL_CATALOG
 }
 
-export async function getGrokModelCatalog(options?: {
+export async function resolveGrokModelCatalog(options?: {
   fetchOverride?: typeof fetch
   forceRefresh?: boolean
   waitForInitial?: boolean
@@ -80,12 +80,12 @@ export async function getGrokModelCatalog(options?: {
   resolveProxyUrl?: () => Promise<string | null | undefined>
   accessToken?: string | null
   accountKey?: string
-}): Promise<GrokModelCatalogEntry[]> {
+}): Promise<CatalogResolution<GrokModelCatalogEntry[]>> {
   const hasToken = options?.accessToken === undefined
     ? !!getGrokOAuthTokens()?.accessToken
     : !!options.accessToken
   const accountKey = grokCatalogAccountKey(options?.accessToken, options?.accountKey)
-  return catalogCache.resolve({
+  return catalogCache.resolveDetailed({
     accountKey,
     fetchCatalog: async () => fetchGrokModelCatalog(
       options?.fetchOverride, options?.accessToken, await options?.resolveProxyUrl?.(),
@@ -95,6 +95,12 @@ export async function getGrokModelCatalog(options?: {
     ...(hasToken && options?.waitForInitial ? { waitForInitial: true } : {}),
     ...(options?.throwOnError ? { throwOnError: true } : {}),
   })
+}
+
+export async function getGrokModelCatalog(
+  options?: Parameters<typeof resolveGrokModelCatalog>[0],
+): Promise<GrokModelCatalogEntry[]> {
+  return (await resolveGrokModelCatalog(options)).models
 }
 
 export function clearGrokModelCatalogCache(): void {

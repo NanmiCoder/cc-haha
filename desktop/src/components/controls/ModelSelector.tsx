@@ -543,40 +543,37 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     }
     if (runtimeChoices !== undefined || savedProvidersOnly || !isRuntimeScoped) return
 
-    const targets: Array<{ providerId: string; loggedIn: boolean; activeHasLiveList: boolean }> = [
+    const targets: Array<{ providerId: string; loggedIn: boolean }> = [
       {
         providerId: CLAUDE_OFFICIAL_PROVIDER_ID,
         loggedIn: claudeOAuthStatus?.loggedIn === true,
-        activeHasLiveList: activeId === null && availableModels.length > 0,
       },
       {
         providerId: OPENAI_OFFICIAL_PROVIDER_ID,
         loggedIn: openAIOAuthStatus?.loggedIn === true,
-        activeHasLiveList: activeId === OPENAI_OFFICIAL_PROVIDER_ID && availableModels.length > 0,
       },
       {
         providerId: GROK_OFFICIAL_PROVIDER_ID,
         loggedIn: grokOAuthStatus?.loggedIn === true,
-        activeHasLiveList: activeId === GROK_OFFICIAL_PROVIDER_ID && availableModels.length > 0,
       },
       {
         providerId: DEEPSEEK_ACCOUNT_PROVIDER_ID,
         loggedIn: deepSeekOAuthStatus?.loggedIn === true,
-        activeHasLiveList: activeId === DEEPSEEK_ACCOUNT_PROVIDER_ID && availableModels.length > 0,
       },
     ]
 
+    // Startup `/api/models` is stale-while-revalidate and may have populated
+    // `availableModels` with the bundled fallback before the server's live
+    // catalog finished loading, so fetch the live catalog for the active
+    // official provider too until `officialCatalogs` has a verified listing.
     for (const target of targets) {
       if (!target.loggedIn) continue
       if (officialCatalogs[target.providerId]?.length) continue
-      if (target.activeHasLiveList) continue
       if (requestedOfficialCatalogsRef.current.has(target.providerId)) continue
       requestedOfficialCatalogsRef.current.add(target.providerId)
       void fetchOfficialCatalog(target.providerId).catch(() => {})
     }
   }, [
-    activeId,
-    availableModels.length,
     claudeOAuthStatus?.loggedIn,
     deepSeekOAuthStatus?.loggedIn,
     fetchOfficialCatalog,
