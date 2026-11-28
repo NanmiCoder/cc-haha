@@ -6,6 +6,7 @@ import {
 import type { CatalogResolution } from '../../services/modelCatalogCache.js'
 import {
   DEEPSEEK_ACCOUNT_MODEL_CATALOG,
+  getDeepSeekAccountModelCatalog,
   resolveDeepSeekAccountModelCatalog,
   type DeepSeekAccountModel,
 } from '../../services/deepseekAuth/modelCatalog.js'
@@ -149,5 +150,13 @@ export async function resolveDeepSeekAccountModels(
 export async function listDeepSeekAccountModels(
   options?: Parameters<typeof resolveDeepSeekAccountModels>[0],
 ): Promise<readonly DeepSeekAccountModel[]> {
-  return (await resolveDeepSeekAccountModels(options)).models
+  const tokens = await hahaDeepSeekOAuthService.loadTokens()
+  return getDeepSeekAccountModelCatalog({
+    token: tokens && isInferenceEligibleGrant(tokens) ? tokens.token : null,
+    ...(options?.forceRefresh && { forceRefresh: true }),
+    ...(options?.waitForInitial && { waitForInitial: true }),
+    ...(options?.throwOnError && { throwOnError: true }),
+    // Same network proxy as the account's sign-in and status requests.
+    resolveProxyUrl: async () => (await hahaDeepSeekOAuthService.getRequestOptions()).proxyUrl,
+  })
 }
