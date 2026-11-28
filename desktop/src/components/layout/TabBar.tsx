@@ -561,6 +561,11 @@ export function TabBar() {
   }, [draggingSessionId])
 
   const handleTabMouseDown = (event: React.MouseEvent, index: number) => {
+    if (event.button === 1) {
+      event.preventDefault()
+      event.stopPropagation()
+      return
+    }
     if (event.button !== 0) return
     // Arm the suppression fresh for this gesture. handleTabClick is the only reader,
     // and it is only reachable from a tab's own onClick — so a drag that releases
@@ -904,6 +909,18 @@ const TabItem = forwardRef<HTMLDivElement, {
       data-attention={needsAttention ? 'true' : 'false'}
       onClick={onClick}
       onMouseDown={onMouseDown}
+      onMouseUp={(event) => {
+        if (event.button === 1) {
+          event.preventDefault()
+          event.stopPropagation()
+        }
+      }}
+      onAuxClick={(event) => {
+        if (event.button !== 1) return
+        event.preventDefault()
+        event.stopPropagation()
+        onClose()
+      }}
       onContextMenu={onContextMenu}
       className={`
         ${SESSION_TAB_BASE} ${isActive || isDragging ? SESSION_TAB_ACTIVE : SESSION_TAB_IDLE} tab-strip-item

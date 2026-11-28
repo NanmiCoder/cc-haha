@@ -4033,5 +4033,102 @@ describe('TabBar', () => {
         )
       }
     })
+
+    it('closes a background tab on middle-click without activating or dragging it', async () => {
+      const { TabBar } = await import('./TabBar')
+      const { useTabStore } = await import('../../stores/tabStore')
+
+      useTabStore.setState({
+        tabs: [
+          { sessionId: 'tab-a', title: 'Session A', type: 'session', status: 'idle' },
+          { sessionId: 'tab-b', title: 'Session B', type: 'session', status: 'idle' },
+          { sessionId: 'tab-c', title: 'Session C', type: 'session', status: 'idle' },
+        ],
+        activeTabId: 'tab-a',
+        closedSessionTabs: [],
+      })
+
+      await act(async () => {
+        render(<TabBar />)
+      })
+
+      const targetTab = screen.getByText('Session B').closest('.tab-strip-item') as HTMLElement
+      const down = new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 1 })
+      const up = new MouseEvent('mouseup', { bubbles: true, cancelable: true, button: 1 })
+      const aux = new MouseEvent('auxclick', { bubbles: true, cancelable: true, button: 1 })
+
+      act(() => {
+        targetTab.dispatchEvent(down)
+        targetTab.dispatchEvent(up)
+        targetTab.dispatchEvent(aux)
+      })
+
+      expect(down.defaultPrevented).toBe(true)
+      expect(up.defaultPrevented).toBe(true)
+      expect(aux.defaultPrevented).toBe(true)
+      expect(useTabStore.getState().tabs.map((tab) => tab.sessionId)).toEqual(['tab-a', 'tab-c'])
+      expect(useTabStore.getState().activeTabId).toBe('tab-a')
+    })
+
+    it('opens the running-session close confirmation dialog on middle-click', async () => {
+      const { TabBar } = await import('./TabBar')
+      const { useTabStore } = await import('../../stores/tabStore')
+      const { useChatStore } = await import('../../stores/chatStore')
+
+      useTabStore.setState({
+        tabs: [
+          { sessionId: 'tab-a', title: 'Session A', type: 'session', status: 'idle' },
+          { sessionId: 'tab-running', title: 'Running Session', type: 'session', status: 'running' },
+        ],
+        activeTabId: 'tab-a',
+        closedSessionTabs: [],
+      })
+      useChatStore.setState({
+        sessions: {
+          'tab-running': makeChatSession('streaming'),
+        },
+      } as Partial<ReturnType<typeof useChatStore.getState>>)
+
+      await act(async () => {
+        render(<TabBar />)
+      })
+
+      const runningTab = screen.getByText('Running Session').closest('.tab-strip-item') as HTMLElement
+      act(() => {
+        runningTab.dispatchEvent(new MouseEvent('auxclick', { bubbles: true, cancelable: true, button: 1 }))
+      })
+
+      expect(screen.getByRole('dialog', { name: 'Session Running' })).toBeInTheDocument()
+      expect(useTabStore.getState().tabs.map((tab) => tab.sessionId)).toEqual(['tab-a', 'tab-running'])
+      expect(useTabStore.getState().activeTabId).toBe('tab-a')
+    })
+
+    it('does not close a tab on non-middle auxclick buttons', async () => {
+      const { TabBar } = await import('./TabBar')
+      const { useTabStore } = await import('../../stores/tabStore')
+
+      useTabStore.setState({
+        tabs: [
+          { sessionId: 'tab-a', title: 'Session A', type: 'session', status: 'idle' },
+          { sessionId: 'tab-b', title: 'Session B', type: 'session', status: 'idle' },
+        ],
+        activeTabId: 'tab-a',
+        closedSessionTabs: [],
+      })
+
+      await act(async () => {
+        render(<TabBar />)
+      })
+
+      const targetTab = screen.getByText('Session B').closest('.tab-strip-item') as HTMLElement
+      act(() => {
+        for (const button of [0, 2]) {
+          targetTab.dispatchEvent(new MouseEvent('auxclick', { bubbles: true, cancelable: true, button }))
+        }
+      })
+
+      expect(useTabStore.getState().tabs.map((tab) => tab.sessionId)).toEqual(['tab-a', 'tab-b'])
+      expect(useTabStore.getState().activeTabId).toBe('tab-a')
+    })
   })
 })
