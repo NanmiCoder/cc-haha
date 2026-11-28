@@ -26,8 +26,20 @@ import {
   isAntigravityComputerUseToolName,
   type AntigravityComputerUseBridge,
 } from './antigravityComputerUseBridge.js'
+import { AntigravityTurnFileTracker } from './antigravityFileSnapshot.js'
+import {
+  antigravityTranscriptPath,
+  readAntigravitySubagentRegistry,
+  readAntigravityTranscript,
+} from './antigravityTranscriptAdapter.js'
 
 const CANCEL_TIMEOUT_MS = 3_000
+const DEFAULT_SUBAGENT_POLL_INTERVAL_MS = 1_000
+const DEFAULT_SUBAGENT_WAIT_FLUSH_MS = 1_500
+const DEFAULT_INCREMENTAL_FLUSH_MS = 400
+const DEFAULT_CHUNK_IDLE_FLUSH_MS = 3_000
+const ASYNC_SUBAGENT_LAUNCH_HEADER =
+  'Async agent launched successfully.\nThe agent is working in the background. You will be notified automatically when it completes.'
 const TRANSCRIPT_BASELINE_SCAN_BYTES = 128 * 1024
 const TRANSCRIPT_TAIL_CHUNK_BYTES = 64 * 1024
 const TRANSCRIPT_TAIL_MAX_READ_BYTES = 4 * 1024 * 1024
@@ -142,7 +154,14 @@ type Turn = {
   resolvedQuestions: Map<string, ResolvedQuestionResult>
   promptQuestion?: PromptQuestion
   promptAnswer?: { toolUseId: string; question: string; label: string }
-  chunk?: { kind: 'text' | 'thinking'; text: string; index: number }
+  chunk?: {
+    kind: 'text' | 'thinking'
+    text: string
+    index: number
+    uuid: string
+    timestamp: string
+    persistedLength: number
+  }
   nextIndex: number
   started: number
   apiDurationMs: number
@@ -154,11 +173,17 @@ type Turn = {
   isCompact: boolean
   preCompactTokens: number
   compactCommandXml?: string
+  usedForkSeed?: boolean
+  hasOutput: boolean
   userUuid?: string
   detached: boolean
   promptSeq: number
   accumulatedUsage: AccumulatedUsage
   liveTranscriptUsage: AccumulatedUsage
+  usedSubagent: boolean
+  subagentPhaseStart?: number
+  subagentDurationMs: number
+  subagentWaitNotified: boolean
   transcriptByteOffset: number
   transcriptPendingLine: string
   transcriptDecoder: StringDecoder
@@ -167,6 +192,10 @@ type Turn = {
   replyOpen: boolean
   finishing: boolean
   cancelled: boolean
+  enrichableToolUses: Map<string, { uuid: string; timestamp: string; name: string; input: Frame }>
+  flushTimer?: ReturnType<typeof setTimeout>
+  appendFailed: boolean
+  chunkIdleTimer?: ReturnType<typeof setTimeout>
   cancelTimer?: ReturnType<typeof setTimeout>
   resolve: () => void
 }
@@ -186,7 +215,16 @@ export type AntigravityConversationOptions = {
   computerUseBridge?: AntigravityComputerUseBridge | null
   browserUseBridge?: AntigravityBrowserUseBridge | null
   onAvailableCommands?: (commands: AntigravitySlashCommand[]) => void
+  onConfigOptionsUpdated?: (config: { modelId?: string; effortLevel?: string; permissionMode?: string; runtimeChanged: boolean }) => void
   antigravityAppDataDir?: string
+  subagentPollIntervalMs?: number
+  subagentWaitFlushMs?: number
+  incrementalFlushMs?: number
+  chunkIdleFlushMs?: number
+  pendingForkSeedContext?: string
+  onForkSeedConsumed?: () => Promise<void> | void
+  sessionId?: string
+  workDir?: string
 }
 
 type ContextUsageState = {
@@ -203,6 +241,8 @@ type CumulativeUsageState = {
   totalDecodeDuration: number
   totalTtftDuration: number
   totalDuration: number
+  totalLinesAdded: number
+  totalLinesRemoved: number
 }
 
 type ContextCategory = {
@@ -237,6 +277,14 @@ function countUserContentChars(userContent: Frame[]): number {
     }
   }
   return chars
+}
+
+function prependForkSeedToPrompt(seedContext: string, prompt: Frame[]): Frame[] {
+  const first = prompt[0]
+  if (first?.type === 'text' && typeof first.text === 'string') {
+    return [{ ...first, text: `${seedContext}\n\n${first.text}` }, ...prompt.slice(1)]
+  }
+  return [{ type: 'text', text: seedContext }, ...prompt]
 }
 
 function buildContextGridRows(
@@ -447,6 +495,50 @@ export function parseSubagentToolCallPrefix(toolCallId: string | undefined): str
   const prefix = toolCallId.slice(0, colon)
   if (!/^[A-Za-z0-9_-]{8,128}$/.test(prefix)) return undefined
   return prefix
+}
+
+function isInteractionToolCallId(toolCallId: string | undefined): boolean {
+  if (!toolCallId) return false
+  if (toolCallId.startsWith('interaction_')) return true
+  const prefix = parseSubagentToolCallPrefix(toolCallId)
+  return Boolean(prefix && toolCallId.slice(prefix.length + 1).startsWith('interaction_'))
+}
+
+function extractSpecificAllowAlwaysLabel(option: Option | undefined): string | undefined {
+  const raw = typeof option?.name === 'string' ? option.name.trim() : ''
+  if (!raw) return undefined
+  if (/^(?:allow\s+always|always\s+allow)$/i.test(raw)) return undefined
+  return raw.length > 160 ? `${raw.slice(0, 157)}...` : raw
+}
+
+type ProjectedTodoItem = {
+  content: string
+  status: 'pending' | 'in_progress' | 'completed'
+  activeForm?: string
+}
+
+function normalizePlanStepsToTodos(rawSteps: unknown): ProjectedTodoItem[] {
+  if (!Array.isArray(rawSteps)) return []
+  const todos: ProjectedTodoItem[] = []
+  for (const item of rawSteps) {
+    const step = acpObject(item)
+    if (!step) continue
+    const baseText = firstString(step.title, step.content, step.subject, step.text)?.trim()
+    if (!baseText) continue
+    const rawStatus = typeof step.status === 'string' ? step.status.trim().toLowerCase() : 'pending'
+    if (rawStatus === 'done' || rawStatus === 'completed') {
+      todos.push({ content: baseText, status: 'completed' })
+    } else if (rawStatus === 'in_progress' || rawStatus === 'in-progress' || rawStatus === 'running' || rawStatus === 'active') {
+      todos.push({ content: baseText, status: 'in_progress', activeForm: baseText })
+    } else if (rawStatus === 'skipped') {
+      todos.push({ content: `${baseText} (skipped)`, status: 'completed' })
+    } else if (rawStatus === 'failed' || rawStatus === 'error') {
+      todos.push({ content: `${baseText} (failed)`, status: 'pending' })
+    } else {
+      todos.push({ content: baseText, status: 'pending' })
+    }
+  }
+  return todos
 }
 
 function joinReplacementChunks(chunks: unknown, key: 'TargetContent' | 'ReplacementContent'): string | undefined {
@@ -727,6 +819,52 @@ function resolveDefaultAppDataDir(): string {
   return join(homedir(), '.gemini', 'antigravity-cli')
 }
 
+type TrackedSubagent = {
+  readonly taskId: string
+  toolUseId: string
+  childId?: string
+  description: string
+  prompt?: string
+  typeName?: string
+  role?: string
+  startedAt: number
+  lastToolUses: number
+  lastToolName?: string
+  lastTranscriptSize?: number
+  lastTranscriptMtimeMs?: number
+  lastTranscriptStatus?: 'running' | 'completed' | 'failed' | 'unknown'
+  lastFinalResult?: string
+  lastTotalTokens?: number
+  completed: boolean
+}
+
+function projectSubagentLastToolName(rawName: string | undefined): string | undefined {
+  if (!rawName) return undefined
+  switch (rawName) {
+    case 'read_file':
+    case 'view_file':
+      return 'Read'
+    case 'run_command':
+      return 'Bash'
+    case 'edit_file':
+    case 'replace_file_content':
+    case 'multi_replace_file_content':
+      return 'Edit'
+    case 'write_file':
+    case 'write_to_file':
+      return 'Write'
+    case 'list_dir':
+    case 'find_by_name':
+      return 'Glob'
+    case 'grep_search':
+      return 'Grep'
+    case 'search_web':
+      return 'WebSearch'
+    default:
+      return rawName
+  }
+}
+
 /** 把外部 Agent 的回合及后续后台输出投影到实时消息与会话历史。 */
 export class AntigravityConversation {
   private turn?: Turn
@@ -750,13 +888,27 @@ export class AntigravityConversation {
     totalDecodeDuration: 0,
     totalTtftDuration: 0,
     totalDuration: 0,
+    totalLinesAdded: 0,
+    totalLinesRemoved: 0,
   }
   private readonly subagentNameCache = new Map<string, string>()
   private readonly claimedSubagentIds = new Set<string>()
+  private readonly activeSubagents = new Map<string, TrackedSubagent>()
+  private subagentPollTimer?: ReturnType<typeof setInterval>
+  private subagentPollPromise?: Promise<void>
+  private readonly subagentPollIntervalMs: number
+  private readonly subagentWaitFlushMs: number
+  private readonly incrementalFlushMs: number
+  private readonly chunkIdleFlushMs: number
   private readonly computerUseBridge?: AntigravityComputerUseBridge | null
   private readonly browserUseBridge?: AntigravityBrowserUseBridge | null
   private readonly onAvailableCommands?: (commands: AntigravitySlashCommand[]) => void
+  private readonly onConfigOptionsUpdated?: (config: { modelId?: string; effortLevel?: string; permissionMode?: string; runtimeChanged: boolean }) => void
   private readonly antigravityAppDataDir: string
+  private lastProjectedPlanSignature?: string
+  private pendingForkSeedContext?: string
+  private readonly onForkSeedConsumed?: () => Promise<void> | void
+  private readonly fileTracker?: AntigravityTurnFileTracker
 
   constructor(
     readonly acp: AntigravityAcp,
@@ -767,7 +919,17 @@ export class AntigravityConversation {
     this.computerUseBridge = options.computerUseBridge
     this.browserUseBridge = options.browserUseBridge
     this.onAvailableCommands = options.onAvailableCommands
+    this.onConfigOptionsUpdated = options.onConfigOptionsUpdated
     this.antigravityAppDataDir = options.antigravityAppDataDir ?? resolveDefaultAppDataDir()
+    this.subagentPollIntervalMs = Math.max(20, options.subagentPollIntervalMs ?? DEFAULT_SUBAGENT_POLL_INTERVAL_MS)
+    this.subagentWaitFlushMs = Math.max(0, options.subagentWaitFlushMs ?? DEFAULT_SUBAGENT_WAIT_FLUSH_MS)
+    this.incrementalFlushMs = Math.max(0, options.incrementalFlushMs ?? DEFAULT_INCREMENTAL_FLUSH_MS)
+    this.chunkIdleFlushMs = Math.max(0, options.chunkIdleFlushMs ?? DEFAULT_CHUNK_IDLE_FLUSH_MS)
+    this.pendingForkSeedContext = options.pendingForkSeedContext?.trim() || undefined
+    this.onForkSeedConsumed = options.onForkSeedConsumed
+    if (options.sessionId?.trim() && options.workDir?.trim()) {
+      this.fileTracker = new AntigravityTurnFileTracker(options.sessionId.trim(), options.workDir.trim())
+    }
     acp.onMessage = (method, params, id) => this.receive(method, params, id)
     if (acp.initialAvailableCommands.length > 0) {
       this.availableCommands = acp.initialAvailableCommands
@@ -944,6 +1106,8 @@ export class AntigravityConversation {
       totalDecodeDuration: this.cumulativeUsage.totalDecodeDuration + (inFlightOutput > 0 ? turn.decodeDurationMs : 0),
       totalTtftDuration: this.cumulativeUsage.totalTtftDuration + (inFlightOutput > 0 ? (turn.ttftMs ?? 0) : 0),
       totalDuration: this.cumulativeUsage.totalDuration + Math.max(0, Date.now() - turn.started),
+      totalLinesAdded: this.cumulativeUsage.totalLinesAdded,
+      totalLinesRemoved: this.cumulativeUsage.totalLinesRemoved,
     }
   }
 
@@ -1012,6 +1176,7 @@ export class AntigravityConversation {
 
   private captureFirstTurnBaseline(observedPromptTokens: number): void {
     if (this.firstTurnBaselineTokens !== undefined || observedPromptTokens <= 0) return
+    if (this.contextUsage?.size && this.contextUsage.size > 0 && observedPromptTokens > this.contextUsage.size) return
     this.ensureFirstTurnBaselineFromDisk()
     if (this.firstTurnBaselineTokens !== undefined) return
     const estimatedUserTokens = Math.ceil((this.firstTurnUserChars ?? 0) / 3.5)
@@ -1093,8 +1258,8 @@ export class AntigravityConversation {
       totalDecodeDuration: totals.totalDecodeDuration,
       totalTtftDuration: totals.totalTtftDuration,
       totalDuration: totals.totalDuration,
-      totalLinesAdded: 0,
-      totalLinesRemoved: 0,
+      totalLinesAdded: totals.totalLinesAdded,
+      totalLinesRemoved: totals.totalLinesRemoved,
       totalInputTokens: totals.inputTokens,
       totalOutputTokens: totals.outputTokens,
       totalCacheReadInputTokens: totals.cacheReadTokens,
@@ -1123,12 +1288,15 @@ export class AntigravityConversation {
   async waitForExit(): Promise<void> {
     await this.acp.drained
     this.listening = false
+    this.stopSubagentPoller()
+    this.settleRemainingSubagentsAsStopped()
     this.tools.clear()
     this.toolStartedAt.clear()
     void this.computerUseBridge?.releaseLock()
     void this.browserUseBridge?.cleanupAfterTurn()
     const turn = this.turn
     if (turn) {
+      this.clearTurnTimers(turn)
       turn.replyOpen = false
       this.cancelPermissions(turn)
       this.maybeFinish(turn)
@@ -1138,8 +1306,11 @@ export class AntigravityConversation {
 
   flushForShutdown(): Promise<void> | undefined {
     // 不依赖子进程确认取消或主动关闭 stdout；只等本地受控的历史写入。
+    if (this.turn) this.clearTurnTimers(this.turn)
     if (this.turn || [...this.tools.values()].some(tool => tool?.status === 'in_progress')) this.cancel()
     this.listening = false
+    this.stopSubagentPoller()
+    this.settleRemainingSubagentsAsStopped()
     this.acp.end()
     void this.computerUseBridge?.releaseLock()
     void this.browserUseBridge?.cleanupAfterTurn()
@@ -1181,21 +1352,28 @@ export class AntigravityConversation {
     }
     const compactCommand = parseManualCompactPrompt(userContent)
     const preCompactTokens = compactCommand ? (this.contextUsage?.used ?? 0) : 0
+    const forkSeedContext = !compactCommand ? this.pendingForkSeedContext : undefined
+    const wirePrompt = forkSeedContext
+      ? prependForkSeedToPrompt(forkSeedContext, prompt)
+      : prompt
     if (!compactCommand && this.firstTurnBaselineTokens === undefined && this.firstTurnUserChars === undefined) {
-      this.firstTurnUserChars = countUserContentChars(userContent)
+      this.firstTurnUserChars = countUserContentChars(wirePrompt)
     }
     const turn = this.beginTurn(false)
+    if (forkSeedContext) {
+      turn.usedForkSeed = true
+    }
+    turn.userUuid = uuid
     if (compactCommand) {
       turn.isCompact = true
       turn.preCompactTokens = preCompactTokens
       turn.compactCommandXml = formatCompactLocalCommandXml(compactCommand.args)
-      turn.userUuid = uuid
     }
     const seq = ++turn.promptSeq
     void this.run(
       turn,
       seq,
-      prompt,
+      wirePrompt,
       compactCommand
         ? undefined
         : { type: 'user', uuid, timestamp: new Date().toISOString(), message: { role: 'user', content: userContent } },
@@ -1208,7 +1386,9 @@ export class AntigravityConversation {
     if (!turn) return false
     const prompt = this.buildPromptBlocks(userContent)
     if (!this.canSteerTurn(turn, userContent)) return false
+    this.clearTurnTimers(turn)
     this.flushChunk(turn)
+    turn.enrichableToolUses.clear()
     const user: Frame = {
       type: 'user',
       uuid,
@@ -1221,8 +1401,9 @@ export class AntigravityConversation {
     // prematurely settling this turn.
     turn.nativeEnd = undefined
     turn.replyOpen = false
+    turn.userUuid = uuid
     const seq = ++turn.promptSeq
-    void this.run(turn, seq, prompt, user, entriesToPersist)
+    void this.run(turn, seq, prompt, user, entriesToPersist, true)
     return true
   }
 
@@ -1230,13 +1411,19 @@ export class AntigravityConversation {
     const turn = this.turn
     if (turn?.cancelled) return true
     this.listening = false
+    this.stopSubagentPoller()
     this.tools.clear()
     this.toolStartedAt.clear()
     this.computerUseBridge?.abortCurrentTurn()
     this.browserUseBridge?.abortCurrentTurn()
     const sent = this.acp.cancel()
-    if (!turn) return sent
+    this.settleRemainingSubagentsAsStopped()
+    if (!turn) {
+      return sent
+    }
+    this.clearTurnTimers(turn)
     this.pauseModelPhase(turn)
+    this.flushSubagentPhase(turn)
     turn.cancelled = true
     if (!turn.nativeEnd) {
       // 截止时间属于 ACP 回合，不受 WebSocket 重连或下一条输入影响。
@@ -1460,6 +1647,25 @@ export class AntigravityConversation {
     const subagentName = explicitSubagentName ?? (subagentId ? this.resolveSubagentName(subagentId) : undefined)
     const title = typeof tool.title === 'string' && tool.title.trim() ? tool.title.trim() : undefined
 
+    // Only project root-level update_steps into TodoWrite so subagent checklists
+    // cannot overwrite the main session's cliTaskStore task bar.
+    if (rawName === 'update_steps' && !subagentId) {
+      const todos = normalizePlanStepsToTodos(rawInput.steps)
+      if (todos.length > 0) {
+        return {
+          name: 'TodoWrite',
+          input: {
+            ...rawInput,
+            todos,
+            antigravityToolName: 'update_steps',
+          },
+          displayName: title,
+          antigravityToolName: 'update_steps',
+          ...(subagentName ? { subagentName } : {}),
+        }
+      }
+    }
+
     if (rawName === 'invoke_subagent') {
       const description = firstString(rawInput.Role, rawInput.TypeName, title) ?? 'Subagent'
       const prompt = typeof rawInput.Prompt === 'string' ? rawInput.Prompt : ''
@@ -1606,6 +1812,21 @@ export class AntigravityConversation {
       }
     }
 
+    if (rawName === 'search_web') {
+      const query = firstString(rawInput.query, rawInput.Query, title) ?? ''
+      return {
+        name: 'WebSearch',
+        input: {
+          ...rawInput,
+          ...(query ? { query } : {}),
+        },
+        displayName: title,
+        antigravityToolName: rawName,
+        ...(subagentName ? { subagentName } : {}),
+        ...(subagentId ? { subagentId } : {}),
+      }
+    }
+
     const browserUseToolName = resolveAntigravityBrowserUseToolName(rawName)
     if (browserUseToolName) {
       return {
@@ -1630,20 +1851,29 @@ export class AntigravityConversation {
 
   private beginTurn(detached: boolean): Turn {
     const { promise, resolve } = Promise.withResolvers<void>()
+    // Isolate a new turn from any rejected appendChain left by a prior failed turn.
+    this.appendChain = this.appendChain.catch(() => undefined)
+    this.lastProjectedPlanSignature = undefined
     const turn: Turn = {
       entries: [], permissions: new Map(), pendingAskTools: new Map(), resolvedQuestions: new Map(),
       nextIndex: 0, started: Date.now(),
-      apiDurationMs: 0, decodeDurationMs: 0, isCompact: false, preCompactTokens: 0,
+      apiDurationMs: 0, decodeDurationMs: 0, isCompact: false, preCompactTokens: 0, hasOutput: false,
       detached,
       promptSeq: 0,
       accumulatedUsage: createEmptyUsage(),
       liveTranscriptUsage: createEmptyUsage(),
+      usedSubagent: false,
+      subagentDurationMs: 0,
+      subagentWaitNotified: false,
       transcriptByteOffset: this.getCurrentTranscriptByteSize(),
       transcriptPendingLine: '',
       transcriptDecoder: new StringDecoder('utf8'),
       seenTranscriptSteps: new Set(),
       nativeEnd: detached ? { result: {} } : undefined,
-      replyOpen: false, finishing: false, cancelled: false, resolve,
+      replyOpen: false, finishing: false, cancelled: false,
+      enrichableToolUses: new Map(),
+      appendFailed: false,
+      resolve,
     }
     this.turn = turn
     this.turnDone = promise
@@ -1652,6 +1882,26 @@ export class AntigravityConversation {
       this.stream({ type: 'message_start' })
     }
     return turn
+  }
+
+  private isSubagentTool(tool: Frame): boolean {
+    if (tool.name === 'invoke_subagent' || tool.name === 'swarm') return true
+    return Boolean(parseSubagentToolCallPrefix(typeof tool.toolCallId === 'string' ? tool.toolCallId : undefined))
+  }
+
+  private hasActiveSubagentTool(): boolean {
+    for (const tool of this.tools.values()) {
+      if (tool && !toolHasFinished(tool) && this.isSubagentTool(tool)) {
+        return true
+      }
+    }
+    return false
+  }
+
+  private flushSubagentPhase(turn: Turn, now = Date.now()): void {
+    if (turn.subagentPhaseStart === undefined) return
+    turn.subagentDurationMs += Math.max(0, now - turn.subagentPhaseStart)
+    turn.subagentPhaseStart = undefined
   }
 
   private hasActiveNonDaemonWork(turn: Turn): boolean {
@@ -1665,6 +1915,8 @@ export class AntigravityConversation {
   }
 
   private startModelPhase(turn: Turn, now = Date.now()): void {
+    // Keep modelPhase and subagentPhase strictly disjoint to avoid double-counting overlapping time.
+    this.flushSubagentPhase(turn, now)
     if (turn.modelPhaseStart !== undefined) return
     turn.modelPhaseStart = now
     turn.decodeStart = undefined
@@ -1683,6 +1935,7 @@ export class AntigravityConversation {
   }
 
   private recordModelChunk(turn: Turn, now = Date.now()): void {
+    turn.subagentWaitNotified = false
     if (turn.modelPhaseStart === undefined) {
       this.startModelPhase(turn, now)
     }
@@ -1695,8 +1948,331 @@ export class AntigravityConversation {
     turn.lastChunkAt = now
   }
 
+  private stopSubagentPoller(): void {
+    if (this.subagentPollTimer !== undefined) {
+      clearInterval(this.subagentPollTimer)
+      this.subagentPollTimer = undefined
+    }
+  }
+
+  private ensureSubagentPoller(): void {
+    if (this.subagentPollTimer !== undefined || this.activeSubagents.size === 0) return
+    const timer = setInterval(() => {
+      void this.pollActiveSubagents()
+    }, this.subagentPollIntervalMs)
+    if (typeof timer === 'object' && timer !== null && 'unref' in timer && typeof timer.unref === 'function') {
+      timer.unref()
+    }
+    this.subagentPollTimer = timer
+  }
+
+  private registerActiveSubagent(
+    toolUseId: string,
+    childId: string | undefined,
+    tool: Frame,
+    startedAt: number,
+  ): void {
+    if (this.activeSubagents.has(toolUseId)) return
+    const rawInput = acpObject(tool.rawInput) ?? acpObject(tool.args) ?? {}
+    const role = firstString(rawInput.Role, rawInput.role)
+    const typeName = firstString(rawInput.TypeName, rawInput.typeName)
+    const description = firstString(role, typeName, tool.title) ?? 'Subagent'
+    const prompt = firstString(rawInput.Prompt, rawInput.prompt)
+    const taskId = childId ?? toolUseId
+    const tracked: TrackedSubagent = {
+      taskId,
+      toolUseId,
+      ...(childId ? { childId } : {}),
+      description,
+      ...(prompt ? { prompt } : {}),
+      ...(typeName ? { typeName } : {}),
+      ...(role ? { role } : {}),
+      startedAt,
+      lastToolUses: 0,
+      completed: false,
+    }
+    this.activeSubagents.set(toolUseId, tracked)
+    this.emit({
+      type: 'system',
+      subtype: 'task_started',
+      task_id: taskId,
+      tool_use_id: toolUseId,
+      task_type: 'local_agent',
+      description,
+      ...(prompt ? { prompt } : {}),
+    })
+    this.ensureSubagentPoller()
+  }
+
+  private completeTrackedSubagent(
+    tracked: TrackedSubagent,
+    status: 'completed' | 'failed' | 'stopped',
+    details?: {
+      result?: string
+      toolUses?: number
+      totalTokens?: number
+    },
+  ): void {
+    if (tracked.completed) return
+    tracked.completed = true
+    this.activeSubagents.delete(tracked.toolUseId)
+    const nowIso = new Date().toISOString()
+    const durationMs = Math.max(0, Date.now() - tracked.startedAt)
+    const taskId = tracked.taskId
+    const resultText = details?.result ?? tracked.lastFinalResult
+    const toolUses = details?.toolUses ?? (tracked.lastToolUses > 0 ? tracked.lastToolUses : undefined)
+    const totalTokens = details?.totalTokens ?? tracked.lastTotalTokens
+    const summary = status === 'completed'
+      ? `${tracked.description} completed`
+      : status === 'failed'
+        ? `${tracked.description} failed`
+        : `${tracked.description} stopped`
+    const usage: Frame = {
+      duration_ms: durationMs,
+      ...(typeof toolUses === 'number' ? { tool_uses: toolUses } : {}),
+      ...(typeof totalTokens === 'number' ? { total_tokens: totalTokens } : {}),
+    }
+    this.emit({
+      type: 'system',
+      subtype: 'task_notification',
+      uuid: crypto.randomUUID(),
+      task_id: taskId,
+      tool_use_id: tracked.toolUseId,
+      task_type: 'local_agent',
+      status,
+      description: tracked.description,
+      summary,
+      ...(resultText ? { result: resultText } : {}),
+      usage,
+      timestamp: nowIso,
+    })
+    if (this.activeSubagents.size === 0) {
+      this.stopSubagentPoller()
+    }
+  }
+
+  private settleRemainingSubagentsAsStopped(): void {
+    for (const tracked of [...this.activeSubagents.values()]) {
+      this.completeTrackedSubagent(tracked, 'stopped')
+    }
+    this.stopSubagentPoller()
+  }
+
+  private maybeFlushIdleChunkForSubagentWait(now = Date.now()): void {
+    const turn = this.turn
+    if (
+      !turn
+      || turn.cancelled
+      || turn.finishing
+      || turn.nativeEnd
+      || this.activeSubagents.size === 0
+      || turn.permissions.size > 0
+      || this.hasActiveNonDaemonWork(turn)
+    ) {
+      return
+    }
+    const idleSince = turn.lastChunkAt ?? turn.modelPhaseStart
+    if (idleSince === undefined || now - idleSince < this.subagentWaitFlushMs) return
+
+    const firstTracked = this.activeSubagents.values().next().value as TrackedSubagent | undefined
+    const waitVerb = firstTracked?.description ?? 'Subagent'
+    if (turn.chunk) {
+      this.flushChunk(turn)
+      this.flushPersistableEntries(turn)
+      turn.subagentWaitNotified = true
+      this.emit({
+        type: 'system',
+        subtype: 'status',
+        status: 'waiting_subagent',
+        verb: waitVerb,
+      })
+    } else if (!turn.subagentWaitNotified) {
+      turn.subagentWaitNotified = true
+      this.emit({
+        type: 'system',
+        subtype: 'status',
+        status: 'waiting_subagent',
+        verb: waitVerb,
+      })
+    }
+    if (turn.modelPhaseStart !== undefined) {
+      this.pauseModelPhase(turn, idleSince)
+    }
+    if (turn.subagentPhaseStart === undefined) {
+      turn.subagentPhaseStart = idleSince
+    }
+  }
+
+  private async runSubagentPollPass(): Promise<void> {
+    if (this.activeSubagents.size === 0) {
+      this.stopSubagentPoller()
+      return
+    }
+
+    this.maybeFlushIdleChunkForSubagentWait()
+
+    const registry = await readAntigravitySubagentRegistry(this.acp.sessionId, {
+      appDataDir: this.antigravityAppDataDir,
+    }).catch(() => [])
+    const registryById = new Map(registry.map(entry => [entry.conversationId, entry]))
+
+    for (const tracked of [...this.activeSubagents.values()]) {
+      if (tracked.completed) continue
+      if (!tracked.childId) {
+        const eligible = registry.filter(record => (
+          !this.claimedSubagentIds.has(record.conversationId)
+          && record.state !== 'SUBAGENT_STATE_KILLED'
+          && !(record.typeName === 'worker' && record.role?.startsWith('Swarm Worker'))
+          && (!tracked.typeName || record.typeName === tracked.typeName)
+          && (!tracked.role || record.role === tracked.role)
+        ))
+        const candidate = eligible.find(record => record.state === 'SUBAGENT_STATE_ALIVE') ?? eligible[0]
+        if (candidate) {
+          tracked.childId = candidate.conversationId
+          this.claimedSubagentIds.add(candidate.conversationId)
+        }
+      }
+      const childId = tracked.childId
+      if (!childId) continue
+
+      const registryRecord = registryById.get(childId)
+      const transcriptPath = antigravityTranscriptPath(childId, this.antigravityAppDataDir)
+      let transcriptStat: { size: number; mtimeMs: number } | null = null
+      if (transcriptPath) {
+        try {
+          const st = statSync(transcriptPath)
+          if (st.isFile()) transcriptStat = { size: st.size, mtimeMs: st.mtimeMs }
+        } catch {
+          transcriptStat = null
+        }
+      }
+
+      const fileChanged = transcriptStat !== null && (
+        transcriptStat.size !== tracked.lastTranscriptSize
+        || transcriptStat.mtimeMs !== tracked.lastTranscriptMtimeMs
+      )
+
+      if (fileChanged) {
+        const parsed = await readAntigravityTranscript(childId, {
+          appDataDir: this.antigravityAppDataDir,
+        }).catch(() => null)
+        if (tracked.completed) continue
+        if (parsed?.exists) {
+          tracked.lastTranscriptSize = transcriptStat!.size
+          tracked.lastTranscriptMtimeMs = transcriptStat!.mtimeMs
+          tracked.lastTranscriptStatus = parsed.status
+          if (parsed.finalResult) tracked.lastFinalResult = parsed.finalResult
+          if (parsed.usage?.totalTokens !== undefined) tracked.lastTotalTokens = parsed.usage.totalTokens
+
+          const projectedLastTool = projectSubagentLastToolName(parsed.lastToolName)
+          const nextToolUses = parsed.toolUses ?? tracked.lastToolUses
+          if (parsed.status === 'completed') {
+            this.completeTrackedSubagent(tracked, 'completed', {
+              result: parsed.finalResult,
+              toolUses: nextToolUses > 0 ? nextToolUses : undefined,
+              totalTokens: parsed.usage?.totalTokens,
+            })
+            continue
+          }
+          if (parsed.status === 'failed') {
+            if (parsed.lastStepIsToolError && registryRecord?.state === 'SUBAGENT_STATE_ALIVE') {
+              // Recoverable mid-run tool error (e.g. non-zero command exit); keep polling.
+              tracked.lastTranscriptStatus = 'running'
+            } else {
+              this.completeTrackedSubagent(tracked, 'failed', {
+                result: parsed.finalResult,
+                toolUses: nextToolUses > 0 ? nextToolUses : undefined,
+                totalTokens: parsed.usage?.totalTokens,
+              })
+              continue
+            }
+          }
+          if (nextToolUses !== tracked.lastToolUses || projectedLastTool !== tracked.lastToolName) {
+            tracked.lastToolUses = nextToolUses
+            tracked.lastToolName = projectedLastTool
+            this.emit({
+              type: 'system',
+              subtype: 'task_progress',
+              task_id: tracked.taskId,
+              tool_use_id: tracked.toolUseId,
+              description: tracked.description,
+              ...(projectedLastTool ? { last_tool_name: projectedLastTool } : {}),
+              usage: {
+                duration_ms: Math.max(0, Date.now() - tracked.startedAt),
+                ...(nextToolUses > 0 ? { tool_uses: nextToolUses } : {}),
+                ...(parsed.usage?.totalTokens !== undefined ? { total_tokens: parsed.usage.totalTokens } : {}),
+              },
+            })
+          }
+        }
+      }
+
+      if (registryRecord?.state === 'SUBAGENT_STATE_KILLED') {
+        this.completeTrackedSubagent(tracked, 'stopped')
+      }
+    }
+
+    if (this.activeSubagents.size === 0) {
+      this.stopSubagentPoller()
+    }
+  }
+
+  private pollActiveSubagents(): Promise<void> {
+    if (this.subagentPollPromise) return this.subagentPollPromise
+    const promise = this.runSubagentPollPass().finally(() => {
+      if (this.subagentPollPromise === promise) {
+        this.subagentPollPromise = undefined
+      }
+    })
+    this.subagentPollPromise = promise
+    return promise
+  }
+
+  private async hasActiveDiskEvidence(tracked: TrackedSubagent): Promise<boolean> {
+    if (!tracked.childId) return false
+    const registry = await readAntigravitySubagentRegistry(this.acp.sessionId, {
+      appDataDir: this.antigravityAppDataDir,
+    }).catch(() => [])
+    const entry = registry.find(record => record.conversationId === tracked.childId)
+    if (entry?.state === 'SUBAGENT_STATE_ALIVE') return true
+    if (tracked.lastTranscriptStatus === 'running') return true
+    return false
+  }
+
+  private async settleSubagentsOnTurnFinish(turn: Turn, failed: boolean): Promise<void> {
+    if (this.activeSubagents.size === 0) return
+    if (this.subagentPollPromise) {
+      await this.subagentPollPromise.catch(() => undefined)
+    }
+    if (!turn.cancelled && this.activeSubagents.size > 0) {
+      await this.pollActiveSubagents().catch(() => undefined)
+    }
+    if (this.activeSubagents.size === 0) return
+    if (turn.cancelled) {
+      this.settleRemainingSubagentsAsStopped()
+      return
+    }
+    if (failed) return
+    for (const tracked of [...this.activeSubagents.values()]) {
+      if (tracked.completed) continue
+      const stillRunningOnDisk = await this.hasActiveDiskEvidence(tracked)
+      if (!stillRunningOnDisk) {
+        this.completeTrackedSubagent(tracked, 'completed')
+      }
+    }
+    if (this.activeSubagents.size === 0) {
+      this.stopSubagentPoller()
+    }
+  }
+
   private maybeResumeModelPhase(turn: Turn, now = Date.now()): void {
     if (turn.cancelled || turn.finishing || turn.nativeEnd) return
+    if (turn.permissions.size === 0 && (this.hasActiveSubagentTool() || (this.activeSubagents.size > 0 && turn.subagentWaitNotified))) {
+      if (turn.modelPhaseStart === undefined && turn.subagentPhaseStart === undefined) {
+        turn.subagentPhaseStart = now
+      }
+      return
+    }
     if (!this.hasActiveNonDaemonWork(turn)) {
       this.startModelPhase(turn, now)
     }
@@ -1720,13 +2296,141 @@ export class AntigravityConversation {
     turn.permissions.clear()
   }
 
-  private enqueueAppend(entries: Frame[]): Promise<void> {
+  private enqueueAppend(entries: Frame[], turn?: Turn): Promise<void> {
     if (entries.length === 0) return this.appendChain
     const batch = entries.slice()
     const next = this.appendChain.catch(() => undefined).then(() => this.append(batch))
     this.appendChain = next
-    void next.catch(() => undefined)
+    void next.catch(() => {
+      if (turn) turn.appendFailed = true
+    })
     return next
+  }
+
+  private clearChunkIdleTimer(turn: Turn): void {
+    if (turn.chunkIdleTimer !== undefined) {
+      clearTimeout(turn.chunkIdleTimer)
+      turn.chunkIdleTimer = undefined
+    }
+  }
+
+  private clearFlushTimer(turn: Turn): void {
+    if (turn.flushTimer !== undefined) {
+      clearTimeout(turn.flushTimer)
+      turn.flushTimer = undefined
+    }
+  }
+
+  private clearTurnTimers(turn: Turn): void {
+    this.clearChunkIdleTimer(turn)
+    this.clearFlushTimer(turn)
+  }
+
+  private persistChunkCheckpoint(turn: Turn): void {
+    const chunk = turn.chunk
+    if (!chunk || chunk.text.length <= chunk.persistedLength || turn.isCompact || turn.cancelled || turn.finishing) return
+    chunk.persistedLength = chunk.text.length
+    const content: Frame = chunk.kind === 'text'
+      ? { type: 'text', text: chunk.text }
+      : { type: 'thinking', thinking: chunk.text }
+    // Persist a cumulative snapshot under the chunk's stable UUID without closing
+    // the live stream block; `sessionService.entriesToMessages` keeps the latest
+    // entry per UUID, so reload/mobile views see progress without splitting bubbles.
+    turn.entries.push({
+      type: 'assistant',
+      uuid: chunk.uuid,
+      timestamp: chunk.timestamp,
+      message: {
+        role: 'assistant',
+        model: this.acp.modelId ?? 'Antigravity',
+        content: [content],
+      },
+    })
+    this.flushPersistableEntries(turn)
+  }
+
+  private armChunkIdleFlush(turn: Turn): void {
+    this.clearChunkIdleTimer(turn)
+    if (this.chunkIdleFlushMs <= 0 || turn.isCompact || turn.cancelled || turn.finishing || !turn.chunk) return
+    const timer = setTimeout(() => {
+      if (turn.chunkIdleTimer === timer) turn.chunkIdleTimer = undefined
+      if (
+        this.turn !== turn
+        || turn.isCompact
+        || turn.cancelled
+        || turn.finishing
+        || !turn.chunk
+        || turn.promptQuestion
+      ) {
+        return
+      }
+      this.persistChunkCheckpoint(turn)
+    }, this.chunkIdleFlushMs)
+    if (typeof timer === 'object' && timer !== null && 'unref' in timer && typeof timer.unref === 'function') {
+      timer.unref()
+    }
+    turn.chunkIdleTimer = timer
+  }
+
+  private needsCompletionEnrichment(projected: ProjectedTool, tool: Frame): boolean {
+    if (toolHasFinished(tool)) return false
+    if (tool.kind === 'edit' && projected.name !== 'Edit' && projected.name !== 'Write' && projected.name !== 'MultiEdit') {
+      return true
+    }
+    if (projected.name !== 'Edit' && projected.name !== 'Write' && projected.name !== 'MultiEdit') return false
+    const filePath = typeof projected.input.file_path === 'string' ? projected.input.file_path : ''
+    if (!filePath) return true
+    if (projected.name === 'Edit') {
+      const oldString = typeof projected.input.old_string === 'string' ? projected.input.old_string : ''
+      const newString = typeof projected.input.new_string === 'string' ? projected.input.new_string : ''
+      return !oldString && !newString
+    }
+    if (projected.name === 'Write') {
+      const content = typeof projected.input.content === 'string' ? projected.input.content : ''
+      return !content
+    }
+    return false
+  }
+
+  private flushPersistableEntries(turn: Turn): void {
+    this.clearFlushTimer(turn)
+    if (turn.isCompact || turn.cancelled || turn.finishing || turn.entries.length === 0) return
+    const batch = turn.entries.splice(0)
+    void this.enqueueAppend(batch, turn).catch(() => undefined)
+  }
+
+  private scheduleIncrementalFlush(turn: Turn): void {
+    if (turn.isCompact || turn.cancelled || turn.finishing || turn.entries.length === 0) return
+    if (turn.flushTimer !== undefined) return
+    if (this.incrementalFlushMs === 0) {
+      queueMicrotask(() => {
+        if (this.turn !== turn || turn.isCompact || turn.cancelled || turn.finishing) return
+        this.flushPersistableEntries(turn)
+      })
+      return
+    }
+    const timer = setTimeout(() => {
+      if (turn.flushTimer === timer) turn.flushTimer = undefined
+      if (this.turn !== turn || turn.isCompact || turn.cancelled || turn.finishing) return
+      this.flushPersistableEntries(turn)
+    }, this.incrementalFlushMs)
+    if (typeof timer === 'object' && timer !== null && 'unref' in timer && typeof timer.unref === 'function') {
+      timer.unref()
+    }
+    turn.flushTimer = timer
+  }
+
+  private async persistTurnSnapshot(snapshot: { snapshotEntry: Frame; insertions: number; deletions: number }): Promise<void> {
+    this.cumulativeUsage.totalLinesAdded += snapshot.insertions
+    this.cumulativeUsage.totalLinesRemoved += snapshot.deletions
+    await this.enqueueAppend([snapshot.snapshotEntry])
+  }
+
+  private async finalizeActiveFileSnapshot(): Promise<void> {
+    if (!this.fileTracker) return
+    const snapshot = await this.fileTracker.completeTurn()
+    if (!snapshot) return
+    await this.persistTurnSnapshot(snapshot)
   }
 
   private async run(
@@ -1735,13 +2439,21 @@ export class AntigravityConversation {
     prompt: Frame[],
     user?: Frame,
     entriesToPersist?: Frame[],
+    finalizePreviousSnapshot = false,
   ): Promise<void> {
     let error: AntigravityError | undefined
     let result: Frame = {}
     try {
+      const userUuid = typeof user?.uuid === 'string' ? user.uuid : turn.userUuid
+      const baselinePromise = !turn.isCompact && user && userUuid && this.fileTracker
+        ? (finalizePreviousSnapshot
+            ? this.fileTracker.transitionTurn(userUuid, snapshot => this.persistTurnSnapshot(snapshot))
+            : this.fileTracker.beginTurn(userUuid))
+        : undefined
       if (entriesToPersist) await this.enqueueAppend(entriesToPersist)
       else if (user) await this.enqueueAppend([user])
       else if (turn.isCompact) await this.appendChain.catch(() => undefined)
+      if (baselinePromise) await baselinePromise
       if (!turn.cancelled) {
         if (turn.isCompact) {
           this.emit({
@@ -1821,20 +2533,32 @@ export class AntigravityConversation {
   }
 
   private async finish(turn: Turn, end: NonNullable<Turn['nativeEnd']>): Promise<void> {
+    this.clearTurnTimers(turn)
     this.pauseModelPhase(turn)
+    this.flushSubagentPhase(turn)
     let error = end.error
     let compactBoundaryEvent: Frame | undefined
     try {
       do {
         this.flushChunk(turn)
-        if (turn.entries.length) await this.enqueueAppend(turn.entries.splice(0))
+        this.clearFlushTimer(turn)
+        turn.enrichableToolUses.clear()
+        if (turn.entries.length) await this.enqueueAppend(turn.entries.splice(0), turn)
         else await this.appendChain
+        if (!error && turn.appendFailed) {
+          throw new Error('Failed to persist Antigravity turn entries')
+        }
         // 通过同一双工管道，后台事件可能在上一次历史写入期间继续到达。
         if (this.awaitsBackgroundWork(turn)) {
           turn.finishing = false
           return
         }
       } while (turn.entries.length || turn.chunk)
+      if (!turn.isCompact && this.fileTracker) {
+        await this.finalizeActiveFileSnapshot()
+      }
+      await this.settleSubagentsOnTurnFinish(turn, Boolean(!turn.cancelled && error))
+      await this.appendChain.catch(() => undefined)
       if (turn.isCompact && !turn.cancelled && !error) {
         const compactUuid = crypto.randomUUID()
         const compactTimestamp = new Date().toISOString()
@@ -1874,6 +2598,17 @@ export class AntigravityConversation {
     this.cancelPermissions(turn)
     this.turn = undefined
     const failed = !turn.cancelled && error
+    const forkSeedDelivered = Boolean(
+      turn.usedForkSeed && (turn.hasOutput || turn.replyOpen || (!error && !turn.cancelled)),
+    )
+    if (forkSeedDelivered && this.pendingForkSeedContext) {
+      this.pendingForkSeedContext = undefined
+      try {
+        await this.onForkSeedConsumed?.()
+      } catch {
+        // Best-effort metadata persistence; do not fail a completed turn.
+      }
+    }
     if (turn.isCompact) {
       if (compactBoundaryEvent && !turn.cancelled && !error) {
         this.emit(compactBoundaryEvent)
@@ -1882,30 +2617,48 @@ export class AntigravityConversation {
       }
     }
     if (failed) this.emit({ type: 'assistant', error: failed.code, isApiErrorMessage: true, message: { content: [{ type: 'text', text: failed.message }] } })
+    this.pollLiveTurnTranscriptUsage(turn)
     const finalUsage = readPromptUsage(end.result.usage)
     const inputTokens = turn.accumulatedUsage.inputTokens + finalUsage.inputTokens
     const outputTokens = turn.accumulatedUsage.outputTokens + finalUsage.outputTokens
     const cacheReadTokens = turn.accumulatedUsage.cacheReadTokens + finalUsage.cacheReadTokens
     const cacheCreationTokens = turn.accumulatedUsage.cacheCreationTokens + finalUsage.cacheCreationTokens
     const observedPromptTokens = inputTokens + cacheReadTokens + cacheCreationTokens
-    if (!turn.isCompact && observedPromptTokens > 0) {
-      this.captureFirstTurnBaseline(observedPromptTokens)
+    if (!turn.isCompact) {
+      if (turn.usedSubagent) {
+        // agy 1.5.18 session/prompt aggregates subagent usage; keep /context baseline scoped to parent context.
+        if (this.contextUsage?.used && this.contextUsage.used > 0) {
+          this.captureFirstTurnBaseline(this.contextUsage.used)
+        }
+      } else if (observedPromptTokens > 0) {
+        this.captureFirstTurnBaseline(observedPromptTokens)
+      }
     }
+    const includesSubagentOutput =
+      turn.usedSubagent &&
+      turn.subagentDurationMs > 0 &&
+      outputTokens > turn.liveTranscriptUsage.outputTokens
+    const effectiveApiDurationMs = includesSubagentOutput
+      ? turn.apiDurationMs + turn.subagentDurationMs
+      : turn.apiDurationMs
+    const effectiveDecodeDurationMs = includesSubagentOutput
+      ? turn.decodeDurationMs + turn.subagentDurationMs
+      : turn.decodeDurationMs
     const totalDurationMs = Math.max(0, Date.now() - turn.started)
     this.cumulativeUsage.inputTokens += inputTokens
     this.cumulativeUsage.outputTokens += outputTokens
     this.cumulativeUsage.cacheReadTokens += cacheReadTokens
     this.cumulativeUsage.cacheCreationTokens += cacheCreationTokens
-    this.cumulativeUsage.totalAPIDuration += turn.apiDurationMs
-    this.cumulativeUsage.totalDecodeDuration += turn.decodeDurationMs
+    this.cumulativeUsage.totalAPIDuration += effectiveApiDurationMs
+    this.cumulativeUsage.totalDecodeDuration += effectiveDecodeDurationMs
     this.cumulativeUsage.totalTtftDuration += turn.ttftMs ?? 0
     this.cumulativeUsage.totalDuration += totalDurationMs
     this.emit({
       type: 'result', subtype: failed ? 'error' : 'success', is_error: Boolean(failed),
       ...(failed ? { result: failed.message } : {}),
       duration_ms: totalDurationMs,
-      duration_api_ms: turn.apiDurationMs,
-      ...(turn.decodeDurationMs > 0 ? { decode_ms: turn.decodeDurationMs } : {}),
+      duration_api_ms: effectiveApiDurationMs,
+      ...(effectiveDecodeDurationMs > 0 ? { decode_ms: effectiveDecodeDurationMs } : {}),
       ...(turn.ttftMs !== undefined ? { ttft_ms: turn.ttftMs } : {}),
       usage: {
         input_tokens: inputTokens,
@@ -1918,14 +2671,33 @@ export class AntigravityConversation {
     turn.resolve()
   }
 
-  private assistant(turn: Turn, content: Frame): void {
+  private assistant(
+    turn: Turn,
+    content: Frame,
+    options?: { streamed?: boolean; uuid?: string; timestamp?: string; persist?: boolean },
+  ): { uuid: string; timestamp: string } {
+    turn.hasOutput = true
+    const uuid = options?.uuid ?? crypto.randomUUID()
+    const timestamp = options?.timestamp ?? new Date().toISOString()
     const message = {
-      type: 'assistant', uuid: crypto.randomUUID(),
-      timestamp: new Date().toISOString(),
-      message: { role: 'assistant', model: this.acp.modelId ?? 'Antigravity', content: [content] },
+      type: 'assistant', uuid,
+      timestamp,
+      message: {
+        // Non-streamed blocks (e.g. tool_use) must carry an explicit message id so
+        // ws/handler.ts does not treat a detached turn's opening `message_start` as
+        // a matching stream and silently drop the first `tool_use_complete`.
+        ...(options?.streamed === false ? { id: `agy_tool_${uuid}` } : {}),
+        role: 'assistant',
+        model: this.acp.modelId ?? 'Antigravity',
+        content: [content],
+      },
     }
-    turn.entries.push(message)
+    if (options?.persist !== false) {
+      turn.entries.push(message)
+      this.scheduleIncrementalFlush(turn)
+    }
     this.emit(message)
+    return { uuid, timestamp }
   }
 
   private stream(event: Frame): void {
@@ -1933,55 +2705,175 @@ export class AntigravityConversation {
   }
 
   private flushChunk(turn: Turn): void {
+    this.clearChunkIdleTimer(turn)
     const chunk = turn.chunk
     if (!chunk) return
     turn.chunk = undefined
     this.stream({ type: 'content_block_stop', index: chunk.index })
-    this.assistant(turn, chunk.kind === 'text' ? { type: 'text', text: chunk.text } : { type: 'thinking', thinking: chunk.text })
+    this.assistant(
+      turn,
+      chunk.kind === 'text' ? { type: 'text', text: chunk.text } : { type: 'thinking', thinking: chunk.text },
+      {
+        uuid: chunk.uuid,
+        timestamp: chunk.timestamp,
+        persist: chunk.persistedLength < chunk.text.length,
+      },
+    )
   }
 
   private chunk(turn: Turn, kind: 'text' | 'thinking', text: string): void {
     if (!text) return
+    turn.hasOutput = true
     if (turn.nativeEnd) turn.replyOpen = true
     if (turn.chunk?.kind !== kind) {
       this.flushChunk(turn)
-      turn.chunk = { kind, text: '', index: turn.nextIndex++ }
+      turn.chunk = {
+        kind,
+        text: '',
+        index: turn.nextIndex++,
+        uuid: crypto.randomUUID(),
+        timestamp: new Date().toISOString(),
+        persistedLength: 0,
+      }
       this.stream({ type: 'content_block_start', index: turn.chunk.index, content_block: { type: kind } })
     }
     turn.chunk.text += text
     this.stream({ type: 'content_block_delta', index: turn.chunk.index, delta: kind === 'text' ? { type: 'text_delta', text } : { type: 'thinking_delta', thinking: text } })
+    this.armChunkIdleFlush(turn)
+  }
+
+  private recordFileToolPath(projected: ProjectedTool, phase: 'pending' | 'completed'): void {
+    if (!this.fileTracker) return
+    if (projected.name !== 'Edit' && projected.name !== 'Write' && projected.name !== 'MultiEdit') return
+    const filePath = typeof projected.input.file_path === 'string' ? projected.input.file_path : undefined
+    if (!filePath) return
+    if (phase === 'pending') this.fileTracker.recordPendingToolPath(filePath)
+    else this.fileTracker.recordCompletedToolPath(filePath)
+  }
+
+  private shouldEnrichToolUse(existingName: unknown, existingInput: Frame, projected: ProjectedTool): boolean {
+    const existingPath = typeof existingInput.file_path === 'string' ? existingInput.file_path : ''
+    const existingOld = typeof existingInput.old_string === 'string' ? existingInput.old_string : ''
+    const existingNew = typeof existingInput.new_string === 'string' ? existingInput.new_string : ''
+    const existingContent = typeof existingInput.content === 'string' ? existingInput.content : ''
+    const nextOld = typeof projected.input.old_string === 'string' ? projected.input.old_string : ''
+    const nextNew = typeof projected.input.new_string === 'string' ? projected.input.new_string : ''
+    const nextContent = typeof projected.input.content === 'string' ? projected.input.content : ''
+    return (
+      !existingPath ||
+      (existingName !== projected.name && (projected.name === 'Edit' || projected.name === 'Write')) ||
+      (projected.name === 'Edit' && !existingOld && !existingNew && (Boolean(nextOld) || Boolean(nextNew))) ||
+      (projected.name === 'Write' && !existingContent && Boolean(nextContent))
+    )
+  }
+
+  private enrichTurnToolUseEntry(turn: Turn, toolUseId: string, projected: ProjectedTool): void {
+    if (projected.name !== 'Edit' && projected.name !== 'Write' && projected.name !== 'MultiEdit') return
+    const nextFilePath = typeof projected.input.file_path === 'string' ? projected.input.file_path : ''
+    if (!nextFilePath) return
+    for (let i = turn.entries.length - 1; i >= 0; i--) {
+      const entry = turn.entries[i]
+      if (entry?.type !== 'assistant') continue
+      const message = acpObject(entry.message)
+      if (!Array.isArray(message?.content)) continue
+      for (const block of message.content) {
+        const record = acpObject(block)
+        if (record?.type !== 'tool_use' || record.id !== toolUseId) continue
+        const existingInput = acpObject(record.input) ?? {}
+        if (this.shouldEnrichToolUse(record.name, existingInput, projected)) {
+          record.name = projected.name
+          record.input = { ...existingInput, ...projected.input }
+        }
+        return
+      }
+    }
+    // The initial sparse tool_use was already flushed mid-turn; append an updated
+    // record under the same UUID so `sessionService.entriesToMessages` projects
+    // the enriched diff without ever head-of-line blocking mid-turn persistence.
+    const flushed = turn.enrichableToolUses.get(toolUseId)
+    if (!flushed || !this.shouldEnrichToolUse(flushed.name, flushed.input, projected)) return
+    turn.entries.push({
+      type: 'assistant',
+      uuid: flushed.uuid,
+      timestamp: flushed.timestamp,
+      message: {
+        id: `agy_tool_${flushed.uuid}`,
+        role: 'assistant',
+        model: this.acp.modelId ?? 'Antigravity',
+        content: [{
+          type: 'tool_use',
+          id: toolUseId,
+          name: projected.name,
+          input: { ...flushed.input, ...projected.input },
+        }],
+      },
+    })
   }
 
   private toolCall(turn: Turn, tool: Frame, overrideName?: string, overrideInput?: Frame): ProjectedTool {
     const projected = this.projectTool(tool)
     const id = tool.toolCallId
     if (typeof id !== 'string' || this.tools.has(id)) return projected
+    turn.subagentWaitNotified = false
+    if (tool.status === 'pending') {
+      this.recordFileToolPath(projected, 'pending')
+    }
     this.toolStartedAt.set(id, Date.now())
     this.flushChunk(turn)
-    this.assistant(turn, {
+    const effectiveName = overrideName ?? projected.name
+    const effectiveInput = overrideInput ?? projected.input
+    if (effectiveName === 'TodoWrite' && projected.antigravityToolName === 'update_steps' && Array.isArray(effectiveInput.todos)) {
+      this.lastProjectedPlanSignature = JSON.stringify(effectiveInput.todos)
+    }
+    const emittedMeta = this.assistant(turn, {
       type: 'tool_use',
       id,
-      name: overrideName ?? projected.name,
-      input: overrideInput ?? projected.input,
-    })
-    if (projected.isSubagentInvoke && turn.entries.length > 0) {
+      name: effectiveName,
+      input: effectiveInput,
+    }, { streamed: false })
+    if (this.needsCompletionEnrichment(projected, tool)) {
+      turn.enrichableToolUses.set(id, {
+        uuid: emittedMeta.uuid,
+        timestamp: emittedMeta.timestamp,
+        name: effectiveName,
+        input: effectiveInput,
+      })
+    }
+    if (projected.isSubagentInvoke) {
       // Flush invoke_subagent tool_use immediately so clicking an in-progress subagent card
       // resolves from session history before the parent turn completes.
-      void this.enqueueAppend(turn.entries.splice(0))
+      this.flushPersistableEntries(turn)
     }
     this.projectToolState(turn, id, tool)
     return projected
   }
 
   private projectToolState(turn: Turn, id: string, tool: Frame): void {
+    const isSubagent = this.isSubagentTool(tool)
+    if (isSubagent) turn.usedSubagent = true
     if (!toolHasFinished(tool)) {
       this.tools.set(id, tool)
       if (acpObject(tool.rawInput)?.IsDaemon !== true) {
         this.pauseModelPhase(turn)
+        if (!isSubagent) {
+          this.flushSubagentPhase(turn)
+        }
+      }
+      if (isSubagent && turn.permissions.size === 0 && turn.modelPhaseStart === undefined && turn.subagentPhaseStart === undefined) {
+        turn.subagentPhaseStart = Date.now()
       }
       return
     }
     this.tools.set(id, null)
+    if (isSubagent && !this.hasActiveSubagentTool()) {
+      this.flushSubagentPhase(turn)
+    }
+    if (tool.status === 'completed') {
+      const completedProjection = this.projectTool(tool)
+      this.enrichTurnToolUseEntry(turn, id, completedProjection)
+      this.recordFileToolPath(completedProjection, 'completed')
+    }
+    turn.enrichableToolUses.delete(id)
     const startedAt = this.toolStartedAt.get(id)
     this.toolStartedAt.delete(id)
     const durationMs = typeof startedAt === 'number' ? Math.max(0, Date.now() - startedAt) : undefined
@@ -1991,6 +2883,7 @@ export class AntigravityConversation {
     const answer = turn.promptAnswer?.toolUseId === id ? turn.promptAnswer : undefined
     if (answer) turn.promptAnswer = undefined
     let content: unknown
+    let launchedSubagentChildId: string | undefined
     if (resolvedQuestion && (tool.status === 'completed' || resolvedQuestion.handedOff)) {
       content = resolvedQuestion.handedOff
         ? { handedOff: true, message: resolvedQuestion.handoffMessage ?? ASK_USER_QUESTION_CLARIFY_MESSAGE }
@@ -2003,11 +2896,15 @@ export class AntigravityConversation {
       content = { answers: { [answer.question]: answer.label } }
     } else if (tool.name === 'invoke_subagent') {
       const childId = this.resolveChildConversationIdForInvoke(tool)
+      launchedSubagentChildId = childId
       const body = toolContent(tool)
       const bodyText = toolContentText(body)
-      content = childId
+      const detail = childId
         ? (bodyText && bodyText !== 'Run invoke_subagent' ? `agentId: ${childId}\n${bodyText}` : `agentId: ${childId}`)
-        : body
+        : bodyText
+      content = tool.status === 'failed'
+        ? (detail || body)
+        : (detail ? `${ASYNC_SUBAGENT_LAUNCH_HEADER}\n${detail}` : ASYNC_SUBAGENT_LAUNCH_HEADER)
     } else {
       content = toolContent(tool)
     }
@@ -2017,8 +2914,15 @@ export class AntigravityConversation {
       ...(durationMs !== undefined ? { durationMs } : {}),
       message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content, is_error: tool.status === 'failed' }] },
     }
+    turn.hasOutput = true
     turn.entries.push(message)
     this.emit(message)
+    if (tool.name === 'invoke_subagent' && tool.status === 'completed') {
+      this.flushPersistableEntries(turn)
+      this.registerActiveSubagent(id, launchedSubagentChildId, tool, startedAt ?? Date.now())
+    } else {
+      this.scheduleIncrementalFlush(turn)
+    }
     this.maybeResumeModelPhase(turn)
   }
 
@@ -2103,11 +3007,26 @@ export class AntigravityConversation {
       return
     }
     if (update.sessionUpdate === 'config_option_update') {
+      const prevModelId = this.acp.modelId
+      const prevEffortLevel = this.acp.effortLevel
+      const prevPermissionMode = this.acp.permissionMode
+      this.acp.syncConfigOptionsFromResponse(update)
       const modeOpt = configOption(update, 'mode')
       const mapped = acpModeToCcHahaPermissionMode(typeof modeOpt?.currentValue === 'string' ? modeOpt.currentValue : undefined)
       if (mapped && !this.acp.launchedWithBypassPermissions) {
         this.acp.permissionMode = mapped
         this.emit({ type: 'system', subtype: 'status', status: null, permissionMode: mapped })
+      }
+      const runtimeChanged =
+        this.acp.modelId !== prevModelId ||
+        this.acp.effortLevel !== prevEffortLevel
+      if (runtimeChanged || this.acp.permissionMode !== prevPermissionMode) {
+        this.onConfigOptionsUpdated?.({
+          modelId: this.acp.modelId,
+          effortLevel: this.acp.effortLevel,
+          permissionMode: this.acp.permissionMode,
+          runtimeChanged,
+        })
       }
       return
     }
@@ -2137,9 +3056,16 @@ export class AntigravityConversation {
         break
       }
       case 'tool_call': {
-        // interaction_* 等权限 RPC；ask_question 等 elicitation/create 或旧版终端回退。
-        if (typeof update.toolCallId !== 'string' || update.toolCallId.startsWith('interaction_') || this.tools.has(update.toolCallId)) return
+        // interaction_*（含 <childConvId>:interaction_*）等权限 RPC；ask_question 等 elicitation/create 或旧版终端回退。
+        if (typeof update.toolCallId !== 'string' || isInteractionToolCallId(update.toolCallId) || this.tools.has(update.toolCallId)) return
         turn ??= this.beginTurn(true)
+        if (
+          turn.nativeEnd
+          && !parseSubagentToolCallPrefix(update.toolCallId)
+          && acpObject(update.rawInput)?.IsDaemon !== true
+        ) {
+          turn.replyOpen = true
+        }
         if (turn.pendingAskTools.has(update.toolCallId) || turn.promptQuestion?.tool.toolCallId === update.toolCallId) return
         if (update.name === 'ask_question' && !toolHasFinished(update) && !turn.nativeEnd) {
           this.flushChunk(turn)
@@ -2184,6 +3110,35 @@ export class AntigravityConversation {
         this.projectToolState(turn, id, { ...previous, ...update })
         break
       }
+      case 'plan': {
+        const todos = normalizePlanStepsToTodos(update.entries ?? update.steps)
+        if (todos.length === 0) break
+        const signature = JSON.stringify(todos)
+        if (signature === this.lastProjectedPlanSignature) break
+        this.lastProjectedPlanSignature = signature
+        turn ??= this.beginTurn(true)
+        const syntheticId = `acp_plan_${crypto.randomUUID()}`
+        this.flushChunk(turn)
+        this.assistant(turn, {
+          type: 'tool_use',
+          id: syntheticId,
+          name: 'TodoWrite',
+          input: { todos, antigravityToolName: 'plan' },
+        }, { streamed: false })
+        const resultMsg = {
+          type: 'user',
+          uuid: crypto.randomUUID(),
+          timestamp: new Date().toISOString(),
+          message: {
+            role: 'user',
+            content: [{ type: 'tool_result', tool_use_id: syntheticId, content: 'Plan updated', is_error: false }],
+          },
+        }
+        turn.entries.push(resultMsg)
+        this.emit(resultMsg)
+        this.scheduleIncrementalFlush(turn)
+        break
+      }
       case 'usage_update': {
         const used = typeof update.used === 'number' && Number.isFinite(update.used) ? update.used : undefined
         const size = typeof update.size === 'number' && Number.isFinite(update.size) ? update.size : undefined
@@ -2220,10 +3175,11 @@ export class AntigravityConversation {
     }
 
     const input = acpObject(mergedTool.rawInput) ?? acpObject(mergedTool.args) ?? {}
-    const question = toolUseId.startsWith('interaction_')
+    const isInteraction = isInteractionToolCallId(toolUseId)
+    const question = isInteraction
       ? (typeof input.question === 'string' ? input.question : typeof mergedTool.title === 'string' ? mergedTool.title : undefined)
       : undefined
-    if (toolUseId.startsWith('interaction_') && (!question || options.length === 0 || new Set(options.map(option => option.name)).size !== options.length)) {
+    if (isInteraction && (!question || options.length === 0 || new Set(options.map(option => option.name)).size !== options.length)) {
       this.replyPermission(rpcId)
       return
     }
@@ -2252,6 +3208,9 @@ export class AntigravityConversation {
       turn.promptQuestion = undefined
     }
     if (turn.nativeEnd) turn.replyOpen = true
+    if (!question) {
+      this.recordFileToolPath(this.projectTool(mergedTool), 'pending')
+    }
     this.publishPermission(turn, mergedTool, { id: rpcId, options, question, toolUseId })
   }
 
@@ -2260,17 +3219,24 @@ export class AntigravityConversation {
     const isElicitation = 'kind' in pending && pending.kind === 'elicitation'
     const isQuestion = isElicitation || Boolean(pending.question)
     const name = isQuestion ? 'AskUserQuestion' : projected.name
-    const input = isElicitation
+    const baseInput = isElicitation
       ? buildElicitationQuestionInput(pending.questions, pending.allowFreeText)
       : pending.question
         ? questionInput(pending.question, pending.options)
         : projected.input
-    const supportsAllowAlways = !isQuestion && pending.options.some(option => option.kind === 'allow_always')
+    const input = isQuestion && projected.subagentName
+      ? { ...baseInput, subagentName: projected.subagentName }
+      : baseInput
+    const allowAlwaysOption = !isQuestion ? pending.options.find(option => option.kind === 'allow_always') : undefined
+    const supportsAllowAlways = Boolean(allowAlwaysOption)
+    const allowAlwaysLabel = extractSpecificAllowAlwaysLabel(allowAlwaysOption)
     const permissionDescription = projected.description ?? projected.displayName
     const requestId = crypto.randomUUID()
     this.toolCall(turn, tool, name, input)
+    this.flushPersistableEntries(turn)
     turn.permissions.set(requestId, pending)
     this.pauseModelPhase(turn)
+    this.flushSubagentPhase(turn)
     this.emit({
       type: 'control_request',
       request_id: requestId,
@@ -2285,6 +3251,7 @@ export class AntigravityConversation {
         ...(projected.subagentName ? { subagent_name: projected.subagentName } : {}),
         ...(projected.subagentId ? { agent_id: projected.subagentId } : {}),
         ...(!isQuestion ? { supports_allow_always: supportsAllowAlways } : {}),
+        ...(allowAlwaysLabel ? { allow_always_label: allowAlwaysLabel } : {}),
       },
     })
   }

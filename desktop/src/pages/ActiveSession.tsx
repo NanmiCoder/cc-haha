@@ -507,6 +507,7 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
     void fetchSessionTasks(activeTabId)
 
     const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
       void fetchSessionTasks(activeTabId)
     }, TASK_POLL_INTERVAL_MS)
 
@@ -899,7 +900,7 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
               dock="side"
               cwd={getSessionTerminalCwd(session) ?? ''}
               reviewUnavailableReason={workspaceIsGitRepo === false ? t('workspace.launcher.reviewNeedsGit') : null}
-              sideChatAvailable={!isEmpty && !isLean && !isAntigravity}
+              sideChatAvailable={!isEmpty && !isLean}
               visible={active}
             />
           </aside>
@@ -912,7 +913,7 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
             or fork, so it gets neither.
           */}
           {isMobileLayout && !isEmpty && (
-            (session && getSessionWorkspaceState(session) !== 'available') || (!isLean && !isAntigravity)
+            (session && getSessionWorkspaceState(session) !== 'available') || !isLean
           ) && (
             <div
               data-testid="mobile-session-subbar"
@@ -942,7 +943,7 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
                   </span>
                 </div>
               )}
-              {!isLean && !isAntigravity && (
+              {!isLean && (
                 <IconButton
                   icon={<MessageCircleQuestion size={20} strokeWidth={1.75} aria-hidden="true" />}
                   label={t('sideChat.title')}
@@ -992,7 +993,7 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
                   metadata={headerMetadata}
                   actions={<>
                     {activeTabId && <TrajectoryViewSwitch sessionId={activeTabId} />}
-                    {!isLean && !isAntigravity && <IconButton icon={<MessageCircleQuestion size={16} strokeWidth={1.75} aria-hidden="true" />} label={t('sideChat.title')} size="sm"
+                    {!isLean && <IconButton icon={<MessageCircleQuestion size={16} strokeWidth={1.75} aria-hidden="true" />} label={t('sideChat.title')} size="sm"
                       pressed={sideChatOpen} onClick={() => void openSideChat(activeTabId)} />}
                   </>}
                 >

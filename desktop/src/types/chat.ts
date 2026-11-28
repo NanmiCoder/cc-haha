@@ -120,6 +120,7 @@ export type ServerMessage =
       antigravityToolName?: string
       subagentName?: string
       supportsAllowAlways?: boolean
+      allowAlwaysLabel?: string
     }
   | {
       type: 'computer_use_permission_request'
@@ -149,6 +150,8 @@ export type ServerMessage =
       attemptStart?: boolean
       /** Re-sent about once a second while a compaction summary streams; absent on the first `compacting` status. */
       compactProgress?: CompactProgress
+      /** Explicitly flush any open streaming text block into a settled assistant message. */
+      flushStream?: boolean
     }
   | {
       type: 'runtime_config_applied'
@@ -454,6 +457,7 @@ export type UIMessage =
       antigravityToolName?: string
       subagentName?: string
       supportsAllowAlways?: boolean
+      allowAlwaysLabel?: string
       timestamp: number
     }
   | { id: string; type: 'error'; message: string; code: string; businessErrorCode?: string; transcriptMessageId?: string; timestamp: number }

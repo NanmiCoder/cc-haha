@@ -17,6 +17,7 @@ vi.mock('../api/websocket', () => ({
 
 import { ANTIGRAVITY_ACP_DEFAULT_MODEL_ID, ANTIGRAVITY_ACP_PROVIDER_ID } from '../constants/antigravityAcp'
 import { createDefaultSessionState, useChatStore } from './chatStore'
+import { useCLITaskStore } from './cliTaskStore'
 import { useProviderStore } from './providerStore'
 import { useSessionRuntimeStore } from './sessionRuntimeStore'
 import { useSessionStore } from './sessionStore'
@@ -335,5 +336,113 @@ describe('chatStore Antigravity runtime preservation & permission classification
       message: 'Turn failed',
     })
     expect(useChatStore.getState().sessions[SESSION_ID]?.chatState).toBe('idle')
+  })
+
+  it('retains allowAlwaysLabel on permission_request and syncs projected Antigravity TodoWrite steps into cliTaskStore', () => {
+    useCLITaskStore.setState({
+      sessionId: SESSION_ID,
+      tasks: [],
+      resetting: false,
+      completedAndDismissed: false,
+      dismissedCompletionKey: null,
+      expanded: false,
+    })
+
+    useChatStore.getState().handleServerMessage(SESSION_ID, {
+      type: 'permission_request',
+      requestId: 'req-scoped-ag',
+      toolName: 'Edit',
+      toolUseId: 'tool-scoped-ag',
+      input: { file_path: '/repo/shared/a.ts', old_string: '1', new_string: '2' },
+      displayName: 'Antigravity',
+      antigravityToolName: 'edit_file',
+      supportsAllowAlways: true,
+      allowAlwaysLabel: 'Always allow edits in /repo/shared',
+    })
+
+    const session = useChatStore.getState().sessions[SESSION_ID]!
+    expect(session.pendingPermission?.allowAlwaysLabel).toBe('Always allow edits in /repo/shared')
+    const permMsg = session.messages.find(m => m.type === 'permission_request' && m.requestId === 'req-scoped-ag')
+    expect(permMsg && permMsg.type === 'permission_request' ? permMsg.allowAlwaysLabel : undefined).toBe(
+      'Always allow edits in /repo/shared',
+    )
+
+    useChatStore.getState().handleServerMessage(SESSION_ID, {
+      type: 'tool_use_complete',
+      toolName: 'TodoWrite',
+      toolUseId: 'call_steps_ag_1',
+      input: {
+        antigravityToolName: 'update_steps',
+        todos: [
+          { content: 'Audit ACP adapter', status: 'completed' },
+          { content: 'Run E2E suite', status: 'in_progress', activeForm: 'Run E2E suite' },
+        ],
+      },
+    })
+
+    const taskState = useCLITaskStore.getState()
+    expect(taskState.sessionId).toBe(SESSION_ID)
+    expect(taskState.tasks).toHaveLength(2)
+    expect(taskState.tasks[0]).toMatchObject({ subject: 'Audit ACP adapter', status: 'completed' })
+    expect(taskState.tasks[1]).toMatchObject({ subject: 'Run E2E suite', status: 'in_progress' })
+  })
+
+  it('flushes interim streaming text on status(flushStream=true) while waiting for a background Antigravity subagent', () => {
+    useChatStore.getState().handleServerMessage(SESSION_ID, {
+      type: 'system_notification',
+      subtype: 'task_started',
+      message: 'Independent Code Reviewer',
+      data: {
+        task_id: 'child-ag-1',
+        tool_use_id: 'call_review_1',
+        task_type: 'local_agent',
+        description: 'Independent Code Reviewer',
+      },
+    })
+    useChatStore.getState().handleServerMessage(SESSION_ID, {
+      type: 'content_start',
+      blockType: 'text',
+    })
+    useChatStore.getState().handleServerMessage(SESSION_ID, {
+      type: 'content_delta',
+      text: '已交给独立审查 Agent，等待返回。',
+    })
+
+    // Normal status without flushStream keeps streamingText intact
+    useChatStore.getState().handleServerMessage(SESSION_ID, {
+      type: 'status',
+      state: 'tool_executing',
+      verb: 'Independent Code Reviewer',
+    })
+    expect(useChatStore.getState().sessions[SESSION_ID]?.chatState).toBe('streaming')
+
+    // Explicit flushStream settles the interim message and clears the blinking streaming cursor
+    useChatStore.getState().handleServerMessage(SESSION_ID, {
+      type: 'status',
+      state: 'tool_executing',
+      verb: 'Independent Code Reviewer',
+      flushStream: true,
+    })
+
+    const session = useChatStore.getState().sessions[SESSION_ID]!
+    expect(session.chatState).toBe('tool_executing')
+    expect(session.streamingText).toBe('')
+    expect(session.activeThinkingId).toBeNull()
+    expect(session.messages.some(m => m.type === 'assistant_text' && m.content === '已交给独立审查 Agent，等待返回。')).toBe(true)
+    expect(session.backgroundAgentTasks?.['child-ag-1']?.status).toBe('running')
+
+    // Also clears activeThinkingId if thinking was active when flushStream arrives
+    useChatStore.getState().handleServerMessage(SESSION_ID, {
+      type: 'thinking',
+      text: 'Waiting on reviewer...',
+    })
+    expect(useChatStore.getState().sessions[SESSION_ID]?.activeThinkingId).not.toBeNull()
+    useChatStore.getState().handleServerMessage(SESSION_ID, {
+      type: 'status',
+      state: 'tool_executing',
+      verb: 'Independent Code Reviewer',
+      flushStream: true,
+    })
+    expect(useChatStore.getState().sessions[SESSION_ID]?.activeThinkingId).toBeNull()
   })
 })

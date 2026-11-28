@@ -14,6 +14,7 @@ import {
   getAntigravityStatus,
   openAntigravityAcp,
   resetAntigravityStatusForTests,
+  type AntigravityAcp,
 } from '../services/antigravityAcp.js'
 import { listAntigravitySkillSlashCommands } from '../api/skills.js'
 import {
@@ -27,7 +28,7 @@ import { handleProvidersApi } from '../api/providers.js'
 import { startServer } from '../index.js'
 import { sessionService } from '../services/sessionService.js'
 import { conversationService } from '../services/conversationService.js'
-import { getSessionTurnState, stopSessionTurn, submitSessionTurn, waitForSessionTurnIdle } from '../ws/handler.js'
+import { getSessionTurnState, stopSessionTurn, submitSessionTurn, translateCliMessage, waitForSessionTurnIdle } from '../ws/handler.js'
 import type { ClientMessage, ServerMessage } from '../ws/events.js'
 
 const BANNED_FLAGS = [
@@ -40,6 +41,7 @@ type WireRecord = {
   pid: number
   argv?: string[]
   hasAnthropicApiKey?: boolean
+  envSnapshot?: Record<string, string | undefined>
   jsonrpc?: string
   id?: string | number
   method?: string
@@ -70,6 +72,13 @@ const update = (sessionId, sessionUpdate, data) =>
 record({
   argv: process.argv.slice(2),
   hasAnthropicApiKey: process.env.ANTHROPIC_API_KEY !== undefined,
+  envSnapshot: {
+    AGY_ADC_AUTH: process.env.AGY_ADC_AUTH,
+    GOOGLE_APPLICATION_CREDENTIALS: process.env.GOOGLE_APPLICATION_CREDENTIALS,
+    GOOGLE_CLOUD_PROJECT: process.env.GOOGLE_CLOUD_PROJECT,
+    GOOGLE_CLOUD_LOCATION: process.env.GOOGLE_CLOUD_LOCATION,
+    AGY_CLI_AUTO_COMPACT_OVERRIDE: process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE,
+  },
 })
 
 let currentModel = 'gemini-4-neon'
@@ -89,9 +98,10 @@ const buildConfigOptions = () => [
     options: [
       { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
       { value: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash' },
+      ...(mode === 'v1518' ? [{ value: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' }] : []),
     ],
   },
-  {
+  ...(currentModel === 'gemini-pro-orchestrator-neon' ? [] : [{
     id: 'thought_level',
     name: 'Thinking Level',
     category: 'thought_level',
@@ -103,7 +113,7 @@ const buildConfigOptions = () => [
       { value: 'high', name: 'High' },
       { value: 'xhigh', name: 'Extra' },
     ],
-  },
+  }]),
   ...(mode === 'no-mode-config' ? [] : [{
     id: 'mode',
     name: 'Mode',
@@ -177,15 +187,22 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
     case 'initialize':
       reply(rpc.id, {
         protocolVersion: 1,
-        agentInfo: { name: 'Antigravity ACP Server', version: '1.5.17' },
+        agentInfo: { name: 'Antigravity ACP Server', version: mode === 'v1518' ? '1.5.18' : '1.5.17' },
         agentCapabilities: {
           promptCapabilities: { image: mode !== 'no-images', embeddedContext: true },
-          sessionCapabilities: { resume: {}, additionalDirectories: {} },
+          sessionCapabilities: {
+            resume: {},
+            ...(mode === 'v1518' ? { close: {} } : {}),
+            additionalDirectories: {},
+          },
           mcpCapabilities: { http: true },
           _meta: { antigravity: { tier: true, systemPrompt: { append: true } } },
         },
         authMethods: [{ id: 'oauth-personal' }],
       })
+      break
+    case 'session/close':
+      reply(rpc.id, {})
       break
     case 'session/new':
       if (mode === 'login') {
@@ -196,8 +213,28 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
         send({ id: rpc.id, error: { code: -32000, message: 'Login required' } })
         break
       }
+      if (mode === 'rpc-not-found') {
+        send({ id: rpc.id, error: { code: -32002, message: 'Session not found' } })
+        break
+      }
+      if (mode === 'rpc-prepaid-empty') {
+        send({ id: rpc.id, error: { code: -32603, message: "Your organization's prepaid balance is insufficient. Contact your administrator to add funds." } })
+        break
+      }
+      if (mode === 'rpc-quota-exhausted') {
+        send({ id: rpc.id, error: { code: -32603, message: 'You have exhausted your quota on this model.' } })
+        break
+      }
       if (mode === 'error-discover') {
         send({ id: rpc.id, error: { code: -32603, message: 'Backend exploded' } })
+        break
+      }
+      if (mode === 'slow-new') {
+        const delayedSessionId = sessionId
+        setTimeout(() => {
+          update(delayedSessionId, 'available_commands_update', { availableCommands: initialCommands })
+          reply(rpc.id, { sessionId: delayedSessionId, configOptions: buildConfigOptions(), tier })
+        }, 250)
         break
       }
       if (mode !== 'late-commands') {
@@ -206,6 +243,10 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
       reply(rpc.id, { sessionId, configOptions: buildConfigOptions(), tier })
       break
     case 'session/resume':
+      if (mode === 'rpc-not-found') {
+        send({ id: rpc.id, error: { code: -32002, message: 'Session not found' } })
+        break
+      }
       sessionId = rpc.params.sessionId
       update(sessionId, 'available_commands_update', { availableCommands: initialCommands })
       reply(rpc.id, { configOptions: buildConfigOptions(), tier })
@@ -266,6 +307,246 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
         // Matches real agy 1.5.18 silent /compact behavior: only usage_update + end_turn, zero text chunks.
         update(sessionId, 'usage_update', { used: 4200, size: 200000 })
         reply(rpc.id, { stopReason: 'end_turn', usage: { inputTokens: 0, outputTokens: 0 } })
+        break
+      }
+      if (promptText.includes('[slow-turn-mode-update]')) {
+        update(sessionId, 'agent_message_chunk', { content: { type: 'text', text: 'Working with mode flip...' } })
+        setTimeout(() => {
+          currentMode = 'accept-edits'
+          update(sessionId, 'config_option_update', { configOptions: buildConfigOptions() })
+        }, 60)
+        const timer = setTimeout(() => {
+          if (activeSlowPrompt?.id !== rpc.id) return
+          activeSlowPrompt = null
+          reply(rpc.id, { stopReason: 'end_turn', usage: { inputTokens: 15, outputTokens: 5 } })
+        }, 220)
+        activeSlowPrompt = { id: rpc.id, timer }
+        break
+      }
+      if (promptText.includes('[subagent-steps-and-dup-plan]')) {
+        // Subagent update_steps must NOT project as root TodoWrite
+        const subStepsTool = {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'child-conv-7777:call_steps_sub',
+          name: 'update_steps',
+          rawInput: { steps: [{ title: 'Subagent internal step', status: 'in_progress' }] },
+          status: 'in_progress',
+          kind: 'other',
+          title: 'Subagent steps',
+        }
+        update(sessionId, 'tool_call', subStepsTool)
+        update(sessionId, 'tool_call_update', { ...subStepsTool, status: 'completed', rawOutput: 'OK' })
+        // Root update_steps followed by an identical ACP plan update must deduplicate
+        const rootStepsTool = {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'call_steps_root_dup',
+          name: 'update_steps',
+          rawInput: {
+            steps: [
+              { title: 'Shared step A', status: 'done' },
+              { title: 'Shared step B', status: 'in_progress' },
+            ],
+          },
+          status: 'in_progress',
+          kind: 'other',
+          title: 'Root steps',
+        }
+        update(sessionId, 'tool_call', rootStepsTool)
+        update(sessionId, 'tool_call_update', { ...rootStepsTool, status: 'completed', rawOutput: 'OK' })
+        update(sessionId, 'plan', {
+          entries: [
+            { content: 'Shared step A', status: 'completed' },
+            { content: 'Shared step B', status: 'in_progress' },
+          ],
+        })
+        update(sessionId, 'agent_message_chunk', { content: { type: 'text', text: 'Dedup done' } })
+        update(sessionId, 'usage_update', { used: 4700, size: 200000 })
+        reply(rpc.id, { stopReason: 'end_turn', usage: { inputTokens: 80, outputTokens: 20 } })
+        break
+      }
+      if (promptText.includes('[subagent-perm-pause]')) {
+        const invokeTool = {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'call_sub_perm_parent',
+          name: 'invoke_subagent',
+          rawInput: { Prompt: 'Check file', Role: 'Perm Worker', TypeName: 'research' },
+          status: 'in_progress',
+          kind: 'other',
+          title: 'Run invoke_subagent',
+        }
+        update(sessionId, 'tool_call', invokeTool)
+        const childCmd = {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'child-conv-8888:call_cmd_1',
+          name: 'run_command',
+          rawInput: { CommandLine: 'echo hi' },
+          status: 'pending',
+          kind: 'execute',
+          title: 'echo hi',
+        }
+        update(sessionId, 'tool_call', childCmd)
+        pendingPermission = {
+          rpcId: 'perm-sub-pause-1',
+          kind: 'sequence',
+          next: () => {
+            update(sessionId, 'tool_call_update', { ...childCmd, status: 'completed', rawOutput: { output: 'hi' } })
+            setTimeout(() => {
+              update(sessionId, 'tool_call_update', { ...invokeTool, status: 'completed', rawOutput: { output: 'done' } })
+              update(sessionId, 'agent_message_chunk', { content: { type: 'text', text: 'Perm worker done' } })
+              update(sessionId, 'usage_update', { used: 19000, size: 200000 })
+              reply(rpc.id, { stopReason: 'end_turn', usage: { inputTokens: 200, outputTokens: 500 } })
+            }, 30)
+          },
+        }
+        send({
+          id: 'perm-sub-pause-1',
+          method: 'session/request_permission',
+          params: {
+            sessionId,
+            toolCall: childCmd,
+            options: [
+              { optionId: 'allow_once_id', name: 'Allow once', kind: 'allow_once' },
+              { optionId: 'reject_once_id', name: 'Deny', kind: 'reject_once' },
+            ],
+          },
+        })
+        break
+      }
+      if (promptText.includes('[config-update]')) {
+        currentModel = 'gemini-3.8-flash'
+        currentEffort = 'medium'
+        update(sessionId, 'config_option_update', { configOptions: buildConfigOptions() })
+        update(sessionId, 'agent_message_chunk', { content: { type: 'text', text: 'Config synced' } })
+        update(sessionId, 'usage_update', { used: 3000, size: 200000 })
+        reply(rpc.id, { stopReason: 'end_turn', usage: { inputTokens: 80, outputTokens: 20 } })
+        break
+      }
+      if (promptText.includes('[update-steps]')) {
+        const stepsTool = {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'call_steps_1',
+          name: 'update_steps',
+          rawInput: {
+            steps: [
+              { title: 'Audit ACP adapter', status: 'done' },
+              { title: 'Implement plan projection', status: 'in_progress' },
+              { title: 'Optional cleanup', status: 'skipped' },
+              { title: 'Verify failure label', status: 'failed' },
+              { title: 'Run E2E tests', status: 'pending' },
+            ],
+          },
+          status: 'in_progress',
+          kind: 'other',
+          title: 'Update steps',
+        }
+        update(sessionId, 'tool_call', stepsTool)
+        update(sessionId, 'tool_call_update', { ...stepsTool, status: 'completed', rawOutput: 'OK' })
+        update(sessionId, 'agent_message_chunk', { content: { type: 'text', text: 'Steps updated' } })
+        update(sessionId, 'usage_update', { used: 4500, size: 200000 })
+        reply(rpc.id, { stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 30 } })
+        break
+      }
+      if (promptText.includes('[acp-plan]')) {
+        update(sessionId, 'plan', {
+          entries: [
+            { content: 'Read protocol', status: 'completed' },
+            { content: 'Wire live checklist', status: 'in_progress' },
+            { content: 'Run verify', status: 'pending' },
+          ],
+        })
+        // Identical duplicate update should be deduplicated
+        update(sessionId, 'plan', {
+          entries: [
+            { content: 'Read protocol', status: 'completed' },
+            { content: 'Wire live checklist', status: 'in_progress' },
+            { content: 'Run verify', status: 'pending' },
+          ],
+        })
+        update(sessionId, 'agent_message_chunk', { content: { type: 'text', text: 'Plan projected' } })
+        update(sessionId, 'usage_update', { used: 4600, size: 200000 })
+        reply(rpc.id, { stopReason: 'end_turn', usage: { inputTokens: 90, outputTokens: 25 } })
+        break
+      }
+      if (promptText.includes('[subagent-interaction]')) {
+        const qTool = {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'child-conv-5678:interaction_q2',
+          name: 'ask_user',
+          rawInput: { question: 'Which environment should the worker target?' },
+          status: 'pending',
+          title: 'Which environment should the worker target?',
+        }
+        update(sessionId, 'tool_call', qTool)
+        pendingPermission = { rpcId: 'perm-sub-q2', promptId: rpc.id, toolCallId: qTool.toolCallId, toolName: 'ask_user' }
+        send({
+          id: 'perm-sub-q2',
+          method: 'session/request_permission',
+          params: {
+            sessionId,
+            toolCall: qTool,
+            options: [
+              { optionId: 'opt_staging', name: 'Staging', kind: 'allow_once' },
+              { optionId: 'opt_prod', name: 'Production', kind: 'allow_once' },
+            ],
+          },
+        })
+        break
+      }
+      if (promptText.includes('[scoped-allow-always]')) {
+        const toolCall = {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'call_scoped_edit_1',
+          name: 'edit_file',
+          args: { Path: '/repo/shared/config.ts', Target: 'a', Replacement: 'b' },
+          rawInput: { Path: '/repo/shared/config.ts', Target: 'a', Replacement: 'b' },
+          status: 'pending',
+          kind: 'edit',
+          title: 'File config.ts',
+          content: [{ type: 'diff', path: '/repo/shared/config.ts', oldText: 'a', newText: 'b' }],
+        }
+        update(sessionId, 'tool_call', toolCall)
+        pendingPermission = { rpcId: 'perm-scoped-1', promptId: rpc.id, toolCallId: toolCall.toolCallId, toolName: 'edit_file' }
+        send({
+          id: 'perm-scoped-1',
+          method: 'session/request_permission',
+          params: {
+            sessionId,
+            toolCall,
+            options: [
+              { optionId: 'allow_once_id', name: 'Allow once', kind: 'allow_once' },
+              { optionId: 'allow_always_repo', name: 'Always allow edits in /repo/shared', kind: 'allow_always' },
+              { optionId: 'reject_once_id', name: 'Deny', kind: 'reject_once' },
+            ],
+          },
+        })
+        break
+      }
+      if (promptText.includes('[subagent-usage]')) {
+        update(sessionId, 'agent_message_chunk', { content: { type: 'text', text: 'Spawning worker...' } })
+        const invokeTool = {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'call_sub_usage_1',
+          name: 'invoke_subagent',
+          rawInput: { Prompt: 'Do heavy work', Role: 'Heavy Worker', TypeName: 'research' },
+          status: 'in_progress',
+          kind: 'other',
+          title: 'Run invoke_subagent',
+        }
+        update(sessionId, 'tool_call', invokeTool)
+        setTimeout(() => {
+          update(sessionId, 'tool_call_update', {
+            ...invokeTool,
+            status: 'completed',
+            rawOutput: { conversationId: 'child-usage-9999', output: 'done' },
+          })
+          update(sessionId, 'agent_message_chunk', { content: { type: 'text', text: 'Worker finished.' } })
+          update(sessionId, 'usage_update', { used: 18000, size: 200000 })
+          // Simulated agy 1.5.18 combined parent + subagent token usage (> context window inputTokens & large outputTokens)
+          reply(rpc.id, {
+            stopReason: 'end_turn',
+            usage: { inputTokens: 280000, outputTokens: 1200, cachedReadTokens: 40000 },
+          })
+        }, 90)
         break
       }
       if (mode === 'edit-perm' || promptText.includes('[edit-perm]')) {
@@ -569,6 +850,60 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
             update(sessionId, 'usage_update', { used: 30000, size: 200000 })
           }, 250)
         }, 40)
+        break
+      }
+      if (promptText.includes('[real-file-edits-1]')) {
+        const fs = await import('node:fs/promises')
+        const path = await import('node:path')
+        const appPath = path.join(process.cwd(), 'app.ts')
+        const createdPath = path.join(process.cwd(), 'helper.ts')
+        await fs.writeFile(appPath, 'export const version = 2\nexport const ready = true\n', 'utf8')
+        await fs.writeFile(createdPath, 'export const helper = () => 42\n', 'utf8')
+        update(sessionId, 'tool_call', {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'call_real_edit_1',
+          name: 'edit_file',
+          status: 'in_progress',
+          kind: 'edit',
+          title: 'Edit app.ts',
+        })
+        // Late diff + rawInput arriving only on tool_call_update
+        update(sessionId, 'tool_call_update', {
+          toolCallId: 'call_real_edit_1',
+          status: 'completed',
+          rawInput: { Path: appPath, Target: 'export const version = 1', Replacement: 'export const version = 2\nexport const ready = true' },
+          content: [{ type: 'diff', path: appPath, oldText: 'export const version = 1', newText: 'export const version = 2\nexport const ready = true' }],
+        })
+        update(sessionId, 'tool_call', {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'call_real_write_1',
+          name: 'write_file',
+          rawInput: { Path: createdPath, Content: 'export const helper = () => 42\n', Overwrite: true },
+          status: 'completed',
+          kind: 'edit',
+          title: 'Write helper.ts',
+          content: [{ type: 'diff', path: createdPath, newText: 'export const helper = () => 42\n' }],
+        })
+        update(sessionId, 'agent_message_chunk', { content: { type: 'text', text: 'Updated app.ts and created helper.ts.' } })
+        reply(rpc.id, { stopReason: 'end_turn', usage: { inputTokens: 20, outputTokens: 10 } })
+        break
+      }
+      if (promptText.includes('[real-file-edits-2]')) {
+        const fs = await import('node:fs/promises')
+        const path = await import('node:path')
+        const bashCreated = path.join(process.cwd(), 'generated.txt')
+        await fs.writeFile(bashCreated, 'generated by shell\n', 'utf8')
+        update(sessionId, 'tool_call', {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'call_real_bash_2',
+          name: 'run_command',
+          rawInput: { CommandLine: 'printf "generated by shell\\n" > generated.txt' },
+          status: 'completed',
+          kind: 'execute',
+          title: 'Generate file',
+        })
+        update(sessionId, 'agent_message_chunk', { content: { type: 'text', text: 'Generated file via shell.' } })
+        reply(rpc.id, { stopReason: 'end_turn', usage: { inputTokens: 15, outputTokens: 8 } })
         break
       }
       if (promptText.includes('[slow-turn]')) {
@@ -3414,6 +3749,1996 @@ describe('Antigravity ACP server core & integration', () => {
       else process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR = prevAppData
     }
   }, 20_000)
+
+  test('v1.5.18 protocol: forwards ADC/compact env vars, calls session/close on discovery, and classifies -32002 & prepaid wallet errors', async () => {
+    const fake = await installFakeAgy(sandboxDir, 'v1518')
+    process.env.PATH = `${fake.binDir}:/usr/bin:/bin`
+    const prevAdc = process.env.AGY_ADC_AUTH
+    const prevCreds = process.env.GOOGLE_APPLICATION_CREDENTIALS
+    const prevProject = process.env.GOOGLE_CLOUD_PROJECT
+    const prevLocation = process.env.GOOGLE_CLOUD_LOCATION
+    const prevCompact = process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE
+    const prevAnthropic = process.env.ANTHROPIC_API_KEY
+    process.env.AGY_ADC_AUTH = '1'
+    process.env.GOOGLE_APPLICATION_CREDENTIALS = '/tmp/fake-adc.json'
+    process.env.GOOGLE_CLOUD_PROJECT = 'demo-gcp-project'
+    process.env.GOOGLE_CLOUD_LOCATION = 'us-central1'
+    process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE = '80%'
+    process.env.ANTHROPIC_API_KEY = 'sk-ant-should-never-leak'
+
+    try {
+      const status = await discoverAntigravity()
+      expect(status.status).toBe('ready')
+      expect(status.version).toBe('1.5.18')
+      const orch = status.models.find(m => m.id === 'gemini-pro-orchestrator-neon')
+      expect(orch).toBeDefined()
+      expect(orch?.supportedReasoningEfforts).toEqual([])
+
+      const wire = await fake.readWire()
+      const launch = wire.find(w => w.argv)
+      expect(launch?.hasAnthropicApiKey).toBe(false)
+      expect(launch?.envSnapshot).toEqual({
+        AGY_ADC_AUTH: '1',
+        GOOGLE_APPLICATION_CREDENTIALS: '/tmp/fake-adc.json',
+        GOOGLE_CLOUD_PROJECT: 'demo-gcp-project',
+        GOOGLE_CLOUD_LOCATION: 'us-central1',
+        AGY_CLI_AUTO_COMPACT_OVERRIDE: '80%',
+      })
+      expect(wire.some(w => w.method === 'session/close')).toBe(true)
+
+      await writeFile(join(fake.binDir, 'agy-mode'), 'rpc-not-found')
+      await expect(openAntigravityAcp(sandboxDir)).rejects.toMatchObject({
+        code: 'ANTIGRAVITY_RESUME_FAILED',
+      })
+
+      await writeFile(join(fake.binDir, 'agy-mode'), 'rpc-prepaid-empty')
+      await expect(openAntigravityAcp(sandboxDir)).rejects.toMatchObject({
+        code: 'ANTIGRAVITY_TURN_FAILED',
+        message: "Your organization's prepaid balance is insufficient. Contact your administrator to add funds.",
+      })
+
+      await writeFile(join(fake.binDir, 'agy-mode'), 'rpc-quota-exhausted')
+      await expect(openAntigravityAcp(sandboxDir)).rejects.toMatchObject({
+        code: 'ANTIGRAVITY_TURN_FAILED',
+        message: 'Antigravity model quota is exhausted. Try another model or wait for quota refresh.',
+      })
+    } finally {
+      if (prevAdc === undefined) delete process.env.AGY_ADC_AUTH; else process.env.AGY_ADC_AUTH = prevAdc
+      if (prevCreds === undefined) delete process.env.GOOGLE_APPLICATION_CREDENTIALS; else process.env.GOOGLE_APPLICATION_CREDENTIALS = prevCreds
+      if (prevProject === undefined) delete process.env.GOOGLE_CLOUD_PROJECT; else process.env.GOOGLE_CLOUD_PROJECT = prevProject
+      if (prevLocation === undefined) delete process.env.GOOGLE_CLOUD_LOCATION; else process.env.GOOGLE_CLOUD_LOCATION = prevLocation
+      if (prevCompact === undefined) delete process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE; else process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE = prevCompact
+      if (prevAnthropic === undefined) delete process.env.ANTHROPIC_API_KEY; else process.env.ANTHROPIC_API_KEY = prevAnthropic
+    }
+  })
+
+  test('v1.5.18 end-to-end WS: Orchestrator switch drops stale effort cleanly, deferred switch stays in-process, and config_option_update syncs back to clients', async () => {
+    const fake = await installFakeAgy(sandboxDir, 'v1518')
+    process.env.PATH = `${fake.binDir}:/usr/bin:/bin`
+    const workDir = join(sandboxDir, 'ws-v1518-config')
+    await mkdir(workDir, { recursive: true })
+    const server = startServer(0, '127.0.0.1')
+    const baseUrl = `http://127.0.0.1:${server.port}`
+    const wsBaseUrl = `ws://127.0.0.1:${server.port}`
+
+    try {
+      const createRes = await fetch(`${baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          workDir,
+          providerId: ANTIGRAVITY_PROVIDER_ID,
+          modelId: 'gemini-4-neon',
+          effortLevel: 'high',
+          permissionMode: 'default',
+        }),
+      })
+      expect(createRes.status).toBe(201)
+      const { sessionId } = await createRes.json() as { sessionId: string }
+
+      const received: ServerMessage[] = []
+      const ws = new WebSocket(`${wsBaseUrl}/ws/${sessionId}`)
+      await new Promise<void>((resolve, reject) => {
+        ws.onopen = () => resolve()
+        ws.onerror = () => reject(new Error('WS failed to connect'))
+      })
+      ws.onmessage = (event) => {
+        received.push(JSON.parse(String(event.data)) as ServerMessage)
+      }
+      const send = (msg: ClientMessage) => ws.send(JSON.stringify(msg))
+
+      // Turn 1 starts the agy process
+      send({ type: 'user_message', content: 'Hello v1.5.18' })
+      await waitUntil(() => received.some(m => m.type === 'message_complete'))
+      const initialWire = await fake.readWire()
+      const initialPid = initialWire.find(w => w.method === 'session/new')?.pid
+      expect(typeof initialPid).toBe('number')
+
+      // 1. Switch to Orchestrator while still carrying stale effortLevel: 'high' -> must succeed with NO error event and drop effortLevel
+      const prevAppliedCount = received.filter(m => m.type === 'runtime_config_applied').length
+      send({
+        type: 'set_runtime_config',
+        providerId: ANTIGRAVITY_PROVIDER_ID,
+        modelId: 'gemini-pro-orchestrator-neon',
+        effortLevel: 'high',
+      })
+      await waitUntil(() => received.filter(m => m.type === 'runtime_config_applied').length > prevAppliedCount)
+      const orchApplied = received.filter(m => m.type === 'runtime_config_applied').at(-1) as { modelId?: string; effortLevel?: string }
+      expect(orchApplied.modelId).toBe('gemini-pro-orchestrator-neon')
+      expect(orchApplied.effortLevel).toBeUndefined()
+      expect(received.filter(m => m.type === 'error')).toHaveLength(0)
+
+      // 2. Deferred same-provider switch during active [slow-turn] -> applies in-process (same PID, no kill/restart!)
+      const beforeSlowComplete = received.filter(m => m.type === 'message_complete').length
+      const beforeDeferredApplied = received.filter(m => m.type === 'runtime_config_applied').length
+      send({ type: 'user_message', content: 'Run work [slow-turn]' })
+      await waitUntil(() => conversationService.isAntigravityResponding(sessionId))
+      send({
+        type: 'set_runtime_config',
+        providerId: ANTIGRAVITY_PROVIDER_ID,
+        modelId: 'gemini-4-neon',
+        effortLevel: 'medium',
+      })
+      await waitUntil(() => received.filter(m => m.type === 'message_complete').length > beforeSlowComplete)
+      await waitUntil(() => received.filter(m => m.type === 'runtime_config_applied').length > beforeDeferredApplied)
+      const deferredApplied = received.filter(m => m.type === 'runtime_config_applied').at(-1) as { modelId?: string; effortLevel?: string }
+      expect(deferredApplied.modelId).toBe('gemini-4-neon')
+      expect(deferredApplied.effortLevel).toBe('medium')
+
+      const wireAfterDeferred = await fake.readWire()
+      const uniquePids = new Set(wireAfterDeferred.filter(w => w.method === 'session/new' || w.method === 'session/resume').map(w => w.pid))
+      expect([...uniquePids]).toEqual([initialPid])
+      expect(wireAfterDeferred.some(w => w.method === 'session/resume')).toBe(false)
+
+      // 3. CLI-pushed config_option_update syncs model + effortLevel back to WS clients
+      const beforePushApplied = received.filter(m => m.type === 'runtime_config_applied').length
+      send({ type: 'user_message', content: 'Trigger [config-update]' })
+      await waitUntil(() => received.filter(m => m.type === 'runtime_config_applied').length > beforePushApplied)
+      const pushedApplied = received.filter(m => m.type === 'runtime_config_applied').at(-1) as { modelId?: string; effortLevel?: string }
+      expect(pushedApplied.modelId).toBe('gemini-3.8-flash')
+      expect(pushedApplied.effortLevel).toBe('medium')
+
+      ws.close()
+    } finally {
+      await conversationService.stopAllSessionsAndWait(2_000)
+      server.stop(true)
+    }
+  }, 20_000)
+
+  test('forks an Antigravity session at an arbitrary historical checkpoint via context-seeded session/new, preserves clean UI transcript, supports nested fork, and clears pending seed on /clear', async () => {
+    const fake = await installFakeAgy(sandboxDir, 'ready')
+    process.env.PATH = `${fake.binDir}:/usr/bin:/bin`
+    const workDir = join(sandboxDir, 'work-fork-e2e')
+    await mkdir(workDir, { recursive: true })
+
+    const server = startServer(0, '127.0.0.1')
+    const baseUrl = `http://127.0.0.1:${server.port}`
+    const wsUrl = `ws://127.0.0.1:${server.port}`
+    try {
+      // 1. Create source Antigravity session and complete two turns.
+      const createRes = await fetch(`${baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          workDir,
+          providerId: ANTIGRAVITY_PROVIDER_ID,
+          modelId: 'gemini-3.8-flash',
+          effortLevel: 'high',
+          permissionMode: 'acceptEdits',
+        }),
+      })
+      expect(createRes.status).toBe(201)
+      const { sessionId: sourceSessionId } = await createRes.json() as { sessionId: string }
+
+      const openWs = (targetSessionId: string) => {
+        const ws = new WebSocket(`${wsUrl}/ws/${targetSessionId}`)
+        const received: ServerMessage[] = []
+        ws.onmessage = event => { received.push(JSON.parse(String(event.data)) as ServerMessage) }
+        return { ws, received }
+      }
+
+      const source = openWs(sourceSessionId)
+      await waitUntil(() => source.ws.readyState === WebSocket.OPEN)
+
+      source.ws.send(JSON.stringify({ type: 'user_message', content: 'Turn 1: design the cache key' }))
+      await waitUntil(() => source.received.some(m => m.type === 'message_complete'))
+
+      const completeAfterTurn1 = source.received.filter(m => m.type === 'message_complete').length
+      source.ws.send(JSON.stringify({ type: 'user_message', content: 'Turn 2: switch to a different DB' }))
+      await waitUntil(() => source.received.filter(m => m.type === 'message_complete').length > completeAfterTurn1)
+
+      const sourceLaunch = await sessionService.getSessionLaunchInfo(sourceSessionId)
+      expect(sourceLaunch?.nativeSessionId).toBe('native-session-1')
+
+      // Load persisted messages so we can pick the assistant reply from Turn 1 as the fork checkpoint.
+      const sourceMsgsRes = await fetch(`${baseUrl}/api/sessions/${sourceSessionId}/messages`)
+      expect(sourceMsgsRes.status).toBe(200)
+      const sourceMsgsBody = await sourceMsgsRes.json() as {
+        messages: Array<{ id: string; type: string; content: unknown }>
+      }
+      const turn1Assistant = sourceMsgsBody.messages.find(m => m.type === 'assistant')
+      expect(turn1Assistant?.id).toBeTruthy()
+
+      // 2. Fork from Turn 1 checkpoint via HTTP API.
+      const branchRes = await fetch(`${baseUrl}/api/sessions/${sourceSessionId}/branch`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ targetMessageId: turn1Assistant!.id, title: 'Cache Key Fork' }),
+      })
+      expect(branchRes.status).toBe(201)
+      const branchBody = await branchRes.json() as {
+        sessionId: string
+        title: string
+        messageCount?: number
+        runtimeProviderId?: string | null
+        runtimeModelId?: string
+        effortLevel?: string
+        permissionMode?: string
+      }
+      const forkSessionId = branchBody.sessionId
+      expect(forkSessionId).not.toBe(sourceSessionId)
+      expect(branchBody.messageCount).toBeGreaterThan(0)
+      expect(branchBody.runtimeProviderId).toBe(ANTIGRAVITY_PROVIDER_ID)
+      expect(branchBody.runtimeModelId).toBe('gemini-3.8-flash')
+      expect(branchBody.effortLevel).toBe('high')
+      expect(branchBody.permissionMode).toBe('acceptEdits')
+
+      // Verify prewarm_session is skipped for pending Antigravity fork sessions (no orphan ACP process created).
+      const wireCountBeforePrewarm = (await fake.readWire()).length
+      const fork = openWs(forkSessionId)
+      await waitUntil(() => fork.ws.readyState === WebSocket.OPEN)
+      fork.ws.send(JSON.stringify({ type: 'prewarm_session' }))
+      await new Promise(resolve => setTimeout(resolve, 150))
+      expect(conversationService.hasSession(forkSessionId)).toBe(false)
+      expect((await fake.readWire()).length).toBe(wireCountBeforePrewarm)
+
+      // Verify fork launch metadata detached the parent nativeSessionId and armed fork seed.
+      const forkLaunchBeforeSend = await sessionService.getSessionLaunchInfo(forkSessionId)
+      expect(forkLaunchBeforeSend?.runtimeProviderId).toBe(ANTIGRAVITY_PROVIDER_ID)
+      expect(forkLaunchBeforeSend?.runtimeModelId).toBe('gemini-3.8-flash')
+      expect(forkLaunchBeforeSend?.effortLevel).toBe('high')
+      expect(forkLaunchBeforeSend?.permissionMode).toBe('acceptEdits')
+      expect(forkLaunchBeforeSend?.nativeSessionId).toBeUndefined()
+      expect(forkLaunchBeforeSend?.antigravityForkSeedPending).toBe(true)
+
+      // Verify fork history contains Turn 1 only (not Turn 2).
+      const forkMsgsBeforeSend = await (await fetch(`${baseUrl}/api/sessions/${forkSessionId}/messages`)).json() as {
+        messages: Array<{ id: string; type: string; content: unknown }>
+      }
+      const serializedBeforeSend = JSON.stringify(forkMsgsBeforeSend.messages)
+      expect(serializedBeforeSend).toContain('Turn 1: design the cache key')
+      expect(serializedBeforeSend).not.toContain('Turn 2: switch to a different DB')
+
+      // 3. Send the first message in the forked session -> must use session/new (fresh native ID),
+      //    carry Turn 1 history on the ACP wire, and keep the user bubble clean in UI & JSONL.
+      await writeFile(fake.modeFile, 'fresh', 'utf8')
+      const wireCountBeforeForkSend = (await fake.readWire()).length
+
+      fork.ws.send(JSON.stringify({ type: 'user_message', content: 'Try Redis for the cache key instead' }))
+      await waitUntil(() => fork.received.some(m => m.type === 'message_complete'))
+
+      const wireAfterForkTurn1 = (await fake.readWire()).slice(wireCountBeforeForkSend)
+      expect(wireAfterForkTurn1.some(w => w.method === 'session/resume')).toBe(false)
+      const forkSessionNew = wireAfterForkTurn1.find(w => w.method === 'session/new')
+      expect(forkSessionNew).toBeDefined()
+      const sysAppend = (((forkSessionNew?.params?._meta as Record<string, unknown> | undefined)?.antigravity as Record<string, unknown> | undefined)?.systemPrompt as Record<string, unknown> | undefined)?.append
+      expect(String(sysAppend ?? '')).toContain('<forked_conversation_history>')
+
+      const firstForkPrompt = wireAfterForkTurn1.find(w => w.method === 'session/prompt')
+      const firstForkPromptText = ((firstForkPrompt?.params?.prompt ?? []) as Array<{ text?: string }>)
+        .map(b => b.text ?? '')
+        .join('\n')
+      expect(firstForkPromptText).toContain('<forked_conversation_history>')
+      expect(firstForkPromptText).toContain('Turn 1: design the cache key')
+      expect(firstForkPromptText).not.toContain('Turn 2: switch to a different DB')
+      expect(firstForkPromptText).toContain('Try Redis for the cache key instead')
+
+      // Persisted launch info now has the new nativeSessionId and cleared antigravityForkSeedPending.
+      const forkLaunchAfterTurn1 = await sessionService.getSessionLaunchInfo(forkSessionId)
+      expect(forkLaunchAfterTurn1?.nativeSessionId).toBe('native-session-fresh-2')
+      expect(forkLaunchAfterTurn1?.antigravityForkSeedPending).toBeUndefined()
+
+      // Persisted UI transcript contains ONLY the clean user text, never the wrapper.
+      const forkMsgsAfterTurn1 = await (await fetch(`${baseUrl}/api/sessions/${forkSessionId}/messages`)).json() as {
+        messages: Array<{ id: string; type: string; content: unknown }>
+      }
+      const serializedAfterTurn1 = JSON.stringify(forkMsgsAfterTurn1.messages)
+      expect(serializedAfterTurn1).toContain('Try Redis for the cache key instead')
+      expect(serializedAfterTurn1).not.toContain('<forked_conversation_history>')
+
+      // 4. Second turn in the fork must NOT re-inject the fork wrapper.
+      const wireCountBeforeForkTurn2 = (await fake.readWire()).length
+      const completeBeforeForkTurn2 = fork.received.filter(m => m.type === 'message_complete').length
+      fork.ws.send(JSON.stringify({ type: 'user_message', content: 'Add TTL expiry too' }))
+      await waitUntil(() => fork.received.filter(m => m.type === 'message_complete').length > completeBeforeForkTurn2)
+
+      const wireAfterForkTurn2 = (await fake.readWire()).slice(wireCountBeforeForkTurn2)
+      const secondForkPrompt = wireAfterForkTurn2.find(w => w.method === 'session/prompt')
+      const secondForkPromptText = ((secondForkPrompt?.params?.prompt ?? []) as Array<{ text?: string }>)
+        .map(b => b.text ?? '')
+        .join('\n')
+      expect(secondForkPromptText).toBe('Add TTL expiry too')
+      expect(secondForkPromptText).not.toContain('<forked_conversation_history>')
+
+      // 5. Restarting the fork process must resume the fork's own nativeSessionId without re-seeding.
+      await conversationService.stopSessionAndWait(forkSessionId, 2_000, { requireExit: true })
+      const wireCountBeforeForkResume = (await fake.readWire()).length
+      const completeBeforeForkResume = fork.received.filter(m => m.type === 'message_complete').length
+      fork.ws.send(JSON.stringify({ type: 'user_message', content: 'Resume after restart' }))
+      await waitUntil(() => fork.received.filter(m => m.type === 'message_complete').length > completeBeforeForkResume)
+
+      const wireAfterForkResume = (await fake.readWire()).slice(wireCountBeforeForkResume)
+      const forkResumeCall = wireAfterForkResume.find(w => w.method === 'session/resume')
+      expect(forkResumeCall?.params?.sessionId).toBe('native-session-fresh-2')
+      const resumedPrompt = wireAfterForkResume.find(w => w.method === 'session/prompt')
+      const resumedPromptText = ((resumedPrompt?.params?.prompt ?? []) as Array<{ text?: string }>)
+        .map(b => b.text ?? '')
+        .join('\n')
+      expect(resumedPromptText).toBe('Resume after restart')
+
+      // 6. Nested fork from a newly appended message in the fork preserves BOTH Turn 1 and the fork's new turn.
+      const forkMsgsLatest = await (await fetch(`${baseUrl}/api/sessions/${forkSessionId}/messages`)).json() as {
+        messages: Array<{ id: string; type: string; content: unknown }>
+      }
+      const lastAssistantInFork = [...forkMsgsLatest.messages].reverse().find(m => m.type === 'assistant')
+      expect(lastAssistantInFork?.id).toBeTruthy()
+
+      const nestedRes = await fetch(`${baseUrl}/api/sessions/${forkSessionId}/branch`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ targetMessageId: lastAssistantInFork!.id, title: 'Nested Fork' }),
+      })
+      expect(nestedRes.status).toBe(201)
+      const { sessionId: nestedForkId } = await nestedRes.json() as { sessionId: string }
+
+      const nestedMsgs = await (await fetch(`${baseUrl}/api/sessions/${nestedForkId}/messages`)).json() as {
+        messages: Array<{ id: string; type: string; content: unknown }>
+      }
+      const serializedNested = JSON.stringify(nestedMsgs.messages)
+      expect(serializedNested).toContain('Turn 1: design the cache key')
+      expect(serializedNested).toContain('Try Redis for the cache key instead')
+      expect(serializedNested).toContain('Add TTL expiry too')
+
+      // 7. /clear on an unactivated fork clears antigravityForkSeedPending completely.
+      const nestedWs = openWs(nestedForkId)
+      await waitUntil(() => nestedWs.ws.readyState === WebSocket.OPEN)
+      nestedWs.ws.send(JSON.stringify({ type: 'user_message', content: '/clear' }))
+      await waitUntil(() => nestedWs.received.some(m => m.type === 'system_notification' && m.subtype === 'session_cleared'))
+      const nestedLaunchAfterClear = await sessionService.getSessionLaunchInfo(nestedForkId)
+      expect(nestedLaunchAfterClear?.antigravityForkSeedPending).toBeUndefined()
+      expect(nestedLaunchAfterClear?.nativeSessionId).toBeUndefined()
+
+      // Original parent session remains untouched with both Turn 1 and Turn 2.
+      const parentLaunchAfter = await sessionService.getSessionLaunchInfo(sourceSessionId)
+      expect(parentLaunchAfter?.nativeSessionId).toBe('native-session-1')
+
+      source.ws.close()
+      fork.ws.close()
+      nestedWs.ws.close()
+    } finally {
+      await conversationService.stopAllSessionsAndWait(2_000)
+      server.stop(true)
+    }
+  }, 25_000)
+
+  test('consumes fork seed when first turn cancels after partial output so the next turn does not double-inject context, and always uses session/new while forkSeedPending is true', async () => {
+    // Part A: unit-level check on AntigravityConversation cancel-after-partial-output vs zero-output failure
+    const sentPrompts: unknown[][] = []
+    let onMessage: ((method: string, params: Record<string, unknown>, id?: number | string) => void) | undefined
+    let promptResolvers: Array<(value: Record<string, unknown>) => void> = []
+    let failNextPrompt = false
+    const fakeAcp = {
+      sessionId: 'native-cancel-test',
+      modelId: 'gemini-3.8-flash',
+      effortLevel: 'high',
+      permissionMode: 'default',
+      launchedWithBypassPermissions: false,
+      supportsImages: true,
+      supportsNativeFork: false,
+      isOpen: true,
+      drained: Promise.resolve(),
+      initialAvailableCommands: [],
+      set onMessage(fn: typeof onMessage) { onMessage = fn },
+      prompt: (blocks: unknown[]) => {
+        sentPrompts.push(blocks)
+        if (failNextPrompt) {
+          failNextPrompt = false
+          return Promise.reject(new AntigravityError('ANTIGRAVITY_TURN_FAILED', 'transient error'))
+        }
+        return new Promise<Record<string, unknown>>((resolve) => {
+          promptResolvers.push(resolve)
+        })
+      },
+      cancel: () => true,
+      reply: () => true,
+      end: () => {},
+      close: () => {},
+    } as unknown as AntigravityAcp
+
+    let consumedCount = 0
+    const conv = new AntigravityConversation(
+      fakeAcp,
+      () => {},
+      async () => {},
+      {
+        pendingForkSeedContext: '<forked_conversation_history>\n[User]\nPrior context\n</forked_conversation_history>',
+        onForkSeedConsumed: () => { consumedCount += 1 },
+      },
+    )
+
+    // 1) Zero-output failure retains the fork seed for retry.
+    failNextPrompt = true
+    expect(conv.send([{ type: 'text', text: 'Attempt 1' }], 'u-fail-1')).toBe(true)
+    await conv.pendingTurnCompletion
+    expect(consumedCount).toBe(0)
+    expect(String((sentPrompts[0]?.[0] as { text?: string })?.text ?? '')).toContain('<forked_conversation_history>')
+
+    // 2) Partial output followed by user cancel MUST consume the fork seed.
+    expect(conv.send([{ type: 'text', text: 'Attempt 2' }], 'u-cancel-2')).toBe(true)
+    await waitUntil(() => sentPrompts.length === 2)
+    expect(String((sentPrompts[1]?.[0] as { text?: string })?.text ?? '')).toContain('<forked_conversation_history>')
+    onMessage?.('session/update', {
+      sessionId: 'native-cancel-test',
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Partial answer before stop' } },
+    })
+    expect(conv.cancel()).toBe(true)
+    promptResolvers.shift()?.({ stopReason: 'cancelled' })
+    await conv.pendingTurnCompletion
+    expect(consumedCount).toBe(1)
+
+    // 3) Next turn after cancel must NOT re-inject the fork seed.
+    expect(conv.send([{ type: 'text', text: 'Follow up after stop' }], 'u-next-3')).toBe(true)
+    await waitUntil(() => sentPrompts.length === 3)
+    const thirdText = String((sentPrompts[2]?.[0] as { text?: string })?.text ?? '')
+    expect(thirdText).toBe('Follow up after stop')
+    expect(thirdText).not.toContain('<forked_conversation_history>')
+    promptResolvers.shift()?.({ stopReason: 'end_turn' })
+    await conv.pendingTurnCompletion
+
+    // Part B: even if an unprompted nativeSessionId was previously persisted alongside
+    // antigravityForkSeedPending: true, starting the session must call session/new rather than session/resume.
+    const fake = await installFakeAgy(sandboxDir, 'fresh')
+    process.env.PATH = `${fake.binDir}:/usr/bin:/bin`
+    const workDir = join(sandboxDir, 'work-stale-native-seed')
+    await mkdir(workDir, { recursive: true })
+
+    const server = startServer(0, '127.0.0.1')
+    const baseUrl = `http://127.0.0.1:${server.port}`
+    const wsUrl = `ws://127.0.0.1:${server.port}`
+    try {
+      const createRes = await fetch(`${baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          workDir,
+          providerId: ANTIGRAVITY_PROVIDER_ID,
+          modelId: 'gemini-3.8-flash',
+        }),
+      })
+      const { sessionId } = await createRes.json() as { sessionId: string }
+      const launch = await sessionService.getSessionLaunchInfo(sessionId)
+      await sessionService.appendSessionMetadata(sessionId, {
+        workDir,
+        runtimeProviderId: ANTIGRAVITY_PROVIDER_ID,
+        runtimeModelId: 'gemini-3.8-flash',
+        nativeSessionId: 'stale-empty-native-id',
+        antigravityForkSeedPending: true,
+      })
+      // Append a copied historical message so fork context exists.
+      await writeFile(
+        launch!.filePath,
+        `${await readFile(launch!.filePath, 'utf8')}${JSON.stringify({
+          type: 'user',
+          uuid: crypto.randomUUID(),
+          parentUuid: null,
+          sessionId,
+          timestamp: new Date().toISOString(),
+          message: { role: 'user', content: 'Copied checkpoint turn' },
+        })}\n`,
+        'utf8',
+      )
+
+      const ws = new WebSocket(`${wsUrl}/ws/${sessionId}`)
+      const received: ServerMessage[] = []
+      ws.onmessage = event => { received.push(JSON.parse(String(event.data)) as ServerMessage) }
+      await waitUntil(() => ws.readyState === WebSocket.OPEN)
+      ws.send(JSON.stringify({ type: 'user_message', content: 'Continue from stale pending fork' }))
+      await waitUntil(() => received.some(m => m.type === 'message_complete'))
+
+      const wire = await fake.readWire()
+      expect(wire.some(w => w.method === 'session/resume')).toBe(false)
+      expect(wire.some(w => w.method === 'session/new')).toBe(true)
+      const prompt = wire.find(w => w.method === 'session/prompt')
+      const promptText = ((prompt?.params?.prompt ?? []) as Array<{ text?: string }>).map(b => b.text ?? '').join('\n')
+      expect(promptText).toContain('Copied checkpoint turn')
+      expect(promptText).toContain('Continue from stale pending fork')
+
+      ws.close()
+    } finally {
+      await conversationService.stopAllSessionsAndWait(2_000)
+      server.stop(true)
+    }
+  }, 20_000)
+
+  test('v1.5.18 end-to-end WS: update_steps & ACP plan -> TodoWrite, subagent <childId>:interaction_ question, scoped allowAlwaysLabel, and subagent usage/baseline protection', async () => {
+    const fake = await installFakeAgy(sandboxDir, 'v1518')
+    process.env.PATH = `${fake.binDir}:/usr/bin:/bin`
+    const workDir = join(sandboxDir, 'ws-v1518-features')
+    await mkdir(workDir, { recursive: true })
+    const server = startServer(0, '127.0.0.1')
+    const baseUrl = `http://127.0.0.1:${server.port}`
+    const wsBaseUrl = `ws://127.0.0.1:${server.port}`
+
+    try {
+      const createRes = await fetch(`${baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          workDir,
+          providerId: ANTIGRAVITY_PROVIDER_ID,
+          modelId: 'gemini-4-neon',
+          effortLevel: 'high',
+          permissionMode: 'default',
+        }),
+      })
+      expect(createRes.status).toBe(201)
+      const { sessionId } = await createRes.json() as { sessionId: string }
+
+      const received: ServerMessage[] = []
+      const ws = new WebSocket(`${wsBaseUrl}/ws/${sessionId}`)
+      await new Promise<void>((resolve, reject) => {
+        ws.onopen = () => resolve()
+        ws.onerror = () => reject(new Error('WS failed to connect'))
+      })
+      ws.onmessage = (event) => {
+        received.push(JSON.parse(String(event.data)) as ServerMessage)
+      }
+      const send = (msg: ClientMessage) => ws.send(JSON.stringify(msg))
+
+      // Turn 1: Subagent aggregated usage must NOT inflate tok/s or poison /context baseline
+      send({ type: 'user_message', content: 'Run worker [subagent-usage]' })
+      await waitUntil(() => received.some(m => m.type === 'message_complete'))
+      const turn1Complete = received.find(m => m.type === 'message_complete') as {
+        usage?: { output_tokens?: number }
+        timing?: { duration_api_ms?: number; decode_ms?: number }
+      }
+      expect(turn1Complete.usage?.output_tokens).toBe(1200)
+      // Subagent took ~90ms; effective duration_api_ms & decode_ms must include subagentDurationMs instead of near-zero parent-only duration
+      expect(turn1Complete.timing?.duration_api_ms ?? 0).toBeGreaterThanOrEqual(70)
+      expect(turn1Complete.timing?.decode_ms ?? 0).toBeGreaterThanOrEqual(70)
+
+      // Context snapshot baseline should come from parent usage_update (18000), NOT multi-agent summed 320000
+      const ctxRes = await fetch(`${baseUrl}/api/sessions/${encodeURIComponent(sessionId)}/inspection?contextOnly=1&summaryOnly=1`)
+      expect(ctxRes.status).toBe(200)
+      const ctxBody = await ctxRes.json() as { context?: { totalTokens: number; maxTokens: number; categories: Array<{ name: string; tokens: number }> } }
+      expect(ctxBody.context?.totalTokens).toBe(18000)
+      expect(ctxBody.context?.maxTokens).toBe(200000)
+      const sysCat = ctxBody.context?.categories.find(c => c.name === 'System & tools')
+      expect(sysCat?.tokens ?? 0).toBeLessThanOrEqual(18000)
+
+      // Turn 2: update_steps tool call -> TodoWrite with normalized todos
+      const completeBeforeSteps = received.filter(m => m.type === 'message_complete').length
+      send({ type: 'user_message', content: 'Track [update-steps]' })
+      await waitUntil(() => received.filter(m => m.type === 'message_complete').length > completeBeforeSteps)
+      const stepsToolUse = received.find(
+        m => m.type === 'tool_use_complete' && m.toolName === 'TodoWrite' && (m.input as { antigravityToolName?: string })?.antigravityToolName === 'update_steps',
+      ) as { input?: { todos?: Array<{ content: string; status: string }> } } | undefined
+      expect(stepsToolUse?.input?.todos).toEqual([
+        { content: 'Audit ACP adapter', status: 'completed' },
+        { content: 'Implement plan projection', status: 'in_progress', activeForm: 'Implement plan projection' },
+        { content: 'Optional cleanup (skipped)', status: 'completed' },
+        { content: 'Verify failure label (failed)', status: 'pending' },
+        { content: 'Run E2E tests', status: 'pending' },
+      ])
+
+      // Turn 3: ACP standard `plan` sessionUpdate -> deduplicated TodoWrite
+      const completeBeforePlan = received.filter(m => m.type === 'message_complete').length
+      send({ type: 'user_message', content: 'Track [acp-plan]' })
+      await waitUntil(() => received.filter(m => m.type === 'message_complete').length > completeBeforePlan)
+      const planToolUses = received.filter(
+        m => m.type === 'tool_use_complete' && m.toolName === 'TodoWrite' && (m.input as { antigravityToolName?: string })?.antigravityToolName === 'plan',
+      )
+      expect(planToolUses).toHaveLength(1)
+      expect((planToolUses[0] as { input?: { todos?: unknown[] } }).input?.todos).toEqual([
+        { content: 'Read protocol', status: 'completed' },
+        { content: 'Wire live checklist', status: 'in_progress', activeForm: 'Wire live checklist' },
+        { content: 'Run verify', status: 'pending' },
+      ])
+
+      // Turn 4: Subagent forwarded `<childConvId>:interaction_q2` -> AskUserQuestion with subagentName & answer routing
+      const completeBeforeSubQ = received.filter(m => m.type === 'message_complete').length
+      send({ type: 'user_message', content: 'Ask [subagent-interaction]' })
+      await waitUntil(() => received.some(m => m.type === 'permission_request' && m.toolName === 'AskUserQuestion'))
+      const subQPerm = received.find(m => m.type === 'permission_request' && m.toolName === 'AskUserQuestion') as {
+        requestId: string
+        subagentName?: string
+        input: { questions: Array<{ question: string; options: Array<{ label: string }> }> }
+      }
+      expect(subQPerm.subagentName).toBe('child-co')
+      expect(subQPerm.input.questions[0]?.question).toBe('Which environment should the worker target?')
+      send({
+        type: 'permission_response',
+        requestId: subQPerm.requestId,
+        allowed: true,
+        updatedInput: { answers: { 'Which environment should the worker target?': 'Staging' } },
+      })
+      await waitUntil(() => received.filter(m => m.type === 'message_complete').length > completeBeforeSubQ)
+      const wireAfterSubQ = await fake.readWire()
+      const subQReply = wireAfterSubQ.find(w => w.id === 'perm-sub-q2')
+      expect(subQReply?.result).toEqual({ outcome: { outcome: 'selected', optionId: 'opt_staging' } })
+
+      // Turn 5: Scoped allow_always option name flows as allowAlwaysLabel (and replays on reconnect)
+      const completeBeforeScoped = received.filter(m => m.type === 'message_complete').length
+      send({ type: 'user_message', content: 'Edit [scoped-allow-always]' })
+      await waitUntil(() => received.some(m => m.type === 'permission_request' && m.toolName === 'Edit'))
+      const scopedPerm = received.find(m => m.type === 'permission_request' && m.toolName === 'Edit') as {
+        requestId: string
+        supportsAllowAlways?: boolean
+        allowAlwaysLabel?: string
+      }
+      expect(scopedPerm.supportsAllowAlways).toBe(true)
+      expect(scopedPerm.allowAlwaysLabel).toBe('Always allow edits in /repo/shared')
+
+      // Reconnect a second WS client and verify allowAlwaysLabel is replayed cleanly
+      const replayReceived: ServerMessage[] = []
+      const ws2 = new WebSocket(`${wsBaseUrl}/ws/${sessionId}`)
+      await new Promise<void>((resolve, reject) => {
+        ws2.onopen = () => resolve()
+        ws2.onerror = () => reject(new Error('WS2 failed to connect'))
+      })
+      ws2.onmessage = (event) => {
+        replayReceived.push(JSON.parse(String(event.data)) as ServerMessage)
+      }
+      await waitUntil(() => replayReceived.some(m => m.type === 'permission_request' && m.requestId === scopedPerm.requestId))
+      const replayedPerm = replayReceived.find(m => m.type === 'permission_request' && m.requestId === scopedPerm.requestId) as {
+        allowAlwaysLabel?: string
+      }
+      expect(replayedPerm.allowAlwaysLabel).toBe('Always allow edits in /repo/shared')
+      ws2.close()
+
+      send({
+        type: 'permission_response',
+        requestId: scopedPerm.requestId,
+        allowed: true,
+        rule: 'always',
+      })
+      await waitUntil(() => received.filter(m => m.type === 'message_complete').length > completeBeforeScoped)
+      const wireAfterScoped = await fake.readWire()
+      const scopedReply = wireAfterScoped.find(w => w.id === 'perm-scoped-1')
+      expect(scopedReply?.result).toEqual({ outcome: { outcome: 'selected', optionId: 'allow_always_repo' } })
+
+      ws.close()
+    } finally {
+      await conversationService.stopAllSessionsAndWait(2_000)
+      server.stop(true)
+    }
+  }, 20_000)
+
+  test('review regressions: mode-only config_option_update preserves deferred switch, failed deferred switch rolls back & notifies reconnected WS, plan IDs stay unique across instances, subagent update_steps stays isolated, and approval wait pauses subagent timer', async () => {
+    const fake = await installFakeAgy(sandboxDir, 'v1518')
+    process.env.PATH = `${fake.binDir}:/usr/bin:/bin`
+    const workDir = join(sandboxDir, 'ws-review-regressions')
+    await mkdir(workDir, { recursive: true })
+    const server = startServer(0, '127.0.0.1')
+    const baseUrl = `http://127.0.0.1:${server.port}`
+    const wsBaseUrl = `ws://127.0.0.1:${server.port}`
+
+    try {
+      const createRes = await fetch(`${baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          workDir,
+          providerId: ANTIGRAVITY_PROVIDER_ID,
+          modelId: 'gemini-4-neon',
+          effortLevel: 'high',
+          permissionMode: 'default',
+        }),
+      })
+      expect(createRes.status).toBe(201)
+      const { sessionId } = await createRes.json() as { sessionId: string }
+
+      const received: ServerMessage[] = []
+      const ws = new WebSocket(`${wsBaseUrl}/ws/${sessionId}`)
+      await new Promise<void>((resolve, reject) => {
+        ws.onopen = () => resolve()
+        ws.onerror = () => reject(new Error('WS failed to connect'))
+      })
+      ws.onmessage = (event) => {
+        received.push(JSON.parse(String(event.data)) as ServerMessage)
+      }
+      const send = (msg: ClientMessage) => ws.send(JSON.stringify(msg))
+
+      // Boot ACP session
+      send({ type: 'user_message', content: 'Boot' })
+      await waitUntil(() => received.some(m => m.type === 'message_complete'))
+
+      // Regression 1: Active turn emits mode-only config_option_update while a deferred switch is queued -> must NOT clobber deferred switch
+      const completeBeforeModeTurn = received.filter(m => m.type === 'message_complete').length
+      const appliedBeforeModeTurn = received.filter(m => m.type === 'runtime_config_applied').length
+      send({ type: 'user_message', content: 'Work [slow-turn-mode-update]' })
+      await waitUntil(() => conversationService.isAntigravityResponding(sessionId))
+      send({
+        type: 'set_runtime_config',
+        providerId: ANTIGRAVITY_PROVIDER_ID,
+        modelId: 'gemini-3.8-flash',
+        effortLevel: 'medium',
+      })
+      await waitUntil(() => received.filter(m => m.type === 'message_complete').length > completeBeforeModeTurn)
+      await waitUntil(() => received.filter(m => m.type === 'runtime_config_applied').length > appliedBeforeModeTurn)
+      const afterModeApplied = received.filter(m => m.type === 'runtime_config_applied').at(-1) as { modelId?: string; effortLevel?: string }
+      expect(afterModeApplied.modelId).toBe('gemini-3.8-flash')
+      expect(afterModeApplied.effortLevel).toBe('medium')
+
+      // Regression 2: Deferred switch to an unavailable model fails -> rolls back runtimeOverrides/disk, broadcasts live config, notifies newly connected WS, and retry still errors
+      const ws2Received: ServerMessage[] = []
+      const ws2 = new WebSocket(`${wsBaseUrl}/ws/${sessionId}`)
+      await new Promise<void>((resolve, reject) => {
+        ws2.onopen = () => resolve()
+        ws2.onerror = () => reject(new Error('WS2 failed to connect'))
+      })
+      ws2.onmessage = (event) => {
+        ws2Received.push(JSON.parse(String(event.data)) as ServerMessage)
+      }
+
+      const completeBeforeFailSwitch = received.filter(m => m.type === 'message_complete').length
+      const errorsBeforeFailSwitch = ws2Received.filter(m => m.type === 'error').length
+      send({ type: 'user_message', content: 'Work [slow-turn]' })
+      await waitUntil(() => conversationService.isAntigravityResponding(sessionId))
+      send({
+        type: 'set_runtime_config',
+        providerId: ANTIGRAVITY_PROVIDER_ID,
+        modelId: 'nonexistent-model-v1518',
+        effortLevel: 'low',
+      })
+      await waitUntil(() => received.filter(m => m.type === 'message_complete').length > completeBeforeFailSwitch)
+      await waitUntil(() => ws2Received.filter(m => m.type === 'error').length > errorsBeforeFailSwitch)
+      const rollbackApplied = ws2Received.filter(m => m.type === 'runtime_config_applied').at(-1) as { modelId?: string; effortLevel?: string }
+      expect(rollbackApplied.modelId).toBe('gemini-3.8-flash')
+      expect(rollbackApplied.effortLevel).toBe('medium')
+
+      // Retrying the same unavailable model must still return an error (not hit stale prevOverride === nextOverride early return)
+      const errorsBeforeRetry = received.filter(m => m.type === 'error').length
+      send({
+        type: 'set_runtime_config',
+        providerId: ANTIGRAVITY_PROVIDER_ID,
+        modelId: 'nonexistent-model-v1518',
+        effortLevel: 'low',
+      })
+      await waitUntil(() => received.filter(m => m.type === 'error').length > errorsBeforeRetry)
+      ws2.close()
+
+      // Regression 4 & dedup: subagent update_steps must NOT project as root TodoWrite, and identical plan after root update_steps is deduplicated
+      const completeBeforeSubSteps = received.filter(m => m.type === 'message_complete').length
+      const todosBeforeSubSteps = received.filter(m => m.type === 'tool_use_complete' && m.toolName === 'TodoWrite').length
+      send({ type: 'user_message', content: 'Check [subagent-steps-and-dup-plan]' })
+      await waitUntil(() => received.filter(m => m.type === 'message_complete').length > completeBeforeSubSteps)
+      const newTodos = received.filter(m => m.type === 'tool_use_complete' && m.toolName === 'TodoWrite').slice(todosBeforeSubSteps)
+      expect(newTodos).toHaveLength(1)
+      expect((newTodos[0] as { input?: { todos?: Array<{ content: string }> } }).input?.todos?.map(t => t.content)).toEqual([
+        'Shared step A',
+        'Shared step B',
+      ])
+      const subStepsRaw = received.find(m => m.type === 'tool_use_complete' && m.toolUseId === 'child-conv-7777:call_steps_sub') as { toolName?: string } | undefined
+      expect(subStepsRaw?.toolName).not.toBe('TodoWrite')
+
+      // Regression 6: Subagent permission wait time (~180ms) must NOT be counted into duration_api_ms / decode_ms
+      const completeBeforePermPause = received.filter(m => m.type === 'message_complete').length
+      send({ type: 'user_message', content: 'Check [subagent-perm-pause]' })
+      await waitUntil(() => received.some(m => m.type === 'permission_request' && m.toolUseId === 'child-conv-8888:call_cmd_1'))
+      const pausePerm = received.find(m => m.type === 'permission_request' && m.toolUseId === 'child-conv-8888:call_cmd_1') as { requestId: string }
+      await new Promise(resolve => setTimeout(resolve, 180))
+      send({ type: 'permission_response', requestId: pausePerm.requestId, allowed: true })
+      await waitUntil(() => received.filter(m => m.type === 'message_complete').length > completeBeforePermPause)
+      const permPauseComplete = received.filter(m => m.type === 'message_complete').at(-1) as {
+        timing?: { duration_ms?: number; duration_api_ms?: number; decode_ms?: number }
+      }
+      expect(permPauseComplete.timing?.duration_ms ?? 0).toBeGreaterThanOrEqual(180)
+      expect(permPauseComplete.timing?.duration_api_ms ?? 0).toBeLessThan(150)
+
+      // Regression 3: ACP plan synthetic tool_use IDs remain globally unique across separate AntigravityConversation instances
+      const makeStubAcp = () => {
+        let onMessage: ((method: string, params: Record<string, unknown>, id?: string | number) => void) | undefined
+        const acpStub = {
+          sessionId: 'native-plan-uniq-1',
+          modelId: 'gemini-4-neon',
+          effortLevel: 'high',
+          permissionMode: 'default',
+          launchedWithBypassPermissions: false,
+          supportsImages: true,
+          initialAvailableCommands: [],
+          isOpen: true,
+          set onMessage(handler: typeof onMessage) { onMessage = handler },
+          prompt: async () => {
+            onMessage?.('session/update', {
+              sessionId: 'native-plan-uniq-1',
+              update: { sessionUpdate: 'plan', entries: [{ content: 'Step 1', status: 'in_progress' }] },
+            })
+            return { stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 5 } }
+          },
+          cancel: () => true,
+          reply: () => true,
+          end: () => {},
+          close: () => {},
+          drained: Promise.resolve(),
+        }
+        return acpStub
+      }
+      const planIds: string[] = []
+      for (let i = 0; i < 2; i++) {
+        const emitted: Array<Record<string, unknown>> = []
+        const conv = new AntigravityConversation(
+          makeStubAcp() as never,
+          frame => emitted.push(frame),
+          async () => {},
+        )
+        conv.send([{ type: 'text', text: `plan turn ${i}` }], `u-plan-${i}`)
+        await conv.pendingTurnCompletion
+        const todoMsg = emitted.find(
+          f => f.type === 'assistant' && Array.isArray((f.message as { content?: unknown[] })?.content) &&
+            ((f.message as { content: Array<{ name?: string }> }).content[0]?.name === 'TodoWrite'),
+        ) as { message?: { content?: Array<{ id?: string }> } } | undefined
+        const id = todoMsg?.message?.content?.[0]?.id
+        expect(typeof id).toBe('string')
+        planIds.push(id!)
+      }
+      expect(planIds[0]).not.toBe(planIds[1])
+
+      ws.close()
+    } finally {
+      await conversationService.stopAllSessionsAndWait(2_000)
+      server.stop(true)
+    }
+  }, 20_000)
+
+  test('records per-turn file changes and frozen diffs across multiple Antigravity ACP turns while keeping rewind blocked', async () => {
+    const repoDir = join(sandboxDir, `agy-multiturn-repo-${crypto.randomUUID().slice(0, 8)}`)
+    await mkdir(repoDir, { recursive: true })
+    const runGit = async (args: string[]) => {
+      const proc = Bun.spawn(['git', ...args], {
+        cwd: repoDir,
+        stdin: 'ignore',
+        stdout: 'pipe',
+        stderr: 'pipe',
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: 'Test Author',
+          GIT_AUTHOR_EMAIL: 'test@example.com',
+          GIT_COMMITTER_NAME: 'Test Author',
+          GIT_COMMITTER_EMAIL: 'test@example.com',
+        },
+      })
+      expect(await proc.exited).toBe(0)
+    }
+    await runGit(['init', '-b', 'main'])
+    await writeFile(join(repoDir, 'app.ts'), 'export const version = 1\n', 'utf8')
+    await runGit(['add', 'app.ts'])
+    await runGit(['commit', '-m', 'init'])
+
+    const fake = await installFakeAgy(sandboxDir, 'ready')
+    process.env.PATH = `${fake.binDir}:/usr/bin:/bin`
+    const server = startServer(0, '127.0.0.1')
+    const baseUrl = `http://127.0.0.1:${server.port}`
+    try {
+      const createRes = await fetch(`${baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          workDir: repoDir,
+          providerId: ANTIGRAVITY_PROVIDER_ID,
+          modelId: ANTIGRAVITY_DEFAULT_MODEL,
+          effortLevel: 'high',
+          permissionMode: 'default',
+        }),
+      })
+      expect(createRes.status).toBe(201)
+      const { sessionId } = await createRes.json() as { sessionId: string }
+
+      const ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws/${encodeURIComponent(sessionId)}`)
+      const received: Record<string, unknown>[] = []
+      await new Promise<void>((resolve, reject) => {
+        ws.addEventListener('open', () => resolve())
+        ws.addEventListener('error', reject)
+      })
+      ws.addEventListener('message', (event) => {
+        try { received.push(JSON.parse(String(event.data)) as Record<string, unknown>) } catch { /* ignore */ }
+      })
+      const send = (payload: Record<string, unknown>) => ws.send(JSON.stringify(payload))
+
+      // Turn 1: edit_file (with late diff on tool_call_update) + write_file
+      send({ type: 'user_message', content: '[real-file-edits-1]' })
+      await waitUntil(() => received.filter(m => m.type === 'message_complete').length >= 1)
+
+      // Turn 2: shell command creates generated.txt
+      send({ type: 'user_message', content: '[real-file-edits-2]' })
+      await waitUntil(() => received.filter(m => m.type === 'message_complete').length >= 2)
+
+      // Fetch per-turn checkpoints via HTTP API
+      const cpRes = await fetch(`${baseUrl}/api/sessions/${encodeURIComponent(sessionId)}/turn-checkpoints`)
+      expect(cpRes.status).toBe(200)
+      const { checkpoints } = await cpRes.json() as {
+        checkpoints: Array<{
+          target: { targetUserMessageId: string; userMessageIndex: number }
+          code: { available: boolean; filesChanged: string[]; insertions: number; deletions: number }
+          restoreAvailable: boolean
+        }>
+      }
+      expect(checkpoints).toHaveLength(2)
+      expect(checkpoints[0]!.restoreAvailable).toBe(false)
+      expect(checkpoints[0]!.code.available).toBe(true)
+      expect(checkpoints[0]!.code.filesChanged.sort()).toEqual([
+        join(repoDir, 'app.ts'),
+        join(repoDir, 'helper.ts'),
+      ].sort())
+      expect(checkpoints[0]!.code.insertions).toBe(3)
+      expect(checkpoints[0]!.code.deletions).toBe(1)
+
+      expect(checkpoints[1]!.restoreAvailable).toBe(false)
+      expect(checkpoints[1]!.code.available).toBe(true)
+      expect(checkpoints[1]!.code.filesChanged).toEqual([join(repoDir, 'generated.txt')])
+      expect(checkpoints[1]!.code.insertions).toBe(1)
+      expect(checkpoints[1]!.code.deletions).toBe(0)
+
+      // Verify frozen per-turn diff endpoint for Turn 1 app.ts and Turn 2 generated.txt
+      const turn1DiffRes = await fetch(
+        `${baseUrl}/api/sessions/${encodeURIComponent(sessionId)}/turn-checkpoints/diff?frozen=true&targetUserMessageId=${encodeURIComponent(checkpoints[0]!.target.targetUserMessageId)}&path=app.ts`,
+      )
+      expect(turn1DiffRes.status).toBe(200)
+      const turn1Diff = await turn1DiffRes.json() as { state: string; diff?: string }
+      expect(turn1Diff.state).toBe('ok')
+      expect(turn1Diff.diff).toContain('-export const version = 1')
+      expect(turn1Diff.diff).toContain('+export const version = 2')
+      expect(turn1Diff.diff).toContain('+export const ready = true')
+
+      const turn2DiffRes = await fetch(
+        `${baseUrl}/api/sessions/${encodeURIComponent(sessionId)}/turn-checkpoints/diff?frozen=true&targetUserMessageId=${encodeURIComponent(checkpoints[1]!.target.targetUserMessageId)}&path=generated.txt`,
+      )
+      expect(turn2DiffRes.status).toBe(200)
+      const turn2Diff = await turn2DiffRes.json() as { state: string; diff?: string }
+      expect(turn2Diff.state).toBe('ok')
+      expect(turn2Diff.diff).toContain('+generated by shell')
+
+      // Verify session usage snapshot tracks accumulated line changes
+      const inspRes = await fetch(`${baseUrl}/api/sessions/${encodeURIComponent(sessionId)}/inspection?summaryOnly=1`)
+      expect(inspRes.status).toBe(200)
+      const inspBody = await inspRes.json() as { usage?: { totalLinesAdded?: number; totalLinesRemoved?: number } }
+      expect(inspBody.usage?.totalLinesAdded).toBe(4)
+      expect(inspBody.usage?.totalLinesRemoved).toBe(1)
+
+      // Verify rewind endpoint remains blocked with 409 for Antigravity
+      const rewindRes = await fetch(`${baseUrl}/api/sessions/${encodeURIComponent(sessionId)}/rewind`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ targetUserMessageId: checkpoints[0]!.target.targetUserMessageId }),
+      })
+      expect(rewindRes.status).toBe(409)
+
+      ws.close()
+      expect((await fake.readWire()).some(w => w.method === 'session/prompt')).toBe(true)
+    } finally {
+      await conversationService.stopAllSessionsAndWait(2_000)
+      server.stop(true)
+    }
+  }, 20_000)
+
+  test('cross-feature: switching a pending Antigravity fork to Orchestrator before first turn preserves fork seed and drops stale effortLevel', async () => {
+    const fake = await installFakeAgy(sandboxDir, 'v1518')
+    process.env.PATH = `${fake.binDir}:/usr/bin:/bin`
+    const workDir = join(sandboxDir, 'ws-fork-orchestrator')
+    await mkdir(workDir, { recursive: true })
+    const server = startServer(0, '127.0.0.1')
+    const baseUrl = `http://127.0.0.1:${server.port}`
+    const wsBaseUrl = `ws://127.0.0.1:${server.port}`
+
+    try {
+      const createRes = await fetch(`${baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          workDir,
+          providerId: ANTIGRAVITY_PROVIDER_ID,
+          modelId: 'gemini-4-neon',
+          effortLevel: 'high',
+          permissionMode: 'default',
+        }),
+      })
+      expect(createRes.status).toBe(201)
+      const { sessionId: sourceId } = await createRes.json() as { sessionId: string }
+
+      const sourceWs = new WebSocket(`${wsBaseUrl}/ws/${sourceId}`)
+      const sourceReceived: ServerMessage[] = []
+      await new Promise<void>((resolve, reject) => {
+        sourceWs.onopen = () => resolve()
+        sourceWs.onerror = () => reject(new Error('Source WS failed'))
+      })
+      sourceWs.onmessage = (e) => sourceReceived.push(JSON.parse(String(e.data)) as ServerMessage)
+      sourceWs.send(JSON.stringify({ type: 'user_message', content: 'Remember secret token ORCH-FORK-42' }))
+      await waitUntil(() => sourceReceived.some(m => m.type === 'message_complete'))
+      sourceWs.close()
+
+      const msgsRes = await fetch(`${baseUrl}/api/sessions/${encodeURIComponent(sourceId)}/messages`)
+      expect(msgsRes.status).toBe(200)
+      const msgsBody = await msgsRes.json() as { messages: Array<{ id?: string; type?: string }> }
+      const turn1Assistant = msgsBody.messages.find(m => m.type === 'assistant' && typeof m.id === 'string')
+      expect(turn1Assistant?.id).toBeDefined()
+
+      const forkRes = await fetch(`${baseUrl}/api/sessions/${encodeURIComponent(sourceId)}/branch`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ targetMessageId: turn1Assistant!.id }),
+      })
+      expect(forkRes.status).toBe(201)
+      const { sessionId: forkId } = await forkRes.json() as { sessionId: string }
+
+      const forkWs = new WebSocket(`${wsBaseUrl}/ws/${forkId}`)
+      const forkReceived: ServerMessage[] = []
+      await new Promise<void>((resolve, reject) => {
+        forkWs.onopen = () => resolve()
+        forkWs.onerror = () => reject(new Error('Fork WS failed'))
+      })
+      forkWs.onmessage = (e) => forkReceived.push(JSON.parse(String(e.data)) as ServerMessage)
+
+      // Switch to Orchestrator before first turn while fork seed is still pending
+      forkWs.send(JSON.stringify({
+        type: 'set_runtime_config',
+        providerId: ANTIGRAVITY_PROVIDER_ID,
+        modelId: 'gemini-pro-orchestrator-neon',
+        effortLevel: 'high',
+      }))
+      await waitUntil(() => forkReceived.some(m => m.type === 'runtime_config_applied'))
+      const launchBeforeSend = await sessionService.getSessionLaunchInfo(forkId)
+      expect(launchBeforeSend?.antigravityForkSeedPending).toBe(true)
+
+      forkWs.send(JSON.stringify({ type: 'user_message', content: 'Continue on Orchestrator' }))
+      await waitUntil(() => forkReceived.some(m => m.type === 'message_complete'))
+      expect(forkReceived.filter(m => m.type === 'error')).toHaveLength(0)
+
+      const launchAfterSend = await sessionService.getSessionLaunchInfo(forkId)
+      expect(launchAfterSend?.antigravityForkSeedPending).toBeUndefined()
+      expect(launchAfterSend?.runtimeModelId).toBe('gemini-pro-orchestrator-neon')
+      expect(launchAfterSend?.effortLevel).toBeUndefined()
+
+      const wire = await fake.readWire()
+      const prompts = wire.filter(w => w.method === 'session/prompt')
+      const forkPromptText = ((prompts.at(-1)?.params?.prompt ?? []) as Array<{ text?: string }>).map(b => b.text ?? '').join('\n')
+      expect(forkPromptText).toContain('ORCH-FORK-42')
+      expect(forkPromptText).toContain('Continue on Orchestrator')
+
+      forkWs.close()
+    } finally {
+      await conversationService.stopAllSessionsAndWait(2_000)
+      server.stop(true)
+    }
+  }, 20_000)
+
+  test('bridges async invoke_subagent lifecycle, flushes idle interim text with accurate subagent duration, and preserves detached tool_call turns', async () => {
+    const appDataDir = join(sandboxDir, 'agy-subagent-lifecycle-appdata')
+    const parentSessionId = 'native-subagent-life-1'
+    const childId = 'child-reviewer-life-1'
+    const parentSubagentsDir = join(appDataDir, 'brain', parentSessionId, '.system_generated', 'subagents')
+    const childLogsDir = join(appDataDir, 'brain', childId, '.system_generated', 'logs')
+    await mkdir(parentSubagentsDir, { recursive: true })
+    await mkdir(childLogsDir, { recursive: true })
+
+    await writeFile(
+      join(parentSubagentsDir, `${childId}.json`),
+      JSON.stringify({
+        conversationId: childId,
+        subagentDescriptor: { typeName: 'research', role: 'Independent Code Reviewer' },
+        state: 'SUBAGENT_STATE_ALIVE',
+        spawnStepIndex: 10,
+        workspaceUris: ['file:///tmp/fake'],
+      }),
+      'utf8',
+    )
+
+    const childTranscriptPath = join(childLogsDir, 'transcript.jsonl')
+    await writeFile(
+      childTranscriptPath,
+      [
+        JSON.stringify({ step_index: 0, type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-11-28T07:48:03Z', content: 'Review diff' }),
+        JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-11-28T07:48:04Z',
+          model: 'gemini-3.5-pro-high',
+          input_tokens: 1000,
+          output_tokens: 100,
+          tool_calls: [{ id: 'c1', name: 'read_file', args: { Path: '"/tmp/a.ts"' } }],
+        }),
+        JSON.stringify({ step_index: 2, type: 'GENERIC', status: 'DONE', created_at: '2026-11-28T07:48:05Z', content: 'Showing lines 1-20' }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+
+    let onMessage: ((method: string, params: Record<string, unknown>, id?: string | number) => void) | undefined
+    let resolvePrompt: ((result: Record<string, unknown>) => void) | undefined
+    const acpStub = {
+      sessionId: parentSessionId,
+      modelId: 'gemini-3.5-pro-high',
+      effortLevel: 'high',
+      permissionMode: 'default',
+      launchedWithBypassPermissions: false,
+      supportsImages: true,
+      initialAvailableCommands: [],
+      isOpen: true,
+      drained: new Promise<void>(() => {}),
+      set onMessage(handler: typeof onMessage) { onMessage = handler },
+      get onMessage() { return onMessage },
+      prompt: () => new Promise<Record<string, unknown>>(resolve => { resolvePrompt = resolve }),
+      cancel: () => true,
+      reply: () => true,
+      end: () => {},
+      close: () => {},
+      syncConfigOptionsFromResponse: () => {},
+    } as unknown as AntigravityAcp
+
+    const emittedCli: Array<Record<string, unknown>> = []
+    const emittedWs: ServerMessage[] = []
+    const persisted: Array<Record<string, unknown>> = []
+    const wsSessionId = 'ws-subagent-life-1'
+    const conv = new AntigravityConversation(
+      acpStub,
+      (msg) => {
+        emittedCli.push(msg)
+        emittedWs.push(...translateCliMessage(msg, wsSessionId))
+      },
+      async (entries) => { persisted.push(...entries) },
+      {
+        antigravityAppDataDir: appDataDir,
+        subagentPollIntervalMs: 30,
+        subagentWaitFlushMs: 80,
+      },
+    )
+
+    // Bad Case 1: invoke_subagent async launch + idle interim text flush + live progress + completion
+    expect(conv.send([{ type: 'text', text: '/ajiang-review' }], 'u-life-1')).toBe(true)
+    await new Promise(resolve => setTimeout(resolve, 10))
+    onMessage?.('session/update', {
+      sessionId: parentSessionId,
+      update: {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'call_review_sub_1',
+        name: 'invoke_subagent',
+        title: 'Run invoke_subagent',
+        status: 'in_progress',
+        rawInput: { TypeName: 'research', Role: 'Independent Code Reviewer', Prompt: 'Review diff' },
+      },
+    })
+    onMessage?.('session/update', {
+      sessionId: parentSessionId,
+      update: {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'call_review_sub_1',
+        status: 'completed',
+        content: [{ type: 'text', text: `Created the following subagent:\n{"conversationId":"${childId}"}` }],
+      },
+    })
+
+    // 1. tool_result marks async launch and immediately emits task_started
+    const launchResult = emittedWs.find(m => m.type === 'tool_result' && m.toolUseId === 'call_review_sub_1') as Extract<ServerMessage, { type: 'tool_result' }> | undefined
+    expect(String(launchResult?.content)).toContain('Async agent launched successfully.')
+    expect(String(launchResult?.content)).toContain(`agentId: ${childId}`)
+    expect(emittedWs.some(m => m.type === 'system_notification' && m.subtype === 'task_started' && (m.data as Record<string, unknown>)?.tool_use_id === 'call_review_sub_1')).toBe(true)
+
+    // 2. Parent sends interim waiting message and goes silent -> poller detects task_progress and flushes chunk with flushStream
+    onMessage?.('session/update', {
+      sessionId: parentSessionId,
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '已交给独立审查 Agent，等待返回。' } },
+    })
+
+    await waitUntil(() => emittedWs.some(m => m.type === 'system_notification' && m.subtype === 'task_progress'))
+    await waitUntil(() => emittedWs.some(m => m.type === 'status' && m.flushStream === true))
+    expect(persisted.some(e => JSON.stringify(e).includes('已交给独立审查 Agent，等待返回。'))).toBe(true)
+
+    // Let subagent wait accumulate before completing on disk
+    await new Promise(resolve => setTimeout(resolve, 120))
+    await writeFile(
+      childTranscriptPath,
+      [
+        JSON.stringify({ step_index: 0, type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-11-28T07:48:03Z', content: 'Review diff' }),
+        JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-11-28T07:48:04Z',
+          model: 'gemini-3.5-pro-high',
+          input_tokens: 1000,
+          output_tokens: 100,
+          tool_calls: [{ id: 'c1', name: 'read_file', args: { Path: '"/tmp/a.ts"' } }],
+        }),
+        JSON.stringify({ step_index: 2, type: 'GENERIC', status: 'DONE', created_at: '2026-11-28T07:48:05Z', content: 'Showing lines 1-20' }),
+        JSON.stringify({
+          step_index: 3,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-11-28T07:55:12Z',
+          model: 'gemini-3.5-pro-high',
+          input_tokens: 2000,
+          output_tokens: 400,
+          tool_calls: [{ id: 'c2', name: 'send_message', args: { Message: '"Found 1 real issue"', Recipient: `"${parentSessionId}"` } }],
+        }),
+        JSON.stringify({ step_index: 4, type: 'GENERIC', status: 'DONE', created_at: '2026-11-28T07:56:52Z', content: `Message sent to "${parentSessionId}".` }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+
+    await waitUntil(() => emittedWs.some(m => m.type === 'system_notification' && m.subtype === 'task_notification'))
+    const taskNotif = emittedWs.find(m => m.type === 'system_notification' && m.subtype === 'task_notification') as Extract<ServerMessage, { type: 'system_notification' }>
+    const taskNotifData = taskNotif.data as Record<string, unknown>
+    expect(taskNotifData?.status).toBe('completed')
+    expect(taskNotifData?.result).toBe('Found 1 real issue')
+    expect(taskNotifData?.task_id).toBe(childId)
+    expect(typeof taskNotifData?.uuid).toBe('string')
+    // Task notifications are persisted by ws/handler.ts (persistCliTaskNotification), not double-appended here
+    expect(persisted.some(e => e.type === 'cc-haha-task-notification')).toBe(false)
+
+    // Parent wakes up, reads a file, outputs summary, and resolves prompt with aggregated subagent usage
+    onMessage?.('session/update', {
+      sessionId: parentSessionId,
+      update: { sessionUpdate: 'tool_call', toolCallId: 'call_parent_verify', name: 'read_file', title: 'Read a.ts', status: 'in_progress', rawInput: { Path: '/tmp/a.ts' } },
+    })
+    onMessage?.('session/update', {
+      sessionId: parentSessionId,
+      update: { sessionUpdate: 'tool_call_update', toolCallId: 'call_parent_verify', status: 'completed', content: [{ type: 'text', text: 'ok' }] },
+    })
+    onMessage?.('session/update', {
+      sessionId: parentSessionId,
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '核实完成，共 1 个问题。' } },
+    })
+    resolvePrompt?.({ stopReason: 'end_turn', usage: { inputTokens: 8000, outputTokens: 1500 } })
+    await conv.pendingTurnCompletion
+
+    const turn1Result = emittedCli.find(m => m.type === 'result') as { duration_api_ms?: number; decode_ms?: number }
+    // Both duration_api_ms and decode_ms must include the silent background subagent wait (~120ms+)
+    expect(turn1Result.duration_api_ms ?? 0).toBeGreaterThanOrEqual(100)
+    expect(turn1Result.decode_ms ?? 0).toBeGreaterThanOrEqual(100)
+
+    // Bad Case 2: Detached wakeup starting with tool_call must NOT drop tool_use_complete or prematurely close before summary + usage_update
+    const wsBeforeDetached = emittedWs.length
+    onMessage?.('session/update', {
+      sessionId: parentSessionId,
+      update: { sessionUpdate: 'tool_call', toolCallId: 'call_detached_read', name: 'read_file', title: 'Read b.ts', status: 'in_progress', rawInput: { Path: '/tmp/b.ts' } },
+    })
+    onMessage?.('session/update', {
+      sessionId: parentSessionId,
+      update: { sessionUpdate: 'tool_call_update', toolCallId: 'call_detached_read', status: 'completed', content: [{ type: 'text', text: 'b contents' }] },
+    })
+    await new Promise(resolve => setTimeout(resolve, 40))
+
+    const wsAfterDetachedRead = emittedWs.slice(wsBeforeDetached)
+    expect(wsAfterDetachedRead.some(m => m.type === 'tool_use_complete' && m.toolUseId === 'call_detached_read')).toBe(true)
+    expect(wsAfterDetachedRead.some(m => m.type === 'tool_result' && m.toolUseId === 'call_detached_read')).toBe(true)
+    expect(wsAfterDetachedRead.some(m => m.type === 'message_complete')).toBe(false)
+    expect(conv.isResponding).toBe(true)
+
+    onMessage?.('session/update', {
+      sessionId: parentSessionId,
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '脱离唤醒核实结论。' } },
+    })
+    onMessage?.('session/update', {
+      sessionId: parentSessionId,
+      update: { sessionUpdate: 'usage_update', used: 12000, size: 200000 },
+    })
+    await conv.pendingTurnCompletion
+
+    const wsAfterDetachedAll = emittedWs.slice(wsBeforeDetached)
+    expect(wsAfterDetachedAll.filter(m => m.type === 'message_complete')).toHaveLength(1)
+    expect(wsAfterDetachedAll.some(m => m.type === 'content_delta' && m.text === '脱离唤醒核实结论。')).toBe(true)
+
+    // Review regressions: late childId keeps task_id immutable AND recoverable mid-run GENERIC ERROR does not fail an ALIVE subagent
+    const lateChildId = 'child-late-recover-2'
+    const lateChildLogsDir = join(appDataDir, 'brain', lateChildId, '.system_generated', 'logs')
+    await mkdir(lateChildLogsDir, { recursive: true })
+    const lateChildTranscriptPath = join(lateChildLogsDir, 'transcript.jsonl')
+    const emittedBeforeLate = emittedWs.length
+
+    expect(conv.send([{ type: 'text', text: 'Run second review' }], 'u-life-2')).toBe(true)
+    await new Promise(resolve => setTimeout(resolve, 10))
+    onMessage?.('session/update', {
+      sessionId: parentSessionId,
+      update: {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'call_late_sub_2',
+        name: 'invoke_subagent',
+        title: 'Run invoke_subagent',
+        status: 'in_progress',
+        rawInput: { TypeName: 'research', Role: 'Recovery Reviewer', Prompt: 'Check recovery' },
+      },
+    })
+    // Completes before registry file exists -> task_id falls back to toolUseId ('call_late_sub_2')
+    onMessage?.('session/update', {
+      sessionId: parentSessionId,
+      update: {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'call_late_sub_2',
+        status: 'completed',
+        content: [],
+      },
+    })
+
+    // Registry and mid-run transcript with a recoverable GENERIC ERROR appear after launch
+    await writeFile(
+      join(parentSubagentsDir, `${lateChildId}.json`),
+      JSON.stringify({
+        conversationId: lateChildId,
+        subagentDescriptor: { typeName: 'research', role: 'Recovery Reviewer' },
+        state: 'SUBAGENT_STATE_ALIVE',
+        spawnStepIndex: 20,
+        workspaceUris: ['file:///tmp/fake'],
+      }),
+      'utf8',
+    )
+    await writeFile(
+      lateChildTranscriptPath,
+      [
+        JSON.stringify({ step_index: 0, type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-11-28T08:00:00Z', content: 'Check recovery' }),
+        JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-11-28T08:00:01Z',
+          tool_calls: [{ id: 'rc1', name: 'run_command', args: { CommandLine: '"rg missing"' } }],
+        }),
+        JSON.stringify({ step_index: 2, type: 'GENERIC', status: 'ERROR', created_at: '2026-11-28T08:00:02Z', content: 'Command exited with code 1.' }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+
+    await waitUntil(() => emittedWs.slice(emittedBeforeLate).some(m => m.type === 'system_notification' && m.subtype === 'task_progress'))
+    // Must NOT have failed on the recoverable GENERIC ERROR while SUBAGENT_STATE_ALIVE
+    expect(emittedWs.slice(emittedBeforeLate).some(m => m.type === 'system_notification' && m.subtype === 'task_notification')).toBe(false)
+
+    // Subagent recovers and finishes via send_message
+    await writeFile(
+      lateChildTranscriptPath,
+      [
+        JSON.stringify({ step_index: 0, type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-11-28T08:00:00Z', content: 'Check recovery' }),
+        JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-11-28T08:00:01Z',
+          tool_calls: [{ id: 'rc1', name: 'run_command', args: { CommandLine: '"rg missing"' } }],
+        }),
+        JSON.stringify({ step_index: 2, type: 'GENERIC', status: 'ERROR', created_at: '2026-11-28T08:00:02Z', content: 'Command exited with code 1.' }),
+        JSON.stringify({
+          step_index: 3,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-11-28T08:00:03Z',
+          tool_calls: [{ id: 'sm2', name: 'send_message', args: { Message: '"Recovered cleanly"', Recipient: `"${parentSessionId}"` } }],
+        }),
+        JSON.stringify({ step_index: 4, type: 'GENERIC', status: 'DONE', created_at: '2026-11-28T08:00:04Z', content: `Message sent to "${parentSessionId}".` }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+
+    await waitUntil(() => emittedWs.slice(emittedBeforeLate).some(m => m.type === 'system_notification' && m.subtype === 'task_notification'))
+    const lateEvents = emittedWs.slice(emittedBeforeLate)
+    const lateStarted = lateEvents.find(m => m.type === 'system_notification' && m.subtype === 'task_started') as Extract<ServerMessage, { type: 'system_notification' }>
+    const lateProgress = lateEvents.find(m => m.type === 'system_notification' && m.subtype === 'task_progress') as Extract<ServerMessage, { type: 'system_notification' }>
+    const lateDone = lateEvents.find(m => m.type === 'system_notification' && m.subtype === 'task_notification') as Extract<ServerMessage, { type: 'system_notification' }>
+    // Immutable task_id across all lifecycle events prevents activeBackgroundTaskIds leaks on reconnect
+    expect((lateStarted.data as Record<string, unknown>)?.task_id).toBe('call_late_sub_2')
+    expect((lateProgress.data as Record<string, unknown>)?.task_id).toBe('call_late_sub_2')
+    expect((lateDone.data as Record<string, unknown>)?.task_id).toBe('call_late_sub_2')
+    expect((lateDone.data as Record<string, unknown>)?.status).toBe('completed')
+    expect((lateDone.data as Record<string, unknown>)?.result).toBe('Recovered cleanly')
+
+    resolvePrompt?.({ stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 20 } })
+    await conv.pendingTurnCompletion
+  })
+
+  test('persists incrementally without HoL blocking, preserves stable UUIDs across idle chunk checkpoints and sparse Edit enrichment, and reuses O(1) append target in sessionService', async () => {
+    const workDir = join(sandboxDir, 'work-inc-o1')
+    await mkdir(workDir, { recursive: true })
+    const { sessionId } = await sessionService.createSession(workDir)
+    await sessionService.appendSessionMetadata(sessionId, {
+      workDir,
+      runtimeProviderId: ANTIGRAVITY_PROVIDER_ID,
+      runtimeModelId: 'gemini-4-neon',
+      nativeSessionId: 'native-incremental-1',
+    })
+
+    let onMessage: ((method: string, params: Record<string, unknown>, id?: number | string) => void) | undefined
+    let resolvePrompt: ((value: Record<string, unknown>) => void) | undefined
+    const emitted: Array<Record<string, unknown>> = []
+    const appended: Array<Record<string, unknown>> = []
+    let launchInfoLookups = 0
+    const origGetLaunchInfo = sessionService.getSessionLaunchInfo.bind(sessionService)
+    sessionService.getSessionLaunchInfo = async (id: string) => {
+      if (id === sessionId) launchInfoLookups += 1
+      return origGetLaunchInfo(id)
+    }
+
+    const fakeAcp = {
+      sessionId: 'native-incremental-1',
+      modelId: 'gemini-4-neon',
+      supportsImages: true,
+      isOpen: true,
+      initialAvailableCommands: [],
+      launchedWithBypassPermissions: false,
+      permissionMode: 'bypassPermissions' as const,
+      drained: Promise.resolve(),
+      set onMessage(fn: ((method: string, params: Record<string, unknown>, id?: number | string) => void) | undefined) {
+        onMessage = fn
+      },
+      get onMessage() {
+        return onMessage
+      },
+      prompt() {
+        return new Promise<Record<string, unknown>>(resolve => {
+          resolvePrompt = resolve
+        })
+      },
+      reply: () => true,
+      cancel: () => true,
+      end: () => {},
+      close: () => {},
+    }
+
+    try {
+      const conv = new AntigravityConversation(
+        fakeAcp as unknown as ConstructorParameters<typeof AntigravityConversation>[0],
+        msg => emitted.push(msg),
+        async entries => {
+          appended.push(...entries)
+          await sessionService.appendAntigravityMessages(sessionId, 'native-incremental-1', entries, () => true)
+        },
+        { incrementalFlushMs: 25, chunkIdleFlushMs: 45 },
+      )
+
+      expect(conv.send([{ type: 'text', text: 'Long running task' }], 'u-inc-1')).toBe(true)
+      await waitUntil(() => resolvePrompt !== undefined)
+
+      // 1. Thinking + Read tool call & result flush mid-turn via batched timer
+      onMessage?.('session/update', {
+        sessionId: 'native-incremental-1',
+        update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Inspecting files first.' } },
+      })
+      onMessage?.('session/update', {
+        sessionId: 'native-incremental-1',
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'call_read_1',
+          name: 'read_file',
+          status: 'in_progress',
+          title: 'Read README.md',
+          rawInput: { Path: '/repo/README.md' },
+        },
+      })
+      onMessage?.('session/update', {
+        sessionId: 'native-incremental-1',
+        update: {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'call_read_1',
+          status: 'completed',
+          content: [{ type: 'content', content: { type: 'text', text: '# Hello' } }],
+        },
+      })
+
+      await waitUntil(() => appended.some(e =>
+        e.type === 'user' &&
+        Array.isArray((e.message as { content?: unknown[] })?.content) &&
+        (e.message as { content: Array<Record<string, unknown>> }).content[0]?.tool_use_id === 'call_read_1',
+      ))
+      expect(conv.isResponding).toBe(true)
+
+      // 2. Sparse Edit must NOT head-of-line block subsequent steps from flushing mid-turn,
+      //    and when it later completes it enriches under the SAME UUID.
+      onMessage?.('session/update', {
+        sessionId: 'native-incremental-1',
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'call_sparse_edit',
+          name: 'edit_file',
+          kind: 'edit',
+          status: 'in_progress',
+          title: 'Edit app.ts',
+        },
+      })
+      onMessage?.('session/update', {
+        sessionId: 'native-incremental-1',
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'call_after_sparse',
+          name: 'read_file',
+          status: 'completed',
+          title: 'Read package.json',
+          rawInput: { Path: '/repo/package.json' },
+          content: [{ type: 'content', content: { type: 'text', text: '{}' } }],
+        },
+      })
+
+      // Both the sparse Edit tool_use AND the following Read tool_result flush before sparse Edit completes
+      await waitUntil(() => appended.some(e =>
+        e.type === 'user' &&
+        Array.isArray((e.message as { content?: unknown[] })?.content) &&
+        (e.message as { content: Array<Record<string, unknown>> }).content[0]?.tool_use_id === 'call_after_sparse',
+      ))
+      const initialSparseEdit = appended.find(e =>
+        e.type === 'assistant' &&
+        (e.message as { content: Array<Record<string, unknown>> }).content[0]?.id === 'call_sparse_edit',
+      )
+      expect(initialSparseEdit).toBeDefined()
+
+      // Late completion arrives for sparse Edit -> persists enriched Edit with the SAME UUID
+      onMessage?.('session/update', {
+        sessionId: 'native-incremental-1',
+        update: {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'call_sparse_edit',
+          status: 'completed',
+          content: [{ type: 'diff', path: '/repo/app.ts', oldText: 'old()', newText: 'new()' }],
+        },
+      })
+      await waitUntil(() => appended.some(e =>
+        e.type === 'user' &&
+        Array.isArray((e.message as { content?: unknown[] })?.content) &&
+        (e.message as { content: Array<Record<string, unknown>> }).content[0]?.tool_use_id === 'call_sparse_edit',
+      ))
+      const editEntries = appended.filter(e =>
+        e.type === 'assistant' &&
+        (e.message as { content: Array<Record<string, unknown>> }).content[0]?.id === 'call_sparse_edit',
+      )
+      expect(editEntries.length).toBeGreaterThanOrEqual(2)
+      expect(editEntries.at(-1)?.uuid).toBe(initialSparseEdit!.uuid)
+
+      // 3. Streaming text that pauses > chunkIdleFlushMs persists a cumulative checkpoint
+      //    under a stable UUID without emitting content_block_stop, then merges cleanly when resumed.
+      const stopsBeforePause = emitted.filter(m =>
+        m.type === 'stream_event' && (m.event as Record<string, unknown>)?.type === 'content_block_stop',
+      ).length
+      onMessage?.('session/update', {
+        sessionId: 'native-incremental-1',
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Part 1\n```ts\n' } },
+      })
+      await waitUntil(() => appended.some(e =>
+        e.type === 'assistant' &&
+        (e.message as { content: Array<Record<string, unknown>> }).content[0]?.text === 'Part 1\n```ts\n',
+      ))
+      const checkpointEntry = appended.find(e =>
+        e.type === 'assistant' &&
+        (e.message as { content: Array<Record<string, unknown>> }).content[0]?.text === 'Part 1\n```ts\n',
+      )
+      expect(checkpointEntry).toBeDefined()
+      // Checkpoint must NOT have closed the live stream block
+      const stopsAfterPause = emitted.filter(m =>
+        m.type === 'stream_event' && (m.event as Record<string, unknown>)?.type === 'content_block_stop',
+      ).length
+      expect(stopsAfterPause).toBe(stopsBeforePause)
+
+      // Model resumes streaming the rest of the code fence into the SAME block
+      onMessage?.('session/update', {
+        sessionId: 'native-incremental-1',
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'const x = 1\n```' } },
+      })
+      resolvePrompt?.({ stopReason: 'end_turn', usage: { inputTokens: 80, outputTokens: 25 } })
+      await conv.pendingTurnCompletion
+
+      // Session history deduplicates by stable UUID into ONE intact code block and ONE enriched Edit
+      const history = await sessionService.getSessionHistoryPage(sessionId)
+      const assistantTextMsgs = history.messages.filter(m =>
+        m.type === 'assistant' &&
+        Array.isArray(m.content) &&
+        m.content.some(b => typeof b === 'object' && b !== null && (b as Record<string, unknown>).type === 'text'),
+      )
+      expect(assistantTextMsgs).toHaveLength(1)
+      expect((assistantTextMsgs[0]!.content as Array<Record<string, unknown>>)[0]).toMatchObject({
+        type: 'text',
+        text: 'Part 1\n```ts\nconst x = 1\n```',
+      })
+      const editHistoryMsgs = history.messages.filter(m =>
+        m.type === 'tool_use' &&
+        Array.isArray(m.content) &&
+        m.content.some(b => typeof b === 'object' && b !== null && (b as Record<string, unknown>).id === 'call_sparse_edit'),
+      )
+      expect(editHistoryMsgs).toHaveLength(1)
+      expect((editHistoryMsgs[0]!.content as Array<Record<string, unknown>>)[0]).toMatchObject({
+        name: 'Edit',
+        input: { file_path: '/repo/app.ts', old_string: 'old()', new_string: 'new()' },
+      })
+
+      // O(1) append target cache: despite multiple mid-turn appends, getSessionLaunchInfo only ran once!
+      expect(launchInfoLookups).toBe(1)
+
+      // Detaching/clearing session invalidates the cached append target and rejects stale nativeSessionId
+      await sessionService.clearSessionTranscript(sessionId, workDir)
+      await expect(
+        sessionService.appendAntigravityMessages(sessionId, 'native-incremental-1', [{ type: 'assistant', uuid: 'stale-u', message: { role: 'assistant', content: [{ type: 'text', text: 'stale' }] } }], () => true),
+      ).rejects.toThrow('Antigravity session is no longer active')
+    } finally {
+      sessionService.getSessionLaunchInfo = origGetLaunchInfo
+    }
+  })
+
+  test('surfaces mid-turn incremental persistence errors when the turn settles', async () => {
+    let onMessage: ((method: string, params: Record<string, unknown>, id?: number | string) => void) | undefined
+    let resolvePrompt: ((value: Record<string, unknown>) => void) | undefined
+    const emitted: Array<Record<string, unknown>> = []
+    let appendCalls = 0
+
+    const fakeAcp = {
+      sessionId: 'native-inc-fail-1',
+      modelId: 'gemini-4-neon',
+      supportsImages: true,
+      isOpen: true,
+      initialAvailableCommands: [],
+      launchedWithBypassPermissions: false,
+      permissionMode: 'default' as const,
+      drained: Promise.resolve(),
+      set onMessage(fn: ((method: string, params: Record<string, unknown>, id?: number | string) => void) | undefined) {
+        onMessage = fn
+      },
+      get onMessage() {
+        return onMessage
+      },
+      prompt() {
+        return new Promise<Record<string, unknown>>(resolve => {
+          resolvePrompt = resolve
+        })
+      },
+      reply: () => true,
+      cancel: () => true,
+      end: () => {},
+      close: () => {},
+    }
+
+    const conv = new AntigravityConversation(
+      fakeAcp as unknown as ConstructorParameters<typeof AntigravityConversation>[0],
+      msg => emitted.push(msg),
+      async () => {
+        appendCalls += 1
+        // Call 1 is the initial user prompt; fail Call 2 (the incremental mid-turn flush)
+        if (appendCalls === 2) throw new Error('disk full')
+      },
+      { incrementalFlushMs: 10 },
+    )
+
+    expect(conv.send([{ type: 'text', text: 'Trigger flush error' }], 'u-inc-fail')).toBe(true)
+    await waitUntil(() => resolvePrompt !== undefined)
+
+    onMessage?.('session/update', {
+      sessionId: 'native-inc-fail-1',
+      update: {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'call_fail_flush',
+        name: 'read_file',
+        status: 'completed',
+        title: 'Read a.ts',
+        rawInput: { Path: '/repo/a.ts' },
+        content: [{ type: 'content', content: { type: 'text', text: 'ok' } }],
+      },
+    })
+    await waitUntil(() => appendCalls >= 2)
+
+    resolvePrompt?.({ stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 5 } })
+    await conv.pendingTurnCompletion
+
+    const result = emitted.find(m => m.type === 'result')
+    expect(result).toMatchObject({
+      type: 'result',
+      is_error: true,
+      result: 'Could not save the Antigravity response.',
+    })
+  })
+
+  test('supports ephemeral Antigravity side chats (/btw) with fixed-boundary context snapshot, in-process model/effort updates, isolation, and session/close cleanup', async () => {
+    const fake = await installFakeAgy(sandboxDir, 'v1518')
+    process.env.PATH = `${fake.binDir}:/usr/bin:/bin`
+    const workDir = join(sandboxDir, 'ws-side-chat')
+    await mkdir(workDir, { recursive: true })
+    const server = startServer(0, '127.0.0.1')
+    const baseUrl = `http://127.0.0.1:${server.port}`
+    const wsBaseUrl = `ws://127.0.0.1:${server.port}`
+
+    const openWs = async (sessionId: string) => {
+      const ws = new WebSocket(`${wsBaseUrl}/ws/${sessionId}`)
+      const received: ServerMessage[] = []
+      ws.onmessage = (e) => received.push(JSON.parse(String(e.data)) as ServerMessage)
+      await new Promise<void>((resolve, reject) => {
+        ws.onopen = () => resolve()
+        ws.onerror = () => reject(new Error(`WS failed for ${sessionId}`))
+      })
+      await waitUntil(() => received.some(m => m.type === 'connected'))
+      return { ws, received }
+    }
+
+    try {
+      // 1. Create parent Antigravity session. Empty session cannot open a side chat yet.
+      const createRes = await fetch(`${baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          workDir,
+          launchProviderId: ANTIGRAVITY_PROVIDER_ID,
+          providerId: ANTIGRAVITY_PROVIDER_ID,
+          modelId: 'gemini-4-neon',
+          effortLevel: 'high',
+        }),
+      })
+      expect(createRes.status).toBe(201)
+      const { sessionId: parentId } = await createRes.json() as { sessionId: string }
+
+      const emptySideRes = await fetch(`${baseUrl}/api/sessions/${encodeURIComponent(parentId)}/side-chats`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      })
+      expect(emptySideRes.status).toBe(409)
+
+      // 2. Run Turn 1 on parent so it establishes native session & transcript history.
+      const parent = await openWs(parentId)
+      parent.ws.send(JSON.stringify({ type: 'user_message', content: 'Parent Turn 1: design JWT rotation' }))
+      await waitUntil(() => parent.received.some(m => m.type === 'message_complete'))
+
+      // 3. Open side chat at Turn 1 boundary.
+      const sideRes = await fetch(`${baseUrl}/api/sessions/${encodeURIComponent(parentId)}/side-chats`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      })
+      expect(sideRes.status).toBe(200)
+      const side = await sideRes.json() as {
+        sessionId: string
+        parentSessionId: string
+        workDir: string
+        ephemeral: boolean
+        runtimeProviderId: string
+        runtimeModelId: string
+        effortLevel?: string
+      }
+      expect(side.sessionId.startsWith('side-')).toBe(true)
+      expect(side.parentSessionId).toBe(parentId)
+      expect(side.ephemeral).toBe(true)
+      expect(side.runtimeProviderId).toBe(ANTIGRAVITY_PROVIDER_ID)
+      expect(side.runtimeModelId).toBe('gemini-4-neon')
+      expect(side.effortLevel).toBe('high')
+
+      // 4. Parent runs Turn 2 AFTER the side chat opened — must NOT leak into child's snapshot.
+      const parentCompletedBefore = parent.received.filter(m => m.type === 'message_complete').length
+      parent.ws.send(JSON.stringify({ type: 'user_message', content: 'Parent Turn 2: secret later turn excluded' }))
+      await waitUntil(() => parent.received.filter(m => m.type === 'message_complete').length > parentCompletedBefore)
+
+      const parentLaunchBefore = await sessionService.getSessionLaunchInfo(parentId)
+      const parentTranscriptBefore = await readFile(parentLaunchBefore!.filePath, 'utf8')
+
+      // 5. Connect to child side chat. Switching an unstarted Antigravity side chat to Claude Code must fail,
+      // and selecting a valid Antigravity runtime clears the rejection before Turn 1.
+      const child = await openWs(side.sessionId)
+      child.ws.send(JSON.stringify({
+        type: 'set_runtime_config',
+        providerId: null,
+        modelId: 'claude-sonnet-4-5',
+      }))
+      await waitUntil(() => child.received.some(m => m.type === 'error' && m.code === 'ANTIGRAVITY_UNSUPPORTED'))
+      child.ws.send(JSON.stringify({
+        type: 'set_runtime_config',
+        providerId: ANTIGRAVITY_PROVIDER_ID,
+        modelId: 'gemini-4-neon',
+        effortLevel: 'high',
+      }))
+      await waitUntil(() => child.received.some(m => m.type === 'runtime_config_applied'))
+
+      // 6. Send Turn 1 in the Antigravity side chat.
+      const wireCountBeforeChild = (await fake.readWire()).length
+      child.ws.send(JSON.stringify({ type: 'user_message', content: 'Why did we pick JWT rotation?' }))
+      await waitUntil(() => child.received.some(m => m.type === 'message_complete'))
+
+      const wireAfterChildTurn1 = (await fake.readWire()).slice(wireCountBeforeChild)
+      const childSessionNew = wireAfterChildTurn1.find(w => w.method === 'session/new')
+      expect(childSessionNew).toBeDefined()
+      expect(wireAfterChildTurn1.some(w => w.method === 'session/resume')).toBe(false)
+      const appendPrompt = (childSessionNew?.params?._meta as { antigravity?: { systemPrompt?: { append?: string } } } | undefined)
+        ?.antigravity?.systemPrompt?.append ?? ''
+      expect(appendPrompt).toContain('reference context only')
+      expect(appendPrompt).toContain('<side_chat_parent_history>')
+
+      const childPrompt1 = wireAfterChildTurn1.find(w => w.method === 'session/prompt')
+      const childPrompt1Text = ((childPrompt1?.params?.prompt ?? []) as Array<{ text?: string }>).map(b => b.text ?? '').join('\n')
+      expect(childPrompt1Text).toContain('<side_chat_parent_history>')
+      expect(childPrompt1Text).toContain('Parent Turn 1: design JWT rotation')
+      expect(childPrompt1Text).not.toContain('Parent Turn 2: secret later turn excluded')
+      expect(childPrompt1Text).toContain('Why did we pick JWT rotation?')
+
+      // Child UI events must not leak the wrapper; parent UI events must not receive child traffic.
+      expect(JSON.stringify(child.received)).not.toContain('<side_chat_parent_history>')
+      expect(JSON.stringify(parent.received)).not.toContain('Why did we pick JWT rotation?')
+
+      // 7. In-process model + effort switch works on a live Antigravity side chat without restart.
+      const appliedBefore = child.received.filter(m => m.type === 'runtime_config_applied').length
+      child.ws.send(JSON.stringify({
+        type: 'set_runtime_config',
+        providerId: ANTIGRAVITY_PROVIDER_ID,
+        modelId: 'gemini-3.8-flash',
+        effortLevel: 'low',
+      }))
+      await waitUntil(() => child.received.filter(m => m.type === 'runtime_config_applied').length > appliedBefore)
+      expect(conversationService.getSessionRuntimeSelection(side.sessionId)).toMatchObject({
+        providerId: ANTIGRAVITY_PROVIDER_ID,
+        modelId: 'gemini-3.8-flash',
+        effortLevel: 'low',
+      })
+
+      // Cross-provider switch on a started side chat must be rejected safely without killing the child.
+      child.ws.send(JSON.stringify({
+        type: 'set_runtime_config',
+        providerId: null,
+        modelId: 'claude-sonnet-4-5',
+      }))
+      await waitUntil(() => child.received.some(m => m.type === 'error' && m.code === 'SIDE_CHAT_RUNTIME_RESTART_UNAVAILABLE'))
+      expect(conversationService.hasSession(side.sessionId)).toBe(true)
+
+      // Toggling Browser Use mid-session must never schedule a capability restart for an ephemeral side chat.
+      await saveBrowserUseConfig({ enabled: true })
+      invalidateBrowserUseConfigCache()
+      expect(conversationService.needsAntigravityCapabilityRestart(side.sessionId)).toBe(false)
+
+      // 8. Turn 2 on child must NOT re-inject the parent history wrapper.
+      const wireCountBeforeChildTurn2 = (await fake.readWire()).length
+      const childCompletedBefore = child.received.filter(m => m.type === 'message_complete').length
+      child.ws.send(JSON.stringify({ type: 'user_message', content: 'And what about refresh tokens?' }))
+      await waitUntil(() => child.received.filter(m => m.type === 'message_complete').length > childCompletedBefore)
+      const wireAfterChildTurn2 = (await fake.readWire()).slice(wireCountBeforeChildTurn2)
+      const childPrompt2 = wireAfterChildTurn2.find(w => w.method === 'session/prompt')
+      const childPrompt2Text = ((childPrompt2?.params?.prompt ?? []) as Array<{ text?: string }>).map(b => b.text ?? '').join('\n')
+      expect(childPrompt2Text).toBe('And what about refresh tokens?')
+      expect(childPrompt2Text).not.toContain('<side_chat_parent_history>')
+
+      // 9. Ephemeral guarantees: no transcript messages, no checkpoints, absent from session list, parent untouched.
+      expect((await (await fetch(`${baseUrl}/api/sessions/${side.sessionId}/messages`)).json() as { messages: unknown[] }).messages).toEqual([])
+      expect(await (await fetch(`${baseUrl}/api/sessions/${side.sessionId}/turn-checkpoints`)).json()).toEqual({ checkpoints: [] })
+      const listed = await (await fetch(`${baseUrl}/api/sessions`)).json() as { sessions: Array<{ id: string }> }
+      expect(listed.sessions.some(s => s.id === side.sessionId)).toBe(false)
+      expect(await readFile(parentLaunchBefore!.filePath, 'utf8')).toBe(parentTranscriptBefore)
+
+      // 10. Closing side chat sends session/close, stops only the child, and prevents restart.
+      const wireCountBeforeClose = (await fake.readWire()).length
+      const deleteSideRes = await fetch(`${baseUrl}/api/sessions/${encodeURIComponent(parentId)}/side-chats/${encodeURIComponent(side.sessionId)}`, {
+        method: 'DELETE',
+      })
+      expect(deleteSideRes.status).toBe(200)
+      expect(conversationService.hasSession(side.sessionId)).toBe(false)
+      expect(conversationService.hasSession(parentId)).toBe(true)
+      const wireAfterClose = (await fake.readWire()).slice(wireCountBeforeClose)
+      expect(wireAfterClose.some(w => w.method === 'session/close')).toBe(true)
+
+      await expect(
+        conversationService.startSession(side.sessionId, workDir, 'ws://127.0.0.1:1/sdk/expired', {
+          providerId: ANTIGRAVITY_PROVIDER_ID,
+          model: 'gemini-4-neon',
+        }),
+      ).rejects.toThrow('expired')
+
+      // 11. Deleting parent session stops any remaining Antigravity side chat.
+      const secondSideRes = await fetch(`${baseUrl}/api/sessions/${encodeURIComponent(parentId)}/side-chats`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      })
+      expect(secondSideRes.status).toBe(200)
+      const secondSide = await secondSideRes.json() as { sessionId: string }
+      const child2 = await openWs(secondSide.sessionId)
+      child2.ws.send(JSON.stringify({ type: 'user_message', content: 'Quick check before parent delete' }))
+      await waitUntil(() => child2.received.some(m => m.type === 'message_complete'))
+      expect(conversationService.hasSession(secondSide.sessionId)).toBe(true)
+
+      const delParentRes = await fetch(`${baseUrl}/api/sessions/${encodeURIComponent(parentId)}`, { method: 'DELETE' })
+      expect(delParentRes.status).toBe(200)
+      expect(conversationService.hasSession(secondSide.sessionId)).toBe(false)
+
+      parent.ws.close()
+      child.ws.close()
+      child2.ws.close()
+    } finally {
+      await saveBrowserUseConfig({ enabled: false })
+      invalidateBrowserUseConfigCache()
+      await conversationService.stopAllSessionsAndWait(2_000)
+      server.stop(true)
+    }
+  }, 25_000)
+
+  test('ignores prewarm_session, handles set_runtime_config during Turn 1 startup in-process, and rejects /clear without killing a live Antigravity side chat', async () => {
+    const fake = await installFakeAgy(sandboxDir, 'v1518')
+    process.env.PATH = `${fake.binDir}:/usr/bin:/bin`
+    const workDir = join(sandboxDir, 'ws-side-chat-edge')
+    await mkdir(workDir, { recursive: true })
+    const server = startServer(0, '127.0.0.1')
+    const baseUrl = `http://127.0.0.1:${server.port}`
+    const wsBaseUrl = `ws://127.0.0.1:${server.port}`
+
+    const openWs = async (sessionId: string) => {
+      const ws = new WebSocket(`${wsBaseUrl}/ws/${sessionId}`)
+      const received: ServerMessage[] = []
+      ws.onmessage = (e) => received.push(JSON.parse(String(e.data)) as ServerMessage)
+      await new Promise<void>((resolve, reject) => {
+        ws.onopen = () => resolve()
+        ws.onerror = () => reject(new Error(`WS failed for ${sessionId}`))
+      })
+      await waitUntil(() => received.some(m => m.type === 'connected'))
+      return { ws, received }
+    }
+
+    try {
+      // Seed parent Antigravity session with one completed turn
+      const createRes = await fetch(`${baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          workDir,
+          launchProviderId: ANTIGRAVITY_PROVIDER_ID,
+          providerId: ANTIGRAVITY_PROVIDER_ID,
+          modelId: 'gemini-4-neon',
+          effortLevel: 'high',
+        }),
+      })
+      expect(createRes.status).toBe(201)
+      const { sessionId: parentId } = await createRes.json() as { sessionId: string }
+
+      const parent = await openWs(parentId)
+      parent.ws.send(JSON.stringify({ type: 'user_message', content: 'Parent Turn 1 seed' }))
+      await waitUntil(() => parent.received.some(m => m.type === 'message_complete'))
+
+      const sideRes = await fetch(`${baseUrl}/api/sessions/${encodeURIComponent(parentId)}/side-chats`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      })
+      expect(sideRes.status).toBe(200)
+      const { sessionId: sideId } = await sideRes.json() as { sessionId: string }
+
+      const child = await openWs(sideId)
+
+      // 1. prewarm_session must be a no-op for an unstarted side chat (must not spawn ACP or burn side.started)
+      const wireCountBeforePrewarm = (await fake.readWire()).length
+      child.ws.send(JSON.stringify({ type: 'prewarm_session' }))
+      await new Promise(resolve => setTimeout(resolve, 120))
+      expect(conversationService.hasSession(sideId)).toBe(false)
+      expect((await fake.readWire()).slice(wireCountBeforePrewarm)).toEqual([])
+
+      // 2. Send set_runtime_config while Turn 1 session/new is still in flight (pendingStartup race)
+      await writeFile(fake.modeFile, 'slow-new', 'utf8')
+      child.ws.send(JSON.stringify({ type: 'user_message', content: 'First side question' }))
+      await new Promise(resolve => setTimeout(resolve, 40))
+      child.ws.send(JSON.stringify({
+        type: 'set_runtime_config',
+        providerId: ANTIGRAVITY_PROVIDER_ID,
+        modelId: 'gemini-3.8-flash',
+        effortLevel: 'low',
+      }))
+
+      await waitUntil(() =>
+        child.received.some(m => m.type === 'message_complete') &&
+        child.received.some(m => m.type === 'runtime_config_applied' && m.modelId === 'gemini-3.8-flash'),
+      )
+      expect(child.received.filter(m => m.type === 'error')).toEqual([])
+      expect(conversationService.hasSession(sideId)).toBe(true)
+      expect(conversationService.getSessionRuntimeSelection(sideId)).toMatchObject({
+        providerId: ANTIGRAVITY_PROVIDER_ID,
+        modelId: 'gemini-3.8-flash',
+        effortLevel: 'low',
+      })
+
+      // 3. /clear on a started Antigravity side chat must fail cleanly WITHOUT killing the live side chat
+      child.ws.send(JSON.stringify({ type: 'user_message', content: '/clear' }))
+      await waitUntil(() => child.received.some(m => m.type === 'error' && m.code === 'SESSION_CLEAR_FAILED'))
+      expect(conversationService.hasSession(sideId)).toBe(true)
+
+      // Follow-up turn still succeeds on the same live side chat
+      const completesBeforeTurn2 = child.received.filter(m => m.type === 'message_complete').length
+      child.ws.send(JSON.stringify({ type: 'user_message', content: 'Still alive after /clear' }))
+      await waitUntil(() => child.received.filter(m => m.type === 'message_complete').length > completesBeforeTurn2)
+      expect(conversationService.hasSession(sideId)).toBe(true)
+
+      parent.ws.close()
+      child.ws.close()
+    } finally {
+      await conversationService.stopAllSessionsAndWait(2_000)
+      server.stop(true)
+    }
+  }, 25_000)
 })
 
 async function waitUntil(predicate: () => boolean | Promise<boolean>, timeoutMs = 8_000): Promise<void> {
