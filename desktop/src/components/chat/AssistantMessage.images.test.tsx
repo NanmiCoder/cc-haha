@@ -30,7 +30,8 @@ vi.mock('../../lib/desktopRuntime', async (orig) => ({
   ...(await orig<Record<string, unknown>>()),
   getServerBaseUrl: () => 'http://127.0.0.1:4321',
 }))
-vi.mock('../../lib/systemFileOpen', () => ({
+vi.mock('../../lib/systemFileOpen', async (orig) => ({
+  ...(await orig<Record<string, unknown>>()),
   openLocalFileWithSystem: vi.fn().mockResolvedValue(undefined),
   reportOpenFailure: vi.fn(),
 }))
@@ -163,6 +164,44 @@ describe('AssistantMessage · Markdown pictures on disk', () => {
     const { container } = renderMessage('![chart](/Users/me/Pictures/chart.png)', { isStreaming: true })
 
     expect(proseImages(container)).toHaveLength(0)
+  })
+
+  it('renders Antigravity file:// Markdown image links in the inline gallery while keeping the prose link', () => {
+    withWorkDir('/private/tmp')
+    const artifactPath = '/Users/nanmi/.gemini/antigravity-cli/brain/c35ad68f-c76b-46d7-aa7a-1a21d1441e7f/shanghai_bund_silkscreen_autumn_v3_1795882940760.jpg'
+    const { container } = renderMessage([
+      'Here is your three-ink silkscreen autumn travel poster of **The Bund in Shanghai**:',
+      '',
+      `- [shanghai_bund_silkscreen_autumn_v3_1795882940760.jpg](file://${artifactPath})`,
+    ].join('\n'))
+
+    expect(container.querySelector('a.md-file-link')).toHaveTextContent('shanghai_bund_silkscreen_autumn_v3_1795882940760.jpg')
+    const allImages = Array.from(container.querySelectorAll<HTMLImageElement>('img'))
+    expect(allImages).toHaveLength(1)
+    expect(allImages[0]).toHaveAttribute('src', filesystem(artifactPath))
+  })
+
+  it('does not duplicate a file:// Markdown image embed into the inline gallery', () => {
+    const { container } = renderMessage('![chart](file:///Users/me/chart.png)')
+
+    expect(proseImages(container)).toHaveLength(1)
+    expect(container.querySelectorAll('img')).toHaveLength(1)
+  })
+
+  it('renders a regular Markdown link to a workspace-relative image in the inline gallery', () => {
+    const { container } = renderMessage('Here is your poster: [poster.jpg](outputs/poster.jpg)')
+
+    expect(proseImages(container)).toHaveLength(0)
+    const allImages = Array.from(container.querySelectorAll<HTMLImageElement>('img'))
+    expect(allImages).toHaveLength(1)
+    expect(allImages[0]).toHaveAttribute('src', `${BASE}/preview-fs/s1/outputs/poster.jpg`)
+  })
+
+  it('does not duplicate a linked workspace-relative Markdown image into the inline gallery', () => {
+    const { container } = renderMessage('[![badge](outputs/badge.png)](https://example.com)')
+
+    expect(proseImages(container)).toHaveLength(1)
+    expect(container.querySelectorAll('img')).toHaveLength(1)
   })
 })
 
