@@ -152,6 +152,13 @@ export const kr: Record<TranslationKey, string> = {
   "delegation.pendingSwitch.waiting": "다른 세션의 턴이 끝나면 전환",
   "delegation.pendingSwitch.waitingFrom": "다른 세션의 턴이 끝나면 전환 · 현재 {model}",
   "delegation.pendingSwitch.applying": "모델 전환 중",
+  "delegation.workspace": "작업 공간",
+  "delegation.workspaceCurrent": "현재 작업 공간",
+  "delegation.workspaceCurrentBranch": "현재 작업 공간 ({branch})",
+  "delegation.workspaceNewWorktree": "새 임시 worktree 생성",
+  "delegation.workspaceSharedNoticeGit": "여러 세션이 같은 작업 디렉터리를 공유합니다. 병렬 코드 수정이 필요하면 서로 다른 기존 worktree를 지정하거나 「새 임시 worktree 생성」으로 전환하세요.",
+  "delegation.workspaceSharedNoticePlain": "여러 세션이 같은 작업 디렉터리를 공유합니다. 같은 파일을 동시에 수정할 경우 충돌에 주의하세요.",
+  "delegation.workspaceIsolateAll": "새 worktree로 전환",
 
   "agentProfile.standardSummary": "활성화된 연동과 권한에 따라 전체 도구를 사용합니다.",
   "agentProfile.leanSummary": "더 짧은 시스템 프롬프트로 코딩, 웹 검색, 하위 에이전트, 작업 관리를 지원합니다.",

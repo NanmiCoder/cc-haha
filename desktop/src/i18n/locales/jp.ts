@@ -152,6 +152,13 @@ export const jp: Record<TranslationKey, string> = {
   "delegation.pendingSwitch.waiting": "他のセッションのターン終了後に切り替え",
   "delegation.pendingSwitch.waitingFrom": "他のセッションのターン終了後に切り替え（現在 {model}）",
   "delegation.pendingSwitch.applying": "モデルを切り替え中",
+  "delegation.workspace": "ワークスペース",
+  "delegation.workspaceCurrent": "現在のワークスペース",
+  "delegation.workspaceCurrentBranch": "現在のワークスペース ({branch})",
+  "delegation.workspaceNewWorktree": "新しい一時 worktree を作成",
+  "delegation.workspaceSharedNoticeGit": "複数のセッションが同じ作業ディレクトリを共有しています。並行してコードを編集する場合は、別の既存 worktree を割り当てるか「新しい一時 worktree を作成」に切り替えてください。",
+  "delegation.workspaceSharedNoticePlain": "複数のセッションが同じ作業ディレクトリを共有しています。同じファイルを同時に編集する場合は競合にご注意ください。",
+  "delegation.workspaceIsolateAll": "新規 worktree に切り替え",
 
   "agentProfile.standardSummary": "有効な連携と権限に応じて、すべてのツールを利用できます。",
   "agentProfile.leanSummary": "開発、Web検索、サブエージェント、タスク管理を短いシステムプロンプトで利用できます。",

@@ -22,6 +22,16 @@ export async function resolveCollaborationRuntime(callerSessionId: string, input
   return resolveSessionRuntime(input, inherited ? await getCollaborationRuntime(callerSessionId) : { providerId: null, modelId: '' })
 }
 
+/** Resolve a session's effective execution workspace, preferring any planned/active isolated worktree over the parent placeholder dir. */
+async function resolveEffectiveSessionWorkDir(sessionId: string, fallbackWorkDir?: string): Promise<string | null> {
+  const launchInfo = await sessionService.getSessionLaunchInfo(sessionId)
+  return launchInfo?.worktreeSession?.worktreePath
+    ?? launchInfo?.repository?.worktreePath
+    ?? launchInfo?.workDir
+    ?? fallbackWorkDir
+    ?? await sessionService.getSessionWorkDir(sessionId)
+}
+
 const searchService = new SearchService()
 const settingsService = new SettingsService()
 
@@ -134,6 +144,24 @@ function getSessionCollaborationOwner(): CollaborationOwner {
           return titles
         },
         teamMemberIdentities: listLeadTeamMemberIdentities,
+        workDir: sessionId => resolveEffectiveSessionWorkDir(sessionId),
+        async workspaceContext(callerSessionId) {
+          const workDir = await sessionService.getSessionWorkDir(callerSessionId)
+          if (!workDir) return { workDir: null, isGitRepo: false, worktrees: [] }
+          const repository = await getRepositoryContext(workDir, { worktreesOnly: true })
+          if (repository.state === 'ok') {
+            return {
+              workDir: repository.workDir,
+              isGitRepo: true,
+              worktrees: repository.worktrees,
+            }
+          }
+          return {
+            workDir: repository.workDir || workDir,
+            isGitRepo: false,
+            worktrees: [],
+          }
+        },
         async create(callerSessionId, input) {
           const workDir = input.workDir ?? await sessionService.getSessionWorkDir(callerSessionId)
           if (!workDir) throw new ApiError(409, 'The source session working directory is unavailable', 'SESSION_WORKSPACE_UNAVAILABLE')
@@ -145,13 +173,17 @@ function getSessionCollaborationOwner(): CollaborationOwner {
           const selection = input.runtime
             ? await validateSessionRuntime(input.runtime)
             : await resolveCollaborationRuntime(callerSessionId, input)
-          const created = await sessionService.createSession(workDir, repository.state === 'ok' ? { worktree: true } : undefined, permissionMode)
+          const useNewWorktree = repository.state === 'ok' && input.worktreeMode === 'new'
+          const created = await sessionService.createSession(workDir, useNewWorktree ? { worktree: true } : undefined, permissionMode)
           await sessionService.appendSessionMetadata(created.sessionId, {
             workDir: created.workDir, customTitle: input.title ?? input.prompt.slice(0, 80),
             permissionMode, runtimeProviderId: selection.providerId,
             runtimeModelId: selection.modelId, effortLevel: selection.effortLevel, openAIFastMode: selection.openAIFastMode ?? false,
           })
-          return created
+          const effectiveWorkDir = useNewWorktree
+            ? (await resolveEffectiveSessionWorkDir(created.sessionId, created.workDir)) ?? created.workDir
+            : created.workDir
+          return { ...created, workDir: effectiveWorkDir }
         },
       },
       runtime: {

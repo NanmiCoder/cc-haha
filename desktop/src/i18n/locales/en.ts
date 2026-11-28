@@ -151,6 +151,13 @@ export const en = {
   "delegation.pendingSwitch.waiting": "Switches once the other sessions finish their turn",
   "delegation.pendingSwitch.waitingFrom": "Switches once the other sessions finish their turn · now {model}",
   "delegation.pendingSwitch.applying": "Switching model",
+  "delegation.workspace": "Workspace",
+  "delegation.workspaceCurrent": "Current workspace",
+  "delegation.workspaceCurrentBranch": "Current workspace ({branch})",
+  "delegation.workspaceNewWorktree": "New temporary worktree",
+  "delegation.workspaceSharedNoticeGit": "Multiple sessions share the same working directory. For parallel code edits, assign separate existing worktrees or switch to a new temporary worktree.",
+  "delegation.workspaceSharedNoticePlain": "Multiple sessions share the same working directory. Be careful if they edit the same files concurrently.",
+  "delegation.workspaceIsolateAll": "Use new worktree",
 
   "agentProfile.standardSummary": "Full toolset, subject to your enabled integrations and permissions.",
   "agentProfile.leanSummary": "Coding, web research, sub-agents and task tracking, with a shorter system prompt.",

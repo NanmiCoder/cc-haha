@@ -48,3 +48,28 @@ test('repository context resolves every canonical worktree beyond the directory 
     }
   }
 }, 30_000)
+
+test('worktreesOnly returns canonical worktrees and current branch without branch enumeration', async () => {
+  fixture = await realpath(await mkdtemp(join(tmpdir(), 'repository-context-wt-only-')))
+  const main = join(fixture, 'main')
+  const linked = join(fixture, 'feat-ui')
+  await mkdir(main)
+  const git = async (...args: string[]) => execFile('git', args, {
+    cwd: main,
+    env: { ...process.env, GIT_CONFIG_GLOBAL: join(fixture!, 'empty-git-config'), GIT_CONFIG_NOSYSTEM: '1' },
+  })
+  await git('init', '--quiet', '--initial-branch=main')
+  await git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '--quiet', '-m', 'fixture')
+  await git('worktree', 'add', '--quiet', '-b', 'feat/ui', linked, 'HEAD')
+
+  const context = await getRepositoryContext(main, { worktreesOnly: true })
+  expect(context.state).toBe('ok')
+  expect(context.workDir).toBe(main)
+  expect(context.repoRoot).toBe(main)
+  expect(context.currentBranch).toBe('main')
+  expect(context.branches).toEqual([])
+  expect(context.worktrees).toEqual([
+    { path: main, branch: 'main', current: true },
+    { path: linked, branch: 'feat/ui', current: false },
+  ])
+})

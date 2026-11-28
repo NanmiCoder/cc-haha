@@ -570,3 +570,89 @@ for (const savedMode of ['plan', undefined]) {
     }
   })
 }
+
+test('host defaults to direct workspace reuse in git repos and creates isolated worktrees only for worktreeMode=new', async () => {
+  const previous = process.env.CLAUDE_CONFIG_DIR
+  process.env.CLAUDE_CONFIG_DIR = directory
+  const handler = await import('../ws/handler.js')
+  const catalog = await import('./sessionModelCatalog.js')
+  const { SettingsService } = await import('./settingsService.js')
+  const repository = await import('./repositoryLaunchService.js')
+  const dispose = configureSessionCollaborationHost('127.0.0.1', 1234)
+  const runtime = { providerId: 'fixture-provider', modelId: 'fixture-model' }
+  const existingWorktree = join(directory, 'frontend-wt')
+  const plannedWorktree = join(directory, '.claude', 'worktrees', 'desktop-isolated-3')
+  spyOn(catalog, 'resolveSessionRuntime').mockResolvedValue(runtime)
+  spyOn(catalog, 'validateSessionRuntime').mockImplementation(async value => value)
+  spyOn(sessionService, 'getSessionSummary').mockResolvedValue({ id: 'source' } as never)
+  spyOn(sessionService, 'getSessionWorkDir').mockResolvedValue(directory)
+  spyOn(sessionService, 'getSessionLaunchInfo').mockImplementation(async id => {
+    if (id === 'child-3') {
+      return {
+        workDir: directory,
+        permissionMode: 'default',
+        repository: { worktree: true, worktreePath: plannedWorktree },
+      } as never
+    }
+    return { workDir: directory, permissionMode: 'default' } as never
+  })
+  spyOn(SettingsService.prototype, 'getPermissionMode').mockResolvedValue('default')
+  const repoContext = spyOn(repository, 'getRepositoryContext').mockImplementation(async targetDir => ({
+    state: 'ok',
+    workDir: targetDir,
+    repoRoot: directory,
+    repoName: 'fixture',
+    currentBranch: 'main',
+    defaultBranch: 'main',
+    headCommit: 'abc123',
+    dirty: true,
+    branches: [],
+    worktrees: [
+      { path: directory, branch: 'main', current: true },
+      { path: existingWorktree, branch: 'feat/ui', current: false },
+    ],
+  }))
+  let childCount = 0
+  // Mirrors real sessionService.createSession: deferred isolated worktrees return
+  // the parent workDir here while storing the planned worktreePath on launchInfo.repository.
+  const create = spyOn(sessionService, 'createSession').mockImplementation(async (workDir) => ({
+    sessionId: `child-${++childCount}`,
+    workDir,
+  }) as never)
+  const metadata = spyOn(sessionService, 'appendSessionMetadata').mockResolvedValue(undefined)
+  spyOn(handler, 'submitSessionTurn').mockResolvedValue({ status: 'queued' } as never)
+  try {
+    const service = await getSessionCollaborationService()
+
+    // Default (omitted worktreeMode) reuses the parent workspace directly.
+    await service.create('source', { prompt: 'Read uncommitted diff', requestId: 'default-direct', runtime })
+    expect(create).toHaveBeenNthCalledWith(1, directory, undefined, 'default')
+
+    // Explicit direct on an existing worktree path enters that worktree without nesting.
+    await service.create('source', { prompt: 'Inspect frontend', requestId: 'existing-wt', workDir: existingWorktree, worktreeMode: 'direct', runtime })
+    expect(create).toHaveBeenNthCalledWith(2, existingWorktree, undefined, 'default')
+
+    // Explicit new creates an isolated temporary worktree and tracks its planned worktreePath,
+    // while keeping the placeholder session metadata anchored on created.workDir.
+    const isolated = await service.create('source', { prompt: 'Try refactor', requestId: 'isolated-new', worktreeMode: 'new', runtime })
+    expect(create).toHaveBeenNthCalledWith(3, directory, { worktree: true }, 'default')
+    expect(metadata).toHaveBeenLastCalledWith('child-3', expect.objectContaining({ workDir: directory }))
+    expect(isolated.workDir).toBe(plannedWorktree)
+    expect((await service.getMemberRuntimes('source')).find(item => item.sessionId === 'child-3')?.workDir).toBe(plannedWorktree)
+
+    // Workspace context exposes discovered worktrees using the lightweight worktreesOnly query.
+    expect(await service.getWorkspaceContext('source')).toEqual({
+      workDir: directory,
+      isGitRepo: true,
+      worktrees: [
+        { path: directory, branch: 'main', current: true },
+        { path: existingWorktree, branch: 'feat/ui', current: false },
+      ],
+    })
+    expect(repoContext).toHaveBeenLastCalledWith(directory, { worktreesOnly: true })
+  } finally {
+    dispose(); handler.__resetWebSocketHandlerStateForTests(); mock.restore()
+    if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR
+    else process.env.CLAUDE_CONFIG_DIR = previous
+  }
+})

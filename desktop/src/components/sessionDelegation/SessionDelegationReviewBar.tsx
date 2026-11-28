@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { Split } from 'lucide-react'
+import { AlertTriangle, Split } from 'lucide-react'
 import { sessionCollaborationApi, type SessionDelegationSnapshot } from '@/api/sessionCollaboration'
 import { StatusDot } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
@@ -7,7 +7,7 @@ import { useTranslation } from '@/i18n'
 import { useSessionDelegationStore } from '@/stores/sessionDelegationStore'
 import type { SessionDelegationBatch } from '../../../../src/shared/sessionDelegation'
 import { delegationReviewSummaryLabel } from './delegationLabels'
-import { delegationDecisionBatches, isRuntimeAvailable } from './sessionDelegationModel'
+import { delegationDecisionBatches, isRuntimeAvailable, sharedDirectEntryKeys } from './sessionDelegationModel'
 
 /**
  * The composer dock holds only what waits on the user. Sessions that already
@@ -29,6 +29,7 @@ function ReviewBatchBar({ sessionId, snapshot, batch }: { sessionId: string; sna
   const [error, setError] = useState<string | null>(null)
   const waiting = batch.sessions.filter(entry => !entry.launched)
   const ready = waiting.every(entry => isRuntimeAvailable(snapshot, entry.runtime))
+  const hasSharedWorkDir = batch.state !== 'launching' && sharedDirectEntryKeys(snapshot, batch).length > 0
   const act = async (action: 'confirm' | 'cancel') => {
     if (busy) return
     setBusy(true)
@@ -60,6 +61,17 @@ function ReviewBatchBar({ sessionId, snapshot, batch }: { sessionId: string; sna
           <StatusDot tone={batch.state === 'failed' ? 'danger' : batch.state === 'launching' ? 'info' : 'warning'} pulse={batch.state === 'launching'} />
           <span className="min-w-0 [overflow-wrap:anywhere]">{summary}</span>
         </p>
+        {hasSharedWorkDir && (
+          <p
+            data-testid="delegation-shared-workdir-notice"
+            className="mt-1.5 flex items-start gap-1.5 rounded-[var(--radius-sm)] bg-[var(--color-warning-container)] px-2 py-1 text-xs text-[var(--color-on-warning-container)]"
+          >
+            <AlertTriangle size={14} strokeWidth={1.75} aria-hidden="true" className="mt-0.5 shrink-0" />
+            <span className="min-w-0 leading-relaxed">
+              {snapshot.workspace?.isGitRepo ? t('delegation.workspaceSharedNoticeGit') : t('delegation.workspaceSharedNoticePlain')}
+            </span>
+          </p>
+        )}
         {!ready && batch.state !== 'launching' && <p className="mt-1 text-xs text-[var(--color-error)]">{t('delegation.unavailable')}</p>}
         {batch.error && <p role="alert" className="mt-1 break-words text-xs text-[var(--color-error)]">{batch.error}</p>}
         {error && <p role="alert" className="mt-1 break-words text-xs text-[var(--color-error)]">{error}</p>}

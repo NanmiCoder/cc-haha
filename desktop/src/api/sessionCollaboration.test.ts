@@ -12,6 +12,11 @@ describe('session delegation API', () => {
     expect(api.get).toHaveBeenCalledWith('/api/session-collaboration/parent%2Fone/delegation')
     sessionCollaborationApi.update('parent', batch, [{ id: 'entry', runtime }])
     expect(api.post).toHaveBeenLastCalledWith('/api/session-collaboration/parent/batches/batch%2Fone/update', { expectedRevision: 4, selections: [{ id: 'entry', runtime }] })
+    sessionCollaborationApi.update('parent', batch, [{ id: 'entry', workDir: '/repo-ui', worktreeMode: 'direct' }])
+    expect(api.post).toHaveBeenLastCalledWith('/api/session-collaboration/parent/batches/batch%2Fone/update', {
+      expectedRevision: 4,
+      selections: [{ id: 'entry', workDir: '/repo-ui', worktreeMode: 'direct' }],
+    })
     sessionCollaborationApi.act('parent', batch, 'confirm')
     expect(api.post).toHaveBeenLastCalledWith('/api/session-collaboration/parent/batches/batch%2Fone/confirm', { expectedRevision: 4 })
     sessionCollaborationApi.cancelChange('parent', 'change/one', 3)

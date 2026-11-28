@@ -3,7 +3,7 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { ApiError } from '../middleware/errorHandler.js'
 import { powerActivityClock } from './powerActivityClock.js'
-import type { SessionRuntimeSelection, SessionModelOption, SessionUserInstruction, SessionDelegationInput, SessionDelegationBatch, SessionModelChangeInput, SessionModelChange } from '../../shared/sessionDelegation.js'
+import type { SessionRuntimeSelection, SessionModelOption, SessionUserInstruction, SessionDelegationInput, SessionDelegationBatch, SessionModelChangeInput, SessionModelChange, SessionWorktreeMode, SessionDelegationWorkspaceContext, SessionDelegationUpdateSelection } from '../../shared/sessionDelegation.js'
 
 export type CollaborationState = 'queued' | 'running' | 'idle' | 'blocked' | 'completed' | 'failed' | 'stopped'
 export type CollaborationMessage = {
@@ -30,6 +30,7 @@ export type CollaborationMember = {
   completionResultId?: string
   /** Display title, attached at snapshot time so tool results render names immediately. */
   title?: string
+  workDir?: string
   runtime?: SessionRuntimeSelection
   continuationId?: string
   continuationSourceSessionId?: string
@@ -39,6 +40,7 @@ export type CollaborationCreateInput = {
   prompt: string
   title?: string
   workDir?: string
+  worktreeMode?: SessionWorktreeMode
   model?: string
   providerId?: string | null
   runtime?: SessionRuntimeSelection
@@ -53,12 +55,16 @@ export type SessionCollaborationDependencies = {
     exists(sessionId: string): Promise<boolean>
     /** False must prove absence; unreadable caller storage must reject. */
     existsForPower?(sessionId: string): Promise<boolean>
-    /** Must use the caller's effective runtime and an isolated Git worktree. */
+    /** Must use the caller's effective runtime and configured workspace/worktree strategy. */
     create(callerSessionId: string, input: CollaborationCreateInput): Promise<{ sessionId: string; workDir?: string }>
     /** Optional display titles for snapshot members; keyed by session id. */
     titles?(sessionIds: string[]): Promise<Record<string, string>> | Record<string, string>
     /** Names and worker session ids of the Agent Team members this session leads. */
     teamMemberIdentities?(sessionId: string): Promise<string[]> | string[]
+    /** Resolve a session's working directory for concurrency checks when absent from persisted state. */
+    workDir?(sessionId: string): Promise<string | null>
+    /** Resolve the caller session's repository and worktree choices for the delegation review dialog. */
+    workspaceContext?(callerSessionId: string): Promise<SessionDelegationWorkspaceContext | null>
     verifyUserInstruction?(sessionId: string, evidence: SessionUserInstruction): Promise<boolean>
   }
   models?: {
@@ -148,6 +154,7 @@ export function migrateCollaborationStore(value: unknown): Store {
     if (!member || typeof member !== 'object' || member.sessionId !== id || typeof member.rootSessionId !== 'string' ||
       !['queued', 'running', 'idle', 'blocked', 'completed', 'failed', 'stopped'].includes(member.state) ||
       (member.title !== undefined && typeof member.title !== 'string') ||
+      (member.workDir !== undefined && typeof member.workDir !== 'string') ||
       (member.completedAt !== undefined && (typeof member.completedAt !== 'string' || !Number.isFinite(Date.parse(member.completedAt)))) ||
       (member.completionResultId !== undefined && typeof member.completionResultId !== 'string')) throw new Error('Invalid collaboration member')
   }
@@ -266,14 +273,28 @@ export class SessionCollaborationService {
 
   async getModels(): Promise<SessionModelOption[]> { return this.deps.models?.list() ?? [] }
 
-  async getMemberRuntimes(callerSessionId: string): Promise<Array<{ sessionId: string; runtime?: SessionRuntimeSelection; state: CollaborationState; paused: boolean; error?: string }>> {
+  async getWorkspaceContext(callerSessionId: string): Promise<SessionDelegationWorkspaceContext | null> {
+    if (!this.deps.sessions.workspaceContext) return null
+    try {
+      return await this.deps.sessions.workspaceContext(callerSessionId)
+    } catch {
+      return null
+    }
+  }
+
+  async getMemberRuntimes(callerSessionId: string): Promise<Array<{ sessionId: string; runtime?: SessionRuntimeSelection; state: CollaborationState; paused: boolean; workDir?: string; error?: string }>> {
     const snapshot = await this.groupStatus(callerSessionId)
     return Promise.all(snapshot.members.filter(member => member.parentSessionId !== null).map(async member => {
+      const workDir = member.workDir ?? (
+        !member.stopped && ['queued', 'running', 'blocked'].includes(member.state) && this.deps.sessions.workDir
+          ? (await this.deps.sessions.workDir(member.sessionId).catch(() => null)) ?? undefined
+          : undefined
+      )
       try {
         const runtime = this.deps.models ? await this.deps.models.parentRuntime(member.sessionId) : member.runtime
-        return { sessionId: member.sessionId, runtime, state: member.state, paused: member.stopped }
+        return { sessionId: member.sessionId, runtime, state: member.state, paused: member.stopped, ...(workDir ? { workDir } : {}) }
       } catch (cause) {
-        return { sessionId: member.sessionId, runtime: member.runtime, state: member.state, paused: member.stopped, error: cause instanceof Error ? cause.message : String(cause) }
+        return { sessionId: member.sessionId, runtime: member.runtime, state: member.state, paused: member.stopped, ...(workDir ? { workDir } : {}), error: cause instanceof Error ? cause.message : String(cause) }
       }
     }))
   }
@@ -325,7 +346,7 @@ export class SessionCollaborationService {
         ? await this.deps.sessions.verifyUserInstruction(callerSessionId, item.userInstruction).catch(() => false) : false
       if (!verified || !runtime || (!item.runtime && !item.model)) explicit = false
       else explicitIds.add(item.id ?? String(index + 1))
-      return { id: item.id ?? String(index + 1), title: item.title, prompt: item.prompt, workDir: item.workDir, runtime, ...(error ? { error } : {}) }
+      return { id: item.id ?? String(index + 1), title: item.title, prompt: item.prompt, workDir: item.workDir, ...(item.worktreeMode !== undefined ? { worktreeMode: item.worktreeMode } : {}), runtime, ...(error ? { error } : {}) }
     }))
     if (new Set(sessions.map(item => item.id)).size !== sessions.length) throw ApiError.badRequest('Task ids must be unique')
     const batch = await this.mutate(() => {
@@ -344,7 +365,7 @@ export class SessionCollaborationService {
       if (!explicitIds.has(entry.id) || entry.sessionId || !entry.runtime) continue
       try {
         const runtime = await this.deps.models!.validate(entry.runtime)
-        const created = await this.create(callerSessionId, { requestId: `batch:${input.requestId}:${entry.id}`, title: entry.title, prompt: entry.prompt, workDir: entry.workDir, runtime, model: runtime.modelId, providerId: runtime.providerId }, { id, stopEpoch: batch.stopEpoch })
+        const created = await this.create(callerSessionId, { requestId: `batch:${input.requestId}:${entry.id}`, title: entry.title, prompt: entry.prompt, workDir: entry.workDir, worktreeMode: entry.worktreeMode, runtime, model: runtime.modelId, providerId: runtime.providerId }, { id, stopEpoch: batch.stopEpoch })
         await this.mutate(() => {
           const current = this.batch(callerSessionId, id)
           const target = current.sessions.find(item => item.id === entry.id)!
@@ -357,16 +378,43 @@ export class SessionCollaborationService {
     return (await this.listBatches(callerSessionId)).find(item => item.id === id)!
   }
 
-  async updateBatch(callerSessionId: string, id: string, revision: number, selections: Array<{ id: string; runtime: SessionRuntimeSelection }>): Promise<SessionDelegationBatch> {
-    if (!this.deps.models) throw ApiError.conflict('Model selection is unavailable')
-    const resolved = await Promise.all(selections.map(async item => ({ ...item, runtime: await this.deps.models!.validate(item.runtime) })))
+  async updateBatch(callerSessionId: string, id: string, revision: number, selections: SessionDelegationUpdateSelection[]): Promise<SessionDelegationBatch> {
+    if (!Array.isArray(selections) || selections.length === 0) throw ApiError.badRequest('At least one task update is required')
+    if (selections.some(item => item.runtime !== undefined) && !this.deps.models) throw ApiError.conflict('Model selection is unavailable')
+    const resolved = await Promise.all(selections.map(async item => {
+      if (item.worktreeMode !== undefined && item.worktreeMode !== 'direct' && item.worktreeMode !== 'new') {
+        throw ApiError.badRequest('Invalid worktreeMode')
+      }
+      if (item.workDir !== undefined && item.workDir !== null && (typeof item.workDir !== 'string' || !item.workDir.trim())) {
+        throw ApiError.badRequest('workDir must be a nonempty string or null')
+      }
+      if (item.runtime === undefined && item.workDir === undefined && item.worktreeMode === undefined) {
+        throw ApiError.badRequest('At least one of runtime, workDir, or worktreeMode is required')
+      }
+      return {
+        ...item,
+        ...(item.runtime !== undefined ? { runtime: await this.deps.models!.validate(item.runtime) } : {}),
+        ...(typeof item.workDir === 'string' ? { workDir: item.workDir.trim() } : {}),
+      }
+    }))
     await this.mutate(() => {
       const batch = this.batch(callerSessionId, id, revision)
       if (batch.state !== 'review' && batch.state !== 'failed') throw ApiError.conflict('This batch cannot be edited')
       for (const item of resolved) {
         const entry = batch.sessions.find(entry => entry.id === item.id)
         if (!entry || entry.launched) throw ApiError.conflict('Task is unavailable or already launched')
-        entry.runtime = item.runtime; delete entry.error
+        if (item.workDir !== undefined || item.worktreeMode !== undefined) {
+          const nextWorkDir = item.workDir === undefined ? entry.workDir : (item.workDir === null ? undefined : item.workDir)
+          const nextWorktreeMode = item.worktreeMode === undefined ? entry.worktreeMode : item.worktreeMode
+          if (entry.sessionId && (nextWorkDir !== entry.workDir || (nextWorktreeMode ?? 'direct') !== (entry.worktreeMode ?? 'direct'))) {
+            throw ApiError.conflict('Workspace cannot be changed after the session has been created')
+          }
+          if (item.workDir === null) delete entry.workDir
+          else if (item.workDir !== undefined) entry.workDir = item.workDir
+          if (item.worktreeMode !== undefined) entry.worktreeMode = item.worktreeMode
+        }
+        if (item.runtime !== undefined) entry.runtime = item.runtime
+        delete entry.error
       }
       batch.state = 'review'; batch.revision++; delete batch.error
     })
@@ -436,7 +484,7 @@ export class SessionCollaborationService {
         })
         this.heldCreations.add(`${callerSessionId}:${requestId}`)
         try {
-          const created = await this.create(callerSessionId, { requestId, title: entry.title, prompt: entry.prompt, workDir: entry.workDir, model: runtime.modelId, providerId: runtime.providerId, runtime }, { id, stopEpoch: snapshot.stopEpoch })
+          const created = await this.create(callerSessionId, { requestId, title: entry.title, prompt: entry.prompt, workDir: entry.workDir, worktreeMode: entry.worktreeMode, model: runtime.modelId, providerId: runtime.providerId, runtime }, { id, stopEpoch: snapshot.stopEpoch })
           await this.mutate(() => { const target = this.batch(callerSessionId, id).sessions.find(item => item.id === entry.id)!; target.sessionId = created.sessionId; target.messageId = created.messageId })
         } finally { this.heldCreations.delete(`${callerSessionId}:${requestId}`) }
       }
@@ -724,6 +772,7 @@ export class SessionCollaborationService {
       const parent = this.ensureMember(callerSessionId)
       const member = this.ensureMember(created.sessionId, parent.rootSessionId, callerSessionId)
       member.title = collaborationSessionTitle(input)
+      if (created.workDir) member.workDir = created.workDir
       if (input.runtime) member.runtime = input.runtime
       // Stop may arrive while workspace/session creation awaits. Keep the
       // independently created session visible, but do not launch stale work.

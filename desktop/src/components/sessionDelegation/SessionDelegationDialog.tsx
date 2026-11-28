@@ -1,4 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import { AlertTriangle } from 'lucide-react'
 import { sessionCollaborationApi, type SessionDelegationSnapshot } from '@/api/sessionCollaboration'
 import { ModelSelector, type ModelProviderChoice } from '@/components/controls/ModelSelector'
 import { Badge } from '@/components/ui/Badge'
@@ -9,10 +10,23 @@ import { SelectField } from '@/components/ui/SelectField'
 import { useTranslation } from '@/i18n'
 import { useSessionDelegationStore } from '@/stores/sessionDelegationStore'
 import type { RuntimeSelection } from '@/types/runtime'
-import type { SessionDelegationBatch, SessionRuntimeSelection } from '../../../../src/shared/sessionDelegation'
+import type { SessionDelegationBatch, SessionDelegationUpdateSelection, SessionRuntimeSelection } from '../../../../src/shared/sessionDelegation'
 import { DelegationChangeStatusList, DelegationSyncNotice } from './DelegationActivityExtras'
 import { delegatedSessionStatusLabel, delegatedSessionStatusTone, delegationApplyCountLabel, pendingSwitchLabel } from './delegationLabels'
-import { activeModelChange, delegationEntries, isRuntimeAvailable, pendingRuntime, type DelegatedSessionRow, type DelegationEntryView } from './sessionDelegationModel'
+import {
+  activeModelChange,
+  buildWorkspaceOptions,
+  delegationEntries,
+  isRuntimeAvailable,
+  isolateWorkspaceDraft,
+  parseWorkspaceOption,
+  pendingRuntime,
+  sharedDirectEntryKeys,
+  workspaceOptionValue,
+  type DelegatedSessionRow,
+  type DelegationEntryView,
+  type WorkspaceDraft,
+} from './sessionDelegationModel'
 
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const
 const EMPTY_ROWS: DelegatedSessionRow[] = []
@@ -54,6 +68,7 @@ function SessionDelegationDialogContent({ sessionId }: { sessionId: string }) {
   const [busy, setBusy] = useState(false)
   const [selected, setSelected] = useState<string[]>([])
   const [drafts, setDrafts] = useState<Record<string, SessionRuntimeSelection>>({})
+  const [workspaceDrafts, setWorkspaceDrafts] = useState<Record<string, WorkspaceDraft>>({})
   const [mode, setMode] = useState<'after_turn' | 'immediate'>('after_turn')
   const [resume, setResume] = useState(true)
   const draftRevisions = useRef(new Map<string, number>())
@@ -88,12 +103,13 @@ function SessionDelegationDialogContent({ sessionId }: { sessionId: string }) {
    */
   const settle = (submitted: string[]) => {
     const done = new Set(submitted)
-    if (![...selected, ...Object.keys(drafts)].some(key => !done.has(key))) {
+    if (![...selected, ...Object.keys(drafts), ...Object.keys(workspaceDrafts)].some(key => !done.has(key))) {
       setManageOpen(sessionId, false)
       return
     }
     setSelected(previous => previous.filter(key => !done.has(key)))
     setDrafts(previous => Object.fromEntries(Object.entries(previous).filter(([key]) => !done.has(key))))
+    setWorkspaceDrafts(previous => Object.fromEntries(Object.entries(previous).filter(([key]) => !done.has(key))))
   }
   const run = async (action: () => Promise<unknown>, submitted: string[]) => {
     if (busy) return
@@ -113,21 +129,45 @@ function SessionDelegationDialogContent({ sessionId }: { sessionId: string }) {
     for (const row of targets) if (!draftRevisions.current.has(row.batch.id)) draftRevisions.current.set(row.batch.id, row.batch.revision)
     setDrafts(previous => ({ ...previous, ...Object.fromEntries(targets.map(row => [row.key, value])) }))
   }
+  const editWorkspace = (targets: DelegationEntryView[], value: WorkspaceDraft) => {
+    const editable = targets.filter(row => !row.started && !row.entry.sessionId)
+    if (!editable.length) return
+    for (const row of editable) if (!draftRevisions.current.has(row.batch.id)) draftRevisions.current.set(row.batch.id, row.batch.revision)
+    setWorkspaceDrafts(previous => ({ ...previous, ...Object.fromEntries(editable.map(row => [row.key, value])) }))
+  }
+  const isolateRows = (targets: Array<{ row: DelegationEntryView; draft: WorkspaceDraft }>) => {
+    if (!targets.length) return
+    for (const { row } of targets) if (!draftRevisions.current.has(row.batch.id)) draftRevisions.current.set(row.batch.id, row.batch.revision)
+    setWorkspaceDrafts(previous => ({ ...previous, ...Object.fromEntries(targets.map(({ row, draft }) => [row.key, draft])) }))
+  }
   const discard = (batch: SessionDelegationBatch) => {
     draftRevisions.current.delete(batch.id)
     setDrafts(previous => Object.fromEntries(Object.entries(previous).filter(([key]) => !key.startsWith(`${batch.id}:`))))
+    setWorkspaceDrafts(previous => Object.fromEntries(Object.entries(previous).filter(([key]) => !key.startsWith(`${batch.id}:`))))
   }
   // Start and Cancel act on a batch's sessions that have not started; started ones are Apply's.
   const waitingKeys = (batch: SessionDelegationBatch) => batch.sessions.filter(entry => !entry.launched).map(entry => `${batch.id}:${entry.id}`)
   const confirm = (batch: SessionDelegationBatch) => {
     const waiting = waitingKeys(batch)
     return run(async () => {
-      const updates = batch.sessions.flatMap(entry => !entry.launched && drafts[`${batch.id}:${entry.id}`] ? [{ id: entry.id, runtime: drafts[`${batch.id}:${entry.id}`]! }] : [])
+      const updates: SessionDelegationUpdateSelection[] = batch.sessions.flatMap(entry => {
+        if (entry.launched) return []
+        const key = `${batch.id}:${entry.id}`
+        const runtimeDraft = drafts[key]
+        const workspaceDraft = workspaceDrafts[key]
+        if (!runtimeDraft && !workspaceDraft) return []
+        return [{
+          id: entry.id,
+          ...(runtimeDraft ? { runtime: runtimeDraft } : {}),
+          ...(workspaceDraft ? { workDir: workspaceDraft.workDir, worktreeMode: workspaceDraft.worktreeMode } : {}),
+        }]
+      })
       const current = updates.length ? await sessionCollaborationApi.update(sessionId, batch, updates) : batch
       if (updates.length) {
         // The server holds these choices now, under a new revision.
         draftRevisions.current.delete(batch.id)
         setDrafts(previous => Object.fromEntries(Object.entries(previous).filter(([key]) => !waiting.includes(key))))
+        setWorkspaceDrafts(previous => Object.fromEntries(Object.entries(previous).filter(([key]) => !waiting.includes(key))))
         setSnapshot(sessionId, { ...snapshot, batches: snapshot.batches.map(item => item.id === current.id ? current : item) })
       }
       await sessionCollaborationApi.act(sessionId, current, 'confirm')
@@ -176,17 +216,56 @@ function SessionDelegationDialogContent({ sessionId }: { sessionId: string }) {
             </div>
           </>}
         </div>
-        {batches.map(batch => (
+        {batches.map(batch => {
+          const batchEntries = entries.filter(row => row.batch.id === batch.id)
+          const sharedKeys = (batch.state === 'review' || batch.state === 'failed')
+            ? sharedDirectEntryKeys(snapshot, batch, workspaceDrafts)
+            : []
+          const isolatableTargets = snapshot.workspace?.isGitRepo
+            ? batchEntries.flatMap(row => {
+              if (!sharedKeys.includes(row.key) || row.started || row.entry.sessionId || locked(row)) return []
+              const draft = isolateWorkspaceDraft(row.entry, snapshot.workspace, workspaceDrafts[row.key])
+              return draft ? [{ row, draft }] : []
+            })
+            : []
+          return (
           <div key={batch.id} className="min-w-0">
             {batch.state !== 'launched' && <div className="mb-1"><Badge tone={batch.state === 'review' ? 'warning' : batch.state === 'failed' ? 'danger' : 'neutral'}>{t(`delegation.state.${batch.state}`)}</Badge></div>}
             {conflicted(batch) && <div role="alert" className="text-xs text-[var(--color-error)]">{t('delegation.conflict')} <Button size="sm" variant="ghost" onClick={() => discard(batch)}>{t('delegation.reload')}</Button></div>}
             {batch.error && <p role="alert" className="text-xs text-[var(--color-error)]">{batch.error}</p>}
-            {entries.filter(row => row.batch.id === batch.id).map(row => {
+            {sharedKeys.length > 0 && (
+              <div
+                data-testid="delegation-shared-workdir-notice"
+                className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-md)] bg-[var(--color-warning-container)] px-3 py-2 text-xs text-[var(--color-on-warning-container)]"
+              >
+                <div className="flex min-w-0 flex-1 items-start gap-2">
+                  <AlertTriangle size={14} strokeWidth={1.75} aria-hidden="true" className="mt-0.5 shrink-0" />
+                  <p className="min-w-0 leading-relaxed">
+                    {snapshot.workspace?.isGitRepo ? t('delegation.workspaceSharedNoticeGit') : t('delegation.workspaceSharedNoticePlain')}
+                  </p>
+                </div>
+                {isolatableTargets.length > 0 && (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={busy}
+                    onClick={() => isolateRows(isolatableTargets)}
+                  >
+                    {t('delegation.workspaceIsolateAll')}
+                  </Button>
+                )}
+              </div>
+            )}
+            {batchEntries.map(row => {
               const { entry, key } = row
               const title = entry.title ?? entry.prompt.slice(0, 80)
               const runtime = shown(row)
               const status = rows.find(item => item.key === key)
               const isLocked = locked(row)
+              const workspaceDraft = workspaceDrafts[key]
+              const workspaceOptions = !row.started && snapshot.workspace
+                ? buildWorkspaceOptions(snapshot.workspace, entry, t, workspaceDraft)
+                : null
               return (
                 <div key={key} data-testid="delegation-task-row" className="grid min-w-0 gap-3 border-b border-[var(--color-border)] py-3 last:border-b-0 @min-[560px]:grid-cols-[minmax(0,1fr)_260px] @min-[560px]:items-start">
                   <div className="min-w-0">
@@ -200,8 +279,19 @@ function SessionDelegationDialogContent({ sessionId }: { sessionId: string }) {
                       {entry.error && entry.error !== row.actual?.error && <p role="alert" className="break-words text-xs text-[var(--color-error)]">{entry.error}</p>}
                     </div>
                   </div>
-                  <div className="min-w-0 pl-[22px] @min-[560px]:pl-0">
+                  <div className="min-w-0 space-y-2 pl-[22px] @min-[560px]:pl-0">
                     <ModelSelector appearance="field" fluid ariaLabel={`${title} · ${t('delegation.model')}`} runtimeChoices={choices} runtimeSelection={runtime ? selection(runtime) : { providerId: null, modelId: '' }} onRuntimeSelectionChange={value => edit([row], value)} disabled={busy || !choices.length || batch.state === 'launching' || isLocked} />
+                    {workspaceOptions && (
+                      <SelectField
+                        label={`${title} · ${t('delegation.workspace')}`}
+                        labelHidden
+                        size="sm"
+                        value={workspaceOptionValue(entry, snapshot.workspace, workspaceDraft)}
+                        onChange={value => editWorkspace([row], parseWorkspaceOption(value))}
+                        disabled={busy || batch.state === 'launching' || isLocked || !!entry.sessionId}
+                        options={workspaceOptions}
+                      />
+                    )}
                   </div>
                 </div>
               )
@@ -211,7 +301,8 @@ function SessionDelegationDialogContent({ sessionId }: { sessionId: string }) {
               <Button size="sm" disabled={busy || conflicted(batch) || batch.sessions.some(entry => !entry.launched && !isRuntimeAvailable(snapshot, drafts[`${batch.id}:${entry.id}`] ?? entry.runtime))} onClick={() => void confirm(batch)}>{t('delegation.start')}</Button>
             </div>}
           </div>
-        ))}
+          )
+        })}
         <DelegationChangeStatusList sessionId={sessionId} />
       </div>
     </Modal>

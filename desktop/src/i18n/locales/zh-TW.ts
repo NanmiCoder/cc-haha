@@ -152,6 +152,13 @@ export const zh: Record<TranslationKey, string> = {
   "delegation.pendingSwitch.waiting": "等其他對話本輪結束後切換",
   "delegation.pendingSwitch.waitingFrom": "等其他對話本輪結束後切換，目前 {model}",
   "delegation.pendingSwitch.applying": "正在切換模型",
+  "delegation.workspace": "工作區",
+  "delegation.workspaceCurrent": "目前工作區",
+  "delegation.workspaceCurrentBranch": "目前工作區 ({branch})",
+  "delegation.workspaceNewWorktree": "新建暫時 worktree",
+  "delegation.workspaceSharedNoticeGit": "偵測到多個對話共用同一工作目錄；如涉及並行程式碼修改，建議分配不同已有 worktree 或切換為「新建暫時 worktree」。",
+  "delegation.workspaceSharedNoticePlain": "偵測到多個對話共用同一工作目錄；如涉及並行修改同一檔案，請留意潛在衝突。",
+  "delegation.workspaceIsolateAll": "切換為新建 worktree",
 
   "agentProfile.standardSummary": "使用完整工具集，可用範圍取決於已啟用的整合和權限。",
   "agentProfile.leanSummary": "支援程式開發、網路檢索、子 Agent 與任務管理，使用較短的系統提示詞。",

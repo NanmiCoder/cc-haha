@@ -276,3 +276,92 @@ it('requires reducing a cross-batch selection to eight before applying runtime c
   expect(submitted).toHaveLength(8)
   expect(submitted.some(item => item.sessionId === 'child-1-3')).toBe(false)
 })
+
+describe('workspace selection and concurrent edit notice', () => {
+  function gitFixture(): SessionDelegationSnapshot {
+    return {
+      ...fixture(),
+      workspace: {
+        workDir: '/repo/main',
+        isGitRepo: true,
+        worktrees: [
+          { path: '/repo/main', branch: 'main', current: true },
+          { path: '/repo/feat-ui', branch: 'feat/ui', current: false },
+        ],
+      },
+    }
+  }
+
+  it('lets each waiting task pick an existing worktree or new temporary worktree and submits the updates on Start', async () => {
+    vi.mocked(sessionCollaborationApi.update).mockResolvedValue({ ...gitFixture().batches[0]!, revision: 2 })
+    openDialog(gitFixture())
+
+    const builderWorkspace = screen.getByLabelText('Builder · Workspace')
+    const reviewerWorkspace = screen.getByLabelText('Reviewer · Workspace')
+    expect(builderWorkspace).toHaveValue('current')
+    expect(reviewerWorkspace).toHaveValue('current')
+    expect(screen.getByTestId('delegation-shared-workdir-notice')).toBeInTheDocument()
+    // Non-blocking notice never disables Start.
+    expect(screen.getByRole('button', { name: 'Start sessions' })).toBeEnabled()
+
+    fireEvent.change(builderWorkspace, { target: { value: 'worktree:/repo/feat-ui' } })
+    expect(screen.queryByTestId('delegation-shared-workdir-notice')).not.toBeInTheDocument()
+
+    fireEvent.change(reviewerWorkspace, { target: { value: 'new' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Start sessions' }))
+    await waitFor(() => expect(sessionCollaborationApi.update).toHaveBeenCalledWith('parent', expect.objectContaining({ revision: 1 }), [
+      { id: 'build', workDir: '/repo/feat-ui', worktreeMode: 'direct' },
+      { id: 'review', workDir: null, worktreeMode: 'new' },
+    ]))
+    await waitFor(() => expect(sessionCollaborationApi.act).toHaveBeenCalledWith('parent', expect.objectContaining({ revision: 2 }), 'confirm'))
+  })
+
+  it('supports one-click isolation to new temporary worktrees from the shared-directory notice', async () => {
+    vi.mocked(sessionCollaborationApi.update).mockResolvedValue({ ...gitFixture().batches[0]!, revision: 2 })
+    openDialog(gitFixture())
+
+    expect(screen.getByTestId('delegation-shared-workdir-notice')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Use new worktree' }))
+    expect(screen.queryByTestId('delegation-shared-workdir-notice')).not.toBeInTheDocument()
+    expect(screen.getByLabelText('Builder · Workspace')).toHaveValue('new')
+    expect(screen.getByLabelText('Reviewer · Workspace')).toHaveValue('new')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Start sessions' }))
+    await waitFor(() => expect(sessionCollaborationApi.update).toHaveBeenCalledWith('parent', expect.objectContaining({ revision: 1 }), [
+      { id: 'build', workDir: null, worktreeMode: 'new' },
+      { id: 'review', workDir: null, worktreeMode: 'new' },
+    ]))
+  })
+
+  it('preserves linked worktree base during one-click isolation and never redirects external custom paths', async () => {
+    const linked = gitFixture()
+    linked.batches[0]!.sessions[0]!.workDir = '/repo/feat-ui'
+    linked.batches[0]!.sessions[1]!.workDir = '/repo/feat-ui'
+    vi.mocked(sessionCollaborationApi.update).mockResolvedValue({ ...linked.batches[0]!, revision: 2 })
+    openDialog(linked)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Use new worktree' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Start sessions' }))
+    await waitFor(() => expect(sessionCollaborationApi.update).toHaveBeenCalledWith('parent', expect.objectContaining({ revision: 1 }), [
+      { id: 'build', workDir: '/repo/feat-ui', worktreeMode: 'new' },
+      { id: 'review', workDir: '/repo/feat-ui', worktreeMode: 'new' },
+    ]))
+
+    cleanup()
+    const external = gitFixture()
+    external.batches[0]!.sessions[0]!.workDir = '/other/repo-b'
+    external.batches[0]!.sessions[1]!.workDir = '/other/repo-b'
+    openDialog(external)
+    expect(screen.getByTestId('delegation-shared-workdir-notice')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Use new worktree' })).not.toBeInTheDocument()
+  })
+
+  it('disables workspace switching for an entry whose session was already created before a partial launch failure', () => {
+    const data = gitFixture()
+    data.batches[0]!.state = 'failed'
+    data.batches[0]!.sessions[0]!.sessionId = 'created-child'
+    openDialog(data)
+    expect(screen.getByLabelText('Builder · Workspace')).toBeDisabled()
+    expect(screen.getByLabelText('Reviewer · Workspace')).toBeEnabled()
+  })
+})

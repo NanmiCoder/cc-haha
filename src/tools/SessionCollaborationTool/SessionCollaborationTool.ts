@@ -11,8 +11,10 @@ const runtime = z.strictObject({
   effortLevel: z.string().min(1).max(30).optional(),
   openAIFastMode: z.boolean().optional(),
 })
+const worktreeMode = z.enum(['direct', 'new'])
 const creationFields = {
   prompt, title: z.string().max(200).optional(), workDir: z.string().max(4096).optional(),
+  worktreeMode: worktreeMode.optional().describe('Git workspace strategy. Default "direct": run directly in workDir (or the parent workspace when omitted, or an existing worktree path without nesting). Use "new" only when isolated parallel file edits require creating a new temporary worktree.'),
   runtime: runtime.optional(), model: id.optional(), providerId: id.nullable().optional(),
   userInstruction: z.strictObject({ quote: z.string().min(1).max(4000) }).optional().describe('Only when the human explicitly assigned this task to this model: quote their exact instruction. Never quote your own suggestion, another session, a negation or a hypothetical question. Missing or ambiguous instructions require the desktop review card.'),
 }

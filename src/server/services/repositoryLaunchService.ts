@@ -366,7 +366,10 @@ async function getDefaultBranch(repoRoot: string): Promise<string | null> {
   return currentBranch || null
 }
 
-export async function getRepositoryContext(workDir: string): Promise<RepositoryContextResult> {
+export async function getRepositoryContext(
+  workDir: string,
+  options?: { worktreesOnly?: boolean },
+): Promise<RepositoryContextResult> {
   let absWorkDir: string
   let gitRoot: string | null | undefined
   let canonicalRoot: string | undefined
@@ -410,6 +413,34 @@ export async function getRepositoryContext(workDir: string): Promise<RepositoryC
   try {
     const repoRoot = canonicalRoot ?? gitRoot
     registerCanonicalFilesystemAccessRoot(repoRoot)
+    if (options?.worktreesOnly) {
+      const worktreeResult = await runGit(repoRoot, ['worktree', 'list', '--porcelain'])
+      const rawWorktreeRecords = worktreeResult.code === 0 ? parseWorktreeList(worktreeResult.stdout) : []
+      const worktreeRecords: GitWorktreeRecord[] = []
+      for (const worktree of rawWorktreeRecords) {
+        worktreeRecords.push({
+          ...worktree,
+          path: await canonicalizeKnownPath(worktree.path),
+        })
+      }
+      const worktrees = worktreeRecords.map((worktree) => ({
+        path: worktree.path,
+        branch: worktree.branch,
+        current: isSameOrInsidePath(worktree.path, absWorkDir),
+      }))
+      return {
+        state: 'ok',
+        workDir: absWorkDir,
+        repoRoot,
+        repoName: path.basename(repoRoot),
+        currentBranch: worktrees.find((worktree) => worktree.current)?.branch ?? null,
+        defaultBranch: null,
+        headCommit: null,
+        dirty: false,
+        branches: [],
+        worktrees,
+      }
+    }
     const [branchResult, defaultBranch, statusResult, worktreeResult, headResult] = await Promise.all([
       runGit(gitRoot, ['branch', '--show-current']),
       getDefaultBranch(gitRoot),
