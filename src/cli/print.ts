@@ -2427,10 +2427,6 @@ function runHeadlessStreaming(
 
   const run = async (leadMail?: { teamName: string; revision: number; messages: TeammateMessage[] }) => {
     if (running || disposed) {
-      if (leadMail) {
-        leadMailboxPoll.finalDrainDone = false
-        await returnClaimedMailboxMessages(TEAM_LEAD_NAME, leadMail.teamName, leadMail.messages)
-      }
       return
     }
 

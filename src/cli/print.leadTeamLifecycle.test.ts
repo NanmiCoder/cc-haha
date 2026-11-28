@@ -223,6 +223,40 @@ test('restoring a paused team keeps unread mail held without waking the idle lea
   }
 }, 15_000)
 
+test('a user message arriving while claimed mail prepares a turn preempts the mail and returns it to the inbox', async () => {
+  const team = 'preempted-lead-mail'
+  await setWorker(team, { isActive: true }, getSessionId())
+  await ensureTeamRuntimeControl(team, teamControlIdentity(readTeamFile(team)!), 'test-owner', { approvedLaunch: true })
+  expect(await mailbox.writeToMailbox('team-lead', {
+    from: 'worker', text: 'deferred report', timestamp: new Date().toISOString(),
+  }, team)).toBe(true)
+
+  const lead = startLead(team, false)
+  const realClaim = mailbox.claimMailboxMessages
+  let preempted = false
+  const claim = spyOn(mailbox, 'claimMailboxMessages').mockImplementation(async (...args: Parameters<typeof realClaim>) => {
+    const claimed = await realClaim(...args)
+    if (!preempted && claimed && claimed.length > 0) {
+      preempted = true
+      // Enqueue a user turn right as run(leadMail) is about to prepare its turn.
+      queueMicrotask(() => lead.say('user goes first'))
+    }
+    return claimed
+  })
+  try {
+    await lead.control('team_runtime_snapshot', { team_name: team, created_at: CREATED_AT })
+    await until(() => prompts.length >= 2)
+    expect(prompts.map(prompt => prompt.text)).toEqual([
+      'user goes first',
+      '<teammate-message teammate_id="worker">\ndeferred report\n</teammate-message>',
+    ])
+    expect(await mailbox.readUnreadMessages('team-lead', team)).toEqual([])
+  } finally {
+    claim.mockRestore()
+    await lead.close()
+  }
+}, 15_000)
+
 test('a mailbox poll released after its lead closes cannot enqueue another turn', async () => {
   const team = 'closed-lead-poll'
   await finishedTeam(team)
