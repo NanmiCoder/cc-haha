@@ -203,6 +203,26 @@ test('restoring a running team wakes an idle lead and delivers its backlog in se
   }
 }, 15_000)
 
+test('restoring a paused team keeps unread mail held without waking the idle lead', async () => {
+  const team = 'restored-paused-lead-mail'
+  await setWorker(team, { isActive: true }, getSessionId())
+  const control = await ensureTeamRuntimeControl(team, teamControlIdentity(readTeamFile(team)!), 'test-owner', { approvedLaunch: false })
+  expect(control.status).toBe('paused')
+  expect(await mailbox.writeToMailbox('team-lead', {
+    from: 'worker', text: 'held report', timestamp: new Date().toISOString(),
+  }, team)).toBe(true)
+
+  const lead = startLead(team, false)
+  try {
+    await lead.control('team_runtime_snapshot', { team_name: team, created_at: CREATED_AT })
+    await Bun.sleep(600)
+    expect(prompts).toEqual([])
+    expect((await mailbox.readUnreadMessages('team-lead', team)).map(m => m.text)).toEqual(['held report'])
+  } finally {
+    await lead.close()
+  }
+}, 15_000)
+
 test('a mailbox poll released after its lead closes cannot enqueue another turn', async () => {
   const team = 'closed-lead-poll'
   await finishedTeam(team)
