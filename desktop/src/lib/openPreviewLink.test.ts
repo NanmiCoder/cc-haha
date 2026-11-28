@@ -189,6 +189,22 @@ describe('openPreviewLink for a document the workspace can draw', () => {
     await waitFor(() => expect(openPath).toHaveBeenCalledWith('/work/out/launch.pptx'))
     expect(workspaceOpen.file).not.toHaveBeenCalled()
   })
+
+  it('opens an outside-workspace Antigravity file:// image with the system app instead of a 403 workspace tab', async () => {
+    const artifact = '/Users/nanmi/.gemini/antigravity-cli/brain/c35ad68f/shanghai_bund_v3.jpg'
+    expect(openPreviewLink(`file://${artifact}`, 's1')).toBe(true)
+
+    await waitFor(() => expect(openPath).toHaveBeenCalledWith(artifact))
+    expect(getWorkspaceFile).toHaveBeenCalledWith('s1', artifact)
+    expect(workspaceOpen.file).not.toHaveBeenCalled()
+  })
+
+  it('still previews workspace images in the workspace panel', async () => {
+    expect(openPreviewLink('outputs/poster.jpg', 's1')).toBe(true)
+
+    await waitFor(() => expect(workspaceOpen.file).toHaveBeenCalledWith('s1', 'outputs/poster.jpg', {}))
+    expect(openPath).not.toHaveBeenCalled()
+  })
 })
 
 describe('openPreviewLink', () => {

@@ -21,6 +21,7 @@ import {
   type ToolErrorSeverity,
 } from './activityGroupModel'
 import { ImageGenerationGroup, type ImageGenerationItem } from './ImageGenerationBlock'
+import { InlineImageGallery } from './InlineImageGallery'
 import { isImageGenerationToolName } from './imageGenerationTools'
 import { BrowserActivityCard } from './BrowserActivityCard'
 import { useAgentRunActivity } from './useAgentRunActivity'
@@ -35,6 +36,9 @@ import type { TranslationKey } from '../../i18n'
 import { SETTINGS_TAB_ID, useTabStore } from '../../stores/tabStore'
 import { listPendingPermissions, useChatStore } from '../../stores/chatStore'
 import { useUIStore } from '../../stores/uiStore'
+import { useWorkspaceContentStore } from '../../stores/workspaceContentStore'
+import { getServerBaseUrl } from '../../lib/desktopRuntime'
+import { createAssistantMarkdownImageResolver } from '../../lib/markdownImages'
 import type { AgentTaskNotification, BackgroundAgentTask, UIMessage } from '../../types/chat'
 import { AGENT_LIFECYCLE_TYPES } from '../../types/team'
 
@@ -750,6 +754,17 @@ function AgentCallCard({
   const [expanded, setExpanded] = useState(false)
   const [previewOpen, setPreviewOpen] = useState(false)
   const t = useTranslation()
+  const workDir = useWorkspaceContentStore((s) => (sessionId ? s.statusBySession[sessionId]?.workDir : undefined))
+  const resolvePreviewImageSrc = useMemo(
+    () => (sessionId
+      ? createAssistantMarkdownImageResolver({
+          baseUrl: getServerBaseUrl(),
+          sessionId,
+          workDir,
+        })
+      : undefined),
+    [sessionId, workDir],
+  )
   const input = toolCall.input && typeof toolCall.input === 'object'
     ? toolCall.input as Record<string, unknown>
     : {}
@@ -998,7 +1013,16 @@ function AgentCallCard({
         width={900}
       >
         <div className="scrollbar-autohide scroll-edge-fade max-h-[70vh] overflow-y-auto">
-          <MarkdownRenderer content={previewText || errorText} />
+          <MarkdownRenderer
+            content={previewText || errorText}
+            resolveImageSrc={resolvePreviewImageSrc}
+          />
+          <InlineImageGallery
+            text={previewText || errorText}
+            sessionId={sessionId ?? undefined}
+            workDir={workDir}
+            deduplicateMarkdownImages={Boolean(resolvePreviewImageSrc)}
+          />
         </div>
       </Modal>
     </div>

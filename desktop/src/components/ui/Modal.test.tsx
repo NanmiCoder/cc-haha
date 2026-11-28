@@ -151,4 +151,30 @@ describe('Modal', () => {
     expect(onClose).not.toHaveBeenCalled()
     expect(document.body.contains(dialog)).toBe(true)
   })
+
+  it('routes Escape and Tab focus trapping only to the topmost nested modal', async () => {
+    const closeOuter = vi.fn()
+    const closeInner = vi.fn()
+    render(
+      <Modal open onClose={closeOuter} title="Subagent Result">
+        <button type="button">Outer action</button>
+        <Modal open onClose={closeInner} title="Lightbox" variant="lightbox">
+          <button type="button">Inner first</button>
+          <button type="button">Inner last</button>
+        </Modal>
+      </Modal>,
+    )
+
+    const innerDialog = await screen.findByRole('dialog', { name: 'Lightbox' })
+    const innerFirst = within(innerDialog).getByRole('button', { name: 'Inner first' })
+    const innerLast = within(innerDialog).getByRole('button', { name: 'Inner last' })
+    innerLast.focus()
+
+    fireEvent.keyDown(document, { key: 'Tab' })
+    expect(document.activeElement).toBe(innerFirst)
+
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(closeInner).toHaveBeenCalledTimes(1)
+    expect(closeOuter).not.toHaveBeenCalled()
+  })
 })
