@@ -323,10 +323,10 @@ export const useProviderStore = create<ProviderStore>((set, get) => ({
     }
     const version = officialCatalogVersions.get(providerId) ?? 0
     const promise = (async () => {
-      const { models } = options
+      const { models, fallback } = options
         ? await modelsApi.catalog(providerId, options)
         : await modelsApi.catalog(providerId)
-      if (models.length > 0 && (officialCatalogVersions.get(providerId) ?? 0) === version) {
+      if (models.length > 0 && !fallback && (officialCatalogVersions.get(providerId) ?? 0) === version) {
         set((state) => ({
           officialCatalogs: {
             ...state.officialCatalogs,

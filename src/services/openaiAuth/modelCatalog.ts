@@ -8,7 +8,7 @@ import {
   clearOpenAICodexClientVersionCache,
   resolveOpenAICodexClientVersion,
 } from './clientVersion.js'
-import { createModelCatalogCache } from '../modelCatalogCache.js'
+import { createModelCatalogCache, type CatalogResolution } from '../modelCatalogCache.js'
 import { ensureFreshOpenAITokens } from './index.js'
 import { getOpenAIOAuthTokens } from './storage.js'
 import {
@@ -173,7 +173,7 @@ export async function fetchOpenAICodexModelCatalog(
     .filter((model): model is OpenAIModelCatalogEntry => model !== null)
 }
 
-export async function getOpenAICodexModelCatalog(options?: {
+export async function resolveOpenAICodexModelCatalog(options?: {
   fetchOverride?: typeof fetch
   forceRefresh?: boolean
   waitForInitial?: boolean
@@ -181,9 +181,9 @@ export async function getOpenAICodexModelCatalog(options?: {
   resolveProxyUrl?: () => Promise<string | null | undefined>
   /** Explicit desktop credentials; null must never fall through to CLI storage. */
   tokens?: OpenAIModelCatalogTokens | null
-}): Promise<OpenAIModelCatalogEntry[]> {
+}): Promise<CatalogResolution<OpenAIModelCatalogEntry[]>> {
   const tokens = options?.tokens === undefined ? getOpenAIOAuthTokens() : options.tokens
-  return catalogCache.resolve({
+  return catalogCache.resolveDetailed({
     accountKey: modelCatalogAccountKey(tokens),
     fetchCatalog: async () => {
       const models = await fetchOpenAICodexModelCatalog(
@@ -200,6 +200,12 @@ export async function getOpenAICodexModelCatalog(options?: {
     ...(tokens && options?.waitForInitial ? { waitForInitial: true } : {}),
     ...(options?.throwOnError ? { throwOnError: true } : {}),
   })
+}
+
+export async function getOpenAICodexModelCatalog(
+  options?: Parameters<typeof resolveOpenAICodexModelCatalog>[0],
+): Promise<OpenAIModelCatalogEntry[]> {
+  return (await resolveOpenAICodexModelCatalog(options)).models
 }
 
 export function clearOpenAICodexModelCatalogCache(): void {

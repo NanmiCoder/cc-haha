@@ -2283,6 +2283,7 @@ describe('controlled runtime pickers outside the composer', () => {
       expect(dropdown.getByRole('button', { name: /GPT-6\.2 Sol/ })).toBeInTheDocument()
       expect(dropdown.getByRole('button', { name: /Grok 5 Live/ })).toBeInTheDocument()
     })
+    expect(catalogSpy).toHaveBeenCalledWith('claude-official')
     expect(catalogSpy).toHaveBeenCalledWith('openai-official')
     expect(catalogSpy).toHaveBeenCalledWith('grok-official')
 
@@ -2294,7 +2295,7 @@ describe('controlled runtime pickers outside the composer', () => {
 
     // Reopening reuses the cached catalogs without refetching.
     await clickByRole(/GPT-6\.2 Sol/)
-    expect(catalogSpy).toHaveBeenCalledTimes(2)
+    expect(catalogSpy).toHaveBeenCalledTimes(3)
   })
 
   it('loads Claude Official and DeepSeek Account live catalogs when ChatGPT Official is the default provider (#2054)', async () => {
@@ -2355,12 +2356,108 @@ describe('controlled runtime pickers outside the composer', () => {
     })
     expect(catalogSpy).toHaveBeenCalledWith('claude-official')
     expect(catalogSpy).toHaveBeenCalledWith('deepseek-account')
-    expect(catalogSpy).not.toHaveBeenCalledWith('openai-official')
+    expect(catalogSpy).toHaveBeenCalledWith('openai-official')
 
     fireEvent.click(dropdown.getByRole('button', { name: /Opus 5\.5/ }))
     expect(onRuntimeSelectionChange).toHaveBeenLastCalledWith(expect.objectContaining({
       providerId: null,
       modelId: 'claude-opus-5-5',
     }))
+  })
+
+  it('fetches the live catalog for ChatGPT Official even when it is the default provider whose startup list had only bundled fallback', async () => {
+    const startupFallbackModels: ModelInfo[] = [
+      { id: 'gpt-6-astra', name: 'GPT-6 Astra', description: 'Bundled Astra', context: '258400' },
+      { id: 'gpt-6-sol', name: 'GPT-6-Sol', description: 'Bundled Sol', context: '258400' },
+      { id: 'gpt-6.1-sol', name: 'GPT-6.1-Sol', description: 'Bundled 6.1 Sol', context: '258400' },
+    ]
+    const liveOpenAIModels: ModelInfo[] = [
+      { id: 'gpt-6.2-astra', name: 'GPT-6.2 Astra', description: 'Live Astra', context: '258400' },
+      { id: 'gpt-6.2-sol', name: 'GPT-6.2-Sol', description: 'Live Sol', context: '475000' },
+    ]
+    const catalogSpy = vi.spyOn(modelsApi, 'catalog').mockImplementation(async (providerId) => {
+      if (providerId === 'openai-official') return { models: liveOpenAIModels }
+      return { models: [] }
+    })
+
+    useHahaOAuthStore.setState({ status: { loggedIn: false }, fetchStatus: async () => {} })
+    useHahaOpenAIOAuthStore.setState({
+      status: { loggedIn: true, expiresAt: null, accountId: 'acct-1', email: 'user@example.test' },
+      fetchStatus: async () => {},
+    })
+    useHahaGrokOAuthStore.setState({ status: { loggedIn: false }, fetchStatus: async () => {} })
+    useHahaDeepSeekOAuthStore.setState({ status: { loggedIn: false }, fetchStatus: async () => {} })
+    useSettingsStore.setState({
+      locale: 'en',
+      availableModels: startupFallbackModels,
+      currentModel: startupFallbackModels[1],
+      activeProviderName: 'ChatGPT Official',
+    })
+    useProviderStore.setState({
+      providers: [],
+      activeId: OPENAI_OFFICIAL_PROVIDER_ID,
+      hasLoadedProviders: true,
+      isLoading: false,
+    })
+
+    render(<ModelSelector runtimeKey="__draft__" />)
+
+    await clickByRole(/GPT-6-Sol/)
+    const dropdown = within(screen.getByTestId('model-selector-dropdown'))
+
+    await waitFor(() => {
+      expect(dropdown.getByRole('button', { name: /GPT-6\.2-Sol/ })).toBeInTheDocument()
+      expect(dropdown.getByRole('button', { name: /GPT-6\.2 Astra/ })).toBeInTheDocument()
+    })
+    expect(catalogSpy).toHaveBeenCalledWith('openai-official')
+  })
+
+  it('does not freeze a fallback catalog in providerStore and retries on the next open', async () => {
+    const fallbackModels: ModelInfo[] = [
+      { id: 'gpt-6-sol', name: 'GPT-6-Sol', description: 'Bundled Sol', context: '258400' },
+    ]
+    const liveModels: ModelInfo[] = [
+      { id: 'gpt-6.2-sol', name: 'GPT-6.2-Sol', description: 'Live Sol', context: '475000' },
+    ]
+    const catalogSpy = vi.spyOn(modelsApi, 'catalog')
+      .mockResolvedValueOnce({ models: fallbackModels, fallback: true })
+      .mockResolvedValueOnce({ models: liveModels })
+
+    useHahaOAuthStore.setState({ status: { loggedIn: false }, fetchStatus: async () => {} })
+    useHahaOpenAIOAuthStore.setState({
+      status: { loggedIn: true, expiresAt: null, accountId: 'acct-1', email: 'user@example.test' },
+      fetchStatus: async () => {},
+    })
+    useHahaGrokOAuthStore.setState({ status: { loggedIn: false }, fetchStatus: async () => {} })
+    useHahaDeepSeekOAuthStore.setState({ status: { loggedIn: false }, fetchStatus: async () => {} })
+    useSettingsStore.setState({
+      locale: 'en',
+      availableModels: fallbackModels,
+      currentModel: fallbackModels[0],
+      activeProviderName: 'ChatGPT Official',
+    })
+    useProviderStore.setState({
+      providers: [],
+      activeId: OPENAI_OFFICIAL_PROVIDER_ID,
+      hasLoadedProviders: true,
+      isLoading: false,
+    })
+
+    render(<ModelSelector runtimeKey="__draft__" />)
+
+    // First open receives a fallback response (e.g. transient upstream failure).
+    await clickByRole(/^GPT-6-Sol, ChatGPT Official$/)
+    await waitFor(() => expect(catalogSpy).toHaveBeenCalledTimes(1))
+    expect(useProviderStore.getState().officialCatalogs['openai-official']).toBeUndefined()
+
+    // Close and reopen once upstream recovers: retries and caches the live catalog.
+    await clickByRole(/^GPT-6-Sol, ChatGPT Official$/)
+    await clickByRole(/^GPT-6-Sol, ChatGPT Official$/)
+    const dropdown = within(screen.getByTestId('model-selector-dropdown'))
+    await waitFor(() => {
+      expect(dropdown.getByRole('button', { name: /GPT-6\.2-Sol/ })).toBeInTheDocument()
+    })
+    expect(catalogSpy).toHaveBeenCalledTimes(2)
+    expect(useProviderStore.getState().officialCatalogs['openai-official']).toEqual(liveModels)
   })
 })

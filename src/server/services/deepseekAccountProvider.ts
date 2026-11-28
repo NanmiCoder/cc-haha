@@ -3,9 +3,10 @@ import {
   DEEPSEEK_AUTH_HEADER,
   DEEPSEEK_OAUTH_DUMMY_KEY,
 } from '../../services/deepseekAuth/client.js'
+import type { CatalogResolution } from '../../services/modelCatalogCache.js'
 import {
   DEEPSEEK_ACCOUNT_MODEL_CATALOG,
-  getDeepSeekAccountModelCatalog,
+  resolveDeepSeekAccountModelCatalog,
   type DeepSeekAccountModel,
 } from '../../services/deepseekAuth/modelCatalog.js'
 import {
@@ -131,15 +132,22 @@ export async function resolveDeepSeekAccountRequestHeaders(): Promise<
  * `forceRefresh` waits for a fresh listing (the settings card); without it the
  * cached listing answers at once, since `/api/models` gates the first paint.
  */
-export async function listDeepSeekAccountModels(
-  options?: { forceRefresh?: boolean; throwOnError?: boolean },
-): Promise<readonly DeepSeekAccountModel[]> {
+export async function resolveDeepSeekAccountModels(
+  options?: { forceRefresh?: boolean; waitForInitial?: boolean; throwOnError?: boolean },
+): Promise<CatalogResolution<readonly DeepSeekAccountModel[]>> {
   const tokens = await hahaDeepSeekOAuthService.loadTokens()
-  return getDeepSeekAccountModelCatalog({
+  return resolveDeepSeekAccountModelCatalog({
     token: tokens && isInferenceEligibleGrant(tokens) ? tokens.token : null,
     ...(options?.forceRefresh && { forceRefresh: true }),
+    ...(options?.waitForInitial && { waitForInitial: true }),
     ...(options?.throwOnError && { throwOnError: true }),
     // Same network proxy as the account's sign-in and status requests.
     resolveProxyUrl: async () => (await hahaDeepSeekOAuthService.getRequestOptions()).proxyUrl,
   })
+}
+
+export async function listDeepSeekAccountModels(
+  options?: Parameters<typeof resolveDeepSeekAccountModels>[0],
+): Promise<readonly DeepSeekAccountModel[]> {
+  return (await resolveDeepSeekAccountModels(options)).models
 }
