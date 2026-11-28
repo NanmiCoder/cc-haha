@@ -1048,6 +1048,9 @@ export async function getSubagentRunByAgentId(
   const workflowState = await workflowService
     .getAgentRunState(sessionId, transcript.agentId)
     .catch(() => null)
+  const workflowRunStatusUncertain =
+    workflowState?.run.status === 'running' &&
+    (workflowState.run.statusUncertain ?? workflowState.run.incomplete === true)
   const status: SubagentRunStatus = workflowState
     ? workflowState.agent.state === 'done'
       ? 'completed'
@@ -1055,7 +1058,9 @@ export async function getSubagentRunByAgentId(
         ? 'stopped'
         : workflowState.agent.state === 'error' || workflowState.run.status === 'failed'
           ? 'failed'
-          : 'running'
+          : workflowRunStatusUncertain
+            ? 'unknown'
+            : 'running'
     : transcript.historyComplete === false ? 'unknown' : 'completed'
 
   return {

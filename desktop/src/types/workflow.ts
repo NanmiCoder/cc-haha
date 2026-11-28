@@ -69,6 +69,8 @@ export type WorkflowRun = {
   progress: WorkflowProgressEvent[]
   result?: string
   error?: string
+  incomplete?: boolean
+  statusUncertain?: boolean
 }
 
 export type WorkflowPhaseMeta = {
@@ -117,6 +119,12 @@ export function isWorkflowAgentEvent(
   return event.type === 'workflow_agent'
 }
 
+export function isUncertainRunningWorkflow(
+  run: Pick<WorkflowRun, 'status' | 'incomplete' | 'statusUncertain'>,
+): boolean {
+  return run.status === 'running' && (run.statusUncertain ?? run.incomplete === true)
+}
+
 /**
  * A finished run rebuilt from disk, as the server reconstructs it.
  *
@@ -135,6 +143,8 @@ export type ReconstructedWorkflowRun = {
   endedAt?: number
   result?: string
   error?: string
+  incomplete?: boolean
+  statusUncertain?: boolean
   /** Latest durable task snapshot, including resume-cache markers. */
   progress?: WorkflowProgressEvent[]
   agents: Array<{

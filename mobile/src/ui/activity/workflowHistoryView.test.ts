@@ -40,10 +40,10 @@ describe('workflowHistoryView', () => {
 
     expect(
       resolveHistoryPhases(
-        { phases: [{ index: 1, title: '调研' }] },
+        { phases: [{ index: 1, title: '调研', agents: [] }] },
         { phases: [{ title: 'ignored' }] }
       )
-    ).toEqual([{ index: 1, title: '调研' }])
+    ).toEqual([{ index: 1, title: '调研', agents: [] }])
 
     expect(
       resolveHistoryPhases(
@@ -51,8 +51,8 @@ describe('workflowHistoryView', () => {
         { phases: [{ title: '调研' }, { title: '实现' }, { title: '  ' }] }
       )
     ).toEqual([
-      { index: 1, title: '调研' },
-      { index: 2, title: '实现' },
+      { index: 1, title: '调研', agents: [] },
+      { index: 2, title: '实现', agents: [] },
     ])
   })
 })

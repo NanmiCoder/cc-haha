@@ -49,10 +49,10 @@ export async function handleWorkflowsApi(
     // Everything this session ever ran, rebuilt from disk. The desktop calls
     // this when a session is opened so a finished run is still visible.
     if (method === 'GET' && first === 'session-runs' && segments[3]) {
-      const runs = await workflowService.reconstructSessionRuns(
+      const snapshot = await workflowService.reconstructSessionRunsSnapshot(
         decodeURIComponent(segments[3]),
       )
-      return Response.json({ runs })
+      return Response.json(snapshot)
     }
 
     if (method === 'GET' && first === 'runs' && segments[3] && segments[4]) {

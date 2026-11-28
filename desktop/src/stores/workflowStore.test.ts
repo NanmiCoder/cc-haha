@@ -18,6 +18,7 @@ import {
   workflowRunIdentity,
 } from './workflowStore'
 import type { ReconstructedWorkflowRun } from '../types/workflow'
+import { buildSessionActivityModel } from '../components/activity/sessionActivityModel'
 
 const SESSION = 'session-1'
 const TASK = 'w1234abcd'
@@ -833,5 +834,58 @@ describe('hydrateSession', () => {
       status: 'completed',
     })
     expect(run?.ownerAgentId).toBeUndefined()
+  })
+
+  it('does not treat uncertain incomplete reconstructed runs as active, while keeping confirmed running runs active', async () => {
+    const uncertainRun: ReconstructedWorkflowRun = {
+      ...RECONSTRUCTED,
+      runId: 'wf_uncertain',
+      taskId: 't-uncertain',
+      status: 'running',
+      endedAt: undefined,
+      incomplete: true,
+      statusUncertain: true,
+      agents: [
+        {
+          agentId: 'agent-u1',
+          label: 'Stale Agent',
+          phaseIndex: 1,
+          phaseTitle: 'Check',
+          agentIndex: 1,
+          state: 'progress',
+        },
+      ],
+    }
+    sessionRunsMock.mockResolvedValueOnce({ runs: [uncertainRun], truncated: true })
+    await useWorkflowStore.getState().hydrateSession(SESSION)
+
+    expect(activeRunForSession(useWorkflowStore.getState(), SESSION)).toBeNull()
+    const model = buildSessionActivityModel({
+      sessionId: SESSION,
+      tasks: [],
+      completedAndDismissed: false,
+      backgroundTasks: [],
+      agentNotifications: [],
+      workflowRuns: runsForSession(useWorkflowStore.getState(), SESSION),
+    })
+    expect(model.badgeCount).toBe(0)
+    expect(
+      model.sections.workflow.rows.find(row => row.label === 'Stale Agent')?.status,
+    ).toBe('idle')
+
+    const largeJournalRunning: ReconstructedWorkflowRun = {
+      ...RECONSTRUCTED,
+      runId: 'wf_confirmed',
+      taskId: 't-confirmed',
+      status: 'running',
+      endedAt: undefined,
+      incomplete: true,
+      statusUncertain: false,
+    }
+    sessionRunsMock.mockResolvedValueOnce({ runs: [largeJournalRunning], truncated: false })
+    await useWorkflowStore.getState().hydrateSession(SESSION)
+    expect(activeRunForSession(useWorkflowStore.getState(), SESSION)?.runId).toBe(
+      'wf_confirmed',
+    )
   })
 })

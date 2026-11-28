@@ -1724,6 +1724,19 @@ function ChatSession({
         client={client}
         sessionId={id}
         liveWorkflows={state.workflows}
+        onOpenAgent={(agent) => {
+          if (!agent.agentId) return
+          setPanel(null)
+          router.push({
+            pathname: '/subagent',
+            params: {
+              host: hostId,
+              id,
+              toolUseId: toAgentIdRef(agent.agentId),
+              title: agent.label,
+            },
+          })
+        }}
       />
       <MessageMenu
         item={selected?.item ?? null}

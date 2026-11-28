@@ -10,6 +10,7 @@ import {
   isAgentIdRef,
   loadSessionWorkflowRuns,
   loadSessionWorkflowRunsSafe,
+  loadSessionWorkflowRunsSnapshot,
   loadWorkflowRunDetail,
   pruneInactiveRunningWorkflows,
   readAgentIdRef,
@@ -405,16 +406,18 @@ describe('buildWorkflowActivityRuns', () => {
 })
 
 describe('buildWorkflowHistoryRuns', () => {
-  test('returns finished root runs newest first with phase titles and excludes running or child runs', () => {
+  test('pins running root runs at top, returns finished runs newest first with phase agents, and excludes child runs', () => {
     const reconstructed: ReconstructedWorkflowRun[] = [
       {
         runId: 'wf_running',
         taskId: 't-run',
         workflowName: 'still-running',
         status: 'running',
-        startedAt: 5000,
+        startedAt: 2500,
         updatedAt: 5500,
-        agents: [],
+        agents: [
+          { agentId: 'a-run', label: 'Running Agent', phaseIndex: 1, phaseTitle: '执行', agentIndex: 1, state: 'progress' },
+        ],
       },
       {
         runId: 'wf_child',
@@ -438,7 +441,7 @@ describe('buildWorkflowHistoryRuns', () => {
         error: 'Lint failed',
         agents: [
           { agentId: 'a1', label: 'A', phaseIndex: 1, phaseTitle: '调研', agentIndex: 1, state: 'done' },
-          { agentId: 'a2', label: 'B', phaseIndex: 2, phaseTitle: '验证', agentIndex: 2, state: 'error' },
+          { agentId: '', label: 'B', phaseIndex: 2, phaseTitle: '验证', agentIndex: 2, state: 'error', error: 'Test failed' },
         ],
       },
       {
@@ -472,10 +475,218 @@ describe('buildWorkflowHistoryRuns', () => {
 
     const history = buildWorkflowHistoryRuns({ reconstructed, live })
     expect(history.map((r) => ({ id: r.runId, name: r.workflowName, status: workflowRunStatusText(r.status), phases: r.phases.map((p) => p.title) }))).toEqual([
+      { id: 'wf_running', name: 'still-running', status: '运行中', phases: ['执行'] },
       { id: 'wf_live_done', name: 'quick-check', status: '已停止', phases: ['检查'] },
       { id: 'wf_new', name: 'feature', status: '已完成', phases: ['调研', '实现', '验证'] },
       { id: 'wf_old', name: 'audit', status: '失败', phases: ['调研', '验证'] },
     ])
+    expect(history[0]?.phases[0]?.agents).toMatchObject([
+      { label: 'Running Agent', status: 'running', agentId: 'a-run', openable: true },
+    ])
+    expect(history[3]?.phases[1]?.agents).toMatchObject([
+      { label: 'B', status: 'failed', error: 'Test failed', openable: false },
+    ])
+  })
+
+  test('incomplete reconstructed running run does not enter active view or suppress live running with same taskId', () => {
+    const reconstructed: ReconstructedWorkflowRun[] = [
+      {
+        runId: 'wf_inc',
+        taskId: 't-inc',
+        workflowName: 'truncated-flow',
+        status: 'running',
+        incomplete: true,
+        startedAt: 1000,
+        updatedAt: 1000,
+        agents: [],
+      },
+    ]
+    expect(buildWorkflowActivityRuns({ reconstructed })).toEqual([])
+
+    const live: Record<string, WorkflowLiveRun> = {
+      't-inc': {
+        taskId: 't-inc',
+        runId: 'wf_inc',
+        workflowName: 'truncated-flow',
+        status: 'running',
+        startedAt: 1000,
+        updatedAt: 2000,
+        progress: [{ type: 'workflow_phase', index: 1, title: '执行' }],
+      },
+    }
+    const active = buildWorkflowActivityRuns({ reconstructed, live })
+    expect(active).toHaveLength(1)
+    expect(active[0]?.taskId).toBe('t-inc')
+
+    const historyWithoutLive = buildWorkflowHistoryRuns({ reconstructed })
+    expect(historyWithoutLive[0]?.incomplete).toBe(true)
+
+    const historyWithLive = buildWorkflowHistoryRuns({ reconstructed, live })
+    expect(historyWithLive[0]?.incomplete).toBeUndefined()
+    expect(historyWithLive[0]?.status).toBe('running')
+  })
+
+  test('resumed live attempt with fresh taskId replaces older stopped reconstructed run and pins at top', () => {
+    const reconstructed: ReconstructedWorkflowRun[] = [
+      {
+        runId: 'wf_resume',
+        taskId: 't-old',
+        workflowName: 'deploy',
+        status: 'stopped',
+        startedAt: 1000,
+        updatedAt: 2000,
+        endedAt: 2000,
+        progress: [{ type: 'workflow_phase', index: 1, title: '构建' }],
+        agents: [
+          { agentId: 'a1', label: 'Builder', phaseIndex: 1, agentIndex: 1, state: 'done' },
+        ],
+      },
+      {
+        runId: 'wf_done',
+        taskId: 't-done',
+        workflowName: 'lint',
+        status: 'completed',
+        startedAt: 2500,
+        updatedAt: 2600,
+        endedAt: 2600,
+        agents: [],
+      },
+    ]
+    // Verify phase-only progress still merges reconstructed.agents
+    const beforeResume = buildWorkflowHistoryRuns({ reconstructed })
+    const stoppedRun = beforeResume.find((r) => r.runId === 'wf_resume')
+    expect(stoppedRun?.phases).toEqual([
+      {
+        index: 1,
+        title: '构建',
+        agents: [
+          {
+            id: 't-old-agent-1',
+            index: 1,
+            label: 'Builder',
+            status: 'completed',
+            agentId: 'a1',
+            openable: true,
+          },
+        ],
+      },
+    ])
+
+    const live: Record<string, WorkflowLiveRun> = {
+      't-new': {
+        taskId: 't-new',
+        runId: 'wf_resume',
+        workflowName: 'deploy',
+        status: 'running',
+        startedAt: 3000,
+        updatedAt: 3100,
+        progress: [
+          { type: 'workflow_phase', index: 1, title: '构建' },
+          { type: 'workflow_agent', index: 1, label: 'Builder', state: 'progress', phaseIndex: 1, agentId: 'a2' },
+        ],
+      },
+    }
+    const afterResume = buildWorkflowHistoryRuns({ reconstructed, live })
+    expect(afterResume.map((r) => ({ runId: r.runId, taskId: r.taskId, status: r.status }))).toEqual([
+      { runId: 'wf_resume', taskId: 't-new', status: 'running' },
+      { runId: 'wf_done', taskId: 't-done', status: 'completed' },
+    ])
+    expect(afterResume[0]?.endedAt).toBeUndefined()
+    expect(afterResume[0]?.phases[0]?.agents[0]?.agentId).toBe('a2')
+  })
+
+  test('live transition to completed updates stale disk running phases and ignores stale older live running attempt', () => {
+    const reconstructed: ReconstructedWorkflowRun[] = [
+      {
+        runId: 'wf_finishing',
+        taskId: 't-fin',
+        workflowName: 'ship',
+        status: 'running',
+        startedAt: 1000,
+        updatedAt: 1200,
+        progress: [
+          { type: 'workflow_phase', index: 1, title: '构建' },
+          { type: 'workflow_agent', index: 1, label: 'Build', state: 'progress', phaseIndex: 1, agentId: 'a1' },
+        ],
+        agents: [],
+      },
+      {
+        runId: 'wf_newer_done',
+        taskId: 't-new-done',
+        workflowName: 'check',
+        status: 'completed',
+        startedAt: 100_000,
+        updatedAt: 101_000,
+        endedAt: 101_000,
+        progress: [
+          { type: 'workflow_phase', index: 1, title: '完成阶段' },
+          { type: 'workflow_agent', index: 1, label: 'DoneAgent', state: 'done', phaseIndex: 1, agentId: 'a-done' },
+        ],
+        agents: [],
+      },
+    ]
+    const live: Record<string, WorkflowLiveRun> = {
+      't-fin': {
+        taskId: 't-fin',
+        runId: 'wf_finishing',
+        workflowName: 'ship',
+        status: 'completed',
+        startedAt: 1000,
+        updatedAt: 2000,
+        endedAt: 2000,
+        progress: [
+          { type: 'workflow_phase', index: 1, title: '构建' },
+          { type: 'workflow_agent', index: 1, label: 'Build', state: 'done', phaseIndex: 1, agentId: 'a1' },
+          { type: 'workflow_phase', index: 2, title: '发布' },
+          { type: 'workflow_agent', index: 2, label: 'Deploy', state: 'done', phaseIndex: 2, agentId: 'a2' },
+        ],
+      },
+      't-stale-old': {
+        taskId: 't-stale-old',
+        runId: 'wf_newer_done',
+        workflowName: 'check',
+        status: 'running',
+        startedAt: 10_000,
+        updatedAt: 10_500,
+        progress: [
+          { type: 'workflow_phase', index: 1, title: '旧阶段' },
+          { type: 'workflow_agent', index: 1, label: 'OldAgent', state: 'progress', phaseIndex: 1 },
+        ],
+      },
+    }
+
+    const history = buildWorkflowHistoryRuns({ reconstructed, live })
+    const finished = history.find((r) => r.runId === 'wf_finishing')
+    expect(finished?.status).toBe('completed')
+    expect(finished?.phases.map((p) => p.title)).toEqual(['构建', '发布'])
+    expect(finished?.phases[0]?.agents[0]?.status).toBe('completed')
+
+    const newerDone = history.find((r) => r.runId === 'wf_newer_done')
+    expect(newerDone?.status).toBe('completed')
+    expect(newerDone?.phases.map((p) => p.title)).toEqual(['完成阶段'])
+  })
+
+  test('confirmed running run with large-journal incomplete (statusUncertain=false) stays active and pinned; untitled multi-phase uses 阶段 N', () => {
+    const reconstructed: ReconstructedWorkflowRun[] = [
+      {
+        runId: 'wf_large_journal',
+        taskId: 't-large-j',
+        workflowName: 'big-flow',
+        status: 'running',
+        incomplete: true,
+        statusUncertain: false,
+        startedAt: 1000,
+        updatedAt: 1500,
+        agents: [
+          { agentId: 'a1', label: 'A', phaseIndex: 1, phaseTitle: '   ', agentIndex: 1, state: 'done' },
+          { agentId: 'a2', label: 'B', phaseIndex: 2, phaseTitle: '', agentIndex: 2, state: 'progress' },
+        ],
+      },
+    ]
+    expect(buildWorkflowActivityRuns({ reconstructed })).toHaveLength(1)
+    const history = buildWorkflowHistoryRuns({ reconstructed })
+    expect(history[0]?.status).toBe('running')
+    expect(history[0]?.phases.map((p) => p.title)).toEqual(['阶段 1', '阶段 2'])
   })
 
   test('deduplicates a finished live run without runId against reconstructed run sharing taskId', () => {
@@ -536,7 +747,11 @@ describe('workflow API loaders', () => {
         { runId: 'wf_1', taskId: 't1', workflowName: 'a', status: 'completed', startedAt: 1, updatedAt: 2, agents: [] },
         { runId: 'wf_2', taskId: 't2', ownerAgentId: 'child', workflowName: 'b', status: 'completed', startedAt: 1, updatedAt: 2, agents: [] },
       ],
+      truncated: true,
     })
+    const snapshot = await loadSessionWorkflowRunsSnapshot(okClient, 's/1')
+    expect(snapshot.truncated).toBe(true)
+    expect(snapshot.runs.map((r) => r.runId)).toEqual(['wf_1'])
     const loaded = await loadSessionWorkflowRuns(okClient, 's/1')
     expect(loaded.map((r) => r.runId)).toEqual(['wf_1'])
     expect(urls[0]).toBe('http://127.0.0.1:3456/api/workflows/session-runs/s%2F1')

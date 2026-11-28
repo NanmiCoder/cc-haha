@@ -24,6 +24,7 @@ import { Badge, type Tone as BadgeTone } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
 import { IconButton } from '@/components/ui/IconButton'
 import { useTranslation, type TranslationKey } from '../i18n'
+import { isUncertainRunningWorkflow } from '../types/workflow'
 import {
   createDefaultSessionState,
   mapHistoryMessagesToUiMessages,
@@ -116,6 +117,7 @@ export function SubagentRunPage({
       if (!event || event.type !== 'workflow_agent') continue
       if (event.state === 'error') return 'failed'
       if (event.state === 'done') return 'completed'
+      if (isUncertainRunningWorkflow(run)) return 'unknown'
       return 'running'
     }
     return undefined
