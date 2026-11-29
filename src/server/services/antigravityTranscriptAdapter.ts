@@ -29,6 +29,26 @@ export type AntigravityTranscriptUsage = {
   totalTokens?: number
 }
 
+export type AntigravityTranscriptStepUsage = {
+  model?: string
+  inputTokens: number
+  outputTokens: number
+  cacheReadInputTokens: number
+  cacheCreationInputTokens: number
+}
+
+export type AntigravityTranscriptUsageSummary = {
+  latestStep: AntigravityTranscriptStepUsage
+  totals: {
+    inputTokens: number
+    outputTokens: number
+    cacheReadInputTokens: number
+    cacheCreationInputTokens: number
+    totalDuration: number
+  }
+  truncated: boolean
+}
+
 export type AntigravityTranscriptStatus = 'running' | 'completed' | 'failed' | 'unknown'
 
 export type AntigravityTranscriptResult = {
@@ -91,6 +111,9 @@ type RawTranscriptStep = {
   model?: unknown
   input_tokens?: unknown
   cache_read_tokens?: unknown
+  cache_read_input_tokens?: unknown
+  cache_creation_tokens?: unknown
+  cache_creation_input_tokens?: unknown
   output_tokens?: unknown
   tool_calls?: unknown
   error?: unknown
@@ -633,6 +656,116 @@ export async function readAntigravityTranscript(
     fileSize: file.fileSize,
     ctimeMs: file.ctimeMs,
   }
+}
+
+function positiveTokenCount(value: unknown): number {
+  const num = finiteNumber(value)
+  return num !== undefined && num > 0 ? num : 0
+}
+
+/**
+ * Extract the latest completed LLM step's context usage and cumulative totals
+ * from Antigravity's native `transcript.jsonl` content.
+ *
+ * Each completed `PLANNER_RESPONSE` step represents one parent-session model
+ * call (excluding subagent totals and naturally reflecting any internal
+ * auto-compaction drops).
+ */
+export function parseAntigravityTranscriptUsageSummary(
+  content: string,
+  truncated = false,
+): AntigravityTranscriptUsageSummary | null {
+  let latestStep: AntigravityTranscriptStepUsage | null = null
+  let totalInput = 0
+  let totalOutput = 0
+  let totalCacheRead = 0
+  let totalCacheCreation = 0
+  let firstStepAt: number | null = null
+  let lastStepAt: number | null = null
+  const seenStepIndexes = new Set<number>()
+
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line) continue
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(line)
+    } catch {
+      continue
+    }
+    if (!isRecord(parsed)) continue
+    const step = parsed as RawTranscriptStep
+    const stepType = typeof step.type === 'string' ? step.type.toUpperCase() : ''
+    if (stepType !== 'PLANNER_RESPONSE') continue
+    const status = typeof step.status === 'string' ? step.status.toUpperCase() : ''
+    if (status && status !== 'DONE' && status !== 'COMPLETED' && status !== 'SUCCESS') continue
+
+    const stepIndex = finiteNumber(step.step_index)
+    if (stepIndex !== undefined) {
+      if (seenStepIndexes.has(stepIndex)) continue
+      seenStepIndexes.add(stepIndex)
+    }
+
+    const inputTokens = positiveTokenCount(step.input_tokens)
+    const outputTokens = positiveTokenCount(step.output_tokens)
+    const cacheReadInputTokens = positiveTokenCount(step.cache_read_tokens ?? step.cache_read_input_tokens)
+    const cacheCreationInputTokens = positiveTokenCount(step.cache_creation_tokens ?? step.cache_creation_input_tokens)
+    if (inputTokens === 0 && outputTokens === 0 && cacheReadInputTokens === 0 && cacheCreationInputTokens === 0) {
+      continue
+    }
+
+    const model = nonEmptyString(step.model)?.trim()
+    const promptTokens = inputTokens + cacheReadInputTokens + cacheCreationInputTokens
+    if (promptTokens > 0 || !latestStep) {
+      latestStep = {
+        ...(model ? { model } : {}),
+        inputTokens,
+        outputTokens,
+        cacheReadInputTokens,
+        cacheCreationInputTokens,
+      }
+    }
+
+    totalInput += inputTokens
+    totalOutput += outputTokens
+    totalCacheRead += cacheReadInputTokens
+    totalCacheCreation += cacheCreationInputTokens
+
+    const ts = normalizeAntigravityTimestamp(step.updated_at) ?? normalizeAntigravityTimestamp(step.created_at)
+    if (ts) {
+      const time = Date.parse(ts)
+      if (!Number.isNaN(time)) {
+        firstStepAt = firstStepAt === null ? time : Math.min(firstStepAt, time)
+        lastStepAt = lastStepAt === null ? time : Math.max(lastStepAt, time)
+      }
+    }
+  }
+
+  if (!latestStep) return null
+
+  return {
+    latestStep,
+    totals: {
+      inputTokens: totalInput,
+      outputTokens: totalOutput,
+      cacheReadInputTokens: totalCacheRead,
+      cacheCreationInputTokens: totalCacheCreation,
+      totalDuration: firstStepAt !== null && lastStepAt !== null ? Math.max(0, lastStepAt - firstStepAt) : 0,
+    },
+    truncated,
+  }
+}
+
+export async function readAntigravityTranscriptUsageSummary(
+  conversationId: string,
+  options: AntigravityAdapterOptions = {},
+): Promise<AntigravityTranscriptUsageSummary | null> {
+  const filePath = antigravityTranscriptPath(conversationId, options.appDataDir)
+  if (!filePath) return null
+  const maxBytes = options.maxBytes ?? DEFAULT_MAX_TRANSCRIPT_BYTES
+  const file = await readBoundedTextFile(filePath, maxBytes, options.signal)
+  if (!file) return null
+  return parseAntigravityTranscriptUsageSummary(file.text, file.truncated)
 }
 
 export async function readAntigravityTranscriptRaw(

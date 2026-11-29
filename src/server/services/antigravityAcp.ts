@@ -65,6 +65,11 @@ export type AntigravitySlashCommand = {
   argumentHint?: string
 }
 
+export type AntigravityInitialContextUsage = {
+  used?: number
+  size?: number
+}
+
 export type AntigravityMcpServerConfig =
   | {
       type: 'http'
@@ -415,6 +420,7 @@ type AntigravityAcpInitState = {
   availableEfforts: string[]
   availableModes: string[]
   initialAvailableCommands: AntigravitySlashCommand[]
+  initialContextUsage?: AntigravityInitialContextUsage
 }
 
 export class AntigravityAcp {
@@ -430,6 +436,7 @@ export class AntigravityAcp {
   readonly version?: string
   readonly tier?: AntigravityTierInfo
   initialAvailableCommands: AntigravitySlashCommand[]
+  initialContextUsage?: AntigravityInitialContextUsage
   availableEfforts: string[]
   private modelConfigId?: string
   private effortConfigId?: string
@@ -458,6 +465,7 @@ export class AntigravityAcp {
     this.availableEfforts = state.availableEfforts
     this.availableModes = state.availableModes
     this.initialAvailableCommands = state.initialAvailableCommands
+    this.initialContextUsage = state.initialContextUsage
   }
 
   get proc() { return this.rpc.proc }
@@ -681,6 +689,7 @@ export async function openAntigravityAcp(
   ]
   const rpc = new AntigravityRpc(binary, spawnArgs, cwd, { ...process.env, ...networkEnv })
   let initialAvailableCommands: AntigravitySlashCommand[] = []
+  let initialContextUsage: AntigravityInitialContextUsage | undefined
   let acp: AntigravityAcp | undefined
   rpc.onMessage = (method, params, id) => {
     if (id !== undefined) {
@@ -694,6 +703,18 @@ export async function openAntigravityAcp(
       initialAvailableCommands = commands
       if (acp) {
         acp.initialAvailableCommands = commands
+      }
+    } else if (update?.sessionUpdate === 'usage_update') {
+      const used = typeof update.used === 'number' && Number.isFinite(update.used) ? update.used : undefined
+      const size = typeof update.size === 'number' && Number.isFinite(update.size) && update.size > 0 ? update.size : undefined
+      if (used !== undefined || size !== undefined) {
+        initialContextUsage = {
+          used: used ?? initialContextUsage?.used,
+          size: size ?? initialContextUsage?.size,
+        }
+        if (acp) {
+          acp.initialContextUsage = initialContextUsage
+        }
       }
     }
   }
@@ -823,6 +844,7 @@ export async function openAntigravityAcp(
       availableEfforts,
       availableModes,
       initialAvailableCommands,
+      ...(initialContextUsage ? { initialContextUsage } : {}),
     })
 
     if (modelId !== ANTIGRAVITY_DEFAULT_MODEL && modelId !== acp.modelId) {

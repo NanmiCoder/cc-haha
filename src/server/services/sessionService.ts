@@ -1,5 +1,6 @@
 import { DesktopUiPreferencesService } from './desktopUiPreferencesService.js'
-import { ANTIGRAVITY_PROVIDER_ID } from './antigravityAcp.js'
+import { ANTIGRAVITY_DEFAULT_MODEL, ANTIGRAVITY_PROVIDER_ID } from './antigravityAcp.js'
+import { readAntigravityTranscriptUsageSummary } from './antigravityTranscriptAdapter.js'
 import { normalizeAdditionalDirectories, validateProjectAdditionalDirectories } from './projectDirectories.js'
 import { getSideChat, isSideChatId, sideChatSummary } from './sideChatRegistry.js'
 import { splitSessionReferenceContext } from './sessionReferenceContext.js'
@@ -3251,6 +3252,11 @@ export class SessionService {
     const launchInfo = launchInfoOverride ?? await this.getSessionLaunchInfo(sessionId).catch(() => null)
     const providerIds: string[] = []
     const recordedProviderId = launchInfo?.runtimeProviderId
+    if (recordedProviderId === ANTIGRAVITY_PROVIDER_ID) {
+      // Antigravity ACP runs its own CLI runtime and model catalog; never fall
+      // back to the active Claude/custom provider's context window or auto-compact cap.
+      return undefined
+    }
     let activeProviderId: string | null | undefined
 
     const getActiveProviderId = async (): Promise<string | null> => {
@@ -3605,6 +3611,7 @@ export class SessionService {
         'CLAUDE_CODE_MAX_CONTEXT_TOKENS', 'USER_TYPE', 'ANTHROPIC_BASE_URL',
         'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX',
         'CLAUDE_CODE_USE_FOUNDRY', 'CLAUDE_CODE_USE_AZURE_OPENAI',
+        'CC_HAHA_ANTIGRAVITY_APP_DATA_DIR',
       ].map(name => process.env[name] ?? null),
     })).digest('hex')
     const key = `${found.filePath}:${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}:${contextRevision}`
@@ -3649,6 +3656,7 @@ export class SessionService {
     let permissionMode: string | undefined
     let runtimeProviderId: string | null | undefined
     let runtimeModelId: string | undefined
+    let nativeSessionId: string | undefined
     let effortLevel: string | undefined
     let openAIFastMode: boolean | undefined
     let customTitle: string | null = null
@@ -3700,6 +3708,14 @@ export class SessionService {
         }
         if (typeof record.runtimeModelId === 'string') {
           runtimeModelId = record.runtimeModelId
+        }
+        const rawNativeId = typeof record.nativeSessionId === 'string'
+          ? record.nativeSessionId
+          : typeof record.antigravitySessionId === 'string'
+            ? record.antigravitySessionId
+            : undefined
+        if (rawNativeId && rawNativeId.trim()) {
+          nativeSessionId = rawNativeId.trim()
         }
         effortLevel = resolveSessionEffortLevel(record, effortLevel)
         if (typeof record.openAIFastMode === 'boolean') openAIFastMode = record.openAIFastMode
@@ -3845,6 +3861,7 @@ export class SessionService {
       permissionMode,
       ...(runtimeProviderId !== undefined ? { runtimeProviderId } : {}),
       ...(runtimeModelId ? { runtimeModelId } : {}),
+      ...(nativeSessionId ? { nativeSessionId } : {}),
       ...(effortLevel ? { effortLevel } : {}),
       ...(openAIFastMode !== undefined ? { openAIFastMode } : {}),
     }
@@ -3858,7 +3875,7 @@ export class SessionService {
       )
     }
 
-    const usage = models.size === 0
+    let usage: TranscriptUsageSnapshot | null = models.size === 0
       ? null
       : {
           source: 'transcript' as const,
@@ -3884,16 +3901,92 @@ export class SessionService {
           totalWebSearchRequests,
           models: Array.from(models.values()),
         }
-    const latestContextUsage = resolveTranscriptContextUsage(contextState)
-    const contextEstimate = latestContextUsage
-      ? this.buildTranscriptContextEstimate(
-          await this.getSessionModelContextWindow(sessionId, latestContextUsage.model, launchInfo, officialRuntimeEnvs),
-          latestContextUsage,
-          contextState.estimatedTokensFromMessages,
-          contextState.estimatedTokensAfterUsage + contextState.unreportedOutputTokens,
-          contextState.transcriptHasMediaInput,
-        )
+
+    // Antigravity ACP persists assistant messages without per-step API usage in the
+    // cc-haha transcript (turning off raw character estimation prevents pre-compact
+    // bloat and 200K clamping). Read-only fallback to Antigravity's native transcript
+    // restores the latest parent-session LLM step and cumulative totals.
+    const antigravityNativeUsage = runtimeProviderId === ANTIGRAVITY_PROVIDER_ID &&
+      nativeSessionId &&
+      !contextState.latestUsage
+      ? await readAntigravityTranscriptUsageSummary(nativeSessionId).catch(() => null)
       : null
+
+    let contextEstimate: TranscriptContextEstimate | null = null
+    if (antigravityNativeUsage) {
+      const isConcreteAntigravityModel = (value: string | undefined): value is string =>
+        Boolean(value && value.trim() && value !== ANTIGRAVITY_DEFAULT_MODEL && value !== 'Antigravity')
+      const resolvedModel =
+        (isConcreteAntigravityModel(runtimeModelId) ? runtimeModelId : undefined)
+        ?? (isConcreteAntigravityModel(metadata.model) ? metadata.model : undefined)
+        ?? antigravityNativeUsage.latestStep.model
+        ?? runtimeModelId
+        ?? metadata.model
+        ?? 'Antigravity'
+      const rawMaxTokens = await this.getSessionModelContextWindow(
+        sessionId,
+        resolvedModel,
+        launchInfo,
+        officialRuntimeEnvs,
+      )
+      contextEstimate = this.buildTranscriptContextEstimate(
+        rawMaxTokens,
+        {
+          model: resolvedModel,
+          inputTokens: antigravityNativeUsage.latestStep.inputTokens,
+          outputTokens: antigravityNativeUsage.latestStep.outputTokens,
+          cacheReadInputTokens: antigravityNativeUsage.latestStep.cacheReadInputTokens,
+          cacheCreationInputTokens: antigravityNativeUsage.latestStep.cacheCreationInputTokens,
+        },
+        contextState.estimatedTokensFromMessages,
+        0,
+        contextState.transcriptHasMediaInput,
+      )
+      if (!usage) {
+        const totals = antigravityNativeUsage.totals
+        usage = {
+          source: 'transcript',
+          totalCostUSD: 0,
+          costDisplay: '$0.00',
+          hasUnknownModelCost: true,
+          totalAPIDuration: 0,
+          totalDecodeDuration: 0,
+          totalTtftDuration: 0,
+          totalDuration: totals.totalDuration,
+          totalLinesAdded: 0,
+          totalLinesRemoved: 0,
+          totalInputTokens: totals.inputTokens,
+          totalOutputTokens: totals.outputTokens,
+          totalCacheReadInputTokens: totals.cacheReadInputTokens,
+          totalCacheCreationInputTokens: totals.cacheCreationInputTokens,
+          totalWebSearchRequests: 0,
+          models: [{
+            model: resolvedModel,
+            displayName: resolvedModel,
+            inputTokens: totals.inputTokens,
+            outputTokens: totals.outputTokens,
+            cacheReadInputTokens: totals.cacheReadInputTokens,
+            cacheCreationInputTokens: totals.cacheCreationInputTokens,
+            webSearchRequests: 0,
+            costUSD: 0,
+            costDisplay: '$0.00',
+            contextWindow: rawMaxTokens,
+            maxOutputTokens: getModelMaxOutputTokens(resolvedModel).default,
+          }],
+        }
+      }
+    } else {
+      const latestContextUsage = resolveTranscriptContextUsage(contextState)
+      contextEstimate = latestContextUsage
+        ? this.buildTranscriptContextEstimate(
+            await this.getSessionModelContextWindow(sessionId, latestContextUsage.model, launchInfo, officialRuntimeEnvs),
+            latestContextUsage,
+            contextState.estimatedTokensFromMessages,
+            contextState.estimatedTokensAfterUsage + contextState.unreportedOutputTokens,
+            contextState.transcriptHasMediaInput,
+          )
+        : null
+    }
 
     return {
       launchInfo,

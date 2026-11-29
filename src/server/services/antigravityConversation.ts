@@ -9,12 +9,17 @@ import {
 import {
   acpModeToCcHahaPermissionMode,
   acpObject,
+  ANTIGRAVITY_DEFAULT_MODEL,
   AntigravityError,
   configOption,
   parseAvailableCommands,
   type AntigravityAcp,
   type AntigravitySlashCommand,
 } from './antigravityAcp.js'
+import {
+  getContextWindowForModel,
+  MODEL_CONTEXT_WINDOW_DEFAULT,
+} from '../../utils/context.js'
 import {
   estimateAntigravityBrowserUseTokens,
   isAntigravityBrowserUseToolName,
@@ -29,6 +34,7 @@ import {
 import { AntigravityTurnFileTracker } from './antigravityFileSnapshot.js'
 import {
   antigravityTranscriptPath,
+  parseAntigravityTranscriptUsageSummary,
   readAntigravitySubagentRegistry,
   readAntigravityTranscript,
 } from './antigravityTranscriptAdapter.js'
@@ -229,7 +235,8 @@ export type AntigravityConversationOptions = {
 
 type ContextUsageState = {
   used: number
-  size: number
+  size?: number
+  model?: string
 }
 
 type CumulativeUsageState = {
@@ -879,6 +886,7 @@ export class AntigravityConversation {
   private firstTurnBaselineTokens?: number
   private firstTurnUserChars?: number
   private baselineDiskChecked = false
+  private resumedContextDiskChecked = false
   private cumulativeUsage: CumulativeUsageState = {
     inputTokens: 0,
     outputTokens: 0,
@@ -931,6 +939,14 @@ export class AntigravityConversation {
       this.fileTracker = new AntigravityTurnFileTracker(options.sessionId.trim(), options.workDir.trim())
     }
     acp.onMessage = (method, params, id) => this.receive(method, params, id)
+    if (acp.initialContextUsage && (acp.initialContextUsage.used !== undefined || acp.initialContextUsage.size !== undefined)) {
+      this.contextUsage = {
+        used: acp.initialContextUsage.used ?? 0,
+        ...(acp.initialContextUsage.size && acp.initialContextUsage.size > 0
+          ? { size: acp.initialContextUsage.size }
+          : {}),
+      }
+    }
     if (acp.initialAvailableCommands.length > 0) {
       this.availableCommands = acp.initialAvailableCommands
       this.onAvailableCommands?.(this.availableCommands)
@@ -1183,10 +1199,64 @@ export class AntigravityConversation {
     this.firstTurnBaselineTokens = Math.max(0, observedPromptTokens - estimatedUserTokens)
   }
 
+  private resolveDefaultContextWindow(fallbackModel?: string): number {
+    const candidates = [this.acp.modelId, fallbackModel]
+    for (const candidate of candidates) {
+      const modelId = candidate?.trim()
+      if (!modelId || modelId === ANTIGRAVITY_DEFAULT_MODEL || modelId === 'Antigravity') continue
+      return getContextWindowForModel(modelId)
+    }
+    return MODEL_CONTEXT_WINDOW_DEFAULT
+  }
+
+  private ensureResumedContextUsageFromDisk(): void {
+    if (this.contextUsage !== undefined || this.resumedContextDiskChecked) return
+    this.resumedContextDiskChecked = true
+    const transcriptPath = this.resolveAntigravityTranscriptPath()
+    if (!transcriptPath) return
+    let fd: number | undefined
+    try {
+      const size = statSync(transcriptPath).size
+      if (!Number.isFinite(size) || size <= 0) return
+      const startOffset = Math.max(0, size - TRANSCRIPT_TAIL_MAX_READ_BYTES)
+      const readLength = size - startOffset
+      fd = openSync(transcriptPath, 'r')
+      const buffer = Buffer.allocUnsafe(readLength)
+      const bytesRead = readSync(fd, buffer, 0, readLength, startOffset)
+      if (bytesRead <= 0) return
+      let slice = buffer.subarray(0, bytesRead)
+      if (startOffset > 0) {
+        const firstNewline = slice.indexOf(0x0a)
+        if (firstNewline >= 0) slice = slice.subarray(firstNewline + 1)
+      }
+      const summary = parseAntigravityTranscriptUsageSummary(slice.toString('utf8'), startOffset > 0)
+      if (!summary) return
+      const step = summary.latestStep
+      const used = step.inputTokens + step.cacheReadInputTokens + step.cacheCreationInputTokens + step.outputTokens
+      if (used > 0) {
+        this.contextUsage = {
+          used,
+          ...(step.model ? { model: step.model } : {}),
+        }
+      }
+    } catch {
+      // Best-effort read-only fallback when resuming before the first live usage_update.
+    } finally {
+      if (fd !== undefined) {
+        try {
+          closeSync(fd)
+        } catch { /* ignore */ }
+      }
+    }
+  }
+
   getContextUsageSnapshot(): Record<string, unknown> {
     this.ensureFirstTurnBaselineFromDisk()
+    this.ensureResumedContextUsageFromDisk()
     const used = this.contextUsage?.used ?? 0
-    const maxTokens = this.contextUsage?.size && this.contextUsage.size > 0 ? this.contextUsage.size : 200_000
+    const maxTokens = this.contextUsage?.size && this.contextUsage.size > 0
+      ? this.contextUsage.size
+      : this.resolveDefaultContextWindow(this.contextUsage?.model)
     const percentage = maxTokens > 0 ? Math.min(100, Math.round((used / maxTokens) * 100)) : 0
     const freeTokens = Math.max(0, maxTokens - used)
     const filledSquares = Math.min(100, Math.max(0, percentage))
@@ -1275,7 +1345,9 @@ export class AntigravityConversation {
         webSearchRequests: 0,
         costUSD: 0,
         costDisplay: '$0.00',
-        contextWindow: this.contextUsage?.size ?? 200_000,
+        contextWindow: this.contextUsage?.size && this.contextUsage.size > 0
+          ? this.contextUsage.size
+          : this.resolveDefaultContextWindow(this.contextUsage?.model),
         maxOutputTokens: 0,
       }],
     }
@@ -3141,11 +3213,12 @@ export class AntigravityConversation {
       }
       case 'usage_update': {
         const used = typeof update.used === 'number' && Number.isFinite(update.used) ? update.used : undefined
-        const size = typeof update.size === 'number' && Number.isFinite(update.size) ? update.size : undefined
+        const size = typeof update.size === 'number' && Number.isFinite(update.size) && update.size > 0 ? update.size : undefined
         if (used !== undefined || size !== undefined) {
+          const nextSize = size ?? this.contextUsage?.size
           this.contextUsage = {
             used: used ?? this.contextUsage?.used ?? 0,
-            size: size ?? this.contextUsage?.size ?? 200_000,
+            ...(nextSize !== undefined ? { size: nextSize } : {}),
           }
         }
         if (used !== undefined && used > 0 && !turn?.isCompact) {
