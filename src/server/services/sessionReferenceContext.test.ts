@@ -27,4 +27,12 @@ describe('session reference context', () => {
     expect(splitSessionReferenceContext(malformed)).toEqual({ content: malformed })
     expect(splitSessionReferenceContext('ordinary')).toEqual({ content: 'ordinary' })
   })
+
+  it('splits leading session_references blocks produced when empty text is trimmed', async () => {
+    const resolved = await resolveSessionReferenceContext('', [{ sessionId: 'only-ref' }], async () => true)
+    expect(splitSessionReferenceContext(resolved.trim())).toEqual({
+      content: '',
+      sessionReferences: [{ sessionId: 'only-ref' }],
+    })
+  })
 })

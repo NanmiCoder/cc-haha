@@ -25,6 +25,8 @@ import {
 } from '../services/antigravityConversation.js'
 import type { AntigravityBrowserUseBridge } from '../services/antigravityBrowserUseBridge.js'
 import type { AntigravityComputerUseBridge } from '../services/antigravityComputerUseBridge.js'
+import type { AntigravitySessionReferenceBridge } from '../services/antigravitySessionReferenceBridge.js'
+import { resolveSessionReferenceContext, splitSessionReferenceContext } from '../services/sessionReferenceContext.js'
 import { invalidateBrowserUseConfigCache, saveBrowserUseConfig } from '../../services/browserUse/config.js'
 import { handleProvidersApi } from '../api/providers.js'
 import { startServer } from '../index.js'
@@ -197,7 +199,7 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
             ...(mode === 'v1518' ? { close: {} } : {}),
             additionalDirectories: {},
           },
-          mcpCapabilities: { http: true },
+          mcpCapabilities: { http: mode !== 'no-http-mcp' },
           _meta: { antigravity: { tier: true, systemPrompt: { append: true } } },
         },
         authMethods: [{ id: 'oauth-personal' }],
@@ -6381,6 +6383,548 @@ describe('Antigravity ACP server core & integration', () => {
     } finally {
       await conversationService.stopAllSessionsAndWait(2_000)
       server.stop(true)
+    }
+  }, 25_000)
+
+  test('auto-approves Session Reference MCP tools, normalizes ReadSession/ListSessions, tracks tokens, and supports steer with session references', async () => {
+    const emitted: Array<Record<string, unknown>> = []
+    const replies: Array<{ id: number | string; result?: Record<string, unknown>; errorCode?: number }> = []
+    const sentPrompts: Array<Array<Record<string, unknown>>> = []
+    let onMessage: ((method: string, params: Record<string, unknown>, id?: number | string) => void) | undefined
+    const promptResolvers: Array<(result: Record<string, unknown>) => void> = []
+
+    let abortCount = 0
+    let resetCount = 0
+    const mockSessionRefBridge: AntigravitySessionReferenceBridge = {
+      serverName: 'cc-haha-session-reference',
+      url: 'http://127.0.0.1:24567/mcp',
+      token: 'tok-sr',
+      mcpServerConfig: { type: 'http', name: 'cc-haha-session-reference', url: 'http://127.0.0.1:24567/mcp' },
+      systemPromptAppend: 's'.repeat(700),
+      isEnabled: () => true,
+      abortCurrentTurn: () => { abortCount++ },
+      resetTurnAbort: () => { resetCount++ },
+      close: async () => {},
+    }
+
+    const unitAcp = {
+      sessionId: 'native-sr-unit',
+      modelId: 'gemini-4-neon',
+      supportsImages: true,
+      supportsHttpMcp: true,
+      supportsSystemPromptAppend: true,
+      isOpen: true,
+      initialAvailableCommands: [],
+      launchedWithBypassPermissions: false,
+      permissionMode: 'default' as const,
+      drained: Promise.resolve(),
+      set onMessage(fn: typeof onMessage) { onMessage = fn },
+      get onMessage() { return onMessage },
+      prompt: (blocks: Array<Record<string, unknown>>) => {
+        sentPrompts.push(blocks)
+        return new Promise<Record<string, unknown>>(resolve => { promptResolvers.push(resolve) })
+      },
+      reply: (id: number | string, result?: Record<string, unknown>, errorCode?: number) => {
+        replies.push({ id, result, errorCode })
+        return true
+      },
+      cancel: () => {
+        const resolve = promptResolvers.pop()
+        if (resolve) setTimeout(() => resolve({ stopReason: 'cancelled' }), 5)
+        return true
+      },
+      end: () => {},
+      close: () => {},
+    }
+
+    const conv = new AntigravityConversation(
+      unitAcp as unknown as ConstructorParameters<typeof AntigravityConversation>[0],
+      msg => emitted.push(msg),
+      async () => {},
+      { sessionReferenceBridge: mockSessionRefBridge },
+    )
+
+    const refPrompt = await resolveSessionReferenceContext(
+      'Compare with @PrevSession',
+      [{ sessionId: 'prev-claude-1' }],
+      async () => true,
+    )
+    expect(conv.send([{ type: 'text', text: refPrompt }], 'u-sr-1')).toBe(true)
+    expect(resetCount).toBe(1)
+    await waitUntil(() => promptResolvers.length === 1)
+
+    // Wire prompt keeps <session_references> with Call ReadSession when HTTP MCP is active
+    expect(sentPrompts[0]?.[0]?.text).toContain('Call ReadSession once')
+    expect(sentPrompts[0]?.[0]?.text).toContain('[{"sessionId":"prev-claude-1"}]')
+
+    // Auto-approve ReadSession and normalize tool_use name
+    onMessage?.('session/request_permission', {
+      sessionId: 'native-sr-unit',
+      toolCall: {
+        toolCallId: 'sr-call-1',
+        name: 'mcp_cc-haha-session-reference_ReadSession',
+        title: 'ReadSession',
+        rawInput: { sessionId: 'prev-claude-1' },
+        status: 'in_progress',
+      },
+      options: [
+        { optionId: 'allow-sr', name: 'Allow once', kind: 'allow_once' },
+        { optionId: 'deny-sr', name: 'Reject once', kind: 'reject_once' },
+      ],
+    }, 'perm-sr-1')
+
+    expect(replies).toContainEqual({
+      id: 'perm-sr-1',
+      result: { outcome: { outcome: 'selected', optionId: 'allow-sr' } },
+      errorCode: undefined,
+    })
+    expect(emitted.filter(m => m.type === 'control_request')).toHaveLength(0)
+
+    const readToolUse = emitted.find(m => {
+      const blocks = (m.message as { content?: Array<Record<string, unknown>> } | undefined)?.content
+      return blocks?.some(b => b.type === 'tool_use' && b.id === 'sr-call-1')
+    })
+    expect(readToolUse).toBeDefined()
+    expect(((readToolUse!.message as { content: Array<Record<string, unknown>> }).content)[0]!.name).toBe('ReadSession')
+
+    // ListSessions tool call also normalizes to canonical ListSessions
+    onMessage?.('session/update', {
+      sessionId: 'native-sr-unit',
+      update: {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'sr-call-2',
+        name: 'mcp_cc-haha-session-reference_ListSessions',
+        title: 'ListSessions',
+        rawInput: { query: 'auth' },
+        status: 'in_progress',
+      },
+    })
+    const listToolUse = emitted.find(m => {
+      const blocks = (m.message as { content?: Array<Record<string, unknown>> } | undefined)?.content
+      return blocks?.some(b => b.type === 'tool_use' && b.id === 'sr-call-2')
+    })
+    expect(listToolUse).toBeDefined()
+    expect(((listToolUse!.message as { content: Array<Record<string, unknown>> }).content)[0]!.name).toBe('ListSessions')
+
+    onMessage?.('session/update', {
+      sessionId: 'native-sr-unit',
+      update: { sessionUpdate: 'tool_call_update', toolCallId: 'sr-call-1', status: 'completed', rawOutput: { output: '{"messages":[]}' } },
+    })
+    onMessage?.('session/update', {
+      sessionId: 'native-sr-unit',
+      update: { sessionUpdate: 'tool_call_update', toolCallId: 'sr-call-2', status: 'completed', rawOutput: { output: '{"sessions":[]}' } },
+    })
+
+    // Mid-turn steer with session references keeps envelope and resets bridge abort
+    const steerRefPrompt = await resolveSessionReferenceContext(
+      'Also check @OtherSession',
+      [{ sessionId: 'other-agy-2' }],
+      async () => true,
+    )
+    expect(conv.steer([{ type: 'text', text: steerRefPrompt }], 'u-sr-steer')).toBe(true)
+    expect(resetCount).toBe(2)
+    await waitUntil(() => promptResolvers.length === 2)
+    expect(sentPrompts[1]?.[0]?.text).toContain('[{"sessionId":"other-agy-2"}]')
+    expect(sentPrompts[1]?.[0]?.text).toContain('Call ReadSession once')
+
+    // Settle superseded first prompt and finish steer turn with usage_update
+    promptResolvers[0]!({ stopReason: 'end_turn' })
+    onMessage?.('session/update', {
+      sessionId: 'native-sr-unit',
+      update: { sessionUpdate: 'usage_update', used: 20_000, size: 200_000 },
+    })
+    promptResolvers[1]!({ stopReason: 'end_turn' })
+    await conv.pendingTurnCompletion
+
+    const snapshot = conv.getContextUsageSnapshot() as { categories: Array<{ name: string; tokens: number }> }
+    expect(snapshot.categories.some(c => c.name === 'MCP tools (Session Reference)' && c.tokens > 0)).toBe(true)
+
+    // Cancel aborts bridge
+    expect(conv.send([{ type: 'text', text: 'turn 2' }], 'u-sr-2')).toBe(true)
+    await waitUntil(() => conv.isResponding)
+    expect(conv.cancel()).toBe(true)
+    await conv.pendingTurnCompletion
+    expect(abortCount).toBe(1)
+  })
+
+  test('degrades safely to inline read-only session context when supportsHttpMcp is false without sending Call ReadSession', async () => {
+    const persisted: Array<Record<string, unknown>> = []
+    const sentPrompts: Array<Array<Record<string, unknown>>> = []
+    const resolvedFallbackIds: string[][] = []
+    const promptResolvers: Array<(result: Record<string, unknown>) => void> = []
+
+    const legacyAcp = {
+      sessionId: 'native-sr-legacy',
+      modelId: 'gemini-4-neon',
+      supportsImages: true,
+      supportsHttpMcp: false,
+      supportsSystemPromptAppend: true,
+      isOpen: true,
+      initialAvailableCommands: [],
+      launchedWithBypassPermissions: false,
+      permissionMode: 'default' as const,
+      drained: Promise.resolve(),
+      set onMessage(_fn: unknown) {},
+      prompt: (blocks: Array<Record<string, unknown>>) => {
+        sentPrompts.push(blocks)
+        return new Promise<Record<string, unknown>>(resolve => { promptResolvers.push(resolve) })
+      },
+      reply: () => true,
+      cancel: () => true,
+      end: () => {},
+      close: () => {},
+    }
+
+    const conv = new AntigravityConversation(
+      legacyAcp as unknown as ConstructorParameters<typeof AntigravityConversation>[0],
+      () => {},
+      async (entries) => { persisted.push(...entries) },
+      {
+        sessionReferenceBridge: null,
+        resolveInlineSessionReferences: async (sessionIds) => {
+          resolvedFallbackIds.push(sessionIds)
+          return `<referenced_sessions_context>\nSnapshot for ${sessionIds.join(',')}\n</referenced_sessions_context>`
+        },
+      },
+    )
+
+    const refPrompt = await resolveSessionReferenceContext(
+      'Continue from @LegacyRef',
+      [{ sessionId: 'legacy-claude-1' }],
+      async () => true,
+    )
+    expect(conv.send([{ type: 'text', text: refPrompt }], 'u-legacy-1')).toBe(true)
+    await waitUntil(() => sentPrompts.length === 1)
+
+    const wireText = String(sentPrompts[0]?.[0]?.text ?? '')
+    expect(wireText).toContain('Continue from @LegacyRef')
+    expect(wireText).toContain('<referenced_sessions_context>')
+    expect(wireText).toContain('Snapshot for legacy-claude-1')
+    expect(wireText).not.toContain('Call ReadSession')
+    expect(resolvedFallbackIds).toEqual([['legacy-claude-1']])
+
+    // Mid-turn steer also degrades cleanly without Call ReadSession
+    const steerPrompt = await resolveSessionReferenceContext(
+      'Also compare @SteerRef',
+      [{ sessionId: 'legacy-agy-2' }],
+      async () => true,
+    )
+    expect(conv.steer([{ type: 'text', text: steerPrompt }], 'u-legacy-steer')).toBe(true)
+    await waitUntil(() => sentPrompts.length === 2)
+    const steerWireText = String(sentPrompts[1]?.[0]?.text ?? '')
+    expect(steerWireText).toContain('Snapshot for legacy-agy-2')
+    expect(steerWireText).not.toContain('Call ReadSession')
+
+    promptResolvers[0]!({ stopReason: 'end_turn' })
+    promptResolvers[1]!({ stopReason: 'end_turn' })
+    await conv.pendingTurnCompletion
+
+    // Persisted user entries retain canonical <session_references> so chips & edit-resend keep working
+    const persistedUserTexts = persisted
+      .filter(entry => entry.type === 'user')
+      .map(entry => ((entry.message as { content: Array<{ text: string }> }).content)[0]!.text)
+    expect(splitSessionReferenceContext(persistedUserTexts[0]!)).toEqual({
+      content: 'Continue from @LegacyRef',
+      sessionReferences: [{ sessionId: 'legacy-claude-1' }],
+    })
+    expect(splitSessionReferenceContext(persistedUserTexts[1]!)).toEqual({
+      content: 'Also compare @SteerRef',
+      sessionReferences: [{ sessionId: 'legacy-agy-2' }],
+    })
+  })
+
+  test('legacy fallback rewrites session references alongside image attachments, handles empty trimmed text, aborts on cancel, and updates firstTurnUserChars', async () => {
+    const sentPrompts: Array<Array<Record<string, unknown>>> = []
+    const promptResolvers: Array<(result: Record<string, unknown>) => void> = []
+    let onMessage: ((method: string, params: Record<string, unknown>, id?: number | string) => void) | undefined
+    let closedBySigkill = false
+
+    const legacyAcp = {
+      sessionId: 'native-sr-legacy-img',
+      modelId: 'gemini-4-neon',
+      supportsImages: true,
+      supportsHttpMcp: false,
+      supportsSystemPromptAppend: true,
+      isOpen: true,
+      initialAvailableCommands: [],
+      launchedWithBypassPermissions: false,
+      permissionMode: 'default' as const,
+      drained: Promise.resolve(),
+      set onMessage(fn: typeof onMessage) { onMessage = fn },
+      get onMessage() { return onMessage },
+      prompt: (blocks: Array<Record<string, unknown>>) => {
+        sentPrompts.push(blocks)
+        return new Promise<Record<string, unknown>>(resolve => { promptResolvers.push(resolve) })
+      },
+      reply: () => true,
+      cancel: () => true,
+      end: () => {},
+      close: () => { closedBySigkill = true },
+    }
+
+    let capturedAbortSignal: AbortSignal | undefined
+    let resolveSlowFallback: ((value: string) => void) | undefined
+    let mode: 'normal' | 'slow' = 'normal'
+
+    const conv = new AntigravityConversation(
+      legacyAcp as unknown as ConstructorParameters<typeof AntigravityConversation>[0],
+      () => {},
+      async () => {},
+      {
+        sessionReferenceBridge: null,
+        resolveInlineSessionReferences: async (sessionIds, signal) => {
+          capturedAbortSignal = signal
+          if (mode === 'slow') {
+            return await new Promise<string>((resolve, reject) => {
+              resolveSlowFallback = resolve
+              signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+            })
+          }
+          return `<referenced_sessions_context>\n${'S'.repeat(3_500)}:${sessionIds.join(',')}\n</referenced_sessions_context>`
+        },
+      },
+    )
+
+    // 1. Image attachment + trailing image metadata text block: must rewrite block[0], NOT stop at block[2]
+    const refText = await resolveSessionReferenceContext(
+      'Explain this screenshot with @LegacyRef',
+      [{ sessionId: 'img-ref-1' }],
+      async () => true,
+    )
+    const pngBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+    expect(conv.send([
+      { type: 'text', text: refText },
+      { type: 'image', source: { type: 'base64', media_type: 'image/png', data: pngBase64 } },
+      { type: 'text', text: '[Image source: /tmp/upload.png]' },
+    ], 'u-img-1')).toBe(true)
+    await waitUntil(() => sentPrompts.length === 1)
+
+    expect(sentPrompts[0]).toHaveLength(3)
+    expect(String(sentPrompts[0]![0]!.text)).toContain('<referenced_sessions_context>')
+    expect(String(sentPrompts[0]![0]!.text)).toContain('img-ref-1')
+    expect(String(sentPrompts[0]![0]!.text)).not.toContain('Call ReadSession')
+    expect(sentPrompts[0]![1]).toEqual({ type: 'image', data: pngBase64, mimeType: 'image/png' })
+    expect(sentPrompts[0]![2]).toEqual({ type: 'text', text: '[Image source: /tmp/upload.png]' })
+
+    // Verify firstTurnUserChars reflected the expanded ~3500+ char inline context (so Messages gets ~1000+ tokens, not System & tools)
+    onMessage?.('session/update', {
+      sessionId: 'native-sr-legacy-img',
+      update: { sessionUpdate: 'usage_update', used: 20_000, size: 200_000 },
+    })
+    promptResolvers[0]!({ stopReason: 'end_turn' })
+    await conv.pendingTurnCompletion
+    const usageSnap = conv.getContextUsageSnapshot() as { categories: Array<{ name: string; tokens: number }> }
+    const messagesTokens = usageSnap.categories.find(c => c.name === 'Messages')?.tokens ?? 0
+    expect(messagesTokens).toBeGreaterThanOrEqual(1_000)
+
+    // 2. Empty trimmed text with leading <session_references> also rewrites cleanly
+    const emptyTextRef = (await resolveSessionReferenceContext('', [{ sessionId: 'empty-ref-1' }], async () => true)).trim()
+    expect(conv.send([{ type: 'text', text: emptyTextRef }], 'u-empty-ref')).toBe(true)
+    await waitUntil(() => sentPrompts.length === 2)
+    expect(String(sentPrompts[1]![0]!.text)).toContain('empty-ref-1')
+    expect(String(sentPrompts[1]![0]!.text)).not.toContain('Call ReadSession')
+    promptResolvers[1]!({ stopReason: 'end_turn' })
+    await conv.pendingTurnCompletion
+
+    // 3. Cancel aborts in-flight inline fallback read via AbortSignal and settles cleanly without SIGKILL
+    mode = 'slow'
+    expect(conv.send([{ type: 'text', text: refText }], 'u-abort-ref')).toBe(true)
+    await waitUntil(() => Boolean(resolveSlowFallback))
+    expect(capturedAbortSignal?.aborted).toBe(false)
+    expect(conv.cancel()).toBe(true)
+    expect(capturedAbortSignal?.aborted).toBe(true)
+    await conv.pendingTurnCompletion
+    expect(closedBySigkill).toBe(false)
+    expect(sentPrompts).toHaveLength(2)
+  })
+
+  test('injects cc-haha-session-reference MCP on session/new and session/resume, reads cross-provider sessions over HTTP MCP, and falls back when CLI lacks HTTP MCP', async () => {
+    const fake = await installFakeAgy(sandboxDir, 'ready')
+    process.env.PATH = `${fake.binDir}:/usr/bin:/bin`
+    const workDir = join(sandboxDir, 'work-sr-e2e')
+    await mkdir(workDir, { recursive: true })
+
+    // Create a historical Claude Code session and a historical Antigravity session
+    const claudeRef = await sessionService.createSession(workDir, 'Prior Claude Session')
+    const claudeFile = (await sessionService.getSessionLaunchInfo(claudeRef.sessionId))!.filePath
+    await appendFile(
+      claudeFile,
+      [
+        JSON.stringify({
+          type: 'user',
+          uuid: 'c-u1',
+          timestamp: '2026-11-29T00:00:00.000Z',
+          message: { role: 'user', content: 'What port does the metrics server use?' },
+        }),
+        JSON.stringify({
+          type: 'assistant',
+          uuid: 'c-a1',
+          timestamp: '2026-11-29T00:00:01.000Z',
+          message: { role: 'assistant', content: [{ type: 'text', text: 'Metrics server listens on port 9182.' }] },
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+
+    const agyRef = await sessionService.createSession(workDir, 'Prior AGY Session', {
+      providerId: ANTIGRAVITY_PROVIDER_ID,
+      modelId: ANTIGRAVITY_DEFAULT_MODEL,
+    })
+    await sessionService.appendSessionMetadata(agyRef.sessionId, {
+      workDir,
+      nativeSessionId: 'native-ref-agy-1',
+      runtimeProviderId: ANTIGRAVITY_PROVIDER_ID,
+      runtimeModelId: ANTIGRAVITY_DEFAULT_MODEL,
+    })
+    await sessionService.appendAntigravityMessages(agyRef.sessionId, 'native-ref-agy-1', [
+      {
+        type: 'user',
+        uuid: 'a-u1',
+        timestamp: '2026-11-29T00:01:00.000Z',
+        message: { role: 'user', content: [{ type: 'text', text: 'Which cache driver did we pick?' }] },
+      },
+      {
+        type: 'assistant',
+        uuid: 'a-a1',
+        timestamp: '2026-11-29T00:01:01.000Z',
+        message: { role: 'assistant', content: [{ type: 'text', text: 'We picked Valkey with LRU eviction.' }] },
+      },
+    ], () => true)
+
+    const mainSession = await sessionService.createSession(workDir, 'Main AGY Session', {
+      providerId: ANTIGRAVITY_PROVIDER_ID,
+      modelId: ANTIGRAVITY_DEFAULT_MODEL,
+    })
+
+    try {
+      // 1. session/new injects cc-haha-session-reference HTTP MCP + systemPromptAppend
+      await conversationService.startSession(mainSession.sessionId, workDir, '', {
+        providerId: ANTIGRAVITY_PROVIDER_ID,
+        model: ANTIGRAVITY_DEFAULT_MODEL,
+      })
+
+      const wireNew = await fake.readWire()
+      const newReq = wireNew.find(w => w.method === 'session/new')
+      expect(newReq).toBeDefined()
+      const newServers = (newReq!.params?.mcpServers ?? []) as Array<{
+        type: string
+        name: string
+        url: string
+        headers?: Array<{ name: string; value: string }>
+      }>
+      const srServer = newServers.find(s => s.name === 'cc-haha-session-reference' && s.type === 'http')
+      expect(srServer).toBeDefined()
+      const newMeta = newReq!.params?._meta as { antigravity?: { systemPrompt?: { append?: string } } } | undefined
+      expect(newMeta?.antigravity?.systemPrompt?.append).toContain('cc-haha Session Reference MCP')
+
+      // Exercise the live loopback HTTP MCP bridge directly to read BOTH Claude Code and Antigravity sessions
+      const authHeader = srServer!.headers?.find(h => h.name === 'Authorization')?.value ?? ''
+      const initRes = await fetch(srServer!.url, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+          authorization: authHeader,
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'test', version: '1.0.0' } },
+        }),
+      })
+      expect(initRes.status).toBe(200)
+      const mcpSessionId = initRes.headers.get('mcp-session-id')!
+
+      const callRead = async (id: number, targetSessionId: string) => {
+        const res = await fetch(srServer!.url, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            accept: 'application/json, text/event-stream',
+            authorization: authHeader,
+            'mcp-session-id': mcpSessionId,
+          },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id,
+            method: 'tools/call',
+            params: { name: 'ReadSession', arguments: { sessionId: targetSessionId } },
+          }),
+        })
+        const json = await res.json() as { result: { content: Array<{ text: string }> } }
+        return json.result.content[0]!.text
+      }
+
+      expect(await callRead(2, claudeRef.sessionId)).toContain('Metrics server listens on port 9182.')
+      expect(await callRead(3, agyRef.sessionId)).toContain('We picked Valkey with LRU eviction.')
+
+      // 2. Restart -> session/resume also injects cc-haha-session-reference MCP + systemPromptAppend
+      await conversationService.stopSessionAndWait(mainSession.sessionId, undefined, { requireExit: true })
+      // Old bridge port must be closed after stop
+      await expect(fetch(srServer!.url)).rejects.toThrow()
+
+      await conversationService.startSession(mainSession.sessionId, workDir, '', {
+        providerId: ANTIGRAVITY_PROVIDER_ID,
+        model: ANTIGRAVITY_DEFAULT_MODEL,
+      })
+      const wireResume = await fake.readWire()
+      const resumeReq = wireResume.find(w => w.method === 'session/resume')
+      expect(resumeReq).toBeDefined()
+      const resumeServers = (resumeReq!.params?.mcpServers ?? []) as Array<{ name: string; type: string }>
+      expect(resumeServers.some(s => s.name === 'cc-haha-session-reference' && s.type === 'http')).toBe(true)
+      const resumeMeta = resumeReq!.params?._meta as { antigravity?: { systemPrompt?: { append?: string } } } | undefined
+      expect(resumeMeta?.antigravity?.systemPrompt?.append).toContain('cc-haha Session Reference MCP')
+      await conversationService.stopSessionAndWait(mainSession.sessionId, undefined, { requireExit: true })
+
+      // 3. Legacy CLI without HTTP MCP: filters out HTTP MCP & httpMcpSystemPromptAppend, closes unused bridges,
+      //    does not loop needsAntigravityCapabilityRestart, and rewrites prompt to inline snapshot
+      invalidateBrowserUseConfigCache()
+      saveBrowserUseConfig({ enabled: true, preferredTarget: 'workspace' })
+      const legacyDir = join(sandboxDir, 'legacy-bin-root')
+      await mkdir(legacyDir, { recursive: true })
+      const legacyFake = await installFakeAgy(legacyDir, 'no-http-mcp')
+      process.env.PATH = `${legacyFake.binDir}:/usr/bin:/bin`
+      resetAntigravityStatusForTests()
+
+      const legacySession = await sessionService.createSession(workDir, 'Legacy AGY Session', {
+        providerId: ANTIGRAVITY_PROVIDER_ID,
+        modelId: ANTIGRAVITY_DEFAULT_MODEL,
+      })
+      await conversationService.startSession(legacySession.sessionId, workDir, '', {
+        providerId: ANTIGRAVITY_PROVIDER_ID,
+        model: ANTIGRAVITY_DEFAULT_MODEL,
+      })
+      expect(conversationService.needsAntigravityCapabilityRestart(legacySession.sessionId)).toBe(false)
+
+      const legacyWireInit = await legacyFake.readWire()
+      const legacyNew = legacyWireInit.find(w => w.method === 'session/new')
+      expect(legacyNew).toBeDefined()
+      expect((legacyNew!.params?.mcpServers as unknown[]) ?? []).toEqual([])
+      const legacyMeta = legacyNew!.params?._meta as { antigravity?: { systemPrompt?: { append?: string } } } | undefined
+      expect(legacyMeta?.antigravity?.systemPrompt?.append ?? '').not.toContain('cc-haha Session Reference MCP')
+      expect(legacyMeta?.antigravity?.systemPrompt?.append ?? '').not.toContain('cc-haha Browser Use MCP')
+
+      const promptWithRef = await resolveSessionReferenceContext(
+        'Check @PriorClaude',
+        [{ sessionId: claudeRef.sessionId }],
+        async id => Boolean(await sessionService.getSessionSummary(id)),
+      )
+      expect(await conversationService.sendMessage(legacySession.sessionId, promptWithRef)).toBe(true)
+      await waitUntil(async () => (await legacyFake.readWire()).some(w => w.method === 'session/prompt'))
+
+      const legacyPromptReq = (await legacyFake.readWire()).find(w => w.method === 'session/prompt')
+      const legacyPromptBlocks = (legacyPromptReq!.params?.prompt ?? []) as Array<{ type: string; text?: string }>
+      const legacyWireText = legacyPromptBlocks.map(b => b.text ?? '').join('\n')
+      expect(legacyWireText).toContain('Metrics server listens on port 9182.')
+      expect(legacyWireText).toContain('<referenced_sessions_context>')
+      expect(legacyWireText).not.toContain('Call ReadSession')
+
+      await conversationService.stopSessionAndWait(legacySession.sessionId, undefined, { requireExit: true })
+    } finally {
+      saveBrowserUseConfig({ enabled: false })
+      invalidateBrowserUseConfigCache()
+      await conversationService.stopAllSessionsAndWait(2_000)
     }
   }, 25_000)
 })

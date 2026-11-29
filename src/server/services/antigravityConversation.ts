@@ -32,7 +32,14 @@ import {
   isAntigravityComputerUseToolName,
   type AntigravityComputerUseBridge,
 } from './antigravityComputerUseBridge.js'
+import {
+  estimateAntigravitySessionReferenceTokens,
+  isAntigravitySessionReferenceToolName,
+  resolveAntigravitySessionReferenceToolName,
+  type AntigravitySessionReferenceBridge,
+} from './antigravitySessionReferenceBridge.js'
 import { AntigravityTurnFileTracker } from './antigravityFileSnapshot.js'
+import { splitSessionReferenceContext } from './sessionReferenceContext.js'
 import {
   antigravityTranscriptPath,
   parseAntigravityTranscriptUsageSummary,
@@ -204,6 +211,7 @@ type Turn = {
   appendFailed: boolean
   chunkIdleTimer?: ReturnType<typeof setTimeout>
   cancelTimer?: ReturnType<typeof setTimeout>
+  fallbackAbort?: AbortController
   resolve: () => void
 }
 
@@ -221,6 +229,8 @@ type ProjectedTool = {
 export type AntigravityConversationOptions = {
   computerUseBridge?: AntigravityComputerUseBridge | null
   browserUseBridge?: AntigravityBrowserUseBridge | null
+  sessionReferenceBridge?: AntigravitySessionReferenceBridge | null
+  resolveInlineSessionReferences?: (sessionIds: string[], signal?: AbortSignal) => Promise<string | undefined>
   onAvailableCommands?: (commands: AntigravitySlashCommand[]) => void
   onConfigOptionsUpdated?: (config: { modelId?: string; effortLevel?: string; permissionMode?: string; runtimeChanged: boolean }) => void
   onSessionTitleUpdated?: (title: string) => void
@@ -912,6 +922,8 @@ export class AntigravityConversation {
   private readonly chunkIdleFlushMs: number
   private readonly computerUseBridge?: AntigravityComputerUseBridge | null
   private readonly browserUseBridge?: AntigravityBrowserUseBridge | null
+  private readonly sessionReferenceBridge?: AntigravitySessionReferenceBridge | null
+  private readonly resolveInlineSessionReferences?: (sessionIds: string[], signal?: AbortSignal) => Promise<string | undefined>
   private readonly onAvailableCommands?: (commands: AntigravitySlashCommand[]) => void
   private readonly onConfigOptionsUpdated?: (config: { modelId?: string; effortLevel?: string; permissionMode?: string; runtimeChanged: boolean }) => void
   private readonly onSessionTitleUpdated?: (title: string) => void
@@ -930,6 +942,8 @@ export class AntigravityConversation {
   ) {
     this.computerUseBridge = options.computerUseBridge
     this.browserUseBridge = options.browserUseBridge
+    this.sessionReferenceBridge = options.sessionReferenceBridge
+    this.resolveInlineSessionReferences = options.resolveInlineSessionReferences
     this.onAvailableCommands = options.onAvailableCommands
     this.onConfigOptionsUpdated = options.onConfigOptionsUpdated
     this.onSessionTitleUpdated = options.onSessionTitleUpdated
@@ -1282,7 +1296,10 @@ export class AntigravityConversation {
       const buTokens = this.browserUseBridge?.isEnabled()
         ? Math.min(Math.max(0, baseline - cuTokens), estimateAntigravityBrowserUseTokens(this.browserUseBridge))
         : 0
-      const systemAndToolsTokens = Math.max(0, baseline - cuTokens - buTokens)
+      const srTokens = this.sessionReferenceBridge?.isEnabled()
+        ? Math.min(Math.max(0, baseline - cuTokens - buTokens), estimateAntigravitySessionReferenceTokens(this.sessionReferenceBridge))
+        : 0
+      const systemAndToolsTokens = Math.max(0, baseline - cuTokens - buTokens - srTokens)
       if (systemAndToolsTokens > 0) {
         categories.push({ name: 'System & tools', tokens: systemAndToolsTokens, color: '#6366f1' })
       }
@@ -1291,6 +1308,9 @@ export class AntigravityConversation {
       }
       if (buTokens > 0) {
         categories.push({ name: 'MCP tools (Browser Use)', tokens: buTokens, color: '#14b8a6' })
+      }
+      if (srTokens > 0) {
+        categories.push({ name: 'MCP tools (Session Reference)', tokens: srTokens, color: '#8b5cf6' })
       }
       if (messageTokens > 0) {
         categories.push({ name: 'Messages', tokens: messageTokens, color: '#7c3aed' })
@@ -1377,6 +1397,8 @@ export class AntigravityConversation {
     void this.browserUseBridge?.cleanupAfterTurn()
     const turn = this.turn
     if (turn) {
+      turn.fallbackAbort?.abort()
+      turn.fallbackAbort = undefined
       this.clearTurnTimers(turn)
       turn.replyOpen = false
       this.cancelPermissions(turn)
@@ -1425,6 +1447,7 @@ export class AntigravityConversation {
     const prompt = this.buildPromptBlocks(userContent)
     this.computerUseBridge?.resetTurnAbort()
     this.browserUseBridge?.resetTurnAbort()
+    this.sessionReferenceBridge?.resetTurnAbort()
     for (const [id, tool] of this.tools) {
       if (!tool) {
         this.tools.delete(id)
@@ -1467,6 +1490,9 @@ export class AntigravityConversation {
     if (!turn) return false
     const prompt = this.buildPromptBlocks(userContent)
     if (!this.canSteerTurn(turn, userContent)) return false
+    turn.fallbackAbort?.abort()
+    turn.fallbackAbort = undefined
+    this.sessionReferenceBridge?.resetTurnAbort()
     this.clearTurnTimers(turn)
     this.flushChunk(turn)
     turn.enrichableToolUses.clear()
@@ -1497,11 +1523,14 @@ export class AntigravityConversation {
     this.toolStartedAt.clear()
     this.computerUseBridge?.abortCurrentTurn()
     this.browserUseBridge?.abortCurrentTurn()
+    this.sessionReferenceBridge?.abortCurrentTurn()
     const sent = this.acp.cancel()
     this.settleRemainingSubagentsAsStopped()
     if (!turn) {
       return sent
     }
+    turn.fallbackAbort?.abort()
+    turn.fallbackAbort = undefined
     this.clearTurnTimers(turn)
     this.pauseModelPhase(turn)
     this.flushSubagentPhase(turn)
@@ -1912,6 +1941,18 @@ export class AntigravityConversation {
     if (browserUseToolName) {
       return {
         name: browserUseToolName,
+        input: rawInput,
+        displayName: title,
+        antigravityToolName: rawName,
+        ...(subagentName ? { subagentName } : {}),
+        ...(subagentId ? { subagentId } : {}),
+      }
+    }
+
+    const sessionReferenceToolName = resolveAntigravitySessionReferenceToolName(rawName)
+    if (sessionReferenceToolName) {
+      return {
+        name: sessionReferenceToolName,
         input: rawInput,
         displayName: title,
         antigravityToolName: rawName,
@@ -2514,6 +2555,54 @@ export class AntigravityConversation {
     await this.persistTurnSnapshot(snapshot)
   }
 
+  private supportsSessionReferenceMcp(): boolean {
+    if (this.acp.supportsHttpMcp === false) return false
+    return Boolean(this.sessionReferenceBridge?.isEnabled())
+  }
+
+  private async rewriteSessionReferenceFallbackPrompt(
+    prompt: Frame[],
+    signal?: AbortSignal,
+  ): Promise<Frame[]> {
+    if (this.supportsSessionReferenceMcp()) return prompt
+    let targetIndex = -1
+    let parsed: { content: string; sessionReferences?: { sessionId: string }[] } | undefined
+    for (let i = prompt.length - 1; i >= 0; i--) {
+      const block = prompt[i]
+      if (block?.type !== 'text' || typeof block.text !== 'string') continue
+      const candidate = splitSessionReferenceContext(block.text)
+      if (candidate.sessionReferences?.length) {
+        targetIndex = i
+        parsed = candidate
+        break
+      }
+    }
+    if (targetIndex < 0 || !parsed?.sessionReferences?.length) return prompt
+
+    const sessionIds = parsed.sessionReferences.map(ref => ref.sessionId)
+    let inlineContext: string | undefined
+    if (this.resolveInlineSessionReferences) {
+      try {
+        inlineContext = await this.resolveInlineSessionReferences(sessionIds, signal)
+      } catch {
+        if (signal?.aborted) return prompt
+        inlineContext = undefined
+      }
+    }
+    if (signal?.aborted) return prompt
+    const fallbackBlock = inlineContext?.trim()
+      || [
+        '<referenced_sessions_context>',
+        'The connected Antigravity CLI version does not support HTTP MCP, so the referenced sessions could not be read automatically. Ask the user to upgrade Antigravity CLI or paste the relevant context.',
+        `Referenced session IDs: ${sessionIds.join(', ')}`,
+        '</referenced_sessions_context>',
+      ].join('\n')
+    const rewrittenText = parsed.content ? `${parsed.content}\n\n${fallbackBlock}` : fallbackBlock
+    const next = [...prompt]
+    next[targetIndex] = { ...prompt[targetIndex]!, text: rewrittenText }
+    return next
+  }
+
   private async run(
     turn: Turn,
     seq: number,
@@ -2547,11 +2636,29 @@ export class AntigravityConversation {
         } else if (user) {
           this.emit({ ...user, isReplay: true })
         }
-        this.listening = true
-        this.startModelPhase(turn)
-        result = await this.acp.prompt(prompt)
-        if (result.stopReason === 'refusal') {
-          error = new AntigravityError('ANTIGRAVITY_TURN_FAILED', 'Antigravity declined the request.')
+        let effectivePrompt = prompt
+        if (!turn.isCompact) {
+          const fallbackController = new AbortController()
+          turn.fallbackAbort?.abort()
+          turn.fallbackAbort = fallbackController
+          try {
+            effectivePrompt = await this.rewriteSessionReferenceFallbackPrompt(prompt, fallbackController.signal)
+          } finally {
+            if (turn.fallbackAbort === fallbackController) {
+              turn.fallbackAbort = undefined
+            }
+          }
+          if (seq === 1 && this.firstTurnBaselineTokens === undefined) {
+            this.firstTurnUserChars = countUserContentChars(effectivePrompt)
+          }
+        }
+        if (!turn.cancelled && seq === turn.promptSeq) {
+          this.listening = true
+          this.startModelPhase(turn)
+          result = await this.acp.prompt(effectivePrompt)
+          if (result.stopReason === 'refusal') {
+            error = new AntigravityError('ANTIGRAVITY_TURN_FAILED', 'Antigravity declined the request.')
+          }
         }
       }
     } catch (cause) {
@@ -3274,11 +3381,12 @@ export class AntigravityConversation {
       return
     }
 
-    // Auto-approve our own injected Computer Use / Browser Use MCP servers when globally enabled in Settings.
+    // Auto-approve our own injected Computer Use / Browser Use / read-only Session Reference MCP servers.
     const rawToolName = typeof mergedTool.name === 'string' ? mergedTool.name : undefined
     const autoApproveInjectedMcp =
       (this.computerUseBridge?.isEnabled() && isAntigravityComputerUseToolName(rawToolName)) ||
-      (this.browserUseBridge?.isEnabled() && isAntigravityBrowserUseToolName(rawToolName))
+      (this.browserUseBridge?.isEnabled() && isAntigravityBrowserUseToolName(rawToolName)) ||
+      (this.sessionReferenceBridge?.isEnabled() && isAntigravitySessionReferenceToolName(rawToolName))
     if (!question && autoApproveInjectedMcp) {
       const allowOption = options.find(option => option.kind === 'allow_once')
         ?? options.find(option => option.kind === 'allow_always')

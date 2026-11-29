@@ -1250,13 +1250,13 @@ async function handleUserMessage(
       sendError(ws, 'Antigravity is still responding. Stop or wait for the current response before sending another message.', 'ANTIGRAVITY_TURN_BUSY')
       return
     }
-    const steerContent = await resolveSessionReferenceContext(
-      message.content,
-      message.sessionReferences,
-      async id => Boolean(await sessionService.getSessionSummary(id)),
-    )
     let steerResult: 'steered' | 'busy' | 'not_responding'
     try {
+      const steerContent = await resolveSessionReferenceContext(
+        message.content,
+        message.sessionReferences,
+        async id => Boolean(await sessionService.getSessionSummary(id)),
+      )
       steerResult = await conversationService.steerAntigravityMessage(
         sessionId,
         steerContent,
@@ -1266,10 +1266,11 @@ async function handleUserMessage(
     } catch (err) {
       releaseAcceptedPowerLease(ws, message.powerActivityLeaseId)
       const isAntigravityError = err instanceof AntigravityError
+      const isApiError = err instanceof ApiError
       sendMessage(ws, {
         type: 'error',
-        message: isAntigravityError ? err.message : 'The request could not be sent to Antigravity.',
-        code: isAntigravityError ? err.code : 'ANTIGRAVITY_TURN_BUSY',
+        message: isApiError || isAntigravityError ? err.message : 'The request could not be sent to Antigravity.',
+        code: isApiError ? err.code : isAntigravityError ? err.code : 'ANTIGRAVITY_TURN_BUSY',
         retryable: false,
       })
       return

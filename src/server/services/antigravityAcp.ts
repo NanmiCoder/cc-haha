@@ -143,6 +143,8 @@ export type OpenAntigravityAcpOptions = {
   additionalDirectories?: string[]
   mcpServers?: AntigravityMcpServerConfig[]
   systemPromptAppend?: string
+  /** System prompt instructions that depend on injected HTTP MCP servers; omitted when the CLI lacks `mcpCapabilities.http`. */
+  httpMcpSystemPromptAppend?: string
   /** Wait for the spawned ACP process tree to exit before rejecting on startup failure (e.g. before removing a newly created worktree cwd). */
   waitForExitOnError?: boolean
 }
@@ -530,6 +532,8 @@ type AntigravityAcpInitState = {
   permissionMode: AntigravityCcHahaPermissionMode
   launchedWithBypassPermissions: boolean
   supportsImages: boolean
+  supportsHttpMcp: boolean
+  supportsSystemPromptAppend: boolean
   supportsSessionClose: boolean
   supportsNativeFork: boolean
   version?: string
@@ -552,6 +556,8 @@ export class AntigravityAcp {
   readonly sessionId: string
   readonly launchedWithBypassPermissions: boolean
   readonly supportsImages: boolean
+  readonly supportsHttpMcp: boolean
+  readonly supportsSystemPromptAppend: boolean
   readonly supportsSessionClose: boolean
   /** Reserved capability flag for future native ACP `session/fork` support. */
   readonly supportsNativeFork: boolean
@@ -577,6 +583,8 @@ export class AntigravityAcp {
     this.permissionMode = state.permissionMode
     this.launchedWithBypassPermissions = state.launchedWithBypassPermissions
     this.supportsImages = state.supportsImages
+    this.supportsHttpMcp = state.supportsHttpMcp
+    this.supportsSystemPromptAppend = state.supportsSystemPromptAppend
     this.supportsSessionClose = state.supportsSessionClose
     this.supportsNativeFork = state.supportsNativeFork
     this.version = state.version
@@ -788,6 +796,7 @@ export async function openAntigravityAcp(
     additionalDirectories = [],
     mcpServers = [],
     systemPromptAppend,
+    httpMcpSystemPromptAppend,
     waitForExitOnError = false,
   } = options
 
@@ -876,8 +885,15 @@ export async function openAntigravityAcp(
     const supportsSystemPromptAppend = acpObject(agyMetaCaps?.systemPrompt)?.append === true
     const filteredMcpServers = mcpServers.filter(server => !('type' in server && server.type === 'http') || supportsHttpMcp)
     const extraDirs = additionalDirectories.filter((dir): dir is string => typeof dir === 'string' && dir.trim().length > 0)
-    const metaPayload = systemPromptAppend && supportsSystemPromptAppend
-      ? { antigravity: { systemPrompt: { append: systemPromptAppend } } }
+    const effectiveSystemPromptParts = [
+      supportsHttpMcp ? httpMcpSystemPromptAppend : undefined,
+      systemPromptAppend,
+    ].filter((part): part is string => Boolean(part && part.trim()))
+    const effectiveSystemPromptAppend = effectiveSystemPromptParts.length > 0
+      ? effectiveSystemPromptParts.join('\n\n')
+      : undefined
+    const metaPayload = effectiveSystemPromptAppend && supportsSystemPromptAppend
+      ? { antigravity: { systemPrompt: { append: effectiveSystemPromptAppend } } }
       : undefined
 
     let result: RpcObject
@@ -970,6 +986,8 @@ export async function openAntigravityAcp(
       permissionMode: initialMode,
       launchedWithBypassPermissions,
       supportsImages: acpObject(capabilities?.promptCapabilities)?.image === true,
+      supportsHttpMcp,
+      supportsSystemPromptAppend,
       supportsSessionClose: Boolean(sessionCaps?.close),
       supportsNativeFork: Boolean(sessionCaps?.fork),
       ...(typeof version === 'string' ? { version } : {}),

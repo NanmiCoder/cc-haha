@@ -67,6 +67,11 @@ import {
   createAntigravityComputerUseBridge,
   type AntigravityComputerUseBridge,
 } from './antigravityComputerUseBridge.js'
+import {
+  buildInlineSessionReferenceFallbackContext,
+  createAntigravitySessionReferenceBridge,
+  type AntigravitySessionReferenceBridge,
+} from './antigravitySessionReferenceBridge.js'
 import { isBrowserUseEnabled } from '../../services/browserUse/config.js'
 import { isComputerUseEnabledForDispatch } from '../../utils/computerUse/skillGate.js'
 import { sessionMessageUuid } from '../../utils/sessionMessageInbox.js'
@@ -342,6 +347,7 @@ type SessionProcess = {
   antigravity?: AntigravityConversation
   antigravityBridge?: AntigravityComputerUseBridge | null
   antigravityBrowserUseBridge?: AntigravityBrowserUseBridge | null
+  antigravitySessionReferenceBridge?: AntigravitySessionReferenceBridge | null
   antigravityHistoryDraining?: boolean
   antigravitySwarmPausePending?: boolean
   antigravityConfigUpdateDepth?: number
@@ -1302,27 +1308,37 @@ export class ConversationService {
         : undefined
     const retainForkSeedPending = forkSeedPending && loadedForkSeed?.status !== 'empty'
 
-    const bridge = await createAntigravityComputerUseBridge(sessionId)
+    let bridge = await createAntigravityComputerUseBridge(sessionId)
     let browserUseBridge: AntigravityBrowserUseBridge | null = null
-    try {
-      browserUseBridge = await createAntigravityBrowserUseBridge(sessionId)
-    } catch (error) {
-      await bridge?.close()
-      throw error
-    }
+    let sessionReferenceBridge: AntigravitySessionReferenceBridge | null = null
     const closeBridges = async () => {
       await Promise.allSettled([
         bridge?.close(),
         browserUseBridge?.close(),
+        sessionReferenceBridge?.close(),
       ])
+    }
+    try {
+      browserUseBridge = await createAntigravityBrowserUseBridge(sessionId)
+      sessionReferenceBridge = await createAntigravitySessionReferenceBridge(sessionId)
+    } catch (error) {
+      await closeBridges()
+      throw error
     }
     const mcpServers = [
       ...(bridge ? [bridge.mcpServerConfig] : []),
       ...(browserUseBridge ? [browserUseBridge.mcpServerConfig] : []),
+      ...(sessionReferenceBridge ? [sessionReferenceBridge.mcpServerConfig] : []),
     ]
-    const systemPromptParts = [
+    const httpMcpSystemPromptParts = [
       bridge?.systemPromptAppend,
       browserUseBridge?.systemPromptAppend,
+      sessionReferenceBridge?.systemPromptAppend,
+    ].filter((part): part is string => Boolean(part))
+    const httpMcpSystemPromptAppend = httpMcpSystemPromptParts.length > 0
+      ? httpMcpSystemPromptParts.join('\n\n')
+      : undefined
+    const systemPromptParts = [
       ...(isSideChat ? [side?.systemPromptAppend ?? SIDE_CHAT_BOUNDARY] : []),
       ...(pendingForkSeedContext
         ? [isSideChat ? ANTIGRAVITY_SIDE_CHAT_SYSTEM_PROMPT_APPEND : ANTIGRAVITY_FORK_SYSTEM_PROMPT_APPEND]
@@ -1340,11 +1356,19 @@ export class ConversationService {
         additionalDirectories,
         mcpServers,
         systemPromptAppend,
+        httpMcpSystemPromptAppend,
         waitForExitOnError: Boolean(createdWorktree),
       })
     } catch (error) {
       await closeBridges()
       throw error
+    }
+
+    if (!acp.supportsHttpMcp) {
+      await closeBridges()
+      bridge = null
+      browserUseBridge = null
+      sessionReferenceBridge = null
     }
 
     const effectiveEffortLevel = acp.hasEffortConfig ? effortLevel : undefined
@@ -1409,6 +1433,7 @@ export class ConversationService {
       providerId: ANTIGRAVITY_PROVIDER_ID,
       antigravityBridge: bridge,
       antigravityBrowserUseBridge: browserUseBridge,
+      antigravitySessionReferenceBridge: sessionReferenceBridge,
       runtimeSelection: {
         providerId: ANTIGRAVITY_PROVIDER_ID,
         modelId,
@@ -1460,6 +1485,9 @@ export class ConversationService {
       {
         computerUseBridge: bridge,
         browserUseBridge,
+        sessionReferenceBridge,
+        resolveInlineSessionReferences: (sessionIds, signal) =>
+          buildInlineSessionReferenceFallbackContext(sessionIds, { signal }),
         ...(pendingForkSeedContext ? {
           pendingForkSeedContext,
           ...(!isSideChat ? {
@@ -1544,6 +1572,7 @@ export class ConversationService {
       await Promise.allSettled([
         session.antigravityBridge?.close(),
         session.antigravityBrowserUseBridge?.close(),
+        session.antigravitySessionReferenceBridge?.close(),
       ])
       if (current()) this.sessions.delete(sessionId)
     })
@@ -1611,6 +1640,7 @@ export class ConversationService {
     if (isSideChatId(sessionId)) return false
     const session = this.sessions.get(sessionId)
     if (!session?.antigravity || session.controlRevoked) return false
+    if (!session.antigravity.acp.supportsHttpMcp) return false
     if (Boolean(session.antigravityBrowserUseBridge) !== isBrowserUseEnabled()) return true
     if (Boolean(session.antigravityBridge) !== isComputerUseEnabledForDispatch()) return true
     return false
@@ -3001,6 +3031,7 @@ export class ConversationService {
     this.sessions.delete(sessionId)
     void session.antigravityBridge?.close()
     void session.antigravityBrowserUseBridge?.close()
+    void session.antigravitySessionReferenceBridge?.close()
     this.killProcess(sessionId, session)
   }
 
@@ -3046,6 +3077,7 @@ export class ConversationService {
     await Promise.allSettled([
       session.antigravityBridge?.close(),
       session.antigravityBrowserUseBridge?.close(),
+      session.antigravitySessionReferenceBridge?.close(),
     ])
     if (this.sessions.get(sessionId) === session) this.sessions.delete(sessionId)
   }
@@ -3077,6 +3109,7 @@ export class ConversationService {
         history,
         session.antigravityBridge?.close(),
         session.antigravityBrowserUseBridge?.close(),
+        session.antigravitySessionReferenceBridge?.close(),
       ])
       if (this.sessions.get(sessionId) === session) this.sessions.delete(sessionId)
     }))
