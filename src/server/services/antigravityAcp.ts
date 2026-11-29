@@ -1,6 +1,7 @@
 import { mkdtemp, rm } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { delimiter, isAbsolute, join } from 'node:path'
+import { killWindowsProcessTree, type WindowsTaskkillSpawn } from '../../utils/windowsProcessTree.js'
 import { buildNetworkEnvironment, loadNetworkSettings } from './networkSettings.js'
 
 export const ANTIGRAVITY_PROVIDER_ID = 'antigravity-acp'
@@ -874,11 +875,79 @@ export async function openAntigravityAcp(
 
     return acp
   } catch (error) {
-    rpc.close()
+    await terminateAcpSubprocess(rpc, { waitForExit: false })
     if (error instanceof AntigravityError && error.code === 'ANTIGRAVITY_LOGIN_REQUIRED') {
       lastStatus = { binary, report: report('login_required') }
     }
     throw error
+  }
+}
+
+export type DiscoverAntigravityOptions = {
+  exitTimeoutMs?: number
+  /** @internal Test hooks for deterministic Windows process-tree and temp-dir cleanup coverage. */
+  platform?: NodeJS.Platform
+  env?: NodeJS.ProcessEnv
+  spawnTaskkill?: WindowsTaskkillSpawn
+  removeDir?: (dir: string) => Promise<void>
+}
+
+const DISCOVERY_RM_MAX_RETRIES = 5
+const DISCOVERY_RM_RETRY_DELAY_MS = 100
+
+async function terminateAcpSubprocess(
+  target: {
+    end(): void
+    close(signal?: NodeJS.Signals): void
+    proc: Bun.Subprocess<'pipe', 'pipe', 'ignore'>
+  },
+  options?: {
+    waitForExit?: boolean
+    exitTimeoutMs?: number
+    platform?: NodeJS.Platform
+    env?: NodeJS.ProcessEnv
+    spawnTaskkill?: WindowsTaskkillSpawn
+  },
+): Promise<void> {
+  const platform = options?.platform ?? process.platform
+  target.end()
+  if (platform === 'win32' && target.proc.exitCode === null) {
+    // `agy acp --process-per-session` spawns a worker process (and any user
+    // MCP servers) inheriting cwd. On Windows, proc.kill() terminates only the
+    // front process and orphans children holding temp cwd handles (EBUSY on rm).
+    const stoppedTree = await killWindowsProcessTree(target.proc.pid, {
+      env: options?.env,
+      spawn: options?.spawnTaskkill,
+    })
+    if (!stoppedTree && target.proc.exitCode === null) {
+      target.close()
+    }
+  } else {
+    target.close()
+  }
+  if (options?.waitForExit !== false) {
+    await waitForSubprocessExit(target.proc, options?.exitTimeoutMs ?? DISCOVERY_EXIT_TIMEOUT_MS)
+  }
+}
+
+async function removeDiscoveryTempDir(
+  dir: string,
+  removeDir?: (dir: string) => Promise<void>,
+): Promise<void> {
+  try {
+    if (removeDir) {
+      await removeDir(dir)
+    } else {
+      await rm(dir, {
+        recursive: true,
+        force: true,
+        maxRetries: DISCOVERY_RM_MAX_RETRIES,
+        retryDelay: DISCOVERY_RM_RETRY_DELAY_MS,
+      })
+    }
+  } catch {
+    // Best-effort temp directory cleanup; transient OS locks (e.g. Windows EBUSY/EPERM)
+    // must never turn a completed Antigravity discovery into an unhandled HTTP 500.
   }
 }
 
@@ -913,7 +982,7 @@ async function waitForSubprocessExit(
   }
 }
 
-export function discoverAntigravity(options?: { exitTimeoutMs?: number }): Promise<AntigravityStatus> {
+export function discoverAntigravity(options?: DiscoverAntigravityOptions): Promise<AntigravityStatus> {
   if (pendingDiscovery) return pendingDiscovery
   pendingDiscovery = (async () => {
     const binary = executable()
@@ -939,8 +1008,7 @@ export function discoverAntigravity(options?: { exitTimeoutMs?: number }): Promi
         }
       }
       await acp.closeSession()
-      acp.close()
-      await waitForSubprocessExit(acp.proc, options?.exitTimeoutMs ?? DISCOVERY_EXIT_TIMEOUT_MS)
+      await terminateAcpSubprocess(acp, options)
       return getAntigravityStatus()
     } catch (error) {
       const status = error instanceof AntigravityError && error.code === 'ANTIGRAVITY_LOGIN_REQUIRED' ? 'login_required' : 'error'
@@ -948,7 +1016,7 @@ export function discoverAntigravity(options?: { exitTimeoutMs?: number }): Promi
       lastStatus = { binary, report: failed }
       return failed
     } finally {
-      await rm(cwd, { recursive: true, force: true })
+      await removeDiscoveryTempDir(cwd, options?.removeDir)
     }
   })().finally(() => { pendingDiscovery = undefined })
   return pendingDiscovery

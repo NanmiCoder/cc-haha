@@ -1868,6 +1868,86 @@ describe('Antigravity ACP server core & integration', () => {
     expect(await readyAuthRes.json()).toMatchObject({ hasAuth: true, antigravityStatus: 'ready' })
   })
 
+  test('discoverAntigravity tolerates Windows temp-dir EBUSY cleanup errors and terminates Windows process trees via taskkill', async () => {
+    const fake = await installFakeAgy(sandboxDir, 'ready')
+    process.env.PATH = `${fake.binDir}:/usr/bin:/bin`
+
+    // 1. A locked temp directory (e.g. Windows EBUSY/EPERM) must not turn a
+    // completed discovery into an unhandled rejection / HTTP 500.
+    const leakedDirs: string[] = []
+    try {
+      const readyStatus = await discoverAntigravity({
+        removeDir: async (dir) => {
+          leakedDirs.push(dir)
+          throw Object.assign(new Error(`EBUSY: resource busy or locked, rmdir '${dir}'`), { code: 'EBUSY' })
+        },
+      })
+      expect(readyStatus.status).toBe('ready')
+      expect(readyStatus.version).toBe('1.5.17')
+      expect(readyStatus.models.length).toBe(2)
+      expect(leakedDirs).toHaveLength(1)
+
+      // Same resilience when discovery reports login_required while temp cleanup fails.
+      await writeFile(fake.modeFile, 'login', 'utf8')
+      const loginStatus = await discoverAntigravity({
+        removeDir: async (dir) => {
+          leakedDirs.push(dir)
+          throw Object.assign(new Error(`EPERM: operation not permitted, rmdir '${dir}'`), { code: 'EPERM' })
+        },
+      })
+      expect(loginStatus.status).toBe('login_required')
+      expect(leakedDirs).toHaveLength(2)
+    } finally {
+      for (const dir of leakedDirs) {
+        await rm(dir, { recursive: true, force: true })
+      }
+    }
+
+    // 2. On Windows, discovery stops the whole agy process tree with System32 taskkill
+    // before falling back to direct process termination.
+    await writeFile(fake.modeFile, 'ready', 'utf8')
+    const taskkillCalls: Array<{ cmd: string[]; options: unknown }> = []
+    const winStatus = await discoverAntigravity({
+      platform: 'win32',
+      env: { SystemRoot: 'C:\\Windows' },
+      exitTimeoutMs: 120,
+      spawnTaskkill: (cmd, options) => {
+        taskkillCalls.push({ cmd, options })
+        const pid = Number(cmd[2])
+        if (Number.isInteger(pid) && pid > 0) {
+          try { process.kill(pid, 'SIGTERM') } catch { /* already exited */ }
+        }
+        return { exited: Promise.resolve(0) }
+      },
+    })
+    expect(winStatus.status).toBe('ready')
+    expect(taskkillCalls).toHaveLength(1)
+    expect(taskkillCalls[0]?.cmd[0]).toBe('C:\\Windows\\System32\\taskkill.exe')
+    expect(taskkillCalls[0]?.cmd[1]).toBe('/PID')
+    expect(Number(taskkillCalls[0]?.cmd[2])).toBeGreaterThan(0)
+    expect(taskkillCalls[0]?.cmd.slice(3)).toEqual(['/T', '/F'])
+    expect(taskkillCalls[0]?.options).toEqual({
+      stdin: 'ignore',
+      stdout: 'ignore',
+      stderr: 'ignore',
+      windowsHide: true,
+    })
+
+    // 3. When taskkill fails on Windows, discovery falls back to direct kill and still resolves ready.
+    const fallbackCalls: string[][] = []
+    const fallbackStatus = await discoverAntigravity({
+      platform: 'win32',
+      env: { SystemRoot: 'C:\\Windows' },
+      exitTimeoutMs: 120,
+      spawnTaskkill: (cmd) => {
+        fallbackCalls.push(cmd)
+        return { exited: Promise.resolve(128) }
+      },
+    })
+    expect(fallbackStatus.status).toBe('ready')
+    expect(fallbackCalls).toHaveLength(1)
+  })
+
   test('openAntigravityAcp rejects non-default mode when mode configOption is absent and bypassPermissions exit requires restart without set_config_option', async () => {
     const fake = await installFakeAgy(sandboxDir, 'no-mode-config')
     process.env.PATH = `${fake.binDir}:/usr/bin:/bin`

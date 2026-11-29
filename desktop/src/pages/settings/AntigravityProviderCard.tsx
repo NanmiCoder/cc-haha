@@ -48,6 +48,10 @@ export function AntigravityProviderCard({ browserMode = false }: { browserMode?:
   const isInstalled = Boolean(antigravity && antigravity.status !== 'not_installed')
 
   useEffect(() => {
+    setFailed(false)
+  }, [antigravity])
+
+  useEffect(() => {
     if (!antigravity || browserMode) return
     let active = true
     void computerUseApi.getAuthorizedApps()

@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import '@testing-library/jest-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { computerUseApi } from '@/api/computerUse'
@@ -155,5 +155,29 @@ describe('AntigravityProviderCard', () => {
       expect(useSettingsStore.getState().permissionMode).toBe('bypassPermissions')
     })
     expect(within(row).getByRole('button', { name: 'Turbo' })).toBeInTheDocument()
+  })
+
+  it('clears a transient refresh error once fresh antigravity status arrives in the store', async () => {
+    const discover = vi.fn().mockRejectedValueOnce(new Error('Internal server error'))
+    useProviderStore.setState({
+      antigravity: makeStatus(),
+      antigravityEnabled: true,
+      discoverAntigravity: discover,
+    })
+
+    render(<AntigravityProviderCard />)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh status' }))
+    await waitFor(() => {
+      expect(screen.getByText('Unavailable')).toBeInTheDocument()
+    })
+
+    act(() => {
+      useProviderStore.setState({ antigravity: makeStatus({ version: '1.5.19' }) })
+    })
+    await waitFor(() => {
+      expect(screen.getByText('Ready')).toBeInTheDocument()
+      expect(screen.getByText('1.5.19')).toBeInTheDocument()
+    })
   })
 })
