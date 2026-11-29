@@ -359,6 +359,12 @@ const localePreference: Validator = value =>
   || value === 'jp'
   || value === 'kr'
 
+const launchAtLoginOptions: Validator = value =>
+  isRecord(value)
+  && hasOnlyKeys(value, ['openAtLogin', 'openAsHidden'])
+  && typeof value.openAtLogin === 'boolean'
+  && (value.openAsHidden === undefined || typeof value.openAsHidden === 'boolean')
+
 export const usageWidgetShowOptions: Validator = value =>
   value === undefined
   || (
@@ -393,6 +399,8 @@ export const ELECTRON_IPC_VALIDATORS = {
   [ELECTRON_IPC_CHANNELS.appGetLocalePreference]: noPayload,
   [ELECTRON_IPC_CHANNELS.appSetLocalePreference]: localePreference,
   [ELECTRON_IPC_CHANNELS.appGetPreferredSystemLanguages]: noPayload,
+  [ELECTRON_IPC_CHANNELS.appGetLaunchAtLoginStatus]: noPayload,
+  [ELECTRON_IPC_CHANNELS.appSetLaunchAtLogin]: launchAtLoginOptions,
   [ELECTRON_IPC_CHANNELS.publicAccessGetStatus]: noPayload,
   [ELECTRON_IPC_CHANNELS.publicAccessConfigure]: isPublicAccessConfiguration,
   // Tracks the shared consent constant so a version bump cannot silently

@@ -50,6 +50,7 @@ import { DataMigrationSettings } from './DataMigrationSettings'
 import { TabBehaviorSettings } from './TabBehaviorSettings'
 import { LeanModeSettings } from './LeanModeSettings'
 import { CyberRiskInstructionSettings } from './CyberRiskInstructionSettings'
+import { LaunchAtLoginSettings } from './LaunchAtLoginSettings'
 import { PreventSleepSettings } from './PreventSleepSettings'
 import { IdlePowerSettings } from './IdlePowerSettings'
 import { UsageWidgetSettings } from './UsageWidgetSettings'
@@ -1332,6 +1333,7 @@ export function GeneralSettings() {
       </SettingsSection>
 
       <UsageWidgetSettings />
+      <LaunchAtLoginSettings />
       <PreventSleepSettings />
       <IdlePowerSettings />
 

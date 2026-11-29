@@ -109,6 +109,8 @@ export async function startCloudflareProxyTransport(
             client.destroy()
             return
           }
+          client.setKeepAlive(true, 30_000)
+          if (upstream instanceof net.Socket) upstream.setKeepAlive(true, 30_000)
           client.once('error', () => upstream.destroy())
           client.once('close', () => upstream.destroy())
           upstream.once('error', () => client.destroy())

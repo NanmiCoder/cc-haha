@@ -82,6 +82,19 @@ export const browserHost: DesktopHost = {
     async onLocaleChanged() {
       return noopUnlisten
     },
+    async getLaunchAtLoginStatus() {
+      return {
+        supported: false,
+        openAtLogin: false,
+        openAsHidden: false,
+        openAsHiddenSupported: false,
+        requiresApproval: false,
+        reason: 'unsupported-platform',
+      }
+    },
+    async setLaunchAtLogin() {
+      unsupported('Launch at login')
+    },
   },
   commands: {
     async invoke() {

@@ -103,6 +103,8 @@ export function createElectronHost(bridge: ElectronHostBridge): DesktopHost {
       setLocalePreference: locale => invoke(ELECTRON_IPC_CHANNELS.appSetLocalePreference, locale),
       getPreferredSystemLanguages: () => invoke(ELECTRON_IPC_CHANNELS.appGetPreferredSystemLanguages),
       onLocaleChanged: handler => subscribe(ELECTRON_EVENT_CHANNELS.appLocaleChanged, handler),
+      getLaunchAtLoginStatus: () => invoke(ELECTRON_IPC_CHANNELS.appGetLaunchAtLoginStatus),
+      setLaunchAtLogin: options => invoke(ELECTRON_IPC_CHANNELS.appSetLaunchAtLogin, options),
     },
     commands: {
       invoke: (command, args) => invoke(ELECTRON_IPC_CHANNELS.commandInvoke, { command, args }),

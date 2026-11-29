@@ -951,3 +951,166 @@ describe('connection attempt diagnostics', () => {
     expect(f.manager.getStatus().state).toBe('online')
   })
 })
+
+describe('system wake recovery', () => {
+  it('verifies reachability after wake and keeps a healthy tunnel online without restarting it', async () => {
+    vi.useFakeTimers()
+    const events: PublicAccessDiagnostic[] = []
+    const f = fixture(undefined, event => events.push(event))
+    await f.manager.start(PUBLIC_ACCESS_CONSENT_VERSION)
+    expect(f.manager.getStatus().state).toBe('online')
+    expect(f.startTunnel).toHaveBeenCalledTimes(1)
+    expect(f.verifies()).toBe(1)
+
+    f.manager.systemSuspended()
+    f.manager.systemResumed()
+    await advance(2_000)
+
+    expect(f.verifies()).toBe(2)
+    expect(f.startTunnel).toHaveBeenCalledTimes(1)
+    expect(f.stop).not.toHaveBeenCalled()
+    expect(f.manager.getStatus().state).toBe('online')
+    expect(events).toContainEqual(expect.objectContaining({ stage: 'wake_recovery', outcome: 'succeeded', reason: 'reachable' }))
+  })
+
+  it('rebuilds a wedged tunnel after wake when reachability checks fail and preserves restart semantics', async () => {
+    vi.useFakeTimers()
+    const events: PublicAccessDiagnostic[] = []
+    const f = fixture(undefined, event => events.push(event))
+    await f.manager.start(PUBLIC_ACCESS_CONSENT_VERSION)
+    expect(f.startTunnel).toHaveBeenCalledTimes(1)
+
+    // After wake the old tunnel stays alive (no exit) but no longer reaches the gateway.
+    f.reachable(false)
+    f.manager.systemSuspended()
+    f.manager.systemResumed()
+    await advance(2_000)
+    await advance(2_000)
+    // Make the rebuilt tunnel healthy before the last wake probe triggers rebuild.
+    let checks = 0
+    f.reachable(() => ++checks > 1)
+    await advance(4_000)
+
+    expect(f.stop).toHaveBeenCalledTimes(1)
+    expect(f.request).toHaveBeenCalledWith('/disable', 'POST', { reason: 'restart' })
+    expect(f.startTunnel).toHaveBeenCalledTimes(2)
+    expect(f.manager.getStatus().state).toBe('online')
+    expect(events).toContainEqual(expect.objectContaining({ stage: 'wake_recovery', outcome: 'failed', reason: 'unreachable' }))
+  })
+
+  it('resets retry backoff and reconnects promptly after wake while reconnecting', async () => {
+    vi.useFakeTimers()
+    const f = fixture()
+    let fail = true
+    f.startTunnel.mockImplementation(async (options: CloudflareTunnelOptions) => {
+      if (fail) throw new CloudflareTunnelError('network', 'offline')
+      return {
+        url: options.mode === 'named' ? null : quickUrl,
+        publishedRoutes: f.publishedRoutes,
+        stop: f.stop,
+        onExit: () => () => {},
+      }
+    })
+    await f.manager.start(PUBLIC_ACCESS_CONSENT_VERSION)
+    // Advance through initial retries so backoff grows to 8s+.
+    await advance(1_000)
+    await advance(2_000)
+    await advance(4_000)
+    expect(f.manager.getStatus().state).toBe('reconnecting')
+    const callsBeforeWake = f.startTunnel.mock.calls.length
+
+    fail = false
+    f.manager.systemSuspended()
+    f.manager.systemResumed()
+    // Reconnects after the 2s wake settle rather than waiting out the 8s backoff.
+    await advance(2_000)
+    expect(f.startTunnel.mock.calls.length).toBe(callsBeforeWake + 1)
+    expect(f.manager.getStatus().state).toBe('online')
+  })
+
+  it('restarts an in-flight connection attempt that was suspended before becoming online', async () => {
+    vi.useFakeTimers()
+    const f = fixture()
+    let firstAborted = false
+    f.startTunnel.mockImplementationOnce(async (options: CloudflareTunnelOptions) => {
+      await new Promise<void>((_, reject) => {
+        options.signal?.addEventListener('abort', () => {
+          firstAborted = true
+          const error = new Error('cancelled')
+          error.name = 'AbortError'
+          reject(error)
+        }, { once: true })
+      })
+      throw new Error('unreachable')
+    })
+
+    const pending = f.manager.start(PUBLIC_ACCESS_CONSENT_VERSION)
+    await advance(0)
+    expect(f.manager.getStatus().state).toBe('connecting')
+
+    f.manager.systemSuspended()
+    f.manager.systemResumed()
+    await advance(2_000)
+    await pending
+
+    expect(firstAborted).toBe(true)
+    expect(f.startTunnel).toHaveBeenCalledTimes(2)
+    expect(f.manager.getStatus().state).toBe('online')
+  })
+
+  it('does not start when disabled or after the user stops during wake settle', async () => {
+    vi.useFakeTimers()
+    const f = fixture()
+    f.manager.systemSuspended()
+    f.manager.systemResumed()
+    await advance(10_000)
+    expect(f.startTunnel).not.toHaveBeenCalled()
+
+    await f.manager.start(PUBLIC_ACCESS_CONSENT_VERSION)
+    f.manager.systemSuspended()
+    f.manager.systemResumed()
+    await f.manager.stop()
+    await advance(10_000)
+    expect(f.startTunnel).toHaveBeenCalledTimes(1)
+    expect(f.manager.getStatus().state).toBe('disabled')
+  })
+
+  it('holds a short pre-sleep retry timer until the wake settle window finishes and emits one diagnostic on probe errors', async () => {
+    vi.useFakeTimers()
+    const events: PublicAccessDiagnostic[] = []
+    const f = fixture(undefined, event => events.push(event))
+    let fail = true
+    f.startTunnel.mockImplementation(async (options: CloudflareTunnelOptions) => {
+      if (fail) throw new CloudflareTunnelError('network', 'offline')
+      return {
+        url: options.mode === 'named' ? null : quickUrl,
+        publishedRoutes: f.publishedRoutes,
+        stop: f.stop,
+        onExit: () => () => {},
+      }
+    })
+    await f.manager.start(PUBLIC_ACCESS_CONSENT_VERSION)
+    // First retry is scheduled for 1s; resume must hold it for the 2s settle window.
+    fail = false
+    f.manager.systemSuspended()
+    f.manager.systemResumed()
+    await advance(1_500)
+    expect(f.startTunnel).toHaveBeenCalledTimes(1)
+    await advance(500)
+    expect(f.startTunnel).toHaveBeenCalledTimes(2)
+    expect(f.manager.getStatus().state).toBe('online')
+
+    // When /verify throws during wake probe, rebuild once and record a single failure diagnostic.
+    events.length = 0
+    f.request.mockImplementationOnce(async (route: string) => {
+      if (route === '/verify') throw new Error('sidecar timeout')
+      return {}
+    })
+    f.manager.systemSuspended()
+    f.manager.systemResumed()
+    await advance(2_000)
+    expect(f.startTunnel).toHaveBeenCalledTimes(3)
+    expect(f.manager.getStatus().state).toBe('online')
+    expect(events.filter(event => event.stage === 'wake_recovery' && event.outcome === 'failed')).toHaveLength(1)
+  })
+})

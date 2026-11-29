@@ -612,6 +612,25 @@ export type ServerSwitchResult =
       busy: LocalRuntimeBusyState
     }
 
+export type DesktopLaunchAtLoginStatus = {
+  /** Whether the current OS and build can manage login items. */
+  supported: boolean
+  /** Whether the app is registered to open automatically at OS login. */
+  openAtLogin: boolean
+  /** Whether the app is configured to stay hidden when launched at OS login. */
+  openAsHidden: boolean
+  /** Whether starting hidden at login is reliably supported on this OS version. */
+  openAsHiddenSupported: boolean
+  /** macOS 13+ requires approval in System Settings -> General -> Login Items. */
+  requiresApproval: boolean
+  /** Explains why `supported` is false on this runtime. */
+  reason?: 'unsupported-platform' | 'unpackaged'
+}
+
+export type DesktopLaunchAtLoginOptions = {
+  openAtLogin: boolean
+  openAsHidden?: boolean
+}
 export type DesktopHost = {
   serverProfiles: {
     getState(): Promise<ServerProfilesState>
@@ -644,6 +663,8 @@ export type DesktopHost = {
     setLocalePreference(locale: Locale): Promise<void>
     getPreferredSystemLanguages(): Promise<string[]>
     onLocaleChanged(handler: (locale: Locale) => void): Promise<DesktopHostUnlisten>
+    getLaunchAtLoginStatus(): Promise<DesktopLaunchAtLoginStatus>
+    setLaunchAtLogin(options: DesktopLaunchAtLoginOptions): Promise<DesktopLaunchAtLoginStatus>
   }
   commands: {
     invoke<T>(command: string, args?: Record<string, unknown>): Promise<T>

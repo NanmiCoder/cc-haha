@@ -51,6 +51,11 @@ const ROUTE_WAIT_MS = 5_000
 const VERIFY_WAITS_MS = [0, 2_000, 4_000, 8_000, 15_000]
 /** The last check starts no later than this after the first one. */
 const VERIFY_BUDGET_MS = 45_000
+/** Wait briefly after OS wake so Wi-Fi, DHCP, and local proxies can come back before probing. */
+const WAKE_SETTLE_MS = 2_000
+/** Spaced reachability checks after OS wake before rebuilding a wedged or expired tunnel. */
+const WAKE_VERIFY_WAITS_MS = [0, 2_000, 4_000]
+const WAKE_VERIFY_BUDGET_MS = 15_000
 type AttachOutcome = 'online' | 'superseded' | 'failed'
 
 /** Resolves true after `milliseconds`, or false as soon as `signal` aborts; never leaves its timer behind. */
@@ -146,6 +151,9 @@ export class PublicAccessManager {
   /** Bumped whenever the sidecar leaves or a new one starts re-attaching. */
   private attachment = 0
   private attaching: AbortController | null = null
+  private wakeTimer: ReturnType<typeof setTimeout> | null = null
+  private wakeProbe: AbortController | null = null
+  private suspendedGeneration: number | null = null
   private blockerId: number | null = null
 
   constructor(private options: Options) {
@@ -307,9 +315,16 @@ export class PublicAccessManager {
    * Null when the attempt was superseded while it checked. Spaced checks give a
    * fresh hostname time to resolve before the tunnel is given up.
    */
-  private async verifyPublicUrl(live: () => boolean, signal: AbortSignal, attemptId: string, report: PublicAccessDiagnosticWriter): Promise<boolean | null> {
-    const deadline = Date.now() + VERIFY_BUDGET_MS
-    for (const [index, wait] of VERIFY_WAITS_MS.entries()) {
+  private async verifyPublicUrl(
+    live: () => boolean,
+    signal: AbortSignal,
+    attemptId: string,
+    report: PublicAccessDiagnosticWriter,
+    waits: readonly number[] = VERIFY_WAITS_MS,
+    budgetMs = VERIFY_BUDGET_MS,
+  ): Promise<boolean | null> {
+    const deadline = Date.now() + budgetMs
+    for (const [index, wait] of waits.entries()) {
       if (index > 0) {
         const remaining = deadline - Date.now()
         if (remaining <= 0) break
@@ -467,6 +482,111 @@ export class PublicAccessManager {
     if (this.current(generation) && resume && !this.stopUnconfirmed) this.scheduleRetry()
   }
 
+  private cancelWakeRecovery() {
+    if (this.wakeTimer !== null) clearTimeout(this.wakeTimer)
+    this.wakeTimer = null
+    this.wakeProbe?.abort()
+    this.wakeProbe = null
+  }
+
+  /** The OS is suspending: pause pending wake probes and mark the active generation as pre-sleep. */
+  systemSuspended() {
+    if (this.disposed) return
+    this.cancelWakeRecovery()
+    if (this.wanted) this.suspendedGeneration = this.generation
+  }
+
+  /**
+   * After OS wake (for example reopening a laptop lid), cloudflared often stays
+   * alive over half-open sockets or an expired Quick Tunnel edge. Wait briefly
+   * for the network to settle, then verify reachability and rebuild if dead.
+   */
+  systemResumed() {
+    if (!this.wanted || this.disposed || this.stopUnconfirmed || this.stopping > 0) return
+    this.cancelWakeRecovery()
+    // Hold any pending pre-sleep backoff timer until the wake settle window finishes.
+    if (this.retry !== null && this.status.state === 'reconnecting') {
+      clearTimeout(this.retry)
+      this.retry = null
+    }
+    const generation = this.generation
+    this.wakeTimer = setTimeout(() => {
+      this.wakeTimer = null
+      void this.runWakeRecovery(generation)
+    }, WAKE_SETTLE_MS)
+    this.wakeTimer.unref?.()
+  }
+
+  private async runWakeRecovery(generation: number) {
+    const suspendedInGeneration = this.suspendedGeneration === generation
+    if (this.suspendedGeneration === generation) this.suspendedGeneration = null
+    if (!this.current(generation) || !this.wanted || this.stopUnconfirmed || this.stopping > 0) return
+    const attemptId = randomUUID()
+    const report: PublicAccessDiagnosticWriter = event => recordPublicAccessDiagnostic(
+      this.options.onDiagnostic,
+      { ...event, attemptId },
+      [this.settings.tunnelToken],
+    )
+    if (this.status.state === 'reconnecting' && this.pending === null && this.tunnel === null) {
+      if (this.retry !== null) {
+        clearTimeout(this.retry)
+        this.retry = null
+      }
+      this.retryCount = 0
+      report({ stage: 'wake_recovery', outcome: 'started', reason: 'retry_reset' })
+      void this.start(PUBLIC_ACCESS_CONSENT_VERSION).catch(() => {})
+      return
+    }
+    if (this.pending !== null && this.status.state !== 'online') {
+      if (suspendedInGeneration) {
+        report({ stage: 'wake_recovery', outcome: 'started', reason: 'stale_connect' })
+        await this.rebuildAfterWake(generation)
+      }
+      return
+    }
+    const tunnel = this.tunnel
+    if (this.status.state !== 'online' || !tunnel || !this.established) return
+    const controller = new AbortController()
+    this.wakeProbe = controller
+    const startedAt = Date.now()
+    const live = () => this.current(generation) && !controller.signal.aborted && this.tunnel === tunnel && this.status.state === 'online'
+    report({ stage: 'wake_recovery', outcome: 'started', reason: 'verify_online' })
+    let verified: boolean | null = false
+    let reportedFailure = false
+    try {
+      verified = await this.verifyPublicUrl(live, controller.signal, attemptId, report, WAKE_VERIFY_WAITS_MS, WAKE_VERIFY_BUDGET_MS)
+    } catch (error) {
+      if (!live()) return
+      reportedFailure = true
+      report({ stage: 'wake_recovery', outcome: 'failed', reason: classifyPublicAccessError(error), durationMs: Date.now() - startedAt, error })
+      verified = false
+    } finally {
+      if (this.wakeProbe === controller) this.wakeProbe = null
+    }
+    if (!live() || verified === null) return
+    if (verified) {
+      report({ stage: 'wake_recovery', outcome: 'succeeded', reason: 'reachable', durationMs: Date.now() - startedAt })
+      return
+    }
+    if (!reportedFailure) {
+      report({ stage: 'wake_recovery', outcome: 'failed', reason: 'unreachable', durationMs: Date.now() - startedAt })
+    }
+    await this.rebuildAfterWake(generation)
+  }
+
+  private async rebuildAfterWake(generation: number) {
+    if (!this.current(generation) || !this.wanted || this.stopUnconfirmed) return
+    const resume = this.wanted
+    const stopped = this.stop({ restart: resume })
+    const nextGeneration = this.generation
+    this.wanted = resume
+    await stopped
+    await this.pending?.catch(() => {})
+    if (resume && this.current(nextGeneration) && !this.stopUnconfirmed) {
+      await this.start(PUBLIC_ACCESS_CONSENT_VERSION).catch(() => {})
+    }
+  }
+
   /**
    * `restart`: the gateway comes back right after (tunnel or sidecar recovery),
    * so phones keep their resumable session streams instead of starting over.
@@ -474,6 +594,8 @@ export class PublicAccessManager {
   async stop(options: { restart?: boolean } = {}) {
     this.wanted = false
     const generation = ++this.generation
+    this.suspendedGeneration = null
+    this.cancelWakeRecovery()
     this.controller?.abort()
     this.controller = null
     this.attaching?.abort()
@@ -523,6 +645,7 @@ export class PublicAccessManager {
   }
 
   async serverUnavailable() {
+    this.cancelWakeRecovery()
     if (this.canKeepTunnel()) {
       // The gateway went down with the sidecar; cloudflared stays connected and
       // still watches for its own exit (recoverAfterExit) meanwhile.
@@ -541,6 +664,7 @@ export class PublicAccessManager {
   }
 
   async serverChanged() {
+    this.cancelWakeRecovery()
     if (this.canKeepTunnel()) {
       const attempt = this.reattach()
       this.track(attempt.then(() => this.getStatus()))

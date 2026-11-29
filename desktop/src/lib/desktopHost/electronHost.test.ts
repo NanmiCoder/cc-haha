@@ -45,6 +45,40 @@ describe('electron desktop host', () => {
     const { browserHost } = await import('./browserHost')
     await expect(browserHost.power.setPreventSleepWhileRunning(true)).rejects.toThrow('desktop app runtime')
   })
+
+  it('routes launch-at-login status and updates through validated IPC and excludes pet/browser writers', async () => {
+    const status = {
+      supported: true,
+      openAtLogin: true,
+      openAsHidden: false,
+      openAsHiddenSupported: false,
+      requiresApproval: false,
+    }
+    const invoke = vi.fn().mockResolvedValue(status)
+    const host = createElectronHost({ invoke, subscribe: vi.fn() })
+    await expect(host.app.getLaunchAtLoginStatus()).resolves.toEqual(status)
+    await expect(host.app.setLaunchAtLogin({ openAtLogin: true, openAsHidden: false })).resolves.toEqual(status)
+    expect(invoke.mock.calls).toEqual([
+      [ELECTRON_IPC_CHANNELS.appGetLaunchAtLoginStatus, undefined],
+      [ELECTRON_IPC_CHANNELS.appSetLaunchAtLogin, { openAtLogin: true, openAsHidden: false }],
+    ])
+    for (const invalid of [
+      true,
+      { openAtLogin: 'yes' },
+      { openAtLogin: true, openAsHidden: 'no' },
+      { openAtLogin: true, args: ['--evil'] },
+    ]) {
+      await expect(host.app.setLaunchAtLogin(invalid as never)).rejects.toThrow('Invalid Electron IPC payload')
+    }
+    const { isElectronIpcChannelAllowedForPetWindow, isElectronIpcChannelAllowedForUsageWidgetWindow } = await import('../../../electron/ipc/capabilities')
+    for (const channel of [ELECTRON_IPC_CHANNELS.appGetLaunchAtLoginStatus, ELECTRON_IPC_CHANNELS.appSetLaunchAtLogin]) {
+      expect(isElectronIpcChannelAllowedForPetWindow(channel)).toBe(false)
+      expect(isElectronIpcChannelAllowedForUsageWidgetWindow(channel)).toBe(false)
+    }
+    const { browserHost } = await import('./browserHost')
+    await expect(browserHost.app.getLaunchAtLoginStatus()).resolves.toMatchObject({ supported: false, openAtLogin: false })
+    await expect(browserHost.app.setLaunchAtLogin({ openAtLogin: true })).rejects.toThrow('desktop app runtime')
+  })
   it('routes migration preview, background start, status, cancellation and progress over narrow IPC', async () => {
     const invoke = vi.fn().mockResolvedValue(null)
     const unlisten = vi.fn()

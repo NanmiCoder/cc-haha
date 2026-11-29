@@ -20,6 +20,8 @@ export const ELECTRON_IPC_CHANNELS = {
   appGetLocalePreference: 'desktop:app:get-locale-preference',
   appSetLocalePreference: 'desktop:app:set-locale-preference',
   appGetPreferredSystemLanguages: 'desktop:app:get-preferred-system-languages',
+  appGetLaunchAtLoginStatus: 'desktop:app:get-launch-at-login-status',
+  appSetLaunchAtLogin: 'desktop:app:set-launch-at-login',
   runtimeGetServerUrl: 'desktop:runtime:get-server-url',
   runtimeGetLocalAccessToken: 'desktop:runtime:get-local-access-token',
   runtimeGetPetAccessToken: 'desktop:runtime:get-pet-access-token',

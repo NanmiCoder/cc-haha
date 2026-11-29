@@ -499,6 +499,29 @@ describe('Electron window service', () => {
     }
   })
 
+  it('skips the Windows drag hit-test refresh while the window is still hidden', () => {
+    vi.useFakeTimers()
+    try {
+      const window = {
+        isDestroyed: () => false,
+        isVisible: () => false,
+        isMinimized: () => false,
+        isMaximized: () => false,
+        isFullScreen: () => false,
+        getBounds: vi.fn(() => ({ x: 20, y: 30, width: 1280, height: 820 })),
+        setBounds: vi.fn(),
+      }
+
+      refreshWindowsDragHitTest(window as never, 'win32', 100)
+      vi.advanceTimersByTime(100)
+
+      expect(window.getBounds).not.toHaveBeenCalled()
+      expect(window.setBounds).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('shows, restores, and focuses the hidden main window when a tray or notification action reopens it', () => {
     const window = {
       isVisible: () => false,

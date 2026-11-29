@@ -297,6 +297,7 @@ export function refreshWindowsDragHitTest(
   const timer = setTimeout(() => {
     if (
       window.isDestroyed()
+      || (typeof window.isVisible === 'function' && !window.isVisible())
       || window.isMinimized()
       || window.isMaximized()
       || window.isFullScreen()
