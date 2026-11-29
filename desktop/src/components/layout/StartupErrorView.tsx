@@ -1,11 +1,14 @@
-import { Copy, RefreshCw } from 'lucide-react'
+import { Copy, Monitor, RefreshCw } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { useTranslation } from '../../i18n'
 import { Button } from '@/components/ui/Button'
 import { Card } from '@/components/ui/Card'
 import { DoctorPanel } from '../doctor/DoctorPanel'
 import { copyTextToClipboard } from '@/lib/clipboard'
+import { isDesktopRuntime } from '@/lib/desktopRuntime'
+import { LOCAL_SERVER_PROFILE_ID } from '@/lib/desktopHost/serverProfileConfiguration'
 import { isRetainedSidecarStartupTimeout } from '@/lib/sidecarStartupError'
+import { useServerConnectionStore } from '../../stores/serverConnectionStore'
 
 const LOG_MARKER = '\n\nRecent server logs:\n'
 
@@ -61,6 +64,9 @@ export function StartupErrorView({ error }: StartupErrorViewProps) {
   const stillStarting = isRetainedSidecarStartupTimeout(message)
   const crashExitCode = useMemo(() => matchRuntimeCrashExitCode(error), [error])
   const [copied, setCopied] = useState(false)
+  const activeMode = useServerConnectionStore((s) => s.activeMode)
+  const switching = useServerConnectionStore((s) => s.switching)
+  const showSwitchBackToLocal = isDesktopRuntime() && activeMode === 'remote'
 
   const handleCopy = async () => {
     const ok = await copyTextToClipboard(diagnostics)
@@ -120,6 +126,18 @@ export function StartupErrorView({ error }: StartupErrorViewProps) {
           ) : null}
 
           <div className="flex flex-wrap items-center gap-2">
+            {showSwitchBackToLocal ? (
+              <Button
+                type="button"
+                variant="primary"
+                size="sm"
+                loading={switching}
+                icon={<Monitor size={14} strokeWidth={1.75} aria-hidden="true" />}
+                onClick={() => void useServerConnectionStore.getState().requestSwitchProfile(LOCAL_SERVER_PROFILE_ID)}
+              >
+                {t('serverConnection.switchBackToLocal')}
+              </Button>
+            ) : null}
             <Button
               type="button"
               variant="secondary"

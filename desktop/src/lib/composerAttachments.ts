@@ -1,6 +1,7 @@
 import { isInlineImagePath } from './attachmentImages'
 import { isDesktopRuntime } from './desktopRuntime'
 import { getDesktopHost } from './desktopHost'
+import { isRemoteServerMode } from './serverModeState'
 
 export type ComposerAttachment = {
   id: string
@@ -86,7 +87,7 @@ export function isSupportedImageFile(file: Pick<File, 'type' | 'name'>): boolean
 
 export async function selectNativeFileAttachments(): Promise<ComposerAttachment[] | null> {
   const host = getDesktopHost()
-  if (!host.isDesktop || !host.capabilities.dialogs) return null
+  if (!host.isDesktop || !host.capabilities.dialogs || isRemoteServerMode()) return null
 
   try {
     const selected = await host.dialogs.open({
@@ -103,7 +104,7 @@ export async function selectNativeFileAttachments(): Promise<ComposerAttachment[
 
 export async function selectNativeImageAttachments(): Promise<ComposerAttachment[] | null> {
   const host = getDesktopHost()
-  if (!host.isDesktop || !host.capabilities.dialogs) return null
+  if (!host.isDesktop || !host.capabilities.dialogs || isRemoteServerMode()) return null
 
   try {
     const selected = await host.dialogs.open({
@@ -137,7 +138,7 @@ function getNativeFilePath(file: File): string | undefined {
 }
 
 async function fileToComposerAttachment(file: File): Promise<ComposerAttachment | null> {
-  const nativePath = isDesktopRuntime() ? getNativeFilePath(file) : undefined
+  const nativePath = isDesktopRuntime() && !isRemoteServerMode() ? getNativeFilePath(file) : undefined
   if (nativePath) {
     return pathToComposerAttachment(nativePath)
   }

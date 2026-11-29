@@ -1059,4 +1059,46 @@ describe('persistent storage upgrade migrations', () => {
       futureManagedField: { keep: true },
     })
   })
+
+  test('upgrades legacy plaintext cc-haha/server-auth.json to hashed schema v1 with backup and preserves unknown fields', async () => {
+    const ccHahaDir = path.join(tempDir, 'cc-haha')
+    const authPath = path.join(ccHahaDir, 'server-auth.json')
+    await fs.mkdir(ccHahaDir, { recursive: true })
+    const legacyAuth = {
+      tokens: [
+        {
+          id: 'tok-legacy',
+          name: 'Early Ubuntu',
+          token: 'cch_srv_legacy_plaintext_secret_987654321',
+          futureTokenField: { keep: true },
+        },
+      ],
+      futureRootField: { keep: true },
+    }
+    await fs.writeFile(authPath, JSON.stringify(legacyAuth, null, 2) + '\n', 'utf-8')
+
+    const report = await ensurePersistentStorageUpgraded()
+    expect(report.failures).toEqual([])
+    expect(report.migratedEntries).toContain('cc-haha/server-auth.json')
+
+    const rawAfter = await fs.readFile(authPath, 'utf-8')
+    expect(rawAfter).not.toContain('cch_srv_legacy_plaintext_secret_987654321')
+    const upgraded = JSON.parse(rawAfter)
+    expect(upgraded.schemaVersion).toBe(1)
+    expect(upgraded.futureRootField).toEqual({ keep: true })
+    expect(upgraded.tokens).toHaveLength(1)
+    expect(upgraded.tokens[0].id).toBe('tok-legacy')
+    expect(upgraded.tokens[0].tokenHash).toMatch(/^[a-f0-9]{64}$/)
+    expect(upgraded.tokens[0].futureTokenField).toEqual({ keep: true })
+    expect(upgraded.tokens[0]).not.toHaveProperty('token')
+
+    const backups = (await listFiles(ccHahaDir)).filter((name) =>
+      name.startsWith('server-auth.json.bak-before-migration-'),
+    )
+    expect(backups).toHaveLength(1)
+    expect(JSON.parse(await fs.readFile(path.join(ccHahaDir, backups[0]!), 'utf-8'))).toEqual(legacyAuth)
+
+    resetPersistentStorageMigrationsForTests()
+    expect((await ensurePersistentStorageUpgraded()).migratedEntries).toEqual([])
+  })
 })

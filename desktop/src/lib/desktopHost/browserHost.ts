@@ -37,6 +37,15 @@ const defaultAppMode: AppModeConfig = {
 const defaultPermissionState: NotificationPermissionState = 'default'
 
 export const browserHost: DesktopHost = {
+  serverProfiles: {
+    async getState() { return unsupported('Server profile management') },
+    async save() { return unsupported('Server profile management') },
+    async delete() { return unsupported('Server profile management') },
+    async testConnection() { return unsupported('Server profile management') },
+    async switchProfile() { return unsupported('Server profile management') },
+    async stopLocalSidecar() { return unsupported('Server profile management') },
+    async onProfileChanged() { return noopUnlisten },
+  },
   publicAccess: {
     async getStatus() { return unsupported('Public access management') },
     async configure() { return unsupported('Public access management') },

@@ -7,6 +7,7 @@ import { reportOpenFailure } from '@/lib/systemFileOpen'
 import { TargetIcon } from '@/components/composite/TargetIcon'
 import type { OpenTarget } from '@/api/openTargets'
 import { fileApplicationTargets, useWorkspaceFileOpenTargets } from '@/components/workspace/workspaceFileOpenTargets'
+import { useServerConnectionStore } from '@/stores/serverConnectionStore'
 
 export function WorkspaceFileOpenWith({ absolutePath, sessionId, workspacePath, onAfterSelect, targets: suppliedTargets, loading, error, onRefresh, isDirectory = false, onPreview }: {
   absolutePath: string
@@ -21,8 +22,9 @@ export function WorkspaceFileOpenWith({ absolutePath, sessionId, workspacePath, 
   onRefresh?: () => void
 }) {
   const t = useTranslation()
-  const discovery = useWorkspaceFileOpenTargets(suppliedTargets === undefined ? absolutePath : null)
-  const targets = suppliedTargets ?? discovery.targets
+  const remoteMode = useServerConnectionStore((s) => s.activeMode === 'remote')
+  const discovery = useWorkspaceFileOpenTargets(suppliedTargets === undefined && !remoteMode ? absolutePath : null)
+  const targets = suppliedTargets ?? (remoteMode ? [] : discovery.targets)
   const applications = fileApplicationTargets(absolutePath, targets)
   const context = !isDirectory && sessionId && workspacePath
     ? openWithContextForWorkspaceFile(workspacePath, absolutePath, { sessionId, serverBaseUrl: getServerBaseUrl() })

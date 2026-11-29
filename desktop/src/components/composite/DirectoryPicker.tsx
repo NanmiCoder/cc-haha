@@ -30,6 +30,7 @@ import {
   invalidateRecentProjectsCache,
   setCachedRecentProjects,
 } from '../../lib/recentProjectsCache'
+import { useServerConnectionStore } from '../../stores/serverConnectionStore'
 import { Button } from '@/components/ui/Button'
 import { EmptyState } from '@/components/ui/EmptyState'
 import { LoadingState } from '@/components/ui/LoadingState'
@@ -178,11 +179,18 @@ export function RecentProjectsPanel({
   onCreateProject,
 }: PanelProps) {
   const t = useTranslation()
+  const remoteMode = useServerConnectionStore((s) => s.activeMode === 'remote')
+  const serverWorkspaceRoots = useServerConnectionStore((s) => s.workspaceRoots)
   const [mode, setMode] = useState<DirectoryPanelMode>('recent')
   const [projects, setProjects] = useState<RecentProject[]>([])
   const [browseEntries, setBrowseEntries] = useState<DirEntry[]>([])
   const [browsePath, setBrowsePath] = useState('')
   const [browseParent, setBrowseParent] = useState('')
+  const [browseRoots, setBrowseRoots] = useState<string[]>([])
+  const [browseError, setBrowseError] = useState<string | null>(null)
+  const [jumpDraft, setJumpDraft] = useState('')
+  const [newFolderName, setNewFolderName] = useState('')
+  const [creatingFolder, setCreatingFolder] = useState(false)
   const [loading, setLoading] = useState(false)
   const [query, setQuery] = useState('')
   const [selectedIndex, setSelectedIndex] = useState(0)
@@ -275,13 +283,39 @@ export function RecentProjectsPanel({
 
   const loadBrowseDir = async (path?: string) => {
     setLoading(true)
+    setBrowseError(null)
     try {
       const result = await filesystemApi.browse(path)
       setBrowsePath(result.currentPath)
       setBrowseParent(result.parentPath)
       setBrowseEntries(result.entries)
-    } catch { /* API not available */ }
+      setJumpDraft(result.currentPath)
+      if (result.roots && result.roots.length > 0) {
+        setBrowseRoots(result.roots)
+      }
+    } catch (err) {
+      setBrowseError(err instanceof Error ? err.message : String(err))
+    }
     setLoading(false)
+  }
+
+  const handleCreateFolder = async () => {
+    const trimmed = newFolderName.trim()
+    if (!trimmed || !browsePath || creatingFolder) return
+    const targetPath = browsePath === '/'
+      ? `/${trimmed}`
+      : `${browsePath.replace(/\/+$/, '')}/${trimmed}`
+    setCreatingFolder(true)
+    setBrowseError(null)
+    try {
+      const created = await filesystemApi.mkdir(targetPath)
+      setNewFolderName('')
+      await loadBrowseDir(created.path)
+    } catch (err) {
+      setBrowseError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setCreatingFolder(false)
+    }
   }
 
   // Every selection path funnels through here, including the native dialog —
@@ -293,8 +327,8 @@ export function RecentProjectsPanel({
 
   const handleChooseFolder = async () => {
     const host = getDesktopHost()
-    if (host.isDesktop && host.capabilities.dialogs) {
-      // Desktop: native OS folder dialog
+    if (host.isDesktop && host.capabilities.dialogs && !remoteMode) {
+      // Desktop local mode: native OS folder dialog
       onBeforeNativeDialog?.()
       try {
         const selected = await host.dialogs.open({
@@ -307,11 +341,13 @@ export function RecentProjectsPanel({
         console.error('[DirectoryPicker] Failed to open folder dialog:', err)
       }
     } else {
-      // Web browser: directory tree via backend API
+      // Remote desktop or web browser: directory tree via backend API
       setMode('browse')
-      loadBrowseDir(value || undefined)
+      void loadBrowseDir(value || serverWorkspaceRoots[0] || undefined)
     }
   }
+
+  const effectiveRoots = browseRoots.length > 0 ? browseRoots : serverWorkspaceRoots
 
   const actionRowClassName = `flex w-full items-center gap-2.5 rounded-[var(--radius-control)] px-2 text-left transition-colors hover:bg-[var(--color-surface-hover)] focus-visible:bg-[var(--color-surface-hover)] focus-visible:outline-none ${
     touch ? 'min-h-11 py-2' : 'min-h-8 py-1.5'
@@ -329,25 +365,76 @@ export function RecentProjectsPanel({
             <ChevronLeft size={14} strokeWidth={1.75} aria-hidden="true" />
             {t('dirPicker.recent')}
           </button>
-          <button onClick={() => loadBrowseDir('/')} className="font-mono text-[11px] text-[var(--color-text-tertiary)] hover:text-[var(--color-text-primary)]">/</button>
           {browsePath.split('/').filter(Boolean).map((seg, i, arr) => (
             <span key={i} className="flex items-center gap-1">
               <span className="font-mono text-[11px] text-[var(--color-text-tertiary)]">/</span>
               <button
-                onClick={() => loadBrowseDir('/' + arr.slice(0, i + 1).join('/'))}
+                type="button"
+                onClick={() => void loadBrowseDir('/' + arr.slice(0, i + 1).join('/'))}
                 className="font-mono text-[11px] text-[var(--color-text-accent)] hover:underline"
               >{seg}</button>
             </span>
           ))}
         </div>
 
-        <div className={`${touch ? 'px-1.5' : 'max-h-[240px]'} overflow-y-auto py-1`}>
+        {effectiveRoots.length > 0 && (
+          <div className={`flex flex-wrap items-center gap-1 border-b border-[var(--color-border)] py-1.5 ${touch ? 'px-3' : 'px-1.5'}`}>
+            {effectiveRoots.map((root) => (
+              <button
+                key={root}
+                type="button"
+                onClick={() => void loadBrowseDir(root)}
+                className={`rounded-[var(--radius-sm)] border px-2 py-0.5 font-mono text-[11px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] ${
+                  browsePath === root
+                    ? 'border-[var(--color-primary-fixed-dim)] bg-[var(--color-brand-soft)] text-[var(--color-on-brand-soft)]'
+                    : 'border-[var(--color-border)] text-[var(--color-text-secondary)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)]'
+                }`}
+              >
+                {root}
+              </button>
+            ))}
+          </div>
+        )}
+
+        <div className={`flex items-center gap-1.5 border-b border-[var(--color-border)] py-1.5 ${touch ? 'px-3' : 'px-1.5'}`}>
+          <input
+            value={jumpDraft}
+            onChange={(event) => setJumpDraft(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter' && jumpDraft.trim()) {
+                event.preventDefault()
+                void loadBrowseDir(jumpDraft.trim())
+              }
+            }}
+            aria-label={t('serverConnection.jumpToPathPlaceholder')}
+            placeholder={t('serverConnection.jumpToPathPlaceholder')}
+            autoComplete="off"
+            spellCheck={false}
+            className="h-7 min-w-0 flex-1 rounded-[var(--radius-sm)] border border-[var(--color-border)] bg-[var(--color-surface)] px-2 font-mono text-xs text-[var(--color-text-primary)] outline-none placeholder:text-[var(--color-text-tertiary)] focus:border-[var(--color-border-focus)]"
+          />
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={!jumpDraft.trim()}
+            onClick={() => void loadBrowseDir(jumpDraft.trim())}
+          >
+            {t('serverConnection.jumpToPathButton')}
+          </Button>
+        </div>
+
+        {browseError && (
+          <p role="alert" className="px-2 py-1.5 text-xs text-[var(--color-error)]">
+            {browseError}
+          </p>
+        )}
+
+        <div className={`${touch ? 'px-1.5' : 'max-h-[200px]'} overflow-y-auto py-1`}>
           {loading ? (
             <LoadingState label={t('common.loading')} variant="block" size="sm" />
           ) : (
             <>
               {browseParent && browseParent !== browsePath && (
-                <button onClick={() => loadBrowseDir(browseParent)} className="flex min-h-[30px] w-full items-center gap-2 rounded-[var(--radius-control)] px-2 text-left transition-colors hover:bg-[var(--color-surface-hover)]">
+                <button type="button" onClick={() => void loadBrowseDir(browseParent)} className="flex min-h-[30px] w-full items-center gap-2 rounded-[var(--radius-control)] px-2 text-left transition-colors hover:bg-[var(--color-surface-hover)]">
                   <ArrowUp size={14} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-tertiary)]" />
                   <span className="text-[13px] text-[var(--color-text-secondary)]">..</span>
                 </button>
@@ -361,7 +448,7 @@ export function RecentProjectsPanel({
                 >
                   <button
                     type="button"
-                    onClick={() => loadBrowseDir(entry.path)}
+                    onClick={() => void loadBrowseDir(entry.path)}
                     className="flex min-w-0 flex-1 items-center gap-2 text-left"
                   >
                     <Folder size={14} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-tertiary)]" />
@@ -376,9 +463,36 @@ export function RecentProjectsPanel({
           )}
         </div>
 
+        <div className={`flex items-center gap-1.5 border-t border-[var(--color-border)] py-1.5 ${touch ? 'px-3' : 'px-1.5'}`}>
+          <input
+            value={newFolderName}
+            onChange={(event) => setNewFolderName(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter' && newFolderName.trim()) {
+                event.preventDefault()
+                void handleCreateFolder()
+              }
+            }}
+            aria-label={t('serverConnection.createFolderPlaceholder')}
+            placeholder={t('serverConnection.createFolderPlaceholder')}
+            autoComplete="off"
+            spellCheck={false}
+            className="h-7 min-w-0 flex-1 rounded-[var(--radius-sm)] border border-[var(--color-border)] bg-[var(--color-surface)] px-2 text-xs text-[var(--color-text-primary)] outline-none placeholder:text-[var(--color-text-tertiary)] focus:border-[var(--color-border-focus)]"
+          />
+          <Button
+            size="sm"
+            variant="secondary"
+            loading={creatingFolder}
+            disabled={!newFolderName.trim() || !browsePath}
+            onClick={() => void handleCreateFolder()}
+          >
+            {t('serverConnection.createFolderButton')}
+          </Button>
+        </div>
+
         <div className={`flex items-center justify-between gap-3 border-t border-[var(--color-border)] pt-1 ${touch ? 'px-3 pb-2' : 'px-1'}`}>
           <span className="min-w-0 truncate font-mono text-[11px] text-[var(--color-text-tertiary)]">{browsePath}</span>
-          <Button size="sm" className="shrink-0" onClick={() => handleSelect(browsePath)}>
+          <Button size="sm" className="shrink-0" disabled={!browsePath} onClick={() => handleSelect(browsePath)}>
             {t('dirPicker.useThisFolder')}
           </Button>
         </div>

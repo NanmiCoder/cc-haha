@@ -76,6 +76,10 @@ export function isWithinRegisteredFilesystemRoot(targetPath: string): boolean {
   return false
 }
 
+export function listRegisteredFilesystemRoots(): string[] {
+  return [...registeredRoots]
+}
+
 export function clearFilesystemAccessRootsForTests(): void {
   registeredRoots.clear()
 }

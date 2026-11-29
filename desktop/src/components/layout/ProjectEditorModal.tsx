@@ -9,6 +9,7 @@ import { DirectoryPicker } from '@/components/composite/DirectoryPicker'
 import { Button } from '@/components/ui/Button'
 import { Input } from '@/components/ui/Input'
 import { Modal } from '@/components/ui/Modal'
+import { useServerConnectionStore } from '../../stores/serverConnectionStore'
 import { useTranslation } from '../../i18n'
 
 export type ProjectEditorSubmission = {
@@ -73,7 +74,8 @@ export function ProjectEditorModal(props: ProjectEditorModalProps) {
     onSubmit,
   } = props
   const host = getDesktopHost()
-  const useNativeFolderDialog = host.isDesktop && host.capabilities.dialogs
+  const remoteMode = useServerConnectionStore((s) => s.activeMode === 'remote')
+  const useNativeFolderDialog = host.isDesktop && host.capabilities.dialogs && !remoteMode
   const sourceFolder = mode === 'create' ? props.sourceFolder : logicalRoot ?? ''
   const suggestedFolderName = suggestedName?.trim() || folderName(logicalRoot || sourceFolder)
   const [name, setName] = useState(() => initialName ?? suggestedFolderName)

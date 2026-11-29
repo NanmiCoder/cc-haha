@@ -60,6 +60,15 @@ export function createElectronHost(bridge: ElectronHostBridge): DesktopHost {
   })
 
   return {
+    serverProfiles: {
+      getState: () => invoke(ELECTRON_IPC_CHANNELS.serverProfilesGetState),
+      save: input => invoke(ELECTRON_IPC_CHANNELS.serverProfilesSave, input),
+      delete: id => invoke(ELECTRON_IPC_CHANNELS.serverProfilesDelete, { id }),
+      testConnection: input => invoke(ELECTRON_IPC_CHANNELS.serverProfilesTestConnection, input),
+      switchProfile: options => invoke(ELECTRON_IPC_CHANNELS.serverProfilesSwitch, options),
+      stopLocalSidecar: () => invoke(ELECTRON_IPC_CHANNELS.serverProfilesStopLocalSidecar),
+      onProfileChanged: handler => subscribe(ELECTRON_EVENT_CHANNELS.serverProfileChanged, handler),
+    },
     publicAccess: {
       getStatus: () => invoke(ELECTRON_IPC_CHANNELS.publicAccessGetStatus),
       configure: configuration => invoke(ELECTRON_IPC_CHANNELS.publicAccessConfigure, configuration),

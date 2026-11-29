@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { adaptersApi, type WechatRuntimeSnapshot } from '../../api/adapters'
 import { getDesktopHost } from '../../lib/desktopHost'
+import { isRemoteServerMode, useServerConnectionStore } from '../../stores/serverConnectionStore'
 import { useTranslation } from '../../i18n'
 import { Button } from '../../components/ui/Button'
 import { StatusDot } from '../../components/ui/Badge'
@@ -25,6 +26,7 @@ export function WechatConnectionStatus({ paired }: { paired: boolean }) {
   const mounted = useRef(true)
   const reconnecting = useRef(false)
   const host = getDesktopHost()
+  const remoteMode = useServerConnectionStore((s) => s.activeMode === 'remote')
 
   useEffect(() => {
     mounted.current = true
@@ -56,7 +58,11 @@ export function WechatConnectionStatus({ paired }: { paired: boolean }) {
     setRestartFailed(false)
     setSnapshot({ state: 'starting', serverReachable: false })
     try {
-      await host.adapters.restartSidecar('wechat')
+      if (isRemoteServerMode()) {
+        await adaptersApi.restartRuntime('wechat')
+      } else {
+        await host.adapters.restartSidecar('wechat')
+      }
       if (!mounted.current) return
       const next = await adaptersApi.getWechatRuntime()
       if (mounted.current) { setSnapshot(next); setUnreachable(false) }
@@ -76,7 +82,7 @@ export function WechatConnectionStatus({ paired }: { paired: boolean }) {
           <StatusDot tone={online ? 'success' : unreachable || snapshot?.state === 'error' || snapshot?.state === 'auth_expired' ? 'danger' : 'neutral'} />
           <span>{unreachable ? t('settings.adapters.wechatHealthServerOffline') : snapshot ? t(stateKeys[snapshot.state]) : t('settings.adapters.wechatHealthChecking')}</span>
         </div>
-        {host.isDesktop && <Button size="sm" variant="secondary" loading={restarting} onClick={() => void reconnect()}>{t('settings.adapters.wechatHealthReconnect')}</Button>}
+        {(host.isDesktop || remoteMode) && <Button size="sm" variant="secondary" loading={restarting} onClick={() => void reconnect()}>{t('settings.adapters.wechatHealthReconnect')}</Button>}
       </div>
       <p className="mt-2 text-xs text-[var(--color-text-secondary)]">{paired ? t('settings.adapters.wechatHealthPaired') : t('settings.adapters.wechatHealthUnpaired')}</p>
       <p className="mt-1 text-xs text-[var(--color-text-secondary)]">{t('settings.adapters.wechatHealthLastReceive')}: {formatTime(snapshot?.lastReceiveAt)} · {t('settings.adapters.wechatHealthLastSend')}: {formatTime(snapshot?.lastSendAt)}</p>

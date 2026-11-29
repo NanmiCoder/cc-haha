@@ -490,4 +490,44 @@ describe('electron desktop host', () => {
     expect(invoke).toHaveBeenNthCalledWith(4, ELECTRON_IPC_CHANNELS.updateCancelInstall, undefined)
     expect(unlisten).toHaveBeenCalledTimes(1)
   })
+
+  it('routes server profile management through validated Electron IPC and blocks pet window access', async () => {
+    const invoke = vi.fn().mockResolvedValue({ activeProfileId: 'local', activeMode: 'local', localSidecarRunning: true, profiles: [] })
+    const subscribe = vi.fn().mockResolvedValue(() => {})
+    const host = createElectronHost({ invoke, subscribe })
+
+    await host.serverProfiles.getState()
+    await host.serverProfiles.save({ name: 'Ubuntu Box', baseUrl: 'https://code.example.test', token: 'cch_srv_token' })
+    await host.serverProfiles.testConnection({ baseUrl: 'https://code.example.test', token: 'cch_srv_token' })
+    await host.serverProfiles.switchProfile({ profileId: 'srv-1', localSidecarPolicy: 'stop' })
+    await host.serverProfiles.stopLocalSidecar()
+    await host.serverProfiles.delete('srv-1')
+    const handler = vi.fn()
+    await host.serverProfiles.onProfileChanged(handler)
+
+    expect(invoke).toHaveBeenNthCalledWith(1, ELECTRON_IPC_CHANNELS.serverProfilesGetState, undefined)
+    expect(invoke).toHaveBeenNthCalledWith(2, ELECTRON_IPC_CHANNELS.serverProfilesSave, {
+      name: 'Ubuntu Box',
+      baseUrl: 'https://code.example.test',
+      token: 'cch_srv_token',
+    })
+    expect(invoke).toHaveBeenNthCalledWith(3, ELECTRON_IPC_CHANNELS.serverProfilesTestConnection, {
+      baseUrl: 'https://code.example.test',
+      token: 'cch_srv_token',
+    })
+    expect(invoke).toHaveBeenNthCalledWith(4, ELECTRON_IPC_CHANNELS.serverProfilesSwitch, {
+      profileId: 'srv-1',
+      localSidecarPolicy: 'stop',
+    })
+    expect(invoke).toHaveBeenNthCalledWith(5, ELECTRON_IPC_CHANNELS.serverProfilesStopLocalSidecar, undefined)
+    expect(invoke).toHaveBeenNthCalledWith(6, ELECTRON_IPC_CHANNELS.serverProfilesDelete, { id: 'srv-1' })
+    expect(subscribe).toHaveBeenCalledWith(ELECTRON_EVENT_CHANNELS.serverProfileChanged, handler)
+
+    await expect(host.serverProfiles.delete('local')).rejects.toThrow('Invalid Electron IPC payload')
+    await expect(host.serverProfiles.save({ name: '', baseUrl: 'ftp://bad.example' })).rejects.toThrow('Invalid Electron IPC payload')
+
+    const { isElectronIpcChannelAllowedForPetWindow } = await import('../../../electron/ipc/capabilities')
+    expect(isElectronIpcChannelAllowedForPetWindow(ELECTRON_IPC_CHANNELS.serverProfilesSave)).toBe(false)
+    expect(isElectronIpcChannelAllowedForPetWindow(ELECTRON_IPC_CHANNELS.serverProfilesSwitch)).toBe(false)
+  })
 })

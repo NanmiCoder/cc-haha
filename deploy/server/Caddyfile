@@ -1,0 +1,15 @@
+# Example Caddyfile for CC-Haha Standalone Server (automatic HTTPS + WebSocket)
+# Replace code.example.com with your domain.
+
+code.example.com {
+    @internal_sdk path /sdk/*
+    respond @internal_sdk 403
+
+    request_body {
+        max_size 32MB
+    }
+
+    reverse_proxy 127.0.0.1:3456 {
+        flush_interval -1
+    }
+}

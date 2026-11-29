@@ -10,6 +10,7 @@ import { computerUseApi, type ComputerUseStatus } from '../api/computerUse'
 import { useTranslation } from '../i18n'
 import { ComputerUseEnableDialog } from '@/components/computer-use/ComputerUseEnableDialog'
 import { COMPUTER_USE_ENABLE_REQUEST, needsComputerUsePermissionCard } from '@/lib/computerUseEnable'
+import { useServerConnectionStore } from '../stores/serverConnectionStore'
 import {
   SettingsBlock,
   SettingsGroup,
@@ -57,6 +58,7 @@ function Notice({ tone, children }: { tone: NoticeTone; children: ReactNode }) {
 
 export function ComputerUseSettings() {
   const t = useTranslation()
+  const remoteMode = useServerConnectionStore((s) => s.activeMode === 'remote')
   const [status, setStatus] = useState<ComputerUseStatus | null>(null)
   const [checkState, setCheckState] = useState<CheckState>('loading')
   const [configState, setConfigState] = useState<CheckState>('loading')
@@ -108,9 +110,10 @@ export function ComputerUseSettings() {
   }, [applyConfig])
 
   useEffect(() => {
+    if (remoteMode) return
     fetchStatus()
     fetchConfig()
-  }, [fetchStatus, fetchConfig])
+  }, [fetchStatus, fetchConfig, remoteMode])
 
   const toggleComputerUseEnabled = async (value: boolean): Promise<boolean> => {
     const requestSeq = ++configMutationSeqRef.current
@@ -167,6 +170,20 @@ export function ComputerUseSettings() {
     if (needsComputerUsePermissionCard(status)) {
       await openPermissionCard()
     }
+  }
+
+  if (remoteMode) {
+    return (
+      <div className={PAGE_CLASS}>
+        <SettingsPageHeader
+          title={t('settings.computerUse.controlTitle')}
+          description={t('settings.computerUse.controlSubtitle')}
+        />
+        <div className="mt-6">
+          <Notice tone="warning">{t('serverConnection.remoteComputerUseNotice')}</Notice>
+        </div>
+      </div>
+    )
   }
 
   const enableDialog = (

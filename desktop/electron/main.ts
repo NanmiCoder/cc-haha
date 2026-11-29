@@ -1,8 +1,17 @@
 import { PublicAccessManager, readPublicAccessControlResponse } from './services/publicAccess'
 import { createPublicAccessDiagnosticWriter } from './services/publicAccessDiagnostics'
 import { configureP2PSessionPermissions, P2P_PARTITION, p2pEndpointUrl, p2pHostWanted, P2PTerminator } from './services/p2pTerminator'
-import type { DesktopPublicAccessConfiguration, DesktopPublicAccessStatus } from '../src/lib/desktopHost/types'
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, nativeTheme, Notification, powerMonitor, powerSaveBlocker, screen, session, systemPreferences, WebContentsView, webContents } from 'electron'
+import type {
+  DesktopPublicAccessConfiguration,
+  DesktopPublicAccessStatus,
+  ServerConnectionTestInput,
+  ServerProfileSaveInput,
+  ServerProfilesState,
+  ServerSwitchOptions,
+  ServerSwitchResult,
+} from '../src/lib/desktopHost/types'
+import { LOCAL_SERVER_PROFILE_ID } from '../src/lib/desktopHost/serverProfileConfiguration'
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, nativeTheme, Notification, powerMonitor, powerSaveBlocker, safeStorage, screen, session, systemPreferences, WebContentsView, webContents } from 'electron'
 import { autoUpdater } from 'electron-updater'
 import path from 'node:path'
 import { readFileSync } from 'node:fs'
@@ -14,6 +23,7 @@ import {
   validateElectronIpcPayload,
 } from './ipc/capabilities'
 import { ElectronServerRuntime } from './services/serverRuntime'
+import { ServerProfileManager } from './services/serverProfiles'
 import { DataMigration } from './services/dataMigration'
 import { areStorageWritesFrozen, setStorageWritesFrozen } from './services/storageMaintenance'
 import { resolveRelocatedAttachmentPath } from '../../src/utils/storageRelocations'
@@ -136,6 +146,7 @@ import {
 let mainWindow: BrowserWindow | null = null
 let setNotificationBadge: ReturnType<typeof createNotificationBadge> | undefined
 let serverRuntime: ElectronServerRuntime | null = null
+let serverProfileManager: ServerProfileManager | null = null
 let dataMigration: DataMigration | null = null
 const hostOperations = new Set<Promise<unknown>>()
 let publicAccessManager: PublicAccessManager | null = null
@@ -309,10 +320,14 @@ async function loadRendererEntry(
 
 function getServerRuntime(): ElectronServerRuntime {
   serverRuntime ??= new ElectronServerRuntime({
-    onServerUnavailable: () => { void publicAccessManager?.serverUnavailable() },
+    onServerUnavailable: () => {
+      void publicAccessManager?.serverUnavailable()
+      broadcastServerProfileChanged()
+    },
     onServerReady: () => {
       void publicAccessManager?.serverChanged()
       void p2pTerminator?.refresh()
+      broadcastServerProfileChanged()
     },
     desktopRoot: unpackedRoot(),
     appRoot: appRoot(),
@@ -322,6 +337,101 @@ function getServerRuntime(): ElectronServerRuntime {
     resolveBrowserBridgeUrl: () => getBrowserUseBridge().start(),
   })
   return serverRuntime
+}
+
+function getServerProfileManager(): ServerProfileManager {
+  serverProfileManager ??= new ServerProfileManager({
+    directory: path.join(getAppMode(app).activeConfigDir ?? app.getPath('userData'), 'cc-haha'),
+    cipher: {
+      isAvailable: () => safeStorage.isEncryptionAvailable(),
+      encrypt: (plain) => safeStorage.encryptString(plain),
+      decrypt: (encrypted) => safeStorage.decryptString(encrypted),
+    },
+  })
+  return serverProfileManager
+}
+
+function isLocalSidecarRunning(): boolean {
+  return Boolean(serverRuntime?.getActiveServerUrl())
+}
+
+function currentServerProfilesState(): ServerProfilesState {
+  return getServerProfileManager().getState(isLocalSidecarRunning())
+}
+
+function broadcastServerProfileChanged() {
+  if (isQuitting) return
+  let state: ServerProfilesState
+  try {
+    state = currentServerProfilesState()
+  } catch {
+    return
+  }
+  if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) {
+    return
+  }
+  mainWindow.webContents.send(ELECTRON_EVENT_CHANNELS.serverProfileChanged, state)
+}
+
+async function handleSwitchServerProfile(options: ServerSwitchOptions): Promise<ServerSwitchResult> {
+  const manager = getServerProfileManager()
+  const targetId = options.profileId
+  const policy = options.localSidecarPolicy ?? 'auto'
+
+  if (targetId === LOCAL_SERVER_PROFILE_ID) {
+    const serverUrl = await getServerRuntime().getServerUrl()
+    manager.setActiveProfileId(LOCAL_SERVER_PROFILE_ID)
+    const state = manager.getState(true)
+    broadcastServerProfileChanged()
+    return {
+      status: 'switched',
+      state,
+      serverUrl,
+      authToken: getServerRuntime().getLocalAccessToken(),
+    }
+  }
+
+  const remote = manager.getRemoteConnectionById(targetId)
+  if (!remote) {
+    throw new Error(`Unknown server profile: ${targetId}`)
+  }
+
+  const localUrl = serverRuntime?.getActiveServerUrl() ?? null
+  if (localUrl && policy !== 'keep') {
+    const publicState = publicAccessManager?.getStatus().state ?? 'disabled'
+    const publicAccessActive =
+      publicState === 'connecting' ||
+      publicState === 'online' ||
+      publicState === 'reconnecting'
+    const preview = await getServerRuntime()
+      .getMigrationPreview()
+      .catch(() => ({ activeTasks: 0, externalProcesses: 0 }))
+    const activeTasks = preview.activeTasks
+
+    if (policy === 'auto' && (publicAccessActive || activeTasks > 0)) {
+      return {
+        status: 'confirm_local_busy',
+        busy: {
+          localRunning: true,
+          activeTasks,
+          publicAccessActive,
+        },
+      }
+    }
+
+    await publicAccessManager?.stop().catch(() => {})
+    await serverRuntime?.stopAllAndWait()
+  }
+
+  manager.setActiveProfileId(targetId)
+  const state = manager.getState(isLocalSidecarRunning())
+  broadcastServerProfileChanged()
+  return {
+    status: 'switched',
+    state,
+    serverUrl: remote.serverUrl,
+    authToken: remote.token,
+  }
 }
 
 function parseLoopbackUrlPort(rawUrl: string | null | undefined): number | null {
@@ -461,7 +571,19 @@ function getPublicAccessManager() {
   return publicAccessManager
 }
 
+function resolveRemoteRendererServerAccess(): PreviewLocalAccess | null {
+  const manager = getServerProfileManager()
+  if (manager.getActiveMode() !== 'remote') return null
+  const remote = manager.getActiveRemoteConnection()
+  return remote && remote.token
+    ? { serverUrl: remote.serverUrl, token: remote.token }
+    : null
+}
+
 function resolvePetServerAccess(): PreviewLocalAccess | null {
+  if (getServerProfileManager().getActiveMode() === 'remote') {
+    return resolveRemoteRendererServerAccess()
+  }
   const runtime = getServerRuntime()
   const serverUrl = runtime.getActiveServerUrl()
   return serverUrl
@@ -470,6 +592,9 @@ function resolvePetServerAccess(): PreviewLocalAccess | null {
 }
 
 function resolveUsageWidgetServerAccess(): PreviewLocalAccess | null {
+  if (getServerProfileManager().getActiveMode() === 'remote') {
+    return resolveRemoteRendererServerAccess()
+  }
   const runtime = getServerRuntime()
   const serverUrl = runtime.getActiveServerUrl()
   return serverUrl
@@ -478,6 +603,9 @@ function resolveUsageWidgetServerAccess(): PreviewLocalAccess | null {
 }
 
 function resolveMainRendererServerAccess(): PreviewLocalAccess | null {
+  if (getServerProfileManager().getActiveMode() === 'remote') {
+    return resolveRemoteRendererServerAccess()
+  }
   const runtime = getServerRuntime()
   const serverUrl = runtime.getActiveServerUrl()
   return serverUrl
@@ -794,6 +922,9 @@ function registerHandler<T>(
     if ((dataMigration?.running || areStorageWritesFrozen()) && !migrationControl && channel !== ELECTRON_IPC_CHANNELS.shellOpenPath) {
       throw new Error('Data migration is in progress')
     }
+    if (channel.startsWith('desktop:server-profiles:') && (senderWindow !== mainWindow || event.senderFrame !== event.sender.mainFrame)) {
+      throw new Error('Server profile management requires the main desktop window')
+    }
     if (channel.startsWith('desktop:public-access:') && (senderWindow !== mainWindow || event.senderFrame !== event.sender.mainFrame)) {
       throw new Error('Public access management requires the main desktop window')
     }
@@ -870,6 +1001,44 @@ function registerIpcHandlers() {
     if (getWorkspaceBrowserService().handleMessageFromView(event.sender, raw)) return
     void getPreviewService().sendMessageToRenderer(event.sender, raw, mainWindow?.webContents)
   })
+  registerHandler(ELECTRON_IPC_CHANNELS.serverProfilesGetState, () => currentServerProfilesState())
+  registerHandler(ELECTRON_IPC_CHANNELS.serverProfilesSave, (_event, payload) => {
+    const result = getServerProfileManager().saveProfile(
+      payload as ServerProfileSaveInput,
+      isLocalSidecarRunning(),
+    )
+    broadcastServerProfileChanged()
+    return result
+  })
+  registerHandler(ELECTRON_IPC_CHANNELS.serverProfilesDelete, async (_event, payload) => {
+    const { id } = payload as { id: string }
+    const { deletedActive } = getServerProfileManager().deleteProfile(id)
+    if (deletedActive) {
+      const serverUrl = await getServerRuntime().getServerUrl()
+      const state = currentServerProfilesState()
+      broadcastServerProfileChanged()
+      return {
+        state,
+        switchedToLocal: true,
+        serverUrl,
+        authToken: getServerRuntime().getLocalAccessToken(),
+      }
+    }
+    const state = currentServerProfilesState()
+    broadcastServerProfileChanged()
+    return { state, switchedToLocal: false }
+  })
+  registerHandler(ELECTRON_IPC_CHANNELS.serverProfilesTestConnection, (_event, payload) =>
+    getServerProfileManager().testConnection(payload as ServerConnectionTestInput))
+  registerHandler(ELECTRON_IPC_CHANNELS.serverProfilesSwitch, (_event, payload) =>
+    handleSwitchServerProfile(payload as ServerSwitchOptions))
+  registerHandler(ELECTRON_IPC_CHANNELS.serverProfilesStopLocalSidecar, async () => {
+    await publicAccessManager?.stop().catch(() => {})
+    await serverRuntime?.stopAllAndWait()
+    const state = currentServerProfilesState()
+    broadcastServerProfileChanged()
+    return state
+  })
   registerHandler(ELECTRON_IPC_CHANNELS.publicAccessGetStatus, () => publicAccessStatus(getPublicAccessManager().getStatus()))
   registerHandler(ELECTRON_IPC_CHANNELS.publicAccessConfigure, async (_event, payload) => publicAccessStatus(await getPublicAccessManager().configure(payload as DesktopPublicAccessConfiguration)))
   registerHandler(ELECTRON_IPC_CHANNELS.publicAccessStart, async (_event, payload) => publicAccessStatus(await getPublicAccessManager().start(payload as number)))
@@ -904,18 +1073,34 @@ function registerIpcHandlers() {
     ELECTRON_IPC_CHANNELS.appGetPreferredSystemLanguages,
     () => app.getPreferredSystemLanguages(),
   )
-  registerHandler(ELECTRON_IPC_CHANNELS.runtimeGetServerUrl, () => getServerRuntime().getServerUrl())
+  registerHandler(ELECTRON_IPC_CHANNELS.runtimeGetServerUrl, async () => {
+    const remote = getServerProfileManager().getActiveRemoteConnection()
+    if (remote) return remote.serverUrl
+    return getServerRuntime().getServerUrl()
+  })
   registerHandler(
     ELECTRON_IPC_CHANNELS.runtimeGetLocalAccessToken,
-    () => getServerRuntime().getLocalAccessToken(),
+    () => {
+      const remote = getServerProfileManager().getActiveRemoteConnection()
+      if (remote) return remote.token
+      return getServerRuntime().getLocalAccessToken()
+    },
   )
   registerHandler(
     ELECTRON_IPC_CHANNELS.runtimeGetPetAccessToken,
-    () => getServerRuntime().getPetAccessToken(),
+    () => {
+      const remote = getServerProfileManager().getActiveRemoteConnection()
+      if (remote) return remote.token
+      return getServerRuntime().getPetAccessToken()
+    },
   )
   registerHandler(
     ELECTRON_IPC_CHANNELS.runtimeGetUsageWidgetAccessToken,
-    () => getServerRuntime().getUsageWidgetAccessToken(),
+    () => {
+      const remote = getServerProfileManager().getActiveRemoteConnection()
+      if (remote) return remote.token
+      return getServerRuntime().getUsageWidgetAccessToken()
+    },
   )
   registerHandler(ELECTRON_IPC_CHANNELS.commandInvoke, (_event, payload) => handleCommandInvoke(payload))
   registerHandler(ELECTRON_IPC_CHANNELS.clipboardReadText, () => clipboard.readText())
@@ -1452,32 +1637,40 @@ app.whenReady().then(async () => {
       previewService?.refreshBounds()
     }
   })
-  try {
-    await getServerRuntime().startServer()
-    if (validation) {
-      await getServerRuntime().validateMigrationStartup()
-      await getDataMigration().completeValidation()
-      validation = false
-      await getServerRuntime().activateAfterMigrationValidation()
-      delete process.env.CC_HAHA_MIGRATION_VALIDATION
-    }
-  } catch (error) {
-    if (validation) {
-      try {
-        await getServerRuntime().stopAllAndWait()
-        await getDataMigration().failValidation(error)
+  const startupRemoteConnection =
+    !validation && typeof getServerProfileManager !== 'undefined'
+      ? getServerProfileManager().getActiveRemoteConnection()
+      : null
+  if (startupRemoteConnection) {
+    console.log(`[desktop] starting in remote server mode (${startupRemoteConnection.serverUrl}); skipping local sidecar`)
+  } else {
+    try {
+      await getServerRuntime().startServer()
+      if (validation) {
+        await getServerRuntime().validateMigrationStartup()
+        await getDataMigration().completeValidation()
+        validation = false
+        await getServerRuntime().activateAfterMigrationValidation()
         delete process.env.CC_HAHA_MIGRATION_VALIDATION
-        clearAppManagedPortableEnv()
-        applyStartupPortableMode(app)
-        serverRuntime = null
-        await getServerRuntime().startServer().catch(startError => console.error('[desktop] original directory restart failed', startError))
-      } catch (recoveryError) {
-        setStorageWritesFrozen(true)
-        dialog.showErrorBox('数据目录不可用 / Data directory unavailable', recoveryError instanceof Error ? recoveryError.message : 'Migration recovery failed')
-        await createMainWindow()
-        return
       }
-    } else console.error('[desktop] failed to start Electron server sidecar', error)
+    } catch (error) {
+      if (validation) {
+        try {
+          await getServerRuntime().stopAllAndWait()
+          await getDataMigration().failValidation(error)
+          delete process.env.CC_HAHA_MIGRATION_VALIDATION
+          clearAppManagedPortableEnv()
+          applyStartupPortableMode(app)
+          serverRuntime = null
+          await getServerRuntime().startServer().catch(startError => console.error('[desktop] original directory restart failed', startError))
+        } catch (recoveryError) {
+          setStorageWritesFrozen(true)
+          dialog.showErrorBox('数据目录不可用 / Data directory unavailable', recoveryError instanceof Error ? recoveryError.message : 'Migration recovery failed')
+          await createMainWindow()
+          return
+        }
+      } else console.error('[desktop] failed to start Electron server sidecar', error)
+    }
   }
   await installApplicationMenu(app, () => mainWindow)
   if (shouldInstallTray(process.platform)) {
@@ -1514,7 +1707,13 @@ app.whenReady().then(async () => {
 
   // A saved tunnel can wait on cloudflared and public network verification.
   // Finish local startup first so its settings and stop controls stay available.
-  if (!isQuitting) void getPublicAccessManager().restore().catch(() => {})
+  if (
+    !isQuitting &&
+    (typeof getServerProfileManager === 'undefined' ||
+      getServerProfileManager().getActiveMode() === 'local')
+  ) {
+    void getPublicAccessManager().restore().catch(() => {})
+  }
 })
 
 app.on('window-all-closed', () => {

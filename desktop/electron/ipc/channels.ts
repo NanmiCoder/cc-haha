@@ -1,4 +1,10 @@
 export const ELECTRON_IPC_CHANNELS = {
+  serverProfilesGetState: 'desktop:server-profiles:get-state',
+  serverProfilesSave: 'desktop:server-profiles:save',
+  serverProfilesDelete: 'desktop:server-profiles:delete',
+  serverProfilesTestConnection: 'desktop:server-profiles:test-connection',
+  serverProfilesSwitch: 'desktop:server-profiles:switch',
+  serverProfilesStopLocalSidecar: 'desktop:server-profiles:stop-local-sidecar',
   publicAccessGetStatus: 'desktop:public-access:get-status',
   publicAccessConfigure: 'desktop:public-access:configure',
   publicAccessStart: 'desktop:public-access:start',
@@ -113,6 +119,7 @@ export const ELECTRON_IPC_CHANNELS = {
 } as const
 
 export const ELECTRON_EVENT_CHANNELS = {
+  serverProfileChanged: 'desktop:server-profiles:changed',
   powerIdleActionState: 'desktop:power:idle-action-state',
   event: 'desktop:event',
   appLocaleChanged: 'desktop:app:locale-changed',

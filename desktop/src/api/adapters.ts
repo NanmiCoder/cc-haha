@@ -169,6 +169,13 @@ export const adaptersApi = {
     return api.post<AdapterFileConfig>('/api/adapters/qq/unbind', {})
   },
 
+  restartRuntime(target?: 'wechat') {
+    return api.post<{ ok: boolean; managed: boolean }>(
+      '/api/adapters/runtime/restart',
+      target ? { target } : {},
+    )
+  },
+
   getSlackManifest() {
     return api.get<SlackManifestInfo>('/api/adapters/slack/manifest')
   },

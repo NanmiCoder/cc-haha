@@ -107,6 +107,11 @@ const checks: Check[] = [
     cwd: 'desktop',
   },
   {
+    title: 'Desktop remote server profiles migrate plaintext tokens to encrypted storage and preserve extensions',
+    command: ['bun', 'run', 'test', '--', '--run', 'electron/services/serverProfiles.test.ts'],
+    cwd: 'desktop',
+  },
+  {
     title: 'Local index schema compatibility after protocol rollback',
     command: [
       'bun', 'test', './src/server/services/localIndex/database.test.ts',

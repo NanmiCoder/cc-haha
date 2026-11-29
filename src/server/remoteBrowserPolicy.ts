@@ -1,8 +1,14 @@
 import type { RequestCompatibility, SavedProvider } from './types/provider.js'
+import type { H5RequestKind } from './h5AccessPolicy.js'
 import { AUTO_QUESTION_TIMEOUT_OPTIONS, normalizeAutoQuestionSettings } from '../shared/autoQuestionSettings.js'
 import { ANTIGRAVITY_PROVIDER_ID } from './services/antigravityAcp.js'
 
-export type ApiRequestContext = { remoteBrowser?: boolean; remoteDeviceId?: string; remoteDeviceExpiresAt?: number }
+export type ApiRequestContext = {
+  remoteBrowser?: boolean
+  requestKind?: H5RequestKind
+  remoteDeviceId?: string
+  remoteDeviceExpiresAt?: number
+}
 // `nextPromptSuggestionsEnabled` is readable so a remote desktop-class browser,
 // which asks for suggestions on its session socket, also renders them; turning
 // on the extra per-turn request stays a desktop-only decision.

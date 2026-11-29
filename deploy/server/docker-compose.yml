@@ -1,0 +1,23 @@
+services:
+  cc-haha-server:
+    build:
+      context: ../..
+      dockerfile: deploy/server/Dockerfile
+    container_name: cc-haha-server
+    restart: unless-stopped
+    ports:
+      # Bind to 127.0.0.1 when fronting with Nginx/Caddy on the same host,
+      # or change to "3456:3456" inside a private Tailscale/WireGuard network.
+      - "127.0.0.1:3456:3456"
+    environment:
+      CC_HAHA_SERVER_MODE: "remote"
+      CC_HAHA_WORKSPACE_ROOTS: "/workspace"
+      # Optional fixed admin token (otherwise an initial bootstrap token is
+      # printed once on first start and persisted as SHA-256 hash in /home/cchaha/.claude):
+      # CC_HAHA_SERVER_ADMIN_TOKEN: "replace-with-strong-random-token"
+    volumes:
+      - cc_haha_config:/home/cchaha/.claude
+      - ./workspace:/workspace
+
+volumes:
+  cc_haha_config:

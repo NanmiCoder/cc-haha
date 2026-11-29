@@ -7,6 +7,7 @@
 
 import { H5AccessService } from '../services/h5AccessService.js'
 import { isLocalAccessAuthorized } from '../localAccessAuth.js'
+import { isRemoteDesktopAuthorized } from '../services/serverAdminAuthService.js'
 
 type AuthResult = { valid: boolean; error?: string }
 
@@ -50,6 +51,10 @@ export async function validateRequestAuth(
   tokenOverride?: string | null,
 ): Promise<AuthResult> {
   if (isLocalAccessAuthorized(req, tokenOverride)) {
+    return { valid: true }
+  }
+
+  if (await isRemoteDesktopAuthorized(req, tokenOverride)) {
     return { valid: true }
   }
 

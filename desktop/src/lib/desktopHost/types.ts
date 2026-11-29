@@ -530,7 +530,98 @@ export type DesktopPublicAccessStatus = Omit<DesktopPublicAccessConfiguration, '
   p2pState?: 'off' | 'starting' | 'ready' | 'failed'
 }
 
+export type ServerProfileMode = 'local' | 'remote'
+
+export type ServerProfileSummary = {
+  id: string
+  name: string
+  mode: ServerProfileMode
+  baseUrl: string
+  defaultWorkDir: string | null
+  tokenSet: boolean
+  tokenPreview: string | null
+  lastConnectedAt: string | null
+  lastKnownHost: string | null
+  lastKnownOs: string | null
+  lastKnownVersion: string | null
+}
+
+export type ServerProfileSaveInput = {
+  id?: string
+  name: string
+  baseUrl: string
+  /** Write-only: empty or omitted when editing retains the saved token. */
+  token?: string
+  defaultWorkDir?: string | null
+}
+
+export type ServerConnectionTestInput = {
+  profileId?: string
+  baseUrl: string
+  token?: string
+}
+
+export type ServerConnectionTestResult = {
+  ok: boolean
+  latencyMs: number
+  serverUrl: string
+  serverVersion?: string
+  protocolVersion?: number
+  protocolCompatible?: boolean
+  serverMode?: 'local' | 'remote'
+  authKind?: string
+  hostInfo?: {
+    hostname: string
+    platform: string
+    arch: string
+    osRelease?: string
+  }
+  capabilities?: Record<string, boolean>
+  workspaceRoots?: string[]
+  insecurePublicHttp?: boolean
+  error?: string
+}
+
+export type LocalRuntimeBusyState = {
+  localRunning: boolean
+  activeTasks: number
+  publicAccessActive: boolean
+}
+
+export type ServerSwitchOptions = {
+  profileId: string
+  localSidecarPolicy?: 'auto' | 'stop' | 'keep'
+}
+
+export type ServerProfilesState = {
+  activeProfileId: string
+  activeMode: ServerProfileMode
+  localSidecarRunning: boolean
+  profiles: ServerProfileSummary[]
+}
+
+export type ServerSwitchResult =
+  | {
+      status: 'switched'
+      state: ServerProfilesState
+      serverUrl: string
+      authToken: string | null
+    }
+  | {
+      status: 'confirm_local_busy'
+      busy: LocalRuntimeBusyState
+    }
+
 export type DesktopHost = {
+  serverProfiles: {
+    getState(): Promise<ServerProfilesState>
+    save(input: ServerProfileSaveInput): Promise<{ profile: ServerProfileSummary; state: ServerProfilesState }>
+    delete(id: string): Promise<{ state: ServerProfilesState; switchedToLocal: boolean; serverUrl?: string; authToken?: string | null }>
+    testConnection(input: ServerConnectionTestInput): Promise<ServerConnectionTestResult>
+    switchProfile(options: ServerSwitchOptions): Promise<ServerSwitchResult>
+    stopLocalSidecar(): Promise<ServerProfilesState>
+    onProfileChanged(handler: (state: ServerProfilesState) => void): Promise<DesktopHostUnlisten>
+  }
   publicAccess: {
     getStatus(): Promise<DesktopPublicAccessStatus>
     configure(configuration: DesktopPublicAccessConfiguration): Promise<DesktopPublicAccessStatus>

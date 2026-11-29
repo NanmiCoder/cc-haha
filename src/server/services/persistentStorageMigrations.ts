@@ -1,5 +1,6 @@
 import * as fs from 'fs/promises'
 import { migrateScheduledTasks } from './scheduledTaskMigrations.js'
+import { migrateServerAuthDocument } from './serverAdminAuthService.js'
 import * as os from 'os'
 import * as path from 'path'
 import { randomBytes } from 'node:crypto'
@@ -513,6 +514,13 @@ async function runPersistentStorageMigrations(configDir: string): Promise<Migrat
       migrateProvidersIndex,
     )
   }
+
+  await migrateJsonEntry(
+    path.join(ccHahaDir, 'server-auth.json'),
+    'cc-haha/server-auth.json',
+    report,
+    migrateServerAuthDocument,
+  )
 
   return report
 }

@@ -1,9 +1,10 @@
-export type H5RequestKind = 'local-trusted' | 'internal-sdk' | 'h5-browser'
+export type H5RequestKind = 'local-trusted' | 'remote-desktop' | 'internal-sdk' | 'h5-browser'
 export type H5RequestContext = {
   clientAddress: string | null
   trustedRendererOrigin?: string | null
   localAccessTokenConfigured?: boolean
   localAccessAuthorized?: boolean
+  remoteDesktopAuthorized?: boolean
   internalSdkAuthorized?: boolean
 }
 
@@ -279,6 +280,10 @@ export function classifyH5Request(
     return 'local-trusted'
   }
 
+  if (context.remoteDesktopAuthorized === true) {
+    return 'remote-desktop'
+  }
+
   return 'h5-browser'
 }
 
@@ -350,6 +355,7 @@ export function isH5AccessControlPath(pathname: string): boolean {
  */
 const LOCAL_CREDENTIAL_ONLY_PATHS: ReadonlySet<string> = new Set([
   '/api/settings/session-cleanup',
+  '/api/adapters/runtime/restart',
 ])
 
 /**
@@ -381,6 +387,7 @@ export function requiresLocalAccessCredential(
   pathname: string,
   context: H5RequestContext,
 ): boolean {
+  if (context.remoteDesktopAuthorized === true) return false
   if (!context.localAccessTokenConfigured) return false
   if (!isH5AccessControlPath(pathname) && !isLocalCredentialOnlyPath(pathname)) {
     return false

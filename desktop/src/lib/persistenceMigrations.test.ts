@@ -681,6 +681,41 @@ describe('desktop persistence migrations', () => {
     expect(runDesktopPersistenceMigrations().migratedKeys).toEqual([])
   })
 
+  test('upgrades schema-8 per-profile remote tabs and drops malformed remote profile buckets idempotently', () => {
+    window.localStorage.setItem(DESKTOP_PERSISTENCE_VERSION_KEY, '8')
+    window.localStorage.setItem('cc-haha-server-profile-tabs', JSON.stringify({
+      'srv-ubuntu': {
+        openTabs: [
+          { sessionId: 'remote-session-1', title: 'Remote Task' },
+          { sessionId: '__terminal__old', title: 'Old Terminal', type: 'terminal' },
+          { sessionId: '__connectors__', title: 'Connectors', type: 'connectors' },
+        ],
+        activeTabId: '__connectors__',
+      },
+      local: {
+        openTabs: [{ sessionId: 'should-not-duplicate-local', title: 'Local' }],
+        activeTabId: 'should-not-duplicate-local',
+      },
+      'srv-corrupt': 'not-an-object',
+    }))
+
+    const report = runDesktopPersistenceMigrations()
+    expect(window.localStorage.getItem(DESKTOP_PERSISTENCE_VERSION_KEY)).toBe(String(CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION))
+    expect(report.migratedKeys).toContain('cc-haha-server-profile-tabs')
+    expect(JSON.parse(window.localStorage.getItem('cc-haha-server-profile-tabs')!)).toEqual({
+      'srv-ubuntu': {
+        openTabs: [
+          { sessionId: 'remote-session-1', title: 'Remote Task', type: 'session' },
+          { sessionId: '__market__', title: 'Connectors', type: 'market' },
+        ],
+        activeTabId: '__market__',
+      },
+    })
+
+    // Idempotent on second run
+    expect(runDesktopPersistenceMigrations().migratedKeys).toEqual([])
+  })
+
 })
 
 test('merges legacy connector and skill market tabs while preserving the active market and unrelated user state', () => {

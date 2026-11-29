@@ -45,6 +45,7 @@ function getStoredSidebarWidth(): number {
 
 const SETTINGS_TABS = [
   'providers',
+  'serverConnection',
   'activity',
   'general',
   'voice',
@@ -245,6 +246,7 @@ export type MarketTarget = {
 
 export type SettingsTab =
   | 'providers'
+  | 'serverConnection'
   | 'activity'
   | 'general'
   | 'voice'

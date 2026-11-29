@@ -66,6 +66,17 @@ import {
   isUsageWidgetAccessAuthorized,
 } from './localAccessAuth.js'
 import {
+  ServerAdminAuthService,
+  isRemoteDesktopAuthorized,
+} from './services/serverAdminAuthService.js'
+import { stopManagedAdapters } from './services/serverAdapterSupervisor.js'
+import {
+  SERVER_PROTOCOL_VERSION,
+  registerServerWorkspaceRoots,
+  resolveServerModeFromArgsAndEnv,
+  setActiveServerMode,
+} from './services/serverRuntimeMode.js'
+import {
   getPetScopedSessionId,
   isPetHttpRequestAllowed,
   isPetSessionInProjection,
@@ -233,7 +244,8 @@ function isH5AccessControlRequest(
     return true
   }
 
-  return classifyH5Request(req, url, context) !== 'local-trusted'
+  const kind = classifyH5Request(req, url, context)
+  return kind !== 'local-trusted' && kind !== 'remote-desktop'
 }
 
 function originFromUrl(value: string | null): string | null {
@@ -272,17 +284,29 @@ export function startServer(port = PORT, host = HOST) {
       ? '127.0.0.1'
       : host
 
+  const serverMode = resolveServerModeFromArgsAndEnv()
+  setActiveServerMode(serverMode)
+  registerServerWorkspaceRoots({ serverMode })
+
   // Chromium can keep HTTP/1.1 sockets pooled longer than Bun's request idle
   // timeout. On Windows, reusing a socket after Bun timed it out can leave the
   // request waiting for response headers until the renderer's 120s deadline.
   // Let the client own the lifetime of these local pooled connections instead.
   /**
    * Explicit deployment auth remains a stronger override than H5-scoped
-   * request gating.
+   * request gating. Standalone remote server mode always enforces explicit auth.
    */
   const forceAuth =
     SERVER_OPTIONS.authRequired ||
-    process.env.SERVER_AUTH_REQUIRED === '1'
+    process.env.SERVER_AUTH_REQUIRED === '1' ||
+    serverMode === 'remote'
+  if (serverMode === 'remote' && !migrationMaintenance.isActive) {
+    void new ServerAdminAuthService().ensureBootstrapToken({ host, serverMode }).then((bootstrap) => {
+      if (bootstrap.created) {
+        console.log(`[Server] Generated initial administrator token ("bootstrap"): ${bootstrap.token}`)
+      }
+    }).catch(() => undefined)
+  }
   const h5AccessService = new H5AccessService()
 
   // One stream registry for both listeners: a client reattaches on whichever
@@ -395,7 +419,12 @@ export function startServer(port = PORT, host = HOST) {
         // is ready, so keep it independent of every other runtime subsystem.
         if (url.pathname === '/health') {
           return Response.json(
-            { status: 'ok', timestamp: new Date().toISOString() },
+            {
+              status: 'ok',
+              timestamp: new Date().toISOString(),
+              protocolVersion: SERVER_PROTOCOL_VERSION,
+              serverMode,
+            },
             {
               headers: {
                 'Access-Control-Allow-Origin': '*',
@@ -476,6 +505,14 @@ export function startServer(port = PORT, host = HOST) {
           ? url.pathname.split('/').pop() || ''
           : ''
         const sdkToken = url.searchParams.get('token')
+        const localAccessAuthorized =
+          isLocalAccessAuthorized(req, localTokenOverride) ||
+          petAccessAuthorized ||
+          usageWidgetAccessAuthorized
+        const remoteDesktopAuthorized =
+          !sdkSessionId && !localAccessAuthorized
+            ? await isRemoteDesktopAuthorized(req, localTokenOverride)
+            : false
         const h5RequestContext = {
           clientAddress,
           trustedRendererOrigin,
@@ -483,10 +520,8 @@ export function startServer(port = PORT, host = HOST) {
             hasConfiguredLocalAccessToken() ||
             hasConfiguredPetAccessToken() ||
             hasConfiguredUsageWidgetAccessToken(),
-          localAccessAuthorized:
-            isLocalAccessAuthorized(req, localTokenOverride) ||
-            petAccessAuthorized ||
-            usageWidgetAccessAuthorized,
+          localAccessAuthorized,
+          remoteDesktopAuthorized,
           internalSdkAuthorized: Boolean(
             sdkSessionId && sdkToken && conversationService.authorizeSdkConnection(sdkSessionId, sdkToken),
           ),
@@ -494,7 +529,7 @@ export function startServer(port = PORT, host = HOST) {
         const h5Settings = await h5AccessService.getSettings()
         const h5PublicOrigin = originFromUrl(h5Settings.publicBaseUrl)
         const cors = await resolveCors(origin, url.origin, {
-          h5Enabled: h5Settings.enabled,
+          h5Enabled: h5Settings.enabled && !remoteDesktopAuthorized,
           isOriginAllowed: async (candidateOrigin) =>
             candidateOrigin === h5PublicOrigin ||
             await h5AccessService.isOriginAllowed(candidateOrigin),
@@ -587,7 +622,7 @@ export function startServer(port = PORT, host = HOST) {
             return corsRejectedResponse(cors)
           }
 
-          if (forceAuth) {
+          if (forceAuth && !h5RequestContext.internalSdkAuthorized) {
             const authError = await requireAuth(req, url.searchParams.get('token'))
             if (authError) {
               return withCors(authError, cors)
@@ -697,9 +732,13 @@ export function startServer(port = PORT, host = HOST) {
           }
 
           try {
+            const requestKind = classifyH5Request(req, url, h5RequestContext)
             const response = await settleResponseOnRequestAbort(
               req,
-              handleApiRequest(req, url, { remoteBrowser: classifyH5Request(req, url, h5RequestContext) === 'h5-browser' }),
+              handleApiRequest(req, url, {
+                remoteBrowser: requestKind === 'h5-browser',
+                requestKind,
+              }),
             )
             return withCors(response, cors)
           } catch (error) {
@@ -865,6 +904,7 @@ export async function quiesceServerRuntimeForRecovery(): Promise<void> {
 export async function stopServerRuntimeForShutdown(
   options: { waitForCli?: boolean } = {},
 ): Promise<void> {
+  await stopManagedAdapters()
   await stopMobilePushServices()
   for (const remote of publicAccessServers) remote.disable()
   publicAccessServers.clear()

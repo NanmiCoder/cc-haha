@@ -54,10 +54,31 @@ Index rebuilds are resumable: every transcript commits its own transaction, so w
 |--------|----------------------|---------|-------------|
 | `--host <host>` | `SERVER_HOST` | `127.0.0.1` | Listen address |
 | `--port <port>` | `SERVER_PORT` | `3456` | HTTP and WebSocket port |
+| `--mode <local\|remote>` | `CC_HAHA_SERVER_MODE` | `local` | Runtime mode; `remote` enables mandatory auth and remote desktop management |
+| `--workspace-root <dir>` | `CC_HAHA_WORKSPACE_ROOTS` | Empty | Additional workspace root exposed to filesystem browse/mkdir APIs (repeatable) |
 | `--cli-path <path>` | `CLAUDE_CLI_PATH` | Automatically resolved | CLI started by the server |
 | `--auth-required` | `SERVER_AUTH_REQUIRED=1` | Off | Require explicit authentication for capability endpoints |
 
 Command-line host and port values take precedence over environment variables. Keep the loopback address for development. Listening on `0.0.0.0` accepts external connections but does not configure H5 authorization, TLS, or a reverse proxy.
+
+### Standalone server CLI and admin tokens
+
+For headless deployments on Ubuntu, Docker, or a LAN server, use the `claude-haha server` subcommands to manage the server and remote desktop admin tokens:
+
+```bash
+# Create a named admin token (printed once in plaintext; persisted as a SHA-256 hash)
+claude-haha server token create --name "macbook-pro"
+claude-haha server token list
+claude-haha server token revoke <token-id>
+
+# Start the standalone remote server (supervises configured IM adapters by default; pass --no-adapters to disable)
+claude-haha server start --host 127.0.0.1 --port 3456 --workspace-root /workspace
+
+# Probe a running server's health, protocol version, and host metadata
+claude-haha server status --url http://127.0.0.1:3456 --token <admin-token>
+```
+
+You can also supply a static admin token via `CC_HAHA_SERVER_ADMIN_TOKEN`. When starting in `remote` mode or on a non-loopback address with zero configured admin tokens, the server automatically generates a one-time `bootstrap` token and prints it to stdout. For Docker, systemd, and Desktop setup steps, see [Standalone Server and Cloud Remote Mode](../desktop/cloud-server.md).
 
 ## Serve the H5 client
 
@@ -97,7 +118,8 @@ The server classifies the source of each request before granting access to a cap
 | H5 shell and static assets | Public bootstrap content; they do not contain session data |
 | Direct loopback request | Trusted only when client address, Host, and Origin are local and no proxy-trace header is present |
 | Remote capability request while H5 is disabled | Denied for `/api`, `/proxy`, `/ws`, and file capabilities |
-| Remote capability request while H5 is enabled | Requires a valid H5 token and an allowed browser Origin |
+| Remote capability request while H5 is enabled | Requires a valid H5 token and an allowed browser Origin (restricted browser boundary) |
+| Remote Desktop request with Server Admin Token | Authenticated against `server-auth.json` or `CC_HAHA_SERVER_ADMIN_TOKEN` and granted `remote-desktop` management access independent of H5 toggle or Origin allowlist |
 | `--auth-required` / `SERVER_AUTH_REQUIRED=1` | Requires explicit authentication for capability endpoints even when H5 is disabled |
 
 A TCP peer address of `127.0.0.1` does not prove that the end user is local. A reverse proxy must preserve the public `Host` or send at least one of `Forwarded`, `X-Forwarded-*`, `X-Real-IP`, or `Via`, allowing the server to distinguish proxied traffic from direct loopback traffic.

@@ -6,6 +6,7 @@ import {
   Bot,
   Box,
   ChartNoAxesColumn,
+  Cloud,
   Globe,
   HeartPulse,
   Info,
@@ -47,6 +48,7 @@ import { GeneralSettings } from './settings/GeneralSettings'
 import { VoiceInputSettings } from './settings/VoiceInputSettings'
 import { AboutSettings } from './settings/AboutSettings'
 import { ProviderSettings } from './settings/ProviderSettings'
+import { ServerConnectionSettings } from './settings/ServerConnectionSettings'
 
 export function Settings() {
   return getDesktopHost().isDesktop ? <DesktopSettings /> : <H5Settings />
@@ -61,6 +63,7 @@ type SettingsNavEntry = {
 
 const SETTINGS_NAV: SettingsNavEntry[] = [
   { tab: 'providers', icon: Server, label: 'settings.tab.providers', keywords: ['model', 'api', 'key', 'provider', 'claude', 'openai', 'deepseek', 'proxy', '模型', '供应商', '接口'] },
+  { tab: 'serverConnection', icon: Cloud, label: 'settings.tab.serverConnection', keywords: ['server', 'cloud', 'remote', 'ubuntu', 'linux', 'docker', 'ssh', '服务端', '云端', '远程', '服务器'] },
   { tab: 'general', icon: SlidersHorizontal, label: 'settings.tab.general', keywords: ['theme', 'appearance', 'language', 'zoom', 'font', 'proxy', 'notification', 'storage', '主题', '外观', '语言', '缩放', '代理', '通用'] },
   { tab: 'voice', icon: Mic, label: 'settings.tab.voice', keywords: ['speech', 'microphone', 'asr', 'dictation', 'shortcut', 'vocabulary', '语音', '麦克风', '听写'] },
   { tab: 'h5Access', icon: QrCode, label: 'settings.tab.h5Access', keywords: ['phone', 'mobile', 'qr', 'remote', 'tunnel', 'h5', '手机', '远程', '扫码'] },
@@ -253,6 +256,7 @@ export function DesktopSettings() {
         <div ref={contentRef} className="v6c-main-canvas scrollbar-autohide flex-1 min-w-0 overflow-y-auto [scrollbar-gutter:stable]">
           <div data-testid="settings-page-frame" className="mx-auto w-full max-w-[1120px] px-10 pt-9 pb-[72px]">
             {activeTab === 'providers' && <ProviderSettings />}
+            {activeTab === 'serverConnection' && <ServerConnectionSettings />}
             {activeTab === 'activity' && <ActivitySettings />}
             {activeTab === 'general' && <GeneralSettings />}
             {activeTab === 'voice' && <VoiceInputSettings />}

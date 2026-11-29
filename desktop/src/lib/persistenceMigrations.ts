@@ -19,7 +19,7 @@ import {
   parseAntigravitySavedSelection,
 } from './antigravityPreferences'
 
-export const CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION = 8
+export const CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION = 9
 export const DESKTOP_PERSISTENCE_VERSION_KEY = 'cc-haha.persistence.schemaVersion'
 
 type DesktopMigrationReport = {
@@ -29,6 +29,7 @@ type DesktopMigrationReport = {
 type StorageLike = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>
 
 const TAB_STORAGE_KEY = 'cc-haha-open-tabs'
+export const SERVER_PROFILE_TABS_STORAGE_KEY = 'cc-haha-server-profile-tabs'
 const SESSION_RUNTIME_STORAGE_KEY = 'cc-haha-session-runtime'
 const THEME_STORAGE_KEY = 'cc-haha-theme'
 const FOLLOW_SYSTEM_THEME_STORAGE_KEY = 'cc-haha-follow-system-theme'
@@ -96,49 +97,57 @@ function writeJson(storage: StorageLike, key: string, value: unknown): void {
   storage.setItem(key, JSON.stringify(value))
 }
 
+function normalizeTabPersistenceDocument(parsed: unknown): {
+  openTabs: Array<{ sessionId: string; title: string; type: string }>
+  activeTabId: string | null
+} {
+  const rawTabs = Array.isArray(parsed)
+    ? parsed
+    : isRecord(parsed) && Array.isArray(parsed.openTabs)
+      ? parsed.openTabs
+      : []
+  const openTabs = rawTabs
+    .filter((tab): tab is Record<string, unknown> => isRecord(tab))
+    .filter((tab) => typeof tab.sessionId === 'string' && typeof tab.title === 'string')
+    .filter((tab) => tab.type !== 'terminal' && !String(tab.sessionId).startsWith('__terminal__'))
+    .filter((tab) => !isLegacyTraceListTab(tab))
+    .filter((tab) => !isLegacyTraceTab(tab) || getLegacyTraceSessionId(tab) !== null)
+    .map((tab) => {
+      const specialType = getPersistedSpecialTabType(tab)
+      const tracedSessionId = getLegacyTraceSessionId(tab)
+      return {
+        sessionId: specialType
+          ? PERSISTED_SPECIAL_TAB_IDS[specialType]
+          : tracedSessionId ?? tab.sessionId as string,
+        title: tab.title as string,
+        type: specialType ?? 'session',
+      }
+    })
+    .filter((tab, index, tabs) => tabs.findIndex(other => other.sessionId === tab.sessionId) === index)
+  const legacyActive = isRecord(parsed) ? rawTabs.find(tab => isRecord(tab) && tab.sessionId === parsed.activeTabId) : undefined
+  const activeType = isRecord(legacyActive) ? getPersistedSpecialTabType(legacyActive) : null
+  const activeTracedSessionId = isRecord(parsed) && typeof parsed.activeTabId === 'string'
+    ? getLegacyTraceSessionId(isRecord(legacyActive) ? legacyActive : { sessionId: parsed.activeTabId })
+    : null
+  const normalizedActive = activeType
+    ? PERSISTED_SPECIAL_TAB_IDS[activeType]
+    : activeTracedSessionId ?? (isRecord(parsed) ? parsed.activeTabId : null)
+  const activeTabId =
+    isRecord(parsed) &&
+    typeof normalizedActive === 'string' &&
+    openTabs.some((tab) => tab.sessionId === normalizedActive)
+      ? normalizedActive
+      : (openTabs[0]?.sessionId ?? null)
+  return { openTabs, activeTabId }
+}
+
 function migrateTabs(storage: StorageLike, report: DesktopMigrationReport): void {
   const raw = storage.getItem(TAB_STORAGE_KEY)
   if (!raw) return
 
   try {
     const parsed = readJson(storage, TAB_STORAGE_KEY)
-    const rawTabs = Array.isArray(parsed)
-      ? parsed
-      : isRecord(parsed) && Array.isArray(parsed.openTabs)
-        ? parsed.openTabs
-        : []
-    const openTabs = rawTabs
-      .filter((tab): tab is Record<string, unknown> => isRecord(tab))
-      .filter((tab) => typeof tab.sessionId === 'string' && typeof tab.title === 'string')
-      .filter((tab) => tab.type !== 'terminal' && !String(tab.sessionId).startsWith('__terminal__'))
-      .filter((tab) => !isLegacyTraceListTab(tab))
-      .filter((tab) => !isLegacyTraceTab(tab) || getLegacyTraceSessionId(tab) !== null)
-      .map((tab) => {
-        const specialType = getPersistedSpecialTabType(tab)
-        const tracedSessionId = getLegacyTraceSessionId(tab)
-        return {
-          sessionId: specialType
-            ? PERSISTED_SPECIAL_TAB_IDS[specialType]
-            : tracedSessionId ?? tab.sessionId as string,
-          title: tab.title as string,
-          type: specialType ?? 'session',
-        }
-      })
-      .filter((tab, index, tabs) => tabs.findIndex(other => other.sessionId === tab.sessionId) === index)
-    const legacyActive = isRecord(parsed) ? rawTabs.find(tab => isRecord(tab) && tab.sessionId === parsed.activeTabId) : undefined
-    const activeType = isRecord(legacyActive) ? getPersistedSpecialTabType(legacyActive) : null
-    const activeTracedSessionId = isRecord(parsed) && typeof parsed.activeTabId === 'string'
-      ? getLegacyTraceSessionId(isRecord(legacyActive) ? legacyActive : { sessionId: parsed.activeTabId })
-      : null
-    const normalizedActive = activeType
-      ? PERSISTED_SPECIAL_TAB_IDS[activeType]
-      : activeTracedSessionId ?? (isRecord(parsed) ? parsed.activeTabId : null)
-    const activeTabId =
-      isRecord(parsed) &&
-      typeof normalizedActive === 'string' &&
-      openTabs.some((tab) => tab.sessionId === normalizedActive)
-        ? normalizedActive
-        : (openTabs[0]?.sessionId ?? null)
+    const { openTabs, activeTabId } = normalizeTabPersistenceDocument(parsed)
 
     if (openTabs.length === 0) {
       storage.removeItem(TAB_STORAGE_KEY)
@@ -149,6 +158,40 @@ function migrateTabs(storage: StorageLike, report: DesktopMigrationReport): void
     storage.removeItem(TAB_STORAGE_KEY)
   }
   report.migratedKeys.push(TAB_STORAGE_KEY)
+}
+
+function migrateServerProfileTabs(storage: StorageLike, report: DesktopMigrationReport): void {
+  const raw = storage.getItem(SERVER_PROFILE_TABS_STORAGE_KEY)
+  if (raw === null) return
+
+  try {
+    const parsed = readJson(storage, SERVER_PROFILE_TABS_STORAGE_KEY)
+    if (!isRecord(parsed)) {
+      storage.removeItem(SERVER_PROFILE_TABS_STORAGE_KEY)
+      report.migratedKeys.push(SERVER_PROFILE_TABS_STORAGE_KEY)
+      return
+    }
+    const next: Record<string, { openTabs: Array<{ sessionId: string; title: string; type: string }>; activeTabId: string | null }> = {}
+    for (const [profileId, entry] of Object.entries(parsed)) {
+      if (!profileId || profileId === 'local' || profileId.length > 128) continue
+      const normalized = normalizeTabPersistenceDocument(entry)
+      if (normalized.openTabs.length > 0) {
+        next[profileId] = normalized
+      }
+    }
+    if (Object.keys(next).length === 0) {
+      storage.removeItem(SERVER_PROFILE_TABS_STORAGE_KEY)
+      report.migratedKeys.push(SERVER_PROFILE_TABS_STORAGE_KEY)
+      return
+    }
+    if (JSON.stringify(next) !== JSON.stringify(parsed)) {
+      writeJson(storage, SERVER_PROFILE_TABS_STORAGE_KEY, next)
+      report.migratedKeys.push(SERVER_PROFILE_TABS_STORAGE_KEY)
+    }
+  } catch {
+    storage.removeItem(SERVER_PROFILE_TABS_STORAGE_KEY)
+    report.migratedKeys.push(SERVER_PROFILE_TABS_STORAGE_KEY)
+  }
 }
 
 function migrateActiveSettingsTab(storage: StorageLike, report: DesktopMigrationReport): void {
@@ -362,6 +405,7 @@ export function runDesktopPersistenceMigrations(storage: StorageLike | null = ge
   if (!storage) return report
 
   runMigrationStep(report, TAB_STORAGE_KEY, () => migrateTabs(storage, report))
+  runMigrationStep(report, SERVER_PROFILE_TABS_STORAGE_KEY, () => migrateServerProfileTabs(storage, report))
   runMigrationStep(report, ACTIVE_SETTINGS_TAB_STORAGE_KEY, () => migrateActiveSettingsTab(storage, report))
   runMigrationStep(report, SESSION_RUNTIME_STORAGE_KEY, () => migrateSessionRuntime(storage, report))
   runMigrationStep(report, THEME_STORAGE_KEY, () =>
