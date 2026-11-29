@@ -2560,17 +2560,25 @@ function extractSessionModeUpdate(
   return undefined
 }
 
-function waitForTurnResultOrTimeout(sessionId: string, timeoutMs: number): Promise<void> {
+function waitForTurnResultOrTimeout(
+  sessionId: string,
+  timeoutMs: number,
+): Promise<{ observedPermissionMode?: PermissionMode }> {
   return new Promise((resolve) => {
+    let observedPermissionMode: PermissionMode | undefined
     const timeout = setTimeout(() => {
       conversationService.removeOutputCallback(sessionId, callback)
-      resolve()
+      resolve({ observedPermissionMode })
     }, timeoutMs)
     const callback = (msg: any) => {
+      const mode = getCliPermissionModeBroadcast(msg)
+      if (mode) {
+        observedPermissionMode = mode
+      }
       if (msg?.type !== 'result') return
       clearTimeout(timeout)
       conversationService.removeOutputCallback(sessionId, callback)
-      resolve()
+      resolve({ observedPermissionMode })
     }
     conversationService.onOutput(sessionId, callback)
   })
@@ -2713,6 +2721,9 @@ async function handlePlanApprovalWithRuntimeOverride(
   // so this automates the manual "respond → stop → switch model → continue"
   // flow. The interrupted turn may bill one partial request to the planning
   // model — same as the manual flow.
+  const explicitTargetMode = message.allowed
+    ? extractSessionModeUpdate(message.permissionUpdates)
+    : 'plan'
   await enqueueRuntimeTransition(sessionId, async () => {
     rejectedRuntimeConfigs.delete(sessionId)
     runtimeOverrides.set(sessionId, nextOverride)
@@ -2721,23 +2732,44 @@ async function handlePlanApprovalWithRuntimeOverride(
       (runtimeOverrideVersions.get(sessionId) ?? 0) + 1,
     )
     await persistSessionRuntimeConfig(sessionId, nextOverride)
-    const targetMode = message.allowed
-      ? extractSessionModeUpdate(message.permissionUpdates)
-      : 'plan'
-    if (targetMode) {
-      await persistSessionPermissionMode(sessionId, targetMode)
+    if (explicitTargetMode) {
+      await persistSessionPermissionMode(sessionId, explicitTargetMode)
     }
   })
 
+  // Register before sending the permission response and interrupt so any
+  // permission-mode status broadcast emitted by ExitPlanMode before the
+  // interrupted result is captured deterministically.
+  const turnSettled = waitForTurnResultOrTimeout(sessionId, 10_000)
   finalizePermissionResponse(ws, message)
   handleStopGeneration(ws)
   // Let the CLI write the interrupted result before the restart kills the
   // process. The timeout only bounds a wedged interrupt — the restart's own
   // stopSession is the hard guarantee.
-  await waitForTurnResultOrTimeout(sessionId, 10_000)
+  const { observedPermissionMode } = await turnSettled
 
   let restarted = false
   await enqueueRuntimeTransition(sessionId, async () => {
+    if (message.allowed && !explicitTargetMode) {
+      // Plain "Approve plan" carries no explicit setMode update; ExitPlanMode
+      // restores prePlanMode ?? 'default'. Persist the mode observed from the
+      // old CLI (or fall back to 'default' if interrupted before broadcast while
+      // metadata is still 'plan') so restart never relaunches in plan mode.
+      let postApprovalMode: PermissionMode | undefined =
+        observedPermissionMode && observedPermissionMode !== 'plan'
+          ? observedPermissionMode
+          : undefined
+      if (!postApprovalMode) {
+        const persistedMode = await getSessionPermissionMode(sessionId)
+        const liveMode = conversationService.getSessionPermissionMode(sessionId)
+        if (persistedMode === 'plan' || liveMode === 'plan') {
+          postApprovalMode = 'default'
+        }
+      }
+      if (postApprovalMode) {
+        await persistSessionPermissionMode(sessionId, postApprovalMode)
+      }
+    }
     restarted = await restartSessionWithRuntimeConfig(ws, sessionId)
   })
   if (!restarted) return
@@ -3352,6 +3384,12 @@ async function restartSessionWithRuntimeConfig(
     runtimeExitFailedSessions.delete(sessionId)
 
     broadcastAppliedRuntimeConfig(sessionId)
+    if (isPermissionMode(runtimeSettings.permissionMode)) {
+      sendToSession(sessionId, {
+        type: 'permission_mode_changed',
+        mode: runtimeSettings.permissionMode,
+      })
+    }
     sendMessage(ws, { type: 'status', state: 'idle' })
     console.log(`[WS] Restarted CLI for ${sessionId} with runtime override`)
     return true
@@ -6442,6 +6480,10 @@ function shouldSuppressCliOutputDuringStop(
 ): boolean {
   if (taskLifecycle !== null) return false
   if (isGoalClearedCliMessage(cliMsg)) return false
+  // Permission mode broadcasts (e.g. ExitPlanMode restoring prePlanMode right
+  // before a cross-provider restart interrupt) are authoritative session state,
+  // not stopped-turn foreground chat output.
+  if (getCliPermissionModeBroadcast(cliMsg) !== null) return false
   // Team workers have independent SDK tokens and Stop revokes their prompt
   // rights before exit. A newly resumed worker can request approval while the
   // lead's stopped-turn fence is still protecting the lead's own old output.

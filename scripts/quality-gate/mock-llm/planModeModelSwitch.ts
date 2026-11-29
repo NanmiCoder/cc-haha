@@ -217,6 +217,12 @@ export async function runPlanModeModelSwitchScenario(rootDir: string, artifactDi
           })
 
           await socket.waitFor(
+            (msg) => msg.type === 'permission_mode_changed' && msg.mode === 'bypassPermissions',
+            TIMEOUT_MS,
+            'permission mode sync after cross-provider plan approval',
+            cursor,
+          )
+          await socket.waitFor(
             (msg) =>
               msg.type === 'content_delta' &&
               typeof msg.text === 'string' &&
