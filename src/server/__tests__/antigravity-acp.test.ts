@@ -2757,6 +2757,66 @@ describe('Antigravity ACP server core & integration', () => {
       { name: 'Messages', tokens: 25_000, color: '#7c3aed' },
       { name: 'Free space', tokens: 155_000, color: '#a1a1aa' },
     ])
+
+    // Case 4: Resumed Gemini 4 session before any new turn restores latest native step usage over 1M window
+    const geminiAppDataDir = join(sandboxDir, 'resumed-gemini4-appdata')
+    const geminiLogsDir = join(geminiAppDataDir, 'brain', 'native-gemini4-resumed', '.system_generated', 'logs')
+    await mkdir(geminiLogsDir, { recursive: true })
+    await writeFile(
+      join(geminiLogsDir, 'transcript.jsonl'),
+      [
+        JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'start' }),
+        JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          model: 'gemini-4-neon-high',
+          input_tokens: 2_848,
+          cache_read_tokens: 331_626,
+          output_tokens: 1_668,
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+    const acpGeminiResumed = {
+      ...makeFakeAcp('native-gemini4-resumed', []),
+      modelId: 'gemini-4-neon',
+    }
+    const convGeminiResumed = new AntigravityConversation(
+      acpGeminiResumed as unknown as ConstructorParameters<typeof AntigravityConversation>[0],
+      () => {},
+      async () => {},
+      { antigravityAppDataDir: geminiAppDataDir },
+    )
+    const snapBeforeTurn = convGeminiResumed.getContextUsageSnapshot() as {
+      totalTokens: number
+      maxTokens: number
+      percentage: number
+    }
+    expect(snapBeforeTurn.totalTokens).toBe(336_142)
+    expect(snapBeforeTurn.maxTokens).toBe(1_048_576)
+    expect(snapBeforeTurn.percentage).toBe(32)
+
+    // Case 5: Buffered initialContextUsage without explicit size falls back to model context window (not 200K)
+    const acpBuffered = {
+      ...makeFakeAcp('native-gemini4-buffered', []),
+      modelId: 'gemini-4-hydrogen',
+      initialContextUsage: { used: 228_741 },
+    }
+    const convBuffered = new AntigravityConversation(
+      acpBuffered as unknown as ConstructorParameters<typeof AntigravityConversation>[0],
+      () => {},
+      async () => {},
+      { antigravityAppDataDir: join(sandboxDir, 'empty-appdata') },
+    )
+    const snapBuffered = convBuffered.getContextUsageSnapshot() as {
+      totalTokens: number
+      maxTokens: number
+      percentage: number
+    }
+    expect(snapBuffered.totalTokens).toBe(228_741)
+    expect(snapBuffered.maxTokens).toBe(1_048_576)
+    expect(snapBuffered.percentage).toBe(22)
   })
 
   test('supports mid-turn steering over WS, preserves transcript order, rejects blocked states without ending the turn, and accounts superseded-prompt usage', async () => {

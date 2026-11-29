@@ -27,6 +27,17 @@ describe('model context windows', () => {
     expect(getConfiguredOrBuiltInModelContextWindow('deepseek-ai/deepseek-v4-pro')).toBe(1_000_000)
   })
 
+  test('recognizes Gemini 4 and Antigravity orchestrator 1M context windows', () => {
+    expect(getConfiguredOrBuiltInModelContextWindow('gemini-4-neon')).toBe(1_048_576)
+    expect(getConfiguredOrBuiltInModelContextWindow('gemini-4-neon-high')).toBe(1_048_576)
+    expect(getConfiguredOrBuiltInModelContextWindow('gemini-4-hydrogen')).toBe(1_048_576)
+    expect(getConfiguredOrBuiltInModelContextWindow('gemini-4-carbon')).toBe(1_048_576)
+    expect(getConfiguredOrBuiltInModelContextWindow('gemini-4-argon')).toBe(1_048_576)
+    expect(getConfiguredOrBuiltInModelContextWindow('google/gemini-4-neon')).toBe(1_048_576)
+    expect(getConfiguredOrBuiltInModelContextWindow('gemini-pro-orchestrator')).toBe(1_048_576)
+    expect(getConfiguredOrBuiltInModelContextWindow('gemini-pro-orchestrator-neon')).toBe(1_048_576)
+  })
+
   test('matches configured base model windows for Claude Code 1m aliases', () => {
     expect(getModelContextWindowFromEnvValue(
       'MiniMax-M3[1m]',

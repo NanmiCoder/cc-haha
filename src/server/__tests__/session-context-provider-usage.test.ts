@@ -334,4 +334,180 @@ describe('transcript context after switching providers', () => {
     const snapshot = await new SessionService().getInspectionTranscriptSnapshot(sessionId)
     expect(snapshot.usage?.totalDuration).toBe(125_500)
   })
+
+  it('restores inactive Antigravity session context and cumulative usage from native transcript with 1M Gemini 4 window', async () => {
+    const nativeSessionId = 'native-agy-ctx-test-1'
+    const appDataDir = join(configDir, 'antigravity-cli')
+    process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR = appDataDir
+    const nativeLogsDir = join(appDataDir, 'brain', nativeSessionId, '.system_generated', 'logs')
+    await mkdir(nativeLogsDir, { recursive: true })
+    await writeFile(
+      join(nativeLogsDir, 'transcript.jsonl'),
+      [
+        JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          model: 'gemini-4-neon-high',
+          created_at: '2026-11-28T10:00:00.000Z',
+          input_tokens: 4_000,
+          cache_read_tokens: 506_000,
+          output_tokens: 1_500,
+        }),
+        // Simulated post-auto-compaction step: real context dropped from ~511K to ~222K
+        JSON.stringify({
+          step_index: 2,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          model: 'gemini-4-neon-high',
+          created_at: '2026-11-28T10:05:00.000Z',
+          input_tokens: 4_209,
+          cache_read_tokens: 207_023,
+          output_tokens: 10_977,
+        }),
+        // Running/incomplete step must be ignored
+        JSON.stringify({
+          step_index: 3,
+          type: 'PLANNER_RESPONSE',
+          status: 'RUNNING',
+          model: 'gemini-4-neon-high',
+          input_tokens: 999_999,
+          output_tokens: 999_999,
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+
+    // Configure an active custom provider with a smaller auto-compact cap to verify
+    // Antigravity sessions do not inherit unrelated provider caps.
+    const providerService = new ProviderService()
+    const customProvider = await providerService.addProvider({
+      presetId: 'custom',
+      name: 'Unrelated Small Window Provider',
+      apiKey: 'sk-unrelated-fake-key',
+      baseUrl: 'http://127.0.0.1:9',
+      apiFormat: 'openai_chat',
+      models: {
+        main: 'custom-small',
+        opus: 'custom-small',
+        sonnet: 'custom-small',
+        haiku: 'custom-small',
+      },
+      autoCompactWindow: 128_000,
+    })
+    await providerService.activateProvider(customProvider.id)
+
+    const entries = [
+      {
+        type: 'session-meta',
+        isMeta: true,
+        workDir: join(configDir, 'project'),
+        runtimeProviderId: 'antigravity-acp',
+        runtimeModelId: 'gemini-4-neon',
+        nativeSessionId,
+      },
+      // Large cc-haha transcript without message.usage that previously overflowed 200K -> 100%
+      {
+        type: 'user',
+        uuid: 'agy-u-1',
+        message: { role: 'user', content: 'long history '.repeat(90_000) },
+      },
+      {
+        type: 'assistant',
+        uuid: 'agy-a-1',
+        message: {
+          role: 'assistant',
+          model: 'gemini-4-neon',
+          content: [{ type: 'text', text: 'response '.repeat(90_000) }],
+        },
+      },
+    ]
+    await writeFile(filePath, entries.map(entry => JSON.stringify(entry)).join('\n') + '\n')
+
+    const snapshot = await new SessionService().getInspectionTranscriptSnapshot(sessionId)
+    expect(snapshot?.contextEstimate?.model).toBe('gemini-4-neon')
+    expect(snapshot?.contextEstimate?.rawMaxTokens).toBe(1_048_576)
+    expect(snapshot?.contextEstimate?.totalTokens).toBe(222_209)
+    expect(snapshot?.contextEstimate?.percentage).toBe(21)
+    expect(snapshot?.contextEstimate?.apiUsage).toEqual({
+      input_tokens: 4_209,
+      output_tokens: 10_977,
+      cache_read_input_tokens: 207_023,
+      cache_creation_input_tokens: 0,
+    })
+    expect(snapshot?.usage?.totalInputTokens).toBe(8_209)
+    expect(snapshot?.usage?.totalCacheReadInputTokens).toBe(713_023)
+    expect(snapshot?.usage?.totalOutputTokens).toBe(12_477)
+    expect(snapshot?.usage?.totalDuration).toBe(300_000)
+    expect(snapshot?.usage?.models[0]?.contextWindow).toBe(1_048_576)
+  })
+
+  it('uses the Gemini 4 1M window even when Antigravity native transcript is absent or runtimeModelId is agent-default', async () => {
+    const nativeSessionId = 'native-agy-default-model'
+    const appDataDir = join(configDir, 'antigravity-cli-default')
+    process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR = appDataDir
+
+    // Case A: native transcript absent, runtimeModelId is gemini-4-neon -> still uses 1M window
+    await writeFile(
+      filePath,
+      [
+        {
+          type: 'session-meta',
+          isMeta: true,
+          workDir: join(configDir, 'project'),
+          runtimeProviderId: 'antigravity-acp',
+          runtimeModelId: 'gemini-4-neon',
+          nativeSessionId: 'missing-native-id',
+        },
+        {
+          type: 'assistant',
+          uuid: 'agy-no-native-1',
+          message: { role: 'assistant', model: 'gemini-4-neon', content: [{ type: 'text', text: 'hello '.repeat(10_000) }] },
+        },
+      ].map(entry => JSON.stringify(entry)).join('\n') + '\n',
+    )
+    const withoutNative = await new SessionService().getInspectionTranscriptSnapshot(sessionId)
+    expect(withoutNative?.contextEstimate?.rawMaxTokens).toBe(1_048_576)
+    expect(withoutNative?.contextEstimate?.percentage).toBeLessThan(10)
+
+    // Case B: runtimeModelId is agent-default, native transcript supplies concrete gemini-4-neon-high
+    const nativeLogsDir = join(appDataDir, 'brain', nativeSessionId, '.system_generated', 'logs')
+    await mkdir(nativeLogsDir, { recursive: true })
+    await writeFile(
+      join(nativeLogsDir, 'transcript.jsonl'),
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        model: 'gemini-4-neon-high',
+        input_tokens: 2_848,
+        cache_read_tokens: 331_626,
+        output_tokens: 1_668,
+      }) + '\n',
+      'utf8',
+    )
+    await writeFile(
+      filePath,
+      [
+        {
+          type: 'session-meta',
+          isMeta: true,
+          workDir: join(configDir, 'project'),
+          runtimeProviderId: 'antigravity-acp',
+          runtimeModelId: 'agent-default',
+          nativeSessionId,
+        },
+        {
+          type: 'assistant',
+          uuid: 'agy-default-1',
+          message: { role: 'assistant', model: 'Antigravity', content: [{ type: 'text', text: 'done' }] },
+        },
+      ].map(entry => JSON.stringify(entry)).join('\n') + '\n',
+    )
+    const withDefaultModel = await new SessionService().getInspectionTranscriptSnapshot(sessionId)
+    expect(withDefaultModel?.contextEstimate?.model).toBe('gemini-4-neon-high')
+    expect(withDefaultModel?.contextEstimate?.rawMaxTokens).toBe(1_048_576)
+    expect(withDefaultModel?.contextEstimate?.totalTokens).toBe(336_142)
+    expect(withDefaultModel?.contextEstimate?.percentage).toBe(32)
+  })
 })
