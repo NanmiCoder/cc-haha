@@ -25,7 +25,12 @@ export function replaceRemoteCompatibility(current: RequestCompatibility | undef
 export function remoteProviderRouteAllowed(parts: string[], method: string): boolean {
   const id = parts[2]
   if (!id) return method === 'GET' || method === 'POST'
-  if (id === ANTIGRAVITY_PROVIDER_ID) return parts.length === 4 && parts[3] === 'discover' && method === 'POST'
+  if (id === ANTIGRAVITY_PROVIDER_ID) {
+    if (parts.length !== 4) return false
+    if (parts[3] === 'discover') return method === 'POST'
+    if (parts[3] === 'update-check') return method === 'GET'
+    return false
+  }
   if (parts.length === 3) {
     if (['presets', 'auth-status'].includes(id)) return method === 'GET'
     if (id === 'official') return method === 'POST'

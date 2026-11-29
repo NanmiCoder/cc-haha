@@ -3,6 +3,8 @@ import type { PermissionMode, ReasoningEffortLevel } from '../types/settings'
 export const ANTIGRAVITY_ACP_PROVIDER_ID = 'antigravity-acp'
 export const ANTIGRAVITY_ACP_DEFAULT_MODEL_ID = 'agent-default'
 export const ANTIGRAVITY_ACP_LOGIN_COMMAND = 'agy acp --login'
+export const ANTIGRAVITY_ACP_UPDATE_COMMAND = 'agy update'
+export const ANTIGRAVITY_CLI_CHANGELOG_URL = 'https://antigravity.google/docs/changelog'
 
 export const ANTIGRAVITY_ACP_DEFAULT_EFFORTS: readonly ReasoningEffortLevel[] = [
   'low',
@@ -46,4 +48,16 @@ export const ANTIGRAVITY_DRAFT_SLASH_COMMANDS: ReadonlyArray<{ name: string; des
 
 export function isAntigravityProviderId(providerId: string | null | undefined): boolean {
   return providerId === ANTIGRAVITY_ACP_PROVIDER_ID
+}
+
+export function compareAntigravitySemver(a: string, b: string): -1 | 0 | 1 {
+  const pa = a.trim().split('.').map((part) => Number.parseInt(part, 10))
+  const pb = b.trim().split('.').map((part) => Number.parseInt(part, 10))
+  for (let i = 0; i < 3; i++) {
+    const na = Number.isFinite(pa[i]) ? pa[i]! : 0
+    const nb = Number.isFinite(pb[i]) ? pb[i]! : 0
+    if (na < nb) return -1
+    if (na > nb) return 1
+  }
+  return 0
 }

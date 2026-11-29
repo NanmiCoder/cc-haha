@@ -3,8 +3,11 @@
 import { api } from './client'
 import { ANTIGRAVITY_ACP_PROVIDER_ID } from '../constants/antigravityAcp'
 import type {
+  AntigravityLoginStartResult,
   AntigravityStatus,
   AntigravityStatusState,
+  AntigravityUpdateCheckResult,
+  AntigravityUpdateResult,
   SavedProvider,
   CreateProviderInput,
   UpdateProviderInput,
@@ -28,6 +31,7 @@ type ProvidersListResponse = ProvidersResponse & {
   antigravity?: AntigravityStatus
 }
 type DiscoverAntigravityResponse = { antigravity: AntigravityStatus }
+type AntigravityUpdateCheckResponse = { updateCheck: AntigravityUpdateCheckResult }
 type ProvidersReorderResponse = { providers: SavedProvider[]; providerOrder?: string[] }
 type ProviderResponse = { provider: SavedProvider }
 type TestResultResponse = { result: ProviderTestResult }
@@ -51,6 +55,41 @@ export const providersApi = {
 
   discoverAntigravity() {
     return api.post<DiscoverAntigravityResponse>(`/api/providers/${ANTIGRAVITY_ACP_PROVIDER_ID}/discover`)
+  },
+
+  checkAntigravityUpdate(options?: { force?: boolean }) {
+    const query = options?.force ? '?force=1' : ''
+    return api.get<AntigravityUpdateCheckResponse>(`/api/providers/${ANTIGRAVITY_ACP_PROVIDER_ID}/update-check${query}`)
+  },
+
+  updateAntigravityCli() {
+    return api.post<AntigravityUpdateResult>(
+      `/api/providers/${ANTIGRAVITY_ACP_PROVIDER_ID}/update`,
+      undefined,
+      { timeout: 300_000 },
+    )
+  },
+
+  startAntigravityLogin() {
+    return api.post<AntigravityLoginStartResult>(`/api/providers/${ANTIGRAVITY_ACP_PROVIDER_ID}/login/start`)
+  },
+
+  completeAntigravityLogin(flowId: string, code: string) {
+    return api.post<DiscoverAntigravityResponse>(`/api/providers/${ANTIGRAVITY_ACP_PROVIDER_ID}/login/complete`, {
+      flowId,
+      code,
+    })
+  },
+
+  cancelAntigravityLogin(flowId?: string) {
+    return api.post<{ ok: true }>(
+      `/api/providers/${ANTIGRAVITY_ACP_PROVIDER_ID}/login/cancel`,
+      flowId ? { flowId } : undefined,
+    )
+  },
+
+  logoutAntigravity() {
+    return api.post<DiscoverAntigravityResponse>(`/api/providers/${ANTIGRAVITY_ACP_PROVIDER_ID}/logout`)
   },
 
   /**

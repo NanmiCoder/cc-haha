@@ -46,4 +46,34 @@ describe('providersApi.authStatus', () => {
     providersApi.discoverAntigravity()
     expect(apiPostMock).toHaveBeenCalledWith('/api/providers/antigravity-acp/discover')
   })
+
+  it('routes Antigravity CLI update check, update, login, and logout calls', () => {
+    providersApi.checkAntigravityUpdate()
+    expect(apiGetMock).toHaveBeenCalledWith('/api/providers/antigravity-acp/update-check')
+
+    providersApi.checkAntigravityUpdate({ force: true })
+    expect(apiGetMock).toHaveBeenCalledWith('/api/providers/antigravity-acp/update-check?force=1')
+
+    providersApi.updateAntigravityCli()
+    expect(apiPostMock).toHaveBeenCalledWith(
+      '/api/providers/antigravity-acp/update',
+      undefined,
+      { timeout: 300_000 },
+    )
+
+    providersApi.startAntigravityLogin()
+    expect(apiPostMock).toHaveBeenCalledWith('/api/providers/antigravity-acp/login/start')
+
+    providersApi.completeAntigravityLogin('flow-1', 'code-abc')
+    expect(apiPostMock).toHaveBeenCalledWith('/api/providers/antigravity-acp/login/complete', {
+      flowId: 'flow-1',
+      code: 'code-abc',
+    })
+
+    providersApi.cancelAntigravityLogin('flow-1')
+    expect(apiPostMock).toHaveBeenCalledWith('/api/providers/antigravity-acp/login/cancel', { flowId: 'flow-1' })
+
+    providersApi.logoutAntigravity()
+    expect(apiPostMock).toHaveBeenCalledWith('/api/providers/antigravity-acp/logout')
+  })
 })

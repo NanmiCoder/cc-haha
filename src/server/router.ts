@@ -118,6 +118,10 @@ async function handleApiRequestWithoutPerformance(req: Request, url: URL, contex
     if (isProvider) {
       if (Array.isArray(body.providers)) body.providers = (body.providers as SavedProvider[]).map(projectRemoteProvider)
       if (body.provider && typeof body.provider === 'object') body.provider = projectRemoteProvider(body.provider as SavedProvider)
+      if (body.updateCheck && typeof body.updateCheck === 'object' && !Array.isArray(body.updateCheck)) {
+        const { error: _hostError, ...safeUpdateCheck } = body.updateCheck as Record<string, unknown>
+        body.updateCheck = safeUpdateCheck
+      }
     }
     return Response.json(body, { status: response.status })
   } catch {

@@ -18,6 +18,10 @@ import {
   DEEPSEEK_ACCOUNT_MODEL_MAPPING,
   DEEPSEEK_ACCOUNT_PROVIDER_ID,
 } from '../constants/deepseekAccountProvider'
+import {
+  ANTIGRAVITY_CLI_CHANGELOG_URL,
+  compareAntigravitySemver,
+} from '../constants/antigravityAcp'
 import { BUNDLED_PROVIDER_PRESETS } from '../config/providerPresets'
 import {
   clearAntigravityCachedCatalog,
@@ -29,6 +33,8 @@ import {
 import { resolveProviderRuntimeModelId, resolveProviderSlotModelId } from '../lib/runtimeSelection'
 import type {
   AntigravityStatus,
+  AntigravityUpdateCheckResult,
+  AntigravityUpdateResult,
   SavedProvider,
   ModelMapping,
   CreateProviderInput,
@@ -56,6 +62,12 @@ type ProviderStore = {
   antigravity: AntigravityStatus | undefined
   /** Whether a live Antigravity ACP model discovery request is currently in flight. */
   antigravityDiscovering: boolean
+  /** Latest Antigravity CLI version probe result from the server. */
+  antigravityUpdateCheck: AntigravityUpdateCheckResult | null
+  /** Whether `agy update` is currently running on the server. */
+  antigravityUpdating: boolean
+  /** Whether Antigravity ACP logout is currently running. */
+  antigravityLoggingOut: boolean
   /** User toggle to show/hide Antigravity in the new-session engine switcher. */
   antigravityEnabled: boolean
   hasLoadedProviders: boolean
@@ -68,6 +80,10 @@ type ProviderStore = {
   fetchOfficialCatalog: (providerId: string, options?: { forceRefresh?: boolean }) => Promise<ModelInfo[]>
   clearOfficialCatalog: (providerId: string) => void
   discoverAntigravity: () => Promise<AntigravityStatus | undefined>
+  checkAntigravityUpdate: (options?: { force?: boolean }) => Promise<AntigravityUpdateCheckResult | null>
+  updateAntigravityCli: () => Promise<AntigravityUpdateResult>
+  logoutAntigravity: () => Promise<AntigravityStatus>
+  applyAntigravityStatus: (status: AntigravityStatus) => void
   setAntigravityEnabled: (enabled: boolean) => void
   createProvider: (input: CreateProviderInput) => Promise<SavedProvider>
   updateProvider: (id: string, input: UpdateProviderInput) => Promise<SavedProvider>
@@ -203,6 +219,7 @@ function refreshSessionsForProvider(provider: SavedProvider, activeId: string | 
 }
 
 let inFlightAntigravityDiscovery: Promise<AntigravityStatus | undefined> | null = null
+let inFlightAntigravityUpdateCheck: Promise<AntigravityUpdateCheckResult | null> | null = null
 const inFlightOfficialCatalogs = new Map<string, Promise<ModelInfo[]>>()
 const officialCatalogVersions = new Map<string, number>()
 
@@ -250,6 +267,9 @@ export const useProviderStore = create<ProviderStore>((set, get) => ({
   officialCatalogs: {},
   antigravity: undefined,
   antigravityDiscovering: false,
+  antigravityUpdateCheck: null,
+  antigravityUpdating: false,
+  antigravityLoggingOut: false,
   antigravityEnabled: readAntigravityEnabled(),
   hasLoadedProviders: false,
   presets: BUNDLED_PROVIDER_PRESETS,
@@ -368,6 +388,93 @@ export const useProviderStore = create<ProviderStore>((set, get) => ({
     }
     promise.then(clearInFlight, clearInFlight)
     return promise
+  },
+
+  checkAntigravityUpdate: async (options) => {
+    if (typeof providersApi.checkAntigravityUpdate !== 'function') return null
+    if (!options?.force && inFlightAntigravityUpdateCheck) return inFlightAntigravityUpdateCheck
+    const promise = (async () => {
+      try {
+        const response = await providersApi.checkAntigravityUpdate(options)
+        const updateCheck = response.updateCheck
+        set((state) => {
+          const shouldSyncVersion = Boolean(
+            updateCheck.currentVersion &&
+            state.antigravity &&
+            (!state.antigravity.version || compareAntigravitySemver(updateCheck.currentVersion, state.antigravity.version) > 0),
+          )
+          return {
+            antigravityUpdateCheck: updateCheck,
+            ...(shouldSyncVersion && state.antigravity
+              ? { antigravity: { ...state.antigravity, version: updateCheck.currentVersion } }
+              : {}),
+          }
+        })
+        return updateCheck
+      } catch {
+        return null
+      }
+    })()
+    if (!options?.force) {
+      inFlightAntigravityUpdateCheck = promise
+      const clearInFlight = () => {
+        if (inFlightAntigravityUpdateCheck === promise) {
+          inFlightAntigravityUpdateCheck = null
+        }
+      }
+      promise.then(clearInFlight, clearInFlight)
+    }
+    return promise
+  },
+
+  updateAntigravityCli: async () => {
+    set({ antigravityUpdating: true })
+    try {
+      const result = await providersApi.updateAntigravityCli()
+      const antigravity = hydrateAntigravityWithCache(result.antigravity)
+      set((state) => {
+        const knownLatest = state.antigravityUpdateCheck?.latestVersion
+        const version = result.currentVersion ?? antigravity?.version
+        const nextUpdateCheck = version
+          ? {
+            status: (knownLatest && compareAntigravitySemver(version, knownLatest) < 0
+              ? 'update_available'
+              : 'up_to_date') as 'update_available' | 'up_to_date',
+            currentVersion: version,
+            latestVersion: knownLatest ?? version,
+            checkedAt: new Date().toISOString(),
+            changelogUrl: state.antigravityUpdateCheck?.changelogUrl ?? ANTIGRAVITY_CLI_CHANGELOG_URL,
+          }
+          : state.antigravityUpdateCheck
+        return {
+          antigravityUpdating: false,
+          ...(antigravity ? { antigravity } : {}),
+          ...(result.ok || (version && knownLatest) ? { antigravityUpdateCheck: nextUpdateCheck } : {}),
+        }
+      })
+      return result
+    } catch (error) {
+      set({ antigravityUpdating: false })
+      throw error
+    }
+  },
+
+  logoutAntigravity: async () => {
+    set({ antigravityLoggingOut: true })
+    try {
+      const response = await providersApi.logoutAntigravity()
+      const antigravity = hydrateAntigravityWithCache(response.antigravity) ?? response.antigravity
+      set({ antigravity, antigravityLoggingOut: false })
+      return antigravity
+    } catch (error) {
+      set({ antigravityLoggingOut: false })
+      throw error
+    }
+  },
+
+  applyAntigravityStatus: (status) => {
+    const antigravity = hydrateAntigravityWithCache(status) ?? status
+    set({ antigravity })
   },
 
   setAntigravityEnabled: (enabled) => {

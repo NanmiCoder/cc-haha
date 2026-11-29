@@ -46,7 +46,18 @@ import {
   toCcSwitchScanResult,
 } from '../services/ccSwitchImport.js'
 import { fetchProviderModels } from '../services/providerModelCatalog.js'
-import { ANTIGRAVITY_PROVIDER_ID, discoverAntigravity, getAntigravityStatus } from '../services/antigravityAcp.js'
+import {
+  ANTIGRAVITY_PROVIDER_ID,
+  AntigravityError,
+  cancelAntigravityLogin,
+  checkAntigravityUpdate,
+  completeAntigravityLogin,
+  discoverAntigravity,
+  getAntigravityStatus,
+  logoutAntigravity,
+  startAntigravityLogin,
+  updateAntigravityCli,
+} from '../services/antigravityAcp.js'
 
 const providerService = new ProviderService()
 
@@ -85,6 +96,27 @@ const OfficialProviderModelsUpdateSchema = z.object({
   // Omitted keeps the saved overrides; `{}` clears them.
   modelContextWindows: ModelContextWindowsSchema.optional(),
 })
+
+const AntigravityLoginCompleteSchema = z.object({
+  flowId: z.string().trim().min(1),
+  code: z.string().trim().min(1),
+})
+
+function mapAntigravityApiError(error: unknown): never {
+  if (error instanceof AntigravityError) {
+    switch (error.code) {
+      case 'ANTIGRAVITY_LOGIN_INVALID_CODE':
+      case 'ANTIGRAVITY_NOT_INSTALLED':
+      case 'ANTIGRAVITY_UNSUPPORTED':
+        throw new ApiError(400, error.message, error.code)
+      case 'ANTIGRAVITY_LOGIN_FLOW_EXPIRED':
+        throw new ApiError(409, error.message, error.code)
+      default:
+        throw new ApiError(502, error.message, error.code)
+    }
+  }
+  throw error
+}
 
 export async function handleProvidersApi(
   req: Request,
@@ -132,9 +164,64 @@ export async function handleProvidersApi(
     }
 
     if (id === ANTIGRAVITY_PROVIDER_ID) {
-      if (action !== 'discover' || segments.length !== 4) throw ApiError.notFound('Unknown Antigravity route')
-      if (req.method !== 'POST') throw methodNotAllowed(req.method)
-      return Response.json({ antigravity: await discoverAntigravity() })
+      const subAction = segments[4]
+      if (action === 'discover' && segments.length === 4) {
+        if (req.method !== 'POST') throw methodNotAllowed(req.method)
+        return Response.json({ antigravity: await discoverAntigravity() })
+      }
+      if (action === 'update-check' && segments.length === 4) {
+        if (req.method !== 'GET') throw methodNotAllowed(req.method)
+        const force = url.searchParams.get('force') === '1'
+        return Response.json({ updateCheck: await checkAntigravityUpdate({ force }) })
+      }
+      if (action === 'update' && segments.length === 4) {
+        if (req.method !== 'POST') throw methodNotAllowed(req.method)
+        try {
+          return Response.json(await updateAntigravityCli())
+        } catch (error) {
+          mapAntigravityApiError(error)
+        }
+      }
+      if (action === 'login' && segments.length === 5) {
+        if (req.method !== 'POST') throw methodNotAllowed(req.method)
+        if (subAction === 'start') {
+          try {
+            return Response.json(await startAntigravityLogin())
+          } catch (error) {
+            mapAntigravityApiError(error)
+          }
+        }
+        if (subAction === 'complete') {
+          const parsed = AntigravityLoginCompleteSchema.safeParse(await parseJsonBody(req))
+          if (!parsed.success) {
+            throw ApiError.badRequest(parsed.error.issues.map((issue) => issue.message).join('; '))
+          }
+          try {
+            return Response.json(await completeAntigravityLogin(parsed.data.flowId, parsed.data.code))
+          } catch (error) {
+            mapAntigravityApiError(error)
+          }
+        }
+        if (subAction === 'cancel') {
+          let flowId: string | undefined
+          try {
+            const body = await req.json()
+            if (body && typeof body === 'object' && typeof (body as Record<string, unknown>).flowId === 'string') {
+              flowId = (body as Record<string, unknown>).flowId as string
+            }
+          } catch { /* empty body cancels any active flow */ }
+          return Response.json(cancelAntigravityLogin(flowId))
+        }
+      }
+      if (action === 'logout' && segments.length === 4) {
+        if (req.method !== 'POST') throw methodNotAllowed(req.method)
+        try {
+          return Response.json({ antigravity: await logoutAntigravity() })
+        } catch (error) {
+          mapAntigravityApiError(error)
+        }
+      }
+      throw ApiError.notFound('Unknown Antigravity route')
     }
 
     // GET /api/providers/presets

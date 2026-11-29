@@ -1,9 +1,16 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import '@testing-library/jest-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { ApiError } from '@/api/client'
 import { computerUseApi } from '@/api/computerUse'
-import { ANTIGRAVITY_ACP_LOGIN_COMMAND, ANTIGRAVITY_ACP_PROVIDER_ID } from '@/constants/antigravityAcp'
+import { providersApi } from '@/api/providers'
+import {
+  ANTIGRAVITY_ACP_LOGIN_COMMAND,
+  ANTIGRAVITY_ACP_PROVIDER_ID,
+  ANTIGRAVITY_ACP_UPDATE_COMMAND,
+} from '@/constants/antigravityAcp'
 import { ANTIGRAVITY_ENABLED_STORAGE_KEY } from '@/lib/antigravityPreferences'
+import { getDesktopHost } from '@/lib/desktopHost'
 import { useProviderStore } from '@/stores/providerStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { useUIStore } from '@/stores/uiStore'
@@ -45,6 +52,15 @@ describe('AntigravityProviderCard', () => {
       enabled: true,
       consentAcceptedAt: '2026-11-26T00:00:00.000Z',
     } as never)
+    vi.spyOn(providersApi, 'checkAntigravityUpdate').mockResolvedValue({
+      updateCheck: {
+        status: 'up_to_date',
+        currentVersion: '1.5.17',
+        latestVersion: '1.5.17',
+        checkedAt: '2026-11-28T00:00:00.000Z',
+        changelogUrl: 'https://antigravity.google/docs/changelog',
+      },
+    })
   })
 
   afterEach(() => {
@@ -98,7 +114,7 @@ describe('AntigravityProviderCard', () => {
     expect(useUIStore.getState().activeSettingsTab).toBe('computerUse')
   })
 
-  it('shows agy acp --login instructions when authentication is required', () => {
+  it('shows agy acp --login instructions when authentication is required', async () => {
     useProviderStore.setState({
       antigravity: makeStatus({ status: 'login_required', models: [] }),
     })
@@ -107,9 +123,12 @@ describe('AntigravityProviderCard', () => {
 
     expect(screen.getByText('Sign in required')).toBeInTheDocument()
     expect(screen.getByText(ANTIGRAVITY_ACP_LOGIN_COMMAND)).toBeInTheDocument()
+    await waitFor(() => {
+      expect(screen.getByText('Enabled')).toBeInTheDocument()
+    })
   })
 
-  it('disables the enable switch when agy is not installed', () => {
+  it('disables the enable switch when agy is not installed', async () => {
     useProviderStore.setState({
       antigravity: makeStatus({ status: 'not_installed', models: [], version: undefined, tier: undefined }),
       antigravityEnabled: true,
@@ -121,6 +140,9 @@ describe('AntigravityProviderCard', () => {
     const enableSwitch = screen.getByRole('switch', { name: 'Show Antigravity in new sessions' })
     expect(enableSwitch).toBeDisabled()
     expect(enableSwitch).not.toBeChecked()
+    await waitFor(() => {
+      expect(screen.getByText('Enabled')).toBeInTheDocument()
+    })
   })
 
   it('displays the universal default permission and syncs Auto and Turbo (bypassPermissions) updates to settingsStore', async () => {
@@ -178,6 +200,222 @@ describe('AntigravityProviderCard', () => {
     await waitFor(() => {
       expect(screen.getByText('Ready')).toBeInTheDocument()
       expect(screen.getByText('1.5.19')).toBeInTheDocument()
+    })
+  })
+
+  it('probes for CLI updates on mount and runs one-click update in desktop mode', async () => {
+    vi.spyOn(providersApi, 'checkAntigravityUpdate').mockResolvedValue({
+      updateCheck: {
+        status: 'update_available',
+        currentVersion: '1.5.19',
+        latestVersion: '1.5.20',
+        checkedAt: '2026-11-28T00:00:00.000Z',
+        changelogUrl: 'https://antigravity.google/docs/changelog',
+      },
+    })
+    const updateSpy = vi.spyOn(providersApi, 'updateAntigravityCli').mockResolvedValue({
+      ok: true,
+      previousVersion: '1.5.19',
+      currentVersion: '1.5.20',
+      antigravity: makeStatus({ version: '1.5.20' }),
+    })
+
+    useProviderStore.setState({
+      antigravity: makeStatus({ version: '1.5.19' }),
+      antigravityEnabled: true,
+    })
+
+    render(<AntigravityProviderCard />)
+
+    expect(await screen.findByTestId('antigravity-update-badge')).toHaveTextContent('→ 1.5.20')
+    expect(screen.getByTestId('antigravity-update-banner')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Update CLI' }))
+    await waitFor(() => {
+      expect(updateSpy).toHaveBeenCalledTimes(1)
+    })
+    expect(await screen.findByTestId('antigravity-update-success')).toHaveTextContent('1.5.20')
+    expect(screen.queryByTestId('antigravity-update-banner')).not.toBeInTheDocument()
+  })
+
+  it('shows copyable agy update command and hides desktop-only auth actions in browser mode', async () => {
+    vi.spyOn(providersApi, 'checkAntigravityUpdate').mockResolvedValue({
+      updateCheck: {
+        status: 'update_available',
+        currentVersion: '1.5.19',
+        latestVersion: '1.5.20',
+        checkedAt: '2026-11-28T00:00:00.000Z',
+        changelogUrl: 'https://antigravity.google/docs/changelog',
+      },
+    })
+    useProviderStore.setState({
+      antigravity: makeStatus({ status: 'login_required', models: [], version: '1.5.19' }),
+    })
+
+    const { unmount } = render(<AntigravityProviderCard browserMode={true} />)
+    const banner = await screen.findByTestId('antigravity-update-banner')
+    expect(within(banner).queryByRole('button', { name: 'Update CLI' })).not.toBeInTheDocument()
+    expect(within(banner).getByText(ANTIGRAVITY_ACP_UPDATE_COMMAND)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Sign in' })).not.toBeInTheDocument()
+    expect(screen.getByText(ANTIGRAVITY_ACP_LOGIN_COMMAND)).toBeInTheDocument()
+    unmount()
+
+    vi.spyOn(providersApi, 'updateAntigravityCli').mockResolvedValue({
+      ok: false,
+      previousVersion: '1.5.19',
+      currentVersion: '1.5.19',
+      antigravity: makeStatus({ version: '1.5.19' }),
+      error: 'Download blocked by proxy',
+    })
+    render(<AntigravityProviderCard />)
+    await screen.findByTestId('antigravity-update-banner')
+    fireEvent.click(screen.getByRole('button', { name: 'Update CLI' }))
+    const errBox = await screen.findByTestId('antigravity-update-error')
+    expect(within(errBox).getByText('Download blocked by proxy')).toBeInTheDocument()
+    expect(within(errBox).getByText(ANTIGRAVITY_ACP_UPDATE_COMMAND)).toBeInTheDocument()
+  })
+
+  it('suppresses stale update banner when installed version already matches latest and clears local failed state on update', async () => {
+    const discover = vi.fn().mockRejectedValueOnce(new Error('temporary error'))
+    vi.spyOn(providersApi, 'checkAntigravityUpdate').mockResolvedValue({
+      updateCheck: {
+        status: 'update_available',
+        currentVersion: '1.5.19',
+        latestVersion: '1.5.20',
+        checkedAt: '2026-11-28T00:00:00.000Z',
+        changelogUrl: 'https://antigravity.google/docs/changelog',
+      },
+    })
+    vi.spyOn(providersApi, 'updateAntigravityCli').mockResolvedValue({
+      ok: true,
+      previousVersion: '1.5.19',
+      currentVersion: '1.5.20',
+      antigravity: makeStatus({ status: 'ready', version: '1.5.20' }),
+    })
+
+    useProviderStore.setState({
+      antigravity: makeStatus({ version: '1.5.20' }),
+      discoverAntigravity: discover,
+    })
+
+    const { unmount } = render(<AntigravityProviderCard />)
+    await waitFor(() => {
+      expect(screen.getByText('Enabled')).toBeInTheDocument()
+    })
+    // Even if updateCheck reports 1.5.20 available, installed version is already 1.5.20 so no banner renders
+    expect(screen.queryByTestId('antigravity-update-banner')).not.toBeInTheDocument()
+    unmount()
+
+    useProviderStore.setState({
+      antigravity: makeStatus({ version: '1.5.19' }),
+      discoverAntigravity: discover,
+    })
+    render(<AntigravityProviderCard />)
+    await screen.findByTestId('antigravity-update-banner')
+
+    // Trigger refresh failure -> status flips to error
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh status' }))
+    expect(await screen.findByText('Unavailable')).toBeInTheDocument()
+
+    // Successful CLI update resets local failed state back to ready
+    fireEvent.click(screen.getByRole('button', { name: 'Update CLI' }))
+    expect(await screen.findByTestId('antigravity-update-success')).toBeInTheDocument()
+    expect(screen.getByText('Ready')).toBeInTheDocument()
+    expect(screen.queryByText('Unavailable')).not.toBeInTheDocument()
+  })
+
+  it('wires invalid-code error to Input aria-invalid and aria-describedby and lets user retry in place', async () => {
+    vi.spyOn(getDesktopHost().shell, 'open').mockResolvedValue(undefined)
+    vi.spyOn(providersApi, 'startAntigravityLogin').mockResolvedValue({
+      flowId: 'flow-invalid-1',
+      authorizationUrl: 'https://accounts.google.com/o/oauth2/auth?response_type=code&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=s3',
+      expiresAt: '2026-11-28T01:00:00.000Z',
+    })
+    vi.spyOn(providersApi, 'completeAntigravityLogin').mockRejectedValueOnce(
+      new ApiError(400, { error: 'ANTIGRAVITY_LOGIN_INVALID_CODE', message: 'Invalid authorization code.' }),
+    )
+
+    useProviderStore.setState({
+      antigravity: makeStatus({ status: 'login_required', models: [], version: '1.5.20' }),
+    })
+
+    render(<AntigravityProviderCard />)
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }))
+
+    const input = await screen.findByLabelText('2. Paste the authorization code or callback URL')
+    fireEvent.change(input, { target: { value: 'wrong-code' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Complete sign-in' }))
+
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('Invalid authorization code.')
+    expect(input).toHaveAttribute('aria-invalid', 'true')
+    expect(input).toHaveAttribute('aria-describedby', alert.id)
+  })
+
+  it('supports in-app Google sign-in modal and sign-out from the card', async () => {
+    const shellOpenSpy = vi.spyOn(getDesktopHost().shell, 'open').mockResolvedValue(undefined)
+    const startLoginSpy = vi.spyOn(providersApi, 'startAntigravityLogin').mockResolvedValue({
+      flowId: 'flow-abc',
+      authorizationUrl: 'https://accounts.google.com/o/oauth2/auth?response_type=code&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=s1',
+      expiresAt: '2026-11-28T01:00:00.000Z',
+    })
+    const completeLoginSpy = vi.spyOn(providersApi, 'completeAntigravityLogin').mockResolvedValue({
+      antigravity: makeStatus({ status: 'ready', version: '1.5.20' }),
+    })
+    const logoutSpy = vi.spyOn(providersApi, 'logoutAntigravity').mockResolvedValue({
+      antigravity: makeStatus({ status: 'login_required', models: [], version: '1.5.20' }),
+    })
+
+    useProviderStore.setState({
+      antigravity: makeStatus({ status: 'login_required', models: [], version: '1.5.20' }),
+    })
+
+    render(<AntigravityProviderCard />)
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }))
+
+    await waitFor(() => {
+      expect(startLoginSpy).toHaveBeenCalledTimes(1)
+      expect(shellOpenSpy).toHaveBeenCalledWith(
+        'https://accounts.google.com/o/oauth2/auth?response_type=code&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=s1',
+      )
+    })
+
+    const input = await screen.findByLabelText('2. Paste the authorization code or callback URL')
+    fireEvent.change(input, { target: { value: '4/0TestAuthCode' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Complete sign-in' }))
+
+    await waitFor(() => {
+      expect(completeLoginSpy).toHaveBeenCalledWith('flow-abc', '4/0TestAuthCode')
+      expect(useProviderStore.getState().antigravity?.status).toBe('ready')
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Sign out' }))
+    await waitFor(() => {
+      expect(logoutSpy).toHaveBeenCalledTimes(1)
+      expect(useProviderStore.getState().antigravity?.status).toBe('login_required')
+    })
+  })
+
+  it('cancels the active login flow when the login modal is dismissed', async () => {
+    vi.spyOn(getDesktopHost().shell, 'open').mockResolvedValue(undefined)
+    vi.spyOn(providersApi, 'startAntigravityLogin').mockResolvedValue({
+      flowId: 'flow-cancel-1',
+      authorizationUrl: 'https://accounts.google.com/o/oauth2/auth?response_type=code&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=s2',
+      expiresAt: '2026-11-28T01:00:00.000Z',
+    })
+    const cancelSpy = vi.spyOn(providersApi, 'cancelAntigravityLogin').mockResolvedValue({ ok: true })
+
+    useProviderStore.setState({
+      antigravity: makeStatus({ status: 'login_required', models: [], version: '1.5.20' }),
+    })
+
+    render(<AntigravityProviderCard />)
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }))
+    await screen.findByLabelText('2. Paste the authorization code or callback URL')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    await waitFor(() => {
+      expect(cancelSpy).toHaveBeenCalledWith('flow-cancel-1')
     })
   })
 })

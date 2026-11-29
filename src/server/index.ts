@@ -36,6 +36,7 @@ import { sessionService } from './services/sessionService.js'
 import { localIndexCoordinator } from './services/localIndex/coordinator.js'
 import { searchContentCoordinator } from './services/localIndex/searchContentCoordinator.js'
 import { conversationService } from './services/conversationService.js'
+import { cancelAntigravityLogin } from './services/antigravityAcp.js'
 import { OPENAI_CODEX_REDIRECT_PATH } from '../services/openaiAuth/client.js'
 import { ensureDesktopCliLauncherInstalled } from './services/desktopCliLauncherService.js'
 import { enableConfigs } from '../utils/config.js'
@@ -869,6 +870,7 @@ export async function stopServerRuntimeForShutdown(
   publicAccessServers.clear()
   teamWatcher.stop()
   cronScheduler.stop()
+  cancelAntigravityLogin()
   backgroundIndexStartupController?.abort()
   const pendingIndexStartup = backgroundIndexStartup
   await Promise.all([

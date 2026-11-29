@@ -1,16 +1,36 @@
+import { randomUUID } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { delimiter, isAbsolute, join } from 'node:path'
+import { stripVTControlCharacters } from 'node:util'
 import { killWindowsProcessTree, type WindowsTaskkillSpawn } from '../../utils/windowsProcessTree.js'
-import { buildNetworkEnvironment, loadNetworkSettings } from './networkSettings.js'
+import {
+  buildNetworkEnvironment,
+  getNetworkProxyFetchOptions,
+  loadNetworkSettings,
+} from './networkSettings.js'
 
 export const ANTIGRAVITY_PROVIDER_ID = 'antigravity-acp'
 export const ANTIGRAVITY_DEFAULT_MODEL = 'agent-default'
 export const ANTIGRAVITY_CLIENT_INFO = { name: 'cc-haha', version: '0.8.0' } as const
+export const ANTIGRAVITY_CLI_MANIFEST_BASE_URL =
+  'https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests'
+export const ANTIGRAVITY_CLI_CHANGELOG_URL = 'https://antigravity.google/docs/changelog'
 
 const REQUEST_TIMEOUT = 15_000
 const DISCOVERY_EXIT_TIMEOUT_MS = 2_000
 const DISCOVERY_KILL_GRACE_MS = 1_000
+const VERSION_CMD_TIMEOUT_MS = 5_000
+const UPDATE_CHECK_TIMEOUT_MS = 10_000
+const UPDATE_CHECK_TTL_MS = 20 * 60_000
+const CLI_UPDATE_TIMEOUT_MS = 180_000
+const LOGIN_STARTUP_TIMEOUT_MS = 30_000
+const LOGIN_COMPLETE_TIMEOUT_MS = 30_000
+const LOGIN_FLOW_TTL_MS = 5 * 60_000
+const ANTIGRAVITY_OAUTH_CALLBACK_URI = 'https://antigravity.google/oauth-callback'
+const SEMVER_RE = /\b(\d+\.\d+\.\d+)\b/
+const STRICT_SEMVER_RE = /^\d+\.\d+\.\d+$/
 const MAX_FRAME_CHARS = 16 * 1024 * 1024
 const LOGIN_MESSAGE = 'Antigravity CLI is not signed in. Run `agy acp --login` in a terminal on the server machine, then retry.'
 const BYPASS_CAPABILITY_UNAVAILABLE =
@@ -24,6 +44,9 @@ type RpcId = string | number
 export type AntigravityErrorCode =
   | 'ANTIGRAVITY_NOT_INSTALLED'
   | 'ANTIGRAVITY_LOGIN_REQUIRED'
+  | 'ANTIGRAVITY_LOGIN_INVALID_CODE'
+  | 'ANTIGRAVITY_LOGIN_FLOW_EXPIRED'
+  | 'ANTIGRAVITY_LOGIN_FAILED'
   | 'ANTIGRAVITY_CONNECTION_FAILED'
   | 'ANTIGRAVITY_MODEL_UNAVAILABLE'
   | 'ANTIGRAVITY_UNSUPPORTED'
@@ -57,6 +80,29 @@ export type AntigravityStatus = {
   currentEffortLevel?: string
   version?: string
   tier?: AntigravityTierInfo
+}
+
+export type AntigravityUpdateCheckResult = {
+  status: 'up_to_date' | 'update_available' | 'not_installed' | 'error'
+  currentVersion?: string
+  latestVersion?: string
+  checkedAt: string
+  changelogUrl: string
+  error?: string
+}
+
+export type AntigravityUpdateResult = {
+  ok: boolean
+  previousVersion?: string
+  currentVersion?: string
+  antigravity: AntigravityStatus
+  error?: string
+}
+
+export type AntigravityLoginStartResult = {
+  flowId: string
+  authorizationUrl: string
+  expiresAt: string
 }
 
 export type AntigravitySlashCommand = {
@@ -136,10 +182,13 @@ export function acpObject(value: unknown): RpcObject | undefined {
 }
 
 function executable(env: NodeJS.ProcessEnv = process.env): string | null {
-  // 桌面端启动时 PATH 可能不含官方安装器的 ~/.local/bin。
+  // 桌面端启动时 PATH 可能不含官方安装器的 ~/.local/bin 或 Windows %LOCALAPPDATA%\agy\bin。
   // 忽略相对路径，避免工作目录中的文件冒充 AGY。
   const dirs = (env.PATH ?? '').split(delimiter).filter(isAbsolute)
   dirs.push(join(homedir(), '.local', 'bin'))
+  if (process.platform === 'win32' && env.LOCALAPPDATA) {
+    dirs.push(join(env.LOCALAPPDATA, 'agy', 'bin'))
+  }
   return Bun.which('agy', { PATH: dirs.join(delimiter) })
 }
 
@@ -189,7 +238,13 @@ class AntigravityRpc {
   private failed?: Error
   onMessage?: (method: string, params: RpcObject, id?: RpcId) => void
 
-  constructor(private readonly binary: string, args: string[], cwd: string, env: NodeJS.ProcessEnv) {
+  constructor(
+    private readonly binary: string,
+    args: string[],
+    cwd: string,
+    env: NodeJS.ProcessEnv,
+    private readonly epoch: number = statusEpoch,
+  ) {
     try {
       this.proc = Bun.spawn([binary, ...args], {
         cwd,
@@ -265,7 +320,9 @@ class AntigravityRpc {
   }
 
   private requireLogin(error: AntigravityError): void {
-    lastStatus = { binary: this.binary, report: report('login_required') }
+    if (this.epoch === statusEpoch) {
+      lastStatus = { binary: this.binary, report: report('login_required') }
+    }
     this.fail(error)
   }
 
@@ -379,6 +436,54 @@ function parseTier(result: RpcObject): AntigravityTierInfo | undefined {
 let lastStatus: { binary: string; report: AntigravityStatus } | undefined
 let lastDiscoveredCommands: { binary: string; commands: AntigravitySlashCommand[] } | undefined
 let pendingDiscovery: Promise<AntigravityStatus> | undefined
+let pendingDiscoveryEpoch = -1
+let statusEpoch = 0
+let lastUpdateCheck: { binary: string; cachedAt: number; result: AntigravityUpdateCheckResult } | undefined
+let pendingUpdateCheck: Promise<AntigravityUpdateCheckResult> | undefined
+let pendingCliUpdate: Promise<AntigravityUpdateResult> | undefined
+let loginFlowGeneration = 0
+
+function invalidateAntigravityStatusCache(): void {
+  statusEpoch += 1
+  lastStatus = undefined
+  lastDiscoveredCommands = undefined
+  pendingDiscovery = undefined
+  pendingDiscoveryEpoch = -1
+}
+
+type ActiveAntigravityLoginFlow = {
+  flowId: string
+  binary: string
+  cwd: string
+  authorizationUrl: string
+  state: string
+  expiresAtMs: number
+  expiresAt: string
+  proc: Bun.Subprocess<'pipe', 'pipe', 'pipe'>
+  completing: boolean
+  outputTail: string
+  stderrTail: string
+  drained: Promise<unknown>
+  timer: ReturnType<typeof setTimeout>
+  disposed: boolean
+}
+
+let activeLoginFlow: ActiveAntigravityLoginFlow | undefined
+
+function disposeActiveLoginFlow(flow: ActiveAntigravityLoginFlow | undefined): void {
+  if (!flow || flow.disposed) return
+  flow.disposed = true
+  clearTimeout(flow.timer)
+  if (activeLoginFlow === flow) activeLoginFlow = undefined
+  if (flow.proc.exitCode === null) {
+    try { flow.proc.kill() } catch { /* process already exited */ }
+  }
+  void waitForSubprocessExit(flow.proc)
+    .catch(() => {})
+    .finally(() => {
+      void rm(flow.cwd, { recursive: true, force: true }).catch(() => {})
+    })
+}
 
 function report(status: AntigravityStatus['status'], extra?: Partial<AntigravityStatus>): AntigravityStatus {
   return { id: ANTIGRAVITY_PROVIDER_ID, kind: 'acp', status, models: [], ...extra }
@@ -397,9 +502,12 @@ export function getAntigravityDiscoveredCommands(): AntigravitySlashCommand[] {
 }
 
 export function resetAntigravityStatusForTests(): void {
-  lastStatus = undefined
-  lastDiscoveredCommands = undefined
-  pendingDiscovery = undefined
+  invalidateAntigravityStatusCache()
+  lastUpdateCheck = undefined
+  pendingUpdateCheck = undefined
+  pendingCliUpdate = undefined
+  loginFlowGeneration += 1
+  disposeActiveLoginFlow(activeLoginFlow)
 }
 
 type AntigravityAcpInitState = {
@@ -666,6 +774,7 @@ export async function openAntigravityAcp(
     systemPromptAppend,
   } = options
 
+  const epoch = statusEpoch
   const binary = executable()
   if (!binary) {
     throw new AntigravityError('ANTIGRAVITY_NOT_INSTALLED', 'Install Antigravity CLI so `agy` is available on the server machine.')
@@ -687,7 +796,7 @@ export async function openAntigravityAcp(
     '--process-per-session',
     ...(launchedWithBypassPermissions ? ['--dangerously-skip-permissions'] : []),
   ]
-  const rpc = new AntigravityRpc(binary, spawnArgs, cwd, { ...process.env, ...networkEnv })
+  const rpc = new AntigravityRpc(binary, spawnArgs, cwd, { ...process.env, ...networkEnv }, epoch)
   let initialAvailableCommands: AntigravitySlashCommand[] = []
   let initialContextUsage: AntigravityInitialContextUsage | undefined
   let acp: AntigravityAcp | undefined
@@ -810,15 +919,17 @@ export async function openAntigravityAcp(
       }
     })
 
-    lastStatus = {
-      binary,
-      report: report('ready', {
-        models: enrichedModels.length > 0 ? enrichedModels : previous?.models ?? [],
-        currentModelId: nativeSessionId ? previous?.currentModelId ?? currentModelId : currentModelId,
-        currentEffortLevel: nativeSessionId ? previous?.currentEffortLevel ?? currentEffortLevel : currentEffortLevel,
-        ...(typeof version === 'string' ? { version } : previous?.version ? { version: previous.version } : {}),
-        ...(tier ? { tier } : previous?.tier ? { tier: previous.tier } : {}),
-      }),
+    if (epoch === statusEpoch) {
+      lastStatus = {
+        binary,
+        report: report('ready', {
+          models: enrichedModels.length > 0 ? enrichedModels : previous?.models ?? [],
+          currentModelId: nativeSessionId ? previous?.currentModelId ?? currentModelId : currentModelId,
+          currentEffortLevel: nativeSessionId ? previous?.currentEffortLevel ?? currentEffortLevel : currentEffortLevel,
+          ...(typeof version === 'string' ? { version } : previous?.version ? { version: previous.version } : {}),
+          ...(tier ? { tier } : previous?.tier ? { tier: previous.tier } : {}),
+        }),
+      }
     }
 
     const currentAcpMode = typeof modeOpt?.currentValue === 'string' ? modeOpt.currentValue : undefined
@@ -876,7 +987,7 @@ export async function openAntigravityAcp(
     return acp
   } catch (error) {
     await terminateAcpSubprocess(rpc, { waitForExit: false })
-    if (error instanceof AntigravityError && error.code === 'ANTIGRAVITY_LOGIN_REQUIRED') {
+    if (error instanceof AntigravityError && error.code === 'ANTIGRAVITY_LOGIN_REQUIRED' && epoch === statusEpoch) {
       lastStatus = { binary, report: report('login_required') }
     }
     throw error
@@ -951,8 +1062,14 @@ async function removeDiscoveryTempDir(
   }
 }
 
+type KillableSubprocess = {
+  readonly exitCode: number | null
+  readonly exited: Promise<number>
+  kill(signal?: NodeJS.Signals | number): void
+}
+
 async function waitForSubprocessExit(
-  proc: Bun.Subprocess<'pipe', 'pipe', 'ignore'>,
+  proc: KillableSubprocess,
   termTimeoutMs = DISCOVERY_EXIT_TIMEOUT_MS,
   killGraceMs = DISCOVERY_KILL_GRACE_MS,
 ): Promise<void> {
@@ -983,8 +1100,9 @@ async function waitForSubprocessExit(
 }
 
 export function discoverAntigravity(options?: DiscoverAntigravityOptions): Promise<AntigravityStatus> {
-  if (pendingDiscovery) return pendingDiscovery
-  pendingDiscovery = (async () => {
+  const epoch = statusEpoch
+  if (pendingDiscovery && pendingDiscoveryEpoch === epoch) return pendingDiscovery
+  const tracked = (async () => {
     const binary = executable()
     if (!binary) return report('not_installed')
     const cwd = await mkdtemp(join(tmpdir(), 'cchaha-agy-'))
@@ -993,18 +1111,20 @@ export function discoverAntigravity(options?: DiscoverAntigravityOptions): Promi
       const initialModelId = acp.modelId
       const initialEffortLevel = acp.effortLevel
       const probedModels = await acp.probeAllModelEfforts()
-      if (acp.initialAvailableCommands.length > 0) {
-        lastDiscoveredCommands = { binary, commands: acp.initialAvailableCommands }
-      }
-      if (probedModels.length > 0 && lastStatus?.binary === binary && lastStatus.report.status === 'ready') {
-        lastStatus = {
-          binary,
-          report: {
-            ...lastStatus.report,
-            models: probedModels,
-            ...(initialModelId ? { currentModelId: initialModelId } : {}),
-            ...(initialEffortLevel ? { currentEffortLevel: initialEffortLevel } : {}),
-          },
+      if (epoch === statusEpoch) {
+        if (acp.initialAvailableCommands.length > 0) {
+          lastDiscoveredCommands = { binary, commands: acp.initialAvailableCommands }
+        }
+        if (probedModels.length > 0 && lastStatus?.binary === binary && lastStatus.report.status === 'ready') {
+          lastStatus = {
+            binary,
+            report: {
+              ...lastStatus.report,
+              models: probedModels,
+              ...(initialModelId ? { currentModelId: initialModelId } : {}),
+              ...(initialEffortLevel ? { currentEffortLevel: initialEffortLevel } : {}),
+            },
+          }
         }
       }
       await acp.closeSession()
@@ -1012,12 +1132,752 @@ export function discoverAntigravity(options?: DiscoverAntigravityOptions): Promi
       return getAntigravityStatus()
     } catch (error) {
       const status = error instanceof AntigravityError && error.code === 'ANTIGRAVITY_LOGIN_REQUIRED' ? 'login_required' : 'error'
-      const failed = report(status)
-      lastStatus = { binary, report: failed }
-      return failed
+      const previousVersion = lastStatus?.binary === binary ? lastStatus.report.version : undefined
+      const failed = report(status, previousVersion ? { version: previousVersion } : undefined)
+      if (epoch === statusEpoch) {
+        lastStatus = { binary, report: failed }
+      }
+      return epoch === statusEpoch ? failed : getAntigravityStatus()
     } finally {
       await removeDiscoveryTempDir(cwd, options?.removeDir)
     }
-  })().finally(() => { pendingDiscovery = undefined })
-  return pendingDiscovery
+  })().finally(() => {
+    if (pendingDiscovery === tracked) {
+      pendingDiscovery = undefined
+      pendingDiscoveryEpoch = -1
+    }
+  })
+  pendingDiscovery = tracked
+  pendingDiscoveryEpoch = epoch
+  return tracked
+}
+
+function isLinuxMusl(): boolean {
+  return process.platform === 'linux' && (
+    existsSync('/lib/libc.musl-x86_64.so.1') ||
+    existsSync('/lib/libc.musl-aarch64.so.1')
+  )
+}
+
+export function resolveAntigravityManifestPlatform(
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+  musl: boolean = isLinuxMusl(),
+): string | null {
+  if ((platform !== 'darwin' && platform !== 'linux' && platform !== 'win32') || (arch !== 'x64' && arch !== 'arm64')) {
+    return null
+  }
+  const os = platform === 'win32' ? 'windows' : platform
+  const cpu = arch === 'x64' ? 'amd64' : 'arm64'
+  return `${os}_${cpu}${platform === 'linux' && musl ? '_musl' : ''}`
+}
+
+export function compareAntigravitySemver(a: string, b: string): -1 | 0 | 1 {
+  const pa = a.trim().split('.').map(part => Number.parseInt(part, 10))
+  const pb = b.trim().split('.').map(part => Number.parseInt(part, 10))
+  for (let i = 0; i < 3; i++) {
+    const na = Number.isFinite(pa[i]) ? pa[i]! : 0
+    const nb = Number.isFinite(pb[i]) ? pb[i]! : 0
+    if (na < nb) return -1
+    if (na > nb) return 1
+  }
+  return 0
+}
+
+function sanitizeCliOutputTail(raw: string, maxChars = 320): string {
+  const lines = stripVTControlCharacters(raw)
+    .split('\n')
+    .map(line => line.slice(line.lastIndexOf('\r') + 1).trim())
+    .filter(line => line.length > 0 && !line.includes('accounts.google.com'))
+  const joined = lines.slice(-3).join(' ')
+  return joined.length > maxChars ? `${joined.slice(0, maxChars - 1).trimEnd()}…` : joined
+}
+
+async function readStreamBounded(stream: ReadableStream<Uint8Array>, maxBytes = 8192): Promise<string> {
+  const reader = stream.getReader()
+  const decoder = new TextDecoder()
+  let text = ''
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      text += decoder.decode(value, { stream: true })
+      if (text.length > maxBytes) text = text.slice(-maxBytes)
+    }
+    text += decoder.decode()
+    if (text.length > maxBytes) text = text.slice(-maxBytes)
+    return text
+  } catch {
+    return text
+  } finally {
+    reader.releaseLock()
+  }
+}
+
+async function readLocalAntigravityVersion(binary: string): Promise<string | undefined> {
+  const cwd = tmpdir()
+  let proc: Bun.Subprocess<'ignore', 'pipe', 'ignore'> | undefined
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    proc = Bun.spawn([binary, '--version'], {
+      cwd,
+      env: antigravityEnvironment(cwd, process.env),
+      stdin: 'ignore',
+      stdout: 'pipe',
+      stderr: 'ignore',
+      windowsHide: true,
+    })
+    const stdoutPromise = readStreamBounded(proc.stdout, 512)
+    const exitedInTime = await Promise.race([
+      proc.exited.then(code => code === 0),
+      new Promise<false>(resolve => {
+        timer = setTimeout(() => resolve(false), VERSION_CMD_TIMEOUT_MS)
+      }),
+    ])
+    if (!exitedInTime) {
+      if (proc.exitCode === null) {
+        try { proc.kill('SIGKILL') } catch { /* already exited */ }
+      }
+      return undefined
+    }
+    const output = (await stdoutPromise).trim()
+    const match = output.match(SEMVER_RE)
+    return match?.[1]
+  } catch {
+    return undefined
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+
+export type CheckAntigravityUpdateOptions = {
+  force?: boolean
+  manifestBaseUrl?: string
+  platform?: NodeJS.Platform
+  arch?: string
+  isMusl?: boolean
+  fetchImpl?: typeof fetch
+}
+
+export function checkAntigravityUpdate(options?: CheckAntigravityUpdateOptions): Promise<AntigravityUpdateCheckResult> {
+  const useSharedFlight = !options?.manifestBaseUrl && !options?.platform && !options?.arch && options?.isMusl === undefined && !options?.fetchImpl
+  if (useSharedFlight && !options?.force && pendingUpdateCheck) return pendingUpdateCheck
+
+  const run = (async (): Promise<AntigravityUpdateCheckResult> => {
+    const checkedAt = new Date().toISOString()
+    const binary = executable()
+    if (!binary) {
+      return {
+        status: 'not_installed',
+        checkedAt,
+        changelogUrl: ANTIGRAVITY_CLI_CHANGELOG_URL,
+      }
+    }
+
+    if (
+      useSharedFlight &&
+      !options?.force &&
+      lastUpdateCheck &&
+      lastUpdateCheck.binary === binary &&
+      Date.now() - lastUpdateCheck.cachedAt < UPDATE_CHECK_TTL_MS
+    ) {
+      return lastUpdateCheck.result
+    }
+
+    const currentVersion = options?.force
+      ? (await readLocalAntigravityVersion(binary)) ?? (lastStatus?.binary === binary ? lastStatus.report.version : undefined)
+      : (lastStatus?.binary === binary ? lastStatus.report.version : undefined) ?? (await readLocalAntigravityVersion(binary))
+
+    if (currentVersion && lastStatus?.binary === binary && lastStatus.report.version !== currentVersion) {
+      lastStatus = {
+        binary,
+        report: { ...lastStatus.report, version: currentVersion },
+      }
+    }
+
+    const target = resolveAntigravityManifestPlatform(options?.platform, options?.arch, options?.isMusl)
+    if (!target) {
+      return {
+        status: 'error',
+        ...(currentVersion ? { currentVersion } : {}),
+        checkedAt,
+        changelogUrl: ANTIGRAVITY_CLI_CHANGELOG_URL,
+        error: 'Unsupported platform for automatic CLI update checks.',
+      }
+    }
+
+    const baseUrl = (options?.manifestBaseUrl ?? ANTIGRAVITY_CLI_MANIFEST_BASE_URL).replace(/\/+$/, '')
+    const manifestUrl = `${baseUrl}/${target}.json`
+
+    try {
+      const proxyOptions = options?.fetchImpl
+        ? {}
+        : getNetworkProxyFetchOptions(await loadNetworkSettings(), manifestUrl)
+      const fetchFn = options?.fetchImpl ?? fetch
+      const response = await fetchFn(manifestUrl, {
+        ...proxyOptions,
+        headers: { accept: 'application/json' },
+        signal: AbortSignal.timeout(UPDATE_CHECK_TIMEOUT_MS),
+      })
+      if (!response.ok) {
+        return {
+          status: 'error',
+          ...(currentVersion ? { currentVersion } : {}),
+          checkedAt,
+          changelogUrl: ANTIGRAVITY_CLI_CHANGELOG_URL,
+          error: `Release manifest returned HTTP ${response.status}.`,
+        }
+      }
+      const payload = acpObject(await response.json())
+      const latestVersion = typeof payload?.version === 'string' && STRICT_SEMVER_RE.test(payload.version.trim())
+        ? payload.version.trim()
+        : undefined
+      if (!latestVersion) {
+        return {
+          status: 'error',
+          ...(currentVersion ? { currentVersion } : {}),
+          checkedAt,
+          changelogUrl: ANTIGRAVITY_CLI_CHANGELOG_URL,
+          error: 'Release manifest did not include a valid CLI version.',
+        }
+      }
+      if (!currentVersion) {
+        return {
+          status: 'error',
+          latestVersion,
+          checkedAt,
+          changelogUrl: ANTIGRAVITY_CLI_CHANGELOG_URL,
+          error: 'Could not determine the installed Antigravity CLI version.',
+        }
+      }
+
+      const result: AntigravityUpdateCheckResult = {
+        status: compareAntigravitySemver(currentVersion, latestVersion) < 0 ? 'update_available' : 'up_to_date',
+        currentVersion,
+        latestVersion,
+        checkedAt,
+        changelogUrl: ANTIGRAVITY_CLI_CHANGELOG_URL,
+      }
+      if (useSharedFlight) {
+        lastUpdateCheck = { binary, cachedAt: Date.now(), result }
+      }
+      return result
+    } catch (error) {
+      return {
+        status: 'error',
+        ...(currentVersion ? { currentVersion } : {}),
+        checkedAt,
+        changelogUrl: ANTIGRAVITY_CLI_CHANGELOG_URL,
+        error: error instanceof Error && error.message ? error.message : 'Failed to check for Antigravity CLI updates.',
+      }
+    }
+  })()
+
+  if (useSharedFlight) {
+    const tracked = run.finally(() => {
+      if (pendingUpdateCheck === tracked) pendingUpdateCheck = undefined
+    })
+    pendingUpdateCheck = tracked
+    return tracked
+  }
+  return run
+}
+
+export function updateAntigravityCli(options?: { timeoutMs?: number }): Promise<AntigravityUpdateResult> {
+  if (pendingCliUpdate) return pendingCliUpdate
+
+  const run = (async (): Promise<AntigravityUpdateResult> => {
+    const binary = executable()
+    if (!binary) {
+      throw new AntigravityError('ANTIGRAVITY_NOT_INSTALLED', 'Install Antigravity CLI so `agy` is available on the server machine.')
+    }
+
+    const previousVersion =
+      (lastStatus?.binary === binary ? lastStatus.report.version : undefined) ??
+      (await readLocalAntigravityVersion(binary))
+
+    let networkEnv: Record<string, string>
+    try {
+      networkEnv = buildNetworkEnvironment(await loadNetworkSettings())
+    } catch {
+      return {
+        ok: false,
+        ...(previousVersion ? { previousVersion, currentVersion: previousVersion } : {}),
+        antigravity: getAntigravityStatus(),
+        error: 'Check the network proxy in Settings before updating Antigravity CLI.',
+      }
+    }
+
+    const cwd = await mkdtemp(join(tmpdir(), 'cchaha-agy-update-'))
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      const proc = Bun.spawn([binary, 'update'], {
+        cwd,
+        env: antigravityEnvironment(cwd, { ...process.env, ...networkEnv }),
+        stdin: 'ignore',
+        stdout: 'pipe',
+        stderr: 'pipe',
+        windowsHide: true,
+      })
+
+      const stdoutPromise = readStreamBounded(proc.stdout)
+      const stderrPromise = readStreamBounded(proc.stderr)
+      const timeoutMs = options?.timeoutMs ?? CLI_UPDATE_TIMEOUT_MS
+
+      const exitCode = await Promise.race([
+        proc.exited,
+        new Promise<'timeout'>(resolve => {
+          timer = setTimeout(() => resolve('timeout'), timeoutMs)
+        }),
+      ])
+
+      if (exitCode === 'timeout') {
+        if (proc.exitCode === null) {
+          try { proc.kill('SIGKILL') } catch { /* already exited */ }
+        }
+        await waitForSubprocessExit(proc)
+        return {
+          ok: false,
+          ...(previousVersion ? { previousVersion, currentVersion: previousVersion } : {}),
+          antigravity: getAntigravityStatus(),
+          error: 'Antigravity CLI update timed out. Try running `agy update` in a terminal.',
+        }
+      }
+
+      const [stdoutText, stderrText] = await Promise.all([stdoutPromise, stderrPromise])
+      if (exitCode !== 0) {
+        const detail = sanitizeCliOutputTail(stderrText) || sanitizeCliOutputTail(stdoutText)
+        return {
+          ok: false,
+          ...(previousVersion ? { previousVersion, currentVersion: previousVersion } : {}),
+          antigravity: getAntigravityStatus(),
+          error: detail || `agy update exited with code ${exitCode}.`,
+        }
+      }
+
+      // Invalidate stale caches and in-flight discovery so the next probe reads the newly installed binary.
+      const previousKnownLatest = lastUpdateCheck?.result.latestVersion
+      invalidateAntigravityStatusCache()
+      lastUpdateCheck = undefined
+
+      let antigravity = await discoverAntigravity()
+      const currentVersion = antigravity.version ?? (await readLocalAntigravityVersion(binary))
+      if (currentVersion && !antigravity.version) {
+        antigravity = { ...antigravity, version: currentVersion }
+        if (lastStatus?.binary === binary) {
+          lastStatus = { binary, report: antigravity }
+        }
+      }
+      if (currentVersion && previousKnownLatest) {
+        const isUpToDate = compareAntigravitySemver(currentVersion, previousKnownLatest) >= 0
+        lastUpdateCheck = {
+          binary,
+          cachedAt: Date.now(),
+          result: {
+            status: isUpToDate ? 'up_to_date' : 'update_available',
+            currentVersion,
+            latestVersion: previousKnownLatest,
+            checkedAt: new Date().toISOString(),
+            changelogUrl: ANTIGRAVITY_CLI_CHANGELOG_URL,
+          },
+        }
+        if (!isUpToDate) {
+          return {
+            ok: false,
+            ...(previousVersion ? { previousVersion } : {}),
+            currentVersion,
+            antigravity,
+            error: `\`agy update\` finished, but the installed CLI is still ${currentVersion} (expected ${previousKnownLatest}). Check PATH or run \`agy update\` in a terminal.`,
+          }
+        }
+      }
+
+      return {
+        ok: true,
+        ...(previousVersion ? { previousVersion } : {}),
+        ...(currentVersion ? { currentVersion } : {}),
+        antigravity,
+      }
+    } catch (error) {
+      return {
+        ok: false,
+        ...(previousVersion ? { previousVersion, currentVersion: previousVersion } : {}),
+        antigravity: getAntigravityStatus(),
+        error: error instanceof Error && error.message ? error.message : 'Failed to run `agy update`.',
+      }
+    } finally {
+      if (timer) clearTimeout(timer)
+      await rm(cwd, { recursive: true, force: true }).catch(() => {})
+    }
+  })()
+
+  const tracked = run.finally(() => {
+    if (pendingCliUpdate === tracked) pendingCliUpdate = undefined
+  })
+  pendingCliUpdate = tracked
+  return tracked
+}
+
+export function parseAntigravityAuthorizationUrl(raw: string): { authorizationUrl: string; state: string } | null {
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > 16_384 || /\s/.test(trimmed)) return null
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    return null
+  }
+  const state = parsed.searchParams.get('state')
+  const redirectUri = parsed.searchParams.get('redirect_uri')
+  if (
+    parsed.origin !== 'https://accounts.google.com' ||
+    parsed.pathname !== '/o/oauth2/auth' ||
+    parsed.username !== '' ||
+    parsed.password !== '' ||
+    parsed.hash !== '' ||
+    parsed.searchParams.getAll('response_type').length !== 1 ||
+    parsed.searchParams.get('response_type') !== 'code' ||
+    parsed.searchParams.getAll('state').length !== 1 ||
+    !state ||
+    state.length > 512 ||
+    /\s/.test(state) ||
+    parsed.searchParams.getAll('redirect_uri').length !== 1 ||
+    redirectUri !== ANTIGRAVITY_OAUTH_CALLBACK_URI
+  ) {
+    return null
+  }
+  return { authorizationUrl: trimmed, state }
+}
+
+export function parseAntigravityLoginCode(raw: string, expectedState: string): string | null {
+  const value = raw.trim()
+  if (!value || value.length > 16_384 || /[\r\n]/.test(value)) return null
+  if (/^[\w./~+=%-]{1,2048}$/.test(value)) return value
+  if (/\s/.test(value)) return null
+  let parsed: URL
+  try {
+    parsed = new URL(value)
+  } catch {
+    return null
+  }
+  if (
+    `${parsed.origin}${parsed.pathname}` !== ANTIGRAVITY_OAUTH_CALLBACK_URI ||
+    parsed.username !== '' ||
+    parsed.password !== '' ||
+    parsed.searchParams.getAll('state').length !== 1 ||
+    parsed.searchParams.get('state') !== expectedState ||
+    parsed.searchParams.getAll('code').length !== 1 ||
+    !parsed.searchParams.get('code')
+  ) {
+    return null
+  }
+  return value
+}
+
+export async function startAntigravityLogin(options?: {
+  startupTimeoutMs?: number
+  ttlMs?: number
+}): Promise<AntigravityLoginStartResult> {
+  const generation = ++loginFlowGeneration
+  disposeActiveLoginFlow(activeLoginFlow)
+
+  const binary = executable()
+  if (!binary) {
+    throw new AntigravityError('ANTIGRAVITY_NOT_INSTALLED', 'Install Antigravity CLI so `agy` is available on the server machine.')
+  }
+
+  let networkEnv: Record<string, string>
+  try {
+    networkEnv = buildNetworkEnvironment(await loadNetworkSettings())
+  } catch {
+    throw connectionError('Check the network proxy in Settings before signing in to Antigravity CLI.')
+  }
+  if (generation !== loginFlowGeneration) {
+    throw new AntigravityError('ANTIGRAVITY_LOGIN_FLOW_EXPIRED', 'This sign-in session was superseded. Start sign-in again.')
+  }
+
+  const cwd = await mkdtemp(join(tmpdir(), 'cchaha-agy-login-'))
+  if (generation !== loginFlowGeneration) {
+    await rm(cwd, { recursive: true, force: true }).catch(() => {})
+    throw new AntigravityError('ANTIGRAVITY_LOGIN_FLOW_EXPIRED', 'This sign-in session was superseded. Start sign-in again.')
+  }
+  const childEnv = antigravityEnvironment(cwd, { ...process.env, ...networkEnv })
+  // Prevent the CLI from opening a browser window on headless/remote hosts;
+  // our desktop client opens the validated authorizationUrl directly.
+  delete childEnv.DISPLAY
+  delete childEnv.WAYLAND_DISPLAY
+
+  let proc: Bun.Subprocess<'pipe', 'pipe', 'pipe'>
+  try {
+    proc = Bun.spawn([binary, 'acp', '--login'], {
+      cwd,
+      env: childEnv,
+      stdin: 'pipe',
+      stdout: 'pipe',
+      stderr: 'pipe',
+      windowsHide: true,
+    })
+  } catch {
+    await rm(cwd, { recursive: true, force: true }).catch(() => {})
+    throw connectionError('Could not launch `agy acp --login`. Check your Antigravity CLI installation.')
+  }
+
+  let outputTail = ''
+  let stderrTail = ''
+  let resolveAuthUrl: ((parsed: { authorizationUrl: string; state: string }) => void) | undefined
+  let rejectAuthUrl: ((error: Error) => void) | undefined
+  const authUrlPromise = new Promise<{ authorizationUrl: string; state: string }>((resolve, reject) => {
+    resolveAuthUrl = resolve
+    rejectAuthUrl = reject
+  })
+
+  let flowRef: ActiveAntigravityLoginFlow | undefined
+
+  const drainStdout = (async () => {
+    const reader = proc.stdout.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    const inspectLine = (line: string) => {
+      const trimmed = line.trim()
+      if (!trimmed) return
+      outputTail = `${outputTail}\n${trimmed}`.slice(-4096)
+      if (flowRef) flowRef.outputTail = outputTail
+      if (resolveAuthUrl && trimmed.startsWith('https://accounts.google.com/')) {
+        const parsed = parseAntigravityAuthorizationUrl(trimmed)
+        if (parsed) {
+          const resolve = resolveAuthUrl
+          resolveAuthUrl = undefined
+          rejectAuthUrl = undefined
+          resolve(parsed)
+        }
+      }
+    }
+    try {
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        buffer += decoder.decode(value, { stream: true })
+        let newline: number
+        while ((newline = buffer.indexOf('\n')) >= 0) {
+          inspectLine(buffer.slice(0, newline))
+          buffer = buffer.slice(newline + 1)
+        }
+      }
+      const tail = buffer + decoder.decode()
+      if (tail) inspectLine(tail)
+    } catch {
+      // Stream closed during cancellation
+    } finally {
+      reader.releaseLock()
+    }
+  })()
+
+  const drainStderr = (async () => {
+    const text = await readStreamBounded(proc.stderr, 4096)
+    stderrTail = text
+    if (flowRef) flowRef.stderrTail = text
+  })()
+
+  const drained = Promise.allSettled([drainStdout, drainStderr])
+
+  void proc.exited.then(async (code) => {
+    await drained
+    if (rejectAuthUrl) {
+      const reject = rejectAuthUrl
+      resolveAuthUrl = undefined
+      rejectAuthUrl = undefined
+      const detail = sanitizeCliOutputTail(stderrTail) || sanitizeCliOutputTail(outputTail)
+      reject(new AntigravityError(
+        'ANTIGRAVITY_LOGIN_FAILED',
+        detail || `Antigravity CLI login exited early (code ${code}).`,
+      ))
+    }
+  })
+
+  const startupTimeoutMs = options?.startupTimeoutMs ?? LOGIN_STARTUP_TIMEOUT_MS
+  let startupTimer: ReturnType<typeof setTimeout> | undefined
+  let parsed: { authorizationUrl: string; state: string }
+  try {
+    parsed = await Promise.race([
+      authUrlPromise,
+      new Promise<never>((_, reject) => {
+        startupTimer = setTimeout(() => {
+          reject(new AntigravityError(
+            'ANTIGRAVITY_LOGIN_FAILED',
+            'Antigravity CLI did not produce a Google sign-in link in time.',
+          ))
+        }, startupTimeoutMs)
+      }),
+    ])
+  } catch (error) {
+    if (proc.exitCode === null) {
+      try { proc.kill() } catch { /* already exited */ }
+    }
+    await waitForSubprocessExit(proc)
+    await rm(cwd, { recursive: true, force: true }).catch(() => {})
+    throw error
+  } finally {
+    if (startupTimer) clearTimeout(startupTimer)
+  }
+
+  if (generation !== loginFlowGeneration) {
+    if (proc.exitCode === null) {
+      try { proc.kill() } catch { /* already exited */ }
+    }
+    await waitForSubprocessExit(proc)
+    await rm(cwd, { recursive: true, force: true }).catch(() => {})
+    throw new AntigravityError('ANTIGRAVITY_LOGIN_FLOW_EXPIRED', 'This sign-in session was superseded. Start sign-in again.')
+  }
+
+  const flowId = randomUUID()
+  const ttlMs = options?.ttlMs ?? LOGIN_FLOW_TTL_MS
+  const expiresAtMs = Date.now() + ttlMs
+  const expiresAt = new Date(expiresAtMs).toISOString()
+
+  const flow: ActiveAntigravityLoginFlow = {
+    flowId,
+    binary,
+    cwd,
+    authorizationUrl: parsed.authorizationUrl,
+    state: parsed.state,
+    expiresAtMs,
+    expiresAt,
+    proc,
+    completing: false,
+    outputTail,
+    stderrTail,
+    drained,
+    disposed: false,
+    timer: setTimeout(() => {
+      disposeActiveLoginFlow(flow)
+    }, ttlMs),
+  }
+  disposeActiveLoginFlow(activeLoginFlow)
+  flowRef = flow
+  activeLoginFlow = flow
+
+  return {
+    flowId,
+    authorizationUrl: parsed.authorizationUrl,
+    expiresAt,
+  }
+}
+
+export async function completeAntigravityLogin(
+  flowId: string,
+  rawCode: string,
+  options?: { completeTimeoutMs?: number },
+): Promise<{ antigravity: AntigravityStatus }> {
+  const flow = activeLoginFlow
+  if (!flow || flow.flowId !== flowId || flow.disposed || Date.now() >= flow.expiresAtMs) {
+    if (flow && Date.now() >= flow.expiresAtMs) disposeActiveLoginFlow(flow)
+    throw new AntigravityError('ANTIGRAVITY_LOGIN_FLOW_EXPIRED', 'This sign-in session has expired. Start sign-in again.')
+  }
+  if (flow.completing) {
+    throw new AntigravityError('ANTIGRAVITY_LOGIN_FAILED', 'Sign-in verification is already in progress.')
+  }
+
+  const validated = parseAntigravityLoginCode(rawCode, flow.state)
+  if (!validated) {
+    throw new AntigravityError(
+      'ANTIGRAVITY_LOGIN_INVALID_CODE',
+      'Paste the authorization code from the Antigravity page, or its full callback URL.',
+    )
+  }
+
+  flow.completing = true
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    flow.proc.stdin.write(`${validated}\n`)
+    await Promise.resolve(flow.proc.stdin.flush())
+    flow.proc.stdin.end()
+
+    const timeoutMs = options?.completeTimeoutMs ?? LOGIN_COMPLETE_TIMEOUT_MS
+    const exitCode = await Promise.race([
+      flow.proc.exited,
+      new Promise<'timeout'>(resolve => {
+        timer = setTimeout(() => resolve('timeout'), timeoutMs)
+      }),
+    ])
+
+    if (exitCode === 'timeout') {
+      throw new AntigravityError('ANTIGRAVITY_LOGIN_FAILED', 'Antigravity sign-in timed out while verifying the code.')
+    }
+    if (exitCode !== 0) {
+      await Promise.race([flow.drained, new Promise<void>(resolve => setTimeout(resolve, 500))])
+      const detail = sanitizeCliOutputTail(flow.stderrTail) || sanitizeCliOutputTail(flow.outputTail)
+      throw new AntigravityError(
+        'ANTIGRAVITY_LOGIN_FAILED',
+        detail || 'Antigravity CLI rejected the authorization code. Start sign-in again.',
+      )
+    }
+  } finally {
+    if (timer) clearTimeout(timer)
+    disposeActiveLoginFlow(flow)
+  }
+
+  invalidateAntigravityStatusCache()
+  const antigravity = await discoverAntigravity()
+  return { antigravity }
+}
+
+export function cancelAntigravityLogin(flowId?: string): { ok: true } {
+  if (!flowId) {
+    loginFlowGeneration += 1
+    disposeActiveLoginFlow(activeLoginFlow)
+    return { ok: true }
+  }
+  if (activeLoginFlow && activeLoginFlow.flowId === flowId) {
+    disposeActiveLoginFlow(activeLoginFlow)
+  }
+  return { ok: true }
+}
+
+export async function logoutAntigravity(options?: { exitTimeoutMs?: number }): Promise<AntigravityStatus> {
+  loginFlowGeneration += 1
+  disposeActiveLoginFlow(activeLoginFlow)
+
+  const binary = executable()
+  if (!binary) return report('not_installed')
+
+  const previousVersion = lastStatus?.binary === binary ? lastStatus.report.version : undefined
+  let networkEnv: Record<string, string>
+  try {
+    networkEnv = buildNetworkEnvironment(await loadNetworkSettings())
+  } catch {
+    throw connectionError('Check the network proxy in Settings before signing out of Antigravity CLI.')
+  }
+
+  const cwd = await mkdtemp(join(tmpdir(), 'cchaha-agy-logout-'))
+  const rpc = new AntigravityRpc(binary, ['acp', '--stdio'], cwd, { ...process.env, ...networkEnv })
+  try {
+    const init = await rpc.request('initialize', {
+      protocolVersion: 1,
+      clientInfo: ANTIGRAVITY_CLIENT_INFO,
+      clientCapabilities: {},
+    })
+    const version = acpObject(init.agentInfo)?.version
+    const resolvedVersion = typeof version === 'string' ? version : previousVersion
+    const authCaps = acpObject(acpObject(init.agentCapabilities)?.auth)
+    if (!authCaps || !('logout' in authCaps) || authCaps.logout === false || authCaps.logout === null) {
+      throw new AntigravityError(
+        'ANTIGRAVITY_UNSUPPORTED',
+        'This version of Antigravity CLI does not support signing out from ACP. Update the CLI and retry.',
+      )
+    }
+    await rpc.request('logout', {})
+    rpc.close()
+    await waitForSubprocessExit(rpc.proc, options?.exitTimeoutMs ?? DISCOVERY_EXIT_TIMEOUT_MS)
+
+    invalidateAntigravityStatusCache()
+    const next = report('login_required', resolvedVersion ? { version: resolvedVersion } : undefined)
+    lastStatus = { binary, report: next }
+    return next
+  } catch (error) {
+    rpc.close()
+    await waitForSubprocessExit(rpc.proc, options?.exitTimeoutMs ?? DISCOVERY_EXIT_TIMEOUT_MS)
+    throw error
+  } finally {
+    await rm(cwd, { recursive: true, force: true }).catch(() => {})
+  }
 }
