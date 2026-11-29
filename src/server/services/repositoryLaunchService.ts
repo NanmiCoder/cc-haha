@@ -108,6 +108,7 @@ export type PreparedSessionWorkspace = {
     worktreePath?: string
     worktreeBranch?: string
     worktreeSlug?: string
+    originalHeadCommit?: string | null
   }
 }
 
@@ -704,6 +705,8 @@ async function createDesktopWorktree(
   }
 
   await performPostCreationSetup(context.repoRoot, worktreePath)
+  registerCanonicalFilesystemAccessRoot(worktreePath)
+  const originalHeadCommit = branch.commit ?? context.headCommit ?? null
 
   return {
     workDir: worktreePath,
@@ -716,7 +719,68 @@ async function createDesktopWorktree(
       worktreePath,
       worktreeBranch: branchName,
       worktreeSlug: slug,
+      ...(originalHeadCommit ? { originalHeadCommit } : {}),
     },
+  }
+}
+
+/**
+ * Best-effort rollback for an isolated desktop worktree that was created for a
+ * session launch which failed or was cancelled before taking ownership.
+ * Strictly guards that both path and branch belong to managed desktop worktrees.
+ */
+export async function cleanupDesktopWorktree(
+  repoRoot: string,
+  worktreePath: string,
+  worktreeBranch?: string,
+): Promise<void> {
+  const resolvedRepoRoot = path.resolve(repoRoot)
+  const claudeDir = path.resolve(resolvedRepoRoot, '.claude')
+  const worktreesRoot = path.resolve(claudeDir, 'worktrees')
+  const resolvedWorktreePath = path.resolve(worktreePath)
+  const leafName = path.basename(resolvedWorktreePath)
+  if (path.dirname(resolvedWorktreePath) !== worktreesRoot || !leafName.startsWith('desktop-')) return
+
+  // Verify every managed segment (.claude, .claude/worktrees, leaf) is not a
+  // symlink/junction and that the canonical path stays inside the repository.
+  for (const managedPath of [claudeDir, worktreesRoot, resolvedWorktreePath]) {
+    const metadata = await fs.lstat(managedPath).catch((error) => {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return null
+      return 'error' as const
+    })
+    if (metadata === 'error' || metadata?.isSymbolicLink()) return
+  }
+
+  const canonicalRepoRoot = await fs.realpath(resolvedRepoRoot).catch(() => null)
+  if (!canonicalRepoRoot) return
+  let existingAncestor = resolvedWorktreePath
+  while (true) {
+    const canonicalAncestor = await fs.realpath(existingAncestor).catch((error) => {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return null
+      return 'error' as const
+    })
+    if (canonicalAncestor === 'error') return
+    if (canonicalAncestor !== null) {
+      if (!isSameOrInsidePath(canonicalRepoRoot, canonicalAncestor)) return
+      break
+    }
+    const parent = path.dirname(existingAncestor)
+    if (parent === existingAncestor) return
+    existingAncestor = parent
+  }
+
+  const removeResult = await runGit(
+    resolvedRepoRoot,
+    ['worktree', 'remove', '--force', resolvedWorktreePath],
+    WORKTREE_TIMEOUT_MS,
+  )
+  if (removeResult.code !== 0) {
+    await fs.rm(resolvedWorktreePath, { recursive: true, force: true }).catch(() => {})
+    await runGit(resolvedRepoRoot, ['worktree', 'prune'], GIT_TIMEOUT_MS).catch(() => {})
+  }
+
+  if (worktreeBranch && isDesktopWorktreeBranch(worktreeBranch)) {
+    await runGit(resolvedRepoRoot, ['branch', '-D', worktreeBranch], GIT_TIMEOUT_MS).catch(() => {})
   }
 }
 

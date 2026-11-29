@@ -52,7 +52,6 @@ import {
 import { Button, Callout, InlineError, Segmented, TextButton, goBack, useColors } from '../ui/kit'
 import { errorText } from '../ui/theme'
 import { TargetCard } from '../ui/newtask/TargetCard'
-import { toggleWorktree } from '../ui/newtask/whereModel'
 import { simulatedPhoneChrome } from '../ui/webChrome'
 
 const EXCLUDE_ANTIGRAVITY = [ANTIGRAVITY_PROVIDER_ID] as const
@@ -213,7 +212,7 @@ function NewTask({ hostId, initialDir }: { hostId: string; initialDir: string })
   const browserDisallowed = browser.available === false || (browser.available === true && !browser.enabled)
   const browserOn = browserUse && !lean && !browserDisallowed
   if (browserUse && browserDisallowed) setBrowserUse(false)
-  const effectiveWorktree = !isAntigravity && worktree
+  const effectiveWorktree = worktree
   const antigravityBlocked =
     isAntigravity &&
     (antigravity?.status === 'login_required' || antigravity?.status === 'error')
@@ -264,11 +263,6 @@ function NewTask({ hostId, initialDir }: { hostId: string; initialDir: string })
       antigravityRuntime.current = chosen
       setRuntime(chosen)
       setReferences((previous) => previous.filter(isComputerUseReference))
-      if (worktree) {
-        const reset = toggleWorktree(repo, branch, false)
-        setBranch(reset.branch)
-        setWorktree(false)
-      }
       if (!ANTIGRAVITY_PERMISSION_MODES.includes(mode)) changeMode('default')
       if (antigravityNeedsDiscovery(antigravity, { includeError: true }))
         void refreshAntigravityStatus()
@@ -477,7 +471,7 @@ function NewTask({ hostId, initialDir }: { hostId: string; initialDir: string })
                       ? (antigravity.error || '无法读取 Antigravity 状态，请点击刷新重试。')
                       : antigravity.status === 'unchecked' || refreshingAntigravity
                         ? '正在检测电脑端 Antigravity 状态与可用模型…'
-                        : `Antigravity ${antigravityStatusLabel(antigravity)}${antigravity.tier?.name ? ` · ${antigravity.tier.name}` : ''}${antigravity.version ? ` · v${antigravity.version}` : ''}（不支持新开工作树）`}
+                        : `Antigravity ${antigravityStatusLabel(antigravity)}${antigravity.tier?.name ? ` · ${antigravity.tier.name}` : ''}${antigravity.version ? ` · v${antigravity.version}` : ''}`}
                 </Text>
                 <Button
                   title={refreshingAntigravity ? '刷新中' : '刷新'}
@@ -569,7 +563,6 @@ function NewTask({ hostId, initialDir }: { hostId: string; initialDir: string })
         hostName={host?.name}
         busy={busy}
         onRetry={() => setRepoEpoch((value) => value + 1)}
-        worktreeSupported={!isAntigravity}
       />
     </SafeAreaView>
   )

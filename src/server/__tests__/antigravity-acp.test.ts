@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { existsSync } from 'node:fs'
 import { appendFile, chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -5874,6 +5875,343 @@ describe('Antigravity ACP server core & integration', () => {
 
       parent.ws.close()
       child.ws.close()
+    } finally {
+      await conversationService.stopAllSessionsAndWait(2_000)
+      server.stop(true)
+    }
+  }, 25_000)
+
+  test('materializes an isolated Git worktree for Antigravity ACP on first turn, broadcasts init cwd, and resumes in the same worktree without overwriting repository.worktree', async () => {
+    const fake = await installFakeAgy(sandboxDir, 'v1518')
+    process.env.PATH = `${fake.binDir}:/usr/bin:/bin`
+    const repoDir = await realpath(await mkdtemp(join(sandboxDir, 'ws-agy-worktree-repo-')))
+    const git = (...args: string[]) => Bun.spawnSync(['git', ...args], {
+      cwd: repoDir,
+      env: { ...process.env, GIT_CONFIG_GLOBAL: join(sandboxDir, 'empty-gitconfig'), GIT_CONFIG_NOSYSTEM: '1' },
+      stdout: 'pipe',
+      stderr: 'pipe',
+    })
+    expect(git('init', '--quiet', '--initial-branch=main').exitCode).toBe(0)
+    await writeFile(join(repoDir, 'README.md'), 'hello\n', 'utf8')
+    expect(git('add', 'README.md').exitCode).toBe(0)
+    expect(git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--quiet', '-m', 'init').exitCode).toBe(0)
+    const headSha = git('rev-parse', 'HEAD').stdout.toString().trim()
+
+    const server = startServer(0, '127.0.0.1')
+    const baseUrl = `http://127.0.0.1:${server.port}`
+    const wsBaseUrl = `ws://127.0.0.1:${server.port}`
+
+    const openWs = async (sessionId: string) => {
+      const ws = new WebSocket(`${wsBaseUrl}/ws/${sessionId}`)
+      const received: ServerMessage[] = []
+      ws.onmessage = (e) => received.push(JSON.parse(String(e.data)) as ServerMessage)
+      await new Promise<void>((resolve, reject) => {
+        ws.onopen = () => resolve()
+        ws.onerror = () => reject(new Error(`WS failed for ${sessionId}`))
+      })
+      await waitUntil(() => received.some(m => m.type === 'connected'))
+      return { ws, received }
+    }
+
+    try {
+      const createRes = await fetch(`${baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          workDir: repoDir,
+          repository: { branch: 'main', worktree: true },
+          launchProviderId: ANTIGRAVITY_PROVIDER_ID,
+          providerId: ANTIGRAVITY_PROVIDER_ID,
+          modelId: 'gemini-4-neon',
+          effortLevel: 'high',
+        }),
+      })
+      expect(createRes.status).toBe(201)
+      const { sessionId } = await createRes.json() as { sessionId: string }
+
+      // Deferred materialization: worktree does not exist yet before the first turn.
+      const preLaunchInfo = await sessionService.getSessionLaunchInfo(sessionId)
+      expect(preLaunchInfo?.workDir).toBe(repoDir)
+      expect(preLaunchInfo?.repository?.worktree).toBe(true)
+      const plannedWorktreePath = preLaunchInfo!.repository!.worktreePath!
+      expect(existsSync(plannedWorktreePath)).toBe(false)
+
+      // First turn materializes the worktree and launches `agy acp` inside it.
+      const client = await openWs(sessionId)
+      client.ws.send(JSON.stringify({ type: 'user_message', content: 'Hello from worktree' }))
+      await waitUntil(() => client.received.some(m => m.type === 'message_complete'))
+
+      expect(existsSync(plannedWorktreePath)).toBe(true)
+      const initNotif = client.received.find(
+        m => m.type === 'system_notification' && m.subtype === 'init',
+      ) as { data?: { cwd?: string } } | undefined
+      expect(initNotif?.data?.cwd).toBe(plannedWorktreePath)
+
+      const wireAfterTurn1 = await fake.readWire()
+      const newCall = wireAfterTurn1.find(frame => frame.method === 'session/new')
+      expect((newCall?.params as { cwd?: string } | undefined)?.cwd).toBe(plannedWorktreePath)
+
+      const postTurn1Info = await sessionService.getSessionLaunchInfo(sessionId)
+      expect(postTurn1Info?.workDir).toBe(plannedWorktreePath)
+      expect(postTurn1Info?.repository).toMatchObject({
+        repoRoot: repoDir,
+        branch: 'main',
+        worktree: true,
+        worktreePath: plannedWorktreePath,
+      })
+      expect(postTurn1Info?.worktreeSession).toMatchObject({
+        originalCwd: repoDir,
+        worktreePath: plannedWorktreePath,
+        originalBranch: 'main',
+        originalHeadCommit: headSha,
+        sessionId,
+      })
+
+      // Old placeholder in original repo projectDir must be removed; only worktree transcript survives.
+      const gitInfoRes = await fetch(`${baseUrl}/api/sessions/${encodeURIComponent(sessionId)}/git-info`)
+      expect(gitInfoRes.status).toBe(200)
+      const gitInfo = await gitInfoRes.json() as {
+        branch: string | null
+        workDir: string
+        worktree: { enabled: boolean; path: string | null; sourceWorkDir: string | null } | null
+      }
+      expect(gitInfo.workDir).toBe(plannedWorktreePath)
+      expect(gitInfo.branch).toBe('main')
+      expect(gitInfo.worktree).toMatchObject({
+        enabled: true,
+        path: plannedWorktreePath,
+        sourceWorkDir: repoDir,
+      })
+
+      const listRes = await fetch(`${baseUrl}/api/sessions?includeEmpty=true`)
+      expect(listRes.status).toBe(200)
+      const listBody = await listRes.json() as { sessions: Array<{ id: string; projectRoot?: string; workDir?: string }> }
+      const listed = listBody.sessions.find(s => s.id === sessionId)
+      expect(listed?.workDir).toBe(plannedWorktreePath)
+      expect(listed?.projectRoot).toBe(repoDir)
+
+      // Stop the ACP process and send Turn 2 -> resumes in the same worktree without resetting repository.worktree.
+      await conversationService.stopSessionAndWait(sessionId, 2_000, { requireExit: true })
+      const completesBeforeTurn2 = client.received.filter(m => m.type === 'message_complete').length
+      client.ws.send(JSON.stringify({ type: 'user_message', content: 'Resume in same worktree' }))
+      await waitUntil(() => client.received.filter(m => m.type === 'message_complete').length > completesBeforeTurn2)
+
+      const wireAfterTurn2 = await fake.readWire()
+      const resumeCall = wireAfterTurn2.find(frame => frame.method === 'session/resume')
+      expect((resumeCall?.params as { cwd?: string } | undefined)?.cwd).toBe(plannedWorktreePath)
+
+      const postResumeInfo = await sessionService.getSessionLaunchInfo(sessionId)
+      expect(postResumeInfo?.workDir).toBe(plannedWorktreePath)
+      expect(postResumeInfo?.repository?.worktree).toBe(true)
+      expect(postResumeInfo?.worktreeSession?.worktreePath).toBe(plannedWorktreePath)
+
+      client.ws.close()
+    } finally {
+      await conversationService.stopAllSessionsAndWait(2_000)
+      server.stop(true)
+    }
+  }, 25_000)
+
+  test('rolls back a newly created Antigravity worktree when ACP startup fails so retrying succeeds cleanly', async () => {
+    const fake = await installFakeAgy(sandboxDir, 'rpc-login')
+    process.env.PATH = `${fake.binDir}:/usr/bin:/bin`
+    const repoDir = await realpath(await mkdtemp(join(sandboxDir, 'ws-agy-wt-rollback-')))
+    const git = (...args: string[]) => Bun.spawnSync(['git', ...args], {
+      cwd: repoDir,
+      env: { ...process.env, GIT_CONFIG_GLOBAL: join(sandboxDir, 'empty-gitconfig'), GIT_CONFIG_NOSYSTEM: '1' },
+      stdout: 'pipe',
+      stderr: 'pipe',
+    })
+    expect(git('init', '--quiet', '--initial-branch=main').exitCode).toBe(0)
+    await writeFile(join(repoDir, 'README.md'), 'hello\n', 'utf8')
+    expect(git('add', 'README.md').exitCode).toBe(0)
+    expect(git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--quiet', '-m', 'init').exitCode).toBe(0)
+
+    const server = startServer(0, '127.0.0.1')
+    const baseUrl = `http://127.0.0.1:${server.port}`
+    const wsBaseUrl = `ws://127.0.0.1:${server.port}`
+
+    const openWs = async (sessionId: string) => {
+      const ws = new WebSocket(`${wsBaseUrl}/ws/${sessionId}`)
+      const received: ServerMessage[] = []
+      ws.onmessage = (e) => received.push(JSON.parse(String(e.data)) as ServerMessage)
+      await new Promise<void>((resolve, reject) => {
+        ws.onopen = () => resolve()
+        ws.onerror = () => reject(new Error(`WS failed for ${sessionId}`))
+      })
+      await waitUntil(() => received.some(m => m.type === 'connected'))
+      return { ws, received }
+    }
+
+    try {
+      const createRes = await fetch(`${baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          workDir: repoDir,
+          repository: { branch: 'main', worktree: true },
+          launchProviderId: ANTIGRAVITY_PROVIDER_ID,
+          providerId: ANTIGRAVITY_PROVIDER_ID,
+          modelId: 'gemini-4-neon',
+        }),
+      })
+      expect(createRes.status).toBe(201)
+      const { sessionId } = await createRes.json() as { sessionId: string }
+      const planned = (await sessionService.getSessionLaunchInfo(sessionId))!.repository!
+
+      const client = await openWs(sessionId)
+      client.ws.send(JSON.stringify({ type: 'user_message', content: 'First try before login' }))
+      await waitUntil(() => client.received.some(m => m.type === 'error' && m.code === 'ANTIGRAVITY_LOGIN_REQUIRED'))
+
+      // Failed startup must roll back the worktree directory and temporary branch.
+      expect(existsSync(planned.worktreePath!)).toBe(false)
+      expect(git('branch', '--list', planned.worktreeBranch!).stdout.toString().trim()).toBe('')
+      const afterFailInfo = await sessionService.getSessionLaunchInfo(sessionId)
+      expect(afterFailInfo?.workDir).toBe(repoDir)
+      expect(afterFailInfo?.repository?.worktree).toBe(true)
+
+      // After signing in, retrying the same session cleanly creates the worktree and completes.
+      await writeFile(fake.modeFile, 'v1518', 'utf8')
+      client.ws.send(JSON.stringify({ type: 'user_message', content: 'Retry after login' }))
+      await waitUntil(() => client.received.some(m => m.type === 'message_complete'))
+
+      expect(existsSync(planned.worktreePath!)).toBe(true)
+      const afterRetryInfo = await sessionService.getSessionLaunchInfo(sessionId)
+      expect(afterRetryInfo?.workDir).toBe(planned.worktreePath)
+      expect(afterRetryInfo?.worktreeSession?.worktreePath).toBe(planned.worktreePath)
+
+      client.ws.close()
+    } finally {
+      await conversationService.stopAllSessionsAndWait(2_000)
+      server.stop(true)
+    }
+  }, 25_000)
+
+  test('allows set_runtime_config to switch an empty worktree session to Antigravity before first turn', async () => {
+    const fake = await installFakeAgy(sandboxDir, 'v1518')
+    process.env.PATH = `${fake.binDir}:/usr/bin:/bin`
+    const repoDir = await realpath(await mkdtemp(join(sandboxDir, 'ws-agy-wt-switch-')))
+    const git = (...args: string[]) => Bun.spawnSync(['git', ...args], {
+      cwd: repoDir,
+      env: { ...process.env, GIT_CONFIG_GLOBAL: join(sandboxDir, 'empty-gitconfig'), GIT_CONFIG_NOSYSTEM: '1' },
+      stdout: 'pipe',
+      stderr: 'pipe',
+    })
+    expect(git('init', '--quiet', '--initial-branch=main').exitCode).toBe(0)
+    await writeFile(join(repoDir, 'README.md'), 'hello\n', 'utf8')
+    expect(git('add', 'README.md').exitCode).toBe(0)
+    expect(git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--quiet', '-m', 'init').exitCode).toBe(0)
+
+    const server = startServer(0, '127.0.0.1')
+    const baseUrl = `http://127.0.0.1:${server.port}`
+    const wsBaseUrl = `ws://127.0.0.1:${server.port}`
+
+    try {
+      const createRes = await fetch(`${baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          workDir: repoDir,
+          repository: { branch: 'main', worktree: true },
+        }),
+      })
+      expect(createRes.status).toBe(201)
+      const { sessionId } = await createRes.json() as { sessionId: string }
+
+      const ws = new WebSocket(`${wsBaseUrl}/ws/${sessionId}`)
+      const received: ServerMessage[] = []
+      ws.onmessage = (e) => received.push(JSON.parse(String(e.data)) as ServerMessage)
+      await new Promise<void>((resolve, reject) => {
+        ws.onopen = () => resolve()
+        ws.onerror = () => reject(new Error(`WS failed for ${sessionId}`))
+      })
+      await waitUntil(() => received.some(m => m.type === 'connected'))
+
+      ws.send(JSON.stringify({
+        type: 'set_runtime_config',
+        providerId: ANTIGRAVITY_PROVIDER_ID,
+        modelId: 'gemini-4-neon',
+        effortLevel: 'high',
+      }))
+      await waitUntil(() => received.some(m => m.type === 'runtime_config_applied' && m.providerId === ANTIGRAVITY_PROVIDER_ID))
+      expect(received.filter(m => m.type === 'error')).toEqual([])
+
+      ws.send(JSON.stringify({ type: 'user_message', content: 'Switched to Antigravity in worktree' }))
+      await waitUntil(() => received.some(m => m.type === 'message_complete'))
+
+      const launchInfo = await sessionService.getSessionLaunchInfo(sessionId)
+      expect(launchInfo?.runtimeProviderId).toBe(ANTIGRAVITY_PROVIDER_ID)
+      expect(launchInfo?.repository?.worktree).toBe(true)
+      expect(launchInfo?.workDir).toBe(launchInfo?.repository?.worktreePath)
+      expect(existsSync(launchInfo!.workDir)).toBe(true)
+
+      ws.close()
+    } finally {
+      await conversationService.stopAllSessionsAndWait(2_000)
+      server.stop(true)
+    }
+  }, 25_000)
+
+  test('cleans up worktree, temporary branch, live process, and jsonl when a worktree session is deleted mid-startup', async () => {
+    const fake = await installFakeAgy(sandboxDir, 'slow-new')
+    process.env.PATH = `${fake.binDir}:/usr/bin:/bin`
+    const repoDir = await realpath(await mkdtemp(join(sandboxDir, 'ws-agy-wt-delete-race-')))
+    const git = (...args: string[]) => Bun.spawnSync(['git', ...args], {
+      cwd: repoDir,
+      env: { ...process.env, GIT_CONFIG_GLOBAL: join(sandboxDir, 'empty-gitconfig'), GIT_CONFIG_NOSYSTEM: '1' },
+      stdout: 'pipe',
+      stderr: 'pipe',
+    })
+    expect(git('init', '--quiet', '--initial-branch=main').exitCode).toBe(0)
+    await writeFile(join(repoDir, 'README.md'), 'hello\n', 'utf8')
+    expect(git('add', 'README.md').exitCode).toBe(0)
+    expect(git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--quiet', '-m', 'init').exitCode).toBe(0)
+
+    const server = startServer(0, '127.0.0.1')
+    const baseUrl = `http://127.0.0.1:${server.port}`
+    const wsBaseUrl = `ws://127.0.0.1:${server.port}`
+
+    try {
+      const createRes = await fetch(`${baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          workDir: repoDir,
+          repository: { branch: 'main', worktree: true },
+          launchProviderId: ANTIGRAVITY_PROVIDER_ID,
+          providerId: ANTIGRAVITY_PROVIDER_ID,
+          modelId: 'gemini-4-neon',
+        }),
+      })
+      expect(createRes.status).toBe(201)
+      const { sessionId } = await createRes.json() as { sessionId: string }
+      const planned = (await sessionService.getSessionLaunchInfo(sessionId))!.repository!
+
+      const ws = new WebSocket(`${wsBaseUrl}/ws/${sessionId}`)
+      const received: ServerMessage[] = []
+      ws.onmessage = (e) => received.push(JSON.parse(String(e.data)) as ServerMessage)
+      await new Promise<void>((resolve, reject) => {
+        ws.onopen = () => resolve()
+        ws.onerror = () => reject(new Error(`WS failed for ${sessionId}`))
+      })
+      await waitUntil(() => received.some(m => m.type === 'connected'))
+
+      ws.send(JSON.stringify({ type: 'user_message', content: 'Delete me while starting' }))
+      // Wait until the physical worktree has been created while session/new is still in flight.
+      await waitUntil(() => existsSync(planned.worktreePath!))
+
+      const delRes = await fetch(`${baseUrl}/api/sessions/${encodeURIComponent(sessionId)}`, {
+        method: 'DELETE',
+      })
+      expect(delRes.status).toBe(200)
+
+      // Once startup settles, no live session, worktree directory, branch, or session file may remain.
+      await waitUntil(() => !existsSync(planned.worktreePath!), 10_000)
+      expect(conversationService.hasSession(sessionId)).toBe(false)
+      expect(git('branch', '--list', planned.worktreeBranch!).stdout.toString().trim()).toBe('')
+      expect(await sessionService.getSessionLaunchInfo(sessionId)).toBeNull()
+
+      ws.close()
     } finally {
       await conversationService.stopAllSessionsAndWait(2_000)
       server.stop(true)

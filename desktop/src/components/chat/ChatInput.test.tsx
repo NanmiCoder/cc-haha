@@ -2552,6 +2552,71 @@ describe('ChatInput file mentions', () => {
       .toBe('/repo/.claude/worktrees/desktop-feature-a-12345678')
   })
 
+  it('starts an empty Antigravity session inside an isolated worktree without stripping worktree=true', async () => {
+    mocks.create.mockResolvedValueOnce({
+      sessionId: 'created-agy-worktree',
+      workDir: '/repo',
+    })
+    mocks.list.mockImplementationOnce(() => new Promise(() => {}))
+    useSessionStore.setState({
+      sessions: [{
+        id: sessionId,
+        title: 'Project',
+        createdAt: '2026-05-01T00:00:00.000Z',
+        modifiedAt: '2026-05-01T00:00:00.000Z',
+        messageCount: 0,
+        projectPath: '/repo',
+        workDir: '/repo',
+        workDirExists: true,
+        runtimeProviderId: 'antigravity-acp',
+        runtimeModelId: 'gemini-3.8-pro',
+      }],
+      activeSessionId: sessionId,
+    })
+    useChatStore.setState({
+      sessions: {
+        [sessionId]: {
+          messages: [],
+          chatState: 'idle',
+          connectionState: 'connected',
+          streamingText: '',
+          streamingToolInput: '',
+          activeToolUseId: null,
+          activeToolName: null,
+          activeThinkingId: null,
+          pendingPermission: null,
+          pendingComputerUsePermission: null,
+          tokenUsage: { input_tokens: 0, output_tokens: 0 },
+          streamingResponseChars: 0,
+          elapsedSeconds: 0,
+          statusVerb: '',
+          slashCommands: [],
+          agentTaskNotifications: {},
+          elapsedTimer: null,
+        },
+      },
+    })
+
+    render(<ChatInput variant="hero" />)
+
+    await openBranchList()
+    fireEvent.click(await screen.findByRole('option', { name: /feature\/a/ }))
+    fireEvent.click(await screen.findByRole('menuitemradio', { name: /Isolated worktree/ }))
+    expect(await screen.findByText('Isolated')).toBeInTheDocument()
+    setComposerText('run agy in worktree', 19)
+    fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+
+    await waitFor(() => {
+      expect(mocks.create).toHaveBeenCalledWith(expect.objectContaining({
+        workDir: '/repo',
+        repository: { branch: 'feature/a', worktree: true },
+        launchProviderId: 'antigravity-acp',
+        providerId: 'antigravity-acp',
+        modelId: 'gemini-3.8-pro',
+      }))
+    })
+  })
+
   it('keeps an isolated worktree choice scoped to its empty session across tab switches and remounts', async () => {
     const otherSessionId = 'other-empty-session'
     const baseChatState = useChatStore.getState().sessions[sessionId]!

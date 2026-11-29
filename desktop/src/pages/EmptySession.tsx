@@ -415,7 +415,6 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
           runtimeStore.setSelection(DRAFT_RUNTIME_SELECTION_KEY, nextSelection)
         }
       }
-      if (useWorktree) setUseWorktree(false)
       if (selectedAgentProfile === 'lean') setAgentProfile('standard')
       if (antigravity?.status === 'unchecked' && typeof providersApi.discoverAntigravity === 'function') {
         void discoverAntigravity().catch(() => {})
@@ -427,7 +426,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
         runtimeStore.clearSelection(DRAFT_RUNTIME_SELECTION_KEY)
       }
     }
-  }, [antigravity, discoverAntigravity, isAntigravity, selectedAgentProfile, useWorktree])
+  }, [antigravity, discoverAntigravity, isAntigravity, selectedAgentProfile])
   const referenceProviderId = mentionProviderId(draftRuntimeSelection)
   const referenceContext = `${workDir}\0${referenceProviderId ?? ''}\0${agentProfile}`
   const referenceCurrent = referenceState?.context === referenceContext ? referenceState : null
@@ -899,7 +898,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
         workDir || undefined,
         {
           ...(launchBranch
-            ? { repository: { branch: launchBranch, worktree: isAntigravity ? false : useWorktree } }
+            ? { repository: { branch: launchBranch, worktree: useWorktree } }
             : {}),
           permissionMode: draftPermissionMode,
           ...(isLean && !isAntigravity ? { agentProfile } : {}),
@@ -1935,7 +1934,6 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
               useWorktree={useWorktree}
               onUseWorktreeChange={setUseWorktree}
               onLaunchReadyChange={setRepositoryLaunchReady}
-              worktreeSupported={!isAntigravity}
               disabled={isSubmitting}
               visible={visible}
               placement="toolbar"
@@ -1965,7 +1963,6 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
               useWorktree={useWorktree}
               onUseWorktreeChange={setUseWorktree}
               onLaunchReadyChange={setRepositoryLaunchReady}
-              worktreeSupported={!isAntigravity}
               disabled={isSubmitting}
               visible={visible}
             />

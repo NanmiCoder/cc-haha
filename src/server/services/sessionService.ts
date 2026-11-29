@@ -240,6 +240,8 @@ type SessionMetadataPatch = {
   customTitle?: string | null
   additionalDirectories?: string[]
   repository?: PreparedSessionWorkspace['repository']
+  worktreeSession?: PersistedWorktreeSession | null
+  removeOldPlaceholders?: boolean
   permissionMode?: string
   runtimeProviderId?: string | null
   runtimeModelId?: string
@@ -1296,6 +1298,13 @@ export class SessionService {
     if (
       JSON.stringify(launchInfo.repository ?? null) !==
       JSON.stringify(metadata.repository ?? null)
+    ) {
+      return false
+    }
+    if (
+      metadata.worktreeSession !== undefined &&
+      JSON.stringify(launchInfo.worktreeSession ?? null) !==
+        JSON.stringify(metadata.worktreeSession ?? null)
     ) {
       return false
     }
@@ -5289,13 +5298,8 @@ export class SessionService {
   ): Promise<{ sessionId: string; workDir: string; agentProfile: 'standard' | 'lean' }> {
     if (agentProfile === 'lean' && permissionMode === 'plan') throw new Error('Plan mode is unavailable in lean sessions. Choose another permission mode.')
     const effectiveProviderId = runtimeOptions?.providerId ?? runtimeOptions?.launchProviderId
-    if (effectiveProviderId === ANTIGRAVITY_PROVIDER_ID) {
-      if (agentProfile === 'lean') {
-        throw new ApiError(400, 'Antigravity is unavailable in lean sessions.', 'ANTIGRAVITY_UNSUPPORTED')
-      }
-      if (repositoryOptions?.worktree) {
-        throw new ApiError(400, 'Antigravity does not support worktree sessions. Choose the current checkout or switch providers.', 'ANTIGRAVITY_UNSUPPORTED')
-      }
+    if (effectiveProviderId === ANTIGRAVITY_PROVIDER_ID && agentProfile === 'lean') {
+      throw new ApiError(400, 'Antigravity is unavailable in lean sessions.', 'ANTIGRAVITY_UNSUPPORTED')
     }
     // Default to user home directory when no workDir specified
     const persist = this.shouldPersistSession()
@@ -5388,22 +5392,31 @@ export class SessionService {
   }
 
   /**
-   * Delete a session's JSONL file.
+   * Delete a session's JSONL file(s).
    */
   async deleteSession(sessionId: string): Promise<void> {
-    const found = await this.findSessionFile(sessionId)
-    if (!found && !this.memoryLaunchInfo.has(this.memorySessionKey(sessionId)) &&
-      !this.knownSessionKeys.has(this.memorySessionKey(sessionId))) {
-      throw ApiError.notFound(`Session not found: ${sessionId}`)
-    }
+    await this.withSessionMetadataMutation(sessionId, async () => {
+      const matches = await this.findSessionFiles(sessionId)
+      const memKey = this.memorySessionKey(sessionId)
+      if (matches.length === 0 && !this.memoryLaunchInfo.has(memKey) &&
+        !this.knownSessionKeys.has(memKey)) {
+        throw ApiError.notFound(`Session not found: ${sessionId}`)
+      }
 
-    if (found) await fs.unlink(found.filePath)
-    this.knownSessionKeys.delete(this.memorySessionKey(sessionId))
-    this.memoryLaunchInfo.delete(this.memorySessionKey(sessionId))
-    this.privateTitles.delete(this.memorySessionKey(sessionId))
-    this.antigravityAppendTargets.delete(this.memorySessionKey(sessionId))
-    if (found) this.sessionListSummaryCache.delete(found.filePath)
-    this.invalidateSessionListCache()
+      for (const match of matches) {
+        try {
+          await fs.unlink(match.filePath)
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error
+        }
+        this.sessionListSummaryCache.delete(match.filePath)
+      }
+      this.knownSessionKeys.delete(memKey)
+      this.memoryLaunchInfo.delete(memKey)
+      this.privateTitles.delete(memKey)
+      this.antigravityAppendTargets.delete(memKey)
+      this.invalidateSessionListCache()
+    })
   }
 
   async deleteSessions(sessionIds: string[]): Promise<DeleteSessionsResult> {
@@ -5596,11 +5609,20 @@ export class SessionService {
   }
 
   async deleteSessionFile(sessionId: string): Promise<void> {
-    const found = await this.findSessionFile(sessionId)
-    if (!found) return
-    await fs.unlink(found.filePath)
-    this.antigravityAppendTargets.delete(this.memorySessionKey(sessionId))
-    this.invalidateSessionListCache()
+    await this.withSessionMetadataMutation(sessionId, async () => {
+      const matches = await this.findSessionFiles(sessionId)
+      if (matches.length === 0) return
+      for (const match of matches) {
+        try {
+          await fs.unlink(match.filePath)
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error
+        }
+        this.sessionListSummaryCache.delete(match.filePath)
+      }
+      this.antigravityAppendTargets.delete(this.memorySessionKey(sessionId))
+      this.invalidateSessionListCache()
+    })
   }
 
   async clearSessionTranscript(
@@ -5912,6 +5934,7 @@ export class SessionService {
         workDir: normalizedWorkDir, projectDir,
         filePath: path.join(this.getProjectsDir(), projectDir, `${sessionId}.jsonl`),
         ...(metadata.repository ? { repository: metadata.repository } : {}),
+        ...(metadata.worktreeSession !== undefined ? { worktreeSession: metadata.worktreeSession } : {}),
         ...(metadata.customTitle ? { customTitle: metadata.customTitle } : {}),
         ...(metadata.permissionMode && VALID_SESSION_PERMISSION_MODES.has(metadata.permissionMode)
           ? { permissionMode: metadata.permissionMode } : {}),
@@ -6016,7 +6039,8 @@ export class SessionService {
 
     await fs.mkdir(path.dirname(targetFilePath), { recursive: true })
 
-    await this.appendJsonlEntry(targetFilePath, {
+    const now = new Date().toISOString()
+    const entriesToAppend: Record<string, unknown>[] = [{
       type: 'session-meta',
       isMeta: true,
       workDir: normalizedWorkDir,
@@ -6038,16 +6062,38 @@ export class SessionService {
         ? { effortLevel: metadata.effortLevel }
         : {}),
       ...(typeof metadata.openAIFastMode === 'boolean' ? { openAIFastMode: metadata.openAIFastMode } : {}),
-      timestamp: new Date().toISOString(),
-    })
+      timestamp: now,
+    }]
 
-    if (customTitle && this.canPersistTitle(sessionId, customTitle)) {
-      await this.appendJsonlEntry(targetFilePath, {
+    if (metadata.worktreeSession !== undefined) {
+      entriesToAppend.push({
+        type: 'worktree-state',
+        sessionId,
+        worktreeSession: metadata.worktreeSession,
+        timestamp: now,
+      })
+    }
+
+    const persistCustomTitle = Boolean(customTitle && this.canPersistTitle(sessionId, customTitle))
+    if (persistCustomTitle && customTitle) {
+      entriesToAppend.push({
         type: 'custom-title',
         customTitle,
-        timestamp: new Date().toISOString(),
+        timestamp: now,
       })
+    }
+
+    await fs.appendFile(
+      targetFilePath,
+      entriesToAppend.map(entry => JSON.stringify(entry) + '\n').join(''),
+      'utf-8',
+    )
+
+    if (persistCustomTitle && customTitle) {
       this.syncIndexedSessionTitle(sessionId, customTitle)
+    }
+    if (metadata.removeOldPlaceholders) {
+      await this.deletePlaceholderSessionFilesUnlocked(sessionId, normalizedWorkDir).catch(() => {})
     }
     this.invalidateSessionListCache()
   }

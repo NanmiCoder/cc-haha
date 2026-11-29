@@ -4325,19 +4325,48 @@ describe('Sessions API', () => {
     )
   })
 
-  it('POST /api/sessions accepts Antigravity with additional directories, modelId, effortLevel, and rejects worktree', async () => {
+  it('POST /api/sessions accepts Antigravity with additional directories, modelId, effortLevel, and isolated worktree', async () => {
     const workDir = await fs.realpath(await fs.mkdtemp(path.join(tmpDir, 'agy-project-')))
     const extraDir = await fs.realpath(await fs.mkdtemp(path.join(tmpDir, 'agy-extra-')))
     const preferences = new DesktopUiPreferencesService()
     await preferences.updateProjectDirectories({ workDir, additionalDirectories: [extraDir] })
 
-    const rejectedWorktree = await fetch(`${baseUrl}/api/sessions`, {
+    const nonGitWorktree = await fetch(`${baseUrl}/api/sessions`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ workDir, providerId: 'antigravity-acp', useWorktree: true }),
     })
-    expect(rejectedWorktree.status).toBe(400)
-    expect(await rejectedWorktree.json()).toMatchObject({ error: 'ANTIGRAVITY_UNSUPPORTED' })
+    expect(nonGitWorktree.status).toBe(400)
+    expect(await nonGitWorktree.json()).toMatchObject({ error: 'REPOSITORY_NOT_GIT' })
+
+    const gitRepo = await fs.realpath(await fs.mkdtemp(path.join(tmpDir, 'agy-git-project-')))
+    git(gitRepo, 'init', '-b', 'main')
+    git(gitRepo, 'config', 'user.email', 'test@example.com')
+    git(gitRepo, 'config', 'user.name', 'Test User')
+    await fs.writeFile(path.join(gitRepo, 'README.md'), 'hello\n', 'utf-8')
+    git(gitRepo, 'add', 'README.md')
+    git(gitRepo, 'commit', '-m', 'init')
+
+    const acceptedWorktree = await fetch(`${baseUrl}/api/sessions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        workDir: gitRepo,
+        providerId: 'antigravity-acp',
+        modelId: 'gemini-3.8-flash',
+        useWorktree: true,
+      }),
+    })
+    expect(acceptedWorktree.status).toBe(201)
+    const { sessionId: worktreeSessionId } = await acceptedWorktree.json() as { sessionId: string }
+    const worktreeLaunchInfo = await sessionService.getSessionLaunchInfo(worktreeSessionId)
+    expect(worktreeLaunchInfo?.runtimeProviderId).toBe('antigravity-acp')
+    expect(worktreeLaunchInfo?.workDir).toBe(gitRepo)
+    expect(worktreeLaunchInfo?.repository).toMatchObject({
+      repoRoot: gitRepo,
+      branch: 'main',
+      worktree: true,
+    })
 
     const rejectedNonString = await fetch(`${baseUrl}/api/sessions`, {
       method: 'POST',

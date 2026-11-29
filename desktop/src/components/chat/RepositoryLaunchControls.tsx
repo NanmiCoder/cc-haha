@@ -67,7 +67,7 @@ type Props = {
   branchAutomatic?: boolean
   /** Reports whether the branch now held is one chosen on its own, so a parent can keep `branchAutomatic`. */
   onBranchAutomaticChange?: (automatic: boolean) => void
-  /** False for engines that do not support isolated Git worktrees (e.g. Antigravity ACP). */
+  /** False for engines that do not support isolated Git worktrees. */
   worktreeSupported?: boolean
 }
 

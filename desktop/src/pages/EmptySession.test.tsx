@@ -3111,7 +3111,7 @@ describe('EmptySession', () => {
       expect(screen.queryByRole('radiogroup', { name: 'Agent engine' })).not.toBeInTheDocument()
     })
 
-    it('switches to Antigravity on desktop, isolates model/permission/slash controls, hides worktree, and launches with antigravity-acp', async () => {
+    it('switches to Antigravity on desktop, isolates model/permission/slash controls, supports isolated worktree, and launches with antigravity-acp', async () => {
       useProviderStore.setState({
         antigravity: readyAntigravity,
         antigravityEnabled: true,
@@ -3144,14 +3144,15 @@ describe('EmptySession', () => {
       expect(screen.queryByText('/btw')).not.toBeInTheDocument()
       expect(screen.queryByText('/doctor')).not.toBeInTheDocument()
 
-      // Location menu keeps Branch while hiding Worktree radio cards
+      // Location menu exposes both Branch and Worktree radio cards for Antigravity
       await openLaunchMenu()
       const locMenu = await screen.findByRole('menu', { name: 'Location' })
       expect(await within(locMenu).findByRole('menuitem', { name: /Branch/ })).toBeInTheDocument()
-      expect(within(locMenu).queryAllByRole('menuitemradio')).toHaveLength(0)
-      fireEvent.keyDown(document, { key: 'Escape' })
+      const isolatedCard = within(locMenu).getByRole('menuitemradio', { name: /Isolated worktree/ })
+      expect(isolatedCard).toBeInTheDocument()
+      fireEvent.click(isolatedCard)
 
-      // Submitting launches session with Antigravity provider & model
+      // Submitting launches session with Antigravity provider, model, and isolated worktree
       setComposerText('Audit the ACP bridge', 20)
       const runButton = screen.getByRole('button', { name: 'Run' })
       await waitFor(() => expect(runButton).not.toBeDisabled())
@@ -3164,7 +3165,7 @@ describe('EmptySession', () => {
           modelId: 'gemini-3.8-pro',
           effortLevel: 'high',
           permissionMode: 'default',
-          repository: { branch: 'main', worktree: false },
+          repository: { branch: 'main', worktree: true },
         }))
       })
     })

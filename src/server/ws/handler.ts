@@ -3005,7 +3005,7 @@ async function handleSetRuntimeConfig(
     const previous = currentSelection ? currentSelection.providerId : launch?.runtimeProviderId
     const selectingAntigravity = nextOverride.providerId === ANTIGRAVITY_PROVIDER_ID
     const changingAgent = selectingAntigravity !== (previous === ANTIGRAVITY_PROVIDER_ID)
-    const workspaceUnsupported = selectingAntigravity && (!launch || launch.agentProfile === 'lean' || launch.repository?.worktree || !sessionService.shouldPersistSession())
+    const workspaceUnsupported = selectingAntigravity && (!launch || launch.agentProfile === 'lean' || !sessionService.shouldPersistSession())
     const lockedToAnotherAgent = changingAgent && (
       conversationService.hasSession(sessionId) ||
       Boolean(launch?.nativeSessionId) ||
@@ -3014,7 +3014,7 @@ async function handleSetRuntimeConfig(
     )
     if (workspaceUnsupported || lockedToAnotherAgent) {
       const detail = workspaceUnsupported
-        ? 'Antigravity requires a standard chat with history enabled in the original checkout.'
+        ? 'Antigravity requires a standard chat with history enabled.'
         : 'Start a new chat to switch between Antigravity and Claude Code.'
       rejectedRuntimeConfigs.set(sessionId, detail)
       sendMessage(ws, { type: 'error', message: detail, code: 'ANTIGRAVITY_UNSUPPORTED' })
@@ -4801,6 +4801,17 @@ async function ensureCliSessionStarted(
     console.log(`[WS] Starting CLI for ${sessionId} due to ${reason}`)
     await conversationService.startSession(sessionId, workDir, sdkUrl, startupSettings)
     const initMessage = conversationService.getSessionInitMessage(sessionId)
+    if (typeof initMessage?.cwd === 'string' && initMessage.cwd.trim()) {
+      sendToSession(sessionId, {
+        type: 'system_notification',
+        subtype: 'init',
+        message: `Model: ${initMessage.model || 'unknown'}`,
+        data: {
+          model: initMessage.model,
+          cwd: initMessage.cwd,
+        },
+      })
+    }
     if (initMessage?.slash_commands && Array.isArray(initMessage.slash_commands) && initMessage.slash_commands.length > 0) {
       updateSessionSlashCommands(sessionId, initMessage.slash_commands)
     }
@@ -4868,6 +4879,18 @@ export async function ensureCliSessionStartedForControl(
       sdkUrl.toString(),
       { ...runtimeSettings, resumeInterruptedTurn: false },
     )
+    const initMessage = conversationService.getSessionInitMessage(sessionId)
+    if (typeof initMessage?.cwd === 'string' && initMessage.cwd.trim()) {
+      sendToSession(sessionId, {
+        type: 'system_notification',
+        subtype: 'init',
+        message: `Model: ${initMessage.model || 'unknown'}`,
+        data: {
+          model: initMessage.model,
+          cwd: initMessage.cwd,
+        },
+      })
+    }
     bindSessionTurnObserver(sessionId)
     // Clients may already be watching a cold session. Attach them before
     // resuming workers, whose tool permission requests arrive on the lead.

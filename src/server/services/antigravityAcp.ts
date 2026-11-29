@@ -141,6 +141,8 @@ export type OpenAntigravityAcpOptions = {
   additionalDirectories?: string[]
   mcpServers?: AntigravityMcpServerConfig[]
   systemPromptAppend?: string
+  /** Wait for the spawned ACP process tree to exit before rejecting on startup failure (e.g. before removing a newly created worktree cwd). */
+  waitForExitOnError?: boolean
 }
 
 export function ccHahaPermissionModeToAcpMode(mode: string | undefined): AntigravityAcpMode | undefined {
@@ -772,6 +774,7 @@ export async function openAntigravityAcp(
     additionalDirectories = [],
     mcpServers = [],
     systemPromptAppend,
+    waitForExitOnError = false,
   } = options
 
   const epoch = statusEpoch
@@ -986,7 +989,7 @@ export async function openAntigravityAcp(
 
     return acp
   } catch (error) {
-    await terminateAcpSubprocess(rpc, { waitForExit: false })
+    await terminateAcpSubprocess(rpc, { waitForExit: waitForExitOnError })
     if (error instanceof AntigravityError && error.code === 'ANTIGRAVITY_LOGIN_REQUIRED' && epoch === statusEpoch) {
       lastStatus = { binary, report: report('login_required') }
     }
@@ -1005,6 +1008,23 @@ export type DiscoverAntigravityOptions = {
 
 const DISCOVERY_RM_MAX_RETRIES = 5
 const DISCOVERY_RM_RETRY_DELAY_MS = 100
+
+export async function terminateAntigravityAcpSubprocess(
+  target: {
+    end(): void
+    close(signal?: NodeJS.Signals): void
+    proc: Bun.Subprocess<'pipe', 'pipe', 'ignore'>
+  },
+  options?: {
+    waitForExit?: boolean
+    exitTimeoutMs?: number
+    platform?: NodeJS.Platform
+    env?: NodeJS.ProcessEnv
+    spawnTaskkill?: WindowsTaskkillSpawn
+  },
+): Promise<void> {
+  return terminateAcpSubprocess(target, options)
+}
 
 async function terminateAcpSubprocess(
   target: {

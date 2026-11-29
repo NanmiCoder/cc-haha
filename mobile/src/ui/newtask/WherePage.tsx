@@ -41,7 +41,7 @@ export type WherePageProps = {
   busy?: boolean
   /** Git 状态读取失败时的“重新读取”。 */
   onRetry?(): void
-  /** 是否支持新开工作树（Antigravity 引擎不支持）。 */
+  /** 是否支持新开工作树。 */
   worktreeSupported?: boolean
 }
 
