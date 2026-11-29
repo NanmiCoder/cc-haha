@@ -6,6 +6,7 @@ import { tabChipClass, tabChipLabelClass } from '@/components/ui/tabChip'
 import { useBrowserUseStore } from '@/stores/browserUseStore'
 import { useDismissable } from '@/hooks/useDismissable'
 import { useAnchoredPosition } from '@/hooks/useAnchoredPosition'
+import { useHorizontalTabScroll } from '@/hooks/useHorizontalTabScroll'
 import { getTerminalRuntime, subscribeTerminalRuntime } from '@/lib/terminalRuntime'
 import { useTranslation } from '../../i18n'
 import { workspaceTabTitle } from '../../stores/workspaceStore'
@@ -87,6 +88,12 @@ export function WorkspaceTabStrip({
   const tabButtonRefs = useRef(new Map<string, HTMLButtonElement | null>())
   const tabListRef = useRef<HTMLDivElement>(null)
   const suppressClickRef = useRef(false)
+  const {
+    handleMiddleMouseDown,
+    shouldSuppressMiddleClick,
+  } = useHorizontalTabScroll(tabListRef, {
+    nativeHorizontalWheel: true,
+  })
 
   useLayoutEffect(() => {
     const strip = tabListRef.current
@@ -229,6 +236,11 @@ export function WorkspaceTabStrip({
           // inside report none: scrolled out, they would carve the session
           // strip to the left (globals.css, `.tab-strip-viewport`).
           className="tab-strip-viewport flex min-w-0 items-center gap-0.5 overflow-x-auto px-0.5 py-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+          onMouseDown={(event) => {
+            if (event.button !== 1) return
+            event.preventDefault()
+            handleMiddleMouseDown(event)
+          }}
           onPointerMove={handlePointerMove}
           onPointerUp={endDrag}
           onPointerLeave={endDrag}
@@ -295,6 +307,7 @@ export function WorkspaceTabStrip({
                     if (event.button === 1) {
                       event.preventDefault()
                       event.stopPropagation()
+                      handleMiddleMouseDown(event)
                     }
                   }}
                   onMouseUp={(event) => {
@@ -307,6 +320,7 @@ export function WorkspaceTabStrip({
                     if (event.button !== 1) return
                     event.preventDefault()
                     event.stopPropagation()
+                    if (shouldSuppressMiddleClick()) return
                     onClose(tab.id)
                   }}
                   onKeyDown={(event) => {

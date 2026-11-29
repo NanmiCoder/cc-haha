@@ -527,6 +527,43 @@ describe('WorkspaceTabStrip', () => {
       useBrowserUseStore.getState().reset()
     }
   })
+
+  it('scrolls horizontally on vertical mouse wheel and pans on middle-button drag without closing the tab', () => {
+    const onClose = vi.fn()
+    renderStrip({ tabs: [FILE_TAB, BROWSER_TAB, TERMINAL_TAB], activeTabId: FILE_TAB.id, onClose })
+    const tabList = screen.getByRole('tablist')
+    let scrollLeft = 0
+    Object.defineProperty(tabList, 'clientWidth', { configurable: true, get: () => 240 })
+    Object.defineProperty(tabList, 'scrollWidth', { configurable: true, get: () => 720 })
+    Object.defineProperty(tabList, 'scrollLeft', {
+      configurable: true,
+      get: () => scrollLeft,
+      set: (value: number) => { scrollLeft = value },
+    })
+
+    const wheelDown = new WheelEvent('wheel', { deltaY: 90, bubbles: true, cancelable: true })
+    act(() => { tabList.dispatchEvent(wheelDown) })
+    expect(wheelDown.defaultPrevented).toBe(true)
+    expect(scrollLeft).toBe(90)
+
+    const browserTab = screen.getByTestId('workspace-tab-tab-web')
+    act(() => {
+      browserTab.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 1, clientX: 160 }))
+      window.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: 100 }))
+      browserTab.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, button: 1, clientX: 100 }))
+      browserTab.dispatchEvent(new MouseEvent('auxclick', { bubbles: true, cancelable: true, button: 1 }))
+    })
+
+    expect(scrollLeft).toBe(150)
+    expect(onClose).not.toHaveBeenCalled()
+
+    act(() => {
+      browserTab.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 1, clientX: 160 }))
+      browserTab.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, button: 1, clientX: 160 }))
+      browserTab.dispatchEvent(new MouseEvent('auxclick', { bubbles: true, cancelable: true, button: 1 }))
+    })
+    expect(onClose).toHaveBeenCalledWith('tab-web')
+  })
 })
 
 describe('terminal tab chrome', () => {

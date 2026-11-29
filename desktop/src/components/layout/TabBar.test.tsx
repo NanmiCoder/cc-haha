@@ -4130,5 +4130,147 @@ describe('TabBar', () => {
       expect(useTabStore.getState().tabs.map((tab) => tab.sessionId)).toEqual(['tab-a', 'tab-b'])
       expect(useTabStore.getState().activeTabId).toBe('tab-a')
     })
+
+    it('scrolls the overflowing tab strip horizontally on mouse wheel and keeps user scroll position across resizes', async () => {
+      const { TabBar } = await import('./TabBar')
+      const { useTabStore } = await import('../../stores/tabStore')
+
+      useTabStore.setState({
+        tabs: [
+          { sessionId: 'tab-1', title: 'Session 1', type: 'session', status: 'idle' },
+          { sessionId: 'tab-2', title: 'Session 2', type: 'session', status: 'idle' },
+          { sessionId: 'tab-3', title: 'Session 3', type: 'session', status: 'idle' },
+          { sessionId: 'tab-4', title: 'Session 4', type: 'session', status: 'idle' },
+        ],
+        activeTabId: 'tab-1',
+      })
+
+      await act(async () => {
+        render(<TabBar />)
+      })
+
+      const strip = screen.getByTestId('tab-bar-scroll-region')
+      const activeTab = strip.querySelector('[data-active="true"]') as HTMLElement
+      let scrollLeft = 0
+      stubRect(strip, 0, 300)
+      stubRect(activeTab, -40, 100)
+      Object.defineProperty(strip, 'clientWidth', { configurable: true, get: () => 300 })
+      Object.defineProperty(strip, 'scrollWidth', { configurable: true, get: () => 900 })
+      Object.defineProperty(strip, 'scrollLeft', {
+        configurable: true,
+        get: () => scrollLeft,
+        set: (value: number) => { scrollLeft = value },
+      })
+
+      const wheelRight = new WheelEvent('wheel', { deltaY: 140, bubbles: true, cancelable: true })
+      act(() => { strip.dispatchEvent(wheelRight) })
+
+      expect(wheelRight.defaultPrevented).toBe(true)
+      expect(scrollLeft).toBe(140)
+      expect(screen.getByRole('button', { name: 'Scroll tabs left' })).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: 'Scroll tabs right' })).toBeInTheDocument()
+
+      // A chevron mounting narrows the strip and fires ResizeObserver; wheel
+      // scrolling marks the strip user-driven so it must not snap back.
+      scrollIntoViewMock.mockClear()
+      fireStripResize()
+      expect(scrollIntoViewMock).not.toHaveBeenCalled()
+
+      // Trackpad horizontal swipe (`deltaX`) scrolls the same strip.
+      const swipeLeft = new WheelEvent('wheel', { deltaX: -60, deltaY: 0, bubbles: true, cancelable: true })
+      act(() => { strip.dispatchEvent(swipeLeft) })
+      expect(swipeLeft.defaultPrevented).toBe(true)
+      expect(scrollLeft).toBe(80)
+
+      // Zoom gestures (Ctrl+wheel) are left alone.
+      const zoomWheel = new WheelEvent('wheel', { deltaY: 100, ctrlKey: true, bubbles: true, cancelable: true })
+      act(() => { strip.dispatchEvent(zoomWheel) })
+      expect(zoomWheel.defaultPrevented).toBe(false)
+      expect(scrollLeft).toBe(80)
+    })
+
+    it('pans the overflowing tab strip on middle-button drag without closing the tab', async () => {
+      const { TabBar } = await import('./TabBar')
+      const { useTabStore } = await import('../../stores/tabStore')
+
+      useTabStore.setState({
+        tabs: [
+          { sessionId: 'tab-a', title: 'Session A', type: 'session', status: 'idle' },
+          { sessionId: 'tab-b', title: 'Session B', type: 'session', status: 'idle' },
+          { sessionId: 'tab-c', title: 'Session C', type: 'session', status: 'idle' },
+        ],
+        activeTabId: 'tab-a',
+        closedSessionTabs: [],
+      })
+
+      await act(async () => {
+        render(<TabBar />)
+      })
+
+      const strip = screen.getByTestId('tab-bar-scroll-region')
+      let scrollLeft = 40
+      Object.defineProperty(strip, 'clientWidth', { configurable: true, get: () => 300 })
+      Object.defineProperty(strip, 'scrollWidth', { configurable: true, get: () => 900 })
+      Object.defineProperty(strip, 'scrollLeft', {
+        configurable: true,
+        get: () => scrollLeft,
+        set: (value: number) => { scrollLeft = value },
+      })
+
+      const targetTab = screen.getByText('Session B').closest('.tab-strip-item') as HTMLElement
+      act(() => {
+        targetTab.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 1, clientX: 200 }))
+        window.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: 110 }))
+        targetTab.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, button: 1, clientX: 110 }))
+        targetTab.dispatchEvent(new MouseEvent('auxclick', { bubbles: true, cancelable: true, button: 1 }))
+      })
+
+      expect(scrollLeft).toBe(130)
+      expect(useTabStore.getState().tabs.map((tab) => tab.sessionId)).toEqual(['tab-a', 'tab-b', 'tab-c'])
+
+      // A plain middle-click afterwards still closes the tab.
+      act(() => {
+        targetTab.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 1, clientX: 200 }))
+        targetTab.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, button: 1, clientX: 200 }))
+        targetTab.dispatchEvent(new MouseEvent('auxclick', { bubbles: true, cancelable: true, button: 1 }))
+      })
+      expect(useTabStore.getState().tabs.map((tab) => tab.sessionId)).toEqual(['tab-a', 'tab-c'])
+    })
+
+    it('surfaces session project name and directory in the top tab hover tooltip', async () => {
+      const { TabBar } = await import('./TabBar')
+      const { useTabStore } = await import('../../stores/tabStore')
+      const { useSessionStore } = await import('../../stores/sessionStore')
+
+      useTabStore.setState({
+        tabs: [
+          { sessionId: 'tab-1', title: 'Fix scrollbar', type: 'session', status: 'idle' },
+          { sessionId: 'settings', title: 'Settings', type: 'settings', status: 'idle' },
+        ],
+        activeTabId: 'tab-1',
+      })
+      useSessionStore.setState({
+        sessions: [{
+          id: 'tab-1',
+          title: 'Fix scrollbar',
+          createdAt: '2026-05-13T00:00:00.000Z',
+          modifiedAt: '2026-05-13T00:00:00.000Z',
+          messageCount: 3,
+          projectPath: '/Users/dev/cc-haha',
+          workDir: '/Users/dev/cc-haha',
+          workDirExists: true,
+        }],
+        activeSessionId: 'tab-1',
+      })
+
+      await act(async () => {
+        render(<TabBar />)
+      })
+
+      const sessionTab = screen.getByText('Fix scrollbar').closest('.tab-strip-item') as HTMLElement
+      const settingsTab = screen.getByText('Localized Settings').closest('.tab-strip-item') as HTMLElement
+      expect(sessionTab).toHaveAttribute('title', 'Fix scrollbar\ncc-haha · /Users/dev/cc-haha')
+      expect(settingsTab).toHaveAttribute('title', 'Localized Settings')
+    })
   })
 })
