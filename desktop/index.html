@@ -204,6 +204,31 @@
           document.documentElement.setAttribute('data-theme', theme)
           document.documentElement.style.colorScheme = isDark(theme) ? 'dark' : 'light'
           paintBrowserChrome(theme)
+
+          // Pre-hydrate cached custom theme background to eliminate first-paint flash.
+          var overlayRaw = read('cc-haha-custom-theme-overlay')
+          if (overlayRaw) {
+            try {
+              var overlay = JSON.parse(overlayRaw)
+              if (
+                overlay &&
+                typeof overlay === 'object' &&
+                (overlay.baseGround === 'light' || overlay.baseGround === 'dark') &&
+                typeof overlay.windowBackground === 'string' &&
+                /^#[0-9a-fA-F]{6}$/.test(overlay.windowBackground)
+              ) {
+                var resolvedGround = isDark(theme) ? 'dark' : 'light'
+                if (!follow || overlay.baseGround === resolvedGround) {
+                  var overlayTheme = overlay.baseGround === 'dark' ? 'dark' : 'white'
+                  document.documentElement.setAttribute('data-theme', overlayTheme)
+                  document.documentElement.style.colorScheme = overlay.baseGround
+                  document.documentElement.style.background = overlay.windowBackground
+                  var overlayMeta = document.querySelector('meta[name="theme-color"]')
+                  if (overlayMeta) overlayMeta.setAttribute('content', overlay.windowBackground)
+                }
+              }
+            } catch (_) { /* ignore malformed custom overlay cache */ }
+          }
         } catch (_) {
           // `theme` is function-scoped, so a failure after it was resolved
           // still applies the user's stored choice rather than flashing white.

@@ -760,6 +760,7 @@ export type DesktopHost = {
     requestAttention(): Promise<void>
     focus(): Promise<void>
     isMaximized(): Promise<boolean>
+    openThemeDiyWindow(): Promise<void>
     onResized(handler: () => void): Promise<DesktopHostUnlisten>
     onNativeMenuNavigate(handler: (destination: string) => void): Promise<DesktopHostUnlisten>
   }

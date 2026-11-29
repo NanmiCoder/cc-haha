@@ -6712,6 +6712,11 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       case 'browser_use_takeover':
         useBrowserUseStore.getState().applyTakeoverEvent(sessionId, msg.takeover)
         break
+      case 'theme_state_updated':
+        void import('./customThemeStore').then(({ useCustomThemeStore }) => {
+          useCustomThemeStore.getState().applySnapshot(msg.snapshot)
+        })
+        break
       case 'session_title_updated':
         useSessionStore.getState().updateSessionTitle(msg.sessionId, msg.title)
         useTabStore.getState().updateTabTitle(msg.sessionId, msg.title)

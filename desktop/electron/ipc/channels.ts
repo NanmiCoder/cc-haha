@@ -76,6 +76,7 @@ export const ELECTRON_IPC_CHANNELS = {
   windowRequestAttention: 'desktop:window:request-attention',
   windowFocus: 'desktop:window:focus',
   windowIsMaximized: 'desktop:window:is-maximized',
+  windowOpenThemeDiy: 'desktop:window:open-theme-diy',
   terminalSpawn: 'desktop:terminal:spawn',
   terminalWrite: 'desktop:terminal:write',
   terminalResize: 'desktop:terminal:resize',

@@ -210,6 +210,7 @@ export function createElectronHost(bridge: ElectronHostBridge): DesktopHost {
       requestAttention: () => invoke(ELECTRON_IPC_CHANNELS.windowRequestAttention),
       focus: () => invoke(ELECTRON_IPC_CHANNELS.windowFocus),
       isMaximized: () => invoke(ELECTRON_IPC_CHANNELS.windowIsMaximized),
+      openThemeDiyWindow: () => invoke(ELECTRON_IPC_CHANNELS.windowOpenThemeDiy),
       onResized: handler => subscribe(ELECTRON_EVENT_CHANNELS.windowResized, handler),
       onNativeMenuNavigate: handler => subscribe(ELECTRON_EVENT_CHANNELS.nativeMenuNavigate, handler),
     },

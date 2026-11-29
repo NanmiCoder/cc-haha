@@ -1,4 +1,6 @@
 import { TaskEditorHost } from '@/components/tasks/TaskEditorHost'
+import { ThemeDiyStudioHost } from '@/features/themeDiy/ThemeDiyStudioHost'
+import { useCustomThemeStore } from '@/stores/customThemeStore'
 import { useScheduledTasksSync } from '@/hooks/useScheduledTasksSync'
 import { useCallback, useEffect, useState } from 'react'
 import { Sidebar } from './Sidebar'
@@ -167,6 +169,7 @@ export function AppShell() {
           .catch(() => undefined)
 
         setReady(true)
+        void useCustomThemeStore.getState().loadThemes().catch(() => undefined)
 
         void (async () => {
           await useTabStore.getState().restoreTabs()
@@ -321,7 +324,7 @@ export function AppShell() {
   }
 
   if (shellLayout !== 'desktop') {
-    return <><MobileShell layout={shellLayout} preferencesRequest={desktopUiPreferencesRequest} /><TaskEditorHost /></>
+    return <><MobileShell layout={shellLayout} preferencesRequest={desktopUiPreferencesRequest} /><TaskEditorHost /><ThemeDiyStudioHost /></>
   }
 
   return (
@@ -375,6 +378,7 @@ export function AppShell() {
       <ToastContainer />
       <UpdateChecker />
       <TaskEditorHost />
+      <ThemeDiyStudioHost />
     </div>
   )
 }

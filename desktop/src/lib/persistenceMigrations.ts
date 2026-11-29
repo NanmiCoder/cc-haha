@@ -18,6 +18,10 @@ import {
   ANTIGRAVITY_LAST_SELECTION_STORAGE_KEY,
   parseAntigravitySavedSelection,
 } from './antigravityPreferences'
+import {
+  CUSTOM_THEME_OVERLAY_STORAGE_KEY,
+  parseCustomThemeOverlay,
+} from '../theme/customThemeRuntime'
 
 export const CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION = 9
 export const DESKTOP_PERSISTENCE_VERSION_KEY = 'cc-haha.persistence.schemaVersion'
@@ -418,6 +422,14 @@ export function runDesktopPersistenceMigrations(storage: StorageLike | null = ge
     migrateThemeKey(storage, LIGHT_THEME_STORAGE_KEY, LIGHT_THEME_MODES, report))
   runMigrationStep(report, DARK_THEME_STORAGE_KEY, () =>
     migrateThemeKey(storage, DARK_THEME_STORAGE_KEY, DARK_THEME_MODES, report))
+  runMigrationStep(report, CUSTOM_THEME_OVERLAY_STORAGE_KEY, () => {
+    const raw = storage.getItem(CUSTOM_THEME_OVERLAY_STORAGE_KEY)
+    if (raw === null) return
+    if (!parseCustomThemeOverlay(raw)) {
+      storage.removeItem(CUSTOM_THEME_OVERLAY_STORAGE_KEY)
+      report.migratedKeys.push(CUSTOM_THEME_OVERLAY_STORAGE_KEY)
+    }
+  })
   runMigrationStep(report, LOCALE_STORAGE_KEY, () => normalizeEnumKey(storage, LOCALE_STORAGE_KEY, SUPPORTED_LOCALES, report))
   runMigrationStep(report, APP_ZOOM_STORAGE_KEY, () => normalizeAppZoomKey(storage, report))
   runMigrationStep(report, WORKSPACE_STORAGE_KEY, () => migrateWorkspaceState(storage, report))

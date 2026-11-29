@@ -146,6 +146,7 @@ import {
 } from './services/windows'
 
 let mainWindow: BrowserWindow | null = null
+let themeDiyWindow: BrowserWindow | null = null
 let setNotificationBadge: ReturnType<typeof createNotificationBadge> | undefined
 let serverRuntime: ElectronServerRuntime | null = null
 let serverProfileManager: ServerProfileManager | null = null
@@ -496,6 +497,8 @@ function getDataMigration() {
       petWindowController = null
       usageWidgetWindowController?.dispose()
       usageWidgetWindowController = null
+      if (themeDiyWindow && !themeDiyWindow.isDestroyed()) themeDiyWindow.destroy()
+      themeDiyWindow = null
       await p2pTerminator?.dispose()
       await publicAccessManager?.dispose()
       publicAccessManager = null
@@ -1371,6 +1374,41 @@ function registerIpcHandlers() {
   registerHandler(ELECTRON_IPC_CHANNELS.windowRequestAttention, event => currentWindow(event).flashFrame(true))
   registerHandler(ELECTRON_IPC_CHANNELS.windowFocus, event => currentWindow(event).focus())
   registerHandler(ELECTRON_IPC_CHANNELS.windowIsMaximized, event => currentWindow(event).isMaximized())
+  registerHandler(ELECTRON_IPC_CHANNELS.windowOpenThemeDiy, async (event) => {
+    const senderWindow = BrowserWindow.fromWebContents(event.sender)
+    if (senderWindow !== mainWindow || event.senderFrame !== event.sender.mainFrame) {
+      throw new Error('Opening Theme DIY window requires the main desktop window')
+    }
+    if (themeDiyWindow && !themeDiyWindow.isDestroyed()) {
+      if (themeDiyWindow.isMinimized()) themeDiyWindow.restore()
+      themeDiyWindow.show()
+      themeDiyWindow.focus()
+      return
+    }
+    const win = new BrowserWindow({
+      width: 480,
+      height: 760,
+      minWidth: 380,
+      minHeight: 540,
+      show: false,
+      backgroundColor: resolveStartupWindowBackground(),
+      webPreferences: {
+        preload: preloadPath(),
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+      },
+    })
+    themeDiyWindow = win
+    installMainWindowNavigationGuards(win.webContents, { openExternal: openExternalUrl })
+    win.once('ready-to-show', () => {
+      if (!win.isDestroyed()) win.show()
+    })
+    win.on('closed', () => {
+      if (themeDiyWindow === win) themeDiyWindow = null
+    })
+    await loadRendererEntry(win, { themeDiyWindow: '1' })
+  })
   registerHandler(ELECTRON_IPC_CHANNELS.terminalSpawn, (event, payload) =>
     getTerminalService().spawn((payload ?? {}) as TerminalSpawnInput, event.sender))
   registerHandler(ELECTRON_IPC_CHANNELS.terminalWrite, (event, payload) => {
@@ -1497,7 +1535,7 @@ function registerIpcHandlers() {
     applyAppliedAppearance(payload, {
       app,
       // The pet window is deliberately transparent, so it stays out of this.
-      windows: () => mainWindow ? [mainWindow] : [],
+      windows: () => [mainWindow, themeDiyWindow].filter((w): w is BrowserWindow => Boolean(w && !w.isDestroyed())),
     })
     syncUsageWidgetTheme()
   })
@@ -1790,6 +1828,7 @@ app.on('before-quit', event => {
     workspaceBrowser: () => { workspaceBrowserService?.closeAll() },
     pet: () => { petWindowController?.dispose() },
     usageWidget: () => { usageWidgetWindowController?.dispose() },
+    themeDiy: () => { if (themeDiyWindow && !themeDiyWindow.isDestroyed()) themeDiyWindow.destroy() },
   }
   // A destroyed native view or PTY can throw during cleanup. Keep going so a
   // failed resource cannot leave every later quit blocked by cleanupStarted.
@@ -1804,6 +1843,7 @@ app.on('before-quit', event => {
   usageMenuBarTrayController = null
   petWindowController = null
   usageWidgetWindowController = null
+  themeDiyWindow = null
   // Keep Electron (and the server's stdout/stderr pipes) alive until the server
   // has waited for its CLI children to finish their graceful cleanup. The CLI
   // owns the launchd-reparented Computer Use helper, so exiting the host first

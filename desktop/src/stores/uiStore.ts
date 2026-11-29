@@ -24,6 +24,12 @@ import {
   subscribeThemeStorageChanges,
 } from '../theme/systemAppearance'
 
+import {
+  hydrateCachedCustomThemeOverlay,
+  paintCustomThemeOverlay,
+  subscribeCustomThemeOverlayStorage,
+} from '../theme/customThemeRuntime'
+
 const ACTIVE_SETTINGS_TAB_STORAGE_KEY = 'cc-haha-active-settings-tab'
 const SIDEBAR_WIDTH_STORAGE_KEY = 'cc-haha-sidebar-width'
 
@@ -166,10 +172,18 @@ function notifyHostAppearance(theme: ThemeMode, followSystem: boolean, lightThem
 
 let stopSystemAppearanceWatch: (() => void) | null = null
 let stopStorageSync: (() => void) | null = null
+let stopCustomOverlaySync: (() => void) | null = null
 
 export function initializeTheme() {
   const state = useUIStore.getState()
-  applyTheme(state.theme, state.followSystemTheme, state.lightTheme, state.darkTheme)
+  const expectedGround = isDarkTheme(state.theme) ? 'dark' : 'light'
+  const hydratedCustom = hydrateCachedCustomThemeOverlay({
+    followSystem: state.followSystemTheme,
+    expectedGround,
+  })
+  if (!hydratedCustom) {
+    applyTheme(state.theme, state.followSystemTheme, state.lightTheme, state.darkTheme)
+  }
   // Pin down the inferred default so it survives the next launch.
   persistThemeState({
     theme: state.theme,
@@ -197,9 +211,14 @@ export function initializeTheme() {
       systemAppearance: appearance,
     })
     if (next === current.theme) return
+    // Clear any stale custom overlay from the previous polarity before painting the new OS ground.
+    paintCustomThemeOverlay(null, { persistCache: false, notifyHost: false })
     applyTheme(next, true, lightTheme, darkTheme)
     persistThemeState({ theme: next, lightTheme, darkTheme, followSystem: true })
     useUIStore.setState({ theme: next, lightTheme, darkTheme, followSystemTheme: true })
+    void import('./customThemeStore').then(({ useCustomThemeStore }) => {
+      useCustomThemeStore.getState().syncAppliedOverlay()
+    })
   })
 
   stopStorageSync?.()
@@ -219,6 +238,25 @@ export function initializeTheme() {
     useUIStore.setState({ theme, lightTheme, darkTheme, followSystemTheme })
     if (typeof document !== 'undefined') paintDocumentTheme(theme)
   })
+
+  stopCustomOverlaySync?.()
+  stopCustomOverlaySync = subscribeCustomThemeOverlayStorage((overlay) => {
+    if (overlay) {
+      paintCustomThemeOverlay(overlay, { persistCache: false, notifyHost: false })
+      const nextTheme: ThemeMode = overlay.baseGround === 'dark' ? 'dark' : 'white'
+      if (useUIStore.getState().theme !== nextTheme) {
+        useUIStore.setState({ theme: nextTheme })
+      }
+    } else {
+      paintCustomThemeOverlay(null, { persistCache: false, notifyHost: false })
+      const current = useUIStore.getState()
+      if (typeof document !== 'undefined') paintDocumentTheme(current.theme)
+    }
+    void import('./customThemeStore').then(({ useCustomThemeStore }) => {
+      useCustomThemeStore.setState((s) => ({ overlayRevision: s.overlayRevision + 1 }))
+      void useCustomThemeStore.getState().loadThemes()
+    })
+  })
 }
 
 /** Test seam: drop the listeners installed by initializeTheme. */
@@ -227,6 +265,8 @@ export function teardownTheme() {
   stopSystemAppearanceWatch = null
   stopStorageSync?.()
   stopStorageSync = null
+  stopCustomOverlaySync?.()
+  stopCustomOverlaySync = null
 }
 
 export type Toast = {

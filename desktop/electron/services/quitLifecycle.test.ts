@@ -44,6 +44,7 @@ function quitFixture(failingStep?: string, rejectServer = false, rejectPublicAcc
     previewService: { close: cleanup('preview') },
     petWindowController: { dispose: cleanup('pet') },
     usageWidgetWindowController: { dispose: cleanup('usageWidget') },
+    themeDiyWindow: null,
     p2pTerminator: { dispose: () => { cleanup('p2p')(); return p2pClosed } },
     workspaceBrowserService: null,
     publicAccessManager: {

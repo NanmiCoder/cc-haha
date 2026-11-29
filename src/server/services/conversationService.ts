@@ -742,7 +742,11 @@ export class ConversationService {
       // Desktop chat depends on partial assistant deltas; without this the
       // server only sees the completed assistant message at turn end.
       '--include-partial-messages',
-      ...(side ? ['--resume', side.resumePath, '--resume-session-at', side.resumeAt, '--fork-session', '--session-id', side.cliSessionId, '--no-session-persistence', '--append-system-prompt', SIDE_CHAT_BOUNDARY] : shouldResume ? ['--resume', sessionId] : ['--session-id', sessionId]),
+      ...(side
+        ? (side.resumePath
+            ? ['--resume', side.resumePath, '--resume-session-at', side.resumeAt, '--fork-session', '--session-id', side.cliSessionId, '--no-session-persistence', '--append-system-prompt', side.systemPromptAppend ?? SIDE_CHAT_BOUNDARY]
+            : ['--session-id', side.cliSessionId, '--no-session-persistence', '--append-system-prompt', side.systemPromptAppend ?? SIDE_CHAT_BOUNDARY])
+        : shouldResume ? ['--resume', sessionId] : ['--session-id', sessionId]),
       ...(options?.teamWorker ? [
         '--agent-id', `${options.teamWorker.name}@${options.teamWorker.teamName}`,
         '--agent-name', options.teamWorker.name,
@@ -1319,7 +1323,7 @@ export class ConversationService {
     const systemPromptParts = [
       bridge?.systemPromptAppend,
       browserUseBridge?.systemPromptAppend,
-      ...(isSideChat ? [SIDE_CHAT_BOUNDARY] : []),
+      ...(isSideChat ? [side?.systemPromptAppend ?? SIDE_CHAT_BOUNDARY] : []),
       ...(pendingForkSeedContext
         ? [isSideChat ? ANTIGRAVITY_SIDE_CHAT_SYSTEM_PROMPT_APPEND : ANTIGRAVITY_FORK_SYSTEM_PROMPT_APPEND]
         : []),

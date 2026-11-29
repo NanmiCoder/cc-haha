@@ -2324,7 +2324,13 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
                 <ModelSelector
                   ref={modelSelectorRef}
                   runtimeKey={activeTabId}
-                  lockedProviderId={isAntigravity ? ANTIGRAVITY_ACP_PROVIDER_ID : sideChat ? runtimeSelection?.providerId ?? null : undefined}
+                  lockedProviderId={
+                    isAntigravity
+                      ? ANTIGRAVITY_ACP_PROVIDER_ID
+                      : sideChat && (sideChat.parentSessionId !== '__theme_diy__' || loadedMessageCount > 0)
+                        ? runtimeSelection?.providerId ?? null
+                        : undefined
+                  }
                   disabled={isActive}
                   compact={useCompactControls}
                   fluid={isMobileComposer}

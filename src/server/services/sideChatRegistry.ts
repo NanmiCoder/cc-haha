@@ -11,6 +11,8 @@ export type SideChat = {
   resumeAt: string
   /** Fixed-boundary parent history snapshot used to seed an ephemeral Antigravity ACP side chat. */
   antigravitySeedContext?: string
+  /** Optional custom system prompt boundary (defaults to SIDE_CHAT_BOUNDARY). */
+  systemPromptAppend?: string
   launchInfo: SessionLaunchInfo
   createdAt: string
   started: boolean
@@ -21,6 +23,7 @@ const key = (id: string) => `${getClaudeConfigHomeDir()}\0${id}`
 export const isSideChatId = (id: string) => id.startsWith(SIDE_CHAT_PREFIX)
 export const getSideChat = (id: string) => entries.get(key(id))
 export function registerSideChat(entry: SideChat): void { entries.set(key(entry.sessionId), entry) }
+export function deleteSideChat(id: string): void { entries.delete(key(id)) }
 export function closeSideChatsForParent(parentId: string): string[] {
   const closed: string[] = []
   for (const [entryKey, entry] of entries) {

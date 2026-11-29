@@ -3,6 +3,7 @@ import type { PermissionMode } from './settings'
 import type { RuntimeSelection } from './runtime'
 import type { TeamMemberActivity, TeamMemberAutoRetry } from './team'
 import type { BrowserTakeoverState, BrowserUseActivityEvent } from '../api/browserUse'
+import type { ThemeStateSnapshot } from '../api/themes'
 
 // Source: src/server/ws/events.ts
 
@@ -191,6 +192,7 @@ export type ServerMessage =
   | { type: 'prompt_suggestion'; suggestion: string }
   | { type: 'browser_use_activity'; activity: BrowserUseActivityEvent }
   | { type: 'browser_use_takeover'; takeover: BrowserTakeoverState }
+  | { type: 'theme_state_updated'; snapshot: ThemeStateSnapshot }
 
 export type CompactProgress = {
   /** Cumulative summary characters for the current compaction attempt; restarts from 0 on a CLI retry. */

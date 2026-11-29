@@ -328,6 +328,15 @@ export const browserHost: DesktopHost = {
     async isMaximized() {
       return false
     },
+    async openThemeDiyWindow() {
+      if (typeof window !== 'undefined') {
+        const url = new URL(window.location.href)
+        url.searchParams.set('themeDiyWindow', '1')
+        window.open(url.toString(), 'cc-haha-theme-diy', 'width=480,height=760')
+        return
+      }
+      unsupported('Opening standalone Theme DIY window')
+    },
     async onResized() {
       return noopUnlisten
     },

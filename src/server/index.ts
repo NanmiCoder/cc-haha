@@ -3,6 +3,7 @@ import { configureSessionCollaborationHost, getSessionCollaborationService } fro
 import { authenticateCollaborationCaller, collaborationToolAction } from './sessionCollaborationAuth.js'
 import { handleSessionCollaborationApi } from './api/sessionCollaboration.js'
 import { handleScheduledTaskToolsApi } from './api/scheduledTaskTools.js'
+import { handleThemeDiyToolsApi } from './api/themes.js'
 import { browserUseToolAction, handleBrowserUseToolApi } from './api/browser-use.js'
 import { configureBrowserUseHost, getBrowserUseService } from './services/browserUseService.js'
 /**
@@ -442,6 +443,11 @@ export function startServer(port = PORT, host = HOST) {
           const caller = authenticateCollaborationCaller(req, (id, token) => conversationService.authorizeSdkConnection(id, token))
           if (!caller) return Response.json({ error: 'Invalid session credential' }, { status: 401 })
           return handleScheduledTaskToolsApi(req, caller)
+        }
+        if (url.pathname === '/api/theme-diy-tools') {
+          const caller = authenticateCollaborationCaller(req, (id, token) => conversationService.authorizeSdkConnection(id, token))
+          if (!caller) return Response.json({ error: 'Invalid session credential' }, { status: 401 })
+          return handleThemeDiyToolsApi(req, caller)
         }
         const collaborationAction = collaborationToolAction(url.pathname)
         if (collaborationAction) {

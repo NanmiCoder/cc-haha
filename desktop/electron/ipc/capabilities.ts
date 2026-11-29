@@ -464,6 +464,7 @@ export const ELECTRON_IPC_VALIDATORS = {
   [ELECTRON_IPC_CHANNELS.windowRequestAttention]: noPayload,
   [ELECTRON_IPC_CHANNELS.windowFocus]: noPayload,
   [ELECTRON_IPC_CHANNELS.windowIsMaximized]: noPayload,
+  [ELECTRON_IPC_CHANNELS.windowOpenThemeDiy]: noPayload,
   [ELECTRON_IPC_CHANNELS.terminalSpawn]: terminalSpawn,
   [ELECTRON_IPC_CHANNELS.terminalWrite]: terminalWrite,
   [ELECTRON_IPC_CHANNELS.terminalResize]: terminalResize,

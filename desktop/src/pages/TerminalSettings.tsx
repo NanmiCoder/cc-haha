@@ -4,6 +4,7 @@ import { useTranslation, type TranslationKey } from '../i18n'
 import { terminalApi } from '../api/terminal'
 import { useSettingsStore } from '../stores/settingsStore'
 import { useUIStore } from '../stores/uiStore'
+import { useCustomThemeStore } from '../stores/customThemeStore'
 import { readTerminalPalette, readTerminalFontFamily } from '../lib/terminalTheme'
 import { Dropdown } from '@/components/ui/Dropdown'
 import { Input } from '@/components/ui/Input'
@@ -101,6 +102,7 @@ export function TerminalSettings({
   const addToast = useUIStore((state) => state.addToast)
   const remoteMode = useServerConnectionStore((state) => state.activeMode === 'remote')
   const remoteHostname = useServerConnectionStore((state) => state.hostInfo?.hostname ?? null)
+  const customThemeOverlayRevision = useCustomThemeStore((state) => state.overlayRevision)
   const desktopTerminal = useSettingsStore((state) => state.desktopTerminal)
   const setDesktopTerminal = useSettingsStore((state) => state.setDesktopTerminal)
   const hostRef = useRef<HTMLDivElement | null>(null)
@@ -438,7 +440,7 @@ export function TerminalSettings({
     terminal.options.fontFamily = readTerminalFontFamily(desktopTerminal.fontFamily)
     terminal.options.fontSize = desktopTerminal.fontSize
     resizeSession()
-  }, [runtime, runtime.terminal, theme, desktopTerminal.fontFamily, desktopTerminal.fontSize, resizeSession])
+  }, [runtime, runtime.terminal, theme, customThemeOverlayRevision, desktopTerminal.fontFamily, desktopTerminal.fontSize, resizeSession])
 
   useEffect(() => {
     const fonts = document.fonts

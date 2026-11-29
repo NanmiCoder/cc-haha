@@ -35,6 +35,7 @@ import { handleUsageSummaryApi } from './api/usage-summary.js'
 import { handleOpenTargetsApi } from './api/open-targets.js'
 import { handleMemoryApi } from './api/memory.js'
 import { handleDesktopUiApi } from './api/desktop-ui.js'
+import { handleThemesApi } from './api/themes.js'
 import { handleTracesApi } from './api/traces.js'
 import { handleWorkflowsApi } from './api/workflows.js'
 import { handleVoiceApi } from './api/voice.js'
@@ -62,6 +63,7 @@ async function handleApiRequestWithoutPerformance(req: Request, url: URL, contex
   const parts = url.pathname.split('/').filter(Boolean)
   if (
     parts[1] === 'usage-summary' ||
+    parts[1] === 'themes' ||
     (parts[1] === 'adapters' && parts[2] === 'runtime' && parts[3] === 'restart')
   ) {
     return Response.json({ error: 'Desktop-only capability' }, { status: 403 })
@@ -247,6 +249,9 @@ async function routeApiRequest(req: Request, url: URL, context: ApiRequestContex
 
     case 'desktop-ui':
       return handleDesktopUiApi(req, url, segments)
+
+    case 'themes':
+      return handleThemesApi(req, url, segments)
 
     case 'voice':
       return handleVoiceApi(req, url, segments)
