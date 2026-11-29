@@ -475,6 +475,7 @@ export class ConversationService {
   private teamRuntimeListeners = new Set<TeamRuntimeListener>()
   private slashCommandsListeners = new Set<(sessionId: string, commands: AntigravitySlashCommand[]) => void>()
   private runtimeConfigListeners = new Set<(sessionId: string, selection: SessionRuntimeSelection) => void>()
+  private sessionTitleListeners = new Set<(sessionId: string, title: string) => void>()
   private deletedSessions = new Set<string>()
   private providerService = new ProviderService()
   private pendingPermissionModeChanges = new Map<string, Map<string, number>>()
@@ -1473,7 +1474,20 @@ export class ConversationService {
             },
           } : {}),
         } : {}),
-        ...(!isSideChat ? { sessionId, workDir } : {}),
+        ...(!isSideChat ? {
+          sessionId,
+          workDir,
+          onSessionTitleUpdated: (title: string) => {
+            if (!current()) return
+            for (const listener of this.sessionTitleListeners) {
+              try {
+                listener(sessionId, title)
+              } catch (error) {
+                console.error('[ConversationService] Session title listener failed', error)
+              }
+            }
+          },
+        } : {}),
         onAvailableCommands: (commands: AntigravitySlashCommand[]) => {
           session.initMessage = {
             ...session.initMessage,
@@ -1544,6 +1558,11 @@ export class ConversationService {
   onRuntimeConfigUpdated(listener: (sessionId: string, selection: SessionRuntimeSelection) => void): () => void {
     this.runtimeConfigListeners.add(listener)
     return () => this.runtimeConfigListeners.delete(listener)
+  }
+
+  onSessionTitleUpdated(listener: (sessionId: string, title: string) => void): () => void {
+    this.sessionTitleListeners.add(listener)
+    return () => this.sessionTitleListeners.delete(listener)
   }
 
   onOutput(sessionId: string, callback: (msg: any) => void): void {

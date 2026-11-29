@@ -12,6 +12,7 @@ import {
   ANTIGRAVITY_DEFAULT_MODEL,
   AntigravityError,
   configOption,
+  parseAntigravitySessionTitle,
   parseAvailableCommands,
   type AntigravityAcp,
   type AntigravitySlashCommand,
@@ -222,6 +223,7 @@ export type AntigravityConversationOptions = {
   browserUseBridge?: AntigravityBrowserUseBridge | null
   onAvailableCommands?: (commands: AntigravitySlashCommand[]) => void
   onConfigOptionsUpdated?: (config: { modelId?: string; effortLevel?: string; permissionMode?: string; runtimeChanged: boolean }) => void
+  onSessionTitleUpdated?: (title: string) => void
   antigravityAppDataDir?: string
   subagentPollIntervalMs?: number
   subagentWaitFlushMs?: number
@@ -912,8 +914,10 @@ export class AntigravityConversation {
   private readonly browserUseBridge?: AntigravityBrowserUseBridge | null
   private readonly onAvailableCommands?: (commands: AntigravitySlashCommand[]) => void
   private readonly onConfigOptionsUpdated?: (config: { modelId?: string; effortLevel?: string; permissionMode?: string; runtimeChanged: boolean }) => void
+  private readonly onSessionTitleUpdated?: (title: string) => void
   private readonly antigravityAppDataDir: string
   private lastProjectedPlanSignature?: string
+  private lastSessionTitle?: string
   private pendingForkSeedContext?: string
   private readonly onForkSeedConsumed?: () => Promise<void> | void
   private readonly fileTracker?: AntigravityTurnFileTracker
@@ -928,6 +932,7 @@ export class AntigravityConversation {
     this.browserUseBridge = options.browserUseBridge
     this.onAvailableCommands = options.onAvailableCommands
     this.onConfigOptionsUpdated = options.onConfigOptionsUpdated
+    this.onSessionTitleUpdated = options.onSessionTitleUpdated
     this.antigravityAppDataDir = options.antigravityAppDataDir ?? resolveDefaultAppDataDir()
     this.subagentPollIntervalMs = Math.max(20, options.subagentPollIntervalMs ?? DEFAULT_SUBAGENT_POLL_INTERVAL_MS)
     this.subagentWaitFlushMs = Math.max(0, options.subagentWaitFlushMs ?? DEFAULT_SUBAGENT_WAIT_FLUSH_MS)
@@ -950,6 +955,10 @@ export class AntigravityConversation {
     if (acp.initialAvailableCommands.length > 0) {
       this.availableCommands = acp.initialAvailableCommands
       this.onAvailableCommands?.(this.availableCommands)
+    }
+    if (acp.initialSessionTitle) {
+      this.lastSessionTitle = acp.initialSessionTitle
+      this.onSessionTitleUpdated?.(acp.initialSessionTitle)
     }
   }
 
@@ -3099,6 +3108,14 @@ export class AntigravityConversation {
           permissionMode: this.acp.permissionMode,
           runtimeChanged,
         })
+      }
+      return
+    }
+    if (update.sessionUpdate === 'session_info_update') {
+      const title = parseAntigravitySessionTitle(update.title)
+      if (title && title !== this.lastSessionTitle) {
+        this.lastSessionTitle = title
+        this.onSessionTitleUpdated?.(title)
       }
       return
     }

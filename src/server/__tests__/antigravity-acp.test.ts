@@ -14,6 +14,7 @@ import {
   getAntigravityDiscoveredCommands,
   getAntigravityStatus,
   openAntigravityAcp,
+  parseAntigravitySessionTitle,
   resetAntigravityStatusForTests,
   type AntigravityAcp,
 } from '../services/antigravityAcp.js'
@@ -250,6 +251,9 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
       }
       sessionId = rpc.params.sessionId
       update(sessionId, 'available_commands_update', { availableCommands: initialCommands })
+      if (mode === 'resume-title') {
+        update(sessionId, 'session_info_update', { title: 'Resumed Native Title', updatedAt: new Date().toISOString() })
+      }
       reply(rpc.id, { configOptions: buildConfigOptions(), tier })
       break
     case 'session/set_config_option':
@@ -420,6 +424,25 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
         update(sessionId, 'agent_message_chunk', { content: { type: 'text', text: 'Config synced' } })
         update(sessionId, 'usage_update', { used: 3000, size: 200000 })
         reply(rpc.id, { stopReason: 'end_turn', usage: { inputTokens: 80, outputTokens: 20 } })
+        break
+      }
+      if (promptText.includes('[session-title]')) {
+        update(sessionId, 'agent_message_chunk', { content: { type: 'text', text: 'Title sync reply' } })
+        update(sessionId, 'session_info_update', { title: null, updatedAt: new Date().toISOString() })
+        update(sessionId, 'session_info_update', { title: 'Antigravity 顶部标题同步', updatedAt: new Date().toISOString() })
+        update(sessionId, 'session_info_update', { title: 'Antigravity 顶部标题同步', updatedAt: new Date().toISOString() })
+        update(sessionId, 'usage_update', { used: 3000, size: 200000 })
+        reply(rpc.id, { stopReason: 'end_turn', usage: { inputTokens: 80, outputTokens: 20 } })
+        break
+      }
+      if (promptText.includes('[post-turn-title]')) {
+        const delayedTitleSessionId = sessionId
+        update(sessionId, 'agent_message_chunk', { content: { type: 'text', text: 'Fast reply' } })
+        update(sessionId, 'usage_update', { used: 3200, size: 200000 })
+        reply(rpc.id, { stopReason: 'end_turn', usage: { inputTokens: 60, outputTokens: 15 } })
+        setTimeout(() => {
+          update(delayedTitleSessionId, 'session_info_update', { title: 'Post-Turn Generated Title', updatedAt: new Date().toISOString() })
+        }, 60)
         break
       }
       if (promptText.includes('[update-steps]')) {
@@ -6210,6 +6233,149 @@ describe('Antigravity ACP server core & integration', () => {
       expect(conversationService.hasSession(sessionId)).toBe(false)
       expect(git('branch', '--list', planned.worktreeBranch!).stdout.toString().trim()).toBe('')
       expect(await sessionService.getSessionLaunchInfo(sessionId)).toBeNull()
+
+      ws.close()
+    } finally {
+      await conversationService.stopAllSessionsAndWait(2_000)
+      server.stop(true)
+    }
+  }, 25_000)
+
+  test('parseAntigravitySessionTitle cleans whitespace/markup, ignores empty/null, and bounds excessive length', () => {
+    expect(parseAntigravitySessionTitle(undefined)).toBeUndefined()
+    expect(parseAntigravitySessionTitle(null)).toBeUndefined()
+    expect(parseAntigravitySessionTitle('   \n\t  ')).toBeUndefined()
+    expect(parseAntigravitySessionTitle('<system-reminder>hidden</system-reminder>')).toBeUndefined()
+    expect(parseAntigravitySessionTitle('  Antigravity  顶部标题\n同步  ')).toBe('Antigravity 顶部标题 同步')
+    const longTitle = 'A'.repeat(160)
+    const parsedLong = parseAntigravitySessionTitle(longTitle)
+    expect(parsedLong?.length).toBe(120)
+    expect(parsedLong?.endsWith('\u2026')).toBe(true)
+  })
+
+  test('syncs ACP session_info_update titles (mid-turn, post-turn, and during session/resume) to WS/JSONL while preserving custom titles and deduplicating repeats', async () => {
+    const fake = await installFakeAgy(sandboxDir, 'ready')
+    process.env.PATH = `${fake.binDir}:/usr/bin:/bin`
+    const workDir = join(sandboxDir, 'ws-agy-title-sync')
+    await mkdir(workDir, { recursive: true })
+    const server = startServer(0, '127.0.0.1')
+    const baseUrl = `http://127.0.0.1:${server.port}`
+    const wsBaseUrl = `ws://127.0.0.1:${server.port}`
+
+    try {
+      const createRes = await fetch(`${baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          workDir,
+          providerId: ANTIGRAVITY_PROVIDER_ID,
+          modelId: 'gemini-4-neon',
+          permissionMode: 'default',
+        }),
+      })
+      expect(createRes.status).toBe(201)
+      const { sessionId } = await createRes.json() as { sessionId: string }
+
+      const received: ServerMessage[] = []
+      const ws = new WebSocket(`${wsBaseUrl}/ws/${sessionId}`)
+      ws.onmessage = (e) => received.push(JSON.parse(String(e.data)) as ServerMessage)
+      await new Promise<void>((resolve, reject) => {
+        ws.onopen = () => resolve()
+        ws.onerror = () => reject(new Error('WS failed to connect'))
+      })
+      await waitUntil(() => received.some(m => m.type === 'connected'))
+
+      // 1. Mid-turn session_info_update replaces the initial placeholder title, ignores null title, and deduplicates identical repeats.
+      ws.send(JSON.stringify({ type: 'user_message', content: '请帮我分析这个问题 [session-title]' }))
+      await waitUntil(() => received.some(m => m.type === 'message_complete'))
+      await waitUntil(() =>
+        received.some(m => m.type === 'session_title_updated' && m.title === 'Antigravity 顶部标题同步'),
+      )
+
+      const titleEventsAfterTurn1 = received.filter(
+        (m): m is Extract<ServerMessage, { type: 'session_title_updated' }> => m.type === 'session_title_updated',
+      )
+      expect(titleEventsAfterTurn1.filter(e => e.title === 'Antigravity 顶部标题同步')).toHaveLength(1)
+
+      const launchInfo = await sessionService.getSessionLaunchInfo(sessionId)
+      expect(launchInfo?.filePath).toBeTruthy()
+      const entriesAfterTurn1 = (await readFile(launchInfo!.filePath, 'utf8'))
+        .trim()
+        .split('\n')
+        .map(line => JSON.parse(line) as Record<string, unknown>)
+      expect(entriesAfterTurn1.filter(e => e.type === 'ai-title' && e.aiTitle === 'Antigravity 顶部标题同步')).toHaveLength(1)
+
+      const listRes1 = await fetch(`${baseUrl}/api/sessions?limit=20`)
+      expect(listRes1.status).toBe(200)
+      const listData1 = await listRes1.json() as { sessions: Array<{ id: string; title: string }> }
+      expect(listData1.sessions.find(s => s.id === sessionId)?.title).toBe('Antigravity 顶部标题同步')
+
+      // 2. Post-turn async session_info_update (arriving after end_turn) still syncs and persists.
+      const prevCompleteCount = received.filter(m => m.type === 'message_complete').length
+      ws.send(JSON.stringify({ type: 'user_message', content: '继续跟进 [post-turn-title]' }))
+      await waitUntil(() => received.filter(m => m.type === 'message_complete').length > prevCompleteCount)
+      await waitUntil(() =>
+        received.some(m => m.type === 'session_title_updated' && m.title === 'Post-Turn Generated Title'),
+      )
+
+      const listRes2 = await fetch(`${baseUrl}/api/sessions?limit=20`)
+      const listData2 = await listRes2.json() as { sessions: Array<{ id: string; title: string }> }
+      expect(listData2.sessions.find(s => s.id === sessionId)?.title).toBe('Post-Turn Generated Title')
+
+      // 3. Initial session_info_update arriving during session/resume handshake updates when changed
+      //    and does NOT append a duplicate ai-title entry when the same title is already persisted.
+      await conversationService.stopSessionAndWait(sessionId, undefined, { requireExit: true })
+      await writeFile(fake.modeFile, 'resume-title', 'utf8')
+      const prevCompleteBeforeResume = received.filter(m => m.type === 'message_complete').length
+      ws.send(JSON.stringify({ type: 'user_message', content: 'Resume check' }))
+      await waitUntil(() => received.filter(m => m.type === 'message_complete').length > prevCompleteBeforeResume)
+      await waitUntil(() =>
+        received.some(m => m.type === 'session_title_updated' && m.title === 'Resumed Native Title'),
+      )
+
+      const entriesAfterResume1 = (await readFile(launchInfo!.filePath, 'utf8'))
+        .trim()
+        .split('\n')
+        .map(line => JSON.parse(line) as Record<string, unknown>)
+      expect(entriesAfterResume1.filter(e => e.type === 'ai-title' && e.aiTitle === 'Resumed Native Title')).toHaveLength(1)
+
+      // Resuming again with the same native title must not append another ai-title entry.
+      await conversationService.stopSessionAndWait(sessionId, undefined, { requireExit: true })
+      const prevCompleteBeforeResume2 = received.filter(m => m.type === 'message_complete').length
+      const prevResumeTitleCount = received.filter(
+        m => m.type === 'session_title_updated' && m.title === 'Resumed Native Title',
+      ).length
+      ws.send(JSON.stringify({ type: 'user_message', content: 'Second resume check' }))
+      await waitUntil(() => received.filter(m => m.type === 'message_complete').length > prevCompleteBeforeResume2)
+      await new Promise(resolve => setTimeout(resolve, 60))
+      const entriesAfterResume2 = (await readFile(launchInfo!.filePath, 'utf8'))
+        .trim()
+        .split('\n')
+        .map(line => JSON.parse(line) as Record<string, unknown>)
+      expect(entriesAfterResume2.filter(e => e.type === 'ai-title' && e.aiTitle === 'Resumed Native Title')).toHaveLength(1)
+      expect(
+        received.filter(m => m.type === 'session_title_updated' && m.title === 'Resumed Native Title'),
+      ).toHaveLength(prevResumeTitleCount)
+
+      // 4. User custom title (manual rename) must NEVER be overwritten by subsequent session_info_update.
+      const renameRes = await fetch(`${baseUrl}/api/sessions/${encodeURIComponent(sessionId)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: '用户自定义标题' }),
+      })
+      expect(renameRes.status).toBe(200)
+
+      await writeFile(fake.modeFile, 'ready', 'utf8')
+      const prevCompleteAfterRename = received.filter(m => m.type === 'message_complete').length
+      const titleCountBeforeRenameTurn = received.filter(m => m.type === 'session_title_updated').length
+      ws.send(JSON.stringify({ type: 'user_message', content: '不要覆盖我的自定义标题 [session-title]' }))
+      await waitUntil(() => received.filter(m => m.type === 'message_complete').length > prevCompleteAfterRename)
+      await new Promise(resolve => setTimeout(resolve, 80))
+
+      expect(received.filter(m => m.type === 'session_title_updated')).toHaveLength(titleCountBeforeRenameTurn)
+      const listResFinal = await fetch(`${baseUrl}/api/sessions?limit=20`)
+      const listDataFinal = await listResFinal.json() as { sessions: Array<{ id: string; title: string }> }
+      expect(listDataFinal.sessions.find(s => s.id === sessionId)?.title).toBe('用户自定义标题')
 
       ws.close()
     } finally {

@@ -47,6 +47,7 @@ const CONTAINERS: Record<string, Classification> = {
   cliRunForegroundEpochs: { kind: 'cleared' },
   activeNonAgentTasks: { kind: 'cleared' },
   activeUserTurns: { kind: 'cleared' },
+  antigravityTitleSyncSeq: { kind: 'cleared' },
   agentStopRequestedSessions: { kind: 'cleared' },
   nonAgentStopRequestedSessions: { kind: 'cleared' },
   authoritativeStoppedTaskIds: { kind: 'cleared' },

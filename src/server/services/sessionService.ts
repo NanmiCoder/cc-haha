@@ -264,6 +264,8 @@ type SessionMetadataProjection = {
   summary: SessionListSummary
   launchInfo: SessionLaunchInfo
   customTitle: string | null
+  goalTitle: string | null
+  aiTitle: string | null
   transcriptMetadata: TranscriptMetadataSnapshot
 }
 
@@ -1708,6 +1710,8 @@ export class SessionService {
           ...(launch.antigravityForkSeedPending ? { antigravityForkSeedPending: true } : {}),
         },
         customTitle: launch.nonemptyCustomTitle,
+        goalTitle: summary.goalTitle,
+        aiTitle: summary.aiTitle,
         transcriptMetadata: { ...transcriptMetadata, cwd: launch.cwd },
       }
       this.metadataProjectionCache.delete(key)
@@ -5513,6 +5517,33 @@ export class SessionService {
     if (!found) return null
 
     return (await this.getMetadataProjection(found.filePath, found.projectDir)).customTitle
+  }
+
+  async getSessionTitleMetadata(sessionId: string): Promise<{
+    customTitle: string | null
+    goalTitle: string | null
+    aiTitle: string | null
+  }> {
+    if (isSideChatId(sessionId)) {
+      return {
+        customTitle: getSideChat(sessionId)?.launchInfo.customTitle ?? null,
+        goalTitle: null,
+        aiTitle: null,
+      }
+    }
+    const memory = this.memoryLaunchInfo.get(this.memorySessionKey(sessionId))
+    if (memory?.customTitle) {
+      return { customTitle: memory.customTitle, goalTitle: null, aiTitle: null }
+    }
+    const found = await this.findSessionFile(sessionId)
+    if (!found) return { customTitle: null, goalTitle: null, aiTitle: null }
+
+    const projection = await this.getMetadataProjection(found.filePath, found.projectDir)
+    return {
+      customTitle: projection.customTitle,
+      goalTitle: projection.goalTitle,
+      aiTitle: projection.aiTitle,
+    }
   }
 
   /**

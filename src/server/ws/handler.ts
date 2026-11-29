@@ -242,6 +242,7 @@ const sessionTitleState = new Map<string, {
   startedGenerationKeys: Set<string>
   generationSeq: number
 }>()
+const antigravityTitleSyncSeq = new Map<string, symbol>()
 
 type RuntimeOverride = {
   providerId: string | null
@@ -2347,6 +2348,7 @@ async function performDesktopClearCommand(
   taskNotificationPersistence.delete(sessionId)
   sessionSlashCommands.delete(sessionId)
   sessionTitleState.delete(sessionId)
+  antigravityTitleSyncSeq.delete(sessionId)
   cleanupStreamState(sessionId)
   sessionClearInProgress.delete(sessionId)
 
@@ -4307,7 +4309,7 @@ function triggerTitleGeneration(
 
   // Generate polished titles after assistant output completes on turn 1 and 3.
   if (count !== 1 && count !== 3) return
-  // ACP 回合保留本地派生的标题，不调用 Claude Code 的模型路由。
+  // ACP 回合的 AI 标题由 Antigravity CLI 通过 session_info_update 异步推送，不调用 Claude Code 的模型路由。
   if (conversationService.getSessionRuntimeSelection(sessionId)?.providerId === ANTIGRAVITY_PROVIDER_ID) return
   const key = `complete:${count}`
   if (state.startedGenerationKeys.has(key)) return
@@ -4350,6 +4352,68 @@ async function getResponseLanguageSetting(): Promise<string | undefined> {
   return typeof userSettings.language === 'string'
     ? userSettings.language
     : undefined
+}
+
+async function readSessionTitleMetadataWithRetry(
+  sessionId: string,
+): Promise<{ customTitle: string | null; goalTitle: string | null; aiTitle: string | null }> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await sessionService.getSessionTitleMetadata(sessionId)
+    } catch (error) {
+      if (!(error instanceof ApiError && error.code === 'HISTORY_CHANGED')) throw error
+      const delayMs = TITLE_STATE_HISTORY_RETRY_DELAYS_MS[attempt]
+      if (delayMs === undefined) {
+        return { customTitle: null, goalTitle: null, aiTitle: null }
+      }
+      await new Promise(resolve => setTimeout(resolve, delayMs))
+    }
+  }
+}
+
+function applyAntigravitySessionTitle(sessionId: string, title: string): void {
+  if (!title || migrationMaintenance.isActive || sessionClearInProgress.has(sessionId)) return
+  const state = sessionTitleState.get(sessionId)
+  if (state?.hasCustomTitle) return
+
+  const persist = (state ? state.persistTitleSource : true) && sessionService.shouldPersistSession()
+  const transcriptEpoch = sessionTranscriptEpochs.get(sessionId) ?? 0
+  const syncToken = Symbol('antigravity-title-sync')
+  antigravityTitleSyncSeq.set(sessionId, syncToken)
+
+  void migrationMaintenance.track((async () => {
+    try {
+      const titleMeta = await readSessionTitleMetadataWithRetry(sessionId)
+      if (antigravityTitleSyncSeq.get(sessionId) !== syncToken) return
+      if (migrationMaintenance.isActive || sessionClearInProgress.has(sessionId)) return
+      if ((sessionTranscriptEpochs.get(sessionId) ?? 0) !== transcriptEpoch) return
+      if (titleMeta.customTitle) {
+        const latestState = sessionTitleState.get(sessionId)
+        if (latestState) latestState.hasCustomTitle = true
+        return
+      }
+      if (titleMeta.goalTitle) return
+      if (persist && titleMeta.aiTitle === title) return
+
+      const effectivePersist =
+        persist &&
+        (sessionTitleState.get(sessionId)?.persistTitleSource ?? true) &&
+        sessionService.shouldPersistSession()
+      const saved = await saveAiTitle(sessionId, title, effectivePersist)
+      if (antigravityTitleSyncSeq.get(sessionId) !== syncToken) return
+      if (migrationMaintenance.isActive || sessionClearInProgress.has(sessionId)) return
+      if ((sessionTranscriptEpochs.get(sessionId) ?? 0) !== transcriptEpoch) return
+      if (!saved) {
+        const latestState = sessionTitleState.get(sessionId)
+        if (latestState) latestState.hasCustomTitle = true
+        return
+      }
+      if (conversationService.getSessionRuntimeSelection(sessionId)?.providerId !== ANTIGRAVITY_PROVIDER_ID) return
+      sendToSession(sessionId, { type: 'session_title_updated', sessionId, title })
+    } catch (err) {
+      console.error(`[Title] Failed to sync Antigravity title for ${sessionId}:`, err)
+    }
+  })())
 }
 
 function sendSessionTitleUpdated(
@@ -4602,6 +4666,7 @@ function cleanupSessionRuntimeState(
   cleanupStreamState(sessionId)
   sessionSlashCommands.delete(sessionId)
   sessionTitleState.delete(sessionId)
+  antigravityTitleSyncSeq.delete(sessionId)
   runtimeOverrides.delete(sessionId)
   strictCollaborationRuntimeSessions.delete(sessionId)
   rejectedRuntimeConfigs.delete(sessionId)
@@ -6931,6 +6996,10 @@ conversationService.onRuntimeConfigUpdated((sessionId, selection) => {
   broadcastAppliedRuntimeConfig(sessionId)
 })
 
+conversationService.onSessionTitleUpdated((sessionId, title) => {
+  applyAntigravitySessionTitle(sessionId, title)
+})
+
 function normalizeSessionSlashCommand(command: unknown): SessionSlashCommand | null {
   if (typeof command === 'string') {
     return command.trim() ? { name: command, description: '' } : null
@@ -7000,6 +7069,7 @@ export function __resetWebSocketHandlerStateForTests(): void {
   activePetClient = null
   clientOutputCallbacks.clear()
   taskNotificationPersistence.clear()
+  antigravityTitleSyncSeq.clear()
   sessionTranscriptEpochs.clear()
   sessionCleanupTimers.clear()
   startupDeferredDisconnectCleanups.clear()

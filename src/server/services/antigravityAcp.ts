@@ -4,6 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { delimiter, isAbsolute, join } from 'node:path'
 import { stripVTControlCharacters } from 'node:util'
+import { cleanSessionTitleSource } from '../../utils/sessionTitleText.js'
 import { killWindowsProcessTree, type WindowsTaskkillSpawn } from '../../utils/windowsProcessTree.js'
 import {
   buildNetworkEnvironment,
@@ -32,6 +33,7 @@ const ANTIGRAVITY_OAUTH_CALLBACK_URI = 'https://antigravity.google/oauth-callbac
 const SEMVER_RE = /\b(\d+\.\d+\.\d+)\b/
 const STRICT_SEMVER_RE = /^\d+\.\d+\.\d+$/
 const MAX_FRAME_CHARS = 16 * 1024 * 1024
+const MAX_SESSION_TITLE_CHARS = 120
 const LOGIN_MESSAGE = 'Antigravity CLI is not signed in. Run `agy acp --login` in a terminal on the server machine, then retry.'
 const BYPASS_CAPABILITY_UNAVAILABLE =
   'Cannot set permission mode to bypassPermissions because the session was not launched with --dangerously-skip-permissions'
@@ -403,6 +405,15 @@ function selectOptionEntries(value: unknown): Array<{ id: string; name: string }
   })
 }
 
+export function parseAntigravitySessionTitle(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const clean = cleanSessionTitleSource(value)
+  if (!clean) return undefined
+  return clean.length > MAX_SESSION_TITLE_CHARS
+    ? `${clean.slice(0, MAX_SESSION_TITLE_CHARS - 1)}\u2026`
+    : clean
+}
+
 export function parseAvailableCommands(value: unknown): AntigravitySlashCommand[] {
   if (!Array.isArray(value)) return []
   const commands: AntigravitySlashCommand[] = []
@@ -531,6 +542,7 @@ type AntigravityAcpInitState = {
   availableModes: string[]
   initialAvailableCommands: AntigravitySlashCommand[]
   initialContextUsage?: AntigravityInitialContextUsage
+  initialSessionTitle?: string
 }
 
 export class AntigravityAcp {
@@ -547,6 +559,7 @@ export class AntigravityAcp {
   readonly tier?: AntigravityTierInfo
   initialAvailableCommands: AntigravitySlashCommand[]
   initialContextUsage?: AntigravityInitialContextUsage
+  initialSessionTitle?: string
   availableEfforts: string[]
   private modelConfigId?: string
   private effortConfigId?: string
@@ -576,6 +589,7 @@ export class AntigravityAcp {
     this.availableModes = state.availableModes
     this.initialAvailableCommands = state.initialAvailableCommands
     this.initialContextUsage = state.initialContextUsage
+    this.initialSessionTitle = state.initialSessionTitle
   }
 
   get proc() { return this.rpc.proc }
@@ -802,6 +816,7 @@ export async function openAntigravityAcp(
   const rpc = new AntigravityRpc(binary, spawnArgs, cwd, { ...process.env, ...networkEnv }, epoch)
   let initialAvailableCommands: AntigravitySlashCommand[] = []
   let initialContextUsage: AntigravityInitialContextUsage | undefined
+  let initialSessionTitle: string | undefined
   let acp: AntigravityAcp | undefined
   rpc.onMessage = (method, params, id) => {
     if (id !== undefined) {
@@ -826,6 +841,14 @@ export async function openAntigravityAcp(
         }
         if (acp) {
           acp.initialContextUsage = initialContextUsage
+        }
+      }
+    } else if (update?.sessionUpdate === 'session_info_update') {
+      const title = parseAntigravitySessionTitle(update.title)
+      if (title) {
+        initialSessionTitle = title
+        if (acp) {
+          acp.initialSessionTitle = title
         }
       }
     }
@@ -959,6 +982,7 @@ export async function openAntigravityAcp(
       availableModes,
       initialAvailableCommands,
       ...(initialContextUsage ? { initialContextUsage } : {}),
+      ...(initialSessionTitle ? { initialSessionTitle } : {}),
     })
 
     if (modelId !== ANTIGRAVITY_DEFAULT_MODEL && modelId !== acp.modelId) {
