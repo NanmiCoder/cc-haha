@@ -25,9 +25,10 @@ const ICON_STROKE = 1.75
 
 type ServerEnvironmentSwitcherProps = {
   expanded: boolean
+  activeLayer?: boolean
 }
 
-export function ServerEnvironmentSwitcher({ expanded }: ServerEnvironmentSwitcherProps) {
+export function ServerEnvironmentSwitcher({ expanded, activeLayer = true }: ServerEnvironmentSwitcherProps) {
   const t = useTranslation()
   const activeProfileId = useServerConnectionStore((s) => s.activeProfileId)
   const activeMode = useServerConnectionStore((s) => s.activeMode)
@@ -123,7 +124,7 @@ export function ServerEnvironmentSwitcher({ expanded }: ServerEnvironmentSwitche
           <button
             ref={triggerRef}
             type="button"
-            data-testid="sidebar-server-switcher-trigger"
+            data-testid={activeLayer ? 'sidebar-server-switcher-trigger' : undefined}
             aria-haspopup="menu"
             aria-expanded={open}
             aria-label={summaryLabel}
@@ -159,7 +160,7 @@ export function ServerEnvironmentSwitcher({ expanded }: ServerEnvironmentSwitche
         <Tooltip placement="bottom-start" appearance="surface" content={summaryLabel}>
           <IconButton
             ref={triggerRef}
-            data-testid="sidebar-server-switcher-trigger"
+            data-testid={activeLayer ? 'sidebar-server-switcher-trigger' : undefined}
             aria-haspopup="menu"
             aria-expanded={open}
             icon={
@@ -180,7 +181,7 @@ export function ServerEnvironmentSwitcher({ expanded }: ServerEnvironmentSwitche
         </Tooltip>
       )}
 
-      {open &&
+      {activeLayer && open &&
         createPortal(
           <div
             ref={menuRef}
@@ -249,43 +250,45 @@ export function ServerEnvironmentSwitcher({ expanded }: ServerEnvironmentSwitche
           document.body,
         )}
 
-      <ActionDialog
-        open={pendingBusySwitch !== null}
-        onClose={cancelPendingBusySwitch}
-        title={t('serverConnection.busyDialogTitle')}
-        body={
-          pendingBusySwitch
-            ? t('serverConnection.busyDialogBody', {
-                tasks: pendingBusySwitch.busy.activeTasks,
-              })
-            : ''
-        }
-        loading={switching}
-        width={500}
-        actions={
-          pendingBusySwitch
-            ? [
-                {
-                  label: t('common.cancel'),
-                  variant: 'ghost',
-                  onClick: cancelPendingBusySwitch,
-                },
-                {
-                  label: t('serverConnection.busyKeepLocal'),
-                  variant: 'secondary',
-                  onClick: () =>
-                    void requestSwitchProfile(pendingBusySwitch.targetProfileId, 'keep'),
-                },
-                {
-                  label: t('serverConnection.busyStopLocal'),
-                  variant: 'primary',
-                  onClick: () =>
-                    void requestSwitchProfile(pendingBusySwitch.targetProfileId, 'stop'),
-                },
-              ]
-            : []
-        }
-      />
+      {activeLayer && (
+        <ActionDialog
+          open={pendingBusySwitch !== null}
+          onClose={cancelPendingBusySwitch}
+          title={t('serverConnection.busyDialogTitle')}
+          body={
+            pendingBusySwitch
+              ? t('serverConnection.busyDialogBody', {
+                  tasks: pendingBusySwitch.busy.activeTasks,
+                })
+              : ''
+          }
+          loading={switching}
+          width={500}
+          actions={
+            pendingBusySwitch
+              ? [
+                  {
+                    label: t('common.cancel'),
+                    variant: 'ghost',
+                    onClick: cancelPendingBusySwitch,
+                  },
+                  {
+                    label: t('serverConnection.busyKeepLocal'),
+                    variant: 'secondary',
+                    onClick: () =>
+                      void requestSwitchProfile(pendingBusySwitch.targetProfileId, 'keep'),
+                  },
+                  {
+                    label: t('serverConnection.busyStopLocal'),
+                    variant: 'primary',
+                    onClick: () =>
+                      void requestSwitchProfile(pendingBusySwitch.targetProfileId, 'stop'),
+                  },
+                ]
+              : []
+          }
+        />
+      )}
     </>
   )
 }

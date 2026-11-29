@@ -523,6 +523,25 @@ describe('desktop window drag', () => {
     const shellCss = getCssBetween('.sidebar-shell {', '.sidebar-shell[data-state="closed"] {')
     expect(shellCss).not.toMatch(/will-change\s*:/)
   })
+
+  it('keeps the sidebar panel tracking the shell width and locks dual layers to fixed widths', () => {
+    // Regression: `.sidebar-panel[data-state="closed"]` previously snapped
+    // immediately to `--sidebar-rail-width` without transitioning, leaving a
+    // blank 208px gap while `.sidebar-shell` slowly collapsed around it.
+    const panelCss = getCssBetween('.sidebar-panel {', '.sidebar-layer {')
+    expect(panelCss).toContain('width: 100%;')
+    expect(normalizedCss).not.toContain('.sidebar-panel[data-state="closed"]')
+    expect(normalizedCss).toContain('.sidebar-layer--expanded {\n  width: var(--sidebar-width);')
+    expect(normalizedCss).toContain('.sidebar-layer--rail {\n  width: var(--sidebar-rail-width);')
+    for (const keyframe of [
+      '@keyframes sidebar-expanded-exit',
+      '@keyframes sidebar-expanded-band-enter',
+      '@keyframes sidebar-rail-enter',
+      '@keyframes sidebar-rail-exit',
+    ]) {
+      expect(normalizedCss).toContain(keyframe)
+    }
+  })
 })
 
 describe('layering scale', () => {

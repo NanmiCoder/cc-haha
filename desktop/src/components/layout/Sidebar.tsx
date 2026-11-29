@@ -71,6 +71,7 @@ import {
   type SidebarProjectSortBy,
 } from './sidebarProjectPreferenceStorage'
 import { useSessionListAutoRefresh } from '../../hooks/useSessionListAutoRefresh'
+import { useSidebarTransition } from '../../hooks/useSidebarTransition'
 import { runSessionMarkdownAction, type SessionMarkdownActionMode } from '@/lib/sessionMarkdown'
 import { copyTextToClipboard } from '@/lib/clipboard'
 import { useServerConnectionStore } from '../../stores/serverConnectionStore'
@@ -1192,112 +1193,182 @@ export function Sidebar({
   }, [filteredSessionIds, handleExitBatchMode, isBatchMode, selectSessions])
 
   const isMacDesktop = getDesktopHost().isDesktop && detectPlatform() === 'mac'
-  const navIconSize = expanded ? 15 : 16
-  const primaryNav = (
-    <div
-      data-testid="sidebar-primary-nav"
-      className={expanded ? 'flex flex-none flex-col gap-0.5 px-2 pb-1.5' : 'mt-0.5 flex flex-col items-center gap-1.5'}
-    >
-      <NavItem
-        active={activeTabId === SCHEDULED_TAB_ID}
-        collapsed={!expanded}
-        label={t('sidebar.scheduled')}
-        onClick={() => {
-          useTabStore.getState().openTab(SCHEDULED_TAB_ID, t('sidebar.scheduled'), 'scheduled')
-        }}
-        icon={<CalendarClock size={navIconSize} strokeWidth={ICON_STROKE} aria-hidden="true" />}
+  const sidebarTransition = useSidebarTransition(expanded)
+  const expandedLayerRef = useCallback((node: HTMLDivElement | null) => {
+    if (node) node.inert = sidebarTransition.expandedExiting
+  }, [sidebarTransition.expandedExiting])
+  const railLayerRef = useCallback((node: HTMLDivElement | null) => {
+    if (node) node.inert = sidebarTransition.railExiting
+  }, [sidebarTransition.railExiting])
+
+  const renderPrimaryNav = (collapsed: boolean, activeLayer: boolean, extraClassName = '') => {
+    const iconSize = collapsed ? 16 : 15
+    return (
+      <div
+        data-testid={activeLayer ? 'sidebar-primary-nav' : undefined}
+        className={`${collapsed ? 'mt-0.5 flex flex-col items-center gap-1.5' : 'flex flex-none flex-col gap-0.5 px-2 pb-1.5'}${extraClassName ? ` ${extraClassName}` : ''}`}
       >
-        {t('sidebar.scheduled')}
-      </NavItem>
-      {showPhoneConnection && (
         <NavItem
-          active={phoneConnectionActive}
-          collapsed={!expanded}
-          label={t('settings.tab.h5Access')}
+          active={activeTabId === SCHEDULED_TAB_ID}
+          collapsed={collapsed}
+          label={t('sidebar.scheduled')}
           onClick={() => {
-            useUIStore.getState().setPendingSettingsTab('h5Access')
-            useUIStore.getState().setActiveSettingsTab('h5Access')
-            useTabStore.getState().openTab(SETTINGS_TAB_ID, t('sidebar.settings'), 'settings')
+            useTabStore.getState().openTab(SCHEDULED_TAB_ID, t('sidebar.scheduled'), 'scheduled')
           }}
-          icon={<Smartphone size={navIconSize} strokeWidth={ICON_STROKE} aria-hidden="true" />}
+          icon={<CalendarClock size={iconSize} strokeWidth={ICON_STROKE} aria-hidden="true" />}
         >
-          {t('settings.tab.h5Access')}
+          {t('sidebar.scheduled')}
         </NavItem>
-      )}
-      <NavItem
-        active={activeTabId === MARKET_TAB_ID || activeTabId === CONNECTORS_TAB_ID}
-        collapsed={!expanded}
-        label={t('sidebar.extensions')}
-        onClick={() => {
-          useTabStore.getState().openTab(MARKET_TAB_ID, t('sidebar.extensions'), 'market')
-        }}
-        icon={<Store size={navIconSize} strokeWidth={ICON_STROKE} aria-hidden="true" />}
+        {showPhoneConnection && (
+          <NavItem
+            active={phoneConnectionActive}
+            collapsed={collapsed}
+            label={t('settings.tab.h5Access')}
+            onClick={() => {
+              useUIStore.getState().setPendingSettingsTab('h5Access')
+              useUIStore.getState().setActiveSettingsTab('h5Access')
+              useTabStore.getState().openTab(SETTINGS_TAB_ID, t('sidebar.settings'), 'settings')
+            }}
+            icon={<Smartphone size={iconSize} strokeWidth={ICON_STROKE} aria-hidden="true" />}
+          >
+            {t('settings.tab.h5Access')}
+          </NavItem>
+        )}
+        <NavItem
+          active={activeTabId === MARKET_TAB_ID || activeTabId === CONNECTORS_TAB_ID}
+          collapsed={collapsed}
+          label={t('sidebar.extensions')}
+          onClick={() => {
+            useTabStore.getState().openTab(MARKET_TAB_ID, t('sidebar.extensions'), 'market')
+          }}
+          icon={<Store size={iconSize} strokeWidth={ICON_STROKE} aria-hidden="true" />}
+        >
+          {t('sidebar.extensions')}
+        </NavItem>
+      </div>
+    )
+  }
+
+  const renderSettingsDock = (collapsed: boolean, activeLayer: boolean, extraClassName = '') => {
+    const iconSize = collapsed ? 16 : 15
+    return (
+      <div
+        data-testid={activeLayer ? 'sidebar-settings-dock' : undefined}
+        className={`sidebar-settings-dock absolute bottom-0 left-0 right-0 flex items-center border-t border-[var(--color-border)] p-2 ${
+          collapsed ? 'justify-center' : 'gap-1'
+        }${extraClassName ? ` ${extraClassName}` : ''}`}
       >
-        {t('sidebar.extensions')}
-      </NavItem>
-    </div>
-  )
+        <div className={collapsed ? 'flex' : 'flex min-w-0 flex-1'}>
+          <NavItem
+            active={activeTabId === SETTINGS_TAB_ID && !phoneConnectionActive}
+            collapsed={collapsed}
+            label={t('sidebar.settings')}
+            tooltip={appVersion ? `${t('sidebar.settings')} · v${appVersion}` : t('sidebar.settings')}
+            tooltipPlacement="top-start"
+            icon={<Settings size={iconSize} strokeWidth={ICON_STROKE} aria-hidden="true" />}
+            onClick={() => {
+              if (showPhoneConnection && activeSettingsTab === 'h5Access') {
+                useUIStore.getState().setPendingSettingsTab(null)
+                useUIStore.getState().setActiveSettingsTab('general')
+              }
+              useTabStore.getState().openTab(SETTINGS_TAB_ID, t('sidebar.settings'), 'settings')
+            }}
+          >
+            {t('sidebar.settings')}
+          </NavItem>
+        </div>
+        {!collapsed && appVersion ? (
+          <Tooltip placement="top-end" appearance="surface" content={`cc-haha v${appVersion}`}>
+            <span
+              data-testid={activeLayer ? 'sidebar-app-version' : undefined}
+              className="shrink-0 cursor-default px-2 font-mono text-[11px] tabular-nums text-[var(--color-text-tertiary)]"
+            >
+              v{appVersion}
+            </span>
+          </Tooltip>
+        ) : null}
+      </div>
+    )
+  }
+
+  const expandedLayerActive = !sidebarTransition.expandedExiting
+  const railLayerActive = !sidebarTransition.railExiting
 
   return (
     <aside
-      className="sidebar-panel relative h-full flex flex-col select-none"
+      className="sidebar-panel relative h-full select-none"
       data-state={expanded ? 'open' : 'closed'}
+      data-transition-phase={sidebarTransition.phase}
       aria-label={t('sidebar.regionLabel')}
     >
-      <div
-        data-testid="sidebar-title-region"
-        data-desktop-drag-region
-        style={expanded && isMacDesktop ? { paddingLeft: 'calc(88px / var(--app-zoom, 1))' } : undefined}
-        className={
-          expanded
-            ? `flex h-[52px] shrink-0 items-center pr-2 ${isMacDesktop ? '' : 'pl-2.5'}`
-            : `px-2 pb-2 ${isMacDesktop ? 'pt-[52px]' : 'pt-3'}`
-        }
-      >
-        <div className={`flex w-full ${expanded ? 'items-center justify-between gap-2' : 'flex-col items-center gap-2'}`}>
-          {/* The mark only stands in for the wordmark on the rail. Expanded,
-              the name sits cleanly beside the macOS traffic lights (x ≈ 16..76 DIPs
-              on macOS 26+, 16..68 DIPs on earlier releases, unscaled by webContents
-              zoom) inside the shared 52px window topbar. */}
-          <div className={`flex min-w-0 items-center ${expanded ? 'gap-2' : 'justify-center'}`}>
-            {!expanded ? <BrandSeal size="sm" /> : null}
-            <span
-              className={`sidebar-copy ${expanded ? 'sidebar-copy--visible' : 'sidebar-copy--hidden'} truncate text-[15px] font-semibold leading-5 tracking-tight text-[var(--color-text-primary)]`}
-            >
-              cc-<span className="text-[var(--color-brand)]">haha</span>
-            </span>
-          </div>
-          <div className={`flex shrink-0 items-center ${expanded ? 'gap-0.5' : 'flex-col gap-2'}`}>
-            <a
-              href="https://github.com/NanmiCoder/cc-haha"
-              target="_blank"
-              rel="noopener noreferrer"
-              className={`sidebar-copy ${expanded ? 'sidebar-copy--visible' : 'sidebar-copy--hidden'} inline-flex h-7 w-7 items-center justify-center rounded-[var(--radius-control)] text-[var(--color-text-tertiary)] transition-colors hover:bg-[var(--color-sidebar-item-hover)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]`}
-              title="GitHub"
-              tabIndex={expanded ? undefined : -1}
-              aria-hidden={!expanded}
-            >
-              <GitHubIcon />
-            </a>
-            <button
-              type="button"
-              onClick={toggleSidebar}
-              data-testid={expanded ? 'sidebar-collapse-button' : 'sidebar-expand-button'}
-              className={`sidebar-toggle-button ${expanded ? 'sidebar-toggle-button--open h-7 w-7' : 'sidebar-toggle-button--collapsed h-8 w-8'} flex items-center justify-center rounded-[var(--radius-control)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--color-surface-sidebar)]`}
-              aria-label={expanded ? t('sidebar.collapse') : t('sidebar.expand')}
-              title={expanded ? t('sidebar.collapse') : t('sidebar.expand')}
-            >
-              <SidebarToggleIcon collapsed={!expanded} />
-            </button>
-          </div>
-        </div>
-      </div>
-
-      {expanded ? (
-        <>
+      {sidebarTransition.renderExpanded && (
+        <div
+          ref={expandedLayerRef}
+          data-sidebar-layer="expanded"
+          data-sidebar-layer-state={
+            sidebarTransition.expandedExiting
+              ? 'exiting'
+              : sidebarTransition.expandedEntering
+                ? 'entering'
+                : 'settled'
+          }
+          aria-hidden={sidebarTransition.expandedExiting || undefined}
+          className={`sidebar-layer sidebar-layer--expanded ${
+            sidebarTransition.expandedExiting
+              ? 'sidebar-layer--expanded-exiting pointer-events-none'
+              : sidebarTransition.expandedEntering
+                ? 'sidebar-layer--expanded-entering'
+                : ''
+          }`}
+        >
           <div
-            data-testid="sidebar-search-controls-section"
-            className="sidebar-section sidebar-section--visible relative z-[var(--z-sticky)] flex-none px-2 pb-1.5 pt-1"
+            data-testid={expandedLayerActive ? 'sidebar-title-region' : undefined}
+            data-desktop-drag-region={expandedLayerActive ? true : undefined}
+            style={isMacDesktop ? { paddingLeft: 'calc(88px / var(--app-zoom, 1))' } : undefined}
+            className={`sidebar-band sidebar-band--header flex h-[52px] shrink-0 items-center pr-2 ${isMacDesktop ? '' : 'pl-2.5'}`}
+          >
+            <div className="flex w-full items-center justify-between gap-2">
+              {/* Expanded, the wordmark sits cleanly beside the macOS traffic lights
+                  (x ≈ 16..76 DIPs on macOS 26+, 16..68 DIPs on earlier releases, unscaled
+                  by webContents zoom) inside the shared 52px window topbar. */}
+              <div
+                data-testid={expandedLayerActive ? 'sidebar-brand-slot' : undefined}
+                className="flex min-w-0 items-center gap-2"
+              >
+                <span className="truncate text-[15px] font-semibold leading-5 tracking-tight text-[var(--color-text-primary)]">
+                  cc-<span className="text-[var(--color-brand)]">haha</span>
+                </span>
+              </div>
+              <div className="flex shrink-0 items-center gap-0.5">
+                <a
+                  href="https://github.com/NanmiCoder/cc-haha"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex h-7 w-7 items-center justify-center rounded-[var(--radius-control)] text-[var(--color-text-tertiary)] transition-colors hover:bg-[var(--color-sidebar-item-hover)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]"
+                  title="GitHub"
+                  tabIndex={expandedLayerActive ? undefined : -1}
+                  aria-hidden={!expandedLayerActive || undefined}
+                >
+                  <GitHubIcon />
+                </a>
+                <button
+                  type="button"
+                  onClick={toggleSidebar}
+                  data-testid={expandedLayerActive ? 'sidebar-collapse-button' : undefined}
+                  className="sidebar-toggle-button sidebar-toggle-button--open flex h-7 w-7 items-center justify-center rounded-[var(--radius-control)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--color-surface-sidebar)]"
+                  aria-label={t('sidebar.collapse')}
+                  title={t('sidebar.collapse')}
+                  tabIndex={expandedLayerActive ? undefined : -1}
+                >
+                  <SidebarToggleIcon collapsed={false} />
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div
+            data-testid={expandedLayerActive ? 'sidebar-search-controls-section' : undefined}
+            className="sidebar-band sidebar-band--search sidebar-section sidebar-section--visible relative z-[var(--z-sticky)] flex-none px-2 pb-1.5 pt-1"
             style={{ overflow: 'visible' }}
           >
             <div className="flex h-8 items-center gap-1">
@@ -1321,7 +1392,7 @@ export function Sidebar({
                 pressed={isTaskView}
                 bordered={isTaskView}
                 surface="sidebar"
-                data-testid="sidebar-task-view-toggle"
+                data-testid={expandedLayerActive ? 'sidebar-task-view-toggle' : undefined}
               />
               <Tooltip
                 placement="bottom-end"
@@ -1342,19 +1413,23 @@ export function Sidebar({
                   tone="default"
                   filled
                   surface="sidebar"
-                  data-testid="sidebar-new-session-button"
+                  data-testid={expandedLayerActive ? 'sidebar-new-session-button' : undefined}
                 />
               </Tooltip>
             </div>
           </div>
 
-          {isDesktopRuntime && <ServerEnvironmentSwitcher expanded />}
+          {isDesktopRuntime && (
+            <div className="sidebar-band sidebar-band--nav flex-none">
+              <ServerEnvironmentSwitcher expanded activeLayer={expandedLayerActive} />
+            </div>
+          )}
 
-          {primaryNav}
+          {renderPrimaryNav(false, expandedLayerActive, 'sidebar-band sidebar-band--nav')}
 
           <div
-            data-testid="sidebar-session-list-section"
-            className="sidebar-section sidebar-section--visible flex flex-1 min-h-0 flex-col"
+            data-testid={expandedLayerActive ? 'sidebar-session-list-section' : undefined}
+            className="sidebar-band sidebar-band--list sidebar-section sidebar-section--visible flex flex-1 min-h-0 flex-col"
           >
             {isBatchMode && (
               <div className="v6c-glass-card mx-2 mb-1 mt-1.5 rounded-[var(--radius-lg)] border border-[var(--color-border)] p-2">
@@ -1691,86 +1766,104 @@ export function Sidebar({
               })}
             </ScrollArea>
           </div>
-        </>
-      ) : (
-        <div className="flex flex-1 flex-col items-center gap-1.5 px-2 pt-1">
-          <Tooltip
-            placement="bottom-start"
-            appearance="surface"
-            content={(
-              <span className="flex items-center gap-2 whitespace-nowrap font-medium">
-                {t('sidebar.newSession')}
-                <Kbd size="xs">{MOD_KEY}N</Kbd>
-              </span>
-            )}
-          >
-            <IconButton
-              icon={<Plus size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
-              label={t('sidebar.newSession')}
-              showTooltip={false}
-              onClick={createSessionInCurrentProject}
-              size="lg"
-              tone="default"
-              filled
-              surface="sidebar"
-            />
-          </Tooltip>
-          {isDesktopRuntime && <ServerEnvironmentSwitcher expanded={false} />}
 
-          {primaryNav}
-          {/* Kept clamped and removed from AT/tab order while collapsed. */}
-          <span className="sidebar-copy sidebar-copy--hidden inline-flex" aria-hidden="true">
-            <IconButton
-              icon={<Bell size={15} strokeWidth={ICON_STROKE} aria-hidden="true" />}
-              label={t('sidebar.taskView')}
-              onClick={toggleTaskView}
-              size="sm"
-              tone="muted"
-              pressed={isTaskView}
-              surface="sidebar"
-              tabIndex={-1}
-              data-testid="sidebar-task-view-toggle"
-            />
-          </span>
+          {renderSettingsDock(false, expandedLayerActive, 'sidebar-band sidebar-band--dock')}
         </div>
       )}
 
-      <div
-        data-testid="sidebar-settings-dock"
-        className={`sidebar-settings-dock absolute bottom-0 left-0 right-0 flex items-center border-t border-[var(--color-border)] p-2 ${
-          expanded ? 'gap-1' : 'justify-center'
-        }`}
-      >
-        <div className={expanded ? 'flex min-w-0 flex-1' : 'flex'}>
-          <NavItem
-            active={activeTabId === SETTINGS_TAB_ID && !phoneConnectionActive}
-            collapsed={!expanded}
-            label={t('sidebar.settings')}
-            tooltip={appVersion ? `${t('sidebar.settings')} · v${appVersion}` : t('sidebar.settings')}
-            tooltipPlacement="top-start"
-            icon={<Settings size={navIconSize} strokeWidth={ICON_STROKE} aria-hidden="true" />}
-            onClick={() => {
-              if (showPhoneConnection && activeSettingsTab === 'h5Access') {
-                useUIStore.getState().setPendingSettingsTab(null)
-                useUIStore.getState().setActiveSettingsTab('general')
-              }
-              useTabStore.getState().openTab(SETTINGS_TAB_ID, t('sidebar.settings'), 'settings')
-            }}
+      {sidebarTransition.renderRail && (
+        <div
+          ref={railLayerRef}
+          data-sidebar-layer="rail"
+          data-sidebar-layer-state={
+            sidebarTransition.railExiting
+              ? 'exiting'
+              : sidebarTransition.railEntering
+                ? 'entering'
+                : 'settled'
+          }
+          aria-hidden={sidebarTransition.railExiting || undefined}
+          className={`sidebar-layer sidebar-layer--rail ${
+            sidebarTransition.railExiting
+              ? 'sidebar-layer--rail-exiting pointer-events-none'
+              : sidebarTransition.railEntering
+                ? 'sidebar-layer--rail-entering'
+                : ''
+          }`}
+        >
+          <div
+            data-testid={railLayerActive ? 'sidebar-title-region' : undefined}
+            data-desktop-drag-region={railLayerActive ? true : undefined}
+            className={`px-2 pb-2 ${isMacDesktop ? 'pt-[52px]' : 'pt-3'}`}
           >
-            {t('sidebar.settings')}
-          </NavItem>
-        </div>
-        {expanded && appVersion ? (
-          <Tooltip placement="top-end" appearance="surface" content={`cc-haha v${appVersion}`}>
-            <span
-              data-testid="sidebar-app-version"
-              className="shrink-0 cursor-default px-2 font-mono text-[11px] tabular-nums text-[var(--color-text-tertiary)]"
+            <div className="flex w-full flex-col items-center gap-2">
+              <div
+                data-testid={railLayerActive ? 'sidebar-brand-slot' : undefined}
+                className="flex min-w-0 items-center justify-center"
+              >
+                <BrandSeal size="sm" />
+              </div>
+              <div className="flex shrink-0 flex-col items-center gap-2">
+                <button
+                  type="button"
+                  onClick={toggleSidebar}
+                  data-testid={railLayerActive ? 'sidebar-expand-button' : undefined}
+                  className="sidebar-toggle-button sidebar-toggle-button--collapsed flex h-8 w-8 items-center justify-center rounded-[var(--radius-control)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--color-surface-sidebar)]"
+                  aria-label={t('sidebar.expand')}
+                  title={t('sidebar.expand')}
+                  tabIndex={railLayerActive ? undefined : -1}
+                >
+                  <SidebarToggleIcon collapsed />
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-1 flex-col items-center gap-1.5 px-2 pt-1">
+            <Tooltip
+              placement="bottom-start"
+              appearance="surface"
+              content={(
+                <span className="flex items-center gap-2 whitespace-nowrap font-medium">
+                  {t('sidebar.newSession')}
+                  <Kbd size="xs">{MOD_KEY}N</Kbd>
+                </span>
+              )}
             >
-              v{appVersion}
+              <IconButton
+                icon={<Plus size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
+                label={t('sidebar.newSession')}
+                showTooltip={false}
+                onClick={createSessionInCurrentProject}
+                size="lg"
+                tone="default"
+                filled
+                surface="sidebar"
+              />
+            </Tooltip>
+            {isDesktopRuntime && (
+              <ServerEnvironmentSwitcher expanded={false} activeLayer={railLayerActive} />
+            )}
+            {renderPrimaryNav(true, railLayerActive)}
+            {/* Kept clamped and removed from AT/tab order while collapsed. */}
+            <span className="sidebar-copy sidebar-copy--hidden inline-flex" aria-hidden="true">
+              <IconButton
+                icon={<Bell size={15} strokeWidth={ICON_STROKE} aria-hidden="true" />}
+                label={t('sidebar.taskView')}
+                onClick={toggleTaskView}
+                size="sm"
+                tone="muted"
+                pressed={isTaskView}
+                surface="sidebar"
+                tabIndex={-1}
+                data-testid={railLayerActive ? 'sidebar-task-view-toggle' : undefined}
+              />
             </span>
-          </Tooltip>
-        ) : null}
-      </div>
+          </div>
+
+          {renderSettingsDock(true, railLayerActive)}
+        </div>
+      )}
 
       {contextMenu && createPortal(
         <div

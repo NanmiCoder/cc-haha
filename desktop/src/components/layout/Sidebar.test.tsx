@@ -2734,23 +2734,82 @@ describe('Sidebar', () => {
     expect(screen.getByRole('complementary')).toHaveAttribute('data-state', 'open')
   })
 
-  it('shows the brand mark only on the rail, where the wordmark is clamped away', async () => {
+  it('shows the brand mark only on the rail, where the wordmark is replaced', async () => {
     render(<Sidebar />)
 
-    // Scope to the wordmark's own row — the GitHub link in the same header is
+    // Scope to the active brand slot — the GitHub link in the same header is
     // also an svg and would answer a looser query.
-    const brandRow = () => screen.getByText('haha').closest('div')
+    const brandSlot = () => screen.getByTestId('sidebar-brand-slot')
 
-    // Expanded, the name carries the brand and the mark beside it is clutter.
-    expect(brandRow()?.querySelector('svg')).toBeNull()
+    // Expanded, the wordmark carries the brand and the mark beside it is clutter.
+    expect(brandSlot()).toHaveTextContent('cc-haha')
+    expect(brandSlot().querySelector('svg')).toBeNull()
 
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Collapse sidebar' }))
     })
 
-    // Collapsed, the copy is width-clamped to zero, so the mark is the only
-    // thing left to identify the app.
-    expect(brandRow()?.querySelector('svg')).not.toBeNull()
+    // Collapsed, the icon rail shows the brand mark cleanly without the wordmark.
+    expect(brandSlot().querySelector('svg')).not.toBeNull()
+    expect(brandSlot().textContent).toBe('')
+  })
+
+  it('keeps the outgoing layer mounted, inert, and aria-hidden during collapse and expand handoffs', async () => {
+    vi.useFakeTimers()
+    try {
+      const { container } = render(<Sidebar />)
+      const aside = screen.getByRole('complementary')
+      expect(aside).toHaveAttribute('data-transition-phase', 'open')
+      expect(container.querySelector('[data-sidebar-layer="expanded"]')).toHaveAttribute('data-sidebar-layer-state', 'settled')
+      expect(container.querySelector('[data-sidebar-layer="rail"]')).toBeNull()
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Collapse sidebar' }))
+      })
+
+      // During collapse, both layers stay mounted for the smooth cross-handoff
+      // while the exiting expanded layer is inert, aria-hidden, and stripped of active testids.
+      expect(aside).toHaveAttribute('data-transition-phase', 'closing')
+      const exitingExpanded = container.querySelector('[data-sidebar-layer="expanded"]') as HTMLDivElement | null
+      const enteringRail = container.querySelector('[data-sidebar-layer="rail"]')
+      expect(exitingExpanded).toHaveAttribute('data-sidebar-layer-state', 'exiting')
+      expect(exitingExpanded).toHaveAttribute('aria-hidden', 'true')
+      expect(exitingExpanded?.inert).toBe(true)
+      expect(enteringRail).toHaveAttribute('data-sidebar-layer-state', 'entering')
+      expect(screen.getAllByTestId('sidebar-title-region')).toHaveLength(1)
+      expect(screen.getAllByTestId('sidebar-primary-nav')).toHaveLength(1)
+      expect(screen.getAllByTestId('sidebar-settings-dock')).toHaveLength(1)
+
+      // After the exit + settle windows complete, the exiting expanded layer unmounts cleanly.
+      await act(async () => {
+        vi.advanceTimersByTime(300)
+      })
+      expect(aside).toHaveAttribute('data-transition-phase', 'closed')
+      expect(container.querySelector('[data-sidebar-layer="expanded"]')).toBeNull()
+      expect(container.querySelector('[data-sidebar-layer="rail"]')).toHaveAttribute('data-sidebar-layer-state', 'settled')
+
+      // Expanding reverses cleanly: rail stays mounted as exiting while expanded bands enter.
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Expand sidebar' }))
+      })
+      expect(aside).toHaveAttribute('data-transition-phase', 'opening')
+      const exitingRail = container.querySelector('[data-sidebar-layer="rail"]') as HTMLDivElement | null
+      const enteringExpanded = container.querySelector('[data-sidebar-layer="expanded"]')
+      expect(exitingRail).toHaveAttribute('data-sidebar-layer-state', 'exiting')
+      expect(exitingRail).toHaveAttribute('aria-hidden', 'true')
+      expect(exitingRail?.inert).toBe(true)
+      expect(enteringExpanded).toHaveAttribute('data-sidebar-layer-state', 'entering')
+      expect(screen.getAllByTestId('sidebar-title-region')).toHaveLength(1)
+
+      await act(async () => {
+        vi.advanceTimersByTime(360)
+      })
+      expect(aside).toHaveAttribute('data-transition-phase', 'open')
+      expect(container.querySelector('[data-sidebar-layer="rail"]')).toBeNull()
+      expect(container.querySelector('[data-sidebar-layer="expanded"]')).toHaveAttribute('data-sidebar-layer-state', 'settled')
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('renders search controls without the removed embedded project filter', () => {
