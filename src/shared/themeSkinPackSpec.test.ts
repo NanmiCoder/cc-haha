@@ -8,6 +8,8 @@ import {
   sanitizeCustomThemeVisuals,
 } from './themeVisualCatalog.js'
 import { themeDiyInputSchema } from '../tools/ThemeDiyTool/schema.js'
+import { BUILTIN_THEME_SKINS } from './themeBuiltinSkins.js'
+import { compileCustomTheme, validateThemeInput } from '../server/services/themeSpec.js'
 
 describe('themeSkinPackSpec & themeVisualCatalog', () => {
   it('normalizes valid relative asset paths (including uppercase, spaces, and root-level images) and rejects unsafe refs', () => {
@@ -70,5 +72,32 @@ describe('themeSkinPackSpec & themeVisualCatalog', () => {
       },
     })
     expect(parsed.success).toBe(true)
+  })
+
+  it('ships built-in Claude skins that pass full schema validation and 16/16 WCAG AA contrast checks', () => {
+    expect(BUILTIN_THEME_SKINS.map((s) => s.id)).toEqual([
+      'lady-claude-starlight',
+      'claude-opus-tea-party',
+    ])
+    for (const skin of BUILTIN_THEME_SKINS) {
+      const validation = validateThemeInput({
+        id: skin.id,
+        name: skin.name,
+        description: skin.description,
+        baseGround: skin.baseGround,
+        tokens: skin.tokens,
+        windowBackground: skin.windowBackground,
+        visuals: skin.visuals,
+      })
+      expect(validation.valid, validation.errors.join('; ')).toBe(true)
+      const compiled = compileCustomTheme({
+        baseGround: skin.baseGround,
+        tokens: validation.sanitizedTokens,
+        windowBackground: skin.windowBackground,
+        visuals: skin.visuals,
+      })
+      expect(compiled.contrast.passed).toBe(true)
+      expect(compiled.contrast.issues).toHaveLength(0)
+    }
   })
 })

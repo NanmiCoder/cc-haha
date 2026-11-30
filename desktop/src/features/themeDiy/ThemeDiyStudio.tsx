@@ -31,6 +31,7 @@ import { useCustomThemeStore } from '@/stores/customThemeStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { useUIStore } from '@/stores/uiStore'
 import { buildExternalSkinAuthoringPrompt } from '../../../../src/shared/themeSkinPackSpec'
+import { BUILTIN_THEME_SKINS, type BuiltinThemeSkinId } from '../../../../src/shared/themeBuiltinSkins'
 import { BUILTIN_MASCOT_URLS } from './themeVisualAssets'
 
 type ThemeDiyStudioProps = {
@@ -59,12 +60,13 @@ export function ThemeDiyStudio({
   const clearPreview = useCustomThemeStore((s) => s.clearPreview)
   const resetDiySession = useCustomThemeStore((s) => s.resetDiySession)
   const uploadThemeAsset = useCustomThemeStore((s) => s.uploadThemeAsset)
+  const previewBuiltinSkin = useCustomThemeStore((s) => s.previewBuiltinSkin)
   const addToast = useUIStore((s) => s.addToast)
   const assetInputRef = useRef<HTMLInputElement | null>(null)
 
   const [saveOpen, setSaveOpen] = useState(false)
   const [saveName, setSaveName] = useState('')
-  const [busyAction, setBusyAction] = useState<'save' | 'undo' | 'reset' | 'restart' | 'upload' | null>(null)
+  const [busyAction, setBusyAction] = useState<'save' | 'undo' | 'reset' | 'restart' | 'upload' | 'preset' | null>(null)
 
   const sessionState = useChatStore((s) => (diySessionId ? s.sessions[diySessionId] : undefined))
   const isEmpty = !sessionState?.messages.length && !sessionState?.streamingText && (sessionState?.chatState ?? 'idle') === 'idle'
@@ -177,20 +179,33 @@ export function ThemeDiyStudio({
     }
   }
 
+  const handlePreviewBuiltinSkin = async (skinId: BuiltinThemeSkinId) => {
+    setBusyAction('preset')
+    try {
+      await previewBuiltinSkin(skinId, locale)
+    } catch (error) {
+      addToast({ type: 'error', message: error instanceof Error ? error.message : t('themeDiy.actionFailed') })
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
   const contrastErrors = preview ? preview.contrast.issues.filter((issue) => issue.severity === 'error').length : 0
 
   const quickPrompts = [
-    { label: t('themeDiy.presetLadyClaudeLabel'), prompt: t('themeDiy.presetLadyClaudePrompt') },
-    { label: t('themeDiy.presetTeaPartyLabel'), prompt: t('themeDiy.presetTeaPartyPrompt') },
     { label: t('themeDiy.presetBlossomLabel'), prompt: t('themeDiy.presetBlossomPrompt') },
     { label: t('themeDiy.presetMechaGridLabel'), prompt: t('themeDiy.presetMechaGridPrompt') },
+    { label: t('themeDiy.presetLadyClaudeLabel'), prompt: t('themeDiy.presetLadyClaudePrompt') },
+    { label: t('themeDiy.presetTeaPartyLabel'), prompt: t('themeDiy.presetTeaPartyPrompt') },
   ]
 
   return (
     <section
       aria-label={t('themeDiy.title')}
       data-testid="theme-diy-studio"
-      className="v6c-main-canvas flex h-full min-h-0 flex-col bg-[var(--color-surface)] text-[var(--color-text-primary)]"
+      className={`v6c-main-canvas flex h-full min-h-0 flex-col text-[var(--color-text-primary)] ${
+        standalone ? 'bg-[var(--color-surface-glass,var(--color-surface))]' : 'bg-[var(--color-surface)]'
+      }`}
     >
       {/* Header */}
       <header className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--color-border)] bg-[var(--color-surface-sidebar)] px-3.5 py-2.5">
@@ -263,6 +278,76 @@ export function ThemeDiyStudio({
           )}
         </div>
       </header>
+
+      {/* Instant Built-in Claude Skins Quick Switcher */}
+      <div
+        data-testid="theme-diy-builtin-switcher"
+        className="shrink-0 border-b border-[var(--color-border)] bg-[var(--color-surface-container-low)]/85 px-3.5 py-2"
+      >
+        <div className="mb-1.5 flex items-center justify-between gap-2">
+          <span className="text-[11px] font-medium text-[var(--color-text-secondary)]">
+            {t('themeDiy.builtinSkinsQuickTitle')}
+          </span>
+          <span className="text-[11px] text-[var(--color-text-tertiary)]">
+            {t('themeDiy.builtinSkinsQuickHint')}
+          </span>
+        </div>
+        <div className="grid grid-cols-2 gap-2">
+          {BUILTIN_THEME_SKINS.map((skin) => {
+            const isActivePreview = preview?.id === skin.id && previewEnabled
+            const mascotUrl = skin.visuals.mascot ? BUILTIN_MASCOT_URLS[skin.visuals.mascot.assetId] : null
+            const displayName = locale === 'en' ? skin.nameEn : skin.name
+            return (
+              <button
+                key={skin.id}
+                type="button"
+                data-testid={`diy-builtin-skin-${skin.id}`}
+                aria-pressed={isActivePreview}
+                disabled={busyAction !== null}
+                onClick={() => void handlePreviewBuiltinSkin(skin.id)}
+                className={`group flex min-w-0 items-center gap-2.5 rounded-[var(--radius-md)] border px-2.5 py-1.5 text-left transition-all ${
+                  isActivePreview
+                    ? 'border-[var(--color-brand)] bg-[var(--color-brand-soft)]/50 shadow-[0_0_0_1px_var(--color-brand)]'
+                    : 'border-[var(--color-border)] bg-[var(--color-surface)]/90 hover:border-[var(--color-border-strong)]'
+                }`}
+              >
+                <span
+                  className="relative flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-[var(--radius-sm)] border border-[var(--color-outline)]"
+                  style={{ backgroundColor: skin.swatch.background }}
+                >
+                  {mascotUrl && (
+                    <img
+                      src={mascotUrl}
+                      alt=""
+                      draggable={false}
+                      className="h-8 w-auto object-contain transition-transform duration-200 group-hover:scale-105"
+                    />
+                  )}
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="flex items-center gap-1">
+                    <span className="truncate text-[12px] font-medium text-[var(--color-text-primary)]">
+                      {displayName}
+                    </span>
+                    {isActivePreview && (
+                      <Check className="h-3 w-3 shrink-0 text-[var(--color-brand)]" strokeWidth={2.25} />
+                    )}
+                  </span>
+                  <span className="mt-0.5 flex items-center gap-1.5">
+                    <span className="inline-flex items-center gap-0.5" aria-hidden="true">
+                      <span className="h-2.5 w-2.5 rounded-full border border-black/15" style={{ backgroundColor: skin.swatch.background }} />
+                      <span className="h-2.5 w-2.5 rounded-full border border-black/15" style={{ backgroundColor: skin.swatch.accent }} />
+                    </span>
+                    <span className="truncate text-[11px] text-[var(--color-text-tertiary)]">
+                      {skin.baseGround === 'dark' ? t('settings.general.appearance.dark') : t('settings.general.appearance.white')}
+                    </span>
+                  </span>
+                </span>
+              </button>
+            )
+          })}
+        </div>
+      </div>
 
       {/* Live Preview Control Bar */}
       {preview && (
@@ -389,36 +474,39 @@ export function ThemeDiyStudio({
                       data-testid="theme-diy-mascot-showcase"
                       className="flex items-end justify-center gap-4"
                     >
-                      <button
-                        type="button"
-                        onClick={() => handleQuickPrompt(quickPrompts[0]!.prompt)}
-                        className="group flex flex-col items-center gap-1.5 rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-low)] px-3 py-2 transition-colors hover:border-[var(--color-brand)]"
-                      >
-                        <img
-                          src={BUILTIN_MASCOT_URLS['claude-fable']}
-                          alt={t('themeDiy.presetLadyClaudeLabel')}
-                          draggable={false}
-                          className="h-16 w-auto object-contain transition-transform duration-200 group-hover:-translate-y-0.5"
-                        />
-                        <span className="text-[11px] font-medium text-[var(--color-text-secondary)]">
-                          {t('themeDiy.mascotFableName')}
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleQuickPrompt(quickPrompts[1]!.prompt)}
-                        className="group flex flex-col items-center gap-1.5 rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-low)] px-3 py-2 transition-colors hover:border-[var(--color-brand)]"
-                      >
-                        <img
-                          src={BUILTIN_MASCOT_URLS['claude-opus']}
-                          alt={t('themeDiy.presetTeaPartyLabel')}
-                          draggable={false}
-                          className="h-16 w-auto object-contain transition-transform duration-200 group-hover:-translate-y-0.5"
-                        />
-                        <span className="text-[11px] font-medium text-[var(--color-text-secondary)]">
-                          {t('themeDiy.mascotOpusName')}
-                        </span>
-                      </button>
+                      {BUILTIN_THEME_SKINS.map((skin) => {
+                        const isActivePreview = preview?.id === skin.id && previewEnabled
+                        const mascotUrl = skin.visuals.mascot ? BUILTIN_MASCOT_URLS[skin.visuals.mascot.assetId] : null
+                        const displayName = locale === 'en' ? skin.nameEn : skin.name
+                        return (
+                          <button
+                            key={skin.id}
+                            type="button"
+                            disabled={busyAction !== null}
+                            onClick={() => void handlePreviewBuiltinSkin(skin.id)}
+                            className={`group flex flex-col items-center gap-1.5 rounded-[var(--radius-lg)] border px-3.5 py-2.5 transition-all ${
+                              isActivePreview
+                                ? 'border-[var(--color-brand)] bg-[var(--color-brand-soft)]/45 shadow-[0_0_0_1px_var(--color-brand)]'
+                                : 'border-[var(--color-border)] bg-[var(--color-surface-container-low)]/90 hover:border-[var(--color-brand)]'
+                            }`}
+                          >
+                            {mascotUrl && (
+                              <img
+                                src={mascotUrl}
+                                alt={displayName}
+                                draggable={false}
+                                className="h-16 w-auto object-contain transition-transform duration-200 group-hover:-translate-y-0.5"
+                              />
+                            )}
+                            <span className="text-[11px] font-medium text-[var(--color-text-primary)]">
+                              {displayName}
+                            </span>
+                            <span className="text-[11px] text-[var(--color-text-tertiary)]">
+                              {t('themeDiy.clickToPreviewNow')}
+                            </span>
+                          </button>
+                        )
+                      })}
                     </div>
                     <EmptyState
                       variant="plain"
