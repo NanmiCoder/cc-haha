@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import '@testing-library/jest-dom'
+import { browserUseApi } from '@/api/browserUse'
 import { browserHost } from '@/lib/desktopHost/browserHost'
 import { clearDisclosureMemory } from '@/lib/disclosureMemory'
 import { useBrowserUseStore } from '@/stores/browserUseStore'
@@ -302,7 +303,21 @@ describe('BrowserActivityCard', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Close dialog' }))
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
 
-    // System Chrome live runs expose Take over directly since there is no Workspace tab to View.
+    // System Chrome live runs expose Take over + Live View and route takeover via HTTP API.
+    const requestTakeoverSpy = vi.spyOn(browserUseApi, 'requestTakeover').mockResolvedValue({
+      ok: true,
+      sessionId: 's1',
+      tabId: 'chrome-tab-1',
+      takeover: {
+        takeoverId: 'tk-chrome-1',
+        tabId: 'chrome-tab-1',
+        target: 'chrome',
+        reason: 'user_requested',
+        message: 'Waiting for user takeover',
+        status: 'pending',
+        createdAt: 1200,
+      },
+    })
     useBrowserUseStore.getState().applyActivityEvent('s1', {
       id: 'ev-chrome',
       timestamp: 1200,
@@ -316,11 +331,12 @@ describe('BrowserActivityCard', () => {
     rerender(<BrowserActivityCard sessionId="s1" toolCalls={calls} resultMap={new Map()} isStreaming isLive />)
     expect(screen.queryByRole('button', { name: 'View' })).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Take over' }))
-    expect(sendUserAction).toHaveBeenCalledWith({
+    expect(requestTakeoverSpy).toHaveBeenCalledWith({
       tabId: 'chrome-tab-1',
-      action: 'takeover',
+      sessionId: 's1',
       reason: 'user_requested',
     })
+    expect(sendUserAction).not.toHaveBeenCalled()
   })
 
   it('does not show a red error icon on intermediate self-recovered steps when the final browser step succeeded', () => {

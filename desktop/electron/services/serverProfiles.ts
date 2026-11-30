@@ -1,9 +1,12 @@
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import type {
   ServerConnectionTestInput,
   ServerConnectionTestResult,
+  ServerPairingClaimInput,
+  ServerPairingClaimResult,
   ServerProfileSaveInput,
   ServerProfileSummary,
   ServerProfilesState,
@@ -546,6 +549,101 @@ export class ServerProfileManager {
         protocolCompatible,
         serverMode,
         authKind,
+        hostInfo,
+        capabilities,
+        workspaceRoots,
+        insecurePublicHttp,
+      }
+    } catch (error) {
+      return {
+        ok: false,
+        latencyMs: Math.max(1, this.now() - startedAt),
+        serverUrl,
+        insecurePublicHttp,
+        error: error instanceof Error ? error.message : String(error),
+      }
+    }
+  }
+
+  async claimPairing(input: ServerPairingClaimInput): Promise<ServerPairingClaimResult> {
+    const serverUrl = normalizeServerProfileUrl(input.baseUrl)
+    if (!serverUrl) {
+      return {
+        ok: false,
+        latencyMs: 0,
+        serverUrl: input.baseUrl,
+        error: 'Invalid server URL',
+      }
+    }
+
+    const insecurePublicHttp = isInsecurePublicHttpServerUrl(serverUrl)
+    const deviceName = input.deviceName?.trim() || os.hostname() || 'CC-Haha Desktop'
+    const startedAt = this.now()
+
+    try {
+      const res = await this.fetchFn(`${serverUrl}/api/server-pair/claim`, {
+        method: 'POST',
+        cache: 'no-store',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          code: input.code.trim(),
+          deviceName,
+        }),
+        signal: AbortSignal.timeout(8_000),
+      })
+      const latencyMs = Math.max(1, this.now() - startedAt)
+      const body = await res.json().catch(() => null) as Record<string, unknown> | null
+
+      if (!res.ok || !body?.ok || typeof body.token !== 'string') {
+        const errorMessage = typeof body?.error === 'string'
+          ? body.error
+          : `Pairing failed with HTTP ${res.status}`
+        return {
+          ok: false,
+          latencyMs,
+          serverUrl,
+          insecurePublicHttp,
+          code: typeof body?.code === 'string' ? body.code : undefined,
+          error: errorMessage,
+        }
+      }
+
+      const protocolVersion = typeof body.protocolVersion === 'number' ? body.protocolVersion : undefined
+      const protocolCompatible = protocolVersion === undefined || protocolVersion === SUPPORTED_PROTOCOL_VERSION
+      const serverVersion = typeof body.version === 'string' ? body.version : undefined
+      const serverMode = body.serverMode === 'remote' || body.serverMode === 'local'
+        ? body.serverMode
+        : undefined
+      const rawHost = isRecord(body.hostInfo) ? body.hostInfo : null
+      const hostInfo = rawHost && typeof rawHost.hostname === 'string'
+        ? {
+            hostname: rawHost.hostname,
+            platform: typeof rawHost.platform === 'string' ? rawHost.platform : 'unknown',
+            arch: typeof rawHost.arch === 'string' ? rawHost.arch : 'unknown',
+            ...(typeof rawHost.osRelease === 'string' ? { osRelease: rawHost.osRelease } : {}),
+          }
+        : undefined
+      const rawCaps = isRecord(body.capabilities) ? body.capabilities : null
+      const capabilities = rawCaps
+        ? Object.fromEntries(
+            Object.entries(rawCaps).filter(([, v]) => typeof v === 'boolean') as Array<[string, boolean]>,
+          )
+        : undefined
+      const workspaceRoots = Array.isArray(body.workspaceRoots)
+        ? body.workspaceRoots.filter((item): item is string => typeof item === 'string')
+        : undefined
+
+      return {
+        ok: true,
+        latencyMs,
+        serverUrl,
+        token: body.token,
+        tokenId: typeof body.tokenId === 'string' ? body.tokenId : undefined,
+        tokenName: typeof body.tokenName === 'string' ? body.tokenName : undefined,
+        serverVersion,
+        protocolVersion,
+        protocolCompatible,
+        serverMode,
         hostInfo,
         capabilities,
         workspaceRoots,

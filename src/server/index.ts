@@ -70,6 +70,8 @@ import {
   ServerAdminAuthService,
   isRemoteDesktopAuthorized,
 } from './services/serverAdminAuthService.js'
+import { serverPairingService } from './services/serverPairingService.js'
+import { handleServerPairClaim } from './api/server-auth.js'
 import { stopManagedAdapters } from './services/serverAdapterSupervisor.js'
 import {
   SERVER_PROTOCOL_VERSION,
@@ -340,24 +342,96 @@ export function startServer(port = PORT, host = HOST) {
     onState: event => { void diagnosticsService.recordEvent(p2pStateDiagnostic(event)) },
   })
   const broker = p2pBroker
-  // The main port carries session sockets and, from the desktop itself, the
-  // WebRTC endpoint's relay link. Nothing else ever sees the `p2p` channel.
+  // The main port carries session sockets, P2P relay, and admin browser live view.
   const mainSockets = {
     ...sessionSockets,
     open(ws: ServerWebSocket<WebSocketData>) {
-      if (ws.data.channel === 'p2p') broker.attachEndpoint(ws)
-      else sessionSockets.open(ws)
+      if (ws.data.channel === 'p2p') {
+        broker.attachEndpoint(ws)
+      } else if (ws.data.channel === 'browser-live') {
+        ws.data.browserLiveClosed = false
+        void getBrowserUseService()
+          .attachLiveView(ws.data.browserLiveTabId, (msg) => {
+            if (ws.data.browserLiveClosed) return
+            try {
+              ws.send(JSON.stringify(msg))
+            } catch {
+              // socket closed
+            }
+          })
+          .then(({ tabId, detach }) => {
+            // If the WebSocket closed while attachLiveView was awaiting CDP
+            // round-trips, immediately release the screencast viewer so
+            // Page.stopScreencast is sent and nothing leaks.
+            if (ws.data.browserLiveClosed || ws.readyState !== 1) {
+              detach()
+              return
+            }
+            ws.data.browserLiveTabId = tabId
+            ws.data.browserLiveDetach = detach
+          })
+          .catch((err) => {
+            if (ws.data.browserLiveClosed) return
+            try {
+              ws.send(JSON.stringify({
+                type: 'status',
+                tabId: ws.data.browserLiveTabId ?? '',
+                url: '',
+                title: '',
+                controlState: 'idle',
+                connected: false,
+                error: err instanceof Error ? err.message : String(err),
+              }))
+              ws.close(1011, 'Live view unavailable')
+            } catch {
+              // ignore
+            }
+          })
+      } else {
+        sessionSockets.open(ws)
+      }
     },
     message(ws: ServerWebSocket<WebSocketData>, message: string | Buffer) {
-      if (ws.data.channel === 'p2p') broker.receive(ws, String(message))
-      else sessionSockets.message(ws, message)
+      if (ws.data.channel === 'p2p') {
+        broker.receive(ws, String(message))
+      } else if (ws.data.channel === 'browser-live') {
+        try {
+          const parsed = JSON.parse(String(message)) as Record<string, unknown>
+          if (parsed.type === 'takeover') {
+            void getBrowserUseService()
+              .requestTakeoverFromUi({
+                tabId: ws.data.browserLiveTabId,
+                sessionId: typeof parsed.sessionId === 'string' ? parsed.sessionId : undefined,
+                reason: typeof parsed.reason === 'string' ? parsed.reason : undefined,
+              })
+              .catch(() => {})
+            return
+          }
+          void getBrowserUseService()
+            .dispatchLiveInput(ws.data.browserLiveTabId, parsed as Parameters<ReturnType<typeof getBrowserUseService>['dispatchLiveInput']>[1])
+            .catch(() => {})
+        } catch {
+          // ignore malformed input messages
+        }
+      } else {
+        sessionSockets.message(ws, message)
+      }
     },
     close(ws: ServerWebSocket<WebSocketData>, code: number, reason: string) {
-      if (ws.data.channel === 'p2p') broker.detachEndpoint(ws)
-      else sessionSockets.close(ws, code, reason)
+      if (ws.data.channel === 'p2p') {
+        broker.detachEndpoint(ws)
+      } else if (ws.data.channel === 'browser-live') {
+        ws.data.browserLiveClosed = true
+        ws.data.browserLiveDetach?.()
+        ws.data.browserLiveDetach = undefined
+      } else {
+        sessionSockets.close(ws, code, reason)
+      }
     },
     drain(ws: ServerWebSocket<WebSocketData>) {
-      if (ws.data.channel !== 'p2p') sessionSockets.drain(ws)
+      if (ws.data.channel !== 'p2p' && ws.data.channel !== 'browser-live') {
+        sessionSockets.drain(ws)
+      }
     },
   }
   publicAccessServers.add(publicAccess)
@@ -438,6 +512,42 @@ export function startServer(port = PORT, host = HOST) {
         if (!migrationMaintenance.isActive) {
           await localIndexCoordinator.start().catch(() => undefined)
           await ensurePersistentStorageUpgraded()
+        }
+
+        // Unauthenticated short-lived pairing exchange: protected by single-use
+        // 80-bit code + 5-attempt lockout in ServerPairingService.
+        // Do not reflect arbitrary cross-site browser Origins (claimPairing runs in
+        // Electron Main with no Origin header) so malicious web pages cannot trigger
+        // the 5-attempt lockout during a pairing window.
+        if (url.pathname === '/api/server-pair/claim') {
+          const pairOrigin = req.headers.get('Origin')
+          const isForeignBrowserOrigin =
+            Boolean(pairOrigin) &&
+            pairOrigin !== 'file://' &&
+            pairOrigin !== 'null' &&
+            pairOrigin !== url.origin
+          if (isForeignBrowserOrigin) {
+            return Response.json(
+              { error: 'Cross-origin browser pairing claim is not allowed', code: 'PAIRING_ORIGIN_FORBIDDEN' },
+              { status: 403 },
+            )
+          }
+          const pairCorsHeaders: Record<string, string> = pairOrigin
+            ? {
+                'Access-Control-Allow-Origin': pairOrigin,
+                'Access-Control-Allow-Methods': 'POST, OPTIONS',
+                'Access-Control-Allow-Headers': 'Content-Type',
+                Vary: 'Origin',
+              }
+            : {}
+          if (req.method === 'OPTIONS') {
+            return new Response(null, { status: 204, headers: pairCorsHeaders })
+          }
+          const resp = await handleServerPairClaim(req)
+          for (const [k, v] of Object.entries(pairCorsHeaders)) {
+            resp.headers.set(k, v)
+          }
+          return resp
         }
         if (url.pathname === '/api/scheduled-task-tools') {
           const caller = authenticateCollaborationCaller(req, (id, token) => conversationService.authorizeSdkConnection(id, token))
@@ -534,8 +644,25 @@ export function startServer(port = PORT, host = HOST) {
         }
         const h5Settings = await h5AccessService.getSettings()
         const h5PublicOrigin = originFromUrl(h5Settings.publicBaseUrl)
+        // Remote Desktop clients send browser CORS preflight OPTIONS without
+        // Authorization headers. When this host accepts Remote Desktop Admin
+        // Tokens (Host Mode or standalone remote server), let Authorization
+        // preflight proceed to 204 so the real request can present its Bearer
+        // token and be strictly verified by the gates below.
+        const requestedCorsHeaders = (req.headers.get('Access-Control-Request-Headers') ?? '')
+          .toLowerCase()
+          .split(',')
+          .map((item) => item.trim())
+        const isRemoteDesktopPreflight =
+          req.method === 'OPTIONS' &&
+          requestedCorsHeaders.includes('authorization') &&
+          (
+            forceAuth ||
+            serverPairingService.hasActivePairing() ||
+            await new ServerAdminAuthService().hasConfiguredAuth()
+          )
         const cors = await resolveCors(origin, url.origin, {
-          h5Enabled: h5Settings.enabled && !remoteDesktopAuthorized,
+          h5Enabled: h5Settings.enabled && !remoteDesktopAuthorized && !isRemoteDesktopPreflight,
           isOriginAllowed: async (candidateOrigin) =>
             candidateOrigin === h5PublicOrigin ||
             await h5AccessService.isOriginAllowed(candidateOrigin),
@@ -546,14 +673,14 @@ export function startServer(port = PORT, host = HOST) {
           h5Enabled: h5Settings.enabled,
           context: h5RequestContext,
         })
-        const h5AccessDisabledBlocked = shouldBlockDisabledH5Access({
+        const h5AccessDisabledBlocked = !isRemoteDesktopPreflight && shouldBlockDisabledH5Access({
           request: req,
           url,
           h5Enabled: h5Settings.enabled,
           explicitAuthRequired: forceAuth,
           context: h5RequestContext,
         })
-        const h5AccessControlBlocked = isH5AccessControlRequest(req, url, h5RequestContext)
+        const h5AccessControlBlocked = !isRemoteDesktopPreflight && isH5AccessControlRequest(req, url, h5RequestContext)
 
         // The configured dev renderer's preflight is classified as local-trusted.
         // All other browser origins still pass through these capability gates.
@@ -573,6 +700,40 @@ export function startServer(port = PORT, host = HOST) {
             return corsRejectedResponse(cors)
           }
           return new Response(null, { status: 204, headers: cors.headers })
+        }
+
+        // Remote Browser Use interactive live screencast WebSocket (Admin / Local-trusted only)
+        if (url.pathname.startsWith('/ws/browser-use-live/')) {
+          if (cors.rejected) {
+            return corsRejectedResponse(cors)
+          }
+          const liveRequestKind = classifyH5Request(req, url, h5RequestContext)
+          if (liveRequestKind !== 'local-trusted' && liveRequestKind !== 'remote-desktop') {
+            return withCors(
+              Response.json({ error: 'Desktop-only capability' }, { status: 403 }),
+              cors,
+            )
+          }
+          if (forceAuth && !localAccessAuthorized && !remoteDesktopAuthorized) {
+            return withCors(
+              Response.json({ error: 'Unauthorized' }, { status: 401 }),
+              cors,
+            )
+          }
+          const rawTabId = decodeURIComponent(url.pathname.slice('/ws/browser-use-live/'.length))
+          const upgraded = server.upgrade(req, {
+            data: {
+              sessionId: 'browser-live',
+              connectedAt: Date.now(),
+              channel: 'browser-live',
+              browserLiveTabId: rawTabId || 'active',
+              sdkToken: null,
+              serverPort,
+              serverHost: localConnectHost,
+            },
+          })
+          if (upgraded) return undefined
+          return new Response('WebSocket upgrade failed', { status: 400 })
         }
 
         // WebSocket upgrade
@@ -599,12 +760,14 @@ export function startServer(port = PORT, host = HOST) {
           if (!sessionId || !/^[0-9a-zA-Z_-]{1,64}$/.test(sessionId)) {
             return new Response('Invalid session ID', { status: 400 })
           }
+          const wsRequestKind = classifyH5Request(req, url, h5RequestContext)
           const upgraded = server.upgrade(req, {
             data: {
               sessionId,
               connectedAt: Date.now(),
               channel: 'client',
               clientKind: petAccessAuthorized ? 'pet' : 'full',
+              remoteClient: wsRequestKind === 'remote-desktop' || wsRequestKind === 'remote-browser',
               powerActivityLeaseAuthorized: !petAccessAuthorized && isLocalAccessAuthorized(req, localTokenOverride),
               sdkToken: null,
               serverPort,
@@ -744,6 +907,7 @@ export function startServer(port = PORT, host = HOST) {
               handleApiRequest(req, url, {
                 remoteBrowser: requestKind === 'h5-browser',
                 requestKind,
+                serverPort,
               }),
             )
             return withCors(response, cors)
@@ -910,6 +1074,7 @@ export async function quiesceServerRuntimeForRecovery(): Promise<void> {
 export async function stopServerRuntimeForShutdown(
   options: { waitForCli?: boolean } = {},
 ): Promise<void> {
+  await getBrowserUseService().dispose().catch(() => {})
   await stopManagedAdapters()
   await stopMobilePushServices()
   for (const remote of publicAccessServers) remote.disable()

@@ -1,4 +1,4 @@
-import { api } from './client'
+import { api, getAuthToken, getBaseUrl } from './client'
 
 export type BrowserTargetKind = 'workspace' | 'chrome'
 
@@ -102,9 +102,11 @@ export type BrowserUseConfig = {
   showCursorOverlay: boolean
   autoOpenWorkspacePanel: boolean
   managedChromeHeadless: boolean
+  autoLaunchManagedChrome?: boolean
   blockedLoopbackPorts?: number[]
   chromeBinaryPath?: string
   chromeUserDataDir?: string
+  chromeCdpUrl?: string
   consentAcceptedAt?: string
   updatedAt?: string
 }
@@ -202,13 +204,34 @@ export const browserUseApi = {
       { timeout: CHROME_CONNECT_TIMEOUT_MS },
     )
   },
+  connectRemoteCdp(cdpUrl?: string) {
+    return api.post<ChromeConnectResult>(
+      '/api/browser-use/chrome/connect-cdp',
+      cdpUrl ? { cdpUrl } : {},
+      { timeout: CHROME_CONNECT_TIMEOUT_MS },
+    )
+  },
   disconnectChrome() {
     return api.post<ChromeDisconnectResult>('/api/browser-use/chrome/disconnect', {})
+  },
+  requestTakeover(payload: { tabId?: string; sessionId?: string; reason?: string }) {
+    return api.post<{ ok: true; takeover: BrowserTakeoverState; sessionId: string; tabId: string }>(
+      '/api/browser-use/takeover/request',
+      payload,
+    )
   },
   resumeTakeover(payload: { sessionId: string; takeoverId?: string; note?: string }) {
     return api.post<TakeoverResumeResult>('/api/browser-use/takeover/resume', payload)
   },
   abortTakeover(payload: { sessionId: string; takeoverId?: string; reason?: string }) {
     return api.post<TakeoverAbortResult>('/api/browser-use/takeover/abort', payload)
+  },
+  buildLiveViewWsUrl(tabId?: string) {
+    const base = getBaseUrl().replace(/\/+$/, '')
+    const wsBase = base.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:')
+    const targetTab = encodeURIComponent(tabId?.trim() || 'active')
+    const token = getAuthToken()
+    const query = token ? `?token=${encodeURIComponent(token)}` : ''
+    return `${wsBase}/ws/browser-use-live/${targetTab}${query}`
   },
 }

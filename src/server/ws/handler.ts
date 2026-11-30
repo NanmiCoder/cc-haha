@@ -868,8 +868,13 @@ function translateCliUsage(usage: unknown): TokenUsage {
 export type WebSocketData = {
   sessionId: string
   connectedAt: number
-  /** `p2p` is the desktop WebRTC endpoint's relay link; index.ts routes it to the P2P broker. */
-  channel: 'client' | 'sdk' | 'p2p'
+  /** `p2p` is the desktop WebRTC endpoint's relay link; `browser-live` streams CDP screencast frames. */
+  channel: 'client' | 'sdk' | 'p2p' | 'browser-live'
+  browserLiveTabId?: string
+  browserLiveDetach?: () => void
+  browserLiveClosed?: boolean
+  /** True when the WebSocket client connected remotely (remote Desktop or remote H5 browser). */
+  remoteClient?: boolean
   clientKind?: 'full' | 'pet'
   /** Only a machine-token authenticated local socket may take over an IM lease. */
   powerActivityLeaseAuthorized?: boolean
@@ -889,6 +894,21 @@ export type WebSocketData = {
 // Active WebSocket clients, grouped by session. Desktop, H5, and IM adapters can
 // legitimately watch the same running session at the same time.
 const activeSessions = new Map<string, Set<SessionConnection>>()
+
+/**
+ * Returns true when at least one active WebSocket client attached to `sessionId`
+ * is a remote client (e.g. a laptop connected to a Mac mini Desktop Host or H5).
+ */
+export function isSessionObservedByRemoteClient(sessionId: string): boolean {
+  const clients = activeSessions.get(sessionId)
+  if (!clients || clients.size === 0) return false
+  for (const client of clients) {
+    if (client.data.channel === 'client' && client.data.remoteClient) {
+      return true
+    }
+  }
+  return false
+}
 let activePetClient: SessionConnection | null = null
 
 const clientOutputCallbacks = new Map<

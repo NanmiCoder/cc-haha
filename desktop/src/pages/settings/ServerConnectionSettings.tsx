@@ -3,6 +3,7 @@ import {
   CircleAlert,
   CircleCheck,
   Cloud,
+  CloudUpload,
   Monitor,
   Pencil,
   Plus,
@@ -11,6 +12,9 @@ import {
   Trash2,
   TriangleAlert,
 } from 'lucide-react'
+import { api } from '@/api/client'
+import { RemoteSyncWizardModal } from '@/components/settings/RemoteSyncWizardModal'
+import { ServerHostModeSection } from '@/components/settings/ServerHostModeSection'
 import {
   SettingsBlock,
   SettingsGroup,
@@ -25,19 +29,24 @@ import { IconButton } from '@/components/ui/IconButton'
 import { Input } from '@/components/ui/Input'
 import { Modal } from '@/components/ui/Modal'
 import { useTranslation } from '@/i18n'
+import { getDesktopHost } from '@/lib/desktopHost'
 import {
   LOCAL_SERVER_PROFILE_ID,
   isInsecurePublicHttpServerUrl,
   normalizeServerProfileUrl,
+  parseServerConnectInput,
 } from '@/lib/desktopHost/serverProfileConfiguration'
 import type { ServerConnectionTestResult, ServerProfileSummary } from '@/lib/desktopHost/types'
 import { useServerConnectionStore } from '@/stores/serverConnectionStore'
+import { useUIStore } from '@/stores/uiStore'
 
 const ICON_STROKE = 1.75
 
 type EditorState = {
   open: boolean
   profile: ServerProfileSummary | null
+  quickPaste: string
+  pairing: boolean
   name: string
   baseUrl: string
   token: string
@@ -51,6 +60,8 @@ type EditorState = {
 const INITIAL_EDITOR_STATE: EditorState = {
   open: false,
   profile: null,
+  quickPaste: '',
+  pairing: false,
   name: '',
   baseUrl: '',
   token: '',
@@ -82,6 +93,7 @@ export function ServerConnectionSettings() {
   const saveProfile = useServerConnectionStore((s) => s.saveProfile)
   const deleteProfile = useServerConnectionStore((s) => s.deleteProfile)
   const testConnection = useServerConnectionStore((s) => s.testConnection)
+  const claimPairing = useServerConnectionStore((s) => s.claimPairing)
   const requestSwitchProfile = useServerConnectionStore((s) => s.requestSwitchProfile)
   const stopLocalSidecar = useServerConnectionStore((s) => s.stopLocalSidecar)
 
@@ -91,11 +103,36 @@ export function ServerConnectionSettings() {
   const [pendingDelete, setPendingDelete] = useState<ServerProfileSummary | null>(null)
   const [deleting, setDeleting] = useState(false)
   const [stoppingLocal, setStoppingLocal] = useState(false)
+  const [syncWizardOpen, setSyncWizardOpen] = useState(false)
+  const [remoteNeedsOnboardingSync, setRemoteNeedsOnboardingSync] = useState(false)
+
+  const desktopHost = getDesktopHost()
+  const canSyncLocalToRemote = activeMode === 'remote' && Boolean(desktopHost.localSync)
 
   useEffect(() => {
     void hydrateFromHost()
     void refreshServerStatus()
   }, [hydrateFromHost, refreshServerStatus])
+
+  useEffect(() => {
+    if (!canSyncLocalToRemote || connectionStatus !== 'online') {
+      setRemoteNeedsOnboardingSync(false)
+      return
+    }
+    let cancelled = false
+    void api.get<{ providers?: unknown[] }>('/api/providers')
+      .then((res) => {
+        if (!cancelled) {
+          setRemoteNeedsOnboardingSync(Array.isArray(res?.providers) && res.providers.length === 0)
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setRemoteNeedsOnboardingSync(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [canSyncLocalToRemote, connectionStatus, activeProfileId])
 
   const remoteProfiles = useMemo(
     () => profiles.filter((entry) => entry.mode === 'remote'),
@@ -134,6 +171,8 @@ export function ServerConnectionSettings() {
     setEditor({
       open: true,
       profile,
+      quickPaste: '',
+      pairing: false,
       name: profile.name,
       baseUrl: profile.baseUrl,
       token: '',
@@ -146,8 +185,80 @@ export function ServerConnectionSettings() {
   }
 
   const closeEditor = () => {
-    if (editor.saving || editor.testing) return
+    if (editor.saving || editor.testing || editor.pairing) return
     setEditor(INITIAL_EDITOR_STATE)
+  }
+
+  const applyQuickConnectString = async (rawInput: string) => {
+    const parsed = parseServerConnectInput(rawInput)
+    if (!parsed) {
+      setEditor((current) => ({ ...current, error: t('serverConnection.quickPasteInvalid') }))
+      return
+    }
+
+    const fallbackName = (() => {
+      if (parsed.name) return parsed.name
+      try {
+        return new URL(parsed.baseUrl).hostname
+      } catch {
+        return parsed.baseUrl
+      }
+    })()
+
+    if (parsed.pairCode) {
+      setEditor((current) => ({
+        ...current,
+        pairing: true,
+        error: null,
+        baseUrl: parsed.baseUrl,
+        name: current.name.trim() || fallbackName,
+        defaultWorkDir: current.defaultWorkDir.trim() || parsed.defaultWorkDir || '',
+      }))
+      try {
+        const result = await claimPairing({
+          baseUrl: parsed.baseUrl,
+          code: parsed.pairCode,
+        })
+        if (!result.ok || !result.token) {
+          setEditor((current) => ({
+            ...current,
+            pairing: false,
+            error: result.error ?? t('serverConnection.quickPastePairFailed'),
+          }))
+          return
+        }
+        const resolvedName =
+          editor.name.trim()
+          || parsed.name
+          || result.hostInfo?.hostname
+          || fallbackName
+        await saveProfile({
+          ...(editor.profile ? { id: editor.profile.id } : {}),
+          name: resolvedName,
+          baseUrl: result.serverUrl,
+          token: result.token,
+          defaultWorkDir: (editor.defaultWorkDir.trim() || parsed.defaultWorkDir || '') || null,
+        })
+        setEditor(INITIAL_EDITOR_STATE)
+      } catch (error) {
+        setEditor((current) => ({
+          ...current,
+          pairing: false,
+          error: error instanceof Error ? error.message : t('serverConnection.quickPastePairFailed'),
+        }))
+      }
+      return
+    }
+
+    setEditor((current) => ({
+      ...current,
+      name: current.name.trim() || fallbackName,
+      baseUrl: parsed.baseUrl,
+      token: parsed.token ?? current.token,
+      defaultWorkDir: current.defaultWorkDir.trim() || parsed.defaultWorkDir || '',
+      error: null,
+      testResult: null,
+    }))
   }
 
   const handleTestRow = async (profile: ServerProfileSummary) => {
@@ -333,6 +444,17 @@ export function ServerConnectionSettings() {
                 </span>
               ) : null}
             </span>
+            {canSyncLocalToRemote ? (
+              <Button
+                variant="secondary"
+                size="base"
+                icon={<CloudUpload size={14} strokeWidth={ICON_STROKE} aria-hidden="true" />}
+                onClick={() => setSyncWizardOpen(true)}
+                data-testid="server-sync-local-config-btn"
+              >
+                {t('serverConnection.syncOpenBtn')}
+              </Button>
+            ) : null}
             <Button
               variant="secondary"
               size="base"
@@ -342,6 +464,25 @@ export function ServerConnectionSettings() {
               {t('serverConnection.sidebarRefreshStatus')}
             </Button>
           </SettingsRow>
+
+          {canSyncLocalToRemote && remoteNeedsOnboardingSync ? (
+            <SettingsBlock data-testid="server-empty-sync-banner">
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius-md)] bg-[var(--color-info-container)] px-3 py-2.5 text-xs leading-[1.5] text-[var(--color-on-info-container)]">
+                <div className="flex min-w-0 flex-1 items-start gap-2">
+                  <CloudUpload size={14} strokeWidth={ICON_STROKE} aria-hidden="true" className="mt-px shrink-0" />
+                  <span>{t('serverConnection.syncEmptyServerPrompt')}</span>
+                </div>
+                <Button
+                  variant="primary"
+                  size="xs"
+                  icon={<CloudUpload size={12} strokeWidth={ICON_STROKE} aria-hidden="true" />}
+                  onClick={() => setSyncWizardOpen(true)}
+                >
+                  {t('serverConnection.syncStartBtn')}
+                </Button>
+              </div>
+            </SettingsBlock>
+          ) : null}
 
           {!protocolCompatible && protocolVersion !== null ? (
             <SettingsBlock>
@@ -534,6 +675,10 @@ export function ServerConnectionSettings() {
         </SettingsGroup>
       </SettingsSection>
 
+      {activeMode === 'local' && desktopHost.isDesktop ? (
+        <ServerHostModeSection />
+      ) : null}
+
       <SettingsSection title={t('serverConnection.capabilitiesTitle')}>
         <SettingsGroup>
           <SettingsBlock className="flex flex-col gap-2.5">
@@ -643,6 +788,47 @@ export function ServerConnectionSettings() {
             </div>
           ) : null}
 
+          {!editor.profile ? (
+            <div className="space-y-2 rounded-[var(--radius-card-inner)] border border-[var(--color-border)] bg-[var(--color-surface)] p-3">
+              <div className="text-xs font-medium text-[var(--color-text-primary)]">
+                {t('serverConnection.quickPasteTitle')}
+              </div>
+              <p className="text-xs leading-[1.5] text-[var(--color-text-tertiary)]">
+                {t('serverConnection.quickPasteHint')}
+              </p>
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                <div className="min-w-0 flex-1">
+                  <Input
+                    placeholder={t('serverConnection.quickPastePlaceholder')}
+                    aria-label={t('serverConnection.quickPasteTitle')}
+                    mono
+                    value={editor.quickPaste}
+                    onChange={(event) =>
+                      setEditor((current) => ({
+                        ...current,
+                        quickPaste: event.target.value,
+                        error: null,
+                      }))
+                    }
+                    data-testid="server-quick-paste-input"
+                  />
+                </div>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  loading={editor.pairing}
+                  disabled={!editor.quickPaste.trim() || editor.saving || editor.testing}
+                  onClick={() => void applyQuickConnectString(editor.quickPaste)}
+                  data-testid="server-quick-paste-apply-btn"
+                >
+                  {editor.pairing
+                    ? t('serverConnection.quickPastePairing')
+                    : t('serverConnection.quickPasteApplyBtn')}
+                </Button>
+              </div>
+            </div>
+          ) : null}
+
           <Input
             label={t('serverConnection.formNameLabel')}
             placeholder={t('serverConnection.formNamePlaceholder')}
@@ -659,6 +845,14 @@ export function ServerConnectionSettings() {
             required
             mono
             value={editor.baseUrl}
+            onPaste={(event) => {
+              const pasted = event.clipboardData.getData('text')
+              if (pasted && (pasted.trim().toLowerCase().startsWith('cchaha://') || pasted.includes('#pair=') || pasted.includes('#token='))) {
+                event.preventDefault()
+                setEditor((current) => ({ ...current, quickPaste: pasted }))
+                void applyQuickConnectString(pasted)
+              }
+            }}
             onChange={(event) =>
               setEditor((current) => ({
                 ...current,
@@ -721,6 +915,19 @@ export function ServerConnectionSettings() {
         cancelLabel={t('common.cancel')}
         confirmVariant="danger"
         loading={deleting}
+      />
+
+      <RemoteSyncWizardModal
+        open={syncWizardOpen}
+        onClose={() => setSyncWizardOpen(false)}
+        onOpenProvidersSettings={() => {
+          setSyncWizardOpen(false)
+          useUIStore.getState().setPendingSettingsTab('providers')
+        }}
+        onCompleted={() => {
+          setRemoteNeedsOnboardingSync(false)
+          void refreshServerStatus()
+        }}
       />
     </div>
   )

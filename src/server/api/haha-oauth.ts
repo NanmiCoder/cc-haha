@@ -12,10 +12,14 @@
 
 import { z } from 'zod'
 import { hahaOAuthService } from '../services/hahaOAuthService.js'
+import { parseOAuthCallbackInput } from '../services/oauthCallbackParser.js'
 import { ApiError, errorResponse } from '../middleware/errorHandler.js'
 
 const StartRequestSchema = z.object({
-  serverPort: z.number().int().positive(),
+  serverPort: z.number().int().positive().optional(),
+  manual: z.boolean().optional(),
+}).refine((data) => data.manual === true || typeof data.serverPort === 'number', {
+  message: 'serverPort (positive integer) required unless manual=true',
 })
 
 function html(body: string): Response {
@@ -46,10 +50,36 @@ export async function handleHahaOAuthApi(
       }
       const session = hahaOAuthService.startSession({
         serverPort: parsed.data.serverPort,
+        manual: parsed.data.manual === true,
       })
       return Response.json({
         authorizeUrl: session.authorizeUrl,
         state: session.state,
+        manual: session.isManual,
+      })
+    }
+
+    if (action === 'complete' && req.method === 'POST') {
+      let body: unknown
+      try {
+        body = await req.json()
+      } catch {
+        throw ApiError.badRequest('Invalid JSON body')
+      }
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        throw ApiError.badRequest('JSON object body required')
+      }
+      const parsed = parseOAuthCallbackInput(body as Record<string, unknown>)
+      if (!parsed) {
+        throw ApiError.badRequest('Valid authorization code and state (or pasted code#state / callback URL) required')
+      }
+      const tokens = await hahaOAuthService.completeSession(parsed.code, parsed.state)
+      return Response.json({
+        ok: true,
+        loggedIn: true,
+        expiresAt: tokens.expiresAt,
+        scopes: tokens.scopes,
+        subscriptionType: tokens.subscriptionType,
       })
     }
 

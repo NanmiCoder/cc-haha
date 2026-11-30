@@ -2,19 +2,26 @@ import '@testing-library/jest-dom/vitest'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ServerConnectionSettings } from './ServerConnectionSettings'
+import { remoteSyncApi } from '@/api/remoteSync'
+import { browserHost } from '@/lib/desktopHost/browserHost'
+import type { DesktopHost } from '@/lib/desktopHost/types'
 import { useServerConnectionStore } from '@/stores/serverConnectionStore'
 
 describe('ServerConnectionSettings', () => {
+  const originalDesktopHost = window.desktopHost
   const saveProfileSpy = vi.fn()
   const deleteProfileSpy = vi.fn()
   const testConnectionSpy = vi.fn()
+  const claimPairingSpy = vi.fn()
   const requestSwitchSpy = vi.fn()
   const stopLocalSpy = vi.fn()
 
   beforeEach(() => {
+    window.localStorage.setItem('cc-haha-locale', 'en')
     saveProfileSpy.mockReset()
     deleteProfileSpy.mockReset()
     testConnectionSpy.mockReset()
+    claimPairingSpy.mockReset()
     requestSwitchSpy.mockReset().mockResolvedValue(true)
     stopLocalSpy.mockReset().mockResolvedValue(undefined)
 
@@ -70,6 +77,7 @@ describe('ServerConnectionSettings', () => {
       saveProfile: saveProfileSpy,
       deleteProfile: deleteProfileSpy,
       testConnection: testConnectionSpy,
+      claimPairing: claimPairingSpy,
       requestSwitchProfile: requestSwitchSpy,
       stopLocalSidecar: stopLocalSpy,
     })
@@ -77,6 +85,11 @@ describe('ServerConnectionSettings', () => {
 
   afterEach(() => {
     cleanup()
+    if (typeof originalDesktopHost === 'undefined') {
+      Reflect.deleteProperty(window, 'desktopHost')
+    } else {
+      window.desktopHost = originalDesktopHost
+    }
     vi.restoreAllMocks()
   })
 
@@ -158,5 +171,118 @@ describe('ServerConnectionSettings', () => {
         defaultWorkDir: null,
       })
     })
+  })
+
+  it('supports one-click Quick Paste pairing via cchaha://connect?...#pair=...', async () => {
+    claimPairingSpy.mockResolvedValue({
+      ok: true,
+      serverUrl: 'http://192.168.1.50:3456',
+      token: 'cch_srv_paired_token_1234',
+      hostInfo: { hostname: 'mac-mini-host', platform: 'darwin', arch: 'arm64' },
+    })
+    saveProfileSpy.mockResolvedValue({
+      id: 'srv-paired',
+      name: 'Mac Mini',
+      mode: 'remote',
+      baseUrl: 'http://192.168.1.50:3456',
+      defaultWorkDir: '/workspace',
+      tokenSet: true,
+      tokenPreview: 'cch_srv_...1234',
+      lastConnectedAt: null,
+      lastKnownHost: 'mac-mini-host',
+      lastKnownOs: 'darwin/arm64',
+      lastKnownVersion: '0.9.2',
+    })
+
+    render(<ServerConnectionSettings />)
+    fireEvent.click(screen.getByTestId('server-profile-add-button'))
+
+    const quickInput = await screen.findByTestId('server-quick-paste-input')
+    fireEvent.change(quickInput, {
+      target: { value: 'cchaha://connect?url=http%3A%2F%2F192.168.1.50%3A3456&name=Mac+Mini&workdir=%2Fworkspace#pair=ABCD-EFGH' },
+    })
+    fireEvent.click(screen.getByTestId('server-quick-paste-apply-btn'))
+
+    await waitFor(() => {
+      expect(claimPairingSpy).toHaveBeenCalledWith({
+        baseUrl: 'http://192.168.1.50:3456',
+        code: 'ABCD-EFGH',
+      })
+    })
+    await waitFor(() => {
+      expect(saveProfileSpy).toHaveBeenCalledWith({
+        name: 'Mac Mini',
+        baseUrl: 'http://192.168.1.50:3456',
+        token: 'cch_srv_paired_token_1234',
+        defaultWorkDir: '/workspace',
+      })
+    })
+  })
+
+  it('renders Host Mode pairing card in local desktop mode and allows generating and revoking device tokens', async () => {
+    const mockHost: DesktopHost = {
+      ...browserHost,
+      kind: 'electron',
+      isDesktop: true,
+    }
+    window.desktopHost = mockHost
+
+    useServerConnectionStore.setState({
+      activeProfileId: 'local',
+      activeMode: 'local',
+    })
+
+    const getAuthTokensSpy = vi.spyOn(remoteSyncApi, 'getAuthTokens').mockResolvedValue({
+      ok: true,
+      envTokenConfigured: false,
+      hostModeActive: true,
+      tokens: [
+        {
+          id: 'tok-laptop-1',
+          name: 'MacBook Air',
+          tokenPreview: 'cch_srv_...abcd',
+          createdAt: '2026-01-01T00:00:00.000Z',
+          lastUsedAt: null,
+        },
+      ],
+      pairing: { active: false },
+      port: 3456,
+      hostname: 'mac-mini-host',
+      serverMode: 'local',
+      addresses: [
+        { address: '192.168.1.50', kind: 'lan', url: 'http://192.168.1.50:3456' },
+      ],
+    })
+    const createPairSpy = vi.spyOn(remoteSyncApi, 'createPairingCode').mockResolvedValue({
+      ok: true,
+      code: 'ZXCV-1234-QWER-5678',
+      expiresAt: '2026-01-01T00:05:00.000Z',
+      ttlSeconds: 300,
+      port: 3456,
+      hostname: 'mac-mini-host',
+      serverMode: 'local',
+      addresses: [{ address: '192.168.1.50', kind: 'lan', url: 'http://192.168.1.50:3456' }],
+      connectUri: 'cchaha://connect?url=http%3A%2F%2F192.168.1.50%3A3456#pair=ZXCV-1234-QWER-5678',
+      connectUrls: [
+        {
+          address: '192.168.1.50',
+          kind: 'lan',
+          url: 'http://192.168.1.50:3456',
+          connectUri: 'cchaha://connect?url=http%3A%2F%2F192.168.1.50%3A3456#pair=ZXCV-1234-QWER-5678',
+        },
+      ],
+    })
+    const revokeSpy = vi.spyOn(remoteSyncApi, 'revokeAuthToken').mockResolvedValue({ ok: true })
+
+    render(<ServerConnectionSettings />)
+
+    expect(await screen.findByText('MacBook Air')).toBeInTheDocument()
+    expect(getAuthTokensSpy).toHaveBeenCalled()
+
+    fireEvent.click(screen.getByTestId('host-mode-generate-pair-btn'))
+    await waitFor(() => expect(createPairSpy).toHaveBeenCalledTimes(1))
+
+    fireEvent.click(screen.getByLabelText(/Revoke device token/i))
+    await waitFor(() => expect(revokeSpy).toHaveBeenCalledWith('tok-laptop-1'))
   })
 })

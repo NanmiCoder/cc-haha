@@ -11,10 +11,13 @@ const apiMock = vi.hoisted(() => ({
   getConfig: vi.fn(),
   updateConfig: vi.fn(),
   connectChrome: vi.fn(),
+  connectRemoteCdp: vi.fn(),
   launchManagedChrome: vi.fn(),
   disconnectChrome: vi.fn(),
   resumeTakeover: vi.fn(),
   abortTakeover: vi.fn(),
+  requestTakeover: vi.fn(),
+  buildLiveViewWsUrl: vi.fn(() => 'ws://127.0.0.1:3456/ws/browser-use-live'),
 }))
 
 vi.mock('@/api/browserUse', () => ({
@@ -306,5 +309,48 @@ describe('BrowserUseSettings', () => {
     expect(copyBtn.className).toContain('v6c-raised')
     expect(copyBtn.className).toContain('v6c-pressable')
     expect(copyBtn.className).toContain('rounded-[var(--radius-control)]')
+  })
+
+  it('connects to an external/sidecar CDP endpoint and persists headless/auto-launch switches', async () => {
+    const connectedStatus: BrowserUseStatus = {
+      ...baseStatus,
+      chrome: {
+        ...baseStatus.chrome,
+        mode: 'managed',
+        browserName: 'Chromium',
+        port: 9222,
+      },
+    }
+    apiMock.connectRemoteCdp.mockResolvedValueOnce({
+      ok: true,
+      chrome: connectedStatus.chrome,
+      status: connectedStatus,
+    })
+
+    render(<BrowserUseSettings />)
+    await screen.findByText('Google Chrome')
+
+    const headlessToggle = screen.getByLabelText('Run Managed Chrome headless')
+    fireEvent.click(headlessToggle)
+    await waitFor(() => {
+      expect(apiMock.updateConfig).toHaveBeenCalledWith({ managedChromeHeadless: true })
+    })
+
+    const autoLaunchToggle = screen.getByLabelText('Auto-launch Managed Chrome on demand')
+    fireEvent.click(autoLaunchToggle)
+    await waitFor(() => {
+      expect(apiMock.updateConfig).toHaveBeenCalledWith({ autoLaunchManagedChrome: true })
+    })
+
+    const cdpInput = screen.getByLabelText('External / Sidecar CDP Endpoint')
+    fireEvent.change(cdpInput, { target: { value: 'http://browser:9222' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Connect CDP' }))
+
+    await waitFor(() => {
+      expect(apiMock.connectRemoteCdp).toHaveBeenCalledWith('http://browser:9222')
+    })
+    await waitFor(() => {
+      expect(apiMock.updateConfig).toHaveBeenCalledWith({ chromeCdpUrl: 'http://browser:9222' })
+    })
   })
 })

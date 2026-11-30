@@ -1,125 +1,209 @@
 ---
 title: Standalone Server and Cloud Remote Mode
 nav_title: Cloud Server
-description: Deploy CC-Haha Server on Ubuntu, a LAN host, or Docker, and connect remotely from the Desktop app.
+description: Deploy CC-Haha Server via Docker, one-line Linux script, or Mac mini Desktop Host Mode, pair in 10 seconds, sync local models and Skills, and use remote Browser Use and Computer Use.
 order: 10
 ---
 
 # Standalone Server and Cloud Remote Mode
 
-You can deploy CC-Haha Server as a standalone background service on an Ubuntu cloud VM, a home lab machine, or Docker, and connect to it from the macOS or Windows Desktop app. Sessions, scheduled tasks, and IM bots keep running 24/7 on the remote machine after you close your laptop, while the Desktop client skips starting its local sidecar and uses zero local CPU or memory for agent execution.
+You can run CC-Haha 24/7 on a LAN server, Ubuntu cloud VM, Docker host, or an always-on Mac mini, and connect from the CC-Haha Desktop app on your laptop. Sessions, subagents, scheduled tasks, and IM bots keep running after you close your laptop lid, while the Desktop client skips starting its local sidecar so your laptop uses zero local CPU or memory for agent execution.
 
-## Architecture and runtime modes
+## Choose your deployment mode
 
-CC-Haha Desktop supports two runtime modes:
+Pick the mode that fits your hardware and workload:
 
-- **Local mode (`local`)**: Desktop automatically starts and supervises its built-in local server and local IM adapters on your computer.
-- **Remote Server mode (`remote`)**: Desktop connects over HTTPS / WSS (or private-network HTTP / WS) to a standalone `claude-haha server` instance using a dedicated Server Admin Token.
+| Mode | Best for | Startup | Models / Skills / MCP | Remote Browser Use | Remote Computer Use |
+|------|----------|---------|-----------------------|--------------------|---------------------|
+| **Option A: Docker Compose** (Recommended) | Linux cloud VMs, NAS, LAN servers | `docker compose up -d` | Supported (one-click sync + headless OAuth) | Supported (`--profile browser` adds Chromium sidecar) | Not available (headless) |
+| **Option B: Linux One-Line Installer** | Ubuntu / Debian hosts where agents need host toolchains | `install.sh` + `systemd` | Supported (one-click sync + headless OAuth) | Supported (install Chromium; auto-headless) | Only with desktop GUI |
+| **Option C: Mac mini Desktop Host Mode** | Always-on Mac mini or office Mac | Signed CC-Haha Desktop app | Uses host's existing setup directly | Supported (host Chrome + Live View) | **Native support** (signed `cu-helper` controls remote macOS) |
 
-In Remote Server mode, conversations, directory browsing and folder creation, drag-and-drop or pasted file attachments, model providers, MCP servers, skills, plugins, scheduled tasks, and remote IM adapters all run directly on the remote host. Open tabs are isolated per server profile so you can switch between **Local** and multiple **Cloud** servers from the sidebar at any time.
+## How LAN and remote communication work
 
-## Step 1: Deploy the server on Ubuntu or Docker
+Desktop communicates directly with the server over HTTP REST APIs (providers, filesystem, Skills, MCP, settings) and WebSockets (streaming chat, tool output, and Remote Browser Live View):
 
-Ready-to-use templates for `Dockerfile`, `docker-compose.yml`, `systemd`, Nginx, and Caddy live under `deploy/server/` in the repository.
+- **State lives on the server**: transcripts, workspace repositories, providers, installed Skills, and MCP servers live on the server host, and every tool executes there.
+- **Desktop is your control window**: your laptop renders the UI, streams responses, uploads dragged or pasted attachments inline, and optionally syncs your local providers, Skills, and MCP config to a fresh server.
+- **Per-device revocable tokens**: each paired laptop receives its own Server Admin Token (`cch_srv_...`) that can be revoked individually and stays separate from restricted mobile H5 tokens.
 
-### Option A: Ubuntu source + systemd service
+---
 
-1. Install system prerequisites (Ubuntu 22.04 / 24.04):
+## Step 1: Start the server in one command
 
-```bash
-sudo apt-get update && sudo apt-get install -y git ripgrep curl ca-certificates openssh-client python3 nodejs npm
-curl -fsSL https://bun.sh/install | bash
-source ~/.bashrc
-```
+### Option A: Docker Compose (Recommended for Linux / NAS)
 
-2. Clone the repository, install dependencies, and build web assets:
+1. Clone the repository (or copy `deploy/server/`) and launch:
 
 ```bash
 git clone https://github.com/NanmiCoder/cc-haha.git /opt/cc-haha
 cd /opt/cc-haha
-bun install
-(cd adapters && bun install)
-(cd mobile && bun install)
-(cd desktop && bun install && bun run build)
-```
 
-3. Generate a named Server Admin Token (printed once in plaintext; stored only as a SHA-256 hash on disk):
-
-```bash
-bun --no-env-file run ./bin/claude-haha server token create --name "my-macbook"
-```
-
-4. Test in the foreground or install the `systemd` unit:
-
-```bash
-bun --no-env-file run ./bin/claude-haha server start \
-  --host 127.0.0.1 \
-  --port 3456 \
-  --workspace-root ~/projects
-```
-
-To run as a background service on boot, copy `deploy/server/cc-haha-server.service` to `/etc/systemd/system/cc-haha-server.service`, adjust the user and paths, and enable it:
-
-```bash
-sudo systemctl daemon-reload
-sudo systemctl enable --now cc-haha-server
-sudo journalctl -u cc-haha-server -f
-```
-
-### Option B: Docker Compose
-
-From the repository root:
-
-```bash
+# Standard server (binds 0.0.0.0:3456 for easy LAN / Tailscale access)
 docker compose -f deploy/server/docker-compose.yml up -d --build
-docker logs -f cc-haha-server
+
+# Full stack (adds an isolated Chromium CDP sidecar for zero-config Remote Browser Use)
+docker compose -f deploy/server/docker-compose.yml --profile browser up -d --build
 ```
 
-If no admin token exists yet in the persistent volume, the container automatically creates an initial `bootstrap` token on first launch and prints it once to the container logs. You can create, list, or revoke named tokens at any time:
+Key environment variables (set in `.env` or inline):
+
+- `CC_HAHA_BIND`: defaults to `0.0.0.0:3456` for LAN / Tailscale access; set to `127.0.0.1:3456` when fronting with a public Nginx or Caddy TLS proxy.
+- `CC_HAHA_WORKSPACE_DIR`: host path mounted at `/workspace` (defaults to `./workspace`).
+- `PUID` / `PGID`: container runtime UID / GID for `cchaha` (defaults to `10001`). When mounting an existing host repository on Linux (typically UID `1000`), pass `PUID=$(id -u) PGID=$(id -g)` so the container can write to mounted files cleanly.
+
+2. Generate a one-time pairing code (see Step 2):
 
 ```bash
-docker exec cc-haha-server bun --no-env-file run ./bin/claude-haha server token create --name "office-pc"
-docker exec cc-haha-server bun --no-env-file run ./bin/claude-haha server token list
-docker exec cc-haha-server bun --no-env-file run ./bin/claude-haha server token revoke <token-id>
+docker exec -it cc-haha-server claude-haha server pair
 ```
 
-## Step 2: Secure network transport (HTTPS reverse proxy or private mesh)
+### Option B: Linux host one-line installer (`systemd` user service)
 
-A Server Admin Token grants full configuration and workspace execution privileges. Never send it over cleartext HTTP on the public internet:
+When agents need direct access to host Docker, Python, CUDA, or Git credentials, install directly on Ubuntu / Debian:
 
-- **Public domain**: Front `127.0.0.1:3456` with Nginx (`deploy/server/nginx.conf`) or Caddy (`deploy/server/Caddyfile`) to terminate TLS, enable WebSocket upgrades on `/ws/*`, and block `/sdk/*`.
-- **Private mesh**: Connect over Tailscale or WireGuard (for example `http://100.x.y.z:3456`) without opening public firewall ports.
+```bash
+bash deploy/server/install.sh
+```
 
-Desktop displays a security warning if a remote profile targets a non-private `http://` address.
+The installer sets up Bun, builds web assets, installs `~/.local/bin/claude-haha` and `~/.local/bin/cc-haha-server`, and registers a user-level `systemd` service on Linux (or `launchd` agent on macOS). Useful operations commands:
 
-## Step 3: Connect from CC-Haha Desktop
+```bash
+systemctl --user status cc-haha-server
+journalctl --user -u cc-haha-server -f
+cc-haha-server pair    # or: claude-haha server pair
+```
 
-1. Open **Settings → Server & Cloud** (or click the **Local** environment pill at the top of the sidebar and choose **Manage server connections...**).
-2. Click **Add Remote Server** and fill in:
-   - **Profile Name**: e.g. `Ubuntu Cloud VM`
-   - **Server URL**: e.g. `https://code.example.com` or `http://100.80.1.2:3456`
-   - **Admin Token**: paste the `cch_srv_...` token from `claude-haha server token create` (use a Server Admin Token rather than a restricted phone H5 token)
-   - **Default Remote Workspace (optional)**: e.g. `/workspace` or `/home/ubuntu/projects`
-3. Click **Test Connection** to verify latency, protocol compatibility, and remote host metadata, then click **Save**.
-4. Click **Connect** in Settings or switch directly from the sidebar environment pill.
+### Option C: Mac mini Desktop Host Mode (always-on + Remote Computer Use)
 
-### Local runtime lifecycle on switch
+On an always-on Mac mini or office Mac, you do **not** need a standalone CLI server — run the signed **Claude Code Haha Desktop** app directly:
+
+1. Open CC-Haha Desktop on the Mac mini in **Local** mode.
+2. Go to **Settings → Server & Cloud** and find the **This Computer as Host (LAN / Tailscale)** section.
+3. Click **Generate Pairing Code**. The host automatically detects its LAN and Tailscale IP addresses and generates a 5-minute single-use connect string and QR code.
+
+> To use unattended Remote Computer Use on a Mac mini, complete the "Mac mini 24/7 Host Checklist" in Step 5 below.
+
+---
+
+## Step 2: Pair from your laptop in 10 seconds
+
+No manual URL assembly or long token copy-pasting is required:
+
+1. Generate a one-time pairing code on the server (valid for 5 minutes, single-use, auto-locks after 5 failed attempts):
+   - **Linux / Docker**: run `claude-haha server pair` (in Docker: `docker exec -it cc-haha-server claude-haha server pair`) to display the `cchaha://connect?url=...#pair=...` connect string and terminal QR code.
+   - **Mac mini Host**: click **Generate Pairing Code** in **Settings → Server & Cloud → This Computer as Host** and click **Copy Connect String** (switch between LAN and Tailscale pills if multiple addresses exist).
+2. On your laptop, open **Settings → Server & Cloud** (or click the **Local** environment pill in the sidebar and choose **Manage server connections...**).
+3. Click **Add Remote Server**, paste `cchaha://connect?...#pair=...` into **Quick Connect String / Pairing Code**, and click **Pair & Add**.
+   - Desktop exchanges the one-time code for a per-device `cch_srv_...` admin token and stores it in your OS keychain (macOS Keychain / Windows Credential Manager).
+4. Click **Connect** in Settings, or switch anytime between **Local** and multiple **Cloud / Mac mini** hosts from the sidebar environment pill.
+
+### Manual tokens and per-device revocation
+
+For automation or scripted setups, you can still manage tokens via CLI:
+
+```bash
+claude-haha server token create --name "my-macbook"
+claude-haha server token list
+claude-haha server token revoke <token-id>
+```
+
+In Mac mini Host Mode, you can also view every paired remote desktop and revoke its token in one click under **Settings → Server & Cloud → Paired Remote Desktops**.
+
+### Network security (LAN / Tailscale vs. public internet)
+
+- **LAN / Tailscale / WireGuard private mesh**: connect directly over `http://192.168.x.x:3456` or `http://100.x.y.z:3456`. For remote access outside your home or office LAN, Tailscale is strongly recommended (zero open ports, end-to-end encrypted).
+- **Public domain**: a Server Admin Token grants full workspace execution privileges. **Never expose cleartext HTTP on the public internet.** Use `deploy/server/Caddyfile` or `deploy/server/nginx.conf` to terminate HTTPS, forward `/ws/*` WebSocket upgrades, and block internal `/sdk/*` routes.
+
+---
+
+## Step 3: Onboard a fresh server (Sync Models, Skills & MCP)
+
+A brand-new Linux or Docker server starts with zero providers, Skills, or MCP servers. Right after connecting:
+
+### 1. One-click Local → Server Sync Wizard
+
+Open **Settings → Server & Cloud** while connected to the remote server:
+
+- If the remote server has zero providers configured, a prompt banner appears automatically — click **Sync Now** (or click **Sync Local Config** anytime).
+- **API Key Model Providers**: pick which local providers to import in batch. Duplicates are skipped automatically, and local `127.0.0.1` loopback proxy settings are stripped so the server does not fail trying to reach your laptop's proxy.
+- **Skills (automatic 4-lane routing)**:
+  - **Marketplace**: Skills originally installed from the catalog are cleanly reinstalled on the server.
+  - **Pure Upload**: Custom Markdown-only Skills are selected by default and uploaded to remote `~/.claude/skills/`.
+  - **Review Scripts**: Skills containing `.sh` / `.py` / `.js` scripts are unchecked by default with warnings so you can verify remote runtime dependencies first.
+  - **Local Only**: Skills referencing macOS-only commands such as `osascript` are flagged so you do not break Linux runs.
+- **MCP Servers (with remote preflight)**: Opening the wizard runs `POST /api/mcp/preflight` on the server:
+  - `http` / `sse` endpoints are marked **Ready**;
+  - `stdio` servers are checked for required binaries (`npx`, `uvx`, `python3`, etc.) on the remote host, and configs referencing local laptop paths (`/Users/...`) are filtered out.
+- **Portable Preferences**: Optionally sync language, permission mode, and effort level without touching server workspace paths.
+
+### 2. Sign in to Official OAuth Accounts remotely (Headless OAuth)
+
+For security, local **Claude / ChatGPT / Grok / DeepSeek** OAuth tokens are never copied across machines. Instead, open **Settings → Model Providers** while connected to the remote server and sign in directly:
+
+- **Claude Official**: Click Sign In to open the official authorization page in your laptop's browser, then paste the displayed authorization code (`code#state`) into Desktop to finish remote sign-in.
+- **ChatGPT / Grok / DeepSeek Official**: Desktop opens a temporary local callback relay (Loopback Relay) on your laptop. After you finish signing in in your browser, Desktop forwards the callback directly to the remote server automatically — no browser needed on the server. If a network restriction blocks the automatic redirect, paste the full callback URL from your browser address bar into the fallback input.
+
+---
+
+## Step 4: Remote Browser Use and Interactive Live View
+
+Because the built-in Workspace Browser only exists inside a local Electron window, Remote Server mode uses **Managed Chrome / Chromium** on the server:
+
+1. **Docker users**: Start with `--profile browser`. `docker-compose.yml` launches the `cc-haha-browser` sidecar and defaults `CC_HAHA_CHROME_CDP_URL=http://cc-haha-browser:9222` (the server resolves container DNS hostnames to IP literals automatically to satisfy Chromium's DevTools `Host` validation).
+2. **Linux host users**: Install Chromium or Google Chrome on the server, enable Browser Use in **Settings → Browser Use**, and turn on **Auto-launch Managed Chrome on demand**. Headless Linux hosts automatically launch with `--headless=new` and container-safe flags.
+3. **External CDP endpoint**: You can also enter any `http://<host>:9222` endpoint under **Settings → Browser Use → External / Sidecar CDP Endpoint** and click **Connect CDP**.
+4. **Logins & CAPTCHAs via Interactive Live View**:
+   - Whenever an agent controls remote Chrome or pauses for a login/verification takeover, click **Live View** (or **Open Live View to Take Over**).
+   - Desktop streams the remote Chrome viewport interactively over WebSocket — click buttons, scroll, navigate, and type credentials directly inside the modal.
+   - Click **Done, continue** to hand the logged-in session back to the agent.
+
+---
+
+## Step 5: Mac mini 24/7 Host Mode & Remote Computer Use
+
+If you want to control GUI desktop apps (Xcode, Figma, WeChat, internal enterprise apps) on a remote Mac mini from your laptop, use **Option C: Mac mini Desktop Host Mode**. Native macOS `cu-helper` verifies the signed bundle chain (`Desktop -> Sidecar -> cu-helper`), so standalone CLI `claude-haha server` cannot invoke macOS Computer Use.
+
+### Mac mini unattended 5-item checklist
+
+1. **Attach a virtual display (critical)**: macOS suspends GPU window rendering without an active display, causing screenshots and clicks to fail.
+   - Install **BetterDisplay** to create a 1920×1080 virtual display, or plug in an inexpensive **HDMI / USB-C dummy plug**.
+2. **Disable sleep and enable auto-restart on power loss**:
+
+```bash
+sudo pmset -a sleep 0 displaysleep 0 disksleep 0 autorestart 1
+```
+
+3. **Auto-login and Launch at Login**:
+   - For fully hands-free recovery after power outages, turn off FileVault in **System Settings → Privacy & Security** and enable automatic login under **Users & Groups** (if physical security requires FileVault, keep it enabled and unlock once after reboots).
+   - Add **Claude Code Haha** under **System Settings → General → Login Items**.
+   - **Pin the host port (recommended)**: Set a fixed port (such as `3456`) under **Settings → Phone connection → Same Wi-Fi** on the Mac mini so reboots never drift to a different port for paired laptops.
+4. **One-time macOS TCC permissions**:
+   - Directly on the Mac mini (or via Tailscale + macOS **Screen Sharing** / VNC), open CC-Haha Desktop → **Settings → Computer Use** → **Open Permission Card**, and grant both **Accessibility** and **Screen Recording**.
+5. **Control remotely from your laptop**:
+   - Once your laptop is paired and switched to the Mac mini profile, **Settings → Computer Use** (and the composer `+` menu) unlocks with a clear warning banner naming the remote Mac mini host.
+   - Enabling Computer Use still uses the single global consent dialog, explicitly confirming that the agent will control the remote host rather than your local laptop.
+
+---
+
+## Local runtime lifecycle on switch
 
 - Launching Desktop while a remote profile is active **skips starting** the local sidecar server and local IM adapters completely.
 - Switching from **Local** to a **Remote** profile while Desktop is open:
   - Automatically stops the local sidecar if local has zero active sessions and no active Cloudflare tunnel;
   - Prompts whether to **Keep local running & switch** or **Stop local runtime & switch** when local tasks or a phone tunnel are active.
 
-## Capability behavior in Remote Server mode
+## Capability comparison in Remote mode
 
-| Capability | Behavior when connected to a remote server |
-|------------|--------------------------------------------|
-| Sessions, subagents, workflows, scheduled tasks | Execute on the remote server; closing Desktop never interrupts running work |
-| Project picker & folder creation | Switches to remote filesystem browsing with `--workspace-root` shortcuts and inline `mkdir` |
-| Drag-and-drop / pasted images & documents | Automatically uploaded inline to the remote session without requiring shared local paths |
-| Providers, MCP, Skills, remote IM bots | Full remote management; restarting IM bots in Settings restarts the remote server's supervised adapters |
-| Interactive terminal panel | Agent Bash tools run remotely; the standalone terminal pane shows a remote notice with one-click **Copy SSH Command** |
-| Open with local IDE / Finder | Hides local OS app targets while keeping in-app file preview, Diff review, and **Copy Remote Path** |
-| Computer Use | Available in Local mode only; shows a clear notice while connected remotely |
+| Capability | Linux / Docker Standalone Server | Mac mini Desktop Host Mode |
+|------------|----------------------------------|----------------------------|
+| Sessions, subagents, workflows, scheduled tasks | Runs on remote server; closing Desktop never interrupts work | Runs on Mac mini; closing Desktop never interrupts work |
+| Project picker & folder creation | Remote filesystem tree + inline `mkdir` | Remote filesystem tree + inline `mkdir` |
+| Drag-and-drop / pasted images & documents | Uploaded inline to the remote session | Uploaded inline to the remote session |
+| Providers, Skills, MCP | One-click local sync + remote Headless OAuth | Uses Mac mini's existing config; also supports local sync |
+| Remote IM bots (Feishu / WeChat / DingTalk, etc.) | Supervised by standalone server; remote restart supported | Supervised by Electron host; remote restart supported |
+| Browser Use | Headless Chrome / Docker Chromium sidecar + **Interactive Live View** | Host Chrome + **Interactive Live View** |
+| Computer Use (desktop GUI) | Not available (headless) | **Native support** (controls remote Mac mini screen & apps) |
+| Interactive terminal panel | Agent Bash runs remotely; terminal pane offers **Copy SSH Command** | Agent Bash runs remotely; terminal pane offers **Copy SSH Command** |
 
-For CLI flags, environment variables, and protocol details, see [Local Server and API](../internals/server.md).
+For CLI flags, pairing protocol, and API details, see [Local Server and API](../internals/server.md).

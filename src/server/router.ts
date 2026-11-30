@@ -30,6 +30,7 @@ import { handleMcpApi } from './api/mcp.js'
 import { handleDiagnosticsApi } from './api/diagnostics.js'
 import { handleDoctorApi } from './api/doctor.js'
 import { handleH5AccessApi } from './api/h5-access.js'
+import { handleServerAuthApi, handleServerPairApi } from './api/server-auth.js'
 import { handleActivityStatsApi } from './api/activityStats.js'
 import { handleUsageSummaryApi } from './api/usage-summary.js'
 import { handleOpenTargetsApi } from './api/open-targets.js'
@@ -64,6 +65,10 @@ async function handleApiRequestWithoutPerformance(req: Request, url: URL, contex
   if (
     parts[1] === 'usage-summary' ||
     parts[1] === 'themes' ||
+    parts[1] === 'server-auth' ||
+    parts[1] === 'server-pair' ||
+    (parts[1] === 'skills' && req.method !== 'GET') ||
+    (parts[1] === 'mcp' && parts[2] === 'preflight') ||
     (parts[1] === 'adapters' && parts[2] === 'runtime' && parts[3] === 'restart')
   ) {
     return Response.json({ error: 'Desktop-only capability' }, { status: 403 })
@@ -234,6 +239,12 @@ async function routeApiRequest(req: Request, url: URL, context: ApiRequestContex
 
     case 'h5-access':
       return handleH5AccessApi(req, url, segments)
+
+    case 'server-pair':
+      return handleServerPairApi(req, url, segments, { serverPort: context.serverPort ?? 3456 })
+
+    case 'server-auth':
+      return handleServerAuthApi(req, url, segments, { serverPort: context.serverPort ?? 3456 })
 
     case 'activity-stats':
       return handleActivityStatsApi(req, url, segments)

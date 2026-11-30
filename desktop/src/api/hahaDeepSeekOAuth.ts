@@ -11,11 +11,24 @@ export type HahaDeepSeekOAuthStatus =
 
 export const hahaDeepSeekOAuthApi = {
   /** `locale` only picks the language of the DeepSeek login page. */
-  start(locale?: string) {
-    return api.post<{ authorizeUrl: string; state: string }>(
+  start(localeOrOptions?: string | { locale?: string; manual?: boolean; redirectPort?: number }) {
+    const body = typeof localeOrOptions === 'string'
+      ? (localeOrOptions ? { locale: localeOrOptions } : {})
+      : (localeOrOptions ?? {})
+    return api.post<{
+      authorizeUrl: string
+      state: string
+      redirectUri?: string
+      manual?: boolean
+      callbackPath?: string
+    }>(
       '/api/haha-deepseek-oauth/start',
-      locale ? { locale } : {},
+      body,
     )
+  },
+
+  complete(payload: { code?: string; state?: string; callbackUrl?: string; callbackInput?: string }) {
+    return api.post<{ ok: true; loggedIn: boolean }>('/api/haha-deepseek-oauth/complete', payload)
   },
 
   status() {

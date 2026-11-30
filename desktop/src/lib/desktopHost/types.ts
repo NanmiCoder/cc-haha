@@ -582,6 +582,113 @@ export type ServerConnectionTestResult = {
   error?: string
 }
 
+export type ServerPairingClaimInput = {
+  baseUrl: string
+  code: string
+  deviceName?: string
+}
+
+export type ServerPairingClaimResult = {
+  ok: boolean
+  latencyMs: number
+  serverUrl: string
+  token?: string
+  tokenId?: string
+  tokenName?: string
+  serverVersion?: string
+  protocolVersion?: number
+  protocolCompatible?: boolean
+  serverMode?: ServerProfileMode
+  hostInfo?: {
+    hostname: string
+    platform: string
+    arch: string
+    osRelease?: string
+  }
+  capabilities?: Record<string, boolean>
+  workspaceRoots?: string[]
+  insecurePublicHttp?: boolean
+  code?: string
+  error?: string
+}
+
+export type ParsedServerConnectInput = {
+  baseUrl: string
+  name?: string
+  defaultWorkDir?: string
+  token?: string
+  pairCode?: string
+}
+
+export type LocalProviderSyncCandidate = {
+  id: string
+  name: string
+  presetId: string
+  baseUrl: string
+  apiFormat: string
+  hasLocalProxy: boolean
+  portability: 'ready' | 'local-only'
+  reason?: string
+}
+
+export type LocalSkillSyncCandidate = {
+  name: string
+  description: string
+  rootFlavor: 'claude' | 'agents'
+  lane: 'market' | 'pure-markdown' | 'script-review'
+  marketId?: string
+  marketSource?: string
+  fileCount: number
+  warnings: string[]
+}
+
+export type LocalMcpSyncCandidate = {
+  name: string
+  transport: 'http' | 'sse' | 'stdio'
+  command?: string
+  portability: 'ready' | 'needs-preflight' | 'local-only'
+  reason?: string
+  config: Record<string, unknown>
+}
+
+export type LocalConfigSyncInventory = {
+  providers: LocalProviderSyncCandidate[]
+  localOAuth: {
+    claude: boolean
+    openai: boolean
+    grok: boolean
+    deepseek: boolean
+  }
+  skills: LocalSkillSyncCandidate[]
+  mcpServers: LocalMcpSyncCandidate[]
+  portableSettings: Record<string, unknown>
+}
+
+export type LocalSkillUploadBundle = {
+  name: string
+  files: Array<{
+    path: string
+    contentBase64: string
+    executable?: boolean
+  }>
+  totalBytes: number
+}
+
+export type OAuthLoopbackStartInput = {
+  callbackPath: string
+  preferredPort?: number
+}
+
+export type OAuthLoopbackStartResult = {
+  relayId: string
+  port: number
+  redirectUri: string
+}
+
+export type OAuthLoopbackWaitResult =
+  | { ok: true; code: string; state: string; rawUrl: string }
+  | { ok: false; error: string }
+
 export type LocalRuntimeBusyState = {
   localRunning: boolean
   activeTasks: number
@@ -637,9 +744,18 @@ export type DesktopHost = {
     save(input: ServerProfileSaveInput): Promise<{ profile: ServerProfileSummary; state: ServerProfilesState }>
     delete(id: string): Promise<{ state: ServerProfilesState; switchedToLocal: boolean; serverUrl?: string; authToken?: string | null }>
     testConnection(input: ServerConnectionTestInput): Promise<ServerConnectionTestResult>
+    claimPairing(input: ServerPairingClaimInput): Promise<ServerPairingClaimResult>
     switchProfile(options: ServerSwitchOptions): Promise<ServerSwitchResult>
     stopLocalSidecar(): Promise<ServerProfilesState>
     onProfileChanged(handler: (state: ServerProfilesState) => void): Promise<DesktopHostUnlisten>
+  }
+  localSync?: {
+    scan(): Promise<LocalConfigSyncInventory>
+    readProviders(ids: string[]): Promise<Array<Record<string, unknown>>>
+    readSkillBundle(input: { name: string; rootFlavor: 'claude' | 'agents' }): Promise<LocalSkillUploadBundle>
+    startOAuthRelay(input: OAuthLoopbackStartInput): Promise<OAuthLoopbackStartResult>
+    waitOAuthRelay(input: { relayId: string; timeoutMs?: number }): Promise<OAuthLoopbackWaitResult>
+    cancelOAuthRelay(relayId: string): Promise<void>
   }
   publicAccess: {
     getStatus(): Promise<DesktopPublicAccessStatus>

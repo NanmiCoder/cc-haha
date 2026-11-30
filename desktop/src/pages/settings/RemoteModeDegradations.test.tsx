@@ -2,6 +2,7 @@ import '@testing-library/jest-dom/vitest'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { adaptersApi } from '../../api/adapters'
+import { computerUseApi } from '../../api/computerUse'
 import { filesystemApi } from '../../api/filesystem'
 import { sessionsApi } from '../../api/sessions'
 import { terminalApi } from '../../api/terminal'
@@ -207,5 +208,51 @@ describe('remote server mode graceful degradations', () => {
     expect(useTabStore.getState().tabs.map((tab) => tab.sessionId)).toEqual(['__scheduled__'])
     useTabStore.getState().resetInMemoryTabsForProfileSwitch()
     expect(useTabStore.getState().tabs).toEqual([])
+  })
+
+  it('unlocks Computer Use Settings with a remote host banner when connected to a GUI Mac mini Host', async () => {
+    useServerConnectionStore.setState({
+      activeMode: 'remote',
+      hostInfo: {
+        hostname: 'mac-mini-studio',
+        platform: 'darwin',
+        arch: 'arm64',
+      },
+      capabilities: {
+        remoteAdmin: true,
+        filesystemBrowse: true,
+        filesystemMkdir: true,
+        inlineAttachments: true,
+        managedAdapters: true,
+        remoteTerminal: false,
+        headlessOAuth: true,
+        localOpenWith: false,
+        computerUse: true,
+        workspaceBrowserBridge: false,
+      },
+    })
+
+    vi.spyOn(computerUseApi, 'getStatus').mockResolvedValue({
+      supported: true,
+      platform: 'darwin',
+      engine: 'macos-native',
+      systemVersion: '15.2',
+      cuHelper: { available: true, minimumMacosVersion: '14.0' },
+      permissions: { accessibility: true, screenRecording: true },
+    } as never)
+    vi.spyOn(computerUseApi, 'getAuthorizedApps').mockResolvedValue({
+      enabled: false,
+      apps: [],
+    } as never)
+
+    render(<ComputerUseSettings />)
+
+    expect(await screen.findByTestId('computer-use-remote-host-banner')).toHaveTextContent('mac-mini-studio')
+    expect(screen.getByText(/macOS Screen Sharing \(VNC\)/i)).toBeInTheDocument()
+
+    // Enabling opens consent dialog explicitly naming the remote host
+    const toggle = screen.getByRole('switch')
+    fireEvent.click(toggle)
+    expect(await screen.findByRole('dialog')).toHaveTextContent('mac-mini-studio')
   })
 })

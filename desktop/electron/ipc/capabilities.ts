@@ -3,6 +3,7 @@ import { PUBLIC_ACCESS_CONSENT_VERSION } from '../../src/lib/desktopHost/types'
 import { isPublicAccessConfiguration } from '../../src/lib/desktopHost/publicAccessConfiguration'
 import {
   isServerConnectionTestInput,
+  isServerPairingClaimInput,
   isServerProfileDeleteInput,
   isServerProfileSaveInput,
   isServerProfileSwitchInput,
@@ -384,13 +385,61 @@ const usageWidgetMenuBarSync: Validator = value =>
 const usageWidgetSettingsTab: Validator = value =>
   value === undefined || value === 'general' || value === 'providers'
 
+const localSyncReadProviders: Validator = value =>
+  isRecord(value)
+  && hasOnlyKeys(value, ['ids'])
+  && Array.isArray(value.ids)
+  && value.ids.length <= 100
+  && value.ids.every((id) => typeof id === 'string' && id.length > 0 && id.length <= 128)
+
+const localSyncReadSkillBundle: Validator = value =>
+  isRecord(value)
+  && hasOnlyKeys(value, ['name', 'rootFlavor'])
+  && typeof value.name === 'string'
+  && value.name.length > 0
+  && value.name.length <= 128
+  && !value.name.includes('/')
+  && !value.name.includes('\\')
+  && !value.name.includes('..')
+  && (value.rootFlavor === 'claude' || value.rootFlavor === 'agents')
+
+const localSyncStartOAuthRelay: Validator = value =>
+  isRecord(value)
+  && hasOnlyKeys(value, ['callbackPath', 'preferredPort'])
+  && typeof value.callbackPath === 'string'
+  && value.callbackPath.startsWith('/')
+  && value.callbackPath.length <= 128
+  && (value.preferredPort === undefined || (typeof value.preferredPort === 'number' && Number.isInteger(value.preferredPort) && value.preferredPort >= 0 && value.preferredPort <= 65_535))
+
+const localSyncWaitOAuthRelay: Validator = value =>
+  isRecord(value)
+  && hasOnlyKeys(value, ['relayId', 'timeoutMs'])
+  && typeof value.relayId === 'string'
+  && value.relayId.length > 0
+  && value.relayId.length <= 128
+  && (value.timeoutMs === undefined || (typeof value.timeoutMs === 'number' && Number.isFinite(value.timeoutMs) && value.timeoutMs > 0))
+
+const localSyncCancelOAuthRelay: Validator = value =>
+  isRecord(value)
+  && hasOnlyKeys(value, ['relayId'])
+  && typeof value.relayId === 'string'
+  && value.relayId.length > 0
+  && value.relayId.length <= 128
+
 export const ELECTRON_IPC_VALIDATORS = {
   [ELECTRON_IPC_CHANNELS.serverProfilesGetState]: noPayload,
   [ELECTRON_IPC_CHANNELS.serverProfilesSave]: isServerProfileSaveInput,
   [ELECTRON_IPC_CHANNELS.serverProfilesDelete]: isServerProfileDeleteInput,
   [ELECTRON_IPC_CHANNELS.serverProfilesTestConnection]: isServerConnectionTestInput,
+  [ELECTRON_IPC_CHANNELS.serverProfilesClaimPairing]: isServerPairingClaimInput,
   [ELECTRON_IPC_CHANNELS.serverProfilesSwitch]: isServerProfileSwitchInput,
   [ELECTRON_IPC_CHANNELS.serverProfilesStopLocalSidecar]: noPayload,
+  [ELECTRON_IPC_CHANNELS.localSyncScan]: noPayload,
+  [ELECTRON_IPC_CHANNELS.localSyncReadProviders]: localSyncReadProviders,
+  [ELECTRON_IPC_CHANNELS.localSyncReadSkillBundle]: localSyncReadSkillBundle,
+  [ELECTRON_IPC_CHANNELS.localSyncStartOAuthRelay]: localSyncStartOAuthRelay,
+  [ELECTRON_IPC_CHANNELS.localSyncWaitOAuthRelay]: localSyncWaitOAuthRelay,
+  [ELECTRON_IPC_CHANNELS.localSyncCancelOAuthRelay]: localSyncCancelOAuthRelay,
   [ELECTRON_IPC_CHANNELS.appGetVersion]: noPayload,
   [ELECTRON_IPC_CHANNELS.powerSetPreventSleepWhileRunning]: booleanPayload,
   [ELECTRON_IPC_CHANNELS.powerGetIdleActionState]: noPayload,

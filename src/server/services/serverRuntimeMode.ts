@@ -143,7 +143,7 @@ export function getServerCapabilities(options?: {
     inlineAttachments: true,
     managedAdapters: isLocal || managedAdaptersActive,
     remoteTerminal: false,
-    headlessOAuth: false,
+    headlessOAuth: true,
     localOpenWith: isLocal,
     computerUse: isLocal && (process.platform === 'darwin' || process.platform === 'win32' || Boolean(env.DISPLAY || env.WAYLAND_DISPLAY)),
     workspaceBrowserBridge: isLocal && hasBrowserBridge,

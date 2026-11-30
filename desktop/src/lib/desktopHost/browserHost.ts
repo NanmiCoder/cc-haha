@@ -42,6 +42,7 @@ export const browserHost: DesktopHost = {
     async save() { return unsupported('Server profile management') },
     async delete() { return unsupported('Server profile management') },
     async testConnection() { return unsupported('Server profile management') },
+    async claimPairing() { return unsupported('Server profile management') },
     async switchProfile() { return unsupported('Server profile management') },
     async stopLocalSidecar() { return unsupported('Server profile management') },
     async onProfileChanged() { return noopUnlisten },

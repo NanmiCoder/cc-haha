@@ -190,9 +190,23 @@ export class ServerAdminAuthService {
     const dir = path.dirname(target)
     await fs.mkdir(dir, { recursive: true, mode: 0o700 })
     const temp = `${target}.tmp.${process.pid}.${Date.now()}-${randomBytes(4).toString('hex')}`
+    // If a CLI subcommand runs as root (e.g. `docker exec` without `-u cchaha`),
+    // preserve the existing non-root owner of server-auth.json (or its parent dir)
+    // so the unprivileged server process does not lose read access (EACCES -> 401).
+    let preserveOwner: { uid: number; gid: number } | null = null
+    if (typeof process.getuid === 'function' && process.getuid() === 0) {
+      const existingStat = await fs.stat(target).catch(() => null)
+      const dirStat = existingStat ?? await fs.stat(dir).catch(() => null)
+      if (dirStat && (dirStat.uid !== 0 || dirStat.gid !== 0)) {
+        preserveOwner = { uid: dirStat.uid, gid: dirStat.gid }
+      }
+    }
     try {
       await fs.writeFile(temp, `${JSON.stringify(doc, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
       await fs.chmod(temp, 0o600).catch(() => undefined)
+      if (preserveOwner) {
+        await fs.chown(temp, preserveOwner.uid, preserveOwner.gid).catch(() => undefined)
+      }
       await fs.rename(temp, target)
     } catch (error) {
       await fs.unlink(temp).catch(() => undefined)

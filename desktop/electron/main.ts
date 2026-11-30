@@ -6,6 +6,7 @@ import type {
   DesktopPublicAccessConfiguration,
   DesktopPublicAccessStatus,
   ServerConnectionTestInput,
+  ServerPairingClaimInput,
   ServerProfileSaveInput,
   ServerProfilesState,
   ServerSwitchOptions,
@@ -25,6 +26,12 @@ import {
 } from './ipc/capabilities'
 import { ElectronServerRuntime } from './services/serverRuntime'
 import { ServerProfileManager } from './services/serverProfiles'
+import {
+  readLocalProvidersForSync,
+  readLocalSkillUploadBundle,
+  scanLocalConfigInventory,
+} from './services/localConfigSync'
+import { OAuthLocalRelayManager } from './services/oauthLocalRelay'
 import { DataMigration } from './services/dataMigration'
 import { areStorageWritesFrozen, setStorageWritesFrozen } from './services/storageMaintenance'
 import { resolveRelocatedAttachmentPath } from '../../src/utils/storageRelocations'
@@ -481,6 +488,7 @@ function getBrowserUseBridge(): ElectronBrowserBridge {
     isRendererVisible: () => Boolean(
       mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() && !mainWindow.isMinimized(),
     ),
+    restartAdapters: (target) => getServerRuntime().restartAdaptersSidecars(target),
   })
   browserService.setCdpEventHandler(event => bridge.pushCdpEvent(event))
   browserUseBridge = bridge
@@ -942,6 +950,9 @@ function registerHandler<T>(
     if (channel.startsWith('desktop:browser-use:') && (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== event.sender.mainFrame)) {
       throw new Error('Browser use control requires the main desktop frame')
     }
+    if (channel.startsWith('desktop:local-sync:') && (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== event.sender.mainFrame)) {
+      throw new Error('Local config sync requires the main desktop frame')
+    }
     if (
       petWindowController?.owns(senderWindow) &&
       !isElectronIpcChannelAllowedForPetWindow(channel)
@@ -1041,6 +1052,8 @@ function registerIpcHandlers() {
   })
   registerHandler(ELECTRON_IPC_CHANNELS.serverProfilesTestConnection, (_event, payload) =>
     getServerProfileManager().testConnection(payload as ServerConnectionTestInput))
+  registerHandler(ELECTRON_IPC_CHANNELS.serverProfilesClaimPairing, (_event, payload) =>
+    getServerProfileManager().claimPairing(payload as ServerPairingClaimInput))
   registerHandler(ELECTRON_IPC_CHANNELS.serverProfilesSwitch, (_event, payload) =>
     handleSwitchServerProfile(payload as ServerSwitchOptions))
   registerHandler(ELECTRON_IPC_CHANNELS.serverProfilesStopLocalSidecar, async () => {
@@ -1049,6 +1062,22 @@ function registerIpcHandlers() {
     const state = currentServerProfilesState()
     broadcastServerProfileChanged()
     return state
+  })
+  const oauthLocalRelay = new OAuthLocalRelayManager()
+  app.on('will-quit', () => oauthLocalRelay.disposeAll())
+  registerHandler(ELECTRON_IPC_CHANNELS.localSyncScan, () => scanLocalConfigInventory())
+  registerHandler(ELECTRON_IPC_CHANNELS.localSyncReadProviders, (_event, payload) =>
+    readLocalProvidersForSync((payload as { ids: string[] }).ids))
+  registerHandler(ELECTRON_IPC_CHANNELS.localSyncReadSkillBundle, (_event, payload) =>
+    readLocalSkillUploadBundle(payload as { name: string; rootFlavor: 'claude' | 'agents' }))
+  registerHandler(ELECTRON_IPC_CHANNELS.localSyncStartOAuthRelay, (_event, payload) =>
+    oauthLocalRelay.start(payload as { callbackPath: string; preferredPort?: number }))
+  registerHandler(ELECTRON_IPC_CHANNELS.localSyncWaitOAuthRelay, (_event, payload) => {
+    const { relayId, timeoutMs } = payload as { relayId: string; timeoutMs?: number }
+    return oauthLocalRelay.wait(relayId, timeoutMs)
+  })
+  registerHandler(ELECTRON_IPC_CHANNELS.localSyncCancelOAuthRelay, (_event, payload) => {
+    oauthLocalRelay.cancel((payload as { relayId: string }).relayId)
   })
   registerHandler(ELECTRON_IPC_CHANNELS.publicAccessGetStatus, () => publicAccessStatus(getPublicAccessManager().getStatus()))
   registerHandler(ELECTRON_IPC_CHANNELS.publicAccessConfigure, async (_event, payload) => publicAccessStatus(await getPublicAccessManager().configure(payload as DesktopPublicAccessConfiguration)))

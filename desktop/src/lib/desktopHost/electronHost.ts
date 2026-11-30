@@ -65,9 +65,18 @@ export function createElectronHost(bridge: ElectronHostBridge): DesktopHost {
       save: input => invoke(ELECTRON_IPC_CHANNELS.serverProfilesSave, input),
       delete: id => invoke(ELECTRON_IPC_CHANNELS.serverProfilesDelete, { id }),
       testConnection: input => invoke(ELECTRON_IPC_CHANNELS.serverProfilesTestConnection, input),
+      claimPairing: input => invoke(ELECTRON_IPC_CHANNELS.serverProfilesClaimPairing, input),
       switchProfile: options => invoke(ELECTRON_IPC_CHANNELS.serverProfilesSwitch, options),
       stopLocalSidecar: () => invoke(ELECTRON_IPC_CHANNELS.serverProfilesStopLocalSidecar),
       onProfileChanged: handler => subscribe(ELECTRON_EVENT_CHANNELS.serverProfileChanged, handler),
+    },
+    localSync: {
+      scan: () => invoke(ELECTRON_IPC_CHANNELS.localSyncScan),
+      readProviders: ids => invoke(ELECTRON_IPC_CHANNELS.localSyncReadProviders, { ids }),
+      readSkillBundle: input => invoke(ELECTRON_IPC_CHANNELS.localSyncReadSkillBundle, input),
+      startOAuthRelay: input => invoke(ELECTRON_IPC_CHANNELS.localSyncStartOAuthRelay, input),
+      waitOAuthRelay: input => invoke(ELECTRON_IPC_CHANNELS.localSyncWaitOAuthRelay, input),
+      cancelOAuthRelay: relayId => invoke(ELECTRON_IPC_CHANNELS.localSyncCancelOAuthRelay, { relayId }),
     },
     publicAccess: {
       getStatus: () => invoke(ELECTRON_IPC_CHANNELS.publicAccessGetStatus),

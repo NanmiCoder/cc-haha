@@ -1,4 +1,6 @@
 import { randomBytes } from 'node:crypto'
+import * as os from 'node:os'
+import QRCode from 'qrcode'
 import { LOCAL_ACCESS_TOKEN_ENV } from '../localAccessAuth.js'
 import {
   SERVER_ADMIN_TOKEN_ENV,
@@ -7,9 +9,15 @@ import {
 } from '../services/serverAdminAuthService.js'
 import { startManagedAdapters } from '../services/serverAdapterSupervisor.js'
 import {
+  buildServerConnectUri,
+  collectReachableServerAddresses,
+  serverPairingService,
+} from '../services/serverPairingService.js'
+import {
   SERVER_MODE_ENV,
   SERVER_NO_ADAPTERS_ENV,
   WORKSPACE_ROOTS_ENV,
+  getDiscoverableWorkspaceRoots,
 } from '../services/serverRuntimeMode.js'
 
 export type ServerCliIo = {
@@ -58,6 +66,7 @@ export function formatServerCliHelp(): string {
     '',
     'Commands:',
     '  start                  Start standalone CC-Haha Server (headless/remote mode)',
+    '  pair                   Generate a 5-minute one-time pairing connect string & QR',
     '  status                 Check server health, capabilities, and configured tokens',
     '  token create           Create a new remote-desktop administrator token',
     '  token list             List configured administrator tokens (metadata only)',
@@ -67,13 +76,16 @@ export function formatServerCliHelp(): string {
     '  --host <host>          Bind address (default: SERVER_HOST or 0.0.0.0)',
     '  --port <port>          Listen port (default: SERVER_PORT or 3456)',
     '  --workspace-root <dir> Allow browsing an additional workspace directory (repeatable)',
+    '  --pair                 Always generate a fresh one-time pairing code on startup',
     '  --no-adapters          Do not supervise configured IM adapter processes',
     '  --cli-path <path>      Override spawned Claude CLI binary path',
     '',
-    'Token & Status Options:',
+    'Pair, Token & Status Options:',
     '  --name <label>         Display name for `token create` (default: "default")',
-    '  --url <base-url>       Target server URL for `status` (default: http://127.0.0.1:3456)',
+    '  --url <base-url>       Target server URL for `status` / `pair` (default: http://127.0.0.1:3456)',
+    '  --ttl <seconds>        Pairing code lifetime in seconds (30-900, default: 300)',
     '  --token <bearer>       Admin bearer token when querying a running server',
+    '  --no-qr                Omit terminal QR code output',
     '  --json                 Print machine-readable JSON output',
   ].join('\n')
 }
@@ -92,6 +104,10 @@ export async function runServerCli(
 
   if (subcommand === 'token') {
     return runTokenSubcommand(rawArgs.slice(1), io, env)
+  }
+
+  if (subcommand === 'pair') {
+    return runPairSubcommand(rawArgs.slice(1), io, env)
   }
 
   if (subcommand === 'status') {
@@ -187,6 +203,120 @@ async function runTokenSubcommand(
 
   io.stderr(`Unknown token command: "${action}"`)
   return 1
+}
+
+async function renderTerminalQr(text: string): Promise<string | null> {
+  try {
+    return await QRCode.toString(text, { type: 'terminal', small: true })
+  } catch {
+    return null
+  }
+}
+
+async function runPairSubcommand(
+  args: readonly string[],
+  io: ServerCliIo,
+  env: NodeJS.ProcessEnv,
+): Promise<number> {
+  if (hasFlag(args, '--help', '-h')) {
+    io.stdout(formatServerCliHelp())
+    return 0
+  }
+
+  const jsonOutput = hasFlag(args, '--json')
+  const noQr = hasFlag(args, '--no-qr')
+  const port = env.SERVER_PORT?.trim() || '3456'
+  const rawUrl = readFlagValue(args, '--url') || `http://127.0.0.1:${port}`
+  const baseUrl = rawUrl.replace(/\/+$/, '')
+  const ttlRaw = readFlagValue(args, '--ttl')
+  const ttlSeconds = ttlRaw ? Number.parseInt(ttlRaw, 10) : undefined
+  const fetchImpl = io.fetchFn ?? fetch
+  const explicitToken = readFlagValue(args, '--token') || env[SERVER_ADMIN_TOKEN_ENV]?.trim() || null
+
+  const authService = new ServerAdminAuthService(env)
+  let bearerToken = explicitToken
+  let ephemeralTokenId: string | null = null
+
+  try {
+    if (!bearerToken) {
+      const created = await authService.createToken('__cli-pair-ephemeral__')
+      bearerToken = created.token
+      ephemeralTokenId = created.record.id
+    }
+
+    const res = await fetchImpl(`${baseUrl}/api/server-pair/create`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${bearerToken}`,
+      },
+      body: JSON.stringify({
+        ...(ttlSeconds && Number.isFinite(ttlSeconds) ? { ttlSeconds } : {}),
+      }),
+      signal: AbortSignal.timeout(5_000),
+    })
+
+    const body = await res.json().catch(() => null) as Record<string, unknown> | null
+    if (!res.ok || !body?.ok) {
+      const message = typeof body?.error === 'string'
+        ? body.error
+        : `Server returned HTTP ${res.status}`
+      if (jsonOutput) {
+        io.stdout(JSON.stringify({ ok: false, error: message }))
+      } else {
+        io.stderr(`Failed to generate pairing code from ${baseUrl}: ${message}`)
+      }
+      return 1
+    }
+
+    if (jsonOutput) {
+      io.stdout(JSON.stringify(body, null, 2))
+      return 0
+    }
+
+    const code = String(body.code ?? '')
+    const ttl = Number(body.ttlSeconds ?? 300)
+    const connectUri = String(body.connectUri ?? '')
+    const connectUrls = Array.isArray(body.connectUrls)
+      ? body.connectUrls as Array<{ kind?: string; url?: string; connectUri?: string }>
+      : []
+
+    io.stdout('========================================================================')
+    io.stdout('[CC-Haha Server] One-Time Desktop Pairing (valid for ' + Math.round(ttl / 60) + ' min):')
+    io.stdout('')
+    io.stdout(`  Pairing Code:  ${code}`)
+    if (connectUrls.length > 0) {
+      io.stdout('')
+      io.stdout('  Paste ONE line into CC-Haha Desktop -> Settings -> Server Connection:')
+      for (const entry of connectUrls.slice(0, 3)) {
+        const tag = entry.kind === 'tailscale' ? 'Tailscale' : entry.kind === 'lan' ? 'LAN      ' : 'Address  '
+        io.stdout(`    [${tag}] ${entry.connectUri ?? entry.url ?? ''}`)
+      }
+    } else if (connectUri) {
+      io.stdout(`  Connect URI:   ${connectUri}`)
+    }
+    if (!noQr && connectUri) {
+      const qr = await renderTerminalQr(connectUri)
+      if (qr) {
+        io.stdout('')
+        io.stdout(qr.trimEnd())
+      }
+    }
+    io.stdout('========================================================================')
+    return 0
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    if (jsonOutput) {
+      io.stdout(JSON.stringify({ ok: false, url: baseUrl, error: message }))
+    } else {
+      io.stderr(`Server unreachable at ${baseUrl}: ${message}`)
+    }
+    return 1
+  } finally {
+    if (ephemeralTokenId) {
+      await authService.revokeToken(ephemeralTokenId).catch(() => undefined)
+    }
+  }
 }
 
 async function runStatusSubcommand(
@@ -334,10 +464,63 @@ async function runStartSubcommand(
 
   const { startServer } = await import('../index.js')
   const server = startServer(port, host)
+  const actualPort = server.port
+  const addresses = collectReachableServerAddresses(actualPort)
+  const wantPair = bootstrap.created || hasFlag(args, '--pair')
+  const noQr = hasFlag(args, '--no-qr')
+
+  if (addresses.length > 0) {
+    io.stdout('[CC-Haha Server] Reachable addresses:')
+    for (const entry of addresses.slice(0, 4)) {
+      const tag = entry.kind === 'tailscale' ? 'Tailscale' : entry.kind === 'lan' ? 'LAN      ' : 'Address  '
+      io.stdout(`  [${tag}] ${entry.url}`)
+    }
+  }
+
+  if (wantPair) {
+    const pairing = serverPairingService.createPairingCode({ ttlMs: 10 * 60_000 })
+    const hostname = os.hostname()
+    const roots = getDiscoverableWorkspaceRoots()
+    const defaultWorkDir = roots[1] ?? roots[0] ?? null
+    const primaryUrl = addresses[0]?.url || `http://127.0.0.1:${actualPort}`
+    const primaryUri = buildServerConnectUri({
+      baseUrl: primaryUrl,
+      name: hostname,
+      defaultWorkDir,
+      pairCode: pairing.code,
+    })
+
+    io.stdout('========================================================================')
+    io.stdout('[CC-Haha Server] Quick Connect (one-time pairing, expires in 10 min):')
+    io.stdout('')
+    io.stdout('  Paste this single line into CC-Haha Desktop -> Settings -> Server Connection:')
+    io.stdout(`  ${primaryUri}`)
+    if (addresses.length > 1) {
+      for (const extra of addresses.slice(1, 3)) {
+        const extraUri = buildServerConnectUri({
+          baseUrl: extra.url,
+          name: hostname,
+          defaultWorkDir,
+          pairCode: pairing.code,
+        })
+        const tag = extra.kind === 'tailscale' ? 'Tailscale' : extra.kind === 'lan' ? 'LAN' : 'Alt'
+        io.stdout(`  [${tag}] ${extraUri}`)
+      }
+    }
+    if (!noQr) {
+      const qr = await renderTerminalQr(primaryUri)
+      if (qr) {
+        io.stdout('')
+        io.stdout(qr.trimEnd())
+      }
+    }
+    io.stdout('  Need a fresh pairing code later? Run: claude-haha server pair')
+    io.stdout('========================================================================')
+  }
 
   if (!disableAdapters) {
     startManagedAdapters({
-      serverPort: server.port,
+      serverPort: actualPort,
       localAccessToken: env[LOCAL_ACCESS_TOKEN_ENV]!,
     })
   }

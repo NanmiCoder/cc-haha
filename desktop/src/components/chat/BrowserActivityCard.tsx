@@ -1,4 +1,4 @@
-import { memo, useMemo, useState } from 'react'
+import { memo, useMemo, useRef, useState } from 'react'
 import {
   Check,
   ChevronRight,
@@ -9,11 +9,13 @@ import {
   Globe,
   Hand,
   LoaderCircle,
+  Monitor,
   TriangleAlert,
   X,
 } from 'lucide-react'
-import type { BrowserTakeoverState, BrowserUseActivityEvent } from '@/api/browserUse'
+import { browserUseApi, type BrowserTakeoverState, type BrowserUseActivityEvent } from '@/api/browserUse'
 import { BrowserUseEnableDialog } from '@/components/browser-use/BrowserUseEnableDialog'
+import { RemoteBrowserLiveViewModal } from '@/components/browser-use/RemoteBrowserLiveViewModal'
 import { Badge, StatusDot } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
 import { Modal } from '@/components/ui/Modal'
@@ -22,6 +24,7 @@ import { getDesktopHost } from '@/lib/desktopHost'
 import { getDisclosure, setDisclosure } from '@/lib/disclosureMemory'
 import { extractToolResultImages } from '@/lib/toolResultContent'
 import { useBrowserUseStore } from '@/stores/browserUseStore'
+import { useServerConnectionStore } from '@/stores/serverConnectionStore'
 import { useUIStore } from '@/stores/uiStore'
 import { useWorkspaceStore } from '@/stores/workspaceStore'
 import type { UIMessage } from '@/types/chat'
@@ -163,7 +166,10 @@ export const BrowserActivityCard = memo(function BrowserActivityCard({
     setLocalDisclosure((current) => ({ expanded: next, rev: current.rev + 1 }))
   }
   const [previewOpen, setPreviewOpen] = useState(false)
+  const [liveViewOpen, setLiveViewOpen] = useState(false)
+  const lastObservedTargetRef = useRef<{ target: 'workspace' | 'chrome'; tabId?: string } | null>(null)
   const isDesktop = getDesktopHost().isDesktop
+  const isRemoteMode = useServerConnectionStore((state) => state.activeMode === 'remote')
 
   const liveActivities = useBrowserUseStore((state) =>
     sessionId ? state.activitiesBySession[sessionId] ?? EMPTY_ACTIVITIES : EMPTY_ACTIVITIES,
@@ -261,8 +267,26 @@ export const BrowserActivityCard = memo(function BrowserActivityCard({
   )
 
   const latestActivity = isActive ? liveActivities.at(-1) : undefined
-  const activeTabId = latestActivity?.tabId ?? (isActive ? activeTakeover?.tabId : undefined)
-  const targetKind = latestActivity?.target ?? (isActive ? activeTakeover?.target : undefined) ?? 'workspace'
+  if (latestActivity) {
+    lastObservedTargetRef.current = {
+      target: latestActivity.target,
+      tabId: latestActivity.tabId,
+    }
+  } else if (isActive && activeTakeover) {
+    lastObservedTargetRef.current = {
+      target: activeTakeover.target,
+      tabId: activeTakeover.tabId,
+    }
+  }
+  const activeTabId =
+    latestActivity?.tabId ??
+    (isActive ? activeTakeover?.tabId : undefined) ??
+    lastObservedTargetRef.current?.tabId
+  const targetKind =
+    latestActivity?.target ??
+    (isActive ? activeTakeover?.target : undefined) ??
+    lastObservedTargetRef.current?.target ??
+    (isRemoteMode ? 'chrome' : 'workspace')
   const headerLabel = isActive && steps.length > 0
     ? steps[steps.length - 1]!.label
     : t(steps.length === 1 ? 'browserUse.chat.summaryOne' : 'browserUse.chat.summaryMany', {
@@ -276,6 +300,14 @@ export const BrowserActivityCard = memo(function BrowserActivityCard({
 
   const handleTakeover = () => {
     if (!isDesktop || !activeTabId) return
+    if (targetKind === 'chrome') {
+      void browserUseApi.requestTakeover({
+        tabId: activeTabId,
+        sessionId: sessionId ?? undefined,
+        reason: 'user_requested',
+      }).catch(() => {})
+      return
+    }
     void getDesktopHost().browserUse.sendUserAction({
       tabId: activeTabId,
       action: 'takeover',
@@ -338,9 +370,9 @@ export const BrowserActivityCard = memo(function BrowserActivityCard({
             />
           </button>
 
-          {isDesktop && (targetKind === 'workspace' || (targetKind === 'chrome' && isActive && activeTabId)) ? (
+          {isDesktop && ((targetKind === 'workspace' && !isRemoteMode) || (targetKind === 'chrome' && (activeTabId || isRemoteMode))) ? (
             <div className="flex shrink-0 items-center gap-1">
-              {targetKind === 'workspace' ? (
+              {targetKind === 'workspace' && !isRemoteMode ? (
                 <Button
                   variant="ghost"
                   size="xs"
@@ -350,14 +382,26 @@ export const BrowserActivityCard = memo(function BrowserActivityCard({
                   {t('browserUse.chat.view')}
                 </Button>
               ) : (
-                <Button
-                  variant="secondary"
-                  size="xs"
-                  icon={<Hand size={12} strokeWidth={1.75} aria-hidden="true" />}
-                  onClick={handleTakeover}
-                >
-                  {t('browserUse.overlay.takeover')}
-                </Button>
+                <>
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    icon={<Monitor size={12} strokeWidth={1.75} aria-hidden="true" />}
+                    onClick={() => setLiveViewOpen(true)}
+                  >
+                    {t('browserUse.liveView.openBtn')}
+                  </Button>
+                  {isActive && activeTabId && (
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      icon={<Hand size={12} strokeWidth={1.75} aria-hidden="true" />}
+                      onClick={handleTakeover}
+                    >
+                      {t('browserUse.overlay.takeover')}
+                    </Button>
+                  )}
+                </>
               )}
             </div>
           ) : null}
@@ -429,6 +473,14 @@ export const BrowserActivityCard = memo(function BrowserActivityCard({
           </div>
         </Modal>
       ) : null}
+
+      <RemoteBrowserLiveViewModal
+        open={liveViewOpen}
+        onClose={() => setLiveViewOpen(false)}
+        tabId={activeTabId}
+        sessionId={sessionId ?? undefined}
+        takeoverId={activeTakeover?.takeoverId}
+      />
     </div>
   )
 })
@@ -445,7 +497,9 @@ export function BrowserTakeoverCard({
 }) {
   const t = useTranslation()
   const isDesktop = getDesktopHost().isDesktop
+  const isRemoteMode = useServerConnectionStore((state) => state.activeMode === 'remote')
   const [submitting, setSubmitting] = useState<'resume' | 'abort' | null>(null)
+  const [takeoverLiveViewOpen, setTakeoverLiveViewOpen] = useState(false)
 
   const handleResume = async () => {
     setSubmitting('resume')
@@ -503,7 +557,7 @@ export function BrowserTakeoverCard({
 
       {isDesktop ? (
         <div className="mt-3 flex flex-wrap items-center gap-2">
-          {takeover.target === 'workspace' ? (
+          {takeover.target === 'workspace' && !isRemoteMode ? (
             <Button
               variant="secondary"
               size="sm"
@@ -511,6 +565,15 @@ export function BrowserTakeoverCard({
               onClick={() => focusWorkspaceBrowserTab(sessionId, takeover.tabId)}
             >
               {t('browserUse.chat.view')}
+            </Button>
+          ) : takeover.target === 'chrome' ? (
+            <Button
+              variant="secondary"
+              size="sm"
+              icon={<Monitor size={13} strokeWidth={1.75} aria-hidden="true" />}
+              onClick={() => setTakeoverLiveViewOpen(true)}
+            >
+              {t('browserUse.liveView.openAndTakeoverBtn')}
             </Button>
           ) : null}
           <Button
@@ -539,6 +602,15 @@ export function BrowserTakeoverCard({
           {t('browserUse.takeoverCard.desktopOnlyHint')}
         </p>
       )}
+      {takeoverLiveViewOpen ? (
+        <RemoteBrowserLiveViewModal
+          open={takeoverLiveViewOpen}
+          onClose={() => setTakeoverLiveViewOpen(false)}
+          tabId={takeover.tabId}
+          sessionId={sessionId}
+          takeoverId={takeover.takeoverId}
+        />
+      ) : null}
     </div>
   )
 }

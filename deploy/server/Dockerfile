@@ -1,5 +1,8 @@
 # syntax=docker/dockerfile:1
 
+ARG APP_VERSION=0.9.2-docker
+ARG INSTALL_CHROMIUM=0
+
 FROM oven/bun:1.4.3-debian AS deps
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
@@ -20,6 +23,7 @@ COPY adapters/package.json adapters/bun.lock* ./adapters/
 RUN cd adapters && bun install
 
 COPY mobile/package.json mobile/bun.lock* ./mobile/
+COPY mobile/patches ./mobile/patches/
 RUN cd mobile && bun install
 
 COPY desktop/package.json desktop/bun.lock* ./desktop/
@@ -29,15 +33,31 @@ COPY . .
 RUN cd desktop && bun run build
 
 FROM oven/bun:1.4.3-debian AS runtime
+ARG APP_VERSION=0.9.2-docker
+ARG INSTALL_CHROMIUM=0
+
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
     git \
+    gosu \
     nodejs \
     npm \
     openssh-client \
     python3 \
     ripgrep \
+  && if [ "$INSTALL_CHROMIUM" = "1" ]; then \
+       apt-get install -y --no-install-recommends \
+         chromium \
+         fonts-noto-cjk \
+         fonts-liberation \
+         libnss3 \
+         libatk-bridge2.0-0 \
+         libdrm2 \
+         libxkbcommon0 \
+         libgbm1 \
+         libasound2; \
+     fi \
   && rm -rf /var/lib/apt/lists/*
 
 RUN groupadd --gid 10001 cchaha \
@@ -53,14 +73,17 @@ COPY --from=deps --chown=cchaha:cchaha /app/bin ./bin
 COPY --from=deps --chown=cchaha:cchaha /app/src ./src
 COPY --from=deps --chown=cchaha:cchaha /app/adapters ./adapters
 COPY --from=deps --chown=cchaha:cchaha /app/desktop/dist ./desktop/dist
-
-USER cchaha
+COPY --chmod=0755 deploy/server/entrypoint.sh /usr/local/bin/cc-haha-entrypoint.sh
+RUN printf '#!/usr/bin/env bash\nset -euo pipefail\nif [ "$(id -u)" -eq 0 ]; then\n  exec gosu cchaha bun --no-env-file run /app/bin/claude-haha "$@"\nfi\nexec bun --no-env-file run /app/bin/claude-haha "$@"\n' > /usr/local/bin/claude-haha \
+  && chmod 0755 /usr/local/bin/claude-haha
 
 ENV NODE_ENV=production \
+    APP_VERSION=${APP_VERSION} \
     CLAUDE_CONFIG_DIR=/home/cchaha/.claude \
     CLAUDE_H5_DIST_DIR=/app/desktop/dist \
     CC_HAHA_SERVER_MODE=remote \
-    CC_HAHA_WORKSPACE_ROOTS=/workspace
+    CC_HAHA_WORKSPACE_ROOTS=/workspace \
+    CC_HAHA_CHROME_NO_SANDBOX=1
 
 VOLUME ["/home/cchaha/.claude", "/workspace"]
 
@@ -69,4 +92,5 @@ EXPOSE 3456
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
   CMD curl -fsS http://127.0.0.1:3456/health >/dev/null || exit 1
 
+ENTRYPOINT ["/usr/local/bin/cc-haha-entrypoint.sh"]
 CMD ["bun", "--no-env-file", "run", "./bin/claude-haha", "server", "start", "--host", "0.0.0.0", "--port", "3456", "--workspace-root", "/workspace"]

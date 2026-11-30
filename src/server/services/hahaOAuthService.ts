@@ -52,6 +52,7 @@ export type OAuthSession = {
   codeVerifier: string
   authorizeUrl: string
   serverPort: number
+  isManual: boolean
   createdAt: number
 }
 
@@ -241,18 +242,19 @@ export class HahaOAuthService {
     }
   }
 
-  startSession({ serverPort }: { serverPort: number }): OAuthSession {
+  startSession({ serverPort, manual = false }: { serverPort?: number; manual?: boolean }): OAuthSession {
     this.pruneExpiredSessions()
 
     const codeVerifier = generateCodeVerifier()
     const codeChallenge = generateCodeChallenge(codeVerifier)
     const state = generateState()
+    const effectivePort = serverPort ?? 0
 
     const authorizeUrl = buildAuthUrl({
       codeChallenge,
       state,
-      port: serverPort,
-      isManual: false,
+      port: effectivePort,
+      isManual: manual,
       loginWithClaudeAi: true,
     })
 
@@ -260,7 +262,8 @@ export class HahaOAuthService {
       state,
       codeVerifier,
       authorizeUrl,
-      serverPort,
+      serverPort: effectivePort,
+      isManual: manual,
       createdAt: Date.now(),
     }
     this.sessions.set(state, session)
@@ -304,6 +307,7 @@ export class HahaOAuthService {
       state,
       session.codeVerifier,
       session.serverPort,
+      session.isManual,
     )
     const networkSettings = await loadNetworkSettings()
     const profile = await this.fetchProfileFn(response.access_token, {
@@ -333,10 +337,11 @@ export class HahaOAuthService {
     state: string,
     verifier: string,
     port: number,
+    isManual: boolean,
   ): Promise<OAuthTokenExchangeResponse> {
     const networkSettings = await loadNetworkSettings()
     try {
-      return await this.exchangeFn(code, state, verifier, port, false, undefined, {
+      return await this.exchangeFn(code, state, verifier, port, isManual, undefined, {
         proxyUrl: getNetworkProxyUrl(networkSettings),
       })
     } catch (err) {

@@ -541,7 +541,7 @@ export function sanitizeHostDiagnostic(line: string, homeDir = os.homedir()): st
       /\b((?:(?:[a-z0-9]+_)*(?:api[_-]?key|auth[_-]?token|access[_-]?token|refresh[_-]?token|session[_-]?token|password|secret))\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,
       '$1[REDACTED]',
     )
-    .replace(/\b(?:sk-(?:ant-api03-|proj-)?|ghp_)[A-Za-z0-9_-]{8,}\b/g, '[REDACTED]')
+    .replace(/\b(?:sk-(?:ant-api03-|proj-)?|ghp_|cch_srv_|cch_pair_)[A-Za-z0-9_-]{8,}\b/g, '[REDACTED]')
     .trimEnd()
   if (homeDir) sanitized = sanitized.replaceAll(homeDir, '[HOME]')
   return truncateUtf8(sanitized, HOST_DIAGNOSTICS_LINE_BYTE_LIMIT)

@@ -346,4 +346,9 @@ describe('Electron preview security boundary', () => {
     expect(channelsSource).not.toContain('browserBridgeToken')
     expect(channelsSource).not.toContain('BrowserBridgeToken')
   })
+
+  it('restricts desktop:local-sync:* privileged IPC channels to the main desktop frame', () => {
+    expect(mainSource).toContain("channel.startsWith('desktop:local-sync:')")
+    expect(mainSource).toContain('Local config sync requires the main desktop frame')
+  })
 })

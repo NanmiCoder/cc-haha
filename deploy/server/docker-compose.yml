@@ -1,23 +1,53 @@
 services:
   cc-haha-server:
+    image: ${CC_HAHA_IMAGE:-cc-haha-server:local}
     build:
       context: ../..
       dockerfile: deploy/server/Dockerfile
+      args:
+        APP_VERSION: ${APP_VERSION:-0.9.2-docker}
+        # Set INSTALL_CHROMIUM=1 to bundle headless Chromium directly inside this
+        # container, or use `--profile browser` below for an isolated browser sidecar.
+        INSTALL_CHROMIUM: ${INSTALL_CHROMIUM:-0}
     container_name: cc-haha-server
     restart: unless-stopped
     ports:
-      # Bind to 127.0.0.1 when fronting with Nginx/Caddy on the same host,
-      # or change to "3456:3456" inside a private Tailscale/WireGuard network.
-      - "127.0.0.1:3456:3456"
+      # Defaults to 0.0.0.0:3456 so LAN / Tailscale clients can connect immediately.
+      # When fronting with Nginx/Caddy on a public VPS, set CC_HAHA_BIND=127.0.0.1:3456.
+      - "${CC_HAHA_BIND:-0.0.0.0:3456}:3456"
     environment:
       CC_HAHA_SERVER_MODE: "remote"
       CC_HAHA_WORKSPACE_ROOTS: "/workspace"
-      # Optional fixed admin token (otherwise an initial bootstrap token is
-      # printed once on first start and persisted as SHA-256 hash in /home/cchaha/.claude):
+      # Optional: match host UID/GID when mounting an existing host workspace dir
+      # (e.g. PUID=$(id -u) PGID=$(id -g) on Linux hosts).
+      PUID: "${PUID:-10001}"
+      PGID: "${PGID:-10001}"
+      # Points Browser Use to the optional `--profile browser` Chromium sidecar by
+      # default. When `--profile browser` is not active, DNS fails fast and Browser
+      # Use falls back to local Chromium (if built with INSTALL_CHROMIUM=1).
+      CC_HAHA_CHROME_CDP_URL: "${CC_HAHA_CHROME_CDP_URL:-http://cc-haha-browser:9222}"
+      # Optional fixed admin token (otherwise an initial bootstrap token + one-time
+      # pairing string are printed on first start and only SHA-256 hashes are stored):
       # CC_HAHA_SERVER_ADMIN_TOKEN: "replace-with-strong-random-token"
     volumes:
       - cc_haha_config:/home/cchaha/.claude
-      - ./workspace:/workspace
+      - ${CC_HAHA_WORKSPACE_DIR:-./workspace}:/workspace
+
+  # Optional isolated headless Chromium sidecar for remote Browser Use:
+  #   CC_HAHA_CHROME_CDP_URL=http://cc-haha-browser:9222 \
+  #     docker compose -f deploy/server/docker-compose.yml --profile browser up -d
+  cc-haha-browser:
+    profiles: ["browser"]
+    image: ${CC_HAHA_BROWSER_IMAGE:-chromedp/headless-shell:latest}
+    container_name: cc-haha-browser
+    restart: unless-stopped
+    shm_size: "2gb"
+    init: true
+    command:
+      - "--no-sandbox"
+      - "--disable-dev-shm-usage"
+      - "--remote-debugging-address=0.0.0.0"
+      - "--remote-debugging-port=9222"
 
 volumes:
   cc_haha_config:

@@ -176,9 +176,11 @@ export interface BrowserUseConfig {
   showCursorOverlay: boolean
   autoOpenWorkspacePanel: boolean
   managedChromeHeadless: boolean
+  autoLaunchManagedChrome?: boolean
   blockedLoopbackPorts?: number[]
   chromeBinaryPath?: string
   chromeUserDataDir?: string
+  chromeCdpUrl?: string
   consentAcceptedAt?: string
   updatedAt?: string
 }

@@ -7,14 +7,21 @@
 import { useEffect, useState } from 'react'
 import { CircleCheck } from 'lucide-react'
 import { Button } from '@/components/ui/Button'
+import { Input } from '@/components/ui/Input'
+import { hahaOAuthApi } from '../../api/hahaOAuth'
 import { useHahaOAuthStore } from '../../stores/hahaOAuthStore'
+import { useServerConnectionStore } from '../../stores/serverConnectionStore'
 import { useTranslation } from '../../i18n'
 import { getDesktopHost } from '../../lib/desktopHost'
 import { OfficialLoginRiskDialog } from './OfficialLoginRiskDialog'
 
 export function ClaudeOfficialLogin() {
   const t = useTranslation()
+  const remoteMode = useServerConnectionStore((s) => s.activeMode === 'remote')
   const [riskDialogOpen, setRiskDialogOpen] = useState(false)
+  const [awaitingManualCode, setAwaitingManualCode] = useState(false)
+  const [manualCode, setManualCode] = useState('')
+  const [completingManual, setCompletingManual] = useState(false)
   const {
     status,
     isLoading,
@@ -33,6 +40,21 @@ export function ClaudeOfficialLogin() {
 
   const handleLogin = async () => {
     try {
+      if (remoteMode) {
+        useHahaOAuthStore.setState({ isLoading: true, error: null })
+        try {
+          const { authorizeUrl } = await hahaOAuthApi.start({ manual: true })
+          useHahaOAuthStore.setState({ isLoading: false })
+          setAwaitingManualCode(true)
+          await getDesktopHost().shell.open(authorizeUrl)
+        } catch (err) {
+          useHahaOAuthStore.setState({
+            isLoading: false,
+            error: err instanceof Error ? err.message : t('settings.claudeOfficialLogin.openBrowserFailed'),
+          })
+        }
+        return
+      }
       const { authorizeUrl } = await login()
       try {
         await getDesktopHost().shell.open(authorizeUrl)
@@ -45,6 +67,25 @@ export function ClaudeOfficialLogin() {
       }
     } catch {
       // store.login() errors are already captured into store.error
+    }
+  }
+
+  const handleCompleteManual = async () => {
+    const trimmed = manualCode.trim()
+    if (!trimmed) return
+    setCompletingManual(true)
+    useHahaOAuthStore.setState({ error: null })
+    try {
+      await hahaOAuthApi.complete({ callbackInput: trimmed })
+      setAwaitingManualCode(false)
+      setManualCode('')
+      await fetchStatus()
+    } catch (err) {
+      useHahaOAuthStore.setState({
+        error: err instanceof Error ? err.message : String(err),
+      })
+    } finally {
+      setCompletingManual(false)
     }
   }
 
@@ -97,6 +138,29 @@ export function ClaudeOfficialLogin() {
           ? t('settings.claudeOfficialLogin.loginStarting')
           : t('settings.claudeOfficialLogin.loginButton')}
       </Button>
+      {awaitingManualCode && (
+        <div className="mt-1 flex flex-col gap-2 rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-surface-container)] p-3">
+          <div className="text-xs leading-5 text-[var(--color-text-secondary)]">
+            {t('settings.remoteOAuth.claudeManualHint')}
+          </div>
+          <div className="flex items-center gap-2">
+            <Input
+              value={manualCode}
+              onChange={(e) => setManualCode(e.target.value)}
+              placeholder={t('settings.remoteOAuth.claudeManualPlaceholder')}
+              aria-label={t('settings.remoteOAuth.claudeManualPlaceholder')}
+              className="flex-1 font-mono text-xs"
+            />
+            <Button
+              size="sm"
+              onClick={() => { void handleCompleteManual() }}
+              disabled={completingManual || !manualCode.trim()}
+            >
+              {completingManual ? t('common.loading') : t('settings.remoteOAuth.submitCode')}
+            </Button>
+          </div>
+        </div>
+      )}
       {error && (
         <div className="text-xs text-[var(--color-error)]">
           {t('settings.claudeOfficialLogin.errorPrefix')}{error}

@@ -104,6 +104,14 @@ function parseConfigObject(raw: Record<string, unknown>): BrowserUseConfig {
     typeof raw.chromeUserDataDir === 'string' && raw.chromeUserDataDir.trim()
       ? raw.chromeUserDataDir.trim()
       : undefined
+  const chromeCdpUrl =
+    typeof raw.chromeCdpUrl === 'string' && raw.chromeCdpUrl.trim()
+      ? raw.chromeCdpUrl.trim()
+      : undefined
+  const autoLaunchManagedChrome =
+    typeof raw.autoLaunchManagedChrome === 'boolean'
+      ? raw.autoLaunchManagedChrome
+      : undefined
   const consentAcceptedAt =
     typeof raw.consentAcceptedAt === 'string' && raw.consentAcceptedAt.trim()
       ? raw.consentAcceptedAt.trim()
@@ -128,9 +136,11 @@ function parseConfigObject(raw: Record<string, unknown>): BrowserUseConfig {
       typeof raw.managedChromeHeadless === 'boolean'
         ? raw.managedChromeHeadless
         : DEFAULT_BROWSER_USE_CONFIG.managedChromeHeadless,
+    ...(autoLaunchManagedChrome !== undefined ? { autoLaunchManagedChrome } : {}),
     ...(blockedLoopbackPorts !== undefined ? { blockedLoopbackPorts } : {}),
     ...(chromeBinaryPath ? { chromeBinaryPath } : {}),
     ...(chromeUserDataDir ? { chromeUserDataDir } : {}),
+    ...(chromeCdpUrl ? { chromeCdpUrl } : {}),
     ...(consentAcceptedAt ? { consentAcceptedAt } : {}),
     ...(updatedAt ? { updatedAt } : {}),
   }
@@ -246,9 +256,11 @@ export function saveBrowserUseConfig(
   }
 
   const optionalKeys = [
+    'autoLaunchManagedChrome',
     'blockedLoopbackPorts',
     'chromeBinaryPath',
     'chromeUserDataDir',
+    'chromeCdpUrl',
     'consentAcceptedAt',
   ] as const
 

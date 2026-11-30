@@ -1,5 +1,7 @@
 import type {
+  ParsedServerConnectInput,
   ServerConnectionTestInput,
+  ServerPairingClaimInput,
   ServerProfileSaveInput,
   ServerSwitchOptions,
 } from './types'
@@ -142,4 +144,89 @@ export function isServerProfileSwitchInput(value: unknown): value is ServerSwitc
     return false
   }
   return true
+}
+
+export function isServerPairingClaimInput(value: unknown): value is ServerPairingClaimInput {
+  if (!isRecord(value)) return false
+  if (!hasOnlyKeys(value, ['baseUrl', 'code', 'deviceName'])) return false
+  if (!normalizeServerProfileUrl(value.baseUrl)) return false
+  if (typeof value.code !== 'string' || value.code.trim().length < 4 || value.code.length > 128) {
+    return false
+  }
+  if (value.deviceName !== undefined && (typeof value.deviceName !== 'string' || value.deviceName.length > 80)) {
+    return false
+  }
+  return true
+}
+
+const ADMIN_TOKEN_RE = /\bcch_srv_[A-Za-z0-9_-]{16,}\b/
+const GROUPED_PAIR_CODE_RE = /\b[2-9A-HJ-NP-Z]{4}-[2-9A-HJ-NP-Z]{4}-[2-9A-HJ-NP-Z]{4}-[2-9A-HJ-NP-Z]{4}\b/i
+const HTTP_URL_RE = /https?:\/\/[^\s"'<>]+/i
+const CCHAHA_URI_RE = /cchaha:\/\/connect[^\s"'<>]*/i
+
+/**
+ * Parse a one-line connect URI (`cchaha://connect?url=...#pair=...` or `#token=...`),
+ * an HTTP(S) URL with `#pair=` / `#token=` fragment, or multi-line terminal output
+ * containing a server URL plus a pairing code or admin token.
+ */
+export function parseServerConnectInput(raw: string): ParsedServerConnectInput | null {
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > 4_096) return null
+
+  // 1. Direct or embedded `cchaha://connect?...#pair=...` URI
+  const cchahaMatch = trimmed.match(CCHAHA_URI_RE)
+  if (cchahaMatch) {
+    try {
+      const parsed = new URL(cchahaMatch[0])
+      const targetUrl = normalizeServerProfileUrl(parsed.searchParams.get('url'))
+      if (!targetUrl) return null
+      const hashParams = new URLSearchParams(parsed.hash.replace(/^#/, ''))
+      const pairCode = hashParams.get('pair')?.trim() || parsed.searchParams.get('pair')?.trim() || undefined
+      const token = hashParams.get('token')?.trim() || parsed.searchParams.get('token')?.trim() || undefined
+      const name = parsed.searchParams.get('name')?.trim().slice(0, 80) || undefined
+      const defaultWorkDir = parsed.searchParams.get('workdir')?.trim().slice(0, 4_096) || undefined
+      return {
+        baseUrl: targetUrl,
+        ...(name ? { name } : {}),
+        ...(defaultWorkDir ? { defaultWorkDir } : {}),
+        ...(pairCode ? { pairCode } : {}),
+        ...(token ? { token } : {}),
+      }
+    } catch {
+      return null
+    }
+  }
+
+  // 2. HTTP(S) URL with `#pair=` or `#token=` fragment or multi-line terminal block
+  const urlMatch = trimmed.match(HTTP_URL_RE)
+  if (!urlMatch) return null
+  try {
+    const parsed = new URL(urlMatch[0])
+    const baseUrl = normalizeServerProfileUrl(`${parsed.origin}${parsed.pathname}`)
+    if (!baseUrl) return null
+    const hashParams = new URLSearchParams(parsed.hash.replace(/^#/, ''))
+    const pairFromHash = hashParams.get('pair')?.trim()
+    const tokenFromHash = hashParams.get('token')?.trim()
+    const nameFromQuery = parsed.searchParams.get('name')?.trim().slice(0, 80) || undefined
+    const workdirFromQuery = parsed.searchParams.get('workdir')?.trim().slice(0, 4_096) || undefined
+
+    const tokenFromText = tokenFromHash || trimmed.match(ADMIN_TOKEN_RE)?.[0]
+    const pairFromText = pairFromHash || trimmed.match(GROUPED_PAIR_CODE_RE)?.[0]?.toUpperCase()
+
+    // Require at least a token, pair code, or explicit fragment/query metadata so
+    // pasting a plain URL into the URL input doesn't spuriously trigger autofill.
+    if (!tokenFromText && !pairFromText && !nameFromQuery && !workdirFromQuery) {
+      return null
+    }
+
+    return {
+      baseUrl,
+      ...(nameFromQuery ? { name: nameFromQuery } : {}),
+      ...(workdirFromQuery ? { defaultWorkDir: workdirFromQuery } : {}),
+      ...(pairFromText ? { pairCode: pairFromText } : {}),
+      ...(tokenFromText ? { token: tokenFromText } : {}),
+    }
+  } catch {
+    return null
+  }
 }

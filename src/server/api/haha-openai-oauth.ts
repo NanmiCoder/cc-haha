@@ -10,11 +10,16 @@
 
 import { z } from 'zod'
 import { hahaOpenAIOAuthService } from '../services/hahaOpenAIOAuthService.js'
+import { parseOAuthCallbackInput } from '../services/oauthCallbackParser.js'
 import { ApiError, errorResponse } from '../middleware/errorHandler.js'
-import { OpenAITokenHttpError } from '../../services/openaiAuth/client.js'
+import { OPENAI_CODEX_OAUTH_PORT, OPENAI_CODEX_REDIRECT_PATH, OpenAITokenHttpError } from '../../services/openaiAuth/client.js'
 
 const StartRequestSchema = z.object({
-  serverPort: z.number().int().positive(),
+  serverPort: z.number().int().positive().optional(),
+  manual: z.boolean().optional(),
+  redirectPort: z.number().int().min(1).max(65_535).optional(),
+}).refine((data) => data.manual === true || typeof data.serverPort === 'number', {
+  message: 'serverPort (positive integer) required unless manual=true',
 })
 
 function html(body: string): Response {
@@ -45,10 +50,40 @@ export async function handleHahaOpenAIOAuthApi(
       }
       const session = await hahaOpenAIOAuthService.startSession({
         serverPort: parsed.data.serverPort,
+        manual: parsed.data.manual === true,
+        redirectPort: parsed.data.redirectPort,
       })
       return Response.json({
         authorizeUrl: session.authorizeUrl,
         state: session.state,
+        redirectUri: session.redirectUri,
+        manual: parsed.data.manual === true,
+        callbackPath: OPENAI_CODEX_REDIRECT_PATH,
+        callbackPort: parsed.data.redirectPort ?? OPENAI_CODEX_OAUTH_PORT,
+      })
+    }
+
+    if (action === 'complete' && req.method === 'POST') {
+      let body: unknown
+      try {
+        body = await req.json()
+      } catch {
+        throw ApiError.badRequest('Invalid JSON body')
+      }
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        throw ApiError.badRequest('JSON object body required')
+      }
+      const parsed = parseOAuthCallbackInput(body as Record<string, unknown>)
+      if (!parsed) {
+        throw ApiError.badRequest('Valid authorization code and state (or callback URL) required')
+      }
+      const tokens = await hahaOpenAIOAuthService.completeSession(parsed.code, parsed.state)
+      return Response.json({
+        ok: true,
+        loggedIn: true,
+        expiresAt: tokens.expiresAt,
+        email: tokens.email,
+        accountId: tokens.accountId,
       })
     }
 

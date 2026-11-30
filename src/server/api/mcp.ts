@@ -612,6 +612,45 @@ async function checkProjectHostPrerequisites(name: string, config: McpServerConf
   })
 }
 
+async function preflightServers(body: Record<string, unknown>): Promise<Response> {
+  const rawServers = body.servers
+  if (!Array.isArray(rawServers) || rawServers.length > 100) {
+    throw ApiError.badRequest('Missing or invalid "servers" array (max 100)')
+  }
+
+  const results: Array<{
+    name: string
+    ok: boolean
+    statusDetail?: string
+  }> = []
+
+  for (const entry of rawServers) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      continue
+    }
+    const rec = entry as Record<string, unknown>
+    const name = typeof rec.name === 'string' ? rec.name.trim() : ''
+    if (!name) continue
+    try {
+      const config = buildServerConfig(rec.config)
+      const status = await getHostPreflightStatus(config, true)
+      results.push({
+        name,
+        ok: status === null,
+        ...(status?.statusDetail ? { statusDetail: status.statusDetail } : {}),
+      })
+    } catch (error) {
+      results.push({
+        name,
+        ok: false,
+        statusDetail: error instanceof Error ? error.message : String(error),
+      })
+    }
+  }
+
+  return Response.json({ results })
+}
+
 async function createServer(body: Record<string, unknown>): Promise<Response> {
   const name = typeof body.name === 'string' ? body.name.trim() : ''
   if (!name) {
@@ -875,6 +914,10 @@ export async function handleMcpApi(
 
       if (req.method === 'GET' && serverName && action === 'status') {
         return getServerStatus(serverName)
+      }
+
+      if (req.method === 'POST' && serverName === 'preflight' && !action) {
+        return preflightServers(body ?? {})
       }
 
       if (req.method === 'POST' && !serverName) {

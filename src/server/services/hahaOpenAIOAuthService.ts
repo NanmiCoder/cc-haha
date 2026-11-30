@@ -151,25 +151,36 @@ export class HahaOpenAIOAuthService {
     }
   }
 
-  async startSession(_input: { serverPort: number }): Promise<OpenAIOAuthSession> {
+  async startSession(input: {
+    serverPort?: number
+    manual?: boolean
+    redirectPort?: number
+  } = {}): Promise<OpenAIOAuthSession> {
     this.pruneExpiredSessions()
     this.dispose()
 
     const codeVerifier = generateOpenAICodeVerifier()
     const state = generateOpenAIState()
-    const authCodeListener = new AuthCodeListener(OPENAI_CODEX_REDIRECT_PATH)
+    const manual = input.manual === true
+    const effectivePort = input.redirectPort && Number.isInteger(input.redirectPort) && input.redirectPort > 0
+      ? input.redirectPort
+      : this.callbackPort
 
-    try {
-      await authCodeListener.start(this.callbackPort)
-    } catch (err) {
-      authCodeListener.close()
-      const message = err instanceof Error ? err.message : String(err)
-      throw new Error(
-        `OpenAI OAuth callback port ${this.callbackPort} is unavailable: ${message}`,
-      )
+    let authCodeListener: AuthCodeListener | undefined
+    if (!manual) {
+      authCodeListener = new AuthCodeListener(OPENAI_CODEX_REDIRECT_PATH)
+      try {
+        await authCodeListener.start(effectivePort)
+      } catch (err) {
+        authCodeListener.close()
+        const message = err instanceof Error ? err.message : String(err)
+        throw new Error(
+          `OpenAI OAuth callback port ${effectivePort} is unavailable: ${message}`,
+        )
+      }
     }
 
-    const redirectUri = `http://localhost:${this.callbackPort}${OPENAI_CODEX_REDIRECT_PATH}`
+    const redirectUri = `http://localhost:${effectivePort}${OPENAI_CODEX_REDIRECT_PATH}`
     const authorizeUrl = buildOpenAIAuthorizeUrl({
       redirectUri,
       codeVerifier,
@@ -182,7 +193,7 @@ export class HahaOpenAIOAuthService {
       authorizeUrl,
       redirectUri,
       createdAt: Date.now(),
-      authCodeListener,
+      ...(authCodeListener ? { authCodeListener } : {}),
     }
     session.expiresTimer = setTimeout(() => {
       if (this.sessions.get(state) === session) {
@@ -193,7 +204,9 @@ export class HahaOpenAIOAuthService {
     session.expiresTimer.unref?.()
 
     this.sessions.set(state, session)
-    this.waitForDesktopCallback(session)
+    if (authCodeListener) {
+      this.waitForDesktopCallback(session)
+    }
     return session
   }
 

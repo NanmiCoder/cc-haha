@@ -113,13 +113,22 @@ export class HahaGrokOAuthService {
     clearGrokModelCatalogCache()
   }
 
-  async startSession(): Promise<GrokOAuthSession> {
+  async startSession(options: { manual?: boolean; redirectPort?: number } = {}): Promise<GrokOAuthSession> {
     this.dispose()
     const codeVerifier = generateGrokCodeVerifier()
     const state = generateGrokState()
     const nonce = generateGrokNonce()
-    const authCodeListener = new AuthCodeListener(CALLBACK_PATH)
-    const port = await authCodeListener.start(undefined, '127.0.0.1')
+    const manual = options.manual === true
+    let authCodeListener: AuthCodeListener | undefined
+    let port: number
+    if (manual) {
+      port = options.redirectPort && Number.isInteger(options.redirectPort) && options.redirectPort > 0
+        ? options.redirectPort
+        : 54545
+    } else {
+      authCodeListener = new AuthCodeListener(CALLBACK_PATH)
+      port = await authCodeListener.start(undefined, '127.0.0.1')
+    }
     const redirectUri = `http://127.0.0.1:${port}${CALLBACK_PATH}`
     const authorizeUrl = buildGrokAuthorizeUrl({ redirectUri, codeVerifier, state, nonce })
     const session: GrokOAuthSession = {
@@ -128,7 +137,7 @@ export class HahaGrokOAuthService {
       authorizeUrl,
       redirectUri,
       createdAt: Date.now(),
-      authCodeListener,
+      ...(authCodeListener ? { authCodeListener } : {}),
     }
     session.expiresTimer = setTimeout(() => {
       if (this.sessions.get(state) === session) {
@@ -138,7 +147,9 @@ export class HahaGrokOAuthService {
     }, SESSION_TTL_MS)
     session.expiresTimer.unref?.()
     this.sessions.set(state, session)
-    this.waitForDesktopCallback(session)
+    if (authCodeListener) {
+      this.waitForDesktopCallback(session)
+    }
     return session
   }
 

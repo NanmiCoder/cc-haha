@@ -120,7 +120,29 @@ export function startManagedAdapters(options: {
 
 export async function restartManagedAdapters(target?: 'wechat'): Promise<boolean> {
   const state = activeState
-  if (!state) return false
+  if (!state) {
+    // Desktop Host Mode: Electron Main owns the adapter sidecars and exposes an
+    // authenticated loopback bridge (`CC_HAHA_BROWSER_BRIDGE_URL`) to the server.
+    const bridgeUrl = process.env.CC_HAHA_BROWSER_BRIDGE_URL?.trim()
+    const bridgeToken = process.env.CC_HAHA_BROWSER_BRIDGE_TOKEN?.trim()
+    if (bridgeUrl && bridgeToken) {
+      try {
+        const res = await fetch(`${bridgeUrl.replace(/\/+$/, '')}/host/adapters/restart`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${bridgeToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(target ? { target } : {}),
+          signal: AbortSignal.timeout(15_000),
+        })
+        return res.ok
+      } catch {
+        return false
+      }
+    }
+    return false
+  }
   const run = restartChain.catch(() => undefined).then(async () => {
     if (activeState !== state) return
     const names = target ? [target] : [...STANDALONE_ADAPTER_NAMES]

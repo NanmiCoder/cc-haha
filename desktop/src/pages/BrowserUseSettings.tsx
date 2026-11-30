@@ -5,6 +5,7 @@ import {
   Copy,
   Globe,
   Info,
+  Monitor,
   Plug,
   RefreshCw,
   Rocket,
@@ -19,6 +20,7 @@ import {
   type DetectedBrowserId,
 } from '@/api/browserUse'
 import { BrowserUseEnableDialog } from '@/components/browser-use/BrowserUseEnableDialog'
+import { RemoteBrowserLiveViewModal } from '@/components/browser-use/RemoteBrowserLiveViewModal'
 import {
   SettingsBlock,
   SettingsGroup,
@@ -31,11 +33,13 @@ import { Badge, StatusDot, type Tone } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
 import { CopyButton } from '@/components/ui/CopyButton'
 import { ErrorState } from '@/components/ui/ErrorState'
+import { Input } from '@/components/ui/Input'
 import { LoadingState } from '@/components/ui/LoadingState'
 import { SegmentedControl } from '@/components/ui/SegmentedControl'
 import { Switch } from '@/components/ui/Switch'
 import { useTranslation } from '@/i18n'
 import { useBrowserUseStore } from '@/stores/browserUseStore'
+import { useServerConnectionStore } from '@/stores/serverConnectionStore'
 
 type LoadState = 'loading' | 'ready' | 'error'
 type NoticeTone = 'info' | 'error' | 'warning' | 'success'
@@ -70,6 +74,11 @@ function Notice({ tone, children }: { tone: NoticeTone; children: ReactNode }) {
 
 export function BrowserUseSettings() {
   const t = useTranslation()
+  const activeMode = useServerConnectionStore((s) => s.activeMode)
+  const hostInfo = useServerConnectionStore((s) => s.hostInfo)
+  const workspaceBrowserBridge = useServerConnectionStore((s) => s.capabilities.workspaceBrowserBridge)
+  const isRemoteMode = activeMode === 'remote'
+
   const [status, setStatus] = useState<BrowserUseStatus | null>(null)
   const [config, setConfig] = useState<BrowserUseConfig | null>(null)
   const [statusState, setStatusState] = useState<LoadState>('loading')
@@ -84,6 +93,9 @@ export function BrowserUseSettings() {
   const [connecting, setConnecting] = useState(false)
   const [launchingManaged, setLaunchingManaged] = useState(false)
   const [disconnecting, setDisconnecting] = useState(false)
+  const [cdpUrlInput, setCdpUrlInput] = useState('')
+  const [connectingCdp, setConnectingCdp] = useState(false)
+  const [liveViewOpen, setLiveViewOpen] = useState(false)
 
   const statusRequestSeqRef = useRef(0)
   const configMutationSeqRef = useRef(0)
@@ -120,6 +132,7 @@ export function BrowserUseSettings() {
       const nextConfig = await browserUseApi.getConfig()
       if (requestSeq !== configMutationSeqRef.current) return
       setConfig(nextConfig)
+      setCdpUrlInput(nextConfig.chromeCdpUrl ?? '')
       useBrowserUseStore.setState({ config: nextConfig, loaded: true })
       setConfigState('ready')
     } catch {
@@ -255,6 +268,29 @@ export function BrowserUseSettings() {
     }
   }
 
+  const handleConnectRemoteCdp = async () => {
+    const trimmed = cdpUrlInput.trim()
+    setConnectingCdp(true)
+    setChromeError(null)
+    try {
+      if (!trimmed) {
+        await patchConfig({ chromeCdpUrl: '' })
+        return
+      }
+      const result = await browserUseApi.connectRemoteCdp(trimmed)
+      applyFetchedStatus(result.status)
+      if (!result.ok) {
+        setChromeError(result.error ?? result.chrome.error ?? t('settings.browserUse.chromeConnectFailed'))
+      } else {
+        await patchConfig({ chromeCdpUrl: trimmed })
+      }
+    } catch (error) {
+      setChromeError(error instanceof Error ? error.message : t('settings.browserUse.chromeConnectFailed'))
+    } finally {
+      setConnectingCdp(false)
+    }
+  }
+
   if (status === null) {
     return (
       <div className={PAGE_CLASS}>
@@ -344,6 +380,16 @@ export function BrowserUseSettings() {
         </div>
       ) : null}
 
+      {isRemoteMode ? (
+        <div className="mt-6" data-testid="browser-use-remote-host-notice">
+          <Notice tone="info">
+            {t('settings.browserUse.remoteHostNotice', {
+              host: hostInfo?.hostname || t('serverConnection.remoteHostFallback'),
+            })}
+          </Notice>
+        </div>
+      ) : null}
+
       <div className="mt-6">
         <Notice tone="info">{t('settings.browserUse.divisionNotice')}</Notice>
       </div>
@@ -354,6 +400,11 @@ export function BrowserUseSettings() {
         description={t('settings.browserUse.sectionWorkspaceDesc')}
       >
         <SettingsGroup>
+          {isRemoteMode && !workspaceBrowserBridge ? (
+            <SettingsBlock>
+              <Notice tone="info">{t('settings.browserUse.remoteWorkspaceUnavailableNotice')}</Notice>
+            </SettingsBlock>
+          ) : null}
           <SettingsRow
             title={t('settings.browserUse.workspaceStatusTitle')}
             description={status.workspaceAvailable
@@ -424,15 +475,25 @@ export function BrowserUseSettings() {
               <StatusDot tone={chromeBadgeTone} size="sm" pulse={awaitingApproval} />
               <Badge tone={chromeBadgeTone} size="xs" pill={false}>{chromeBadgeLabel}</Badge>
               {chromeConnected ? (
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  loading={disconnecting}
-                  onClick={() => { void handleDisconnectChrome() }}
-                  icon={<Unplug size={13} strokeWidth={1.75} aria-hidden="true" />}
-                >
-                  {t('settings.browserUse.disconnectBtn')}
-                </Button>
+                <>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => setLiveViewOpen(true)}
+                    icon={<Monitor size={13} strokeWidth={1.75} aria-hidden="true" />}
+                  >
+                    {t('settings.browserUse.liveViewBtn')}
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    loading={disconnecting}
+                    onClick={() => { void handleDisconnectChrome() }}
+                    icon={<Unplug size={13} strokeWidth={1.75} aria-hidden="true" />}
+                  >
+                    {t('settings.browserUse.disconnectBtn')}
+                  </Button>
+                </>
               ) : null}
             </div>
           </SettingsRow>
@@ -614,6 +675,53 @@ export function BrowserUseSettings() {
                 : t('settings.browserUse.launchManagedBtn')}
             </Button>
           </SettingsRow>
+
+          <SettingsSwitchRow
+            title={t('settings.browserUse.managedChromeHeadlessTitle')}
+            description={t('settings.browserUse.managedChromeHeadlessDesc')}
+            checked={Boolean(config.managedChromeHeadless)}
+            onChange={(managedChromeHeadless) => { void patchConfig({ managedChromeHeadless }) }}
+          />
+
+          <SettingsSwitchRow
+            title={t('settings.browserUse.autoLaunchManagedChromeTitle')}
+            description={t('settings.browserUse.autoLaunchManagedChromeDesc')}
+            checked={Boolean(config.autoLaunchManagedChrome)}
+            onChange={(autoLaunchManagedChrome) => { void patchConfig({ autoLaunchManagedChrome }) }}
+          />
+
+          {/* External / Sidecar CDP Endpoint */}
+          <SettingsBlock>
+            <div className="space-y-2.5">
+              <div>
+                <div className="text-[13px] font-medium text-[var(--color-text-primary)]">
+                  {t('settings.browserUse.chromeCdpUrlTitle')}
+                </div>
+                <p className="mt-0.5 text-xs text-[var(--color-text-tertiary)]">
+                  {t('settings.browserUse.chromeCdpUrlDesc')}
+                </p>
+              </div>
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                <div className="min-w-0 flex-1">
+                  <Input
+                    value={cdpUrlInput}
+                    onChange={(e) => setCdpUrlInput(e.target.value)}
+                    placeholder={t('settings.browserUse.chromeCdpUrlPlaceholder')}
+                    aria-label={t('settings.browserUse.chromeCdpUrlTitle')}
+                  />
+                </div>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  loading={connectingCdp}
+                  onClick={() => { void handleConnectRemoteCdp() }}
+                  icon={<Plug size={13} strokeWidth={1.75} aria-hidden="true" />}
+                >
+                  {t('settings.browserUse.connectCdpBtn')}
+                </Button>
+              </div>
+            </div>
+          </SettingsBlock>
         </SettingsGroup>
       </SettingsSection>
 
@@ -622,6 +730,11 @@ export function BrowserUseSettings() {
         loading={enableSaving}
         onClose={() => setEnableDialogOpen(false)}
         onConfirm={handleConfirmEnable}
+      />
+
+      <RemoteBrowserLiveViewModal
+        open={liveViewOpen}
+        onClose={() => setLiveViewOpen(false)}
       />
     </div>
   )

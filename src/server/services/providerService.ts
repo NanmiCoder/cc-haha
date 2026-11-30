@@ -291,7 +291,8 @@ export class ProviderService {
 
     const tmpFile = `${filePath}.tmp.${process.pid}.${crypto.randomUUID()}`
     try {
-      await fs.writeFile(tmpFile, JSON.stringify(index, null, 2) + '\n', 'utf-8')
+      await fs.writeFile(tmpFile, JSON.stringify(index, null, 2) + '\n', { encoding: 'utf-8', mode: 0o600 })
+      await fs.chmod(tmpFile, 0o600).catch(() => {})
       await fs.rename(tmpFile, filePath)
     } catch (err) {
       await fs.unlink(tmpFile).catch(() => {})

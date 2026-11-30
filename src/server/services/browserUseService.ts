@@ -29,9 +29,11 @@ import {
   type FlatActionStep,
 } from '../../services/browserUse/index.js'
 import { ApiError } from '../middleware/errorHandler.js'
+import { getActiveServerMode } from './serverRuntimeMode.js'
 import type { ServerMessage } from '../ws/events.js'
 import {
   getSessionTurnState,
+  isSessionObservedByRemoteClient,
   sendToSession,
   stopSessionTurn,
   submitSessionTurn,
@@ -594,6 +596,7 @@ export interface BrowserUseServiceDependencies {
   submitResumeTurn?: (sessionId: string, content: string) => Promise<void>
   stopSession?: (sessionId: string) => void
   waitForSessionIdle?: (sessionId: string, timeoutMs?: number) => Promise<boolean>
+  isRemoteSession?: (sessionId: string) => boolean
 }
 
 interface SessionTabOwnership {
@@ -601,6 +604,76 @@ interface SessionTabOwnership {
   tabId: string
   sessionId: string
   agentId?: string
+}
+
+export type RemoteBrowserLiveFrameMessage = {
+  type: 'frame'
+  tabId: string
+  data: string
+  format: 'jpeg'
+  width: number
+  height: number
+  url: string
+  title: string
+  controlState: BrowserControlState
+}
+
+export type RemoteBrowserLiveStatusMessage = {
+  type: 'status'
+  tabId: string
+  url: string
+  title: string
+  controlState: BrowserControlState
+  connected: boolean
+  error?: string
+}
+
+export type RemoteBrowserLiveEvent =
+  | RemoteBrowserLiveFrameMessage
+  | RemoteBrowserLiveStatusMessage
+
+export type RemoteBrowserLiveInputEvent =
+  | {
+    type: 'mouse'
+    eventType: 'mousePressed' | 'mouseReleased' | 'mouseMoved'
+    x: number
+    y: number
+    button?: 'left' | 'right' | 'middle'
+    clickCount?: number
+    modifiers?: number
+  }
+  | {
+    type: 'wheel'
+    x: number
+    y: number
+    deltaX: number
+    deltaY: number
+  }
+  | {
+    type: 'key'
+    eventType: 'keyDown' | 'keyUp'
+    key: string
+    code?: string
+    text?: string
+    windowsVirtualKeyCode?: number
+    modifiers?: number
+  }
+  | {
+    type: 'text'
+    text: string
+  }
+  | {
+    type: 'navigate'
+    url: string
+  }
+
+interface ActiveLiveScreencast {
+  tabId: string
+  cdpSessionId: string
+  viewers: Map<string, (msg: RemoteBrowserLiveEvent) => void>
+  unsubEvent: () => void
+  lastUrl: string
+  lastTitle: string
 }
 
 export class BrowserUseService {
@@ -621,6 +694,7 @@ export class BrowserUseService {
     sessionId: string,
     timeoutMs?: number,
   ) => Promise<boolean>
+  private readonly isRemoteSessionFn: (sessionId: string) => boolean
 
   private bridgeClient: ElectronBridgeRpcClient | null = null
   private workspaceTransport: ElectronDebuggerTransport | null = null
@@ -642,6 +716,10 @@ export class BrowserUseService {
   private readonly sessionTakeovers = new Map<string, BrowserTakeoverState>()
   // Synchronous in-flight guard so concurrent resume/abort calls stay strictly idempotent
   private readonly settlingTakeovers = new Set<string>()
+  // Serialized lazy auto-launch/auto-connect guard for remote/headless servers
+  private autoConnectPromise: Promise<void> | null = null
+  // Ref-counted CDP Page.startScreencast streams keyed by tabId
+  private readonly liveScreencasts = new Map<string, ActiveLiveScreencast>()
 
   constructor(deps: BrowserUseServiceDependencies = {}) {
     this.env = deps.env ?? process.env
@@ -652,6 +730,7 @@ export class BrowserUseService {
     this.submitResumeTurnFn = deps.submitResumeTurn
     this.stopSessionFn = deps.stopSession ?? stopSessionTurn
     this.waitForSessionIdleFn = deps.waitForSessionIdle ?? waitForSessionTurnIdle
+    this.isRemoteSessionFn = deps.isRemoteSession ?? isSessionObservedByRemoteClient
 
     const config = loadBrowserUseConfig({ env: this.env, bypassCache: true })
     this.chromeManager =
@@ -1077,16 +1156,39 @@ export class BrowserUseService {
     headless?: boolean
   } = {}): Promise<{ chrome: ChromeConnectionState; status: BrowserUseStatus }> {
     const config = this.getConfig()
+    const isHeadlessLinux =
+      process.platform === 'linux' &&
+      !this.env.DISPLAY?.trim() &&
+      !this.env.WAYLAND_DISPLAY?.trim()
     const chrome = await this.chromeManager.launchManagedChrome({
       browserId: options.browserId,
-      headless: options.headless ?? config.managedChromeHeadless,
+      headless: options.headless ?? (isHeadlessLinux ? true : config.managedChromeHeadless),
     })
     this.syncChromeEngine()
     const status = await this.getStatus()
     return { chrome, status }
   }
 
+  async connectRemoteCdp(
+    cdpUrl?: string,
+  ): Promise<{ chrome: ChromeConnectionState; status: BrowserUseStatus }> {
+    const config = this.getConfig()
+    const targetUrl =
+      cdpUrl?.trim() ||
+      config.chromeCdpUrl?.trim() ||
+      this.env.CC_HAHA_CHROME_CDP_URL?.trim() ||
+      ''
+    if (!targetUrl) {
+      throw ApiError.badRequest('chromeCdpUrl or CC_HAHA_CHROME_CDP_URL is required')
+    }
+    const chrome = await this.chromeManager.connectRemoteCdp(targetUrl)
+    this.syncChromeEngine()
+    const status = await this.getStatus()
+    return { chrome, status }
+  }
+
   async disconnectChrome(): Promise<BrowserUseStatus> {
+    this.stopAllLiveScreencasts()
     if (this.chromeEngine) {
       this.chromeEngine.dispose()
       this.chromeEngine = null
@@ -1094,6 +1196,87 @@ export class BrowserUseService {
     }
     await this.chromeManager.disconnect()
     return this.getStatus()
+  }
+
+  private async maybeAutoConnectChromeForRemote(
+    requested?: BrowserPreferredTarget,
+    options?: { forceRemoteSession?: boolean },
+  ): Promise<void> {
+    const config = this.getConfig()
+    if (!config.enabled) return
+    const pref = requested && requested !== 'auto' ? requested : config.preferredTarget
+    if (pref === 'workspace') return
+    if (this.chromeManager.getTransport()?.isConnected()) return
+
+    const isRemoteContext = getActiveServerMode() === 'remote' || options?.forceRemoteSession === true
+    const workspaceReady = Boolean(
+      this.bridgeClient && this.workspaceEngine && this.bridgeClient.isConnected(),
+    )
+    if (pref === 'auto' && workspaceReady && !isRemoteContext) return
+
+    const cdpUrl = config.chromeCdpUrl?.trim() || this.env.CC_HAHA_CHROME_CDP_URL?.trim() || ''
+    const allowManagedAutoLaunch =
+      config.autoLaunchManagedChrome === true ||
+      (isRemoteContext && config.autoLaunchManagedChrome !== false)
+
+    if (!cdpUrl && !allowManagedAutoLaunch) return
+
+    if (!this.autoConnectPromise) {
+      this.autoConnectPromise = (async () => {
+        try {
+          if (cdpUrl) {
+            const state = await this.chromeManager.connectRemoteCdp(cdpUrl)
+            if (state.mode === 'managed') {
+              this.syncChromeEngine()
+              return
+            }
+          }
+          if (allowManagedAutoLaunch) {
+            const detected = this.chromeManager.detectBrowsers()
+            if (detected.length > 0) {
+              const isHeadlessLinux =
+                process.platform === 'linux' &&
+                !this.env.DISPLAY?.trim() &&
+                !this.env.WAYLAND_DISPLAY?.trim()
+              await this.chromeManager.launchManagedChrome({
+                headless: isHeadlessLinux ? true : config.managedChromeHeadless,
+              })
+              this.syncChromeEngine()
+            }
+          }
+        } catch {
+          // Resolve will throw the standard descriptive 503/409 error below.
+        } finally {
+          this.autoConnectPromise = null
+        }
+      })()
+    }
+    await this.autoConnectPromise
+  }
+
+  private async resolveTargetWithAutoConnect(
+    requested?: BrowserPreferredTarget,
+    sessionId?: string,
+  ): Promise<BrowserTargetKind> {
+    const isRemoteSession = Boolean(sessionId && this.isRemoteSessionFn(sessionId))
+    const effectiveRequested: BrowserPreferredTarget | undefined =
+      isRemoteSession && (!requested || requested === 'auto')
+        ? 'chrome'
+        : requested
+    try {
+      return this.resolveTarget(effectiveRequested)
+    } catch (error) {
+      if (
+        error instanceof ApiError &&
+        (error.code === 'NO_BROWSER_TARGET_AVAILABLE' || error.code === 'CHROME_NOT_CONNECTED')
+      ) {
+        await this.maybeAutoConnectChromeForRemote(effectiveRequested, {
+          forceRemoteSession: isRemoteSession,
+        })
+        return this.resolveTarget(effectiveRequested)
+      }
+      throw error
+    }
   }
 
   private syncChromeEngine(): BrowserUseEngine | null {
@@ -1317,7 +1500,7 @@ export class BrowserUseService {
       signal?: AbortSignal
     },
   ): Promise<Record<string, unknown>> {
-    const target = this.resolveTarget(input.target)
+    const target = await this.resolveTargetWithAutoConnect(input.target, input.sessionId)
 
     if (target === 'workspace') {
       if (!this.bridgeClient || !this.workspaceEngine) {
@@ -1547,7 +1730,7 @@ export class BrowserUseService {
       signal?: AbortSignal
     },
   ): Promise<BrowserNavigateResult> {
-    const target = this.resolveTarget(input.target)
+    const target = await this.resolveTargetWithAutoConnect(input.target, input.sessionId)
     const { engine, tab } = await this.ensureTargetTab({
       target,
       tabId: input.tabId,
@@ -1573,7 +1756,7 @@ export class BrowserUseService {
       signal?: AbortSignal
     },
   ): Promise<BrowserSnapshotResult> {
-    const target = this.resolveTarget(input.target)
+    const target = await this.resolveTargetWithAutoConnect(input.target, input.sessionId)
     const { engine, tab } = await this.ensureTargetTab({
       target,
       tabId: input.tabId,
@@ -1600,7 +1783,7 @@ export class BrowserUseService {
       signal?: AbortSignal
     },
   ): Promise<BrowserActResult> {
-    const target = this.resolveTarget(input.target)
+    const target = await this.resolveTargetWithAutoConnect(input.target, input.sessionId)
     const { engine, tab } = await this.ensureTargetTab({
       target,
       tabId: input.tabId,
@@ -1625,7 +1808,7 @@ export class BrowserUseService {
       signal?: AbortSignal
     },
   ): Promise<BrowserInspectResult> {
-    const target = this.resolveTarget(input.target)
+    const target = await this.resolveTargetWithAutoConnect(input.target, input.sessionId)
     const { engine, tab } = await this.ensureTargetTab({
       target,
       tabId: input.tabId,
@@ -1651,7 +1834,7 @@ export class BrowserUseService {
       agentId?: string
     },
   ): Promise<BrowserTakeoverState> {
-    const target = this.resolveTarget(input.target)
+    const target = await this.resolveTargetWithAutoConnect(input.target, input.sessionId)
     const { engine, tab } = await this.ensureTargetTab({
       target,
       tabId: input.tabId,
@@ -1762,6 +1945,7 @@ export class BrowserUseService {
           takeover: resumed,
         })
       }
+      this.broadcastLiveViewStatus(claimed.tabId, 'active')
 
       const resumeMessage = options.note
         ? `[Browser Use] The user completed the manual browser takeover (${options.note}). Call BrowserSnapshot to observe the updated page and continue.`
@@ -1903,6 +2087,7 @@ export class BrowserUseService {
           takeover: aborted,
         })
       }
+      this.broadcastLiveViewStatus(claimed.tabId, 'idle')
 
       if (isStopRequest) {
         await this.releaseAllTabsForSession(options.sessionId)
@@ -1950,7 +2135,397 @@ export class BrowserUseService {
     return { ok: true, preservedTakeover: false }
   }
 
+  async requestTakeoverFromUi(options: {
+    tabId?: string
+    sessionId?: string
+    reason?: string
+  }): Promise<{ takeover: BrowserTakeoverState; sessionId: string; tabId: string }> {
+    const resolvedSessionId =
+      options.sessionId?.trim() ||
+      (options.tabId ? this.findSessionIdForTab(options.tabId) : undefined) ||
+      [...this.sessionTabs.values()].pop()?.sessionId
+    if (!resolvedSessionId) {
+      throw ApiError.notFound('No active browser session found to take over')
+    }
+
+    const message =
+      !options.reason || options.reason.trim() === '' || options.reason.trim() === 'user_requested'
+        ? 'User took over browser control.'
+        : options.reason.trim()
+
+    let tabId = options.tabId?.trim()
+    let engine: BrowserUseEngine | null = null
+
+    if (tabId && this.chromeEngine?.getTab(tabId)) {
+      engine = this.chromeEngine
+    } else if (tabId && this.workspaceEngine?.getTab(tabId)) {
+      engine = this.workspaceEngine
+    } else {
+      const owned = [...this.sessionTabs.values()].find((entry) => entry.sessionId === resolvedSessionId)
+      if (owned) {
+        tabId = owned.tabId
+        engine = owned.target === 'chrome' ? this.chromeEngine : this.workspaceEngine
+      } else if (this.chromeEngine) {
+        const activeChromeTab = this.chromeEngine.getTab()
+        if (activeChromeTab) {
+          tabId = activeChromeTab.tabId
+          engine = this.chromeEngine
+        }
+      }
+    }
+
+    if (!engine || !tabId) {
+      throw ApiError.notFound('No active browser tab found for takeover')
+    }
+
+    const takeover = await engine.requestTakeover({
+      tabId,
+      reason: 'user_requested',
+      message,
+      sessionId: resolvedSessionId,
+    })
+    const enriched = { ...takeover, sessionId: resolvedSessionId }
+    this.sessionTakeovers.set(resolvedSessionId, enriched)
+    this.broadcastLiveViewStatus(tabId, 'takeover')
+
+    try {
+      this.stopSessionFn(resolvedSessionId)
+    } catch {
+      // Best-effort turn interrupt
+    }
+
+    return { takeover: enriched, sessionId: resolvedSessionId, tabId }
+  }
+
+  private broadcastLiveViewStatus(
+    tabId: string,
+    controlState: BrowserControlState,
+    overrides?: { url?: string; title?: string },
+  ): void {
+    const stream = this.liveScreencasts.get(tabId)
+    if (!stream || stream.viewers.size === 0) return
+    const currentTab = this.chromeEngine?.getTab(tabId)
+    if (overrides?.url) stream.lastUrl = overrides.url
+    if (overrides?.title !== undefined) stream.lastTitle = overrides.title
+    const msg: RemoteBrowserLiveStatusMessage = {
+      type: 'status',
+      tabId,
+      url: overrides?.url ?? currentTab?.url ?? stream.lastUrl,
+      title: overrides?.title ?? currentTab?.title ?? stream.lastTitle,
+      controlState,
+      connected: true,
+    }
+    for (const cb of stream.viewers.values()) {
+      try {
+        cb(msg)
+      } catch {
+        // ignore viewer send error
+      }
+    }
+  }
+
+  private async resolveChromeLiveTab(requestedTabId?: string): Promise<{
+    transport: CdpTransport
+    engine: BrowserUseEngine
+    tab: BrowserTabInfo
+  }> {
+    const transport = this.chromeManager.getTransport()
+    const engine = this.syncChromeEngine()
+    if (!transport || !transport.isConnected() || !engine) {
+      throw new ApiError(
+        409,
+        'System Chrome is not connected for live view.',
+        'CHROME_NOT_CONNECTED',
+      )
+    }
+    const normalized = requestedTabId && requestedTabId !== 'active' ? requestedTabId : undefined
+    let tab = (normalized ? engine.getTab(normalized) : null) ?? engine.getTab() ?? engine.listTabs()[0] ?? null
+
+    if (!tab) {
+      const targetRes = await transport.send<{
+        targetInfos?: Array<{ targetId: string; type: string; title: string; url: string }>
+      }>('Target.getTargets', undefined, { timeoutMs: 5_000 })
+      const pageTarget =
+        (normalized ? (targetRes.targetInfos ?? []).find((t) => t.targetId === normalized && t.type === 'page') : null) ??
+        (targetRes.targetInfos ?? []).find((t) => t.type === 'page')
+      if (pageTarget) {
+        tab = engine.registerTab({
+          tabId: pageTarget.targetId,
+          target: 'chrome',
+          url: pageTarget.url || 'about:blank',
+          title: pageTarget.title || '',
+          active: true,
+        })
+      }
+    }
+
+    if (!tab) {
+      throw ApiError.notFound('No active Chrome tab available for live view')
+    }
+
+    if (!tab.cdpSessionId) {
+      const attached = await transport.send<{ sessionId?: string }>(
+        'Target.attachToTarget',
+        { targetId: tab.tabId, flatten: true },
+        { timeoutMs: 5_000 },
+      )
+      if (!attached?.sessionId) {
+        throw ApiError.internal('Failed to attach CDP session to Chrome tab')
+      }
+      tab = engine.registerTab({
+        ...tab,
+        cdpSessionId: attached.sessionId,
+      })
+    }
+
+    return { transport, engine, tab }
+  }
+
+  async attachLiveView(
+    requestedTabId: string | undefined,
+    listener: (event: RemoteBrowserLiveEvent) => void,
+  ): Promise<{ tabId: string; detach: () => void }> {
+    const { transport, engine, tab } = await this.resolveChromeLiveTab(requestedTabId)
+    const tabId = tab.tabId
+    const cdpSessionId = tab.cdpSessionId!
+    const viewerId = randomUUID()
+
+    let stream = this.liveScreencasts.get(tabId)
+    if (!stream) {
+      const viewers = new Map<string, (msg: RemoteBrowserLiveEvent) => void>()
+      const activeStream: ActiveLiveScreencast = {
+        tabId,
+        cdpSessionId,
+        viewers,
+        unsubEvent: () => {},
+        lastUrl: tab.url,
+        lastTitle: tab.title,
+      }
+      activeStream.unsubEvent = transport.onEvent((method, params, sessionId) => {
+        if (sessionId !== cdpSessionId) return
+        if (method === 'Page.frameNavigated') {
+          const frame = params.frame && typeof params.frame === 'object'
+            ? (params.frame as Record<string, unknown>)
+            : null
+          const nextUrl = frame && !frame.parentId && typeof frame.url === 'string' ? frame.url : ''
+          if (nextUrl) {
+            activeStream.lastUrl = nextUrl
+            const existing = engine.getTab(tabId)
+            if (existing) {
+              engine.registerTab({ ...existing, url: nextUrl })
+            }
+            this.broadcastLiveViewStatus(tabId, existing?.controlState ?? 'idle', { url: nextUrl })
+          }
+          return
+        }
+        if (method !== 'Page.screencastFrame') return
+        const data = typeof params.data === 'string' ? params.data : ''
+        const frameSessionId = typeof params.sessionId === 'number' ? params.sessionId : undefined
+        const metadata = (params.metadata && typeof params.metadata === 'object'
+          ? params.metadata
+          : {}) as Record<string, unknown>
+        if (frameSessionId !== undefined) {
+          void transport
+            .send('Page.screencastFrameAck', { sessionId: frameSessionId }, { sessionId: cdpSessionId, timeoutMs: 2_000 })
+            .catch(() => {})
+        }
+        if (!data) return
+        const currentTab = engine.getTab(tabId)
+        const width = typeof metadata.deviceWidth === 'number' && metadata.deviceWidth > 0 ? metadata.deviceWidth : 1280
+        const height = typeof metadata.deviceHeight === 'number' && metadata.deviceHeight > 0 ? metadata.deviceHeight : 800
+        activeStream.lastUrl = currentTab?.url ?? activeStream.lastUrl
+        activeStream.lastTitle = currentTab?.title ?? activeStream.lastTitle
+        const msg: RemoteBrowserLiveFrameMessage = {
+          type: 'frame',
+          tabId,
+          data,
+          format: 'jpeg',
+          width,
+          height,
+          url: activeStream.lastUrl,
+          title: activeStream.lastTitle,
+          controlState: currentTab?.controlState ?? 'idle',
+        }
+        for (const cb of activeStream.viewers.values()) {
+          try {
+            cb(msg)
+          } catch {
+            // ignore viewer send error
+          }
+        }
+      })
+
+      this.liveScreencasts.set(tabId, activeStream)
+      stream = activeStream
+
+      try {
+        await transport.send('Page.enable', undefined, { sessionId: cdpSessionId, timeoutMs: 5_000 }).catch(() => {})
+        await transport.send(
+          'Page.startScreencast',
+          {
+            format: 'jpeg',
+            quality: 65,
+            maxWidth: 1280,
+            maxHeight: 800,
+            everyNthFrame: 1,
+          },
+          { sessionId: cdpSessionId, timeoutMs: 5_000 },
+        )
+      } catch (err) {
+        activeStream.unsubEvent()
+        this.liveScreencasts.delete(tabId)
+        throw err
+      }
+    }
+
+    stream.viewers.set(viewerId, listener)
+    listener({
+      type: 'status',
+      tabId,
+      url: tab.url,
+      title: tab.title,
+      controlState: tab.controlState ?? 'idle',
+      connected: true,
+    })
+
+    // Emit one immediate screenshot so a static idle page displays right away
+    // without waiting for a compositor repaint.
+    void transport
+      .send<{ data?: string }>('Page.captureScreenshot', { format: 'jpeg', quality: 65, fromSurface: true }, { sessionId: cdpSessionId, timeoutMs: 3_000 })
+      .then((shot) => {
+        if (!shot?.data || !stream?.viewers.has(viewerId)) return
+        const latestTab = engine.getTab(tabId)
+        listener({
+          type: 'frame',
+          tabId,
+          data: shot.data,
+          format: 'jpeg',
+          width: 1280,
+          height: 800,
+          url: latestTab?.url ?? tab.url,
+          title: latestTab?.title ?? tab.title,
+          controlState: latestTab?.controlState ?? 'idle',
+        })
+      })
+      .catch(() => {})
+
+    const detach = () => {
+      const active = this.liveScreencasts.get(tabId)
+      if (!active) return
+      active.viewers.delete(viewerId)
+      if (active.viewers.size === 0) {
+        active.unsubEvent()
+        this.liveScreencasts.delete(tabId)
+        const currentTransport = this.chromeManager.getTransport()
+        if (currentTransport?.isConnected()) {
+          void currentTransport
+            .send('Page.stopScreencast', undefined, { sessionId: active.cdpSessionId, timeoutMs: 2_000 })
+            .catch(() => {})
+        }
+      }
+    }
+
+    return { tabId, detach }
+  }
+
+  async dispatchLiveInput(
+    requestedTabId: string | undefined,
+    event: RemoteBrowserLiveInputEvent,
+  ): Promise<void> {
+    const { transport, engine, tab } = await this.resolveChromeLiveTab(requestedTabId)
+    const sessionId = tab.cdpSessionId!
+
+    if (event.type === 'mouse') {
+      const button = event.button ?? 'left'
+      await transport.send(
+        'Input.dispatchMouseEvent',
+        {
+          type: event.eventType,
+          x: Math.round(event.x),
+          y: Math.round(event.y),
+          button: event.eventType === 'mouseMoved' ? 'none' : button,
+          clickCount: event.clickCount ?? (event.eventType === 'mouseMoved' ? 0 : 1),
+          modifiers: event.modifiers ?? 0,
+        },
+        { sessionId, timeoutMs: 3_000 },
+      )
+      return
+    }
+
+    if (event.type === 'wheel') {
+      await transport.send(
+        'Input.dispatchMouseEvent',
+        {
+          type: 'mouseWheel',
+          x: Math.round(event.x),
+          y: Math.round(event.y),
+          deltaX: Math.round(event.deltaX),
+          deltaY: Math.round(event.deltaY),
+        },
+        { sessionId, timeoutMs: 3_000 },
+      )
+      return
+    }
+
+    if (event.type === 'key') {
+      await transport.send(
+        'Input.dispatchKeyEvent',
+        {
+          type: event.eventType,
+          key: event.key,
+          ...(event.code ? { code: event.code } : {}),
+          ...(event.text ? { text: event.text, unmodifiedText: event.text } : {}),
+          ...(event.windowsVirtualKeyCode !== undefined ? { windowsVirtualKeyCode: event.windowsVirtualKeyCode } : {}),
+          modifiers: event.modifiers ?? 0,
+        },
+        { sessionId, timeoutMs: 3_000 },
+      )
+      return
+    }
+
+    if (event.type === 'text') {
+      if (event.text) {
+        await transport.send(
+          'Input.insertText',
+          { text: event.text },
+          { sessionId, timeoutMs: 3_000 },
+        )
+      }
+      return
+    }
+
+    if (event.type === 'navigate') {
+      const validated = engine.navigationGuard.assertAllowed(event.url)
+      await transport.send(
+        'Page.navigate',
+        { url: validated.href },
+        { sessionId, timeoutMs: 10_000 },
+      )
+      const currentTab = engine.getTab(tab.tabId)
+      if (currentTab) {
+        engine.registerTab({ ...currentTab, url: validated.href })
+      }
+      this.broadcastLiveViewStatus(tab.tabId, currentTab?.controlState ?? 'idle', {
+        url: validated.href,
+      })
+    }
+  }
+
+  private stopAllLiveScreencasts(): void {
+    const transport = this.chromeManager.getTransport()
+    for (const active of this.liveScreencasts.values()) {
+      active.unsubEvent()
+      if (transport?.isConnected()) {
+        void transport
+          .send('Page.stopScreencast', undefined, { sessionId: active.cdpSessionId, timeoutMs: 1_500 })
+          .catch(() => {})
+      }
+    }
+    this.liveScreencasts.clear()
+  }
+
   async dispose(): Promise<void> {
+    this.stopAllLiveScreencasts()
     this.unsubBridgeEvents?.()
     this.unsubBridgeEvents = null
     this.workspaceEngine?.dispose()

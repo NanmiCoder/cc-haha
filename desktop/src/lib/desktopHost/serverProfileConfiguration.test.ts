@@ -3,10 +3,12 @@ import {
   LOCAL_SERVER_PROFILE_ID,
   isInsecurePublicHttpServerUrl,
   isServerConnectionTestInput,
+  isServerPairingClaimInput,
   isServerProfileDeleteInput,
   isServerProfileSaveInput,
   isServerProfileSwitchInput,
   normalizeServerProfileUrl,
+  parseServerConnectInput,
 } from './serverProfileConfiguration'
 
 describe('serverProfileConfiguration', () => {
@@ -80,5 +82,47 @@ describe('serverProfileConfiguration', () => {
       }),
     ).toBe(true)
     expect(isServerConnectionTestInput({ baseUrl: 'ftp://invalid.example' })).toBe(false)
+
+    expect(
+      isServerPairingClaimInput({
+        baseUrl: 'http://192.168.1.50:3456',
+        code: 'ABCD-EFGH-JKLM-NPQR',
+        deviceName: 'MacBook Pro',
+      }),
+    ).toBe(true)
+    expect(isServerPairingClaimInput({ baseUrl: 'http://192.168.1.50:3456', code: 'ab' })).toBe(false)
+  })
+
+  it('parses cchaha:// connect URIs, fragment URLs, and multi-line terminal snippets', () => {
+    expect(
+      parseServerConnectInput(
+        'cchaha://connect?url=http%3A%2F%2F192.168.1.50%3A3456&name=Ubuntu+Box&workdir=%2Fworkspace#pair=ABCD-EFGH-JKLM-NPQR',
+      ),
+    ).toEqual({
+      baseUrl: 'http://192.168.1.50:3456',
+      name: 'Ubuntu Box',
+      defaultWorkDir: '/workspace',
+      pairCode: 'ABCD-EFGH-JKLM-NPQR',
+    })
+
+    expect(
+      parseServerConnectInput(
+        'http://100.80.1.2:3456#token=cch_srv_abcdefghijklmnopqrstuvwxyz',
+      ),
+    ).toEqual({
+      baseUrl: 'http://100.80.1.2:3456',
+      token: 'cch_srv_abcdefghijklmnopqrstuvwxyz',
+    })
+
+    expect(
+      parseServerConnectInput(
+        '[LAN] http://192.168.1.50:3456\nToken: cch_srv_0123456789abcdef0123456789',
+      ),
+    ).toEqual({
+      baseUrl: 'http://192.168.1.50:3456',
+      token: 'cch_srv_0123456789abcdef0123456789',
+    })
+
+    expect(parseServerConnectInput('http://192.168.1.50:3456')).toBeNull()
   })
 })

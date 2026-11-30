@@ -30,6 +30,34 @@ describe('resolveSidecarInvocation', () => {
       defaultAppRoot: '/Users/demo/.local/bin',
     })
   })
+
+  it('routes claude-haha server subcommands to cli mode instead of bare electron sidecar server mode', () => {
+    expect(
+      resolveSidecarInvocation(
+        ['server', 'start', '--host', '0.0.0.0', '--port', '3456'],
+        '/Users/demo/.local/bin/claude-haha',
+        null,
+      ),
+    ).toEqual({
+      mode: 'cli',
+      restArgs: ['server', 'start', '--host', '0.0.0.0', '--port', '3456'],
+      defaultAppRoot: '/Users/demo/.local/bin',
+    })
+  })
+
+  it('routes cc-haha-server standalone binary invocations to cli server subcommands', () => {
+    expect(
+      resolveSidecarInvocation(
+        ['start', '--port', '3456'],
+        '/usr/local/bin/cc-haha-server',
+        null,
+      ),
+    ).toEqual({
+      mode: 'cli',
+      restArgs: ['server', 'start', '--port', '3456'],
+      defaultAppRoot: '/usr/local/bin',
+    })
+  })
 })
 
 describe('parseLauncherArgs', () => {

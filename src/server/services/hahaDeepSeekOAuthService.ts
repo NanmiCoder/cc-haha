@@ -209,7 +209,7 @@ export class HahaDeepSeekOAuthService {
   }
 
   async startSession(
-    options: { locale?: string } = {},
+    options: { locale?: string; manual?: boolean; redirectPort?: number } = {},
   ): Promise<DeepSeekOAuthSession> {
     this.dispose()
     // Another start or a sign-out during the awaits below bumps the epoch;
@@ -219,10 +219,19 @@ export class HahaDeepSeekOAuthService {
     const codeVerifier = randomBytes(32).toString('base64url')
     const state = randomBytes(32).toString('base64url')
     const identity = resolveDeepSeekClientIdentity(options.locale)
-    const authCodeListener = new AuthCodeListener(DEEPSEEK_CALLBACK_PATH)
-    const port = await authCodeListener.start(undefined, '127.0.0.1')
+    const manual = options.manual === true
+    let authCodeListener: AuthCodeListener | undefined
+    let port: number
+    if (manual) {
+      port = options.redirectPort && Number.isInteger(options.redirectPort) && options.redirectPort > 0
+        ? options.redirectPort
+        : 54546
+    } else {
+      authCodeListener = new AuthCodeListener(DEEPSEEK_CALLBACK_PATH)
+      port = await authCodeListener.start(undefined, '127.0.0.1')
+    }
     if (epoch !== this.epoch) {
-      authCodeListener.close()
+      authCodeListener?.close()
       throw new Error('DeepSeek sign-in was superseded')
     }
     const redirectUri = `http://127.0.0.1:${port}${DEEPSEEK_CALLBACK_PATH}`
@@ -237,7 +246,7 @@ export class HahaDeepSeekOAuthService {
         ...(await this.getRequestOptions()),
       })
     } catch (error) {
-      authCodeListener.close()
+      authCodeListener?.close()
       throw error
     }
 
@@ -249,7 +258,7 @@ export class HahaDeepSeekOAuthService {
       redirectUri,
       identity,
       createdAt: Date.now(),
-      authCodeListener,
+      ...(authCodeListener ? { authCodeListener } : {}),
     }
     if (epoch !== this.epoch) {
       this.abandonSession(session)
@@ -266,7 +275,9 @@ export class HahaDeepSeekOAuthService {
     }, ttlMs)
     session.expiresTimer.unref?.()
     this.sessions.set(state, session)
-    this.waitForBrowserCallback(session)
+    if (authCodeListener) {
+      this.waitForBrowserCallback(session)
+    }
     return session
   }
 

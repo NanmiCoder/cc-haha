@@ -41,20 +41,24 @@ export type ClaudePlanUsageResult =
     }
 
 function currentServerPort(): number {
-  const port = new URL(getBaseUrl()).port
-  const parsed = Number.parseInt(port, 10)
-  if (!Number.isFinite(parsed) || parsed <= 0) {
-    throw new Error(`Cannot determine server port from baseUrl: ${getBaseUrl()}`)
+  const parsedUrl = new URL(getBaseUrl())
+  if (parsedUrl.port) {
+    const parsed = Number.parseInt(parsedUrl.port, 10)
+    if (Number.isFinite(parsed) && parsed > 0) return parsed
   }
-  return parsed
+  return parsedUrl.protocol === 'https:' ? 443 : 80
 }
 
 export const hahaOAuthApi = {
-  start() {
-    return api.post<{ authorizeUrl: string; state: string }>(
+  start(options?: { manual?: boolean }) {
+    return api.post<{ authorizeUrl: string; state: string; manual?: boolean }>(
       '/api/haha-oauth/start',
-      { serverPort: currentServerPort() },
+      options?.manual ? { manual: true } : { serverPort: currentServerPort() },
     )
+  },
+
+  complete(payload: { code?: string; state?: string; callbackInput?: string; callbackUrl?: string }) {
+    return api.post<{ ok: true; loggedIn: true }>('/api/haha-oauth/complete', payload)
   },
 
   status() {

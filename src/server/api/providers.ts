@@ -137,6 +137,11 @@ export async function handleProvidersApi(
       return await handleFetchModels(req)
     }
 
+    // POST /api/providers/import — batch push from a desktop client (deduped)
+    if (id === 'import' && !action && req.method === 'POST') {
+      return await handleBatchProviderImport(req)
+    }
+
     // /api/providers/cc-switch/* — registered before the generic :id handlers
     if (id === 'cc-switch') {
       if (action === 'scan') {
@@ -430,6 +435,84 @@ async function handleCcSwitchImport(req: Request): Promise<Response> {
     const { inputs, skipped } = resolveCcSwitchImports(scan, input.sourceIds)
     const imported = await providerService.importProviders(inputs)
     return Response.json({ imported, skipped })
+  } catch (err) {
+    if (err instanceof z.ZodError) throw ApiError.badRequest(err.issues.map((i) => i.message).join('; '))
+    throw err
+  }
+}
+
+const BatchProviderImportSchema = z.object({
+  providers: z.array(CreateProviderSchema).min(1).max(100),
+  activateFirst: z.boolean().optional(),
+  stripLocalProxy: z.boolean().optional(),
+})
+
+function isLoopbackProxyUrl(rawUrl: string | undefined): boolean {
+  if (!rawUrl?.trim()) return false
+  try {
+    const host = new URL(rawUrl.trim()).hostname.replace(/^\[/, '').replace(/\]$/, '').toLowerCase()
+    return host === 'localhost' || host === '::1' || host === '127.0.0.1' || host.startsWith('127.')
+  } catch {
+    return false
+  }
+}
+
+function normalizeProviderUrlKey(url: string): string {
+  return url.trim().replace(/\/+$/, '').toLowerCase()
+}
+
+async function handleBatchProviderImport(req: Request): Promise<Response> {
+  const body = await parseJsonBody(req)
+  try {
+    const parsed = BatchProviderImportSchema.parse(body)
+    const { providers: existing, activeId } = await providerService.listProviders()
+
+    const existingUrlNames = new Set(
+      existing.map((p) => `${normalizeProviderUrlKey(p.baseUrl)}::${p.name.trim().toLowerCase()}`),
+    )
+    const existingUrlKeys = new Set(
+      existing
+        .filter((p) => p.apiKey.trim().length > 0)
+        .map((p) => `${normalizeProviderUrlKey(p.baseUrl)}::${p.apiKey.trim()}`),
+    )
+
+    const toImport: Array<z.infer<typeof CreateProviderSchema>> = []
+    const skipped: Array<{ name: string; reason: string }> = []
+
+    for (const candidate of parsed.providers) {
+      const normalizedUrl = normalizeProviderUrlKey(candidate.baseUrl)
+      const urlNameKey = `${normalizedUrl}::${candidate.name.trim().toLowerCase()}`
+      const urlApiKey = candidate.apiKey.trim() ? `${normalizedUrl}::${candidate.apiKey.trim()}` : null
+
+      if (existingUrlNames.has(urlNameKey) || (urlApiKey && existingUrlKeys.has(urlApiKey))) {
+        skipped.push({ name: candidate.name, reason: 'duplicate' })
+        continue
+      }
+
+      const sanitized =
+        parsed.stripLocalProxy !== false &&
+        candidate.proxy?.mode === 'manual' &&
+        isLoopbackProxyUrl(candidate.proxy.url)
+          ? { ...candidate, proxy: { mode: 'follow_global' as const } }
+          : candidate
+
+      existingUrlNames.add(urlNameKey)
+      if (urlApiKey) existingUrlKeys.add(urlApiKey)
+      toImport.push(sanitized)
+    }
+
+    const imported = await providerService.importProviders(toImport)
+    let activatedProviderId: string | null = activeId
+    if (parsed.activateFirst && !activeId && imported[0]) {
+      await providerService.activateProvider(imported[0].id)
+      activatedProviderId = imported[0].id
+    }
+
+    return Response.json({
+      imported,
+      skipped,
+      activeProviderId: activatedProviderId,
+    }, { status: imported.length > 0 ? 201 : 200 })
   } catch (err) {
     if (err instanceof z.ZodError) throw ApiError.badRequest(err.issues.map((i) => i.message).join('; '))
     throw err
