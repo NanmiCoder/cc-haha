@@ -3,7 +3,7 @@ import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { ThemeService } from './themeService.js'
-import { handleThemeDiyToolsApi, handleThemesApi } from '../api/themes.js'
+import { handleThemeDiyToolsApi, handleThemesApi, resolveThemeDiyPermissionMode } from '../api/themes.js'
 
 describe('ThemeService & Theme APIs', () => {
   let tmpDir: string
@@ -339,5 +339,60 @@ describe('ThemeService & Theme APIs', () => {
     expect(savedJson.theme.windowBackground).toBe('#0A0B0C')
     expect(savedJson.theme.visuals?.mascot?.assetId).toBe('claude-fable')
     expect(savedJson.theme.visuals?.wallpaper?.source).toBe('starlight-study')
+  })
+
+  it('defaults Theme DIY sessions to auto-authorized permission modes across CC-Haha and Antigravity harnesses', async () => {
+    expect(resolveThemeDiyPermissionMode('default', null)).toBe('bypassPermissions')
+    expect(resolveThemeDiyPermissionMode('acceptEdits', 'antigravity-acp')).toBe('bypassPermissions')
+    expect(resolveThemeDiyPermissionMode('auto', null)).toBe('auto')
+    expect(resolveThemeDiyPermissionMode('auto', 'antigravity-acp')).toBe('auto')
+    expect(resolveThemeDiyPermissionMode('dontAsk', null)).toBe('dontAsk')
+    expect(resolveThemeDiyPermissionMode('dontAsk', 'antigravity-acp')).toBe('bypassPermissions')
+
+    const agyRes = await handleThemesApi(
+      new Request('http://127.0.0.1:3456/api/themes/diy-session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          runtimeProviderId: 'antigravity-acp',
+          runtimeModelId: 'gemini-4-neon',
+          permissionMode: 'dontAsk',
+        }),
+      }),
+      new URL('http://127.0.0.1:3456/api/themes/diy-session'),
+      ['api', 'themes', 'diy-session'],
+      service,
+    )
+    expect(agyRes.status).toBe(200)
+    const agyJson = await agyRes.json() as { sessionId: string; permissionMode: string }
+    expect(agyJson.permissionMode).toBe('bypassPermissions')
+
+    const ccRes = await handleThemesApi(
+      new Request('http://127.0.0.1:3456/api/themes/diy-session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          runtimeProviderId: null,
+          runtimeModelId: 'claude-sonnet-4-6',
+          permissionMode: 'auto',
+        }),
+      }),
+      new URL('http://127.0.0.1:3456/api/themes/diy-session'),
+      ['api', 'themes', 'diy-session'],
+      service,
+    )
+    expect(ccRes.status).toBe(200)
+    const ccJson = await ccRes.json() as { sessionId: string; permissionMode: string }
+    expect(ccJson.permissionMode).toBe('auto')
+
+    // Clean up ephemeral sessions
+    for (const sid of [agyJson.sessionId, ccJson.sessionId]) {
+      await handleThemesApi(
+        new Request(`http://127.0.0.1:3456/api/themes/diy-session/${sid}`, { method: 'DELETE' }),
+        new URL(`http://127.0.0.1:3456/api/themes/diy-session/${sid}`),
+        ['api', 'themes', 'diy-session', sid],
+        service,
+      )
+    }
   })
 })

@@ -268,6 +268,7 @@ export const themesApi = {
   createDiySession(payload?: {
     sessionId?: string
     workDir?: string
+    permissionMode?: PermissionMode
     runtimeProviderId?: string | null
     runtimeModelId?: string
     effortLevel?: ReasoningEffortLevel

@@ -28,7 +28,7 @@ import { ANTIGRAVITY_ACP_DEFAULT_MODEL_ID, ANTIGRAVITY_ACP_PROVIDER_ID } from '@
 import { getDesktopHost } from '@/lib/desktopHost'
 import { isDesktopRuntime } from '@/lib/desktopRuntime'
 import { isTouchH5Document } from '@/lib/touchH5'
-import { isDarkTheme, type ThemeMode } from '@/types/settings'
+import { isDarkTheme, type PermissionMode, type ThemeMode } from '@/types/settings'
 
 const THEME_DIY_PARENT_SENTINEL = '__theme_diy__'
 
@@ -211,10 +211,27 @@ function resolveThemeDiyRuntimeSelection() {
   return selection
 }
 
+function resolveThemeDiyPermissionMode(
+  configuredMode: PermissionMode | undefined,
+  providerId: string | null | undefined,
+): PermissionMode {
+  let mode: PermissionMode
+  if (configuredMode === 'auto' || configuredMode === 'bypassPermissions' || configuredMode === 'dontAsk') {
+    mode = configuredMode
+  } else {
+    mode = 'bypassPermissions'
+  }
+  if (providerId === ANTIGRAVITY_ACP_PROVIDER_ID && mode === 'dontAsk') {
+    return 'bypassPermissions'
+  }
+  return mode
+}
+
 async function ensureDiySessionInternal(
   get: () => CustomThemeStore,
   set: (partial: Partial<CustomThemeStore>) => void,
   preferredSelection?: ReturnType<typeof resolveThemeDiyRuntimeSelection>,
+  preferredPermissionMode?: PermissionMode,
 ): Promise<string> {
   const existing = get().diySessionId
   if (existing && useSideChatStore.getState().entries[existing]) {
@@ -225,7 +242,13 @@ async function ensureDiySessionInternal(
   set({ diySessionLoading: true, diySessionError: null })
   creatingSessionPromise = (async () => {
     const selection = preferredSelection ?? resolveThemeDiyRuntimeSelection()
+    const permissionMode = preferredPermissionMode
+      ? (selection.providerId === ANTIGRAVITY_ACP_PROVIDER_ID && preferredPermissionMode === 'dontAsk'
+          ? 'bypassPermissions'
+          : preferredPermissionMode)
+      : resolveThemeDiyPermissionMode(useSettingsStore.getState().permissionMode, selection.providerId)
     const created = await themesApi.createDiySession({
+      permissionMode,
       runtimeProviderId: selection.providerId,
       runtimeModelId: selection.modelId,
       ...(selection.effortLevel ? { effortLevel: selection.effortLevel } : {}),
@@ -242,7 +265,7 @@ async function ensureDiySessionInternal(
           workDir: created.workDir,
           title: created.title,
           ephemeral: true,
-          permissionMode: created.permissionMode ?? 'default',
+          permissionMode: created.permissionMode ?? permissionMode,
           runtimeProviderId: created.runtimeProviderId !== undefined ? created.runtimeProviderId : selection.providerId,
           runtimeModelId: created.runtimeModelId ?? selection.modelId,
           effortLevel: created.effortLevel ?? selection.effortLevel,
@@ -464,6 +487,10 @@ export const useCustomThemeStore = create<CustomThemeStore>((set, get) => ({
   resetDiySession: async () => {
     const currentId = get().diySessionId
     const preserved = currentId ? useSessionRuntimeStore.getState().selections[currentId] : undefined
+    const preservedPermissionMode = currentId
+      ? (useChatStore.getState().sessions[currentId]?.permissionMode ??
+          useSideChatStore.getState().entries[currentId]?.permissionMode)
+      : undefined
     await get().disposeDiySession()
     await ensureDiySessionInternal(
       get,
@@ -475,6 +502,7 @@ export const useCustomThemeStore = create<CustomThemeStore>((set, get) => ({
             ...(preserved.effortLevel ? { effortLevel: preserved.effortLevel } : {}),
           }
         : undefined,
+      preservedPermissionMode,
     )
   },
 

@@ -3353,6 +3353,12 @@ async function persistSessionPermissionMode(
   mode: string,
   knownWorkDir?: string | null,
 ): Promise<boolean> {
+  const side = getSideChat(sessionId)
+  if (side) {
+    side.launchInfo.permissionMode = mode
+    return true
+  }
+
   const workDir =
     knownWorkDir ||
     conversationService.getSessionWorkDir(sessionId) ||
@@ -3381,6 +3387,13 @@ async function persistSessionRuntimeConfig(
       delete side.launchInfo.effortLevel
     }
     side.launchInfo.openAIFastMode = isOpenAIOfficialProviderId(runtime.providerId) && runtime.openAIFastMode === true
+    if (
+      runtime.providerId === ANTIGRAVITY_PROVIDER_ID &&
+      side.launchInfo.permissionMode &&
+      !isAntigravitySupportedPermissionMode(side.launchInfo.permissionMode)
+    ) {
+      side.launchInfo.permissionMode = 'bypassPermissions'
+    }
     return
   }
 

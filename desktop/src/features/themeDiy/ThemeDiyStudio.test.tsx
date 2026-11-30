@@ -1,6 +1,7 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest'
 import { act, render, screen, fireEvent, within } from '@testing-library/react'
 import { ThemeDiyStudio } from './ThemeDiyStudio'
+import { ThemeDiyApp } from './ThemeDiyApp'
 import { CustomThemeGallery } from './CustomThemeGallery'
 import { ThemeHeroMascot, ThemeVisualBackdrop } from './ThemeVisualBackdrop'
 import { ModelSelector } from '@/components/controls/ModelSelector'
@@ -13,7 +14,10 @@ import { ANTIGRAVITY_ACP_PROVIDER_ID } from '@/constants/antigravityAcp'
 import { useCustomThemeStore } from '@/stores/customThemeStore'
 import { useChatStore } from '@/stores/chatStore'
 import { useProviderStore } from '@/stores/providerStore'
+import { useSettingsStore } from '@/stores/settingsStore'
 import { useSessionRuntimeStore } from '@/stores/sessionRuntimeStore'
+import { settingsApi } from '@/api/settings'
+import * as desktopRuntime from '@/lib/desktopRuntime'
 
 vi.mock('@/components/chat/MessageList', () => ({
   MessageList: ({ sessionId }: { sessionId?: string }) => (
@@ -223,6 +227,7 @@ describe('ThemeDiyStudio', () => {
 
     await useCustomThemeStore.getState().openStudio({ preferWindow: false })
     expect(createSpy).toHaveBeenCalledWith({
+      permissionMode: 'bypassPermissions',
       runtimeProviderId: ANTIGRAVITY_ACP_PROVIDER_ID,
       runtimeModelId: 'gemini-4-neon',
       effortLevel: 'high',
@@ -769,5 +774,60 @@ describe('ThemeDiyStudio', () => {
     closeSpy.mockRestore()
     createSpy.mockRestore()
     connectSpy.mockRestore()
+  })
+
+  it('reuses General auto permissionMode or defaults to bypassPermissions and renders ThemeDiyApp without blocking on slow ACP discovery', async () => {
+    // 1. Default General setting ('default') upgrades Theme DIY to 'bypassPermissions'
+    useSettingsStore.setState({ permissionMode: 'default' })
+    useCustomThemeStore.setState({ studioOpen: false, diySessionId: null, loaded: true })
+    const createSpy = vi.spyOn(themesApi, 'createDiySession').mockResolvedValue({
+      sessionId: 'side-theme-perm-1',
+      title: 'Theme DIY Studio',
+      workDir: '/tmp',
+      permissionMode: 'bypassPermissions',
+      ephemeral: true,
+    })
+    const connectSpy = vi.spyOn(useChatStore.getState(), 'connectToSession').mockImplementation(() => {})
+    await useCustomThemeStore.getState().openStudio({ preferWindow: false })
+    expect(createSpy).toHaveBeenCalledWith(expect.objectContaining({
+      permissionMode: 'bypassPermissions',
+    }))
+
+    // 2. General setting 'auto' is reused directly for Theme DIY
+    useSettingsStore.setState({ permissionMode: 'auto' })
+    useCustomThemeStore.setState({ diySessionId: null })
+    createSpy.mockClear()
+    await useCustomThemeStore.getState().openStudio({ preferWindow: false })
+    expect(createSpy).toHaveBeenCalledWith(expect.objectContaining({
+      permissionMode: 'auto',
+    }))
+
+    // 3. Standalone ThemeDiyApp mounts UI immediately even if discoverAntigravity / fetchAll never resolve
+    const neverSettling = new Promise<never>(() => {})
+    const initServerSpy = vi.spyOn(desktopRuntime, 'initializeDesktopServerUrl').mockResolvedValue('http://127.0.0.1:3456')
+    const discoverSpy = vi.spyOn(useProviderStore.getState(), 'discoverAntigravity').mockReturnValue(neverSettling)
+    const fetchAllSpy = vi.spyOn(useSettingsStore.getState(), 'fetchAll').mockReturnValue(neverSettling)
+    const fetchProvidersSpy = vi.spyOn(useProviderStore.getState(), 'fetchProviders').mockResolvedValue()
+    const loadThemesSpy = vi.spyOn(useCustomThemeStore.getState(), 'loadThemes').mockResolvedValue()
+    const getModeSpy = vi.spyOn(settingsApi, 'getPermissionMode').mockResolvedValue({ mode: 'auto' })
+    const openStudioSpy = vi.spyOn(useCustomThemeStore.getState(), 'openStudio').mockResolvedValue()
+
+    render(<ThemeDiyApp />)
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(screen.getByTestId('theme-diy-studio')).toBeTruthy()
+    expect(screen.getByTestId('theme-diy-builtin-switcher')).toBeTruthy()
+
+    initServerSpy.mockRestore()
+    createSpy.mockRestore()
+    connectSpy.mockRestore()
+    discoverSpy.mockRestore()
+    fetchAllSpy.mockRestore()
+    fetchProvidersSpy.mockRestore()
+    loadThemesSpy.mockRestore()
+    getModeSpy.mockRestore()
+    openStudioSpy.mockRestore()
   })
 })
