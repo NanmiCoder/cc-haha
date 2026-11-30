@@ -8,6 +8,7 @@ import { useTranslation } from '@/i18n'
 import { cx } from '@/lib/cx'
 import { useCustomThemeStore } from '@/stores/customThemeStore'
 import { useUIStore } from '@/stores/uiStore'
+import { getBuiltinMascotUrl } from './themeVisualAssets'
 
 type CustomThemeGalleryProps = {
   groundFilter?: 'light' | 'dark'
@@ -43,6 +44,7 @@ export function CustomThemeGallery({
       tokens: theme.tokens,
       ...(theme.terminalTokens ? { terminalTokens: theme.terminalTokens } : {}),
       windowBackground: theme.windowBackground,
+      ...(theme.visuals ? { visuals: theme.visuals } : {}),
     }
     const blob = new Blob([`${JSON.stringify(payload, null, 2)}\n`], { type: 'application/json' })
     const url = URL.createObjectURL(blob)
@@ -144,13 +146,22 @@ export function CustomThemeGallery({
                       <span className="h-[3px] w-3/4 rounded-full" style={{ backgroundColor: item.swatch.border }} />
                     </span>
                     <span
-                      className="flex flex-col gap-1.5 px-[14%] pb-[12%] pt-[20%]"
+                      className="relative flex flex-col gap-1.5 overflow-hidden px-[14%] pb-[12%] pt-[20%]"
                       style={{ backgroundColor: item.swatch.background }}
                     >
                       <span className="h-[3px] w-3/5 rounded-full" style={{ backgroundColor: item.swatch.mutedText }} />
                       <span className="h-[3px] rounded-full" style={{ backgroundColor: item.swatch.borderStrong }} />
                       <span className="h-[3px] w-4/5 rounded-full" style={{ backgroundColor: item.swatch.borderStrong }} />
-                      <span className="mt-auto h-2 w-2 self-end rounded-full" style={{ backgroundColor: item.swatch.accent }} />
+                      {getBuiltinMascotUrl(item.visuals?.mascot?.assetId) ? (
+                        <img
+                          src={getBuiltinMascotUrl(item.visuals?.mascot?.assetId)!}
+                          alt=""
+                          draggable={false}
+                          className="pointer-events-none absolute right-1 bottom-0.5 h-10 w-auto object-contain opacity-85"
+                        />
+                      ) : (
+                        <span className="mt-auto h-2 w-2 self-end rounded-full" style={{ backgroundColor: item.swatch.accent }} />
+                      )}
                     </span>
                   </span>
                 </button>

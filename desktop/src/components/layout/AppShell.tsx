@@ -1,5 +1,6 @@
 import { TaskEditorHost } from '@/components/tasks/TaskEditorHost'
 import { ThemeDiyStudioHost } from '@/features/themeDiy/ThemeDiyStudioHost'
+import { ThemeVisualBackdrop } from '@/features/themeDiy/ThemeVisualBackdrop'
 import { useCustomThemeStore } from '@/stores/customThemeStore'
 import { useScheduledTasksSync } from '@/hooks/useScheduledTasksSync'
 import { useCallback, useEffect, useState } from 'react'
@@ -345,6 +346,7 @@ export function AppShell() {
           data-testid="sidebar-glass-backdrop"
           className="v6c-sidebar-glass pointer-events-none absolute inset-0"
         />
+        <ThemeVisualBackdrop surface="sidebar" />
         <Sidebar
           desktopUiPreferencesRequest={desktopUiPreferencesRequest}
           onDesktopUiPreferencesConsumed={consumeDesktopUiPreferencesRequest}
@@ -364,16 +366,19 @@ export function AppShell() {
         id="content-area"
         data-sidebar-state={sidebarOpen ? 'open' : 'closed'}
         data-canvas-inset="false"
-        className={`min-w-0 flex-1 flex flex-col overflow-hidden v6c-main-canvas ${
+        className={`relative min-w-0 flex-1 flex flex-col overflow-hidden v6c-main-canvas ${
           isWorkspaceFullscreen
             ? ''
             : 'border-l border-[var(--color-border)]'
         }`}
       >
-        <WorkspaceHeaderProvider>
-          <TabBar />
-          <ContentRouter />
-        </WorkspaceHeaderProvider>
+        <ThemeVisualBackdrop surface="canvas" hideCornerMascot={!isActiveChatTab && activeTab?.type !== 'settings'} />
+        <div className="relative z-[3] flex min-h-0 flex-1 flex-col overflow-hidden">
+          <WorkspaceHeaderProvider>
+            <TabBar />
+            <ContentRouter />
+          </WorkspaceHeaderProvider>
+        </div>
       </main>
       <ToastContainer />
       <UpdateChecker />

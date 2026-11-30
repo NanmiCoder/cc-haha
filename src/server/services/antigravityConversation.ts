@@ -38,6 +38,12 @@ import {
   resolveAntigravitySessionReferenceToolName,
   type AntigravitySessionReferenceBridge,
 } from './antigravitySessionReferenceBridge.js'
+import {
+  estimateAntigravityThemeDiyTokens,
+  isAntigravityThemeDiyToolName,
+  resolveAntigravityThemeDiyToolName,
+  type AntigravityThemeDiyBridge,
+} from './antigravityThemeDiyBridge.js'
 import { AntigravityTurnFileTracker } from './antigravityFileSnapshot.js'
 import { splitSessionReferenceContext } from './sessionReferenceContext.js'
 import {
@@ -230,6 +236,7 @@ export type AntigravityConversationOptions = {
   computerUseBridge?: AntigravityComputerUseBridge | null
   browserUseBridge?: AntigravityBrowserUseBridge | null
   sessionReferenceBridge?: AntigravitySessionReferenceBridge | null
+  themeDiyBridge?: AntigravityThemeDiyBridge | null
   resolveInlineSessionReferences?: (sessionIds: string[], signal?: AbortSignal) => Promise<string | undefined>
   onAvailableCommands?: (commands: AntigravitySlashCommand[]) => void
   onConfigOptionsUpdated?: (config: { modelId?: string; effortLevel?: string; permissionMode?: string; runtimeChanged: boolean }) => void
@@ -923,6 +930,7 @@ export class AntigravityConversation {
   private readonly computerUseBridge?: AntigravityComputerUseBridge | null
   private readonly browserUseBridge?: AntigravityBrowserUseBridge | null
   private readonly sessionReferenceBridge?: AntigravitySessionReferenceBridge | null
+  private readonly themeDiyBridge?: AntigravityThemeDiyBridge | null
   private readonly resolveInlineSessionReferences?: (sessionIds: string[], signal?: AbortSignal) => Promise<string | undefined>
   private readonly onAvailableCommands?: (commands: AntigravitySlashCommand[]) => void
   private readonly onConfigOptionsUpdated?: (config: { modelId?: string; effortLevel?: string; permissionMode?: string; runtimeChanged: boolean }) => void
@@ -943,6 +951,7 @@ export class AntigravityConversation {
     this.computerUseBridge = options.computerUseBridge
     this.browserUseBridge = options.browserUseBridge
     this.sessionReferenceBridge = options.sessionReferenceBridge
+    this.themeDiyBridge = options.themeDiyBridge
     this.resolveInlineSessionReferences = options.resolveInlineSessionReferences
     this.onAvailableCommands = options.onAvailableCommands
     this.onConfigOptionsUpdated = options.onConfigOptionsUpdated
@@ -1299,7 +1308,10 @@ export class AntigravityConversation {
       const srTokens = this.sessionReferenceBridge?.isEnabled()
         ? Math.min(Math.max(0, baseline - cuTokens - buTokens), estimateAntigravitySessionReferenceTokens(this.sessionReferenceBridge))
         : 0
-      const systemAndToolsTokens = Math.max(0, baseline - cuTokens - buTokens - srTokens)
+      const themeDiyTokens = this.themeDiyBridge?.isEnabled()
+        ? Math.min(Math.max(0, baseline - cuTokens - buTokens - srTokens), estimateAntigravityThemeDiyTokens(this.themeDiyBridge))
+        : 0
+      const systemAndToolsTokens = Math.max(0, baseline - cuTokens - buTokens - srTokens - themeDiyTokens)
       if (systemAndToolsTokens > 0) {
         categories.push({ name: 'System & tools', tokens: systemAndToolsTokens, color: '#6366f1' })
       }
@@ -1311,6 +1323,9 @@ export class AntigravityConversation {
       }
       if (srTokens > 0) {
         categories.push({ name: 'MCP tools (Session Reference)', tokens: srTokens, color: '#8b5cf6' })
+      }
+      if (themeDiyTokens > 0) {
+        categories.push({ name: 'MCP tools (Theme DIY)', tokens: themeDiyTokens, color: '#ec4899' })
       }
       if (messageTokens > 0) {
         categories.push({ name: 'Messages', tokens: messageTokens, color: '#7c3aed' })
@@ -1448,6 +1463,7 @@ export class AntigravityConversation {
     this.computerUseBridge?.resetTurnAbort()
     this.browserUseBridge?.resetTurnAbort()
     this.sessionReferenceBridge?.resetTurnAbort()
+    this.themeDiyBridge?.resetTurnAbort()
     for (const [id, tool] of this.tools) {
       if (!tool) {
         this.tools.delete(id)
@@ -1493,6 +1509,7 @@ export class AntigravityConversation {
     turn.fallbackAbort?.abort()
     turn.fallbackAbort = undefined
     this.sessionReferenceBridge?.resetTurnAbort()
+    this.themeDiyBridge?.resetTurnAbort()
     this.clearTurnTimers(turn)
     this.flushChunk(turn)
     turn.enrichableToolUses.clear()
@@ -1524,6 +1541,7 @@ export class AntigravityConversation {
     this.computerUseBridge?.abortCurrentTurn()
     this.browserUseBridge?.abortCurrentTurn()
     this.sessionReferenceBridge?.abortCurrentTurn()
+    this.themeDiyBridge?.abortCurrentTurn()
     const sent = this.acp.cancel()
     this.settleRemainingSubagentsAsStopped()
     if (!turn) {
@@ -1953,6 +1971,18 @@ export class AntigravityConversation {
     if (sessionReferenceToolName) {
       return {
         name: sessionReferenceToolName,
+        input: rawInput,
+        displayName: title,
+        antigravityToolName: rawName,
+        ...(subagentName ? { subagentName } : {}),
+        ...(subagentId ? { subagentId } : {}),
+      }
+    }
+
+    const themeDiyToolName = resolveAntigravityThemeDiyToolName(rawName)
+    if (themeDiyToolName) {
+      return {
+        name: themeDiyToolName,
         input: rawInput,
         displayName: title,
         antigravityToolName: rawName,
@@ -3381,12 +3411,13 @@ export class AntigravityConversation {
       return
     }
 
-    // Auto-approve our own injected Computer Use / Browser Use / read-only Session Reference MCP servers.
+    // Auto-approve our own injected Computer Use / Browser Use / read-only Session Reference / Theme DIY MCP servers.
     const rawToolName = typeof mergedTool.name === 'string' ? mergedTool.name : undefined
     const autoApproveInjectedMcp =
       (this.computerUseBridge?.isEnabled() && isAntigravityComputerUseToolName(rawToolName)) ||
       (this.browserUseBridge?.isEnabled() && isAntigravityBrowserUseToolName(rawToolName)) ||
-      (this.sessionReferenceBridge?.isEnabled() && isAntigravitySessionReferenceToolName(rawToolName))
+      (this.sessionReferenceBridge?.isEnabled() && isAntigravitySessionReferenceToolName(rawToolName)) ||
+      (this.themeDiyBridge?.isEnabled() && isAntigravityThemeDiyToolName(rawToolName))
     if (!question && autoApproveInjectedMcp) {
       const allowOption = options.find(option => option.kind === 'allow_once')
         ?? options.find(option => option.kind === 'allow_always')

@@ -19,16 +19,20 @@
 
 import * as os from 'node:os'
 import { z } from 'zod/v4'
-import { themeDiyInputSchema } from '../../tools/ThemeDiyTool/schema.js'
+import { themeDiyInputSchema, type ThemeDiyInput } from '../../tools/ThemeDiyTool/schema.js'
 import { THEME_DIY_SKILL_GUIDE } from '../../skills/bundled/themeDiy.js'
 import { ApiError, errorResponse } from '../middleware/errorHandler.js'
 import { themeService, type ThemeService } from '../services/themeService.js'
-import type { ThemeStateSnapshot } from '../services/themeSpec.js'
+import type { CustomThemeVisuals, ThemeStateSnapshot } from '../services/themeSpec.js'
+import {
+  BUILTIN_THEME_MASCOTS,
+  BUILTIN_THEME_WALLPAPERS,
+  sanitizeCustomThemeVisuals,
+} from '../../shared/themeVisualCatalog.js'
 import { getActiveSessionIds, sendToSession } from '../ws/handler.js'
-import { deleteSideChat, getSideChat, registerSideChat, SIDE_CHAT_PREFIX, type SideChat } from '../services/sideChatRegistry.js'
+import { deleteSideChat, getSideChat, registerSideChat, SIDE_CHAT_PREFIX, THEME_DIY_PARENT_SENTINEL, type SideChat } from '../services/sideChatRegistry.js'
 import { conversationService } from '../services/conversationService.js'
 
-const THEME_DIY_PARENT_SENTINEL = '__theme_diy__'
 const THEME_DIY_SESSION_PREFIX = `${SIDE_CHAT_PREFIX}theme-`
 
 const diySessionCreateSchema = z.strictObject({
@@ -82,9 +86,20 @@ export async function handleThemesApi(
 
     if (!sub) {
       if (req.method === 'GET') {
-        const snapshot = await service.getSnapshot()
+        const [snapshot, uploadedAssets] = await Promise.all([
+          service.getSnapshot(),
+          service.listAssets(),
+        ])
         return Response.json(
-          { ...snapshot, builtinTokens: service.getBuiltinTokens() },
+          {
+            ...snapshot,
+            builtinTokens: service.getBuiltinTokens(),
+            builtinAssets: {
+              mascots: BUILTIN_THEME_MASCOTS,
+              wallpapers: BUILTIN_THEME_WALLPAPERS,
+            },
+            uploadedAssets,
+          },
           { headers: { 'Cache-Control': 'no-store' } },
         )
       }
@@ -103,6 +118,7 @@ export async function handleThemesApi(
               ? body.terminalTokens as Record<string, string>
               : undefined,
             windowBackground: typeof body.windowBackground === 'string' ? body.windowBackground : undefined,
+            visuals: sanitizeCustomThemeVisuals(body.visuals),
           },
           { activate: body.activate !== false },
         )
@@ -111,10 +127,78 @@ export async function handleThemesApi(
       return Response.json({ error: 'METHOD_NOT_ALLOWED' }, { status: 405 })
     }
 
+    if (sub === 'assets') {
+      if (!subAction) {
+        if (req.method === 'GET') {
+          const uploadedAssets = await service.listAssets()
+          return Response.json(
+            {
+              builtinMascots: BUILTIN_THEME_MASCOTS,
+              builtinWallpapers: BUILTIN_THEME_WALLPAPERS,
+              uploadedAssets,
+            },
+            { headers: { 'Cache-Control': 'no-store' } },
+          )
+        }
+        if (req.method === 'POST') {
+          const contentType = req.headers.get('content-type') ?? ''
+          let bytes: Uint8Array
+          let name: string | undefined
+          if (contentType.includes('multipart/form-data')) {
+            const form = await req.formData()
+            const file = form.get('file')
+            if (!(file instanceof File)) {
+              throw ApiError.badRequest('Multipart upload must include a "file" field')
+            }
+            bytes = new Uint8Array(await file.arrayBuffer())
+            name = typeof form.get('name') === 'string' ? String(form.get('name')) : file.name
+          } else {
+            const body = await readJsonObject(req)
+            if (typeof body.dataBase64 !== 'string' || !body.dataBase64.trim()) {
+              throw ApiError.badRequest('JSON asset upload must include "dataBase64"')
+            }
+            const cleaned = body.dataBase64.replace(/^data:image\/[a-z0-9.+-]+;base64,/i, '').trim()
+            bytes = new Uint8Array(Buffer.from(cleaned, 'base64'))
+            name = typeof body.name === 'string' ? body.name : undefined
+          }
+          const asset = await service.saveAsset(bytes, { name })
+          return Response.json({ asset }, { status: 201 })
+        }
+        return Response.json({ error: 'METHOD_NOT_ALLOWED' }, { status: 405 })
+      }
+
+      let assetId: string
+      try {
+        assetId = decodeURIComponent(subAction)
+      } catch {
+        throw ApiError.badRequest('Invalid asset ID encoding')
+      }
+      if (req.method === 'GET') {
+        const asset = await service.readAsset(assetId)
+        if (!asset) throw ApiError.notFound(`Theme asset not found: ${assetId}`)
+        return new Response(Buffer.from(asset.bytes), {
+          headers: {
+            'Content-Type': asset.mimeType,
+            'Cache-Control': 'private, max-age=31536000, immutable',
+            'X-Content-Type-Options': 'nosniff',
+          },
+        })
+      }
+      if (req.method === 'DELETE') {
+        const deleted = await service.deleteAsset(assetId)
+        if (!deleted) throw ApiError.notFound(`Theme asset not found: ${assetId}`)
+        return Response.json({ deleted: true, id: assetId })
+      }
+      return Response.json({ error: 'METHOD_NOT_ALLOWED' }, { status: 405 })
+    }
+
     if (sub === 'preview') {
       if (req.method !== 'POST') return Response.json({ error: 'METHOD_NOT_ALLOWED' }, { status: 405 })
       if (!subAction) {
         const body = await readJsonObject(req)
+        const rawVisuals = (body.visuals && typeof body.visuals === 'object' && !Array.isArray(body.visuals))
+          ? body.visuals as CustomThemeVisuals
+          : undefined
         const { draft, snapshot } = await service.previewTheme({
           id: typeof body.id === 'string' ? body.id : undefined,
           name: typeof body.name === 'string' ? body.name : undefined,
@@ -127,6 +211,7 @@ export async function handleThemesApi(
             ? body.terminalTokens as Record<string, string>
             : undefined,
           windowBackground: typeof body.windowBackground === 'string' ? body.windowBackground : undefined,
+          visuals: rawVisuals,
           patch: body.patch === true,
         })
         return Response.json({ draft, snapshot })
@@ -264,6 +349,7 @@ export async function handleThemesApi(
             ? body.terminalTokens as Record<string, string>
             : undefined,
           windowBackground: typeof body.windowBackground === 'string' ? body.windowBackground : undefined,
+          visuals: sanitizeCustomThemeVisuals(body.visuals),
         },
         { activate: body.activate !== false },
       )
@@ -277,6 +363,192 @@ export async function handleThemesApi(
     return Response.json({ error: 'METHOD_NOT_ALLOWED' }, { status: 405 })
   } catch (error) {
     return errorResponse(error)
+  }
+}
+
+/**
+ * Execute a validated `ThemeDiy` tool action against `ThemeService` and ensure
+ * live `theme_state_updated` broadcasts are installed for all desktop windows.
+ */
+export async function executeThemeDiyAction(
+  input: ThemeDiyInput,
+  service: ThemeService = themeService,
+): Promise<Record<string, unknown>> {
+  ensureThemeBroadcastInstalled(service)
+  switch (input.action) {
+    case 'inspect': {
+      const [snapshot, uploadedAssets] = await Promise.all([
+        service.getSnapshot(),
+        service.listAssets(),
+      ])
+      return {
+        schemaVersion: 1,
+        kind: 'theme_diy',
+        operation: 'inspected',
+        activeCustomThemeId: snapshot.state.activeCustomThemeId,
+        lightCustomThemeId: snapshot.state.lightCustomThemeId,
+        darkCustomThemeId: snapshot.state.darkCustomThemeId,
+        preview: snapshot.preview
+          ? {
+              id: snapshot.preview.id,
+              name: snapshot.preview.name,
+              description: snapshot.preview.description,
+              baseGround: snapshot.preview.baseGround,
+              windowBackground: snapshot.preview.windowBackground,
+              ...(snapshot.preview.visuals ? { visuals: snapshot.preview.visuals } : {}),
+              swatch: snapshot.preview.swatch,
+              tokens: snapshot.preview.tokens,
+              contrast: snapshot.preview.contrast,
+            }
+          : null,
+        canUndoPreview: snapshot.canUndoPreview,
+        builtinAssets: {
+          mascots: BUILTIN_THEME_MASCOTS,
+          wallpapers: BUILTIN_THEME_WALLPAPERS,
+        },
+        uploadedAssets,
+        savedThemes: snapshot.themes.map((t) => ({
+          id: t.id,
+          name: t.name,
+          description: t.description,
+          baseGround: t.baseGround,
+          windowBackground: t.windowBackground,
+          ...(t.visuals ? { visuals: t.visuals } : {}),
+          swatch: t.swatch,
+          contrastPassed: t.contrast.passed,
+        })),
+      }
+    }
+    case 'preview': {
+      const { draft, snapshot } = await service.previewTheme({
+        id: input.id,
+        name: input.name,
+        description: input.description,
+        baseGround: input.baseGround,
+        tokens: input.tokens,
+        terminalTokens: input.terminalTokens,
+        windowBackground: input.windowBackground,
+        visuals: input.visuals,
+        patch: input.patch,
+      })
+      return {
+        schemaVersion: 1,
+        kind: 'theme_diy',
+        operation: 'previewed',
+        hotReloaded: true,
+        draft: {
+          id: draft.id,
+          name: draft.name,
+          description: draft.description,
+          baseGround: draft.baseGround,
+          windowBackground: draft.windowBackground,
+          ...(draft.visuals ? { visuals: draft.visuals } : {}),
+          swatch: draft.swatch,
+          tokens: draft.tokens,
+          contrast: draft.contrast,
+        },
+        canUndoPreview: snapshot.canUndoPreview,
+        revision: snapshot.revision,
+      }
+    }
+    case 'save': {
+      if (!input.tokens || Object.keys(input.tokens).length === 0) {
+        const { theme, snapshot } = await service.commitPreview({
+          id: input.id,
+          name: input.name,
+          description: input.description,
+          activate: input.activate,
+        })
+        return {
+          schemaVersion: 1,
+          kind: 'theme_diy',
+          operation: 'saved',
+          theme: {
+            id: theme.id,
+            name: theme.name,
+            description: theme.description,
+            baseGround: theme.baseGround,
+            windowBackground: theme.windowBackground,
+            ...(theme.visuals ? { visuals: theme.visuals } : {}),
+            swatch: theme.swatch,
+            contrast: theme.contrast,
+          },
+          revision: snapshot.revision,
+        }
+      }
+      const { theme, snapshot } = await service.saveTheme(
+        {
+          id: input.id,
+          name: input.name ?? 'Custom Theme',
+          description: input.description,
+          baseGround: input.baseGround ?? 'light',
+          tokens: input.tokens,
+          terminalTokens: input.terminalTokens,
+          windowBackground: input.windowBackground,
+          visuals: input.visuals,
+        },
+        { activate: input.activate !== false, clearPreview: true },
+      )
+      return {
+        schemaVersion: 1,
+        kind: 'theme_diy',
+        operation: 'saved',
+        theme: {
+          id: theme.id,
+          name: theme.name,
+          description: theme.description,
+          baseGround: theme.baseGround,
+          windowBackground: theme.windowBackground,
+          ...(theme.visuals ? { visuals: theme.visuals } : {}),
+          swatch: theme.swatch,
+          contrast: theme.contrast,
+        },
+        revision: snapshot.revision,
+      }
+    }
+    case 'undo': {
+      const { draft, snapshot } = await service.undoPreview()
+      return {
+        schemaVersion: 1,
+        kind: 'theme_diy',
+        operation: 'undone',
+        preview: draft ? { name: draft.name, baseGround: draft.baseGround, swatch: draft.swatch, contrast: draft.contrast } : null,
+        canUndoPreview: snapshot.canUndoPreview,
+        revision: snapshot.revision,
+      }
+    }
+    case 'reset': {
+      const snapshot = await service.clearPreview()
+      return {
+        schemaVersion: 1,
+        kind: 'theme_diy',
+        operation: 'reset',
+        revision: snapshot.revision,
+      }
+    }
+    case 'apply': {
+      const snapshot = await service.setActiveTheme({
+        customThemeId: input.customThemeId,
+        scope: input.scope,
+      })
+      return {
+        schemaVersion: 1,
+        kind: 'theme_diy',
+        operation: 'applied',
+        activeCustomThemeId: snapshot.state.activeCustomThemeId,
+        revision: snapshot.revision,
+      }
+    }
+    case 'delete': {
+      const snapshot = await service.deleteTheme(input.id)
+      return {
+        schemaVersion: 1,
+        kind: 'theme_diy',
+        operation: 'deleted',
+        id: input.id,
+        revision: snapshot.revision,
+      }
+    }
   }
 }
 
@@ -298,168 +570,7 @@ export async function handleThemeDiyToolsApi(
         parsed.error.issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`).join('; ').slice(0, 2000),
       )
     }
-    const input = parsed.data
-
-    switch (input.action) {
-      case 'inspect': {
-        const snapshot = await service.getSnapshot()
-        return Response.json({
-          schemaVersion: 1,
-          kind: 'theme_diy',
-          operation: 'inspected',
-          activeCustomThemeId: snapshot.state.activeCustomThemeId,
-          lightCustomThemeId: snapshot.state.lightCustomThemeId,
-          darkCustomThemeId: snapshot.state.darkCustomThemeId,
-          preview: snapshot.preview
-            ? {
-                id: snapshot.preview.id,
-                name: snapshot.preview.name,
-                description: snapshot.preview.description,
-                baseGround: snapshot.preview.baseGround,
-                windowBackground: snapshot.preview.windowBackground,
-                swatch: snapshot.preview.swatch,
-                tokens: snapshot.preview.tokens,
-                contrast: snapshot.preview.contrast,
-              }
-            : null,
-          canUndoPreview: snapshot.canUndoPreview,
-          savedThemes: snapshot.themes.map((t) => ({
-            id: t.id,
-            name: t.name,
-            description: t.description,
-            baseGround: t.baseGround,
-            windowBackground: t.windowBackground,
-            swatch: t.swatch,
-            contrastPassed: t.contrast.passed,
-          })),
-        })
-      }
-      case 'preview': {
-        const { draft, snapshot } = await service.previewTheme({
-          id: input.id,
-          name: input.name,
-          description: input.description,
-          baseGround: input.baseGround,
-          tokens: input.tokens,
-          terminalTokens: input.terminalTokens,
-          windowBackground: input.windowBackground,
-          patch: input.patch,
-        })
-        return Response.json({
-          schemaVersion: 1,
-          kind: 'theme_diy',
-          operation: 'previewed',
-          hotReloaded: true,
-          draft: {
-            id: draft.id,
-            name: draft.name,
-            description: draft.description,
-            baseGround: draft.baseGround,
-            windowBackground: draft.windowBackground,
-            swatch: draft.swatch,
-            tokens: draft.tokens,
-            contrast: draft.contrast,
-          },
-          canUndoPreview: snapshot.canUndoPreview,
-          revision: snapshot.revision,
-        })
-      }
-      case 'save': {
-        if (!input.tokens || Object.keys(input.tokens).length === 0) {
-          const { theme, snapshot } = await service.commitPreview({
-            id: input.id,
-            name: input.name,
-            description: input.description,
-            activate: input.activate,
-          })
-          return Response.json({
-            schemaVersion: 1,
-            kind: 'theme_diy',
-            operation: 'saved',
-            theme: {
-              id: theme.id,
-              name: theme.name,
-              description: theme.description,
-              baseGround: theme.baseGround,
-              windowBackground: theme.windowBackground,
-              swatch: theme.swatch,
-              contrast: theme.contrast,
-            },
-            revision: snapshot.revision,
-          })
-        }
-        const { theme, snapshot } = await service.saveTheme(
-          {
-            id: input.id,
-            name: input.name ?? 'Custom Theme',
-            description: input.description,
-            baseGround: input.baseGround ?? 'light',
-            tokens: input.tokens,
-            terminalTokens: input.terminalTokens,
-            windowBackground: input.windowBackground,
-          },
-          { activate: input.activate !== false, clearPreview: true },
-        )
-        return Response.json({
-          schemaVersion: 1,
-          kind: 'theme_diy',
-          operation: 'saved',
-          theme: {
-            id: theme.id,
-            name: theme.name,
-            description: theme.description,
-            baseGround: theme.baseGround,
-            windowBackground: theme.windowBackground,
-            swatch: theme.swatch,
-            contrast: theme.contrast,
-          },
-          revision: snapshot.revision,
-        })
-      }
-      case 'undo': {
-        const { draft, snapshot } = await service.undoPreview()
-        return Response.json({
-          schemaVersion: 1,
-          kind: 'theme_diy',
-          operation: 'undone',
-          preview: draft ? { name: draft.name, baseGround: draft.baseGround, swatch: draft.swatch, contrast: draft.contrast } : null,
-          canUndoPreview: snapshot.canUndoPreview,
-          revision: snapshot.revision,
-        })
-      }
-      case 'reset': {
-        const snapshot = await service.clearPreview()
-        return Response.json({
-          schemaVersion: 1,
-          kind: 'theme_diy',
-          operation: 'reset',
-          revision: snapshot.revision,
-        })
-      }
-      case 'apply': {
-        const snapshot = await service.setActiveTheme({
-          customThemeId: input.customThemeId,
-          scope: input.scope,
-        })
-        return Response.json({
-          schemaVersion: 1,
-          kind: 'theme_diy',
-          operation: 'applied',
-          activeCustomThemeId: snapshot.state.activeCustomThemeId,
-          revision: snapshot.revision,
-        })
-      }
-      case 'delete': {
-        const snapshot = await service.deleteTheme(input.id)
-        return Response.json({
-          schemaVersion: 1,
-          kind: 'theme_diy',
-          operation: 'deleted',
-          id: input.id,
-          revision: snapshot.revision,
-        })
-      }
-    }
+    return Response.json(await executeThemeDiyAction(parsed.data, service))
   } catch (error) {
     return errorResponse(error)
   }

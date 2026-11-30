@@ -1776,6 +1776,12 @@ body > :not(#root, [role="tooltip"]) * {
     background: var(--v6c-canvas-top-light), var(--color-surface);
   }
 
+  /* When a custom theme wallpaper is active, child views inside `#content-area`
+     let `#content-area`'s subtle wallpaper layer breathe through cleanly. */
+  html[data-custom-wallpaper="true"] #content-area .v6c-main-canvas {
+    background: transparent;
+  }
+
   /* The frosted sidebar over the wall. */
   .v6c-sidebar-glass {
     background: var(--color-sidebar-glass);

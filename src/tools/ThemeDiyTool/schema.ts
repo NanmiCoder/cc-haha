@@ -2,6 +2,32 @@ import { z } from 'zod/v4'
 
 const tokenMapSchema = z.record(z.string().min(1).max(64), z.string().min(1).max(320))
 
+const wallpaperSchema = z.strictObject({
+  source: z.string().min(1).max(80),
+  scope: z.enum(['canvas', 'sidebar', 'both']).optional(),
+  opacity: z.number().min(0.04).max(0.55).optional(),
+  blur: z.number().min(0).max(24).optional(),
+  position: z.enum(['center', 'top', 'bottom', 'left', 'right']).optional(),
+})
+
+const mascotSchema = z.strictObject({
+  assetId: z.string().min(1).max(80),
+  placement: z.enum(['hero', 'corner', 'both']).optional(),
+  opacity: z.number().min(0.08).max(0.95).optional(),
+  scale: z.enum(['sm', 'md', 'lg']).optional(),
+})
+
+const chromeSchema = z.strictObject({
+  radiusStyle: z.enum(['sharp', 'balanced', 'soft']).optional(),
+  surfaceOpacity: z.number().min(0.78).max(0.98).optional(),
+})
+
+const visualsSchema = z.strictObject({
+  wallpaper: wallpaperSchema.nullable().optional(),
+  mascot: mascotSchema.nullable().optional(),
+  chrome: chromeSchema.nullable().optional(),
+})
+
 export const themeDiyInputSchema = z.discriminatedUnion('action', [
   z.strictObject({
     action: z.literal('inspect'),
@@ -15,6 +41,7 @@ export const themeDiyInputSchema = z.discriminatedUnion('action', [
     tokens: tokenMapSchema.optional(),
     terminalTokens: tokenMapSchema.optional(),
     windowBackground: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
+    visuals: visualsSchema.optional(),
     patch: z.boolean().optional(),
   }),
   z.strictObject({
@@ -26,6 +53,7 @@ export const themeDiyInputSchema = z.discriminatedUnion('action', [
     tokens: tokenMapSchema.optional(),
     terminalTokens: tokenMapSchema.optional(),
     windowBackground: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
+    visuals: visualsSchema.optional(),
     activate: z.boolean().optional(),
   }),
   z.strictObject({
@@ -86,6 +114,40 @@ export const themeDiyInputJSONSchema = {
     windowBackground: {
       type: 'string',
       description: 'Optional 6-digit hex background for native window startup paint (defaults to --cc-bg).',
+    },
+    visuals: {
+      type: 'object',
+      description: 'Optional declarative visual layers: ambient/uploaded wallpaper, built-in Claude mascot artwork ("claude-fable" | "claude-opus" | "asset:<id>"), and chrome radius/glass feel. Pass null for a subfield with patch:true to clear that slot.',
+      properties: {
+        wallpaper: {
+          type: ['object', 'null'],
+          properties: {
+            source: { type: 'string', description: 'Built-in ambient preset ("starlight-study", "warm-atelier", "soft-blossom", "grid-blueprint") or uploaded asset ref ("asset:<id>").' },
+            scope: { type: 'string', enum: ['canvas', 'sidebar', 'both'] },
+            opacity: { type: 'number', description: 'Layer opacity between 0.04 and 0.55.' },
+            blur: { type: 'number', description: 'Image blur in px between 0 and 24.' },
+            position: { type: 'string', enum: ['center', 'top', 'bottom', 'left', 'right'] },
+          },
+          required: ['source'],
+        },
+        mascot: {
+          type: ['object', 'null'],
+          properties: {
+            assetId: { type: 'string', description: 'Built-in mascot id ("claude-fable" for Lady Claude, "claude-opus" for Claude Tea Party) or uploaded asset ref ("asset:<id>").' },
+            placement: { type: 'string', enum: ['hero', 'corner', 'both'] },
+            opacity: { type: 'number', description: 'Corner companion opacity between 0.08 and 0.95 (hero stays crisp).' },
+            scale: { type: 'string', enum: ['sm', 'md', 'lg'] },
+          },
+          required: ['assetId'],
+        },
+        chrome: {
+          type: ['object', 'null'],
+          properties: {
+            radiusStyle: { type: 'string', enum: ['sharp', 'balanced', 'soft'] },
+            surfaceOpacity: { type: 'number', description: 'Glass surface opacity between 0.78 and 0.98 when a wallpaper is active.' },
+          },
+        },
+      },
     },
     patch: {
       type: 'boolean',

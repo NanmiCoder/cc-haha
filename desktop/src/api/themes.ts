@@ -1,5 +1,20 @@
-import { api } from '@/api/client'
+import { api, getAuthToken, getBaseUrl } from '@/api/client'
 import type { PermissionMode, ReasoningEffortLevel } from '@/types/settings'
+import type {
+  BuiltinThemeMascotMeta,
+  BuiltinThemeWallpaperMeta,
+  CustomThemeVisuals,
+} from '../../../src/shared/themeVisualCatalog'
+
+export type { BuiltinThemeMascotMeta, BuiltinThemeWallpaperMeta, CustomThemeVisuals }
+
+export type UploadedThemeAsset = {
+  id: string
+  ref: string
+  mimeType: 'image/png' | 'image/jpeg' | 'image/webp'
+  sizeBytes: number
+  createdAt: string
+}
 
 export type ThemeBaseGround = 'light' | 'dark'
 
@@ -41,6 +56,7 @@ export type CustomThemeItem = {
   tokens: Record<string, string>
   terminalTokens?: Record<string, string>
   windowBackground: string
+  visuals?: CustomThemeVisuals
   swatch: CustomThemeSwatch
   createdAt: string
   updatedAt: string
@@ -56,6 +72,7 @@ export type CustomThemeDraft = {
   tokens: Record<string, string>
   terminalTokens?: Record<string, string>
   windowBackground: string
+  visuals?: CustomThemeVisuals
   swatch: CustomThemeSwatch
   compiledTokens: Record<string, string>
   contrast: ContrastAuditReport
@@ -96,11 +113,16 @@ export type SaveThemePayload = {
   tokens: Record<string, string>
   terminalTokens?: Record<string, string>
   windowBackground?: string
+  visuals?: CustomThemeVisuals
   activate?: boolean
 }
 
 export const themesApi = {
-  getAll(): Promise<ThemeStateSnapshot & { builtinTokens?: { light: Record<string, string>; dark: Record<string, string> } }> {
+  getAll(): Promise<ThemeStateSnapshot & {
+    builtinTokens?: { light: Record<string, string>; dark: Record<string, string> }
+    builtinAssets?: { mascots: BuiltinThemeMascotMeta[]; wallpapers: BuiltinThemeWallpaperMeta[] }
+    uploadedAssets?: UploadedThemeAsset[]
+  }> {
     return api.get('/api/themes')
   },
   preview(payload: {
@@ -111,9 +133,37 @@ export const themesApi = {
     tokens?: Record<string, string>
     terminalTokens?: Record<string, string>
     windowBackground?: string
+    visuals?: CustomThemeVisuals
     patch?: boolean
   }): Promise<{ draft: CustomThemeDraft; snapshot: ThemeStateSnapshot }> {
     return api.post('/api/themes/preview', payload)
+  },
+  listAssets(): Promise<{
+    builtinMascots: BuiltinThemeMascotMeta[]
+    builtinWallpapers: BuiltinThemeWallpaperMeta[]
+    uploadedAssets: UploadedThemeAsset[]
+  }> {
+    return api.get('/api/themes/assets')
+  },
+  async uploadAsset(file: File): Promise<{ asset: UploadedThemeAsset }> {
+    const formData = new FormData()
+    formData.append('file', file)
+    formData.append('name', file.name)
+    const token = getAuthToken()
+    const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {}
+    const res = await fetch(`${getBaseUrl()}/api/themes/assets`, {
+      method: 'POST',
+      headers,
+      body: formData,
+    })
+    if (!res.ok) {
+      const payload = await res.json().catch(() => null) as { message?: string } | null
+      throw new Error(payload?.message || `Asset upload failed (${res.status})`)
+    }
+    return res.json() as Promise<{ asset: UploadedThemeAsset }>
+  },
+  deleteAsset(id: string): Promise<{ deleted: boolean; id: string }> {
+    return api.delete(`/api/themes/assets/${encodeURIComponent(id)}`)
   },
   undoPreview(): Promise<{ draft: CustomThemeDraft | null; snapshot: ThemeStateSnapshot }> {
     return api.post('/api/themes/preview/undo', {})

@@ -1,9 +1,17 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest'
-import { act, render, screen, fireEvent } from '@testing-library/react'
+import { act, render, screen, fireEvent, within } from '@testing-library/react'
 import { ThemeDiyStudio } from './ThemeDiyStudio'
 import { CustomThemeGallery } from './CustomThemeGallery'
+import { ThemeHeroMascot, ThemeVisualBackdrop } from './ThemeVisualBackdrop'
+import { paintCustomThemeOverlay } from '@/theme/customThemeRuntime'
+import { themesApi } from '@/api/themes'
+import { getDesktopHost } from '@/lib/desktopHost'
+import { writeLastComposerEngine } from '@/lib/antigravityPreferences'
+import { ANTIGRAVITY_ACP_PROVIDER_ID } from '@/constants/antigravityAcp'
 import { useCustomThemeStore } from '@/stores/customThemeStore'
 import { useChatStore } from '@/stores/chatStore'
+import { useProviderStore } from '@/stores/providerStore'
+import { useSessionRuntimeStore } from '@/stores/sessionRuntimeStore'
 
 vi.mock('@/components/chat/MessageList', () => ({
   MessageList: ({ sessionId }: { sessionId?: string }) => (
@@ -141,5 +149,125 @@ describe('ThemeDiyStudio', () => {
 
     await expect(useCustomThemeStore.getState().importThemeJson('{}')).rejects.toThrow()
     await expect(useCustomThemeStore.getState().importThemeJson(JSON.stringify({ name: 'pkg', version: '1.0.0' }))).rejects.toThrow()
+  })
+
+  it('uses spacious non-compact ChatInput in standalone window mode', () => {
+    render(<ThemeDiyStudio standalone visible />)
+    expect(screen.getByTestId('mock-chat-input').getAttribute('data-compact')).toBe('false')
+  })
+
+  it('opens the standalone Theme DIY window directly on openStudio and falls back to drawer if blocked', async () => {
+    useCustomThemeStore.setState({ studioOpen: false, diySessionId: null, loaded: true })
+    const openWindowSpy = vi.spyOn(getDesktopHost().window, 'openThemeDiyWindow').mockResolvedValueOnce(undefined)
+
+    await useCustomThemeStore.getState().openStudio()
+    expect(openWindowSpy).toHaveBeenCalledTimes(1)
+    expect(useCustomThemeStore.getState().studioOpen).toBe(false)
+
+    // Falls back to drawer when popup/window open fails
+    openWindowSpy.mockRejectedValueOnce(new Error('Popup blocked'))
+    const createSpy = vi.spyOn(themesApi, 'createDiySession').mockResolvedValueOnce({
+      sessionId: 'side-theme-fallback-1',
+      workDir: '/tmp',
+      title: 'Theme DIY Studio',
+      ephemeral: true,
+      runtimeProviderId: null,
+      runtimeModelId: 'claude-sonnet-4-6',
+    })
+    const connectSpy = vi.spyOn(useChatStore.getState(), 'connectToSession').mockImplementation(() => {})
+
+    await useCustomThemeStore.getState().openStudio()
+    expect(useCustomThemeStore.getState().studioOpen).toBe(true)
+    expect(createSpy).toHaveBeenCalledTimes(1)
+
+    openWindowSpy.mockRestore()
+    createSpy.mockRestore()
+    connectSpy.mockRestore()
+  })
+
+  it('preserves Antigravity ACP runtime selection for Theme DIY sessions when Antigravity is available and preferred', async () => {
+    useCustomThemeStore.setState({ studioOpen: false, diySessionId: null, loaded: true })
+    writeLastComposerEngine('antigravity')
+    useProviderStore.setState({
+      providers: [],
+      activeId: null,
+      antigravityEnabled: true,
+      antigravity: {
+        id: ANTIGRAVITY_ACP_PROVIDER_ID,
+        kind: 'acp',
+        status: 'ready',
+        currentModelId: 'gemini-4-neon',
+        currentEffortLevel: 'high',
+        models: [
+          {
+            id: 'gemini-4-neon',
+            name: 'Gemini 4 Neon',
+            supportedReasoningEfforts: ['low', 'medium', 'high'],
+            defaultReasoningEffort: 'high',
+          },
+        ],
+      },
+    })
+    const createSpy = vi.spyOn(themesApi, 'createDiySession').mockResolvedValueOnce({
+      sessionId: 'side-theme-agy-1',
+      workDir: '/tmp',
+      title: 'Theme DIY Studio',
+      ephemeral: true,
+      runtimeProviderId: ANTIGRAVITY_ACP_PROVIDER_ID,
+      runtimeModelId: 'gemini-4-neon',
+      effortLevel: 'high',
+    })
+    const connectSpy = vi.spyOn(useChatStore.getState(), 'connectToSession').mockImplementation(() => {})
+
+    await useCustomThemeStore.getState().openStudio({ preferWindow: false })
+    expect(createSpy).toHaveBeenCalledWith({
+      runtimeProviderId: ANTIGRAVITY_ACP_PROVIDER_ID,
+      runtimeModelId: 'gemini-4-neon',
+      effortLevel: 'high',
+    })
+    expect(useSessionRuntimeStore.getState().selections['side-theme-agy-1']).toEqual({
+      providerId: ANTIGRAVITY_ACP_PROVIDER_ID,
+      modelId: 'gemini-4-neon',
+      effortLevel: 'high',
+    })
+
+    writeLastComposerEngine('cc-haha')
+    createSpy.mockRestore()
+    connectSpy.mockRestore()
+  })
+
+  it('renders Claude Fable & Opus showcase in empty state and mounts wallpaper/mascot layers when active', () => {
+    render(<ThemeDiyStudio visible />)
+    const showcase = screen.getByTestId('theme-diy-mascot-showcase')
+    expect(within(showcase).getByText(/Claude 大小姐|Lady Claude/)).toBeTruthy()
+    expect(within(showcase).getByText(/Claude 妹妹|Claude Tea Party/)).toBeTruthy()
+
+    act(() => {
+      paintCustomThemeOverlay({
+        id: 'lady-claude',
+        baseGround: 'dark',
+        windowBackground: '#1B1316',
+        compiledTokens: { '--cc-bg': '#1B1316' },
+        visuals: {
+          wallpaper: { source: 'starlight-study', scope: 'both', opacity: 0.26 },
+          mascot: { assetId: 'claude-fable', placement: 'both', opacity: 0.38, scale: 'md' },
+        },
+      }, { persistCache: false, notifyHost: false })
+    })
+
+    const { unmount } = render(
+      <>
+        <ThemeVisualBackdrop surface="canvas" />
+        <ThemeHeroMascot />
+      </>,
+    )
+    expect(screen.getByTestId('theme-wallpaper-ambient-canvas')).toBeTruthy()
+    expect(screen.getByTestId('theme-mascot-corner')).toBeTruthy()
+    expect(screen.getByTestId('theme-mascot-hero')).toBeTruthy()
+
+    unmount()
+    act(() => {
+      paintCustomThemeOverlay(null, { persistCache: false, notifyHost: false })
+    })
   })
 })

@@ -1,10 +1,11 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   AlertTriangle,
   Check,
   ExternalLink,
   Eye,
   EyeOff,
+  ImagePlus,
   Palette,
   RefreshCw,
   RotateCcw,
@@ -25,6 +26,7 @@ import { getDesktopHost } from '@/lib/desktopHost'
 import { useChatStore } from '@/stores/chatStore'
 import { useCustomThemeStore } from '@/stores/customThemeStore'
 import { useUIStore } from '@/stores/uiStore'
+import { BUILTIN_MASCOT_URLS } from './themeVisualAssets'
 
 type ThemeDiyStudioProps = {
   standalone?: boolean
@@ -49,11 +51,13 @@ export function ThemeDiyStudio({
   const commitPreview = useCustomThemeStore((s) => s.commitPreview)
   const clearPreview = useCustomThemeStore((s) => s.clearPreview)
   const resetDiySession = useCustomThemeStore((s) => s.resetDiySession)
+  const uploadThemeAsset = useCustomThemeStore((s) => s.uploadThemeAsset)
   const addToast = useUIStore((s) => s.addToast)
+  const assetInputRef = useRef<HTMLInputElement | null>(null)
 
   const [saveOpen, setSaveOpen] = useState(false)
   const [saveName, setSaveName] = useState('')
-  const [busyAction, setBusyAction] = useState<'save' | 'undo' | 'reset' | 'restart' | null>(null)
+  const [busyAction, setBusyAction] = useState<'save' | 'undo' | 'reset' | 'restart' | 'upload' | null>(null)
 
   const sessionState = useChatStore((s) => (diySessionId ? s.sessions[diySessionId] : undefined))
   const isEmpty = !sessionState?.messages.length && !sessionState?.streamingText && (sessionState?.chatState ?? 'idle') === 'idle'
@@ -65,9 +69,13 @@ export function ThemeDiyStudio({
   }, [preview?.name])
 
   const handleOpenStandaloneWindow = () => {
-    void getDesktopHost().window.openThemeDiyWindow().catch((error) => {
-      addToast({ type: 'error', message: error instanceof Error ? error.message : t('themeDiy.actionFailed') })
-    })
+    void getDesktopHost().window.openThemeDiyWindow()
+      .then(() => {
+        onClose?.()
+      })
+      .catch((error) => {
+        addToast({ type: 'error', message: error instanceof Error ? error.message : t('themeDiy.actionFailed') })
+      })
   }
 
   const handleUndo = async () => {
@@ -133,12 +141,32 @@ export function ThemeDiyStudio({
     }
   }
 
+  const handleUploadAsset = async (file: File | undefined) => {
+    if (!file) return
+    setBusyAction('upload')
+    try {
+      const asset = await uploadThemeAsset(file)
+      addToast({ type: 'success', message: t('themeDiy.assetUploadedToast', { ref: asset.ref }) })
+      if (diySessionId) {
+        useChatStore.getState().queueComposerPrefill(diySessionId, {
+          text: t('themeDiy.assetUploadPrompt', { ref: asset.ref }),
+          mode: 'replace',
+        })
+      }
+    } catch (error) {
+      addToast({ type: 'error', message: error instanceof Error ? error.message : t('themeDiy.actionFailed') })
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
   const contrastErrors = preview ? preview.contrast.issues.filter((issue) => issue.severity === 'error').length : 0
 
   const quickPrompts = [
-    { label: t('themeDiy.presetWarmPaperLabel'), prompt: t('themeDiy.presetWarmPaperPrompt') },
-    { label: t('themeDiy.presetCyberpunkLabel'), prompt: t('themeDiy.presetCyberpunkPrompt') },
-    { label: t('themeDiy.presetSageLabel'), prompt: t('themeDiy.presetSagePrompt') },
+    { label: t('themeDiy.presetLadyClaudeLabel'), prompt: t('themeDiy.presetLadyClaudePrompt') },
+    { label: t('themeDiy.presetTeaPartyLabel'), prompt: t('themeDiy.presetTeaPartyPrompt') },
+    { label: t('themeDiy.presetBlossomLabel'), prompt: t('themeDiy.presetBlossomPrompt') },
+    { label: t('themeDiy.presetMechaGridLabel'), prompt: t('themeDiy.presetMechaGridPrompt') },
   ]
 
   return (
@@ -163,6 +191,26 @@ export function ThemeDiyStudio({
           </div>
         </div>
         <div className="flex shrink-0 items-center gap-1">
+          <input
+            ref={assetInputRef}
+            type="file"
+            accept="image/png,image/jpeg,image/webp"
+            className="hidden"
+            data-testid="theme-diy-asset-input"
+            onChange={(event) => {
+              const file = event.target.files?.[0]
+              event.target.value = ''
+              void handleUploadAsset(file)
+            }}
+          />
+          <IconButton
+            size="sm"
+            tone="muted"
+            icon={<ImagePlus className="h-3.5 w-3.5" strokeWidth={1.75} />}
+            label={t('themeDiy.uploadAsset')}
+            disabled={busyAction === 'upload' || diySessionLoading}
+            onClick={() => assetInputRef.current?.click()}
+          />
           <IconButton
             size="sm"
             tone="muted"
@@ -312,11 +360,46 @@ export function ThemeDiyStudio({
             <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
               {isEmpty && (
                 <div className="pointer-events-none absolute inset-0 z-[var(--z-raised)] flex flex-col items-center justify-center px-5">
-                  <div className="pointer-events-auto flex max-w-[360px] flex-col items-center gap-4 text-center">
+                  <div className="pointer-events-auto flex max-w-[440px] flex-col items-center gap-4 text-center">
+                    <div
+                      data-testid="theme-diy-mascot-showcase"
+                      className="flex items-end justify-center gap-4"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handleQuickPrompt(quickPrompts[0]!.prompt)}
+                        className="group flex flex-col items-center gap-1.5 rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-low)] px-3 py-2 transition-colors hover:border-[var(--color-brand)]"
+                      >
+                        <img
+                          src={BUILTIN_MASCOT_URLS['claude-fable']}
+                          alt={t('themeDiy.presetLadyClaudeLabel')}
+                          draggable={false}
+                          className="h-16 w-auto object-contain transition-transform duration-200 group-hover:-translate-y-0.5"
+                        />
+                        <span className="text-[11px] font-medium text-[var(--color-text-secondary)]">
+                          {t('themeDiy.mascotFableName')}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleQuickPrompt(quickPrompts[1]!.prompt)}
+                        className="group flex flex-col items-center gap-1.5 rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-low)] px-3 py-2 transition-colors hover:border-[var(--color-brand)]"
+                      >
+                        <img
+                          src={BUILTIN_MASCOT_URLS['claude-opus']}
+                          alt={t('themeDiy.presetTeaPartyLabel')}
+                          draggable={false}
+                          className="h-16 w-auto object-contain transition-transform duration-200 group-hover:-translate-y-0.5"
+                        />
+                        <span className="text-[11px] font-medium text-[var(--color-text-secondary)]">
+                          {t('themeDiy.mascotOpusName')}
+                        </span>
+                      </button>
+                    </div>
                     <EmptyState
                       variant="plain"
                       title={t('themeDiy.emptyTitle')}
-                      description={t('themeDiy.emptyDescription')}
+                      description={t('themeDiy.builtinMascotsHint')}
                     />
                     <div className="flex flex-wrap justify-center gap-2">
                       {quickPrompts.map((item) => (
@@ -333,9 +416,9 @@ export function ThemeDiyStudio({
                   </div>
                 </div>
               )}
-              <MessageList sessionId={diySessionId} visible={visible} compact />
+              <MessageList sessionId={diySessionId} visible={visible} compact={!standalone} />
             </div>
-            <ChatInput sessionId={diySessionId} compact visible={visible} />
+            <ChatInput sessionId={diySessionId} compact={!standalone} visible={visible} />
           </>
         ) : null}
       </div>

@@ -3,6 +3,7 @@ import {
   CUSTOM_THEME_OVERLAY_STORAGE_KEY,
   CUSTOM_THEME_STYLE_ELEMENT_ID,
   buildCustomThemeCss,
+  getAppliedCustomThemeVisuals,
   hydrateCachedCustomThemeOverlay,
   paintCustomThemeOverlay,
   parseCustomThemeOverlay,
@@ -85,5 +86,44 @@ describe('customThemeRuntime', () => {
     expect(document.getElementById(CUSTOM_THEME_STYLE_ELEMENT_ID)).toBeNull()
     expect(document.documentElement.getAttribute('data-custom-theme')).toBeNull()
     expect(localStorage.getItem(CUSTOM_THEME_OVERLAY_STORAGE_KEY)).toBeNull()
+  })
+
+  it('allows --radius-* tokens, publishes sanitized visuals, and toggles data-custom-wallpaper cleanly', () => {
+    paintCustomThemeOverlay({
+      id: 'lady-claude',
+      baseGround: 'dark',
+      windowBackground: '#1B1316',
+      compiledTokens: {
+        '--cc-bg': '#1B1316',
+        '--radius-lg': '16px',
+      },
+      visuals: {
+        wallpaper: { source: 'starlight-study', scope: 'both', opacity: 0.28 },
+        mascot: { assetId: 'claude-fable', placement: 'both', opacity: 0.38 },
+        chrome: { radiusStyle: 'soft', surfaceOpacity: 0.88 },
+      },
+    })
+
+    const styleEl = document.getElementById(CUSTOM_THEME_STYLE_ELEMENT_ID)
+    expect(styleEl?.textContent).toContain('--radius-lg: 16px;')
+    expect(document.documentElement.getAttribute('data-custom-wallpaper')).toBe('true')
+    expect(getAppliedCustomThemeVisuals()?.mascot?.assetId).toBe('claude-fable')
+
+    // Rejects untrusted external URLs inside cached visuals
+    const sanitized = parseCustomThemeOverlay(JSON.stringify({
+      id: 'bad-visuals',
+      baseGround: 'light',
+      windowBackground: '#FAF6EE',
+      compiledTokens: { '--cc-bg': '#FAF6EE' },
+      visuals: {
+        wallpaper: { source: 'https://evil.example/bg.png' },
+        mascot: { assetId: '../../../etc/passwd' },
+      },
+    }))
+    expect(sanitized?.visuals).toBeUndefined()
+
+    paintCustomThemeOverlay(null)
+    expect(document.documentElement.getAttribute('data-custom-wallpaper')).toBeNull()
+    expect(getAppliedCustomThemeVisuals()).toBeNull()
   })
 })

@@ -915,4 +915,33 @@ describe('the quiet trigger', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Enable bypass' }))
     expect(onChange).toHaveBeenCalledWith('bypassPermissions')
   })
+
+  it('shifts horizontally inside a clipping ancestor when a right-aligned menu would overflow left', () => {
+    viewportMocks.isMobile = false
+    const origRect = HTMLElement.prototype.getBoundingClientRect
+    try {
+      HTMLElement.prototype.getBoundingClientRect = function getBoundingClientRect(this: HTMLElement) {
+        if (this.dataset.testid === 'narrow-drawer') {
+          return { left: 400, right: 860, top: 0, bottom: 800, width: 460, height: 800, x: 400, y: 0, toJSON: () => ({}) } as DOMRect
+        }
+        if (this.getAttribute('role') === 'menu') {
+          // Menu spills 180px past the drawer's left edge (400px)
+          return { left: 220, right: 560, top: 400, bottom: 700, width: 340, height: 300, x: 220, y: 400, toJSON: () => ({}) } as DOMRect
+        }
+        return { left: 530, right: 560, top: 710, bottom: 738, width: 30, height: 28, x: 530, y: 710, toJSON: () => ({}) } as DOMRect
+      }
+
+      render(
+        <div data-testid="narrow-drawer" style={{ overflowX: 'hidden' }}>
+          <PermissionModeSelector value="default" onChange={vi.fn()} menuAlign="right" />
+        </div>,
+      )
+      fireEvent.click(screen.getByRole('button', { name: 'Ask permissions' }))
+      const menu = screen.getByRole('menu')
+      // Drawer minLeft = 408; menu left = 220 -> needs translateX(188px)
+      expect(menu.style.transform).toBe('translateX(188px)')
+    } finally {
+      HTMLElement.prototype.getBoundingClientRect = origRect
+    }
+  })
 })

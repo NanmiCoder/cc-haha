@@ -106,7 +106,7 @@ export function H5GeneralSettings() {
             variant="tonal-outline"
             data-testid="open-theme-diy-button"
             icon={<Palette className="h-3.5 w-3.5" strokeWidth={1.75} />}
-            onClick={() => void openThemeDiyStudio()}
+            onClick={() => void openThemeDiyStudio({ preferWindow: false })}
           >
             {t('themeDiy.entryButton')}
           </Button>
