@@ -111,8 +111,10 @@ type Props = {
   leadingChoices?: ModelProviderChoice[]
   /** List only saved API providers, leaving out account sign-ins. */
   savedProvidersOnly?: boolean
-  /** Include Antigravity ACP models alongside other providers when unlocked (e.g. unstarted Theme DIY Studio). */
+  /** Include Antigravity ACP models alongside other providers when unlocked (e.g. Theme DIY Studio). */
   includeAntigravity?: boolean
+  /** Allow switching freely between Antigravity ACP and standard CC-Haha providers. */
+  allowCrossEngineSwitch?: boolean
   disabled?: boolean
   compact?: boolean
   fluid?: boolean
@@ -438,6 +440,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
   leadingChoices,
   savedProvidersOnly = false,
   includeAntigravity = false,
+  allowCrossEngineSwitch = false,
   disabled = false,
   compact = false,
   fluid = false,
@@ -675,7 +678,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
   ].filter(Boolean).join(' · '), [t])
 
   const isAntigravityLocked = lockedProviderId === ANTIGRAVITY_ACP_PROVIDER_ID ||
-    (!includeAntigravity && runtimeKey !== undefined && runtimeKey !== DRAFT_RUNTIME_SELECTION_KEY && runtimeSelection?.providerId === ANTIGRAVITY_ACP_PROVIDER_ID)
+    (!includeAntigravity && !allowCrossEngineSwitch && runtimeKey !== undefined && runtimeKey !== DRAFT_RUNTIME_SELECTION_KEY && runtimeSelection?.providerId === ANTIGRAVITY_ACP_PROVIDER_ID)
   // Side chats lock both provider and effort. Antigravity locks only the engine
   // so users can freely change Antigravity models and Thinking Level mid-session.
   const effortLocked = lockedProviderId !== undefined && !isAntigravityLocked

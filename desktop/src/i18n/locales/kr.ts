@@ -5600,6 +5600,7 @@ export const kr: Record<TranslationKey, string> = {
   'themeDiy.importPack': "스킨 팩 가져오기",
   'themeDiy.exportPack': "스킨 팩 내보내기 (.zip)",
   'themeDiy.copyAgentSpec': "AI 제작 프롬프트 복사",
+  'themeDiy.clearChat': "대화 비우기",
   'themeDiy.builtinSkinsQuickTitle': "기본 제공 캐릭터 스킨",
   'themeDiy.builtinSkinsQuickHint': "클릭해 바로 미리보기 전환 · 저장 또는 AI 미세 조정 가능",
   'themeDiy.clickToPreviewNow': "클릭하여 바로 미리보기",

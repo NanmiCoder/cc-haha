@@ -5598,6 +5598,7 @@ export const jp: Record<TranslationKey, string> = {
   'themeDiy.importPack': "スキンパックをインポート",
   'themeDiy.exportPack': "スキンパックをエクスポート (.zip)",
   'themeDiy.copyAgentSpec': "AI 作成プロンプトをコピー",
+  'themeDiy.clearChat': "会話をクリア",
   'themeDiy.builtinSkinsQuickTitle': "内蔵キャラクタースキン",
   'themeDiy.builtinSkinsQuickHint': "クリックして即プレビュー切替、保存や AI 微調整が可能",
   'themeDiy.clickToPreviewNow': "クリックで即プレビュー",

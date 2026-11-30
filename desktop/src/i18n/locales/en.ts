@@ -5597,6 +5597,7 @@ Row 9, all 8 cells: continuing from straight down, turning left through lower-le
   'themeDiy.importPack': "Import Skin Pack",
   'themeDiy.exportPack': "Export Skin Pack (.zip)",
   'themeDiy.copyAgentSpec': "Copy AI Authoring Prompt",
+  'themeDiy.clearChat': "Clear Chat",
   'themeDiy.builtinSkinsQuickTitle': "Built-in Character Skins",
   'themeDiy.builtinSkinsQuickHint': "Click to preview instantly, then save or tweak with AI",
   'themeDiy.clickToPreviewNow': "Click to preview now",

@@ -2334,13 +2334,13 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
                   includeAntigravity={
                     Boolean(
                       sideChat?.parentSessionId === '__theme_diy__' &&
-                      loadedMessageCount === 0 &&
                       !isActive &&
                       antigravityAvailable,
                     )
                   }
+                  allowCrossEngineSwitch={sideChat?.parentSessionId === '__theme_diy__'}
                   lockedProviderId={
-                    sideChat?.parentSessionId === '__theme_diy__' && loadedMessageCount === 0 && !isActive
+                    sideChat?.parentSessionId === '__theme_diy__'
                       ? undefined
                       : isAntigravity
                         ? ANTIGRAVITY_ACP_PROVIDER_ID

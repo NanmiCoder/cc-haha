@@ -699,4 +699,75 @@ describe('ThemeDiyStudio', () => {
     previewSpy.mockRestore()
     createSpy.mockRestore()
   })
+
+  it('allows switching from Antigravity back to CC-Haha models with allowCrossEngineSwitch and keeps chosen model on Clear Chat', async () => {
+    const switchSessionId = 'side-theme-switch-1'
+    useProviderStore.setState({
+      providers: [
+        {
+          id: 'provider-cchaha-test',
+          presetId: 'custom',
+          name: 'CC-Haha Provider',
+          apiKey: 'sk-test',
+          baseUrl: 'https://example.invalid',
+          apiFormat: 'anthropic',
+          models: { main: 'claude-sonnet-4-6', haiku: '', sonnet: '', opus: '' },
+        },
+      ],
+      activeId: 'provider-cchaha-test',
+      hasLoadedProviders: true,
+    })
+    useSessionRuntimeStore.getState().setSelection(switchSessionId, {
+      providerId: ANTIGRAVITY_ACP_PROVIDER_ID,
+      modelId: 'gemini-4-neon',
+    })
+    const setRuntimeSpy = vi.spyOn(useChatStore.getState(), 'setSessionRuntime').mockImplementation(() => {})
+
+    // Even when current runtime is Antigravity and includeAntigravity is false, allowCrossEngineSwitch unlocks CC-Haha models
+    const { unmount } = render(
+      <ModelSelector runtimeKey={switchSessionId} allowCrossEngineSwitch />,
+    )
+    fireEvent.click(screen.getByRole('button', { name: /gemini-4-neon/i }))
+    const cchahaOption = screen.getAllByRole('button').find((btn) => /claude-sonnet-4-6/i.test(btn.textContent ?? ''))
+    expect(cchahaOption).toBeTruthy()
+    fireEvent.click(cchahaOption!)
+    expect(setRuntimeSpy).toHaveBeenCalledWith(
+      switchSessionId,
+      expect.objectContaining({ providerId: 'provider-cchaha-test', modelId: 'claude-sonnet-4-6' }),
+    )
+    unmount()
+    setRuntimeSpy.mockRestore()
+
+    // Clicking Clear Chat preserves the user's selected CC-Haha model even when main composer was on Antigravity
+    writeLastComposerEngine('antigravity')
+    useSessionRuntimeStore.getState().setSelection('side-theme-test-1', {
+      providerId: null,
+      modelId: 'claude-sonnet-4-6',
+    })
+    useCustomThemeStore.setState({ diySessionId: 'side-theme-test-1', diySessionLoading: false })
+    const closeSpy = vi.spyOn(themesApi, 'closeDiySession').mockResolvedValue({ sessionId: 'side-theme-test-1', closed: true })
+    const createSpy = vi.spyOn(themesApi, 'createDiySession').mockResolvedValue({
+      sessionId: 'side-theme-cleared-2',
+      title: 'Theme DIY Studio',
+      workDir: '/tmp',
+      permissionMode: 'default',
+      ephemeral: true,
+      runtimeProviderId: null,
+      runtimeModelId: 'claude-sonnet-4-6',
+    })
+    const connectSpy = vi.spyOn(useChatStore.getState(), 'connectToSession').mockImplementation(() => {})
+
+    render(<ThemeDiyStudio visible standalone />)
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('theme-diy-clear-chat'))
+    })
+    expect(createSpy).toHaveBeenCalledWith(expect.objectContaining({
+      runtimeProviderId: null,
+      runtimeModelId: 'claude-sonnet-4-6',
+    }))
+
+    closeSpy.mockRestore()
+    createSpy.mockRestore()
+    connectSpy.mockRestore()
+  })
 })

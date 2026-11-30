@@ -4978,6 +4978,92 @@ describe('WebSocket handler session isolation', () => {
     expect(setModel).not.toHaveBeenCalled()
   })
 
+  it('allows Theme DIY side chats to switch from Antigravity to CC-Haha models and execute /clear', async () => {
+    const sessionId = `side-theme-${crypto.randomUUID()}`
+    const ws = makeClientSocket(sessionId)
+    const sideEntry: sideChatRegistry.SideChat = {
+      sessionId,
+      parentSessionId: sideChatRegistry.THEME_DIY_PARENT_SENTINEL,
+      cliSessionId: 'theme-diy-cli-1',
+      resumePath: '',
+      resumeAt: '',
+      createdAt: new Date().toISOString(),
+      started: true,
+      closed: false,
+      launchInfo: {
+        filePath: '',
+        projectDir: '/tmp',
+        workDir: '/tmp',
+        transcriptMessageCount: 0,
+        customTitle: 'Theme DIY Studio',
+        runtimeProviderId: 'antigravity-acp',
+        runtimeModelId: 'gemini-4-neon',
+      },
+    }
+    const getSideChatSpy = spyOn(sideChatRegistry, 'getSideChat').mockImplementation(
+      (id) => (id === sessionId ? sideEntry : undefined),
+    )
+    const getLaunchInfoSpy = spyOn(sessionService, 'getSessionLaunchInfo').mockImplementation(async () => sideEntry.launchInfo)
+    const hasSessionSpy = spyOn(conversationService, 'hasSession').mockReturnValue(true)
+    const getRuntimeSpy = spyOn(conversationService, 'getSessionRuntimeSelection').mockImplementation(() => ({
+      providerId: sideEntry.launchInfo.runtimeProviderId ?? null,
+      modelId: sideEntry.launchInfo.runtimeModelId ?? 'claude-sonnet-4-6',
+    }))
+    const stopAndWait = spyOn(conversationService, 'stopSessionAndWait').mockResolvedValue()
+    try {
+      handleWebSocket.open(ws)
+
+      // 1. Switch started Antigravity Theme DIY session back to a CC-Haha model
+      handleWebSocket.message(ws, JSON.stringify({
+        type: 'set_runtime_config',
+        providerId: null,
+        modelId: 'claude-sonnet-4-6',
+      }))
+      for (let attempt = 0; attempt < 40 && !ws.sent.some(p => JSON.parse(p).type === 'runtime_config_applied'); attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 10))
+      }
+      const afterSwitch = ws.sent.map(payload => JSON.parse(payload))
+      expect(afterSwitch).toContainEqual(expect.objectContaining({
+        type: 'runtime_config_applied',
+        providerId: null,
+        modelId: 'claude-sonnet-4-6',
+      }))
+      expect(afterSwitch.some(msg => msg.type === 'error')).toBe(false)
+      expect(stopAndWait).toHaveBeenCalled()
+      expect(sideEntry.started).toBe(false)
+      expect(sideEntry.cliSessionId).not.toBe('theme-diy-cli-1')
+      expect(sideEntry.launchInfo.runtimeProviderId).toBeNull()
+      expect(sideEntry.launchInfo.runtimeModelId).toBe('claude-sonnet-4-6')
+
+      // 2. Run /clear on the Theme DIY session -> succeeds and resets ephemeral side chat state
+      const cliIdBeforeClear = sideEntry.cliSessionId
+      sideEntry.started = true
+      ws.sent.length = 0
+      handleWebSocket.message(ws, JSON.stringify({
+        type: 'user_message',
+        content: '/clear',
+      }))
+      for (let attempt = 0; attempt < 40 && !ws.sent.some(p => JSON.parse(p).subtype === 'session_cleared'); attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 10))
+      }
+      const afterClear = ws.sent.map(payload => JSON.parse(payload))
+      expect(afterClear).toContainEqual(expect.objectContaining({
+        type: 'system_notification',
+        subtype: 'session_cleared',
+      }))
+      expect(afterClear.some(msg => msg.type === 'error')).toBe(false)
+      expect(sideEntry.started).toBe(false)
+      expect(sideEntry.cliSessionId).not.toBe(cliIdBeforeClear)
+    } finally {
+      closeSessionConnection(sessionId)
+      getSideChatSpy.mockRestore()
+      getLaunchInfoSpy.mockRestore()
+      hasSessionSpy.mockRestore()
+      getRuntimeSpy.mockRestore()
+      stopAndWait.mockRestore()
+    }
+  })
+
   it('preserves OAuth Fast mode when ExitPlanMode only changes the model', async () => {
     const sessionId = `fast-plan-${crypto.randomUUID()}`
     const ws = makeClientSocket(sessionId)
