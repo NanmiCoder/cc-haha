@@ -242,7 +242,7 @@ describe('ThemeDiyStudio', () => {
     render(<ThemeDiyStudio visible />)
     const showcase = screen.getByTestId('theme-diy-mascot-showcase')
     expect(within(showcase).getByText(/Claude 大小姐|Lady Claude/)).toBeTruthy()
-    expect(within(showcase).getByText(/Claude 妹妹|Claude Tea Party/)).toBeTruthy()
+    expect(within(showcase).getByText(/Claude 妹妹|Claude Opus/)).toBeTruthy()
 
     act(() => {
       paintCustomThemeOverlay({
@@ -452,7 +452,8 @@ describe('ThemeDiyStudio', () => {
 
     render(<CustomThemeGallery preferWindow={false} selectedThemeId={null} onSelect={() => {}} />)
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: /Edit in DIY Studio|继续 DIY 编辑/i }))
+      const sampleCard = screen.getByTestId('custom-theme-card-sample-edit-skin')
+      fireEvent.click(within(sampleCard).getByRole('button', { name: /Edit in DIY Studio|继续 DIY 编辑/i }))
     })
     expect(openWindowSpy).not.toHaveBeenCalled()
     expect(useCustomThemeStore.getState().studioOpen).toBe(true)
@@ -565,5 +566,137 @@ describe('ThemeDiyStudio', () => {
 
     expect(menu.style.maxWidth).toBe('304px')
     styleSpy.mockRestore()
+  })
+
+  it('lets users click built-in Claude skins to instantly live-preview in DIY Studio and 1-click apply in Settings', async () => {
+    useCustomThemeStore.setState({ loaded: true, themes: [], preview: null, studioOpen: true })
+    const previewSpy = vi.spyOn(themesApi, 'preview').mockImplementation(async (input) => ({
+      draft: {
+        id: input.id,
+        name: input.name ?? 'Draft',
+        baseGround: input.baseGround ?? 'dark',
+        tokens: input.tokens ?? {},
+        windowBackground: input.windowBackground ?? '#161015',
+        visuals: input.visuals,
+        swatch: {
+          sidebar: '#120C10',
+          background: '#191217',
+          surface: '#221820',
+          border: '#3A2A35',
+          borderStrong: '#523C4B',
+          text: '#F7EFE7',
+          mutedText: '#CBBAB0',
+          accent: '#D9A44F',
+        },
+        compiledTokens: { '--color-bg': '#191217' },
+        contrast: { passed: true, checkedPairs: 16, issues: [] },
+        updatedAt: '2026-11-30T00:00:00.000Z',
+      },
+      snapshot: {
+        themes: [],
+        state: { schemaVersion: 1, activeCustomThemeId: null, lightCustomThemeId: null, darkCustomThemeId: null },
+        preview: {
+          id: input.id,
+          name: input.name ?? 'Draft',
+          baseGround: input.baseGround ?? 'dark',
+          tokens: input.tokens ?? {},
+          windowBackground: input.windowBackground ?? '#161015',
+          visuals: input.visuals,
+          swatch: {
+            sidebar: '#120C10',
+            background: '#191217',
+            surface: '#221820',
+            border: '#3A2A35',
+            borderStrong: '#523C4B',
+            text: '#F7EFE7',
+            mutedText: '#CBBAB0',
+            accent: '#D9A44F',
+          },
+          compiledTokens: { '--color-bg': '#191217' },
+          contrast: { passed: true, checkedPairs: 16, issues: [] },
+          updatedAt: '2026-11-30T00:00:00.000Z',
+        },
+        canUndoPreview: false,
+        revision: 11,
+      },
+    }))
+
+    const { unmount } = render(<ThemeDiyStudio visible standalone />)
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('diy-builtin-skin-lady-claude-starlight'))
+    })
+    expect(previewSpy).toHaveBeenCalledTimes(1)
+    expect(previewSpy.mock.calls[0]?.[0]).toMatchObject({
+      id: 'lady-claude-starlight',
+      baseGround: 'dark',
+      visuals: {
+        wallpaper: { source: 'starlight-study' },
+        mascot: { assetId: 'claude-fable' },
+      },
+    })
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('diy-builtin-skin-claude-opus-tea-party'))
+    })
+    expect(previewSpy).toHaveBeenCalledTimes(2)
+    expect(previewSpy.mock.calls[1]?.[0]).toMatchObject({
+      id: 'claude-opus-tea-party',
+      baseGround: 'light',
+      visuals: {
+        wallpaper: { source: 'warm-atelier' },
+        mascot: { assetId: 'claude-opus' },
+      },
+    })
+    unmount()
+
+    // In Settings CustomThemeGallery, built-in Claude skins are immediately 1-click selectable
+    const createSpy = vi.spyOn(themesApi, 'createTheme').mockResolvedValueOnce({
+      theme: {
+        schemaVersion: 1,
+        id: 'lady-claude-starlight',
+        name: 'Lady Claude · Starlight Study',
+        baseGround: 'dark',
+        tokens: { '--cc-bg': '#191217' },
+        windowBackground: '#161015',
+        swatch: {
+          sidebar: '#120C10',
+          background: '#191217',
+          surface: '#221820',
+          border: '#3A2A35',
+          borderStrong: '#523C4B',
+          text: '#F7EFE7',
+          mutedText: '#CBBAB0',
+          accent: '#D9A44F',
+        },
+        createdAt: '2026-11-30T00:00:00.000Z',
+        updatedAt: '2026-11-30T00:00:00.000Z',
+        compiledTokens: { '--color-bg': '#191217' },
+        contrast: { passed: true, checkedPairs: 16, issues: [] },
+      },
+      snapshot: {
+        themes: [],
+        state: { schemaVersion: 1, activeCustomThemeId: 'lady-claude-starlight', lightCustomThemeId: null, darkCustomThemeId: 'lady-claude-starlight' },
+        preview: null,
+        canUndoPreview: false,
+        revision: 12,
+      },
+    })
+
+    render(<CustomThemeGallery selectedThemeId={null} onSelect={() => {}} />)
+    expect(screen.getByTestId('builtin-claude-skins-grid')).toBeTruthy()
+    expect(screen.getByText(/\.cchaha-skin\.zip/i)).toBeTruthy()
+    const ladyCard = within(screen.getByTestId('builtin-theme-card-lady-claude-starlight')).getByRole('button', {
+      name: /Lady Claude|Claude 大小姐/i,
+    })
+    await act(async () => {
+      fireEvent.click(ladyCard)
+    })
+    expect(createSpy).toHaveBeenCalledTimes(1)
+    expect(createSpy.mock.calls[0]?.[0]).toMatchObject({
+      id: 'lady-claude-starlight',
+      activate: true,
+    })
+
+    previewSpy.mockRestore()
+    createSpy.mockRestore()
   })
 })

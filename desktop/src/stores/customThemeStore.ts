@@ -9,6 +9,7 @@ import {
   type UploadedThemeAsset,
 } from '@/api/themes'
 import { sanitizeCustomThemeVisuals } from '../../../src/shared/themeVisualCatalog'
+import { getBuiltinThemeSkin, type BuiltinThemeSkinId } from '../../../src/shared/themeBuiltinSkins'
 import {
   paintCustomThemeOverlay,
   type CustomThemeOverlay,
@@ -59,7 +60,14 @@ type CustomThemeStore = {
   applySnapshot: (snapshot: ThemeStateSnapshot) => void
   syncAppliedOverlay: () => void
   setPreviewEnabled: (enabled: boolean) => void
-  openStudio: (options?: { editThemeId?: string; initialPrompt?: string; preferWindow?: boolean }) => Promise<void>
+  openStudio: (options?: {
+    editThemeId?: string
+    builtinSkinId?: BuiltinThemeSkinId
+    initialPrompt?: string
+    preferWindow?: boolean
+  }) => Promise<void>
+  previewBuiltinSkin: (skinId: BuiltinThemeSkinId, locale?: string) => Promise<void>
+  applyBuiltinSkin: (skinId: BuiltinThemeSkinId, scope?: 'active' | 'light' | 'dark', locale?: string) => Promise<void>
   closeStudio: () => void
   disposeDiySession: () => Promise<void>
   resetDiySession: () => Promise<void>
@@ -360,22 +368,35 @@ export const useCustomThemeStore = create<CustomThemeStore>((set, get) => ({
     const editTheme = options?.editThemeId
       ? get().themes.find((item) => item.id === options.editThemeId)
       : undefined
+    const builtinSkin = !editTheme && options?.builtinSkinId
+      ? getBuiltinThemeSkin(options.builtinSkinId)
+      : undefined
     const seedEditPreview = async () => {
-      if (!editTheme) return
-      try {
-        const { snapshot } = await themesApi.preview({
-          id: editTheme.id,
-          name: editTheme.name,
-          description: editTheme.description,
-          baseGround: editTheme.baseGround,
-          tokens: editTheme.tokens,
-          terminalTokens: editTheme.terminalTokens,
-          windowBackground: editTheme.windowBackground,
-          ...(editTheme.visuals ? { visuals: editTheme.visuals } : {}),
-        })
-        get().applySnapshot(snapshot)
-      } catch {
-        // Continue opening studio even if loading edit preview failed
+      if (editTheme) {
+        try {
+          const { snapshot } = await themesApi.preview({
+            id: editTheme.id,
+            name: editTheme.name,
+            description: editTheme.description,
+            baseGround: editTheme.baseGround,
+            tokens: editTheme.tokens,
+            terminalTokens: editTheme.terminalTokens,
+            windowBackground: editTheme.windowBackground,
+            ...(editTheme.visuals ? { visuals: editTheme.visuals } : {}),
+          })
+          get().applySnapshot(snapshot)
+        } catch {
+          // Continue opening studio even if loading edit preview failed
+        }
+        return
+      }
+      if (builtinSkin) {
+        try {
+          const locale = useSettingsStore.getState().locale
+          await get().previewBuiltinSkin(builtinSkin.id, locale)
+        } catch {
+          // Continue opening studio even if seeding built-in skin preview failed
+        }
       }
     }
 
@@ -552,6 +573,55 @@ export const useCustomThemeStore = create<CustomThemeStore>((set, get) => ({
     })
     get().applySnapshot(snapshot)
     return theme
+  },
+
+  previewBuiltinSkin: async (skinId, locale) => {
+    const preset = getBuiltinThemeSkin(skinId)
+    if (!preset) return
+    const useEnglish = locale === 'en'
+    const { snapshot } = await themesApi.preview({
+      id: preset.id,
+      name: useEnglish ? preset.nameEn : preset.name,
+      description: useEnglish ? preset.descriptionEn : preset.description,
+      baseGround: preset.baseGround,
+      tokens: preset.tokens,
+      windowBackground: preset.windowBackground,
+      visuals: preset.visuals,
+    })
+    set({ previewEnabled: true })
+    get().applySnapshot(snapshot)
+  },
+
+  applyBuiltinSkin: async (skinId, scope = 'active', locale) => {
+    const preset = getBuiltinThemeSkin(skinId)
+    if (!preset) return
+    const existing = get().themes.find((item) => item.id === preset.id)
+    if (existing) {
+      await get().selectCustomTheme(existing.id, scope)
+      return
+    }
+    const useEnglish = locale === 'en'
+    const { theme, snapshot } = await themesApi.createTheme({
+      id: preset.id,
+      name: useEnglish ? preset.nameEn : preset.name,
+      description: useEnglish ? preset.descriptionEn : preset.description,
+      baseGround: preset.baseGround,
+      tokens: preset.tokens,
+      windowBackground: preset.windowBackground,
+      visuals: preset.visuals,
+      activate: scope === 'active',
+    })
+    get().applySnapshot(snapshot)
+    if (scope !== 'active') {
+      await get().selectCustomTheme(theme.id, scope)
+    } else {
+      const ui = useUIStore.getState()
+      const mode: ThemeMode = theme.baseGround === 'dark' ? 'dark' : 'white'
+      if (ui.followSystemTheme && ui.theme !== mode) {
+        ui.setFollowSystemTheme(false)
+        ui.setTheme(mode)
+      }
+    }
   },
 
   importThemePack: async (file, options) => {

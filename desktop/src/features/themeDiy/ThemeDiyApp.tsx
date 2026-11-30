@@ -8,6 +8,7 @@ import { useCustomThemeStore } from '@/stores/customThemeStore'
 import { useProviderStore } from '@/stores/providerStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { ThemeDiyStudio } from './ThemeDiyStudio'
+import { ThemeVisualBackdrop } from './ThemeVisualBackdrop'
 
 export function ThemeDiyApp() {
   const t = useTranslation()
@@ -71,8 +72,11 @@ export function ThemeDiyApp() {
   }
 
   return (
-    <div className="h-screen w-screen overflow-hidden bg-[var(--color-surface)]">
-      <ThemeDiyStudio standalone visible />
+    <div className="relative h-screen w-screen overflow-hidden bg-[var(--color-surface)]">
+      <ThemeVisualBackdrop surface="canvas" />
+      <div className="relative z-[1] h-full w-full">
+        <ThemeDiyStudio standalone visible />
+      </div>
       <ToastContainer />
     </div>
   )
