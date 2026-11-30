@@ -5620,6 +5620,8 @@ export const jp: Record<TranslationKey, string> = {
   'themeDiy.editTheme': "DIY スタジオで編集",
   'themeDiy.exportJson': "テーマ JSON をエクスポート",
   'themeDiy.deleteTheme': "カスタムテーマを削除",
+  'themeDiy.deleteConfirmTitle': "カスタムテーマを削除しますか？",
+  'themeDiy.deleteConfirmBody': "カスタムテーマ「{name}」を削除しますか？この操作は元に戻せません。現在適用中の場合、デフォルトテーマに戻ります。",
   'themeDiy.deletedToast': "カスタムテーマ「{name}」を削除しました",
   'themeDiy.importedToast': "カスタムテーマ「{name}」をインポートしました",
   'themeDiy.importFailed': "テーマ JSON のインポートに失敗しました",
