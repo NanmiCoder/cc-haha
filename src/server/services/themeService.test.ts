@@ -294,4 +294,50 @@ describe('ThemeService & Theme APIs', () => {
     )
     expect(delAssetRes.status).toBe(200)
   })
+
+  it('preserves custom windowBackground across patch previews and merges visuals on tokenless save', async () => {
+    await service.previewTheme({
+      name: 'Custom Frame Draft',
+      baseGround: 'dark',
+      tokens: { '--cc-bg': '#1B1316', '--cc-t1': '#F6ECE4', '--cc-ac': '#C87840' },
+      windowBackground: '#0A0B0C',
+    })
+
+    // Patching another token preserves explicit custom windowBackground
+    const patched = await service.previewTheme({
+      patch: true,
+      tokens: { '--cc-ac': '#D4A24C' },
+    })
+    expect(patched.draft.windowBackground).toBe('#0A0B0C')
+
+    // Calling ThemeDiy action=save with visuals (without repeating tokens) persists visuals onto the preview draft
+    const saveRes = await handleThemeDiyToolsApi(
+      new Request('http://127.0.0.1:3456/api/theme-diy-tools', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'save',
+          name: 'Saved With Mascot',
+          visuals: {
+            mascot: { assetId: 'claude-fable', placement: 'both' },
+            wallpaper: { source: 'starlight-study', opacity: 0.3 },
+          },
+        }),
+      }),
+      'session-save-visuals',
+      service,
+    )
+    expect(saveRes.status).toBe(200)
+    const savedJson = await saveRes.json() as {
+      theme: {
+        name: string
+        windowBackground: string
+        visuals?: { mascot?: { assetId: string }; wallpaper?: { source: string } }
+      }
+    }
+    expect(savedJson.theme.name).toBe('Saved With Mascot')
+    expect(savedJson.theme.windowBackground).toBe('#0A0B0C')
+    expect(savedJson.theme.visuals?.mascot?.assetId).toBe('claude-fable')
+    expect(savedJson.theme.visuals?.wallpaper?.source).toBe('starlight-study')
+  })
 })

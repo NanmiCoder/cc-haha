@@ -16,6 +16,33 @@ export type UploadedThemeAsset = {
   createdAt: string
 }
 
+export type SkinPackBundledAssetSummary = {
+  slot: 'wallpaper' | 'mascot'
+  path: string
+  mimeType: 'image/png' | 'image/jpeg' | 'image/webp'
+  sizeBytes: number
+}
+
+export type SkinPackInspectResult = {
+  format: 'zip' | 'json'
+  id?: string
+  name: string
+  description?: string
+  baseGround: ThemeBaseGround
+  windowBackground: string
+  swatch: CustomThemeSwatch
+  contrast: ContrastAuditReport
+  visuals?: CustomThemeVisuals
+  bundledAssets: SkinPackBundledAssetSummary[]
+}
+
+export type SkinPackImportResult = {
+  format: 'zip' | 'json'
+  theme: CustomThemeItem
+  snapshot: ThemeStateSnapshot
+  importedAssets: Array<{ slot: 'wallpaper' | 'mascot'; ref: string; mimeType: string; sizeBytes: number }>
+}
+
 export type ThemeBaseGround = 'light' | 'dark'
 
 export type CustomThemeSwatch = {
@@ -164,6 +191,58 @@ export const themesApi = {
   },
   deleteAsset(id: string): Promise<{ deleted: boolean; id: string }> {
     return api.delete(`/api/themes/assets/${encodeURIComponent(id)}`)
+  },
+  async inspectSkinPack(file: File): Promise<{ preview: SkinPackInspectResult }> {
+    const formData = new FormData()
+    formData.append('file', file)
+    formData.append('dryRun', 'true')
+    const token = getAuthToken()
+    const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {}
+    const res = await fetch(`${getBaseUrl()}/api/themes/import-pack`, {
+      method: 'POST',
+      headers,
+      body: formData,
+    })
+    if (!res.ok) {
+      const payload = await res.json().catch(() => null) as { message?: string } | null
+      throw new Error(payload?.message || `Skin pack validation failed (${res.status})`)
+    }
+    return res.json() as Promise<{ preview: SkinPackInspectResult }>
+  },
+  async importSkinPack(
+    file: File,
+    options?: { name?: string; id?: string; activate?: boolean },
+  ): Promise<SkinPackImportResult> {
+    const formData = new FormData()
+    formData.append('file', file)
+    if (options?.name?.trim()) formData.append('name', options.name.trim())
+    if (options?.id?.trim()) formData.append('id', options.id.trim())
+    if (options?.activate === false) formData.append('activate', 'false')
+    const token = getAuthToken()
+    const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {}
+    const res = await fetch(`${getBaseUrl()}/api/themes/import-pack`, {
+      method: 'POST',
+      headers,
+      body: formData,
+    })
+    if (!res.ok) {
+      const payload = await res.json().catch(() => null) as { message?: string } | null
+      throw new Error(payload?.message || `Skin pack import failed (${res.status})`)
+    }
+    return res.json() as Promise<SkinPackImportResult>
+  },
+  async exportSkinPack(id: string): Promise<{ blob: Blob; filename: string }> {
+    const token = getAuthToken()
+    const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {}
+    const res = await fetch(`${getBaseUrl()}/api/themes/${encodeURIComponent(id)}/export-pack`, {
+      method: 'GET',
+      headers,
+    })
+    if (!res.ok) {
+      throw new Error(`Skin pack export failed (${res.status})`)
+    }
+    const blob = await res.blob()
+    return { blob, filename: `${id}.cchaha-skin.zip` }
   },
   undoPreview(): Promise<{ draft: CustomThemeDraft | null; snapshot: ThemeStateSnapshot }> {
     return api.post('/api/themes/preview/undo', {})

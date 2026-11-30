@@ -14,8 +14,30 @@ export const BUILTIN_MASCOT_URLS: Readonly<Record<string, string>> = {
   'claude-opus': claudeOpusUrl,
 }
 
+const MAX_UPLOADED_BLOB_CACHE = 32
 const uploadedBlobUrlCache = new Map<string, string>()
 const uploadedBlobInFlight = new Map<string, Promise<string | null>>()
+
+export function revokeUploadedThemeAssetUrl(assetId: string): void {
+  const cached = uploadedBlobUrlCache.get(assetId)
+  if (!cached) return
+  uploadedBlobUrlCache.delete(assetId)
+  if (typeof URL.revokeObjectURL === 'function') {
+    URL.revokeObjectURL(cached)
+  }
+}
+
+function rememberUploadedBlobUrl(assetId: string, objectUrl: string): void {
+  if (uploadedBlobUrlCache.has(assetId)) {
+    uploadedBlobUrlCache.delete(assetId)
+  }
+  uploadedBlobUrlCache.set(assetId, objectUrl)
+  while (uploadedBlobUrlCache.size > MAX_UPLOADED_BLOB_CACHE) {
+    const oldestKey = uploadedBlobUrlCache.keys().next().value
+    if (!oldestKey) break
+    revokeUploadedThemeAssetUrl(oldestKey)
+  }
+}
 
 export function getBuiltinMascotUrl(assetId: string | null | undefined): string | null {
   if (!assetId) return null
@@ -24,7 +46,10 @@ export function getBuiltinMascotUrl(assetId: string | null | undefined): string 
 
 async function fetchUploadedThemeAssetBlobUrl(assetId: string): Promise<string | null> {
   const cached = uploadedBlobUrlCache.get(assetId)
-  if (cached) return cached
+  if (cached) {
+    rememberUploadedBlobUrl(assetId, cached)
+    return cached
+  }
   const existing = uploadedBlobInFlight.get(assetId)
   if (existing) return existing
 
@@ -38,7 +63,7 @@ async function fetchUploadedThemeAssetBlobUrl(assetId: string): Promise<string |
       if (!res.ok) return null
       const blob = await res.blob()
       const objectUrl = URL.createObjectURL(blob)
-      uploadedBlobUrlCache.set(assetId, objectUrl)
+      rememberUploadedBlobUrl(assetId, objectUrl)
       return objectUrl
     } catch {
       return null

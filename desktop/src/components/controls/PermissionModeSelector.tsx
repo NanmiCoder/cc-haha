@@ -117,6 +117,7 @@ export const PermissionModeSelector = forwardRef<PermissionModeSelectorHandle, P
   const menuRef = useRef<HTMLDivElement | null>(null)
   const [roomRef, menuRoom, roomSide] = useRoomAbove<HTMLDivElement>({ allowBelow: menuPlacement !== 'bottom' })
   const [horizontalShift, setHorizontalShift] = useState(0)
+  const [maxMenuWidth, setMaxMenuWidth] = useState<number | null>(null)
   const setDesktopMenuRef = useCallback((node: HTMLDivElement | null) => {
     menuRef.current = node
     roomRef(node)
@@ -125,6 +126,7 @@ export const PermissionModeSelector = forwardRef<PermissionModeSelectorHandle, P
   useLayoutEffect(() => {
     if (!open || isMobile) {
       setHorizontalShift(0)
+      setMaxMenuWidth(null)
       return
     }
     const updateHorizontalShift = () => {
@@ -133,6 +135,7 @@ export const PermissionModeSelector = forwardRef<PermissionModeSelectorHandle, P
       const menuRect = menu.getBoundingClientRect()
       if (menuRect.width <= 0) {
         setHorizontalShift(0)
+        setMaxMenuWidth(null)
         return
       }
       // Find nearest horizontal clipping ancestor so menus inside drawers/side-panels never clip.
@@ -153,12 +156,16 @@ export const PermissionModeSelector = forwardRef<PermissionModeSelectorHandle, P
       }
       if (maxRight <= minLeft) {
         setHorizontalShift(0)
+        setMaxMenuWidth(null)
         return
       }
+      const availableWidth = Math.max(220, Math.floor(maxRight - minLeft))
+      setMaxMenuWidth(availableWidth < 340 ? availableWidth : null)
+      const effectiveWidth = Math.min(menuRect.width, availableWidth)
       // Compute unshifted menu horizontal bounds by subtracting any applied shift.
       setHorizontalShift((prevShift) => {
         const baseLeft = menuRect.left - prevShift
-        const baseRight = menuRect.right - prevShift
+        const baseRight = baseLeft + effectiveWidth
         let nextShift = 0
         if (baseLeft < minLeft) {
           nextShift = minLeft - baseLeft
@@ -448,6 +455,7 @@ export const PermissionModeSelector = forwardRef<PermissionModeSelectorHandle, P
             role="menu"
             style={{
               ...(menuPlacement !== 'bottom' && menuRoom ? { maxHeight: menuRoom } : {}),
+              ...(maxMenuWidth !== null ? { maxWidth: `${maxMenuWidth}px` } : {}),
               ...(horizontalShift !== 0 ? { transform: `translateX(${horizontalShift}px)` } : {}),
             }}
             className={`absolute ${menuAlignClass} ${menuPlacementClass} z-[var(--z-dropdown)] scrollbar-autohide w-[340px] max-w-[calc(100vw-24px)] overflow-y-auto ${COMPOSER_POPOVER}`}

@@ -464,6 +464,7 @@ const RESERVED_THEME_IDS = new Set([
   'state',
   'active',
   'assets',
+  'import-pack',
   'diy-session',
 ])
 

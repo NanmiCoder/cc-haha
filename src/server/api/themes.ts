@@ -23,6 +23,7 @@ import { themeDiyInputSchema, type ThemeDiyInput } from '../../tools/ThemeDiyToo
 import { THEME_DIY_SKILL_GUIDE } from '../../skills/bundled/themeDiy.js'
 import { ApiError, errorResponse } from '../middleware/errorHandler.js'
 import { themeService, type ThemeService } from '../services/themeService.js'
+import { exportSkinPackZip, importSkinPack, inspectSkinPack } from '../services/themeSkinPack.js'
 import type { CustomThemeVisuals, ThemeStateSnapshot } from '../services/themeSpec.js'
 import {
   BUILTIN_THEME_MASCOTS,
@@ -192,6 +193,62 @@ export async function handleThemesApi(
       return Response.json({ error: 'METHOD_NOT_ALLOWED' }, { status: 405 })
     }
 
+    if (sub === 'import-pack') {
+      if (req.method !== 'POST' || subAction) {
+        return Response.json({ error: 'METHOD_NOT_ALLOWED' }, { status: 405 })
+      }
+      const contentType = req.headers.get('content-type') ?? ''
+      let bytes: Uint8Array
+      let nameOverride: string | undefined
+      let idOverride: string | undefined
+      let activate = true
+      let dryRun = false
+      if (contentType.includes('multipart/form-data')) {
+        const form = await req.formData()
+        const file = form.get('file')
+        if (!(file instanceof File)) {
+          throw ApiError.badRequest('Multipart skin pack upload must include a "file" field.')
+        }
+        bytes = new Uint8Array(await file.arrayBuffer())
+        if (typeof form.get('name') === 'string' && String(form.get('name')).trim()) {
+          nameOverride = String(form.get('name')).trim()
+        }
+        if (typeof form.get('id') === 'string' && String(form.get('id')).trim()) {
+          idOverride = String(form.get('id')).trim()
+        }
+        if (form.get('activate') === 'false') activate = false
+        if (form.get('dryRun') === 'true') dryRun = true
+      } else if (contentType.includes('application/json')) {
+        const body = await readJsonObject(req)
+        if (typeof body.dataBase64 === 'string' && body.dataBase64.trim()) {
+          bytes = new Uint8Array(Buffer.from(body.dataBase64.trim(), 'base64'))
+        } else {
+          bytes = new TextEncoder().encode(JSON.stringify(body))
+        }
+        if (typeof body.name === 'string' && body.name.trim()) nameOverride = body.name.trim()
+        if (typeof body.id === 'string' && body.id.trim()) idOverride = body.id.trim()
+        if (body.activate === false) activate = false
+        if (body.dryRun === true) dryRun = true
+      } else {
+        bytes = new Uint8Array(await req.arrayBuffer())
+        const q = _url.searchParams
+        if (q.get('name')?.trim()) nameOverride = q.get('name')!.trim()
+        if (q.get('id')?.trim()) idOverride = q.get('id')!.trim()
+        if (q.get('activate') === 'false') activate = false
+        if (q.get('dryRun') === 'true') dryRun = true
+      }
+      if (dryRun) {
+        const preview = await inspectSkinPack(bytes, { name: nameOverride, id: idOverride, service })
+        return Response.json({ preview })
+      }
+      const imported = await importSkinPack(bytes, service, {
+        name: nameOverride,
+        id: idOverride,
+        activate,
+      })
+      return Response.json(imported, { status: 201 })
+    }
+
     if (sub === 'preview') {
       if (req.method !== 'POST') return Response.json({ error: 'METHOD_NOT_ALLOWED' }, { status: 405 })
       if (!subAction) {
@@ -329,6 +386,18 @@ export async function handleThemesApi(
     } catch {
       throw ApiError.badRequest('Invalid theme ID encoding')
     }
+    if (subAction === 'export-pack') {
+      if (req.method !== 'GET') return Response.json({ error: 'METHOD_NOT_ALLOWED' }, { status: 405 })
+      const pack = await exportSkinPackZip(themeId, service)
+      return new Response(Buffer.from(pack.bytes), {
+        headers: {
+          'Content-Type': 'application/zip',
+          'Content-Disposition': `attachment; filename="${pack.filename}"`,
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        },
+      })
+    }
     if (req.method === 'GET') {
       const theme = await service.getTheme(themeId)
       if (!theme) throw ApiError.notFound(`Custom theme not found: ${themeId}`)
@@ -457,6 +526,10 @@ export async function executeThemeDiyAction(
           id: input.id,
           name: input.name,
           description: input.description,
+          baseGround: input.baseGround,
+          terminalTokens: input.terminalTokens,
+          windowBackground: input.windowBackground,
+          visuals: input.visuals,
           activate: input.activate,
         })
         return {

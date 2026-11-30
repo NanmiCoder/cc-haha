@@ -3,6 +3,8 @@ import { act, render, screen, fireEvent, within } from '@testing-library/react'
 import { ThemeDiyStudio } from './ThemeDiyStudio'
 import { CustomThemeGallery } from './CustomThemeGallery'
 import { ThemeHeroMascot, ThemeVisualBackdrop } from './ThemeVisualBackdrop'
+import { ModelSelector } from '@/components/controls/ModelSelector'
+import { PermissionModeSelector } from '@/components/controls/PermissionModeSelector'
 import { paintCustomThemeOverlay } from '@/theme/customThemeRuntime'
 import { themesApi } from '@/api/themes'
 import { getDesktopHost } from '@/lib/desktopHost'
@@ -269,5 +271,299 @@ describe('ThemeDiyStudio', () => {
     act(() => {
       paintCustomThemeOverlay(null, { persistCache: false, notifyHost: false })
     })
+  })
+
+  it('copies external agent authoring prompt and opens rename dialog when importing a skin pack', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    })
+
+    const inspectSpy = vi.spyOn(themesApi, 'inspectSkinPack').mockResolvedValueOnce({
+      preview: {
+        format: 'zip',
+        name: 'External Agent Pack',
+        description: 'Built by Codex CLI',
+        baseGround: 'dark',
+        windowBackground: '#18121B',
+        swatch: {
+          sidebar: '#120D15',
+          background: '#18121B',
+          surface: '#241C28',
+          border: '#362A3C',
+          borderStrong: '#52405B',
+          text: '#F5ECF9',
+          mutedText: '#B7A7C0',
+          accent: '#D4A24C',
+        },
+        contrast: { passed: true, checkedPairs: 16, issues: [] },
+        bundledAssets: [
+          { slot: 'wallpaper', path: 'assets/bg.webp', mimeType: 'image/webp', sizeBytes: 42000 },
+        ],
+      },
+    })
+    const importSpy = vi.spyOn(themesApi, 'importSkinPack').mockResolvedValueOnce({
+      format: 'zip',
+      importedAssets: [{ slot: 'wallpaper', ref: 'asset:bg-1234', mimeType: 'image/webp', sizeBytes: 42000 }],
+      theme: {
+        schemaVersion: 1,
+        id: 'my-custom-name',
+        name: 'My Custom Name',
+        baseGround: 'dark',
+        tokens: { '--cc-bg': '#18121B' },
+        windowBackground: '#18121B',
+        swatch: {
+          sidebar: '#120D15',
+          background: '#18121B',
+          surface: '#241C28',
+          border: '#362A3C',
+          borderStrong: '#52405B',
+          text: '#F5ECF9',
+          mutedText: '#B7A7C0',
+          accent: '#D4A24C',
+        },
+        createdAt: '2026-11-30T00:00:00.000Z',
+        updatedAt: '2026-11-30T00:00:00.000Z',
+        compiledTokens: { '--cc-bg': '#18121B' },
+        contrast: { passed: true, checkedPairs: 16, issues: [] },
+      },
+      snapshot: {
+        themes: [],
+        state: { schemaVersion: 1, activeCustomThemeId: null, lightCustomThemeId: null, darkCustomThemeId: null },
+        preview: null,
+        canUndoPreview: false,
+        revision: 99,
+      },
+    })
+
+    render(<CustomThemeGallery selectedThemeId={null} onSelect={() => {}} />)
+
+    // Copy external agent prompt
+    fireEvent.click(screen.getByRole('button', { name: /Copy AI Authoring Prompt|复制 AI 制作提示词/i }))
+    expect(writeText).toHaveBeenCalledTimes(1)
+    expect(writeText.mock.calls[0]?.[0]).toContain('.cchaha-skin.zip')
+
+    // Select skin pack file -> opens preview & rename dialog -> confirms with custom name
+    const fileInput = screen.getByTestId('theme-pack-file-input') as HTMLInputElement
+    const fakeZip = new File(['PK\x03\x04'], 'external.cchaha-skin.zip', { type: 'application/zip' })
+    await act(async () => {
+      fireEvent.change(fileInput, { target: { files: [fakeZip] } })
+    })
+
+    const nameInput = screen.getByTestId('theme-pack-import-name-input') as HTMLInputElement
+    expect(nameInput.value).toBe('External Agent Pack')
+    fireEvent.change(nameInput, { target: { value: 'My Custom Name' } })
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /Import & Apply|确认导入并启用/i }))
+    })
+
+    expect(inspectSpy).toHaveBeenCalledTimes(1)
+    expect(importSpy).toHaveBeenCalledWith(fakeZip, { name: 'My Custom Name', activate: true })
+
+    inspectSpy.mockRestore()
+    importSpy.mockRestore()
+  })
+
+  it('opens standalone window before awaiting edit preview and respects preferWindow=false in CustomThemeGallery', async () => {
+    const sampleTheme = {
+      schemaVersion: 1 as const,
+      id: 'sample-edit-skin',
+      name: 'Sample Edit Skin',
+      baseGround: 'dark' as const,
+      tokens: { '--cc-bg': '#18121B' },
+      windowBackground: '#18121B',
+      swatch: {
+        sidebar: '#120D15',
+        background: '#18121B',
+        surface: '#241C28',
+        border: '#362A3C',
+        borderStrong: '#52405B',
+        text: '#F5ECF9',
+        mutedText: '#B7A7C0',
+        accent: '#D4A24C',
+      },
+      createdAt: '2026-11-30T00:00:00.000Z',
+      updatedAt: '2026-11-30T00:00:00.000Z',
+      compiledTokens: { '--cc-bg': '#18121B' },
+      contrast: { passed: true, checkedPairs: 16, issues: [] },
+    }
+    useCustomThemeStore.setState({ loaded: true, themes: [sampleTheme], studioOpen: false })
+
+    type PreviewResponse = Awaited<ReturnType<typeof themesApi.preview>>
+    let resolvePreview: ((value: PreviewResponse) => void) | null = null
+    const callOrder: string[] = []
+    const openWindowSpy = vi.spyOn(getDesktopHost().window, 'openThemeDiyWindow').mockImplementation(async () => {
+      callOrder.push('openWindow')
+    })
+    const previewSpy = vi.spyOn(themesApi, 'preview').mockImplementation(
+      () => new Promise<PreviewResponse>((resolve) => {
+        callOrder.push('preview')
+        resolvePreview = resolve
+      }),
+    )
+
+    // 1. Editing with default desktop preferWindow calls openThemeDiyWindow BEFORE awaiting preview
+    const openPromise = useCustomThemeStore.getState().openStudio({ editThemeId: sampleTheme.id })
+    expect(callOrder[0]).toBe('openWindow')
+    expect(openWindowSpy).toHaveBeenCalledTimes(1)
+    if (resolvePreview) {
+      ;(resolvePreview as (value: PreviewResponse) => void)({
+        draft: sampleTheme,
+        snapshot: {
+          themes: [sampleTheme],
+          state: { schemaVersion: 1, activeCustomThemeId: null, lightCustomThemeId: null, darkCustomThemeId: null },
+          preview: null,
+          canUndoPreview: false,
+          revision: 1,
+        },
+      })
+    }
+    await openPromise
+
+    // 2. CustomThemeGallery with preferWindow=false (H5 mode) opens in-page drawer instead of popup window
+    openWindowSpy.mockClear()
+    const createSessionSpy = vi.spyOn(themesApi, 'createDiySession').mockResolvedValue({
+      sessionId: 'side-h5-edit',
+      title: 'DIY',
+      workDir: '/tmp',
+      permissionMode: 'default',
+      ephemeral: true,
+    })
+    previewSpy.mockResolvedValueOnce({
+      draft: {
+        name: sampleTheme.name,
+        baseGround: sampleTheme.baseGround,
+        tokens: sampleTheme.tokens,
+        windowBackground: sampleTheme.windowBackground,
+        swatch: sampleTheme.swatch,
+        compiledTokens: sampleTheme.compiledTokens,
+        contrast: sampleTheme.contrast,
+        updatedAt: sampleTheme.updatedAt,
+      },
+      snapshot: {
+        themes: [sampleTheme],
+        state: { schemaVersion: 1, activeCustomThemeId: null, lightCustomThemeId: null, darkCustomThemeId: null },
+        preview: null,
+        canUndoPreview: false,
+        revision: 2,
+      },
+    })
+
+    render(<CustomThemeGallery preferWindow={false} selectedThemeId={null} onSelect={() => {}} />)
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /Edit in DIY Studio|继续 DIY 编辑/i }))
+    })
+    expect(openWindowSpy).not.toHaveBeenCalled()
+    expect(useCustomThemeStore.getState().studioOpen).toBe(true)
+
+    openWindowSpy.mockRestore()
+    previewSpy.mockRestore()
+    createSessionSpy.mockRestore()
+  })
+
+  it('shows Antigravity loading and login_required status in ModelSelector when includeAntigravity is true', () => {
+    useProviderStore.setState({
+      antigravityEnabled: true,
+      antigravityDiscovering: true,
+      antigravity: {
+        id: ANTIGRAVITY_ACP_PROVIDER_ID,
+        kind: 'acp',
+        status: 'unchecked',
+        models: [],
+      },
+    })
+    const { rerender } = render(<ModelSelector includeAntigravity />)
+    fireEvent.click(screen.getByRole('button'))
+    expect(screen.getByTestId('antigravity-models-loading')).toBeTruthy()
+
+    act(() => {
+      useProviderStore.setState({
+        antigravityEnabled: true,
+        antigravityDiscovering: false,
+        antigravity: {
+          id: ANTIGRAVITY_ACP_PROVIDER_ID,
+          kind: 'acp',
+          status: 'login_required',
+          models: [],
+        },
+      })
+    })
+    rerender(<ModelSelector includeAntigravity />)
+    expect(screen.getByText(/agy acp --login/i)).toBeTruthy()
+  })
+
+  it('renders ThemeHeroMascot fallback when an uploaded mascot asset cannot be loaded', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(null, { status: 404 }),
+    )
+    paintCustomThemeOverlay({
+      id: 'missing-hero-theme',
+      baseGround: 'dark',
+      windowBackground: '#18121B',
+      compiledTokens: { '--color-bg': '#18121B' },
+      visuals: {
+        mascot: { assetId: 'asset:missing-hero-1234', placement: 'hero' },
+      },
+    })
+
+    render(<ThemeHeroMascot fallback={<div data-testid="hero-brand-fallback">BrandSeal</div>} />)
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(screen.getByTestId('hero-brand-fallback')).toBeTruthy()
+    expect(screen.queryByTestId('theme-mascot-hero')).toBeNull()
+
+    act(() => {
+      paintCustomThemeOverlay(null)
+    })
+    fetchSpy.mockRestore()
+  })
+
+  it('clamps PermissionModeSelector maxWidth inside a narrow 320px clipping drawer', () => {
+    const { container } = render(
+      <div data-testid="narrow-drawer" style={{ overflowX: 'hidden', width: 320 }}>
+        <PermissionModeSelector value="default" onChange={() => {}} />
+      </div>,
+    )
+    const drawer = screen.getByTestId('narrow-drawer')
+    vi.spyOn(drawer, 'getBoundingClientRect').mockReturnValue({
+      x: 600,
+      y: 0,
+      top: 0,
+      left: 600,
+      right: 920,
+      bottom: 800,
+      width: 320,
+      height: 800,
+      toJSON: () => ({}),
+    })
+
+    const origGetComputedStyle = window.getComputedStyle
+    const styleSpy = vi.spyOn(window, 'getComputedStyle').mockImplementation((el) => {
+      if (el === drawer) {
+        return { overflowX: 'hidden' } as CSSStyleDeclaration
+      }
+      return origGetComputedStyle(el)
+    })
+
+    const trigger = container.querySelector('button')!
+    fireEvent.click(trigger)
+    const menu = screen.getByRole('menu')
+    vi.spyOn(menu, 'getBoundingClientRect').mockReturnValue({
+      x: 580,
+      y: 600,
+      top: 600,
+      left: 580,
+      right: 920,
+      bottom: 780,
+      width: 340,
+      height: 180,
+      toJSON: () => ({}),
+    })
+    fireEvent(window, new Event('resize'))
+
+    expect(menu.style.maxWidth).toBe('304px')
+    styleSpy.mockRestore()
   })
 })

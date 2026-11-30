@@ -1647,7 +1647,14 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
       data-testid="empty-session-hero"
       className={`flex flex-col items-center gap-2.5 text-center ${isMobileComposer ? 'max-w-[300px]' : 'mb-7 max-w-[600px]'}`}
     >
-      {hasHeroMascot ? <ThemeHeroMascot compact={isMobileComposer} /> : <BrandSeal size={isMobileComposer ? 'md' : 'lg'} />}
+      {hasHeroMascot ? (
+        <ThemeHeroMascot
+          compact={isMobileComposer}
+          fallback={<BrandSeal size={isMobileComposer ? 'md' : 'lg'} />}
+        />
+      ) : (
+        <BrandSeal size={isMobileComposer ? 'md' : 'lg'} />
+      )}
       <h1
         className={`mt-2 font-semibold leading-[1.3] tracking-tight text-[var(--color-text-primary)] ${
           isMobileComposer ? 'text-[22px]' : 'text-[26px]'

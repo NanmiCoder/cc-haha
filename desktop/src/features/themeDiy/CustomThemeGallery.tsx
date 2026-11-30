@@ -1,58 +1,70 @@
 import { useRef, useState } from 'react'
-import { Download, Palette, Trash2, Upload } from 'lucide-react'
-import type { CustomThemeItem } from '@/api/themes'
+import { Copy, Download, Palette, Trash2, Upload } from 'lucide-react'
+import { themesApi, type CustomThemeItem, type SkinPackInspectResult } from '@/api/themes'
 import { Badge } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
 import { IconButton } from '@/components/ui/IconButton'
 import { useTranslation } from '@/i18n'
 import { cx } from '@/lib/cx'
 import { useCustomThemeStore } from '@/stores/customThemeStore'
+import { useSettingsStore } from '@/stores/settingsStore'
 import { useUIStore } from '@/stores/uiStore'
+import { buildExternalSkinAuthoringPrompt } from '../../../../src/shared/themeSkinPackSpec'
+import { ThemePackImportDialog } from './ThemePackImportDialog'
 import { getBuiltinMascotUrl } from './themeVisualAssets'
 
 type CustomThemeGalleryProps = {
   groundFilter?: 'light' | 'dark'
   selectedThemeId: string | null
   onSelect: (themeId: string) => void
+  preferWindow?: boolean
 }
 
 export function CustomThemeGallery({
   groundFilter,
   selectedThemeId,
   onSelect,
+  preferWindow,
 }: CustomThemeGalleryProps) {
   const t = useTranslation()
+  const locale = useSettingsStore((s) => s.locale)
   const themes = useCustomThemeStore((s) => s.themes)
   const openStudio = useCustomThemeStore((s) => s.openStudio)
   const deleteCustomTheme = useCustomThemeStore((s) => s.deleteCustomTheme)
-  const importThemeJson = useCustomThemeStore((s) => s.importThemeJson)
+  const importThemePack = useCustomThemeStore((s) => s.importThemePack)
   const addToast = useUIStore((s) => s.addToast)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const [deletingId, setDeletingId] = useState<string | null>(null)
+  const [pendingImportFile, setPendingImportFile] = useState<File | null>(null)
+  const [pendingImportPreview, setPendingImportPreview] = useState<SkinPackInspectResult | null>(null)
+  const [importingPack, setImportingPack] = useState(false)
 
   const filtered = groundFilter
     ? themes.filter((item) => item.baseGround === groundFilter)
     : themes
 
-  const handleExport = (theme: CustomThemeItem) => {
-    const payload = {
-      schemaVersion: theme.schemaVersion,
-      id: theme.id,
-      name: theme.name,
-      ...(theme.description ? { description: theme.description } : {}),
-      baseGround: theme.baseGround,
-      tokens: theme.tokens,
-      ...(theme.terminalTokens ? { terminalTokens: theme.terminalTokens } : {}),
-      windowBackground: theme.windowBackground,
-      ...(theme.visuals ? { visuals: theme.visuals } : {}),
+  const handleCopyAgentSpec = async () => {
+    try {
+      const prompt = buildExternalSkinAuthoringPrompt(locale === 'en' ? 'en' : 'zh')
+      await navigator.clipboard.writeText(prompt)
+      addToast({ type: 'success', message: t('themeDiy.copiedAgentSpecToast') })
+    } catch {
+      addToast({ type: 'error', message: t('themeDiy.copyFailed') })
     }
-    const blob = new Blob([`${JSON.stringify(payload, null, 2)}\n`], { type: 'application/json' })
-    const url = URL.createObjectURL(blob)
-    const link = document.createElement('a')
-    link.href = url
-    link.download = `${theme.id}.theme.json`
-    link.click()
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
+
+  const handleExport = async (theme: CustomThemeItem) => {
+    try {
+      const { blob, filename } = await themesApi.exportSkinPack(theme.id)
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = filename
+      link.click()
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+    } catch (error) {
+      addToast({ type: 'error', message: error instanceof Error ? error.message : t('themeDiy.actionFailed') })
+    }
   }
 
   const handleDelete = async (theme: CustomThemeItem) => {
@@ -70,11 +82,26 @@ export function CustomThemeGallery({
   const handleImportFile = async (file: File | undefined) => {
     if (!file) return
     try {
-      const text = await file.text()
-      const imported = await importThemeJson(text)
+      const { preview } = await themesApi.inspectSkinPack(file)
+      setPendingImportFile(file)
+      setPendingImportPreview(preview)
+    } catch (error) {
+      addToast({ type: 'error', message: error instanceof Error ? error.message : t('themeDiy.importFailed') })
+    }
+  }
+
+  const handleConfirmImport = async (customName: string) => {
+    if (!pendingImportFile) return
+    setImportingPack(true)
+    try {
+      const imported = await importThemePack(pendingImportFile, { name: customName, activate: true })
+      setPendingImportFile(null)
+      setPendingImportPreview(null)
       addToast({ type: 'success', message: t('themeDiy.importedToast', { name: imported.name }) })
     } catch (error) {
       addToast({ type: 'error', message: error instanceof Error ? error.message : t('themeDiy.importFailed') })
+    } finally {
+      setImportingPack(false)
     }
   }
 
@@ -88,8 +115,9 @@ export function CustomThemeGallery({
           <input
             ref={fileInputRef}
             type="file"
-            accept="application/json,.json"
+            accept=".zip,.json,application/zip,application/json"
             className="hidden"
+            data-testid="theme-pack-file-input"
             onChange={(event) => {
               const file = event.target.files?.[0]
               event.target.value = ''
@@ -99,10 +127,18 @@ export function CustomThemeGallery({
           <Button
             size="xs"
             variant="ghost"
+            icon={<Copy className="h-3.5 w-3.5" strokeWidth={1.75} />}
+            onClick={() => void handleCopyAgentSpec()}
+          >
+            {t('themeDiy.copyAgentSpec')}
+          </Button>
+          <Button
+            size="xs"
+            variant="ghost"
             icon={<Upload className="h-3.5 w-3.5" strokeWidth={1.75} />}
             onClick={() => fileInputRef.current?.click()}
           >
-            {t('themeDiy.importJson')}
+            {t('themeDiy.importPack')}
           </Button>
         </div>
       </div>
@@ -186,14 +222,17 @@ export function CustomThemeGallery({
                       tone="muted"
                       icon={<Palette className="h-3 w-3" strokeWidth={1.75} />}
                       label={t('themeDiy.editTheme')}
-                      onClick={() => void openStudio({ editThemeId: item.id })}
+                      onClick={() => void openStudio({
+                        editThemeId: item.id,
+                        ...(preferWindow !== undefined ? { preferWindow } : {}),
+                      })}
                     />
                     <IconButton
                       size="2xs"
                       tone="muted"
                       icon={<Download className="h-3 w-3" strokeWidth={1.75} />}
-                      label={t('themeDiy.exportJson')}
-                      onClick={() => handleExport(item)}
+                      label={t('themeDiy.exportPack')}
+                      onClick={() => void handleExport(item)}
                     />
                     <IconButton
                       size="2xs"
@@ -211,6 +250,17 @@ export function CustomThemeGallery({
           })}
         </div>
       )}
+
+      <ThemePackImportDialog
+        open={Boolean(pendingImportPreview)}
+        preview={pendingImportPreview}
+        importing={importingPack}
+        onClose={() => {
+          setPendingImportFile(null)
+          setPendingImportPreview(null)
+        }}
+        onConfirm={handleConfirmImport}
+      />
     </div>
   )
 }

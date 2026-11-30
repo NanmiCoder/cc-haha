@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import {
   AlertTriangle,
   Check,
+  Copy,
   ExternalLink,
   Eye,
   EyeOff,
@@ -22,10 +23,14 @@ import { IconButton } from '@/components/ui/IconButton'
 import { Input } from '@/components/ui/Input'
 import { Spinner } from '@/components/ui/Spinner'
 import { useTranslation } from '@/i18n'
+import { useMobileViewport } from '@/hooks/useMobileViewport'
 import { getDesktopHost } from '@/lib/desktopHost'
+import { isDesktopRuntime } from '@/lib/desktopRuntime'
 import { useChatStore } from '@/stores/chatStore'
 import { useCustomThemeStore } from '@/stores/customThemeStore'
+import { useSettingsStore } from '@/stores/settingsStore'
 import { useUIStore } from '@/stores/uiStore'
+import { buildExternalSkinAuthoringPrompt } from '../../../../src/shared/themeSkinPackSpec'
 import { BUILTIN_MASCOT_URLS } from './themeVisualAssets'
 
 type ThemeDiyStudioProps = {
@@ -40,6 +45,8 @@ export function ThemeDiyStudio({
   onClose,
 }: ThemeDiyStudioProps) {
   const t = useTranslation()
+  const isMobileBrowser = useMobileViewport() && !isDesktopRuntime()
+  const locale = useSettingsStore((s) => s.locale)
   const diySessionId = useCustomThemeStore((s) => s.diySessionId)
   const diySessionLoading = useCustomThemeStore((s) => s.diySessionLoading)
   const diySessionError = useCustomThemeStore((s) => s.diySessionError)
@@ -141,6 +148,16 @@ export function ThemeDiyStudio({
     }
   }
 
+  const handleCopyAgentSpec = async () => {
+    try {
+      const prompt = buildExternalSkinAuthoringPrompt(locale === 'en' ? 'en' : 'zh')
+      await navigator.clipboard.writeText(prompt)
+      addToast({ type: 'success', message: t('themeDiy.copiedAgentSpecToast') })
+    } catch {
+      addToast({ type: 'error', message: t('themeDiy.copyFailed') })
+    }
+  }
+
   const handleUploadAsset = async (file: File | undefined) => {
     if (!file) return
     setBusyAction('upload')
@@ -206,6 +223,13 @@ export function ThemeDiyStudio({
           <IconButton
             size="sm"
             tone="muted"
+            icon={<Copy className="h-3.5 w-3.5" strokeWidth={1.75} />}
+            label={t('themeDiy.copyAgentSpec')}
+            onClick={() => void handleCopyAgentSpec()}
+          />
+          <IconButton
+            size="sm"
+            tone="muted"
             icon={<ImagePlus className="h-3.5 w-3.5" strokeWidth={1.75} />}
             label={t('themeDiy.uploadAsset')}
             disabled={busyAction === 'upload' || diySessionLoading}
@@ -219,7 +243,7 @@ export function ThemeDiyStudio({
             disabled={busyAction === 'restart' || diySessionLoading}
             onClick={() => void handleRestartChat()}
           />
-          {!standalone && (
+          {!standalone && !isMobileBrowser && (
             <IconButton
               size="sm"
               tone="muted"

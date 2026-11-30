@@ -131,6 +131,7 @@ export function H5GeneralSettings() {
         {themeDiyAvailable && (
           <SettingsBlock className="px-4 pb-4 pt-1">
             <CustomThemeGallery
+              preferWindow={false}
               groundFilter={followSystemTheme ? (isDarkTheme(theme) ? 'dark' : 'light') : undefined}
               selectedThemeId={
                 followSystemTheme

@@ -25,6 +25,8 @@ import { resolveDefaultRuntimeSelection, resolveProviderRuntimeModelId } from '@
 import { readAntigravityLastSelection, readLastComposerEngine } from '@/lib/antigravityPreferences'
 import { ANTIGRAVITY_ACP_DEFAULT_MODEL_ID, ANTIGRAVITY_ACP_PROVIDER_ID } from '@/constants/antigravityAcp'
 import { getDesktopHost } from '@/lib/desktopHost'
+import { isDesktopRuntime } from '@/lib/desktopRuntime'
+import { isTouchH5Document } from '@/lib/touchH5'
 import { isDarkTheme, type ThemeMode } from '@/types/settings'
 
 const THEME_DIY_PARENT_SENTINEL = '__theme_diy__'
@@ -68,6 +70,7 @@ type CustomThemeStore = {
   selectBuiltinTheme: (mode: ThemeMode) => Promise<void>
   deleteCustomTheme: (themeId: string) => Promise<void>
   importThemeJson: (rawJson: string) => Promise<CustomThemeItem>
+  importThemePack: (file: File, options?: { name?: string; id?: string; activate?: boolean }) => Promise<CustomThemeItem>
 }
 
 function resolveGroundBackgrounds(
@@ -339,43 +342,61 @@ export const useCustomThemeStore = create<CustomThemeStore>((set, get) => ({
   openStudio: async (options) => {
     const inStandaloneWindow = typeof window !== 'undefined' &&
       new URLSearchParams(window.location.search).get('themeDiyWindow') === '1'
-    const shouldOpenWindow = options?.preferWindow !== false && !inStandaloneWindow && !options?.initialPrompt?.trim()
+    const isMobileH5 = !isDesktopRuntime() && (
+      isTouchH5Document() ||
+      (typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(max-width: 767px)').matches)
+    )
+    const shouldOpenWindow = options?.preferWindow !== false &&
+      !inStandaloneWindow &&
+      !isMobileH5 &&
+      !options?.initialPrompt?.trim()
 
     if (!get().loaded) {
       void get().loadThemes()
     }
 
-    if (options?.editThemeId) {
-      const theme = get().themes.find((item) => item.id === options.editThemeId)
-      if (theme) {
-        try {
-          const { snapshot } = await themesApi.preview({
-            id: theme.id,
-            name: theme.name,
-            description: theme.description,
-            baseGround: theme.baseGround,
-            tokens: theme.tokens,
-            terminalTokens: theme.terminalTokens,
-            windowBackground: theme.windowBackground,
-            ...(theme.visuals ? { visuals: theme.visuals } : {}),
-          })
-          get().applySnapshot(snapshot)
-        } catch {
-          // Continue opening studio even if loading edit preview failed
-        }
+    const editTheme = options?.editThemeId
+      ? get().themes.find((item) => item.id === options.editThemeId)
+      : undefined
+    const seedEditPreview = async () => {
+      if (!editTheme) return
+      try {
+        const { snapshot } = await themesApi.preview({
+          id: editTheme.id,
+          name: editTheme.name,
+          description: editTheme.description,
+          baseGround: editTheme.baseGround,
+          tokens: editTheme.tokens,
+          terminalTokens: editTheme.terminalTokens,
+          windowBackground: editTheme.windowBackground,
+          ...(editTheme.visuals ? { visuals: editTheme.visuals } : {}),
+        })
+        get().applySnapshot(snapshot)
+      } catch {
+        // Continue opening studio even if loading edit preview failed
       }
     }
 
+    // Invoke openThemeDiyWindow BEFORE any network await so Web browsers preserve
+    // transient user activation for window.open().
     if (shouldOpenWindow) {
+      const openWindowPromise = getDesktopHost().window.openThemeDiyWindow()
+      const previewPromise = seedEditPreview()
       try {
-        await getDesktopHost().window.openThemeDiyWindow()
+        await openWindowPromise
+        await previewPromise
         if (get().studioOpen) {
           get().closeStudio()
         }
         return
       } catch {
+        await previewPromise
         // Fall back to in-page drawer when standalone window is unavailable or blocked
       }
+    } else {
+      await seedEditPreview()
     }
 
     set({ studioOpen: true })
@@ -529,6 +550,18 @@ export const useCustomThemeStore = create<CustomThemeStore>((set, get) => ({
       ...(visuals ? { visuals } : {}),
       activate: true,
     })
+    get().applySnapshot(snapshot)
+    return theme
+  },
+
+  importThemePack: async (file, options) => {
+    const { theme, snapshot } = await themesApi.importSkinPack(file, options)
+    const ui = useUIStore.getState()
+    const importedMode: ThemeMode = theme.baseGround === 'dark' ? 'dark' : 'white'
+    if (options?.activate !== false && ui.followSystemTheme && ui.theme !== importedMode) {
+      ui.setFollowSystemTheme(false)
+      ui.setTheme(importedMode)
+    }
     get().applySnapshot(snapshot)
     return theme
   },

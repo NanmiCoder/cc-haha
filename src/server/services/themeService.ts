@@ -45,7 +45,7 @@ export type UploadedThemeAsset = {
   createdAt: string
 }
 
-function detectImageFormat(bytes: Uint8Array): { ext: 'png' | 'jpg' | 'webp'; mimeType: 'image/png' | 'image/jpeg' | 'image/webp' } | null {
+export function detectThemeImageFormat(bytes: Uint8Array): { ext: 'png' | 'jpg' | 'webp'; mimeType: 'image/png' | 'image/jpeg' | 'image/webp' } | null {
   if (bytes.length < 12) return null
   if (
     bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47 &&
@@ -314,6 +314,10 @@ export class ThemeService {
       : sanitizeCustomThemeVisuals(input.visuals)
     const name = (input.name ?? baseDraft?.name ?? 'Untitled DIY Theme').trim()
     const description = input.description !== undefined ? input.description : baseDraft?.description
+    const inheritedWindowBackground = input.patch && baseDraft && baseDraft.windowBackground !== baseDraft.tokens['--cc-bg']
+      ? baseDraft.windowBackground
+      : undefined
+    const effectiveWindowBackground = input.windowBackground ?? inheritedWindowBackground
 
     const validation = validateThemeInput({
       id: input.id ?? baseDraft?.id,
@@ -322,7 +326,7 @@ export class ThemeService {
       baseGround,
       tokens: mergedTokens,
       terminalTokens: Object.keys(mergedTerminalTokens).length > 0 ? mergedTerminalTokens : undefined,
-      windowBackground: input.windowBackground,
+      windowBackground: effectiveWindowBackground,
       visuals: mergedVisuals,
     })
     if (!validation.valid) {
@@ -333,7 +337,7 @@ export class ThemeService {
       baseGround,
       tokens: validation.sanitizedTokens,
       terminalTokens: validation.sanitizedTerminalTokens,
-      windowBackground: input.windowBackground,
+      windowBackground: effectiveWindowBackground,
       visuals: mergedVisuals,
     })
 
@@ -443,23 +447,38 @@ export class ThemeService {
     })
   }
 
-  async commitPreview(options?: { id?: string; name?: string; description?: string; activate?: boolean }): Promise<{
+  async commitPreview(options?: {
+    id?: string
+    name?: string
+    description?: string
+    baseGround?: ThemeBaseGround
+    terminalTokens?: Record<string, string>
+    windowBackground?: string
+    visuals?: CustomThemeVisuals
+    activate?: boolean
+  }): Promise<{
     theme: CustomThemeDefinition & { compiledTokens: Record<string, string>; contrast: ReturnType<typeof compileCustomTheme>['contrast'] }
     snapshot: ThemeStateSnapshot
   }> {
     if (!this.previewDraft) {
       throw ApiError.badRequest('No active theme preview draft to save.')
     }
+    const mergedTerminalTokens = options?.terminalTokens
+      ? { ...(this.previewDraft.terminalTokens ?? {}), ...options.terminalTokens }
+      : this.previewDraft.terminalTokens
+    const mergedVisuals = options?.visuals !== undefined
+      ? mergeCustomThemeVisuals(this.previewDraft.visuals, options.visuals)
+      : this.previewDraft.visuals
     return this.saveTheme(
       {
         id: options?.id ?? this.previewDraft.id,
         name: options?.name?.trim() || this.previewDraft.name,
         description: options?.description ?? this.previewDraft.description,
-        baseGround: this.previewDraft.baseGround,
+        baseGround: options?.baseGround ?? this.previewDraft.baseGround,
         tokens: this.previewDraft.tokens,
-        terminalTokens: this.previewDraft.terminalTokens,
-        windowBackground: this.previewDraft.windowBackground,
-        visuals: this.previewDraft.visuals,
+        terminalTokens: mergedTerminalTokens && Object.keys(mergedTerminalTokens).length > 0 ? mergedTerminalTokens : undefined,
+        windowBackground: options?.windowBackground ?? this.previewDraft.windowBackground,
+        visuals: mergedVisuals,
       },
       { activate: options?.activate ?? true, clearPreview: true },
     )
@@ -570,7 +589,7 @@ export class ThemeService {
     if (bytes.byteLength === 0 || bytes.byteLength > MAX_THEME_ASSET_BYTES) {
       throw ApiError.badRequest(`Theme asset must be between 1 byte and ${MAX_THEME_ASSET_BYTES} bytes (4 MB).`)
     }
-    const detected = detectImageFormat(bytes)
+    const detected = detectThemeImageFormat(bytes)
     if (!detected) {
       throw ApiError.badRequest('Unsupported image format. Only PNG, JPEG, and WebP images are supported.')
     }

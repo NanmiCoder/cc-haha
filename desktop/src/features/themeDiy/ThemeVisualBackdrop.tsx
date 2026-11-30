@@ -1,4 +1,4 @@
-import type { CSSProperties } from 'react'
+import { useEffect, useState, type CSSProperties, type ReactNode } from 'react'
 import { useAppliedCustomThemeVisuals, useResolvedThemeAssetUrl } from './themeVisualAssets'
 import type { ThemeMascotScale, ThemeWallpaperPosition } from '../../../../src/shared/themeVisualCatalog'
 
@@ -156,7 +156,13 @@ export function ThemeVisualBackdrop({
   )
 }
 
-export function ThemeHeroMascot({ compact = false }: { compact?: boolean }) {
+export function ThemeHeroMascot({
+  compact = false,
+  fallback = null,
+}: {
+  compact?: boolean
+  fallback?: ReactNode
+}) {
   const visuals = useAppliedCustomThemeVisuals()
   const mascot = visuals?.mascot ?? null
   const showHero = Boolean(
@@ -164,8 +170,15 @@ export function ThemeHeroMascot({ compact = false }: { compact?: boolean }) {
     (mascot.placement === undefined || mascot.placement === 'hero' || mascot.placement === 'both'),
   )
   const heroUrl = useResolvedThemeAssetUrl(showHero ? mascot?.assetId : null)
+  const [imgFailed, setImgFailed] = useState(false)
 
-  if (!showHero || !heroUrl || !mascot) return null
+  useEffect(() => {
+    setImgFailed(false)
+  }, [heroUrl])
+
+  if (!showHero || !heroUrl || !mascot || imgFailed) {
+    return fallback ? <>{fallback}</> : null
+  }
 
   const height = compact
     ? Math.round(HERO_MASCOT_HEIGHT[mascot.scale ?? 'md'] * 0.72)
@@ -187,6 +200,7 @@ export function ThemeHeroMascot({ compact = false }: { compact?: boolean }) {
         src={heroUrl}
         alt=""
         draggable={false}
+        onError={() => setImgFailed(true)}
         style={{ height }}
         className="relative w-auto object-contain drop-shadow-[0_12px_24px_rgba(var(--cc-scrim-rgb),0.22)]"
       />

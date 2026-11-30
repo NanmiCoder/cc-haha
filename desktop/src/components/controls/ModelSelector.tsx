@@ -1072,10 +1072,11 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     />
   )
 
-  const antigravityLoadingModels = isAntigravityLocked &&
+  const showAntigravityStatus = isAntigravityLocked || shouldIncludeAntigravity
+  const antigravityLoadingModels = showAntigravityStatus &&
     antigravityChoice.models.length === 0 &&
     (antigravityDiscovering || antigravity?.status === 'unchecked')
-  const antigravityNotice = isAntigravityLocked && !antigravityLoadingModels && antigravity && antigravity.status !== 'ready' && antigravity.status !== 'unchecked'
+  const antigravityNotice = showAntigravityStatus && !antigravityLoadingModels && antigravity && antigravity.status !== 'ready' && antigravity.status !== 'unchecked'
     ? t(`settings.providers.antigravity.status.${antigravity.status}`, { command: ANTIGRAVITY_ACP_LOGIN_COMMAND })
     : null
   const hasVisibleModels = isRuntimeScoped
