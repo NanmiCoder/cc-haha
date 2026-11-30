@@ -26,7 +26,7 @@ export function ThemeDiyApp() {
         ])
         if (cancelled) return
         setReady(true)
-        await useCustomThemeStore.getState().openStudio()
+        await useCustomThemeStore.getState().openStudio({ preferWindow: false })
       } catch (err) {
         if (!cancelled) {
           setError(err instanceof Error ? err.message : String(err))

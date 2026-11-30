@@ -21,13 +21,56 @@ import {
   type CustomThemeDefinition,
   type CustomThemeDraft,
   type CustomThemeInput,
+  type CustomThemeVisuals,
   type ThemeBaseGround,
   type ThemeStateSnapshot,
 } from './themeSpec.js'
+import {
+  THEME_ASSET_ID_RE,
+  mergeCustomThemeVisuals,
+  sanitizeCustomThemeVisuals,
+} from '../../shared/themeVisualCatalog.js'
 import { ApiError } from '../middleware/errorHandler.js'
 
 const MAX_UNDO_HISTORY = 25
 const STATE_FILENAME = 'state.json'
+const ASSETS_DIRNAME = 'assets'
+const MAX_THEME_ASSET_BYTES = 4 * 1024 * 1024
+
+export type UploadedThemeAsset = {
+  id: string
+  ref: string
+  mimeType: 'image/png' | 'image/jpeg' | 'image/webp'
+  sizeBytes: number
+  createdAt: string
+}
+
+export function detectThemeImageFormat(bytes: Uint8Array): { ext: 'png' | 'jpg' | 'webp'; mimeType: 'image/png' | 'image/jpeg' | 'image/webp' } | null {
+  if (bytes.length < 12) return null
+  if (
+    bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47 &&
+    bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a
+  ) {
+    return { ext: 'png', mimeType: 'image/png' }
+  }
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return { ext: 'jpg', mimeType: 'image/jpeg' }
+  }
+  if (
+    bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+    bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50
+  ) {
+    return { ext: 'webp', mimeType: 'image/webp' }
+  }
+  return null
+}
+
+function mimeForExt(ext: string): 'image/png' | 'image/jpeg' | 'image/webp' | null {
+  if (ext === '.png') return 'image/png'
+  if (ext === '.jpg' || ext === '.jpeg') return 'image/jpeg'
+  if (ext === '.webp') return 'image/webp'
+  return null
+}
 
 type ThemeChangeListener = (snapshot: ThemeStateSnapshot) => void
 
@@ -51,6 +94,10 @@ export class ThemeService {
 
   private getThemesDir(): string {
     return this.customDirOverride ?? path.join(getClaudeConfigHomeDir(), 'themes')
+  }
+
+  private getAssetsDir(): string {
+    return path.join(this.getThemesDir(), ASSETS_DIRNAME)
   }
 
   private getStatePath(): string {
@@ -157,11 +204,13 @@ export class ThemeService {
           windowBackground: parsed.windowBackground,
         })
         if (!validation.valid) continue
+        const sanitizedVisuals = sanitizeCustomThemeVisuals(parsed.visuals)
         const compiled = compileCustomTheme({
           baseGround,
           tokens: validation.sanitizedTokens,
           terminalTokens: validation.sanitizedTerminalTokens,
           windowBackground: parsed.windowBackground,
+          visuals: sanitizedVisuals,
         })
         result.push({
           schemaVersion: CUSTOM_THEME_SCHEMA_VERSION,
@@ -172,6 +221,7 @@ export class ThemeService {
           tokens: compiled.tokens,
           ...(Object.keys(compiled.terminalTokens).length > 0 ? { terminalTokens: compiled.terminalTokens } : {}),
           windowBackground: compiled.windowBackground,
+          ...(compiled.visuals ? { visuals: compiled.visuals } : {}),
           swatch: compiled.swatch,
           createdAt: typeof parsed.createdAt === 'string' ? parsed.createdAt : new Date().toISOString(),
           updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
@@ -238,6 +288,7 @@ export class ThemeService {
     tokens?: Record<string, string>
     terminalTokens?: Record<string, string>
     windowBackground?: string
+    visuals?: CustomThemeVisuals
     patch?: boolean
   }): Promise<{ draft: CustomThemeDraft; snapshot: ThemeStateSnapshot }> {
     const activeState = await this.getState()
@@ -258,8 +309,15 @@ export class ThemeService {
       ...(baseDraft?.terminalTokens ?? {}),
       ...(input.terminalTokens ?? {}),
     }
+    const mergedVisuals = input.patch
+      ? mergeCustomThemeVisuals(baseDraft?.visuals, input.visuals)
+      : sanitizeCustomThemeVisuals(input.visuals)
     const name = (input.name ?? baseDraft?.name ?? 'Untitled DIY Theme').trim()
     const description = input.description !== undefined ? input.description : baseDraft?.description
+    const inheritedWindowBackground = input.patch && baseDraft && baseDraft.windowBackground !== baseDraft.tokens['--cc-bg']
+      ? baseDraft.windowBackground
+      : undefined
+    const effectiveWindowBackground = input.windowBackground ?? inheritedWindowBackground
 
     const validation = validateThemeInput({
       id: input.id ?? baseDraft?.id,
@@ -268,7 +326,8 @@ export class ThemeService {
       baseGround,
       tokens: mergedTokens,
       terminalTokens: Object.keys(mergedTerminalTokens).length > 0 ? mergedTerminalTokens : undefined,
-      windowBackground: input.windowBackground,
+      windowBackground: effectiveWindowBackground,
+      visuals: mergedVisuals,
     })
     if (!validation.valid) {
       throw ApiError.badRequest(validation.errors.join('; '))
@@ -278,7 +337,8 @@ export class ThemeService {
       baseGround,
       tokens: validation.sanitizedTokens,
       terminalTokens: validation.sanitizedTerminalTokens,
-      windowBackground: input.windowBackground,
+      windowBackground: effectiveWindowBackground,
+      visuals: mergedVisuals,
     })
 
     const nextDraft: CustomThemeDraft = {
@@ -289,6 +349,7 @@ export class ThemeService {
       tokens: compiled.tokens,
       ...(Object.keys(compiled.terminalTokens).length > 0 ? { terminalTokens: compiled.terminalTokens } : {}),
       windowBackground: compiled.windowBackground,
+      ...(compiled.visuals ? { visuals: compiled.visuals } : {}),
       swatch: compiled.swatch,
       compiledTokens: compiled.compiledTokens,
       contrast: compiled.contrast,
@@ -335,11 +396,13 @@ export class ThemeService {
 
       const id = normalizeThemeId(input.id?.trim() || input.name)
       const existing = await this.getTheme(id)
+      const sanitizedVisuals = sanitizeCustomThemeVisuals(input.visuals)
       const compiled = compileCustomTheme({
         baseGround: input.baseGround,
         tokens: validation.sanitizedTokens,
         terminalTokens: validation.sanitizedTerminalTokens,
         windowBackground: input.windowBackground,
+        visuals: sanitizedVisuals,
       })
 
       const now = new Date().toISOString()
@@ -352,6 +415,7 @@ export class ThemeService {
         tokens: compiled.tokens,
         ...(Object.keys(compiled.terminalTokens).length > 0 ? { terminalTokens: compiled.terminalTokens } : {}),
         windowBackground: compiled.windowBackground,
+        ...(compiled.visuals ? { visuals: compiled.visuals } : {}),
         swatch: compiled.swatch,
         createdAt: existing?.createdAt ?? now,
         updatedAt: now,
@@ -383,22 +447,38 @@ export class ThemeService {
     })
   }
 
-  async commitPreview(options?: { id?: string; name?: string; description?: string; activate?: boolean }): Promise<{
+  async commitPreview(options?: {
+    id?: string
+    name?: string
+    description?: string
+    baseGround?: ThemeBaseGround
+    terminalTokens?: Record<string, string>
+    windowBackground?: string
+    visuals?: CustomThemeVisuals
+    activate?: boolean
+  }): Promise<{
     theme: CustomThemeDefinition & { compiledTokens: Record<string, string>; contrast: ReturnType<typeof compileCustomTheme>['contrast'] }
     snapshot: ThemeStateSnapshot
   }> {
     if (!this.previewDraft) {
       throw ApiError.badRequest('No active theme preview draft to save.')
     }
+    const mergedTerminalTokens = options?.terminalTokens
+      ? { ...(this.previewDraft.terminalTokens ?? {}), ...options.terminalTokens }
+      : this.previewDraft.terminalTokens
+    const mergedVisuals = options?.visuals !== undefined
+      ? mergeCustomThemeVisuals(this.previewDraft.visuals, options.visuals)
+      : this.previewDraft.visuals
     return this.saveTheme(
       {
         id: options?.id ?? this.previewDraft.id,
         name: options?.name?.trim() || this.previewDraft.name,
         description: options?.description ?? this.previewDraft.description,
-        baseGround: this.previewDraft.baseGround,
+        baseGround: options?.baseGround ?? this.previewDraft.baseGround,
         tokens: this.previewDraft.tokens,
-        terminalTokens: this.previewDraft.terminalTokens,
-        windowBackground: this.previewDraft.windowBackground,
+        terminalTokens: mergedTerminalTokens && Object.keys(mergedTerminalTokens).length > 0 ? mergedTerminalTokens : undefined,
+        windowBackground: options?.windowBackground ?? this.previewDraft.windowBackground,
+        visuals: mergedVisuals,
       },
       { activate: options?.activate ?? true, clearPreview: true },
     )
@@ -466,6 +546,107 @@ export class ThemeService {
       })
       return this.notifyListeners()
     })
+  }
+
+  async listAssets(): Promise<UploadedThemeAsset[]> {
+    const dir = this.getAssetsDir()
+    let entries: string[]
+    try {
+      entries = await fs.readdir(dir)
+    } catch {
+      return []
+    }
+    const assets: UploadedThemeAsset[] = []
+    for (const file of entries) {
+      if (file.endsWith('.tmp')) continue
+      const ext = path.extname(file).toLowerCase()
+      const mimeType = mimeForExt(ext)
+      if (!mimeType) continue
+      const id = path.basename(file, ext)
+      if (!THEME_ASSET_ID_RE.test(id)) continue
+      try {
+        const stat = await fs.stat(path.join(dir, file))
+        if (!stat.isFile()) continue
+        assets.push({
+          id,
+          ref: `asset:${id}`,
+          mimeType,
+          sizeBytes: stat.size,
+          createdAt: stat.mtime.toISOString(),
+        })
+      } catch {
+        // Ignore unreadable entries
+      }
+    }
+    assets.sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    return assets
+  }
+
+  async saveAsset(
+    bytes: Uint8Array,
+    options?: { name?: string },
+  ): Promise<UploadedThemeAsset> {
+    if (bytes.byteLength === 0 || bytes.byteLength > MAX_THEME_ASSET_BYTES) {
+      throw ApiError.badRequest(`Theme asset must be between 1 byte and ${MAX_THEME_ASSET_BYTES} bytes (4 MB).`)
+    }
+    const detected = detectThemeImageFormat(bytes)
+    if (!detected) {
+      throw ApiError.badRequest('Unsupported image format. Only PNG, JPEG, and WebP images are supported.')
+    }
+    const stem = (options?.name ?? 'skin')
+      .replace(/\.[^.]+$/, '')
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, '-')
+      .replace(/-+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 28)
+    const suffix = crypto.randomBytes(4).toString('hex')
+    const id = `${stem || 'skin'}-${suffix}`
+    const dir = this.getAssetsDir()
+    await fs.mkdir(dir, { recursive: true })
+    const filePath = path.join(dir, `${id}.${detected.ext}`)
+    const tempPath = `${filePath}.${process.pid}.${crypto.randomUUID()}.tmp`
+    await fs.writeFile(tempPath, bytes)
+    await fs.rename(tempPath, filePath)
+    return {
+      id,
+      ref: `asset:${id}`,
+      mimeType: detected.mimeType,
+      sizeBytes: bytes.byteLength,
+      createdAt: new Date().toISOString(),
+    }
+  }
+
+  async readAsset(assetId: string): Promise<{ bytes: Uint8Array; mimeType: 'image/png' | 'image/jpeg' | 'image/webp' } | null> {
+    const trimmed = assetId.trim()
+    if (!THEME_ASSET_ID_RE.test(trimmed)) return null
+    const dir = this.getAssetsDir()
+    for (const [ext, mimeType] of [['webp', 'image/webp'], ['png', 'image/png'], ['jpg', 'image/jpeg']] as const) {
+      const candidate = path.join(dir, `${trimmed}.${ext}`)
+      try {
+        const bytes = await fs.readFile(candidate)
+        return { bytes: new Uint8Array(bytes), mimeType }
+      } catch {
+        // Try next supported extension
+      }
+    }
+    return null
+  }
+
+  async deleteAsset(assetId: string): Promise<boolean> {
+    const trimmed = assetId.trim()
+    if (!THEME_ASSET_ID_RE.test(trimmed)) return false
+    const dir = this.getAssetsDir()
+    let removed = false
+    for (const ext of ['webp', 'png', 'jpg'] as const) {
+      try {
+        await fs.unlink(path.join(dir, `${trimmed}.${ext}`))
+        removed = true
+      } catch {
+        // Ignore missing extension
+      }
+    }
+    return removed
   }
 }
 

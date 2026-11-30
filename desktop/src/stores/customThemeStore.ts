@@ -4,8 +4,11 @@ import {
   type CustomThemeActiveState,
   type CustomThemeDraft,
   type CustomThemeItem,
+  type CustomThemeVisuals,
   type ThemeStateSnapshot,
+  type UploadedThemeAsset,
 } from '@/api/themes'
+import { sanitizeCustomThemeVisuals } from '../../../src/shared/themeVisualCatalog'
 import {
   paintCustomThemeOverlay,
   type CustomThemeOverlay,
@@ -19,7 +22,11 @@ import { useSettingsStore } from '@/stores/settingsStore'
 import { useProviderStore } from '@/stores/providerStore'
 import { registerSideChatSession, unregisterSideChatSession } from '@/lib/sideChatSessions'
 import { resolveDefaultRuntimeSelection, resolveProviderRuntimeModelId } from '@/lib/runtimeSelection'
-import { ANTIGRAVITY_ACP_PROVIDER_ID } from '@/constants/antigravityAcp'
+import { readAntigravityLastSelection, readLastComposerEngine } from '@/lib/antigravityPreferences'
+import { ANTIGRAVITY_ACP_DEFAULT_MODEL_ID, ANTIGRAVITY_ACP_PROVIDER_ID } from '@/constants/antigravityAcp'
+import { getDesktopHost } from '@/lib/desktopHost'
+import { isDesktopRuntime } from '@/lib/desktopRuntime'
+import { isTouchH5Document } from '@/lib/touchH5'
 import { isDarkTheme, type ThemeMode } from '@/types/settings'
 
 const THEME_DIY_PARENT_SENTINEL = '__theme_diy__'
@@ -45,12 +52,14 @@ type CustomThemeStore = {
   diySessionLoading: boolean
   diySessionError: string | null
   overlayRevision: number
+  uploadedAssets: UploadedThemeAsset[]
 
   loadThemes: () => Promise<void>
+  uploadThemeAsset: (file: File) => Promise<UploadedThemeAsset>
   applySnapshot: (snapshot: ThemeStateSnapshot) => void
   syncAppliedOverlay: () => void
   setPreviewEnabled: (enabled: boolean) => void
-  openStudio: (options?: { editThemeId?: string; initialPrompt?: string }) => Promise<void>
+  openStudio: (options?: { editThemeId?: string; initialPrompt?: string; preferWindow?: boolean }) => Promise<void>
   closeStudio: () => void
   disposeDiySession: () => Promise<void>
   resetDiySession: () => Promise<void>
@@ -61,6 +70,7 @@ type CustomThemeStore = {
   selectBuiltinTheme: (mode: ThemeMode) => Promise<void>
   deleteCustomTheme: (themeId: string) => Promise<void>
   importThemeJson: (rawJson: string) => Promise<CustomThemeItem>
+  importThemePack: (file: File, options?: { name?: string; id?: string; activate?: boolean }) => Promise<CustomThemeItem>
 }
 
 function resolveGroundBackgrounds(
@@ -92,6 +102,7 @@ function resolveEffectiveOverlay(store: {
       windowBackground: store.preview.windowBackground,
       lightBackground: store.preview.baseGround === 'light' ? store.preview.windowBackground : grounds.lightBackground,
       darkBackground: store.preview.baseGround === 'dark' ? store.preview.windowBackground : grounds.darkBackground,
+      ...(store.preview.visuals ? { visuals: store.preview.visuals } : {}),
     }
   }
 
@@ -110,6 +121,7 @@ function resolveEffectiveOverlay(store: {
     windowBackground: found.windowBackground,
     lightBackground: found.baseGround === 'light' ? found.windowBackground : grounds.lightBackground,
     darkBackground: found.baseGround === 'dark' ? found.windowBackground : grounds.darkBackground,
+    ...(found.visuals ? { visuals: found.visuals } : {}),
   }
 }
 
@@ -140,13 +152,40 @@ let creatingSessionPromise: Promise<string> | null = null
 function resolveThemeDiyRuntimeSelection() {
   const settings = useSettingsStore.getState()
   const providers = useProviderStore.getState()
+  const antigravity = providers.antigravity
+  const antigravityAvailable = Boolean(
+    antigravity &&
+    antigravity.status !== 'not_installed' &&
+    providers.antigravityEnabled,
+  )
   const selection = resolveDefaultRuntimeSelection(
     providers.activeId,
     settings.activeProviderName,
     providers.providers,
     settings.currentModel?.id,
   )
-  // ThemeDiyTool runs over the desktop CLI session bridge; Antigravity ACP does not expose it.
+  const prefersAntigravity = selection.providerId === ANTIGRAVITY_ACP_PROVIDER_ID || readLastComposerEngine() === 'antigravity'
+  if (antigravityAvailable && prefersAntigravity) {
+    const saved = readAntigravityLastSelection()
+    const availableIds = new Set((antigravity?.models ?? []).map((model) => model.id))
+    const savedValid = saved && (availableIds.size === 0 || availableIds.has(saved.modelId)) ? saved : null
+    const modelId =
+      savedValid?.modelId ||
+      antigravity?.currentModelId ||
+      antigravity?.models[0]?.id ||
+      ANTIGRAVITY_ACP_DEFAULT_MODEL_ID
+    const modelInfo = antigravity?.models.find((model) => model.id === modelId)
+    const supported = modelInfo?.supportedReasoningEfforts
+    const rawEffort = savedValid?.effortLevel ?? modelInfo?.defaultReasoningEffort ?? antigravity?.currentEffortLevel
+    const effortLevel = rawEffort && (!supported || supported.includes(rawEffort))
+      ? rawEffort
+      : supported?.[0]
+    return {
+      providerId: ANTIGRAVITY_ACP_PROVIDER_ID,
+      modelId,
+      ...(effortLevel ? { effortLevel } : {}),
+    }
+  }
   if (selection.providerId === ANTIGRAVITY_ACP_PROVIDER_ID) {
     const fallbackProvider = providers.providers.find((provider) => provider.id !== ANTIGRAVITY_ACP_PROVIDER_ID)
     if (fallbackProvider) {
@@ -231,6 +270,7 @@ export const useCustomThemeStore = create<CustomThemeStore>((set, get) => ({
   diySessionLoading: false,
   diySessionError: null,
   overlayRevision: 0,
+  uploadedAssets: [],
 
   loadThemes: async () => {
     if (get().loading) return
@@ -238,10 +278,22 @@ export const useCustomThemeStore = create<CustomThemeStore>((set, get) => ({
     try {
       const snapshot = await themesApi.getAll()
       get().applySnapshot(snapshot)
-      set({ loaded: true, loading: false })
+      set({
+        loaded: true,
+        loading: false,
+        ...(Array.isArray(snapshot.uploadedAssets) ? { uploadedAssets: snapshot.uploadedAssets } : {}),
+      })
     } catch {
       set({ loading: false })
     }
+  },
+
+  uploadThemeAsset: async (file) => {
+    const { asset } = await themesApi.uploadAsset(file)
+    set((s) => ({
+      uploadedAssets: [asset, ...s.uploadedAssets.filter((item) => item.id !== asset.id)],
+    }))
+    return asset
   },
 
   applySnapshot: (snapshot) => {
@@ -288,27 +340,68 @@ export const useCustomThemeStore = create<CustomThemeStore>((set, get) => ({
   },
 
   openStudio: async (options) => {
-    set({ studioOpen: true })
+    const inStandaloneWindow = typeof window !== 'undefined' &&
+      new URLSearchParams(window.location.search).get('themeDiyWindow') === '1'
+    const isMobileH5 = !isDesktopRuntime() && (
+      isTouchH5Document() ||
+      (typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(max-width: 767px)').matches)
+    )
+    const shouldOpenWindow = options?.preferWindow !== false &&
+      !inStandaloneWindow &&
+      !isMobileH5 &&
+      !options?.initialPrompt?.trim()
+
     if (!get().loaded) {
       void get().loadThemes()
     }
+
+    const editTheme = options?.editThemeId
+      ? get().themes.find((item) => item.id === options.editThemeId)
+      : undefined
+    const seedEditPreview = async () => {
+      if (!editTheme) return
+      try {
+        const { snapshot } = await themesApi.preview({
+          id: editTheme.id,
+          name: editTheme.name,
+          description: editTheme.description,
+          baseGround: editTheme.baseGround,
+          tokens: editTheme.tokens,
+          terminalTokens: editTheme.terminalTokens,
+          windowBackground: editTheme.windowBackground,
+          ...(editTheme.visuals ? { visuals: editTheme.visuals } : {}),
+        })
+        get().applySnapshot(snapshot)
+      } catch {
+        // Continue opening studio even if loading edit preview failed
+      }
+    }
+
+    // Invoke openThemeDiyWindow BEFORE any network await so Web browsers preserve
+    // transient user activation for window.open().
+    if (shouldOpenWindow) {
+      const openWindowPromise = getDesktopHost().window.openThemeDiyWindow()
+      const previewPromise = seedEditPreview()
+      try {
+        await openWindowPromise
+        await previewPromise
+        if (get().studioOpen) {
+          get().closeStudio()
+        }
+        return
+      } catch {
+        await previewPromise
+        // Fall back to in-page drawer when standalone window is unavailable or blocked
+      }
+    } else {
+      await seedEditPreview()
+    }
+
+    set({ studioOpen: true })
     try {
       const sessionId = await ensureDiySessionInternal(get, set)
-      if (options?.editThemeId) {
-        const theme = get().themes.find((item) => item.id === options.editThemeId)
-        if (theme) {
-          const { snapshot } = await themesApi.preview({
-            id: theme.id,
-            name: theme.name,
-            description: theme.description,
-            baseGround: theme.baseGround,
-            tokens: theme.tokens,
-            terminalTokens: theme.terminalTokens,
-            windowBackground: theme.windowBackground,
-          })
-          get().applySnapshot(snapshot)
-        }
-      }
       if (options?.initialPrompt?.trim()) {
         useChatStore.getState().queueComposerPrefill(sessionId, {
           text: options.initialPrompt.trim(),
@@ -445,6 +538,7 @@ export const useCustomThemeStore = create<CustomThemeStore>((set, get) => ({
     const terminalTokens = (parsed.terminalTokens && typeof parsed.terminalTokens === 'object' && !Array.isArray(parsed.terminalTokens))
       ? parsed.terminalTokens as Record<string, string>
       : undefined
+    const visuals: CustomThemeVisuals | undefined = sanitizeCustomThemeVisuals(parsed.visuals)
     const { theme, snapshot } = await themesApi.createTheme({
       id: typeof parsed.id === 'string' ? parsed.id : undefined,
       name: parsed.name.trim(),
@@ -453,8 +547,21 @@ export const useCustomThemeStore = create<CustomThemeStore>((set, get) => ({
       tokens,
       terminalTokens,
       windowBackground: typeof parsed.windowBackground === 'string' ? parsed.windowBackground : undefined,
+      ...(visuals ? { visuals } : {}),
       activate: true,
     })
+    get().applySnapshot(snapshot)
+    return theme
+  },
+
+  importThemePack: async (file, options) => {
+    const { theme, snapshot } = await themesApi.importSkinPack(file, options)
+    const ui = useUIStore.getState()
+    const importedMode: ThemeMode = theme.baseGround === 'dark' ? 'dark' : 'white'
+    if (options?.activate !== false && ui.followSystemTheme && ui.theme !== importedMode) {
+      ui.setFollowSystemTheme(false)
+      ui.setTheme(importedMode)
+    }
     get().applySnapshot(snapshot)
     return theme
   },

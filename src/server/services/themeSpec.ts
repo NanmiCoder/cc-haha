@@ -6,6 +6,14 @@
  * without touching application CSS or injecting arbitrary rules.
  */
 
+import {
+  RADIUS_STYLE_TOKENS,
+  sanitizeCustomThemeVisuals,
+  type CustomThemeVisuals,
+} from '../../shared/themeVisualCatalog.js'
+
+export type { CustomThemeVisuals }
+
 export const CUSTOM_THEME_SCHEMA_VERSION = 1 as const
 
 export type ThemeBaseGround = 'light' | 'dark'
@@ -48,6 +56,7 @@ export type CustomThemeDefinition = {
   tokens: Record<string, string>
   terminalTokens?: Record<string, string>
   windowBackground: string
+  visuals?: CustomThemeVisuals
   swatch: CustomThemeSwatch
   createdAt: string
   updatedAt: string
@@ -61,6 +70,7 @@ export type CustomThemeDraft = {
   tokens: Record<string, string>
   terminalTokens?: Record<string, string>
   windowBackground: string
+  visuals?: CustomThemeVisuals
   swatch: CustomThemeSwatch
   compiledTokens: Record<string, string>
   contrast: ContrastAuditReport
@@ -75,6 +85,7 @@ export type CustomThemeInput = {
   tokens: Record<string, string>
   terminalTokens?: Record<string, string>
   windowBackground?: string
+  visuals?: CustomThemeVisuals
 }
 
 export type CustomThemeActiveState = {
@@ -93,6 +104,7 @@ export type CompiledCustomTheme = {
   terminalTokens: Record<string, string>
   compiledTokens: Record<string, string>
   windowBackground: string
+  visuals?: CustomThemeVisuals
   swatch: CustomThemeSwatch
   contrast: ContrastAuditReport
 }
@@ -374,18 +386,29 @@ export const ALLOWED_TERMINAL_TOKENS = new Set<string>([
   '--color-terminal-ansi-bright-white',
 ])
 
+const RADIUS_TOKENS = new Set<string>([
+  '--radius-sm',
+  '--radius-md',
+  '--radius-lg',
+  '--radius-xl',
+  '--radius-card',
+  '--radius-control',
+])
+
 export const ALLOWED_THEME_TOKENS = new Set<string>([
   ...Object.keys(BUILTIN_LIGHT_SOURCE_TOKENS),
   ...V6C_CHROME_TOKENS,
   ...GLASS_AND_SURFACE_TOKENS,
   ...SYNTAX_TOKENS,
   ...ALLOWED_TERMINAL_TOKENS,
+  ...RADIUS_TOKENS,
 ])
 
 const HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/
 const HEX6_RE = /^#[0-9a-fA-F]{6}$/
 const RGB_FUNC_RE = /^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*(0|1|0?\.\d+))?\s*\)$/i
 const RGB_TRIPLET_RE = /^\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})\s*$/
+const SAFE_RADIUS_RE = /^(?:0|[1-9]\d{0,1}(?:\.\d{1,2})?px)$/i
 const FORBIDDEN_CSS_CHARS_RE = /[;{}<>\\]|\/\*|\*\/|url\s*\(|@import|expression\s*\(|javascript:|[\r\n]/i
 const SAFE_SHADOW_RE = /^(?:none|(?:(?:inset\s+)?(?:-?\d+(?:\.\d+)?(?:px|rem|em)?\s+){2,4}(?:#[0-9a-fA-F]{3,8}|rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\)))(?:\s*,\s*(?:(?:inset\s+)?(?:-?\d+(?:\.\d+)?(?:px|rem|em)?\s+){2,4}(?:#[0-9a-fA-F]{3,8}|rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\))))*)$/i
 const SAFE_GRADIENT_RE = /^(?:linear-gradient|radial-gradient)\([0-9a-zA-Z#(),.%\s-]+\)$/i
@@ -427,6 +450,10 @@ export function isValidThemeTokenValue(key: string, value: string): boolean {
     return isValidColorValue(trimmed) || SAFE_GRADIENT_RE.test(trimmed)
   }
 
+  if (RADIUS_TOKENS.has(key)) {
+    return SAFE_RADIUS_RE.test(trimmed)
+  }
+
   return isValidColorValue(trimmed)
 }
 
@@ -436,6 +463,8 @@ const RESERVED_THEME_IDS = new Set([
   'preview',
   'state',
   'active',
+  'assets',
+  'import-pack',
   'diy-session',
 ])
 
@@ -651,10 +680,12 @@ export function compileCustomTheme(input: {
   tokens: Record<string, string>
   terminalTokens?: Record<string, string>
   windowBackground?: string
+  visuals?: CustomThemeVisuals
 }): CompiledCustomTheme {
   const base = input.baseGround === 'dark' ? BUILTIN_DARK_SOURCE_TOKENS : BUILTIN_LIGHT_SOURCE_TOKENS
   const explicit = { ...input.tokens }
   const terminalTokens = { ...(input.terminalTokens ?? {}) }
+  const visuals = sanitizeCustomThemeVisuals(input.visuals)
   const compiled: Record<string, string> = { ...base, ...explicit }
 
   // 1. Keep paper synced with bg when only --cc-bg was customized
@@ -773,17 +804,30 @@ export function compileCustomTheme(input: {
   const isDark = input.baseGround === 'dark'
   const glassSurfaceBase = isDark ? s2Rgb : resolvedPaper
   const dialogSurfaceBase = isDark ? resolvedS1 : resolvedPaper
+  const hasWallpaper = Boolean(visuals?.wallpaper)
+  const surfaceAlpha = visuals?.chrome?.surfaceOpacity ?? (hasWallpaper ? 0.90 : 0.98)
+  const composerAlpha = visuals?.chrome?.surfaceOpacity !== undefined
+    ? Math.max(0.78, Math.min(0.98, visuals.chrome.surfaceOpacity))
+    : (hasWallpaper ? 0.88 : 0.96)
+  const sidebarAlpha = visuals?.chrome?.surfaceOpacity !== undefined
+    ? Math.max(0.78, Math.min(0.96, visuals.chrome.surfaceOpacity - 0.02))
+    : (hasWallpaper ? 0.86 : 0.94)
   if (!explicit['--color-surface-glass']) {
-    compiled['--color-surface-glass'] = `rgba(${toRgbTriplet(glassSurfaceBase)}, 0.98)`
+    compiled['--color-surface-glass'] = `rgba(${toRgbTriplet(glassSurfaceBase)}, ${surfaceAlpha.toFixed(2)})`
   }
   if (!explicit['--color-surface-dialog-glass']) {
     compiled['--color-surface-dialog-glass'] = `rgba(${toRgbTriplet(dialogSurfaceBase)}, 0.97)`
   }
   if (!explicit['--color-surface-composer-glass']) {
-    compiled['--color-surface-composer-glass'] = `rgba(${toRgbTriplet(isDark ? s2Rgb : resolvedPaper)}, 0.96)`
+    compiled['--color-surface-composer-glass'] = `rgba(${toRgbTriplet(isDark ? s2Rgb : resolvedPaper)}, ${composerAlpha.toFixed(2)})`
   }
   if (!explicit['--color-sidebar-glass']) {
-    compiled['--color-sidebar-glass'] = `rgba(${toRgbTriplet(s0Rgb)}, 0.94)`
+    compiled['--color-sidebar-glass'] = `rgba(${toRgbTriplet(s0Rgb)}, ${sidebarAlpha.toFixed(2)})`
+  }
+  if (visuals?.chrome?.radiusStyle && visuals.chrome.radiusStyle !== 'balanced') {
+    for (const [k, v] of Object.entries(RADIUS_STYLE_TOKENS[visuals.chrome.radiusStyle])) {
+      if (!explicit[k]) compiled[k] = v
+    }
   }
   if (!explicit['--color-surface-glass-border']) {
     compiled['--color-surface-glass-border'] = isDark
@@ -869,6 +913,7 @@ export function compileCustomTheme(input: {
     terminalTokens,
     compiledTokens: compiled,
     windowBackground,
+    ...(visuals ? { visuals } : {}),
     swatch,
     contrast,
   }

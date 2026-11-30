@@ -2460,4 +2460,77 @@ describe('controlled runtime pickers outside the composer', () => {
     expect(catalogSpy).toHaveBeenCalledTimes(2)
     expect(useProviderStore.getState().officialCatalogs['openai-official']).toEqual(liveModels)
   })
+
+  it('includes Antigravity alongside other providers when includeAntigravity is enabled without locking out switching back', async () => {
+    useSettingsStore.setState({
+      locale: 'en',
+      availableModels: [
+        { id: 'deepseek-chat', name: 'DeepSeek Chat', description: 'Main', context: '128k' },
+      ],
+      currentModel: { id: 'deepseek-chat', name: 'DeepSeek Chat', description: 'Main', context: '128k' },
+      activeProviderName: 'DeepSeek',
+    })
+    useProviderStore.setState({
+      providers: [
+        {
+          id: 'deepseek-1',
+          name: 'DeepSeek',
+          presetId: 'deepseek',
+          baseUrl: 'https://api.deepseek.com',
+          apiKey: 'sk-test',
+          apiFormat: 'anthropic',
+          models: { main: 'deepseek-chat', haiku: 'deepseek-chat', sonnet: 'deepseek-chat', opus: 'deepseek-chat' },
+        },
+      ],
+      activeId: 'deepseek-1',
+      hasLoadedProviders: true,
+      isLoading: false,
+      antigravityEnabled: true,
+      antigravity: {
+        id: 'antigravity-acp',
+        kind: 'acp',
+        status: 'ready',
+        currentModelId: 'gemini-4-neon',
+        currentEffortLevel: 'high',
+        models: [
+          {
+            id: 'gemini-4-neon',
+            name: 'Gemini 4 Neon',
+            supportedReasoningEfforts: ['low', 'medium', 'high'],
+            defaultReasoningEffort: 'high',
+          },
+        ],
+      },
+    })
+    useSessionRuntimeStore.getState().setSelection('side-theme-1', {
+      providerId: 'deepseek-1',
+      modelId: 'deepseek-chat',
+    })
+    const onRuntimeSelectionChange = vi.fn()
+    render(
+      <ModelSelector
+        runtimeKey="side-theme-1"
+        includeAntigravity
+        onRuntimeSelectionChange={onRuntimeSelectionChange}
+      />,
+    )
+
+    await clickByRole(/deepseek-chat/i)
+    const dropdown = within(screen.getByTestId('model-selector-dropdown'))
+    expect(dropdown.getByRole('button', { name: /Gemini 4 Neon/ })).toBeInTheDocument()
+    expect(dropdown.getByRole('button', { name: /deepseek-chat/ })).toBeInTheDocument()
+
+    // Select Antigravity model
+    fireEvent.click(dropdown.getByRole('button', { name: /Gemini 4 Neon/ }))
+    expect(onRuntimeSelectionChange).toHaveBeenLastCalledWith(expect.objectContaining({
+      providerId: 'antigravity-acp',
+      modelId: 'gemini-4-neon',
+    }))
+
+    // Reopen while still unlocked: DeepSeek remains selectable so user can switch back before sending
+    await clickByRole(/Gemini 4 Neon/)
+    const reopened = within(screen.getByTestId('model-selector-dropdown'))
+    expect(reopened.getByRole('button', { name: /deepseek-chat/ })).toBeInTheDocument()
+    expect(reopened.getByRole('button', { name: /Gemini 4 Neon/ })).toBeInTheDocument()
+  })
 })

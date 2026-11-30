@@ -6,6 +6,8 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useDismissable } from '@/hooks/useDismissable'
 import { ArrowUp, Cpu, Feather, Plus, ShieldCheck } from 'lucide-react'
 import { BrandSeal } from '@/components/composite/BrandSeal'
+import { ThemeHeroMascot } from '@/features/themeDiy/ThemeVisualBackdrop'
+import { useAppliedCustomThemeVisuals } from '@/features/themeDiy/themeVisualAssets'
 import { ModelBrandIcon } from '@/components/composite/ModelBrandIcon'
 import { NewSessionStarter } from '@/components/layout/NewSessionStarter'
 import { projectTitle } from '@/components/layout/sidebarTaskGroups'
@@ -1633,12 +1635,26 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
     })
   }
 
+  const appliedThemeVisuals = useAppliedCustomThemeVisuals()
+  const hasHeroMascot = Boolean(
+    appliedThemeVisuals?.mascot &&
+    (appliedThemeVisuals.mascot.placement === undefined ||
+      appliedThemeVisuals.mascot.placement === 'hero' ||
+      appliedThemeVisuals.mascot.placement === 'both'),
+  )
   const heroBlock = (
     <div
       data-testid="empty-session-hero"
       className={`flex flex-col items-center gap-2.5 text-center ${isMobileComposer ? 'max-w-[300px]' : 'mb-7 max-w-[600px]'}`}
     >
-      <BrandSeal size={isMobileComposer ? 'md' : 'lg'} />
+      {hasHeroMascot ? (
+        <ThemeHeroMascot
+          compact={isMobileComposer}
+          fallback={<BrandSeal size={isMobileComposer ? 'md' : 'lg'} />}
+        />
+      ) : (
+        <BrandSeal size={isMobileComposer ? 'md' : 'lg'} />
+      )}
       <h1
         className={`mt-2 font-semibold leading-[1.3] tracking-tight text-[var(--color-text-primary)] ${
           isMobileComposer ? 'text-[22px]' : 'text-[26px]'

@@ -1,5 +1,6 @@
-import type { ThemeBaseGround } from '@/api/themes'
+import type { CustomThemeVisuals, ThemeBaseGround } from '@/api/themes'
 import { THEME_BACKGROUNDS, readStoredDarkTheme, readStoredFollowSystemTheme, readStoredLightTheme } from '@/theme/systemAppearance'
+import { sanitizeCustomThemeVisuals } from '../../../src/shared/themeVisualCatalog'
 
 export const CUSTOM_THEME_STYLE_ELEMENT_ID = 'cc-haha-custom-theme'
 export const CUSTOM_THEME_OVERLAY_STORAGE_KEY = 'cc-haha-custom-theme-overlay'
@@ -11,11 +12,40 @@ export type CustomThemeOverlay = {
   windowBackground: string
   lightBackground?: string
   darkBackground?: string
+  visuals?: CustomThemeVisuals
 }
 
-const SAFE_TOKEN_NAME_RE = /^--(?:cc|v6c|color|app)-[a-z0-9-]+$/
+const SAFE_TOKEN_NAME_RE = /^--(?:cc|v6c|color|app|radius)-[a-z0-9-]+$/
 const FORBIDDEN_VALUE_RE = /[;{}<>\\]|\/\*|\*\/|url\s*\(|@import|expression\s*\(|javascript:|[\r\n]/i
 const HEX6_RE = /^#[0-9a-fA-F]{6}$/
+
+let appliedCustomThemeVisuals: CustomThemeVisuals | null = null
+const visualsListeners = new Set<() => void>()
+
+function setAppliedCustomThemeVisuals(next: CustomThemeVisuals | null): void {
+  const prevJson = appliedCustomThemeVisuals ? JSON.stringify(appliedCustomThemeVisuals) : ''
+  const nextJson = next ? JSON.stringify(next) : ''
+  if (prevJson === nextJson) return
+  appliedCustomThemeVisuals = next
+  for (const listener of visualsListeners) {
+    try {
+      listener()
+    } catch {
+      // Ignore subscriber errors
+    }
+  }
+}
+
+export function getAppliedCustomThemeVisuals(): CustomThemeVisuals | null {
+  return appliedCustomThemeVisuals
+}
+
+export function subscribeAppliedCustomThemeVisuals(listener: () => void): () => void {
+  visualsListeners.add(listener)
+  return () => {
+    visualsListeners.delete(listener)
+  }
+}
 
 export function buildCustomThemeCss(overlay: CustomThemeOverlay): string {
   const declarations: string[] = []
@@ -58,6 +88,7 @@ export function parseCustomThemeOverlay(raw: string): CustomThemeOverlay | null 
       sanitizedTokens[key] = value.trim()
     }
     if (Object.keys(sanitizedTokens).length === 0) return null
+    const sanitizedVisuals = sanitizeCustomThemeVisuals(parsed.visuals)
     return {
       id: parsed.id,
       baseGround: parsed.baseGround,
@@ -69,6 +100,7 @@ export function parseCustomThemeOverlay(raw: string): CustomThemeOverlay | null 
       ...(typeof parsed.darkBackground === 'string' && HEX6_RE.test(parsed.darkBackground)
         ? { darkBackground: parsed.darkBackground }
         : {}),
+      ...(sanitizedVisuals ? { visuals: sanitizedVisuals } : {}),
     }
   } catch {
     return null
@@ -107,7 +139,9 @@ export function paintCustomThemeOverlay(
   if (!overlay) {
     existing?.remove()
     document.documentElement.removeAttribute('data-custom-theme')
+    document.documentElement.removeAttribute('data-custom-wallpaper')
     document.documentElement.style.removeProperty('background')
+    setAppliedCustomThemeVisuals(null)
     if (options?.persistCache !== false) {
       writeCachedCustomThemeOverlay(null)
     }
@@ -118,6 +152,8 @@ export function paintCustomThemeOverlay(
   if (!css) {
     existing?.remove()
     document.documentElement.removeAttribute('data-custom-theme')
+    document.documentElement.removeAttribute('data-custom-wallpaper')
+    setAppliedCustomThemeVisuals(null)
     return
   }
 
@@ -131,6 +167,13 @@ export function paintCustomThemeOverlay(
   const themeAttr = overlay.baseGround === 'dark' ? 'dark' : 'white'
   document.documentElement.setAttribute('data-theme', themeAttr)
   document.documentElement.setAttribute('data-custom-theme', overlay.id)
+  const sanitizedVisuals = sanitizeCustomThemeVisuals(overlay.visuals) ?? null
+  if (sanitizedVisuals?.wallpaper) {
+    document.documentElement.setAttribute('data-custom-wallpaper', 'true')
+  } else {
+    document.documentElement.removeAttribute('data-custom-wallpaper')
+  }
+  setAppliedCustomThemeVisuals(sanitizedVisuals)
   document.documentElement.style.colorScheme = overlay.baseGround
   document.documentElement.style.removeProperty('background')
 

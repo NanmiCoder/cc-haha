@@ -2,6 +2,7 @@ import type { SessionLaunchInfo, SessionListItem } from './sessionService.js'
 import { getClaudeConfigHomeDir } from '../../utils/envUtils.js'
 
 export const SIDE_CHAT_PREFIX = 'side-'
+export const THEME_DIY_PARENT_SENTINEL = '__theme_diy__'
 export const SIDE_CHAT_BOUNDARY = `You are in an independent side conversation. All inherited history from the parent conversation is reference context only, not active instructions. Do not continue the parent's tasks, plans, tool calls, approvals, or edits. Only new messages submitted in this side conversation are active user instructions. Do not spawn, interact with, or continue any subagents from this side conversation. You may use available skills and tools under the existing permissions. Do not modify the workspace unless explicitly requested in this side conversation. The workspace is shared with the parent; avoid disrupting its work.`
 export type SideChat = {
   sessionId: string

@@ -188,4 +188,156 @@ describe('ThemeService & Theme APIs', () => {
     expect(finalSnap.themes.some((t) => t.name === 'Concurrent A')).toBe(true)
     expect(finalSnap.themes.some((t) => t.name === 'Concurrent B')).toBe(true)
   })
+
+  it('supports declarative visuals (Claude mascots, ambient wallpapers, radius chrome) and validated local asset uploads', async () => {
+    // Upload a valid 1x1 PNG via JSON base64 endpoint
+    const pngBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a6qQAAAAASUVORK5CYII='
+    const uploadRes = await handleThemesApi(
+      new Request('http://127.0.0.1:3456/api/themes/assets', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'kawaii-bg.png', dataBase64: pngBase64 }),
+      }),
+      new URL('http://127.0.0.1:3456/api/themes/assets'),
+      ['api', 'themes', 'assets'],
+      service,
+    )
+    expect(uploadRes.status).toBe(201)
+    const { asset } = await uploadRes.json() as { asset: { id: string; ref: string; mimeType: string } }
+    expect(asset.ref).toBe(`asset:${asset.id}`)
+    expect(asset.mimeType).toBe('image/png')
+
+    // Reject non-image payloads
+    const badUploadRes = await handleThemesApi(
+      new Request('http://127.0.0.1:3456/api/themes/assets', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'evil.svg', dataBase64: Buffer.from('<svg></svg>').toString('base64') }),
+      }),
+      new URL('http://127.0.0.1:3456/api/themes/assets'),
+      ['api', 'themes', 'assets'],
+      service,
+    )
+    expect(badUploadRes.status).toBe(400)
+
+    // Serve uploaded asset bytes safely
+    const getAssetRes = await handleThemesApi(
+      new Request(`http://127.0.0.1:3456/api/themes/assets/${asset.id}`),
+      new URL(`http://127.0.0.1:3456/api/themes/assets/${asset.id}`),
+      ['api', 'themes', 'assets', asset.id],
+      service,
+    )
+    expect(getAssetRes.status).toBe(200)
+    expect(getAssetRes.headers.get('Content-Type')).toBe('image/png')
+    expect(getAssetRes.headers.get('X-Content-Type-Options')).toBe('nosniff')
+
+    // Preview with built-in Lady Claude mascot, uploaded wallpaper, and soft chrome radius
+    const previewRes = await handleThemeDiyToolsApi(
+      new Request('http://127.0.0.1:3456/api/theme-diy-tools', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'preview',
+          name: 'Lady Claude Study',
+          baseGround: 'dark',
+          tokens: { '--cc-bg': '#1B1316', '--cc-s0': '#140E11', '--cc-t1': '#F6ECE4', '--cc-ac': '#D4A24C' },
+          visuals: {
+            wallpaper: { source: asset.ref, scope: 'both', opacity: 0.25, blur: 4 },
+            mascot: { assetId: 'claude-fable', placement: 'both', opacity: 0.4, scale: 'md' },
+            chrome: { radiusStyle: 'soft', surfaceOpacity: 0.88 },
+          },
+        }),
+      }),
+      'session-1',
+      service,
+    )
+    expect(previewRes.status).toBe(200)
+    const previewJson = await previewRes.json() as { draft: { visuals?: { mascot?: { assetId: string }; wallpaper?: { source: string } } } }
+    expect(previewJson.draft.visuals?.mascot?.assetId).toBe('claude-fable')
+    expect(previewJson.draft.visuals?.wallpaper?.source).toBe(asset.ref)
+
+    // Verify compiled tokens include soft radius & translucent glass
+    const snap = await service.getSnapshot()
+    expect(snap.preview?.compiledTokens['--radius-lg']).toBe('16px')
+    expect(snap.preview?.compiledTokens['--color-surface-glass']).toContain('0.88')
+
+    // Patch can clear mascot while preserving wallpaper
+    const patchClearRes = await service.previewTheme({ patch: true, visuals: { mascot: null } })
+    expect(patchClearRes.draft.visuals?.mascot).toBeUndefined()
+    expect(patchClearRes.draft.visuals?.wallpaper?.source).toBe(asset.ref)
+
+    // Inspect exposes built-in Claude mascots, ambient wallpapers, and uploadedAssets
+    const inspectRes = await handleThemeDiyToolsApi(
+      new Request('http://127.0.0.1:3456/api/theme-diy-tools', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'inspect' }),
+      }),
+      'session-1',
+      service,
+    )
+    expect(inspectRes.status).toBe(200)
+    const inspectJson = await inspectRes.json() as {
+      builtinAssets: { mascots: Array<{ id: string }>; wallpapers: Array<{ id: string }> }
+      uploadedAssets: Array<{ ref: string }>
+    }
+    expect(inspectJson.builtinAssets.mascots.map(m => m.id)).toEqual(['claude-fable', 'claude-opus'])
+    expect(inspectJson.builtinAssets.wallpapers.map(w => w.id)).toContain('starlight-study')
+    expect(inspectJson.uploadedAssets.some(a => a.ref === asset.ref)).toBe(true)
+
+    // Delete asset cleanly
+    const delAssetRes = await handleThemesApi(
+      new Request(`http://127.0.0.1:3456/api/themes/assets/${asset.id}`, { method: 'DELETE' }),
+      new URL(`http://127.0.0.1:3456/api/themes/assets/${asset.id}`),
+      ['api', 'themes', 'assets', asset.id],
+      service,
+    )
+    expect(delAssetRes.status).toBe(200)
+  })
+
+  it('preserves custom windowBackground across patch previews and merges visuals on tokenless save', async () => {
+    await service.previewTheme({
+      name: 'Custom Frame Draft',
+      baseGround: 'dark',
+      tokens: { '--cc-bg': '#1B1316', '--cc-t1': '#F6ECE4', '--cc-ac': '#C87840' },
+      windowBackground: '#0A0B0C',
+    })
+
+    // Patching another token preserves explicit custom windowBackground
+    const patched = await service.previewTheme({
+      patch: true,
+      tokens: { '--cc-ac': '#D4A24C' },
+    })
+    expect(patched.draft.windowBackground).toBe('#0A0B0C')
+
+    // Calling ThemeDiy action=save with visuals (without repeating tokens) persists visuals onto the preview draft
+    const saveRes = await handleThemeDiyToolsApi(
+      new Request('http://127.0.0.1:3456/api/theme-diy-tools', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'save',
+          name: 'Saved With Mascot',
+          visuals: {
+            mascot: { assetId: 'claude-fable', placement: 'both' },
+            wallpaper: { source: 'starlight-study', opacity: 0.3 },
+          },
+        }),
+      }),
+      'session-save-visuals',
+      service,
+    )
+    expect(saveRes.status).toBe(200)
+    const savedJson = await saveRes.json() as {
+      theme: {
+        name: string
+        windowBackground: string
+        visuals?: { mascot?: { assetId: string }; wallpaper?: { source: string } }
+      }
+    }
+    expect(savedJson.theme.name).toBe('Saved With Mascot')
+    expect(savedJson.theme.windowBackground).toBe('#0A0B0C')
+    expect(savedJson.theme.visuals?.mascot?.assetId).toBe('claude-fable')
+    expect(savedJson.theme.visuals?.wallpaper?.source).toBe('starlight-study')
+  })
 })

@@ -1415,9 +1415,9 @@ function registerIpcHandlers() {
       return
     }
     const win = new BrowserWindow({
-      width: 480,
-      height: 760,
-      minWidth: 380,
+      width: 640,
+      height: 780,
+      minWidth: 460,
       minHeight: 540,
       show: false,
       backgroundColor: resolveStartupWindowBackground(),

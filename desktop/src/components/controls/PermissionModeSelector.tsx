@@ -1,5 +1,5 @@
 import { useSideChatStore } from '@/stores/sideChatStore'
-import { forwardRef, useState, useRef, useEffect, useCallback, useId, useImperativeHandle } from 'react'
+import { forwardRef, useState, useRef, useEffect, useLayoutEffect, useCallback, useId, useImperativeHandle } from 'react'
 import DOMPurify from 'dompurify'
 import { Check, ChevronDown, CirclePlay, DraftingCompass, Folder, Gavel, ShieldCheck, Zap, type LucideIcon } from 'lucide-react'
 import { useDismissable } from '@/hooks/useDismissable'
@@ -116,10 +116,74 @@ export const PermissionModeSelector = forwardRef<PermissionModeSelectorHandle, P
   const ref = useRef<HTMLDivElement>(null)
   const menuRef = useRef<HTMLDivElement | null>(null)
   const [roomRef, menuRoom, roomSide] = useRoomAbove<HTMLDivElement>({ allowBelow: menuPlacement !== 'bottom' })
+  const [horizontalShift, setHorizontalShift] = useState(0)
+  const [maxMenuWidth, setMaxMenuWidth] = useState<number | null>(null)
   const setDesktopMenuRef = useCallback((node: HTMLDivElement | null) => {
     menuRef.current = node
     roomRef(node)
   }, [roomRef])
+
+  useLayoutEffect(() => {
+    if (!open || isMobile) {
+      setHorizontalShift(0)
+      setMaxMenuWidth(null)
+      return
+    }
+    const updateHorizontalShift = () => {
+      const menu = menuRef.current
+      if (!menu) return
+      const menuRect = menu.getBoundingClientRect()
+      if (menuRect.width <= 0) {
+        setHorizontalShift(0)
+        setMaxMenuWidth(null)
+        return
+      }
+      // Find nearest horizontal clipping ancestor so menus inside drawers/side-panels never clip.
+      let minLeft = 8
+      let maxRight = (window.innerWidth || document.documentElement.clientWidth || 0) - 8
+      let parent = menu.parentElement
+      while (parent && parent !== document.body && parent !== document.documentElement) {
+        const style = window.getComputedStyle(parent)
+        if (/hidden|clip|auto|scroll/.test(style.overflowX)) {
+          const rect = parent.getBoundingClientRect()
+          if (rect.width > 0) {
+            minLeft = Math.max(minLeft, rect.left + 8)
+            maxRight = Math.min(maxRight, rect.right - 8)
+            break
+          }
+        }
+        parent = parent.parentElement
+      }
+      if (maxRight <= minLeft) {
+        setHorizontalShift(0)
+        setMaxMenuWidth(null)
+        return
+      }
+      const availableWidth = Math.max(220, Math.floor(maxRight - minLeft))
+      setMaxMenuWidth(availableWidth < 340 ? availableWidth : null)
+      const effectiveWidth = Math.min(menuRect.width, availableWidth)
+      // Compute unshifted menu horizontal bounds by subtracting any applied shift.
+      setHorizontalShift((prevShift) => {
+        const baseLeft = menuRect.left - prevShift
+        const baseRight = baseLeft + effectiveWidth
+        let nextShift = 0
+        if (baseLeft < minLeft) {
+          nextShift = minLeft - baseLeft
+        } else if (baseRight > maxRight) {
+          nextShift = maxRight - baseRight
+        }
+        if (baseLeft + nextShift < minLeft) {
+          nextShift = minLeft - baseLeft
+        }
+        return Math.round(nextShift)
+      })
+    }
+    updateHorizontalShift()
+    window.addEventListener('resize', updateHorizontalShift)
+    return () => {
+      window.removeEventListener('resize', updateHorizontalShift)
+    }
+  }, [open, isMobile, menuAlign])
 
   const isControlled = value !== undefined
   const PERMISSION_ITEMS: Array<{
@@ -389,8 +453,12 @@ export const PermissionModeSelector = forwardRef<PermissionModeSelectorHandle, P
             id={menuId}
             ref={setDesktopMenuRef}
             role="menu"
-            style={menuPlacement !== 'bottom' && menuRoom ? { maxHeight: menuRoom } : undefined}
-            className={`absolute ${menuAlignClass} ${menuPlacementClass} z-[var(--z-dropdown)] scrollbar-autohide w-[340px] overflow-y-auto ${COMPOSER_POPOVER}`}
+            style={{
+              ...(menuPlacement !== 'bottom' && menuRoom ? { maxHeight: menuRoom } : {}),
+              ...(maxMenuWidth !== null ? { maxWidth: `${maxMenuWidth}px` } : {}),
+              ...(horizontalShift !== 0 ? { transform: `translateX(${horizontalShift}px)` } : {}),
+            }}
+            className={`absolute ${menuAlignClass} ${menuPlacementClass} z-[var(--z-dropdown)] scrollbar-autohide w-[340px] max-w-[calc(100vw-24px)] overflow-y-auto ${COMPOSER_POPOVER}`}
           >
             <div className={COMPOSER_MENU_SECTION}>
               {t('permMode.executionPermissions')}
