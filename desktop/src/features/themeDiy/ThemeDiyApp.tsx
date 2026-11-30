@@ -23,6 +23,7 @@ export function ThemeDiyApp() {
         await Promise.all([
           useSettingsStore.getState().fetchAll().catch(() => undefined),
           useProviderStore.getState().fetchProviders().catch(() => undefined),
+          useProviderStore.getState().discoverAntigravity().catch(() => undefined),
           useCustomThemeStore.getState().loadThemes().catch(() => undefined),
         ])
         if (cancelled) return

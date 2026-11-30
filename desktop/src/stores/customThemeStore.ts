@@ -214,6 +214,7 @@ function resolveThemeDiyRuntimeSelection() {
 async function ensureDiySessionInternal(
   get: () => CustomThemeStore,
   set: (partial: Partial<CustomThemeStore>) => void,
+  preferredSelection?: ReturnType<typeof resolveThemeDiyRuntimeSelection>,
 ): Promise<string> {
   const existing = get().diySessionId
   if (existing && useSideChatStore.getState().entries[existing]) {
@@ -223,7 +224,7 @@ async function ensureDiySessionInternal(
 
   set({ diySessionLoading: true, diySessionError: null })
   creatingSessionPromise = (async () => {
-    const selection = resolveThemeDiyRuntimeSelection()
+    const selection = preferredSelection ?? resolveThemeDiyRuntimeSelection()
     const created = await themesApi.createDiySession({
       runtimeProviderId: selection.providerId,
       runtimeModelId: selection.modelId,
@@ -461,8 +462,20 @@ export const useCustomThemeStore = create<CustomThemeStore>((set, get) => ({
   },
 
   resetDiySession: async () => {
+    const currentId = get().diySessionId
+    const preserved = currentId ? useSessionRuntimeStore.getState().selections[currentId] : undefined
     await get().disposeDiySession()
-    await ensureDiySessionInternal(get, set)
+    await ensureDiySessionInternal(
+      get,
+      set,
+      preserved
+        ? {
+            providerId: preserved.providerId,
+            modelId: preserved.modelId,
+            ...(preserved.effortLevel ? { effortLevel: preserved.effortLevel } : {}),
+          }
+        : undefined,
+    )
   },
 
   undoPreview: async () => {

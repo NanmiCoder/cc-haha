@@ -250,14 +250,16 @@ export function ThemeDiyStudio({
             disabled={busyAction === 'upload' || diySessionLoading}
             onClick={() => assetInputRef.current?.click()}
           />
-          <IconButton
-            size="sm"
-            tone="muted"
+          <Button
+            size="xs"
+            variant="ghost"
+            data-testid="theme-diy-clear-chat"
             icon={<RefreshCw className="h-3.5 w-3.5" strokeWidth={1.75} />}
-            label={t('themeDiy.newChat')}
             disabled={busyAction === 'restart' || diySessionLoading}
             onClick={() => void handleRestartChat()}
-          />
+          >
+            {t('themeDiy.clearChat')}
+          </Button>
           {!standalone && !isMobileBrowser && (
             <IconButton
               size="sm"

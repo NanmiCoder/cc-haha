@@ -5595,6 +5595,7 @@ export const zh: Record<TranslationKey, string> = {
   'themeDiy.importPack': "导入皮肤包",
   'themeDiy.exportPack': "导出皮肤包 (.zip)",
   'themeDiy.copyAgentSpec': "复制 AI 制作提示词",
+  'themeDiy.clearChat': "清空对话",
   'themeDiy.builtinSkinsQuickTitle': "内置角色皮肤",
   'themeDiy.builtinSkinsQuickHint': "点击直接预览切换，满意点保存或继续让 AI 微调",
   'themeDiy.clickToPreviewNow': "点击立即预览",
