@@ -5619,6 +5619,8 @@ export const zh: Record<TranslationKey, string> = {
   'themeDiy.editTheme': "繼續 DIY 編輯",
   'themeDiy.exportJson': "匯出皮膚 JSON",
   'themeDiy.deleteTheme': "刪除自訂皮膚",
+  'themeDiy.deleteConfirmTitle': "刪除自訂皮膚",
+  'themeDiy.deleteConfirmBody': "確定要刪除自訂皮膚「{name}」嗎？刪除後無法恢復；如果目前正在使用此皮膚，介面將恢復為預設主題。",
   'themeDiy.deletedToast': "已刪除自訂皮膚「{name}」",
   'themeDiy.importedToast': "已匯入自訂皮膚「{name}」",
   'themeDiy.importFailed': "匯入皮膚 JSON 失敗",

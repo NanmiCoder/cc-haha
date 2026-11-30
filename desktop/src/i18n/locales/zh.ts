@@ -5617,6 +5617,8 @@ export const zh: Record<TranslationKey, string> = {
   'themeDiy.editTheme': "继续 DIY 编辑",
   'themeDiy.exportJson': "导出皮肤 JSON",
   'themeDiy.deleteTheme': "删除自定义皮肤",
+  'themeDiy.deleteConfirmTitle': "删除自定义皮肤",
+  'themeDiy.deleteConfirmBody': "确定要删除自定义皮肤「{name}」吗？删除后无法恢复；如果当前正在使用该皮肤，界面将恢复为默认主题。",
   'themeDiy.deletedToast': "已删除自定义皮肤「{name}」",
   'themeDiy.importedToast': "已导入自定义皮肤「{name}」",
   'themeDiy.importFailed': "导入皮肤 JSON 失败",

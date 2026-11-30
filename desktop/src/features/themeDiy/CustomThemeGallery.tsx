@@ -3,6 +3,7 @@ import { Copy, Download, Palette, Trash2, Upload } from 'lucide-react'
 import { themesApi, type CustomThemeItem, type SkinPackInspectResult } from '@/api/themes'
 import { Badge } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
+import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
 import { IconButton } from '@/components/ui/IconButton'
 import { useTranslation } from '@/i18n'
 import { cx } from '@/lib/cx'
@@ -41,6 +42,7 @@ export function CustomThemeGallery({
   const addToast = useUIStore((s) => s.addToast)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const [deletingId, setDeletingId] = useState<string | null>(null)
+  const [pendingDeleteTheme, setPendingDeleteTheme] = useState<CustomThemeItem | null>(null)
   const [applyingBuiltinId, setApplyingBuiltinId] = useState<string | null>(null)
   const [pendingImportFile, setPendingImportFile] = useState<File | null>(null)
   const [pendingImportPreview, setPendingImportPreview] = useState<SkinPackInspectResult | null>(null)
@@ -90,10 +92,13 @@ export function CustomThemeGallery({
     }
   }
 
-  const handleDelete = async (theme: CustomThemeItem) => {
+  const handleConfirmDelete = async () => {
+    if (!pendingDeleteTheme) return
+    const theme = pendingDeleteTheme
     setDeletingId(theme.id)
     try {
       await deleteCustomTheme(theme.id)
+      setPendingDeleteTheme(null)
       addToast({ type: 'info', message: t('themeDiy.deletedToast', { name: theme.name }) })
     } catch (error) {
       addToast({ type: 'error', message: error instanceof Error ? error.message : t('themeDiy.actionFailed') })
@@ -371,7 +376,7 @@ export function CustomThemeGallery({
                       icon={<Trash2 className="h-3 w-3" strokeWidth={1.75} />}
                       label={t('themeDiy.deleteTheme')}
                       disabled={deletingId === item.id}
-                      onClick={() => void handleDelete(item)}
+                      onClick={() => setPendingDeleteTheme(item)}
                     />
                   </div>
                 </div>
@@ -391,6 +396,20 @@ export function CustomThemeGallery({
           setPendingImportPreview(null)
         }}
         onConfirm={handleConfirmImport}
+      />
+
+      <ConfirmDialog
+        open={Boolean(pendingDeleteTheme)}
+        onClose={() => {
+          if (!deletingId) setPendingDeleteTheme(null)
+        }}
+        onConfirm={() => void handleConfirmDelete()}
+        title={t('themeDiy.deleteConfirmTitle')}
+        body={pendingDeleteTheme ? t('themeDiy.deleteConfirmBody', { name: pendingDeleteTheme.name }) : ''}
+        confirmLabel={t('common.delete')}
+        cancelLabel={t('common.cancel')}
+        confirmVariant="danger"
+        loading={Boolean(deletingId)}
       />
     </div>
   )

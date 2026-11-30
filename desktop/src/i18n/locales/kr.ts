@@ -5622,6 +5622,8 @@ export const kr: Record<TranslationKey, string> = {
   'themeDiy.editTheme': "DIY 스튜디오에서 편집",
   'themeDiy.exportJson': "테마 JSON 내보내기",
   'themeDiy.deleteTheme': "사용자 지정 테마 삭제",
+  'themeDiy.deleteConfirmTitle': "사용자 지정 테마를 삭제할까요?",
+  'themeDiy.deleteConfirmBody': "사용자 지정 테마 \"{name}\"을(를) 삭제하시겠습니까? 삭제 후에는 복구할 수 없으며, 현재 적용 중인 경우 기본 테마로 돌아갑니다.",
   'themeDiy.deletedToast': "사용자 지정 테마 \"{name}\"을(를) 삭제했습니다",
   'themeDiy.importedToast': "사용자 지정 테마 \"{name}\"을(를) 가져왔습니다",
   'themeDiy.importFailed': "테마 JSON 가져오기에 실패했습니다",

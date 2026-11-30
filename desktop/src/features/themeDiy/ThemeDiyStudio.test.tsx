@@ -830,4 +830,63 @@ describe('ThemeDiyStudio', () => {
     getModeSpy.mockRestore()
     openStudioSpy.mockRestore()
   })
+
+  it('requires confirmation before deleting a custom skin in CustomThemeGallery', async () => {
+    useSettingsStore.setState({ locale: 'en' })
+    useCustomThemeStore.setState({
+      themes: [
+        {
+          schemaVersion: 1,
+          id: 'matcha-mist',
+          name: 'Matcha Mist',
+          description: 'Soft green',
+          baseGround: 'light',
+          tokens: { '--cc-bg': '#F3F7F2' },
+          windowBackground: '#F3F7F2',
+          swatch: {
+            background: '#F3F7F2',
+            surface: '#FFFFFF',
+            sidebar: '#E8F0E6',
+            accent: '#3E7B52',
+            text: '#1C2A1F',
+            mutedText: '#5F7163',
+            border: '#D6E2D5',
+            borderStrong: '#B5C8B4',
+          },
+          createdAt: '2026-04-17T00:00:00.000Z',
+          updatedAt: '2026-04-17T00:00:00.000Z',
+          compiledTokens: { '--cc-bg': '#F3F7F2' },
+          contrast: { passed: true, checkedPairs: 16, issues: [] },
+        },
+      ],
+    })
+    const deleteSpy = vi.spyOn(useCustomThemeStore.getState(), 'deleteCustomTheme').mockResolvedValue()
+
+    render(<CustomThemeGallery selectedThemeId={null} onSelect={() => {}} />)
+
+    const card = screen.getByTestId('custom-theme-card-matcha-mist')
+    fireEvent.click(within(card).getByRole('button', { name: 'Delete custom theme' }))
+
+    // Clicking trash opens confirmation dialog without deleting immediately
+    expect(deleteSpy).not.toHaveBeenCalled()
+    const dialog = screen.getByRole('dialog', { name: 'Delete custom theme?' })
+    expect(within(dialog).getByText(/Matcha Mist/)).toBeTruthy()
+
+    // Canceling closes the dialog without deleting
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }))
+    expect(deleteSpy).not.toHaveBeenCalled()
+    expect(screen.queryByRole('dialog', { name: 'Delete custom theme?' })).toBeNull()
+
+    // Re-opening and confirming performs the deletion
+    fireEvent.click(within(card).getByRole('button', { name: 'Delete custom theme' }))
+    const reopened = screen.getByRole('dialog', { name: 'Delete custom theme?' })
+    await act(async () => {
+      fireEvent.click(within(reopened).getByRole('button', { name: 'Delete' }))
+    })
+    expect(deleteSpy).toHaveBeenCalledTimes(1)
+    expect(deleteSpy).toHaveBeenCalledWith('matcha-mist')
+    expect(screen.queryByRole('dialog', { name: 'Delete custom theme?' })).toBeNull()
+
+    deleteSpy.mockRestore()
+  })
 })

@@ -5619,6 +5619,8 @@ Row 9, all 8 cells: continuing from straight down, turning left through lower-le
   'themeDiy.editTheme': "Edit in DIY Studio",
   'themeDiy.exportJson': "Export theme JSON",
   'themeDiy.deleteTheme': "Delete custom theme",
+  'themeDiy.deleteConfirmTitle': "Delete custom theme?",
+  'themeDiy.deleteConfirmBody': "Delete custom theme \"{name}\"? This cannot be undone, and if it is currently active, the interface will revert to the default theme.",
   'themeDiy.deletedToast': "Deleted custom theme \"{name}\"",
   'themeDiy.importedToast': "Imported custom theme \"{name}\"",
   'themeDiy.importFailed': "Failed to import theme JSON",
