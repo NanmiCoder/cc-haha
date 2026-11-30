@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { getAuthToken, getBaseUrl } from '@/api/client'
+import { settingsApi } from '@/api/settings'
 import { initializeDesktopServerUrl } from '@/lib/desktopRuntime'
 import { ToastContainer } from '@/components/layout/Toast'
 import { Spinner } from '@/components/ui/Spinner'
@@ -20,14 +21,26 @@ export function ThemeDiyApp() {
     async function boot() {
       try {
         await initializeDesktopServerUrl()
+        if (cancelled) return
+        // Show the DIY Studio immediately so built-in Claude skins and preview controls
+        // are interactive right away instead of blocking on slow ACP/H5 probes.
+        setReady(true)
+
+        // Hydrate only fast local metadata before creating the ephemeral DIY session;
+        // run heavy background discovery (Antigravity ACP spawn, H5/tunnel probes) asynchronously.
         await Promise.all([
-          useSettingsStore.getState().fetchAll().catch(() => undefined),
+          settingsApi.getPermissionMode()
+            .then(({ mode }) => {
+              useSettingsStore.setState({ permissionMode: mode })
+            })
+            .catch(() => undefined),
           useProviderStore.getState().fetchProviders().catch(() => undefined),
-          useProviderStore.getState().discoverAntigravity().catch(() => undefined),
           useCustomThemeStore.getState().loadThemes().catch(() => undefined),
         ])
         if (cancelled) return
-        setReady(true)
+
+        void useSettingsStore.getState().fetchAll().catch(() => undefined)
+        void useProviderStore.getState().discoverAntigravity().catch(() => undefined)
         await useCustomThemeStore.getState().openStudio({ preferWindow: false })
       } catch (err) {
         if (!cancelled) {

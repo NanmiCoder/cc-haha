@@ -33,11 +33,43 @@ import {
 import { getActiveSessionIds, sendToSession } from '../ws/handler.js'
 import { deleteSideChat, getSideChat, registerSideChat, SIDE_CHAT_PREFIX, THEME_DIY_PARENT_SENTINEL, type SideChat } from '../services/sideChatRegistry.js'
 import { conversationService } from '../services/conversationService.js'
+import { SettingsService } from '../services/settingsService.js'
+import { ANTIGRAVITY_PROVIDER_ID, isAntigravitySupportedPermissionMode } from '../services/antigravityAcp.js'
+
+const settingsService = new SettingsService()
 
 const THEME_DIY_SESSION_PREFIX = `${SIDE_CHAT_PREFIX}theme-`
 
+const THEME_DIY_PERMISSION_MODES = ['default', 'acceptEdits', 'auto', 'plan', 'bypassPermissions', 'dontAsk'] as const
+type ThemeDiyPermissionMode = (typeof THEME_DIY_PERMISSION_MODES)[number]
+
+/**
+ * Resolve the initial permission mode for Theme DIY sessions across both
+ * CC-Haha CLI and Antigravity ACP harnesses. Reuses General Settings when
+ * the user already selected an auto-authorized mode (`auto`, `bypassPermissions`,
+ * or `dontAsk`), and defaults to `bypassPermissions` otherwise so theme design
+ * runs smoothly without unexpected approval prompts.
+ */
+export function resolveThemeDiyPermissionMode(
+  configuredMode: string | undefined,
+  providerId?: string | null,
+): ThemeDiyPermissionMode {
+  const isAntigravity = providerId === ANTIGRAVITY_PROVIDER_ID
+  let mode: ThemeDiyPermissionMode
+  if (configuredMode === 'auto' || configuredMode === 'bypassPermissions' || configuredMode === 'dontAsk') {
+    mode = configuredMode
+  } else {
+    mode = 'bypassPermissions'
+  }
+  if (isAntigravity && !isAntigravitySupportedPermissionMode(mode)) {
+    return 'bypassPermissions'
+  }
+  return mode
+}
+
 const diySessionCreateSchema = z.strictObject({
   sessionId: z.uuid().optional(),
+  permissionMode: z.enum(THEME_DIY_PERMISSION_MODES).optional(),
   runtimeProviderId: z.string().nullable().optional(),
   runtimeModelId: z.string().min(1).max(256).optional(),
   effortLevel: z.string().min(1).max(32).optional(),
@@ -345,6 +377,17 @@ export async function handleThemesApi(
       }
       const workDir = os.homedir()
       const now = new Date().toISOString()
+      const storedGeneralMode = parsed.data.permissionMode
+        ? undefined
+        : await settingsService.getPermissionMode().catch(() => undefined)
+      const resolvedPermissionMode = parsed.data.permissionMode
+        ? (
+            parsed.data.runtimeProviderId === ANTIGRAVITY_PROVIDER_ID &&
+            !isAntigravitySupportedPermissionMode(parsed.data.permissionMode)
+              ? 'bypassPermissions'
+              : parsed.data.permissionMode
+          )
+        : resolveThemeDiyPermissionMode(storedGeneralMode, parsed.data.runtimeProviderId)
       const entry: SideChat = {
         sessionId,
         parentSessionId: THEME_DIY_PARENT_SENTINEL,
@@ -358,7 +401,7 @@ export async function handleThemesApi(
           filePath: '',
           transcriptMessageCount: 0,
           customTitle: 'Theme DIY Studio',
-          permissionMode: 'default',
+          permissionMode: resolvedPermissionMode,
           ...(parsed.data.runtimeProviderId !== undefined ? { runtimeProviderId: parsed.data.runtimeProviderId } : {}),
           ...(parsed.data.runtimeModelId ? { runtimeModelId: parsed.data.runtimeModelId } : {}),
           ...(parsed.data.effortLevel ? { effortLevel: parsed.data.effortLevel } : {}),
@@ -372,6 +415,7 @@ export async function handleThemesApi(
         sessionId: entry.sessionId,
         workDir: entry.launchInfo.workDir,
         title: entry.launchInfo.customTitle,
+        permissionMode: entry.launchInfo.permissionMode,
         ephemeral: true,
         ...(entry.launchInfo.runtimeProviderId !== undefined ? { runtimeProviderId: entry.launchInfo.runtimeProviderId } : {}),
         ...(entry.launchInfo.runtimeModelId ? { runtimeModelId: entry.launchInfo.runtimeModelId } : {}),
