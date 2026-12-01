@@ -762,6 +762,7 @@ describe('release desktop workflow', () => {
     expect(publishJob).toContain('bun run scripts/release-update-metadata.ts --metadata-dir artifacts/update-metadata --out-dir artifacts/update-metadata-standard')
     expect(publishJob).toContain('Validate standard update metadata set')
     expect(publishJob).toContain('softprops/action-gh-release@v2')
+    expect(publishJob).toContain('name: cc-haha v${{ steps.version.outputs.value }}')
     expect(publishJob).toContain('artifacts/release-assets/**/*.dmg')
     expect(publishJob).toContain('artifacts/release-assets/**/*.zip')
     expect(publishJob).toContain('artifacts/release-assets/**/*.exe')

@@ -397,7 +397,7 @@ type RegistrationBeginPayload = {
 }
 
 /** Pre-filled on Feishu's confirmation page; the user can still edit both. */
-const FEISHU_REGISTRATION_APP_NAME = 'Claude Code Haha'
+const FEISHU_REGISTRATION_APP_NAME = 'cc-haha'
 const FEISHU_REGISTRATION_APP_DESC = '把飞书私聊接到本机的 Claude Code 会话。'
 
 const DINGTALK_REGISTRATION_BASE_URL =

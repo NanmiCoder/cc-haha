@@ -24,7 +24,7 @@ import {
 } from './storage.js'
 import type { OpenAIOAuthTokens } from './types.js'
 
-const HTML_SUCCESS = `<!doctype html>
+export const HTML_SUCCESS = `<!doctype html>
 <html>
   <head>
     <meta charset="utf-8">
@@ -38,13 +38,13 @@ const HTML_SUCCESS = `<!doctype html>
   <body>
     <div class="container">
       <h1>Authorization Successful</h1>
-      <p>You can close this window and return to Claude Code Haha.</p>
+      <p>You can close this window and return to cc-haha.</p>
     </div>
     <script>setTimeout(() => window.close(), 2000)</script>
   </body>
 </html>`
 
-const HTML_ERROR = `<!doctype html>
+export const HTML_ERROR = `<!doctype html>
 <html>
   <head>
     <meta charset="utf-8">
@@ -52,7 +52,7 @@ const HTML_ERROR = `<!doctype html>
   </head>
   <body>
     <h1>Authorization Failed</h1>
-    <p>You can close this window and return to Claude Code Haha.</p>
+    <p>You can close this window and return to cc-haha.</p>
   </body>
 </html>`
 

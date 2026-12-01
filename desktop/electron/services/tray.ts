@@ -27,15 +27,16 @@ export function shouldInstallTray(platform = process.platform): boolean {
   return platform !== 'darwin'
 }
 
+const TRAY_BRAND_NAME = 'cc-haha'
+
 export async function installTray({
-  app,
   desktopRoot,
   show,
   quit,
   toggleUsageWidget,
   electronRuntime,
 }: {
-  app: App
+  app?: App
   desktopRoot: string
   show: () => void
   quit: () => void
@@ -45,13 +46,13 @@ export async function installTray({
   const { Menu, Tray, nativeImage } = electronRuntime ?? await import('electron')
   const icon = nativeImage.createFromPath(resolveTrayIconPath(desktopRoot))
   const tray = new Tray(icon)
-  const defaultTooltip = app.name || 'Claude Code Haha'
+  const defaultTooltip = TRAY_BRAND_NAME
   tray.setToolTip(defaultTooltip)
   tray.setContextMenu(Menu.buildFromTemplate([
-    { label: 'Show Claude Code Haha', click: show },
+    { label: `Show ${TRAY_BRAND_NAME}`, click: show },
     ...(toggleUsageWidget ? [{ label: 'Toggle Usage Widget', click: toggleUsageWidget }] : []),
     { type: 'separator' },
-    { label: 'Quit Claude Code Haha', click: quit },
+    { label: `Quit ${TRAY_BRAND_NAME}`, click: quit },
   ]))
   tray.on('click', show)
 
@@ -74,14 +75,13 @@ export async function installTray({
 }
 
 export async function installUsageMenuBarTray({
-  app,
   desktopRoot,
   toggleUsageWidget,
   showMain,
   quit,
   electronRuntime,
 }: {
-  app: App
+  app?: App
   desktopRoot: string
   toggleUsageWidget: () => void
   showMain: () => void
@@ -94,15 +94,15 @@ export async function installUsageMenuBarTray({
     icon = icon.resize({ width: 16, height: 16 })
   }
   const tray = new Tray(icon)
-  const defaultTooltip = `${app.name || 'Claude Code Haha'} — Usage`
+  const defaultTooltip = `${TRAY_BRAND_NAME} — Usage`
   tray.setToolTip(defaultTooltip)
   tray.on('click', toggleUsageWidget)
   tray.on('right-click', () => {
     tray.popUpContextMenu(Menu.buildFromTemplate([
       { label: 'Toggle Usage Widget', click: toggleUsageWidget },
-      { label: 'Show Claude Code Haha', click: showMain },
+      { label: `Show ${TRAY_BRAND_NAME}`, click: showMain },
       { type: 'separator' },
-      { label: 'Quit Claude Code Haha', click: quit },
+      { label: `Quit ${TRAY_BRAND_NAME}`, click: quit },
     ]))
   })
 
