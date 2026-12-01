@@ -17,16 +17,19 @@ export type OAuthLoopbackWaitResult =
   | { ok: false; error: string }
 
 type ActiveRelay = {
-  server: http.Server
+  servers: http.Server[]
   port: number
   promise: Promise<OAuthLoopbackWaitResult>
   resolve: (result: OAuthLoopbackWaitResult) => void
   settled: boolean
+  settledResult?: OAuthLoopbackWaitResult
   timer?: ReturnType<typeof setTimeout>
+  retainTimer?: ReturnType<typeof setTimeout>
   closeServer: () => Promise<void>
 }
 
 const MAX_ACTIVE_RELAYS = 4
+const SETTLED_RESULT_RETAIN_MS = 60_000
 
 const SUCCESS_HTML = `<!doctype html>
 <html><head><meta charset="utf-8"><title>Sign-in Complete</title>
@@ -54,15 +57,17 @@ export class OAuthLocalRelayManager {
     // the port is freed before re-binding.
     if (listenPort > 0) {
       for (const [existingId, existing] of [...this.relays.entries()]) {
-        if (existing.port === listenPort) {
+        if (!existing.settled && existing.port === listenPort) {
           await this.cancelAndClose(existingId)
         }
       }
     }
 
     // Enforce bounded concurrency: evict oldest active listeners if at cap.
-    while (this.relays.size >= MAX_ACTIVE_RELAYS) {
-      const oldestKey = this.relays.keys().next().value as string | undefined
+    const activeUnsettledIds = () =>
+      [...this.relays.entries()].filter(([, entry]) => !entry.settled).map(([id]) => id)
+    while (activeUnsettledIds().length >= MAX_ACTIVE_RELAYS) {
+      const oldestKey = activeUnsettledIds()[0]
       if (!oldestKey) break
       await this.cancelAndClose(oldestKey)
     }
@@ -74,7 +79,7 @@ export class OAuthLocalRelayManager {
     })
 
     const active: ActiveRelay = {
-      server: null as unknown as http.Server,
+      servers: [],
       port: listenPort,
       promise,
       resolve: resolveFn,
@@ -94,16 +99,30 @@ export class OAuthLocalRelayManager {
       })
     }
 
+    const closeAllServers = (): Promise<void> =>
+      Promise.all(active.servers.map((srv) => closeHttpServer(srv))).then(() => undefined)
+
     const settle = (result: OAuthLoopbackWaitResult) => {
       if (active.settled) return
       active.settled = true
-      if (active.timer) clearTimeout(active.timer)
-      this.relays.delete(relayId)
-      void closeHttpServer(active.server)
+      active.settledResult = result
+      if (active.timer) {
+        clearTimeout(active.timer)
+        active.timer = undefined
+      }
+      void closeAllServers()
+      // Keep the settled result briefly so an immediate browser redirect that
+      // finishes before the renderer invokes `wait(relayId)` is never lost.
+      active.retainTimer = setTimeout(() => {
+        if (this.relays.get(relayId) === active) {
+          this.relays.delete(relayId)
+        }
+      }, SETTLED_RESULT_RETAIN_MS)
+      active.retainTimer.unref?.()
       active.resolve(result)
     }
 
-    const server = http.createServer((req, res) => {
+    const requestHandler: http.RequestListener = (req, res) => {
       const reqUrl = new URL(req.url || '/', 'http://127.0.0.1')
       if (reqUrl.pathname !== callbackPath) {
         res.writeHead(404)
@@ -133,15 +152,17 @@ export class OAuthLocalRelayManager {
         state,
         rawUrl: reqUrl.toString(),
       })
-    })
-    active.server = server
-    active.closeServer = () => closeHttpServer(server)
+    }
+
+    const ipv4Server = http.createServer(requestHandler)
+    active.servers.push(ipv4Server)
+    active.closeServer = closeAllServers
 
     const boundPort = await new Promise<number>((resolve, reject) => {
-      server.once('error', reject)
-      server.listen(listenPort, '127.0.0.1', () => {
-        server.off('error', reject)
-        const address = server.address()
+      ipv4Server.once('error', reject)
+      ipv4Server.listen(listenPort, '127.0.0.1', () => {
+        ipv4Server.off('error', reject)
+        const address = ipv4Server.address()
         if (!address || typeof address === 'string') {
           reject(new Error('Unable to resolve loopback relay port'))
           return
@@ -151,6 +172,33 @@ export class OAuthLocalRelayManager {
     })
     active.port = boundPort
 
+    // For `localhost` redirect URIs (e.g. OpenAI `/auth/callback`), modern
+    // browsers may resolve `localhost` to IPv6 `::1` first. Bind a companion
+    // `::1` listener on the same port opportunistically so both IPv4 and IPv6
+    // loopback callbacks succeed seamlessly.
+    const host = callbackPath === '/auth/callback' ? 'localhost' : '127.0.0.1'
+    if (host === 'localhost') {
+      const ipv6Server = http.createServer(requestHandler)
+      await new Promise<void>((resolve) => {
+        const onError = () => {
+          ipv6Server.off('listening', onListening)
+          resolve()
+        }
+        const onListening = () => {
+          ipv6Server.off('error', onError)
+          active.servers.push(ipv6Server)
+          resolve()
+        }
+        ipv6Server.once('error', onError)
+        ipv6Server.once('listening', onListening)
+        try {
+          ipv6Server.listen(boundPort, '::1')
+        } catch {
+          onError()
+        }
+      })
+    }
+
     // Hard safety cap: never leave an idle loopback listener open past 10 min
     active.timer = setTimeout(() => {
       settle({ ok: false, error: 'OAuth callback timed out' })
@@ -158,7 +206,6 @@ export class OAuthLocalRelayManager {
     active.timer.unref?.()
 
     this.relays.set(relayId, active)
-    const host = callbackPath === '/auth/callback' ? 'localhost' : '127.0.0.1'
     return {
       relayId,
       port: boundPort,
@@ -170,6 +217,14 @@ export class OAuthLocalRelayManager {
     const active = this.relays.get(relayId)
     if (!active) {
       return { ok: false, error: 'OAuth relay session not found or already closed' }
+    }
+    if (active.settled && active.settledResult !== undefined) {
+      if (active.retainTimer) {
+        clearTimeout(active.retainTimer)
+        active.retainTimer = undefined
+      }
+      this.relays.delete(relayId)
+      return active.settledResult
     }
     const clampedTimeout = Math.max(1_000, Math.min(600_000, timeoutMs))
     let timer: ReturnType<typeof setTimeout> | undefined
@@ -185,6 +240,13 @@ export class OAuthLocalRelayManager {
       ])
     } finally {
       if (timer) clearTimeout(timer)
+      if (active.settled && this.relays.get(relayId) === active) {
+        if (active.retainTimer) {
+          clearTimeout(active.retainTimer)
+          active.retainTimer = undefined
+        }
+        this.relays.delete(relayId)
+      }
     }
   }
 
@@ -195,10 +257,18 @@ export class OAuthLocalRelayManager {
   private async cancelAndClose(relayId: string): Promise<void> {
     const active = this.relays.get(relayId)
     if (!active) return
+    if (active.retainTimer) {
+      clearTimeout(active.retainTimer)
+      active.retainTimer = undefined
+    }
+    this.relays.delete(relayId)
     if (!active.settled) {
       active.settled = true
-      if (active.timer) clearTimeout(active.timer)
-      this.relays.delete(relayId)
+      active.settledResult = { ok: false, error: 'Cancelled' }
+      if (active.timer) {
+        clearTimeout(active.timer)
+        active.timer = undefined
+      }
       await active.closeServer()
       active.resolve({ ok: false, error: 'Cancelled' })
     }

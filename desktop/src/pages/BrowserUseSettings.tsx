@@ -78,6 +78,7 @@ export function BrowserUseSettings() {
   const hostInfo = useServerConnectionStore((s) => s.hostInfo)
   const workspaceBrowserBridge = useServerConnectionStore((s) => s.capabilities.workspaceBrowserBridge)
   const isRemoteMode = activeMode === 'remote'
+  const isHeadlessRemote = isRemoteMode && !workspaceBrowserBridge
 
   const [status, setStatus] = useState<BrowserUseStatus | null>(null)
   const [config, setConfig] = useState<BrowserUseConfig | null>(null)
@@ -394,58 +395,59 @@ export function BrowserUseSettings() {
         <Notice tone="info">{t('settings.browserUse.divisionNotice')}</Notice>
       </div>
 
-      {/* ─── Built-in Workspace Browser ─── */}
-      <SettingsSection
-        title={t('settings.browserUse.sectionWorkspace')}
-        description={t('settings.browserUse.sectionWorkspaceDesc')}
-      >
-        <SettingsGroup>
-          {isRemoteMode && !workspaceBrowserBridge ? (
-            <SettingsBlock>
-              <Notice tone="info">{t('settings.browserUse.remoteWorkspaceUnavailableNotice')}</Notice>
-            </SettingsBlock>
-          ) : null}
-          <SettingsRow
-            title={t('settings.browserUse.workspaceStatusTitle')}
-            description={status.workspaceAvailable
-              ? t('settings.browserUse.workspaceReadyDesc')
-              : t('settings.browserUse.workspaceUnavailableDesc')}
-          >
-            <div className="flex items-center gap-2">
-              <StatusDot tone={status.workspaceAvailable ? 'success' : 'warning'} size="sm" />
-              <Badge tone={status.workspaceAvailable ? 'success' : 'warning'} size="xs" pill={false}>
-                {status.workspaceAvailable
-                  ? t('settings.browserUse.workspaceReadyBadge')
-                  : t('settings.browserUse.workspaceUnavailableBadge')}
-              </Badge>
-            </div>
-          </SettingsRow>
-          <SettingsRow
-            title={t('settings.browserUse.preferredTargetTitle')}
-            description={t('settings.browserUse.preferredTargetDesc')}
-          >
-            <SegmentedControl
-              label={t('settings.browserUse.preferredTargetTitle')}
-              value={config.preferredTarget}
-              onChange={(preferredTarget) => { void patchConfig({ preferredTarget }) }}
-              items={targetOptions}
-              size="sm"
+      {/* ─── Built-in Workspace Browser (hidden on headless remote servers without a desktop bridge) ─── */}
+      {isHeadlessRemote ? (
+        <div className="mt-4" data-testid="browser-use-headless-workspace-notice">
+          <Notice tone="info">{t('settings.browserUse.remoteWorkspaceUnavailableNotice')}</Notice>
+        </div>
+      ) : (
+        <SettingsSection
+          title={t('settings.browserUse.sectionWorkspace')}
+          description={t('settings.browserUse.sectionWorkspaceDesc')}
+        >
+          <SettingsGroup>
+            <SettingsRow
+              title={t('settings.browserUse.workspaceStatusTitle')}
+              description={status.workspaceAvailable
+                ? t('settings.browserUse.workspaceReadyDesc')
+                : t('settings.browserUse.workspaceUnavailableDesc')}
+            >
+              <div className="flex items-center gap-2">
+                <StatusDot tone={status.workspaceAvailable ? 'success' : 'warning'} size="sm" />
+                <Badge tone={status.workspaceAvailable ? 'success' : 'warning'} size="xs" pill={false}>
+                  {status.workspaceAvailable
+                    ? t('settings.browserUse.workspaceReadyBadge')
+                    : t('settings.browserUse.workspaceUnavailableBadge')}
+                </Badge>
+              </div>
+            </SettingsRow>
+            <SettingsRow
+              title={t('settings.browserUse.preferredTargetTitle')}
+              description={t('settings.browserUse.preferredTargetDesc')}
+            >
+              <SegmentedControl
+                label={t('settings.browserUse.preferredTargetTitle')}
+                value={config.preferredTarget}
+                onChange={(preferredTarget) => { void patchConfig({ preferredTarget }) }}
+                items={targetOptions}
+                size="sm"
+              />
+            </SettingsRow>
+            <SettingsSwitchRow
+              title={t('settings.browserUse.showCursorOverlayTitle')}
+              description={t('settings.browserUse.showCursorOverlayDesc')}
+              checked={config.showCursorOverlay}
+              onChange={(showCursorOverlay) => { void patchConfig({ showCursorOverlay }) }}
             />
-          </SettingsRow>
-          <SettingsSwitchRow
-            title={t('settings.browserUse.showCursorOverlayTitle')}
-            description={t('settings.browserUse.showCursorOverlayDesc')}
-            checked={config.showCursorOverlay}
-            onChange={(showCursorOverlay) => { void patchConfig({ showCursorOverlay }) }}
-          />
-          <SettingsSwitchRow
-            title={t('settings.browserUse.autoOpenPanelTitle')}
-            description={t('settings.browserUse.autoOpenPanelDesc')}
-            checked={config.autoOpenWorkspacePanel}
-            onChange={(autoOpenWorkspacePanel) => { void patchConfig({ autoOpenWorkspacePanel }) }}
-          />
-        </SettingsGroup>
-      </SettingsSection>
+            <SettingsSwitchRow
+              title={t('settings.browserUse.autoOpenPanelTitle')}
+              description={t('settings.browserUse.autoOpenPanelDesc')}
+              checked={config.autoOpenWorkspacePanel}
+              onChange={(autoOpenWorkspacePanel) => { void patchConfig({ autoOpenWorkspacePanel }) }}
+            />
+          </SettingsGroup>
+        </SettingsSection>
+      )}
 
       {/* ─── System Browser (Chrome / Edge / Brave) ─── */}
       <SettingsSection
@@ -544,7 +546,8 @@ export function BrowserUseSettings() {
             </div>
           </SettingsBlock>
 
-          {/* Live Attach 2-step interactive wizard */}
+          {/* Live Attach 2-step interactive wizard (GUI hosts only; headless remote servers have no chrome://inspect UI) */}
+          {!isHeadlessRemote ? (
           <SettingsBlock>
             <div className="space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -656,6 +659,11 @@ export function BrowserUseSettings() {
               ) : null}
             </div>
           </SettingsBlock>
+          ) : chromeError ? (
+            <SettingsBlock>
+              <Notice tone="error">{chromeError}</Notice>
+            </SettingsBlock>
+          ) : null}
 
           {/* Managed Isolated Chrome */}
           <SettingsRow

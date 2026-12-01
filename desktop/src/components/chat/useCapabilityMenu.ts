@@ -61,7 +61,7 @@ export type CapabilityMenuComposerHandlers = {
 export type ComputerUseConsent = {
   open: boolean
   loading: boolean
-  platform: 'darwin' | 'win32'
+  platform: 'darwin' | 'win32' | 'linux'
   remoteHostName?: string
   onClose(): void
   onConfirm(): Promise<void>
@@ -447,7 +447,12 @@ export function useCapabilityMenu(options: {
   const computerUseConsent: ComputerUseConsent = {
     open: consent.open,
     loading: consent.loading,
-    platform: data.computerUse?.status?.platform === 'win32' ? 'win32' : 'darwin',
+    platform:
+      data.computerUse?.status?.platform === 'win32'
+        ? 'win32'
+        : data.computerUse?.status?.platform === 'linux'
+          ? 'linux'
+          : 'darwin',
     remoteHostName,
     onClose: () => setConsent({ open: false, loading: false }),
     onConfirm: async () => {

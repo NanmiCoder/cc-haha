@@ -23,6 +23,7 @@ describe('remote standalone server mode & remote-desktop authorization', () => {
     WORKSPACE_ROOTS_ENV,
     'SERVER_AUTH_REQUIRED',
     'CC_HAHA_LOCAL_ACCESS_TOKEN',
+    'ANTHROPIC_API_KEY',
   ]
 
   beforeEach(async () => {
@@ -220,5 +221,44 @@ describe('remote standalone server mode & remote-desktop authorization', () => {
       internalSdkAuthorized: true,
     })
     expect(kind).toBe('internal-sdk')
+  })
+
+  test('allows authenticated remote desktop /local-file previews with H5 disabled and enabled, and blocks ANTHROPIC_API_KEY auth bypass in remote mode', async () => {
+    process.env.ANTHROPIC_API_KEY = 'sk-ant-legacy-secret-1234567890'
+    const authService = new ServerAdminAuthService()
+    const admin = await authService.createToken('preview-admin')
+
+    const sampleFile = path.join(workspaceDir, 'hello.txt')
+    await fs.writeFile(sampleFile, 'remote-preview-ok', 'utf8')
+    const realSampleFile = await fs.realpath(sampleFile)
+
+    server = startServer(0, '127.0.0.1')
+    const baseUrl = `http://127.0.0.1:${server.port}`
+    const localFilePath = `/local-file/${realSampleFile.replace(/^\/+/, '')}`
+    const adminHeaders = {
+      Authorization: `Bearer ${admin.token}`,
+      Origin: 'file://',
+      'X-Forwarded-For': '192.168.1.99',
+    }
+
+    // 1. Standalone remote mode rejects ANTHROPIC_API_KEY as Bearer credential
+    const apiKeyBypass = await fetch(`${baseUrl}/api/status`, {
+      headers: {
+        Authorization: `Bearer ${process.env.ANTHROPIC_API_KEY}`,
+        'X-Forwarded-For': '203.0.113.20',
+      },
+    })
+    expect(apiKeyBypass.status).toBe(401)
+
+    // 2. Remote desktop can fetch /local-file when H5 is disabled
+    const previewDisabledH5 = await fetch(`${baseUrl}${localFilePath}`, { headers: adminHeaders })
+    expect(previewDisabledH5.status).toBe(200)
+    expect(await previewDisabledH5.text()).toBe('remote-preview-ok')
+
+    // 3. Remote desktop can still fetch /local-file when H5 is enabled (must not demand H5 token)
+    await new H5AccessService().enable()
+    const previewEnabledH5 = await fetch(`${baseUrl}${localFilePath}`, { headers: adminHeaders })
+    expect(previewEnabledH5.status).toBe(200)
+    expect(await previewEnabledH5.text()).toBe('remote-preview-ok')
   })
 })

@@ -9,6 +9,7 @@ import {
   ShieldAlert,
   Wrench,
 } from 'lucide-react'
+import { getBaseUrl } from '@/api/client'
 import { remoteSyncApi } from '@/api/remoteSync'
 import { Badge } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
@@ -38,6 +39,37 @@ type SyncResultSummary = {
   errors: string[]
 }
 
+function isPrivateOrLocalTargetServer(rawUrl: string): boolean {
+  try {
+    const host = new URL(rawUrl).hostname.replace(/^\[|\]$/g, '').toLowerCase()
+    if (
+      host === 'localhost' ||
+      host === '::1' ||
+      host === '127.0.0.1' ||
+      host.startsWith('127.') ||
+      host.endsWith('.local') ||
+      host.startsWith('10.') ||
+      host.startsWith('192.168.') ||
+      host.startsWith('fc') ||
+      host.startsWith('fd') ||
+      host.startsWith('fe80:')
+    ) {
+      return true
+    }
+    const parts = host.split('.')
+    if (parts.length === 4) {
+      const first = Number(parts[0])
+      const second = Number(parts[1])
+      if ((first === 172 && second >= 16 && second <= 31) || (first === 100 && second >= 64 && second <= 127)) {
+        return true
+      }
+    }
+    return false
+  } catch {
+    return false
+  }
+}
+
 export function RemoteSyncWizardModal({
   open,
   onClose,
@@ -47,6 +79,7 @@ export function RemoteSyncWizardModal({
   const t = useTranslation()
   const hostInfo = useServerConnectionStore((s) => s.hostInfo)
   const insecurePublicHttp = useServerConnectionStore((s) => s.insecurePublicHttp)
+  const targetIsPublicServer = !isPrivateOrLocalTargetServer(getBaseUrl())
 
   const [loading, setLoading] = useState(false)
   const [loadError, setLoadError] = useState<string | null>(null)
@@ -80,12 +113,16 @@ export function RemoteSyncWizardModal({
         setInventory(scanned)
 
         setSelectedProviders(
-          new Set(scanned.providers.filter((p) => p.portability === 'ready').map((p) => p.id)),
+          new Set(
+            scanned.providers
+              .filter((p) => p.portability === 'ready' && !(targetIsPublicServer && p.hasPrivateLanBaseUrl))
+              .map((p) => p.id),
+          ),
         )
         setSelectedSkills(
           new Set(
             scanned.skills
-              .filter((s) => s.lane === 'market' || s.lane === 'pure-markdown')
+              .filter((s) => !s.incompatibleReason && (s.lane === 'market' || s.lane === 'pure-markdown'))
               .map((s) => s.name),
           ),
         )
@@ -127,7 +164,7 @@ export function RemoteSyncWizardModal({
     return () => {
       cancelled = true
     }
-  }, [open, t])
+  }, [open, t, targetIsPublicServer])
 
   const toggleSet = (setter: React.Dispatch<React.SetStateAction<Set<string>>>, key: string) => {
     setter((prev) => {
@@ -168,6 +205,11 @@ export function RemoteSyncWizardModal({
             })
             summary.providersImported = res.imported.length
             summary.providersSkipped = res.skipped.length
+            if (Array.isArray(res.failed) && res.failed.length > 0) {
+              for (const item of res.failed) {
+                summary.errors.push(`Provider ${item.name}: ${item.reason}`)
+              }
+            }
           }
         } catch (err) {
           summary.errors.push(`Providers: ${err instanceof Error ? err.message : String(err)}`)
@@ -181,7 +223,11 @@ export function RemoteSyncWizardModal({
           let done = false
           if (skill.lane === 'market' && skill.marketId) {
             try {
-              await remoteSyncApi.installMarketSkill(skill.marketId)
+              if (skill.marketOwner) {
+                await remoteSyncApi.installMarketSkill(skill.marketId, skill.marketOwner)
+              } else {
+                await remoteSyncApi.installMarketSkill(skill.marketId)
+              }
               summary.skillsInstalled += 1
               done = true
             } catch {
@@ -343,6 +389,14 @@ export function RemoteSyncWizardModal({
                 <div className="space-y-1.5">
                   {inventory.providers.map((provider) => {
                     const disabled = provider.portability === 'local-only'
+                    const privateLanWarn = !disabled && targetIsPublicServer && Boolean(provider.hasPrivateLanBaseUrl)
+                    const desc = disabled
+                      ? provider.reason
+                      : privateLanWarn
+                        ? `${provider.baseUrl} · ${provider.reason || 'Private LAN address may be unreachable from public servers'}`
+                        : provider.hasLocalProxy
+                          ? `${provider.baseUrl} · ${t('serverConnection.syncLocalProxyStripped')}`
+                          : provider.baseUrl
                     return (
                       <div
                         key={provider.id}
@@ -353,16 +407,14 @@ export function RemoteSyncWizardModal({
                           disabled={disabled || syncing}
                           onChange={() => toggleSet(setSelectedProviders, provider.id)}
                           label={provider.name}
-                          description={
-                            disabled
-                              ? provider.reason
-                              : provider.hasLocalProxy
-                                ? `${provider.baseUrl} · ${t('serverConnection.syncLocalProxyStripped')}`
-                                : provider.baseUrl
-                          }
+                          description={desc}
                         />
-                        <Badge tone={disabled ? 'neutral' : 'success'} size="xs" pill={false}>
-                          {disabled ? t('serverConnection.syncBadgeLocalOnly') : t('serverConnection.syncBadgeReady')}
+                        <Badge tone={disabled ? 'neutral' : privateLanWarn ? 'warning' : 'success'} size="xs" pill={false}>
+                          {disabled
+                            ? t('serverConnection.syncBadgeLocalOnly')
+                            : privateLanWarn
+                              ? t('serverConnection.syncBadgeReview')
+                              : t('serverConnection.syncBadgeReady')}
                         </Badge>
                       </div>
                     )
@@ -409,14 +461,17 @@ export function RemoteSyncWizardModal({
               ) : (
                 <div className="max-h-48 space-y-1.5 overflow-y-auto pr-1">
                   {inventory.skills.map((skill) => {
-                    const tone =
-                      skill.lane === 'market'
+                    const isIncompatible = Boolean(skill.incompatibleReason)
+                    const tone = isIncompatible
+                      ? 'neutral'
+                      : skill.lane === 'market'
                         ? 'info'
                         : skill.lane === 'pure-markdown'
                           ? 'success'
                           : 'warning'
-                    const badgeLabel =
-                      skill.lane === 'market'
+                    const badgeLabel = isIncompatible
+                      ? t('serverConnection.syncBadgeLocalOnly')
+                      : skill.lane === 'market'
                         ? t('serverConnection.syncBadgeMarket')
                         : skill.lane === 'pure-markdown'
                           ? t('serverConnection.syncBadgePure')
@@ -428,7 +483,7 @@ export function RemoteSyncWizardModal({
                       >
                         <Checkbox
                           checked={selectedSkills.has(skill.name)}
-                          disabled={syncing}
+                          disabled={isIncompatible || syncing}
                           onChange={() => toggleSet(setSelectedSkills, skill.name)}
                           label={skill.name}
                           description={
@@ -463,8 +518,11 @@ export function RemoteSyncWizardModal({
                   {inventory.mcpServers.map((mcp) => {
                     const pf = mcpPreflightMap[mcp.name]
                     const isLocalOnly = mcp.portability === 'local-only'
-                    const pfFailed = pf && !pf.ok
-                    const tone = isLocalOnly || pfFailed ? 'warning' : 'success'
+                    const isScriptReview = mcp.portability === 'script-review'
+                    const preflightMissingOrFailed =
+                      mcp.portability === 'needs-preflight' && (!pf || !pf.ok)
+                    const needsReview = isScriptReview || preflightMissingOrFailed
+                    const tone = isLocalOnly || needsReview ? 'warning' : 'success'
                     const desc = pf?.statusDetail || mcp.reason || `${mcp.transport}${mcp.command ? ` (${mcp.command})` : ''}`
                     return (
                       <div
@@ -481,7 +539,7 @@ export function RemoteSyncWizardModal({
                         <Badge tone={tone} size="xs" pill={false}>
                           {isLocalOnly
                             ? t('serverConnection.syncBadgeLocalOnly')
-                            : pfFailed
+                            : needsReview
                               ? t('serverConnection.syncBadgeReview')
                               : t('serverConnection.syncBadgeReady')}
                         </Badge>

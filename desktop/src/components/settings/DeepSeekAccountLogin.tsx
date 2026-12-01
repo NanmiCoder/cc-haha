@@ -5,6 +5,7 @@ import { Input } from '@/components/ui/Input'
 import { hahaDeepSeekOAuthApi } from '../../api/hahaDeepSeekOAuth'
 import { useHahaDeepSeekOAuthStore } from '../../stores/hahaDeepSeekOAuthStore'
 import { useServerConnectionStore } from '../../stores/serverConnectionStore'
+import { useSettingsStore } from '../../stores/settingsStore'
 import { useTranslation } from '../../i18n'
 import { copyTextToClipboard } from '@/lib/clipboard'
 import { getDesktopHost } from '../../lib/desktopHost'
@@ -55,7 +56,10 @@ export function DeepSeekAccountLogin() {
         try {
           const started = await startRemoteLoopbackOAuthFlow({
             callbackPath: '/oauth/callback',
-            startRemote: (opts) => hahaDeepSeekOAuthApi.start(opts),
+            startRemote: (opts) => hahaDeepSeekOAuthApi.start({
+              ...opts,
+              locale: useSettingsStore.getState().locale,
+            }),
             completeRemote: (payload) => hahaDeepSeekOAuthApi.complete(payload),
             onAuthorized: async () => {
               activeRelayIdRef.current = null

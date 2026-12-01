@@ -22,7 +22,10 @@ import { isRemoteServerMode } from '../lib/serverModeState'
 async function notifyDesktopRestartAdapters(): Promise<string | null> {
   if (isRemoteServerMode()) {
     try {
-      await adaptersApi.restartRuntime()
+      const res = await adaptersApi.restartRuntime()
+      if (res && res.managed === false) {
+        return 'Configuration saved on the remote server, but managed IM adapter restart is unavailable (server may have been started with --no-adapters or host bridge is offline). Restart the remote server to apply changes.'
+      }
       return null
     } catch (err) {
       if (typeof console !== 'undefined') {

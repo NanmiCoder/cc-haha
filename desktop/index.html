@@ -3,16 +3,17 @@
   <head>
     <meta charset="UTF-8" />
     <!--
-      Conservative CSP: hardens default/object/base-uri without breaking the app.
+      Baseline CSP: hardens default/object/base-uri without breaking the app.
       script/style keep 'unsafe-inline' + 'unsafe-eval' on purpose - Emotion CSS-in-JS
       injects runtime <style> tags, the startup watchdog below is inline, and shiki/
-      mermaid/Vite rely on eval. connect-src stays permissive (localhost sidecar + ws +
-      https) so renderer fetches and dev HMR keep working. Tighten only after verifying
-      on a packaged build.
+      mermaid/Vite rely on eval. connect-src/img-src/media-src include https:/wss: and
+      http:/ws: here so Chromium's CSP intersection does not veto dynamic LAN/Tailscale
+      remote server origins while Electron Main tightens the effective policy via
+      webRequest.onHeadersReceived to the exact active/configured remote server origin(s).
     -->
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob: https: http://127.0.0.1:* http://localhost:*; connect-src 'self' https: http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:*; worker-src 'self' blob:; media-src 'self' data: blob: http://127.0.0.1:* http://localhost:*; object-src 'none'; base-uri 'self'"
+      content="default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob: https: http:; connect-src 'self' https: wss: http: ws:; worker-src 'self' blob:; media-src 'self' data: blob: https: http:; object-src 'none'; base-uri 'self'"
     />
     <!--
       `viewport-fit=cover` MUST live here, in the markup. iOS WebKit reads the

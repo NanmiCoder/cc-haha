@@ -338,6 +338,7 @@ export interface ChromeConnectionManagerOptions {
   transportFactory?: ChromeTransportFactory
   customExecutablePath?: string
   customUserDataDir?: string
+  getUid?: () => number
 }
 
 const DEFAULT_APPROVAL_TIMEOUT_MS = 30_000
@@ -362,6 +363,7 @@ export class ChromeConnectionManager {
   private readonly approvalTimeoutMs: number
   private readonly spawnFn: typeof spawn
   private readonly transportFactory: ChromeTransportFactory
+  private readonly getUid?: () => number
   private customExecutablePath?: string
   private customUserDataDir?: string
 
@@ -379,6 +381,7 @@ export class ChromeConnectionManager {
     this.approvalTimeoutMs =
       options.approvalTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS
     this.spawnFn = options.spawnFn ?? spawn
+    this.getUid = options.getUid ?? (typeof process.getuid === 'function' ? () => process.getuid!() : undefined)
     this.customExecutablePath = options.customExecutablePath
     this.customUserDataDir = options.customUserDataDir
     this.transportFactory =
@@ -683,7 +686,17 @@ export class ChromeConnectionManager {
 
     await this.disconnect()
 
-    const profileDir = getManagedChromeProfileDir(this.env)
+    let profileDir = getManagedChromeProfileDir(this.env)
+    const isSnapChromium =
+      this.platform === 'linux' &&
+      targetBrowser.executablePath.startsWith('/snap/')
+    if (isSnapChromium && profileDir.split('/').some((seg) => seg.startsWith('.') && seg.length > 1)) {
+      // Snap-packaged Chromium on Ubuntu is AppArmor-confined and cannot read or
+      // write hidden dot-directories under $HOME (such as ~/.claude/...). Use a
+      // non-hidden directory under $HOME instead.
+      const home = this.env.HOME?.trim() || homedir()
+      profileDir = posix.join(home, 'cc-haha-chrome-profile')
+    }
     this.fsApi.mkdirSync(profileDir, { recursive: true })
 
     // Remove any stale DevToolsActivePort from a previous managed run
@@ -698,6 +711,11 @@ export class ChromeConnectionManager {
     const isContainerized =
       this.env.CC_HAHA_CHROME_NO_SANDBOX === '1' ||
       (this.platform === 'linux' && this.fsApi.existsSync('/.dockerenv'))
+    const isRootUser =
+      this.platform === 'linux' &&
+      typeof this.getUid === 'function' &&
+      this.getUid() === 0
+    const needsNoSandbox = isContainerized || isRootUser
 
     const args = [
       `--user-data-dir=${profileDir}`,
@@ -706,7 +724,8 @@ export class ChromeConnectionManager {
       '--no-default-browser-check',
       '--disable-background-networking',
       ...(useHeadless ? ['--headless=new'] : []),
-      ...(isContainerized ? ['--disable-dev-shm-usage', '--no-sandbox'] : []),
+      ...(isContainerized ? ['--disable-dev-shm-usage'] : []),
+      ...(needsNoSandbox ? ['--no-sandbox'] : []),
       'about:blank',
     ]
 

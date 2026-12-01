@@ -40,6 +40,9 @@ class MockCdpTransport implements CdpTransport {
     if (method === 'Page.captureScreenshot') {
       return { data: 'aW5pdGlhbC1mcmFtZQ==' } as T
     }
+    if (method === 'Page.getLayoutMetrics') {
+      return { cssLayoutViewport: { clientWidth: 800, clientHeight: 600 } } as T
+    }
     if (method === 'Page.navigate') {
       return { frameId: 'frame-1' } as T
     }
@@ -163,9 +166,43 @@ describe('remote Browser Use: auto-headless, sidecar CDP, takeover REST, and CDP
     await service.executeTabs({ action: 'list', sessionId: 'sess-remote-1', target: 'chrome' })
 
     const events: RemoteBrowserLiveEvent[] = []
-    const { tabId, detach } = await service.attachLiveView('target-1', (ev) => events.push(ev))
+    let congested = false
+    const { tabId, detach } = await service.attachLiveView('target-1', (ev) => events.push(ev), {
+      isCongested: () => congested,
+      minFrameIntervalMs: 0,
+      keepaliveIntervalMs: 30,
+    })
     expect(tabId).toBe('target-1')
-    expect(mockTransport.sent.some((c) => c.method === 'Page.startScreencast' && c.sessionId === 'cdp-sess-1')).toBe(true)
+    const startScreencastCmd = mockTransport.sent.find(
+      (c) => c.method === 'Page.startScreencast' && c.sessionId === 'cdp-sess-1',
+    )
+    expect(startScreencastCmd).toBeDefined()
+    expect(startScreencastCmd?.params?.everyNthFrame).toBe(2)
+
+    // Initial screenshot uses real viewport metrics (800x600) from Page.getLayoutMetrics
+    await new Promise((r) => setTimeout(r, 10))
+    const initialShot = events.find((e) => e.type === 'frame' && e.data === 'aW5pdGlhbC1mcmFtZQ==')
+    expect(initialShot).toBeDefined()
+    if (initialShot && initialShot.type === 'frame') {
+      expect(initialShot.width).toBe(800)
+      expect(initialShot.height).toBe(600)
+    }
+
+    // Backpressure: congested viewer skips frame while CDP frame is still acked
+    congested = true
+    mockTransport.emit(
+      'Page.screencastFrame',
+      { data: 'ZHJvcHBlZC1mcmFtZQ==', sessionId: 41, metadata: { deviceWidth: 800, deviceHeight: 600 } },
+      'cdp-sess-1',
+    )
+    expect(mockTransport.sent.some((c) => c.method === 'Page.screencastFrameAck' && c.params?.sessionId === 41)).toBe(true)
+    expect(events.some((e) => e.type === 'frame' && e.data === 'ZHJvcHBlZC1mcmFtZQ==')).toBe(false)
+    congested = false
+
+    // Keepalive emits periodic status frames on static pages
+    const statusCountBefore = events.filter((e) => e.type === 'status').length
+    await new Promise((r) => setTimeout(r, 45))
+    expect(events.filter((e) => e.type === 'status').length).toBeGreaterThan(statusCountBefore)
 
     // Simulate incoming CDP screencast frame
     mockTransport.emit(

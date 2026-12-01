@@ -8,9 +8,13 @@ type ConnectionStateHandler = (state: WebSocketConnectionState) => void
 
 const HEARTBEAT_INTERVAL_MS = 30_000
 const HEARTBEAT_TIMEOUT_MS = 10_000
+const WS_TICKET_TIMEOUT_MS = 5_000
+const ADMIN_TOKEN_PREFIX = 'cch_srv_'
+const ADMIN_TOKEN_REVOKED_CLOSE_CODE = 4001
 
 type Connection = {
-  ws: WebSocket
+  ws: WebSocket | null
+  opening: boolean
   handlers: Set<MessageHandler>
   stateHandlers: Set<ConnectionStateHandler>
   state: WebSocketConnectionState
@@ -22,12 +26,49 @@ type Connection = {
   pendingMessages: ClientMessage[]
 }
 
+/**
+ * Exchange a long-lived Server Admin Token (`cch_srv_...`) for a single-use
+ * 30-second WebSocket ticket so the permanent token never appears in reverse
+ * proxy URL logs. Returns null for non-admin tokens or if the server does not
+ * support tickets yet (caller falls back to legacy `?token=`).
+ */
+export async function requestRemoteWsTicket(
+  options: { timeoutMs?: number } = {},
+): Promise<string | null> {
+  const token = getAuthToken()
+  if (!token || !token.startsWith(ADMIN_TOKEN_PREFIX)) {
+    return null
+  }
+  const base = getBaseUrl().replace(/\/+$/, '')
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), options.timeoutMs ?? WS_TICKET_TIMEOUT_MS)
+  try {
+    const res = await fetch(`${base}/api/server-auth/ws-ticket`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+      signal: controller.signal,
+    })
+    if (!res.ok) return null
+    const body = await res.json().catch(() => null) as { ok?: unknown; ticket?: unknown } | null
+    if (body?.ok === true && typeof body.ticket === 'string' && body.ticket.trim().length > 0) {
+      return body.ticket.trim()
+    }
+    return null
+  } catch {
+    return null
+  } finally {
+    clearTimeout(timeout)
+  }
+}
+
 class WebSocketManager {
   private connections = new Map<string, Connection>()
 
   isConnected(sessionId: string): boolean {
     const conn = this.connections.get(sessionId)
-    return conn?.ws.readyState === WebSocket.OPEN
+    return conn?.ws?.readyState === WebSocket.OPEN
   }
 
   getConnectedSessionIds(): string[] {
@@ -40,18 +81,21 @@ class WebSocketManager {
       existing &&
       !existing.intentionalClose &&
       (
-        existing.ws.readyState === WebSocket.OPEN ||
-        existing.ws.readyState === WebSocket.CONNECTING ||
+        existing.opening ||
+        existing.ws?.readyState === WebSocket.OPEN ||
+        existing.ws?.readyState === WebSocket.CONNECTING ||
         existing.reconnectTimer !== null
       )
     ) {
       return
     }
 
-    const ws = new WebSocket(buildSessionWebSocketUrl(sessionId))
+    const token = getAuthToken()
+    const useTicketExchange = Boolean(token && token.startsWith(ADMIN_TOKEN_PREFIX))
 
     const conn: Connection = {
-      ws,
+      ws: null,
+      opening: useTicketExchange,
       handlers: existing?.handlers ?? new Set(),
       stateHandlers: existing?.stateHandlers ?? new Set(),
       state: existing && existing.reconnectAttempt > 0 ? 'reconnecting' : 'connecting',
@@ -64,6 +108,24 @@ class WebSocketManager {
     }
     this.connections.set(sessionId, conn)
     this.emitConnectionState(conn, conn.state)
+
+    if (!useTicketExchange) {
+      this.openSocket(sessionId, conn, buildSessionWebSocketUrl(sessionId))
+      return
+    }
+
+    void requestRemoteWsTicket().then((ticket) => {
+      if (conn.intentionalClose || this.connections.get(sessionId) !== conn) {
+        return
+      }
+      conn.opening = false
+      this.openSocket(sessionId, conn, buildSessionWebSocketUrl(sessionId, { ticket }))
+    })
+  }
+
+  private openSocket(sessionId: string, conn: Connection, url: string) {
+    const ws = new WebSocket(url)
+    conn.ws = ws
 
     ws.onopen = () => {
       const isReconnect = conn.reconnectAttempt > 0
@@ -96,9 +158,13 @@ class WebSocketManager {
       }
     }
 
-    ws.onclose = () => {
+    ws.onclose = (event) => {
       this.stopPingLoopForConnection(conn)
       if (!conn.intentionalClose && this.connections.get(sessionId) === conn) {
+        if (event?.code === ADMIN_TOKEN_REVOKED_CLOSE_CODE) {
+          this.emitConnectionState(conn, 'disconnected')
+          return
+        }
         this.emitConnectionState(conn, 'reconnecting')
         this.scheduleReconnect(sessionId, conn)
       }
@@ -114,6 +180,7 @@ class WebSocketManager {
     if (!conn) return
 
     conn.intentionalClose = true
+    conn.opening = false
     this.stopPingLoopForConnection(conn)
     if (conn.reconnectTimer) {
       clearTimeout(conn.reconnectTimer)
@@ -122,7 +189,7 @@ class WebSocketManager {
     conn.pendingMessages = []
     this.emitConnectionState(conn, 'disconnected')
 
-    conn.ws.close()
+    conn.ws?.close()
     this.connections.delete(sessionId)
   }
 
@@ -140,7 +207,7 @@ class WebSocketManager {
       if (!conn) return
     }
 
-    if (conn.ws.readyState === WebSocket.OPEN) {
+    if (conn.ws?.readyState === WebSocket.OPEN) {
       conn.ws.send(JSON.stringify(message))
       return
     }
@@ -148,8 +215,12 @@ class WebSocketManager {
     conn.pendingMessages.push(message)
 
     if (
-      conn.ws.readyState === WebSocket.CLOSED ||
-      conn.ws.readyState === WebSocket.CLOSING
+      !conn.opening &&
+      (
+        !conn.ws ||
+        conn.ws.readyState === WebSocket.CLOSED ||
+        conn.ws.readyState === WebSocket.CLOSING
+      )
     ) {
       if (!conn.intentionalClose && !conn.reconnectTimer) {
         this.scheduleReconnect(sessionId, conn)
@@ -191,7 +262,7 @@ class WebSocketManager {
     conn.pingInterval = setInterval(() => {
       if (
         this.connections.get(sessionId) !== conn ||
-        conn.ws.readyState !== WebSocket.OPEN
+        conn.ws?.readyState !== WebSocket.OPEN
       ) {
         return
       }
@@ -208,7 +279,7 @@ class WebSocketManager {
         conn.pongTimeout = null
         if (
           this.connections.get(sessionId) === conn &&
-          conn.ws.readyState === WebSocket.OPEN
+          conn.ws?.readyState === WebSocket.OPEN
         ) {
           conn.ws.close()
         }
@@ -248,17 +319,26 @@ class WebSocketManager {
   }
 }
 
-export function buildSessionWebSocketUrl(sessionId: string) {
+export function buildSessionWebSocketUrl(
+  sessionId: string,
+  options?: { ticket?: string | null },
+) {
   const url = new URL(getBaseUrl())
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
   const basePath = url.pathname === '/' ? '' : url.pathname.replace(/\/$/, '')
   url.pathname = `${basePath}/ws/${encodeURIComponent(sessionId)}`
 
+  const ticket = options?.ticket?.trim() || null
   const token = getAuthToken()
-  if (token) {
+  if (ticket) {
+    url.searchParams.set('ticket', ticket)
+    url.searchParams.delete('token')
+  } else if (token) {
     url.searchParams.set('token', token)
+    url.searchParams.delete('ticket')
   } else {
     url.searchParams.delete('token')
+    url.searchParams.delete('ticket')
   }
   // Tells the server this composer can show next-prompt suggestions. The
   // touch composer has no Tab key, so it never opts in to the extra request.

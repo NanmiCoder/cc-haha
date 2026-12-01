@@ -12,6 +12,7 @@ import type {
 const MAX_SKILL_FILES = 200
 const MAX_SKILL_FILE_BYTES = 5 * 1024 * 1024
 const MAX_SKILL_TOTAL_BYTES = 20 * 1024 * 1024
+const VALID_REMOTE_SKILL_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 const SKIP_SKILL_DIRS = new Set(['node_modules', '.git', '__pycache__', '.venv', 'venv', '.DS_Store'])
 const PURE_TEXT_EXTENSIONS = new Set(['.md', '.txt', '.json', '.yaml', '.yml', '.toml'])
 
@@ -39,10 +40,14 @@ const PORTABLE_SETTING_KEYS = [
 const MACOS_WARNING_PATTERNS: Array<{ re: RegExp; label: string }> = [
   { re: /\/Users\/[A-Za-z0-9._-]+/, label: 'References hardcoded macOS /Users/ path' },
   { re: /\/opt\/homebrew\//, label: 'References /opt/homebrew/ path' },
+  { re: /[A-Za-z]:\\Users\\[A-Za-z0-9._-]+/, label: 'References hardcoded Windows path' },
   { re: /\bosascript\b/, label: 'Invokes macOS osascript' },
   { re: /\b(?:pbcopy|pbpaste)\b/, label: 'Invokes macOS clipboard tool (pbcopy/pbpaste)' },
   { re: /\b(?:mdfind|sips)\b/, label: 'Invokes macOS-only CLI tool' },
 ]
+
+const HARDCODED_HOST_PATH_RE = /(?:^|[\s"'=])(?:\/Users\/|\/opt\/homebrew\/|\/Applications\/|[A-Za-z]:\\)/
+const ENV_VAR_REF_RE = /\$\{[A-Za-z_][A-Za-z0-9_]*\}/
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
@@ -53,6 +58,26 @@ function isLoopbackUrl(rawUrl: string | undefined): boolean {
   try {
     const host = new URL(rawUrl.trim()).hostname.replace(/^\[/, '').replace(/\]$/, '').toLowerCase()
     return host === 'localhost' || host === '::1' || host === '127.0.0.1' || host.startsWith('127.')
+  } catch {
+    return false
+  }
+}
+
+function isPrivateLanUrl(rawUrl: string | undefined): boolean {
+  if (!rawUrl?.trim()) return false
+  try {
+    const host = new URL(rawUrl.trim()).hostname.replace(/^\[/, '').replace(/\]$/, '').toLowerCase()
+    if (host.endsWith('.local')) return true
+    if (host.startsWith('10.') || host.startsWith('192.168.') || host.startsWith('fc') || host.startsWith('fd') || host.startsWith('fe80:')) {
+      return true
+    }
+    const parts = host.split('.')
+    if (parts.length === 4) {
+      const first = Number(parts[0])
+      const second = Number(parts[1])
+      if (first === 172 && second >= 16 && second <= 31) return true
+    }
+    return false
   } catch {
     return false
   }
@@ -89,7 +114,11 @@ function scanProviders(configDir: string): LocalProviderSyncCandidate[] {
     if (!id || !name || !baseUrl) continue
 
     const proxy = isRecord(item.proxy) ? item.proxy : null
-    const hasLocalProxy = proxy?.mode === 'manual' && typeof proxy.url === 'string' && isLoopbackUrl(proxy.url)
+    const hasLocalProxy =
+      proxy?.mode === 'manual' &&
+      typeof proxy.url === 'string' &&
+      (isLoopbackUrl(proxy.url) || isPrivateLanUrl(proxy.url))
+    const hasPrivateLanBaseUrl = isPrivateLanUrl(baseUrl)
 
     let portability: 'ready' | 'local-only' = 'ready'
     let reason: string | undefined
@@ -103,6 +132,8 @@ function scanProviders(configDir: string): LocalProviderSyncCandidate[] {
     } else if (!apiKey.trim()) {
       portability = 'local-only'
       reason = 'No API key configured'
+    } else if (hasPrivateLanBaseUrl) {
+      reason = 'Points to a private LAN address (may be unreachable from public cloud servers)'
     }
 
     results.push({
@@ -112,6 +143,7 @@ function scanProviders(configDir: string): LocalProviderSyncCandidate[] {
       baseUrl,
       apiFormat,
       hasLocalProxy,
+      ...(hasPrivateLanBaseUrl ? { hasPrivateLanBaseUrl: true } : {}),
       portability,
       ...(reason ? { reason } : {}),
     })
@@ -157,19 +189,29 @@ function inspectSkillDir(
 
   const skillMd = fs.readFileSync(entryPath, 'utf8')
   const description = extractSkillDescription(skillMd)
+  const nameValid = VALID_REMOTE_SKILL_NAME_RE.test(name) && name !== '.' && name !== '..'
+  const incompatibleReason = nameValid
+    ? undefined
+    : 'Skill folder name uses characters unsupported by remote upload (allowed: letters, digits, ".", "_", "-")'
 
   // Check if installed from ClawHub / SkillHub market
   const marketMetaRaw = readJsonFileSafe(path.join(skillDir, '.market-meta.json'))
   if (isRecord(marketMetaRaw) && typeof marketMetaRaw.id === 'string' && marketMetaRaw.id.trim()) {
+    const marketOwner =
+      typeof marketMetaRaw.owner === 'string' && marketMetaRaw.owner.trim()
+        ? marketMetaRaw.owner.trim()
+        : undefined
     return {
       name,
       description,
       rootFlavor,
-      lane: 'market',
+      lane: incompatibleReason ? 'script-review' : 'market',
       marketId: marketMetaRaw.id.trim(),
       marketSource: typeof marketMetaRaw.source === 'string' ? marketMetaRaw.source : undefined,
+      ...(marketOwner ? { marketOwner } : {}),
+      ...(incompatibleReason ? { incompatibleReason } : {}),
       fileCount: 1,
-      warnings: [],
+      warnings: incompatibleReason ? [incompatibleReason] : [],
     }
   }
 
@@ -180,6 +222,9 @@ function inspectSkillDir(
       warnSet.add(w)
       warnings.push(w)
     }
+  }
+  if (incompatibleReason) {
+    addWarning(incompatibleReason)
   }
 
   let fileCount = 0
@@ -250,6 +295,7 @@ function inspectSkillDir(
     description,
     rootFlavor,
     lane,
+    ...(incompatibleReason ? { incompatibleReason } : {}),
     fileCount,
     warnings,
   }
@@ -323,8 +369,8 @@ function scanUserMcpServers(homeDir: string, configDir: string): LocalMcpSyncCan
           results.push({
             name,
             transport: type,
-            portability: 'needs-preflight',
-            reason: 'Uses local headersHelper shell command',
+            portability: 'script-review',
+            reason: 'Uses local headersHelper shell command — verify it exists on the remote server',
             config: rawConfig,
           })
         } else {
@@ -337,15 +383,62 @@ function scanUserMcpServers(homeDir: string, configDir: string): LocalMcpSyncCan
         }
       } else {
         const command = typeof rawConfig.command === 'string' ? rawConfig.command : ''
-        const isHardcodedMacPath = command.startsWith('/Users/') || command.startsWith('/opt/homebrew/') || command.startsWith('/Applications/')
-        results.push({
-          name,
-          transport: 'stdio',
-          command,
-          portability: isHardcodedMacPath ? 'local-only' : 'needs-preflight',
-          ...(isHardcodedMacPath ? { reason: `Uses macOS-specific path: ${command}` } : {}),
-          config: rawConfig,
-        })
+        const isHardcodedHostCommand =
+          command.startsWith('/Users/') ||
+          command.startsWith('/opt/homebrew/') ||
+          command.startsWith('/Applications/') ||
+          /^[A-Za-z]:\\/.test(command)
+
+        const rawArgs = Array.isArray(rawConfig.args)
+          ? rawConfig.args.filter((item): item is string => typeof item === 'string')
+          : []
+        const rawEnv = isRecord(rawConfig.env)
+          ? Object.entries(rawConfig.env).filter((entry): entry is [string, string] => typeof entry[1] === 'string')
+          : []
+
+        const hasHardcodedPathInArgsOrEnv =
+          rawArgs.some((arg) => HARDCODED_HOST_PATH_RE.test(arg)) ||
+          rawEnv.some(([, val]) => HARDCODED_HOST_PATH_RE.test(val))
+        const hasEnvVarRef =
+          rawArgs.some((arg) => ENV_VAR_REF_RE.test(arg)) ||
+          rawEnv.some(([, val]) => ENV_VAR_REF_RE.test(val))
+
+        if (isHardcodedHostCommand) {
+          results.push({
+            name,
+            transport: 'stdio',
+            command,
+            portability: 'local-only',
+            reason: `Uses host-specific binary path: ${command}`,
+            config: rawConfig,
+          })
+        } else if (hasHardcodedPathInArgsOrEnv) {
+          results.push({
+            name,
+            transport: 'stdio',
+            command,
+            portability: 'script-review',
+            reason: 'Arguments or env reference a local host path (/Users/, /opt/homebrew/, or Windows drive) that may not exist on the remote server',
+            config: rawConfig,
+          })
+        } else if (hasEnvVarRef) {
+          results.push({
+            name,
+            transport: 'stdio',
+            command,
+            portability: 'script-review',
+            reason: 'References local environment variables (${...}) — verify they are configured on the remote server',
+            config: rawConfig,
+          })
+        } else {
+          results.push({
+            name,
+            transport: 'stdio',
+            command,
+            portability: 'needs-preflight',
+            config: rawConfig,
+          })
+        }
       }
     }
   }

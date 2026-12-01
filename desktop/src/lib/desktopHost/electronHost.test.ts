@@ -564,4 +564,65 @@ describe('electron desktop host', () => {
     expect(isElectronIpcChannelAllowedForPetWindow(ELECTRON_IPC_CHANNELS.serverProfilesSave)).toBe(false)
     expect(isElectronIpcChannelAllowedForPetWindow(ELECTRON_IPC_CHANNELS.serverProfilesSwitch)).toBe(false)
   })
+
+  it('routes hostTunnel Cloudflare tunnel & keepAwake controls through validated Electron IPC and excludes secondary/browser callers', async () => {
+    const status = {
+      running: true,
+      starting: false,
+      mode: 'quick' as const,
+      publicUrl: 'https://mac-host.trycloudflare.com',
+      targetPort: 3456,
+      keepAwake: true,
+      error: null,
+      errorCode: null,
+    }
+    const invoke = vi.fn().mockResolvedValue(status)
+    const subscribe = vi.fn().mockResolvedValue(() => {})
+    const host = createElectronHost({ invoke, subscribe })
+
+    expect(host.hostTunnel).toBeDefined()
+    await expect(host.hostTunnel!.getStatus()).resolves.toEqual(status)
+    await host.hostTunnel!.start({ mode: 'quick', keepAwake: true })
+    await host.hostTunnel!.start({ mode: 'named', tunnelToken: 'token-123', customUrl: 'https://host.example.com' })
+    await host.hostTunnel!.setKeepAwake(false)
+    await host.hostTunnel!.stop()
+    const handler = vi.fn()
+    await host.hostTunnel!.onStatusChanged?.(handler)
+
+    expect(invoke).toHaveBeenNthCalledWith(1, ELECTRON_IPC_CHANNELS.hostTunnelGetStatus, undefined)
+    expect(invoke).toHaveBeenNthCalledWith(2, ELECTRON_IPC_CHANNELS.hostTunnelStart, { mode: 'quick', keepAwake: true })
+    expect(invoke).toHaveBeenNthCalledWith(3, ELECTRON_IPC_CHANNELS.hostTunnelStart, {
+      mode: 'named',
+      tunnelToken: 'token-123',
+      customUrl: 'https://host.example.com',
+    })
+    expect(invoke).toHaveBeenNthCalledWith(4, ELECTRON_IPC_CHANNELS.hostTunnelSetKeepAwake, false)
+    expect(invoke).toHaveBeenNthCalledWith(5, ELECTRON_IPC_CHANNELS.hostTunnelStop, undefined)
+    expect(subscribe).toHaveBeenCalledWith(ELECTRON_EVENT_CHANNELS.hostTunnelStatusChanged, handler)
+
+    for (const invalid of [
+      { mode: 'ssh' },
+      { mode: 'quick', targetPort: 3456 },
+      { mode: 'quick', keepAwake: 'yes' },
+      { mode: 'named', tunnelToken: 123 },
+    ]) {
+      await expect(host.hostTunnel!.start(invalid as never)).rejects.toThrow('Invalid Electron IPC payload')
+    }
+    await expect(host.hostTunnel!.setKeepAwake('true' as never)).rejects.toThrow('Invalid Electron IPC payload')
+
+    const { isElectronIpcChannelAllowedForPetWindow, isElectronIpcChannelAllowedForUsageWidgetWindow } =
+      await import('../../../electron/ipc/capabilities')
+    for (const channel of [
+      ELECTRON_IPC_CHANNELS.hostTunnelGetStatus,
+      ELECTRON_IPC_CHANNELS.hostTunnelStart,
+      ELECTRON_IPC_CHANNELS.hostTunnelStop,
+      ELECTRON_IPC_CHANNELS.hostTunnelSetKeepAwake,
+    ]) {
+      expect(isElectronIpcChannelAllowedForPetWindow(channel)).toBe(false)
+      expect(isElectronIpcChannelAllowedForUsageWidgetWindow(channel)).toBe(false)
+    }
+
+    const { browserHost } = await import('./browserHost')
+    expect(browserHost.hostTunnel).toBeUndefined()
+  })
 })

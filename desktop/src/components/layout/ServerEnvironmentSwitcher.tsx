@@ -5,6 +5,7 @@ import {
   ChevronDown,
   Cloud,
   Monitor,
+  Plus,
   RefreshCw,
   SlidersHorizontal,
 } from 'lucide-react'
@@ -84,6 +85,10 @@ export function ServerEnvironmentSwitcher({ expanded, activeLayer = true }: Serv
   const activeProfile = useMemo(
     () => effectiveProfiles.find((entry) => entry.id === activeProfileId) ?? effectiveProfiles[0],
     [activeProfileId, effectiveProfiles],
+  )
+  const hasRemoteProfiles = useMemo(
+    () => effectiveProfiles.some((entry) => entry.mode === 'remote'),
+    [effectiveProfiles],
   )
 
   const statusTone: Tone =
@@ -231,6 +236,14 @@ export function ServerEnvironmentSwitcher({ expanded, activeLayer = true }: Serv
 
             <div className="mx-1 my-1 border-t border-[var(--color-border)]" role="separator" />
 
+            {!hasRemoteProfiles ? (
+              <SidebarMenuItem
+                icon={<Plus size={15} strokeWidth={ICON_STROKE} aria-hidden="true" />}
+                onClick={openManageSettings}
+              >
+                {t('serverConnection.sidebarConnectRemote')}
+              </SidebarMenuItem>
+            ) : null}
             <SidebarMenuItem
               icon={<RefreshCw size={15} strokeWidth={ICON_STROKE} aria-hidden="true" />}
               onClick={() => {

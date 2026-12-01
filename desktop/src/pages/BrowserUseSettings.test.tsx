@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import '@testing-library/jest-dom'
 import type { BrowserUseConfig, BrowserUseStatus } from '@/api/browserUse'
 import { useBrowserUseStore } from '@/stores/browserUseStore'
+import { useServerConnectionStore } from '@/stores/serverConnectionStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { BrowserUseSettings } from './BrowserUseSettings'
 
@@ -352,5 +353,27 @@ describe('BrowserUseSettings', () => {
     await waitFor(() => {
       expect(apiMock.updateConfig).toHaveBeenCalledWith({ chromeCdpUrl: 'http://browser:9222' })
     })
+  })
+
+  it('hides local Workspace controls and chrome://inspect Live Attach wizard on headless remote servers', async () => {
+    const prevState = useServerConnectionStore.getState()
+    useServerConnectionStore.setState({
+      activeMode: 'remote',
+      hostInfo: { hostname: 'tencent-vps', platform: 'linux', arch: 'x64' },
+      capabilities: {
+        ...prevState.capabilities,
+        workspaceBrowserBridge: false,
+      },
+    })
+    try {
+      render(<BrowserUseSettings />)
+      expect(await screen.findByTestId('browser-use-remote-host-notice')).toBeInTheDocument()
+      expect(screen.getByTestId('browser-use-headless-workspace-notice')).toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: '2-step setup guide' })).not.toBeInTheDocument()
+      expect(screen.queryByLabelText('Show virtual cursor and action effects')).not.toBeInTheDocument()
+      expect(screen.getByLabelText('External / Sidecar CDP Endpoint')).toBeInTheDocument()
+    } finally {
+      useServerConnectionStore.setState(prevState)
+    }
   })
 })

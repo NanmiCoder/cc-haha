@@ -2,10 +2,12 @@ import '@testing-library/jest-dom/vitest'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ServerConnectionSettings } from './ServerConnectionSettings'
+import { api } from '@/api/client'
 import { remoteSyncApi } from '@/api/remoteSync'
 import { browserHost } from '@/lib/desktopHost/browserHost'
 import type { DesktopHost } from '@/lib/desktopHost/types'
 import { useServerConnectionStore } from '@/stores/serverConnectionStore'
+import { useSettingsStore } from '@/stores/settingsStore'
 
 describe('ServerConnectionSettings', () => {
   const originalDesktopHost = window.desktopHost
@@ -18,6 +20,7 @@ describe('ServerConnectionSettings', () => {
 
   beforeEach(() => {
     window.localStorage.setItem('cc-haha-locale', 'en')
+    useSettingsStore.setState({ locale: 'en' })
     saveProfileSpy.mockReset()
     deleteProfileSpy.mockReset()
     testConnectionSpy.mockReset()
@@ -109,7 +112,7 @@ describe('ServerConnectionSettings', () => {
     await waitFor(() => expect(requestSwitchSpy).toHaveBeenCalledWith('local'))
   })
 
-  it('opens the Add Remote Server modal, tests connection, warns on public cleartext HTTP, and saves profile', async () => {
+  it('opens the Add Remote Server modal with manual config collapsed by default, validates, warns on public HTTP, saves, and immediately switches', async () => {
     testConnectionSpy.mockResolvedValue({
       ok: true,
       latencyMs: 31,
@@ -138,6 +141,15 @@ describe('ServerConnectionSettings', () => {
     fireEvent.click(screen.getByTestId('server-profile-add-button'))
     expect(await screen.findByRole('dialog')).toBeInTheDocument()
 
+    // Manual configuration starts collapsed for new profiles
+    expect(screen.queryByTestId('server-manual-config-fields')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByTestId('server-manual-config-toggle'))
+    expect(screen.getByTestId('server-manual-config-fields')).toBeInTheDocument()
+
+    // Clear semantic validation error when saving empty manual form
+    fireEvent.click(screen.getByRole('button', { name: /^保存$|^Save$/i }))
+    expect(await screen.findByRole('alert')).toHaveTextContent(/Please enter a profile name|请填写节点名称/i)
+
     const nameInput = screen.getByLabelText(/节点名称|Profile Name/i)
     const urlInput = screen.getByLabelText(/服务端地址|Server URL/i)
     const tokenInput = screen.getByLabelText(/管理员令牌|Administrator token/i)
@@ -146,8 +158,11 @@ describe('ServerConnectionSettings', () => {
     fireEvent.change(urlInput, { target: { value: 'http://203.0.113.99:3456' } })
     fireEvent.change(tokenInput, { target: { value: 'cch_srv_secret_token_0000' } })
 
-    // Public cleartext HTTP warning appears as role="alert"
-    expect(await screen.findByRole('alert')).toBeInTheDocument()
+    // Public cleartext HTTP warning appears with button jumping straight to Secure Public Access tab
+    expect(await screen.findByTestId('server-draft-insecure-http-guide-btn')).toBeInTheDocument()
+    fireEvent.click(screen.getByTestId('server-draft-insecure-http-guide-btn'))
+    expect(await screen.findByTestId('server-guide-panel-secure-network')).toBeInTheDocument()
+    fireEvent.click(screen.getByTestId('server-guide-ready-to-add-btn'))
 
     const modalTestButtons = screen.getAllByRole('button', { name: /测试连通性|Test Connection/i })
     fireEvent.click(modalTestButtons[modalTestButtons.length - 1]!)
@@ -171,9 +186,12 @@ describe('ServerConnectionSettings', () => {
         defaultWorkDir: null,
       })
     })
+    await waitFor(() => {
+      expect(requestSwitchSpy).toHaveBeenCalledWith('srv-2')
+    })
   })
 
-  it('supports one-click Quick Paste pairing via cchaha://connect?...#pair=...', async () => {
+  it('supports one-click Quick Paste pairing via cchaha://connect?...#pair=... and switches immediately when checked', async () => {
     claimPairingSpy.mockResolvedValue({
       ok: true,
       serverUrl: 'http://192.168.1.50:3456',
@@ -217,6 +235,110 @@ describe('ServerConnectionSettings', () => {
         defaultWorkDir: '/workspace',
       })
     })
+    await waitFor(() => {
+      expect(requestSwitchSpy).toHaveBeenCalledWith('srv-paired')
+    })
+  })
+
+  it('shows empty-state onboarding guide when no remote servers exist and transitions from guide modal to Add modal', async () => {
+    useServerConnectionStore.setState({
+      activeProfileId: 'local',
+      activeMode: 'local',
+      profiles: [
+        {
+          id: 'local',
+          name: 'Local',
+          mode: 'local',
+          baseUrl: 'http://127.0.0.1:3456',
+          defaultWorkDir: null,
+          tokenSet: true,
+          tokenPreview: null,
+          lastConnectedAt: null,
+          lastKnownHost: null,
+          lastKnownOs: 'darwin',
+          lastKnownVersion: null,
+        },
+      ],
+    })
+
+    render(<ServerConnectionSettings />)
+
+    expect(screen.getByTestId('server-profiles-empty-guide')).toBeInTheDocument()
+    fireEvent.click(screen.getByTestId('server-empty-guide-button'))
+    expect(await screen.findByTestId('server-setup-guide-modal')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByTestId('server-guide-ready-to-add-btn'))
+    expect(await screen.findByTestId('server-quick-paste-input')).toBeInTheDocument()
+  })
+
+  it('auto-opens RemoteSyncWizardModal when a newly paired remote server has no configured providers', async () => {
+    const scanSpy = vi.fn().mockResolvedValue({
+      providers: [],
+      skills: [],
+      mcpServers: [],
+      portableSettings: {},
+      localOAuth: { claude: false, openai: false, grok: false, deepseek: false },
+    })
+    window.desktopHost = {
+      ...browserHost,
+      kind: 'electron',
+      isDesktop: true,
+      localSync: {
+        scan: scanSpy,
+        readProviders: vi.fn().mockResolvedValue([]),
+        readSkillBundle: vi.fn(),
+        startOAuthRelay: vi.fn(),
+        waitOAuthRelay: vi.fn(),
+        cancelOAuthRelay: vi.fn(),
+      },
+    } as DesktopHost
+
+    vi.spyOn(api, 'get').mockResolvedValue({ providers: [] })
+    claimPairingSpy.mockResolvedValue({
+      ok: true,
+      serverUrl: 'https://new-box.example.com',
+      token: 'cch_srv_paired_token_9999',
+      hostInfo: { hostname: 'new-box', platform: 'linux', arch: 'x64' },
+    })
+    saveProfileSpy.mockResolvedValue({
+      id: 'srv-new',
+      name: 'New Box',
+      mode: 'remote',
+      baseUrl: 'https://new-box.example.com',
+      defaultWorkDir: '/workspace',
+      tokenSet: true,
+      tokenPreview: 'cch_srv_...9999',
+      lastConnectedAt: null,
+      lastKnownHost: 'new-box',
+      lastKnownOs: 'linux/x64',
+      lastKnownVersion: '0.9.2',
+    })
+    requestSwitchSpy.mockImplementation(async (profileId: string) => {
+      useServerConnectionStore.setState({
+        activeProfileId: profileId,
+        activeMode: 'remote',
+        connectionStatus: 'online',
+      })
+      return true
+    })
+
+    useServerConnectionStore.setState({
+      activeProfileId: 'local',
+      activeMode: 'local',
+      connectionStatus: 'online',
+    })
+
+    render(<ServerConnectionSettings />)
+    fireEvent.click(screen.getByTestId('server-profile-add-button'))
+
+    const quickInput = await screen.findByTestId('server-quick-paste-input')
+    fireEvent.change(quickInput, {
+      target: { value: 'cchaha://connect?url=https%3A%2F%2Fnew-box.example.com#pair=ABCD-EFGH' },
+    })
+    fireEvent.click(screen.getByTestId('server-quick-paste-apply-btn'))
+
+    await waitFor(() => expect(scanSpy).toHaveBeenCalledTimes(1))
+    expect(await screen.findByText(/Sync Local Configuration to Remote Server|同步本机配置到远程服务器/i)).toBeInTheDocument()
   })
 
   it('renders Host Mode pairing card in local desktop mode and allows generating and revoking device tokens', async () => {

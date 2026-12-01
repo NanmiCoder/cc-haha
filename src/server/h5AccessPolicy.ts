@@ -269,7 +269,9 @@ export function classifyH5Request(
   const origin = request.headers.get('Origin')
   const localTrusted = isLocalTrustedRequest(request, url, context, origin)
   if (isFilesystemCapabilityPath(url.pathname)) {
-    return localTrusted ? 'local-trusted' : 'h5-browser'
+    if (localTrusted) return 'local-trusted'
+    if (context.remoteDesktopAuthorized === true) return 'remote-desktop'
+    return 'h5-browser'
   }
 
   if (url.pathname.startsWith('/sdk/') && (localTrusted || context.internalSdkAuthorized)) {

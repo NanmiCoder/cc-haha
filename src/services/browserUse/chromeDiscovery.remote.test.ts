@@ -146,4 +146,51 @@ describe('Remote Browser Use config & ChromeConnectionManager', () => {
     expect(spawnedArgs[0]).toContain('--disable-dev-shm-usage')
     expect(spawnedArgs[0]).toContain('--no-sandbox')
   })
+
+  it('adds --no-sandbox for root Linux hosts and uses a non-hidden profile dir for Snap Chromium', async () => {
+    const tmpHome = mkdtempSync(join(tmpdir(), 'cch-snap-home-'))
+    tempDirs.push(tmpHome)
+    const env = {
+      HOME: tmpHome,
+      CLAUDE_CONFIG_DIR: join(tmpHome, '.claude'),
+    }
+    const spawnedArgs: string[][] = []
+    const fakeTransport: CdpTransport = {
+      send: async <T,>() => ({ product: 'HeadlessChrome/136.0' } as T),
+      close: async () => {},
+    }
+
+    const manager = new ChromeConnectionManager({
+      platform: 'linux',
+      env,
+      getUid: () => 0,
+      fs: {
+        existsSync: (p: string) =>
+          p === '/snap/bin/chromium' || p.endsWith('cc-haha-chrome-profile/DevToolsActivePort'),
+        readFileSync: () => '9445\n/devtools/browser/snap-1\n',
+        unlinkSync: () => {},
+        mkdirSync: () => undefined,
+      },
+      spawnFn: ((_bin: string, args: readonly string[]) => {
+        spawnedArgs.push([...args])
+        const proc = new EventEmitter() as ChildProcess
+        Object.assign(proc, {
+          pid: 42425,
+          stderr: new EventEmitter(),
+          stdout: new EventEmitter(),
+          kill: () => true,
+          unref: () => {},
+        })
+        return proc
+      }) as unknown as typeof import('node:child_process').spawn,
+      transportFactory: async () => fakeTransport,
+    })
+
+    const state = await manager.launchManagedChrome()
+    expect(state.mode).toBe('managed')
+    expect(spawnedArgs).toHaveLength(1)
+    expect(spawnedArgs[0]).toContain('--no-sandbox')
+    const userDataArg = spawnedArgs[0]!.find((a) => a.startsWith('--user-data-dir='))
+    expect(userDataArg).toBe(`--user-data-dir=${tmpHome}/cc-haha-chrome-profile`)
+  })
 })

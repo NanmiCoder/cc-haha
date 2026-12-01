@@ -6,6 +6,8 @@ import {
   type CreateServerAdminTokenResult,
 } from './serverAdminAuthService.js'
 
+export const SERVER_PUBLIC_URL_ENV = 'CC_HAHA_PUBLIC_URL'
+
 const CODE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'
 const CODE_GROUPS = 4
 const GROUP_LENGTH = 4
@@ -13,6 +15,10 @@ const DEFAULT_PAIRING_TTL_MS = 5 * 60_000
 const MIN_PAIRING_TTL_MS = 30_000
 const MAX_PAIRING_TTL_MS = 15 * 60_000
 const MAX_FAILED_ATTEMPTS = 5
+const DEFAULT_WS_TICKET_TTL_MS = 30_000
+const MIN_WS_TICKET_TTL_MS = 5_000
+const MAX_WS_TICKET_TTL_MS = 60_000
+const MAX_ACTIVE_WS_TICKETS = 512
 
 export type CreatedPairingCode = {
   code: string
@@ -31,9 +37,19 @@ export type ClaimPairingResult =
 
 export type ReachableServerAddress = {
   address: string
-  kind: 'lan' | 'tailscale' | 'other'
+  kind: 'public' | 'lan' | 'tailscale' | 'other'
   url: string
 }
+
+export type IssuedWsTicket = {
+  ticket: string
+  expiresAt: string
+  ttlSeconds: number
+}
+
+export type ConsumedWsTicketResult =
+  | { valid: true; tokenId: string | null }
+  | { valid: false }
 
 type StoredPairingSession = {
   codeHash: string
@@ -88,49 +104,97 @@ function isPrivateLanIPv4(address: string): boolean {
   return first === 172 && second >= 16 && second <= 31
 }
 
+export function normalizePublicServerUrl(raw: string | null | undefined): string | null {
+  if (!raw || typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > 2_048) return null
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    return null
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+  if (parsed.username || parsed.password) return null
+  if (parsed.search || parsed.hash) return null
+  const normalizedPath = parsed.pathname.replace(/\/+$/, '')
+  return `${parsed.origin}${normalizedPath === '/' ? '' : normalizedPath}`
+}
+
+export function resolveConfiguredPublicServerUrl(
+  env: NodeJS.ProcessEnv = process.env,
+): string | null {
+  return normalizePublicServerUrl(env[SERVER_PUBLIC_URL_ENV])
+}
+
+export function hasOnlyPrivateOrContainerAddresses(
+  addresses: ReadonlyArray<ReachableServerAddress>,
+): boolean {
+  if (addresses.length === 0) return true
+  return addresses.every((entry) => entry.kind === 'lan')
+}
+
 export function collectReachableServerAddresses(
   port: number,
   options: {
     protocol?: 'http' | 'https'
+    publicUrl?: string | null
     networkInterfaces?: ReturnType<typeof os.networkInterfaces>
   } = {},
 ): ReachableServerAddress[] {
   const protocol = options.protocol ?? 'http'
+  const normalizedPublicUrl = normalizePublicServerUrl(options.publicUrl)
   const interfaces = options.networkInterfaces ?? os.networkInterfaces()
   const preferredLan = findPrivateLanAddress(interfaces)
   const allHosts = collectLocalIPv4Hosts(interfaces)
 
-  const ordered: Array<{ address: string; kind: ReachableServerAddress['kind'] }> = []
-  const seen = new Set<string>()
-  const push = (address: string | null | undefined, kind: ReachableServerAddress['kind']) => {
-    if (!address || seen.has(address)) return
-    seen.add(address)
-    ordered.push({ address, kind })
+  const results: ReachableServerAddress[] = []
+  const seenUrls = new Set<string>()
+  const seenHosts = new Set<string>()
+
+  if (normalizedPublicUrl) {
+    try {
+      const parsed = new URL(normalizedPublicUrl)
+      seenUrls.add(normalizedPublicUrl)
+      results.push({
+        address: parsed.host,
+        kind: 'public',
+        url: normalizedPublicUrl,
+      })
+    } catch {
+      // Ignore unparseable publicUrl (already normalized above)
+    }
+  }
+
+  const pushHost = (address: string | null | undefined, kind: 'lan' | 'tailscale' | 'other') => {
+    if (!address || seenHosts.has(address)) return
+    seenHosts.add(address)
+    const url = `${protocol}://${address}:${port}`
+    if (seenUrls.has(url)) return
+    seenUrls.add(url)
+    results.push({ address, kind, url })
   }
 
   if (preferredLan) {
-    push(preferredLan, 'lan')
+    pushHost(preferredLan, 'lan')
   }
   for (const host of allHosts) {
     if (isTailscaleCgnatIPv4(host)) {
-      push(host, 'tailscale')
+      pushHost(host, 'tailscale')
     }
   }
   for (const host of allHosts) {
     if (isPrivateLanIPv4(host)) {
-      push(host, 'lan')
+      pushHost(host, 'lan')
     }
   }
   for (const host of allHosts) {
     if (!host.startsWith('169.254.')) {
-      push(host, 'other')
+      pushHost(host, 'other')
     }
   }
 
-  return ordered.map((entry) => ({
-    ...entry,
-    url: `${protocol}://${entry.address}:${port}`,
-  }))
+  return results
 }
 
 export function buildServerConnectUri(options: {
@@ -278,3 +342,85 @@ export class ServerPairingService {
 }
 
 export const serverPairingService = new ServerPairingService()
+
+type StoredWsTicket = {
+  tokenId: string | null
+  expiresAt: number
+}
+
+export class ServerWsTicketService {
+  private readonly tickets = new Map<string, StoredWsTicket>()
+  private readonly now: () => number
+
+  constructor(options: { now?: () => number } = {}) {
+    this.now = options.now ?? Date.now
+  }
+
+  private pruneExpired(): void {
+    const current = this.now()
+    for (const [key, entry] of this.tickets) {
+      if (current >= entry.expiresAt) {
+        this.tickets.delete(key)
+      }
+    }
+  }
+
+  issueTicket(options: { tokenId?: string | null; ttlMs?: number } = {}): IssuedWsTicket {
+    this.pruneExpired()
+    const requestedTtl = typeof options.ttlMs === 'number' && Number.isFinite(options.ttlMs)
+      ? Math.round(options.ttlMs)
+      : DEFAULT_WS_TICKET_TTL_MS
+    const ttlMs = Math.min(MAX_WS_TICKET_TTL_MS, Math.max(MIN_WS_TICKET_TTL_MS, requestedTtl))
+    const expiresAt = this.now() + ttlMs
+    const ticket = `wst_${randomBytes(24).toString('base64url')}`
+    const ticketHash = hashPairingCode(ticket)
+
+    while (this.tickets.size >= MAX_ACTIVE_WS_TICKETS) {
+      const oldestKey = this.tickets.keys().next().value
+      if (oldestKey === undefined) break
+      this.tickets.delete(oldestKey)
+    }
+
+    this.tickets.set(ticketHash, {
+      tokenId: options.tokenId ?? null,
+      expiresAt,
+    })
+
+    return {
+      ticket,
+      expiresAt: new Date(expiresAt).toISOString(),
+      ttlSeconds: Math.round(ttlMs / 1000),
+    }
+  }
+
+  consumeTicket(candidate: string | null | undefined): ConsumedWsTicketResult {
+    const trimmed = candidate?.trim()
+    if (!trimmed) return { valid: false }
+    this.pruneExpired()
+    const candidateHash = hashPairingCode(trimmed)
+    const entry = this.tickets.get(candidateHash)
+    if (!entry) return { valid: false }
+    this.tickets.delete(candidateHash)
+    if (this.now() >= entry.expiresAt) {
+      return { valid: false }
+    }
+    return {
+      valid: true,
+      tokenId: entry.tokenId,
+    }
+  }
+
+  revokeByTokenId(tokenId: string): void {
+    for (const [key, entry] of this.tickets) {
+      if (entry.tokenId === tokenId) {
+        this.tickets.delete(key)
+      }
+    }
+  }
+
+  clear(): void {
+    this.tickets.clear()
+  }
+}
+
+export const serverWsTicketService = new ServerWsTicketService()

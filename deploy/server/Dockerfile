@@ -2,16 +2,33 @@
 
 ARG APP_VERSION=0.9.2-docker
 ARG INSTALL_CHROMIUM=0
+ARG INSTALL_H5=0
+ARG NODE_MAJOR=22
 
 FROM oven/bun:1.4.3-debian AS deps
+ARG INSTALL_H5=0
+ARG NODE_MAJOR=22
+
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
     git \
-    nodejs \
-    npm \
     python3 \
     build-essential \
+    xz-utils \
+  && if [ "$INSTALL_H5" = "1" ]; then \
+       # Debian Bookworm ships Node 18, which is too old for Vite 8 / Expo web export.
+       # Install official Node 22 LTS when building the optional static H5 bundle.
+       ARCH="$(dpkg --print-architecture)"; \
+       case "$ARCH" in \
+         amd64) NODE_ARCH="x64" ;; \
+         arm64) NODE_ARCH="arm64" ;; \
+         *) echo "Unsupported arch: $ARCH" >&2; exit 1 ;; \
+       esac; \
+       NODE_VER="22.14.0"; \
+       curl -fsSL "https://nodejs.org/dist/v${NODE_VER}/node-v${NODE_VER}-linux-${NODE_ARCH}.tar.xz" \
+         | tar -xJ -C /usr/local --strip-components=1; \
+     fi \
   && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -24,13 +41,16 @@ RUN cd adapters && bun install
 
 COPY mobile/package.json mobile/bun.lock* ./mobile/
 COPY mobile/patches ./mobile/patches/
-RUN cd mobile && bun install
-
 COPY desktop/package.json desktop/bun.lock* ./desktop/
-RUN cd desktop && bun install
+RUN if [ "$INSTALL_H5" = "1" ]; then \
+      (cd mobile && bun install) && (cd desktop && bun install); \
+    fi
 
 COPY . .
-RUN cd desktop && bun run build
+RUN mkdir -p /app/desktop/dist \
+  && if [ "$INSTALL_H5" = "1" ]; then \
+       cd desktop && bun run build; \
+     fi
 
 FROM oven/bun:1.4.3-debian AS runtime
 ARG APP_VERSION=0.9.2-docker

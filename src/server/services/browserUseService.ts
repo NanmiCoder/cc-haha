@@ -667,11 +667,23 @@ export type RemoteBrowserLiveInputEvent =
     url: string
   }
 
+const LIVE_SCREENCAST_QUALITY = 60
+const LIVE_SCREENCAST_EVERY_NTH_FRAME = 2
+const LIVE_SCREENCAST_MIN_FRAME_INTERVAL_MS = 120
+const LIVE_SCREENCAST_KEEPALIVE_MS = 22_000
+
+interface LiveViewerHandle {
+  send: (msg: RemoteBrowserLiveEvent) => void
+  isCongested?: () => boolean
+}
+
 interface ActiveLiveScreencast {
   tabId: string
   cdpSessionId: string
-  viewers: Map<string, (msg: RemoteBrowserLiveEvent) => void>
+  viewers: Map<string, LiveViewerHandle>
   unsubEvent: () => void
+  keepaliveTimer?: ReturnType<typeof setInterval>
+  lastFrameSentAt: number
   lastUrl: string
   lastTitle: string
 }
@@ -2215,9 +2227,9 @@ export class BrowserUseService {
       controlState,
       connected: true,
     }
-    for (const cb of stream.viewers.values()) {
+    for (const viewer of stream.viewers.values()) {
       try {
-        cb(msg)
+        viewer.send(msg)
       } catch {
         // ignore viewer send error
       }
@@ -2284,20 +2296,28 @@ export class BrowserUseService {
   async attachLiveView(
     requestedTabId: string | undefined,
     listener: (event: RemoteBrowserLiveEvent) => void,
+    options?: {
+      isCongested?: () => boolean
+      minFrameIntervalMs?: number
+      keepaliveIntervalMs?: number
+    },
   ): Promise<{ tabId: string; detach: () => void }> {
     const { transport, engine, tab } = await this.resolveChromeLiveTab(requestedTabId)
     const tabId = tab.tabId
     const cdpSessionId = tab.cdpSessionId!
     const viewerId = randomUUID()
+    const minFrameIntervalMs = options?.minFrameIntervalMs ?? LIVE_SCREENCAST_MIN_FRAME_INTERVAL_MS
+    const keepaliveIntervalMs = options?.keepaliveIntervalMs ?? LIVE_SCREENCAST_KEEPALIVE_MS
 
     let stream = this.liveScreencasts.get(tabId)
     if (!stream) {
-      const viewers = new Map<string, (msg: RemoteBrowserLiveEvent) => void>()
+      const viewers = new Map<string, LiveViewerHandle>()
       const activeStream: ActiveLiveScreencast = {
         tabId,
         cdpSessionId,
         viewers,
         unsubEvent: () => {},
+        lastFrameSentAt: 0,
         lastUrl: tab.url,
         lastTitle: tab.title,
       }
@@ -2330,6 +2350,13 @@ export class BrowserUseService {
             .catch(() => {})
         }
         if (!data) return
+        // Rate-limit screencast frames so high-FPS animations never saturate
+        // low-bandwidth public cloud links.
+        const now = Date.now()
+        if (minFrameIntervalMs > 0 && now - activeStream.lastFrameSentAt < minFrameIntervalMs) {
+          return
+        }
+        activeStream.lastFrameSentAt = now
         const currentTab = engine.getTab(tabId)
         const width = typeof metadata.deviceWidth === 'number' && metadata.deviceWidth > 0 ? metadata.deviceWidth : 1280
         const height = typeof metadata.deviceHeight === 'number' && metadata.deviceHeight > 0 ? metadata.deviceHeight : 800
@@ -2346,14 +2373,23 @@ export class BrowserUseService {
           title: activeStream.lastTitle,
           controlState: currentTab?.controlState ?? 'idle',
         }
-        for (const cb of activeStream.viewers.values()) {
+        for (const viewer of activeStream.viewers.values()) {
+          if (viewer.isCongested?.()) continue
           try {
-            cb(msg)
+            viewer.send(msg)
           } catch {
             // ignore viewer send error
           }
         }
       })
+
+      if (keepaliveIntervalMs > 0) {
+        activeStream.keepaliveTimer = setInterval(() => {
+          const currentTab = engine.getTab(tabId)
+          this.broadcastLiveViewStatus(tabId, currentTab?.controlState ?? 'idle')
+        }, keepaliveIntervalMs)
+        activeStream.keepaliveTimer.unref?.()
+      }
 
       this.liveScreencasts.set(tabId, activeStream)
       stream = activeStream
@@ -2364,21 +2400,25 @@ export class BrowserUseService {
           'Page.startScreencast',
           {
             format: 'jpeg',
-            quality: 65,
+            quality: LIVE_SCREENCAST_QUALITY,
             maxWidth: 1280,
             maxHeight: 800,
-            everyNthFrame: 1,
+            everyNthFrame: LIVE_SCREENCAST_EVERY_NTH_FRAME,
           },
           { sessionId: cdpSessionId, timeoutMs: 5_000 },
         )
       } catch (err) {
+        if (activeStream.keepaliveTimer) {
+          clearInterval(activeStream.keepaliveTimer)
+          activeStream.keepaliveTimer = undefined
+        }
         activeStream.unsubEvent()
         this.liveScreencasts.delete(tabId)
         throw err
       }
     }
 
-    stream.viewers.set(viewerId, listener)
+    stream.viewers.set(viewerId, { send: listener, isCongested: options?.isCongested })
     listener({
       type: 'status',
       tabId,
@@ -2388,20 +2428,35 @@ export class BrowserUseService {
       connected: true,
     })
 
-    // Emit one immediate screenshot so a static idle page displays right away
-    // without waiting for a compositor repaint.
-    void transport
-      .send<{ data?: string }>('Page.captureScreenshot', { format: 'jpeg', quality: 65, fromSurface: true }, { sessionId: cdpSessionId, timeoutMs: 3_000 })
-      .then((shot) => {
+    // Emit one immediate screenshot with actual viewport dimensions (via
+    // Page.getLayoutMetrics) so static idle pages display right away without
+    // coordinate skew on non-1280x800 headless viewports (e.g. 800x600).
+    void Promise.all([
+      transport
+        .send<{
+          cssLayoutViewport?: { clientWidth?: number; clientHeight?: number }
+          layoutViewport?: { clientWidth?: number; clientHeight?: number }
+        }>('Page.getLayoutMetrics', undefined, { sessionId: cdpSessionId, timeoutMs: 2_000 })
+        .catch(() => null),
+      transport.send<{ data?: string }>(
+        'Page.captureScreenshot',
+        { format: 'jpeg', quality: LIVE_SCREENCAST_QUALITY, fromSurface: true },
+        { sessionId: cdpSessionId, timeoutMs: 3_000 },
+      ),
+    ])
+      .then(([metrics, shot]) => {
         if (!shot?.data || !stream?.viewers.has(viewerId)) return
+        const viewport = metrics?.cssLayoutViewport ?? metrics?.layoutViewport
+        const width = typeof viewport?.clientWidth === 'number' && viewport.clientWidth > 0 ? viewport.clientWidth : 1280
+        const height = typeof viewport?.clientHeight === 'number' && viewport.clientHeight > 0 ? viewport.clientHeight : 800
         const latestTab = engine.getTab(tabId)
         listener({
           type: 'frame',
           tabId,
           data: shot.data,
           format: 'jpeg',
-          width: 1280,
-          height: 800,
+          width,
+          height,
           url: latestTab?.url ?? tab.url,
           title: latestTab?.title ?? tab.title,
           controlState: latestTab?.controlState ?? 'idle',
@@ -2414,6 +2469,10 @@ export class BrowserUseService {
       if (!active) return
       active.viewers.delete(viewerId)
       if (active.viewers.size === 0) {
+        if (active.keepaliveTimer) {
+          clearInterval(active.keepaliveTimer)
+          active.keepaliveTimer = undefined
+        }
         active.unsubEvent()
         this.liveScreencasts.delete(tabId)
         const currentTransport = this.chromeManager.getTransport()
@@ -2514,6 +2573,10 @@ export class BrowserUseService {
   private stopAllLiveScreencasts(): void {
     const transport = this.chromeManager.getTransport()
     for (const active of this.liveScreencasts.values()) {
+      if (active.keepaliveTimer) {
+        clearInterval(active.keepaliveTimer)
+        active.keepaliveTimer = undefined
+      }
       active.unsubEvent()
       if (transport?.isConnected()) {
         void transport

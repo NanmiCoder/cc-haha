@@ -67,14 +67,10 @@ export async function startRemoteLoopbackOAuthFlow(options: {
     throw error
   }
 
-  try {
-    await host.shell.open(session.authorizeUrl)
-  } catch {
-    // Keep relay & authorizeUrl available so user can copy/open manually.
-  }
-
   if (relayId && localSync) {
     const activeRelayId = relayId
+    // Register the relay wait BEFORE opening the browser so an instant
+    // auto-approved OAuth redirect can never race ahead of the IPC waiter.
     void localSync.waitOAuthRelay({ relayId: activeRelayId, timeoutMs: 300_000 })
       .then(async (result) => {
         if (!result.ok) {
@@ -93,7 +89,20 @@ export async function startRemoteLoopbackOAuthFlow(options: {
       .catch((err) => {
         options.onError(err instanceof Error ? err.message : String(err))
       })
+
+    try {
+      await host.shell.open(session.authorizeUrl)
+    } catch {
+      // Keep relay & authorizeUrl available so user can copy/open manually.
+    }
+
     return { relayId: activeRelayId, authorizeUrl: session.authorizeUrl, usedLocalRelay: true }
+  }
+
+  try {
+    await host.shell.open(session.authorizeUrl)
+  } catch {
+    // Keep authorizeUrl available so user can copy/open manually.
   }
 
   options.onRequireManualPaste(session.authorizeUrl)

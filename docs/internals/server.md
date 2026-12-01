@@ -81,7 +81,7 @@ claude-haha server start --host 127.0.0.1 --port 3456 --workspace-root /workspac
 claude-haha server status --url http://127.0.0.1:3456 --token <admin-token>
 ```
 
-也可通过环境变量 `CC_HAHA_SERVER_ADMIN_TOKEN` 注入固定管理员令牌；若需要对接外部或 Docker Sidecar Chromium 容器，可设置 `CC_HAHA_CHROME_CDP_URL`（如 `http://cc-haha-browser:9222`）和 `CC_HAHA_CHROME_NO_SANDBOX=1`。若在 `remote` 模式或非回环地址启动且尚无任何管理员令牌，Server 会自动生成一枚初始 `bootstrap` 令牌并在终端打印一次。完整的 Docker、一键脚本、Mac mini 宿主模式与桌面远程切换流程见 [服务端独立部署与远程连接](../desktop/cloud-server.md)。
+也可通过环境变量 `CC_HAHA_SERVER_ADMIN_TOKEN` 注入固定管理员令牌；若需要对接外部或 Docker Sidecar Chromium 容器，可设置 `CC_HAHA_CHROME_CDP_URL`（如 `http://cc-haha-browser:9222`）和 `CC_HAHA_CHROME_NO_SANDBOX=1`。若在 `remote` 模式或非回环地址启动且尚无任何管理员令牌，Server 会自动生成一枚初始 `bootstrap` 令牌并在终端打印一次。完整的 Docker、一键脚本、Mac mini 共享模式与公网安全接入步骤见 [云端部署与远程连接](../server/index.md)。
 
 ## 提供 H5 页面
 

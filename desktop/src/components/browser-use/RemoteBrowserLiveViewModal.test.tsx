@@ -39,6 +39,7 @@ describe('RemoteBrowserLiveViewModal', () => {
     window.localStorage.setItem('cc-haha-locale', 'en')
     MockWebSocket.instances = []
     vi.stubGlobal('WebSocket', MockWebSocket)
+    vi.spyOn(browserUseApi, 'resolveLiveViewWsUrl').mockResolvedValue('ws://127.0.0.1:3456/ws/browser-use-live/tab-1?ticket=wst_demo')
     vi.spyOn(browserUseApi, 'buildLiveViewWsUrl').mockReturnValue('ws://127.0.0.1:3456/ws/browser-use-live/tab-1?token=test')
     vi.spyOn(browserUseApi, 'resumeTakeover').mockResolvedValue({ ok: true, controlState: 'active' } as never)
     useBrowserUseStore.getState().reset()
@@ -62,8 +63,11 @@ describe('RemoteBrowserLiveViewModal', () => {
       />,
     )
 
-    expect(MockWebSocket.instances).toHaveLength(1)
+    await waitFor(() => {
+      expect(MockWebSocket.instances).toHaveLength(1)
+    })
     const ws = MockWebSocket.instances[0]!
+    expect(ws.url).toContain('?ticket=wst_demo')
 
     act(() => {
       ws.onopen?.()
@@ -148,6 +152,35 @@ describe('RemoteBrowserLiveViewModal', () => {
       return parsed.type === 'mouse' && parsed.eventType === 'mousePressed' && Math.round(parsed.x ?? -1) === 0 && Math.round(parsed.y ?? -1) === 400
     })).toBe(true)
 
+    // Dragging emits mouseMoved (slider CAPTCHA support) and mouseUp ends drag
+    fireEvent.mouseMove(img, { clientX: 500, clientY: 200, button: 0 })
+    expect(ws.sent.some((payload) => {
+      const parsed = JSON.parse(payload) as { type: string; eventType?: string; x?: number; y?: number }
+      return parsed.type === 'mouse' && parsed.eventType === 'mouseMoved' && Math.round(parsed.x ?? -1) === 640 && Math.round(parsed.y ?? -1) === 400
+    })).toBe(true)
+    fireEvent.mouseUp(img, { clientX: 500, clientY: 200, button: 0 })
+    expect(ws.sent.some((payload) => {
+      const parsed = JSON.parse(payload) as { type: string; eventType?: string }
+      return parsed.type === 'mouse' && parsed.eventType === 'mouseReleased'
+    })).toBe(true)
+
+    // Chinese IME composition inside URL input must NOT leak Input.insertText into remote page
+    const sentBeforeIme = ws.sent.length
+    fireEvent.compositionStart(urlInput)
+    fireEvent.compositionEnd(urlInput, { data: '中文地址' })
+    expect(ws.sent.slice(sentBeforeIme)).toEqual([])
+
+    // Closing the WebSocket displays disconnect overlay with 1-click Retry that opens a fresh socket
+    act(() => {
+      ws.onclose?.()
+    })
+    const overlay = screen.getByTestId('live-view-disconnected-overlay')
+    expect(overlay).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /Retry/i }))
+    await waitFor(() => {
+      expect(MockWebSocket.instances).toHaveLength(2)
+    })
+
     const resumeBtn = screen.getByRole('button', { name: /Done, continue/i })
     fireEvent.click(resumeBtn)
     await waitFor(() => {
@@ -158,5 +191,23 @@ describe('RemoteBrowserLiveViewModal', () => {
         }),
       )
     })
+  })
+
+  it('falls back to buildLiveViewWsUrl when resolveLiveViewWsUrl fails', async () => {
+    vi.spyOn(browserUseApi, 'resolveLiveViewWsUrl').mockRejectedValueOnce(new Error('ticket endpoint unavailable'))
+
+    render(
+      <RemoteBrowserLiveViewModal
+        open
+        onClose={() => {}}
+        tabId="tab-fallback"
+      />,
+    )
+
+    await waitFor(() => {
+      expect(MockWebSocket.instances).toHaveLength(1)
+    })
+    expect(browserUseApi.buildLiveViewWsUrl).toHaveBeenCalledWith('tab-fallback')
+    expect(MockWebSocket.instances[0]!.url).toBe('ws://127.0.0.1:3456/ws/browser-use-live/tab-1?token=test')
   })
 })

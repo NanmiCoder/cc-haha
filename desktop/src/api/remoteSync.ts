@@ -37,6 +37,7 @@ export type ServerAuthTokensResponse = {
 export type BatchProviderImportResponse = {
   imported: Array<{ id: string; name: string }>
   skipped: Array<{ name: string; reason: string }>
+  failed?: Array<{ name: string; reason: string }>
   activeProviderId: string | null
 }
 
@@ -77,8 +78,8 @@ export const remoteSyncApi = {
   }) {
     return api.post<BatchProviderImportResponse>('/api/providers/import', payload)
   },
-  installMarketSkill(id: string) {
-    return api.post<{ ok?: boolean }>('/api/market/install', { id })
+  installMarketSkill(id: string, owner?: string) {
+    return api.post<{ ok?: boolean }>('/api/market/install', owner ? { id, owner } : { id })
   },
   uploadSkill(payload: {
     name: string

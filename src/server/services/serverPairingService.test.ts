@@ -4,10 +4,15 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { ServerAdminAuthService } from './serverAdminAuthService.js'
 import {
+  SERVER_PUBLIC_URL_ENV,
   ServerPairingService,
+  ServerWsTicketService,
   buildServerConnectUri,
   collectReachableServerAddresses,
+  hasOnlyPrivateOrContainerAddresses,
   normalizePairingCode,
+  normalizePublicServerUrl,
+  resolveConfiguredPublicServerUrl,
 } from './serverPairingService.js'
 
 describe('ServerPairingService', () => {
@@ -110,5 +115,52 @@ describe('ServerPairingService', () => {
       'lan:http://192.168.1.50:3456',
       'tailscale:http://100.88.12.34:3456',
     ])
+    expect(hasOnlyPrivateOrContainerAddresses(addresses)).toBe(false)
+
+    // Docker / VPC NAT host with only private IPv4 and configured publicUrl
+    const dockerInterfaces = {
+      eth0: [{ address: '172.18.0.2', netmask: '255.255.0.0', family: 'IPv4' as const, mac: '00:00:00:00:00:00', internal: false, cidr: '172.18.0.2/16' }],
+    }
+    const dockerOnly = collectReachableServerAddresses(3456, { networkInterfaces: dockerInterfaces })
+    expect(hasOnlyPrivateOrContainerAddresses(dockerOnly)).toBe(true)
+
+    const withPublic = collectReachableServerAddresses(3456, {
+      publicUrl: 'https://code.example.com/',
+      networkInterfaces: dockerInterfaces,
+    })
+    expect(withPublic.map((a) => `${a.kind}:${a.url}`)).toEqual([
+      'public:https://code.example.com',
+      'lan:http://172.18.0.2:3456',
+    ])
+    expect(hasOnlyPrivateOrContainerAddresses(withPublic)).toBe(false)
+
+    expect(normalizePublicServerUrl('https://code.example.com/sub/')).toBe('https://code.example.com/sub')
+    expect(normalizePublicServerUrl('ftp://code.example.com')).toBeNull()
+    expect(normalizePublicServerUrl('https://code.example.com?bad=1')).toBeNull()
+    expect(resolveConfiguredPublicServerUrl({ [SERVER_PUBLIC_URL_ENV]: 'https://vps.example.com/' })).toBe('https://vps.example.com')
+  })
+
+  test('issues single-use short-lived WS tickets that expire and can be revoked by tokenId', () => {
+    let clock = 1_700_000_000_000
+    const tickets = new ServerWsTicketService({ now: () => clock })
+    const issued = tickets.issueTicket({ tokenId: 'tok-1', ttlMs: 30_000 })
+    expect(issued.ticket).toMatch(/^wst_/)
+    expect(issued.ttlSeconds).toBe(30)
+
+    const first = tickets.consumeTicket(issued.ticket)
+    expect(first).toEqual({ valid: true, tokenId: 'tok-1' })
+
+    // Single-use: replay is rejected
+    expect(tickets.consumeTicket(issued.ticket)).toEqual({ valid: false })
+
+    // Expiration rejects unused ticket
+    const expiring = tickets.issueTicket({ tokenId: 'tok-2', ttlMs: 10_000 })
+    clock += 10_001
+    expect(tickets.consumeTicket(expiring.ticket)).toEqual({ valid: false })
+
+    // Revoking tokenId invalidates outstanding unused tickets for that token
+    const revocable = tickets.issueTicket({ tokenId: 'tok-3', ttlMs: 30_000 })
+    tickets.revokeByTokenId('tok-3')
+    expect(tickets.consumeTicket(revocable.ticket)).toEqual({ valid: false })
   })
 })

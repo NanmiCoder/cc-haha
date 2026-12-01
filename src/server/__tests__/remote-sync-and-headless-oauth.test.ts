@@ -248,4 +248,102 @@ describe('remote sync APIs (providers import, skills upload/delete, MCP prefligh
     expect((await fetch(`${baseUrl}/api/skills/upload`, { method: 'POST', headers: h5Headers, body: '{}' })).status).toBe(403)
     expect((await fetch(`${baseUrl}/api/mcp/preflight`, { method: 'POST', headers: h5Headers, body: '{}' })).status).toBe(403)
   })
+
+  test('provider batch import isolates invalid entries, strips RFC1918 proxies, and MCP preflight rejects headersHelper & desktop args paths', async () => {
+    const authService = new ServerAdminAuthService()
+    const admin = await authService.createToken('sync-admin-2')
+
+    server = startServer(0, '127.0.0.1')
+    const baseUrl = `http://127.0.0.1:${server.port}`
+    const adminHeaders = {
+      Authorization: `Bearer ${admin.token}`,
+      'Content-Type': 'application/json',
+    }
+
+    // 1. Batch provider import keeps valid item when another entry fails Zod validation, and strips RFC1918 manual proxy
+    const importRes = await fetch(`${baseUrl}/api/providers/import`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        stripLocalProxy: true,
+        providers: [
+          {
+            presetId: 'custom',
+            name: 'Valid Provider',
+            apiKey: 'sk-valid-123',
+            baseUrl: 'https://api.valid.example',
+            models: { main: 'm1', haiku: 'm1', sonnet: 'm1', opus: 'm1' },
+            proxy: { mode: 'manual', url: 'http://192.168.1.10:7890' },
+          },
+          {
+            presetId: 'custom',
+            name: 'Broken Provider',
+            apiKey: 'sk-bad',
+            baseUrl: 'not-a-valid-url',
+            models: { main: 'm1' },
+          },
+        ],
+      }),
+    })
+    expect(importRes.status).toBe(201)
+    const importBody = await importRes.json() as {
+      imported: Array<{ name: string; proxy?: { mode: string } }>
+      failed: Array<{ name: string; reason: string }>
+    }
+    expect(importBody.imported).toHaveLength(1)
+    expect(importBody.imported[0]?.name).toBe('Valid Provider')
+    expect(importBody.imported[0]?.proxy?.mode).toBe('follow_global')
+    expect(importBody.failed).toHaveLength(1)
+    expect(importBody.failed[0]?.name).toBe('Broken Provider')
+
+    // 2. MCP preflight rejects headersHelper and hardcoded desktop paths in args
+    const pfRes = await fetch(`${baseUrl}/api/mcp/preflight`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        servers: [
+          { name: 'with-helper', config: { type: 'http', url: 'https://mcp.example.com', headersHelper: '/usr/local/bin/token.sh' } },
+          { name: 'mac-args', config: { type: 'stdio', command: 'node', args: ['/Users/alice/my-mcp/index.js'] } },
+        ],
+      }),
+    })
+    expect(pfRes.status).toBe(200)
+    const pfBody = await pfRes.json() as { results: Array<{ name: string; ok: boolean; statusDetail?: string }> }
+    expect(pfBody.results.find((r) => r.name === 'with-helper')?.ok).toBe(false)
+    expect(pfBody.results.find((r) => r.name === 'mac-args')?.ok).toBe(false)
+  })
+
+  test('OAuth completeSession preserves session and returns 502 OAUTH_UPSTREAM_NETWORK_ERROR on upstream network failure', async () => {
+    const { HahaOAuthService } = await import('../services/hahaOAuthService.js')
+    const svc = new HahaOAuthService()
+    const session = svc.startSession({ manual: true })
+
+    let attempts = 0
+    svc.setExchangeFn(async () => {
+      attempts += 1
+      if (attempts === 1) {
+        const err = new Error('connect ETIMEDOUT 160.79.104.10:443') as Error & { code?: string }
+        err.code = 'ETIMEDOUT'
+        throw err
+      }
+      return {
+        access_token: 'tok-ok',
+        refresh_token: 'ref-ok',
+        expires_in: 3600,
+        scope: 'user:inference',
+      } as never
+    })
+    svc.setFetchProfileFn(async () => ({ subscriptionType: 'pro' }))
+
+    // First attempt fails with actionable 502 OAUTH_UPSTREAM_NETWORK_ERROR
+    await expect(svc.completeSession('auth-code-1', session.state)).rejects.toMatchObject({
+      statusCode: 502,
+      code: 'OAUTH_UPSTREAM_NETWORK_ERROR',
+    })
+    // Session was NOT destroyed on network failure, so retry succeeds
+    expect(svc.getSession(session.state)).not.toBeNull()
+    const tokens = await svc.completeSession('auth-code-1', session.state)
+    expect(tokens.accessToken).toBe('tok-ok')
+    expect(svc.getSession(session.state)).toBeNull()
+  })
 })

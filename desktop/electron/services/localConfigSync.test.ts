@@ -159,4 +159,70 @@ describe('localConfigSync', () => {
       expect(bundle.files.find((f) => f.path === 'scripts/run.py')?.executable).toBe(true)
     }
   })
+
+  it('flags private LAN providers/proxies, invalid remote skill names, market owner, headersHelper, and stdio args/env local paths', () => {
+    fs.writeFileSync(
+      path.join(configDir, 'cc-haha', 'providers.json'),
+      JSON.stringify({
+        schemaVersion: 2,
+        providers: [
+          {
+            id: 'p-lan',
+            presetId: 'custom',
+            name: 'LAN Gateway',
+            apiKey: 'sk-lan',
+            baseUrl: 'http://192.168.1.50:8080',
+            apiFormat: 'openai_chat',
+            proxy: { mode: 'manual', url: 'http://192.168.1.2:7890' },
+          },
+        ],
+      }),
+    )
+
+    // Market skill with owner
+    const marketDir = path.join(configDir, 'skills', 'owner-skill')
+    fs.mkdirSync(marketDir, { recursive: true })
+    fs.writeFileSync(path.join(marketDir, 'SKILL.md'), 'Body')
+    fs.writeFileSync(
+      path.join(marketDir, '.market-meta.json'),
+      JSON.stringify({ id: 'clawhub:owner-skill', source: 'clawhub', owner: 'alice' }),
+    )
+
+    // Skill with non-ASCII/space folder name incompatible with server VALID_SKILL_NAME_RE
+    const badNameDir = path.join(configDir, 'skills', '我的 技能')
+    fs.mkdirSync(badNameDir, { recursive: true })
+    fs.writeFileSync(path.join(badNameDir, 'SKILL.md'), 'Body')
+
+    fs.writeFileSync(
+      path.join(homeDir, '.claude.json'),
+      JSON.stringify({
+        mcpServers: {
+          'helper-http': { type: 'http', url: 'https://mcp.example.com', headersHelper: '/usr/local/bin/auth.sh' },
+          'args-mac-path': { type: 'stdio', command: 'node', args: ['/Users/alice/mcp/index.js'] },
+          'env-var-ref': { type: 'stdio', command: 'npx', args: ['-y', 'demo'], env: { TOKEN: '${MY_LOCAL_TOKEN}' } },
+        },
+      }),
+    )
+
+    const inventory = scanLocalConfigInventory({ homeDir, configDir })
+
+    expect(inventory.providers.find((p) => p.id === 'p-lan')).toMatchObject({
+      portability: 'ready',
+      hasLocalProxy: true,
+      hasPrivateLanBaseUrl: true,
+    })
+
+    expect(inventory.skills.find((s) => s.name === 'owner-skill')).toMatchObject({
+      lane: 'market',
+      marketOwner: 'alice',
+    })
+    expect(inventory.skills.find((s) => s.name === '我的 技能')).toMatchObject({
+      lane: 'script-review',
+      incompatibleReason: expect.stringContaining('unsupported'),
+    })
+
+    expect(inventory.mcpServers.find((m) => m.name === 'helper-http')?.portability).toBe('script-review')
+    expect(inventory.mcpServers.find((m) => m.name === 'args-mac-path')?.portability).toBe('script-review')
+    expect(inventory.mcpServers.find((m) => m.name === 'env-var-ref')?.portability).toBe('script-review')
+  })
 })

@@ -70,8 +70,12 @@ import {
   ServerAdminAuthService,
   isRemoteDesktopAuthorized,
 } from './services/serverAdminAuthService.js'
-import { serverPairingService } from './services/serverPairingService.js'
-import { handleServerPairClaim } from './api/server-auth.js'
+import { serverPairingService, serverWsTicketService } from './services/serverPairingService.js'
+import {
+  handleServerPairClaim,
+  onAdminTokenRevoked,
+  resolveAdminTokenId,
+} from './api/server-auth.js'
 import { stopManagedAdapters } from './services/serverAdapterSupervisor.js'
 import {
   SERVER_PROTOCOL_VERSION,
@@ -342,23 +346,69 @@ export function startServer(port = PORT, host = HOST) {
     onState: event => { void diagnosticsService.recordEvent(p2pStateDiagnostic(event)) },
   })
   const broker = p2pBroker
+  // Track active remote-desktop WebSockets by Admin Token ID so revoking a token
+  // immediately severs all live chat & browser-live streams bound to that token.
+  type TrackedWebSocketData = WebSocketData & { adminTokenId?: string; terminal?: boolean }
+  const adminTokenSockets = new Map<string, Set<ServerWebSocket<TrackedWebSocketData>>>()
+  const trackAdminTokenSocket = (ws: ServerWebSocket<TrackedWebSocketData>) => {
+    const tokenId = ws.data.adminTokenId
+    if (!tokenId) return
+    let set = adminTokenSockets.get(tokenId)
+    if (!set) {
+      set = new Set()
+      adminTokenSockets.set(tokenId, set)
+    }
+    set.add(ws)
+  }
+  const untrackAdminTokenSocket = (ws: ServerWebSocket<TrackedWebSocketData>) => {
+    const tokenId = ws.data.adminTokenId
+    if (!tokenId) return
+    const set = adminTokenSockets.get(tokenId)
+    if (!set) return
+    set.delete(ws)
+    if (set.size === 0) adminTokenSockets.delete(tokenId)
+  }
+  const disposeAdminTokenRevoked = onAdminTokenRevoked((tokenId) => {
+    const sockets = adminTokenSockets.get(tokenId)
+    if (!sockets) return
+    adminTokenSockets.delete(tokenId)
+    for (const ws of [...sockets]) {
+      ws.data.terminal = true
+      try {
+        ws.close(4001, 'Admin token revoked')
+      } catch {
+        // already closed
+      }
+    }
+  })
+
   // The main port carries session sockets, P2P relay, and admin browser live view.
   const mainSockets = {
     ...sessionSockets,
     open(ws: ServerWebSocket<WebSocketData>) {
+      trackAdminTokenSocket(ws as ServerWebSocket<TrackedWebSocketData>)
       if (ws.data.channel === 'p2p') {
         broker.attachEndpoint(ws)
       } else if (ws.data.channel === 'browser-live') {
         ws.data.browserLiveClosed = false
         void getBrowserUseService()
-          .attachLiveView(ws.data.browserLiveTabId, (msg) => {
-            if (ws.data.browserLiveClosed) return
-            try {
-              ws.send(JSON.stringify(msg))
-            } catch {
-              // socket closed
-            }
-          })
+          .attachLiveView(
+            ws.data.browserLiveTabId,
+            (msg) => {
+              if (ws.data.browserLiveClosed) return
+              try {
+                ws.send(JSON.stringify(msg))
+              } catch {
+                // socket closed
+              }
+            },
+            {
+              isCongested: () => {
+                const buffered = (ws as unknown as { getBufferedAmount?: () => number }).getBufferedAmount?.() ?? 0
+                return buffered > 512 * 1024
+              },
+            },
+          )
           .then(({ tabId, detach }) => {
             // If the WebSocket closed while attachLiveView was awaiting CDP
             // round-trips, immediately release the screencast viewer so
@@ -418,6 +468,7 @@ export function startServer(port = PORT, host = HOST) {
       }
     },
     close(ws: ServerWebSocket<WebSocketData>, code: number, reason: string) {
+      untrackAdminTokenSocket(ws as ServerWebSocket<TrackedWebSocketData>)
       if (ws.data.channel === 'p2p') {
         broker.detachEndpoint(ws)
       } else if (ws.data.channel === 'browser-live') {
@@ -625,10 +676,23 @@ export function startServer(port = PORT, host = HOST) {
           isLocalAccessAuthorized(req, localTokenOverride) ||
           petAccessAuthorized ||
           usageWidgetAccessAuthorized
+        const isWsUpgradePath = url.pathname.startsWith('/ws/')
+        const wsTicketParam = isWsUpgradePath ? url.searchParams.get('ticket') : null
+        const wsTicketResult =
+          wsTicketParam && !sdkSessionId && !localAccessAuthorized
+            ? serverWsTicketService.consumeTicket(wsTicketParam)
+            : null
+        const wsTicketAuthorized = Boolean(wsTicketResult?.valid)
         const remoteDesktopAuthorized =
           !sdkSessionId && !localAccessAuthorized
-            ? await isRemoteDesktopAuthorized(req, localTokenOverride)
+            ? wsTicketAuthorized || await isRemoteDesktopAuthorized(req, localTokenOverride)
             : false
+        let wsAdminTokenId: string | null = wsTicketResult?.valid ? wsTicketResult.tokenId : null
+        if (isWsUpgradePath && remoteDesktopAuthorized && !wsTicketAuthorized) {
+          const authHeader = req.headers.get('Authorization')
+          const bearer = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : null
+          wsAdminTokenId = await resolveAdminTokenId(localTokenOverride?.trim() || bearer)
+        }
         const h5RequestContext = {
           clientAddress,
           trustedRendererOrigin,
@@ -663,6 +727,7 @@ export function startServer(port = PORT, host = HOST) {
           )
         const cors = await resolveCors(origin, url.origin, {
           h5Enabled: h5Settings.enabled && !remoteDesktopAuthorized && !isRemoteDesktopPreflight,
+          allowNullOrigin: remoteDesktopAuthorized || isRemoteDesktopPreflight || localAccessAuthorized,
           isOriginAllowed: async (candidateOrigin) =>
             candidateOrigin === h5PublicOrigin ||
             await h5AccessService.isOriginAllowed(candidateOrigin),
@@ -730,7 +795,8 @@ export function startServer(port = PORT, host = HOST) {
               sdkToken: null,
               serverPort,
               serverHost: localConnectHost,
-            },
+              ...(wsAdminTokenId ? { adminTokenId: wsAdminTokenId } : {}),
+            } as TrackedWebSocketData,
           })
           if (upgraded) return undefined
           return new Response('WebSocket upgrade failed', { status: 400 })
@@ -748,7 +814,7 @@ export function startServer(port = PORT, host = HOST) {
             if (authError) {
               return withCors(authError, cors)
             }
-          } else if (!petAccessAuthorized && forceAuth) {
+          } else if (!petAccessAuthorized && forceAuth && !wsTicketAuthorized) {
             const authError = await requireAuth(req, url.searchParams.get('token'))
             if (authError) {
               return withCors(authError, cors)
@@ -767,7 +833,7 @@ export function startServer(port = PORT, host = HOST) {
               connectedAt: Date.now(),
               channel: 'client',
               clientKind: petAccessAuthorized ? 'pet' : 'full',
-              remoteClient: wsRequestKind === 'remote-desktop' || wsRequestKind === 'remote-browser',
+              remoteClient: wsRequestKind === 'remote-desktop' || wsRequestKind === 'h5-browser',
               powerActivityLeaseAuthorized: !petAccessAuthorized && isLocalAccessAuthorized(req, localTokenOverride),
               sdkToken: null,
               serverPort,
@@ -775,7 +841,8 @@ export function startServer(port = PORT, host = HOST) {
               mediaRefs: url.searchParams.get('media') === 'ref',
               promptSuggestions: !petAccessAuthorized && url.searchParams.get('suggestions') === '1',
               ...(petAccessAuthorized ? {} : { resume: parseResumeRequest(url.searchParams) }),
-            },
+              ...(wsAdminTokenId ? { adminTokenId: wsAdminTokenId } : {}),
+            } as TrackedWebSocketData,
           })
           if (upgraded) return undefined
           return new Response('WebSocket upgrade failed', { status: 400 })
@@ -980,6 +1047,8 @@ export function startServer(port = PORT, host = HOST) {
     const disposeMcpHostProxy = configureMcpHostProxy()
     const stop = server.stop.bind(server)
     server.stop = (closeActiveConnections?: boolean) => {
+      disposeAdminTokenRevoked()
+      adminTokenSockets.clear()
       apiPerformanceMonitor.stop()
       disposeCollaboration()
       disposeScheduledTaskHost()
