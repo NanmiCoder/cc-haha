@@ -172,4 +172,28 @@ describe('ToolCallBlock · timeline row', () => {
     expect(node().className).toContain('--color-error')
     expect(node().className).not.toContain('--color-error-container')
   })
+
+  it('renders send_message payload as Markdown instead of raw escaped JSON', () => {
+    const { container } = render(
+      <ToolCallBlock
+        chrome="row"
+        toolName="send_message"
+        input={{
+          Message: '# Audit Report\n\n- Check `src/index.ts`\n- **PASS**',
+          Recipient: 'parent-conv-1',
+        }}
+        result={{ content: 'Message sent to parent-conv-1.', isError: false }}
+      />,
+    )
+
+    openRow(container)
+    const markdownBox = container.querySelector<HTMLElement>('[data-agent-message-markdown]')
+    expect(markdownBox).not.toBeNull()
+    expect(markdownBox?.querySelector('h1')?.textContent).toBe('Audit Report')
+    expect(markdownBox?.querySelector('code')?.textContent).toBe('src/index.ts')
+    expect(markdownBox?.querySelector('strong')?.textContent).toBe('PASS')
+    // Remaining metadata (Recipient) stays visible without duplicating raw Message text in JSON
+    expect(container.textContent).toContain('parent-conv-1')
+    expect(container.textContent).not.toContain('# Audit Report\\n\\n')
+  })
 })

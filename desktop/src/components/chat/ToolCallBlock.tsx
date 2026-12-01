@@ -35,6 +35,7 @@ import { toolResultImagesFor } from '@/lib/toolResultContent'
 import { useTranslation } from '../../i18n'
 import type { TranslationKey } from '../../i18n'
 import { InlineImageGallery } from './InlineImageGallery'
+import { MarkdownRenderer } from '../markdown/MarkdownRenderer'
 import { ToolResultImages } from './ToolResultImages'
 import { ImageGenerationBlock } from './ImageGenerationBlock'
 import { isImageGenerationToolName } from './imageGenerationTools'
@@ -115,6 +116,52 @@ const SHELL_ECHOED_INPUT_KEYS = new Set(['command', 'description'])
 const SHELL_OUTPUT_COLLAPSED_LINES = 12
 
 const SEARCH_TOOL_NAMES = new Set(['Grep', 'Glob'])
+
+type AgentMessagePayload = {
+  message: string
+  messageKey: string
+  recipient?: string
+}
+
+function extractAgentMessagePayload(
+  toolName: string,
+  obj: Record<string, unknown>,
+): AgentMessagePayload | null {
+  if (toolName === 'send_message' && typeof obj.Message === 'string' && obj.Message.trim()) {
+    return {
+      message: obj.Message,
+      messageKey: 'Message',
+      recipient: typeof obj.Recipient === 'string' && obj.Recipient.trim() ? obj.Recipient.trim() : undefined,
+    }
+  }
+  if (toolName === 'post_message' && typeof obj.text === 'string' && obj.text.trim()) {
+    return {
+      message: obj.text,
+      messageKey: 'text',
+      recipient: typeof obj.to === 'string' && obj.to.trim() ? obj.to.trim() : undefined,
+    }
+  }
+  if (toolName === 'SendMessage') {
+    const messageKey = typeof obj.message === 'string' && obj.message.trim()
+      ? 'message'
+      : typeof obj.content === 'string' && obj.content.trim()
+        ? 'content'
+        : null
+    if (messageKey) {
+      const recipient = typeof obj.to === 'string' && obj.to.trim()
+        ? obj.to.trim()
+        : typeof obj.recipient === 'string' && obj.recipient.trim()
+          ? obj.recipient.trim()
+          : undefined
+      return {
+        message: obj[messageKey] as string,
+        messageKey,
+        recipient,
+      }
+    }
+  }
+  return null
+}
 
 export function isShellTool(toolName: string): boolean {
   return SHELL_TOOL_NAMES.has(toolName)
@@ -254,7 +301,8 @@ export const ToolCallBlock = memo(function ToolCallBlock({ toolName, input, resu
     typeof obj.prompt === 'string' ||
     typeof obj.subagent_type === 'string'
   )
-  const expandable = hasEditPreview || hasWritePreview || hasShellCommand || hasTodoList || hasResultDetails || hasAgentInputDetails || Boolean(isPending && partialInput)
+  const hasAgentMessagePreview = extractAgentMessagePayload(toolName, obj) !== null
+  const expandable = hasEditPreview || hasWritePreview || hasShellCommand || hasTodoList || hasResultDetails || hasAgentInputDetails || hasAgentMessagePreview || Boolean(isPending && partialInput)
   // A shell call the model described names itself by that description: it
   // already leads with the action ("运行 validators 单测"), so a verb in front of
   // it only stutters, and the pipeline it stands for truncates into noise. The
@@ -927,6 +975,32 @@ function renderPreview(
     }
   }
 
+  const agentMessage = extractAgentMessagePayload(toolName, obj)
+  if (agentMessage) {
+    const headLabel = agentMessage.recipient
+      ? `${toolName} · ${agentMessage.recipient}`
+      : toolName
+    return (
+      <>
+        <DetailBlock>
+          <DetailHead label={headLabel}>
+            <DetailCopyButton text={agentMessage.message} t={t} />
+          </DetailHead>
+          <div
+            data-agent-message-markdown=""
+            className="scrollbar-autohide scroll-edge-fade max-h-[420px] overflow-y-auto px-3 py-2.5"
+          >
+            <MarkdownRenderer
+              content={agentMessage.message}
+              className="chat-reading-markdown [&>:first-child]:mt-0 [&>:last-child]:mb-0"
+            />
+          </div>
+        </DetailBlock>
+        {resultOutput}
+      </>
+    )
+  }
+
   return resultOutput
 }
 
@@ -1409,7 +1483,12 @@ function renderDetails(
   // the *remaining* keys keeps timeout / run_in_background visible without
   // re-printing the command — an all-or-nothing suppression put the command
   // back on screen for the ~20% of real calls that carry a `timeout`.
-  const displayed = isShellTool(toolName) ? omitKeys(obj, SHELL_ECHOED_INPUT_KEYS) : obj
+  const agentMessage = extractAgentMessagePayload(toolName, obj)
+  const displayed = isShellTool(toolName)
+    ? omitKeys(obj, SHELL_ECHOED_INPUT_KEYS)
+    : agentMessage
+      ? omitKeys(obj, new Set([agentMessage.messageKey]))
+      : obj
   if (Object.keys(displayed).length === 0) {
     return null
   }

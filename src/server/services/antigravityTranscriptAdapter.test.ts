@@ -3,6 +3,7 @@ import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import {
+  antigravityFullTranscriptPath,
   antigravityTranscriptPath,
   decodeAntigravityToolArgs,
   isSafeAntigravityId,
@@ -10,6 +11,7 @@ import {
   readAntigravityParentSubagentSpawns,
   readAntigravitySubagentRegistry,
   readAntigravityTranscript,
+  repairTruncatedAntigravityJsonString,
   resolveAntigravityAppDataDir,
 } from './antigravityTranscriptAdapter.js'
 
@@ -460,5 +462,158 @@ describe('antigravityTranscriptAdapter', () => {
     expect(done.toolUses).toBe(2)
     expect(done.lastToolName).toBe('send_message')
     expect(done.finalResult).toBe('Detailed review findings')
+  })
+
+  it('prefers transcript_full.jsonl over truncated compact transcript.jsonl without double-decoding native args', async () => {
+    const appDataDir = await makeTempAppDataDir()
+    const childId = '23d88c57-4816-4cb7-9a91-b94fa918222d'
+    const fullMarkdown = [
+      '# Read-Only PR Audit Report (`main @ c57af4e`)',
+      '',
+      '## Summary Table',
+      '',
+      '| PR | Verdict |',
+      '| --- | --- |',
+      '| **#369** | RECOMMEND_REBASE_OR_PICK |',
+      '',
+      '- Complete untruncated details.',
+    ].join('\n')
+
+    const compactLines = [
+      {
+        step_index: 0,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-01T06:53:23Z',
+        model: 'gemini-4-neon-high',
+        truncated_fields: ['tool_calls'],
+        tool_calls: [{
+          name: 'send_message',
+          args: {
+            Message: '"# Read-Only PR Audit Report (`main @ c57af4e`)\\n\\n## Summary Table\\n\\n| PR | Verd\n<truncated 9115 bytes>',
+            Recipient: '"ef9e2143-77a4-4a6a-81d4-3d7689e2eca5"',
+          },
+        }],
+      },
+      {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-01T06:54:33Z',
+        content: 'Message sent to ef9e2143-77a4-4a6a-81d4-3d7689e2eca5.',
+      },
+    ]
+
+    const fullLines = [
+      {
+        step_index: 0,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-01T06:53:23Z',
+        model: 'gemini-4-neon-high',
+        tool_calls: [{
+          name: 'send_message',
+          args: {
+            Message: fullMarkdown,
+            Recipient: 'ef9e2143-77a4-4a6a-81d4-3d7689e2eca5',
+            // Native string values that look like JSON primitives must stay strings
+            NumericString: '123',
+            BoolString: 'true',
+          },
+        }],
+      },
+      {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-01T06:54:33Z',
+        content: 'Message sent to ef9e2143-77a4-4a6a-81d4-3d7689e2eca5.',
+      },
+    ]
+
+    await writeBrainFile(
+      appDataDir,
+      childId,
+      '.system_generated/logs/transcript.jsonl',
+      `${compactLines.map((l) => JSON.stringify(l)).join('\n')}\n`,
+    )
+    await writeBrainFile(
+      appDataDir,
+      childId,
+      '.system_generated/logs/transcript_full.jsonl',
+      `${fullLines.map((l) => JSON.stringify(l)).join('\n')}\n`,
+    )
+
+    expect(antigravityFullTranscriptPath(childId, appDataDir)).toContain('transcript_full.jsonl')
+
+    const result = await readAntigravityTranscript(childId, { appDataDir })
+    expect(result).not.toBeNull()
+    expect(result!.exists).toBe(true)
+    expect(result!.filePath).toContain('transcript_full.jsonl')
+    expect(result!.status).toBe('completed')
+    expect(result!.finalResult).toBe(fullMarkdown)
+    const toolBlock = (result!.messages[0]!.content as Array<Record<string, unknown>>)[0]!
+    expect(toolBlock.input).toEqual({
+      Message: fullMarkdown,
+      Recipient: 'ef9e2143-77a4-4a6a-81d4-3d7689e2eca5',
+      NumericString: '123',
+      BoolString: 'true',
+    })
+  })
+
+  it('recovers readable Markdown from compact truncated JSON-encoded tool args when transcript_full.jsonl is absent', async () => {
+    const appDataDir = await makeTempAppDataDir()
+    const childId = 'compact-only-truncated-01'
+    const truncatedCompactArg =
+      '"# Read-Only PR Audit Report (`main`)\\n\\n## Summary Table\\n\\n| PR | Title |\\n| --- | --- |\\n| **#369** | Fix \\"quote\\"\\\n<truncated 9115 bytes>'
+
+    // Mid-escape truncation (trailing single backslash or incomplete \uXXXX) must not throw
+    expect(repairTruncatedAntigravityJsonString('"# Title\\n\\n- item \\u4e\n<truncated 42 bytes>')).toBe(
+      '# Title\n\n- item\n\n<truncated 42 bytes>',
+    )
+    expect(repairTruncatedAntigravityJsonString('not a truncated json string')).toBeNull()
+
+    await writeBrainFile(
+      appDataDir,
+      childId,
+      '.system_generated/logs/transcript.jsonl',
+      [
+        {
+          step_index: 0,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-12-01T06:53:23Z',
+          model: 'gemini-4-neon-high',
+          truncated_fields: ['tool_calls'],
+          tool_calls: [{
+            name: 'send_message',
+            args: {
+              Message: truncatedCompactArg,
+              Recipient: '"parent-1"',
+            },
+          }],
+        },
+        {
+          step_index: 1,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: 'DONE',
+          created_at: '2026-12-01T06:54:33Z',
+          content: 'Message sent to parent-1.',
+        },
+      ].map((l) => JSON.stringify(l)).join('\n') + '\n',
+    )
+
+    const result = await readAntigravityTranscript(childId, { appDataDir })
+    expect(result!.finalResult).toBe(
+      '# Read-Only PR Audit Report (`main`)\n\n## Summary Table\n\n| PR | Title |\n| --- | --- |\n| **#369** | Fix "quote"\n\n<truncated 9115 bytes>',
+    )
+    expect(result!.finalResult?.startsWith('"')).toBe(false)
+    expect(result!.finalResult).not.toContain('\\n')
   })
 })
