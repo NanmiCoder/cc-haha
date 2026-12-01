@@ -69,6 +69,7 @@ import type { BrowserUseHostEvent } from '../../lib/desktopHost/types'
 import { WorkspaceHeaderProvider } from '../layout/WorkspaceHeaderContext'
 import { TabBar } from '../layout/TabBar'
 import type { WorkspaceBrowserTab } from '../../lib/workspace/types'
+import { registerSideChatSession, unregisterSideChatSession } from '../../lib/sideChatSessions'
 import { installFakeBrowserGuests } from '../../test/fakeBrowserGuests'
 
 const SESSION = 'session-a'
@@ -960,6 +961,63 @@ describe('useBrowserUseEventBridge', () => {
         'https://modeldial.com/live',
       )
     } finally {
+      Reflect.deleteProperty(window, 'desktopHost')
+    }
+  })
+
+  it('completes ensure-tab for a side chat without splitting store ownership or leaving an orphan parent tab', async () => {
+    const sideChatId = 'side-browser-use'
+    registerSideChatSession(sideChatId, SESSION, '/repo')
+    let listener: ((event: BrowserUseHostEvent) => void) | null = null
+    const reportTabReady = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(window, 'desktopHost', {
+      configurable: true,
+      value: {
+        ...browserHost,
+        browserUse: {
+          ...browserHost.browserUse,
+          onEvent: vi.fn(async (cb: (event: BrowserUseHostEvent) => void) => {
+            listener = cb
+            return () => { listener = null }
+          }),
+          reportTabReady,
+          reportCursorArrived: vi.fn().mockResolvedValue(undefined),
+        },
+      },
+    })
+
+    try {
+      useWorkspaceStore.getState().openTarget(SESSION, { kind: 'side-chat', sideChatId })
+      renderHook(() => useBrowserUseEventBridge())
+      await waitFor(() => expect(listener).not.toBeNull())
+
+      act(() => {
+        listener!({
+          type: 'ensure-tab',
+          requestId: 'req-side-chat',
+          sessionId: sideChatId,
+          url: 'https://side.example.test/',
+        })
+      })
+
+      await waitFor(() => {
+        expect(reportTabReady).toHaveBeenCalledWith(expect.objectContaining({
+          requestId: 'req-side-chat',
+          ok: true,
+        }))
+      })
+      const sideBrowserTabs = useWorkspaceStore.getState().getTabs(sideChatId, 'side')
+      expect(sideBrowserTabs).toHaveLength(1)
+      expect(sideBrowserTabs[0]?.kind).toBe('browser')
+      const createdBrowserTabId = (sideBrowserTabs[0] as WorkspaceBrowserTab).browserTabId
+      expect(mocks.workspaceBrowserHost.create).toHaveBeenCalledWith(
+        createdBrowserTabId,
+        expect.objectContaining({ sessionId: sideChatId, url: 'https://side.example.test/' }),
+      )
+      // Parent workspace must keep only its side-chat tab, with no uninitialized orphan browser tab.
+      expect(useWorkspaceStore.getState().getTabs(SESSION, 'side').map((tab) => tab.kind)).toEqual(['side-chat'])
+    } finally {
+      unregisterSideChatSession(sideChatId)
       Reflect.deleteProperty(window, 'desktopHost')
     }
   })

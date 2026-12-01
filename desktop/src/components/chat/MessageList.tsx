@@ -4,6 +4,7 @@ import { ScheduledTaskCard } from '@/components/tasks/ScheduledTaskCard'
 import { ScheduledTaskTrigger } from '@/components/tasks/ScheduledTaskTrigger'
 import { parseScheduledTaskResult } from '@/lib/scheduledTask'
 import { openSideChat } from '@/lib/workspace/openSideChat'
+import { getSideChatWorkDir, resolveWorkspaceSessionId } from '@/lib/sideChatSessions'
 import { ConversationImageGalleryContext } from '@/components/chat/conversationImageGallery'
 import { resolveConversationImages } from '@/components/chat/conversationImages'
 import { isImageGenerationToolName } from '@/components/chat/imageGenerationTools'
@@ -3125,16 +3126,23 @@ export function MessageList({
       ? checkpointResult.cards
       : rebindTurnChangeCards(checkpointResult.cards, messages)
   }, [canRetainTurnCards, checkpointResult, completedTurnTargets, messages, resolvedSessionId, turnTargetsCurrent])
-  const getConversationImages = useCallback(() => resolvedSessionId ? resolveConversationImages(
-    useChatStore.getState().sessions[resolvedSessionId]?.messages ?? EMPTY_MESSAGES,
-    {
-      sessionId: resolvedSessionId,
-      baseUrl: getServerBaseUrl(),
-      workDir: useWorkspaceContentStore.getState().statusBySession[resolvedSessionId]?.workDir,
-      imageLabel: t('assistantOutputs.kind.image'),
-      changedFilesByTurnId: new Map(turnChangeCards.map((card) => [card.target.messageId, card.checkpoint.code.filesChanged])),
-    },
-  ) : [], [resolvedSessionId, t, turnChangeCards])
+  const getConversationImages = useCallback(() => {
+    if (!resolvedSessionId) return []
+    const workspaceSessionId = resolveWorkspaceSessionId(resolvedSessionId)
+    const statusBySession = useWorkspaceContentStore.getState().statusBySession
+    return resolveConversationImages(
+      useChatStore.getState().sessions[resolvedSessionId]?.messages ?? EMPTY_MESSAGES,
+      {
+        sessionId: workspaceSessionId,
+        baseUrl: getServerBaseUrl(),
+        workDir: statusBySession[workspaceSessionId]?.workDir
+          ?? statusBySession[resolvedSessionId]?.workDir
+          ?? getSideChatWorkDir(resolvedSessionId),
+        imageLabel: t('assistantOutputs.kind.image'),
+        changedFilesByTurnId: new Map(turnChangeCards.map((card) => [card.target.messageId, card.checkpoint.code.filesChanged])),
+      },
+    )
+  }, [resolvedSessionId, t, turnChangeCards])
   const turnCardsByRenderIndex = useMemo(
     () => buildTurnCardInsertionMap(renderItems, turnChangeCards),
     [renderItems, turnChangeCards],

@@ -442,13 +442,15 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
     messageCount: sessionMessageCount,
     secondaryRefreshKey: sessionSlashCommandCount,
   })
-  const activeWorkspaceIsSideChat = useWorkspaceStore(state => {
+  const mobileSideChatWorkspace = useWorkspaceStore((state) => {
     const workspace = activeTabId ? state.bySession[activeTabId] : undefined
-    return Boolean(workspace?.tabs.some(tab => tab.id === workspace.activeSideTabId && tab.kind === 'side-chat'))
+    if (!workspace?.tabs.some((tab) => tab.kind === 'side-chat')) return false
+    const activeTab = workspace.tabs.find((tab) => tab.id === workspace.activeSideTabId)
+    return activeTab?.kind === 'side-chat' || activeTab?.kind === 'file' || activeTab?.kind === 'browser'
   })
   const workspaceEnabled = Boolean(activeTabId) &&
     isSessionTabState(activeTabId, activeTabType) &&
-    (!isMobileLayout || activeWorkspaceIsSideChat)
+    (!isMobileLayout || mobileSideChatWorkspace)
   const workspaceLayout = useWorkspaceStore((state) =>
     workspaceEnabled && activeTabId ? state.bySession[activeTabId]?.layout ?? 'hidden' : 'hidden',
   )
@@ -885,7 +887,7 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
               ? { flex: '1 1 auto' }
               : { width: rightPanelWidth, flex: '0 0 auto' }}
           >
-            {isMobileLayout && sideChatOpen && <div className="flex shrink-0 items-center border-b border-[var(--color-border)] px-2 py-1">
+            {isMobileLayout && showWorkbench && <div className="flex shrink-0 items-center border-b border-[var(--color-border)] px-2 py-1">
               <IconButton icon={<ArrowLeft size={18} strokeWidth={1.75} aria-hidden="true" />} label={t('tabs.hideWorkspace')} size="2xl"
                 onClick={() => useWorkspaceStore.getState().setLayout(activeTabId, 'hidden')} />
               <span className="text-[13px] text-[var(--color-text-secondary)]">{t('sideChat.title')}</span>

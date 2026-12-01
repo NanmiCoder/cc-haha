@@ -21,7 +21,11 @@ import { useSideChatStore } from '@/stores/sideChatStore'
 import { useSessionRuntimeStore } from '@/stores/sessionRuntimeStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { useProviderStore } from '@/stores/providerStore'
-import { registerSideChatSession, unregisterSideChatSession } from '@/lib/sideChatSessions'
+import {
+  registerSideChatSession,
+  THEME_DIY_PARENT_SENTINEL,
+  unregisterSideChatSession,
+} from '@/lib/sideChatSessions'
 import { resolveDefaultRuntimeSelection, resolveProviderRuntimeModelId } from '@/lib/runtimeSelection'
 import { readAntigravityLastSelection, readLastComposerEngine } from '@/lib/antigravityPreferences'
 import { ANTIGRAVITY_ACP_DEFAULT_MODEL_ID, ANTIGRAVITY_ACP_PROVIDER_ID } from '@/constants/antigravityAcp'
@@ -29,8 +33,6 @@ import { getDesktopHost } from '@/lib/desktopHost'
 import { isDesktopRuntime } from '@/lib/desktopRuntime'
 import { isTouchH5Document } from '@/lib/touchH5'
 import { isDarkTheme, type PermissionMode, type ThemeMode } from '@/types/settings'
-
-const THEME_DIY_PARENT_SENTINEL = '__theme_diy__'
 
 const DEFAULT_ACTIVE_STATE: CustomThemeActiveState = {
   schemaVersion: 1,
@@ -254,7 +256,7 @@ async function ensureDiySessionInternal(
       ...(selection.effortLevel ? { effortLevel: selection.effortLevel } : {}),
     })
 
-    registerSideChatSession(created.sessionId, THEME_DIY_PARENT_SENTINEL)
+    registerSideChatSession(created.sessionId, THEME_DIY_PARENT_SENTINEL, created.workDir)
     useSessionRuntimeStore.getState().setSelection(created.sessionId, { ...selection })
     useSideChatStore.setState((state) => ({
       entries: {

@@ -39,6 +39,7 @@ import { useUIStore } from '../../stores/uiStore'
 import { useWorkspaceContentStore } from '../../stores/workspaceContentStore'
 import { getServerBaseUrl } from '../../lib/desktopRuntime'
 import { createAssistantMarkdownImageResolver } from '../../lib/markdownImages'
+import { getSideChatWorkDir, resolveWorkspaceSessionId } from '@/lib/sideChatSessions'
 import type { AgentTaskNotification, BackgroundAgentTask, UIMessage } from '../../types/chat'
 import { AGENT_LIFECYCLE_TYPES } from '../../types/team'
 
@@ -754,16 +755,21 @@ function AgentCallCard({
   const [expanded, setExpanded] = useState(false)
   const [previewOpen, setPreviewOpen] = useState(false)
   const t = useTranslation()
-  const workDir = useWorkspaceContentStore((s) => (sessionId ? s.statusBySession[sessionId]?.workDir : undefined))
+  const workspaceSessionId = sessionId ? resolveWorkspaceSessionId(sessionId) : undefined
+  const workDir = useWorkspaceContentStore((s) => (
+    sessionId
+      ? (s.statusBySession[workspaceSessionId!]?.workDir ?? s.statusBySession[sessionId]?.workDir)
+      : undefined
+  )) ?? (sessionId ? getSideChatWorkDir(sessionId) : undefined)
   const resolvePreviewImageSrc = useMemo(
-    () => (sessionId
+    () => (workspaceSessionId
       ? createAssistantMarkdownImageResolver({
           baseUrl: getServerBaseUrl(),
-          sessionId,
+          sessionId: workspaceSessionId,
           workDir,
         })
       : undefined),
-    [sessionId, workDir],
+    [workspaceSessionId, workDir],
   )
   const input = toolCall.input && typeof toolCall.input === 'object'
     ? toolCall.input as Record<string, unknown>
@@ -1019,7 +1025,7 @@ function AgentCallCard({
           />
           <InlineImageGallery
             text={previewText || errorText}
-            sessionId={sessionId ?? undefined}
+            sessionId={workspaceSessionId}
             workDir={workDir}
             deduplicateMarkdownImages={Boolean(resolvePreviewImageSrc)}
           />

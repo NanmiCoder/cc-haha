@@ -1,5 +1,7 @@
 import { ApiError } from '../api/client'
 import { openSideChat } from '@/lib/workspace/openSideChat'
+import { workspaceOpen } from '@/lib/workspace/openTarget'
+import { registerSideChatSession, unregisterSideChatSession } from '@/lib/sideChatSessions'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, createEvent, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import '@testing-library/jest-dom'
@@ -571,6 +573,34 @@ describe('ActiveSession task polling', () => {
     expect(screen.queryByTestId('workbench-panel')).not.toBeInTheDocument()
     expect(useWorkspaceStore.getState().getTab(id, tabId)).not.toBeNull()
     expect(screen.getByTestId('active-session-chat-column')).not.toHaveClass('hidden')
+  })
+
+  it('keeps the mobile workbench open on file preview when a file is opened from a mobile side chat', () => {
+    viewportMocks.isMobile = true
+    const id = 'mobile-side-file-parent'
+    const sideChatId = 'side-mobile-file'
+    registerSideChatSession(sideChatId, id, '/repo')
+    try {
+      useTabStore.setState({ activeTabId: id, tabs: [{ sessionId: id, title: 'Main', type: 'session', status: 'idle' }] })
+      useSessionStore.setState({ sessions: [{ id, title: 'Main', messageCount: 1, createdAt: '', modifiedAt: '', projectPath: '/repo', workDir: '/repo', workDirExists: true }] })
+      useChatStore.setState({ sessions: { [id]: { ...createDefaultSessionState(), connectionState: 'connected', historyStatus: 'ready', historyHydrated: true } } })
+      useWorkspaceStore.getState().openTarget(id, { kind: 'side-chat', sideChatId })
+      render(<ActiveSession sessionId={id} />)
+      expect(screen.getByTestId('workbench-panel')).toHaveAttribute('data-workspace-layout', 'full')
+
+      act(() => {
+        workspaceOpen.file(sideChatId, 'Step5-三平台发布文案.md')
+      })
+
+      expect(screen.getByTestId('workbench-panel')).toHaveAttribute('data-workspace-layout', 'full')
+      expect(screen.getByRole('button', { name: 'Hide Workspace' })).toBeInTheDocument()
+      expect(useWorkspaceStore.getState().getActiveTab(id, 'side')).toMatchObject({
+        kind: 'file',
+        path: 'Step5-三平台发布文案.md',
+      })
+    } finally {
+      unregisterSideChatSession(sideChatId)
+    }
   })
 
   it('keeps the same message list bound to its session while settings is selected', () => {
