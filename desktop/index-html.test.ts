@@ -5,6 +5,11 @@ import { join } from 'node:path'
 const html = readFileSync(join(__dirname, 'index.html'), 'utf-8')
 
 describe('desktop index startup diagnostics', () => {
+  it('uses cc-haha as the document title', () => {
+    const document = new DOMParser().parseFromString(html, 'text/html')
+    expect(document.title).toBe('cc-haha')
+  })
+
   it('installs a non-module startup watchdog before the app module loads', () => {
     const watchdogIndex = html.indexOf('__CC_HAHA_SHOW_STARTUP_ERROR__')
     const moduleIndex = html.indexOf('type="module"')
