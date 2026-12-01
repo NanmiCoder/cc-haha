@@ -927,6 +927,7 @@ function AgentSessionView({
             mobileLayout={isMobileLayout}
             onOpenAgentRun={handleOpenSubagent}
             resolveAgentActivityTarget={resolveAgentActivityTarget}
+            renderUserPromptsAsMarkdown
           />
         </div>
       ) : null}
@@ -1038,14 +1039,37 @@ function buildSubagentConversationMessages(data: SubagentRunResponse): UIMessage
     })
   }
 
-  const resultText = (data.result || data.summary)?.trim()
-  if (transcriptMessages.length === 0 && resultText) {
+  const explicitResult = data.result?.trim()
+  const fallbackResultText = (explicitResult || data.summary)?.trim()
+  if (transcriptMessages.length === 0 && fallbackResultText) {
     messages.push({
       id: `subagent-result-message-${data.toolUseId}`,
       type: 'assistant_text',
-      content: resultText,
+      content: fallbackResultText,
       timestamp: baseTimestamp,
     })
+  } else if (explicitResult) {
+    // Antigravity subagents report their full Markdown report via `send_message`
+    // (or `post_message` for Swarm workers) while their trailing assistant text
+    // is often only a brief confirmation. Surface the full report as a readable
+    // assistant Markdown message when it is not already rendered verbatim.
+    const reportedViaMessageTool = transcriptMessages.some((message) => (
+      message.type === 'tool_use' &&
+      (message.toolName === 'send_message' || message.toolName === 'post_message')
+    ))
+    const normalizedResult = normalizedText(explicitResult)
+    const alreadyInAssistantText = transcriptMessages.some((message) => (
+      message.type === 'assistant_text' &&
+      normalizedText(message.content) === normalizedResult
+    ))
+    if (reportedViaMessageTool && !alreadyInAssistantText) {
+      messages.push({
+        id: `subagent-result-message-${data.toolUseId}`,
+        type: 'assistant_text',
+        content: explicitResult,
+        timestamp: baseTimestamp + 1,
+      })
+    }
   }
 
   return messages

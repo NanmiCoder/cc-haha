@@ -149,6 +149,15 @@ export function antigravityTranscriptPath(
   return path.join(brainDir, '.system_generated', 'logs', 'transcript.jsonl')
 }
 
+export function antigravityFullTranscriptPath(
+  conversationId: string,
+  appDataDir?: string,
+): string | null {
+  const brainDir = antigravityBrainDir(conversationId, appDataDir)
+  if (!brainDir) return null
+  return path.join(brainDir, '.system_generated', 'logs', 'transcript_full.jsonl')
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
 }
@@ -179,29 +188,124 @@ export function parseAntigravityModelEffort(model: string | undefined): string |
   return match?.[1]?.toLowerCase()
 }
 
+const TRUNCATED_ANTIGRAVITY_JSON_STRING_RE = /^"([\s\S]*?)(\r?\n?<truncated \d+ bytes>)\s*$/
+const ANTIGRAVITY_TRUNCATION_MARKER_RE = /\r?\n?<truncated \d+ bytes>\s*$/
+
+export function isTruncatedAntigravityJsonString(value: string): boolean {
+  return TRUNCATED_ANTIGRAVITY_JSON_STRING_RE.test(value)
+}
+
+export function hasAntigravityTruncationMarker(value: string): boolean {
+  return ANTIGRAVITY_TRUNCATION_MARKER_RE.test(value)
+}
+
+function trimIncompleteTrailingJsonEscape(prefix: string): string {
+  let trimmed = prefix
+  // Drop an incomplete `\u`, `\uX`, `\uXX`, `\uXXX` escape at the cut boundary
+  // when preceded by an even number of backslashes (so the `\u` is unescaped).
+  const incompleteUnicode = trimmed.match(/(\\*)(?:\\u[0-9a-fA-F]{0,3})$/)
+  if (incompleteUnicode && (incompleteUnicode[1]!.length % 2 === 0)) {
+    trimmed = trimmed.slice(0, trimmed.length - (incompleteUnicode[0].length - incompleteUnicode[1]!.length))
+  }
+  // Drop a dangling odd trailing backslash left at the cut boundary.
+  const trailingSlashes = trimmed.match(/\\+$/)
+  if (trailingSlashes && (trailingSlashes[0].length % 2 === 1)) {
+    trimmed = trimmed.slice(0, -1)
+  }
+  return trimmed
+}
+
+function unescapePartialJsonString(raw: string): string {
+  let out = ''
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i]!
+    if (ch !== '\\' || i + 1 >= raw.length) {
+      out += ch
+      continue
+    }
+    const next = raw[i + 1]!
+    switch (next) {
+      case 'n': out += '\n'; i += 1; break
+      case 'r': out += '\r'; i += 1; break
+      case 't': out += '\t'; i += 1; break
+      case 'b': out += '\b'; i += 1; break
+      case 'f': out += '\f'; i += 1; break
+      case '"': out += '"'; i += 1; break
+      case '\\': out += '\\'; i += 1; break
+      case '/': out += '/'; i += 1; break
+      case 'u': {
+        const hex = raw.slice(i + 2, i + 6)
+        if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+          out += String.fromCharCode(Number.parseInt(hex, 16))
+          i += 5
+        } else {
+          i = raw.length
+        }
+        break
+      }
+      default:
+        out += next
+        i += 1
+        break
+    }
+  }
+  return out
+}
+
 /**
- * Antigravity `transcript.jsonl` stores `tool_calls[].args` values as
- * JSON-encoded strings (e.g. `"\"ls -la\""`, `"5000"`, `"true"`). Decode them
- * safely back into structured values while falling back to raw strings.
+ * Antigravity compact `transcript.jsonl` truncates long JSON-encoded string
+ * args by slicing mid-string (dropping the closing `"`) and appending
+ * `\n<truncated N bytes>`. When `transcript_full.jsonl` is unavailable (or when
+ * reading a previously persisted truncated notification), recover the decoded
+ * Markdown/text instead of leaking raw `"..."` and literal `\n` escapes.
  */
-export function decodeAntigravityToolArgs(rawArgs: unknown): Record<string, unknown> {
+export function repairTruncatedAntigravityJsonString(value: string): string | null {
+  const match = value.match(TRUNCATED_ANTIGRAVITY_JSON_STRING_RE)
+  if (!match) return null
+  const safePrefix = trimIncompleteTrailingJsonEscape(match[1] ?? '')
+  const marker = match[2]!.trim()
+  let decoded: string
+  try {
+    const parsed = JSON.parse(`"${safePrefix}"`)
+    decoded = typeof parsed === 'string' ? parsed : unescapePartialJsonString(safePrefix)
+  } catch {
+    decoded = unescapePartialJsonString(safePrefix)
+  }
+  const body = decoded.trimEnd()
+  return body ? `${body}\n\n${marker}` : marker
+}
+
+/**
+ * Antigravity compact `transcript.jsonl` stores `tool_calls[].args` values as
+ * JSON-encoded strings (e.g. `"\"ls -la\""`, `"5000"`, `"true"`), whereas
+ * `transcript_full.jsonl` stores native JSON values directly. Decode compact
+ * values safely back into structured values while avoiding double-decoding
+ * native values from `transcript_full.jsonl`.
+ */
+export function decodeAntigravityToolArgs(
+  rawArgs: unknown,
+  options: { alreadyDecoded?: boolean } = {},
+): Record<string, unknown> {
   if (typeof rawArgs === 'string') {
     try {
       const parsed = JSON.parse(rawArgs)
-      if (isRecord(parsed)) return decodeAntigravityToolArgs(parsed)
+      if (isRecord(parsed)) return decodeAntigravityToolArgs(parsed, options)
     } catch {
       return { raw: rawArgs }
     }
     return { raw: rawArgs }
   }
   if (!isRecord(rawArgs)) return {}
+  if (options.alreadyDecoded) {
+    return { ...rawArgs }
+  }
   const decoded: Record<string, unknown> = {}
   for (const [key, value] of Object.entries(rawArgs)) {
     if (typeof value === 'string') {
       try {
         decoded[key] = JSON.parse(value)
       } catch {
-        decoded[key] = value
+        decoded[key] = repairTruncatedAntigravityJsonString(value) ?? value
       }
     } else {
       decoded[key] = value
@@ -297,7 +401,7 @@ export type ParsedAntigravityTranscriptBuffer = Omit<
 export function parseAntigravityTranscriptContent(
   conversationId: string,
   text: string,
-  options: { truncated?: boolean; historyComplete?: boolean } = {},
+  options: { truncated?: boolean; historyComplete?: boolean; isFullTranscript?: boolean } = {},
 ): ParsedAntigravityTranscriptBuffer {
   const messages: MessageEntry[] = []
   const pendingToolCalls: Array<{ id: string; name: string }> = []
@@ -395,7 +499,9 @@ export function parseAntigravityTranscriptContent(
         const toolId = nonEmptyString(tool.id)
           ?? nonEmptyString(tool.call_id)
           ?? `ag-${idPrefix}-s${stepIndex}-t${toolIndex}`
-        const input = decodeAntigravityToolArgs(tool.args ?? tool.arguments)
+        const input = decodeAntigravityToolArgs(tool.args ?? tool.arguments, {
+          alreadyDecoded: options.isFullTranscript === true,
+        })
         blocks.push({
           type: 'tool_use',
           id: toolId,
@@ -625,15 +731,14 @@ export async function readAntigravityTranscript(
   conversationId: string,
   options: AntigravityAdapterOptions = {},
 ): Promise<AntigravityTranscriptResult | null> {
-  const filePath = antigravityTranscriptPath(conversationId, options.appDataDir)
-  if (!filePath) return null
+  const compactPath = antigravityTranscriptPath(conversationId, options.appDataDir)
+  if (!compactPath) return null
 
-  const maxBytes = options.maxBytes ?? DEFAULT_MAX_TRANSCRIPT_BYTES
-  const file = await readBoundedTextFile(filePath, maxBytes, options.signal)
-  if (!file) {
+  const raw = await readAntigravityTranscriptRaw(conversationId, options)
+  if (!raw) {
     return {
       conversationId,
-      filePath,
+      filePath: compactPath,
       exists: false,
       messages: [],
       status: 'unknown',
@@ -645,16 +750,17 @@ export async function readAntigravityTranscript(
     }
   }
 
-  const parsed = parseAntigravityTranscriptContent(conversationId, file.text, {
-    truncated: file.truncated,
-    historyComplete: !file.truncated,
+  const parsed = parseAntigravityTranscriptContent(conversationId, raw.text, {
+    truncated: raw.truncated,
+    historyComplete: !raw.truncated,
+    isFullTranscript: raw.isFullTranscript,
   })
   return {
     ...parsed,
-    filePath,
+    filePath: raw.filePath,
     exists: true,
-    fileSize: file.fileSize,
-    ctimeMs: file.ctimeMs,
+    fileSize: raw.fileSize,
+    ctimeMs: raw.ctimeMs,
   }
 }
 
@@ -780,13 +886,24 @@ export async function readAntigravityTranscriptRaw(
   ctimeMs: number
   dev: number
   ino: number
+  isFullTranscript: boolean
 } | null> {
-  const filePath = antigravityTranscriptPath(conversationId, options.appDataDir)
-  if (!filePath) return null
+  const fullPath = antigravityFullTranscriptPath(conversationId, options.appDataDir)
+  const compactPath = antigravityTranscriptPath(conversationId, options.appDataDir)
+  if (!compactPath || !fullPath) return null
   const maxBytes = options.maxBytes ?? DEFAULT_MAX_TRANSCRIPT_BYTES
-  const file = await readBoundedTextFile(filePath, maxBytes, options.signal)
-  if (!file) return null
-  return { filePath, ...file }
+  const fullFile = await readBoundedTextFile(fullPath, maxBytes, options.signal)
+  if (fullFile && fullFile.fileSize > 0) {
+    return { filePath: fullPath, ...fullFile, isFullTranscript: true }
+  }
+  const compactFile = await readBoundedTextFile(compactPath, maxBytes, options.signal)
+  if (compactFile) {
+    return { filePath: compactPath, ...compactFile, isFullTranscript: false }
+  }
+  if (fullFile) {
+    return { filePath: fullPath, ...fullFile, isFullTranscript: true }
+  }
+  return null
 }
 
 /**
@@ -885,7 +1002,9 @@ export async function readAntigravityParentSubagentSpawns(
         if (!isRecord(rawTool)) continue
         const name = nonEmptyString((rawTool as RawToolCall).name)
         if (name !== 'invoke_subagent') continue
-        const args = decodeAntigravityToolArgs((rawTool as RawToolCall).args ?? (rawTool as RawToolCall).arguments)
+        const args = decodeAntigravityToolArgs((rawTool as RawToolCall).args ?? (rawTool as RawToolCall).arguments, {
+          alreadyDecoded: raw.isFullTranscript,
+        })
         pendingInvocations.push({
           role: nonEmptyString(args.Role) ?? nonEmptyString(args.role),
           typeName: nonEmptyString(args.TypeName) ?? nonEmptyString(args.typeName),

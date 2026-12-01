@@ -285,6 +285,19 @@ describe('UserMessage bare-URL linkify', () => {
     expect(bubble.className).toContain('rounded-tr-[var(--radius-sm)]')
     expect(bubble.className).toContain('rounded-br-[var(--radius-xs)]')
   })
+
+  it('renders Markdown when renderMarkdown is enabled while keeping default operator prompts literal', () => {
+    const prompt = 'For EACH PR:\n\n1. Run `gh pr view <N>`\n2. Classify as **RECOMMEND_MERGE**'
+
+    const { container: plainContainer } = render(<UserMessage content={prompt} />)
+    expect(bubbleOf(plainContainer).querySelector('code')).toBeNull()
+    expect(bubbleOf(plainContainer).querySelector('strong')).toBeNull()
+
+    const { container: mdContainer } = render(<UserMessage content={prompt} renderMarkdown />)
+    expect(bubbleOf(mdContainer).querySelector('code')?.textContent).toBe('gh pr view <N>')
+    expect(bubbleOf(mdContainer).querySelector('strong')?.textContent).toBe('RECOMMEND_MERGE')
+    expect(bubbleOf(mdContainer).querySelectorAll('li')).toHaveLength(2)
+  })
 })
 
 it('opens the exact referenced conversation from a source chip', () => {

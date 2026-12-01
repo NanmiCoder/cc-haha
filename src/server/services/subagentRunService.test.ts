@@ -2530,4 +2530,120 @@ describe('getSubagentRunByAgentId', () => {
       launchSpy.mockRestore()
     }
   })
+
+  it('heals legacy truncated Antigravity task_notification results and prefers full transcript_full.jsonl report', async () => {
+    await setupTmpConfigDir()
+    const agyAppData = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-subagent-full-'))
+    const sessionId = crypto.randomUUID()
+    const nativeSessionId = 'ef9e2143-77a4-4a6a-81d4-3d7689e2eca5'
+    const childId = '23d88c57-4816-4cb7-9a91-b94fa918222d'
+    const projectDir = '-tmp-agy-full-report'
+    const toolUseId = 'call_pr_auditor'
+    const legacyCorruptedResult =
+      '"# Read-Only PR Audit Report\\n\\n## Summary Table\\n\\n| PR | Verdict |\\n| --- | --- |\\n| **#369** | REBASE\n<truncated 9115 bytes>'
+    const fullMarkdownReport =
+      '# Read-Only PR Audit Report\n\n## Summary Table\n\n| PR | Verdict |\n| --- | --- |\n| **#369** | RECOMMEND_REBASE_OR_PICK |\n\nFull untruncated body.'
+
+    await writeSessionFile(projectDir, sessionId, [
+      {
+        type: 'assistant',
+        message: {
+          role: 'assistant',
+          content: [{
+            type: 'tool_use',
+            id: toolUseId,
+            name: 'Agent',
+            input: {
+              Role: 'Recent Bugfix PR Auditor',
+              TypeName: 'self',
+              description: 'Recent Bugfix PR Auditor',
+              prompt: 'Audit PRs',
+              antigravityToolName: 'invoke_subagent',
+            },
+          }],
+        },
+        uuid: 'audit-u1',
+        timestamp: '2026-12-01T06:49:10Z',
+      },
+      {
+        type: 'user',
+        message: {
+          role: 'user',
+          content: [{
+            type: 'tool_result',
+            tool_use_id: toolUseId,
+            content: `Async agent launched successfully.\nThe agent is working in the background.\nagentId: ${childId}`,
+          }],
+        },
+        uuid: 'audit-r1',
+        timestamp: '2026-12-01T06:49:11Z',
+      },
+      {
+        type: 'cc-haha-task-notification',
+        isMeta: true,
+        taskNotification: {
+          taskId: childId,
+          toolUseId,
+          status: 'completed',
+          summary: 'Recent Bugfix PR Auditor completed',
+          result: legacyCorruptedResult,
+        },
+        timestamp: '2026-12-01T06:54:34Z',
+      },
+    ])
+
+    // 1. SessionService heals legacy persisted cc-haha-task-notification on read even before opening the run
+    const reloaded = new SessionService()
+    const notices = await reloaded.getSessionTaskNotifications(sessionId)
+    expect(notices).toHaveLength(1)
+    expect(notices[0]!.result).toBe(
+      '# Read-Only PR Audit Report\n\n## Summary Table\n\n| PR | Verdict |\n| --- | --- |\n| **#369** | REBASE\n\n<truncated 9115 bytes>',
+    )
+
+    // 2. When transcript_full.jsonl exists, getSubagentRunByTool prefers the complete untruncated report
+    const logDir = path.join(agyAppData, 'brain', childId, '.system_generated', 'logs')
+    await fs.mkdir(logDir, { recursive: true })
+    await fs.writeFile(
+      path.join(logDir, 'transcript_full.jsonl'),
+      [
+        {
+          step_index: 0,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-12-01T06:53:23Z',
+          model: 'gemini-4-neon-high',
+          tool_calls: [{ name: 'send_message', args: { Message: fullMarkdownReport, Recipient: nativeSessionId } }],
+        },
+        {
+          step_index: 1,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: 'DONE',
+          created_at: '2026-12-01T06:54:33Z',
+          content: `Message sent to ${nativeSessionId}.`,
+        },
+      ].map((entry) => JSON.stringify(entry)).join('\n') + '\n',
+      'utf8',
+    )
+
+    const launchSpy = spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue({
+      filePath: path.join(tmpDir!, 'projects', projectDir, `${sessionId}.jsonl`),
+      projectDir,
+      workDir: '/tmp/agy-full-report',
+      transcriptMessageCount: 3,
+      customTitle: null,
+      runtimeProviderId: 'antigravity-acp',
+      nativeSessionId,
+    } as Awaited<ReturnType<typeof sessionService.getSessionLaunchInfo>>)
+
+    try {
+      const run = await getSubagentRunByTool(sessionId, toolUseId, childId, { appDataDir: agyAppData })
+      expect(run).not.toBeNull()
+      expect(run?.result).toBe(fullMarkdownReport)
+    } finally {
+      launchSpy.mockRestore()
+      await fs.rm(agyAppData, { recursive: true, force: true })
+    }
+  })
 })

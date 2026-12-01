@@ -60,6 +60,8 @@ type Props = {
   /** Adjacent user messages tighten their facing right-hand corners into a cohesive stack. */
   consecutiveBefore?: boolean
   consecutiveAfter?: boolean
+  /** Render agent-dispatched task prompts (e.g. SubAgent run views) as Markdown. */
+  renderMarkdown?: boolean
 }
 
 export const UserMessage = memo(function UserMessage({
@@ -78,6 +80,7 @@ export const UserMessage = memo(function UserMessage({
   teammateAccent,
   consecutiveBefore = false,
   consecutiveAfter = false,
+  renderMarkdown = false,
 }: Props) {
   const t = useTranslation()
   const hasText = content.trim().length > 0
@@ -292,22 +295,38 @@ export const UserMessage = memo(function UserMessage({
             <AttachmentGallery attachments={attachments} variant="message" />
           )}
 
-          {hasText && (
-            <div
-              data-message-body="user"
-              className={[
-                'min-w-0 max-w-full rounded-[var(--radius-xl)] rounded-br-[var(--radius-xs)] bg-[var(--color-surface-user-msg)] px-4 py-2.5 chat-reading-text text-[var(--color-text-primary)] whitespace-pre-wrap break-words',
-                consecutiveBefore ? 'rounded-tr-[var(--radius-sm)]' : '',
-                consecutiveAfter ? 'rounded-br-[var(--radius-xs)]' : '',
-              ].filter(Boolean).join(' ')}
-              style={{
-                overflowWrap: 'anywhere',
-                wordBreak: 'break-word',
-              }}
-            >
-              {body}
-            </div>
-          )}
+          {hasText && (() => {
+            const shouldRenderMarkdown =
+              renderMarkdown &&
+              !display.agentTeam &&
+              !display.browserUse &&
+              display.segments.every((segment) => segment.type === 'text')
+            return (
+              <div
+                data-message-body="user"
+                className={[
+                  'min-w-0 max-w-full rounded-[var(--radius-xl)] rounded-br-[var(--radius-xs)] bg-[var(--color-surface-user-msg)] px-4 py-2.5 chat-reading-text text-[var(--color-text-primary)]',
+                  shouldRenderMarkdown ? 'break-words' : 'whitespace-pre-wrap break-words',
+                  consecutiveBefore ? 'rounded-tr-[var(--radius-sm)]' : '',
+                  consecutiveAfter ? 'rounded-br-[var(--radius-xs)]' : '',
+                ].filter(Boolean).join(' ')}
+                style={{
+                  overflowWrap: 'anywhere',
+                  wordBreak: 'break-word',
+                }}
+              >
+                {shouldRenderMarkdown ? (
+                  <MarkdownRenderer
+                    content={content}
+                    onLinkClick={sessionId ? handleLinkClick : undefined}
+                    className="chat-reading-markdown [&>:first-child]:mt-0 [&>:last-child]:mb-0"
+                  />
+                ) : (
+                  body
+                )}
+              </div>
+            )
+          })()}
         </div>
 
         {(hasText || actionBarEditAction) && !actionMenu.enabled && (
