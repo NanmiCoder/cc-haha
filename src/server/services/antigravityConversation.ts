@@ -58,6 +58,9 @@ const DEFAULT_SUBAGENT_POLL_INTERVAL_MS = 1_000
 const DEFAULT_SUBAGENT_WAIT_FLUSH_MS = 1_500
 const DEFAULT_INCREMENTAL_FLUSH_MS = 400
 const DEFAULT_CHUNK_IDLE_FLUSH_MS = 3_000
+const DEFAULT_EXECUTOR_ERROR_MAX_RETRIES = 2
+const DEFAULT_EXECUTOR_ERROR_RETRY_DELAY_MS = 1_500
+const ANTIGRAVITY_RETRY_CONTINUE_PROMPT = 'Continue.'
 const ASYNC_SUBAGENT_LAUNCH_HEADER =
   'Async agent launched successfully.\nThe agent is working in the background. You will be notified automatically when it completes.'
 const TRANSCRIPT_BASELINE_SCAN_BYTES = 128 * 1024
@@ -67,6 +70,80 @@ const SAFE_SESSION_ID_RE = /^[A-Za-z0-9_-]{1,256}$/
 const ELICITATION_SELECT_KEY_RE = /^q([1-9]\d*)$/
 const ELICITATION_OTHER_KEY_RE = /^q([1-9]\d*)_other$/
 const ELICITATION_OTHER_DESC_PREFIX = 'Optional free-form answer to: '
+
+export type AntigravityExecutorWarning = {
+  message: string
+  retryable: boolean
+  errorStatus: number | null
+  errorType: string
+}
+
+const EXECUTOR_WARNING_LINE_RE = /^\n?⚠[ \t]+([^\r\n]+)\n?$/
+
+/**
+ * Recognizes standalone upstream executor error chunks injected by `agy acp`
+ * (e.g. `\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n`) while
+ * leaving ordinary assistant prose containing `⚠` untouched.
+ */
+export function parseAntigravityExecutorWarning(text: string): AntigravityExecutorWarning | null {
+  const match = EXECUTOR_WARNING_LINE_RE.exec(text)
+  if (!match) return null
+  const message = match[1]!.trim()
+  if (!message) return null
+  if (
+    /\bNOT_FOUND\s*\(code\s+404\):\s*Requested entity was not found\.?/i.test(message) ||
+    /\btransport error\s*\(NotFound,\s*HTTP\s*404\)/i.test(message)
+  ) {
+    return { message, retryable: true, errorStatus: 404, errorType: 'not_found' }
+  }
+  if (
+    /\b(?:Individual|Third-party)\s+quota reached\b/i.test(message) ||
+    /\bRESOURCE_EXHAUSTED\s*\(code\s+429\)/i.test(message) ||
+    /\bexhausted your (?:quota|capacity)\b/i.test(message)
+  ) {
+    return { message, retryable: false, errorStatus: 429, errorType: 'rate_limit' }
+  }
+  if (/\bprepaid balance is insufficient\b|\bprepaid wallet is empty\b/i.test(message)) {
+    return { message, retryable: false, errorStatus: 402, errorType: 'billing_error' }
+  }
+  if (/\bINVALID_ARGUMENT\s*\(code\s+400\)/i.test(message)) {
+    return { message, retryable: false, errorStatus: 400, errorType: 'api_error' }
+  }
+  if (/\bUNAUTHENTICATED\s*\(code\s+401\)/i.test(message)) {
+    return { message, retryable: false, errorStatus: 401, errorType: 'authentication_error' }
+  }
+  if (/\bPERMISSION_DENIED\s*\(code\s+403\)/i.test(message)) {
+    return { message, retryable: false, errorStatus: 403, errorType: 'permission_error' }
+  }
+  if (
+    /\bUNAVAILABLE\s*\(code\s+503\)/i.test(message) ||
+    /^agent executor error:.*\bService Unavailable\b/i.test(message)
+  ) {
+    return { message, retryable: true, errorStatus: 503, errorType: 'overloaded_error' }
+  }
+  if (
+    /\bINTERNAL\s*\(code\s+500\)/i.test(message) ||
+    /^agent executor error:.*\bInternal Server Error\b/i.test(message)
+  ) {
+    return { message, retryable: true, errorStatus: 500, errorType: 'api_error' }
+  }
+  if (
+    /\bDEADLINE_EXCEEDED\s*\(code\s+504\)/i.test(message) ||
+    /^agent executor error:.*\bGateway Timeout\b/i.test(message)
+  ) {
+    return { message, retryable: true, errorStatus: 504, errorType: 'timeout_error' }
+  }
+  if (/^agent executor error:.*\bBad Gateway\b/i.test(message)) {
+    return { message, retryable: true, errorStatus: 502, errorType: 'api_error' }
+  }
+  if (
+    /^There was a network issue connecting to the server,\s*please try again\.?$/i.test(message) ||
+    /^agent executor error:.*(?:request failed|connection reset|unexpected EOF|TLS handshake timeout|timeout)/i.test(message)
+  ) {
+    return { message, retryable: true, errorStatus: null, errorType: 'connection_error' }
+  }
+  return null
+}
 
 type Frame = Record<string, unknown>
 type Option = { optionId: string; name: string; kind?: unknown }
@@ -209,6 +286,12 @@ type Turn = {
   transcriptDecoder: StringDecoder
   seenTranscriptSteps: Set<number>
   nativeEnd?: { result: Frame; error?: AntigravityError }
+  executorWarning?: AntigravityExecutorWarning
+  executorRetryAttempts: number
+  retryWaiting: boolean
+  activityDuringRetryWait: boolean
+  retryTimer?: ReturnType<typeof setTimeout>
+  retryAbort?: () => void
   replyOpen: boolean
   finishing: boolean
   cancelled: boolean
@@ -246,6 +329,8 @@ export type AntigravityConversationOptions = {
   subagentWaitFlushMs?: number
   incrementalFlushMs?: number
   chunkIdleFlushMs?: number
+  executorErrorMaxRetries?: number
+  executorErrorRetryDelayMs?: number
   pendingForkSeedContext?: string
   onForkSeedConsumed?: () => Promise<void> | void
   sessionId?: string
@@ -927,6 +1012,8 @@ export class AntigravityConversation {
   private readonly subagentWaitFlushMs: number
   private readonly incrementalFlushMs: number
   private readonly chunkIdleFlushMs: number
+  private readonly executorErrorMaxRetries: number
+  private readonly executorErrorRetryDelayMs: number
   private readonly computerUseBridge?: AntigravityComputerUseBridge | null
   private readonly browserUseBridge?: AntigravityBrowserUseBridge | null
   private readonly sessionReferenceBridge?: AntigravitySessionReferenceBridge | null
@@ -961,6 +1048,8 @@ export class AntigravityConversation {
     this.subagentWaitFlushMs = Math.max(0, options.subagentWaitFlushMs ?? DEFAULT_SUBAGENT_WAIT_FLUSH_MS)
     this.incrementalFlushMs = Math.max(0, options.incrementalFlushMs ?? DEFAULT_INCREMENTAL_FLUSH_MS)
     this.chunkIdleFlushMs = Math.max(0, options.chunkIdleFlushMs ?? DEFAULT_CHUNK_IDLE_FLUSH_MS)
+    this.executorErrorMaxRetries = Math.max(0, Math.trunc(options.executorErrorMaxRetries ?? DEFAULT_EXECUTOR_ERROR_MAX_RETRIES))
+    this.executorErrorRetryDelayMs = Math.max(0, Math.trunc(options.executorErrorRetryDelayMs ?? DEFAULT_EXECUTOR_ERROR_RETRY_DELAY_MS))
     this.pendingForkSeedContext = options.pendingForkSeedContext?.trim() || undefined
     this.onForkSeedConsumed = options.onForkSeedConsumed
     if (options.sessionId?.trim() && options.workDir?.trim()) {
@@ -1524,6 +1613,9 @@ export class AntigravityConversation {
     // (which agy acp immediately resolves with stopReason: 'end_turn') from
     // prematurely settling this turn.
     turn.nativeEnd = undefined
+    turn.executorWarning = undefined
+    turn.executorRetryAttempts = 0
+    turn.activityDuringRetryWait = false
     turn.replyOpen = false
     turn.userUuid = uuid
     const seq = ++turn.promptSeq
@@ -2022,6 +2114,9 @@ export class AntigravityConversation {
       transcriptDecoder: new StringDecoder('utf8'),
       seenTranscriptSteps: new Set(),
       nativeEnd: detached ? { result: {} } : undefined,
+      executorRetryAttempts: 0,
+      retryWaiting: false,
+      activityDuringRetryWait: false,
       replyOpen: false, finishing: false, cancelled: false,
       enrichableToolUses: new Map(),
       appendFailed: false,
@@ -2473,9 +2568,23 @@ export class AntigravityConversation {
     }
   }
 
+  private clearRetryTimer(turn: Turn): void {
+    if (turn.retryTimer !== undefined) {
+      clearTimeout(turn.retryTimer)
+      turn.retryTimer = undefined
+    }
+    turn.retryWaiting = false
+    const abort = turn.retryAbort
+    if (abort) {
+      turn.retryAbort = undefined
+      abort()
+    }
+  }
+
   private clearTurnTimers(turn: Turn): void {
     this.clearChunkIdleTimer(turn)
     this.clearFlushTimer(turn)
+    this.clearRetryTimer(turn)
   }
 
   private persistChunkCheckpoint(turn: Turn): void {
@@ -2683,14 +2792,181 @@ export class AntigravityConversation {
           }
         }
         if (!turn.cancelled && seq === turn.promptSeq) {
-          this.listening = true
-          this.startModelPhase(turn)
-          result = await this.acp.prompt(effectivePrompt)
-          if (result.stopReason === 'refusal') {
-            error = new AntigravityError('ANTIGRAVITY_TURN_FAILED', 'Antigravity declined the request.')
-          }
+          const outcome = await this.executePromptLoop(turn, seq, effectivePrompt)
+          result = outcome.result
+          error = outcome.error
         }
       }
+    } catch (cause) {
+      error = cause instanceof AntigravityError ? cause : new AntigravityError('ANTIGRAVITY_TURN_FAILED', 'Could not save the Antigravity conversation.')
+    } finally {
+      if (seq === turn.promptSeq) {
+        this.pauseModelPhase(turn)
+      }
+    }
+    if (seq !== turn.promptSeq) {
+      addAccumulatedUsage(turn.accumulatedUsage, readPromptUsage(result.usage))
+      return
+    }
+    clearTimeout(turn.cancelTimer)
+    this.finishPromptQuestion(turn, result.stopReason === 'end_turn' && !turn.cancelled && !error)
+    turn.nativeEnd = { result, error }
+    this.maybeFinish(turn)
+  }
+
+  private canRetryExecutorWarning(turn: Turn, warning: AntigravityExecutorWarning): boolean {
+    return (
+      warning.retryable &&
+      !turn.cancelled &&
+      !turn.isCompact &&
+      !turn.promptQuestion &&
+      turn.permissions.size === 0 &&
+      this.acp.isOpen &&
+      turn.executorRetryAttempts < this.executorErrorMaxRetries
+    )
+  }
+
+  private noteLiveAgentActivity(turn: Turn): void {
+    turn.executorWarning = undefined
+    if (!turn.retryWaiting) return
+    turn.activityDuringRetryWait = true
+    turn.replyOpen = true
+    this.clearRetryTimer(turn)
+  }
+
+  private waitForRetryDelay(turn: Turn, seq: number, delayMs: number): Promise<boolean> {
+    if (turn.cancelled || seq !== turn.promptSeq || !this.acp.isOpen) {
+      return Promise.resolve(false)
+    }
+    if (delayMs <= 0) return Promise.resolve(true)
+    return new Promise<boolean>(resolve => {
+      let settled = false
+      const done = (proceed: boolean) => {
+        if (settled) return
+        settled = true
+        if (turn.retryTimer !== undefined) {
+          clearTimeout(turn.retryTimer)
+          turn.retryTimer = undefined
+        }
+        turn.retryWaiting = false
+        if (turn.retryAbort === abort) turn.retryAbort = undefined
+        resolve(proceed)
+      }
+      const abort = () => done(false)
+      turn.retryWaiting = true
+      turn.activityDuringRetryWait = false
+      turn.retryAbort = abort
+      turn.retryTimer = setTimeout(() => {
+        done(!turn.cancelled && seq === turn.promptSeq && this.acp.isOpen)
+      }, delayMs)
+    })
+  }
+
+  private async executePromptLoop(
+    turn: Turn,
+    seq: number,
+    initialPrompt: Frame[],
+    initialWarning?: AntigravityExecutorWarning,
+  ): Promise<{ result: Frame; error?: AntigravityError }> {
+    let result: Frame = {}
+    let error: AntigravityError | undefined
+    let currentPrompt = initialPrompt
+    let pendingWarning = initialWarning
+
+    while (!turn.cancelled && seq === turn.promptSeq) {
+      if (pendingWarning) {
+        const warning = pendingWarning
+        pendingWarning = undefined
+        if (!this.canRetryExecutorWarning(turn, warning)) {
+          error = new AntigravityError('ANTIGRAVITY_TURN_FAILED', warning.message)
+          break
+        }
+        turn.executorRetryAttempts += 1
+        const delayMs = this.executorErrorRetryDelayMs * turn.executorRetryAttempts
+        this.emit({
+          type: 'system',
+          subtype: 'api_retry',
+          attempt: turn.executorRetryAttempts,
+          max_retries: this.executorErrorMaxRetries,
+          retry_delay_ms: delayMs,
+          error_status: warning.errorStatus,
+          error: warning.errorType,
+          error_message: warning.message,
+        })
+        const proceed = await this.waitForRetryDelay(turn, seq, delayMs)
+        if (!proceed) {
+          if (turn.activityDuringRetryWait) {
+            turn.activityDuringRetryWait = false
+          } else if (!turn.cancelled && seq === turn.promptSeq && !this.acp.isOpen) {
+            error = new AntigravityError('ANTIGRAVITY_TURN_FAILED', warning.message)
+          }
+          break
+        }
+        currentPrompt = [{ type: 'text', text: ANTIGRAVITY_RETRY_CONTINUE_PROMPT }]
+      }
+
+      turn.executorWarning = undefined
+      this.listening = true
+      this.startModelPhase(turn)
+      try {
+        result = await this.acp.prompt(currentPrompt)
+      } finally {
+        if (seq === turn.promptSeq) {
+          this.pauseModelPhase(turn)
+        }
+      }
+      if (turn.cancelled || seq !== turn.promptSeq) break
+      if (result.stopReason === 'refusal') {
+        error = new AntigravityError('ANTIGRAVITY_TURN_FAILED', 'Antigravity declined the request.')
+        break
+      }
+      const warning = turn.executorWarning
+      if (!warning) break
+      turn.executorWarning = undefined
+      if (!this.canRetryExecutorWarning(turn, warning)) {
+        error = new AntigravityError('ANTIGRAVITY_TURN_FAILED', warning.message)
+        break
+      }
+      addAccumulatedUsage(turn.accumulatedUsage, readPromptUsage(result.usage))
+      result = {}
+      pendingWarning = warning
+    }
+    return { result, error }
+  }
+
+  private handleDetachedExecutorWarning(turn: Turn, warning: AntigravityExecutorWarning): void {
+    if (turn.cancelled || turn.finishing) return
+    if (this.canRetryExecutorWarning(turn, warning)) {
+      turn.nativeEnd = undefined
+      turn.replyOpen = false
+      const seq = ++turn.promptSeq
+      void this.runDetachedWarningRetry(turn, seq, warning)
+      return
+    }
+    turn.executorWarning = undefined
+    turn.replyOpen = false
+    turn.nativeEnd = {
+      result: turn.nativeEnd?.result ?? {},
+      error: new AntigravityError('ANTIGRAVITY_TURN_FAILED', warning.message),
+    }
+  }
+
+  private async runDetachedWarningRetry(
+    turn: Turn,
+    seq: number,
+    warning: AntigravityExecutorWarning,
+  ): Promise<void> {
+    let result: Frame = {}
+    let error: AntigravityError | undefined
+    try {
+      const outcome = await this.executePromptLoop(
+        turn,
+        seq,
+        [{ type: 'text', text: ANTIGRAVITY_RETRY_CONTINUE_PROMPT }],
+        warning,
+      )
+      result = outcome.result
+      error = outcome.error
     } catch (cause) {
       error = cause instanceof AntigravityError ? cause : new AntigravityError('ANTIGRAVITY_TURN_FAILED', 'Could not save the Antigravity conversation.')
     } finally {
@@ -3264,7 +3540,20 @@ export class AntigravityConversation {
       case 'agent_thought_chunk': {
         const text = textContent(update.content)
         if (!text) return
+        const executorWarning = update.sessionUpdate === 'agent_message_chunk'
+          ? parseAntigravityExecutorWarning(text)
+          : null
+        if (executorWarning) {
+          turn ??= this.beginTurn(true)
+          this.flushChunk(turn)
+          turn.executorWarning = executorWarning
+          if (turn.nativeEnd) {
+            this.handleDetachedExecutorWarning(turn, executorWarning)
+          }
+          break
+        }
         turn ??= this.beginTurn(true)
+        this.noteLiveAgentActivity(turn)
         this.recordModelChunk(turn)
         const question = turn.promptQuestion
         if (update.sessionUpdate === 'agent_message_chunk' && question?.tool.status === 'pending' && question.buffered !== question.echo) {
@@ -3285,6 +3574,9 @@ export class AntigravityConversation {
         // interaction_*（含 <childConvId>:interaction_*）等权限 RPC；ask_question 等 elicitation/create 或旧版终端回退。
         if (typeof update.toolCallId !== 'string' || isInteractionToolCallId(update.toolCallId) || this.tools.has(update.toolCallId)) return
         turn ??= this.beginTurn(true)
+        if (!parseSubagentToolCallPrefix(update.toolCallId)) {
+          this.noteLiveAgentActivity(turn)
+        }
         if (
           turn.nativeEnd
           && !parseSubagentToolCallPrefix(update.toolCallId)
