@@ -1,7 +1,7 @@
 {
   "name": "claude-code-desktop",
   "private": true,
-  "version": "0.9.2",
+  "version": "0.9.3",
   "description": "Desktop coding agent workbench for cc-haha.",
   "homepage": "https://github.com/NanmiCoder/cc-haha",
   "author": {
