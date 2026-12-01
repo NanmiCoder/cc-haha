@@ -72,7 +72,7 @@ export const useSideChatStore = create<SideChatStore>((set, get) => ({
                     effortLevel: child.effortLevel ?? parent?.effortLevel,
                   }
                 : resolveDefaultRuntimeSelection(providers.activeId, settings.activeProviderName, providers.providers, settings.currentModel?.id))
-          registerSideChatSession(child.sessionId, parentSessionId)
+          registerSideChatSession(child.sessionId, parentSessionId, child.workDir || parent?.workDir)
           useSessionRuntimeStore.getState().setSelection(child.sessionId, { ...selection })
           set(state => ({ entries: { ...state.entries, [child.sessionId]: {
             ...child,

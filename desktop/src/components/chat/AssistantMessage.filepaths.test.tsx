@@ -89,6 +89,7 @@ vi.mock('../../stores/settingsStore', () => ({
 import { AssistantMessage } from './AssistantMessage'
 import { resetDiskListingCacheForTests } from '../../hooks/useDiskConfirmedTargets'
 import { resetWorkspaceFileStatsForTests } from '../../lib/workspaceFileStats'
+import { registerSideChatSession, unregisterSideChatSession } from '@/lib/sideChatSessions'
 
 afterEach(() => {
   openPath.mockClear()
@@ -476,5 +477,31 @@ describe('AssistantMessage file references', () => {
     screen.getByText('普通文字，没有路径').dispatchEvent(event)
     expect(event.defaultPrevented).toBe(false)
     expect(screen.queryByRole('menu')).toBeNull()
+  })
+
+  it('opens markdown file links and context-menu actions from a side chat in its parent workspace', async () => {
+    const sideChatId = 'side-md-preview'
+    registerSideChatSession(sideChatId, 's1', '/work')
+    try {
+      render(
+        <AssistantMessage
+          sessionId={sideChatId}
+          content={'已把 [Step5-三平台发布文案.md](Step5-三平台发布文案.md) 精简为干净过审版'}
+          isStreaming={false}
+        />,
+      )
+      const link = screen.getByRole('link', { name: 'Step5-三平台发布文案.md' })
+      fireEvent.click(link)
+
+      await waitFor(() => expect(openPreviewFn).toHaveBeenCalledWith('s1', 'Step5-三平台发布文案.md', {}))
+      expect(statWorkspaceFiles).toHaveBeenCalledWith('s1', ['Step5-三平台发布文案.md'])
+
+      fireEvent.contextMenu(link)
+      await waitFor(() => expect(screen.getByRole('menu')).toBeInTheDocument())
+      fireEvent.click(screen.getByRole('menuitem', { name: 'openWith.copyPath' }))
+      expect(copyTextToClipboard).toHaveBeenCalledWith('/work/Step5-三平台发布文案.md')
+    } finally {
+      unregisterSideChatSession(sideChatId)
+    }
   })
 })

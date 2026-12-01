@@ -467,9 +467,15 @@ export function useBrowserUseEventBridge() {
           const ownerSessionId = !event.createNew && existingOwner ? existingOwner.sessionId : targetSessionId
           const reusedExisting = Boolean(targetTab)
           if (!targetTab) {
-            const openedId = workspaceOpen.browser(targetSessionId, event.url, {
-              background: event.focus === false,
-            })
+            // Browser Use enforces strict 1:1 session ownership between the
+            // workspace store, Electron guest host, and server bridge. Open
+            // directly on targetSessionId so side-chat ensure-tab stays scoped
+            // to its own protocol session instead of splitting store vs host.
+            const openedId = workspaceStore.openTarget(
+              targetSessionId,
+              { kind: 'browser', ...(event.url ? { url: event.url } : {}) },
+              { background: event.focus === false },
+            )
             if (openedId) {
               targetTab = useWorkspaceStore.getState().getTab(targetSessionId, openedId) ?? undefined
               if (targetTab && event.focus !== false) {

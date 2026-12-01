@@ -38,6 +38,7 @@ import { useDiskConfirmedTargets } from '../../hooks/useDiskConfirmedTargets'
 import { useWorkspacePathAliases } from '@/hooks/useWorkspacePathAliases'
 import { useTurnWrittenTargets } from '../../hooks/useTurnWrittenTargets'
 import { createWorkspaceFileLinkVerifier } from '../../lib/workspaceFileStats'
+import { getSideChatWorkDir, resolveWorkspaceSessionId } from '@/lib/sideChatSessions'
 import type { PreviewLinkTarget } from '@/lib/previewLinkRouter'
 
 type Props = {
@@ -93,13 +94,18 @@ export const AssistantMessage = memo(function AssistantMessage({
   turnCompletion,
 }: Props) {
   const t = useTranslation()
-  const workDir = useWorkspaceContentStore((s) => (sessionId ? s.statusBySession[sessionId]?.workDir : undefined))
+  const workspaceSessionId = sessionId ? resolveWorkspaceSessionId(sessionId) : undefined
+  const workDir = useWorkspaceContentStore((s) => (
+    sessionId
+      ? (s.statusBySession[workspaceSessionId!]?.workDir ?? s.statusBySession[sessionId]?.workDir)
+      : undefined
+  )) ?? (sessionId ? getSideChatWorkDir(sessionId) : undefined)
 
-  const mentions = useMemo(() => isStreaming || !sessionId ? [] : collectAssistantOutputMentions(content, {
+  const mentions = useMemo(() => isStreaming || !workspaceSessionId ? [] : collectAssistantOutputMentions(content, {
     workDir, includeUnconfirmedNames: true,
-  }), [content, isStreaming, sessionId, workDir])
+  }), [content, isStreaming, workspaceSessionId, workDir])
   const mentionedPaths = useMemo(() => mentions.flatMap(({ path }) => path ? [path] : []), [mentions])
-  const { aliases, pending } = useWorkspacePathAliases(sessionId, workDir, mentionedPaths)
+  const { aliases, pending } = useWorkspacePathAliases(workspaceSessionId, workDir, mentionedPaths)
   const resolvedMentions = useMemo(
     () => resolveAssistantOutputMentions(mentions, aliases, pending, workDir),
     [aliases, mentions, pending, workDir],
@@ -122,10 +128,10 @@ export const AssistantMessage = memo(function AssistantMessage({
   // known to exist, judged as the click would resolve it — so a name quoted from
   // a commit message never looks openable.
   const fileLinkVerifier = useMemo(
-    () => isStreaming || !sessionId
+    () => isStreaming || !workspaceSessionId
       ? undefined
-      : createWorkspaceFileLinkVerifier(sessionId, (path) => resolveAssistantFileHref(path, content, aliases)),
-    [aliases, content, isStreaming, sessionId],
+      : createWorkspaceFileLinkVerifier(workspaceSessionId, (path) => resolveAssistantFileHref(path, content, aliases)),
+    [aliases, content, isStreaming, workspaceSessionId],
   )
 
   // Right-clicking a reference in the prose opens the same menu the output cards
@@ -204,14 +210,14 @@ export const AssistantMessage = memo(function AssistantMessage({
   )
   // A bare name the text could not bound is settled against the workspace listing,
   // then a file no changed file accounts for must show it was written this turn.
-  const settledTargets = useDiskConfirmedTargets(sessionId, extractedTargets)
-  const outputTargets = useTurnWrittenTargets(sessionId, settledTargets, turnOutputEvidence?.startedAt)
+  const settledTargets = useDiskConfirmedTargets(workspaceSessionId, extractedTargets)
+  const outputTargets = useTurnWrittenTargets(workspaceSessionId, settledTargets, turnOutputEvidence?.startedAt)
   const resolveAssistantImageSrc = useMemo(
     () => {
-      if (isStreaming || !sessionId) return undefined
+      if (isStreaming || !workspaceSessionId) return undefined
       const resolveLocalImage = createAssistantMarkdownImageResolver({
         baseUrl: getServerBaseUrl(),
-        sessionId,
+        sessionId: workspaceSessionId,
         workDir,
         aliases,
       })
@@ -219,18 +225,18 @@ export const AssistantMessage = memo(function AssistantMessage({
         ? null
         : resolveLocalImage(src)
     },
-    [aliases, isStreaming, sessionId, workDir],
+    [aliases, isStreaming, workspaceSessionId, workDir],
   )
   const resolveAssistantAudioSrc = useMemo(
-    () => (isStreaming || !sessionId
+    () => (isStreaming || !workspaceSessionId
       ? undefined
       : createAssistantMarkdownAudioResolver({
           baseUrl: getServerBaseUrl(),
-          sessionId,
+          sessionId: workspaceSessionId,
           workDir,
           aliases,
         })),
-    [aliases, isStreaming, sessionId, workDir],
+    [aliases, isStreaming, workspaceSessionId, workDir],
   )
 
   // A click on a picture in the prose opens it, and its neighbours in the reply, in
@@ -302,7 +308,7 @@ export const AssistantMessage = memo(function AssistantMessage({
           {!isStreaming && (
             <InlineImageGallery
               text={content}
-              sessionId={sessionId}
+              sessionId={workspaceSessionId}
               workDir={workDir}
               mentions={resolvedMentions}
               changedFiles={turnChangedFiles}
@@ -312,7 +318,7 @@ export const AssistantMessage = memo(function AssistantMessage({
           {!isStreaming && (
             <InlineVideoGallery
               text={content}
-              sessionId={sessionId}
+              sessionId={workspaceSessionId}
               workDir={workDir}
               mentions={resolvedMentions}
               changedFiles={turnChangedFiles}
@@ -323,10 +329,10 @@ export const AssistantMessage = memo(function AssistantMessage({
           )}
         </div>
 
-        {!isStreaming && sessionId && outputTargets.length > 0 && (
+        {!isStreaming && workspaceSessionId && outputTargets.length > 0 && (
           <div className="mt-1 flex w-full flex-col gap-2">
             {outputTargets.slice(0, MAX_CARDS).map((target) => (
-              <AssistantOutputTargetCard key={target.id} target={target} sessionId={sessionId} workDir={workDir} />
+              <AssistantOutputTargetCard key={target.id} target={target} sessionId={workspaceSessionId} workDir={workDir} />
             ))}
             {outputTargets.length > MAX_CARDS && (
               <div className="px-1 text-xs text-[var(--color-text-tertiary)]">
