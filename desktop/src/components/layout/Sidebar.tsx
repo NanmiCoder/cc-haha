@@ -74,6 +74,7 @@ import { useSessionListAutoRefresh } from '../../hooks/useSessionListAutoRefresh
 import { useSidebarTransition } from '../../hooks/useSidebarTransition'
 import { runSessionMarkdownAction, type SessionMarkdownActionMode } from '@/lib/sessionMarkdown'
 import { copyTextToClipboard } from '@/lib/clipboard'
+import { SERVER_CONNECTION_UI_ENABLED } from '@/lib/serverModeState'
 import { useServerConnectionStore } from '../../stores/serverConnectionStore'
 
 const desktopHost = getDesktopHost()
@@ -170,6 +171,7 @@ export function Sidebar({
   const activeSettingsTab = useUIStore((s) => s.activeSettingsTab)
   const isRemoteMode = useServerConnectionStore((s) => s.activeMode === 'remote')
   const showPhoneConnection = getDesktopHost().isDesktop
+  const showServerEnvironmentSwitcher = SERVER_CONNECTION_UI_ENABLED && showPhoneConnection
   const phoneConnectionActive = showPhoneConnection && activeTabId === SETTINGS_TAB_ID && activeSettingsTab === 'h5Access'
   // Only which sessions are running or waiting, never the session map itself:
   // that changes on every streamed token of every session, and re-rendering the
@@ -1419,7 +1421,7 @@ export function Sidebar({
             </div>
           </div>
 
-          {isDesktopRuntime && (
+          {showServerEnvironmentSwitcher && (
             <div className="sidebar-band sidebar-band--nav flex-none">
               <ServerEnvironmentSwitcher expanded activeLayer={expandedLayerActive} />
             </div>
@@ -1841,7 +1843,7 @@ export function Sidebar({
                 surface="sidebar"
               />
             </Tooltip>
-            {isDesktopRuntime && (
+            {showServerEnvironmentSwitcher && (
               <ServerEnvironmentSwitcher expanded={false} activeLayer={railLayerActive} />
             )}
             {renderPrimaryNav(true, railLayerActive)}
