@@ -19,6 +19,10 @@ export const ELECTRON_IPC_CHANNELS = {
   publicAccessSetAutoStart: 'desktop:public-access:set-auto-start',
   publicAccessSetP2PEnabled: 'desktop:public-access:set-p2p-enabled',
   publicAccessSetKeepAwake: 'desktop:public-access:set-keep-awake',
+  hostTunnelGetStatus: 'desktop:host-tunnel:get-status',
+  hostTunnelStart: 'desktop:host-tunnel:start',
+  hostTunnelStop: 'desktop:host-tunnel:stop',
+  hostTunnelSetKeepAwake: 'desktop:host-tunnel:set-keep-awake',
   appGetVersion: 'desktop:app:get-version',
   powerSetPreventSleepWhileRunning: 'desktop:power:set-prevent-sleep-while-running',
   powerGetIdleActionState: 'desktop:power:get-idle-action-state',
@@ -130,6 +134,7 @@ export const ELECTRON_IPC_CHANNELS = {
 
 export const ELECTRON_EVENT_CHANNELS = {
   serverProfileChanged: 'desktop:server-profiles:changed',
+  hostTunnelStatusChanged: 'desktop:host-tunnel:status-changed',
   powerIdleActionState: 'desktop:power:idle-action-state',
   event: 'desktop:event',
   appLocaleChanged: 'desktop:app:locale-changed',

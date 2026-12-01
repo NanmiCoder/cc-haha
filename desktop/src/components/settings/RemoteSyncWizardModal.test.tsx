@@ -180,4 +180,72 @@ describe('RemoteSyncWizardModal', () => {
     expect(await screen.findByText(/Sync completed/i)).toBeInTheDocument()
     expect(onCompleted).toHaveBeenCalledTimes(1)
   })
+
+  it('passes marketOwner, disables invalid skill names, reports per-provider failures, and never marks unverified/script-review MCP as Ready', async () => {
+    const customInventory: LocalConfigSyncInventory = {
+      ...mockInventory,
+      skills: [
+        {
+          name: 'claw-skill',
+          description: 'ClawHub skill',
+          rootFlavor: 'claude',
+          lane: 'market',
+          marketId: 'clawhub:claw-skill',
+          marketOwner: 'alice',
+          fileCount: 1,
+          warnings: [],
+        },
+        {
+          name: 'bad skill name',
+          description: 'Invalid name',
+          rootFlavor: 'claude',
+          lane: 'script-review',
+          incompatibleReason: 'Skill folder name uses unsupported characters',
+          fileCount: 1,
+          warnings: ['Skill folder name uses unsupported characters'],
+        },
+      ],
+      mcpServers: [
+        {
+          name: 'helper-mcp',
+          transport: 'http',
+          portability: 'script-review',
+          reason: 'Uses local headersHelper shell command',
+          config: { type: 'http', url: 'https://mcp.example.com', headersHelper: 'get-token' },
+        },
+        {
+          name: 'unverified-npx',
+          transport: 'stdio',
+          command: 'npx',
+          portability: 'needs-preflight',
+          config: { type: 'stdio', command: 'npx', args: ['-y', 'demo'] },
+        },
+      ],
+    }
+
+    vi.spyOn(window.desktopHost!.localSync!, 'scan').mockResolvedValueOnce(customInventory)
+    vi.spyOn(remoteSyncApi, 'preflightMcp').mockRejectedValueOnce(new Error('network error'))
+    vi.spyOn(remoteSyncApi, 'importProviders').mockResolvedValueOnce({
+      imported: [{ id: 'p-1', name: 'DeepSeek API' }],
+      skipped: [],
+      failed: [{ name: 'Broken Provider', reason: 'baseUrl: Invalid url' }],
+      activeProviderId: 'p-1',
+    })
+
+    render(<RemoteSyncWizardModal open onClose={() => {}} />)
+
+    expect(await screen.findByText('claw-skill')).toBeInTheDocument()
+    // Invalid skill checkbox is disabled
+    expect(screen.getByLabelText('bad skill name')).toBeDisabled()
+    // Neither script-review nor failed-preflight MCP should be auto-checked
+    expect(screen.getByLabelText('helper-mcp')).not.toBeChecked()
+    expect(screen.getByLabelText('unverified-npx')).not.toBeChecked()
+
+    fireEvent.click(screen.getByRole('button', { name: /Sync Now/i }))
+
+    await waitFor(() => {
+      expect(remoteSyncApi.installMarketSkill).toHaveBeenCalledWith('clawhub:claw-skill', 'alice')
+    })
+    expect(await screen.findByText(/Provider Broken Provider: baseUrl: Invalid url/i)).toBeInTheDocument()
+  })
 })

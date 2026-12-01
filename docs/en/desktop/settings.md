@@ -67,6 +67,10 @@ To store Agent Trace separately, set `CC_HAHA_TRACE_DIR` to a writable absolute 
 
 Product screenshots in this guide consistently use the **Pure White** theme so the interface can be compared without palette changes.
 
+## Server & Cloud
+
+Connect Desktop to a remote cc-haha server (an always-on Mac mini, LAN host, or Linux cloud VM), or share this computer for other Desktop clients to connect. Supports one-time pairing strings, one-click local config sync for providers, Skills, and MCP, and instant switching between nodes. See [Cloud Deployment and Remote Connection](../server/index.md).
+
 ## Phone connection
 
 Open Settings → Phone connection to continue the same session in the phone app or a browser. Use a direct LAN connection on the same Wi-Fi, or choose Cloudflare Quick connection or Fixed domain while away. Connections are off by default and must be enabled; remote connections also require approving the phone's pairing request on the computer. See [Phone (H5) and IM](./remote.md) for the steps.

@@ -6,7 +6,11 @@ import { runServerCli } from '../cli/serverCli.js'
 import { startServer } from '../index.js'
 import { H5AccessService } from '../services/h5AccessService.js'
 import { ServerAdminAuthService } from '../services/serverAdminAuthService.js'
-import { serverPairingService } from '../services/serverPairingService.js'
+import {
+  SERVER_PUBLIC_URL_ENV,
+  serverPairingService,
+  serverWsTicketService,
+} from '../services/serverPairingService.js'
 import { SERVER_MODE_ENV, WORKSPACE_ROOTS_ENV } from '../services/serverRuntimeMode.js'
 
 describe('server pairing, admin auth API, and desktop Host Mode CORS preflight', () => {
@@ -22,12 +26,14 @@ describe('server pairing, admin auth API, and desktop Host Mode CORS preflight',
     'USERPROFILE',
     SERVER_MODE_ENV,
     WORKSPACE_ROOTS_ENV,
+    SERVER_PUBLIC_URL_ENV,
     'SERVER_AUTH_REQUIRED',
     'CC_HAHA_LOCAL_ACCESS_TOKEN',
   ]
 
   beforeEach(async () => {
     serverPairingService.clear()
+    serverWsTicketService.clear()
     for (const key of envKeys) {
       savedEnv[key] = process.env[key]
     }
@@ -46,6 +52,7 @@ describe('server pairing, admin auth API, and desktop Host Mode CORS preflight',
 
   afterEach(async () => {
     serverPairingService.clear()
+    serverWsTicketService.clear()
     server?.stop(true)
     server = null
     for (const key of envKeys) {
@@ -243,5 +250,114 @@ describe('server pairing, admin auth API, and desktop Host Mode CORS preflight',
     expect(statusBody.serverMode).toBe('local')
     expect(statusBody.authKind).toBe('remote-desktop')
     expect(statusBody.capabilities.remoteAdmin).toBe(true)
+  })
+
+  test('supports --public-url / CC_HAHA_PUBLIC_URL, Origin: null with H5 enabled, WS ticket auth, and immediate WS disconnect on token revoke', async () => {
+    process.env[SERVER_MODE_ENV] = 'remote'
+    process.env[SERVER_PUBLIC_URL_ENV] = 'https://env-vps.example.com'
+    const authService = new ServerAdminAuthService()
+    const admin = await authService.createToken('admin-owner')
+    const desktop = await authService.createToken('desktop-client')
+
+    server = startServer(0, '127.0.0.1')
+    const baseUrl = `http://127.0.0.1:${server.port}`
+    const wsBaseUrl = `ws://127.0.0.1:${server.port}`
+
+    // 1. CLI `server pair --public-url` overrides env and embeds the public URL first
+    const pairOut: string[] = []
+    const pairExit = await runServerCli(
+      ['pair', '--url', baseUrl, '--public-url', 'https://code.example.com/', '--json'],
+      {
+        stdout: (line) => pairOut.push(line),
+        stderr: () => {},
+      },
+    )
+    expect(pairExit).toBe(0)
+    const pairPayload = JSON.parse(pairOut.join('\n')) as {
+      ok: boolean
+      publicUrl: string
+      onlyPrivateAddresses: boolean
+      connectUri: string
+      addresses: Array<{ kind: string; url: string }>
+    }
+    expect(pairPayload.ok).toBe(true)
+    expect(pairPayload.publicUrl).toBe('https://code.example.com')
+    expect(pairPayload.onlyPrivateAddresses).toBe(false)
+    expect(pairPayload.connectUri).toContain(encodeURIComponent('https://code.example.com'))
+    expect(pairPayload.addresses[0]).toMatchObject({
+      kind: 'public',
+      url: 'https://code.example.com',
+    })
+
+    // Invalid --public-url is rejected with exit code 1
+    const badErr: string[] = []
+    const badExit = await runServerCli(
+      ['pair', '--url', baseUrl, '--public-url', 'ftp://invalid.example'],
+      {
+        stdout: () => {},
+        stderr: (line) => badErr.push(line),
+      },
+    )
+    expect(badExit).toBe(1)
+    expect(badErr.join('\n')).toContain('Invalid --public-url')
+
+    // 2. Packaged Electron Origin: null works with Admin Token even when H5 is enabled
+    await new H5AccessService().enable()
+    const nullOriginAuth = await fetch(`${baseUrl}/api/status`, {
+      headers: {
+        Authorization: `Bearer ${desktop.token}`,
+        Origin: 'null',
+        'X-Forwarded-For': '203.0.113.5',
+      },
+    })
+    expect(nullOriginAuth.status).toBe(200)
+    expect(nullOriginAuth.headers.get('Access-Control-Allow-Origin')).toBe('null')
+
+    // 3. Exchange Admin Token for a single-use WS ticket and open a WebSocket without ?token=
+    const ticketRes = await fetch(`${baseUrl}/api/server-auth/ws-ticket`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${desktop.token}` },
+    })
+    expect(ticketRes.status).toBe(200)
+    const ticketBody = await ticketRes.json() as { ok: boolean; ticket: string; ttlSeconds: number }
+    expect(ticketBody.ok).toBe(true)
+    expect(ticketBody.ticket).toMatch(/^wst_/)
+    expect(ticketBody.ttlSeconds).toBe(30)
+
+    const ws = new WebSocket(`${wsBaseUrl}/ws/ticket-session-1?ticket=${encodeURIComponent(ticketBody.ticket)}`)
+    const opened = await new Promise<boolean>((resolve) => {
+      const timer = setTimeout(() => resolve(false), 3_000)
+      ws.addEventListener('open', () => {
+        clearTimeout(timer)
+        resolve(true)
+      })
+      ws.addEventListener('error', () => {
+        clearTimeout(timer)
+        resolve(false)
+      })
+    })
+    expect(opened).toBe(true)
+
+    // Replaying the same single-use WS ticket fails
+    const replayUpgrade = await fetch(`${baseUrl}/ws/ticket-session-1?ticket=${encodeURIComponent(ticketBody.ticket)}`)
+    expect(replayUpgrade.status).toBe(401)
+
+    // 4. Revoking the desktop token immediately closes its live WebSocket with code 4001
+    const closedPromise = new Promise<{ code: number; reason: string }>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Timed out waiting for WS close on revoke')), 3_000)
+      ws.addEventListener('close', (event) => {
+        clearTimeout(timer)
+        resolve({ code: event.code, reason: event.reason })
+      })
+    })
+
+    const revokeRes = await fetch(`${baseUrl}/api/server-auth/tokens/${desktop.record.id}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${admin.token}` },
+    })
+    expect(revokeRes.status).toBe(200)
+
+    const closed = await closedPromise
+    expect(closed.code).toBe(4001)
   })
 })

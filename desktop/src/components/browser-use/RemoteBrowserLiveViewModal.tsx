@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { ArrowRight, Check, Hand, LoaderCircle, Monitor, WifiOff } from 'lucide-react'
+import { ArrowRight, Check, Hand, LoaderCircle, Monitor, RefreshCw, WifiOff } from 'lucide-react'
 import { browserUseApi } from '@/api/browserUse'
 import { Badge } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
@@ -51,8 +51,12 @@ export function RemoteBrowserLiveViewModal({
   const composingRef = useRef(false)
   const urlFocusedRef = useRef(false)
   const lastServerUrlRef = useRef('')
+  const isDraggingRef = useRef(false)
+  const lastDragMoveAtRef = useRef(0)
 
   const [connected, setConnected] = useState(false)
+  const [disconnected, setDisconnected] = useState(false)
+  const [reconnectAttempt, setReconnectAttempt] = useState(0)
   const [error, setError] = useState<string | null>(null)
   const [frameSrc, setFrameSrc] = useState<string | null>(null)
   const [frameSize, setFrameSize] = useState<{ width: number; height: number }>({ width: 1280, height: 800 })
@@ -69,19 +73,14 @@ export function RemoteBrowserLiveViewModal({
 
   useEffect(() => {
     if (!open) return
+    let disposed = false
     setConnected(false)
+    setDisconnected(false)
     setError(null)
-    setFrameSrc(null)
-    lastServerUrlRef.current = ''
-
-    const wsUrl = browserUseApi.buildLiveViewWsUrl(tabId)
-    const ws = new WebSocket(wsUrl)
-    wsRef.current = ws
-
-    ws.onopen = () => {
-      setConnected(true)
-      setError(null)
+    if (reconnectAttempt === 0) {
+      setFrameSrc(null)
     }
+    lastServerUrlRef.current = ''
 
     const syncUrlFromServer = (nextUrl: string | undefined) => {
       if (!nextUrl || nextUrl === lastServerUrlRef.current) return
@@ -91,49 +90,83 @@ export function RemoteBrowserLiveViewModal({
       }
     }
 
-    ws.onmessage = (event) => {
+    const connect = async () => {
+      let wsUrl: string
       try {
-        const msg = JSON.parse(String(event.data)) as LiveFrameMessage | LiveStatusMessage
-        if (msg.type === 'frame') {
-          setFrameSrc(`data:image/jpeg;base64,${msg.data}`)
-          if (msg.width > 0 && msg.height > 0) {
-            setFrameSize({ width: msg.width, height: msg.height })
-          }
-          syncUrlFromServer(msg.url)
-          if (msg.title) setPageTitle(msg.title)
-          setControlState(msg.controlState)
-          setConnected(true)
-          setError(null)
-        } else if (msg.type === 'status') {
-          setConnected(msg.connected)
-          syncUrlFromServer(msg.url)
-          if (msg.title) setPageTitle(msg.title)
-          setControlState(msg.controlState)
-          if (msg.error) setError(msg.error)
-        }
+        wsUrl = typeof browserUseApi.resolveLiveViewWsUrl === 'function'
+          ? await browserUseApi.resolveLiveViewWsUrl(tabId)
+          : browserUseApi.buildLiveViewWsUrl(tabId)
       } catch {
-        // ignore malformed frame
+        wsUrl = browserUseApi.buildLiveViewWsUrl(tabId)
+      }
+      if (disposed) return
+
+      const ws = new WebSocket(wsUrl)
+      wsRef.current = ws
+
+      ws.onopen = () => {
+        if (disposed) return
+        setConnected(true)
+        setDisconnected(false)
+        setError(null)
+      }
+
+      ws.onmessage = (event) => {
+        if (disposed) return
+        try {
+          const msg = JSON.parse(String(event.data)) as LiveFrameMessage | LiveStatusMessage
+          if (msg.type === 'frame') {
+            setFrameSrc(`data:image/jpeg;base64,${msg.data}`)
+            if (msg.width > 0 && msg.height > 0) {
+              setFrameSize({ width: msg.width, height: msg.height })
+            }
+            syncUrlFromServer(msg.url)
+            if (msg.title) setPageTitle(msg.title)
+            setControlState(msg.controlState)
+            setConnected(true)
+            setDisconnected(false)
+            setError(null)
+          } else if (msg.type === 'status') {
+            setConnected(msg.connected)
+            if (!msg.connected) setDisconnected(true)
+            syncUrlFromServer(msg.url)
+            if (msg.title) setPageTitle(msg.title)
+            setControlState(msg.controlState)
+            if (msg.error) setError(msg.error)
+          }
+        } catch {
+          // ignore malformed frame
+        }
+      }
+
+      ws.onerror = () => {
+        if (disposed) return
+        setConnected(false)
+        setDisconnected(true)
+        setError(t('browserUse.liveView.connectionError'))
+      }
+
+      ws.onclose = () => {
+        if (disposed) return
+        setConnected(false)
+        setDisconnected(true)
       }
     }
 
-    ws.onerror = () => {
-      setConnected(false)
-      setError(t('browserUse.liveView.connectionError'))
-    }
-
-    ws.onclose = () => {
-      setConnected(false)
-    }
+    void connect()
 
     return () => {
+      disposed = true
+      isDraggingRef.current = false
+      const activeWs = wsRef.current
       wsRef.current = null
       try {
-        ws.close()
+        activeWs?.close()
       } catch {
         // ignore
       }
     }
-  }, [open, tabId, t])
+  }, [open, tabId, reconnectAttempt, t])
 
   const mapPointerCoords = (event: React.MouseEvent<HTMLImageElement>) => {
     const el = imgRef.current
@@ -178,7 +211,16 @@ export function RemoteBrowserLiveViewModal({
     const coords = mapPointerCoords(event)
     if (!coords) return
     if (eventType === 'mousePressed') {
+      isDraggingRef.current = true
       event.currentTarget.focus()
+    } else if (eventType === 'mouseMoved') {
+      if (!isDraggingRef.current) return
+      const now = Date.now()
+      if (now - lastDragMoveAtRef.current < 24) return
+      lastDragMoveAtRef.current = now
+    } else if (eventType === 'mouseReleased') {
+      if (!isDraggingRef.current) return
+      isDraggingRef.current = false
     }
     sendMessage({
       type: 'mouse',
@@ -189,6 +231,12 @@ export function RemoteBrowserLiveViewModal({
       clickCount: eventType === 'mouseMoved' ? 0 : 1,
       modifiers: computeModifiers(event),
     })
+  }
+
+  const handleReconnect = () => {
+    setError(null)
+    setDisconnected(false)
+    setReconnectAttempt((prev) => prev + 1)
   }
 
   const handleWheel = (event: React.WheelEvent<HTMLImageElement>) => {
@@ -316,15 +364,23 @@ export function RemoteBrowserLiveViewModal({
         onKeyDown={handleKeyDown}
         onKeyUp={handleKeyUp}
         onPaste={handlePaste}
-        onCompositionStart={() => { composingRef.current = true }}
+        onCompositionStart={(event) => {
+          if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement) return
+          composingRef.current = true
+        }}
         onCompositionEnd={(event) => {
+          if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement) return
           composingRef.current = false
           if (event.data) sendMessage({ type: 'text', text: event.data })
         }}
       >
         <form onSubmit={handleNavigate} className="flex items-center gap-2">
-          <Badge tone={connected ? 'success' : 'warning'} size="xs" pill={false}>
-            {connected ? t('browserUse.liveView.connected') : t('browserUse.liveView.connecting')}
+          <Badge tone={connected ? 'success' : disconnected ? 'danger' : 'warning'} size="xs" pill={false}>
+            {connected
+              ? t('browserUse.liveView.connected')
+              : disconnected
+                ? t('status.disconnected')
+                : t('browserUse.liveView.connecting')}
           </Badge>
           <Input
             value={urlInput}
@@ -348,22 +404,53 @@ export function RemoteBrowserLiveViewModal({
 
         <div className="relative flex min-h-[420px] items-center justify-center overflow-hidden rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-surface-container)]">
           {frameSrc ? (
-            <img
-              ref={imgRef}
-              src={frameSrc}
-              alt={t('browserUse.liveView.title')}
-              tabIndex={0}
-              draggable={false}
-              onMouseDown={(e) => handleMouse('mousePressed', e)}
-              onMouseUp={(e) => handleMouse('mouseReleased', e)}
-              onWheel={handleWheel}
-              onContextMenu={(e) => e.preventDefault()}
-              className="max-h-[62vh] w-full cursor-pointer select-none object-contain focus:outline-none"
-            />
-          ) : error ? (
-            <div className="flex flex-col items-center gap-2 p-6 text-center text-xs text-[var(--color-text-secondary)]">
+            <>
+              <img
+                ref={imgRef}
+                src={frameSrc}
+                alt={t('browserUse.liveView.title')}
+                tabIndex={0}
+                draggable={false}
+                onMouseDown={(e) => handleMouse('mousePressed', e)}
+                onMouseMove={(e) => handleMouse('mouseMoved', e)}
+                onMouseUp={(e) => handleMouse('mouseReleased', e)}
+                onMouseLeave={(e) => handleMouse('mouseReleased', e)}
+                onWheel={handleWheel}
+                onContextMenu={(e) => e.preventDefault()}
+                className="max-h-[62vh] w-full cursor-pointer select-none object-contain focus:outline-none"
+              />
+              {disconnected && (
+                <div
+                  data-testid="live-view-disconnected-overlay"
+                  className="absolute inset-0 flex flex-col items-center justify-center gap-2.5 bg-[var(--color-surface)]/80 p-6 text-center backdrop-blur-xs"
+                >
+                  <WifiOff size={20} strokeWidth={1.75} className="text-[var(--color-error)]" aria-hidden="true" />
+                  <span className="text-xs font-medium text-[var(--color-text-primary)]">
+                    {error || t('browserUse.liveView.connectionError')}
+                  </span>
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    icon={<RefreshCw size={13} strokeWidth={1.75} aria-hidden="true" />}
+                    onClick={handleReconnect}
+                  >
+                    {t('common.retry')}
+                  </Button>
+                </div>
+              )}
+            </>
+          ) : error || disconnected ? (
+            <div className="flex flex-col items-center gap-2.5 p-6 text-center text-xs text-[var(--color-text-secondary)]">
               <WifiOff size={20} strokeWidth={1.75} className="text-[var(--color-error)]" aria-hidden="true" />
-              <span>{error}</span>
+              <span>{error || t('browserUse.liveView.connectionError')}</span>
+              <Button
+                variant="secondary"
+                size="sm"
+                icon={<RefreshCw size={13} strokeWidth={1.75} aria-hidden="true" />}
+                onClick={handleReconnect}
+              >
+                {t('common.retry')}
+              </Button>
             </div>
           ) : (
             <div className="flex flex-col items-center gap-2 p-6 text-xs text-[var(--color-text-tertiary)]">

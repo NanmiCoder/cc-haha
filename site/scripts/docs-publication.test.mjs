@@ -123,10 +123,57 @@ test('internal Computer Use notes stay unpublished while their old URLs remain u
       for (const prefix of ['', '/en']) {
         assert.equal(routes.resolveLegacyRoute(`${prefix}/features/computer-use-architecture`), `${prefix}/internals/computer-use`)
         assert.equal(await exists(path.join(fixtureSite, 'dist', prefix, 'features/computer-use-architecture/index.html')), true)
+        assert.equal(routes.resolveLegacyRoute(`${prefix}/desktop/cloud-server`), `${prefix}/server`)
+        assert.equal(await exists(path.join(fixtureSite, 'dist', prefix, 'desktop/cloud-server/index.html')), true)
         const unknown = `${prefix}/internals/computer-use-unknown-design`
         assert.equal(routes.findDoc(unknown), null)
         assert.equal(routes.resolveLegacyRoute(unknown), null)
         assert.equal(await exists(path.join(fixtureSite, 'dist', unknown, 'index.html')), false)
+      }
+    })
+
+    await t.test('server section publishes bilingual guides with stable explicit anchors', async () => {
+      const expectedAnchors = {
+        '/server': [],
+        '/server/mac-mini': ['unattended'],
+        '/server/cloud-vps': ['docker', 'install-script', 'firewall'],
+        '/server/network-https': ['cloudflare-tunnel', 'tailscale', 'https-proxy'],
+        '/server/remote-features': ['sync', 'oauth', 'browser-use'],
+        '/server/troubleshooting': ['timeout', 'auth', 'websocket', 'version']
+      }
+
+      assert.deepEqual(routes.parseHeadingAnchor('腾讯云安全组 {#firewall}'), {
+        explicitId: 'firewall',
+        text: '腾讯云安全组'
+      })
+      assert.equal(routes.slugifyHeading('腾讯云安全组 {#firewall}'), '腾讯云安全组')
+
+      for (const locale of ['zh', 'en']) {
+        const prefix = locale === 'en' ? '/en' : ''
+        const nav = routes.getDocNavigation(locale)
+        const serverGroup = nav.find((group) => group.id === 'server')
+        assert.ok(serverGroup, `missing server navigation group for ${locale}`)
+        assert.equal(serverGroup.label, locale === 'en' ? 'Cloud Server' : '云端部署')
+
+        for (const [baseRoute, anchors] of Object.entries(expectedAnchors)) {
+          const route = `${prefix}${baseRoute}`
+          const doc = routes.findDoc(route)
+          assert.ok(doc, `missing route ${route}`)
+          assert.ok(serverGroup.items.some((item) => item.route === route), `route ${route} missing from sidebar`)
+
+          const searchEntry = search.find((entry) => entry.p === route)
+          assert.ok(searchEntry, `missing search index entry for ${route}`)
+          assert.doesNotMatch(searchEntry.x, /\{#[A-Za-z0-9_-]+\}/, `raw heading anchor leaked into search index for ${route}`)
+
+          const body = await routes.loadDocContent(route)
+          const parsedAnchors = [...body.matchAll(/^#{2,3}\s+(.+)$/gm)]
+            .map((match) => routes.parseHeadingAnchor(match[1]).explicitId)
+            .filter(Boolean)
+
+          for (const anchor of anchors) {
+            assert.ok(parsedAnchors.includes(anchor), `${route} missing explicit anchor {#${anchor}}`)
+          }
+        }
       }
     })
   } finally {

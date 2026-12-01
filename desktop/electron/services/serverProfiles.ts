@@ -254,6 +254,10 @@ export class ServerProfileManager {
     return this.settings.activeProfileId === LOCAL_SERVER_PROFILE_ID ? 'local' : 'remote'
   }
 
+  listRemoteServerUrls(): string[] {
+    return this.settings.profiles.map((entry) => entry.baseUrl)
+  }
+
   getActiveRemoteConnection(): {
     profile: ServerProfileSummary
     serverUrl: string
@@ -659,4 +663,110 @@ export class ServerProfileManager {
       }
     }
   }
+}
+
+export type RemoteServerCspOrigins = {
+  httpOrigins: string[]
+  wsOrigins: string[]
+}
+
+/**
+ * Extract exact HTTP(S) and matching WS(S) origins for configured remote server
+ * URLs so Electron Main can allowlist only those specific origins in CSP without
+ * opening arbitrary plaintext origins.
+ */
+export function buildRemoteServerCspOrigins(
+  serverUrls: ReadonlyArray<string | null | undefined>,
+): RemoteServerCspOrigins {
+  const httpOrigins: string[] = []
+  const wsOrigins: string[] = []
+  const seenHttp = new Set<string>()
+  const seenWs = new Set<string>()
+
+  for (const raw of serverUrls) {
+    const normalized = normalizeServerProfileUrl(raw)
+    if (!normalized) continue
+    try {
+      const parsed = new URL(normalized)
+      const httpOrigin = parsed.origin
+      const wsOrigin = `${parsed.protocol === 'https:' ? 'wss:' : 'ws:'}//${parsed.host}`
+      if (!seenHttp.has(httpOrigin)) {
+        seenHttp.add(httpOrigin)
+        httpOrigins.push(httpOrigin)
+      }
+      if (!seenWs.has(wsOrigin)) {
+        seenWs.add(wsOrigin)
+        wsOrigins.push(wsOrigin)
+      }
+    } catch {
+      // Ignore unparseable URLs
+    }
+  }
+
+  return { httpOrigins, wsOrigins }
+}
+
+export function buildMainRendererCsp(
+  remoteServerUrls: ReadonlyArray<string | null | undefined> = [],
+): string {
+  const { httpOrigins, wsOrigins } = buildRemoteServerCspOrigins(remoteServerUrls)
+  const extraHttp = httpOrigins.length > 0 ? ` ${httpOrigins.join(' ')}` : ''
+  const extraConnect = [...httpOrigins, ...wsOrigins]
+  const extraConnectSuffix = extraConnect.length > 0 ? ` ${extraConnect.join(' ')}` : ''
+
+  return [
+    "default-src 'self'",
+    "script-src 'self' 'unsafe-inline' 'unsafe-eval'",
+    "style-src 'self' 'unsafe-inline'",
+    "font-src 'self' data:",
+    `img-src 'self' data: blob: https: http://127.0.0.1:* http://localhost:*${extraHttp}`,
+    `connect-src 'self' https: wss: http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:*${extraConnectSuffix}`,
+    "worker-src 'self' blob:",
+    `media-src 'self' data: blob: https: http://127.0.0.1:* http://localhost:*${extraHttp}`,
+    "object-src 'none'",
+    "base-uri 'self'",
+  ].join('; ')
+}
+
+export type MainRendererCspDetails = {
+  url: string
+  resourceType: string
+  webContentsId?: number
+  responseHeaders?: Record<string, string[]>
+}
+
+export function configureMainRendererCsp(
+  webRequest: {
+    onHeadersReceived(
+      listener: (
+        details: MainRendererCspDetails,
+        callback: (response: { responseHeaders?: Record<string, string[]> }) => void,
+      ) => void,
+    ): void
+  },
+  options: {
+    resolveAllowedRemoteUrls: () => ReadonlyArray<string | null | undefined>
+    isMainRendererDocument: (details: MainRendererCspDetails) => boolean
+    onPolicyApplied?: (origins: RemoteServerCspOrigins) => void
+  },
+): void {
+  webRequest.onHeadersReceived((details, callback) => {
+    if (!options.isMainRendererDocument(details)) {
+      callback({ responseHeaders: details.responseHeaders })
+      return
+    }
+
+    const remoteUrls = options.resolveAllowedRemoteUrls()
+    const origins = buildRemoteServerCspOrigins(remoteUrls)
+    options.onPolicyApplied?.(origins)
+    const csp = buildMainRendererCsp(remoteUrls)
+
+    const nextHeaders: Record<string, string[]> = {}
+    for (const [key, value] of Object.entries(details.responseHeaders ?? {})) {
+      if (key.toLowerCase() === 'content-security-policy') continue
+      nextHeaders[key] = value
+    }
+    nextHeaders['Content-Security-Policy'] = [csp]
+    callback({ responseHeaders: nextHeaders })
+  })
 }

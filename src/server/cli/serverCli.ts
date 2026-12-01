@@ -9,8 +9,12 @@ import {
 } from '../services/serverAdminAuthService.js'
 import { startManagedAdapters } from '../services/serverAdapterSupervisor.js'
 import {
+  SERVER_PUBLIC_URL_ENV,
   buildServerConnectUri,
   collectReachableServerAddresses,
+  hasOnlyPrivateOrContainerAddresses,
+  normalizePublicServerUrl,
+  resolveConfiguredPublicServerUrl,
   serverPairingService,
 } from '../services/serverPairingService.js'
 import {
@@ -75,6 +79,7 @@ export function formatServerCliHelp(): string {
     'Start Options:',
     '  --host <host>          Bind address (default: SERVER_HOST or 0.0.0.0)',
     '  --port <port>          Listen port (default: SERVER_PORT or 3456)',
+    '  --public-url <url>     Advertised public/domain URL for connect URIs (or CC_HAHA_PUBLIC_URL)',
     '  --workspace-root <dir> Allow browsing an additional workspace directory (repeatable)',
     '  --pair                 Always generate a fresh one-time pairing code on startup',
     '  --no-adapters          Do not supervise configured IM adapter processes',
@@ -83,6 +88,7 @@ export function formatServerCliHelp(): string {
     'Pair, Token & Status Options:',
     '  --name <label>         Display name for `token create` (default: "default")',
     '  --url <base-url>       Target server URL for `status` / `pair` (default: http://127.0.0.1:3456)',
+    '  --public-url <url>     Override public/domain URL embedded in pairing connect URI',
     '  --ttl <seconds>        Pairing code lifetime in seconds (30-900, default: 300)',
     '  --token <bearer>       Admin bearer token when querying a running server',
     '  --no-qr                Omit terminal QR code output',
@@ -228,6 +234,21 @@ async function runPairSubcommand(
   const port = env.SERVER_PORT?.trim() || '3456'
   const rawUrl = readFlagValue(args, '--url') || `http://127.0.0.1:${port}`
   const baseUrl = rawUrl.replace(/\/+$/, '')
+  const publicUrlFlag = readFlagValue(args, '--public-url')
+  let publicUrl: string | null = resolveConfiguredPublicServerUrl(env)
+  if (publicUrlFlag !== undefined) {
+    const normalized = normalizePublicServerUrl(publicUrlFlag)
+    if (!normalized) {
+      const msg = `Invalid --public-url: "${publicUrlFlag}" (expected http:// or https:// URL without query/hash)`
+      if (jsonOutput) {
+        io.stdout(JSON.stringify({ ok: false, error: msg }))
+      } else {
+        io.stderr(msg)
+      }
+      return 1
+    }
+    publicUrl = normalized
+  }
   const ttlRaw = readFlagValue(args, '--ttl')
   const ttlSeconds = ttlRaw ? Number.parseInt(ttlRaw, 10) : undefined
   const fetchImpl = io.fetchFn ?? fetch
@@ -252,6 +273,7 @@ async function runPairSubcommand(
       },
       body: JSON.stringify({
         ...(ttlSeconds && Number.isFinite(ttlSeconds) ? { ttlSeconds } : {}),
+        ...(publicUrl ? { publicUrl, baseUrl: publicUrl } : {}),
       }),
       signal: AbortSignal.timeout(5_000),
     })
@@ -289,11 +311,28 @@ async function runPairSubcommand(
       io.stdout('')
       io.stdout('  Paste ONE line into CC-Haha Desktop -> Settings -> Server Connection:')
       for (const entry of connectUrls.slice(0, 3)) {
-        const tag = entry.kind === 'tailscale' ? 'Tailscale' : entry.kind === 'lan' ? 'LAN      ' : 'Address  '
+        const tag =
+          entry.kind === 'public'
+            ? 'Public   '
+            : entry.kind === 'tailscale'
+              ? 'Tailscale'
+              : entry.kind === 'lan'
+                ? 'LAN      '
+                : 'Address  '
         io.stdout(`    [${tag}] ${entry.connectUri ?? entry.url ?? ''}`)
       }
     } else if (connectUri) {
       io.stdout(`  Connect URI:   ${connectUri}`)
+    }
+    const onlyPrivateAddresses =
+      body.onlyPrivateAddresses === true ||
+      (!publicUrl && !body.publicUrl && connectUrls.length > 0 && connectUrls.every((entry) => entry.kind === 'lan'))
+    if (onlyPrivateAddresses) {
+      io.stdout('')
+      io.stdout('  [Notice] Only private LAN / Docker bridge IP(s) detected.')
+      io.stdout('  For cloud servers (Tencent Cloud / Alibaba Cloud / VPS) or Docker,')
+      io.stdout('  pass your domain or public address via --public-url or CC_HAHA_PUBLIC_URL:')
+      io.stdout('    claude-haha server pair --public-url https://your-domain.example')
     }
     if (!noQr && connectUri) {
       const qr = await renderTerminalQr(connectUri)
@@ -425,6 +464,18 @@ async function runStartSubcommand(
   const cliPath = readFlagValue(args, '--cli-path')
   if (cliPath) env.CLAUDE_CLI_PATH = cliPath
 
+  const publicUrlFlag = readFlagValue(args, '--public-url')
+  let publicUrl = resolveConfiguredPublicServerUrl(env)
+  if (publicUrlFlag !== undefined) {
+    const normalized = normalizePublicServerUrl(publicUrlFlag)
+    if (!normalized) {
+      io.stderr(`Invalid --public-url: "${publicUrlFlag}" (expected http:// or https:// URL without query/hash)`)
+      return 1
+    }
+    publicUrl = normalized
+    env[SERVER_PUBLIC_URL_ENV] = normalized
+  }
+
   const workspaceRoots = collectFlagValues(args, '--workspace-root')
   if (workspaceRoots.length > 0) {
     const existing = env[WORKSPACE_ROOTS_ENV]?.trim()
@@ -465,14 +516,21 @@ async function runStartSubcommand(
   const { startServer } = await import('../index.js')
   const server = startServer(port, host)
   const actualPort = server.port
-  const addresses = collectReachableServerAddresses(actualPort)
+  const addresses = collectReachableServerAddresses(actualPort, { publicUrl })
   const wantPair = bootstrap.created || hasFlag(args, '--pair')
   const noQr = hasFlag(args, '--no-qr')
 
   if (addresses.length > 0) {
     io.stdout('[CC-Haha Server] Reachable addresses:')
     for (const entry of addresses.slice(0, 4)) {
-      const tag = entry.kind === 'tailscale' ? 'Tailscale' : entry.kind === 'lan' ? 'LAN      ' : 'Address  '
+      const tag =
+        entry.kind === 'public'
+          ? 'Public   '
+          : entry.kind === 'tailscale'
+            ? 'Tailscale'
+            : entry.kind === 'lan'
+              ? 'LAN      '
+              : 'Address  '
       io.stdout(`  [${tag}] ${entry.url}`)
     }
   }
@@ -482,7 +540,7 @@ async function runStartSubcommand(
     const hostname = os.hostname()
     const roots = getDiscoverableWorkspaceRoots()
     const defaultWorkDir = roots[1] ?? roots[0] ?? null
-    const primaryUrl = addresses[0]?.url || `http://127.0.0.1:${actualPort}`
+    const primaryUrl = publicUrl || addresses[0]?.url || `http://127.0.0.1:${actualPort}`
     const primaryUri = buildServerConnectUri({
       baseUrl: primaryUrl,
       name: hostname,
@@ -503,9 +561,22 @@ async function runStartSubcommand(
           defaultWorkDir,
           pairCode: pairing.code,
         })
-        const tag = extra.kind === 'tailscale' ? 'Tailscale' : extra.kind === 'lan' ? 'LAN' : 'Alt'
+        const tag =
+          extra.kind === 'public'
+            ? 'Public'
+            : extra.kind === 'tailscale'
+              ? 'Tailscale'
+              : extra.kind === 'lan'
+                ? 'LAN'
+                : 'Alt'
         io.stdout(`  [${tag}] ${extraUri}`)
       }
+    }
+    if (!publicUrl && hasOnlyPrivateOrContainerAddresses(addresses)) {
+      io.stdout('')
+      io.stdout('  [Notice] Only private LAN / Docker bridge IP(s) detected.')
+      io.stdout('  For cloud servers (Tencent Cloud / Alibaba Cloud / VPS) or Docker,')
+      io.stdout('  set CC_HAHA_PUBLIC_URL or run: claude-haha server pair --public-url https://your-domain.example')
     }
     if (!noQr) {
       const qr = await renderTerminalQr(primaryUri)

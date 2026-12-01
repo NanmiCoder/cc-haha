@@ -627,6 +627,7 @@ export type LocalProviderSyncCandidate = {
   baseUrl: string
   apiFormat: string
   hasLocalProxy: boolean
+  hasPrivateLanBaseUrl?: boolean
   portability: 'ready' | 'local-only'
   reason?: string
 }
@@ -638,6 +639,8 @@ export type LocalSkillSyncCandidate = {
   lane: 'market' | 'pure-markdown' | 'script-review'
   marketId?: string
   marketSource?: string
+  marketOwner?: string
+  incompatibleReason?: string
   fileCount: number
   warnings: string[]
 }
@@ -646,7 +649,7 @@ export type LocalMcpSyncCandidate = {
   name: string
   transport: 'http' | 'sse' | 'stdio'
   command?: string
-  portability: 'ready' | 'needs-preflight' | 'local-only'
+  portability: 'ready' | 'needs-preflight' | 'script-review' | 'local-only'
   reason?: string
   config: Record<string, unknown>
 }
@@ -738,6 +741,26 @@ export type DesktopLaunchAtLoginOptions = {
   openAtLogin: boolean
   openAsHidden?: boolean
 }
+export type DesktopHostTunnelMode = 'quick' | 'named'
+
+export type DesktopHostTunnelStartInput = {
+  mode: DesktopHostTunnelMode
+  tunnelToken?: string
+  customUrl?: string
+  keepAwake?: boolean
+}
+
+export type DesktopHostTunnelStatus = {
+  running: boolean
+  starting: boolean
+  mode: DesktopHostTunnelMode
+  publicUrl: string | null
+  targetPort: number | null
+  keepAwake: boolean
+  error: string | null
+  errorCode: 'runtime' | 'network' | 'configuration' | 'proxy' | 'token' | 'route' | null
+}
+
 export type DesktopHost = {
   serverProfiles: {
     getState(): Promise<ServerProfilesState>
@@ -748,6 +771,13 @@ export type DesktopHost = {
     switchProfile(options: ServerSwitchOptions): Promise<ServerSwitchResult>
     stopLocalSidecar(): Promise<ServerProfilesState>
     onProfileChanged(handler: (state: ServerProfilesState) => void): Promise<DesktopHostUnlisten>
+  }
+  hostTunnel?: {
+    getStatus(): Promise<DesktopHostTunnelStatus>
+    start(input: DesktopHostTunnelStartInput): Promise<DesktopHostTunnelStatus>
+    stop(): Promise<DesktopHostTunnelStatus>
+    setKeepAwake(enabled: boolean): Promise<DesktopHostTunnelStatus>
+    onStatusChanged?(handler: (status: DesktopHostTunnelStatus) => void): Promise<DesktopHostUnlisten>
   }
   localSync?: {
     scan(): Promise<LocalConfigSyncInventory>

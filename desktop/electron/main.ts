@@ -1,7 +1,10 @@
 import { PublicAccessManager, readPublicAccessControlResponse } from './services/publicAccess'
+import { HostTunnelManager } from './services/hostTunnel'
 import { createPublicAccessDiagnosticWriter } from './services/publicAccessDiagnostics'
 import { configureP2PSessionPermissions, P2P_PARTITION, p2pEndpointUrl, p2pHostWanted, P2PTerminator } from './services/p2pTerminator'
 import type {
+  DesktopHostTunnelStartInput,
+  DesktopHostTunnelStatus,
   DesktopLaunchAtLoginOptions,
   DesktopPublicAccessConfiguration,
   DesktopPublicAccessStatus,
@@ -25,7 +28,10 @@ import {
   validateElectronIpcPayload,
 } from './ipc/capabilities'
 import { ElectronServerRuntime } from './services/serverRuntime'
-import { ServerProfileManager } from './services/serverProfiles'
+import {
+  ServerProfileManager,
+  configureMainRendererCsp,
+} from './services/serverProfiles'
 import {
   readLocalProvidersForSync,
   readLocalSkillUploadBundle,
@@ -157,9 +163,11 @@ let themeDiyWindow: BrowserWindow | null = null
 let setNotificationBadge: ReturnType<typeof createNotificationBadge> | undefined
 let serverRuntime: ElectronServerRuntime | null = null
 let serverProfileManager: ServerProfileManager | null = null
+let appliedMainRendererCspHttpOrigins: Set<string> | null = null
 let dataMigration: DataMigration | null = null
 const hostOperations = new Set<Promise<unknown>>()
 let publicAccessManager: PublicAccessManager | null = null
+let hostTunnelManager: HostTunnelManager | null = null
 /** The WebRTC endpoint phones upgrade to; runs only while remote access is wanted (see p2pHostWanted). */
 let p2pTerminator: P2PTerminator | null = null
 let p2pSessionConfigured = false
@@ -342,6 +350,10 @@ function getServerRuntime(): ElectronServerRuntime {
     },
     onServerReady: () => {
       void publicAccessManager?.serverChanged()
+      const activePort = parseLoopbackUrlPort(serverRuntime?.getActiveServerUrl())
+      if (activePort && hostTunnelManager?.getStatus().running) {
+        void hostTunnelManager.reattach(activePort).catch(() => {})
+      }
       void p2pTerminator?.refresh()
       broadcastServerProfileChanged()
     },
@@ -415,10 +427,12 @@ async function handleSwitchServerProfile(options: ServerSwitchOptions): Promise<
   const localUrl = serverRuntime?.getActiveServerUrl() ?? null
   if (localUrl && policy !== 'keep') {
     const publicState = publicAccessManager?.getStatus().state ?? 'disabled'
+    const hostTunnelStatus = hostTunnelManager?.getStatus()
     const publicAccessActive =
       publicState === 'connecting' ||
       publicState === 'online' ||
-      publicState === 'reconnecting'
+      publicState === 'reconnecting' ||
+      Boolean(hostTunnelStatus?.running || hostTunnelStatus?.starting)
     const preview = await getServerRuntime()
       .getMigrationPreview()
       .catch(() => ({ activeTasks: 0, externalProcesses: 0 }))
@@ -436,12 +450,33 @@ async function handleSwitchServerProfile(options: ServerSwitchOptions): Promise<
     }
 
     await publicAccessManager?.stop().catch(() => {})
+    await hostTunnelManager?.stop().catch(() => {})
     await serverRuntime?.stopAllAndWait()
   }
 
   manager.setActiveProfileId(targetId)
   const state = manager.getState(isLocalSidecarRunning())
   broadcastServerProfileChanged()
+
+  // If onHeadersReceived applied a tight CSP before this plaintext HTTP remote
+  // profile existed, reload the main window so the refreshed CSP header includes
+  // the newly activated remote server origin immediately.
+  if (appliedMainRendererCspHttpOrigins) {
+    try {
+      const parsed = new URL(remote.serverUrl)
+      const isLoopback = parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '[::1]'
+      if (parsed.protocol === 'http:' && !isLoopback && !appliedMainRendererCspHttpOrigins.has(parsed.origin)) {
+        setImmediate(() => {
+          if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+            mainWindow.webContents.reload()
+          }
+        })
+      }
+    } catch {
+      // Ignore malformed URLs (already validated on save)
+    }
+  }
+
   return {
     status: 'switched',
     state,
@@ -510,6 +545,8 @@ function getDataMigration() {
       await p2pTerminator?.dispose()
       await publicAccessManager?.dispose()
       publicAccessManager = null
+      await hostTunnelManager?.dispose()
+      hostTunnelManager = null
       setStorageWritesFrozen(true)
       await getServerRuntime().quiesceForMigration()
     },
@@ -588,6 +625,40 @@ function getPublicAccessManager() {
     },
   })
   return publicAccessManager
+}
+
+function broadcastHostTunnelStatus(status: DesktopHostTunnelStatus) {
+  if (isQuitting) return
+  if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) {
+    return
+  }
+  mainWindow.webContents.send(ELECTRON_EVENT_CHANNELS.hostTunnelStatusChanged, status)
+}
+
+function getHostTunnelManager(): HostTunnelManager {
+  hostTunnelManager ??= new HostTunnelManager({
+    desktopRoot: unpackedRoot(),
+    powerSaveBlocker,
+    onState: broadcastHostTunnelStatus,
+    resolveProxy: async () => {
+      const runtime = getServerRuntime()
+      const serverUrl = runtime.getActiveServerUrl()
+      if (!serverUrl) return null
+      try {
+        const res = await fetch(`${serverUrl}/api/public-access/network`, {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${runtime.getLocalAccessToken()}` },
+          signal: AbortSignal.timeout(5_000),
+        })
+        if (!res.ok) return null
+        const body = await res.json().catch(() => null) as { proxyUrl?: unknown } | null
+        return typeof body?.proxyUrl === 'string' && body.proxyUrl.trim() ? body.proxyUrl.trim() : null
+      } catch {
+        return null
+      }
+    },
+  })
+  return hostTunnelManager
 }
 
 function resolveRemoteRendererServerAccess(): PreviewLocalAccess | null {
@@ -947,6 +1018,9 @@ function registerHandler<T>(
     if (channel.startsWith('desktop:public-access:') && (senderWindow !== mainWindow || event.senderFrame !== event.sender.mainFrame)) {
       throw new Error('Public access management requires the main desktop window')
     }
+    if (channel.startsWith('desktop:host-tunnel:') && (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== event.sender.mainFrame)) {
+      throw new Error('Host tunnel control requires the main desktop frame')
+    }
     if (channel.startsWith('desktop:browser-use:') && (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== event.sender.mainFrame)) {
       throw new Error('Browser use control requires the main desktop frame')
     }
@@ -1058,6 +1132,7 @@ function registerIpcHandlers() {
     handleSwitchServerProfile(payload as ServerSwitchOptions))
   registerHandler(ELECTRON_IPC_CHANNELS.serverProfilesStopLocalSidecar, async () => {
     await publicAccessManager?.stop().catch(() => {})
+    await hostTunnelManager?.stop().catch(() => {})
     await serverRuntime?.stopAllAndWait()
     const state = currentServerProfilesState()
     broadcastServerProfileChanged()
@@ -1086,6 +1161,25 @@ function registerIpcHandlers() {
   registerHandler(ELECTRON_IPC_CHANNELS.publicAccessSetAutoStart, (_event, payload) => publicAccessStatus(getPublicAccessManager().setAutoStart(payload as boolean)))
   registerHandler(ELECTRON_IPC_CHANNELS.publicAccessSetP2PEnabled, (_event, payload) => publicAccessStatus(getPublicAccessManager().setP2PEnabled(payload as boolean)))
   registerHandler(ELECTRON_IPC_CHANNELS.publicAccessSetKeepAwake, (_event, payload) => publicAccessStatus(getPublicAccessManager().setKeepAwake(payload as boolean)))
+  registerHandler(ELECTRON_IPC_CHANNELS.hostTunnelGetStatus, () => getHostTunnelManager().getStatus())
+  registerHandler(ELECTRON_IPC_CHANNELS.hostTunnelStart, async (_event, payload) => {
+    const input = payload as DesktopHostTunnelStartInput
+    const serverUrl = await getServerRuntime().getServerUrl()
+    const targetPort = parseLoopbackUrlPort(serverUrl)
+    if (!targetPort) {
+      throw new Error('Local server sidecar port is unavailable')
+    }
+    return getHostTunnelManager().start({
+      mode: input.mode,
+      targetPort,
+      tunnelToken: input.tunnelToken,
+      customUrl: input.customUrl,
+      keepAwake: input.keepAwake,
+    })
+  })
+  registerHandler(ELECTRON_IPC_CHANNELS.hostTunnelStop, () => getHostTunnelManager().stop())
+  registerHandler(ELECTRON_IPC_CHANNELS.hostTunnelSetKeepAwake, (_event, payload) =>
+    getHostTunnelManager().setKeepAwake(payload as boolean))
   registerHandler(ELECTRON_IPC_CHANNELS.appGetVersion, () => app.getVersion())
   registerHandler(ELECTRON_IPC_CHANNELS.powerGetIdleActionState, async () => (await getIdlePowerService()).getState())
   registerHandler(ELECTRON_IPC_CHANNELS.powerConfigureIdleAction, async (_event, payload) => (await getIdlePowerService()).configure(payload as IdlePowerSettings))
@@ -1358,6 +1452,9 @@ function registerIpcHandlers() {
   registerHandler(ELECTRON_IPC_CHANNELS.updateInstall, () => getUpdaterService().stageDownloadedUpdate())
   registerHandler(ELECTRON_IPC_CHANNELS.updatePrepareInstall, async () => {
     await publicAccessManager?.stop()
+    if (typeof hostTunnelManager !== 'undefined' && hostTunnelManager) {
+      await hostTunnelManager.stop().catch(() => {})
+    }
     // stopAll() hands the runtime's children off without tracking them, so the
     // before-quit stopAllAndWait() finds nothing left to wait for and the app
     // can quit, and quitAndInstall start the installer, while the sidecar and
@@ -1603,6 +1700,25 @@ async function createMainWindow() {
   // preferences are replaced with the sandboxed set the policy pins.
   workspaceBrowserSession()
   installWorkspaceBrowserGuestPolicy(mainWindow.webContents, { preload: previewPreloadPath() })
+  const isMainAppUrl = createRendererUrlMatcher(rendererEntry())
+  configureMainRendererCsp(
+    mainWindow.webContents.session.webRequest,
+    {
+      resolveAllowedRemoteUrls: () => {
+        const manager = getServerProfileManager()
+        const active = manager.getActiveRemoteConnection()?.serverUrl
+        const allSaved = manager.listRemoteServerUrls()
+        return active ? [active, ...allSaved] : allSaved
+      },
+      isMainRendererDocument: (details) =>
+        details.resourceType === 'mainFrame' &&
+        details.webContentsId === mainWindow?.webContents.id &&
+        isMainAppUrl(details.url),
+      onPolicyApplied: (origins) => {
+        appliedMainRendererCspHttpOrigins = new Set(origins.httpOrigins)
+      },
+    },
+  )
   configureLocalServerRequestAuth(
     mainWindow.webContents.session.webRequest,
     resolveMainRendererServerAccess,
@@ -1894,6 +2010,13 @@ app.on('before-quit', event => {
         // Provider errors may contain credentials. A tunnel cleanup failure
         // must never bypass the sidecar's graceful shutdown.
         console.error('[desktop] public access cleanup failed during quit')
+      }
+      if (typeof hostTunnelManager !== 'undefined' && hostTunnelManager) {
+        try {
+          await hostTunnelManager.dispose()
+        } catch {
+          console.error('[desktop] host tunnel cleanup failed during quit')
+        }
       }
       await directConnectionsClosed
       if (typeof browserUseBridge !== 'undefined' && browserUseBridge) {

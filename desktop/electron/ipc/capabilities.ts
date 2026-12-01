@@ -426,6 +426,14 @@ const localSyncCancelOAuthRelay: Validator = value =>
   && value.relayId.length > 0
   && value.relayId.length <= 128
 
+const hostTunnelStart: Validator = value =>
+  isRecord(value)
+  && hasOnlyKeys(value, ['mode', 'tunnelToken', 'customUrl', 'keepAwake'])
+  && (value.mode === 'quick' || value.mode === 'named')
+  && (value.tunnelToken === undefined || (typeof value.tunnelToken === 'string' && value.tunnelToken.length <= 16_384))
+  && (value.customUrl === undefined || (typeof value.customUrl === 'string' && value.customUrl.length <= 2_048))
+  && (value.keepAwake === undefined || typeof value.keepAwake === 'boolean')
+
 export const ELECTRON_IPC_VALIDATORS = {
   [ELECTRON_IPC_CHANNELS.serverProfilesGetState]: noPayload,
   [ELECTRON_IPC_CHANNELS.serverProfilesSave]: isServerProfileSaveInput,
@@ -459,6 +467,10 @@ export const ELECTRON_IPC_VALIDATORS = {
   [ELECTRON_IPC_CHANNELS.publicAccessSetAutoStart]: booleanPayload,
   [ELECTRON_IPC_CHANNELS.publicAccessSetP2PEnabled]: booleanPayload,
   [ELECTRON_IPC_CHANNELS.publicAccessSetKeepAwake]: booleanPayload,
+  [ELECTRON_IPC_CHANNELS.hostTunnelGetStatus]: noPayload,
+  [ELECTRON_IPC_CHANNELS.hostTunnelStart]: hostTunnelStart,
+  [ELECTRON_IPC_CHANNELS.hostTunnelStop]: noPayload,
+  [ELECTRON_IPC_CHANNELS.hostTunnelSetKeepAwake]: booleanPayload,
   [ELECTRON_IPC_CHANNELS.runtimeGetServerUrl]: noPayload,
   [ELECTRON_IPC_CHANNELS.runtimeGetLocalAccessToken]: noPayload,
   [ELECTRON_IPC_CHANNELS.runtimeGetPetAccessToken]: noPayload,

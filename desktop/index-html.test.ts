@@ -49,21 +49,25 @@ describe('desktop index startup diagnostics', () => {
     }
   })
 
-  it('lets the renderer play local and inline audio/video without opening remote media hosts', () => {
+  it('allows remote server media/socket schemes in the baseline meta envelope while keeping restrictive directives locked', () => {
     const csp = html.match(/http-equiv="Content-Security-Policy"\s+content="([^"]+)"/)?.[1] ?? ''
     const directives = new Map(csp.split(';').map(part => part.trim()).filter(Boolean).map((part) => {
       const [name, ...sources] = part.split(/\s+/)
       return [name, sources] as const
     }))
 
-    // Without media-src, <audio> / <video> fall back to default-src 'self' and are blocked
-    // for blob: recordings, inline data: audio, and loopback sidecar media streams.
-    expect(directives.get('media-src')).toEqual(["'self'", 'data:', 'blob:', 'http://127.0.0.1:*', 'http://localhost:*'])
-    expect(directives.get('media-src')).not.toContain('https:')
-    // Only media playback was opened up: the restrictive directives stay as they were.
+    // Baseline <meta> CSP permits https:/wss:/http:/ws: so Chromium's CSP intersection
+    // does not veto Electron Main's dynamic exact-origin CSP header for remote servers
+    // (LAN HTTP, Tailscale HTTP, and HTTPS/WSS domains), while Electron Main narrows
+    // the effective policy via webRequest.onHeadersReceived.
+    expect(directives.get('media-src')).toEqual(["'self'", 'data:', 'blob:', 'https:', 'http:'])
+    expect(directives.get('connect-src')).toEqual(["'self'", 'https:', 'wss:', 'http:', 'ws:'])
+    expect(directives.get('img-src')).toEqual(["'self'", 'data:', 'blob:', 'https:', 'http:'])
+    // Restrictive directives stay locked down.
     expect(directives.get('default-src')).toEqual(["'self'"])
     expect(directives.get('object-src')).toEqual(["'none'"])
     expect(directives.get('worker-src')).toEqual(["'self'", 'blob:'])
+    expect(directives.get('base-uri')).toEqual(["'self'"])
   })
 
   it('marks the floating usage widget window transparent before first paint', () => {

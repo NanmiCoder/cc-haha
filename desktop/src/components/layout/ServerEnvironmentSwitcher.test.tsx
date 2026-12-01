@@ -123,4 +123,36 @@ describe('ServerEnvironmentSwitcher', () => {
       expect(switchSpy).toHaveBeenCalledWith('srv-ubuntu', 'stop')
     })
   })
+
+  it('shows a quick "Connect remote / cloud server..." item when no remote profiles exist', async () => {
+    useServerConnectionStore.setState({
+      activeProfileId: 'local',
+      activeMode: 'local',
+      profiles: [
+        {
+          id: 'local',
+          name: 'Local',
+          mode: 'local',
+          baseUrl: 'http://127.0.0.1:3456',
+          defaultWorkDir: null,
+          tokenSet: true,
+          tokenPreview: null,
+          lastConnectedAt: null,
+          lastKnownHost: null,
+          lastKnownOs: 'darwin',
+          lastKnownVersion: null,
+        },
+      ],
+    })
+
+    render(<ServerEnvironmentSwitcher expanded />)
+
+    fireEvent.click(screen.getByTestId('sidebar-server-switcher-trigger'))
+    const connectRemoteItem = await screen.findByRole('menuitem', { name: /Connect remote|连接远程/i })
+    expect(connectRemoteItem).toBeInTheDocument()
+
+    fireEvent.click(connectRemoteItem)
+    expect(useUIStore.getState().activeSettingsTab).toBe('serverConnection')
+    expect(useTabStore.getState().activeTabId).toBe(SETTINGS_TAB_ID)
+  })
 })

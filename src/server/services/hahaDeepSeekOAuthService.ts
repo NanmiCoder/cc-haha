@@ -23,6 +23,7 @@ import type {
   DeepSeekClientIdentity,
   DeepSeekOAuthTokens,
 } from '../../services/deepseekAuth/types.js'
+import { ApiError } from '../middleware/errorHandler.js'
 import { getNetworkProxyUrl, loadNetworkSettings } from './networkSettings.js'
 
 export type DeepSeekOAuthSession = {
@@ -83,8 +84,24 @@ function getDeviceFilePath(): string {
   return path.join(getCcHahaDir(), 'deepseek-device.json')
 }
 
+function isDeepSeekUpstreamNetworkError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false
+  const rec = err as { name?: unknown; code?: unknown; message?: unknown; status?: unknown; cause?: unknown }
+  if (typeof rec.status === 'number') return false
+  const causeCode = rec.cause && typeof rec.cause === 'object' ? String((rec.cause as { code?: unknown }).code ?? '') : ''
+  const code = String(rec.code ?? '') || causeCode
+  if (/^(?:ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|EPIPE|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET|ERR_NETWORK)$/i.test(code)) {
+    return true
+  }
+  const name = String(rec.name ?? '')
+  const message = String(rec.message ?? '')
+  if (name === 'TimeoutError' || name === 'AbortError') return true
+  return /fetch failed|network|socket hang up|timed out|timeout|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|TLS|certificate/i.test(message)
+}
+
 export class HahaDeepSeekOAuthService {
   private sessions = new Map<string, DeepSeekOAuthSession>()
+  private inFlightStates = new Set<string>()
   // Bumped by every sign-out and every new login attempt. A code exchange that
   // was already in flight compares it before writing, so it cannot resurrect a
   // grant the user has just removed or superseded.
@@ -335,50 +352,75 @@ export class HahaDeepSeekOAuthService {
     if (!session || Date.now() - session.createdAt > MAX_SESSION_TTL_MS) {
       throw new Error('DeepSeek OAuth session not found or expired')
     }
+    if (this.inFlightStates.has(state)) {
+      throw new Error('DeepSeek OAuth session completion is already in progress')
+    }
     this.sessions.delete(state)
-    const epoch = this.epoch
-    const deviceId = await this.getDeviceId()
-    const identity = session.identity
-    const exchange = await exchangeDeepSeekCode({
-      code,
-      codeVerifier: session.codeVerifier,
-      redirectUri: session.redirectUri,
-      deviceId,
-      identity,
-      ...(await this.getRequestOptions()),
-    })
-    let { name, contact } = exchange
-    if (!name && !contact) {
-      // The exchange response may omit the user; the display name is
-      // best effort and never fails the login.
-      const profile = await fetchDeepSeekProfile(exchange.token, {
-        identity,
-        timeoutMs: PROFILE_TIMEOUT_MS,
-        ...(await this.getRequestOptions()),
-      }).catch(() => null)
-      if (profile) ({ name, contact } = profile)
-    }
-    const tokens: DeepSeekOAuthTokens = {
-      token: exchange.token,
-      issuer: getDeepSeekPlatformOrigin(),
-      deviceId,
-      name,
-      contact,
-    }
-    // The token now exists on the platform. If the user signed out or started
-    // another login while the exchange ran, or the write fails, it must not be
-    // left valid with nothing holding it.
-    if (epoch !== this.epoch) {
-      void this.revokeRemotely(tokens)
-      throw new Error('DeepSeek sign-in was superseded')
-    }
+    this.inFlightStates.add(state)
+
     try {
-      await this.saveTokens(tokens)
-    } catch (error) {
-      void this.revokeRemotely(tokens)
-      throw error
+      const epoch = this.epoch
+      const deviceId = await this.getDeviceId()
+      const identity = session.identity
+      let exchange: Awaited<ReturnType<typeof exchangeDeepSeekCode>>
+      try {
+        exchange = await exchangeDeepSeekCode({
+          code,
+          codeVerifier: session.codeVerifier,
+          redirectUri: session.redirectUri,
+          deviceId,
+          identity,
+          ...(await this.getRequestOptions()),
+        })
+      } catch (err) {
+        if (isDeepSeekUpstreamNetworkError(err)) {
+          if (!session.authCodeListener && epoch === this.epoch && Date.now() - session.createdAt <= MAX_SESSION_TTL_MS) {
+            this.sessions.set(state, session)
+          }
+          const detail = err instanceof Error ? err.message : String(err)
+          throw new ApiError(
+            502,
+            `Unable to reach DeepSeek authentication server from this host (${detail}). Check outbound network access or configure a server proxy in Settings -> Network, then retry.`,
+            'OAUTH_UPSTREAM_NETWORK_ERROR',
+          )
+        }
+        throw err
+      }
+      let { name, contact } = exchange
+      if (!name && !contact) {
+        // The exchange response may omit the user; the display name is
+        // best effort and never fails the login.
+        const profile = await fetchDeepSeekProfile(exchange.token, {
+          identity,
+          timeoutMs: PROFILE_TIMEOUT_MS,
+          ...(await this.getRequestOptions()),
+        }).catch(() => null)
+        if (profile) ({ name, contact } = profile)
+      }
+      const tokens: DeepSeekOAuthTokens = {
+        token: exchange.token,
+        issuer: getDeepSeekPlatformOrigin(),
+        deviceId,
+        name,
+        contact,
+      }
+      // The token now exists on the platform. If the user signed out or started
+      // another login while the exchange ran, or the write fails, it must not be
+      // left valid with nothing holding it.
+      if (epoch !== this.epoch) {
+        void this.revokeRemotely(tokens)
+        throw new Error('DeepSeek sign-in was superseded')
+      }
+      try {
+        await this.saveTokens(tokens)
+      } catch (error) {
+        void this.revokeRemotely(tokens)
+        throw error
+      }
+      return exchange.authorizedUrl
+    } finally {
+      this.inFlightStates.delete(state)
     }
-    return exchange.authorizedUrl
   }
 
   /**

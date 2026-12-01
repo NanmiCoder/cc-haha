@@ -1,10 +1,20 @@
+import { timingSafeEqual } from 'node:crypto'
 import * as os from 'node:os'
+import { isLocalAccessAuthorized } from '../localAccessAuth.js'
 import { ApiError, errorResponse } from '../middleware/errorHandler.js'
-import { ServerAdminAuthService } from '../services/serverAdminAuthService.js'
+import {
+  SERVER_ADMIN_TOKEN_ENV,
+  ServerAdminAuthService,
+  hashAdminToken,
+} from '../services/serverAdminAuthService.js'
 import {
   buildServerConnectUri,
   collectReachableServerAddresses,
+  hasOnlyPrivateOrContainerAddresses,
+  normalizePublicServerUrl,
+  resolveConfiguredPublicServerUrl,
   serverPairingService,
+  serverWsTicketService,
 } from '../services/serverPairingService.js'
 import {
   SERVER_PROTOCOL_VERSION,
@@ -13,6 +23,56 @@ import {
   getServerCapabilities,
   getServerHostInfo,
 } from '../services/serverRuntimeMode.js'
+
+const tokenRevokedListeners = new Set<(tokenId: string) => void>()
+
+export function onAdminTokenRevoked(listener: (tokenId: string) => void): () => void {
+  tokenRevokedListeners.add(listener)
+  return () => {
+    tokenRevokedListeners.delete(listener)
+  }
+}
+
+function notifyAdminTokenRevoked(tokenId: string): void {
+  serverWsTicketService.revokeByTokenId(tokenId)
+  for (const listener of tokenRevokedListeners) {
+    try {
+      listener(tokenId)
+    } catch {
+      // Best-effort disconnect notification; revocation already succeeded on disk.
+    }
+  }
+}
+
+function hashesEqual(leftHex: string, rightHex: string): boolean {
+  const left = Buffer.from(leftHex, 'utf8')
+  const right = Buffer.from(rightHex, 'utf8')
+  return left.length === right.length && timingSafeEqual(left, right)
+}
+
+function extractBearerToken(req: Request): string | null {
+  const authorization = req.headers.get('Authorization')
+  if (!authorization) return null
+  const [scheme, token] = authorization.split(' ')
+  return scheme === 'Bearer' && token ? token.trim() : null
+}
+
+export async function resolveAdminTokenId(
+  candidate: string | null | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<string | null> {
+  const trimmed = candidate?.trim()
+  if (!trimmed) return null
+  const candidateHash = hashAdminToken(trimmed)
+  const envToken = env[SERVER_ADMIN_TOKEN_ENV]?.trim()
+  if (envToken && envToken.length >= 16 && hashesEqual(candidateHash, hashAdminToken(envToken))) {
+    return 'env'
+  }
+  const authService = new ServerAdminAuthService(env)
+  const { tokens } = await authService.listTokens().catch(() => ({ tokens: [] }))
+  const matched = tokens.find((record) => hashesEqual(candidateHash, record.tokenHash))
+  return matched?.id ?? null
+}
 
 function getServerVersion(): string {
   return process.env.APP_VERSION || '999.0.0-local'
@@ -86,15 +146,30 @@ export async function handleServerPairApi(
       const ttlSeconds = typeof body.ttlSeconds === 'number' && Number.isFinite(body.ttlSeconds)
         ? body.ttlSeconds
         : undefined
-      const baseUrlOverride = typeof body.baseUrl === 'string' ? body.baseUrl.trim() : ''
+      const rawBaseUrlOverride =
+        typeof body.publicUrl === 'string'
+          ? body.publicUrl.trim()
+          : typeof body.baseUrl === 'string'
+            ? body.baseUrl.trim()
+            : ''
+      let resolvedPublicUrl = resolveConfiguredPublicServerUrl()
+      if (rawBaseUrlOverride) {
+        const normalized = normalizePublicServerUrl(rawBaseUrlOverride)
+        if (!normalized) {
+          throw ApiError.badRequest('Invalid publicUrl/baseUrl; expected http(s)://host[:port][/path]')
+        }
+        resolvedPublicUrl = normalized
+      }
       const created = serverPairingService.createPairingCode({
         ttlMs: ttlSeconds !== undefined ? ttlSeconds * 1000 : undefined,
       })
-      const addresses = collectReachableServerAddresses(options.serverPort)
+      const addresses = collectReachableServerAddresses(options.serverPort, {
+        publicUrl: resolvedPublicUrl,
+      })
       const hostname = os.hostname()
       const workspaceRoots = getDiscoverableWorkspaceRoots()
       const defaultWorkDir = workspaceRoots[1] ?? workspaceRoots[0] ?? null
-      const primaryUrl = baseUrlOverride || addresses[0]?.url || `http://127.0.0.1:${options.serverPort}`
+      const primaryUrl = resolvedPublicUrl || addresses[0]?.url || `http://127.0.0.1:${options.serverPort}`
       const connectUri = buildServerConnectUri({
         baseUrl: primaryUrl,
         name: hostname,
@@ -120,6 +195,8 @@ export async function handleServerPairApi(
           port: options.serverPort,
           hostname,
           serverMode: getActiveServerMode(),
+          publicUrl: resolvedPublicUrl,
+          onlyPrivateAddresses: !resolvedPublicUrl && hasOnlyPrivateOrContainerAddresses(addresses),
           addresses,
           connectUri,
           connectUrls,
@@ -157,9 +234,27 @@ export async function handleServerAuthApi(
     const id = segments[3]
     const authService = new ServerAdminAuthService()
 
+    if (sub === 'ws-ticket' && !id && req.method === 'POST') {
+      const bearer = extractBearerToken(req)
+      const tokenId = isLocalAccessAuthorized(req)
+        ? 'local'
+        : await resolveAdminTokenId(bearer)
+      const issued = serverWsTicketService.issueTicket({ tokenId })
+      return Response.json(
+        {
+          ok: true,
+          ticket: issued.ticket,
+          expiresAt: issued.expiresAt,
+          ttlSeconds: issued.ttlSeconds,
+        },
+        { headers: { 'Cache-Control': 'no-store' } },
+      )
+    }
+
     if (sub === 'tokens' && !id && req.method === 'GET') {
       const { envTokenConfigured, tokens } = await authService.listTokens()
-      const addresses = collectReachableServerAddresses(options.serverPort)
+      const publicUrl = resolveConfiguredPublicServerUrl()
+      const addresses = collectReachableServerAddresses(options.serverPort, { publicUrl })
       const safeTokens = tokens.map((item) => ({
         id: item.id,
         name: item.name,
@@ -176,6 +271,7 @@ export async function handleServerAuthApi(
         port: options.serverPort,
         hostname: os.hostname(),
         serverMode: getActiveServerMode(),
+        publicUrl,
         addresses,
       })
     }
@@ -184,9 +280,10 @@ export async function handleServerAuthApi(
       const body = await readJsonBody(req)
       const name = typeof body.name === 'string' ? body.name : undefined
       const created = await authService.createToken(name)
-      const addresses = collectReachableServerAddresses(options.serverPort)
+      const publicUrl = resolveConfiguredPublicServerUrl()
+      const addresses = collectReachableServerAddresses(options.serverPort, { publicUrl })
       const hostname = os.hostname()
-      const primaryUrl = addresses[0]?.url || `http://127.0.0.1:${options.serverPort}`
+      const primaryUrl = publicUrl || addresses[0]?.url || `http://127.0.0.1:${options.serverPort}`
       return Response.json(
         {
           ok: true,
@@ -210,6 +307,7 @@ export async function handleServerAuthApi(
 
     if (sub === 'tokens' && id && req.method === 'DELETE') {
       const revoked = await authService.revokeToken(decodeURIComponent(id))
+      notifyAdminTokenRevoked(revoked.id)
       return Response.json({
         ok: true,
         revoked: {

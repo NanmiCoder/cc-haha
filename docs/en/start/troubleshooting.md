@@ -207,6 +207,17 @@ Scanning only binds the platform account; it doesn't authorize everyone who can 
 
 Full details in [Computer Use](../desktop/computer-use.md).
 
+## Cloud server or Mac mini won't connect
+
+**What you see** — Pairing or testing in **Settings → Server & Cloud** times out, returns `401` / `403`, drops WebSockets repeatedly, or remote Browser Use fails to start.
+
+**What to do** — First verify you didn't paste a **Phone connection** (`17463`) URL into Desktop Server settings, then look up your symptom in the [Cloud Server Troubleshooting FAQ](../server/troubleshooting.md):
+
+- Timeouts, cloud firewalls, or private IPs: [Connection timed out](../server/troubleshooting.md#timeout)
+- 401 / 403, expired or locked pairing codes: [Auth and pairing errors](../server/troubleshooting.md#auth)
+- WebSocket drops or reverse proxy headers: [WebSocket disconnects](../server/troubleshooting.md#websocket)
+- Desktop and server out of sync: [Protocol version mismatch](../server/troubleshooting.md#version)
+
 ## Still stuck
 
 Go to Settings → Diagnostics:

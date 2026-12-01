@@ -17,6 +17,7 @@ import {
 import type { GrokOAuthTokenResponse } from '../../services/grokAuth/types.js'
 import { clearGrokModelCatalogCache } from '../../services/grokAuth/modelCatalog.js'
 import { coordinateOAuthRefresh, oauthFileAuthority, oauthTokenIdentity, saveRefreshedOAuthFile } from '../../services/oauth/refresh-coordinator.js'
+import { ApiError } from '../middleware/errorHandler.js'
 import {
   getNetworkProxyUrl,
   loadNetworkSettings,
@@ -73,8 +74,24 @@ export function getHahaGrokOAuthFilePath(): string {
   return path.join(configDir, 'cc-haha', 'grok-oauth.json')
 }
 
+function isGrokUpstreamNetworkError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false
+  const rec = err as { name?: unknown; code?: unknown; message?: unknown; status?: unknown; cause?: unknown }
+  if (typeof rec.status === 'number') return false
+  const causeCode = rec.cause && typeof rec.cause === 'object' ? String((rec.cause as { code?: unknown }).code ?? '') : ''
+  const code = String(rec.code ?? '') || causeCode
+  if (/^(?:ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|EPIPE|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET|ERR_NETWORK)$/i.test(code)) {
+    return true
+  }
+  const name = String(rec.name ?? '')
+  const message = String(rec.message ?? '')
+  if (name === 'TimeoutError' || name === 'AbortError') return true
+  return /fetch failed|network|socket hang up|timed out|timeout|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|TLS|certificate/i.test(message)
+}
+
 export class HahaGrokOAuthService {
   private sessions = new Map<string, GrokOAuthSession>()
+  private inFlightStates = new Set<string>()
   private refreshFn: GrokRefreshFn = refreshGrokTokens
 
   setRefreshFn(fn: GrokRefreshFn): void {
@@ -186,24 +203,49 @@ export class HahaGrokOAuthService {
     if (!session || Date.now() - session.createdAt > SESSION_TTL_MS) {
       throw new Error('Grok OAuth session not found or expired')
     }
-    this.sessions.delete(state)
-    const response = await exchangeGrokCodeForTokens({
-      code,
-      redirectUri: session.redirectUri,
-      codeVerifier: session.codeVerifier,
-      ...(await this.getTokenFetchOptions()),
-    })
-    const normalized = normalizeGrokTokens(response)
-    const tokens: StoredGrokOAuthTokens = {
-      accessToken: normalized.accessToken,
-      refreshToken: normalized.refreshToken,
-      expiresAt: normalized.expiresAt,
-      idToken: normalized.idToken ?? null,
-      email: normalized.email ?? null,
-      clientId: normalized.clientId ?? null,
+    if (this.inFlightStates.has(state)) {
+      throw new Error('Grok OAuth session completion is already in progress')
     }
-    await this.saveTokens(tokens)
-    return tokens
+    this.sessions.delete(state)
+    this.inFlightStates.add(state)
+
+    try {
+      let response: GrokOAuthTokenResponse
+      try {
+        response = await exchangeGrokCodeForTokens({
+          code,
+          redirectUri: session.redirectUri,
+          codeVerifier: session.codeVerifier,
+          ...(await this.getTokenFetchOptions()),
+        })
+      } catch (err) {
+        if (isGrokUpstreamNetworkError(err)) {
+          if (!session.authCodeListener && Date.now() - session.createdAt <= SESSION_TTL_MS) {
+            this.sessions.set(state, session)
+          }
+          const detail = err instanceof Error ? err.message : String(err)
+          throw new ApiError(
+            502,
+            `Unable to reach xAI/Grok authentication server from this host (${detail}). Check outbound network access or configure a server proxy in Settings -> Network, then retry.`,
+            'OAUTH_UPSTREAM_NETWORK_ERROR',
+          )
+        }
+        throw err
+      }
+      const normalized = normalizeGrokTokens(response)
+      const tokens: StoredGrokOAuthTokens = {
+        accessToken: normalized.accessToken,
+        refreshToken: normalized.refreshToken,
+        expiresAt: normalized.expiresAt,
+        idToken: normalized.idToken ?? null,
+        email: normalized.email ?? null,
+        clientId: normalized.clientId ?? null,
+      }
+      await this.saveTokens(tokens)
+      return tokens
+    } finally {
+      this.inFlightStates.delete(state)
+    }
   }
 
   async ensureFreshTokens(): Promise<StoredGrokOAuthTokens | null> {

@@ -81,7 +81,7 @@ claude-haha server start --host 127.0.0.1 --port 3456 --workspace-root /workspac
 claude-haha server status --url http://127.0.0.1:3456 --token <admin-token>
 ```
 
-You can also supply a static admin token via `CC_HAHA_SERVER_ADMIN_TOKEN`, or connect Browser Use to an external / Docker Chromium sidecar via `CC_HAHA_CHROME_CDP_URL` (for example `http://cc-haha-browser:9222`) and `CC_HAHA_CHROME_NO_SANDBOX=1`. When starting in `remote` mode or on a non-loopback address with zero configured admin tokens, the server automatically generates a one-time `bootstrap` token and prints it to stdout. For Docker, one-line installer, Mac mini Host Mode, and Desktop setup steps, see [Standalone Server and Cloud Remote Mode](../desktop/cloud-server.md).
+You can also supply a static admin token via `CC_HAHA_SERVER_ADMIN_TOKEN`, or connect Browser Use to an external / Docker Chromium sidecar via `CC_HAHA_CHROME_CDP_URL` (for example `http://cc-haha-browser:9222`) and `CC_HAHA_CHROME_NO_SANDBOX=1`. When starting in `remote` mode or on a non-loopback address with zero configured admin tokens, the server automatically generates a one-time `bootstrap` token and prints it to stdout. For Docker, one-line installer, Mac mini Host Mode, and secure public access steps, see [Cloud Deployment and Remote Connection](../server/index.md).
 
 ## Serve the H5 client
 

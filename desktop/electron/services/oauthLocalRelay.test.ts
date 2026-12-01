@@ -52,4 +52,23 @@ describe('OAuthLocalRelayManager', () => {
     await manager.start({ callbackPath: '/callback' })
     expect(await secondWait).toEqual({ ok: false, error: 'Cancelled' })
   })
+
+  it('retains a settled callback result when redirect arrives before wait() is invoked (instant redirect race)', async () => {
+    const started = await manager.start({ callbackPath: '/callback', preferredPort: 0 })
+
+    // Simulate an instant auto-consent browser redirect finishing BEFORE wait() is called
+    const res = await fetch(`http://127.0.0.1:${started.port}/callback?code=fast-code&state=fast-state`)
+    expect(res.status).toBe(200)
+
+    const result = await manager.wait(started.relayId, 5_000)
+    expect(result.ok).toBe(true)
+    if (result.ok) {
+      expect(result.code).toBe('fast-code')
+      expect(result.state).toBe('fast-state')
+    }
+
+    // Consumed once: subsequent wait reports session closed
+    const secondRead = await manager.wait(started.relayId, 5_000)
+    expect(secondRead.ok).toBe(false)
+  })
 })

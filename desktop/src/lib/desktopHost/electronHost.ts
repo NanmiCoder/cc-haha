@@ -70,6 +70,13 @@ export function createElectronHost(bridge: ElectronHostBridge): DesktopHost {
       stopLocalSidecar: () => invoke(ELECTRON_IPC_CHANNELS.serverProfilesStopLocalSidecar),
       onProfileChanged: handler => subscribe(ELECTRON_EVENT_CHANNELS.serverProfileChanged, handler),
     },
+    hostTunnel: {
+      getStatus: () => invoke(ELECTRON_IPC_CHANNELS.hostTunnelGetStatus),
+      start: input => invoke(ELECTRON_IPC_CHANNELS.hostTunnelStart, input),
+      stop: () => invoke(ELECTRON_IPC_CHANNELS.hostTunnelStop),
+      setKeepAwake: enabled => invoke(ELECTRON_IPC_CHANNELS.hostTunnelSetKeepAwake, enabled),
+      onStatusChanged: handler => subscribe(ELECTRON_EVENT_CHANNELS.hostTunnelStatusChanged, handler),
+    },
     localSync: {
       scan: () => invoke(ELECTRON_IPC_CHANNELS.localSyncScan),
       readProviders: ids => invoke(ELECTRON_IPC_CHANNELS.localSyncReadProviders, { ids }),

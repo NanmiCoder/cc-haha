@@ -1,4 +1,5 @@
 import { api, getAuthToken, getBaseUrl } from './client'
+import { requestRemoteWsTicket } from './websocket'
 
 export type BrowserTargetKind = 'workspace' | 'chrome'
 
@@ -226,12 +227,20 @@ export const browserUseApi = {
   abortTakeover(payload: { sessionId: string; takeoverId?: string; reason?: string }) {
     return api.post<TakeoverAbortResult>('/api/browser-use/takeover/abort', payload)
   },
-  buildLiveViewWsUrl(tabId?: string) {
+  buildLiveViewWsUrl(tabId?: string, options?: { ticket?: string | null }) {
     const base = getBaseUrl().replace(/\/+$/, '')
     const wsBase = base.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:')
     const targetTab = encodeURIComponent(tabId?.trim() || 'active')
+    const ticket = options?.ticket?.trim() || null
+    if (ticket) {
+      return `${wsBase}/ws/browser-use-live/${targetTab}?ticket=${encodeURIComponent(ticket)}`
+    }
     const token = getAuthToken()
     const query = token ? `?token=${encodeURIComponent(token)}` : ''
     return `${wsBase}/ws/browser-use-live/${targetTab}${query}`
+  },
+  async resolveLiveViewWsUrl(tabId?: string): Promise<string> {
+    const ticket = await requestRemoteWsTicket()
+    return this.buildLiveViewWsUrl(tabId, { ticket })
   },
 }

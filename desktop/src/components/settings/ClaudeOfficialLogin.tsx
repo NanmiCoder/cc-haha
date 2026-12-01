@@ -5,9 +5,10 @@
 // 到 haha server 后,store 的 polling 自动刷新 UI 展示"已登录"。
 
 import { useEffect, useState } from 'react'
-import { CircleCheck } from 'lucide-react'
+import { CircleCheck, Copy } from 'lucide-react'
 import { Button } from '@/components/ui/Button'
 import { Input } from '@/components/ui/Input'
+import { copyTextToClipboard } from '@/lib/clipboard'
 import { hahaOAuthApi } from '../../api/hahaOAuth'
 import { useHahaOAuthStore } from '../../stores/hahaOAuthStore'
 import { useServerConnectionStore } from '../../stores/serverConnectionStore'
@@ -20,6 +21,7 @@ export function ClaudeOfficialLogin() {
   const remoteMode = useServerConnectionStore((s) => s.activeMode === 'remote')
   const [riskDialogOpen, setRiskDialogOpen] = useState(false)
   const [awaitingManualCode, setAwaitingManualCode] = useState(false)
+  const [manualAuthorizeUrl, setManualAuthorizeUrl] = useState<string | null>(null)
   const [manualCode, setManualCode] = useState('')
   const [completingManual, setCompletingManual] = useState(false)
   const {
@@ -38,15 +40,31 @@ export function ClaudeOfficialLogin() {
     return () => stopPolling()
   }, [fetchStatus, stopPolling])
 
+  useEffect(() => {
+    if (status?.loggedIn) {
+      setManualAuthorizeUrl(null)
+      setAwaitingManualCode(false)
+    }
+  }, [status?.loggedIn])
+
   const handleLogin = async () => {
+    setManualAuthorizeUrl(null)
     try {
       if (remoteMode) {
         useHahaOAuthStore.setState({ isLoading: true, error: null })
         try {
           const { authorizeUrl } = await hahaOAuthApi.start({ manual: true })
           useHahaOAuthStore.setState({ isLoading: false })
+          setManualAuthorizeUrl(authorizeUrl)
           setAwaitingManualCode(true)
-          await getDesktopHost().shell.open(authorizeUrl)
+          try {
+            await getDesktopHost().shell.open(authorizeUrl)
+          } catch (err) {
+            console.error('[ClaudeOfficialLogin] shellOpen failed:', err)
+            useHahaOAuthStore.setState({
+              error: t('settings.claudeOfficialLogin.openBrowserFailed'),
+            })
+          }
         } catch (err) {
           useHahaOAuthStore.setState({
             isLoading: false,
@@ -61,6 +79,7 @@ export function ClaudeOfficialLogin() {
         startPolling()
       } catch (err) {
         console.error('[ClaudeOfficialLogin] shellOpen failed:', err)
+        setManualAuthorizeUrl(authorizeUrl)
         useHahaOAuthStore.setState({
           error: t('settings.claudeOfficialLogin.openBrowserFailed'),
         })
@@ -68,6 +87,21 @@ export function ClaudeOfficialLogin() {
     } catch {
       // store.login() errors are already captured into store.error
     }
+  }
+
+  const handleCopyAuthorizeUrl = async () => {
+    if (!manualAuthorizeUrl) return
+    const copied = await copyTextToClipboard(manualAuthorizeUrl)
+    if (copied) {
+      useHahaOAuthStore.setState({ error: null })
+      if (!remoteMode) {
+        startPolling()
+      }
+      return
+    }
+    useHahaOAuthStore.setState({
+      error: t('settings.chatgptOfficialLogin.copyLinkFailed'),
+    })
   }
 
   const handleCompleteManual = async () => {
@@ -78,6 +112,7 @@ export function ClaudeOfficialLogin() {
     try {
       await hahaOAuthApi.complete({ callbackInput: trimmed })
       setAwaitingManualCode(false)
+      setManualAuthorizeUrl(null)
       setManualCode('')
       await fetchStatus()
     } catch (err) {
@@ -165,6 +200,17 @@ export function ClaudeOfficialLogin() {
         <div className="text-xs text-[var(--color-error)]">
           {t('settings.claudeOfficialLogin.errorPrefix')}{error}
         </div>
+      )}
+      {manualAuthorizeUrl && (
+        <Button
+          variant="secondary"
+          size="sm"
+          onClick={() => { void handleCopyAuthorizeUrl() }}
+          icon={<Copy className="h-3.5 w-3.5" aria-hidden="true" />}
+          className="self-start"
+        >
+          {t('settings.chatgptOfficialLogin.copyAuthorizeUrl')}
+        </Button>
       )}
       <OfficialLoginRiskDialog
         open={riskDialogOpen}

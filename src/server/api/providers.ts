@@ -441,17 +441,37 @@ async function handleCcSwitchImport(req: Request): Promise<Response> {
   }
 }
 
-const BatchProviderImportSchema = z.object({
-  providers: z.array(CreateProviderSchema).min(1).max(100),
+const BatchProviderImportEnvelopeSchema = z.object({
+  providers: z.array(z.unknown()).min(1).max(100),
   activateFirst: z.boolean().optional(),
   stripLocalProxy: z.boolean().optional(),
 })
 
-function isLoopbackProxyUrl(rawUrl: string | undefined): boolean {
+function isLocalOrPrivateProxyUrl(rawUrl: string | undefined): boolean {
   if (!rawUrl?.trim()) return false
   try {
     const host = new URL(rawUrl.trim()).hostname.replace(/^\[/, '').replace(/\]$/, '').toLowerCase()
-    return host === 'localhost' || host === '::1' || host === '127.0.0.1' || host.startsWith('127.')
+    if (
+      host === 'localhost' ||
+      host === '::1' ||
+      host === '127.0.0.1' ||
+      host.startsWith('127.') ||
+      host.endsWith('.local') ||
+      host.startsWith('10.') ||
+      host.startsWith('192.168.') ||
+      host.startsWith('fc') ||
+      host.startsWith('fd') ||
+      host.startsWith('fe80:')
+    ) {
+      return true
+    }
+    const parts = host.split('.')
+    if (parts.length === 4) {
+      const first = Number(parts[0])
+      const second = Number(parts[1])
+      if (first === 172 && second >= 16 && second <= 31) return true
+    }
+    return false
   } catch {
     return false
   }
@@ -464,7 +484,7 @@ function normalizeProviderUrlKey(url: string): string {
 async function handleBatchProviderImport(req: Request): Promise<Response> {
   const body = await parseJsonBody(req)
   try {
-    const parsed = BatchProviderImportSchema.parse(body)
+    const parsed = BatchProviderImportEnvelopeSchema.parse(body)
     const { providers: existing, activeId } = await providerService.listProviders()
 
     const existingUrlNames = new Set(
@@ -478,8 +498,25 @@ async function handleBatchProviderImport(req: Request): Promise<Response> {
 
     const toImport: Array<z.infer<typeof CreateProviderSchema>> = []
     const skipped: Array<{ name: string; reason: string }> = []
+    const failed: Array<{ name: string; reason: string }> = []
 
-    for (const candidate of parsed.providers) {
+    for (let idx = 0; idx < parsed.providers.length; idx += 1) {
+      const rawCandidate = parsed.providers[idx]
+      const fallbackName =
+        rawCandidate && typeof rawCandidate === 'object' && typeof (rawCandidate as Record<string, unknown>).name === 'string'
+          ? String((rawCandidate as Record<string, unknown>).name).trim() || `provider#${idx + 1}`
+          : `provider#${idx + 1}`
+
+      const validated = CreateProviderSchema.safeParse(rawCandidate)
+      if (!validated.success) {
+        failed.push({
+          name: fallbackName,
+          reason: validated.error.issues.map((i) => `${i.path.join('.') || 'provider'}: ${i.message}`).join('; '),
+        })
+        continue
+      }
+
+      const candidate = validated.data
       const normalizedUrl = normalizeProviderUrlKey(candidate.baseUrl)
       const urlNameKey = `${normalizedUrl}::${candidate.name.trim().toLowerCase()}`
       const urlApiKey = candidate.apiKey.trim() ? `${normalizedUrl}::${candidate.apiKey.trim()}` : null
@@ -492,7 +529,7 @@ async function handleBatchProviderImport(req: Request): Promise<Response> {
       const sanitized =
         parsed.stripLocalProxy !== false &&
         candidate.proxy?.mode === 'manual' &&
-        isLoopbackProxyUrl(candidate.proxy.url)
+        isLocalOrPrivateProxyUrl(candidate.proxy.url)
           ? { ...candidate, proxy: { mode: 'follow_global' as const } }
           : candidate
 
@@ -501,7 +538,7 @@ async function handleBatchProviderImport(req: Request): Promise<Response> {
       toImport.push(sanitized)
     }
 
-    const imported = await providerService.importProviders(toImport)
+    const imported = toImport.length > 0 ? await providerService.importProviders(toImport) : []
     let activatedProviderId: string | null = activeId
     if (parsed.activateFirst && !activeId && imported[0]) {
       await providerService.activateProvider(imported[0].id)
@@ -511,6 +548,7 @@ async function handleBatchProviderImport(req: Request): Promise<Response> {
     return Response.json({
       imported,
       skipped,
+      failed,
       activeProviderId: activatedProviderId,
     }, { status: imported.length > 0 ? 201 : 200 })
   } catch (err) {
