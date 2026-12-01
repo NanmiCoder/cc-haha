@@ -5,6 +5,7 @@ import { TargetIcon } from '@/components/composite/TargetIcon'
 import { useWorkspaceFileOpenTargets } from '@/components/workspace/workspaceFileOpenTargets'
 import { useDismissable } from '@/hooks/useDismissable'
 import { useTranslation } from '../../i18n'
+import { AudioPreview } from '../workspace/surfaces/AudioPreview'
 import { CodeSurface } from '../workspace/surfaces/CodeSurface'
 import { DocumentSurface } from '../workspace/surfaces/document/DocumentSurface'
 import { isDocumentPreviewType } from '../workspace/surfaces/document/documentViewers'
@@ -12,6 +13,7 @@ import { ImagePreview } from '../workspace/surfaces/ImagePreview'
 import { MarkdownSurface } from '../workspace/surfaces/MarkdownSurface'
 import { OpenInSystemButton } from '../workspace/surfaces/OpenInSystemButton'
 import { PanelMessage } from '../workspace/surfaces/PanelMessage'
+import { VideoPreview } from '../workspace/surfaces/VideoPreview'
 import type { WorkspaceTextSelection } from '../workspace/surfaces/textSelection'
 import { WorkspaceFileOpenWith } from '../workspace/WorkspaceFileOpenWith'
 import { WorkspaceTreeSidebar } from '@/components/workbench/WorkspaceTreeSidebar'
@@ -183,7 +185,7 @@ export function WorkspaceFileTab({ sessionId, tab }: WorkspaceFileTabProps) {
   // outside the project as project-relative.
   const relativePath = (entry?.watchPath ?? (insideRoot ? normalizedPath.slice(rootPrefix.length) : normalizedPath)).replaceAll('\\', '/')
   const segments = relativePath ? relativePath.split('/').filter(Boolean) : []
-  const projectSegment = repoName && relativePath && !relativePath.startsWith('/') && !/^[A-Za-z]:/.test(relativePath) ? repoName : null
+  const projectSegment = repoName && relativePath && !isRootedLocalPath(relativePath) ? repoName : null
   const breadcrumbSegments = projectSegment ? [projectSegment, ...segments] : segments
   const absolutePath = resolveAbsoluteOpenPath(path, workDir ?? undefined)
   const fileOpen = useWorkspaceFileOpenTargets(path ? absolutePath : null)
@@ -325,6 +327,28 @@ export function WorkspaceFileTab({ sessionId, tab }: WorkspaceFileTabProps) {
               absolutePath={canOpenInSystem ? absolutePath : undefined}
               error={entry.error}
               initialView={savedView}
+            />
+          ) : entry.previewType === 'video' ? (
+            <VideoPreview
+              sessionId={sessionId}
+              path={path}
+              watchPath={entry.watchPath}
+              absolutePath={canOpenInSystem ? absolutePath : undefined}
+              size={entry.size}
+              version={entry.version}
+              mediaToken={entry.mediaToken}
+              onRetry={() => { void loadFile(sessionId, path, { force: true }) }}
+            />
+          ) : entry.previewType === 'audio' ? (
+            <AudioPreview
+              sessionId={sessionId}
+              path={path}
+              watchPath={entry.watchPath}
+              absolutePath={canOpenInSystem ? absolutePath : undefined}
+              size={entry.size}
+              version={entry.version}
+              mediaToken={entry.mediaToken}
+              onRetry={() => { void loadFile(sessionId, path, { force: true }) }}
             />
           ) : isDocumentPreviewType(entry.previewType) ? (
             <DocumentSurface

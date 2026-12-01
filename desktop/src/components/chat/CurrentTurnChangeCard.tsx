@@ -16,7 +16,15 @@ import { shouldOfferStaticHtmlPreview } from '../../lib/htmlPreviewPolicy'
 import { getServerBaseUrl } from '../../lib/desktopRuntime'
 import { useOpenTargetStore } from '../../stores/openTargetStore'
 import { workspaceOpen } from '../../lib/workspace/openTarget'
-import { isDelimitedTextFile, isWorkspaceDocumentFile, isWorkspacePreviewableFile } from '../../lib/fileCapabilities'
+import {
+  fileExtension,
+  isDelimitedTextFile,
+  isWorkspaceAudioFile,
+  isWorkspaceDocumentFile,
+  isWorkspaceImageFile,
+  isWorkspacePreviewableFile,
+  isWorkspaceVideoFile,
+} from '../../lib/fileCapabilities'
 import { openLocalFileWithSystem, reportOpenFailure } from '../../lib/systemFileOpen'
 import { useMobileViewport } from '../../hooks/useMobileViewport'
 import { isDesktopRuntime } from '../../lib/desktopRuntime'
@@ -113,11 +121,16 @@ export function CurrentTurnChangeCard({
       workspaceOpen.file(sessionId, fileEntry.displayPath, { origin })
       return
     }
-    // A document has no line diff: the turn's recorded change for it is empty, so
-    // the review view would open onto nothing. What was asked for is the document.
-    // Delimited text is the exception: it is a document to the viewer but still text
-    // to the checkpoint, so its diff is real.
-    if (isWorkspaceDocumentFile(fileEntry.displayPath) && !isDelimitedTextFile(fileEntry.displayPath)) {
+    // Binary documents, raster images, videos, and audio have no line diff: the
+    // turn's recorded diff for them is empty, so open the file preview directly.
+    // Delimited text (.csv/.tsv) and .svg stay text-diffable in the review view.
+    const isBinaryRasterImage = isWorkspaceImageFile(fileEntry.displayPath) && fileExtension(fileEntry.displayPath) !== 'svg'
+    if (
+      (isWorkspaceDocumentFile(fileEntry.displayPath) && !isDelimitedTextFile(fileEntry.displayPath))
+      || isBinaryRasterImage
+      || isWorkspaceVideoFile(fileEntry.displayPath)
+      || isWorkspaceAudioFile(fileEntry.displayPath)
+    ) {
       workspaceOpen.file(sessionId, fileEntry.displayPath, { origin })
       return
     }

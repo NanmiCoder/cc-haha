@@ -457,6 +457,27 @@ describe('CurrentTurnChangeCard – a document the workspace can draw', () => {
     expect(openSystemFileSpy).not.toHaveBeenCalled()
   })
 
+  it.each(['out/cover.png', 'out/demo.mp4', 'out/voiceover.wav'])(
+    'opens changed media (%s) directly in file preview rather than an empty binary diff',
+    (relative) => {
+      renderExpandedCard([`/w/proj/${relative}`])
+
+      fireEvent.click(screen.getByRole('button', { name: /turnChangesOpenInWorkspaceAria/ }))
+
+      expect(openPreviewSpy).toHaveBeenCalledWith('s1', relative, 'file', expect.objectContaining({ sourceTurnKey: 'msg-1' }))
+      expect(reviewOpenSpy).not.toHaveBeenCalled()
+      expect(openSystemFileSpy).not.toHaveBeenCalled()
+    },
+  )
+
+  it('keeps SVG images on the review diff since SVG is text', () => {
+    renderExpandedCard(['/w/proj/assets/logo.svg'])
+
+    fireEvent.click(screen.getByRole('button', { name: /turnChangesOpenInWorkspaceAria/ }))
+
+    expect(reviewOpenSpy).toHaveBeenCalledWith('s1', expect.objectContaining({ path: 'assets/logo.svg' }))
+  })
+
   it('labels the row as opening in the workspace, not as handing the file to another app', () => {
     renderExpandedCard(['/w/proj/out/thesis.pdf'])
 

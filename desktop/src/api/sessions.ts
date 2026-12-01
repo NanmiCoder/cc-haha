@@ -370,9 +370,10 @@ export type WorkspaceReadFileResult = {
   /**
    * `text` and `image` carry their payload in this response. A document type is
    * metadata only — its bytes are fetched separately, so a watcher reload never
-   * re-downloads a large file as JSON.
+   * re-downloads a large file as JSON. `video` and `audio` are metadata only
+   * and stream via byte-range HTTP routes.
    */
-  previewType?: 'text' | 'image' | WorkspaceDocumentPreviewType
+  previewType?: 'text' | 'image' | 'video' | 'audio' | WorkspaceDocumentPreviewType
   content?: string
   dataUrl?: string
   mimeType?: string
@@ -380,8 +381,10 @@ export type WorkspaceReadFileResult = {
   size: number
   truncated?: boolean
   readBytes?: number
-  /** Document types only: changes whenever the bytes may have changed. */
+  /** Document/media types only: changes whenever the bytes may have changed. */
   version?: string
+  /** Video/audio only: short-lived single-file grant for HTTP byte-range streaming. */
+  mediaToken?: string
   error?: string
 }
 

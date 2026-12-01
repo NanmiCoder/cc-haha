@@ -31,6 +31,7 @@ const MAIN_RENDERER_MEDIA_PATHS = [
 const MAIN_RENDERER_MEDIA_PREFIXES = [
   '/api/open-targets/icons/',
   '/preview-fs/',
+  '/local-file/',
 ]
 
 function sameOrigin(left: string, right: string): boolean {

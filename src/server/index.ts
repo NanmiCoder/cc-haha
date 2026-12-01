@@ -33,6 +33,7 @@ import { handleHahaOAuthCallback } from './api/haha-oauth.js'
 import { handleHahaOpenAIOAuthCallback } from './api/haha-openai-oauth.js'
 import { handlePreviewFs } from './api/previewFs.js'
 import { handleLocalFile } from './api/localFile.js'
+import { lookupWorkspaceMediaGrant } from './services/workspaceMediaGrant.js'
 import { sessionService } from './services/sessionService.js'
 import { localIndexCoordinator } from './services/localIndex/coordinator.js'
 import { searchContentCoordinator } from './services/localIndex/searchContentCoordinator.js'
@@ -732,13 +733,34 @@ export function startServer(port = PORT, host = HOST) {
             candidateOrigin === h5PublicOrigin ||
             await h5AccessService.isOriginAllowed(candidateOrigin),
         })
-        const authRequired = shouldRequireH5Token({
+        const previewFsSessionId = url.pathname.startsWith('/preview-fs/')
+          ? (() => {
+              const rest = url.pathname.slice('/preview-fs/'.length)
+              const slash = rest.indexOf('/')
+              if (slash <= 0) return null
+              try {
+                return decodeURIComponent(rest.slice(0, slash))
+              } catch {
+                return null
+              }
+            })()
+          : null
+        const workspaceMediaGrant =
+          (req.method === 'GET' || req.method === 'HEAD')
+            ? url.pathname.startsWith('/preview-fs/') && previewFsSessionId
+              ? lookupWorkspaceMediaGrant(url.searchParams.get('mt'), 'preview-fs', previewFsSessionId)
+              : url.pathname.startsWith('/local-file/')
+                ? lookupWorkspaceMediaGrant(url.searchParams.get('mt'), 'local-file')
+                : null
+            : null
+
+        const authRequired = !workspaceMediaGrant && shouldRequireH5Token({
           request: req,
           url,
           h5Enabled: h5Settings.enabled,
           context: h5RequestContext,
         })
-        const h5AccessDisabledBlocked = !isRemoteDesktopPreflight && shouldBlockDisabledH5Access({
+        const h5AccessDisabledBlocked = !isRemoteDesktopPreflight && !workspaceMediaGrant && shouldBlockDisabledH5Access({
           request: req,
           url,
           h5Enabled: h5Settings.enabled,
@@ -906,7 +928,7 @@ export function startServer(port = PORT, host = HOST) {
             if (authError) {
               return withCors(authError, cors)
             }
-          } else if (forceAuth) {
+          } else if (forceAuth && !workspaceMediaGrant) {
             const authError = await requireAuth(req)
             if (authError) {
               return withCors(authError, cors)
@@ -920,6 +942,9 @@ export function startServer(port = PORT, host = HOST) {
               (await sessionService.getSessionWorkDir(sessionId)) ||
               null,
             req.headers,
+            workspaceMediaGrant
+              ? { requiredCanonicalPath: workspaceMediaGrant.canonicalPath }
+              : undefined,
           )
           return withCors(response, cors)
         }
@@ -937,14 +962,20 @@ export function startServer(port = PORT, host = HOST) {
             if (authError) {
               return withCors(authError, cors)
             }
-          } else if (forceAuth) {
+          } else if (forceAuth && !workspaceMediaGrant) {
             const authError = await requireAuth(req)
             if (authError) {
               return withCors(authError, cors)
             }
           }
 
-          const response = await handleLocalFile(url, req.headers)
+          const response = await handleLocalFile(
+            url,
+            req.headers,
+            workspaceMediaGrant
+              ? { requiredCanonicalPath: workspaceMediaGrant.canonicalPath }
+              : undefined,
+          )
           return withCors(response, cors)
         }
 

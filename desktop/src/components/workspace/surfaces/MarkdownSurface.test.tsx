@@ -1,8 +1,14 @@
 import '@testing-library/jest-dom/vitest'
-import { act, fireEvent, render, screen } from '@testing-library/react'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { sessionsApi } from '@/api/sessions'
+import { resetWorkspaceFileStatsForTests } from '@/lib/workspaceFileStats'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { MarkdownSurface } from './MarkdownSurface'
+
+const openPreviewLink = vi.hoisted(() => vi.fn(() => true))
+vi.mock('@/lib/openPreviewLink', () => ({ openPreviewLink }))
+const statWorkspaceFiles = vi.spyOn(sessionsApi, 'statWorkspaceFiles')
 
 function renderSurface(props: Partial<Parameters<typeof MarkdownSurface>[0]> = {}) {
   return render(
@@ -23,6 +29,15 @@ function imageSources(container: HTMLElement) {
 describe('MarkdownSurface', () => {
   beforeEach(() => {
     useSettingsStore.setState({ locale: 'en' })
+    openPreviewLink.mockClear()
+    resetWorkspaceFileStatsForTests()
+    statWorkspaceFiles.mockReset().mockImplementation(async (_sessionId, paths) => ({
+      files: paths.map((path) => ({ path, state: 'file' as const })),
+    }))
+  })
+
+  afterEach(() => {
+    resetWorkspaceFileStatsForTests()
   })
 
   it('resolves a relative image against the document directory instead of leaving it raw', () => {
@@ -145,5 +160,36 @@ describe('MarkdownSurface', () => {
     })
 
     expect(screen.queryByRole('button', { name: 'Add to chat' })).not.toBeInTheDocument()
+  })
+
+  it('routes clicked relative links (including query/fragment suffixes) against the document directory', async () => {
+    renderSurface({
+      value: '[final video](../outputs/demo.mp4#t=5) and [cover](img/hero.png?v=1)',
+      path: 'docs/guide.md',
+    })
+
+    fireEvent.click(screen.getByRole('link', { name: 'final video' }))
+    expect(openPreviewLink).toHaveBeenCalledWith('outputs/demo.mp4', 'session-1')
+
+    fireEvent.click(screen.getByRole('link', { name: 'cover' }))
+    await waitFor(() => expect(openPreviewLink).toHaveBeenCalledWith('docs/img/hero.png', 'session-1'))
+  })
+
+  it('resolves repo-root inline code paths in nested docs and does not link missing example names', async () => {
+    statWorkspaceFiles.mockImplementation(async (_sessionId, paths) => ({
+      files: paths.map((candidate) => ({
+        path: candidate,
+        state: candidate === 'src/server/index.ts' ? 'file' as const : 'missing' as const,
+      })),
+    }))
+    renderSurface({
+      value: 'See `src/server/index.ts:42` and example `missing.ts`.',
+      path: 'docs/guide.md',
+    })
+
+    const link = await screen.findByRole('link', { name: 'src/server/index.ts:42' })
+    fireEvent.click(link)
+    await waitFor(() => expect(openPreviewLink).toHaveBeenCalledWith({ path: 'src/server/index.ts', line: 42 }, 'session-1'))
+    expect(screen.queryByRole('link', { name: 'missing.ts' })).toBeNull()
   })
 })
