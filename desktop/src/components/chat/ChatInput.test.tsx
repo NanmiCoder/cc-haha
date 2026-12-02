@@ -1753,7 +1753,7 @@ describe('ChatInput file mentions', () => {
     expect(stop).not.toBeDisabled()
   })
 
-  it.each(['local_agent', 'remote_agent'])('keeps Run available alongside Stop for an idle session with a running %s', (taskType) => {
+  it.each(['local_agent', 'remote_agent'])('switches between Stop and Run in place for an idle session with a running %s', (taskType) => {
     useChatStore.setState({
       sessions: {
         ...useChatStore.getState().sessions,
@@ -1775,17 +1775,23 @@ describe('ChatInput file mentions', () => {
 
     render(<ChatInput compact />)
 
+    // Empty draft while a background agent runs: single Stop key (no second button beside it).
+    const stop = screen.getByRole('button', { name: 'Stop' })
+    expect(stop).not.toBeDisabled()
+    expect(screen.queryByRole('button', { name: 'Run' })).not.toBeInTheDocument()
+
+    fireEvent.click(stop)
+    expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, { type: 'stop_generation' })
+
+    // Typing swaps the single key to Run instead of showing both Stop and Run side by side.
     setComposerText('continue while the agent runs', 29)
 
     const run = screen.getByRole('button', { name: 'Run' })
-    const stop = screen.getByRole('button', { name: 'Stop' })
     expect(run).not.toBeDisabled()
-    expect(stop).not.toBeDisabled()
+    expect(screen.queryByRole('button', { name: 'Stop' })).not.toBeInTheDocument()
 
-    fireEvent.click(stop)
     fireEvent.click(run)
 
-    expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, { type: 'stop_generation' })
     expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, {
       type: 'user_message',
       content: 'continue while the agent runs',
@@ -1808,12 +1814,13 @@ describe('ChatInput file mentions', () => {
     expect(screen.queryByRole('button', { name: 'Stop' })).not.toBeInTheDocument()
 
     act(() => { useTeamPlanStore.setState({ bySession: { [sessionId]: entry } }) })
-    expect(screen.getByRole('button', { name: 'Run' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Run' })).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Stop' }))
     expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, { type: 'stop_generation' })
 
     act(() => { useTeamPlanStore.setState({ bySession: { [sessionId]: { ...entry, plan: { ...plan, state: 'interrupted' } } } }) })
     expect(screen.queryByRole('button', { name: 'Stop' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Run' })).toBeInTheDocument()
   })
 
   it('stops offering Stop once Stop has paused every member of a running team', () => {
@@ -4700,18 +4707,27 @@ describe('ChatInput file mentions', () => {
     expect(stopOnly).toHaveClass('control-bevel-cta', 'h-9', 'w-9', 'rounded-[var(--radius-key)]')
     expect(screen.queryByRole('button', { name: 'Run' })).not.toBeInTheDocument()
 
-    // Typing mid-turn exposes the Queue/Send key beside Stop.
+    // Typing mid-turn morphs the single key into Queue/Send instead of showing two buttons.
     setComposerText('follow-up steer', 15)
     const queueBtn = screen.getByRole('button', { name: 'Run' })
     expect(queueBtn).toHaveClass('control-bevel-cta', 'v6c-send-btn', 'h-9', 'w-9', 'rounded-[var(--radius-key)]')
-    expect(screen.getByRole('button', { name: 'Stop' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Stop' })).not.toBeInTheDocument()
 
-    // Clicking Queue docks the message into the top `.composer-seam-above` banner outside the panel.
-    fireEvent.click(queueBtn)
+    // Clearing the draft switches the single key straight back to Stop.
+    setComposerText('', 0)
+    expect(screen.getByRole('button', { name: 'Stop' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Run' })).not.toBeInTheDocument()
+
+    // Re-typing and clicking Queue docks the message into the top `.composer-seam-above` banner
+    // and returns the single key to Stop once the draft clears.
+    setComposerText('follow-up steer', 15)
+    fireEvent.click(screen.getByRole('button', { name: 'Run' }))
     const banner = await screen.findByTestId('pending-user-message-list')
     expect(banner).toHaveClass('surface-glass', 'composer-seam-above', 'rounded-t-[var(--radius-2xl)]')
     expect(screen.getByTestId('chat-input-panel')).not.toContainElement(banner)
     expect(banner).toHaveTextContent('follow-up steer')
+    expect(screen.getByRole('button', { name: 'Stop' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Run' })).not.toBeInTheDocument()
   })
 
   it('locks ModelSelector to Antigravity, limits permission modes, and uses authoritative slashCommands on Antigravity sessions', async () => {

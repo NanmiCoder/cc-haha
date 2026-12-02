@@ -577,6 +577,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     !isPreparingTurn &&
     (!showLaunchControls || launchReady || !!pendingSlashUiAction) &&
     (input.trim().length > 0 || (!isMemberSession && (attachments.length > 0 || hasWorkspaceReferences)))
+  const showStopAction = stopOffer !== null && (!canSubmit || isMemberSession || questionPending)
   const composerAttachments = useMemo(
     () => [
       ...attachments,
@@ -2413,33 +2414,19 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
                   mobile={isMobileComposer}
                 />
               )}
-              {stopOffer === 'background' || (stopOffer === 'turn' && canSubmit && !isMemberSession) ? (
-                // Stopping background work, or stopping a running turn while a
-                // follow-up message is ready to queue: 36px 11px-radius stop key beside the primary CTA.
-                <Button
-                  variant="primary"
-                  size="md"
-                  shape="key"
-                  onClick={() => stopGeneration(activeTabId!)}
-                  aria-label={t('common.stop')}
-                  title={t('chat.stopTitle')}
-                  className={`shrink-0 hover:bg-[var(--color-error)] hover:text-[var(--color-on-error)] ${isMobileComposer ? 'h-11 w-11' : ''}`}
-                  icon={<Square data-icon="stop" size={isMobileComposer ? 12 : 11} strokeWidth={1.75} fill="currentColor" aria-hidden="true" />}
-                />
-              ) : null}
-              {/* Morphing 36px 11px-radius V6C send key (44px on mobile touch): switches cleanly
-                  between Send (up-arrow, sculptural `.v6c-send-btn`), Queue/Steer (when a turn is
-                  running and draft is ready), and Stop (ink key turning destructive on hover when
-                  a turn is running with empty draft). */}
+              {/* Single morphing 36px 11px-radius V6C action key (44px on mobile touch):
+                  switches in place between Stop (while a turn or background work is active
+                  and no draft is ready) and Send/Queue (once a draft or attachment is ready),
+                  never rendering two action keys side by side. */}
               <Button
-                variant={stopOffer === 'turn' && (!canSubmit || isMemberSession) ? 'primary' : 'accent'}
+                variant={showStopAction ? 'primary' : 'accent'}
                 size="md"
                 shape="key"
-                onClick={stopOffer === 'turn' && (!canSubmit || isMemberSession) ? () => stopGeneration(activeTabId!) : handleSubmit}
-                disabled={stopOffer === 'turn' && (!canSubmit || isMemberSession) ? false : !canSubmit}
-                aria-label={stopOffer === 'turn' && (!canSubmit || isMemberSession) ? t('common.stop') : isMemberSession ? t('common.send') : t('common.run')}
+                onClick={showStopAction ? () => stopGeneration(activeTabId!) : handleSubmit}
+                disabled={showStopAction ? false : !canSubmit}
+                aria-label={showStopAction ? t('common.stop') : isMemberSession ? t('common.send') : t('common.run')}
                 title={
-                  stopOffer === 'turn' && (!canSubmit || isMemberSession)
+                  showStopAction
                     ? t('chat.stopTitle')
                     : isMemberSession
                       ? t('common.send')
@@ -2448,11 +2435,11 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
                 // 44px on touch is the platform minimum for a primary target;
                 // the desktop key sits at 36×36 (`size="md" shape="key"`).
                 className={`shrink-0 ${
-                  stopOffer === 'turn' && (!canSubmit || isMemberSession)
+                  showStopAction
                     ? 'hover:bg-[var(--color-error)] hover:text-[var(--color-on-error)]'
                     : ''
                 } ${isMobileComposer ? 'h-11 w-11' : ''}`}
-                icon={stopOffer === 'turn' && (!canSubmit || isMemberSession)
+                icon={showStopAction
                   ? <Square data-icon="stop" size={isMobileComposer ? 12 : 11} strokeWidth={1.75} fill="currentColor" aria-hidden="true" />
                   : <ArrowUp data-icon="send" size={isMobileComposer ? 18 : 16} strokeWidth={1.75} aria-hidden="true" />}
               />
