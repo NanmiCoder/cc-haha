@@ -3878,7 +3878,7 @@ describe('ProviderService', () => {
       }
     })
 
-    test.each([180_000, 14_400_000, 21_600_000])('should use the configured network timeout for provider tests (%i ms)', async timeoutMs => {
+    test.each([180_000, 14_400_000, 21_600_000])('should cap provider tests at 15s regardless of the configured network timeout (%i ms)', async timeoutMs => {
       await fs.writeFile(
         path.join(tmpDir, 'settings.json'),
         JSON.stringify({
@@ -3917,7 +3917,7 @@ describe('ProviderService', () => {
           apiFormat: 'anthropic',
         })
 
-        expect(timeoutCalls).toEqual([timeoutMs])
+        expect(timeoutCalls).toEqual([15_000])
       } finally {
         AbortSignal.timeout = originalTimeout
         globalThis.fetch = originalFetch
