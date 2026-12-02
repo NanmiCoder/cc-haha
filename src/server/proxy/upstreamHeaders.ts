@@ -12,10 +12,35 @@
  * ships with the app version and needs no migration or edit-form control.
  */
 
-import { getCcHahaVersion } from '../../utils/userAgent.js'
+import { CLAUDE_CODE_SYSPROMPT_PREFIX } from '../../constants/claudeCodeCompatibility.js'
+import { getCcHahaVersion, getClaudeCliUserAgent } from '../../utils/userAgent.js'
 
 export const UPSTREAM_SESSION_ID_PLACEHOLDER = '$SESSION_ID'
 export const UPSTREAM_VERSION_PLACEHOLDER = '$VERSION'
+
+/**
+ * The client identity the CLI itself sends with every model request.
+ *
+ * "Test connection" and "fetch models" go straight to the upstream, so without
+ * it they arrive as `Bun/x.y.z`. A gateway that only serves programming clients
+ * (xingchiapi, agentrouter) refuses that with 403 while chat, which the CLI
+ * sends, works fine. A preset's own headers are applied on top of these.
+ */
+export function probeClientHeaders(): Record<string, string> {
+  return { 'User-Agent': getClaudeCliUserAgent(), 'x-app': 'cli' }
+}
+
+/**
+ * The system block that names the CLI as the client, as the head of a real
+ * request's system prompt does. xingchiapi's Claude models check the body for
+ * it too: a `claude-cli/` User-Agent alone is still refused (2026-12-01). Only
+ * this plain prefix is sent — the billing attribution block that precedes it
+ * in a real request carries a per-request client-verification token that a
+ * probe has no business inventing.
+ */
+export function probeSystemBlocks(): Array<{ type: 'text'; text: string }> {
+  return [{ type: 'text', text: CLAUDE_CODE_SYSPROMPT_PREFIX }]
+}
 
 /**
  * Headers a preset must never set: they describe the proxy↔upstream hop's

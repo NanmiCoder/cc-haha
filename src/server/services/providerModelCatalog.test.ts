@@ -718,6 +718,22 @@ describe('fetchProviderModels', () => {
     expect(authHeaderOf(calls[0]!)).toBeNull()
   })
 
+  test('sends the CLI client identity on the model catalog request', async () => {
+    stubFetchSequence([() => jsonResponse({ data: [{ id: 'model-a' }] })])
+
+    const result = await fetchProviderModels({
+      baseUrl: 'https://api.example.com',
+      apiKey: 'sk-test-key-123456',
+      apiFormat: 'openai_chat',
+    })
+
+    expect(result.ok).toBe(true)
+    const headers = new Headers(calls[0]!.init?.headers)
+    expect(headers.get('user-agent')).toMatch(/^claude-cli\//)
+    expect(headers.get('x-app')).toBe('cli')
+    expect(headers.get('authorization')).toBe('Bearer sk-test-key-123456')
+  })
+
   test('derives Vertex AI publisher model catalog URLs for bare aiplatform roots and supports ambient AWS credentials', async () => {
     expect(buildModelsUrlCandidates('https://aiplatform.googleapis.com', { apiFormat: 'google_vertex' })).toEqual([
       'https://aiplatform.googleapis.com/v1beta1/publishers/google/models',
