@@ -391,6 +391,32 @@ describe('fetchProviderModels', () => {
     expect(authHeaderOf(calls[0])).toBe('Bearer sk-or-offline-fixture')
   })
 
+  test('discovers dotted Claude model ids from the ModelGo preset root', async () => {
+    const preset = PROVIDER_PRESETS.find((candidate) => candidate.id === 'modelgo')!
+    stubFetchSequence([() => jsonResponse({
+      object: 'list',
+      data: [
+        { id: 'claude-sonnet-5.5', object: 'model' },
+        { id: 'claude-opus-5.5', object: 'model' },
+        { id: 'claude-fable-5.2', object: 'model' },
+      ],
+    })])
+
+    const result = await fetchProviderModels({ baseUrl: preset.baseUrl, apiKey: 'mgk_offline_fixture' })
+
+    expect(result).toEqual({
+      ok: true,
+      models: [
+        { id: 'claude-fable-5.2' },
+        { id: 'claude-opus-5.5' },
+        { id: 'claude-sonnet-5.5' },
+      ],
+      endpoint: 'https://api.modelgo.ai/v1/models',
+    })
+    expect(calls[0].url).toBe('https://api.modelgo.ai/v1/models')
+    expect(authHeaderOf(calls[0])).toBe('Bearer mgk_offline_fixture')
+  })
+
   test('accepts models[]/items[]/bare arrays and string entries', async () => {
     const payloads: unknown[] = [
       { models: ['b-model', 'a-model'] },

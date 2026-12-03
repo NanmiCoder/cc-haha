@@ -37,6 +37,7 @@ import {
 } from 'lucide-react'
 import aruhubLogo from '../../../../docs/images/sponsors/aruhub-logo.png'
 import modelflareLogo from '../../../../docs/images/sponsors/modelflare-logo.png'
+import modelgoLogo from '../../../../docs/images/sponsors/modelgo-logo.svg'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { useProviderStore } from '../../stores/providerStore'
 import { useUIStore } from '../../stores/uiStore'
@@ -100,6 +101,7 @@ import { cx } from '@/lib/cx'
 const SPONSOR_LOGOS: Record<string, string> = {
   aruhub: aruhubLogo,
   modelflare: modelflareLogo,
+  modelgo: modelgoLogo,
 }
 
 /** Section label inside the provider dialog — the same 13px label as a settings section. */
