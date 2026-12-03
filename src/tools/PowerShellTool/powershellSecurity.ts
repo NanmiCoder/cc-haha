@@ -24,6 +24,7 @@ import {
   getAllCommands,
   getVariablesByScope,
   hasCommandNamed,
+  stripPowerShellOuterQuotes,
 } from '../../utils/powershell/parser.js'
 import { isClmAllowedType } from './clmTypes.js'
 
@@ -585,7 +586,10 @@ function checkStartProcess(
         const kids = cmd.children[i]
         if (!kids) continue
         for (const child of kids) {
-          if (child.text.replace(/['"`\s]/g, '').toLowerCase() === 'runas') {
+          if (
+            child.text.replace(/['"\u2018-\u201E`\s]/g, '').toLowerCase() ===
+            'runas'
+          ) {
             return {
               behavior: 'ask',
               message: 'Command requests elevated privileges',
@@ -598,7 +602,7 @@ function checkStartProcess(
       cmd.args.some(a => {
         // Strip backticks before matching (bug #14 / review nit #2)
         const clean = a.replace(/`/g, '')
-        return /^[-\u2013\u2014\u2015/]v[a-z]*:['"` ]*runas['"` ]*$/i.test(
+        return /^[-\u2013\u2014\u2015/]v[a-z]*:['"\u2018-\u201E` ]*runas['"\u2018-\u201E` ]*$/i.test(
           clean,
         )
       })
@@ -619,7 +623,7 @@ function checkStartProcess(
     // result is ask not reject, and correctly parsing Start-Process parameter
     // binding is fragile. Strip quotes the parser may have preserved.
     for (const arg of cmd.args) {
-      const stripped = arg.replace(/^['"]|['"]$/g, '')
+      const stripped = stripPowerShellOuterQuotes(arg)
       if (isPowerShellExecutable(stripped)) {
         return {
           behavior: 'ask',
