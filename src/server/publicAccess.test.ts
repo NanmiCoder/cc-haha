@@ -172,6 +172,18 @@ describe('public transport boundary', () => {
       expect(response.ok).toBe(true)
     }
     expect(calls).toEqual([['network', { attemptId }], ['verify', { attemptId }], ['network', {}]])
+
+    // Opt-in quiet flag on /verify is forwarded for low-frequency liveness probes only when explicitly true.
+    calls.length = 0
+    for (const body of [{ quiet: true }, { quiet: false }, { quiet: 'yes' }]) {
+      const response = await f.service.control(new Request('http://localhost/api/public-access/verify', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer fixture-process-credential', 'Content-Type': 'application/json', 'X-CC-Haha-Connection-Attempt': attemptId },
+        body: JSON.stringify(body),
+      }))
+      expect(response.ok).toBe(true)
+    }
+    expect(calls).toEqual([['verify', { attemptId, quiet: true }], ['verify', { attemptId }], ['verify', { attemptId }]])
   })
   test('custom tunnels use the requested fixed port across restarts without changing device credentials', async () => {
     const f = fixture()

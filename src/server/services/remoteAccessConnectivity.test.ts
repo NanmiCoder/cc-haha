@@ -90,4 +90,27 @@ describe('remote access connectivity', () => {
     expect(await verifyRemoteAccessGateway('http://phone.example.test', 'fixture', { settings: direct, fetch: (async () => { called = true; return Response.json({}) }) as typeof fetch })).toBe(false)
     expect(called).toBe(false)
   })
+
+  test('quiet mode suppresses routine healthy diagnostics while still recording probe failures', async () => {
+    const events: DiagnosticEventInput[] = []
+    const attemptId = '81d5559c-a61e-4871-a185-4e7aaf02c693'
+    expect(await verifyRemoteAccessGateway('https://phone.example.test', 'fixture-gateway', {
+      settings: direct,
+      attemptId,
+      quiet: true,
+      fetch: (async () => Response.json({ status: 'ok', gatewayId: 'fixture-gateway' })) as typeof fetch,
+      recordDiagnostic: input => { events.push(input) },
+    })).toBe(true)
+    expect(events).toEqual([])
+
+    expect(await verifyRemoteAccessGateway('https://phone.example.test', 'fixture-gateway', {
+      settings: direct,
+      attemptId,
+      quiet: true,
+      fetch: (async () => new Response('Bad Gateway', { status: 502 })) as typeof fetch,
+      recordDiagnostic: input => { events.push(input) },
+    })).toBe(false)
+    expect(events).toHaveLength(1)
+    expect(events[0]?.details).toMatchObject({ attemptId, stage: 'gateway_response', outcome: 'failed', reason: 'http_status', status: 502 })
+  })
 })

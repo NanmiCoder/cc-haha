@@ -482,7 +482,9 @@ export class PublicAccessServer {
       if (route === 'origin' && request.method === 'PUT') { this.setOrigin(input.publicUrl); return json(this.status()) }
       if (route === 'verify' && request.method === 'POST') {
         if (!this.server || !this.publicUrl || !this.gatewayId || !this.deps.verifyGateway) return json({ ok: false })
-        return json({ ok: await this.deps.verifyGateway(this.publicUrl, this.gatewayId, remoteAccessDiagnosticContext(request)) })
+        const context = remoteAccessDiagnosticContext(request)
+        if (input.quiet === true) context.quiet = true
+        return json({ ok: await this.deps.verifyGateway(this.publicUrl, this.gatewayId, context) })
       }
       if (route === 'disable' && request.method === 'POST') return json(this.disable({ restart: input.reason === 'restart' }))
       if (route === 'pairing' && request.method === 'POST') {
