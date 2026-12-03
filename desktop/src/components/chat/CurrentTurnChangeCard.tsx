@@ -27,6 +27,7 @@ import {
 } from '../../lib/fileCapabilities'
 import { openLocalFileWithSystem, reportOpenFailure } from '../../lib/systemFileOpen'
 import { useMobileViewport } from '../../hooks/useMobileViewport'
+import { useScrollEdgeFade } from '@/hooks/useScrollEdgeFade'
 import { isDesktopRuntime } from '../../lib/desktopRuntime'
 import { MobileTurnDiffSheet } from './MobileTurnDiffSheet'
 
@@ -73,6 +74,7 @@ export function CurrentTurnChangeCard({
   // change to it opens full height in a sheet instead.
   const isMobile = useMobileViewport() && !isDesktopRuntime()
   const [diffPath, setDiffPath] = useState<string | null>(null)
+  const filesScrollFade = useScrollEdgeFade<HTMLDivElement>()
 
   const files = useMemo<ChangedFileEntry[]>(
     () => checkpoint.code.filesChanged
@@ -264,7 +266,7 @@ export function CurrentTurnChangeCard({
       )}
 
       <div id={filesId} hidden={!expanded}>
-        {expanded && <div className="scrollbar-autohide scroll-edge-fade max-h-[320px] overflow-y-auto border-t border-[var(--color-border)] py-1">
+        {expanded && <div ref={filesScrollFade.ref} {...filesScrollFade.fadeProps} className="scrollbar-autohide scroll-edge-fade max-h-[320px] overflow-y-auto border-t border-[var(--color-border)] py-1">
           {visibleFiles.map((fileEntry) => {
             const fileName = fileEntry.displayPath.split('/').pop() || fileEntry.displayPath
             const directory = fileEntry.displayPath.slice(0, fileEntry.displayPath.length - fileName.length)

@@ -33,6 +33,7 @@ import { IconButton } from '@/components/ui/IconButton'
 import { Modal } from '@/components/ui/Modal'
 import { useTranslation } from '../../i18n'
 import type { TranslationKey } from '../../i18n'
+import { useScrollEdgeFade } from '@/hooks/useScrollEdgeFade'
 import { SETTINGS_TAB_ID, useTabStore } from '../../stores/tabStore'
 import { listPendingPermissions, useChatStore } from '../../stores/chatStore'
 import { useUIStore } from '../../stores/uiStore'
@@ -754,6 +755,7 @@ function AgentCallCard({
 }) {
   const [expanded, setExpanded] = useState(false)
   const [previewOpen, setPreviewOpen] = useState(false)
+  const previewScrollFade = useScrollEdgeFade<HTMLDivElement>()
   const t = useTranslation()
   const workspaceSessionId = sessionId ? resolveWorkspaceSessionId(sessionId) : undefined
   const workDir = useWorkspaceContentStore((s) => (
@@ -1018,7 +1020,11 @@ function AgentCallCard({
         title={description || t('agentStatus.resultTitle')}
         width={900}
       >
-        <div className="scrollbar-autohide scroll-edge-fade max-h-[70vh] overflow-y-auto">
+        <div
+          ref={previewScrollFade.ref}
+          {...previewScrollFade.fadeProps}
+          className="scrollbar-autohide scroll-edge-fade max-h-[70vh] overflow-y-auto"
+        >
           <MarkdownRenderer
             content={previewText || errorText}
             resolveImageSrc={resolvePreviewImageSrc}

@@ -155,4 +155,73 @@ describe('ThinkingBlock', () => {
     const second = render(<ThinkingBlock content={content} disclosureKey="think-1" />)
     expect(second.container.querySelector('[data-thinking-content="expanded"]')).not.toBeNull()
   })
+
+  it('keeps edge-fade off for non-overflowing thinking content and tracks scroll position when overflowing (#2084)', () => {
+    const { container } = render(<ThinkingBlock content={'Short thought line one\nShort thought line two'} />)
+    fireEvent.click(screen.getByRole('button'))
+    const expandedBody = container.querySelector<HTMLElement>('[data-thinking-content="expanded"]')!
+    expect(expandedBody).toHaveClass('codex-edge-fade', 'max-h-[8.75rem]')
+    expect(expandedBody).toHaveAttribute('data-fade-top', 'false')
+    expect(expandedBody).toHaveAttribute('data-fade-bottom', 'false')
+
+    let scrollTop = 0
+    Object.defineProperty(expandedBody, 'clientHeight', { configurable: true, get: () => 140 })
+    Object.defineProperty(expandedBody, 'scrollHeight', { configurable: true, get: () => 400 })
+    Object.defineProperty(expandedBody, 'scrollTop', {
+      configurable: true,
+      get: () => scrollTop,
+      set: (value: number) => { scrollTop = value },
+    })
+
+    fireEvent.scroll(expandedBody)
+    expect(expandedBody).toHaveAttribute('data-fade-top', 'false')
+    expect(expandedBody).toHaveAttribute('data-fade-bottom', 'true')
+
+    scrollTop = 100
+    fireEvent.scroll(expandedBody)
+    expect(expandedBody).toHaveAttribute('data-fade-top', 'true')
+    expect(expandedBody).toHaveAttribute('data-fade-bottom', 'true')
+
+    scrollTop = 260
+    fireEvent.scroll(expandedBody)
+    expect(expandedBody).toHaveAttribute('data-fade-top', 'true')
+    expect(expandedBody).toHaveAttribute('data-fade-bottom', 'false')
+  })
+
+  it('pins streaming thinking to the bottom before syncing fade so data-fade-bottom never flickers true (#2084)', () => {
+    const { container, rerender } = render(<ThinkingBlock content="Step 1: inspect" isActive />)
+    fireEvent.click(screen.getByRole('button'))
+    const expandedBody = container.querySelector<HTMLElement>('[data-thinking-content="expanded"]')!
+
+    let scrollHeight = 200
+    let scrollTop = 60
+    Object.defineProperty(expandedBody, 'clientHeight', { configurable: true, get: () => 140 })
+    Object.defineProperty(expandedBody, 'scrollHeight', { configurable: true, get: () => scrollHeight })
+    Object.defineProperty(expandedBody, 'scrollTop', {
+      configurable: true,
+      get: () => scrollTop,
+      set: (value: number) => { scrollTop = value },
+    })
+
+    const observedFadeBottomValues: Array<string | null> = []
+    const origSetAttribute = expandedBody.setAttribute.bind(expandedBody)
+    expandedBody.setAttribute = (name: string, value: string) => {
+      if (name === 'data-fade-bottom') observedFadeBottomValues.push(value)
+      origSetAttribute(name, value)
+    }
+
+    // Stream multiple new lines while keeping the viewport pinned to the bottom.
+    scrollHeight = 360
+    rerender(<ThinkingBlock content={'Step 1: inspect\n\nStep 2: verify mask'} isActive />)
+    expect(scrollTop).toBe(360)
+    expect(expandedBody).toHaveAttribute('data-fade-top', 'true')
+    expect(expandedBody).toHaveAttribute('data-fade-bottom', 'false')
+
+    scrollHeight = 520
+    rerender(<ThinkingBlock content={'Step 1: inspect\n\nStep 2: verify mask\n\nStep 3: done'} isActive />)
+    expect(scrollTop).toBe(520)
+    expect(expandedBody).toHaveAttribute('data-fade-top', 'true')
+    expect(expandedBody).toHaveAttribute('data-fade-bottom', 'false')
+    expect(observedFadeBottomValues).not.toContain('true')
+  })
 })

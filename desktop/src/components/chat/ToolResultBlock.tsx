@@ -80,9 +80,9 @@ export const ToolResultBlock = memo(function ToolResultBlock({ content, isError,
       <InlineImageGallery text={text} deduplicateMarkdownImages={false} />
 
       {expanded && hasText ? (
-        <div className="mt-1 overflow-hidden rounded-[var(--radius-md)] border border-[var(--color-border)]">
+        <div className="mt-1 min-w-0 overflow-hidden rounded-[var(--radius-md)] border border-[var(--color-border)]">
           {isError ? (
-            <pre className="scrollbar-autohide max-h-[300px] overflow-auto whitespace-pre-wrap break-words bg-[var(--color-code-bg)] px-3 py-2 font-mono text-[12px] leading-[1.6] text-[var(--color-text-secondary)]">
+            <pre className="scrollbar-autohide max-h-[300px] min-w-0 overflow-auto whitespace-pre-wrap break-words wrap-anywhere bg-[var(--color-code-bg)] px-3 py-2 font-mono text-[12px] leading-[1.6] text-[var(--color-text-secondary)]">
               {text}
             </pre>
           ) : (
