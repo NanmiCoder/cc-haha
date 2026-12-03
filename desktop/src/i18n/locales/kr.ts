@@ -3594,6 +3594,7 @@ export const kr: Record<TranslationKey, string> = {
   'contextIndicator.loadingAria': '컨텍스트 사용량 불러오는 중',
   'contextIndicator.unavailableAria': '컨텍스트 사용량을 사용할 수 없음',
   'contextIndicator.title': '컨텍스트',
+  'contextIndicator.tooltip': '컨텍스트: {used} 사용됨 · {remaining} 남음',
   'contextIndicator.modelUnknown': '알 수 없는 모델',
   'contextIndicator.used': '사용됨',
   'contextIndicator.remaining': '남음',

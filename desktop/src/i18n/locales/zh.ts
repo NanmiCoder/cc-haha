@@ -3589,6 +3589,7 @@ export const zh: Record<TranslationKey, string> = {
   'contextIndicator.loadingAria': '上下文用量加载中',
   'contextIndicator.unavailableAria': '上下文用量不可用',
   'contextIndicator.title': '上下文',
+  'contextIndicator.tooltip': '上下文已用 {used} · 剩余 {remaining}',
   'contextIndicator.modelUnknown': '未知模型',
   'contextIndicator.used': '已使用',
   'contextIndicator.remaining': '剩余',

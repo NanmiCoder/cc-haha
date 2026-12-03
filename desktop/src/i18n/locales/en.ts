@@ -3591,6 +3591,7 @@ Row 9, all 8 cells: continuing from straight down, turning left through lower-le
   'contextIndicator.loadingAria': 'Context usage loading',
   'contextIndicator.unavailableAria': 'Context usage unavailable',
   'contextIndicator.title': 'Context',
+  'contextIndicator.tooltip': 'Context: {used} used · {remaining} remaining',
   'contextIndicator.modelUnknown': 'Unknown model',
   'contextIndicator.used': 'Used',
   'contextIndicator.remaining': 'Remaining',

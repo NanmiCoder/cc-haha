@@ -38,6 +38,7 @@ vi.mock('../../api/sessions', async (importOriginal) => {
 })
 
 import { ContextUsageIndicator } from './ContextUsageIndicator'
+import { translate } from '../../i18n'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { useContextUsageStore } from '@/stores/contextUsageStore'
 
@@ -1208,6 +1209,185 @@ describe('ContextUsageIndicator presentation', () => {
     fireEvent.click(screen.getByTestId('context-usage-indicator'))
     expect(await screen.findByTestId('context-usage-sheet')).toBeInTheDocument()
     expect(screen.queryByTestId('context-usage-popover')).not.toBeInTheDocument()
+  })
+
+  it.each([
+    {
+      locale: 'en' as const,
+      expectedTitle: 'Context: 30% used · 70% remaining',
+      expectedAria: 'Context usage 30%',
+      expectedSummary: 'Used 312,580 (30%) · Window 1,048,576',
+    },
+    {
+      locale: 'zh' as const,
+      expectedTitle: '上下文已用 30% · 剩余 70%',
+      expectedAria: '上下文用量 30%',
+      expectedSummary: '已使用 312,580 (30%) · 窗口 1,048,576',
+    },
+  ])('clarifies used vs remaining percentages on trigger tooltip and details card in $locale (#2079)', async ({
+    locale,
+    expectedTitle,
+    expectedAria,
+    expectedSummary,
+  }) => {
+    useSettingsStore.setState({ locale })
+    sessionsApiMock.getInspection.mockResolvedValue({
+      ...baseInspection,
+      context: {
+        ...baseInspection.context,
+        totalTokens: 312_580,
+        maxTokens: 1_048_576,
+        rawMaxTokens: 1_048_576,
+        percentage: 30,
+      },
+    })
+
+    render(
+      <ContextUsageIndicator
+        sessionId="session-1"
+        chatState="idle"
+        messageCount={1}
+      />,
+    )
+
+    const trigger = screen.getByTestId('context-usage-indicator')
+    await waitFor(() => {
+      expect(within(trigger).getByText('30%')).toBeInTheDocument()
+    })
+    expect(trigger).toHaveAttribute('title', expectedTitle)
+    expect(trigger).toHaveAttribute('aria-label', expectedAria)
+
+    fireEvent.click(trigger)
+    const popover = await screen.findByTestId('context-usage-popover')
+    expect(within(popover).getByTestId('context-remaining')).toHaveTextContent('70%')
+    expect(within(popover).getByTestId('context-usage-summary')).toHaveTextContent(expectedSummary)
+  })
+
+  it('falls back trigger title to the non-ready aria label while loading or unavailable (#2079)', async () => {
+    sessionsApiMock.getInspection.mockImplementationOnce(() => new Promise(() => {}))
+
+    const { unmount } = render(
+      <ContextUsageIndicator
+        sessionId="session-loading"
+        chatState="thinking"
+        messageCount={1}
+      />,
+    )
+
+    const loadingTrigger = screen.getByTestId('context-usage-indicator')
+    expect(loadingTrigger).toHaveAttribute('aria-label', 'Context usage loading')
+    expect(loadingTrigger).toHaveAttribute('title', 'Context usage loading')
+    unmount()
+
+    useSettingsStore.setState({ locale: 'zh' })
+    sessionsApiMock.getInspection.mockResolvedValueOnce({
+      active: true,
+      status: baseInspection.status,
+      errors: { context: 'unavailable' },
+    })
+
+    render(
+      <ContextUsageIndicator
+        sessionId="session-unavailable"
+        chatState="idle"
+        messageCount={1}
+      />,
+    )
+
+    await waitFor(() => {
+      expect(screen.getByTestId('context-usage-indicator')).toHaveAttribute('title', '上下文用量不可用')
+    })
+    expect(screen.getByTestId('context-usage-indicator')).toHaveAttribute('aria-label', '上下文用量不可用')
+  })
+
+  it.each([
+    { percentage: 0, used: '0%', remaining: '100%' },
+    { percentage: 100, used: '100%', remaining: '0%' },
+    { percentage: 0.4, used: '0.4%', remaining: '99.6%' },
+    { percentage: 2.4, used: '2.4%', remaining: '97.6%' },
+    { percentage: 30.5, used: '31%', remaining: '69%' },
+    { percentage: 99.6, used: '100%', remaining: '0%' },
+  ])('keeps used and remaining percentages exact complements for $percentage% (#2079)', async ({
+    percentage,
+    used,
+    remaining,
+  }) => {
+    sessionsApiMock.getInspection.mockResolvedValue({
+      ...baseInspection,
+      context: {
+        ...baseInspection.context,
+        totalTokens: 50_000,
+        maxTokens: 200_000,
+        rawMaxTokens: 200_000,
+        percentage,
+      },
+    })
+
+    render(
+      <ContextUsageIndicator
+        sessionId="session-1"
+        chatState="idle"
+        messageCount={1}
+      />,
+    )
+
+    const trigger = screen.getByTestId('context-usage-indicator')
+    await waitFor(() => {
+      expect(within(trigger).getByText(used)).toBeInTheDocument()
+    })
+    expect(trigger).toHaveAttribute('title', `Context: ${used} used · ${remaining} remaining`)
+
+    fireEvent.click(trigger)
+    const popover = await screen.findByTestId('context-usage-popover')
+    expect(within(popover).getByTestId('context-remaining')).toHaveTextContent(remaining)
+    expect(within(popover).getByTestId('context-usage-summary')).toHaveTextContent(`Used 50,000 (${used}) · Window 200,000`)
+  })
+
+  it('withholds percentages consistently across trigger, tooltip, headline, and summary when rawMaxTokens is 0 (#2079)', async () => {
+    sessionsApiMock.getInspection.mockResolvedValue({
+      ...baseInspection,
+      context: {
+        ...baseInspection.context,
+        totalTokens: 5_000,
+        maxTokens: 0,
+        rawMaxTokens: 0,
+        percentage: 0,
+      },
+    })
+
+    render(
+      <ContextUsageIndicator
+        sessionId="session-1"
+        chatState="idle"
+        messageCount={1}
+      />,
+    )
+
+    const trigger = screen.getByTestId('context-usage-indicator')
+    await waitFor(() => {
+      expect(trigger).toHaveAttribute('aria-label', 'Context')
+    })
+    expect(within(trigger).getByText('--')).toBeInTheDocument()
+    expect(trigger).toHaveAttribute('title', 'Context')
+    expect(within(trigger).getByTestId('context-usage-ring').querySelectorAll('circle')).toHaveLength(1)
+
+    fireEvent.click(trigger)
+    const popover = await screen.findByTestId('context-usage-popover')
+    expect(within(popover).getByTestId('context-remaining')).toHaveTextContent('--')
+    expect(within(popover).queryByTestId('context-segmented-bar')).not.toBeInTheDocument()
+    const summary = within(popover).getByTestId('context-usage-summary')
+    expect(summary).toHaveTextContent('Used 5,000 · Window --')
+    expect(summary).not.toHaveTextContent('(0%)')
+  })
+
+  it('interpolates contextIndicator.tooltip used and remaining placeholders across all 5 locales (#2079)', () => {
+    for (const locale of ['en', 'zh', 'zh-TW', 'jp', 'kr'] as const) {
+      const text = translate(locale, 'contextIndicator.tooltip', { used: '30%', remaining: '70%' })
+      expect(text, `${locale} tooltip missing translation`).not.toBe('contextIndicator.tooltip')
+      expect(text, `${locale} tooltip missing used%`).toContain('30%')
+      expect(text, `${locale} tooltip missing remaining%`).toContain('70%')
+      expect(text, `${locale} tooltip left unreplaced placeholder`).not.toMatch(/\{used\}|\{remaining\}/)
+    }
   })
 })
 

@@ -3592,6 +3592,7 @@ export const jp: Record<TranslationKey, string> = {
   'contextIndicator.loadingAria': 'コンテキスト使用量を読み込み中',
   'contextIndicator.unavailableAria': 'コンテキスト使用量は利用不可',
   'contextIndicator.title': 'コンテキスト',
+  'contextIndicator.tooltip': 'コンテキスト：{used} 使用済み · 残り {remaining}',
   'contextIndicator.modelUnknown': '不明なモデル',
   'contextIndicator.used': '使用済み',
   'contextIndicator.remaining': '残り',

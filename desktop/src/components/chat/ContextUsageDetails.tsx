@@ -33,6 +33,8 @@ export type ContextUsageDetailsProps = {
   modelLabel: string
   /** Remaining-window headline (e.g. "79%") — the number the user actually budgets against. */
   remainingLabel: string
+  /** Used-window percentage shown beside used tokens (e.g. "21%") so it matches the toolbar trigger. */
+  usedPercentLabel?: string
   usedTokens: number
   maxTokens: number
   categories: ContextCategory[]
@@ -192,6 +194,7 @@ function CategoryBars({
 function ReadyBody({
   variant,
   remainingLabel,
+  usedPercentLabel,
   usedTokens,
   maxTokens,
   categories,
@@ -203,7 +206,7 @@ function ReadyBody({
   variant: 'popover' | 'sheet'
 } & Pick<
   ContextUsageDetailsProps,
-  'remainingLabel' | 'usedTokens' | 'maxTokens' | 'categories' | 'sessionStats' | 'updatedAtLabel' | 'autoCompactLabel' | 'labels'
+  'remainingLabel' | 'usedPercentLabel' | 'usedTokens' | 'maxTokens' | 'categories' | 'sessionStats' | 'updatedAtLabel' | 'autoCompactLabel' | 'labels'
 >) {
   const density = variant === 'sheet' ? 'comfortable' : 'compact'
   const [breakdownOpen, setBreakdownOpen] = useState(false)
@@ -228,8 +231,9 @@ function ReadyBody({
 
       {/* This timestamp describes the window composition, so it sits with the used/window figures
           rather than next to the live session totals. */}
-      <div className="mt-2 text-xs tabular-nums text-[var(--color-text-tertiary)]">
+      <div className="mt-2 text-xs tabular-nums text-[var(--color-text-tertiary)]" data-testid="context-usage-summary">
         {labels.used} {formatNumber(usedTokens)}
+        {maxTokens > 0 && usedPercentLabel && ` (${usedPercentLabel})`}
         {' · '}
         {labels.window} {maxTokens > 0 ? formatNumber(maxTokens) : '--'}
         {updatedAtLabel && (
@@ -288,6 +292,7 @@ export function ContextUsageDetails({
   variant,
   modelLabel,
   remainingLabel,
+  usedPercentLabel,
   usedTokens,
   maxTokens,
   categories,
@@ -308,6 +313,7 @@ export function ContextUsageDetails({
     <ReadyBody
       variant={variant}
       remainingLabel={remainingLabel}
+      usedPercentLabel={usedPercentLabel}
       usedTokens={usedTokens}
       maxTokens={maxTokens}
       categories={categories}
