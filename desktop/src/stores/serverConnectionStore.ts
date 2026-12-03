@@ -153,16 +153,7 @@ async function resetStoresForServerSwitch(defaultWorkDir?: string | null) {
   ])
   useTabStore.getState().resetInMemoryTabsForProfileSwitch()
   useBrowserUseStore.getState().reset()
-  useSessionStore.setState({
-    sessions: [],
-    activeSessionId: null,
-    locallyCreatedEmptySessionIds: new Set(),
-    projectHistory: {},
-    projectSessionTotals: {},
-    projectArchivedTotals: {},
-    isLoading: false,
-    error: null,
-  })
+  useSessionStore.getState().resetForServerSwitch()
   useChatStore.setState({
     sessions: {},
   })

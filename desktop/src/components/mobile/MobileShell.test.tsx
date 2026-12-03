@@ -6,12 +6,30 @@ import { useTabStore, type Tab } from '../../stores/tabStore'
 import { useSessionStore } from '../../stores/sessionStore'
 import { useChatStore } from '../../stores/chatStore'
 import { useActivityPanelStore } from '../../stores/activityPanelStore'
+import { useUIStore } from '../../stores/uiStore'
 import type { SessionListItem } from '../../types/session'
 import { LONG_PRESS_DELAY_MS } from '../../hooks/useLongPress'
 
 const mocks = vi.hoisted(() => ({
   live: [] as Array<{ id: string; activityState: 'running' | 'waiting' }>,
+  updateSidebarPreferences: vi.fn(async () => ({ ok: true as const, preferences: {} })),
+  setPinned: vi.fn(async (_sessionId: string, pinned: boolean) => ({
+    success: true as const,
+    pinned,
+    pinnedSessionIds: [] as string[],
+  })),
 }))
+
+vi.mock('../../api/desktopUiPreferences', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../api/desktopUiPreferences')>()
+  return {
+    ...actual,
+    desktopUiPreferencesApi: {
+      ...actual.desktopUiPreferencesApi,
+      updateSidebarPreferences: mocks.updateSidebarPreferences,
+    },
+  }
+})
 
 vi.mock('../../api/sessions', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../api/sessions')>()
@@ -20,6 +38,7 @@ vi.mock('../../api/sessions', async (importOriginal) => {
     sessionsApi: {
       ...actual.sessionsApi,
       getLiveStatus: vi.fn(async () => ({ sessions: mocks.live })),
+      setPinned: mocks.setPinned,
     },
   }
 })
@@ -62,6 +81,7 @@ vi.mock('../layout/Toast', () => ({ ToastContainer: () => null }))
 import { MobileShell } from './MobileShell'
 import { SHEET_DISMISS_DISTANCE_PX } from './MobileNewTaskSheet'
 import { H5SettingsShellContext } from '../../pages/settings/H5Settings'
+import type { DesktopUiPreferencesResponse } from '../../api/desktopUiPreferences'
 
 class TestPointerEvent extends MouseEvent {
   pointerType: string
@@ -99,6 +119,7 @@ function seed({
   sessions = [session('s-login', 'Fix login i18n'), session('s-release', 'Draft release notes', 90)],
 }: { tabs?: Tab[]; activeTabId?: string | null; sessions?: SessionListItem[] } = {}) {
   useTabStore.setState({ tabs, activeTabId })
+  useSessionStore.getState().setPinnedSessionIds([])
   useSessionStore.setState({
     sessions,
     isLoading: false,
@@ -107,11 +128,20 @@ function seed({
     renameSession,
     deleteSession,
   })
+  useUIStore.setState({ toasts: [] })
+  mocks.setPinned.mockImplementation(async (_sessionId: string, pinned: boolean) => ({
+    success: true as const,
+    pinned,
+    pinnedSessionIds: useSessionStore.getState().pinnedSessionIds,
+  }))
   useChatStore.setState({ sessions: {}, connectToSession, disconnectSession })
 }
 
-function renderShell(layout: 'phone' | 'tablet' = 'phone') {
-  return render(<MobileShell layout={layout} preferencesRequest={null} />)
+function renderShell(
+  layout: 'phone' | 'tablet' = 'phone',
+  preferencesRequest: Promise<DesktopUiPreferencesResponse> | null = null,
+) {
+  return render(<MobileShell layout={layout} preferencesRequest={preferencesRequest} />)
 }
 
 describe('MobileShell', () => {
@@ -123,6 +153,7 @@ describe('MobileShell', () => {
 
   beforeEach(() => {
     vi.clearAllMocks()
+    window.localStorage.clear()
     mocks.live = []
     window.history.replaceState(null, '', '/')
     seed()
@@ -474,5 +505,259 @@ describe('MobileShell', () => {
 
     fireEvent.click(screen.getByTestId('mobile-back'))
     await waitFor(() => expect(useTabStore.getState().activeTabId).toBeNull())
+  })
+
+  it('syncs pinned sessions from server preferences and toggles pin from the long-press action sheet', async () => {
+    const preferencesRequest: Promise<DesktopUiPreferencesResponse> = Promise.resolve({
+      exists: true,
+      preferences: {
+        schemaVersion: 10,
+        projectDisplayNames: {},
+        profile: {
+          displayName: 'cc-haha',
+          subtitle: 'github.com/NanmiCoder/cc-haha',
+          avatarFile: null,
+          avatarUpdatedAt: null,
+        },
+        pet: {
+          enabled: false,
+          selectedPetId: 'dada-code',
+          size: 144,
+          showTaskPanel: false,
+          collapsed: false,
+          motionEnabled: true,
+          lastSessionId: null,
+        },
+        sidebar: {
+          projectOrder: [],
+          pinnedProjects: [],
+          pinnedSessions: ['s-release'],
+          hiddenProjects: [],
+          projectOrganization: 'recentProject',
+          projectSortBy: 'updatedAt',
+        },
+      },
+    })
+
+    renderShell('phone', preferencesRequest)
+
+    const list = await screen.findByTestId('mobile-session-list')
+    await waitFor(() => {
+      expect(within(list).getAllByRole('heading')[0]).toHaveTextContent('sidebar.taskGroup.pinned')
+    })
+    const pinnedRow = within(list).getByText('Draft release notes').closest('button')!
+    expect(within(pinnedRow).getByTestId('mobile-pinned-badge')).toBeInTheDocument()
+
+    // Pin the second session via context menu / long-press sheet (uses atomic /api/sessions/:id/pin).
+    const unpinnedRow = within(list).getByText('Fix login i18n').closest('button')!
+    fireEvent.contextMenu(unpinnedRow)
+    fireEvent.click(within(screen.getByTestId('mobile-session-actions')).getByRole('menuitem', { name: 'sidebar.pinSession' }))
+
+    await waitFor(() => {
+      expect(mocks.setPinned).toHaveBeenCalledWith('s-login', true, undefined)
+    })
+    expect(mocks.updateSidebarPreferences).not.toHaveBeenCalled()
+    expect(JSON.parse(window.localStorage.getItem('cc-haha-sidebar-pinned-sessions') ?? '[]')).toEqual([
+      's-login',
+      's-release',
+    ])
+
+    // Unpin the first session.
+    fireEvent.contextMenu(within(list).getByText('Fix login i18n').closest('button')!)
+    fireEvent.click(within(screen.getByTestId('mobile-session-actions')).getByRole('menuitem', { name: 'sidebar.unpinSession' }))
+    await waitFor(() => {
+      expect(mocks.setPinned).toHaveBeenLastCalledWith('s-login', false, undefined)
+    })
+
+    // Deleting a pinned session prunes its ID locally (server delete prunes desktop-ui.json).
+    fireEvent.contextMenu(within(list).getByText('Draft release notes').closest('button')!)
+    fireEvent.click(within(screen.getByTestId('mobile-session-actions')).getByRole('menuitem', { name: 'common.delete' }))
+    fireEvent.click(screen.getByRole('button', { name: 'common.delete' }))
+    await waitFor(() => expect(deleteSession).toHaveBeenCalledWith('s-release'))
+    await waitFor(() => {
+      expect(useSessionStore.getState().pinnedSessionIds).toEqual([])
+    })
+    expect(JSON.parse(window.localStorage.getItem('cc-haha-sidebar-pinned-sessions') ?? '[]')).toEqual([])
+  })
+
+  it('works on remote paired H5 when /api/desktop-ui/preferences returns 403 and rolls back with a toast on pin failure', async () => {
+    const blockedPreferencesRequest = Promise.reject(new Error('403 Desktop-only capability'))
+    useSessionStore.getState().setPinnedSessionIds(['s-release'])
+    renderShell('phone', blockedPreferencesRequest)
+
+    const list = await screen.findByTestId('mobile-session-list')
+    await waitFor(() => {
+      expect(within(list).getAllByRole('heading')[0]).toHaveTextContent('sidebar.taskGroup.pinned')
+    })
+
+    // Tapping Pin succeeds via atomic /api/sessions/:id/pin without calling blocked desktop-ui preferences.
+    fireEvent.contextMenu(within(list).getByText('Fix login i18n').closest('button')!)
+    fireEvent.click(within(screen.getByTestId('mobile-session-actions')).getByRole('menuitem', { name: 'sidebar.pinSession' }))
+    await waitFor(() => {
+      expect(mocks.setPinned).toHaveBeenCalledWith('s-login', true, undefined)
+    })
+    expect(mocks.updateSidebarPreferences).not.toHaveBeenCalled()
+    expect(useSessionStore.getState().pinnedSessionIds).toEqual(['s-login', 's-release'])
+
+    // If the atomic pin write fails, roll back state/cache and surface an error toast.
+    mocks.setPinned.mockRejectedValueOnce(new Error('HTTP 500'))
+    fireEvent.contextMenu(within(list).getByText('Fix login i18n').closest('button')!)
+    fireEvent.click(within(screen.getByTestId('mobile-session-actions')).getByRole('menuitem', { name: 'sidebar.unpinSession' }))
+    await waitFor(() => {
+      expect(useUIStore.getState().toasts).toContainEqual(expect.objectContaining({
+        type: 'error',
+        message: 'sidebar.pinSessionFailed',
+      }))
+    })
+    expect(useSessionStore.getState().pinnedSessionIds).toEqual(['s-login', 's-release'])
+  })
+
+  it('preserves pinned sessions across phone session navigation and Back without reverting to bootstrap preferences', async () => {
+    const preferencesRequest: Promise<DesktopUiPreferencesResponse> = Promise.resolve({
+      exists: true,
+      preferences: {
+        schemaVersion: 10,
+        projectDisplayNames: {},
+        profile: {
+          displayName: 'cc-haha',
+          subtitle: 'github.com/NanmiCoder/cc-haha',
+          avatarFile: null,
+          avatarUpdatedAt: null,
+        },
+        pet: {
+          enabled: false,
+          selectedPetId: 'dada-code',
+          size: 144,
+          showTaskPanel: false,
+          collapsed: false,
+          motionEnabled: true,
+          lastSessionId: null,
+        },
+        sidebar: {
+          projectOrder: [],
+          pinnedProjects: [],
+          pinnedSessions: ['s-release'],
+          hiddenProjects: [],
+          projectOrganization: 'recentProject',
+          projectSortBy: 'updatedAt',
+        },
+      },
+    })
+
+    const onPreferencesConsumed = vi.fn()
+    render(
+      <MobileShell
+        layout="phone"
+        preferencesRequest={preferencesRequest}
+        onPreferencesConsumed={onPreferencesConsumed}
+      />,
+    )
+
+    const list = await screen.findByTestId('mobile-session-list')
+    await waitFor(() => {
+      expect(within(list).getAllByRole('heading')[0]).toHaveTextContent('sidebar.taskGroup.pinned')
+      expect(onPreferencesConsumed).toHaveBeenCalledWith(preferencesRequest)
+    })
+
+    // Pin s-login -> ['s-login', 's-release'].
+    fireEvent.contextMenu(within(list).getByText('Fix login i18n').closest('button')!)
+    fireEvent.click(within(screen.getByTestId('mobile-session-actions')).getByRole('menuitem', { name: 'sidebar.pinSession' }))
+    await waitFor(() => {
+      expect(mocks.setPinned).toHaveBeenLastCalledWith('s-login', true, undefined)
+    })
+
+    // Navigate into the chat session (unmounts MobileSessionBrowser) and go Back (remounts it with same prop).
+    fireEvent.click(within(list).getByText('Fix login i18n'))
+    expect(screen.getByTestId('routed-page')).toHaveTextContent('page for s-login')
+    fireEvent.click(screen.getByTestId('mobile-back'))
+
+    const remountedList = await screen.findByTestId('mobile-session-list')
+    await act(async () => {
+      await Promise.resolve()
+    })
+    const pinnedSection = within(remountedList).getAllByRole('region')[0]!
+    expect(within(pinnedSection).getByRole('heading')).toHaveTextContent('sidebar.taskGroup.pinned')
+    const pinnedButtons = within(pinnedSection).getAllByRole('button').map((button) => button.getAttribute('data-mobile-session-id'))
+    expect(pinnedButtons).toEqual(['s-login', 's-release'])
+    expect(JSON.parse(window.localStorage.getItem('cc-haha-sidebar-pinned-sessions') ?? '[]')).toEqual([
+      's-login',
+      's-release',
+    ])
+
+    // Subsequent unpin preserves s-login instead of writing back a reverted bootstrap list.
+    fireEvent.contextMenu(within(remountedList).getByText('Draft release notes').closest('button')!)
+    fireEvent.click(within(screen.getByTestId('mobile-session-actions')).getByRole('menuitem', { name: 'sidebar.unpinSession' }))
+    await waitFor(() => {
+      expect(mocks.setPinned).toHaveBeenLastCalledWith('s-release', false, undefined)
+    })
+    expect(useSessionStore.getState().pinnedSessionIds).toEqual(['s-login'])
+  })
+
+  it('still hydrates desktop hiddenProjects on LAN mobile after pinning a session before preferencesRequest resolves', async () => {
+    seed({
+      sessions: [
+        session('s-visible', 'Visible Session', 5, '/work/visible'),
+        session('s-hidden', 'Hidden Project Session', 10, '/work/hidden'),
+      ],
+    })
+    let resolvePreferences!: (value: DesktopUiPreferencesResponse) => void
+    const pendingPreferences = new Promise<DesktopUiPreferencesResponse>((resolve) => {
+      resolvePreferences = resolve
+    })
+    const onPreferencesConsumed = vi.fn()
+    render(
+      <MobileShell
+        layout="phone"
+        preferencesRequest={pendingPreferences}
+        onPreferencesConsumed={onPreferencesConsumed}
+      />,
+    )
+
+    const list = await screen.findByTestId('mobile-session-list')
+    fireEvent.contextMenu(within(list).getByText('Visible Session').closest('button')!)
+    fireEvent.click(within(screen.getByTestId('mobile-session-actions')).getByRole('menuitem', { name: 'sidebar.pinSession' }))
+    await waitFor(() => expect(mocks.setPinned).toHaveBeenCalledWith('s-visible', true, undefined))
+    expect(onPreferencesConsumed).not.toHaveBeenCalled()
+
+    await act(async () => {
+      resolvePreferences({
+        exists: true,
+        preferences: {
+          schemaVersion: 10,
+          projectDisplayNames: {},
+          profile: {
+            displayName: 'cc-haha',
+            subtitle: 'github.com/NanmiCoder/cc-haha',
+            avatarFile: null,
+            avatarUpdatedAt: null,
+          },
+          pet: {
+            enabled: false,
+            selectedPetId: 'dada-code',
+            size: 144,
+            showTaskPanel: false,
+            collapsed: false,
+            motionEnabled: true,
+            lastSessionId: null,
+          },
+          sidebar: {
+            projectOrder: [],
+            pinnedProjects: [],
+            pinnedSessions: [],
+            hiddenProjects: ['/work/hidden'],
+            projectOrganization: 'recentProject',
+            projectSortBy: 'updatedAt',
+          },
+        },
+      })
+      await Promise.resolve()
+    })
+
+    await waitFor(() => {
+      expect(within(list).queryByText('Hidden Project Session')).not.toBeInTheDocument()
+      expect(onPreferencesConsumed).toHaveBeenCalledWith(pendingPreferences)
+    })
+    expect(within(list).getAllByRole('heading')[0]).toHaveTextContent('sidebar.taskGroup.pinned')
+    expect(within(list).getByText('Visible Session')).toBeInTheDocument()
   })
 })

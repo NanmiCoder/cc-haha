@@ -4,6 +4,8 @@ import type { VoicePreferences } from './voice'
 export type SidebarProjectPreferences = {
   projectOrder: string[]
   pinnedProjects: string[]
+  /** Absent when talking to a server older than conversation pinning. */
+  pinnedSessions?: string[]
   hiddenProjects: string[]
   projectOrganization: 'project' | 'recentProject' | 'time'
   projectSortBy: 'createdAt' | 'updatedAt'
@@ -118,7 +120,7 @@ export const desktopUiPreferencesApi = {
     return api.get<DesktopPetPreferencesResponse>('/api/desktop-ui/preferences/pet')
   },
 
-  updateSidebarPreferences(sidebar: SidebarProjectPreferences) {
+  updateSidebarPreferences(sidebar: Partial<SidebarProjectPreferences>) {
     return api.put<{ ok: true; preferences: DesktopUiPreferences }>(
       '/api/desktop-ui/preferences/sidebar',
       sidebar,

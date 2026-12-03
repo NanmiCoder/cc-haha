@@ -1219,9 +1219,22 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     disconnectSession(oldId)
     replaceTabSession(oldId, newId)
     connectToSession(newId)
-    deleteSession(oldId).catch(() => {})
+    if (useSessionStore.getState().pinnedSessionIds.includes(oldId)) {
+      void sessionStore.migratePinnedSession(oldId, newId)
+        .catch(() => {
+          useUIStore.getState().addToast({
+            type: 'error',
+            message: t('sidebar.pinSessionFailed'),
+          })
+        })
+        .finally(() => {
+          deleteSession(oldId).catch(() => {})
+        })
+    } else {
+      deleteSession(oldId).catch(() => {})
+    }
     return newId
-  }, [activeTabId, isAntigravity, isLean])
+  }, [activeTabId, isAntigravity, isLean, t])
 
   const handleLaunchWorkDirChange = useCallback(async (newWorkDir: string) => {
     updateRepositoryLaunchDraft(() => ({

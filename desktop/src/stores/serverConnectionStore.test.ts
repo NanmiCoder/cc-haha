@@ -115,9 +115,11 @@ describe('useServerConnectionStore & remote workspace isolation', () => {
     }
     window.desktopHost = mockHost
 
-    // Open a local tab and seed a locally created empty session before switching
+    // Open a local tab and seed both a locally created empty session and a local pinned session before switching
     useTabStore.getState().openTab('__scheduled__', 'Scheduled', 'scheduled')
     useSessionStore.setState({ locallyCreatedEmptySessionIds: new Set(['local-empty-1']) })
+    useSessionStore.getState().setPinnedSessionIds(['local-pinned-session'])
+    window.localStorage.setItem('cc-haha-sidebar-pinned-sessions', JSON.stringify(['local-pinned-session']))
     expect(JSON.parse(window.localStorage.getItem('cc-haha-open-tabs')!).openTabs).toHaveLength(1)
 
     // 1st attempt with auto policy prompts busy dialog
@@ -138,6 +140,8 @@ describe('useServerConnectionStore & remote workspace isolation', () => {
     expect(getActiveTabProfileScope()).toBe('srv-ubuntu')
     expect(useServerConnectionStore.getState().switchGeneration).toBe(1)
     expect(useUIStore.getState().newSessionDraft?.workDir).toBe('/workspace/app')
+    expect(useSessionStore.getState().pinnedSessionIds).toEqual([])
+    expect(JSON.parse(window.localStorage.getItem('cc-haha-sidebar-pinned-sessions') ?? '[]')).toEqual([])
 
     // Remote tabs are persisted under cc-haha-server-profile-tabs[srv-ubuntu] without overwriting local tabs
     expect(useTabStore.getState().tabs).toEqual([])

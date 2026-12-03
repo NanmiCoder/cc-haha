@@ -15,6 +15,7 @@ import * as teamRuntime from '../services/teamPlanRuntime.js'
 import { cleanupOldSessionFiles } from '../../utils/cleanup.js'
 import { getFsImplementation } from '../../utils/fsOperations.js'
 import { sanitizePath } from '../../utils/sessionStoragePortable.js'
+import { resetSettingsCache } from '../../utils/settings/settingsCache.js'
 
 let configDir: string
 let projectRoot: string
@@ -292,5 +293,139 @@ describe('reversible session archive', () => {
     expect((await request(`/${idFor(0)}/archive`, 'PATCH', { archived: false })).status).toBe(200)
     expect(JSON.parse(await fs.readFile(archivePath, 'utf8'))).toEqual({ schemaVersion: 1, future: { keep: true }, sessions: { [idFor(0)]: { archived: false, futureRecord: 'keep' } } })
     expect(await fs.readFile(transcript, 'utf8')).toBe(original)
+  })
+})
+
+describe('atomic session pin API', () => {
+  it('pins, unpins, merges concurrent mutations, migrates in-place, syncs via sidebar previews, and prunes on delete', async () => {
+    await seed(0)
+    await seed(1)
+    await seed(2)
+    await seed(3)
+
+    // Pinning unknown session fails with 404 without creating desktop-ui.json.
+    expect((await request(`/${idFor(99)}/pin`, 'PATCH', { pinned: true })).status).toBe(404)
+    expect((await request(`/${idFor(0)}/pin`, 'PATCH', { pinned: 'yes' })).status).toBe(400)
+
+    // Concurrent atomic pins from two clients both persist without overwriting each other.
+    const [firstPin, secondPin] = await Promise.all([
+      request(`/${idFor(0)}/pin`, 'PATCH', { pinned: true }),
+      request(`/${idFor(1)}/pin`, 'PUT', { pinned: true }),
+    ])
+    expect(firstPin.status).toBe(200)
+    expect(secondPin.status).toBe(200)
+    const sidebarAfterConcurrent = await (await request('?view=sidebar')).json()
+    expect(sidebarAfterConcurrent.pinnedSessionIds).toHaveLength(2)
+    expect(new Set(sidebarAfterConcurrent.pinnedSessionIds)).toEqual(new Set([idFor(0), idFor(1)]))
+
+    // In-place replacement preserves exact pin slot when an empty session is replaced.
+    const beforeOrder = sidebarAfterConcurrent.pinnedSessionIds as string[]
+    const replacedIdx = beforeOrder.indexOf(idFor(0))
+    const migrated = await request(`/${idFor(2)}/pin`, 'PATCH', { pinned: true, replaceSessionId: idFor(0) })
+    expect(migrated.status).toBe(200)
+    const migratedBody = await migrated.json()
+    expect(migratedBody.pinnedSessionIds[replacedIdx]).toBe(idFor(2))
+    expect(migratedBody.pinnedSessionIds).not.toContain(idFor(0))
+
+    // Deleting a pinned session prunes its ID from durable session-pins.json automatically.
+    expect((await request(`/${idFor(2)}`, 'DELETE')).status).toBe(200)
+    const sidebarAfterDelete = await (await request('?view=sidebar')).json()
+    expect(sidebarAfterDelete.pinnedSessionIds).toEqual([idFor(1)])
+
+    // Batch delete prunes all deleted pinned IDs in a single pass.
+    await request(`/${idFor(3)}/pin`, 'PATCH', { pinned: true })
+    expect(sessionService.listPinnedSessionIds()).toEqual([idFor(3), idFor(1)])
+    const batchResult = await sessionService.deleteSessions([idFor(3), idFor(1)])
+    expect(batchResult.failures).toEqual([])
+    expect(sessionService.listPinnedSessionIds()).toEqual([])
+
+    // Unpinning an already-unpinned session is idempotent.
+    const unpinned = await request(`/${idFor(1)}/pin`, 'PATCH', { pinned: false })
+    expect(unpinned.status).toBe(200)
+    expect(await unpinned.json()).toEqual({ success: true, pinned: false, pinnedSessionIds: [] })
+  })
+
+  it('serializes pin writes against retention cleanup under the shared retention lock', async () => {
+    const file = await seed(0)
+    await fs.utimes(file, new Date('2020-01-01T00:00:00.000Z'), new Date('2020-01-01T00:00:00.000Z'))
+    const fsImpl = getFsImplementation()
+    const unlink = fsImpl.unlink.bind(fsImpl)
+    let began!: () => void
+    let resume!: () => void
+    const beganDeleting = new Promise<void>(resolve => { began = resolve })
+    const resumeDeleting = new Promise<void>(resolve => { resume = resolve })
+    const deletion = spyOn(fsImpl, 'unlink').mockImplementation(async target => {
+      if (target === file) { began(); await resumeDeleting }
+      return unlink(target)
+    })
+    try {
+      const cleanup = cleanupOldSessionFiles(new Date())
+      await beganDeleting
+      let settled = false
+      const pin = request(`/${idFor(0)}/pin`, 'PATCH', { pinned: true }).then(response => { settled = true; return response })
+      await new Promise(resolve => setTimeout(resolve, 20))
+      expect(settled).toBe(false)
+      resume()
+      expect(await cleanup).toEqual({ messages: 1, errors: 0 })
+      expect((await pin).status).toBe(404)
+      expect(sessionService.listPinnedSessionIds()).toEqual([])
+    } finally { resume(); deletion.mockRestore() }
+  })
+
+  it('allows PATCH /pin with historical desktop-ui.json.invalid-* and fails closed on corrupt or future-version session-pins.json', async () => {
+    await seed(0)
+    const ccHahaDir = path.join(configDir, 'cc-haha')
+    await fs.mkdir(ccHahaDir, { recursive: true })
+    await fs.writeFile(path.join(ccHahaDir, 'desktop-ui.json.invalid-1700000000-abc123'), '{old-corrupt')
+
+    // Historical desktop-ui.json.invalid-* without session-pins.json does not block pinning.
+    const created = await request(`/${idFor(0)}/pin`, 'PATCH', { pinned: true })
+    expect(created.status).toBe(200)
+    expect(await created.json()).toEqual({ success: true, pinned: true, pinnedSessionIds: [idFor(0)] })
+
+    // Corrupt or future-version session-pins.json fails closed without overwriting.
+    const pinsPath = path.join(ccHahaDir, 'session-pins.json')
+    await fs.writeFile(pinsPath, '{corrupt-pins')
+    expect((await request(`/${idFor(0)}/pin`, 'PATCH', { pinned: false })).status).toBe(500)
+    expect(await fs.readFile(pinsPath, 'utf8')).toBe('{corrupt-pins')
+
+    const futurePayload = JSON.stringify({ schemaVersion: 99, pinnedSessions: [idFor(0)] })
+    await fs.writeFile(pinsPath, futurePayload)
+    expect((await request(`/${idFor(0)}/pin`, 'PATCH', { pinned: false })).status).toBe(500)
+    expect(await fs.readFile(pinsPath, 'utf8')).toBe(futurePayload)
+  })
+
+  it('rejects pinning sessions created in-process after retention cleanup removes their transcript or under cleanupPeriodDays === 0', async () => {
+    resetSettingsCache()
+    try {
+      // 1. Created via createSession (populates knownSessionKeys), then expired and removed by cleanup.
+      const created = await sessionService.createSession(projectRoot)
+      const transcriptPath = path.join(
+        configDir,
+        'projects',
+        sanitizePath(created.workDir),
+        `${created.sessionId}.jsonl`,
+      )
+      const expired = new Date('2020-01-01T00:00:00.000Z')
+      await fs.utimes(transcriptPath, expired, expired)
+      expect(await cleanupOldSessionFiles(new Date())).toEqual({ messages: 1, errors: 0 })
+
+      const pinExpired = await request(`/${created.sessionId}/pin`, 'PATCH', { pinned: true })
+      expect(pinExpired.status).toBe(404)
+      expect(sessionService.listPinnedSessionIds()).toEqual([])
+
+      // 2. Under cleanupPeriodDays === 0 (incognito / memory-only session), pinning returns 404
+      // and never writes the incognito session UUID to cc-haha/session-pins.json.
+      await fs.writeFile(path.join(configDir, 'settings.json'), JSON.stringify({ cleanupPeriodDays: 0 }), 'utf-8')
+      resetSettingsCache()
+      const incognito = await sessionService.createSession(projectRoot)
+      const pinIncognito = await request(`/${incognito.sessionId}/pin`, 'PATCH', { pinned: true })
+      expect(pinIncognito.status).toBe(404)
+      expect(sessionService.listPinnedSessionIds()).toEqual([])
+      await expect(fs.access(path.join(configDir, 'cc-haha', 'session-pins.json'))).rejects.toThrow()
+    } finally {
+      await fs.rm(path.join(configDir, 'settings.json'), { force: true })
+      resetSettingsCache()
+    }
   })
 })

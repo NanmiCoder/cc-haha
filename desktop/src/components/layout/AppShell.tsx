@@ -325,7 +325,17 @@ export function AppShell() {
   }
 
   if (shellLayout !== 'desktop') {
-    return <><MobileShell layout={shellLayout} preferencesRequest={desktopUiPreferencesRequest} /><TaskEditorHost /><ThemeDiyStudioHost /></>
+    return (
+      <>
+        <MobileShell
+          layout={shellLayout}
+          preferencesRequest={desktopUiPreferencesRequest}
+          onPreferencesConsumed={consumeDesktopUiPreferencesRequest}
+        />
+        <TaskEditorHost />
+        <ThemeDiyStudioHost />
+      </>
+    )
   }
 
   return (

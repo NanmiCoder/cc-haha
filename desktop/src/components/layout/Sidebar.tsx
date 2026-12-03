@@ -206,6 +206,7 @@ export function Sidebar({
   const [collapsedProjectKeys, setCollapsedProjectKeys] = useState<Set<string>>(() => readStoredProjectCollapsed())
   const [projectOrder, setProjectOrder] = useState<string[]>(() => readStoredProjectOrder())
   const [pinnedProjectKeys, setPinnedProjectKeys] = useState<Set<string>>(() => readStoredProjectPins())
+  const pinnedSessionIds = useSessionStore((s) => s.pinnedSessionIds)
   const [hiddenProjectKeys, setHiddenProjectKeys] = useState<Set<string>>(() => readStoredProjectHidden())
   const [projectOrganization, setProjectOrganizationState] = useState<SidebarProjectOrganization>(() => readStoredProjectOrganization())
   const [projectSortBy, setProjectSortByState] = useState<SidebarProjectSortBy>(() => readStoredProjectSortBy())
@@ -226,6 +227,11 @@ export function Sidebar({
   const projectHeaderSubmenuRef = useRef<HTMLDivElement>(null)
   const projectHeaderActionsRef = useRef<HTMLDivElement>(null)
   const sidebarPreferenceRevisionRef = useRef(0)
+  const pinnedSessionIdsRef = useRef<string[]>(pinnedSessionIds)
+  pinnedSessionIdsRef.current = pinnedSessionIds
+  useEffect(() => {
+    useSessionStore.getState().hydratePinnedSessionsFromCache()
+  }, [])
   const sessionScrollAreaRef = useRef<HTMLDivElement>(null)
   const pendingSessionScrollAnchorRef = useRef<SessionScrollAnchor | null>(null)
   const refreshSessionsNow = useSessionListAutoRefresh(fetchSessions, indexBuilding)
@@ -324,6 +330,29 @@ export function Sidebar({
 
   // Open archive tabs keep their metadata in the store, outside the default list.
   const filteredSessions = useMemo(() => sessions.filter((session) => !session.archived), [sessions])
+  const pinnedSessionIdSet = useMemo(() => new Set(pinnedSessionIds), [pinnedSessionIds])
+  const visiblePinnedSessions = useMemo(() => {
+    if (pinnedSessionIds.length === 0) return []
+    const visibleById = new Map<string, SessionListItem>()
+    for (const session of filteredSessions) {
+      if (hiddenProjectKeys.size > 0 && hiddenProjectKeys.has(getSessionProjectKey(session))) continue
+      visibleById.set(session.id, session)
+    }
+    const ordered: SessionListItem[] = []
+    for (const id of pinnedSessionIds) {
+      const session = visibleById.get(id)
+      if (session) ordered.push(session)
+    }
+    return ordered
+  }, [filteredSessions, hiddenProjectKeys, pinnedSessionIds])
+  const visiblePinnedSessionIdSet = useMemo(
+    () => new Set(visiblePinnedSessions.map((session) => session.id)),
+    [visiblePinnedSessions],
+  )
+  const visiblePinnedSessionIds = useMemo(
+    () => visiblePinnedSessions.map((session) => session.id),
+    [visiblePinnedSessions],
+  )
 
   const projectGroups = useMemo(
     () => groupByProject(filteredSessions, projectSortBy, resolveProjectDisplayName, projectArchivedTotals),
@@ -352,7 +381,6 @@ export function Sidebar({
   // the list is read from — the rows, their order, and search results stay
   // identical — so it stays silent in both the visible sidebar and the live
   // region instead of taking a row to explain itself.
-  const filteredSessionIds = useMemo(() => filteredSessions.map((session) => session.id), [filteredSessions])
   const selectedCount = selectedSessionIds.size
   const sessionsById = useMemo(
     () => new Map(sessions.map((session) => [session.id, session])),
@@ -388,8 +416,53 @@ export function Sidebar({
       : filteredSessions.filter((session) => !hiddenProjectKeys.has(getSessionProjectKey(session)))
     // `clockMinute` only schedules the regrouping; the buckets read the clock now.
     void clockMinute
-    return buildSidebarTaskGroups(visibleSessions, runningSessionIds, Date.now())
-  }, [clockMinute, filteredSessions, hiddenProjectKeys, isTaskView, runningSessionIds])
+    return buildSidebarTaskGroups(visibleSessions, runningSessionIds, Date.now(), pinnedSessionIds)
+  }, [clockMinute, filteredSessions, hiddenProjectKeys, isTaskView, pinnedSessionIds, runningSessionIds])
+  // Batch Shift+Click range selection must follow visual rendered order so
+  // adjacent rows in the Pinned section or across projects never select
+  // intermediate unpinned or hidden-project rows by timestamp.
+  const renderedSessionIds = useMemo(() => {
+    if (isTaskView) {
+      return taskGroups.flatMap((group) => group.sessions.map((session) => session.id))
+    }
+    const ids = [...visiblePinnedSessionIds]
+    for (const project of visibleProjectGroups) {
+      if (collapsedProjectKeys.has(project.key)) continue
+      const unpinnedSessions = visiblePinnedSessionIdSet.size === 0
+        ? project.sessions
+        : project.sessions.filter((session) => !visiblePinnedSessionIdSet.has(session.id))
+      const visibleItems = getVisibleProjectSessions(
+        unpinnedSessions,
+        expandedProjectKeys.has(project.key),
+        activeTabId,
+        attentionSessionIds,
+      )
+      for (const session of visibleItems) ids.push(session.id)
+    }
+    return ids
+  }, [
+    activeTabId,
+    attentionSessionIds,
+    collapsedProjectKeys,
+    expandedProjectKeys,
+    isTaskView,
+    taskGroups,
+    visiblePinnedSessionIdSet,
+    visiblePinnedSessionIds,
+    visibleProjectGroups,
+  ])
+  const visibleBatchSessionIds = useMemo(() => {
+    if (isTaskView) {
+      return taskGroups.flatMap((group) => group.sessions.map((session) => session.id))
+    }
+    const ids = [...visiblePinnedSessionIds]
+    for (const project of visibleProjectGroups) {
+      for (const session of project.sessions) {
+        if (!visiblePinnedSessionIdSet.has(session.id)) ids.push(session.id)
+      }
+    }
+    return ids
+  }, [isTaskView, taskGroups, visiblePinnedSessionIdSet, visiblePinnedSessionIds, visibleProjectGroups])
   const workspaceLabelFor = useCallback(
     (session: SessionListItem) => getSessionWorkspaceLabel(session, resolveProjectDisplayName),
     // 改过的项目名要跟着变；与 projectGroups 同一个 revision 依赖。
@@ -419,15 +492,27 @@ export function Sidebar({
     }
   }, [])
 
-  const applySidebarProjectPreferences = useCallback((preferences: SidebarProjectPreferences) => {
-    setProjectOrder(preferences.projectOrder)
-    setPinnedProjectKeys(new Set(preferences.pinnedProjects))
-    setHiddenProjectKeys(new Set(preferences.hiddenProjects))
-    setProjectOrganizationState(preferences.projectOrganization)
-    setProjectSortByState(preferences.projectSortBy)
+  const applySidebarProjectPreferences = useCallback((
+    preferences: SidebarProjectPreferences,
+    options?: { authoritative?: boolean },
+  ) => {
+    const normalized = normalizeSidebarProjectPreferences(preferences)
+    setProjectOrder(normalized.projectOrder)
+    setPinnedProjectKeys(new Set(normalized.pinnedProjects))
+    if (options?.authoritative) {
+      useSessionStore.getState().hydratePinnedSessionsFromPreferences(normalized.pinnedSessions, {
+        authoritative: true,
+      })
+    }
+    setHiddenProjectKeys(new Set(normalized.hiddenProjects))
+    setProjectOrganizationState(normalized.projectOrganization)
+    setProjectSortByState(normalized.projectSortBy)
   }, [])
 
-  const persistSidebarProjectPreferences = useCallback((preferences: SidebarProjectPreferences) => {
+  const persistSidebarProjectPreferences = useCallback((
+    preferences: SidebarProjectPreferences,
+    serverPatch?: Partial<SidebarProjectPreferences>,
+  ) => {
     const normalized = normalizeSidebarProjectPreferences(preferences)
     sidebarPreferenceRevisionRef.current += 1
     writeCachedSidebarProjectPreferences(normalized)
@@ -435,7 +520,16 @@ export function Sidebar({
       const request = desktopUiPreferencesRequest
       queueMicrotask(() => onDesktopUiPreferencesConsumed?.(request))
     }
-    void desktopUiPreferencesApi.updateSidebarPreferences(normalized).catch(() => undefined)
+    // Send field-scoped patches so project-level sidebar edits on Desktop
+    // never overwrite `pinnedSessions` modified from Mobile/H5 (and vice versa).
+    const payload: Partial<SidebarProjectPreferences> = serverPatch ?? {
+      projectOrder: normalized.projectOrder,
+      pinnedProjects: normalized.pinnedProjects,
+      hiddenProjects: normalized.hiddenProjects,
+      projectOrganization: normalized.projectOrganization,
+      projectSortBy: normalized.projectSortBy,
+    }
+    return desktopUiPreferencesApi.updateSidebarPreferences(payload).catch(() => undefined)
   }, [desktopUiPreferencesRequest, onDesktopUiPreferencesConsumed])
 
   const restoreHiddenProjectForWorkDir = useCallback((workDir: string | null | undefined, exact = false) => {
@@ -451,6 +545,7 @@ export function Sidebar({
         next,
         projectOrganization,
         projectSortBy,
+        pinnedSessionIdsRef.current,
       ))
       return next
     })
@@ -472,11 +567,28 @@ export function Sidebar({
         const serverPreferences = normalizeSidebarProjectPreferences(response.preferences.sidebar)
         const effectivePreferences = response.exists ? serverPreferences : localPreferences
 
-        applySidebarProjectPreferences(effectivePreferences)
-        writeCachedSidebarProjectPreferences(effectivePreferences)
+        applySidebarProjectPreferences(effectivePreferences, { authoritative: response.exists })
+        if (!response.exists && serverPreferences.pinnedSessions.length > 0) {
+          useSessionStore.getState().hydratePinnedSessionsFromPreferences(serverPreferences.pinnedSessions, {
+            authoritative: true,
+          })
+        }
+        writeCachedSidebarProjectPreferences({
+          ...effectivePreferences,
+          pinnedSessions: useSessionStore.getState().pinnedSessionIds,
+        })
 
         if (!response.exists && hasSidebarProjectPreferences(localPreferences)) {
-          void desktopUiPreferencesApi.updateSidebarPreferences(localPreferences).catch(() => undefined)
+          // Omit `pinnedSessions` from legacy localStorage backfill: pins are
+          // server-authoritative in `session-pins.json`, so backfilling local
+          // cache would race startup and could upload pins across servers.
+          void desktopUiPreferencesApi.updateSidebarPreferences({
+            projectOrder: localPreferences.projectOrder,
+            pinnedProjects: localPreferences.pinnedProjects,
+            hiddenProjects: localPreferences.hiddenProjects,
+            projectOrganization: localPreferences.projectOrganization,
+            projectSortBy: localPreferences.projectSortBy,
+          }).catch(() => undefined)
         }
       })
       .catch(() => {
@@ -559,7 +671,7 @@ export function Sidebar({
       dropPosition,
     )
     setProjectOrder(nextOrder)
-    persistSidebarProjectPreferences(buildSidebarProjectPreferences(nextOrder, pinnedProjectKeys, hiddenProjectKeys, projectOrganization, projectSortBy))
+    persistSidebarProjectPreferences(buildSidebarProjectPreferences(nextOrder, pinnedProjectKeys, hiddenProjectKeys, projectOrganization, projectSortBy, pinnedSessionIdsRef.current))
     clearProjectDragState()
   }, [clearProjectDragState, draggingProjectKey, hiddenProjectKeys, orderedProjectGroups, persistSidebarProjectPreferences, pinnedProjectKeys, projectDropTarget, projectOrganization, projectSortBy])
 
@@ -634,6 +746,7 @@ export function Sidebar({
       hiddenProjectKeys,
       organization,
       projectSortBy,
+      pinnedSessionIdsRef.current,
     ))
   }, [hiddenProjectKeys, persistSidebarProjectPreferences, pinnedProjectKeys, projectOrder, projectSortBy])
 
@@ -662,6 +775,7 @@ export function Sidebar({
       hiddenProjectKeys,
       projectOrganization,
       sortBy,
+      pinnedSessionIdsRef.current,
     ))
   }, [hiddenProjectKeys, persistSidebarProjectPreferences, pinnedProjectKeys, projectOrganization])
 
@@ -756,6 +870,18 @@ export function Sidebar({
     }
   }, [t])
 
+  const togglePinnedSession = useCallback((sessionId: string) => {
+    setContextMenu(null)
+    const nextPinned = !useSessionStore.getState().pinnedSessionIds.includes(sessionId)
+    void useSessionStore.getState().setSessionPinned(sessionId, nextPinned).catch(() => {
+      addToast({ type: 'error', message: t('sidebar.pinSessionFailed') })
+    })
+  }, [addToast, t])
+
+  const prunePinnedSessions = useCallback((deletedIds: readonly string[]) => {
+    useSessionStore.getState().pruneLocalPinnedSessions(deletedIds)
+  }, [])
+
   const togglePinnedProject = useCallback((projectKey: string) => {
     setProjectContextMenu(null)
     setPinnedProjectKeys((current) => {
@@ -765,7 +891,7 @@ export function Sidebar({
       } else {
         next.add(projectKey)
       }
-      persistSidebarProjectPreferences(buildSidebarProjectPreferences(projectOrder, next, hiddenProjectKeys, projectOrganization, projectSortBy))
+      persistSidebarProjectPreferences(buildSidebarProjectPreferences(projectOrder, next, hiddenProjectKeys, projectOrganization, projectSortBy, pinnedSessionIdsRef.current))
       return next
     })
   }, [hiddenProjectKeys, persistSidebarProjectPreferences, projectOrder, projectOrganization, projectSortBy])
@@ -782,6 +908,7 @@ export function Sidebar({
         next,
         projectOrganization,
         projectSortBy,
+        pinnedSessionIdsRef.current,
       ))
       return next
     })
@@ -797,7 +924,7 @@ export function Sidebar({
       } else {
         next.add(project.key)
       }
-      persistSidebarProjectPreferences(buildSidebarProjectPreferences(projectOrder, pinnedProjectKeys, next, projectOrganization, projectSortBy))
+      persistSidebarProjectPreferences(buildSidebarProjectPreferences(projectOrder, pinnedProjectKeys, next, projectOrganization, projectSortBy, pinnedSessionIdsRef.current))
       return next
     })
     if (!wasHidden) {
@@ -816,7 +943,7 @@ export function Sidebar({
       if (current.has(project.key)) return current
       const next = new Set(current)
       next.add(project.key)
-      persistSidebarProjectPreferences(buildSidebarProjectPreferences(projectOrder, pinnedProjectKeys, next, projectOrganization, projectSortBy))
+      persistSidebarProjectPreferences(buildSidebarProjectPreferences(projectOrder, pinnedProjectKeys, next, projectOrganization, projectSortBy, pinnedSessionIdsRef.current))
       return next
     })
     addToast({
@@ -903,20 +1030,22 @@ export function Sidebar({
 
   const confirmDelete = useCallback(async () => {
     if (!pendingDeleteSessionId) return
-    await deleteSession(pendingDeleteSessionId)
-    disconnectSession(pendingDeleteSessionId)
-    releaseWorkspaceSession(pendingDeleteSessionId)
-    closeTab(pendingDeleteSessionId)
+    const sessionId = pendingDeleteSessionId
+    await deleteSession(sessionId)
+    prunePinnedSessions([sessionId])
+    disconnectSession(sessionId)
+    releaseWorkspaceSession(sessionId)
+    closeTab(sessionId)
     setPendingDeleteSessionId(null)
-  }, [closeTab, deleteSession, disconnectSession, pendingDeleteSessionId])
+  }, [closeTab, deleteSession, disconnectSession, pendingDeleteSessionId, prunePinnedSessions])
 
   const handleBatchSessionClick = useCallback((event: React.MouseEvent, id: string) => {
     if (event.shiftKey && lastSelectedSessionId) {
-      const start = filteredSessionIds.indexOf(lastSelectedSessionId)
-      const end = filteredSessionIds.indexOf(id)
+      const start = renderedSessionIds.indexOf(lastSelectedSessionId)
+      const end = renderedSessionIds.indexOf(id)
       if (start >= 0 && end >= 0) {
         const [from, to] = start < end ? [start, end] : [end, start]
-        selectSessions(filteredSessionIds.slice(from, to + 1))
+        selectSessions(renderedSessionIds.slice(from, to + 1))
         setLastSelectedSessionId(id)
         return
       }
@@ -924,7 +1053,7 @@ export function Sidebar({
 
     toggleSessionSelected(id)
     setLastSelectedSessionId(id)
-  }, [filteredSessionIds, lastSelectedSessionId, selectSessions, toggleSessionSelected])
+  }, [lastSelectedSessionId, renderedSessionIds, selectSessions, toggleSessionSelected])
 
   /** 两个视图共用一份「点会话行」的行为，避免任务视图漏掉批量模式这一支。 */
   const handleSessionRowClick = useCallback((event: React.MouseEvent, session: SessionListItem) => {
@@ -989,6 +1118,7 @@ export function Sidebar({
     setIsBatchDeleting(true)
     try {
       const result = await deleteSessions(ids)
+      prunePinnedSessions(result.successes)
       for (const sessionId of result.successes) {
         disconnectSession(sessionId)
         releaseWorkspaceSession(sessionId)
@@ -1016,7 +1146,7 @@ export function Sidebar({
     } finally {
       setIsBatchDeleting(false)
     }
-  }, [addToast, closeTab, deleteSessions, disconnectSession, handleExitBatchMode, pendingBatchDeleteSessionIds, t])
+  }, [addToast, closeTab, deleteSessions, disconnectSession, handleExitBatchMode, pendingBatchDeleteSessionIds, prunePinnedSessions, t])
 
   const toggleGroupSelection = useCallback((ids: string[]) => {
     const allSelected = ids.every((id) => selectedSessionIds.has(id))
@@ -1075,6 +1205,7 @@ export function Sidebar({
         nextHidden,
         nextOrganization,
         projectSortBy,
+        pinnedSessionIdsRef.current,
       ))
     }
 
@@ -1142,7 +1273,7 @@ export function Sidebar({
     headerButton?.focus({ preventScroll: true })
   }, [archiveView, highlightedProject, isTaskView, sidebarOpen, visibleProjectGroups])
 
-  const toggleProjectSessionExpansion = useCallback((projectKey: string) => {
+  const toggleProjectSessionExpansion = useCallback((projectKey: string, shouldLoadMore = false) => {
     setExpandedProjectKeys((current) => {
       const next = new Set(current)
       if (next.has(projectKey)) {
@@ -1152,6 +1283,9 @@ export function Sidebar({
       }
       return next
     })
+    if (shouldLoadMore) {
+      void useSessionStore.getState().loadMoreProjectSessions(projectKey)
+    }
   }, [])
 
   const handleStartRename = useCallback((id: string, currentTitle: string) => {
@@ -1186,13 +1320,13 @@ export function Sidebar({
 
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'a') {
         event.preventDefault()
-        selectSessions(filteredSessionIds)
+        selectSessions(visibleBatchSessionIds)
       }
     }
 
     document.addEventListener('keydown', handleKeyDown)
     return () => document.removeEventListener('keydown', handleKeyDown)
-  }, [filteredSessionIds, handleExitBatchMode, isBatchMode, selectSessions])
+  }, [handleExitBatchMode, isBatchMode, selectSessions, visibleBatchSessionIds])
 
   const isMacDesktop = getDesktopHost().isDesktop && detectPlatform() === 'mac'
   const sidebarTransition = useSidebarTransition(expanded)
@@ -1442,16 +1576,16 @@ export function Sidebar({
                   <button
                     type="button"
                     onClick={() => {
-                      if (filteredSessionIds.every((id) => selectedSessionIds.has(id))) {
-                        deselectSessions(filteredSessionIds)
+                      if (visibleBatchSessionIds.every((id) => selectedSessionIds.has(id))) {
+                        deselectSessions(visibleBatchSessionIds)
                       } else {
-                        selectSessions(filteredSessionIds)
+                        selectSessions(visibleBatchSessionIds)
                       }
                     }}
-                    disabled={filteredSessionIds.length === 0}
+                    disabled={visibleBatchSessionIds.length === 0}
                     className="h-6 flex-shrink-0 rounded-[var(--radius-sm)] px-1.5 text-[11px] font-medium text-[var(--color-text-secondary)] transition-colors hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] disabled:opacity-50"
                   >
-                    {filteredSessionIds.length > 0 && filteredSessionIds.every((id) => selectedSessionIds.has(id))
+                    {visibleBatchSessionIds.length > 0 && visibleBatchSessionIds.every((id) => selectedSessionIds.has(id))
                       ? t('sidebar.batchDeselectAll')
                       : t('sidebar.batchSelectAll')}
                   </button>
@@ -1534,6 +1668,7 @@ export function Sidebar({
                   activeTabId={activeTabId}
                   runningSessionIds={runningSessionIds}
                   attentionSessionIds={attentionSessionIds}
+                  pinnedSessionIds={pinnedSessionIdSet}
                   selectedSessionIds={selectedSessionIds}
                   isBatchMode={isBatchMode}
                   renamingId={renamingId}
@@ -1547,23 +1682,109 @@ export function Sidebar({
                   onSessionOpenMenu={handleOpenSessionMenu}
                   t={t}
                 />
-              ) : visibleProjectGroups.map((project) => {
-                const projectCollapsed = collapsedProjectKeys.has(project.key)
-                const sessionsExpanded = expandedProjectKeys.has(project.key)
-                const visibleItems = projectCollapsed
-                  ? []
-                  : getVisibleProjectSessions(project.sessions, sessionsExpanded, activeTabId, attentionSessionIds)
-                const hiddenCount = project.sessions.length - visibleItems.length
-                const projectSessionTotal = projectSessionTotals[project.key]
-                // Kept in the list only by its archive: no session left to show.
-                const archiveOnly = project.sessions.length === 0 && !projectSessionTotal
-                const hasUnloadedSessions = projectSessionTotal === undefined
-                  ? false
-                  : projectSessionTotal > project.sessions.length
-                const showSessionFoldControl = project.sessions.length > PROJECT_GROUP_VISIBLE_COUNT ||
-                  (projectSessionTotal ?? 0) > PROJECT_GROUP_VISIBLE_COUNT
-                const groupIds = project.sessions.map((session) => session.id)
-                const groupSelectedCount = groupIds.filter((id) => selectedSessionIds.has(id)).length
+              ) : (
+                <>
+                  {visiblePinnedSessions.length > 0 && (() => {
+                    const pinnedSelectedCount = visiblePinnedSessionIds.filter((id) => selectedSessionIds.has(id)).length
+                    return (
+                      <section
+                        data-testid="sidebar-pinned-sessions-section"
+                        aria-label={t('sidebar.pinnedSessions')}
+                        className="mb-3"
+                      >
+                        <div className="flex h-7 items-center gap-1.5 px-2">
+                          <Pin size={12} strokeWidth={ICON_STROKE} className="flex-shrink-0 text-[var(--color-text-tertiary)]" aria-hidden="true" />
+                          <span className="min-w-0 flex-1 truncate text-[12px] font-semibold text-[var(--color-text-secondary)]">
+                            {t('sidebar.pinnedSessions')}
+                          </span>
+                          {isBatchMode ? (
+                            <button
+                              type="button"
+                              onClick={() => toggleGroupSelection(visiblePinnedSessionIds)}
+                              className={`h-6 rounded-[var(--radius-sm)] px-1.5 text-[11px] font-medium transition-colors hover:bg-[var(--color-sidebar-item-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] ${
+                                pinnedSelectedCount > 0
+                                  ? 'text-[var(--color-text-primary)]'
+                                  : 'text-[var(--color-text-tertiary)] hover:text-[var(--color-text-secondary)]'
+                              }`}
+                              aria-label={t('sidebar.batchSelectGroup', { group: t('sidebar.pinnedSessions') })}
+                            >
+                              {pinnedSelectedCount === visiblePinnedSessionIds.length
+                                ? t('sidebar.batchDeselectAll')
+                                : t('sidebar.batchSelectAll')}
+                            </button>
+                          ) : (
+                            <span
+                              data-testid="sidebar-pinned-sessions-count"
+                              className="flex-shrink-0 text-[11px] font-medium tabular-nums text-[var(--color-text-tertiary)]"
+                            >
+                              {visiblePinnedSessions.length}
+                            </span>
+                          )}
+                        </div>
+                        <div className="mt-px">
+                          {visiblePinnedSessions.map((session) => (
+                            <div
+                              key={session.id}
+                              data-sidebar-session-id={session.id}
+                              className="group/session-row relative mb-px last:mb-0"
+                            >
+                              {renamingId === session.id ? (
+                                <input
+                                  autoFocus
+                                  aria-label={t('common.rename')}
+                                  value={renameValue}
+                                  onChange={(e) => setRenameValue(e.target.value)}
+                                  onBlur={handleFinishRename}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') handleFinishRename()
+                                    if (e.key === 'Escape') cancelRename()
+                                  }}
+                                  className="v6c-field h-[30px] w-full rounded-[var(--radius-control)] border border-[var(--color-border-focus)] px-2 text-[13px] text-[var(--color-text-primary)] outline-none"
+                                />
+                              ) : (
+                                <SidebarSessionCard
+                                  session={session}
+                                  variant="task"
+                                  workspaceLabel={workspaceLabelFor(session)}
+                                  isPinned
+                                  isActive={session.id === activeTabId}
+                                  isSelected={selectedSessionIds.has(session.id)}
+                                  isRunning={runningSessionIds.has(session.id)}
+                                  needsAttention={attentionSessionIds.has(session.id)}
+                                  isBatchMode={isBatchMode}
+                                  onClick={handleSessionRowClick}
+                                  onContextMenu={handleContextMenu}
+                                  onOpenMenu={handleOpenSessionMenu}
+                                  t={t}
+                                />
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      </section>
+                    )
+                  })()}
+                  {visibleProjectGroups.map((project) => {
+                    const projectCollapsed = collapsedProjectKeys.has(project.key)
+                    const sessionsExpanded = expandedProjectKeys.has(project.key)
+                    const unpinnedSessions = visiblePinnedSessionIdSet.size === 0
+                      ? project.sessions
+                      : project.sessions.filter((session) => !visiblePinnedSessionIdSet.has(session.id))
+                    const visibleItems = projectCollapsed
+                      ? []
+                      : getVisibleProjectSessions(unpinnedSessions, sessionsExpanded, activeTabId, attentionSessionIds)
+                    const hiddenCount = unpinnedSessions.length - visibleItems.length
+                    const projectSessionTotal = projectSessionTotals[project.key]
+                    // Kept in the list only by its archive: no session left to show.
+                    const archiveOnly = project.sessions.length === 0 && !projectSessionTotal
+                    const hasUnloadedSessions = projectSessionTotal === undefined
+                      ? false
+                      : projectSessionTotal > project.sessions.length
+                    const showSessionFoldControl = unpinnedSessions.length > PROJECT_GROUP_VISIBLE_COUNT ||
+                      hasUnloadedSessions ||
+                      (sessionsExpanded && project.sessions.length > PROJECT_GROUP_VISIBLE_COUNT)
+                    const groupIds = unpinnedSessions.map((session) => session.id)
+                    const groupSelectedCount = groupIds.filter((id) => selectedSessionIds.has(id)).length
                 const history = projectHistory[project.key]
                 const isProjectDragging = draggingProjectKey === project.key
                 const isProjectPinned = pinnedProjectKeys.has(project.key)
@@ -1638,7 +1859,7 @@ export function Sidebar({
                         )}
                       </button>
                       <div className="flex flex-shrink-0 items-center gap-1">
-                        {isBatchMode && !archiveOnly && (
+                        {isBatchMode && !archiveOnly && groupIds.length > 0 && (
                           <button
                             type="button"
                             onClick={() => toggleGroupSelection(groupIds)}
@@ -1710,6 +1931,7 @@ export function Sidebar({
                               {renamingId === session.id ? (
                                 <input
                                   autoFocus
+                                  aria-label={t('common.rename')}
                                   value={renameValue}
                                   onChange={(e) => setRenameValue(e.target.value)}
                                   onBlur={handleFinishRename}
@@ -1748,7 +1970,10 @@ export function Sidebar({
                           <div className="mt-px flex justify-start">
                             <button
                               type="button"
-                              onClick={() => toggleProjectSessionExpansion(project.key)}
+                              onClick={() => toggleProjectSessionExpansion(
+                                project.key,
+                                !sessionsExpanded && hiddenCount === 0 && hasUnloadedSessions,
+                              )}
                               className="inline-flex h-7 items-center justify-start rounded-[var(--radius-control)] pl-8 pr-2 text-[12px] text-[var(--color-text-tertiary)] transition-colors hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]"
                               aria-expanded={sessionsExpanded}
                             >
@@ -1764,8 +1989,10 @@ export function Sidebar({
                       <div className="pointer-events-none absolute -bottom-1 left-1 right-1 z-[var(--z-raised)] h-0.5 rounded-full bg-[var(--color-brand)]" />
                     )}
                   </section>
-                )
-              })}
+                    )
+                  })}
+                </>
+              )}
             </ScrollArea>
           </div>
 
@@ -1874,6 +2101,14 @@ export function Sidebar({
           className="dropdown-glass popover-motion fixed z-[var(--z-dropdown)] min-w-[180px] overflow-y-auto rounded-[var(--radius-xl)] p-[5px] [-webkit-app-region:no-drag]"
           style={sessionContextMenuPosition.style}
         >
+          <SidebarMenuItem
+            icon={pinnedSessionIdSet.has(contextMenu.id)
+              ? <PinOff size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />
+              : <Pin size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
+            onClick={() => togglePinnedSession(contextMenu.id)}
+          >
+            {t(pinnedSessionIdSet.has(contextMenu.id) ? 'sidebar.unpinSession' : 'sidebar.pinSession')}
+          </SidebarMenuItem>
           <SidebarMenuItem
             icon={<Pencil size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
             onClick={() => {

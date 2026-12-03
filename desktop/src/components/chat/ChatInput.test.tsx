@@ -29,6 +29,7 @@ const mocks = vi.hoisted(() => ({
   create: vi.fn(),
   delete: vi.fn(),
   list: vi.fn(),
+  setPinned: vi.fn(),
   getMessages: vi.fn(),
   getGitInfo: vi.fn(),
   getSlashCommands: vi.fn(),
@@ -70,6 +71,7 @@ vi.mock('../../api/sessions', () => ({
     create: mocks.create,
     delete: mocks.delete,
     list: mocks.list,
+    setPinned: mocks.setPinned,
     getMessages: mocks.getMessages,
     getGitInfo: mocks.getGitInfo,
     invalidateGitInfo: vi.fn(),
@@ -4999,6 +5001,120 @@ describe('ChatInput file mentions', () => {
       modelId: 'gemini-3.8-pro',
       effortLevel: 'high',
     })
+  })
+
+  it('migrates a pinned empty session ID in place before deleting the old session on folder switch', async () => {
+    installElectronFileHost()
+    mocks.dialogOpen.mockResolvedValueOnce('/other')
+    mocks.create.mockResolvedValueOnce({ sessionId: 'session-migrated-pin', workDir: '/other' })
+    mocks.setPinned.mockResolvedValueOnce({
+      success: true,
+      pinned: true,
+      pinnedSessionIds: ['existing-pin', 'session-migrated-pin'],
+    })
+    mocks.delete.mockResolvedValueOnce(undefined)
+    mocks.getRepositoryContext.mockImplementation(async (workDir: string) => ({
+      ...okRepositoryContext(),
+      workDir,
+      repoRoot: workDir,
+      repoName: workDir.split('/').filter(Boolean).pop() ?? 'repo',
+    }))
+    useSessionStore.getState().setPinnedSessionIds(['existing-pin', sessionId])
+    useSessionStore.setState({
+      sessions: [{
+        id: sessionId,
+        title: 'New Session',
+        createdAt: '2026-11-26T00:00:00.000Z',
+        modifiedAt: '2026-11-26T00:00:00.000Z',
+        messageCount: 0,
+        projectPath: '/repo',
+        workDir: '/repo',
+        workDirExists: true,
+      }],
+      activeSessionId: sessionId,
+    })
+    useChatStore.setState({
+      sessions: {
+        [sessionId]: {
+          ...useChatStore.getState().sessions[sessionId]!,
+          messages: [],
+          chatState: 'idle',
+          connectionState: 'connected',
+        },
+      },
+    })
+
+    render(<ChatInput variant="hero" />)
+
+    await openLocationMenu()
+    fireEvent.click(screen.getAllByTitle('/repo')[0]!)
+    fireEvent.click(await screen.findByRole('button', { name: /Choose a different folder/ }))
+
+    await waitFor(() => {
+      expect(mocks.setPinned).toHaveBeenCalledWith('session-migrated-pin', true, {
+        replaceSessionId: sessionId,
+      })
+    })
+    await waitFor(() => {
+      expect(mocks.delete).toHaveBeenCalledWith(sessionId)
+    })
+    expect(useSessionStore.getState().pinnedSessionIds).toEqual(['existing-pin', 'session-migrated-pin'])
+    useSessionStore.getState().setPinnedSessionIds([])
+  })
+
+  it('surfaces an error toast when migrating a pinned empty session fails on folder switch', async () => {
+    installElectronFileHost()
+    mocks.dialogOpen.mockResolvedValueOnce('/other')
+    mocks.create.mockResolvedValueOnce({ sessionId: 'session-migrated-fail', workDir: '/other' })
+    mocks.setPinned.mockRejectedValueOnce(new Error('pin write failed'))
+    mocks.delete.mockResolvedValueOnce(undefined)
+    mocks.getRepositoryContext.mockImplementation(async (workDir: string) => ({
+      ...okRepositoryContext(),
+      workDir,
+      repoRoot: workDir,
+      repoName: workDir.split('/').filter(Boolean).pop() ?? 'repo',
+    }))
+    useUIStore.setState({ toasts: [] })
+    useSessionStore.getState().setPinnedSessionIds([sessionId])
+    useSessionStore.setState({
+      sessions: [{
+        id: sessionId,
+        title: 'New Session',
+        createdAt: '2026-11-26T00:00:00.000Z',
+        modifiedAt: '2026-11-26T00:00:00.000Z',
+        messageCount: 0,
+        projectPath: '/repo',
+        workDir: '/repo',
+        workDirExists: true,
+      }],
+      activeSessionId: sessionId,
+    })
+    useChatStore.setState({
+      sessions: {
+        [sessionId]: {
+          ...useChatStore.getState().sessions[sessionId]!,
+          messages: [],
+          chatState: 'idle',
+          connectionState: 'connected',
+        },
+      },
+    })
+
+    render(<ChatInput variant="hero" />)
+
+    await openLocationMenu()
+    fireEvent.click(screen.getAllByTitle('/repo')[0]!)
+    fireEvent.click(await screen.findByRole('button', { name: /Choose a different folder/ }))
+
+    await waitFor(() => {
+      expect(useUIStore.getState().toasts).toContainEqual(expect.objectContaining({
+        type: 'error',
+      }))
+    })
+    await waitFor(() => {
+      expect(mocks.delete).toHaveBeenCalledWith(sessionId)
+    })
+    useSessionStore.getState().setPinnedSessionIds([])
   })
 
   it('arms Agent Teams from the + menu in an Antigravity session and sends /swarm idempotently', async () => {

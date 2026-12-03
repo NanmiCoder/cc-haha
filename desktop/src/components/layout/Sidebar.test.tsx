@@ -32,6 +32,7 @@ const sessionsApiMock = vi.hoisted(() => ({
   create: vi.fn(),
   list: vi.fn(),
   listProjectHistory: vi.fn(),
+  setPinned: vi.fn(),
   getFullHistory: vi.fn(),
   getGitInfo: vi.fn(),
   getRepositoryContext: vi.fn(),
@@ -114,6 +115,10 @@ vi.mock('../../i18n', () => ({
       'sidebar.projectActions': 'Project actions for {project}',
       'sidebar.pinProject': 'Pin Project',
       'sidebar.unpinProject': 'Unpin Project',
+      'sidebar.pinSession': 'Pin conversation',
+      'sidebar.unpinSession': 'Unpin conversation',
+      'sidebar.pinnedSessions': 'Pinned',
+      'sidebar.pinSessionFailed': 'Could not update pinned conversations.',
       'sidebar.openInFileManager.darwin': 'Open in Finder',
       'sidebar.openInFileManager.win32': 'Open in File Explorer',
       'sidebar.openInFileManager.linux': 'Open in File Manager',
@@ -134,6 +139,7 @@ vi.mock('../../i18n', () => ({
       'sidebar.sessionNeedsAttention': 'Waiting for your approval',
       'sidebar.taskView': 'Task view',
       'sidebar.tasks': 'Tasks',
+      'sidebar.taskGroup.pinned': 'Pinned',
       'sidebar.taskGroup.running': 'In progress',
       'sidebar.taskGroup.today': 'Today',
       'sidebar.taskGroup.yesterday': 'Yesterday',
@@ -281,6 +287,7 @@ import type { PerSessionState } from '../../stores/chatStore'
 
 const PROJECT_ORDER_STORAGE_KEY = 'cc-haha-sidebar-project-order'
 const PROJECT_PINNED_STORAGE_KEY = 'cc-haha-sidebar-pinned-projects'
+const SESSION_PINNED_STORAGE_KEY = 'cc-haha-sidebar-pinned-sessions'
 const PROJECT_HIDDEN_STORAGE_KEY = 'cc-haha-sidebar-hidden-projects'
 const PROJECT_COLLAPSED_STORAGE_KEY = 'cc-haha-sidebar-collapsed-projects'
 const PROJECT_ORGANIZATION_STORAGE_KEY = 'cc-haha-sidebar-project-organization'
@@ -479,6 +486,12 @@ describe('Sidebar', () => {
     sessionsApiMock.create.mockReset()
     sessionsApiMock.list.mockReset()
     sessionsApiMock.listProjectHistory.mockReset()
+    sessionsApiMock.setPinned.mockReset()
+    sessionsApiMock.setPinned.mockImplementation(async (_sessionId: string, pinned: boolean) => ({
+      success: true as const,
+      pinned,
+      pinnedSessionIds: useSessionStore.getState().pinnedSessionIds,
+    }))
     sessionsApiMock.getFullHistory.mockReset()
     sessionsApiMock.getFullHistory.mockResolvedValue({ messages: [], page: { historyComplete: true, contentTruncated: false, omittedOversizedEntries: 0 } })
     sessionsApiMock.listProjectHistory.mockResolvedValue({ sessions: [], nextCursor: null })
@@ -509,6 +522,7 @@ describe('Sidebar', () => {
     openTargetStoreMock.targets = [{ id: 'finder', kind: 'file_manager', label: 'Finder', platform: 'darwin' }]
     window.localStorage.removeItem(PROJECT_ORDER_STORAGE_KEY)
     window.localStorage.removeItem(PROJECT_PINNED_STORAGE_KEY)
+    window.localStorage.removeItem(SESSION_PINNED_STORAGE_KEY)
     window.localStorage.removeItem(PROJECT_HIDDEN_STORAGE_KEY)
     window.localStorage.removeItem(PROJECT_COLLAPSED_STORAGE_KEY)
     window.localStorage.removeItem(PROJECT_ORGANIZATION_STORAGE_KEY)
@@ -516,6 +530,7 @@ describe('Sidebar', () => {
 
     useTabStore.setState({ tabs: [], activeTabId: null })
     useUIStore.setState({ newSessionDraft: null, activeSettingsTab: 'providers', pendingSettingsTab: null })
+    useSessionStore.getState().setPinnedSessionIds([])
     useSessionStore.setState({
       sessions: [],
       projectHistory: {},
@@ -648,7 +663,7 @@ describe('Sidebar', () => {
     fireEvent.contextMenu(screen.getByText('Archive target'))
     const menu = screen.getByRole('menu')
     expect(within(menu).getAllByRole('menuitem').map((item) => item.textContent)).toEqual([
-      'Rename', 'Copy Markdown', 'Export Markdown', 'sidebar.archiveSession', 'Delete',
+      'Pin conversation', 'Rename', 'Copy Markdown', 'Export Markdown', 'sidebar.archiveSession', 'Delete',
     ])
     expect(within(menu).getByRole('separator')).toBeInTheDocument()
 
@@ -4010,6 +4025,446 @@ describe('Sidebar', () => {
       expect(betaHeader).toHaveClass('px-2')
       expect(betaHeader).not.toHaveClass('pl-3', 'pr-2', 'v6c-active-bar')
       expect(within(betaHeader).getByText('beta-repo')).toHaveClass('text-[var(--color-text-secondary)]')
+    })
+  })
+
+  describe('conversation pinning', () => {
+    it('pins and unpins sessions via right-click and hover menu, keeping stable order and unique session rows', async () => {
+      const older = new Date(Date.now() - 4 * 60 * 60_000).toISOString()
+      const middle = new Date(Date.now() - 2 * 60 * 60_000).toISOString()
+      const newest = new Date(Date.now() - 5 * 60_000).toISOString()
+      useSessionStore.setState({
+        sessions: [
+          makeSession('alpha-new', 'Alpha Newest', '/workspace/alpha', newest),
+          makeSession('alpha-old', 'Alpha Older', '/workspace/alpha', older),
+          makeSession('beta-only', 'Beta Only', '/workspace/beta', middle),
+        ],
+      })
+
+      const { container } = render(<Sidebar />)
+      expect(screen.queryByTestId('sidebar-pinned-sessions-section')).not.toBeInTheDocument()
+
+      // Pin via right-click context menu.
+      fireEvent.contextMenu(screen.getByRole('button', { name: /Alpha Older/ }))
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Pin conversation' }))
+
+      const pinnedSection = screen.getByTestId('sidebar-pinned-sessions-section')
+      expect(within(pinnedSection).getByText('Alpha Older')).toBeInTheDocument()
+      expect(within(pinnedSection).getByTestId('sidebar-pinned-badge')).toBeInTheDocument()
+      expect(within(pinnedSection).getByTestId('sidebar-pinned-sessions-count')).toHaveTextContent('1')
+      // Pinned section renders above project groups and deduplicates rows.
+      const scrollArea = screen.getByTestId('sidebar-session-scroll-area')
+      const sections = [...scrollArea.querySelectorAll('section')]
+      expect(sections[0]).toBe(pinnedSection)
+      expect(container.querySelectorAll('[data-sidebar-session-id="alpha-old"]')).toHaveLength(1)
+
+      // Pin Beta Only via the hover `…` quick-action button; newly pinned session prepends.
+      const betaRow = container.querySelector('[data-sidebar-session-id="beta-only"]') as HTMLElement
+      fireEvent.click(within(betaRow).getByRole('button', { name: 'tasks.moreActions' }))
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Pin conversation' }))
+
+      const pinnedIds = [...pinnedSection.querySelectorAll<HTMLElement>('[data-sidebar-session-id]')]
+        .map((node) => node.dataset.sidebarSessionId)
+      expect(pinnedIds).toEqual(['beta-only', 'alpha-old'])
+      expect(container.querySelectorAll('[data-sidebar-session-id="beta-only"]')).toHaveLength(1)
+      // Beta's only session is pinned, yet the Beta project group stays intact and is not marked all-archived.
+      const betaProjectGroup = screen.getByTestId('sidebar-project-group-workspace-beta')
+      expect(betaProjectGroup).toBeInTheDocument()
+      expect(within(betaProjectGroup).queryByText('sidebar.projectAllArchived')).not.toBeInTheDocument()
+
+      expect(JSON.parse(window.localStorage.getItem(SESSION_PINNED_STORAGE_KEY) ?? '[]')).toEqual([
+        'beta-only',
+        'alpha-old',
+      ])
+      await waitFor(() => {
+        expect(sessionsApiMock.setPinned).toHaveBeenNthCalledWith(1, 'alpha-old', true, undefined)
+        expect(sessionsApiMock.setPinned).toHaveBeenNthCalledWith(2, 'beta-only', true, undefined)
+      })
+
+      // Unpin Beta Only via context menu on the pinned card.
+      fireEvent.contextMenu(within(pinnedSection).getByRole('button', { name: /Beta Only/ }))
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Unpin conversation' }))
+
+      expect(within(pinnedSection).queryByText('Beta Only')).not.toBeInTheDocument()
+      expect(within(betaProjectGroup).getByText('Beta Only')).toBeInTheDocument()
+      await waitFor(() => {
+        expect(sessionsApiMock.setPinned).toHaveBeenNthCalledWith(3, 'beta-only', false, undefined)
+      })
+      expect(JSON.parse(window.localStorage.getItem(SESSION_PINNED_STORAGE_KEY) ?? '[]')).toEqual(['alpha-old'])
+    })
+
+    it('renders pinned sessions in the top pinned group in task view without duplicating them', () => {
+      window.localStorage.setItem(SESSION_PINNED_STORAGE_KEY, JSON.stringify(['s-old', 's-new']))
+      window.localStorage.setItem(PROJECT_ORGANIZATION_STORAGE_KEY, 'time')
+      const now = new Date().toISOString()
+      const old = new Date(Date.now() - 40 * 24 * 60 * 60_000).toISOString()
+      useSessionStore.setState({
+        sessions: [
+          makeSession('s-new', 'New Pinned', '/workspace/alpha', now),
+          makeSession('s-old', 'Old Pinned', '/workspace/beta', old),
+          makeSession('s-today', 'Regular Today', '/workspace/alpha', now),
+        ],
+      })
+
+      const { container } = render(<Sidebar />)
+      const taskList = screen.getByTestId('sidebar-task-list')
+      const pinnedGroup = within(taskList).getByTestId('sidebar-task-group-pinned')
+      const groups = [...taskList.querySelectorAll('section')]
+      expect(groups[0]).toBe(pinnedGroup)
+
+      const pinnedIds = [...pinnedGroup.querySelectorAll<HTMLElement>('[data-sidebar-session-id]')]
+        .map((node) => node.dataset.sidebarSessionId)
+      expect(pinnedIds).toEqual(['s-old', 's-new'])
+      expect(container.querySelectorAll('[data-sidebar-session-id="s-old"]')).toHaveLength(1)
+      expect(container.querySelectorAll('[data-sidebar-session-id="s-new"]')).toHaveLength(1)
+      expect(within(pinnedGroup).getAllByTestId('sidebar-pinned-badge')).toHaveLength(2)
+    })
+
+    it('respects hidden projects, hydrates server pinnedSessions, and ignores corrupt localStorage cache', async () => {
+      window.localStorage.setItem(SESSION_PINNED_STORAGE_KEY, '{corrupt json')
+      const now = new Date().toISOString()
+      useSessionStore.setState({
+        sessions: [
+          makeSession('alpha-1', 'Alpha Session', '/workspace/alpha', now),
+          makeSession('beta-1', 'Beta Session', '/workspace/beta', now),
+        ],
+      })
+
+      const preferencesRequest = Promise.resolve(makeDesktopUiPreferencesResponse({
+        sidebar: {
+          projectOrder: [],
+          pinnedProjects: [],
+          pinnedSessions: ['beta-1', 'alpha-1'],
+          hiddenProjects: ['/workspace/beta'],
+          projectOrganization: 'recentProject',
+          projectSortBy: 'updatedAt',
+        },
+      }))
+
+      render(<Sidebar desktopUiPreferencesRequest={preferencesRequest} />)
+
+      await waitFor(() => {
+        const pinnedSection = screen.getByTestId('sidebar-pinned-sessions-section')
+        expect(within(pinnedSection).getByText('Alpha Session')).toBeInTheDocument()
+        expect(within(pinnedSection).queryByText('Beta Session')).not.toBeInTheDocument()
+      })
+      expect(JSON.parse(window.localStorage.getItem(SESSION_PINNED_STORAGE_KEY) ?? '[]')).toEqual([
+        'beta-1',
+        'alpha-1',
+      ])
+
+      // Restoring hidden projects reveals the previously hidden pinned session in its original pin order.
+      fireEvent.click(screen.getByRole('button', { name: 'Project menu' }))
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Restore hidden projects (1)' }))
+      await waitFor(() => {
+        const pinnedSection = screen.getByTestId('sidebar-pinned-sessions-section')
+        const ids = [...pinnedSection.querySelectorAll<HTMLElement>('[data-sidebar-session-id]')]
+          .map((node) => node.dataset.sidebarSessionId)
+        expect(ids).toEqual(['beta-1', 'alpha-1'])
+      })
+    })
+
+    it('hides archived pinned sessions and prunes single or batch deleted session IDs from pinnedSessions', async () => {
+      window.localStorage.setItem(SESSION_PINNED_STORAGE_KEY, JSON.stringify(['s-1', 's-2', 's-3']))
+      deleteSession.mockResolvedValue(undefined)
+      deleteSessions.mockResolvedValue({ ok: true, successes: ['s-2'], failures: [] })
+      const now = new Date().toISOString()
+      useSessionStore.setState({
+        sessions: [
+          makeSession('s-1', 'Pinned One', '/workspace/alpha', now),
+          makeSession('s-2', 'Pinned Two', '/workspace/alpha', now),
+          { ...makeSession('s-3', 'Archived Pin', '/workspace/alpha', now), archived: true },
+        ],
+      })
+
+      render(<Sidebar />)
+      const pinnedSection = screen.getByTestId('sidebar-pinned-sessions-section')
+      expect(within(pinnedSection).getByText('Pinned One')).toBeInTheDocument()
+      expect(within(pinnedSection).getByText('Pinned Two')).toBeInTheDocument()
+      expect(within(pinnedSection).queryByText('Archived Pin')).not.toBeInTheDocument()
+
+      // Single delete prunes s-1 from pinnedSessions.
+      fireEvent.contextMenu(within(pinnedSection).getByRole('button', { name: /Pinned One/ }))
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Delete' }))
+      fireEvent.click(screen.getByRole('button', { name: 'Delete' }))
+
+      await waitFor(() => expect(deleteSession).toHaveBeenCalledWith('s-1'))
+      await waitFor(() => {
+        expect(useSessionStore.getState().pinnedSessionIds).toEqual(['s-2', 's-3'])
+      })
+      expect(JSON.parse(window.localStorage.getItem(SESSION_PINNED_STORAGE_KEY) ?? '[]')).toEqual(['s-2', 's-3'])
+
+      // Batch delete prunes s-2 from pinnedSessions.
+      fireEvent.click(screen.getByRole('button', { name: 'Batch manage' }))
+      fireEvent.click(within(screen.getByTestId('sidebar-pinned-sessions-section')).getByRole('button', { name: /Pinned Two/ }))
+      fireEvent.click(screen.getByRole('button', { name: 'Delete selected (1)' }))
+      fireEvent.click(screen.getByRole('button', { name: 'Delete' }))
+
+      await waitFor(() => expect(deleteSessions).toHaveBeenCalledWith(['s-2']))
+      await waitFor(() => {
+        expect(useSessionStore.getState().pinnedSessionIds).toEqual(['s-3'])
+      })
+      expect(JSON.parse(window.localStorage.getItem(SESSION_PINNED_STORAGE_KEY) ?? '[]')).toEqual(['s-3'])
+    })
+
+    it('loads unloaded history when clicking Expand display with partial pinned rows (hiddenCount === 0)', async () => {
+      const base = new Date('2026-05-15T10:00:00.000Z').getTime()
+      const recentSix = Array.from({ length: 6 }, (_, index) => (
+        makeSession(`alpha-${index + 1}`, `Alpha ${index + 1}`, '/workspace/alpha', new Date(base - index * 1000).toISOString())
+      ))
+      const older = makeSession('alpha-7', 'Alpha 7 Unloaded', '/workspace/alpha', '2026-05-01T10:00:00.000Z')
+      window.localStorage.setItem(SESSION_PINNED_STORAGE_KEY, JSON.stringify(['alpha-1', 'alpha-2']))
+      useSessionStore.setState({
+        sessions: recentSix,
+        recentSessionIds: new Set(recentSix.map((s) => s.id)),
+        projectSessionTotals: { '/workspace/alpha': 10 },
+      })
+      sessionsApiMock.listProjectHistory.mockResolvedValue({ sessions: [older], nextCursor: null })
+
+      render(<Sidebar />)
+
+      // 2 rows are pinned and 4 unpinned rows are already visible (hiddenCount === 0),
+      // while 4 older sessions remain unloaded on the server.
+      const alphaGroup = screen.getByTestId('sidebar-project-group-workspace-alpha')
+      fireEvent.click(within(alphaGroup).getByRole('button', { name: 'Expand display' }))
+
+      await waitFor(() => {
+        expect(sessionsApiMock.listProjectHistory).toHaveBeenCalledWith(
+          expect.objectContaining({ projectRoot: '/workspace/alpha', limit: 50 }),
+          expect.objectContaining({ signal: expect.any(AbortSignal) }),
+        )
+      })
+      expect(await within(alphaGroup).findByText('Alpha 7 Unloaded')).toBeInTheDocument()
+    })
+
+    it('loads unloaded history when clicking Expand display after pinning all six preview rows in a project', async () => {
+      const base = new Date('2026-05-15T10:00:00.000Z').getTime()
+      const recentSix = Array.from({ length: 6 }, (_, index) => (
+        makeSession(`alpha-${index + 1}`, `Alpha ${index + 1}`, '/workspace/alpha', new Date(base - index * 1000).toISOString())
+      ))
+      const older = makeSession('alpha-7', 'Alpha 7 Unloaded', '/workspace/alpha', '2026-05-01T10:00:00.000Z')
+      window.localStorage.setItem(SESSION_PINNED_STORAGE_KEY, JSON.stringify(recentSix.map((s) => s.id)))
+      useSessionStore.setState({
+        sessions: recentSix,
+        recentSessionIds: new Set(recentSix.map((s) => s.id)),
+        projectSessionTotals: { '/workspace/alpha': 10 },
+      })
+      sessionsApiMock.listProjectHistory.mockResolvedValue({ sessions: [older], nextCursor: null })
+
+      render(<Sidebar />)
+
+      // All 6 preview rows are pinned, so the project group currently has 0 visible rows,
+      // yet 4 sessions remain unloaded on the server.
+      const alphaGroup = screen.getByTestId('sidebar-project-group-workspace-alpha')
+      const expandButton = within(alphaGroup).getByRole('button', { name: 'Expand display' })
+      fireEvent.click(expandButton)
+
+      await waitFor(() => {
+        expect(sessionsApiMock.listProjectHistory).toHaveBeenCalledWith(
+          expect.objectContaining({ projectRoot: '/workspace/alpha', limit: 50 }),
+          expect.objectContaining({ signal: expect.any(AbortSignal) }),
+        )
+      })
+      expect(await within(alphaGroup).findByText('Alpha 7 Unloaded')).toBeInTheDocument()
+    })
+
+    it('retains a freshly pinned older history session across Collapse display, project collapse, and Task View switch', async () => {
+      const recent = Array.from({ length: 14 }, (_, index) => (
+        makeSession(`alpha-${index}`, `Alpha ${index}`, '/workspace/alpha', '2026-05-15T10:00:00.000Z')
+      ))
+      const older = makeSession('alpha-old', 'Older History Session', '/workspace/alpha', '2020-01-01T00:00:00.000Z')
+      useSessionStore.setState({
+        sessions: recent,
+        recentSessionIds: new Set(recent.map((s) => s.id)),
+      })
+      sessionsApiMock.listProjectHistory.mockResolvedValue({ sessions: [older], nextCursor: null })
+
+      render(<Sidebar />)
+      fireEvent.click(screen.getByRole('button', { name: 'Expand display' }))
+      const scroller = screen.getByTestId('sidebar-project-session-list-workspace-alpha')
+      const outer = screen.getByTestId('sidebar-session-scroll-area')
+      outer.getBoundingClientRect = () => ({ top: 0, bottom: 900 } as DOMRect)
+      scroller.getBoundingClientRect = () => ({ top: 100, bottom: 520 } as DOMRect)
+      Object.defineProperties(scroller, {
+        clientHeight: { configurable: true, value: 420 },
+        scrollHeight: { configurable: true, value: 900 },
+      })
+      fireEvent.scroll(scroller, { target: { scrollTop: 480 } })
+      expect(await within(scroller).findByText('Older History Session')).toBeInTheDocument()
+
+      // Pin the older history session, then collapse display and switch to Task View.
+      fireEvent.contextMenu(within(scroller).getByRole('button', { name: /Older History Session/ }))
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Pin conversation' }))
+      await waitFor(() => expect(sessionsApiMock.setPinned).toHaveBeenCalledWith('alpha-old', true, undefined))
+      expect(within(screen.getByTestId('sidebar-pinned-sessions-section')).getByText('Older History Session')).toBeInTheDocument()
+
+      fireEvent.click(screen.getByRole('button', { name: 'Collapse display' }))
+      expect(within(screen.getByTestId('sidebar-pinned-sessions-section')).getByText('Older History Session')).toBeInTheDocument()
+
+      fireEvent.click(screen.getByRole('button', { name: 'Collapse alpha' }))
+      expect(within(screen.getByTestId('sidebar-pinned-sessions-section')).getByText('Older History Session')).toBeInTheDocument()
+
+      fireEvent.click(screen.getByTestId('sidebar-task-view-toggle'))
+      expect(within(screen.getByTestId('sidebar-task-group-pinned')).getByText('Older History Session')).toBeInTheDocument()
+    })
+
+    it('keeps Collapse display available after pinning drops an expanded project below the 6-item threshold', () => {
+      const base = new Date('2026-05-15T10:00:00.000Z').getTime()
+      useSessionStore.setState({
+        sessions: Array.from({ length: 8 }, (_, index) => (
+          makeSession(`alpha-${index + 1}`, `Alpha ${index + 1}`, '/workspace/alpha', new Date(base - index * 1000).toISOString())
+        )),
+      })
+
+      render(<Sidebar />)
+      const alphaGroup = screen.getByTestId('sidebar-project-group-workspace-alpha')
+      fireEvent.click(within(alphaGroup).getByRole('button', { name: 'Expand display' }))
+      expect(within(alphaGroup).getByRole('button', { name: 'Collapse display' })).toBeInTheDocument()
+
+      act(() => {
+        useSessionStore.getState().setPinnedSessionIds(['alpha-1', 'alpha-2', 'alpha-3'])
+      })
+
+      // 5 unpinned rows remain in the expanded project; Collapse display stays available to exit expansion.
+      const collapseButton = within(alphaGroup).getByRole('button', { name: 'Collapse display' })
+      expect(collapseButton).toHaveAttribute('aria-expanded', 'true')
+      fireEvent.click(collapseButton)
+      expect(within(alphaGroup).queryByRole('button', { name: 'Collapse display' })).not.toBeInTheDocument()
+      expect(within(alphaGroup).queryByRole('button', { name: 'Expand display' })).not.toBeInTheDocument()
+    })
+
+    it('sends field-scoped sidebar preference patches, omits pinnedSessions from legacy backfill, uses atomic pin endpoint, and rolls back on failure', async () => {
+      window.localStorage.setItem(SESSION_PINNED_STORAGE_KEY, JSON.stringify(['alpha-1']))
+      window.localStorage.setItem(PROJECT_ORDER_STORAGE_KEY, JSON.stringify(['/workspace/beta', '/workspace/alpha']))
+      const now = new Date().toISOString()
+      useSessionStore.setState({
+        sessions: [
+          makeSession('alpha-1', 'Alpha Session', '/workspace/alpha', now),
+          makeSession('beta-1', 'Beta Session', '/workspace/beta', now),
+        ],
+      })
+
+      const missingServerRequest = Promise.resolve({
+        ...makeDesktopUiPreferencesResponse(),
+        exists: false,
+      })
+      render(<Sidebar desktopUiPreferencesRequest={missingServerRequest} />)
+
+      // Legacy !response.exists backfill uploads only project-level preferences, omitting pinnedSessions.
+      await waitFor(() => expect(desktopUiPreferencesApiMock.updateSidebarPreferences).toHaveBeenCalledTimes(1))
+      const backfillPatch = desktopUiPreferencesApiMock.updateSidebarPreferences.mock.calls[0]![0] as Record<string, unknown>
+      expect(backfillPatch).not.toHaveProperty('pinnedSessions')
+      expect(backfillPatch.projectOrder).toEqual(['/workspace/beta', '/workspace/alpha'])
+      desktopUiPreferencesApiMock.updateSidebarPreferences.mockClear()
+
+      // Changing sort order sends only project-level fields (omitting pinnedSessions).
+      fireEvent.click(screen.getByRole('button', { name: 'Project menu' }))
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Sort condition' }))
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Created time' }))
+
+      await waitFor(() => expect(desktopUiPreferencesApiMock.updateSidebarPreferences).toHaveBeenCalledTimes(1))
+      const projectPatch = desktopUiPreferencesApiMock.updateSidebarPreferences.mock.calls[0]![0] as Record<string, unknown>
+      expect(projectPatch).not.toHaveProperty('pinnedSessions')
+      expect(projectPatch.projectSortBy).toBe('createdAt')
+
+      // Pinning a session uses atomic PATCH /api/sessions/:id/pin and does not overwrite desktop preferences.
+      fireEvent.contextMenu(screen.getByRole('button', { name: /Beta Session/ }))
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Pin conversation' }))
+      await waitFor(() => expect(sessionsApiMock.setPinned).toHaveBeenCalledWith('beta-1', true, undefined))
+      expect(desktopUiPreferencesApiMock.updateSidebarPreferences).toHaveBeenCalledTimes(1)
+
+      // Failed pin mutation rolls back UI/localStorage and shows an error toast.
+      sessionsApiMock.setPinned.mockRejectedValueOnce(new Error('network error'))
+      fireEvent.contextMenu(within(screen.getByTestId('sidebar-pinned-sessions-section')).getByRole('button', { name: /Beta Session/ }))
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Unpin conversation' }))
+      await waitFor(() => {
+        expect(addToast).toHaveBeenCalledWith({
+          type: 'error',
+          message: 'Could not update pinned conversations.',
+        })
+      })
+      expect(useSessionStore.getState().pinnedSessionIds).toEqual(['beta-1', 'alpha-1'])
+      expect(within(screen.getByTestId('sidebar-pinned-sessions-section')).getByText('Beta Session')).toBeInTheDocument()
+    })
+
+    it('keeps hydrating hiddenProjects and projectOrder when a session is pinned before desktopUiPreferencesRequest resolves', async () => {
+      let resolvePreferences!: (value: DesktopUiPreferencesResponse) => void
+      const pendingPreferences = new Promise<DesktopUiPreferencesResponse>((resolve) => {
+        resolvePreferences = resolve
+      })
+      const onDesktopUiPreferencesConsumed = vi.fn()
+      const now = new Date().toISOString()
+      useSessionStore.setState({
+        sessions: [
+          makeSession('alpha-1', 'Alpha Session', '/workspace/alpha', now),
+          makeSession('beta-1', 'Beta Session', '/workspace/beta', now),
+        ],
+      })
+
+      render(
+        <Sidebar
+          desktopUiPreferencesRequest={pendingPreferences}
+          onDesktopUiPreferencesConsumed={onDesktopUiPreferencesConsumed}
+        />,
+      )
+
+      // Toggle a pin while GET /api/desktop-ui/preferences is still pending.
+      fireEvent.contextMenu(screen.getByRole('button', { name: /Alpha Session/ }))
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Pin conversation' }))
+      await waitFor(() => expect(sessionsApiMock.setPinned).toHaveBeenCalledWith('alpha-1', true, undefined))
+      expect(onDesktopUiPreferencesConsumed).not.toHaveBeenCalled()
+
+      // Resolve preferences with beta hidden and an existing server pin; hiddenProjects still hydrates
+      // while the newly pinned alpha-1 stays pinned.
+      await act(async () => {
+        resolvePreferences(makeDesktopUiPreferencesResponse({
+          sidebar: {
+            projectOrder: ['/workspace/alpha'],
+            pinnedProjects: [],
+            pinnedSessions: [],
+            hiddenProjects: ['/workspace/beta'],
+            projectOrganization: 'recentProject',
+            projectSortBy: 'updatedAt',
+          },
+        }))
+        await Promise.resolve()
+      })
+
+      await waitFor(() => {
+        expect(screen.queryByTestId('sidebar-project-group-workspace-beta')).not.toBeInTheDocument()
+        expect(onDesktopUiPreferencesConsumed).toHaveBeenCalledWith(pendingPreferences)
+      })
+      expect(within(screen.getByTestId('sidebar-pinned-sessions-section')).getByText('Alpha Session')).toBeInTheDocument()
+    })
+
+    it('slices Shift+Click batch selection in visual rendered order and labels pinned inline rename input', () => {
+      window.localStorage.setItem(SESSION_PINNED_STORAGE_KEY, JSON.stringify(['old-pin', 'new-pin']))
+      window.localStorage.setItem(PROJECT_HIDDEN_STORAGE_KEY, JSON.stringify(['/workspace/hidden']))
+      useSessionStore.setState({
+        sessions: [
+          makeSession('new-pin', 'New Pin', '/workspace/alpha', '2026-05-15T10:00:00.000Z'),
+          makeSession('hidden-mid', 'Hidden Middle', '/workspace/hidden', '2026-03-01T10:00:00.000Z'),
+          makeSession('unpinned-mid', 'Unpinned Middle', '/workspace/alpha', '2026-02-01T10:00:00.000Z'),
+          makeSession('old-pin', 'Old Pin', '/workspace/alpha', '2025-01-01T10:00:00.000Z'),
+        ],
+      })
+
+      render(<Sidebar />)
+
+      // Verify accessible label on pinned-section inline rename input.
+      const pinnedSection = screen.getByTestId('sidebar-pinned-sessions-section')
+      fireEvent.contextMenu(within(pinnedSection).getByRole('button', { name: /Old Pin/ }))
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Rename' }))
+      const renameInput = within(pinnedSection).getByRole('textbox', { name: 'Rename' })
+      expect(renameInput).toBeInTheDocument()
+      fireEvent.keyDown(renameInput, { key: 'Escape' })
+
+      // Shift+Click between adjacent pinned sessions selects ONLY those two rows, never intermediate unpinned/hidden rows.
+      fireEvent.click(screen.getByRole('button', { name: 'Batch manage' }))
+      fireEvent.click(within(pinnedSection).getByRole('button', { name: /Old Pin/ }))
+      fireEvent.click(within(pinnedSection).getByRole('button', { name: /New Pin/ }), { shiftKey: true })
+
+      expect([...useSessionStore.getState().selectedSessionIds].sort()).toEqual(['new-pin', 'old-pin'])
     })
   })
 })

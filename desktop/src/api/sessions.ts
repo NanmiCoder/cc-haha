@@ -8,6 +8,7 @@ import type { TraceCallRecord, TraceSession } from '../types/trace'
 export type SessionsResponse = {
   sessions: SessionListItem[]
   archivedSessionIds?: string[]
+  pinnedSessionIds?: string[]
   total: number
   projects?: Array<{
     projectRoot: string
@@ -686,6 +687,20 @@ export const sessionsApi = {
 
   setArchived(sessionId: string, archived: boolean) {
     return api.patch<{ success: true; archived: boolean }>(`/api/sessions/${sessionId}/archive`, { archived })
+  },
+
+  setPinned(
+    sessionId: string,
+    pinned: boolean,
+    options?: { replaceSessionId?: string },
+  ) {
+    return api.patch<{ success: true; pinned: boolean; pinnedSessionIds: string[] }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/pin`,
+      {
+        pinned,
+        ...(options?.replaceSessionId ? { replaceSessionId: options.replaceSessionId } : {}),
+      },
+    )
   },
 
   getRecentProjects(limit?: number, scan?: number) {

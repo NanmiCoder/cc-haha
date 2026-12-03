@@ -167,4 +167,19 @@ describe('project history scrolling', () => {
     expect(scroller.scrollTop).toBe(284)
     expect(onLoadMore).not.toHaveBeenCalled()
   })
+
+  it('loads more history when expanded with zero visible items instead of deadlocking on zero height', () => {
+    height = 0
+    contentHeight = 0
+    const outer = document.createElement('div')
+    outer.getBoundingClientRect = () => ({ top: 0, bottom: 500, height: 500 } as DOMRect)
+    render(
+      <ProjectSessionList
+        projectKey="/project" testId="list" expanded hasHiddenSessions
+        itemCount={0} isLoading={false} hasMore outerScrollRef={{ current: outer }}
+        onLoadMore={onLoadMore} onExpand={onExpand} onRelease={onRelease}
+      >{null}</ProjectSessionList>,
+    )
+    expect(onLoadMore).toHaveBeenCalledTimes(1)
+  })
 })

@@ -33,6 +33,7 @@ import {
 type Props = {
   layout: Exclude<MobileShellLayout, 'desktop'>
   preferencesRequest: Promise<DesktopUiPreferencesResponse> | null
+  onPreferencesConsumed?: (request: Promise<DesktopUiPreferencesResponse>) => void
 }
 
 /** A new task asked for from the list, and the folder it starts in. */
@@ -48,7 +49,7 @@ type NewTaskRequest = { workDir: string; id: number }
  * Tablet: the same session list stays on the left and the page sits beside
  * it; a new task is the new-session page on the right.
  */
-export function MobileShell({ layout, preferencesRequest }: Props) {
+export function MobileShell({ layout, preferencesRequest, onPreferencesConsumed }: Props) {
   const tabs = useTabStore((state) => state.tabs)
   const activeTabId = useTabStore((state) => state.activeTabId)
   const route = resolveMobileRoute(tabs, activeTabId)
@@ -117,6 +118,7 @@ export function MobileShell({ layout, preferencesRequest }: Props) {
             variant="pane"
             selectedSessionId={route.kind === 'session' ? route.tabId : null}
             preferencesRequest={preferencesRequest}
+            onPreferencesConsumed={onPreferencesConsumed}
             onNewTask={startNewTask}
           />
         </aside>
@@ -132,7 +134,14 @@ export function MobileShell({ layout, preferencesRequest }: Props) {
           <H5SettingsShellContext.Provider value={settingsShellBridge}>
             <ContentRouter
               homePage={layout === 'phone'
-                ? <MobileSessionBrowser variant="home" preferencesRequest={preferencesRequest} onNewTask={startNewTask} />
+                ? (
+                  <MobileSessionBrowser
+                    variant="home"
+                    preferencesRequest={preferencesRequest}
+                    onPreferencesConsumed={onPreferencesConsumed}
+                    onNewTask={startNewTask}
+                  />
+                )
                 // Keyed so each New task starts clean, in the folder it asked for.
                 : <EmptySession key={newTask?.id ?? 0} initialWorkDir={newTask?.workDir} />}
             />

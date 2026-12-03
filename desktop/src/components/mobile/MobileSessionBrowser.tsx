@@ -15,10 +15,12 @@ import {
 } from '../../stores/projectDisplayNameStore'
 import { useSessionStore } from '../../stores/sessionStore'
 import { SETTINGS_TAB_ID, useTabStore } from '../../stores/tabStore'
+import { useUIStore } from '../../stores/uiStore'
 import type { SessionListItem } from '../../types/session'
 import {
   normalizeSidebarProjectPreferences,
   readCachedSidebarProjectPreferences,
+  writeStoredProjectHidden,
 } from '../layout/sidebarProjectPreferenceStorage'
 import { getSessionProjectKey, getSessionWorkspaceLabel } from '../layout/sidebarTaskGroups'
 import { MobileSessionList } from './MobileSessionList'
@@ -32,6 +34,8 @@ import {
 import { useMobileSessionStatus } from './mobileSessionStatus'
 import { useLiveSessionActivity } from './useLiveSessionActivity'
 
+const consumedMobilePreferencesRequests = new WeakSet<Promise<DesktopUiPreferencesResponse>>()
+
 type Props = {
   /**
    * `home` is the phone's first page; `pane` is the tablet's left column,
@@ -40,6 +44,7 @@ type Props = {
   variant: 'home' | 'pane'
   selectedSessionId?: string | null
   preferencesRequest?: Promise<DesktopUiPreferencesResponse> | null
+  onPreferencesConsumed?: (request: Promise<DesktopUiPreferencesResponse>) => void
   /** Starts a new task, in the folder the list suggests (empty: none). */
   onNewTask: (workDir: string) => void
 }
@@ -49,7 +54,13 @@ type Props = {
  * the New task button floating over its lower corner: what the phone opens
  * on, and what the tablet keeps on its left.
  */
-export function MobileSessionBrowser({ variant, selectedSessionId = null, preferencesRequest = null, onNewTask }: Props) {
+export function MobileSessionBrowser({
+  variant,
+  selectedSessionId = null,
+  preferencesRequest = null,
+  onPreferencesConsumed,
+  onNewTask,
+}: Props) {
   const t = useTranslation()
   const sessions = useSessionStore((state) => state.sessions)
   const isLoading = useSessionStore((state) => state.isLoading)
@@ -63,7 +74,13 @@ export function MobileSessionBrowser({ variant, selectedSessionId = null, prefer
     fetchSessions,
     indexStatus?.mode === 'on' && indexStatus.state === 'building',
   )
-  const hiddenProjectKeys = useHiddenProjectKeys(preferencesRequest)
+  const {
+    hiddenProjectKeys,
+    pinnedSessionIds,
+    togglePinnedSession,
+    prunePinnedSession,
+  } = useMobileSidebarPreferences(preferencesRequest, onPreferencesConsumed)
+  const pinnedSessionIdSet = useMemo(() => new Set(pinnedSessionIds), [pinnedSessionIds])
   const live = useLiveSessionActivity()
   const { runningIds, attentionIds } = useMobileSessionStatus(tabs, chatSessions, live)
   const [searchOpen, setSearchOpen] = useState(false)
@@ -93,8 +110,8 @@ export function MobileSessionBrowser({ variant, selectedSessionId = null, prefer
     [effectiveProjectKey, query, visibleSessions],
   )
   const groups = useMemo(
-    () => buildMobileSessionGroups(filteredSessions, runningIds, attentionIds, Date.now()),
-    [attentionIds, filteredSessions, runningIds],
+    () => buildMobileSessionGroups(filteredSessions, runningIds, attentionIds, Date.now(), pinnedSessionIds),
+    [attentionIds, filteredSessions, pinnedSessionIds, runningIds],
   )
 
   useEffect(() => {
@@ -205,10 +222,13 @@ export function MobileSessionBrowser({ variant, selectedSessionId = null, prefer
             groups={groups}
             runningIds={runningIds}
             attentionIds={attentionIds}
+            pinnedIds={pinnedSessionIdSet}
             surface={variant}
             selectedSessionId={variant === 'pane' ? selectedSessionId : null}
             workspaceLabelFor={workspaceLabelFor}
             onOpen={(session) => openMobileSession(session.id)}
+            onTogglePin={togglePinnedSession}
+            onSessionDeleted={prunePinnedSession}
           />
         )}
       </div>
@@ -244,30 +264,77 @@ function FilterChip({ active, onClick, children }: { active: boolean; onClick: (
 }
 
 /**
- * Projects hidden on the desktop stay hidden here. A phone usually starts
- * with an empty cache, so the server's copy decides once it answers.
+ * Projects hidden on the desktop sync from desktop UI preferences when
+ * reachable (LAN), while pinned conversations live in `useSessionStore` and
+ * sync through `/api/sessions` so both LAN and remote paired H5 stay in sync.
  */
-function useHiddenProjectKeys(
+function useMobileSidebarPreferences(
   preferencesRequest: Promise<DesktopUiPreferencesResponse> | null,
-): ReadonlySet<string> {
-  const [hidden, setHidden] = useState<ReadonlySet<string>>(
+  onPreferencesConsumed?: (request: Promise<DesktopUiPreferencesResponse>) => void,
+) {
+  const t = useTranslation()
+  const addToast = useUIStore((state) => state.addToast)
+  const [hiddenProjectKeys, setHiddenProjectKeys] = useState<ReadonlySet<string>>(
     () => new Set(readCachedSidebarProjectPreferences().hiddenProjects),
   )
+  const pinnedSessionIds = useSessionStore((state) => state.pinnedSessionIds)
 
   useEffect(() => {
-    if (!preferencesRequest) return
+    useSessionStore.getState().hydratePinnedSessionsFromCache()
+  }, [])
+
+  useEffect(() => {
+    if (!preferencesRequest || consumedMobilePreferencesRequests.has(preferencesRequest)) return
     let cancelled = false
-    void preferencesRequest
+    const request = preferencesRequest
+    void request
       .then((response) => {
-        if (cancelled || !response.exists) return
+        if (cancelled) return
+        consumedMobilePreferencesRequests.add(request)
         const preferences = normalizeSidebarProjectPreferences(response.preferences.sidebar)
-        setHidden(new Set(preferences.hiddenProjects))
+        if (!response.exists) {
+          if (preferences.pinnedSessions.length > 0) {
+            useSessionStore.getState().hydratePinnedSessionsFromPreferences(preferences.pinnedSessions, {
+              authoritative: true,
+            })
+          }
+          return
+        }
+        const nextHidden = new Set(preferences.hiddenProjects)
+        setHiddenProjectKeys(nextHidden)
+        writeStoredProjectHidden(nextHidden)
+        useSessionStore.getState().hydratePinnedSessionsFromPreferences(preferences.pinnedSessions, {
+          authoritative: true,
+        })
       })
-      .catch(() => undefined)
+      .catch(() => {
+        // Remote paired H5 intentionally returns 403 on `/api/desktop-ui/preferences`;
+        // pinned conversations still sync via `GET /api/sessions?view=sidebar`.
+        if (!cancelled) consumedMobilePreferencesRequests.add(request)
+      })
+      .finally(() => {
+        if (!cancelled) onPreferencesConsumed?.(request)
+      })
     return () => {
       cancelled = true
     }
-  }, [preferencesRequest])
+  }, [onPreferencesConsumed, preferencesRequest])
 
-  return hidden
+  const togglePinnedSession = useCallback((sessionId: string) => {
+    const nextPinned = !useSessionStore.getState().pinnedSessionIds.includes(sessionId)
+    void useSessionStore.getState().setSessionPinned(sessionId, nextPinned).catch(() => {
+      addToast({ type: 'error', message: t('sidebar.pinSessionFailed') })
+    })
+  }, [addToast, t])
+
+  const prunePinnedSession = useCallback((sessionId: string) => {
+    useSessionStore.getState().pruneLocalPinnedSessions([sessionId])
+  }, [])
+
+  return {
+    hiddenProjectKeys,
+    pinnedSessionIds,
+    togglePinnedSession,
+    prunePinnedSession,
+  }
 }

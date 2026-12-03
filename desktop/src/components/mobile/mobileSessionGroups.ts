@@ -7,8 +7,9 @@ import {
 
 /**
  * The phone list's sections, most urgent first: sessions waiting on the
- * person, then sessions working, then the same day buckets the desktop task
- * view uses. A session appears in exactly one section.
+ * person, then pinned sessions in pin order, then sessions working, then the
+ * same day buckets the desktop task view uses. A session appears in exactly one
+ * section.
  */
 export type MobileSessionGroupId = 'attention' | SidebarTaskGroupId
 
@@ -22,6 +23,7 @@ export function buildMobileSessionGroups(
   runningIds: ReadonlySet<string>,
   attentionIds: ReadonlySet<string>,
   now: number,
+  pinnedSessionIds: readonly string[] = [],
 ): MobileSessionGroup[] {
   const attention: SessionListItem[] = []
   const rest: SessionListItem[] = []
@@ -37,7 +39,7 @@ export function buildMobileSessionGroups(
       sessions: [...attention].sort((a, b) => Date.parse(b.modifiedAt) - Date.parse(a.modifiedAt)),
     })
   }
-  return [...groups, ...buildSidebarTaskGroups(rest, runningIds, now)]
+  return [...groups, ...buildSidebarTaskGroups(rest, runningIds, now, pinnedSessionIds)]
 }
 
 export type MobileProjectFilter = {

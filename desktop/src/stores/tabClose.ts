@@ -101,6 +101,7 @@ export function closeTabsWithPolicy(targetTabs: Tab[], runningSessionIds: string
         if (
           sessionEntry?.messageCount === 0 &&
           isPlaceholderSessionTitle(sessionEntry.title) &&
+          !useSessionStore.getState().pinnedSessionIds.includes(tab.sessionId) &&
           chatEntry?.historyStatus === 'ready' &&
           chatEntry.messages.length === 0
         ) {

@@ -566,6 +566,39 @@ test('profile projection is authenticated and the only desktop preference route 
   expect(calls).toEqual([`GET ${route}`])
 })
 
+test('remote paired clients can sync and mutate session pins via /api/sessions without exposing desktop preferences', async () => {
+  const calls: string[] = []
+  const f = fixture(async (request, url) => {
+    calls.push(`${request.method} ${url.pathname}${url.search}`)
+    if (url.pathname === '/api/sessions') {
+      return Response.json({ sessions: [], pinnedSessionIds: ['s-1'], total: 0 })
+    }
+    return Response.json({ success: true, pinned: true, pinnedSessionIds: ['s-1'] })
+  })
+  const { claim } = await f.pairNative()
+  expect((await f.native('/api/sessions?view=sidebar&perProjectLimit=6', claim.token)).status).toBe(200)
+  expect((await f.native('/api/sessions/s-1/pin', claim.token, {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ pinned: true }),
+  })).status).toBe(200)
+  expect((await f.native('/api/sessions/s-1/pin', claim.token, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ pinned: false }),
+  })).status).toBe(200)
+  expect((await f.native('/api/desktop-ui/preferences/sidebar', claim.token, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ pinnedSessions: ['s-1'] }),
+  })).status).toBe(403)
+  expect(calls).toEqual([
+    'GET /api/sessions?view=sidebar&perProjectLimit=6',
+    'PATCH /api/sessions/s-1/pin',
+    'PUT /api/sessions/s-1/pin',
+  ])
+})
+
 test('push route allowlist refuses extra segments and unsupported methods', () => {
   const allowed = (path: string, method: string) => isPublicBusinessPathAllowed(new URL(path, 'https://fixture.test'), method)
   expect(allowed('/api/sessions/mobile-push', 'GET')).toBe(true)
