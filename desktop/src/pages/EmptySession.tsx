@@ -117,6 +117,7 @@ import { executeFastSlashCommand } from '@/lib/fastModeCommand'
 import { recordRecentSkills } from '@/lib/recentSkills'
 import { formatBytes } from '@/lib/formatBytes'
 import { checkUserMessageBudget } from '@/lib/userMessageBudget'
+import { primeCompletionSound } from '@/lib/completionSound'
 import type { AttachmentRef, UIAttachment } from '../types/chat'
 import type { AntigravityStatus, SavedProvider } from '../types/provider'
 import type { RuntimeSelection } from '../types/runtime'
@@ -1079,6 +1080,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
       })
       return
     }
+    primeCompletionSound()
     setIsSubmitting(true)
     runSubmittingRef.current = true
     setMaterializationAttempt((attempt) => attempt + 1)

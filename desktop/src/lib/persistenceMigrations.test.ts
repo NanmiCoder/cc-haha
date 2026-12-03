@@ -12,6 +12,7 @@ import {
   writeWorkspaceStorage,
 } from './workspace/persistence'
 import { CHAT_APPEARANCE_STORAGE_KEY, DEFAULT_CHAT_APPEARANCE } from './chatAppearance'
+import { COMPLETION_SOUND_STORAGE_KEY } from './completionSound'
 import { PREVENT_SLEEP_STORAGE_KEY } from './preventSleepPreference'
 import {
   ANTIGRAVITY_ENABLED_STORAGE_KEY,
@@ -714,6 +715,33 @@ describe('desktop persistence migrations', () => {
 
     // Idempotent on second run
     expect(runDesktopPersistenceMigrations().migratedKeys).toEqual([])
+  })
+
+  test('upgrades a frozen schema-9 install with completion sound off, preserves explicit opt-in, and normalizes invalid values', () => {
+    window.localStorage.setItem(DESKTOP_PERSISTENCE_VERSION_KEY, '9')
+    window.localStorage.setItem('cc-haha-theme', 'white')
+    window.localStorage.setItem(PREVENT_SLEEP_STORAGE_KEY, '0')
+    window.localStorage.setItem('unrelated-user-key', 'keep')
+
+    const report = runDesktopPersistenceMigrations()
+    expect(window.localStorage.getItem(DESKTOP_PERSISTENCE_VERSION_KEY)).toBe(String(CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION))
+    expect(report.migratedKeys).toContain(COMPLETION_SOUND_STORAGE_KEY)
+    expect(window.localStorage.getItem(COMPLETION_SOUND_STORAGE_KEY)).toBe('0')
+    expect(window.localStorage.getItem('unrelated-user-key')).toBe('keep')
+
+    // Idempotent on second run
+    expect(runDesktopPersistenceMigrations().migratedKeys).toEqual([])
+
+    // Preserves explicit opt-in ('1')
+    window.localStorage.setItem(COMPLETION_SOUND_STORAGE_KEY, '1')
+    expect(runDesktopPersistenceMigrations().migratedKeys).toEqual([])
+    expect(window.localStorage.getItem(COMPLETION_SOUND_STORAGE_KEY)).toBe('1')
+
+    // Normalizes malformed values back to '0'
+    window.localStorage.setItem(COMPLETION_SOUND_STORAGE_KEY, 'true')
+    const normalized = runDesktopPersistenceMigrations()
+    expect(normalized.migratedKeys).toContain(COMPLETION_SOUND_STORAGE_KEY)
+    expect(window.localStorage.getItem(COMPLETION_SOUND_STORAGE_KEY)).toBe('0')
   })
 
 })

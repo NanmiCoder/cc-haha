@@ -1,5 +1,5 @@
 import { forwardRef, useState, useEffect, useMemo, useRef, type CSSProperties, type ReactNode } from 'react'
-import { AppWindow, Brain, ChevronDown, FolderInput, Palette, RotateCw } from 'lucide-react'
+import { AppWindow, Brain, ChevronDown, FolderInput, Palette, RotateCw, Volume2 } from 'lucide-react'
 import {
   useSettingsStore,
   UI_ZOOM_DEFAULT,
@@ -43,6 +43,8 @@ import { useOpenTargetStore } from '../../stores/openTargetStore'
 import { isDesktopRuntime } from '../../lib/desktopRuntime'
 import { getDesktopHost } from '../../lib/desktopHost'
 import { getDesktopNotificationPermission, notifyDesktop, getDesktopNotificationPlatform, openDesktopNotificationSettings, requestDesktopNotificationPermission, type DesktopNotificationPermission } from '../../lib/desktopNotifications'
+import { previewCompletionSound } from '../../lib/completionSound'
+import { useCompletionSoundStore } from '../../stores/completionSoundStore'
 import { isValidHttpProxyUrl } from '../settings/shared'
 import { isTouchH5Document } from '../../lib/touchH5'
 import { MODEL_REASONING_EFFORTS } from '../../../../src/shared/modelReasoning'
@@ -158,6 +160,8 @@ export function GeneralSettings() {
   const lightTheme = useUIStore((s) => s.lightTheme)
   const darkTheme = useUIStore((s) => s.darkTheme)
   const setFollowSystemTheme = useUIStore((s) => s.setFollowSystemTheme)
+  const completionSoundEnabled = useCompletionSoundStore((s) => s.enabled)
+  const setCompletionSoundEnabled = useCompletionSoundStore((s) => s.setEnabled)
   const customThemeState = useCustomThemeStore((s) => s.state)
   const openThemeDiyStudio = useCustomThemeStore((s) => s.openStudio)
   const selectCustomTheme = useCustomThemeStore((s) => s.selectCustomTheme)
@@ -1384,6 +1388,25 @@ export function GeneralSettings() {
               )}
             </SettingsRow>
           )}
+          <SettingsSwitchRow
+            title={t('settings.general.completionSoundEnabled')}
+            description={completionSoundEnabled
+              ? t('settings.general.completionSoundHintOn')
+              : t('settings.general.completionSoundHintOff')}
+            checked={completionSoundEnabled}
+            onChange={setCompletionSoundEnabled}
+            action={(
+              <Button
+                size="sm"
+                variant="secondary"
+                className="whitespace-nowrap"
+                icon={<Volume2 size={14} strokeWidth={1.75} aria-hidden="true" />}
+                onClick={() => void previewCompletionSound()}
+              >
+                {t('settings.general.completionSoundTest')}
+              </Button>
+            )}
+          />
         </SettingsGroup>
       </SettingsSection>
 

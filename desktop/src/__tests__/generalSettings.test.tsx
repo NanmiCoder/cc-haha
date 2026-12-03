@@ -4,6 +4,8 @@ import '@testing-library/jest-dom'
 
 import { DesktopSettings as Settings } from '../pages/Settings'
 import { useSettingsStore } from '../stores/settingsStore'
+import { useCompletionSoundStore } from '../stores/completionSoundStore'
+import { COMPLETION_SOUND_STORAGE_KEY } from '../lib/completionSound'
 import { useUIStore } from '../stores/uiStore'
 import { useUpdateStore } from '../stores/updateStore'
 import type { ProviderModelsResult, SavedProvider } from '../types/provider'
@@ -29,6 +31,9 @@ const desktopNotificationsMock = vi.hoisted(() => ({
   notifyDesktop: vi.fn(),
   requestDesktopNotificationPermission: vi.fn(),
   openDesktopNotificationSettings: vi.fn(),
+}))
+const completionSoundMock = vi.hoisted(() => ({
+  previewCompletionSound: vi.fn(),
 }))
 const clipboardMock = vi.hoisted(() => ({
   copyTextToClipboard: vi.fn(),
@@ -102,6 +107,13 @@ vi.mock('../api/providers', () => ({
 }))
 
 vi.mock('../lib/desktopNotifications', () => desktopNotificationsMock)
+vi.mock('../lib/completionSound', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../lib/completionSound')>()
+  return {
+    ...actual,
+    previewCompletionSound: completionSoundMock.previewCompletionSound,
+  }
+})
 vi.mock('@/lib/clipboard', () => clipboardMock)
 vi.mock('@tauri-apps/api/core', () => tauriCoreMock)
 vi.mock('@tauri-apps/plugin-dialog', () => tauriDialogMock)
@@ -221,6 +233,10 @@ describe('Settings > General tab', () => {
     desktopNotificationsMock.notifyDesktop.mockResolvedValue(true)
     desktopNotificationsMock.requestDesktopNotificationPermission.mockResolvedValue('granted')
     desktopNotificationsMock.openDesktopNotificationSettings.mockResolvedValue(true)
+    completionSoundMock.previewCompletionSound.mockReset()
+    completionSoundMock.previewCompletionSound.mockResolvedValue(true)
+    localStorage.removeItem(COMPLETION_SOUND_STORAGE_KEY)
+    useCompletionSoundStore.setState({ enabled: false })
     clipboardMock.copyTextToClipboard.mockReset()
     clipboardMock.copyTextToClipboard.mockResolvedValue(true)
     tauriCoreMock.invoke.mockReset()
@@ -1775,6 +1791,33 @@ describe('Settings > General tab', () => {
     })
 
     expect(desktopNotificationsMock.openDesktopNotificationSettings).toHaveBeenCalledTimes(1)
+  })
+
+  it('toggles task completion sound persistence and previews the chime via the Test button', () => {
+    render(<Settings />)
+
+    fireEvent.click(screen.getByText('General'))
+
+    const toggle = screen.getByRole('switch', { name: 'Task completion sound' })
+    expect(toggle).not.toBeChecked()
+    expect(screen.getByText('No sound will play when tasks finish.')).toBeInTheDocument()
+
+    const row = toggle.closest('.min-h-\\[52px\\]') as HTMLElement | null
+    expect(row).not.toBeNull()
+    const testButton = within(row!).getByRole('button', { name: 'Test' })
+
+    fireEvent.click(testButton)
+    expect(completionSoundMock.previewCompletionSound).toHaveBeenCalledTimes(1)
+    expect(toggle).not.toBeChecked()
+
+    fireEvent.click(toggle)
+    expect(toggle).toBeChecked()
+    expect(localStorage.getItem(COMPLETION_SOUND_STORAGE_KEY)).toBe('1')
+    expect(screen.getByText(/Play a gentle chime when an agent finishes replying/)).toBeInTheDocument()
+
+    fireEvent.click(toggle)
+    expect(toggle).not.toBeChecked()
+    expect(localStorage.getItem(COMPLETION_SOUND_STORAGE_KEY)).toBe('0')
   })
 
   it('starts phone onboarding with Cloudflare and keeps LAN advanced fields out of the first step', async () => {

@@ -29,6 +29,7 @@ import { ANTIGRAVITY_ACP_DEFAULT_MODEL_ID, ANTIGRAVITY_ACP_PROVIDER_ID } from '.
 import { useTabStore } from './tabStore'
 import { randomSpinnerVerb } from '../config/spinnerVerbs'
 import { notifyDesktop } from '../lib/desktopNotifications'
+import { playCompletionSound } from '../lib/completionSound'
 import { createUnreadCompletion, recoveredUnreadCompletion, type UnreadCompletion } from '../lib/unreadCompletion'
 import { createAsyncRefreshCoalescer } from '../lib/asyncRefreshCoalescer'
 import { deriveSessionTitle, isPlaceholderSessionTitle } from '../lib/sessionTitle'
@@ -2529,6 +2530,33 @@ function buildAgentCompletionNotification(
     body: preview.slice(0, AGENT_COMPLETION_NOTIFICATION_PREVIEW_CHARS) + suffix,
     dedupeKey: `agent-completion:${sessionId}:${lastAssistant?.id ?? Date.now()}`,
   }
+}
+
+/**
+ * Locate the latest assistant/tool output produced during the current turn so
+ * completion chimes still fire when streaming text was flushed mid-turn, a turn
+ * ended right after tool execution (including after a follow-up `attemptStart`),
+ * or the reply only contained an alt-less image.
+ */
+function findTurnCompletionOutputMessage(messages: UIMessage[]): UIMessage | undefined {
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index]
+    if (!message) continue
+    if (message.type === 'user_text') {
+      if (message.optimisticQueued || message.pending) continue
+      return undefined
+    }
+    if (message.type === 'error' || (message.type === 'system' && message.generationStopped)) {
+      return undefined
+    }
+    if (message.type === 'tool_use') {
+      return message
+    }
+    if (message.type === 'assistant_text' && message.content.trim().length > 0) {
+      return message
+    }
+  }
+  return undefined
 }
 
 function isScheduledTaskTurn(session: PerSessionState): boolean {
@@ -6425,6 +6453,14 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             body: notification.body,
             target: { type: 'session', sessionId },
           })
+        }
+        if (wasAgentRunning && !wasScheduledTaskTurn && !session.awaitingStopIdle && !isDelegatedIdlePending(session)) {
+          const completionOutput = findTurnCompletionOutputMessage(finalMessages)
+          const soundDedupeKey = notification?.dedupeKey ??
+            (completionOutput ? `agent-completion:${sessionId}:${completionOutput.id}` : null)
+          if (soundDedupeKey) {
+            void playCompletionSound({ dedupeKey: soundDedupeKey })
+          }
         }
         reconcileCompletedTranscriptHistory(
           get,

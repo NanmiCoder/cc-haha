@@ -71,6 +71,7 @@ import { withBrowserUseRequest } from '@/lib/browserUseRequest'
 import { recordRecentSkills } from '@/lib/recentSkills'
 import { composerReferencesApi, mentionProviderId } from '@/api/composerReferences'
 import { useCapabilityCatalogStore } from '@/stores/capabilityCatalogStore'
+import { primeCompletionSound } from '@/lib/completionSound'
 import type { ComposerReferenceCandidate } from '@/types/composerReference'
 import { LocalSlashCommandPanel, type LocalSlashCommandName } from './LocalSlashCommandPanel'
 import { getSlashCommandOptionId, SlashCommandMenu } from './SlashCommandMenu'
@@ -1286,6 +1287,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     }
 
     if (showLaunchControls && (!launchReady || launchTransitioning)) return
+    primeCompletionSound()
     promptOptimize.notifyDraftChanged()
 
     const workspaceReferencePrompt = !isMemberSession
