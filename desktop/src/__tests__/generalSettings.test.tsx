@@ -283,6 +283,7 @@ describe('Settings > General tab', () => {
       thinkingEnabled: true,
       workflowKeywordTriggerEnabled: true,
       agentTeamsEnabled: true,
+      agentTeamsDefaultForNewSessions: false,
       maxOutputTokensEscalationMode: 'auto',
       autoDreamEnabled: false,
       skipWebFetchPreflight: true,
@@ -1426,6 +1427,51 @@ describe('Settings > General tab', () => {
         type: 'error',
         message: 'Failed to save Agent Teams settings. Please try again.',
       })
+    } finally {
+      updateUser.mockRestore()
+    }
+  })
+
+  it('confirms via AgentTeamsCostDialog before enabling default Agent Teams for new sessions and hides when disabled', async () => {
+    const updateUser = vi.spyOn(settingsApi, 'updateUser').mockResolvedValue({ ok: true })
+    try {
+      render(<Settings />)
+      fireEvent.click(screen.getByText('General'))
+
+      const defaultToggle = screen.getByRole('switch', { name: 'Default to Agent Teams in new sessions' })
+      expect(defaultToggle).not.toBeChecked()
+
+      // Turning ON opens AgentTeamsCostDialog; cancelling leaves it off without saving.
+      fireEvent.click(defaultToggle)
+      const dialog = screen.getByRole('dialog')
+      expect(dialog).toHaveTextContent('Uses a lot of tokens')
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }))
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+      expect(defaultToggle).not.toBeChecked()
+      expect(updateUser).not.toHaveBeenCalled()
+
+      // Confirming saves true.
+      fireEvent.click(defaultToggle)
+      await act(async () => {
+        fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Turn on anyway' }))
+      })
+      expect(defaultToggle).toBeChecked()
+      expect(updateUser).toHaveBeenLastCalledWith({ agentTeamsDefaultForNewSessions: true })
+      updateUser.mockClear()
+
+      // Turning OFF saves immediately with no confirmation dialog.
+      await act(async () => {
+        fireEvent.click(defaultToggle)
+      })
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+      expect(defaultToggle).not.toBeChecked()
+      expect(updateUser).toHaveBeenLastCalledWith({ agentTeamsDefaultForNewSessions: false })
+
+      // Disabling Agent Teams hides the sub-setting row.
+      await act(async () => {
+        fireEvent.click(screen.getByRole('switch', { name: 'Enable Agent Teams' }))
+      })
+      expect(screen.queryByRole('switch', { name: 'Default to Agent Teams in new sessions' })).not.toBeInTheDocument()
     } finally {
       updateUser.mockRestore()
     }

@@ -51,6 +51,8 @@ type SessionStore = {
   selectedSessionIds: Set<string>
   historicalSessionIds: Set<string>
   recentSessionIds: Set<string>
+  /** Session IDs freshly created locally via `createSession` and still known empty (0 messages). */
+  locallyCreatedEmptySessionIds: Set<string>
   recentProjectBoundaries: Record<string, RecentProjectBoundary>
   projectSessionTotals: Record<string, number>
   projectArchivedTotals: Record<string, number>
@@ -83,6 +85,7 @@ type SessionStore = {
   updateSessionMessageCount: (id: string, messageCount: number) => void
   updateSessionPermissionMode: (id: string, mode: PermissionMode) => void
   updateSessionWorkDir: (id: string, workDir: string) => void
+  clearLocallyCreatedEmptySession: (id: string) => void
   setActiveSession: (id: string | null) => void
 }
 
@@ -114,6 +117,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   selectedSessionIds: new Set(),
   historicalSessionIds: new Set(),
   recentSessionIds: new Set(),
+  locallyCreatedEmptySessionIds: new Set(),
   recentProjectBoundaries: {},
   projectSessionTotals: {},
   projectArchivedTotals: {},
@@ -164,9 +168,13 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
           state.sessions,
         )
         syncedSessions = sessions
+        const nonEmptyIds = sessions.filter((session) => session.messageCount > 0).map((session) => session.id)
         return {
           sessions,
           historicalSessionIds,
+          locallyCreatedEmptySessionIds: nonEmptyIds.length > 0
+            ? removeIdsFromSet(state.locallyCreatedEmptySessionIds, nonEmptyIds)
+            : state.locallyCreatedEmptySessionIds,
           recentSessionIds: new Set([
             ...(shouldRetainRenderedSessions(indexStatus) ? state.recentSessionIds : []),
             ...raw.map((session) => session.id),
@@ -246,8 +254,12 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       set((state) => {
         const history = state.projectHistory[projectRoot]
         if (history?.requestId !== requestId) return state
+        const nonEmptyIds = incoming.filter((session) => session.messageCount > 0).map((session) => session.id)
         return {
           sessions: mergeSessionList([...incoming, ...state.sessions], state.sessions),
+          locallyCreatedEmptySessionIds: nonEmptyIds.length > 0
+            ? removeIdsFromSet(state.locallyCreatedEmptySessionIds, nonEmptyIds)
+            : state.locallyCreatedEmptySessionIds,
           projectHistory: {
             ...state.projectHistory,
             [projectRoot]: {
@@ -308,12 +320,16 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     // Hydrate before activating the tab: connecting immediately applies its
     // runtime selection and the composer reads workspace/permission metadata.
     useSessionRuntimeStore.getState().syncFromSessions(selected, runtimeSelections)
+    const nonEmptyIds = selected.filter((session) => session.messageCount > 0).map((session) => session.id)
     set((state) => ({
       sessions: mergeSessionList([
         ...selected,
         ...state.sessions.filter((item) => !selectedIds.has(item.id)),
       ], state.sessions),
       historicalSessionIds: new Set([...state.historicalSessionIds, ...selectedIds]),
+      ...(nonEmptyIds.length > 0
+        ? { locallyCreatedEmptySessionIds: removeIdsFromSet(state.locallyCreatedEmptySessionIds, nonEmptyIds) }
+        : {}),
     }))
     return selected
   },
@@ -357,12 +373,17 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     }
 
     pendingCreatedSessionIds.add(id)
-    set((state) => ({
-      sessions: state.sessions.some((session) => session.id === id)
-        ? state.sessions
-        : [optimisticSession, ...state.sessions],
-      activeSessionId: id,
-    }))
+    set((state) => {
+      const locallyCreatedEmptySessionIds = new Set(state.locallyCreatedEmptySessionIds)
+      locallyCreatedEmptySessionIds.add(id)
+      return {
+        sessions: state.sessions.some((session) => session.id === id)
+          ? state.sessions
+          : [optimisticSession, ...state.sessions],
+        locallyCreatedEmptySessionIds,
+        activeSessionId: id,
+      }
+    })
 
     void get().fetchSessions()
     return id
@@ -532,6 +553,9 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         ? state.sessions.map((session) => changed.has(session.id) ? { ...session, archived } : session)
         : mergeSessionList([...restoredSessions, ...state.sessions.filter((session) => !changed.has(session.id))], state.sessions),
       recentSessionIds: archived ? removeIdsFromSet(state.recentSessionIds, successes) : state.recentSessionIds,
+      locallyCreatedEmptySessionIds: archived
+        ? removeIdsFromSet(state.locallyCreatedEmptySessionIds, successes)
+        : state.locallyCreatedEmptySessionIds,
       historicalSessionIds: successes.some((id) => openIds.has(id))
         ? new Set([...state.historicalSessionIds, ...successes.filter((id) => openIds.has(id))])
         : state.historicalSessionIds,
@@ -583,6 +607,9 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       sessions: s.sessions.map((session) =>
         session.id === id ? { ...session, messageCount } : session,
       ),
+      ...(messageCount > 0 && s.locallyCreatedEmptySessionIds.has(id)
+        ? { locallyCreatedEmptySessionIds: removeIdsFromSet(s.locallyCreatedEmptySessionIds, [id]) }
+        : {}),
     }))
   },
 
@@ -606,6 +633,13 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         ? { ...row, workDir, workDirExists: true, workspaceState: 'available' as const }
         : row) }
     })
+  },
+
+  clearLocallyCreatedEmptySession: (id) => {
+    if (!get().locallyCreatedEmptySessionIds.has(id)) return
+    set((s) => ({
+      locallyCreatedEmptySessionIds: removeIdsFromSet(s.locallyCreatedEmptySessionIds, [id]),
+    }))
   },
 
   setActiveSession: (id) => set({ activeSessionId: id }),
@@ -660,6 +694,7 @@ async function releaseDeletedSessions(ids: string[]): Promise<void> {
   const { useChatStore } = await import('./chatStore')
   for (const id of ids) {
     useChatStore.getState().markSessionCompletionRead(id)
+    useSessionStore.getState().clearLocallyCreatedEmptySession(id)
     releaseWorkspaceSession(id)
     pendingCreatedSessionIds.delete(id)
     pendingSessionTitles.delete(id)

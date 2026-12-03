@@ -206,6 +206,10 @@ export type PerSessionState = {
   historyStatus?: 'idle' | 'loading' | 'ready' | 'error'
   /** True once durable transcript history has been applied for this lifecycle. */
   historyHydrated?: boolean
+  /** True once history or `/clear` confirmed 0 messages; survives transient WS reconnects while empty. */
+  confirmedEmptyHistory?: boolean
+  /** Incremented when `/clear` (`session_cleared`) or `clearMessages` resets this session ID. */
+  clearGeneration?: number
   historyError?: string | null
   historyPage?: SessionHistoryPage['page']
   /** True while the server's byte budget left older rows unloaded. */
@@ -295,6 +299,8 @@ export type PerSessionState = {
     mentions?: ComposerMention[]
     sessionReferences?: Array<{ sessionId: string }>
     mode?: ComposerPrefillMode
+    /** Explicit Agent Team armed state carried across draft materialization. */
+    agentTeamArmed?: boolean
     nonce: number
   } | null
   composerInsertion?: ComposerReferenceInsertion | null
@@ -316,6 +322,8 @@ const DEFAULT_SESSION_STATE: PerSessionState = {
   connectionSnapshotReady: false,
   historyStatus: 'idle',
   historyHydrated: false,
+  confirmedEmptyHistory: false,
+  clearGeneration: 0,
   historyError: null,
   streamingText: '',
   streamingToolInput: '',
@@ -621,6 +629,7 @@ type ChatStore = {
       mentions?: ComposerMention[]
       sessionReferences?: Array<{ sessionId: string }>
       mode?: ComposerPrefillMode
+      agentTeamArmed?: boolean
     },
     /** Retain an edit after its committed rewind outlives the source tab. */
     options?: { restoreMissingSession?: boolean },
@@ -3531,6 +3540,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           // were persisted while this renderer was offline. Keep the visible
           // cache, but require one lossless durable backfill for this lifecycle.
           historyHydrated: isSideChatSession(sessionId),
+          confirmedEmptyHistory: isSideChatSession(sessionId),
           ...(isSideChatSession(sessionId) ? { historyStatus: 'ready' as const } : {}),
           awaitingReconnectSync: false,
           preHydrationSocketGapPending: false,
@@ -3755,6 +3765,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     clearPendingToolParentUseIds(sessionId)
     advanceHistoryLifecycle(sessionId)
     advanceSlashCommandGeneration(sessionId)
+    useSessionStore.getState().clearLocallyCreatedEmptySession?.(sessionId)
     wsManager.disconnect(sessionId)
     if (options?.keepTranscript) {
       // connectToSession reopens a disconnected session on top of this cache.
@@ -3762,6 +3773,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         sessions: updateSessionIn(s.sessions, sessionId, () => ({
           connectionState: 'disconnected',
           connectionSnapshotReady: false,
+          confirmedEmptyHistory: false,
           elapsedTimer: null,
         })),
       }))
@@ -3795,6 +3807,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       // no bubble, no error. Refuse it before the optimistic row and the title
       // update, and say why where the reply would have appeared.
       if (rejectOversizedMessage(sessionId, outgoing)) return false
+      useSessionStore.getState().clearLocallyCreatedEmptySession?.(sessionId)
     }
     const hideDisplayContent = !isDirectAgentSession && options?.hideDisplayContent === true
     const userFacingContent =
@@ -3892,6 +3905,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           [sessionId]: {
             ...session,
             messages: newMessages,
+            confirmedEmptyHistory: false,
             scheduledTaskTurn: false,
             historyPageLoading: false,
             chatState: 'thinking',
@@ -4511,6 +4525,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
                 historyWindowed: !historyComplete,
                 historyRecoveryStatus: historyComplete ? 'ready' : 'loading',
                 historyHydrated: true,
+                confirmedEmptyHistory: messages.length === 0,
                 historyError: null,
                 ...(shouldBackfillColdHistory ? {
                   streamAttemptStartIndex: rebaseStreamAttemptStartIndex(
@@ -4599,6 +4614,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
               historyWindowed: !historyComplete,
               historyRecoveryStatus: historyComplete ? 'ready' : 'loading',
               historyHydrated: true,
+              confirmedEmptyHistory: messages.length === 0,
               historyError: null,
               ...(shouldBackfillColdHistory ? {
                 streamAttemptStartIndex: rebaseStreamAttemptStartIndex(
@@ -4701,6 +4717,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           return {
             sessions: updateSessionIn(state.sessions, sessionId, () => ({
               historyStatus: 'error',
+              confirmedEmptyHistory: false,
               historyError: describeHistoryLoadError(error),
               ...pendingFailureUpdate,
             })),
@@ -4878,6 +4895,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             historyWindowed: !historyComplete,
             historyRecoveryStatus: historyComplete ? 'ready' : 'loading',
             historyHydrated: true,
+            confirmedEmptyHistory: messages.length === 0,
             historyError: null,
             activeGoal: activeGoalChangedWhileLoading || !historyComplete
               ? session.activeGoal ?? null
@@ -5022,6 +5040,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
               attachments: prefill.attachments,
               ...(prefill.mentions ? { mentions: prefill.mentions } : {}),
               ...(prefill.sessionReferences ? { sessionReferences: prefill.sessionReferences } : {}),
+              ...(typeof prefill.agentTeamArmed === 'boolean' ? { agentTeamArmed: prefill.agentTeamArmed } : {}),
               mode: prefill.mode,
               nonce: Date.now(),
             },
@@ -5258,7 +5277,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     activeAgentStreamIdBySession.delete(sessionId)
     retiredAgentStreamIdsBySession.delete(sessionId)
     pendingGuidedMessageStash.delete(sessionId)
-    set((s) => ({ sessions: updateSessionIn(s.sessions, sessionId, () => ({
+    set((s) => ({ sessions: updateSessionIn(s.sessions, sessionId, (session) => ({
       messages: [],
       scheduledTaskTurn: undefined,
       activeGoal: null,
@@ -5268,6 +5287,8 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       restoreIdleAfterPermissions: false,
       historyStatus: 'ready',
       historyHydrated: true,
+      confirmedEmptyHistory: true,
+      clearGeneration: (session.clearGeneration ?? 0) + 1,
       historyError: null,
       awaitingReconnectSync: false,
       preHydrationSocketGapPending: false,
@@ -6474,6 +6495,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       }
 
       case 'user_message_replay': {
+        useSessionStore.getState().clearLocallyCreatedEmptySession?.(sessionId)
         update((session) => {
           const bufferedThinking = consumePendingThinkingDelta(sessionId)
           const pendingText = `${session.streamingText}${consumePendingDelta(sessionId)}`
@@ -6502,6 +6524,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             pendingBackgroundContinue: [],
             backgroundContinueNoticeId: undefined,
             messages: nextMessages,
+            confirmedEmptyHistory: false,
             // A consumed human guide belongs to the existing scheduled turn;
             // only a new ordinary turn restores ordinary reply notifications.
             scheduledTaskTurn: validScheduledTaskTrigger(msg.scheduledTask) ||
@@ -6881,6 +6904,8 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             historyPage: undefined,
             historyWindowed: false,
             historyHydrated: true,
+            confirmedEmptyHistory: true,
+            clearGeneration: (session?.clearGeneration ?? 0) + 1,
             historyError: null,
           }))
           clearPendingDelta(sessionId)

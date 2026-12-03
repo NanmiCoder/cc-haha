@@ -39,6 +39,7 @@ const {
   updateSessionTitleMock,
   updateSessionMessageCountMock,
   updateSessionPermissionModeMock,
+  clearLocallyCreatedEmptySessionMock,
   sessionStoreSnapshot,
   cliTaskStoreSnapshot,
   connectionStateHandlers,
@@ -70,6 +71,7 @@ const {
   updateSessionTitleMock: vi.fn(),
   updateSessionMessageCountMock: vi.fn(),
   updateSessionPermissionModeMock: vi.fn(),
+  clearLocallyCreatedEmptySessionMock: vi.fn(),
   sessionStoreSnapshot: {
     sessions: [] as Array<{
       id: string
@@ -173,6 +175,7 @@ vi.mock('./sessionStore', () => ({
       updateSessionTitle: updateSessionTitleMock,
       updateSessionMessageCount: updateSessionMessageCountMock,
       updateSessionPermissionMode: updateSessionPermissionModeMock,
+      clearLocallyCreatedEmptySession: clearLocallyCreatedEmptySessionMock,
     }),
   },
 }))
@@ -16169,6 +16172,45 @@ describe('chatStore history mapping', () => {
     expect(playCompletionSoundMock).toHaveBeenCalledWith({
       dedupeKey: `agent-completion:${TEST_SESSION_ID}:a-flushed`,
     })
+  })
+
+  it('clears locallyCreatedEmptySession and confirmedEmptyHistory on user_message_replay and failed loadHistory', async () => {
+    clearLocallyCreatedEmptySessionMock.mockClear()
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({
+          messages: [],
+          chatState: 'idle',
+          historyHydrated: true,
+          historyStatus: 'ready',
+          confirmedEmptyHistory: true,
+        }),
+      },
+    })
+
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'user_message_replay',
+      content: 'Started from H5 phone',
+    })
+    expect(clearLocallyCreatedEmptySessionMock).toHaveBeenCalledWith(TEST_SESSION_ID)
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.confirmedEmptyHistory).toBe(false)
+
+    // Failed loadHistory also clears confirmedEmptyHistory so error-state sessions never falsely look confirmed empty.
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({
+          messages: [],
+          chatState: 'idle',
+          historyHydrated: false,
+          historyStatus: 'idle',
+          confirmedEmptyHistory: true,
+        }),
+      },
+    })
+    vi.mocked(sessionsApi.getFullHistory).mockRejectedValueOnce(new Error('network down'))
+    await useChatStore.getState().loadHistory(TEST_SESSION_ID)
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('error')
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.confirmedEmptyHistory).toBe(false)
   })
 
   it('sends Computer Use approval payloads back over websocket', () => {

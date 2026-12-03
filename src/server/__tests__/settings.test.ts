@@ -639,6 +639,39 @@ describe('Settings API', () => {
     expect(await new SettingsService().getUserSettings()).toEqual({})
   })
 
+  it('reads legacy settings without agentTeamsDefaultForNewSessions as false without rewriting and round-trips booleans', async () => {
+    const settingsPath = path.join(tmpDir, 'settings.json')
+    const legacy = { env: { KEEP_ME: 'unchanged' }, futureSetting: { keep: true } }
+    const original = JSON.stringify(legacy)
+    await fs.writeFile(settingsPath, original)
+
+    const service = new SettingsService()
+    expect((await service.getUserSettings()).agentTeamsDefaultForNewSessions).toBeUndefined()
+    expect(await fs.readFile(settingsPath, 'utf-8')).toBe(original)
+
+    for (const enabled of [true, false]) {
+      const put = makeRequest('PUT', '/api/settings/user', { agentTeamsDefaultForNewSessions: enabled })
+      expect((await handleSettingsApi(put.req, put.url, put.segments)).status).toBe(200)
+      const get = makeRequest('GET', '/api/settings/user')
+      const response = await handleSettingsApi(get.req, get.url, get.segments)
+      expect(await response.json()).toMatchObject({
+        agentTeamsDefaultForNewSessions: enabled,
+        futureSetting: { keep: true },
+      })
+      const persisted = JSON.parse(await fs.readFile(settingsPath, 'utf-8'))
+      expect(persisted.agentTeamsDefaultForNewSessions).toBe(enabled)
+      expect(persisted.env.KEEP_ME).toBe('unchanged')
+      expect(persisted.futureSetting).toEqual({ keep: true })
+      expect(persisted.schemaVersion).toBeUndefined()
+    }
+  })
+
+  it.each(['true', null, 1])('rejects invalid agentTeamsDefaultForNewSessions preference %j without changing settings', async value => {
+    const put = makeRequest('PUT', '/api/settings/user', { agentTeamsDefaultForNewSessions: value })
+    expect((await handleSettingsApi(put.req, put.url, put.segments)).status).toBe(400)
+    expect(await new SettingsService().getUserSettings()).toEqual({})
+  })
+
   it('PUT /api/settings/user should update user settings', async () => {
     const { req, url, segments } = makeRequest('PUT', '/api/settings/user', {
       model: 'claude-opus-4-7',

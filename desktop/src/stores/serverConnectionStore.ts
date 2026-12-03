@@ -156,6 +156,7 @@ async function resetStoresForServerSwitch(defaultWorkDir?: string | null) {
   useSessionStore.setState({
     sessions: [],
     activeSessionId: null,
+    locallyCreatedEmptySessionIds: new Set(),
     projectHistory: {},
     projectSessionTotals: {},
     projectArchivedTotals: {},

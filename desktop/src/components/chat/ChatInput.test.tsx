@@ -5062,4 +5062,519 @@ describe('ChatInput file mentions', () => {
     })
   })
 
+  it('does not auto-arm Agent Teams on follow-up turns in an existing session even when agentTeamsDefaultForNewSessions is enabled', () => {
+    useSettingsStore.setState({
+      agentTeamsEnabled: true,
+      agentTeamsDefaultForNewSessions: true,
+    })
+    useSessionStore.setState({
+      sessions: [{
+        id: sessionId,
+        title: 'Existing Session',
+        createdAt: '2026-11-26T00:00:00.000Z',
+        modifiedAt: '2026-11-26T00:00:00.000Z',
+        messageCount: 1,
+        projectPath: '/repo',
+        projectRoot: '/repo',
+        workDir: '/repo',
+        workDirExists: true,
+      }],
+      activeSessionId: sessionId,
+    })
+    try {
+      render(<ChatInput sessionId={sessionId} compact />)
+      expect(screen.queryByTestId('agent-team-chip')).not.toBeInTheDocument()
+
+      setComposerText('Follow-up question', 18)
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+
+      expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, {
+        type: 'user_message',
+        content: 'Follow-up question',
+        attachments: [],
+      })
+    } finally {
+      useSettingsStore.setState({ agentTeamsDefaultForNewSessions: false })
+    }
+  })
+
+  it('auto-arms 0-message new sessions in ChatInput per tab, preserves manual disarm across tab switches and prefill, and never re-arms turn 2', async () => {
+    useSettingsStore.setState({
+      agentTeamsEnabled: true,
+      agentTeamsDefaultForNewSessions: true,
+    })
+    const emptyA = 'session-empty-a'
+    const emptyB = 'session-empty-b'
+    const existingC = 'session-existing-c'
+    const subagentD = 'session-subagent-d'
+    const makeSessionItem = (id: string, messageCount: number) => ({
+      id,
+      title: id,
+      createdAt: '2026-12-03T00:00:00.000Z',
+      modifiedAt: '2026-12-03T00:00:00.000Z',
+      messageCount,
+      projectPath: '/repo',
+      projectRoot: '/repo',
+      workDir: '/repo',
+      workDirExists: true,
+    })
+    useSessionStore.setState({
+      sessions: [
+        makeSessionItem(emptyA, 0),
+        makeSessionItem(emptyB, 0),
+        makeSessionItem(existingC, 2),
+        makeSessionItem(subagentD, 0),
+      ],
+      activeSessionId: emptyA,
+    })
+    useTabStore.setState((state) => ({
+      tabs: [
+        ...state.tabs,
+        { sessionId: emptyA, title: emptyA, type: 'session', status: 'idle' },
+        { sessionId: emptyB, title: emptyB, type: 'session', status: 'idle' },
+        { sessionId: existingC, title: existingC, type: 'session', status: 'idle' },
+        { sessionId: subagentD, title: subagentD, type: 'subagent', status: 'idle' },
+      ],
+    }))
+    const baseSession = useChatStore.getState().sessions[sessionId]!
+    const loadingE = 'session-loading-e'
+    useSessionStore.setState((state) => ({
+      sessions: [...state.sessions, makeSessionItem(loadingE, 0)],
+    }))
+    useTabStore.setState((state) => ({
+      tabs: [...state.tabs, { sessionId: loadingE, title: loadingE, type: 'session', status: 'idle' }],
+    }))
+    useChatStore.setState(state => ({
+      sessions: {
+        ...state.sessions,
+        [emptyA]: { ...baseSession, messages: [], chatState: 'idle', historyHydrated: true, historyStatus: 'ready' },
+        [emptyB]: { ...baseSession, messages: [], chatState: 'idle', historyHydrated: true, historyStatus: 'ready' },
+        [existingC]: { ...baseSession, messages: [], chatState: 'idle', historyHydrated: true, historyStatus: 'ready' },
+        [subagentD]: { ...baseSession, messages: [], chatState: 'idle', historyHydrated: true, historyStatus: 'ready' },
+        [loadingE]: { ...baseSession, messages: [], chatState: 'idle', historyHydrated: false, historyStatus: 'loading' },
+      },
+    }))
+    try {
+      // 0. Session with stale messageCount: 0 while loadHistory is still in flight must NOT auto-arm.
+      const { rerender } = render(<ChatInput sessionId={loadingE} compact />)
+      expect(screen.queryByTestId('agent-team-chip')).not.toBeInTheDocument()
+      // Once history hydrates with existing messages, it stays disarmed.
+      act(() => {
+        useChatStore.setState(state => ({
+          sessions: {
+            ...state.sessions,
+            [loadingE]: {
+              ...state.sessions[loadingE]!,
+              historyHydrated: true,
+              historyStatus: 'ready',
+              messages: [{ id: 'prev-1', type: 'assistant_text', content: 'Earlier turn', timestamp: 1 }],
+            },
+          },
+        }))
+      })
+      expect(screen.queryByTestId('agent-team-chip')).not.toBeInTheDocument()
+
+      // 1. Fresh hydrated 0-message session emptyA auto-arms.
+      rerender(<ChatInput sessionId={emptyA} compact />)
+      expect(screen.getByTestId('agent-team-chip')).toBeInTheDocument()
+
+      // Manual × disarm on emptyA sticks across switching to existingC (disarmed) and emptyB (auto-armed).
+      fireEvent.click(within(screen.getByTestId('agent-team-chip')).getByRole('button'))
+      expect(screen.queryByTestId('agent-team-chip')).not.toBeInTheDocument()
+
+      rerender(<ChatInput sessionId={existingC} compact />)
+      expect(screen.queryByTestId('agent-team-chip')).not.toBeInTheDocument()
+
+      // Subagent 0-message tab must never auto-arm.
+      rerender(<ChatInput sessionId={subagentD} compact />)
+      expect(screen.queryByTestId('agent-team-chip')).not.toBeInTheDocument()
+
+      rerender(<ChatInput sessionId={emptyB} compact />)
+      expect(screen.getByTestId('agent-team-chip')).toBeInTheDocument()
+
+      rerender(<ChatInput sessionId={emptyA} compact />)
+      expect(screen.queryByTestId('agent-team-chip')).not.toBeInTheDocument()
+
+      // 2. Leading slash command (/clear) on auto-armed emptyB is sent verbatim without wrapping or locking disarm.
+      rerender(<ChatInput sessionId={emptyB} compact />)
+      expect(screen.getByTestId('agent-team-chip')).toBeInTheDocument()
+      expect(await screen.findByRole('button', { name: 'Location: repo / main' })).toBeInTheDocument()
+      setComposerText('/clear', 6)
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+      await waitFor(() => {
+        expect(mocks.wsSend).toHaveBeenCalledWith(emptyB, expect.objectContaining({
+          type: 'user_message',
+          content: '/clear',
+        }))
+      })
+
+      // Once /clear settles back to an empty idle session, Agent Teams remains armed (never locked disarmed).
+      act(() => {
+        useChatStore.setState(state => ({
+          sessions: {
+            ...state.sessions,
+            [emptyB]: { ...state.sessions[emptyB]!, messages: [], chatState: 'idle', historyHydrated: true, historyStatus: 'ready' },
+          },
+        }))
+      })
+      expect(screen.getByTestId('agent-team-chip')).toBeInTheDocument()
+      expect(await screen.findByRole('button', { name: 'Location: repo / main' })).toBeInTheDocument()
+      mocks.wsSend.mockClear()
+      setComposerText('Parallel refactor', 17)
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+      await waitFor(() => {
+        expect(mocks.wsSend).toHaveBeenCalledWith(emptyB, expect.objectContaining({
+          type: 'user_message',
+          content: expect.stringContaining('<agent-team-request>'),
+        }))
+      })
+      expect(screen.queryByTestId('agent-team-chip')).not.toBeInTheDocument()
+
+      // Even after turn 1 completes and returns to idle, turn 2 stays disarmed.
+      act(() => {
+        useChatStore.setState(state => ({
+          sessions: {
+            ...state.sessions,
+            [emptyB]: { ...state.sessions[emptyB]!, chatState: 'idle' },
+          },
+        }))
+      })
+      expect(screen.queryByTestId('agent-team-chip')).not.toBeInTheDocument()
+
+      // 3. Prefill with agentTeamArmed: false (carried from EmptySession materialization) keeps a fresh 0-message session disarmed,
+      //    even when empty text prefill arrives before listedSession & historyHydrated settle.
+      const materialized = 'session-materialized-disarmed'
+      useChatStore.setState(state => ({
+        sessions: {
+          ...state.sessions,
+          [materialized]: { ...baseSession, messages: [], chatState: 'idle', historyHydrated: false, historyStatus: 'loading' },
+        },
+      }))
+      useChatStore.getState().queueComposerPrefill(materialized, {
+        text: '',
+        mode: 'replace',
+        agentTeamArmed: false,
+      })
+      rerender(<ChatInput sessionId={materialized} compact />)
+      expect(screen.queryByTestId('agent-team-chip')).not.toBeInTheDocument()
+      act(() => {
+        useSessionStore.setState(state => ({
+          sessions: [...state.sessions, makeSessionItem(materialized, 0)],
+        }))
+        useChatStore.setState(state => ({
+          sessions: {
+            ...state.sessions,
+            [materialized]: { ...state.sessions[materialized]!, historyHydrated: true, historyStatus: 'ready' },
+          },
+        }))
+      })
+      expect(screen.queryByTestId('agent-team-chip')).not.toBeInTheDocument()
+    } finally {
+      useSettingsStore.setState({ agentTeamsDefaultForNewSessions: false })
+    }
+  })
+
+  it('preserves manual Agent Teams disarm when changing project folder in an empty session and disarms the replacement session on branch send', async () => {
+    installElectronFileHost()
+    useSessionRuntimeStore.getState().clearSelection(sessionId)
+    useSettingsStore.setState({
+      agentTeamsEnabled: true,
+      agentTeamsDefaultForNewSessions: true,
+    })
+    mocks.dialogOpen.mockResolvedValueOnce('/other')
+    mocks.create
+      .mockResolvedValueOnce({ sessionId: 'session-workDir-replaced', workDir: '/other' })
+      .mockResolvedValueOnce({ sessionId: 'session-branch-replaced', workDir: '/other' })
+    mocks.getRepositoryContext.mockImplementation(async (workDir: string) => ({
+      ...okRepositoryContext(),
+      workDir,
+      repoRoot: workDir,
+      repoName: workDir.split('/').filter(Boolean).pop() ?? 'repo',
+    }))
+    useSessionStore.setState({
+      sessions: [{
+        id: sessionId,
+        title: 'Empty Project',
+        createdAt: '2026-12-03T00:00:00.000Z',
+        modifiedAt: '2026-12-03T00:00:00.000Z',
+        messageCount: 0,
+        projectPath: '/repo',
+        projectRoot: '/repo',
+        workDir: '/repo',
+        workDirExists: true,
+      }],
+      activeSessionId: sessionId,
+    })
+    const baseSession = useChatStore.getState().sessions[sessionId]!
+    useChatStore.setState({
+      sessions: {
+        [sessionId]: { ...baseSession, messages: [], chatState: 'idle', historyHydrated: true, historyStatus: 'ready' },
+      },
+    })
+    try {
+      render(<ChatInput variant="hero" />)
+      expect(screen.getByTestId('agent-team-chip')).toBeInTheDocument()
+
+      // Manually disarm Agent Teams, then switch project folder (replaceEmptySession).
+      fireEvent.click(within(screen.getByTestId('agent-team-chip')).getByRole('button'))
+      expect(screen.queryByTestId('agent-team-chip')).not.toBeInTheDocument()
+      setComposerText('stay single-agent', 17)
+
+      await openLocationMenu()
+      fireEvent.click(screen.getAllByTitle('/repo')[0]!)
+      fireEvent.click(await screen.findByRole('button', { name: /Choose a different folder/ }))
+
+      await waitFor(() => {
+        expect(useTabStore.getState().activeTabId).toBe('session-workDir-replaced')
+      })
+      act(() => {
+        useChatStore.setState(state => ({
+          sessions: {
+            ...state.sessions,
+            'session-workDir-replaced': {
+              ...state.sessions['session-workDir-replaced']!,
+              historyHydrated: true,
+              historyStatus: 'ready',
+            },
+          },
+        }))
+      })
+      // Manual disarm must survive replaceEmptySession onto the new session ID.
+      expect(screen.queryByTestId('agent-team-chip')).not.toBeInTheDocument()
+
+      // Re-arm Agent Teams, trigger a branch mismatch so handleSend awaits replaceEmptySession,
+      // and verify the replacement session sends wrapped once and is disarmed cleanly.
+      dismissAgentTeamsNotice()
+      fireEvent.click(screen.getByLabelText('Open composer tools'))
+      fireEvent.click((await screen.findByRole('option', { name: /Agent Teams/ })).querySelector('input[type="checkbox"]')!)
+      expect(screen.getByTestId('agent-team-chip')).toBeInTheDocument()
+      expect(await screen.findByRole('button', { name: 'Location: other / main' })).toBeInTheDocument()
+
+      const movedContext = okRepositoryContext()
+      mocks.getRepositoryContext.mockResolvedValue({
+        ...movedContext,
+        workDir: '/other',
+        repoRoot: '/other',
+        repoName: 'other',
+        currentBranch: 'feature/a',
+        branches: movedContext.branches.map((branch) => ({
+          ...branch,
+          isCurrent: branch.name === 'feature/a',
+        })),
+      })
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+
+      await waitFor(() => {
+        expect(mocks.wsSend).toHaveBeenCalledWith('session-branch-replaced', expect.objectContaining({
+          type: 'user_message',
+          content: expect.stringContaining('<agent-team-request>'),
+        }))
+      })
+      expect(useTabStore.getState().activeTabId).toBe('session-branch-replaced')
+      expect(screen.queryByTestId('agent-team-chip')).not.toBeInTheDocument()
+    } finally {
+      useSettingsStore.setState({ agentTeamsDefaultForNewSessions: false })
+    }
+  })
+
+  it('does not wrap Antigravity leading slash commands (/plan) with /swarm when auto-armed in ChatInput', async () => {
+    useSettingsStore.setState({
+      agentTeamsEnabled: true,
+      agentTeamsDefaultForNewSessions: true,
+    })
+    const agyEmpty = 'session-agy-empty'
+    useSessionStore.setState({
+      sessions: [{
+        id: agyEmpty,
+        title: 'Antigravity Empty',
+        createdAt: '2026-12-03T00:00:00.000Z',
+        modifiedAt: '2026-12-03T00:00:00.000Z',
+        messageCount: 0,
+        projectPath: '/repo',
+        projectRoot: '/repo',
+        workDir: '/repo',
+        workDirExists: true,
+        runtimeProviderId: 'antigravity-acp',
+        runtimeModelId: 'gemini-3.8-pro',
+      }],
+      activeSessionId: agyEmpty,
+    })
+    useSessionRuntimeStore.getState().setSelection(agyEmpty, {
+      providerId: 'antigravity-acp',
+      modelId: 'gemini-3.8-pro',
+    })
+    const baseSession = useChatStore.getState().sessions[sessionId]!
+    useChatStore.setState(state => ({
+      sessions: {
+        ...state.sessions,
+        [agyEmpty]: { ...baseSession, messages: [], chatState: 'idle', historyHydrated: true, historyStatus: 'ready' },
+      },
+    }))
+    try {
+      render(<ChatInput sessionId={agyEmpty} compact />)
+      expect(screen.getByTestId('agent-team-chip')).toBeInTheDocument()
+      expect(await screen.findByRole('button', { name: 'Location: repo / main' })).toBeInTheDocument()
+
+      setComposerText('/plan audit', 11)
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+      await waitFor(() => {
+        expect(mocks.wsSend).toHaveBeenCalledWith(agyEmpty, expect.objectContaining({
+          type: 'user_message',
+          content: '/plan audit',
+        }))
+      })
+      expect(mocks.wsSend).not.toHaveBeenCalledWith(agyEmpty, expect.objectContaining({
+        content: expect.stringContaining('/swarm'),
+      }))
+    } finally {
+      useSessionRuntimeStore.getState().clearSelection(agyEmpty)
+      useSettingsStore.setState({ agentTeamsDefaultForNewSessions: false })
+    }
+  })
+
+  it('wraps and disarms Unix file-path prompts in ChatInput even on manually armed existing sessions', async () => {
+    dismissAgentTeamsNotice()
+    useSessionRuntimeStore.getState().clearSelection(sessionId)
+    useSettingsStore.setState({
+      agentTeamsEnabled: true,
+      agentTeamsDefaultForNewSessions: false,
+    })
+    useSessionStore.setState({
+      sessions: [{
+        id: sessionId,
+        title: 'Existing Path Session',
+        createdAt: '2026-12-03T00:00:00.000Z',
+        modifiedAt: '2026-12-03T00:00:00.000Z',
+        messageCount: 1,
+        projectPath: '/repo',
+        projectRoot: '/repo',
+        workDir: '/repo',
+        workDirExists: true,
+      }],
+      activeSessionId: sessionId,
+    })
+    render(<ChatInput sessionId={sessionId} compact />)
+    fireEvent.click(screen.getByLabelText('Open composer tools'))
+    fireEvent.click((await screen.findByRole('option', { name: /Agent Teams/ })).querySelector('input[type="checkbox"]')!)
+    expect(screen.getByTestId('agent-team-chip')).toBeInTheDocument()
+
+    setComposerText('/Users/alice/spec.md review', 27)
+    fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+
+    expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, expect.objectContaining({
+      type: 'user_message',
+      content: expect.stringContaining('<agent-team-request>'),
+    }))
+    // Must disarm cleanly instead of staying stuck armed for the next turn.
+    expect(screen.queryByTestId('agent-team-chip')).not.toBeInTheDocument()
+  })
+
+  it('auto-arms freshly created sessions before loadHistory finishes, survives transient WS reconnect, and re-arms after /clear (session_cleared)', async () => {
+    useSessionRuntimeStore.getState().clearSelection(sessionId)
+    useSettingsStore.setState({
+      agentTeamsEnabled: true,
+      agentTeamsDefaultForNewSessions: true,
+    })
+    const freshId = 'session-locally-created-1'
+    mocks.create.mockResolvedValueOnce({ sessionId: freshId, workDir: '/repo' })
+    const createdId = await useSessionStore.getState().createSession('/repo')
+    expect(createdId).toBe(freshId)
+
+    const baseSession = useChatStore.getState().sessions[sessionId]!
+    useChatStore.setState(state => ({
+      sessions: {
+        ...state.sessions,
+        // Pre-hydration state immediately after connectToSession(freshId) before loadHistory returns.
+        [freshId]: {
+          ...baseSession,
+          messages: [],
+          chatState: 'idle',
+          historyHydrated: false,
+          historyStatus: 'loading',
+          confirmedEmptyHistory: false,
+          clearGeneration: 0,
+        },
+      },
+    }))
+    useTabStore.setState((state) => ({
+      tabs: [...state.tabs, { sessionId: freshId, title: 'New Session', type: 'session', status: 'idle' }],
+      activeTabId: freshId,
+    }))
+    try {
+      render(<ChatInput sessionId={freshId} compact />)
+      // 1. Fresh locally created empty session auto-arms immediately before loadHistory finishes.
+      expect(screen.getByTestId('agent-team-chip')).toBeInTheDocument()
+
+      // 2. Confirmed-empty session survives a transient WS auto-reconnect (historyHydrated -> false, awaitingReconnectSync -> true).
+      act(() => {
+        useSessionStore.getState().clearLocallyCreatedEmptySession(freshId)
+        useChatStore.setState(state => ({
+          sessions: {
+            ...state.sessions,
+            [freshId]: {
+              ...state.sessions[freshId]!,
+              historyHydrated: false,
+              historyStatus: 'idle',
+              awaitingReconnectSync: true,
+              confirmedEmptyHistory: true,
+            },
+          },
+        }))
+      })
+      expect(screen.getByTestId('agent-team-chip')).toBeInTheDocument()
+
+      // Restore ready history and send turn 1 with Agent Teams armed -> wraps and disarms.
+      act(() => {
+        useChatStore.setState(state => ({
+          sessions: {
+            ...state.sessions,
+            [freshId]: {
+              ...state.sessions[freshId]!,
+              historyHydrated: true,
+              historyStatus: 'ready',
+              awaitingReconnectSync: false,
+            },
+          },
+        }))
+      })
+      expect(await screen.findByRole('button', { name: 'Location: repo / main' })).toBeInTheDocument()
+      setComposerText('Build feature in parallel', 25)
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+      await waitFor(() => {
+        expect(mocks.wsSend).toHaveBeenCalledWith(freshId, expect.objectContaining({
+          type: 'user_message',
+          content: expect.stringContaining('<agent-team-request>'),
+        }))
+      })
+      expect(screen.queryByTestId('agent-team-chip')).not.toBeInTheDocument()
+
+      // 3. Running /clear (session_cleared) bumps clearGeneration and automatically re-arms default Agent Teams.
+      act(() => {
+        useChatStore.getState().handleServerMessage(freshId, {
+          type: 'system_notification',
+          subtype: 'session_cleared',
+        })
+      })
+      expect(screen.getByTestId('agent-team-chip')).toBeInTheDocument()
+
+      // 4. Failed history load (historyStatus: 'error') never treats an unverified 0-message session as confirmed empty.
+      act(() => {
+        useChatStore.setState(state => ({
+          sessions: {
+            ...state.sessions,
+            [freshId]: {
+              ...state.sessions[freshId]!,
+              historyStatus: 'error',
+              confirmedEmptyHistory: false,
+            },
+          },
+        }))
+      })
+      expect(screen.queryByTestId('agent-team-chip')).not.toBeInTheDocument()
+    } finally {
+      useSessionStore.getState().clearLocallyCreatedEmptySession(freshId)
+      useSettingsStore.setState({ agentTeamsDefaultForNewSessions: false })
+    }
+  })
+
 })

@@ -534,4 +534,135 @@ describe('the Agent mode row', () => {
     act(() => result.current.browserUse.disarm())
     expect(result.current.browserUse.armed).toBe(false)
   })
+
+  it('auto-arms Agent Team on fresh drafts including async hydration, isolates scopes, respects global changes on blank drafts, and aligns gating with agentTeamsEnabled', () => {
+    useSettingsStore.setState({ agentTeamsEnabled: true, agentTeamsDefaultForNewSessions: true })
+    const composer = handlers()
+    const { result, rerender } = renderHook(
+      ({
+        defaultAgentTeamArmed,
+        lean,
+        antigravity,
+        agentTeamScopeKey,
+        agentTeamDraftEmpty,
+      }: {
+        defaultAgentTeamArmed?: boolean
+        lean?: boolean
+        antigravity?: boolean
+        agentTeamScopeKey?: string
+        agentTeamDraftEmpty?: boolean
+      }) =>
+        useCapabilityMenu({
+          open: false,
+          cwd: '/repo',
+          references: [],
+          handlers: composer,
+          defaultAgentTeamArmed,
+          lean,
+          antigravity,
+          agentTeamScopeKey,
+          agentTeamDraftEmpty,
+        }),
+      {
+        initialProps: {
+          defaultAgentTeamArmed: false,
+          lean: false,
+          antigravity: false,
+          agentTeamScopeKey: 'scope-a',
+          agentTeamDraftEmpty: true,
+        },
+      },
+    )
+
+    // Before settings hydration completes: starts disarmed with no cost dialog.
+    expect(result.current.agentTeamArmed).toBe(false)
+    expect(result.current.agentTeamsNotice.open).toBe(false)
+
+    // Async hydration turns defaultAgentTeamArmed on -> auto-arms without cost dialog.
+    rerender({ defaultAgentTeamArmed: true, lean: false, antigravity: false, agentTeamScopeKey: 'scope-a', agentTeamDraftEmpty: true })
+    expect(result.current.agentTeamArmed).toBe(true)
+    expect(result.current.agentTeamsNotice.open).toBe(false)
+
+    // Lean mode always suppresses Agent Team even when defaultAgentTeamArmed is true.
+    rerender({ defaultAgentTeamArmed: true, lean: true, antigravity: false, agentTeamScopeKey: 'scope-a', agentTeamDraftEmpty: true })
+    expect(result.current.agentTeamArmed).toBe(false)
+    rerender({ defaultAgentTeamArmed: true, lean: false, antigravity: false, agentTeamScopeKey: 'scope-a', agentTeamDraftEmpty: true })
+    expect(result.current.agentTeamArmed).toBe(true)
+
+    // Disabling agentTeamsEnabled suppresses auto-arming for both Claude Code and Antigravity.
+    act(() => useSettingsStore.setState({ agentTeamsEnabled: false }))
+    expect(result.current.agentTeamArmed).toBe(false)
+    rerender({ defaultAgentTeamArmed: true, lean: false, antigravity: true, agentTeamScopeKey: 'scope-a', agentTeamDraftEmpty: true })
+    expect(result.current.agentTeamArmed).toBe(false)
+    act(() => useSettingsStore.setState({ agentTeamsEnabled: true }))
+    expect(result.current.agentTeamArmed).toBe(true)
+    rerender({ defaultAgentTeamArmed: true, lean: false, antigravity: false, agentTeamScopeKey: 'scope-a', agentTeamDraftEmpty: true })
+
+    // Manual disarm sticks for scope-a across rerenders without mutating global setting.
+    act(() => result.current.disarmAgentTeam())
+    expect(result.current.agentTeamArmed).toBe(false)
+    expect(useSettingsStore.getState().agentTeamsDefaultForNewSessions).toBe(true)
+    rerender({ defaultAgentTeamArmed: true, lean: false, antigravity: false, agentTeamScopeKey: 'scope-a', agentTeamDraftEmpty: true })
+    expect(result.current.agentTeamArmed).toBe(false)
+
+    // Switching to fresh scope-b auto-arms; returning to scope-a restores its manual disarm.
+    rerender({ defaultAgentTeamArmed: true, lean: false, antigravity: false, agentTeamScopeKey: 'scope-b', agentTeamDraftEmpty: true })
+    expect(result.current.agentTeamArmed).toBe(true)
+    rerender({ defaultAgentTeamArmed: true, lean: false, antigravity: false, agentTeamScopeKey: 'scope-a', agentTeamDraftEmpty: true })
+    expect(result.current.agentTeamArmed).toBe(false)
+
+    // Turning default off then on in Settings updates a blank draft even after an earlier manual toggle,
+    // while preserving manual disarm on a non-empty draft.
+    rerender({ defaultAgentTeamArmed: false, lean: false, antigravity: false, agentTeamScopeKey: 'scope-a', agentTeamDraftEmpty: true })
+    rerender({ defaultAgentTeamArmed: true, lean: false, antigravity: false, agentTeamScopeKey: 'scope-a', agentTeamDraftEmpty: true })
+    expect(result.current.agentTeamArmed).toBe(true)
+
+    act(() => result.current.disarmAgentTeam())
+    rerender({ defaultAgentTeamArmed: false, lean: false, antigravity: false, agentTeamScopeKey: 'scope-a', agentTeamDraftEmpty: false })
+    rerender({ defaultAgentTeamArmed: true, lean: false, antigravity: false, agentTeamScopeKey: 'scope-a', agentTeamDraftEmpty: false })
+    expect(result.current.agentTeamArmed).toBe(false)
+
+    // Transferring a scope carries its manual override to the replacement session ID.
+    act(() => result.current.transferAgentTeamScope('scope-a', 'scope-a-replaced'))
+    rerender({ defaultAgentTeamArmed: true, lean: false, antigravity: false, agentTeamScopeKey: 'scope-a-replaced', agentTeamDraftEmpty: true })
+    expect(result.current.agentTeamArmed).toBe(false)
+
+    // Explicit scope-key disarm writes to the target scope without disturbing another active tab.
+    rerender({ defaultAgentTeamArmed: true, lean: false, antigravity: false, agentTeamScopeKey: 'scope-c', agentTeamDraftEmpty: true })
+    expect(result.current.agentTeamArmed).toBe(true)
+    act(() => result.current.disarmAgentTeam('scope-b'))
+    expect(result.current.agentTeamArmed).toBe(true)
+    rerender({ defaultAgentTeamArmed: true, lean: false, antigravity: false, agentTeamScopeKey: 'scope-b', agentTeamDraftEmpty: true })
+    expect(result.current.agentTeamArmed).toBe(false)
+  })
+
+  it('does not clear a manual arming on an existing multi-turn session when defaultAgentTeamArmed toggles in Settings', () => {
+    dismissAgentTeamsNotice()
+    useSettingsStore.setState({ agentTeamsEnabled: true, agentTeamsDefaultForNewSessions: false })
+    const composer = handlers()
+    const { result, rerender } = renderHook(
+      ({ defaultAgentTeamArmed }: { defaultAgentTeamArmed: boolean }) =>
+        useCapabilityMenu({
+          open: false,
+          cwd: '/repo',
+          references: [],
+          handlers: composer,
+          defaultAgentTeamArmed,
+          agentTeamDefaultEligible: false,
+          agentTeamScopeKey: 'existing-session',
+          agentTeamDraftEmpty: true,
+        }),
+      { initialProps: { defaultAgentTeamArmed: false } },
+    )
+
+    expect(result.current.agentTeamArmed).toBe(false)
+    act(() => result.current.onAction({ type: 'toggleAgentTeam' }))
+    expect(result.current.agentTeamArmed).toBe(true)
+
+    // Toggling the "new sessions" default in Settings leaves the existing session's manual arming intact.
+    rerender({ defaultAgentTeamArmed: true })
+    expect(result.current.agentTeamArmed).toBe(true)
+    rerender({ defaultAgentTeamArmed: false })
+    expect(result.current.agentTeamArmed).toBe(true)
+  })
 })

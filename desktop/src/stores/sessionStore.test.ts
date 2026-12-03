@@ -1307,4 +1307,27 @@ describe('sessionStore', () => {
       effortLevel: 'high',
     })
   })
+
+  it('prunes non-empty sessions from locallyCreatedEmptySessionIds in loadMoreProjectSessions and hydrateHistoricalSessions', async () => {
+    useSessionStore.setState({
+      sessions: [],
+      locallyCreatedEmptySessionIds: new Set(['s-hist-nonempty', 's-proj-nonempty', 's-still-empty']),
+      projectHistory: {},
+    })
+
+    useSessionStore.getState().hydrateHistoricalSessions([
+      { ...makeSession('s-hist-nonempty', '2026-12-03T00:00:00.000Z'), messageCount: 2 },
+      { ...makeSession('s-still-empty', '2026-12-03T00:00:00.000Z'), messageCount: 0 },
+    ])
+    expect(useSessionStore.getState().locallyCreatedEmptySessionIds.has('s-hist-nonempty')).toBe(false)
+    expect(useSessionStore.getState().locallyCreatedEmptySessionIds.has('s-still-empty')).toBe(true)
+
+    projectHistoryMock.mockResolvedValueOnce({
+      sessions: [{ ...makeSession('s-proj-nonempty', '2026-12-03T00:00:01.000Z'), workDir: '/repo', projectRoot: '/repo', messageCount: 3 }],
+      nextCursor: null,
+    })
+    await useSessionStore.getState().loadMoreProjectSessions('/repo')
+    expect(useSessionStore.getState().locallyCreatedEmptySessionIds.has('s-proj-nonempty')).toBe(false)
+    expect(useSessionStore.getState().locallyCreatedEmptySessionIds.has('s-still-empty')).toBe(true)
+  })
 })

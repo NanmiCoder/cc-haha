@@ -66,7 +66,12 @@ import { AgentTeamChip } from './AgentTeamChip'
 import { ComputerUseEnableDialog } from '@/components/computer-use/ComputerUseEnableDialog'
 import { BrowserUseEnableDialog, BrowserUseTargetPill } from '@/components/browser-use/BrowserUseEnableDialog'
 import { AgentTeamsCostDialog } from '@/components/agentTeams/AgentTeamsCostDialog'
-import { withAgentTeamRequest, withAntigravitySwarmRequest } from '@/lib/agentTeamRequest'
+import {
+  isAntigravitySwarmRequest,
+  isLeadingSlashCommand,
+  withAgentTeamRequest,
+  withAntigravitySwarmRequest,
+} from '@/lib/agentTeamRequest'
 import { withBrowserUseRequest } from '@/lib/browserUseRequest'
 import { recordRecentSkills } from '@/lib/recentSkills'
 import { composerReferencesApi, mentionProviderId } from '@/api/composerReferences'
@@ -142,6 +147,10 @@ const RUNTIME_EFFORT_LEVELS: ReadonlyArray<NonNullable<RuntimeSelection['effortL
 
 function isRuntimeEffortLevel(value: string | undefined): value is NonNullable<RuntimeSelection['effortLevel']> {
   return RUNTIME_EFFORT_LEVELS.some((level) => level === value)
+}
+
+function formatAgentTeamScopeKey(sessionId: string, clearGeneration = 0): string {
+  return `${sessionId}:${clearGeneration}`
 }
 
 /**
@@ -314,6 +323,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   const queuedUserMessages = sessionState?.queuedUserMessages ?? []
   const promptSuggestion = sessionState?.promptSuggestion ?? null
   const nextPromptSuggestionsEnabled = useSettingsStore((state) => state.nextPromptSuggestionsEnabled)
+  const agentTeamsDefaultForNewSessions = useSettingsStore((state) => state.agentTeamsDefaultForNewSessions)
   const runtimeSelection = useSessionRuntimeStore((state) =>
     activeTabId ? state.selections[activeTabId] : undefined,
   )
@@ -325,6 +335,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   const runtimeModelLabel = runtimeSelection?.modelId ?? currentModel?.name ?? currentModel?.id
   const sideChat = useSideChatStore(state => activeTabId ? state.entries[activeTabId] : undefined)
   const listedSession = useSessionStore((state) => activeTabId ? state.sessions.find((session) => session.id === activeTabId) ?? null : null)
+  const isLocallyCreatedEmptySession = useSessionStore((state) => Boolean(activeTabId && state.locallyCreatedEmptySessionIds?.has(activeTabId)))
   const activeSession = listedSession ?? (sideChat ? { ...sideChat, id: sideChat.sessionId, workDirExists: true, workspaceState: 'available' as const, messageCount: 1, projectRoot: sideChat.workDir } : null)
   const antigravity = useProviderStore((state) => state.antigravity)
   const antigravityEnabled = useProviderStore((state) => state.antigravityEnabled)
@@ -470,6 +481,27 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   const isHeroComposer = variant === 'hero' && !isMemberSession && !compact
   const resolvedWorkDir = activeSession?.workDir || gitInfo?.workDir || undefined
   const showLaunchControls = !isMemberSession && !sideChat && messageCount === 0
+  const clearGeneration = sessionState?.clearGeneration ?? 0
+  const agentTeamScopeKey = activeTabId ? formatAgentTeamScopeKey(activeTabId, clearGeneration) : '__none__'
+  const isConfirmedEmptySession = Boolean(
+    sessionState?.historyStatus !== 'error' && (
+      sessionState?.confirmedEmptyHistory === true ||
+      (sessionState?.historyHydrated === true && sessionState?.historyStatus === 'ready') ||
+      isLocallyCreatedEmptySession
+    ),
+  )
+  const isEmptyNewSession = Boolean(
+    activeTabId &&
+    listedSession &&
+    !isMemberSession &&
+    !sideChat &&
+    isConfirmedEmptySession &&
+    messageCount === 0 &&
+    chatState === 'idle' &&
+    !isPreparingTurn,
+  )
+  const applyPrefillAgentTeamRef = useRef<((armed: boolean, scopeKey?: string) => void) | null>(null)
+  const transferAgentTeamScopeRef = useRef<((fromKey: string, toKey: string) => void) | null>(null)
   const sideChatAvailable = !isLean && (Boolean(sideChat) || messageCount > 0)
   // `useCompactControls` is about room, so it asks the column how wide it is —
   // never "is a side panel open". Until a measurement lands (jsdom, first
@@ -755,10 +787,14 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
         composerRef.current?.setSelectionOffsets(composerPrefill.text.length)
       }
     })
+    if (typeof composerPrefill.agentTeamArmed === 'boolean') {
+      applyPrefillAgentTeamRef.current?.(composerPrefill.agentTeamArmed, agentTeamScopeKey)
+    }
     clearComposerPrefill(activeTabId, composerPrefill.nonce)
   }, [
     activeTabId,
     addWorkspaceReference,
+    agentTeamScopeKey,
     clearComposerPrefill,
     clearWorkspaceReferences,
     composerPrefill,
@@ -1176,6 +1212,10 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
       setRepositoryLaunchDraft(newId, repositoryLaunchDraft)
     }
     useSessionRuntimeStore.getState().moveSelection(oldId, newId)
+    transferAgentTeamScopeRef.current?.(
+      formatAgentTeamScopeKey(oldId, chatStore.sessions[oldId]?.clearGeneration ?? 0),
+      formatAgentTeamScopeKey(newId, 0),
+    )
     disconnectSession(oldId)
     replaceTabSession(oldId, newId)
     connectToSession(newId)
@@ -1301,8 +1341,11 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     const joinedContent = [workspaceReferencePrompt, serializedText].filter(Boolean).join('\n\n')
     // Agent Team / Browser Use armed in the + menu: the model gets the
     // instruction block, the bubble keeps what the user typed plus the chip.
+    // Never wrap leading slash commands (`/clear`, `/init`, `/plan`, etc.) so
+    // server/CLI/Antigravity command dispatch still sees the command verbatim.
+    const isSlashCommandInput = isLeadingSlashCommand(joinedContent)
     const sendAsBrowserUse = capabilityMenu.browserUse.armed && !isMemberSession
-    const sendAsTeam = capabilityMenu.agentTeamArmed && !isMemberSession
+    const sendAsTeam = capabilityMenu.agentTeamArmed && !isMemberSession && !isSlashCommandInput
     const contentWithBrowser = sendAsBrowserUse
       ? withBrowserUseRequest(joinedContent, capabilityMenu.browserUse.preferredTarget)
       : joinedContent
@@ -1479,7 +1522,19 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
       promptHistory.resetHistory()
     }
     recordRecentSkills(mentions.flatMap(mention => mention.kind === 'skill' && mention.id ? [mention.id] : []))
-    if (sendAsTeam) capabilityMenu.disarmAgentTeam()
+    const shouldDisarmTeam = sendAsTeam || (
+      capabilityMenu.agentTeamArmed &&
+      !isMemberSession &&
+      isAntigravity &&
+      isAntigravitySwarmRequest(joinedContent)
+    )
+    if (shouldDisarmTeam) {
+      const targetClearGen = useChatStore.getState().sessions[targetSessionId]?.clearGeneration ?? 0
+      capabilityMenu.disarmAgentTeam(formatAgentTeamScopeKey(targetSessionId, targetClearGen))
+      if (targetSessionId !== activeTabId) {
+        capabilityMenu.disarmAgentTeam(agentTeamScopeKey)
+      }
+    }
     if (sendAsBrowserUse) capabilityMenu.browserUse.disarm()
     // The send can wait for the launch branch to be read again. If the user moved
     // to another chat meanwhile, the editor holds that chat's draft now, not what
@@ -1866,6 +1921,10 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     references: composerReferences,
     lean: isLean,
     antigravity: isAntigravity,
+    defaultAgentTeamArmed: agentTeamsDefaultForNewSessions,
+    agentTeamDefaultEligible: isEmptyNewSession,
+    agentTeamScopeKey,
+    agentTeamDraftEmpty: input.trim().length === 0 && attachments.length === 0 && !hasWorkspaceReferences,
     // A lean conversation's mode is fixed; its row only says so. A phone's "+"
     // sheet opens its own sheet from a settings row instead.
     agentProfile: isLean && !isAntigravity && !isMobileComposer ? { value: 'lean' } : undefined,
@@ -1898,6 +1957,8 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
       onClose: () => setPlusMenuOpen(false),
     },
   })
+  applyPrefillAgentTeamRef.current = capabilityMenu.setAgentTeamArmed
+  transferAgentTeamScopeRef.current = capabilityMenu.transferAgentTeamScope
 
   const composerPlaceholder =
     capabilityMenu.agentTeamArmed && !isWorkspaceMissing && !questionPending && !isMemberSession
