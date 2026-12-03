@@ -3,6 +3,11 @@ import type { ToolResultImage } from '@/lib/toolResultContent'
 
 export type GalleryImage = {
   src: string
+  /**
+   * Full-resolution source for the viewer and download, when different from the
+   * thumbnail in `src`. Falls back to `src` if it cannot be loaded.
+   */
+  fullSrc?: string
   name: string
   /** The original file, for opening in the system application. */
   path?: string

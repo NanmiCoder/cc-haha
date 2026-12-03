@@ -719,6 +719,34 @@ describe('ChatInput file mentions', () => {
     }))
   })
 
+  // History attachments carry no thumbnail; restoring one must not fall back to
+  // the server path (403 outside `$HOME`) and turn into a filename chip.
+  it('fills a desktop thumbnail for a path-only image restored from an edit fallback', async () => {
+    const previousHost = window.desktopHost
+    const readImagePreview = vi.fn().mockResolvedValue('data:image/png;base64,PREVIEW')
+    window.desktopHost = {
+      ...browserHost,
+      ...(previousHost ?? {}),
+      kind: 'electron',
+      isDesktop: true,
+      files: { ...(previousHost ?? browserHost).files, readImagePreview },
+    }
+    try {
+      render(<ChatInput compact />)
+      act(() => useChatStore.getState().queueComposerPrefill(sessionId, {
+        text: 'edited prompt',
+        attachments: [{ type: 'image', name: 'shot.png', path: 'E:\\Tool\\Temp\\shot.png', mimeType: 'image/png' }],
+      }))
+
+      await waitFor(() => {
+        expect(screen.getByAltText('shot.png')).toHaveAttribute('src', 'data:image/png;base64,PREVIEW')
+      })
+      expect(readImagePreview).toHaveBeenCalledWith('E:\\Tool\\Temp\\shot.png')
+    } finally {
+      window.desktopHost = previousHost
+    }
+  })
+
   it('restores removable workspace and session references from an edit fallback', async () => {
     render(<ChatInput compact />)
     act(() => useChatStore.getState().queueComposerPrefill(sessionId, {

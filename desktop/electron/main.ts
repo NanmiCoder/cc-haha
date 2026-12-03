@@ -1,4 +1,5 @@
 import { PublicAccessManager, readPublicAccessControlResponse } from './services/publicAccess'
+import { createAttachmentPreviewDataUrl } from './services/attachmentPreview'
 import { HostTunnelManager } from './services/hostTunnel'
 import { createPublicAccessDiagnosticWriter } from './services/publicAccessDiagnostics'
 import { configureP2PSessionPermissions, P2P_PARTITION, p2pEndpointUrl, p2pHostWanted, P2PTerminator } from './services/p2pTerminator'
@@ -1027,6 +1028,9 @@ function registerHandler<T>(
     if (channel.startsWith('desktop:local-sync:') && (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== event.sender.mainFrame)) {
       throw new Error('Local config sync requires the main desktop frame')
     }
+    if (channel.startsWith('desktop:files:') && (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== event.sender.mainFrame)) {
+      throw new Error('File previews require the main desktop frame')
+    }
     if (
       petWindowController?.owns(senderWindow) &&
       !isElectronIpcChannelAllowedForPetWindow(channel)
@@ -1181,6 +1185,8 @@ function registerIpcHandlers() {
   registerHandler(ELECTRON_IPC_CHANNELS.hostTunnelSetKeepAwake, (_event, payload) =>
     getHostTunnelManager().setKeepAwake(payload as boolean))
   registerHandler(ELECTRON_IPC_CHANNELS.appGetVersion, () => app.getVersion())
+  registerHandler(ELECTRON_IPC_CHANNELS.filesReadImagePreview, (_event, payload) =>
+    createAttachmentPreviewDataUrl(payload as string))
   registerHandler(ELECTRON_IPC_CHANNELS.powerGetIdleActionState, async () => (await getIdlePowerService()).getState())
   registerHandler(ELECTRON_IPC_CHANNELS.powerConfigureIdleAction, async (_event, payload) => (await getIdlePowerService()).configure(payload as IdlePowerSettings))
   registerHandler(ELECTRON_IPC_CHANNELS.powerCancelIdleAction, async () => { (await getIdlePowerService()).cancel() })

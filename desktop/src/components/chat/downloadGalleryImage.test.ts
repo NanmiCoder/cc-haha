@@ -43,6 +43,32 @@ describe('downloadGalleryImage', () => {
     expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:download-server')
   })
 
+  // Regression: attaching a thumbnail must not downgrade the downloaded file.
+  it('prefers the full-resolution source over the thumbnail', async () => {
+    const fullSrc = 'http://127.0.0.1:3456/api/filesystem/file?path=shot.png'
+    await downloadGalleryImage({
+      src: 'data:image/png;base64,THUMB',
+      fullSrc,
+      name: 'shot.png',
+      path: 'C:\\Pictures\\shot.png',
+    })
+
+    expect(fetchServerImageBlobUrl).toHaveBeenCalledWith(fullSrc)
+    expect(downloads).toEqual([{ href: 'blob:download-server', name: 'shot.png' }])
+  })
+
+  it('falls back to the thumbnail when the full source is refused', async () => {
+    vi.mocked(fetchServerImageBlobUrl).mockRejectedValueOnce(new Error('403'))
+    await downloadGalleryImage({
+      src: 'data:image/png;base64,THUMB',
+      fullSrc: 'http://127.0.0.1:3456/api/filesystem/file?path=outside.png',
+      name: 'shot.png',
+      path: 'E:\\Tool\\Temp\\shot.png',
+    })
+
+    expect(downloads).toEqual([{ href: 'data:image/png;base64,THUMB', name: 'shot.png' }])
+  })
+
   it.each([
     [{ src: 'blob:row-thumbnail', name: 'Screenshot', path: '/tmp/screen.png', inline: { mediaType: 'image/jpeg' as const, data: 'AAAA' } }, 'screen.jpg'],
     [{ src: 'data:image/webp;base64,AAAA', name: 'photo.png' }, 'photo.webp'],

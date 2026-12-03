@@ -96,6 +96,7 @@ import {
   filesToComposerAttachments,
   getDataTransferFiles,
   selectNativeFileAttachments,
+  withDesktopImagePreviews,
   type ComposerAttachment,
 } from '../../lib/composerAttachments'
 import { useComposerFileDrop } from './useComposerFileDrop'
@@ -674,6 +675,22 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
       attachment.lineStart || attachment.note?.trim() || attachment.quote?.trim() || attachment.diffSide || attachment.hunkId
     ))
     const uploads = nextAttachments.filter((attachment) => !contextAttachments.includes(attachment))
+
+    // Restored history attachments are path-only, so they miss the attach-time
+    // thumbnail. Fill them in without blocking the prefill itself.
+    const prefillChatId = activeTabId
+    void withDesktopImagePreviews(uploads).then((prepared) => {
+      if (currentChatRef.current !== prefillChatId) return
+      const previewById = new Map<string, string>()
+      for (const attachment of prepared) {
+        if (attachment.id && attachment.previewUrl) previewById.set(attachment.id, attachment.previewUrl)
+      }
+      if (previewById.size === 0) return
+      setComposerAttachments((previous) => previous.map((attachment) => {
+        const previewUrl = attachment.id ? previewById.get(attachment.id) : undefined
+        return previewUrl && !attachment.previewUrl ? { ...attachment, previewUrl } : attachment
+      }))
+    })
 
     if (composerPrefill.mode === 'append') {
       setComposerAttachments((previous) => [...previous, ...uploads])

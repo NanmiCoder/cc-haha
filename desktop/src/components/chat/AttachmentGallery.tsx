@@ -2,7 +2,7 @@ import { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { MouseEvent as ReactMouseEvent } from 'react'
 import { ChevronDown, Folder, MessageSquare, MousePointerClick, X } from 'lucide-react'
 import { useTranslation, type TranslationKey } from '../../i18n'
-import { attachmentImageSource } from '../../lib/attachmentImages'
+import { attachmentImageSource, isInlineImagePath, localImageFileUrl } from '../../lib/attachmentImages'
 import { getDesktopHost } from '../../lib/desktopHost'
 import { isAbsoluteLocalPath } from '../../lib/handlePreviewLink'
 import { buildOpenWithItems, describeFileType, type OpenWithItem } from '../../lib/openWithItems'
@@ -76,7 +76,18 @@ export function AttachmentGallery({ attachments, variant = 'message', onRemove }
         if (attachment.type !== 'image') return []
         const src = attachmentImageSource(attachment)
         if (!src || unloadableImageSources.has(src)) return []
-        return [{ src, name: attachment.name, ...(attachment.path ? { path: attachment.path } : {}) }]
+        // `src` may be an in-memory thumbnail. The viewer and download should
+        // still use the original pixels; the modal falls back to `src` when the
+        // server refuses that path (files outside `$HOME`).
+        const fullSrc = attachment.path && isAbsoluteLocalPath(attachment.path) && isInlineImagePath(attachment.path)
+          ? localImageFileUrl(attachment.path)
+          : undefined
+        return [{
+          src,
+          ...(fullSrc && fullSrc !== src ? { fullSrc } : {}),
+          name: attachment.name,
+          ...(attachment.path ? { path: attachment.path } : {}),
+        }]
       }),
     [attachments, unloadableImageSources],
   )

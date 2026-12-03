@@ -48,6 +48,30 @@ export function pathsToComposerAttachments(filePaths: string[]): ComposerAttachm
     .map(pathToComposerAttachment)
 }
 
+/**
+ * Fills `previewUrl` for path-only images by reading them in the desktop host.
+ *
+ * The gallery's server-backed preview only serves `$HOME`, the OS temp dir and
+ * app storage. Files the composer already accepted can live elsewhere (screenshot
+ * tools keep clipboard temp files under their own install dir), and a 403 there
+ * silently degraded the attachment to a filename chip. A small in-memory
+ * thumbnail sidesteps that allow-list and survives the source file being cleaned.
+ */
+export async function withDesktopImagePreviews(
+  attachments: ComposerAttachment[],
+): Promise<ComposerAttachment[]> {
+  const host = getDesktopHost()
+  if (!host.isDesktop || isRemoteServerMode()) return attachments
+
+  return Promise.all(attachments.map(async (attachment) => {
+    if (attachment.type !== 'image' || attachment.previewUrl || attachment.data || !attachment.path) {
+      return attachment
+    }
+    const previewUrl = await host.files.readImagePreview(attachment.path).catch(() => null)
+    return previewUrl ? { ...attachment, previewUrl } : attachment
+  }))
+}
+
 export function dataTransferHasFiles(dataTransfer: DataTransfer): boolean {
   const types = Array.from(dataTransfer.types ?? [])
   const items = Array.from(dataTransfer.items ?? [])
@@ -95,7 +119,7 @@ export async function selectNativeFileAttachments(): Promise<ComposerAttachment[
       directory: false,
     })
     const paths = normalizeDialogSelection(selected)
-    return pathsToComposerAttachments(paths)
+    return withDesktopImagePreviews(pathsToComposerAttachments(paths))
   } catch (error) {
     console.warn('[attachments] Native file picker failed; falling back to browser file input', error)
     return null
@@ -113,7 +137,8 @@ export async function selectNativeImageAttachments(): Promise<ComposerAttachment
       filters: [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp'] }],
     })
     const paths = normalizeDialogSelection(selected)
-    return pathsToComposerAttachments(paths).filter((attachment) => attachment.type === 'image')
+    const images = pathsToComposerAttachments(paths).filter((attachment) => attachment.type === 'image')
+    return withDesktopImagePreviews(images)
   } catch (error) {
     console.warn('[attachments] Native image picker failed; falling back to browser file input', error)
     return null
@@ -123,7 +148,9 @@ export async function selectNativeImageAttachments(): Promise<ComposerAttachment
 export async function filesToComposerAttachments(files: FileList | File[]): Promise<ComposerAttachment[]> {
   const entries = Array.from(files)
   const attachments = await Promise.all(entries.map(fileToComposerAttachment))
-  return attachments.filter((attachment): attachment is ComposerAttachment => !!attachment)
+  return withDesktopImagePreviews(
+    attachments.filter((attachment): attachment is ComposerAttachment => !!attachment),
+  )
 }
 
 function normalizeDialogSelection(selected: string | string[] | null): string[] {

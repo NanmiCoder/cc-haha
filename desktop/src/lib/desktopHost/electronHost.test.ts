@@ -254,6 +254,18 @@ describe('electron desktop host', () => {
     expect(getPathForFile).toHaveBeenCalledWith(file)
   })
 
+  it('asks the Electron host for a thumbnail of a local image path', async () => {
+    const invoke = vi.fn().mockResolvedValue('data:image/png;base64,AAAA')
+    const host = createElectronHost({ invoke, subscribe: vi.fn() })
+
+    await expect(host.files.readImagePreview('E:\\Tool\\Temp\\shot.png'))
+      .resolves.toBe('data:image/png;base64,AAAA')
+    expect(invoke).toHaveBeenCalledWith(
+      ELECTRON_IPC_CHANNELS.filesReadImagePreview,
+      'E:\\Tool\\Temp\\shot.png',
+    )
+  })
+
   it('rejects invalid preload payloads before invoking Electron IPC', async () => {
     const invoke = vi.fn()
     const host = createElectronHost({

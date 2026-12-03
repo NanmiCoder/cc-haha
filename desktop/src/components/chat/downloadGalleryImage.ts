@@ -17,14 +17,26 @@ const IMAGE_EXTENSION_BY_MEDIA_TYPE: Record<string, string> = {
 /** Download original pixels; the viewer's zoom and pan never affect the file. */
 export async function downloadGalleryImage(image: GalleryImage): Promise<void> {
   let ownedUrl: string | undefined
+  let src: string
   try {
-    const src = image.inline
-      ? (ownedUrl = URL.createObjectURL(toolResultImageToBlob(image.inline)))
-      : /^(?:data:image\/|blob:)/i.test(image.src)
-        ? image.src
-        : (ownedUrl = await fetchServerImageBlobUrl(image.src))
+    const preferred = image.fullSrc ?? image.src
+    try {
+      src = image.inline
+        ? (ownedUrl = URL.createObjectURL(toolResultImageToBlob(image.inline)))
+        : /^(?:data:image\/|blob:)/i.test(preferred)
+          ? preferred
+          : (ownedUrl = await fetchServerImageBlobUrl(preferred))
+    } catch (error) {
+      // Outside `$HOME` the server refuses the original; download the preview
+      // rather than failing the action outright.
+      if (image.fullSrc && image.fullSrc !== image.src) {
+        src = image.src
+      } else {
+        throw error
+      }
+    }
     const name = (image.path ? image.path.split(/[\\/]/).pop() : image.name.replace(/[\\/]/g, '-')) || 'image'
-    const mediaType = image.inline?.mediaType ?? /^data:(image\/[^;,]+)/i.exec(image.src)?.[1]
+    const mediaType = image.inline?.mediaType ?? /^data:(image\/[^;,]+)/i.exec(src)?.[1]
     const extension = mediaType ? IMAGE_EXTENSION_BY_MEDIA_TYPE[mediaType.toLowerCase()] : undefined
     const existingExtension = /\.(png|jpe?g|gif|webp|avif|bmp|svg|ico)$/i.exec(name)
     let downloadName = name
