@@ -17,6 +17,7 @@ import { Kbd } from '@/components/ui/Kbd'
 import { LoadingState } from '@/components/ui/LoadingState'
 import { SegmentedControl } from '@/components/ui/SegmentedControl'
 import { mcpStatusTone } from '@/lib/mcpStatus'
+import { formatDurationMs } from '@/lib/trace/formatters'
 import { useRoomAbove } from '@/hooks/useRoomAbove'
 import { useTranslation, type TranslationKey } from '../../i18n'
 import { useUIStore } from '../../stores/uiStore'
@@ -77,14 +78,6 @@ function projectBadge(path?: string, t?: ReturnType<typeof useTranslation>) {
 
 function formatNumber(value: number | undefined) {
   return new Intl.NumberFormat().format(value ?? 0)
-}
-
-function formatDuration(seconds: number | undefined) {
-  const total = Math.max(0, Math.round(seconds ?? 0))
-  if (total < 60) return `${total}s`
-  const minutes = Math.floor(total / 60)
-  const remaining = total % 60
-  return remaining ? `${minutes}m ${remaining}s` : `${minutes}m`
 }
 
 function formatPercent(value: number | undefined) {
@@ -234,8 +227,8 @@ function UsageTab({
       <div className="grid grid-cols-2 gap-2 lg:grid-cols-4">
         <MetricCard label={t('slash.inspector.usage.totalCost')} value={useContextUsageFallback ? 'n/a' : usage.costDisplay} />
         <MetricCard label={t('slash.inspector.usage.source')} value={sourceLabel} />
-        <MetricCard label={t('slash.inspector.usage.apiDuration')} value={usage.source === 'transcript' || useContextUsageFallback ? '0ms' : formatDuration(usage.totalAPIDuration)} />
-        <MetricCard label={usage.source === 'transcript' ? t('slash.inspector.usage.usageSpan') : t('slash.inspector.usage.wallDuration')} value={useContextUsageFallback ? '0ms' : formatDuration(usage.totalDuration)} />
+        <MetricCard label={t('slash.inspector.usage.apiDuration')} value={usage.source === 'transcript' || useContextUsageFallback ? '0ms' : formatDurationMs(usage.totalAPIDuration)} />
+        <MetricCard label={usage.source === 'transcript' ? t('slash.inspector.usage.usageSpan') : t('slash.inspector.usage.wallDuration')} value={useContextUsageFallback ? '0ms' : formatDurationMs(usage.totalDuration)} />
         <MetricCard
           label={t('slash.inspector.usage.codeChanges')}
           value={`${formatNumber(usage.totalLinesAdded)}/${formatNumber(usage.totalLinesRemoved)}`}
