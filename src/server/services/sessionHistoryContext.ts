@@ -16,7 +16,7 @@ const cache = new Map<string, Cache>()
 const flights = new Map<string, Flight>()
 process.once('exit', () => { for (const entry of cache.values()) { entry.database.close(); rmSync(entry.directory, { recursive: true, force: true }) } })
 
-async function sourceAnchors(filePath: string, size: number, signal: AbortSignal): Promise<string> {
+async function sourceAnchors(filePath: string, size: number, signal?: AbortSignal): Promise<string> {
   const handle = await open(filePath, 'r')
   try {
     const hash = createHash('sha256')
@@ -24,7 +24,7 @@ async function sourceAnchors(filePath: string, size: number, signal: AbortSignal
       const bytes = Buffer.alloc(Math.min(4096, size - offset))
       let read = 0
       while (read < bytes.length) {
-        if (signal.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError')
+        if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError')
         const result = await handle.read(bytes, read, bytes.length - read, offset + read)
         if (!result.bytesRead) throw new ApiError(409, 'History changed during context validation', 'HISTORY_CHANGED')
         read += result.bytesRead
@@ -50,15 +50,25 @@ export async function readHistoryContexts(options: {
   const targetSize = Number(size)
   const identity = `${dev}:${ino}`
   let scannedBytes = 0
-  const ensure = async (signal: AbortSignal) => withHistoryReadBudget(signal, async () => {
+  const validate = async (signal?: AbortSignal) => {
+    if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError')
     const current = await stat(options.filePath, { bigint: true })
     if (`${current.dev}:${current.ino}` !== identity || Number(current.size) < targetSize || (Number(current.size) === targetSize && String(current.mtimeNs) !== mtime)) {
       throw new ApiError(409, 'Session history changed during context lookup', 'HISTORY_CHANGED')
     }
-    let state = cache.get(options.filePath)
+    const state = cache.get(options.filePath)
+    const indexedSize = state?.size
     const rewrittenGrowth = state?.fingerprint && Number(current.size) > state.size
       ? state.fingerprint !== await sourceAnchors(options.filePath, state.size, signal) : false
-    if (state && (rewrittenGrowth || state.identity !== identity || Number(current.size) < state.size || (Number(current.size) === state.size && String(current.mtimeNs) !== state.mtime))) {
+    if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError')
+    const valid = !!state && !rewrittenGrowth && state.identity === identity && Number(current.size) >= state.size
+      && (Number(current.size) !== state.size || String(current.mtimeNs) === state.mtime)
+    return { state, indexedSize, valid }
+  }
+  const ensure = async (signal: AbortSignal) => withHistoryReadBudget(signal, async () => {
+    const validated = await validate(signal)
+    let state = validated.state
+    if (state && !validated.valid) {
       cache.delete(options.filePath)
       state.database.close()
       await rm(state.directory, { recursive: true, force: true })
@@ -75,7 +85,7 @@ export async function readHistoryContexts(options: {
       const directory = await mkdtemp(join(tmpdir(), 'claude-history-context-'))
       const database = new Database(join(directory, 'context.sqlite'))
       database.exec('PRAGMA journal_mode=OFF; PRAGMA cache_size=-512; PRAGMA temp_store=FILE; CREATE TABLE parents (id TEXT PRIMARY KEY, chain TEXT); CREATE TABLE context (offset INTEGER PRIMARY KEY, owner TEXT, unowned_sidechain INTEGER)')
-      state = { database, directory, identity, size: 0, mtime: '', offset: 0 }
+      state = { database, directory, identity, size: 0, mtime: mtime!, offset: 0 }
       cache.set(options.filePath, state)
     }
     cache.delete(options.filePath)
@@ -115,9 +125,24 @@ export async function readHistoryContexts(options: {
       throw error
     }
   }, 'context')
-  // Join one file build. Each caller may cancel independently; the scan is
-  // aborted when the final interested caller goes away.
-  while (!cache.get(options.filePath) || cache.get(options.filePath)!.size < targetSize || cache.get(options.filePath)!.identity !== identity || (cache.get(options.filePath)!.size === targetSize && cache.get(options.filePath)!.mtime !== mtime)) {
+  // 热缓存只做轻量校验，不占用全局扫描队列；校验期间被淘汰或更新时重新读取。
+  while (true) {
+    if (cache.has(options.filePath) && !flights.has(options.filePath)) {
+      const { state, indexedSize, valid } = await validate(options.signal)
+      if (state && valid && state.size >= targetSize && state.size === indexedSize && cache.get(options.filePath) === state && !flights.has(options.filePath)) {
+        cache.delete(options.filePath)
+        cache.set(options.filePath, state)
+        const query = state.database.query('SELECT owner, unowned_sidechain FROM context WHERE offset = ?')
+        const contexts = new Map<number, Context>()
+        for (const offset of options.offsets) {
+          const row = query.get(offset) as { owner: string | null; unowned_sidechain: number } | null
+          if (!row) throw new ApiError(409, 'History context is unavailable; reload the page', 'HISTORY_CHANGED')
+          contexts.set(offset, { owner: row.owner ?? undefined, hidden: !options.includeUnownedSidechains && row.unowned_sidechain === 1 })
+        }
+        return { contexts, scannedBytes }
+      }
+    }
+    // 同一文件共享构建；取消一个订阅者不会取消其他读者。
     let flight = flights.get(options.filePath)
     if (flight?.controller.signal.aborted) {
       await flight.promise.catch(() => {})
@@ -150,13 +175,4 @@ export async function readHistoryContexts(options: {
       if (options.signal?.aborted) abort()
     })
   }
-  const state = cache.get(options.filePath)!
-  const query = state.database.query('SELECT owner, unowned_sidechain FROM context WHERE offset = ?')
-  const contexts = new Map<number, Context>()
-  for (const offset of options.offsets) {
-    const row = query.get(offset) as { owner: string | null; unowned_sidechain: number } | null
-    if (!row) throw new ApiError(409, 'History context is unavailable; reload the page', 'HISTORY_CHANGED')
-    contexts.set(offset, { owner: row.owner ?? undefined, hidden: !options.includeUnownedSidechains && row.unowned_sidechain === 1 })
-  }
-  return { contexts, scannedBytes }
 }
