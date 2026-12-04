@@ -20,6 +20,7 @@ import {
   filesToComposerAttachments,
   getDataTransferFiles,
   isSupportedImageFile,
+  rememberDesktopImagePreview,
   selectNativeImageAttachments,
   type ComposerAttachment,
 } from '../../lib/composerAttachments'
@@ -175,6 +176,9 @@ function isSupportedImageAttachment(attachment: ComposerAttachment): boolean {
 }
 
 function toAttachmentRef(attachment: ComposerAttachment): AttachmentRef {
+  if (attachment.path && attachment.previewUrl && !attachment.data) {
+    rememberDesktopImagePreview(attachment.path, attachment.previewUrl)
+  }
   return {
     type: 'image',
     name: attachment.name,

@@ -48,6 +48,48 @@ export function pathsToComposerAttachments(filePaths: string[]): ComposerAttachm
     .map(pathToComposerAttachment)
 }
 
+const MAX_CACHED_DESKTOP_PREVIEWS = 128
+const desktopImagePreviewCache = new Map<string, string>()
+
+export function rememberDesktopImagePreview(filePath: string, previewUrl: string): void {
+  if (!filePath || !previewUrl) return
+  if (desktopImagePreviewCache.has(filePath)) {
+    desktopImagePreviewCache.delete(filePath)
+  } else if (desktopImagePreviewCache.size >= MAX_CACHED_DESKTOP_PREVIEWS) {
+    const oldestKey = desktopImagePreviewCache.keys().next().value
+    if (oldestKey !== undefined) desktopImagePreviewCache.delete(oldestKey)
+  }
+  desktopImagePreviewCache.set(filePath, previewUrl)
+}
+
+export function getCachedDesktopImagePreview(filePath: string | undefined): string | undefined {
+  if (!filePath || !isDesktopRuntime() || isRemoteServerMode()) return undefined
+  return desktopImagePreviewCache.get(filePath)
+}
+
+export function clearDesktopImagePreviewCache(): void {
+  desktopImagePreviewCache.clear()
+}
+
+export async function readDesktopImagePreview(filePath: string): Promise<string | null> {
+  const host = getDesktopHost()
+  if (!host.isDesktop || isRemoteServerMode() || !filePath) return null
+
+  const fresh = await host.files.readImagePreview(filePath).catch(() => null)
+  if (fresh) {
+    rememberDesktopImagePreview(filePath, fresh)
+    return fresh
+  }
+  return desktopImagePreviewCache.get(filePath) ?? null
+}
+
+type DesktopPreviewCandidate = {
+  type: 'image' | 'file'
+  path?: string
+  data?: string
+  previewUrl?: string
+}
+
 /**
  * Fills `previewUrl` for path-only images by reading them in the desktop host.
  *
@@ -57,17 +99,23 @@ export function pathsToComposerAttachments(filePaths: string[]): ComposerAttachm
  * silently degraded the attachment to a filename chip. A small in-memory
  * thumbnail sidesteps that allow-list and survives the source file being cleaned.
  */
-export async function withDesktopImagePreviews(
-  attachments: ComposerAttachment[],
-): Promise<ComposerAttachment[]> {
+export async function withDesktopImagePreviews<T extends DesktopPreviewCandidate>(
+  attachments: T[],
+): Promise<T[]> {
   const host = getDesktopHost()
   if (!host.isDesktop || isRemoteServerMode()) return attachments
 
   return Promise.all(attachments.map(async (attachment) => {
-    if (attachment.type !== 'image' || attachment.previewUrl || attachment.data || !attachment.path) {
+    if (attachment.type !== 'image' || attachment.data || !attachment.path) {
       return attachment
     }
-    const previewUrl = await host.files.readImagePreview(attachment.path).catch(() => null)
+    if (attachment.previewUrl) {
+      if (/^data:image\//i.test(attachment.previewUrl)) {
+        rememberDesktopImagePreview(attachment.path, attachment.previewUrl)
+      }
+      return attachment
+    }
+    const previewUrl = await readDesktopImagePreview(attachment.path)
     return previewUrl ? { ...attachment, previewUrl } : attachment
   }))
 }

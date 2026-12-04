@@ -173,8 +173,8 @@ describe('ImageGalleryModal · conversation history', () => {
   })
 
   it('opens each uploaded snapshot even when both retain the same source filename', () => {
-    const attachments = gallery.slice(0, 2).map((image, index) => ({
-      type: 'image' as const, name: image.name, path: `/tmp/screenshot-${index}.png`, data: image.src,
+    const attachments = gallery.slice(0, 2).map((image) => ({
+      type: 'image' as const, name: image.name, path: '/tmp/screenshot.png', data: image.src,
     }))
     const getImages = () => collectConversationImages([
       { id: 'user', type: 'user_text', content: 'Compare', timestamp: 1, attachments },
@@ -184,15 +184,37 @@ describe('ImageGalleryModal · conversation history', () => {
         <AttachmentGallery attachments={attachments} />
       </ConversationImageGalleryContext.Provider>,
     )
-    // Path-backed attachments open the original pixels, not the thumbnail.
     fireEvent.click(screen.getByRole('button', { name: 'Open a.png' }))
     expect(screen.getByText('1 / 2')).toBeInTheDocument()
-    expect(screen.getByRole('dialog').querySelector('img'))
-      .toHaveAttribute('src', 'http://127.0.0.1:3456/api/filesystem/file?path=%2Ftmp%2Fscreenshot-0.png')
+    expect(screen.getByRole('dialog').querySelector('img')).toHaveAttribute('src', gallery[0]!.src)
     fireEvent.keyDown(document, { key: 'ArrowRight' })
     expect(screen.getByText('2 / 2')).toBeInTheDocument()
-    expect(screen.getByRole('dialog').querySelector('img'))
-      .toHaveAttribute('src', 'http://127.0.0.1:3456/api/filesystem/file?path=%2Ftmp%2Fscreenshot-1.png')
+    expect(screen.getByRole('dialog').querySelector('img')).toHaveAttribute('src', gallery[1]!.src)
+  })
+
+  it('opens original pixels for path-only thumbnails and keeps identical thumbnails at different paths distinct', () => {
+    const sharedThumb = 'data:image/png;base64,SAME_THUMB'
+    const attachments = [
+      { type: 'image' as const, name: 'v1.png', path: '/tmp/v1.png', previewUrl: sharedThumb },
+      { type: 'image' as const, name: 'v2.png', path: '/tmp/v2.png', previewUrl: sharedThumb },
+    ]
+    const getImages = () => collectConversationImages([
+      { id: 'user', type: 'user_text', content: 'Compare copies', timestamp: 1, attachments },
+    ], { sessionId: 'copies', baseUrl: 'http://127.0.0.1:3456', imageLabel: 'Image' })
+    render(
+      <ConversationImageGalleryContext.Provider value={getImages}>
+        <AttachmentGallery attachments={attachments} />
+      </ConversationImageGalleryContext.Provider>,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Open v2.png' }))
+    expect(screen.getByText('2 / 2')).toBeInTheDocument()
+    expect(screen.getByRole('dialog', { name: 'v2.png' }).querySelector('img'))
+      .toHaveAttribute('src', 'http://127.0.0.1:3456/api/filesystem/file?path=%2Ftmp%2Fv2.png')
+    fireEvent.keyDown(document, { key: 'ArrowLeft' })
+    expect(screen.getByText('1 / 2')).toBeInTheDocument()
+    expect(screen.getByRole('dialog', { name: 'v1.png' }).querySelector('img'))
+      .toHaveAttribute('src', 'http://127.0.0.1:3456/api/filesystem/file?path=%2Ftmp%2Fv1.png')
   })
 
   it('preserves navigation while disk-confirmed history is loading', async () => {

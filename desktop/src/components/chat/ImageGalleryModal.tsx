@@ -209,7 +209,7 @@ function GalleryModal({ open, images, activeIndex, onClose, onSelect }: Props) {
 
         <div className="flex min-h-0 flex-1 flex-col px-12 sm:px-20">
           <AuthedZoomableImage
-            key={`${activeIndex}:${activeImage.src}`}
+            key={`${activeIndex}:${activeImage.fullSrc ?? activeImage.src}`}
             image={activeImage}
             alt={activeImage.name}
             surface="lightbox"

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { browserHost } from './desktopHost/browserHost'
 import {
+  clearDesktopImagePreviewCache,
   filesToComposerAttachments,
   getDataTransferFiles,
   isSupportedImageFile,
@@ -12,6 +13,7 @@ import {
 
 describe('composer attachment payloads', () => {
   afterEach(() => {
+    clearDesktopImagePreviewCache()
     Reflect.deleteProperty(window, 'desktopHost')
   })
 
@@ -179,6 +181,29 @@ describe('composer attachment payloads', () => {
 
     expect(attachments[0]?.previewUrl).toBeUndefined()
     expect(attachments[0]?.path).toBe('E:\\Tool\\Temp\\broken.png')
+  })
+
+  it('refreshes overwritten files and falls back to the cached thumbnail if a temp file is cleaned', async () => {
+    let currentPreview: string | null = 'data:image/png;base64,FIRST'
+    const readImagePreview = vi.fn(async () => currentPreview)
+    window.desktopHost = {
+      ...browserHost,
+      kind: 'electron',
+      isDesktop: true,
+      files: { ...browserHost.files, readImagePreview },
+    }
+
+    const first = await withDesktopImagePreviews([pathToComposerAttachment('E:\\Tool\\Temp\\clip.png')])
+    expect(first[0]?.previewUrl).toBe('data:image/png;base64,FIRST')
+
+    currentPreview = 'data:image/png;base64,OVERWRITTEN'
+    const second = await withDesktopImagePreviews([pathToComposerAttachment('E:\\Tool\\Temp\\clip.png')])
+    expect(second[0]?.previewUrl).toBe('data:image/png;base64,OVERWRITTEN')
+
+    // Screenshot tools often clean their clipboard temp file shortly after paste.
+    currentPreview = null
+    const afterCleanup = await withDesktopImagePreviews([pathToComposerAttachment('E:\\Tool\\Temp\\clip.png')])
+    expect(afterCleanup[0]?.previewUrl).toBe('data:image/png;base64,OVERWRITTEN')
   })
 
   it('keeps formats the server cannot inline as file attachments', () => {

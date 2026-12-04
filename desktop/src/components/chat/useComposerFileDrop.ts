@@ -95,6 +95,7 @@ export function useComposerFileDrop({
         if (disabledRef.current || !isInside) return
 
         const attachments = await withDesktopImagePreviews(pathsToComposerAttachments(payload.paths))
+        if (disposed || disabledRef.current) return
         if (attachments.length > 0) onAttachmentsRef.current(attachments)
       })
       .then((nextUnlisten) => {

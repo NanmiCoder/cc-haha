@@ -1,9 +1,11 @@
-import { statSync } from 'node:fs'
+import { readFile, stat } from 'node:fs/promises'
 
 /** Longest edge of the preview handed to the renderer. */
 export const ATTACHMENT_PREVIEW_MAX_DIMENSION = 256
 /** Refuse to decode anything that could not reasonably be a screenshot. */
 const MAX_SOURCE_BYTES = 32 * 1024 * 1024
+/** Raw base64 budget for formats Chromium renders but `nativeImage` cannot resize (WebP/GIF). */
+const MAX_PASSTHROUGH_PREVIEW_BYTES = 8 * 1024 * 1024
 
 type NativeImageLike = {
   isEmpty(): boolean
@@ -14,8 +16,23 @@ type NativeImageLike = {
 
 export type AttachmentPreviewRuntime = {
   nativeImage: {
-    createFromPath(filePath: string): NativeImageLike
+    createFromBuffer(buffer: Buffer): NativeImageLike
   }
+}
+
+function detectPassthroughImageMime(bytes: Buffer): 'image/gif' | 'image/webp' | null {
+  if (bytes.length >= 6) {
+    const gifHeader = bytes.toString('ascii', 0, 6)
+    if (gifHeader === 'GIF87a' || gifHeader === 'GIF89a') return 'image/gif'
+  }
+  if (
+    bytes.length >= 12
+    && bytes.toString('ascii', 0, 4) === 'RIFF'
+    && bytes.toString('ascii', 8, 12) === 'WEBP'
+  ) {
+    return 'image/webp'
+  }
+  return null
 }
 
 /**
@@ -38,29 +55,43 @@ export async function createAttachmentPreviewDataUrl(
   if (!filePath) return null
 
   try {
-    const stat = statSync(filePath)
-    if (!stat.isFile() || stat.size === 0 || stat.size > MAX_SOURCE_BYTES) return null
+    const fileStat = await stat(filePath)
+    if (!fileStat.isFile() || fileStat.size === 0 || fileStat.size > MAX_SOURCE_BYTES) return null
+
+    const bytes = await readFile(filePath)
+    if (bytes.length === 0 || bytes.length > MAX_SOURCE_BYTES) return null
 
     const { nativeImage } = runtime ?? await import('electron')
-    const image = nativeImage.createFromPath(filePath)
-    if (image.isEmpty()) return null
+    const image = nativeImage.createFromBuffer(bytes)
+    if (!image.isEmpty()) {
+      const { width, height } = image.getSize()
+      if (width <= 0 || height <= 0) return null
 
-    const { width, height } = image.getSize()
-    if (width <= 0 || height <= 0) return null
+      const longest = Math.max(width, height)
+      const preview = longest > ATTACHMENT_PREVIEW_MAX_DIMENSION
+        ? image.resize({
+            width: Math.max(1, Math.round((width * ATTACHMENT_PREVIEW_MAX_DIMENSION) / longest)),
+            height: Math.max(1, Math.round((height * ATTACHMENT_PREVIEW_MAX_DIMENSION) / longest)),
+            quality: 'good',
+          })
+        : image
 
-    const longest = Math.max(width, height)
-    const preview = longest > ATTACHMENT_PREVIEW_MAX_DIMENSION
-      ? image.resize({
-          width: Math.max(1, Math.round((width * ATTACHMENT_PREVIEW_MAX_DIMENSION) / longest)),
-          height: Math.max(1, Math.round((height * ATTACHMENT_PREVIEW_MAX_DIMENSION) / longest)),
-          quality: 'good',
-        })
-      : image
+      const dataUrl = preview.toDataURL()
+      return dataUrl.startsWith('data:image/') ? dataUrl : null
+    }
 
-    const dataUrl = preview.toDataURL()
-    return dataUrl.startsWith('data:image/') ? dataUrl : null
+    if (bytes.length <= MAX_PASSTHROUGH_PREVIEW_BYTES) {
+      const passthroughMime = detectPassthroughImageMime(bytes)
+      if (passthroughMime) {
+        return `data:${passthroughMime};base64,${bytes.toString('base64')}`
+      }
+    }
+
+    return null
   } catch (error) {
-    console.warn('[attachment-preview] Failed to read image preview', error)
+    if ((error as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT') {
+      console.warn('[attachment-preview] Failed to read image preview', error)
+    }
     return null
   }
 }

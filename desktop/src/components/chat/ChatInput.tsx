@@ -94,6 +94,7 @@ import { isDesktopRuntime } from '../../lib/desktopRuntime'
 import { executeFastSlashCommand } from '../../lib/fastModeCommand'
 import {
   filesToComposerAttachments,
+  getCachedDesktopImagePreview,
   getDataTransferFiles,
   selectNativeFileAttachments,
   withDesktopImagePreviews,
@@ -661,7 +662,9 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
         type: attachment.type,
         mimeType: attachment.mimeType,
         path: attachment.path,
-        previewUrl: attachment.type === 'image' ? attachment.data : undefined,
+        previewUrl: attachment.type === 'image'
+          ? (attachment.previewUrl ?? attachment.data ?? getCachedDesktopImagePreview(attachment.path))
+          : undefined,
         data: attachment.data,
         isDirectory: attachment.isDirectory,
         lineStart: attachment.lineStart,
@@ -677,19 +680,30 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     const uploads = nextAttachments.filter((attachment) => !contextAttachments.includes(attachment))
 
     // Restored history attachments are path-only, so they miss the attach-time
-    // thumbnail. Fill them in without blocking the prefill itself.
+    // thumbnail. Fill them in without blocking the prefill itself, and update
+    // the saved draft too if the user switches tabs while the IPC is in flight.
     const prefillChatId = activeTabId
     void withDesktopImagePreviews(uploads).then((prepared) => {
-      if (currentChatRef.current !== prefillChatId) return
       const previewById = new Map<string, string>()
       for (const attachment of prepared) {
         if (attachment.id && attachment.previewUrl) previewById.set(attachment.id, attachment.previewUrl)
       }
       if (previewById.size === 0) return
-      setComposerAttachments((previous) => previous.map((attachment) => {
+      const applyPreviews = (items: ComposerAttachment[]) => items.map((attachment) => {
         const previewUrl = attachment.id ? previewById.get(attachment.id) : undefined
         return previewUrl && !attachment.previewUrl ? { ...attachment, previewUrl } : attachment
-      }))
+      })
+      if (currentChatRef.current === prefillChatId) {
+        setComposerAttachments(applyPreviews)
+        return
+      }
+      const savedDraft = useChatStore.getState().sessions[prefillChatId]?.composerDraft
+      if (savedDraft?.attachments.length) {
+        useChatStore.getState().setComposerDraft(prefillChatId, {
+          ...savedDraft,
+          attachments: applyPreviews(savedDraft.attachments),
+        })
+      }
     })
 
     if (composerPrefill.mode === 'append') {
@@ -1320,8 +1334,19 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
         note: reference.note,
         quote: reference.quote,
       }))
-    const visibleAttachmentPayload: AttachmentRef[] = [
-      ...uploadAttachmentPayload,
+    const visibleAttachmentPayload = [
+      ...attachments.map((attachment) => ({
+        type: attachment.type,
+        name: attachment.name,
+        path: attachment.path,
+        data: attachment.data,
+        ...(attachment.previewUrl ? { previewUrl: attachment.previewUrl } : {}),
+        mimeType: attachment.mimeType,
+        lineStart: attachment.lineStart,
+        lineEnd: attachment.lineEnd,
+        note: attachment.note,
+        quote: attachment.quote,
+      })),
       ...workspaceReferences.map((reference): AttachmentRef => ({
         type: 'file' as const,
         name: reference.name,

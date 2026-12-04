@@ -77,6 +77,7 @@ export type UIAttachment = {
   name: string
   path?: string
   data?: string
+  previewUrl?: string
   mimeType?: string
   isDirectory?: boolean
   lineStart?: number

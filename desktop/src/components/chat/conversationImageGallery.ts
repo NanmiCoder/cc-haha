@@ -19,12 +19,17 @@ export type GalleryImage = {
 export const ConversationImageGalleryContext = createContext<(() => GalleryImage[] | Promise<GalleryImage[]>) | null>(null)
 
 function hasCapturedPixels(image: GalleryImage): boolean {
-  return Boolean(image.inline) || /^(?:data|blob):/i.test(image.src)
+  return Boolean(image.inline) || (!image.fullSrc && /^(?:data|blob):/i.test(image.src))
 }
 
 export function sameGalleryImage(left: GalleryImage, right: GalleryImage): boolean {
   if (left.inline && right.inline) {
     return left.inline.mediaType === right.inline.mediaType && left.inline.data === right.inline.data
+  }
+  if (left.fullSrc || right.fullSrc) {
+    const leftSource = left.fullSrc ?? left.src
+    const rightSource = right.fullSrc ?? right.src
+    return Boolean(leftSource && leftSource === rightSource)
   }
   return Boolean(left.src && left.src === right.src)
     // A capture keeps its pixels even after the source file is overwritten. Only

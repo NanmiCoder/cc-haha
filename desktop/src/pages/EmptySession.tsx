@@ -76,6 +76,7 @@ import {
 import {
   filesToComposerAttachments,
   getDataTransferFiles,
+  rememberDesktopImagePreview,
   selectNativeFileAttachments,
   type ComposerAttachment,
 } from '../lib/composerAttachments'
@@ -136,6 +137,7 @@ function toUIAttachment(attachment: Attachment): UIAttachment {
     name: attachment.name,
     path: attachment.path,
     data: attachment.data,
+    ...(attachment.previewUrl ? { previewUrl: attachment.previewUrl } : {}),
     mimeType: attachment.mimeType,
     isDirectory: attachment.isDirectory,
     lineStart: attachment.lineStart,
@@ -1041,13 +1043,18 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
 
     const submittedTabId = useTabStore.getState().activeTabId
     const serializedText = (composerRef.current?.getModelContent() ?? input).trim()
-    const attachmentPayload: AttachmentRef[] = attachments.map((attachment) => ({
-      type: attachment.type,
-      name: attachment.name,
-      path: attachment.path,
-      data: attachment.data,
-      mimeType: attachment.mimeType,
-    }))
+    const attachmentPayload: AttachmentRef[] = attachments.map((attachment) => {
+      if (attachment.type === 'image' && attachment.path && attachment.previewUrl && !attachment.data) {
+        rememberDesktopImagePreview(attachment.path, attachment.previewUrl)
+      }
+      return {
+        type: attachment.type,
+        name: attachment.name,
+        path: attachment.path,
+        data: attachment.data,
+        mimeType: attachment.mimeType,
+      }
+    })
     // Inline @-mentions go out as the `@"absolute path"` text the CLI parses,
     // serialized from the live document; the bubble keeps the pill text.
     // Agent Team / Browser Use armed in the + menu: the model gets the
