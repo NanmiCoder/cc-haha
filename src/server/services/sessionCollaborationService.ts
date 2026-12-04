@@ -1,7 +1,10 @@
 import { randomUUID } from 'node:crypto'
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
-import { dirname } from 'node:path'
+import { mkdir, open, readFile, rename, unlink } from 'node:fs/promises'
+import { basename, dirname } from 'node:path'
+import { stripBOM } from '../../utils/jsonRead.js'
 import { ApiError } from '../middleware/errorHandler.js'
+import { isBlankFileContent } from './blankFileContent.js'
+import { diagnosticsService } from './diagnosticsService.js'
 import { powerActivityClock } from './powerActivityClock.js'
 import type { SessionRuntimeSelection, SessionModelOption, SessionUserInstruction, SessionDelegationInput, SessionDelegationBatch, SessionModelChangeInput, SessionModelChange, SessionWorktreeMode, SessionDelegationWorkspaceContext, SessionDelegationUpdateSelection } from '../../shared/sessionDelegation.js'
 
@@ -171,9 +174,15 @@ export function migrateCollaborationStore(value: unknown): Store {
     members: source.members as Store['members'], messages: source.messages.map(message => ({ ...message, revision: message.revision ?? revision })) as CollaborationMessage[] }
 }
 
+/** Read-only startup cannot declare a blank file healthy or move it during migration. */
+export class BlankCollaborationStateError extends Error {}
+
+function emptyStore(): Store { return { version: 1, revision: 0, members: {}, messages: [] } }
+
 export class SessionCollaborationService {
-  private store: Store = { version: 1, revision: 0, members: {}, messages: [] }
-  private ready: Promise<void>
+  private store: Store = emptyStore()
+  private loading?: Promise<void>
+  private resetBackup?: string
   private tail: Promise<unknown> = Promise.resolve()
   private pumping: Promise<void> | null = null
   private listeners = new Set<() => void>()
@@ -183,19 +192,67 @@ export class SessionCollaborationService {
   private userAdmissions = new Map<string, { token: symbol; previous: { state: CollaborationState; stopped: boolean } }>()
   private missingDecisionCallers = new Set<string>()
 
-  constructor(private readonly deps: SessionCollaborationDependencies) {
-    this.ready = readFile(deps.statePath, 'utf8').then(text => { this.store = migrateCollaborationStore(JSON.parse(text)) })
-      .catch(error => { if (error?.code !== 'ENOENT') throw error })
+  constructor(private readonly deps: SessionCollaborationDependencies) {}
+
+  get stateResetBackup(): string | undefined { return this.resetBackup }
+
+  private get ready(): Promise<void> { return this.load(false) }
+
+  private load(allowQuarantine: boolean): Promise<void> {
+    return this.loading ??= this.readStore(allowQuarantine).then(store => { this.store = store }, error => {
+      // Concurrent readers share one attempt, but a repaired file must be readable on the next one.
+      this.loading = undefined
+      throw error
+    })
+  }
+
+  private async readStore(allowQuarantine: boolean): Promise<Store> {
+    const path = this.deps.statePath
+    let text: string
+    try { text = await readFile(path, 'utf8') } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return emptyStore()
+      throw error
+    }
+    if (isBlankFileContent(text)) {
+      if (!allowQuarantine) throw new BlankCollaborationStateError('The session collaboration state file contains no data')
+      const backup = `${path}.corrupt-${Date.now()}-${randomUUID()}`
+      await rename(path, backup)
+      this.resetBackup = basename(backup)
+      void diagnosticsService.recordEvent({
+        type: 'session_collaboration_state_reset', severity: 'warn',
+        summary: 'Backed up the empty session collaboration file and reset delegation state',
+        details: { backup: this.resetBackup },
+      })
+      return emptyStore() // As with ENOENT, only the next mutation needs to create a file.
+    }
+    let parsed: unknown
+    try { parsed = JSON.parse(stripBOM(text)) } catch {
+      throw new Error('Cannot read session-collaboration/state.json. Back up and repair the file; its contents have not been changed.')
+    }
+    return migrateCollaborationStore(parsed)
   }
 
   /** Startup reads decisions without recovering, persisting or dispatching work. */
-  async loadForPowerActivity(): Promise<void> {
-    await this.ready
-    const callers = [...new Set(Object.values(this.store.batches ?? {})
-      .filter(batch => ['review', 'failed', 'launching'].includes(batch.state)).map(batch => batch.callerSessionId))]
-    const missing = await Promise.all(callers.map(async id =>
-      !await (this.deps.sessions.existsForPower?.(id) ?? this.deps.sessions.exists(id)) ? id : null))
-    this.missingDecisionCallers = new Set(missing.filter((id): id is string => id !== null))
+  loadForPowerActivity(): Promise<void> { return this.initialize(false) }
+
+  /** Normal host access owns recovery, before accepting new work. Never clears persisted Stop fences. */
+  recover(): Promise<void> { return this.initialize(true) }
+
+  private async initialize(recover: boolean): Promise<void> {
+    const load = this.load(recover)
+    await load
+    try {
+      const callers = [...new Set(Object.values(this.store.batches ?? {})
+        .filter(batch => ['review', 'failed', 'launching'].includes(batch.state)).map(batch => batch.callerSessionId))]
+      const missing = await Promise.all(callers.map(async id =>
+        !await (this.deps.sessions.existsForPower?.(id) ?? this.deps.sessions.exists(id)) ? id : null))
+      this.missingDecisionCallers = new Set(missing.filter((id): id is string => id !== null))
+      if (recover) await this.pauseInterruptedWork()
+    } catch (error) {
+      // Parsing alone is not a successful startup. Retry the on-disk snapshot, not this partial one.
+      if (this.loading === load) this.loading = undefined
+      throw error
+    }
   }
 
   private pausesOnRecovery(member: CollaborationMember): boolean {
@@ -227,6 +284,23 @@ export class SessionCollaborationService {
       })
   }
 
+  private async persistStore(): Promise<void> {
+    const path = this.deps.statePath
+    await mkdir(dirname(path), { recursive: true })
+    const temporary = `${path}.${randomUUID()}.tmp`
+    const file = await open(temporary, 'wx', 0o600)
+    try {
+      try {
+        await file.writeFile(JSON.stringify(this.store))
+        await file.sync()
+      } finally { await file.close() }
+      await rename(temporary, path)
+    } catch (error) {
+      await unlink(temporary).catch(() => {})
+      throw error
+    }
+  }
+
   private async mutate<T>(fn: () => T): Promise<T> {
     const operation = this.tail.then(async () => {
       await this.ready
@@ -241,10 +315,7 @@ export class SessionCollaborationService {
         for (const message of this.store.messages) {
           if (previousMessages.get(message.id) !== JSON.stringify(message)) message.revision = this.store.revision
         }
-        await mkdir(dirname(this.deps.statePath), { recursive: true })
-        const temporary = `${this.deps.statePath}.${randomUUID()}.tmp`
-        await writeFile(temporary, JSON.stringify(this.store), { mode: 0o600 })
-        await rename(temporary, this.deps.statePath)
+        await this.persistStore()
         for (const listener of this.listeners) listener()
         return structuredClone(result)
       } catch (error) { this.store = previous; this.userAdmissions = previousAdmissions; throw error }
@@ -1075,9 +1146,7 @@ export class SessionCollaborationService {
     await this.pump()
   }
 
-  /** Call once during host startup, before accepting new work. Never clears persisted Stop fences. */
-  async recover(): Promise<void> {
-    await this.loadForPowerActivity()
+  private async pauseInterruptedWork(): Promise<void> {
     await this.mutate(() => {
       for (const member of Object.values(this.store.members)) {
         if (this.pausesOnRecovery(member)) {

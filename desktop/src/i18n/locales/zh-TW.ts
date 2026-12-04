@@ -106,6 +106,7 @@ export const zh: Record<TranslationKey, string> = {
   "delegation.paused": "已暫停",
   "delegation.conflict": "分工已在其他視窗變更，請重新載入後確認。",
   "delegation.reload": "重新載入分工",
+  "delegation.stateReset": "無法讀取先前的分工狀態。原始檔案已備份為 {backup}，可以繼續使用對話分工。",
   "delegation.active": "進行中",
   "delegation.unavailable": "請選擇可用的供應商與模型",
   "delegation.completed": "已完成",
