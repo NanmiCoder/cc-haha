@@ -107,6 +107,7 @@ export const zh: Record<TranslationKey, string> = {
   "delegation.paused": "已暂停",
   "delegation.conflict": "分工已在其他窗口更改，请重新加载后确认。",
   "delegation.reload": "重新加载分工",
+  "delegation.stateReset": "无法读取之前的分工状态。原文件已备份为 {backup}，可以继续使用会话分工。",
   "delegation.active": "进行中",
   "delegation.unavailable": "请选择可用的供应商与模型",
   "delegation.completed": "已完成",

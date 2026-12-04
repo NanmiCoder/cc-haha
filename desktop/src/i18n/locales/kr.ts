@@ -106,6 +106,7 @@ export const kr: Record<TranslationKey, string> = {
   "delegation.paused": "일시 정지됨",
   "delegation.conflict": "다른 창에서 배분이 변경되었습니다. 다시 불러오세요.",
   "delegation.reload": "배분 다시 불러오기",
+  "delegation.stateReset": "이전 작업 배분 상태를 읽을 수 없어 원본 파일을 백업했습니다({backup}). 작업 배분은 계속 사용할 수 있습니다.",
   "delegation.active": "실행 중",
   "delegation.unavailable": "사용 가능한 공급자와 모델을 선택하세요",
   "delegation.completed": "완료",

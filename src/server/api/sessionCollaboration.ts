@@ -102,7 +102,7 @@ export async function handleSessionCollaborationUiApi(req: Request, url: URL, se
       const [batches, models, changes, status, sessions] = await Promise.all([service.listBatches(sessionId), service.getModels(), service.listModelChanges(sessionId), service.groupStatus(sessionId), service.getMemberRuntimes(sessionId)])
       const needsWorkspace = batches.some(batch => batch.state === 'review' || batch.state === 'failed')
       const workspace = needsWorkspace ? await service.getWorkspaceContext(sessionId) : null
-      return Response.json({ batches, models, changes, status, sessions, ...(workspace ? { workspace } : {}) })
+      return Response.json({ batches, models, changes, status, sessions, ...(workspace ? { workspace } : {}), stateResetBackup: service.stateResetBackup })
     }
     if (parts.length === 4 && parts[1] === 'batches' && req.method === 'POST') {
       const body = await jsonBody(req)
