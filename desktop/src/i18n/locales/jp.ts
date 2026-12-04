@@ -106,6 +106,7 @@ export const jp: Record<TranslationKey, string> = {
   "delegation.paused": "一時停止中",
   "delegation.conflict": "別のウィンドウで分担が変更されました。再読み込みしてください。",
   "delegation.reload": "分担を再読み込み",
+  "delegation.stateReset": "以前の分担状況を読み込めませんでした。元のファイルを {backup} としてバックアップしました。引き続き分担機能を利用できます。",
   "delegation.active": "実行中",
   "delegation.unavailable": "利用可能なプロバイダーとモデルを選択",
   "delegation.completed": "完了",

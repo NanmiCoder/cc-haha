@@ -22,6 +22,8 @@ export type SessionDelegationSnapshot = {
   models: SessionModelChoice[]
   sessions?: Array<{ sessionId: string; runtime?: SessionRuntimeSelection; state: string; paused: boolean; workDir?: string; error?: string }>
   changes: SessionModelChange[]
+  /** Backup filename identifying a confirmed reset of the shared delegation state. */
+  stateResetBackup?: string
   workspace?: SessionDelegationWorkspaceContext
 }
 const base = (sessionId: string) => `/api/session-collaboration/${encodeURIComponent(sessionId)}`

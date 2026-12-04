@@ -47,6 +47,12 @@ describe('useTranslation', () => {
     expect(translate('kr', 'session.timeMinutes', { n: 5 })).toBe('5분 전')
   })
 
+  it('names the delegation backup file in every locale without relying on English fallback', () => {
+    for (const [name, locale] of Object.entries(locales)) {
+      expect(locale['delegation.stateReset'], name).toContain('{backup}')
+    }
+  })
+
   it('localizes pet validation and agent failures in every registered locale', () => {
     for (const locale of ['en', 'zh', 'zh-TW', 'jp', 'kr'] as const) {
       expect(translate(locale, 'settings.pets.createError.imageDimensions')).not.toBe(

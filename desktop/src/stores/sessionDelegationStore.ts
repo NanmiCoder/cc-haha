@@ -7,6 +7,8 @@ import {
   type DelegatedSessionRow,
   type DelegationChangeSummary,
 } from '@/components/sessionDelegation/sessionDelegationModel'
+import { t } from '@/i18n'
+import { useUIStore } from './uiStore'
 
 export type SessionDelegationEntry = {
   snapshot: SessionDelegationSnapshot | null
@@ -43,6 +45,8 @@ type SessionDelegationState = {
 }
 
 export const useSessionDelegationStore = create<SessionDelegationState>((set, get) => {
+  // Sessions share the state file, so a reset is identified by its backup, not the session being polled.
+  const notifiedResetBackups = new Set<string>()
   const update = (id: string, fn: (entry: SessionDelegationEntry) => SessionDelegationEntry) => set(state => ({
     bySession: { ...state.bySession, [id]: fn(state.bySession[id] ?? EMPTY) },
   }))
@@ -64,6 +68,11 @@ export const useSessionDelegationStore = create<SessionDelegationState>((set, ge
         try {
           const snapshot = await sessionCollaborationApi.get(id)
           update(id, entry => apply(entry, snapshot))
+          const backup = snapshot.stateResetBackup
+          if (backup && !notifiedResetBackups.has(backup)) {
+            notifiedResetBackups.add(backup)
+            useUIStore.getState().addToast({ type: 'info', message: t('delegation.stateReset', { backup }) })
+          }
         } catch (error) {
           update(id, entry => ({ ...entry, error: error instanceof Error ? error.message : String(error) }))
         }

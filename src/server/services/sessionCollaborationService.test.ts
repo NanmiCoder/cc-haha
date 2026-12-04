@@ -1,5 +1,5 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
+import { mkdir, mkdtemp, open, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { SessionCollaborationService, projectCollaborationHistory, type SessionCollaborationDependencies, type CollaborationMessage } from './sessionCollaborationService.js'
@@ -664,6 +664,42 @@ test('sending while the host temporarily blocks admission does not persist a per
   expect(started.map(message => message.id)).toEqual(['pending-admission'])
 })
 
+
+test('if quarantine fails, the blank file is not overwritten and manual removal needs no restart', async () => {
+  const blank = Buffer.alloc(612)
+  await writeFile(deps.statePath, blank)
+  const fs = await import('node:fs/promises')
+  const rename = spyOn(fs, 'rename').mockRejectedValueOnce(Object.assign(new Error('File is in use'), { code: 'EPERM' }))
+  try {
+    await expect(service.recover()).rejects.toMatchObject({ code: 'EPERM' })
+    await expect(service.onStopped('peer')).rejects.toThrow()
+    expect(service.stateResetBackup).toBeUndefined()
+    expect(await readFile(deps.statePath)).toEqual(blank)
+    expect(await readdir(directory)).toEqual(['state.json'])
+  } finally { rename.mockRestore() }
+  await fs.rename(deps.statePath, join(directory, 'manual-backup'))
+  await service.recover()
+  expect((await service.status()).members).toEqual([])
+  expect(service.stateResetBackup).toBeUndefined()
+  expect(await readdir(directory)).toEqual(['manual-backup'])
+})
+
+test('a failed disk flush does not publish the next collaboration revision', async () => {
+  await service.resume('peer')
+  const before = await readFile(deps.statePath, 'utf8')
+  const handle = await open(deps.statePath, 'r')
+  const prototype = Object.getPrototypeOf(handle) as typeof handle
+  await handle.close()
+  const sync = spyOn(prototype, 'sync').mockRejectedValueOnce(new Error('Disk flush failed'))
+  try {
+    await expect(service.onStopped('peer')).rejects.toThrow('Disk flush failed')
+  } finally { sync.mockRestore() }
+  expect(await readFile(deps.statePath, 'utf8')).toBe(before)
+  expect(await readdir(directory)).toEqual(['state.json'])
+  expect((await service.status()).members[0]?.stopped).toBe(false)
+  await service.onStopped('peer')
+  expect(JSON.parse(await readFile(deps.statePath, 'utf8')).members.peer.stopped).toBe(true)
+})
 
 test('a failed reservation persistence write cannot leave an invisible admission lock', async () => {
   await service.resume('peer')

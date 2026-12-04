@@ -6,7 +6,7 @@ import { SearchService } from './searchService.js'
 import { SettingsService } from './settingsService.js'
 import { conversationService } from './conversationService.js'
 import { getRepositoryContext } from './repositoryLaunchService.js'
-import { SessionCollaborationService } from './sessionCollaborationService.js'
+import { BlankCollaborationStateError, SessionCollaborationService } from './sessionCollaborationService.js'
 import { registerSessionTurnAdmissionGuard, observeSessionTurns, type SessionTurnEvent } from './sessionTurnEvents.js'
 import { getSessionTurnState, isSessionTurnStopped, stopSessionTurn, submitSessionTurn, sendToSession } from '../ws/handler.js'
 import { listSessionModels, resolveSessionRuntime, validateSessionRuntime, type SessionRuntimeInput } from './sessionModelCatalog.js'
@@ -36,7 +36,7 @@ const searchService = new SearchService()
 const settingsService = new SettingsService()
 
 let endpoint = { serverHost: '127.0.0.1', serverPort: 0 }
-type CollaborationOwner = { path: string; service: SessionCollaborationService; ready: Promise<void>; loaded: boolean; recovery?: Promise<void>; recovering: boolean }
+type CollaborationOwner = { path: string; service: SessionCollaborationService; inspection: Promise<void>; loaded: boolean; recovery?: Promise<void>; recovering: boolean }
 let current: CollaborationOwner | undefined
 let unsubscribe: (() => void) | undefined
 let pendingTurnEvents = 0
@@ -52,7 +52,7 @@ export function configureSessionCollaborationHost(serverHost: string, serverPort
   unsubscribe?.()
   // A scheduled task may finish before the first renderer/session access.
   // Read persisted decisions now, including in migration validation mode.
-  void getSessionCollaborationOwner().ready.catch(error => console.error('[SessionCollaboration] State load failed', error))
+  getSessionCollaborationOwner()
   let eventTail: Promise<void> = Promise.resolve()
   const removeGuard = registerSessionTurnAdmissionGuard(async (sessionId, canAdmit) => {
     // Previously emitted lifecycle events belong before this new reservation.
@@ -217,29 +217,48 @@ function getSessionCollaborationOwner(): CollaborationOwner {
         async stop(sessionId) { stopSessionTurn(sessionId) },
       },
     })
-    const owner: CollaborationOwner = { path, service, ready: Promise.resolve(), loaded: false, recovering: false }
+    const owner: CollaborationOwner = { path, service, inspection: Promise.resolve(), loaded: false, recovering: false }
     current = owner
     powerActivityClock.changed()
-    owner.ready = service.loadForPowerActivity().then(() => {
-      owner.loaded = true
-      if (current === owner) powerActivityClock.changed()
+    owner.inspection = inspectForPower(owner).catch(error => {
+      // Keep power busy. Normal access retries from disk and can quarantine a blank file.
+      if (!(error instanceof BlankCollaborationStateError)) console.error('[SessionCollaboration] State load failed', error)
     })
   }
   return current
 }
 
+async function inspectForPower(owner: CollaborationOwner): Promise<void> {
+  await owner.service.loadForPowerActivity()
+  owner.loaded = true
+  if (current === owner) powerActivityClock.changed()
+}
+
+async function recoverOwner(owner: CollaborationOwner): Promise<void> {
+  owner.recovering = true
+  powerActivityClock.changed()
+  try {
+    await owner.service.recover()
+    owner.loaded = true
+  } catch (error) {
+    owner.loaded = false
+    owner.recovery = undefined
+    throw error
+  } finally {
+    owner.recovering = false
+    if (current === owner) powerActivityClock.changed()
+  }
+}
+
 export async function getSessionCollaborationService(): Promise<SessionCollaborationService> {
   const owner = getSessionCollaborationOwner()
-  await owner.ready
+  await owner.inspection
   // Validation may inspect the loaded state but must not rewrite it. Normal
   // API/admission access owns recovery, and migration drain waits for its writes.
-  if (!migrationMaintenance.isActive && !owner.recovery) {
-    owner.recovering = true
-    powerActivityClock.changed()
-    owner.recovery = migrationMaintenance.track(owner.service.recover().then(() => {
-      owner.recovering = false
-      if (current === owner) powerActivityClock.changed()
-    }))
+  if (migrationMaintenance.isActive) {
+    if (!owner.loaded && !owner.recovery) await inspectForPower(owner)
+  } else if (!owner.recovery) {
+    owner.recovery = migrationMaintenance.track(recoverOwner(owner))
   }
   await owner.recovery
   return owner.service
