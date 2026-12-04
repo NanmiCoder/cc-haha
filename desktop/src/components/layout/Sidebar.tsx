@@ -382,6 +382,8 @@ export function Sidebar({
   // identical — so it stays silent in both the visible sidebar and the live
   // region instead of taking a row to explain itself.
   const selectedCount = selectedSessionIds.size
+  const batchArchiveLabel = isBatchMode ? t('sidebar.batchArchiveSelected', { count: selectedCount }) : ''
+  const batchDeleteLabel = isBatchMode ? t('sidebar.batchDeleteSelected', { count: selectedCount }) : ''
   const sessionsById = useMemo(
     () => new Map(sessions.map((session) => [session.id, session])),
     [sessions],
@@ -1601,20 +1603,25 @@ export function Sidebar({
                   <Button
                     variant="secondary"
                     size="base"
-                    icon={<Archive size={14} strokeWidth={ICON_STROKE} aria-hidden="true" />}
+                    icon={<Archive size={14} strokeWidth={ICON_STROKE} className="shrink-0" aria-hidden="true" />}
+                    className="min-w-0 whitespace-nowrap tabular-nums"
+                    title={batchArchiveLabel}
                     onClick={() => void handleBatchArchive([...selectedSessionIds])}
                     disabled={selectedCount === 0 || isBatchArchiving}
                     loading={isBatchArchiving}
                   >
-                    {t('sidebar.batchArchiveSelected', { count: selectedCount })}
+                    <span className="min-w-0 truncate">{batchArchiveLabel}</span>
                   </Button>
                   <Button
                     variant="danger"
                     size="base"
+                    icon={<Trash2 size={14} strokeWidth={ICON_STROKE} className="shrink-0" aria-hidden="true" />}
+                    className="min-w-0 whitespace-nowrap tabular-nums"
+                    title={batchDeleteLabel}
                     onClick={() => requestBatchDelete([...selectedSessionIds])}
                     disabled={selectedCount === 0 || isBatchArchiving}
                   >
-                    {t('sidebar.batchDeleteSelected', { count: selectedCount })}
+                    <span className="min-w-0 truncate">{batchDeleteLabel}</span>
                   </Button>
                 </div>
               </div>

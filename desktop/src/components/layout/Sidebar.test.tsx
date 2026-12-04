@@ -904,6 +904,29 @@ describe('Sidebar', () => {
     expect(setSessionsArchived).toHaveBeenLastCalledWith(['batch-1', 'batch-2'], false)
   })
 
+  it('keeps batch archive and delete buttons single-line with symmetrical non-shrinking icons', () => {
+    useSessionStore.setState({
+      sessions: [makeSession('batch-layout-1', 'Batch layout session', '/workspace/alpha', '2026-01-03')],
+      isBatchMode: true,
+    })
+    render(<Sidebar />)
+
+    const archiveButton = screen.getByRole('button', { name: 'sidebar.batchArchiveSelected' })
+    const deleteButton = screen.getByRole('button', { name: 'Delete selected (0)' })
+
+    for (const [button, expectedTitle] of [
+      [archiveButton, 'sidebar.batchArchiveSelected'],
+      [deleteButton, 'Delete selected (0)'],
+    ] as const) {
+      expect(button).toHaveClass('min-w-0', 'whitespace-nowrap', 'tabular-nums')
+      expect(button).toHaveAttribute('title', expectedTitle)
+      expect(button.querySelector('svg')).toHaveClass('shrink-0')
+      const label = button.querySelector('span')
+      expect(label).toHaveClass('min-w-0', 'truncate')
+      expect(label).toHaveTextContent(expectedTitle)
+    }
+  })
+
   it('opens an editable draft without allocating a session from the sidebar', async () => {
     createSession.mockResolvedValue('session-new-1')
 

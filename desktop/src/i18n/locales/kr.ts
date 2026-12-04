@@ -972,7 +972,7 @@ export const kr: Record<TranslationKey, string> = {
   'sidebar.batchSelectAll': '모두 선택',
   'sidebar.batchDeselectAll': '모두 선택 해제',
   'sidebar.batchSelectGroup': '{group} 선택',
-  'sidebar.batchDeleteSelected': '선택 항목 삭제 ({count})',
+  'sidebar.batchDeleteSelected': '삭제 ({count})',
   'sidebar.batchDeleteConfirm': '{count}개의 세션을 삭제하시겠습니까? 이 작업은 취소할 수 없습니다.',
   'sidebar.batchDeleteConfirmBody': '다음 세션이 삭제됩니다:',
   'sidebar.batchDeleteMore': '...외 {count}개',

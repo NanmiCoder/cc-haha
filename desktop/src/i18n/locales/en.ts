@@ -969,7 +969,7 @@ export const en = {
   'sidebar.batchSelectAll': 'Select all',
   'sidebar.batchDeselectAll': 'Deselect all',
   'sidebar.batchSelectGroup': 'Select {group}',
-  'sidebar.batchDeleteSelected': 'Delete selected ({count})',
+  'sidebar.batchDeleteSelected': 'Delete ({count})',
   'sidebar.batchDeleteConfirm': 'Delete {count} sessions? This cannot be undone.',
   'sidebar.batchDeleteConfirmBody': 'The following sessions will be deleted:',
   'sidebar.batchDeleteMore': '...and {count} more',
