@@ -1546,6 +1546,122 @@ describe('Models API', () => {
     expect(globalSettings.model).toBeUndefined()
   })
 
+  it('PUT /api/models/current preserves colon-tagged model IDs while splitting explicit :1m context tiers', async () => {
+    const providerSvc = new ProviderService()
+    const magpie = await providerSvc.addProvider({
+      presetId: 'magpie',
+      name: 'Magpie',
+      baseUrl: 'http://127.0.0.1:3425',
+      apiKey: '',
+      apiFormat: 'anthropic',
+      models: {
+        main: 'ollama/qwen3.6:27b',
+        haiku: 'ollama/qwen3.6:27b',
+        sonnet: 'ollama/qwen3.6:27b',
+        opus: 'ollama/qwen3.6:27b',
+      },
+    })
+    await providerSvc.activateProvider(magpie.id)
+
+    for (const modelId of ['ollama/qwen3.6:27b', 'openrouter/deepseek/deepseek-r1:free', 'provider/model:high']) {
+      const putReq = makeRequest('PUT', '/api/models/current', { modelId })
+      expect((await handleModelsApi(putReq.req, putReq.url, putReq.segments)).status).toBe(200)
+
+      const managed = await providerSvc.getManagedSettings()
+      expect(managed.model).toBe(modelId)
+      expect(managed.modelContext).toBeUndefined()
+
+      const getReq = makeRequest('GET', '/api/models/current')
+      const getBody = await (await handleModelsApi(getReq.req, getReq.url, getReq.segments)).json()
+      expect(getBody.model.id).toBe(modelId)
+    }
+
+    const tierPut = makeRequest('PUT', '/api/models/current', { modelId: 'claude-opus-4-7-20250610:1m' })
+    expect((await handleModelsApi(tierPut.req, tierPut.url, tierPut.segments)).status).toBe(200)
+    const managedTier = await providerSvc.getManagedSettings()
+    expect(managedTier.model).toBe('claude-opus-4-7-20250610')
+    expect(managedTier.modelContext).toBe('1m')
+  })
+
+  it('GET /api/models/current ignores stale cc-haha/settings.json model after external Connect, model switch, or Disconnect', async () => {
+    const providerSvc = new ProviderService()
+    const glm = await providerSvc.addProvider({
+      presetId: 'zhipuglm',
+      name: 'Zhipu GLM',
+      baseUrl: 'https://open.bigmodel.cn/api/anthropic',
+      apiKey: 'test-key',
+      apiFormat: 'anthropic',
+      models: { main: 'glm-5.1', haiku: 'glm-4.5-air', sonnet: 'glm-5-turbo', opus: 'glm-5.1' },
+    })
+    await providerSvc.activateProvider(glm.id)
+    const setGlmModel = makeRequest('PUT', '/api/models/current', { modelId: 'glm-5-turbo' })
+    expect((await handleModelsApi(setGlmModel.req, setGlmModel.url, setGlmModel.segments)).status).toBe(200)
+
+    // Simulate external Magpie Connect: providers.json switches activeId to "magpie"
+    // without touching cc-haha/settings.json (which still has providerEnvOwner: glm.id, model: glm-5-turbo).
+    const providersPath = path.join(tmpDir, 'cc-haha', 'providers.json')
+    const index = JSON.parse(await fs.readFile(providersPath, 'utf-8')) as {
+      activeId: string | null
+      providers: Array<Record<string, unknown>>
+    }
+    index.providers.push({
+      id: 'magpie',
+      presetId: 'magpie',
+      name: 'Magpie',
+      apiKey: '',
+      baseUrl: 'http://127.0.0.1:3425',
+      apiFormat: 'anthropic',
+      runtimeKind: 'anthropic_compatible',
+      models: { main: 'deepseek/pro', haiku: 'kimi/kimi-k3', sonnet: 'deepseek/pro', opus: 'deepseek/pro' },
+    })
+    index.activeId = 'magpie'
+    await fs.writeFile(providersPath, JSON.stringify(index, null, 2))
+
+    // Chain 3A: GET /api/models/current must return Magpie's main model, not stale glm-5-turbo.
+    const afterConnect = await (await handleModelsApi(...Object.values(makeRequest('GET', '/api/models/current')) as [Request, URL, string[]])).json()
+    expect(afterConnect.model.id).toBe('deepseek/pro')
+
+    // Picking a model explicitly in Desktop after external Connect syncs providerEnvOwner so it sticks.
+    const pickAfterConnect = makeRequest('PUT', '/api/models/current', { modelId: 'kimi/kimi-k3' })
+    expect((await handleModelsApi(pickAfterConnect.req, pickAfterConnect.url, pickAfterConnect.segments)).status).toBe(200)
+    expect((await providerSvc.getManagedSettings()).providerEnvOwner).toBe('magpie')
+    const afterPick = await (await handleModelsApi(...Object.values(makeRequest('GET', '/api/models/current')) as [Request, URL, string[]])).json()
+    expect(afterPick.model.id).toBe('kimi/kimi-k3')
+
+    // Chain 3B: Simulate external Magpie model switch (main -> claude/claude-opus-5-5[1m], haiku stays kimi/kimi-k3).
+    const switchedIndex = JSON.parse(await fs.readFile(providersPath, 'utf-8')) as {
+      providers: Array<{ id: string; models: Record<string, string> }>
+    }
+    const magpieEntry = switchedIndex.providers.find((p) => p.id === 'magpie')!
+    magpieEntry.models.main = 'claude/claude-opus-5-5[1m]'
+    await fs.writeFile(providersPath, JSON.stringify(switchedIndex, null, 2))
+
+    const afterSwitch = await (await handleModelsApi(...Object.values(makeRequest('GET', '/api/models/current')) as [Request, URL, string[]])).json()
+    expect(afterSwitch.model.id).toBe('claude/claude-opus-5-5[1m]')
+
+    // Chain 3C: Simulate external Magpie Disconnect clearing providerEnvOwner & env
+    // while leaving top-level model in settings.json and restoring activeId to openai-official.
+    const settingsPath = path.join(tmpDir, 'cc-haha', 'settings.json')
+    await fs.writeFile(settingsPath, JSON.stringify({ model: 'kimi/kimi-k3' }, null, 2))
+    const disconnectedIndex = JSON.parse(await fs.readFile(providersPath, 'utf-8')) as {
+      activeId: string | null
+    }
+    disconnectedIndex.activeId = 'openai-official'
+    await fs.writeFile(providersPath, JSON.stringify(disconnectedIndex, null, 2))
+
+    const afterDisconnect = await (await handleModelsApi(...Object.values(makeRequest('GET', '/api/models/current')) as [Request, URL, string[]])).json()
+    expect(afterDisconnect.model.id).toBe('gpt-6-sol')
+
+    // activateOfficial() also clears top-level model & modelContext from cc-haha/settings.json.
+    await providerSvc.activateProvider(glm.id)
+    const setModelCtx = makeRequest('PUT', '/api/models/current', { modelId: 'glm-5.1:1m' })
+    expect((await handleModelsApi(setModelCtx.req, setModelCtx.url, setModelCtx.segments)).status).toBe(200)
+    await providerSvc.activateOfficial()
+    const clearedSettings = await providerSvc.getManagedSettings()
+    expect(clearedSettings.model).toBeUndefined()
+    expect(clearedSettings.modelContext).toBeUndefined()
+  })
+
   it('GET /api/models should return the OpenAI model catalog when ChatGPT Official is active', async () => {
     const providerSvc = new ProviderService()
     await providerSvc.activateProvider('openai-official')

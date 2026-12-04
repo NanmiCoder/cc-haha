@@ -116,6 +116,7 @@ type SettingsStore = {
   appModeRequiresRestart: boolean
 
   fetchAll: () => Promise<void>
+  refreshModelState: () => Promise<void>
   fetchH5Access: () => Promise<void>
   setPermissionMode: (mode: PermissionMode) => Promise<void>
   setModel: (modelId: string) => Promise<void>
@@ -418,6 +419,23 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
         error instanceof Error ? error.message : 'Failed to load desktop settings'
       set({ isLoading: false, error: message })
       throw error
+    }
+  },
+
+  refreshModelState: async () => {
+    try {
+      if (typeof modelsApi.list !== 'function' || typeof modelsApi.getCurrent !== 'function') return
+      const [modelsRes, { model }] = await Promise.all([
+        modelsApi.list(),
+        modelsApi.getCurrent(),
+      ])
+      set({
+        availableModels: modelsRes?.models ?? [],
+        activeProviderName: modelsRes?.provider?.name ?? null,
+        currentModel: model ?? null,
+      })
+    } catch {
+      // Keep previous model state when background refresh fails.
     }
   },
 

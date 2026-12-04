@@ -793,6 +793,19 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
     const ownsDraft = () => mounted.current && useUIStore.getState().newSessionDraft?.revision === submittedDraft?.revision
 
     try {
+      // Pick up external providers.json changes (for example Magpie Connect,
+      // model switch, or Disconnect) before checking credentials and resolving
+      // the default provider for this new session.
+      if (!isAntigravity && !explicitDraftSelection) {
+        await useProviderStore.getState().syncExternalChanges?.()
+      }
+      const latestProviderState = useProviderStore.getState()
+      const latestSettingsState = useSettingsStore.getState()
+      const resolvedActiveProviderId = latestProviderState.activeId
+      const resolvedProviders = latestProviderState.providers
+      const resolvedActiveProviderName = latestSettingsState.activeProviderName
+      const resolvedCurrentModel = latestSettingsState.currentModel
+
       // A model picked in this draft runs on its own provider, whatever the
       // global default is, so that provider's credentials are the ones to check.
       // Without a pick the server keeps judging the global default.
@@ -842,11 +855,11 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
       }
       if (!authStatus.hasAuth) {
         const providerName = resolveProviderName(
-          explicitDraftSelection ? explicitDraftSelection.providerId : activeProviderId,
-          providers,
+          explicitDraftSelection ? explicitDraftSelection.providerId : resolvedActiveProviderId,
+          resolvedProviders,
           t,
         )
-        const modelName = explicitDraftSelection?.modelId ?? currentModel?.name ?? currentModel?.id
+        const modelName = explicitDraftSelection?.modelId ?? resolvedCurrentModel?.name ?? resolvedCurrentModel?.id
         addToast({
           type: 'warning',
           message: modelName
@@ -861,15 +874,15 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
       const defaultActiveProviderSelection = explicitDraftSelection
         ? null
         : resolveActiveProviderRuntimeSelection(
-          activeProviderId,
-          activeProviderName,
-          providers,
-          currentModel?.id,
+          resolvedActiveProviderId,
+          resolvedActiveProviderName,
+          resolvedProviders,
+          resolvedCurrentModel?.id,
         )
       // The DeepSeek account provider is built in, so it is not in the saved
       // list, but it resolves effort exactly like a saved DeepSeek provider.
       const activeCustomProvider = defaultActiveProviderSelection
-        ? providers.find((provider) => provider.id === defaultActiveProviderSelection.providerId) ??
+        ? resolvedProviders.find((provider) => provider.id === defaultActiveProviderSelection.providerId) ??
           (defaultActiveProviderSelection.providerId === DEEPSEEK_ACCOUNT_PROVIDER_ID
             ? buildDeepSeekAccountProvider()
             : undefined)
@@ -891,11 +904,11 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
           : defaultActiveProviderSelection
       const claudeOAuthRuntimeSelection = !explicitDraftSelection &&
         authStatus.source === 'claude-oauth' &&
-        activeProviderId === null &&
-        currentModel?.id
+        resolvedActiveProviderId === null &&
+        resolvedCurrentModel?.id
         ? {
             providerId: null,
-            modelId: currentModel.id,
+            modelId: resolvedCurrentModel.id,
             effortLevel,
           }
         : undefined

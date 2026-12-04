@@ -9,6 +9,7 @@ import { ContentRouter } from './ContentRouter'
 import { ToastContainer } from '@/components/layout/Toast'
 import { UpdateChecker } from '@/components/layout/UpdateChecker'
 import { useSettingsStore } from '../../stores/settingsStore'
+import { useProviderStore } from '../../stores/providerStore'
 import { useUIStore, type SettingsTab } from '../../stores/uiStore'
 import { useKeyboardShortcuts } from '../../hooks/useKeyboardShortcuts'
 import { useElectronWindowDragRegions } from '../../hooks/useElectronWindowDragRegions'
@@ -262,6 +263,22 @@ export function AppShell() {
       unlistenPrefs?.()
     }
   }, [])
+
+  // Re-sync providers.json and active model when the user returns to the window
+  // after changing providers externally (e.g. connecting or switching in Magpie).
+  useEffect(() => {
+    if (!ready) return
+    const syncOnReturn = () => {
+      if (document.visibilityState === 'hidden') return
+      void useProviderStore.getState().syncExternalChanges?.()
+    }
+    window.addEventListener('focus', syncOnReturn)
+    document.addEventListener('visibilitychange', syncOnReturn)
+    return () => {
+      window.removeEventListener('focus', syncOnReturn)
+      document.removeEventListener('visibilitychange', syncOnReturn)
+    }
+  }, [ready])
 
   // Keep macOS menu bar / tray usage title fresh while menuBarEnabled is active.
   useEffect(() => {
