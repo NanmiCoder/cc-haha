@@ -105,6 +105,7 @@ export const en = {
   "delegation.paused": "Paused",
   "delegation.conflict": "This assignment changed in another window. Reload before confirming.",
   "delegation.reload": "Reload assignment",
+  "delegation.stateReset": "The previous assignment state could not be read. The original file was backed up as {backup}. You can continue assigning work.",
   "delegation.active": "Running",
   "delegation.unavailable": "Select an available provider and model",
   "delegation.completed": "Completed",

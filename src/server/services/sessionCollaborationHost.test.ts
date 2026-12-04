@@ -60,6 +60,37 @@ test('collaboration startup stays read-only throughout migration validation', as
   }
 })
 
+test('migration validation leaves a zero-filled store untouched and activation reads the current file', async () => {
+  const previous = process.env.CLAUDE_CONFIG_DIR
+  process.env.CLAUDE_CONFIG_DIR = directory
+  const stateDirectory = join(directory, 'cc-haha', 'session-collaboration')
+  await mkdir(stateDirectory, { recursive: true })
+  const statePath = join(stateDirectory, 'state.json')
+  const blank = Buffer.alloc(612)
+  await writeFile(statePath, blank)
+  migrationMaintenance.beginValidation()
+  const dispose = configureSessionCollaborationHost('127.0.0.1', 1234)
+  try {
+    await expect(getSessionCollaborationService()).rejects.toThrow()
+    expect(hasSessionCollaborationPowerActivity()).toBe(true)
+    expect(await readdir(stateDirectory)).toEqual(['state.json'])
+    expect(await readFile(statePath)).toEqual(blank)
+    // A restored file must not be quarantined on the strength of the old observation.
+    const restored = JSON.stringify({ members: {}, messages: [], revision: 5 })
+    await writeFile(statePath, restored)
+    migrationMaintenance.activateValidation()
+    const service = await getSessionCollaborationService()
+    expect((await service.status()).revision).toBe(5)
+    expect(await readFile(statePath, 'utf8')).toBe(restored)
+    expect(await readdir(stateDirectory)).toEqual(['state.json'])
+  } finally {
+    dispose()
+    migrationMaintenance.resetForTests()
+    if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR
+    else process.env.CLAUDE_CONFIG_DIR = previous
+  }
+})
+
 test.each(['single', 'batch'] as const)('successful %s deletion cancels the deleted caller’s unreachable review', async mode => {
   const previous = process.env.CLAUDE_CONFIG_DIR
   process.env.CLAUDE_CONFIG_DIR = directory
@@ -280,12 +311,17 @@ test('host startup owns persisted review readiness before the first UI or sessio
   }
 })
 
-test('an unreadable collaboration store keeps startup power readiness unavailable', async () => {
+test.each([
+  '{broken\0',
+  '{"version":2,"members":{},"messages":[]}',
+  '{"version":1,"members":{},"messages":[],"batches":{"incomplete":null}}',
+])('preserves unreadable collaboration data and retries after manual repair: %j', async contents => {
   const previous = process.env.CLAUDE_CONFIG_DIR
   process.env.CLAUDE_CONFIG_DIR = directory
   const stateDirectory = join(directory, 'cc-haha', 'session-collaboration')
   await mkdir(stateDirectory, { recursive: true })
-  await writeFile(join(stateDirectory, 'state.json'), '{broken')
+  const statePath = join(stateDirectory, 'state.json')
+  await writeFile(statePath, contents)
   const error = spyOn(console, 'error').mockImplementation(() => {})
   const dispose = configureSessionCollaborationHost('127.0.0.1', 1234)
   try {
@@ -294,6 +330,16 @@ test('an unreadable collaboration store keeps startup power readiness unavailabl
     const { getPowerActivitySnapshot } = await import('./powerActivityRuntime.js')
     expect((await getPowerActivitySnapshot()).busy).toBe(true)
     expect(error).toHaveBeenCalled()
+    expect(await readFile(statePath, 'utf8')).toBe(contents)
+    expect(await readdir(stateDirectory)).toEqual(['state.json'])
+
+    const repaired = '\uFEFF' + JSON.stringify({ version: 1, revision: 9, members: {}, messages: [] })
+    await writeFile(statePath, repaired)
+    const service = await getSessionCollaborationService()
+    expect((await service.status()).revision).toBe(9)
+    expect(hasSessionCollaborationPowerActivity()).toBe(false)
+    expect(await readFile(statePath, 'utf8')).toBe(repaired)
+    expect(await readdir(stateDirectory)).toEqual(['state.json'])
   } finally {
     dispose()
     mock.restore()

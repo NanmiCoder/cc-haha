@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { renderHook, act } from '@testing-library/react'
 import { sessionCollaborationApi, type SessionDelegationSnapshot } from '@/api/sessionCollaboration'
+import { t } from '@/i18n'
 import { EMPTY_DELEGATED_SESSION_ROWS, useSessionDelegationStore, useSessionDelegationSync } from './sessionDelegationStore'
+import { useUIStore } from './uiStore'
 
 vi.mock('@/api/sessionCollaboration', () => ({ sessionCollaborationApi: { get: vi.fn() } }))
 
@@ -19,6 +21,37 @@ function snapshot(state: string): SessionDelegationSnapshot {
 beforeEach(() => {
   vi.clearAllMocks()
   useSessionDelegationStore.setState({ bySession: {} })
+  useUIStore.setState({ toasts: [] })
+})
+
+it('notifies once per backed-up file across polls and sessions without failing the read', async () => {
+  const empty = { batches: [], models: [], changes: [], sessions: [] }
+  const first = { ...empty, stateResetBackup: 'state.json.corrupt-1' }
+  const second = { ...empty, stateResetBackup: 'state.json.corrupt-2' }
+  // Each GET decodes a new object; only the backup filename identifies the event.
+  const read = vi.mocked(sessionCollaborationApi.get).mockImplementation(async () => ({ ...first }))
+  const { refresh } = useSessionDelegationStore.getState()
+  const toasts = () => useUIStore.getState().toasts
+
+  read.mockResolvedValueOnce(empty)
+  await refresh('parent')
+  expect(toasts()).toEqual([]) // An ordinary empty snapshot is not a reset.
+
+  await refresh('parent')
+  expect(useSessionDelegationStore.getState().bySession.parent).toMatchObject({ snapshot: first, error: null })
+  expect(toasts()).toMatchObject([{ type: 'info', message: t('delegation.stateReset', { backup: first.stateResetBackup }) }])
+  useUIStore.getState().removeToast(toasts()[0]!.id)
+
+  read.mockResolvedValueOnce(empty)
+  await refresh('parent')
+  await refresh('parent')
+  await refresh('other')
+  expect(toasts()).toEqual([])
+
+  read.mockResolvedValueOnce(second)
+  await refresh('other')
+  await refresh('parent') // Replaying the first event after the second must still be silent.
+  expect(toasts()).toMatchObject([{ type: 'info', message: t('delegation.stateReset', { backup: second.stateResetBackup }) }])
 })
 
 it('keeps the rows array while a poll returns the same state, so the Activity model cache holds', async () => {
