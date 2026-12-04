@@ -59,7 +59,7 @@ import { ModelBrandIcon, resolveModelBrand } from '@/components/composite/ModelB
 import type { SavedProvider, UpdateProviderInput, ProviderTestResult, ModelMapping, Model1mSupport, ApiFormat, ModelApiFormat, ProviderAuthStrategy, ProviderModelInfo, ProviderModelsErrorCode, ProviderProxyMode } from '../../types/provider'
 import { groupProviderModels, providerModelsErrorKey } from '../../lib/providerModels'
 import { resolveModelApiFormat } from '../../../../src/shared/modelApiFormats'
-import { apply1mSupportToContextInput, apply1mSupportToContextInputs, getAutoCompactWindowErrorKey, getModelContextWindowErrorKey, MODEL_SLOTS, parseAutoCompactWindowInput, parseModelContextWindowsInput, type ModelContextInputs, type ModelSlot } from '../../lib/providerModelContext'
+import { apply1mSupportToContextInput, apply1mSupportToContextInputs, getAutoCompactPercentErrorKey, getAutoCompactWindowErrorKey, getModelContextWindowErrorKey, MODEL_SLOTS, parseAutoCompactPercentInput, parseAutoCompactWindowInput, parseModelContextWindowsInput, type ModelContextInputs, type ModelSlot } from '../../lib/providerModelContext'
 import type { ProviderPreset } from '../../types/providerPreset'
 import { normalizeProviderBaseUrl, presetMatchesBaseUrl, selectableProviderPresets } from '../../config/providerPresets'
 import { isValidHttpProxyUrl } from './shared'
@@ -1017,6 +1017,7 @@ function requirePreset(preset: ProviderPreset | undefined): ProviderPreset {
 }
 
 const AUTO_COMPACT_WINDOW_ENV_KEY = 'CLAUDE_CODE_AUTO_COMPACT_WINDOW'
+const AUTO_COMPACT_PERCENT_ENV_KEY = 'CLAUDE_AUTOCOMPACT_PCT_OVERRIDE'
 const MODEL_CONTEXT_WINDOWS_ENV_KEY = 'CLAUDE_CODE_MODEL_CONTEXT_WINDOWS'
 const DISABLE_EXPERIMENTAL_BETAS_ENV_KEY = 'CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS'
 const DEFAULT_MODEL_1M_SUPPORT: Model1mSupport = {
@@ -1035,6 +1036,10 @@ function formatContextWindow(value: number): string {
 
 function getPresetAutoCompactWindow(preset: ProviderPreset): string {
   return preset.defaultEnv?.[AUTO_COMPACT_WINDOW_ENV_KEY] ?? ''
+}
+
+function getPresetAutoCompactPercent(preset: ProviderPreset): string {
+  return preset.defaultEnv?.[AUTO_COMPACT_PERCENT_ENV_KEY] ?? ''
 }
 
 function getPresetAuthStrategy(preset: ProviderPreset): ProviderAuthStrategy {
@@ -1334,6 +1339,26 @@ function updateSettingsJsonAutoCompactWindow(raw: string, value: string): string
   }
 }
 
+function updateSettingsJsonAutoCompactPercent(raw: string, value: string): string {
+  try {
+    const parsed = JSON.parse(raw || '{}') as { env?: Record<string, unknown> }
+    const existingEnv = parsed.env && typeof parsed.env === 'object' && !Array.isArray(parsed.env)
+      ? parsed.env
+      : {}
+    const env = { ...existingEnv }
+    const trimmed = value.trim()
+    if (trimmed) {
+      env[AUTO_COMPACT_PERCENT_ENV_KEY] = trimmed
+    } else {
+      delete env[AUTO_COMPACT_PERCENT_ENV_KEY]
+    }
+    parsed.env = env
+    return JSON.stringify(parsed, null, 2)
+  } catch {
+    return raw
+  }
+}
+
 function updateSettingsJsonModelContextWindows(
   raw: string,
   modelContextWindows: Record<string, number>,
@@ -1442,8 +1467,11 @@ function buildFallbackPreset(provider?: SavedProvider): ProviderPreset {
     authStrategy: provider?.authStrategy,
     defaultModels: provider?.models ?? { main: '', haiku: '', sonnet: '', opus: '' },
     modelContextWindows: provider?.modelContextWindows,
-    defaultEnv: provider?.autoCompactWindow !== undefined
-      ? { [AUTO_COMPACT_WINDOW_ENV_KEY]: String(provider.autoCompactWindow) }
+    defaultEnv: provider?.autoCompactWindow !== undefined || provider?.autoCompactPercent !== undefined
+      ? {
+          ...(provider?.autoCompactWindow !== undefined && { [AUTO_COMPACT_WINDOW_ENV_KEY]: String(provider.autoCompactWindow) }),
+          ...(provider?.autoCompactPercent !== undefined && { [AUTO_COMPACT_PERCENT_ENV_KEY]: String(provider.autoCompactPercent) }),
+        }
       : undefined,
     needsApiKey: true,
     websiteUrl: '',
@@ -1532,6 +1560,11 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, initialPres
       ? String(provider.autoCompactWindow)
       : getPresetAutoCompactWindow(initialPreset),
   )
+  const [autoCompactPercent, setAutoCompactPercent] = useState(
+    provider?.autoCompactPercent !== undefined
+      ? String(provider.autoCompactPercent)
+      : getPresetAutoCompactPercent(initialPreset),
+  )
   const [toolSearchEnabled, setToolSearchEnabled] = useState(provider?.toolSearchEnabled ?? false)
   const [toolSearchConfirmOpen, setToolSearchConfirmOpen] = useState(false)
   const [disableExperimentalBetas, setDisableExperimentalBetas] = useState(provider?.disableExperimentalBetas ?? false)
@@ -1570,6 +1603,7 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, initialPres
     model1mSupport,
     modelContextInputs,
     autoCompactWindow,
+    autoCompactPercent,
     toolSearchEnabled,
     disableExperimentalBetas,
     supportsNestedToolResultMedia,
@@ -1601,12 +1635,14 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, initialPres
           model1mSupport,
           modelContextInputs,
           autoCompactWindow,
+          autoCompactPercent,
           toolSearchEnabled,
           disableExperimentalBetas,
           supportsNestedToolResultMedia,
         } = providerSettingsRef.current
         const needsProxy = providerNeedsProxy(apiFormat, supportsNestedToolResultMedia)
         const autoCompactWindowEnv = autoCompactWindow.trim()
+        const autoCompactPercentEnv = autoCompactPercent.trim()
         const modelContextWindows = buildModelContextWindows(models, modelContextInputs)
         const normalizedModels = normalizeModelMapping(models)
         const runtimeModels = applyModel1mSupportMapping(normalizedModels, model1mSupport)
@@ -1619,6 +1655,7 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, initialPres
             ? { CLAUDE_CODE_SUBAGENT_MODEL: existingEnv.CLAUDE_CODE_SUBAGENT_MODEL }
             : {}),
           ...(autoCompactWindowEnv ? { [AUTO_COMPACT_WINDOW_ENV_KEY]: autoCompactWindowEnv } : {}),
+          ...(autoCompactPercentEnv ? { [AUTO_COMPACT_PERCENT_ENV_KEY]: autoCompactPercentEnv } : {}),
           ...(Object.keys(modelContextWindows).length > 0
             ? { [MODEL_CONTEXT_WINDOWS_ENV_KEY]: JSON.stringify(modelContextWindows) }
             : {}),
@@ -1700,6 +1737,7 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, initialPres
     setModel1mSupport(nextModel1mSupport)
     setModelContextInputs(nextModelContextInputs)
     setAutoCompactWindow(getPresetAutoCompactWindow(preset))
+    setAutoCompactPercent(getPresetAutoCompactPercent(preset))
     setToolSearchEnabled(false)
     setToolSearchConfirmOpen(false)
     setDisableExperimentalBetas(false)
@@ -1712,10 +1750,11 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, initialPres
     apiFormat === 'google_vertex' || apiFormat === 'bedrock_converse'
   const requiresApiKey = selectedPreset.needsApiKey !== false && !allowsAmbientCloudCredential
   const autoCompactWindowErrorKey = getAutoCompactWindowErrorKey(autoCompactWindow)
+  const autoCompactPercentErrorKey = getAutoCompactPercentErrorKey(autoCompactPercent)
   const modelContextWindowErrorSlots = MODEL_SLOTS.filter((slot) => getModelContextWindowErrorKey(modelContextInputs[slot]))
   const compatibilityInvalid = invalidCompatibilityNumber(compatibility.maxOutputTokens)
     || (apiFormat !== 'anthropic' && invalidCompatibilityNumber(compatibility.outputTokenLimit))
-  const canSubmit = !compatibilityInvalid && !(!keepRemoteProxy && proxyMode === 'manual' && !isValidHttpProxyUrl(proxyUrl.trim())) && name.trim() && baseUrl.trim() && (mode === 'edit' || !requiresApiKey || apiKey.trim()) && models.main.trim() && (!imageGeneration.enabled || imageGeneration.model.trim()) && !settingsJsonError && !autoCompactWindowErrorKey && modelContextWindowErrorSlots.length === 0
+  const canSubmit = !compatibilityInvalid && !(!keepRemoteProxy && proxyMode === 'manual' && !isValidHttpProxyUrl(proxyUrl.trim())) && name.trim() && baseUrl.trim() && (mode === 'edit' || !requiresApiKey || apiKey.trim()) && models.main.trim() && (!imageGeneration.enabled || imageGeneration.model.trim()) && !settingsJsonError && !autoCompactWindowErrorKey && !autoCompactPercentErrorKey && modelContextWindowErrorSlots.length === 0
   const normalizedBaseUrl = normalizeProviderBaseUrl(baseUrl)
   const isPresetDefaultEndpoint = normalizedBaseUrl === normalizeProviderBaseUrl(selectedPreset.baseUrl)
   const apiKeyUrl = isPresetDefaultEndpoint ? selectedPreset.apiKeyUrl?.trim() : undefined
@@ -1829,18 +1868,33 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, initialPres
     .filter(([model], index, entries) => entries.findIndex(([candidate]) => candidate === model) === index)
     .map(([model, value]) => `${model}: ${formatContextWindow(value)}`)
   const parsedFallbackContextWindow = parseAutoCompactWindowInput(autoCompactWindow)
+  const parsedAutoCompactPercentSummary = parseAutoCompactPercentInput(autoCompactPercent)
   const fallbackContextSummary = parsedFallbackContextWindow !== undefined
     ? t('settings.providers.contextFallbackSummary', {
       tokens: formatContextWindow(parsedFallbackContextWindow),
     })
     : t('settings.providers.contextFallbackAuto')
-  const contextSummary = configuredContextSummary.length > 0
-    ? [...configuredContextSummary, fallbackContextSummary].join(' · ')
+  const percentContextSummary = parsedAutoCompactPercentSummary !== undefined
+    ? t('settings.providers.contextPercentSummary', {
+      percent: String(parsedAutoCompactPercentSummary),
+    })
+    : null
+  const contextSummaryParts = [
+    ...configuredContextSummary,
+    ...(configuredContextSummary.length > 0 || parsedFallbackContextWindow !== undefined ? [fallbackContextSummary] : []),
+    ...(percentContextSummary ? [percentContextSummary] : []),
+  ]
+  const contextSummary = contextSummaryParts.length > 0
+    ? contextSummaryParts.join(' · ')
     : t('settings.providers.contextSummaryAuto')
-  const shouldShowContextFields = showContextSettings || modelContextWindowErrorSlots.length > 0 || !!autoCompactWindowErrorKey
+  const shouldShowContextFields = showContextSettings || modelContextWindowErrorSlots.length > 0 || !!autoCompactWindowErrorKey || !!autoCompactPercentErrorKey
   const handleAutoCompactWindowChange = (value: string) => {
     setAutoCompactWindow(value)
     setSettingsJson((current) => updateSettingsJsonAutoCompactWindow(current, value))
+  }
+  const handleAutoCompactPercentChange = (value: string) => {
+    setAutoCompactPercent(value)
+    setSettingsJson((current) => updateSettingsJsonAutoCompactPercent(current, value))
   }
   const handleBaseUrlChange = (value: string) => {
     setBaseUrl(value)
@@ -2077,6 +2131,7 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, initialPres
     const storedCompatibility = apiFormat === 'anthropic' ? parseAnthropicBudgetForm(compatibility) : parseCompatibilityForm(compatibility)
     const normalizedModels = normalizeModelMapping(models)
     const parsedAutoCompactWindow = parseAutoCompactWindowInput(autoCompactWindow)
+    const parsedAutoCompactPercent = parseAutoCompactPercentInput(autoCompactPercent)
     const parsedModelContextWindows = buildModelContextWindows(models, modelContextInputs)
     const storedModel1mSupport = hasAnyModel1mSupport(model1mSupport)
       ? model1mSupport
@@ -2125,6 +2180,7 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, initialPres
           models: normalizedModels,
           ...(storedModel1mSupport !== undefined && { model1mSupport: storedModel1mSupport }),
           ...(parsedAutoCompactWindow !== undefined && { autoCompactWindow: parsedAutoCompactWindow }),
+          ...(parsedAutoCompactPercent !== undefined && { autoCompactPercent: parsedAutoCompactPercent }),
           ...(Object.keys(parsedModelContextWindows).length > 0 && { modelContextWindows: parsedModelContextWindows }),
           toolSearchEnabled,
           ...(disableExperimentalBetas && { disableExperimentalBetas }),
@@ -2143,6 +2199,7 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, initialPres
           models: normalizedModels,
           model1mSupport: storedModel1mSupport ?? null,
           autoCompactWindow: parsedAutoCompactWindow ?? null,
+          autoCompactPercent: parsedAutoCompactPercent ?? null,
           modelContextWindows: Object.keys(parsedModelContextWindows).length > 0
             ? parsedModelContextWindows
             : null,
@@ -2626,6 +2683,27 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, initialPres
                   </p>
                 )}
               </div>
+
+              <div className="mt-3">
+                <Input
+                  label={t('settings.providers.autoCompactPercent')}
+                  inputMode="numeric"
+                  value={autoCompactPercent}
+                  onChange={(e) => handleAutoCompactPercentChange(e.target.value)}
+                  placeholder={t('settings.providers.autoCompactPercentPlaceholder')}
+                />
+                {autoCompactPercentErrorKey ? (
+                  <p className="text-[11px] text-[var(--color-error)] mt-1">
+                    {autoCompactPercentErrorKey === 'number'
+                      ? t('settings.providers.autoCompactPercentNumberError')
+                      : t('settings.providers.autoCompactPercentRangeError')}
+                  </p>
+                ) : (
+                  <p className="text-[11px] text-[var(--color-text-tertiary)] mt-1">
+                    {t('settings.providers.autoCompactPercentDesc')}
+                  </p>
+                )}
+              </div>
             </div>
           )}
         </div>
@@ -2692,6 +2770,11 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, initialPres
                     setAutoCompactWindow(String(env[AUTO_COMPACT_WINDOW_ENV_KEY]))
                   } else {
                     setAutoCompactWindow('')
+                  }
+                  if (env[AUTO_COMPACT_PERCENT_ENV_KEY] !== undefined) {
+                    setAutoCompactPercent(String(env[AUTO_COMPACT_PERCENT_ENV_KEY]))
+                  } else {
+                    setAutoCompactPercent('')
                   }
                   let parsedContextWindows: Record<string, number> = {}
                   if (typeof env[MODEL_CONTEXT_WINDOWS_ENV_KEY] === 'string') {

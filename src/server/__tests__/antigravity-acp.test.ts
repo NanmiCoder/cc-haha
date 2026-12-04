@@ -6231,8 +6231,16 @@ describe('Antigravity ACP server core & integration', () => {
       expect(delRes.status).toBe(200)
 
       // Once startup settles, no live session, worktree directory, branch, or session file may remain.
-      await waitUntil(() => !existsSync(planned.worktreePath!), 10_000)
+      // cleanupDesktopWorktree removes the worktree directory before running `git branch -D`,
+      // so wait for both the directory and the temporary branch to disappear.
+      await waitUntil(
+        () =>
+          !existsSync(planned.worktreePath!) &&
+          git('branch', '--list', planned.worktreeBranch!).stdout.toString().trim() === '',
+        10_000,
+      )
       expect(conversationService.hasSession(sessionId)).toBe(false)
+      expect(existsSync(planned.worktreePath!)).toBe(false)
       expect(git('branch', '--list', planned.worktreeBranch!).stdout.toString().trim()).toBe('')
       expect(await sessionService.getSessionLaunchInfo(sessionId)).toBeNull()
 

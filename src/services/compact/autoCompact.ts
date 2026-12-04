@@ -6,6 +6,8 @@ import type { ToolUseContext } from '../../Tool.js'
 import type { Message } from '../../types/message.js'
 import { getGlobalConfig } from '../../utils/config.js'
 import { getEffectiveModelContextWindow } from '../../utils/context.js'
+import { AUTO_COMPACT_PERCENT_ENV_KEY } from '../../utils/model/modelContextWindows.js'
+import { readProviderEnvForModel } from '../../utils/model/providerEnvScope.js'
 import { logForDebugging } from '../../utils/debug.js'
 import { isEnvTruthy } from '../../utils/envUtils.js'
 import { hasExactErrorMessage } from '../../utils/errors.js'
@@ -146,6 +148,7 @@ export function getRapidRefillDecision(
 }
 
 export function getAutoCompactThreshold(model: string): number {
+  const contextWindow = getEffectiveModelContextWindow(model, getSdkBetas())
   const effectiveContextWindow = getEffectiveContextWindowSize(model)
 
   // The fixed 13K buffer is larger than some supported context windows. Cap it
@@ -157,13 +160,16 @@ export function getAutoCompactThreshold(model: string): number {
   )
   const autocompactThreshold = effectiveContextWindow - autoCompactBuffer
 
-  // Override for easier testing of autocompact
-  const envPercent = process.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE
+  // Percentage threshold (provider setting or env override): compute against
+  // the model's context window (so 40% of 1M = 400K, matching the UI meter)
+  // while clamping to autocompactThreshold so compaction always keeps summary
+  // output and buffer headroom (#2098).
+  const envPercent = readProviderEnvForModel(model, AUTO_COMPACT_PERCENT_ENV_KEY)
   if (envPercent) {
     const parsed = parseFloat(envPercent)
     if (!isNaN(parsed) && parsed > 0 && parsed <= 100) {
       const percentageThreshold = Math.floor(
-        effectiveContextWindow * (parsed / 100),
+        contextWindow * (parsed / 100),
       )
       return Math.min(percentageThreshold, autocompactThreshold)
     }
