@@ -131,6 +131,9 @@ export const browserHost: DesktopHost = {
       const legacyPath = (file as File & { path?: unknown }).path
       return typeof legacyPath === 'string' ? legacyPath : ''
     },
+    async readImagePreview() {
+      return null
+    },
   },
   events: {
     async listen() {

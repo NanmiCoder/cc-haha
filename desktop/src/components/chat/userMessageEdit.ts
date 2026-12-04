@@ -17,6 +17,7 @@ import {
   extractRestoredUserDisplay,
   pathsReferToSameFile,
   stripGeneratedImageMetadataLines,
+  type DisplayAttachmentRef,
 } from '../../stores/chatStore'
 import {
   formatWorkspaceReferencePrompt,
@@ -50,7 +51,7 @@ export type UserMessageResendPayload = {
   options: {
     sessionReferences?: Array<{ sessionId: string }>
     displayContent: string
-    displayAttachments: AttachmentRef[]
+    displayAttachments: DisplayAttachmentRef[]
   }
   droppedAttachmentCount: number
 }
@@ -304,7 +305,7 @@ export function buildUserMessageResendPayload(
         },
   )
 
-  const displayAttachments: AttachmentRef[] = sendable.map(({ id: _id, sendable: _sendable, ...attachment }) => attachment)
+  const displayAttachments: DisplayAttachmentRef[] = sendable.map(({ id: _id, sendable: _sendable, ...attachment }) => attachment)
 
   return {
     content,

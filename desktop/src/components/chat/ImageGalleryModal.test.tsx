@@ -38,6 +38,21 @@ describe('ImageGalleryModal · navigation', () => {
     expect(screen.getByRole('button', { name: 'Next image' })).toBeInTheDocument()
   })
 
+  it('prefers the full-resolution source and keeps the thumbnail for fallback', () => {
+    const fullSrc = 'http://127.0.0.1:3456/api/filesystem/file?path=%2Ftmp%2Ffull.png'
+    render(
+      <ImageGalleryModal
+        open
+        images={[{ src: 'data:image/png;base64,THUMB', fullSrc, name: 'shot.png' }]}
+        activeIndex={0}
+        onClose={() => {}}
+        onSelect={() => {}}
+      />,
+    )
+
+    expect(screen.getByRole('img', { name: 'shot.png' })).toHaveAttribute('src', fullSrc)
+  })
+
   it('hides the arrows for a single image', () => {
     render(<ImageGalleryModal open images={images} activeIndex={0} onClose={() => {}} onSelect={() => {}} />)
 
@@ -175,6 +190,31 @@ describe('ImageGalleryModal · conversation history', () => {
     fireEvent.keyDown(document, { key: 'ArrowRight' })
     expect(screen.getByText('2 / 2')).toBeInTheDocument()
     expect(screen.getByRole('dialog').querySelector('img')).toHaveAttribute('src', gallery[1]!.src)
+  })
+
+  it('opens original pixels for path-only thumbnails and keeps identical thumbnails at different paths distinct', () => {
+    const sharedThumb = 'data:image/png;base64,SAME_THUMB'
+    const attachments = [
+      { type: 'image' as const, name: 'v1.png', path: '/tmp/v1.png', previewUrl: sharedThumb },
+      { type: 'image' as const, name: 'v2.png', path: '/tmp/v2.png', previewUrl: sharedThumb },
+    ]
+    const getImages = () => collectConversationImages([
+      { id: 'user', type: 'user_text', content: 'Compare copies', timestamp: 1, attachments },
+    ], { sessionId: 'copies', baseUrl: 'http://127.0.0.1:3456', imageLabel: 'Image' })
+    render(
+      <ConversationImageGalleryContext.Provider value={getImages}>
+        <AttachmentGallery attachments={attachments} />
+      </ConversationImageGalleryContext.Provider>,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Open v2.png' }))
+    expect(screen.getByText('2 / 2')).toBeInTheDocument()
+    expect(screen.getByRole('dialog', { name: 'v2.png' }).querySelector('img'))
+      .toHaveAttribute('src', 'http://127.0.0.1:3456/api/filesystem/file?path=%2Ftmp%2Fv2.png')
+    fireEvent.keyDown(document, { key: 'ArrowLeft' })
+    expect(screen.getByText('1 / 2')).toBeInTheDocument()
+    expect(screen.getByRole('dialog', { name: 'v1.png' }).querySelector('img'))
+      .toHaveAttribute('src', 'http://127.0.0.1:3456/api/filesystem/file?path=%2Ftmp%2Fv1.png')
   })
 
   it('preserves navigation while disk-confirmed history is loading', async () => {

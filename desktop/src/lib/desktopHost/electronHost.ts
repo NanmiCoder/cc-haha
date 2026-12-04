@@ -143,6 +143,7 @@ export function createElectronHost(bridge: ElectronHostBridge): DesktopHost {
         const legacyPath = (file as File & { path?: unknown }).path
         return typeof legacyPath === 'string' ? legacyPath : ''
       },
+      readImagePreview: filePath => invoke(ELECTRON_IPC_CHANNELS.filesReadImagePreview, filePath),
     },
     events: {
       listen: (_eventName, handler) => subscribe(ELECTRON_EVENT_CHANNELS.event, handler),

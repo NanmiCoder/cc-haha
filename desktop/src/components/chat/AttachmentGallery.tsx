@@ -1,11 +1,14 @@
-import { useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { MouseEvent as ReactMouseEvent } from 'react'
 import { ChevronDown, Folder, MessageSquare, MousePointerClick, X } from 'lucide-react'
 import { useTranslation, type TranslationKey } from '../../i18n'
-import { attachmentImageSource } from '../../lib/attachmentImages'
+import { attachmentGallerySources, attachmentImageSource } from '../../lib/attachmentImages'
+import { getCachedDesktopImagePreview, readDesktopImagePreview } from '../../lib/composerAttachments'
 import { getDesktopHost } from '../../lib/desktopHost'
 import { isAbsoluteLocalPath } from '../../lib/handlePreviewLink'
 import { buildOpenWithItems, describeFileType, type OpenWithItem } from '../../lib/openWithItems'
+import { isRemoteServerMode } from '../../lib/serverModeState'
+import type { GalleryImage } from './conversationImageGallery'
 import { useOpenTargetStore } from '../../stores/openTargetStore'
 import { useUIStore } from '../../stores/uiStore'
 import { OpenWithMenu } from '@/components/composite/OpenWithMenu'
@@ -68,26 +71,50 @@ export function AttachmentGallery({ attachments, variant = 'message', onRemove }
   // A path-backed preview can fail (file moved, or outside the paths the local
   // server is allowed to serve); those attachments fall back to the file card.
   const [unloadableImageSources, setUnloadableImageSources] = useState<ReadonlySet<string>>(() => new Set())
+  const [fallbackPreviewsByPath, setFallbackPreviewsByPath] = useState<ReadonlyMap<string, string>>(() => new Map())
+  const attemptedPreviewPathsRef = useRef<Set<string>>(new Set())
+  const mountedRef = useRef(true)
   const desktopHost = getDesktopHost()
 
-  const images = useMemo(
-    () =>
-      attachments.flatMap((attachment) => {
-        if (attachment.type !== 'image') return []
-        const src = attachmentImageSource(attachment)
-        if (!src || unloadableImageSources.has(src)) return []
-        return [{ src, name: attachment.name, ...(attachment.path ? { path: attachment.path } : {}) }]
-      }),
-    [attachments, unloadableImageSources],
-  )
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  const resolveEffectiveAttachment = useCallback((attachment: AttachmentPreview): AttachmentPreview => {
+    if (attachment.type !== 'image' || attachment.previewUrl || attachment.data || !attachment.path) {
+      return attachment
+    }
+    const fallback = fallbackPreviewsByPath.get(attachment.path) ?? getCachedDesktopImagePreview(attachment.path)
+    return fallback ? { ...attachment, previewUrl: fallback } : attachment
+  }, [fallbackPreviewsByPath])
+
+  const { images, imageIndexBySlot } = useMemo(() => {
+    const nextImages: GalleryImage[] = []
+    const nextIndexBySlot = new Map<number, number>()
+    attachments.forEach((attachment, slot) => {
+      if (attachment.type !== 'image') return
+      const sources = attachmentGallerySources(resolveEffectiveAttachment(attachment))
+      if (!sources || unloadableImageSources.has(sources.src)) return
+      nextIndexBySlot.set(slot, nextImages.length)
+      nextImages.push({
+        ...sources,
+        name: attachment.name,
+        ...(attachment.path ? { path: attachment.path } : {}),
+      })
+    })
+    return { images: nextImages, imageIndexBySlot: nextIndexBySlot }
+  }, [attachments, resolveEffectiveAttachment, unloadableImageSources])
   // Keep the layout decision tied to the authored attachment set, not to
   // transient load failures. Otherwise a two-image thumbnail row jumps to a
   // large single-image layout when one source errors and falls back to a card.
   const previewableImageCount = useMemo(
     () => attachments.filter((attachment) => (
-      attachment.type === 'image' && Boolean(attachmentImageSource(attachment))
+      attachment.type === 'image' && Boolean(attachmentImageSource(resolveEffectiveAttachment(attachment)))
     )).length,
-    [attachments],
+    [attachments, resolveEffectiveAttachment],
   )
 
   const markImageUnloadable = (src: string) => {
@@ -97,6 +124,31 @@ export function AttachmentGallery({ attachments, variant = 'message', onRemove }
       next.add(src)
       return next
     })
+  }
+
+  const handleImageError = (attachment: AttachmentPreview, src: string) => {
+    markImageUnloadable(src)
+    const filePath = attachment.path
+    if (
+      desktopHost.isDesktop
+      && !isRemoteServerMode()
+      && !attachment.previewUrl
+      && !attachment.data
+      && filePath
+      && !fallbackPreviewsByPath.has(filePath)
+      && !attemptedPreviewPathsRef.current.has(filePath)
+    ) {
+      attemptedPreviewPathsRef.current.add(filePath)
+      void readDesktopImagePreview(filePath).then((previewUrl) => {
+        if (!mountedRef.current || !previewUrl) return
+        setFallbackPreviewsByPath((previous) => {
+          if (previous.get(filePath) === previewUrl) return previous
+          const next = new Map(previous)
+          next.set(filePath, previewUrl)
+          return next
+        })
+      })
+    }
   }
 
   // Past its height cap the composer tray scrolls, so a card added out of view
@@ -191,7 +243,8 @@ export function AttachmentGallery({ attachments, variant = 'message', onRemove }
           className="grid w-full max-w-[520px] grid-cols-2 gap-px overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-border)]"
         >
           {attachments.map((attachment, index) => {
-            const src = attachmentImageSource(attachment)
+            const effective = resolveEffectiveAttachment(attachment)
+            const src = attachmentImageSource(effective)
             if (!src || unloadableImageSources.has(src)) return null
             const isLastOddItem = attachments.length % 2 === 1 && index === attachments.length - 1
             const note = attachment.note?.trim()
@@ -205,7 +258,7 @@ export function AttachmentGallery({ attachments, variant = 'message', onRemove }
                   name: attachment.name,
                 })}
                 title={note || attachment.name}
-                onClick={() => setActiveImageIndex(images.findIndex((image) => image.src === src))}
+                onClick={() => setActiveImageIndex(imageIndexBySlot.get(index) ?? null)}
                 className={[
                   'group/selection min-w-0 bg-[var(--color-surface-container-low)] text-left',
                   'focus-visible:relative focus-visible:z-[1] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)]',
@@ -216,7 +269,7 @@ export function AttachmentGallery({ attachments, variant = 'message', onRemove }
                   <img
                     src={src}
                     alt=""
-                    onError={() => markImageUnloadable(src)}
+                    onError={() => handleImageError(attachment, src)}
                     className="h-full w-full object-cover transition-transform duration-150 group-hover/selection:scale-[1.015] motion-reduce:transition-none"
                   />
                   <Badge
@@ -258,7 +311,8 @@ export function AttachmentGallery({ attachments, variant = 'message', onRemove }
           : 'flex max-w-full flex-wrap justify-end gap-2'}
       >
         {attachments.map((attachment, index) => {
-          const imageSrc = attachment.type === 'image' ? attachmentImageSource(attachment) : undefined
+          const effective = resolveEffectiveAttachment(attachment)
+          const imageSrc = attachment.type === 'image' ? attachmentImageSource(effective) : undefined
 
           if (imageSrc && !unloadableImageSources.has(imageSrc)) {
             const src = imageSrc
@@ -272,7 +326,7 @@ export function AttachmentGallery({ attachments, variant = 'message', onRemove }
                 <button
                   type="button"
                   aria-label={t('attachments.open', { name: attachment.name })}
-                  onClick={() => setActiveImageIndex(images.findIndex((image) => image.src === src))}
+                  onClick={() => setActiveImageIndex(imageIndexBySlot.get(index) ?? null)}
                   className={
                     isComposer
                       ? 'relative overflow-hidden rounded-[var(--radius-card-inner)] bg-[var(--color-surface-container-low)] after:pointer-events-none after:absolute after:inset-0 after:rounded-[var(--radius-card-inner)] after:ring-1 after:ring-inset after:ring-[var(--color-border)]'
@@ -282,7 +336,7 @@ export function AttachmentGallery({ attachments, variant = 'message', onRemove }
                   <img
                     src={src}
                     alt={attachment.name}
-                    onError={() => markImageUnloadable(src)}
+                    onError={() => handleImageError(attachment, src)}
                     className={
                       isComposer
                         ? 'h-16 w-16 object-cover'

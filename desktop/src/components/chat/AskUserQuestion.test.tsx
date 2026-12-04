@@ -27,6 +27,7 @@ vi.mock('../../api/sessions', () => ({
 }))
 
 import { AskUserQuestion } from './AskUserQuestion'
+import { browserHost } from '@/lib/desktopHost/browserHost'
 import { getDesktopHost } from '../../lib/desktopHost'
 import { useChatStore, type PerSessionState } from '../../stores/chatStore'
 import { useSettingsStore } from '../../stores/settingsStore'
@@ -697,6 +698,44 @@ describe('AskUserQuestion', () => {
       expect(screen.getByText('Option 2 (See screenshot)')).toBeTruthy()
       expect(screen.queryByText(/Attached images:/)).toBeNull()
       expect(screen.getByAltText('paste-shot.png')).toBeTruthy()
+    })
+
+    // The question card shares the composer's attachment entry points, so a
+    // path-only desktop image must preview here too instead of becoming a chip.
+    it('previews a path-only desktop image attached to a question', async () => {
+      const readImagePreview = vi.fn().mockResolvedValue('data:image/png;base64,REMOTE')
+      window.desktopHost = {
+        ...browserHost,
+        kind: 'electron',
+        isDesktop: true,
+        files: {
+          ...browserHost.files,
+          getPathForFile: () => 'E:\\Tool\\Temp\\question-shot.png',
+          readImagePreview,
+        },
+      }
+
+      try {
+        render(<AskUserQuestion toolUseId="tool-1" input={SINGLE_INPUT} />)
+        const textarea = screen.getByPlaceholderText('Type your answer...')
+        const pngFile = new File(['png-bytes'], 'question-shot.png', { type: 'image/png' })
+
+        fireEvent.paste(textarea, {
+          clipboardData: {
+            files: [pngFile],
+            items: [{ kind: 'file', getAsFile: () => pngFile }],
+          },
+        })
+
+        await waitFor(() => {
+          expect(screen.getByAltText('question-shot.png')).toBeTruthy()
+        })
+        expect(screen.getByAltText('question-shot.png').getAttribute('src'))
+          .toBe('data:image/png;base64,REMOTE')
+        expect(readImagePreview).toHaveBeenCalledWith('E:\\Tool\\Temp\\question-shot.png')
+      } finally {
+        Reflect.deleteProperty(window, 'desktopHost')
+      }
     })
 
     it('supports uploading an image via file input and submitting an image-only answer', async () => {

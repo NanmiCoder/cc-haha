@@ -2,6 +2,8 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { agentsApi } from '@/api/agents'
 import { composerReferencesApi } from '@/api/composerReferences'
+import { clearDesktopImagePreviewCache } from '@/lib/composerAttachments'
+import { browserHost } from '@/lib/desktopHost/browserHost'
 import { useChatStore } from '../../stores/chatStore'
 import { useSessionStore } from '../../stores/sessionStore'
 import { useSettingsStore } from '../../stores/settingsStore'
@@ -49,6 +51,8 @@ describe('UserMessageEditor', () => {
 
   afterEach(() => {
     vi.restoreAllMocks()
+    clearDesktopImagePreviewCache()
+    Reflect.deleteProperty(window, 'desktopHost')
     useSettingsStore.setState({ locale: 'en', chatSendBehavior: 'enter' })
     useSessionStore.setState({ sessions: [] })
   })
@@ -356,5 +360,34 @@ describe('UserMessageEditor', () => {
 
       expect(screen.queryByRole('option', { name: /^\/model/ })).toBeNull()
     })
+  })
+
+  it('fills a desktop thumbnail when inline-editing a message with a path-only image outside home', async () => {
+    const readImagePreview = vi.fn().mockResolvedValue('data:image/png;base64,INLINE_EDIT_THUMB')
+    window.desktopHost = {
+      ...browserHost,
+      kind: 'electron',
+      isDesktop: true,
+      files: { ...browserHost.files, readImagePreview },
+    }
+
+    renderEditor({
+      initialDraft: {
+        text: 'Check screenshot',
+        attachments: [{
+          id: 'img-1',
+          type: 'image',
+          name: 'PixPin_1.png',
+          path: 'E:\\Program Files\\PixPin\\Temp\\PixPin_1.png',
+          sendable: true,
+        }],
+        sessionReferences: [],
+      },
+    })
+
+    await waitFor(() => {
+      expect(screen.getByAltText('PixPin_1.png').getAttribute('src')).toBe('data:image/png;base64,INLINE_EDIT_THUMB')
+    })
+    expect(readImagePreview).toHaveBeenCalledWith('E:\\Program Files\\PixPin\\Temp\\PixPin_1.png')
   })
 })

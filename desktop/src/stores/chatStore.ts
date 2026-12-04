@@ -74,6 +74,11 @@ import type {
   SlashCommandOption,
   SlashCommandSource,
 } from '../types/slashCommand'
+import { getCachedDesktopImagePreview } from '../lib/composerAttachments'
+
+export type DisplayAttachmentRef = AttachmentRef & {
+  previewUrl?: string
+}
 
 type ConnectionState = 'disconnected' | 'connecting' | 'connected' | 'reconnecting'
 
@@ -130,7 +135,7 @@ export type QueuedUserMessage = {
   content: string
   attachments?: AttachmentRef[]
   displayContent: string
-  displayAttachments?: AttachmentRef[]
+  displayAttachments?: DisplayAttachmentRef[]
   createdAt: number
 }
 
@@ -566,7 +571,7 @@ type ChatStore = {
     sessionId: string,
     content: string,
     attachments?: AttachmentRef[],
-    options?: { sessionReferences?: Array<{ sessionId: string }>; displayContent?: string; displayAttachments?: AttachmentRef[]; hideDisplayContent?: boolean },
+    options?: { sessionReferences?: Array<{ sessionId: string }>; displayContent?: string; displayAttachments?: DisplayAttachmentRef[]; hideDisplayContent?: boolean },
   ) => boolean
   respondToPermission: (
     sessionId: string,
@@ -3769,24 +3774,32 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         ? ''
         : options?.displayContent?.trim() || content.trim()
     const modelFacingContent = buildModelContent(content, attachments)
-    const visibleAttachments = options?.displayAttachments ?? attachments
+    const visibleAttachments: DisplayAttachmentRef[] | undefined = options?.displayAttachments ?? attachments
     const uiAttachments: UIAttachment[] | undefined =
       visibleAttachments && visibleAttachments.length > 0
-        ? visibleAttachments.map((a) => ({
-            type: a.type,
-            name: a.name || a.path || a.mimeType || a.type,
-            path: a.path,
-            data: a.data,
-            mimeType: a.mimeType,
-            lineStart: a.lineStart,
-            lineEnd: a.lineEnd,
-            diffSide: a.diffSide,
-            hunkId: a.hunkId,
-            note: a.note,
-            quote: a.quote,
-            referenceKind: a.referenceKind,
-            selectionNumber: a.selectionNumber,
-          }))
+        ? visibleAttachments.map((a) => {
+            const previewUrl = a.previewUrl ?? (
+              a.type === 'image' && !a.data && a.path
+                ? getCachedDesktopImagePreview(a.path)
+                : undefined
+            )
+            return {
+              type: a.type,
+              name: a.name || a.path || a.mimeType || a.type,
+              path: a.path,
+              data: a.data,
+              ...(previewUrl ? { previewUrl } : {}),
+              mimeType: a.mimeType,
+              lineStart: a.lineStart,
+              lineEnd: a.lineEnd,
+              diffSide: a.diffSide,
+              hunkId: a.hunkId,
+              note: a.note,
+              quote: a.quote,
+              referenceKind: a.referenceKind,
+              selectionNumber: a.selectionNumber,
+            }
+          })
         : undefined
 
     const taskStore = useCLITaskStore.getState()
@@ -8769,7 +8782,7 @@ function appendOptimisticQueuedUserMessage(
 ): UIMessage[] {
   const displayContent = message.displayContent.trim()
   const modelContent = message.content.trim()
-  const attachments = mapQueuedDisplayAttachments(message.displayAttachments)
+  const attachments = mapQueuedDisplayAttachments(message.displayAttachments ?? message.attachments)
   if (!displayContent && !attachments) return messages
 
   return [
@@ -8787,24 +8800,32 @@ function appendOptimisticQueuedUserMessage(
   ]
 }
 
-function mapQueuedDisplayAttachments(attachments?: AttachmentRef[]): UIAttachment[] | undefined {
+function mapQueuedDisplayAttachments(attachments?: DisplayAttachmentRef[]): UIAttachment[] | undefined {
   if (!attachments?.length) return undefined
-  return attachments.map((attachment) => ({
-    type: attachment.type,
-    name: attachment.name || attachment.path || attachment.mimeType || attachment.type,
-    path: attachment.path,
-    data: attachment.data,
-    mimeType: attachment.mimeType,
-    isDirectory: attachment.isDirectory,
-    lineStart: attachment.lineStart,
-    lineEnd: attachment.lineEnd,
-    diffSide: attachment.diffSide,
-    hunkId: attachment.hunkId,
-    note: attachment.note,
-    quote: attachment.quote,
-    referenceKind: attachment.referenceKind,
-    selectionNumber: attachment.selectionNumber,
-  }))
+  return attachments.map((attachment) => {
+    const previewUrl = attachment.previewUrl ?? (
+      attachment.type === 'image' && !attachment.data && attachment.path
+        ? getCachedDesktopImagePreview(attachment.path)
+        : undefined
+    )
+    return {
+      type: attachment.type,
+      name: attachment.name || attachment.path || attachment.mimeType || attachment.type,
+      path: attachment.path,
+      data: attachment.data,
+      ...(previewUrl ? { previewUrl } : {}),
+      mimeType: attachment.mimeType,
+      isDirectory: attachment.isDirectory,
+      lineStart: attachment.lineStart,
+      lineEnd: attachment.lineEnd,
+      diffSide: attachment.diffSide,
+      hunkId: attachment.hunkId,
+      note: attachment.note,
+      quote: attachment.quote,
+      referenceKind: attachment.referenceKind,
+      selectionNumber: attachment.selectionNumber,
+    }
+  })
 }
 
 function findCurrentTurnUserMessageIndex(

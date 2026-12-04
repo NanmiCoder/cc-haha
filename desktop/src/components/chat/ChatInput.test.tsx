@@ -12,6 +12,7 @@ import { withAgentTeamRequest } from '@/lib/agentTeamRequest'
 import { withBrowserUseRequest } from '@/lib/browserUseRequest'
 import { COMPUTER_USE_ENABLE_REQUEST } from '@/lib/computerUseEnable'
 import { AGENT_TEAMS_NOTICE_STORAGE_KEY, dismissAgentTeamsNotice } from '@/lib/agentTeamsNotice'
+import { clearDesktopImagePreviewCache } from '@/lib/composerAttachments'
 import { readRecentSkills, RECENT_SKILLS_STORAGE_KEY } from '@/lib/recentSkills'
 import { act, StrictMode } from 'react'
 
@@ -717,6 +718,89 @@ describe('ChatInput file mentions', () => {
         expect.objectContaining({ type: 'image', path: '/repo/shot.png', mimeType: 'image/png' }),
       ],
     }))
+  })
+
+  // History attachments carry no thumbnail; restoring one must not fall back to
+  // the server path (403 outside `$HOME`) and turn into a filename chip.
+  it('fills a desktop thumbnail for a path-only image restored from an edit fallback', async () => {
+    const previousHost = window.desktopHost
+    const readImagePreview = vi.fn().mockResolvedValue('data:image/png;base64,PREVIEW')
+    window.desktopHost = {
+      ...browserHost,
+      ...(previousHost ?? {}),
+      kind: 'electron',
+      isDesktop: true,
+      files: { ...(previousHost ?? browserHost).files, readImagePreview },
+    }
+    try {
+      render(<ChatInput compact />)
+      act(() => useChatStore.getState().queueComposerPrefill(sessionId, {
+        text: 'edited prompt',
+        attachments: [{ type: 'image', name: 'shot.png', path: 'E:\\Tool\\Temp\\shot.png', mimeType: 'image/png' }],
+      }))
+
+      await waitFor(() => {
+        expect(screen.getByAltText('shot.png')).toHaveAttribute('src', 'data:image/png;base64,PREVIEW')
+      })
+      expect(readImagePreview).toHaveBeenCalledWith('E:\\Tool\\Temp\\shot.png')
+
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+      expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, expect.objectContaining({
+        content: expect.stringContaining('edited prompt'),
+        attachments: [expect.not.objectContaining({ previewUrl: expect.anything() })],
+      }))
+      const sentMessage = useChatStore.getState().sessions[sessionId]?.messages.findLast((m) => m.type === 'user_text')
+      expect(sentMessage?.type === 'user_text' ? sentMessage.attachments?.[0] : undefined).toEqual(
+        expect.objectContaining({
+          type: 'image',
+          path: 'E:\\Tool\\Temp\\shot.png',
+          previewUrl: 'data:image/png;base64,PREVIEW',
+        }),
+      )
+    } finally {
+      clearDesktopImagePreviewCache()
+      window.desktopHost = previousHost
+    }
+  })
+
+  it('retains a delayed prefill thumbnail in composerDraft when switching tabs before IPC finishes', async () => {
+    const previousHost = window.desktopHost
+    let resolvePreview!: (value: string | null) => void
+    const readImagePreview = vi.fn(() => new Promise<string | null>((resolve) => {
+      resolvePreview = resolve
+    }))
+    window.desktopHost = {
+      ...browserHost,
+      ...(previousHost ?? {}),
+      kind: 'electron',
+      isDesktop: true,
+      files: { ...(previousHost ?? browserHost).files, readImagePreview },
+    }
+    const otherTabId = 'session-other'
+    try {
+      useTabStore.getState().openTab(otherTabId, 'Other')
+      useTabStore.getState().setActiveTab(sessionId)
+      render(<ChatInput compact />)
+
+      act(() => useChatStore.getState().queueComposerPrefill(sessionId, {
+        text: 'draft prompt',
+        attachments: [{ type: 'image', name: 'delayed.png', path: 'E:\\Tool\\Temp\\delayed.png', mimeType: 'image/png' }],
+      }))
+
+      // Switch away before the desktop host finishes decoding the thumbnail.
+      act(() => useTabStore.getState().setActiveTab(otherTabId))
+      await act(async () => {
+        resolvePreview('data:image/png;base64,DELAYED_THUMB')
+      })
+
+      act(() => useTabStore.getState().setActiveTab(sessionId))
+      await waitFor(() => {
+        expect(screen.getByAltText('delayed.png')).toHaveAttribute('src', 'data:image/png;base64,DELAYED_THUMB')
+      })
+    } finally {
+      clearDesktopImagePreviewCache()
+      window.desktopHost = previousHost
+    }
   })
 
   it('restores removable workspace and session references from an edit fallback', async () => {

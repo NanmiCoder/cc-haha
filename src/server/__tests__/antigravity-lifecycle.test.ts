@@ -59,7 +59,11 @@ if (args[0] === 'acp' && args.includes('--login')) {
     process.exit(1)
   }
   if (state.loginDelayMs) {
-    await new Promise(resolve => setTimeout(resolve, state.loginDelayMs))
+    const delayMs = state.loginDelayMs
+    state.loginDelayMs = 0
+    writeState(state)
+    log({ loginEnteredDelay: true })
+    await new Promise(resolve => setTimeout(resolve, delayMs))
   }
   const authUrl = 'https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=test&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&state=test-state-123'
   process.stdout.write('Open this link in a browser to log in with Google:\n\n  ' + authUrl + '\n\nThen paste the authorization code:\n')
@@ -108,7 +112,11 @@ if (args[0] === 'acp') {
     }
     if (rpc.method === 'session/new') {
       if (state.sessionNewDelayMs) {
-        await new Promise(resolve => setTimeout(resolve, state.sessionNewDelayMs))
+        const delayMs = state.sessionNewDelayMs
+        state.sessionNewDelayMs = 0
+        writeState(state)
+        log({ sessionNewEnteredDelay: true })
+        await new Promise(resolve => setTimeout(resolve, delayMs))
       }
       if (!state.signedIn) {
         send({ id: rpc.id, error: { code: -32000, message: 'Sign in required' } })
@@ -416,10 +424,9 @@ describe('Antigravity CLI update, login, and logout lifecycle', () => {
     }
 
     // Verify overlapping startAntigravityLogin supersedes earlier slow startup cleanly
-    await writeFile(fake.stateFile, JSON.stringify({ version: '1.5.20', signedIn: false, loginDelayMs: 250 }), 'utf8')
+    await writeFile(fake.stateFile, JSON.stringify({ version: '1.5.20', signedIn: false, loginDelayMs: 600 }), 'utf8')
     const firstStart = startAntigravityLogin()
-    await new Promise(resolve => setTimeout(resolve, 40))
-    await writeFile(fake.stateFile, JSON.stringify({ version: '1.5.20', signedIn: false, loginDelayMs: 0 }), 'utf8')
+    await waitForFakeEvent(fake.logFile, '"loginEnteredDelay":true')
     const secondStart = await startAntigravityLogin()
     await expect(firstStart).rejects.toThrow(/superseded/i)
 
@@ -430,11 +437,10 @@ describe('Antigravity CLI update, login, and logout lifecycle', () => {
   test('in-flight discovery started before logout cannot overwrite signed-out state back to ready', async () => {
     const fake = await installFakeAgy(sandboxDir, { version: '1.5.20', signedIn: true })
     process.env.PATH = `${fake.binDir}:/usr/bin:/bin`
-    await writeFile(fake.stateFile, JSON.stringify({ version: '1.5.20', signedIn: true, sessionNewDelayMs: 250 }), 'utf8')
+    await writeFile(fake.stateFile, JSON.stringify({ version: '1.5.20', signedIn: true, sessionNewDelayMs: 600 }), 'utf8')
 
     const slowDiscover = discoverAntigravity()
-    await new Promise(resolve => setTimeout(resolve, 40))
-    await writeFile(fake.stateFile, JSON.stringify({ version: '1.5.20', signedIn: true, sessionNewDelayMs: 0 }), 'utf8')
+    await waitForFakeEvent(fake.logFile, '"sessionNewEnteredDelay":true')
 
     const loggedOut = await logoutAntigravity()
     expect(loggedOut.status).toBe('login_required')
@@ -443,3 +449,13 @@ describe('Antigravity CLI update, login, and logout lifecycle', () => {
     expect(afterSlow.status).toBe('login_required')
   })
 })
+
+async function waitForFakeEvent(logFile: string, needle: string, timeoutMs = 5_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const text = await readFile(logFile, 'utf8').catch(() => '')
+    if (text.includes(needle)) return
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  throw new Error(`Timed out waiting for ${needle} in ${logFile}`)
+}

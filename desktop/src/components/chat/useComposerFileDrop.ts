@@ -4,6 +4,7 @@ import {
   dataTransferHasFiles,
   dataTransferToComposerAttachments,
   pathsToComposerAttachments,
+  withDesktopImagePreviews,
   type ComposerAttachment,
 } from '../../lib/composerAttachments'
 
@@ -73,7 +74,7 @@ export function useComposerFileDrop({
     let unlisten: (() => void) | undefined
 
     void host.webview
-      .onDragDropEvent((event) => {
+      .onDragDropEvent(async (event) => {
         if (disposed) return
 
         const payload = (event as DesktopDragDropEvent).payload
@@ -93,7 +94,8 @@ export function useComposerFileDrop({
         setIsDragActive(false)
         if (disabledRef.current || !isInside) return
 
-        const attachments = pathsToComposerAttachments(payload.paths)
+        const attachments = await withDesktopImagePreviews(pathsToComposerAttachments(payload.paths))
+        if (disposed || disabledRef.current) return
         if (attachments.length > 0) onAttachmentsRef.current(attachments)
       })
       .then((nextUnlisten) => {
