@@ -9,6 +9,8 @@ export type ModelContextInputs = Record<ModelSlot, string>
 export const MODEL_CONTEXT_WINDOW_MIN = 16000
 export const MODEL_CONTEXT_WINDOW_MAX = 10000000
 export const MODEL_1M_CONTEXT_WINDOW = 1000000
+export const AUTO_COMPACT_PERCENT_MIN = 10
+export const AUTO_COMPACT_PERCENT_MAX = 100
 
 export function parseAutoCompactWindowInput(value: string): number | undefined {
   const trimmed = value.trim()
@@ -25,6 +27,24 @@ export function getAutoCompactWindowErrorKey(value: string): 'number' | 'range' 
   const parsed = Number(trimmed)
   if (!Number.isInteger(parsed)) return 'number'
   if (parsed < MODEL_CONTEXT_WINDOW_MIN || parsed > MODEL_CONTEXT_WINDOW_MAX) return 'range'
+  return null
+}
+
+export function parseAutoCompactPercentInput(value: string): number | undefined {
+  const trimmed = value.trim()
+  if (!trimmed) return undefined
+  const parsed = Number(trimmed)
+  if (!Number.isInteger(parsed)) return undefined
+  if (parsed < AUTO_COMPACT_PERCENT_MIN || parsed > AUTO_COMPACT_PERCENT_MAX) return undefined
+  return parsed
+}
+
+export function getAutoCompactPercentErrorKey(value: string): 'number' | 'range' | null {
+  const trimmed = value.trim()
+  if (!trimmed) return null
+  const parsed = Number(trimmed)
+  if (!Number.isInteger(parsed)) return 'number'
+  if (parsed < AUTO_COMPACT_PERCENT_MIN || parsed > AUTO_COMPACT_PERCENT_MAX) return 'range'
   return null
 }
 

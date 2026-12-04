@@ -100,7 +100,7 @@ export function validateRemoteSettingsPatch(input: Record<string, unknown>): boo
 export function projectRemoteProvider(provider: SavedProvider) {
   const publicKeys = [
     'id', 'presetId', 'name', 'authStrategy', 'baseUrl', 'apiFormat', 'runtimeKind', 'models',
-    'model1mSupport', 'autoCompactWindow', 'modelContextWindows', 'toolSearchEnabled',
+    'model1mSupport', 'autoCompactWindow', 'autoCompactPercent', 'modelContextWindows', 'toolSearchEnabled',
     'disableExperimentalBetas', 'supportsNestedToolResultMedia', 'notes',
   ] as const
   return {

@@ -134,6 +134,7 @@ export type SavedProvider = {
   models: ModelMapping
   model1mSupport?: Model1mSupport
   autoCompactWindow?: number
+  autoCompactPercent?: number
   modelContextWindows?: ModelContextWindows
   modelMaxOutputTokens?: Record<string, number>
   toolSearchEnabled?: boolean
@@ -156,6 +157,7 @@ export type CreateProviderInput = {
   models: ModelMapping
   model1mSupport?: Model1mSupport
   autoCompactWindow?: number
+  autoCompactPercent?: number
   modelContextWindows?: ModelContextWindows
   modelMaxOutputTokens?: Record<string, number>
   toolSearchEnabled?: boolean
@@ -177,6 +179,7 @@ export type UpdateProviderInput = {
   models?: ModelMapping
   model1mSupport?: Model1mSupport | null
   autoCompactWindow?: number | null
+  autoCompactPercent?: number | null
   modelContextWindows?: ModelContextWindows | null
   modelMaxOutputTokens?: Record<string, number> | null
   toolSearchEnabled?: boolean
