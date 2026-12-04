@@ -695,7 +695,7 @@ test('explicit push test reports notConfigured and failures without credentials'
   void broken.stop(); void invalid.stop()
 })
 
-test('a changed public address goes to remotely paired phones that do not pull from the old one, signed per pairing', async () => {
+test('a changed public address goes quietly to remotely paired phones that do not pull from the old one, signed per pairing', async () => {
   const f = relayFixture()
   f.service.register(input({ provider: 'expo', token: expoToken, hostId: 'host-on-phone-a', hostName: 'Studio Mac' }), { remoteDeviceId: 'phone-a' })
   f.service.register(input({ provider: 'expo', token: 'ExponentPushToken[fixture-device-b]', hostId: 'host-on-phone-b' }), { remoteDeviceId: 'phone-revoked' })
@@ -707,7 +707,74 @@ test('a changed public address goes to remotely paired phones that do not pull f
     payload: {
       title: '电脑地址已更新 · cc-haha', body: 'Studio Mac重新建立了外出连接，打开 App 会自动换到新地址。',
       data: { hostId: 'host-on-phone-a', eventType: 'hostUrl', url: 'https://new-name.trycloudflare.com', mac: 'mac-for-phone-a' },
-      categoryId: 'cchahaResult', sound: 'default', priority: 'high', ttl: 300,
+      categoryId: 'cchahaResult', priority: 'default', ttl: 300,
     },
   }])
+})
+
+test('direct APNs address changes omit sound and set a per-host collapseId', async () => {
+  const f = fixture()
+  f.service.register(input({ hostId: 'host-direct' }), { remoteDeviceId: 'phone-a' })
+  await f.service.notifyAddressChanged('https://new-name.trycloudflare.com', id => id === 'phone-a' ? 'mac-direct' : undefined)
+  expect(f.sent).toHaveLength(1)
+  expect(f.sent[0]).toMatchObject({
+    platform: 'ios',
+    kind: 'notification',
+    collapseId: 'host-url-host-direct',
+    payload: {
+      aps: {
+        alert: { title: '电脑地址已更新 · cc-haha', body: '电脑重新建立了外出连接，打开 App 会自动换到新地址。' },
+        category: 'cchahaResult',
+      },
+      hostId: 'host-direct',
+      eventType: 'hostUrl',
+      url: 'https://new-name.trycloudflare.com',
+      mac: 'mac-direct',
+    },
+  })
+  expect((f.sent[0]!.payload as { aps: Record<string, unknown> }).aps.sound).toBeUndefined()
+})
+
+test('rapid address changes coalesce within cooldown and drop if cancelled before delivery', async () => {
+  const directory = mkdtempSync(path.join(tmpdir(), 'mobile-push-cooldown-'))
+  cleanups.push(() => rmSync(directory, { recursive: true, force: true }))
+  const sent: PushDelivery[] = []
+  let now = Date.parse('2026-10-24T04:00:00Z')
+  const service = new MobilePushService({
+    directory,
+    now: () => now,
+    addressChangeCooldownMs: 40,
+    transport: { configured: (_p, provider) => provider === 'expo', send: async d => { sent.push(d); return 'sent' } },
+    activities: () => [],
+    summary: async () => null,
+  })
+  cleanups.push(() => { void service.stop() })
+  service.register(input({ provider: 'expo', token: expoToken, hostId: 'host-a' }), { remoteDeviceId: 'phone-a' })
+
+  await service.notifyAddressChanged('https://url-1.trycloudflare.com', () => 'mac-1', () => true)
+  expect(sent.map(d => (d.payload as { data: { url: string } }).data.url)).toEqual(['https://url-1.trycloudflare.com'])
+
+  // Rapid subsequent changes within cooldown coalesce so only the latest URL is sent after cooldown.
+  now += 10
+  await service.notifyAddressChanged('https://url-2.trycloudflare.com', () => 'mac-2', () => true)
+  now += 10
+  await service.notifyAddressChanged('https://url-3.trycloudflare.com', () => 'mac-3', () => true)
+  expect(sent).toHaveLength(1)
+
+  now += 40
+  await new Promise(resolve => setTimeout(resolve, 60))
+  expect(sent.map(d => (d.payload as { data: { url: string } }).data.url)).toEqual([
+    'https://url-1.trycloudflare.com',
+    'https://url-3.trycloudflare.com',
+  ])
+
+  // A pending change cancelled when the gateway disables is never sent.
+  now += 5
+  let live = true
+  await service.notifyAddressChanged('https://url-4.trycloudflare.com', () => 'mac-4', () => live)
+  live = false
+  service.cancelPendingAddressChange()
+  now += 50
+  await new Promise(resolve => setTimeout(resolve, 60))
+  expect(sent).toHaveLength(2)
 })

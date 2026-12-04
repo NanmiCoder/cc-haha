@@ -32,16 +32,18 @@ const validDelivery = (value: unknown) => record(value) && Object.keys(value).ev
   (value.liveActivity === undefined || value.liveActivity === 'running' || value.liveActivity === 'decisions') && (value.showCommand === undefined || typeof value.showCommand === 'boolean')
 const androidChannel = (delivery: PushDeliveryOptions | undefined, event: 'decision' | 'completed' | 'error') => delivery?.channels === 'split' ? event === 'decision' ? 'cc-haha-decisions' : event === 'completed' ? 'cc-haha-completed' : 'cc-haha-errors' : 'cc-haha'
 const time = (value: unknown) => typeof value === 'string' && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value)
-type Alert = { title: string; body: string; category: 'cchahaTool' | 'cchahaDecision' | 'cchahaResult'; channel: string; timeSensitive: boolean; data: Record<string, string> }
+type Alert = { title: string; body: string; category: 'cchahaTool' | 'cchahaDecision' | 'cchahaResult'; channel: string; timeSensitive: boolean; silent?: boolean; data: Record<string, string> }
+/** Minimum gap between address-change alerts so unstable tunnels coalesce instead of spamming the lock screen. */
+const DEFAULT_ADDRESS_CHANGE_COOLDOWN_MS = 10 * 60_000
 /** One alert, in the wire format of the registration's provider. */
 function alertPayload(row: Pick<Registration, 'platform' | 'provider'>, alert: Alert): Record<string, unknown> {
-  const { title, category, channel, data } = alert
+  const { title, category, channel, data, silent } = alert
   // Expo and APNs both cap the whole payload at 4 KB.
   const body = alert.body.slice(0, 1000)
-  if (row.provider === 'expo') return { title, body, data, categoryId: category, sound: 'default', priority: 'high', ttl: 300, ...(row.platform === 'ios' ? alert.timeSensitive ? { interruptionLevel: 'time-sensitive' } : {} : { channelId: channel }) }
+  if (row.provider === 'expo') return { title, body, data, categoryId: category, ...(silent ? { priority: 'default' } : { sound: 'default', priority: 'high' }), ttl: 300, ...(row.platform === 'ios' ? alert.timeSensitive ? { interruptionLevel: 'time-sensitive' } : {} : { channelId: channel }) }
   if (row.provider === 'desktop') return { title, body, data, category, channelId: channel }
-  if (row.platform === 'ios') return { aps: { alert: { title, body }, sound: 'default', category, ...(alert.timeSensitive ? { 'interruption-level': 'time-sensitive' } : {}) }, ...data }
-  return { notification: { title, body }, data, android: { priority: 'high', notification: { channel_id: channel } } }
+  if (row.platform === 'ios') return { aps: { alert: { title, body }, ...(silent ? {} : { sound: 'default' }), category, ...(alert.timeSensitive ? { 'interruption-level': 'time-sensitive' } : {}) }, ...data }
+  return { notification: { title, body }, data, android: { priority: silent ? 'normal' : 'high', notification: { channel_id: channel } } }
 }
 
 export function validatePushInput(value: unknown): value is PushInput {
@@ -96,6 +98,10 @@ export class MobilePushService {
   private liveDeliveredAt = new Map<string, number>()
   private retries = new Map<string, { signature: string; event: 'decision' | 'completed' | 'error' | 'activity'; attempts: number; nextAt: number; activity: MobileActivity }>()
   private timer?: ReturnType<typeof setInterval>
+  private addressChangeTimer?: ReturnType<typeof setTimeout>
+  private lastAddressNotifiedAt?: number
+  private lastAddressNotifiedUrl?: string
+  private pendingAddressChange?: { url: string; sign: (remoteDeviceId: string) => string | undefined; isCurrent?: () => boolean }
   /** One in-flight pass per lane; see `tick`. */
   private lanes: Record<Lane, { ticking: boolean; done?: Promise<void>; finish?: () => void }> = { pull: { ticking: false }, relay: { ticking: false } }
   private generation = 0
@@ -105,7 +111,7 @@ export class MobilePushService {
   /** The latest Expo send failed; the phones relying on it are told, cleared by the next success. */
   private expoError?: string
   private readonly file: string
-  constructor(private deps: { transport: PushTransport; pull?: (token: string, ack: string | undefined, signal: AbortSignal) => Promise<PulledNotification[]>; activities(): MobileActivity[] | Promise<MobileActivity[]>; summary(id: string): Promise<{ title?: string } | null>; directory?: string; now?: () => number }) {
+  constructor(private deps: { transport: PushTransport; pull?: (token: string, ack: string | undefined, signal: AbortSignal) => Promise<PulledNotification[]>; activities(): MobileActivity[] | Promise<MobileActivity[]>; summary(id: string): Promise<{ title?: string } | null>; directory?: string; now?: () => number; addressChangeCooldownMs?: number }) {
     this.file = path.join(deps.directory ?? path.join(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'cc-haha'), 'mobile-push.json')
   }
   private signature(activity: MobileActivity) { return `${activity.activityState}:${activity.requestId ?? ''}:${Boolean(activity.stalled)}:${activity.terminalOutcome ?? ''}:${activity.completedAt ?? ''}` }
@@ -216,21 +222,71 @@ export class MobilePushService {
    * phones can't reach the old one, so the new address goes out through every
    * push path that doesn't depend on it, signed for each pairing (`sign`). The
    * `desktop` provider is skipped: those phones pull from the old address.
+   *
+   * Rapid verified restarts coalesce within `addressChangeCooldownMs` so an
+   * unstable network does not spam lock-screen alerts; only the latest live
+   * address is delivered once the cooldown expires.
    */
-  async notifyAddressChanged(url: string, sign: (remoteDeviceId: string) => string | undefined) {
+  async notifyAddressChanged(
+    url: string,
+    sign: (remoteDeviceId: string) => string | undefined,
+    isCurrent?: () => boolean,
+  ) {
+    if (isCurrent && !isCurrent()) return
+    const cooldownMs = this.deps.addressChangeCooldownMs ?? DEFAULT_ADDRESS_CHANGE_COOLDOWN_MS
+    const now = this.now()
+    if (this.lastAddressNotifiedUrl === url && this.lastAddressNotifiedAt !== undefined && now - this.lastAddressNotifiedAt < cooldownMs) {
+      return
+    }
+    if (cooldownMs > 0 && this.lastAddressNotifiedAt !== undefined) {
+      const remaining = this.lastAddressNotifiedAt + cooldownMs - now
+      if (remaining > 0) {
+        this.pendingAddressChange = { url, sign, isCurrent }
+        if (!this.addressChangeTimer) {
+          const generation = this.generation
+          this.addressChangeTimer = setTimeout(() => {
+            this.addressChangeTimer = undefined
+            const pending = this.pendingAddressChange
+            this.pendingAddressChange = undefined
+            if (!pending || generation !== this.generation) return
+            if (pending.isCurrent && !pending.isCurrent()) return
+            if (pending.url === this.lastAddressNotifiedUrl) return
+            void this.deliverAddressChanged(pending.url, pending.sign).catch(() => {})
+          }, remaining)
+          this.addressChangeTimer.unref?.()
+        }
+        return
+      }
+    }
+    this.cancelPendingAddressChange()
+    await this.deliverAddressChanged(url, sign)
+  }
+  /** Drop any deferred trailing address-change alert (e.g. when the gateway is disabled or stopped). */
+  cancelPendingAddressChange() {
+    if (this.addressChangeTimer) clearTimeout(this.addressChangeTimer)
+    this.addressChangeTimer = undefined
+    this.pendingAddressChange = undefined
+  }
+  private async deliverAddressChanged(url: string, sign: (remoteDeviceId: string) => string | undefined) {
     this.load()
     const rows = this.stored!.registrations.filter(row => row.kind === 'notification' && row.provider !== 'desktop' && row.owner.startsWith('remote:') && row.expiresAt > this.now() && this.configured(row))
     let changed = false
+    let attempted = false
     for (const row of rows) {
       const mac = sign(row.owner.slice('remote:'.length))
       if (!mac) continue
+      attempted = true
       const name = row.hostName?.trim() || '电脑'
-      const payload = alertPayload(row, { title: '电脑地址已更新 · cc-haha', body: `${name}重新建立了外出连接，打开 App 会自动换到新地址。`, category: 'cchahaResult', channel: androidChannel(row.delivery, 'completed'), timeSensitive: false, data: { hostId: row.hostId, eventType: 'hostUrl', url, mac } })
+      const payload = alertPayload(row, { title: '电脑地址已更新 · cc-haha', body: `${name}重新建立了外出连接，打开 App 会自动换到新地址。`, category: 'cchahaResult', channel: androidChannel(row.delivery, 'completed'), timeSensitive: false, silent: true, data: { hostId: row.hostId, eventType: 'hostUrl', url, mac } })
       try {
-        const result = await this.deps.transport.send({ platform: row.platform, kind: 'notification', ...(row.provider ? { provider: row.provider } : {}), token: this.decrypt(row.encryptedToken), payload } satisfies PushDelivery)
+        const result = await this.deps.transport.send({ platform: row.platform, kind: 'notification', ...(row.provider ? { provider: row.provider } : {}), ...(row.platform === 'ios' && !row.provider ? { collapseId: `host-url-${row.hostId}` } : {}), token: this.decrypt(row.encryptedToken), payload } satisfies PushDelivery)
         this.recordExpo(row)
         if (result === 'invalidToken') { this.stored!.registrations = this.stored!.registrations.filter(item => item !== row); this.previous.delete(row.id); changed = true }
       } catch (error) { this.recordExpo(row, error) }
+    }
+    if (attempted) {
+      this.lastAddressNotifiedAt = this.now()
+      this.lastAddressNotifiedUrl = url
     }
     if (changed) this.persist()
   }
@@ -256,7 +312,7 @@ export class MobilePushService {
     this.timer = setInterval(() => { void this.tick() }, 5000)
     this.timer.unref?.()
   }
-  async stop() { if (this.timer) clearInterval(this.timer); this.timer = undefined; this.generation++; this.previous.clear(); this.retries.clear(); this.liveDeliveredAt.clear(); await Promise.all([this.lanes.pull.done, this.lanes.relay.done]) }
+  async stop() { if (this.timer) clearInterval(this.timer); this.timer = undefined; this.cancelPendingAddressChange(); this.generation++; this.previous.clear(); this.retries.clear(); this.liveDeliveredAt.clear(); await Promise.all([this.lanes.pull.done, this.lanes.relay.done]) }
   private active(row: Registration) { return row.expiresAt > this.now() && (!row.owner.startsWith('remote:') || this.remoteActive(row.owner.slice(7))) }
   private retained(row: Registration) { return row.expiresAt > this.now() && (!row.owner.startsWith('remote:') || this.remotePaired(row.owner.slice(7))) }
   /**

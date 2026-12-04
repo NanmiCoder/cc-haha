@@ -63,6 +63,8 @@ const HEALTH_CHECK_INTERVAL_MS = 5 * 60_000
 /** Spaced reachability checks during a periodic probe so transient blips do not churn Quick Tunnel URLs. */
 const HEALTH_VERIFY_WAITS_MS = [0, 5_000, 10_000]
 const HEALTH_VERIFY_BUDGET_MS = 35_000
+/** A tunnel must stay online this long before unexpected exits reset crash-loop backoff. */
+const STABLE_ONLINE_MS = 60_000
 type AttachOutcome = 'online' | 'superseded' | 'failed'
 
 /** Resolves true after `milliseconds`, or false as soon as `signal` aborts; never leaves its timer behind. */
@@ -147,6 +149,8 @@ export class PublicAccessManager {
   private unsubscribe: (() => void) | null = null
   private retry: ReturnType<typeof setTimeout> | null = null
   private retryCount = 0
+  private rapidExitCount = 0
+  private onlineSince: number | null = null
   private stopping = 0
   private stopUnconfirmed = false
   /**
@@ -440,6 +444,7 @@ export class PublicAccessManager {
       if (!verified) throw new CloudflareTunnelError(proxyUrl ? 'proxy' : 'network', 'The public hostname does not reach this remote gateway')
       succeeded()
       this.established = { publicUrl, key: this.tunnelKey() }
+      this.onlineSince = Date.now()
       this.update({ publicUrl, state: 'online', phase: null })
       this.retryCount = 0
       report({ stage: 'connection', outcome: 'succeeded', durationMs: Date.now() - startedAt })
@@ -496,11 +501,17 @@ export class PublicAccessManager {
 
   private async recoverAfterExit() {
     const resume = this.wanted
+    const wasStable = this.onlineSince !== null && Date.now() - this.onlineSince >= STABLE_ONLINE_MS
+    const backoffCount = wasStable ? 0 : this.rapidExitCount
+    this.rapidExitCount = wasStable ? 1 : this.rapidExitCount + 1
     const stopped = this.stop({ restart: resume })
     const generation = this.generation
     this.wanted = resume
     await stopped
-    if (this.current(generation) && resume && !this.stopUnconfirmed) this.scheduleRetry()
+    if (this.current(generation) && resume && !this.stopUnconfirmed) {
+      this.retryCount = backoffCount
+      this.scheduleRetry()
+    }
   }
 
   private cancelWakeRecovery() {
@@ -636,6 +647,7 @@ export class PublicAccessManager {
         this.retry = null
       }
       this.retryCount = 0
+      this.rapidExitCount = 0
       report({ stage: 'wake_recovery', outcome: 'started', reason: 'retry_reset' })
       void this.start(PUBLIC_ACCESS_CONSENT_VERSION).catch(() => {})
       return
@@ -698,7 +710,11 @@ export class PublicAccessManager {
   async stop(options: { restart?: boolean } = {}) {
     this.wanted = false
     const generation = ++this.generation
-    if (!options.restart) this.suspended = false
+    if (!options.restart) {
+      this.suspended = false
+      this.rapidExitCount = 0
+    }
+    this.onlineSince = null
     this.suspendedGeneration = null
     this.cancelWakeRecovery()
     this.cancelHealthCheck()

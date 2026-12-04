@@ -326,9 +326,12 @@ export function startServer(port = PORT, host = HOST) {
   const publicAccess = new PublicAccessServer({
     resolveProxy: resolveRemoteAccessProxy,
     verifyGateway: verifyRemoteAccessGateway,
-    onOriginChanged: ({ url, sign }) => {
+    onOriginChanged: ({ url, sign, isCurrent }) => {
       if (migrationMaintenance.isActive) return
-      void getMobilePushService().notifyAddressChanged(url, sign).catch(() => {})
+      void getMobilePushService().notifyAddressChanged(url, sign, isCurrent).catch(() => {})
+    },
+    onDisabled: () => {
+      getMobilePushService().cancelPendingAddressChange()
     },
     handleApiRequest: (request, url, context) => migrationMaintenance.isActive
       ? Promise.resolve(migrationUnavailableResponse())

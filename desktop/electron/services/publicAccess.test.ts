@@ -1582,4 +1582,48 @@ describe('periodic liveness check', () => {
     expect(f.startTunnel).toHaveBeenCalledTimes(2)
     expect(f.manager.getStatus()).toMatchObject({ state: 'online', publicUrl: urls[1], error: null })
   })
+
+  it('backs off exponentially when a tunnel repeatedly exits shortly after going online, and resets after staying stable', async () => {
+    vi.useFakeTimers()
+    const f = fixture()
+    await f.manager.start(PUBLIC_ACCESS_CONSENT_VERSION)
+    expect(f.startTunnel).toHaveBeenCalledTimes(1)
+
+    // 1st rapid exit: recovers after 1s
+    f.exit()
+    await advance(0)
+    await advance(999)
+    expect(f.startTunnel).toHaveBeenCalledTimes(1)
+    await advance(1)
+    expect(f.startTunnel).toHaveBeenCalledTimes(2)
+    expect(f.manager.getStatus().state).toBe('online')
+
+    // 2nd rapid exit within 60s: backs off to 2s
+    await advance(5_000)
+    f.exit()
+    await advance(0)
+    await advance(1_999)
+    expect(f.startTunnel).toHaveBeenCalledTimes(2)
+    await advance(1)
+    expect(f.startTunnel).toHaveBeenCalledTimes(3)
+    expect(f.manager.getStatus().state).toBe('online')
+
+    // 3rd rapid exit within 60s: backs off to 4s
+    await advance(5_000)
+    f.exit()
+    await advance(0)
+    await advance(3_999)
+    expect(f.startTunnel).toHaveBeenCalledTimes(3)
+    await advance(1)
+    expect(f.startTunnel).toHaveBeenCalledTimes(4)
+    expect(f.manager.getStatus().state).toBe('online')
+
+    // After staying stably online for >= 60s, backoff resets to 1s
+    await advance(60_000)
+    f.exit()
+    await advance(0)
+    await advance(1_000)
+    expect(f.startTunnel).toHaveBeenCalledTimes(5)
+    expect(f.manager.getStatus().state).toBe('online')
+  })
 })
