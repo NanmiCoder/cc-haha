@@ -1175,7 +1175,7 @@ export class ProviderService {
         method: 'POST',
         headers,
         body: serializedBody ?? JSON.stringify(body),
-        signal: AbortSignal.timeout(networkSettings.aiRequestTimeoutMs),
+        signal: AbortSignal.timeout(CONNECTIVITY_PROBE_TIMEOUT_MS),
         ...proxyOptions,
       })
 
@@ -1202,7 +1202,7 @@ export class ProviderService {
     } catch (err: unknown) {
       const latencyMs = Date.now() - start
       if (err instanceof DOMException && err.name === 'TimeoutError') {
-        return { success: false, latencyMs, error: `Request timed out (${Math.round(networkSettings.aiRequestTimeoutMs / 1000)}s)`, modelUsed: modelId }
+        return { success: false, latencyMs, error: `Request timed out (${CONNECTIVITY_PROBE_TIMEOUT_MS / 1000}s)`, modelUsed: modelId }
       }
       return { success: false, latencyMs, error: err instanceof Error ? err.message : String(err), modelUsed: modelId }
     }
@@ -1311,7 +1311,7 @@ export class ProviderService {
         method: 'POST',
         headers,
         body: rawBody ?? JSON.stringify(payload),
-        signal: AbortSignal.timeout(networkSettings.aiRequestTimeoutMs),
+        signal: AbortSignal.timeout(CONNECTIVITY_PROBE_TIMEOUT_MS),
         ...proxyOptions,
       })
       const response = await post(transformedBody, serializedBody)
@@ -1351,7 +1351,7 @@ export class ProviderService {
     } catch (err: unknown) {
       const latencyMs = Date.now() - start
       if (err instanceof DOMException && err.name === 'TimeoutError') {
-        return { success: false, latencyMs, error: `Proxy pipeline timed out (${Math.round(networkSettings.aiRequestTimeoutMs / 1000)}s)`, modelUsed: modelId }
+        return { success: false, latencyMs, error: `Proxy pipeline timed out (${CONNECTIVITY_PROBE_TIMEOUT_MS / 1000}s)`, modelUsed: modelId }
       }
       return { success: false, latencyMs, error: err instanceof Error ? err.message : String(err), modelUsed: modelId }
     }
@@ -1359,6 +1359,14 @@ export class ProviderService {
 }
 
 // ─── Helpers ───────────────────────────────────────────────
+
+/**
+ * A connectivity probe asks for a few tokens; a real completion asks for a
+ * whole turn. So the probe does not get networkSettings' aiRequestTimeoutMs
+ * (the "wait for the first token" budget, default 30 minutes), but the same
+ * 15s the "fetch models" probe allows. Applies to each step of a test on its own.
+ */
+const CONNECTIVITY_PROBE_TIMEOUT_MS = 15_000
 
 /**
  * A connectivity probe is not part of a conversation, but gateways that bind the
