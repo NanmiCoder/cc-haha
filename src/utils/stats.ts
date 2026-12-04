@@ -343,12 +343,22 @@ async function processSessionFiles(
 
       const sessionId = basename(sessionFile, '.jsonl')
       const messages: TranscriptMessage[] = []
+      let runtimeProviderId: string | null | undefined
+      let sessionSpeculationTimeSavedMs = 0
 
       for (const entry of entries) {
         if (isTranscriptMessage(entry)) {
           messages.push(entry)
         } else if (entry.type === 'speculation-accept') {
-          totalSpeculationTimeSavedMs += entry.timeSavedMs
+          sessionSpeculationTimeSavedMs += entry.timeSavedMs
+        } else if ((entry as Record<string, unknown>).type === 'session-meta') {
+          const record = entry as Record<string, unknown>
+          if (
+            record.runtimeProviderId === null ||
+            typeof record.runtimeProviderId === 'string'
+          ) {
+            runtimeProviderId = record.runtimeProviderId
+          }
         }
       }
 
@@ -357,6 +367,32 @@ async function processSessionFiles(
       // Subagent transcripts mark all messages as sidechain. We still want
       // their token usage counted, but not as separate sessions.
       const isSubagentFile = sessionFile.includes(`${sep}subagents${sep}`)
+
+      // Antigravity ACP sessions persist wrapper transcripts here without
+      // `message.usage` while their native SQLite DBs hold the authoritative
+      // activity and token records. Exclude pure Antigravity ACP wrappers from
+      // Claude stats so they neither pollute `source=claude` nor double-count
+      // sessions/messages in `source=all`.
+      if (!isSubagentFile && runtimeProviderId === 'antigravity-acp') {
+        const hasBillableClaudeUsage = messages.some(message => {
+          if (message.isSidechain || message.type !== 'assistant') return false
+          if (!message.message?.usage) return false
+          const model = message.message.model || 'unknown'
+          if (model === SYNTHETIC_MODEL) return false
+          if (getMessageDateKey(message) === null) return false
+          const record = message as unknown as Record<string, unknown>
+          return isBillableUsageRecord({
+            version: record.version,
+            sessionId: record.sessionId,
+            requestId: record.requestId,
+            messageId: (message.message as { id?: unknown } | undefined)?.id,
+            forkedFrom: record.forkedFrom,
+          })
+        })
+        if (!hasBillableClaudeUsage) continue
+      }
+
+      totalSpeculationTimeSavedMs += sessionSpeculationTimeSavedMs
       // The owning session is the directory just above `subagents/`. Taking two levels up instead
       // breaks for workflow agents, which nest one group deeper
       // (`<session>/subagents/workflows/<wf_id>/agent-*.jsonl`) and would be attributed to a

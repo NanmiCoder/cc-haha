@@ -50,6 +50,7 @@ import { resetSettingsCache } from '../../utils/settings/settingsCache.js'
 import { clearAllOutputStylesCache } from '../../constants/outputStyles.js'
 import { clearOutputStyleCaches } from '../../outputStyles/loadOutputStylesDir.js'
 import * as terminalShellEnvironment from '../../utils/terminalShellEnvironment.js'
+import { clearAntigravityTokenUsageCache } from '../services/antigravityTokenUsage.js'
 
 // ─── Test helpers ─────────────────────────────────────────────────────────────
 
@@ -69,12 +70,14 @@ let originalAnthropicDefaultOpusModel: string | undefined
 let originalAnthropicDefaultFableModel: string | undefined
 let originalAnthropicDefaultFableModelName: string | undefined
 let originalDisable1mContext: string | undefined
+let originalAntigravityAppDataDir: string | undefined
 
 async function setup() {
   tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'claude-test-'))
   resetSettingsCache()
   clearAllOutputStylesCache()
   clearOutputStyleCaches()
+  clearAntigravityTokenUsageCache()
   originalConfigDir = process.env.CLAUDE_CONFIG_DIR
   originalHome = process.env.HOME
   originalUserProfile = process.env.USERPROFILE
@@ -90,6 +93,7 @@ async function setup() {
   originalAnthropicDefaultFableModel = process.env.ANTHROPIC_DEFAULT_FABLE_MODEL
   originalAnthropicDefaultFableModelName = process.env.ANTHROPIC_DEFAULT_FABLE_MODEL_NAME
   originalDisable1mContext = process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT
+  originalAntigravityAppDataDir = process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR
   process.env.CLAUDE_CONFIG_DIR = tmpDir
   process.env.HOME = tmpDir
   process.env.USERPROFILE = tmpDir
@@ -104,6 +108,7 @@ async function setup() {
   delete process.env.ANTHROPIC_DEFAULT_FABLE_MODEL
   delete process.env.ANTHROPIC_DEFAULT_FABLE_MODEL_NAME
   delete process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT
+  delete process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR
   clearKeychainCache()
   primeKeychainCacheFromPrefetch(null)
   clearOpenAIOAuthTokenCache()
@@ -113,9 +118,16 @@ async function teardown() {
   plainTextStorage.delete()
   clearKeychainCache()
   clearOpenAIOAuthTokenCache()
+  clearAntigravityTokenUsageCache()
   resetSettingsCache()
   clearAllOutputStylesCache()
   clearOutputStyleCaches()
+
+  if (originalAntigravityAppDataDir !== undefined) {
+    process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR = originalAntigravityAppDataDir
+  } else {
+    delete process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR
+  }
 
   if (originalConfigDir !== undefined) {
     process.env.CLAUDE_CONFIG_DIR = originalConfigDir
@@ -2360,7 +2372,7 @@ describe('Activity Stats API', () => {
 
   afterEach(teardown)
 
-  it('GET /api/activity-stats should default to the all range', async () => {
+  it('GET /api/activity-stats should default to the all range and all source', async () => {
     const { req, url } = makeRequest('GET', '/api/activity-stats')
     const res = await handleApiRequest(req, url)
 
@@ -2368,21 +2380,25 @@ describe('Activity Stats API', () => {
 
     const body = await res.json()
     expect(body.range).toBe('all')
+    expect(body.source).toBe('all')
     expect(body.stats.totalSessions).toBe(0)
     expect(body.stats.toolUsage).toEqual({})
     expect(body.stats.skillUsage).toEqual({})
     expect(new Date(body.generatedAt).toString()).not.toBe('Invalid Date')
   })
 
-  it('GET /api/activity-stats/:range should return stats for supported ranges', async () => {
+  it('GET /api/activity-stats/:range should return stats for supported ranges and sources', async () => {
     for (const range of ['7d', '30d', 'all'] as const) {
-      const { req, url } = makeRequest('GET', `/api/activity-stats/${range}`)
-      const res = await handleApiRequest(req, url)
+      for (const source of ['all', 'claude', 'antigravity'] as const) {
+        const { req, url } = makeRequest('GET', `/api/activity-stats/${range}?source=${source}`)
+        const res = await handleApiRequest(req, url)
 
-      expect(res.status).toBe(200)
-      const body = await res.json()
-      expect(body.range).toBe(range)
-      expect(body.stats).toBeDefined()
+        expect(res.status).toBe(200)
+        const body = await res.json()
+        expect(body.range).toBe(range)
+        expect(body.source).toBe(source)
+        expect(body.stats).toBeDefined()
+      }
     }
   })
 
@@ -2393,10 +2409,13 @@ describe('Activity Stats API', () => {
     expect(res.status).toBe(405)
   })
 
-  it('should reject unknown activity stats ranges', async () => {
+  it('should reject unknown activity stats ranges and sources', async () => {
     const { req, url } = makeRequest('GET', '/api/activity-stats/90d')
     const res = await handleApiRequest(req, url)
-
     expect(res.status).toBe(400)
+
+    const { req: badSourceReq, url: badSourceUrl } = makeRequest('GET', '/api/activity-stats?source=codex')
+    const badSourceRes = await handleApiRequest(badSourceReq, badSourceUrl)
+    expect(badSourceRes.status).toBe(400)
   })
 })

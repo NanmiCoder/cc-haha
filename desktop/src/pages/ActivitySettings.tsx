@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useState } from 'react'
 import { ChartNoAxesColumn, CircleAlert, Share2 } from 'lucide-react'
 
-import { activityStatsApi, type ActivityStatsResponse } from '../api/activityStats'
+import { activityStatsApi, type ActivityStatsResponse, type ActivityStatsSource } from '../api/activityStats'
 import { SettingsPageHeader } from '@/components/settings/SettingsSection'
 import { Button } from '@/components/ui/Button'
 import { EmptyState } from '@/components/ui/EmptyState'
+import { SegmentedControl } from '@/components/ui/SegmentedControl'
 import { type Locale, useTranslation } from '../i18n'
 import { useSettingsStore } from '../stores/settingsStore'
 import { ModelDetails } from '../features/tokenUsage/ModelDetails'
@@ -84,17 +85,31 @@ export function ActivitySettings({ browserMode = false }: { browserMode?: boolea
   const t = useTranslation()
   const locale = useSettingsStore((state) => state.locale)
   const profile = useActivityProfile(browserMode)
+  const [source, setSource] = useState<ActivityStatsSource>('all')
   const [stats, setStats] = useState<ActivityStatsResponse | null>(null)
   const [isLoading, setIsLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [shareOpen, setShareOpen] = useState(false)
+
+  const sourceItems = useMemo(
+    () => [
+      { value: 'all' as const, label: t('settings.activity.source.all') },
+      { value: 'claude' as const, label: t('settings.activity.source.claude') },
+      { value: 'antigravity' as const, label: t('settings.activity.source.antigravity') },
+    ],
+    [t],
+  )
 
   useEffect(() => {
     let cancelled = false
     setIsLoading(true)
     setError(null)
 
-    activityStatsApi.getStats('all')
+    const request = source === 'all'
+      ? activityStatsApi.getStats('all')
+      : activityStatsApi.getStats('all', source)
+
+    request
       .then((nextStats) => {
         if (!cancelled) setStats(nextStats)
       })
@@ -108,7 +123,7 @@ export function ActivitySettings({ browserMode = false }: { browserMode?: boolea
     return () => {
       cancelled = true
     }
-  }, [])
+  }, [source])
 
   const otherLabel = t('settings.activity.otherModels')
   const models = useMemo(() => rankModels(stats, otherLabel), [stats, otherLabel])
@@ -157,15 +172,24 @@ export function ActivitySettings({ browserMode = false }: { browserMode?: boolea
         title={t('settings.activity.title')}
         description={t(profile.readOnly ? 'settings.activity.connectedSubtitle' : 'settings.activity.subtitleLoading')}
         action={
-          <Button
-            variant="secondary"
-            size="base"
-            disabled={!ready || !hasUsage}
-            onClick={() => setShareOpen(true)}
-            icon={<Share2 size={14} strokeWidth={1.75} aria-hidden="true" />}
-          >
-            {t('settings.activity.share')}
-          </Button>
+          <>
+            <SegmentedControl
+              items={sourceItems}
+              value={source}
+              onChange={setSource}
+              label={t('settings.activity.source.label')}
+              size="md"
+            />
+            <Button
+              variant="secondary"
+              size="base"
+              disabled={!ready || !hasUsage}
+              onClick={() => setShareOpen(true)}
+              icon={<Share2 size={14} strokeWidth={1.75} aria-hidden="true" />}
+            >
+              {t('settings.activity.share')}
+            </Button>
+          </>
         }
       />
 
