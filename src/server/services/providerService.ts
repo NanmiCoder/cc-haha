@@ -93,7 +93,7 @@ import {
   resolveProviderApiKey,
 } from './providerRuntimeEnv.js'
 import { resolveModelApiBaseUrl, resolveModelApiRule, type ModelApiFormatRule } from '../../shared/modelApiFormats.js'
-import { applyUpstreamHeaders, resolveUpstreamHeaders } from '../proxy/upstreamHeaders.js'
+import { applyUpstreamHeaders, probeClientHeaders, probeSystemBlocks, resolveUpstreamHeaders } from '../proxy/upstreamHeaders.js'
 import {
   getNetworkProxyFetchOptions,
   loadNetworkSettings,
@@ -1102,8 +1102,13 @@ export class ProviderService {
     // would. Keeps the probe honest without accepting rule data over HTTP.
     const presetId = input.presetId ?? ''
     const modelApiFormats = presetId ? getPresetModelApiFormats(presetId) : []
+    // The CLI's own identity underneath, then the preset's headers: the preset
+    // is more specific to this endpoint and wins on a case-insensitive replace.
     const upstreamHeaders = resolveUpstreamHeaders(
-      presetId ? getPresetUpstreamHeaders(presetId) : {},
+      applyUpstreamHeaders(
+        probeClientHeaders(),
+        presetId ? getPresetUpstreamHeaders(presetId) : {},
+      ),
       { sessionId: connectivityProbeSessionId() },
     )
     // Same resolution the proxy performs, so the probe reaches what production
@@ -1295,7 +1300,12 @@ export class ProviderService {
           baseHeaders,
         })
       } else {
-        transformedBody = hoistNestedMedia ? hoistToolResultMediaForCompatibility(anthropicReq) : anthropicReq
+        // Sent in Anthropic's own shape, so it needs the client-identifying system
+        // block a real request carries, same as the direct probe below.
+        transformedBody = {
+          ...(hoistNestedMedia ? hoistToolResultMediaForCompatibility(anthropicReq) : anthropicReq),
+          system: probeSystemBlocks(),
+        }
         upstreamUrl = `${normalizeAnthropicBaseUrl(base)}/v1/messages`
         headers = {
           ...applyUpstreamHeaders({}, upstreamHeaders),
@@ -1481,7 +1491,7 @@ async function buildDirectTestRequest(
       'anthropic-version': '2023-06-01',
       ...buildAnthropicAuthHeaders(apiKey, authStrategy),
     },
-    body: { model: modelId, max_tokens: 16, messages: [{ role: 'user', content: prompt }] },
+    body: { model: modelId, max_tokens: 16, system: probeSystemBlocks(), messages: [{ role: 'user', content: prompt }] },
   }
 }
 

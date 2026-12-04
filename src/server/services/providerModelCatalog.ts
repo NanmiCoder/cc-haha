@@ -21,6 +21,7 @@ import {
 } from '../proxy/cloudAuth.js'
 import { isVertexEndpointUrl, normalizeGeminiModelName } from '../proxy/geminiEndpoint.js'
 import { DEFAULT_AZURE_OPENAI_API_VERSION, isAzureOpenaiEndpoint } from '../proxy/openaiEndpoint.js'
+import { probeClientHeaders } from '../proxy/upstreamHeaders.js'
 import type { ApiFormat, ProviderProxyConfig } from '../types/provider.js'
 
 export type FetchedModel = {
@@ -277,7 +278,8 @@ export async function fetchProviderModels(
       const proxyOptions = getNetworkProxyFetchOptions(networkSettings, endpoint)
       response = await fetch(endpoint, {
         method: 'GET',
-        headers: requestHeaders,
+        // The CLI identity underneath; auth/framing headers from the builder win.
+        headers: { ...probeClientHeaders(), ...requestHeaders },
         signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
         ...proxyOptions,
       })
