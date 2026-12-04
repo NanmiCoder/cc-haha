@@ -981,6 +981,53 @@ describe('persistent storage upgrade migrations', () => {
     expect((await service.getProvider(gemini.id)).apiFormat).toBe('gemini')
   })
 
+  test('upgrades schema v11 providers.json without autoCompactPercent and preserves unknown fields', async () => {
+    const dir = path.join(tempDir, 'cc-haha')
+    const file = path.join(dir, 'providers.json')
+    await fs.mkdir(dir, { recursive: true })
+    const models = { main: 'group/work', haiku: 'group/work', sonnet: 'group/work', opus: 'group/work' }
+    await fs.writeFile(file, JSON.stringify({
+      schemaVersion: 11,
+      activeId: 'magpie-v11',
+      providers: [
+        {
+          id: 'magpie-v11',
+          presetId: 'magpie',
+          name: 'Magpie',
+          apiKey: '',
+          baseUrl: 'http://127.0.0.1:3425',
+          apiFormat: 'anthropic',
+          runtimeKind: 'anthropic_compatible',
+          toolSearchEnabled: false,
+          models,
+          autoCompactWindow: 400000,
+          futureField: 'preserve-me',
+        },
+      ],
+      providerOrder: ['magpie-v11'],
+      officialProviderModels: {},
+    }, null, 2))
+
+    const report = await ensurePersistentStorageUpgraded()
+    expect(report.failures).toEqual([])
+    const migrated = JSON.parse(await fs.readFile(file, 'utf8'))
+    expect(migrated.schemaVersion).toBe(CURRENT_PROVIDER_INDEX_SCHEMA_VERSION)
+    expect(migrated.providers[0]).toMatchObject({
+      id: 'magpie-v11',
+      autoCompactWindow: 400000,
+      futureField: 'preserve-me',
+    })
+    expect(migrated.providers[0]).not.toHaveProperty('autoCompactPercent')
+
+    const service = new ProviderService()
+    const updated = await service.updateProvider('magpie-v11', {
+      autoCompactWindow: null,
+      autoCompactPercent: 40,
+    })
+    expect(updated.autoCompactWindow).toBeUndefined()
+    expect(updated.autoCompactPercent).toBe(40)
+  })
+
   test('keeps old cc-haha/settings.json fixtures unchanged until General preferences are saved and preserves unknown fields', async () => {
     const ccHahaDir = path.join(tempDir, 'cc-haha')
     const managedPath = path.join(ccHahaDir, 'settings.json')

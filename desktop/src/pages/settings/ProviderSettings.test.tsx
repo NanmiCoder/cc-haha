@@ -756,6 +756,35 @@ describe('default provider settings ownership', () => {
     expect(saved).not.toHaveProperty('modelContext')
   })
 
+  it('edits autoCompactPercent in Context & Auto-Compaction and syncs CLAUDE_AUTOCOMPACT_PCT_OVERRIDE (#2098)', async () => {
+    vi.spyOn(providersApi, 'list').mockResolvedValue({ providers: savedProviders, activeId: null })
+    vi.spyOn(providersApi, 'getSettings').mockResolvedValue({ env: {} })
+    const update = vi.spyOn(providersApi, 'update').mockImplementation(async (id, input) => ({
+      provider: { ...savedProviders.find((saved) => saved.id === id)!, ...input } as SavedProvider,
+    }))
+
+    render(<ProviderSettings />)
+    const card = await screen.findByTestId('provider-saved-fennoai')
+    fireEvent.click(within(card).getByRole('button', { name: 'Edit' }))
+    const dialog = within(screen.getByRole('dialog'))
+    await waitFor(() => expect(settingsJsonOf(dialog)).toContain('https://api.fenno.ai'))
+
+    fireEvent.click(dialog.getByRole('button', { name: /Context and auto-compact/i }))
+    const percentInput = dialog.getByLabelText('Auto-compact threshold (%)')
+    fireEvent.change(percentInput, { target: { value: '5' } })
+    expect(dialog.getByText('Must be between 10 and 100.')).toBeInTheDocument()
+    expect(dialog.getByRole('button', { name: 'Save' })).toBeDisabled()
+
+    fireEvent.change(percentInput, { target: { value: '40' } })
+    expect(dialog.getByRole('button', { name: 'Save' })).toBeEnabled()
+    expect(JSON.parse(settingsJsonOf(dialog)).env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE).toBe('40')
+
+    fireEvent.click(dialog.getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(update).toHaveBeenCalledWith('saved-fennoai', expect.objectContaining({
+      autoCompactPercent: 40,
+    })))
+  })
+
   it.each([
     ['saved-fennoai', 'fixture-subagent'],
     ['saved-xuanshuapi', 'fixture-subagent'],

@@ -1218,6 +1218,28 @@ describe('ProviderService', () => {
       expect(env.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBeUndefined()
     })
 
+    test('updating active provider should set, update, and clear auto compact percent', async () => {
+      const svc = new ProviderService()
+      const added = await svc.addProvider(sampleInput({ autoCompactPercent: 40 }))
+      await svc.activateProvider(added.id)
+
+      let settings = await readSettings()
+      let env = settings.env as Record<string, string>
+      expect(env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE).toBe('40')
+
+      await svc.updateProvider(added.id, { autoCompactPercent: 65 })
+
+      settings = await readSettings()
+      env = settings.env as Record<string, string>
+      expect(env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE).toBe('65')
+
+      await svc.updateProvider(added.id, { autoCompactPercent: null })
+
+      settings = await readSettings()
+      env = settings.env as Record<string, string>
+      expect(env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE).toBeUndefined()
+    })
+
     test('should normalize empty model mappings before syncing settings', async () => {
       const svc = new ProviderService()
       const provider = await svc.addProvider(sampleInput({
