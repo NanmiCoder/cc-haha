@@ -134,10 +134,11 @@ export async function sideQuery(opts: SideQueryOptions): Promise<BetaMessage> {
     stop_sequences,
   } = opts
 
+  const effectiveQuerySource = opts.querySource || 'side_query'
   const client = await getAnthropicClient({
     maxRetries,
     model,
-    source: 'side_query',
+    source: effectiveQuerySource,
   })
   const betas = [...getModelBetas(model)]
   // Add structured-outputs beta if using output_format and provider supports it
@@ -226,7 +227,7 @@ export async function sideQuery(opts: SideQueryOptions): Promise<BetaMessage> {
       ...(stop_sequences && { stop_sequences }),
       ...(thinkingConfig && { thinking: thinkingConfig }),
       ...(betas.length > 0 && { betas }),
-      metadata: getAPIMetadata(),
+      metadata: getAPIMetadata({ querySource: effectiveQuerySource }),
     },
     { signal, headers: getOutputBudgetHeaders({}) },
   )
