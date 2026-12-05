@@ -278,6 +278,9 @@ import {
 } from '../../stores/projectDisplayNameStore'
 import type { SessionListItem } from '../../types/session'
 import type { PerSessionState } from '../../stores/chatStore'
+import { useTeamStore } from '../../stores/teamStore'
+import { useTeamPlanStore } from '../../stores/teamPlanStore'
+import type { TeamMember, TeamWorkbenchTimeline } from '../../types/team'
 
 const PROJECT_ORDER_STORAGE_KEY = 'cc-haha-sidebar-project-order'
 const PROJECT_PINNED_STORAGE_KEY = 'cc-haha-sidebar-pinned-projects'
@@ -545,6 +548,8 @@ describe('Sidebar', () => {
       sidebarOpen: true,
       addToast,
     } as Partial<ReturnType<typeof useUIStore.getState>>)
+    useTeamPlanStore.setState({ bySession: {} })
+    useTeamStore.setState(useTeamStore.getInitialState(), true)
   })
 
   afterEach(() => {
@@ -561,6 +566,107 @@ describe('Sidebar', () => {
     window.localStorage.removeItem(PROJECT_COLLAPSED_STORAGE_KEY)
     window.localStorage.removeItem(PROJECT_ORGANIZATION_STORAGE_KEY)
     window.localStorage.removeItem(PROJECT_SORT_STORAGE_KEY)
+  })
+
+  // #2111: the lead's own turn can be idle while its team still works in the
+  // background. The sidebar must read the same team running state the tab bar
+  // does — spinner, task-view grouping and the archive busy guard all share
+  // this one `runningSessionIds` set.
+  describe('Agent Team running state (#2111)', () => {
+    const teamLeadId = 'team-lead'
+    const teamProject = '/workspace/team-alpha'
+
+    function teamTimeline(members: TeamMember[], teamName = 'review-team'): TeamWorkbenchTimeline {
+      const now = new Date().toISOString()
+      return {
+        teamName,
+        loading: false,
+        error: null,
+        snapshots: [{
+          version: 'v1',
+          generatedAt: now,
+          team: {
+            name: teamName,
+            leadAgentId: 'lead',
+            leadSessionId: teamLeadId,
+            createdAt: now,
+            members: [{ agentId: 'lead', role: 'Lead', status: 'idle', activity: 'idle' }, ...members],
+          },
+          tasks: [],
+          messages: [],
+        }],
+      }
+    }
+
+    // The lead's own turn is over (chatState idle); the team is what keeps it
+    // running. `planState` stays 'running' even after Stop pauses the members.
+    function seedTeamRunning(members: TeamMember[], planState: 'running' | 'completed' = 'running') {
+      useSessionStore.setState({
+        sessions: [makeSession(teamLeadId, 'Team Lead', teamProject, new Date().toISOString())],
+      })
+      useChatStore.setState({
+        sessions: { [teamLeadId]: makeChatSessionState({ chatState: 'idle' }) },
+      } as Partial<ReturnType<typeof useChatStore.getState>>)
+      useTeamStore.setState({
+        workbenchesBySession: { [teamLeadId]: teamTimeline(members) },
+      } as Partial<ReturnType<typeof useTeamStore.getState>>)
+      useTeamPlanStore.setState({
+        bySession: {
+          [teamLeadId]: {
+            plan: { state: planState } as never,
+            loading: false,
+            busy: false,
+            error: null,
+            conflict: false,
+          },
+        },
+      } as Partial<ReturnType<typeof useTeamPlanStore.getState>>)
+    }
+
+    const activeWorker: TeamMember = { agentId: 'worker', role: 'Worker', status: 'running', activity: 'active' }
+    const stoppedWorker: TeamMember = { agentId: 'worker', role: 'Worker', status: 'idle', activity: 'stopped' }
+
+    function leadRow(): HTMLElement {
+      return screen.getByRole('button', { name: /^Team Lead/ })
+    }
+
+    it('shows the running spinner while the lead is idle but a teammate is mid-turn', () => {
+      seedTeamRunning([activeWorker])
+      render(<Sidebar />)
+      expect(within(leadRow()).getByLabelText('Session running')).toBeInTheDocument()
+    })
+
+    it('hoists the team-running session into the task view running group', async () => {
+      seedTeamRunning([activeWorker])
+      render(<Sidebar />)
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Task view' })) })
+
+      const runningGroup = await screen.findByTestId('sidebar-task-group-running')
+      const row = within(runningGroup).getByRole('button', { name: /^Team Lead/ })
+      expect(within(row).getByLabelText('Session running')).toBeInTheDocument()
+    })
+
+    it('protects the team-running session from archiving', () => {
+      seedTeamRunning([activeWorker])
+      render(<Sidebar />)
+      fireEvent.contextMenu(screen.getByText('Team Lead'))
+
+      const archive = screen.getByRole('menuitem', { name: 'sidebar.archiveSession' })
+      expect(archive).toBeDisabled()
+      expect(archive).toHaveAttribute('title', 'sidebar.archiveBusy')
+    })
+
+    it('clears the team spinner and archive guard once Stop paused every teammate', () => {
+      // Stop pauses the team without ending the plan, so the plan still reads
+      // 'running'; only the roster says the team is no longer working.
+      seedTeamRunning([stoppedWorker], 'running')
+      render(<Sidebar />)
+
+      expect(within(leadRow()).queryByLabelText('Session running')).not.toBeInTheDocument()
+      fireEvent.contextMenu(screen.getByText('Team Lead'))
+      const archive = screen.getByRole('menuitem', { name: 'sidebar.archiveSession' })
+      expect(archive).not.toBeDisabled()
+    })
   })
 
   it('keeps an archive-only project as a quiet row and browses its archive in place of the list', async () => {
