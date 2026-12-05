@@ -649,15 +649,15 @@ describe('VoiceInputSettings AI correction', () => {
 
     fireEvent.click(modelField())
     const picker = screen.getByTestId('model-selector-dropdown')
-    expect(within(picker).getByRole('button', { name: /^Follow default provider/ })).toHaveTextContent('Uses DeepSeek\'s Haiku model')
+    expect(within(picker).getByRole('option', { name: /^Follow default provider/ })).toHaveTextContent('Uses DeepSeek\'s Haiku model')
     expect(within(picker).getByText('Kimi')).toBeInTheDocument()
-    fireEvent.click(within(picker).getByRole('button', { name: /^kimi-k2/ }))
+    fireEvent.click(within(picker).getByRole('option', { name: /^kimi-k2/ }))
 
     await waitFor(() => expect(api.updatePreferences).toHaveBeenCalledWith({ correctionProviderId: 'kimi', correctionModelId: 'kimi-k2' }))
     await waitFor(() => expect(modelField()).toHaveTextContent('kimi-k2'))
 
     fireEvent.click(modelField())
-    fireEvent.click(within(screen.getByTestId('model-selector-dropdown')).getByRole('button', { name: /^Follow default provider/ }))
+    fireEvent.click(within(screen.getByTestId('model-selector-dropdown')).getByRole('option', { name: /^Follow default provider/ }))
     await waitFor(() => expect(api.updatePreferences).toHaveBeenLastCalledWith({ correctionProviderId: null, correctionModelId: null }))
   })
 

@@ -231,6 +231,12 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   const panelRef = useRef<HTMLDivElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const modelSelectorRef = useRef<ModelSelectorHandle>(null)
+  // On a touch-H5 phone, focusing the composer raises the soft keyboard. The
+  // model sheet already avoids that on close; a model pick must not undo it.
+  const focusComposerAfterModelSelect = useCallback(() => {
+    if (isTouchH5Document()) return
+    requestAnimationFrame(() => composerRef.current?.focus())
+  }, [])
   const launchControlsRef = useRef<RepositoryLaunchControlsHandle>(null)
   const permissionSelectorRef = useRef<PermissionModeSelectorHandle>(null)
   const contextUsageRef = useRef<ContextUsageIndicatorHandle>(null)
@@ -2393,6 +2399,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
                   disabled={isActive}
                   compact={useCompactControls}
                   fluid={isMobileComposer}
+                  onSelectComplete={focusComposerAfterModelSelect}
                 />
               )}
               {memberRuntimeSelection && (
@@ -2403,6 +2410,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
                   disabled={isActive || memberRuntimeSaving || !memberRuntimeEditable}
                   compact={useCompactControls}
                   fluid={isMobileComposer}
+                  onSelectComplete={focusComposerAfterModelSelect}
                 />
               )}
               <VoiceInputButton dictation={dictation} blocked={composerDisabled} mobile={isMobileComposer} />

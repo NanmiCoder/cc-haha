@@ -68,6 +68,7 @@ import {
   type ComposerEngine,
 } from '../lib/antigravityPreferences'
 import { isDesktopRuntime } from '../lib/desktopRuntime'
+import { isTouchH5Document } from '../lib/touchH5'
 import { getSessionBrowsablePath } from '../lib/sessionWorkspace'
 import {
   normalizeRuntimeSelection,
@@ -330,6 +331,12 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
   const slashCommandsProviderId = slashCommandState.providerId
   const [agentSlashCommands, setAgentSlashCommands] = useState<SlashCommandOption[]>([])
   const composerRef = useRef<MentionComposerHandle>(null)
+  // Touch-H5 raises the soft keyboard when the composer regains focus; a model
+  // pick there should close the sheet and leave the keyboard alone.
+  const focusComposerAfterModelSelect = () => {
+    if (isTouchH5Document()) return
+    requestAnimationFrame(() => composerRef.current?.focus())
+  }
   const materializingRef = useRef<{
     revision: number | undefined
     promise: Promise<{ sessionId: string, ownedDraft: boolean } | null>
@@ -1923,6 +1930,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
                   lockedProviderId={isAntigravity ? ANTIGRAVITY_ACP_PROVIDER_ID : undefined}
                   disabled={isSubmitting}
                   compact={isMobileComposer}
+                  onSelectComplete={focusComposerAfterModelSelect}
                 />
                 <VoiceInputButton dictation={dictation} blocked={isSubmitting} mobile={isMobileComposer} />
                 <Button

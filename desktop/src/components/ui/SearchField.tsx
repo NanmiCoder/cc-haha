@@ -87,6 +87,7 @@ export const SearchField = forwardRef<HTMLInputElement, SearchFieldProps>(functi
   const showTrailing = !showClear && Boolean(trailing)
 
   const handleKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
     if (onNavigate && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
       event.preventDefault()
       onNavigate(event.key === 'ArrowDown' ? 'down' : 'up')
