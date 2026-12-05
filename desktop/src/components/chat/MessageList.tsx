@@ -7,7 +7,7 @@ import { ConversationImageGalleryContext } from '@/components/chat/conversationI
 import { resolveConversationImages } from '@/components/chat/conversationImages'
 import { getServerBaseUrl } from '@/lib/desktopRuntime'
 import { useWorkspaceContentStore } from '@/stores/workspaceContentStore'
-import { Component, useRef, useEffect, useMemo, memo, useState, useCallback, useDeferredValue, useLayoutEffect, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react'
+import { Component, useRef, useEffect, useId, useMemo, memo, useState, useCallback, useDeferredValue, useLayoutEffect, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react'
 import { createPortal, flushSync } from 'react-dom'
 import { ArrowDown, BookMarked, Bot, CheckCircle2, ChevronDown, ChevronRight, CircleStop, FileStack, LoaderCircle, Settings, Target, Undo2, XCircle } from 'lucide-react'
 import { ApiError } from '../../api/client'
@@ -27,11 +27,11 @@ import { t as translateNow, useTranslation } from '../../i18n'
 import { prefersSelectionMenuAbove } from '../../stores/selectionMenuPlacementStore'
 import type { TranslationKey } from '../../i18n/locales/en'
 import { UserMessage } from './UserMessage'
-import { ChatAnnotationCard } from './ChatAnnotationCard'
+import { ChatAnnotationCardHost } from './ChatAnnotationCard'
 import {
-  clearAnnotationHighlights,
-  paintAnnotationHighlights,
+  removeAnnotationHighlightOwner,
   resolveAnnotationRanges,
+  setAnnotationHighlightRanges,
 } from './chatAnnotationHighlights'
 import { AssistantMessage } from './AssistantMessage'
 import { ThinkingBlock } from './ThinkingBlock'
@@ -188,7 +188,9 @@ const CHAT_SELECTION_MENU_HEIGHT = 44
 // The annotation card is taller than the menu; anchor against its box so it
 // does not overflow the viewport.
 const CHAT_ANNOTATION_CARD_WIDTH = 360
-const CHAT_ANNOTATION_CARD_HEIGHT = 180
+// Realistic upper bound for the card (quote block + 3-row textarea + actions),
+// so it is placed above / clamped against the viewport using its real height.
+const CHAT_ANNOTATION_CARD_HEIGHT = 300
 
 function getElementForNode(node: Node | null): Element | null {
   if (!node) return null
@@ -261,7 +263,7 @@ function ChatSelectionMenu({
 }: {
   selection: ChatSelectionState | null
   onAdd: () => void
-  onAnnotate: () => void
+  onAnnotate?: () => void
   onSideChat?: () => void
   popoverRef: { current: HTMLDivElement | null }
 }) {
@@ -273,7 +275,7 @@ function ChatSelectionMenu({
       className="fixed z-[var(--z-popover)] inline-flex max-w-[calc(100vw-24px)] items-center rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] p-1 shadow-[var(--shadow-overlay)]"
       style={{ left: selection.x, top: selection.y }}>
       <Button variant="ghost" onClick={onAdd}>{t('chat.addSelectionToChat')}</Button>
-      <Button variant="ghost" onClick={onAnnotate}>{t('chat.annotateSelection')}</Button>
+      {onAnnotate && <Button variant="ghost" onClick={onAnnotate}>{t('chat.annotateSelection')}</Button>}
       {onSideChat && <Button variant="ghost" onClick={onSideChat}>{t('chat.askSelectionInSideChat')}</Button>}
     </div>, document.body,
   )
@@ -569,12 +571,18 @@ function SelectableChatMessage({
   messageId,
   role,
   content,
+  allowAnnotation = true,
   children,
 }: {
   sessionId?: string | null
   messageId: string
   role: ChatMessageRole
   content: string
+  /**
+   * Direct subagent / team-member transcripts never reach the model, so
+   * chat-selection refs made there would be silently discarded.
+   */
+  allowAnnotation?: boolean
   children: ReactNode
 }) {
   const isLean = useSessionStore(state => state.sessions.some(session => session.id === sessionId && session.agentProfile === 'lean'))
@@ -739,7 +747,7 @@ function SelectableChatMessage({
   }, [messageId, role, currentSelectionMenu, sessionId, sourceName])
 
   const openAnnotation = useCallback(() => {
-    if (!sessionId || !currentSelectionMenu) return
+    if (!allowAnnotation || !sessionId || !currentSelectionMenu) return
     let { x, y } = currentSelectionMenu
     const root = rootRef.current
     const selection = window.getSelection()
@@ -774,7 +782,7 @@ function SelectableChatMessage({
       messageId,
     })
     setSelectionMenu(null)
-  }, [currentSelectionMenu, messageId, openAnnotationTarget, role, sessionId])
+  }, [allowAnnotation, currentSelectionMenu, messageId, openAnnotationTarget, role, sessionId])
 
   return (
     <div
@@ -789,7 +797,7 @@ function SelectableChatMessage({
       <ChatSelectionMenu
         selection={currentSelectionMenu}
         onAdd={addCurrentSelectionToChat}
-        onAnnotate={openAnnotation}
+        onAnnotate={allowAnnotation ? openAnnotation : undefined}
         onSideChat={isLean ? undefined : askSelectionInSideChat}
         popoverRef={selectionMenuRef}
       />
@@ -2554,6 +2562,8 @@ export function MessageList({
 }: MessageListProps = {}) {
   const activeTabId = useTabStore((s) => s.activeTabId)
   const resolvedSessionId = sessionId ?? activeTabId
+  // Stable per-list identity for the shared annotation highlight registry.
+  const annotationHighlightOwnerId = useId()
   const isWorkspacePanelOpen = useWorkspaceStore((state) =>
     resolvedSessionId ? (state.bySession[resolvedSessionId]?.layout ?? 'hidden') !== 'hidden' : false,
   )
@@ -2577,6 +2587,27 @@ export function MessageList({
   )))
   const isDirectAgentSession = isMemberSession || isAgentRunTab
   const isSideChatSession = useSideChatStore((s) => Boolean(resolvedSessionId && s.entries[resolvedSessionId]))
+
+  // The annotation target is global. When this list unmounts or points at a
+  // different session, close a target it owned so a stale card cannot linger
+  // over another transcript. The cleanup captures the previous session id.
+  useEffect(() => () => {
+    const target = useChatAnnotationStore.getState().target
+    if (target?.sessionId === resolvedSessionId) {
+      useChatAnnotationStore.getState().close()
+    }
+  }, [resolvedSessionId])
+
+  // A retained main transcript can stay mounted after its tab stops being
+  // active. Side chats own their target independently, so only the main list
+  // clears it when its session is no longer the active tab.
+  useEffect(() => {
+    if (isSideChatSession || resolvedSessionId === activeTabId) return
+    const target = useChatAnnotationStore.getState().target
+    if (target?.sessionId === resolvedSessionId) {
+      useChatAnnotationStore.getState().close()
+    }
+  }, [activeTabId, isSideChatSession, resolvedSessionId])
   const teamWorkbench = useTeamStore((s) =>
     resolvedSessionId ? s.workbenchesBySession[resolvedSessionId] : undefined,
   )
@@ -2747,7 +2778,6 @@ export function MessageList({
       window.clearTimeout(conversationFindRefreshTimerRef.current)
     }
     clearConversationFindHighlights()
-    clearAnnotationHighlights()
   }, [])
 
   useLayoutEffect(() => {
@@ -4010,7 +4040,7 @@ export function MessageList({
     const paint = (attempt: number) => {
       if (cancelled) return
       const ranges = resolveAnnotationRanges(root, references)
-      paintAnnotationHighlights(ranges)
+      setAnnotationHighlightRanges(annotationHighlightOwnerId, ranges)
       // The message element or its final text can land a frame after the
       // reference does; retry briefly before accepting "no match".
       if (hasAnnotatedReferences && ranges.length === 0 && attempt < 2) {
@@ -4022,8 +4052,9 @@ export function MessageList({
     return () => {
       cancelled = true
       if (frame !== null) window.cancelAnimationFrame(frame)
+      removeAnnotationHighlightOwner(annotationHighlightOwnerId)
     }
-  }, [chatContextReferences, resolvedSessionId, messages.length, virtualTranscriptWindow.items])
+  }, [annotationHighlightOwnerId, chatContextReferences, resolvedSessionId, messages.length, virtualTranscriptWindow.items])
 
   const restoreWorkspaceOrigin = useCallback((origin: WorkspaceOrigin, attempt = 0) => {
     const container = scrollContainerRef.current
@@ -4191,6 +4222,7 @@ export function MessageList({
               turnCompletion={turnCompletionByMessageId.get(item.message.id)}
               supersededAskUserQuestionIds={supersededAskUserQuestionIds}
               decisionsInComposer={decisionsInComposer}
+              allowAnnotation={!isDirectAgentSession}
               navigationHighlighted={
                 item.message.type === 'tool_use' &&
                 navigationToolUseIdFor(item) === item.message.toolUseId
@@ -4437,7 +4469,7 @@ export function MessageList({
         width={520}
         loading={editResendDialog.loading}
       />
-      <ChatAnnotationCard />
+      <ChatAnnotationCardHost sessionId={resolvedSessionId} />
     </div>
     </ConversationImageGalleryContext.Provider>
     </ScrollSnapshotBoundary>
@@ -4459,6 +4491,7 @@ export const MessageBlock = memo(function MessageBlock({
   turnCompletion,
   supersededAskUserQuestionIds,
   decisionsInComposer = false,
+  allowAnnotation = true,
   navigationHighlighted = false,
 }: {
   sessionId?: string | null
@@ -4479,6 +4512,8 @@ export const MessageBlock = memo(function MessageBlock({
   turnCompletion?: TurnCompletion
   supersededAskUserQuestionIds?: ReadonlySet<string>
   decisionsInComposer?: boolean
+  /** Direct subagent/team-member transcripts cannot send refs to the model. */
+  allowAnnotation?: boolean
   /** A "locate in chat" jump landed on this tool call. */
   navigationHighlighted?: boolean
 }) {
@@ -4505,6 +4540,7 @@ export const MessageBlock = memo(function MessageBlock({
           messageId={message.id}
           role="user"
           content={message.content}
+          allowAnnotation={allowAnnotation}
         >
           <UserMessage
             content={message.content}
@@ -4530,6 +4566,7 @@ export const MessageBlock = memo(function MessageBlock({
           messageId={message.id}
           role="assistant"
           content={message.content}
+          allowAnnotation={allowAnnotation}
         >
           <AssistantMessage
             content={message.content}

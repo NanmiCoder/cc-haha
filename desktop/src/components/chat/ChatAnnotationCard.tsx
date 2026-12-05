@@ -7,10 +7,30 @@ import { useTranslation } from '@/i18n'
 import { useChatAnnotationStore, type ChatAnnotationTarget } from '@/stores/chatAnnotationStore'
 import { useWorkspaceChatContextStore } from '@/stores/workspaceChatContextStore'
 
+// Scrolling must not dismiss the card: the note textarea and quote block both
+// scroll, and the transcript auto-scrolls while streaming. Outside pointerdown,
+// contextmenu, and Escape still close it.
+function ignoreScroll() {
+  // Intentionally keep the card open while its scroller or the transcript moves.
+}
+
 /**
- * Shared host for the floating annotation card. It reads the single open
- * target from the store, so MessageList renders one instance for the whole
- * transcript (and the composer can reuse it in ticket 02).
+ * Per-transcript host for the floating annotation card. Several MessageLists
+ * can be mounted at once (retained main chat, side chat, route layers), and
+ * they all read the same global target. Only the list whose session owns the
+ * target may render the card; otherwise each host registers its own dismiss
+ * handler and clicking the visible card looks "outside" to the others.
+ */
+export function ChatAnnotationCardHost({ sessionId }: { sessionId: string | null | undefined }) {
+  const target = useChatAnnotationStore((state) => state.target)
+  if (!target || !sessionId || target.sessionId !== sessionId) return null
+  return <ChatAnnotationCard />
+}
+
+/**
+ * Shared floating annotation card. It reads the single open target from the
+ * store, so MessageList renders one through the host for the whole transcript
+ * (and the composer can reuse it in ticket 02).
  */
 export function ChatAnnotationCard() {
   const target = useChatAnnotationStore((state) => state.target)
@@ -48,6 +68,8 @@ function ChatAnnotationCardBody({
     active: true,
     popoverRef: cardRef,
     onDismiss: onClose,
+    // Keep the draft when the card's own scroller or the transcript scrolls.
+    onScroll: ignoreScroll,
   })
 
   const cancel = useCallback(() => {
@@ -115,7 +137,9 @@ function ChatAnnotationCardBody({
       />
       <div className="flex justify-end gap-2">
         <Button variant="secondary" onClick={cancel}>{t('common.cancel')}</Button>
-        <Button disabled={!note.trim()} onClick={submit}>{t('chat.annotationSubmit')}</Button>
+        <Button disabled={!note.trim()} onClick={submit}>
+          {target.mode === 'edit' ? t('chat.annotationSave') : t('chat.annotationSubmit')}
+        </Button>
       </div>
     </div>,
     document.body,

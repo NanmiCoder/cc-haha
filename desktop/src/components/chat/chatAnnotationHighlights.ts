@@ -32,6 +32,26 @@ function isAnnotatedChatSelection(reference: WorkspaceChatReference): boolean {
   return reference.kind === 'chat-selection' && Boolean(reference.note?.trim()) && Boolean(reference.quote?.trim())
 }
 
+// Elements that start a new line when a selection serializes across them.
+// `Range.toString()` drops these boundaries, but `Selection.toString()` and the
+// rendered transcript both insert a line break, so the quote needs the same
+// separator to match.
+const BLOCK_LEVEL_SELECTOR = [
+  'address', 'article', 'aside', 'blockquote', 'dd', 'details', 'dialog', 'div',
+  'dl', 'dt', 'fieldset', 'figcaption', 'figure', 'footer', 'form', 'h1', 'h2',
+  'h3', 'h4', 'h5', 'h6', 'header', 'hgroup', 'hr', 'li', 'main', 'nav', 'ol',
+  'p', 'pre', 'section', 'table', 'tbody', 'td', 'tfoot', 'th', 'thead', 'tr', 'ul',
+].join(',')
+
+function nearestBlockElement(node: Text): Element | null {
+  let element = node.parentElement
+  while (element) {
+    if (element.matches(BLOCK_LEVEL_SELECTOR)) return element
+    element = element.parentElement
+  }
+  return null
+}
+
 function collectTextSegments(element: Element): { text: string; segments: TextSegment[] } {
   const segments: TextSegment[] = []
   const parts: string[] = []
@@ -46,11 +66,23 @@ function collectTextSegments(element: Element): { text: string; segments: TextSe
   })
 
   let node = walker.nextNode() as Text | null
+  let previousBlock: Element | null = null
+  let hasPrevious = false
   while (node) {
     const value = node.nodeValue ?? ''
+    const block = nearestBlockElement(node)
+    // Cross-block selections serialize with a newline. Add a synthetic
+    // separator (accounted for in the offsets) so multi-block quotes match;
+    // no TextSegment is created for the gap.
+    if (hasPrevious && block !== previousBlock) {
+      parts.push('\n')
+      length += 1
+    }
     segments.push({ node, start: length, end: length + value.length })
     parts.push(value)
     length += value.length
+    previousBlock = block
+    hasPrevious = true
     node = walker.nextNode() as Text | null
   }
 
@@ -164,6 +196,35 @@ export function paintAnnotationHighlights(ranges: Range[]): void {
   const highlight = new HighlightCtor()
   for (const range of ranges) highlight.add(range)
   highlights.set(CHAT_ANNOTATION_HIGHLIGHT, highlight)
+}
+
+/**
+ * Ranges contributed by each mounted transcript. Several MessageLists can be
+ * alive at once (retained main chat, side chat, route layers), and they all
+ * share the single CSS highlight key, so each paints into its own slot and the
+ * union is repainted. Without this, an empty list would delete the key another
+ * list had just painted.
+ */
+const annotationHighlightRangesByOwner = new Map<string, Range[]>()
+
+function repaintAnnotationHighlightsFromOwners(): void {
+  const ranges: Range[] = []
+  for (const ownerRanges of annotationHighlightRangesByOwner.values()) {
+    ranges.push(...ownerRanges)
+  }
+  paintAnnotationHighlights(ranges)
+}
+
+/** Store/replace one owner's ranges and repaint the union of every owner. */
+export function setAnnotationHighlightRanges(ownerId: string, ranges: Range[]): void {
+  annotationHighlightRangesByOwner.set(ownerId, ranges)
+  repaintAnnotationHighlightsFromOwners()
+}
+
+/** Drop one owner's ranges and repaint what remains (empty deletes the key). */
+export function removeAnnotationHighlightOwner(ownerId: string): void {
+  if (!annotationHighlightRangesByOwner.delete(ownerId)) return
+  repaintAnnotationHighlightsFromOwners()
 }
 
 /** Remove only the annotation highlight; find-in-page keys are untouched. */

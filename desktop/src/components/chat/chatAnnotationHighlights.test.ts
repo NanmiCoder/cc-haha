@@ -3,7 +3,9 @@ import {
   CHAT_ANNOTATION_HIGHLIGHT,
   clearAnnotationHighlights,
   paintAnnotationHighlights,
+  removeAnnotationHighlightOwner,
   resolveAnnotationRanges,
+  setAnnotationHighlightRanges,
 } from './chatAnnotationHighlights'
 import type { WorkspaceChatReference } from '../../stores/workspaceChatContextStore'
 
@@ -35,6 +37,8 @@ function textRange(node: Node, start: number, end: number): Range {
 }
 
 afterEach(() => {
+  removeAnnotationHighlightOwner('owner-a')
+  removeAnnotationHighlightOwner('owner-b')
   document.body.innerHTML = ''
   vi.unstubAllGlobals()
 })
@@ -70,6 +74,22 @@ describe('resolveAnnotationRanges', () => {
 
     expect(ranges).toHaveLength(1)
     expect(ranges[0]!.toString()).toBe('Start bold move end')
+    expect(ranges[0]!.startContainer).not.toBe(ranges[0]!.endContainer)
+  })
+
+  it('resolves a quote spanning sibling block elements', () => {
+    const root = renderRoot(
+      '<div data-chat-message-id="message-1"><p>alpha</p><p>beta</p></div>',
+    )
+
+    const ranges = resolveAnnotationRanges(root, [
+      makeReference({ quote: 'alpha\nbeta' }),
+    ])
+
+    expect(ranges).toHaveLength(1)
+    // Range.toString() concatenates text nodes only; the cross-node span is
+    // the point (the synthetic newline lives in the intermediate text model).
+    expect(ranges[0]!.toString()).toBe('alphabeta')
     expect(ranges[0]!.startContainer).not.toBe(ranges[0]!.endContainer)
   })
 
@@ -151,6 +171,8 @@ describe('paintAnnotationHighlights', () => {
     expect(() => paintAnnotationHighlights([range])).not.toThrow()
     expect(() => paintAnnotationHighlights([])).not.toThrow()
     expect(() => clearAnnotationHighlights()).not.toThrow()
+    expect(() => setAnnotationHighlightRanges('owner-a', [range])).not.toThrow()
+    expect(() => removeAnnotationHighlightOwner('owner-a')).not.toThrow()
   })
 
   it('sets only its own highlight key and clears only that key', () => {
@@ -177,6 +199,77 @@ describe('paintAnnotationHighlights', () => {
     expect(highlights.has(CHAT_ANNOTATION_HIGHLIGHT)).toBe(true)
 
     paintAnnotationHighlights([])
+
+    expect(highlights.has(CHAT_ANNOTATION_HIGHLIGHT)).toBe(false)
+  })
+})
+
+describe('annotation highlight owner registry', () => {
+  function makeHighlightMock() {
+    const highlights = new Map<string, { ranges: Range[]; priority?: number }>()
+    class TestHighlight {
+      ranges: Range[] = []
+      priority?: number
+
+      add(range: Range) {
+        this.ranges.push(range)
+      }
+    }
+    vi.stubGlobal('CSS', { highlights })
+    vi.stubGlobal('Highlight', TestHighlight)
+    return highlights
+  }
+
+  function twoNodeRanges() {
+    const root = renderRoot('<div><span>alpha</span><span>beta</span></div>')
+    const spans = root.querySelectorAll('span')
+    return [
+      textRange(spans[0]!.firstChild!, 0, 5),
+      textRange(spans[1]!.firstChild!, 0, 4),
+    ] as const
+  }
+
+  it('merges ranges from multiple owners into the shared key', () => {
+    const highlights = makeHighlightMock()
+    const [rangeA, rangeB] = twoNodeRanges()
+
+    setAnnotationHighlightRanges('owner-a', [rangeA])
+    setAnnotationHighlightRanges('owner-b', [rangeB])
+
+    expect(highlights.get(CHAT_ANNOTATION_HIGHLIGHT)?.ranges).toEqual([rangeA, rangeB])
+  })
+
+  it('keeps the other owner when one owner is removed', () => {
+    const highlights = makeHighlightMock()
+    const [rangeA, rangeB] = twoNodeRanges()
+
+    setAnnotationHighlightRanges('owner-a', [rangeA])
+    setAnnotationHighlightRanges('owner-b', [rangeB])
+    removeAnnotationHighlightOwner('owner-a')
+
+    expect(highlights.get(CHAT_ANNOTATION_HIGHLIGHT)?.ranges).toEqual([rangeB])
+  })
+
+  it('deletes the shared key once the last owner is removed', () => {
+    const highlights = makeHighlightMock()
+    const [rangeA, rangeB] = twoNodeRanges()
+
+    setAnnotationHighlightRanges('owner-a', [rangeA])
+    setAnnotationHighlightRanges('owner-b', [rangeB])
+    removeAnnotationHighlightOwner('owner-a')
+    removeAnnotationHighlightOwner('owner-b')
+
+    expect(highlights.has(CHAT_ANNOTATION_HIGHLIGHT)).toBe(false)
+  })
+
+  it('clears an owner by replacing it with an empty range list', () => {
+    const highlights = makeHighlightMock()
+    const [rangeA] = twoNodeRanges()
+
+    setAnnotationHighlightRanges('owner-a', [rangeA])
+    expect(highlights.has(CHAT_ANNOTATION_HIGHLIGHT)).toBe(true)
+
+    setAnnotationHighlightRanges('owner-a', [])
 
     expect(highlights.has(CHAT_ANNOTATION_HIGHLIGHT)).toBe(false)
   })
