@@ -15,6 +15,7 @@ import {
   shouldVirtualizeRenderItems,
   trailingStreamingRailPosition,
 } from './MessageList'
+import { CHAT_ANNOTATION_HIGHLIGHT } from './chatAnnotationHighlights'
 import type { ConversationNavigationItem } from './ConversationNavigator'
 import {
   dropSession,
@@ -4160,6 +4161,88 @@ describe('MessageList nested tool calls', () => {
     ])
     expect(screen.queryByRole('dialog', { name: 'Annotate selection' })).toBeNull()
     expect(window.getSelection()?.toString()).toBe('')
+  })
+
+  it('highlights a pending annotated selection in its source message', () => {
+    const highlights = new Map<string, { ranges: Range[] }>()
+    class TestHighlight {
+      ranges: Range[] = []
+
+      add(range: Range) {
+        this.ranges.push(range)
+      }
+    }
+    vi.stubGlobal('CSS', { highlights })
+    vi.stubGlobal('Highlight', TestHighlight)
+    useChatStore.setState({
+      sessions: {
+        [ACTIVE_TAB]: makeSessionState({
+          messages: [{
+            id: 'assistant-highlight',
+            type: 'assistant_text',
+            content: 'The caching layer needs a key.',
+            timestamp: 1,
+          }],
+        }),
+      },
+    })
+    useWorkspaceChatContextStore.getState().addReference(ACTIVE_TAB, {
+      kind: 'chat-selection',
+      path: 'chat://assistant/assistant-highlight',
+      name: 'Assistant message',
+      quote: 'caching layer',
+      note: 'Needs a cache key.',
+      sourceRole: 'assistant',
+      messageId: 'assistant-highlight',
+    })
+
+    const { container } = render(<MessageList />)
+
+    expect(container.querySelector('[data-chat-message-id="assistant-highlight"]')).toBeTruthy()
+    const ranges = highlights.get(CHAT_ANNOTATION_HIGHLIGHT)?.ranges ?? []
+    expect(ranges).toHaveLength(1)
+    expect(ranges[0]!.toString()).toBe('caching layer')
+
+    act(() => useWorkspaceChatContextStore.getState().clearReferences(ACTIVE_TAB))
+
+    expect(highlights.has(CHAT_ANNOTATION_HIGHLIGHT)).toBe(false)
+  })
+
+  it('does not highlight plain add-to-chat references without a note', () => {
+    const highlights = new Map<string, { ranges: Range[] }>()
+    class TestHighlight {
+      ranges: Range[] = []
+
+      add(range: Range) {
+        this.ranges.push(range)
+      }
+    }
+    vi.stubGlobal('CSS', { highlights })
+    vi.stubGlobal('Highlight', TestHighlight)
+    useChatStore.setState({
+      sessions: {
+        [ACTIVE_TAB]: makeSessionState({
+          messages: [{
+            id: 'assistant-plain',
+            type: 'assistant_text',
+            content: 'A plain quoted sentence.',
+            timestamp: 1,
+          }],
+        }),
+      },
+    })
+    useWorkspaceChatContextStore.getState().addReference(ACTIVE_TAB, {
+      kind: 'chat-selection',
+      path: 'chat://assistant/assistant-plain',
+      name: 'Assistant message',
+      quote: 'plain quoted sentence',
+      sourceRole: 'assistant',
+      messageId: 'assistant-plain',
+    })
+
+    render(<MessageList />)
+
+    expect(highlights.has(CHAT_ANNOTATION_HIGHLIGHT)).toBe(false)
   })
 
   it('closes the annotation card on Escape without writing a reference', async () => {

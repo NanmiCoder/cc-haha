@@ -28,6 +28,11 @@ import { prefersSelectionMenuAbove } from '../../stores/selectionMenuPlacementSt
 import type { TranslationKey } from '../../i18n/locales/en'
 import { UserMessage } from './UserMessage'
 import { ChatAnnotationCard } from './ChatAnnotationCard'
+import {
+  clearAnnotationHighlights,
+  paintAnnotationHighlights,
+  resolveAnnotationRanges,
+} from './chatAnnotationHighlights'
 import { AssistantMessage } from './AssistantMessage'
 import { ThinkingBlock } from './ThinkingBlock'
 import { ToolCallBlock } from './ToolCallBlock'
@@ -775,6 +780,7 @@ function SelectableChatMessage({
     <div
       ref={rootRef}
       data-chat-selectable-message={role}
+      data-chat-message-id={messageId}
       onKeyDown={(event) => {
         if (event.key === 'Escape') setSelectionMenu(null)
       }}
@@ -2741,6 +2747,7 @@ export function MessageList({
       window.clearTimeout(conversationFindRefreshTimerRef.current)
     }
     clearConversationFindHighlights()
+    clearAnnotationHighlights()
   }, [])
 
   useLayoutEffect(() => {
@@ -3981,6 +3988,42 @@ export function MessageList({
     if (!root) return
     paintConversationFindHighlights(root, activeConversationFindMatch)
   }, [activeConversationFindMatch, virtualTranscriptWindow.items])
+
+  const chatContextReferences = useWorkspaceChatContextStore((state) =>
+    resolvedSessionId ? state.referencesBySession[resolvedSessionId] : undefined,
+  )
+
+  // Pending annotated selections get a lightweight highlight in the source
+  // message. The reference store is the only source of truth: sending clears
+  // references, removing one deletes it, and nothing survives a reload.
+  useLayoutEffect(() => {
+    const root = scrollContentRef.current
+    if (!root) return
+
+    const references = chatContextReferences ?? []
+    const hasAnnotatedReferences = references.some(
+      (reference) => reference.kind === 'chat-selection' && Boolean(reference.note?.trim()),
+    )
+    let frame: number | null = null
+    let cancelled = false
+
+    const paint = (attempt: number) => {
+      if (cancelled) return
+      const ranges = resolveAnnotationRanges(root, references)
+      paintAnnotationHighlights(ranges)
+      // The message element or its final text can land a frame after the
+      // reference does; retry briefly before accepting "no match".
+      if (hasAnnotatedReferences && ranges.length === 0 && attempt < 2) {
+        frame = window.requestAnimationFrame(() => paint(attempt + 1))
+      }
+    }
+    paint(0)
+
+    return () => {
+      cancelled = true
+      if (frame !== null) window.cancelAnimationFrame(frame)
+    }
+  }, [chatContextReferences, resolvedSessionId, messages.length, virtualTranscriptWindow.items])
 
   const restoreWorkspaceOrigin = useCallback((origin: WorkspaceOrigin, attempt = 0) => {
     const container = scrollContainerRef.current
