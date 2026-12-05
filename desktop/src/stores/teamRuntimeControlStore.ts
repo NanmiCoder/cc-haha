@@ -198,6 +198,7 @@ export const useTeamRuntimeControlStore = create<TeamRuntimeControlState>((set, 
         const response = await teamsApi.updateMemberRuntime(scope.teamName, agentId, {
           providerId: runtime.providerId, modelId: runtime.modelId,
           ...(runtime.effortLevel ? { effortLevel: runtime.effortLevel } : {}),
+          ...(runtime.openAIFastMode !== undefined ? { openAIFastMode: runtime.openAIFastMode } : {}),
           leadSessionId: scope.leadSessionId, incarnationId: scope.incarnationId,
           expectedRevision: control.revision, sessionId,
         })

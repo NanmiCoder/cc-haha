@@ -63,6 +63,23 @@ describe('team runtime control state', () => {
     expect(mocks.resumeRuntime).not.toHaveBeenCalled()
   })
 
+  it('carries Fast mode in the member save only when the runtime defines it', async () => {
+    await useTeamRuntimeControlStore.getState().refresh(scope)
+    mocks.updateMemberRuntime
+      .mockResolvedValueOnce({ ok: true, member: { agentId: 'reader@review-team', model: 'gpt-6-luna', openAIFastMode: true }, control: control(6) })
+      .mockResolvedValueOnce({ ok: true, member: { agentId: 'writer@review-team', model: 'glm-5.3' }, control: control(7) })
+
+    await useTeamRuntimeControlStore.getState().saveMember(scope, 'reader@review-team', 'reader-cli', {
+      providerId: 'openai-official', modelId: 'gpt-6-luna', effortLevel: 'high', openAIFastMode: true,
+    })
+    await useTeamRuntimeControlStore.getState().saveMember(scope, 'writer@review-team', 'writer-cli', {
+      providerId: 'zhipu', modelId: 'glm-5.3',
+    })
+
+    expect(mocks.updateMemberRuntime.mock.calls[0]![2]).toMatchObject({ openAIFastMode: true })
+    expect(mocks.updateMemberRuntime.mock.calls[1]![2]).not.toHaveProperty('openAIFastMode')
+  })
+
   it.each(['running', 'pausing', 'resuming', 'partial'] as const)('does not treat %s as a confirmed pause', async status => {
     mocks.getRuntimeControl.mockResolvedValue({ control: control(5, status) })
     await useTeamRuntimeControlStore.getState().refresh(scope)

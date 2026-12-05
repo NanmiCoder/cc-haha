@@ -327,7 +327,7 @@ function withMemberRuntime(
   team: TeamDetail,
   target: TeamDetail,
   agentId: string,
-  runtime: Pick<TeamMember, 'model' | 'providerId' | 'providerName' | 'effortLevel'>,
+  runtime: Pick<TeamMember, 'model' | 'providerId' | 'providerName' | 'effortLevel' | 'openAIFastMode'>,
 ): TeamDetail {
   if (team.name !== target.name || teamIdentityKey(team) !== teamIdentityKey(target)) return team
   if (!team.members.some((member) => member.agentId === agentId)) return team
@@ -1813,6 +1813,7 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
       providerId: updated?.providerId !== undefined ? updated.providerId : selection.providerId,
       providerName: updated?.providerName ?? member.providerName,
       effortLevel: selection.effortLevel,
+      openAIFastMode: updated?.openAIFastMode !== undefined ? updated.openAIFastMode : selection.openAIFastMode,
     }
     set((state) => ({
       activeTeam: state.activeTeam
