@@ -133,6 +133,16 @@ export function AgentTeamsRuntimeControls({ team, readOnly = false }: { team: Te
     })))
     setSaveError(null)
   }
+  // Fast belongs to selected ChatGPT Official members only; a mixed selection
+  // keeps every other member's provider, model and effort untouched.
+  const updateSelectedFast = (enabled: boolean) => {
+    if (!canEdit || saving) return
+    setDrafts(current => Object.fromEntries(Object.entries(current).map(([id, runtime]) => {
+      if (!selected.includes(id) || runtime.providerId !== OPENAI_OFFICIAL_PROVIDER_ID) return [id, runtime]
+      return [id, { ...runtime, openAIFastMode: enabled }]
+    })))
+    setSaveError(null)
+  }
   const openEditor = () => {
     setDrafts(Object.fromEntries(editableMembers.map(member => [member.agentId, runtimeOf(member)!])))
     setSelected([])
@@ -184,7 +194,7 @@ export function AgentTeamsRuntimeControls({ team, readOnly = false }: { team: Te
       <div className="mt-4 flex flex-wrap items-center gap-3">
         <Checkbox label={t('agentTeams.runtime.selectAll')} checked={editableMembers.length > 0 && editableMembers.every(member => selected.includes(member.agentId))} indeterminate={selected.length > 0 && !editableMembers.every(member => selected.includes(member.agentId))} disabled={!canEdit || saving} onChange={event => setSelected(event.target.checked ? editableMembers.map(member => member.agentId) : [])} />
         {batchRuntime && <div className="min-w-[180px] flex-1">
-          <ModelSelector appearance="field" fluid effortEditable fastModeEditable ariaLabel={t('agentTeams.runtime.batch')} runtimeSelection={batchRuntime} disabled={!canEdit || saving} onRuntimeSelectionChange={runtime => { for (const id of selected) updateDraft(id, runtime) }} onEffortChange={updateSelectedEffort} />
+          <ModelSelector appearance="field" fluid effortEditable fastModeEditable ariaLabel={t('agentTeams.runtime.batch')} runtimeSelection={batchRuntime} disabled={!canEdit || saving} onRuntimeSelectionChange={runtime => { for (const id of selected) updateDraft(id, runtime) }} onEffortChange={updateSelectedEffort} onFastModeChange={updateSelectedFast} />
         </div>}
       </div>
       <div className="mt-4 space-y-3">

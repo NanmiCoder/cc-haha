@@ -89,6 +89,9 @@ export function resolveProposedTeamPlan(plan: ProposedTeamPlan, context: ToolUse
   const state = context.getAppState()
   const leaderRuntime = getTeamLeaderRuntime(context.options.mainLoopModel ?? state.mainLoopModelForSession ?? state.mainLoopModel ?? '')
   const agentCatalog = snapshotTeamAgents(context)
+  // Fast belongs to the leader alone unless the user explicitly follows it;
+  // inheriting the leader's provider/model must not silently enable billing.
+  const { openAIFastMode: _leaderFastMode, ...leaderDefaults } = leaderRuntime
   const members: TeamPlanMember[] = plan.members.map(member => {
     const agentType = member.agentType || 'general-purpose'
     const agentSnapshot = agentCatalog[agentType]
@@ -107,7 +110,7 @@ export function resolveProposedTeamPlan(plan: ProposedTeamPlan, context: ToolUse
     // suggestion the lead makes, as it does when members are staged one by one.
     const presetRuntime = resolvePresetProviderRuntime(agentSnapshot)
     const runtime: TeamPlanRuntime = presetRuntime ?? (suggested && !normalizeSuggestion ? suggested : {
-      ...leaderRuntime,
+      ...leaderDefaults,
       modelId: resolveTeammateModel(normalizeSuggestion ? suggested?.modelId : undefined, leaderRuntime.modelId, agentSnapshot.model, true),
     })
     if ((!suggested || normalizeSuggestion) && !presetRuntime) {

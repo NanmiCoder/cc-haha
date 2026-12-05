@@ -178,6 +178,14 @@ export function AgentTeamsPlanCard({ sessionId }: { sessionId: string }) {
   const batchRuntime = (runtime: RuntimeSelection) => {
     edit(sessionId, { members: members.map(member => selected.includes(member.id) ? { ...member, runtime: runtimeFor(runtime) } : member) })
   }
+  // Fast is its own batch field: it applies to the selected ChatGPT Official
+  // members and leaves everyone's provider, model and effort alone.
+  const batchFastMode = (enabled: boolean) => {
+    edit(sessionId, { members: members.map(member => {
+      if (!selected.includes(member.id) || member.runtime.providerId !== OPENAI_OFFICIAL_PROVIDER_ID) return member
+      return { ...member, runtime: { ...member.runtime, openAIFastMode: enabled } }
+    }) })
+  }
   // Batch effort keeps each member's provider and model; a level a member's
   // model does not accept leaves that member's effort as it was.
   const batchEffort = (level: ReasoningEffortLevel) => {
@@ -297,7 +305,7 @@ export function AgentTeamsPlanCard({ sessionId }: { sessionId: string }) {
               {plan.state === 'review_pending' && <div className="mt-4 space-y-3">
                 {selected.length > 0 && <div className="team-plan-batch v6c-glass-card space-y-3 rounded-[var(--radius-card-inner)] border border-[var(--color-border)] p-3">
                   <p className="text-xs font-medium text-[var(--color-text-primary)]">{t('teamPlan.selectedCount', { count: selected.length })}</p>
-                  <ModelSelector appearance="field" fluid effortEditable fastModeEditable ariaLabel={t('teamPlan.batch')} runtimeSelection={selection(members.find(member => selected.includes(member.id))?.runtime ?? leaderRuntime)} onRuntimeSelectionChange={batchRuntime} onEffortChange={batchEffort} disabled={!editable} />
+                  <ModelSelector appearance="field" fluid effortEditable fastModeEditable ariaLabel={t('teamPlan.batch')} runtimeSelection={selection(members.find(member => selected.includes(member.id))?.runtime ?? leaderRuntime)} onRuntimeSelectionChange={batchRuntime} onEffortChange={batchEffort} onFastModeChange={batchFastMode} disabled={!editable} />
                   <Button block size="base" variant="ghost" disabled={!editable} onClick={() => batchRuntime(selection(leaderRuntime))}>{t('teamPlan.followLeader')}</Button>
                 </div>}
                 <Button block size="base" variant="ghost" disabled={!editable} onClick={() => edit(sessionId, { members: members.map(member => ({ ...member, runtime: member.suggestedRuntime ?? member.runtime })) })}>{t('teamPlan.restore')}</Button>

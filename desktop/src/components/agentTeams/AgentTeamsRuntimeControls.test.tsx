@@ -17,13 +17,14 @@ const mocks = vi.hoisted(() => ({
 }))
 vi.mock('@/api/teams', () => ({ teamsApi: { ...mocks, list: vi.fn(), get: vi.fn(), getWorkbenchForSession: vi.fn(), getMemberTranscript: vi.fn(), sendMemberMessage: vi.fn(), delete: vi.fn() } }))
 vi.mock('@/components/controls/ModelSelector', () => ({
-  ModelSelector: ({ ariaLabel, disabled, runtimeSelection, onRuntimeSelectionChange, onEffortChange, fastModeEditable }: {
+  ModelSelector: ({ ariaLabel, disabled, runtimeSelection, onRuntimeSelectionChange, onEffortChange, onFastModeChange, fastModeEditable }: {
     ariaLabel?: string; disabled?: boolean; runtimeSelection?: RuntimeSelection
     onRuntimeSelectionChange: (selection: RuntimeSelection) => void
-    onEffortChange?: (level: 'high') => void; fastModeEditable?: boolean
+    onEffortChange?: (level: 'high') => void; onFastModeChange?: (enabled: boolean) => void; fastModeEditable?: boolean
   }) => <div>
     <button type="button" aria-label={ariaLabel} disabled={disabled} data-model={runtimeSelection?.modelId} data-fast={String(runtimeSelection?.openAIFastMode)} data-fast-editable={String(fastModeEditable)} onClick={() => onRuntimeSelectionChange(mocks.nextSelection)}>{ariaLabel}</button>
     {onEffortChange && <button type="button" aria-label={`${ariaLabel} effort`} disabled={disabled} onClick={() => onEffortChange('high')}>{ariaLabel} effort</button>}
+    {onFastModeChange && <button type="button" aria-label={`${ariaLabel} fast`} disabled={disabled} data-fast={String(runtimeSelection?.openAIFastMode)} onClick={() => onFastModeChange(!runtimeSelection?.openAIFastMode)}>{ariaLabel} fast</button>}
   </div>,
 }))
 
@@ -226,6 +227,38 @@ describe('AgentTeamsRuntimeControls', () => {
     await waitFor(() => expect(mocks.updateMemberRuntime).toHaveBeenCalledTimes(2))
     expect(mocks.updateMemberRuntime.mock.calls.map(call => [call[2].effortLevel, call[2].openAIFastMode])).toEqual([
       ['high', true], ['high', true],
+    ])
+  })
+
+  it('toggles batch Fast only for selected official members without copying their models', async () => {
+    const mixed = fastModeTeam()
+    mixed.members = mixed.members.map(member => {
+      if (member.agentId === 'reader@review-team') return { ...member, model: 'gpt-6-sol', effortLevel: 'low', openAIFastMode: false }
+      if (member.agentId === 'writer@review-team') return { ...member, model: 'gpt-6-luna', effortLevel: 'high', openAIFastMode: false }
+      return member
+    })
+    mixed.members.push({ agentId: 'other@review-team', name: 'other', role: 'engineer', status: 'idle', activity: 'stopped', model: 'glm-5.3', providerId: 'zhipu', effortLevel: 'high', sessionId: 'other-cli' })
+    useTeamStore.setState({ activeTeam: mixed })
+    mocks.getRuntimeControl.mockResolvedValue({ control: {
+      ...control(), resumeEligibleCount: 3,
+      members: [...control().members, { agentId: 'other@review-team', sessionId: 'other-cli', planId: 'initial-plan', memberId: 'other', name: 'other', status: 'paused' }],
+    } })
+    mocks.updateMemberRuntime.mockImplementation(async (_teamName: string, agentId: string, value: RuntimeSelection) => ({
+      ok: true,
+      member: { agentId, model: value.modelId, providerId: value.providerId, ...(value.openAIFastMode !== undefined ? { openAIFastMode: value.openAIFastMode } : {}) },
+      control: control('paused', 6),
+    }))
+    render(<AgentTeamsRuntimeControls team={mixed} />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit member models' }))
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select all members' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Model for selected members fast' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Save models' }))
+
+    await waitFor(() => expect(mocks.updateMemberRuntime).toHaveBeenCalledTimes(2))
+    expect(mocks.updateMemberRuntime.mock.calls.map(call => call[1])).toEqual(['reader@review-team', 'writer@review-team'])
+    expect(mocks.updateMemberRuntime.mock.calls.map(call => call[2])).toMatchObject([
+      { providerId: OPENAI_OFFICIAL_PROVIDER_ID, modelId: 'gpt-6-sol', effortLevel: 'low', openAIFastMode: true },
+      { providerId: OPENAI_OFFICIAL_PROVIDER_ID, modelId: 'gpt-6-luna', effortLevel: 'high', openAIFastMode: true },
     ])
   })
 

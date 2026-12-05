@@ -268,8 +268,17 @@ describe('whole-team planning tools', () => {
       expect(member.suggestedRuntime).toEqual(member.runtime)
     })
 
-    test('automatic suggestions preserve a manually configured Agent model and effort', () => {
-      context.options.agentDefinitions.activeAgents.push({
+    test('the leader Fast flag stays on the leader unless the user follows it', () => {
+      process.env.CC_HAHA_TEAM_LEADER_RUNTIME = JSON.stringify({
+        providerId: 'openai-official', modelId: 'gpt-6-sol', effortLevel: 'high', openAIFastMode: true,
+      })
+      context.options.mainLoopModel = 'gpt-6-sol'
+      const resolved = resolveProposedTeamPlan({ members: [{ id: 'w', name: 'w', agentType: 'general-purpose', prompt: 'Work' }], tasks: [] }, context)
+      expect(resolved.leaderRuntime.openAIFastMode).toBe(true)
+      expect(resolved.members[0]!.runtime).not.toHaveProperty('openAIFastMode')
+    })
+
+    test('automatic suggestions preserve a manually configured Agent model and effort', () => {      context.options.agentDefinitions.activeAgents.push({
         agentType: 'manual-pro', source: 'flagSettings', whenToUse: 'Fixture',
         rawSystemPrompt: 'Fixture instructions', getSystemPrompt: () => 'Fixture instructions', model: 'deepseek-v4-pro', effort: 'low',
       })

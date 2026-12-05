@@ -31,6 +31,23 @@ describe('desktop team policy', () => {
     expect(process.env.CC_HAHA_TEAM_LEADER_RUNTIME).toBe(runtime)
   })
 
+  test('carries the desktop leader OpenAI Fast flag through the runtime envelope', () => {
+    process.env.CC_HAHA_TEAM_LEADER_RUNTIME = JSON.stringify({
+      providerId: 'openai-official', modelId: 'gpt-6-sol', effortLevel: 'high', openAIFastMode: true,
+    })
+    expect(getTeamLeaderRuntime('')).toEqual({
+      providerId: 'openai-official', modelId: 'gpt-6-sol', effortLevel: 'high', openAIFastMode: true,
+    })
+    process.env.CC_HAHA_TEAM_LEADER_RUNTIME = JSON.stringify({
+      providerId: 'openai-official', modelId: 'gpt-6-sol', openAIFastMode: false,
+    })
+    expect(getTeamLeaderRuntime('')).not.toHaveProperty('openAIFastMode')
+    process.env.CC_HAHA_TEAM_LEADER_RUNTIME = JSON.stringify({
+      providerId: 'openai-official', modelId: 'gpt-6-sol', openAIFastMode: 'yes',
+    })
+    expect(getTeamLeaderRuntime('')).not.toHaveProperty('openAIFastMode')
+  })
+
   test('fails closed instead of guessing a provider', () => {
     for (const runtime of ['null', '{}', 'bad-json', '{"providerId":""}']) {
       process.env.CC_HAHA_TEAM_LEADER_RUNTIME = runtime
