@@ -337,6 +337,14 @@ Agent Teams supports two execution backends:
 | **tmux** | Runs in a separate tmux pane | When an independent terminal view is needed |
 | **iTerm2** | Runs in a separate iTerm2 window | For macOS iTerm2 users |
 
+### OpenAI Fast on member runtimes
+
+A team member runtime can carry an optional `openAIFastMode` alongside `providerId` / `modelId` / `effortLevel`. It travels with the team plan draft, approval snapshot, team member file, and runtime update contract. Saving a paused member only rewrites the approved runtime; it starts or restarts no member process.
+
+The server keeps exactly one combination: ChatGPT Official plus an explicit `true`. `resolveMemberRuntime`, plan PATCH normalization, and runtime updates delete the field on every other provider, so a stale value cannot come back through extension preservation. At worker start, a validated Fast flag enters the conversation launch options and the server sets `CC_HAHA_OPENAI_FAST_MODE=1`; the OpenAI request layer then sends `service_tier: "priority"`. Old plans and team files without the field are treated as off, with no migration.
+
+Fast does not propagate through "inherit the lead": plan proposals and individual member spawns strip the lead's Fast first, and only an explicit **Follow the lead** copies it. The lead's own Fast reaches the plan proposal through `CC_HAHA_TEAM_LEADER_RUNTIME`, which is what the UI shows as the lead's state.
+
 ## Custom Agents
 
 In addition to built-in agents, you can create your own specialized agents.

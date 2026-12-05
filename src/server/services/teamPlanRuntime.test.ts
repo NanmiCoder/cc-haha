@@ -53,6 +53,19 @@ describe('team preset model resolution', () => {
     expect(validated.members[0]?.agentSnapshot?.model).toBe(requestedModel)
   })
 
+  test.each([
+    ['openai-official', 'gpt-5.4', true, true],
+    ['openai-official', 'gpt-5.4', false, false],
+    ['openai-official', 'gpt-5.4', undefined, false],
+    [CLAUDE_OFFICIAL_PROVIDER_ID, 'claude-opus-4-6', true, false],
+  ] as const)('approves Fast only for an opted-in official OpenAI member (%s, %s, %s)', async (providerId, modelId, fast, enabled) => {
+    const plan = modelPlan(providerId, modelId)
+    if (fast !== undefined) plan.members[0]!.runtime.openAIFastMode = fast
+    const approved = await validateTeamPlanRuntime(plan)
+    if (enabled) expect(approved.members[0]!.runtime.openAIFastMode).toBe(true)
+    else expect(approved.members[0]!.runtime).not.toHaveProperty('openAIFastMode')
+  })
+
   test('retains an explicit Claude version for the official provider', async () => {
     const validated = await validateTeamPlanRuntime(modelPlan(CLAUDE_OFFICIAL_PROVIDER_ID, 'claude-opus-4-6'))
     expect(validated.members[0]?.runtime).toEqual({ providerId: CLAUDE_OFFICIAL_PROVIDER_ID, modelId: 'claude-opus-4-6' })

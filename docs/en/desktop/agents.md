@@ -31,6 +31,8 @@ For desktop Agent Teams started through human approval, the team workbench can p
 
 After an application restart, the original team stays paused until a new action. New messages to the main conversation or a member retain their existing coordination behavior. Use **Resume team** when you want all eligible members to resume reliably.
 
+If a member runs a GPT model from ChatGPT Official (OpenAI Official), its model picker also shows a **Fast mode** toggle. It is available in all three places: team plan member assignment, **Edit member models** after pausing, and the member's conversation composer. Fast is saved with the member and survives resume or a restart, and the member's actual requests run in Fast mode. It only appears for ChatGPT Official models and is cleared silently when you switch to another provider. Batch model changes carry Fast along; changing only effort or Fast leaves other members' models untouched. **Follow the lead** copies the lead's Fast state, while members that inherit the lead by default do not turn it on. Fast may use more quota.
+
 ## Built-in agents
 
 Available without any setup:

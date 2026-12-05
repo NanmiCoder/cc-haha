@@ -24,5 +24,7 @@ export function getTeamLeaderRuntime(fallbackModel: string): TeamPlanRuntime {
     modelId,
     ...('effortLevel' in value && typeof value.effortLevel === 'string'
       ? { effortLevel: value.effortLevel } : {}),
+    ...('openAIFastMode' in value && value.openAIFastMode === true
+      ? { openAIFastMode: true } : {}),
   }
 }

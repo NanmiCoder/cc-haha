@@ -100,10 +100,21 @@ type Props = {
   /** Lets a controlled runtime picker edit effort too, as the composer does. */
   effortEditable?: boolean
   /**
+   * Lets a controlled runtime picker edit and persist OpenAI Fast mode. Only
+   * entries that write the flag back to their own store should opt in; the
+   * composer keeps its runtimeKey-driven behavior without it.
+   */
+  fastModeEditable?: boolean
+  /**
    * Receives effort changes on their own, for a picker that stands in for
    * several runtimes and must not copy its provider and model onto them.
    */
   onEffortChange?: (level: ReasoningEffortLevel) => void
+  /**
+   * Receives OpenAI Fast changes on their own, for a picker that stands in for
+   * several runtimes and must not copy its provider and model onto them.
+   */
+  onFastModeChange?: (enabled: boolean) => void
   /**
    * Choices listed above the providers that are not provider-backed, e.g. an
    * Agent following its session. Their selections keep the given providerId.
@@ -436,7 +447,9 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
   runtimeKey,
   lockedProviderId,
   effortEditable = false,
+  fastModeEditable = false,
   onEffortChange,
+  onFastModeChange,
   leadingChoices,
   savedProvidersOnly = false,
   includeAntigravity = false,
@@ -886,7 +899,12 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     ? EFFORT_OPTIONS.filter((option) => option.value !== 'xhigh')
     : EFFORT_OPTIONS.filter((option) => supportedRuntimeEfforts.includes(option.value))
   const showEffortPill = canEditRuntimeEffort && !!selectedRuntimeEffort && runtimeEffortOptions.length > 0
-  const showOpenAIFastMode = activeRuntimeSelection?.providerId === OPENAI_OFFICIAL_PROVIDER_ID && lockedProviderId === undefined
+  // A controlled picker only offers Fast when its caller persists it; the
+  // composer is runtime-scoped already.
+  const showOpenAIFastMode = activeRuntimeSelection?.providerId === OPENAI_OFFICIAL_PROVIDER_ID &&
+    lockedProviderId === undefined &&
+    canEditRuntimeEffort &&
+    (runtimeKey !== undefined || fastModeEditable)
   const isClaudeOfficialSelection = activeRuntimeSelection?.providerId === null
   const isAnthropicSavedProvider =
     selectedRuntimeProvider !== null &&
@@ -1049,6 +1067,12 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
 
   const handleOpenAIFastModeChange = (enabled: boolean, options?: { closeDropdown?: boolean }) => {
     if (!activeRuntimeSelection || !showOpenAIFastMode) return
+    // A picker standing in for several members persists Fast alone; copying its
+    // provider/model onto each member would silently rewrite their runtimes.
+    if (onFastModeChange) {
+      onFastModeChange(enabled)
+      return
+    }
     handleRuntimeSelect({ ...activeRuntimeSelection, openAIFastMode: enabled }, options)
   }
 

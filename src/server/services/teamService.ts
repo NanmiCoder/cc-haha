@@ -91,6 +91,7 @@ export type TeamMember = {
   providerId?: string | null
   providerName?: string
   effortLevel?: string
+  openAIFastMode?: boolean
   color?: string
   backendType?: string
   status: 'running' | 'completed' | 'idle' | 'failed'
@@ -1454,6 +1455,7 @@ type TeamFileRaw = {
     providerId?: string | null
     providerName?: string
     effortLevel?: string
+    openAIFastMode?: boolean
     prompt?: string
     color?: string
     joinedAt: number
@@ -1620,6 +1622,7 @@ export class TeamService {
         ...(m.providerId !== undefined ? { providerId: m.providerId } : {}),
         ...(m.providerName !== undefined ? { providerName: m.providerName } : {}),
         ...(m.effortLevel !== undefined ? { effortLevel: m.effortLevel } : {}),
+        ...(m.openAIFastMode !== undefined ? { openAIFastMode: m.openAIFastMode } : {}),
         color: m.color,
         backendType: m.backendType,
         status: failure.lastError && !failure.autoRetry ? 'failed' : this.deriveStatus(m.isActive),

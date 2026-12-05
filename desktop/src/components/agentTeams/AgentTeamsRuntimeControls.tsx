@@ -5,7 +5,7 @@ import { Badge, type Tone } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
 import { Checkbox } from '@/components/ui/Checkbox'
 import { Modal } from '@/components/ui/Modal'
-import { CLAUDE_OFFICIAL_PROVIDER_ID } from '@/constants/openaiOfficialProvider'
+import { CLAUDE_OFFICIAL_PROVIDER_ID, OPENAI_OFFICIAL_PROVIDER_ID } from '@/constants/openaiOfficialProvider'
 import { getBundledPresetReasoningProviderKind } from '@/config/providerPresets'
 import { useTranslation, type TranslationKey } from '@/i18n'
 import { getProviderModelCapabilityOverride } from '@/lib/runtimeSelection'
@@ -35,11 +35,13 @@ function runtimeOf(member: TeamMember): RuntimeSelection | null {
     providerId: member.providerId === CLAUDE_OFFICIAL_PROVIDER_ID ? null : member.providerId ?? null,
     modelId: member.model,
     ...(['low', 'medium', 'high', 'xhigh', 'max'].includes(effort ?? '') ? { effortLevel: effort as RuntimeSelection['effortLevel'] } : {}),
+    ...(member.openAIFastMode !== undefined ? { openAIFastMode: member.openAIFastMode } : {}),
   }
 }
 
 function sameRuntime(left: RuntimeSelection | null, right: RuntimeSelection): boolean {
-  return !!left && left.providerId === right.providerId && left.modelId === right.modelId && left.effortLevel === right.effortLevel
+  return !!left && left.providerId === right.providerId && left.modelId === right.modelId &&
+    left.effortLevel === right.effortLevel && Boolean(left.openAIFastMode) === Boolean(right.openAIFastMode)
 }
 
 /** Live controls operate on the current team incarnation, independently of replay. */
@@ -107,8 +109,14 @@ export function AgentTeamsRuntimeControls({ team, readOnly = false }: { team: Te
     setDrafts(current => {
       const previous = current[agentId]
       const modelChanged = previous?.providerId !== runtime.providerId || previous.modelId !== runtime.modelId
+      // Fast mode only exists for ChatGPT Official; a new provider must not inherit it.
+      const clearFast = modelChanged && runtime.providerId !== OPENAI_OFFICIAL_PROVIDER_ID
       // A new model must not introduce the composer's global effort into a member.
-      const value = modelChanged && previous?.effortLevel === undefined ? { ...runtime, effortLevel: undefined } : runtime
+      const value = {
+        ...runtime,
+        ...(modelChanged && previous?.effortLevel === undefined ? { effortLevel: undefined } : {}),
+        ...(clearFast ? { openAIFastMode: undefined } : {}),
+      }
       return { ...current, [agentId]: value }
     })
     setSaveError(null)
@@ -122,6 +130,16 @@ export function AgentTeamsRuntimeControls({ team, readOnly = false }: { team: Te
         ? normalizeModelReasoningEffort(runtime.modelId, level, provider.apiFormat, getProviderModelCapabilityOverride(provider, runtime.modelId), getBundledPresetReasoningProviderKind(provider.presetId))
         : level
       return [id, effortLevel ? { ...runtime, effortLevel } : runtime]
+    })))
+    setSaveError(null)
+  }
+  // Fast belongs to selected ChatGPT Official members only; a mixed selection
+  // keeps every other member's provider, model and effort untouched.
+  const updateSelectedFast = (enabled: boolean) => {
+    if (!canEdit || saving) return
+    setDrafts(current => Object.fromEntries(Object.entries(current).map(([id, runtime]) => {
+      if (!selected.includes(id) || runtime.providerId !== OPENAI_OFFICIAL_PROVIDER_ID) return [id, runtime]
+      return [id, { ...runtime, openAIFastMode: enabled }]
     })))
     setSaveError(null)
   }
@@ -176,14 +194,14 @@ export function AgentTeamsRuntimeControls({ team, readOnly = false }: { team: Te
       <div className="mt-4 flex flex-wrap items-center gap-3">
         <Checkbox label={t('agentTeams.runtime.selectAll')} checked={editableMembers.length > 0 && editableMembers.every(member => selected.includes(member.agentId))} indeterminate={selected.length > 0 && !editableMembers.every(member => selected.includes(member.agentId))} disabled={!canEdit || saving} onChange={event => setSelected(event.target.checked ? editableMembers.map(member => member.agentId) : [])} />
         {batchRuntime && <div className="min-w-[180px] flex-1">
-          <ModelSelector appearance="field" fluid effortEditable ariaLabel={t('agentTeams.runtime.batch')} runtimeSelection={batchRuntime} disabled={!canEdit || saving} onRuntimeSelectionChange={runtime => { for (const id of selected) updateDraft(id, runtime) }} onEffortChange={updateSelectedEffort} />
+          <ModelSelector appearance="field" fluid effortEditable fastModeEditable ariaLabel={t('agentTeams.runtime.batch')} runtimeSelection={batchRuntime} disabled={!canEdit || saving} onRuntimeSelectionChange={runtime => { for (const id of selected) updateDraft(id, runtime) }} onEffortChange={updateSelectedEffort} onFastModeChange={updateSelectedFast} />
         </div>}
       </div>
       <div className="mt-4 space-y-3">
         {editableMembers.map(member => <div key={member.sessionId} className="v6c-glass-card flex min-w-0 flex-wrap items-center gap-3 rounded-[var(--radius-card-inner)] border border-[var(--color-border)] p-3">
           <Checkbox label={member.name || member.agentId} checked={selected.includes(member.agentId)} disabled={!canEdit || saving} containerClassName="min-w-0 flex-1" onChange={event => setSelected(ids => event.target.checked ? [...ids, member.agentId] : ids.filter(id => id !== member.agentId))} />
           {drafts[member.agentId] && <div className="min-w-[180px] flex-[1_1_280px]">
-            <ModelSelector appearance="field" fluid effortEditable ariaLabel={`${member.name || member.agentId} · ${t('teamPlan.model')}`} runtimeSelection={drafts[member.agentId]} disabled={!canEdit || saving} onRuntimeSelectionChange={runtime => updateDraft(member.agentId, runtime)} />
+            <ModelSelector appearance="field" fluid effortEditable fastModeEditable ariaLabel={`${member.name || member.agentId} · ${t('teamPlan.model')}`} runtimeSelection={drafts[member.agentId]} disabled={!canEdit || saving} onRuntimeSelectionChange={runtime => updateDraft(member.agentId, runtime)} />
           </div>}
           {drafts[member.agentId]?.effortLevel && <Button size="sm" variant="ghost" disabled={!canEdit || saving} onClick={() => setDrafts(current => ({ ...current, [member.agentId]: { ...current[member.agentId]!, effortLevel: undefined } }))}>{t('agentTeams.runtime.defaultEffort')}</Button>}
         </div>)}

@@ -7,7 +7,7 @@ vi.mock('@/api/client', () => ({ api: { get: vi.fn(), patch: vi.fn(), post: vi.f
 describe('team member wire contract', () => {
   it("switches a member's model through its team, never a session route", () => {
     const change = {
-      providerId: null, modelId: 'claude-sonnet-4-6', effortLevel: 'high',
+      providerId: null, modelId: 'claude-sonnet-4-6', effortLevel: 'high', openAIFastMode: true,
       leadSessionId: 'lead', incarnationId: 'incarnation', expectedRevision: 7, sessionId: 'reader-cli',
     }
     teamsApi.updateMemberRuntime('team / one', 'reader@team / one', change)

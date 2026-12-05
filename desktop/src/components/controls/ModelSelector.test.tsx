@@ -1377,6 +1377,55 @@ describe('ModelSelector', () => {
     expect(screen.getByRole('button', { name: 'Effort: X-High' })).toBeInTheDocument()
   })
 
+  it('gates the OpenAI Fast switch on the fastModeEditable capability in controlled runtime pickers', async () => {
+    useHahaOpenAIOAuthStore.setState({
+      status: { loggedIn: true, expiresAt: null, email: null, accountId: null },
+      fetchStatus: async () => {},
+    })
+    useSettingsStore.setState({ locale: 'en', effortLevel: 'high' })
+    useProviderStore.setState({ providers: [], activeId: OPENAI_OFFICIAL_PROVIDER_ID, hasLoadedProviders: true })
+    const onRuntimeSelectionChange = vi.fn()
+    const runtimeSelection = {
+      providerId: OPENAI_OFFICIAL_PROVIDER_ID,
+      modelId: 'gpt-6-sol',
+      effortLevel: 'high' as const,
+    }
+
+    const { rerender } = render(
+      <ModelSelector
+        runtimeSelection={runtimeSelection}
+        onRuntimeSelectionChange={onRuntimeSelectionChange}
+        effortEditable
+      />,
+    )
+
+    // A controlled picker without runtimeKey or the capability must not offer
+    // Fast: nothing there would persist it.
+    await clickByRole('Effort: High')
+    expect(screen.queryByRole('switch', { name: 'Fast mode' })).not.toBeInTheDocument()
+    fireEvent.keyDown(screen.getByRole('slider', { name: 'Effort' }), { key: 'Escape' })
+
+    rerender(
+      <ModelSelector
+        runtimeSelection={runtimeSelection}
+        onRuntimeSelectionChange={onRuntimeSelectionChange}
+        effortEditable
+        fastModeEditable
+      />,
+    )
+
+    await clickByRole('Effort: High')
+    const fast = screen.getByRole('switch', { name: 'Fast mode' })
+    expect(fast).not.toBeChecked()
+    fireEvent.click(fast)
+    expect(onRuntimeSelectionChange).toHaveBeenLastCalledWith({
+      providerId: OPENAI_OFFICIAL_PROVIDER_ID,
+      modelId: 'gpt-6-sol',
+      effortLevel: 'high',
+      openAIFastMode: true,
+    })
+  })
+
   it('shows only low, high, and max for the GLM 5.3 standard API profile', async () => {
     useSettingsStore.setState({
       locale: 'en',
