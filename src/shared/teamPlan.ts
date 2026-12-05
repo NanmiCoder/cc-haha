@@ -8,6 +8,7 @@ export const teamPlanRuntimeSchema = z.object({
   providerId: z.string().min(1),
   modelId: z.string().min(1),
   effortLevel: z.string().optional(),
+  openAIFastMode: z.boolean().optional(),
 }).passthrough()
 export const teamPlanAgentSnapshotSchema = z.object({
   systemPrompt: z.string(),
