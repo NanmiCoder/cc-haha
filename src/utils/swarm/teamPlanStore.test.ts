@@ -119,13 +119,13 @@ test('replace and submit is atomic and failed replacement preserves the prior re
 })
 
 
-test('nested persisted extensions survive runtime replacement and approval without retaining obsolete effort', async () => {
+test('nested persisted extensions survive provider changes and approval without retaining obsolete effort or Fast', async () => {
   const plan = await draft()
   const path = join(getTeamDir('review'), 'plan.json')
   const member = plan.members[0]!
   await writeFile(path, JSON.stringify({ ...plan,
     leaderRuntime: { ...runtime, futureLeader: true },
-    members: [{ ...member, futureMember: true, runtime: { ...runtime, effortLevel: 'high', futureRoute: { retained: true } } }],
+    members: [{ ...member, futureMember: true, runtime: { providerId: 'openai-official', modelId: 'gpt-5.4', openAIFastMode: true, effortLevel: 'high', futureRoute: { retained: true } } }],
     tasks: [{ ...plan.tasks[0], futureTask: true }],
     launch: { status: 'pending', futureLaunch: true },
   }))

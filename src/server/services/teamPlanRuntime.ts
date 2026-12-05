@@ -7,7 +7,7 @@ import { conversationService } from './conversationService.js'
 import type { TeamPlanLeaderNotice } from './teamPlanService.js'
 import { teamLaunchFailedNotice, teamLaunchedNotice, teamPlanNotice, teamStoppedNotice } from '../../utils/swarm/teamLeadNotice.js'
 import { ProviderService } from './providerService.js'
-import { CLAUDE_OFFICIAL_PROVIDER_ID } from '../types/provider.js'
+import { CLAUDE_OFFICIAL_PROVIDER_ID, OPENAI_OFFICIAL_PROVIDER_ID } from '../types/provider.js'
 import { normalizeExplicitClaudeOfficialModelId } from './claudeOfficialRuntime.js'
 import { getModelReasoningCapabilityOverride, isModelReasoningEffort, normalizeModelReasoningEffort } from '../../shared/modelReasoning.js'
 import { getPresetDefaultEnv, getPresetReasoningProviderKind } from './providerRuntimeEnv.js'
@@ -164,6 +164,10 @@ function incarnationOf(team: Pick<TeamFile, 'name' | 'leadSessionId' | 'createdA
   return createHash('sha256').update(JSON.stringify([team.name, team.leadSessionId || '', team.createdAt])).digest('hex')
 }
 
+function memberOpenAIFastMode(runtime: TeamPlanMember['runtime']): true | undefined {
+  return runtime.providerId === OPENAI_OFFICIAL_PROVIDER_ID && runtime.openAIFastMode === true ? true : undefined
+}
+
 /** The concrete provider and model a member runs on, from what was chosen for it. */
 async function resolveMemberRuntime(member: TeamPlanMember): Promise<{ runtime: TeamPlanMember['runtime']; providerName: string }> {
   const provider = member.runtime.providerId === CLAUDE_OFFICIAL_PROVIDER_ID ? null : await providerService.getProvider(member.runtime.providerId)
@@ -182,7 +186,9 @@ async function resolveMemberRuntime(member: TeamPlanMember): Promise<{ runtime: 
   if (!modelId || !/^[^\s\x00-\x1f]+$/.test(modelId) || modelId === 'inherit') throw new Error(`Choose a concrete model for ${member.name}`)
   const requestedEffort = member.runtime.effortLevel
   if (requestedEffort !== undefined && (!isModelReasoningEffort(requestedEffort) || !normalizeModelReasoningEffort(modelId, requestedEffort, provider?.apiFormat ?? 'anthropic', provider ? getModelReasoningCapabilityOverride(modelId, provider.models, getPresetDefaultEnv(provider.presetId)) : undefined, provider ? getPresetReasoningProviderKind(provider.presetId) : undefined))) throw new Error(`Unsupported reasoning effort for ${member.name}`)
-  return { runtime: { ...member.runtime, modelId }, providerName: provider?.name ?? 'Claude' }
+  const runtime = { ...member.runtime, modelId }
+  if (!memberOpenAIFastMode(runtime)) delete runtime.openAIFastMode
+  return { runtime, providerName: provider?.name ?? 'Claude' }
 }
 
 /** Validation is local: checking a proposal never invokes a model or discovers credentials. */
@@ -387,6 +393,7 @@ async function startWorkerProcess(launch: TeamLaunch, worker: WorkerRuntime, res
       providerId: member.runtime.providerId === CLAUDE_OFFICIAL_PROVIDER_ID ? null : member.runtime.providerId,
       model: member.runtime.modelId,
       effort: member.runtime.effortLevel,
+      openAIFastMode: memberOpenAIFastMode(member.runtime),
       permissionMode: launch.permissionMode,
       teamWorker: {
         parentSessionId: launch.parentId, teamName: launch.plan.teamName, memberId: member.id, name: member.name,
@@ -1163,7 +1170,7 @@ function ensureRuntimeHooks(): void {
 
 // ── Public lifecycle ────────────────────────────────────────────────────────
 
-export type TeamMemberRuntimeChange = { providerId: string | null; modelId: string; effortLevel?: string }
+export type TeamMemberRuntimeChange = { providerId: string | null; modelId: string; effortLevel?: string; openAIFastMode?: boolean }
 
 /** Saving a paused member changes its approved runtime, never its process. */
 export async function changeTeamMemberRuntime(
@@ -1171,7 +1178,7 @@ export async function changeTeamMemberRuntime(
   agentId: string,
   change: TeamMemberRuntimeChange,
   identity: TeamMemberRuntimeIdentity,
-): Promise<{ agentId: string; name: string; model: string; providerId: string | null; providerName: string }> {
+): Promise<{ agentId: string; name: string; model: string; providerId: string | null; providerName: string; openAIFastMode?: boolean }> {
   const team = readTeamFile(teamName)
   const actual = team && teamControlIdentity(team)
   if (!team || actual?.leadSessionId !== identity.leadSessionId || actual.incarnationId !== identity.incarnationId) throw new TeamPlanError('Team identity changed; refresh before saving')
@@ -1185,6 +1192,8 @@ export async function changeTeamMemberRuntime(
   const requested = { ...worker.member.runtime, providerId: change.providerId ?? CLAUDE_OFFICIAL_PROVIDER_ID, modelId: change.modelId.trim() }
   if (change.effortLevel === undefined) delete requested.effortLevel
   else requested.effortLevel = change.effortLevel
+  if (change.openAIFastMode === undefined) delete requested.openAIFastMode
+  else requested.openAIFastMode = change.openAIFastMode
   let resolved: Awaited<ReturnType<typeof resolveMemberRuntime>>
   try { resolved = await resolveMemberRuntime({ ...worker.member, runtime: requested }) }
   catch (error) { throw new TeamPlanError(error instanceof Error ? error.message : String(error), 400) }
@@ -1206,11 +1215,15 @@ export async function changeTeamMemberRuntime(
       const next = { ...members[index]!, model: resolved.runtime.modelId, providerId: resolved.runtime.providerId, providerName: resolved.providerName }
       if (resolved.runtime.effortLevel === undefined) delete next.effortLevel
       else next.effortLevel = resolved.runtime.effortLevel
+      if (resolved.runtime.openAIFastMode === undefined) delete next.openAIFastMode
+      else next.openAIFastMode = resolved.runtime.openAIFastMode
       members[index] = next
       return { ...current, members }
     })
   })
-  return { agentId, name, model: resolved.runtime.modelId, providerId: resolved.runtime.providerId === CLAUDE_OFFICIAL_PROVIDER_ID ? null : resolved.runtime.providerId, providerName: resolved.providerName }
+  return { agentId, name, model: resolved.runtime.modelId, providerId: resolved.runtime.providerId === CLAUDE_OFFICIAL_PROVIDER_ID ? null : resolved.runtime.providerId, providerName: resolved.providerName,
+    ...(resolved.runtime.openAIFastMode ? { openAIFastMode: true } : {}),
+  }
 }
 
 export function stopTeamPlanRuntime(planId: string): Promise<void> {
@@ -1322,6 +1335,7 @@ export async function launchTeamPlanRuntime(plan: TeamPlanRecord): Promise<{ mem
               if (team.members.some(old => old.name === entry.name)) throw new Error(`Member already exists: ${entry.name}`)
               team.members.push({ agentId: `${entry.name}@${plan.teamName}`, name: entry.name, agentType: entry.agentType,
                 model: entry.runtime.modelId, providerId: entry.runtime.providerId, providerName: typeof entry.providerName === 'string' ? entry.providerName : undefined, effortLevel: entry.runtime.effortLevel,
+                openAIFastMode: memberOpenAIFastMode(entry.runtime),
                 planMemberId: entry.id, joinedAt: Date.now(), tmuxPaneId: '', cwd: plan.workDir, subscriptions: [],
                 sessionId: memberIds[entry.id], backendType: 'process',
                 ...(waiting.has(entry.id) ? { isActive: false, awaitingDependencies: true } : { isActive: true }) })
@@ -1467,7 +1481,7 @@ export async function rehydrateTeamPlanRuntime(plan: TeamPlanRecord): Promise<bo
     return { ...current, members: current.members.map(entry => {
       if (!entry.sessionId || !sessions.has(entry.sessionId)) return entry
       const member = [...workers.values()].find(worker => worker.sessionId === entry.sessionId)!.member
-      const next = { ...entry, model: member.runtime.modelId, providerId: member.runtime.providerId, providerName: member.providerName, effortLevel: member.runtime.effortLevel }
+      const next = { ...entry, model: member.runtime.modelId, providerId: member.runtime.providerId, providerName: member.providerName, effortLevel: member.runtime.effortLevel, openAIFastMode: memberOpenAIFastMode(member.runtime) }
       return !conversationService.hasSession(entry.sessionId) ? { ...next, isActive: false, terminated: true } : next
     }) }
   }).catch(() => undefined)
