@@ -1158,6 +1158,7 @@ export const en = {
   'attachments.nextImage': 'Next image',
   'attachments.selectionNote': 'Selection note: {note}',
   'attachments.openFailed': 'Could not open {name}. The file may have been moved or deleted.',
+  'attachments.editAnnotation': 'Edit annotation',
 
   // ─── Status Bar ──────────────────────────────────────
   'status.connected': 'Connected',

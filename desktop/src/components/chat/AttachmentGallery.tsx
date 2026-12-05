@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react'
 import type { MouseEvent as ReactMouseEvent } from 'react'
-import { ChevronDown, Folder, MessageSquare, MousePointerClick, X } from 'lucide-react'
+import { ChevronDown, Folder, MessageSquare, MousePointerClick, Pencil, X } from 'lucide-react'
 import { useTranslation, type TranslationKey } from '../../i18n'
 import { attachmentImageSource } from '../../lib/attachmentImages'
 import { getDesktopHost } from '../../lib/desktopHost'
@@ -59,9 +59,14 @@ type Props = {
   attachments: AttachmentPreview[]
   variant?: 'composer' | 'message'
   onRemove?: (id: string) => void
+  /**
+   * Composer-only: opens the shared annotation card for a pending annotated
+   * chat-selection reference. History galleries pass nothing and stay read-only.
+   */
+  onEditAnnotation?: (attachment: AttachmentPreview, anchorRect: DOMRect) => void
 }
 
-export function AttachmentGallery({ attachments, variant = 'message', onRemove }: Props) {
+export function AttachmentGallery({ attachments, variant = 'message', onRemove, onEditAnnotation }: Props) {
   const t = useTranslation()
   const [activeImageIndex, setActiveImageIndex] = useState<number | null>(null)
   const [openWith, setOpenWith] = useState<{ items: OpenWithItem[]; anchor: DOMRect; triggerEl: HTMLElement } | null>(null)
@@ -367,6 +372,10 @@ export function AttachmentGallery({ attachments, variant = 'message', onRemove }
             isAbsoluteLocalPath(attachment.path) &&
             desktopHost.isDesktop &&
             desktopHost.capabilities.shell
+          const canEditAnnotation =
+            !!onEditAnnotation &&
+            attachment.referenceKind === 'chat-selection' &&
+            !!attachment.note?.trim()
 
           const fileVisual = (
             <>
@@ -435,12 +444,31 @@ export function AttachmentGallery({ attachments, variant = 'message', onRemove }
             <div
               key={attachment.id || `${attachment.name}-${index}`}
               data-file-extension={typeInfo.ext || undefined}
+              data-annotation-reference-card={attachment.referenceKind === 'chat-selection' ? 'true' : undefined}
               className={[
                 'group/file inline-flex max-w-full min-w-0 items-center gap-2.5 border border-[var(--color-border)]',
                 'rounded-[var(--radius-lg)] bg-[var(--color-surface-container-lowest)] px-2.5 py-1.5 text-[var(--color-text-secondary)]',
               ].join(' ')}
             >
               {fileVisual}
+              {canEditAnnotation && (
+                <IconButton
+                  icon={<Pencil size={14} strokeWidth={1.75} aria-hidden="true" />}
+                  label={t('attachments.editAnnotation', { name: attachment.name })}
+                  size="2xs"
+                  tone="muted"
+                  shape="circle"
+                  className={hasQuotePreview ? 'mt-0.5' : 'ml-0.5'}
+                  onClick={(event) => {
+                    event.stopPropagation()
+                    const card = event.currentTarget.closest('[data-annotation-reference-card]')
+                    onEditAnnotation(
+                      attachment,
+                      card?.getBoundingClientRect() ?? event.currentTarget.getBoundingClientRect(),
+                    )
+                  }}
+                />
+              )}
               {onRemove && attachment.id && (
                 <IconButton
                   icon={<X size={14} strokeWidth={1.75} aria-hidden="true" />}

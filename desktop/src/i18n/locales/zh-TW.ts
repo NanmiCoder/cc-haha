@@ -1159,6 +1159,7 @@ export const zh: Record<TranslationKey, string> = {
   'attachments.nextImage': '下一張圖片',
   'attachments.selectionNote': '選取範圍備註：{note}',
   'attachments.openFailed': '無法開啟 {name}，檔案可能已被移動或刪除。',
+  'attachments.editAnnotation': '編輯標註',
 
   // ─── Status Bar ──────────────────────────────────────
   'status.connected': '已連線',

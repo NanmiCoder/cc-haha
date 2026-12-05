@@ -210,4 +210,68 @@ describe('workspaceChatContextStore', () => {
 
     expect(prompt).toBe('')
   })
+
+  it('updates a chat annotation in place by id without duplicating or touching siblings', () => {
+    const store = useWorkspaceChatContextStore.getState()
+    store.addReference('session-update', {
+      id: 'chat-ref-a',
+      kind: 'chat-selection',
+      path: 'chat://assistant/assistant-1',
+      name: 'Assistant message',
+      messageId: 'assistant-1',
+      sourceRole: 'assistant',
+      quote: 'First quoted answer.',
+      note: 'Old first note',
+    })
+    store.addReference('session-update', {
+      id: 'chat-ref-b',
+      kind: 'chat-selection',
+      path: 'chat://assistant/assistant-2',
+      name: 'Assistant message',
+      messageId: 'assistant-2',
+      sourceRole: 'assistant',
+      quote: 'Second quoted answer.',
+      note: 'Second note',
+    })
+
+    store.updateReference('session-update', 'chat-ref-a', { note: 'Revised first note' })
+
+    const references = useWorkspaceChatContextStore.getState().referencesBySession['session-update'] ?? []
+    expect(references).toHaveLength(2)
+    expect(references[0]).toMatchObject({
+      id: 'chat-ref-a',
+      quote: 'First quoted answer.',
+      messageId: 'assistant-1',
+      sourceRole: 'assistant',
+      note: 'Revised first note',
+    })
+    expect(references[1]).toMatchObject({
+      id: 'chat-ref-b',
+      quote: 'Second quoted answer.',
+      note: 'Second note',
+    })
+    const prompt = formatWorkspaceReferencePrompt(references)
+    expect(prompt).toContain('Comment: Revised first note')
+    expect(prompt).not.toContain('Old first note')
+  })
+
+  it('leaves references untouched when updating an unknown id', () => {
+    const store = useWorkspaceChatContextStore.getState()
+    store.addReference('session-missing-update', {
+      id: 'chat-ref-a',
+      kind: 'chat-selection',
+      path: 'chat://user/user-1',
+      name: 'User message',
+      messageId: 'user-1',
+      sourceRole: 'user',
+      quote: 'Quoted question.',
+      note: 'Original note',
+    })
+
+    store.updateReference('session-missing-update', 'chat-ref-missing', { note: 'Should not apply' })
+
+    const references = useWorkspaceChatContextStore.getState().referencesBySession['session-missing-update'] ?? []
+    expect(references).toHaveLength(1)
+    expect(references[0]).toMatchObject({ id: 'chat-ref-a', note: 'Original note' })
+  })
 })

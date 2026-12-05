@@ -16,7 +16,17 @@ export function ChatAnnotationCard() {
   const target = useChatAnnotationStore((state) => state.target)
   const close = useChatAnnotationStore((state) => state.close)
   if (!target) return null
-  return <ChatAnnotationCardBody target={target} onClose={close} />
+  // Remount when the open target changes so the note input re-syncs from the
+  // new target instead of keeping the previous draft.
+  const targetKey = [
+    target.mode,
+    target.sessionId,
+    target.referenceId ?? target.messageId,
+    target.x,
+    target.y,
+    target.quote,
+  ].join('\0')
+  return <ChatAnnotationCardBody key={targetKey} target={target} onClose={close} />
 }
 
 function ChatAnnotationCardBody({
@@ -29,6 +39,7 @@ function ChatAnnotationCardBody({
   const t = useTranslation()
   const cardRef = useRef<HTMLDivElement>(null)
   const addReference = useWorkspaceChatContextStore((state) => state.addReference)
+  const updateReference = useWorkspaceChatContextStore((state) => state.updateReference)
   const [note, setNote] = useState(target.note ?? '')
 
   // Treat the card as the popover: clicks inside (textarea, buttons) stay,
@@ -47,7 +58,11 @@ function ChatAnnotationCardBody({
   const submit = useCallback(() => {
     const trimmed = note.trim()
     if (!trimmed) return
-    if (target.mode === 'create') {
+    if (target.mode === 'edit') {
+      // Only the note is editable, and the reference is updated by id in place.
+      if (!target.referenceId) return
+      updateReference(target.sessionId, target.referenceId, { note: trimmed })
+    } else {
       addReference(target.sessionId, {
         kind: 'chat-selection',
         path: `chat://${target.sourceRole}/${target.messageId}`,
@@ -60,10 +75,9 @@ function ChatAnnotationCardBody({
         messageId: target.messageId,
       })
     }
-    // Edit mode is ticket 02: close without writing for now.
     onClose()
     clearWindowSelection()
-  }, [addReference, note, onClose, t, target])
+  }, [addReference, note, onClose, t, target, updateReference])
 
   const handleKeyDown = useCallback((event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (event.key === 'Escape') {
