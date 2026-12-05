@@ -5,6 +5,7 @@ import { z } from 'zod/v4'
 import { teamPlanRuntimeSchema, type TeamPlanAction, type TeamPlanIdentity, type TeamPlanRecord } from '../../shared/teamPlan.js'
 import { approveTeamPlan, findTeamPlanForSession, mutateTeamPlan, readTeamPlan, replaceTeamPlan, TeamPlanError } from '../../utils/swarm/teamPlanStore.js'
 import { resolvePresetProviderRuntime } from '../../utils/swarm/teamPlanPresetRuntime.js'
+import { OPENAI_OFFICIAL_PROVIDER_ID } from '../types/provider.js'
 
 const identitySchema = z.object({
   sessionId: z.string().min(1), planId: z.string().min(1), incarnationId: z.string().min(1), expectedRevision: z.number().int().positive(),
@@ -117,10 +118,15 @@ export class TeamPlanService {
       const presetModel = snapshot.model && snapshot.model !== 'inherit' ? snapshot.model : inheritedModel
       const suggestedRuntime = resolvePresetProviderRuntime(snapshot)
         ?? { providerId: member.runtime.providerId, modelId: presetModel, ...(snapshot.effortLevel ? { effortLevel: snapshot.effortLevel } : {}) }
+      // Fast only applies to ChatGPT Official; a PATCH must not persist a
+      // stale flag onto another provider and revive it at launch.
+      const editedRuntime = edit.runtime && edit.runtime.providerId !== OPENAI_OFFICIAL_PROVIDER_ID && edit.runtime.openAIFastMode !== undefined
+        ? (() => { const { openAIFastMode: _stale, ...rest } = edit.runtime; return rest })()
+        : edit.runtime
       return { ...member, agentType, agentSnapshot: structuredClone(snapshot),
         ...(presetChanged ? { suggestedRuntime } : {}),
-        ...(presetChanged && !edit.runtime && member.runtimeSource !== 'human' ? { runtime: suggestedRuntime } : {}),
-        ...(edit.runtime ? { runtime: edit.runtime, runtimeSource: 'human' } : {}),
+        ...(presetChanged && !editedRuntime && member.runtimeSource !== 'human' ? { runtime: suggestedRuntime } : {}),
+        ...(editedRuntime ? { runtime: editedRuntime, runtimeSource: 'human' } : {}),
       }
     })
     const tasks = current.tasks.map(task => ({ ...task, ...patch.tasks?.find(item => item.id === task.id) }))

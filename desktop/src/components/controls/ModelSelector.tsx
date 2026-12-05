@@ -111,6 +111,11 @@ type Props = {
    */
   onEffortChange?: (level: ReasoningEffortLevel) => void
   /**
+   * Receives OpenAI Fast changes on their own, for a picker that stands in for
+   * several runtimes and must not copy its provider and model onto them.
+   */
+  onFastModeChange?: (enabled: boolean) => void
+  /**
    * Choices listed above the providers that are not provider-backed, e.g. an
    * Agent following its session. Their selections keep the given providerId.
    */
@@ -444,6 +449,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
   effortEditable = false,
   fastModeEditable = false,
   onEffortChange,
+  onFastModeChange,
   leadingChoices,
   savedProvidersOnly = false,
   includeAntigravity = false,
@@ -1061,6 +1067,12 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
 
   const handleOpenAIFastModeChange = (enabled: boolean, options?: { closeDropdown?: boolean }) => {
     if (!activeRuntimeSelection || !showOpenAIFastMode) return
+    // A picker standing in for several members persists Fast alone; copying its
+    // provider/model onto each member would silently rewrite their runtimes.
+    if (onFastModeChange) {
+      onFastModeChange(enabled)
+      return
+    }
     handleRuntimeSelect({ ...activeRuntimeSelection, openAIFastMode: enabled }, options)
   }
 

@@ -304,6 +304,22 @@ test.each([
 })
 
 
+test('a human runtime edit keeps Fast only for ChatGPT Official', async () => {
+  const plan = await ready()
+  const withCatalog = await replaceTeamPlan('review', identity(plan), {
+    agentCatalog: { 'general-purpose': { systemPrompt: 'fixture' } },
+  })
+  const service = new TeamPlanService({ validate: async item => item, launch: async () => ({ memberIds: {} }), stop: async () => {} })
+  const thirdParty = await service.update('review', identity(withCatalog), {
+    members: [{ id: 'worker', runtime: { providerId: 'zhipu', modelId: 'glm-5.3', openAIFastMode: true } }],
+  })
+  expect(thirdParty.members[0]?.runtime).toEqual({ providerId: 'zhipu', modelId: 'glm-5.3' })
+  const official = await service.update('review', identity(thirdParty), {
+    members: [{ id: 'worker', runtime: { providerId: 'openai-official', modelId: 'gpt-6-sol', openAIFastMode: true } }],
+  })
+  expect(official.members[0]?.runtime).toEqual({ providerId: 'openai-official', modelId: 'gpt-6-sol', openAIFastMode: true })
+})
+
 test('launch transitions preserve future persisted launch metadata', async () => {
   const { mutateTeamPlan } = await import('../../utils/swarm/teamPlanStore.js')
   const plan = await ready()

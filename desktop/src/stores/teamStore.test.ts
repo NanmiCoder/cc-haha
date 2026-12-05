@@ -2554,11 +2554,9 @@ describe('teamStore member runtime Fast mode patch', () => {
     useTeamStore.getState().clearTeam()
     useTeamStore.setState({ activeTeam: fastTeam })
     getWorkbenchMock.mockRejectedValue(new Error('offline'))
-    const saveMember = vi.fn(async (_scope: unknown, agentId: string, _session: string, selection: { modelId: string; providerId: string | null }) => ({
-      ok: true as const,
-      member: { agentId, model: selection.modelId, providerId: selection.providerId, openAIFastMode: true },
-    }))
-    useTeamRuntimeControlStore.setState({ saveMember: saveMember as never })
+    vi.spyOn(useTeamRuntimeControlStore.getState(), 'saveMember').mockResolvedValue({
+      ok: true, member: { agentId: 'worker@fast-team', model: 'gpt-6-luna', providerId: 'openai-official', openAIFastMode: true },
+    } as never)
 
     await useTeamStore.getState().updateMemberRuntime(memberSessionId('worker@fast-team', 'inc-fast'), {
       providerId: 'openai-official', modelId: 'gpt-6-luna', openAIFastMode: true,

@@ -1152,7 +1152,10 @@ export async function spawnTeammate(
     await ensureTeamDraft(teamName, getSessionId(), leaderRuntime, { workDir: getCwd(), agentCatalog })
     const presetRuntime = resolvePresetProviderRuntime(agentSnapshot)
     const modelId = presetRuntime?.modelId ?? resolveTeammateModel(config.model, leaderRuntime.modelId, agentSnapshot.model, true)
-    const runtime = presetRuntime ?? { ...leaderRuntime, modelId }
+    // Following the leader's model is not following its Fast flag; that only
+    // happens through an explicit choice in the review panel.
+    const { openAIFastMode: _leaderFastMode, ...leaderDefaults } = leaderRuntime
+    const runtime = presetRuntime ?? { ...leaderDefaults, modelId }
     // A preset's own provider already carries the user's effort choice.
     if (!presetRuntime) {
       if (agentSnapshot.effortLevel !== undefined) runtime.effortLevel = agentSnapshot.effortLevel
