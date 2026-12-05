@@ -244,7 +244,6 @@ export const zh: Record<TranslationKey, string> = {
   'sideChat.closeTitle': '关闭侧边聊天？',
   'sideChat.closeBody': '此临时对话将被删除，正在运行的回答也会停止。',
   'sideChat.emptyDescription': '此临时对话将在关闭标签页或退出应用后清空。',
-  'chat.selectedText': '所选文本',
   'chat.magpieUnreachable': '这个对话走的是本机的 Magpie，现在连不上它，可能是 Magpie 没有打开。打开后再发一次。',
   'sideChat.title': '侧边聊天',
   'chat.askSelectionInSideChat': '在侧边聊天中提问',
@@ -1271,6 +1270,7 @@ export const zh: Record<TranslationKey, string> = {
   'attachments.nextImage': '下一张图片',
   'attachments.selectionNote': '选区备注：{note}',
   'attachments.openFailed': '无法打开 {name}，文件可能已被移动或删除。',
+  'attachments.editAnnotation': '编辑“{name}”的标注',
 
   // ─── Status Bar ──────────────────────────────────────
   'status.connected': '已连接',
@@ -3394,6 +3394,11 @@ export const zh: Record<TranslationKey, string> = {
   'chat.workspaceReferencesOnly': '已添加 {count} 个工作区引用',
   'chat.contextReferencesOnly': '已添加 {count} 个引用',
   'chat.addSelectionToChat': '添加到对话',
+  'chat.annotateSelection': '标注',
+  'chat.annotationTitle': '标注所选文本',
+  'chat.annotationPlaceholder': '这段文字有什么问题，或应该怎么改？',
+  'chat.annotationSubmit': '添加',
+  'chat.annotationSave': '保存标注',
   'chat.imageLoadFailed': '无法加载图片',
   'chat.imageLoadFailedHint': '文件可能已损坏，或本地服务暂时没有响应。',
   'chat.imageCountOne': '{count} 张图片',

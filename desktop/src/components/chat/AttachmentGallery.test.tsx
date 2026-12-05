@@ -512,6 +512,105 @@ describe('AttachmentGallery', () => {
     expect(view.container.querySelector('[data-file-extension="PNG"]')).toBeInTheDocument()
   })
 
+  it('offers an edit control for a pending annotated chat-selection reference', () => {
+    const onEditAnnotation = vi.fn()
+    const view = render(
+      <AttachmentGallery
+        variant="composer"
+        onEditAnnotation={onEditAnnotation}
+        attachments={[{
+          id: 'chat-selection-1',
+          type: 'file',
+          name: 'Assistant message',
+          referenceKind: 'chat-selection',
+          quote: 'Quoted reply',
+          note: 'Fix this',
+        }]}
+      />,
+    )
+
+    expect(view.getByRole('button', { name: 'Edit annotation for Assistant message' })).toBeInTheDocument()
+  })
+
+  it('hands the edit control the attachment and the reference card rectangle', () => {
+    const onEditAnnotation = vi.fn()
+    const onRemove = vi.fn()
+    const attachment = {
+      id: 'chat-selection-1',
+      type: 'file' as const,
+      name: 'Assistant message',
+      referenceKind: 'chat-selection' as const,
+      quote: 'Quoted reply',
+      note: 'Fix this',
+    }
+    const view = render(
+      <AttachmentGallery
+        variant="composer"
+        onEditAnnotation={onEditAnnotation}
+        onRemove={onRemove}
+        attachments={[attachment]}
+      />,
+    )
+
+    const card = view.container.querySelector('[data-annotation-reference-card]') as HTMLElement
+    const rect = {
+      x: 100, y: 200, top: 200, right: 300, bottom: 240, left: 100, width: 200, height: 40,
+      toJSON: () => ({}),
+    } as DOMRect
+    vi.spyOn(card, 'getBoundingClientRect').mockReturnValue(rect)
+
+    fireEvent.click(view.getByRole('button', { name: 'Edit annotation for Assistant message' }))
+
+    expect(onEditAnnotation).toHaveBeenCalledTimes(1)
+    expect(onEditAnnotation).toHaveBeenCalledWith(attachment, rect)
+    expect(onRemove).not.toHaveBeenCalled()
+  })
+
+  it.each(['composer', 'message'] as const)('shows no edit control in %s without an edit callback', (variant) => {
+    const view = render(
+      <AttachmentGallery
+        variant={variant}
+        attachments={[{
+          id: 'chat-selection-1',
+          type: 'file',
+          name: 'Assistant message',
+          referenceKind: 'chat-selection',
+          quote: 'Quoted reply',
+          note: 'Fix this',
+        }]}
+      />,
+    )
+
+    expect(view.queryByRole('button', { name: /Edit annotation/ })).not.toBeInTheDocument()
+  })
+
+  it('shows no edit control for unannotated chat selections or non-chat references', () => {
+    const view = render(
+      <AttachmentGallery
+        variant="composer"
+        onEditAnnotation={vi.fn()}
+        attachments={[
+          {
+            id: 'chat-selection-plain',
+            type: 'file',
+            name: 'Assistant message',
+            referenceKind: 'chat-selection',
+            quote: 'Added without a note',
+          },
+          {
+            id: 'file-1',
+            type: 'file',
+            name: 'README.md',
+            path: 'README.md',
+            note: 'A file note',
+          },
+        ]}
+      />,
+    )
+
+    expect(view.queryByRole('button', { name: /Edit annotation/ })).not.toBeInTheDocument()
+  })
+
   it('localizes diff sides and remove actions in Chinese', () => {
     useSettingsStore.setState({ locale: 'zh' })
     const view = render(
@@ -535,11 +634,58 @@ describe('AttachmentGallery', () => {
   })
 })
 
-it.each(['composer', 'message'] as const)('labels a selected-text reference as text instead of a file in %s', (variant) => {
+it.each(['composer', 'message'] as const)('shows only the quoted text and the note for a selected-text reference in %s', (variant) => {
   useSettingsStore.setState({ locale: 'en' })
-  const view = render(<AttachmentGallery variant={variant} attachments={[{ type: 'file', name: 'AI reply', quote: 'quoted text', referenceKind: 'chat-selection' }]} />)
-  expect(view.getByText('Selected text')).toBeInTheDocument()
+  const view = render(
+    <AttachmentGallery
+      variant={variant}
+      attachments={[{
+        type: 'file',
+        name: 'AI reply',
+        referenceKind: 'chat-selection',
+        quote: 'quoted text',
+        note: 'Tighten this wording',
+      }]}
+    />,
+  )
+  // The card carries the marked passage and the user's note, nothing else: no
+  // role heading, no "Selected text" pill, no file-type row.
+  expect(view.getByText('quoted text')).toBeInTheDocument()
+  expect(view.getByText('Tighten this wording')).toBeInTheDocument()
+  expect(view.queryByText('Selected text')).not.toBeInTheDocument()
+  expect(view.queryByText('AI reply')).not.toBeInTheDocument()
   expect(view.queryByText('File')).not.toBeInTheDocument()
+})
+
+it('renders a chat annotation as a message note, not a file attachment', () => {
+  useSettingsStore.setState({ locale: 'en' })
+  const view = render(
+    <AttachmentGallery
+      variant="composer"
+      onEditAnnotation={vi.fn()}
+      onRemove={vi.fn()}
+      attachments={[{
+        id: 'chat-selection-1',
+        type: 'file',
+        name: 'Assistant message',
+        referenceKind: 'chat-selection',
+        quote: 'The quoted passage',
+        note: 'Tighten this wording',
+      }]}
+    />,
+  )
+  const card = view.container.querySelector('[data-annotation-reference-card]') as HTMLElement
+  // The quote reads as prose, not a monospace path, and comes before the note.
+  expect(card).toHaveTextContent('Tighten this wording')
+  expect(card).toHaveTextContent('The quoted passage')
+  expect(card.querySelector('.font-mono')).toBeNull()
+  const text = card.textContent ?? ''
+  expect(text.indexOf('The quoted passage')).toBeLessThan(text.indexOf('Tighten this wording'))
+  // No file-extension marker: this is a passage, not a document.
+  expect(card).not.toHaveAttribute('data-file-extension')
+  // Edit + remove stay available for a pending annotation.
+  expect(view.getByRole('button', { name: 'Edit annotation for Assistant message' })).toBeInTheDocument()
+  expect(view.getByRole('button', { name: 'Remove Assistant message' })).toBeInTheDocument()
 })
 
 /**

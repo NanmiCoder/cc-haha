@@ -25,6 +25,15 @@ type WorkspaceChatContextStore = {
     sessionId: string,
     reference: Omit<WorkspaceChatReference, 'id'> & { id?: string },
   ) => void
+  /**
+   * Updates a reference in place by id. Deliberately skips the add-path dedup:
+   * editing a note must never create or drop a second reference.
+   */
+  updateReference: (
+    sessionId: string,
+    referenceId: string,
+    patch: Partial<Pick<WorkspaceChatReference, 'note' | 'quote'>>,
+  ) => void
   removeReference: (sessionId: string, referenceId: string) => void
   clearReferences: (sessionId: string) => void
   clearSession: (sessionId: string) => void
@@ -129,14 +138,14 @@ export function formatWorkspaceReferencePrompt(references: WorkspaceChatReferenc
     ? [
         'Referenced chat context:',
         ...chatReferencesWithContext.map((reference) => {
-      const location = formatWorkspaceReferenceLocation(reference)
+          const location = formatWorkspaceReferenceLocation(reference)
           const fence = getFenceForQuote(reference.quote ?? '')
-          return [
-            `${location}:`,
-            fence,
-            reference.quote?.trim() ?? '',
-            fence,
-          ].join('\n')
+          const parts = [`${location}:`]
+          if (reference.note?.trim()) parts.push(`Comment: ${reference.note.trim()}`)
+          parts.push(fence)
+          parts.push(reference.quote?.trim() ?? '')
+          parts.push(fence)
+          return parts.join('\n')
         }),
       ]
     : []
@@ -161,6 +170,26 @@ export const useWorkspaceChatContextStore = create<WorkspaceChatContextStore>((s
         referencesBySession: {
           ...state.referencesBySession,
           [sessionId]: [...withoutDuplicate, reference],
+        },
+      }
+    }),
+
+  updateReference: (sessionId, referenceId, patch) =>
+    set((state) => {
+      const existing = state.referencesBySession[sessionId]
+      if (!existing) return state
+      let found = false
+      const next = existing.map((reference) => {
+        if (reference.id !== referenceId) return reference
+        found = true
+        // Preserve the id and every field outside the patch.
+        return { ...reference, ...patch }
+      })
+      if (!found) return state
+      return {
+        referencesBySession: {
+          ...state.referencesBySession,
+          [sessionId]: next,
         },
       }
     }),

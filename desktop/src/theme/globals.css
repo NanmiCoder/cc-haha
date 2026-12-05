@@ -3970,3 +3970,22 @@ html[data-theme='dark'] .pet-panel-toggle:hover {
     transition: none !important;
   }
 }
+
+/* Pending chat annotations: the quoted text in its source message. A brand-soft
+   wash plus a thin brand underline reads as "this passage has a note" without
+   competing with the amber find-in-page wash. Painted through the CSS Custom
+   Highlight API under a key distinct from find-in-page. The draft key marks the
+   quote whose annotation card is currently open, with a slightly heavier
+   underline while the user is writing the note. */
+::highlight(cc-chat-annotation),
+::highlight(cc-chat-annotation-draft) {
+  background-color: var(--color-brand-soft);
+  color: var(--color-text-primary);
+  text-decoration: underline;
+  text-decoration-color: var(--color-brand);
+  text-decoration-thickness: 1px;
+}
+
+::highlight(cc-chat-annotation-draft) {
+  text-decoration-thickness: 2px;
+}

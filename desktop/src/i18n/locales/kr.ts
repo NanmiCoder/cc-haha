@@ -244,7 +244,6 @@ export const kr: Record<TranslationKey, string> = {
   'sideChat.closeTitle': '사이드 채팅을 닫을까요?',
   'sideChat.closeBody': '이 임시 대화가 삭제되고 진행 중인 응답이 중지됩니다。',
   'sideChat.emptyDescription': '이 임시 대화는 탭을 닫거나 앱을 종료하면 지워집니다.',
-  'chat.selectedText': '선택한 텍스트',
   'chat.magpieUnreachable': '이 대화는 이 컴퓨터의 Magpie를 쓰는데 응답이 없습니다. Magpie가 닫혀 있을 수 있으니 연 뒤 다시 보내세요.',
   'sideChat.title': '사이드 채팅',
   'chat.askSelectionInSideChat': '사이드 채팅에서 질문',
@@ -1274,6 +1273,7 @@ export const kr: Record<TranslationKey, string> = {
   'attachments.nextImage': '다음 이미지',
   'attachments.selectionNote': '선택 영역 메모: {note}',
   'attachments.openFailed': '{name}을(를) 열 수 없습니다. 파일이 이동되었거나 삭제되었을 수 있습니다.',
+  'attachments.editAnnotation': '"{name}" 주석 편집',
 
   // ─── Status Bar ──────────────────────────────────────
   'status.connected': '연결됨',
@@ -3399,6 +3399,11 @@ export const kr: Record<TranslationKey, string> = {
   'chat.workspaceReferencesOnly': '작업 공간 참조 {count}개를 추가했습니다',
   'chat.contextReferencesOnly': '참조 {count}개를 추가했습니다',
   'chat.addSelectionToChat': '채팅에 추가',
+  'chat.annotateSelection': '주석 달기',
+  'chat.annotationTitle': '선택한 텍스트에 주석',
+  'chat.annotationPlaceholder': '이 텍스트의 문제점이나 수정 의견을 입력하세요…',
+  'chat.annotationSubmit': '추가',
+  'chat.annotationSave': '주석 저장',
   'chat.imageLoadFailed': '이미지를 불러올 수 없습니다',
   'chat.imageLoadFailedHint': '파일이 손상되었거나 로컬 서버가 응답하지 않았습니다.',
   'chat.imageCountOne': '이미지 {count}개',
