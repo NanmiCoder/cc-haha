@@ -638,3 +638,32 @@ it.each(['composer', 'message'] as const)('labels a selected-text reference as t
   expect(view.getByText('Selected text')).toBeInTheDocument()
   expect(view.queryByText('File')).not.toBeInTheDocument()
 })
+
+it('renders a chat annotation as a message note, not a file attachment', () => {
+  useSettingsStore.setState({ locale: 'en' })
+  const view = render(
+    <AttachmentGallery
+      variant="composer"
+      onEditAnnotation={vi.fn()}
+      onRemove={vi.fn()}
+      attachments={[{
+        id: 'chat-selection-1',
+        type: 'file',
+        name: 'Assistant message',
+        referenceKind: 'chat-selection',
+        quote: 'The quoted passage',
+        note: 'Tighten this wording',
+      }]}
+    />,
+  )
+  const card = view.container.querySelector('[data-annotation-reference-card]') as HTMLElement
+  // The note is the headline; the quote reads as prose, not a monospace path.
+  expect(card).toHaveTextContent('Tighten this wording')
+  expect(card).toHaveTextContent('The quoted passage')
+  expect(card.querySelector('.font-mono')).toBeNull()
+  // No file-extension marker: this is a passage, not a document.
+  expect(card).not.toHaveAttribute('data-file-extension')
+  // Edit + remove stay available for a pending annotation.
+  expect(view.getByRole('button', { name: 'Edit annotation for Assistant message' })).toBeInTheDocument()
+  expect(view.getByRole('button', { name: 'Remove Assistant message' })).toBeInTheDocument()
+})

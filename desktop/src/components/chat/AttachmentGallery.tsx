@@ -355,6 +355,83 @@ export function AttachmentGallery({ attachments, variant = 'message', onRemove, 
             )
           }
 
+          if (attachment.referenceKind === 'chat-selection') {
+            // A chat annotation is a note about a passage, not a file. Show a
+            // message mark, the role as the header, the note as the headline,
+            // and the quote as prose. Rendering it through the file card made
+            // it read like an attachment: a document icon, the role as a file
+            // name, and the quote as a path-like monospace line.
+            const selectionNote = attachment.note?.trim()
+            const selectionQuote = attachment.quote?.trim().replace(/\s+/g, ' ')
+            const canEditSelection = !!onEditAnnotation && !!selectionNote
+            return (
+              <div
+                key={attachment.id || `${attachment.name}-${index}`}
+                data-annotation-reference-card="true"
+                className={[
+                  'group/file flex w-full max-w-[360px] min-w-0 items-start gap-2.5 rounded-[var(--radius-lg)]',
+                  'border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] px-2.5 py-2 text-left text-[var(--color-text-secondary)]',
+                ].join(' ')}
+              >
+                <span
+                  aria-hidden="true"
+                  className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--radius-md)] bg-[var(--color-surface)] text-[var(--color-text-tertiary)] shadow-[inset_0_0_0_1px_var(--color-border)]"
+                >
+                  <MessageSquare size={15} strokeWidth={1.75} />
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="flex min-w-0 items-center gap-1.5">
+                    <span className="truncate text-[11px] font-medium leading-4 text-[var(--color-text-tertiary)]">
+                      {attachment.name}
+                    </span>
+                    <span className="shrink-0 rounded-full bg-[var(--color-surface)] px-1.5 text-[11px] leading-4 text-[var(--color-text-tertiary)]">
+                      {t('chat.selectedText')}
+                    </span>
+                  </span>
+                  {selectionNote && (
+                    <span className="mt-1 line-clamp-2 block whitespace-pre-wrap break-words text-[13px] font-medium leading-5 text-[var(--color-text-primary)]">
+                      {selectionNote}
+                    </span>
+                  )}
+                  {selectionQuote && (
+                    <span className="mt-1 line-clamp-2 block border-l-2 border-[var(--color-border)] pl-2 text-[12px] leading-[1.45] text-[var(--color-text-tertiary)]">
+                      {selectionQuote}
+                    </span>
+                  )}
+                </span>
+                <span className="flex shrink-0 items-center gap-0.5">
+                  {canEditSelection && (
+                    <IconButton
+                      icon={<Pencil size={14} strokeWidth={1.75} aria-hidden="true" />}
+                      label={t('attachments.editAnnotation', { name: attachment.name })}
+                      size="2xs"
+                      tone="muted"
+                      shape="circle"
+                      onClick={(event) => {
+                        event.stopPropagation()
+                        const card = event.currentTarget.closest('[data-annotation-reference-card]')
+                        onEditAnnotation!(
+                          attachment,
+                          card?.getBoundingClientRect() ?? event.currentTarget.getBoundingClientRect(),
+                        )
+                      }}
+                    />
+                  )}
+                  {onRemove && attachment.id && (
+                    <IconButton
+                      icon={<X size={14} strokeWidth={1.75} aria-hidden="true" />}
+                      label={t('attachments.remove', { name: attachment.name })}
+                      size="2xs"
+                      tone="muted"
+                      shape="circle"
+                      onClick={() => onRemove(attachment.id!)}
+                    />
+                  )}
+                </span>
+              </div>
+            )
+          }
+
           const lineLabel = attachment.lineStart
             ? `:L${attachment.lineStart}${attachment.lineEnd && attachment.lineEnd !== attachment.lineStart ? `-L${attachment.lineEnd}` : ''}`
             : ''
@@ -363,7 +440,7 @@ export function AttachmentGallery({ attachments, variant = 'message', onRemove, 
           const note = attachment.note?.trim()
           const typeInfo = describeFileType(attachment.path || attachment.name)
           const fileIcon = attachment.isDirectory ? 'folder' : typeInfo.icon
-          const typeLabel = attachment.referenceKind === 'chat-selection' ? t('chat.selectedText') : attachment.isDirectory
+          const typeLabel = attachment.isDirectory
             ? t('openWith.fileType.file')
             : typeInfo.ext || t(typeInfo.categoryKey as TranslationKey)
           const canOpenLocally =
@@ -372,10 +449,6 @@ export function AttachmentGallery({ attachments, variant = 'message', onRemove, 
             isAbsoluteLocalPath(attachment.path) &&
             desktopHost.isDesktop &&
             desktopHost.capabilities.shell
-          const canEditAnnotation =
-            !!onEditAnnotation &&
-            attachment.referenceKind === 'chat-selection' &&
-            !!attachment.note?.trim()
 
           const fileVisual = (
             <>
@@ -444,31 +517,12 @@ export function AttachmentGallery({ attachments, variant = 'message', onRemove, 
             <div
               key={attachment.id || `${attachment.name}-${index}`}
               data-file-extension={typeInfo.ext || undefined}
-              data-annotation-reference-card={attachment.referenceKind === 'chat-selection' ? 'true' : undefined}
               className={[
                 'group/file inline-flex max-w-full min-w-0 items-center gap-2.5 border border-[var(--color-border)]',
                 'rounded-[var(--radius-lg)] bg-[var(--color-surface-container-lowest)] px-2.5 py-1.5 text-[var(--color-text-secondary)]',
               ].join(' ')}
             >
               {fileVisual}
-              {canEditAnnotation && (
-                <IconButton
-                  icon={<Pencil size={14} strokeWidth={1.75} aria-hidden="true" />}
-                  label={t('attachments.editAnnotation', { name: attachment.name })}
-                  size="2xs"
-                  tone="muted"
-                  shape="circle"
-                  className={hasQuotePreview ? 'mt-0.5' : 'ml-0.5'}
-                  onClick={(event) => {
-                    event.stopPropagation()
-                    const card = event.currentTarget.closest('[data-annotation-reference-card]')
-                    onEditAnnotation(
-                      attachment,
-                      card?.getBoundingClientRect() ?? event.currentTarget.getBoundingClientRect(),
-                    )
-                  }}
-                />
-              )}
               {onRemove && attachment.id && (
                 <IconButton
                   icon={<X size={14} strokeWidth={1.75} aria-hidden="true" />}
