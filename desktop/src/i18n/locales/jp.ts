@@ -166,7 +166,6 @@ export const jp: Record<TranslationKey, string> = {
   'sideChat.closeTitle': 'サイドチャットを閉じますか？',
   'sideChat.closeBody': 'この一時的な会話は削除され、実行中の応答も停止します。',
   'sideChat.emptyDescription': 'この一時的な会話はタブを閉じるかアプリを終了すると消去されます。',
-  'chat.selectedText': '選択したテキスト',
   'sideChat.title': 'サイドチャット',
   'chat.askSelectionInSideChat': 'サイドチャットで質問',
   'chat.selectionActions': '選択テキストの操作',

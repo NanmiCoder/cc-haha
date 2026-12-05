@@ -632,10 +632,26 @@ describe('AttachmentGallery', () => {
   })
 })
 
-it.each(['composer', 'message'] as const)('labels a selected-text reference as text instead of a file in %s', (variant) => {
+it.each(['composer', 'message'] as const)('shows only the quoted text and the note for a selected-text reference in %s', (variant) => {
   useSettingsStore.setState({ locale: 'en' })
-  const view = render(<AttachmentGallery variant={variant} attachments={[{ type: 'file', name: 'AI reply', quote: 'quoted text', referenceKind: 'chat-selection' }]} />)
-  expect(view.getByText('Selected text')).toBeInTheDocument()
+  const view = render(
+    <AttachmentGallery
+      variant={variant}
+      attachments={[{
+        type: 'file',
+        name: 'AI reply',
+        referenceKind: 'chat-selection',
+        quote: 'quoted text',
+        note: 'Tighten this wording',
+      }]}
+    />,
+  )
+  // The card carries the marked passage and the user's note, nothing else: no
+  // role heading, no "Selected text" pill, no file-type row.
+  expect(view.getByText('quoted text')).toBeInTheDocument()
+  expect(view.getByText('Tighten this wording')).toBeInTheDocument()
+  expect(view.queryByText('Selected text')).not.toBeInTheDocument()
+  expect(view.queryByText('AI reply')).not.toBeInTheDocument()
   expect(view.queryByText('File')).not.toBeInTheDocument()
 })
 
@@ -657,10 +673,12 @@ it('renders a chat annotation as a message note, not a file attachment', () => {
     />,
   )
   const card = view.container.querySelector('[data-annotation-reference-card]') as HTMLElement
-  // The note is the headline; the quote reads as prose, not a monospace path.
+  // The quote reads as prose, not a monospace path, and comes before the note.
   expect(card).toHaveTextContent('Tighten this wording')
   expect(card).toHaveTextContent('The quoted passage')
   expect(card.querySelector('.font-mono')).toBeNull()
+  const text = card.textContent ?? ''
+  expect(text.indexOf('The quoted passage')).toBeLessThan(text.indexOf('Tighten this wording'))
   // No file-extension marker: this is a passage, not a document.
   expect(card).not.toHaveAttribute('data-file-extension')
   // Edit + remove stay available for a pending annotation.

@@ -235,6 +235,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     stopGeneration,
     clearComposerPrefill,
     clearComposerInsertion,
+    clearComposerFocus,
     queueUserMessage,
     updateQueuedUserMessage,
     removeQueuedUserMessage,
@@ -245,6 +246,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     stopGeneration: s.stopGeneration,
     clearComposerPrefill: s.clearComposerPrefill,
     clearComposerInsertion: s.clearComposerInsertion,
+    clearComposerFocus: s.clearComposerFocus,
     queueUserMessage: s.queueUserMessage,
     updateQueuedUserMessage: s.updateQueuedUserMessage,
     removeQueuedUserMessage: s.removeQueuedUserMessage,
@@ -274,6 +276,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   const slashCommands = sessionState?.slashCommands ?? []
   const composerPrefill = sessionState?.composerPrefill ?? null
   const composerInsertion = sessionState?.composerInsertion ?? null
+  const composerFocusRequest = sessionState?.composerFocusRequest ?? null
   const queuedUserMessages = sessionState?.queuedUserMessages ?? []
   const runtimeSelection = useSessionRuntimeStore((state) =>
     activeTabId ? state.selections[activeTabId] : undefined,
@@ -599,6 +602,15 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     isMemberSession,
     setComposerInput,
   ])
+
+  // A focus-only request (no text) — e.g. after confirming a chat annotation.
+  // Cleared once honoured so a remount does not steal focus again; if this
+  // composer is hidden, the request stays pending until it is visible.
+  useEffect(() => {
+    if (composerFocusRequest == null || !activeTabId || !visible) return
+    clearComposerFocus(activeTabId, composerFocusRequest)
+    requestAnimationFrame(() => composerRef.current?.focus())
+  }, [activeTabId, clearComposerFocus, composerFocusRequest, visible])
 
   const refreshGitInfo = useCallback(() => {
     if (!activeTabId) {

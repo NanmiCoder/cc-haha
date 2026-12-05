@@ -356,11 +356,12 @@ export function AttachmentGallery({ attachments, variant = 'message', onRemove, 
           }
 
           if (attachment.referenceKind === 'chat-selection') {
-            // A chat annotation is a note about a passage, not a file. Show a
-            // message mark, the role as the header, the note as the headline,
-            // and the quote as prose. Rendering it through the file card made
-            // it read like an attachment: a document icon, the role as a file
-            // name, and the quote as a path-like monospace line.
+            // A chat annotation is a note about a passage, not a file. Show the
+            // quoted passage first and the user's note under it, with no role
+            // header: the card only needs the marked text and what the user
+            // typed. Rendering it through the file card made it read like an
+            // attachment: a document icon, the role as a file name, and the
+            // quote as a path-like monospace line.
             const selectionNote = attachment.note?.trim()
             const selectionQuote = attachment.quote?.trim().replace(/\s+/g, ' ')
             const canEditSelection = !!onEditAnnotation && !!selectionNote
@@ -380,22 +381,14 @@ export function AttachmentGallery({ attachments, variant = 'message', onRemove, 
                   <MessageSquare size={15} strokeWidth={1.75} />
                 </span>
                 <span className="min-w-0 flex-1">
-                  <span className="flex min-w-0 items-center gap-1.5">
-                    <span className="truncate text-[11px] font-medium leading-4 text-[var(--color-text-tertiary)]">
-                      {attachment.name}
-                    </span>
-                    <span className="shrink-0 rounded-full bg-[var(--color-surface)] px-1.5 text-[11px] leading-4 text-[var(--color-text-tertiary)]">
-                      {t('chat.selectedText')}
-                    </span>
-                  </span>
-                  {selectionNote && (
-                    <span className="mt-1 line-clamp-2 block whitespace-pre-wrap break-words text-[13px] font-medium leading-5 text-[var(--color-text-primary)]">
-                      {selectionNote}
+                  {selectionQuote && (
+                    <span className="line-clamp-2 block text-[13px] leading-5 text-[var(--color-text-primary)]">
+                      {selectionQuote}
                     </span>
                   )}
-                  {selectionQuote && (
-                    <span className="mt-1 line-clamp-2 block border-l-2 border-[var(--color-border)] pl-2 text-[12px] leading-[1.45] text-[var(--color-text-tertiary)]">
-                      {selectionQuote}
+                  {selectionNote && (
+                    <span className="mt-1 line-clamp-2 block whitespace-pre-wrap break-words border-l-2 border-[var(--color-border)] pl-2 text-[12px] leading-[1.45] text-[var(--color-text-tertiary)]">
+                      {selectionNote}
                     </span>
                   )}
                 </span>

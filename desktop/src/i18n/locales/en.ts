@@ -165,7 +165,6 @@ export const en = {
   'sideChat.closeTitle': 'Close side chat?',
   'sideChat.closeBody': 'This temporary conversation will be deleted and any running response will stop.',
   'sideChat.emptyDescription': 'This temporary conversation is cleared when you close its tab or quit the app.',
-  'chat.selectedText': 'Selected text',
   'sideChat.title': 'Side chat',
   'chat.askSelectionInSideChat': 'Ask in side chat',
   'chat.selectionActions': 'Selected text actions',

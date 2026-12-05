@@ -2,6 +2,7 @@ import { fireEvent, render, screen } from '@testing-library/react'
 import '@testing-library/jest-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useChatAnnotationStore, type ChatAnnotationTargetInput } from '@/stores/chatAnnotationStore'
+import { useChatStore } from '@/stores/chatStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { useWorkspaceChatContextStore } from '@/stores/workspaceChatContextStore'
 import { ChatAnnotationCard, ChatAnnotationCardHost } from './ChatAnnotationCard'
@@ -20,6 +21,10 @@ describe('ChatAnnotationCard', () => {
   beforeEach(() => {
     useSettingsStore.setState({ locale: 'en' })
     useChatAnnotationStore.setState({ target: null })
+    useChatStore.setState(useChatStore.getInitialState(), true)
+    useChatStore.setState({
+      sessions: { 'session-1': useChatStore.getState().getSession('session-1') },
+    })
     useWorkspaceChatContextStore.setState(useWorkspaceChatContextStore.getInitialState(), true)
   })
 
@@ -101,6 +106,25 @@ describe('ChatAnnotationCard', () => {
     expect(useChatAnnotationStore.getState().target).toBeNull()
   })
 
+  it('asks the owning composer to take focus after confirming', () => {
+    useChatAnnotationStore.getState().openCreate(target)
+    render(<ChatAnnotationCard />)
+
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Explain this part.' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Add' }))
+
+    expect(useChatStore.getState().sessions['session-1']?.composerFocusRequest).toEqual(expect.any(Number))
+  })
+
+  it('does not ask for composer focus when cancelling', () => {
+    useChatAnnotationStore.getState().openCreate(target)
+    render(<ChatAnnotationCard />)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+
+    expect(useChatStore.getState().sessions['session-1']?.composerFocusRequest ?? null).toBeNull()
+  })
+
   it('prefills the existing note in edit mode and updates the same reference in place', () => {
     useWorkspaceChatContextStore.getState().addReference('session-1', {
       id: 'reference-1',
@@ -132,6 +156,36 @@ describe('ChatAnnotationCard', () => {
       messageId: 'assistant-1',
     })
     expect(useChatAnnotationStore.getState().target).toBeNull()
+  })
+
+  it('submits on Enter and leaves Shift+Enter for a newline', () => {
+    useChatAnnotationStore.getState().openCreate(target)
+    render(<ChatAnnotationCard />)
+    const textbox = screen.getByRole('textbox')
+    fireEvent.change(textbox, { target: { value: 'First line' } })
+
+    // Shift+Enter is a newline, so the note is neither submitted nor closed.
+    fireEvent.keyDown(textbox, { key: 'Enter', shiftKey: true })
+    expect(useChatAnnotationStore.getState().target).not.toBeNull()
+    expect(useWorkspaceChatContextStore.getState().referencesBySession).toEqual({})
+
+    fireEvent.keyDown(textbox, { key: 'Enter' })
+    expect(useChatAnnotationStore.getState().target).toBeNull()
+    expect(useWorkspaceChatContextStore.getState().referencesBySession['session-1']).toMatchObject([
+      { quote: 'Quoted chat text', note: 'First line' },
+    ])
+  })
+
+  it('does not submit on Enter while an IME composition is active', () => {
+    useChatAnnotationStore.getState().openCreate(target)
+    render(<ChatAnnotationCard />)
+    const textbox = screen.getByRole('textbox')
+    fireEvent.change(textbox, { target: { value: '输入中' } })
+
+    fireEvent.keyDown(textbox, { key: 'Enter', isComposing: true })
+
+    expect(useChatAnnotationStore.getState().target).not.toBeNull()
+    expect(useWorkspaceChatContextStore.getState().referencesBySession).toEqual({})
   })
 
   it('keeps Save disabled in edit mode when the note is cleared or blank', () => {

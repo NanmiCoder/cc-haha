@@ -165,7 +165,6 @@ export const zh: Record<TranslationKey, string> = {
   'sideChat.closeTitle': '关闭侧边聊天？',
   'sideChat.closeBody': '此临时对话将被删除，正在运行的回答也会停止。',
   'sideChat.emptyDescription': '此临时对话将在关闭标签页或退出应用后清空。',
-  'chat.selectedText': '所选文本',
   'sideChat.title': '侧边聊天',
   'chat.askSelectionInSideChat': '在侧边聊天中提问',
   'chat.selectionActions': '所选文本操作',

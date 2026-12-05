@@ -166,7 +166,6 @@ export const kr: Record<TranslationKey, string> = {
   'sideChat.closeTitle': '사이드 채팅을 닫을까요?',
   'sideChat.closeBody': '이 임시 대화가 삭제되고 진행 중인 응답이 중지됩니다。',
   'sideChat.emptyDescription': '이 임시 대화는 탭을 닫거나 앱을 종료하면 지워집니다.',
-  'chat.selectedText': '선택한 텍스트',
   'sideChat.title': '사이드 채팅',
   'chat.askSelectionInSideChat': '사이드 채팅에서 질문',
   'chat.selectionActions': '선택한 텍스트 작업',

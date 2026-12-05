@@ -3025,6 +3025,22 @@ describe('ChatInput file mentions', () => {
     })
   })
 
+  it('takes focus on a focus-only request without typing anything', async () => {
+    render(<ChatInput compact />)
+    // The composer autofocuses on mount; drop focus to prove the request moves it.
+    act(() => getComposerElement().blur())
+    expect(getComposerElement()).not.toHaveFocus()
+
+    act(() => {
+      useChatStore.getState().requestComposerFocus(sessionId)
+    })
+
+    await waitFor(() => expect(getComposerElement()).toHaveFocus())
+    expect(getComposerText()).toBe('')
+    // Consumed, so a later remount does not steal focus again.
+    expect(useChatStore.getState().sessions[sessionId]?.composerFocusRequest).toBeNull()
+  })
+
   it('inserts a selected @ directory as an inline mention pill and sends its absolute path', async () => {
     mocks.search.mockResolvedValueOnce({
       currentPath: '/repo',

@@ -5,6 +5,7 @@ import { TextArea } from '@/components/ui/TextArea'
 import { useSelectionPopoverDismiss, clearWindowSelection } from '@/hooks/useSelectionPopoverDismiss'
 import { useTranslation } from '@/i18n'
 import { useChatAnnotationStore, type ChatAnnotationTarget } from '@/stores/chatAnnotationStore'
+import { useChatStore } from '@/stores/chatStore'
 import { useWorkspaceChatContextStore } from '@/stores/workspaceChatContextStore'
 import { clearAnnotationDraftHighlight, paintAnnotationDraftHighlight } from './chatAnnotationHighlights'
 
@@ -61,6 +62,7 @@ function ChatAnnotationCardBody({
   const cardRef = useRef<HTMLDivElement>(null)
   const addReference = useWorkspaceChatContextStore((state) => state.addReference)
   const updateReference = useWorkspaceChatContextStore((state) => state.updateReference)
+  const requestComposerFocus = useChatStore((state) => state.requestComposerFocus)
   const [note, setNote] = useState(target.note ?? '')
 
   // The note field takes focus, which drops the native selection. Keep the
@@ -107,7 +109,10 @@ function ChatAnnotationCardBody({
     }
     onClose()
     clearWindowSelection()
-  }, [addReference, note, onClose, t, target, updateReference])
+    // Confirming hands the turn back to the user: put the caret in the composer
+    // so they can keep typing without reaching for the mouse.
+    requestComposerFocus(target.sessionId)
+  }, [addReference, note, onClose, requestComposerFocus, t, target, updateReference])
 
   const handleKeyDown = useCallback((event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (event.key === 'Escape') {
@@ -116,10 +121,13 @@ function ChatAnnotationCardBody({
       cancel()
       return
     }
-    if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && !event.nativeEvent.isComposing) {
-      event.preventDefault()
-      submit()
-    }
+    // Enter confirms, Shift+Enter inserts a newline. The keyCode 229 guard and
+    // isComposing check keep IME candidate selection (Chinese, Japanese) from
+    // submitting a half-typed note.
+    if (event.key !== 'Enter' || event.shiftKey) return
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return
+    event.preventDefault()
+    submit()
   }, [cancel, submit])
 
   return createPortal(
