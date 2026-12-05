@@ -1161,6 +1161,7 @@ export const kr: Record<TranslationKey, string> = {
   'attachments.nextImage': '다음 이미지',
   'attachments.selectionNote': '선택 영역 메모: {note}',
   'attachments.openFailed': '{name}을(를) 열 수 없습니다. 파일이 이동되었거나 삭제되었을 수 있습니다.',
+  'attachments.editAnnotation': '주석 편집',
 
   // ─── Status Bar ──────────────────────────────────────
   'status.connected': '연결됨',

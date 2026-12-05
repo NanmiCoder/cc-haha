@@ -510,6 +510,105 @@ describe('AttachmentGallery', () => {
     expect(view.container.querySelector('[data-file-extension="PNG"]')).toBeInTheDocument()
   })
 
+  it('offers an edit control for a pending annotated chat-selection reference', () => {
+    const onEditAnnotation = vi.fn()
+    const view = render(
+      <AttachmentGallery
+        variant="composer"
+        onEditAnnotation={onEditAnnotation}
+        attachments={[{
+          id: 'chat-selection-1',
+          type: 'file',
+          name: 'Assistant message',
+          referenceKind: 'chat-selection',
+          quote: 'Quoted reply',
+          note: 'Fix this',
+        }]}
+      />,
+    )
+
+    expect(view.getByRole('button', { name: 'Edit annotation' })).toBeInTheDocument()
+  })
+
+  it('hands the edit control the attachment and the reference card rectangle', () => {
+    const onEditAnnotation = vi.fn()
+    const onRemove = vi.fn()
+    const attachment = {
+      id: 'chat-selection-1',
+      type: 'file' as const,
+      name: 'Assistant message',
+      referenceKind: 'chat-selection' as const,
+      quote: 'Quoted reply',
+      note: 'Fix this',
+    }
+    const view = render(
+      <AttachmentGallery
+        variant="composer"
+        onEditAnnotation={onEditAnnotation}
+        onRemove={onRemove}
+        attachments={[attachment]}
+      />,
+    )
+
+    const card = view.container.querySelector('[data-annotation-reference-card]') as HTMLElement
+    const rect = {
+      x: 100, y: 200, top: 200, right: 300, bottom: 240, left: 100, width: 200, height: 40,
+      toJSON: () => ({}),
+    } as DOMRect
+    vi.spyOn(card, 'getBoundingClientRect').mockReturnValue(rect)
+
+    fireEvent.click(view.getByRole('button', { name: 'Edit annotation' }))
+
+    expect(onEditAnnotation).toHaveBeenCalledTimes(1)
+    expect(onEditAnnotation).toHaveBeenCalledWith(attachment, rect)
+    expect(onRemove).not.toHaveBeenCalled()
+  })
+
+  it.each(['composer', 'message'] as const)('shows no edit control in %s without an edit callback', (variant) => {
+    const view = render(
+      <AttachmentGallery
+        variant={variant}
+        attachments={[{
+          id: 'chat-selection-1',
+          type: 'file',
+          name: 'Assistant message',
+          referenceKind: 'chat-selection',
+          quote: 'Quoted reply',
+          note: 'Fix this',
+        }]}
+      />,
+    )
+
+    expect(view.queryByRole('button', { name: 'Edit annotation' })).not.toBeInTheDocument()
+  })
+
+  it('shows no edit control for unannotated chat selections or non-chat references', () => {
+    const view = render(
+      <AttachmentGallery
+        variant="composer"
+        onEditAnnotation={vi.fn()}
+        attachments={[
+          {
+            id: 'chat-selection-plain',
+            type: 'file',
+            name: 'Assistant message',
+            referenceKind: 'chat-selection',
+            quote: 'Added without a note',
+          },
+          {
+            id: 'file-1',
+            type: 'file',
+            name: 'README.md',
+            path: 'README.md',
+            note: 'A file note',
+          },
+        ]}
+      />,
+    )
+
+    expect(view.queryByRole('button', { name: 'Edit annotation' })).not.toBeInTheDocument()
+  })
+
   it('localizes diff sides and remove actions in Chinese', () => {
     useSettingsStore.setState({ locale: 'zh' })
     const view = render(

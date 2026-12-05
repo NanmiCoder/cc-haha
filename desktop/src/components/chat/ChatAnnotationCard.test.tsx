@@ -1,6 +1,6 @@
 import { fireEvent, render, screen } from '@testing-library/react'
 import '@testing-library/jest-dom'
-import { beforeEach, describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { useChatAnnotationStore, type ChatAnnotationTargetInput } from '@/stores/chatAnnotationStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { useWorkspaceChatContextStore } from '@/stores/workspaceChatContextStore'
@@ -62,14 +62,70 @@ describe('ChatAnnotationCard', () => {
     expect(useChatAnnotationStore.getState().target).toBeNull()
   })
 
-  it('closes edit mode without writing in ticket 01', () => {
+  it('prefills the existing note in edit mode and updates the same reference in place', () => {
+    useWorkspaceChatContextStore.getState().addReference('session-1', {
+      id: 'reference-1',
+      kind: 'chat-selection',
+      path: 'chat://assistant/assistant-1',
+      name: 'Assistant message',
+      quote: 'Quoted chat text',
+      note: 'Existing note',
+      sourceRole: 'assistant',
+      messageId: 'assistant-1',
+    })
+    const updateReference = vi.spyOn(useWorkspaceChatContextStore.getState(), 'updateReference')
     useChatAnnotationStore.getState().openEdit({ ...target, referenceId: 'reference-1', note: 'Existing note' })
     render(<ChatAnnotationCard />)
 
     expect(screen.getByRole('textbox')).toHaveValue('Existing note')
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: '  Revised note  ' } })
     fireEvent.click(screen.getByRole('button', { name: 'Add' }))
 
-    expect(useWorkspaceChatContextStore.getState().referencesBySession).toEqual({})
+    expect(updateReference).toHaveBeenCalledTimes(1)
+    expect(updateReference).toHaveBeenCalledWith('session-1', 'reference-1', { note: 'Revised note' })
+    const references = useWorkspaceChatContextStore.getState().referencesBySession['session-1'] ?? []
+    expect(references).toHaveLength(1)
+    expect(references[0]).toMatchObject({
+      id: 'reference-1',
+      quote: 'Quoted chat text',
+      note: 'Revised note',
+      sourceRole: 'assistant',
+      messageId: 'assistant-1',
+    })
+    expect(useChatAnnotationStore.getState().target).toBeNull()
+  })
+
+  it('keeps Save disabled in edit mode when the note is cleared or blank', () => {
+    useChatAnnotationStore.getState().openEdit({ ...target, referenceId: 'reference-1', note: 'Existing note' })
+    render(<ChatAnnotationCard />)
+
+    expect(screen.getByRole('button', { name: 'Add' })).toBeEnabled()
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: '   ' } })
+    expect(screen.getByRole('button', { name: 'Add' })).toBeDisabled()
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: '' } })
+    expect(screen.getByRole('button', { name: 'Add' })).toBeDisabled()
+  })
+
+  it('cancels edit mode without writing anything', () => {
+    useWorkspaceChatContextStore.getState().addReference('session-1', {
+      id: 'reference-1',
+      kind: 'chat-selection',
+      path: 'chat://assistant/assistant-1',
+      name: 'Assistant message',
+      quote: 'Quoted chat text',
+      note: 'Existing note',
+      sourceRole: 'assistant',
+      messageId: 'assistant-1',
+    })
+    useChatAnnotationStore.getState().openEdit({ ...target, referenceId: 'reference-1', note: 'Existing note' })
+    render(<ChatAnnotationCard />)
+
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Discard me.' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+
+    const references = useWorkspaceChatContextStore.getState().referencesBySession['session-1'] ?? []
+    expect(references).toHaveLength(1)
+    expect(references[0]?.note).toBe('Existing note')
     expect(useChatAnnotationStore.getState().target).toBeNull()
   })
 

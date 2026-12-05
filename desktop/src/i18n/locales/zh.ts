@@ -1157,6 +1157,7 @@ export const zh: Record<TranslationKey, string> = {
   'attachments.nextImage': '下一张图片',
   'attachments.selectionNote': '选区备注：{note}',
   'attachments.openFailed': '无法打开 {name}，文件可能已被移动或删除。',
+  'attachments.editAnnotation': '编辑标注',
 
   // ─── Status Bar ──────────────────────────────────────
   'status.connected': '已连接',

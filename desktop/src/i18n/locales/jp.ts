@@ -1159,6 +1159,7 @@ export const jp: Record<TranslationKey, string> = {
   'attachments.nextImage': '次の画像',
   'attachments.selectionNote': '選択範囲のメモ：{note}',
   'attachments.openFailed': '{name} を開けませんでした。ファイルが移動または削除された可能性があります。',
+  'attachments.editAnnotation': '注釈を編集',
 
   // ─── Status Bar ──────────────────────────────────────
   'status.connected': '接続済み',

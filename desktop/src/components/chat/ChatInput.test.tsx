@@ -161,6 +161,7 @@ import { useSessionRuntimeStore } from '../../stores/sessionRuntimeStore'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { useTabStore } from '../../stores/tabStore'
 import { useWorkspaceChatContextStore } from '../../stores/workspaceChatContextStore'
+import { useChatAnnotationStore } from '../../stores/chatAnnotationStore'
 import { useWorkflowStore } from '../../stores/workflowStore'
 import { workflowsApi } from '../../api/workflows'
 import { computerUseApi } from '../../api/computerUse'
@@ -466,6 +467,35 @@ describe('ChatInput file mentions', () => {
       expect(useWorkspaceChatContextStore.getState().referencesBySession[sessionId]).toEqual([])
     })
     expect(screen.queryByTestId('diff-comment-card')).not.toBeInTheDocument()
+  })
+
+  it('opens the shared annotation card in edit mode from a pending annotated reference', () => {
+    useChatAnnotationStore.setState({ target: null })
+    act(() => {
+      useWorkspaceChatContextStore.getState().addReference(sessionId, {
+        id: 'chat-annotation-ref',
+        kind: 'chat-selection',
+        path: 'chat://assistant/existing',
+        name: 'Assistant message',
+        quote: 'Quoted reply text',
+        note: 'Fix the wording',
+        sourceRole: 'assistant',
+        messageId: 'existing',
+      })
+    })
+
+    render(<ChatInput compact />)
+    fireEvent.click(screen.getByRole('button', { name: 'Edit annotation' }))
+
+    expect(useChatAnnotationStore.getState().target).toMatchObject({
+      mode: 'edit',
+      sessionId,
+      referenceId: 'chat-annotation-ref',
+      note: 'Fix the wording',
+      quote: 'Quoted reply text',
+      sourceRole: 'assistant',
+      messageId: 'existing',
+    })
   })
 
   it('keeps unsent composer drafts isolated when switching between session tabs', async () => {
