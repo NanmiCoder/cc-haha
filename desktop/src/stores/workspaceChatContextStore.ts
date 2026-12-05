@@ -129,14 +129,14 @@ export function formatWorkspaceReferencePrompt(references: WorkspaceChatReferenc
     ? [
         'Referenced chat context:',
         ...chatReferencesWithContext.map((reference) => {
-      const location = formatWorkspaceReferenceLocation(reference)
+          const location = formatWorkspaceReferenceLocation(reference)
           const fence = getFenceForQuote(reference.quote ?? '')
-          return [
-            `${location}:`,
-            fence,
-            reference.quote?.trim() ?? '',
-            fence,
-          ].join('\n')
+          const parts = [`${location}:`]
+          if (reference.note?.trim()) parts.push(`Comment: ${reference.note.trim()}`)
+          parts.push(fence)
+          parts.push(reference.quote?.trim() ?? '')
+          parts.push(fence)
+          return parts.join('\n')
         }),
       ]
     : []

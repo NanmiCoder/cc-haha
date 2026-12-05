@@ -142,6 +142,61 @@ describe('workspaceChatContextStore', () => {
     expect(prompt).not.toContain('Referenced workspace context:')
   })
 
+  it('carries a chat annotation note into the prompt as a comment above the quote', () => {
+    const prompt = formatWorkspaceReferencePrompt([
+      {
+        id: 'chat-ref-note',
+        kind: 'chat-selection',
+        path: 'chat://assistant/assistant-1',
+        name: 'Assistant message',
+        messageId: 'assistant-1',
+        sourceRole: 'assistant',
+        quote: 'Use the workspace panel selection menu.',
+        note: 'This still points at the old menu.',
+      },
+    ])
+
+    expect(prompt).toContain('Referenced chat context:')
+    expect(prompt).toContain('Assistant message:\nComment: This still points at the old menu.')
+    expect(prompt).toContain('```\nUse the workspace panel selection menu.\n```')
+  })
+
+  it('does not emit a comment line for a chat selection without a note', () => {
+    const prompt = formatWorkspaceReferencePrompt([
+      {
+        id: 'chat-ref-plain',
+        kind: 'chat-selection',
+        path: 'chat://user/user-1',
+        name: 'User message',
+        messageId: 'user-1',
+        sourceRole: 'user',
+        quote: 'Plain quote.',
+      },
+    ])
+
+    expect(prompt).toContain('User message:')
+    expect(prompt).not.toContain('Comment:')
+  })
+
+  it('preserves a multi-line chat annotation note', () => {
+    const note = 'First concern.\nSecond concern, with detail.'
+    const prompt = formatWorkspaceReferencePrompt([
+      {
+        id: 'chat-ref-multiline',
+        kind: 'chat-selection',
+        path: 'chat://assistant/assistant-2',
+        name: 'Assistant message',
+        messageId: 'assistant-2',
+        sourceRole: 'assistant',
+        quote: 'A quoted answer.',
+        note,
+      },
+    ])
+
+    expect(prompt).toContain(`Comment: ${note}`)
+    expect(prompt).toContain('```\nA quoted answer.\n```')
+  })
+
   it('does not add prompt text for plain file attachments', () => {
     const prompt = formatWorkspaceReferencePrompt([
       {

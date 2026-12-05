@@ -15,6 +15,7 @@ import { sessionsApi, type SessionRewindMode, type SessionTurnCheckpoint, type W
 import { listPendingPermissions, useChatStore } from '../../stores/chatStore'
 import { useSessionStore } from '../../stores/sessionStore'
 import { useSideChatStore } from '../../stores/sideChatStore'
+import { useChatAnnotationStore } from '../../stores/chatAnnotationStore'
 import { useWorkspaceChatContextStore } from '../../stores/workspaceChatContextStore'
 import { useWorkspaceStore, type WorkspaceOrigin } from '../../stores/workspaceStore'
 import { SETTINGS_TAB_ID, useTabStore } from '../../stores/tabStore'
@@ -26,6 +27,7 @@ import { t as translateNow, useTranslation } from '../../i18n'
 import { prefersSelectionMenuAbove } from '../../stores/selectionMenuPlacementStore'
 import type { TranslationKey } from '../../i18n/locales/en'
 import { UserMessage } from './UserMessage'
+import { ChatAnnotationCard } from './ChatAnnotationCard'
 import { AssistantMessage } from './AssistantMessage'
 import { ThinkingBlock } from './ThinkingBlock'
 import { ToolCallBlock } from './ToolCallBlock'
@@ -178,6 +180,10 @@ const BUSINESS_ERRORS_WITH_RAW_DETAIL: ReadonlySet<string> = new Set([
 const CHAT_SELECTION_MENU_OFFSET = 10
 const CHAT_SELECTION_MENU_WIDTH = 360
 const CHAT_SELECTION_MENU_HEIGHT = 44
+// The annotation card is taller than the menu; anchor against its box so it
+// does not overflow the viewport.
+const CHAT_ANNOTATION_CARD_WIDTH = 360
+const CHAT_ANNOTATION_CARD_HEIGHT = 180
 
 function getElementForNode(node: Node | null): Element | null {
   if (!node) return null
@@ -244,11 +250,13 @@ function isKeyboardSelectionKey(event: KeyboardEvent) {
 function ChatSelectionMenu({
   selection,
   onAdd,
+  onAnnotate,
   onSideChat,
   popoverRef,
 }: {
   selection: ChatSelectionState | null
   onAdd: () => void
+  onAnnotate: () => void
   onSideChat?: () => void
   popoverRef: { current: HTMLDivElement | null }
 }) {
@@ -260,6 +268,7 @@ function ChatSelectionMenu({
       className="fixed z-[var(--z-popover)] inline-flex max-w-[calc(100vw-24px)] items-center rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] p-1 shadow-[var(--shadow-overlay)]"
       style={{ left: selection.x, top: selection.y }}>
       <Button variant="ghost" onClick={onAdd}>{t('chat.addSelectionToChat')}</Button>
+      <Button variant="ghost" onClick={onAnnotate}>{t('chat.annotateSelection')}</Button>
       {onSideChat && <Button variant="ghost" onClick={onSideChat}>{t('chat.askSelectionInSideChat')}</Button>}
     </div>, document.body,
   )
@@ -572,6 +581,7 @@ function SelectableChatMessage({
   const selectionUpdateAuthorizedRef = useRef(false)
   const selectionUpdateFrameRef = useRef<number | null>(null)
   const addReference = useWorkspaceChatContextStore((state) => state.addReference)
+  const openAnnotationTarget = useChatAnnotationStore((state) => state.openCreate)
   const [selectionMenu, setSelectionMenu] = useState<(ChatSelectionState & { sessionId: string }) | null>(null)
   const currentSelectionMenu = selectionMenu?.sessionId === sessionId ? selectionMenu : null
   const t = useTranslation()
@@ -723,6 +733,44 @@ function SelectableChatMessage({
     clearWindowSelection()
   }, [messageId, role, currentSelectionMenu, sessionId, sourceName])
 
+  const openAnnotation = useCallback(() => {
+    if (!sessionId || !currentSelectionMenu) return
+    let { x, y } = currentSelectionMenu
+    const root = rootRef.current
+    const selection = window.getSelection()
+    if (root && selection && !selection.isCollapsed && selection.rangeCount > 0) {
+      try {
+        const range = selection.getRangeAt(0)
+        const startElement = getElementForNode(range.startContainer)
+        const endElement = getElementForNode(range.endContainer)
+        if (startElement && endElement && root.contains(startElement) && root.contains(endElement)) {
+          const position = getSelectionPopoverPosition(range, root, {
+            menuWidth: CHAT_ANNOTATION_CARD_WIDTH,
+            menuHeight: CHAT_ANNOTATION_CARD_HEIGHT,
+            offset: CHAT_SELECTION_MENU_OFFSET,
+            fallbackPointer: lastSelectionPointerRef.current ?? undefined,
+            selectionFocus: { node: selection.focusNode, offset: selection.focusOffset },
+            preferAbove: prefersSelectionMenuAbove(),
+          })
+          x = position.x
+          y = position.y
+        }
+      } catch {
+        // The selection can change between the menu click and this read; keep
+        // the menu's anchor rather than failing to open the card.
+      }
+    }
+    openAnnotationTarget({
+      sessionId,
+      quote: currentSelectionMenu.text,
+      x,
+      y,
+      sourceRole: role,
+      messageId,
+    })
+    setSelectionMenu(null)
+  }, [currentSelectionMenu, messageId, openAnnotationTarget, role, sessionId])
+
   return (
     <div
       ref={rootRef}
@@ -732,7 +780,13 @@ function SelectableChatMessage({
       }}
     >
       {children}
-      <ChatSelectionMenu selection={currentSelectionMenu} onAdd={addCurrentSelectionToChat} onSideChat={isLean ? undefined : askSelectionInSideChat} popoverRef={selectionMenuRef} />
+      <ChatSelectionMenu
+        selection={currentSelectionMenu}
+        onAdd={addCurrentSelectionToChat}
+        onAnnotate={openAnnotation}
+        onSideChat={isLean ? undefined : askSelectionInSideChat}
+        popoverRef={selectionMenuRef}
+      />
     </div>
   )
 }
@@ -4340,6 +4394,7 @@ export function MessageList({
         width={520}
         loading={editResendDialog.loading}
       />
+      <ChatAnnotationCard />
     </div>
     </ConversationImageGalleryContext.Provider>
     </ScrollSnapshotBoundary>

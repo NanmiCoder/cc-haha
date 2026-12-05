@@ -1,0 +1,109 @@
+import { useCallback, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
+import { createPortal } from 'react-dom'
+import { Button } from '@/components/ui/Button'
+import { TextArea } from '@/components/ui/TextArea'
+import { useSelectionPopoverDismiss, clearWindowSelection } from '@/hooks/useSelectionPopoverDismiss'
+import { useTranslation } from '@/i18n'
+import { useChatAnnotationStore, type ChatAnnotationTarget } from '@/stores/chatAnnotationStore'
+import { useWorkspaceChatContextStore } from '@/stores/workspaceChatContextStore'
+
+/**
+ * Shared host for the floating annotation card. It reads the single open
+ * target from the store, so MessageList renders one instance for the whole
+ * transcript (and the composer can reuse it in ticket 02).
+ */
+export function ChatAnnotationCard() {
+  const target = useChatAnnotationStore((state) => state.target)
+  const close = useChatAnnotationStore((state) => state.close)
+  if (!target) return null
+  return <ChatAnnotationCardBody target={target} onClose={close} />
+}
+
+function ChatAnnotationCardBody({
+  target,
+  onClose,
+}: {
+  target: ChatAnnotationTarget
+  onClose: () => void
+}) {
+  const t = useTranslation()
+  const cardRef = useRef<HTMLDivElement>(null)
+  const addReference = useWorkspaceChatContextStore((state) => state.addReference)
+  const [note, setNote] = useState(target.note ?? '')
+
+  // Treat the card as the popover: clicks inside (textarea, buttons) stay,
+  // everything else dismisses. The hook also clears the window selection.
+  useSelectionPopoverDismiss({
+    active: true,
+    popoverRef: cardRef,
+    onDismiss: onClose,
+  })
+
+  const cancel = useCallback(() => {
+    onClose()
+    clearWindowSelection()
+  }, [onClose])
+
+  const submit = useCallback(() => {
+    const trimmed = note.trim()
+    if (!trimmed) return
+    if (target.mode === 'create') {
+      addReference(target.sessionId, {
+        kind: 'chat-selection',
+        path: `chat://${target.sourceRole}/${target.messageId}`,
+        name: target.sourceRole === 'assistant'
+          ? t('chat.assistantMessageReference')
+          : t('chat.userMessageReference'),
+        quote: target.quote,
+        note: trimmed,
+        sourceRole: target.sourceRole,
+        messageId: target.messageId,
+      })
+    }
+    // Edit mode is ticket 02: close without writing for now.
+    onClose()
+    clearWindowSelection()
+  }, [addReference, note, onClose, t, target])
+
+  const handleKeyDown = useCallback((event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      event.stopPropagation()
+      cancel()
+      return
+    }
+    if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && !event.nativeEvent.isComposing) {
+      event.preventDefault()
+      submit()
+    }
+  }, [cancel, submit])
+
+  return createPortal(
+    <div
+      ref={cardRef}
+      role="dialog"
+      aria-label={t('chat.annotationTitle')}
+      onKeyDown={handleKeyDown}
+      className="fixed flex w-[360px] max-w-[calc(100vw-24px)] flex-col gap-2 rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] p-3 shadow-[var(--shadow-overlay)]"
+      style={{ left: target.x, top: target.y, zIndex: 'var(--z-popover)' }}
+    >
+      <blockquote className="max-h-28 overflow-auto whitespace-pre-wrap border-l-2 border-[var(--color-border)] pl-2.5 text-[12px] leading-5 text-[var(--color-text-secondary)]">
+        {target.quote}
+      </blockquote>
+      <TextArea
+        autoFocus
+        label={t('chat.annotationTitle')}
+        placeholder={t('chat.annotationPlaceholder')}
+        value={note}
+        rows={3}
+        maxLength={8000}
+        onChange={(event) => setNote(event.target.value)}
+      />
+      <div className="flex justify-end gap-2">
+        <Button variant="secondary" onClick={cancel}>{t('common.cancel')}</Button>
+        <Button disabled={!note.trim()} onClick={submit}>{t('chat.annotationSubmit')}</Button>
+      </div>
+    </div>,
+    document.body,
+  )
+}
