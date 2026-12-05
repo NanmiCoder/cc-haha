@@ -14,7 +14,7 @@ import { useTeamPlanStore } from '@/stores/teamPlanStore'
 import { useSessionRuntimeStore } from '@/stores/sessionRuntimeStore'
 import { useProviderStore } from '@/stores/providerStore'
 import type { RuntimeSelection } from '@/types/runtime'
-import { CLAUDE_OFFICIAL_PROVIDER_ID } from '@/constants/openaiOfficialProvider'
+import { CLAUDE_OFFICIAL_PROVIDER_ID, OPENAI_OFFICIAL_PROVIDER_ID } from '@/constants/openaiOfficialProvider'
 import { getBundledPresetReasoningProviderKind } from '@/config/providerPresets'
 import { getProviderModelCapabilityOverride } from '@/lib/runtimeSelection'
 import type { ReasoningEffortLevel } from '@/types/settings'
@@ -27,6 +27,10 @@ function selection(runtime: TeamPlanRuntime): RuntimeSelection {
     modelId: runtime.modelId,
     ...(['low', 'medium', 'high', 'xhigh', 'max'].includes(runtime.effortLevel ?? '')
       ? { effortLevel: runtime.effortLevel as RuntimeSelection['effortLevel'] } : {}),
+    // Fast only belongs to ChatGPT Official; a value carried on any other
+    // provider is stale and must not survive an edit round-trip.
+    ...(runtime.providerId === OPENAI_OFFICIAL_PROVIDER_ID && runtime.openAIFastMode !== undefined
+      ? { openAIFastMode: runtime.openAIFastMode } : {}),
   }
 }
 
@@ -293,7 +297,7 @@ export function AgentTeamsPlanCard({ sessionId }: { sessionId: string }) {
               {plan.state === 'review_pending' && <div className="mt-4 space-y-3">
                 {selected.length > 0 && <div className="team-plan-batch v6c-glass-card space-y-3 rounded-[var(--radius-card-inner)] border border-[var(--color-border)] p-3">
                   <p className="text-xs font-medium text-[var(--color-text-primary)]">{t('teamPlan.selectedCount', { count: selected.length })}</p>
-                  <ModelSelector appearance="field" fluid effortEditable ariaLabel={t('teamPlan.batch')} runtimeSelection={selection(members.find(member => selected.includes(member.id))?.runtime ?? leaderRuntime)} onRuntimeSelectionChange={batchRuntime} onEffortChange={batchEffort} disabled={!editable} />
+                  <ModelSelector appearance="field" fluid effortEditable fastModeEditable ariaLabel={t('teamPlan.batch')} runtimeSelection={selection(members.find(member => selected.includes(member.id))?.runtime ?? leaderRuntime)} onRuntimeSelectionChange={batchRuntime} onEffortChange={batchEffort} disabled={!editable} />
                   <Button block size="base" variant="ghost" disabled={!editable} onClick={() => batchRuntime(selection(leaderRuntime))}>{t('teamPlan.followLeader')}</Button>
                 </div>}
                 <Button block size="base" variant="ghost" disabled={!editable} onClick={() => edit(sessionId, { members: members.map(member => ({ ...member, runtime: member.suggestedRuntime ?? member.runtime })) })}>{t('teamPlan.restore')}</Button>
@@ -318,7 +322,7 @@ export function AgentTeamsPlanCard({ sessionId }: { sessionId: string }) {
                   </div>
                   <div className="min-w-0 space-y-2">
                     <p className="text-xs font-medium text-[var(--color-text-secondary)]">{t('teamPlan.runtime')}</p>
-                    <ModelSelector appearance="field" fluid effortEditable ariaLabel={`${activeMember.name} · ${t('teamPlan.model')}`} runtimeSelection={selection(activeMember.runtime)} onRuntimeSelectionChange={runtime => updateMember(activeMember.id, { runtime: runtimeFor(runtime) })} disabled={!editable} />
+                    <ModelSelector appearance="field" fluid effortEditable fastModeEditable ariaLabel={`${activeMember.name} · ${t('teamPlan.model')}`} runtimeSelection={selection(activeMember.runtime)} onRuntimeSelectionChange={runtime => updateMember(activeMember.id, { runtime: runtimeFor(runtime) })} disabled={!editable} />
                   </div>
                 </div>
                 {presetChanged && <p role="status" className="mt-3 text-xs text-[var(--color-text-secondary)]">{t('teamPlan.savePreset')}</p>}
