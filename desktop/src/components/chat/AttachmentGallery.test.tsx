@@ -527,7 +527,7 @@ describe('AttachmentGallery', () => {
       />,
     )
 
-    expect(view.getByRole('button', { name: 'Edit annotation' })).toBeInTheDocument()
+    expect(view.getByRole('button', { name: 'Edit annotation for Assistant message' })).toBeInTheDocument()
   })
 
   it('hands the edit control the attachment and the reference card rectangle', () => {
@@ -557,7 +557,7 @@ describe('AttachmentGallery', () => {
     } as DOMRect
     vi.spyOn(card, 'getBoundingClientRect').mockReturnValue(rect)
 
-    fireEvent.click(view.getByRole('button', { name: 'Edit annotation' }))
+    fireEvent.click(view.getByRole('button', { name: 'Edit annotation for Assistant message' }))
 
     expect(onEditAnnotation).toHaveBeenCalledTimes(1)
     expect(onEditAnnotation).toHaveBeenCalledWith(attachment, rect)
@@ -579,7 +579,7 @@ describe('AttachmentGallery', () => {
       />,
     )
 
-    expect(view.queryByRole('button', { name: 'Edit annotation' })).not.toBeInTheDocument()
+    expect(view.queryByRole('button', { name: /Edit annotation/ })).not.toBeInTheDocument()
   })
 
   it('shows no edit control for unannotated chat selections or non-chat references', () => {
@@ -606,7 +606,7 @@ describe('AttachmentGallery', () => {
       />,
     )
 
-    expect(view.queryByRole('button', { name: 'Edit annotation' })).not.toBeInTheDocument()
+    expect(view.queryByRole('button', { name: /Edit annotation/ })).not.toBeInTheDocument()
   })
 
   it('localizes diff sides and remove actions in Chinese', () => {

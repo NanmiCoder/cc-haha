@@ -4334,6 +4334,82 @@ describe('MessageList nested tool calls', () => {
     expect(screen.queryByRole('button', { name: 'Ask in side chat' })).toBeNull()
   })
 
+  it('closes an annotation target owned by a session the list leaves', () => {
+    const sessionA = 'annotation-session-a'
+    const sessionB = 'annotation-session-b'
+    useTabStore.setState({
+      activeTabId: sessionA,
+      tabs: [
+        { sessionId: sessionA, title: 'A', type: 'session' as const, status: 'idle' },
+        { sessionId: sessionB, title: 'B', type: 'session' as const, status: 'idle' },
+      ],
+    })
+    useChatStore.setState({
+      sessions: {
+        [sessionA]: makeSessionState({
+          messages: [{ id: 'a-message', type: 'assistant_text', content: 'Alpha answer', timestamp: 1 }],
+        }),
+        [sessionB]: makeSessionState({
+          messages: [{ id: 'b-message', type: 'assistant_text', content: 'Beta answer', timestamp: 1 }],
+        }),
+      },
+    })
+
+    const { rerender } = render(<MessageList sessionId={sessionA} />)
+    act(() => {
+      useChatAnnotationStore.getState().openCreate({
+        sessionId: sessionA,
+        quote: 'Alpha',
+        x: 10,
+        y: 20,
+        sourceRole: 'assistant',
+        messageId: 'a-message',
+      })
+    })
+    expect(useChatAnnotationStore.getState().target?.sessionId).toBe(sessionA)
+
+    rerender(<MessageList sessionId={sessionB} />)
+
+    expect(useChatAnnotationStore.getState().target).toBeNull()
+  })
+
+  it('hides the Annotate action on a direct subagent transcript', async () => {
+    const subagentTabId = '__subagent__parent-session__annotation-tool'
+    useTabStore.setState({
+      activeTabId: subagentTabId,
+      tabs: [{
+        sessionId: subagentTabId,
+        title: 'Subagent',
+        type: 'subagent',
+        status: 'idle',
+        sourceSessionId: 'parent-session',
+        subagentToolUseId: 'annotation-tool',
+      }],
+    })
+    useChatStore.setState({
+      sessions: {
+        [subagentTabId]: makeSessionState({
+          messages: [{
+            id: 'subagent-reply',
+            type: 'assistant_text',
+            content: 'Subagent output that cannot reach the model.',
+            timestamp: 1,
+          }],
+        }),
+      },
+    })
+
+    render(<MessageList sessionId={subagentTabId} />)
+
+    await selectMessageText(
+      screen.getByText('Subagent output that cannot reach the model.'),
+      'output that cannot reach',
+    )
+
+    expect(screen.queryByRole('button', { name: 'Annotate' })).toBeNull()
+    expect(screen.getByRole('button', { name: 'Add to chat' })).toBeTruthy()
+  })
+
   it('cancels a pending Add to chat update when the native context menu opens', async () => {
     useChatStore.setState({
       sessions: {

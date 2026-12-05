@@ -1159,7 +1159,7 @@ export const zh: Record<TranslationKey, string> = {
   'attachments.nextImage': '下一張圖片',
   'attachments.selectionNote': '選取範圍備註：{note}',
   'attachments.openFailed': '無法開啟 {name}，檔案可能已被移動或刪除。',
-  'attachments.editAnnotation': '編輯標註',
+  'attachments.editAnnotation': '編輯「{name}」的標註',
 
   // ─── Status Bar ──────────────────────────────────────
   'status.connected': '已連線',
@@ -3032,6 +3032,7 @@ export const zh: Record<TranslationKey, string> = {
   'chat.annotationTitle': '標註所選文字',
   'chat.annotationPlaceholder': '這段文字有什麼問題，或應該怎麼改？',
   'chat.annotationSubmit': '新增',
+  'chat.annotationSave': '儲存標註',
   'chat.imageLoadFailed': '無法載入圖片',
   'chat.imageLoadFailedHint': '檔案可能已損壞，或本機服務暫時沒有回應。',
   'chat.imageCountOne': '{count} 張圖片',

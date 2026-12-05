@@ -1161,7 +1161,7 @@ export const kr: Record<TranslationKey, string> = {
   'attachments.nextImage': '다음 이미지',
   'attachments.selectionNote': '선택 영역 메모: {note}',
   'attachments.openFailed': '{name}을(를) 열 수 없습니다. 파일이 이동되었거나 삭제되었을 수 있습니다.',
-  'attachments.editAnnotation': '주석 편집',
+  'attachments.editAnnotation': '"{name}" 주석 편집',
 
   // ─── Status Bar ──────────────────────────────────────
   'status.connected': '연결됨',
@@ -3035,6 +3035,7 @@ export const kr: Record<TranslationKey, string> = {
   'chat.annotationTitle': '선택한 텍스트에 주석',
   'chat.annotationPlaceholder': '이 텍스트의 문제점이나 수정 의견을 입력하세요…',
   'chat.annotationSubmit': '추가',
+  'chat.annotationSave': '주석 저장',
   'chat.imageLoadFailed': '이미지를 불러올 수 없습니다',
   'chat.imageLoadFailedHint': '파일이 손상되었거나 로컬 서버가 응답하지 않았습니다.',
   'chat.imageCountOne': '이미지 {count}개',

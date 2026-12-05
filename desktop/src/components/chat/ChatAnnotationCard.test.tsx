@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { useChatAnnotationStore, type ChatAnnotationTargetInput } from '@/stores/chatAnnotationStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { useWorkspaceChatContextStore } from '@/stores/workspaceChatContextStore'
-import { ChatAnnotationCard } from './ChatAnnotationCard'
+import { ChatAnnotationCard, ChatAnnotationCardHost } from './ChatAnnotationCard'
 
 const target: ChatAnnotationTargetInput = {
   sessionId: 'session-1',
@@ -79,7 +79,7 @@ describe('ChatAnnotationCard', () => {
 
     expect(screen.getByRole('textbox')).toHaveValue('Existing note')
     fireEvent.change(screen.getByRole('textbox'), { target: { value: '  Revised note  ' } })
-    fireEvent.click(screen.getByRole('button', { name: 'Add' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Save annotation' }))
 
     expect(updateReference).toHaveBeenCalledTimes(1)
     expect(updateReference).toHaveBeenCalledWith('session-1', 'reference-1', { note: 'Revised note' })
@@ -99,11 +99,11 @@ describe('ChatAnnotationCard', () => {
     useChatAnnotationStore.getState().openEdit({ ...target, referenceId: 'reference-1', note: 'Existing note' })
     render(<ChatAnnotationCard />)
 
-    expect(screen.getByRole('button', { name: 'Add' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Save annotation' })).toBeEnabled()
     fireEvent.change(screen.getByRole('textbox'), { target: { value: '   ' } })
-    expect(screen.getByRole('button', { name: 'Add' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Save annotation' })).toBeDisabled()
     fireEvent.change(screen.getByRole('textbox'), { target: { value: '' } })
-    expect(screen.getByRole('button', { name: 'Add' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Save annotation' })).toBeDisabled()
   })
 
   it('cancels edit mode without writing anything', () => {
@@ -138,5 +138,38 @@ describe('ChatAnnotationCard', () => {
 
     expect(useWorkspaceChatContextStore.getState().referencesBySession).toEqual({})
     expect(useChatAnnotationStore.getState().target).toBeNull()
+  })
+
+  it('labels edit mode with Save annotation instead of Add', () => {
+    useChatAnnotationStore.getState().openEdit({ ...target, referenceId: 'reference-1', note: 'Existing note' })
+    render(<ChatAnnotationCard />)
+
+    expect(screen.getByRole('button', { name: 'Save annotation' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Add' })).toBeNull()
+  })
+
+  it('keeps the open card and its typed note when the document scrolls', () => {
+    useChatAnnotationStore.getState().openCreate(target)
+    render(<ChatAnnotationCard />)
+
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Keep this draft.' } })
+    fireEvent.scroll(document)
+
+    expect(screen.getByRole('dialog', { name: 'Annotate selection' })).toBeInTheDocument()
+    expect(screen.getByRole('textbox')).toHaveValue('Keep this draft.')
+    expect(useChatAnnotationStore.getState().target).not.toBeNull()
+  })
+
+  it('renders the card only in the transcript that owns the target session', () => {
+    useChatAnnotationStore.getState().openCreate(target)
+
+    const { rerender } = render(<ChatAnnotationCardHost sessionId="session-2" />)
+    expect(screen.queryByRole('dialog')).toBeNull()
+
+    rerender(<ChatAnnotationCardHost sessionId="session-1" />)
+    expect(screen.getByRole('dialog', { name: 'Annotate selection' })).toBeInTheDocument()
+
+    rerender(<ChatAnnotationCardHost sessionId={undefined} />)
+    expect(screen.queryByRole('dialog')).toBeNull()
   })
 })

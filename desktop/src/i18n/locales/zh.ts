@@ -1157,7 +1157,7 @@ export const zh: Record<TranslationKey, string> = {
   'attachments.nextImage': '下一张图片',
   'attachments.selectionNote': '选区备注：{note}',
   'attachments.openFailed': '无法打开 {name}，文件可能已被移动或删除。',
-  'attachments.editAnnotation': '编辑标注',
+  'attachments.editAnnotation': '编辑“{name}”的标注',
 
   // ─── Status Bar ──────────────────────────────────────
   'status.connected': '已连接',
@@ -3030,6 +3030,7 @@ export const zh: Record<TranslationKey, string> = {
   'chat.annotationTitle': '标注所选文本',
   'chat.annotationPlaceholder': '这段文字有什么问题，或应该怎么改？',
   'chat.annotationSubmit': '添加',
+  'chat.annotationSave': '保存标注',
   'chat.imageLoadFailed': '无法加载图片',
   'chat.imageLoadFailedHint': '文件可能已损坏，或本地服务暂时没有响应。',
   'chat.imageCountOne': '{count} 张图片',

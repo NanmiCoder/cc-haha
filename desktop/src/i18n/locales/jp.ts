@@ -1159,7 +1159,7 @@ export const jp: Record<TranslationKey, string> = {
   'attachments.nextImage': '次の画像',
   'attachments.selectionNote': '選択範囲のメモ：{note}',
   'attachments.openFailed': '{name} を開けませんでした。ファイルが移動または削除された可能性があります。',
-  'attachments.editAnnotation': '注釈を編集',
+  'attachments.editAnnotation': '「{name}」の注釈を編集',
 
   // ─── Status Bar ──────────────────────────────────────
   'status.connected': '接続済み',
@@ -3033,6 +3033,7 @@ export const jp: Record<TranslationKey, string> = {
   'chat.annotationTitle': '選択テキストに注釈',
   'chat.annotationPlaceholder': 'このテキストの問題点や修正案を入力…',
   'chat.annotationSubmit': '追加',
+  'chat.annotationSave': '注釈を保存',
   'chat.imageLoadFailed': '画像を読み込めません',
   'chat.imageLoadFailedHint': 'ファイルが破損しているか、ローカルサーバーが応答しませんでした。',
   'chat.imageCountOne': '画像 {count} 枚',
