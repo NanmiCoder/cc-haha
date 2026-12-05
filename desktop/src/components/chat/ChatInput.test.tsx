@@ -485,7 +485,7 @@ describe('ChatInput file mentions', () => {
     })
 
     render(<ChatInput compact />)
-    fireEvent.click(screen.getByRole('button', { name: 'Edit annotation' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Edit annotation for Assistant message' }))
 
     expect(useChatAnnotationStore.getState().target).toMatchObject({
       mode: 'edit',
