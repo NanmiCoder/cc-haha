@@ -203,7 +203,7 @@ export async function handleTeamsApi(
       segments[5] === 'runtime'
     ) {
       const agentId = decodeURIComponent(segments[4])
-      let body: { providerId?: unknown; modelId?: unknown; effortLevel?: unknown }
+      let body: { providerId?: unknown; modelId?: unknown; effortLevel?: unknown; openAIFastMode?: unknown }
       try {
         body = (await req.json()) as typeof body
       } catch {
@@ -212,12 +212,14 @@ export async function handleTeamsApi(
       if (typeof body.modelId !== 'string' || !body.modelId.trim()) throw ApiError.badRequest('modelId (string) is required')
       if (body.providerId !== null && typeof body.providerId !== 'string') throw ApiError.badRequest('providerId must be a string or null')
       if (body.effortLevel !== undefined && typeof body.effortLevel !== 'string') throw ApiError.badRequest('effortLevel must be a string')
+      if (body.openAIFastMode !== undefined && typeof body.openAIFastMode !== 'boolean') throw ApiError.badRequest('openAIFastMode must be a boolean')
       const identity = teamMemberRuntimeIdentitySchema.safeParse(body)
       if (!identity.success) throw ApiError.badRequest('Current team and member identities and revision are required')
       const member = await changeTeamMemberRuntime(teamName, agentId, {
         providerId: body.providerId,
         modelId: body.modelId,
         ...(body.effortLevel !== undefined ? { effortLevel: body.effortLevel } : {}),
+        ...(body.openAIFastMode !== undefined ? { openAIFastMode: body.openAIFastMode } : {}),
       }, identity.data)
       return Response.json({ ok: true, member, control: await getTeamRuntimeControlView(teamName, identity.data) })
     }
