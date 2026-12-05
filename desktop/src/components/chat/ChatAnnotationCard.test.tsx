@@ -1,10 +1,11 @@
 import { fireEvent, render, screen } from '@testing-library/react'
 import '@testing-library/jest-dom'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useChatAnnotationStore, type ChatAnnotationTargetInput } from '@/stores/chatAnnotationStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { useWorkspaceChatContextStore } from '@/stores/workspaceChatContextStore'
 import { ChatAnnotationCard, ChatAnnotationCardHost } from './ChatAnnotationCard'
+import { CHAT_ANNOTATION_DRAFT_HIGHLIGHT } from './chatAnnotationHighlights'
 
 const target: ChatAnnotationTargetInput = {
   sessionId: 'session-1',
@@ -20,6 +21,44 @@ describe('ChatAnnotationCard', () => {
     useSettingsStore.setState({ locale: 'en' })
     useChatAnnotationStore.setState({ target: null })
     useWorkspaceChatContextStore.setState(useWorkspaceChatContextStore.getInitialState(), true)
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('keeps the note field labelled but drops the redundant visible title', () => {
+    useChatAnnotationStore.getState().openCreate(target)
+    render(<ChatAnnotationCard />)
+
+    expect(screen.queryByText('Annotate selection')).toBeNull()
+    expect(screen.getByRole('textbox')).toHaveAttribute('aria-label', 'Annotate selection')
+  })
+
+  it('highlights the selected quote while the card is open and clears on unmount', () => {
+    const highlights = new Map<string, { ranges: Range[] }>()
+    class TestHighlight {
+      ranges: Range[] = []
+      add(range: Range) {
+        this.ranges.push(range)
+      }
+    }
+    vi.stubGlobal('CSS', { highlights })
+    vi.stubGlobal('Highlight', TestHighlight)
+    const message = document.createElement('div')
+    message.setAttribute('data-chat-message-id', 'assistant-1')
+    message.textContent = 'Quoted chat text with more context.'
+    document.body.appendChild(message)
+
+    useChatAnnotationStore.getState().openCreate(target)
+    const view = render(<ChatAnnotationCard />)
+
+    expect(highlights.get(CHAT_ANNOTATION_DRAFT_HIGHLIGHT)?.ranges[0]?.toString())
+      .toBe('Quoted chat text')
+
+    view.unmount()
+    expect(highlights.has(CHAT_ANNOTATION_DRAFT_HIGHLIGHT)).toBe(false)
+    message.remove()
   })
 
   it('renders nothing while no annotation is being drafted', () => {

@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
+import { useCallback, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { Button } from '@/components/ui/Button'
 import { TextArea } from '@/components/ui/TextArea'
@@ -6,6 +6,7 @@ import { useSelectionPopoverDismiss, clearWindowSelection } from '@/hooks/useSel
 import { useTranslation } from '@/i18n'
 import { useChatAnnotationStore, type ChatAnnotationTarget } from '@/stores/chatAnnotationStore'
 import { useWorkspaceChatContextStore } from '@/stores/workspaceChatContextStore'
+import { clearAnnotationDraftHighlight, paintAnnotationDraftHighlight } from './chatAnnotationHighlights'
 
 // Scrolling must not dismiss the card: the note textarea and quote block both
 // scroll, and the transcript auto-scrolls while streaming. Outside pointerdown,
@@ -61,6 +62,13 @@ function ChatAnnotationCardBody({
   const addReference = useWorkspaceChatContextStore((state) => state.addReference)
   const updateReference = useWorkspaceChatContextStore((state) => state.updateReference)
   const [note, setNote] = useState(target.note ?? '')
+
+  // The note field takes focus, which drops the native selection. Keep the
+  // quote visibly marked while this card is open instead.
+  useLayoutEffect(() => {
+    paintAnnotationDraftHighlight(document, target.messageId, target.quote)
+    return () => clearAnnotationDraftHighlight()
+  }, [target.messageId, target.quote])
 
   // Treat the card as the popover: clicks inside (textarea, buttons) stay,
   // everything else dismisses. The hook also clears the window selection.
@@ -128,7 +136,7 @@ function ChatAnnotationCardBody({
       </blockquote>
       <TextArea
         autoFocus
-        label={t('chat.annotationTitle')}
+        aria-label={t('chat.annotationTitle')}
         placeholder={t('chat.annotationPlaceholder')}
         value={note}
         rows={3}

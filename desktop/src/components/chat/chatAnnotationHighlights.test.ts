@@ -1,7 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  CHAT_ANNOTATION_DRAFT_HIGHLIGHT,
   CHAT_ANNOTATION_HIGHLIGHT,
+  clearAnnotationDraftHighlight,
   clearAnnotationHighlights,
+  paintAnnotationDraftHighlight,
   paintAnnotationHighlights,
   removeAnnotationHighlightOwner,
   resolveAnnotationRanges,
@@ -39,6 +42,7 @@ function textRange(node: Node, start: number, end: number): Range {
 afterEach(() => {
   removeAnnotationHighlightOwner('owner-a')
   removeAnnotationHighlightOwner('owner-b')
+  clearAnnotationDraftHighlight()
   document.body.innerHTML = ''
   vi.unstubAllGlobals()
 })
@@ -201,6 +205,58 @@ describe('paintAnnotationHighlights', () => {
     paintAnnotationHighlights([])
 
     expect(highlights.has(CHAT_ANNOTATION_HIGHLIGHT)).toBe(false)
+  })
+})
+
+describe('annotation draft highlight', () => {
+  function makeHighlightMock() {
+    const highlights = new Map<string, { ranges: Range[]; priority?: number }>()
+    class TestHighlight {
+      ranges: Range[] = []
+      priority?: number
+
+      add(range: Range) {
+        this.ranges.push(range)
+      }
+    }
+    vi.stubGlobal('CSS', { highlights })
+    vi.stubGlobal('Highlight', TestHighlight)
+    return highlights
+  }
+
+  it('marks the open quote under its own key and clears only that key', () => {
+    const highlights = makeHighlightMock()
+    const findHighlight = { ranges: [] as Range[] }
+    highlights.set('cc-find-results', findHighlight)
+    const root = renderRoot('<div data-chat-message-id="message-1">The target text appears here.</div>')
+
+    paintAnnotationDraftHighlight(root, 'message-1', 'target text')
+
+    expect(highlights.get(CHAT_ANNOTATION_DRAFT_HIGHLIGHT)?.ranges.map((range) => range.toString()))
+      .toEqual(['target text'])
+    expect(highlights.has(CHAT_ANNOTATION_HIGHLIGHT)).toBe(false)
+    expect(highlights.get('cc-find-results')).toBe(findHighlight)
+
+    clearAnnotationDraftHighlight()
+
+    expect(highlights.has(CHAT_ANNOTATION_DRAFT_HIGHLIGHT)).toBe(false)
+    expect(highlights.get('cc-find-results')).toBe(findHighlight)
+  })
+
+  it('paints nothing when the message is not mounted', () => {
+    const highlights = makeHighlightMock()
+
+    paintAnnotationDraftHighlight(document, 'missing-message', 'target text')
+
+    expect(highlights.has(CHAT_ANNOTATION_DRAFT_HIGHLIGHT)).toBe(false)
+  })
+
+  it('does nothing when the CSS Custom Highlight API is unavailable', () => {
+    vi.stubGlobal('CSS', {})
+    vi.stubGlobal('Highlight', undefined)
+
+    expect(() => paintAnnotationDraftHighlight(document, 'message-1', 'target text')).not.toThrow()
+    expect(() => clearAnnotationDraftHighlight()).not.toThrow()
   })
 })
 

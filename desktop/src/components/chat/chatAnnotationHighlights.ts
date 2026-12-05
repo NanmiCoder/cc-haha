@@ -7,6 +7,8 @@ import type { WorkspaceChatReference } from '../../stores/workspaceChatContextSt
  * annotations never touches find-in-page highlights.
  */
 export const CHAT_ANNOTATION_HIGHLIGHT = 'cc-chat-annotation'
+/** Temporary highlight for the quote whose annotation card is currently open. */
+export const CHAT_ANNOTATION_DRAFT_HIGHLIGHT = 'cc-chat-annotation-draft'
 
 type TextSegment = {
   node: Text
@@ -122,6 +124,31 @@ function locateEnd(segments: TextSegment[], offset: number): { node: Text; offse
   return null
 }
 
+/** Collect every occurrence of a quote inside one message element. */
+function collectQuoteRanges(element: Element, quote: string): Range[] {
+  const ranges: Range[] = []
+  const pattern = buildQuotePattern(quote)
+  if (!pattern) return ranges
+
+  const { text, segments } = collectTextSegments(element)
+  if (!text || segments.length === 0) return ranges
+
+  let match: RegExpExecArray | null
+  while ((match = pattern.exec(text)) !== null) {
+    const start = locateStart(segments, match.index)
+    const end = locateEnd(segments, match.index + match[0].length)
+    if (start && end) {
+      const range = element.ownerDocument.createRange()
+      range.setStart(start.node, start.offset)
+      range.setEnd(end.node, end.offset)
+      ranges.push(range)
+    }
+    // A zero-length match would otherwise spin forever.
+    if (match[0].length === 0) pattern.lastIndex += 1
+  }
+  return ranges
+}
+
 /**
  * Pure quote -> Range derivation for pending annotated chat selections.
  * Returns nothing for references without a note (plain "Add to chat").
@@ -153,49 +180,59 @@ export function resolveAnnotationRanges(
     )
     if (!element) continue
 
-    const pattern = buildQuotePattern(reference.quote ?? '')
-    if (!pattern) continue
-
-    const { text, segments } = collectTextSegments(element)
-    if (!text || segments.length === 0) continue
-
-    let match: RegExpExecArray | null
-    while ((match = pattern.exec(text)) !== null) {
-      const start = locateStart(segments, match.index)
-      const end = locateEnd(segments, match.index + match[0].length)
-      if (!start || !end) continue
-
-      const key = `${nodeId(start.node)}:${start.offset}-${nodeId(end.node)}:${end.offset}`
+    for (const range of collectQuoteRanges(element, reference.quote ?? '')) {
+      const key = `${nodeId(range.startContainer)}:${range.startOffset}-${nodeId(range.endContainer)}:${range.endOffset}`
       if (seen.has(key)) continue
       seen.add(key)
-
-      const range = element.ownerDocument.createRange()
-      range.setStart(start.node, start.offset)
-      range.setEnd(end.node, end.offset)
       ranges.push(range)
-
-      // A zero-length match would otherwise spin forever.
-      if (match[0].length === 0) pattern.lastIndex += 1
     }
   }
 
   return ranges
 }
 
-/** Paint the ranges through the CSS Custom Highlight API, when available. */
-export function paintAnnotationHighlights(ranges: Range[]): void {
+function paintHighlight(key: string, ranges: Range[]): void {
   const highlights = (globalThis.CSS as any)?.highlights as Map<string, unknown> | undefined
   const HighlightCtor = (globalThis as any).Highlight
   if (!highlights || !HighlightCtor) return
 
   if (ranges.length === 0) {
-    highlights.delete(CHAT_ANNOTATION_HIGHLIGHT)
+    highlights.delete(key)
     return
   }
 
   const highlight = new HighlightCtor()
   for (const range of ranges) highlight.add(range)
-  highlights.set(CHAT_ANNOTATION_HIGHLIGHT, highlight)
+  highlights.set(key, highlight)
+}
+
+/** Paint the ranges through the CSS Custom Highlight API, when available. */
+export function paintAnnotationHighlights(ranges: Range[]): void {
+  paintHighlight(CHAT_ANNOTATION_HIGHLIGHT, ranges)
+}
+
+/**
+ * Keep the quote visibly highlighted while its annotation card is open:
+ * focus moves into the note field, so the native selection is gone by then.
+ * Uses its own key so it never disturbs pending-annotation or find highlights.
+ */
+export function paintAnnotationDraftHighlight(root: ParentNode, messageId: string, quote: string): void {
+  if (!messageId || !quote.trim()) {
+    paintHighlight(CHAT_ANNOTATION_DRAFT_HIGHLIGHT, [])
+    return
+  }
+  const element = root.querySelector(
+    `[data-chat-message-id="${escapeAttributeValue(messageId)}"]`,
+  )
+  paintHighlight(
+    CHAT_ANNOTATION_DRAFT_HIGHLIGHT,
+    element ? collectQuoteRanges(element, quote) : [],
+  )
+}
+
+export function clearAnnotationDraftHighlight(): void {
+  const highlights = (globalThis.CSS as any)?.highlights as Map<string, unknown> | undefined
+  highlights?.delete(CHAT_ANNOTATION_DRAFT_HIGHLIGHT)
 }
 
 /**
