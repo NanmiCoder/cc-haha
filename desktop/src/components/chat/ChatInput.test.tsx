@@ -150,13 +150,13 @@ vi.mock('../controls/PermissionModeSelector', () => ({
 vi.mock('../controls/ModelSelector', async () => {
   const React = await vi.importActual<typeof import('react')>('react')
   return {
-    ModelSelector: React.forwardRef<{ open: () => void }, { fluid?: boolean; runtimeKey?: string; lockedProviderId?: string | null }>(({ fluid, runtimeKey, lockedProviderId }, ref) => {
+    ModelSelector: React.forwardRef<{ open: () => void }, { fluid?: boolean; runtimeKey?: string; lockedProviderId?: string | null; onSelectComplete?: () => void }>(({ fluid, runtimeKey, lockedProviderId, onSelectComplete }, ref) => {
       const [open, setOpen] = React.useState(false)
       React.useImperativeHandle(ref, () => ({ open: () => setOpen(true) }), [])
       return (
         <div data-testid="model-selector-shell" data-session={runtimeKey} data-locked-provider-id={lockedProviderId ?? ''} className={fluid ? 'min-w-0 flex-1' : 'shrink-0'}>
-          <button type="button">Model</button>
-          {open && <div data-testid="model-selector-dropdown">Model selector opened</div>}
+          <button type="button" onClick={() => setOpen(true)}>Model</button>
+          {open && <button type="button" data-testid="model-selector-dropdown" onClick={() => { setOpen(false); onSelectComplete?.() }}>Model selector opened</button>}
         </div>
       )
     }),
@@ -240,6 +240,37 @@ describe('ChatInput file mentions', () => {
   const initialSessionState = useSessionStore.getInitialState()
   const initialTabState = useTabStore.getInitialState()
   const initialWorkspaceContextState = useWorkspaceChatContextStore.getInitialState()
+
+  it('leaves the composer alone after a model pick on touch H5 (#2106)', async () => {
+    document.documentElement.setAttribute('data-touch-h5', '')
+    try {
+      render(<ChatInput sessionId={sessionId} compact />)
+      const editor = screen.getByTestId('chat-input-shell').querySelector('[data-composer-editor]') as HTMLElement
+      const trigger = screen.getByRole('button', { name: 'Model' })
+      trigger.focus()
+      fireEvent.click(trigger)
+      expect(editor).not.toHaveFocus()
+      fireEvent.click(screen.getByTestId('model-selector-dropdown'))
+
+      await waitFor(() => expect(screen.queryByTestId('model-selector-dropdown')).not.toBeInTheDocument())
+      expect(editor).not.toHaveFocus()
+    } finally {
+      document.documentElement.removeAttribute('data-touch-h5')
+    }
+  })
+
+  it('returns focus to the composer after selecting a model (#2106)', async () => {
+    render(<ChatInput sessionId={sessionId} compact />)
+    const editor = screen.getByTestId('chat-input-shell').querySelector('[data-composer-editor]') as HTMLElement
+
+    const trigger = screen.getByRole('button', { name: 'Model' })
+    trigger.focus()
+    fireEvent.click(trigger)
+    expect(editor).not.toHaveFocus()
+    fireEvent.click(screen.getByTestId('model-selector-dropdown'))
+
+    await waitFor(() => expect(editor).toHaveFocus())
+  })
 
   const installElectronFileHost = () => {
     window.desktopHost = {

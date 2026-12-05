@@ -140,6 +140,8 @@ Back in the provider list, on the entry you just created:
 
 Then start a new session and **pick the specific model from the model selector at the bottom right of the composer** — that list reflects what the active provider actually offers. The control next to it sets reasoning effort; leave it at the default if you're unsure.
 
+The model selector also works entirely from the keyboard: type in the search field, press `↓` to highlight the first result, use `↑` / `↓` to move, and press `Enter` to select and close. Focus returns to the composer so you can keep typing; `Esc` cancels and closes the selector.
+
 :::tip
 A passing test isn't a guarantee. It proves the endpoint is reachable and the credentials work — not that the model can sustain tool calls and long context. The real check is asking for a task that edits a file, and seeing whether it actually does.
 :::
