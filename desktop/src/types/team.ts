@@ -44,6 +44,7 @@ export type TeamMember = {
   providerId?: string | null
   providerName?: string
   effortLevel?: string
+  openAIFastMode?: boolean
 }
 
 export type TeamDetail = {
