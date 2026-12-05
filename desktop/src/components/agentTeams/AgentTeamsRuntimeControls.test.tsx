@@ -1,22 +1,30 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import '@testing-library/jest-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { OPENAI_OFFICIAL_PROVIDER_ID } from '@/constants/openaiOfficialProvider'
 import { useChatStore } from '@/stores/chatStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { useTeamStore } from '@/stores/teamStore'
 import { useTeamRuntimeControlStore } from '@/stores/teamRuntimeControlStore'
 import type { TeamDetail } from '@/types/team'
+import type { RuntimeSelection } from '@/types/runtime'
 import type { TeamRuntimeControlView } from '../../../../src/shared/teamRuntimeControl'
 import { AgentTeamsRuntimeControls } from './AgentTeamsRuntimeControls'
 
 const mocks = vi.hoisted(() => ({
   getRuntimeControl: vi.fn(), resumeRuntime: vi.fn(), updateMemberRuntime: vi.fn(), getWorkbench: vi.fn(),
+  nextSelection: { providerId: 'new-provider', modelId: 'new-model', effortLevel: 'high' } as RuntimeSelection,
 }))
 vi.mock('@/api/teams', () => ({ teamsApi: { ...mocks, list: vi.fn(), get: vi.fn(), getWorkbenchForSession: vi.fn(), getMemberTranscript: vi.fn(), sendMemberMessage: vi.fn(), delete: vi.fn() } }))
 vi.mock('@/components/controls/ModelSelector', () => ({
-  ModelSelector: ({ ariaLabel, disabled, runtimeSelection, onRuntimeSelectionChange }: {
-    ariaLabel?: string; disabled?: boolean; runtimeSelection?: { modelId: string }; onRuntimeSelectionChange: (selection: { providerId: string; modelId: string; effortLevel: 'high' }) => void
-  }) => <button type="button" aria-label={ariaLabel} disabled={disabled} data-model={runtimeSelection?.modelId} onClick={() => onRuntimeSelectionChange({ providerId: 'new-provider', modelId: 'new-model', effortLevel: 'high' })}>{ariaLabel}</button>,
+  ModelSelector: ({ ariaLabel, disabled, runtimeSelection, onRuntimeSelectionChange, onEffortChange, fastModeEditable }: {
+    ariaLabel?: string; disabled?: boolean; runtimeSelection?: RuntimeSelection
+    onRuntimeSelectionChange: (selection: RuntimeSelection) => void
+    onEffortChange?: (level: 'high') => void; fastModeEditable?: boolean
+  }) => <div>
+    <button type="button" aria-label={ariaLabel} disabled={disabled} data-model={runtimeSelection?.modelId} data-fast={String(runtimeSelection?.openAIFastMode)} data-fast-editable={String(fastModeEditable)} onClick={() => onRuntimeSelectionChange(mocks.nextSelection)}>{ariaLabel}</button>
+    {onEffortChange && <button type="button" aria-label={`${ariaLabel} effort`} disabled={disabled} onClick={() => onEffortChange('high')}>{ariaLabel} effort</button>}
+  </div>,
 }))
 
 const team: TeamDetail = {
@@ -26,6 +34,19 @@ const team: TeamDetail = {
     { agentId: 'reader@review-team', name: 'reader', role: 'researcher', status: 'idle', activity: 'stopped', model: 'reader-model', providerId: 'old-provider', sessionId: 'reader-cli' },
     { agentId: 'writer@review-team', name: 'writer', role: 'writer', status: 'idle', activity: 'stopped', model: 'writer-model', providerId: 'old-provider', sessionId: 'writer-cli' },
   ],
+}
+
+function fastModeTeam(): TeamDetail {
+  return {
+    ...team,
+    members: team.members.map(member => member.agentId === team.leadAgentId ? member : {
+      ...member,
+      model: member.agentId === 'reader@review-team' ? 'gpt-6-sol' : 'gpt-6-luna',
+      providerId: OPENAI_OFFICIAL_PROVIDER_ID,
+      effortLevel: 'low',
+      openAIFastMode: true,
+    }),
+  }
 }
 
 function control(status: TeamRuntimeControlView['status'] = 'paused', revision = 5): TeamRuntimeControlView {
@@ -42,6 +63,7 @@ function control(status: TeamRuntimeControlView['status'] = 'paused', revision =
 describe('AgentTeamsRuntimeControls', () => {
   beforeEach(() => {
     vi.resetAllMocks()
+    mocks.nextSelection = { providerId: 'new-provider', modelId: 'new-model', effortLevel: 'high' }
     useSettingsStore.setState({ locale: 'en' })
     useChatStore.setState(useChatStore.getInitialState(), true)
     useTeamStore.getState().clearTeam()
@@ -144,6 +166,90 @@ describe('AgentTeamsRuntimeControls', () => {
     expect(useTeamStore.getState().activeTeam?.members.find(member => member.agentId === team.leadAgentId)?.model).toBe('lead-model')
     expect(mocks.resumeRuntime).not.toHaveBeenCalled()
     expect(stop).not.toHaveBeenCalled()
+  })
+
+  it('shows and saves a member Fast mode from the paused editor', async () => {
+    const fastTeam = fastModeTeam()
+    useTeamStore.setState({ activeTeam: fastTeam })
+    mocks.updateMemberRuntime.mockImplementation(async (_teamName: string, agentId: string, value: RuntimeSelection) => ({
+      ok: true,
+      member: { agentId, model: value.modelId, providerId: value.providerId, ...(value.openAIFastMode !== undefined ? { openAIFastMode: value.openAIFastMode } : {}) },
+      control: control('paused', 6),
+    }))
+    render(<AgentTeamsRuntimeControls team={fastTeam} />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit member models' }))
+    const selector = screen.getByRole('button', { name: 'reader · Provider and model' })
+    expect(selector).toHaveAttribute('data-fast', 'true')
+    expect(selector).toHaveAttribute('data-fast-editable', 'true')
+
+    mocks.nextSelection = { providerId: OPENAI_OFFICIAL_PROVIDER_ID, modelId: 'gpt-6-luna', effortLevel: 'high', openAIFastMode: true }
+    fireEvent.click(selector)
+    fireEvent.click(screen.getByRole('button', { name: 'Save models' }))
+    await waitFor(() => expect(mocks.updateMemberRuntime).toHaveBeenCalledTimes(1))
+    expect(mocks.updateMemberRuntime.mock.calls[0]![2]).toMatchObject({ modelId: 'gpt-6-luna', openAIFastMode: true })
+  })
+
+  it('clears Fast from the draft when the new provider is not ChatGPT Official', async () => {
+    const fastTeam = fastModeTeam()
+    useTeamStore.setState({ activeTeam: fastTeam })
+    mocks.updateMemberRuntime.mockImplementation(async (_teamName: string, agentId: string, value: RuntimeSelection) => ({
+      ok: true,
+      member: { agentId, model: value.modelId, providerId: value.providerId, ...(value.openAIFastMode !== undefined ? { openAIFastMode: value.openAIFastMode } : {}) },
+      control: control('paused', 6),
+    }))
+    render(<AgentTeamsRuntimeControls team={fastTeam} />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit member models' }))
+
+    mocks.nextSelection = { providerId: 'zhipu', modelId: 'glm-5.3', effortLevel: 'high' }
+    fireEvent.click(screen.getByRole('button', { name: 'reader · Provider and model' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Save models' }))
+
+    await waitFor(() => expect(mocks.updateMemberRuntime).toHaveBeenCalledTimes(1))
+    expect(mocks.updateMemberRuntime.mock.calls[0]![2]).not.toHaveProperty('openAIFastMode')
+    await waitFor(() => expect(useTeamStore.getState().activeTeam?.members.find(member => member.agentId === 'reader@review-team')?.openAIFastMode).toBeUndefined())
+  })
+
+  it('keeps each member Fast mode when batch-changing effort', async () => {
+    const fastTeam = fastModeTeam()
+    useTeamStore.setState({ activeTeam: fastTeam })
+    mocks.updateMemberRuntime.mockImplementation(async (_teamName: string, agentId: string, value: RuntimeSelection) => ({
+      ok: true,
+      member: { agentId, model: value.modelId, providerId: value.providerId, ...(value.openAIFastMode !== undefined ? { openAIFastMode: value.openAIFastMode } : {}) },
+      control: control('paused', 6),
+    }))
+    render(<AgentTeamsRuntimeControls team={fastTeam} />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit member models' }))
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select all members' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Model for selected members effort' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Save models' }))
+
+    await waitFor(() => expect(mocks.updateMemberRuntime).toHaveBeenCalledTimes(2))
+    expect(mocks.updateMemberRuntime.mock.calls.map(call => [call[2].effortLevel, call[2].openAIFastMode])).toEqual([
+      ['high', true], ['high', true],
+    ])
+  })
+
+  it('copies the selected batch runtime Fast mode onto every selected member', async () => {
+    const fastTeam = fastModeTeam()
+    fastTeam.members = fastTeam.members.map(member => member.agentId === 'writer@review-team'
+      ? { ...member, openAIFastMode: undefined }
+      : member)
+    useTeamStore.setState({ activeTeam: fastTeam })
+    mocks.updateMemberRuntime.mockImplementation(async (_teamName: string, agentId: string, value: RuntimeSelection) => ({
+      ok: true,
+      member: { agentId, model: value.modelId, providerId: value.providerId, ...(value.openAIFastMode !== undefined ? { openAIFastMode: value.openAIFastMode } : {}) },
+      control: control('paused', 6),
+    }))
+    render(<AgentTeamsRuntimeControls team={fastTeam} />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit member models' }))
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select all members' }))
+
+    mocks.nextSelection = { providerId: OPENAI_OFFICIAL_PROVIDER_ID, modelId: 'gpt-6-luna', effortLevel: 'low', openAIFastMode: true }
+    fireEvent.click(screen.getByRole('button', { name: 'Model for selected members' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Save models' }))
+
+    await waitFor(() => expect(mocks.updateMemberRuntime).toHaveBeenCalledTimes(2))
+    expect(mocks.updateMemberRuntime.mock.calls.map(call => call[2].openAIFastMode)).toEqual([true, true])
   })
 
   it('makes replay and archived views read only without fetching active runtime controls', () => {
