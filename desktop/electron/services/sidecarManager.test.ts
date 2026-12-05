@@ -310,6 +310,28 @@ describe('Electron sidecar manager', () => {
     expect(env.NO_PROXY).toContain('127.0.0.1')
   })
 
+  it.each([
+    ['NO_PROXY', '*'],
+    ['no_proxy', ' * '],
+    ['no_proxy', 'localhost,*'],
+    ['NO_PROXY', '* .corp.local'],
+  ] as const)('preserves standalone wildcard bypass for sidecar and adapter proxy environments (%s=%s)', (key, value) => {
+    const bridgeUrl = 'http://127.0.0.1:49123'
+    const baseEnv: NodeJS.ProcessEnv = {
+      HTTPS_PROXY: 'http://stale.example:8080',
+      [key]: value,
+    }
+
+    expect(clearProxyEnv(baseEnv)).toMatchObject({ NO_PROXY: '*', no_proxy: '*' })
+    expect(withSystemProxyBridgeEnv(baseEnv, bridgeUrl)).toMatchObject({ NO_PROXY: '*', no_proxy: '*' })
+    expect(withSystemProxyErrorEnv(baseEnv, new Error('bridge unavailable'))).toMatchObject({ NO_PROXY: '*', no_proxy: '*' })
+    expect(withAdapterProxyBridgeEnv(baseEnv, bridgeUrl)).toMatchObject({
+      HTTPS_PROXY: bridgeUrl,
+      NO_PROXY: '*',
+      no_proxy: '*',
+    })
+  })
+
   it('keeps startup logs bounded', () => {
     const logs: string[] = []
     for (let index = 0; index < 85; index++) {
@@ -665,7 +687,7 @@ describe('Electron sidecar manager', () => {
     expect(thrown).toBeInstanceOf(Error)
     expect((thrown as Error).message).toContain(`Electron sidecar could not be executed (${code})`)
     expect((thrown as Error).message).toContain(plan.command)
-    expect((thrown as Error).message).toContain('Reinstall Claude Code Haha with the full installer')
+    expect((thrown as Error).message).toContain('Reinstall cc-haha with the full installer')
     expect((thrown as Error).cause).toBe(badExe)
     expect(formatStartupError((thrown as Error).message, [])).not.toContain('timeout')
   })
@@ -815,12 +837,22 @@ describe('Electron sidecar manager', () => {
     const port = await listen(server)
 
     try {
+      // The port is open, so the failure is a busy event loop rather than a
+      // missing bind; the message has to say which one (#1746).
       await expect(waitForServer('127.0.0.1', port, 300)).rejects.toThrow(
-        /desktop server did not report healthy at http:\/\/127\.0\.0\.1:\d+\/health/,
+        /is listening on 127\.0\.0\.1:\d+ but did not answer/,
       )
     } finally {
       await close(server)
     }
+  })
+
+  it('reports a never-bound port as not listening instead of unhealthy', async () => {
+    const port = await reserveLocalPort('127.0.0.1')
+
+    await expect(waitForServer('127.0.0.1', port, 300)).rejects.toThrow(
+      /never started listening on 127\.0\.0\.1:\d+/,
+    )
   })
 
   it('isolates health probes from the shared HTTP connection pool', async () => {

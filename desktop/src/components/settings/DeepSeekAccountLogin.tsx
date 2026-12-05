@@ -1,31 +1,96 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { CircleCheck, Copy, LogIn, LogOut } from 'lucide-react'
 import { Button } from '@/components/ui/Button'
+import { Input } from '@/components/ui/Input'
+import { hahaDeepSeekOAuthApi } from '../../api/hahaDeepSeekOAuth'
 import { useHahaDeepSeekOAuthStore } from '../../stores/hahaDeepSeekOAuthStore'
+import { useServerConnectionStore } from '../../stores/serverConnectionStore'
+import { useSettingsStore } from '../../stores/settingsStore'
 import { useTranslation } from '../../i18n'
 import { copyTextToClipboard } from '@/lib/clipboard'
 import { getDesktopHost } from '../../lib/desktopHost'
+import { startRemoteLoopbackOAuthFlow } from '../../lib/remoteOAuthFlow'
 import { OfficialLoginRiskDialog } from './OfficialLoginRiskDialog'
 
 export function DeepSeekAccountLogin() {
   const t = useTranslation()
+  const remoteMode = useServerConnectionStore((s) => s.activeMode === 'remote')
   const [manualAuthorizeUrl, setManualAuthorizeUrl] = useState<string | null>(null)
   const [riskDialogOpen, setRiskDialogOpen] = useState(false)
+  const [awaitingRemoteCallback, setAwaitingRemoteCallback] = useState(false)
+  const [remoteRelayActive, setRemoteRelayActive] = useState(false)
+  const [callbackInput, setCallbackInput] = useState('')
+  const [completingManual, setCompletingManual] = useState(false)
+  const activeRelayIdRef = useRef<string | null>(null)
   const { status, isLoading, error, fetchStatus, login, logout, startPolling, stopPolling } =
     useHahaDeepSeekOAuthStore()
 
   useEffect(() => {
     void fetchStatus()
-    return () => stopPolling()
+    return () => {
+      stopPolling()
+      if (activeRelayIdRef.current) {
+        void getDesktopHost().localSync?.cancelOAuthRelay(activeRelayIdRef.current).catch(() => {})
+        activeRelayIdRef.current = null
+      }
+    }
   }, [fetchStatus, stopPolling])
 
   useEffect(() => {
-    if (status?.loggedIn) setManualAuthorizeUrl(null)
+    if (status?.loggedIn) {
+      setManualAuthorizeUrl(null)
+      setAwaitingRemoteCallback(false)
+      setRemoteRelayActive(false)
+    }
   }, [status?.loggedIn])
 
   const handleLogin = async () => {
     setManualAuthorizeUrl(null)
     try {
+      if (remoteMode) {
+        if (activeRelayIdRef.current) {
+          await getDesktopHost().localSync?.cancelOAuthRelay(activeRelayIdRef.current).catch(() => {})
+          activeRelayIdRef.current = null
+        }
+        useHahaDeepSeekOAuthStore.setState({ isLoading: true, error: null })
+        try {
+          const started = await startRemoteLoopbackOAuthFlow({
+            callbackPath: '/oauth/callback',
+            startRemote: (opts) => hahaDeepSeekOAuthApi.start({
+              ...opts,
+              locale: useSettingsStore.getState().locale,
+            }),
+            completeRemote: (payload) => hahaDeepSeekOAuthApi.complete(payload),
+            onAuthorized: async () => {
+              activeRelayIdRef.current = null
+              setAwaitingRemoteCallback(false)
+              setRemoteRelayActive(false)
+              setManualAuthorizeUrl(null)
+              await fetchStatus()
+            },
+            onError: (msg) => {
+              activeRelayIdRef.current = null
+              setRemoteRelayActive(false)
+              useHahaDeepSeekOAuthStore.setState({ error: msg })
+            },
+            onRequireManualPaste: () => {
+              setAwaitingRemoteCallback(true)
+              setRemoteRelayActive(false)
+            },
+          })
+          activeRelayIdRef.current = started.relayId
+          setManualAuthorizeUrl(started.authorizeUrl)
+          setRemoteRelayActive(started.usedLocalRelay)
+          setAwaitingRemoteCallback(true)
+          useHahaDeepSeekOAuthStore.setState({ isLoading: false })
+        } catch (err) {
+          useHahaDeepSeekOAuthStore.setState({
+            isLoading: false,
+            error: err instanceof Error ? err.message : t('settings.deepseekAccountLogin.openBrowserFailed'),
+          })
+        }
+        return
+      }
       const { authorizeUrl } = await login()
       setManualAuthorizeUrl(authorizeUrl)
       try {
@@ -40,6 +105,30 @@ export function DeepSeekAccountLogin() {
       }
     } catch {
       // Store owns request errors.
+    }
+  }
+
+  const handleCompleteRemoteCallback = async () => {
+    const trimmed = callbackInput.trim()
+    if (!trimmed) return
+    setCompletingManual(true)
+    useHahaDeepSeekOAuthStore.setState({ error: null })
+    try {
+      await hahaDeepSeekOAuthApi.complete({ callbackUrl: trimmed })
+      if (activeRelayIdRef.current) {
+        void getDesktopHost().localSync?.cancelOAuthRelay(activeRelayIdRef.current).catch(() => {})
+        activeRelayIdRef.current = null
+      }
+      setAwaitingRemoteCallback(false)
+      setRemoteRelayActive(false)
+      setCallbackInput('')
+      await fetchStatus()
+    } catch (err) {
+      useHahaDeepSeekOAuthStore.setState({
+        error: err instanceof Error ? err.message : String(err),
+      })
+    } finally {
+      setCompletingManual(false)
     }
   }
 
@@ -114,6 +203,31 @@ export function DeepSeekAccountLogin() {
       >
         {isLoading ? t('settings.deepseekAccountLogin.loginStarting') : t('settings.deepseekAccountLogin.loginButton')}
       </Button>
+      {awaitingRemoteCallback && (
+        <div className="mt-1 flex flex-col gap-2 rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-surface-container)] p-3">
+          <div className="text-xs leading-5 text-[var(--color-text-secondary)]">
+            {remoteRelayActive
+              ? t('settings.remoteOAuth.relayWaitingHint')
+              : t('settings.remoteOAuth.callbackPasteHint')}
+          </div>
+          <div className="flex items-center gap-2">
+            <Input
+              value={callbackInput}
+              onChange={(e) => setCallbackInput(e.target.value)}
+              placeholder={t('settings.remoteOAuth.callbackPlaceholder')}
+              aria-label={t('settings.remoteOAuth.callbackPlaceholder')}
+              className="flex-1 font-mono text-xs"
+            />
+            <Button
+              size="sm"
+              onClick={() => { void handleCompleteRemoteCallback() }}
+              disabled={completingManual || !callbackInput.trim()}
+            >
+              {completingManual ? t('common.loading') : t('settings.remoteOAuth.submitCode')}
+            </Button>
+          </div>
+        </div>
+      )}
       {error && <div className="text-xs text-[var(--color-error)]">{t('settings.deepseekAccountLogin.errorPrefix')}{error}</div>}
       {manualAuthorizeButton}
       <OfficialLoginRiskDialog

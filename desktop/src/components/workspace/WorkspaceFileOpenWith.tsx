@@ -7,6 +7,7 @@ import { reportOpenFailure } from '@/lib/systemFileOpen'
 import { TargetIcon } from '@/components/composite/TargetIcon'
 import type { OpenTarget } from '@/api/openTargets'
 import { fileApplicationTargets, useWorkspaceFileOpenTargets } from '@/components/workspace/workspaceFileOpenTargets'
+import { useServerConnectionStore } from '@/stores/serverConnectionStore'
 
 export function WorkspaceFileOpenWith({ absolutePath, sessionId, workspacePath, onAfterSelect, targets: suppliedTargets, loading, error, onRefresh, isDirectory = false, onPreview }: {
   absolutePath: string
@@ -21,8 +22,9 @@ export function WorkspaceFileOpenWith({ absolutePath, sessionId, workspacePath, 
   onRefresh?: () => void
 }) {
   const t = useTranslation()
-  const discovery = useWorkspaceFileOpenTargets(suppliedTargets === undefined ? absolutePath : null)
-  const targets = suppliedTargets ?? discovery.targets
+  const remoteMode = useServerConnectionStore((s) => s.activeMode === 'remote')
+  const discovery = useWorkspaceFileOpenTargets(suppliedTargets === undefined && !remoteMode ? absolutePath : null)
+  const targets = suppliedTargets ?? (remoteMode ? [] : discovery.targets)
   const applications = fileApplicationTargets(absolutePath, targets)
   const context = !isDirectory && sessionId && workspacePath
     ? openWithContextForWorkspaceFile(workspacePath, absolutePath, { sessionId, serverBaseUrl: getServerBaseUrl() })
@@ -40,7 +42,7 @@ export function WorkspaceFileOpenWith({ absolutePath, sessionId, workspacePath, 
     void useOpenTargetStore.getState().openTarget(target.id, absolutePath).catch(() => reportOpenFailure(absolutePath))
     onAfterSelect?.()
   }
-  const itemClass = 'flex h-8 w-full items-center gap-2.5 rounded-[var(--radius-sm)] px-2 text-left text-[13px] text-[var(--color-text-primary)] hover:bg-[var(--color-surface-hover)] focus-visible:outline-none focus-visible:bg-[var(--color-surface-hover)]'
+  const itemClass = 'flex h-8 w-full items-center gap-2.5 rounded-[var(--radius-control)] px-2 text-left text-[13px] text-[var(--color-text-primary)] hover:bg-[var(--color-surface-hover)] focus-visible:outline-none focus-visible:bg-[var(--color-surface-hover)]'
   const failure = error ?? discovery.error
   return (
     <>

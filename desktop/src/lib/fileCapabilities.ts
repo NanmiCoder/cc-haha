@@ -25,6 +25,10 @@ export const WORKSPACE_DOCUMENT_EXTENSIONS: ReadonlySet<string> = new Set<string
   'pdf', 'docx', 'xlsx', 'xlsm', 'xls', 'csv', 'tsv',
 ])
 
+const WORKSPACE_IMAGE_EXTENSIONS: ReadonlySet<string> = new Set<string>([
+  'png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'ico', 'avif',
+])
+
 /**
  * Documents that are really plain text, shown as a table. Unlike a workbook they
  * have a line diff, so a changed one is reviewed like source, not just opened.
@@ -90,6 +94,11 @@ export function isShellProducedDeliverable(path: string): boolean {
 /** Whether the workspace renders this path as a document (PDF, Word, Excel…) from raw bytes. */
 export function isWorkspaceDocumentFile(path: string): boolean {
   return WORKSPACE_DOCUMENT_EXTENSIONS.has(fileExtension(path))
+}
+
+/** Whether this path is an image that the workspace panel previews when inside the workspace. */
+export function isWorkspaceImageFile(path: string): boolean {
+  return WORKSPACE_IMAGE_EXTENSIONS.has(fileExtension(path))
 }
 
 /** Whether this path is delimited text (`.csv`, `.tsv`), which the workspace shows as a table. */

@@ -1,6 +1,8 @@
 import { sanitizeRetryDiagnosticText } from '../../services/api/errorUtils.js'
-import { closeSideChatsForParent, getSideChat, isSideChatId, SIDE_CHAT_BOUNDARY } from './sideChatRegistry.js'
+import { closeSideChatsForParent, getSideChat, isSideChatId, SIDE_CHAT_BOUNDARY, THEME_DIY_PARENT_SENTINEL } from './sideChatRegistry.js'
 import { migrationMaintenance, waitForMigrationExit } from '../migrationMaintenance.js'
+import { powerActivityClock } from './powerActivityClock.js'
+import { SDKPromptSuggestionActivityMessageSchema } from '../../entrypoints/sdk/coreSchemas.js'
 /**
  * ConversationService — CLI subprocess manager
  *
@@ -24,6 +26,7 @@ import {
   GROK_MODEL_CATALOG_ENV_KEY,
   GROK_OAUTH_FILE_ENV_KEY,
   GROK_OAUTH_PROVIDER_ENV_KEY,
+  isGrokOfficialProviderId,
 } from './grokOfficialProvider.js'
 import {
   DEEPSEEK_OAUTH_FILE_ENV_KEY,
@@ -40,14 +43,64 @@ import {
   IMAGE_GENERATION_PROVIDER_ID_ENV_KEY,
   IMAGE_GENERATION_PROVIDER_KIND_ENV_KEY,
 } from '../../services/imageGeneration/config.js'
-import { sessionService, type MessageEntry } from './sessionService.js'
+import { sessionService, type MessageEntry, type SessionLaunchInfo } from './sessionService.js'
+import {
+  ANTIGRAVITY_DEFAULT_MODEL,
+  ANTIGRAVITY_PROVIDER_ID,
+  AntigravityError,
+  isAntigravitySupportedPermissionMode,
+  openAntigravityAcp,
+  terminateAntigravityAcpSubprocess,
+  type AntigravitySlashCommand,
+} from './antigravityAcp.js'
+import { AntigravityConversation } from './antigravityConversation.js'
+import {
+  ANTIGRAVITY_FORK_SYSTEM_PROMPT_APPEND,
+  ANTIGRAVITY_SIDE_CHAT_SYSTEM_PROMPT_APPEND,
+  loadAntigravityForkSeedContext,
+} from './antigravityForkContext.js'
+import {
+  createAntigravityBrowserUseBridge,
+  type AntigravityBrowserUseBridge,
+} from './antigravityBrowserUseBridge.js'
+import {
+  createAntigravityComputerUseBridge,
+  type AntigravityComputerUseBridge,
+} from './antigravityComputerUseBridge.js'
+import {
+  buildInlineSessionReferenceFallbackContext,
+  createAntigravitySessionReferenceBridge,
+  type AntigravitySessionReferenceBridge,
+} from './antigravitySessionReferenceBridge.js'
+import {
+  createAntigravityThemeDiyBridge,
+  type AntigravityThemeDiyBridge,
+} from './antigravityThemeDiyBridge.js'
+import { isBrowserUseEnabled } from '../../services/browserUse/config.js'
+import { isComputerUseEnabledForDispatch } from '../../utils/computerUse/skillGate.js'
+import { sessionMessageUuid } from '../../utils/sessionMessageInbox.js'
+import {
+  beginAntigravitySwarmPause,
+  completeAntigravitySwarmPause,
+  hasAntigravitySwarmOnDiskSync,
+  readAntigravitySwarmBoardMaxSeq,
+  registerAntigravitySwarmResumeHandler,
+  registerAntigravitySwarmRuntimeProbe,
+  registerAntigravitySwarmSteerHandler,
+  rememberAntigravitySwarmSessionMapping,
+  type AntigravitySwarmResumePayload,
+  type AntigravitySwarmSteerPayload,
+  type AntigravitySwarmSteerResult,
+} from './antigravitySwarmAdapter.js'
 import { diagnosticsService } from './diagnosticsService.js'
 import {
+  cleanupDesktopWorktree,
   isMaterializedWorktreeLaunch,
   prepareSessionWorkspace,
   shouldCreateWorktreeForSessionLaunch,
   type PreparedSessionWorkspace,
 } from './repositoryLaunchService.js'
+import type { PersistedWorktreeSession } from '../../types/logs.js'
 import {
   buildClaudeCliArgs,
   resolveClaudeCliLauncher,
@@ -182,6 +235,12 @@ type SendMessageOptions = {
   canSend?: () => boolean
   messageUuid?: string
   onCommitted?: () => void
+  /**
+   * Server-generated input the user did not type (team runtime notices). The
+   * CLI then does not treat the turn as user-started, so it skips per-turn
+   * extras such as next-prompt suggestions.
+   */
+  synthetic?: boolean
 }
 
 type HandleSdkPayloadOptions = {
@@ -202,6 +261,10 @@ type TrackedPermissionRequest = {
   toolUseId?: string
   description?: string
   displayName?: string
+  antigravityToolName?: string
+  subagentName?: string
+  supportsAllowAlways?: boolean
+  allowAlwaysLabel?: string
   input: Record<string, unknown>
   permissionSuggestions?: unknown[]
   autoAnswerTimer?: ReturnType<typeof setTimeout>
@@ -281,13 +344,24 @@ function networkRoutingFingerprint(
 }
 
 type SessionProcess = {
+  /** A terminating process cannot accept a late permission or user turn. */
+  controlRevoked?: boolean
   runtimeSelection?: SessionRuntimeSelection
   proc: ReturnType<typeof Bun.spawn>
+  antigravity?: AntigravityConversation
+  antigravityBridge?: AntigravityComputerUseBridge | null
+  antigravityBrowserUseBridge?: AntigravityBrowserUseBridge | null
+  antigravitySessionReferenceBridge?: AntigravitySessionReferenceBridge | null
+  antigravityThemeDiyBridge?: AntigravityThemeDiyBridge | null
+  antigravityHistoryDraining?: boolean
+  antigravitySwarmPausePending?: boolean
+  antigravityConfigUpdateDepth?: number
   outputCallbacks: SessionOutputCallback[]
   workDir: string
   permissionMode: string
   teamWorker?: TeamWorkerStart
   providerId?: string | null
+  claudeFastModeEligible?: boolean
   providerConfigFingerprint?: string
   providerAuth?: { baseUrl: string; apiKey: string; authToken: string }
   networkRoutingFingerprint: string
@@ -318,6 +392,10 @@ type SessionProcess = {
   pendingPermissionRequests: Map<string, TrackedPermissionRequest>
   autoResolvedRequestIds?: Set<string>
   pendingControlRequests: Map<string, (reason: Error) => void>
+  /** Last value sent with `set_prompt_suggestions`; the CLI starts disabled. */
+  promptSuggestionsEnabled?: boolean
+  promptSuggestionGenerations?: Set<string>
+  promptSuggestionExited?: boolean
 }
 
 export type PendingPermissionRequest = {
@@ -328,6 +406,10 @@ export type PendingPermissionRequest = {
   input: Record<string, unknown>
   description?: string
   displayName?: string
+  antigravityToolName?: string
+  subagentName?: string
+  supportsAllowAlways?: boolean
+  allowAlwaysLabel?: string
   autoAnswerDeadline?: number | null
 }
 
@@ -397,12 +479,21 @@ export type ConversationServiceProcessDeps = {
 }
 
 export class ConversationService {
+  private sessionStopPromises = new Map<string, Promise<void>>()
   private sessions = new Map<string, SessionProcess>()
+  private readonly teamWorkerPermissionOrigins = new WeakMap<object, { sessionId: string; process: SessionProcess }>()
   private teamStopOperations = new Map<string, Promise<void>>()
   private teamRuntimeListeners = new Set<TeamRuntimeListener>()
+  private slashCommandsListeners = new Set<(sessionId: string, commands: AntigravitySlashCommand[]) => void>()
+  private runtimeConfigListeners = new Set<(sessionId: string, selection: SessionRuntimeSelection) => void>()
+  private sessionTitleListeners = new Set<(sessionId: string, title: string) => void>()
   private deletedSessions = new Set<string>()
   private providerService = new ProviderService()
   private pendingPermissionModeChanges = new Map<string, Map<string, number>>()
+  private promptSuggestionClientSessions = new Set<string>()
+  private promptSuggestionsSettingEnabled = false
+  // Retired runtimes keep ownership until their actual process exits.
+  private promptSuggestionWorkOwners = new Set<SessionProcess>()
   private readonly processDeps: ConversationServiceProcessDeps
 
   constructor(processDeps: ConversationServiceProcessDeps = {}) {
@@ -421,6 +512,10 @@ export class ConversationService {
   }
 
   cancelAutoQuestionAnswer(sessionId: string, requestId: string): void {
+    // A team member's question reaches the desktop through its lead's session,
+    // so the user's activity arrives there too; it belongs to the member.
+    const child = [...this.sessions.entries()].find(([, entry]) => entry.teamWorker?.parentSessionId === sessionId && entry.pendingPermissionRequests.has(requestId))
+    if (child) return this.cancelAutoQuestionAnswer(child[0], requestId)
     const session = this.sessions.get(sessionId)
     const request = session?.pendingPermissionRequests.get(requestId)
     if (request?.toolName !== 'AskUserQuestion' || request.autoAnswerCancelled) return
@@ -444,10 +539,32 @@ export class ConversationService {
       },
     }
     this.notifyOutputCallbacks(sessionId, session.outputCallbacks, message)
-    if (session.teamWorker) {
-      const parent = this.sessions.get(session.teamWorker.parentSessionId)
-      if (parent) this.notifyOutputCallbacks(session.teamWorker.parentSessionId, parent.outputCallbacks, message)
+    this.forwardTeamWorkerPermission(sessionId, session, message)
+  }
+
+  private forwardTeamWorkerPermission(
+    sessionId: string,
+    session: SessionProcess,
+    message: { request: object },
+  ): void {
+    if (!session.teamWorker) return
+    const { parentSessionId, name, teamName } = session.teamWorker
+    const parent = this.sessions.get(parentSessionId)
+    if (!parent) return
+    const forwarded = {
+      ...message,
+      request: { ...message.request, agent_id: `${name}@${teamName}`, display_name: name },
     }
+    this.teamWorkerPermissionOrigins.set(forwarded, { sessionId, process: session })
+    this.notifyOutputCallbacks(parentSessionId, parent.outputCallbacks, forwarded)
+  }
+
+  /** Match the exact forwarded frame and its currently authorized worker process. */
+  isLiveTeamWorkerPermission(parentSessionId: string, message: { request_id?: unknown }): boolean {
+    const origin = this.teamWorkerPermissionOrigins.get(message)
+    return origin !== undefined && this.sessions.get(origin.sessionId) === origin.process &&
+      origin.process.teamWorker?.parentSessionId === parentSessionId && !origin.process.controlRevoked &&
+      typeof message.request_id === 'string' && origin.process.pendingPermissionRequests.has(message.request_id)
   }
 
   /** Apply setting changes to questions that are already waiting. */
@@ -608,6 +725,7 @@ export class ConversationService {
     options?: SessionStartOptions,
     repository?: PreparedSessionWorkspace['repository'],
     agentProfile: 'standard' | 'lean' = 'standard',
+    additionalDirectories: readonly string[] = [],
   ): string[] {
     const side = getSideChat(sessionId)
     const dangerousMode = process.env.CLAUDE_DANGEROUS_MODE === '1'
@@ -635,7 +753,11 @@ export class ConversationService {
       // Desktop chat depends on partial assistant deltas; without this the
       // server only sees the completed assistant message at turn end.
       '--include-partial-messages',
-      ...(side ? ['--resume', side.resumePath, '--resume-session-at', side.resumeAt, '--fork-session', '--session-id', side.cliSessionId, '--no-session-persistence', '--append-system-prompt', SIDE_CHAT_BOUNDARY] : shouldResume ? ['--resume', sessionId] : ['--session-id', sessionId]),
+      ...(side
+        ? (side.resumePath
+            ? ['--resume', side.resumePath, '--resume-session-at', side.resumeAt, '--fork-session', '--session-id', side.cliSessionId, '--no-session-persistence', '--append-system-prompt', side.systemPromptAppend ?? SIDE_CHAT_BOUNDARY]
+            : ['--session-id', side.cliSessionId, '--no-session-persistence', '--append-system-prompt', side.systemPromptAppend ?? SIDE_CHAT_BOUNDARY])
+        : shouldResume ? ['--resume', sessionId] : ['--session-id', sessionId]),
       ...(options?.teamWorker ? [
         '--agent-id', `${options.teamWorker.name}@${options.teamWorker.teamName}`,
         '--agent-name', options.teamWorker.name,
@@ -656,6 +778,7 @@ export class ConversationService {
           : []),
       ] : []),
       ...worktreeArgs,
+      ...additionalDirectories.flatMap(directory => ['--add-dir', directory]),
       '--replay-user-messages',
       ...this.getRuntimeArgs(options),
       ...this.getPermissionArgs(options?.permissionMode, dangerousMode),
@@ -676,6 +799,8 @@ export class ConversationService {
       )
     }
     if (this.sessions.has(sessionId)) return
+    // Re-read so an edit made outside the settings API applies to new CLIs.
+    this.promptSuggestionsSettingEnabled = await new SettingsService().getNextPromptSuggestionsEnabled()
 
     const side = getSideChat(sessionId)
     if (isSideChatId(sessionId) && (!side || side.closed || side.started)) {
@@ -685,6 +810,17 @@ export class ConversationService {
       throw new ConversationStartupError('Agent teams are unavailable in lean sessions', 'LEAN_CAPABILITY_UNAVAILABLE')
     }
     const launchInfo = options?.teamWorker ? null : await sessionService.getSessionLaunchInfo(sessionId)
+    const isAntigravity = options?.providerId === ANTIGRAVITY_PROVIDER_ID
+    const additionalDirectories = (options?.teamWorker
+      ? (await sessionService.getSessionLaunchInfo(options.teamWorker.parentSessionId))?.additionalDirectories
+      : launchInfo?.additionalDirectories) ?? []
+    const isUnstartedStandaloneSideChat = Boolean(side && !side.started && !side.resumePath)
+    if (isAntigravity && (!launchInfo || (side && !isUnstartedStandaloneSideChat && side.launchInfo.runtimeProviderId !== ANTIGRAVITY_PROVIDER_ID) || options?.teamWorker || launchInfo.agentProfile === 'lean')) {
+      throw new AntigravityError('ANTIGRAVITY_UNSUPPORTED', 'Antigravity requires a standard chat session.')
+    }
+    if (isAntigravity && !sessionService.shouldPersistSession()) {
+      throw new AntigravityError('ANTIGRAVITY_UNSUPPORTED', 'Antigravity CLI keeps its own history and is unavailable when session history is disabled.')
+    }
     if (launchInfo?.agentProfile === 'lean' && (options?.permissionMode ?? launchInfo.permissionMode) === 'plan') {
       throw new ConversationStartupError('Plan mode is unavailable in lean sessions. Choose another permission mode before continuing.', 'LEAN_CAPABILITY_UNAVAILABLE')
     }
@@ -692,7 +828,7 @@ export class ConversationService {
       ? options.teamWorker.resume === true && !!await sessionService.findSessionFile(sessionId)
       : !!launchInfo && launchInfo.transcriptMessageCount > 0
     const shouldReplacePlaceholder =
-      !side && !!launchInfo && launchInfo.transcriptMessageCount === 0
+      !isAntigravity && !side && !!launchInfo && launchInfo.transcriptMessageCount === 0
     const shouldCreateWorktree =
       !!launchInfo && shouldCreateWorktreeForSessionLaunch(launchInfo)
     const hasMaterializedWorktree =
@@ -738,8 +874,51 @@ export class ConversationService {
 
     let launchWorkDir = workDir
     let launchRepository = launchInfo?.repository
+    let createdAntigravityWorktree:
+      | {
+          repoRoot: string
+          worktreePath: string
+          worktreeBranch?: string
+          worktreeSession: PersistedWorktreeSession
+          committed?: boolean
+        }
+      | undefined
     if (shouldCreateWorktree && launchRepository?.worktree) {
-      launchWorkDir = launchRepository.requestedWorkDir || launchRepository.repoRoot || workDir
+      const sourceWorkDir = launchRepository.requestedWorkDir || launchRepository.repoRoot || workDir
+      if (isAntigravity && !side) {
+        const preparedWorkspace = await prepareSessionWorkspace(
+          sourceWorkDir,
+          {
+            branch: launchRepository.branch,
+            worktree: true,
+          },
+          sessionId,
+        )
+        launchWorkDir = preparedWorkspace.workDir
+        launchRepository = preparedWorkspace.repository
+        if (preparedWorkspace.repository?.worktreePath && preparedWorkspace.repository.worktreeSlug) {
+          createdAntigravityWorktree = {
+            repoRoot: preparedWorkspace.repository.repoRoot,
+            worktreePath: preparedWorkspace.repository.worktreePath,
+            worktreeBranch: preparedWorkspace.repository.worktreeBranch,
+            worktreeSession: {
+              originalCwd: preparedWorkspace.repository.requestedWorkDir,
+              worktreePath: preparedWorkspace.repository.worktreePath,
+              worktreeName: preparedWorkspace.repository.worktreeSlug,
+              ...(preparedWorkspace.repository.worktreeBranch
+                ? { worktreeBranch: preparedWorkspace.repository.worktreeBranch }
+                : {}),
+              originalBranch: preparedWorkspace.repository.branch,
+              ...(preparedWorkspace.repository.originalHeadCommit
+                ? { originalHeadCommit: preparedWorkspace.repository.originalHeadCommit }
+                : {}),
+              sessionId,
+            },
+          }
+        }
+      } else {
+        launchWorkDir = sourceWorkDir
+      }
     } else if (!shouldResume && launchRepository && !hasMaterializedWorktree) {
       const preparedWorkspace = await prepareSessionWorkspace(
         workDir,
@@ -751,6 +930,39 @@ export class ConversationService {
       )
       launchWorkDir = preparedWorkspace.workDir
       launchRepository = preparedWorkspace.repository
+    }
+
+    if (isAntigravity && launchInfo) {
+      try {
+        if (!fs.existsSync(launchWorkDir) || !fs.statSync(launchWorkDir).isDirectory()) {
+          throw new ConversationStartupError(
+            `Working directory does not exist or is not a directory: ${launchWorkDir}`,
+            'WORKDIR_INVALID',
+          )
+        }
+        await this.startAntigravitySession(
+          sessionId,
+          launchWorkDir,
+          launchRepository,
+          launchInfo,
+          additionalDirectories,
+          options,
+          createdAntigravityWorktree,
+        )
+      } catch (error) {
+        if (
+          createdAntigravityWorktree &&
+          (!createdAntigravityWorktree.committed || this.deletedSessions.has(sessionId))
+        ) {
+          await cleanupDesktopWorktree(
+            createdAntigravityWorktree.repoRoot,
+            createdAntigravityWorktree.worktreePath,
+            createdAntigravityWorktree.worktreeBranch,
+          ).catch(() => {})
+        }
+        throw error
+      }
+      return
     }
 
     if (!shouldCreateWorktree && launchRepository?.worktree) {
@@ -767,6 +979,13 @@ export class ConversationService {
       )
     }
 
+    // `--resume` finds the conversation only from the folder that holds it.
+    // After EnterWorktree that is not where the CLI works; the resumed CLI
+    // re-enters the worktree itself from the transcript's worktree state.
+    const cliCwd = shouldResume && !side && !options?.teamWorker
+      ? await sessionService.resolveResumeLaunchDir(sessionId, launchWorkDir)
+      : launchWorkDir
+
     const args = this.buildSessionCliArgs(
       sessionId,
       sdkUrl,
@@ -774,10 +993,11 @@ export class ConversationService {
       options,
       launchRepository,
       launchInfo?.agentProfile ?? 'standard',
+      additionalDirectories,
     )
 
     console.log(
-      `[ConversationService] Starting CLI for ${sessionId}, cwd: ${launchWorkDir} (process.cwd()=${process.cwd()}, CALLER_DIR will be pinned to workDir)`,
+      `[ConversationService] Starting CLI for ${sessionId}, cwd: ${cliCwd} (process.cwd()=${process.cwd()}, CALLER_DIR will be pinned to workDir)`,
     )
 
     // IMPORTANT (Bug#5): 必须覆盖子进程继承的 CALLER_DIR / PWD。
@@ -798,7 +1018,7 @@ export class ConversationService {
     }
     const providerCapture: { fingerprint?: string } = {}
     const childEnv = await this.buildChildEnv(
-      launchWorkDir,
+      cliCwd,
       sdkUrl,
       options,
       networkSettings,
@@ -817,8 +1037,9 @@ export class ConversationService {
     }
     if (side) {
       delete childEnv.CLAUDE_CODE_RESUME_INTERRUPTED_TURN
-      delete childEnv.CC_HAHA_TRACE_API_CALLS
+      childEnv.CC_HAHA_TRACE_API_CALLS = '0'
       delete childEnv.CLAUDE_CODE_DIAGNOSTICS_FILE
+      childEnv.CC_HAHA_PROMPT_SNAPSHOT = '0'
     }
     if (side?.closed) throw new ConversationStartupError('This temporary side chat has expired. Open a new side chat.', 'SESSION_DELETED')
     // A delete can land during any await above (transcript reset, workspace,
@@ -846,7 +1067,7 @@ export class ConversationService {
       this.stopSession(sessionId, { keepTeamWorkers: true })
     }
     try {
-      proc = Bun.spawn(args, buildConversationCliSpawnOptions(launchWorkDir, childEnv))
+      proc = Bun.spawn(args, buildConversationCliSpawnOptions(cliCwd, childEnv))
       if (side) side.started = true
     } catch (spawnErr) {
       void diagnosticsService.recordEvent({
@@ -863,7 +1084,7 @@ export class ConversationService {
         },
       })
       throw new ConversationStartupError(
-        `Failed to spawn CLI in ${launchWorkDir}: ${
+        `Failed to spawn CLI in ${cliCwd}: ${
           spawnErr instanceof Error ? spawnErr.message : String(spawnErr)
         }`,
         'CLI_SPAWN_FAILED',
@@ -881,6 +1102,7 @@ export class ConversationService {
       workDir: launchWorkDir,
       permissionMode: options?.permissionMode || 'default',
       providerId: options?.providerId,
+      claudeFastModeEligible: childEnv.CLAUDE_CODE_DISABLE_FAST_MODE !== '1',
       runtimeSelection: options?.model ? {
         providerId: options.providerId ?? null, modelId: options.model,
         ...(options.effort ? { effortLevel: options.effort } : {}),
@@ -919,6 +1141,7 @@ export class ConversationService {
       pendingControlRequests: new Map(),
     }
     this.sessions.set(sessionId, session)
+    this.syncPromptSuggestions(sessionId)
 
     session.outputDrain = Promise.all([
       this.readProcessOutputStream(sessionId, proc.stdout, 'stdout'),
@@ -999,6 +1222,7 @@ export class ConversationService {
       const metadataWorkDir = this.getSessionWorkDir(sessionId) || launchWorkDir
       await sessionService.appendSessionMetadata(sessionId, {
         workDir: metadataWorkDir,
+        additionalDirectories,
         customTitle: launchInfo?.customTitle ?? null,
         repository: launchRepository,
         permissionMode: options?.permissionMode || launchInfo?.permissionMode,
@@ -1008,6 +1232,14 @@ export class ConversationService {
         ...(options?.model ? { runtimeModelId: options.model } : {}),
         ...(options?.effort ? { effortLevel: options.effort } : {}),
       })
+      // Startup resumes once the SDK socket attaches, usually before init, so
+      // init can move the session while this write is in flight. If it lands
+      // after init's own write, restore init's cwd and drop the placeholder.
+      const initWorkDir = this.getSessionWorkDir(sessionId)
+      if (initWorkDir && initWorkDir !== metadataWorkDir) {
+        await sessionService.appendSessionMetadata(sessionId, { workDir: initWorkDir })
+        await sessionService.deletePlaceholderSessionFiles(sessionId, initWorkDir)
+      }
     }
 
     console.log(`[ConversationService] CLI started successfully for ${sessionId}`)
@@ -1020,9 +1252,375 @@ export class ConversationService {
     }
   }
 
+  private async startAntigravitySession(
+    sessionId: string,
+    workDir: string,
+    repository: SessionLaunchInfo['repository'],
+    launchInfo: SessionLaunchInfo,
+    additionalDirectories: string[],
+    options?: SessionStartOptions,
+    createdWorktree?: {
+      repoRoot: string
+      worktreePath: string
+      worktreeBranch?: string
+      worktreeSession: PersistedWorktreeSession
+      committed?: boolean
+    },
+  ): Promise<void> {
+    const side = getSideChat(sessionId)
+    const isSideChat = Boolean(side)
+    const assertSessionAvailable = () => {
+      migrationMaintenance.assertAvailable()
+      if (side && (side.closed || side.started)) {
+        throw new ConversationStartupError('This temporary side chat has expired. Open a new side chat.', 'SESSION_DELETED')
+      }
+      if (this.deletedSessions.has(sessionId)) throw new ConversationStartupError('Session was deleted before startup completed', 'SESSION_DELETED')
+    }
+    const rollbackCreatedWorktree = async () => {
+      if (!createdWorktree) return
+      const activeSession = this.sessions.get(sessionId)
+      if (activeSession && path.resolve(activeSession.workDir) === path.resolve(createdWorktree.worktreePath)) {
+        return
+      }
+      await cleanupDesktopWorktree(
+        createdWorktree.repoRoot,
+        createdWorktree.worktreePath,
+        createdWorktree.worktreeBranch,
+      ).catch(() => {})
+    }
+    assertSessionAvailable()
+    if (this.sessions.has(sessionId)) {
+      await rollbackCreatedWorktree()
+      return
+    }
+    const modelId = options?.model ?? launchInfo.runtimeModelId ?? ANTIGRAVITY_DEFAULT_MODEL
+    const effortLevel = options?.effort ?? launchInfo.effortLevel
+    const permissionMode = options?.permissionMode ?? launchInfo.permissionMode ?? 'default'
+    const forkSeedPending = !isSideChat && launchInfo.antigravityForkSeedPending === true
+    // While fork context seeding is still pending — or for an ephemeral side chat —
+    // never try to `session/resume` a parent or unprompted native session; always
+    // open a clean `session/new` so the first prompt seeds the conversation.
+    const nativeId = isSideChat || forkSeedPending ? undefined : launchInfo.nativeSessionId
+    if (!isSideChat && !nativeId && launchInfo.transcriptMessageCount > 0 && !forkSeedPending) {
+      throw new AntigravityError('ANTIGRAVITY_RESUME_FAILED', 'This history is not linked to an Antigravity session. Start a new chat for Antigravity.')
+    }
+    const loadedForkSeed = forkSeedPending
+      ? await loadAntigravityForkSeedContext(launchInfo.filePath)
+      : undefined
+    const pendingForkSeedContext = isSideChat
+      ? side?.antigravitySeedContext
+      : loadedForkSeed?.status === 'loaded'
+        ? loadedForkSeed.context
+        : undefined
+    const retainForkSeedPending = forkSeedPending && loadedForkSeed?.status !== 'empty'
+
+    const isThemeDiySession = side?.parentSessionId === THEME_DIY_PARENT_SENTINEL
+    let bridge = await createAntigravityComputerUseBridge(sessionId)
+    let browserUseBridge: AntigravityBrowserUseBridge | null = null
+    let sessionReferenceBridge: AntigravitySessionReferenceBridge | null = null
+    let themeDiyBridge: AntigravityThemeDiyBridge | null = null
+    const closeBridges = async () => {
+      await Promise.allSettled([
+        bridge?.close(),
+        browserUseBridge?.close(),
+        sessionReferenceBridge?.close(),
+        themeDiyBridge?.close(),
+      ])
+    }
+    try {
+      browserUseBridge = await createAntigravityBrowserUseBridge(sessionId)
+      sessionReferenceBridge = await createAntigravitySessionReferenceBridge(sessionId)
+      if (isThemeDiySession) {
+        themeDiyBridge = await createAntigravityThemeDiyBridge(sessionId)
+      }
+    } catch (error) {
+      await closeBridges()
+      throw error
+    }
+    const mcpServers = [
+      ...(bridge ? [bridge.mcpServerConfig] : []),
+      ...(browserUseBridge ? [browserUseBridge.mcpServerConfig] : []),
+      ...(sessionReferenceBridge ? [sessionReferenceBridge.mcpServerConfig] : []),
+      ...(themeDiyBridge ? [themeDiyBridge.mcpServerConfig] : []),
+    ]
+    const httpMcpSystemPromptParts = [
+      bridge?.systemPromptAppend,
+      browserUseBridge?.systemPromptAppend,
+      sessionReferenceBridge?.systemPromptAppend,
+      themeDiyBridge?.systemPromptAppend,
+    ].filter((part): part is string => Boolean(part))
+    const httpMcpSystemPromptAppend = httpMcpSystemPromptParts.length > 0
+      ? httpMcpSystemPromptParts.join('\n\n')
+      : undefined
+    const systemPromptParts = [
+      ...(isSideChat ? [side?.systemPromptAppend ?? SIDE_CHAT_BOUNDARY] : []),
+      ...(pendingForkSeedContext
+        ? [isSideChat ? ANTIGRAVITY_SIDE_CHAT_SYSTEM_PROMPT_APPEND : ANTIGRAVITY_FORK_SYSTEM_PROMPT_APPEND]
+        : []),
+    ].filter((part): part is string => Boolean(part))
+    const systemPromptAppend = systemPromptParts.length > 0 ? systemPromptParts.join('\n\n') : undefined
+
+    let acp: Awaited<ReturnType<typeof openAntigravityAcp>>
+    try {
+      acp = await openAntigravityAcp(workDir, {
+        nativeSessionId: nativeId,
+        modelId,
+        effortLevel,
+        permissionMode,
+        additionalDirectories,
+        mcpServers,
+        systemPromptAppend,
+        httpMcpSystemPromptAppend,
+        waitForExitOnError: Boolean(createdWorktree),
+      })
+    } catch (error) {
+      await closeBridges()
+      throw error
+    }
+
+    if (!acp.supportsHttpMcp) {
+      await closeBridges()
+      bridge = null
+      browserUseBridge = null
+      sessionReferenceBridge = null
+      themeDiyBridge = null
+      if (isThemeDiySession) {
+        await terminateAntigravityAcpSubprocess(acp)
+        throw new AntigravityError(
+          'ANTIGRAVITY_UNSUPPORTED',
+          'Current Antigravity CLI version does not support HTTP MCP required for Theme DIY. Update Antigravity CLI or choose another model.',
+        )
+      }
+    }
+
+    const effectiveEffortLevel = acp.hasEffortConfig ? effortLevel : undefined
+    try {
+      assertSessionAvailable()
+      if (this.sessions.has(sessionId)) {
+        await terminateAntigravityAcpSubprocess(acp)
+        await closeBridges()
+        await rollbackCreatedWorktree()
+        return
+      }
+      await sessionService.appendSessionMetadata(sessionId, {
+        workDir,
+        repository,
+        ...(createdWorktree
+          ? {
+              worktreeSession: createdWorktree.worktreeSession,
+              removeOldPlaceholders: true,
+            }
+          : {}),
+        permissionMode: acp.permissionMode,
+        ...(isSideChat ? {} : { nativeSessionId: acp.sessionId }),
+        runtimeProviderId: ANTIGRAVITY_PROVIDER_ID,
+        runtimeModelId: modelId,
+        ...(effectiveEffortLevel ? { effortLevel: effectiveEffortLevel } : {}),
+        ...(forkSeedPending ? { antigravityForkSeedPending: retainForkSeedPending } : {}),
+      })
+      if (createdWorktree) {
+        createdWorktree.committed = true
+      }
+      assertSessionAvailable()
+      if (this.sessions.has(sessionId)) {
+        await terminateAntigravityAcpSubprocess(acp)
+        await closeBridges()
+        return
+      }
+    } catch (error) {
+      await terminateAntigravityAcpSubprocess(acp)
+      await closeBridges()
+      if (createdWorktree) {
+        if (this.deletedSessions.has(sessionId)) {
+          await sessionService.deleteSessionFile(sessionId).catch(() => {})
+        } else if (!createdWorktree.committed) {
+          // Restore single-placeholder invariant if metadata creation failed partway.
+          await sessionService.deletePlaceholderSessionFiles(sessionId, launchInfo.workDir).catch(() => {})
+        }
+      }
+      throw error
+    }
+
+    const initMessage = {
+      type: 'system',
+      subtype: 'init',
+      cwd: workDir,
+      model: acp.modelId ?? modelId,
+      slash_commands: acp.initialAvailableCommands,
+    }
+    const session: SessionProcess = {
+      proc: acp.proc,
+      workDir,
+      permissionMode: acp.permissionMode,
+      providerId: ANTIGRAVITY_PROVIDER_ID,
+      antigravityBridge: bridge,
+      antigravityBrowserUseBridge: browserUseBridge,
+      antigravitySessionReferenceBridge: sessionReferenceBridge,
+      antigravityThemeDiyBridge: themeDiyBridge,
+      runtimeSelection: {
+        providerId: ANTIGRAVITY_PROVIDER_ID,
+        modelId,
+        ...(effectiveEffortLevel ? { effortLevel: effectiveEffortLevel } : {}),
+      },
+      outputCallbacks: [],
+      outputDrain: acp.drained,
+      sdkToken: '',
+      sdkSocket: null,
+      sdkAttached: Promise.resolve(),
+      resolveSdkAttached: null,
+      pendingOutbound: [],
+      seenSdkMessageUuids: new Set(),
+      sdkMessages: [initMessage],
+      initMessage,
+      startupPending: false,
+      startupExitCode: null,
+      stdoutLines: [],
+      stderrLines: [],
+      networkRoutingFingerprint: '',
+      networkDerivedFirstTokenTimeout: false,
+      networkDerivedStreamMaxDuration: false,
+      networkDerivedToolInputDuration: false,
+      usesOfficialOAuth: false,
+      officialOAuthToken: null,
+      pendingPermissionRequests: new Map(),
+      pendingControlRequests: new Map(),
+    }
+    const ownsSession = () => this.sessions.get(sessionId) === session
+    const current = () => ownsSession() && !session.controlRevoked
+    if (side) {
+      side.started = true
+      side.antigravitySeedContext = undefined
+    }
+    this.sessions.set(sessionId, session)
+    session.antigravity = new AntigravityConversation(
+      acp,
+      message => {
+        if (current()) this.handleSdkPayload(sessionId, JSON.stringify(message))
+      },
+      isSideChat
+        ? async () => {}
+        : messages => sessionService.appendAntigravityMessages(
+            sessionId,
+            acp.sessionId,
+            messages,
+            () => ownsSession() && (!session.controlRevoked || session.antigravityHistoryDraining === true),
+          ),
+      {
+        computerUseBridge: bridge,
+        browserUseBridge,
+        sessionReferenceBridge,
+        themeDiyBridge,
+        resolveInlineSessionReferences: (sessionIds, signal) =>
+          buildInlineSessionReferenceFallbackContext(sessionIds, { signal }),
+        ...(pendingForkSeedContext ? {
+          pendingForkSeedContext,
+          ...(!isSideChat ? {
+            onForkSeedConsumed: async () => {
+              if (!ownsSession() || session.controlRevoked) return
+              await sessionService.appendSessionMetadata(sessionId, {
+                workDir,
+                repository,
+                permissionMode: acp.permissionMode,
+                nativeSessionId: acp.sessionId,
+                runtimeProviderId: ANTIGRAVITY_PROVIDER_ID,
+                runtimeModelId: acp.modelId ?? modelId,
+                ...(acp.effortLevel ? { effortLevel: acp.effortLevel } : {}),
+                antigravityForkSeedPending: false,
+              })
+            },
+          } : {}),
+        } : {}),
+        ...(!isSideChat ? {
+          sessionId,
+          workDir,
+          onSessionTitleUpdated: (title: string) => {
+            if (!current()) return
+            for (const listener of this.sessionTitleListeners) {
+              try {
+                listener(sessionId, title)
+              } catch (error) {
+                console.error('[ConversationService] Session title listener failed', error)
+              }
+            }
+          },
+        } : {}),
+        onAvailableCommands: (commands: AntigravitySlashCommand[]) => {
+          session.initMessage = {
+            ...session.initMessage,
+            type: 'system',
+            subtype: 'init',
+            cwd: session.workDir,
+            model: acp.modelId ?? modelId,
+            slash_commands: commands,
+          }
+          if (current()) {
+            for (const listener of this.slashCommandsListeners) {
+              try {
+                listener(sessionId, commands)
+              } catch (error) {
+                console.error('[ConversationService] Slash commands listener failed', error)
+              }
+            }
+          }
+        },
+        onConfigOptionsUpdated: (config) => {
+          if (config.permissionMode && isAntigravitySupportedPermissionMode(config.permissionMode)) {
+            session.permissionMode = config.permissionMode
+          }
+          if (!config.runtimeChanged) return
+          const nextModelId = config.modelId ?? session.runtimeSelection?.modelId ?? ANTIGRAVITY_DEFAULT_MODEL
+          const nextSelection: SessionRuntimeSelection = {
+            providerId: ANTIGRAVITY_PROVIDER_ID,
+            modelId: nextModelId,
+            ...(config.effortLevel ? { effortLevel: config.effortLevel } : {}),
+          }
+          session.runtimeSelection = nextSelection
+          if (session.initMessage) {
+            session.initMessage = { ...session.initMessage, model: nextModelId }
+          }
+          if (current() && !(session.antigravityConfigUpdateDepth && session.antigravityConfigUpdateDepth > 0)) {
+            for (const listener of this.runtimeConfigListeners) {
+              try {
+                listener(sessionId, nextSelection)
+              } catch (error) {
+                console.error('[ConversationService] Runtime config listener failed', error)
+              }
+            }
+          }
+        },
+      },
+    )
+    if (!isSideChat) rememberAntigravitySwarmSessionMapping(acp.sessionId, sessionId)
+    void acp.proc.exited.then(async () => {
+      await session.antigravity!.waitForExit()
+      await Promise.allSettled([
+        session.antigravityBridge?.close(),
+        session.antigravityBrowserUseBridge?.close(),
+        session.antigravitySessionReferenceBridge?.close(),
+        session.antigravityThemeDiyBridge?.close(),
+      ])
+      if (current()) this.sessions.delete(sessionId)
+    })
+  }
+
   addTeamRuntimeListener(listener: TeamRuntimeListener): () => void {
     this.teamRuntimeListeners.add(listener)
     return () => this.teamRuntimeListeners.delete(listener)
+  }
+
+  onSlashCommandsUpdated(listener: (sessionId: string, commands: AntigravitySlashCommand[]) => void): () => void {
+    this.slashCommandsListeners.add(listener)
+    return () => this.slashCommandsListeners.delete(listener)
+  }
+
+  onRuntimeConfigUpdated(listener: (sessionId: string, selection: SessionRuntimeSelection) => void): () => void {
+    this.runtimeConfigListeners.add(listener)
+    return () => this.runtimeConfigListeners.delete(listener)
+  }
+
+  onSessionTitleUpdated(listener: (sessionId: string, title: string) => void): () => void {
+    this.sessionTitleListeners.add(listener)
+    return () => this.sessionTitleListeners.delete(listener)
   }
 
   onOutput(sessionId: string, callback: (msg: any) => void): void {
@@ -1053,6 +1651,244 @@ export class ConversationService {
     return this.sessions.get(sessionId)?.initMessage ?? null
   }
 
+  isAntigravityResponding(sessionId: string): boolean {
+    return this.sessions.get(sessionId)?.antigravity?.isResponding === true
+  }
+
+  /**
+   * True when an idle Antigravity session's attached Browser Use or Computer Use
+   * MCP bridges no longer match current Settings (either enabled or disabled
+   * mid-session), so restarting via ACP `session/resume` reconciles MCP servers
+   * and injected system prompts before the next user turn.
+   */
+  needsAntigravityCapabilityRestart(sessionId: string): boolean {
+    if (isSideChatId(sessionId)) return false
+    const session = this.sessions.get(sessionId)
+    if (!session?.antigravity || session.controlRevoked) return false
+    if (!session.antigravity.acp.supportsHttpMcp) return false
+    if (Boolean(session.antigravityBrowserUseBridge) !== isBrowserUseEnabled()) return true
+    if (Boolean(session.antigravityBridge) !== isComputerUseEnabledForDispatch()) return true
+    return false
+  }
+
+  getAntigravityTurnCompletion(sessionId: string): Promise<boolean> | undefined {
+    const session = this.sessions.get(sessionId)
+    if (!session?.antigravity || session.controlRevoked) return
+    return session.antigravity.pendingTurnCompletion?.then(() =>
+      this.sessions.get(sessionId) === session && !session.controlRevoked)
+  }
+
+  async waitForAntigravityCancellation(sessionId: string): Promise<void> {
+    const pendingSwarmStop = this.teamStopOperations.get(sessionId)
+    if (pendingSwarmStop) {
+      await pendingSwarmStop
+    }
+    const session = this.sessions.get(sessionId)
+    if (!session?.antigravity || session.controlRevoked) return
+    await session.antigravity.waitForCancelledTurn()
+    if (this.sessions.get(sessionId) === session && !session.controlRevoked && !session.antigravity.acp.isOpen) {
+      await this.stopSessionAndWait(sessionId, undefined, { requireExit: true })
+    }
+  }
+
+  hasActiveAntigravitySwarmRuntime(nativeSessionId: string): boolean {
+    for (const session of this.sessions.values()) {
+      if (
+        !session.controlRevoked
+        && session.antigravity?.acp.sessionId === nativeSessionId
+        && session.antigravity.acp.isOpen
+      ) {
+        return true
+      }
+    }
+    return false
+  }
+
+  async setAntigravityConfig(
+    sessionId: string,
+    config: { modelId?: string; effortLevel?: string },
+  ): Promise<boolean> {
+    const session = this.sessions.get(sessionId)
+    if (!session?.antigravity || session.controlRevoked || !session.antigravity.acp.isOpen) return false
+    const acp = session.antigravity.acp
+    session.antigravityConfigUpdateDepth = (session.antigravityConfigUpdateDepth ?? 0) + 1
+    try {
+      if (config.modelId) {
+        await acp.setModel(config.modelId)
+        if (this.sessions.get(sessionId) !== session) return false
+        const supportedEfforts = acp.availableEfforts
+        const previousEffort = session.runtimeSelection?.effortLevel
+        const preservedEffort = supportedEfforts.length === 0
+          ? undefined
+          : acp.effortLevel
+            ?? (previousEffort && supportedEfforts.includes(previousEffort) ? previousEffort : undefined)
+        session.runtimeSelection = {
+          providerId: ANTIGRAVITY_PROVIDER_ID,
+          modelId: config.modelId,
+          ...(preservedEffort ? { effortLevel: preservedEffort } : {}),
+        }
+        if (session.initMessage) {
+          session.initMessage = { ...session.initMessage, model: acp.modelId ?? config.modelId }
+        }
+      }
+      // Skip stale effortLevel when switching to a model without thought_level (e.g. Orchestrator).
+      if (config.effortLevel && (!config.modelId || acp.hasEffortConfig)) {
+        await acp.setEffortLevel(config.effortLevel)
+        if (this.sessions.get(sessionId) !== session) return false
+        session.runtimeSelection = {
+          providerId: ANTIGRAVITY_PROVIDER_ID,
+          modelId: config.modelId ?? session.runtimeSelection?.modelId ?? ANTIGRAVITY_DEFAULT_MODEL,
+          effortLevel: config.effortLevel,
+        }
+      }
+      if (this.sessions.get(sessionId) !== session) return false
+      if (!config.modelId && !config.effortLevel) {
+        session.runtimeSelection = {
+          providerId: ANTIGRAVITY_PROVIDER_ID,
+          modelId: session.runtimeSelection?.modelId ?? ANTIGRAVITY_DEFAULT_MODEL,
+          ...(session.runtimeSelection?.effortLevel ? { effortLevel: session.runtimeSelection.effortLevel } : {}),
+        }
+      }
+      if (session.initMessage) {
+        session.initMessage = { ...session.initMessage, model: acp.modelId ?? session.runtimeSelection?.modelId ?? ANTIGRAVITY_DEFAULT_MODEL }
+      }
+      return true
+    } finally {
+      session.antigravityConfigUpdateDepth = Math.max(0, (session.antigravityConfigUpdateDepth ?? 1) - 1)
+    }
+  }
+
+  async steerAntigravityMessage(
+    sessionId: string,
+    content: string,
+    attachments?: AttachmentRef[],
+    options?: { messageUuid?: string },
+  ): Promise<'steered' | 'busy' | 'not_responding'> {
+    if (migrationMaintenance.isActive) return 'busy'
+    const userContent = await this.buildUserContent(content, sessionId, attachments)
+    const session = this.sessions.get(sessionId)
+    if (!session?.antigravity || session.controlRevoked || migrationMaintenance.isActive) {
+      return 'not_responding'
+    }
+    if (!session.antigravity.isResponding) {
+      return 'not_responding'
+    }
+    const steered = session.antigravity.steer(userContent, options?.messageUuid ?? crypto.randomUUID())
+    return steered ? 'steered' : 'busy'
+  }
+
+  async steerAntigravitySwarmMember(
+    payload: AntigravitySwarmSteerPayload,
+  ): Promise<AntigravitySwarmSteerResult> {
+    let targetSessionId = payload.sessionId
+    let session = targetSessionId ? this.sessions.get(targetSessionId) : undefined
+    if (!session || session.antigravity?.acp.sessionId !== payload.nativeSessionId) {
+      session = undefined
+      for (const [id, candidate] of this.sessions.entries()) {
+        if (candidate.antigravity?.acp.sessionId === payload.nativeSessionId) {
+          targetSessionId = id
+          session = candidate
+          break
+        }
+      }
+    }
+    if (!targetSessionId || !session?.antigravity || session.controlRevoked || !session.antigravity.acp.isOpen) {
+      return { routed: false, reason: 'unavailable' }
+    }
+    if (session.antigravity.isResponding) {
+      const steerOutcome = await this.steerAntigravityMessage(targetSessionId, payload.formattedPrompt)
+      if (steerOutcome === 'steered') {
+        return {
+          routed: true,
+          delivery: 'steering',
+          formattedPrompt: payload.formattedPrompt,
+        }
+      }
+      if (steerOutcome === 'busy') {
+        return { routed: false, reason: 'busy' }
+      }
+      // The active turn settled while preparing the steer; fall through to start a fresh turn.
+    }
+    const sent = await this.sendMessage(targetSessionId, payload.formattedPrompt)
+    if (!sent) {
+      return {
+        routed: false,
+        reason: session.antigravity.isResponding ? 'busy' : 'unavailable',
+      }
+    }
+    const currentTargetId = targetSessionId
+    const currentSession = session
+    if (this.sessions.get(currentTargetId) === currentSession && !currentSession.controlRevoked) {
+      this.handleSdkPayload(
+        currentTargetId,
+        JSON.stringify({ type: 'system', subtype: 'session_state_changed', state: 'running' }),
+      )
+      const completion = currentSession.antigravity.pendingTurnCompletion
+      if (completion) {
+        void completion.finally(() => {
+          if (this.sessions.get(currentTargetId) === currentSession && !currentSession.controlRevoked) {
+            this.handleSdkPayload(
+              currentTargetId,
+              JSON.stringify({ type: 'system', subtype: 'session_state_changed', state: 'idle' }),
+            )
+          }
+        })
+      }
+    }
+    return {
+      routed: true,
+      delivery: 'steering',
+      formattedPrompt: payload.formattedPrompt,
+    }
+  }
+
+  async resumeAntigravitySwarmSession(
+    payload: AntigravitySwarmResumePayload,
+  ): Promise<{ routed: boolean; error?: string }> {
+    let targetSessionId = payload.sessionId
+    let session = targetSessionId ? this.sessions.get(targetSessionId) : undefined
+    if (!session || session.antigravity?.acp.sessionId !== payload.nativeSessionId) {
+      session = undefined
+      for (const [id, candidate] of this.sessions.entries()) {
+        if (candidate.antigravity?.acp.sessionId === payload.nativeSessionId) {
+          targetSessionId = id
+          session = candidate
+          break
+        }
+      }
+    }
+    if (!targetSessionId || !session?.antigravity || session.controlRevoked || !session.antigravity.acp.isOpen) {
+      return { routed: false, error: 'Antigravity session is not running. Retry resuming the swarm.' }
+    }
+    if (session.antigravity.isResponding) {
+      return { routed: false, error: 'Antigravity is already processing a turn. Wait for it to settle and retry.' }
+    }
+    const sent = await this.sendMessage(targetSessionId, payload.prompt)
+    if (!sent) {
+      return { routed: false, error: 'Could not deliver the swarm resume prompt to Antigravity.' }
+    }
+    const currentTargetId = targetSessionId
+    const currentSession = session
+    if (this.sessions.get(currentTargetId) === currentSession && !currentSession.controlRevoked) {
+      this.handleSdkPayload(
+        currentTargetId,
+        JSON.stringify({ type: 'system', subtype: 'session_state_changed', state: 'running' }),
+      )
+      const completion = currentSession.antigravity.pendingTurnCompletion
+      if (completion) {
+        void completion.finally(() => {
+          if (this.sessions.get(currentTargetId) === currentSession && !currentSession.controlRevoked) {
+            this.handleSdkPayload(
+              currentTargetId,
+              JSON.stringify({ type: 'system', subtype: 'session_state_changed', state: 'idle' }),
+            )
+          }
+        })
+      }
+    }
+    return { routed: true }
+  }
+
   async sendMessage(
     sessionId: string,
     content: string,
@@ -1062,6 +1898,13 @@ export class ConversationService {
     if (migrationMaintenance.isActive) return false
     const userContent = await this.buildUserContent(content, sessionId, attachments)
     let session = this.sessions.get(sessionId)
+    if (session?.antigravity) {
+      await session.antigravity.waitForCancelledTurn()
+      if (this.sessions.get(sessionId) !== session || session.controlRevoked || migrationMaintenance.isActive || (options?.canSend && !options.canSend())) return false
+      const sent = session.antigravity.send(userContent, options?.messageUuid ?? crypto.randomUUID())
+      if (sent) options?.onCommitted?.()
+      return sent
+    }
     if (session && !await this.refreshNetworkEnvironmentBeforeTurn(sessionId, session)) {
       return false
     }
@@ -1087,6 +1930,7 @@ export class ConversationService {
       },
       parent_tool_use_id: null,
       session_id: '',
+      ...(options?.synthetic ? { isSynthetic: true } : {}),
     })
     if (sent) options?.onCommitted?.()
     return sent
@@ -1096,7 +1940,13 @@ export class ConversationService {
     sessionId: string,
     session: SessionProcess,
   ): Promise<boolean> {
-    if (!session.providerId || !session.providerAuth) return true
+    // ChatGPT and Grok CLIs read OAuth credentials from their token files directly.
+    if (
+      !session.providerId ||
+      !session.providerAuth ||
+      isOpenAIOfficialProviderId(session.providerId) ||
+      isGrokOfficialProviderId(session.providerId)
+    ) return true
     let env: Record<string, string>
     try {
       env = await this.providerService.getProviderRuntimeEnv(session.providerId)
@@ -1179,6 +2029,30 @@ export class ConversationService {
     return sent
   }
 
+  async materializePermissionAttachments(
+    sessionId: string,
+    attachments?: AttachmentRef[],
+  ): Promise<UserContentBlock[]> {
+    if (!attachments || attachments.length === 0) return []
+    const materialized = await this.materializeAttachments(sessionId, attachments)
+    const blocks: UserContentBlock[] = []
+    blocks.push(...materialized.imageBlocks)
+    for (const metadataText of materialized.imageMetadataTexts) {
+      blocks.push({ type: 'text', text: metadataText })
+    }
+    const fallbackMatches = [...materialized.pathPrefix.matchAll(/@"([^"]+)"/g)]
+    for (const match of fallbackMatches) {
+      const fallbackPath = match[1]?.trim()
+      if (fallbackPath) {
+        blocks.push({ type: 'text', text: `[Image source: ${fallbackPath}]` })
+      }
+    }
+    if (blocks.length === 0) {
+      throw new Error('Failed to materialize attached images')
+    }
+    return blocks
+  }
+
   respondToPermission(
     sessionId: string,
     requestId: string,
@@ -1188,16 +2062,27 @@ export class ConversationService {
     denyMessage?: string,
     permissionUpdates?: unknown[],
     automaticQuestionAnswer = false,
+    contentBlocks?: UserContentBlock[],
   ): boolean {
     const child = [...this.sessions.entries()].find(([, entry]) => entry.teamWorker?.parentSessionId === sessionId && entry.pendingPermissionRequests.has(requestId))
-    if (child) return this.respondToPermission(child[0], requestId, allowed, rule, updatedInput, denyMessage, permissionUpdates, automaticQuestionAnswer)
+    if (child) return this.respondToPermission(child[0], requestId, allowed, rule, updatedInput, denyMessage, permissionUpdates, automaticQuestionAnswer, contentBlocks)
     const session = this.sessions.get(sessionId)
     if (session?.autoResolvedRequestIds?.has(requestId)) return false
     const pendingRequest = session?.pendingPermissionRequests.get(requestId)
+    if (session?.antigravity) {
+      if (session.controlRevoked || !session.antigravity.respond(requestId, allowed, updatedInput, rule, denyMessage)) return false
+      this.clearAutoAnswerWait(pendingRequest)
+      if (session.pendingPermissionRequests.delete(requestId)) powerActivityClock.changed()
+      return true
+    }
     this.clearAutoAnswerWait(pendingRequest)
     if (session) {
-      session.pendingPermissionRequests.delete(requestId)
+      if (session.pendingPermissionRequests.delete(requestId)) powerActivityClock.changed()
     }
+
+    const extraBlocks = Array.isArray(contentBlocks) && contentBlocks.length > 0
+      ? { contentBlocks }
+      : {}
 
     return this.sendSdkMessage(sessionId, {
       type: 'control_response',
@@ -1210,6 +2095,7 @@ export class ConversationService {
               updatedInput: pendingRequest?.toolName === 'AskUserQuestion' && !automaticQuestionAnswer
                 ? stripAutomaticQuestionMarker(updatedInput ?? {})
                 : updatedInput ?? {},
+              ...extraBlocks,
               ...(Array.isArray(permissionUpdates) && permissionUpdates.length > 0
                 ? { updatedPermissions: permissionUpdates }
                 : rule === 'always' && pendingRequest
@@ -1235,6 +2121,7 @@ export class ConversationService {
               // ExitPlanMode is the exception — rejecting it means "keep
               // planning", so the model is told to revise rather than stop.
               message: buildDenyMessage(pendingRequest?.toolName, denyMessage),
+              ...extraBlocks,
             },
       },
     })
@@ -1242,7 +2129,15 @@ export class ConversationService {
 
   async setPermissionMode(sessionId: string, mode: string, timeoutMs = 10_000): Promise<boolean> {
     if (mode === 'plan' && (await sessionService.getSessionLaunchInfo(sessionId))?.agentProfile === 'lean') throw new Error('Plan mode is unavailable in lean sessions. Choose another permission mode.')
-    if (!this.sessions.has(sessionId)) return false
+    const activeSession = this.sessions.get(sessionId)
+    if (!activeSession) return false
+    if (activeSession.antigravity) {
+      if (activeSession.controlRevoked) return false
+      await activeSession.antigravity.acp.setPermissionMode(mode)
+      if (this.sessions.get(sessionId) !== activeSession) return false
+      activeSession.permissionMode = activeSession.antigravity.acp.permissionMode
+      return true
+    }
     this.trackPendingPermissionModeChange(sessionId, mode, 1)
 
     let confirmationSettled = false
@@ -1326,6 +2221,13 @@ export class ConversationService {
   async setModel(sessionId: string, model: string, timeoutMs = 10_000): Promise<boolean> {
     const session = this.sessions.get(sessionId)
     if (!session) return false
+    if (session.antigravity) {
+      if (session.controlRevoked) return false
+      await session.antigravity.acp.setModel(model)
+      if (this.sessions.get(sessionId) !== session) return false
+      session.runtimeSelection = { ...session.runtimeSelection, providerId: ANTIGRAVITY_PROVIDER_ID, modelId: model }
+      return true
+    }
     await this.requestControl(sessionId, {
       subtype: 'set_model',
       model,
@@ -1355,6 +2257,40 @@ export class ConversationService {
     })
   }
 
+  /**
+   * Next-prompt suggestions cost one extra model request per turn, so the CLI
+   * only generates them while the user setting is on and a client that can
+   * show them (the desktop composer) is watching the session. IM adapters,
+   * the phone app and team workers never trigger the extra request.
+   */
+  setPromptSuggestionClientPresent(sessionId: string, present: boolean): void {
+    if (present) this.promptSuggestionClientSessions.add(sessionId)
+    else this.promptSuggestionClientSessions.delete(sessionId)
+    this.syncPromptSuggestions(sessionId)
+  }
+
+  async refreshPromptSuggestionsSetting(): Promise<void> {
+    this.promptSuggestionsSettingEnabled = await new SettingsService().getNextPromptSuggestionsEnabled()
+    for (const sessionId of this.sessions.keys()) {
+      this.syncPromptSuggestions(sessionId)
+    }
+  }
+
+  private syncPromptSuggestions(sessionId: string): void {
+    const session = this.sessions.get(sessionId)
+    if (!session) return
+    const enabled = this.promptSuggestionsSettingEnabled &&
+      !session.teamWorker &&
+      this.promptSuggestionClientSessions.has(sessionId)
+    if ((session.promptSuggestionsEnabled ?? false) === enabled) return
+    session.promptSuggestionsEnabled = enabled
+    this.sendSdkMessage(sessionId, {
+      type: 'control_request',
+      request_id: crypto.randomUUID(),
+      request: { subtype: 'set_prompt_suggestions', enabled },
+    })
+  }
+
   setMaxThinkingTokensForActiveSessions(maxThinkingTokens: number | null): number {
     let sent = 0
     for (const sessionId of this.getActiveSessions()) {
@@ -1365,7 +2301,30 @@ export class ConversationService {
     return sent
   }
 
-  sendInterrupt(sessionId: string): boolean {
+  setFastMode(sessionId: string, enabled: boolean): boolean {
+    return this.sendSdkMessage(sessionId, {
+      type: 'control_request',
+      request_id: crypto.randomUUID(),
+      request: {
+        subtype: 'set_fast_mode',
+        enabled,
+      },
+    })
+  }
+
+  setFastModeForActiveSessions(enabled: boolean): number {
+    let sent = 0
+    for (const sessionId of this.getActiveSessions()) {
+      const session = this.sessions.get(sessionId)
+      if (session?.claudeFastModeEligible === false) continue
+      if (this.setFastMode(sessionId, enabled)) {
+        sent += 1
+      }
+    }
+    return sent
+  }
+
+  pauseTeamWorkers(sessionId: string): boolean {
     // Stop ends all team activity immediately, but an approved team that is
     // already working is paused rather than destroyed: the runtime marks its
     // members as user-stopped before their processes die, and a later message
@@ -1378,18 +2337,65 @@ export class ConversationService {
         console.error('[ConversationService] Team runtime interrupt hook failed', error)
       }
     }
-    for (const [childId, child] of this.sessions) {
-      if (child.teamWorker?.parentSessionId === sessionId) this.stopSession(childId)
-    }
+    const childStops = [...this.sessions].filter(([, child]) => child.teamWorker?.parentSessionId === sessionId)
+      .map(([childId]) => this.stopSessionAndWait(childId, undefined, { requireExit: true }))
+    // Keep rejected physical-exit confirmations owned until the queued team
+    // operation records its partial state; never report a vanished map as exit.
+    const childrenStopped = Promise.allSettled(childStops)
     const stop = (this.teamStopOperations.get(sessionId) ?? Promise.resolve()).then(async () => {
       const runtime = await import('./teamPlanRuntime.js')
       await runtime.stopTeamPlanRuntimesForParent(sessionId, { pauseReleased: true })
+      await childrenStopped
     }).catch(error => {
       console.error('[ConversationService] Failed to revoke interrupted team launch', error)
     }).finally(() => {
       if (this.teamStopOperations.get(sessionId) === stop) this.teamStopOperations.delete(sessionId)
     })
     this.teamStopOperations.set(sessionId, stop)
+    return pausedTeam
+  }
+
+  private pauseAntigravitySwarmOnInterrupt(
+    sessionId: string,
+    session: SessionProcess,
+    nativeSessionId: string,
+  ): void {
+    if (session.antigravitySwarmPausePending) return
+    if (!hasAntigravitySwarmOnDiskSync(nativeSessionId)) return
+    session.antigravitySwarmPausePending = true
+    const pauseToken = beginAntigravitySwarmPause(nativeSessionId)
+    const stop = (this.teamStopOperations.get(sessionId) ?? Promise.resolve()).then(async () => {
+      try {
+        await session.antigravity?.waitForCancelledTurn()
+        if (this.sessions.get(sessionId) === session) {
+          await this.stopSessionAndWait(sessionId, undefined, { requireExit: true })
+        }
+        const boardMaxSeq = await readAntigravitySwarmBoardMaxSeq(nativeSessionId)
+        completeAntigravitySwarmPause(nativeSessionId, pauseToken, { boardMaxSeq })
+      } catch (error) {
+        const message = `Could not confirm Antigravity swarm stop: ${error instanceof Error ? error.message : String(error)}. Pause again before resuming.`
+        completeAntigravitySwarmPause(nativeSessionId, pauseToken, { error: message })
+      } finally {
+        session.antigravitySwarmPausePending = false
+      }
+    }).finally(() => {
+      if (this.teamStopOperations.get(sessionId) === stop) {
+        this.teamStopOperations.delete(sessionId)
+      }
+    })
+    this.teamStopOperations.set(sessionId, stop)
+  }
+
+  sendInterrupt(sessionId: string): boolean {
+    const session = this.sessions.get(sessionId)
+    if (session?.antigravity) {
+      if (session.controlRevoked) return false
+      const nativeSessionId = session.antigravity.acp.sessionId
+      const cancelled = session.antigravity.cancel()
+      this.pauseAntigravitySwarmOnInterrupt(sessionId, session, nativeSessionId)
+      return cancelled
+    }
+    const pausedTeam = this.pauseTeamWorkers(sessionId)
     // A paused team's lead also holds the mail its members sent before the
     // Stop until the user speaks again; acting on it would start lead turns,
     // and restart members, that the user just stopped.
@@ -1418,7 +2424,7 @@ export class ConversationService {
     while (Date.now() - startedAt < timeoutMs) {
       if (signal?.aborted) throw controlRequestAbortReason(signal)
       const session = this.sessions.get(sessionId)
-      if (!session) {
+      if (!session || session.controlRevoked) {
         throw new Error('CLI session is not running')
       }
       if (this.isControlChannelReady(session)) {
@@ -1441,8 +2447,89 @@ export class ConversationService {
     if (signal?.aborted) {
       return Promise.reject(controlRequestAbortReason(signal))
     }
-    if (!this.sessions.has(sessionId)) {
+    const activeSession = this.sessions.get(sessionId)
+    if (!activeSession) {
       return Promise.reject(new Error('CLI session is not running'))
+    }
+    if (activeSession.antigravity) {
+      if (request.subtype === 'get_context_usage') {
+        return activeSession.antigravity.getContextUsageSnapshot()
+      }
+      if (request.subtype === 'get_session_usage') {
+        return activeSession.antigravity.getSessionUsageSnapshot()
+      }
+      if (request.subtype === 'enqueue_session_message') {
+        if (request.sender_session_id !== sessionId) {
+          throw new AntigravityError(
+            'ANTIGRAVITY_UNSUPPORTED',
+            'Cross-session collaboration messages are unavailable in an Antigravity session.',
+          )
+        }
+        if (request.start_if_idle !== true) {
+          return { status: 'busy' }
+        }
+        const text = typeof request.text === 'string' ? request.text : ''
+        if (!text.trim()) {
+          return { status: 'rejected', error: 'Empty session message' }
+        }
+        if (timeoutMs > 0) {
+          let timer: ReturnType<typeof setTimeout> | undefined
+          let onAbort: (() => void) | undefined
+          try {
+            await Promise.race([
+              activeSession.antigravity.waitForCancelledTurn(),
+              new Promise<void>((_resolve, reject) => {
+                timer = setTimeout(() => reject(new Error('Timed out waiting for Antigravity turn cancellation')), timeoutMs)
+                if (signal) {
+                  onAbort = () => reject(controlRequestAbortReason(signal))
+                  signal.addEventListener('abort', onAbort, { once: true })
+                }
+              }),
+            ])
+          } finally {
+            if (timer) clearTimeout(timer)
+            if (signal && onAbort) signal.removeEventListener('abort', onAbort)
+          }
+        } else {
+          await activeSession.antigravity.waitForCancelledTurn()
+        }
+        if (signal?.aborted) {
+          throw controlRequestAbortReason(signal)
+        }
+        if (
+          this.sessions.get(sessionId) !== activeSession ||
+          activeSession.controlRevoked ||
+          migrationMaintenance.isActive ||
+          (canSend && !canSend())
+        ) {
+          return { status: 'cancelled' }
+        }
+        if (beforeSend && !(await beforeSend())) {
+          return { status: 'cancelled' }
+        }
+        if (signal?.aborted) {
+          throw controlRequestAbortReason(signal)
+        }
+        if (
+          this.sessions.get(sessionId) !== activeSession ||
+          activeSession.controlRevoked ||
+          migrationMaintenance.isActive ||
+          (canSend && !canSend())
+        ) {
+          return { status: 'cancelled' }
+        }
+        const rawMessageId = typeof request.message_id === 'string' ? request.message_id.trim() : ''
+        const replayUuid = rawMessageId ? sessionMessageUuid(rawMessageId) : crypto.randomUUID()
+        const sent = activeSession.antigravity.send([{ type: 'text', text }], replayUuid)
+        return sent ? { status: 'queued' } : { status: 'busy' }
+      }
+      if (request.subtype === 'stop_task') {
+        throw new AntigravityError(
+          'ANTIGRAVITY_UNSUPPORTED',
+          'Stopping an individual subagent is not supported in Antigravity sessions. Stop the active turn instead.',
+        )
+      }
+      throw new AntigravityError('ANTIGRAVITY_UNSUPPORTED', 'This Claude Code action is unavailable in an Antigravity session.')
     }
 
     const startedAt = Date.now()
@@ -1571,6 +2658,10 @@ export class ConversationService {
       input: request.input,
       ...(request.description ? { description: request.description } : {}),
       ...(request.displayName ? { displayName: request.displayName } : {}),
+      ...(request.antigravityToolName ? { antigravityToolName: request.antigravityToolName } : {}),
+      ...(request.subagentName ? { subagentName: request.subagentName } : {}),
+      ...(request.supportsAllowAlways !== undefined ? { supportsAllowAlways: request.supportsAllowAlways } : {}),
+      ...(request.allowAlwaysLabel ? { allowAlwaysLabel: request.allowAlwaysLabel } : {}),
       ...(request.autoAnswerDeadline !== undefined ? { autoAnswerDeadline: request.autoAnswerDeadline } : {}),
     }))
   }
@@ -1580,7 +2671,7 @@ export class ConversationService {
     token: string | null | undefined,
   ): boolean {
     const session = this.sessions.get(sessionId)
-    return Boolean(session && token && token === session.sdkToken)
+    return Boolean(session && !session.controlRevoked && token && token === session.sdkToken)
   }
 
   attachSdkConnection(
@@ -1588,7 +2679,7 @@ export class ConversationService {
     socket: { send(data: string): void },
   ): boolean {
     const session = this.sessions.get(sessionId)
-    if (!session) return false
+    if (!session || session.controlRevoked || session.antigravity) return false
 
     session.sdkSocket = socket
     session.resolveSdkAttached?.()
@@ -1647,7 +2738,7 @@ export class ConversationService {
     options?: HandleSdkPayloadOptions,
   ): void {
     const session = this.sessions.get(sessionId)
-    if (!session) return
+    if (!session || session.controlRevoked) return
 
     const lines = rawPayload
       .split('\n')
@@ -1658,6 +2749,13 @@ export class ConversationService {
       try {
         const msg = JSON.parse(line)
         if (this.isReplayedSdkMessage(session, msg)) continue
+        if (msg?.type === 'system' && msg.subtype === 'prompt_suggestion_activity') {
+          const activity = SDKPromptSuggestionActivityMessageSchema().safeParse(msg)
+          if (activity.success) {
+            this.trackPromptSuggestionActivity(session, activity.data.generation_id, activity.data.active)
+          }
+          continue
+        }
         if (
           msg?.type === 'system' &&
           msg.subtype === 'api_retry' &&
@@ -1733,6 +2831,22 @@ export class ConversationService {
               typeof msg.request.display_name === 'string' && msg.request.display_name.trim()
                 ? msg.request.display_name.trim()
                 : undefined,
+            antigravityToolName:
+              typeof msg.request.antigravity_tool_name === 'string' && msg.request.antigravity_tool_name.trim()
+                ? msg.request.antigravity_tool_name.trim()
+                : undefined,
+            subagentName:
+              typeof msg.request.subagent_name === 'string' && msg.request.subagent_name.trim()
+                ? msg.request.subagent_name.trim()
+                : undefined,
+            supportsAllowAlways:
+              typeof msg.request.supports_allow_always === 'boolean'
+                ? msg.request.supports_allow_always
+                : undefined,
+            allowAlwaysLabel:
+              typeof msg.request.allow_always_label === 'string' && msg.request.allow_always_label.trim()
+                ? msg.request.allow_always_label.trim()
+                : undefined,
             permissionSuggestions: Array.isArray(msg.request.permission_suggestions)
               ? msg.request.permission_suggestions
               : undefined,
@@ -1740,27 +2854,25 @@ export class ConversationService {
           }
           this.clearAutoAnswerWait(session.pendingPermissionRequests.get(msg.request_id))
           session.pendingPermissionRequests.set(msg.request_id, request)
-          void this.scheduleAutoQuestionAnswer(sessionId, session, msg.request_id, request)
+          powerActivityClock.changed()
+          if (!session.antigravity) void this.scheduleAutoQuestionAnswer(sessionId, session, msg.request_id, request)
         }
         if (
           (msg?.type === 'control_cancel_request' || msg?.type === 'control_response') &&
           typeof msg.request_id === 'string'
         ) {
           this.clearAutoAnswerWait(session.pendingPermissionRequests.get(msg.request_id))
-          session.pendingPermissionRequests.delete(msg.request_id)
+          if (session.pendingPermissionRequests.delete(msg.request_id)) powerActivityClock.changed()
         }
         if (
           msg?.type === 'control_response' &&
           typeof msg.response?.request_id === 'string'
         ) {
           this.clearAutoAnswerWait(session.pendingPermissionRequests.get(msg.response.request_id))
-          session.pendingPermissionRequests.delete(msg.response.request_id)
+          if (session.pendingPermissionRequests.delete(msg.response.request_id)) powerActivityClock.changed()
         }
         if (session.teamWorker && msg?.type === 'control_request' && msg.request?.subtype === 'can_use_tool') {
-          const parent = this.sessions.get(session.teamWorker.parentSessionId)
-          if (parent) this.notifyOutputCallbacks(session.teamWorker.parentSessionId, parent.outputCallbacks, {
-            ...msg, request: { ...msg.request, agent_id: `${session.teamWorker.name}@${session.teamWorker.teamName}`, display_name: session.teamWorker.name },
-          })
+          this.forwardTeamWorkerPermission(sessionId, session, msg)
         }
         this.notifyOutputCallbacks(sessionId, session.outputCallbacks, msg)
       } catch {
@@ -1769,6 +2881,33 @@ export class ConversationService {
         )
       }
     }
+  }
+
+  hasPromptSuggestionPowerActivity(): boolean {
+    return this.promptSuggestionWorkOwners.size > 0
+  }
+
+  private trackPromptSuggestionActivity(session: SessionProcess, generationId: string, active: boolean): void {
+    if (session.promptSuggestionExited || session.proc.exitCode != null) return
+    if (!session.promptSuggestionGenerations) {
+      if (!active) return
+      session.promptSuggestionGenerations = new Set()
+      void session.proc.exited.then(() => {
+        session.promptSuggestionExited = true
+        session.promptSuggestionGenerations?.clear()
+        if (this.promptSuggestionWorkOwners.delete(session)) powerActivityClock.changed()
+      }, () => {})
+    }
+    const generations = session.promptSuggestionGenerations
+    if (active) {
+      if (generations.has(generationId)) return
+      generations.add(generationId)
+      this.promptSuggestionWorkOwners.add(session)
+    } else {
+      if (!generations.delete(generationId)) return
+      if (generations.size === 0) this.promptSuggestionWorkOwners.delete(session)
+    }
+    powerActivityClock.changed()
   }
 
   private notifyOutputCallbacks(
@@ -1915,12 +3054,31 @@ export class ConversationService {
     this.cancelPendingControlRequests(session)
     this.clearSessionAutoAnswerWaits(session)
     this.sessions.delete(sessionId)
+    void session.antigravityBridge?.close()
+    void session.antigravityBrowserUseBridge?.close()
+    void session.antigravitySessionReferenceBridge?.close()
+    void session.antigravityThemeDiyBridge?.close()
     this.killProcess(sessionId, session)
   }
 
   async stopSessionAndWait(
     sessionId: string,
     timeoutMs = DESKTOP_CLI_GRACEFUL_SHUTDOWN_TIMEOUT_MS,
+    options?: { keepTeamWorkers?: boolean; requireExit?: boolean },
+  ): Promise<void> {
+    const pending = this.sessionStopPromises.get(sessionId)
+    if (pending) return pending
+    const operation = this.stopSessionAndWaitOnce(sessionId, timeoutMs, options)
+    this.sessionStopPromises.set(sessionId, operation)
+    try { await operation }
+    finally {
+      if (this.sessionStopPromises.get(sessionId) === operation) this.sessionStopPromises.delete(sessionId)
+    }
+  }
+
+  private async stopSessionAndWaitOnce(
+    sessionId: string,
+    timeoutMs: number,
     options?: { keepTeamWorkers?: boolean; requireExit?: boolean },
   ): Promise<void> {
     if (!options?.keepTeamWorkers) {
@@ -1931,10 +3089,23 @@ export class ConversationService {
     const session = this.sessions.get(sessionId)
     if (!session) return
 
+    session.controlRevoked = true
+    session.pendingOutbound.length = 0
     this.cancelPendingControlRequests(session)
     this.clearSessionAutoAnswerWaits(session)
+    session.pendingPermissionRequests.clear()
     if (!options?.requireExit) this.sessions.delete(sessionId)
+    if (session.antigravity && isSideChatId(sessionId)) {
+      session.antigravity.cancel()
+      await session.antigravity.acp.closeSession(1_000)
+    }
     await this.stopProcessAndWait(sessionId, session, timeoutMs, options?.requireExit)
+    await Promise.allSettled([
+      session.antigravityBridge?.close(),
+      session.antigravityBrowserUseBridge?.close(),
+      session.antigravitySessionReferenceBridge?.close(),
+      session.antigravityThemeDiyBridge?.close(),
+    ])
     if (this.sessions.get(sessionId) === session) this.sessions.delete(sessionId)
   }
 
@@ -1950,15 +3121,26 @@ export class ConversationService {
     const activeSessions = Array.from(this.sessions.entries())
     if (activeSessions.length === 0) return
 
-    for (const [, session] of activeSessions) {
+    await Promise.all(activeSessions.map(async ([sessionId, session]) => {
       this.cancelPendingControlRequests(session)
-    }
-    this.sessions.clear()
-    await Promise.all(
-      activeSessions.map(([sessionId, session]) =>
+      if (session.antigravity) {
+        // 先撤销控制和实时输出（不能在关停时触发延迟重启），但保留历史写入所有权。
+        session.controlRevoked = true
+        session.antigravityHistoryDraining = true
+      } else {
+        this.sessions.delete(sessionId)
+      }
+      const history = session.antigravity?.flushForShutdown()
+      await Promise.all([
         this.stopProcessAndWait(sessionId, session, timeoutMs),
-      ),
-    )
+        history,
+        session.antigravityBridge?.close(),
+        session.antigravityBrowserUseBridge?.close(),
+        session.antigravitySessionReferenceBridge?.close(),
+        session.antigravityThemeDiyBridge?.close(),
+      ])
+      if (this.sessions.get(sessionId) === session) this.sessions.delete(sessionId)
+    }))
   }
 
   private async stopProcessAndWait(
@@ -2028,7 +3210,13 @@ export class ConversationService {
   }
 
   markSessionDeleted(sessionId: string): void {
-    for (const childId of closeSideChatsForParent(sessionId)) this.stopSession(childId)
+    for (const childId of closeSideChatsForParent(sessionId)) {
+      if (this.sessions.get(childId)?.antigravity) {
+        void this.stopSessionAndWait(childId)
+      } else {
+        this.stopSession(childId)
+      }
+    }
     this.deletedSessions.add(sessionId)
     this.stopSession(sessionId)
   }
@@ -2053,6 +3241,8 @@ export class ConversationService {
     return Array.from(this.sessions.keys())
   }
 
+  hasPendingTeamStops(): boolean { return this.teamStopOperations.size > 0 }
+
   getProcessIds(): number[] {
     return [...this.sessions.values()].map(session => session.proc.pid).filter(pid => pid > 0)
   }
@@ -2060,6 +3250,10 @@ export class ConversationService {
   async stopForMigration(): Promise<void> {
     const sessions = [...this.sessions.entries()]
     await Promise.all(sessions.map(async ([sessionId, session]) => {
+      if (session.antigravity) {
+        await this.stopSessionAndWait(sessionId, undefined, { requireExit: true })
+        return
+      }
       if (session.proc.exitCode == null) {
         await this.requestControl(sessionId, { subtype: 'end_session', reason: 'data_migration' }, 10_000)
       }
@@ -2132,7 +3326,7 @@ export class ConversationService {
     payload: Record<string, unknown>,
   ): boolean {
     const session = this.sessions.get(sessionId)
-    if (!session) return false
+    if (!session || session.controlRevoked || session.antigravity) return false
 
     const line = JSON.stringify(payload) + '\n'
     if (session.sdkSocket) {
@@ -2154,6 +3348,9 @@ export class ConversationService {
 
     const activeSession = this.sessions.get(sessionId)
     if (activeSession?.proc === proc) {
+      // A confirmed-exit stop retains its map entry until the process leaves.
+      // It is still an intentional stop, not a second crashed model turn.
+      if (activeSession.controlRevoked) return
       // A lead process that dies on its own (crash, OOM, provider SDK fault)
       // must not take its approved team with it: members are independent
       // processes, their messages queue in the lead's mailbox, and the next
@@ -2264,6 +3461,7 @@ export class ConversationService {
       'ANTHROPIC_API_KEY',
       'ANTHROPIC_BASE_URL',
       'ANTHROPIC_AUTH_TOKEN',
+      'CLAUDE_CODE_SUBAGENT_MODEL',
       'ENABLE_TOOL_SEARCH',
       'ANTHROPIC_MODEL',
       'ANTHROPIC_DEFAULT_FABLE_MODEL',
@@ -2279,12 +3477,14 @@ export class ConversationService {
       'CC_HAHA_SEND_DISABLED_THINKING',
       'CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS',
       'CLAUDE_CODE_AUTO_COMPACT_WINDOW',
+      'CLAUDE_AUTOCOMPACT_PCT_OVERRIDE',
       'CLAUDE_CODE_ATTRIBUTION_HEADER',
       'CLAUDE_CODE_MODEL_CONTEXT_WINDOWS',
       OPENAI_OAUTH_PROVIDER_ENV_KEY,
       OPENAI_CODEX_OAUTH_FILE_ENV_KEY,
       OPENAI_CODEX_REASONING_EFFORT_ENV_KEY,
       'CC_HAHA_OPENAI_FAST_MODE',
+      'CLAUDE_CODE_SKIP_FAST_MODE_ORG_CHECK',
       GROK_OAUTH_PROVIDER_ENV_KEY,
       GROK_OAUTH_FILE_ENV_KEY,
       GROK_MODEL_CATALOG_ENV_KEY,
@@ -2307,6 +3507,8 @@ export class ConversationService {
         !cleanEnv.CLAUDE_STREAM_TOOL_INPUT_MAX_DURATION_MS
     }
     delete cleanEnv.CC_HAHA_SESSION_COLLABORATION_TOKEN
+    delete cleanEnv.CC_HAHA_BROWSER_BRIDGE_TOKEN
+    delete cleanEnv.CC_HAHA_BROWSER_BRIDGE_URL
     delete cleanEnv.CC_HAHA_SESSION_ID
     delete cleanEnv.CLAUDE_CODE_OAUTH_TOKEN
     delete cleanEnv.CLAUDE_CODE_ACCOUNT_UUID
@@ -2333,6 +3535,11 @@ export class ConversationService {
       }
     }
 
+    // A Magpie session runs any model in Magpie's catalog; write the catalog's
+    // current windows and reply limits back first so the env built below carries them.
+    await this.providerService.refreshMagpieProvider(
+      typeof options?.providerId === 'string' ? options.providerId : null,
+    )
     const explicitProvider =
       typeof options?.providerId === 'string'
         ? await this.providerService.getProvider(options.providerId)
@@ -2483,6 +3690,19 @@ export class ConversationService {
       ...(explicitProviderEnv
         ? { CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST: '1' }
         : {}),
+      ...(explicitProvider &&
+      (explicitProvider.apiFormat ?? 'anthropic') === 'anthropic' &&
+      explicitProvider.disableExperimentalBetas !== true
+        ? { CLAUDE_CODE_SKIP_FAST_MODE_ORG_CHECK: '1' }
+        : {}),
+      ...(
+        (options?.providerId !== undefined && options?.providerId !== null && !explicitProvider) ||
+        (explicitProvider &&
+          ((explicitProvider.apiFormat ?? 'anthropic') !== 'anthropic' ||
+            explicitProvider.disableExperimentalBetas === true))
+          ? { CLAUDE_CODE_DISABLE_FAST_MODE: '1' }
+          : {}
+      ),
       // "官方" 模式 (cc-haha/settings.json 没 provider env) 下,把 CLI 标记为
       // managed-OAuth,让它忽略外部 ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN
       // 残留、只走用户 /login 的 OAuth token。自定义 provider 模式绝不能设,
@@ -2529,6 +3749,10 @@ export class ConversationService {
   private async buildOfficialOAuthEnv(): Promise<Record<string, string>> {
     const env: Record<string, string> = {
       CLAUDE_CODE_ENTRYPOINT: 'claude-desktop',
+      // Desktop injects CLAUDE_CODE_OAUTH_TOKEN without user:profile scope, so
+      // the pre-flight /api/claude_code_penguin_mode org probe would fail and
+      // falsely block fast mode; the Messages API still enforces org/billing.
+      CLAUDE_CODE_SKIP_FAST_MODE_ORG_CHECK: '1',
     }
     try {
       // deferred import: avoids instantiating the OAuth singleton on every
@@ -2655,6 +3879,7 @@ export class ConversationService {
         'ANTHROPIC_DEFAULT_OPUS_MODEL_SUPPORTED_CAPABILITIES',
         'CC_HAHA_SEND_DISABLED_THINKING',
         'CLAUDE_CODE_AUTO_COMPACT_WINDOW',
+        'CLAUDE_AUTOCOMPACT_PCT_OVERRIDE',
         'CLAUDE_CODE_ATTRIBUTION_HEADER',
         'CLAUDE_CODE_MODEL_CONTEXT_WINDOWS',
         OPENAI_OAUTH_PROVIDER_ENV_KEY,
@@ -3306,3 +4531,6 @@ function normalizeSessionPermissionUpdates(
 }
 
 export const conversationService = new ConversationService()
+registerAntigravitySwarmSteerHandler((payload) => conversationService.steerAntigravitySwarmMember(payload))
+registerAntigravitySwarmRuntimeProbe((nativeSessionId) => conversationService.hasActiveAntigravitySwarmRuntime(nativeSessionId))
+registerAntigravitySwarmResumeHandler((payload) => conversationService.resumeAntigravitySwarmSession(payload))

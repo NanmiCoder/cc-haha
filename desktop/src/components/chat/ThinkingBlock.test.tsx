@@ -69,24 +69,74 @@ describe('ThinkingBlock', () => {
     expect(screen.getByRole('button')).toHaveTextContent('Thought')
   })
 
-  it('draws one upright row whose chevron turns and whose preview yields to the body when open', () => {
-    // CJK has no italic: the old slanted row was the browser shearing glyphs.
+  it('draws a quiet borderless row whose chevron turns and reveals a flush edge-faded body when open', () => {
     const { container } = render(<ThinkingBlock content={'Checking the retry path first'} />)
     const row = screen.getByRole('button')
     expect(container.querySelector('.italic')).toBeNull()
+    expect(container.querySelector('style')).toBeNull()
+    expect(row.className).toContain('codex-work-row')
     expect(row.textContent).not.toMatch(/[▸▾]/)
+    // No noisy live tail preview in the collapsed row.
+    expect(screen.queryByText('Checking the retry path first')).toBeNull()
     const chevron = row.querySelector('.lucide-chevron-right')
     expect(chevron).not.toBeNull()
     expect(chevron).not.toHaveClass('rotate-90')
-    const preview = screen.getByText('Checking the retry path first')
-    expect(preview).not.toHaveClass('invisible')
 
     fireEvent.click(row)
 
     expect(row.querySelector('.lucide-chevron-right')).toHaveClass('rotate-90')
-    // Hidden but kept, so the row does not reflow when it opens.
-    expect(preview).toHaveClass('invisible')
-    expect(container.querySelector('[data-thinking-content="expanded"]')).toHaveClass('border-l')
+    const expandedBody = container.querySelector('[data-thinking-content="expanded"]')
+    expect(expandedBody).not.toBeNull()
+    expect(expandedBody).toHaveClass('codex-edge-fade', 'max-h-[8.75rem]')
+    expect(expandedBody).not.toHaveClass('border-l')
+    expect(expandedBody?.textContent).toContain('Checking the retry path first')
+  })
+
+  it('applies subtle shimmer only while thinking is active', () => {
+    const { rerender } = render(<ThinkingBlock content="reasoning..." isActive />)
+    expect(screen.getByText('思考中')).toHaveClass('codex-shimmer-text')
+    rerender(<ThinkingBlock content="reasoning..." isActive={false} durationLabel="4s" />)
+    expect(screen.getByText('已思考 · 4s')).not.toHaveClass('codex-shimmer-text')
+  })
+
+  it('leaves settled segments untouched while an expanded block streams', () => {
+    // One renderer over the whole text re-parsed all of it on every delta, so a
+    // long deliberation starved the paste or keystroke that arrived during it
+    // (#1508). The settled segments must keep their DOM; only the tail changes.
+    const paragraph = (index: number) => `Paragraph ${index}: ${'reasoning about the request '.repeat(40)}`.trim()
+    const settled = Array.from({ length: 4 }, (_, index) => paragraph(index + 1)).join('\n\n')
+    const before = `${settled}\n\nStill thinking about`
+    const { container, rerender } = render(<ThinkingBlock content={before} isActive />)
+    fireEvent.click(screen.getByRole('button'))
+    const body = container.querySelector('[data-thinking-content="expanded"]')!
+    const segmentsBefore = Array.from(body.querySelectorAll('.markdown-prose'))
+    expect(segmentsBefore.length).toBeGreaterThan(1)
+    const settledHtmlBefore = segmentsBefore.slice(0, -1).map((segment) => segment.innerHTML)
+
+    rerender(<ThinkingBlock content={`${before} the retry path`} isActive />)
+
+    const segmentsAfter = Array.from(body.querySelectorAll('.markdown-prose'))
+    expect(segmentsAfter).toHaveLength(segmentsBefore.length)
+    segmentsBefore.slice(0, -1).forEach((segment, index) => expect(segmentsAfter[index]).toBe(segment))
+    expect(segmentsAfter.slice(0, -1).map((segment) => segment.innerHTML)).toEqual(settledHtmlBefore)
+    expect(segmentsAfter.at(-1)).toHaveTextContent('Still thinking about the retry path')
+    expect(body.textContent).toContain(paragraph(1))
+    expect(body.textContent).toContain(paragraph(4))
+  })
+
+  it('renders the finished block whole again', () => {
+    const paragraph = (index: number) => `Paragraph ${index}: ${'reasoning about the request '.repeat(40)}`.trim()
+    const content = `${Array.from({ length: 4 }, (_, index) => paragraph(index + 1)).join('\n\n')}\n\nDone.`
+    const { container, rerender } = render(<ThinkingBlock content={content} isActive />)
+    fireEvent.click(screen.getByRole('button'))
+    expect(container.querySelectorAll('.markdown-prose').length).toBeGreaterThan(1)
+
+    rerender(<ThinkingBlock content={content} isActive={false} />)
+
+    const bodies = container.querySelectorAll('.markdown-prose')
+    expect(bodies).toHaveLength(1)
+    expect(bodies[0]).toHaveClass('thinking-markdown')
+    expect(bodies[0]).toHaveTextContent('Done.')
   })
 
   it('keeps the expanded state across a virtualized row unmount and remount', () => {

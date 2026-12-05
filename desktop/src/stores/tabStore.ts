@@ -7,8 +7,61 @@ import { useSessionRuntimeStore } from './sessionRuntimeStore'
 import { t } from '../i18n'
 import { teamMemberSessionId } from '../types/team'
 import { readTabBehavior } from '../lib/tabBehavior'
+import {
+  getActiveTabProfileScope,
+  setActiveTabProfileScope,
+} from '../lib/serverModeState'
+import { useUIStore } from './uiStore'
+
+export { getActiveTabProfileScope, setActiveTabProfileScope }
 
 const TAB_STORAGE_KEY = 'cc-haha-open-tabs'
+export const SERVER_PROFILE_TABS_STORAGE_KEY = 'cc-haha-server-profile-tabs'
+
+function readScopedTabPersistence(): TabPersistence | null {
+  const scope = getActiveTabProfileScope()
+  if (scope === 'local') {
+    const raw = localStorage.getItem(TAB_STORAGE_KEY)
+    if (!raw) return null
+    return JSON.parse(raw) as TabPersistence
+  }
+  const rawMap = localStorage.getItem(SERVER_PROFILE_TABS_STORAGE_KEY)
+  if (!rawMap) return null
+  const parsedMap = JSON.parse(rawMap) as Record<string, TabPersistence | undefined>
+  if (!parsedMap || typeof parsedMap !== 'object' || Array.isArray(parsedMap)) return null
+  return parsedMap[scope] ?? null
+}
+
+function writeScopedTabPersistence(data: TabPersistence | null): void {
+  const scope = getActiveTabProfileScope()
+  if (scope === 'local') {
+    if (!data) localStorage.removeItem(TAB_STORAGE_KEY)
+    else localStorage.setItem(TAB_STORAGE_KEY, JSON.stringify(data))
+    return
+  }
+  let map: Record<string, TabPersistence> = {}
+  const rawMap = localStorage.getItem(SERVER_PROFILE_TABS_STORAGE_KEY)
+  if (rawMap) {
+    try {
+      const parsed = JSON.parse(rawMap) as unknown
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        map = { ...(parsed as Record<string, TabPersistence>) }
+      }
+    } catch {
+      map = {}
+    }
+  }
+  if (!data || data.openTabs.length === 0) {
+    delete map[scope]
+  } else {
+    map[scope] = data
+  }
+  if (Object.keys(map).length === 0) {
+    localStorage.removeItem(SERVER_PROFILE_TABS_STORAGE_KEY)
+  } else {
+    localStorage.setItem(SERVER_PROFILE_TABS_STORAGE_KEY, JSON.stringify(map))
+  }
+}
 const MAX_CLOSED_SESSION_TABS = 10
 // Session ids are never reused, so a deleted one can be kept out of the closed
 // list for the life of the page. Delete flows close the tab after deleting.
@@ -108,6 +161,7 @@ type TabStore = {
 
   saveTabs: () => void
   restoreTabs: () => Promise<void>
+  resetInMemoryTabsForProfileSwitch: () => void
 }
 
 const PERSISTENT_SPECIAL_TAB_IDS: Record<PersistentSpecialTabType, string> = {
@@ -450,8 +504,17 @@ export const useTabStore = create<TabStore>((set, get) => ({
       activeTabId: persistedActiveTabId,
     }
     try {
-      localStorage.setItem(TAB_STORAGE_KEY, JSON.stringify(data))
-    } catch { /* noop */ }
+      writeScopedTabPersistence(data)
+    } catch (error) {
+      console.error('[tabs] Saving tabs failed:', error)
+      if (!useUIStore.getState().toasts.some((toast) => toast.message === t('tabs.saveFailed'))) {
+        useUIStore.getState().addToast({
+          type: 'error',
+          message: t('tabs.saveFailed'),
+          action: { label: t('common.retry'), onClick: () => get().saveTabs() },
+        })
+      }
+    }
   },
 
   restoreTabs: async () => {
@@ -466,10 +529,12 @@ export const useTabStore = create<TabStore>((set, get) => ({
       // Opting out of restore leaves the saved tabs in place, so turning it
       // back on brings back the tabs of the last run rather than nothing.
       if (!readTabBehavior().restoreOnLaunch) return
-      const raw = localStorage.getItem(TAB_STORAGE_KEY)
-      if (!raw) return
+      const parsed = readScopedTabPersistence()
+      if (!parsed) return
 
-      const parsed = JSON.parse(raw) as TabPersistence
+      if (!parsed || !Array.isArray(parsed.openTabs) || parsed.openTabs.some((tab) => (
+        !tab || typeof tab.sessionId !== 'string' || typeof tab.title !== 'string'
+      ))) throw new Error('Invalid saved tabs')
       const data: TabPersistence = {
         openTabs: Array.isArray(parsed.openTabs)
           ? parsed.openTabs.flatMap((tab) => {
@@ -481,7 +546,7 @@ export const useTabStore = create<TabStore>((set, get) => ({
       }
       if (data.openTabs.length === 0) {
         set({ tabs: [], activeTabId: null })
-        localStorage.removeItem(TAB_STORAGE_KEY)
+        writeScopedTabPersistence(null)
         return
       }
 
@@ -553,7 +618,11 @@ export const useTabStore = create<TabStore>((set, get) => ({
       const uniqueTabs = validTabs.filter((tab, index) => validTabs.findIndex(other => other.sessionId === tab.sessionId) === index)
       if (uniqueTabs.length === 0) {
         set({ tabs: [], activeTabId: null })
-        localStorage.removeItem(TAB_STORAGE_KEY)
+        // A restore attempt is not permission to discard the last saved layout.
+        // Keep it available for another attempt, even if every lookup was 404.
+        if (data.openTabs.some((tab) => getPersistedSessionId(tab))) {
+          throw new Error('Saved sessions are unavailable')
+        }
         return
       }
 
@@ -563,7 +632,28 @@ export const useTabStore = create<TabStore>((set, get) => ({
       const activeId = normalizedActive && uniqueTabs.some(tab => tab.sessionId === normalizedActive) ? normalizedActive : uniqueTabs[0]!.sessionId
 
       set({ tabs: uniqueTabs, activeTabId: activeId })
-    } catch { /* noop */ }
+    } catch (error) {
+      console.error('[tabs] Restoring tabs failed:', error)
+      useUIStore.getState().addToast({
+        type: 'error',
+        message: t('tabs.restoreFailed'),
+        action: { label: t('common.retry'), onClick: () => { void get().restoreTabs() } },
+      })
+    }
+  },
+
+  resetInMemoryTabsForProfileSwitch: () => {
+    const currentTabs = get().tabs
+    for (const tab of currentTabs) {
+      if (tab.type === 'terminal') {
+        destroyTerminalRuntime(tab.terminalRuntimeId ?? tab.sessionId)
+      }
+    }
+    set({
+      tabs: [],
+      activeTabId: null,
+      closedSessionTabs: [],
+    })
   },
 }))
 

@@ -4,6 +4,7 @@ import { useTranslation, type TranslationKey } from '../i18n'
 import { terminalApi } from '../api/terminal'
 import { useSettingsStore } from '../stores/settingsStore'
 import { useUIStore } from '../stores/uiStore'
+import { useCustomThemeStore } from '../stores/customThemeStore'
 import { readTerminalPalette, readTerminalFontFamily } from '../lib/terminalTheme'
 import { Dropdown } from '@/components/ui/Dropdown'
 import { Input } from '@/components/ui/Input'
@@ -20,6 +21,9 @@ import {
 } from '@/components/settings/SettingsSection'
 import type { DesktopTerminalStartupShell } from '../types/settings'
 import { getDesktopHost } from '../lib/desktopHost'
+import { copyTextToClipboard } from '@/lib/clipboard'
+import { useServerConnectionStore } from '../stores/serverConnectionStore'
+import { TerminalAppearanceSettings } from './settings/TerminalAppearanceSettings'
 import {
   attachTerminalRuntime,
   createLocalTerminalRuntimeId,
@@ -95,6 +99,10 @@ export function TerminalSettings({
 }: TerminalSettingsProps = {}) {
   const t = useTranslation()
   const theme = useUIStore((state) => state.theme)
+  const addToast = useUIStore((state) => state.addToast)
+  const remoteMode = useServerConnectionStore((state) => state.activeMode === 'remote')
+  const remoteHostname = useServerConnectionStore((state) => state.hostInfo?.hostname ?? null)
+  const customThemeOverlayRevision = useCustomThemeStore((state) => state.overlayRevision)
   const desktopTerminal = useSettingsStore((state) => state.desktopTerminal)
   const setDesktopTerminal = useSettingsStore((state) => state.setDesktopTerminal)
   const hostRef = useRef<HTMLDivElement | null>(null)
@@ -131,7 +139,7 @@ export function TerminalSettings({
   useEffect(() => {
     setStartupShell(desktopTerminal?.startupShell ?? 'system')
     setCustomShellPath(desktopTerminal?.customShellPath ?? '')
-  }, [desktopTerminal])
+  }, [desktopTerminal?.startupShell, desktopTerminal?.customShellPath])
 
   useEffect(() => {
     if (!preferencesSaved) return
@@ -256,11 +264,13 @@ export function TerminalSettings({
       let exitUnlisten: (() => void) | null = null
 
       try {
+        // Read after lazy imports: preferences may change while xterm loads.
+        const preferences = useSettingsStore.getState().desktopTerminal
         terminal = new TerminalModule.Terminal({
           cursorBlink: true,
           convertEol: false,
-          fontFamily: readTerminalFontFamily(),
-          fontSize: 13,
+          fontFamily: readTerminalFontFamily(preferences.fontFamily),
+          fontSize: preferences.fontSize,
           letterSpacing: 0,
           lineHeight: 1.2,
           cursorStyle: 'bar',
@@ -421,16 +431,16 @@ export function TerminalSettings({
     }
   }, [active, resizeSession])
 
-  // Repaint an already-running terminal when the app theme changes. The
-  // runtime outlives this component, so a terminal started under one theme
-  // would otherwise keep that palette for the rest of the session.
+  // Apply settings to running, newly created and reattached terminals. A
+  // typography change must not restart the shell or shrink a hidden PTY.
   useEffect(() => {
     const terminal = runtime.terminal
     if (!terminal) return
     terminal.options.theme = readTerminalPalette()
-    terminal.options.fontFamily = readTerminalFontFamily()
+    terminal.options.fontFamily = readTerminalFontFamily(desktopTerminal.fontFamily)
+    terminal.options.fontSize = desktopTerminal.fontSize
     resizeSession()
-  }, [runtime, theme, resizeSession])
+  }, [runtime, runtime.terminal, theme, customThemeOverlayRevision, desktopTerminal.fontFamily, desktopTerminal.fontSize, resizeSession])
 
   useEffect(() => {
     const fonts = document.fonts
@@ -506,7 +516,8 @@ export function TerminalSettings({
   // The terminal panel is only drawn when there is a session behind it; the
   // terminal palette follows its own tokens, so anything sitting on it has to
   // switch together.
-  const hasTerminalPanel = status !== 'unavailable'
+  const effectiveStatus: TerminalStatus = remoteMode ? 'unavailable' : status
+  const hasTerminalPanel = effectiveStatus !== 'unavailable'
   // The Settings → Terminal page. The same component also backs the workspace
   // terminal tab (`workspace`) and the docked bottom panel (`docked`), which own
   // their own chrome, so the page header and width only apply here.
@@ -545,6 +556,8 @@ export function TerminalSettings({
           <span className="min-w-0 break-words">{error}</span>
         </div>
       )}
+
+      {showPreferences && <TerminalAppearanceSettings />}
 
       {showPreferences && isWindows && (
         <>
@@ -659,8 +672,8 @@ export function TerminalSettings({
               </div>
             )}
             <span className={`inline-flex shrink-0 items-center gap-1.5 text-xs ${terminalHeaderMetaClass}`}>
-              <StatusDot tone={STATUS_TONE[status]} pulse={status === 'running'} />
-              {t(STATUS_LABEL_KEYS[status])}
+              <StatusDot tone={STATUS_TONE[effectiveStatus]} pulse={effectiveStatus === 'running'} />
+              {t(STATUS_LABEL_KEYS[effectiveStatus])}
             </span>
             {/* Info lives on the left: its tooltip is anchored to the icon's
                 left edge and opens down-right, so from here it always lands
@@ -732,14 +745,30 @@ export function TerminalSettings({
           </div>
         )}
 
-        {status === 'unavailable' ? (
+        {effectiveStatus === 'unavailable' ? (
           <EmptyState
             className="flex-1"
             size="md"
             variant="plain"
             icon={<Monitor size={18} strokeWidth={1.75} aria-hidden="true" />}
-            title={t('settings.terminal.unavailableTitle')}
-            description={t('settings.terminal.unavailableBody')}
+            title={remoteMode ? t('settings.terminal.remoteUnavailableTitle') : t('settings.terminal.unavailableTitle')}
+            description={remoteMode ? t('settings.terminal.remoteUnavailableBody') : t('settings.terminal.unavailableBody')}
+            action={
+              remoteMode && remoteHostname
+                ? {
+                    label: t('serverConnection.copySshCommand'),
+                    variant: 'secondary',
+                    onClick: () => {
+                      void copyTextToClipboard(`ssh ${remoteHostname}`).then((ok) => {
+                        addToast({
+                          type: ok ? 'success' : 'error',
+                          message: ok ? t('serverConnection.sshCopied') : t('common.copyFailed'),
+                        })
+                      })
+                    },
+                  }
+                : undefined
+            }
           />
         ) : (
           <div
@@ -848,7 +877,7 @@ function TerminalHelpHint({
           A native `title` would duplicate it and, per the a11y baseline, tooltips
           are wired with aria-describedby rather than becoming the accessible name. */}
       <IconButton
-        icon={<Info size={compact ? 12 : 14} aria-hidden="true" strokeWidth={compact ? 2 : 1.75} />}
+        icon={<Info size={compact ? 12 : 14} aria-hidden="true" strokeWidth={1.75} />}
         label={t('settings.terminal.infoLabel')}
         showTooltip={false}
         size={compact ? 'xs' : 'sm'}
@@ -865,7 +894,7 @@ function TerminalHelpHint({
       <span
         id={tooltipId}
         role="tooltip"
-        className={`${open ? 'visible opacity-100' : 'invisible opacity-0'} absolute left-0 top-full z-[var(--z-tooltip)] mt-2 w-[min(340px,calc(100vw-3rem))] rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] px-3 py-2 text-left text-xs leading-5 text-[var(--color-text-secondary)] shadow-[var(--shadow-dropdown)] transition-opacity group-hover:visible group-hover:opacity-100 group-focus-within:visible group-focus-within:opacity-100`}
+        className={`${open ? 'visible opacity-100' : 'invisible opacity-0'} dropdown-glass popover-motion absolute left-0 top-full z-[var(--z-tooltip)] mt-2 w-[min(340px,calc(100vw-3rem))] rounded-[var(--radius-control)] px-3 py-2 text-left text-xs leading-5 text-[var(--color-text-secondary)] transition-opacity group-hover:visible group-hover:opacity-100 group-focus-within:visible group-focus-within:opacity-100`}
       >
         {t('settings.terminal.description')}
       </span>

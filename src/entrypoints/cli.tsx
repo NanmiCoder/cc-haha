@@ -99,6 +99,36 @@ async function main(): Promise<void> {
     return;
   }
 
+  // Fast-path for standalone CC-Haha Server CLI (`claude-haha server ...`) and
+  // its supervised IM adapter worker (`--server-adapters-worker`).
+  if (args[0] === '--server-adapters-worker') {
+    const {
+      enableConfigs
+    } = await import('../utils/config.js');
+    enableConfigs();
+    const {
+      runStandaloneAdaptersWorker
+    } = await import('../server/services/standaloneAdaptersWorker.js');
+    await runStandaloneAdaptersWorker(args.slice(1));
+    return;
+  }
+
+  if (args[0] === 'server') {
+    profileCheckpoint('cli_server_path');
+    const {
+      enableConfigs
+    } = await import('../utils/config.js');
+    enableConfigs();
+    const {
+      runServerCli
+    } = await import('../server/cli/serverCli.js');
+    const exitCode = await runServerCli(args.slice(1));
+    if (exitCode !== 0) {
+      process.exitCode = exitCode;
+    }
+    return;
+  }
+
   // Fast-path for `--daemon-worker=<kind>` (internal — supervisor spawns this).
   // Must come before the daemon subcommand check: spawned per-worker, so
   // perf-sensitive. No enableConfigs(), no analytics sinks at this layer —

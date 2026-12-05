@@ -1,0 +1,29 @@
+[Unit]
+Description=CC-Haha Standalone Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/opt/cc-haha
+Environment=NODE_ENV=production
+Environment=CLAUDE_CONFIG_DIR=/home/ubuntu/.claude
+Environment=CLAUDE_H5_DIST_DIR=/opt/cc-haha/desktop/dist
+Environment=CC_HAHA_SERVER_MODE=remote
+# Uncomment and set your domain/public URL so pairing URIs embed it automatically:
+# Environment=CC_HAHA_PUBLIC_URL=https://code.example.com
+Environment=PATH=/home/ubuntu/.bun/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/home/ubuntu/.bun/bin/bun --no-env-file run /opt/cc-haha/bin/claude-haha server start --host 127.0.0.1 --port 3456 --workspace-root /home/ubuntu/projects
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

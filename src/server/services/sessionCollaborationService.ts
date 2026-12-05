@@ -1,8 +1,12 @@
 import { randomUUID } from 'node:crypto'
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
-import { dirname } from 'node:path'
+import { mkdir, open, readFile, rename, unlink } from 'node:fs/promises'
+import { basename, dirname } from 'node:path'
+import { stripBOM } from '../../utils/jsonRead.js'
 import { ApiError } from '../middleware/errorHandler.js'
-import type { SessionRuntimeSelection, SessionModelOption, SessionUserInstruction, SessionDelegationInput, SessionDelegationBatch, SessionModelChangeInput, SessionModelChange } from '../../shared/sessionDelegation.js'
+import { isBlankFileContent } from './blankFileContent.js'
+import { diagnosticsService } from './diagnosticsService.js'
+import { powerActivityClock } from './powerActivityClock.js'
+import type { SessionRuntimeSelection, SessionModelOption, SessionUserInstruction, SessionDelegationInput, SessionDelegationBatch, SessionModelChangeInput, SessionModelChange, SessionWorktreeMode, SessionDelegationWorkspaceContext, SessionDelegationUpdateSelection } from '../../shared/sessionDelegation.js'
 
 export type CollaborationState = 'queued' | 'running' | 'idle' | 'blocked' | 'completed' | 'failed' | 'stopped'
 export type CollaborationMessage = {
@@ -29,6 +33,7 @@ export type CollaborationMember = {
   completionResultId?: string
   /** Display title, attached at snapshot time so tool results render names immediately. */
   title?: string
+  workDir?: string
   runtime?: SessionRuntimeSelection
   continuationId?: string
   continuationSourceSessionId?: string
@@ -38,6 +43,7 @@ export type CollaborationCreateInput = {
   prompt: string
   title?: string
   workDir?: string
+  worktreeMode?: SessionWorktreeMode
   model?: string
   providerId?: string | null
   runtime?: SessionRuntimeSelection
@@ -50,12 +56,18 @@ export type SessionCollaborationDependencies = {
     list(options: { query?: string; limit: number; offset: number; signal?: AbortSignal }): Promise<unknown>
     read(sessionId: string, options: { cursor?: string; limit: number; signal?: AbortSignal }): Promise<unknown>
     exists(sessionId: string): Promise<boolean>
-    /** Must use the caller's effective runtime and an isolated Git worktree. */
+    /** False must prove absence; unreadable caller storage must reject. */
+    existsForPower?(sessionId: string): Promise<boolean>
+    /** Must use the caller's effective runtime and configured workspace/worktree strategy. */
     create(callerSessionId: string, input: CollaborationCreateInput): Promise<{ sessionId: string; workDir?: string }>
     /** Optional display titles for snapshot members; keyed by session id. */
     titles?(sessionIds: string[]): Promise<Record<string, string>> | Record<string, string>
     /** Names and worker session ids of the Agent Team members this session leads. */
     teamMemberIdentities?(sessionId: string): Promise<string[]> | string[]
+    /** Resolve a session's working directory for concurrency checks when absent from persisted state. */
+    workDir?(sessionId: string): Promise<string | null>
+    /** Resolve the caller session's repository and worktree choices for the delegation review dialog. */
+    workspaceContext?(callerSessionId: string): Promise<SessionDelegationWorkspaceContext | null>
     verifyUserInstruction?(sessionId: string, evidence: SessionUserInstruction): Promise<boolean>
   }
   models?: {
@@ -145,6 +157,7 @@ export function migrateCollaborationStore(value: unknown): Store {
     if (!member || typeof member !== 'object' || member.sessionId !== id || typeof member.rootSessionId !== 'string' ||
       !['queued', 'running', 'idle', 'blocked', 'completed', 'failed', 'stopped'].includes(member.state) ||
       (member.title !== undefined && typeof member.title !== 'string') ||
+      (member.workDir !== undefined && typeof member.workDir !== 'string') ||
       (member.completedAt !== undefined && (typeof member.completedAt !== 'string' || !Number.isFinite(Date.parse(member.completedAt)))) ||
       (member.completionResultId !== undefined && typeof member.completionResultId !== 'string')) throw new Error('Invalid collaboration member')
   }
@@ -161,9 +174,15 @@ export function migrateCollaborationStore(value: unknown): Store {
     members: source.members as Store['members'], messages: source.messages.map(message => ({ ...message, revision: message.revision ?? revision })) as CollaborationMessage[] }
 }
 
+/** Read-only startup cannot declare a blank file healthy or move it during migration. */
+export class BlankCollaborationStateError extends Error {}
+
+function emptyStore(): Store { return { version: 1, revision: 0, members: {}, messages: [] } }
+
 export class SessionCollaborationService {
-  private store: Store = { version: 1, revision: 0, members: {}, messages: [] }
-  private ready: Promise<void>
+  private store: Store = emptyStore()
+  private loading?: Promise<void>
+  private resetBackup?: string
   private tail: Promise<unknown> = Promise.resolve()
   private pumping: Promise<void> | null = null
   private listeners = new Set<() => void>()
@@ -171,10 +190,115 @@ export class SessionCollaborationService {
   private heldCreations = new Set<string>()
   private changeOperations = new Map<string, Promise<void>>()
   private userAdmissions = new Map<string, { token: symbol; previous: { state: CollaborationState; stopped: boolean } }>()
+  private missingDecisionCallers = new Set<string>()
 
-  constructor(private readonly deps: SessionCollaborationDependencies) {
-    this.ready = readFile(deps.statePath, 'utf8').then(text => { this.store = migrateCollaborationStore(JSON.parse(text)) })
-      .catch(error => { if (error?.code !== 'ENOENT') throw error })
+  constructor(private readonly deps: SessionCollaborationDependencies) {}
+
+  get stateResetBackup(): string | undefined { return this.resetBackup }
+
+  private get ready(): Promise<void> { return this.load(false) }
+
+  private load(allowQuarantine: boolean): Promise<void> {
+    return this.loading ??= this.readStore(allowQuarantine).then(store => { this.store = store }, error => {
+      // Concurrent readers share one attempt, but a repaired file must be readable on the next one.
+      this.loading = undefined
+      throw error
+    })
+  }
+
+  private async readStore(allowQuarantine: boolean): Promise<Store> {
+    const path = this.deps.statePath
+    let text: string
+    try { text = await readFile(path, 'utf8') } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return emptyStore()
+      throw error
+    }
+    if (isBlankFileContent(text)) {
+      if (!allowQuarantine) throw new BlankCollaborationStateError('The session collaboration state file contains no data')
+      const backup = `${path}.corrupt-${Date.now()}-${randomUUID()}`
+      await rename(path, backup)
+      this.resetBackup = basename(backup)
+      void diagnosticsService.recordEvent({
+        type: 'session_collaboration_state_reset', severity: 'warn',
+        summary: 'Backed up the empty session collaboration file and reset delegation state',
+        details: { backup: this.resetBackup },
+      })
+      return emptyStore() // As with ENOENT, only the next mutation needs to create a file.
+    }
+    let parsed: unknown
+    try { parsed = JSON.parse(stripBOM(text)) } catch {
+      throw new Error('Cannot read session-collaboration/state.json. Back up and repair the file; its contents have not been changed.')
+    }
+    return migrateCollaborationStore(parsed)
+  }
+
+  /** Startup reads decisions without recovering, persisting or dispatching work. */
+  loadForPowerActivity(): Promise<void> { return this.initialize(false) }
+
+  /** Normal host access owns recovery, before accepting new work. Never clears persisted Stop fences. */
+  recover(): Promise<void> { return this.initialize(true) }
+
+  private async initialize(recover: boolean): Promise<void> {
+    const load = this.load(recover)
+    await load
+    try {
+      const callers = [...new Set(Object.values(this.store.batches ?? {})
+        .filter(batch => ['review', 'failed', 'launching'].includes(batch.state)).map(batch => batch.callerSessionId))]
+      const missing = await Promise.all(callers.map(async id =>
+        !await (this.deps.sessions.existsForPower?.(id) ?? this.deps.sessions.exists(id)) ? id : null))
+      this.missingDecisionCallers = new Set(missing.filter((id): id is string => id !== null))
+      if (recover) await this.pauseInterruptedWork()
+    } catch (error) {
+      // Parsing alone is not a successful startup. Retry the on-disk snapshot, not this partial one.
+      if (this.loading === load) this.loading = undefined
+      throw error
+    }
+  }
+
+  private pausesOnRecovery(member: CollaborationMember): boolean {
+    return ['running', 'queued', 'blocked'].includes(member.state)
+      || this.store.messages.some(message => message.targetSessionId === member.sessionId && (message.status === 'queued' || message.status === 'accepted'))
+  }
+
+  hasPendingPowerDecisions(beforeRecovery = false): boolean {
+    return Object.values(this.store.batches ?? {}).some(batch => {
+      // Recovery turns interrupted launches into retry decisions. Model-change
+      // failures, in contrast, are terminal notices with no confirm/retry action.
+      if (batch.state !== 'review' && batch.state !== 'failed' && !(beforeRecovery && batch.state === 'launching')) return false
+      const caller = this.store.members[batch.callerSessionId]
+      return !!caller && !caller.stopped && !this.missingDecisionCallers.has(batch.callerSessionId)
+        && !(beforeRecovery && this.pausesOnRecovery(caller))
+        && (this.store.stopEpochs?.[caller.rootSessionId] ?? 0) === batch.stopEpoch
+    })
+  }
+
+  hasPendingPowerWork(): boolean {
+    return this.pumping !== null || this.userAdmissions.size > 0 || this.changeOperations.size > 0
+      || this.hasPendingPowerDecisions()
+      || Object.values(this.store.batches ?? {}).some(batch => batch.state === 'launching')
+      || Object.values(this.store.modelChanges ?? {}).some(change => change.state === 'pending' || change.state === 'applying')
+      || this.store.messages.some(message => {
+        const member = this.store.members[message.targetSessionId]
+        return member && !member.stopped && !message.error
+          && (message.status === 'queued' || message.status === 'accepted')
+      })
+  }
+
+  private async persistStore(): Promise<void> {
+    const path = this.deps.statePath
+    await mkdir(dirname(path), { recursive: true })
+    const temporary = `${path}.${randomUUID()}.tmp`
+    const file = await open(temporary, 'wx', 0o600)
+    try {
+      try {
+        await file.writeFile(JSON.stringify(this.store))
+        await file.sync()
+      } finally { await file.close() }
+      await rename(temporary, path)
+    } catch (error) {
+      await unlink(temporary).catch(() => {})
+      throw error
+    }
   }
 
   private async mutate<T>(fn: () => T): Promise<T> {
@@ -185,15 +309,13 @@ export class SessionCollaborationService {
       try {
         const result = fn()
         if (JSON.stringify(previous) === JSON.stringify(this.store)) return structuredClone(result)
+        powerActivityClock.changed()
         this.store.revision++
         const previousMessages = new Map(previous.messages.map(message => [message.id, JSON.stringify(message)]))
         for (const message of this.store.messages) {
           if (previousMessages.get(message.id) !== JSON.stringify(message)) message.revision = this.store.revision
         }
-        await mkdir(dirname(this.deps.statePath), { recursive: true })
-        const temporary = `${this.deps.statePath}.${randomUUID()}.tmp`
-        await writeFile(temporary, JSON.stringify(this.store), { mode: 0o600 })
-        await rename(temporary, this.deps.statePath)
+        await this.persistStore()
         for (const listener of this.listeners) listener()
         return structuredClone(result)
       } catch (error) { this.store = previous; this.userAdmissions = previousAdmissions; throw error }
@@ -222,14 +344,28 @@ export class SessionCollaborationService {
 
   async getModels(): Promise<SessionModelOption[]> { return this.deps.models?.list() ?? [] }
 
-  async getMemberRuntimes(callerSessionId: string): Promise<Array<{ sessionId: string; runtime?: SessionRuntimeSelection; state: CollaborationState; paused: boolean; error?: string }>> {
+  async getWorkspaceContext(callerSessionId: string): Promise<SessionDelegationWorkspaceContext | null> {
+    if (!this.deps.sessions.workspaceContext) return null
+    try {
+      return await this.deps.sessions.workspaceContext(callerSessionId)
+    } catch {
+      return null
+    }
+  }
+
+  async getMemberRuntimes(callerSessionId: string): Promise<Array<{ sessionId: string; runtime?: SessionRuntimeSelection; state: CollaborationState; paused: boolean; workDir?: string; error?: string }>> {
     const snapshot = await this.groupStatus(callerSessionId)
     return Promise.all(snapshot.members.filter(member => member.parentSessionId !== null).map(async member => {
+      const workDir = member.workDir ?? (
+        !member.stopped && ['queued', 'running', 'blocked'].includes(member.state) && this.deps.sessions.workDir
+          ? (await this.deps.sessions.workDir(member.sessionId).catch(() => null)) ?? undefined
+          : undefined
+      )
       try {
         const runtime = this.deps.models ? await this.deps.models.parentRuntime(member.sessionId) : member.runtime
-        return { sessionId: member.sessionId, runtime, state: member.state, paused: member.stopped }
+        return { sessionId: member.sessionId, runtime, state: member.state, paused: member.stopped, ...(workDir ? { workDir } : {}) }
       } catch (cause) {
-        return { sessionId: member.sessionId, runtime: member.runtime, state: member.state, paused: member.stopped, error: cause instanceof Error ? cause.message : String(cause) }
+        return { sessionId: member.sessionId, runtime: member.runtime, state: member.state, paused: member.stopped, ...(workDir ? { workDir } : {}), error: cause instanceof Error ? cause.message : String(cause) }
       }
     }))
   }
@@ -255,6 +391,7 @@ export class SessionCollaborationService {
   async propose(callerSessionId: string, input: SessionDelegationInput): Promise<SessionDelegationBatch> {
     if (!input.requestId?.trim() || !Array.isArray(input.sessions) || input.sessions.length < 1 || input.sessions.length > 8 || input.sessions.some(item => !item.prompt?.trim())) throw ApiError.badRequest('A requestId and between one and eight tasks are required')
     if (!await this.deps.sessions.exists(callerSessionId)) throw ApiError.notFound('Caller session not found')
+    this.missingDecisionCallers.delete(callerSessionId)
     const id = `${callerSessionId}:${input.requestId}`
     await this.ready; await this.tail
     const previous = this.store.batches?.[id]
@@ -280,7 +417,7 @@ export class SessionCollaborationService {
         ? await this.deps.sessions.verifyUserInstruction(callerSessionId, item.userInstruction).catch(() => false) : false
       if (!verified || !runtime || (!item.runtime && !item.model)) explicit = false
       else explicitIds.add(item.id ?? String(index + 1))
-      return { id: item.id ?? String(index + 1), title: item.title, prompt: item.prompt, workDir: item.workDir, runtime, ...(error ? { error } : {}) }
+      return { id: item.id ?? String(index + 1), title: item.title, prompt: item.prompt, workDir: item.workDir, ...(item.worktreeMode !== undefined ? { worktreeMode: item.worktreeMode } : {}), runtime, ...(error ? { error } : {}) }
     }))
     if (new Set(sessions.map(item => item.id)).size !== sessions.length) throw ApiError.badRequest('Task ids must be unique')
     const batch = await this.mutate(() => {
@@ -299,7 +436,7 @@ export class SessionCollaborationService {
       if (!explicitIds.has(entry.id) || entry.sessionId || !entry.runtime) continue
       try {
         const runtime = await this.deps.models!.validate(entry.runtime)
-        const created = await this.create(callerSessionId, { requestId: `batch:${input.requestId}:${entry.id}`, title: entry.title, prompt: entry.prompt, workDir: entry.workDir, runtime, model: runtime.modelId, providerId: runtime.providerId }, { id, stopEpoch: batch.stopEpoch })
+        const created = await this.create(callerSessionId, { requestId: `batch:${input.requestId}:${entry.id}`, title: entry.title, prompt: entry.prompt, workDir: entry.workDir, worktreeMode: entry.worktreeMode, runtime, model: runtime.modelId, providerId: runtime.providerId }, { id, stopEpoch: batch.stopEpoch })
         await this.mutate(() => {
           const current = this.batch(callerSessionId, id)
           const target = current.sessions.find(item => item.id === entry.id)!
@@ -312,16 +449,43 @@ export class SessionCollaborationService {
     return (await this.listBatches(callerSessionId)).find(item => item.id === id)!
   }
 
-  async updateBatch(callerSessionId: string, id: string, revision: number, selections: Array<{ id: string; runtime: SessionRuntimeSelection }>): Promise<SessionDelegationBatch> {
-    if (!this.deps.models) throw ApiError.conflict('Model selection is unavailable')
-    const resolved = await Promise.all(selections.map(async item => ({ ...item, runtime: await this.deps.models!.validate(item.runtime) })))
+  async updateBatch(callerSessionId: string, id: string, revision: number, selections: SessionDelegationUpdateSelection[]): Promise<SessionDelegationBatch> {
+    if (!Array.isArray(selections) || selections.length === 0) throw ApiError.badRequest('At least one task update is required')
+    if (selections.some(item => item.runtime !== undefined) && !this.deps.models) throw ApiError.conflict('Model selection is unavailable')
+    const resolved = await Promise.all(selections.map(async item => {
+      if (item.worktreeMode !== undefined && item.worktreeMode !== 'direct' && item.worktreeMode !== 'new') {
+        throw ApiError.badRequest('Invalid worktreeMode')
+      }
+      if (item.workDir !== undefined && item.workDir !== null && (typeof item.workDir !== 'string' || !item.workDir.trim())) {
+        throw ApiError.badRequest('workDir must be a nonempty string or null')
+      }
+      if (item.runtime === undefined && item.workDir === undefined && item.worktreeMode === undefined) {
+        throw ApiError.badRequest('At least one of runtime, workDir, or worktreeMode is required')
+      }
+      return {
+        ...item,
+        ...(item.runtime !== undefined ? { runtime: await this.deps.models!.validate(item.runtime) } : {}),
+        ...(typeof item.workDir === 'string' ? { workDir: item.workDir.trim() } : {}),
+      }
+    }))
     await this.mutate(() => {
       const batch = this.batch(callerSessionId, id, revision)
       if (batch.state !== 'review' && batch.state !== 'failed') throw ApiError.conflict('This batch cannot be edited')
       for (const item of resolved) {
         const entry = batch.sessions.find(entry => entry.id === item.id)
         if (!entry || entry.launched) throw ApiError.conflict('Task is unavailable or already launched')
-        entry.runtime = item.runtime; delete entry.error
+        if (item.workDir !== undefined || item.worktreeMode !== undefined) {
+          const nextWorkDir = item.workDir === undefined ? entry.workDir : (item.workDir === null ? undefined : item.workDir)
+          const nextWorktreeMode = item.worktreeMode === undefined ? entry.worktreeMode : item.worktreeMode
+          if (entry.sessionId && (nextWorkDir !== entry.workDir || (nextWorktreeMode ?? 'direct') !== (entry.worktreeMode ?? 'direct'))) {
+            throw ApiError.conflict('Workspace cannot be changed after the session has been created')
+          }
+          if (item.workDir === null) delete entry.workDir
+          else if (item.workDir !== undefined) entry.workDir = item.workDir
+          if (item.worktreeMode !== undefined) entry.worktreeMode = item.worktreeMode
+        }
+        if (item.runtime !== undefined) entry.runtime = item.runtime
+        delete entry.error
       }
       batch.state = 'review'; batch.revision++; delete batch.error
     })
@@ -391,7 +555,7 @@ export class SessionCollaborationService {
         })
         this.heldCreations.add(`${callerSessionId}:${requestId}`)
         try {
-          const created = await this.create(callerSessionId, { requestId, title: entry.title, prompt: entry.prompt, workDir: entry.workDir, model: runtime.modelId, providerId: runtime.providerId, runtime }, { id, stopEpoch: snapshot.stopEpoch })
+          const created = await this.create(callerSessionId, { requestId, title: entry.title, prompt: entry.prompt, workDir: entry.workDir, worktreeMode: entry.worktreeMode, model: runtime.modelId, providerId: runtime.providerId, runtime }, { id, stopEpoch: snapshot.stopEpoch })
           await this.mutate(() => { const target = this.batch(callerSessionId, id).sessions.find(item => item.id === entry.id)!; target.sessionId = created.sessionId; target.messageId = created.messageId })
         } finally { this.heldCreations.delete(`${callerSessionId}:${requestId}`) }
       }
@@ -533,24 +697,24 @@ export class SessionCollaborationService {
     }
   }
 
-  async list(options: { query?: string; limit?: number; offset?: number; signal?: AbortSignal } = {}): Promise<unknown> {
+  async list(options: { query?: string; limit?: number; offset?: number; signal?: AbortSignal } = {}): Promise<{ sessions: Array<Record<string, unknown> & { state: CollaborationState }> }> {
     options.signal?.throwIfAborted()
-    const result = await this.deps.sessions.list({ ...options, limit: Math.min(100, Math.max(1, options.limit ?? 30)), offset: Math.max(0, options.offset ?? 0) })
+    const page = await this.deps.sessions.list({ ...options, limit: Math.min(100, Math.max(1, options.limit ?? 30)), offset: Math.max(0, options.offset ?? 0) }) as { sessions: Array<Record<string, unknown>> }
+    await this.ready
+    await this.tail
     options.signal?.throwIfAborted()
-    return result
+    return { ...page, sessions: page.sessions.map(session => ({
+      ...session, state: this.store.members[String(session.sessionId ?? session.id)]?.state ?? 'idle',
+    })) }
   }
 
   async candidates(query?: string, signal?: AbortSignal): Promise<{ sessions: Array<{ sessionId: string; title: string; cwd: string; status: string; updatedAt: string }> }> {
-    const result = await this.list({ query, signal }) as { sessions?: Array<Record<string, unknown>> }
-    await this.ready
-    await this.tail
+    const { sessions } = await this.list({ query, signal })
     signal?.throwIfAborted()
-    // Suggestions need only a status lookup for the returned page, not a clone
-    // of every collaboration message and member in the application.
-    return { sessions: (result.sessions ?? []).map(session => ({
+    return { sessions: sessions.map(session => ({
       sessionId: String(session.sessionId ?? session.id), title: String(session.title ?? ''),
       cwd: String(session.cwd ?? session.workDir ?? session.projectPath ?? ''),
-      status: this.store.members[String(session.sessionId ?? session.id)]?.state ?? 'idle',
+      status: session.state,
       updatedAt: String(session.updatedAt ?? session.modifiedAt ?? ''),
     })) }
   }
@@ -679,6 +843,7 @@ export class SessionCollaborationService {
       const parent = this.ensureMember(callerSessionId)
       const member = this.ensureMember(created.sessionId, parent.rootSessionId, callerSessionId)
       member.title = collaborationSessionTitle(input)
+      if (created.workDir) member.workDir = created.workDir
       if (input.runtime) member.runtime = input.runtime
       // Stop may arrive while workspace/session creation awaits. Keep the
       // independently created session visible, but do not launch stale work.
@@ -697,7 +862,7 @@ export class SessionCollaborationService {
     return this.describeCreation({ ...created, messageId: message.id, title: collaborationSessionTitle(input) })
   }
 
-  async send(callerSessionId: string, targetSessionId: string, content: string, messageId?: string): Promise<CollaborationMessage> {
+  async send(callerSessionId: string, targetSessionId: string, content: string, messageId?: string): Promise<CollaborationMessage & { targetState: CollaborationState }> {
     if (!content?.trim()) throw ApiError.badRequest('content is required')
     if (callerSessionId === targetSessionId) throw ApiError.badRequest('A session cannot send a message to itself')
     if (!await this.deps.sessions.exists(targetSessionId)) throw ApiError.notFound('Target session not found')
@@ -709,7 +874,11 @@ export class SessionCollaborationService {
       return message
     })
     await this.pump()
-    return (await this.status()).messages.find(item => item.id === message.id)!
+    await this.tail
+    return structuredClone({
+      ...this.store.messages.find(item => item.id === message.id)!,
+      targetState: this.store.members[targetSessionId]!.state,
+    })
   }
 
   async status(sessionIds?: string[]): Promise<CollaborationSnapshot> {
@@ -837,6 +1006,33 @@ export class SessionCollaborationService {
     for (const listener of this.listeners) listener()
   }
 
+  private fenceDeletedSession(sessionId: string): void {
+    this.userAdmissions.delete(sessionId)
+    const member = this.store.members[sessionId]
+    if (member) { member.stopped = true; member.state = 'stopped' }
+    for (const batch of Object.values(this.store.batches ?? {})) {
+      if (batch.callerSessionId === sessionId && (batch.state === 'review' || batch.state === 'failed')) {
+        batch.state = 'cancelled'; batch.revision++
+      }
+    }
+    for (const change of Object.values(this.store.modelChanges ?? {})) {
+      if (change.state === 'pending' && (change.callerSessionId === sessionId || change.selections.some(item => item.sessionId === sessionId))) {
+        change.state = 'cancelled'; change.revision++
+      }
+    }
+    for (const message of this.store.messages) {
+      if (message.targetSessionId === sessionId && (message.status === 'queued' || message.status === 'accepted')) message.status = 'cancelled'
+    }
+  }
+
+  /** Deletion is permanent; an unreachable allocation card cannot await approval. */
+  async onDeleted(sessionId: string): Promise<void> {
+    this.userInputs.set(sessionId, (this.userInputs.get(sessionId) ?? 0) + 1)
+    this.missingDecisionCallers.add(sessionId)
+    powerActivityClock.changed()
+    await this.mutate(() => this.fenceDeletedSession(sessionId))
+  }
+
   async stopGroup(sessionId: string): Promise<void> {
     const ids = await this.mutate(() => {
       const root = this.ensureMember(sessionId).rootSessionId
@@ -950,11 +1146,10 @@ export class SessionCollaborationService {
     await this.pump()
   }
 
-  /** Call once during host startup, before accepting new work. Never clears persisted Stop fences. */
-  async recover(): Promise<void> {
+  private async pauseInterruptedWork(): Promise<void> {
     await this.mutate(() => {
       for (const member of Object.values(this.store.members)) {
-        if (member.state === 'running' || member.state === 'queued' || member.state === 'blocked' || this.store.messages.some(message => message.targetSessionId === member.sessionId && (message.status === 'queued' || message.status === 'accepted'))) {
+        if (this.pausesOnRecovery(member)) {
           member.state = 'stopped'
           member.stopped = true
         }
@@ -962,6 +1157,7 @@ export class SessionCollaborationService {
       for (const message of this.store.messages) if (message.status === 'accepted') message.status = 'queued'
       for (const batch of Object.values(this.store.batches ?? {})) if (batch.state === 'launching') { batch.state = 'failed'; batch.revision++; batch.error = 'Startup was interrupted; review before retrying' }
       for (const change of Object.values(this.store.modelChanges ?? {})) if (change.state === 'applying' || change.state === 'pending') { change.state = 'failed'; change.revision++; change.error = 'Runtime change was interrupted; sessions remain paused' }
+      for (const sessionId of this.missingDecisionCallers) this.fenceDeletedSession(sessionId)
     })
   }
 

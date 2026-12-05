@@ -1,5 +1,13 @@
 import { api, type ApiRequestOptions } from '@/api/client'
-import type { SessionDelegationBatch, SessionModelChange, SessionModelChangeInput, SessionModelChoice, SessionRuntimeSelection } from '../../../src/shared/sessionDelegation'
+import type {
+  SessionDelegationBatch,
+  SessionDelegationUpdateSelection,
+  SessionDelegationWorkspaceContext,
+  SessionModelChange,
+  SessionModelChangeInput,
+  SessionModelChoice,
+  SessionRuntimeSelection,
+} from '../../../src/shared/sessionDelegation'
 
 export type SessionCandidate = {
   sessionId: string
@@ -12,8 +20,11 @@ export type SessionCandidate = {
 export type SessionDelegationSnapshot = {
   batches: SessionDelegationBatch[]
   models: SessionModelChoice[]
-  sessions?: Array<{ sessionId: string; runtime?: SessionRuntimeSelection; state: string; paused: boolean; error?: string }>
+  sessions?: Array<{ sessionId: string; runtime?: SessionRuntimeSelection; state: string; paused: boolean; workDir?: string; error?: string }>
   changes: SessionModelChange[]
+  /** Backup filename identifying a confirmed reset of the shared delegation state. */
+  stateResetBackup?: string
+  workspace?: SessionDelegationWorkspaceContext
 }
 const base = (sessionId: string) => `/api/session-collaboration/${encodeURIComponent(sessionId)}`
 export const sessionCollaborationApi = {
@@ -21,7 +32,7 @@ export const sessionCollaborationApi = {
   get(sessionId: string) {
     return api.get<SessionDelegationSnapshot>(`${base(sessionId)}/delegation`)
   },
-  update(sessionId: string, batch: SessionDelegationBatch, selections: Array<{ id: string; runtime: SessionRuntimeSelection }>) {
+  update(sessionId: string, batch: SessionDelegationBatch, selections: SessionDelegationUpdateSelection[]) {
     return api.post<SessionDelegationBatch>(`${base(sessionId)}/batches/${encodeURIComponent(batch.id)}/update`, { expectedRevision: batch.revision, selections })
   },
   act(sessionId: string, batch: SessionDelegationBatch, action: 'confirm' | 'cancel') {

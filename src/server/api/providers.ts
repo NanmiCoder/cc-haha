@@ -7,6 +7,8 @@
  *                                           (?providerId=<id>: only that provider's own auth)
  * GET    /api/providers/settings          — read cc-haha managed settings.json
  * GET    /api/providers/cc-switch/scan    — scan a local cc-switch install
+ * GET    /api/providers/magpie            — the local Magpie gateway's state and catalog
+ * POST   /api/providers/magpie/open       — open the Magpie app (macOS)
  * POST   /api/providers                  — add a provider
  * POST   /api/providers/cc-switch/import  — import scanned cc-switch providers
  * POST   /api/providers/models            — list upstream models for a config
@@ -23,10 +25,13 @@
 
 import { z } from 'zod'
 import { ProviderService } from '../services/providerService.js'
+import { openMagpieApp } from '../services/magpieGateway.js'
 import { PROVIDER_PRESETS } from '../config/providerPresets.js'
 import {
+  ApiFormatSchema,
   CreateProviderSchema,
   DEEPSEEK_ACCOUNT_PROVIDER_ID,
+  ModelContextWindowsSchema,
   ModelMappingSchema,
   ProviderProxyConfigSchema,
   UpdateProviderSchema,
@@ -41,6 +46,18 @@ import {
   toCcSwitchScanResult,
 } from '../services/ccSwitchImport.js'
 import { fetchProviderModels } from '../services/providerModelCatalog.js'
+import {
+  ANTIGRAVITY_PROVIDER_ID,
+  AntigravityError,
+  cancelAntigravityLogin,
+  checkAntigravityUpdate,
+  completeAntigravityLogin,
+  discoverAntigravity,
+  getAntigravityStatus,
+  logoutAntigravity,
+  startAntigravityLogin,
+  updateAntigravityCli,
+} from '../services/antigravityAcp.js'
 
 const providerService = new ProviderService()
 
@@ -50,20 +67,56 @@ const CcSwitchImportSchema = z.object({
 
 const FetchProviderModelsSchema = z.object({
   baseUrl: z.string().min(1),
-  apiKey: z.string().min(1),
+  apiKey: z.string(),
+  apiFormat: ApiFormatSchema.optional(),
   isFullUrl: z.boolean().optional(),
   proxy: ProviderProxyConfigSchema.optional(),
   // `modelsUrl` is deliberately NOT accepted over HTTP. The service still
   // supports the override for internal callers, but exposing a free-form
   // endpoint on an authenticated route only widens the request surface — no
   // client sends it.
+}).superRefine((data, ctx) => {
+  if (
+    data.apiKey.length === 0 &&
+    data.apiFormat !== 'google_vertex' &&
+    data.apiFormat !== 'bedrock_converse'
+  ) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['apiKey'],
+      message: 'API key is required',
+    })
+  }
 })
 
 const OfficialProviderModelsUpdateSchema = z.object({
   models: ModelMappingSchema.extend({
     main: z.string().trim().min(1),
   }),
+  // Omitted keeps the saved overrides; `{}` clears them.
+  modelContextWindows: ModelContextWindowsSchema.optional(),
 })
+
+const AntigravityLoginCompleteSchema = z.object({
+  flowId: z.string().trim().min(1),
+  code: z.string().trim().min(1),
+})
+
+function mapAntigravityApiError(error: unknown): never {
+  if (error instanceof AntigravityError) {
+    switch (error.code) {
+      case 'ANTIGRAVITY_LOGIN_INVALID_CODE':
+      case 'ANTIGRAVITY_NOT_INSTALLED':
+      case 'ANTIGRAVITY_UNSUPPORTED':
+        throw new ApiError(400, error.message, error.code)
+      case 'ANTIGRAVITY_LOGIN_FLOW_EXPIRED':
+        throw new ApiError(409, error.message, error.code)
+      default:
+        throw new ApiError(502, error.message, error.code)
+    }
+  }
+  throw error
+}
 
 export async function handleProvidersApi(
   req: Request,
@@ -84,6 +137,11 @@ export async function handleProvidersApi(
       return await handleFetchModels(req)
     }
 
+    // POST /api/providers/import — batch push from a desktop client (deduped)
+    if (id === 'import' && !action && req.method === 'POST') {
+      return await handleBatchProviderImport(req)
+    }
+
     // /api/providers/cc-switch/* — registered before the generic :id handlers
     if (id === 'cc-switch') {
       if (action === 'scan') {
@@ -97,6 +155,80 @@ export async function handleProvidersApi(
       throw ApiError.notFound(`Unknown cc-switch route: ${action ?? ''}`)
     }
 
+    // /api/providers/magpie — the local gateway, ahead of the generic :id handlers
+    if (id === 'magpie') {
+      if (!action) {
+        if (req.method !== 'GET') throw methodNotAllowed(req.method)
+        return Response.json(await providerService.getMagpieState({ force: url.searchParams.get('refresh') === '1' }))
+      }
+      if (action === 'open') {
+        if (req.method !== 'POST') throw methodNotAllowed(req.method)
+        return Response.json(await openMagpieApp())
+      }
+      throw ApiError.notFound(`Unknown Magpie route: ${action}`)
+    }
+
+    if (id === ANTIGRAVITY_PROVIDER_ID) {
+      const subAction = segments[4]
+      if (action === 'discover' && segments.length === 4) {
+        if (req.method !== 'POST') throw methodNotAllowed(req.method)
+        return Response.json({ antigravity: await discoverAntigravity() })
+      }
+      if (action === 'update-check' && segments.length === 4) {
+        if (req.method !== 'GET') throw methodNotAllowed(req.method)
+        const force = url.searchParams.get('force') === '1'
+        return Response.json({ updateCheck: await checkAntigravityUpdate({ force }) })
+      }
+      if (action === 'update' && segments.length === 4) {
+        if (req.method !== 'POST') throw methodNotAllowed(req.method)
+        try {
+          return Response.json(await updateAntigravityCli())
+        } catch (error) {
+          mapAntigravityApiError(error)
+        }
+      }
+      if (action === 'login' && segments.length === 5) {
+        if (req.method !== 'POST') throw methodNotAllowed(req.method)
+        if (subAction === 'start') {
+          try {
+            return Response.json(await startAntigravityLogin())
+          } catch (error) {
+            mapAntigravityApiError(error)
+          }
+        }
+        if (subAction === 'complete') {
+          const parsed = AntigravityLoginCompleteSchema.safeParse(await parseJsonBody(req))
+          if (!parsed.success) {
+            throw ApiError.badRequest(parsed.error.issues.map((issue) => issue.message).join('; '))
+          }
+          try {
+            return Response.json(await completeAntigravityLogin(parsed.data.flowId, parsed.data.code))
+          } catch (error) {
+            mapAntigravityApiError(error)
+          }
+        }
+        if (subAction === 'cancel') {
+          let flowId: string | undefined
+          try {
+            const body = await req.json()
+            if (body && typeof body === 'object' && typeof (body as Record<string, unknown>).flowId === 'string') {
+              flowId = (body as Record<string, unknown>).flowId as string
+            }
+          } catch { /* empty body cancels any active flow */ }
+          return Response.json(cancelAntigravityLogin(flowId))
+        }
+      }
+      if (action === 'logout' && segments.length === 4) {
+        if (req.method !== 'POST') throw methodNotAllowed(req.method)
+        try {
+          return Response.json({ antigravity: await logoutAntigravity() })
+        } catch (error) {
+          mapAntigravityApiError(error)
+        }
+      }
+      throw ApiError.notFound('Unknown Antigravity route')
+    }
+
     // GET /api/providers/presets
     // Carries retired presets too (flagged `deprecated`), so a consumer resolving a saved
     // provider's presetId still finds it. Filter on `deprecated` to build add-provider choices.
@@ -106,7 +238,18 @@ export async function handleProvidersApi(
 
     // GET /api/providers/auth-status[?providerId=<id>]
     if (id === 'auth-status' && req.method === 'GET') {
-      const status = await providerService.checkAuthStatus(readAuthStatusProviderId(url))
+      const providerId = readAuthStatusProviderId(url)
+      if (providerId === ANTIGRAVITY_PROVIDER_ID) {
+        const { status } = getAntigravityStatus()
+        return Response.json({
+          hasAuth: status === 'ready',
+          source: 'none',
+          activeProvider: 'Antigravity',
+          antigravityStatus: status,
+          localAgentStatus: status,
+        })
+      }
+      const status = await providerService.checkAuthStatus(providerId)
       return Response.json(status)
     }
 
@@ -117,7 +260,11 @@ export async function handleProvidersApi(
       }
       if (req.method === 'PUT') {
         const body = await parseJsonBody(req)
-        await providerService.updateManagedSettings(body)
+        const expectedActiveProviderId = url.searchParams.get('expectedActiveProviderId')
+        if (expectedActiveProviderId !== null && !expectedActiveProviderId.trim()) {
+          throw ApiError.badRequest('expectedActiveProviderId must not be empty')
+        }
+        await providerService.updateManagedSettings(body, expectedActiveProviderId ?? undefined)
         return Response.json({ ok: true })
       }
       throw methodNotAllowed(req.method)
@@ -143,7 +290,13 @@ export async function handleProvidersApi(
         // picker shows its alias rows like one, from the mapping the user saved.
         const deepSeekAccountModels =
           await providerService.getOfficialProviderModels(DEEPSEEK_ACCOUNT_PROVIDER_ID)
-        return Response.json({ providers, activeId, providerOrder, deepSeekAccountModels })
+        return Response.json({
+          providers,
+          activeId,
+          providerOrder,
+          deepSeekAccountModels,
+          antigravity: getAntigravityStatus(),
+        })
       }
       if (req.method === 'POST') {
         return await handleCreate(req)
@@ -162,15 +315,21 @@ export async function handleProvidersApi(
     if (action === 'models') {
       if (req.method === 'GET') {
         const models = await providerService.getOfficialProviderModels(id)
-        return Response.json({ models })
+        const modelContextWindows = await providerService.getOfficialProviderContextWindows(id)
+        return Response.json({ models, modelContextWindows })
       }
       if (req.method === 'PUT') {
         const parsed = OfficialProviderModelsUpdateSchema.safeParse(await parseJsonBody(req))
         if (!parsed.success) {
           throw ApiError.badRequest(parsed.error.issues.map((issue) => issue.message).join('; '))
         }
-        const models = await providerService.updateOfficialProviderModels(id, parsed.data.models)
-        return Response.json({ models })
+        const models = await providerService.updateOfficialProviderModels(
+          id,
+          parsed.data.models,
+          { modelContextWindows: parsed.data.modelContextWindows },
+        )
+        const modelContextWindows = await providerService.getOfficialProviderContextWindows(id)
+        return Response.json({ models, modelContextWindows })
       }
       throw methodNotAllowed(req.method)
     }
@@ -276,6 +435,122 @@ async function handleCcSwitchImport(req: Request): Promise<Response> {
     const { inputs, skipped } = resolveCcSwitchImports(scan, input.sourceIds)
     const imported = await providerService.importProviders(inputs)
     return Response.json({ imported, skipped })
+  } catch (err) {
+    if (err instanceof z.ZodError) throw ApiError.badRequest(err.issues.map((i) => i.message).join('; '))
+    throw err
+  }
+}
+
+const BatchProviderImportEnvelopeSchema = z.object({
+  providers: z.array(z.unknown()).min(1).max(100),
+  activateFirst: z.boolean().optional(),
+  stripLocalProxy: z.boolean().optional(),
+})
+
+function isLocalOrPrivateProxyUrl(rawUrl: string | undefined): boolean {
+  if (!rawUrl?.trim()) return false
+  try {
+    const host = new URL(rawUrl.trim()).hostname.replace(/^\[/, '').replace(/\]$/, '').toLowerCase()
+    if (
+      host === 'localhost' ||
+      host === '::1' ||
+      host === '127.0.0.1' ||
+      host.startsWith('127.') ||
+      host.endsWith('.local') ||
+      host.startsWith('10.') ||
+      host.startsWith('192.168.') ||
+      host.startsWith('fc') ||
+      host.startsWith('fd') ||
+      host.startsWith('fe80:')
+    ) {
+      return true
+    }
+    const parts = host.split('.')
+    if (parts.length === 4) {
+      const first = Number(parts[0])
+      const second = Number(parts[1])
+      if (first === 172 && second >= 16 && second <= 31) return true
+    }
+    return false
+  } catch {
+    return false
+  }
+}
+
+function normalizeProviderUrlKey(url: string): string {
+  return url.trim().replace(/\/+$/, '').toLowerCase()
+}
+
+async function handleBatchProviderImport(req: Request): Promise<Response> {
+  const body = await parseJsonBody(req)
+  try {
+    const parsed = BatchProviderImportEnvelopeSchema.parse(body)
+    const { providers: existing, activeId } = await providerService.listProviders()
+
+    const existingUrlNames = new Set(
+      existing.map((p) => `${normalizeProviderUrlKey(p.baseUrl)}::${p.name.trim().toLowerCase()}`),
+    )
+    const existingUrlKeys = new Set(
+      existing
+        .filter((p) => p.apiKey.trim().length > 0)
+        .map((p) => `${normalizeProviderUrlKey(p.baseUrl)}::${p.apiKey.trim()}`),
+    )
+
+    const toImport: Array<z.infer<typeof CreateProviderSchema>> = []
+    const skipped: Array<{ name: string; reason: string }> = []
+    const failed: Array<{ name: string; reason: string }> = []
+
+    for (let idx = 0; idx < parsed.providers.length; idx += 1) {
+      const rawCandidate = parsed.providers[idx]
+      const fallbackName =
+        rawCandidate && typeof rawCandidate === 'object' && typeof (rawCandidate as Record<string, unknown>).name === 'string'
+          ? String((rawCandidate as Record<string, unknown>).name).trim() || `provider#${idx + 1}`
+          : `provider#${idx + 1}`
+
+      const validated = CreateProviderSchema.safeParse(rawCandidate)
+      if (!validated.success) {
+        failed.push({
+          name: fallbackName,
+          reason: validated.error.issues.map((i) => `${i.path.join('.') || 'provider'}: ${i.message}`).join('; '),
+        })
+        continue
+      }
+
+      const candidate = validated.data
+      const normalizedUrl = normalizeProviderUrlKey(candidate.baseUrl)
+      const urlNameKey = `${normalizedUrl}::${candidate.name.trim().toLowerCase()}`
+      const urlApiKey = candidate.apiKey.trim() ? `${normalizedUrl}::${candidate.apiKey.trim()}` : null
+
+      if (existingUrlNames.has(urlNameKey) || (urlApiKey && existingUrlKeys.has(urlApiKey))) {
+        skipped.push({ name: candidate.name, reason: 'duplicate' })
+        continue
+      }
+
+      const sanitized =
+        parsed.stripLocalProxy !== false &&
+        candidate.proxy?.mode === 'manual' &&
+        isLocalOrPrivateProxyUrl(candidate.proxy.url)
+          ? { ...candidate, proxy: { mode: 'follow_global' as const } }
+          : candidate
+
+      existingUrlNames.add(urlNameKey)
+      if (urlApiKey) existingUrlKeys.add(urlApiKey)
+      toImport.push(sanitized)
+    }
+
+    const imported = toImport.length > 0 ? await providerService.importProviders(toImport) : []
+    let activatedProviderId: string | null = activeId
+    if (parsed.activateFirst && !activeId && imported[0]) {
+      await providerService.activateProvider(imported[0].id)
+      activatedProviderId = imported[0].id
+    }
+
+    return Response.json({
+      imported,
+      skipped,
+      failed,
+      activeProviderId: activatedProviderId,
+    }, { status: imported.length > 0 ? 201 : 200 })
   } catch (err) {
     if (err instanceof z.ZodError) throw ApiError.badRequest(err.issues.map((i) => i.message).join('; '))
     throw err

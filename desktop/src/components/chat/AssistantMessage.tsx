@@ -14,17 +14,31 @@ import { InlineImageGallery } from './InlineImageGallery'
 import { InlineVideoGallery } from './InlineVideoGallery'
 import { AssistantOutputTargetCard } from './AssistantOutputTargetCard'
 import { openPreviewLink } from '../../lib/openPreviewLink'
-import { extractAssistantOutputTargets, type TurnOutputEvidence } from '../../lib/assistantOutputTargets'
+import {
+  collectAssistantOutputMentions,
+  extractMarkdownAudioSources,
+  resolveAssistantOutputMentions,
+  selectAssistantOutputTargets,
+  type TurnOutputEvidence,
+} from '@/lib/assistantOutputTargets'
 import { resolveAssistantFileHref } from '@/lib/assistantFileContext'
-import { createAssistantMarkdownImageResolver, localPathFromMarkdownImageUrl } from '../../lib/markdownImages'
+import {
+  createAssistantMarkdownAudioResolver,
+  createAssistantMarkdownImageResolver,
+  localPathFromMarkdownImageUrl,
+  normalizeMarkdownImageDestination,
+} from '../../lib/markdownImages'
+import { isAbsoluteLocalPath } from '../../lib/handlePreviewLink'
 import type { MarkdownImageClick } from '../markdown/MarkdownRenderer'
 import { getServerBaseUrl } from '../../lib/desktopRuntime'
 import { isManagedGeneratedImagePath } from '../../lib/attachmentImages'
 import { useWorkspaceContentStore } from '../../stores/workspaceContentStore'
 import { useTranslation, type TranslationKey } from '../../i18n'
 import { useDiskConfirmedTargets } from '../../hooks/useDiskConfirmedTargets'
+import { useWorkspacePathAliases } from '@/hooks/useWorkspacePathAliases'
 import { useTurnWrittenTargets } from '../../hooks/useTurnWrittenTargets'
 import { createWorkspaceFileLinkVerifier } from '../../lib/workspaceFileStats'
+import { getSideChatWorkDir, resolveWorkspaceSessionId } from '@/lib/sideChatSessions'
 import type { PreviewLinkTarget } from '@/lib/previewLinkRouter'
 
 type Props = {
@@ -44,9 +58,30 @@ type Props = {
   isTurnOutputOwner?: boolean
   /** Set only on the last reply of a finished turn: when it ended and how long it took. */
   turnCompletion?: TurnCompletion
+  /** Latest turn keeps its closing action bar visible; earlier turns reveal on hover. */
+  isLatestTurn?: boolean
 }
 
 const MAX_CARDS = 3
+
+function audioPathComparisonKey(raw: string, workDir?: string | null): string | null {
+  const normalized = normalizeMarkdownImageDestination(raw).trim()
+  if (!normalized || /^(?:data:|blob:|https?:)/i.test(normalized)) return null
+  const withoutSuffix = normalized.split('#')[0]!.split('?')[0]!
+  let decoded = withoutSuffix
+  try {
+    decoded = decodeURIComponent(withoutSuffix)
+  } catch {
+    // Keep raw string comparable if percent-escape is malformed.
+  }
+  const slashed = decoded.replaceAll('\\', '/').replace(/^\.\//, '')
+  const unprefixed = /^\/([A-Za-z]:\/)/.test(slashed) ? slashed.slice(1) : slashed
+  const absolute = workDir && !isAbsoluteLocalPath(unprefixed) && !unprefixed.startsWith('~/')
+    ? `${workDir.replaceAll('\\', '/').replace(/\/+$/, '')}/${unprefixed.replace(/^\/+/, '')}`
+    : unprefixed
+  const isWindows = /^[A-Za-z]:\//.test(absolute)
+  return isWindows ? absolute.toLowerCase() : absolute
+}
 
 export const AssistantMessage = memo(function AssistantMessage({
   content,
@@ -59,7 +94,22 @@ export const AssistantMessage = memo(function AssistantMessage({
   turnCompletion,
 }: Props) {
   const t = useTranslation()
-  const workDir = useWorkspaceContentStore((s) => (sessionId ? s.statusBySession[sessionId]?.workDir : undefined))
+  const workspaceSessionId = sessionId ? resolveWorkspaceSessionId(sessionId) : undefined
+  const workDir = useWorkspaceContentStore((s) => (
+    sessionId
+      ? (s.statusBySession[workspaceSessionId!]?.workDir ?? s.statusBySession[sessionId]?.workDir)
+      : undefined
+  )) ?? (sessionId ? getSideChatWorkDir(sessionId) : undefined)
+
+  const mentions = useMemo(() => isStreaming || !workspaceSessionId ? [] : collectAssistantOutputMentions(content, {
+    workDir, includeUnconfirmedNames: true,
+  }), [content, isStreaming, workspaceSessionId, workDir])
+  const mentionedPaths = useMemo(() => mentions.flatMap(({ path }) => path ? [path] : []), [mentions])
+  const { aliases, pending } = useWorkspacePathAliases(workspaceSessionId, workDir, mentionedPaths)
+  const resolvedMentions = useMemo(
+    () => resolveAssistantOutputMentions(mentions, aliases, pending, workDir),
+    [aliases, mentions, pending, workDir],
+  )
 
   const [openWith, setOpenWith] = useState<{ items: OpenWithItem[]; anchor: DOMRect } | null>(null)
   const [viewer, setViewer] = useState<{ images: Array<{ src: string; name: string; path?: string }>; index: number } | null>(null)
@@ -67,21 +117,21 @@ export const AssistantMessage = memo(function AssistantMessage({
   const handleLinkClick = useCallback(
     (href: PreviewLinkTarget, event: ReactMouseEvent<HTMLDivElement>): boolean => {
       if (!sessionId) return false
-      const handled = openPreviewLink(resolveAssistantFileHref(href, content), sessionId)
+      const handled = openPreviewLink(resolveAssistantFileHref(href, content, aliases), sessionId)
       if (handled) event.preventDefault()
       return handled
     },
-    [content, sessionId],
+    [aliases, content, sessionId],
   )
 
   // A reference guessed from a code span or prose links only once its file is
   // known to exist, judged as the click would resolve it — so a name quoted from
   // a commit message never looks openable.
   const fileLinkVerifier = useMemo(
-    () => isStreaming || !sessionId
+    () => isStreaming || !workspaceSessionId
       ? undefined
-      : createWorkspaceFileLinkVerifier(sessionId, (path) => resolveAssistantFileHref(path, content)),
-    [content, isStreaming, sessionId],
+      : createWorkspaceFileLinkVerifier(workspaceSessionId, (path) => resolveAssistantFileHref(path, content, aliases)),
+    [aliases, content, isStreaming, workspaceSessionId],
   )
 
   // Right-clicking a reference in the prose opens the same menu the output cards
@@ -98,7 +148,7 @@ export const AssistantMessage = memo(function AssistantMessage({
       event.preventDefault()
       const anchor = link!.getBoundingClientRect()
       void (async () => {
-        const items = await buildOpenWithMenuItemsForHref(resolveAssistantFileHref(href, content), {
+        const items = await buildOpenWithMenuItemsForHref(resolveAssistantFileHref(href, content, aliases), {
           sessionId,
           workDir,
           // Cast t: useTranslation takes TranslationKey, the builder takes string.
@@ -108,15 +158,38 @@ export const AssistantMessage = memo(function AssistantMessage({
         if (items.length > 0) setOpenWith({ items, anchor })
       })()
     },
-    [content, sessionId, t, workDir],
+    [aliases, content, sessionId, t, workDir],
   )
+
+  const inlineAudioKeys = useMemo(() => {
+    if (isStreaming || !sessionId) return new Set<string>()
+    const keys = new Set<string>()
+    for (const raw of extractMarkdownAudioSources(content)) {
+      const directKey = audioPathComparisonKey(raw, workDir)
+      if (directKey) keys.add(directKey)
+      const trimmed = raw.trim().split('#')[0]!.split('?')[0]!
+      let decoded = trimmed
+      try {
+        decoded = decodeURIComponent(trimmed)
+      } catch {
+        // Keep raw form for alias lookup.
+      }
+      const aliased = aliases.get(raw) ?? aliases.get(decoded)
+      if (aliased) {
+        const aliasedKey = audioPathComparisonKey(aliased, workDir)
+        if (aliasedKey) keys.add(aliasedKey)
+      }
+    }
+    return keys
+  }, [aliases, content, isStreaming, sessionId, workDir])
 
   const extractedTargets = useMemo(
     () =>
       isStreaming || !sessionId
         ? []
-        : // Image/video targets render inline (InlineImageGallery/InlineVideoGallery); never also as a card.
-          extractAssistantOutputTargets(content, {
+        : // Image/video targets render inline (InlineImageGallery/InlineVideoGallery);
+          // inline-embedded audio players (`![...](*.wav)` / `<audio>`) also own their UI.
+          selectAssistantOutputTargets(resolvedMentions, {
             workDir,
             changedFiles: turnChangedFiles,
             includeChangedFileFallback: isTurnOutputOwner,
@@ -125,28 +198,45 @@ export const AssistantMessage = memo(function AssistantMessage({
             // A card says the turn produced the file; until the checkpoint says
             // what could have written one, nothing unproven is.
             outputEvidence: { unlistedWrites: turnOutputEvidence?.unlistedWrites ?? false },
-          }).filter(
-            (target) => target.kind !== 'image' && target.kind !== 'video',
-          ),
-    [content, isStreaming, isTurnOutputOwner, sessionId, workDir, turnChangedFiles, turnOutputEvidence?.unlistedWrites],
+          }).filter((target) => {
+            if (target.kind === 'image' || target.kind === 'video') return false
+            if (inlineAudioKeys.size > 0 && target.kind === 'file') {
+              const key = audioPathComparisonKey(target.normalizedPath ?? target.href, workDir)
+              if (key && inlineAudioKeys.has(key)) return false
+            }
+            return true
+          }),
+    [resolvedMentions, isStreaming, isTurnOutputOwner, sessionId, workDir, turnChangedFiles, turnOutputEvidence?.unlistedWrites, inlineAudioKeys],
   )
   // A bare name the text could not bound is settled against the workspace listing,
   // then a file no changed file accounts for must show it was written this turn.
-  const settledTargets = useDiskConfirmedTargets(sessionId, extractedTargets)
-  const outputTargets = useTurnWrittenTargets(sessionId, settledTargets, turnOutputEvidence?.startedAt)
+  const settledTargets = useDiskConfirmedTargets(workspaceSessionId, extractedTargets)
+  const outputTargets = useTurnWrittenTargets(workspaceSessionId, settledTargets, turnOutputEvidence?.startedAt)
   const resolveAssistantImageSrc = useMemo(
     () => {
-      if (isStreaming || !sessionId) return undefined
+      if (isStreaming || !workspaceSessionId) return undefined
       const resolveLocalImage = createAssistantMarkdownImageResolver({
         baseUrl: getServerBaseUrl(),
-        sessionId,
+        sessionId: workspaceSessionId,
         workDir,
+        aliases,
       })
       return (src: string) => isManagedGeneratedImagePath(src)
         ? null
         : resolveLocalImage(src)
     },
-    [isStreaming, sessionId, workDir],
+    [aliases, isStreaming, workspaceSessionId, workDir],
+  )
+  const resolveAssistantAudioSrc = useMemo(
+    () => (isStreaming || !workspaceSessionId
+      ? undefined
+      : createAssistantMarkdownAudioResolver({
+          baseUrl: getServerBaseUrl(),
+          sessionId: workspaceSessionId,
+          workDir,
+          aliases,
+        })),
+    [aliases, isStreaming, workspaceSessionId, workDir],
   )
 
   // A click on a picture in the prose opens it, and its neighbours in the reply, in
@@ -211,14 +301,16 @@ export const AssistantMessage = memo(function AssistantMessage({
             streaming={isStreaming}
             onLinkClick={sessionId ? handleLinkClick : undefined}
             resolveImageSrc={resolveAssistantImageSrc}
+            resolveAudioSrc={resolveAssistantAudioSrc}
             onImageClick={resolveAssistantImageSrc ? handleImageClick : undefined}
             fileLinkVerifier={fileLinkVerifier}
           />
           {!isStreaming && (
             <InlineImageGallery
               text={content}
-              sessionId={sessionId}
+              sessionId={workspaceSessionId}
               workDir={workDir}
+              mentions={resolvedMentions}
               changedFiles={turnChangedFiles}
               suppressManagedGeneratedImages
             />
@@ -226,20 +318,21 @@ export const AssistantMessage = memo(function AssistantMessage({
           {!isStreaming && (
             <InlineVideoGallery
               text={content}
-              sessionId={sessionId}
+              sessionId={workspaceSessionId}
               workDir={workDir}
+              mentions={resolvedMentions}
               changedFiles={turnChangedFiles}
             />
           )}
           {isStreaming && (
-            <span className="ml-0.5 inline-block h-4 w-0.5 animate-shimmer bg-[var(--color-brand)] align-text-bottom" />
+            <span className="ml-0.5 inline-block h-4 w-0.5 animate-stepped-pulse bg-[var(--color-brand)] align-text-bottom" />
           )}
         </div>
 
-        {!isStreaming && sessionId && outputTargets.length > 0 && (
+        {!isStreaming && workspaceSessionId && outputTargets.length > 0 && (
           <div className="mt-1 flex w-full flex-col gap-2">
             {outputTargets.slice(0, MAX_CARDS).map((target) => (
-              <AssistantOutputTargetCard key={target.id} target={target} sessionId={sessionId} workDir={workDir} />
+              <AssistantOutputTargetCard key={target.id} target={target} sessionId={workspaceSessionId} workDir={workDir} />
             ))}
             {outputTargets.length > MAX_CARDS && (
               <div className="px-1 text-xs text-[var(--color-text-tertiary)]">
@@ -283,7 +376,7 @@ export const AssistantMessage = memo(function AssistantMessage({
             copyLabel={t('chat.copyReply')}
             branchAction={actionMenu.enabled ? undefined : branchAction}
             align="start"
-            alwaysVisible
+            alwaysVisible={actionMenu.enabled}
             metadata={<TurnCompletionStamp completion={turnCompletion!} />}
           />
         )}

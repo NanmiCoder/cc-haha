@@ -82,6 +82,8 @@ describe('MobileApprovalDock', () => {
 
     const dock = screen.getByTestId('mobile-approval-dock')
     expect(dock).toHaveAttribute('data-kind', 'tool')
+    expect(dock).toHaveClass('v6c-glass-card', 'v6c-ring-waiting')
+    expect(dock.className).not.toContain('backdrop-blur-[var(--glass-blur)]')
     expect(dock).toHaveTextContent('bun run build')
 
     fireEvent.click(within(dock).getByRole('button', { name: 'Allow' }))
@@ -98,10 +100,15 @@ describe('MobileApprovalDock', () => {
     seed([bash])
     render(<MobileApprovalDock sessionId={SESSION} />)
 
-    fireEvent.click(screen.getByRole('button', { name: 'Deny and tell Claude why' }))
+    const denyWithReasonTrigger = screen.getByRole('button', { name: 'Deny and tell Claude why' })
+    expect(denyWithReasonTrigger).toHaveClass('rounded-[var(--radius-sm)]')
+    fireEvent.click(denyWithReasonTrigger)
     const field = screen.getByLabelText('Reason for denying')
     fireEvent.change(field, { target: { value: 'Run the tests first' } })
-    fireEvent.click(screen.getByRole('button', { name: 'Deny with this reason' }))
+    const submitButton = screen.getByRole('button', { name: 'Deny with this reason' })
+    expect(submitButton).toHaveClass('bg-[var(--color-error)]', 'text-[var(--color-on-error)]')
+    expect(submitButton.className).not.toContain('v6c-send-btn')
+    fireEvent.click(submitButton)
 
     expect(respondToPermission).toHaveBeenCalledWith(SESSION, 'perm-bash', false, { denyMessage: 'Run the tests first' })
   })
@@ -155,6 +162,80 @@ describe('MobileApprovalDock', () => {
     seed([])
     render(<MobileApprovalDock sessionId={SESSION} />)
     expect(screen.queryByTestId('mobile-approval-dock')).not.toBeInTheDocument()
+  })
+
+  it('shows subagent attribution and hides Allow for session when supportsAllowAlways is false', () => {
+    seed([{
+      requestId: 'perm-ag',
+      toolName: 'Edit',
+      toolUseId: 'toolu-ag',
+      antigravityToolName: 'edit_file',
+      subagentName: 'researcher',
+      supportsAllowAlways: false,
+      input: { Path: '/repo/src/app.ts', Target: 'oldLine()', Replacement: 'newLine()' },
+    }])
+    render(<MobileApprovalDock sessionId={SESSION} />)
+
+    const dock = screen.getByTestId('mobile-approval-dock')
+    expect(within(dock).getByTestId('mobile-approval-subagent-badge')).toHaveTextContent('From researcher')
+    expect(within(dock).queryByRole('button', { name: 'Allow for session' })).not.toBeInTheDocument()
+
+    fireEvent.click(within(dock).getByRole('button', { name: 'View details' }))
+    const sheet = screen.getByTestId('mobile-approval-sheet')
+    expect(within(sheet).getByTestId('permission-subagent-badge')).toHaveTextContent('From researcher')
+    expect(within(sheet).queryByRole('button', { name: 'Allow for session' })).not.toBeInTheDocument()
+  })
+
+  it('displays scoped allowAlwaysLabel on mobile dock and detail sheet when provided', () => {
+    seed([{
+      requestId: 'perm-ag-scoped',
+      toolName: 'Edit',
+      toolUseId: 'toolu-ag-scoped',
+      antigravityToolName: 'edit_file',
+      supportsAllowAlways: true,
+      allowAlwaysLabel: 'Always allow edits in /repo/shared',
+      input: { file_path: '/repo/shared/app.ts', old_string: 'a', new_string: 'b' },
+    }])
+    render(<MobileApprovalDock sessionId={SESSION} />)
+
+    const dock = screen.getByTestId('mobile-approval-dock')
+    const dockAlwaysBtn = within(dock).getByRole('button', { name: 'Always allow edits in /repo/shared' })
+    expect(dockAlwaysBtn).toHaveAttribute('title', 'Always allow edits in /repo/shared')
+
+    fireEvent.click(within(dock).getByRole('button', { name: 'View details' }))
+    const sheet = screen.getByTestId('mobile-approval-sheet')
+    expect(within(sheet).getByRole('button', { name: /^Always allow edits in \/repo\/shared/ })).toBeInTheDocument()
+  })
+
+  it('uses Antigravity actor title and displays tool summary description cleanly', () => {
+    seed([{
+      requestId: 'perm-ag-cmd',
+      toolName: 'Bash',
+      toolUseId: 'toolu-ag-cmd',
+      displayName: 'Antigravity',
+      description: 'Verify TypeScript build',
+      antigravityToolName: 'run_command',
+      input: { CommandLine: 'bun run typecheck' },
+    }])
+    const { rerender } = render(<MobileApprovalDock sessionId={SESSION} />)
+
+    const dock = screen.getByTestId('mobile-approval-dock')
+    expect(within(dock).getByRole('heading', { name: 'Allow Antigravity to run this command?' })).toBeInTheDocument()
+    expect(within(dock).getByText('Verify TypeScript build')).toBeInTheDocument()
+    expect(within(dock).getByText('bun run typecheck')).toBeInTheDocument()
+
+    // Fallback when displayName is omitted on an Antigravity tool
+    seed([{
+      requestId: 'perm-ag-edit-fallback',
+      toolName: 'Edit',
+      toolUseId: 'toolu-ag-edit',
+      description: 'Update permission helper',
+      antigravityToolName: 'replace_file_content',
+      input: { TargetFile: '/repo/src/helper.ts' },
+    }])
+    rerender(<MobileApprovalDock sessionId={SESSION} />)
+    expect(within(screen.getByTestId('mobile-approval-dock')).getByRole('heading', { name: 'Allow Antigravity to Edit helper.ts?' })).toBeInTheDocument()
+    expect(within(screen.getByTestId('mobile-approval-dock')).getByText('Update permission helper')).toBeInTheDocument()
   })
 })
 

@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Button } from '@/components/ui/Button'
 import type { ComposerMention } from '@/lib/composerMentions'
+import { withDesktopImagePreviews } from '@/lib/composerAttachments'
 import { useTranslation } from '../../i18n'
 import { useSettingsStore } from '../../stores/settingsStore'
+import { BrowserUseTargetPill } from '@/components/browser-use/BrowserUseEnableDialog'
 import { AgentTeamChip } from './AgentTeamChip'
 import { AttachmentGallery } from './AttachmentGallery'
 import { MentionComposer, type MentionComposerHandle } from './MentionComposer'
@@ -45,6 +47,40 @@ export function UserMessageEditor({
     // Opening the editor is the only moment the draft's own length places the caret.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+
+  const onDraftChangeRef = useRef(onDraftChange)
+  onDraftChangeRef.current = onDraftChange
+  useEffect(() => {
+    const needsPreview = initialDraft.attachments.some(
+      (attachment) => attachment.type === 'image' && !attachment.previewUrl && !attachment.data && Boolean(attachment.path),
+    )
+    if (!needsPreview) return
+    let cancelled = false
+    void withDesktopImagePreviews(initialDraft.attachments).then((prepared) => {
+      if (cancelled) return
+      const previewById = new Map<string, string>()
+      for (const attachment of prepared) {
+        if (attachment.id && attachment.previewUrl) previewById.set(attachment.id, attachment.previewUrl)
+      }
+      if (previewById.size === 0) return
+      setDraft((current) => {
+        let changed = false
+        const attachments = current.attachments.map((attachment) => {
+          const previewUrl = previewById.get(attachment.id)
+          if (!previewUrl || attachment.previewUrl) return attachment
+          changed = true
+          return { ...attachment, previewUrl }
+        })
+        if (!changed) return current
+        const next = { ...current, attachments }
+        onDraftChangeRef.current(next)
+        return next
+      })
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [initialDraft.attachments])
 
   const updateDraft = (next: UserMessageEditDraft) => {
     setDraft(next)
@@ -94,12 +130,21 @@ export function UserMessageEditor({
       // The keys typed here belong to the editor; the message list reads arrows
       // and Space as scroll intent.
       onKeyDown={(event) => event.stopPropagation()}
-      className="relative flex w-full flex-col gap-2 rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] p-2.5"
+      className="v6c-glass-card relative flex w-full flex-col gap-2 rounded-[var(--radius-lg)] border border-[var(--color-border)] p-2.5"
     >
       {triggers.menus}
-      {draft.agentTeam ? (
-        <div className="flex">
-          <AgentTeamChip onRemove={submitting ? undefined : () => updateDraft({ ...draft, agentTeam: false })} />
+      {(draft.agentTeam || draft.browserUse) ? (
+        <div className="flex flex-wrap gap-1.5">
+          {draft.agentTeam ? (
+            <AgentTeamChip onRemove={submitting ? undefined : () => updateDraft({ ...draft, agentTeam: false })} />
+          ) : null}
+          {draft.browserUse ? (
+            <BrowserUseTargetPill
+              target={draft.browserUse}
+              onChange={submitting ? undefined : (target) => updateDraft({ ...draft, browserUse: target })}
+              onRemove={submitting ? undefined : () => updateDraft({ ...draft, browserUse: undefined })}
+            />
+          ) : null}
         </div>
       ) : null}
       {draft.attachments.length > 0 ? (

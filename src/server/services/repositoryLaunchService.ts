@@ -3,8 +3,8 @@ import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 import { promisify } from 'node:util'
 import { ApiError } from '../middleware/errorHandler.js'
-import { findCanonicalGitRoot, findGitRoot } from '../../utils/git.js'
-import { registerFilesystemAccessRoot } from './filesystemAccessRoots.js'
+import { ProjectDirectoryIoError, readProjectDirectory } from '../../services/mcp/projectDirectoryIo.js'
+import { registerCanonicalFilesystemAccessRoot } from './filesystemAccessRoots.js'
 import { normalizeDriveRootPathForPlatform } from './windowsDrivePath.js'
 import {
   ensureWorktreesDirExcluded,
@@ -108,6 +108,7 @@ export type PreparedSessionWorkspace = {
     worktreePath?: string
     worktreeBranch?: string
     worktreeSlug?: string
+    originalHeadCommit?: string | null
   }
 }
 
@@ -198,31 +199,25 @@ async function runGit(
 
 async function resolveDirectory(workDir: string): Promise<string> {
   const resolved = path.resolve(normalizeDriveRootPathForPlatform(workDir))
-  let realPath: string
   try {
-    realPath = normalizeDriveRootPathForPlatform(await fs.realpath(resolved))
-  } catch {
+    return normalizeDriveRootPathForPlatform((await readProjectDirectory({ kind: 'identity', path: resolved })).directory)
+  } catch (error) {
+    if (error instanceof ProjectDirectoryIoError && error.kind !== 'failed') throw ApiError.badRequest(error.message)
+    if (error instanceof ProjectDirectoryIoError && error.reason === 'not-directory') {
+      throw repositoryBadRequest(REPOSITORY_ERROR.workdirNotDirectory, `Working directory is not a directory: ${resolved}`)
+    }
     throw repositoryBadRequest(
       REPOSITORY_ERROR.workdirMissing,
       `Working directory does not exist: ${resolved}`,
     )
   }
-
-  const stat = await fs.stat(realPath)
-  if (!stat.isDirectory()) {
-    throw repositoryBadRequest(
-      REPOSITORY_ERROR.workdirNotDirectory,
-      `Working directory is not a directory: ${realPath}`,
-    )
-  }
-
-  return realPath
 }
 
 async function canonicalizeKnownPath(candidate: string): Promise<string> {
   try {
-    return (await fs.realpath(candidate)).normalize('NFC')
-  } catch {
+    return (await readProjectDirectory({ kind: 'identity', path: candidate })).directory.normalize('NFC')
+  } catch (error) {
+    if (error instanceof ProjectDirectoryIoError && error.kind !== 'failed') throw error
     return path.resolve(candidate).normalize('NFC')
   }
 }
@@ -372,12 +367,19 @@ async function getDefaultBranch(repoRoot: string): Promise<string | null> {
   return currentBranch || null
 }
 
-export async function getRepositoryContext(workDir: string): Promise<RepositoryContextResult> {
+export async function getRepositoryContext(
+  workDir: string,
+  options?: { worktreesOnly?: boolean },
+): Promise<RepositoryContextResult> {
   let absWorkDir: string
+  let gitRoot: string | null | undefined
+  let canonicalRoot: string | undefined
   try {
     absWorkDir = await resolveDirectory(workDir)
-    registerFilesystemAccessRoot(workDir)
-    registerFilesystemAccessRoot(absWorkDir)
+    const project = await readProjectDirectory({ kind: 'project', path: absWorkDir })
+    gitRoot = project.gitRoot
+    canonicalRoot = project.root
+    registerCanonicalFilesystemAccessRoot(absWorkDir)
   } catch (error) {
     return {
       state: 'missing_workdir',
@@ -394,7 +396,6 @@ export async function getRepositoryContext(workDir: string): Promise<RepositoryC
     }
   }
 
-  const gitRoot = findGitRoot(absWorkDir)
   if (!gitRoot) {
     return {
       state: 'not_git_repo',
@@ -411,8 +412,36 @@ export async function getRepositoryContext(workDir: string): Promise<RepositoryC
   }
 
   try {
-    const repoRoot = findCanonicalGitRoot(gitRoot) ?? gitRoot
-    registerFilesystemAccessRoot(repoRoot)
+    const repoRoot = canonicalRoot ?? gitRoot
+    registerCanonicalFilesystemAccessRoot(repoRoot)
+    if (options?.worktreesOnly) {
+      const worktreeResult = await runGit(repoRoot, ['worktree', 'list', '--porcelain'])
+      const rawWorktreeRecords = worktreeResult.code === 0 ? parseWorktreeList(worktreeResult.stdout) : []
+      const worktreeRecords: GitWorktreeRecord[] = []
+      for (const worktree of rawWorktreeRecords) {
+        worktreeRecords.push({
+          ...worktree,
+          path: await canonicalizeKnownPath(worktree.path),
+        })
+      }
+      const worktrees = worktreeRecords.map((worktree) => ({
+        path: worktree.path,
+        branch: worktree.branch,
+        current: isSameOrInsidePath(worktree.path, absWorkDir),
+      }))
+      return {
+        state: 'ok',
+        workDir: absWorkDir,
+        repoRoot,
+        repoName: path.basename(repoRoot),
+        currentBranch: worktrees.find((worktree) => worktree.current)?.branch ?? null,
+        defaultBranch: null,
+        headCommit: null,
+        dirty: false,
+        branches: [],
+        worktrees,
+      }
+    }
     const [branchResult, defaultBranch, statusResult, worktreeResult, headResult] = await Promise.all([
       runGit(gitRoot, ['branch', '--show-current']),
       getDefaultBranch(gitRoot),
@@ -423,12 +452,14 @@ export async function getRepositoryContext(workDir: string): Promise<RepositoryC
 
     const currentBranch = branchResult.stdout.trim() || null
     const rawWorktreeRecords = worktreeResult.code === 0 ? parseWorktreeList(worktreeResult.stdout) : []
-    const worktreeRecords = await Promise.all(
-      rawWorktreeRecords.map(async (worktree) => ({
+    const worktreeRecords: GitWorktreeRecord[] = []
+    // Consume this batch without exhausting the shared directory I/O pool.
+    for (const worktree of rawWorktreeRecords) {
+      worktreeRecords.push({
         ...worktree,
         path: await canonicalizeKnownPath(worktree.path),
-      })),
-    )
+      })
+    }
     const worktrees = worktreeRecords.map((worktree) => ({
       path: worktree.path,
       branch: worktree.branch,
@@ -674,6 +705,8 @@ async function createDesktopWorktree(
   }
 
   await performPostCreationSetup(context.repoRoot, worktreePath)
+  registerCanonicalFilesystemAccessRoot(worktreePath)
+  const originalHeadCommit = branch.commit ?? context.headCommit ?? null
 
   return {
     workDir: worktreePath,
@@ -686,7 +719,68 @@ async function createDesktopWorktree(
       worktreePath,
       worktreeBranch: branchName,
       worktreeSlug: slug,
+      ...(originalHeadCommit ? { originalHeadCommit } : {}),
     },
+  }
+}
+
+/**
+ * Best-effort rollback for an isolated desktop worktree that was created for a
+ * session launch which failed or was cancelled before taking ownership.
+ * Strictly guards that both path and branch belong to managed desktop worktrees.
+ */
+export async function cleanupDesktopWorktree(
+  repoRoot: string,
+  worktreePath: string,
+  worktreeBranch?: string,
+): Promise<void> {
+  const resolvedRepoRoot = path.resolve(repoRoot)
+  const claudeDir = path.resolve(resolvedRepoRoot, '.claude')
+  const worktreesRoot = path.resolve(claudeDir, 'worktrees')
+  const resolvedWorktreePath = path.resolve(worktreePath)
+  const leafName = path.basename(resolvedWorktreePath)
+  if (path.dirname(resolvedWorktreePath) !== worktreesRoot || !leafName.startsWith('desktop-')) return
+
+  // Verify every managed segment (.claude, .claude/worktrees, leaf) is not a
+  // symlink/junction and that the canonical path stays inside the repository.
+  for (const managedPath of [claudeDir, worktreesRoot, resolvedWorktreePath]) {
+    const metadata = await fs.lstat(managedPath).catch((error) => {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return null
+      return 'error' as const
+    })
+    if (metadata === 'error' || metadata?.isSymbolicLink()) return
+  }
+
+  const canonicalRepoRoot = await fs.realpath(resolvedRepoRoot).catch(() => null)
+  if (!canonicalRepoRoot) return
+  let existingAncestor = resolvedWorktreePath
+  while (true) {
+    const canonicalAncestor = await fs.realpath(existingAncestor).catch((error) => {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return null
+      return 'error' as const
+    })
+    if (canonicalAncestor === 'error') return
+    if (canonicalAncestor !== null) {
+      if (!isSameOrInsidePath(canonicalRepoRoot, canonicalAncestor)) return
+      break
+    }
+    const parent = path.dirname(existingAncestor)
+    if (parent === existingAncestor) return
+    existingAncestor = parent
+  }
+
+  const removeResult = await runGit(
+    resolvedRepoRoot,
+    ['worktree', 'remove', '--force', resolvedWorktreePath],
+    WORKTREE_TIMEOUT_MS,
+  )
+  if (removeResult.code !== 0) {
+    await fs.rm(resolvedWorktreePath, { recursive: true, force: true }).catch(() => {})
+    await runGit(resolvedRepoRoot, ['worktree', 'prune'], GIT_TIMEOUT_MS).catch(() => {})
+  }
+
+  if (worktreeBranch && isDesktopWorktreeBranch(worktreeBranch)) {
+    await runGit(resolvedRepoRoot, ['branch', '-D', worktreeBranch], GIT_TIMEOUT_MS).catch(() => {})
   }
 }
 

@@ -1,3 +1,10 @@
+import { DesktopUiPreferencesService } from './desktopUiPreferencesService.js'
+import { ANTIGRAVITY_DEFAULT_MODEL, ANTIGRAVITY_PROVIDER_ID } from './antigravityAcp.js'
+import {
+  readAntigravityTranscriptUsageSummary,
+  repairTruncatedAntigravityJsonString,
+} from './antigravityTranscriptAdapter.js'
+import { normalizeAdditionalDirectories, validateProjectAdditionalDirectories } from './projectDirectories.js'
 import { getSideChat, isSideChatId, sideChatSummary } from './sideChatRegistry.js'
 import { splitSessionReferenceContext } from './sessionReferenceContext.js'
 import { parseSessionCollaborationEnvelope } from '../../utils/sessionCollaborationEnvelope.js'
@@ -25,7 +32,7 @@ import { createInterface } from 'node:readline'
 import { ApiError } from '../middleware/errorHandler.js'
 import { sanitizePath as sanitizePortablePath } from '../../utils/sessionStoragePortable.js'
 import { migrateFileHistorySnapshot, type FileHistorySnapshot } from '../../utils/fileHistory.js'
-import { findCanonicalGitRoot } from '../../utils/git.js'
+import { findCanonicalGitRoot, findCanonicalGitRootPreservingPathIdentity } from '../../utils/git.js'
 import { calculateUSDCost, MODEL_COSTS } from '../../utils/modelCost.js'
 import {
   MODEL_CONTEXT_WINDOW_DEFAULT,
@@ -53,19 +60,27 @@ import {
   type CreateSessionRepositoryOptions,
   type PreparedSessionWorkspace,
 } from './repositoryLaunchService.js'
-import { registerFilesystemAccessRoot } from './filesystemAccessRoots.js'
+import { registerCanonicalFilesystemAccessRoot } from './filesystemAccessRoots.js'
 import { normalizeDriveRootPathForPlatform } from './windowsDrivePath.js'
 import { cleanSessionTitleSource } from '../../utils/sessionTitleText.js'
 import {
   roughTokenCountEstimationForMessage,
 } from '../../services/tokenEstimation.js'
+import type { AssistantMessage } from '../../types/message.js'
+import { SYNTHETIC_MODEL } from '../../utils/messages.js'
+import { getTokenUsage, isUsableContextUsage } from '../../utils/tokens.js'
 import { ProviderService } from './providerService.js'
+import { OPENAI_OFFICIAL_PROVIDER_ID, isOpenAIOfficialProviderId } from './openaiOfficialProvider.js'
+import { GROK_OFFICIAL_PROVIDER_ID, isGrokOfficialProviderId } from './grokOfficialProvider.js'
 import { shouldHideCommandMetadataContent } from '../../utils/commandMetadata.js'
 import { getClaudeConfigHomeDir } from '../../utils/envUtils.js'
 import { getSettings_DEPRECATED } from '../../utils/settings/settings.js'
+import { findExplicitProjectRoot, readProjectIdentity } from './projectIdentity.js'
+import { readSessionArchives, withSessionArchiveLock, writeSessionArchive } from '../../utils/sessionArchiveStore.js'
 import {
   extractGoalCreationTitle,
   extractTranscriptUserTitle,
+  resolveEntryMessageRole,
   resolveSessionEffortLevel,
 } from './localIndex/transcriptReducer.js'
 import type {
@@ -120,7 +135,10 @@ export type SessionListItem = {
   runtimeModelId?: string
   effortLevel?: string
   openAIFastMode?: boolean
+  archived?: boolean
 }
+
+type SessionListOptions = { project?: string; limit?: number; offset?: number; archived?: boolean }
 
 export type SubagentTranscriptFragment = {
   historyComplete?: boolean
@@ -134,6 +152,10 @@ export type SubagentTranscript = {
   historyComplete?: boolean
   messages: MessageEntry[]
   taskNotifications: SessionTaskNotification[]
+  /** 0-based count of prior sibling Antigravity subagent spawns with the same (typeName, role). */
+  antigravitySpawnOrdinal?: number
+  /** Seen Antigravity subagent tool_use IDs grouped by `${typeName}\0${role}` across the scanned file. */
+  antigravitySpawnsByKey?: Record<string, string[]>
 }
 
 export type SessionWorkspaceState = 'available' | 'worktree_removed' | 'missing'
@@ -198,6 +220,7 @@ export type SessionDetail = SessionListItem & {
 }
 
 export type SessionLaunchInfo = {
+  additionalDirectories?: string[]
   filePath: string
   projectDir: string
   workDir: string
@@ -211,6 +234,24 @@ export type SessionLaunchInfo = {
   runtimeModelId?: string
   effortLevel?: string
   openAIFastMode?: boolean
+  nativeSessionId?: string
+  antigravityForkSeedPending?: boolean
+}
+
+type SessionMetadataPatch = {
+  workDir: string
+  customTitle?: string | null
+  additionalDirectories?: string[]
+  repository?: PreparedSessionWorkspace['repository']
+  worktreeSession?: PersistedWorktreeSession | null
+  removeOldPlaceholders?: boolean
+  permissionMode?: string
+  runtimeProviderId?: string | null
+  runtimeModelId?: string
+  effortLevel?: string
+  openAIFastMode?: boolean
+  nativeSessionId?: string
+  antigravityForkSeedPending?: boolean
 }
 
 type ProviderContextWindowHint = Pick<SessionLaunchInfo, 'runtimeProviderId' | 'runtimeModelId'>
@@ -220,6 +261,15 @@ export type SessionInspectionTranscriptSnapshot = {
   metadata: TranscriptMetadataSnapshot
   usage: TranscriptUsageSnapshot | null
   contextEstimate: TranscriptContextEstimate | null
+}
+
+type SessionMetadataProjection = {
+  summary: SessionListSummary
+  launchInfo: SessionLaunchInfo
+  customTitle: string | null
+  goalTitle: string | null
+  aiTitle: string | null
+  transcriptMetadata: TranscriptMetadataSnapshot
 }
 
 export type TrimSessionResult = {
@@ -242,8 +292,12 @@ export type MessageEntry = {
   id: string
   type: 'user' | 'assistant' | 'system' | 'tool_use' | 'tool_result'
   content: unknown
+  isApiErrorMessage?: boolean
+  error?: string
+  businessErrorCode?: string
   bodyTruncated?: boolean
   toolUseResult?: unknown
+  durationMs?: number
   timestamp: string
   model?: string
   usage?: MessageUsage
@@ -456,6 +510,7 @@ type RawEntry = {
   uuid?: string
   messageId?: string
   parentUuid?: string | null
+  logicalParentUuid?: string | null
   parent_tool_use_id?: string | null
   isSidechain?: boolean
   isMeta?: boolean
@@ -479,6 +534,7 @@ type RawEntry = {
     }
   }
   timestamp?: string
+  durationMs?: number
   version?: string
   snapshot?: {
     messageId?: string
@@ -507,6 +563,9 @@ type TranscriptContextAccumulator = {
   } | null
   estimatedTokensFromMessages: number
   estimatedTokensAfterUsage: number
+  latestUsageResponseId: string | undefined
+  unreportedOutputTokens: number
+  currentResponse: { id: string; outputTokens: number; tailTokens: number } | null
   transcriptHasMediaInput: boolean
 }
 
@@ -550,6 +609,9 @@ function createTranscriptContextAccumulator(): TranscriptContextAccumulator {
     latestUsage: null,
     estimatedTokensFromMessages: 0,
     estimatedTokensAfterUsage: 0,
+    latestUsageResponseId: undefined,
+    unreportedOutputTokens: 0,
+    currentResponse: null,
     transcriptHasMediaInput: false,
   }
 }
@@ -562,6 +624,9 @@ function accumulateTranscriptContext(
     state.latestUsage = null
     state.estimatedTokensFromMessages = 0
     state.estimatedTokensAfterUsage = 0
+    state.latestUsageResponseId = undefined
+    state.unreportedOutputTokens = 0
+    state.currentResponse = null
     state.transcriptHasMediaInput = false
   }
 
@@ -569,22 +634,45 @@ function accumulateTranscriptContext(
     state.latestModel = entry.message.model
   }
 
+  const assistant = entry.type === 'assistant' && entry.message
+    ? { ...entry, message: { ...entry.message, content: entry.message.content ?? [] } } as unknown as AssistantMessage
+    : undefined
+  const responseId = assistant?.message.model !== SYNTHETIC_MODEL
+    ? assistant?.message.id
+    : undefined
+  let tokens = 0
   if (
     entry.type === 'user' ||
     entry.type === 'assistant' ||
     entry.type === 'attachment'
   ) {
-    const tokens = roughTokenCountEstimationForMessage(entry)
+    tokens = roughTokenCountEstimationForMessage(entry)
     state.estimatedTokensFromMessages += tokens
-    state.estimatedTokensAfterUsage += tokens
     if (!state.transcriptHasMediaInput && hasMediaInput([entry])) {
       state.transcriptHasMediaInput = true
     }
   }
 
-  const usage = entry.message?.usage
+  // A streamed response has one assistant record per content block, sometimes
+  // interleaved with tool results. Keep only its counters, so later siblings
+  // neither erase earlier results nor charge the response's output twice.
+  if (responseId && state.currentResponse?.id !== responseId) {
+    state.currentResponse = { id: responseId, outputTokens: 0, tailTokens: 0 }
+  }
+  if (responseId && state.currentResponse) {
+    state.currentResponse.outputTokens += tokens
+  } else if (state.currentResponse) {
+    state.currentResponse.tailTokens += tokens
+  }
+  if (responseId && responseId === state.latestUsageResponseId) {
+    if (state.latestUsage?.outputTokens === 0) state.unreportedOutputTokens += tokens
+  } else {
+    state.estimatedTokensAfterUsage += tokens
+  }
+
+  const usage = assistant ? getTokenUsage(assistant) : undefined
   const model = entry.message?.model
-  if (!usage || typeof model !== 'string') return
+  if (!usage || typeof model !== 'string' || !isUsableContextUsage(usage)) return
 
   const inputTokens =
     typeof usage.input_tokens === 'number' ? usage.input_tokens : 0
@@ -599,15 +687,6 @@ function accumulateTranscriptContext(
       ? usage.cache_creation_input_tokens
       : 0
 
-  if (
-    inputTokens === 0 &&
-    outputTokens === 0 &&
-    cacheReadInputTokens === 0 &&
-    cacheCreationInputTokens === 0
-  ) {
-    return
-  }
-
   state.latestUsage = {
     model,
     inputTokens,
@@ -615,7 +694,11 @@ function accumulateTranscriptContext(
     cacheReadInputTokens,
     cacheCreationInputTokens,
   }
-  state.estimatedTokensAfterUsage = 0
+  state.latestUsageResponseId = responseId
+  state.estimatedTokensAfterUsage = responseId ? state.currentResponse!.tailTokens : 0
+  state.unreportedOutputTokens = outputTokens === 0
+    ? responseId ? state.currentResponse!.outputTokens : tokens
+    : 0
 }
 
 function resolveTranscriptContextUsage(
@@ -702,6 +785,7 @@ const USER_INTERRUPTION_TEXTS = new Set([
 const NO_RESPONSE_REQUESTED_TEXT = 'No response requested.'
 const TASK_NOTIFICATION_RE = /^<task-notification>\s*[\s\S]*<\/task-notification>$/i
 const TASK_NOTIFICATION_BLOCK_RE = /<task-notification>\s*[\s\S]*?<\/task-notification>/i
+const TASK_NOTIFICATION_BLOCKS_RE = /<task-notification>\s*[\s\S]*?<\/task-notification>/gi
 const PERSISTED_TASK_NOTIFICATION_ENTRY_TYPE = 'cc-haha-task-notification'
 const PROVIDER_MODEL_ALIAS_SEPARATORS = ['-', '_', ':', '/', '.', ' ']
 
@@ -760,6 +844,9 @@ type SharedSessionMutationState = {
 }
 
 const sharedSessionMutationStates = new WeakMap<LocalIndexGateway, SharedSessionMutationState>()
+// SDK init and startup can update the same session through different service
+// instances. Cleanup must not remove a launch snapshot during a metadata read.
+const sessionMetadataMutationQueues = new Map<string, Promise<void>>()
 
 function getSharedSessionMutationState(
   gateway: LocalIndexGateway,
@@ -779,9 +866,22 @@ export function hasMalformedFileHistoryBefore(snapshot: FileHistorySnapshot): bo
   return (snapshot as FileHistorySnapshot & { [malformedFileHistoryBefore]?: true })[malformedFileHistoryBefore] === true
 }
 
+const ANTIGRAVITY_LIST_INVALIDATE_THROTTLE_MS = 5_000
+const MAX_ANTIGRAVITY_APPEND_TARGETS = 64
+
 export class SessionService {
   private readonly uiFileHistoryReads = new Map<string, Promise<RawEntry[]>>()
   private readonly inspectionSnapshots = new Map<string, Promise<SessionInspectionTranscriptSnapshot | null>>()
+  private readonly antigravityAppendTargets = new Map<string, {
+    nativeSessionId: string
+    filePath: string
+    workDir: string
+    dev: bigint
+    ino: bigint
+    size: bigint
+    mtimeNs: bigint
+    lastListInvalidatedAt: number
+  }>()
 
   private providerService = new ProviderService()
   // Keep launch state available when retention disables or removes transcripts.
@@ -801,6 +901,19 @@ export class SessionService {
     return `${this.getConfigDir()}:${sessionId}`
   }
 
+  private async withSessionMetadataMutation<T>(sessionId: string, action: () => Promise<T>): Promise<T> {
+    const key = this.memorySessionKey(sessionId)
+    const previous = sessionMetadataMutationQueues.get(key) ?? Promise.resolve()
+    const operation = previous.then(action)
+    const queued = operation.then(() => {}, () => {})
+    sessionMetadataMutationQueues.set(key, queued)
+    try {
+      return await operation
+    } finally {
+      if (sessionMetadataMutationQueues.get(key) === queued) sessionMetadataMutationQueues.delete(key)
+    }
+  }
+
   private rememberPrivateTitle(sessionId: string, title: string): void {
     const key = this.memorySessionKey(sessionId)
     const titles = this.privateTitles.get(key) ?? new Set<string>()
@@ -815,8 +928,8 @@ export class SessionService {
 
   private readonly subagentLookupCache = new Map<string, { version: string; transcript: SubagentTranscript }>()
   private readonly historyRecoveryCache = new Map<string, SessionHistoryRecovery>()
-  private readonly metadataProjectionCache = new Map<string, { signature: string; summary: SessionListSummary; launchInfo: SessionLaunchInfo; customTitle: string | null }>()
-  private readonly metadataProjectionRequests = new Map<string, Promise<{ summary: SessionListSummary; launchInfo: SessionLaunchInfo; customTitle: string | null }>>()
+  private readonly metadataProjectionCache = new Map<string, SessionMetadataProjection & { signature: string }>()
+  private readonly metadataProjectionRequests = new Map<string, Promise<SessionMetadataProjection>>()
 
   private readonly sessionHistoryRequests = new Map<string, Promise<{
     messages: MessageEntry[]
@@ -900,14 +1013,16 @@ export class SessionService {
       now: this.now,
       scope: () => this.getConfigDir(),
       revision: () => this.projectHistoryRevision(),
-      mutation: () => `${this.getConfigDir()}:${getSharedSessionMutationState(this.localIndexGateway).epoch}`,
+      mutation: () => `${this.getConfigDir()}:${getSharedSessionMutationState(this.localIndexGateway).epoch}:${readSessionArchives(this.getConfigDir()).revision}:${readProjectIdentity(this.getConfigDir()).revision}`,
+      identityRevision: () => readProjectIdentity(this.getConfigDir()).revision,
       load: () => this.loadProjectHistoryRows(),
-      hydrate: async (row) => {
+      archiveIds: () => readSessionArchives(this.getConfigDir()).ids,
+      hydrate: async (row, archived) => {
         try {
           await this.validateIndexedTranscriptPath(
             row.transcriptPath, row.projectPath, row.id, await fs.realpath(this.getProjectsDir()),
           )
-          return await this.hydrateIndexedSession(row)
+          return await this.hydrateIndexedSession(row, undefined, archived)
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
           this.markIndexReadFailure()
@@ -923,16 +1038,15 @@ export class SessionService {
       : fallback
   }
 
-  private sessionListCacheKey(options: {
-    project?: string
-    limit?: number
-    offset?: number
-  } | undefined, scope = this.getConfigDir()): string {
+  private sessionListCacheKey(options: SessionListOptions | undefined, scope = this.getConfigDir()): string {
     return JSON.stringify({
       scope,
       project: options?.project ?? null,
       limit: options?.limit ?? 50,
       offset: options?.offset ?? 0,
+      archived: options?.archived ?? false,
+      archiveRevision: readSessionArchives(scope).revision,
+      projectIdentityRevision: readProjectIdentity(scope).revision,
     })
   }
 
@@ -943,7 +1057,7 @@ export class SessionService {
     }
   }
 
-  private invalidateSessionListCache(): void {
+  invalidateSessionListCache(): void {
     this.sessionListCache.clear()
     this.sessionListCacheGeneration += 1
     const sharedState = getSharedSessionMutationState(this.localIndexGateway)
@@ -1179,23 +1293,23 @@ export class SessionService {
 
   private metadataMatchesLaunchInfo(
     launchInfo: SessionLaunchInfo | null,
-    metadata: {
-      workDir: string
-      repository?: PreparedSessionWorkspace['repository']
-      permissionMode?: string
-      runtimeProviderId?: string | null
-      runtimeModelId?: string
-      effortLevel?: string
-      openAIFastMode?: boolean
-    },
+    metadata: SessionMetadataPatch,
   ): boolean {
     if (!launchInfo) return false
+    if (metadata.additionalDirectories !== undefined && JSON.stringify(launchInfo.additionalDirectories ?? []) !== JSON.stringify(metadata.additionalDirectories)) return false
     if (normalizeDriveRootPathForPlatform(launchInfo.workDir) !== metadata.workDir) {
       return false
     }
     if (
       JSON.stringify(launchInfo.repository ?? null) !==
       JSON.stringify(metadata.repository ?? null)
+    ) {
+      return false
+    }
+    if (
+      metadata.worktreeSession !== undefined &&
+      JSON.stringify(launchInfo.worktreeSession ?? null) !==
+        JSON.stringify(metadata.worktreeSession ?? null)
     ) {
       return false
     }
@@ -1213,6 +1327,15 @@ export class SessionService {
       return false
     }
     if (metadata.runtimeModelId && launchInfo.runtimeModelId !== metadata.runtimeModelId) {
+      return false
+    }
+    if (metadata.nativeSessionId !== undefined && launchInfo.nativeSessionId !== metadata.nativeSessionId) {
+      return false
+    }
+    if (
+      typeof metadata.antigravityForkSeedPending === 'boolean' &&
+      Boolean(launchInfo.antigravityForkSeedPending) !== metadata.antigravityForkSeedPending
+    ) {
       return false
     }
     if (launchInfo.effortLevel !== resolveSessionEffortLevel(metadata, launchInfo.effortLevel)) {
@@ -1471,11 +1594,7 @@ export class SessionService {
     return (await this.getMetadataProjection(filePath, projectDir)).summary
   }
 
-  private async getMetadataProjection(filePath: string, projectDir: string): Promise<{
-    summary: SessionListSummary
-    launchInfo: SessionLaunchInfo
-    customTitle: string | null
-  }> {
+  private async getMetadataProjection(filePath: string, projectDir: string): Promise<SessionMetadataProjection> {
     const stat = await fs.stat(filePath, { bigint: true })
     const signature = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}`
     const key = `${this.getConfigDir()}\0${filePath}`
@@ -1490,6 +1609,7 @@ export class SessionService {
     if (pending) return pending
     const request = withHistoryReadBudget(undefined, async () => {
       const makeState = () => ({
+        additionalDirectories: undefined as string[] | undefined,
         workDir: undefined as string | undefined, cwd: undefined as string | undefined,
         repository: undefined as PreparedSessionWorkspace['repository'] | undefined,
         worktreeSession: undefined as PersistedWorktreeSession | null | undefined,
@@ -1498,6 +1618,8 @@ export class SessionService {
         runtimeProviderId: undefined as string | null | undefined,
         runtimeModelId: undefined as string | undefined, effortLevel: undefined as string | undefined,
         openAIFastMode: undefined as boolean | undefined,
+        nativeSessionId: undefined as string | undefined,
+        antigravityForkSeedPending: undefined as boolean | undefined,
         customTitle: null as string | null, nonemptyCustomTitle: null as string | null,
         goalTitle: null as string | null, aiTitle: null as string | null, firstUserTitle: null as string | null,
         createdAt: null as string | null, modifiedAt: null as string | null,
@@ -1505,9 +1627,10 @@ export class SessionService {
       })
       const launch = makeState()
       const summary = makeState()
+      const transcriptMetadata: TranscriptMetadataSnapshot = {}
       const apply = (state: ReturnType<typeof makeState>, entry: RawEntry) => {
         if (!state.createdAt && entry.timestamp) state.createdAt = entry.timestamp
-        if ((entry.type === 'user' || entry.type === 'assistant') && entry.message?.role) {
+        if ((entry.type === 'user' || entry.type === 'assistant') && resolveEntryMessageRole(entry)) {
           state.count++
           if (!entry.isMeta) state.modifiedAt = this.latestTimestamp(state.modifiedAt, entry.timestamp)
         }
@@ -1516,6 +1639,7 @@ export class SessionService {
         const record = entry as Record<string, unknown>
         if (record.entrypoint === 'claude-desktop-team-worker') state.isTeamWorker = true
         if (entry.type === 'session-meta') {
+          if (record.additionalDirectories !== undefined) state.additionalDirectories = normalizeAdditionalDirectories(record.additionalDirectories)
           if (entry.agentProfile === 'standard' || entry.agentProfile === 'lean') state.agentProfile = entry.agentProfile
           if (typeof record.workDir === 'string') state.workDir = normalizeDriveRootPathForPlatform(record.workDir)
           state.permissionMode = this.resolvePermissionModeFromEntries([entry]) ?? state.permissionMode
@@ -1523,6 +1647,18 @@ export class SessionService {
           if (typeof record.runtimeModelId === 'string') state.runtimeModelId = record.runtimeModelId
           state.effortLevel = resolveSessionEffortLevel(record, state.effortLevel)
           if (typeof record.openAIFastMode === 'boolean') state.openAIFastMode = record.openAIFastMode
+          // 兼容旧字段 antigravitySessionId 与当前 nativeSessionId，不重写旧记录。
+          const rawNativeId = typeof record.nativeSessionId === 'string'
+            ? record.nativeSessionId
+            : typeof record.antigravitySessionId === 'string'
+              ? record.antigravitySessionId
+              : undefined
+          if (rawNativeId && rawNativeId.length <= 512) {
+            state.nativeSessionId = rawNativeId
+          }
+          if (typeof record.antigravityForkSeedPending === 'boolean') {
+            state.antigravityForkSeedPending = record.antigravityForkSeedPending
+          }
         }
         state.repository = this.resolveRepositoryFromEntries([entry]) ?? state.repository
         const worktree = this.resolveWorktreeSessionFromEntries([entry])
@@ -1533,16 +1669,21 @@ export class SessionService {
         }
         state.goalTitle ??= extractGoalCreationTitle(entry)
         if (entry.type === 'ai-title' && entry.aiTitle) state.aiTitle = cleanSessionTitleSource(String(entry.aiTitle)) || state.aiTitle
-        if (!state.firstUserTitle && entry.type === 'user' && !entry.isMeta && entry.message?.role === 'user') state.firstUserTitle = extractTranscriptUserTitle(entry.message.content)
+        if (!state.firstUserTitle && entry.type === 'user' && !entry.isMeta && resolveEntryMessageRole(entry) === 'user') state.firstUserTitle = extractTranscriptUserTitle(entry.message?.content)
         // Metadata has a separate fixed bound even when a file contains only
         // a handful of maliciously large scalar values or repository fields.
         if (Buffer.byteLength(JSON.stringify(state)) > 128 * 1024) throw new ApiError(413, 'Session metadata exceeds its resource budget', 'SESSION_METADATA_TOO_LARGE')
       }
       const scan = await streamSessionMetadata(filePath, (entry, completeLine) => {
-        apply(launch, entry as RawEntry)
-        if (completeLine) apply(summary, entry as RawEntry)
+        const record = entry as RawEntry
+        apply(launch, record)
+        if (completeLine) apply(summary, record)
+        const model = record.message?.model
+        if (typeof model === 'string' && model.length <= 512) transcriptMetadata.model = model
+        if (typeof record.version === 'string' && record.version.length <= 512) transcriptMetadata.version = record.version
       })
       const shared = (state: typeof summary) => ({
+        ...(state.additionalDirectories !== undefined ? { additionalDirectories: state.additionalDirectories } : {}),
         agentProfile: state.agentProfile,
         ...(state.permissionMode ? { permissionMode: state.permissionMode } : {}),
         ...(state.runtimeProviderId !== undefined ? { runtimeProviderId: state.runtimeProviderId } : {}),
@@ -1568,8 +1709,13 @@ export class SessionService {
           customTitle: launch.customTitle,
           transcriptMessageCount: launch.launchCount,
           ...shared(launch),
+          ...(launch.nativeSessionId ? { nativeSessionId: launch.nativeSessionId } : {}),
+          ...(launch.antigravityForkSeedPending ? { antigravityForkSeedPending: true } : {}),
         },
         customTitle: launch.nonemptyCustomTitle,
+        goalTitle: summary.goalTitle,
+        aiTitle: summary.aiTitle,
+        transcriptMetadata: { ...transcriptMetadata, cwd: launch.cwd },
       }
       this.metadataProjectionCache.delete(key)
       this.metadataProjectionCache.set(key, { signature: scan.sourceVersion, ...result })
@@ -1915,7 +2061,7 @@ export class SessionService {
       if (
         !entry.isMeta &&
         (entry.type === 'user' || entry.type === 'assistant') &&
-        entry.message?.role
+        resolveEntryMessageRole(entry)
       ) {
         modifiedAt = this.latestTimestamp(modifiedAt, entry.timestamp)
       }
@@ -2006,6 +2152,17 @@ export class SessionService {
     workDir: string | null
     fallbackProjectDir?: string
   }): Promise<string | null> {
+    const sourceDirectory = worktreeSession?.originalCwd || repository?.requestedWorkDir || workDir
+    const identity = readProjectIdentity(this.getConfigDir())
+    if (sourceDirectory && identity.roots.length > 0) {
+      const nativeDirectory = await fs.realpath(sourceDirectory).catch(() => sourceDirectory)
+      const explicitRoot = findExplicitProjectRoot(nativeDirectory, identity.roots)
+      if (explicitRoot) {
+        const sourceGitRoot = findCanonicalGitRootPreservingPathIdentity(nativeDirectory)
+        if (!sourceGitRoot || findExplicitProjectRoot(explicitRoot, [sourceGitRoot])) return explicitRoot
+      }
+    }
+
     const candidate = worktreeSession?.originalCwd ||
       repository?.repoRoot ||
       workDir ||
@@ -2037,7 +2194,7 @@ export class SessionService {
   private countTranscriptMessages(entries: RawEntry[]): number {
     return entries.filter((entry) =>
       !entry.isMeta &&
-      !!entry.message?.role &&
+      !!resolveEntryMessageRole(entry) &&
       (entry.type === 'user' || entry.type === 'assistant' || entry.type === 'system')
     ).length
   }
@@ -2045,10 +2202,10 @@ export class SessionService {
   /** A real conversation, including a collaboration delivery persisted as isMeta. */
   private hasConversationTranscript(entries: RawEntry[]): boolean {
     return entries.some((entry) => {
-      if (!entry.message?.role) return false
+      if (!resolveEntryMessageRole(entry)) return false
       if (entry.type !== 'user' && entry.type !== 'assistant' && entry.type !== 'system') return false
       if (!entry.isMeta) return true
-      return entry.type === 'user' && parseSessionCollaborationEnvelope(entry.message.content) !== null
+      return entry.type === 'user' && parseSessionCollaborationEnvelope(entry.message?.content) !== null
     })
   }
 
@@ -2101,12 +2258,13 @@ export class SessionService {
     parentToolUseId?: string,
   ): MessageEntry | null {
     const msg = entry.message
-    if (!msg || !msg.role) return null
+    const role = resolveEntryMessageRole(entry)
+    if (!msg || !role) return null
 
     // The CLI records an explicit interrupt as a synthetic user message.
     // Project it as a status so history retains the stop boundary without
     // displaying the model-facing sentinel as a user prompt.
-    if (msg.role === 'user' && this.isSyntheticUserInterruption(msg.content)) {
+    if (role === 'user' && this.isSyntheticUserInterruption(msg.content)) {
       return {
         id: entry.uuid || crypto.randomUUID(),
         type: 'system',
@@ -2117,7 +2275,6 @@ export class SessionService {
 
     // Determine our normalized type
     let type: MessageEntry['type']
-    const role = msg.role
 
     if (role === 'user') {
       // Check if the content is a tool_result array
@@ -2182,15 +2339,26 @@ export class SessionService {
         })
       }
     }
+    const durationMs =
+      type === 'tool_result' &&
+      typeof entry.durationMs === 'number' &&
+      Number.isFinite(entry.durationMs) &&
+      entry.durationMs >= 0
+        ? entry.durationMs
+        : undefined
     return {
       id: entry.uuid || crypto.randomUUID(),
       type,
       content,
+      ...(type === 'assistant' && entry.isApiErrorMessage === true ? { isApiErrorMessage: true } : {}),
+      ...(type === 'assistant' && typeof entry.error === 'string' ? { error: entry.error } : {}),
+      ...(type === 'assistant' && typeof entry.businessErrorCode === 'string' ? { businessErrorCode: entry.businessErrorCode } : {}),
       ...(sessionReferences ? { sessionReferences } : {}),
       ...(collaboration ? { collaboration } : {}),
       ...(scheduledTask ? { scheduledTask } : {}),
       ...(entry.bodyTruncated === true ? { bodyTruncated: true } : {}),
       ...(entry.toolUseResult !== undefined ? { toolUseResult: entry.toolUseResult } : {}),
+      ...(durationMs !== undefined ? { durationMs } : {}),
       timestamp: entry.timestamp || new Date().toISOString(),
       model: msg.model,
       ...(usage ? { usage } : {}),
@@ -2260,6 +2428,36 @@ export class SessionService {
   private readXmlTag(xml: string, tag: string): string | undefined {
     const match = xml.match(new RegExp(`<${tag}>([\\s\\S]*?)<\\/${tag}>`, 'i'))
     return match?.[1] ? this.decodeXmlText(match[1].trim()) : undefined
+  }
+
+  /**
+   * A <task-notification> user entry is the prompt of a turn the user did not
+   * start: one idle notification, or the isMeta batch of settled agents.
+   * Notifications drained mid-turn are attachments and never get here. Like
+   * generation_stopped, project it as a status so history keeps why the reply
+   * that follows exists, without the model-facing XML.
+   */
+  private backgroundContinueEntryToMessage(entry: RawEntry): MessageEntry | null {
+    if (entry.type !== 'user' || resolveEntryMessageRole(entry) !== 'user') return null
+    const content = entry.message?.content
+    if (!this.isTaskNotificationContent(content)) return null
+    const notifications = this.extractTextBlocks(content)
+      .flatMap((text) => text.match(TASK_NOTIFICATION_BLOCKS_RE) ?? [])
+      .map((xml) => {
+        const rawStatus = this.readXmlTag(xml, 'status')
+        const summary = this.readXmlTag(xml, 'summary')
+        return {
+          taskId: this.readXmlTag(xml, 'task-id') || this.readXmlTag(xml, 'tool-use-id') || '',
+          ...(rawStatus ? { status: rawStatus === 'killed' ? 'stopped' : rawStatus } : {}),
+          ...(summary ? { summary } : {}),
+        }
+      })
+    return {
+      id: entry.uuid || crypto.randomUUID(),
+      type: 'system',
+      content: { subtype: 'background_continue', notifications },
+      timestamp: entry.timestamp || new Date().toISOString(),
+    }
   }
 
   private parseTaskNotificationContent(
@@ -2352,6 +2550,8 @@ export class SessionService {
         ? notification[key] as string
         : undefined
     const workflowRunId = optionalString('workflowRunId')
+    const rawResult = optionalString('result')
+    const result = rawResult ? (repairTruncatedAntigravityJsonString(rawResult) ?? rawResult) : undefined
     return {
       taskId: optionalString('taskId') ?? toolUseId,
       toolUseId,
@@ -2361,14 +2561,14 @@ export class SessionService {
       status,
       ...(workflowRunId ? { workflowRunId } : {}),
       ...(optionalString('summary') ? { summary: optionalString('summary') } : {}),
-      ...(optionalString('result') ? { result: optionalString('result') } : {}),
+      ...(result ? { result } : {}),
       ...(optionalString('outputFile') ? { outputFile: optionalString('outputFile') } : {}),
       ...(timestamp ? { timestamp } : {}),
     }
   }
 
   private shouldHideTranscriptEntry(entry: RawEntry): boolean {
-    const role = entry.message?.role
+    const role = resolveEntryMessageRole(entry)
     const content = entry.message?.content
 
     if (role === 'user') {
@@ -2388,10 +2588,10 @@ export class SessionService {
   }
 
   private isVisibleTranscriptMessageEntry(entry: RawEntry): boolean {
-    if (!entry.message?.role) return false
+    if (!resolveEntryMessageRole(entry)) return false
     // Collaboration deliveries are persisted as isMeta prompts; they carry a real
     // cross-session message the user must see, so they are the one exception.
-    if (entry.isMeta && !parseSessionCollaborationEnvelope(entry.message.content)) return false
+    if (entry.isMeta && !parseSessionCollaborationEnvelope(entry.message?.content)) return false
     if (
       entry.type !== 'user' &&
       entry.type !== 'assistant' &&
@@ -2569,7 +2769,7 @@ export class SessionService {
     const messages: MessageEntry[] = []
 
     for (const entry of entries) {
-      if (!entry.message?.role || entry.isMeta) continue
+      if (!entry.message || !resolveEntryMessageRole(entry) || entry.isMeta) continue
       if (this.shouldHideTranscriptEntry(entry)) continue
       if (entry.type !== 'user' && entry.type !== 'assistant' && entry.type !== 'system') {
         continue
@@ -2791,8 +2991,8 @@ export class SessionService {
 
     // 4. Look for first non-meta user message as title
     for (const e of entries) {
-      if (e.type === 'user' && !e.isMeta && e.message?.role === 'user') {
-        const title = extractTranscriptUserTitle(e.message.content)
+      if (e.type === 'user' && !e.isMeta && resolveEntryMessageRole(e) === 'user') {
+        const title = extractTranscriptUserTitle(e.message?.content)
         if (title) return title
       }
     }
@@ -2991,14 +3191,19 @@ export class SessionService {
 
   private async findSessionFilesFromFiles(
     sessionId: string,
+    strict = false,
   ): Promise<Array<{ filePath: string; projectDir: string }>> {
-
+    const onReadError = (error: unknown): 'drop' => {
+      if (strict && (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      return 'drop'
+    }
     const projectsDir = this.getProjectsDir()
     let projectDirs: string[]
 
     try {
       projectDirs = await fs.readdir(projectsDir)
-    } catch {
+    } catch (error) {
+      onReadError(error)
       return []
     }
 
@@ -3006,14 +3211,19 @@ export class SessionService {
     for (const dir of projectDirs) {
       const filePath = path.join(projectsDir, dir, `${sessionId}.jsonl`)
       try {
+        // Project roots can contain ordinary files. They are not uncertain
+        // directories, and must not turn a strict absence check into ENOTDIR.
+        if (strict && !(await fs.stat(path.join(projectsDir, dir))).isDirectory()) continue
         const stat = await fs.stat(filePath)
+        if (strict && !stat.isFile()) throw Object.assign(new Error('Session transcript is not a regular file'), { code: 'INVALID_SESSION_TRANSCRIPT' })
         matches.push({ filePath, projectDir: dir, mtimeMs: stat.mtimeMs })
-      } catch {
+      } catch (error) {
+        onReadError(error)
         continue
       }
     }
 
-    const ranked = await this.rankSessionFileMatches(matches, () => 'drop')
+    const ranked = await this.rankSessionFileMatches(matches, onReadError)
     return ranked!.map(({ filePath, projectDir }) => ({ filePath, projectDir }))
   }
 
@@ -3022,6 +3232,16 @@ export class SessionService {
   ): Promise<{ filePath: string; projectDir: string } | null> {
     if (isSideChatId(sessionId)) return null
     return (await this.findSessionFiles(sessionId))[0] ?? null
+  }
+
+  /** Authoritative absence for decision cleanup; UI/index fallbacks stay forgiving. */
+  async hasSessionStrict(sessionId: string): Promise<boolean> {
+    if (isSideChatId(sessionId)) {
+      const side = getSideChat(sessionId)
+      return !!side && !side.closed
+    }
+    if (!this.isValidSessionId(sessionId)) return false
+    return (await this.findSessionFilesFromFiles(sessionId, true)).length > 0
   }
 
   private isValidSessionId(id: string): boolean {
@@ -3042,10 +3262,19 @@ export class SessionService {
     model: string,
     launchInfoOverride?: ProviderContextWindowHint | null,
     hints: { autoCompactWindow?: string } = {},
+    officialRuntimeEnvs?: {
+      openAI?: Record<string, string> | null
+      grok?: Record<string, string> | null
+    },
   ): Promise<number | undefined> {
     const launchInfo = launchInfoOverride ?? await this.getSessionLaunchInfo(sessionId).catch(() => null)
     const providerIds: string[] = []
     const recordedProviderId = launchInfo?.runtimeProviderId
+    if (recordedProviderId === ANTIGRAVITY_PROVIDER_ID) {
+      // Antigravity ACP runs its own CLI runtime and model catalog; never fall
+      // back to the active Claude/custom provider's context window or auto-compact cap.
+      return undefined
+    }
     let activeProviderId: string | null | undefined
 
     const getActiveProviderId = async (): Promise<string | null> => {
@@ -3081,7 +3310,11 @@ export class SessionService {
     let sessionProviderAutoCompactWindow: string | undefined
     let sawSessionProvider = false
     for (const providerId of providerIds) {
-      const env = await this.providerService.getProviderRuntimeEnv(providerId).catch(() => null)
+      const env = officialRuntimeEnvs?.openAI !== undefined && isOpenAIOfficialProviderId(providerId)
+        ? officialRuntimeEnvs.openAI
+        : officialRuntimeEnvs?.grok !== undefined && isGrokOfficialProviderId(providerId)
+          ? officialRuntimeEnvs.grok
+          : await this.providerService.getProviderRuntimeEnv(providerId, { cachedCatalogOnly: true }).catch(() => null)
       hints.autoCompactWindow = env?.[AUTO_COMPACT_WINDOW_ENV_KEY]
       if (env && !sawSessionProvider) {
         sawSessionProvider = true
@@ -3229,10 +3462,14 @@ export class SessionService {
     return contextWindow
   }
 
-  private async getTranscriptContextWindow(
+  async getSessionModelContextWindow(
     sessionId: string,
     model: string,
     launchInfo?: ProviderContextWindowHint | null,
+    officialRuntimeEnvs?: {
+      openAI?: Record<string, string> | null
+      grok?: Record<string, string> | null
+    },
   ): Promise<number> {
     const hints: { autoCompactWindow?: string } = {}
     const providerContextWindow = await this.getProviderContextWindowForSession(
@@ -3240,6 +3477,7 @@ export class SessionService {
       model,
       launchInfo,
       hints,
+      officialRuntimeEnvs,
     )
     if (providerContextWindow !== undefined) {
       return applyAutoCompactWindowLimit(providerContextWindow, hints.autoCompactWindow, true)
@@ -3266,8 +3504,8 @@ export class SessionService {
     return (await this.getInspectionTranscriptSnapshot(sessionId))?.metadata ?? null
   }
 
-  private async buildTranscriptContextEstimate(
-    sessionId: string,
+  private buildTranscriptContextEstimate(
+    rawMaxTokens: number,
     latest: {
       model: string
       inputTokens: number
@@ -3278,12 +3516,10 @@ export class SessionService {
     estimatedTokensFromMessages: number,
     estimatedTokensAfterUsage: number,
     transcriptHasMediaInput: boolean,
-    launchInfo?: ProviderContextWindowHint | null,
-  ): Promise<TranscriptContextEstimate> {
-    const rawMaxTokens = await this.getTranscriptContextWindow(sessionId, latest.model, launchInfo)
+  ): TranscriptContextEstimate {
     const promptTokens = latest.inputTokens + latest.cacheReadInputTokens + latest.cacheCreationInputTokens
     const providerTokens = promptTokens + latest.outputTokens
-    const hasProviderUsage = providerTokens > 0
+    const hasProviderUsage = promptTokens > 0
     const estimatedTokens = estimatedTokensFromMessages || promptTokens
     const contextBudget = calculateContextBudget({
       estimatedTokens,
@@ -3302,10 +3538,7 @@ export class SessionService {
     const totalTokens =
       hasProviderUsage && !contextBudget.ignoredUsageReason
         ? Math.min(
-            Math.max(
-              contextBudget.usedTokens,
-              providerTokens + estimatedTokensAfterUsage,
-            ),
+            providerTokens + estimatedTokensAfterUsage,
             rawMaxTokens,
           )
         : contextBudget.usedTokens
@@ -3375,28 +3608,40 @@ export class SessionService {
     const stat = await fs.stat(found.filePath, { bigint: true })
     // The transcript is immutable between polls, but its interpreted token budget
     // also depends on editable provider settings and process-level overrides.
-    const providers = await this.providerService.listProviders().catch(() => null)
+    const [providers, openAIRuntimeEnv, grokRuntimeEnv] = await Promise.all([
+      this.providerService.listProviders().catch(() => null),
+      this.providerService.getProviderRuntimeEnv(OPENAI_OFFICIAL_PROVIDER_ID, { cachedCatalogOnly: true }).catch(() => null),
+      this.providerService.getProviderRuntimeEnv(GROK_OFFICIAL_PROVIDER_ID, { cachedCatalogOnly: true }).catch(() => null),
+    ])
     const contextRevision = createHash('sha256').update(JSON.stringify({
       activeId: providers?.activeId,
+      openAIRuntimeEnv,
+      grokRuntimeEnv,
       providers: providers?.providers.map(provider => ({
         id: provider.id,
         models: provider.models,
         modelContextWindows: provider.modelContextWindows,
         model1mSupport: provider.model1mSupport,
         autoCompactWindow: provider.autoCompactWindow,
+        autoCompactPercent: provider.autoCompactPercent,
       })),
       env: [
         MODEL_CONTEXT_WINDOWS_ENV_KEY, 'CLAUDE_CODE_DISABLE_1M_CONTEXT',
-        'CLAUDE_CODE_MAX_CONTEXT_TOKENS', 'USER_TYPE', 'ANTHROPIC_BASE_URL',
+        'CLAUDE_CODE_MAX_CONTEXT_TOKENS', 'CLAUDE_AUTOCOMPACT_PCT_OVERRIDE',
+        'USER_TYPE', 'ANTHROPIC_BASE_URL',
         'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX',
         'CLAUDE_CODE_USE_FOUNDRY', 'CLAUDE_CODE_USE_AZURE_OPENAI',
+        'CC_HAHA_ANTIGRAVITY_APP_DATA_DIR',
       ].map(name => process.env[name] ?? null),
     })).digest('hex')
     const key = `${found.filePath}:${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}:${contextRevision}`
     const existing = this.inspectionSnapshots.get(key)
     if (existing) return existing
     const request = (async () => {
-      const snapshot = await this.readInspectionTranscriptSnapshot(sessionId)
+      const snapshot = await this.readInspectionTranscriptSnapshot(sessionId, {
+        openAI: openAIRuntimeEnv,
+        grok: grokRuntimeEnv,
+      })
       const after = await fs.stat(found.filePath, { bigint: true })
       if (after.dev !== stat.dev || after.ino !== stat.ino || after.size !== stat.size || after.mtimeNs !== stat.mtimeNs || after.ctimeNs !== stat.ctimeNs) {
         throw ApiError.conflict('Transcript changed during inspection; retry the request')
@@ -3412,7 +3657,13 @@ export class SessionService {
     catch (error) { this.inspectionSnapshots.delete(key); throw error }
   }
 
-  private async readInspectionTranscriptSnapshot(sessionId: string): Promise<SessionInspectionTranscriptSnapshot | null> {
+  private async readInspectionTranscriptSnapshot(
+    sessionId: string,
+    officialRuntimeEnvs: {
+      openAI: Record<string, string> | null
+      grok: Record<string, string> | null
+    },
+  ): Promise<SessionInspectionTranscriptSnapshot | null> {
     const found = await this.findSessionFile(sessionId)
     if (!found) return null
 
@@ -3420,10 +3671,12 @@ export class SessionService {
     let latestCwd: string | null = null
     let repository: PreparedSessionWorkspace['repository'] | undefined
     let worktreeSession: PersistedWorktreeSession | null | undefined
+    let additionalDirectories: string[] = []
     let agentProfile: 'standard' | 'lean' = 'standard'
     let permissionMode: string | undefined
     let runtimeProviderId: string | null | undefined
     let runtimeModelId: string | undefined
+    let nativeSessionId: string | undefined
     let effortLevel: string | undefined
     let openAIFastMode: boolean | undefined
     let customTitle: string | null = null
@@ -3460,6 +3713,7 @@ export class SessionService {
       if (entry.type === 'session-meta') {
         if (entry.agentProfile === 'standard' || entry.agentProfile === 'lean') agentProfile = entry.agentProfile
         const record = entry as Record<string, unknown>
+        if (record.additionalDirectories !== undefined) additionalDirectories = normalizeAdditionalDirectories(record.additionalDirectories)
         if (typeof record.workDir === 'string') {
           latestWorkDir = normalizeDriveRootPathForPlatform(record.workDir)
         }
@@ -3474,6 +3728,14 @@ export class SessionService {
         }
         if (typeof record.runtimeModelId === 'string') {
           runtimeModelId = record.runtimeModelId
+        }
+        const rawNativeId = typeof record.nativeSessionId === 'string'
+          ? record.nativeSessionId
+          : typeof record.antigravitySessionId === 'string'
+            ? record.antigravitySessionId
+            : undefined
+        if (rawNativeId && rawNativeId.trim()) {
+          nativeSessionId = rawNativeId.trim()
         }
         effortLevel = resolveSessionEffortLevel(record, effortLevel)
         if (typeof record.openAIFastMode === 'boolean') openAIFastMode = record.openAIFastMode
@@ -3503,7 +3765,7 @@ export class SessionService {
 
       if (
         !entry.isMeta &&
-        !!entry.message?.role &&
+        !!resolveEntryMessageRole(entry) &&
         (entry.type === 'user' || entry.type === 'assistant' || entry.type === 'system')
       ) {
         transcriptMessageCount += 1
@@ -3607,6 +3869,7 @@ export class SessionService {
 
     const workDir = latestWorkDir || latestCwd || this.desanitizePath(found.projectDir) || process.cwd()
     const launchInfo: SessionLaunchInfo = {
+      additionalDirectories,
       filePath: found.filePath,
       projectDir: found.projectDir,
       workDir,
@@ -3618,19 +3881,21 @@ export class SessionService {
       permissionMode,
       ...(runtimeProviderId !== undefined ? { runtimeProviderId } : {}),
       ...(runtimeModelId ? { runtimeModelId } : {}),
+      ...(nativeSessionId ? { nativeSessionId } : {}),
       ...(effortLevel ? { effortLevel } : {}),
       ...(openAIFastMode !== undefined ? { openAIFastMode } : {}),
     }
 
     for (const modelUsage of models.values()) {
-      modelUsage.contextWindow = await this.getTranscriptContextWindow(
+      modelUsage.contextWindow = await this.getSessionModelContextWindow(
         sessionId,
         modelUsage.model,
         modelRuntimeHints.get(modelUsage.model),
+        officialRuntimeEnvs,
       )
     }
 
-    const usage = models.size === 0
+    let usage: TranscriptUsageSnapshot | null = models.size === 0
       ? null
       : {
           source: 'transcript' as const,
@@ -3645,7 +3910,7 @@ export class SessionService {
           totalTtftDuration: 0,
           totalDuration:
             firstUsageAt !== null && lastUsageAt !== null
-              ? Math.max(0, Math.round((lastUsageAt - firstUsageAt) / 1000))
+              ? Math.max(0, lastUsageAt - firstUsageAt)
               : 0,
           totalLinesAdded: 0,
           totalLinesRemoved: 0,
@@ -3656,17 +3921,92 @@ export class SessionService {
           totalWebSearchRequests,
           models: Array.from(models.values()),
         }
-    const latestContextUsage = resolveTranscriptContextUsage(contextState)
-    const contextEstimate = latestContextUsage
-      ? await this.buildTranscriptContextEstimate(
-          sessionId,
-          latestContextUsage,
-          contextState.estimatedTokensFromMessages,
-          contextState.estimatedTokensAfterUsage,
-          contextState.transcriptHasMediaInput,
-          launchInfo,
-        )
+
+    // Antigravity ACP persists assistant messages without per-step API usage in the
+    // cc-haha transcript (turning off raw character estimation prevents pre-compact
+    // bloat and 200K clamping). Read-only fallback to Antigravity's native transcript
+    // restores the latest parent-session LLM step and cumulative totals.
+    const antigravityNativeUsage = runtimeProviderId === ANTIGRAVITY_PROVIDER_ID &&
+      nativeSessionId &&
+      !contextState.latestUsage
+      ? await readAntigravityTranscriptUsageSummary(nativeSessionId).catch(() => null)
       : null
+
+    let contextEstimate: TranscriptContextEstimate | null = null
+    if (antigravityNativeUsage) {
+      const isConcreteAntigravityModel = (value: string | undefined): value is string =>
+        Boolean(value && value.trim() && value !== ANTIGRAVITY_DEFAULT_MODEL && value !== 'Antigravity')
+      const resolvedModel =
+        (isConcreteAntigravityModel(runtimeModelId) ? runtimeModelId : undefined)
+        ?? (isConcreteAntigravityModel(metadata.model) ? metadata.model : undefined)
+        ?? antigravityNativeUsage.latestStep.model
+        ?? runtimeModelId
+        ?? metadata.model
+        ?? 'Antigravity'
+      const rawMaxTokens = await this.getSessionModelContextWindow(
+        sessionId,
+        resolvedModel,
+        launchInfo,
+        officialRuntimeEnvs,
+      )
+      contextEstimate = this.buildTranscriptContextEstimate(
+        rawMaxTokens,
+        {
+          model: resolvedModel,
+          inputTokens: antigravityNativeUsage.latestStep.inputTokens,
+          outputTokens: antigravityNativeUsage.latestStep.outputTokens,
+          cacheReadInputTokens: antigravityNativeUsage.latestStep.cacheReadInputTokens,
+          cacheCreationInputTokens: antigravityNativeUsage.latestStep.cacheCreationInputTokens,
+        },
+        contextState.estimatedTokensFromMessages,
+        0,
+        contextState.transcriptHasMediaInput,
+      )
+      if (!usage) {
+        const totals = antigravityNativeUsage.totals
+        usage = {
+          source: 'transcript',
+          totalCostUSD: 0,
+          costDisplay: '$0.00',
+          hasUnknownModelCost: true,
+          totalAPIDuration: 0,
+          totalDecodeDuration: 0,
+          totalTtftDuration: 0,
+          totalDuration: totals.totalDuration,
+          totalLinesAdded: 0,
+          totalLinesRemoved: 0,
+          totalInputTokens: totals.inputTokens,
+          totalOutputTokens: totals.outputTokens,
+          totalCacheReadInputTokens: totals.cacheReadInputTokens,
+          totalCacheCreationInputTokens: totals.cacheCreationInputTokens,
+          totalWebSearchRequests: 0,
+          models: [{
+            model: resolvedModel,
+            displayName: resolvedModel,
+            inputTokens: totals.inputTokens,
+            outputTokens: totals.outputTokens,
+            cacheReadInputTokens: totals.cacheReadInputTokens,
+            cacheCreationInputTokens: totals.cacheCreationInputTokens,
+            webSearchRequests: 0,
+            costUSD: 0,
+            costDisplay: '$0.00',
+            contextWindow: rawMaxTokens,
+            maxOutputTokens: getModelMaxOutputTokens(resolvedModel).default,
+          }],
+        }
+      }
+    } else {
+      const latestContextUsage = resolveTranscriptContextUsage(contextState)
+      contextEstimate = latestContextUsage
+        ? this.buildTranscriptContextEstimate(
+            await this.getSessionModelContextWindow(sessionId, latestContextUsage.model, launchInfo, officialRuntimeEnvs),
+            latestContextUsage,
+            contextState.estimatedTokensFromMessages,
+            contextState.estimatedTokensAfterUsage + contextState.unreportedOutputTokens,
+            contextState.transcriptHasMediaInput,
+          )
+        : null
+    }
 
     return {
       launchInfo,
@@ -3698,6 +4038,7 @@ export class SessionService {
     const status = indexed ? this.localIndexGateway.getPublicStatus() : null
     const degradedPlan = indexed ? null : this.getDegradedListPlan()
     return JSON.stringify([scope, this.sessionListCacheGeneration,
+      readSessionArchives(scope).revision, readProjectIdentity(scope).revision,
       indexed && (status?.state === 'ready' || status?.state === 'building')
         ? status.lastUpdatedAt
         : degradedPlan
@@ -3759,7 +4100,7 @@ export class SessionService {
       // Thousands of sessions normally share a handful of workspaces. Resolve
       // each candidate once, preserving the same worktree/git boundary as list.
       const candidate = row.worktreeSession?.originalCwd || row.repository?.repoRoot || row.workDir || this.desanitizePath(row.projectPath)
-      const key = JSON.stringify([candidate, Boolean(row.workDir)])
+      const key = JSON.stringify([candidate, row.workDir, row.repository?.requestedWorkDir])
       let root = roots.get(key)
       if (!roots.has(key)) {
         root = await this.resolveProjectRootFromSessionMetadata({
@@ -3826,11 +4167,20 @@ export class SessionService {
   }
 
   /** List all sessions, optionally filtered by physical project path. */
-  async listSessions(options?: {
-    project?: string
-    limit?: number
-    offset?: number
-  }): Promise<{ sessions: SessionListItem[]; total: number }> {
+  async listSessions(options?: SessionListOptions): Promise<{ sessions: SessionListItem[]; total: number }> {
+    const scope = this.getConfigDir()
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const archiveRevision = readSessionArchives(scope).revision
+      const identityRevision = readProjectIdentity(scope).revision
+      const result = await this.listSessionsOnce(options)
+      // A storage switch belongs to subsequent requests. Repeating this scan
+      // after a switch would replace its original scope with another config's sessions.
+      if (scope !== this.getConfigDir() || (archiveRevision === readSessionArchives(scope).revision && identityRevision === readProjectIdentity(scope).revision)) return result
+    }
+    throw new ApiError(409, 'Session projects or archives changed during loading; retry', 'SESSION_LIST_CHANGED')
+  }
+
+  private async listSessionsOnce(options?: SessionListOptions): Promise<{ sessions: SessionListItem[]; total: number }> {
     this.syncSharedMutationEpoch()
     const routingMutationEpoch = getSharedSessionMutationState(this.localIndexGateway).epoch
     const hasInvalidPagination = [options?.limit, options?.offset]
@@ -3879,11 +4229,52 @@ export class SessionService {
     return await this.tryListSessionsFromIndex(options) ?? this.listSessionsFromFiles(options)
   }
 
-  private async listSessionsFromFiles(options?: {
-    project?: string
-    limit?: number
-    offset?: number
-  }): Promise<{ sessions: SessionListItem[]; total: number }> {
+  private readArchiveFilteredIndexPage(options: SessionListOptions): { sessions: IndexedSessionRow[]; total: number } {
+    const archiveIds = readSessionArchives(this.getConfigDir()).ids
+    if (archiveIds.size === 0) return options.archived
+      ? { sessions: [], total: 0 }
+      : this.localIndexGateway.listSessions(options)
+    const offset = options.offset ?? 0
+    const limit = options.limit ?? 50
+    const sessions: IndexedSessionRow[] = []
+    let total = 0
+    // Filter cheap index metadata before paginating. Only the returned page is
+    // hydrated; archiving cannot turn a 20-row request into a transcript scan.
+    for (let pageOffset = 0; ; pageOffset += 500) {
+      const page = this.localIndexGateway.listSessions({ project: options.project, offset: pageOffset, limit: 500 })
+      for (const row of page.sessions) {
+        if (archiveIds.has(row.id) !== Boolean(options.archived)) continue
+        if (total >= offset && sessions.length < limit) sessions.push(row)
+        total += 1
+      }
+      if (page.sessions.length === 0 || pageOffset + page.sessions.length >= page.total) break
+    }
+    return { sessions, total }
+  }
+
+  isSessionArchived(sessionId: string): boolean {
+    return readSessionArchives(this.getConfigDir()).ids.has(sessionId)
+  }
+
+  listArchivedSessionIds(): string[] {
+    return [...readSessionArchives(this.getConfigDir()).ids]
+  }
+
+  async setSessionArchived(sessionId: string, archived: boolean, assertIdle: () => void = () => {}): Promise<void> {
+    const scope = this.getConfigDir()
+    await withSessionArchiveLock(scope, async () => {
+      const found = await this.findSessionFile(sessionId)
+      if (!found) throw ApiError.notFound(`Session not found: ${sessionId}`)
+      if (scope !== this.getConfigDir()) throw ApiError.conflict('Session storage changed; retry')
+      // No asynchronous boundary between the final check and the atomic state
+      // write. Cleanup cannot remove the file checked under the same lock.
+      if (archived) assertIdle()
+      writeSessionArchive(scope, sessionId, archived)
+      this.invalidateSessionListCache()
+    })
+  }
+
+  private async listSessionsFromFiles(options?: SessionListOptions): Promise<{ sessions: SessionListItem[]; total: number }> {
     this.syncSharedMutationEpoch()
     const scope = this.getConfigDir()
     this.prepareSessionListCaches(scope)
@@ -3919,14 +4310,10 @@ export class SessionService {
     }
   }
 
-  private async tryListSessionsFromIndex(options?: {
-    project?: string
-    limit?: number
-    offset?: number
-  }, requireReady = false): Promise<{ sessions: SessionListItem[]; total: number } | null> {
+  private async tryListSessionsFromIndex(options?: SessionListOptions, requireReady = false): Promise<{ sessions: SessionListItem[]; total: number } | null> {
     const indexedMutationEpoch = getSharedSessionMutationState(this.localIndexGateway).epoch
     try {
-      const indexedPage = this.localIndexGateway.listSessions({
+      const indexedPage = this.readArchiveFilteredIndexPage({
         ...(options?.project
           ? {
               project: this.sanitizePath(
@@ -3936,6 +4323,7 @@ export class SessionService {
           : {}),
         ...(options?.limit !== undefined ? { limit: options.limit } : {}),
         ...(options?.offset !== undefined ? { offset: options.offset } : {}),
+        archived: options?.archived,
       })
       if (!this.indexStatusRemainsUsable()) {
         this.markIndexReadFailure()
@@ -3962,7 +4350,7 @@ export class SessionService {
             row.id,
             projectsRoot,
           )
-          sessions.push(await this.hydrateIndexedSession(row, pathExists))
+          sessions.push(await this.hydrateIndexedSession(row, pathExists, Boolean(options?.archived)))
         } catch {
           // Drop a single stale/unreadable row instead of scanning every JSONL.
         }
@@ -3990,7 +4378,7 @@ export class SessionService {
    * in the index's own order before paginating.
    */
   private async tryListSessionsFromDegradedIndex(
-    options: { project?: string; limit?: number; offset?: number } | undefined,
+    options: SessionListOptions | undefined,
     plan: DegradedListPlan,
   ): Promise<{ sessions: SessionListItem[]; total: number } | null> {
     const mutationEpoch = getSharedSessionMutationState(this.localIndexGateway).epoch
@@ -4016,7 +4404,9 @@ export class SessionService {
       }
       rows.push(...await this.readExcludedTranscriptRows(plan, scope, project))
       if (rows.length === 0) return null
-      rows.sort(compareIndexedListRows)
+      const archiveIds = readSessionArchives(scope).ids
+      const visibleRows = rows.filter(row => archiveIds.has(row.id) === Boolean(options?.archived))
+      visibleRows.sort(compareIndexedListRows)
 
       // Same defaults as the index and file lists.
       const offset = options?.offset ?? 0
@@ -4024,17 +4414,17 @@ export class SessionService {
       const sessions: SessionListItem[] = []
       const pathExists = this.createCachedPathExists()
       const projectsRoot = await fs.realpath(this.getProjectsDir())
-      for (const row of rows.slice(offset, offset + limit)) {
+      for (const row of visibleRows.slice(offset, offset + limit)) {
         try {
           await this.validateIndexedTranscriptPath(row.transcriptPath, row.projectPath, row.id, projectsRoot)
-          sessions.push(await this.hydrateIndexedSession(row, pathExists))
+          sessions.push(await this.hydrateIndexedSession(row, pathExists, Boolean(options?.archived)))
         } catch {
           // Drop a single stale/unreadable row, like the healthy index list.
         }
       }
       if (mutationEpoch !== getSharedSessionMutationState(this.localIndexGateway).epoch) return null
-      if (sessions.length === 0) return null
-      return { sessions, total: rows.length }
+      if (sessions.length === 0 && visibleRows.length > 0) return null
+      return { sessions, total: visibleRows.length }
     } catch {
       this.markIndexReadFailure()
       return null
@@ -4044,6 +4434,7 @@ export class SessionService {
   private async hydrateIndexedSession(
     row: IndexedSessionRow,
     pathExists = (targetPath: string | null) => this.pathExists(targetPath),
+    archived = this.isSessionArchived(row.id),
   ): Promise<SessionListItem> {
     const workDir = row.workDir
     const projectRoot = await this.resolveProjectRootFromSessionMetadata({
@@ -4061,6 +4452,7 @@ export class SessionService {
     })
     return {
       id: row.id,
+      ...(archived ? { archived: true } : {}),
       title: row.title,
       createdAt: row.createdAt,
       modifiedAt: row.modifiedAt,
@@ -4156,17 +4548,15 @@ export class SessionService {
   }
 
   private async loadSessionList(
-    options: {
-      project?: string
-      limit?: number
-      offset?: number
-    } | undefined,
+    options: SessionListOptions | undefined,
     cacheKey: string,
     cacheGeneration: number,
     sharedMutationEpoch: number,
     scope: string,
   ): Promise<{ sessions: SessionListItem[]; total: number }> {
-    const sessionFiles = await this.discoverSessionFiles(options?.project, scope)
+    const archiveIds = readSessionArchives(scope).ids
+    const sessionFiles = (await this.discoverSessionFiles(options?.project, scope))
+      .filter(file => archiveIds.has(file.sessionId) === Boolean(options?.archived))
     if (!options?.project && this.activeSessionListCacheScope === scope) {
       const discoveredPaths = new Set(sessionFiles.map(file => file.filePath))
       for (const filePath of this.sessionListSummaryCache.keys()) {
@@ -4237,6 +4627,7 @@ export class SessionService {
 
         items.push({
           id: sessionId,
+          ...(archiveIds.has(sessionId) ? { archived: true } : {}),
           title: summary.title,
           createdAt: summary.createdAt,
           modifiedAt: summary.modifiedAt,
@@ -4346,6 +4737,7 @@ export class SessionService {
     return {
       id: sessionId,
       title,
+      ...(this.isSessionArchived(sessionId) ? { archived: true } : {}),
       createdAt,
       modifiedAt: this.resolveTranscriptModifiedAtFromEntries(entries) ?? stat.mtime.toISOString(),
       messageCount: messages.length,
@@ -4558,7 +4950,13 @@ export class SessionService {
 
   /** Read only the addressed Agent call and result. Ordinary transcript bodies
    * are parsed one bounded record at a time and never retained by card lookup. */
-  async getSubagentRunLookup(sessionId: string, toolRef: string, agentId?: string): Promise<SubagentTranscript> {
+  async getSubagentRunLookup(
+    sessionId: string,
+    toolRef: string,
+    agentId?: string,
+    signal?: AbortSignal,
+  ): Promise<SubagentTranscript> {
+    signal?.throwIfAborted()
     const found = await this.findSessionFile(sessionId)
     if (!found) throw ApiError.notFound(`Session not found: ${sessionId}`)
     const filePath = agentId ? this.subagentTranscriptPath(found.projectDir, sessionId, agentId) : found.filePath
@@ -4573,14 +4971,49 @@ export class SessionService {
     const key = JSON.stringify([filePath, toolRef])
     const cached = this.subagentLookupCache.get(key)
     if (cached?.version === version) return cached.transcript
-    return withHistoryReadBudget(undefined, async () => {
+    return withHistoryReadBudget(signal, async () => {
       const entries: RawEntry[] = []
-      const taskNotifications: SessionTaskNotification[] = []
+      const taskNotifications = new Map<string, SessionTaskNotification>()
+      const antigravitySpawnsByKey = new Map<string, string[]>()
+      let antigravitySpawnOrdinal: number | undefined
       let bytes = 0
       let incomplete = false
       const scan = await streamBoundedHistory(filePath, raw => {
         const entry = raw as RawEntry
         const message = raw.message as { role?: string; content?: unknown } | undefined
+        if (Array.isArray(message?.content)) {
+          for (const block of message.content as any[]) {
+            if (block?.type !== 'tool_use' || typeof block.id !== 'string') continue
+            const isAgyTool = block.name === 'invoke_subagent' || block.name === 'Antigravity: Run invoke_subagent'
+            const input = block.input && typeof block.input === 'object' && !Array.isArray(block.input)
+              ? block.input as Record<string, unknown>
+              : null
+            const inputTypeName = typeof input?.TypeName === 'string' && input.TypeName.length > 0
+              ? input.TypeName
+              : typeof input?.typeName === 'string' && input.typeName.length > 0
+                ? input.typeName
+                : ''
+            const inputRole = typeof input?.Role === 'string' && input.Role.length > 0
+              ? input.Role
+              : typeof input?.role === 'string' && input.role.length > 0
+                ? input.role
+                : ''
+            const isAgyAgent = block.name === 'Agent' && (input?.antigravityToolName === 'invoke_subagent' || Boolean(inputTypeName))
+            if (!isAgyTool && !isAgyAgent) continue
+            const spawnKey = `${inputTypeName}\u0000${inputRole}`
+            let seenIds = antigravitySpawnsByKey.get(spawnKey)
+            if (!seenIds) {
+              seenIds = []
+              antigravitySpawnsByKey.set(spawnKey, seenIds)
+            }
+            if (ids.has(block.id) && antigravitySpawnOrdinal === undefined) {
+              antigravitySpawnOrdinal = seenIds.includes(block.id) ? seenIds.indexOf(block.id) : seenIds.length
+            }
+            if (!seenIds.includes(block.id)) {
+              seenIds.push(block.id)
+            }
+          }
+        }
         const content = Array.isArray(message?.content) ? message.content.filter((block: any) =>
           block?.type === 'tool_use' ? ids.has(block.id) : block?.type === 'tool_result' && ids.has(block.tool_use_id)) : []
         const notices = this.taskNotificationsFromEntries([entry]).filter(notice => ids.has(notice.toolUseId))
@@ -4589,17 +5022,31 @@ export class SessionService {
         if (selected?.bodyTruncated) incomplete = true
         const selectedBytes = (selected ? Buffer.byteLength(JSON.stringify(selected)) : 0) +
           (notices.length ? Buffer.byteLength(JSON.stringify(notices)) : 0)
-        if (bytes + selectedBytes > 2 * 1024 * 1024 || entries.length + taskNotifications.length + (selected ? 1 : 0) + notices.length > 2048) {
+        if (bytes + selectedBytes > 2 * 1024 * 1024 || entries.length + taskNotifications.size + (selected ? 1 : 0) + notices.length > 2048) {
           incomplete = true
           return
         }
         bytes += selectedBytes
         if (selected) entries.push(selected as RawEntry)
-        taskNotifications.push(...notices)
-      }, undefined, { maxRecordBytes: HISTORY_SEMANTIC_RECORD_BYTES })
+        // A terminal event can appear as the desktop's persisted notification
+        // and again when the CLI queues/drains it. Match full-history replay's
+        // owner/tool identity so these copies do not look like competing runs.
+        for (const notice of notices) {
+          taskNotifications.set(sessionTaskNotificationIdentity(notice), notice)
+        }
+      }, signal, { maxRecordBytes: HISTORY_SEMANTIC_RECORD_BYTES })
       // A skipped record may be unrelated to this Agent. Preserve the evidence
       // we did read without claiming that absence proves a missing run.
-      const transcript = { messages: this.entriesToMessages(entries), taskNotifications, historyComplete: !incomplete && scan.omittedRecords === 0 }
+      const serializedSpawns = antigravitySpawnsByKey.size > 0
+        ? Object.fromEntries(antigravitySpawnsByKey.entries())
+        : undefined
+      const transcript: SubagentTranscript = {
+        messages: this.entriesToMessages(entries),
+        taskNotifications: [...taskNotifications.values()],
+        historyComplete: !incomplete && scan.omittedRecords === 0,
+        ...(antigravitySpawnOrdinal !== undefined ? { antigravitySpawnOrdinal } : {}),
+        ...(serializedSpawns ? { antigravitySpawnsByKey: serializedSpawns } : {}),
+      }
       this.subagentLookupCache.delete(key)
       this.subagentLookupCache.set(key, { version, transcript })
       while (this.subagentLookupCache.size > 4) this.subagentLookupCache.delete(this.subagentLookupCache.keys().next().value!)
@@ -4610,9 +5057,10 @@ export class SessionService {
   async getSubagentTranscript(
     sessionId: string,
     agentId: string,
-    options: { bounded?: boolean; toolUseId?: string } = {},
+    options: { bounded?: boolean; toolUseId?: string; signal?: AbortSignal } = {},
   ): Promise<SubagentTranscript> {
-    if (options.toolUseId) return this.getSubagentRunLookup(sessionId, options.toolUseId, agentId)
+    options.signal?.throwIfAborted()
+    if (options.toolUseId) return this.getSubagentRunLookup(sessionId, options.toolUseId, agentId, options.signal)
     const found = await this.findSessionFile(sessionId)
     if (!found) throw ApiError.notFound(`Session not found: ${sessionId}`)
     const filePath = this.subagentTranscriptPath(found.projectDir, sessionId, agentId)
@@ -4621,7 +5069,7 @@ export class SessionService {
         // A byte-bounded small transcript can preserve the full Activity view,
         // including more than 1000 tiny records. Large files use the tail page.
         if ((await fs.stat(filePath)).size <= 1536 * 1024) {
-          return await withHistoryReadBudget(undefined, async () => {
+          return await withHistoryReadBudget(options.signal, async () => {
             const entries: RawEntry[] = []
             let retainedBytes = 0
             const scan = await streamBoundedHistory(filePath, entry => {
@@ -4629,12 +5077,12 @@ export class SessionService {
               if (retainedBytes > 2 * 1024 * 1024) throw new ApiError(413, 'Agent transcript changed beyond its viewing budget', 'SUBAGENT_RECORD_LIMIT')
               if (entries.length >= 10_000) throw new ApiError(413, 'Agent transcript exceeds its record budget', 'SUBAGENT_RECORD_LIMIT')
               entries.push(entry as RawEntry)
-            }, undefined, { maxRecordBytes: HISTORY_SEMANTIC_RECORD_BYTES })
+            }, options.signal, { maxRecordBytes: HISTORY_SEMANTIC_RECORD_BYTES })
             return { messages: this.entriesToMessages(entries), taskNotifications: this.taskNotificationsFromEntries(entries), historyComplete: scan.omittedRecords === 0 }
           })
         }
-        const result = await readBoundedHistoryPage(filePath)
-        const projection = await this.projectHistoryPageEntries(filePath, result, undefined, true)
+        const result = await readBoundedHistoryPage(filePath, { signal: options.signal })
+        const projection = await this.projectHistoryPageEntries(filePath, result, options.signal, true)
         const entries = result.entries.map(item => item.entry as RawEntry)
         return {
           messages: this.entriesToMessages(projection.entries),
@@ -4675,11 +5123,29 @@ export class SessionService {
     } finally { await handle.close() }
   }
 
+  /**
+   * A subagent's launch metadata sidecar. What it carries only describes the
+   * run, so an absent, unreadable or oversized sidecar reads as none rather
+   * than failing the run view.
+   */
+  async getSubagentMetadata(sessionId: string, agentId: string): Promise<Record<string, unknown> | null> {
+    const found = await this.findSessionFile(sessionId)
+    if (!found) return null
+    const transcriptPath = this.subagentTranscriptPath(found.projectDir, sessionId, agentId)
+    try {
+      return await this.readSubagentMetadata(transcriptPath.replace(/\.jsonl$/, '.meta.json'))
+    } catch {
+      return null
+    }
+  }
+
   async findSubagentAgentIdByToolUseId(
     sessionId: string,
     toolUseId: string,
     expectedOwnerAgentId: string | null,
+    signal?: AbortSignal,
   ): Promise<string | null> {
+    signal?.throwIfAborted()
     const found = await this.findSessionFile(sessionId)
     if (!found) {
       throw ApiError.notFound(`Session not found: ${sessionId}`)
@@ -4697,6 +5163,7 @@ export class SessionService {
     let metadataComplete = true
 
     for (const metadataFile of files.filter((file) => file.endsWith('.meta.json'))) {
+      signal?.throwIfAborted()
       try {
         const metadata = await this.readSubagentMetadata(path.join(subagentsDir, metadataFile))
         if (metadata.toolUseId !== toolUseId) continue
@@ -4709,6 +5176,7 @@ export class SessionService {
         })
       } catch (error) {
         if (error instanceof ApiError) throw error
+        if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError')
         // A half-written sidecar must not hide the other candidates.
         metadataComplete = false
       }
@@ -4739,8 +5207,9 @@ export class SessionService {
   async getSubagentTranscriptFragmentsByAgentType(
     sessionId: string,
     agentType: string,
-    options: { bounded?: boolean; toolUseId?: string } = {},
+    options: { bounded?: boolean; toolUseId?: string; signal?: AbortSignal } = {},
   ): Promise<SubagentTranscriptFragment[]> {
+    options.signal?.throwIfAborted()
     const found = await this.findSessionFile(sessionId)
     if (!found) {
       throw ApiError.notFound(`Session not found: ${sessionId}`)
@@ -4757,6 +5226,7 @@ export class SessionService {
     const fragments: SubagentTranscriptFragment[] = []
 
     for (const metadataFile of files.filter((file) => file.endsWith('.meta.json'))) {
+      options.signal?.throwIfAborted()
       try {
         const metadata = await this.readSubagentMetadata(path.join(subagentsDir, metadataFile))
         if (metadata.agentType !== agentType) continue
@@ -4775,6 +5245,7 @@ export class SessionService {
         if (options.bounded && (fragments.length > 16 || Buffer.byteLength(JSON.stringify(fragments)) > 4 * 1024 * 1024)) throw new ApiError(413, 'Agent fragments exceed their viewing budget', 'SUBAGENT_FRAGMENTS_LIMIT')
       } catch (error) {
         if (error instanceof ApiError) throw error
+        if (options.signal?.aborted) throw options.signal.reason ?? new DOMException('Aborted', 'AbortError')
         // A partially persisted fragment must not hide the other resumable runs.
       }
     }
@@ -4829,8 +5300,18 @@ export class SessionService {
     repositoryOptions?: CreateSessionRepositoryOptions,
     permissionMode?: string,
     agentProfile: 'standard' | 'lean' = 'standard',
+    runtimeOptions?: {
+      launchProviderId?: string
+      providerId?: string
+      modelId?: string
+      effortLevel?: string
+    },
   ): Promise<{ sessionId: string; workDir: string; agentProfile: 'standard' | 'lean' }> {
     if (agentProfile === 'lean' && permissionMode === 'plan') throw new Error('Plan mode is unavailable in lean sessions. Choose another permission mode.')
+    const effectiveProviderId = runtimeOptions?.providerId ?? runtimeOptions?.launchProviderId
+    if (effectiveProviderId === ANTIGRAVITY_PROVIDER_ID && agentProfile === 'lean') {
+      throw new ApiError(400, 'Antigravity is unavailable in lean sessions.', 'ANTIGRAVITY_UNSUPPORTED')
+    }
     // Default to user home directory when no workDir specified
     const persist = this.shouldPersistSession()
     const resolvedWorkDir = workDir || os.homedir()
@@ -4846,7 +5327,9 @@ export class SessionService {
       sessionId,
     )
     const absWorkDir = preparedWorkspace.workDir
-    registerFilesystemAccessRoot(absWorkDir)
+    const { additionalDirectories: configuredDirectories } = await new DesktopUiPreferencesService().getProjectDirectories(preparedWorkspace.repository?.requestedWorkDir || absWorkDir)
+    const additionalDirectories = await validateProjectAdditionalDirectories(absWorkDir, configuredDirectories)
+    registerCanonicalFilesystemAccessRoot(absWorkDir)
     console.log(
       `[SessionService] createSession: requested workDir=${JSON.stringify(
         workDir,
@@ -4876,26 +5359,39 @@ export class SessionService {
       isSnapshotUpdate: false,
     }
 
+    const initialRuntimeMeta = runtimeOptions?.providerId === ANTIGRAVITY_PROVIDER_ID
+      ? {
+          runtimeProviderId: ANTIGRAVITY_PROVIDER_ID,
+          ...(runtimeOptions.modelId ? { runtimeModelId: runtimeOptions.modelId } : {}),
+          ...(runtimeOptions.effortLevel && VALID_SESSION_EFFORT_LEVELS.has(runtimeOptions.effortLevel)
+            ? { effortLevel: runtimeOptions.effortLevel }
+            : {}),
+        }
+      : {}
+
     // Store actual workDir for later retrieval
     const metaEntry = {
       type: 'session-meta',
       isMeta: true,
+      additionalDirectories,
       workDir: absWorkDir,
       agentProfile,
       repository: preparedWorkspace.repository,
       ...(permissionMode && VALID_SESSION_PERMISSION_MODES.has(permissionMode)
         ? { permissionMode }
         : {}),
+      ...initialRuntimeMeta,
       timestamp: now,
     }
 
     if (!persist || !this.shouldPersistSession()) this.memoryLaunchInfo.set(this.memorySessionKey(sessionId), {
-      filePath, projectDir: sanitized, workDir: absWorkDir,
+      filePath, projectDir: sanitized, workDir: absWorkDir, additionalDirectories,
       repository: preparedWorkspace.repository, transcriptMessageCount: 0,
       customTitle: null,
       agentProfile,
       ...(permissionMode && VALID_SESSION_PERMISSION_MODES.has(permissionMode)
         ? { permissionMode } : {}),
+      ...initialRuntimeMeta,
     })
     if (persist && this.shouldPersistSession()) {
       await fs.writeFile(filePath, JSON.stringify(initialEntry) + '\n' + JSON.stringify(metaEntry) + '\n', 'utf-8')
@@ -4907,21 +5403,31 @@ export class SessionService {
   }
 
   /**
-   * Delete a session's JSONL file.
+   * Delete a session's JSONL file(s).
    */
   async deleteSession(sessionId: string): Promise<void> {
-    const found = await this.findSessionFile(sessionId)
-    if (!found && !this.memoryLaunchInfo.has(this.memorySessionKey(sessionId)) &&
-      !this.knownSessionKeys.has(this.memorySessionKey(sessionId))) {
-      throw ApiError.notFound(`Session not found: ${sessionId}`)
-    }
+    await this.withSessionMetadataMutation(sessionId, async () => {
+      const matches = await this.findSessionFiles(sessionId)
+      const memKey = this.memorySessionKey(sessionId)
+      if (matches.length === 0 && !this.memoryLaunchInfo.has(memKey) &&
+        !this.knownSessionKeys.has(memKey)) {
+        throw ApiError.notFound(`Session not found: ${sessionId}`)
+      }
 
-    if (found) await fs.unlink(found.filePath)
-    this.knownSessionKeys.delete(this.memorySessionKey(sessionId))
-    this.memoryLaunchInfo.delete(this.memorySessionKey(sessionId))
-    this.privateTitles.delete(this.memorySessionKey(sessionId))
-    if (found) this.sessionListSummaryCache.delete(found.filePath)
-    this.invalidateSessionListCache()
+      for (const match of matches) {
+        try {
+          await fs.unlink(match.filePath)
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error
+        }
+        this.sessionListSummaryCache.delete(match.filePath)
+      }
+      this.knownSessionKeys.delete(memKey)
+      this.memoryLaunchInfo.delete(memKey)
+      this.privateTitles.delete(memKey)
+      this.antigravityAppendTargets.delete(memKey)
+      this.invalidateSessionListCache()
+    })
   }
 
   async deleteSessions(sessionIds: string[]): Promise<DeleteSessionsResult> {
@@ -5020,6 +5526,33 @@ export class SessionService {
     return (await this.getMetadataProjection(found.filePath, found.projectDir)).customTitle
   }
 
+  async getSessionTitleMetadata(sessionId: string): Promise<{
+    customTitle: string | null
+    goalTitle: string | null
+    aiTitle: string | null
+  }> {
+    if (isSideChatId(sessionId)) {
+      return {
+        customTitle: getSideChat(sessionId)?.launchInfo.customTitle ?? null,
+        goalTitle: null,
+        aiTitle: null,
+      }
+    }
+    const memory = this.memoryLaunchInfo.get(this.memorySessionKey(sessionId))
+    if (memory?.customTitle) {
+      return { customTitle: memory.customTitle, goalTitle: null, aiTitle: null }
+    }
+    const found = await this.findSessionFile(sessionId)
+    if (!found) return { customTitle: null, goalTitle: null, aiTitle: null }
+
+    const projection = await this.getMetadataProjection(found.filePath, found.projectDir)
+    return {
+      customTitle: projection.customTitle,
+      goalTitle: projection.goalTitle,
+      aiTitle: projection.aiTitle,
+    }
+  }
+
   /**
    * Get the actual working directory for a session.
    * First checks for stored session-meta entry, then falls back to desanitizePath.
@@ -5033,6 +5566,43 @@ export class SessionService {
 
     const projection = await this.getMetadataProjection(found.filePath, found.projectDir)
     return projection.launchInfo.workDir
+  }
+
+  /**
+   * Directory a resumed CLI has to start in. `--resume <id>` only looks in the
+   * project folder of the CLI's startup directory, but a CLI that entered a
+   * worktree mid-session (EnterWorktree) keeps writing to the folder it started
+   * in while system/init, and so workDir, reports the worktree. Starting from a
+   * directory the transcript recorded that maps to its folder lets the CLI find
+   * the conversation and re-enter the worktree from its worktree-state record.
+   */
+  async resolveResumeLaunchDir(sessionId: string, workDir: string): Promise<string> {
+    const found = await this.findSessionFile(sessionId)
+    const transcript = found ? await statFileIdentity(found.filePath) : null
+    if (!found || !transcript) return workDir
+    // Compare file identity rather than folder names: case-insensitive volumes
+    // can spell the same folder differently.
+    const holdsTranscript = async (directory: string) => {
+      const resolved = await fs.realpath(directory).catch(() => null)
+      if (!resolved) return false
+      const folder = this.sanitizePath(normalizeDriveRootPathForPlatform(resolved.normalize('NFC')))
+      return isSameFileIdentity(transcript, await statFileIdentity(path.join(this.getProjectsDir(), folder, `${sessionId}.jsonl`)))
+    }
+    if (await holdsTranscript(workDir)) return workDir
+
+    const recorded = new Set<string>()
+    await this.streamJsonlFile(found.filePath, (entry) => {
+      const record = entry as Record<string, unknown>
+      if (typeof record.cwd === 'string') recorded.add(record.cwd)
+      if (entry.type === 'session-meta' && typeof record.workDir === 'string') recorded.add(record.workDir)
+    }).catch((error) => {
+      // Oversized records are still read past; keep the directories seen.
+      console.warn(`[SessionService] resolveResumeLaunchDir: transcript scan for ${sessionId} incomplete:`, error)
+    })
+    for (const directory of recorded) {
+      if (directory !== workDir && await holdsTranscript(directory)) return directory
+    }
+    return workDir
   }
 
   async getSessionMessageCwd(
@@ -5051,6 +5621,13 @@ export class SessionService {
     return typeof entry?.cwd === 'string' && entry.cwd.trim() ? entry.cwd : null
   }
 
+  async getSessionStatusMetadata(sessionId: string): Promise<Pick<SessionMetadataProjection, 'launchInfo' | 'transcriptMetadata'> | null> {
+    const found = await this.findSessionFile(sessionId)
+    if (!found) return null
+    const { launchInfo, transcriptMetadata } = await this.getMetadataProjection(found.filePath, found.projectDir)
+    return { launchInfo, transcriptMetadata }
+  }
+
   /**
    * Inspect how a session should be launched.
    * Placeholder desktop-created sessions have zero transcript messages.
@@ -5058,22 +5635,32 @@ export class SessionService {
   async getSessionLaunchInfo(sessionId: string): Promise<SessionLaunchInfo | null> {
     if (isSideChatId(sessionId)) {
       const side = getSideChat(sessionId)
-      return side && !side.closed ? { ...side.launchInfo } : null
+      return side && !side.closed ? { ...side.launchInfo, additionalDirectories: [...(side.launchInfo.additionalDirectories ?? [])] } : null
     }
     const memory = this.memoryLaunchInfo.get(this.memorySessionKey(sessionId))
     const found = await this.findSessionFile(sessionId)
-    if (!found) return memory ? { ...memory, transcriptMessageCount: 0 } : null
+    if (!found) return memory ? { ...memory, additionalDirectories: [...(memory.additionalDirectories ?? [])], transcriptMessageCount: 0 } : null
 
     const projection = await this.getMetadataProjection(found.filePath, found.projectDir)
     const projected = projection.launchInfo
-    return { ...projected, ...memory, transcriptMessageCount: projected.transcriptMessageCount }
+    return { ...projected, ...memory, additionalDirectories: [...(memory?.additionalDirectories ?? projected.additionalDirectories ?? [])], transcriptMessageCount: projected.transcriptMessageCount }
   }
 
   async deleteSessionFile(sessionId: string): Promise<void> {
-    const found = await this.findSessionFile(sessionId)
-    if (!found) return
-    await fs.unlink(found.filePath)
-    this.invalidateSessionListCache()
+    await this.withSessionMetadataMutation(sessionId, async () => {
+      const matches = await this.findSessionFiles(sessionId)
+      if (matches.length === 0) return
+      for (const match of matches) {
+        try {
+          await fs.unlink(match.filePath)
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error
+        }
+        this.sessionListSummaryCache.delete(match.filePath)
+      }
+      this.antigravityAppendTargets.delete(this.memorySessionKey(sessionId))
+      this.invalidateSessionListCache()
+    })
   }
 
   async clearSessionTranscript(
@@ -5083,6 +5670,7 @@ export class SessionService {
     preservedCustomTitle?: string | null,
   ): Promise<void> {
     if (isSideChatId(sessionId)) throw ApiError.conflict('Open a new side chat to clear temporary history')
+    this.antigravityAppendTargets.delete(this.memorySessionKey(sessionId))
     const persist = this.shouldPersistSession()
     const nextEpoch = (this.taskNotificationMutationEpochs.get(sessionId) ?? 0) + 1
     this.taskNotificationMutationEpochs.set(sessionId, nextEpoch)
@@ -5102,8 +5690,13 @@ export class SessionService {
           projectDir, workDir, transcriptMessageCount: 0, customTitle: null,
         } : null)
         if (info) {
+          const {
+            nativeSessionId: _detachedNativeSessionId,
+            antigravityForkSeedPending: _detachedForkSeedPending,
+            ...restInfo
+          } = info
           this.memoryLaunchInfo.set(this.memorySessionKey(sessionId), {
-            ...info,
+            ...restInfo,
             transcriptMessageCount: 0,
             customTitle: preservedCustomTitle?.trim() || null,
             ...(preservedPermissionMode && VALID_SESSION_PERMISSION_MODES.has(preservedPermissionMode)
@@ -5135,13 +5728,16 @@ export class SessionService {
         extra: {} as Record<string, unknown>,
         permissionMode: undefined as string | undefined,
         runtime: {} as { runtimeProviderId?: string | null, runtimeModelId?: string, effortLevel?: string, openAIFastMode?: boolean } }
+      let detachesAntigravity = false
       await streamBoundedHistory(found.filePath, entry => {
         const record = entry as RawEntry
         if (record.type === 'session-meta') {
           // Unknown extension fields merge as patches. The runtime selection does
           // not: a complete selection without effortLevel means auto, so it is
           // reduced exactly like the launch metadata projection instead.
-          const { runtimeProviderId, runtimeModelId, effortLevel: _effortLevel, openAIFastMode, ...extension } = entry
+          // /clear 清空界面历史，也必须与原 Antigravity 对话及待接力状态解绑。
+          const { runtimeProviderId, runtimeModelId, effortLevel: _effortLevel, openAIFastMode, nativeSessionId, antigravitySessionId, antigravityForkSeedPending: _antigravityForkSeedPending, ...extension } = entry
+          detachesAntigravity ||= typeof nativeSessionId === 'string' || typeof antigravitySessionId === 'string' || _antigravityForkSeedPending === true
           Object.assign(preserved.extra, extension)
           if (runtimeProviderId === null || typeof runtimeProviderId === 'string') preserved.runtime.runtimeProviderId = runtimeProviderId
           if (typeof runtimeModelId === 'string') preserved.runtime.runtimeModelId = runtimeModelId
@@ -5206,13 +5802,22 @@ export class SessionService {
 
       if (!this.shouldPersistSession()) return
       this.memoryLaunchInfo.delete(this.memorySessionKey(sessionId))
-      await fs.writeFile(
-        found.filePath,
-        [initialEntry, metaEntry, ...(customTitleEntry ? [customTitleEntry] : [])]
-          .map(entry => JSON.stringify(entry))
-          .join('\n') + '\n',
-        'utf-8',
-      )
+      const replacement = [initialEntry, metaEntry, ...(customTitleEntry ? [customTitleEntry] : [])]
+        .map(entry => JSON.stringify(entry))
+        .join('\n') + '\n'
+      if (detachesAntigravity) {
+        // 替换文件而不是原地截断，确保已缓存的历史游标不会读到旧 ACP 回合。
+        const tempFilePath = `${found.filePath}.clear-${crypto.randomUUID()}.tmp`
+        try {
+          await fs.writeFile(tempFilePath, replacement, { flag: 'wx', mode: 0o600 })
+          if (!this.shouldPersistSession()) return
+          await fs.rename(tempFilePath, found.filePath)
+        } finally {
+          await fs.rm(tempFilePath, { force: true })
+        }
+      } else {
+        await fs.writeFile(found.filePath, replacement, 'utf-8')
+      }
       if (customTitleEntry) {
         this.syncIndexedSessionTitle(sessionId, customTitleEntry.customTitle)
       }
@@ -5235,18 +5840,107 @@ export class SessionService {
     }
   }
 
+  async appendAntigravityMessages(
+    sessionId: string,
+    nativeSessionId: string,
+    messages: Record<string, unknown>[],
+    isCurrent: () => boolean,
+  ): Promise<void> {
+    await this.withSessionMetadataMutation(sessionId, async () => {
+      if (!this.shouldPersistSession() || !isCurrent()) {
+        throw new Error('Antigravity session is no longer active')
+      }
+      const key = this.memorySessionKey(sessionId)
+      const cached = this.antigravityAppendTargets.get(key)
+      let filePath: string | undefined
+      let workDir: string | undefined
+
+      if (cached && cached.nativeSessionId === nativeSessionId) {
+        try {
+          const preStat = await fs.stat(cached.filePath, { bigint: true })
+          if (
+            preStat.dev === cached.dev
+            && preStat.ino === cached.ino
+            && preStat.size === cached.size
+            && preStat.mtimeNs === cached.mtimeNs
+          ) {
+            filePath = cached.filePath
+            workDir = cached.workDir
+          }
+        } catch {
+          // File moved or removed; fall through to authoritative launch-info resolution.
+        }
+      }
+
+      if (!filePath || !workDir) {
+        const launchInfo = await this.getSessionLaunchInfo(sessionId)
+        if (!this.shouldPersistSession() || !isCurrent() || launchInfo?.nativeSessionId !== nativeSessionId) {
+          this.antigravityAppendTargets.delete(key)
+          throw new Error('Antigravity session is no longer active')
+        }
+        filePath = launchInfo.filePath
+        workDir = launchInfo.workDir
+      }
+
+      let postStat: Awaited<ReturnType<typeof fs.stat>>
+      const handle = await fs.open(filePath, constants.O_WRONLY | constants.O_APPEND)
+      try {
+        if (!this.shouldPersistSession() || !isCurrent()) throw new Error('Antigravity session is no longer active')
+        const fallbackTimestamp = new Date().toISOString()
+        await handle.writeFile(messages.map(message => JSON.stringify({
+          timestamp: fallbackTimestamp, ...message, sessionId, cwd: workDir,
+        }) + '\n').join(''), 'utf-8')
+        postStat = await handle.stat({ bigint: true })
+      } finally {
+        await handle.close()
+      }
+
+      const now = this.now()
+      const hasStructuralEntry = messages.some(message => (
+        message.type === 'user'
+        || message.type === 'file-history-snapshot'
+        || (message.type === 'system' && message.subtype === 'compact_boundary')
+      ))
+      const shouldInvalidateList =
+        !cached
+        || cached.filePath !== filePath
+        || hasStructuralEntry
+        || now - cached.lastListInvalidatedAt >= ANTIGRAVITY_LIST_INVALIDATE_THROTTLE_MS
+      const lastListInvalidatedAt = shouldInvalidateList ? now : cached.lastListInvalidatedAt
+      if (shouldInvalidateList) {
+        this.invalidateSessionListCache()
+      }
+
+      this.antigravityAppendTargets.delete(key)
+      this.antigravityAppendTargets.set(key, {
+        nativeSessionId,
+        filePath,
+        workDir,
+        dev: postStat.dev as bigint,
+        ino: postStat.ino as bigint,
+        size: postStat.size as bigint,
+        mtimeNs: postStat.mtimeNs as bigint,
+        lastListInvalidatedAt,
+      })
+      while (this.antigravityAppendTargets.size > MAX_ANTIGRAVITY_APPEND_TARGETS) {
+        this.antigravityAppendTargets.delete(this.antigravityAppendTargets.keys().next().value!)
+      }
+    })
+  }
+
   async appendSessionMetadata(
     sessionId: string,
-    metadata: {
-      workDir: string
-      customTitle?: string | null
-      repository?: PreparedSessionWorkspace['repository']
-      permissionMode?: string
-      runtimeProviderId?: string | null
-      runtimeModelId?: string
-      effortLevel?: string
-      openAIFastMode?: boolean
-    }
+    metadata: SessionMetadataPatch,
+  ): Promise<void> {
+    return this.withSessionMetadataMutation(sessionId, () => {
+      this.antigravityAppendTargets.delete(this.memorySessionKey(sessionId))
+      return this.appendSessionMetadataUnlocked(sessionId, metadata)
+    })
+  }
+
+  private async appendSessionMetadataUnlocked(
+    sessionId: string,
+    metadata: SessionMetadataPatch,
   ): Promise<void> {
     if (isSideChatId(sessionId)) {
       const side = getSideChat(sessionId)
@@ -5260,6 +5954,7 @@ export class SessionService {
     }
     const persist = this.shouldPersistSession()
     const storedInfo = await this.getSessionLaunchInfo(sessionId)
+    let additionalDirectories = normalizeAdditionalDirectories(metadata.additionalDirectories ?? storedInfo?.additionalDirectories)
     if (storedInfo?.agentProfile === 'lean' && metadata.permissionMode === 'plan') throw new Error('Plan mode is unavailable in lean sessions. Choose another permission mode.')
     if (storedInfo) this.knownSessionKeys.add(this.memorySessionKey(sessionId))
     const workDir = normalizeDriveRootPathForPlatform(metadata.workDir)
@@ -5273,9 +5968,11 @@ export class SessionService {
       const projectDir = this.sanitizePath(normalizedWorkDir)
       this.memoryLaunchInfo.set(this.memorySessionKey(sessionId), {
         ...previousInfo,
+        additionalDirectories,
         workDir: normalizedWorkDir, projectDir,
         filePath: path.join(this.getProjectsDir(), projectDir, `${sessionId}.jsonl`),
         ...(metadata.repository ? { repository: metadata.repository } : {}),
+        ...(metadata.worktreeSession !== undefined ? { worktreeSession: metadata.worktreeSession } : {}),
         ...(metadata.customTitle ? { customTitle: metadata.customTitle } : {}),
         ...(metadata.permissionMode && VALID_SESSION_PERMISSION_MODES.has(metadata.permissionMode)
           ? { permissionMode: metadata.permissionMode } : {}),
@@ -5283,6 +5980,9 @@ export class SessionService {
         ...(metadata.runtimeModelId ? { runtimeModelId: metadata.runtimeModelId } : {}),
         effortLevel: resolveSessionEffortLevel(metadata, previousInfo.effortLevel),
         openAIFastMode: typeof metadata.openAIFastMode === 'boolean' ? metadata.openAIFastMode : previousInfo.openAIFastMode,
+        ...(typeof metadata.antigravityForkSeedPending === 'boolean'
+          ? { antigravityForkSeedPending: metadata.antigravityForkSeedPending }
+          : {}),
       })
     }
     if (!persist || !this.shouldPersistSession()) {
@@ -5319,6 +6019,29 @@ export class SessionService {
       }
     }
 
+    // The CLI can create its worktree transcript before system/init arrives.
+    // That conversation wins file selection, but its launch snapshot still lives
+    // in the placeholder until this write transfers it before placeholder cleanup.
+    const target = matches.find((match) => match.filePath === targetFilePath)
+    const targetDirectories = target
+      ? (await this.getMetadataProjection(target.filePath, target.projectDir)).launchInfo.additionalDirectories
+      : undefined
+    let scopeNeedsTransfer = metadata.additionalDirectories !== undefined && targetDirectories === undefined
+    if (metadata.additionalDirectories === undefined) {
+      if (targetDirectories !== undefined) {
+        additionalDirectories = [...targetDirectories]
+      } else {
+        for (const match of matches) {
+          const candidate = (await this.getMetadataProjection(match.filePath, match.projectDir)).launchInfo.additionalDirectories
+          if (candidate !== undefined) {
+            additionalDirectories = [...candidate]
+            scopeNeedsTransfer = true
+            break
+          }
+        }
+      }
+    }
+
     // Startup names the directory the session was launched from, so a
     // collaboration title can land on that placeholder. Once the conversation
     // lives in another transcript, keep the title with the file that survives
@@ -5341,9 +6064,10 @@ export class SessionService {
       }
     }
 
-    if (!customTitle && !this.memoryLaunchInfo.has(this.memorySessionKey(sessionId))) {
+    if (!scopeNeedsTransfer && !customTitle && !this.memoryLaunchInfo.has(this.memorySessionKey(sessionId))) {
       if (this.metadataMatchesLaunchInfo(previousInfo, {
         ...metadata,
+        additionalDirectories,
         workDir: normalizedWorkDir,
         repository,
       })) {
@@ -5353,10 +6077,12 @@ export class SessionService {
 
     await fs.mkdir(path.dirname(targetFilePath), { recursive: true })
 
-    await this.appendJsonlEntry(targetFilePath, {
+    const now = new Date().toISOString()
+    const entriesToAppend: Record<string, unknown>[] = [{
       type: 'session-meta',
       isMeta: true,
       workDir: normalizedWorkDir,
+      additionalDirectories,
       agentProfile: storedInfo?.agentProfile ?? 'standard',
       repository,
       ...(metadata.permissionMode && VALID_SESSION_PERMISSION_MODES.has(metadata.permissionMode)
@@ -5366,25 +6092,58 @@ export class SessionService {
         ? { runtimeProviderId: metadata.runtimeProviderId }
         : {}),
       ...(metadata.runtimeModelId ? { runtimeModelId: metadata.runtimeModelId } : {}),
+      ...(metadata.nativeSessionId ? { nativeSessionId: metadata.nativeSessionId } : {}),
+      ...(typeof metadata.antigravityForkSeedPending === 'boolean'
+        ? { antigravityForkSeedPending: metadata.antigravityForkSeedPending }
+        : {}),
       ...(metadata.effortLevel && VALID_SESSION_EFFORT_LEVELS.has(metadata.effortLevel)
         ? { effortLevel: metadata.effortLevel }
         : {}),
       ...(typeof metadata.openAIFastMode === 'boolean' ? { openAIFastMode: metadata.openAIFastMode } : {}),
-      timestamp: new Date().toISOString(),
-    })
+      timestamp: now,
+    }]
 
-    if (customTitle && this.canPersistTitle(sessionId, customTitle)) {
-      await this.appendJsonlEntry(targetFilePath, {
+    if (metadata.worktreeSession !== undefined) {
+      entriesToAppend.push({
+        type: 'worktree-state',
+        sessionId,
+        worktreeSession: metadata.worktreeSession,
+        timestamp: now,
+      })
+    }
+
+    const persistCustomTitle = Boolean(customTitle && this.canPersistTitle(sessionId, customTitle))
+    if (persistCustomTitle && customTitle) {
+      entriesToAppend.push({
         type: 'custom-title',
         customTitle,
-        timestamp: new Date().toISOString(),
+        timestamp: now,
       })
+    }
+
+    await fs.appendFile(
+      targetFilePath,
+      entriesToAppend.map(entry => JSON.stringify(entry) + '\n').join(''),
+      'utf-8',
+    )
+
+    if (persistCustomTitle && customTitle) {
       this.syncIndexedSessionTitle(sessionId, customTitle)
+    }
+    if (metadata.removeOldPlaceholders) {
+      await this.deletePlaceholderSessionFilesUnlocked(sessionId, normalizedWorkDir).catch(() => {})
     }
     this.invalidateSessionListCache()
   }
 
   async deletePlaceholderSessionFiles(
+    sessionId: string,
+    keepWorkDir: string,
+  ): Promise<number> {
+    return this.withSessionMetadataMutation(sessionId, () => this.deletePlaceholderSessionFilesUnlocked(sessionId, keepWorkDir))
+  }
+
+  private async deletePlaceholderSessionFilesUnlocked(
     sessionId: string,
     keepWorkDir: string,
   ): Promise<number> {
@@ -5448,6 +6207,25 @@ export class SessionService {
         .slice(0, startIndex)
         .map((message) => message.id),
     )
+    // The visible messages are not the whole chain: entries the history view
+    // hides (isMeta skill prompts, the "No response requested." sentinel a
+    // resumed CLI writes) still sit in the parentUuid chain. Dropping them
+    // strands every later message, and --resume then loses all history above
+    // the gap. Keep everything the rewind target was built on.
+    const entriesByUuid = new Map(
+      entries.flatMap((entry) => typeof entry.uuid === 'string' ? [[entry.uuid, entry] as const] : []),
+    )
+    const parentOf = (entry: RawEntry | undefined) =>
+      entry && entriesByUuid.get(entry.parentUuid ?? entry.logicalParentUuid ?? '')
+    const visited = new Set<string>()
+    for (
+      let ancestor = parentOf(entriesByUuid.get(startMessageId));
+      ancestor?.uuid && !visited.has(ancestor.uuid);
+      ancestor = parentOf(ancestor)
+    ) {
+      visited.add(ancestor.uuid)
+      remainingMessageIds.add(ancestor.uuid)
+    }
 
     if (removedMessageIds.length === 0) {
       return { removedCount: 0, removedMessageIds: [] }
@@ -5458,7 +6236,7 @@ export class SessionService {
       if (typeof entry.uuid !== 'string') return true
       if (removedIds.has(entry.uuid)) return false
       if (
-        entry.message?.role &&
+        resolveEntryMessageRole(entry) &&
         (entry.type === 'user' || entry.type === 'assistant' || entry.type === 'system')
       ) {
         return remainingMessageIds.has(entry.uuid)
@@ -5640,10 +6418,12 @@ export class SessionService {
         modelContextWindows: provider.modelContextWindows,
         model1mSupport: provider.model1mSupport,
         autoCompactWindow: provider.autoCompactWindow,
+        autoCompactPercent: provider.autoCompactPercent,
       })),
       env: [
         MODEL_CONTEXT_WINDOWS_ENV_KEY, 'CLAUDE_CODE_DISABLE_1M_CONTEXT',
-        'CLAUDE_CODE_MAX_CONTEXT_TOKENS', 'USER_TYPE', 'ANTHROPIC_BASE_URL',
+        'CLAUDE_CODE_MAX_CONTEXT_TOKENS', 'CLAUDE_AUTOCOMPACT_PCT_OVERRIDE',
+        'USER_TYPE', 'ANTHROPIC_BASE_URL',
         'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX',
         'CLAUDE_CODE_USE_FOUNDRY', 'CLAUDE_CODE_USE_AZURE_OPENAI',
       ].map(name => process.env[name] ?? null),
@@ -5784,8 +6564,8 @@ export class SessionService {
     for (const entry of entries) {
       const notification = entry.type === PERSISTED_TASK_NOTIFICATION_ENTRY_TYPE
         ? this.parsePersistedTaskNotification(entry.taskNotification, entry.timestamp)
-        : entry.message?.role === 'user'
-          ? this.parseTaskNotificationContent(entry.message.content, entry.timestamp)
+        : resolveEntryMessageRole(entry) === 'user'
+          ? this.parseTaskNotificationContent(entry.message?.content, entry.timestamp)
           : this.parseQueuedTaskNotification(entry)
       if (notification) {
         notifications.set(sessionTaskNotificationIdentity(notification), notification)
@@ -5810,6 +6590,11 @@ export class SessionService {
     }
 
     for (const entry of entries) {
+      // Overlapping transcript writes can leave repeated UUIDs on disk. The
+      // latest record already owns parent resolution above; project it once
+      // too, so history cannot create duplicate desktop message/row identities.
+      if (typeof entry.uuid === 'string' && entry.uuid && entriesByUuid.get(entry.uuid) !== entry) continue
+
       const goalLocalCommandMessage = this.goalLocalCommandEntryToMessage(entry)
       if (goalLocalCommandMessage) {
         messages.push(goalLocalCommandMessage)
@@ -5817,16 +6602,23 @@ export class SessionService {
       }
 
       // Only process transcript entries (user / assistant / system with messages)
-      if (!entry.message?.role) continue
+      if (!resolveEntryMessageRole(entry)) continue
+
+      // Checked before the isMeta skip: the batch of settled agents is isMeta.
+      const backgroundContinue = this.backgroundContinueEntryToMessage(entry)
+      if (backgroundContinue) {
+        messages.push(backgroundContinue)
+        continue
+      }
 
       // Skip meta entries (CLI internal bookkeeping). Collaboration deliveries
       // are the exception: the isMeta prompt carries a real cross-session
       // message that must render as an ordinary user-position bubble.
-      if (entry.isMeta && !parseSessionCollaborationEnvelope(entry.message.content)) continue
+      if (entry.isMeta && !parseSessionCollaborationEnvelope(entry.message?.content)) continue
 
-      // The queued <task-notification> turn is system plumbing and is hidden here (the
-      // Activity cards come from its notification data). What the assistant does in
-      // response is ordinary conversation, so it is never dropped with it.
+      // Anything else hidden here is system plumbing. What the assistant does in
+      // response to a projected notification is ordinary conversation, so it is
+      // never dropped with it.
       if (this.shouldHideTranscriptEntry(entry)) continue
 
       // Skip non-transcript entry types

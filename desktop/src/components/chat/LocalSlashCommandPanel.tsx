@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { skillsApi } from '../../api/skills'
 import { mcpApi } from '../../api/mcp'
 import {
@@ -13,6 +13,7 @@ import { Button } from '@/components/ui/Button'
 import { EmptyState } from '@/components/ui/EmptyState'
 import { ErrorState } from '@/components/ui/ErrorState'
 import { IconButton } from '@/components/ui/IconButton'
+import { Kbd } from '@/components/ui/Kbd'
 import { LoadingState } from '@/components/ui/LoadingState'
 import { SegmentedControl } from '@/components/ui/SegmentedControl'
 import { mcpStatusTone } from '@/lib/mcpStatus'
@@ -46,7 +47,14 @@ type Props = {
 }
 
 type SessionInspectorTab = 'status' | 'usage' | 'context'
+type SessionInspectorTabResult = { data: SessionInspectionResponse; error?: never } | { data?: never; error: string }
 type Translate = ReturnType<typeof useTranslation>
+
+const inspectionOptionsByTab = {
+  status: { statusOnly: true },
+  usage: { includeContext: false },
+  context: { includeContext: true, contextOnly: true, timeout: 45_000 },
+}
 
 function scopeLabel(scope: string, t: ReturnType<typeof useTranslation>) {
   switch (scope) {
@@ -543,7 +551,8 @@ function StatusTab({
   const tools = Array.isArray(data.status.tools) ? data.status.tools : []
   const context = data.context ?? data.contextEstimate
   const model = data.status.model ?? context?.model ?? data.usage?.models?.[0]?.displayName ?? data.usage?.models?.[0]?.model ?? t('slash.inspector.status.unknown')
-  const contextWindow = context?.rawMaxTokens ?? data.usage?.models?.find((entry) => entry.contextWindow > 0)?.contextWindow
+  const contextWindow = data.status.contextWindow ?? context?.rawMaxTokens
+    ?? data.usage?.models?.find((entry) => entry.contextWindow > 0)?.contextWindow
   const slashCommandCount = (data.status.slashCommandCount ?? 0) > 0
     ? data.status.slashCommandCount
     : commands?.length ?? 0
@@ -605,7 +614,7 @@ function StatusTab({
               <Button
                 variant="ghost"
                 size="sm"
-                icon={<RefreshCw size={12} strokeWidth={2} aria-hidden="true" />}
+                icon={<RefreshCw size={12} strokeWidth={1.75} aria-hidden="true" />}
               >
                 {t('slash.inspector.status.refresh')}
               </Button>
@@ -653,7 +662,7 @@ function SessionInspectorShell({
     <div
       ref={roomRef}
       style={{ maxHeight: roomAbove }}
-      className="absolute bottom-full left-0 right-0 z-[var(--z-dropdown)] mb-2 flex flex-col overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] text-[var(--color-text-primary)] shadow-[var(--shadow-dropdown)]"
+      className="dropdown-glass popover-motion absolute bottom-full left-0 right-0 z-[var(--z-dropdown)] mb-1.5 flex flex-col overflow-hidden rounded-[var(--radius-xl)] text-[var(--color-text-primary)]"
     >
       <div className="grid min-h-12 grid-cols-[1fr_auto_1fr] items-center gap-3 border-b border-[var(--color-border)] px-4 py-2">
         <div className="truncate text-sm font-semibold text-[var(--color-text-primary)]">{t('slash.inspector.title')}</div>
@@ -665,7 +674,8 @@ function SessionInspectorShell({
           value={selectedTab}
           onChange={onSelectTab}
         />
-        <div className="flex justify-end">
+        <div className="flex items-center justify-end gap-1.5">
+          <Kbd size="xs" appearance="subtle">Esc</Kbd>
           <IconButton
             icon={<X size={16} strokeWidth={1.75} aria-hidden="true" />}
             label={t('slash.inspector.close')}
@@ -675,7 +685,7 @@ function SessionInspectorShell({
           />
         </div>
       </div>
-      <div className="min-h-0 max-h-[min(540px,58vh)] overflow-y-auto p-4">{children}</div>
+      <div className="scrollbar-autohide min-h-0 max-h-[min(540px,58vh)] overflow-y-auto p-4">{children}</div>
     </div>
   )
 }
@@ -693,73 +703,27 @@ function SessionInspectorPanel({
 }) {
   const t = useTranslation()
   const [selectedTab, setSelectedTab] = useState<SessionInspectorTab>(() => sessionInspectorInitialTab(command))
-  const [data, setData] = useState<SessionInspectionResponse | null>(null)
-  const [error, setError] = useState<string | null>(null)
-  const [contextLoading, setContextLoading] = useState(false)
-  const [contextError, setContextError] = useState<string | null>(null)
-  const contextRequestSessionRef = useRef<string | null>(null)
+  const [tabResults, setTabResults] = useState<Partial<Record<SessionInspectorTab, SessionInspectorTabResult>>>({})
+  const result = tabResults[selectedTab]
 
   useEffect(() => {
-    if (command !== 'status' && command !== 'cost' && command !== 'context') return
-    setSelectedTab(sessionInspectorInitialTab(command))
-  }, [command])
+    if (!sessionId || result) return
+    const controller = new AbortController()
+    const finish = (result: SessionInspectorTabResult) => {
+      if (controller.signal.aborted) return
+      setTabResults((current) => ({ ...current, [selectedTab]: result }))
+    }
+    sessionsApi.getInspection(sessionId, { ...inspectionOptionsByTab[selectedTab], signal: controller.signal })
+      .then((response) => finish({ data: assertSessionInspectionResponse(response, t) }))
+      .catch((err) => finish({ error: err instanceof Error ? err.message : String(err) }))
+    return () => controller.abort()
+  }, [result, selectedTab, sessionId, t])
 
-  useEffect(() => {
-    if (!sessionId) {
-      setError(t('slash.inspector.error.noActiveSession'))
-      return
-    }
-    let cancelled = false
-    setData(null)
-    setError(null)
-    setContextLoading(false)
-    setContextError(null)
-    contextRequestSessionRef.current = null
-    sessionsApi.getInspection(sessionId, { includeContext: false })
-      .then((response) => {
-        if (!cancelled) setData(assertSessionInspectionResponse(response, t))
-      })
-      .catch((err) => {
-        if (!cancelled) setError(err instanceof Error ? err.message : String(err))
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [sessionId, t])
-
-  useEffect(() => {
-    if (!sessionId || selectedTab !== 'context' || data === null || data.context) return
-    if (contextRequestSessionRef.current === sessionId) return
-    contextRequestSessionRef.current = sessionId
-    let cancelled = false
-    setContextLoading(true)
-    setContextError(null)
-    sessionsApi.getInspection(sessionId, { includeContext: true, contextOnly: true, timeout: 45_000 })
-      .then((response) => {
-        if (cancelled) return
-        const inspected = assertSessionInspectionResponse(response, t)
-        setData((current) => current
-          ? {
-              ...current,
-              context: inspected.context,
-              errors: {
-                ...(current.errors ?? {}),
-                ...(inspected.errors ?? {}),
-              },
-            }
-          : inspected)
-        setContextError(inspected.errors?.context ?? null)
-      })
-      .catch((err) => {
-        if (!cancelled) setContextError(err instanceof Error ? err.message : String(err))
-      })
-      .finally(() => {
-        if (!cancelled) setContextLoading(false)
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [data, selectedTab, sessionId, t])
+  const data = result?.data
+  const error = !sessionId ? t('slash.inspector.error.noActiveSession') : result?.error
+  const contextData = tabResults.context?.data
+  const usageData = tabResults.usage?.data
+  const context = contextData?.context ?? usageData?.context ?? contextData?.contextEstimate ?? usageData?.contextEstimate
 
   const tabs: Array<{ id: SessionInspectorTab; label: string }> = [
     { id: 'status', label: t('slash.inspector.tab.status') },
@@ -769,19 +733,19 @@ function SessionInspectorPanel({
 
   return (
     <SessionInspectorShell selectedTab={selectedTab} tabs={tabs} onSelectTab={setSelectedTab} onClose={onClose} t={t}>
-      {error ? (
-        <ErrorState title={error} />
-      ) : data === null ? (
-        <LoadingState label={t('slash.inspector.loading')} />
-      ) : selectedTab === 'usage' ? (
-        <UsageTab usage={data.usage} context={data.context ?? data.contextEstimate} error={data.errors?.usage} t={t} />
-      ) : selectedTab === 'context' ? (
+      {sessionId && selectedTab === 'context' ? (
         <ContextTab
-          context={data.context ?? data.contextEstimate}
-          error={contextError ?? data.errors?.context}
-          loading={contextLoading && !data.contextEstimate}
+          context={context}
+          error={error ?? data?.errors?.context}
+          loading={!result}
           t={t}
         />
+      ) : error ? (
+        <ErrorState title={error} />
+      ) : !data ? (
+        <LoadingState label={t('slash.inspector.loading')} />
+      ) : selectedTab === 'usage' ? (
+        <UsageTab usage={data.usage} context={context} error={data.errors?.usage} t={t} />
       ) : (
         <StatusTab data={data} commands={commands} t={t} />
       )}
@@ -1067,7 +1031,15 @@ export function LocalSlashCommandPanel({ command, sessionId, cwd, commands, onCl
     )
   }
   if (command === 'status' || command === 'cost' || command === 'context') {
-    return <SessionInspectorPanel command={command} sessionId={sessionId} commands={commands} onClose={onClose} />
+    return (
+      <SessionInspectorPanel
+        key={`${command}:${sessionId ?? ''}`}
+        command={command}
+        sessionId={sessionId}
+        commands={commands}
+        onClose={onClose}
+      />
+    )
   }
   return <HelpPanel commands={commands} onClose={onClose} />
 }

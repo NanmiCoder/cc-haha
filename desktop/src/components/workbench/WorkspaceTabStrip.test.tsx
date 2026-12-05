@@ -1,8 +1,9 @@
 import { describe, expect, it, vi } from 'vitest'
-import { act, createEvent, fireEvent, render, screen, within } from '@testing-library/react'
+import { act, createEvent, fireEvent, render, screen, within, type RenderOptions } from '@testing-library/react'
 import '@testing-library/jest-dom'
 import { WorkspaceTabStrip } from './WorkspaceTabStrip'
 import type { WorkspaceTab } from '../../lib/workspace/types'
+import { resolveAppRegion } from '../../test/appRegion'
 
 const FILE_TAB: WorkspaceTab = {
   id: 'tab-file',
@@ -62,7 +63,10 @@ const TERMINAL_TAB: WorkspaceTab = {
   ordinal: 2,
 }
 
-function renderStrip(overrides: Partial<Parameters<typeof WorkspaceTabStrip>[0]> = {}) {
+function renderStrip(
+  overrides: Partial<Parameters<typeof WorkspaceTabStrip>[0]> = {},
+  options: RenderOptions = {},
+) {
   const props = {
     dock: 'side' as const,
     tabs: [FILE_TAB],
@@ -78,7 +82,7 @@ function renderStrip(overrides: Partial<Parameters<typeof WorkspaceTabStrip>[0]>
     onAdd: vi.fn(),
     ...overrides,
   }
-  const view = render(<WorkspaceTabStrip {...props} />)
+  const view = render(<WorkspaceTabStrip {...props} />, options)
   return { ...view, props }
 }
 
@@ -107,6 +111,34 @@ describe('WorkspaceTabStrip', () => {
     expect(tab).toHaveClass('tab-bar-interactive')
     expect(add).toHaveClass('tab-bar-interactive')
     expect(tab).not.toHaveAttribute('data-desktop-drag-region')
+  })
+
+  it('keeps scrolled-out resource tabs from carving the titlebar beside them', () => {
+    // Chromium does not clip app-region rectangles to the list's overflow, so
+    // a no-drag tab scrolled out of the list still lands on the titlebar to
+    // its left — the session strip's empty drag space. The list box itself is
+    // sized to its tabs and does not scroll, so it carries the no-drag
+    // rectangle and nothing inside it reports one.
+    // Mounted where the app mounts it: anything else directly under <body> is
+    // an overlay portal, which owns its box and reports nothing inside it.
+    const root = document.body.appendChild(document.createElement('div'))
+    root.id = 'root'
+    renderStrip(
+      { placement: 'window', tabs: [FILE_TAB, BROWSER_TAB, REVIEW_TAB, TERMINAL_TAB] },
+      { container: root },
+    )
+    const strip = screen.getByTestId('workspace-tab-strip-side')
+    const list = screen.getByRole('tablist')
+
+    expect(resolveAppRegion(strip)).toBe('drag')
+    expect(resolveAppRegion(list)).toBe('no-drag')
+    const inside = Array.from(list.querySelectorAll('*'))
+    expect(inside.some((node) => node.matches('button'))).toBe(true)
+    for (const node of inside) {
+      expect(resolveAppRegion(node), node.outerHTML).toBe('none')
+    }
+    // The add button sits outside the list, on the drag strip.
+    expect(resolveAppRegion(screen.getByTestId('workspace-add-tab-side'))).toBe('no-drag')
   })
 
   it('does not turn a dock strip into window chrome', () => {
@@ -467,6 +499,70 @@ describe('WorkspaceTabStrip', () => {
     // the content boundary. The OS titlebar keeps its independent dimensions.
     renderStrip()
     expect(screen.getByTestId('workspace-tab-strip-side').className).toContain('h-10')
+  })
+
+  it('gives the Browser Use status dot an accessible name for active and takeover states', async () => {
+    const { useBrowserUseStore } = await import('@/stores/browserUseStore')
+    const { useSettingsStore } = await import('@/stores/settingsStore')
+    useSettingsStore.setState({ locale: 'en' })
+    useBrowserUseStore.getState().reset()
+    try {
+      useBrowserUseStore.getState().applyHostEvent({
+        type: 'control-state',
+        tabId: BROWSER_TAB.browserTabId,
+        state: 'active',
+      })
+      renderStrip({ tabs: [BROWSER_TAB], activeTabId: BROWSER_TAB.id })
+      expect(screen.getByRole('status', { name: 'Agent is controlling this page' })).toBeInTheDocument()
+
+      act(() => {
+        useBrowserUseStore.getState().applyHostEvent({
+          type: 'control-state',
+          tabId: BROWSER_TAB.browserTabId,
+          state: 'takeover',
+        })
+      })
+      expect(screen.getByRole('status', { name: 'Browser takeover requested' })).toBeInTheDocument()
+    } finally {
+      useBrowserUseStore.getState().reset()
+    }
+  })
+
+  it('scrolls horizontally on vertical mouse wheel and pans on middle-button drag without closing the tab', () => {
+    const onClose = vi.fn()
+    renderStrip({ tabs: [FILE_TAB, BROWSER_TAB, TERMINAL_TAB], activeTabId: FILE_TAB.id, onClose })
+    const tabList = screen.getByRole('tablist')
+    let scrollLeft = 0
+    Object.defineProperty(tabList, 'clientWidth', { configurable: true, get: () => 240 })
+    Object.defineProperty(tabList, 'scrollWidth', { configurable: true, get: () => 720 })
+    Object.defineProperty(tabList, 'scrollLeft', {
+      configurable: true,
+      get: () => scrollLeft,
+      set: (value: number) => { scrollLeft = value },
+    })
+
+    const wheelDown = new WheelEvent('wheel', { deltaY: 90, bubbles: true, cancelable: true })
+    act(() => { tabList.dispatchEvent(wheelDown) })
+    expect(wheelDown.defaultPrevented).toBe(true)
+    expect(scrollLeft).toBe(90)
+
+    const browserTab = screen.getByTestId('workspace-tab-tab-web')
+    act(() => {
+      browserTab.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 1, clientX: 160 }))
+      window.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: 100 }))
+      browserTab.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, button: 1, clientX: 100 }))
+      browserTab.dispatchEvent(new MouseEvent('auxclick', { bubbles: true, cancelable: true, button: 1 }))
+    })
+
+    expect(scrollLeft).toBe(150)
+    expect(onClose).not.toHaveBeenCalled()
+
+    act(() => {
+      browserTab.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 1, clientX: 160 }))
+      browserTab.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, button: 1, clientX: 160 }))
+      browserTab.dispatchEvent(new MouseEvent('auxclick', { bubbles: true, cancelable: true, button: 1 }))
+    })
+    expect(onClose).toHaveBeenCalledWith('tab-web')
   })
 })
 

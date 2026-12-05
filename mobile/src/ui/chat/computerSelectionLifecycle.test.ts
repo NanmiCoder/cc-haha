@@ -24,6 +24,9 @@ test('the real chat page preserves failed selections, consumes sent or queued se
     mock.module(${JSON.stringify(import.meta.resolve('react-native-safe-area-context'))}, () => ({ useSafeAreaInsets: () => ({ top: 44, bottom: 34 }) }))
     mock.module(${JSON.stringify(import.meta.resolve('expo-router'))}, () => ({ router: {}, useFocusEffect: () => {}, useLocalSearchParams: () => ({ id: 'computer-lifecycle', host: 'fixture' }) }))
     mock.module(${JSON.stringify(import.meta.resolve('expo-clipboard'))}, () => ({}))
+    mock.module(${JSON.stringify(import.meta.resolve('expo-crypto'))}, () => ({ getRandomValues: array => array }))
+    mock.module(${JSON.stringify(import.meta.resolve('expo-network'))}, () => ({ addNetworkStateListener: () => ({ remove() {} }) }))
+    mock.module(${JSON.stringify(import.meta.resolve('../../state/api'))}, () => ({ hostLinkFor: () => undefined, nativeSocketFactory: () => ({}), watchDeviceNetwork: () => () => {} }))
     mock.module(${JSON.stringify(import.meta.resolve('../../state/AppContext'))}, () => ({ useApp: () => ({ drafts }), useConnection: () => ({ client: null, host: { name: 'Fixture', auth: 'lan' } }) }))
     mock.module(${JSON.stringify(import.meta.resolve('../../state/DashboardContext'))}, () => ({ useDashboard: () => ({ snapshot: null }) }))
     mock.module(${JSON.stringify(import.meta.resolve('../../core/useComputerUse'))}, () => ({ useComputerUse: () => ({ enabled: true }) }))
@@ -44,6 +47,7 @@ test('the real chat page preserves failed selections, consumes sent or queued se
       [${JSON.stringify(import.meta.resolve('../compose/RunSheet'))}, ['RunSheet']],
       [${JSON.stringify(import.meta.resolve('../activity/ActivityCapsule'))}, ['ActivityCapsule']],
       [${JSON.stringify(import.meta.resolve('../activity/ActivitySheet'))}, ['ActivitySheet']],
+      [${JSON.stringify(import.meta.resolve('../activity/WorkflowHistorySheet'))}, ['WorkflowHistorySheet']],
       [${JSON.stringify(import.meta.resolve('./StatusCaption'))}, ['StatusCaption']],
       [${JSON.stringify(import.meta.resolve('../SessionChangesCard'))}, ['SessionChangesCard']],
       [${JSON.stringify(import.meta.resolve('./StepGroup'))}, ['StepGroup', 'TurnFold']],

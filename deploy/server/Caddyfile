@@ -1,0 +1,19 @@
+# Example Caddyfile for CC-Haha Standalone Server (automatic HTTPS + WebSocket)
+# Replace code.example.com with your domain.
+# Also set CC_HAHA_PUBLIC_URL=https://code.example.com on the CC-Haha server
+# and bind the server to 127.0.0.1:3456.
+# Caddy natively proxies WebSockets (/ws/*), streams SSE/responses (flush_interval -1),
+# and allows 32MB request bodies for attachments and Skill bundle sync.
+
+code.example.com {
+    @internal_sdk path /sdk/*
+    respond @internal_sdk 403
+
+    request_body {
+        max_size 32MB
+    }
+
+    reverse_proxy 127.0.0.1:3456 {
+        flush_interval -1
+    }
+}

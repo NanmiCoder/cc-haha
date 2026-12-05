@@ -1,9 +1,12 @@
 import { afterEach, describe, expect, spyOn, test } from 'bun:test'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash, createHmac } from 'node:crypto'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { createResumableSocketHandler } from './ws/resumableStreams.js'
 import { PublicAccessServer, isPublicBusinessPathAllowed, migratePublicAccessStore } from './publicAccess.js'
 import { handleVoiceApi } from './api/voice.js'
+import { fakeProviderRecord, fakeTargets } from './services/voice/__tests__/fakeCorrection.js'
 import { FakeProvider, makeWav, memoryPreferencesStore } from './services/voice/__tests__/fakeProvider.js'
 import { VoiceServiceError } from './services/voice/errors.js'
 import { VoiceProviderRegistry } from './services/voice/registry.js'
@@ -17,7 +20,8 @@ function fixture(
   handleApiRequest: (request: Request, url: URL) => Promise<Response> =
     async () => Response.json({ ok: true, env: { API_KEY: 'fake-provider-secret' }, language: 'en' }),
   origin = 'https://fixture.trycloudflare.com',
-  connectivity: { resolveProxy?: () => Promise<{ proxyUrl: string | null }>, verifyGateway?: (origin: string, gatewayId: string) => Promise<boolean> } = {},
+  connectivity: Pick<ConstructorParameters<typeof PublicAccessServer>[0], 'resolveProxy' | 'verifyGateway' | 'onOriginChanged' | 'networkInterfaces'> = {},
+  sockets: Pick<ConstructorParameters<typeof PublicAccessServer>[0], 'websocket' | 'terminateDeviceStreams'> = {} as never,
 ) {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'remote-access-test-'))
   const oldToken = process.env.CC_HAHA_LOCAL_ACCESS_TOKEN
@@ -31,6 +35,7 @@ function fixture(
     handleApiRequest,
     handleStatic: async () => new Response('<html>fixture</html>'),
     websocket: { message: (_ws, payload) => { messages.push(payload) } },
+    ...sockets,
   })
   service.enable(origin)
   const base = `http://127.0.0.1:${service.status().port}`
@@ -66,6 +71,41 @@ function fixture(
   })
   return { service, storePath, base, control, remote, pair, pairNative, native, messages, advance: (ms: number) => { clock += ms } }
 }
+
+describe('pairing outlives the listener', () => {
+  test('a stopped listener makes a device inactive but still paired; revoking or expiry ends the pairing', async () => {
+    const remote = fixture()
+    const { claim } = await remote.pairNative()
+    // Paired up front: a new listener after enable() has a port the fixture does not know.
+    const second = await remote.pairNative()
+    expect([remote.service.isDeviceActive(claim.deviceId), remote.service.isDevicePaired(claim.deviceId)]).toEqual([true, true])
+    // cloudflared restarts: the desktop stops the listener until the tunnel is back.
+    remote.service.disable()
+    expect([remote.service.isDeviceActive(claim.deviceId), remote.service.isDevicePaired(claim.deviceId)]).toEqual([false, true])
+    remote.service.enable('https://fixture.trycloudflare.com')
+    expect(remote.service.isDeviceActive(claim.deviceId)).toBe(true)
+    await remote.control('revoke', { id: claim.deviceId })
+    expect(remote.service.isDevicePaired(claim.deviceId)).toBe(false)
+    expect(remote.service.isDevicePaired(second.claim.deviceId)).toBe(true)
+    remote.advance(31 * 24 * 60 * 60_000)
+    expect(remote.service.isDevicePaired(second.claim.deviceId)).toBe(false)
+  })
+
+  test('before the listener ever starts, pairing is read from disk without creating the store', () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'remote-access-paired-'))
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }))
+    const storePath = path.join(dir, 'devices.json')
+    const service = (now = 1000) => new PublicAccessServer({ storePath, now: () => now, serverPort: () => 3456, handleApiRequest: async () => new Response(), handleStatic: async () => null, websocket: { message() {} } })
+    expect(service().isDevicePaired('phone')).toBe(false)
+    expect(existsSync(storePath)).toBe(false)
+    writeFileSync(storePath, JSON.stringify({ version: 1, devices: [{ id: 'phone', name: 'Phone', createdAt: 1, expiresAt: 5000, tokenHash: 'a'.repeat(64) }] }))
+    expect(service().isDevicePaired('phone')).toBe(true)
+    expect(service(6000).isDevicePaired('phone')).toBe(false)
+    // A store from a newer version is not evidence that the pairing is gone.
+    writeFileSync(storePath, JSON.stringify({ version: 9, devices: [] }))
+    expect(service().isDevicePaired('phone')).toBe(true)
+  })
+})
 
 describe('public transport boundary', () => {
   test('Cloudflare origin retains application pairing, revocation and origin checks behind loopback proxy', async () => {
@@ -118,6 +158,20 @@ describe('public transport boundary', () => {
     const response = await f.control('network', {}, 'GET')
     expect(response.status).toBe(503)
     expect(await response.json()).toEqual({ error: 'Network proxy unavailable', code: 'proxy' })
+  })
+
+  test('correlates authenticated connection checks with the host attempt and ignores arbitrary header text', async () => {
+    const calls: unknown[] = []
+    const f = fixture(undefined, 'https://fixture.trycloudflare.com', {
+      resolveProxy: async context => { calls.push(['network', context]); return { proxyUrl: null } },
+      verifyGateway: async (_origin, _gateway, context) => { calls.push(['verify', context]); return true },
+    })
+    const attemptId = '81d5559c-a61e-4871-a185-4e7aaf02c693'
+    for (const [route, method, attempt] of [['network', 'GET', attemptId], ['verify', 'POST', attemptId], ['network', 'GET', 'not-a-valid-id;password=private-secret']]) {
+      const response = await f.service.control(new Request(`http://localhost/api/public-access/${route}`, { method, headers: { Authorization: 'Bearer fixture-process-credential', 'X-CC-Haha-Connection-Attempt': attempt } }))
+      expect(response.ok).toBe(true)
+    }
+    expect(calls).toEqual([['network', { attemptId }], ['verify', { attemptId }], ['network', {}]])
   })
   test('custom tunnels use the requested fixed port across restarts without changing device credentials', async () => {
     const f = fixture()
@@ -511,8 +565,39 @@ test('push route allowlist refuses extra segments and unsupported methods', () =
   expect(allowed('/api/sessions/mobile-push/test', 'POST')).toBe(true)
   expect(allowed('/api/sessions/mobile-push/test', 'GET')).toBe(false)
   expect(allowed('/api/sessions/mobile-push/test', 'PUT')).toBe(false)
+  // The Android foreground service's long poll for alerts held by this computer.
+  expect(allowed('/api/sessions/mobile-push/pull', 'POST')).toBe(true)
+  expect(allowed('/api/sessions/mobile-push/pull', 'GET')).toBe(false)
+  expect(allowed('/api/sessions/mobile-push/pull/extra', 'POST')).toBe(false)
   expect(allowed('/api/sessions/mobile-push/id', 'POST')).toBe(false)
   expect(allowed('/api/sessions/mobile-push/test/extra', 'POST')).toBe(false)
+})
+
+test('mobile-update allowlist permits only read-only Android update routes with validated params', () => {
+  const allowed = (path: string, method: string) => isPublicBusinessPathAllowed(new URL(path, 'https://fixture.test'), method)
+  const sha = 'a'.repeat(64)
+  expect(allowed('/api/mobile-update/android/latest', 'GET')).toBe(true)
+  expect(allowed('/api/mobile-update/android/latest?refresh=1', 'GET')).toBe(true)
+  expect(allowed('/api/mobile-update/android/latest?refresh=2', 'GET')).toBe(false)
+  expect(allowed('/api/mobile-update/android/latest?refresh=1&refresh=1', 'GET')).toBe(false)
+  expect(allowed('/api/mobile-update/android/latest?url=https://evil.test', 'GET')).toBe(false)
+  expect(allowed('/api/mobile-update/android/latest', 'POST')).toBe(false)
+  expect(allowed('/api/mobile-update/android/latest/', 'GET')).toBe(false)
+  expect(allowed('/api//mobile-update/android/latest', 'GET')).toBe(false)
+  expect(allowed('/api/mobile-update/android/apk', 'GET')).toBe(true)
+  expect(allowed(`/api/mobile-update/android/apk?sha256=${sha}`, 'GET')).toBe(true)
+  expect(allowed('/api/mobile-update/android/apk?sha256=not-hex', 'GET')).toBe(false)
+  expect(allowed(`/api/mobile-update/android/apk?sha256=${sha}&sha256=${sha}`, 'GET')).toBe(false)
+  expect(allowed('/api/mobile-update/android/apk?url=https://evil.test', 'GET')).toBe(false)
+  expect(allowed('/api/mobile-update/android/apk', 'DELETE')).toBe(false)
+  expect(allowed('/api/mobile-update/android/prepare', 'POST')).toBe(true)
+  expect(allowed('/api/mobile-update/android/prepare', 'GET')).toBe(true)
+  expect(allowed(`/api/mobile-update/android/prepare?sha256=${sha}`, 'POST')).toBe(true)
+  expect(allowed(`/api/mobile-update/android/prepare?sha256=${sha}`, 'GET')).toBe(true)
+  expect(allowed('/api/mobile-update/android/prepare?sha256=bad', 'POST')).toBe(false)
+  expect(allowed('/api/mobile-update/android/prepare', 'DELETE')).toBe(false)
+  expect(allowed('/api/mobile-update/ios/latest', 'GET')).toBe(false)
+  expect(allowed('/api/mobile-update/android/apk/extra', 'GET')).toBe(false)
 })
 
 test('paired phones can browse directories without gaining file/search/write routes', async () => {
@@ -591,18 +676,25 @@ const fixtureConnector = {
   operation: { id: 'op-1', kind: 'authenticate', phase: 'waiting-for-browser', startedAt: '2026-01-01T00:00:00Z', authUrl: 'https://accounts.example.test/oauth?state=fixture-secret' },
 }
 
-test('remote phones read the connector and workflow lists only', () => {
+test('remote phones read connector list and read-only workflow catalog/runs only', () => {
   const allowed = (path: string, method: string) => isPublicBusinessPathAllowed(new URL(path, 'https://fixture.test'), method)
   expect(allowed('/api/connectors', 'GET')).toBe(true)
   expect(allowed('/api//connectors/', 'GET')).toBe(true)
   expect(allowed('/api/workflows?cwd=%2Ffixture', 'GET')).toBe(true)
+  expect(allowed('/api/workflows/runs', 'GET')).toBe(true)
+  expect(allowed('/api/workflows/runs?sessionId=s1&limit=20', 'GET')).toBe(true)
+  expect(allowed('/api/workflows/runs/s1/wf_run123', 'GET')).toBe(true)
+  expect(allowed('/api/workflows/session-runs/s1', 'GET')).toBe(true)
   expect(allowed('/api/agents', 'GET')).toBe(true)
   expect(allowed('/api/agents/reviewer', 'GET')).toBe(true)
   for (const [path, method] of [
     ['/api/connectors/feishu', 'GET'], ['/api/connectors', 'POST'], ['/api/connectors', 'DELETE'],
     ['/api/connectors/feishu/authenticate', 'POST'], ['/api/connectors/feishu/prepare', 'POST'], ['/api/connectors/feishu/remove', 'POST'],
     ['/api/workflows', 'PUT'], ['/api/workflows', 'POST'], ['/api/workflows/save', 'POST'], ['/api/workflows/validate', 'POST'],
-    ['/api/workflows/runs', 'GET'], ['/api/workflows/session-runs/s1', 'GET'], ['/api/workflows/my-flow', 'GET'], ['/api/workflows/my-flow', 'DELETE'],
+    ['/api/workflows/runs', 'POST'], ['/api/workflows/runs', 'DELETE'],
+    ['/api/workflows/runs/s1', 'GET'], ['/api/workflows/runs/s1/wf_run123', 'POST'], ['/api/workflows/runs/s1/wf_run123/extra', 'GET'],
+    ['/api/workflows/session-runs', 'GET'], ['/api/workflows/session-runs/s1', 'POST'], ['/api/workflows/session-runs/s1/extra', 'GET'],
+    ['/api/workflows/my-flow', 'GET'], ['/api/workflows/my-flow', 'DELETE'],
     ['/api/mcp', 'GET'], ['/api/mcp/servers', 'POST'], ['/api/plugins', 'GET'],
     // 路由器会忽略单项 Agent 名字后面多出来的段，放行它们等于绕过对手机的裁剪。
     ['/api/agents/reviewer/override', 'GET'], ['/api/agents/reviewer/zzz', 'GET'], ['/api/agents/reviewer', 'DELETE'],
@@ -654,14 +746,89 @@ test('paired phones get connector, workflow and agent lists without credentials,
   for (const secret of ['authUrl', 'fixture-secret', 'EACCES', '/Users/fixture', 'setupFields', 'homepage', 'packageName', 'systemPrompt', 'filePath', 'availableTools']) expect(text).not.toContain(secret)
 })
 
+test('paired phones get workflow run history and detail without desktop script paths or source', async () => {
+  const f = fixture(async (_request, url) => {
+    if (url.pathname === '/api/workflows/session-runs/s1') {
+      return Response.json({
+        runs: [{
+          runId: 'wf_abc123',
+          taskId: 'task-1',
+          workflowName: 'ship',
+          status: 'completed',
+          startedAt: 1000,
+          updatedAt: 2000,
+          endedAt: 2000,
+          agents: [{ agentId: 'a1', label: '调研', phaseIndex: 1, phaseTitle: '调研', agentIndex: 1, state: 'done' }],
+        }],
+      })
+    }
+    if (url.pathname === '/api/workflows/runs') {
+      return Response.json({
+        runs: [{
+          runId: 'wf_abc123',
+          sessionId: 's1',
+          workflowName: 'ship',
+          scriptPath: '/Users/fixture/.claude/projects/p/s1/workflows/ship.wf_abc123.js',
+          startedAt: 1000,
+          completedAgents: 1,
+          status: 'completed',
+        }],
+      })
+    }
+    if (url.pathname === '/api/workflows/runs/s1/wf_abc123') {
+      return Response.json({
+        runId: 'wf_abc123',
+        sessionId: 's1',
+        workflowName: 'ship',
+        scriptPath: '/Users/fixture/.claude/projects/p/s1/workflows/ship.wf_abc123.js',
+        script: 'const secretScript = true',
+        logs: ['/Users/fixture/private.log'],
+        desktopOnlyExtra: 'must-not-leak',
+        description: 'Ship release',
+        phases: [{ title: '调研', detail: 'read', internalPath: '/Users/fixture/x' }, { title: '实现' }],
+        startedAt: 1000,
+        completedAgents: 1,
+        status: 'completed',
+        agents: [{ key: 'k1', agentId: 'a1', result: 'ok', internalNote: 'drop-me' }],
+      })
+    }
+    return Response.json({ ok: true })
+  })
+  const { claim } = await f.pairNative()
+  const read = async (route: string) => (await f.native(route, claim.token)).json()
+  expect(await read('/api/workflows/session-runs/s1')).toMatchObject({
+    runs: [{ runId: 'wf_abc123', workflowName: 'ship', status: 'completed' }],
+  })
+  expect(await read('/api/workflows/runs')).toEqual({
+    runs: [{ runId: 'wf_abc123', sessionId: 's1', workflowName: 'ship', startedAt: 1000, completedAgents: 1, status: 'completed' }],
+  })
+  const detail = await read('/api/workflows/runs/s1/wf_abc123')
+  expect(detail).toEqual({
+    runId: 'wf_abc123',
+    sessionId: 's1',
+    workflowName: 'ship',
+    description: 'Ship release',
+    phases: [{ title: '调研', detail: 'read' }, { title: '实现' }],
+    startedAt: 1000,
+    completedAgents: 1,
+    status: 'completed',
+    agents: [{ key: 'k1', agentId: 'a1', result: 'ok' }],
+  })
+  const serialized = JSON.stringify([await read('/api/workflows/runs'), detail])
+  for (const forbidden of ['/Users/fixture', 'scriptPath', 'secretScript', 'private.log', 'must-not-leak', 'drop-me']) {
+    expect(serialized).not.toContain(forbidden)
+  }
+})
+
 test('connector actions and details never reach the desktop handler from a phone', async () => {
   const calls: string[] = []
   const f = fixture(async (request, url) => { calls.push(`${request.method} ${url.pathname}`); return Response.json({ items: [] }) })
   const { claim } = await f.pairNative()
   for (const [route, method] of [
     ['/api/connectors/feishu', 'GET'], ['/api/connectors/feishu/authenticate', 'POST'],
-    ['/api/workflows/runs', 'GET'], ['/api/workflows/save', 'POST'], ['/api/workflows', 'PUT'], ['/api/mcp', 'GET'],
-    ['/api/agents/reviewer/zzz', 'GET'],
+    ['/api/workflows/my-flow', 'GET'], ['/api/workflows/save', 'POST'], ['/api/workflows/validate', 'POST'], ['/api/workflows', 'PUT'],
+    ['/api/workflows/runs/s1/wf_1', 'POST'], ['/api/workflows/session-runs/s1', 'DELETE'],
+    ['/api/mcp', 'GET'], ['/api/agents/reviewer/zzz', 'GET'],
   ]) expect((await f.native(route!, claim.token, { method })).status).toBe(403)
   expect((await f.remote('/api/connectors')).status).toBe(401)
   expect(calls).toEqual([])
@@ -678,11 +845,26 @@ test('paired browsers keep the full agent view while connectors stay projected',
 })
 
 describe('paired phone voice input', () => {
+  const DESKTOP_ONLY_VOICE_ROUTES: Array<[string, string]> = [
+    ['/api/voice/correct', 'POST'],
+    ['/api/voice/correct', 'GET'],
+    ['/api/voice/vocabulary', 'GET'],
+    ['/api/voice/vocabulary/terms', 'POST'],
+    ['/api/voice/vocabulary/terms', 'PUT'],
+    ['/api/voice/vocabulary/terms?term=Codex', 'DELETE'],
+    ['/api/voice/vocabulary/suggestions/dismiss', 'POST'],
+    ['/api/voice/vocabulary/history/sources', 'GET'],
+    ['/api/voice/vocabulary/history/suggest', 'POST'],
+  ]
+
   function voiceFixture(provider: SpeechProvider) {
     const preferences = memoryPreferencesStore({ language: 'zh' })
     const service = new VoiceService({
       registry: new VoiceProviderRegistry().register(provider),
       preferences,
+      // The catalog resolves correction targets; keep it off the real provider index.
+      correctionTargets: fakeTargets({ defaultProvider: fakeProviderRecord('fixture-provider') }),
+      completeText: async () => ({ ok: true, text: 'never reached from a phone' }),
     })
     const calls: string[] = []
     const f = fixture(async (request, url) => {
@@ -719,6 +901,8 @@ describe('paired phone voice input', () => {
       ['/api/voice/transcribe?downloadSource=mirror', 'POST'],
       ['/api/voice/transcribe?provider=one&provider=two', 'POST'],
       ['/api/voice/transcribe?language=zh&language=en', 'POST'],
+      // AI correction, the vocabulary and history scanning are desktop-only.
+      ...DESKTOP_ONLY_VOICE_ROUTES,
     ]) expect(allowed(route!, method!)).toBe(false)
   })
 
@@ -764,6 +948,7 @@ describe('paired phone voice input', () => {
       ['/api/voice/providers/sensevoice-local/prepare', 'POST'],
       ['/api/voice/providers/sensevoice-local/cancel', 'POST'],
       ['/api/voice/providers/sensevoice-local/assets', 'DELETE'],
+      ...DESKTOP_ONLY_VOICE_ROUTES,
     ]) expect((await f.native(route!, claim.token, { method })).status).toBe(403)
     expect(f.calls).toHaveLength(beforeBlocked)
     expect(provider.prepareCalls).toBe(0)
@@ -846,4 +1031,216 @@ describe('paired phone voice input', () => {
       controller.abort()
     }
   }, 5000)
+})
+
+describe('resumable session streams through the gateway', () => {
+  const STREAM = 'GGGGGGGGGGGGGGGGGGGGGG'
+  function streamFixture() {
+    const opened: unknown[] = []
+    const closed: number[] = []
+    const inner = {
+      open(ws: { send(text: string): unknown }) { opened.push(ws); ws.send('{"type":"connected"}') },
+      message() {},
+      close(_ws: unknown, code: number) { closed.push(code) },
+    }
+    const handler = createResumableSocketHandler(inner as never, { epoch: 'gateway-epoch' })
+    const f = fixture(undefined, undefined, undefined, {
+      websocket: handler as never,
+      terminateDeviceStreams: id => handler.terminateIdentity(id),
+    })
+    return { f, opened, closed, handler }
+  }
+  async function connect(base: string, token: string, query: string) {
+    const ws = new WebSocket(base.replace('http:', 'ws:') + `/ws/fixture?${query}`, { headers: { Origin: 'https://fixture.trycloudflare.com', Authorization: `Bearer ${token}` } })
+    cleanups.push(() => ws.close())
+    const frames: Record<string, unknown>[] = []
+    ws.onmessage = event => frames.push(JSON.parse(String(event.data)))
+    await new Promise<void>((resolve, reject) => { ws.onopen = () => resolve(); ws.onerror = reject })
+    await Bun.sleep(10)
+    return { ws, frames }
+  }
+  const closedCode = (ws: WebSocket) => new Promise<number>(resolve => {
+    if (ws.readyState === WebSocket.CLOSED) resolve(-1)
+    ws.onclose = event => resolve(event.code)
+  })
+
+  test('revoking a device ends its streams, including one whose socket is already gone', async () => {
+    const { f, closed, handler } = streamFixture()
+    const { claim, pending } = await f.pairNative()
+    const { ws, frames } = await connect(f.base, claim.token, `stream=${STREAM}`)
+    expect(frames[0]).toMatchObject({ type: 'stream_attached', resumed: false })
+    const gone = closedCode(ws)
+    ws.close()
+    await gone
+    await Bun.sleep(10)
+    expect(closed).toEqual([])
+    expect(handler.streamCount).toBe(1)
+    await f.control('revoke', { id: pending.id })
+    expect(closed).toEqual([1008])
+    expect(handler.streamCount).toBe(0)
+  })
+
+  test('a resume the server cannot honor is refused on that socket, without opening a session', async () => {
+    const { f, opened, handler } = streamFixture()
+    const { claim } = await f.pairNative()
+    const ws = new WebSocket(f.base.replace('http:', 'ws:') + `/ws/fixture?stream=${STREAM}&ack=3&epoch=gateway-epoch`, { headers: { Origin: 'https://fixture.trycloudflare.com', Authorization: `Bearer ${claim.token}` } })
+    cleanups.push(() => ws.close())
+    const frames: Record<string, unknown>[] = []
+    ws.onmessage = event => frames.push(JSON.parse(String(event.data)))
+    const closed = await new Promise<{ code: number; reason: string }>(resolve => { ws.onclose = event => resolve({ code: event.code, reason: event.reason }) })
+    expect(closed).toEqual({ code: 4001, reason: 'Stream not resumable' })
+    expect(frames).toEqual([{ type: 'stream_attached', v: 1, stream: STREAM, epoch: 'gateway-epoch', resumed: false, reason: 'expired', cack: 0, next: 1, last: 0 }])
+    expect(opened).toHaveLength(0)
+    expect(handler.streamCount).toBe(0)
+  })
+
+  test('a tunnel restart keeps the stream resumable; a user disable ends it', async () => {
+    const { f, opened, closed, handler } = streamFixture()
+    const { claim } = await f.pairNative()
+    const first = await connect(f.base, claim.token, `stream=${STREAM}`)
+    const port = f.service.status().port!
+    const restarted = closedCode(first.ws)
+    await f.control('disable', { reason: 'restart' })
+    expect(await restarted).toBe(1012)
+    await Bun.sleep(10)
+    expect(closed).toEqual([])
+    f.service.enable('https://fixture.trycloudflare.com', port)
+    const second = await connect(f.base, claim.token, `stream=${STREAM}&ack=1&epoch=gateway-epoch`)
+    expect(second.frames[0]).toMatchObject({ type: 'stream_attached', resumed: true, next: 2 })
+    expect(opened).toHaveLength(1)
+    const ended = closedCode(second.ws)
+    await f.control('disable')
+    expect(await ended).toBe(1012)
+    await Bun.sleep(10)
+    expect(closed).toEqual([1012])
+    expect(handler.streamCount).toBe(0)
+  })
+})
+
+describe('a changed public address reaches paired phones', () => {
+  const sha256 = (value: string) => createHash('sha256').update(value).digest('hex')
+  const macFor = (token: string, message: string) => createHmac('sha256', sha256(token)).update(message).digest('base64url')
+  function lanFixture(connectivity: Parameters<typeof fixture>[2] = {}, rejectLanBind = false) {
+    const serve = Bun.serve
+    const requested: Array<{ hostname: unknown, port: unknown }> = []
+    let lanPort: number | null = null
+    const bind = spyOn(Bun, 'serve').mockImplementation(((options: Parameters<typeof Bun.serve>[0]) => {
+      if (options.hostname !== '0.0.0.0') return serve(options)
+      requested.push({ hostname: options.hostname, port: options.port })
+      if (rejectLanBind) throw Object.assign(new Error('Fixture LAN bind unavailable'), { code: 'EADDRINUSE' })
+      // Hold an atomically allocated real listener, not the unreserved next port.
+      const listener = serve({ ...options, port: 0 })
+      lanPort = listener.port ?? null
+      return listener
+    }) as typeof Bun.serve)
+    try {
+      const remote = fixture(undefined, undefined, connectivity)
+      expect(requested).toEqual([{ hostname: '0.0.0.0', port: remote.service.status().port! + 1 }])
+      if (rejectLanBind) expect(lanPort).toBeNull()
+      else expect(lanPort).toBeNumber()
+      return { ...remote, lanPort }
+    } finally {
+      bind.mockRestore()
+    }
+  }
+  /** A non-loopback address of this machine: requests to it arrive like a phone's on the LAN. */
+  const lanAddress = Object.values(os.networkInterfaces()).flat().find(entry => entry?.family === 'IPv4' && !entry.internal)?.address
+  const bareServer = (storePath: string, onOriginChanged: ConstructorParameters<typeof PublicAccessServer>[0]['onOriginChanged']) => new PublicAccessServer({
+    storePath, serverPort: () => 3456, onOriginChanged,
+    handleApiRequest: async () => Response.json({}), handleStatic: async () => null,
+    websocket: { message: () => {} },
+  })
+
+  test('a paired phone learns where to find the gateway on its local network', async () => {
+    const remote = lanFixture({
+      networkInterfaces: () => ({
+        lo0: [{ address: '127.0.0.1', family: 'IPv4', internal: true } as os.NetworkInterfaceInfo],
+        en0: [
+          { address: '192.168.1.5', family: 'IPv4', internal: false } as os.NetworkInterfaceInfo,
+          { address: 'fe80::1', family: 'IPv6', internal: false } as os.NetworkInterfaceInfo,
+        ],
+        utun4: [{ address: '100.101.1.2', family: 'IPv4', internal: false } as os.NetworkInterfaceInfo],
+        en1: [{ address: '203.0.113.9', family: 'IPv4', internal: false } as os.NetworkInterfaceInfo],
+      }),
+    })
+    const { claim } = await remote.pairNative()
+    const response = await remote.native('/api/public-access/locator', claim.token)
+    expect(response.status).toBe(200)
+    expect(await response.json()).toEqual({ port: remote.lanPort, addresses: ['192.168.1.5', '100.101.1.2'] })
+    expect((await remote.remote('/api/public-access/locator')).status).toBe(401)
+  })
+
+  test('an unavailable LAN locator leaves the authenticated loopback gateway usable', async () => {
+    const remote = lanFixture({}, true)
+    expect(remote.service.status()).toMatchObject({ enabled: true, port: expect.any(Number) })
+    expect((await remote.remote('/health')).status).toBe(200)
+    const { claim } = await remote.pairNative()
+    const locator = await remote.native('/api/public-access/locator', claim.token)
+    expect(locator.status).toBe(200)
+    expect(await locator.json()).toEqual({ port: null, addresses: [] })
+    expect((await remote.remote('/api/public-access/locator')).status).toBe(401)
+    expect((await remote.native('/api/public-access/session', claim.token)).status).toBe(200)
+    remote.service.disable()
+    await expect(fetch(`${remote.base}/health`)).rejects.toThrow()
+  })
+
+  test.skipIf(!lanAddress)('from the LAN only the signed address lookup answers, never the gateway', async () => {
+    const remote = lanFixture()
+    const { claim } = await remote.pairNative()
+    const locator = await remote.native('/api/public-access/locator', claim.token)
+    expect(locator.status).toBe(200)
+    const endpoint = await locator.json() as { port: number | null }
+    expect(endpoint.port).toBe(remote.lanPort)
+    const lan = `http://${lanAddress}:${endpoint.port}`
+    const nonce = 'n'.repeat(22)
+    const id = sha256(sha256(claim.token))
+    const located = await fetch(`${lan}/api/public-access/locate?id=${id}&nonce=${nonce}`)
+    expect(located.status).toBe(200)
+    const body = await located.json() as { url: string, mac: string }
+    expect(body).toEqual({ url: 'https://fixture.trycloudflare.com', mac: macFor(claim.token, `cc-haha-locate\n${nonce}\nhttps://fixture.trycloudflare.com`) })
+    expect((await fetch(`${lan}/api/public-access/locate?id=${'0'.repeat(64)}&nonce=${nonce}`)).status).toBe(404)
+    expect((await fetch(`${lan}/api/public-access/locate?id=${id}&nonce=short`)).status).toBe(400)
+    // The credential opens nothing else from the LAN.
+    for (const route of ['/health', '/api/public-access/session', '/api/public-access/locator', '/api/sessions']) {
+      const response = await fetch(`${lan}${route}`, { headers: { Origin: 'https://fixture.trycloudflare.com', Authorization: `Bearer ${claim.token}` } })
+      expect([route, response.status]).toEqual([route, 404])
+    }
+    // The gateway itself is never reachable from the LAN; loopback (Cloudflare's connector) still is.
+    await expect(fetch(`http://${lanAddress}:${remote.service.status().port}/health`)).rejects.toThrow()
+    expect((await remote.native('/api/public-access/session', claim.token)).status).toBe(200)
+    remote.service.disable()
+    await expect(fetch(`${lan}/api/public-access/locate?id=${id}&nonce=${nonce}`)).rejects.toThrow()
+  })
+
+  test('a new address is announced once, signed per pairing, and remembered across restarts', async () => {
+    const changes: Array<{ url: string, previous: string, sign: (deviceId: string) => string | undefined }> = []
+    const remote = fixture(undefined, 'https://first-name.trycloudflare.com', { onOriginChanged: change => { changes.push(change) } })
+    const { claim } = await remote.pairNative()
+    expect(changes).toEqual([])
+    await remote.control('origin', { publicUrl: 'https://second-name.trycloudflare.com' }, 'PUT')
+    await remote.control('origin', { publicUrl: 'https://second-name.trycloudflare.com' }, 'PUT')
+    expect(changes.map(({ url, previous }) => ({ url, previous }))).toEqual([{ url: 'https://second-name.trycloudflare.com', previous: 'https://first-name.trycloudflare.com' }])
+    expect(changes[0]!.sign(claim.deviceId)).toBe(macFor(claim.token, 'cc-haha-host-url\nhttps://second-name.trycloudflare.com'))
+    expect(changes[0]!.sign('not-a-device')).toBeUndefined()
+
+    const restarted = bareServer(remote.storePath, change => { changes.push(change) })
+    restarted.enable('https://second-name.trycloudflare.com')
+    restarted.disable()
+    expect(changes).toHaveLength(1)
+  })
+
+  test('a store written before addresses were remembered announces nothing on its first address', () => {
+    const changes: unknown[] = []
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'remote-access-legacy-'))
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }))
+    const storePath = path.join(dir, 'devices.json')
+    writeFileSync(storePath, JSON.stringify({ version: 1, devices: [{ id: 'old', name: 'Old phone', createdAt: 1, expiresAt: Date.now() + 60_000, tokenHash: 'a'.repeat(64) }] }))
+    const service = bareServer(storePath, change => { changes.push(change) })
+    service.enable('https://first-name.trycloudflare.com')
+    service.disable()
+    expect(changes).toEqual([])
+    const stored = JSON.parse(readFileSync(storePath, 'utf8')) as { devices: Array<{ id: string }>, lastPublicUrl: string }
+    expect(stored.devices.map(device => device.id)).toEqual(['old'])
+    expect(stored.lastPublicUrl).toBe('https://first-name.trycloudflare.com')
+  })
 })

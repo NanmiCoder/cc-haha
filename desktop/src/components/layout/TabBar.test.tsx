@@ -6,7 +6,6 @@ import type { BackgroundAgentTask, ChatState, ServerMessage, UIMessage } from '.
 import type { TeamWorkbenchSessionTimeline, TeamWorkbenchTask, TeamWorkbenchTimeline } from '../../types/team'
 import type { WorkflowRun } from '../../types/workflow'
 import { browserHost } from '../../lib/desktopHost/browserHost'
-import { tabChipClass } from '@/components/ui/tabChip'
 
 type ToolUseMessage = Extract<UIMessage, { type: 'tool_use' }>
 
@@ -1388,13 +1387,18 @@ describe('TabBar', () => {
     let position = 0
     Object.defineProperty(strip, 'clientWidth', { configurable: true, get: () => viewport })
     Object.defineProperty(strip, 'scrollLeft', { configurable: true, get: () => position })
+    // As Chromium lays them out: the strip's `px-1` puts the first chip 4px
+    // in, and offsetLeft does not move when the strip scrolls.
     items.forEach((item, index) => {
-      Object.defineProperty(item, 'offsetLeft', { configurable: true, get: () => index * 142 })
+      Object.defineProperty(item, 'offsetLeft', { configurable: true, get: () => 4 + index * 142 })
       Object.defineProperty(item, 'offsetWidth', { configurable: true, get: () => 140 })
     })
     fireStripResize()
     const hitRegion = screen.getByTestId('tab-bar-hit-region')
-    expect(hitRegion).toHaveStyle({ width: '282px' })
+    // The mask starts at the strip's left edge, so it reaches the last chip's
+    // right edge (4 + 142 + 140). Measured from the first chip it stopped 4px
+    // short, and pressing the last tab's edge dragged the window instead.
+    expect(hitRegion).toHaveStyle({ width: '286px' })
     expect(strip).not.toContainElement(hitRegion)
     // The no-drag rectangle covers the 28px chips only (12px above and below
     // in the 52px strip), so the space around them still drags the window.
@@ -1405,10 +1409,16 @@ describe('TabBar', () => {
     position = 82
     fireEvent.scroll(strip)
     expect(hitRegion).toHaveStyle({ width: '200px' })
+    // Scrolled to the end with room to spare: the mask stops where the last
+    // chip now ends, not at the viewport edge.
+    viewport = 250
+    position = 40
+    fireEvent.scroll(strip)
+    expect(hitRegion).toHaveStyle({ width: '246px' })
     position = 0
     viewport = 600
     fireStripResize()
-    expect(hitRegion).toHaveStyle({ width: '282px' })
+    expect(hitRegion).toHaveStyle({ width: '286px' })
   })
 
   it('scrolls by a fraction of the visible strip rather than a fixed tab width', async () => {
@@ -1721,6 +1731,107 @@ describe('TabBar', () => {
     expect(tab).not.toHaveAttribute('data-desktop-drag-region')
   })
 
+  it('lets only titlebar controls carve the drag region, not the content rendered after it', async () => {
+    // Chromium reports a rectangle for every box whose app-region is drag or
+    // no-drag — unclipped by overflow, whatever its opacity — and Electron
+    // lets the later one win. ContentRouter renders after TabBar, so when
+    // every button in the app was no-drag, the transcript scrolled under the
+    // 52px titlebar (or kept mounted at opacity 0 behind Settings) punched
+    // holes in the empty strip beside the tabs: Windows users could not drag
+    // the window there once a few sessions were open.
+    const { TabBar } = await import('./TabBar')
+    const { useTabStore } = await import('../../stores/tabStore')
+    const { useChatStore } = await import('../../stores/chatStore')
+    const { resolveAppRegion } = await import('../../test/appRegion')
+
+    useTabStore.setState({
+      tabs: [
+        { sessionId: 'tab-1', title: 'First Session', type: 'session', status: 'idle' },
+        { sessionId: 'tab-2', title: 'Second Session', type: 'session', status: 'idle' },
+      ],
+      activeTabId: 'tab-1',
+    })
+    useChatStore.setState({
+      sessions: {},
+      disconnectSession: vi.fn(),
+    } as Partial<ReturnType<typeof useChatStore.getState>>)
+
+    // Every kind of control, once in titlebar chrome and once in the content.
+    const controls = () => (
+      <>
+        <button type="button">Copy prompt</button>
+        <a href="#trajectory">View in trajectory</a>
+        <div role="button" tabIndex={0}>Tool call</div>
+        <div draggable="true">Session row</div>
+        <input aria-label="Search" />
+        <textarea aria-label="Note" />
+        <select aria-label="Mode"><option>Auto</option></select>
+      </>
+    )
+    const root = document.body.appendChild(document.createElement('div'))
+    root.id = 'root'
+    await act(async () => {
+      render(
+        <>
+          <div data-testid="titlebar-chrome" data-desktop-drag-region>{controls()}</div>
+          <TabBar />
+          <main data-testid="content-under-titlebar">{controls()}</main>
+        </>,
+        { container: root },
+      )
+    })
+
+    for (const control of Array.from(screen.getByTestId('titlebar-chrome').children)) {
+      expect(resolveAppRegion(control), control.outerHTML).toBe('no-drag')
+    }
+    for (const control of Array.from(screen.getByTestId('content-under-titlebar').children)) {
+      expect(resolveAppRegion(control), control.outerHTML).toBe('none')
+    }
+
+    const tabBar = screen.getByTestId('tab-bar')
+    expect(resolveAppRegion(tabBar)).toBe('drag')
+    expect(resolveAppRegion(screen.getByTestId('tab-bar-scroll-region'))).toBe('drag')
+    expect(resolveAppRegion(screen.getByTestId('tab-bar-drag-gutter'))).toBe('drag')
+
+    // Scrolled tabs report nothing; the stationary sibling stands in for them.
+    expect(resolveAppRegion(screen.getByTestId('tab-bar-hit-region'))).toBe('no-drag')
+    for (const title of ['First Session', 'Second Session']) {
+      const tab = screen.getByText(title).closest('.tab-bar-interactive')!
+      for (const node of [tab, ...Array.from(tab.querySelectorAll('*'))]) {
+        expect(resolveAppRegion(node), node.outerHTML).toBe('none')
+      }
+    }
+
+    // Every other control in the titlebar still takes its own clicks.
+    const toolbarButtons = Array.from(tabBar.querySelectorAll('button'))
+      .filter((button) => !button.closest('.tab-strip-scroll'))
+    expect(toolbarButtons.length).toBeGreaterThan(0)
+    for (const button of toolbarButtons) {
+      expect(resolveAppRegion(button), button.outerHTML).toBe('no-drag')
+    }
+  })
+
+  it('gives an overlay portalled over the titlebar its own pixels, but not a tooltip', async () => {
+    const { resolveAppRegion } = await import('../../test/appRegion')
+    const root = document.body.appendChild(document.createElement('div'))
+    root.id = 'root'
+    const menu = document.body.appendChild(document.createElement('div'))
+    const item = menu.appendChild(document.createElement('button'))
+    const tooltip = document.body.appendChild(document.createElement('div'))
+    tooltip.setAttribute('role', 'tooltip')
+    try {
+      expect(resolveAppRegion(menu)).toBe('no-drag')
+      // The menu's own box is the rectangle; a row scrolled inside it is not.
+      expect(resolveAppRegion(item)).toBe('none')
+      expect(resolveAppRegion(tooltip)).toBe('none')
+      expect(resolveAppRegion(root)).toBe('none')
+    } finally {
+      root.remove()
+      menu.remove()
+      tooltip.remove()
+    }
+  })
+
   it('keeps the desktop tab strip at a roomier titlebar height', async () => {
     const { TabBar } = await import('./TabBar')
     const { useTabStore } = await import('../../stores/tabStore')
@@ -1806,14 +1917,11 @@ describe('TabBar', () => {
     expectNoHeaderText()
   })
 
-  it('keeps the window gutter on the panel paper while the workspace is open', async () => {
+  it('keeps the top window bar uncluttered and transparent when the workspace opens', async () => {
     const { TabBar } = await import('./TabBar')
     const { useTabStore } = await import('../../stores/tabStore')
     const { useChatStore } = await import('../../stores/chatStore')
     const { useWorkspaceStore } = await import('../../stores/workspaceStore')
-    // Imported here, not at the top of the file: `vi.resetModules()` hands the
-    // strip a fresh provider module, and a statically imported one would be a
-    // second React context that the strip can never see.
     const { WorkspaceHeaderProvider } = await import('./WorkspaceHeaderContext')
     const sessionId = 'gutter-session'
 
@@ -1827,30 +1935,25 @@ describe('TabBar', () => {
     } as Partial<ReturnType<typeof useChatStore.getState>>)
 
     await act(async () => {
-      // The window owns the header slot; without it the strip falls back to
-      // the dock and there is no header frame to paint.
       render(<WorkspaceHeaderProvider><TabBar /></WorkspaceHeaderProvider>)
     })
 
     const frame = screen.getByTestId('workspace-header-frame')
     const gutter = screen.getByTestId('tab-bar-drag-gutter')
 
-    // Closed, the trough runs to the window edge and the gutter disappears
-    // into it; the frame paints nothing of its own.
     expect(frame.className).not.toMatch(/\bbg-\[/)
 
-    // Open, everything above the panel is one ground — the trough the
-    // workspace's resource tabs sit in, not paper. The gutter is a transparent
-    // sibling of the header, so the element that paints has to contain it.
     await act(async () => {
       useWorkspaceStore.getState().toggleWorkspace(sessionId)
     })
-    expect(frame).toHaveClass('bg-[var(--color-surface-sidebar)]')
-    expect(frame).not.toHaveClass('bg-[var(--color-surface)]')
+    // Decoupled WorkspaceTabStrip stays inside WorkspaceSurface, so the top
+    // window frame never widens or repaints when the side workbench opens.
+    expect(frame.className).not.toMatch(/\bbg-\[/)
     expect(frame).toContainElement(gutter)
+    expect(screen.queryByTestId('workspace-header-slot')).not.toBeInTheDocument()
   })
 
-  it('keeps the open workspace header as window chrome instead of a no-drag tab strip', async () => {
+  it('keeps the open workspace window bar free of a portaled resource tab slot while preserving drag chrome', async () => {
     const { TabBar } = await import('./TabBar')
     const { useTabStore } = await import('../../stores/tabStore')
     const { useChatStore } = await import('../../stores/chatStore')
@@ -1874,17 +1977,13 @@ describe('TabBar', () => {
       useWorkspaceStore.getState().toggleWorkspace(sessionId)
     })
 
-    const slot = screen.getByTestId('workspace-header-slot')
-    const header = screen.getByTestId('workspace-window-header')
-    // `tab-bar-interactive` marks the node *and every descendant* as no-drag.
-    // The slot hosts the resource strip's leftover flex space, so that class
-    // would make the circled empty titlebar undraggable on every platform.
-    expect(slot).toHaveAttribute('data-desktop-drag-region')
-    expect(slot.className).not.toMatch(/\btab-bar-interactive\b/)
-    expect(header).toHaveAttribute('data-desktop-drag-region')
+    expect(screen.queryByTestId('workspace-header-slot')).not.toBeInTheDocument()
+    expect(screen.getByTestId('tab-bar')).toHaveAttribute('data-desktop-drag-region')
+    expect(screen.getByTestId('tab-bar-scroll-region')).toHaveAttribute('data-desktop-drag-region')
+    expect(screen.getByTestId('workspace-layout-controls')).toHaveClass('tab-bar-interactive')
   })
 
-  it('uses the shared tab chip, with selection strictly stronger than hover', async () => {
+  it('renders V6C low-radius raised glass session tabs without border jumps', async () => {
     const { TabBar } = await import('./TabBar')
     const { useTabStore } = await import('../../stores/tabStore')
     const { useChatStore } = await import('../../stores/chatStore')
@@ -1908,37 +2007,18 @@ describe('TabBar', () => {
     const active = screen.getByText('Active One').closest('.tab-bar-interactive')
     const inactive = screen.getByText('Inactive One').closest('.tab-bar-interactive')
 
-    // One chip for both strips: the session tabs carry exactly the classes the
-    // workspace's resource tabs do.
-    expect(active?.className).toContain(tabChipClass(true))
-    expect(inactive?.className).toContain(tabChipClass(false))
-
-    // #1123 landed because the strip, the active tab and the content were all
-    // `--color-surface`. The strip stays on the sidebar's ground and only the
-    // active chip is filled with paper at rest.
-    expect(active?.className).toContain('bg-[var(--color-surface)]')
+    expect(active).toHaveClass('v6c-raised', 'rounded-[var(--radius-control)]')
+    expect(inactive).toHaveClass('rounded-[var(--radius-control)]')
+    expect(inactive).not.toHaveClass('v6c-raised')
     expect(inactive?.className).not.toMatch(/(?:^|\s)bg-/)
+    expect(inactive?.className).toContain('hover:bg-[var(--color-surface-hover)]')
 
-    // Paper against the trough is 1.05–1.10:1, so the active chip needs the
-    // `--color-tab-edge` ring to have a shape; `--color-border` lands at
-    // 1.12:1 there and cannot draw it (see contrast.test.ts).
-    expect(active?.className).toContain('0_0_0_1px_var(--color-tab-edge)')
-    expect(active?.className).not.toContain('var(--color-border)')
-
-    // Hover rises to paper with the faint ring and never uses
-    // `--color-surface-hover`, which is brighter than paper on the ink themes
-    // and would make a hovered tab outshine the selected one.
-    expect(inactive?.className).toContain('hover:bg-[var(--color-surface)]')
-    expect(inactive?.className).toContain('hover:shadow-[0_0_0_1px_var(--color-tab-separator)]')
-    expect(inactive?.className).not.toContain('surface-hover')
-    expect(active?.className).not.toContain('--color-tab-separator')
-
-    // Rings are shadows, not borders, so selecting a tab never moves its title.
+    // Rings are box-shadows, not borders, so selecting a tab never shifts its label.
     expect(active?.className).not.toMatch(/(?:^|\s)border(?:-|\s|$)/)
     expect(inactive?.className).not.toMatch(/(?:^|\s)border(?:-|\s|$)/)
   })
 
-  it('keeps the strip on the frame ground so the active tab can lift off it', async () => {
+  it('frames the editorial studio tab strip with a crisp hairline bottom divider', async () => {
     const { TabBar } = await import('./TabBar')
     const { useTabStore } = await import('../../stores/tabStore')
     const { useChatStore } = await import('../../stores/chatStore')
@@ -1960,22 +2040,9 @@ describe('TabBar', () => {
 
     const strip = screen.getByTestId('tab-bar')
 
-    // The two halves of the contract. If the strip ever goes back to
-    // `--color-surface` the active tab's fill stops reading as a lift and the
-    // whole bar flattens again, which is the regression #1123 reported.
-    expect(strip).toHaveClass('bg-[var(--color-surface-sidebar)]')
-    expect(screen.getByText('Active One').closest('.tab-bar-interactive')?.className)
-      .toContain('bg-[var(--color-surface)]')
-
-    // And it stays *exactly* the sidebar's ground — not a darkened trough.
-    // Darkening it is the easy way to make the tabs pop, and it is the wrong
-    // one: it turns the titlebar into a separate band running across the top
-    // of the window instead of the same surface the sidebar is already on.
-    expect(strip.className).not.toMatch(/bg-\[var\(--color-(?!surface-sidebar)/)
-
-    // No rule under the strip: like the workspace's resource strip, it is
-    // separated from the content by its ground alone.
-    expect(strip.className).not.toMatch(/\bborder-b\b/)
+    expect(strip).toHaveClass('bg-transparent', 'border-b', 'border-[var(--color-border)]')
+    expect(screen.getByText('Active One').closest('.tab-bar-interactive'))
+      .toHaveClass('v6c-raised')
   })
 
   it('marks every tab with its selection state', async () => {
@@ -3864,6 +3931,346 @@ describe('TabBar', () => {
 
         expect(useTabStore.getState().activeTabId).toBe('a')
       })
+    })
+
+    it('renders a subtle 12px ModelBrandIcon badge only on Antigravity session tabs', async () => {
+      const { TabBar } = await import('./TabBar')
+      const { useTabStore } = await import('../../stores/tabStore')
+      const { useSessionStore } = await import('../../stores/sessionStore')
+      const { useChatStore } = await import('../../stores/chatStore')
+
+      useTabStore.setState({
+        tabs: [
+          { sessionId: 'std-1', title: 'Standard Session', type: 'session', status: 'idle' },
+          { sessionId: 'ag-1', title: 'Antigravity Session', type: 'session', status: 'idle' },
+        ],
+        activeTabId: 'ag-1',
+      })
+      useSessionStore.setState({
+        sessions: [
+          {
+            id: 'std-1',
+            title: 'Standard Session',
+            createdAt: '2026-11-26T00:00:00.000Z',
+            modifiedAt: '2026-11-26T00:00:00.000Z',
+            messageCount: 1,
+            projectPath: '/repo',
+            projectRoot: '/repo',
+            workDir: '/repo',
+            workDirExists: true,
+          },
+          {
+            id: 'ag-1',
+            title: 'Antigravity Session',
+            createdAt: '2026-11-26T00:00:00.000Z',
+            modifiedAt: '2026-11-26T00:00:00.000Z',
+            messageCount: 1,
+            projectPath: '/repo',
+            projectRoot: '/repo',
+            workDir: '/repo',
+            workDirExists: true,
+            runtimeProviderId: 'antigravity-acp',
+            runtimeModelId: 'gemini-3.8-pro',
+          },
+        ],
+      })
+      useChatStore.setState({
+        sessions: {},
+        disconnectSession: vi.fn(),
+      } as Partial<ReturnType<typeof useChatStore.getState>>)
+
+      await act(async () => {
+        render(<TabBar />)
+      })
+
+      const standardTab = screen.getByText('Standard Session').closest('.tab-strip-item') as HTMLElement
+      const agTab = screen.getByText('Antigravity Session').closest('.tab-strip-item') as HTMLElement
+
+      expect(within(standardTab).queryByTestId('tab-antigravity-badge')).not.toBeInTheDocument()
+      const badge = within(agTab).getByTestId('tab-antigravity-badge')
+      const svg = badge.querySelector('svg')
+      expect(svg).not.toBeNull()
+      expect(svg).toHaveAttribute('width', '12')
+      expect(svg).toHaveAttribute('height', '12')
+      expect(svg).toHaveAttribute('data-brand', 'google')
+    })
+
+    it('portals the tab context menu to document.body with menu semantics and focus-visible states', async () => {
+      const { TabBar } = await import('./TabBar')
+      const { useTabStore } = await import('../../stores/tabStore')
+
+      useTabStore.setState({
+        tabs: [
+          { sessionId: 'tab-a', title: 'Session A', type: 'session', status: 'idle' },
+          { sessionId: 'tab-b', title: 'Session B', type: 'session', status: 'idle' },
+        ],
+        activeTabId: 'tab-a',
+        closedSessionTabs: [],
+      })
+
+      let container!: HTMLElement
+      await act(async () => {
+        const rendered = render(<TabBar />)
+        container = rendered.container
+      })
+
+      fireEvent.contextMenu(screen.getByText('Session A'))
+
+      const menu = screen.getByRole('menu')
+      expect(container).not.toContainElement(menu)
+      expect(document.body).toContainElement(menu)
+
+      const items = within(menu).getAllByRole('menuitem')
+      expect(items).toHaveLength(6)
+      for (const item of items) {
+        expect(item).toHaveAttribute('type', 'button')
+        expect(item).toHaveClass(
+          'focus-visible:outline-none',
+          'focus-visible:bg-[var(--color-surface-hover)]',
+          'focus-visible:ring-2',
+          'focus-visible:ring-inset',
+          'focus-visible:ring-[var(--color-border-focus)]',
+        )
+      }
+    })
+
+    it('closes a background tab on middle-click without activating or dragging it', async () => {
+      const { TabBar } = await import('./TabBar')
+      const { useTabStore } = await import('../../stores/tabStore')
+
+      useTabStore.setState({
+        tabs: [
+          { sessionId: 'tab-a', title: 'Session A', type: 'session', status: 'idle' },
+          { sessionId: 'tab-b', title: 'Session B', type: 'session', status: 'idle' },
+          { sessionId: 'tab-c', title: 'Session C', type: 'session', status: 'idle' },
+        ],
+        activeTabId: 'tab-a',
+        closedSessionTabs: [],
+      })
+
+      await act(async () => {
+        render(<TabBar />)
+      })
+
+      const targetTab = screen.getByText('Session B').closest('.tab-strip-item') as HTMLElement
+      const down = new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 1 })
+      const up = new MouseEvent('mouseup', { bubbles: true, cancelable: true, button: 1 })
+      const aux = new MouseEvent('auxclick', { bubbles: true, cancelable: true, button: 1 })
+
+      act(() => {
+        targetTab.dispatchEvent(down)
+        targetTab.dispatchEvent(up)
+        targetTab.dispatchEvent(aux)
+      })
+
+      expect(down.defaultPrevented).toBe(true)
+      expect(up.defaultPrevented).toBe(true)
+      expect(aux.defaultPrevented).toBe(true)
+      expect(useTabStore.getState().tabs.map((tab) => tab.sessionId)).toEqual(['tab-a', 'tab-c'])
+      expect(useTabStore.getState().activeTabId).toBe('tab-a')
+    })
+
+    it('opens the running-session close confirmation dialog on middle-click', async () => {
+      const { TabBar } = await import('./TabBar')
+      const { useTabStore } = await import('../../stores/tabStore')
+      const { useChatStore } = await import('../../stores/chatStore')
+
+      useTabStore.setState({
+        tabs: [
+          { sessionId: 'tab-a', title: 'Session A', type: 'session', status: 'idle' },
+          { sessionId: 'tab-running', title: 'Running Session', type: 'session', status: 'running' },
+        ],
+        activeTabId: 'tab-a',
+        closedSessionTabs: [],
+      })
+      useChatStore.setState({
+        sessions: {
+          'tab-running': makeChatSession('streaming'),
+        },
+      } as Partial<ReturnType<typeof useChatStore.getState>>)
+
+      await act(async () => {
+        render(<TabBar />)
+      })
+
+      const runningTab = screen.getByText('Running Session').closest('.tab-strip-item') as HTMLElement
+      act(() => {
+        runningTab.dispatchEvent(new MouseEvent('auxclick', { bubbles: true, cancelable: true, button: 1 }))
+      })
+
+      expect(screen.getByRole('dialog', { name: 'Session Running' })).toBeInTheDocument()
+      expect(useTabStore.getState().tabs.map((tab) => tab.sessionId)).toEqual(['tab-a', 'tab-running'])
+      expect(useTabStore.getState().activeTabId).toBe('tab-a')
+    })
+
+    it('does not close a tab on non-middle auxclick buttons', async () => {
+      const { TabBar } = await import('./TabBar')
+      const { useTabStore } = await import('../../stores/tabStore')
+
+      useTabStore.setState({
+        tabs: [
+          { sessionId: 'tab-a', title: 'Session A', type: 'session', status: 'idle' },
+          { sessionId: 'tab-b', title: 'Session B', type: 'session', status: 'idle' },
+        ],
+        activeTabId: 'tab-a',
+        closedSessionTabs: [],
+      })
+
+      await act(async () => {
+        render(<TabBar />)
+      })
+
+      const targetTab = screen.getByText('Session B').closest('.tab-strip-item') as HTMLElement
+      act(() => {
+        for (const button of [0, 2]) {
+          targetTab.dispatchEvent(new MouseEvent('auxclick', { bubbles: true, cancelable: true, button }))
+        }
+      })
+
+      expect(useTabStore.getState().tabs.map((tab) => tab.sessionId)).toEqual(['tab-a', 'tab-b'])
+      expect(useTabStore.getState().activeTabId).toBe('tab-a')
+    })
+
+    it('scrolls the overflowing tab strip horizontally on mouse wheel and keeps user scroll position across resizes', async () => {
+      const { TabBar } = await import('./TabBar')
+      const { useTabStore } = await import('../../stores/tabStore')
+
+      useTabStore.setState({
+        tabs: [
+          { sessionId: 'tab-1', title: 'Session 1', type: 'session', status: 'idle' },
+          { sessionId: 'tab-2', title: 'Session 2', type: 'session', status: 'idle' },
+          { sessionId: 'tab-3', title: 'Session 3', type: 'session', status: 'idle' },
+          { sessionId: 'tab-4', title: 'Session 4', type: 'session', status: 'idle' },
+        ],
+        activeTabId: 'tab-1',
+      })
+
+      await act(async () => {
+        render(<TabBar />)
+      })
+
+      const strip = screen.getByTestId('tab-bar-scroll-region')
+      const activeTab = strip.querySelector('[data-active="true"]') as HTMLElement
+      let scrollLeft = 0
+      stubRect(strip, 0, 300)
+      stubRect(activeTab, -40, 100)
+      Object.defineProperty(strip, 'clientWidth', { configurable: true, get: () => 300 })
+      Object.defineProperty(strip, 'scrollWidth', { configurable: true, get: () => 900 })
+      Object.defineProperty(strip, 'scrollLeft', {
+        configurable: true,
+        get: () => scrollLeft,
+        set: (value: number) => { scrollLeft = value },
+      })
+
+      const wheelRight = new WheelEvent('wheel', { deltaY: 140, bubbles: true, cancelable: true })
+      act(() => { strip.dispatchEvent(wheelRight) })
+
+      expect(wheelRight.defaultPrevented).toBe(true)
+      expect(scrollLeft).toBe(140)
+      expect(screen.getByRole('button', { name: 'Scroll tabs left' })).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: 'Scroll tabs right' })).toBeInTheDocument()
+
+      // A chevron mounting narrows the strip and fires ResizeObserver; wheel
+      // scrolling marks the strip user-driven so it must not snap back.
+      scrollIntoViewMock.mockClear()
+      fireStripResize()
+      expect(scrollIntoViewMock).not.toHaveBeenCalled()
+
+      // Trackpad horizontal swipe (`deltaX`) scrolls the same strip.
+      const swipeLeft = new WheelEvent('wheel', { deltaX: -60, deltaY: 0, bubbles: true, cancelable: true })
+      act(() => { strip.dispatchEvent(swipeLeft) })
+      expect(swipeLeft.defaultPrevented).toBe(true)
+      expect(scrollLeft).toBe(80)
+
+      // Zoom gestures (Ctrl+wheel) are left alone.
+      const zoomWheel = new WheelEvent('wheel', { deltaY: 100, ctrlKey: true, bubbles: true, cancelable: true })
+      act(() => { strip.dispatchEvent(zoomWheel) })
+      expect(zoomWheel.defaultPrevented).toBe(false)
+      expect(scrollLeft).toBe(80)
+    })
+
+    it('pans the overflowing tab strip on middle-button drag without closing the tab', async () => {
+      const { TabBar } = await import('./TabBar')
+      const { useTabStore } = await import('../../stores/tabStore')
+
+      useTabStore.setState({
+        tabs: [
+          { sessionId: 'tab-a', title: 'Session A', type: 'session', status: 'idle' },
+          { sessionId: 'tab-b', title: 'Session B', type: 'session', status: 'idle' },
+          { sessionId: 'tab-c', title: 'Session C', type: 'session', status: 'idle' },
+        ],
+        activeTabId: 'tab-a',
+        closedSessionTabs: [],
+      })
+
+      await act(async () => {
+        render(<TabBar />)
+      })
+
+      const strip = screen.getByTestId('tab-bar-scroll-region')
+      let scrollLeft = 40
+      Object.defineProperty(strip, 'clientWidth', { configurable: true, get: () => 300 })
+      Object.defineProperty(strip, 'scrollWidth', { configurable: true, get: () => 900 })
+      Object.defineProperty(strip, 'scrollLeft', {
+        configurable: true,
+        get: () => scrollLeft,
+        set: (value: number) => { scrollLeft = value },
+      })
+
+      const targetTab = screen.getByText('Session B').closest('.tab-strip-item') as HTMLElement
+      act(() => {
+        targetTab.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 1, clientX: 200 }))
+        window.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: 110 }))
+        targetTab.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, button: 1, clientX: 110 }))
+        targetTab.dispatchEvent(new MouseEvent('auxclick', { bubbles: true, cancelable: true, button: 1 }))
+      })
+
+      expect(scrollLeft).toBe(130)
+      expect(useTabStore.getState().tabs.map((tab) => tab.sessionId)).toEqual(['tab-a', 'tab-b', 'tab-c'])
+
+      // A plain middle-click afterwards still closes the tab.
+      act(() => {
+        targetTab.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 1, clientX: 200 }))
+        targetTab.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, button: 1, clientX: 200 }))
+        targetTab.dispatchEvent(new MouseEvent('auxclick', { bubbles: true, cancelable: true, button: 1 }))
+      })
+      expect(useTabStore.getState().tabs.map((tab) => tab.sessionId)).toEqual(['tab-a', 'tab-c'])
+    })
+
+    it('surfaces session project name and directory in the top tab hover tooltip', async () => {
+      const { TabBar } = await import('./TabBar')
+      const { useTabStore } = await import('../../stores/tabStore')
+      const { useSessionStore } = await import('../../stores/sessionStore')
+
+      useTabStore.setState({
+        tabs: [
+          { sessionId: 'tab-1', title: 'Fix scrollbar', type: 'session', status: 'idle' },
+          { sessionId: 'settings', title: 'Settings', type: 'settings', status: 'idle' },
+        ],
+        activeTabId: 'tab-1',
+      })
+      useSessionStore.setState({
+        sessions: [{
+          id: 'tab-1',
+          title: 'Fix scrollbar',
+          createdAt: '2026-05-13T00:00:00.000Z',
+          modifiedAt: '2026-05-13T00:00:00.000Z',
+          messageCount: 3,
+          projectPath: '/Users/dev/cc-haha',
+          workDir: '/Users/dev/cc-haha',
+          workDirExists: true,
+        }],
+        activeSessionId: 'tab-1',
+      })
+
+      await act(async () => {
+        render(<TabBar />)
+      })
+
+      const sessionTab = screen.getByText('Fix scrollbar').closest('.tab-strip-item') as HTMLElement
+      const settingsTab = screen.getByText('Localized Settings').closest('.tab-strip-item') as HTMLElement
+      expect(sessionTab).toHaveAttribute('title', 'Fix scrollbar\ncc-haha · /Users/dev/cc-haha')
+      expect(settingsTab).toHaveAttribute('title', 'Localized Settings')
     })
   })
 })

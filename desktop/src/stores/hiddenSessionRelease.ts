@@ -2,9 +2,10 @@ import type { StoreApi } from 'zustand'
 import { wsManager } from '../api/websocket'
 import { hasRunningBackgroundTasks } from '../lib/backgroundTasks'
 import { isSideChatSession } from '../lib/sideChatSessions'
+import { useCustomThemeStore } from './customThemeStore'
 import { useTabStore, type Tab } from './tabStore'
 import { useTeamStore } from './teamStore'
-import type { PerSessionState } from './chatStore'
+import { isRecoveringSessionCompletion, type PerSessionState } from './chatStore'
 
 type HiddenSessionChatState = {
   sessions: Record<string, PerSessionState>
@@ -27,6 +28,15 @@ function shownTabs(scope: SessionDisplayScope): Tab[] {
   const { tabs, activeTabId } = useTabStore.getState()
   if (scope === 'open-tabs') return tabs
   return tabs.filter((tab) => tab.sessionId === activeTabId)
+}
+
+function isActiveEphemeralSideSession(sessionId: string): boolean {
+  if (!isSideChatSession(sessionId)) return false
+  if (sessionId.startsWith('side-theme-')) {
+    const themeStore = useCustomThemeStore.getState()
+    return themeStore.studioOpen && themeStore.diySessionId === sessionId
+  }
+  return true
 }
 
 function isShown(sessionId: string, scope: SessionDisplayScope): boolean {
@@ -82,12 +92,17 @@ export function installHiddenSessionRelease(
     if (
       !session ||
       isShown(sessionId, scope) ||
-      isSideChatSession(sessionId) ||
+      isActiveEphemeralSideSession(sessionId) ||
       !wsManager.getConnectedSessionIds().includes(sessionId) ||
       hasForegroundWork(session) ||
+      isRecoveringSessionCompletion(sessionId) ||
       isCliStillWorking(session) ||
       useTeamStore.getState().teamNameBySession[sessionId]
     ) return
+    if (sessionId.startsWith('side-theme-')) {
+      void useCustomThemeStore.getState().disposeDiySession()
+      return
+    }
     const stillOpen = isShown(sessionId, 'open-tabs')
     disconnectSession(sessionId, stillOpen ? { keepTranscript: true } : undefined)
   }

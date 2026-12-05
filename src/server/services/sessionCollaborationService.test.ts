@@ -1,5 +1,5 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
+import { mkdir, mkdtemp, open, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { SessionCollaborationService, projectCollaborationHistory, type SessionCollaborationDependencies, type CollaborationMessage } from './sessionCollaborationService.js'
@@ -29,6 +29,49 @@ beforeEach(async () => {
 afterEach(async () => { await rm(directory, { recursive: true, force: true }) })
 
 describe('session collaboration', () => {
+  test('lists observed collaboration states without changing the metadata page', async () => {
+    const sessions = [
+      { id: 'finished', title: 'Finished' },
+      { id: 'paused', title: 'Paused' },
+      { id: 'untracked', title: 'Untracked' },
+    ]
+    const page = { sessions, total: 12, truncated: true, totalIsLowerBound: true }
+    deps.sessions.list = async ({ query, limit, offset }) => {
+      expect({ query, limit, offset }).toEqual({ query: 'query', limit: 3, offset: 2 })
+      return page
+    }
+    await service.onSessionState('finished', 'completed')
+    await service.onStopped('paused')
+    await service.onSessionState('off-page', 'running')
+    service.status = async () => { throw new Error('Listing must not clone collaboration history') }
+
+    expect(await service.list({ query: 'query', limit: 3, offset: 2 })).toEqual({
+      ...page,
+      sessions: [
+        { id: 'finished', title: 'Finished', state: 'completed' },
+        { id: 'paused', title: 'Paused', state: 'stopped' },
+        { id: 'untracked', title: 'Untracked', state: 'idle' },
+      ],
+    })
+    expect(sessions.every(session => !('state' in session))).toBe(true)
+  })
+
+  test('send distinguishes a paused target from a consumed handoff on the same message id', async () => {
+    await service.onStopped('target')
+    const queued = await service.send('root', 'target', 'handoff', 'stable-id')
+    expect(queued).toMatchObject({ id: 'stable-id', status: 'queued', targetState: 'stopped' })
+    expect(started).toHaveLength(0)
+    expect(injected).toHaveLength(0)
+
+    await service.onUserInput('target')
+    await service.onMessageConsumed('stable-id', 'target')
+    await service.onSessionState('target', 'completed')
+    const retried = await service.send('root', 'target', 'handoff', 'stable-id')
+    expect(retried).toMatchObject({ id: 'stable-id', status: 'consumed', targetState: 'completed' })
+    expect(injected.map(message => message.id)).toEqual(['stable-id'])
+    expect((await service.status()).messages[0]).not.toHaveProperty('targetState')
+  })
+
   test('suggestions project current member status without materializing message history', async () => {
     await service.onSessionState('root', 'blocked')
     service.status = async () => { throw new Error('Suggestions must not clone the full collaboration history') }
@@ -58,6 +101,7 @@ describe('session collaboration', () => {
     await service.create(a.sessionId, { prompt: 'nested' })
     const queued = await service.create('root', { prompt: 'queued' })
     expect(queued).toMatchObject({ state: 'queued', delivery: 'queued' })
+    expect(service.hasPendingPowerWork()).toBe(true)
     expect(started).toHaveLength(3)
     expect((await service.status()).members.find(member => member.sessionId === queued.sessionId)?.state).toBe('queued')
     await service.onSessionState(a.sessionId, 'completed', 'done', 'completion-1')
@@ -67,6 +111,18 @@ describe('session collaboration', () => {
     expect(snapshot.messages.filter(message => message.id === 'completion-1')).toHaveLength(1)
     await service.onSessionState(a.sessionId, 'completed', 'done', 'completion-1')
     expect((await service.status()).messages.filter(message => message.id === 'completion-1')).toHaveLength(1)
+  })
+
+  test('power activity retains accepted collaboration messages until consumption and excludes cancelled queues', async () => {
+    expect(service.hasPendingPowerWork()).toBe(false)
+    const child = await service.create('root', { prompt: 'fixture' })
+    expect(service.hasPendingPowerWork()).toBe(true)
+    await service.onMessageConsumed(child.messageId)
+    expect(service.hasPendingPowerWork()).toBe(false)
+    await service.send('root', child.sessionId, 'next', 'pending-message')
+    expect(service.hasPendingPowerWork()).toBe(true)
+    await service.onStopped(child.sessionId)
+    expect(service.hasPendingPowerWork()).toBe(false)
   })
 
   test('injects into existing busy sessions and deduplicates retry ids', async () => {
@@ -608,6 +664,42 @@ test('sending while the host temporarily blocks admission does not persist a per
   expect(started.map(message => message.id)).toEqual(['pending-admission'])
 })
 
+
+test('if quarantine fails, the blank file is not overwritten and manual removal needs no restart', async () => {
+  const blank = Buffer.alloc(612)
+  await writeFile(deps.statePath, blank)
+  const fs = await import('node:fs/promises')
+  const rename = spyOn(fs, 'rename').mockRejectedValueOnce(Object.assign(new Error('File is in use'), { code: 'EPERM' }))
+  try {
+    await expect(service.recover()).rejects.toMatchObject({ code: 'EPERM' })
+    await expect(service.onStopped('peer')).rejects.toThrow()
+    expect(service.stateResetBackup).toBeUndefined()
+    expect(await readFile(deps.statePath)).toEqual(blank)
+    expect(await readdir(directory)).toEqual(['state.json'])
+  } finally { rename.mockRestore() }
+  await fs.rename(deps.statePath, join(directory, 'manual-backup'))
+  await service.recover()
+  expect((await service.status()).members).toEqual([])
+  expect(service.stateResetBackup).toBeUndefined()
+  expect(await readdir(directory)).toEqual(['manual-backup'])
+})
+
+test('a failed disk flush does not publish the next collaboration revision', async () => {
+  await service.resume('peer')
+  const before = await readFile(deps.statePath, 'utf8')
+  const handle = await open(deps.statePath, 'r')
+  const prototype = Object.getPrototypeOf(handle) as typeof handle
+  await handle.close()
+  const sync = spyOn(prototype, 'sync').mockRejectedValueOnce(new Error('Disk flush failed'))
+  try {
+    await expect(service.onStopped('peer')).rejects.toThrow('Disk flush failed')
+  } finally { sync.mockRestore() }
+  expect(await readFile(deps.statePath, 'utf8')).toBe(before)
+  expect(await readdir(directory)).toEqual(['state.json'])
+  expect((await service.status()).members[0]?.stopped).toBe(false)
+  await service.onStopped('peer')
+  expect(JSON.parse(await readFile(deps.statePath, 'utf8')).members.peer.stopped).toBe(true)
+})
 
 test('a failed reservation persistence write cannot leave an invisible admission lock', async () => {
   await service.resume('peer')

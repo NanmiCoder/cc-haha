@@ -7,6 +7,8 @@ import {
   type DelegatedSessionRow,
   type DelegationChangeSummary,
 } from '@/components/sessionDelegation/sessionDelegationModel'
+import { t } from '@/i18n'
+import { useUIStore } from './uiStore'
 
 export type SessionDelegationEntry = {
   snapshot: SessionDelegationSnapshot | null
@@ -43,6 +45,8 @@ type SessionDelegationState = {
 }
 
 export const useSessionDelegationStore = create<SessionDelegationState>((set, get) => {
+  // Sessions share the state file, so a reset is identified by its backup, not the session being polled.
+  const notifiedResetBackups = new Set<string>()
   const update = (id: string, fn: (entry: SessionDelegationEntry) => SessionDelegationEntry) => set(state => ({
     bySession: { ...state.bySession, [id]: fn(state.bySession[id] ?? EMPTY) },
   }))
@@ -64,6 +68,11 @@ export const useSessionDelegationStore = create<SessionDelegationState>((set, ge
         try {
           const snapshot = await sessionCollaborationApi.get(id)
           update(id, entry => apply(entry, snapshot))
+          const backup = snapshot.stateResetBackup
+          if (backup && !notifiedResetBackups.has(backup)) {
+            notifiedResetBackups.add(backup)
+            useUIStore.getState().addToast({ type: 'info', message: t('delegation.stateReset', { backup }) })
+          }
         } catch (error) {
           update(id, entry => ({ ...entry, error: error instanceof Error ? error.message : String(error) }))
         }
@@ -81,13 +90,67 @@ export const useSessionDelegationStore = create<SessionDelegationState>((set, ge
   }
 })
 
+const DELEGATION_POLL_BASE_MS = 2_000
+const DELEGATION_POLL_MAX_BACKOFF_MS = 30_000
+
 /** Server state outlives navigation and reload; poll it while the session is on screen. */
 export function useSessionDelegationSync(sessionId: string | null | undefined): void {
   useEffect(() => {
     if (!sessionId) return
-    const { refresh } = useSessionDelegationStore.getState()
-    void refresh(sessionId)
-    const timer = window.setInterval(() => void refresh(sessionId), 2000)
-    return () => window.clearInterval(timer)
+    let cancelled = false
+    let timer: number | null = null
+    let consecutiveFailures = 0
+
+    const clearTimer = () => {
+      if (timer !== null) {
+        window.clearTimeout(timer)
+        timer = null
+      }
+    }
+
+    const scheduleNext = () => {
+      if (cancelled) return
+      clearTimer()
+      const delay = consecutiveFailures === 0
+        ? DELEGATION_POLL_BASE_MS
+        : Math.min(DELEGATION_POLL_MAX_BACKOFF_MS, DELEGATION_POLL_BASE_MS * 2 ** Math.min(consecutiveFailures, 4))
+      timer = window.setTimeout(() => {
+        timer = null
+        void tick()
+      }, delay)
+    }
+
+    const tick = async () => {
+      if (cancelled) return
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        scheduleNext()
+        return
+      }
+      await useSessionDelegationStore.getState().refresh(sessionId)
+      if (cancelled) return
+      const hasError = Boolean(useSessionDelegationStore.getState().bySession[sessionId]?.error)
+      consecutiveFailures = hasError ? consecutiveFailures + 1 : 0
+      scheduleNext()
+    }
+
+    const onVisibilityChange = () => {
+      if (cancelled || document.visibilityState === 'hidden') return
+      consecutiveFailures = 0
+      clearTimer()
+      void tick()
+    }
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange)
+    }
+    void tick()
+
+    return () => {
+      cancelled = true
+      clearTimer()
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange)
+      }
+    }
   }, [sessionId])
 }

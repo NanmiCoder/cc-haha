@@ -77,13 +77,14 @@ export type TraceSessionWindow = {
 function traceResourceError(code: string, message: string): Error & { code: string } {
   return Object.assign(new Error(message), { code })
 }
-// `token(?!s)` keeps secret-bearing keys (token, access_token, api_token) redacted while
-// letting token-count fields (input_tokens, max_tokens, prompt_tokens) through.
+// `token(?!s|count\b)` keeps secret-bearing keys (token, access_token, api_token,
+// continuationToken) redacted while letting token-count fields (input_tokens,
+// max_tokens, prompt_tokens, Gemini's promptTokenCount / candidatesTokenCount) through.
 // `session` covers stable per-conversation identifiers (x-opencode-session,
 // x-session-affinity) that gateways take as routing keys: not credentials, but the
 // same value the local transcript and trace files are named after, and traces are
 // meant to be shareable when reporting a bug.
-const SENSITIVE_KEY_RE = /authorization|api[-_]?key|secret|token(?!s)|cookie|password|bearer|session/i
+const SENSITIVE_KEY_RE = /authorization|api[-_]?key|secret|token(?!s|count\b)|cookie|password|bearer|session/i
 
 export type TraceCaptureSettings = {
   enabled: boolean
@@ -126,6 +127,7 @@ export type TraceCallRecord = {
   sessionId: string
   source: 'anthropic' | 'proxy'
   querySource?: string
+  agentId?: string
   provider?: TraceProviderInfo
   model?: string
   status?: TraceCallStatus
@@ -234,6 +236,7 @@ export type RecordTraceCallInput = {
   sessionId: string
   source: TraceCallRecord['source']
   querySource?: string
+  agentId?: string
   provider?: TraceProviderInfo
   model?: string
   status?: TraceCallStatus
@@ -332,11 +335,22 @@ const traceCaptureDiagnostics = {
   shadowMismatches: 0,
 }
 
+const DESKTOP_TRACE_ENTRYPOINTS = new Set([
+  'claude-desktop',
+  'claude-desktop-team-worker',
+])
+
+function isDesktopTraceEntrypoint(): boolean {
+  const entrypoint =
+    process.env.CC_HAHA_TRANSCRIPT_ENTRYPOINT?.trim() ||
+    process.env.CLAUDE_CODE_ENTRYPOINT?.trim()
+  return entrypoint !== undefined && DESKTOP_TRACE_ENTRYPOINTS.has(entrypoint)
+}
+
 export function shouldCaptureApiTrace(): boolean {
   if (isEnvDefinedFalsy(process.env.CC_HAHA_TRACE_API_CALLS)) return false
   if (isEnvTruthy(process.env.CC_HAHA_TRACE_API_CALLS)) return true
-  return readTraceCaptureSettingsSync().enabled &&
-    process.env.CLAUDE_CODE_ENTRYPOINT === 'claude-desktop'
+  return readTraceCaptureSettingsSync().enabled && isDesktopTraceEntrypoint()
 }
 
 export function isTraceCaptureEnabled(): boolean {
@@ -411,12 +425,45 @@ export async function updateTraceCaptureSettings(input: Partial<Pick<TraceCaptur
 export const TRACE_CAPTURE_NODE_LIMIT = 4096
 export const TRACE_CAPTURE_DEPTH_LIMIT = 32
 export const TRACE_CAPTURE_CHAR_LIMIT = 1024 * 1024
+const TRACE_REQUEST_PARSE_CHAR_LIMIT = 64 * TRACE_CAPTURE_CHAR_LIMIT
+const TRACE_REQUEST_PREVIEW_IMAGE_CHAR_LIMIT = 64 * 1024
+const TRACE_INLINE_IMAGE_MARKER_RE = /"base64"|data:image\/|"inlineData"|"image"\s*:\s*\{\s*"(?:format|source)"/i
 
 type BoundedTraceValue = { value: unknown; omitted?: string }
-function boundedTraceValue(input: unknown): BoundedTraceValue {
+type RequestImageMode = 'preview' | 'semantic'
+type RequestImageSource = 'anthropic' | 'gemini' | 'bedrock_image' | 'bedrock_source' | 'url'
+
+function ownTraceValue(value: object, key: string): unknown {
+  const property = Object.getOwnPropertyDescriptor(value, key)
+  return property?.enumerable ? property.value : undefined
+}
+
+function requestImageSource(
+  key: string,
+  type: unknown,
+  parent?: RequestImageSource,
+  bedrockFormat?: unknown,
+): RequestImageSource | undefined {
+  if (key === 'source' && type === 'image') return 'anthropic'
+  if (key === 'inlineData') return 'gemini'
+  if (key === 'image') return 'bedrock_image'
+  if (key === 'source' && parent === 'bedrock_image' && typeof bedrockFormat === 'string') return 'bedrock_source'
+  if (key === 'image_url' && (type === 'image_url' || type === 'input_image')) return 'url'
+  if (key === 'url' && parent === 'url') return 'url'
+  return undefined
+}
+
+function boundedTraceValue(input: unknown, requestImages?: RequestImageMode): BoundedTraceValue {
   let nodes = 0
   let chars = 0
   let bytes = 0
+  let imageChars = 0
+  const imageCharLimit = requestImages === 'semantic' ? TRACE_CAPTURE_CHAR_LIMIT : TRACE_REQUEST_PREVIEW_IMAGE_CHAR_LIMIT
+  const reserveImageChars = (length: number) => {
+    if (length > imageCharLimit - imageChars) return false
+    imageChars += length
+    return true
+  }
   const countText = (text: string) => {
     chars += text.length
     if (chars > TRACE_CAPTURE_CHAR_LIMIT) throw new Error('string-budget')
@@ -427,11 +474,18 @@ function boundedTraceValue(input: unknown): BoundedTraceValue {
     }
   }
   const seen = new WeakSet<object>()
-  const visit = (value: unknown, depth: number): unknown => {
+  const visit = (value: unknown, depth: number, imageSource?: RequestImageSource): unknown => {
     if (++nodes > TRACE_CAPTURE_NODE_LIMIT) throw new Error('node-budget')
     bytes += 16
     if (depth > TRACE_CAPTURE_DEPTH_LIMIT) throw new Error('depth-budget')
     if (typeof value === 'string') {
+      if (imageSource === 'url') {
+        // The prefix is bounded even when the encoded data is very large.
+        const header = /^data:(image\/[a-z0-9.+-]+);base64,/i.exec(value.slice(0, 80))
+        if (header && (requestImages === 'semantic' || !reserveImageChars(value.length))) {
+          value = `[${header[1]} data omitted (${value.length - header[0].length} encoded characters)]`
+        }
+      }
       countText(value)
       return value
     }
@@ -450,6 +504,16 @@ function boundedTraceValue(input: unknown): BoundedTraceValue {
       seen.delete(value)
       return result
     }
+    const type = requestImages ? ownTraceValue(value, 'type') : undefined
+    const mime = imageSource === 'gemini' ? ownTraceValue(value, 'mimeType') : undefined
+    const bedrockFormat = imageSource === 'bedrock_image' ? ownTraceValue(value, 'format') : undefined
+    const base64Image = imageSource === 'anthropic' && type === 'base64'
+    const inlineImage = typeof mime === 'string' && mime.startsWith('image/')
+    const bedrockImage = imageSource === 'bedrock_source'
+    const imageDataKey = bedrockImage ? 'bytes' : 'data'
+    const imageData = base64Image || inlineImage || bedrockImage ? ownTraceValue(value, imageDataKey) : undefined
+    const smallImage = typeof imageData === 'string' && reserveImageChars(imageData.length)
+    const compactImage = typeof imageData === 'string' && (requestImages === 'semantic' || !smallImage)
     const result: Record<string, unknown> = {}
     for (const key in value) {
       if (!Object.prototype.hasOwnProperty.call(value, key)) continue
@@ -457,7 +521,23 @@ function boundedTraceValue(input: unknown): BoundedTraceValue {
       countText(key)
       const property = Object.getOwnPropertyDescriptor(value, key)
       if (property?.get || property?.set) throw new Error('accessor')
-      Object.defineProperty(result, key, { value: visit(property?.value, depth + 1), enumerable: true, configurable: true, writable: true })
+      if (compactImage && key === imageDataKey) continue
+      const nestedSource = requestImages ? requestImageSource(key, type, imageSource, bedrockFormat) : undefined
+      Object.defineProperty(result, key, { value: visit(property?.value, depth + 1, nestedSource), enumerable: true, configurable: true, writable: true })
+    }
+    if (compactImage) {
+      // A digest is available for the same small images as before. Large
+      // payloads need only their encoded length, with no scan or decode.
+      if (smallImage) {
+        const decoded = Buffer.from(imageData, 'base64')
+        countText('bytes')
+        result.bytes = visit(decoded.byteLength, depth + 1)
+        countText('sha256')
+        result.sha256 = visit(createHash('sha256').update(decoded).digest('hex'), depth + 1)
+      } else {
+        countText('encodedChars')
+        result.encodedChars = visit(imageData.length, depth + 1)
+      }
     }
     seen.delete(value)
     return result
@@ -508,10 +588,16 @@ function boundedBodySnapshot(snapshot: TraceBodySnapshot): TraceBodySnapshot {
 
 export function createTraceBodySnapshot(
   body: unknown,
-  options?: { maxPreviewChars?: number; alreadyTruncated?: boolean },
+  options?: { maxPreviewChars?: number; alreadyTruncated?: boolean; compactRequestImages?: boolean },
 ): TraceBodySnapshot {
   const maxPreviewChars = options?.maxPreviewChars ?? TRACE_PREVIEW_CHARS
-  const bounded = boundedTraceValue(body)
+  const initial = boundedTraceValue(body)
+  // Keep the ordinary raw preview contract. When binary media would make
+  // the capture lose the whole request, retry with a smaller media allowance.
+  const bounded = options?.compactRequestImages && isTraceRecord(body)
+    && (initial.omitted === 'string-budget' || initial.omitted === 'byte-budget')
+    ? boundedTraceValue(body, 'preview')
+    : initial
   const { serialized, contentType } = serializeTraceBody(bounded.value)
   const bytes = Buffer.byteLength(serialized)
   const preview = serialized.length > maxPreviewChars
@@ -523,7 +609,7 @@ export function createTraceBodySnapshot(
     bytes,
     sha256: createHash('sha256').update(serialized).digest('hex'),
     preview,
-    truncated: Boolean(bounded.omitted) || Boolean(options?.alreadyTruncated) || serialized.length > maxPreviewChars,
+    truncated: Boolean(initial.omitted) || Boolean(options?.alreadyTruncated) || serialized.length > maxPreviewChars,
     ...(bounded.omitted ? { captureOmitted: bounded.omitted } : {}),
   }
 }
@@ -570,7 +656,7 @@ function createRequestSemanticField(
   body: unknown,
   source: TraceCallRecord['source'],
 ): { semantic: TraceRequestSemantic } | Record<string, never> {
-  const semantic = createTraceRequestSemantic(body, source)
+  const semantic = traceRequestSemanticFromValue(body, source)
   return semantic ? { semantic } : {}
 }
 
@@ -584,10 +670,17 @@ export function createTraceRequestSemantic(
   body: unknown,
   source: TraceCallRecord['source'],
 ): TraceRequestSemantic | null {
-  const bounded = boundedTraceValue(body)
+  return traceRequestSemanticFromValue(parseTraceRequestBody(body), source)
+}
+
+function traceRequestSemanticFromValue(
+  body: unknown,
+  source: TraceCallRecord['source'],
+): TraceRequestSemantic | null {
+  const bounded = boundedTraceValue(body, 'semantic')
   if (bounded.omitted) return { version: 1, request: bounded.value as TraceJsonRecord }
-  const parsed = parseTraceRequestValue(bounded.value)
-  if (!parsed) return null
+  const parsed = bounded.value
+  if (!isTraceRecord(parsed)) return null
   const request = source === 'proxy' && isTraceRecord(parsed.anthropic)
     ? parsed.anthropic
     : parsed
@@ -601,56 +694,16 @@ export function createTraceRequestSemantic(
   }
   return {
     version: 1,
-    request: compactTraceSemanticValue(boundedTraceValue(request).value) as TraceJsonRecord,
+    request: redactBoundedValue(request) as TraceJsonRecord,
   }
 }
 
-function parseTraceRequestValue(body: unknown): TraceJsonRecord | null {
-  if (isTraceRecord(body)) return body
-  if (typeof body !== 'string') return null
-  const trimmed = body.trim()
-  if (!trimmed.startsWith('{')) return null
-  try {
-    const parsed = JSON.parse(trimmed) as unknown
-    return isTraceRecord(parsed) ? parsed : null
-  } catch {
-    return null
-  }
-}
-
-function compactTraceSemanticValue(value: unknown, key = ''): unknown {
-  if (SENSITIVE_KEY_RE.test(key)) return '[redacted]'
-  if (Array.isArray(value)) return value.map(entry => compactTraceSemanticValue(entry))
-  if (!isTraceRecord(value)) {
-    return typeof value === 'string' ? redactSecretsInText(value) : value
-  }
-
-  if (value.type === 'image' && isTraceRecord(value.source)) {
-    const source = value.source
-    if (source.type === 'base64' && typeof source.data === 'string') {
-      const decoded = Buffer.from(source.data, 'base64')
-      return {
-        ...Object.fromEntries(
-          Object.entries(value)
-            .filter(([entryKey]) => entryKey !== 'source')
-            .map(([entryKey, entryValue]) => [entryKey, compactTraceSemanticValue(entryValue, entryKey)]),
-        ),
-        source: {
-          type: 'base64',
-          ...(typeof source.media_type === 'string' ? { media_type: source.media_type } : {}),
-          bytes: decoded.byteLength,
-          sha256: createHash('sha256').update(decoded).digest('hex'),
-        },
-      }
-    }
-  }
-
-  return Object.fromEntries(
-    Object.entries(value).map(([entryKey, entryValue]) => [
-      entryKey,
-      compactTraceSemanticValue(entryValue, entryKey),
-    ]),
-  )
+function parseTraceRequestBody(body: unknown): unknown {
+  // SDK requests arrive serialized. Bound the input parse separately from the
+  // smaller capture budget, which applies once image payloads can be elided.
+  if (typeof body !== 'string' || body.length > TRACE_REQUEST_PARSE_CHAR_LIMIT) return body
+  if (body.length > TRACE_CAPTURE_CHAR_LIMIT && !TRACE_INLINE_IMAGE_MARKER_RE.test(body)) return body
+  return parseJsonOrText(body)
 }
 
 function isTraceRecord(value: unknown): value is TraceJsonRecord {
@@ -728,11 +781,13 @@ class TraceCaptureService {
 
     const startedAt = input.startedAt ?? new Date().toISOString()
     const completedAt = input.completedAt
+    const requestBody = parseTraceRequestBody(input.request.body)
     const record: TraceCallRecord = {
       id: input.id ?? createTraceCallId(),
       sessionId: input.sessionId,
       source: input.source,
       ...(input.querySource ? { querySource: input.querySource } : {}),
+      ...(input.agentId ? { agentId: input.agentId } : {}),
       ...(input.provider ? { provider: input.provider } : {}),
       ...(input.model ? { model: input.model } : {}),
       status: input.status ?? inferCallStatus(input),
@@ -744,8 +799,10 @@ class TraceCaptureService {
         method: input.request.method ?? 'POST',
         url: sanitizeUrl(input.request.url ?? ''),
         headers: sanitizeHeaders(input.request.headers),
-        body: input.request.bodySnapshot ? boundedBodySnapshot(input.request.bodySnapshot) : createTraceBodySnapshot(input.request.body ?? null),
-        ...createRequestSemanticField(input.request.body, input.source),
+        body: input.request.bodySnapshot
+          ? boundedBodySnapshot(input.request.bodySnapshot)
+          : createTraceBodySnapshot(requestBody, { compactRequestImages: true }),
+        ...createRequestSemanticField(requestBody, input.source),
       },
       ...(input.response
         ? {
@@ -2226,18 +2283,66 @@ function traceNearRevisionToken(stat: Stats): string {
   return `file:${createHash('sha256').update(`${traceFileIdentity(stat) ?? ''}:${stat.size}:${stat.mtimeMs}`).digest('hex')}`
 }
 
-function traceNearResult(
+const TRACE_NEAR_SCOPE_HEAD_BYTES = 2048
+const TRACE_HEAD_QUERY_SOURCE_RE = /"querySource":"([^"\\]{1,128})"/
+const TRACE_HEAD_AGENT_ID_RE = /"agentId":"([^"\\]{1,128})"/
+
+async function hydrateNearCallScopes(
+  filePath: string,
+  locators: TraceCallLocator[],
+  calls: TraceCallRecord[],
+  signal?: AbortSignal,
+  existingHandle?: Awaited<ReturnType<typeof fs.open>>,
+): Promise<void> {
+  if (!locators.length) return
+  let handle = existingHandle
+  const ownsHandle = !handle
+  if (!handle) {
+    try {
+      handle = await fs.open(filePath, 'r')
+    } catch {
+      return
+    }
+  }
+  try {
+    const buffer = Buffer.allocUnsafe(TRACE_NEAR_SCOPE_HEAD_BYTES)
+    for (let index = 0; index < locators.length; index++) {
+      signal?.throwIfAborted()
+      const locator = locators[index]!
+      const toRead = Math.min(TRACE_NEAR_SCOPE_HEAD_BYTES, locator.byteLength)
+      if (toRead <= 0) continue
+      const { bytesRead } = await handle.read(buffer, 0, toRead, locator.byteStart)
+      if (bytesRead <= 0) continue
+      const text = buffer.subarray(0, bytesRead).toString('utf8')
+      const reqIndex = text.indexOf('"request":{')
+      const prefix = reqIndex >= 0 ? text.slice(0, reqIndex) : text
+      const querySource = TRACE_HEAD_QUERY_SOURCE_RE.exec(prefix)?.[1]
+      const agentId = TRACE_HEAD_AGENT_ID_RE.exec(prefix)?.[1]
+      if (querySource) calls[index]!.querySource = querySource
+      if (agentId) calls[index]!.agentId = agentId
+    }
+  } finally {
+    if (ownsHandle) await handle.close()
+  }
+}
+
+async function traceNearResult(
   sessionId: string,
+  filePath: string,
   locators: TraceCallLocator[],
   revisionToken: string,
   limited: boolean,
-): TraceCallsNearResult {
-  const calls = locators.slice(0, TRACE_NEAR_LIMIT)
+  signal?: AbortSignal,
+  existingHandle?: Awaited<ReturnType<typeof fs.open>>,
+): Promise<TraceCallsNearResult> {
+  const capped = locators.slice(0, TRACE_NEAR_LIMIT)
+  const calls = capped.map(locator => shellTraceCallFromLocator(sessionId, locator))
+  await hydrateNearCallScopes(filePath, capped, calls, signal, existingHandle)
   return {
-    calls: calls.map(locator => shellTraceCallFromLocator(sessionId, locator)),
+    calls,
     revisionToken,
     captured: true,
-    locs: Object.fromEntries(calls.map(locator => [locator.id, `${locator.byteStart}-${locator.byteStart + locator.byteLength}`])),
+    locs: Object.fromEntries(capped.map(locator => [locator.id, `${locator.byteStart}-${locator.byteStart + locator.byteLength}`])),
     ...(limited || locators.length > TRACE_NEAR_LIMIT ? { limited: true } : {}),
   }
 }
@@ -2263,7 +2368,7 @@ async function readIndexedTraceCallsNear(
       source.windowStartByte !== 0 || source.scanTruncated) return null
     if ((await detectTraceSourceChange(filePath, fingerprint)).kind !== 'unchanged') return null
     const revisionToken = createHash('sha256').update(`0:${serializeSourceFingerprint(fingerprint)}`).digest('hex')
-    return traceNearResult(sessionId, hit.calls, revisionToken, false)
+    return await traceNearResult(sessionId, filePath, hit.calls, revisionToken, false, signal)
   } catch (error) {
     if (signal?.aborted) throw error
     if (isTraceIndexSqliteFailure(error)) quarantineTraceIndexFailure(target, error)
@@ -2389,7 +2494,7 @@ async function scanTraceCallsNear(
         await new Promise<void>(resolve => setImmediate(resolve))
       }
       const calls = [...matches.values()].sort((a, b) => a.startedAt.localeCompare(b.startedAt) || a.byteStart - b.byteStart)
-      return traceNearResult(sessionId, calls, traceNearRevisionToken(stat), limited)
+      return await traceNearResult(sessionId, filePath, calls, traceNearRevisionToken(stat), limited, signal, handle)
     } finally {
       await handle.close()
     }

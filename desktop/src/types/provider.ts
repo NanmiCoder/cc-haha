@@ -1,9 +1,68 @@
 // desktop/src/types/provider.ts
 
-export type ApiFormat = 'anthropic' | 'openai_chat' | 'openai_responses'
+import type { ANTIGRAVITY_ACP_PROVIDER_ID } from '../constants/antigravityAcp'
+import type { ReasoningEffortLevel } from './settings'
 
-/** Protocols a preset can route one model family to; a saved record only carries an ApiFormat. */
-export type ModelApiFormat = ApiFormat | 'gemini'
+export type AntigravityStatusState = 'not_installed' | 'unchecked' | 'ready' | 'login_required' | 'error'
+
+export type AntigravityModelInfo = {
+  id: string
+  name: string
+  supportedReasoningEfforts?: ReasoningEffortLevel[]
+  defaultReasoningEffort?: ReasoningEffortLevel
+}
+
+export type AntigravityTierInfo = {
+  id?: string
+  name?: string
+}
+
+/** Discovered through the local server (`agy acp`), never a saved API provider. */
+export type AntigravityStatus = {
+  id: typeof ANTIGRAVITY_ACP_PROVIDER_ID
+  kind: 'acp'
+  status: AntigravityStatusState
+  models: AntigravityModelInfo[]
+  currentModelId?: string
+  currentEffortLevel?: ReasoningEffortLevel
+  version?: string
+  tier?: AntigravityTierInfo
+}
+
+export type AntigravityUpdateCheckResult = {
+  status: 'up_to_date' | 'update_available' | 'not_installed' | 'error'
+  currentVersion?: string
+  latestVersion?: string
+  checkedAt: string
+  changelogUrl: string
+  error?: string
+}
+
+export type AntigravityUpdateResult = {
+  ok: boolean
+  previousVersion?: string
+  currentVersion?: string
+  antigravity: AntigravityStatus
+  error?: string
+}
+
+export type AntigravityLoginStartResult = {
+  flowId: string
+  authorizationUrl: string
+  expiresAt: string
+}
+
+export type ApiFormat =
+  | 'anthropic'
+  | 'openai_chat'
+  | 'openai_responses'
+  | 'gemini'
+  | 'google_vertex'
+  | 'bedrock_converse'
+  | 'azure_openai'
+
+/** Protocols a preset can route one model family to. */
+export type ModelApiFormat = ApiFormat
 
 export type ProviderAuthStrategy =
   | 'api_key'
@@ -49,10 +108,13 @@ export type ImageGenerationConfig = {
   apiKey?: string
 }
 
+export type ServiceTier = 'auto' | 'default' | 'flex' | 'priority'
+
 export type RequestCompatibility = {
   maxOutputTokens?: number
   outputTokenLimit?: number
   outputTokenField?: 'auto' | 'max_tokens' | 'max_completion_tokens' | 'omit'
+  serviceTier?: ServiceTier
   sampling?: 'auto' | 'supported' | 'unsupported'
   reasoning?: 'auto' | 'supported' | 'unsupported'
   parallelTools?: 'auto' | 'supported' | 'unsupported'
@@ -72,7 +134,9 @@ export type SavedProvider = {
   models: ModelMapping
   model1mSupport?: Model1mSupport
   autoCompactWindow?: number
+  autoCompactPercent?: number
   modelContextWindows?: ModelContextWindows
+  modelMaxOutputTokens?: Record<string, number>
   toolSearchEnabled?: boolean
   disableExperimentalBetas?: boolean
   supportsNestedToolResultMedia?: boolean
@@ -93,7 +157,9 @@ export type CreateProviderInput = {
   models: ModelMapping
   model1mSupport?: Model1mSupport
   autoCompactWindow?: number
+  autoCompactPercent?: number
   modelContextWindows?: ModelContextWindows
+  modelMaxOutputTokens?: Record<string, number>
   toolSearchEnabled?: boolean
   disableExperimentalBetas?: boolean
   supportsNestedToolResultMedia?: boolean
@@ -113,7 +179,9 @@ export type UpdateProviderInput = {
   models?: ModelMapping
   model1mSupport?: Model1mSupport | null
   autoCompactWindow?: number | null
+  autoCompactPercent?: number | null
   modelContextWindows?: ModelContextWindows | null
+  modelMaxOutputTokens?: Record<string, number> | null
   toolSearchEnabled?: boolean
   disableExperimentalBetas?: boolean
   supportsNestedToolResultMedia?: boolean
@@ -219,6 +287,7 @@ export type ProviderModelInfo = {
 export type ProviderModelsInput = {
   baseUrl: string
   apiKey: string
+  apiFormat?: ApiFormat
   isFullUrl?: boolean
   modelsUrl?: string
   /** The form's proxy override, so the probe takes the route chat will take. */
@@ -247,3 +316,33 @@ export type ProviderModelsResult =
     httpStatus?: number
     endpointsTried: string[]
   }
+
+/** The local Magpie gateway as the server found it (GET /api/providers/magpie). */
+export type MagpieStatus = {
+  installed: boolean
+  running: boolean
+  baseUrl: string
+  version?: string
+}
+
+export type MagpieModel = {
+  id: string
+  /** The id a session runs: a 1M Claude model carries `[1m]`. */
+  runtimeId: string
+  displayName: string
+  provider: string
+  providerName?: string
+  isGroup: boolean
+  contextWindow?: number
+  maxOutputTokens?: number
+  reasoningEfforts: string[]
+  images?: boolean
+}
+
+export type MagpieState = {
+  status: MagpieStatus
+  /** Null while Magpie is not running or did not answer. */
+  models: MagpieModel[] | null
+}
+
+export type OpenMagpieResult = { ok: boolean; unsupported?: boolean }

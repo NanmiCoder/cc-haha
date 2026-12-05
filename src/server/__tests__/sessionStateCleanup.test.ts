@@ -44,8 +44,10 @@ const CONTAINERS: Record<string, Classification> = {
   activeBackgroundTaskIds: { kind: 'cleared' },
   activeCliRuns: { kind: 'cleared' },
   cliRunsAwaitingBackgroundTasks: { kind: 'cleared' },
+  cliRunForegroundEpochs: { kind: 'cleared' },
   activeNonAgentTasks: { kind: 'cleared' },
   activeUserTurns: { kind: 'cleared' },
+  antigravityTitleSyncSeq: { kind: 'cleared' },
   agentStopRequestedSessions: { kind: 'cleared' },
   nonAgentStopRequestedSessions: { kind: 'cleared' },
   authoritativeStoppedTaskIds: { kind: 'cleared' },
@@ -76,6 +78,7 @@ const CONTAINERS: Record<string, Classification> = {
   sessionTurnObservers: { kind: 'cleared' },
   taskNotificationPersistence: { kind: 'cleared' },
   terminalSessionChatStates: { kind: 'cleared' },
+  userAdmissionQueues: { kind: 'cleared' },
 
   activeSessions: {
     kind: 'not-session-state',

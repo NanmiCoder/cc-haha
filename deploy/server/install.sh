@@ -1,0 +1,638 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# CC-Haha Standalone Server one-command installer (Ubuntu/Debian/Alibaba Cloud Linux/CentOS/Rocky & macOS)
+#
+# Usage:
+#   curl -fsSL https://raw.githubusercontent.com/NanmiCoder/cc-haha/main/deploy/server/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/NanmiCoder/cc-haha/main/deploy/server/install.sh | bash -s -- --cn --public-url https://code.example.com
+#
+# Options:
+#   --cn                   Use China-friendly npmmirror registry (and honor CC_HAHA_REPO_URL / CC_HAHA_BUN_INSTALL_URL)
+#   --public-url <url>     Advertised public/domain URL for pairing connect URIs (sets CC_HAHA_PUBLIC_URL)
+#   --port <port>          Listen port (default: 3456)
+#   --host <host>          Bind address (default: 0.0.0.0)
+#   --workspace-root <dir> Default remote workspace root
+#   --install-dir <dir>    Install directory override
+#   --with-browser         Install headless Chromium + CJK fonts for remote Browser Use
+#   --with-h5              Also build desktop/H5 static web bundle (requires Node >= 20 & >= 4GB RAM)
+#   --no-service           Skip systemd / launchd service registration
+#   --uninstall            Stop & remove CC-Haha Server service, shims, and app files (keeps ~/.claude & workspace)
+#   -h, --help             Show this help message
+#
+# Optional environment variables:
+#   CC_HAHA_INSTALL_DIR     Install location (default: /opt/cc-haha-server as root, ~/.local/share/cc-haha-server as user)
+#   CC_HAHA_WORKSPACE_ROOT  Default remote project root (default: /home/cchaha/projects as root, ~/projects as user)
+#   CC_HAHA_PORT            Listen port (default: 3456)
+#   CC_HAHA_HOST            Bind address (default: 0.0.0.0)
+#   CC_HAHA_PUBLIC_URL      Public/domain base URL embedded into pairing connect URIs
+#   CC_HAHA_REPO_URL        Git repository URL override (useful for China mirrors)
+#   CC_HAHA_BUN_INSTALL_URL Override Bun installer script URL (default: https://bun.sh/install)
+#   CC_HAHA_CN_MIRROR       Set to 1 to enable China registry mirror (same as --cn)
+#   CC_HAHA_WITH_BROWSER    Set to 1 to install Chromium + CJK fonts (same as --with-browser)
+#   CC_HAHA_SKIP_H5_BUILD   Set to 0 to build desktop/H5 static assets (default: 1)
+#   CC_HAHA_NO_SERVICE      Set to 1 to skip systemd/launchd service registration
+#   CC_HAHA_USER            Dedicated Linux system user when run as root (default: cchaha)
+
+REPO_URL="${CC_HAHA_REPO_URL:-https://github.com/NanmiCoder/cc-haha.git}"
+BUN_INSTALL_URL="${CC_HAHA_BUN_INSTALL_URL:-https://bun.sh/install}"
+INSTALL_DIR="${CC_HAHA_INSTALL_DIR:-}"
+WORKSPACE_ROOT="${CC_HAHA_WORKSPACE_ROOT:-}"
+PORT="${CC_HAHA_PORT:-3456}"
+HOST="${CC_HAHA_HOST:-0.0.0.0}"
+PUBLIC_URL="${CC_HAHA_PUBLIC_URL:-}"
+CN_MIRROR="${CC_HAHA_CN_MIRROR:-0}"
+WITH_BROWSER="${CC_HAHA_WITH_BROWSER:-0}"
+SKIP_H5_BUILD="${CC_HAHA_SKIP_H5_BUILD:-1}"
+NO_SERVICE="${CC_HAHA_NO_SERVICE:-0}"
+RUN_USER="${CC_HAHA_USER:-cchaha}"
+UNINSTALL=0
+
+log()  { printf '\033[1;34m[cc-haha]\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33m[cc-haha]\033[0m %s\n' "$*"; }
+err()  { printf '\033[1;31m[cc-haha]\033[0m %s\n' "$*" >&2; }
+
+show_help() {
+  sed -n '3,36p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --cn) CN_MIRROR=1; shift ;;
+    --with-browser) WITH_BROWSER=1; shift ;;
+    --with-h5) SKIP_H5_BUILD=0; shift ;;
+    --no-service) NO_SERVICE=1; shift ;;
+    --uninstall) UNINSTALL=1; shift ;;
+    --public-url) PUBLIC_URL="${2:?--public-url requires a URL}"; shift 2 ;;
+    --public-url=*) PUBLIC_URL="${1#*=}"; shift ;;
+    --port) PORT="${2:?--port requires a value}"; shift 2 ;;
+    --port=*) PORT="${1#*=}"; shift ;;
+    --host) HOST="${2:?--host requires a value}"; shift 2 ;;
+    --host=*) HOST="${1#*=}"; shift ;;
+    --workspace-root) WORKSPACE_ROOT="${2:?--workspace-root requires a path}"; shift 2 ;;
+    --workspace-root=*) WORKSPACE_ROOT="${1#*=}"; shift ;;
+    --install-dir) INSTALL_DIR="${2:?--install-dir requires a path}"; shift 2 ;;
+    --install-dir=*) INSTALL_DIR="${1#*=}"; shift ;;
+    -h|--help) show_help; exit 0 ;;
+    *) err "Unknown option: $1"; show_help; exit 1 ;;
+  esac
+done
+
+if [ -n "$PUBLIC_URL" ]; then
+  case "$PUBLIC_URL" in
+    http://*|https://*) PUBLIC_URL="${PUBLIC_URL%/}" ;;
+    *) err "Invalid --public-url: ${PUBLIC_URL} (must start with http:// or https://)"; exit 1 ;;
+  esac
+fi
+
+OS="$(uname -s)"
+ARCH="$(uname -m)"
+IS_ROOT=0
+if [ "$(id -u)" -eq 0 ]; then
+  IS_ROOT=1
+fi
+
+if [ "$IS_ROOT" -eq 1 ] && [ "$OS" = "Darwin" ]; then
+  err "On macOS, please run this installer as your normal user (not root)."
+  exit 1
+fi
+
+if [ "$IS_ROOT" -eq 1 ]; then
+  TARGET_USER="$RUN_USER"
+  TARGET_HOME="/home/${TARGET_USER}"
+  INSTALL_DIR="${INSTALL_DIR:-/opt/cc-haha-server}"
+  WORKSPACE_ROOT="${WORKSPACE_ROOT:-${TARGET_HOME}/projects}"
+  BIN_DIR="/usr/local/bin"
+else
+  TARGET_USER="$(whoami)"
+  TARGET_HOME="$HOME"
+  INSTALL_DIR="${INSTALL_DIR:-$HOME/.local/share/cc-haha-server}"
+  WORKSPACE_ROOT="${WORKSPACE_ROOT:-$HOME/projects}"
+  BIN_DIR="$HOME/.local/bin"
+fi
+
+run_priv() {
+  if [ "$IS_ROOT" -eq 1 ]; then
+    "$@"
+  else
+    sudo "$@"
+  fi
+}
+
+run_as_target() {
+  if [ "$IS_ROOT" -eq 1 ]; then
+    if command -v runuser >/dev/null 2>&1; then
+      runuser -u "$TARGET_USER" -- "$@"
+    else
+      su -s /bin/bash "$TARGET_USER" -c "$(printf '%q ' "$@")"
+    fi
+  else
+    "$@"
+  fi
+}
+
+do_uninstall() {
+  log "Uninstalling CC-Haha Standalone Server..."
+  if [ "$OS" = "Linux" ] && command -v systemctl >/dev/null 2>&1; then
+    if [ -f /etc/systemd/system/cc-haha-server.service ]; then
+      run_priv systemctl disable --now cc-haha-server.service 2>/dev/null || true
+      run_priv rm -f /etc/systemd/system/cc-haha-server.service
+      run_priv systemctl daemon-reload 2>/dev/null || true
+      log "Removed system systemd service: /etc/systemd/system/cc-haha-server.service"
+    fi
+    if [ "$IS_ROOT" -eq 0 ] && [ -f "$HOME/.config/systemd/user/cc-haha-server.service" ]; then
+      systemctl --user disable --now cc-haha-server.service 2>/dev/null || true
+      rm -f "$HOME/.config/systemd/user/cc-haha-server.service"
+      systemctl --user daemon-reload 2>/dev/null || true
+      log "Removed user systemd service: $HOME/.config/systemd/user/cc-haha-server.service"
+    fi
+  elif [ "$OS" = "Darwin" ]; then
+    local plist_path="$HOME/Library/LaunchAgents/dev.cchaha.server.plist"
+    if [ -f "$plist_path" ]; then
+      launchctl unload "$plist_path" 2>/dev/null || true
+      rm -f "$plist_path"
+      log "Removed launchd agent: $plist_path"
+    fi
+  fi
+
+  rm -f "${BIN_DIR}/cc-haha-server" "${BIN_DIR}/claude-haha" 2>/dev/null || \
+    run_priv rm -f "${BIN_DIR}/cc-haha-server" "${BIN_DIR}/claude-haha" 2>/dev/null || true
+  if [ -d "$INSTALL_DIR" ]; then
+    rm -rf "$INSTALL_DIR" 2>/dev/null || run_priv rm -rf "$INSTALL_DIR"
+    log "Removed installation directory: $INSTALL_DIR"
+  fi
+  log "Uninstall complete. User data was preserved at ${TARGET_HOME}/.claude and ${WORKSPACE_ROOT}."
+  exit 0
+}
+
+if [ "$UNINSTALL" -eq 1 ]; then
+  do_uninstall
+fi
+
+log "Detected host: ${OS}/${ARCH} (invoker: $(whoami), service user: ${TARGET_USER})"
+
+if [ "$CN_MIRROR" = "1" ]; then
+  export NPM_CONFIG_REGISTRY="https://registry.npmmirror.com"
+  export BUN_CONFIG_REGISTRY="https://registry.npmmirror.com"
+  log "China mirror mode enabled (--cn): using registry.npmmirror.com for package downloads."
+fi
+
+ensure_target_user() {
+  if [ "$IS_ROOT" -eq 1 ] && [ "$OS" = "Linux" ]; then
+    if ! id -u "$TARGET_USER" >/dev/null 2>&1; then
+      log "Creating dedicated non-root system user '${TARGET_USER}'..."
+      useradd --system --create-home --home-dir "$TARGET_HOME" --shell /bin/bash "$TARGET_USER"
+    fi
+    TARGET_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
+    if [ -z "$TARGET_HOME" ]; then
+      TARGET_HOME="/home/${TARGET_USER}"
+    fi
+    mkdir -p "$TARGET_HOME/.claude" "$WORKSPACE_ROOT"
+    chown -R "${TARGET_USER}:${TARGET_USER}" "$TARGET_HOME/.claude" "$WORKSPACE_ROOT"
+  fi
+}
+
+ensure_linux_deps() {
+  if command -v apt-get >/dev/null 2>&1; then
+    local missing=()
+    local required_bins=(git rg curl python3 unzip)
+    if [ "$SKIP_H5_BUILD" != "1" ]; then
+      required_bins+=(node make g++)
+    fi
+    for bin in "${required_bins[@]}"; do
+      command -v "$bin" >/dev/null 2>&1 || missing+=("$bin")
+    done
+    local apt_pkgs=()
+    for bin in "${missing[@]}"; do
+      case "$bin" in
+        rg) apt_pkgs+=(ripgrep) ;;
+        node) apt_pkgs+=(nodejs npm) ;;
+        make|g++) apt_pkgs+=(build-essential) ;;
+        *) apt_pkgs+=("$bin") ;;
+      esac
+    done
+    if [ "$WITH_BROWSER" = "1" ]; then
+      apt_pkgs+=(chromium fonts-noto-cjk fonts-liberation libnss3 libatk-bridge2.0-0 libdrm2 libxkbcommon0 libgbm1 libasound2)
+    fi
+    if [ "${#apt_pkgs[@]}" -gt 0 ]; then
+      log "Installing Linux packages via apt-get: ${apt_pkgs[*]}"
+      run_priv apt-get update -y
+      run_priv apt-get install -y --no-install-recommends ca-certificates openssh-client "${apt_pkgs[@]}"
+    fi
+  elif command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; then
+    local pm="dnf"
+    command -v dnf >/dev/null 2>&1 || pm="yum"
+    local pkgs=()
+    command -v git >/dev/null 2>&1 || pkgs+=(git)
+    command -v curl >/dev/null 2>&1 || pkgs+=(curl)
+    command -v python3 >/dev/null 2>&1 || pkgs+=(python3)
+    command -v unzip >/dev/null 2>&1 || pkgs+=(unzip)
+    command -v ssh >/dev/null 2>&1 || pkgs+=(openssh-clients)
+    if [ "$SKIP_H5_BUILD" != "1" ]; then
+      command -v node >/dev/null 2>&1 || pkgs+=(nodejs npm)
+      command -v g++ >/dev/null 2>&1 || pkgs+=(gcc-c++ make)
+    fi
+    if [ "${#pkgs[@]}" -gt 0 ]; then
+      log "Installing Linux packages via ${pm}: ${pkgs[*]}"
+      run_priv "$pm" install -y ca-certificates "${pkgs[@]}"
+    fi
+    if ! command -v rg >/dev/null 2>&1; then
+      run_priv "$pm" install -y ripgrep 2>/dev/null || warn "Optional package 'ripgrep' not available in default ${pm} repos; continuing."
+    fi
+    if [ "$WITH_BROWSER" = "1" ]; then
+      log "Installing headless Chromium and CJK fonts via ${pm}..."
+      run_priv "$pm" install -y chromium google-noto-sans-cjk-ttc-fonts 2>/dev/null || \
+        run_priv "$pm" install -y chromium noto-sans-cjk-fonts 2>/dev/null || \
+        warn "Could not install Chromium/CJK fonts via ${pm}. Install Chromium manually or use Docker --profile browser."
+    fi
+  else
+    warn "No supported package manager (apt-get/dnf/yum) detected. Ensure git, curl, unzip, and python3 are installed."
+  fi
+}
+
+ensure_bun() {
+  local target_bun="${TARGET_HOME}/.bun/bin/bun"
+  if [ -x "$target_bun" ]; then
+    BUN_BIN="$target_bun"
+    return 0
+  fi
+  if [ "$IS_ROOT" -eq 0 ] && command -v bun >/dev/null 2>&1; then
+    BUN_BIN="$(command -v bun)"
+    return 0
+  fi
+  if [ "$IS_ROOT" -eq 1 ] && [ -x /usr/local/bin/bun ]; then
+    BUN_BIN="/usr/local/bin/bun"
+    return 0
+  fi
+
+  log "Installing Bun runtime for user '${TARGET_USER}'..."
+  if ! run_as_target bash -c "curl -fsSL '${BUN_INSTALL_URL}' | bash"; then
+    err "Failed to install Bun from ${BUN_INSTALL_URL}."
+    err "If GitHub is slow/unreachable on this server, install Bun manually or pass CC_HAHA_BUN_INSTALL_URL=<mirror>."
+    exit 1
+  fi
+  if [ -x "$target_bun" ]; then
+    BUN_BIN="$target_bun"
+    return 0
+  fi
+  err "Bun installation completed but '${target_bun}' was not found."
+  exit 1
+}
+
+if [ "$OS" = "Linux" ]; then
+  ensure_linux_deps
+  ensure_target_user
+fi
+ensure_bun
+
+mkdir -p "$WORKSPACE_ROOT" "$(dirname "$INSTALL_DIR")"
+if [ "$IS_ROOT" -eq 1 ]; then
+  mkdir -p "$INSTALL_DIR"
+  chown -R "${TARGET_USER}:${TARGET_USER}" "$INSTALL_DIR" "$WORKSPACE_ROOT"
+fi
+
+if [ -d "$INSTALL_DIR/.git" ]; then
+  log "Updating existing installation at $INSTALL_DIR..."
+  if ! run_as_target git -C "$INSTALL_DIR" pull --ff-only; then
+    err "git pull --ff-only failed in ${INSTALL_DIR}. Clean local changes or re-clone."
+    exit 1
+  fi
+else
+  log "Cloning CC-Haha into $INSTALL_DIR..."
+  if [ -d "$INSTALL_DIR" ] && [ -z "$(ls -A "$INSTALL_DIR" 2>/dev/null)" ]; then
+    rmdir "$INSTALL_DIR" 2>/dev/null || true
+  fi
+  if ! run_as_target git clone --depth 1 "$REPO_URL" "$INSTALL_DIR"; then
+    err "Failed to clone repository from ${REPO_URL}."
+    err "For servers in China, re-run with CC_HAHA_REPO_URL=<your-git-mirror>."
+    exit 1
+  fi
+fi
+
+BUN_INSTALL_ARGS=()
+if [ "$CN_MIRROR" = "1" ]; then
+  BUN_INSTALL_ARGS+=(--registry=https://registry.npmmirror.com)
+fi
+
+log "Installing server & adapter dependencies..."
+run_as_target bash -c "cd '$INSTALL_DIR' && '${BUN_BIN}' install --frozen-lockfile ${BUN_INSTALL_ARGS[*]:-}"
+run_as_target bash -c "cd '$INSTALL_DIR/adapters' && '${BUN_BIN}' install ${BUN_INSTALL_ARGS[*]:-}"
+
+if [ "$SKIP_H5_BUILD" != "1" ]; then
+  local_node_major="$(node -p "process.versions.node.split('.')[0]" 2>/dev/null || echo 0)"
+  if [ "${local_node_major:-0}" -lt 20 ]; then
+    warn "Node.js v${local_node_major} detected; building H5/Desktop bundle requires Node >= 20 (Vite 8 + Expo)."
+    warn "Skipping H5 build to avoid failure. Install Node 22+ and re-run with --with-h5 if you need browser H5."
+  else
+    log "Building static H5/Desktop bundle (--with-h5)..."
+    run_as_target bash -c "cd '$INSTALL_DIR/mobile' && '${BUN_BIN}' install ${BUN_INSTALL_ARGS[*]:-}"
+    run_as_target bash -c "cd '$INSTALL_DIR/desktop' && '${BUN_BIN}' install ${BUN_INSTALL_ARGS[*]:-} && '${BUN_BIN}' run build"
+  fi
+else
+  log "Skipping H5 static frontend build (default; standalone Desktop remote mode does not need it. Pass --with-h5 to build)."
+fi
+
+APP_VERSION="$(run_as_target "$BUN_BIN" -e "console.log(require('${INSTALL_DIR}/desktop/package.json').version)" 2>/dev/null || echo '0.9.2')"
+
+# Install convenient CLI shims: cc-haha-server and claude-haha
+mkdir -p "$BIN_DIR"
+if [ "$IS_ROOT" -eq 1 ]; then
+  cat > "${BIN_DIR}/cc-haha-server" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+export APP_VERSION="${APP_VERSION}"
+export CLAUDE_CONFIG_DIR="${TARGET_HOME}/.claude"
+${PUBLIC_URL:+export CC_HAHA_PUBLIC_URL="${PUBLIC_URL}"}
+if [ "\$(id -u)" -eq 0 ]; then
+  exec runuser -u "${TARGET_USER}" -- env APP_VERSION="${APP_VERSION}" CLAUDE_CONFIG_DIR="${TARGET_HOME}/.claude" ${PUBLIC_URL:+CC_HAHA_PUBLIC_URL="${PUBLIC_URL}"} "${BUN_BIN}" --no-env-file run "${INSTALL_DIR}/bin/claude-haha" server "\$@"
+fi
+exec "${BUN_BIN}" --no-env-file run "${INSTALL_DIR}/bin/claude-haha" server "\$@"
+EOF
+  chmod 0755 "${BIN_DIR}/cc-haha-server"
+
+  cat > "${BIN_DIR}/claude-haha" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+export APP_VERSION="${APP_VERSION}"
+export CLAUDE_CONFIG_DIR="${TARGET_HOME}/.claude"
+${PUBLIC_URL:+export CC_HAHA_PUBLIC_URL="${PUBLIC_URL}"}
+if [ "\$(id -u)" -eq 0 ]; then
+  exec runuser -u "${TARGET_USER}" -- env APP_VERSION="${APP_VERSION}" CLAUDE_CONFIG_DIR="${TARGET_HOME}/.claude" ${PUBLIC_URL:+CC_HAHA_PUBLIC_URL="${PUBLIC_URL}"} "${BUN_BIN}" --no-env-file run "${INSTALL_DIR}/bin/claude-haha" "\$@"
+fi
+exec "${BUN_BIN}" --no-env-file run "${INSTALL_DIR}/bin/claude-haha" "\$@"
+EOF
+  chmod 0755 "${BIN_DIR}/claude-haha"
+else
+  cat > "${BIN_DIR}/cc-haha-server" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+export APP_VERSION="${APP_VERSION}"
+${PUBLIC_URL:+export CC_HAHA_PUBLIC_URL="${PUBLIC_URL}"}
+exec "${BUN_BIN}" --no-env-file run "${INSTALL_DIR}/bin/claude-haha" server "\$@"
+EOF
+  chmod +x "${BIN_DIR}/cc-haha-server"
+
+  cat > "${BIN_DIR}/claude-haha" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+export APP_VERSION="${APP_VERSION}"
+${PUBLIC_URL:+export CC_HAHA_PUBLIC_URL="${PUBLIC_URL}"}
+exec "${BUN_BIN}" --no-env-file run "${INSTALL_DIR}/bin/claude-haha" "\$@"
+EOF
+  chmod +x "${BIN_DIR}/claude-haha"
+
+  case ":${PATH}:" in
+    *":${BIN_DIR}:"*) ;;
+    *) log "Note: add ${BIN_DIR} to your PATH (e.g. export PATH=\"\$HOME/.local/bin:\$PATH\") to run claude-haha / cc-haha-server directly." ;;
+  esac
+fi
+
+check_port_conflict() {
+  local service_active=0
+  if [ "$OS" = "Linux" ] && command -v systemctl >/dev/null 2>&1; then
+    if systemctl is-active --quiet cc-haha-server.service 2>/dev/null || \
+       ([ "$IS_ROOT" -eq 0 ] && systemctl --user is-active --quiet cc-haha-server.service 2>/dev/null); then
+      service_active=1
+    fi
+  fi
+  if [ "$service_active" -eq 1 ]; then
+    return 0
+  fi
+
+  local occupied=0
+  if command -v ss >/dev/null 2>&1; then
+    if ss -tln 2>/dev/null | grep -Eq "[:.]${PORT}[[:space:]]"; then
+      occupied=1
+    fi
+  elif command -v lsof >/dev/null 2>&1; then
+    if lsof -nP -iTCP:"${PORT}" -sTCP:LISTEN >/dev/null 2>&1; then
+      occupied=1
+    fi
+  fi
+  if [ "$occupied" -eq 1 ]; then
+    warn "Port ${PORT} appears to already be in use by another process!"
+    warn "If startup fails, stop the conflicting process or re-run with --port <other-port>."
+  fi
+}
+
+check_port_conflict
+
+START_EXTRA_ARGS=""
+if [ -n "$PUBLIC_URL" ]; then
+  START_EXTRA_ARGS=" --public-url ${PUBLIC_URL}"
+fi
+
+register_system_systemd_service() {
+  if ! command -v systemctl >/dev/null 2>&1; then
+    return 1
+  fi
+  local unit_path="/etc/systemd/system/cc-haha-server.service"
+  local tmp_unit
+  tmp_unit="$(mktemp)"
+  cat > "$tmp_unit" <<EOF
+[Unit]
+Description=CC-Haha Standalone Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=${TARGET_USER}
+Group=${TARGET_USER}
+WorkingDirectory=${INSTALL_DIR}
+Environment=NODE_ENV=production
+Environment=APP_VERSION=${APP_VERSION}
+Environment=CLAUDE_CONFIG_DIR=${TARGET_HOME}/.claude
+Environment=CC_HAHA_SERVER_MODE=remote
+${PUBLIC_URL:+Environment=CC_HAHA_PUBLIC_URL=${PUBLIC_URL}}
+Environment=PATH=$(dirname "$BUN_BIN"):/usr/local/bin:/usr/bin:/bin
+ExecStart=${BUN_BIN} --no-env-file run ${INSTALL_DIR}/bin/claude-haha server start --host ${HOST} --port ${PORT} --workspace-root ${WORKSPACE_ROOT}${START_EXTRA_ARGS}
+Restart=always
+RestartSec=3
+KillSignal=SIGTERM
+TimeoutStopSec=30
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  run_priv mv "$tmp_unit" "$unit_path"
+  run_priv chmod 0644 "$unit_path"
+  run_priv systemctl daemon-reload
+  run_priv systemctl enable cc-haha-server.service
+  run_priv systemctl restart cc-haha-server.service
+  log "System systemd service enabled & restarted: ${unit_path} (running as ${TARGET_USER})"
+  return 0
+}
+
+register_user_systemd_service() {
+  if ! command -v systemctl >/dev/null 2>&1; then
+    return 1
+  fi
+  if ! systemctl --user show-environment >/dev/null 2>&1; then
+    warn "systemd --user bus is unavailable in this shell session (common under su/root or non-login SSH)."
+    if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+      log "Falling back to system-level /etc/systemd/system/cc-haha-server.service..."
+      register_system_systemd_service
+      return $?
+    fi
+    return 1
+  fi
+  local user_unit_dir="$HOME/.config/systemd/user"
+  mkdir -p "$user_unit_dir"
+  cat > "$user_unit_dir/cc-haha-server.service" <<EOF
+[Unit]
+Description=CC-Haha Standalone Server
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=${INSTALL_DIR}
+Environment=NODE_ENV=production
+Environment=APP_VERSION=${APP_VERSION}
+Environment=CC_HAHA_SERVER_MODE=remote
+${PUBLIC_URL:+Environment=CC_HAHA_PUBLIC_URL=${PUBLIC_URL}}
+Environment=PATH=$(dirname "$BUN_BIN"):/usr/local/bin:/usr/bin:/bin
+ExecStart=${BUN_BIN} --no-env-file run ${INSTALL_DIR}/bin/claude-haha server start --host ${HOST} --port ${PORT} --workspace-root ${WORKSPACE_ROOT}${START_EXTRA_ARGS}
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+EOF
+  systemctl --user daemon-reload
+  systemctl --user enable cc-haha-server.service
+  systemctl --user restart cc-haha-server.service
+  if command -v loginctl >/dev/null 2>&1; then
+    loginctl enable-linger "$(whoami)" 2>/dev/null || warn "Could not enable systemd user linger; run 'sudo loginctl enable-linger $(whoami)' so the server stays running after SSH logout."
+  fi
+  log "systemd user service enabled & restarted: cc-haha-server.service"
+  return 0
+}
+
+register_launchd_service() {
+  local plist_dir="$HOME/Library/LaunchAgents"
+  local plist_path="$plist_dir/dev.cchaha.server.plist"
+  mkdir -p "$plist_dir" "$HOME/Library/Logs"
+  local extra_args_xml=""
+  local extra_env_xml=""
+  if [ -n "$PUBLIC_URL" ]; then
+    extra_args_xml="    <string>--public-url</string>
+    <string>${PUBLIC_URL}</string>"
+    extra_env_xml="    <key>CC_HAHA_PUBLIC_URL</key>
+    <string>${PUBLIC_URL}</string>"
+  fi
+  cat > "$plist_path" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.cchaha.server</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${BUN_BIN}</string>
+    <string>--no-env-file</string>
+    <string>run</string>
+    <string>${INSTALL_DIR}/bin/claude-haha</string>
+    <string>server</string>
+    <string>start</string>
+    <string>--host</string>
+    <string>${HOST}</string>
+    <string>--port</string>
+    <string>${PORT}</string>
+    <string>--workspace-root</string>
+    <string>${WORKSPACE_ROOT}</string>
+${extra_args_xml}
+  </array>
+  <key>WorkingDirectory</key>
+  <string>${INSTALL_DIR}</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>NODE_ENV</key>
+    <string>production</string>
+    <key>APP_VERSION</key>
+    <string>${APP_VERSION}</string>
+    <key>CC_HAHA_SERVER_MODE</key>
+    <string>remote</string>
+${extra_env_xml}
+    <key>PATH</key>
+    <string>$(dirname "$BUN_BIN"):/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>${HOME}/Library/Logs/cc-haha-server.log</string>
+  <key>StandardErrorPath</key>
+  <string>${HOME}/Library/Logs/cc-haha-server.err.log</string>
+</dict>
+</plist>
+EOF
+  launchctl unload "$plist_path" 2>/dev/null || true
+  launchctl load -w "$plist_path"
+  log "launchd agent loaded: $plist_path"
+  return 0
+}
+
+SERVICE_STARTED=0
+if [ "$NO_SERVICE" != "1" ]; then
+  if [ "$OS" = "Linux" ]; then
+    if [ "$IS_ROOT" -eq 1 ]; then
+      register_system_systemd_service && SERVICE_STARTED=1 || true
+    else
+      register_user_systemd_service && SERVICE_STARTED=1 || true
+    fi
+  elif [ "$OS" = "Darwin" ]; then
+    register_launchd_service && SERVICE_STARTED=1 || true
+  fi
+fi
+
+# Wait for health endpoint and generate a fresh one-time pairing code
+if [ "$SERVICE_STARTED" -eq 1 ]; then
+  HEALTH_OK=0
+  for _ in $(seq 1 30); do
+    if curl -fsS "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
+      HEALTH_OK=1
+      break
+    fi
+    sleep 0.5
+  done
+
+  if [ "$HEALTH_OK" -eq 1 ]; then
+    log "Server is online! Generating a one-time pairing connect string..."
+    PAIR_ARGS=(--url "http://127.0.0.1:${PORT}")
+    if [ -n "$PUBLIC_URL" ]; then
+      PAIR_ARGS+=(--public-url "$PUBLIC_URL")
+    fi
+    "${BIN_DIR}/cc-haha-server" pair "${PAIR_ARGS[@]}" || true
+  else
+    err "Server service was started but http://127.0.0.1:${PORT}/health did not respond within 15s."
+    if [ "$OS" = "Linux" ]; then
+      if [ "$IS_ROOT" -eq 1 ]; then
+        err "Inspect logs with: journalctl -u cc-haha-server.service -n 50 --no-pager"
+      else
+        err "Inspect logs with: journalctl --user -u cc-haha-server.service -n 50 --no-pager"
+      fi
+    fi
+  fi
+else
+  log "Installation complete. Start manually with:"
+  echo "  ${BIN_DIR}/cc-haha-server start --host ${HOST} --port ${PORT} --workspace-root ${WORKSPACE_ROOT}${START_EXTRA_ARGS}"
+fi
+
+if [ "$OS" = "Linux" ]; then
+  if command -v ufw >/dev/null 2>&1 && run_priv ufw status 2>/dev/null | grep -qi "Status: active"; then
+    warn "UFW firewall is active. Allow port ${PORT} if connecting directly: sudo ufw allow ${PORT}/tcp"
+  elif command -v firewall-cmd >/dev/null 2>&1 && run_priv firewall-cmd --state >/dev/null 2>&1; then
+    warn "firewalld is active. Allow port ${PORT} if connecting directly: sudo firewall-cmd --permanent --add-port=${PORT}/tcp && sudo firewall-cmd --reload"
+  fi
+  if [ "$HOST" = "0.0.0.0" ] && [ -z "$PUBLIC_URL" ]; then
+    warn "Cloud VPS reminder (Tencent Cloud / Alibaba Cloud / AWS):"
+    warn "  1. Recommended: connect via Tailscale or Cloudflare Tunnel (zero open ports, encrypted)."
+    warn "  2. Domain + HTTPS proxy (Caddy/Nginx): allow TCP 80/443 in Cloud Security Group, bind server to 127.0.0.1, and pass --public-url https://your-domain."
+    warn "  3. Direct IP test only: open TCP ${PORT} in Cloud Security Group (avoid plaintext HTTP on public IPs long-term)."
+  fi
+fi

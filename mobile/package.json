@@ -1,6 +1,6 @@
 {
   "name": "cc-haha-mobile",
-  "version": "0.1.2",
+  "version": "0.1.9",
   "main": "expo-router/entry",
   "dependencies": {
     "@expo/ui": "~58.0.22",
@@ -17,8 +17,10 @@
     "expo-font": "~58.0.9",
     "expo-image-manipulator": "~58.0.15",
     "expo-image-picker": "~58.0.10",
+    "expo-keep-awake": "~58.0.3",
     "expo-linear-gradient": "~58.0.3",
     "expo-linking": "~58.0.14",
+    "expo-network": "~58.0.4",
     "expo-notifications": "~58.1.6",
     "expo-router": "~58.0.25",
     "expo-secure-store": "~58.0.2",
@@ -34,7 +36,8 @@
     "react-native-safe-area-context": "~5.10.1",
     "react-native-screens": "~4.30.0",
     "react-native-svg": "15.16.0",
-    "react-native-web": "^0.21.4"
+    "react-native-web": "^0.21.4",
+    "react-native-webrtc": "^155.0.1"
   },
   "devDependencies": {
     "@types/bun": "^1.4.4",
@@ -56,7 +59,17 @@
     "export:h5": "bun scripts/export-h5.ts"
   },
   "private": true,
+  "expo": {
+    "autolinking": {
+      "android": {
+        "buildFromSource": [
+          "expo-camera"
+        ]
+      }
+    }
+  },
   "patchedDependencies": {
+    "expo-camera@58.0.12": "patches/expo-camera@58.0.12.patch",
     "react-native-audio-api@0.13.6": "patches/react-native-audio-api@0.13.6.patch",
     "expo-router@58.0.25": "patches/expo-router@58.0.25.patch"
   }

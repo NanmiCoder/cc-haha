@@ -1,14 +1,15 @@
 import { create } from 'zustand'
 import { workflowsApi } from '../api/workflows'
-import type {
-  ReconstructedWorkflowRun,
-  WorkflowAgentEvent,
-  WorkflowDefinition,
-  WorkflowPhaseGroup,
-  WorkflowProgressEvent,
-  WorkflowRun,
-  WorkflowRunStatus,
-  WorkflowRunSummary,
+import {
+  isUncertainRunningWorkflow,
+  type ReconstructedWorkflowRun,
+  type WorkflowAgentEvent,
+  type WorkflowDefinition,
+  type WorkflowPhaseGroup,
+  type WorkflowProgressEvent,
+  type WorkflowRun,
+  type WorkflowRunStatus,
+  type WorkflowRunSummary,
 } from '../types/workflow'
 
 /** Cap kept in sync with the CLI's own progress-row budget. */
@@ -352,6 +353,8 @@ function reconstructedToRun(
     progress,
     ...(run.result ? { result: run.result } : {}),
     ...(run.error ? { error: run.error } : {}),
+    ...(run.incomplete ? { incomplete: true } : {}),
+    ...(run.statusUncertain !== undefined ? { statusUncertain: run.statusUncertain } : {}),
   }
   reconstructedRuns.add(reconstructed)
   if (hasAuthoritativeProgress(run)) {
@@ -434,6 +437,8 @@ function sameReconstructedRun(before: WorkflowRun, after: WorkflowRun): boolean 
     before.agentCount === after.agentCount &&
     before.result === after.result &&
     before.error === after.error &&
+    before.incomplete === after.incomplete &&
+    before.statusUncertain === after.statusUncertain &&
     sameProgress(before.progress, after.progress)
   )
 }
@@ -479,7 +484,9 @@ export function activeRunForSession(
   sessionId: string,
 ): WorkflowRun | null {
   return (
-    runsForSession(state, sessionId).find(run => run.status === 'running') ?? null
+    runsForSession(state, sessionId).find(
+      run => run.status === 'running' && !isUncertainRunningWorkflow(run),
+    ) ?? null
   )
 }
 

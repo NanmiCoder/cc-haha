@@ -50,7 +50,17 @@ export function decisionKind(activity?: MobileActivity): DecisionKind {
   return 'other'
 }
 
-const fileTools = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit'])
+const fileTools = new Set([
+  'Edit',
+  'Write',
+  'MultiEdit',
+  'NotebookEdit',
+  'edit_file',
+  'write_file',
+  'replace_file_content',
+  'multi_replace_file_content',
+  'write_to_file',
+])
 const readTools = new Set(['Read', 'Glob', 'Grep', 'LS'])
 
 export function decisionAction(activity?: MobileActivity) {
@@ -64,7 +74,7 @@ export function decisionAction(activity?: MobileActivity) {
       return activity?.preview?.trim() || '团队组好了，等你确认'
   }
   if (!tool) return '需要你决定'
-  if (tool === 'Bash' || tool === 'PowerShell') return '想运行命令'
+  if (tool === 'Bash' || tool === 'PowerShell' || tool === 'run_command') return '想运行命令'
   if (fileTools.has(tool)) return '想修改文件'
   if (readTools.has(tool)) return '想读取文件'
   if (tool === 'WebFetch') return '想访问网页'
@@ -105,7 +115,9 @@ export function previewText(activity?: MobileActivity) {
 export function approvalPreview(activity?: MobileActivity) {
   const text = previewText(activity)
   if (!text) return ''
-  return activity?.toolName === 'Bash' || activity?.toolName === 'PowerShell'
+  return activity?.toolName === 'Bash' ||
+    activity?.toolName === 'PowerShell' ||
+    activity?.toolName === 'run_command'
     ? `$ ${text}`
     : text
 }
@@ -201,9 +213,11 @@ export function hostLink(input: {
   fresh: boolean
   failure: DashboardFailure | null
   credentialError?: string
+  credentialIssue?: 'missing' | 'unavailable' | null
 }): HostLink {
   if (!input.host) return 'none'
-  if (input.credentialError) return 'unauthorized'
+  if (input.credentialError)
+    return input.credentialIssue === 'unavailable' ? 'failed' : 'unauthorized'
   if (input.fresh) return 'online'
   return input.failure ?? 'connecting'
 }
@@ -309,7 +323,7 @@ export function canStartTask(link: HostLink) {
 /* ───────────── 其他电脑的连通检查 ───────────── */
 
 export type HostCheck = {
-  state: 'checking' | 'online' | 'offline' | 'unauthorized'
+  state: 'checking' | 'online' | 'offline' | 'unauthorized' | 'failed'
   message?: string
   expiresAt?: number
   checkedAt?: number
@@ -318,12 +332,18 @@ export type HostCheck = {
   lastOnlineAt?: number
 }
 
+export function credentialHostCheck(message: string, issue: 'missing' | 'unavailable' | null): HostCheck {
+  return { state: issue === 'unavailable' ? 'failed' : 'unauthorized', message }
+}
+
 export function hostCheckLine(host: Pick<Host, 'auth'>, check: HostCheck, now: number) {
   switch (check.state) {
     case 'checking':
       return '正在检查连接…'
     case 'unauthorized':
       return '授权已失效 · 请重新连接'
+    case 'failed':
+      return check.message || '暂时无法读取连接凭据'
     case 'offline':
       return check.lastOnlineAt
         ? `离线 · ${clockLabel(check.lastOnlineAt, now)} 最后在线`

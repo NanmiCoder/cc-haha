@@ -5,6 +5,33 @@ import { createElectronHost } from './electronHost'
 import { PUBLIC_ACCESS_CONSENT_VERSION, type WorkspaceBrowserMenuOptions } from './types'
 
 describe('electron desktop host', () => {
+  it('only exposes validated configuration, status and cancellation for idle power actions', async () => {
+    const invoke = vi.fn().mockResolvedValue(undefined)
+    const subscribe = vi.fn()
+    const host = createElectronHost({ invoke, subscribe })
+    const settings = { action: 'sleep' as const, scope: 'any' as const, countdownSeconds: 60 as const }
+    await host.power.getIdleActionState()
+    await host.power.configureIdleAction(settings)
+    await host.power.cancelIdleAction()
+    const handler = vi.fn()
+    await host.power.onIdleActionState(handler)
+    expect(invoke.mock.calls).toEqual([
+      [ELECTRON_IPC_CHANNELS.powerGetIdleActionState, undefined],
+      [ELECTRON_IPC_CHANNELS.powerConfigureIdleAction, settings],
+      [ELECTRON_IPC_CHANNELS.powerCancelIdleAction, undefined],
+    ])
+    expect(subscribe).toHaveBeenCalledWith(ELECTRON_EVENT_CHANNELS.powerIdleActionState, handler)
+    for (const invalid of [{ ...settings, action: 'reboot' }, { ...settings, countdownSeconds: -1 }, { ...settings, command: 'shutdown' }]) {
+      await expect(host.power.configureIdleAction(invalid as never)).rejects.toThrow('Invalid Electron IPC payload')
+    }
+    const { isElectronIpcChannelAllowedForPetWindow } = await import('../../../electron/ipc/capabilities')
+    for (const channel of [ELECTRON_IPC_CHANNELS.powerGetIdleActionState, ELECTRON_IPC_CHANNELS.powerConfigureIdleAction, ELECTRON_IPC_CHANNELS.powerCancelIdleAction]) {
+      expect(isElectronIpcChannelAllowedForPetWindow(channel)).toBe(false)
+    }
+    const { browserHost } = await import('./browserHost')
+    await expect(browserHost.power.configureIdleAction(settings)).rejects.toThrow('desktop app runtime')
+  })
+
   it('routes prevent-sleep preferences through boolean-only IPC and excludes browser/pet callers', async () => {
     const invoke = vi.fn().mockResolvedValue(undefined)
     const host = createElectronHost({ invoke, subscribe: vi.fn() })
@@ -17,6 +44,40 @@ describe('electron desktop host', () => {
     await expect(host.power.setPreventSleepWhileRunning('true' as never)).rejects.toThrow('Invalid Electron IPC payload')
     const { browserHost } = await import('./browserHost')
     await expect(browserHost.power.setPreventSleepWhileRunning(true)).rejects.toThrow('desktop app runtime')
+  })
+
+  it('routes launch-at-login status and updates through validated IPC and excludes pet/browser writers', async () => {
+    const status = {
+      supported: true,
+      openAtLogin: true,
+      openAsHidden: false,
+      openAsHiddenSupported: false,
+      requiresApproval: false,
+    }
+    const invoke = vi.fn().mockResolvedValue(status)
+    const host = createElectronHost({ invoke, subscribe: vi.fn() })
+    await expect(host.app.getLaunchAtLoginStatus()).resolves.toEqual(status)
+    await expect(host.app.setLaunchAtLogin({ openAtLogin: true, openAsHidden: false })).resolves.toEqual(status)
+    expect(invoke.mock.calls).toEqual([
+      [ELECTRON_IPC_CHANNELS.appGetLaunchAtLoginStatus, undefined],
+      [ELECTRON_IPC_CHANNELS.appSetLaunchAtLogin, { openAtLogin: true, openAsHidden: false }],
+    ])
+    for (const invalid of [
+      true,
+      { openAtLogin: 'yes' },
+      { openAtLogin: true, openAsHidden: 'no' },
+      { openAtLogin: true, args: ['--evil'] },
+    ]) {
+      await expect(host.app.setLaunchAtLogin(invalid as never)).rejects.toThrow('Invalid Electron IPC payload')
+    }
+    const { isElectronIpcChannelAllowedForPetWindow, isElectronIpcChannelAllowedForUsageWidgetWindow } = await import('../../../electron/ipc/capabilities')
+    for (const channel of [ELECTRON_IPC_CHANNELS.appGetLaunchAtLoginStatus, ELECTRON_IPC_CHANNELS.appSetLaunchAtLogin]) {
+      expect(isElectronIpcChannelAllowedForPetWindow(channel)).toBe(false)
+      expect(isElectronIpcChannelAllowedForUsageWidgetWindow(channel)).toBe(false)
+    }
+    const { browserHost } = await import('./browserHost')
+    await expect(browserHost.app.getLaunchAtLoginStatus()).resolves.toMatchObject({ supported: false, openAtLogin: false })
+    await expect(browserHost.app.setLaunchAtLogin({ openAtLogin: true })).rejects.toThrow('desktop app runtime')
   })
   it('routes migration preview, background start, status, cancellation and progress over narrow IPC', async () => {
     const invoke = vi.fn().mockResolvedValue(null)
@@ -47,11 +108,16 @@ describe('electron desktop host', () => {
     await host.publicAccess.start(PUBLIC_ACCESS_CONSENT_VERSION)
     await host.publicAccess.setAutoStart(false)
     await host.publicAccess.stop()
+    await host.publicAccess.setKeepAwake(false)
+    await expect(host.publicAccess.setKeepAwake('no' as never)).rejects.toThrow('Invalid Electron IPC payload')
     expect(invoke).toHaveBeenNthCalledWith(1, ELECTRON_IPC_CHANNELS.publicAccessStart, PUBLIC_ACCESS_CONSENT_VERSION)
     expect(invoke).toHaveBeenNthCalledWith(2, ELECTRON_IPC_CHANNELS.publicAccessSetAutoStart, false)
     expect(invoke).toHaveBeenNthCalledWith(3, ELECTRON_IPC_CHANNELS.publicAccessStop, undefined)
+    expect(invoke).toHaveBeenNthCalledWith(4, ELECTRON_IPC_CHANNELS.publicAccessSetKeepAwake, false)
+    expect(invoke).toHaveBeenCalledTimes(4)
     const { browserHost } = await import('./browserHost')
     await expect(browserHost.publicAccess.getStatus()).rejects.toThrow('desktop app runtime')
+    await expect(browserHost.publicAccess.setKeepAwake(true)).rejects.toThrow('desktop app runtime')
   })
 
   it('carries Cloudflare tunnel configuration through validated IPC and rejects unsafe local targets', async () => {
@@ -188,6 +254,18 @@ describe('electron desktop host', () => {
     expect(getPathForFile).toHaveBeenCalledWith(file)
   })
 
+  it('asks the Electron host for a thumbnail of a local image path', async () => {
+    const invoke = vi.fn().mockResolvedValue('data:image/png;base64,AAAA')
+    const host = createElectronHost({ invoke, subscribe: vi.fn() })
+
+    await expect(host.files.readImagePreview('E:\\Tool\\Temp\\shot.png'))
+      .resolves.toBe('data:image/png;base64,AAAA')
+    expect(invoke).toHaveBeenCalledWith(
+      ELECTRON_IPC_CHANNELS.filesReadImagePreview,
+      'E:\\Tool\\Temp\\shot.png',
+    )
+  })
+
   it('rejects invalid preload payloads before invoking Electron IPC', async () => {
     const invoke = vi.fn()
     const host = createElectronHost({
@@ -288,6 +366,29 @@ describe('electron desktop host', () => {
     const host = createElectronHost({ invoke: vi.fn(), subscribe: vi.fn() })
 
     expect(host.capabilities.workspaceBrowser).toBe(true)
+  })
+
+  it('forwards optional sessionId on workspace browser create and rejects invalid sessionId', async () => {
+    const invoke = vi.fn().mockResolvedValue(undefined)
+    const host = createElectronHost({ invoke, subscribe: vi.fn() })
+
+    await host.browser.create('wb-1', {
+      sessionId: 'session-42',
+      storageId: 'wsb-1',
+      webContentsId: 7,
+    })
+    expect(invoke).toHaveBeenCalledWith(ELECTRON_IPC_CHANNELS.workspaceBrowserCreate, {
+      tabId: 'wb-1',
+      sessionId: 'session-42',
+      storageId: 'wsb-1',
+      webContentsId: 7,
+    })
+
+    await expect(host.browser.create('wb-1', {
+      sessionId: '../escape',
+      storageId: 'wsb-1',
+      webContentsId: 7,
+    })).rejects.toThrow('Invalid Electron IPC payload')
   })
 
   it('refuses to register a page without the guest it names', async () => {
@@ -434,5 +535,106 @@ describe('electron desktop host', () => {
     expect(invoke).toHaveBeenNthCalledWith(3, ELECTRON_IPC_CHANNELS.updateInstall, undefined)
     expect(invoke).toHaveBeenNthCalledWith(4, ELECTRON_IPC_CHANNELS.updateCancelInstall, undefined)
     expect(unlisten).toHaveBeenCalledTimes(1)
+  })
+
+  it('routes server profile management through validated Electron IPC and blocks pet window access', async () => {
+    const invoke = vi.fn().mockResolvedValue({ activeProfileId: 'local', activeMode: 'local', localSidecarRunning: true, profiles: [] })
+    const subscribe = vi.fn().mockResolvedValue(() => {})
+    const host = createElectronHost({ invoke, subscribe })
+
+    await host.serverProfiles.getState()
+    await host.serverProfiles.save({ name: 'Ubuntu Box', baseUrl: 'https://code.example.test', token: 'cch_srv_token' })
+    await host.serverProfiles.testConnection({ baseUrl: 'https://code.example.test', token: 'cch_srv_token' })
+    await host.serverProfiles.switchProfile({ profileId: 'srv-1', localSidecarPolicy: 'stop' })
+    await host.serverProfiles.stopLocalSidecar()
+    await host.serverProfiles.delete('srv-1')
+    const handler = vi.fn()
+    await host.serverProfiles.onProfileChanged(handler)
+
+    expect(invoke).toHaveBeenNthCalledWith(1, ELECTRON_IPC_CHANNELS.serverProfilesGetState, undefined)
+    expect(invoke).toHaveBeenNthCalledWith(2, ELECTRON_IPC_CHANNELS.serverProfilesSave, {
+      name: 'Ubuntu Box',
+      baseUrl: 'https://code.example.test',
+      token: 'cch_srv_token',
+    })
+    expect(invoke).toHaveBeenNthCalledWith(3, ELECTRON_IPC_CHANNELS.serverProfilesTestConnection, {
+      baseUrl: 'https://code.example.test',
+      token: 'cch_srv_token',
+    })
+    expect(invoke).toHaveBeenNthCalledWith(4, ELECTRON_IPC_CHANNELS.serverProfilesSwitch, {
+      profileId: 'srv-1',
+      localSidecarPolicy: 'stop',
+    })
+    expect(invoke).toHaveBeenNthCalledWith(5, ELECTRON_IPC_CHANNELS.serverProfilesStopLocalSidecar, undefined)
+    expect(invoke).toHaveBeenNthCalledWith(6, ELECTRON_IPC_CHANNELS.serverProfilesDelete, { id: 'srv-1' })
+    expect(subscribe).toHaveBeenCalledWith(ELECTRON_EVENT_CHANNELS.serverProfileChanged, handler)
+
+    await expect(host.serverProfiles.delete('local')).rejects.toThrow('Invalid Electron IPC payload')
+    await expect(host.serverProfiles.save({ name: '', baseUrl: 'ftp://bad.example' })).rejects.toThrow('Invalid Electron IPC payload')
+
+    const { isElectronIpcChannelAllowedForPetWindow } = await import('../../../electron/ipc/capabilities')
+    expect(isElectronIpcChannelAllowedForPetWindow(ELECTRON_IPC_CHANNELS.serverProfilesSave)).toBe(false)
+    expect(isElectronIpcChannelAllowedForPetWindow(ELECTRON_IPC_CHANNELS.serverProfilesSwitch)).toBe(false)
+  })
+
+  it('routes hostTunnel Cloudflare tunnel & keepAwake controls through validated Electron IPC and excludes secondary/browser callers', async () => {
+    const status = {
+      running: true,
+      starting: false,
+      mode: 'quick' as const,
+      publicUrl: 'https://mac-host.trycloudflare.com',
+      targetPort: 3456,
+      keepAwake: true,
+      error: null,
+      errorCode: null,
+    }
+    const invoke = vi.fn().mockResolvedValue(status)
+    const subscribe = vi.fn().mockResolvedValue(() => {})
+    const host = createElectronHost({ invoke, subscribe })
+
+    expect(host.hostTunnel).toBeDefined()
+    await expect(host.hostTunnel!.getStatus()).resolves.toEqual(status)
+    await host.hostTunnel!.start({ mode: 'quick', keepAwake: true })
+    await host.hostTunnel!.start({ mode: 'named', tunnelToken: 'token-123', customUrl: 'https://host.example.com' })
+    await host.hostTunnel!.setKeepAwake(false)
+    await host.hostTunnel!.stop()
+    const handler = vi.fn()
+    await host.hostTunnel!.onStatusChanged?.(handler)
+
+    expect(invoke).toHaveBeenNthCalledWith(1, ELECTRON_IPC_CHANNELS.hostTunnelGetStatus, undefined)
+    expect(invoke).toHaveBeenNthCalledWith(2, ELECTRON_IPC_CHANNELS.hostTunnelStart, { mode: 'quick', keepAwake: true })
+    expect(invoke).toHaveBeenNthCalledWith(3, ELECTRON_IPC_CHANNELS.hostTunnelStart, {
+      mode: 'named',
+      tunnelToken: 'token-123',
+      customUrl: 'https://host.example.com',
+    })
+    expect(invoke).toHaveBeenNthCalledWith(4, ELECTRON_IPC_CHANNELS.hostTunnelSetKeepAwake, false)
+    expect(invoke).toHaveBeenNthCalledWith(5, ELECTRON_IPC_CHANNELS.hostTunnelStop, undefined)
+    expect(subscribe).toHaveBeenCalledWith(ELECTRON_EVENT_CHANNELS.hostTunnelStatusChanged, handler)
+
+    for (const invalid of [
+      { mode: 'ssh' },
+      { mode: 'quick', targetPort: 3456 },
+      { mode: 'quick', keepAwake: 'yes' },
+      { mode: 'named', tunnelToken: 123 },
+    ]) {
+      await expect(host.hostTunnel!.start(invalid as never)).rejects.toThrow('Invalid Electron IPC payload')
+    }
+    await expect(host.hostTunnel!.setKeepAwake('true' as never)).rejects.toThrow('Invalid Electron IPC payload')
+
+    const { isElectronIpcChannelAllowedForPetWindow, isElectronIpcChannelAllowedForUsageWidgetWindow } =
+      await import('../../../electron/ipc/capabilities')
+    for (const channel of [
+      ELECTRON_IPC_CHANNELS.hostTunnelGetStatus,
+      ELECTRON_IPC_CHANNELS.hostTunnelStart,
+      ELECTRON_IPC_CHANNELS.hostTunnelStop,
+      ELECTRON_IPC_CHANNELS.hostTunnelSetKeepAwake,
+    ]) {
+      expect(isElectronIpcChannelAllowedForPetWindow(channel)).toBe(false)
+      expect(isElectronIpcChannelAllowedForUsageWidgetWindow(channel)).toBe(false)
+    }
+
+    const { browserHost } = await import('./browserHost')
+    expect(browserHost.hostTunnel).toBeUndefined()
   })
 })

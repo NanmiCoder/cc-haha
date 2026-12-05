@@ -17,14 +17,33 @@ const IMAGE_EXTENSION_BY_MEDIA_TYPE: Record<string, string> = {
 /** Download original pixels; the viewer's zoom and pan never affect the file. */
 export async function downloadGalleryImage(image: GalleryImage): Promise<void> {
   let ownedUrl: string | undefined
+  let src: string
   try {
-    const src = image.inline
-      ? (ownedUrl = URL.createObjectURL(toolResultImageToBlob(image.inline)))
-      : /^(?:data:image\/|blob:)/i.test(image.src)
-        ? image.src
-        : (ownedUrl = await fetchServerImageBlobUrl(image.src))
+    const resolveSource = async (candidate: string): Promise<string> => {
+      if (!candidate) throw new Error('Missing image source')
+      if (/^(?:data:image\/|blob:)/i.test(candidate)) return candidate
+      const blobUrl = await fetchServerImageBlobUrl(candidate)
+      ownedUrl = blobUrl
+      return blobUrl
+    }
+
+    if (image.inline) {
+      ownedUrl = URL.createObjectURL(toolResultImageToBlob(image.inline))
+      src = ownedUrl
+    } else if (image.fullSrc && image.fullSrc !== image.src) {
+      try {
+        src = await resolveSource(image.fullSrc)
+      } catch (error) {
+        // Outside `$HOME` the server refuses the original; download the preview
+        // (authenticated when hosted on the server) rather than failing outright.
+        if (!image.src) throw error
+        src = await resolveSource(image.src)
+      }
+    } else {
+      src = await resolveSource(image.src)
+    }
     const name = (image.path ? image.path.split(/[\\/]/).pop() : image.name.replace(/[\\/]/g, '-')) || 'image'
-    const mediaType = image.inline?.mediaType ?? /^data:(image\/[^;,]+)/i.exec(image.src)?.[1]
+    const mediaType = image.inline?.mediaType ?? /^data:(image\/[^;,]+)/i.exec(src)?.[1]
     const extension = mediaType ? IMAGE_EXTENSION_BY_MEDIA_TYPE[mediaType.toLowerCase()] : undefined
     const existingExtension = /\.(png|jpe?g|gif|webp|avif|bmp|svg|ico)$/i.exec(name)
     let downloadName = name

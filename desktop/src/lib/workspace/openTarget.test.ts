@@ -15,6 +15,11 @@ vi.mock('./browserHost', () => ({ releaseWorkspaceBrowserTab: mocks.releaseWorks
 
 import { useTabStore } from '../../stores/tabStore'
 import { useWorkspaceStore } from '../../stores/workspaceStore'
+import {
+  registerSideChatSession,
+  THEME_DIY_PARENT_SENTINEL,
+  unregisterSideChatSession,
+} from '../sideChatSessions'
 import { openWorkspaceTarget, workspaceOpen } from './openTarget'
 
 const FOREGROUND = 'session-foreground'
@@ -77,5 +82,70 @@ describe('openWorkspaceTarget', () => {
       .toEqual(['browser', 'review'])
     expect(useWorkspaceStore.getState().getTabs(FOREGROUND, 'bottom').map((tab) => tab.kind))
       .toEqual(['terminal'])
+  })
+
+  it('opens a file from a side chat inside its parent workspace and activates it when the parent is foreground', () => {
+    const sideChatId = 'side-open-preview'
+    registerSideChatSession(sideChatId, FOREGROUND, '/repo')
+    try {
+      const sideTabId = workspaceOpen.sideChat(FOREGROUND, sideChatId)!
+      expect(useWorkspaceStore.getState().getSession(FOREGROUND).activeSideTabId).toBe(sideTabId)
+
+      const fileTabId = workspaceOpen.file(sideChatId, 'Step5-三平台发布文案.md', {
+        origin: { sourceTurnKey: 'side-turn-1', sourceElementId: 'side-link-1' },
+      })
+
+      expect(fileTabId).toBeTruthy()
+      expect(useWorkspaceStore.getState().getSession(FOREGROUND).activeSideTabId).toBe(fileTabId)
+      expect(useWorkspaceStore.getState().getTabs(FOREGROUND, 'side').map((tab) => tab.kind))
+        .toEqual(['side-chat', 'file'])
+      expect(useWorkspaceStore.getState().getTab(FOREGROUND, fileTabId!)).toMatchObject({
+        kind: 'file',
+        path: 'Step5-三平台发布文案.md',
+      })
+      // Side chat must not create a phantom unrendered workspace or overwrite parent origin.
+      expect(useWorkspaceStore.getState().bySession[sideChatId]).toBeUndefined()
+      expect(useWorkspaceStore.getState().getSession(FOREGROUND).origin).toBeNull()
+    } finally {
+      unregisterSideChatSession(sideChatId)
+    }
+  })
+
+  it('keeps a background parent side chat open inside that background parent without stealing foreground focus', () => {
+    const sideChatId = 'side-bg-preview'
+    registerSideChatSession(sideChatId, BACKGROUND, '/repo')
+    try {
+      const fgFileId = workspaceOpen.file(FOREGROUND, 'fg.md')
+      const bgFileId = workspaceOpen.file(sideChatId, 'bg.md')
+
+      expect(useWorkspaceStore.getState().getSession(BACKGROUND).activeSideTabId).toBe(bgFileId)
+      expect(useWorkspaceStore.getState().getSession(FOREGROUND).activeSideTabId).toBe(fgFileId)
+      expect(useWorkspaceStore.getState().bySession[sideChatId]).toBeUndefined()
+    } finally {
+      unregisterSideChatSession(sideChatId)
+    }
+  })
+
+  it('does not route a Theme DIY side chat into the sentinel parent key', () => {
+    const diyId = 'side-theme-diy-preview'
+    registerSideChatSession(diyId, THEME_DIY_PARENT_SENTINEL, '/tmp/theme-diy')
+    try {
+      workspaceOpen.file(diyId, 'theme.css')
+      expect(useWorkspaceStore.getState().bySession[THEME_DIY_PARENT_SENTINEL]).toBeUndefined()
+    } finally {
+      unregisterSideChatSession(diyId)
+    }
+  })
+
+  it('ignores background-task workspace opens from a side chat instead of opening a broken parent tab', () => {
+    const sideChatId = 'side-bg-task'
+    registerSideChatSession(sideChatId, FOREGROUND, '/repo')
+    try {
+      expect(workspaceOpen.backgroundTask(sideChatId, 'task-1', { title: 'Run check' })).toBeNull()
+      expect(useWorkspaceStore.getState().getTabs(FOREGROUND, 'side')).toEqual([])
+      expect(useWorkspaceStore.getState().bySession[sideChatId]).toBeUndefined()
+    } finally {
+      unregisterSideChatSession(sideChatId)
+    }
   })
 })

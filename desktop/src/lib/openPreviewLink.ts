@@ -2,12 +2,13 @@ import { handlePreviewLink, isAbsoluteLocalPath, isRootedLocalPath } from './han
 import { getServerBaseUrl } from './desktopRuntime'
 import { getDesktopHost } from './desktopHost'
 import { isWithinWorkDir } from './assistantOutputTargets'
-import { isWorkspaceDocumentFile } from './fileCapabilities'
+import { isWorkspaceDocumentFile, isWorkspaceImageFile } from './fileCapabilities'
 import { useWorkspaceContentStore } from '../stores/workspaceContentStore'
 import { sessionsApi } from '../api/sessions'
 import { workspaceOpen } from './workspace/openTarget'
 import { openLocalFileWithSystem, reportOpenFailure, resolveAbsoluteOpenPath } from './systemFileOpen'
 import { isWorkspaceFileMissing } from './workspaceFileStats'
+import { getSideChatWorkDir, resolveWorkspaceSessionId } from './sideChatSessions'
 import type { PreviewLinkTarget } from './previewLinkRouter'
 
 /**
@@ -58,14 +59,20 @@ async function documentReachableOnServer(sessionId: string, path: string): Promi
  * Returns true when the link was handled (the caller should preventDefault).
  */
 export function openPreviewLink(href: PreviewLinkTarget, sessionId: string): boolean {
-  const currentWorkDir = () => useWorkspaceContentStore.getState().statusBySession[sessionId]?.workDir
+  const workspaceSessionId = resolveWorkspaceSessionId(sessionId)
+  const currentWorkDir = () => {
+    const statusBySession = useWorkspaceContentStore.getState().statusBySession
+    return statusBySession[workspaceSessionId]?.workDir
+      ?? statusBySession[sessionId]?.workDir
+      ?? getSideChatWorkDir(sessionId)
+  }
   const openSystemFile = (path: string) => {
     const absolutePath = resolveAbsoluteOpenPath(path, currentWorkDir())
     void openLocalFileWithSystem(absolutePath).catch(() => reportOpenFailure(absolutePath))
   }
 
   return handlePreviewLink(href, {
-    sessionId,
+    sessionId: workspaceSessionId,
     serverBaseUrl: getServerBaseUrl(),
     openBrowser: (id, url) => { workspaceOpen.browser(id, url) },
     openFilePreview: (id, path, reveal) => {
@@ -75,7 +82,8 @@ export function openPreviewLink(href: PreviewLinkTarget, sessionId: string): boo
         })
       }
       const route = () => {
-        if (!isWorkspaceDocumentFile(path) || documentReachableInWorkspace(path, currentWorkDir())) {
+        const needsWorkspaceReachabilityCheck = isWorkspaceDocumentFile(path) || isWorkspaceImageFile(path)
+        if (!needsWorkspaceReachabilityCheck || documentReachableInWorkspace(path, currentWorkDir())) {
           openInWorkspace()
           return
         }

@@ -75,3 +75,95 @@ test('tool credentials cannot approve or alter pending model selections', async 
   const response = await handleSessionCollaborationApi(request({ expectedRevision: 1 }), 'confirm', 'caller', {} as SessionCollaborationService)
   expect(response.status).toBe(404)
 })
+
+test('create and update routes validate and forward worktreeMode and workDir updates', async () => {
+  const proposed: unknown[][] = []
+  const updated: unknown[][] = []
+  const service = {
+    propose: async (...args: unknown[]) => { proposed.push(args); return { id: 'batch', state: 'review', sessions: [] } },
+    updateBatch: async (...args: unknown[]) => { updated.push(args); return { id: 'batch', revision: 2, state: 'review', sessions: [] } },
+  } as unknown as SessionCollaborationService
+
+  const created = await handleSessionCollaborationApi(request({
+    requestId: 'wt-1',
+    sessions: [
+      { prompt: 'review', workDir: '/repo-ui', worktreeMode: 'direct' },
+      { prompt: 'experiment', worktreeMode: 'new' },
+    ],
+  }), 'create-batch', 'caller', service)
+  expect(created.status).toBe(200)
+  expect(proposed[0]).toEqual(['caller', {
+    requestId: 'wt-1',
+    sessions: [
+      { prompt: 'review', workDir: '/repo-ui', worktreeMode: 'direct' },
+      { prompt: 'experiment', worktreeMode: 'new' },
+    ],
+  }])
+
+  const badMode = await handleSessionCollaborationApi(request({
+    requestId: 'wt-bad',
+    sessions: [{ prompt: 'review', worktreeMode: 'invalid' }],
+  }), 'create-batch', 'caller', service)
+  expect(badMode.status).toBe(400)
+
+  const updateUrl = new URL('http://localhost/api/session-collaboration/caller/batches/batch/update')
+  const workspaceOnly = await handleSessionCollaborationUiApi(new Request(updateUrl, {
+    method: 'POST',
+    body: JSON.stringify({
+      expectedRevision: 1,
+      selections: [
+        { id: '1', workDir: '/repo-ui', worktreeMode: 'direct' },
+        { id: '2', workDir: null, worktreeMode: 'new' },
+      ],
+    }),
+  }), updateUrl, service)
+  expect(workspaceOnly.status).toBe(200)
+  expect(updated[0]).toEqual(['caller', 'batch', 1, [
+    { id: '1', workDir: '/repo-ui', worktreeMode: 'direct' },
+    { id: '2', workDir: null, worktreeMode: 'new' },
+  ]])
+
+  const emptyUpdate = await handleSessionCollaborationUiApi(new Request(updateUrl, {
+    method: 'POST',
+    body: JSON.stringify({ expectedRevision: 1, selections: [{ id: '1' }] }),
+  }), updateUrl, service)
+  expect(emptyUpdate.status).toBe(400)
+
+  const blankWorkDir = await handleSessionCollaborationUiApi(new Request(updateUrl, {
+    method: 'POST',
+    body: JSON.stringify({ expectedRevision: 1, selections: [{ id: '1', workDir: '   ' }] }),
+  }), updateUrl, service)
+  expect(blankWorkDir.status).toBe(400)
+})
+
+test('delegation snapshot includes workspace context only when review or failed batches exist', async () => {
+  let workspaceCalls = 0
+  let batchState: 'review' | 'launched' = 'launched'
+  const service = {
+    listBatches: async () => [{ id: 'b', state: batchState, sessions: [] }],
+    getModels: async () => [],
+    listModelChanges: async () => [],
+    groupStatus: async () => ({ revision: 1, members: [], messages: [] }),
+    getMemberRuntimes: async () => [],
+    getWorkspaceContext: async () => {
+      workspaceCalls++
+      return { workDir: '/repo', isGitRepo: true, worktrees: [{ path: '/repo', branch: 'main', current: true }] }
+    },
+  } as unknown as SessionCollaborationService
+  const url = new URL('http://localhost/api/session-collaboration/caller/delegation')
+
+  const launchedRes = await handleSessionCollaborationUiApi(new Request(url), url, service)
+  expect(launchedRes.status).toBe(200)
+  expect((await launchedRes.json()).workspace).toBeUndefined()
+  expect(workspaceCalls).toBe(0)
+
+  batchState = 'review'
+  const reviewRes = await handleSessionCollaborationUiApi(new Request(url), url, service)
+  expect(reviewRes.status).toBe(200)
+  expect((await reviewRes.json()).workspace).toEqual({
+    workDir: '/repo',
+    isGitRepo: true,
+    worktrees: [{ path: '/repo', branch: 'main', current: true }],
+  })
+  expect(workspaceCalls).toBe(1)
+})

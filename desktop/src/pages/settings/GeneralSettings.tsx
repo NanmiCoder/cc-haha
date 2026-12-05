@@ -1,5 +1,5 @@
 import { forwardRef, useState, useEffect, useMemo, useRef, type CSSProperties, type ReactNode } from 'react'
-import { AppWindow, Brain, ChevronDown, FolderInput, RotateCw } from 'lucide-react'
+import { AppWindow, Brain, ChevronDown, FolderInput, Palette, RotateCw } from 'lucide-react'
 import {
   useSettingsStore,
   UI_ZOOM_DEFAULT,
@@ -15,6 +15,7 @@ import { useTranslation, type TranslationKey } from '../../i18n'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
 import { AgentTeamsCostDialog } from '@/components/agentTeams/AgentTeamsCostDialog'
 import { Input } from '@/components/ui/Input'
+import { Kbd, KbdGroup } from '@/components/ui/Kbd'
 import { Button, type ButtonProps } from '@/components/ui/Button'
 import { Badge } from '@/components/ui/Badge'
 import { cx } from '@/lib/cx'
@@ -36,6 +37,8 @@ import type { ThemeMode, NetworkProxyMode, WebSearchMode, AppMode, ChatSendBehav
 import type { Locale } from '../../i18n'
 import { useSessionStore } from '../../stores/sessionStore'
 import { useUIStore } from '../../stores/uiStore'
+import { useCustomThemeStore } from '../../stores/customThemeStore'
+import { CustomThemeGallery } from '../../features/themeDiy/CustomThemeGallery'
 import { useOpenTargetStore } from '../../stores/openTargetStore'
 import { isDesktopRuntime } from '../../lib/desktopRuntime'
 import { getDesktopHost } from '../../lib/desktopHost'
@@ -48,7 +51,11 @@ import { ChatAppearanceSettings } from './ChatAppearanceSettings'
 import { DataMigrationSettings } from './DataMigrationSettings'
 import { TabBehaviorSettings } from './TabBehaviorSettings'
 import { LeanModeSettings } from './LeanModeSettings'
+import { CyberRiskInstructionSettings } from './CyberRiskInstructionSettings'
+import { LaunchAtLoginSettings } from './LaunchAtLoginSettings'
 import { PreventSleepSettings } from './PreventSleepSettings'
+import { IdlePowerSettings } from './IdlePowerSettings'
+import { UsageWidgetSettings } from './UsageWidgetSettings'
 import { SettingsHelpTopic } from './SettingsHelpTopic'
 
 /**
@@ -90,8 +97,14 @@ export function GeneralSettings() {
     setEffort,
     thinkingEnabled,
     setThinkingEnabled,
+    fastMode,
+    setFastMode,
     workflowKeywordTriggerEnabled,
     setWorkflowKeywordTriggerEnabled,
+    nextPromptSuggestionsEnabled,
+    setNextPromptSuggestionsEnabled,
+    maxOutputTokensEscalationMode,
+    setMaxOutputTokensEscalationMode,
     agentTeamsEnabled,
     setAgentTeamsEnabled,
     maxConcurrentSubagents,
@@ -145,6 +158,17 @@ export function GeneralSettings() {
   const lightTheme = useUIStore((s) => s.lightTheme)
   const darkTheme = useUIStore((s) => s.darkTheme)
   const setFollowSystemTheme = useUIStore((s) => s.setFollowSystemTheme)
+  const customThemeState = useCustomThemeStore((s) => s.state)
+  const openThemeDiyStudio = useCustomThemeStore((s) => s.openStudio)
+  const selectCustomTheme = useCustomThemeStore((s) => s.selectCustomTheme)
+  const selectBuiltinTheme = useCustomThemeStore((s) => s.selectBuiltinTheme)
+  const loadCustomThemes = useCustomThemeStore((s) => s.loadThemes)
+  const customThemesLoaded = useCustomThemeStore((s) => s.loaded)
+  useEffect(() => {
+    if (!customThemesLoaded) {
+      void loadCustomThemes()
+    }
+  }, [customThemesLoaded, loadCustomThemes])
   const activeSessionId = useSessionStore((s) => s.activeSessionId)
   const sessions = useSessionStore((s) => s.sessions)
   const t = useTranslation()
@@ -156,9 +180,12 @@ export function GeneralSettings() {
   const [notificationPermission, setNotificationPermission] = useState<DesktopNotificationPermission>('default')
   const [notificationActionRunning, setNotificationActionRunning] = useState(false)
   const [autoDreamConfirmOpen, setAutoDreamConfirmOpen] = useState(false)
+  const [promptSuggestionsConfirmOpen, setPromptSuggestionsConfirmOpen] = useState(false)
+  const [promptSuggestionsSaving, setPromptSuggestionsSaving] = useState(false)
   const [autoDreamActionRunning, setAutoDreamActionRunning] = useState(false)
   const [agentTeamsSaving, setAgentTeamsSaving] = useState(false)
   const [agentTeamsNoticeOpen, setAgentTeamsNoticeOpen] = useState(false)
+  const [outputEscalationSaving, setOutputEscalationSaving] = useState(false)
   const [subagentLimitInput, setSubagentLimitInput] = useState(String(maxConcurrentSubagents ?? ''))
   const [subagentLimitSaving, setSubagentLimitSaving] = useState(false)
   const [subagentLimitError, setSubagentLimitError] = useState<string | null>(null)
@@ -337,11 +364,7 @@ export function GeneralSettings() {
 
   const THEMES: Array<{ value: ThemeMode; label: string }> = [
     { value: 'white', label: t('settings.general.appearance.white') },
-    { value: 'paper', label: t('settings.general.appearance.paper') },
-    { value: 'warm-classic', label: t('settings.general.appearance.warmClassic') },
-    { value: 'celadon', label: t('settings.general.appearance.celadon') },
     { value: 'dark', label: t('settings.general.appearance.dark') },
-    { value: 'ink-blue', label: t('settings.general.appearance.inkBlue') },
   ]
   // Split by ground, in the order THEMES already lists them, so the two rows
   // shown while following the system stay consistent with the flat picker.
@@ -443,6 +466,29 @@ export function GeneralSettings() {
       return
     }
     void setAutoDreamEnabled(false)
+  }
+
+  const handlePromptSuggestionsToggle = (enabled: boolean) => {
+    // Each suggestion is an extra model request: explain the cost before saving.
+    if (enabled) {
+      setPromptSuggestionsConfirmOpen(true)
+      return
+    }
+    void setNextPromptSuggestionsEnabled(false).catch(() => {
+      addToast({ type: 'error', message: t('settings.general.promptSuggestionsSaveFailed') })
+    })
+  }
+
+  const confirmPromptSuggestionsEnable = async () => {
+    setPromptSuggestionsSaving(true)
+    try {
+      await setNextPromptSuggestionsEnabled(true)
+      setPromptSuggestionsConfirmOpen(false)
+    } catch {
+      addToast({ type: 'error', message: t('settings.general.promptSuggestionsSaveFailed') })
+    } finally {
+      setPromptSuggestionsSaving(false)
+    }
   }
 
   const confirmAutoDreamEnable = async () => {
@@ -656,6 +702,18 @@ export function GeneralSettings() {
     }
   }
 
+  const handleOutputEscalationChange = async (mode: typeof maxOutputTokensEscalationMode) => {
+    if (outputEscalationSaving || mode === maxOutputTokensEscalationMode) return
+    setOutputEscalationSaving(true)
+    try {
+      await setMaxOutputTokensEscalationMode(mode)
+    } catch {
+      addToast({ type: 'error', message: t('settings.general.maxOutputTokensEscalationSaveFailed') })
+    } finally {
+      setOutputEscalationSaving(false)
+    }
+  }
+
   const handleOutputStyleChange = async (value: string) => {
     try {
       await setOutputStyle(value, outputStyleWorkDir)
@@ -754,25 +812,37 @@ export function GeneralSettings() {
       <span>{t('settings.general.uiZoomShortcutHint')}</span>
       <span className="inline-flex items-center gap-1">
         <span className="text-[var(--color-text-secondary)]">{t('settings.general.uiZoomShortcutMac')}</span>
-        <kbd className="settings-zoom-kbd">⌘</kbd>
-        <kbd className="settings-zoom-kbd">+</kbd>
+        <KbdGroup>
+          <Kbd size="xs">⌘</Kbd>
+          <Kbd size="xs">+</Kbd>
+        </KbdGroup>
         <span>/</span>
-        <kbd className="settings-zoom-kbd">⌘</kbd>
-        <kbd className="settings-zoom-kbd">-</kbd>
+        <KbdGroup>
+          <Kbd size="xs">⌘</Kbd>
+          <Kbd size="xs">-</Kbd>
+        </KbdGroup>
         <span>/</span>
-        <kbd className="settings-zoom-kbd">⌘</kbd>
-        <kbd className="settings-zoom-kbd">0</kbd>
+        <KbdGroup>
+          <Kbd size="xs">⌘</Kbd>
+          <Kbd size="xs">0</Kbd>
+        </KbdGroup>
       </span>
       <span className="inline-flex items-center gap-1">
         <span className="text-[var(--color-text-secondary)]">{t('settings.general.uiZoomShortcutWindows')}</span>
-        <kbd className="settings-zoom-kbd">Ctrl</kbd>
-        <kbd className="settings-zoom-kbd">+</kbd>
+        <KbdGroup>
+          <Kbd size="xs">Ctrl</Kbd>
+          <Kbd size="xs">+</Kbd>
+        </KbdGroup>
         <span>/</span>
-        <kbd className="settings-zoom-kbd">Ctrl</kbd>
-        <kbd className="settings-zoom-kbd">-</kbd>
+        <KbdGroup>
+          <Kbd size="xs">Ctrl</Kbd>
+          <Kbd size="xs">-</Kbd>
+        </KbdGroup>
         <span>/</span>
-        <kbd className="settings-zoom-kbd">Ctrl</kbd>
-        <kbd className="settings-zoom-kbd">0</kbd>
+        <KbdGroup>
+          <Kbd size="xs">Ctrl</Kbd>
+          <Kbd size="xs">0</Kbd>
+        </KbdGroup>
       </span>
       <span>{t('settings.general.uiZoomShortcutResetHint')}</span>
     </div>
@@ -838,7 +908,7 @@ export function GeneralSettings() {
                 setUiZoomDraft(UI_ZOOM_DEFAULT)
                 setUiZoom(UI_ZOOM_DEFAULT)
               }}
-              icon={<RotateCw size={12} strokeWidth={2} aria-hidden="true" />}
+              icon={<RotateCw size={12} strokeWidth={1.75} aria-hidden="true" />}
             >
               100%
             </Button>
@@ -866,9 +936,23 @@ export function GeneralSettings() {
         </div>
       )}
 
-      {/* Theme. The six palettes stay, drawn as cards; following the system
+      {/* Theme palettes, drawn as cards; following the system
           splits them into the ground each OS mode returns to. */}
-      <SettingsSection title={t('settings.general.appearanceTitle')} description={t('settings.general.appearanceDescription')}>
+      <SettingsSection
+        title={t('settings.general.appearanceTitle')}
+        description={t('settings.general.appearanceDescription')}
+        action={
+          <Button
+            size="sm"
+            variant="tonal-outline"
+            data-testid="open-theme-diy-button"
+            icon={<Palette className="h-3.5 w-3.5" strokeWidth={1.75} />}
+            onClick={() => void openThemeDiyStudio()}
+          >
+            {t('themeDiy.entryButton')}
+          </Button>
+        }
+      >
         <SettingsGroup>
           <SettingsBlock className="px-4 py-4">
             {followSystemTheme ? (
@@ -877,46 +961,71 @@ export function GeneralSettings() {
                   <p className="mb-2 text-xs text-[var(--color-text-tertiary)]">
                     {t('settings.general.appearance.lightThemeLabel')}
                   </p>
-                  <div className={`grid grid-cols-4 gap-3 ${THEME_GRID_WIDTH}`}>
+                  <div className={`grid grid-cols-2 gap-3 ${THEME_GRID_WIDTH}`}>
                     {LIGHT_THEMES.map(({ value, label }) => (
                       <ThemeCard
                         key={value}
                         theme={value}
                         label={label}
-                        selected={lightTheme === value}
-                        onSelect={() => void setTheme(value)}
+                        selected={lightTheme === value && !customThemeState.lightCustomThemeId}
+                        onSelect={() => {
+                          void selectBuiltinTheme(value)
+                          void setTheme(value)
+                        }}
                       />
                     ))}
                   </div>
+                  <CustomThemeGallery
+                    groundFilter="light"
+                    selectedThemeId={customThemeState.lightCustomThemeId}
+                    onSelect={(themeId) => void selectCustomTheme(themeId, 'light')}
+                  />
                 </div>
                 <div>
                   <p className="mb-2 text-xs text-[var(--color-text-tertiary)]">
                     {t('settings.general.appearance.darkThemeLabel')}
                   </p>
-                  <div className={`grid grid-cols-4 gap-3 ${THEME_GRID_WIDTH}`}>
+                  <div className={`grid grid-cols-2 gap-3 ${THEME_GRID_WIDTH}`}>
                     {DARK_THEMES.map(({ value, label }) => (
                       <ThemeCard
                         key={value}
                         theme={value}
                         label={label}
-                        selected={darkTheme === value}
-                        onSelect={() => void setTheme(value)}
+                        selected={darkTheme === value && !customThemeState.darkCustomThemeId}
+                        onSelect={() => {
+                          void selectBuiltinTheme(value)
+                          void setTheme(value)
+                        }}
                       />
                     ))}
                   </div>
+                  <CustomThemeGallery
+                    groundFilter="dark"
+                    selectedThemeId={customThemeState.darkCustomThemeId}
+                    onSelect={(themeId) => void selectCustomTheme(themeId, 'dark')}
+                  />
                 </div>
               </div>
             ) : (
-              <div className={`grid grid-cols-3 gap-3.5 ${THEME_GRID_WIDTH}`}>
-                {THEMES.map(({ value, label }) => (
-                  <ThemeCard
-                    key={value}
-                    theme={value}
-                    label={label}
-                    selected={theme === value}
-                    onSelect={() => void setTheme(value)}
-                  />
-                ))}
+              <div>
+                <div className={`grid grid-cols-2 gap-3.5 ${THEME_GRID_WIDTH}`}>
+                  {THEMES.map(({ value, label }) => (
+                    <ThemeCard
+                      key={value}
+                      theme={value}
+                      label={label}
+                      selected={theme === value && !customThemeState.activeCustomThemeId}
+                      onSelect={() => {
+                        void selectBuiltinTheme(value)
+                        void setTheme(value)
+                      }}
+                    />
+                  ))}
+                </div>
+                <CustomThemeGallery
+                  selectedThemeId={customThemeState.activeCustomThemeId}
+                  onSelect={(themeId) => void selectCustomTheme(themeId, 'active')}
+                />
               </div>
             )}
           </SettingsBlock>
@@ -924,7 +1033,10 @@ export function GeneralSettings() {
             title={t('settings.general.appearance.followSystem')}
             description={t('settings.general.appearance.followSystemHint')}
             checked={followSystemTheme}
-            onChange={setFollowSystemTheme}
+            onChange={(checked) => {
+              setFollowSystemTheme(checked)
+              useCustomThemeStore.getState().syncAppliedOverlay()
+            }}
           />
         </SettingsGroup>
       </SettingsSection>
@@ -980,6 +1092,16 @@ export function GeneralSettings() {
               items={CHAT_SEND_BEHAVIORS.map(({ value, label }) => ({ value, label }))}
             />
           </SettingsRow>
+          {/* The touch composer has no Tab key and never asks for suggestions. */}
+          {!isTouchH5Document() && (
+            <SettingsSwitchRow
+              title={t('settings.general.promptSuggestionsEnabled')}
+              description={t('settings.general.promptSuggestionsDescription')}
+              checked={nextPromptSuggestionsEnabled}
+              onChange={handlePromptSuggestionsToggle}
+              disabled={promptSuggestionsSaving}
+            />
+          )}
           <SettingsRow
             title={t('settings.general.defaultPermissionTitle')}
             description={t('settings.general.defaultPermissionHint')}
@@ -1034,15 +1156,25 @@ export function GeneralSettings() {
             checked={thinkingEnabled}
             onChange={(enabled) => void setThinkingEnabled(enabled)}
           />
+          <SettingsSwitchRow
+            title={t('settings.general.fastModeTitle')}
+            description={t('settings.general.fastModeDescription')}
+            checked={fastMode}
+            onChange={(enabled) => {
+              void setFastMode(enabled).catch(() => {
+                addToast({ type: 'error', message: t('slashCmd.fast.saveFailed') })
+              })
+            }}
+          />
           <SettingsRow
             title={t('settings.general.outputStyleTitle')}
             description={selectedOutputStyleDescription || t('settings.general.outputStyleDescription')}
             footer={(
               <div className="space-y-1.5 text-xs leading-[1.5] text-[var(--color-text-tertiary)]">
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <Badge size="sm">{outputStyleScopeLabel}</Badge>
+                  <Badge size="sm" pill={false}>{outputStyleScopeLabel}</Badge>
                   {selectedOutputStyle && (
-                    <Badge size="sm">{getOutputStyleSourceLabel(selectedOutputStyle.source, t)}</Badge>
+                    <Badge size="sm" pill={false}>{getOutputStyleSourceLabel(selectedOutputStyle.source, t)}</Badge>
                   )}
                   <span className="min-w-0">{outputStyleScopeHint}</span>
                 </div>
@@ -1101,6 +1233,7 @@ export function GeneralSettings() {
             </SettingsRow>
           )}
           <LeanModeSettings />
+          <CyberRiskInstructionSettings />
           <SettingsSwitchRow
             title={t('settings.general.workflowKeywordEnabled')}
             description={t('settings.general.workflowKeywordDescription')}
@@ -1125,6 +1258,23 @@ export function GeneralSettings() {
             }}
             disabled={agentTeamsSaving}
           />
+          <SettingsRow
+            title={t('settings.general.maxOutputTokensEscalationTitle')}
+            description={t('settings.general.maxOutputTokensEscalationDescription')}
+            data-testid="max-output-tokens-escalation-setting"
+          >
+            <SegmentedControl
+              label={t('settings.general.maxOutputTokensEscalationTitle')}
+              items={[
+                { value: 'auto', label: t('settings.general.maxOutputTokensEscalationAuto'), disabled: outputEscalationSaving },
+                { value: 'enabled', label: t('settings.general.maxOutputTokensEscalationEnabled'), disabled: outputEscalationSaving },
+                { value: 'disabled', label: t('settings.general.maxOutputTokensEscalationDisabled'), disabled: outputEscalationSaving },
+              ]}
+              value={maxOutputTokensEscalationMode}
+              onChange={(mode) => void handleOutputEscalationChange(mode)}
+              size="sm"
+            />
+          </SettingsRow>
           <SettingsRow
             title={t('settings.general.subagentConcurrencyTitle')}
             description={t('settings.general.subagentConcurrencyDescription')}
@@ -1237,7 +1387,10 @@ export function GeneralSettings() {
         </SettingsGroup>
       </SettingsSection>
 
+      <UsageWidgetSettings />
+      <LaunchAtLoginSettings />
       <PreventSleepSettings />
+      <IdlePowerSettings />
 
       <SettingsSection title={t('settings.general.networkTitle')} description={t('settings.general.networkDescription')}>
         <SettingsGroup>
@@ -1725,6 +1878,24 @@ export function GeneralSettings() {
         loading={modeActionRunning}
       />
       <ConfirmDialog
+        open={promptSuggestionsConfirmOpen}
+        onClose={() => {
+          if (!promptSuggestionsSaving) setPromptSuggestionsConfirmOpen(false)
+        }}
+        onConfirm={() => void confirmPromptSuggestionsEnable()}
+        title={t('settings.general.promptSuggestionsConfirmTitle')}
+        body={(
+          <div className="space-y-2">
+            <p>{t('settings.general.promptSuggestionsConfirmHow')}</p>
+            <p>{t('settings.general.promptSuggestionsConfirmTokenCost')}</p>
+          </div>
+        )}
+        confirmLabel={t('settings.general.promptSuggestionsConfirmEnable')}
+        cancelLabel={t('common.cancel')}
+        confirmVariant="primary"
+        loading={promptSuggestionsSaving}
+      />
+      <ConfirmDialog
         open={autoDreamConfirmOpen}
         onClose={() => {
           if (!autoDreamActionRunning) setAutoDreamConfirmOpen(false)
@@ -1824,7 +1995,7 @@ function ThemeCard({ theme, label, selected, onSelect }: {
       type="button"
       aria-pressed={selected}
       onClick={onSelect}
-      className="group grid min-w-0 justify-items-center gap-2 rounded-[var(--radius-md)] text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--color-surface-container-lowest)]"
+      className="group grid min-w-0 justify-items-center gap-2 rounded-[var(--radius-md)] text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--color-surface-container)]"
     >
       <span
         aria-hidden="true"

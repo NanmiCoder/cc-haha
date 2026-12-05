@@ -4,6 +4,7 @@ import { router } from 'expo-router'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { Text } from '../ui/Text'
 import { useApp, useConnection } from '../state/AppContext'
+import { useAndroidUpdate } from '../state/AndroidUpdateContext'
 import { useDashboard } from '../state/DashboardContext'
 import { isH5, reconnectH5 } from '../state/h5'
 import { groupDashboard, type DashboardRow } from '../core/dashboard'
@@ -44,7 +45,8 @@ export default function Home() {
   const colors = useColors()
   const insets = useSafeAreaInsets()
   const { ready, error: storageError } = useApp()
-  const { host, error: credentialError } = useConnection()
+  const { viewModel: updateViewModel } = useAndroidUpdate()
+  const { host, error: credentialError, credentialIssue } = useConnection()
   const { snapshot, loading, fresh, error, failure, refresh } = useDashboard()
   const [searching, setSearching] = useState(false)
   // 状态筛选、项目展开都只在内存里，并且跟着电脑走：换电脑后回到默认。
@@ -57,7 +59,7 @@ export default function Home() {
   const mine = view && view.hostId === host?.id ? view : null
   const expanded = useMemo(() => mine?.expanded ?? {}, [mine])
   const shown = useMemo(() => mine?.shown ?? {}, [mine])
-  const link = hostLink({ host, fresh, failure, credentialError })
+  const link = hostLink({ host, fresh, failure, credentialError, credentialIssue })
   // 电脑卡状态行的模型名 / 配对到期：只在电脑连得上时读。
   const cardInfo = useHostCardInfo(link === 'online' || link === 'slow')
 
@@ -163,7 +165,21 @@ export default function Home() {
           >
             <Icon name="search" size={20} color={colors.ink} strokeWidth={2} />
           </FloatButton>
-          <FloatButton label="设置" onPress={() => router.push('/settings')}>
+          <FloatButton
+            label={
+              updateViewModel?.homeDot
+                ? `设置${updateViewModel.homeDot.accessibilitySuffix}`
+                : '设置'
+            }
+            dotColor={
+              updateViewModel?.homeDot
+                ? updateViewModel.homeDot.tone === 'ok'
+                  ? colors.ok
+                  : colors.run
+                : undefined
+            }
+            onPress={() => router.push('/settings')}
+          >
             <Icon name="settings" size={21} color={colors.ink} strokeWidth={1.9} />
           </FloatButton>
         </View>
@@ -204,7 +220,7 @@ export default function Home() {
           ) : (
             <>
               <InlineError
-                text={storageError || (link === 'failed' ? error : '')}
+                text={storageError || credentialError || (link === 'failed' ? error : '')}
                 style={{ marginBottom: 12 }}
               />
               {disconnected ? (

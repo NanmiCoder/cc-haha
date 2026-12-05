@@ -149,15 +149,19 @@ To work in parallel, ask: “Create two independent sessions: one to review the 
 
 | Tool | Purpose |
 |---|---|
-| `ListSessions` | Find existing sessions |
+| `ListSessions` | Find existing sessions and see their `state`; sessions without a tracked collaboration state appear as `idle` |
 | `ReadSession` | Read conversation content in pages |
 | `CreateSession` | Create an independent session and assign work |
-| `SendSessionMessage` | Send a message to another session |
-| `WaitSessions` | Wait for task status changes |
+| `SendSessionMessage` | Send a message to another session and get the delivery `status` and the recipient's `targetState` |
+| `WaitSessions` | Wait for session or message delivery changes |
 
-New sessions appear in the session list and can be opened for direct follow-up. The collaboration panel shows members and messages, with links to each conversation. Queued, accepted, and consumed messages represent delivery stages, not successful task completion.
+A session that has finished its previous turn (`completed`) can start a new background turn from a peer message without being opened, as long as it is not paused and a slot is available. A peer message cannot wake a stopped session (`stopped`); new messages stay queued. Opening the session does not resume it. Send a new user message to let it process the queue.
 
-Each collaboration group runs up to three worker sessions at a time; additional workers wait in the queue. The coordinating session does not count toward those three slots. Manual messages to queued workers follow the same limit: when all slots are occupied, the app asks you to retry later and keeps the original assignment queued. New workers in Git projects use separate worktrees. Outside Git, they use the specified directory, so simultaneous edits to the same file still need coordination. Include necessary background in each task prompt: new workers do not automatically inherit the coordinator’s full history.
+`queued` means the message is pending; `accepted` means it was admitted for dispatch to the runtime. Neither means the recipient has read it. If the target is not paused, you can usually pass the receipt's `revision` as `afterRevision` to `WaitSessions` and check by message ID for a change to `consumed` (the input reached the recipient's turn). That still does not mean the task is complete. The collaboration panel also shows message and member states, with links to each conversation.
+
+If all three worker slots in the group are occupied, the sender holds one of those slots, and a message to a `completed` session is still `queued`, end the sender's current turn to free a slot so the message can be delivered. Repeated calls to `WaitSessions` do not free a slot, even if no `capacity_blocked` hint appears.
+
+Each collaboration group runs up to three worker sessions at a time; additional workers wait in the queue. The coordinating session does not count toward those three slots. Manual messages to queued workers follow the same limit: when all slots are occupied, the app asks you to retry later and keeps the original assignment queued. New workers reuse the current or specified working directory (including an existing Git worktree) by default; in the delegation review dialog you can pick another existing worktree per task or choose **New temporary worktree** when parallel file edits need isolation, and the app shows a non-blocking notice whenever multiple sessions share the same directory. Include necessary background in each task prompt: new workers do not automatically inherit the coordinator’s full history.
 
 **Stop group** cancels unconsumed messages and queued assignments, stops the whole group, and prevents completion reports from waking it automatically. To continue a member, open its session and send a new user message; this does not resume the entire group. The ordinary Stop button stops only the current session. Each session still applies its own permissions, and a peer message cannot grant approval on your behalf.
 

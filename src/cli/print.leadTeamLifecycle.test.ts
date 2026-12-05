@@ -1,4 +1,4 @@
-import { afterAll, beforeEach, expect, mock, test } from 'bun:test'
+import { afterAll, beforeEach, expect, mock, spyOn, test } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -20,6 +20,7 @@ const CREATED_AT = 1_790_000_000_000
 
 // Each lead turn records its prompt instead of calling a model.
 const prompts: Array<{ text: string; isMeta?: boolean }> = []
+let onPrompt: ((text: string) => void) | undefined
 const queryEngine = await import('../QueryEngine.js')
 const originalQueryEngine = { ...queryEngine }
 mock.module('../QueryEngine.js', () => ({
@@ -32,6 +33,7 @@ mock.module('../QueryEngine.js', () => ({
           : JSON.stringify(params.prompt),
       isMeta: params.isMeta,
     })
+    onPrompt?.(prompts[prompts.length - 1]!.text)
   },
 }))
 
@@ -39,12 +41,14 @@ const { __runHeadlessStreamingForTests, TEAM_FINISHED_SETTLE_MS } = await import
 const { StructuredIO } = await import('./structuredIO.js')
 const { Stream } = await import('../utils/stream.js')
 const { getDefaultAppState } = await import('../state/AppStateStore.js')
-const { clearCommandQueue } = await import('../utils/messageQueueManager.js')
-const { setIsInteractive, getIsInteractive } = await import(
+const commandQueue = await import('../utils/messageQueueManager.js')
+const { clearCommandQueue } = commandQueue
+const { getSessionId, setIsInteractive, getIsInteractive } = await import(
   '../bootstrap/state.js'
 )
 const mailbox = await import('../utils/teammateMailbox.js')
-const { writeTeamFileAsync } = await import('../utils/swarm/teamHelpers.js')
+const { readTeamFile, writeTeamFileAsync } = await import('../utils/swarm/teamHelpers.js')
+const { ensureTeamRuntimeControl, teamControlIdentity } = await import('../utils/swarm/teamRuntimeControlStore.js')
 const tasks = await import('../utils/tasks.js')
 
 const wasInteractive = getIsInteractive()
@@ -62,6 +66,7 @@ afterAll(() => {
 
 beforeEach(() => {
   prompts.length = 0
+  onPrompt = undefined
   clearCommandQueue()
 })
 
@@ -88,12 +93,13 @@ async function finishedTeam(team: string): Promise<void> {
 async function setWorker(
   team: string,
   worker: { isActive: boolean; terminated?: boolean },
+  leadSessionId = 'lead-session',
 ): Promise<void> {
   await writeTeamFileAsync(team, {
     name: team,
     createdAt: CREATED_AT,
     leadAgentId: `team-lead@${team}`,
-    leadSessionId: 'lead-session',
+    leadSessionId,
     reviewRequired: true,
     members: [
       { agentId: `team-lead@${team}`, name: 'team-lead', joinedAt: CREATED_AT, tmuxPaneId: '', cwd: home, subscriptions: [] },
@@ -102,13 +108,13 @@ async function setWorker(
   })
 }
 
-function startLead(team: string) {
+function startLead(team: string, hasContext = true) {
   const leadId = `team-lead@${team}`
   const workerId = `worker@${team}`
   const defaults = getDefaultAppState()
   let state = {
     ...defaults,
-    teamContext: {
+    teamContext: hasContext ? {
       teamName: team,
       teamFilePath: join(home, 'teams', team, 'config.json'),
       leadAgentId: leadId,
@@ -116,7 +122,7 @@ function startLead(team: string) {
         [leadId]: { name: 'team-lead' },
         [workerId]: { name: 'worker' },
       },
-    },
+    } : undefined,
   } as unknown as typeof defaults
   const input = new Stream<string>()
   const responses = new Set<string>()
@@ -146,6 +152,7 @@ function startLead(team: string) {
   const send = (message: unknown) => input.enqueue(`${JSON.stringify(message)}\n`)
   return {
     say: (content: string) => send({ type: 'user', message: { role: 'user', content } }),
+    endInput: () => input.done(),
     teamName: () => state.teamContext?.teamName,
     async control(subtype: string, fields: Record<string, unknown> = {}) {
       const id = `${subtype}-${Math.random()}`
@@ -171,6 +178,154 @@ async function until(done: () => boolean, ms = 10_000): Promise<void> {
 
 const reminders = () =>
   prompts.filter(prompt => prompt.text.includes('Every task on the shared task list'))
+
+test('restoring a running team wakes an idle lead and delivers its backlog in separate turns', async () => {
+  const team = 'restored-lead-mail'
+  await setWorker(team, { isActive: true }, getSessionId())
+  await ensureTeamRuntimeControl(team, teamControlIdentity(readTeamFile(team)!), 'test-owner', { approvedLaunch: true })
+  const reports = ['first', 'second'].map(label => `${label}: ${'x'.repeat(25_000)}`)
+  for (const text of reports) {
+    expect(await mailbox.writeToMailbox('team-lead', {
+      from: 'worker', text, timestamp: new Date().toISOString(),
+    }, team)).toBe(true)
+  }
+
+  const lead = startLead(team, false)
+  try {
+    await lead.control('team_runtime_snapshot', { team_name: team, created_at: CREATED_AT })
+    await until(() => prompts.length >= reports.length)
+    expect(prompts.map(prompt => prompt.text)).toEqual(reports.map(text =>
+      `<teammate-message teammate_id="worker">\n${text}\n</teammate-message>`,
+    ))
+    expect(await mailbox.readUnreadMessages('team-lead', team)).toEqual([])
+  } finally {
+    await lead.close()
+  }
+}, 15_000)
+
+test('restoring a paused team keeps unread mail held without waking the idle lead', async () => {
+  const team = 'restored-paused-lead-mail'
+  await setWorker(team, { isActive: true }, getSessionId())
+  const control = await ensureTeamRuntimeControl(team, teamControlIdentity(readTeamFile(team)!), 'test-owner', { approvedLaunch: false })
+  expect(control.status).toBe('paused')
+  expect(await mailbox.writeToMailbox('team-lead', {
+    from: 'worker', text: 'held report', timestamp: new Date().toISOString(),
+  }, team)).toBe(true)
+
+  const lead = startLead(team, false)
+  try {
+    await lead.control('team_runtime_snapshot', { team_name: team, created_at: CREATED_AT })
+    await Bun.sleep(600)
+    expect(prompts).toEqual([])
+    expect((await mailbox.readUnreadMessages('team-lead', team)).map(m => m.text)).toEqual(['held report'])
+  } finally {
+    await lead.close()
+  }
+}, 15_000)
+
+test('a user message arriving while claimed mail prepares a turn preempts the mail and returns it to the inbox', async () => {
+  const team = 'preempted-lead-mail'
+  await setWorker(team, { isActive: true }, getSessionId())
+  await ensureTeamRuntimeControl(team, teamControlIdentity(readTeamFile(team)!), 'test-owner', { approvedLaunch: true })
+  expect(await mailbox.writeToMailbox('team-lead', {
+    from: 'worker', text: 'deferred report', timestamp: new Date().toISOString(),
+  }, team)).toBe(true)
+
+  const lead = startLead(team, false)
+  const realClaim = mailbox.claimMailboxMessages
+  let preempted = false
+  const claim = spyOn(mailbox, 'claimMailboxMessages').mockImplementation(async (...args: Parameters<typeof realClaim>) => {
+    const claimed = await realClaim(...args)
+    if (!preempted && claimed && claimed.length > 0) {
+      preempted = true
+      // Enqueue a user turn right as run(leadMail) is about to prepare its turn.
+      queueMicrotask(() => lead.say('user goes first'))
+    }
+    return claimed
+  })
+  try {
+    await lead.control('team_runtime_snapshot', { team_name: team, created_at: CREATED_AT })
+    await until(() => prompts.length >= 2)
+    expect(prompts.map(prompt => prompt.text)).toEqual([
+      'user goes first',
+      '<teammate-message teammate_id="worker">\ndeferred report\n</teammate-message>',
+    ])
+    expect(await mailbox.readUnreadMessages('team-lead', team)).toEqual([])
+  } finally {
+    claim.mockRestore()
+    await lead.close()
+  }
+}, 15_000)
+
+test('a mailbox poll released after its lead closes cannot enqueue another turn', async () => {
+  const team = 'closed-lead-poll'
+  await finishedTeam(team)
+  let releaseRead!: () => void
+  let readStarted!: () => void
+  const started = new Promise<void>(resolve => { readStarted = resolve })
+  const released = new Promise<void>(resolve => { releaseRead = resolve })
+  const realRead = mailbox.readUnreadMessages
+  let held = false
+  const read = spyOn(mailbox, 'readUnreadMessages').mockImplementation(async (...args: Parameters<typeof realRead>) => {
+    if (args[1] === team && !held) {
+      held = true
+      readStarted()
+      await released
+      return []
+    }
+    return realRead(...args)
+  })
+  const lead = startLead(team)
+  let closed = false
+  let unsubscribe: (() => void) | undefined
+  try {
+    lead.say('prior turn')
+    await Promise.race([started, Bun.sleep(3000).then(() => { throw new Error('mailbox read did not start') })])
+    await lead.close()
+    closed = true
+    prompts.length = 0
+    clearCommandQueue()
+    const enqueued: unknown[] = []
+    unsubscribe = commandQueue.subscribeToCommandQueue(() => {
+      enqueued.push(...commandQueue.getCommandQueue().map(command => command.value))
+    })
+    releaseRead()
+    // Drain the released read's continuations. The subscriber observes even a
+    // stale command that run() immediately consumes from the global queue.
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(enqueued).toEqual([])
+    expect(prompts).toEqual([])
+  } finally {
+    releaseRead()
+    read.mockRestore()
+    unsubscribe?.()
+    if (!closed) await lead.close()
+    clearCommandQueue()
+  }
+}, 10_000)
+
+test('closing input during a turn still lets the lead shut down its team', async () => {
+  const team = 'input-closed-team'
+  await finishedTeam(team)
+  const lead = startLead(team)
+  let closed: Promise<void> | undefined
+  onPrompt = text => {
+    if (text === 'finish the team') lead.endInput()
+    else if (text.includes('Shut down your team and prepare your final response')) closed = lead.close()
+  }
+  try {
+    lead.say('finish the team')
+    await until(() => closed !== undefined)
+    await closed
+    expect(prompts.map(prompt => prompt.text)).toHaveLength(2)
+    expect(prompts[0]!.text).toBe('finish the team')
+    expect(prompts[1]!.isMeta).toBe(true)
+    expect(prompts[1]!.text).toContain('Shut down your team and prepare your final response')
+  } finally {
+    onPrompt = undefined
+    await lead.close()
+  }
+}, 10_000)
 
 test('a lead that stops after its members approve the shutdown is reminded again, to delete the team', async () => {
   const team = 'finished-team'

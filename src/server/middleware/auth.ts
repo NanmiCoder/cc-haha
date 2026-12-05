@@ -5,10 +5,19 @@
  * 验证请求头中的 Authorization: Bearer <key> 与 .env 中的 ANTHROPIC_API_KEY 是否匹配。
  */
 
+import { timingSafeEqual } from 'node:crypto'
 import { H5AccessService } from '../services/h5AccessService.js'
 import { isLocalAccessAuthorized } from '../localAccessAuth.js'
+import { isRemoteDesktopAuthorized } from '../services/serverAdminAuthService.js'
+import { getActiveServerMode } from '../services/serverRuntimeMode.js'
 
 type AuthResult = { valid: boolean; error?: string }
+
+function safeTokenEquals(actual: string, expected: string): boolean {
+  const actualBuf = Buffer.from(actual, 'utf8')
+  const expectedBuf = Buffer.from(expected, 'utf8')
+  return actualBuf.length === expectedBuf.length && timingSafeEqual(actualBuf, expectedBuf)
+}
 
 function parseBearerToken(authHeader: string | null): AuthResult & { token?: string } {
   if (!authHeader) {
@@ -35,7 +44,7 @@ export function validateAuth(req: Request): AuthResult {
     return { valid: false, error: 'Server ANTHROPIC_API_KEY not configured' }
   }
 
-  if (parsedAuth.token !== apiKey) {
+  if (!safeTokenEquals(parsedAuth.token, apiKey)) {
     return { valid: false, error: 'Invalid API key' }
   }
 
@@ -53,9 +62,17 @@ export async function validateRequestAuth(
     return { valid: true }
   }
 
-  const anthropicAuth = validateAuth(req)
-  if (anthropicAuth.valid) {
-    return anthropicAuth
+  if (await isRemoteDesktopAuthorized(req, tokenOverride)) {
+    return { valid: true }
+  }
+
+  const isStandaloneRemote = getActiveServerMode() === 'remote'
+  let anthropicAuth: AuthResult | null = null
+  if (!isStandaloneRemote) {
+    anthropicAuth = validateAuth(req)
+    if (anthropicAuth.valid) {
+      return anthropicAuth
+    }
   }
 
   const parsedAuth = parseBearerToken(req.headers.get('Authorization'))
@@ -65,10 +82,20 @@ export async function validateRequestAuth(
     if (await h5AccessService.validateToken(h5Token)) {
       return { valid: true }
     }
-    return { valid: false, error: 'Invalid H5 access token' }
+    return {
+      valid: false,
+      error: isStandaloneRemote ? 'Invalid server access token' : 'Invalid H5 access token',
+    }
   }
 
-  return anthropicAuth
+  if (isStandaloneRemote) {
+    return {
+      valid: false,
+      error: parsedAuth.error ?? 'Missing Authorization header',
+    }
+  }
+
+  return anthropicAuth!
 }
 
 export async function requireAuth(req: Request, tokenOverride?: string | null): Promise<Response | null> {

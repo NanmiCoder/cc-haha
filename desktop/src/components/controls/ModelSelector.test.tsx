@@ -26,6 +26,9 @@ import { useSessionRuntimeStore } from '../../stores/sessionRuntimeStore'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { useTabStore, SETTINGS_TAB_ID } from '../../stores/tabStore'
 import { useUIStore } from '../../stores/uiStore'
+import { useMagpieStore } from '../../stores/magpieStore'
+import { providersApi } from '../../api/providers'
+import { modelsApi } from '../../api/models'
 import { useSessionStore } from '@/stores/sessionStore'
 import { OPENAI_OFFICIAL_PROVIDER_ID } from '../../constants/openaiOfficialProvider'
 import type { ModelInfo } from '../../types/settings'
@@ -56,6 +59,8 @@ afterEach(() => {
   useHahaDeepSeekOAuthStore.setState(useHahaDeepSeekOAuthStore.getInitialState(), true)
   useTabStore.setState(useTabStore.getInitialState(), true)
   useUIStore.setState(useUIStore.getInitialState(), true)
+  useMagpieStore.setState(useMagpieStore.getInitialState(), true)
+  vi.restoreAllMocks()
 })
 
 beforeEach(() => {
@@ -66,6 +71,41 @@ beforeEach(() => {
 })
 
 describe('ModelSelector', () => {
+  it('lists every model Magpie serves on the Magpie provider, not only its mapped slots', async () => {
+    useSettingsStore.setState({ locale: 'en' })
+    const magpieState = {
+      status: { installed: true, running: true, baseUrl: 'http://127.0.0.1:3425' },
+      models: [
+        { id: 'kimi/kimi-k3', runtimeId: 'kimi/kimi-k3', displayName: 'Kimi K3', provider: 'kimi', isGroup: false, contextWindow: 262_144, reasoningEfforts: ['high'] },
+        { id: 'deepseek/deepseek-v4-pro', runtimeId: 'deepseek/deepseek-v4-pro', displayName: 'DeepSeek V4 Pro', provider: 'deepseek', isGroup: false, contextWindow: 1_000_000, reasoningEfforts: [] },
+        { id: 'ollama/qwen3.6:27b', runtimeId: 'ollama/qwen3.6:27b', displayName: 'Qwen3.6 27B', provider: 'ollama', isGroup: false, reasoningEfforts: [] },
+      ],
+    }
+    // Opening the picker reads the catalog again.
+    const refresh = vi.spyOn(providersApi, 'magpie').mockResolvedValue(magpieState)
+    useMagpieStore.setState({ state: magpieState })
+    useProviderStore.setState({
+      activeId: 'magpie-1', hasLoadedProviders: true, isLoading: false,
+      providers: [{
+        id: 'magpie-1', presetId: 'magpie', name: 'Magpie',
+        apiFormat: 'anthropic', apiKey: '', baseUrl: 'http://127.0.0.1:3425',
+        models: { main: 'kimi/kimi-k3', haiku: 'kimi/kimi-k3', sonnet: 'kimi/kimi-k3', opus: 'kimi/kimi-k3' },
+      }],
+    })
+    const runtimeChange = vi.fn()
+    render(<ModelSelector runtimeKey="__draft__" onRuntimeSelectionChange={runtimeChange} />)
+    await clickByRole(/, Magpie$/)
+
+    expect(refresh).toHaveBeenCalled()
+    const dropdown = within(screen.getByTestId('model-selector-dropdown'))
+    expect(dropdown.getByRole('button', { name: /deepseek\/deepseek-v4-pro/ })).toHaveTextContent('DeepSeek V4 Pro · Context 1M')
+    expect(dropdown.getByRole('button', { name: /ollama\/qwen3.6:27b/ })).toHaveTextContent('Qwen3.6 27B · Context unknown')
+    fireEvent.click(dropdown.getByRole('button', { name: /deepseek\/deepseek-v4-pro/ }))
+    expect(runtimeChange).toHaveBeenLastCalledWith(expect.objectContaining({
+      providerId: 'magpie-1', modelId: 'deepseek/deepseek-v4-pro',
+    }))
+  })
+
   it('shows the configured default for an opened session whose saved provider was removed', () => {
     useSettingsStore.setState({ locale: 'en', effortLevel: 'high' })
     useProviderStore.setState({
@@ -740,9 +780,9 @@ describe('ModelSelector', () => {
       .getAllByRole('button', { name: /deepseek-v4-pro/i })
       .find((button) => button.textContent?.includes('Sonnet Model'))
     expect(configuredOption).toBeDefined()
-    // 「素」 menu selection: the hover fill at rest plus the terracotta check.
+    // V6C menu selection: raised glass row highlight plus the terracotta check.
     expect(configuredOption).toHaveAttribute('aria-current', 'true')
-    expect(configuredOption?.className).toContain('bg-[var(--color-surface-hover)]')
+    expect(configuredOption?.className).toContain('v6c-row-highlight')
     expect(configuredOption?.querySelector('svg.lucide-check')).toHaveClass('text-[var(--color-brand)]')
   })
 
@@ -771,8 +811,8 @@ describe('ModelSelector', () => {
     // The ring traces `border-radius`. Each half is rounded on one side only,
     // so without this the focused half drew a box that was round down one edge
     // and square down the other.
-    expect(modelHalf).toHaveClass('rounded-l-[var(--radius-sm)]', 'focus-visible:rounded-[var(--radius-sm)]')
-    expect(effortHalf).toHaveClass('rounded-r-[var(--radius-sm)]', 'focus-visible:rounded-[var(--radius-sm)]')
+    expect(modelHalf).toHaveClass('rounded-l-[var(--radius-control)]', 'focus-visible:rounded-[var(--radius-control)]')
+    expect(effortHalf).toHaveClass('rounded-r-[var(--radius-control)]', 'focus-visible:rounded-[var(--radius-control)]')
   })
 
   // On the phone composer this control sits between two 44px buttons and opens
@@ -1229,13 +1269,43 @@ describe('ModelSelector', () => {
     expect(setSessionRuntime).toHaveBeenLastCalledWith('fast-session', expect.objectContaining({ openAIFastMode: false }))
   })
 
-  it('never offers the OAuth Fast switch for Claude Official or API-key providers', async () => {
-    useSettingsStore.setState({ locale: 'en', effortLevel: 'high' })
-    useProviderStore.setState({ providers: [], activeId: null, hasLoadedProviders: true })
+  it('offers Claude Fast mode (not OAuth openAIFastMode) for Claude Official and never offers Fast for non-Claude API-key providers', async () => {
+    const setFastMode = vi.fn().mockResolvedValue(undefined)
+    useSettingsStore.setState({ locale: 'en', effortLevel: 'high', fastMode: false, setFastMode })
+    useProviderStore.setState({
+      providers: [{
+        id: 'kimi', presetId: 'kimi', name: 'Kimi', apiFormat: 'anthropic',
+        apiKey: 'fixture', baseUrl: 'http://127.0.0.1:1',
+        models: { main: 'kimi-k2.5', haiku: '', sonnet: '', opus: '' },
+      }],
+      activeId: null,
+      hasLoadedProviders: true,
+    })
     useSessionRuntimeStore.getState().setSelection('claude-session', {
       providerId: null, modelId: 'claude-opus-4-8', effortLevel: 'high',
     })
-    render(<ModelSelector runtimeKey="claude-session" />)
+    const { rerender } = render(<ModelSelector runtimeKey="claude-session" />)
+    const fastToggle = screen.getByTestId('claude-fast-mode-toggle')
+    expect(fastToggle).toHaveClass('hover:bg-[var(--color-surface-hover)]', 'rounded-[var(--radius-sm)]')
+    expect(fastToggle).not.toHaveClass('hover:bg-[var(--color-surface-container)]')
+
+    Object.assign(runtimeMocks, { isMobileViewport: true, isDesktopRuntime: false })
+    rerender(<ModelSelector runtimeKey="claude-session" />)
+    expect(screen.getByTestId('claude-fast-mode-toggle')).toHaveClass('rounded-[var(--radius-control)]')
+    Object.assign(runtimeMocks, { isMobileViewport: false, isDesktopRuntime: false })
+    rerender(<ModelSelector runtimeKey="claude-session" />)
+
+    await clickByRole('Effort: High')
+    const claudeFastSwitch = screen.getByRole('switch', { name: 'Fast mode' })
+    expect(claudeFastSwitch).not.toBeDisabled()
+    fireEvent.click(claudeFastSwitch)
+    expect(setFastMode).toHaveBeenCalledWith(true)
+    expect(useSessionRuntimeStore.getState().selections['claude-session']?.openAIFastMode).toBeUndefined()
+
+    useSessionRuntimeStore.getState().setSelection('kimi-session', {
+      providerId: 'kimi', modelId: 'kimi-k2.5', effortLevel: 'high',
+    })
+    rerender(<ModelSelector runtimeKey="kimi-session" />)
     await clickByRole('Effort: High')
     expect(screen.queryByRole('switch', { name: 'Fast mode' })).not.toBeInTheDocument()
   })
@@ -1850,5 +1920,617 @@ describe('controlled runtime pickers outside the composer', () => {
     expect(within(picker).queryByText('Claude Official')).not.toBeInTheDocument()
     fireEvent.click(within(picker).getByRole('button', { name: /^opus/ }))
     expect(onRuntimeSelectionChange).toHaveBeenCalledWith(expect.objectContaining({ providerId: '__session__', modelId: 'opus' }))
+  })
+
+  it('keeps the frosted-glass model dropdown focused on model selection while effort stays in its standalone popover', async () => {
+    useSettingsStore.setState({ locale: 'en', effortLevel: 'high' })
+    useHahaOAuthStore.setState({ status: { loggedIn: true } as never })
+    useSessionRuntimeStore.getState().setSelection('session-docked', {
+      providerId: null,
+      modelId: 'claude-opus-4-8',
+      effortLevel: 'high',
+    })
+    render(<ModelSelector runtimeKey="session-docked" />)
+
+    await clickByRole('Opus 4.8, Claude Official')
+    const dropdown = screen.getByTestId('model-selector-dropdown')
+    expect(dropdown).toHaveClass('dropdown-glass', 'popover-motion', 'rounded-[var(--radius-xl)]')
+    expect(within(dropdown).queryByTestId('model-selector-docked-controls')).not.toBeInTheDocument()
+    expect(within(dropdown).queryByTestId('model-selector-permissions-shortcut')).not.toBeInTheDocument()
+
+    // Effort adjustment lives exclusively in the standalone ReasoningEffortPopover.
+    await clickByRole('Effort: High')
+    expect(screen.queryByTestId('model-selector-dropdown')).not.toBeInTheDocument()
+    const popover = screen.getByTestId('reasoning-effort-popover')
+    expect(popover).toBeInTheDocument()
+    const slider = within(popover).getByRole('slider')
+    fireEvent.keyDown(slider, { key: 'End' })
+    expect(useSessionRuntimeStore.getState().selections['session-docked']?.effortLevel).toBe('max')
+  })
+
+  it('isolates Antigravity models and thinking levels when locked to antigravity-acp and never mixes them into cc-haha', async () => {
+    useSettingsStore.setState({ locale: 'en' })
+    useHahaOAuthStore.setState({ status: { loggedIn: true } as never })
+    const discoverMock = vi.fn(async () => ({
+      id: 'antigravity-acp' as const,
+      kind: 'acp' as const,
+      status: 'ready' as const,
+      models: [
+        { id: 'gemini-3.8-pro', name: 'Gemini 3.8 Pro', supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh'] as ('low' | 'medium' | 'high' | 'xhigh')[], defaultReasoningEffort: 'high' as const },
+        { id: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash', supportedReasoningEfforts: ['low', 'medium', 'high'] as ('low' | 'medium' | 'high')[], defaultReasoningEffort: 'medium' as const },
+      ],
+      currentModelId: 'gemini-3.8-pro',
+    }))
+    useProviderStore.setState({
+      providers: [],
+      activeId: null,
+      hasLoadedProviders: true,
+      antigravity: {
+        id: 'antigravity-acp',
+        kind: 'acp',
+        status: 'ready',
+        models: [
+          { id: 'gemini-3.8-pro', name: 'Gemini 3.8 Pro', supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh'], defaultReasoningEffort: 'high' },
+          { id: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash', supportedReasoningEfforts: ['low', 'medium', 'high'], defaultReasoningEffort: 'medium' },
+        ],
+        currentModelId: 'gemini-3.8-pro',
+      },
+      discoverAntigravity: discoverMock,
+    })
+
+    // In cc-haha mode (not locked to antigravity-acp), Antigravity models are never mixed in.
+    const { unmount } = render(<ModelSelector runtimeKey="__draft__" />)
+    await clickByRole(/Claude Official/)
+    expect(screen.getByTestId('model-selector-dropdown')).not.toHaveTextContent('Gemini 3.8 Pro')
+    unmount()
+
+    // In Antigravity locked mode, ONLY Antigravity models appear and Thinking Level remains editable.
+    useSessionRuntimeStore.getState().setSelection('ag-session', {
+      providerId: 'antigravity-acp',
+      modelId: 'gemini-3.8-pro',
+      effortLevel: 'high',
+    })
+    const onRuntimeSelectionChange = vi.fn()
+    render(
+      <ModelSelector
+        runtimeKey="ag-session"
+        lockedProviderId="antigravity-acp"
+        onRuntimeSelectionChange={onRuntimeSelectionChange}
+      />,
+    )
+
+    await clickByRole('Gemini 3.8 Pro, Antigravity')
+    const dropdown = within(screen.getByTestId('model-selector-dropdown'))
+    expect(dropdown.getByRole('button', { name: /Gemini 3\.8 Pro/ })).toBeInTheDocument()
+    expect(dropdown.getByRole('button', { name: /Gemini 3\.8 Flash/ })).toBeInTheDocument()
+    expect(screen.getByTestId('model-selector-dropdown')).not.toHaveTextContent('Claude Official')
+
+    // Thinking level popover is enabled even though lockedProviderId is set.
+    await clickByRole(/High/)
+    const effortPopover = screen.getByTestId('reasoning-effort-popover')
+    const stops = within(effortPopover).getAllByTestId('reasoning-effort-stop')
+    expect(stops.map((el) => el.textContent)).toEqual(['Low', 'Medium', 'High', 'X-High'])
+    fireEvent.keyDown(within(effortPopover).getByRole('slider'), { key: 'End' })
+    expect(onRuntimeSelectionChange).toHaveBeenLastCalledWith({
+      providerId: 'antigravity-acp',
+      modelId: 'gemini-3.8-pro',
+      effortLevel: 'xhigh',
+    })
+
+    // Switching model stays inside Antigravity.
+    await clickByRole('Gemini 3.8 Pro, Antigravity')
+    fireEvent.click(within(screen.getByTestId('model-selector-dropdown')).getByRole('button', { name: /Gemini 3\.8 Flash/ }))
+    expect(onRuntimeSelectionChange).toHaveBeenLastCalledWith({
+      providerId: 'antigravity-acp',
+      modelId: 'gemini-3.8-flash',
+      effortLevel: 'medium',
+    })
+  })
+
+  it('auto-discovers Antigravity models when opened in unchecked state, shows loading instead of a lonely default model, and shows login instructions when login_required', async () => {
+    useSettingsStore.setState({ locale: 'en' })
+    const discoverMock = vi.fn(async () => ({
+      id: 'antigravity-acp' as const,
+      kind: 'acp' as const,
+      status: 'login_required' as const,
+      models: [],
+    }))
+    useProviderStore.setState({
+      hasLoadedProviders: true,
+      antigravityDiscovering: false,
+      antigravity: {
+        id: 'antigravity-acp',
+        kind: 'acp',
+        status: 'unchecked',
+        models: [],
+      },
+      discoverAntigravity: discoverMock,
+    })
+    useSessionRuntimeStore.getState().setSelection('ag-unchecked', {
+      providerId: 'antigravity-acp',
+      modelId: 'agent-default',
+    })
+
+    const { rerender } = render(
+      <ModelSelector runtimeKey="ag-unchecked" lockedProviderId="antigravity-acp" />,
+    )
+    await clickByRole(/Antigravity/)
+    expect(discoverMock).toHaveBeenCalledTimes(1)
+    const dropdown = screen.getByTestId('model-selector-dropdown')
+    const loadingNotice = within(dropdown).getByTestId('antigravity-models-loading')
+    expect(loadingNotice).toBeInTheDocument()
+    expect(loadingNotice.querySelector('svg.animate-spin')).toBeInTheDocument()
+    expect(within(dropdown).queryByRole('button', { name: /Default model/ })).not.toBeInTheDocument()
+
+    act(() => {
+      useProviderStore.setState({
+        antigravityDiscovering: false,
+        antigravity: { id: 'antigravity-acp', kind: 'acp', status: 'login_required', models: [] },
+      })
+    })
+    rerender(<ModelSelector runtimeKey="ag-unchecked" lockedProviderId="antigravity-acp" />)
+    const notice = within(screen.getByTestId('model-selector-dropdown')).getByRole('status')
+    expect(notice).toHaveTextContent('agy acp --login')
+    expect(notice).toHaveClass('rounded-[var(--radius-control)]')
+    expect(within(screen.getByTestId('model-selector-dropdown')).queryByRole('button', { name: /Default model/ })).not.toBeInTheDocument()
+  })
+
+  it('adapts per-model Antigravity reasoning efforts: 3 levels for Carbon, 0 levels (hidden) for Orchestrator, and clamps xhigh on switch', async () => {
+    useSettingsStore.setState({ locale: 'en', effortLevel: 'high' })
+    useProviderStore.setState({
+      hasLoadedProviders: true,
+      antigravityDiscovering: false,
+      antigravity: {
+        id: 'antigravity-acp',
+        kind: 'acp',
+        status: 'ready',
+        models: [
+          { id: 'gemini-4-neon', name: 'Gemini 4 Neon', supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh'], defaultReasoningEffort: 'high' },
+          { id: 'gemini-4-carbon', name: 'Gemini 4 Carbon', supportedReasoningEfforts: ['low', 'medium', 'high'], defaultReasoningEffort: 'high' },
+          { id: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)', supportedReasoningEfforts: [] },
+        ],
+        currentModelId: 'gemini-4-neon',
+        currentEffortLevel: 'high',
+      },
+    })
+    useSessionRuntimeStore.getState().setSelection('ag-per-model', {
+      providerId: 'antigravity-acp',
+      modelId: 'gemini-4-neon',
+      effortLevel: 'xhigh',
+    })
+
+    const onRuntimeSelectionChange = vi.fn()
+    render(
+      <ModelSelector
+        runtimeKey="ag-per-model"
+        lockedProviderId="antigravity-acp"
+        onRuntimeSelectionChange={onRuntimeSelectionChange}
+      />,
+    )
+
+    // On Gemini 4 Neon, X-High is available in the standalone effort popover
+    await clickByRole(/X-High/)
+    let effortPopover = within(screen.getByTestId('reasoning-effort-popover'))
+    expect(effortPopover.getAllByTestId('reasoning-effort-stop').map((el) => el.textContent)).toEqual([
+      'Low', 'Medium', 'High', 'X-High',
+    ])
+
+    // Switching from Neon (xhigh) to Carbon (3 levels) clamps effort to Carbon's default (high)
+    await clickByRole('Gemini 4 Neon, Antigravity')
+    let dropdown = within(screen.getByTestId('model-selector-dropdown'))
+    const carbonButton = dropdown.getByRole('button', { name: /Gemini 4 Carbon/ })
+    expect(carbonButton).toHaveAttribute('type', 'button')
+    fireEvent.click(carbonButton)
+    expect(onRuntimeSelectionChange).toHaveBeenLastCalledWith({
+      providerId: 'antigravity-acp',
+      modelId: 'gemini-4-carbon',
+      effortLevel: 'high',
+    })
+
+    // Reopen effort popover on Carbon: only Low / Medium / High (NO X-High!)
+    await clickByRole(/High/)
+    effortPopover = within(screen.getByTestId('reasoning-effort-popover'))
+    expect(effortPopover.getAllByTestId('reasoning-effort-stop').map((el) => el.textContent)).toEqual([
+      'Low', 'Medium', 'High',
+    ])
+
+    // Switching to Orchestrator (supportedReasoningEfforts: []) clears effortLevel and hides the effort control
+    await clickByRole('Gemini 4 Carbon, Antigravity')
+    dropdown = within(screen.getByTestId('model-selector-dropdown'))
+    fireEvent.click(dropdown.getByRole('button', { name: /Orchestrator \(Neon\)/ }))
+    expect(onRuntimeSelectionChange).toHaveBeenLastCalledWith({
+      providerId: 'antigravity-acp',
+      modelId: 'gemini-pro-orchestrator-neon',
+    })
+
+    expect(screen.queryByRole('button', { name: /Low|Medium|High|X-High/ })).not.toBeInTheDocument()
+  })
+
+  it('does not overwrite persisted Antigravity last selection when switching model or effort inside a side chat', async () => {
+    localStorage.setItem('cc-haha-antigravity-last-selection', JSON.stringify({ modelId: 'gemini-4-neon', effortLevel: 'high' }))
+    try {
+      useSettingsStore.setState({ locale: 'en', effortLevel: 'high' })
+      useProviderStore.setState({
+        hasLoadedProviders: true,
+        antigravityDiscovering: false,
+        antigravity: {
+          id: 'antigravity-acp',
+          kind: 'acp',
+          status: 'ready',
+          models: [
+            { id: 'gemini-4-neon', name: 'Gemini 4 Neon', supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh'], defaultReasoningEffort: 'high' },
+            { id: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash', supportedReasoningEfforts: ['low', 'medium', 'high'], defaultReasoningEffort: 'medium' },
+          ],
+          currentModelId: 'gemini-4-neon',
+          currentEffortLevel: 'high',
+        },
+      })
+      useSessionRuntimeStore.getState().setSelection('side-agy-ephemeral', {
+        providerId: 'antigravity-acp',
+        modelId: 'gemini-4-neon',
+        effortLevel: 'high',
+      })
+
+      const onRuntimeSelectionChange = vi.fn()
+      render(
+        <ModelSelector
+          runtimeKey="side-agy-ephemeral"
+          lockedProviderId="antigravity-acp"
+          onRuntimeSelectionChange={onRuntimeSelectionChange}
+        />,
+      )
+
+      // Switch model inside side chat (high is supported by Flash, so effort is preserved)
+      await clickByRole('Gemini 4 Neon, Antigravity')
+      fireEvent.click(within(screen.getByTestId('model-selector-dropdown')).getByRole('button', { name: /Gemini 3\.8 Flash/ }))
+      expect(onRuntimeSelectionChange).toHaveBeenLastCalledWith({
+        providerId: 'antigravity-acp',
+        modelId: 'gemini-3.8-flash',
+        effortLevel: 'high',
+      })
+
+      // Switch effort inside side chat
+      await clickByRole(/High/)
+      const effortPopover = within(screen.getByTestId('reasoning-effort-popover'))
+      fireEvent.keyDown(effortPopover.getByRole('slider'), { key: 'Home' })
+      expect(onRuntimeSelectionChange).toHaveBeenLastCalledWith({
+        providerId: 'antigravity-acp',
+        modelId: 'gemini-3.8-flash',
+        effortLevel: 'low',
+      })
+
+      // Global persisted Antigravity default must remain untouched
+      expect(JSON.parse(localStorage.getItem('cc-haha-antigravity-last-selection') ?? '{}')).toEqual({
+        modelId: 'gemini-4-neon',
+        effortLevel: 'high',
+      })
+    } finally {
+      localStorage.removeItem('cc-haha-antigravity-last-selection')
+    }
+  })
+
+  it('loads and displays each signed-in official provider live model catalog regardless of default provider (#2054)', async () => {
+    const claudeModels: ModelInfo[] = [
+      { id: 'claude-opus-5-5', name: 'Opus 5.5', description: 'Claude Opus', context: '1m' },
+      { id: 'claude-future-6', name: 'Claude Future 6', description: 'Live Claude model', context: '1m' },
+    ]
+    const openAIModels: ModelInfo[] = [
+      {
+        id: 'gpt-6.2-astra',
+        name: 'GPT-6.2 Astra',
+        description: 'Live ChatGPT Astra',
+        context: '400000',
+        defaultReasoningEffort: 'high',
+        supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
+      },
+      {
+        id: 'gpt-6.2-sol',
+        name: 'GPT-6.2 Sol',
+        description: 'Live ChatGPT Sol',
+        context: '400000',
+        defaultReasoningEffort: 'medium',
+        supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
+      },
+    ]
+    const grokModels: ModelInfo[] = [
+      { id: 'grok-5-live', name: 'Grok 5 Live', description: 'Live Grok model', context: '500000' },
+    ]
+    const catalogSpy = vi.spyOn(modelsApi, 'catalog').mockImplementation(async (providerId) => {
+      if (providerId === 'claude-official') return { models: claudeModels }
+      if (providerId === 'openai-official') return { models: openAIModels }
+      if (providerId === 'grok-official') return { models: grokModels }
+      return { models: [] }
+    })
+
+    useHahaOAuthStore.setState({
+      status: { loggedIn: true, expiresAt: null, scopes: [], subscriptionType: 'max' },
+      fetchStatus: async () => {},
+    })
+    useHahaOpenAIOAuthStore.setState({
+      status: { loggedIn: true, expiresAt: null, accountId: 'acct-1', email: 'user@example.test' },
+      fetchStatus: async () => {},
+    })
+    useHahaGrokOAuthStore.setState({
+      status: { loggedIn: true, expiresAt: null, email: 'user@example.test' },
+      fetchStatus: async () => {},
+    })
+    useHahaDeepSeekOAuthStore.setState({
+      status: { loggedIn: false },
+      fetchStatus: async () => {},
+    })
+    // Claude Official is the default provider; ChatGPT Official and Grok Official are non-default.
+    useSettingsStore.setState({
+      locale: 'en',
+      availableModels: claudeModels,
+      currentModel: claudeModels[0],
+      activeProviderName: null,
+    })
+    useProviderStore.setState({
+      providers: [],
+      activeId: null,
+      hasLoadedProviders: true,
+      isLoading: false,
+    })
+
+    const onRuntimeSelectionChange = vi.fn()
+    render(<ModelSelector runtimeKey="__draft__" onRuntimeSelectionChange={onRuntimeSelectionChange} />)
+
+    await clickByRole(/Opus 5\.5/)
+    const dropdown = within(screen.getByTestId('model-selector-dropdown'))
+
+    await waitFor(() => {
+      expect(dropdown.getByRole('button', { name: /GPT-6\.2 Astra/ })).toBeInTheDocument()
+      expect(dropdown.getByRole('button', { name: /GPT-6\.2 Sol/ })).toBeInTheDocument()
+      expect(dropdown.getByRole('button', { name: /Grok 5 Live/ })).toBeInTheDocument()
+    })
+    expect(catalogSpy).toHaveBeenCalledWith('claude-official')
+    expect(catalogSpy).toHaveBeenCalledWith('openai-official')
+    expect(catalogSpy).toHaveBeenCalledWith('grok-official')
+
+    fireEvent.click(dropdown.getByRole('button', { name: /GPT-6\.2 Sol/ }))
+    expect(onRuntimeSelectionChange).toHaveBeenLastCalledWith(expect.objectContaining({
+      providerId: OPENAI_OFFICIAL_PROVIDER_ID,
+      modelId: 'gpt-6.2-sol',
+    }))
+
+    // Reopening reuses the cached catalogs without refetching.
+    await clickByRole(/GPT-6\.2 Sol/)
+    expect(catalogSpy).toHaveBeenCalledTimes(3)
+  })
+
+  it('loads Claude Official and DeepSeek Account live catalogs when ChatGPT Official is the default provider (#2054)', async () => {
+    const openAIModels: ModelInfo[] = [
+      { id: 'gpt-6.2-astra', name: 'GPT-6.2 Astra', description: 'Live ChatGPT Astra', context: '400000' },
+    ]
+    const claudeLiveModels: ModelInfo[] = [
+      { id: 'claude-opus-5-5', name: 'Opus 5.5', description: 'Claude Opus', context: '1m' },
+      { id: 'claude-live-preview', name: 'Claude Live Preview', description: 'Account-only Claude model', context: '1m' },
+    ]
+    const deepSeekLiveModels: ModelInfo[] = [
+      { id: 'deepseek-v5-live', name: 'DeepSeek V5 Live', description: '', context: '1048576' },
+    ]
+    const catalogSpy = vi.spyOn(modelsApi, 'catalog').mockImplementation(async (providerId) => {
+      if (providerId === 'claude-official') return { models: claudeLiveModels }
+      if (providerId === 'deepseek-account') return { models: deepSeekLiveModels }
+      return { models: [] }
+    })
+
+    useHahaOAuthStore.setState({
+      status: { loggedIn: true, expiresAt: null, scopes: [], subscriptionType: 'max' },
+      fetchStatus: async () => {},
+    })
+    useHahaOpenAIOAuthStore.setState({
+      status: { loggedIn: true, expiresAt: null, accountId: 'acct-1', email: 'user@example.test' },
+      fetchStatus: async () => {},
+    })
+    useHahaGrokOAuthStore.setState({
+      status: { loggedIn: false },
+      fetchStatus: async () => {},
+    })
+    useHahaDeepSeekOAuthStore.setState({
+      status: { loggedIn: true, contact: 'user@example.test', name: 'User' },
+      fetchStatus: async () => {},
+    })
+    useSettingsStore.setState({
+      locale: 'en',
+      availableModels: openAIModels,
+      currentModel: openAIModels[0],
+      activeProviderName: 'ChatGPT Official',
+    })
+    useProviderStore.setState({
+      providers: [],
+      activeId: OPENAI_OFFICIAL_PROVIDER_ID,
+      hasLoadedProviders: true,
+      isLoading: false,
+    })
+
+    const onRuntimeSelectionChange = vi.fn()
+    render(<ModelSelector runtimeKey="__draft__" onRuntimeSelectionChange={onRuntimeSelectionChange} />)
+
+    await clickByRole(/GPT-6\.2 Astra/)
+    const dropdown = within(screen.getByTestId('model-selector-dropdown'))
+
+    await waitFor(() => {
+      expect(dropdown.getByRole('button', { name: /Claude Live Preview/ })).toBeInTheDocument()
+      expect(dropdown.getByRole('button', { name: /DeepSeek V5 Live/ })).toBeInTheDocument()
+    })
+    expect(catalogSpy).toHaveBeenCalledWith('claude-official')
+    expect(catalogSpy).toHaveBeenCalledWith('deepseek-account')
+    expect(catalogSpy).toHaveBeenCalledWith('openai-official')
+
+    fireEvent.click(dropdown.getByRole('button', { name: /Opus 5\.5/ }))
+    expect(onRuntimeSelectionChange).toHaveBeenLastCalledWith(expect.objectContaining({
+      providerId: null,
+      modelId: 'claude-opus-5-5',
+    }))
+  })
+
+  it('fetches the live catalog for ChatGPT Official even when it is the default provider whose startup list had only bundled fallback', async () => {
+    const startupFallbackModels: ModelInfo[] = [
+      { id: 'gpt-6-astra', name: 'GPT-6 Astra', description: 'Bundled Astra', context: '258400' },
+      { id: 'gpt-6-sol', name: 'GPT-6-Sol', description: 'Bundled Sol', context: '258400' },
+      { id: 'gpt-6.1-sol', name: 'GPT-6.1-Sol', description: 'Bundled 6.1 Sol', context: '258400' },
+    ]
+    const liveOpenAIModels: ModelInfo[] = [
+      { id: 'gpt-6.2-astra', name: 'GPT-6.2 Astra', description: 'Live Astra', context: '258400' },
+      { id: 'gpt-6.2-sol', name: 'GPT-6.2-Sol', description: 'Live Sol', context: '475000' },
+    ]
+    const catalogSpy = vi.spyOn(modelsApi, 'catalog').mockImplementation(async (providerId) => {
+      if (providerId === 'openai-official') return { models: liveOpenAIModels }
+      return { models: [] }
+    })
+
+    useHahaOAuthStore.setState({ status: { loggedIn: false }, fetchStatus: async () => {} })
+    useHahaOpenAIOAuthStore.setState({
+      status: { loggedIn: true, expiresAt: null, accountId: 'acct-1', email: 'user@example.test' },
+      fetchStatus: async () => {},
+    })
+    useHahaGrokOAuthStore.setState({ status: { loggedIn: false }, fetchStatus: async () => {} })
+    useHahaDeepSeekOAuthStore.setState({ status: { loggedIn: false }, fetchStatus: async () => {} })
+    useSettingsStore.setState({
+      locale: 'en',
+      availableModels: startupFallbackModels,
+      currentModel: startupFallbackModels[1],
+      activeProviderName: 'ChatGPT Official',
+    })
+    useProviderStore.setState({
+      providers: [],
+      activeId: OPENAI_OFFICIAL_PROVIDER_ID,
+      hasLoadedProviders: true,
+      isLoading: false,
+    })
+
+    render(<ModelSelector runtimeKey="__draft__" />)
+
+    await clickByRole(/GPT-6-Sol/)
+    const dropdown = within(screen.getByTestId('model-selector-dropdown'))
+
+    await waitFor(() => {
+      expect(dropdown.getByRole('button', { name: /GPT-6\.2-Sol/ })).toBeInTheDocument()
+      expect(dropdown.getByRole('button', { name: /GPT-6\.2 Astra/ })).toBeInTheDocument()
+    })
+    expect(catalogSpy).toHaveBeenCalledWith('openai-official')
+  })
+
+  it('does not freeze a fallback catalog in providerStore and retries on the next open', async () => {
+    const fallbackModels: ModelInfo[] = [
+      { id: 'gpt-6-sol', name: 'GPT-6-Sol', description: 'Bundled Sol', context: '258400' },
+    ]
+    const liveModels: ModelInfo[] = [
+      { id: 'gpt-6.2-sol', name: 'GPT-6.2-Sol', description: 'Live Sol', context: '475000' },
+    ]
+    const catalogSpy = vi.spyOn(modelsApi, 'catalog')
+      .mockResolvedValueOnce({ models: fallbackModels, fallback: true })
+      .mockResolvedValueOnce({ models: liveModels })
+
+    useHahaOAuthStore.setState({ status: { loggedIn: false }, fetchStatus: async () => {} })
+    useHahaOpenAIOAuthStore.setState({
+      status: { loggedIn: true, expiresAt: null, accountId: 'acct-1', email: 'user@example.test' },
+      fetchStatus: async () => {},
+    })
+    useHahaGrokOAuthStore.setState({ status: { loggedIn: false }, fetchStatus: async () => {} })
+    useHahaDeepSeekOAuthStore.setState({ status: { loggedIn: false }, fetchStatus: async () => {} })
+    useSettingsStore.setState({
+      locale: 'en',
+      availableModels: fallbackModels,
+      currentModel: fallbackModels[0],
+      activeProviderName: 'ChatGPT Official',
+    })
+    useProviderStore.setState({
+      providers: [],
+      activeId: OPENAI_OFFICIAL_PROVIDER_ID,
+      hasLoadedProviders: true,
+      isLoading: false,
+    })
+
+    render(<ModelSelector runtimeKey="__draft__" />)
+
+    // First open receives a fallback response (e.g. transient upstream failure).
+    await clickByRole(/^GPT-6-Sol, ChatGPT Official$/)
+    await waitFor(() => expect(catalogSpy).toHaveBeenCalledTimes(1))
+    expect(useProviderStore.getState().officialCatalogs['openai-official']).toBeUndefined()
+
+    // Close and reopen once upstream recovers: retries and caches the live catalog.
+    await clickByRole(/^GPT-6-Sol, ChatGPT Official$/)
+    await clickByRole(/^GPT-6-Sol, ChatGPT Official$/)
+    const dropdown = within(screen.getByTestId('model-selector-dropdown'))
+    await waitFor(() => {
+      expect(dropdown.getByRole('button', { name: /GPT-6\.2-Sol/ })).toBeInTheDocument()
+    })
+    expect(catalogSpy).toHaveBeenCalledTimes(2)
+    expect(useProviderStore.getState().officialCatalogs['openai-official']).toEqual(liveModels)
+  })
+
+  it('includes Antigravity alongside other providers when includeAntigravity is enabled without locking out switching back', async () => {
+    useSettingsStore.setState({
+      locale: 'en',
+      availableModels: [
+        { id: 'deepseek-chat', name: 'DeepSeek Chat', description: 'Main', context: '128k' },
+      ],
+      currentModel: { id: 'deepseek-chat', name: 'DeepSeek Chat', description: 'Main', context: '128k' },
+      activeProviderName: 'DeepSeek',
+    })
+    useProviderStore.setState({
+      providers: [
+        {
+          id: 'deepseek-1',
+          name: 'DeepSeek',
+          presetId: 'deepseek',
+          baseUrl: 'https://api.deepseek.com',
+          apiKey: 'sk-test',
+          apiFormat: 'anthropic',
+          models: { main: 'deepseek-chat', haiku: 'deepseek-chat', sonnet: 'deepseek-chat', opus: 'deepseek-chat' },
+        },
+      ],
+      activeId: 'deepseek-1',
+      hasLoadedProviders: true,
+      isLoading: false,
+      antigravityEnabled: true,
+      antigravity: {
+        id: 'antigravity-acp',
+        kind: 'acp',
+        status: 'ready',
+        currentModelId: 'gemini-4-neon',
+        currentEffortLevel: 'high',
+        models: [
+          {
+            id: 'gemini-4-neon',
+            name: 'Gemini 4 Neon',
+            supportedReasoningEfforts: ['low', 'medium', 'high'],
+            defaultReasoningEffort: 'high',
+          },
+        ],
+      },
+    })
+    useSessionRuntimeStore.getState().setSelection('side-theme-1', {
+      providerId: 'deepseek-1',
+      modelId: 'deepseek-chat',
+    })
+    const onRuntimeSelectionChange = vi.fn()
+    render(
+      <ModelSelector
+        runtimeKey="side-theme-1"
+        includeAntigravity
+        onRuntimeSelectionChange={onRuntimeSelectionChange}
+      />,
+    )
+
+    await clickByRole(/deepseek-chat/i)
+    const dropdown = within(screen.getByTestId('model-selector-dropdown'))
+    expect(dropdown.getByRole('button', { name: /Gemini 4 Neon/ })).toBeInTheDocument()
+    expect(dropdown.getByRole('button', { name: /deepseek-chat/ })).toBeInTheDocument()
+
+    // Select Antigravity model
+    fireEvent.click(dropdown.getByRole('button', { name: /Gemini 4 Neon/ }))
+    expect(onRuntimeSelectionChange).toHaveBeenLastCalledWith(expect.objectContaining({
+      providerId: 'antigravity-acp',
+      modelId: 'gemini-4-neon',
+    }))
+
+    // Reopen while still unlocked: DeepSeek remains selectable so user can switch back before sending
+    await clickByRole(/Gemini 4 Neon/)
+    const reopened = within(screen.getByTestId('model-selector-dropdown'))
+    expect(reopened.getByRole('button', { name: /deepseek-chat/ })).toBeInTheDocument()
+    expect(reopened.getByRole('button', { name: /Gemini 4 Neon/ })).toBeInTheDocument()
   })
 })

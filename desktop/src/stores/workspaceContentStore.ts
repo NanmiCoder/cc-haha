@@ -108,23 +108,38 @@ export function workspaceFileKey(sessionId: string, path: string) {
 
 const key = workspaceFileKey
 
-const fileRequests = new Map<string, number>()
-const treeRequests = new Map<string, number>()
+type ContentRequest = {
+  promise: Promise<void>
+  complete: () => void
+  signal?: AbortSignal
+}
+
+const fileRequests = new Map<string, ContentRequest>()
+const treeRequests = new Map<string, ContentRequest>()
+const statusLoads = new Map<string, ContentRequest>()
 /** Sessions whose status probe has been attempted, successfully or not. */
 const statusRequests = new Set<string>()
 
-function nextRequest(store: Map<string, number>, id: string) {
-  const next = (store.get(id) ?? 0) + 1
-  store.set(id, next)
-  return next
+function nextRequest(store: Map<string, ContentRequest>, id: string, signal?: AbortSignal) {
+  let complete!: () => void
+  const promise = new Promise<void>((resolve) => { complete = resolve })
+  const request = { promise, complete, signal }
+  store.set(id, request)
+  return request
 }
 
-function isCurrent(store: Map<string, number>, id: string, request: number) {
+function isCurrent(store: Map<string, ContentRequest>, id: string, request: ContentRequest) {
   return store.get(id) === request
 }
 
-function invalidate(store: Map<string, number>, id: string) {
-  store.set(id, (store.get(id) ?? 0) + 1)
+function finishRequest(store: Map<string, ContentRequest>, id: string, request: ContentRequest) {
+  // Object identity stays unique after deletion, including a close/reopen race.
+  if (isCurrent(store, id, request)) store.delete(id)
+  request.complete()
+}
+
+function invalidate(store: Map<string, ContentRequest>, id: string) {
+  store.delete(id)
 }
 
 function dropSessionKeys<T>(record: Record<string, T>, sessionId: string) {
@@ -184,30 +199,38 @@ export const useWorkspaceContentStore = create<WorkspaceContentStore>((set, get)
 
   loadStatus: async (sessionId, options) => {
     if (options?.signal?.aborted) return
-    const key = `${sessionId}::status`
     if (get().statusBySession[sessionId] && !options?.force) return
     // Guard the *request*, not just the result: a probe that fails caches
     // nothing, so without this every remount of the file tab fires another one.
     if (statusRequests.has(sessionId) && !options?.force) return
     statusRequests.add(sessionId)
-    const request = nextRequest(fileRequests, key)
+    const request = nextRequest(statusLoads, sessionId, options?.signal)
     try {
-      const result = await sessionsApi.getWorkspaceStatus(sessionId, options?.signal)
-      if (options?.signal?.aborted || !isCurrent(fileRequests, key, request)) return
+      // File reading, launcher hints, and breadcrumbs only need lightweight
+      // metadata (`workDir`, `repoName`, `branch`, `isGitRepo`), never a full
+      // `git status` + untracked file scan.
+      const fetchMeta = sessionsApi.getWorkspaceMeta
+      if (typeof fetchMeta !== 'function') return
+      const result = await fetchMeta(sessionId, options?.signal)
+      if (options?.signal?.aborted || !isCurrent(statusLoads, sessionId, request)) return
       set((state) => ({ statusBySession: { ...state.statusBySession, [sessionId]: result } }))
     } catch {
       // The launcher only needs this to explain why review is unavailable; a
       // failed probe leaves the entry enabled rather than blaming the folder.
+    } finally {
+      finishRequest(statusLoads, sessionId, request)
     }
   },
 
   loadFile: async (sessionId, path, options) => {
     if (options?.signal?.aborted) return
     const entryKey = key(sessionId, path)
+    const pending = fileRequests.get(entryKey)
+    if (pending && !pending.signal?.aborted && !options?.force) return pending.promise
     const existing = get().filesByKey[entryKey]
     if (existing && existing.state !== 'loading' && !options?.force) return
 
-    const request = nextRequest(fileRequests, entryKey)
+    const request = nextRequest(fileRequests, entryKey, options?.signal)
     set((state) => ({
       filesByKey: {
         ...state.filesByKey,
@@ -270,15 +293,26 @@ export const useWorkspaceContentStore = create<WorkspaceContentStore>((set, get)
           },
         }
       })
+    } finally {
+      if (options?.signal?.aborted && isCurrent(fileRequests, entryKey, request)) {
+        set((state) => {
+          if (state.filesByKey[entryKey]?.state !== 'loading') return state
+          const { [entryKey]: _removed, ...filesByKey } = state.filesByKey
+          return { filesByKey }
+        })
+      }
+      finishRequest(fileRequests, entryKey, request)
     }
   },
 
   loadTree: async (sessionId, path = '', options) => {
     if (options?.signal?.aborted) return
     const entryKey = key(sessionId, path)
-    if (get().treeByKey[entryKey] && !options?.force) return
+    const pending = treeRequests.get(entryKey)
+    if (pending && !pending.signal?.aborted && !options?.force) return pending.promise
+    if (get().treeByKey[entryKey]?.state === 'ok' && !options?.force) return
 
-    const request = nextRequest(treeRequests, entryKey)
+    const request = nextRequest(treeRequests, entryKey, options?.signal)
     set((state) => ({
       treeLoadingByKey: { ...state.treeLoadingByKey, [entryKey]: true },
     }))
@@ -308,6 +342,7 @@ export const useWorkspaceContentStore = create<WorkspaceContentStore>((set, get)
       if (options?.signal?.aborted && isCurrent(treeRequests, entryKey, request)) {
         set((state) => ({ treeLoadingByKey: { ...state.treeLoadingByKey, [entryKey]: false } }))
       }
+      finishRequest(treeRequests, entryKey, request)
     }
   },
 
@@ -319,7 +354,7 @@ export const useWorkspaceContentStore = create<WorkspaceContentStore>((set, get)
         expanded.delete(path)
       } else {
         expanded.add(path)
-        if (!state.treeByKey[key(sessionId, path)]) shouldLoad = true
+        if (state.treeByKey[key(sessionId, path)]?.state !== 'ok') shouldLoad = true
       }
       return { expandedBySession: { ...state.expandedBySession, [sessionId]: [...expanded] } }
     })
@@ -384,7 +419,6 @@ export const useWorkspaceContentStore = create<WorkspaceContentStore>((set, get)
         reads.push(get().loadTree(sessionId, path, { force: true, signal }))
       }
     }
-    reads.push(get().loadStatus(sessionId, { force: true, signal }))
     await Promise.allSettled(reads)
   },
 
@@ -401,6 +435,7 @@ export const useWorkspaceContentStore = create<WorkspaceContentStore>((set, get)
 
   clearSession: (sessionId) => {
     statusRequests.delete(sessionId)
+    statusLoads.delete(sessionId)
     forgetDocumentBlobs(sessionId)
     const prefix = `${sessionId}::`
     for (const store of [fileRequests, treeRequests]) {

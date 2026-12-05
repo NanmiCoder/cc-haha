@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'bun:test'
+import { afterEach, describe, expect, it, spyOn } from 'bun:test'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -11,7 +11,9 @@ import {
   resolveSubagentRunFromMessages,
   truncateSubagentMessages,
 } from './subagentRunService.js'
-import { sessionService, type MessageEntry } from './sessionService.js'
+import { SessionService, sessionService, type MessageEntry } from './sessionService.js'
+import { conversationService } from './conversationService.js'
+import { cleanupOldSessionFiles } from '../../utils/cleanup.js'
 
 let tmpDir: string | null = null
 
@@ -88,6 +90,7 @@ async function writeSubagentLaunchMetadata(
     toolUseId?: string
     ownerAgentId?: string
     description?: string
+    effort?: string | null
   },
 ): Promise<void> {
   if (!tmpDir) throw new Error('tmpDir not initialized')
@@ -587,7 +590,7 @@ describe('getSubagentRunByTool', () => {
     )
   })
 
-  it('returns child shell notifications while hiding the notification turn but keeping the response to it', async () => {
+  it('returns child shell notifications, projects the notification turn as a status and keeps the response to it', async () => {
     await setupTmpConfigDir()
     const sessionId = '12121212-bbbb-cccc-dddd-eeeeeeeeeeee'
     const projectDir = '-tmp-subagent-run'
@@ -648,7 +651,19 @@ describe('getSubagentRunByTool', () => {
 
     const result = await getSubagentRunByTool(sessionId, toolUseId)
 
-    expect(result?.messages).toHaveLength(3)
+    expect(result?.messages.map(message => message.id)).toEqual([
+      'child-shell-use',
+      'child-shell-result',
+      'child-shell-notification',
+      'child-notification-response',
+    ])
+    expect(result?.messages[2]).toMatchObject({
+      type: 'system',
+      content: {
+        subtype: 'background_continue',
+        notifications: [{ taskId: 'shell-task-1', status: 'stopped', summary: 'Child shell was stopped & cleaned up' }],
+      },
+    })
     expect(JSON.stringify(result?.messages)).not.toContain('<task-notification>')
     expect(JSON.stringify(result?.messages)).toContain('The child shell was stopped, continuing the review')
     expect(result?.taskNotifications).toEqual([{
@@ -787,6 +802,73 @@ describe('getSubagentRunByTool', () => {
     expect(result?.messages[1]).toMatchObject({
       type: 'tool_use',
       content: [{ type: 'tool_use', id: 'subagent-tool-1', name: 'Bash' }],
+    })
+  })
+
+  describe('the model and effort a run used', () => {
+    const sessionId = 'dddddddd-bbbb-cccc-dddd-eeeeeeeeeeef'
+    const projectDir = '-tmp-subagent-runtime'
+    const toolUseId = 'call_00_runtime'
+    const agentId = 'a46d5bd4ae656c8d6'
+
+    function assistantEntry(uuid: string, model: string, timestamp: string): Record<string, unknown> {
+      return {
+        type: 'assistant',
+        message: { role: 'assistant', model, content: [{ type: 'text', text: `from ${model}` }] },
+        uuid,
+        timestamp,
+      }
+    }
+
+    async function writeRun(effort: { effort?: string | null }): Promise<void> {
+      await setupTmpConfigDir()
+      await writeSessionFile(projectDir, sessionId, [makeAgentToolUseEntry(toolUseId)])
+      await writeSubagentLaunchMetadata(projectDir, sessionId, agentId, {
+        agentType: 'codebase-analyzer',
+        toolUseId,
+        ...effort,
+      })
+      await writeSubagentTranscriptFile(projectDir, sessionId, agentId, [
+        {
+          type: 'user',
+          message: { role: 'user', content: 'Explain the repository' },
+          uuid: 'runtime-user',
+          timestamp: '2026-01-01T00:00:02.000Z',
+        },
+        assistantEntry('runtime-first', 'deepseek-v4-pro', '2026-01-01T00:00:03.000Z'),
+        assistantEntry('runtime-latest', 'deepseek-v4-flash', '2026-01-01T00:00:04.000Z'),
+        // An interrupt the CLI recorded itself names no provider model.
+        assistantEntry('runtime-synthetic', '<synthetic>', '2026-01-01T00:00:05.000Z'),
+      ])
+    }
+
+    it('reports the newest served model and the recorded effort while the run is live', async () => {
+      await writeRun({ effort: 'high' })
+
+      const result = await getSubagentRunByTool(sessionId, toolUseId)
+
+      expect(result).toMatchObject({ status: 'running', model: 'deepseek-v4-flash', effort: 'high' })
+      expect(await getSubagentRunByAgentId(sessionId, agentId)).toMatchObject({
+        model: 'deepseek-v4-flash',
+        effort: 'high',
+      })
+    })
+
+    it('keeps a recorded model default distinct from an unknown effort', async () => {
+      await writeRun({ effort: null })
+
+      const result = await getSubagentRunByTool(sessionId, toolUseId)
+
+      expect(result?.effort).toBeNull()
+    })
+
+    it('reports no effort for metadata written before effort was recorded', async () => {
+      await writeRun({})
+
+      const result = await getSubagentRunByTool(sessionId, toolUseId)
+
+      expect(result?.model).toBe('deepseek-v4-flash')
+      expect(result).not.toHaveProperty('effort')
     })
   })
 
@@ -961,7 +1043,7 @@ describe('getSubagentRunByTool', () => {
         uuid: `root-terminal-parent-result-${index}`,
         timestamp: `2026-01-01T00:00:0${index + 2}.500Z`,
       })),
-      ...parents.map((parent, index) => makeTaskNotificationEntry(
+      ...parents.flatMap((parent, index) => [0, 1].map(() => makeTaskNotificationEntry(
         leafToolUseId,
         parent.childAgentId,
         parent.status,
@@ -970,7 +1052,7 @@ describe('getSubagentRunByTool', () => {
           summary: parent.summary,
           timestamp: `2026-01-01T00:00:1${index}.000Z`,
         },
-      )),
+      ))),
     ])
     for (const [index, parent] of parents.entries()) {
       await writeSubagentTranscriptFile(projectDir, sessionId, parent.agentId, [{
@@ -1522,6 +1604,157 @@ describe('getSubagentRunByTool', () => {
     })
   })
 
+  for (const status of ['completed', 'failed', 'stopped'] as const) {
+    it(`keeps a background Agent ${status} when its terminal notification is persisted and replayed`, async () => {
+      await setupTmpConfigDir()
+      const sessionId = crypto.randomUUID()
+      const projectDir = '-tmp-subagent-replayed-terminal'
+      const toolUseId = 'finished-agent-tool'
+      const agentId = 'finished-agent'
+      const entries = [
+        makeAgentToolUseEntry(toolUseId),
+        {
+          ...makeAgentToolUseEntry('still-running-tool'),
+          uuid: 'still-running-use',
+        },
+        {
+          type: 'user',
+          message: {
+            role: 'user',
+            content: [{
+              type: 'tool_result',
+              tool_use_id: toolUseId,
+              content: `Async agent launched successfully.\nagentId: ${agentId}\nThe agent is working in the background.`,
+            }],
+          },
+          uuid: 'background-launch-result',
+          timestamp: '2026-01-01T00:00:02.000Z',
+        },
+      ]
+      await writeSessionFile(projectDir, sessionId, entries)
+      expect(await getSubagentRunByTool(sessionId, toolUseId)).toMatchObject({ status: 'running' })
+
+      const terminal = {
+        taskId: agentId,
+        toolUseId,
+        status,
+        summary: `Agent ${status}`,
+        timestamp: '2026-01-01T00:00:03.000Z',
+      }
+      await sessionService.appendSessionTaskNotification(sessionId, terminal)
+      expect(await getSubagentRunByTool(sessionId, toolUseId)).toMatchObject({ status, canSendMessage: false })
+
+      // The same CLI terminal event is also saved when the parent queues and
+      // drains its XML notification, alongside the desktop's persisted event.
+      const xmlStatus = status === 'stopped' ? 'killed' : status
+      const xml = `<task-notification><task-id>${agentId}</task-id><tool-use-id>${toolUseId}</tool-use-id><status>${xmlStatus}</status><summary>Agent ${status}</summary></task-notification>`
+      const replayEntries = [
+        { type: 'queue-operation', content: xml },
+        { type: 'attachment', attachment: { type: 'queued_command', commandMode: 'task-notification', prompt: xml } },
+        { type: 'user', uuid: 'delivered-notification', message: { role: 'user', content: xml } },
+      ]
+      for (const entry of replayEntries) {
+        await fs.appendFile(
+          path.join(tmpDir!, 'projects', projectDir, `${sessionId}.jsonl`),
+          `${JSON.stringify({ ...entry, timestamp: terminal.timestamp })}\n`,
+        )
+        expect(await getSubagentRunByTool(sessionId, toolUseId)).toMatchObject({
+          status,
+          summary: terminal.summary,
+          canSendMessage: false,
+        })
+      }
+
+      // A reconnect/new service must rebuild the same terminal identity from
+      // disk; the unrelated Agent in this session remains active.
+      const reloadedService = new SessionService()
+      const lookup = await reloadedService.getSubagentRunLookup(sessionId, toolUseId)
+      expect(lookup.taskNotifications).toEqual(await reloadedService.getSessionTaskNotifications(sessionId))
+      expect(lookup.taskNotifications).toEqual([terminal])
+      expect(await getSubagentRunByTool(sessionId, 'still-running-tool')).toMatchObject({ status: 'running' })
+    })
+  }
+
+  it('replays an archived background Agent terminal after retention cleanup and restore', async () => {
+    const configDir = await setupTmpConfigDir()
+    const sessionId = crypto.randomUUID()
+    const ordinarySessionId = crypto.randomUUID()
+    const projectDir = '-tmp-archived-subagent'
+    const toolUseId = 'archived-agent-tool'
+    const agentId = 'archived-child'
+    const xml = `<task-notification><task-id>${agentId}</task-id><tool-use-id>${toolUseId}</tool-use-id><status>completed</status><summary>Archived agent completed</summary></task-notification>`
+    await writeSessionFile(projectDir, sessionId, [
+      makeAgentToolUseEntry(toolUseId),
+      {
+        type: 'user',
+        message: {
+          role: 'user',
+          content: [{
+            type: 'tool_result',
+            tool_use_id: toolUseId,
+            content: `Async agent launched successfully.\nagentId: ${agentId}\nThe agent is working in the background.`,
+          }],
+        },
+        uuid: 'archive-launch-result',
+        timestamp: '2026-01-01T00:00:02.000Z',
+      },
+      makeTaskNotificationEntry(toolUseId, agentId, 'completed', { summary: 'Archived agent completed' }),
+      { type: 'queue-operation', content: xml, timestamp: '2026-01-01T00:00:06.000Z' },
+      {
+        type: 'attachment',
+        attachment: { type: 'queued_command', commandMode: 'task-notification', prompt: xml },
+        timestamp: '2026-01-01T00:00:06.000Z',
+      },
+    ])
+    await writeSubagentTranscriptFile(projectDir, sessionId, agentId, [{
+      type: 'assistant',
+      uuid: 'archived-agent-answer',
+      timestamp: '2026-01-01T00:00:05.000Z',
+      message: { role: 'assistant', content: 'Preserved agent answer' },
+    }])
+    // An unarchived control proves that the real sweep visits expired files.
+    await writeSessionFile(projectDir, ordinarySessionId, [makeAgentToolUseEntry('ordinary-tool')])
+    const projectPath = path.join(configDir, 'projects', projectDir)
+    const files = [
+      path.join(projectPath, `${sessionId}.jsonl`),
+      path.join(projectPath, sessionId, 'subagents', `agent-${agentId}.jsonl`),
+    ]
+    const ordinaryFile = path.join(projectPath, `${ordinarySessionId}.jsonl`)
+    const originalBytes = await Promise.all(files.map(file => fs.readFile(file)))
+    const expectedRun = {
+      status: 'completed',
+      canSendMessage: false,
+      source: 'subagent-jsonl',
+      messages: [{ content: 'Preserved agent answer' }],
+    }
+    expect(await getSubagentRunByTool(sessionId, toolUseId)).toMatchObject(expectedRun)
+    await sessionService.setSessionArchived(sessionId, true)
+    const oldDate = new Date('2000-01-01T00:00:00.000Z')
+    for (const file of [...files, ordinaryFile]) await fs.utimes(file, oldDate, oldDate)
+    for (const dryRun of [true, false]) {
+      expect(await cleanupOldSessionFiles(new Date('2026-01-01T00:00:00.000Z'), { dryRun })).toEqual({ messages: 1, errors: 0 })
+      expect(await Promise.all(files.map(file => fs.readFile(file)))).toEqual(originalBytes)
+    }
+    await expect(fs.access(ordinaryFile)).rejects.toThrow()
+
+    // Route the real run resolver through a fresh service's file lookup, as
+    // after a restart, rather than relying on the earlier warm lookup cache.
+    const reloadedService = new SessionService()
+    const lookup = spyOn(sessionService, 'getSubagentRunLookup').mockImplementation(
+      (...args) => reloadedService.getSubagentRunLookup(...args),
+    )
+    try {
+      expect(reloadedService.isSessionArchived(sessionId)).toBe(true)
+      expect(await getSubagentRunByTool(sessionId, toolUseId)).toMatchObject(expectedRun)
+      await reloadedService.setSessionArchived(sessionId, false)
+      expect(reloadedService.isSessionArchived(sessionId)).toBe(false)
+      expect(await getSubagentRunByTool(sessionId, toolUseId)).toMatchObject(expectedRun)
+      expect(await Promise.all(files.map(file => fs.readFile(file)))).toEqual(originalBytes)
+    } finally {
+      lookup.mockRestore()
+    }
+  })
+
   it('ignores unsafe live task ids instead of using them as transcript paths', async () => {
     await setupTmpConfigDir()
     const sessionId = 'cdcdcdcd-bbbb-cccc-dddd-eeeeeeeeeeee'
@@ -1677,7 +1910,7 @@ describe('getSubagentRunByAgentId', () => {
     expect(result?.canSendMessage).toBe(false)
   })
 
-  it('returns workflow-agent task notifications beside its transcript without the notification turn', async () => {
+  it('returns workflow-agent task notifications beside its transcript with the notification turn as a status', async () => {
     await setupTmpConfigDir()
     const sessionId = '90909090-bbbb-cccc-dddd-ffffffffffff'
     const projectDir = '-tmp-workflow-agent'
@@ -1710,7 +1943,11 @@ describe('getSubagentRunByAgentId', () => {
 
     const result = await getSubagentRunByAgentId(sessionId, agentId)
 
-    expect(result?.messages.map(message => message.id)).toEqual(['wf-assistant', 'wf-notification-response'])
+    expect(result?.messages.map(message => message.id)).toEqual(['wf-assistant', 'wf-notification', 'wf-notification-response'])
+    expect(result?.messages[1]).toMatchObject({
+      type: 'system',
+      content: { subtype: 'background_continue', notifications: [{ taskId: 'wf-shell-task', status: 'completed' }] },
+    })
     expect(result?.taskNotifications).toEqual([{
       taskId: 'wf-shell-task',
       toolUseId: 'wf-shell-tool',
@@ -1727,5 +1964,686 @@ describe('getSubagentRunByAgentId', () => {
     await writeSessionFile('-tmp-workflow-missing', sessionId, [])
 
     expect(await getSubagentRunByAgentId(sessionId, 'nope')).toBeNull()
+  })
+
+  it('aborts promptly when caller AbortSignal is already aborted', async () => {
+    await setupTmpConfigDir()
+    const sessionId = 'bbbbbbbb-bbbb-4bbb-8bbb-000000000001'
+    await writeSessionFile('-tmp-subagent-abort', sessionId, [
+      makeAgentToolUseEntry('tool-abort-1'),
+      makeAgentToolResultEntry('tool-abort-1', 'agent-abort-1'),
+    ])
+    const controller = new AbortController()
+    controller.abort()
+
+    await expect(
+      getSubagentRunByTool(sessionId, 'tool-abort-1', undefined, { signal: controller.signal }),
+    ).rejects.toThrow()
+    await expect(
+      getSubagentRunByAgentId(sessionId, 'agent-abort-1', { signal: controller.signal }),
+    ).rejects.toThrow()
+  })
+
+  it('skips scanning subagents/*.meta.json when the parent result already resolves the transcript', async () => {
+    await setupTmpConfigDir()
+    const sessionId = 'cccccccc-cccc-4ccc-8ccc-000000000002'
+    const projectDir = '-tmp-subagent-no-meta-scan'
+    const toolUseId = 'tool-direct-1'
+    const agentId = 'direct-agent-1'
+    await writeSessionFile(projectDir, sessionId, [
+      makeAgentToolUseEntry(toolUseId),
+      makeAgentToolResultEntry(toolUseId, agentId),
+    ])
+    await writeSubagentTranscriptFile(projectDir, sessionId, agentId, [{
+      type: 'assistant',
+      message: { role: 'assistant', content: 'Direct answer' },
+      uuid: 'direct-msg-1',
+      timestamp: '2026-01-01T00:00:05.000Z',
+    }])
+
+    const scanSpy = spyOn(sessionService, 'findSubagentAgentIdByToolUseId')
+    try {
+      const result = await getSubagentRunByTool(sessionId, toolUseId)
+      expect(result?.agentId).toBe(agentId)
+      expect(result?.messages).toHaveLength(1)
+      expect(scanSpy).not.toHaveBeenCalled()
+    } finally {
+      scanSpy.mockRestore()
+    }
+  })
+
+  it('resolves Antigravity invoke_subagent runs from .system_generated/subagents and child transcript.jsonl', async () => {
+    await setupTmpConfigDir()
+    const agyAppData = path.join(tmpDir!, 'agy-app-data')
+    const sessionId = 'dddddddd-dddd-4ddd-8ddd-000000000003'
+    const nativeSessionId = 'a8380e90-ddba-43f5-8e65-a0e2d0c0bc73'
+    const childResearchId = 'cbce3c87-0047-4ac1-83a6-683ca132ffcc'
+    const childShellId = '358b978d-07df-4e32-9089-41f656e9afa6'
+    const projectDir = '-tmp-agy-subagent-test'
+
+    await writeSessionFile(projectDir, sessionId, [
+      {
+        type: 'assistant',
+        message: {
+          role: 'assistant',
+          content: [{
+            type: 'tool_use',
+            id: 'call_1385447622702057450',
+            name: 'invoke_subagent',
+            input: {
+              Prompt: 'Please list all files in /tmp/agy-p2-VDLzFK',
+              Role: 'list_file',
+              TypeName: 'research',
+            },
+          }],
+        },
+        uuid: 'agy-parent-call-1',
+        timestamp: '2026-11-26T09:33:33Z',
+      },
+      {
+        // Matches real agy 1.5.17 ACP wire: invoke_subagent tool_result omits childId/rawOutput
+        type: 'user',
+        message: {
+          role: 'user',
+          content: [{
+            type: 'tool_result',
+            tool_use_id: 'call_1385447622702057450',
+            content: '',
+          }],
+        },
+        uuid: 'agy-parent-res-1',
+        timestamp: '2026-11-26T09:33:41Z',
+      },
+      {
+        type: 'assistant',
+        message: {
+          role: 'assistant',
+          content: [{
+            type: 'tool_use',
+            id: 'call_12074788633215414081',
+            name: 'invoke_subagent',
+            input: {
+              Prompt: 'Run echo subagent_perm_ok',
+              Role: 'Shell Executor',
+              TypeName: 'shell_probe',
+            },
+          }],
+        },
+        uuid: 'agy-parent-call-2',
+        timestamp: '2026-11-26T09:33:51Z',
+      },
+    ])
+
+    // Authoritative disk registry + child transcripts under temp agyAppData
+    const subagentsDir = path.join(agyAppData, 'brain', nativeSessionId, '.system_generated', 'subagents')
+    await fs.mkdir(subagentsDir, { recursive: true })
+    await fs.writeFile(
+      path.join(subagentsDir, `${childResearchId}.json`),
+      JSON.stringify({
+        conversationId: childResearchId,
+        subagentDescriptor: { typeName: 'research', role: 'list_file' },
+        state: 'SUBAGENT_STATE_ALIVE',
+        spawnStepIndex: 2,
+        workspaceUris: ['file:///tmp/agy-p2-VDLzFK'],
+      }),
+      'utf8',
+    )
+    await fs.writeFile(
+      path.join(subagentsDir, `${childShellId}.json`),
+      JSON.stringify({
+        conversationId: childShellId,
+        subagentDescriptor: { typeName: 'shell_probe', role: 'Shell Executor' },
+        state: 'SUBAGENT_STATE_ALIVE',
+        spawnStepIndex: 9,
+        workspaceUris: ['file:///tmp/agy-p2-VDLzFK'],
+      }),
+      'utf8',
+    )
+
+    const writeChildTranscript = async (childId: string, lines: Record<string, unknown>[]) => {
+      const logDir = path.join(agyAppData, 'brain', childId, '.system_generated', 'logs')
+      await fs.mkdir(logDir, { recursive: true })
+      await fs.writeFile(
+        path.join(logDir, 'transcript.jsonl'),
+        `${lines.map((line) => JSON.stringify(line)).join('\n')}\n`,
+        'utf8',
+      )
+    }
+
+    await writeChildTranscript(childResearchId, [
+      {
+        step_index: 0,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        created_at: '2026-11-26T09:33:33Z',
+        content:
+          '<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-26T09:33:33Z sender=a8380e90-ddba-43f5-8e65-a0e2d0c0bc73 priority=MESSAGE_PRIORITY_HIGH content=Please list all files in /tmp/agy-p2-VDLzFK\n</SYSTEM_MESSAGE>',
+      },
+      {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-11-26T09:33:38Z',
+        model: 'gemini-3.8-flash-low',
+        input_tokens: 14134,
+        output_tokens: 81,
+        tool_calls: [{
+          name: 'send_message',
+          args: {
+            Message: '"Found hello.txt"',
+            Recipient: `"${nativeSessionId}"`,
+          },
+        }],
+      },
+      {
+        step_index: 2,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-11-26T09:33:41Z',
+        content: `Message sent to "${nativeSessionId}".`,
+      },
+    ])
+    await writeChildTranscript(childShellId, [
+      {
+        step_index: 0,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'RUNNING',
+        created_at: '2026-11-26T09:33:52Z',
+        model: 'gemini-3.8-flash-low',
+        input_tokens: 500,
+        output_tokens: 20,
+        tool_calls: [{ name: 'run_command', args: { CommandLine: '"echo subagent_perm_ok"' } }],
+      },
+    ])
+
+    const launchSpy = spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue({
+      filePath: path.join(tmpDir!, 'projects', projectDir, `${sessionId}.jsonl`),
+      projectDir,
+      workDir: '/tmp/agy-p2-VDLzFK',
+      transcriptMessageCount: 3,
+      customTitle: null,
+      runtimeProviderId: 'antigravity-acp',
+      antigravitySessionId: nativeSessionId,
+    } as Awaited<ReturnType<typeof sessionService.getSessionLaunchInfo>>)
+
+    try {
+      const researchRun = await getSubagentRunByTool(
+        sessionId,
+        'call_1385447622702057450',
+        undefined,
+        { appDataDir: agyAppData },
+      )
+      expect(researchRun).not.toBeNull()
+      expect(researchRun!.agentId).toBe(childResearchId)
+      expect(researchRun!.status).toBe('completed')
+      expect(researchRun!.description).toBe('list_file')
+      expect(researchRun!.result).toBe('Found hello.txt')
+      expect(researchRun!.model).toBe('gemini-3.8-flash-low')
+      expect(researchRun!.effort).toBe('low')
+      expect(researchRun!.usage).toEqual({
+        inputTokens: 14134,
+        outputTokens: 81,
+        totalTokens: 14215,
+      })
+      expect(researchRun!.source).toBe('subagent-jsonl')
+      expect(researchRun!.messages).toHaveLength(3)
+      expect(researchRun!.canSendMessage).toBe(false)
+
+      // Running second subagent resolved cleanly by role/typeName
+      const shellRun = await getSubagentRunByTool(
+        sessionId,
+        'call_12074788633215414081',
+        undefined,
+        { appDataDir: agyAppData },
+      )
+      expect(shellRun?.agentId).toBe(childShellId)
+      expect(shellRun?.status).toBe('running')
+      expect(shellRun?.description).toBe('Shell Executor')
+
+      // Direct by-agent lookup on antigravity-acp session
+      const byAgent = await getSubagentRunByAgentId(sessionId, childResearchId, {
+        appDataDir: agyAppData,
+      })
+      expect(byAgent?.agentId).toBe(childResearchId)
+      expect(byAgent?.result).toBe('Found hello.txt')
+      expect(byAgent?.source).toBe('subagent-jsonl')
+
+      // Child-prefixed toolCallId (<childId>:call_<digits>) lookup
+      const byChildPrefixedRef = await getSubagentRunByTool(
+        sessionId,
+        `${childShellId}:call_1614613776603159592`,
+        undefined,
+        { appDataDir: agyAppData },
+      )
+      expect(byChildPrefixedRef?.agentId).toBe(childShellId)
+      expect(byChildPrefixedRef?.status).toBe('running')
+    } finally {
+      launchSpy.mockRestore()
+    }
+  })
+
+  it('resolves in-progress Antigravity subagent via live SDK fallback and counts sibling (TypeName, Role) ordinals accurately', async () => {
+    await setupTmpConfigDir()
+    const agyAppData = path.join(tmpDir!, 'agy-app-data-siblings')
+    const sessionId = 'dddddddd-dddd-4ddd-8ddd-000000000009'
+    const nativeSessionId = 'b9491f01-eecb-44a6-9f76-b1f3e1d1cd84'
+    const child1 = 'child-sib-11111111'
+    const child2 = 'child-sib-22222222'
+    const child3 = 'child-sib-33333333'
+    const projectDir = '-tmp-agy-siblings-test'
+
+    // Persist 2 sibling spawns with identical (TypeName, Role) on disk; 3rd is still live in memory (not yet on disk)
+    await writeSessionFile(projectDir, sessionId, [
+      {
+        type: 'assistant',
+        message: {
+          role: 'assistant',
+          content: [{
+            type: 'tool_use',
+            id: 'call_sib_1',
+            name: 'Agent',
+            input: {
+              Prompt: 'Analyze module A',
+              Role: 'Code Explorer',
+              TypeName: 'research',
+              description: 'Code Explorer',
+              prompt: 'Analyze module A',
+              subagent_type: 'research',
+              antigravityToolName: 'invoke_subagent',
+            },
+          }],
+        },
+        uuid: 'sib-u1',
+        timestamp: '2026-11-26T10:00:01Z',
+      },
+      {
+        type: 'assistant',
+        message: {
+          role: 'assistant',
+          content: [{
+            type: 'tool_use',
+            id: 'call_sib_2',
+            name: 'Agent',
+            input: {
+              Prompt: 'Analyze module B',
+              Role: 'Code Explorer',
+              TypeName: 'research',
+              description: 'Code Explorer',
+              prompt: 'Analyze module B',
+              subagent_type: 'research',
+              antigravityToolName: 'invoke_subagent',
+            },
+          }],
+        },
+        uuid: 'sib-u2',
+        timestamp: '2026-11-26T10:00:02Z',
+      },
+    ])
+
+    const subagentsDir = path.join(agyAppData, 'brain', nativeSessionId, '.system_generated', 'subagents')
+    await fs.mkdir(subagentsDir, { recursive: true })
+    for (const [childId, spawnStepIndex] of [[child1, 2], [child2, 5], [child3, 9]] as const) {
+      await fs.writeFile(
+        path.join(subagentsDir, `${childId}.json`),
+        JSON.stringify({
+          conversationId: childId,
+          subagentDescriptor: { typeName: 'research', role: 'Code Explorer' },
+          state: 'SUBAGENT_STATE_ALIVE',
+          spawnStepIndex,
+          workspaceUris: ['file:///tmp/agy-siblings'],
+        }),
+        'utf8',
+      )
+      const logDir = path.join(agyAppData, 'brain', childId, '.system_generated', 'logs')
+      await fs.mkdir(logDir, { recursive: true })
+      await fs.writeFile(
+        path.join(logDir, 'transcript.jsonl'),
+        `${JSON.stringify({
+          step_index: 0,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'RUNNING',
+          created_at: '2026-11-26T10:00:03Z',
+          model: 'gemini-3.8-flash-low',
+          content: `Running ${childId}`,
+        })}\n`,
+        'utf8',
+      )
+    }
+
+    const launchSpy = spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue({
+      filePath: path.join(tmpDir!, 'projects', projectDir, `${sessionId}.jsonl`),
+      projectDir,
+      workDir: '/tmp/agy-siblings',
+      transcriptMessageCount: 2,
+      customTitle: null,
+      runtimeProviderId: 'antigravity-acp',
+      nativeSessionId,
+    } as Awaited<ReturnType<typeof sessionService.getSessionLaunchInfo>>)
+
+    const liveSdkSpy = spyOn(conversationService, 'getRecentSdkMessages').mockReturnValue([
+      {
+        type: 'assistant',
+        message: {
+          role: 'assistant',
+          content: [{
+            type: 'tool_use',
+            id: 'call_sib_2',
+            name: 'Agent',
+            input: {
+              Prompt: 'Analyze module B',
+              Role: 'Code Explorer',
+              TypeName: 'research',
+              antigravityToolName: 'invoke_subagent',
+            },
+          }],
+        },
+      },
+      {
+        type: 'assistant',
+        message: {
+          role: 'assistant',
+          content: [{
+            type: 'tool_use',
+            id: 'call_sib_3_live',
+            name: 'Agent',
+            input: {
+              Prompt: 'Analyze module C',
+              Role: 'Code Explorer',
+              TypeName: 'research',
+              description: 'Code Explorer',
+              prompt: 'Analyze module C',
+              subagent_type: 'research',
+              antigravityToolName: 'invoke_subagent',
+            },
+          }],
+        },
+      },
+    ])
+
+    try {
+      // 1st sibling on disk -> child1 (ordinal 0)
+      const run1 = await getSubagentRunByTool(sessionId, 'call_sib_1', undefined, { appDataDir: agyAppData })
+      expect(run1?.agentId).toBe(child1)
+
+      // 2nd sibling on disk -> child2 (ordinal 1, NOT child1!)
+      const run2 = await getSubagentRunByTool(sessionId, 'call_sib_2', undefined, { appDataDir: agyAppData })
+      expect(run2?.agentId).toBe(child2)
+
+      // 3rd sibling live in-progress (not yet flushed to disk) -> resolves immediately to child3 (ordinal 2, deduping call_sib_2!)
+      const run3 = await getSubagentRunByTool(sessionId, 'call_sib_3_live', undefined, { appDataDir: agyAppData })
+      expect(run3).not.toBeNull()
+      expect(run3?.agentId).toBe(child3)
+      expect(run3?.status).toBe('running')
+      expect(run3?.prompt).toBe('Analyze module C')
+    } finally {
+      liveSdkSpy.mockRestore()
+      launchSpy.mockRestore()
+    }
+  })
+
+  it('keeps an ALIVE Antigravity subagent in running status between DONE tool steps before send_message arrives', async () => {
+    await setupTmpConfigDir()
+    const agyAppData = path.join(tmpDir!, 'agy-app-data-midrun')
+    const sessionId = 'dddddddd-dddd-4ddd-8ddd-000000000009'
+    const nativeSessionId = 'native-midrun-parent'
+    const childId = 'child-midrun-reviewer'
+    const projectDir = '-tmp-agy-midrun'
+
+    await writeSessionFile(projectDir, sessionId, [
+      {
+        type: 'assistant',
+        message: {
+          role: 'assistant',
+          content: [{
+            type: 'tool_use',
+            id: 'call_midrun_review',
+            name: 'Agent',
+            input: {
+              Prompt: 'Review uncommitted diff',
+              Role: 'Independent Code Reviewer',
+              TypeName: 'research',
+              description: 'Independent Code Reviewer',
+              subagent_type: 'research',
+              antigravityToolName: 'invoke_subagent',
+            },
+          }],
+        },
+        uuid: 'midrun-u1',
+        timestamp: '2026-11-28T07:48:01Z',
+      },
+      {
+        type: 'user',
+        message: {
+          role: 'user',
+          content: [{
+            type: 'tool_result',
+            tool_use_id: 'call_midrun_review',
+            content: `Async agent launched successfully.\nThe agent is working in the background. You will be notified automatically when it completes.\nagentId: ${childId}\nCreated the following subagent:\n{"conversationId":"${childId}"}`,
+          }],
+        },
+        uuid: 'midrun-r1',
+        timestamp: '2026-11-28T07:48:03Z',
+      },
+    ])
+
+    const subagentsDir = path.join(agyAppData, 'brain', nativeSessionId, '.system_generated', 'subagents')
+    await fs.mkdir(subagentsDir, { recursive: true })
+    await fs.writeFile(
+      path.join(subagentsDir, `${childId}.json`),
+      JSON.stringify({
+        conversationId: childId,
+        subagentDescriptor: { typeName: 'research', role: 'Independent Code Reviewer' },
+        state: 'SUBAGENT_STATE_ALIVE',
+        spawnStepIndex: 10,
+        workspaceUris: ['file:///tmp/agy-midrun'],
+      }),
+      'utf8',
+    )
+
+    const logDir = path.join(agyAppData, 'brain', childId, '.system_generated', 'logs')
+    await fs.mkdir(logDir, { recursive: true })
+    await fs.writeFile(
+      path.join(logDir, 'transcript.jsonl'),
+      [
+        { step_index: 0, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-11-28T07:48:03Z', content: 'Review diff' },
+        {
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-11-28T07:48:04Z',
+          model: 'gemini-3.5-pro-high',
+          tool_calls: [{ name: 'read_file', args: { Path: '"/tmp/agy-midrun/a.ts"' } }],
+        },
+        { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'DONE', created_at: '2026-11-28T07:48:05Z', content: 'Showing lines 1-20' },
+      ].map((entry) => JSON.stringify(entry)).join('\n') + '\n',
+      'utf8',
+    )
+
+    const launchSpy = spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue({
+      filePath: path.join(tmpDir!, 'projects', projectDir, `${sessionId}.jsonl`),
+      projectDir,
+      workDir: '/tmp/agy-midrun',
+      transcriptMessageCount: 2,
+      customTitle: null,
+      runtimeProviderId: 'antigravity-acp',
+      nativeSessionId,
+    } as Awaited<ReturnType<typeof sessionService.getSessionLaunchInfo>>)
+
+    try {
+      // Passing liveTaskId === toolUseId must NOT shadow resolveAntigravityChildFromParent
+      const run = await getSubagentRunByTool(sessionId, 'call_midrun_review', 'call_midrun_review', { appDataDir: agyAppData })
+      expect(run).not.toBeNull()
+      expect(run?.agentId).toBe(childId)
+      expect(run?.status).toBe('running')
+      // Async launch banner must NOT be surfaced as the run's result
+      expect(run?.result).toBeUndefined()
+
+      // Recoverable mid-run tool error (GENERIC ERROR while ALIVE) must stay running
+      await fs.writeFile(
+        path.join(logDir, 'transcript.jsonl'),
+        [
+          { step_index: 0, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-11-28T07:48:03Z', content: 'Review diff' },
+          {
+            step_index: 1,
+            source: 'MODEL',
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            created_at: '2026-11-28T07:48:04Z',
+            model: 'gemini-3.5-pro-high',
+            tool_calls: [{ name: 'run_command', args: { CommandLine: '"rg missing"' } }],
+          },
+          { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'ERROR', created_at: '2026-11-28T07:48:05Z', content: 'Command exited with code 1.' },
+        ].map((entry) => JSON.stringify(entry)).join('\n') + '\n',
+        'utf8',
+      )
+      const afterToolErr = await getSubagentRunByTool(sessionId, 'call_midrun_review', 'call_midrun_review', { appDataDir: agyAppData })
+      expect(afterToolErr?.status).toBe('running')
+
+      // Once send_message finishes without a persisted task_notification, transcript.finalResult surfaces instead of the async launch banner
+      await fs.writeFile(
+        path.join(logDir, 'transcript.jsonl'),
+        [
+          { step_index: 0, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-11-28T07:48:03Z', content: 'Review diff' },
+          {
+            step_index: 1,
+            source: 'MODEL',
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            created_at: '2026-11-28T07:48:04Z',
+            model: 'gemini-3.5-pro-high',
+            tool_calls: [{ name: 'send_message', args: { Message: '"Verified review report"', Recipient: `"${nativeSessionId}"` } }],
+          },
+          { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'DONE', created_at: '2026-11-28T07:48:05Z', content: `Message sent to "${nativeSessionId}".` },
+        ].map((entry) => JSON.stringify(entry)).join('\n') + '\n',
+        'utf8',
+      )
+      const completed = await getSubagentRunByTool(sessionId, 'call_midrun_review', 'call_midrun_review', { appDataDir: agyAppData })
+      expect(completed?.status).toBe('completed')
+      expect(completed?.result).toBe('Verified review report')
+    } finally {
+      launchSpy.mockRestore()
+    }
+  })
+
+  it('heals legacy truncated Antigravity task_notification results and prefers full transcript_full.jsonl report', async () => {
+    await setupTmpConfigDir()
+    const agyAppData = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-subagent-full-'))
+    const sessionId = crypto.randomUUID()
+    const nativeSessionId = 'ef9e2143-77a4-4a6a-81d4-3d7689e2eca5'
+    const childId = '23d88c57-4816-4cb7-9a91-b94fa918222d'
+    const projectDir = '-tmp-agy-full-report'
+    const toolUseId = 'call_pr_auditor'
+    const legacyCorruptedResult =
+      '"# Read-Only PR Audit Report\\n\\n## Summary Table\\n\\n| PR | Verdict |\\n| --- | --- |\\n| **#369** | REBASE\n<truncated 9115 bytes>'
+    const fullMarkdownReport =
+      '# Read-Only PR Audit Report\n\n## Summary Table\n\n| PR | Verdict |\n| --- | --- |\n| **#369** | RECOMMEND_REBASE_OR_PICK |\n\nFull untruncated body.'
+
+    await writeSessionFile(projectDir, sessionId, [
+      {
+        type: 'assistant',
+        message: {
+          role: 'assistant',
+          content: [{
+            type: 'tool_use',
+            id: toolUseId,
+            name: 'Agent',
+            input: {
+              Role: 'Recent Bugfix PR Auditor',
+              TypeName: 'self',
+              description: 'Recent Bugfix PR Auditor',
+              prompt: 'Audit PRs',
+              antigravityToolName: 'invoke_subagent',
+            },
+          }],
+        },
+        uuid: 'audit-u1',
+        timestamp: '2026-12-01T06:49:10Z',
+      },
+      {
+        type: 'user',
+        message: {
+          role: 'user',
+          content: [{
+            type: 'tool_result',
+            tool_use_id: toolUseId,
+            content: `Async agent launched successfully.\nThe agent is working in the background.\nagentId: ${childId}`,
+          }],
+        },
+        uuid: 'audit-r1',
+        timestamp: '2026-12-01T06:49:11Z',
+      },
+      {
+        type: 'cc-haha-task-notification',
+        isMeta: true,
+        taskNotification: {
+          taskId: childId,
+          toolUseId,
+          status: 'completed',
+          summary: 'Recent Bugfix PR Auditor completed',
+          result: legacyCorruptedResult,
+        },
+        timestamp: '2026-12-01T06:54:34Z',
+      },
+    ])
+
+    // 1. SessionService heals legacy persisted cc-haha-task-notification on read even before opening the run
+    const reloaded = new SessionService()
+    const notices = await reloaded.getSessionTaskNotifications(sessionId)
+    expect(notices).toHaveLength(1)
+    expect(notices[0]!.result).toBe(
+      '# Read-Only PR Audit Report\n\n## Summary Table\n\n| PR | Verdict |\n| --- | --- |\n| **#369** | REBASE\n\n<truncated 9115 bytes>',
+    )
+
+    // 2. When transcript_full.jsonl exists, getSubagentRunByTool prefers the complete untruncated report
+    const logDir = path.join(agyAppData, 'brain', childId, '.system_generated', 'logs')
+    await fs.mkdir(logDir, { recursive: true })
+    await fs.writeFile(
+      path.join(logDir, 'transcript_full.jsonl'),
+      [
+        {
+          step_index: 0,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-12-01T06:53:23Z',
+          model: 'gemini-4-neon-high',
+          tool_calls: [{ name: 'send_message', args: { Message: fullMarkdownReport, Recipient: nativeSessionId } }],
+        },
+        {
+          step_index: 1,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: 'DONE',
+          created_at: '2026-12-01T06:54:33Z',
+          content: `Message sent to ${nativeSessionId}.`,
+        },
+      ].map((entry) => JSON.stringify(entry)).join('\n') + '\n',
+      'utf8',
+    )
+
+    const launchSpy = spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue({
+      filePath: path.join(tmpDir!, 'projects', projectDir, `${sessionId}.jsonl`),
+      projectDir,
+      workDir: '/tmp/agy-full-report',
+      transcriptMessageCount: 3,
+      customTitle: null,
+      runtimeProviderId: 'antigravity-acp',
+      nativeSessionId,
+    } as Awaited<ReturnType<typeof sessionService.getSessionLaunchInfo>>)
+
+    try {
+      const run = await getSubagentRunByTool(sessionId, toolUseId, childId, { appDataDir: agyAppData })
+      expect(run).not.toBeNull()
+      expect(run?.result).toBe(fullMarkdownReport)
+    } finally {
+      launchSpy.mockRestore()
+      await fs.rm(agyAppData, { recursive: true, force: true })
+    }
   })
 })

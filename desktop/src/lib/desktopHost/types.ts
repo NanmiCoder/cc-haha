@@ -1,3 +1,4 @@
+import type { IdlePowerSettings, IdlePowerState } from '../idlePower'
 import type {
   AppMode as SettingsAppMode,
   AppModeConfig as SettingsAppModeConfig,
@@ -33,6 +34,28 @@ export type DesktopPetInteractiveRegion = {
   height: number
 }
 
+export type DesktopUsageWidgetBoundsState = {
+  compact: boolean
+  alwaysOnTop: boolean
+  snappedTop: boolean
+}
+
+export type DesktopUsageWidgetDrag = {
+  phase: 'start' | 'move' | 'end'
+  x: number
+  y: number
+}
+
+export type DesktopUsageWidgetMenuBarSync = {
+  enabled: boolean
+  title?: string
+  tooltip?: string
+}
+
+export type DesktopUsageWidgetSettingsTab = 'general' | 'providers'
+
+export type DesktopUsageWidgetTheme = 'white' | 'dark'
+
 export type DialogFileFilter = {
   name: string
   extensions: string[]
@@ -66,6 +89,8 @@ export type AppliedAppearance = {
    * repaint when it next starts in the morning.
    */
   lightBackground: string
+  /** Dark preference, even when the currently applied theme is light. Older hosts may omit it. */
+  darkBackground?: string
   /** Whether the renderer is tracking the OS setting rather than a fixed pick. */
   followSystem: boolean
 }
@@ -269,8 +294,86 @@ export type WorkspaceBrowserEvent =
   | { type: 'history'; tabId: string; entries: WorkspaceBrowserHistoryEntry[] }
   /** The in-page selection agent speaking; payload shape is the legacy one. */
   | { type: 'agent'; tabId: string; message: unknown }
-  /** The page died (crash, host teardown). The tab shows a retry entry point. */
-  | { type: 'destroyed'; tabId: string; reason: 'crashed' | 'closed' }
+  /** The page died (crash, host teardown, idle eviction, or resource guard). */
+  | { type: 'destroyed'; tabId: string; reason: 'crashed' | 'closed' | 'suspended' | 'resource-limit' }
+
+export type BrowserUseControlState = 'idle' | 'active' | 'takeover'
+
+export type BrowserUseTargetRect = {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+export type BrowserUseHostEvent =
+  | {
+      type: 'ensure-tab'
+      requestId: string
+      sessionId?: string
+      tabId?: string
+      url?: string
+      focus?: boolean
+      revealWorkbench?: boolean
+      createNew?: boolean
+    }
+  | {
+      type: 'focus-tab'
+      tabId: string
+      sessionId?: string
+      revealWorkbench?: boolean
+    }
+  | {
+      type: 'close-tab'
+      tabId: string
+      sessionId?: string
+    }
+  | {
+      type: 'control-state'
+      tabId: string
+      state: BrowserUseControlState
+      actionLabel?: string
+      takeoverReason?: string
+      sessionId?: string
+      showOverlay?: boolean
+      autoReveal?: boolean
+    }
+  | {
+      type: 'move-cursor'
+      tabId: string
+      moveId: string
+      x: number
+      y: number
+      targetRect?: BrowserUseTargetRect
+      durationMs: number
+      label?: string
+    }
+  | {
+      type: 'click-ripple'
+      tabId: string
+      x: number
+      y: number
+      button?: 'left' | 'right' | 'middle'
+    }
+
+export type BrowserUseTabReadyPayload = {
+  requestId: string
+  tabId: string
+  ok: boolean
+  error?: string
+}
+
+export type BrowserUseCursorArrivedPayload = {
+  moveId: string
+  tabId: string
+  skipped?: boolean
+}
+
+export type BrowserUseUserActionPayload = {
+  tabId: string
+  action: 'takeover' | 'resume' | 'stop' | 'cancel'
+  reason?: string
+}
 
 type DesktopPetBase = {
   id: string
@@ -411,15 +514,287 @@ export type DesktopPublicAccessStatus = Omit<DesktopPublicAccessConfiguration, '
   autoStart: boolean
   consentVersion: number
   migrationRequired: boolean
+  /** Paired phones may upgrade to a direct (P2P) path. Absent on hosts without P2P. */
+  p2pEnabled?: boolean
+  /**
+   * While remote access is on (or reconnecting) the computer does not idle-sleep;
+   * the display may still sleep and closing a lid still sleeps. Absent on hosts
+   * that cannot hold a power assertion.
+   */
+  keepAwake?: boolean
+  /**
+   * The desktop's direct-connection endpoint: `off` while it is not wanted,
+   * `starting` until it runs, `ready` once it runs, `failed` while it backs off
+   * after a crash or has given up until the next change. Absent on hosts without P2P.
+   */
+  p2pState?: 'off' | 'starting' | 'ready' | 'failed'
+}
+
+export type ServerProfileMode = 'local' | 'remote'
+
+export type ServerProfileSummary = {
+  id: string
+  name: string
+  mode: ServerProfileMode
+  baseUrl: string
+  defaultWorkDir: string | null
+  tokenSet: boolean
+  tokenPreview: string | null
+  lastConnectedAt: string | null
+  lastKnownHost: string | null
+  lastKnownOs: string | null
+  lastKnownVersion: string | null
+}
+
+export type ServerProfileSaveInput = {
+  id?: string
+  name: string
+  baseUrl: string
+  /** Write-only: empty or omitted when editing retains the saved token. */
+  token?: string
+  defaultWorkDir?: string | null
+}
+
+export type ServerConnectionTestInput = {
+  profileId?: string
+  baseUrl: string
+  token?: string
+}
+
+export type ServerConnectionTestResult = {
+  ok: boolean
+  latencyMs: number
+  serverUrl: string
+  serverVersion?: string
+  protocolVersion?: number
+  protocolCompatible?: boolean
+  serverMode?: 'local' | 'remote'
+  authKind?: string
+  hostInfo?: {
+    hostname: string
+    platform: string
+    arch: string
+    osRelease?: string
+  }
+  capabilities?: Record<string, boolean>
+  workspaceRoots?: string[]
+  insecurePublicHttp?: boolean
+  error?: string
+}
+
+export type ServerPairingClaimInput = {
+  baseUrl: string
+  code: string
+  deviceName?: string
+}
+
+export type ServerPairingClaimResult = {
+  ok: boolean
+  latencyMs: number
+  serverUrl: string
+  token?: string
+  tokenId?: string
+  tokenName?: string
+  serverVersion?: string
+  protocolVersion?: number
+  protocolCompatible?: boolean
+  serverMode?: ServerProfileMode
+  hostInfo?: {
+    hostname: string
+    platform: string
+    arch: string
+    osRelease?: string
+  }
+  capabilities?: Record<string, boolean>
+  workspaceRoots?: string[]
+  insecurePublicHttp?: boolean
+  code?: string
+  error?: string
+}
+
+export type ParsedServerConnectInput = {
+  baseUrl: string
+  name?: string
+  defaultWorkDir?: string
+  token?: string
+  pairCode?: string
+}
+
+export type LocalProviderSyncCandidate = {
+  id: string
+  name: string
+  presetId: string
+  baseUrl: string
+  apiFormat: string
+  hasLocalProxy: boolean
+  hasPrivateLanBaseUrl?: boolean
+  portability: 'ready' | 'local-only'
+  reason?: string
+}
+
+export type LocalSkillSyncCandidate = {
+  name: string
+  description: string
+  rootFlavor: 'claude' | 'agents'
+  lane: 'market' | 'pure-markdown' | 'script-review'
+  marketId?: string
+  marketSource?: string
+  marketOwner?: string
+  incompatibleReason?: string
+  fileCount: number
+  warnings: string[]
+}
+
+export type LocalMcpSyncCandidate = {
+  name: string
+  transport: 'http' | 'sse' | 'stdio'
+  command?: string
+  portability: 'ready' | 'needs-preflight' | 'script-review' | 'local-only'
+  reason?: string
+  config: Record<string, unknown>
+}
+
+export type LocalConfigSyncInventory = {
+  providers: LocalProviderSyncCandidate[]
+  localOAuth: {
+    claude: boolean
+    openai: boolean
+    grok: boolean
+    deepseek: boolean
+  }
+  skills: LocalSkillSyncCandidate[]
+  mcpServers: LocalMcpSyncCandidate[]
+  portableSettings: Record<string, unknown>
+}
+
+export type LocalSkillUploadBundle = {
+  name: string
+  files: Array<{
+    path: string
+    contentBase64: string
+    executable?: boolean
+  }>
+  totalBytes: number
+}
+
+export type OAuthLoopbackStartInput = {
+  callbackPath: string
+  preferredPort?: number
+}
+
+export type OAuthLoopbackStartResult = {
+  relayId: string
+  port: number
+  redirectUri: string
+}
+
+export type OAuthLoopbackWaitResult =
+  | { ok: true; code: string; state: string; rawUrl: string }
+  | { ok: false; error: string }
+
+export type LocalRuntimeBusyState = {
+  localRunning: boolean
+  activeTasks: number
+  publicAccessActive: boolean
+}
+
+export type ServerSwitchOptions = {
+  profileId: string
+  localSidecarPolicy?: 'auto' | 'stop' | 'keep'
+}
+
+export type ServerProfilesState = {
+  activeProfileId: string
+  activeMode: ServerProfileMode
+  localSidecarRunning: boolean
+  profiles: ServerProfileSummary[]
+}
+
+export type ServerSwitchResult =
+  | {
+      status: 'switched'
+      state: ServerProfilesState
+      serverUrl: string
+      authToken: string | null
+    }
+  | {
+      status: 'confirm_local_busy'
+      busy: LocalRuntimeBusyState
+    }
+
+export type DesktopLaunchAtLoginStatus = {
+  /** Whether the current OS and build can manage login items. */
+  supported: boolean
+  /** Whether the app is registered to open automatically at OS login. */
+  openAtLogin: boolean
+  /** Whether the app is configured to stay hidden when launched at OS login. */
+  openAsHidden: boolean
+  /** Whether starting hidden at login is reliably supported on this OS version. */
+  openAsHiddenSupported: boolean
+  /** macOS 13+ requires approval in System Settings -> General -> Login Items. */
+  requiresApproval: boolean
+  /** Explains why `supported` is false on this runtime. */
+  reason?: 'unsupported-platform' | 'unpackaged'
+}
+
+export type DesktopLaunchAtLoginOptions = {
+  openAtLogin: boolean
+  openAsHidden?: boolean
+}
+export type DesktopHostTunnelMode = 'quick' | 'named'
+
+export type DesktopHostTunnelStartInput = {
+  mode: DesktopHostTunnelMode
+  tunnelToken?: string
+  customUrl?: string
+  keepAwake?: boolean
+}
+
+export type DesktopHostTunnelStatus = {
+  running: boolean
+  starting: boolean
+  mode: DesktopHostTunnelMode
+  publicUrl: string | null
+  targetPort: number | null
+  keepAwake: boolean
+  error: string | null
+  errorCode: 'runtime' | 'network' | 'configuration' | 'proxy' | 'token' | 'route' | null
 }
 
 export type DesktopHost = {
+  serverProfiles: {
+    getState(): Promise<ServerProfilesState>
+    save(input: ServerProfileSaveInput): Promise<{ profile: ServerProfileSummary; state: ServerProfilesState }>
+    delete(id: string): Promise<{ state: ServerProfilesState; switchedToLocal: boolean; serverUrl?: string; authToken?: string | null }>
+    testConnection(input: ServerConnectionTestInput): Promise<ServerConnectionTestResult>
+    claimPairing(input: ServerPairingClaimInput): Promise<ServerPairingClaimResult>
+    switchProfile(options: ServerSwitchOptions): Promise<ServerSwitchResult>
+    stopLocalSidecar(): Promise<ServerProfilesState>
+    onProfileChanged(handler: (state: ServerProfilesState) => void): Promise<DesktopHostUnlisten>
+  }
+  hostTunnel?: {
+    getStatus(): Promise<DesktopHostTunnelStatus>
+    start(input: DesktopHostTunnelStartInput): Promise<DesktopHostTunnelStatus>
+    stop(): Promise<DesktopHostTunnelStatus>
+    setKeepAwake(enabled: boolean): Promise<DesktopHostTunnelStatus>
+    onStatusChanged?(handler: (status: DesktopHostTunnelStatus) => void): Promise<DesktopHostUnlisten>
+  }
+  localSync?: {
+    scan(): Promise<LocalConfigSyncInventory>
+    readProviders(ids: string[]): Promise<Array<Record<string, unknown>>>
+    readSkillBundle(input: { name: string; rootFlavor: 'claude' | 'agents' }): Promise<LocalSkillUploadBundle>
+    startOAuthRelay(input: OAuthLoopbackStartInput): Promise<OAuthLoopbackStartResult>
+    waitOAuthRelay(input: { relayId: string; timeoutMs?: number }): Promise<OAuthLoopbackWaitResult>
+    cancelOAuthRelay(relayId: string): Promise<void>
+  }
   publicAccess: {
     getStatus(): Promise<DesktopPublicAccessStatus>
     configure(configuration: DesktopPublicAccessConfiguration): Promise<DesktopPublicAccessStatus>
     start(consentVersion: number): Promise<DesktopPublicAccessStatus>
     stop(): Promise<DesktopPublicAccessStatus>
     setAutoStart(enabled: boolean): Promise<DesktopPublicAccessStatus>
+    setP2PEnabled(enabled: boolean): Promise<DesktopPublicAccessStatus>
+    setKeepAwake(enabled: boolean): Promise<DesktopPublicAccessStatus>
   }
   kind: DesktopHostKind
   isDesktop: boolean
@@ -434,12 +809,18 @@ export type DesktopHost = {
     setLocalePreference(locale: Locale): Promise<void>
     getPreferredSystemLanguages(): Promise<string[]>
     onLocaleChanged(handler: (locale: Locale) => void): Promise<DesktopHostUnlisten>
+    getLaunchAtLoginStatus(): Promise<DesktopLaunchAtLoginStatus>
+    setLaunchAtLogin(options: DesktopLaunchAtLoginOptions): Promise<DesktopLaunchAtLoginStatus>
   }
   commands: {
     invoke<T>(command: string, args?: Record<string, unknown>): Promise<T>
   }
   power: {
     setPreventSleepWhileRunning(enabled: boolean): Promise<void>
+    getIdleActionState(): Promise<IdlePowerState>
+    configureIdleAction(settings: IdlePowerSettings): Promise<IdlePowerState>
+    cancelIdleAction(): Promise<void>
+    onIdleActionState(handler: (state: IdlePowerState) => void): Promise<DesktopHostUnlisten>
   }
   clipboard: {
     readText(): Promise<string>
@@ -447,6 +828,8 @@ export type DesktopHost = {
   }
   files: {
     getPathForFile(file: File): string
+    /** Reads a local image and returns a small data-URL thumbnail, or null. */
+    readImagePreview(filePath: string): Promise<string | null>
   }
   events: {
     listen<T>(eventName: string, handler: (payload: T) => void): Promise<DesktopHostUnlisten>
@@ -483,6 +866,23 @@ export type DesktopHost = {
       handler: (placement: DesktopPetPanelPlacement) => void,
     ): Promise<DesktopHostUnlisten>
   }
+  usageWidget?: {
+    show(options?: { compact?: boolean; alwaysOnTop?: boolean }): Promise<void>
+    hide(): Promise<void>
+    toggle(options?: { compact?: boolean; alwaysOnTop?: boolean }): Promise<boolean>
+    setCompact(compact: boolean): Promise<DesktopUsageWidgetBoundsState>
+    setAlwaysOnTop(alwaysOnTop: boolean): Promise<DesktopUsageWidgetBoundsState>
+    snapToTop(): Promise<DesktopUsageWidgetBoundsState>
+    dragWindow(payload: DesktopUsageWidgetDrag): Promise<DesktopUsageWidgetBoundsState>
+    syncMenuBar(payload: DesktopUsageWidgetMenuBarSync): Promise<void>
+    focusMainWindow(): Promise<void>
+    openSettings(tab?: DesktopUsageWidgetSettingsTab): Promise<void>
+    notifyPreferencesChanged(): Promise<void>
+    getTheme?(): Promise<DesktopUsageWidgetTheme>
+    onVisibilityChanged(handler: (visible: boolean) => void): Promise<DesktopHostUnlisten>
+    onPreferencesChanged(handler: () => void): Promise<DesktopHostUnlisten>
+    onThemeChanged?(handler: (theme: DesktopUsageWidgetTheme) => void): Promise<DesktopHostUnlisten>
+  }
   dialogs: {
     open(options?: DialogOpenOptions): Promise<string | string[] | null>
     save(options?: DialogSaveOptions): Promise<string | null>
@@ -508,6 +908,7 @@ export type DesktopHost = {
     requestAttention(): Promise<void>
     focus(): Promise<void>
     isMaximized(): Promise<boolean>
+    openThemeDiyWindow(): Promise<void>
     onResized(handler: () => void): Promise<DesktopHostUnlisten>
     onNativeMenuNavigate(handler: (destination: string) => void): Promise<DesktopHostUnlisten>
   }
@@ -538,7 +939,7 @@ export type DesktopHost = {
     /** Registers the page's `<webview>` guest with the host and starts `url`. */
     create(
       tabId: string,
-      options: { storageId: string; url?: string; webContentsId: number },
+      options: { sessionId?: string; storageId: string; url?: string; webContentsId: number },
     ): Promise<void>
     navigate(tabId: string, url: string): Promise<void>
     goBack(tabId: string): Promise<void>
@@ -555,6 +956,12 @@ export type DesktopHost = {
     close(tabId: string): Promise<void>
     onEvent(handler: (event: WorkspaceBrowserEvent) => void): Promise<DesktopHostUnlisten>
   }
+  browserUse: {
+    reportTabReady(payload: BrowserUseTabReadyPayload): Promise<void>
+    reportCursorArrived(payload: BrowserUseCursorArrivedPayload): Promise<void>
+    sendUserAction(payload: BrowserUseUserActionPayload): Promise<void>
+    onEvent(handler: (event: BrowserUseHostEvent) => void): Promise<DesktopHostUnlisten>
+  }
   appMode: {
     get(): Promise<AppModeConfig>
     set(config: AppModeSetInput): Promise<void>
@@ -569,7 +976,7 @@ export type DesktopHost = {
     }
   }
   adapters: {
-    restartSidecar(): Promise<void>
+    restartSidecar(target?: 'wechat'): Promise<void>
   }
   zoom: {
     set(level: number): Promise<void>

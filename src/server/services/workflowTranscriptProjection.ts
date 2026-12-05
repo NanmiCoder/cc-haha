@@ -21,6 +21,7 @@ type CachedProjection = Projection & {
   firstHash: string
   boundaryHash: string
   bytes: number
+  messageBytes: number[]
 }
 const cache = new Map<string, CachedProjection>()
 const pending = new Map<string, Promise<Projection>>()
@@ -59,6 +60,7 @@ async function readProjection(filePath: string): Promise<Projection> {
       await windowHash(previous.indexedBytes) === previous.boundaryHash
     const state: CachedProjection = {
       messages: canAppend ? [...previous.messages] : [],
+      messageBytes: canAppend ? [...previous.messageBytes] : [],
       complete: canAppend ? previous.completeRecords : true,
       completeRecords: canAppend ? previous.completeRecords : true,
       bytes: canAppend ? previous.bytes : 0,
@@ -66,6 +68,7 @@ async function readProjection(filePath: string): Promise<Projection> {
       sourceVersion: `${identity}:${size}:${mtime}`,
       identity, size, mtime, firstHash: '', boundaryHash: '', readBytes: 0,
     }
+    const queue = { head: 0 }
     let position = state.indexedBytes
     let parts: Buffer[] = []
     let lineBytes = 0
@@ -87,7 +90,7 @@ async function readProjection(filePath: string): Promise<Projection> {
           else if (lineBytes) {
             let entry: unknown
             try { entry = JSON.parse(Buffer.concat(parts, lineBytes).toString('utf8')) } catch { state.complete = false }
-            if (entry && typeof entry === 'object') collectWorkflowEvidence(entry as Record<string, unknown>, state)
+            if (entry && typeof entry === 'object') collectWorkflowEvidence(entry as Record<string, unknown>, state, queue)
           }
           state.indexedBytes = position + end + 1
           parts = []; lineBytes = 0; skipping = false
@@ -96,6 +99,11 @@ async function readProjection(filePath: string): Promise<Projection> {
       }
       position += bytesRead
       await new Promise<void>(resolve => setImmediate(resolve))
+    }
+    if (queue.head > 0) {
+      state.messages = state.messages.slice(queue.head)
+      state.messageBytes = state.messageBytes.slice(queue.head)
+      queue.head = 0
     }
     // A partial tail is retried from its start on the next append.
     state.completeRecords = state.complete
@@ -117,7 +125,11 @@ async function readProjection(filePath: string): Promise<Projection> {
   } finally { await handle.close() }
 }
 
-function collectWorkflowEvidence(entry: Record<string, unknown>, state: CachedProjection) {
+function collectWorkflowEvidence(
+  entry: Record<string, unknown>,
+  state: CachedProjection,
+  queue: { head: number },
+) {
   // Parse only bounded records; retain lifecycle evidence, never conversation bodies.
   // The existing service remains the structured interpreter for these candidates.
   const pending: unknown[] = [entry]
@@ -134,10 +146,25 @@ function collectWorkflowEvidence(entry: Record<string, unknown>, state: CachedPr
   if (pending.length && !relevant) state.complete = false
   if (!relevant) return
   const bytes = Buffer.byteLength(JSON.stringify(entry))
-  if (state.bytes + bytes > MAX_PROJECTION_BYTES || state.messages.length >= MAX_PROJECTION_ENTRIES) {
+  if (bytes > MAX_PROJECTION_BYTES) {
     state.complete = false
     return
   }
+  while (
+    state.messages.length - queue.head > 0 &&
+    (state.bytes + bytes > MAX_PROJECTION_BYTES || state.messages.length - queue.head >= MAX_PROJECTION_ENTRIES)
+  ) {
+    state.complete = false
+    const evictedBytes = state.messageBytes[queue.head] ?? 0
+    queue.head += 1
+    state.bytes = Math.max(0, state.bytes - evictedBytes)
+  }
+  if (queue.head >= 1024 && queue.head * 2 >= state.messages.length) {
+    state.messages = state.messages.slice(queue.head)
+    state.messageBytes = state.messageBytes.slice(queue.head)
+    queue.head = 0
+  }
   state.bytes += bytes
   state.messages.push(entry)
+  state.messageBytes.push(bytes)
 }

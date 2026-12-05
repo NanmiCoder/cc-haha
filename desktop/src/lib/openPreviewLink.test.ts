@@ -52,6 +52,11 @@ vi.mock('../stores/workspaceContentStore', () => ({
 }))
 
 import { openPreviewLink } from './openPreviewLink'
+import {
+  registerSideChatSession,
+  THEME_DIY_PARENT_SENTINEL,
+  unregisterSideChatSession,
+} from './sideChatSessions'
 import { workspaceOpen } from './workspace/openTarget'
 import { resetWorkspaceFileStatsForTests, statWorkspacePaths } from './workspaceFileStats'
 
@@ -64,6 +69,7 @@ beforeEach(() => {
 afterEach(() => {
   openPath.mockReset().mockResolvedValue(undefined)
   vi.mocked(workspaceOpen.file).mockClear()
+  vi.mocked(workspaceOpen.browser).mockClear()
   addToast.mockClear()
 })
 
@@ -189,6 +195,22 @@ describe('openPreviewLink for a document the workspace can draw', () => {
     await waitFor(() => expect(openPath).toHaveBeenCalledWith('/work/out/launch.pptx'))
     expect(workspaceOpen.file).not.toHaveBeenCalled()
   })
+
+  it('opens an outside-workspace Antigravity file:// image with the system app instead of a 403 workspace tab', async () => {
+    const artifact = '/Users/nanmi/.gemini/antigravity-cli/brain/c35ad68f/shanghai_bund_v3.jpg'
+    expect(openPreviewLink(`file://${artifact}`, 's1')).toBe(true)
+
+    await waitFor(() => expect(openPath).toHaveBeenCalledWith(artifact))
+    expect(getWorkspaceFile).toHaveBeenCalledWith('s1', artifact)
+    expect(workspaceOpen.file).not.toHaveBeenCalled()
+  })
+
+  it('still previews workspace images in the workspace panel', async () => {
+    expect(openPreviewLink('outputs/poster.jpg', 's1')).toBe(true)
+
+    await waitFor(() => expect(workspaceOpen.file).toHaveBeenCalledWith('s1', 'outputs/poster.jpg', {}))
+    expect(openPath).not.toHaveBeenCalled()
+  })
 })
 
 describe('openPreviewLink', () => {
@@ -237,5 +259,60 @@ describe('openPreviewLink for a file that is not there', () => {
 
     await waitFor(() => expect(workspaceOpen.file).toHaveBeenCalledWith('s1', '/Users/x/notes/app.ts', {}))
     expect(addToast).not.toHaveBeenCalled()
+  })
+})
+
+describe('openPreviewLink from a side chat session', () => {
+  it('routes markdown, document, HTML, and system-file links through the parent workspace session', async () => {
+    const sideChatId = 'side-preview-links'
+    registerSideChatSession(sideChatId, 's1', '/work')
+    try {
+      expect(openPreviewLink('Step5-三平台发布文案.md', sideChatId)).toBe(true)
+      await waitFor(() => expect(workspaceOpen.file).toHaveBeenCalledWith('s1', 'Step5-三平台发布文案.md', {}))
+      expect(statWorkspaceFiles).toHaveBeenCalledWith('s1', ['Step5-三平台发布文案.md'])
+
+      expect(openPreviewLink('/work/out/thesis.pdf', sideChatId)).toBe(true)
+      await waitFor(() => expect(workspaceOpen.file).toHaveBeenCalledWith('s1', '/work/out/thesis.pdf', {}))
+      expect(getWorkspaceFile).not.toHaveBeenCalled()
+
+      expect(openPreviewLink('report.html', sideChatId)).toBe(true)
+      expect(workspaceOpen.browser).toHaveBeenCalledWith('s1', 'http://127.0.0.1:4321/preview-fs/s1/report.html')
+
+      expect(openPreviewLink('outputs/brief.pptx', sideChatId)).toBe(true)
+      await waitFor(() => expect(openPath).toHaveBeenCalledWith('/work/outputs/brief.pptx'))
+    } finally {
+      unregisterSideChatSession(sideChatId)
+    }
+  })
+
+  it('falls back to the registered side-chat workDir when parent workspace status has not loaded yet', async () => {
+    const sideChatId = 'side-unloaded-parent-status'
+    // s2 has no entry in statusBySession in this test fixture.
+    registerSideChatSession(sideChatId, 's2', '/unloaded-work')
+    try {
+      expect(openPreviewLink('/unloaded-work/out/thesis.pdf', sideChatId)).toBe(true)
+      await waitFor(() => expect(workspaceOpen.file).toHaveBeenCalledWith('s2', '/unloaded-work/out/thesis.pdf', {}))
+      expect(getWorkspaceFile).not.toHaveBeenCalled()
+
+      expect(openPreviewLink('outputs/brief.pptx', sideChatId)).toBe(true)
+      await waitFor(() => expect(openPath).toHaveBeenCalledWith('/unloaded-work/outputs/brief.pptx'))
+    } finally {
+      unregisterSideChatSession(sideChatId)
+    }
+  })
+
+  it('keeps a Theme DIY side chat scoped to its own session ID and workDir', async () => {
+    const diyId = 'side-diy-links'
+    registerSideChatSession(diyId, THEME_DIY_PARENT_SENTINEL, '/tmp/diy')
+    try {
+      expect(openPreviewLink('preview.md', diyId)).toBe(true)
+      await waitFor(() => expect(workspaceOpen.file).toHaveBeenCalledWith(diyId, 'preview.md', {}))
+      expect(statWorkspaceFiles).toHaveBeenCalledWith(diyId, ['preview.md'])
+
+      expect(openPreviewLink('theme.pptx', diyId)).toBe(true)
+      await waitFor(() => expect(openPath).toHaveBeenCalledWith('/tmp/diy/theme.pptx'))
+    } finally {
+      unregisterSideChatSession(diyId)
+    }
   })
 })

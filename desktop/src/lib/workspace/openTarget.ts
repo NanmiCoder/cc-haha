@@ -1,5 +1,6 @@
 import { useTabStore } from '../../stores/tabStore'
 import { useWorkspaceStore, type WorkspaceOrigin } from '../../stores/workspaceStore'
+import { resolveWorkspaceSessionId } from '../sideChatSessions'
 import type { WorkspaceOpenOptions, WorkspaceTarget } from './types'
 
 export type WorkspaceOpenRequest = WorkspaceOpenOptions & {
@@ -25,12 +26,22 @@ export type WorkspaceOpenRequest = WorkspaceOpenOptions & {
  */
 export function openWorkspaceTarget(request: WorkspaceOpenRequest): string | null {
   const { sessionId, target, origin, ...options } = request
+  const workspaceSessionId = resolveWorkspaceSessionId(sessionId)
+  // Background task tabs read chatStore and output APIs by workspace session
+  // ID, so a side chat's task cannot be inspected under the parent session.
+  if (target.kind === 'background-task' && workspaceSessionId !== sessionId) {
+    return null
+  }
   const activeTabId = useTabStore.getState().activeTabId
-  const isForeground = activeTabId === sessionId
+  const isForeground = activeTabId === workspaceSessionId
 
-  if (origin) useWorkspaceStore.getState().setOrigin(sessionId, origin)
+  // Side chats render inside their parent workspace rather than the main chat
+  // column, so a side-chat origin element cannot be restored in the parent list.
+  if (origin && workspaceSessionId === sessionId) {
+    useWorkspaceStore.getState().setOrigin(workspaceSessionId, origin)
+  }
 
-  return useWorkspaceStore.getState().openTarget(sessionId, target, {
+  return useWorkspaceStore.getState().openTarget(workspaceSessionId, target, {
     ...options,
     background: options.background === true || !isForeground,
   })
@@ -40,6 +51,24 @@ export function openWorkspaceTarget(request: WorkspaceOpenRequest): string | nul
 export const workspaceOpen = {
   sideChat(sessionId: string, sideChatId: string) {
     return openWorkspaceTarget({ sessionId, target: { kind: 'side-chat', sideChatId } })
+  },
+  backgroundTask(sessionId: string, taskId: string, options?: {
+    title?: string
+    toolUseId?: string
+    background?: boolean
+    origin?: WorkspaceOrigin
+  }) {
+    return openWorkspaceTarget({
+      sessionId,
+      target: {
+        kind: 'background-task',
+        taskId,
+        ...(options?.title ? { title: options.title } : {}),
+        ...(options?.toolUseId ? { toolUseId: options.toolUseId } : {}),
+      },
+      ...(options?.background ? { background: true } : {}),
+      ...(options?.origin ? { origin: options.origin } : {}),
+    })
   },
   file(sessionId: string, path: string, options?: {
     line?: number

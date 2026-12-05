@@ -7,8 +7,10 @@ import type { ApiClient } from '../core/client'
 import { formatBytes, type ComposerAttachment } from '../core/chatComposer'
 import { pickChatMaterial } from './chatMaterials'
 import { Icon, Mono, Spinner, useColors } from './kit'
-import { errorText } from './theme'
+import { radius } from './palette'
+import { errorText, useTheme } from './theme'
 import type { RuntimeConfig } from '../core/types'
+import { isAntigravityProvider } from '../core/runtimeCatalog'
 import {
   candidateTypeLabel,
   composerTrigger,
@@ -21,6 +23,8 @@ import {
 } from '../core/composerReferences'
 import { BringSheet, type MaterialKind } from './compose/BringSheet'
 import { Glyph } from './compose/glyphs'
+import { browserUsePillLabel } from '../core/browserUse'
+import type { BrowserUse } from '../core/useBrowserUse'
 import type { ComputerUse } from '../core/useComputerUse'
 import { isComputerUseReference, withComputerUseReference } from '../core/computerUse'
 import {
@@ -33,6 +37,9 @@ import {
 import { ImagePreview } from './chat/ImagePreview'
 import { attachmentImageSelection, attachmentImageUri, type ImagePreviewSelection } from './chat/attachmentPreview'
 import { useVoiceDictation } from '../core/useVoiceDictation'
+import { isOptimizablePrompt } from '../core/promptOptimize'
+import { usePromptOptimize } from '../core/usePromptOptimize'
+import { PromptOptimizeButton, PromptOptimizeFeedback } from './compose/PromptOptimize'
 import { VoiceFeedback, VoiceMicrophone, VoiceRecordingBar } from './compose/VoiceInput'
 import { simulatedPhoneChrome } from './webChrome'
 import { subscribeWebKeyboard } from './webKeyboard'
@@ -45,17 +52,22 @@ export function useBottomInset() {
 
 /** 键盘弹起时输入框贴着键盘，不再留 Home 指示条的空隙。 */
 function useKeyboardVisible() {
-  const [visible, setVisible] = useState(false)
+  const [visible, setVisible] = useState(() =>
+    Platform.OS === 'ios' && typeof Keyboard.isVisible === 'function' ? Keyboard.isVisible() : false
+  )
   useEffect(() => {
     if (Platform.OS === 'web') return subscribeWebKeyboard(setVisible)
-    const show = Keyboard.addListener(
-      Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow',
-      () => setVisible(true)
-    )
-    const hide = Keyboard.addListener(
-      Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide',
-      () => setVisible(false)
-    )
+    if (Platform.OS === 'ios') {
+      const subs = [
+        Keyboard.addListener('keyboardWillShow', () => setVisible(true)),
+        Keyboard.addListener('keyboardDidShow', () => setVisible(true)),
+        Keyboard.addListener('keyboardWillHide', () => setVisible(false)),
+        Keyboard.addListener('keyboardDidHide', () => setVisible(false)),
+      ]
+      return () => subs.forEach((sub) => sub.remove())
+    }
+    const show = Keyboard.addListener('keyboardDidShow', () => setVisible(true))
+    const hide = Keyboard.addListener('keyboardDidHide', () => setVisible(false))
     return () => {
       show.remove()
       hide.remove()
@@ -94,18 +106,20 @@ function Pill({
           height: 32,
           paddingLeft: 11,
           paddingRight: removable ? 8 : 11,
-          borderRadius: 16,
-          backgroundColor: colors.runTint,
+          borderRadius: radius.sm,
+          backgroundColor: colors.brandSoft,
+          borderWidth: 1,
+          borderColor: colors.brandBorder,
           flexDirection: 'row',
           alignItems: 'center',
           gap: 6,
         }}
       >
         {icon}
-        <Body numberOfLines={1} style={{ maxWidth: 180, fontSize: 13, fontWeight: '600', color: colors.run }}>
+        <Body numberOfLines={1} style={{ maxWidth: 180, fontSize: 13, fontWeight: '600', color: colors.brandInk }}>
           {label}
         </Body>
-        {removable ? <Icon name="x" size={13} color={colors.run} strokeWidth={2.6} /> : null}
+        {removable ? <Icon name="x" size={13} color={colors.brandInk} strokeWidth={2.6} /> : null}
       </View>
     </Pressable>
   )
@@ -129,7 +143,7 @@ function AttachmentChip({ attachment, onRemove, onPreview }: { attachment: Compo
         backgroundColor: colors.ink,
         alignItems: 'center',
         justifyContent: 'center',
-        boxShadow: `0 0 0 2px ${colors.card}`,
+        boxShadow: `0 0 0 2px ${colors.cardRaised}`,
       }}
     >
       <Icon name="x" size={10} color={colors.bg} strokeWidth={3.5} />
@@ -142,7 +156,7 @@ function AttachmentChip({ attachment, onRemove, onPreview }: { attachment: Compo
         <Pressable accessibilityRole="button" accessibilityLabel={`预览 ${attachment.name}`} onPress={onPreview}>
           <Image
             source={{ uri }}
-            style={{ width: 52, height: 52, borderRadius: 12, backgroundColor: colors.fill }}
+            style={{ width: 52, height: 52, borderRadius: radius.inner, backgroundColor: colors.fill }}
           />
         </Pressable>
         {remove}
@@ -153,7 +167,7 @@ function AttachmentChip({ attachment, onRemove, onPreview }: { attachment: Compo
       style={{
         height: 52,
         maxWidth: 220,
-        borderRadius: 12,
+        borderRadius: radius.inner,
         backgroundColor: colors.fill,
         flexDirection: 'row',
         alignItems: 'center',
@@ -179,22 +193,24 @@ function CandidateCard({
   loading,
   error,
   references,
+  antigravity = false,
   onChoose,
 }: {
   candidates: ComposerCandidate[]
   loading: boolean
   error: string
   references: ComposerReference[]
+  antigravity?: boolean
   onChoose(candidate: ComposerCandidate): void
 }) {
-  const colors = useColors()
+  const { colors, shadows } = useTheme()
   return (
     <View
       style={{
-        backgroundColor: colors.card,
-        borderRadius: 18,
+        backgroundColor: colors.cardRaised,
+        borderRadius: radius.card,
         overflow: 'hidden',
-        boxShadow: `0 1px 2px rgba(28,25,23,0.06), 0 10px 28px rgba(28,25,23,0.14), 0 0 0 1px ${colors.hair}`,
+        boxShadow: shadows.popover,
       }}
     >
       <ScrollView keyboardShouldPersistTaps="handled" style={{ maxHeight: 232 }} contentContainerStyle={{ padding: 6 }}>
@@ -224,7 +240,7 @@ function CandidateCard({
                   gap: 10,
                   paddingHorizontal: 10,
                   paddingVertical: 6,
-                  borderRadius: 12,
+                  borderRadius: radius.control,
                   backgroundColor: pressed || active ? colors.runTint : 'transparent',
                 })}
               >
@@ -235,14 +251,16 @@ function CandidateCard({
                   {candidate.description}
                 </Text>
                 {active ? <Icon name="check" size={16} color={colors.run} strokeWidth={2.4} /> : null}
-                <View style={{ height: 22, paddingHorizontal: 7, borderRadius: 7, backgroundColor: colors.fill, justifyContent: 'center' }}>
+                <View style={{ height: 22, paddingHorizontal: 7, borderRadius: radius.sm, backgroundColor: colors.fill, justifyContent: 'center' }}>
                   <Text style={{ fontSize: 12, lineHeight: 16, color: colors.ink2 }}>{candidateTypeLabel(candidate)}</Text>
                 </View>
               </Pressable>
             )
           })
         ) : (
-          <Text style={{ padding: 14, color: colors.ink3 }}>没有匹配的技能或命令</Text>
+          <Text style={{ padding: 14, color: colors.ink3 }}>
+            {antigravity ? '没有匹配的斜杠命令' : '没有匹配的技能或命令'}
+          </Text>
         )}
       </ScrollView>
     </View>
@@ -312,6 +330,9 @@ export function ChatComposer({
   onAttachments,
   team,
   onTeam,
+  browser,
+  browserUse = false,
+  onBrowserUse,
   computer,
   lean,
   empty,
@@ -327,6 +348,7 @@ export function ChatComposer({
   above,
   caption,
   onHeight,
+  newRequestId,
 }: {
   client: ApiClient | null
   sessionId?: string
@@ -339,7 +361,10 @@ export function ChatComposer({
   attachments: ComposerAttachment[]
   onAttachments(value: ComposerAttachment[]): void
   team: boolean
-  onTeam(value: boolean): void
+  onTeam?(value: boolean): void
+  browser?: BrowserUse
+  browserUse?: boolean
+  onBrowserUse?(value: boolean): void
   /** Computer authorization; the current message's selection lives in references. */
   computer: ComputerUse
   lean: boolean
@@ -351,7 +376,8 @@ export function ChatComposer({
   disabled: boolean
   run: ChatComposerRun
   onOpenRun(): void
-  onSend(): void
+  /** Returns true when the page took the draft and is clearing it. */
+  onSend(): boolean | void
   /** 运行中且输入框是空的，发送位变成停止键。 */
   onStop?(): void
   onError(message: string): void
@@ -361,8 +387,10 @@ export function ChatComposer({
   caption?: ReactNode
   /** 整块（含渐隐区）的高度，页面给内容留底边距用。 */
   onHeight?(height: number): void
+  /** 为提示词优化等幂等请求生成 v4 UUID（原生端由页面注入 expo-crypto）。 */
+  newRequestId?: () => string
 }) {
-  const colors = useColors()
+  const { colors, shadows } = useTheme()
   const inset = useBottomInset()
   const keyboard = useKeyboardVisible()
   const input = useRef<ComponentRef<typeof TextInput>>(null)
@@ -376,6 +404,35 @@ export function ChatComposer({
     setSelection(next)
     setCaret(next)
   }
+  // React Native applies the page's clear after a send only when JS has seen every change
+  // the field made (it compares event counts), and Android drops it otherwise. Two ways a
+  // keyboard commit beats it, both seen on an emulator with a fast last key and send tap:
+  // - the commit lands while the finger is on the button: React renders it only after the
+  //   tap, so the tap would send without it and clear against a stale count. `unrendered`
+  //   holds the field's change until a render shows it; such a send waits for that render.
+  // - the commit lands after the clear left JS: the field keeps the sent text plus the key
+  //   and reports both. `sent` holds the text a send took from the focused field until the
+  //   field shows it cleared (caret back at 0) or reports text no longer starting with it.
+  const unrendered = useRef<string | null>(null)
+  const sendWhenRendered = useRef(false)
+  const sent = useRef<string | null>(null)
+  // On iOS Fabric, BaseTextInputShadowNode::layout updates state after Yoga's
+  // measureContent pass. When JS clears or shortens a multiline draft (send,
+  // prompt optimize, /model), the field clears visually while keeping the old
+  // multiline height until a later layout pass dirties Yoga. Nudge maxHeight by
+  // 0.5pt on the next commit to force Yoga to re-measure the updated state.
+  const prevDraft = useRef(draft)
+  const lastTypedDraft = useRef<string | null>(null)
+  const [iosRemeasure, setIosRemeasure] = useState(0)
+  useEffect(() => {
+    const shrunkFromJs =
+      Platform.OS === 'ios' &&
+      draft.length < prevDraft.current.length &&
+      draft !== lastTypedDraft.current
+    prevDraft.current = draft
+    lastTypedDraft.current = null
+    if (shrunkFromJs) setIosRemeasure((n) => n + 1)
+  }, [draft])
   const [candidates, setCandidates] = useState<ComposerCandidate[]>([])
   const [catalogError, setCatalogError] = useState('')
   const [loading, setLoading] = useState(false)
@@ -396,15 +453,38 @@ export function ChatComposer({
     onSubmit: onSend,
     focus: () => requestAnimationFrame(() => input.current?.focus()),
   })
+  const promptOptimize = usePromptOptimize({
+    client,
+    sessionId,
+    contextKey: `${client?.host.id ?? ''}:${sessionId ?? 'new'}`,
+    draft,
+    blocked: disabled || !!picking || voice.live,
+    onDraft: (text) => {
+      unrendered.current = null
+      sent.current = null
+      onDraft(text)
+      moveCaret(text.length)
+    },
+    focus: () => requestAnimationFrame(() => input.current?.focus()),
+    newRequestId,
+  })
+  const canOptimizePrompt =
+    Boolean(client) &&
+    Boolean(sessionId) &&
+    !disabled &&
+    !picking &&
+    !voice.live &&
+    isOptimizablePrompt(draft)
   const referenceState = useRef({ references, onReferences })
   useEffect(() => {
     referenceState.current = { references, onReferences }
   }, [references, onReferences])
-  const trigger = composerTrigger(draft, selection.start, selection.end)
-  const showCandidates = !voice.live && !bringOpen && !disabled && !!trigger
-  const needsCatalog = bringOpen || showCandidates
   const providerId = runtime?.providerId
+  const isAntigravity = isAntigravityProvider(providerId)
   const hasRuntime = !!runtime
+  const trigger = composerTrigger(draft, selection.start, selection.end)
+  const showCandidates = !voice.live && !bringOpen && !disabled && !!trigger && (!isAntigravity || trigger.kind === '/')
+  const needsCatalog = bringOpen || showCandidates
   useEffect(() => {
     if (!client || !needsCatalog) return
     const controller = new AbortController()
@@ -465,20 +545,54 @@ export function ChatComposer({
     }
   }
   function press() {
+    // Once only: a page that does not take the change must not hold the send forever.
+    if (!sendWhenRendered.current && unrendered.current !== null && unrendered.current !== draft) {
+      sendWhenRendered.current = true
+      return
+    }
+    sendWhenRendered.current = false
     if (slot.kind === 'stop') return onStop?.()
+    promptOptimize.cancel()
     if (runShortcut(draft, references.length > 0 || attachments.length > 0)) {
       onDraft('')
       onOpenRun()
       return
     }
-    onSend()
+    const taken = onSend() === true
+    // Only a focused field can have a key in flight, and only a caret away from 0 shows
+    // the clear landing (selection events need focus and a change).
+    sent.current =
+      taken &&
+      Platform.OS === 'android' &&
+      draft &&
+      input.current?.isFocused() &&
+      (selection.start > 0 || selection.end > 0)
+        ? draft
+        : null
   }
+  /** A change reported by the field; keys typed on top of the sent text keep only themselves. */
+  function fieldText(value: string) {
+    const taken = sent.current
+    if (taken === null) return value
+    if (value.startsWith(taken)) return value.slice(taken.length)
+    sent.current = null
+    return value
+  }
+  useEffect(() => {
+    // Effects of an older render can run after newer changes were reported.
+    if (unrendered.current !== draft) return
+    unrendered.current = null
+    if (sendWhenRendered.current) press()
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- once per rendered draft
+  }, [draft])
   function openBring() {
     input.current?.blur()
     setBringOpen(true)
   }
 
-  const chips = attachments.length > 0 || references.length > 0 || team
+  const teamActive = team && Boolean(onTeam)
+  const browserActive = browserUse && Boolean(onBrowserUse) && Boolean(browser)
+  const chips = attachments.length > 0 || references.length > 0 || teamActive || browserActive
   return (
     <View
       onLayout={(event) => onHeight?.(event.nativeEvent.layout.height)}
@@ -507,17 +621,18 @@ export function ChatComposer({
           loading={loading}
           error={catalogError}
           references={references}
+          antigravity={isAntigravity}
           onChoose={choose}
         />
       ) : null}
       <View
         style={{
-          backgroundColor: colors.card,
-          borderRadius: 22,
+          backgroundColor: colors.cardRaised,
+          borderRadius: radius.composer,
           paddingHorizontal: 6,
           paddingTop: chips ? 10 : 6,
           paddingBottom: 4,
-          boxShadow: `0 1px 2px rgba(28,25,23,0.05), 0 6px 20px rgba(28,25,23,0.10), 0 0 0 1px ${colors.hair}`,
+          boxShadow: shadows.composer,
         }}
       >
         {chips ? (
@@ -547,15 +662,23 @@ export function ChatComposer({
                 onPress={() =>
                   onReferences(references.filter((value) => value.kind !== reference.kind || value.id !== reference.id))
                 }
-                icon={isComputerUseReference(reference) ? <Glyph name="monitor" size={14} color={colors.run} strokeWidth={2} /> : undefined}
+                icon={isComputerUseReference(reference) ? <Glyph name="monitor" size={14} color={colors.brandInk} strokeWidth={2} /> : undefined}
               />
             ))}
-            {team ? (
+            {teamActive && onTeam ? (
               <Pill
                 label="团队"
                 accessibilityLabel="关闭这条消息的 Agent 团队"
                 onPress={() => onTeam(false)}
-                icon={<Icon name="users" size={14} color={colors.run} strokeWidth={2} />}
+                icon={<Icon name="users" size={14} color={colors.brandInk} strokeWidth={2} />}
+              />
+            ) : null}
+            {browserActive && onBrowserUse && browser ? (
+              <Pill
+                label={browserUsePillLabel(browser.preferredTarget)}
+                accessibilityLabel="关闭这条消息的操作浏览器"
+                onPress={() => onBrowserUse(false)}
+                icon={<Icon name="globe" size={14} color={colors.brandInk} strokeWidth={2} />}
               />
             ) : null}
           </ScrollView>
@@ -566,9 +689,16 @@ export function ChatComposer({
           value={draft}
           multiline
           editable={!disabled && !voice.live}
-          onChangeText={(value) => {
+          onChangeText={(reported) => {
             voice.edited()
-            const cursor = Math.min(value.length, Math.max(0, selection.end + value.length - draft.length))
+            promptOptimize.edited()
+            const value = fieldText(reported)
+            const cursor =
+              value === reported
+                ? Math.min(value.length, Math.max(0, selection.end + value.length - draft.length))
+                : value.length
+            lastTypedDraft.current = value
+            unrendered.current = value
             onDraft(value)
             setSelection({ start: cursor, end: cursor })
             setCaret(null)
@@ -582,6 +712,8 @@ export function ChatComposer({
                 }
           }
           onSelectionChange={({ nativeEvent }) => {
+            // The caret back at 0 after a send: the clear landed.
+            if (nativeEvent.selection.start === 0 && nativeEvent.selection.end === 0) sent.current = null
             setSelection(nativeEvent.selection)
             setCaret(null)
           }}
@@ -593,7 +725,7 @@ export function ChatComposer({
             // takes its place; completion restores this same editable field.
             display: voice.live ? 'none' : 'flex',
             minHeight: 44,
-            maxHeight: 136,
+            maxHeight: Platform.OS === 'ios' && (iosRemeasure & 1) ? 136.5 : 136,
             paddingHorizontal: 10,
             paddingTop: 10,
             paddingBottom: 10,
@@ -603,10 +735,11 @@ export function ChatComposer({
           }}
         />
         <VoiceFeedback voice={voice} blocked={disabled} onError={onError} />
+        {!voice.live ? <PromptOptimizeFeedback optimize={promptOptimize} blocked={disabled || !!picking} /> : null}
         {voice.live ? <VoiceRecordingBar voice={voice} canSend={voiceCanSend} /> : <View style={{ flexDirection: 'row', alignItems: 'center', gap: 2 }}>
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel="添加：技能、命令、材料"
+            accessibilityLabel={isAntigravity ? '添加：命令、材料' : '添加：技能、命令、材料'}
             accessibilityState={{ expanded: bringOpen }}
             onPress={openBring}
             style={({ pressed }) => ({
@@ -625,11 +758,15 @@ export function ChatComposer({
           <VoiceMicrophone
             blocked={!client || disabled || !!picking}
             onPress={() => {
+              promptOptimize.edited()
               input.current?.blur()
               Keyboard.dismiss()
               void voice.start()
             }}
           />
+          {sessionId ? (
+            <PromptOptimizeButton optimize={promptOptimize} canOptimize={canOptimizePrompt} />
+          ) : null}
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={slot.label}
@@ -638,12 +775,12 @@ export function ChatComposer({
             onPress={press}
             style={{ width: 44, height: 44, alignItems: 'center', justifyContent: 'center' }}
           >
-            {/* 一直是墨色实心圆：没内容时点了不动，不另外变灰；只有有内容却发不出去（断线、配置待确认）才变淡。 */}
+            {/* 一直是墨色圆角方键：没内容时点了不动，不另外变灰；只有有内容却发不出去（断线、配置待确认）才变淡。 */}
             <View
               style={{
                 width: 36,
                 height: 36,
-                borderRadius: 18,
+                borderRadius: radius.key,
                 backgroundColor: colors.btn,
                 opacity: slot.kind === 'blocked' ? 0.35 : 1,
                 alignItems: 'center',
@@ -665,6 +802,7 @@ export function ChatComposer({
         client={client}
         workDir={workDir}
         lean={lean}
+        antigravity={isAntigravity}
         candidates={candidates}
         loading={loading}
         error={catalogError}
@@ -672,8 +810,11 @@ export function ChatComposer({
         draft={draft}
         picking={picking}
         onPick={(kind) => void pick(kind)}
-        team={team}
+        team={teamActive}
         onTeam={onTeam}
+        browser={browser}
+        browserUse={browserActive}
+        onBrowserUse={onBrowserUse}
         computer={computer}
         onComputerSelected={(value) => {
           const current = referenceState.current

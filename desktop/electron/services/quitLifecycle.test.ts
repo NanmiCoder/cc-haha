@@ -6,7 +6,7 @@ import { describe, expect, it, vi } from 'vitest'
 
 // Execute the production registration without booting Electron or user sidecars.
 // Dependencies are fixtures; the before-quit handler and its state are real.
-function quitFixture(failingStep?: string, rejectServer = false, rejectPublicAccess = false, dataMigration: { running: boolean; cancelActive(): void; wait(): Promise<void> } | null = null) {
+function quitFixture(failingStep?: string, rejectServer = false, rejectPublicAccess = false, dataMigration: { running: boolean; cancelActive(): void; wait(): Promise<void> } | null = null, p2pClosed?: Promise<void>) {
   const desktopDir = path.basename(process.cwd()) === 'desktop'
     ? process.cwd()
     : path.join(process.cwd(), 'desktop')
@@ -35,11 +35,17 @@ function quitFixture(failingStep?: string, rejectServer = false, rejectPublicAcc
   const context = {
     app, isQuitting: false, quitCleanupStarted: false, quitCleanupFinished: false,
     dataMigration,
-    mainWindow: {}, saveWindowState: cleanup('window'),
+    preventSleepService: { dispose: cleanup('preventSleep') },
+    idlePowerService: { dispose: cleanup('idlePower') },
+    mainWindow: {}, mainWindowRevealed: true, saveWindowState: cleanup('window'),
     trayController: { dispose: cleanup('tray') },
+    usageMenuBarTrayController: { dispose: cleanup('usageMenuBarTray') },
     terminalService: { killAll: cleanup('terminal') },
     previewService: { close: cleanup('preview') },
     petWindowController: { dispose: cleanup('pet') },
+    usageWidgetWindowController: { dispose: cleanup('usageWidget') },
+    themeDiyWindow: null,
+    p2pTerminator: { dispose: () => { cleanup('p2p')(); return p2pClosed } },
     workspaceBrowserService: null,
     publicAccessManager: {
       dispose: () => {
@@ -86,7 +92,8 @@ describe('Electron quit lifecycle', () => {
     expect(fixture.requestQuit().preventDefault).toHaveBeenCalledOnce()
     expect(fixture.exit).not.toHaveBeenCalled()
     await settle()
-    expect(fixture.calls).toEqual(['window', 'tray', 'terminal', 'preview', 'pet', 'publicAccess', 'server'])
+    expect(fixture.calls).toEqual(['preventSleep', 'idlePower', 'window', 'tray', 'usageMenuBarTray', 'terminal', 'preview', 'pet', 'usageWidget', 'p2p', 'publicAccess', 'server'])
+    expect(fixture.context.console.error).not.toHaveBeenCalled()
 
     fixture.finishServer()
     await settle()
@@ -94,13 +101,13 @@ describe('Electron quit lifecycle', () => {
     expect(fixture.exit).toHaveBeenCalledOnce()
   })
 
-  it.each(['window', 'tray', 'terminal', 'preview', 'pet', 'publicAccess'])(
+  it.each(['idlePower', 'window', 'tray', 'terminal', 'preview', 'pet', 'p2p', 'publicAccess'])(
     'still stops the server and quits when %s cleanup throws', async step => {
       const fixture = quitFixture(step)
       expect(() => fixture.requestQuit()).not.toThrow()
       fixture.requestQuit()
       await settle()
-      expect(fixture.calls).toEqual(['window', 'tray', 'terminal', 'preview', 'pet', 'publicAccess', 'server'])
+      expect(fixture.calls).toEqual(['preventSleep', 'idlePower', 'window', 'tray', 'usageMenuBarTray', 'terminal', 'preview', 'pet', 'usageWidget', 'p2p', 'publicAccess', 'server'])
       expect(fixture.exit).not.toHaveBeenCalled()
 
       fixture.finishServer()
@@ -110,6 +117,21 @@ describe('Electron quit lifecycle', () => {
       expect(fixture.exit).toHaveBeenCalledOnce()
     },
   )
+
+  it('lets phones see their direct connections close before the server stops, without holding up the tunnel', async () => {
+    let closeDirect!: () => void
+    const directClosed = new Promise<void>(resolve => { closeDirect = resolve })
+    const fixture = quitFixture(undefined, false, false, null, directClosed)
+    fixture.requestQuit()
+    await settle()
+    expect(fixture.calls).toEqual(['preventSleep', 'idlePower', 'window', 'tray', 'usageMenuBarTray', 'terminal', 'preview', 'pet', 'usageWidget', 'p2p', 'publicAccess'])
+    closeDirect()
+    await settle()
+    expect(fixture.calls.at(-1)).toBe('server')
+    fixture.finishServer()
+    await settle()
+    expect(fixture.exit).toHaveBeenCalledOnce()
+  })
 
   it('still waits for the server if public access cleanup rejects asynchronously', async () => {
     const fixture = quitFixture(undefined, false, true)
@@ -138,6 +160,17 @@ describe('Electron quit lifecycle', () => {
     await settle()
     expect(fixture.context.console.error).toHaveBeenCalled()
     expect(fixture.app.quit).toHaveBeenCalledOnce()
+    expect(fixture.exit).toHaveBeenCalledOnce()
+  })
+
+  it('does not overwrite saved window state when quitting before a hidden login window was ever shown', async () => {
+    const fixture = quitFixture()
+    fixture.context.mainWindowRevealed = false
+    fixture.requestQuit()
+    await settle()
+    expect(fixture.calls).not.toContain('window')
+    fixture.finishServer()
+    await settle()
     expect(fixture.exit).toHaveBeenCalledOnce()
   })
 })

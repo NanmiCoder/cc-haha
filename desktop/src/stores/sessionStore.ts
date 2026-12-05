@@ -3,7 +3,7 @@ import {
   sessionsApi,
   type BatchDeleteSessionsResponse,
   type BranchSessionResponse,
-  type CreateSessionRepositoryOptions,
+  type CreateSessionRequest,
   type ProjectSessionHistoryParams,
   type ProjectSessionHistoryResponse,
 } from '../api/sessions'
@@ -11,7 +11,7 @@ import { ApiError } from '../api/client'
 import { useSessionRuntimeStore } from './sessionRuntimeStore'
 import { useSettingsStore } from './settingsStore'
 import { useTabStore } from './tabStore'
-import type { AgentProfile, LocalIndexStatus, SessionListItem } from '../types/session'
+import type { LocalIndexStatus, SessionListItem } from '../types/session'
 import type { PermissionMode } from '../types/settings'
 import type { RuntimeSelection } from '../types/runtime'
 import { isPlaceholderSessionTitle } from '../lib/sessionTitle'
@@ -33,13 +33,12 @@ export type ProjectHistoryState = {
 }
 type RecentProjectBoundary = { beforeModifiedAt: string; beforeId: string }
 
-type CreateSessionOptions = {
-  agentProfile?: AgentProfile
-  repository?: CreateSessionRepositoryOptions
-  permissionMode?: PermissionMode
-}
+type CreateSessionOptions = Omit<CreateSessionRequest, 'workDir'>
 
 type BranchSessionResult = Pick<BranchSessionResponse, 'sessionId' | 'title' | 'workDir'>
+
+export type ArchiveSessionsFailure = { id: string; error: unknown }
+export type ArchiveSessionsResult = { successes: string[]; failures: ArchiveSessionsFailure[] }
 
 type SessionStore = {
   sessions: SessionListItem[]
@@ -54,6 +53,7 @@ type SessionStore = {
   recentSessionIds: Set<string>
   recentProjectBoundaries: Record<string, RecentProjectBoundary>
   projectSessionTotals: Record<string, number>
+  projectArchivedTotals: Record<string, number>
   projectHistory: Record<string, ProjectHistoryState>
 
   fetchSessions: (project?: string) => Promise<void>
@@ -76,9 +76,13 @@ type SessionStore = {
   deselectSessions: (ids: string[]) => void
   clearSessionSelection: () => void
   renameSession: (id: string, title: string) => Promise<void>
+  setSessionArchived: (id: string, archived: boolean) => Promise<void>
+  /** Archives or restores each id in order and refreshes the list once. */
+  setSessionsArchived: (ids: string[], archived: boolean) => Promise<ArchiveSessionsResult>
   updateSessionTitle: (id: string, title: string) => void
   updateSessionMessageCount: (id: string, messageCount: number) => void
   updateSessionPermissionMode: (id: string, mode: PermissionMode) => void
+  updateSessionWorkDir: (id: string, workDir: string) => void
   setActiveSession: (id: string | null) => void
 }
 
@@ -97,6 +101,7 @@ const pendingCreatedSessionIds = new Set<string>()
 // those authoritative names so a later stale `Untitled Session` row cannot
 // erase them while the local index reconciles.
 const pendingSessionTitles = new Map<string, string>()
+const pendingSessionWorkDirs = new Map<string, string>()
 
 export const useSessionStore = create<SessionStore>((set, get) => ({
   sessions: [],
@@ -111,6 +116,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   recentSessionIds: new Set(),
   recentProjectBoundaries: {},
   projectSessionTotals: {},
+  projectArchivedTotals: {},
   projectHistory: {},
 
   fetchSessions: async (project?: string) => {
@@ -124,6 +130,12 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       const response = await sessionsApi.list(buildSessionListParams(project))
       if (requestId !== get().sessionListRequestId) return
       const raw = response.sessions
+      // Only server rows can acknowledge a cwd notification. During index
+      // building, mergeSessionList also visits retained local rows.
+      for (const row of raw) {
+        if (pendingSessionWorkDirs.get(row.id) === row.workDir) pendingSessionWorkDirs.delete(row.id)
+      }
+      const archivedIds = response.archivedSessionIds ? new Set(response.archivedSessionIds) : null
       const indexStatus = response.index ?? null
       useSessionRuntimeStore.getState().syncFromSessions(raw, runtimeSelections)
       let syncedSessions: SessionListItem[] = []
@@ -137,7 +149,9 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         // page. Closing its tab releases it even while the index is building.
         const retainedSessions = state.sessions.filter((session) => (
           !state.historicalSessionIds.has(session.id) || historicalSessionIds.has(session.id) || projectSessionIds.has(session.id)
-        ))
+        )).map((session) => archivedIds && Boolean(session.archived) !== archivedIds.has(session.id)
+          ? { ...session, archived: archivedIds.has(session.id) }
+          : session)
         const incomingSessions = reconcilePendingCreatedSessions(raw, retainedSessions)
         const incomingIds = new Set(incomingSessions.map((session) => session.id))
         const retainedHistory = retainedSessions.filter((session) => (
@@ -160,6 +174,9 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
           recentProjectBoundaries: shouldRetainRenderedSessions(indexStatus) ? {} : buildRecentProjectBoundaries(raw),
           projectSessionTotals: response.projects
             ? Object.fromEntries(response.projects.map((project) => [project.projectRoot, project.total]))
+            : {},
+          projectArchivedTotals: response.projects
+            ? Object.fromEntries(response.projects.map((project) => [project.projectRoot, project.archivedTotal ?? 0]))
             : {},
           indexStatus,
           isLoading: indexStatus?.state === 'building' && sessions.length === 0,
@@ -315,9 +332,14 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       ...(options?.agentProfile ? { agentProfile: options.agentProfile } : {}),
       ...(options?.repository ? { repository: options.repository } : {}),
       ...(requestedPermissionMode ? { permissionMode: requestedPermissionMode } : {}),
+      ...(options?.launchProviderId ? { launchProviderId: options.launchProviderId } : {}),
+      ...(options?.providerId ? { providerId: options.providerId } : {}),
+      ...(options?.modelId ? { modelId: options.modelId } : {}),
+      ...(options?.effortLevel ? { effortLevel: options.effortLevel } : {}),
     })
     invalidateRecentProjectsCache()
     const now = new Date().toISOString()
+    const launchProviderId = options?.launchProviderId ?? options?.providerId
     const optimisticSession: SessionListItem = {
       id,
       title: 'New Session',
@@ -330,6 +352,8 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       workDirExists: true,
       permissionMode: requestedPermissionMode,
       agentProfile: options?.agentProfile ?? 'standard',
+      ...(launchProviderId ? { runtimeProviderId: launchProviderId } : {}),
+      ...(options?.modelId ? { runtimeModelId: options.modelId } : {}),
     }
 
     pendingCreatedSessionIds.add(id)
@@ -351,20 +375,39 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     })
     invalidateRecentProjectsCache()
     const sourceSession = get().sessions.find((session) => session.id === sourceSessionId)
+    const sourceRuntimeSelection = useSessionRuntimeStore.getState().selections[sourceSessionId]
     const now = new Date().toISOString()
+    const runtimeProviderId =
+      result.runtimeProviderId !== undefined
+        ? result.runtimeProviderId
+        : sourceRuntimeSelection?.providerId !== undefined
+          ? sourceRuntimeSelection.providerId
+          : sourceSession?.runtimeProviderId
+    const runtimeModelId =
+      result.runtimeModelId ?? sourceRuntimeSelection?.modelId ?? sourceSession?.runtimeModelId
+    const effortLevel =
+      result.effortLevel ?? sourceRuntimeSelection?.effortLevel ?? sourceSession?.effortLevel
+    const permissionMode = result.permissionMode ?? sourceSession?.permissionMode
     const optimisticSession: SessionListItem = {
       id: result.sessionId,
       title: result.title || 'New Session',
       createdAt: now,
       modifiedAt: now,
-      messageCount: 0,
+      messageCount: typeof result.messageCount === 'number' && result.messageCount > 0
+        ? result.messageCount
+        : Math.max(1, sourceSession?.messageCount ?? 1),
       projectPath: sourceSession?.projectPath ?? '',
       projectRoot: sourceSession?.projectRoot ?? sourceSession?.workDir ?? result.workDir ?? null,
       workDir: result.workDir ?? sourceSession?.workDir ?? null,
       workDirExists: true,
+      ...(permissionMode ? { permissionMode } : {}),
+      ...(runtimeProviderId !== undefined ? { runtimeProviderId } : {}),
+      ...(runtimeModelId ? { runtimeModelId } : {}),
+      ...(effortLevel ? { effortLevel } : {}),
     }
 
     pendingCreatedSessionIds.add(result.sessionId)
+    useSessionRuntimeStore.getState().syncFromSessions([optimisticSession])
     set((state) => ({
       sessions: state.sessions.some((session) => session.id === result.sessionId)
         ? state.sessions.map((session) =>
@@ -385,13 +428,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
 
   deleteSession: async (id: string) => {
     await sessionsApi.delete(id)
-    releaseWorkspaceSession(id)
-    useTabStore.getState().markSessionsDeleted([id])
-    pendingCreatedSessionIds.delete(id)
-    pendingSessionTitles.delete(id)
-    invalidateRecentProjectsCache()
-    useSessionRuntimeStore.getState().clearSelection(id)
-    excludeDeletedProjectSessions([id])
+    await releaseDeletedSessions([id])
     set((s) => ({
       sessions: s.sessions.filter((session) => session.id !== id),
       historicalSessionIds: removeIdsFromSet(s.historicalSessionIds, [id]),
@@ -407,17 +444,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   deleteSessions: async (ids: string[]) => {
     const sessionIds = [...new Set(ids)].filter(Boolean)
     const result = await sessionsApi.batchDelete(sessionIds)
-    if (result.successes.length > 0) {
-      invalidateRecentProjectsCache()
-    }
-    for (const id of result.successes) {
-      releaseWorkspaceSession(id)
-      pendingCreatedSessionIds.delete(id)
-      pendingSessionTitles.delete(id)
-      useSessionRuntimeStore.getState().clearSelection(id)
-    }
-    excludeDeletedProjectSessions(result.successes)
-    useTabStore.getState().markSessionsDeleted(result.successes)
+    await releaseDeletedSessions(result.successes)
     set((s) => ({
       sessions: s.sessions.filter((session) => !result.successes.includes(session.id)),
       historicalSessionIds: removeIdsFromSet(s.historicalSessionIds, result.successes),
@@ -454,6 +481,77 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     selectedSessionIds: removeIdsFromSet(s.selectedSessionIds, ids),
   })),
   clearSessionSelection: () => set({ selectedSessionIds: new Set() }),
+
+  setSessionArchived: async (id, archived) => {
+    const { failures } = await get().setSessionsArchived([id], archived)
+    if (failures.length > 0) throw failures[0]!.error
+  },
+
+  setSessionsArchived: async (ids, archived) => {
+    const successes: string[] = []
+    const failures: ArchiveSessionsFailure[] = []
+    const restoredSessions: SessionListItem[] = []
+    // One request at a time: each archive is checked against the session's
+    // activity on the server, and a batch must not race its own refresh.
+    for (const id of ids) {
+      try {
+        // The restored row can be older than the sidebar preview and absent
+        // from the cache. Read its metadata before the mutation, so a failed
+        // read leaves the archive intact and a fully loaded project can regain
+        // the actual row.
+        const restored = archived ? null : { ...await sessionsApi.getSummary(id), archived: false }
+        await sessionsApi.setArchived(id, archived)
+        if (restored) restoredSessions.push(restored)
+        successes.push(id)
+      } catch (error) {
+        failures.push({ id, error })
+      }
+    }
+    if (successes.length === 0) return { successes, failures }
+
+    // This is a reversible visibility change. Keep open tabs, workspace state,
+    // runtime selections and connections intact; only delete releases them.
+    if (archived) {
+      for (const id of successes) pendingCreatedSessionIds.delete(id)
+      excludeDeletedProjectSessions(successes)
+    } else {
+      for (const request of projectHistoryRequests.values()) {
+        for (const id of successes) request.excludedSessionIds.delete(id)
+      }
+    }
+    invalidateRecentProjectsCache()
+    const changed = new Set(successes)
+    const openIds = getOpenSessionIds()
+    const restoredIdsByRoot = new Map<string, string[]>()
+    for (const session of restoredSessions) {
+      const root = session.projectRoot || session.workDir || session.projectPath
+      restoredIdsByRoot.set(root, [...restoredIdsByRoot.get(root) ?? [], session.id])
+    }
+    set((state) => ({
+      sessions: archived
+        ? state.sessions.map((session) => changed.has(session.id) ? { ...session, archived } : session)
+        : mergeSessionList([...restoredSessions, ...state.sessions.filter((session) => !changed.has(session.id))], state.sessions),
+      recentSessionIds: archived ? removeIdsFromSet(state.recentSessionIds, successes) : state.recentSessionIds,
+      historicalSessionIds: successes.some((id) => openIds.has(id))
+        ? new Set([...state.historicalSessionIds, ...successes.filter((id) => openIds.has(id))])
+        : state.historicalSessionIds,
+      selectedSessionIds: removeIdsFromSet(state.selectedSessionIds, successes),
+      projectHistory: archived
+        ? removeProjectHistorySessionIds(state.projectHistory, successes)
+        : Object.fromEntries(Object.entries(state.projectHistory).map(([root, history]) => [root, {
+          ...history,
+          sessionIds: restoredIdsByRoot.has(root)
+            ? new Set([...history.sessionIds, ...restoredIdsByRoot.get(root)!])
+            : history.sessionIds,
+          excludedSessionIds: removeIdsFromSet(history.excludedSessionIds ?? new Set(), successes),
+        }])),
+      // A response begun before this mutation may still contain the old flag.
+      sessionListRequestId: ++fetchSessionsRequestId,
+      isLoading: false,
+    }))
+    await get().fetchSessions()
+    return { successes, failures }
+  },
 
   renameSession: async (id: string, title: string) => {
     await sessionsApi.rename(id, title)
@@ -494,6 +592,20 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         session.id === id ? { ...session, permissionMode: mode } : session,
       ),
     }))
+  },
+
+  updateSessionWorkDir: (id, workDir) => {
+    if (!workDir.trim()) return
+    pendingSessionWorkDirs.set(id, workDir)
+    if (get().sessions.find(row => row.id === id)?.workDir === workDir) return
+    sessionsApi.invalidateGitInfo(id)
+    set((state) => {
+      const session = state.sessions.find(row => row.id === id)
+      if (!session || session.workDir === workDir) return state
+      return { sessions: state.sessions.map(row => row.id === id
+        ? { ...row, workDir, workDirExists: true, workspaceState: 'available' as const }
+        : row) }
+    })
   },
 
   setActiveSession: (id) => set({ activeSessionId: id }),
@@ -542,6 +654,23 @@ function buildRecentProjectBoundaries(sessions: SessionListItem[]): Record<strin
   return boundaries
 }
 
+async function releaseDeletedSessions(ids: string[]): Promise<void> {
+  if (!ids.length) return
+  // chatStore uses sessionStore to update titles during live turns.
+  const { useChatStore } = await import('./chatStore')
+  for (const id of ids) {
+    useChatStore.getState().markSessionCompletionRead(id)
+    releaseWorkspaceSession(id)
+    pendingCreatedSessionIds.delete(id)
+    pendingSessionTitles.delete(id)
+    pendingSessionWorkDirs.delete(id)
+    useSessionRuntimeStore.getState().clearSelection(id)
+  }
+  invalidateRecentProjectsCache()
+  useTabStore.getState().markSessionsDeleted(ids)
+  excludeDeletedProjectSessions(ids)
+}
+
 function excludeDeletedProjectSessions(ids: string[]): void {
   for (const request of projectHistoryRequests.values()) {
     for (const id of ids) request.excludedSessionIds.add(id)
@@ -584,7 +713,7 @@ export function reconcileSessionSnapshots(
   return snapshots.map((snapshot) => {
     const current = currentById.get(snapshot.id)
     return current && sessionModifiedTime(current) >= sessionModifiedTime(snapshot)
-      ? current
+      ? (snapshot.archived !== undefined ? { ...current, archived: snapshot.archived } : current)
       : snapshot
   })
 }
@@ -598,7 +727,7 @@ function mergeSessionList(
 
   for (const item of incoming) {
     const current = currentById.get(item.id)
-    const candidate = applyPendingSessionTitle(preserveLocalTitle(current, item))
+    const candidate = applyPendingSessionWorkDir(applyPendingSessionTitle(preserveLocalTitle(current, item)))
     const existing = byId.get(candidate.id)
     if (!existing || sessionModifiedTime(candidate) > sessionModifiedTime(existing)) {
       byId.set(candidate.id, candidate)
@@ -606,6 +735,13 @@ function mergeSessionList(
   }
 
   return [...byId.values()].sort((a, b) => sessionModifiedTime(b) - sessionModifiedTime(a))
+}
+
+function applyPendingSessionWorkDir(session: SessionListItem): SessionListItem {
+  const workDir = pendingSessionWorkDirs.get(session.id)
+  if (!workDir) return session
+  if (session.workDir === workDir) return session
+  return { ...session, workDir, workDirExists: true, workspaceState: 'available' }
 }
 
 function applyPendingSessionTitle(session: SessionListItem): SessionListItem {

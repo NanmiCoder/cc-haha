@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { UIAttachment, UIMessage } from '../../types/chat'
 import { withAgentTeamRequest } from '../../lib/agentTeamRequest'
+import { withBrowserUseRequest } from '../../lib/browserUseRequest'
 import { useCapabilityCatalogStore } from '../../stores/capabilityCatalogStore'
 import { formatWorkspaceReferencePrompt, type WorkspaceChatReference } from '../../stores/workspaceChatContextStore'
 import {
@@ -264,6 +265,33 @@ describe('buildUserMessageResendPayload', () => {
     ])
   })
 
+  it('keeps a desktop previewUrl for the edited bubble without sending it over the wire', () => {
+    const draft = createUserMessageEditDraft({
+      content: 'Check this',
+      modelContent: '@"E:\\Tool\\Temp\\shot.png"\n\nCheck this',
+      attachments: [{
+        type: 'image',
+        name: 'shot.png',
+        path: 'E:\\Tool\\Temp\\shot.png',
+        previewUrl: 'data:image/png;base64,THUMB',
+        mimeType: 'image/png',
+      }],
+    })
+
+    expect(draft.attachments[0]?.previewUrl).toBe('data:image/png;base64,THUMB')
+    const payload = buildUserMessageResendPayload({ ...draft, text: 'Check this again' }, labels)!
+    expect(payload.attachments).toEqual([
+      { type: 'image', name: 'shot.png', mimeType: 'image/png', path: 'E:\\Tool\\Temp\\shot.png' },
+    ])
+    expect(payload.options.displayAttachments).toEqual([
+      expect.objectContaining({
+        type: 'image',
+        path: 'E:\\Tool\\Temp\\shot.png',
+        previewUrl: 'data:image/png;base64,THUMB',
+      }),
+    ])
+  })
+
   it('carries session references as an option, not inside the text', () => {
     const payload = buildUserMessageResendPayload(
       { text: 'Compare', attachments: [], sessionReferences: [{ sessionId: 'session-b' }] },
@@ -349,6 +377,24 @@ describe('capability pills in edit and resend', () => {
     const draft = createUserMessageEditDraft({ content: `${SKILL} 做个落地页`, modelContent: withAgentTeamRequest(`${SKILL} 做个落地页`) })
     const payload = buildUserMessageResendPayload({ ...draft, text: '做个落地页', agentTeam: false }, labels)
     expect(payload?.content).toBe('做个落地页')
+  })
+
+  it('restores the Browser Use pill target, lets the user change or remove it, and resends cleanly', () => {
+    const modelContent = withBrowserUseRequest('打开 modeldial.com', 'workspace')
+    const draft = createUserMessageEditDraft({ content: '打开 modeldial.com', modelContent })
+    expect(draft).toEqual({
+      text: '打开 modeldial.com',
+      attachments: [],
+      sessionReferences: [],
+      browserUse: 'workspace',
+    })
+
+    const switched = buildUserMessageResendPayload({ ...draft, browserUse: 'chrome' }, labels)
+    expect(switched?.content).toBe(withBrowserUseRequest('打开 modeldial.com', 'chrome'))
+    expect(switched?.options.displayContent).toBe('打开 modeldial.com')
+
+    const removed = buildUserMessageResendPayload({ ...draft, browserUse: undefined }, labels)
+    expect(removed?.content).toBe('打开 modeldial.com')
   })
 
   it('edits a pill under the name the composer showed and still sends its identity', () => {

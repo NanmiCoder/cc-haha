@@ -21,16 +21,27 @@ const runtimeSchema = z.strictObject({
   providerId: identifier.nullable(), modelId: identifier,
   effortLevel: z.string().min(1).max(30).optional(), openAIFastMode: z.boolean().optional(),
 })
+const worktreeModeSchema = z.enum(['direct', 'new'])
 const delegationEntrySchema = z.strictObject({
   id: identifier.optional(), prompt: z.string().trim().min(1).max(32_000),
   title: z.string().max(200).optional(), workDir: z.string().max(4096).optional(),
+  worktreeMode: worktreeModeSchema.optional(),
   runtime: runtimeSchema.optional(), model: identifier.optional(), providerId: identifier.nullable().optional(),
   userInstruction: z.strictObject({ messageId: identifier, quote: z.string().trim().min(1).max(4000) }).optional(),
   requestId: z.undefined().optional(),
 }).refine(value => !value.runtime || (value.model === undefined && value.providerId === undefined), 'Use runtime or legacy model/providerId, not both')
 const delegationSchema = z.strictObject({ requestId: identifier, sessions: z.array(delegationEntrySchema).min(1).max(8) })
 const revisionSchema = z.strictObject({ expectedRevision: z.number().int().nonnegative() })
-const updateSchema = revisionSchema.extend({ selections: z.array(z.strictObject({ id: identifier, runtime: runtimeSchema })).min(1).max(8) })
+const updateSelectionSchema = z.strictObject({
+  id: identifier,
+  runtime: runtimeSchema.optional(),
+  workDir: z.string().trim().min(1).max(4096).nullable().optional(),
+  worktreeMode: worktreeModeSchema.optional(),
+}).refine(
+  value => value.runtime !== undefined || value.workDir !== undefined || value.worktreeMode !== undefined,
+  'At least one of runtime, workDir, or worktreeMode is required',
+)
+const updateSchema = revisionSchema.extend({ selections: z.array(updateSelectionSchema).min(1).max(8) })
 const changeSchema = z.strictObject({
   requestId: identifier, mode: z.enum(['after_turn', 'immediate']).optional(), resume: z.boolean().optional(),
   selections: z.array(z.strictObject({ sessionId: identifier, runtime: runtimeSchema })).min(1).max(8),
@@ -89,7 +100,9 @@ export async function handleSessionCollaborationUiApi(req: Request, url: URL, se
     if (!sessionId) throw ApiError.notFound('Session id required')
     if (parts.length === 2 && parts[1] === 'delegation' && req.method === 'GET') {
       const [batches, models, changes, status, sessions] = await Promise.all([service.listBatches(sessionId), service.getModels(), service.listModelChanges(sessionId), service.groupStatus(sessionId), service.getMemberRuntimes(sessionId)])
-      return Response.json({ batches, models, changes, status, sessions })
+      const needsWorkspace = batches.some(batch => batch.state === 'review' || batch.state === 'failed')
+      const workspace = needsWorkspace ? await service.getWorkspaceContext(sessionId) : null
+      return Response.json({ batches, models, changes, status, sessions, ...(workspace ? { workspace } : {}), stateResetBackup: service.stateResetBackup })
     }
     if (parts.length === 4 && parts[1] === 'batches' && req.method === 'POST') {
       const body = await jsonBody(req)

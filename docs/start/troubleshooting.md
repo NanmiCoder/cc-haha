@@ -17,7 +17,7 @@ order: 4
 
 **为什么** — 文件没坏。macOS 会给从网上下载的包打一个隔离标记，遇到没有 Apple 签名的应用就拒绝启动，而报错文案写成了「已损坏」，非常有误导性。
 
-**怎么办** — 从同一个 Release 下载 `install-macos-unsigned.sh`，放到和 DMG 同一个文件夹，执行 `bash install-macos-unsigned.sh`；或者应用已经在「应用程序」里的话，直接执行 `xattr -dr com.apple.quarantine "/Applications/Claude Code Haha.app"`。完整说明见 [下载与安装](./install.md)。
+**怎么办** — Releases 里的正式版本已经签名和公证，遇到这个提示多半是装了未签名的开发构建。把构建附带的 `install-macos-unsigned.sh` 放到和 DMG 同一个文件夹，执行 `bash install-macos-unsigned.sh`；或者应用已经在「应用程序」里的话，直接执行 `xattr -dr com.apple.quarantine "/Applications/Claude Code Haha.app"`。完整说明见 [下载与安装](./install.md)。
 
 ### Windows 弹出 SmartScreen 蓝屏
 
@@ -46,7 +46,7 @@ order: 4
 
 ### 双击后什么都没发生
 
-**为什么** — 最常见的是下错了 CPU 架构：Apple Silicon 的机器装了 `mac-x64`，或者 ARM64 的 Windows 装了 `win-x64`。
+**为什么** — 最常见的是下错了 CPU 架构：Apple 芯片的 Mac 装了 `macOS-Intel`，或者 ARM64 的 Windows 装了 `Windows-x64`。
 
 **怎么办** — 对照 [下载与安装](./install.md) 重新确认架构，下对的那个包重装。旧版进程还在跑的话也会互相打架，先全部退掉。
 
@@ -206,6 +206,17 @@ order: 4
 6. 第一次在应用中确认 Computer Use 的统一授权弹窗了吗？确认后所有应用共用这一次授权；还要确保目标应用正在运行、没有被系统权限拦住。
 
 完整说明见 [Computer Use](../desktop/computer-use.md)。
+
+## 云端服务端或 Mac mini 远程连不上
+
+**现象** — 在 **设置 → 服务端连接** 配对超时、报 `401` / `403`、WebSocket 反复重连，或远程浏览器打不开。
+
+**怎么办** — 先确认你的目标地址不是 **手机连接** 的 `17463` 端口地址，再按报错症状直接查 [云端部署与远程连接排障 FAQ](../server/troubleshooting.md)：
+
+- 连接超时 / 安全组与内网 IP 排查：[连接超时与安全组](../server/troubleshooting.md#timeout)
+- 401 / 403 / 配对码过期或锁定：[认证与配对排障](../server/troubleshooting.md#auth)
+- WebSocket 断连与反向代理配置：[WebSocket 与流式中断](../server/troubleshooting.md#websocket)
+- 客户端与服务端版本不一致：[协议版本不兼容](../server/troubleshooting.md#version)
 
 ## 还是没解决
 

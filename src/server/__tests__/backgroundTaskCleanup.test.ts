@@ -4,6 +4,7 @@ import {
   __resetWebSocketHandlerStateForTests,
   getSessionChatActivityState,
   getSessionTurnState,
+  hasSessionPowerActivity,
   handleWebSocket,
   stopSessionTurn,
 } from '../ws/handler.js'
@@ -13,6 +14,7 @@ import { computerUseApprovalService } from '../services/computerUseApprovalServi
 import { sessionService } from '../services/sessionService.js'
 import * as teamPlanRuntime from '../services/teamPlanRuntime.js'
 import { migrationMaintenance } from '../migrationMaintenance.js'
+import { powerActivityClock } from '../services/powerActivityClock.js'
 
 async function flushMicrotasks() {
   for (let index = 0; index < 30; index++) await Promise.resolve()
@@ -76,6 +78,21 @@ afterEach(() => {
 })
 
 describe('background task cleanup boundaries', () => {
+  it.each(['local_bash', 'local_agent', 'remote_agent'])('power counts %s lifecycle success once after the root has ended', async type => {
+    const s = setup()
+    const initial = powerActivityClock.read(false)
+    s.startTask('background-power', type)
+    expect(hasSessionPowerActivity()).toBe(true)
+    const terminal = { type: 'system', subtype: 'task_notification', task_id: 'background-power', status: 'completed' }
+    s.dispatch(terminal)
+    await flushMicrotasks()
+    expect(hasSessionPowerActivity()).toBe(false)
+    expect(powerActivityClock.read(false).completionSequence).toBe(initial.completionSequence + 1)
+    s.dispatch(terminal)
+    await flushMicrotasks()
+    expect(powerActivityClock.read(false).completionSequence).toBe(initial.completionSequence + 1)
+  })
+
   it('bounds a silent task from disconnect and converges both activity and runtime state', async () => {
     const s = setup()
     s.startTask()
@@ -504,5 +521,38 @@ describe('background task cleanup boundaries', () => {
       taskId: 'bash-1', status: 'failed', summary: expect.stringContaining('could not be confirmed'),
     }))
     expect(getSessionChatActivityState(s.sessionId)).toBe('idle')
+  })
+
+  it('forwards CLI Goal cleared during stop_generation while keeping stale Goal continuing suppressed', async () => {
+    const s = setup()
+    handleWebSocket.message(s.ws, JSON.stringify({ type: 'user_message', content: 'work' }))
+    await flushMicrotasks()
+    s.dispatch({ type: 'system', subtype: 'session_state_changed', state: 'running' })
+    handleWebSocket.message(s.ws, JSON.stringify({ type: 'stop_generation' }))
+    await flushMicrotasks()
+    s.dispatch({
+      type: 'system',
+      subtype: 'local_command_output',
+      content: '<local-command-stdout>Goal cleared: ship feature</local-command-stdout>',
+    })
+    s.dispatch({
+      type: 'system',
+      subtype: 'local_command_output',
+      content: '<local-command-stdout>Goal continuing: still incomplete</local-command-stdout>',
+    })
+    s.dispatch({ type: 'result', subtype: 'success', is_error: false, result: '' })
+    await flushMicrotasks()
+
+    const goalEvents = s.ws.sent.filter(
+      (message: any) => message.type === 'system_notification' && message.subtype === 'goal_event',
+    )
+    expect(goalEvents).toEqual([
+      expect.objectContaining({
+        type: 'system_notification',
+        subtype: 'goal_event',
+        message: 'Goal cleared: ship feature',
+        data: { action: 'cleared', message: 'Goal cleared: ship feature' },
+      }),
+    ])
   })
 })

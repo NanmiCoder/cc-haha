@@ -21,7 +21,10 @@ import {
 } from '../services/traceCaptureService.js'
 import type { CreateProviderInput } from '../types/provider.js'
 import { buildComputerUseTools } from '../../vendor/computer-use-mcp/tools.js'
-import { GROK_MODEL_CATALOG, setGrokRuntimeModelCatalog } from '../../services/grokAuth/models.js'
+import { clearGrokModelCatalogCache } from '../../services/grokAuth/modelCatalog.js'
+import { getDesktopGrokModelCatalog } from '../services/grokModelCatalog.js'
+import { hahaGrokOAuthService } from '../services/hahaGrokOAuthService.js'
+import { MODEL_CONTEXT_WINDOWS_ENV_KEY } from '../../utils/model/modelContextWindows.js'
 
 // ─── Test helpers ─────────────────────────────────────────────────────────────
 
@@ -712,7 +715,8 @@ describe('ProviderService', () => {
         expect(typeof env.CLAUDE_CODE_MODEL_CONTEXT_WINDOWS).toBe('string')
         expect(JSON.parse(env.CLAUDE_CODE_MODEL_CONTEXT_WINDOWS)).toEqual({
           'gpt-6-sol': 258_400,
-          'gpt-6.1-sol': 258_400,
+          'gpt-6.1-sol': 475_000,
+          'gpt-6.1-terra': 475_000,
           'gpt-6-luna': 258_400,
           'gpt-5.6-sol': 353_400,
           'gpt-5.6-terra': 353_400,
@@ -832,10 +836,26 @@ describe('ProviderService', () => {
     describe('Grok Official provider metadata', () => {
       test('keeps discovered capabilities in launch env and removes stale snapshots from settings', async () => {
         const catalog = [{
-          value: 'grok-future-release', label: 'Future', description: '',
+          value: 'grok-future-release', label: 'Future', description: '', contextWindow: 750_000, source: 'official' as const,
           supportsReasoningEffort: true, reasoningEffort: 'low', reasoningEfforts: ['low', 'xhigh', 'max'],
         }]
-        setGrokRuntimeModelCatalog(catalog)
+        clearGrokModelCatalogCache()
+        await hahaGrokOAuthService.saveTokens({
+          accessToken: 'grok-fixture-token', refreshToken: null, expiresAt: null, email: null,
+        })
+        await getDesktopGrokModelCatalog({
+          forceRefresh: true,
+          fetchOverride: async () => Response.json({
+            models: [{
+              id: 'grok-future-release',
+              name: 'Future',
+              context_window: 750_000,
+              supportsReasoningEffort: true,
+              reasoningEffort: 'low',
+              reasoningEfforts: ['low', 'xhigh', 'max'],
+            }],
+          }),
+        })
         try {
           const svc = new ProviderService()
           await svc.updateManagedSettings({ env: {
@@ -845,14 +865,24 @@ describe('ProviderService', () => {
           const persistedEnv = (await readSettings()).env as Record<string, string>
           expect(persistedEnv.CC_HAHA_GROK_MODEL_CATALOG).toBeUndefined()
           expect(persistedEnv.USER_CUSTOM_ENV).toBe('preserved')
+          // Account-specific live catalog windows stay in launch env, never persisted to settings.json.
+          const persistedWindows = JSON.parse(persistedEnv[MODEL_CONTEXT_WINDOWS_ENV_KEY]!) as Record<string, number>
+          expect(persistedWindows['grok-future-release']).toBeUndefined()
+          expect(persistedWindows['grok-4.7']).toBe(500_000)
+
           const runtimeEnv = await svc.getProviderRuntimeEnv('grok-official')
           expect(JSON.parse(runtimeEnv.CC_HAHA_GROK_MODEL_CATALOG!)).toEqual(catalog)
+          expect(JSON.parse(runtimeEnv[MODEL_CONTEXT_WINDOWS_ENV_KEY]!)['grok-future-release']).toBe(750_000)
+
+          await hahaGrokOAuthService.deleteTokens()
+          const afterLogout = readActiveProviderManagedEnv(tmpDir)
+          expect(JSON.parse(afterLogout![MODEL_CONTEXT_WINDOWS_ENV_KEY]!)['grok-future-release']).toBeUndefined()
 
           await svc.updateManagedSettings({ env: { ...persistedEnv, CC_HAHA_GROK_MODEL_CATALOG: 'stale-catalog' } })
           await svc.activateOfficial()
           expect(((await readSettings()).env as Record<string, string>).CC_HAHA_GROK_MODEL_CATALOG).toBeUndefined()
         } finally {
-          setGrokRuntimeModelCatalog(GROK_MODEL_CATALOG)
+          clearGrokModelCatalogCache()
         }
       })
 
@@ -1186,6 +1216,28 @@ describe('ProviderService', () => {
       settings = await readSettings()
       env = settings.env as Record<string, string>
       expect(env.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBeUndefined()
+    })
+
+    test('updating active provider should set, update, and clear auto compact percent', async () => {
+      const svc = new ProviderService()
+      const added = await svc.addProvider(sampleInput({ autoCompactPercent: 40 }))
+      await svc.activateProvider(added.id)
+
+      let settings = await readSettings()
+      let env = settings.env as Record<string, string>
+      expect(env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE).toBe('40')
+
+      await svc.updateProvider(added.id, { autoCompactPercent: 65 })
+
+      settings = await readSettings()
+      env = settings.env as Record<string, string>
+      expect(env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE).toBe('65')
+
+      await svc.updateProvider(added.id, { autoCompactPercent: null })
+
+      settings = await readSettings()
+      env = settings.env as Record<string, string>
+      expect(env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE).toBeUndefined()
     })
 
     test('should normalize empty model mappings before syncing settings', async () => {
@@ -3455,6 +3507,85 @@ describe('ProviderService', () => {
       })
     }
 
+    // #1816: a gateway that versions its own root (Volcengine Ark /api/v3, Zhipu
+    // /api/paas/v4) serves OpenAI routes directly under it; a second /v1 is a 404.
+    for (const apiFormat of ['openai_chat', 'openai_responses'] as const) {
+      const endpoint = apiFormat === 'openai_chat' ? 'chat/completions' : 'responses'
+      for (const [basePath, upstreamPath] of [
+        ['/api/v3', `/api/v3/${endpoint}`],
+        ['/api/coding/v3/', `/api/coding/v3/${endpoint}`],
+        ['/api/paas/v4', `/api/paas/v4/${endpoint}`],
+        ['/v1', `/v1/${endpoint}`],
+        ['', `/v1/${endpoint}`],
+      ]) {
+        test(`${apiFormat} base URL ${basePath || '(root)'} reaches ${upstreamPath} in connectivity and proxy requests (#1816)`, async () => {
+          const requests: Array<{ path: string; authorization: string | null }> = []
+          const server = Bun.serve({
+            hostname: '127.0.0.1',
+            port: 0,
+            fetch(req) {
+              const requestPath = new URL(req.url).pathname
+              requests.push({ path: requestPath, authorization: req.headers.get('authorization') })
+              if (requestPath !== upstreamPath) {
+                return Response.json({ error: { message: 'Unknown endpoint' } }, { status: 404 })
+              }
+              return Response.json(apiFormat === 'openai_chat'
+                ? {
+                    id: 'chatcmpl-1',
+                    object: 'chat.completion',
+                    created: 0,
+                    model: 'model-main',
+                    choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+                    usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+                  }
+                : {
+                    id: 'resp_1',
+                    object: 'response',
+                    created_at: 0,
+                    model: 'model-main',
+                    status: 'completed',
+                    output: [{
+                      type: 'message',
+                      id: 'msg_1',
+                      role: 'assistant',
+                      status: 'completed',
+                      content: [{ type: 'output_text', text: 'ok', annotations: [] }],
+                    }],
+                    usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+                  })
+            },
+          })
+
+          try {
+            const svc = new ProviderService()
+            const provider = await svc.addProvider(sampleInput({
+              baseUrl: `http://127.0.0.1:${server.port}${basePath}`,
+              apiFormat,
+            }))
+            const result = await svc.testProvider(provider.id)
+            expect(result.connectivity.success).toBe(true)
+            expect(result.proxy?.success).toBe(true)
+
+            const req = new Request(`http://localhost/proxy/providers/${provider.id}/v1/messages`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'anthropic-version': '2023-06-01' },
+              body: JSON.stringify({ model: 'model-main', max_tokens: 16, messages: [{ role: 'user', content: 'hello' }] }),
+            })
+            const response = await handleProxyRequest(req, new URL(req.url))
+            expect(response.status).toBe(200)
+            expect((await response.json() as { type?: string }).type).toBe('message')
+            // Connectivity, proxy-pipeline probe, and the forwarded request.
+            expect(requests).toEqual(Array.from({ length: 3 }, () => ({
+              path: upstreamPath,
+              authorization: 'Bearer sk-test-key-123',
+            })))
+          } finally {
+            server.stop(true)
+          }
+        })
+      }
+    }
+
     test('should use auth strategy headers for Anthropic-compatible tests', async () => {
       const originalFetch = globalThis.fetch
       const calls: Array<{ url: string; headers: Record<string, string> }> = []
@@ -4247,7 +4378,7 @@ describe('Providers API', () => {
       putRequest.segments,
     )
     expect(updated.status).toBe(200)
-    expect(await updated.json()).toEqual({ models: configured })
+    expect(await updated.json()).toEqual({ models: configured, modelContextWindows: {} })
   })
 
   test('PUT /api/providers/:id/models rejects saved providers', async () => {
@@ -4282,6 +4413,179 @@ describe('Providers API', () => {
     const res = await handleProvidersApi(req, url, segments)
 
     expect(res.status).toBe(405)
+  })
+})
+
+describe('ChatGPT Official context window overrides', () => {
+  beforeEach(setup)
+  afterEach(teardown)
+
+  const mapping = {
+    main: 'gpt-6-astra',
+    haiku: 'gpt-6.1-terra',
+    sonnet: 'gpt-6.1-terra',
+    opus: 'gpt-6-sol',
+  }
+
+  async function putModels(id: string, body: Record<string, unknown>) {
+    const request = makeRequest('PUT', `/api/providers/${id}/models`, body)
+    return handleProvidersApi(request.req, request.url, request.segments)
+  }
+
+  function runtimeWindows(env: Record<string, string> | null | undefined): Record<string, number> {
+    return JSON.parse(env![MODEL_CONTEXT_WINDOWS_ENV_KEY]!)
+  }
+
+  test('a saved window overrides that model in the next session\'s env and leaves the others on their defaults', async () => {
+    const svc = new ProviderService()
+    const response = await putModels('openai-official', {
+      models: mapping,
+      modelContextWindows: { 'gpt-6-astra': 600_000 },
+    })
+    expect(response.status).toBe(200)
+    expect(await response.json()).toEqual({
+      models: mapping,
+      modelContextWindows: { 'gpt-6-astra': 600_000 },
+    })
+    await svc.activateProvider('openai-official')
+
+    const windows = runtimeWindows(readActiveProviderManagedEnv(tmpDir))
+    expect(windows['gpt-6-astra']).toBe(600_000)
+    expect(windows['gpt-6-sol']).toBe(258_400)
+    expect(windows['gpt-6.1-terra']).toBe(475_000)
+    // The managed settings file and the saved-provider view carry the same map.
+    expect(runtimeWindows((await readSettings()).env as Record<string, string>)['gpt-6-astra']).toBe(600_000)
+    expect((await svc.getProvider('openai-official')).modelContextWindows?.['gpt-6-astra']).toBe(600_000)
+    expect(runtimeWindows(await svc.getProviderRuntimeEnv('openai-official'))['gpt-6-astra']).toBe(600_000)
+    expect((await readProvidersConfig()).officialProviderContextWindows).toEqual({
+      'openai-official': { 'gpt-6-astra': 600_000 },
+    })
+  })
+
+  test('saving the mapping without windows keeps them, and an empty map clears them', async () => {
+    const svc = new ProviderService()
+    await svc.activateProvider('openai-official')
+    await putModels('openai-official', { models: mapping, modelContextWindows: { 'gpt-6-astra': 600_000 } })
+
+    // The provider is already active, so a save has to rewrite the managed settings itself.
+    const settingsWindows = async () =>
+      runtimeWindows((await readSettings()).env as Record<string, string>)['gpt-6-astra']
+    expect(await settingsWindows()).toBe(600_000)
+
+    const kept = await putModels('openai-official', { models: { ...mapping, main: 'gpt-6-sol' } })
+    expect((await kept.json()).modelContextWindows).toEqual({ 'gpt-6-astra': 600_000 })
+    expect(runtimeWindows(readActiveProviderManagedEnv(tmpDir))['gpt-6-astra']).toBe(600_000)
+    expect(await settingsWindows()).toBe(600_000)
+
+    const cleared = await putModels('openai-official', { models: mapping, modelContextWindows: {} })
+    expect((await cleared.json()).modelContextWindows).toEqual({})
+    expect(runtimeWindows(readActiveProviderManagedEnv(tmpDir))['gpt-6-astra']).toBe(258_400)
+    expect(await settingsWindows()).toBe(258_400)
+    expect((await readProvidersConfig()).officialProviderContextWindows).toEqual({})
+  })
+
+  test('keeps saved windows when an API-key provider is added and removed', async () => {
+    const svc = new ProviderService()
+    const response = await putModels('openai-official', {
+      models: mapping,
+      modelContextWindows: { 'gpt-6-astra': 600_000 },
+    })
+    expect(response.status).toBe(200)
+
+    const provider = await svc.addProvider(sampleInput({ apiFormat: 'openai_chat' }))
+    expect((await readProvidersConfig()).officialProviderContextWindows).toEqual({
+      'openai-official': { 'gpt-6-astra': 600_000 },
+    })
+
+    await svc.deleteProvider(provider.id)
+    expect((await readProvidersConfig()).officialProviderContextWindows).toEqual({
+      'openai-official': { 'gpt-6-astra': 600_000 },
+    })
+    expect(await new ProviderService().getOfficialProviderContextWindows('openai-official'))
+      .toEqual({ 'gpt-6-astra': 600_000 })
+  })
+
+  test('a window above the model\'s Codex limit is rejected and nothing is saved', async () => {
+    // 872,000 x 95%: the most Codex lets a GPT-6 model's window be raised to.
+    const accepted = await putModels('openai-official', {
+      models: mapping,
+      modelContextWindows: { 'gpt-6-astra': 828_400 },
+    })
+    expect(accepted.status).toBe(200)
+
+    const tooHigh = await putModels('openai-official', {
+      models: mapping,
+      modelContextWindows: { 'gpt-6-astra': 828_401 },
+    })
+    expect(tooHigh.status).toBe(400)
+    // gpt-5.5 cannot be raised past its own default.
+    const fixedModel = await putModels('openai-official', {
+      models: mapping,
+      modelContextWindows: { 'gpt-5.5': 300_000 },
+    })
+    expect(fixedModel.status).toBe(400)
+    expect(await new ProviderService().getOfficialProviderContextWindows('openai-official'))
+      .toEqual({ 'gpt-6-astra': 828_400 })
+  })
+
+  test('a model the catalog states no limit for is accepted, and the schema range still applies', async () => {
+    const future = await putModels('openai-official', {
+      models: mapping,
+      modelContextWindows: { 'gpt-future': 2_000_000 },
+    })
+    expect(future.status).toBe(200)
+    const tooSmall = await putModels('openai-official', {
+      models: mapping,
+      modelContextWindows: { 'gpt-6-astra': 15_999 },
+    })
+    expect(tooSmall.status).toBe(400)
+  })
+
+  test('only ChatGPT Official and Grok Official accept window overrides', async () => {
+    for (const id of ['claude-official', 'deepseek-account']) {
+      const response = await putModels(id, { models: mapping, modelContextWindows: { 'some-model': 300_000 } })
+      expect(response.status).toBe(400)
+    }
+    // An empty map is a no-op everywhere, so a shared client can always send it.
+    const empty = await putModels('claude-official', { models: mapping, modelContextWindows: {} })
+    expect(empty.status).toBe(200)
+  })
+
+  test('saves and applies per-model context window overrides for Grok Official', async () => {
+    const svc = new ProviderService()
+    const grokMapping = { main: 'grok-4.7', haiku: 'grok-4.7-build-fast', sonnet: 'grok-4.6', opus: 'grok-4.7' }
+    const response = await putModels('grok-official', {
+      models: grokMapping,
+      modelContextWindows: { 'grok-4.7': 256_000 },
+    })
+    expect(response.status).toBe(200)
+    expect(await response.json()).toEqual({
+      models: grokMapping,
+      modelContextWindows: { 'grok-4.7': 256_000 },
+    })
+    await svc.activateProvider('grok-official')
+
+    const windows = runtimeWindows(readActiveProviderManagedEnv(tmpDir))
+    expect(windows['grok-4.7']).toBe(256_000)
+    expect(windows['grok-4.7-build-fast']).toBe(500_000)
+    expect(windows['grok-4.6']).toBe(500_000)
+    expect(windows['grok-4.5']).toBe(500_000)
+    expect(runtimeWindows((await readSettings()).env as Record<string, string>)['grok-4.7']).toBe(256_000)
+    expect((await svc.getProvider('grok-official')).modelContextWindows?.['grok-4.7']).toBe(256_000)
+    expect(runtimeWindows(await svc.getProviderRuntimeEnv('grok-official'))['grok-4.7']).toBe(256_000)
+
+    const cleared = await putModels('grok-official', { models: grokMapping, modelContextWindows: {} })
+    expect(cleared.status).toBe(200)
+    expect(await cleared.json()).toEqual({ models: grokMapping, modelContextWindows: {} })
+    expect(runtimeWindows(readActiveProviderManagedEnv(tmpDir))['grok-4.7']).toBe(500_000)
+    expect(runtimeWindows((await readSettings()).env as Record<string, string>)['grok-4.7']).toBe(500_000)
+  })
+
+  test('GET returns the saved overrides next to the mapping', async () => {
+    await putModels('openai-official', { models: mapping, modelContextWindows: { 'gpt-6-sol': 300_000 } })
+    const request = makeRequest('GET', '/api/providers/openai-official/models')
+    const response = await handleProvidersApi(request.req, request.url, request.segments)
+    expect(await response.json()).toEqual({ models: mapping, modelContextWindows: { 'gpt-6-sol': 300_000 } })
   })
 })
 
@@ -4563,13 +4867,14 @@ describe('OpenCode Go preset request contract', () => {
     return preset!
   }
 
-  async function createProvider(overrides?: { presetId?: string; apiFormat?: string }) {
+  async function createProvider(overrides?: { presetId?: string; apiFormat?: string; authStrategy?: string }) {
     const preset = await loadPreset()
     const { req, url, segments } = makeRequest('POST', '/api/providers', {
       presetId: overrides?.presetId ?? preset.id,
       name: preset.name,
       baseUrl: preset.baseUrl,
       apiFormat: overrides?.apiFormat ?? preset.apiFormat,
+      ...(overrides?.authStrategy && { authStrategy: overrides.authStrategy }),
       apiKey,
       models: preset.defaultModels,
     })
@@ -4638,6 +4943,132 @@ describe('OpenCode Go preset request contract', () => {
     })
     return handleProxyRequest(req, new URL(req.url))
   }
+
+  test('marks invalid OpenCode Go keys across its model protocol routes', async () => {
+    const { provider } = await createProvider()
+    const originalFetch = globalThis.fetch
+    const upstream = { error: { type: 'authentication_error', message: 'Invalid credential' } }
+    const paths: string[] = []
+    try {
+      globalThis.fetch = (async (input: string | URL | Request) => {
+        paths.push(new URL(String(input)).pathname)
+        return Response.json(upstream, { status: 401 })
+      }) as typeof fetch
+      for (const model of ['deepseek-v4.1-flash[1m]', 'gpt-fixture', 'minimax-fixture', 'gemini-4-argon[1m]']) {
+        const response = await proxy(provider.id, { model, max_tokens: 16, messages: [{ role: 'user', content: 'hello' }] })
+        expect(response.status).toBe(401)
+        expect(response.headers.get('x-cc-haha-invalid-provider-key')).toBe('true')
+        expect(response.headers.get('x-should-retry')).toBe('false')
+        expect(await response.text()).toContain('Invalid credential')
+      }
+      expect(paths[0]).toEndWith('/chat/completions')
+      expect(paths[1]).toEndWith('/responses')
+      expect(paths[2]).toEndWith('/messages')
+      expect(paths[3]).toContain('/models/gemini-4-argon:generateContent')
+      const tokenProvider = (await createProvider({ authStrategy: 'auth_token' })).provider
+      for (const model of ['minimax-fixture', 'gemini-4-argon[1m]']) {
+        const response = await proxy(tokenProvider.id, { model, max_tokens: 16, messages: [{ role: 'user', content: 'hello' }] })
+        expect(response.headers.get('x-cc-haha-invalid-provider-key')).toBeNull()
+        expect(response.headers.get('x-should-retry')).toBeNull()
+      }
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+  })
+
+  for (const apiFormat of ['openai_chat', 'openai_responses'] as const) {
+    test(`${apiFormat} marks only explicit invalid saved keys as final`, async () => {
+      const { provider } = await createProvider({ presetId: 'custom', apiFormat, authStrategy: 'api_key' })
+      const originalFetch = globalThis.fetch
+      try {
+        for (const sample of [
+          { status: 401, body: { error: { type: 'authentication_error', message: 'Invalid credential' } }, final: true },
+          { status: 401, body: { error: { code: 'invalid_api_key', message: 'Check your account' } }, final: true },
+          { status: 401, body: { padding: 'x'.repeat(65_000), error: { type: 'authentication_error', message: 'Invalid credential' } }, final: true },
+          { status: 401, body: { error: { message: 'x'.repeat(65_000), code: 'invalid_api_key' } }, final: true },
+          { status: 401, body: { error: { type: 'authentication_error', message: 'Authentication service unavailable' } }, final: false },
+          { status: 401, body: { error: { code: 'invalid_token', message: 'Invalid bearer token' } }, final: false },
+          { status: 401, body: { error: { type: 'authentication_error', code: 'invalid_token', message: 'Invalid credential' } }, final: false },
+          { status: 429, body: { error: { type: 'authentication_error', message: 'Invalid credential' } }, final: false },
+        ]) {
+          globalThis.fetch = (async () => Response.json(sample.body, { status: sample.status })) as typeof fetch
+          const response = await proxy(provider.id, { model: 'fixture-model', max_tokens: 16, messages: [{ role: 'user', content: 'hello' }] })
+          const body = await response.json() as { error: { message: string } }
+          expect(response.status).toBe(sample.status)
+          expect(response.headers.get('x-cc-haha-invalid-provider-key')).toBe(sample.final ? 'true' : null)
+          expect(response.headers.get('x-should-retry')).toBe(sample.final ? 'false' : null)
+          expect(body.error.message).toContain(JSON.stringify(sample.body))
+        }
+        const tokenProvider = (await createProvider({ presetId: 'custom', apiFormat, authStrategy: 'auth_token' })).provider
+        globalThis.fetch = (async () => Response.json({ error: { type: 'authentication_error', message: 'Invalid credential' } }, { status: 401 })) as typeof fetch
+        const tokenResponse = await proxy(tokenProvider.id, { model: 'fixture-model', max_tokens: 16, messages: [{ role: 'user', content: 'hello' }] })
+        expect(tokenResponse.headers.get('x-cc-haha-invalid-provider-key')).toBeNull()
+        expect(tokenResponse.headers.get('x-should-retry')).toBeNull()
+      } finally {
+        globalThis.fetch = originalFetch
+      }
+    })
+
+    test(`${apiFormat} keeps long explicit quota errors intact for the CLI`, async () => {
+      const { provider } = await createProvider({ presetId: 'custom', apiFormat })
+      const originalFetch = globalThis.fetch
+      try {
+        for (const upstream of [
+          { type: 'error', error: { type: 'GoUsageLimitError', message: `Go usage limit exceeded ${'x'.repeat(600)}` }, metadata: { workspace: 'fixture', limitName: 'monthly' } },
+          { error: { message: `Check your plan ${'x'.repeat(600)}`, type: 'insufficient_quota', code: 'insufficient_quota' } },
+        ]) {
+          globalThis.fetch = (async () => Response.json(upstream, { status: 429 })) as typeof fetch
+          const response = await proxy(provider.id, { model: 'fixture-model', max_tokens: 16, messages: [{ role: 'user', content: 'hello' }] })
+          const body = await response.json() as { error: { message: string } }
+          expect(response.status).toBe(429)
+          expect(body.error.message).toContain(JSON.stringify(upstream))
+        }
+      } finally {
+        globalThis.fetch = originalFetch
+      }
+    })
+  }
+
+  test('keeps an invalid key as authentication through the OpenAI proxy and SDK', async () => {
+    const { APIError } = await import('@anthropic-ai/sdk')
+    const { getAssistantMessageFromError } = await import('../../services/api/errors.js')
+    const { provider } = await createProvider({ presetId: 'custom', apiFormat: 'openai_chat' })
+    const originalFetch = globalThis.fetch
+    try {
+      for (const upstream of [
+        { error: { type: 'authentication_error', message: 'Invalid bearer token. Your monthly quota was exceeded.' } },
+        { error: { message: `Your quota has been exhausted. ${'x'.repeat(600)}`, type: 'authentication_error', code: 'invalid_api_key' } },
+      ]) {
+        globalThis.fetch = (async () => Response.json(upstream, { status: 401 })) as typeof fetch
+        const response = await proxy(provider.id, { model: 'fixture-model', max_tokens: 16, messages: [{ role: 'user', content: 'hello' }] })
+        const error = APIError.generate(response.status, await response.json(), undefined, response.headers)
+        const message = getAssistantMessageFromError(error, 'fixture-model')
+        expect(message.error).toBe('authentication_failed')
+        expect(JSON.stringify(message.message.content)).toContain(upstream.error.message)
+      }
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+  })
+
+  test('does not turn a long temporary 429 into a billing failure after proxy truncation', async () => {
+    const { APIError } = await import('@anthropic-ai/sdk')
+    const { classifyAPIError, getAssistantMessageFromError } = await import('../../services/api/errors.js')
+    const { provider } = await createProvider({ presetId: 'custom', apiFormat: 'openai_chat' })
+    const originalFetch = globalThis.fetch
+    try {
+      for (const length of [600, 65_000]) {
+        const upstream = { error: { type: 'rate_limit_error', message: `Quota exceeded for this plan. ${'x'.repeat(length)} requests/minute; retry in 30 seconds.` } }
+        globalThis.fetch = (async () => Response.json(upstream, { status: 429 })) as typeof fetch
+        const response = await proxy(provider.id, { model: 'fixture-model', max_tokens: 16, messages: [{ role: 'user', content: 'hello' }] })
+        const error = APIError.generate(response.status, await response.json(), undefined, response.headers)
+        expect(getAssistantMessageFromError(error, 'fixture-model').error).not.toBe('billing_error')
+        expect(classifyAPIError(error)).toBe('rate_limit')
+      }
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+  })
 
   test('routes each model family to the endpoint the gateway serves it on, with that endpoint credential', async () => {
     const { provider } = await createProvider()
@@ -5057,4 +5488,117 @@ describe('OpenCode Go preset request contract', () => {
     }
   })
 
+})
+
+describe('standalone Gemini provider', () => {
+  const apiKey = 'fake-gemini-key'
+
+  test('persists apiFormat=gemini, routes through proxy with reasoning capabilities, and proxies namespaced gateway models with images and thinking', async () => {
+    const service = new ProviderService()
+    const provider = await service.addProvider({
+      presetId: 'custom',
+      name: 'Local Gemini Gateway',
+      apiKey,
+      baseUrl: 'http://127.0.0.1:3425',
+      apiFormat: 'gemini',
+      models: {
+        main: 'devin/gemini-4-neon',
+        haiku: 'devin/gemini-4-neon',
+        sonnet: 'devin/gemini-4-neon',
+        opus: 'devin/gemini-4-neon',
+      },
+    })
+    expect(provider.apiFormat).toBe('gemini')
+
+    const runtimeEnv = await service.getProviderRuntimeEnv(provider.id)
+    expect(runtimeEnv.ANTHROPIC_BASE_URL).toContain(`/proxy/providers/${provider.id}`)
+    expect(runtimeEnv.ANTHROPIC_API_KEY).toBe('proxy-managed')
+    expect(runtimeEnv.ANTHROPIC_DEFAULT_SONNET_MODEL_SUPPORTED_CAPABILITIES).toContain('thinking')
+    expect(runtimeEnv.ANTHROPIC_DEFAULT_SONNET_MODEL_SUPPORTED_CAPABILITIES).toContain('adaptive_thinking')
+
+    const seen: Array<{ url: string; headers: Headers; body: Record<string, any> }> = []
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const headers = new Headers(init?.headers)
+      const body = init?.body ? JSON.parse(String(init.body)) : {}
+      seen.push({ url, headers, body })
+      const chunk = {
+        responseId: 'gem-1',
+        candidates: [{
+          content: {
+            role: 'model',
+            parts: [
+              { text: 'Checking the image.', thought: true, thoughtSignature: 'sig-turn-1' },
+              { functionCall: { id: 'call_img', name: 'Read', args: { file_path: 'README.md' } }, thoughtSignature: 'sig-call-1' },
+            ],
+          },
+          finishReason: 'STOP',
+        }],
+        usageMetadata: { promptTokenCount: 120, candidatesTokenCount: 15, thoughtsTokenCount: 10 },
+      }
+      if (url.includes(':streamGenerateContent')) {
+        return new Response(`data: ${JSON.stringify(chunk)}\r\n\r\n`, {
+          headers: { 'Content-Type': 'text/event-stream' },
+        })
+      }
+      return Response.json(chunk)
+    }) as typeof fetch
+
+    try {
+      const streamReq = new Request(`http://localhost/proxy/providers/${provider.id}/v1/messages`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: 'devin/gemini-4-neon',
+          max_tokens: 1024,
+          stream: true,
+          thinking: { type: 'adaptive' },
+          output_config: { effort: 'high' },
+          messages: [{
+            role: 'user',
+            content: [
+              { type: 'text', text: 'Inspect this screenshot' },
+              { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'iVBORw0KGgo=' } },
+            ],
+          }],
+        }),
+      })
+      const streamRes = await handleProxyRequest(streamReq, new URL(streamReq.url))
+      expect(streamRes.status).toBe(200)
+      const sseText = await streamRes.text()
+      expect(sseText).toContain('"thinking_delta"')
+      expect(sseText).toContain('"redacted_thinking"')
+      expect(sseText).toContain('"name":"Read"')
+      expect(sseText).toContain('"stop_reason":"tool_use"')
+
+      expect(seen[0]!.url).toBe('http://127.0.0.1:3425/v1beta/models/devin/gemini-4-neon:streamGenerateContent?alt=sse')
+      expect(seen[0]!.headers.get('x-goog-api-key')).toBe(apiKey)
+      expect(seen[0]!.headers.get('authorization')).toBeNull()
+      expect(seen[0]!.body.contents[0].parts).toEqual([
+        { text: 'Inspect this screenshot' },
+        { inlineData: { mimeType: 'image/png', data: 'iVBORw0KGgo=' } },
+      ])
+      expect(seen[0]!.body.generationConfig).toEqual({
+        maxOutputTokens: 1024,
+        thinkingConfig: { includeThoughts: true, thinkingLevel: 'high' },
+      })
+
+      seen.length = 0
+      const testResult = await service.testProviderConfig({
+        baseUrl: 'http://127.0.0.1:3425',
+        apiKey,
+        modelId: 'devin/gemini-4-neon',
+        apiFormat: 'gemini',
+      })
+      expect(testResult.connectivity.success).toBe(true)
+      expect(testResult.proxy?.success).toBe(true)
+      expect(seen.map(call => call.url)).toEqual([
+        'http://127.0.0.1:3425/v1beta/models/devin/gemini-4-neon:generateContent',
+        'http://127.0.0.1:3425/v1beta/models/devin/gemini-4-neon:generateContent',
+      ])
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+  })
 })

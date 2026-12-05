@@ -17,6 +17,23 @@ export type SessionModelChoice = {
   isDefault: boolean
   isProviderDefault?: boolean
 }
+export type SessionWorktreeMode = 'direct' | 'new'
+export type SessionDelegationWorktree = {
+  path: string
+  branch: string | null
+  current: boolean
+}
+export type SessionDelegationWorkspaceContext = {
+  workDir: string | null
+  isGitRepo: boolean
+  worktrees: SessionDelegationWorktree[]
+}
+export type SessionDelegationUpdateSelection = {
+  id: string
+  runtime?: SessionRuntimeSelection
+  workDir?: string | null
+  worktreeMode?: SessionWorktreeMode
+}
 export type SessionModelOption = SessionModelChoice
 export type SessionUserInstruction = { messageId: string; quote: string }
 export type SessionDelegationInput = {
@@ -26,6 +43,7 @@ export type SessionDelegationInput = {
     title?: string
     prompt: string
     workDir?: string
+    worktreeMode?: SessionWorktreeMode
     runtime?: SessionRuntimeSelection
     model?: string
     providerId?: string | null
@@ -37,6 +55,7 @@ export type SessionDelegationEntry = {
   title?: string
   prompt: string
   workDir?: string
+  worktreeMode?: SessionWorktreeMode
   runtime?: SessionRuntimeSelection
   error?: string
   sessionId?: string

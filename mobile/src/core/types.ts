@@ -19,8 +19,8 @@ export type Host = Readonly<{
   auth: 'lan' | 'remote'
   /**
    * The H5 page's own computer (never stored). The browser already loaded the
-   * page from this origin, so the native rule that public hosts need HTTPS
-   * does not apply: a LAN H5 over Tailscale or a bare host name keeps working.
+   * page from this origin, so its cookie or loopback authentication can be used
+   * without going through the native access-token or device-pairing form.
    */
   page?: true
 }>
@@ -51,6 +51,9 @@ export type CreateSessionInput = {
   workDir?: string
   permissionMode?: PermissionMode
   agentProfile?: 'standard' | 'lean'
+  providerId?: string | null
+  modelId?: string
+  effortLevel?: string
   repository?: { branch?: string | null; worktree?: boolean }
 }
 export type HistoryEntry = {
@@ -75,6 +78,10 @@ export type HistoryPage = {
     scannedBytes: number
     omittedOversizedEntries: number
     contentTruncated?: boolean
+    /** 新电脑才给：从这一页末尾往后只读新增记录的游标。 */
+    tailCursor?: string
+    /** false：这次往后读到了页上限，后面还有新增记录。 */
+    tailComplete?: boolean
   }
 }
 export type PairRequest = { id: string; claimSecret: string }
@@ -90,7 +97,12 @@ export type PairClaim =
 export type PermissionRequest = Extract<
   ServerMessage,
   { type: 'permission_request' }
->
+> & {
+  /** Optional subagent / swarm worker attribution when forwarded from a child run. */
+  subagentName?: string
+  /** Explicitly false when the underlying runtime (e.g. agy acp default mode) does not offer allow_always. */
+  supportsAllowAlways?: boolean
+}
 export type ComputerUsePermissionRequest = Extract<
   ServerMessage,
   { type: 'computer_use_permission_request' }
@@ -177,6 +189,8 @@ export type ChatState = {
   backgroundTaskIds: string[]
   /** 子 Agent 实时轨迹，键见 core/subagentLive.ts；没有事件时不存在。 */
   subagents?: Record<string, SubagentLive>
+  /** 工作流实时运行状态，键为 taskId；没有事件时不存在。 */
+  workflows?: Record<string, import('./workflows').WorkflowLiveRun>
   runtime?: RuntimeConfig
   permissionMode?: PermissionMode
   usage?: TokenUsage

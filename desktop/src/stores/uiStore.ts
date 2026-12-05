@@ -24,6 +24,12 @@ import {
   subscribeThemeStorageChanges,
 } from '../theme/systemAppearance'
 
+import {
+  hydrateCachedCustomThemeOverlay,
+  paintCustomThemeOverlay,
+  subscribeCustomThemeOverlayStorage,
+} from '../theme/customThemeRuntime'
+
 const ACTIVE_SETTINGS_TAB_STORAGE_KEY = 'cc-haha-active-settings-tab'
 const SIDEBAR_WIDTH_STORAGE_KEY = 'cc-haha-sidebar-width'
 
@@ -45,6 +51,7 @@ function getStoredSidebarWidth(): number {
 
 const SETTINGS_TABS = [
   'providers',
+  'serverConnection',
   'activity',
   'general',
   'voice',
@@ -57,6 +64,7 @@ const SETTINGS_TABS = [
   'memory',
   'plugins',
   'pets',
+  'browserUse',
   'computerUse',
   'diagnostics',
   'about',
@@ -125,9 +133,8 @@ function getStoredSettingsTab(): SettingsTab {
  */
 function paintDocumentTheme(theme: ThemeMode) {
   document.documentElement.setAttribute('data-theme', theme)
-  // Two of the six palettes sit on a dark ground, so this cannot test for the
-  // literal 'dark' key — ink-blue would render native scrollbars and form
-  // controls in their light variant against a near-black page.
+  // Delegate to `isDarkTheme` so native scrollbars and form controls stay in
+  // sync with the theme system if additional dark palettes are ever added.
   document.documentElement.style.colorScheme = isDarkTheme(theme) ? 'dark' : 'light'
   document.querySelector('meta[name="theme-color"]')?.setAttribute('content', THEME_BACKGROUNDS[theme])
 }
@@ -136,10 +143,11 @@ export function applyTheme(
   theme: ThemeMode,
   followSystem = readStoredFollowSystemTheme(),
   lightTheme = readStoredLightTheme(),
+  darkTheme = readStoredDarkTheme(),
 ) {
   if (typeof document === 'undefined') return
   paintDocumentTheme(theme)
-  notifyHostAppearance(theme, followSystem, lightTheme)
+  notifyHostAppearance(theme, followSystem, lightTheme, darkTheme)
 }
 
 /**
@@ -147,15 +155,16 @@ export function applyTheme(
  * window background matches it on the next launch. Best effort: the browser
  * host and the Tauri shell have no such channel and simply no-op.
  *
- * `lightBackground` travels along because a cache written at night would
- * otherwise have no way to know which light theme to repaint in the morning.
+ * Both ground preferences travel along so a cache written in one appearance
+ * can paint the other correctly on the next launch or native OS update.
  */
-function notifyHostAppearance(theme: ThemeMode, followSystem: boolean, lightTheme: LightThemeMode) {
+function notifyHostAppearance(theme: ThemeMode, followSystem: boolean, lightTheme: LightThemeMode, darkTheme: DarkThemeMode) {
   void import('../lib/desktopHost')
     .then(({ desktopHost }) => desktopHost.appearance.setApplied({
       isDark: isDarkTheme(theme),
       background: THEME_BACKGROUNDS[theme],
       lightBackground: THEME_BACKGROUNDS[lightTheme],
+      darkBackground: THEME_BACKGROUNDS[darkTheme],
       followSystem,
     }))
     .catch(() => { /* host channel unavailable */ })
@@ -163,10 +172,18 @@ function notifyHostAppearance(theme: ThemeMode, followSystem: boolean, lightThem
 
 let stopSystemAppearanceWatch: (() => void) | null = null
 let stopStorageSync: (() => void) | null = null
+let stopCustomOverlaySync: (() => void) | null = null
 
 export function initializeTheme() {
   const state = useUIStore.getState()
-  applyTheme(state.theme, state.followSystemTheme, state.lightTheme)
+  const expectedGround = isDarkTheme(state.theme) ? 'dark' : 'light'
+  const hydratedCustom = hydrateCachedCustomThemeOverlay({
+    followSystem: state.followSystemTheme,
+    expectedGround,
+  })
+  if (!hydratedCustom) {
+    applyTheme(state.theme, state.followSystemTheme, state.lightTheme, state.darkTheme)
+  }
   // Pin down the inferred default so it survives the next launch.
   persistThemeState({
     theme: state.theme,
@@ -194,9 +211,14 @@ export function initializeTheme() {
       systemAppearance: appearance,
     })
     if (next === current.theme) return
-    applyTheme(next, true, lightTheme)
+    // Clear any stale custom overlay from the previous polarity before painting the new OS ground.
+    paintCustomThemeOverlay(null, { persistCache: false, notifyHost: false })
+    applyTheme(next, true, lightTheme, darkTheme)
     persistThemeState({ theme: next, lightTheme, darkTheme, followSystem: true })
     useUIStore.setState({ theme: next, lightTheme, darkTheme, followSystemTheme: true })
+    void import('./customThemeStore').then(({ useCustomThemeStore }) => {
+      useCustomThemeStore.getState().syncAppliedOverlay()
+    })
   })
 
   stopStorageSync?.()
@@ -216,6 +238,25 @@ export function initializeTheme() {
     useUIStore.setState({ theme, lightTheme, darkTheme, followSystemTheme })
     if (typeof document !== 'undefined') paintDocumentTheme(theme)
   })
+
+  stopCustomOverlaySync?.()
+  stopCustomOverlaySync = subscribeCustomThemeOverlayStorage((overlay) => {
+    if (overlay) {
+      paintCustomThemeOverlay(overlay, { persistCache: false, notifyHost: false })
+      const nextTheme: ThemeMode = overlay.baseGround === 'dark' ? 'dark' : 'white'
+      if (useUIStore.getState().theme !== nextTheme) {
+        useUIStore.setState({ theme: nextTheme })
+      }
+    } else {
+      paintCustomThemeOverlay(null, { persistCache: false, notifyHost: false })
+      const current = useUIStore.getState()
+      if (typeof document !== 'undefined') paintDocumentTheme(current.theme)
+    }
+    void import('./customThemeStore').then(({ useCustomThemeStore }) => {
+      useCustomThemeStore.setState((s) => ({ overlayRevision: s.overlayRevision + 1 }))
+      void useCustomThemeStore.getState().loadThemes()
+    })
+  })
 }
 
 /** Test seam: drop the listeners installed by initializeTheme. */
@@ -224,6 +265,8 @@ export function teardownTheme() {
   stopSystemAppearanceWatch = null
   stopStorageSync?.()
   stopStorageSync = null
+  stopCustomOverlaySync?.()
+  stopCustomOverlaySync = null
 }
 
 export type Toast = {
@@ -231,6 +274,8 @@ export type Toast = {
   type: 'success' | 'error' | 'warning' | 'info'
   message: string
   duration?: number
+  /** One follow-up, such as undo. Running it also dismisses the toast. */
+  action?: { label: string; onClick: () => void }
 }
 
 export type MarketTarget = {
@@ -241,6 +286,7 @@ export type MarketTarget = {
 
 export type SettingsTab =
   | 'providers'
+  | 'serverConnection'
   | 'activity'
   | 'general'
   | 'voice'
@@ -253,6 +299,7 @@ export type SettingsTab =
   | 'memory'
   | 'plugins'
   | 'pets'
+  | 'browserUse'
   | 'computerUse'
   | 'diagnostics'
   | 'about'
@@ -365,7 +412,7 @@ export const useUIStore = create<UIStore>((set) => ({
 
   // Picking a palette while following the system does not fight the OS: it
   // becomes the preference for its own half and shows up once the OS is on
-  // that ground. So choosing ink-blue at noon is remembered for tonight.
+  // that ground (e.g. choosing dark during the day is remembered for night).
   setTheme: (theme) => {
     set((state) => {
       const lightTheme = isLightThemeMode(theme) ? theme : state.lightTheme
@@ -377,7 +424,7 @@ export const useUIStore = create<UIStore>((set) => ({
         darkTheme,
         systemAppearance: getSystemAppearance(),
       })
-      applyTheme(applied, state.followSystemTheme, lightTheme)
+      applyTheme(applied, state.followSystemTheme, lightTheme, darkTheme)
       persistThemeState({ theme: applied, lightTheme, darkTheme, followSystem: state.followSystemTheme })
       return { theme: applied, lightTheme, darkTheme }
     })
@@ -394,7 +441,7 @@ export const useUIStore = create<UIStore>((set) => ({
         darkTheme: state.darkTheme,
         systemAppearance: getSystemAppearance(),
       })
-      applyTheme(applied, follow, state.lightTheme)
+      applyTheme(applied, follow, state.lightTheme, state.darkTheme)
       persistThemeState({
         theme: applied,
         lightTheme: state.lightTheme,
@@ -413,7 +460,7 @@ export const useUIStore = create<UIStore>((set) => ({
       const next = THEME_MODES[(currentIndex + 1) % THEME_MODES.length] ?? 'white'
       const lightTheme = isLightThemeMode(next) ? next : state.lightTheme
       const darkTheme = isDarkThemeMode(next) ? next : state.darkTheme
-      applyTheme(next, false, lightTheme)
+      applyTheme(next, false, lightTheme, darkTheme)
       persistThemeState({ theme: next, lightTheme, darkTheme, followSystem: false })
       return { theme: next, lightTheme, darkTheme, followSystemTheme: false }
     })
