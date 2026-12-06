@@ -5,7 +5,7 @@ import { browserHost } from '../lib/desktopHost/browserHost'
 import type { DesktopHost, ServerProfilesState } from '../lib/desktopHost/types'
 import './chatStore'
 import './providerStore'
-import './sessionStore'
+import { useSessionStore } from './sessionStore'
 import { isRemoteServerMode, useServerConnectionStore } from './serverConnectionStore'
 import {
   SERVER_PROFILE_TABS_STORAGE_KEY,
@@ -115,8 +115,11 @@ describe('useServerConnectionStore & remote workspace isolation', () => {
     }
     window.desktopHost = mockHost
 
-    // Open a local tab before switching
+    // Open a local tab and seed both a locally created empty session and a local pinned session before switching
     useTabStore.getState().openTab('__scheduled__', 'Scheduled', 'scheduled')
+    useSessionStore.setState({ locallyCreatedEmptySessionIds: new Set(['local-empty-1']) })
+    useSessionStore.getState().setPinnedSessionIds(['local-pinned-session'])
+    window.localStorage.setItem('cc-haha-sidebar-pinned-sessions', JSON.stringify(['local-pinned-session']))
     expect(JSON.parse(window.localStorage.getItem('cc-haha-open-tabs')!).openTabs).toHaveLength(1)
 
     // 1st attempt with auto policy prompts busy dialog
@@ -130,12 +133,15 @@ describe('useServerConnectionStore & remote workspace isolation', () => {
     // 2nd attempt with explicit stop policy completes the switch
     const secondSwitch = await useServerConnectionStore.getState().requestSwitchProfile('srv-ubuntu', 'stop')
     expect(secondSwitch).toBe(true)
+    expect(useSessionStore.getState().locallyCreatedEmptySessionIds.size).toBe(0)
     expect(getBaseUrl()).toBe('https://code.example.com')
     expect(getAuthToken()).toBe('cch_srv_secret_admin_token')
     expect(isRemoteServerMode()).toBe(true)
     expect(getActiveTabProfileScope()).toBe('srv-ubuntu')
     expect(useServerConnectionStore.getState().switchGeneration).toBe(1)
     expect(useUIStore.getState().newSessionDraft?.workDir).toBe('/workspace/app')
+    expect(useSessionStore.getState().pinnedSessionIds).toEqual([])
+    expect(JSON.parse(window.localStorage.getItem('cc-haha-sidebar-pinned-sessions') ?? '[]')).toEqual([])
 
     // Remote tabs are persisted under cc-haha-server-profile-tabs[srv-ubuntu] without overwriting local tabs
     expect(useTabStore.getState().tabs).toEqual([])

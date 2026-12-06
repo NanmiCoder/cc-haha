@@ -2,9 +2,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { PublicAccessManager, PUBLIC_ACCESS_CONSENT_VERSION, classifyPublicAccessError, migratePublicAccessSettings, readPublicAccessControlResponse } from './publicAccess'
+import { PublicAccessManager, PUBLIC_ACCESS_CONSENT_VERSION, classifyPublicAccessError, migratePublicAccessSettings, readPublicAccessControlResponse, type PublicAccessStatus } from './publicAccess'
 import { CloudflareTunnelError, type CloudflareTunnelExit, type CloudflareTunnelOptions, type CloudflareTunnelRoute, type CloudflareTunnelRouteWait } from './cloudflareTunnel'
-import type { PublicAccessDiagnostic, PublicAccessDiagnosticWriter } from './publicAccessDiagnostics'
+import { createPublicAccessDiagnosticWriter, type PublicAccessDiagnostic, type PublicAccessDiagnosticWriter } from './publicAccessDiagnostics'
 
 const directories: string[] = []
 const managers: PublicAccessManager[] = []
@@ -35,7 +35,7 @@ async function exhaustVerification() {
 }
 const quickUrl = 'https://fixture-phone.trycloudflare.com'
 
-function fixture(saved?: unknown, onDiagnostic?: PublicAccessDiagnosticWriter) {
+function fixture(saved?: unknown, onDiagnostic?: PublicAccessDiagnosticWriter, extra?: { onState?: (status: PublicAccessStatus) => void, healthCheckIntervalMs?: number }) {
   const directory = mkdtempSync(path.join(tmpdir(), 'cloudflare-host-test-'))
   directories.push(directory)
   const file = path.join(directory, 'public-access-private.json')
@@ -78,7 +78,7 @@ function fixture(saved?: unknown, onDiagnostic?: PublicAccessDiagnosticWriter) {
     start: vi.fn((_type: 'prevent-app-suspension' | 'prevent-display-sleep') => { const id = ++nextBlockerId; held.add(id); return id }),
     stop: vi.fn((id: number) => held.delete(id)),
   }
-  const manager = new PublicAccessManager({ directory, backend: { request: request as never }, startTunnel, powerSaveBlocker: blocker, onDiagnostic })
+  const manager = new PublicAccessManager({ directory, backend: { request: request as never }, startTunnel, powerSaveBlocker: blocker, onDiagnostic, ...extra })
   managers.push(manager)
   return { directory, file, request, manager, startTunnel, stop, publishedRoutes, blocker, held,
     verifies() { return request.mock.calls.filter(([route]) => route === '/verify').length },
@@ -1112,5 +1112,518 @@ describe('system wake recovery', () => {
     expect(f.startTunnel).toHaveBeenCalledTimes(3)
     expect(f.manager.getStatus().state).toBe('online')
     expect(events.filter(event => event.stage === 'wake_recovery' && event.outcome === 'failed')).toHaveLength(1)
+  })
+})
+
+describe('periodic liveness check', () => {
+  it.each([
+    ['quick', quickUrl],
+    ['named', named.customUrl],
+  ] as const)('keeps a healthy online %s tunnel online across periodic checks without restarting it or spamming diagnostics', async (mode, publicUrl) => {
+    vi.useFakeTimers()
+    const events: PublicAccessDiagnostic[] = []
+    const f = fixture(undefined, event => events.push(event), { healthCheckIntervalMs: 30_000 })
+    if (mode === 'named') {
+      f.routes([gatewayRoute])
+      await f.manager.configure(named)
+    }
+    await f.manager.start(PUBLIC_ACCESS_CONSENT_VERSION)
+    expect(f.manager.getStatus()).toMatchObject({ state: 'online', publicUrl })
+    expect(f.verifies()).toBe(1)
+    events.length = 0
+
+    await advance(29_999)
+    expect(f.verifies()).toBe(1)
+    await advance(1)
+    expect(f.verifies()).toBe(2)
+    expect(f.startTunnel).toHaveBeenCalledTimes(1)
+    expect(f.stop).not.toHaveBeenCalled()
+    expect(f.manager.getStatus()).toMatchObject({ state: 'online', publicUrl })
+    expect(f.request).toHaveBeenLastCalledWith('/verify', 'POST', { quiet: true }, { attemptId: expect.stringMatching(/^[0-9a-f-]{36}$/) })
+    expect(events).toEqual([])
+
+    await advance(30_000)
+    expect(f.verifies()).toBe(3)
+    expect(f.startTunnel).toHaveBeenCalledTimes(1)
+    expect(f.stop).not.toHaveBeenCalled()
+    expect(f.manager.getStatus()).toMatchObject({ state: 'online', publicUrl })
+    expect(events).toEqual([])
+  })
+
+  it('does not evict earlier host log entries across many healthy periodic liveness checks', async () => {
+    vi.useFakeTimers()
+    const logFile = path.join(mkdtempSync(path.join(tmpdir(), 'public-access-host-log-')), 'electron-host.log')
+    directories.push(path.dirname(logFile))
+    writeFileSync(logFile, '[startup] IMPORTANT_STARTUP_MARKER\n', 'utf8')
+    const f = fixture(undefined, createPublicAccessDiagnosticWriter(logFile), { healthCheckIntervalMs: 30_000 })
+    await f.manager.start(PUBLIC_ACCESS_CONSENT_VERSION)
+    const linesAfterStart = readFileSync(logFile, 'utf8').trim().split('\n')
+
+    for (let check = 0; check < 50; check++) await advance(30_000)
+
+    expect(f.verifies()).toBe(51)
+    const contentAfterChecks = readFileSync(logFile, 'utf8')
+    expect(contentAfterChecks).toContain('IMPORTANT_STARTUP_MARKER')
+    expect(contentAfterChecks).toContain('"stage":"connection"')
+    expect(contentAfterChecks.trim().split('\n')).toEqual(linesAfterStart)
+  })
+
+  it('uses the default low-frequency interval when healthCheckIntervalMs is omitted', async () => {
+    vi.useFakeTimers()
+    const f = fixture()
+    await f.manager.start(PUBLIC_ACCESS_CONSENT_VERSION)
+    expect(f.verifies()).toBe(1)
+
+    await advance(5 * 60_000 - 1)
+    expect(f.verifies()).toBe(1)
+    await advance(1)
+    expect(f.verifies()).toBe(2)
+    expect(f.manager.getStatus().state).toBe('online')
+  })
+
+  it('tolerates a single transient verification blip without rebuilding or churning the Quick Tunnel URL', async () => {
+    vi.useFakeTimers()
+    const events: PublicAccessDiagnostic[] = []
+    const f = fixture(undefined, event => events.push(event), { healthCheckIntervalMs: 30_000 })
+    await f.manager.start(PUBLIC_ACCESS_CONSENT_VERSION)
+    expect(f.verifies()).toBe(1)
+    events.length = 0
+
+    let probeChecks = 0
+    f.reachable(() => ++probeChecks > 1)
+    await advance(30_000)
+    expect(f.verifies()).toBe(2)
+    expect(f.manager.getStatus()).toMatchObject({ state: 'online', publicUrl: quickUrl })
+    expect(f.stop).not.toHaveBeenCalled()
+
+    await advance(4_999)
+    expect(f.verifies()).toBe(2)
+    await advance(1)
+    expect(f.verifies()).toBe(3)
+    expect(f.startTunnel).toHaveBeenCalledTimes(1)
+    expect(f.stop).not.toHaveBeenCalled()
+    expect(f.manager.getStatus()).toMatchObject({ state: 'online', publicUrl: quickUrl })
+    expect(events.filter(event => event.stage === 'liveness_check')).toHaveLength(0)
+    expect(events).toEqual([
+      expect.objectContaining({ stage: 'gateway_verification', outcome: 'failed', reason: 'unreachable', details: { attempts: 1 } }),
+      expect.objectContaining({ stage: 'gateway_verification', outcome: 'succeeded', reason: 'reachable', details: { attempts: 2 } }),
+    ])
+
+    // Subsequent healthy periodic checks continue silently on the same tunnel.
+    events.length = 0
+    await advance(30_000)
+    expect(f.verifies()).toBe(4)
+    expect(f.startTunnel).toHaveBeenCalledTimes(1)
+    expect(events).toEqual([])
+  })
+
+  it('detects a silently expired Quick Tunnel while awake, exits online, and rebuilds under a fresh address', async () => {
+    vi.useFakeTimers()
+    const events: PublicAccessDiagnostic[] = []
+    const states: string[] = []
+    const f = fixture(undefined, event => events.push(event), {
+      healthCheckIntervalMs: 30_000,
+      onState: status => states.push(status.state),
+    })
+    const urls = ['https://expired-fixture.trycloudflare.com', 'https://fresh-fixture.trycloudflare.com']
+    let launches = 0
+    f.startTunnel.mockImplementation(async () => ({
+      url: urls[launches++] ?? quickUrl,
+      publishedRoutes: f.publishedRoutes,
+      stop: f.stop,
+      onExit: () => () => {},
+    }))
+
+    await f.manager.start(PUBLIC_ACCESS_CONSENT_VERSION)
+    expect(f.manager.getStatus()).toMatchObject({ state: 'online', publicUrl: urls[0] })
+    expect(f.held.size).toBe(1)
+    states.length = 0
+    events.length = 0
+
+    // The Quick Tunnel expires while cloudflared stays alive and the machine stays awake.
+    f.reachable(false)
+    await advance(30_000)
+    expect(f.verifies()).toBe(2)
+    await advance(5_000)
+    expect(f.verifies()).toBe(3)
+    expect(f.stop).not.toHaveBeenCalled()
+
+    // Final spaced probe fails and triggers rebuild; the fresh tunnel verifies reachable immediately.
+    let remainingChecks = 0
+    f.reachable(() => ++remainingChecks > 1)
+    await advance(10_000)
+
+    expect(f.stop).toHaveBeenCalledTimes(1)
+    expect(f.request).toHaveBeenCalledWith('/disable', 'POST', { reason: 'restart' })
+    expect(f.startTunnel).toHaveBeenCalledTimes(2)
+    expect(f.request).toHaveBeenCalledWith('/origin', 'PUT', { publicUrl: urls[1] })
+    expect(states).toEqual(['reconnecting', 'connecting', 'online'])
+    expect(f.held.size).toBe(1)
+    expect(f.manager.getStatus()).toMatchObject({ state: 'online', publicUrl: urls[1], error: null })
+    expect(events).toContainEqual(expect.objectContaining({
+      stage: 'liveness_check',
+      outcome: 'failed',
+      reason: 'unreachable',
+      details: { mode: 'quick' },
+    }))
+
+    // Periodic liveness checks continue on the rebuilt tunnel.
+    const verifiesAfterRebuild = f.verifies()
+    await advance(30_000)
+    expect(f.verifies()).toBe(verifiesAfterRebuild + 1)
+    expect(f.manager.getStatus()).toMatchObject({ state: 'online', publicUrl: urls[1] })
+  })
+
+  it('moves an unreachable Quick Tunnel out of online into reconnecting when the network stays offline and recovers later', async () => {
+    vi.useFakeTimers()
+    const f = fixture(undefined, undefined, { healthCheckIntervalMs: 30_000 })
+    await f.manager.start(PUBLIC_ACCESS_CONSENT_VERSION)
+    f.request.mockClear()
+
+    f.reachable(false)
+    await advance(30_000)
+    await advance(5_000)
+    await advance(10_000)
+    await exhaustVerification()
+
+    expect(f.manager.getStatus()).toMatchObject({ state: 'reconnecting', error: 'network', publicUrl: null })
+    expect(f.stop).toHaveBeenCalledTimes(2)
+    expect(f.request.mock.calls.filter(([route]) => route === '/disable')).toEqual([
+      ['/disable', 'POST', { reason: 'restart' }],
+      ['/disable', 'POST', { reason: 'restart' }],
+    ])
+
+    f.reachable(true)
+    await advance(1_000)
+    expect(f.manager.getStatus()).toMatchObject({ state: 'online', error: null, publicUrl: quickUrl })
+  })
+
+  it('rebuilds a persistently unreachable named tunnel safely and transitions to failed if its token is revoked', async () => {
+    vi.useFakeTimers()
+    const events: PublicAccessDiagnostic[] = []
+    const f = fixture(undefined, event => events.push(event), { healthCheckIntervalMs: 30_000 })
+    f.routes([gatewayRoute])
+    await f.manager.configure(named)
+    await f.manager.start(PUBLIC_ACCESS_CONSENT_VERSION)
+    expect(f.manager.getStatus()).toMatchObject({ state: 'online', publicUrl: named.customUrl })
+
+    // Persistently unreachable named tunnel rebuilds onto the same fixed hostname.
+    f.reachable(false)
+    await advance(30_000)
+    await advance(5_000)
+    let checks = 0
+    f.reachable(() => ++checks > 1)
+    await advance(10_000)
+
+    expect(f.startTunnel).toHaveBeenCalledTimes(2)
+    expect(f.stop).toHaveBeenCalledTimes(1)
+    expect(f.request).toHaveBeenCalledWith('/disable', 'POST', { reason: 'restart' })
+    expect(f.manager.getStatus()).toMatchObject({ state: 'online', publicUrl: named.customUrl, error: null })
+    expect(events).toContainEqual(expect.objectContaining({
+      stage: 'liveness_check',
+      outcome: 'failed',
+      reason: 'unreachable',
+      details: { mode: 'named' },
+    }))
+
+    // If the named token is revoked when rebuild runs, leave online and stop probing.
+    f.reachable(false)
+    f.startTunnel.mockRejectedValueOnce(new CloudflareTunnelError('token', 'fixture token revoked'))
+    await advance(30_000)
+    await advance(5_000)
+    await advance(10_000)
+    expect(f.manager.getStatus()).toMatchObject({ state: 'failed', error: 'token', publicUrl: null })
+    const verifiesAfterFailure = f.verifies()
+    await advance(120_000)
+    expect(f.verifies()).toBe(verifiesAfterFailure)
+    expect(f.startTunnel).toHaveBeenCalledTimes(3)
+  })
+
+  it('treats a thrown local /verify RPC error as inconclusive without killing the tunnel or latching stopUnconfirmed', async () => {
+    vi.useFakeTimers()
+    const events: PublicAccessDiagnostic[] = []
+    const f = fixture(undefined, event => events.push(event), { healthCheckIntervalMs: 30_000 })
+    await f.manager.start(PUBLIC_ACCESS_CONSENT_VERSION)
+    events.length = 0
+    f.request.mockClear()
+
+    // Local Electron <-> sidecar failure (e.g. sidecar stall or crash race before serverUnavailable).
+    f.request.mockImplementationOnce(async (route: string) => {
+      if (route === '/verify') throw new Error('Server unavailable')
+      return {}
+    })
+    await advance(30_000)
+
+    expect(f.stop).not.toHaveBeenCalled()
+    expect(f.startTunnel).toHaveBeenCalledTimes(1)
+    expect(f.request.mock.calls.some(([route]) => route === '/disable')).toBe(false)
+    expect(f.manager.getStatus()).toMatchObject({ state: 'online', publicUrl: quickUrl, error: null })
+    expect(events.filter(event => event.stage === 'liveness_check' && event.outcome === 'failed')).toEqual([
+      expect.objectContaining({ stage: 'liveness_check', outcome: 'failed', reason: 'network' }),
+    ])
+
+    // Sidecar restart can still preserve the kept tunnel URL without churning it.
+    await f.manager.serverUnavailable()
+    await f.manager.serverChanged()
+    expect(f.stop).not.toHaveBeenCalled()
+    expect(f.startTunnel).toHaveBeenCalledTimes(1)
+    expect(f.manager.getStatus()).toMatchObject({ state: 'online', publicUrl: quickUrl, error: null })
+
+    // If the tunnel truly becomes unreachable on a subsequent periodic check, it still rebuilds.
+    f.reachable(false)
+    await advance(30_000)
+    await advance(5_000)
+    let checks = 0
+    f.reachable(() => ++checks > 1)
+    await advance(10_000)
+    expect(f.stop).toHaveBeenCalledTimes(1)
+    expect(f.startTunnel).toHaveBeenCalledTimes(2)
+    expect(f.manager.getStatus()).toMatchObject({ state: 'online', publicUrl: quickUrl })
+  })
+
+  it('does not wedge in reconnecting when systemSuspended and systemResumed arrive while rebuildTunnel is stopping', async () => {
+    vi.useFakeTimers()
+    const f = fixture(undefined, undefined, { healthCheckIntervalMs: 30_000 })
+    await f.manager.start(PUBLIC_ACCESS_CONSENT_VERSION)
+
+    // Ordering A: both suspend and resume occur before the in-flight stop() finishes.
+    let finishStopA!: () => void
+    f.stop.mockImplementationOnce(() => new Promise<void>(resolve => { finishStopA = resolve }))
+    f.reachable(false)
+    await advance(30_000)
+    await advance(5_000)
+    await advance(10_000)
+    expect(f.stop).toHaveBeenCalledTimes(1)
+
+    f.reachable(true)
+    f.manager.systemSuspended()
+    f.manager.systemResumed()
+    finishStopA()
+    await advance(0)
+
+    expect(f.startTunnel).toHaveBeenCalledTimes(2)
+    expect(f.manager.getStatus()).toMatchObject({ state: 'online', publicUrl: quickUrl })
+
+    // Ordering B: suspend occurs during stop(), stop() finishes while asleep, and resume arrives afterward.
+    let finishStopB!: () => void
+    f.stop.mockImplementationOnce(() => new Promise<void>(resolve => { finishStopB = resolve }))
+    f.reachable(false)
+    await advance(30_000)
+    await advance(5_000)
+    await advance(10_000)
+    expect(f.stop).toHaveBeenCalledTimes(2)
+
+    f.reachable(true)
+    f.manager.systemSuspended()
+    finishStopB()
+    await advance(0)
+    // Stays reconnecting without launching a new connector while still suspended.
+    expect(f.startTunnel).toHaveBeenCalledTimes(2)
+    expect(f.manager.getStatus()).toMatchObject({ state: 'reconnecting', publicUrl: null })
+
+    f.manager.systemResumed()
+    await advance(2_000)
+    expect(f.startTunnel).toHaveBeenCalledTimes(3)
+    expect(f.manager.getStatus()).toMatchObject({ state: 'online', publicUrl: quickUrl })
+  })
+
+  it.each(['stop', 'dispose'] as const)('cancels pending timers and mid-flight probes cleanly on %s', async action => {
+    vi.useFakeTimers()
+    const events: PublicAccessDiagnostic[] = []
+    const f = fixture(undefined, event => events.push(event), { healthCheckIntervalMs: 30_000 })
+    await f.manager.start(PUBLIC_ACCESS_CONSENT_VERSION)
+    events.length = 0
+
+    f.reachable(false)
+    await advance(30_000)
+    expect(f.verifies()).toBe(2)
+    expect(vi.getTimerCount()).toBe(1)
+
+    await f.manager[action]()
+    expect(vi.getTimerCount()).toBe(0)
+    await advance(120_000)
+    expect(f.verifies()).toBe(2)
+    expect(f.startTunnel).toHaveBeenCalledTimes(1)
+    expect(f.manager.getStatus()).toMatchObject({ state: 'disabled', publicUrl: null })
+    expect(events.filter(event => event.stage === 'liveness_check')).toHaveLength(0)
+  })
+
+  it('cancels health probes on systemSuspended without overlapping wake recovery, then resumes after healthy wake', async () => {
+    vi.useFakeTimers()
+    const events: PublicAccessDiagnostic[] = []
+    const f = fixture(undefined, event => events.push(event), { healthCheckIntervalMs: 30_000 })
+    await f.manager.start(PUBLIC_ACCESS_CONSENT_VERSION)
+    events.length = 0
+
+    f.reachable(false)
+    await advance(30_000)
+    expect(f.verifies()).toBe(2)
+    expect(vi.getTimerCount()).toBe(1)
+
+    f.manager.systemSuspended()
+    expect(vi.getTimerCount()).toBe(0)
+    await advance(120_000)
+    expect(f.verifies()).toBe(2)
+    expect(f.startTunnel).toHaveBeenCalledTimes(1)
+    expect(events.filter(event => event.stage === 'liveness_check')).toHaveLength(0)
+
+    f.reachable(true)
+    f.manager.systemResumed()
+    await advance(2_000)
+    expect(f.verifies()).toBe(3)
+    expect(events).toContainEqual(expect.objectContaining({ stage: 'wake_recovery', outcome: 'succeeded', reason: 'reachable' }))
+    expect(events.filter(event => event.stage === 'liveness_check')).toHaveLength(0)
+
+    // Healthy wake re-arms the periodic liveness check (quiet on healthy ticks).
+    events.length = 0
+    await advance(30_000)
+    expect(f.verifies()).toBe(4)
+    expect(events).toEqual([])
+
+    // A direct systemResumed() while a periodic health probe is mid-flight cancels the health probe and never overlaps wakeProbe.
+    events.length = 0
+    f.reachable(false)
+    await advance(30_000)
+    expect(f.verifies()).toBe(5)
+    f.reachable(true)
+    f.manager.systemResumed()
+    await advance(2_000)
+    expect(f.verifies()).toBe(6)
+    expect(events.filter(event => event.stage === 'liveness_check')).toHaveLength(0)
+    expect(events).toContainEqual(expect.objectContaining({ stage: 'wake_recovery', outcome: 'succeeded', reason: 'reachable' }))
+  })
+
+  it('cancels in-flight probes on serverUnavailable and serverChanged without overlapping reattach, then resumes once online', async () => {
+    vi.useFakeTimers()
+    const events: PublicAccessDiagnostic[] = []
+    const f = fixture(undefined, event => events.push(event), { healthCheckIntervalMs: 30_000 })
+    await f.manager.start(PUBLIC_ACCESS_CONSENT_VERSION)
+    events.length = 0
+
+    // Abort an in-flight /verify promise when the sidecar goes away.
+    let resolveVerify!: (value: { ok: boolean }) => void
+    f.request.mockImplementationOnce(async (route: string) => {
+      if (route === '/verify') return await new Promise<{ ok: boolean }>(resolve => { resolveVerify = resolve })
+      return {}
+    })
+    await advance(30_000)
+    expect(f.verifies()).toBe(2)
+
+    await f.manager.serverUnavailable()
+    expect(vi.getTimerCount()).toBe(0)
+    expect(f.manager.getStatus()).toMatchObject({ state: 'reconnecting', publicUrl: null })
+    resolveVerify({ ok: false })
+    await advance(60_000)
+    expect(f.stop).not.toHaveBeenCalled()
+    expect(f.verifies()).toBe(2)
+    expect(events.filter(event => event.stage === 'liveness_check')).toHaveLength(0)
+
+    // Re-attaching restores online state and resumes periodic liveness checks.
+    await f.manager.serverChanged()
+    expect(f.manager.getStatus()).toMatchObject({ state: 'online', publicUrl: quickUrl })
+    expect(f.verifies()).toBe(3)
+
+    // Direct serverChanged() while a spaced health retry is sleeping cancels the probe without overlap.
+    f.reachable(false)
+    await advance(30_000)
+    expect(f.verifies()).toBe(4)
+    expect(vi.getTimerCount()).toBe(1)
+
+    f.reachable(true)
+    await f.manager.serverChanged()
+    expect(f.manager.getStatus()).toMatchObject({ state: 'online', publicUrl: quickUrl })
+    expect(f.stop).not.toHaveBeenCalled()
+    expect(f.startTunnel).toHaveBeenCalledTimes(1)
+    expect(f.verifies()).toBe(5)
+    expect(events.filter(event => event.stage === 'liveness_check')).toHaveLength(0)
+
+    events.length = 0
+    await advance(30_000)
+    expect(f.verifies()).toBe(6)
+    expect(events).toEqual([])
+  })
+
+  it('keeps periodic liveness checks alive when sidecar reattaches during the wake settle window', async () => {
+    vi.useFakeTimers()
+    const f = fixture(undefined, undefined, { healthCheckIntervalMs: 30_000 })
+    const urls = ['https://pre-wake.trycloudflare.com', 'https://post-expiry.trycloudflare.com']
+    let launches = 0
+    f.startTunnel.mockImplementation(async () => ({
+      url: urls[launches++] ?? quickUrl,
+      publishedRoutes: f.publishedRoutes,
+      stop: f.stop,
+      onExit: () => () => {},
+    }))
+
+    await f.manager.start(PUBLIC_ACCESS_CONSENT_VERSION)
+    expect(f.manager.getStatus()).toMatchObject({ state: 'online', publicUrl: urls[0] })
+
+    // Suspend, resume, then reattach the sidecar before WAKE_SETTLE_MS expires
+    // (keeping the same generation and cancelling wakeTimer).
+    f.manager.systemSuspended()
+    f.manager.systemResumed()
+    await advance(500)
+    await f.manager.serverUnavailable()
+    await f.manager.serverChanged()
+    expect(f.manager.getStatus()).toMatchObject({ state: 'online', publicUrl: urls[0] })
+    expect(f.startTunnel).toHaveBeenCalledTimes(1)
+
+    // Subsequent silent expiry while awake must still be detected and rebuilt.
+    f.reachable(false)
+    const verifiesAfterReattach = f.verifies()
+    await advance(30_000)
+    expect(f.verifies()).toBe(verifiesAfterReattach + 1)
+    await advance(5_000)
+    let checks = 0
+    f.reachable(() => ++checks > 1)
+    await advance(10_000)
+
+    expect(f.stop).toHaveBeenCalledTimes(1)
+    expect(f.startTunnel).toHaveBeenCalledTimes(2)
+    expect(f.manager.getStatus()).toMatchObject({ state: 'online', publicUrl: urls[1], error: null })
+  })
+
+  it('backs off exponentially when a tunnel repeatedly exits shortly after going online, and resets after staying stable', async () => {
+    vi.useFakeTimers()
+    const f = fixture()
+    await f.manager.start(PUBLIC_ACCESS_CONSENT_VERSION)
+    expect(f.startTunnel).toHaveBeenCalledTimes(1)
+
+    // 1st rapid exit: recovers after 1s
+    f.exit()
+    await advance(0)
+    await advance(999)
+    expect(f.startTunnel).toHaveBeenCalledTimes(1)
+    await advance(1)
+    expect(f.startTunnel).toHaveBeenCalledTimes(2)
+    expect(f.manager.getStatus().state).toBe('online')
+
+    // 2nd rapid exit within 60s: backs off to 2s
+    await advance(5_000)
+    f.exit()
+    await advance(0)
+    await advance(1_999)
+    expect(f.startTunnel).toHaveBeenCalledTimes(2)
+    await advance(1)
+    expect(f.startTunnel).toHaveBeenCalledTimes(3)
+    expect(f.manager.getStatus().state).toBe('online')
+
+    // 3rd rapid exit within 60s: backs off to 4s
+    await advance(5_000)
+    f.exit()
+    await advance(0)
+    await advance(3_999)
+    expect(f.startTunnel).toHaveBeenCalledTimes(3)
+    await advance(1)
+    expect(f.startTunnel).toHaveBeenCalledTimes(4)
+    expect(f.manager.getStatus().state).toBe('online')
+
+    // After staying stably online for >= 60s, backoff resets to 1s
+    await advance(60_000)
+    f.exit()
+    await advance(0)
+    await advance(1_000)
+    expect(f.startTunnel).toHaveBeenCalledTimes(5)
+    expect(f.manager.getStatus().state).toBe('online')
   })
 })

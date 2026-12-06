@@ -109,12 +109,16 @@ This project is maintained in the author's spare time. Corporate or individual s
     </tr>
     <tr>
       <td align="center" valign="middle">
-        <a href="https://www.kk-vibe.top/r/j8d6we">
-          <img src="docs/images/sponsors/kkvibe-logo.png" width="180" alt="kk-vibe">
+        <a href="https://modelgo.ai/?utm_source=cc-haha&amp;utm_medium=sponsorship&amp;utm_content=readme&amp;campaign_id=cc-haha&amp;ad_group_id=readme">
+          <picture>
+            <source media="(prefers-color-scheme: dark)" srcset="docs/images/sponsors/modelgo-logo-white.svg">
+            <source media="(prefers-color-scheme: light)" srcset="docs/images/sponsors/modelgo-logo-black.svg">
+            <img src="docs/images/sponsors/modelgo-logo-black.svg" width="180" alt="ModelGo">
+          </picture>
         </a>
       </td>
       <td valign="middle">
-        Thanks to <a href="https://www.kk-vibe.top/r/j8d6we">kk-vibe</a> for sponsoring this project! kk-vibe covers leading models including GPT, Claude, Gemini, and DeepSeek, runs round-the-clock "pelican riding a bicycle" tests, and lets you check channel status at any time. Its built-in infinite canvas supports GPT and Nano Banana image generation, serving both coding and visual creation. See how models perform · Create freely on an infinite canvas.
+        Thanks to <a href="https://modelgo.ai/?utm_source=cc-haha&amp;utm_medium=sponsorship&amp;utm_content=readme&amp;campaign_id=cc-haha&amp;ad_group_id=readme">ModelGo</a> for sponsoring this project! ModelGo is an all-in-one AI model aggregation platform for developers, teams, and enterprises, offering popular models such as Claude, GPT, Gemini, and DeepSeek alongside the latest multimodal image, audio, and video models. Compatible with both OpenAI and Anthropic protocols, it delivers 99.99% uptime and 24/7 technical support, with per-request cost tracking, visual dashboards, and budget and spending-cap controls. <a href="https://modelgo.ai/?utm_source=cc-haha&amp;utm_medium=sponsorship&amp;utm_content=readme&amp;campaign_id=cc-haha&amp;ad_group_id=readme">Sign up</a> to get 40% off DeepSeek V4.1 Flash and up to US$25 in bonus credits on your first top-up.
       </td>
     </tr>
     <tr>

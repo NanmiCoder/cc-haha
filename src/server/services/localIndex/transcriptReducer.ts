@@ -828,6 +828,19 @@ export function reduceTranscriptWithLocators(
     }
   }
 
+  // Antigravity ACP sessions persist wrapper transcripts without `message.usage` while
+  // Antigravity's native SQLite DBs hold authoritative token and session records. Exclude
+  // pure Antigravity ACP wrappers from Claude activity projections while keeping `summary`
+  // intact for the task sidebar.
+  const excludeAntigravityAcpActivity =
+    !state.activityIsSubagent &&
+    state.runtimeProviderId === 'antigravity-acp' &&
+    state.activityModels.size === 0
+  const hasValidActivity =
+    !excludeAntigravityAcpActivity &&
+    state.activityFirstTimestampValid &&
+    state.activityLastTimestampValid
+
   const projection: TranscriptProjection = {
     summary: summaryFromState(state),
     indexedBytes,
@@ -835,36 +848,28 @@ export function reduceTranscriptWithLocators(
     malformedLineCount,
     activity: {
       isSubagent: state.activityIsSubagent,
-      firstTimestamp: state.activityFirstTimestampValid && state.activityLastTimestampValid
-        ? state.activityFirstTimestamp
-        : null,
-      lastTimestamp: state.activityFirstTimestampValid && state.activityLastTimestampValid
-        ? state.activityLastTimestamp
-        : null,
-      activeDurationMs: state.activityFirstTimestampValid && state.activityLastTimestampValid
-        ? state.activityActiveDurationMs
-        : 0,
-      messageCount: state.activityFirstTimestampValid && state.activityLastTimestampValid
-        ? state.activityMessageCount
-        : 0,
-      startHour: state.activityFirstTimestampValid && state.activityLastTimestampValid
-        ? state.activityStartHour
-        : null,
-      speculationTimeSavedMs: state.activitySpeculationTimeSavedMs,
-      shotCount: state.activityShotCount,
-      daily: state.activityFirstTimestampValid && state.activityLastTimestampValid
+      firstTimestamp: hasValidActivity ? state.activityFirstTimestamp : null,
+      lastTimestamp: hasValidActivity ? state.activityLastTimestamp : null,
+      activeDurationMs: hasValidActivity ? state.activityActiveDurationMs : 0,
+      messageCount: hasValidActivity ? state.activityMessageCount : 0,
+      startHour: hasValidActivity ? state.activityStartHour : null,
+      speculationTimeSavedMs: excludeAntigravityAcpActivity
+        ? 0
+        : state.activitySpeculationTimeSavedMs,
+      shotCount: excludeAntigravityAcpActivity ? null : state.activityShotCount,
+      daily: hasValidActivity
         ? [...state.activityDaily.values()].sort((left, right) =>
             left.date.localeCompare(right.date))
         : [],
-      models: state.activityFirstTimestampValid && state.activityLastTimestampValid
+      models: hasValidActivity
         ? [...state.activityModels.values()].sort((left, right) =>
             left.date.localeCompare(right.date) || left.model.localeCompare(right.model))
         : [],
-      tools: state.activityFirstTimestampValid && state.activityLastTimestampValid
+      tools: hasValidActivity
         ? [...state.activityTools.values()].sort((left, right) =>
             left.date.localeCompare(right.date) || left.name.localeCompare(right.name))
         : [],
-      skills: state.activityFirstTimestampValid && state.activityLastTimestampValid
+      skills: hasValidActivity
         ? [...state.activitySkills.values()].sort((left, right) =>
             left.date.localeCompare(right.date) || left.name.localeCompare(right.name))
         : [],

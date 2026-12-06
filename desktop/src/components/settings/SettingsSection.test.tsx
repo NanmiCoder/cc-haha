@@ -157,6 +157,23 @@ describe('SettingsSwitchRow', () => {
     const title = screen.getByText('Enable')
     expect(title.parentElement).toBe(container.querySelector('.min-w-0.flex-1'))
   })
+
+  it('renders an optional action beside the switch without toggling it', () => {
+    const onChange = vi.fn()
+    const onTest = vi.fn()
+    render(
+      <SettingsSwitchRow
+        title="Task completion sound"
+        checked={false}
+        onChange={onChange}
+        action={<button type="button" onClick={onTest}>Test</button>}
+      />,
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Test' }))
+    expect(onTest).toHaveBeenCalledTimes(1)
+    expect(onChange).not.toHaveBeenCalled()
+    expect(screen.getByRole('switch', { name: 'Task completion sound' })).not.toBeChecked()
+  })
 })
 
 describe('SettingsPill', () => {

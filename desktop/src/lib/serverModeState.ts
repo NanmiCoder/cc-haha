@@ -1,11 +1,10 @@
 import type { ServerProfileMode } from './desktopHost/types'
 
 /**
- * Temporary UI gate for remote server connection entry points (left sidebar
- * environment switcher and Settings "Server & Cloud" tab). Set to `true` to
- * re-expose both entries after testing is complete.
+ * UI gate for remote server connection entry points (left sidebar
+ * environment switcher and Settings "Server & Cloud" tab).
  */
-export const SERVER_CONNECTION_UI_ENABLED = false
+export const SERVER_CONNECTION_UI_ENABLED = true
 
 let activeServerMode: ServerProfileMode = 'local'
 let activeTabProfileScope = 'local'

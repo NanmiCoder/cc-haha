@@ -211,6 +211,31 @@ describe('openPreviewLink for a document the workspace can draw', () => {
     await waitFor(() => expect(workspaceOpen.file).toHaveBeenCalledWith('s1', 'outputs/poster.jpg', {}))
     expect(openPath).not.toHaveBeenCalled()
   })
+
+  it('previews workspace videos in the right-side workspace panel', async () => {
+    expect(openPreviewLink('outputs/demo.mp4', 's1')).toBe(true)
+
+    await waitFor(() => expect(workspaceOpen.file).toHaveBeenCalledWith('s1', 'outputs/demo.mp4', {}))
+    expect(openPath).not.toHaveBeenCalled()
+  })
+
+  it('opens an outside-workspace video with the system app when the server refuses workspace access', async () => {
+    expect(openPreviewLink('/Users/x/Videos/demo.mp4', 's1')).toBe(true)
+
+    await waitFor(() => expect(openPath).toHaveBeenCalledWith('/Users/x/Videos/demo.mp4'))
+    expect(getWorkspaceFile).toHaveBeenCalledWith('s1', '/Users/x/Videos/demo.mp4')
+    expect(workspaceOpen.file).not.toHaveBeenCalled()
+  })
+
+  it('previews workspace audio in the right-side workspace panel and falls back outside the workspace', async () => {
+    expect(openPreviewLink('outputs/voiceover.wav', 's1')).toBe(true)
+    await waitFor(() => expect(workspaceOpen.file).toHaveBeenCalledWith('s1', 'outputs/voiceover.wav', {}))
+
+    vi.mocked(workspaceOpen.file).mockClear()
+    expect(openPreviewLink('/Users/x/Audio/voiceover.wav', 's1')).toBe(true)
+    await waitFor(() => expect(openPath).toHaveBeenCalledWith('/Users/x/Audio/voiceover.wav'))
+    expect(workspaceOpen.file).not.toHaveBeenCalled()
+  })
 })
 
 describe('openPreviewLink', () => {

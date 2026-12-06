@@ -17,6 +17,7 @@ const t = (key: TranslationKey, params?: Record<string, string | number>) => {
     'sidebar.sessionRunning': 'Session running',
     'sidebar.sessionNeedsAttention': 'Waiting for your approval',
     'sidebar.sessionStatus.attention': 'Needs you',
+    'sidebar.pinnedSessions': 'Pinned',
     'session.lastUpdated': 'last updated {time}',
     'tasks.moreActions': 'More actions',
   }
@@ -169,5 +170,66 @@ describe('SidebarSessionCard', () => {
       </div>,
     )
     expect(screen.getByTestId('sidebar-antigravity-badge')).toBeInTheDocument()
+  })
+
+  it('shows a subtle pin indicator when isPinned is true in both task and project variants', () => {
+    const { rerender } = render(
+      <div className="group/session-row relative mb-px">
+        <SidebarSessionCard
+          session={makeSession()}
+          variant="task"
+          workspaceLabel="alpha"
+          isPinned={false}
+          isActive={false}
+          isSelected={false}
+          isRunning={false}
+          needsAttention={false}
+          isBatchMode={false}
+          onClick={vi.fn()}
+          onContextMenu={vi.fn()}
+          t={t}
+        />
+      </div>,
+    )
+    expect(screen.queryByTestId('sidebar-pinned-badge')).not.toBeInTheDocument()
+
+    rerender(
+      <div className="group/session-row relative mb-px">
+        <SidebarSessionCard
+          session={makeSession()}
+          variant="task"
+          workspaceLabel="alpha"
+          isPinned
+          isActive={false}
+          isSelected={false}
+          isRunning={false}
+          needsAttention={false}
+          isBatchMode={false}
+          onClick={vi.fn()}
+          onContextMenu={vi.fn()}
+          t={t}
+        />
+      </div>,
+    )
+    expect(screen.getByTestId('sidebar-pinned-badge')).toHaveAttribute('title', 'Pinned')
+
+    rerender(
+      <div className="group/session-row relative mb-px">
+        <SidebarSessionCard
+          session={makeSession()}
+          variant="project"
+          isPinned
+          isActive={false}
+          isSelected={false}
+          isRunning={false}
+          needsAttention={false}
+          isBatchMode={false}
+          onClick={vi.fn()}
+          onContextMenu={vi.fn()}
+          t={t}
+        />
+      </div>,
+    )
+    expect(screen.getByTestId('sidebar-pinned-badge')).toBeInTheDocument()
   })
 })

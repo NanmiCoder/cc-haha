@@ -11,6 +11,7 @@ import {
 } from './appZoom'
 
 import { CHAT_APPEARANCE_STORAGE_KEY, migrateChatAppearance } from './chatAppearance'
+import { COMPLETION_SOUND_STORAGE_KEY } from './completionSound'
 import { PREVENT_SLEEP_STORAGE_KEY } from './preventSleepPreference'
 import {
   ANTIGRAVITY_ENABLED_STORAGE_KEY,
@@ -23,7 +24,7 @@ import {
   parseCustomThemeOverlay,
 } from '../theme/customThemeRuntime'
 
-export const CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION = 9
+export const CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION = 10
 export const DESKTOP_PERSISTENCE_VERSION_KEY = 'cc-haha.persistence.schemaVersion'
 
 type DesktopMigrationReport = {
@@ -458,6 +459,15 @@ export function runDesktopPersistenceMigrations(storage: StorageLike | null = ge
     if (!parseAntigravitySavedSelection(raw)) {
       storage.removeItem(ANTIGRAVITY_LAST_SELECTION_STORAGE_KEY)
       report.migratedKeys.push(ANTIGRAVITY_LAST_SELECTION_STORAGE_KEY)
+    }
+  })
+  // Schema 10 adds an opt-in task completion sound preference. Old installs
+  // stay off; upgrades preserve explicit choices and normalize invalid values.
+  runMigrationStep(report, COMPLETION_SOUND_STORAGE_KEY, () => {
+    const stored = storage.getItem(COMPLETION_SOUND_STORAGE_KEY)
+    if (stored !== '0' && stored !== '1') {
+      storage.setItem(COMPLETION_SOUND_STORAGE_KEY, '0')
+      report.migratedKeys.push(COMPLETION_SOUND_STORAGE_KEY)
     }
   })
   try {

@@ -815,4 +815,52 @@ describe('plan mode permission UI', () => {
       userAgentSpy.mockRestore()
     }
   })
+
+  it('toggles PlanModePreview edge-fade dynamically across collapse/expand and resets scrollTop on collapse (#2084)', () => {
+    const longPlan = Array.from({ length: 24 }, (_, idx) => `- Step ${idx + 1}: verify plan rendering`).join('\n')
+    const { container } = render(
+      <PermissionDialog
+        sessionId="session-1"
+        requestId="perm-plan"
+        toolName="ExitPlanMode"
+        input={{ plan: longPlan, planFilePath: '/tmp/long-plan.md' }}
+      />,
+    )
+
+    const card = container.querySelector<HTMLElement>('[data-testid="plan-preview-card"]')!
+    const scrollBox = card.querySelector<HTMLElement>('[data-fade-top]')!
+    let scrollTop = 0
+    let clientHeight = 260
+    let scrollHeight = 800
+    Object.defineProperty(scrollBox, 'clientHeight', { configurable: true, get: () => clientHeight })
+    Object.defineProperty(scrollBox, 'scrollHeight', { configurable: true, get: () => scrollHeight })
+    Object.defineProperty(scrollBox, 'scrollTop', {
+      configurable: true,
+      get: () => scrollTop,
+      set: (value: number) => { scrollTop = value },
+    })
+
+    // Collapsed preview keeps explicit "false" fade attributes and omits scroll-edge-fade.
+    expect(scrollBox.getAttribute('data-fade-top')).toBe('false')
+    expect(scrollBox.getAttribute('data-fade-bottom')).toBe('false')
+    expect(scrollBox.className).not.toContain('scroll-edge-fade')
+
+    // Expanding enables dynamic edge-fade measurement.
+    clientHeight = 520
+    fireEvent.click(card.querySelector<HTMLButtonElement>('[data-plan-expand-toggle="true"]')!)
+    expect(scrollBox.className).toContain('scroll-edge-fade')
+    expect(scrollBox.getAttribute('data-fade-top')).toBe('false')
+    expect(scrollBox.getAttribute('data-fade-bottom')).toBe('true')
+
+    scrollTop = 180
+    fireEvent.scroll(scrollBox)
+    expect(scrollBox.getAttribute('data-fade-top')).toBe('true')
+    expect(scrollBox.getAttribute('data-fade-bottom')).toBe('true')
+
+    // Re-collapsing disables fades and resets scrollTop to 0 so the plan top is not clipped.
+    fireEvent.click(card.querySelector<HTMLButtonElement>('[data-plan-expand-toggle="true"]')!)
+    expect(scrollTop).toBe(0)
+    expect(scrollBox.getAttribute('data-fade-top')).toBe('false')
+    expect(scrollBox.getAttribute('data-fade-bottom')).toBe('false')
+  })
 })

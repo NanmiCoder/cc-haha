@@ -37,7 +37,8 @@ beforeEach(() => {
   sessionsApiMock.getSummary.mockReset()
   connectToSession.mockReset()
   useTabStore.setState({ tabs: [], activeTabId: null, closedSessionTabs: [] })
-  useSessionStore.setState({ ...initialSessionState, sessions: [], historicalSessionIds: new Set() })
+  useSessionStore.getState().setPinnedSessionIds([])
+  useSessionStore.setState({ ...initialSessionState, sessions: [], pinnedSessionIds: [], historicalSessionIds: new Set() })
   useChatStore.setState({ sessions: {}, connectToSession, disconnectSession: vi.fn() } as never)
 })
 
@@ -166,5 +167,19 @@ describe('deleted sessions are not offered back', () => {
 
     expect(sessionsApiMock.delete).toHaveBeenCalledWith('del-placeholder')
     await vi.waitFor(() => expect(closedIds()).toEqual([]))
+  })
+
+  it('does not auto-delete a pinned empty placeholder session when closing its tab', () => {
+    const id = 'pinned-empty-placeholder'
+    useSessionStore.getState().setPinnedSessionIds([id])
+    useSessionStore.setState({ sessions: [{ ...summary(id, 'New Session'), messageCount: 0 }] as never })
+    useTabStore.getState().openTab(id, 'New Session')
+    useChatStore.setState({ sessions: { [id]: { ...createDefaultSessionState(), historyStatus: 'ready' } } } as never)
+
+    closeTabsWithPolicy(useTabStore.getState().tabs, [], false)
+
+    expect(sessionsApiMock.delete).not.toHaveBeenCalled()
+    expect(useSessionStore.getState().pinnedSessionIds).toEqual([id])
+    expect(closedIds()).toEqual([id])
   })
 })

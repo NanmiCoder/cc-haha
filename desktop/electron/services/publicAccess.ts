@@ -35,6 +35,8 @@ type Options = {
    * prevent-sleep or idle-power services.
    */
   powerSaveBlocker?: Pick<PowerSaveBlocker, 'start' | 'stop'>
+  /** Interval between low-frequency reachability checks while online; defaults to 5 minutes. */
+  healthCheckIntervalMs?: number
 }
 /** Settings files at this version or newer carry `keepAwake` (version 6 added `p2pEnabled`). */
 const SETTINGS_VERSION = 7
@@ -56,6 +58,13 @@ const WAKE_SETTLE_MS = 2_000
 /** Spaced reachability checks after OS wake before rebuilding a wedged or expired tunnel. */
 const WAKE_VERIFY_WAITS_MS = [0, 2_000, 4_000]
 const WAKE_VERIFY_BUDGET_MS = 15_000
+/** Low-frequency liveness check while online to detect expired or wedged tunnels whose process stays alive. */
+const HEALTH_CHECK_INTERVAL_MS = 5 * 60_000
+/** Spaced reachability checks during a periodic probe so transient blips do not churn Quick Tunnel URLs. */
+const HEALTH_VERIFY_WAITS_MS = [0, 5_000, 10_000]
+const HEALTH_VERIFY_BUDGET_MS = 35_000
+/** A tunnel must stay online this long before unexpected exits reset crash-loop backoff. */
+const STABLE_ONLINE_MS = 60_000
 type AttachOutcome = 'online' | 'superseded' | 'failed'
 
 /** Resolves true after `milliseconds`, or false as soon as `signal` aborts; never leaves its timer behind. */
@@ -140,6 +149,8 @@ export class PublicAccessManager {
   private unsubscribe: (() => void) | null = null
   private retry: ReturnType<typeof setTimeout> | null = null
   private retryCount = 0
+  private rapidExitCount = 0
+  private onlineSince: number | null = null
   private stopping = 0
   private stopUnconfirmed = false
   /**
@@ -153,6 +164,9 @@ export class PublicAccessManager {
   private attaching: AbortController | null = null
   private wakeTimer: ReturnType<typeof setTimeout> | null = null
   private wakeProbe: AbortController | null = null
+  private healthTimer: ReturnType<typeof setTimeout> | null = null
+  private healthProbe: AbortController | null = null
+  private suspended = false
   private suspendedGeneration: number | null = null
   private blockerId: number | null = null
 
@@ -177,11 +191,13 @@ export class PublicAccessManager {
   }
 
   private isConfigured() { return this.settings.mode === 'quick' || !!this.settings.tunnelToken }
-  /** Every status change goes through here so the P2P endpoint and the sleep assertion follow the connection. */
+  /** Every status change goes through here so the P2P endpoint, sleep assertion, and liveness timer follow the connection. */
   private update(patch: Partial<typeof this.status>) {
     const before = this.status.state
     Object.assign(this.status, patch)
     this.syncKeepAwake()
+    if (this.status.state !== 'online') this.cancelHealthCheck()
+    else if (before !== 'online') this.scheduleHealthCheck()
     if (this.status.state !== before) this.options.onState?.(this.getStatus())
   }
 
@@ -287,6 +303,7 @@ export class PublicAccessManager {
     this.persist()
     this.status.consentVersion = consentVersion
     this.wanted = true
+    this.suspended = false
     if (this.retry) clearTimeout(this.retry)
     this.retry = null
     let routeWaitStarted!: () => void
@@ -322,6 +339,7 @@ export class PublicAccessManager {
     report: PublicAccessDiagnosticWriter,
     waits: readonly number[] = VERIFY_WAITS_MS,
     budgetMs = VERIFY_BUDGET_MS,
+    options: { quiet?: boolean } = {},
   ): Promise<boolean | null> {
     const deadline = Date.now() + budgetMs
     for (const [index, wait] of waits.entries()) {
@@ -332,10 +350,17 @@ export class PublicAccessManager {
       }
       if (!live()) return null
       const startedAt = Date.now()
-      const result = await this.options.backend.request<{ ok: boolean }>('/verify', 'POST', undefined, { attemptId })
+      const result = await this.options.backend.request<{ ok: boolean }>(
+        '/verify',
+        'POST',
+        options.quiet ? { quiet: true } : undefined,
+        { attemptId },
+      )
       if (!live()) return null
-      report({ stage: 'gateway_verification', outcome: result.ok ? 'succeeded' : 'failed', durationMs: Date.now() - startedAt,
-        reason: result.ok ? 'reachable' : 'unreachable', details: { attempts: index + 1 } })
+      if (!options.quiet || result.ok !== true || index > 0) {
+        report({ stage: 'gateway_verification', outcome: result.ok ? 'succeeded' : 'failed', durationMs: Date.now() - startedAt,
+          reason: result.ok ? 'reachable' : 'unreachable', details: { attempts: index + 1 } })
+      }
       if (result.ok === true) return true
     }
     return false
@@ -419,6 +444,7 @@ export class PublicAccessManager {
       if (!verified) throw new CloudflareTunnelError(proxyUrl ? 'proxy' : 'network', 'The public hostname does not reach this remote gateway')
       succeeded()
       this.established = { publicUrl, key: this.tunnelKey() }
+      this.onlineSince = Date.now()
       this.update({ publicUrl, state: 'online', phase: null })
       this.retryCount = 0
       report({ stage: 'connection', outcome: 'succeeded', durationMs: Date.now() - startedAt })
@@ -475,11 +501,17 @@ export class PublicAccessManager {
 
   private async recoverAfterExit() {
     const resume = this.wanted
+    const wasStable = this.onlineSince !== null && Date.now() - this.onlineSince >= STABLE_ONLINE_MS
+    const backoffCount = wasStable ? 0 : this.rapidExitCount
+    this.rapidExitCount = wasStable ? 1 : this.rapidExitCount + 1
     const stopped = this.stop({ restart: resume })
     const generation = this.generation
     this.wanted = resume
     await stopped
-    if (this.current(generation) && resume && !this.stopUnconfirmed) this.scheduleRetry()
+    if (this.current(generation) && resume && !this.stopUnconfirmed) {
+      this.retryCount = backoffCount
+      this.scheduleRetry()
+    }
   }
 
   private cancelWakeRecovery() {
@@ -489,10 +521,83 @@ export class PublicAccessManager {
     this.wakeProbe = null
   }
 
-  /** The OS is suspending: pause pending wake probes and mark the active generation as pre-sleep. */
+  private cancelHealthCheck() {
+    if (this.healthTimer !== null) clearTimeout(this.healthTimer)
+    this.healthTimer = null
+    this.healthProbe?.abort()
+    this.healthProbe = null
+  }
+
+  private scheduleHealthCheck(generation = this.generation) {
+    const intervalMs = this.options.healthCheckIntervalMs ?? HEALTH_CHECK_INTERVAL_MS
+    if (!Number.isFinite(intervalMs) || intervalMs <= 0) return
+    if (!this.current(generation) || !this.wanted || this.stopUnconfirmed || this.stopping > 0) return
+    if (this.status.state !== 'online' || !this.tunnel || !this.established) return
+    if (this.suspended || this.wakeTimer !== null || this.wakeProbe !== null) return
+    if (this.healthTimer !== null || this.healthProbe !== null) return
+    this.healthTimer = setTimeout(() => {
+      this.healthTimer = null
+      void this.runHealthCheck(generation)
+    }, intervalMs)
+    this.healthTimer.unref?.()
+  }
+
+  private async runHealthCheck(generation: number) {
+    if (!this.current(generation) || !this.wanted || this.stopUnconfirmed || this.stopping > 0) return
+    if (this.suspended || this.wakeTimer !== null || this.wakeProbe !== null || this.healthProbe !== null) return
+    const tunnel = this.tunnel
+    if (this.status.state !== 'online' || !tunnel || !this.established) return
+    if (this.attaching !== null || this.pending !== null) {
+      this.scheduleHealthCheck(generation)
+      return
+    }
+    const attemptId = randomUUID()
+    const mode = this.settings.mode
+    const report: PublicAccessDiagnosticWriter = event => recordPublicAccessDiagnostic(
+      this.options.onDiagnostic,
+      { ...event, attemptId },
+      [this.settings.tunnelToken],
+    )
+    const controller = new AbortController()
+    this.healthProbe = controller
+    const startedAt = Date.now()
+    const live = () => this.current(generation) && !controller.signal.aborted && this.tunnel === tunnel &&
+      this.status.state === 'online' && this.wakeTimer === null && this.wakeProbe === null &&
+      this.attaching === null && this.pending === null
+    let verified: boolean | null = false
+    let inconclusive = false
+    try {
+      verified = await this.verifyPublicUrl(live, controller.signal, attemptId, report, HEALTH_VERIFY_WAITS_MS, HEALTH_VERIFY_BUDGET_MS, { quiet: true })
+    } catch (error) {
+      if (!live()) return
+      inconclusive = true
+      report({ stage: 'liveness_check', outcome: 'failed', reason: classifyPublicAccessError(error), durationMs: Date.now() - startedAt, error, details: { mode } })
+    } finally {
+      if (this.healthProbe === controller) this.healthProbe = null
+    }
+    if (!live()) return
+    if (inconclusive) {
+      // A local sidecar RPC error does not prove the public tunnel is dead;
+      // keep cloudflared alive so sidecar restart/busy races do not churn Quick
+      // Tunnel URLs or latch stopUnconfirmed, and probe again next interval.
+      this.scheduleHealthCheck(generation)
+      return
+    }
+    if (verified === null) return
+    if (verified) {
+      this.scheduleHealthCheck(generation)
+      return
+    }
+    report({ stage: 'liveness_check', outcome: 'failed', reason: 'unreachable', durationMs: Date.now() - startedAt, details: { mode } })
+    await this.rebuildTunnel(generation)
+  }
+
+  /** The OS is suspending: pause pending probes and mark the active generation as pre-sleep. */
   systemSuspended() {
     if (this.disposed) return
+    this.suspended = true
     this.cancelWakeRecovery()
+    this.cancelHealthCheck()
     if (this.wanted) this.suspendedGeneration = this.generation
   }
 
@@ -502,8 +607,17 @@ export class PublicAccessManager {
    * for the network to settle, then verify reachability and rebuild if dead.
    */
   systemResumed() {
-    if (!this.wanted || this.disposed || this.stopUnconfirmed || this.stopping > 0) return
+    if (this.disposed) return
+    this.suspended = false
+    if (this.stopping > 0) {
+      // A restart stop is already shutting down this generation; clear any
+      // pre-sleep latch so rebuildTunnel() proceeds to start() once stop settles.
+      this.suspendedGeneration = null
+      return
+    }
+    if (!this.wanted || this.stopUnconfirmed) return
     this.cancelWakeRecovery()
+    this.cancelHealthCheck()
     // Hold any pending pre-sleep backoff timer until the wake settle window finishes.
     if (this.retry !== null && this.status.state === 'reconnecting') {
       clearTimeout(this.retry)
@@ -533,6 +647,7 @@ export class PublicAccessManager {
         this.retry = null
       }
       this.retryCount = 0
+      this.rapidExitCount = 0
       report({ stage: 'wake_recovery', outcome: 'started', reason: 'retry_reset' })
       void this.start(PUBLIC_ACCESS_CONSENT_VERSION).catch(() => {})
       return
@@ -540,7 +655,7 @@ export class PublicAccessManager {
     if (this.pending !== null && this.status.state !== 'online') {
       if (suspendedInGeneration) {
         report({ stage: 'wake_recovery', outcome: 'started', reason: 'stale_connect' })
-        await this.rebuildAfterWake(generation)
+        await this.rebuildTunnel(generation)
       }
       return
     }
@@ -566,15 +681,16 @@ export class PublicAccessManager {
     if (!live() || verified === null) return
     if (verified) {
       report({ stage: 'wake_recovery', outcome: 'succeeded', reason: 'reachable', durationMs: Date.now() - startedAt })
+      this.scheduleHealthCheck(generation)
       return
     }
     if (!reportedFailure) {
       report({ stage: 'wake_recovery', outcome: 'failed', reason: 'unreachable', durationMs: Date.now() - startedAt })
     }
-    await this.rebuildAfterWake(generation)
+    await this.rebuildTunnel(generation)
   }
 
-  private async rebuildAfterWake(generation: number) {
+  private async rebuildTunnel(generation: number) {
     if (!this.current(generation) || !this.wanted || this.stopUnconfirmed) return
     const resume = this.wanted
     const stopped = this.stop({ restart: resume })
@@ -582,7 +698,7 @@ export class PublicAccessManager {
     this.wanted = resume
     await stopped
     await this.pending?.catch(() => {})
-    if (resume && this.current(nextGeneration) && !this.stopUnconfirmed) {
+    if (resume && this.current(nextGeneration) && !this.stopUnconfirmed && !this.suspended) {
       await this.start(PUBLIC_ACCESS_CONSENT_VERSION).catch(() => {})
     }
   }
@@ -594,8 +710,14 @@ export class PublicAccessManager {
   async stop(options: { restart?: boolean } = {}) {
     this.wanted = false
     const generation = ++this.generation
+    if (!options.restart) {
+      this.suspended = false
+      this.rapidExitCount = 0
+    }
+    this.onlineSince = null
     this.suspendedGeneration = null
     this.cancelWakeRecovery()
+    this.cancelHealthCheck()
     this.controller?.abort()
     this.controller = null
     this.attaching?.abort()
@@ -646,6 +768,7 @@ export class PublicAccessManager {
 
   async serverUnavailable() {
     this.cancelWakeRecovery()
+    this.cancelHealthCheck()
     if (this.canKeepTunnel()) {
       // The gateway went down with the sidecar; cloudflared stays connected and
       // still watches for its own exit (recoverAfterExit) meanwhile.
@@ -665,6 +788,7 @@ export class PublicAccessManager {
 
   async serverChanged() {
     this.cancelWakeRecovery()
+    this.cancelHealthCheck()
     if (this.canKeepTunnel()) {
       const attempt = this.reattach()
       this.track(attempt.then(() => this.getStatus()))

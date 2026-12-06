@@ -1,7 +1,8 @@
-import { useState, useEffect, useMemo, useRef } from 'react'
+import { useState, useCallback, useLayoutEffect, useMemo, useRef } from 'react'
 import { getDisclosure, setDisclosure } from '../../lib/disclosureMemory'
 import { ChevronRight } from 'lucide-react'
 import { useTranslation } from '../../i18n'
+import { useScrollEdgeFade } from '@/hooks/useScrollEdgeFade'
 import { MarkdownRenderer } from '../markdown/MarkdownRenderer'
 import {
   EMPTY_STREAMING_MARKDOWN_SEGMENTS,
@@ -13,7 +14,7 @@ import {
  * Quiet Codex-style reasoning row: a low-contrast muted label (`Thinking` with
  * subtle horizontal shimmer while streaming → `Thought` when settled) that
  * brightens on hover, with a borderless flush scroll container (`max-h-[8.75rem]`
- * + 1rem top edge-fade) on demand.
+ * + dynamic 1rem edge-fade when scrollable) on demand.
  */
 export function ThinkingBlock({
   content,
@@ -31,15 +32,22 @@ export function ThinkingBlock({
   const t = useTranslation()
   const [localExpanded, setLocalExpanded] = useState(false)
   const expanded = disclosureKey ? (getDisclosure(disclosureKey) ?? localExpanded) : localExpanded
-  const contentRef = useRef<HTMLDivElement>(null)
+  const contentRef = useRef<HTMLDivElement | null>(null)
+  const { ref: scrollFadeRef, fadeProps: scrollFadeProps, sync: syncScrollFade } = useScrollEdgeFade<HTMLDivElement>()
+  const setContentNode = useCallback((node: HTMLDivElement | null) => {
+    contentRef.current = node
+    scrollFadeRef(node)
+  }, [scrollFadeRef])
   const displayContent = useMemo(() => content.replace(/\r\n?/g, '\n').trimEnd(), [content])
   const hasDisplayContent = displayContent.trim().length > 0
 
-  useEffect(() => {
-    if (expanded && isActive && contentRef.current) {
+  useLayoutEffect(() => {
+    if (!expanded || !hasDisplayContent) return
+    if (isActive && contentRef.current) {
       contentRef.current.scrollTop = contentRef.current.scrollHeight
     }
-  }, [displayContent, expanded, isActive])
+    syncScrollFade()
+  }, [displayContent, expanded, hasDisplayContent, isActive, syncScrollFade])
 
   const label = isActive
     ? t('thinking.label')
@@ -76,8 +84,9 @@ export function ThinkingBlock({
       </button>
       {expanded && hasDisplayContent && (
         <div
-          ref={contentRef}
+          ref={setContentNode}
           data-thinking-content="expanded"
+          {...scrollFadeProps}
           className="scrollbar-autohide codex-edge-fade relative mb-1.5 mt-1 max-h-[8.75rem] overflow-y-auto py-0.5 pl-1 text-[13px] text-[var(--color-text-secondary)]"
         >
           {isActive ? (

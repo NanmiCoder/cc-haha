@@ -1,4 +1,4 @@
-import { DesktopUiPreferencesService } from './desktopUiPreferencesService.js'
+import { DesktopUiPreferencesService, readPinnedSessionIds } from './desktopUiPreferencesService.js'
 import { ANTIGRAVITY_DEFAULT_MODEL, ANTIGRAVITY_PROVIDER_ID } from './antigravityAcp.js'
 import {
   readAntigravityTranscriptUsageSummary,
@@ -1017,6 +1017,8 @@ export class SessionService {
       identityRevision: () => readProjectIdentity(this.getConfigDir()).revision,
       load: () => this.loadProjectHistoryRows(),
       archiveIds: () => readSessionArchives(this.getConfigDir()).ids,
+      pinnedIds: () => readPinnedSessionIds(this.getConfigDir()).ids,
+      pinnedRevision: () => readPinnedSessionIds(this.getConfigDir()).revision,
       hydrate: async (row, archived) => {
         try {
           await this.validateIndexedTranscriptPath(
@@ -4274,6 +4276,34 @@ export class SessionService {
     })
   }
 
+  listPinnedSessionIds(): string[] {
+    return [...readPinnedSessionIds(this.getConfigDir()).orderedIds]
+  }
+
+  async setSessionPinned(
+    sessionId: string,
+    pinned: boolean,
+    options?: { replaceSessionId?: string },
+  ): Promise<string[]> {
+    const scope = this.getConfigDir()
+    const preferencesService = new DesktopUiPreferencesService(scope)
+    const pinnedSessionIds = await preferencesService.setSessionPinned(sessionId, pinned, {
+      replaceSessionId: options?.replaceSessionId,
+      beforeWrite: async () => {
+        if (!pinned) return
+        const found = await this.findSessionFile(sessionId)
+        if (!found) {
+          throw ApiError.notFound(`Session not found: ${sessionId}`)
+        }
+        if (scope !== this.getConfigDir()) {
+          throw ApiError.conflict('Session storage changed; retry')
+        }
+      },
+    })
+    this.invalidateSessionListCache()
+    return pinnedSessionIds
+  }
+
   private async listSessionsFromFiles(options?: SessionListOptions): Promise<{ sessions: SessionListItem[]; total: number }> {
     this.syncSharedMutationEpoch()
     const scope = this.getConfigDir()
@@ -5405,7 +5435,7 @@ export class SessionService {
   /**
    * Delete a session's JSONL file(s).
    */
-  async deleteSession(sessionId: string): Promise<void> {
+  async deleteSession(sessionId: string, options?: { prunePins?: boolean }): Promise<void> {
     await this.withSessionMetadataMutation(sessionId, async () => {
       const matches = await this.findSessionFiles(sessionId)
       const memKey = this.memorySessionKey(sessionId)
@@ -5428,6 +5458,11 @@ export class SessionService {
       this.antigravityAppendTargets.delete(memKey)
       this.invalidateSessionListCache()
     })
+    if (options?.prunePins !== false) {
+      await new DesktopUiPreferencesService(this.getConfigDir())
+        .prunePinnedSessions([sessionId])
+        .catch(() => undefined)
+    }
   }
 
   async deleteSessions(sessionIds: string[]): Promise<DeleteSessionsResult> {
@@ -5436,7 +5471,7 @@ export class SessionService {
 
     const results = await Promise.all(sessionIds.map(async (sessionId) => {
       try {
-        await this.deleteSession(sessionId)
+        await this.deleteSession(sessionId, { prunePins: false })
         return { type: 'success' as const, sessionId }
       } catch (error) {
         return {
@@ -5458,6 +5493,12 @@ export class SessionService {
           code: result.code,
         })
       }
+    }
+
+    if (successes.length > 0) {
+      await new DesktopUiPreferencesService(this.getConfigDir())
+        .prunePinnedSessions(successes)
+        .catch(() => undefined)
     }
 
     return { successes, failures }

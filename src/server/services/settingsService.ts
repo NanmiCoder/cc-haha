@@ -287,6 +287,12 @@ export class SettingsService {
     if (Object.hasOwn(settings, 'agentTeamsEnabled') && typeof settings.agentTeamsEnabled !== 'boolean') {
       throw ApiError.badRequest('agentTeamsEnabled must be a boolean')
     }
+    if (
+      Object.hasOwn(settings, 'agentTeamsDefaultForNewSessions') &&
+      typeof settings.agentTeamsDefaultForNewSessions !== 'boolean'
+    ) {
+      throw ApiError.badRequest('agentTeamsDefaultForNewSessions must be a boolean')
+    }
     if (Object.hasOwn(settings, 'maxConcurrentSubagents')) {
       const value = settings.maxConcurrentSubagents
       if (value !== null && !(typeof value === 'number' && Number.isSafeInteger(value) && value > 0)) {

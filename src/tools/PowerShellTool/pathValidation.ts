@@ -39,6 +39,7 @@ import type {
 import {
   isNullRedirectionTarget,
   isPowerShellParameter,
+  stripPowerShellOuterQuotes,
 } from '../../utils/powershell/parser.js'
 import { COMMON_SWITCHES, COMMON_VALUE_PARAMS } from './commonParameters.js'
 import { resolveToCanonical } from './readOnlyValidation.js'
@@ -111,6 +112,15 @@ type CmdletPathConfig = {
    * the URL scheme with a confusing "non-filesystem provider" message.
    */
   positionalSkip?: number
+  /**
+   * Named parameter corresponding to the skipped positional-0 argument
+   * (e.g., `-pattern` for Select-String, `-uri` for Invoke-WebRequest).
+   * When that parameter is passed explicitly by name (e.g.,
+   * `Select-String -Pattern 'x' /etc/hosts` or
+   * `Select-String /etc/hosts -Pattern 'x'`), PowerShell binds positional-0 to
+   * the next positional parameter (`-Path`), so positional-0 must NOT be skipped.
+   */
+  positionalSkipParam?: string
   /**
    * When true, this cmdlet only writes to disk when a pathParam is present.
    * Without a path (e.g., `Invoke-WebRequest https://example.com` with no
@@ -511,6 +521,9 @@ const CMDLET_PATH_CONFIG: Record<string, CmdletPathConfig> = {
   'select-string': {
     operationType: 'read',
     pathParams: ['-path', '-literalpath', '-pspath', '-lp'],
+    // Positional-0 is -Pattern (not -Path) unless -Pattern was passed by name.
+    positionalSkip: 1,
+    positionalSkipParam: '-pattern',
     knownSwitches: [
       '-simplematch',
       '-casesensitive',
@@ -588,6 +601,7 @@ const CMDLET_PATH_CONFIG: Record<string, CmdletPathConfig> = {
     // operationType→permissionType mapping.
     pathParams: ['-outfile', '-infile'],
     positionalSkip: 1, // positional-0 is -Uri (URL), not a filesystem path
+    positionalSkipParam: '-uri',
     optionalWrite: true, // only writes with -OutFile; bare iwr is pipeline-only
     knownSwitches: [
       '-allowinsecureredirect',
@@ -634,6 +648,7 @@ const CMDLET_PATH_CONFIG: Record<string, CmdletPathConfig> = {
     // file). Both must be in pathParams so deny rules are consulted.
     pathParams: ['-outfile', '-infile'],
     positionalSkip: 1, // positional-0 is -Uri (URL), not a filesystem path
+    positionalSkipParam: '-uri',
     optionalWrite: true, // only writes with -OutFile; bare irm is pipeline-only
     knownSwitches: [
       '-allowinsecureredirect',
@@ -838,11 +853,57 @@ function expandTilde(filePath: string): string {
  * as the user typed them.
  */
 export function isDangerousRemovalRawPath(filePath: string): boolean {
-  const expanded = expandTilde(filePath.replace(/^['"]|['"]$/g, '')).replace(
-    /\\/g,
-    '/',
-  )
+  const expanded = expandTilde(filePath).replace(/\\/g, '/')
   return isDangerousRemovalPath(expanded)
+}
+
+/**
+ * Checks whether a candidate path (from AST upstream `pipelineSourceStrings`
+ * with `isRawSource = false`, or from the parse-failed fallback with
+ * `isRawSource = true`) targets a protected system removal path — handling
+ * `FileSystem::` provider prefixes, lexical `..` traversal (`/tmp/..` → `/`),
+ * and symlink resolution via `safeResolvePath`.
+ */
+export function findDangerousRemovalTarget(
+  rawCandidate: string,
+  cwd: string,
+  isRawSource = true,
+): string | null {
+  let candidate = isRawSource
+    ? stripPowerShellOuterQuotes(rawCandidate.trim())
+        .replace(/`/g, '')
+        .trim()
+    : rawCandidate.trim()
+  if (candidate.includes('::')) {
+    const afterProvider = candidate.slice(candidate.indexOf('::') + 2).trim()
+    candidate = isRawSource
+      ? stripPowerShellOuterQuotes(afterProvider).trim()
+      : afterProvider
+  }
+  if (!candidate) {
+    return null
+  }
+  if (isDangerousRemovalRawPath(candidate)) {
+    return candidate
+  }
+  if (!candidate.includes('\0')) {
+    const expandedCandidate = expandTilde(candidate.replace(/\\/g, '/'))
+    const lexicalPath = resolve(cwd, expandedCandidate)
+    if (isDangerousRemovalPath(lexicalPath)) {
+      return lexicalPath
+    }
+    const rawAbs = isAbsolute(expandedCandidate)
+      ? expandedCandidate
+      : lexicalPath
+    const { resolvedPath: resolvedCandidate } = safeResolvePath(
+      getFsImplementation(),
+      rawAbs,
+    )
+    if (isDangerousRemovalPath(resolvedCandidate)) {
+      return resolvedCandidate
+    }
+  }
+  return null
 }
 
 export function dangerousRemovalDeny(path: string): PermissionResult {
@@ -990,38 +1051,56 @@ function checkDenyRuleForGuessedPath(
   cwd: string,
   toolPermissionContext: ToolPermissionContext,
   operationType: FileOperationType,
+  isRawSource = true,
 ): { resolvedPath: string; rule: PermissionRule } | null {
   // Red-team P7: null bytes make expandPath throw. Pre-existing but
   // defend here since we're introducing a new call path.
-  if (!strippedPath || strippedPath.includes('\0')) return null
+  let cleanPath = isRawSource
+    ? stripPowerShellOuterQuotes(strippedPath)
+    : strippedPath
+  if (cleanPath.includes('::')) {
+    const afterProvider = cleanPath.slice(cleanPath.indexOf('::') + 2)
+    cleanPath = isRawSource
+      ? stripPowerShellOuterQuotes(afterProvider)
+      : afterProvider
+  }
+  if (!cleanPath || cleanPath.includes('\0')) return null
   // Red-team P3: `~/.ssh/x strips to ~/.ssh/x but expandTilde only fires
   // on leading ~ — the backtick was in front of it. Re-run here.
-  const tildeExpanded = expandTilde(strippedPath)
+  const tildeExpanded = expandTilde(cleanPath)
   const abs = isAbsolute(tildeExpanded)
     ? tildeExpanded
     : resolve(cwd, tildeExpanded)
   const { resolvedPath } = safeResolvePath(getFsImplementation(), abs)
   const permissionType = operationType === 'read' ? 'read' : 'edit'
-  const denyRule = matchingRuleForInput(
-    resolvedPath,
-    toolPermissionContext,
-    permissionType,
-    'deny',
-  )
+  const denyRule =
+    matchingRuleForInput(
+      resolvedPath,
+      toolPermissionContext,
+      permissionType,
+      'deny',
+    ) ??
+    (abs !== resolvedPath
+      ? matchingRuleForInput(abs, toolPermissionContext, permissionType, 'deny')
+      : null)
   return denyRule ? { resolvedPath, rule: denyRule } : null
 }
 
 /**
  * Validates a file system path, handling tilde expansion.
+ * Callers must pass already-unquoted paths (AST `.value` or raw-source values
+ * pre-processed with `stripPowerShellOuterQuotes`); do NOT re-strip quotes
+ * here so literal quote characters in symlink/file names (`‘link`, `''link`,
+ * `‟link`) are preserved verbatim.
  */
 function validatePath(
   filePath: string,
   cwd: string,
   toolPermissionContext: ToolPermissionContext,
   operationType: FileOperationType,
+  isRawSource = false,
 ): ResolvedPathCheckResult {
-  // Remove surrounding quotes if present
-  const cleanPath = expandTilde(filePath.replace(/^['"]|['"]$/g, ''))
+  const cleanPath = expandTilde(filePath)
 
   // SECURITY: PowerShell Core normalizes backslashes to forward slashes on all
   // platforms, but path.resolve on Linux/Mac treats them as literal characters.
@@ -1045,6 +1124,7 @@ function validatePath(
       cwd,
       toolPermissionContext,
       operationType,
+      isRawSource,
     )
     if (denyHit) {
       return {
@@ -1080,6 +1160,7 @@ function validatePath(
       cwd,
       toolPermissionContext,
       operationType,
+      isRawSource,
     )
     if (denyHit) {
       return {
@@ -1187,6 +1268,15 @@ function validatePath(
         getFsImplementation(),
         absolutePath,
       )
+      const rawDenyResult = checkRawPathDenyRule(
+        absolutePath,
+        resolvedPath,
+        toolPermissionContext,
+        operationType,
+      )
+      if (rawDenyResult !== null) {
+        return rawDenyResult
+      }
       const result = isPathAllowed(
         resolvedPath,
         toolPermissionContext,
@@ -1210,8 +1300,9 @@ function validatePath(
     // without actually expanding the glob (requires filesystem access and
     // still races with attacker creating symlinks post-validation).
     //
-    // Still check deny rules on the base directory so explicit Read(/project/**)
-    // deny rules fire. If no deny matches, force ask.
+    // Still check deny rules on both the raw base directory (for symlinks such
+    // as macOS /etc → /private/etc or workspace symlinks) and the resolved base
+    // directory so explicit Read(...) deny rules fire. If no deny matches, ask.
     const basePath = getGlobBaseDirectory(normalizedPath)
     const absoluteBasePath = isAbsolute(basePath)
       ? basePath
@@ -1220,6 +1311,15 @@ function validatePath(
       getFsImplementation(),
       absoluteBasePath,
     )
+    const rawBaseDenyResult = checkRawPathDenyRule(
+      absoluteBasePath,
+      resolvedPath,
+      toolPermissionContext,
+      operationType,
+    )
+    if (rawBaseDenyResult !== null) {
+      return rawBaseDenyResult
+    }
     const permissionType = operationType === 'read' ? 'read' : 'edit'
     const denyRule = matchingRuleForInput(
       resolvedPath,
@@ -1254,6 +1354,16 @@ function validatePath(
     absolutePath,
   )
 
+  const rawDenyResult = checkRawPathDenyRule(
+    absolutePath,
+    resolvedPath,
+    toolPermissionContext,
+    operationType,
+  )
+  if (rawDenyResult !== null) {
+    return rawDenyResult
+  }
+
   const result = isPathAllowed(
     resolvedPath,
     toolPermissionContext,
@@ -1265,6 +1375,32 @@ function validatePath(
     resolvedPath,
     decisionReason: result.decisionReason,
   }
+}
+
+function checkRawPathDenyRule(
+  rawAbsolutePath: string,
+  resolvedPath: string,
+  toolPermissionContext: ToolPermissionContext,
+  operationType: FileOperationType,
+): ResolvedPathCheckResult | null {
+  if (rawAbsolutePath === resolvedPath) {
+    return null
+  }
+  const permissionType = operationType === 'read' ? 'read' : 'edit'
+  const rawDenyRule = matchingRuleForInput(
+    rawAbsolutePath,
+    toolPermissionContext,
+    permissionType,
+    'deny',
+  )
+  if (rawDenyRule !== null) {
+    return {
+      allowed: false,
+      resolvedPath,
+      decisionReason: { type: 'rule', rule: rawDenyRule },
+    }
+  }
+  return null
 }
 
 function getGlobBaseDirectory(filePath: string): string {
@@ -1307,6 +1443,8 @@ const SAFE_PATH_ELEMENT_TYPES = new Set<string>(['StringConstant', 'Parameter'])
  */
 function extractPathsFromCommand(cmd: ParsedCommandElement): {
   paths: string[]
+  rawSourcePathIndices: Set<number>
+  primaryPathCount: number
   operationType: FileOperationType
   hasUnvalidatablePathArg: boolean
   optionalWrite: boolean
@@ -1317,6 +1455,8 @@ function extractPathsFromCommand(cmd: ParsedCommandElement): {
   if (!config) {
     return {
       paths: [],
+      rawSourcePathIndices: new Set<number>(),
+      primaryPathCount: 0,
       operationType: 'read',
       hasUnvalidatablePathArg: false,
       optionalWrite: false,
@@ -1328,12 +1468,43 @@ function extractPathsFromCommand(cmd: ParsedCommandElement): {
   const valueParams = [...config.knownValueParams, ...COMMON_VALUE_PARAMS]
 
   const paths: string[] = []
+  // Indices in `paths` that came from an unquoted-outer raw colon-bound value
+  // (e.g. `-Path:FileSystem::'/etc/hosts'`), where quotes after `::` still need
+  // stripping. Already-unquoted `.NET` `.value` args and outer-quoted colon
+  // values (e.g. `-Path:"FileSystem::‘link’"`) are excluded to prevent double
+  // quote stripping.
+  const rawSourcePathIndices = new Set<number>()
+  let primaryPathCount = 0
   const args = cmd.args
   // elementTypes[0] is the command name; elementTypes[i+1] corresponds to args[i]
   const elementTypes = cmd.elementTypes
   let hasUnvalidatablePathArg = false
   let positionalsSeen = 0
   const positionalSkip = config.positionalSkip ?? 0
+  // Pre-scan args for the named form of the skipped positional-0 parameter
+  // (e.g. `-Pattern` / `-p` / `-Pattern:...` on Select-String, whether passed
+  // before or after the positional path). When supplied by name, PowerShell
+  // binds positional-0 to `-Path`, so we must NOT skip positional-0.
+  let positionalSkipSatisfied = false
+  if (positionalSkip > 0 && config.positionalSkipParam) {
+    const skipParamList = [config.positionalSkipParam]
+    for (let j = 0; j < args.length; j++) {
+      const candidate = args[j]
+      if (!candidate) continue
+      const candidateType = elementTypes ? elementTypes[j + 1] : undefined
+      if (!isPowerShellParameter(candidate, candidateType)) continue
+      const normalized = '-' + candidate.slice(1)
+      const colonIdx = normalized.indexOf(':', 1)
+      const paramName =
+        colonIdx > 0 ? normalized.substring(0, colonIdx) : normalized
+      if (
+        matchesParam(paramName.replace(/`/g, '').toLowerCase(), skipParamList)
+      ) {
+        positionalSkipSatisfied = true
+        break
+      }
+    }
+  }
 
   function checkArgElementType(argIdx: number): void {
     if (!elementTypes) return
@@ -1341,6 +1512,43 @@ function extractPathsFromCommand(cmd: ParsedCommandElement): {
     if (et && !SAFE_PATH_ELEMENT_TYPES.has(et)) {
       hasUnvalidatablePathArg = true
     }
+  }
+
+  // Matches any PowerShell quote delimiter (ASCII + Unicode smart quotes).
+  // Used as a fail-closed fallback when AST child.value is unavailable.
+  const PS_ANY_QUOTE_RE = /['"\u2018-\u201E]/
+
+  function resolveColonParamValue(
+    argIdx: number,
+    rawValue: string,
+  ): { value?: string; isRawUnquotedOuter: boolean } {
+    const child = cmd.children?.[argIdx]?.[0]
+    if (child) {
+      if (child.type === 'StringConstant' && typeof child.value === 'string') {
+        return { value: child.value, isRawUnquotedOuter: false }
+      }
+      if (child.type !== 'StringConstant') {
+        // Colon-bound dynamic/non-string expression (ExpandableString, Variable,
+        // SubExpression, ArrayLiteral/Other) — cannot be statically validated.
+        hasUnvalidatablePathArg = true
+        return { isRawUnquotedOuter: false }
+      }
+    }
+    if (hasComplexColonValue(rawValue)) {
+      hasUnvalidatablePathArg = true
+      return { isRawUnquotedOuter: false }
+    }
+    const stripped = stripPowerShellOuterQuotes(rawValue)
+    // SECURITY: When AST child.value is absent (e.g. mock ASTs), interior
+    // PowerShell quote chars remaining after outer-pair stripping (e.g.
+    // `-Path:./'.claude'/settings.json`) can hide `.claude`/`.git`/`..` from
+    // static validation. Fail closed (`ask`), while still returning `stripped`
+    // so explicit Read/Edit deny rules (e.g. `-Path:FileSystem::'/etc/hosts'`)
+    // continue to fire.
+    if (PS_ANY_QUOTE_RE.test(stripped)) {
+      hasUnvalidatablePathArg = true
+    }
+    return { value: stripped, isRawUnquotedOuter: stripped === rawValue }
   }
 
   // Extract named parameter values (e.g., -Path "C:\foo")
@@ -1368,17 +1576,16 @@ function extractPathsFromCommand(cmd: ParsedCommandElement): {
       if (matchesParam(paramLower, config.pathParams)) {
         // Known path parameter — extract its value as a path.
         let value: string | undefined
+        let isRawUnquotedOuter = false
         if (colonIdx > 0) {
-          // Colon syntax: -Path:value — the whole thing is one element.
-          // SECURITY: comma-separated values (e.g., -Path:safe.txt,/etc/passwd)
-          // produce ArrayLiteralExpressionAst inside the CommandParameterAst.
-          // PowerShell writes to ALL paths, but we see a single string.
-          const rawValue = arg.substring(colonIdx + 1)
-          if (hasComplexColonValue(rawValue)) {
-            hasUnvalidatablePathArg = true
-          } else {
-            value = rawValue
-          }
+          // Colon syntax: -Path:value — prefer .NET-resolved child.value when
+          // present (handles mid-token quotes like `-Path:./'.claude'/settings.json`).
+          const resolved = resolveColonParamValue(
+            i,
+            arg.substring(colonIdx + 1),
+          )
+          value = resolved.value
+          isRawUnquotedOuter = resolved.isRawUnquotedOuter
         } else {
           // Standard syntax: -Path value
           const nextVal = args[i + 1]
@@ -1390,7 +1597,11 @@ function extractPathsFromCommand(cmd: ParsedCommandElement): {
           }
         }
         if (value) {
+          if (isRawUnquotedOuter) {
+            rawSourcePathIndices.add(paths.length)
+          }
           paths.push(value)
+          primaryPathCount++
         }
       } else if (
         config.leafOnlyPathParams &&
@@ -1403,13 +1614,14 @@ function extractPathsFromCommand(cmd: ParsedCommandElement): {
         // (deny→ask downgrade). Extract simple leaf filenames; flag anything
         // path-like.
         let value: string | undefined
+        let isRawUnquotedOuter = false
         if (colonIdx > 0) {
-          const rawValue = arg.substring(colonIdx + 1)
-          if (hasComplexColonValue(rawValue)) {
-            hasUnvalidatablePathArg = true
-          } else {
-            value = rawValue
-          }
+          const resolved = resolveColonParamValue(
+            i,
+            arg.substring(colonIdx + 1),
+          )
+          value = resolved.value
+          isRawUnquotedOuter = resolved.isRawUnquotedOuter
         } else {
           const nextVal = args[i + 1]
           const nextType = elementTypes ? elementTypes[i + 2] : undefined
@@ -1433,6 +1645,9 @@ function extractPathsFromCommand(cmd: ParsedCommandElement): {
             // Simple leaf: extract. Resolves to cwd/leaf (slightly wrong —
             // should be <-Path>/leaf) but -Path extraction covers the
             // directory, and a leaf filename can't traverse out of anywhere.
+            if (isRawUnquotedOuter) {
+              rawSourcePathIndices.add(paths.length)
+            }
             paths.push(value)
           }
         }
@@ -1450,10 +1665,13 @@ function extractPathsFromCommand(cmd: ParsedCommandElement): {
         if (colonIdx > 0) {
           // Colon syntax: -Value:$env:FOO — the value is embedded in the token.
           // The outer CommandParameterAst 'Parameter' type masks the inner
-          // expression type. Check for expression markers that indicate a
-          // non-static value (mirrors pathParams colon-syntax guards).
+          // expression type. Check AST child type and expression markers.
+          const colonChild = cmd.children?.[i]?.[0]
           const rawValue = arg.substring(colonIdx + 1)
-          if (hasComplexColonValue(rawValue)) {
+          if (
+            (colonChild && colonChild.type !== 'StringConstant') ||
+            hasComplexColonValue(rawValue)
+          ) {
             hasUnvalidatablePathArg = true
           }
         } else {
@@ -1480,9 +1698,15 @@ function extractPathsFromCommand(cmd: ParsedCommandElement): {
         // downgrading deny to ask. This is defense-in-depth: the primary
         // fix is adding all known aliases to pathParams above.
         if (colonIdx > 0) {
-          const rawValue = arg.substring(colonIdx + 1)
-          if (!hasComplexColonValue(rawValue)) {
-            paths.push(rawValue)
+          const resolved = resolveColonParamValue(
+            i,
+            arg.substring(colonIdx + 1),
+          )
+          if (resolved.value) {
+            if (resolved.isRawUnquotedOuter) {
+              rawSourcePathIndices.add(paths.length)
+            }
+            paths.push(resolved.value)
           }
         }
         // Continue the loop so we still extract any recognizable paths
@@ -1492,23 +1716,51 @@ function extractPathsFromCommand(cmd: ParsedCommandElement): {
     }
 
     // Positional arguments: extract as paths (e.g., Get-Content file.txt)
-    // The first positional arg is typically the source path.
-    // Skip leading positionals that are non-path values (e.g., iwr's -Uri).
-    if (positionalsSeen < positionalSkip) {
+    // Always check elementType first so splatting (`Select-String @params`)
+    // and variable args (`Select-String $secret ./file`) are never skipped.
+    checkArgElementType(i)
+    // Skip leading positionals that are non-path values (e.g., Select-String's
+    // -Pattern or iwr's -Uri) ONLY when that parameter wasn't already supplied
+    // by name.
+    if (!positionalSkipSatisfied && positionalsSeen < positionalSkip) {
       positionalsSeen++
       continue
     }
     positionalsSeen++
-    checkArgElementType(i)
     paths.push(arg)
+    primaryPathCount++
   }
 
   return {
     paths,
+    rawSourcePathIndices,
+    primaryPathCount,
     operationType: config.operationType,
     hasUnvalidatablePathArg,
     optionalWrite: config.optionalWrite ?? false,
   }
+}
+
+const nestedControlFlowPathFallbackAsks = new WeakSet<PermissionResult>()
+
+/**
+ * Returns true when `name` (after alias/PATHEXT canonicalization) is a
+ * filesystem path-constrained cmdlet registered in `CMDLET_PATH_CONFIG`.
+ */
+export function isPathConstrainedCmdlet(name: string): boolean {
+  const canonical = resolveToCanonical(name)
+  return Object.hasOwn(CMDLET_PATH_CONFIG, canonical)
+}
+
+/**
+ * Returns true when `result` is solely the belt-and-suspenders structural
+ * fallback emitted for nested commands inside a non-CommandAst control-flow
+ * or chain statement (not a concrete path/redirection/cd constraint).
+ */
+export function isNestedControlFlowPathFallbackAsk(
+  result: PermissionResult,
+): boolean {
+  return nestedControlFlowPathFallbackAsks.has(result)
 }
 
 /**
@@ -1547,6 +1799,7 @@ export function checkPathConstraints(
   // could return before checking statement 2 for deny rules, letting the
   // user approve a command that includes a denied path.
   let firstAsk: PermissionResult | undefined
+  let structuralFallbackAsk: PermissionResult | undefined
 
   for (const statement of parsed.statements) {
     const result = checkPathConstraintsForStatement(
@@ -1557,13 +1810,18 @@ export function checkPathConstraints(
     if (result.behavior === 'deny') {
       return result
     }
-    if (result.behavior === 'ask' && !firstAsk) {
-      firstAsk = result
+    if (result.behavior === 'ask') {
+      if (isNestedControlFlowPathFallbackAsk(result)) {
+        structuralFallbackAsk ??= result
+      } else {
+        firstAsk ??= result
+      }
     }
   }
 
   return (
-    firstAsk ?? {
+    firstAsk ??
+    structuralFallbackAsk ?? {
       behavior: 'passthrough',
       message: 'All path constraints validated successfully',
     }
@@ -1577,6 +1835,7 @@ function checkPathConstraintsForStatement(
 ): PermissionResult {
   const cwd = getCwd()
   let firstAsk: PermissionResult | undefined
+  let structuralFallbackAsk: PermissionResult | undefined
 
   // SECURITY: BashTool parity — block path operations in compound commands
   // containing a cwd-changing cmdlet (BashTool/pathValidation.ts:630-655).
@@ -1644,8 +1903,13 @@ function checkPathConstraintsForStatement(
       continue
     }
 
-    const { paths, operationType, hasUnvalidatablePathArg, optionalWrite } =
-      extractPathsFromCommand(cmd)
+    const {
+      paths,
+      rawSourcePathIndices,
+      operationType,
+      hasUnvalidatablePathArg,
+      optionalWrite,
+    } = extractPathsFromCommand(cmd)
 
     // SECURITY: Cmdlet receiving piped path from expression source.
     // `'/etc/shadow' | Get-Content` — Get-Content extracts zero paths
@@ -1658,15 +1922,17 @@ function checkPathConstraintsForStatement(
       // SECURITY (finding #23): Before falling back to ask, check if the
       // pipeline-source text matches a deny rule. `'.git/hooks/pre-commit' |
       // Remove-Item` should DENY (not ask) when Edit(.git/**) is configured.
-      // Strip surrounding quotes (string literals are quoted in .text) and
-      // feed through the same deny-guess helper used for ::/backtick paths.
+      // Strip at most ONE outer quote pair (string literals are quoted in .text)
+      // and pass `isRawSource = stripped === pipelineSourceText` so inner quotes
+      // in symlink names like `"‘pipedetc’"` are never double-stripped.
       if (pipelineSourceText !== undefined) {
-        const stripped = pipelineSourceText.replace(/^['"]|['"]$/g, '')
+        const stripped = stripPowerShellOuterQuotes(pipelineSourceText)
         const denyHit = checkDenyRuleForGuessedPath(
           stripped,
           cwd,
           toolPermissionContext,
           operationType,
+          stripped === pipelineSourceText,
         )
         if (denyHit) {
           return {
@@ -1731,7 +1997,8 @@ function checkPathConstraintsForStatement(
     // on a dangerous path → deny (not ask). User cannot approve system32 deletion.
     const isRemoval = resolveToCanonical(cmd.name) === 'remove-item'
 
-    for (const filePath of paths) {
+    for (let pathIdx = 0; pathIdx < paths.length; pathIdx++) {
+      const filePath = paths[pathIdx]!
       // Hard-deny removal of dangerous system paths (/, ~, /etc, etc.).
       // Check the RAW path (pre-realpath) first: safeResolvePath can
       // canonicalize '/' → 'C:\' (Windows) or '/var/...' → '/private/var/...'
@@ -1745,6 +2012,7 @@ function checkPathConstraintsForStatement(
         cwd,
         toolPermissionContext,
         operationType,
+        rawSourcePathIndices.has(pathIdx),
       )
 
       // Also check the resolved path — catches symlinks that resolve to a
@@ -1812,14 +2080,78 @@ function checkPathConstraintsForStatement(
     }
   }
 
-  // Also check nested commands from control flow
+  // Also check nested commands from control flow, subexpressions, and script blocks
   if (statement.nestedCommands) {
     for (const cmd of statement.nestedCommands) {
-      const { paths, operationType, hasUnvalidatablePathArg, optionalWrite } =
-        extractPathsFromCommand(cmd)
+      const {
+        paths,
+        rawSourcePathIndices,
+        primaryPathCount,
+        operationType,
+        hasUnvalidatablePathArg,
+        optionalWrite,
+      } = extractPathsFromCommand(cmd)
+      const canonical = resolveToCanonical(cmd.name)
+      const pathConfig = Object.hasOwn(CMDLET_PATH_CONFIG, canonical)
+        ? CMDLET_PATH_CONFIG[canonical]
+        : undefined
+      const isRemoval = canonical === 'remove-item'
+      const isDualPathCmdlet =
+        pathConfig !== undefined &&
+        (pathConfig.pathParams.includes('-destination') ||
+          pathConfig.pathParams.includes('-destinationpath'))
+      // SECURITY: Use AST ground truth (`cmd.hasPipelineInput`, set when this
+      // nested CommandAst sits at index > 0 of its parent PipelineAst) to
+      // detect piped path-taking cmdlets missing a primary explicit path target
+      // (`primaryPathCount === 0` — excluding leafOnlyPathParams such as
+      // `New-Item -Name` and skipped positionals such as `Select-String`'s
+      // `-Pattern` — or `<2` total paths for dual-path cmdlets like Copy-Item/
+      // Move-Item/Compress-Archive/Expand-Archive). Commands without pipeline
+      // input (including regexes containing `|` like `-Pattern "ERR|WARN"`)
+      // stay on `structuralFallbackAsk`.
+      const hasMissingPathTarget =
+        cmd.hasPipelineInput === true &&
+        pathConfig !== undefined &&
+        pathConfig.pathParams.length > 0 &&
+        !optionalWrite &&
+        (primaryPathCount === 0 || (isDualPathCmdlet && paths.length < 2))
+
+      if (hasMissingPathTarget && cmd.pipelineSourceStrings) {
+        const opTypesToCheck: FileOperationType[] =
+          isDualPathCmdlet && operationType !== 'read'
+            ? [operationType, 'read']
+            : [operationType]
+        for (const candidate of cmd.pipelineSourceStrings) {
+          if (isRemoval) {
+            const dangerousTarget = findDangerousRemovalTarget(
+              candidate,
+              cwd,
+              false,
+            )
+            if (dangerousTarget !== null) {
+              return dangerousRemovalDeny(dangerousTarget)
+            }
+          }
+          for (const opType of opTypesToCheck) {
+            const denyHit = checkDenyRuleForGuessedPath(
+              candidate,
+              cwd,
+              toolPermissionContext,
+              opType,
+              false,
+            )
+            if (denyHit) {
+              return {
+                behavior: 'deny',
+                message: `${canonical} targeting '${denyHit.resolvedPath}' was blocked by a deny rule`,
+                decisionReason: { type: 'rule', rule: denyHit.rule },
+              }
+            }
+          }
+        }
+      }
 
       if (hasUnvalidatablePathArg) {
-        const canonical = resolveToCanonical(cmd.name)
         firstAsk ??= {
           behavior: 'ask',
           message: `${canonical} uses a parameter or complex path expression (array literal, subexpression, unknown parameter, etc.) that cannot be statically validated and requires manual approval`,
@@ -1833,9 +2165,8 @@ function checkPathConstraintsForStatement(
         operationType !== 'read' &&
         !optionalWrite &&
         paths.length === 0 &&
-        CMDLET_PATH_CONFIG[resolveToCanonical(cmd.name)]
+        pathConfig
       ) {
-        const canonical = resolveToCanonical(cmd.name)
         firstAsk ??= {
           behavior: 'ask',
           message: `${canonical} is a write operation but no target path could be determined; requires manual approval`,
@@ -1847,9 +2178,8 @@ function checkPathConstraintsForStatement(
       // paths — mirror the main-loop check above. Without this,
       // `if ($true) { Remove-Item / }` routes through nestedCommands and
       // downgrades deny→ask, letting the user approve root deletion.
-      const isRemoval = resolveToCanonical(cmd.name) === 'remove-item'
-
-      for (const filePath of paths) {
+      for (let pathIdx = 0; pathIdx < paths.length; pathIdx++) {
+        const filePath = paths[pathIdx]!
         // Check the RAW path first (pre-realpath); see main-loop comment.
         if (isRemoval && isDangerousRemovalRawPath(filePath)) {
           return dangerousRemovalDeny(filePath)
@@ -1860,6 +2190,7 @@ function checkPathConstraintsForStatement(
           cwd,
           toolPermissionContext,
           operationType,
+          rawSourcePathIndices.has(pathIdx),
         )
 
         if (isRemoval && isDangerousRemovalPath(resolvedPath)) {
@@ -1867,7 +2198,6 @@ function checkPathConstraintsForStatement(
         }
 
         if (!allowed) {
-          const canonical = resolveToCanonical(cmd.name)
           const workingDirs = Array.from(
             allWorkingDirectories(toolPermissionContext),
           )
@@ -1924,16 +2254,27 @@ function checkPathConstraintsForStatement(
         }
       }
 
-      // Red-team P11/P14: step 5 at powershellPermissions.ts:970 already
-      // catches this via the same synthetic-CommandExpressionAst mechanism —
-      // this is belt-and-suspenders so the nested loop doesn't rely on that
-      // accident. Placed AFTER the path loop so specific asks (blockedPath,
-      // suggestions) win via ??=.
-      if (hasExpressionPipelineSource) {
+      // Red-team P11/P14: step 5 at powershellPermissions.ts already catches
+      // non-CommandAst statements via the synthetic-CommandExpressionAst gate —
+      // this is belt-and-suspenders.
+      // SECURITY: Any nested path-taking cmdlet missing an explicit path target
+      // (single-path with 0 paths or dual-path with <2 paths, regardless of
+      // whether the outer statement is a CommandAst or CommandExpressionAst)
+      // records a concrete blocking `firstAsk` (not `structuralFallbackAsk`) so
+      // exact PowerShell allow rules cannot bypass workspace bounds or Read/Edit
+      // deny rules. Non-path cmdlets and fully-extracted single-path cmdlets
+      // continue using `structuralFallbackAsk`.
+      if (hasMissingPathTarget) {
         firstAsk ??= {
           behavior: 'ask',
-          message: `${resolveToCanonical(cmd.name)} appears inside a control-flow or chain statement where piped expression sources cannot be statically validated and requires manual approval`,
+          message: `${canonical} appears inside a nested expression or control-flow statement where piped path sources cannot be statically validated and requires manual approval`,
         }
+      } else if (hasExpressionPipelineSource && !structuralFallbackAsk) {
+        structuralFallbackAsk = {
+          behavior: 'ask',
+          message: `${canonical} appears inside a control-flow or chain statement where piped expression sources cannot be statically validated and requires manual approval`,
+        }
+        nestedControlFlowPathFallbackAsks.add(structuralFallbackAsk)
       }
     }
   }
@@ -1947,11 +2288,13 @@ function checkPathConstraintsForStatement(
           if (!redir.target) continue
           if (isNullRedirectionTarget(redir.target)) continue
 
+          const strippedTarget = stripPowerShellOuterQuotes(redir.target)
           const { allowed, resolvedPath, decisionReason } = validatePath(
-            redir.target,
+            strippedTarget,
             cwd,
             toolPermissionContext,
             'create',
+            strippedTarget === redir.target,
           )
 
           if (!allowed) {
@@ -2000,11 +2343,13 @@ function checkPathConstraintsForStatement(
       if (!redir.target) continue
       if (isNullRedirectionTarget(redir.target)) continue
 
+      const strippedTarget = stripPowerShellOuterQuotes(redir.target)
       const { allowed, resolvedPath, decisionReason } = validatePath(
-        redir.target,
+        strippedTarget,
         cwd,
         toolPermissionContext,
         'create',
+        strippedTarget === redir.target,
       )
 
       if (!allowed) {
@@ -2045,7 +2390,8 @@ function checkPathConstraintsForStatement(
   }
 
   return (
-    firstAsk ?? {
+    firstAsk ??
+    structuralFallbackAsk ?? {
       behavior: 'passthrough',
       message: 'All path constraints validated successfully',
     }

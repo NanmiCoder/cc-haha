@@ -174,7 +174,7 @@ export const LocalShellTask: Task = {
   name: 'LocalShellTask',
   type: 'local_bash',
   async kill(taskId, setAppState) {
-    killTask(taskId, setAppState);
+    await killTask(taskId, setAppState);
   }
 };
 export async function spawnShellTask(input: LocalShellSpawnInput & {
@@ -198,8 +198,8 @@ export async function spawnShellTask(input: LocalShellSpawnInput & {
   } = shellCommand;
   const taskId = taskOutput.taskId;
   const unregisterCleanup = registerCleanup(async () => {
-    killTask(taskId, setAppState);
-  });
+    await killTask(taskId, setAppState);
+  }, { timeoutMs: 4_500 });
   const taskState: LocalShellTaskState = {
     ...createTaskStateBase(taskId, 'local_bash', description, toolUseId),
     type: 'local_bash',
@@ -223,11 +223,13 @@ export async function spawnShellTask(input: LocalShellSpawnInput & {
     cancelStallWatchdog();
     await flushAndCleanup(shellCommand);
     let wasKilled = false;
+    let cleanupFn: (() => void) | undefined;
     updateTaskState<LocalShellTaskState>(taskId, setAppState, task => {
       if (task.status === 'killed') {
         wasKilled = true;
         return task;
       }
+      cleanupFn = task.unregisterCleanup;
       return {
         ...task,
         status: result.code === 0 ? 'completed' : 'failed',
@@ -240,6 +242,7 @@ export async function spawnShellTask(input: LocalShellSpawnInput & {
         endTime: Date.now()
       };
     });
+    cleanupFn?.();
     enqueueShellNotification(taskId, description, wasKilled ? 'killed' : result.code === 0 ? 'completed' : 'failed', result.code, setAppState, toolUseId, kind, agentId);
     void evictTaskOutput(taskId);
   });
@@ -267,8 +270,8 @@ export function registerForeground(input: LocalShellSpawnInput & {
   } = input;
   const taskId = shellCommand.taskOutput.taskId;
   const unregisterCleanup = registerCleanup(async () => {
-    killTask(taskId, setAppState);
-  });
+    await killTask(taskId, setAppState);
+  }, { timeoutMs: 4_500 });
   const taskState: LocalShellTaskState = {
     ...createTaskStateBase(taskId, 'local_bash', description, toolUseId),
     type: 'local_bash',

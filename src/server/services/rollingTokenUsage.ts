@@ -16,6 +16,10 @@ import {
   usageRecordKey,
   type UsageLedger,
 } from '../../utils/usageAccounting.js'
+import {
+  aggregateAntigravityRollingTokens,
+  mergeRollingLocalTokens,
+} from './antigravityTokenUsage.js'
 
 export type RollingModelTokenUsage = {
   model: string
@@ -134,6 +138,9 @@ export async function aggregateRollingLocalTokens(options: {
   projectsDir?: string
   maxFullReadBytes?: number
   tailReadBytes?: number
+  includeAntigravity?: boolean
+  antigravityHomeDir?: string
+  antigravityRoots?: string[]
 } = {}): Promise<RollingLocalTokenSummary> {
   const windowHours = options.windowHours ?? DEFAULT_WINDOW_HOURS
   const now = options.now ?? new Date()
@@ -142,6 +149,11 @@ export async function aggregateRollingLocalTokens(options: {
   const projectsDir = options.projectsDir ?? getProjectsDir()
   const maxFullReadBytes = options.maxFullReadBytes ?? MAX_FULL_READ_BYTES
   const tailReadBytes = options.tailReadBytes ?? TAIL_READ_BYTES
+  const shouldIncludeAntigravity =
+    options.includeAntigravity === true ||
+    options.antigravityRoots !== undefined ||
+    options.antigravityHomeDir !== undefined ||
+    (options.includeAntigravity !== false && options.projectsDir === undefined)
 
   const files = await collectRecentTranscriptFiles(projectsDir, cutoffMs)
   const ledger: UsageLedger = new Map()
@@ -254,7 +266,7 @@ export async function aggregateRollingLocalTokens(options: {
   const byModel = [...modelMap.values()].sort((a, b) => b.totalTokens - a.totalTokens)
   const totalTokens = inputTokens + outputTokens + cacheReadTokens + cacheCreationTokens
 
-  return {
+  const claudeSummary: RollingLocalTokenSummary = {
     windowHours,
     since: new Date(cutoffMs).toISOString(),
     until: now.toISOString(),
@@ -267,4 +279,16 @@ export async function aggregateRollingLocalTokens(options: {
     sessionCount: activeSessions.size,
     byModel,
   }
+
+  if (!shouldIncludeAntigravity) {
+    return claudeSummary
+  }
+
+  const antigravitySummary = await aggregateAntigravityRollingTokens({
+    windowHours,
+    now,
+    homeDir: options.antigravityHomeDir,
+    roots: options.antigravityRoots,
+  })
+  return mergeRollingLocalTokens(claudeSummary, antigravitySummary)
 }

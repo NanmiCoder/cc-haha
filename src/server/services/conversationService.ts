@@ -3947,16 +3947,21 @@ export class ConversationService {
     }
   }
 
-  private resolveCliArgs(baseArgs: string[]): string[] {
+  private resolveCliArgs(
+    baseArgs: string[],
+    platform: NodeJS.Platform = process.platform,
+  ): string[] {
     const launcher = resolveClaudeCliLauncher({
       cliPath: process.env.CLAUDE_CLI_PATH,
       execPath: process.execPath,
     })
 
     if (!launcher) {
-      if (process.platform === 'win32') {
+      if (platform === 'win32') {
         return [
           process.execPath,
+          '--feature=TRANSCRIPT_CLASSIFIER',
+          '--feature=POWERSHELL_AUTO_MODE',
           '--preload',
           path.resolve(import.meta.dir, '../../../preload.ts'),
           path.resolve(import.meta.dir, '../../entrypoints/cli.tsx'),

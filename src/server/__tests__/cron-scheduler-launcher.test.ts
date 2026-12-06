@@ -250,6 +250,29 @@ describe('cron scheduler launcher resolution', () => {
     ])
   })
 
+  it('enables TRANSCRIPT_CLASSIFIER and POWERSHELL_AUTO_MODE in source bun fallback', async () => {
+    const sourceRoot = path.join(tmpDir, 'source')
+    await createSourceRoot(sourceRoot)
+
+    const args = buildCronCliArgs(['--print'], {
+      cliPath: '',
+      execPath: path.join(tmpDir, 'bun'),
+      cwd: sourceRoot,
+      moduleDir: path.join(tmpDir, 'missing-module'),
+      env: {},
+    })
+
+    expect(args).toEqual([
+      'bun',
+      '--feature=TRANSCRIPT_CLASSIFIER',
+      '--feature=POWERSHELL_AUTO_MODE',
+      '--preload',
+      path.join(sourceRoot, 'preload.ts'),
+      path.join(sourceRoot, 'src', 'entrypoints', 'cli.tsx'),
+      '--print',
+    ])
+  })
+
   it('builds hidden CLI spawn options for scheduled task subprocesses', () => {
     const env = { CLAUDECODE: '1' }
 

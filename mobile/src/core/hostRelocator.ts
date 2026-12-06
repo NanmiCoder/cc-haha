@@ -150,6 +150,25 @@ export class HostRelocator {
 }
 
 /**
+ * 校验电脑推来的新地址签名，但不改登记表；供调用方在按时间戳去重后再决定是否切换。
+ */
+export async function verifyHostUrlUpdate(
+  update: HostUrlUpdate,
+  target: { hosts: readonly Host[]; credential(id: string): Promise<string | null> }
+): Promise<{ host: Host; url: string } | null> {
+  const host = target.hosts.find((item) => item.id === update.hostId)
+  if (!host || host.auth !== 'remote' || host.page) return null
+  let credential: string | null
+  try {
+    credential = await target.credential(host.id)
+  } catch {
+    return null
+  }
+  const url = credential ? verifyHostUrlPush(credential, update) : null
+  return url ? { host, url } : null
+}
+
+/**
  * 电脑推来的新地址：用这台电脑存着的凭据核对签名。relocated=改了登记；
  * current=签名对、地址没变；ignored=不认识的电脑、没有凭据或签名不对。
  */
@@ -157,17 +176,9 @@ export async function applyHostUrlUpdate(
   update: HostUrlUpdate,
   target: { hosts: readonly Host[]; credential(id: string): Promise<string | null>; relocate(id: string, url: string): Promise<void> }
 ): Promise<'relocated' | 'current' | 'ignored'> {
-  const host = target.hosts.find((item) => item.id === update.hostId)
-  if (!host || host.auth !== 'remote' || host.page) return 'ignored'
-  let credential: string | null
-  try {
-    credential = await target.credential(host.id)
-  } catch {
-    return 'ignored'
-  }
-  const url = credential ? verifyHostUrlPush(credential, update) : null
-  if (!url) return 'ignored'
-  if (url === host.url) return 'current'
-  await target.relocate(host.id, url)
+  const verified = await verifyHostUrlUpdate(update, target)
+  if (!verified) return 'ignored'
+  if (verified.url === verified.host.url) return 'current'
+  await target.relocate(verified.host.id, verified.url)
   return 'relocated'
 }

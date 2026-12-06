@@ -8,6 +8,7 @@ import type { SidebarTaskGroup, SidebarTaskGroupId } from './sidebarTaskGroups'
  * i18n 检查看不见 `t(\`a.${id}\`)`，五份文案里漏一个不会有人发现。
  */
 const GROUP_TITLE_KEYS: Record<SidebarTaskGroupId, TranslationKey> = {
+  pinned: 'sidebar.taskGroup.pinned',
   running: 'sidebar.taskGroup.running',
   today: 'sidebar.taskGroup.today',
   yesterday: 'sidebar.taskGroup.yesterday',
@@ -24,6 +25,7 @@ export type SidebarTaskListProps = {
   runningSessionIds: ReadonlySet<string>
   /** 停在权限请求上的会话：还没结束，但在等你，不是在干活。 */
   attentionSessionIds: ReadonlySet<string>
+  pinnedSessionIds?: ReadonlySet<string>
   selectedSessionIds: ReadonlySet<string>
   isBatchMode: boolean
   renamingId: string | null
@@ -43,6 +45,7 @@ export function SidebarTaskList({
   activeTabId,
   runningSessionIds,
   attentionSessionIds,
+  pinnedSessionIds,
   selectedSessionIds,
   isBatchMode,
   renamingId,
@@ -79,6 +82,7 @@ export function SidebarTaskList({
                 {renamingId === session.id ? (
                   <input
                     autoFocus
+                    aria-label={t('common.rename')}
                     value={renameValue}
                     onChange={(event) => onRenameChange(event.target.value)}
                     onBlur={onFinishRename}
@@ -93,6 +97,7 @@ export function SidebarTaskList({
                     session={session}
                     variant="task"
                     workspaceLabel={workspaceLabelFor(session)}
+                    isPinned={group.id === 'pinned' || Boolean(pinnedSessionIds?.has(session.id))}
                     isActive={session.id === activeTabId}
                     isSelected={selectedSessionIds.has(session.id)}
                     isRunning={runningSessionIds.has(session.id)}

@@ -155,17 +155,22 @@ export async function handleProvidersApi(
       throw ApiError.notFound(`Unknown cc-switch route: ${action ?? ''}`)
     }
 
-    // /api/providers/magpie — the local gateway, ahead of the generic :id handlers
+    // /api/providers/magpie — gateway status & launcher.
+    // Magpie's cc-haha agent wiring may save a provider with id "magpie", so
+    // only intercept GET /api/providers/magpie and /api/providers/magpie/open;
+    // let PUT/DELETE and provider actions (activate, models, test) fall through
+    // to the generic :id handlers below.
     if (id === 'magpie') {
-      if (!action) {
-        if (req.method !== 'GET') throw methodNotAllowed(req.method)
+      if (!action && req.method === 'GET') {
         return Response.json(await providerService.getMagpieState({ force: url.searchParams.get('refresh') === '1' }))
       }
       if (action === 'open') {
         if (req.method !== 'POST') throw methodNotAllowed(req.method)
         return Response.json(await openMagpieApp())
       }
-      throw ApiError.notFound(`Unknown Magpie route: ${action}`)
+      if (action && action !== 'activate' && action !== 'models' && action !== 'test') {
+        throw ApiError.notFound(`Unknown Magpie route: ${action}`)
+      }
     }
 
     if (id === ANTIGRAVITY_PROVIDER_ID) {

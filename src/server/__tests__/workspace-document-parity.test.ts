@@ -13,8 +13,19 @@
 
 import { describe, expect, it } from 'bun:test'
 import { documentViewers } from '../../../desktop/src/components/workspace/surfaces/document/documentViewers.js'
-import { WORKSPACE_DOCUMENT_EXTENSIONS } from '../../../desktop/src/lib/fileCapabilities.js'
+import {
+  WORKSPACE_AUDIO_EXTENSIONS,
+  WORKSPACE_DOCUMENT_EXTENSIONS,
+  WORKSPACE_IMAGE_EXTENSIONS,
+  WORKSPACE_VIDEO_EXTENSIONS,
+} from '../../../desktop/src/lib/fileCapabilities.js'
+import { previewFsSupportedExtensions } from '../api/previewFs.js'
 import { documentFormatForPath, workspaceDocumentExtensions } from '../services/workspaceDocumentPreview.js'
+import {
+  workspaceAudioExtensions,
+  workspaceImageExtensions,
+  workspaceVideoExtensions,
+} from '../services/workspaceService.js'
 
 describe('workspace document preview parity', () => {
   const served = new Set(workspaceDocumentExtensions())
@@ -50,5 +61,27 @@ describe('workspace document preview parity', () => {
     const routedTypes = [...new Set([...routed].map((extension) => documentFormatForPath(`file.${extension}`)?.previewType))].sort()
 
     expect(viewerTypes).toEqual(routedTypes)
+  })
+})
+
+describe('workspace media preview parity', () => {
+  const previewFsExtensions = new Set(previewFsSupportedExtensions())
+
+  it('keeps desktop, workspaceService, and previewFs image extensions in sync', () => {
+    expect([...WORKSPACE_IMAGE_EXTENSIONS].sort()).toEqual(workspaceImageExtensions().sort())
+    const missingFromPreviewFs = [...WORKSPACE_IMAGE_EXTENSIONS].filter((ext) => !previewFsExtensions.has(ext))
+    expect(missingFromPreviewFs).toEqual([])
+  })
+
+  it('keeps desktop, workspaceService, and previewFs video extensions in sync', () => {
+    expect([...WORKSPACE_VIDEO_EXTENSIONS].sort()).toEqual(workspaceVideoExtensions().sort())
+    const missingFromPreviewFs = [...WORKSPACE_VIDEO_EXTENSIONS].filter((ext) => !previewFsExtensions.has(ext))
+    expect(missingFromPreviewFs).toEqual([])
+  })
+
+  it('keeps desktop, workspaceService, and previewFs audio extensions in sync', () => {
+    expect([...WORKSPACE_AUDIO_EXTENSIONS].sort()).toEqual(workspaceAudioExtensions().sort())
+    const missingFromPreviewFs = [...WORKSPACE_AUDIO_EXTENSIONS].filter((ext) => !previewFsExtensions.has(ext))
+    expect(missingFromPreviewFs).toEqual([])
   })
 })
