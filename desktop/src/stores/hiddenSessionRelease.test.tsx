@@ -44,6 +44,7 @@ import { sessionsApi } from '../api/sessions'
 import { useChatStore } from './chatStore'
 import { installHiddenSessionRelease } from './hiddenSessionRelease'
 import { useTabStore, type Tab } from './tabStore'
+import { useTeamPlanStore } from './teamPlanStore'
 import { useTeamStore } from './teamStore'
 import { useSessionStore } from './sessionStore'
 import { TabBar } from '../components/layout/TabBar'
@@ -195,7 +196,8 @@ describe('releasing sessions that no tab shows (#1485)', () => {
     useTabStore.setState({ tabs: [], activeTabId: null })
     useChatStore.setState({ sessions: {} } as Partial<ReturnType<typeof useChatStore.getState>>)
     useSessionStore.setState({ sessions: [], activeSessionId: null } as Partial<ReturnType<typeof useSessionStore.getState>>)
-    useTeamStore.setState({ teamNameBySession: {} })
+    useTeamPlanStore.getState().reset()
+    useTeamStore.setState({ teamNameBySession: {}, workbenchesBySession: {} })
   })
 
   afterEach(() => {
@@ -203,6 +205,8 @@ describe('releasing sessions that no tab shows (#1485)', () => {
     uninstall()
     disconnectSpy.mockRestore()
     wsManager.disconnectAll()
+    useTeamPlanStore.getState().reset()
+    useTeamStore.getState().clearTeam()
     vi.clearAllTimers()
     vi.useRealTimers()
     globalThis.WebSocket = originalWebSocket
@@ -434,6 +438,332 @@ describe('releasing sessions that no tab shows (#1485)', () => {
     act(() => useTeamStore.setState({ teamNameBySession: {} }))
     await settle()
     expect(isHeld('lead')).toBe(false)
+  })
+
+  it('keeps a hidden lead socket while a TeamPlan is launching before teamNameBySession hydrates', async () => {
+    useTabStore.setState({ tabs: [sessionTab('launching-lead', 'Launching chat')], activeTabId: 'launching-lead' })
+    const socket = connect('launching-lead')
+    useTeamPlanStore.setState({
+      bySession: {
+        'launching-lead': {
+          plan: { state: 'launching', teamName: 'review-team' } as never,
+          loading: false,
+          busy: false,
+          error: null,
+          conflict: false,
+        },
+      },
+    })
+    serverSays(socket, cliRun('running'))
+    serverSays(socket, { type: 'status', state: 'thinking' })
+
+    render(<TabBar />)
+    closeTabKeepingItRunning('Launching chat')
+    serverSays(socket, TURN_COMPLETE)
+    serverSays(socket, cliRun('idle'))
+    await settle()
+
+    expect(isHeld('launching-lead')).toBe(true)
+
+    act(() => useTeamPlanStore.getState().clearSession('launching-lead'))
+    await settle()
+    expect(isHeld('launching-lead')).toBe(false)
+  })
+
+  it('releases a hidden lead socket when workbenchesBySession first hydrates with a deletedAt tombstone', async () => {
+    useTabStore.setState({ tabs: [sessionTab('tombstone-lead', 'Tombstone chat')], activeTabId: 'tombstone-lead' })
+    const socket = connect('tombstone-lead')
+    useTeamPlanStore.setState({
+      bySession: {
+        'tombstone-lead': {
+          plan: { state: 'running', teamName: 'review-team', incarnationId: 'inc-1' } as never,
+          loading: false,
+          busy: false,
+          error: null,
+          conflict: false,
+        },
+      },
+    })
+    serverSays(socket, cliRun('running'))
+    serverSays(socket, { type: 'status', state: 'thinking' })
+
+    render(<TabBar />)
+    closeTabKeepingItRunning('Tombstone chat')
+    serverSays(socket, TURN_COMPLETE)
+    serverSays(socket, cliRun('idle'))
+    await settle()
+    expect(isHeld('tombstone-lead')).toBe(true)
+
+    act(() => {
+      useTeamStore.setState({
+        workbenchesBySession: {
+          'tombstone-lead': {
+            teamName: 'review-team',
+            loading: false,
+            error: null,
+            snapshots: [{
+              version: 'v1:deleted',
+              generatedAt: '2026-10-18T00:05:00.000Z',
+              deletedAt: '2026-10-18T00:05:00.000Z',
+              team: {
+                name: 'review-team',
+                incarnationId: 'inc-1',
+                leadAgentId: 'lead',
+                leadSessionId: 'tombstone-lead',
+                createdAt: '2026-10-18T00:00:00.000Z',
+                members: [{ agentId: 'lead', role: 'Lead', status: 'completed', activity: 'exited' }],
+              },
+              tasks: [],
+              messages: [],
+            }],
+          },
+        },
+      } as Partial<ReturnType<typeof useTeamStore.getState>>)
+    })
+    await settle()
+    expect(isHeld('tombstone-lead')).toBe(false)
+  })
+
+  it('releases a hidden lead socket once all team members are stopped even if teamNameBySession stays populated', async () => {
+    useTabStore.setState({
+      tabs: [
+        sessionTab('paused-lead', 'Paused chat'),
+        { sessionId: '__team__paused-lead', title: 'Agent Teams', type: 'team', status: 'idle', teamLeadSessionId: 'paused-lead' },
+      ],
+      activeTabId: 'paused-lead',
+    })
+    const socket = connect('paused-lead')
+    useTeamPlanStore.setState({
+      bySession: {
+        'paused-lead': {
+          plan: { state: 'running', teamName: 'review-team', incarnationId: 'inc-1' } as never,
+          loading: false,
+          busy: false,
+          error: null,
+          conflict: false,
+        },
+      },
+    })
+    useTeamStore.setState({
+      teamNameBySession: { 'paused-lead': 'review-team' },
+      workbenchesBySession: {
+        'paused-lead': {
+          teamName: 'review-team',
+          loading: false,
+          error: null,
+          snapshots: [{
+            version: 'v1',
+            generatedAt: '2026-10-18T00:00:00.000Z',
+            team: {
+              name: 'review-team',
+              incarnationId: 'inc-1',
+              leadAgentId: 'lead',
+              leadSessionId: 'paused-lead',
+              createdAt: '2026-10-18T00:00:00.000Z',
+              members: [
+                { agentId: 'lead', role: 'Lead', status: 'idle', activity: 'idle' },
+                { agentId: 'worker', role: 'Worker', status: 'running', activity: 'active' },
+              ],
+            },
+            tasks: [],
+            messages: [],
+          }],
+        },
+      },
+    } as Partial<ReturnType<typeof useTeamStore.getState>>)
+    serverSays(socket, cliRun('idle'))
+
+    // Lead closes with Stop & Close while the workbench stays open; server pauses members without deleting config.json.
+    render(<TabBar />)
+    fireEvent.click(screen.getByLabelText('Close Paused chat'))
+    expect(screen.getByRole('dialog', { name: 'Session Running' })).toBeInTheDocument()
+    fireEvent.click(screen.getByText('Stop & Close'))
+    await settle()
+    expect(isHeld('paused-lead')).toBe(true)
+
+    act(() => {
+      useTeamStore.setState({
+        teamNameBySession: { 'paused-lead': 'review-team' },
+        workbenchesBySession: {
+          'paused-lead': {
+            teamName: 'review-team',
+            loading: false,
+            error: null,
+            snapshots: [{
+              version: 'v2',
+              generatedAt: '2026-10-18T00:01:00.000Z',
+              team: {
+                name: 'review-team',
+                incarnationId: 'inc-1',
+                leadAgentId: 'lead',
+                leadSessionId: 'paused-lead',
+                createdAt: '2026-10-18T00:00:00.000Z',
+                members: [
+                  { agentId: 'lead', role: 'Lead', status: 'idle', activity: 'idle' },
+                  { agentId: 'worker', role: 'Worker', status: 'idle', activity: 'stopped' },
+                ],
+              },
+              tasks: [],
+              messages: [],
+            }],
+          },
+        },
+      } as Partial<ReturnType<typeof useTeamStore.getState>>)
+    })
+    await settle()
+    // Still held while the companion workbench tab stays open.
+    expect(isHeld('paused-lead')).toBe(true)
+
+    // Once the companion tab closes, the paused lead socket must be released even though teamNameBySession remains set.
+    act(() => useTabStore.getState().closeTab('__team__paused-lead'))
+    await settle()
+    expect(isHeld('paused-lead')).toBe(false)
+  })
+
+  it('releases a hidden Antigravity Swarm lead socket once workers stop working even though teamNameBySession stays set', async () => {
+    const swarmName = 'agy-swarm-0679f85e-556a-45da-82fa-d22c2c16206a'
+    useTabStore.setState({ tabs: [sessionTab('swarm-lead', 'Swarm chat')], activeTabId: 'swarm-lead' })
+    const socket = connect('swarm-lead')
+    useTeamStore.setState({
+      teamNameBySession: { 'swarm-lead': swarmName },
+      workbenchesBySession: {
+        'swarm-lead': {
+          teamName: swarmName,
+          loading: false,
+          error: null,
+          snapshots: [{
+            version: 'v1',
+            generatedAt: '2026-11-27T00:00:00.000Z',
+            team: {
+              name: swarmName,
+              leadAgentId: `coordinator@${swarmName}`,
+              leadSessionId: 'swarm-lead',
+              createdAt: '2026-11-27T00:00:00.000Z',
+              members: [
+                { agentId: `coordinator@${swarmName}`, name: 'coordinator', role: 'coordinator', status: 'idle', activity: 'idle' },
+                { agentId: `worker@${swarmName}`, name: 'worker', role: 'worker', status: 'running', activity: 'active' },
+              ],
+            },
+            tasks: [],
+            messages: [],
+          }],
+        },
+      },
+    } as Partial<ReturnType<typeof useTeamStore.getState>>)
+    serverSays(socket, cliRun('idle'))
+
+    render(<TabBar />)
+    closeTabKeepingItRunning('Swarm chat')
+    await settle()
+    expect(isHeld('swarm-lead')).toBe(true)
+
+    // Workers finish and go idle (Antigravity Swarms stay on disk without emitting team_deleted).
+    act(() => {
+      useTeamStore.setState({
+        teamNameBySession: { 'swarm-lead': swarmName },
+        workbenchesBySession: {
+          'swarm-lead': {
+            teamName: swarmName,
+            loading: false,
+            error: null,
+            snapshots: [{
+              version: 'v2',
+              generatedAt: '2026-11-27T00:02:00.000Z',
+              team: {
+                name: swarmName,
+                leadAgentId: `coordinator@${swarmName}`,
+                leadSessionId: 'swarm-lead',
+                createdAt: '2026-11-27T00:00:00.000Z',
+                members: [
+                  { agentId: `coordinator@${swarmName}`, name: 'coordinator', role: 'coordinator', status: 'idle', activity: 'idle' },
+                  { agentId: `worker@${swarmName}`, name: 'worker', role: 'worker', status: 'idle', activity: 'idle' },
+                ],
+              },
+              tasks: [],
+              messages: [],
+            }],
+          },
+        },
+      } as Partial<ReturnType<typeof useTeamStore.getState>>)
+    })
+    await settle()
+    expect(isHeld('swarm-lead')).toBe(false)
+  })
+
+  it('does not let a terminal plan from an older team/incarnation or a cancelled member-addition child plan disconnect a live hidden team', async () => {
+    // 1. Stale launch_failed plan from team-1 while team-2 is live in the same session.
+    useTabStore.setState({ tabs: [sessionTab('reused-lead', 'Reused chat')], activeTabId: 'reused-lead' })
+    const reusedSocket = connect('reused-lead')
+    useTeamPlanStore.setState({
+      bySession: {
+        'reused-lead': {
+          plan: { state: 'launch_failed', teamName: 'team-1', incarnationId: 'inc-1' } as never,
+          loading: false,
+          busy: false,
+          error: null,
+          conflict: false,
+        },
+      },
+    })
+    useTeamStore.setState({
+      teamNameBySession: { 'reused-lead': 'team-2' },
+      teams: [{ name: 'team-2', memberCount: 2, incarnationId: 'inc-2' }],
+      workbenchesBySession: {
+        'reused-lead': {
+          teamName: 'team-2',
+          loading: false,
+          error: null,
+          snapshots: [{
+            version: 'v1',
+            generatedAt: '2026-10-18T00:00:00.000Z',
+            team: {
+              name: 'team-2',
+              incarnationId: 'inc-2',
+              leadAgentId: 'lead',
+              leadSessionId: 'reused-lead',
+              createdAt: '2026-10-18T00:00:00.000Z',
+              members: [
+                { agentId: 'lead', role: 'Lead', status: 'idle', activity: 'idle' },
+                { agentId: 'worker', role: 'Worker', status: 'running', activity: 'active' },
+              ],
+            },
+            tasks: [],
+            messages: [],
+          }],
+        },
+      },
+    } as Partial<ReturnType<typeof useTeamStore.getState>>)
+    serverSays(reusedSocket, cliRun('running'))
+    serverSays(reusedSocket, { type: 'status', state: 'thinking' })
+
+    render(<TabBar />)
+    closeTabKeepingItRunning('Reused chat')
+    serverSays(reusedSocket, TURN_COMPLETE)
+    serverSays(reusedSocket, cliRun('idle'))
+    await settle()
+    expect(isHeld('reused-lead')).toBe(true)
+
+    // 2. Cancelled child member-addition plan (parentPlanId set) on the same live team must not disconnect it either.
+    act(() => {
+      useTeamPlanStore.setState({
+        bySession: {
+          'reused-lead': {
+            plan: {
+              state: 'cancelled',
+              teamName: 'team-2',
+              incarnationId: 'inc-2',
+              parentPlanId: 'parent-plan-1',
+            } as never,
+            loading: false,
+            busy: false,
+            error: null,
+            conflict: false,
+          },
+        },
+      })
+    })
+    await settle()
+    expect(isHeld('reused-lead')).toBe(true)
   })
 
   it('keeps a session while its team workbench or a subagent tab still reads it', async () => {
