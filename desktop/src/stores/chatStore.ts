@@ -5338,7 +5338,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
 
     switch (msg.type) {
       case 'connected':
-        void useTeamPlanStore.getState().refresh(sessionId)
+        void useTeamPlanStore.getState().refresh(sessionId, { force: true })
         // Team lifecycle broadcasts are transition-only. A reconnect must
         // reconcile against the durable workbench so missed update/delete or
         // same-name recreate events cannot leave a live cache authoritative.
@@ -6738,7 +6738,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         break
 
       case 'team_plan_updated':
-        if (msg.sessionId === sessionId) void useTeamPlanStore.getState().refresh(sessionId)
+        if (msg.sessionId === sessionId) void useTeamPlanStore.getState().refresh(sessionId, { force: true })
         break
 
       case 'team_created':
@@ -6761,13 +6761,19 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           teamLifecycleIdentity(msg.incarnationId, msg.createdAt),
         )
         break
-      case 'team_deleted':
+      case 'team_deleted': {
+        const leadSessionId = msg.leadSessionId ?? sessionId
         useTeamStore.getState().handleTeamDeleted(
           msg.teamName,
-          msg.leadSessionId ?? sessionId,
+          leadSessionId,
           teamLifecycleIdentity(msg.incarnationId, msg.createdAt),
         )
+        // Team directory deletion removes `plan.json` without emitting
+        // `team_plan_updated`; force-reconcile so any pre-delete in-flight
+        // refresh is superseded and the deleted plan drops.
+        void useTeamPlanStore.getState().refresh(leadSessionId, { force: true })
         break
+      }
       case 'task_update':
         break
       case 'prompt_suggestion': {
@@ -6913,6 +6919,8 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           clearPendingToolParentUseIds(sessionId)
           useCLITaskStore.getState().clearTasks(sessionId)
           useWorkflowStore.getState().clearSession(sessionId)
+          useTeamPlanStore.getState().clearSession?.(sessionId)
+          useTeamStore.getState().clearSessionState?.(sessionId, { closeCompanionTabs: true })
           useSessionStore.getState().updateSessionTitle(sessionId, 'New Session')
           useSessionStore.getState().updateSessionMessageCount(sessionId, 0)
           useTabStore.getState().updateTabTitle(sessionId, 'New Session')
