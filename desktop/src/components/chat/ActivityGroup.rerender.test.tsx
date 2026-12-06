@@ -1,8 +1,9 @@
 import { memo, type ComponentProps } from 'react'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { fireEvent, render, screen, within } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import '@testing-library/jest-dom'
 import type { ActivityStep } from './activityGroupModel'
+import { useActivityDisplayModeStore } from '../../stores/activityDisplayModeStore'
 import { useSettingsStore } from '../../stores/settingsStore'
 import type { UIMessage } from '../../types/chat'
 
@@ -74,8 +75,14 @@ function snapshot(calls: ToolCall[], results: ToolResult[], children: Array<[str
 describe('ActivityGroup re-rendering while a run streams (#1480)', () => {
   beforeEach(() => {
     useSettingsStore.setState({ locale: 'en' })
+    useActivityDisplayModeStore.setState({ mode: 'compact' })
     rendered.length = 0
     rowRenders.length = 0
+  })
+
+  afterEach(() => {
+    cleanup()
+    useActivityDisplayModeStore.setState({ mode: 'compact' })
   })
 
   it('re-renders only the rows whose own call or result changed when expanded', () => {
@@ -217,5 +224,28 @@ describe('ActivityGroup re-rendering while a run streams (#1480)', () => {
     rendered.length = 0
     rerender(<ActivityGroup {...snapshot(calls, [])} isLive isStreaming awaitingToolUseIds={new Set(['bash-1'])} />)
     expect(rendered).toEqual(['bash-1'])
+  })
+
+  it('preserves per-row memoization when auto-expanded in detailed mode (#1480)', () => {
+    useActivityDisplayModeStore.setState({ mode: 'detailed' })
+    const calls = Array.from({ length: 40 }, (_, index) => bash(index))
+    const results = calls.map((toolCall) => resultFor(toolCall))
+    const { rerender } = render(<ActivityGroup {...snapshot(calls, results)} isLive isStreaming={false} />)
+    expect(screen.getByTestId('activity-group')).toHaveAttribute('data-expanded', 'true')
+    expect(rendered).toHaveLength(40)
+
+    rendered.length = 0
+    rowRenders.length = 0
+    const next = bash(40)
+    rerender(<ActivityGroup {...snapshot([...calls, next], results)} isLive isStreaming />)
+    expect(rendered).toContain('bash-40')
+    expect(rendered.length).toBeLessThanOrEqual(2)
+
+    rendered.length = 0
+    rowRenders.length = 0
+    const after = bash(41)
+    rerender(<ActivityGroup {...snapshot([...calls, next, after], results)} isLive isStreaming />)
+    expect(rendered).toContain('bash-41')
+    expect(rowRenders.length).toBeLessThanOrEqual(2)
   })
 })
