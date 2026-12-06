@@ -23,6 +23,7 @@ import { useTranslation } from '@/i18n'
 import { getDesktopHost } from '@/lib/desktopHost'
 import { getDisclosure, setDisclosure } from '@/lib/disclosureMemory'
 import { extractToolResultImages } from '@/lib/toolResultContent'
+import { workspaceOpen } from '@/lib/workspace/openTarget'
 import { useBrowserUseStore } from '@/stores/browserUseStore'
 import { useServerConnectionStore } from '@/stores/serverConnectionStore'
 import { useUIStore } from '@/stores/uiStore'
@@ -298,6 +299,18 @@ export const BrowserActivityCard = memo(function BrowserActivityCard({
     focusWorkspaceBrowserTab(sessionId, activeTabId)
   }
 
+  const handleOpenLiveView = () => {
+    if (isDesktop && sessionId) {
+      const hostLabel = useServerConnectionStore.getState().hostInfo?.hostname ?? null
+      const opened = workspaceOpen.remoteBrowser(sessionId, {
+        remoteTabId: activeTabId ?? null,
+        hostLabel,
+      })
+      if (opened) return
+    }
+    setLiveViewOpen(true)
+  }
+
   const handleTakeover = () => {
     if (!isDesktop || !activeTabId) return
     if (targetKind === 'chrome') {
@@ -387,7 +400,7 @@ export const BrowserActivityCard = memo(function BrowserActivityCard({
                     variant="ghost"
                     size="xs"
                     icon={<Monitor size={12} strokeWidth={1.75} aria-hidden="true" />}
-                    onClick={() => setLiveViewOpen(true)}
+                    onClick={handleOpenLiveView}
                   >
                     {t('browserUse.liveView.openBtn')}
                   </Button>
@@ -571,7 +584,18 @@ export function BrowserTakeoverCard({
               variant="secondary"
               size="sm"
               icon={<Monitor size={13} strokeWidth={1.75} aria-hidden="true" />}
-              onClick={() => setTakeoverLiveViewOpen(true)}
+              onClick={() => {
+                if (isDesktop && sessionId) {
+                  const hostLabel = useServerConnectionStore.getState().hostInfo?.hostname ?? null
+                  const opened = workspaceOpen.remoteBrowser(sessionId, {
+                    remoteTabId: takeover.tabId || null,
+                    url: takeover.url ?? null,
+                    hostLabel,
+                  })
+                  if (opened) return
+                }
+                setTakeoverLiveViewOpen(true)
+              }}
             >
               {t('browserUse.liveView.openAndTakeoverBtn')}
             </Button>

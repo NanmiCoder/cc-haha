@@ -110,6 +110,7 @@ import { AgentProfileChip } from '@/components/chat/AgentProfileChip'
 import { AgentTeamChip } from '@/components/chat/AgentTeamChip'
 import { ComputerUseEnableDialog } from '@/components/computer-use/ComputerUseEnableDialog'
 import { BrowserUseEnableDialog, BrowserUseTargetPill } from '@/components/browser-use/BrowserUseEnableDialog'
+import { RemoteBrowserLiveViewModal } from '@/components/browser-use/RemoteBrowserLiveViewModal'
 import { AgentTeamsCostDialog } from '@/components/agentTeams/AgentTeamsCostDialog'
 import {
   isAntigravitySwarmRequest,
@@ -295,6 +296,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
   const [input, setInput] = useState('')
   const [mentions, setMentions] = useState<ComposerMention[]>([])
   const [referenceDetail, setReferenceDetail] = useState<ComposerMention | null>(null)
+  const [remoteLiveViewOpen, setRemoteLiveViewOpen] = useState(false)
   const [referenceOptionId, setReferenceOptionId] = useState<string | undefined>()
   const [referenceState, setReferenceState] = useState<{ context: string, items: ComposerReferenceCandidate[], loading: boolean, error: boolean } | null>(null)
   const [isSubmitting, setIsSubmitting] = useState(false)
@@ -526,6 +528,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
       setFileSearchOpen(false)
       setReferenceDetail(null)
       setLocalSlashPanel(null)
+      setRemoteLiveViewOpen(false)
     }
   }, [promptHistory.resetHistory, visible])
 
@@ -1883,7 +1886,9 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
                 {capabilityMenu.browserUse.armed ? (
                   <BrowserUseTargetPill
                     target={capabilityMenu.browserUse.preferredTarget}
-                    onChange={capabilityMenu.browserUse.setPreferredTarget}
+                    remoteHostName={capabilityMenu.browserUse.remoteOnly ? capabilityMenu.browserUse.remoteHostName : undefined}
+                    onOpenLiveView={capabilityMenu.browserUse.remoteOnly ? () => setRemoteLiveViewOpen(true) : undefined}
+                    onChange={capabilityMenu.browserUse.remoteOnly ? undefined : capabilityMenu.browserUse.setPreferredTarget}
                     onRemove={capabilityMenu.browserUse.disarm}
                     touch
                   />
@@ -1953,7 +1958,9 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
                 {!isMobileComposer && capabilityMenu.browserUse.armed ? (
                   <BrowserUseTargetPill
                     target={capabilityMenu.browserUse.preferredTarget}
-                    onChange={capabilityMenu.browserUse.setPreferredTarget}
+                    remoteHostName={capabilityMenu.browserUse.remoteOnly ? capabilityMenu.browserUse.remoteHostName : undefined}
+                    onOpenLiveView={capabilityMenu.browserUse.remoteOnly ? () => setRemoteLiveViewOpen(true) : undefined}
+                    onChange={capabilityMenu.browserUse.remoteOnly ? undefined : capabilityMenu.browserUse.setPreferredTarget}
                     onRemove={capabilityMenu.browserUse.disarm}
                   />
                 ) : null}
@@ -2084,6 +2091,12 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
       )}
 
       <ComposerReferenceDetail mention={referenceDetail} onClose={() => setReferenceDetail(null)} />
+      {remoteLiveViewOpen ? (
+        <RemoteBrowserLiveViewModal
+          open={remoteLiveViewOpen}
+          onClose={() => setRemoteLiveViewOpen(false)}
+        />
+      ) : null}
       <input ref={fileInputRef} type="file" multiple className="hidden" onChange={handleFileSelect} />
     </div>
   )

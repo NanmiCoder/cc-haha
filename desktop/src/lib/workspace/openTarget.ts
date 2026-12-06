@@ -27,9 +27,9 @@ export type WorkspaceOpenRequest = WorkspaceOpenOptions & {
 export function openWorkspaceTarget(request: WorkspaceOpenRequest): string | null {
   const { sessionId, target, origin, ...options } = request
   const workspaceSessionId = resolveWorkspaceSessionId(sessionId)
-  // Background task tabs read chatStore and output APIs by workspace session
-  // ID, so a side chat's task cannot be inspected under the parent session.
-  if (target.kind === 'background-task' && workspaceSessionId !== sessionId) {
+  // Background task and remote-browser live tabs belong to the active protocol
+  // session and cannot be opened under a parent workspace for a side chat.
+  if ((target.kind === 'background-task' || target.kind === 'remote-browser') && workspaceSessionId !== sessionId) {
     return null
   }
   const activeTabId = useTabStore.getState().activeTabId
@@ -100,6 +100,27 @@ export const workspaceOpen = {
     return openWorkspaceTarget({
       sessionId,
       target: { kind: 'browser', ...(url ? { url } : {}) },
+      ...(options?.background ? { background: true } : {}),
+      ...(options?.origin ? { origin: options.origin } : {}),
+    })
+  },
+  remoteBrowser(sessionId: string, options?: {
+    remoteTabId?: string | null
+    url?: string | null
+    title?: string | null
+    hostLabel?: string | null
+    background?: boolean
+    origin?: WorkspaceOrigin
+  }) {
+    return openWorkspaceTarget({
+      sessionId,
+      target: {
+        kind: 'remote-browser',
+        ...(options?.remoteTabId !== undefined ? { remoteTabId: options.remoteTabId } : {}),
+        ...(options?.url !== undefined ? { url: options.url } : {}),
+        ...(options?.title !== undefined ? { title: options.title } : {}),
+        ...(options?.hostLabel !== undefined ? { hostLabel: options.hostLabel } : {}),
+      },
       ...(options?.background ? { background: true } : {}),
       ...(options?.origin ? { origin: options.origin } : {}),
     })

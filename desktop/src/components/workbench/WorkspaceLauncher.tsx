@@ -1,4 +1,4 @@
-import { MessageCircle, FolderClosed, Globe, SquareTerminal, SquareSplitVertical } from 'lucide-react'
+import { MessageCircle, FolderClosed, Globe, Monitor, SquareTerminal, SquareSplitVertical } from 'lucide-react'
 import { useTranslation } from '../../i18n'
 import {
   detectPlatform,
@@ -9,7 +9,13 @@ import type { WorkspaceDock, WorkspaceTabKind } from '../../lib/workspace/types'
 
 type LauncherEntry = {
   kind: WorkspaceTabKind
-  labelKey: 'workspace.launcher.review' | 'workspace.launcher.terminal' | 'workspace.launcher.browser' | 'workspace.launcher.files' | 'sideChat.title'
+  labelKey:
+    | 'workspace.launcher.review'
+    | 'workspace.launcher.terminal'
+    | 'workspace.launcher.browser'
+    | 'workspace.launcher.remoteBrowser'
+    | 'workspace.launcher.files'
+    | 'sideChat.title'
   shortcut?: WorkspaceShortcutAction
   Icon: typeof Globe
 }
@@ -23,6 +29,7 @@ const ENTRIES: readonly LauncherEntry[] = [
   { kind: 'side-chat', labelKey: 'sideChat.title', Icon: MessageCircle },
   { kind: 'review', labelKey: 'workspace.launcher.review', shortcut: 'open-review', Icon: SquareSplitVertical },
   { kind: 'terminal', labelKey: 'workspace.launcher.terminal', shortcut: 'toggle-terminal', Icon: SquareTerminal },
+  { kind: 'remote-browser', labelKey: 'workspace.launcher.remoteBrowser', Icon: Monitor },
   { kind: 'browser', labelKey: 'workspace.launcher.browser', shortcut: 'new-browser-tab', Icon: Globe },
   { kind: 'file', labelKey: 'workspace.launcher.files', shortcut: 'quick-open-file', Icon: FolderClosed },
 ]
@@ -49,12 +56,15 @@ export type WorkspaceLauncherProps = {
    * changing the folder.
    */
   sideChatAvailable?: boolean
+  /** True when connected to a remote host whose Chrome can stream live frames into the side panel. */
+  remoteBrowserAvailable?: boolean
 }
 
 export function WorkspaceLauncher({
   onSelect,
   reviewUnavailableReason,
   sideChatAvailable = true,
+  remoteBrowserAvailable = false,
   dock = 'side',
   variant = 'empty',
 }: WorkspaceLauncherProps) {
@@ -69,7 +79,11 @@ export function WorkspaceLauncher({
       className={menu ? '' : `flex min-h-0 flex-1 items-start justify-center overflow-y-auto ${compact ? 'px-4 py-2' : 'px-6 py-10'}`}
     >
       <ul className={menu ? 'space-y-px' : 'my-auto w-full max-w-[420px] space-y-px'} role={menu ? 'presentation' : undefined} aria-label={menu ? undefined : t('workspace.launcher.label')}>
-        {ENTRIES.filter(entry => entry.kind !== 'side-chat' || (dock !== 'bottom' && sideChatAvailable)).map(({ kind, labelKey, shortcut, Icon }) => {
+        {ENTRIES.filter((entry) => {
+          if (entry.kind === 'side-chat') return dock !== 'bottom' && sideChatAvailable
+          if (entry.kind === 'remote-browser') return dock !== 'bottom' && remoteBrowserAvailable
+          return true
+        }).map(({ kind, labelKey, shortcut, Icon }) => {
           const disabledReason = kind === 'review' ? reviewUnavailableReason ?? null : null
           // The hint advertises the app command; a pointer choice uses this dock.
           const hint = shortcut ? formatWorkspaceShortcut(shortcut, platform) : null

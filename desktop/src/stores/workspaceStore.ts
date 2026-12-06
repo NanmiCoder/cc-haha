@@ -13,6 +13,7 @@ import {
   isBlankFileTab,
   reviewSourceKey,
   type WorkspaceBrowserTab,
+  type WorkspaceRemoteBrowserTab,
   type WorkspaceClosedGroup,
   type WorkspaceCloseScope,
   type WorkspaceDock,
@@ -119,6 +120,11 @@ type WorkspaceStore = {
     sessionId: string,
     browserTabId: string,
     patch: Partial<Pick<WorkspaceBrowserTab, 'url' | 'title' | 'loadError'>>,
+  ) => void
+  updateRemoteBrowserTab: (
+    sessionId: string,
+    tabId: string,
+    patch: Partial<Pick<WorkspaceRemoteBrowserTab, 'remoteTabId' | 'url' | 'title' | 'hostLabel' | 'connected' | 'controlState'>>,
   ) => void
   setReviewSource: (sessionId: string, tabId: string, source: WorkspaceReviewSource) => void
   setReviewSelectedPath: (sessionId: string, tabId: string, path: string | null) => void
@@ -465,6 +471,31 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
         }
       }
 
+      if (target.kind === 'remote-browser') {
+        const existing = dockTabs.find((tab) => tab.kind === 'remote-browser')
+        if (existing && existing.kind === 'remote-browser') {
+          createdId = existing.id
+          const index = current.tabs.findIndex((tab) => tab.id === existing.id)
+          const tabs = [...current.tabs]
+          tabs[index] = {
+            ...existing,
+            ...(target.remoteTabId !== undefined ? { remoteTabId: target.remoteTabId } : {}),
+            ...(target.url !== undefined ? { url: target.url } : {}),
+            ...(target.title !== undefined ? { title: target.title } : {}),
+            ...(target.hostLabel !== undefined ? { hostLabel: target.hostLabel } : {}),
+            preview: false,
+          }
+          let next: WorkspaceSessionState = { ...current, tabs }
+          if (activate) {
+            next = withFocus(
+              { ...next, activeSideTabId: existing.id, layout: next.layout === 'hidden' ? 'split' : next.layout },
+              'active-side-tab',
+            )
+          }
+          return { bySession: { ...store.bySession, [sessionId]: next } }
+        }
+      }
+
       if (target.kind === 'background-task') {
         const existing = dockTabs.find(tab => tab.kind === 'background-task' && tab.taskId === target.taskId)
         if (existing && existing.kind === 'background-task') {
@@ -625,6 +656,19 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
             url: target.url ?? null,
             title: null,
             loadError: null,
+          }
+          break
+        case 'remote-browser':
+          tab = {
+            id: nextId('wt-rweb'),
+            kind: 'remote-browser',
+            dock: 'side',
+            preview: false,
+            createdAt,
+            remoteTabId: target.remoteTabId ?? null,
+            url: target.url ?? null,
+            title: target.title ?? null,
+            ...(target.hostLabel !== undefined ? { hostLabel: target.hostLabel } : {}),
           }
           break
         case 'review':
@@ -907,6 +951,28 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
       return { bySession: { ...store.bySession, [sessionId]: { ...current, tabs } } }
     }),
 
+  updateRemoteBrowserTab: (sessionId, tabId, patch) =>
+    set((store) => {
+      const current = session(store.bySession, sessionId)
+      const index = current.tabs.findIndex(
+        (tab) => tab.kind === 'remote-browser' && tab.id === tabId,
+      )
+      if (index < 0) return store
+      const tab = current.tabs[index] as WorkspaceRemoteBrowserTab
+      const nextTab: WorkspaceRemoteBrowserTab = { ...tab, ...patch }
+      if (
+        nextTab.remoteTabId === tab.remoteTabId &&
+        nextTab.url === tab.url &&
+        nextTab.title === tab.title &&
+        nextTab.hostLabel === tab.hostLabel &&
+        nextTab.connected === tab.connected &&
+        nextTab.controlState === tab.controlState
+      ) return store
+      const tabs = [...current.tabs]
+      tabs[index] = nextTab
+      return { bySession: { ...store.bySession, [sessionId]: { ...current, tabs } } }
+    }),
+
   setReviewSource: (sessionId, tabId, source) =>
     set((store) => {
       const current = session(store.bySession, sessionId)
@@ -998,6 +1064,7 @@ export function workspaceTabTitle(
   labels: {
     sideChat?: string
     backgroundTask?: string
+    remoteBrowser?: string
     newTab: string
     review: string
     files: string
@@ -1015,6 +1082,12 @@ export function workspaceTabTitle(
       return tab.path ? basenameOf(tab.path) : labels.files
     case 'browser':
       return tab.title?.trim() || (tab.url ? hostLabel(tab.url) : labels.newTab)
+    case 'remote-browser': {
+      const cleanTitle = tab.title?.trim()
+      if (cleanTitle && cleanTitle !== 'about:blank') return cleanTitle
+      if (tab.url && tab.url !== 'about:blank') return hostLabel(tab.url)
+      return labels.remoteBrowser ?? labels.newTab
+    }
     case 'review':
       return labels.review
     case 'terminal':

@@ -16,7 +16,7 @@
  * up destroying a page whenever the panel switched modes.
  */
 
-export type WorkspaceTabKind = 'file' | 'browser' | 'review' | 'terminal' | 'side-chat' | 'background-task'
+export type WorkspaceTabKind = 'file' | 'browser' | 'remote-browser' | 'review' | 'terminal' | 'side-chat' | 'background-task'
 
 /** Where a tab is parked. Only terminals may use `bottom`. */
 export type WorkspaceDock = 'side' | 'bottom'
@@ -110,6 +110,22 @@ export type WorkspaceBrowserTab = WorkspaceTabBase & {
   loadError: string | null
 }
 
+export type WorkspaceRemoteBrowserTab = WorkspaceTabBase & {
+  kind: 'remote-browser'
+  dock: 'side'
+  /** Remote Chrome targetId, or `null` to auto-follow the active remote tab. */
+  remoteTabId: string | null
+  /** Last known remote URL, or `null` before the first status/frame arrives. */
+  url: string | null
+  title: string | null
+  /** Display label of the remote host (e.g. Mac mini hostname). */
+  hostLabel?: string | null
+  /** Live stream connection state reported by the active view (runtime-only). */
+  connected?: boolean
+  /** Latest remote control state reported by the active view (runtime-only). */
+  controlState?: 'idle' | 'active' | 'takeover'
+}
+
 export type WorkspaceReviewTab = WorkspaceTabBase & {
   kind: 'review'
   dock: 'side'
@@ -157,6 +173,7 @@ export type WorkspaceTab =
   | WorkspaceBackgroundTaskTab
   | WorkspaceFileTab
   | WorkspaceBrowserTab
+  | WorkspaceRemoteBrowserTab
   | WorkspaceReviewTab
   | WorkspaceTerminalTab
 
@@ -177,6 +194,13 @@ export type WorkspaceTarget =
   | {
       kind: 'browser'
       url?: string
+    }
+  | {
+      kind: 'remote-browser'
+      remoteTabId?: string | null
+      url?: string | null
+      title?: string | null
+      hostLabel?: string | null
     }
   | {
       kind: 'review'
@@ -244,6 +268,10 @@ export function isTerminalTab(tab: WorkspaceTab): tab is WorkspaceTerminalTab {
 
 export function isBrowserTab(tab: WorkspaceTab): tab is WorkspaceBrowserTab {
   return tab.kind === 'browser'
+}
+
+export function isRemoteBrowserTab(tab: WorkspaceTab): tab is WorkspaceRemoteBrowserTab {
+  return tab.kind === 'remote-browser'
 }
 
 export function isFileTab(tab: WorkspaceTab): tab is WorkspaceFileTab {

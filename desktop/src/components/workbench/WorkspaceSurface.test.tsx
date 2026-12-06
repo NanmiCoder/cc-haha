@@ -61,6 +61,7 @@ vi.mock('../../api/review', () => ({
 
 import { useTabStore } from '../../stores/tabStore'
 import { useBrowserUseStore } from '../../stores/browserUseStore'
+import { useServerConnectionStore } from '../../stores/serverConnectionStore'
 import { useWorkspaceBrowserStore } from '../../stores/workspaceBrowserStore'
 import { useWorkspaceStore } from '../../stores/workspaceStore'
 import { WorkspaceSurface, useBrowserUseEventBridge, useWorkspaceBrowserEventBridge } from './WorkspaceSurface'
@@ -1019,6 +1020,58 @@ describe('useBrowserUseEventBridge', () => {
     } finally {
       unregisterSideChatSession(sideChatId)
       Reflect.deleteProperty(window, 'desktopHost')
+    }
+  })
+
+  it('auto-opens a remote-browser tab in the right workspace when remote Chrome Browser Use runs and updates on takeover', async () => {
+    const prevMode = useServerConnectionStore.getState().activeMode
+    const prevHostInfo = useServerConnectionStore.getState().hostInfo
+    useServerConnectionStore.setState({
+      activeMode: 'remote',
+      hostInfo: { hostname: 'Mac-mini', platform: 'darwin', arch: 'arm64' } as never,
+    })
+    useTabStore.setState({
+      tabs: [{ sessionId: SESSION, title: 'Remote Session', type: 'session', status: 'idle' }],
+      activeTabId: SESSION,
+    })
+    useBrowserUseStore.setState({
+      config: {
+        enabled: true,
+        preferredTarget: 'chrome',
+        showCursorOverlay: true,
+        autoOpenWorkspacePanel: true,
+        managedChromeHeadless: false,
+      },
+      loaded: true,
+    })
+
+    try {
+      renderHook(() => useBrowserUseEventBridge())
+
+      act(() => {
+        useBrowserUseStore.getState().applyActivityEvent(SESSION, {
+          id: 'act-remote-1',
+          timestamp: Date.now(),
+          sessionId: SESSION,
+          tabId: 'chrome-target-1',
+          target: 'chrome',
+          kind: 'navigate',
+          action: 'goto',
+          humanLabel: 'Opening github.com',
+          url: 'https://github.com',
+          title: 'GitHub',
+          status: 'running',
+        })
+      })
+
+      const sessionState = useWorkspaceStore.getState().getSession(SESSION)
+      expect(sessionState.layout).toBe('split')
+      const remoteTab = sessionState.tabs.find((tab) => tab.kind === 'remote-browser')
+      expect(remoteTab).toBeDefined()
+      expect(remoteTab?.kind === 'remote-browser' && remoteTab.remoteTabId).toBe('chrome-target-1')
+      expect(remoteTab?.kind === 'remote-browser' && remoteTab.hostLabel).toBe('Mac-mini')
+    } finally {
+      useServerConnectionStore.setState({ activeMode: prevMode, hostInfo: prevHostInfo })
     }
   })
 })
