@@ -5283,7 +5283,7 @@ export function translateCliMessage(cliMsg: any, sessionId: string): ServerMessa
               ...(parentToolUseId ? { originalToolUseId: block.tool_use_id } : {}),
               content: normalizeAskUserQuestionToolResult(
                 block.content,
-                cliMsg.toolUseResult,
+                cliMsg.toolUseResult ?? cliMsg.tool_use_result,
                 toolResultBlocks.length === 1 ? cliMsg.message.content : undefined,
               ),
               isError: !!block.is_error,

@@ -7,6 +7,7 @@ import { initializeTouchH5 } from './lib/touchH5'
 import { runDesktopPersistenceMigrations } from './lib/persistenceMigrations'
 import { getDesktopHost } from './lib/desktopHost'
 import { initializeLocale } from './i18n/locale'
+import { initializeActivityDisplayMode } from './stores/activityDisplayModeStore'
 import { initializeChatAppearance } from './stores/chatAppearanceStore'
 
 declare global {
@@ -118,6 +119,7 @@ export async function bootstrapDesktopApp(
 
 runDesktopPersistenceMigrations()
 initializeChatAppearance()
+initializeActivityDisplayMode()
 initializeTouchH5()
 if (isPrimaryWorkspaceWindow()) {
   void initializeAppZoom()

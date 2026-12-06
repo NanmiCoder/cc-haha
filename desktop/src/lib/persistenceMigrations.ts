@@ -10,6 +10,10 @@ import {
   normalizeAppZoomLevel,
 } from './appZoom'
 
+import {
+  ACTIVITY_DISPLAY_MODE_STORAGE_KEY,
+  ACTIVITY_DISPLAY_MODES,
+} from './activityDisplayMode'
 import { CHAT_APPEARANCE_STORAGE_KEY, migrateChatAppearance } from './chatAppearance'
 import { COMPLETION_SOUND_STORAGE_KEY } from './completionSound'
 import { PREVENT_SLEEP_STORAGE_KEY } from './preventSleepPreference'
@@ -24,7 +28,7 @@ import {
   parseCustomThemeOverlay,
 } from '../theme/customThemeRuntime'
 
-export const CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION = 10
+export const CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION = 11
 export const DESKTOP_PERSISTENCE_VERSION_KEY = 'cc-haha.persistence.schemaVersion'
 
 type DesktopMigrationReport = {
@@ -470,6 +474,11 @@ export function runDesktopPersistenceMigrations(storage: StorageLike | null = ge
       report.migratedKeys.push(COMPLETION_SOUND_STORAGE_KEY)
     }
   })
+  // Schema 11 adds an opt-in activity display mode (`compact` | `detailed`).
+  // Unset stays `compact` (the existing calm default); only invalid values are
+  // cleared so upgrades stay idempotent and preserve user choices.
+  runMigrationStep(report, ACTIVITY_DISPLAY_MODE_STORAGE_KEY, () =>
+    normalizeEnumKey(storage, ACTIVITY_DISPLAY_MODE_STORAGE_KEY, ACTIVITY_DISPLAY_MODES, report))
   try {
     storage.setItem(DESKTOP_PERSISTENCE_VERSION_KEY, String(CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION))
   } catch {
