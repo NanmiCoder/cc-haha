@@ -457,7 +457,7 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
     const workspace = activeTabId ? state.bySession[activeTabId] : undefined
     if (!workspace?.tabs.some((tab) => tab.kind === 'side-chat')) return false
     const activeTab = workspace.tabs.find((tab) => tab.id === workspace.activeSideTabId)
-    return activeTab?.kind === 'side-chat' || activeTab?.kind === 'file' || activeTab?.kind === 'browser'
+    return activeTab?.kind === 'side-chat' || activeTab?.kind === 'file' || activeTab?.kind === 'browser' || activeTab?.kind === 'remote-browser'
   })
   const workspaceEnabled = Boolean(activeTabId) &&
     isSessionTabState(activeTabId, activeTabType) &&

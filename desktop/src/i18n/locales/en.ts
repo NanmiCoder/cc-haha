@@ -5868,6 +5868,22 @@ Row 9, all 8 cells: continuing from straight down, turning left through lower-le
   'serverConnection.guideSecureProxyDesc': "Lowest latency when you own a domain. Bind CC-Haha to 127.0.0.1:3456 and let Caddy/Nginx handle automatic HTTPS certificates and WebSocket Upgrade.",
   'serverConnection.guideSecureProxyLink': "Caddy / Nginx Reverse Proxy Guide",
   'serverConnection.guideSecureWsTroubleshootLink': "WebSocket & Proxy Troubleshooting",
+  'workspace.launcher.remoteBrowser': "Remote Browser",
+  'workspace.remoteBrowserTabTitle': "Remote Browser",
+  'browserUse.liveView.back': "Back",
+  'browserUse.liveView.forward': "Forward",
+  'browserUse.liveView.reload': "Reload page",
+  'browserUse.liveView.refreshFrame': "Refresh screen",
+  'browserUse.liveView.newTab': "New remote tab",
+  'browserUse.liveView.closeTab': "Close remote tab",
+  'browserUse.liveView.launchChromeBtn': "Launch Remote Chrome",
+  'browserUse.liveView.launchingChrome': "Launching...",
+  'browserUse.liveView.openSettingsBtn': "Browser Settings",
+  'browserUse.liveView.chromeNotRunningHint': "Remote Chrome is not running yet. Launch Managed Chrome on the remote host to start live streaming.",
+  'browserUse.liveView.agentControllingBanner': "Agent is controlling the remote browser...",
+  'browserUse.liveView.takeoverBanner': "Paused for your manual takeover. Complete the step on screen, then continue.",
+  'chat.capabilities.browserUseRemoteTarget': "Remote ({host})",
+  'chat.capabilities.browserUseOpenRemoteLiveView': "Open remote browser live view on {host}",
 } as const
 
 export type TranslationKey = keyof typeof en

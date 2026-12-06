@@ -230,6 +230,9 @@ import { browserHost } from '../lib/desktopHost/browserHost'
 import { AGENT_TEAMS_NOTICE_STORAGE_KEY } from '../lib/agentTeamsNotice'
 import { getComposerElement, getComposerText, getComposerView, setComposerSelection, setComposerText } from '../components/chat/composerTestUtils'
 import { useVoiceInputStore } from '../stores/voiceInputStore'
+import { browserUseApi } from '../api/browserUse'
+import { useBrowserUseStore } from '../stores/browserUseStore'
+import { useServerConnectionStore } from '../stores/serverConnectionStore'
 
 function okRepositoryContext(overrides: Partial<RepositoryContextResult> = {}): RepositoryContextResult {
   return {
@@ -3809,6 +3812,81 @@ describe('EmptySession', () => {
       })
       expect(screen.queryByTestId('agent-team-chip')).not.toBeInTheDocument()
     })
+  })
+
+  it('locks Browser Use pill to the remote host in EmptySession and opens the live-view modal on click', async () => {
+    const previousHost = window.desktopHost
+    const previousConn = useServerConnectionStore.getState()
+    const originalWs = globalThis.WebSocket
+    class StubWs {
+      static OPEN = 1
+      static CLOSED = 3
+      readyState = 1
+      onopen: (() => void) | null = null
+      onmessage: ((e: { data: string }) => void) | null = null
+      onerror: (() => void) | null = null
+      onclose: (() => void) | null = null
+      send() {}
+      close() { this.readyState = 3 }
+    }
+    window.desktopHost = { ...browserHost, kind: 'electron', isDesktop: true }
+    vi.stubGlobal('WebSocket', StubWs)
+    useBrowserUseStore.getState().reset()
+    useBrowserUseStore.setState({
+      config: {
+        enabled: true,
+        preferredTarget: 'chrome',
+        showCursorOverlay: true,
+        autoOpenWorkspacePanel: true,
+        managedChromeHeadless: false,
+      },
+      loaded: true,
+    })
+    useServerConnectionStore.setState({
+      activeMode: 'remote',
+      hostInfo: { hostname: 'Mac-mini', platform: 'darwin', arch: 'arm64' } as never,
+      capabilities: { ...previousConn.capabilities, workspaceBrowserBridge: false },
+    })
+    const getConfigSpy = vi.spyOn(browserUseApi, 'getConfig').mockResolvedValue({
+      enabled: true,
+      preferredTarget: 'chrome',
+      showCursorOverlay: true,
+      autoOpenWorkspacePanel: true,
+      managedChromeHeadless: false,
+    })
+    const resolveSpy = vi.spyOn(browserUseApi, 'resolveLiveViewWsUrl').mockResolvedValue(
+      'ws://mac-mini.local:3456/ws/browser-use-live/active?ticket=wst_empty',
+    )
+
+    try {
+      render(<EmptySession />)
+      fireEvent.click(screen.getByLabelText('Open composer tools'))
+      const row = await screen.findByRole('option', { name: /Browser Use/ })
+      await waitFor(() => expect(row.querySelector('input[type="checkbox"]')).not.toBeNull())
+      fireEvent.click(row.querySelector('input[type="checkbox"]')!)
+
+      const pill = await screen.findByTestId('browser-use-target-pill')
+      expect(pill).toHaveTextContent('Remote (Mac-mini)')
+      expect(pill).not.toHaveTextContent('Workspace')
+
+      fireEvent.click(within(pill).getByRole('button', { name: /Open remote browser live view on Mac-mini/i }))
+      expect(await screen.findByRole('dialog')).toHaveTextContent(/Remote Browser Live View/i)
+      await waitFor(() => {
+        expect(resolveSpy).toHaveBeenCalled()
+      })
+    } finally {
+      window.desktopHost = previousHost
+      vi.unstubAllGlobals()
+      globalThis.WebSocket = originalWs
+      resolveSpy.mockRestore()
+      getConfigSpy.mockRestore()
+      useBrowserUseStore.getState().reset()
+      useServerConnectionStore.setState({
+        activeMode: previousConn.activeMode,
+        hostInfo: previousConn.hostInfo,
+        capabilities: previousConn.capabilities,
+      })
+    }
   })
 
 })

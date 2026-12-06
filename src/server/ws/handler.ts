@@ -876,7 +876,9 @@ export type WebSocketData = {
   /** `p2p` is the desktop WebRTC endpoint's relay link; `browser-live` streams CDP screencast frames. */
   channel: 'client' | 'sdk' | 'p2p' | 'browser-live'
   browserLiveTabId?: string
+  browserLiveSessionId?: string
   browserLiveDetach?: () => void
+  browserLiveSwitchTab?: (tabId: string) => Promise<string>
   browserLiveClosed?: boolean
   /** True when the WebSocket client connected remotely (remote Desktop or remote H5 browser). */
   remoteClient?: boolean

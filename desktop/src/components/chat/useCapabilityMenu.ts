@@ -80,6 +80,10 @@ export type BrowserUseComposerState = {
   /** Browser Use is armed for the next message (shows the pill in the composer). */
   armed: boolean
   preferredTarget: BrowserPreferredTarget
+  /** True when connected to a remote server where Browser Use runs on the remote host's Chrome. */
+  remoteOnly?: boolean
+  /** Display name of the connected remote host (e.g. Mac mini hostname). */
+  remoteHostName?: string
   setPreferredTarget(target: BrowserPreferredTarget): void
   disarm(): void
 }
@@ -607,11 +611,19 @@ export function useCapabilityMenu(options: {
     },
   }
 
+  const browserUseRemoteOnly = isRemoteMode && !serverCapabilities.workspaceBrowserBridge
+  const effectiveBrowserPreferredTarget: BrowserPreferredTarget = browserUseRemoteOnly
+    ? 'chrome'
+    : (browserUseConfig?.preferredTarget ?? 'auto')
+
   const browserUse: BrowserUseComposerState = {
     enabled: browserUseAvailable,
     armed: browserUseArmed,
-    preferredTarget: browserUseConfig?.preferredTarget ?? 'auto',
+    preferredTarget: effectiveBrowserPreferredTarget,
+    remoteOnly: browserUseRemoteOnly,
+    remoteHostName,
     setPreferredTarget: (target) => {
+      if (browserUseRemoteOnly) return
       void useBrowserUseStore.getState().updateConfig({ preferredTarget: target }).then(saved => {
         if (!saved) {
           useUIStore.getState().addToast({ type: 'error', message: t('settings.browserUse.configSaveFailed') })
