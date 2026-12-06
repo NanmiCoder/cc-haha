@@ -373,3 +373,181 @@ export function formatCountLabel(
 ): string {
   return t(count === 1 ? singular : plural, { count: new Intl.NumberFormat().format(count) })
 }
+
+export type FormattedToolTarget = {
+  text: string
+  /** Code-shaped (a path, command, pattern, URL) rather than a sentence. */
+  mono: boolean
+  /** The untruncated form for the row's tooltip. */
+  title?: string
+}
+
+const GENERIC_HINT_KEYS = [
+  'toolSummary',
+  'description',
+  'query',
+  'url',
+  'file_path',
+  'path',
+  'command',
+  'subject',
+  'title',
+  'name',
+] as const
+
+function trimmedString(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : ''
+}
+
+function positiveInt(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0
+    ? Math.floor(value)
+    : null
+}
+
+/**
+ * Last `maxSegments` path segments for scannable detailed rows (e.g.
+ * `chat/ActivityGroup.tsx` instead of bare `ActivityGroup.tsx` when multiple
+ * files share a basename).
+ */
+export function shortFilePath(filePath: string, maxSegments = 2): string {
+  const trimmed = filePath.trim()
+  if (!trimmed) return ''
+  const parts = trimmed.split(/[/\\]+/).filter(Boolean)
+  if (parts.length <= maxSegments) return parts.join('/') || trimmed
+  return parts.slice(-maxSegments).join('/')
+}
+
+export function compactSingleLine(text: string, maxChars = 96): string {
+  const collapsed = text.replace(/\s+/g, ' ').trim()
+  if (collapsed.length <= maxChars) return collapsed
+  return `${collapsed.slice(0, maxChars)}…`
+}
+
+function formatReadLineRange(obj: Record<string, unknown>): string {
+  const offset = positiveInt(obj.offset)
+  const limit = positiveInt(obj.limit)
+  if (offset !== null && limit !== null) return `:${offset}-${offset + limit - 1}`
+  if (offset !== null) return `:${offset}+`
+  if (limit !== null) return `:1-${limit}`
+  return ''
+}
+
+function formatTodoProgressTarget(obj: Record<string, unknown>): string {
+  const todos = parseTodos(obj)
+  if (!todos || todos.length === 0) return ''
+  const completed = todos.filter((item) => item.status === 'completed').length
+  const active = todos.find((item) => item.status === 'in_progress')
+  if (active) {
+    return todos.length > 1 ? `${completed}/${todos.length} · ${active.content}` : active.content
+  }
+  return `${completed}/${todos.length}`
+}
+
+function extractGenericToolHint(obj: Record<string, unknown>): string {
+  for (const key of GENERIC_HINT_KEYS) {
+    if (SENSITIVE_FIELD_RE.test(key)) continue
+    const raw = trimmedString(obj[key])
+    if (!raw) continue
+    if (key === 'file_path' || key === 'path') return shortFilePath(raw, 2)
+    return compactSingleLine(raw, 80)
+  }
+  return ''
+}
+
+/**
+ * Richer target summary used in Detailed activity display mode: includes parent
+ * directory & Read line range, shell command alongside its description, search
+ * path/glob scope, active TodoWrite item, subagent type, and safe generic MCP
+ * target hints.
+ */
+export function formatDetailedToolTarget(
+  toolName: string,
+  obj: Record<string, unknown>,
+): FormattedToolTarget {
+  const prose = (text: string, title = text): FormattedToolTarget => ({
+    text,
+    mono: false,
+    title: title || undefined,
+  })
+  const code = (text: string, title = text): FormattedToolTarget => ({
+    text,
+    mono: true,
+    title: title || undefined,
+  })
+
+  const filePath = trimmedString(obj.file_path) || (toolName === 'NotebookEdit' ? trimmedString(obj.notebook_path) : '')
+  if (filePath) {
+    const range = toolName === 'Read' ? formatReadLineRange(obj) : ''
+    return code(`${shortFilePath(filePath, 2)}${range}`, filePath)
+  }
+
+  switch (toolName) {
+    case 'ListSessions': return prose(trimmedString(obj.query))
+    case 'CreateSession': return prose(String(obj.title ?? obj.prompt ?? '').trim())
+    case 'ReadSession': return code(String(obj.sessionId ?? '').trim())
+    case 'SendSessionMessage': return prose(compactSingleLine(String(obj.content ?? ''), 80))
+    case 'WaitSessions': return code(Array.isArray(obj.sessionIds) ? obj.sessionIds.join(', ') : '')
+    case 'Bash':
+    case 'PowerShell': {
+      const command = trimmedString(obj.command)
+      const compactCommand = compactSingleLine(command, 96)
+      const description = trimmedString(obj.description)
+      if (description) {
+        if (compactCommand && compactCommand !== compactSingleLine(description, 96)) {
+          return code(compactCommand, command)
+        }
+        return { text: '', mono: true, title: command || undefined }
+      }
+      return code(compactCommand, command)
+    }
+    case 'Grep':
+    case 'Glob': {
+      const pattern = trimmedString(obj.pattern)
+      const rawPath = trimmedString(obj.path)
+      const shortScope = rawPath ? shortFilePath(rawPath, 2) : ''
+      const globFilter = toolName === 'Grep' ? trimmedString(obj.glob) : ''
+      const text = [pattern, shortScope, globFilter].filter(Boolean).join(' · ')
+      const title = [pattern, rawPath, globFilter].filter(Boolean).join(' · ')
+      return code(text, title)
+    }
+    case 'TodoWrite': {
+      const progress = formatTodoProgressTarget(obj)
+      return prose(progress)
+    }
+    case 'WebSearch':
+    case 'ToolSearch':
+      return prose(trimmedString(obj.query))
+    case 'WebFetch':
+      return code(trimmedString(obj.url))
+    case 'Agent': {
+      const description = trimmedString(obj.description)
+      const subagentType = trimmedString(obj.subagent_type)
+      if (subagentType && description && !description.toLowerCase().includes(subagentType.toLowerCase())) {
+        return prose(`${subagentType} · ${description}`)
+      }
+      return prose(description || subagentType)
+    }
+    case 'Skill': {
+      const skill = trimmedString(obj.skill)
+      const args = trimmedString(obj.args)
+      const text = args ? `${skill} ${compactSingleLine(args, 60)}` : skill
+      return code(text, [skill, args].filter(Boolean).join(' '))
+    }
+    case 'TaskCreate':
+      return prose(trimmedString(obj.subject))
+    case 'TaskUpdate':
+    case 'TaskGet': {
+      const subject = trimmedString(obj.subject)
+      const taskId = trimmedString(obj.taskId)
+      const status = toolName === 'TaskUpdate' ? trimmedString(obj.status) : ''
+      const base = subject || (taskId ? `#${taskId}` : '')
+      const text = status && base ? `${base} → ${status}` : base
+      return subject ? prose(text) : code(text)
+    }
+    default: {
+      const hint = extractGenericToolHint(obj)
+      return prose(hint)
+    }
+  }
+}

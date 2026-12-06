@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import '@testing-library/jest-dom'
 
 import { ThinkingBlock, thinkingPreview } from './ThinkingBlock'
+import { useActivityDisplayModeStore } from '../../stores/activityDisplayModeStore'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { clearDisclosureMemory } from '../../lib/disclosureMemory'
 
@@ -37,11 +38,13 @@ describe('thinkingPreview', () => {
 describe('ThinkingBlock', () => {
   beforeEach(() => {
     useSettingsStore.setState({ locale: 'zh' })
+    useActivityDisplayModeStore.setState({ mode: 'compact' })
   })
 
   afterEach(() => {
     cleanup()
     useSettingsStore.setState({ locale: 'zh' })
+    useActivityDisplayModeStore.setState({ mode: 'compact' })
   })
 
   it('shows the in-progress label while thinking is active', () => {
@@ -223,5 +226,43 @@ describe('ThinkingBlock', () => {
     expect(expandedBody).toHaveAttribute('data-fade-top', 'true')
     expect(expandedBody).toHaveAttribute('data-fade-bottom', 'false')
     expect(observedFadeBottomValues).not.toContain('true')
+  })
+
+  it('auto-expands active thinking in detailed mode, respects manual collapse with a live preview, and settles into a preview row', () => {
+    clearDisclosureMemory()
+    useActivityDisplayModeStore.setState({ mode: 'detailed' })
+
+    const content = 'Checking the retry path first\nThen verifying the fallback branch'
+    const { container } = render(
+      <ThinkingBlock content={content} isActive disclosureKey="detailed-think-1" />,
+    )
+
+    // Auto-expanded while actively thinking in detailed mode.
+    expect(container.querySelector('[data-thinking-content="expanded"]')).not.toBeNull()
+    expect(container.querySelector('[data-thinking-preview]')).toBeNull()
+
+    // Clicking while active pins it collapsed and surfaces the streaming tail preview.
+    fireEvent.click(screen.getByRole('button'))
+    expect(container.querySelector('[data-thinking-content="expanded"]')).toBeNull()
+    expect(container.querySelector('[data-thinking-preview]')).toHaveTextContent('Then verifying the fallback branch')
+
+    // Unpinned active thinking settles onto the opening line preview when finished.
+    const settledView = render(
+      <ThinkingBlock content={content} isActive disclosureKey="detailed-think-2" />,
+    )
+    expect(settledView.container.querySelector('[data-thinking-content="expanded"]')).not.toBeNull()
+
+    settledView.rerender(
+      <ThinkingBlock content={content} isActive={false} disclosureKey="detailed-think-2" />,
+    )
+    expect(settledView.container.querySelector('[data-thinking-content="expanded"]')).toBeNull()
+    expect(settledView.container.querySelector('[data-thinking-preview]')).toHaveTextContent(
+      'Checking the retry path first',
+    )
+
+    // Clicking a settled detailed row opens it and hides the inline preview.
+    fireEvent.click(settledView.container.querySelector('button')!)
+    expect(settledView.container.querySelector('[data-thinking-content="expanded"]')).not.toBeNull()
+    expect(settledView.container.querySelector('[data-thinking-preview]')).toBeNull()
   })
 })

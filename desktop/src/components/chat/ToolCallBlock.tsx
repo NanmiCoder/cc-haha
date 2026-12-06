@@ -22,6 +22,7 @@ import {
   countDiffLines,
   countReadLines,
   formatCountLabel,
+  formatDetailedToolTarget,
   hasToolVerb,
   parseSearchResult,
   parseShellExitCode,
@@ -94,6 +95,12 @@ type Props = {
    * so a transcript replayed after a crash never spins forever.
    */
   running?: boolean
+  /**
+   * When true (Detailed activity display mode), surfaces fuller tool targets
+   * on the collapsed row (parent paths, Read line ranges, shell commands beside
+   * their descriptions, search scopes, active TodoWrite item).
+   */
+  detailed?: boolean
 }
 
 const WRITER_PREVIEW_MAX_LINES = 120
@@ -219,7 +226,7 @@ type ContentStats = {
   windowed?: boolean
 }
 
-export const ToolCallBlock = memo(function ToolCallBlock({ toolName, input, result, errorSeverity, compact = false, chrome = 'card', isPending = false, status, partialInput, defaultExpanded = false, durationMs, disclosureKey, toolUseId, navigationHighlighted = false, awaitingApproval = false, running }: Props) {
+export const ToolCallBlock = memo(function ToolCallBlock({ toolName, input, result, errorSeverity, compact = false, chrome = 'card', isPending = false, status, partialInput, defaultExpanded = false, durationMs, disclosureKey, toolUseId, navigationHighlighted = false, awaitingApproval = false, running, detailed = false }: Props) {
   const isRow = chrome === 'row'
   const isExitPlanTool = isExitPlanModeTool(toolName)
   const isEnterPlanTool = isEnterPlanModeTool(toolName)
@@ -233,7 +240,7 @@ export const ToolCallBlock = memo(function ToolCallBlock({ toolName, input, resu
   }
   const t = useTranslation()
   const obj = input && typeof input === 'object' ? (input as Record<string, unknown>) : {}
-  const target = getToolTarget(toolName, obj)
+  const target = detailed ? formatDetailedToolTarget(toolName, obj) : getToolTarget(toolName, obj)
   const outputSummary = getToolResultSummary(
     toolName,
     result?.content,
@@ -393,7 +400,7 @@ export const ToolCallBlock = memo(function ToolCallBlock({ toolName, input, resu
             labelKind === 'toolName'
               ? `${target.text ? 'max-w-[40%] shrink-0' : 'min-w-0'} truncate font-mono text-[12px] font-medium text-[var(--color-text-secondary)] transition-colors group-hover/toolhead:text-[var(--color-text-primary)]`
               : labelKind === 'description'
-                ? 'min-w-0 truncate text-[13px] font-medium text-[var(--color-text-secondary)] transition-colors group-hover/toolhead:text-[var(--color-text-primary)]'
+                ? `${target.text ? 'max-w-[50%] shrink-0' : 'min-w-0'} truncate text-[13px] font-medium text-[var(--color-text-secondary)] transition-colors group-hover/toolhead:text-[var(--color-text-primary)]`
                 : 'shrink-0 text-[13px] font-medium text-[var(--color-text-secondary)] transition-colors group-hover/toolhead:text-[var(--color-text-primary)]'
           }
         >
