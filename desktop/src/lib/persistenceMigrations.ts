@@ -28,8 +28,12 @@ import {
   CUSTOM_THEME_OVERLAY_STORAGE_KEY,
   parseCustomThemeOverlay,
 } from '../theme/customThemeRuntime'
+import {
+  OPEN_TARGET_PREFERENCES_STORAGE_KEY,
+  migrateOpenTargetPreferences,
+} from './openTargetPreferences'
 
-export const CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION = 12
+export const CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION = 13
 export const DESKTOP_PERSISTENCE_VERSION_KEY = 'cc-haha.persistence.schemaVersion'
 
 type DesktopMigrationReport = {
@@ -484,6 +488,14 @@ export function runDesktopPersistenceMigrations(storage: StorageLike | null = ge
   // Unset means the default ('left'); valid choices survive upgrades and invalid values are cleared.
   runMigrationStep(report, SIDEBAR_POSITION_STORAGE_KEY, () =>
     normalizeEnumKey(storage, SIDEBAR_POSITION_STORAGE_KEY, [...SIDEBAR_POSITIONS], report))
+  // Schema 13 extends open-target preferences with `fileLinkOpenMode`
+  // (defaulting to `'workspace'`). Existing records that only persisted
+  // `editorTargetId` gain the default in place; untouched installs stay absent.
+  runMigrationStep(report, OPEN_TARGET_PREFERENCES_STORAGE_KEY, () => {
+    if (migrateOpenTargetPreferences(storage)) {
+      report.migratedKeys.push(OPEN_TARGET_PREFERENCES_STORAGE_KEY)
+    }
+  })
   try {
     storage.setItem(DESKTOP_PERSISTENCE_VERSION_KEY, String(CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION))
   } catch {

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { chmodSync, mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { expandTildePath, normalizeExternalUrl, normalizeOpenPath, normalizeSystemSettingsUrl } from './shell'
+import { expandTildePath, normalizeExternalUrl, normalizeOpenPath, normalizeRevealPath, normalizeSystemSettingsUrl } from './shell'
 
 describe('Electron shell service', () => {
   it('allows only explicit external URL schemes', () => {
@@ -30,10 +30,19 @@ describe('Electron shell service', () => {
       expect(normalizeOpenPath(folderPath)).toBe(realpathSync(folderPath))
       expect(() => normalizeOpenPath(scriptPath)).toThrow('executable')
       expect(() => normalizeOpenPath(appPath)).toThrow('executable')
+
+      // Revealing a file in Finder / File Explorer does not execute it, so
+      // existing scripts and app bundles remain revealable while missing or
+      // relative paths are still rejected.
+      expect(normalizeRevealPath(reportPath)).toBe(realpathSync(reportPath))
+      expect(normalizeRevealPath(scriptPath)).toBe(realpathSync(scriptPath))
+      expect(normalizeRevealPath(appPath)).toBe(realpathSync(appPath))
+      expect(() => normalizeRevealPath(join(rootDir, 'missing.pdf'))).toThrow()
     } finally {
       rmSync(rootDir, { recursive: true, force: true })
     }
     expect(() => normalizeOpenPath('relative/report.md')).toThrow('absolute')
+    expect(() => normalizeRevealPath('relative/report.md')).toThrow('absolute')
   })
 
   it('expands tilde paths per platform', () => {
