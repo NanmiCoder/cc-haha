@@ -65,7 +65,7 @@ type SettingsNavEntry = {
 const ALL_SETTINGS_NAV: SettingsNavEntry[] = [
   { tab: 'providers', icon: Server, label: 'settings.tab.providers', keywords: ['model', 'api', 'key', 'provider', 'claude', 'openai', 'deepseek', 'proxy', '模型', '供应商', '接口'] },
   { tab: 'serverConnection', icon: Cloud, label: 'settings.tab.serverConnection', keywords: ['server', 'cloud', 'remote', 'ubuntu', 'linux', 'docker', 'ssh', '服务端', '云端', '远程', '服务器'] },
-  { tab: 'general', icon: SlidersHorizontal, label: 'settings.tab.general', keywords: ['theme', 'appearance', 'language', 'zoom', 'font', 'proxy', 'notification', 'storage', '主题', '外观', '语言', '缩放', '代理', '通用'] },
+  { tab: 'general', icon: SlidersHorizontal, label: 'settings.tab.general', keywords: ['theme', 'appearance', 'sidebar', 'layout', 'language', 'zoom', 'font', 'proxy', 'notification', 'storage', 'file', 'link', 'open', '主题', '外观', '侧边栏', '布局', '语言', '缩放', '代理', '通用', '文件', '打开方式'] },
   { tab: 'voice', icon: Mic, label: 'settings.tab.voice', keywords: ['speech', 'microphone', 'asr', 'dictation', 'shortcut', 'vocabulary', '语音', '麦克风', '听写'] },
   { tab: 'h5Access', icon: QrCode, label: 'settings.tab.h5Access', keywords: ['phone', 'mobile', 'qr', 'remote', 'tunnel', 'h5', '手机', '远程', '扫码'] },
   { tab: 'adapters', icon: MessageSquare, label: 'settings.tab.adapters', keywords: ['im', 'wechat', 'feishu', 'lark', 'dingtalk', 'telegram', 'slack', 'discord', '微信', '飞书', '钉钉', '机器人'] },

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-const { branchMock, createMock, deleteMock, batchDeleteMock, listMock, projectHistoryMock, archiveMock, summaryMock, invalidateRecentProjectsCacheMock } = vi.hoisted(() => ({
+const { branchMock, createMock, deleteMock, batchDeleteMock, listMock, projectHistoryMock, archiveMock, setPinnedMock, summaryMock, invalidateRecentProjectsCacheMock } = vi.hoisted(() => ({
   branchMock: vi.fn(),
   createMock: vi.fn(),
   deleteMock: vi.fn(),
@@ -8,6 +8,7 @@ const { branchMock, createMock, deleteMock, batchDeleteMock, listMock, projectHi
   listMock: vi.fn(),
   projectHistoryMock: vi.fn(),
   archiveMock: vi.fn(),
+  setPinnedMock: vi.fn(),
   summaryMock: vi.fn(),
   invalidateRecentProjectsCacheMock: vi.fn(),
 }))
@@ -22,6 +23,7 @@ vi.mock('../api/sessions', () => ({
     batchDelete: batchDeleteMock,
     rename: vi.fn(),
     setArchived: archiveMock,
+    setPinned: setPinnedMock,
     getSummary: summaryMock,
     invalidateGitInfo: vi.fn(),
   },
@@ -36,6 +38,7 @@ import { useSessionRuntimeStore } from './sessionRuntimeStore'
 import { useSettingsStore } from './settingsStore'
 import { useTabStore } from './tabStore'
 import { ApiError } from '../api/client'
+import type { SessionListItem } from '../types/session'
 
 const initialState = useSessionStore.getState()
 
@@ -59,10 +62,12 @@ function delay(ms: number) {
 
 function createDeferred<T>() {
   let resolve!: (value: T) => void
-  const promise = new Promise<T>((res) => {
+  let reject!: (reason?: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
     resolve = res
+    reject = rej
   })
-  return { promise, resolve }
+  return { promise, resolve, reject }
 }
 
 function makeIndexStatus(
@@ -92,8 +97,11 @@ describe('sessionStore', () => {
     listMock.mockReset()
     projectHistoryMock.mockReset()
     archiveMock.mockReset()
+    setPinnedMock.mockReset()
     summaryMock.mockReset()
     invalidateRecentProjectsCacheMock.mockReset()
+    localStorage.removeItem('cc-haha-sidebar-pinned-sessions')
+    useSessionStore.getState().setPinnedSessionIds([])
     useSessionStore.setState({
       ...initialState,
       sessions: [],
@@ -101,6 +109,7 @@ describe('sessionStore', () => {
       isLoading: false,
       error: null,
       indexStatus: null,
+      pinnedSessionIds: [],
       selectedSessionIds: new Set(),
     })
     useSettingsStore.setState({ permissionMode: 'default' })
@@ -661,6 +670,486 @@ describe('sessionStore', () => {
     expect(projectHistoryMock).toHaveBeenCalledWith({
       projectRoot: root, limit: 50, beforeModifiedAt: recent.modifiedAt, beforeId: recent.id,
     }, expect.anything())
+  })
+
+  it('anchors project history to the 6th newest session rather than an older hydrated pinned session', async () => {
+    const root = '/workspace/project'
+    const recentSix = Array.from({ length: 6 }, (_, index) =>
+      makeSession(
+        `recent-${index}`,
+        new Date(Date.UTC(2026, 7, 10 - index)).toISOString(),
+      ),
+    )
+    const oldPinned = makeSession('old-pinned', '2025-01-01T00:00:00.000Z')
+    listMock.mockResolvedValue({
+      sessions: [...recentSix, oldPinned],
+      projects: [{ projectRoot: root, total: 12 }],
+      total: 12,
+    })
+    await useSessionStore.getState().fetchSessions()
+    projectHistoryMock.mockResolvedValue({ sessions: [], nextCursor: null })
+
+    await useSessionStore.getState().loadMoreProjectSessions(root)
+
+    expect(projectHistoryMock).toHaveBeenCalledWith({
+      projectRoot: root,
+      limit: 50,
+      beforeModifiedAt: recentSix[5]!.modifiedAt,
+      beforeId: recentSix[5]!.id,
+    }, expect.anything())
+  })
+
+  it('retains pinned project-history sessions across releaseProjectHistory and in-flight pin sync refreshes', async () => {
+    const root = '/workspace/project'
+    const recent = makeSession('recent-1', '2026-08-10T00:00:00.000Z')
+    const older = makeSession('older-pinned', '2025-01-01T00:00:00.000Z')
+    listMock.mockResolvedValue({
+      sessions: [recent],
+      pinnedSessionIds: [],
+      projects: [{ projectRoot: root, total: 2 }],
+      total: 2,
+    })
+    projectHistoryMock.mockResolvedValue({ sessions: [older], nextCursor: null })
+
+    await useSessionStore.getState().fetchSessions()
+    await useSessionStore.getState().loadMoreProjectSessions(root)
+    expect(useSessionStore.getState().sessions.map((s) => s.id)).toEqual(['recent-1', 'older-pinned'])
+
+    const pinRequest = createDeferred<{ success: true; pinned: boolean; pinnedSessionIds: string[] }>()
+    setPinnedMock.mockReturnValueOnce(pinRequest.promise)
+    const pinPromise = useSessionStore.getState().setSessionPinned('older-pinned', true)
+
+    // Collapsing project history must not evict the freshly pinned older session.
+    useSessionStore.getState().releaseProjectHistory(root)
+    expect(useSessionStore.getState().sessions.map((s) => s.id)).toEqual(['recent-1', 'older-pinned'])
+
+    // Background refresh while the pin PATCH is still in flight retains the pinned session and pin ID.
+    await useSessionStore.getState().fetchSessions()
+    expect(useSessionStore.getState().sessions.map((s) => s.id)).toEqual(['recent-1', 'older-pinned'])
+    expect(useSessionStore.getState().pinnedSessionIds).toEqual(['older-pinned'])
+
+    // A refresh started before the pin PATCH settles still retains the pinned session
+    // even if it resolves right after `setPinned` finishes.
+    const staleRefresh = createDeferred<{
+      sessions: SessionListItem[]
+      pinnedSessionIds: string[]
+      projects: Array<{ projectRoot: string; total: number }>
+      total: number
+    }>()
+    listMock.mockReturnValueOnce(staleRefresh.promise)
+    const staleRefreshPromise = useSessionStore.getState().fetchSessions()
+    pinRequest.resolve({ success: true, pinned: true, pinnedSessionIds: ['older-pinned'] })
+    await pinPromise
+    staleRefresh.resolve({
+      sessions: [recent],
+      pinnedSessionIds: [],
+      projects: [{ projectRoot: root, total: 2 }],
+      total: 2,
+    })
+    await staleRefreshPromise
+    expect(useSessionStore.getState().sessions.map((s) => s.id)).toEqual(['recent-1', 'older-pinned'])
+    expect(useSessionStore.getState().pinnedSessionIds).toEqual(['older-pinned'])
+
+    // Once a fresh request starts after the pin sync settled, the server preview is authoritative again.
+    listMock.mockResolvedValue({
+      sessions: [recent],
+      pinnedSessionIds: ['older-pinned'],
+      projects: [{ projectRoot: root, total: 1 }],
+      total: 1,
+    })
+    await useSessionStore.getState().fetchSessions()
+    expect(useSessionStore.getState().sessions.map((s) => s.id)).toEqual(['recent-1'])
+  })
+
+  it('excludes pinned rows from project history boundaries so sparse unpinned previews never skip history and pinned newest rows never re-page', async () => {
+    const root = '/workspace/project'
+
+    // Case A: fewer than 6 unpinned rows hydrated (#8..#11) alongside an older pinned row (#19).
+    const unpinnedFour = Array.from({ length: 4 }, (_, index) => (
+      makeSession(`row-${8 + index}`, new Date(Date.UTC(2026, 7, 10 - index)).toISOString())
+    ))
+    const olderPinned = makeSession('row-19', '2025-01-01T00:00:00.000Z')
+    listMock.mockResolvedValueOnce({
+      sessions: [...unpinnedFour, olderPinned],
+      pinnedSessionIds: ['row-19'],
+      projects: [{ projectRoot: root, total: 20 }],
+      total: 20,
+    })
+    await useSessionStore.getState().fetchSessions()
+    projectHistoryMock.mockResolvedValueOnce({ sessions: [], nextCursor: null })
+    await useSessionStore.getState().loadMoreProjectSessions(root)
+    expect(projectHistoryMock).toHaveBeenLastCalledWith({
+      projectRoot: root,
+      limit: 50,
+      beforeModifiedAt: unpinnedFour[3]!.modifiedAt,
+      beforeId: 'row-11',
+    }, expect.anything())
+
+    // Case B: 6 newest rows pinned (#0..#5) + 6 unpinned rows (#6..#11) anchors at #11, not #5.
+    const pinnedSix = Array.from({ length: 6 }, (_, index) => (
+      makeSession(`row-${index}`, new Date(Date.UTC(2026, 7, 20 - index)).toISOString())
+    ))
+    const unpinnedSix = Array.from({ length: 6 }, (_, index) => (
+      makeSession(`row-${6 + index}`, new Date(Date.UTC(2026, 7, 14 - index)).toISOString())
+    ))
+    useSessionStore.setState({ projectHistory: {} })
+    listMock.mockResolvedValueOnce({
+      sessions: [...pinnedSix, ...unpinnedSix],
+      pinnedSessionIds: pinnedSix.map((s) => s.id),
+      projects: [{ projectRoot: root, total: 20 }],
+      total: 20,
+    })
+    await useSessionStore.getState().fetchSessions()
+    projectHistoryMock.mockResolvedValueOnce({ sessions: [], nextCursor: null })
+    await useSessionStore.getState().loadMoreProjectSessions(root)
+    expect(projectHistoryMock).toHaveBeenLastCalledWith({
+      projectRoot: root,
+      limit: 50,
+      beforeModifiedAt: unpinnedSix[5]!.modifiedAt,
+      beforeId: 'row-11',
+    }, expect.anything())
+
+    // Case C: 0 unpinned rows hydrated leaves no beforeId boundary so loading starts from page 1.
+    useSessionStore.setState({ projectHistory: {} })
+    listMock.mockResolvedValueOnce({
+      sessions: pinnedSix,
+      pinnedSessionIds: pinnedSix.map((s) => s.id),
+      projects: [{ projectRoot: root, total: 10 }],
+      total: 10,
+    })
+    await useSessionStore.getState().fetchSessions()
+    projectHistoryMock.mockResolvedValueOnce({ sessions: [], nextCursor: null })
+    await useSessionStore.getState().loadMoreProjectSessions(root)
+    expect(projectHistoryMock).toHaveBeenLastCalledWith({
+      projectRoot: root,
+      limit: 50,
+    }, expect.anything())
+  })
+
+  it('merges concurrent pin writes, rolls back failed writes, refills underfilled projects, migrates empty-session pins, and prunes on delete', async () => {
+    const root = '/workspace/project'
+    const sessions = Array.from({ length: 6 }, (_, index) => (
+      makeSession(`s-${index}`, new Date(Date.UTC(2026, 7, 10 - index)).toISOString())
+    ))
+    listMock.mockResolvedValue({
+      sessions,
+      pinnedSessionIds: ['s-1'],
+      projects: [{ projectRoot: root, total: 10 }],
+      total: 10,
+    })
+    await useSessionStore.getState().fetchSessions()
+    expect(useSessionStore.getState().pinnedSessionIds).toEqual(['s-1'])
+
+    // Pinning s-0 sends atomic PATCH, merges server's concurrent s-2 pin, and refreshes previews because total > loaded.
+    listMock.mockClear()
+    const replacementUnpinned = makeSession('s-6', new Date(Date.UTC(2026, 7, 4)).toISOString())
+    listMock.mockResolvedValueOnce({
+      sessions: [...sessions, replacementUnpinned],
+      pinnedSessionIds: ['s-0', 's-2', 's-1'],
+      projects: [{ projectRoot: root, total: 10 }],
+      total: 10,
+    })
+    setPinnedMock.mockResolvedValueOnce({
+      success: true,
+      pinned: true,
+      pinnedSessionIds: ['s-0', 's-2', 's-1'],
+    })
+    await useSessionStore.getState().setSessionPinned('s-0', true)
+    expect(setPinnedMock).toHaveBeenCalledWith('s-0', true, undefined)
+    expect(useSessionStore.getState().pinnedSessionIds).toEqual(['s-0', 's-2', 's-1'])
+    await vi.waitFor(() => expect(listMock).toHaveBeenCalledTimes(1))
+    await vi.waitFor(() => {
+      expect(useSessionStore.getState().sessions.map((s) => s.id)).toContain('s-6')
+    })
+
+    // Failed pin write rolls back optimistic state and localStorage cleanly.
+    setPinnedMock.mockRejectedValueOnce(new Error('HTTP 500'))
+    await expect(useSessionStore.getState().setSessionPinned('s-3', true)).rejects.toThrow('HTTP 500')
+    expect(useSessionStore.getState().pinnedSessionIds).toEqual(['s-0', 's-2', 's-1'])
+    expect(JSON.parse(localStorage.getItem('cc-haha-sidebar-pinned-sessions') ?? '[]')).toEqual(['s-0', 's-2', 's-1'])
+
+    // Migrating an empty session pin sends replaceSessionId and preserves slot order.
+    setPinnedMock.mockResolvedValueOnce({
+      success: true,
+      pinned: true,
+      pinnedSessionIds: ['s-0', 's-new', 's-1'],
+    })
+    await useSessionStore.getState().migratePinnedSession('s-2', 's-new')
+    expect(setPinnedMock).toHaveBeenLastCalledWith('s-new', true, { replaceSessionId: 's-2' })
+    expect(useSessionStore.getState().pinnedSessionIds).toEqual(['s-0', 's-new', 's-1'])
+
+    // Deleting a pinned session prunes both store and localStorage.
+    deleteMock.mockResolvedValueOnce(undefined)
+    await useSessionStore.getState().deleteSession('s-new')
+    expect(useSessionStore.getState().pinnedSessionIds).toEqual(['s-0', 's-1'])
+    expect(JSON.parse(localStorage.getItem('cc-haha-sidebar-pinned-sessions') ?? '[]')).toEqual(['s-0', 's-1'])
+  })
+
+  it('serializes rapid setSessionPinned calls FIFO and preserves other-client pins when a stale fetchSessions settles after PATCH /pin', async () => {
+    const sOld = makeSession('s-old', '2026-08-10T00:00:00.000Z')
+    const sMobile = makeSession('s-mobile', '2026-08-09T00:00:00.000Z')
+    const sNew = makeSession('s-new', '2026-08-08T00:00:00.000Z')
+
+    // Part A: stale fetchSessions started with ['s-old']; meanwhile mobile pins 's-mobile'
+    // and desktop unpins 's-old' (PATCH /pin returns ['s-mobile']). When stale fetchSessions
+    // resolves with ['s-old'], 's-mobile' must not be erased.
+    useSessionStore.getState().setPinnedSessionIds(['s-old'])
+    const staleList = createDeferred<{
+      sessions: SessionListItem[]
+      pinnedSessionIds: string[]
+      total: number
+    }>()
+    listMock.mockReturnValueOnce(staleList.promise)
+    const staleFetchPromise = useSessionStore.getState().fetchSessions()
+
+    setPinnedMock.mockResolvedValueOnce({
+      success: true,
+      pinned: false,
+      pinnedSessionIds: ['s-mobile'],
+    })
+    await useSessionStore.getState().setSessionPinned('s-old', false)
+    expect(useSessionStore.getState().pinnedSessionIds).toEqual(['s-mobile'])
+
+    staleList.resolve({
+      sessions: [sOld, sMobile, sNew],
+      pinnedSessionIds: ['s-old'],
+      total: 3,
+    })
+    await staleFetchPromise
+    expect(useSessionStore.getState().pinnedSessionIds).toEqual(['s-mobile'])
+    expect(JSON.parse(localStorage.getItem('cc-haha-sidebar-pinned-sessions') ?? '[]')).toEqual(['s-mobile'])
+
+    // Part B: rapid Pin -> Unpin is serialized FIFO so the second PATCH is not sent until the first completes.
+    const firstPin = createDeferred<{ success: true; pinned: boolean; pinnedSessionIds: string[] }>()
+    const secondUnpin = createDeferred<{ success: true; pinned: boolean; pinnedSessionIds: string[] }>()
+    setPinnedMock
+      .mockReturnValueOnce(firstPin.promise)
+      .mockReturnValueOnce(secondUnpin.promise)
+
+    const p1 = useSessionStore.getState().setSessionPinned('s-new', true)
+    const p2 = useSessionStore.getState().setSessionPinned('s-new', false)
+
+    // Optimistic state reflects final click immediately, while only the first PATCH is in flight.
+    expect(useSessionStore.getState().pinnedSessionIds).toEqual(['s-mobile'])
+    await Promise.resolve()
+    expect(setPinnedMock).toHaveBeenCalledTimes(2) // 1 from Part A + 1 for firstPin; secondUnpin is still queued
+    expect(setPinnedMock).toHaveBeenLastCalledWith('s-new', true, undefined)
+
+    firstPin.resolve({ success: true, pinned: true, pinnedSessionIds: ['s-new', 's-mobile'] })
+    await p1
+    // Still shows final queued state ['s-mobile'] without flickering back to ['s-new', 's-mobile'].
+    expect(useSessionStore.getState().pinnedSessionIds).toEqual(['s-mobile'])
+    await vi.waitFor(() => expect(setPinnedMock).toHaveBeenCalledTimes(3))
+    expect(setPinnedMock).toHaveBeenLastCalledWith('s-new', false, undefined)
+
+    secondUnpin.resolve({ success: true, pinned: false, pinnedSessionIds: ['s-mobile'] })
+    await p2
+    expect(useSessionStore.getState().pinnedSessionIds).toEqual(['s-mobile'])
+  })
+
+  it('isolates pin state and ignores stale in-flight pin/fetch responses across resetForServerSwitch', async () => {
+    const serverAPin = createDeferred<{ success: true; pinned: boolean; pinnedSessionIds: string[] }>()
+    const serverAFetch = createDeferred<{
+      sessions: SessionListItem[]
+      pinnedSessionIds: string[]
+      total: number
+    }>()
+    setPinnedMock.mockReturnValueOnce(serverAPin.promise)
+    listMock.mockReturnValueOnce(serverAFetch.promise)
+
+    const pinAPromise = useSessionStore.getState().setSessionPinned('server-a-1', true)
+    const queuedAPromise = useSessionStore.getState().setSessionPinned('server-a-2', true)
+    const fetchAPromise = useSessionStore.getState().fetchSessions()
+
+    expect(useSessionStore.getState().pinnedSessionIds).toEqual(['server-a-2', 'server-a-1'])
+    // Let the first FIFO PATCH actually start on the wire while the second remains queued.
+    await Promise.resolve()
+    expect(setPinnedMock).toHaveBeenCalledTimes(1)
+
+    // Switching from Server A to Server B clears pins, localStorage cache, and sync flags immediately.
+    useSessionStore.getState().resetForServerSwitch()
+    expect(useSessionStore.getState().pinnedSessionIds).toEqual([])
+    expect(JSON.parse(localStorage.getItem('cc-haha-sidebar-pinned-sessions') ?? '[]')).toEqual([])
+
+    // Server A's late responses must be ignored and its queued second PATCH must never be sent to Server B.
+    serverAPin.resolve({ success: true, pinned: true, pinnedSessionIds: ['server-a-1'] })
+    serverAFetch.resolve({
+      sessions: [makeSession('server-a-1', '2026-08-10T00:00:00.000Z')],
+      pinnedSessionIds: ['server-a-1'],
+      total: 1,
+    })
+    await Promise.all([pinAPromise, queuedAPromise, fetchAPromise])
+    expect(setPinnedMock).toHaveBeenCalledTimes(1)
+    expect(useSessionStore.getState().pinnedSessionIds).toEqual([])
+    expect(JSON.parse(localStorage.getItem('cc-haha-sidebar-pinned-sessions') ?? '[]')).toEqual([])
+
+    // Server B can hydrate preferences and pin immediately on its own fresh queue.
+    useSessionStore.getState().hydratePinnedSessionsFromPreferences(['server-b-1'], { authoritative: true })
+    expect(useSessionStore.getState().pinnedSessionIds).toEqual(['server-b-1'])
+
+    // A rejected in-flight pin from a prior server resolves cleanly without triggering a stale error toast.
+    const staleRejectPin = createDeferred<{ success: true; pinned: boolean; pinnedSessionIds: string[] }>()
+    setPinnedMock.mockReturnValueOnce(staleRejectPin.promise)
+    const staleRejectPromise = useSessionStore.getState().setSessionPinned('server-b-2', true)
+    await Promise.resolve()
+    useSessionStore.getState().resetForServerSwitch()
+    staleRejectPin.reject(new Error('stale server error'))
+    await expect(staleRejectPromise).resolves.toEqual([])
+  })
+
+  it('cancels queued pin mutations for deleted sessions and never resurrects deleted IDs from in-flight PATCH responses', async () => {
+    useSessionStore.setState({
+      sessions: [
+        makeSession('s-1', '2026-08-10T00:00:00.000Z'),
+        makeSession('s-2', '2026-08-09T00:00:00.000Z'),
+      ],
+    })
+    const firstPin = createDeferred<{ success: true; pinned: boolean; pinnedSessionIds: string[] }>()
+    setPinnedMock.mockReturnValueOnce(firstPin.promise)
+    deleteMock.mockResolvedValue(undefined)
+
+    // Pin s-1 (in-flight), then queue pin for s-2, then delete s-2 before its queued PATCH can start.
+    const p1 = useSessionStore.getState().setSessionPinned('s-1', true)
+    const p2 = useSessionStore.getState().setSessionPinned('s-2', true)
+    await Promise.resolve()
+    expect(setPinnedMock).toHaveBeenCalledTimes(1)
+    expect(setPinnedMock).toHaveBeenLastCalledWith('s-1', true, undefined)
+
+    await useSessionStore.getState().deleteSession('s-2')
+    expect(useSessionStore.getState().pinnedSessionIds).toEqual(['s-1'])
+
+    // In-flight PATCH for s-1 resolves with stale server list containing deleted s-2:
+    // s-2 must stay filtered out and queued PATCH for s-2 must never be sent.
+    firstPin.resolve({ success: true, pinned: true, pinnedSessionIds: ['s-1', 's-2'] })
+    await expect(Promise.all([p1, p2])).resolves.toBeDefined()
+    expect(setPinnedMock).toHaveBeenCalledTimes(1)
+    expect(useSessionStore.getState().pinnedSessionIds).toEqual(['s-1'])
+    expect(JSON.parse(localStorage.getItem('cc-haha-sidebar-pinned-sessions') ?? '[]')).toEqual(['s-1'])
+
+    // Deleting s-1 while its own PATCH is in-flight suppresses spurious 404 rejection/toast.
+    const doomedPin = createDeferred<{ success: true; pinned: boolean; pinnedSessionIds: string[] }>()
+    setPinnedMock.mockReturnValueOnce(doomedPin.promise)
+    const p3 = useSessionStore.getState().setSessionPinned('s-1', false)
+    await Promise.resolve()
+    await useSessionStore.getState().deleteSession('s-1')
+    doomedPin.reject(new Error('HTTP 404'))
+    await expect(p3).resolves.toEqual([])
+    expect(useSessionStore.getState().pinnedSessionIds).toEqual([])
+  })
+
+  it('reconciles sessions via fetchSessions when unpinning an older hydrated session beyond the preview window', async () => {
+    const root = '/workspace/project'
+    const topSix = Array.from({ length: 6 }, (_, index) => (
+      makeSession(`s-${index + 1}`, new Date(Date.UTC(2026, 7, 20 - index)).toISOString())
+    ))
+    const olderPinned = makeSession('s-20', new Date(Date.UTC(2026, 6, 1)).toISOString())
+
+    // Case 1: project with unloaded history (total 30 > 7 loaded) reconciles immediately on unpin.
+    listMock.mockResolvedValueOnce({
+      sessions: [...topSix, olderPinned],
+      pinnedSessionIds: ['s-20'],
+      projects: [{ projectRoot: root, total: 30 }],
+      total: 30,
+    })
+    await useSessionStore.getState().fetchSessions()
+    expect(useSessionStore.getState().sessions.map((s) => s.id)).toContain('s-20')
+
+    listMock.mockClear()
+    listMock.mockResolvedValueOnce({
+      sessions: topSix,
+      pinnedSessionIds: [],
+      projects: [{ projectRoot: root, total: 30 }],
+      total: 30,
+    })
+    setPinnedMock.mockResolvedValueOnce({ success: true, pinned: false, pinnedSessionIds: [] })
+    await useSessionStore.getState().setSessionPinned('s-20', false)
+    await vi.waitFor(() => expect(listMock).toHaveBeenCalledTimes(1))
+    await vi.waitFor(() => {
+      expect(useSessionStore.getState().sessions.map((s) => s.id)).toEqual(topSix.map((s) => s.id))
+      expect(useSessionStore.getState().recentSessionIds.has('s-20')).toBe(false)
+    })
+
+    // Case 2: project where total === loaded (7 total: 6 recent + 1 older pinned) still refreshes
+    // because the unpinned row is older than recentProjectBoundaries[root].
+    const seventhPinned = makeSession('s-7', new Date(Date.UTC(2026, 7, 1)).toISOString())
+    listMock.mockResolvedValueOnce({
+      sessions: [...topSix, seventhPinned],
+      pinnedSessionIds: ['s-7'],
+      projects: [{ projectRoot: root, total: 7 }],
+      total: 7,
+    })
+    await useSessionStore.getState().fetchSessions()
+    listMock.mockClear()
+    listMock.mockResolvedValueOnce({
+      sessions: topSix,
+      pinnedSessionIds: [],
+      projects: [{ projectRoot: root, total: 7 }],
+      total: 7,
+    })
+    setPinnedMock.mockResolvedValueOnce({ success: true, pinned: false, pinnedSessionIds: [] })
+    await useSessionStore.getState().setSessionPinned('s-7', false)
+    await vi.waitFor(() => expect(listMock).toHaveBeenCalledTimes(1))
+    await vi.waitFor(() => {
+      expect(useSessionStore.getState().sessions.map((s) => s.id)).toEqual(topSix.map((s) => s.id))
+    })
+  })
+
+  it('retains a pinned historical session after closing its tab while indexStatus is building, unless archived', async () => {
+    const historical = makeSession('history-pinned', '2025-01-01T00:00:00.000Z')
+    const recent = makeSession('history-recent', '2026-08-01T00:00:00.000Z')
+    useSessionStore.getState().openHistoricalSession(historical)
+
+    // Pin the opened historical session and settle a fresh fetch so syncingPinnedIds is cleared.
+    setPinnedMock.mockResolvedValueOnce({
+      success: true,
+      pinned: true,
+      pinnedSessionIds: [historical.id],
+    })
+    await useSessionStore.getState().setSessionPinned(historical.id, true)
+    listMock.mockResolvedValueOnce({
+      sessions: [recent],
+      pinnedSessionIds: [historical.id],
+      total: 2000,
+      index: makeIndexStatus('building', 500, 2000),
+    })
+    await useSessionStore.getState().fetchSessions()
+    expect(useSessionStore.getState().sessions.map((s) => s.id)).toEqual([recent.id, historical.id])
+
+    // Closing the tab while indexStatus is still building must keep the pinned session in sessions.
+    useTabStore.getState().closeTab(historical.id)
+    listMock.mockResolvedValueOnce({
+      sessions: [recent],
+      pinnedSessionIds: [historical.id],
+      total: 2000,
+      index: makeIndexStatus('building', 1000, 2000),
+    })
+    await useSessionStore.getState().fetchSessions()
+    expect(useSessionStore.getState().sessions.map((s) => s.id)).toEqual([recent.id, historical.id])
+
+    // If the closed historical pinned session is archived on the server, building refreshes drop it.
+    useSessionStore.getState().openHistoricalSession(historical)
+    useTabStore.getState().closeTab(historical.id)
+    listMock.mockResolvedValueOnce({
+      sessions: [recent],
+      pinnedSessionIds: [historical.id],
+      archivedSessionIds: [historical.id],
+      total: 2000,
+      index: makeIndexStatus('building', 1500, 2000),
+    })
+    await useSessionStore.getState().fetchSessions()
+    expect(useSessionStore.getState().sessions.map((s) => s.id)).toEqual([recent.id])
+
+    // Once the index is ready and authoritative, an absent session is no longer retained via building fallback.
+    useSessionStore.getState().openHistoricalSession(historical)
+    useTabStore.getState().closeTab(historical.id)
+    listMock.mockResolvedValueOnce({
+      sessions: [recent],
+      pinnedSessionIds: [historical.id],
+      total: 1,
+      index: makeIndexStatus('ready', 1, 1),
+    })
+    await useSessionStore.getState().fetchSessions()
+    expect(useSessionStore.getState().sessions.map((s) => s.id)).toEqual([recent.id])
   })
 
   it('does not use an incomplete index-building page as a project history boundary', async () => {
@@ -1306,5 +1795,28 @@ describe('sessionStore', () => {
       modelId: 'gemini-3.8-pro',
       effortLevel: 'high',
     })
+  })
+
+  it('prunes non-empty sessions from locallyCreatedEmptySessionIds in loadMoreProjectSessions and hydrateHistoricalSessions', async () => {
+    useSessionStore.setState({
+      sessions: [],
+      locallyCreatedEmptySessionIds: new Set(['s-hist-nonempty', 's-proj-nonempty', 's-still-empty']),
+      projectHistory: {},
+    })
+
+    useSessionStore.getState().hydrateHistoricalSessions([
+      { ...makeSession('s-hist-nonempty', '2026-12-03T00:00:00.000Z'), messageCount: 2 },
+      { ...makeSession('s-still-empty', '2026-12-03T00:00:00.000Z'), messageCount: 0 },
+    ])
+    expect(useSessionStore.getState().locallyCreatedEmptySessionIds.has('s-hist-nonempty')).toBe(false)
+    expect(useSessionStore.getState().locallyCreatedEmptySessionIds.has('s-still-empty')).toBe(true)
+
+    projectHistoryMock.mockResolvedValueOnce({
+      sessions: [{ ...makeSession('s-proj-nonempty', '2026-12-03T00:00:01.000Z'), workDir: '/repo', projectRoot: '/repo', messageCount: 3 }],
+      nextCursor: null,
+    })
+    await useSessionStore.getState().loadMoreProjectSessions('/repo')
+    expect(useSessionStore.getState().locallyCreatedEmptySessionIds.has('s-proj-nonempty')).toBe(false)
+    expect(useSessionStore.getState().locallyCreatedEmptySessionIds.has('s-still-empty')).toBe(true)
   })
 })

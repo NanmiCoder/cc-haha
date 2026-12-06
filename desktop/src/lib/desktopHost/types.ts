@@ -843,6 +843,7 @@ export type DesktopHost = {
   shell: {
     open(target: string): Promise<void>
     openPath(path: string): Promise<void>
+    showItemInFolder(path: string): Promise<void>
   }
   pets: {
     list(): Promise<DesktopPetListResult>

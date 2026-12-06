@@ -29,6 +29,7 @@ import { ANTIGRAVITY_ACP_DEFAULT_MODEL_ID, ANTIGRAVITY_ACP_PROVIDER_ID } from '.
 import { useTabStore } from './tabStore'
 import { randomSpinnerVerb } from '../config/spinnerVerbs'
 import { notifyDesktop } from '../lib/desktopNotifications'
+import { playCompletionSound } from '../lib/completionSound'
 import { createUnreadCompletion, recoveredUnreadCompletion, type UnreadCompletion } from '../lib/unreadCompletion'
 import { createAsyncRefreshCoalescer } from '../lib/asyncRefreshCoalescer'
 import { deriveSessionTitle, isPlaceholderSessionTitle } from '../lib/sessionTitle'
@@ -205,6 +206,10 @@ export type PerSessionState = {
   historyStatus?: 'idle' | 'loading' | 'ready' | 'error'
   /** True once durable transcript history has been applied for this lifecycle. */
   historyHydrated?: boolean
+  /** True once history or `/clear` confirmed 0 messages; survives transient WS reconnects while empty. */
+  confirmedEmptyHistory?: boolean
+  /** Incremented when `/clear` (`session_cleared`) or `clearMessages` resets this session ID. */
+  clearGeneration?: number
   historyError?: string | null
   historyPage?: SessionHistoryPage['page']
   /** True while the server's byte budget left older rows unloaded. */
@@ -221,6 +226,14 @@ export type PerSessionState = {
   pendingPermission: PendingPermission | null
   /** Authoritative set of outstanding SDK permission requests, keyed by request id. */
   pendingPermissions?: PendingPermissions
+  /**
+   * Permission request ids already answered on the current WebSocket connection.
+   * Suppresses stale in-flight re-broadcasts (e.g. auto-question deadline updates
+   * or pre-response replays) from re-opening an already-submitted prompt. Cleared
+   * when an active socket drops so genuine post-reconnect replays still recover
+   * responses lost on a dead socket.
+   */
+  respondedPermissionRequestIds?: Record<string, true>
   /** Currently displayed Computer Use request; remaining requests stay queued. */
   pendingComputerUsePermission: PendingComputerUsePermission | null
   pendingComputerUsePermissions?: PendingComputerUsePermissions
@@ -294,6 +307,8 @@ export type PerSessionState = {
     mentions?: ComposerMention[]
     sessionReferences?: Array<{ sessionId: string }>
     mode?: ComposerPrefillMode
+    /** Explicit Agent Team armed state carried across draft materialization. */
+    agentTeamArmed?: boolean
     nonce: number
   } | null
   composerInsertion?: ComposerReferenceInsertion | null
@@ -315,6 +330,8 @@ const DEFAULT_SESSION_STATE: PerSessionState = {
   connectionSnapshotReady: false,
   historyStatus: 'idle',
   historyHydrated: false,
+  confirmedEmptyHistory: false,
+  clearGeneration: 0,
   historyError: null,
   streamingText: '',
   streamingToolInput: '',
@@ -323,6 +340,7 @@ const DEFAULT_SESSION_STATE: PerSessionState = {
   activeThinkingId: null,
   pendingPermission: null,
   pendingPermissions: {},
+  respondedPermissionRequestIds: {},
   pendingComputerUsePermission: null,
   pendingComputerUsePermissions: {},
   restoreIdleAfterPermissions: false,
@@ -516,6 +534,76 @@ export type AskUserQuestionDraft = {
   handedOff?: boolean
 }
 
+const MAX_RESPONDED_PERMISSION_REQUEST_IDS = 128
+
+function recordRespondedPermissionRequestId(
+  existing: Record<string, true> | undefined,
+  requestId: string,
+): Record<string, true> {
+  const next: Record<string, true> = { ...(existing ?? {}) }
+  delete next[requestId]
+  next[requestId] = true
+  const keys = Object.keys(next)
+  if (keys.length <= MAX_RESPONDED_PERMISSION_REQUEST_IDS) return next
+  for (const staleKey of keys.slice(0, keys.length - MAX_RESPONDED_PERMISSION_REQUEST_IDS)) {
+    delete next[staleKey]
+  }
+  return next
+}
+
+function deleteRespondedPermissionRequestId(
+  existing: Record<string, true> | undefined,
+  requestId: string,
+): Record<string, true> {
+  if (!existing || !existing[requestId]) return existing ?? {}
+  const next = { ...existing }
+  delete next[requestId]
+  return next
+}
+
+function clearAskUserQuestionDraftSubmissionFlags(
+  drafts: Record<string, Record<string, AskUserQuestionDraft>>,
+  toolUseId: string,
+): Record<string, Record<string, AskUserQuestionDraft>> | null {
+  let changed = false
+  const nextDrafts = { ...drafts }
+  for (const [draftSessionId, byTool] of Object.entries(nextDrafts)) {
+    const draft = byTool[toolUseId]
+    if (!draft || (!draft.submitted && !draft.handedOff)) continue
+    const { submitted: _s, handedOff: _h, ...rest } = draft
+    nextDrafts[draftSessionId] = { ...byTool, [toolUseId]: rest }
+    changed = true
+  }
+  return changed ? nextDrafts : null
+}
+
+function clearAskUserQuestionDraftsForToolUseIds(
+  drafts: Record<string, Record<string, AskUserQuestionDraft>>,
+  toolUseIds: string[],
+): Record<string, Record<string, AskUserQuestionDraft>> | null {
+  const targets = toolUseIds.filter(Boolean)
+  if (targets.length === 0) return null
+  let changed = false
+  const nextDrafts = { ...drafts }
+  for (const [draftSessionId, byTool] of Object.entries(nextDrafts)) {
+    let sessionChanged = false
+    let nextByTool = byTool
+    for (const toolUseId of targets) {
+      if (!(toolUseId in nextByTool)) continue
+      if (!sessionChanged) {
+        nextByTool = { ...nextByTool }
+        sessionChanged = true
+      }
+      delete nextByTool[toolUseId]
+    }
+    if (sessionChanged) {
+      nextDrafts[draftSessionId] = nextByTool
+      changed = true
+    }
+  }
+  return changed ? nextDrafts : null
+}
+
 // Rollback stash for in-flight permission responses carrying attachments. If
 // server-side image materialization fails, the pending permission is restored
 // so the user can retry without losing their AskUserQuestion draft.
@@ -620,6 +708,7 @@ type ChatStore = {
       mentions?: ComposerMention[]
       sessionReferences?: Array<{ sessionId: string }>
       mode?: ComposerPrefillMode
+      agentTeamArmed?: boolean
     },
     /** Retain an edit after its committed rewind outlives the source tab. */
     options?: { restoreMissingSession?: boolean },
@@ -2531,6 +2620,33 @@ function buildAgentCompletionNotification(
   }
 }
 
+/**
+ * Locate the latest assistant/tool output produced during the current turn so
+ * completion chimes still fire when streaming text was flushed mid-turn, a turn
+ * ended right after tool execution (including after a follow-up `attemptStart`),
+ * or the reply only contained an alt-less image.
+ */
+function findTurnCompletionOutputMessage(messages: UIMessage[]): UIMessage | undefined {
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index]
+    if (!message) continue
+    if (message.type === 'user_text') {
+      if (message.optimisticQueued || message.pending) continue
+      return undefined
+    }
+    if (message.type === 'error' || (message.type === 'system' && message.generationStopped)) {
+      return undefined
+    }
+    if (message.type === 'tool_use') {
+      return message
+    }
+    if (message.type === 'assistant_text' && message.content.trim().length > 0) {
+      return message
+    }
+  }
+  return undefined
+}
+
 function isScheduledTaskTurn(session: PerSessionState): boolean {
   if (session.scheduledTaskTurn === true) return true
   // A renderer can join an already-running turn through durable history rather
@@ -3503,6 +3619,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           // were persisted while this renderer was offline. Keep the visible
           // cache, but require one lossless durable backfill for this lifecycle.
           historyHydrated: isSideChatSession(sessionId),
+          confirmedEmptyHistory: isSideChatSession(sessionId),
           ...(isSideChatSession(sessionId) ? { historyStatus: 'ready' as const } : {}),
           awaitingReconnectSync: false,
           preHydrationSocketGapPending: false,
@@ -3626,39 +3743,45 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         clearPendingToolParentUseIds(sessionId)
       }
       set((s) => ({
-        sessions: updateSessionIn(s.sessions, sessionId, (session) => ({
-          connectionState,
-          connectionSnapshotReady: false,
-          ...(automaticReconnectStarted
-            ? {
-                historyStatus: 'idle' as const,
-                historyHydrated: false,
-                historyError: null,
-                awaitingReconnectSync: true,
-                preHydrationSocketGapPending: false,
-                scheduledTaskTurn: undefined,
-                streamingText: '',
-                streamingToolInput: '',
-              }
-            : preHydrationSocketGapStarted
+        sessions: updateSessionIn(s.sessions, sessionId, (session) => {
+          const shouldResetRespondedPermissions =
+            connectionState === 'disconnected' ||
+            (connectionState === 'reconnecting' && session.connectionState === 'connected')
+          return {
+            connectionState,
+            connectionSnapshotReady: false,
+            ...(shouldResetRespondedPermissions ? { respondedPermissionRequestIds: {} } : {}),
+            ...(automaticReconnectStarted
               ? {
+                  historyStatus: 'idle' as const,
+                  historyHydrated: false,
+                  historyError: null,
                   awaitingReconnectSync: true,
-                  preHydrationSocketGapPending: true,
+                  preHydrationSocketGapPending: false,
+                  scheduledTaskTurn: undefined,
+                  streamingText: '',
+                  streamingToolInput: '',
                 }
-              : reconnectSnapshotGapContinued
+              : preHydrationSocketGapStarted
                 ? {
-                    // This socket also died before its authoritative snapshot.
-                    // Do not concatenate already-flushed partials with a
-                    // replay from the next transport attempt.
-                    streamingText: '',
-                    streamingToolInput: '',
+                    awaitingReconnectSync: true,
+                    preHydrationSocketGapPending: true,
                   }
-                : {}),
-          stoppingBackgroundTaskIds:
-            connectionState === 'connected' || session.stopAllSubagentsRequested
-              ? session.stoppingBackgroundTaskIds
-              : {},
-        })),
+                : reconnectSnapshotGapContinued
+                  ? {
+                      // This socket also died before its authoritative snapshot.
+                      // Do not concatenate already-flushed partials with a
+                      // replay from the next transport attempt.
+                      streamingText: '',
+                      streamingToolInput: '',
+                    }
+                  : {}),
+            stoppingBackgroundTaskIds:
+              connectionState === 'connected' || session.stopAllSubagentsRequested
+                ? session.stoppingBackgroundTaskIds
+                : {},
+          }
+        }),
       }))
     })
     wsManager.onMessage(sessionId, (msg) => {
@@ -3727,6 +3850,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     clearPendingToolParentUseIds(sessionId)
     advanceHistoryLifecycle(sessionId)
     advanceSlashCommandGeneration(sessionId)
+    useSessionStore.getState().clearLocallyCreatedEmptySession?.(sessionId)
     wsManager.disconnect(sessionId)
     if (options?.keepTranscript) {
       // connectToSession reopens a disconnected session on top of this cache.
@@ -3734,6 +3858,8 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         sessions: updateSessionIn(s.sessions, sessionId, () => ({
           connectionState: 'disconnected',
           connectionSnapshotReady: false,
+          confirmedEmptyHistory: false,
+          respondedPermissionRequestIds: {},
           elapsedTimer: null,
         })),
       }))
@@ -3767,6 +3893,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       // no bubble, no error. Refuse it before the optimistic row and the title
       // update, and say why where the reply would have appeared.
       if (rejectOversizedMessage(sessionId, outgoing)) return false
+      useSessionStore.getState().clearLocallyCreatedEmptySession?.(sessionId)
     }
     const hideDisplayContent = !isDirectAgentSession && options?.hideDisplayContent === true
     const userFacingContent =
@@ -3864,6 +3991,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           [sessionId]: {
             ...session,
             messages: newMessages,
+            confirmedEmptyHistory: false,
             scheduledTaskTurn: false,
             historyPageLoading: false,
             chatState: 'thinking',
@@ -4048,6 +4176,10 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         return {
           pendingPermissions,
           pendingPermission: remainingPermissions[remainingPermissions.length - 1] ?? null,
+          respondedPermissionRequestIds: recordRespondedPermissionRequestId(
+            session.respondedPermissionRequestIds,
+            requestId,
+          ),
           awaitingStopIdle: false,
           chatState: hasRemainingPermissions
             ? 'permission_pending'
@@ -4483,6 +4615,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
                 historyWindowed: !historyComplete,
                 historyRecoveryStatus: historyComplete ? 'ready' : 'loading',
                 historyHydrated: true,
+                confirmedEmptyHistory: messages.length === 0,
                 historyError: null,
                 ...(shouldBackfillColdHistory ? {
                   streamAttemptStartIndex: rebaseStreamAttemptStartIndex(
@@ -4571,6 +4704,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
               historyWindowed: !historyComplete,
               historyRecoveryStatus: historyComplete ? 'ready' : 'loading',
               historyHydrated: true,
+              confirmedEmptyHistory: messages.length === 0,
               historyError: null,
               ...(shouldBackfillColdHistory ? {
                 streamAttemptStartIndex: rebaseStreamAttemptStartIndex(
@@ -4673,6 +4807,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           return {
             sessions: updateSessionIn(state.sessions, sessionId, () => ({
               historyStatus: 'error',
+              confirmedEmptyHistory: false,
               historyError: describeHistoryLoadError(error),
               ...pendingFailureUpdate,
             })),
@@ -4850,6 +4985,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             historyWindowed: !historyComplete,
             historyRecoveryStatus: historyComplete ? 'ready' : 'loading',
             historyHydrated: true,
+            confirmedEmptyHistory: messages.length === 0,
             historyError: null,
             activeGoal: activeGoalChangedWhileLoading || !historyComplete
               ? session.activeGoal ?? null
@@ -4994,6 +5130,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
               attachments: prefill.attachments,
               ...(prefill.mentions ? { mentions: prefill.mentions } : {}),
               ...(prefill.sessionReferences ? { sessionReferences: prefill.sessionReferences } : {}),
+              ...(typeof prefill.agentTeamArmed === 'boolean' ? { agentTeamArmed: prefill.agentTeamArmed } : {}),
               mode: prefill.mode,
               nonce: Date.now(),
             },
@@ -5230,7 +5367,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     activeAgentStreamIdBySession.delete(sessionId)
     retiredAgentStreamIdsBySession.delete(sessionId)
     pendingGuidedMessageStash.delete(sessionId)
-    set((s) => ({ sessions: updateSessionIn(s.sessions, sessionId, () => ({
+    set((s) => ({ sessions: updateSessionIn(s.sessions, sessionId, (session) => ({
       messages: [],
       scheduledTaskTurn: undefined,
       activeGoal: null,
@@ -5240,6 +5377,8 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       restoreIdleAfterPermissions: false,
       historyStatus: 'ready',
       historyHydrated: true,
+      confirmedEmptyHistory: true,
+      clearGeneration: (session.clearGeneration ?? 0) + 1,
       historyError: null,
       awaitingReconnectSync: false,
       preHydrationSocketGapPending: false,
@@ -5289,7 +5428,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
 
     switch (msg.type) {
       case 'connected':
-        void useTeamPlanStore.getState().refresh(sessionId)
+        void useTeamPlanStore.getState().refresh(sessionId, { force: true })
         // Team lifecycle broadcasts are transition-only. A reconnect must
         // reconcile against the durable workbench so missed update/delete or
         // same-name recreate events cannot leave a live cache authoritative.
@@ -6102,11 +6241,19 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         if (consumePendingTaskToolUseId(sessionId, msg.toolUseId)) {
           useCLITaskStore.getState().refreshTasks(sessionId)
         }
+        set((state) => {
+          const nextDrafts = clearAskUserQuestionDraftsForToolUseIds(
+            state.askUserQuestionDrafts,
+            [msg.toolUseId, ...(msg.originalToolUseId ? [msg.originalToolUseId] : [])],
+          )
+          return nextDrafts ? { askUserQuestionDrafts: nextDrafts } : {}
+        })
         break
       }
 
       case 'permission_request':
         if (get().sessions[sessionId]?.awaitingStopIdle) break
+        if (get().sessions[sessionId]?.respondedPermissionRequestIds?.[msg.requestId]) break
         notifyDesktop({
           dedupeKey: `permission:${msg.requestId}`,
           cooldownScope: 'permission-prompt',
@@ -6191,6 +6338,13 @@ export const useChatStore = create<ChatStore>((setState, get) => {
                   }],
           }
         })
+        if (msg.toolName === 'AskUserQuestion' && msg.toolUseId) {
+          const toolUseId = msg.toolUseId
+          set((state) => {
+            const nextDrafts = clearAskUserQuestionDraftSubmissionFlags(state.askUserQuestionDrafts, toolUseId)
+            return nextDrafts ? { askUserQuestionDrafts: nextDrafts } : {}
+          })
+        }
         break
 
       case 'computer_use_permission_request':
@@ -6426,6 +6580,14 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             target: { type: 'session', sessionId },
           })
         }
+        if (wasAgentRunning && !wasScheduledTaskTurn && !session.awaitingStopIdle && !isDelegatedIdlePending(session)) {
+          const completionOutput = findTurnCompletionOutputMessage(finalMessages)
+          const soundDedupeKey = notification?.dedupeKey ??
+            (completionOutput ? `agent-completion:${sessionId}:${completionOutput.id}` : null)
+          if (soundDedupeKey) {
+            void playCompletionSound({ dedupeKey: soundDedupeKey })
+          }
+        }
         reconcileCompletedTranscriptHistory(
           get,
           sessionId,
@@ -6438,6 +6600,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       }
 
       case 'user_message_replay': {
+        useSessionStore.getState().clearLocallyCreatedEmptySession?.(sessionId)
         update((session) => {
           const bufferedThinking = consumePendingThinkingDelta(sessionId)
           const pendingText = `${session.streamingText}${consumePendingDelta(sessionId)}`
@@ -6466,6 +6629,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             pendingBackgroundContinue: [],
             backgroundContinueNoticeId: undefined,
             messages: nextMessages,
+            confirmedEmptyHistory: false,
             // A consumed human guide belongs to the existing scheduled turn;
             // only a new ordinary turn restores ordinary reply notifications.
             scheduledTaskTurn: validScheduledTaskTrigger(msg.scheduledTask) ||
@@ -6536,6 +6700,10 @@ export const useChatStore = create<ChatStore>((setState, get) => {
                 return {
                   pendingPermissions,
                   pendingPermission: stashed,
+                  respondedPermissionRequestIds: deleteRespondedPermissionRequestId(
+                    current.respondedPermissionRequestIds,
+                    stashed.requestId,
+                  ),
                   chatState: 'permission_pending',
                   restoreIdleAfterPermissions,
                 }
@@ -6543,23 +6711,24 @@ export const useChatStore = create<ChatStore>((setState, get) => {
               if (stashed.toolUseId) {
                 const toolUseId = stashed.toolUseId
                 set((state) => {
-                  let changed = false
-                  const nextDrafts = { ...state.askUserQuestionDrafts }
-                  for (const [draftSessionId, byTool] of Object.entries(nextDrafts)) {
-                    const draft = byTool[toolUseId]
-                    if (!draft || (!draft.submitted && !draft.handedOff)) continue
-                    const { submitted: _s, handedOff: _h, ...rest } = draft
-                    nextDrafts[draftSessionId] = { ...byTool, [toolUseId]: rest }
-                    changed = true
-                  }
-                  return changed ? { askUserQuestionDrafts: nextDrafts } : {}
+                  const nextDrafts = clearAskUserQuestionDraftSubmissionFlags(state.askUserQuestionDrafts, toolUseId)
+                  return nextDrafts ? { askUserQuestionDrafts: nextDrafts } : {}
                 })
               }
             }
             useUIStore?.getState().addToast({ type: 'error', message: msg.message })
             break
           }
-          if (msg.permissionRequestId) break
+          if (msg.permissionRequestId) {
+            const rejectedRequestId = msg.permissionRequestId
+            update((current) => ({
+              respondedPermissionRequestIds: deleteRespondedPermissionRequestId(
+                current.respondedPermissionRequestIds,
+                rejectedRequestId,
+              ),
+            }))
+            break
+          }
         }
         if (msg.code === 'RUNTIME_CONFIG_INVALID' || msg.code === 'CLI_RESTART_FAILED') {
           // Let a fresh server snapshot reconcile a rejected optimistic choice.
@@ -6679,7 +6848,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         break
 
       case 'team_plan_updated':
-        if (msg.sessionId === sessionId) void useTeamPlanStore.getState().refresh(sessionId)
+        if (msg.sessionId === sessionId) void useTeamPlanStore.getState().refresh(sessionId, { force: true })
         break
 
       case 'team_created':
@@ -6702,13 +6871,19 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           teamLifecycleIdentity(msg.incarnationId, msg.createdAt),
         )
         break
-      case 'team_deleted':
+      case 'team_deleted': {
+        const leadSessionId = msg.leadSessionId ?? sessionId
         useTeamStore.getState().handleTeamDeleted(
           msg.teamName,
-          msg.leadSessionId ?? sessionId,
+          leadSessionId,
           teamLifecycleIdentity(msg.incarnationId, msg.createdAt),
         )
+        // Team directory deletion removes `plan.json` without emitting
+        // `team_plan_updated`; force-reconcile so any pre-delete in-flight
+        // refresh is superseded and the deleted plan drops.
+        void useTeamPlanStore.getState().refresh(leadSessionId, { force: true })
         break
+      }
       case 'task_update':
         break
       case 'prompt_suggestion': {
@@ -6845,6 +7020,8 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             historyPage: undefined,
             historyWindowed: false,
             historyHydrated: true,
+            confirmedEmptyHistory: true,
+            clearGeneration: (session?.clearGeneration ?? 0) + 1,
             historyError: null,
           }))
           clearPendingDelta(sessionId)
@@ -6852,6 +7029,8 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           clearPendingToolParentUseIds(sessionId)
           useCLITaskStore.getState().clearTasks(sessionId)
           useWorkflowStore.getState().clearSession(sessionId)
+          useTeamPlanStore.getState().clearSession?.(sessionId)
+          useTeamStore.getState().clearSessionState?.(sessionId, { closeCompanionTabs: true })
           useSessionStore.getState().updateSessionTitle(sessionId, 'New Session')
           useSessionStore.getState().updateSessionMessageCount(sessionId, 0)
           useTabStore.getState().updateTabTitle(sessionId, 'New Session')

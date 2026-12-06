@@ -1,4 +1,4 @@
-import { isEditorOpenableFile, isWorkspaceDocumentFile } from './fileCapabilities'
+import { isEditorOpenableFile, isWorkspaceAudioFile, isWorkspaceDocumentFile, isWorkspaceVideoFile } from './fileCapabilities'
 import type { OpenTarget } from '../stores/openTargetStore'
 
 // ─── File-type description ────────────────────────────────────────────────────
@@ -42,7 +42,12 @@ const PREVIEWABLE_CHANGED_FILE_RE = /\.(md|markdown|html?|png|jpe?g|gif|webp|svg
  * the ordering cannot disagree with what actually opens.
  */
 export function isPreviewableChangedFile(path: string): boolean {
-  return PREVIEWABLE_CHANGED_FILE_RE.test(path) || isWorkspaceDocumentFile(path)
+  return (
+    PREVIEWABLE_CHANGED_FILE_RE.test(path)
+    || isWorkspaceDocumentFile(path)
+    || isWorkspaceVideoFile(path)
+    || isWorkspaceAudioFile(path)
+  )
 }
 
 // ─── Open-with items ──────────────────────────────────────────────────────────

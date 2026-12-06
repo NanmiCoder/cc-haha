@@ -366,12 +366,16 @@ describe('build-sidecars Windows x64 target mapping', () => {
     expect(extractWindowsX64BunTarget(readBuildScript())).toBe('bun-windows-x64-baseline')
   })
 
-  it('compiles the sidecar with the transcript classifier feature', () => {
-    expect(readBuildScript()).toContain("features: ['TRANSCRIPT_CLASSIFIER']")
+  it('compiles the sidecar with the transcript classifier and PowerShell auto mode features', () => {
+    expect(readBuildScript()).toContain(
+      "features: ['TRANSCRIPT_CLASSIFIER', 'POWERSHELL_AUTO_MODE']",
+    )
   })
 
-  it('starts the development CLI with the transcript classifier feature', () => {
-    expect(readCliLauncher()).toContain('--feature=TRANSCRIPT_CLASSIFIER')
+  it('starts the development CLI with the transcript classifier and PowerShell auto mode features', () => {
+    const launcher = readCliLauncher()
+    expect(launcher).toContain('--feature=TRANSCRIPT_CLASSIFIER')
+    expect(launcher).toContain('--feature=POWERSHELL_AUTO_MODE')
   })
 
   it('wires the opt-in compiled sidecar smoke into the native gate', () => {

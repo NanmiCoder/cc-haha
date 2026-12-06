@@ -9,6 +9,7 @@ import {
 } from './teamStore'
 import { registerAgentRunSession, useChatStore } from './chatStore'
 import { useTabStore } from './tabStore'
+import { teamRuntimeControlKey, useTeamRuntimeControlStore } from './teamRuntimeControlStore'
 import type { TeamMemberStatus, UIMessage } from '../types/chat'
 import type { TeamWorkbenchSnapshot } from '../types/team'
 
@@ -2543,5 +2544,267 @@ describe('teamStore execution provider snapshots', () => {
     expect(useTeamStore.getState().activeTeam?.members[0]).toMatchObject({
       model: 'same-model-id', providerId: 'second-provider', providerName: 'Execution provider',
     })
+  })
+
+  it('clears a single session team cache and discards in-flight discovery without disturbing other sessions', async () => {
+    useTeamStore.getState().clearTeam()
+    const now = '2026-10-18T00:00:00.000Z'
+    const timeline = (leadSessionId: string, teamName: string) => ({
+      teamName,
+      loading: false,
+      error: null,
+      snapshots: [{
+        version: 'v1',
+        generatedAt: now,
+        team: {
+          name: teamName,
+          leadAgentId: 'lead',
+          leadSessionId,
+          createdAt: now,
+          members: [
+            { agentId: 'lead', role: 'Lead', status: 'idle' as const, activity: 'idle' as const },
+            { agentId: 'worker', role: 'Worker', status: 'running' as const, activity: 'active' as const },
+          ],
+        },
+        tasks: [],
+        messages: [],
+      }],
+    })
+    useTeamStore.setState({
+      teams: [{ name: 'team-a', createdAt: now, memberCount: 2, activeCount: 1, leadSessionId: 'lead-a', incarnationId: 'inc-a' } as never],
+      activeTeam: timeline('lead-a', 'team-a').snapshots[0]!.team,
+      memberTeamBySession: { 'member:team-a:worker': timeline('lead-a', 'team-a').snapshots[0]!.team },
+      teamNameBySession: { 'lead-a': 'team-a', 'lead-b': 'team-b' },
+      activeTeamStartedAtBySession: { 'lead-a': 1, 'lead-b': 2 },
+      workbenchesBySession: {
+        'lead-a': timeline('lead-a', 'team-a'),
+        'lead-b': timeline('lead-b', 'team-b'),
+      },
+    })
+
+    let resolveDiscovery!: (value: unknown) => void
+    let resolveDetail!: (value: unknown) => void
+    getWorkbenchForSessionMock.mockReturnValueOnce(new Promise((resolve) => { resolveDiscovery = resolve }))
+    getTeamMock.mockReturnValueOnce(new Promise((resolve) => { resolveDetail = resolve }))
+    const pendingDiscovery = useTeamStore.getState().fetchTeamForSession('lead-a', { force: true })
+    const pendingDetail = useTeamStore.getState().fetchTeamDetail('team-a')
+
+    useTeamStore.getState().clearSessionState('lead-a')
+    expect(useTeamStore.getState().workbenchesBySession['lead-a']).toBeUndefined()
+    expect(useTeamStore.getState().teamNameBySession['lead-a']).toBeUndefined()
+    expect(useTeamStore.getState().activeTeam).toBeNull()
+    expect(useTeamStore.getState().memberTeamBySession['member:team-a:worker']).toBeUndefined()
+    expect(useTeamStore.getState().workbenchesBySession['lead-b']?.teamName).toBe('team-b')
+    expect(useTeamStore.getState().teamNameBySession['lead-b']).toBe('team-b')
+
+    resolveDiscovery({
+      teamName: 'team-a',
+      snapshots: timeline('lead-a', 'team-a').snapshots,
+    })
+    resolveDetail(timeline('lead-a', 'team-a').snapshots[0]!.team)
+    await Promise.all([pendingDiscovery, pendingDetail])
+    expect(useTeamStore.getState().workbenchesBySession['lead-a']).toBeUndefined()
+    expect(useTeamStore.getState().teamNameBySession['lead-a']).toBeUndefined()
+    expect(useTeamStore.getState().activeTeam).toBeNull()
+
+    // clearTeam resets team summaries as well so cross-environment switches never leak them.
+    useTeamStore.getState().clearTeam()
+    expect(useTeamStore.getState().teams).toEqual([])
+    expect(useTeamStore.getState().error).toBeNull()
+  })
+
+  it('ignores historical tombstones in other sessions when clearing same-name team state and cancels in-flight detail fetches', async () => {
+    useTeamStore.getState().clearTeam()
+    const now = '2026-10-18T00:00:00.000Z'
+    const deletedTeam = {
+      name: 'shared-name',
+      incarnationId: 'inc-old',
+      leadAgentId: 'lead',
+      leadSessionId: 'lead-old',
+      createdAt: now,
+      members: [{ agentId: 'lead', role: 'Lead', status: 'completed' as const, activity: 'exited' as const }],
+    }
+    const liveTeam = {
+      name: 'shared-name',
+      incarnationId: 'inc-live',
+      leadAgentId: 'lead',
+      leadSessionId: 'lead-live',
+      createdAt: '2026-10-18T01:00:00.000Z',
+      members: [
+        { agentId: 'lead', role: 'Lead', status: 'idle' as const, activity: 'idle' as const },
+        { agentId: 'worker', role: 'Worker', status: 'running' as const, activity: 'active' as const },
+      ],
+    }
+    useTeamStore.setState({
+      activeTeam: liveTeam,
+      teamNameBySession: { 'lead-live': 'shared-name' },
+      workbenchesBySession: {
+        'lead-old': {
+          teamName: 'shared-name',
+          loading: false,
+          error: null,
+          snapshots: [{ version: 'v1:deleted', generatedAt: now, deletedAt: now, team: deletedTeam, tasks: [], messages: [] }],
+        },
+        'lead-live': {
+          teamName: 'shared-name',
+          loading: false,
+          error: null,
+          snapshots: [{ version: 'v1', generatedAt: now, team: liveTeam, tasks: [], messages: [] }],
+        },
+      },
+    })
+
+    let resolveDetail!: (value: unknown) => void
+    getTeamMock.mockReturnValueOnce(new Promise((resolve) => { resolveDetail = resolve }))
+    const pendingDetail = useTeamStore.getState().fetchTeamDetail('shared-name')
+
+    useTeamStore.getState().clearSessionState('lead-live')
+    resolveDetail(liveTeam)
+    await pendingDetail
+
+    expect(useTeamStore.getState().teamNameBySession['lead-live']).toBeUndefined()
+    expect(useTeamStore.getState().activeTeam).toBeNull()
+    expect(useTeamStore.getState().workbenchesBySession['lead-old']?.snapshots.at(-1)?.deletedAt).toBe(now)
+  })
+
+  it('discards in-flight fetchTeamDetail, fetchWorkbench, and retry timers for a cleared session even when another session shares the team name', async () => {
+    vi.useFakeTimers()
+    try {
+      useTeamStore.getState().clearTeam()
+      getTeamMock.mockClear()
+      getWorkbenchMock.mockClear()
+      const now = '2026-10-18T00:00:00.000Z'
+      const pausedOldTeam = {
+        name: 'shared-team',
+        incarnationId: 'inc-old',
+        leadAgentId: 'lead',
+        leadSessionId: 'lead-old',
+        createdAt: now,
+        members: [
+          { agentId: 'lead', role: 'Lead', status: 'idle' as const, activity: 'idle' as const },
+          { agentId: 'worker', role: 'Worker', status: 'idle' as const, activity: 'stopped' as const },
+        ],
+      }
+      const newTeam = {
+        name: 'shared-team',
+        incarnationId: 'inc-new',
+        leadAgentId: 'lead',
+        leadSessionId: 'lead-new',
+        createdAt: '2026-10-18T01:00:00.000Z',
+        members: [
+          { agentId: 'lead', role: 'Lead', status: 'idle' as const, activity: 'idle' as const },
+          { agentId: 'worker', role: 'Worker', status: 'running' as const, activity: 'active' as const },
+        ],
+      }
+      useTeamStore.setState({
+        teamNameBySession: { 'lead-old': 'shared-team' },
+        workbenchesBySession: {
+          'lead-old': {
+            teamName: 'shared-team',
+            loading: false,
+            error: null,
+            snapshots: [{ version: 'v1', generatedAt: now, team: pausedOldTeam, tasks: [], messages: [] }],
+          },
+        },
+      })
+
+      let resolveDetail!: (value: unknown) => void
+      let resolveWorkbench!: (value: unknown) => void
+      getTeamMock.mockReturnValueOnce(new Promise((resolve) => { resolveDetail = resolve }))
+      getWorkbenchMock.mockReturnValueOnce(new Promise((resolve) => { resolveWorkbench = resolve }))
+
+      useTeamStore.getState().handleTeamCreated('shared-team', 'lead-new', { incarnationId: 'inc-new', createdAt: 2000 })
+      expect(getTeamMock).toHaveBeenCalledTimes(1)
+      expect(getWorkbenchMock).toHaveBeenCalledTimes(1)
+
+      // Clear lead-new BEFORE its workbench hydrates (while lead-old still references 'shared-team').
+      useTeamStore.getState().clearSessionState('lead-new')
+      resolveDetail(newTeam)
+      resolveWorkbench({ version: 'v1', generatedAt: '2026-10-18T01:00:00.000Z', team: newTeam, tasks: [], messages: [] })
+      await Promise.resolve()
+      await Promise.resolve()
+
+      expect(useTeamStore.getState().teamNameBySession['lead-new']).toBeUndefined()
+      expect(useTeamStore.getState().workbenchesBySession['lead-new']).toBeUndefined()
+
+      // Retry timers scheduled by handleTeamCreated for lead-new must not fire subsequent fetches either.
+      const detailCallsBeforeTimers = getTeamMock.mock.calls.length
+      const workbenchCallsBeforeTimers = getWorkbenchMock.mock.calls.length
+      vi.advanceTimersByTime(10_000)
+      expect(getTeamMock.mock.calls.length).toBe(detailCallsBeforeTimers)
+      expect(getWorkbenchMock.mock.calls.length).toBe(workbenchCallsBeforeTimers)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('closes only team companion tabs before clearing state and cleans matching teams summary and runtime controls', () => {
+    useTeamStore.getState().clearTeam()
+    useTeamRuntimeControlStore.getState().clear()
+    const now = '2026-10-18T00:00:00.000Z'
+    const teamA = {
+      name: 'team-a',
+      incarnationId: 'inc-a',
+      leadAgentId: 'lead',
+      leadSessionId: 'lead-a',
+      createdAt: now,
+      members: [
+        { agentId: 'lead', role: 'Lead', status: 'idle' as const, activity: 'idle' as const },
+        { agentId: 'worker@team-a', role: 'Worker', status: 'running' as const, activity: 'active' as const },
+      ],
+    }
+    const memberTabId = memberSessionId('worker@team-a', 'inc-a')
+    useTabStore.setState({
+      tabs: [
+        { sessionId: 'lead-a', title: 'Lead A', type: 'session', status: 'idle' },
+        { sessionId: '__team__lead-a', title: 'Agent Teams', type: 'team', status: 'idle', teamLeadSessionId: 'lead-a', sourceSessionId: 'lead-a' },
+        { sessionId: memberTabId, title: 'Worker', type: 'team-member', status: 'idle', teamLeadSessionId: 'lead-a', sourceSessionId: 'lead-a' },
+        { sessionId: '__workbench__lead-a', title: 'Files', type: 'workbench', status: 'idle', workbenchSessionId: 'lead-a' },
+        { sessionId: '__subagent__lead-a__tool-1', title: 'Subagent', type: 'subagent', status: 'idle', sourceSessionId: 'lead-a' },
+      ],
+      activeTabId: '__team__lead-a',
+    })
+    const keyA = teamRuntimeControlKey({ teamName: 'team-a', leadSessionId: 'lead-a', incarnationId: 'inc-a' })
+    const keyB = teamRuntimeControlKey({ teamName: 'team-b', leadSessionId: 'lead-b', incarnationId: 'inc-b' })
+    useTeamRuntimeControlStore.setState({
+      byTeam: {
+        [keyA]: { control: null, loading: false, busy: false, operation: null, pauseRequested: true, error: null },
+        [keyB]: { control: null, loading: false, busy: false, operation: null, pauseRequested: false, error: null },
+      },
+    })
+    useTeamStore.setState({
+      teams: [
+        { name: 'team-a', memberCount: 2, incarnationId: 'inc-a' },
+        { name: 'team-b', memberCount: 2, incarnationId: 'inc-b' },
+      ],
+      activeTeam: teamA,
+      memberColors: new Map([['worker@team-a', 'blue'] as never]),
+      teamNameBySession: { 'lead-a': 'team-a' },
+      memberTeamBySession: { [memberTabId]: teamA },
+      workbenchesBySession: {
+        'lead-a': { teamName: 'team-a', loading: false, error: null, snapshots: [{ version: 'v1', generatedAt: now, team: teamA, tasks: [], messages: [] }] },
+      },
+    })
+
+    // Track ordering: companion tabs must already be gone by the time teamStore publishes cleared workbenches.
+    let teamTabStillOpenWhenStoreCleared: boolean | null = null
+    const unsubscribe = useTeamStore.subscribe((next) => {
+      if (!next.workbenchesBySession['lead-a'] && teamTabStillOpenWhenStoreCleared === null) {
+        teamTabStillOpenWhenStoreCleared = useTabStore.getState().tabs.some((tab) => tab.sessionId === '__team__lead-a')
+      }
+    })
+    useTeamStore.getState().clearSessionState('lead-a', { closeCompanionTabs: true })
+    unsubscribe()
+
+    expect(teamTabStillOpenWhenStoreCleared).toBe(false)
+    expect(useTabStore.getState().tabs.map((tab) => tab.sessionId)).toEqual([
+      'lead-a',
+      '__workbench__lead-a',
+      '__subagent__lead-a__tool-1',
+    ])
+    expect(useTeamStore.getState().teams.map((entry) => entry.name)).toEqual(['team-b'])
+    expect(useTeamStore.getState().memberColors.size).toBe(0)
+    expect(useTeamRuntimeControlStore.getState().byTeam[keyA]).toBeUndefined()
+    expect(useTeamRuntimeControlStore.getState().byTeam[keyB]).toBeDefined()
   })
 })

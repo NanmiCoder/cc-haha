@@ -14,8 +14,13 @@ export type TeamPlanEntry = {
 }
 const EMPTY: TeamPlanEntry = { plan: null, loading: false, busy: false, error: null, conflict: false }
 const reads = new Map<string, Promise<void>>()
-const epochs = new Map<string, number>()
+// Separate read and write epochs: a forced refresh (e.g. `team_deleted` or WS
+// reconnect) must supersede older polls without invalidating an in-flight
+// `save`/`act` or stranding `entry.busy = true`.
+const readEpochs = new Map<string, number>()
+const writeEpochs = new Map<string, number>()
 const actionRequests = new Map<string, string>()
+let storeEpoch = 0
 const clone = <T,>(value: T): T => JSON.parse(JSON.stringify(value)) as T
 
 function draftFor(plan: TeamPlanRecord): TeamPlanDraft {
@@ -34,13 +39,15 @@ function reconcile(entry: TeamPlanEntry, plan: TeamPlanRecord | null): TeamPlanE
 
 type TeamPlanState = {
   bySession: Record<string, TeamPlanEntry>
-  refresh: (sessionId: string) => Promise<void>
+  refresh: (sessionId: string, options?: { force?: boolean }) => Promise<void>
   beginEdit: (sessionId: string) => void
   edit: (sessionId: string, edits: Partial<TeamPlanEdits>) => void
   discard: (sessionId: string) => void
   reapply: (sessionId: string) => void
   save: (sessionId: string) => Promise<boolean>
   act: (sessionId: string, action: TeamPlanAction, feedback?: string) => Promise<boolean>
+  clearSession: (sessionId: string) => void
+  reset: () => void
 }
 
 /**
@@ -56,33 +63,43 @@ export const useTeamPlanStore = create<TeamPlanState>((set, get) => {
   const update = (id: string, fn: (entry: TeamPlanEntry) => TeamPlanEntry) => set(state => ({
     bySession: { ...state.bySession, [id]: fn(state.bySession[id] ?? EMPTY) },
   }))
-  const fail = async (id: string, error: unknown) => {
-    update(id, entry => ({ ...entry, busy: false, error: error instanceof Error ? error.message : String(error) }))
+  const fail = async (id: string, error: unknown, generation: number, writeEpoch: number) => {
+    if (generation !== storeEpoch || writeEpochs.get(id) !== writeEpoch) return
+    update(id, entry => ({ ...entry, busy: false, loading: false, error: error instanceof Error ? error.message : String(error) }))
     if (error instanceof ApiError && error.status === 409) {
       await reads.get(id)
+      if (generation !== storeEpoch || writeEpochs.get(id) !== writeEpoch) return
       await get().refresh(id)
     }
   }
   return {
     bySession: {},
-    refresh: (id) => {
+    refresh: (id, options) => {
       const pending = reads.get(id)
-      if (pending) return pending
-      const epoch = epochs.get(id) ?? 0
+      if (pending && !options?.force) return pending
+      if (options?.force) {
+        readEpochs.set(id, (readEpochs.get(id) ?? 0) + 1)
+        reads.delete(id)
+      }
+      const generation = storeEpoch
+      const readEpoch = readEpochs.get(id) ?? 0
       update(id, entry => ({ ...entry, loading: true }))
-      const request = (async () => {
+      let request: Promise<void> | undefined
+      let settled = false
+      request = (async () => {
         try {
           const { plan } = await teamPlansApi.get(id)
-          if (epoch !== (epochs.get(id) ?? 0)) return
+          if (generation !== storeEpoch || readEpoch !== (readEpochs.get(id) ?? 0)) return
           update(id, entry => reconcile(entry, plan))
         } catch (error) {
-          if (epoch !== (epochs.get(id) ?? 0)) return
+          if (generation !== storeEpoch || readEpoch !== (readEpochs.get(id) ?? 0)) return
           update(id, entry => ({ ...entry, loading: false, error: error instanceof Error ? error.message : String(error) }))
         } finally {
-          reads.delete(id)
+          settled = true
+          if (request && reads.get(id) === request) reads.delete(id)
         }
       })()
-      reads.set(id, request)
+      if (!settled) reads.set(id, request)
       return request
     },
     beginEdit: id => update(id, entry => ({ ...entry, draft: entry.draft ?? (entry.plan ? draftFor(entry.plan) : undefined) })),
@@ -119,16 +136,20 @@ export const useTeamPlanStore = create<TeamPlanState>((set, get) => {
       const entry = get().bySession[id]
       if (!entry?.plan || !entry.draft || entry.busy || entry.conflict) return false
       if (!entry.draft.dirty) return true
-      epochs.set(id, (epochs.get(id) ?? 0) + 1)
+      const generation = storeEpoch
+      const writeEpoch = (writeEpochs.get(id) ?? 0) + 1
+      writeEpochs.set(id, writeEpoch)
+      readEpochs.set(id, (readEpochs.get(id) ?? 0) + 1)
       update(id, current => ({ ...current, busy: true, error: null }))
       try {
         const { plan } = await teamPlansApi.save(entry.plan, { members: entry.draft.members, tasks: entry.draft.tasks })
+        if (generation !== storeEpoch || writeEpochs.get(id) !== writeEpoch) return false
         // Polls started during this mutation may still carry the previous revision.
-        epochs.set(id, (epochs.get(id) ?? 0) + 1)
+        readEpochs.set(id, (readEpochs.get(id) ?? 0) + 1)
         update(id, current => ({ ...current, plan, draft: draftFor(plan), conflict: false, busy: false, loading: false }))
         return true
       } catch (error) {
-        await fail(id, error)
+        await fail(id, error, generation, writeEpoch)
         return false
       }
     },
@@ -144,18 +165,44 @@ export const useTeamPlanStore = create<TeamPlanState>((set, get) => {
       const key = `${id}:${plan.planId}:${plan.revision}:${action}`
       const requestId = actionRequests.get(key) ?? crypto.randomUUID()
       actionRequests.set(key, requestId)
-      epochs.set(id, (epochs.get(id) ?? 0) + 1)
+      const generation = storeEpoch
+      const writeEpoch = (writeEpochs.get(id) ?? 0) + 1
+      writeEpochs.set(id, writeEpoch)
+      readEpochs.set(id, (readEpochs.get(id) ?? 0) + 1)
       update(id, current => ({ ...current, busy: true, error: null }))
       try {
         const { plan: next } = await teamPlansApi.act(plan, action, requestId, feedback)
+        if (generation !== storeEpoch || writeEpochs.get(id) !== writeEpoch) return false
         actionRequests.delete(key)
-        epochs.set(id, (epochs.get(id) ?? 0) + 1)
+        readEpochs.set(id, (readEpochs.get(id) ?? 0) + 1)
         update(id, current => ({ ...current, plan: next, draft: draftFor(next), busy: false, loading: false, conflict: false }))
         return true
       } catch (error) {
-        await fail(id, error)
+        await fail(id, error, generation, writeEpoch)
         return false
       }
+    },
+    clearSession: (id) => {
+      readEpochs.set(id, (readEpochs.get(id) ?? 0) + 1)
+      writeEpochs.set(id, (writeEpochs.get(id) ?? 0) + 1)
+      reads.delete(id)
+      const prefix = `${id}:`
+      for (const key of actionRequests.keys()) {
+        if (key.startsWith(prefix)) actionRequests.delete(key)
+      }
+      set(state => {
+        if (!(id in state.bySession)) return state
+        const { [id]: _, ...bySession } = state.bySession
+        return { bySession }
+      })
+    },
+    reset: () => {
+      storeEpoch += 1
+      reads.clear()
+      readEpochs.clear()
+      writeEpochs.clear()
+      actionRequests.clear()
+      set({ bySession: {} })
     },
   }
 })

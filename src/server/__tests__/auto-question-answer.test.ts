@@ -387,4 +387,38 @@ describe('automatic AskUserQuestion answers', () => {
       selectionSource: 'automatic',
     })
   })
+
+  it('does not re-emit control_request frames when automatic answering is disabled and no countdown was published', async () => {
+    await fs.writeFile(path.join(configDir, 'settings.json'), JSON.stringify({
+      autoQuestion: { enabled: false, timeoutMinutes: 5 },
+    }))
+    const { service, session, request, callbacks } = createPendingService()
+
+    await (service as any).scheduleAutoQuestionAnswer('session-1', session, 'req-1', request)
+    expect(callbacks).toHaveLength(0)
+
+    service.cancelAutoQuestionAnswer('session-1', 'req-1')
+    expect(callbacks).toHaveLength(0)
+  })
+
+  it('preserves subagent_name when publishing an auto-question deadline update', async () => {
+    await fs.writeFile(path.join(configDir, 'settings.json'), JSON.stringify({
+      autoQuestion: { enabled: true, timeoutMinutes: 5 },
+    }))
+    const { service, session, request, callbacks } = createPendingService()
+    ;(request as any).subagentName = 'researcher'
+
+    await (service as any).scheduleAutoQuestionAnswer('session-1', session, 'req-1', request)
+
+    expect(callbacks.at(-1)).toMatchObject({
+      type: 'control_request',
+      request_id: 'req-1',
+      request: {
+        subtype: 'can_use_tool',
+        tool_name: 'AskUserQuestion',
+        subagent_name: 'researcher',
+        auto_answer_deadline: expect.any(Number),
+      },
+    })
+  })
 })

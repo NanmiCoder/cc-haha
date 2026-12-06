@@ -106,6 +106,8 @@ const EMPTY_DATA: CapabilityMenuData = {
 }
 
 const SAFE_SECURITY = new Set(['verified', 'benign'])
+const AGENT_TEAM_SCOPE_HISTORY_LIMIT = 64
+const DEFAULT_AGENT_TEAM_SCOPE_KEY = '__default__'
 
 function isPermanentBrowserUseError(error: unknown): boolean {
   const status =
@@ -152,6 +154,31 @@ export function useCapabilityMenu(options: {
   lean?: boolean
   antigravity?: boolean
   /**
+   * Default Agent Team to armed for fresh new-session drafts (EmptySession or
+   * 0-message ActiveSession) when `agentTeamDefaultEligible && agentTeamsEnabled && !lean`.
+   * Ignored once the user manually toggles or disarms Agent Team within the current scope.
+   */
+  defaultAgentTeamArmed?: boolean
+  /**
+   * Whether the current surface/session is eligible for default auto-arming
+   * (e.g. `true` on EmptySession or 0-message ActiveSession, `false` once messages
+   * exist or before session metadata loads). Kept separate from `defaultAgentTeamArmed`
+   * so async session hydration never resets an explicit prefill override on a blank draft.
+   */
+  agentTeamDefaultEligible?: boolean
+  /**
+   * Identifies which draft/session owns the current Agent Team choice so reused
+   * composers (tab switches in ChatInput, project switches on blank EmptySession)
+   * keep per-scope manual overrides isolated.
+   */
+  agentTeamScopeKey?: string
+  /**
+   * Whether the current composer has no unsent user content. When true, a
+   * global change to `defaultAgentTeamArmed` clears any stale manual override
+   * on the blank draft so the new Settings choice takes effect immediately.
+   */
+  agentTeamDraftEmpty?: boolean
+  /**
    * Shows the Agent mode row. Without `onChange` the row is the read-only
    * record of a session's fixed mode.
    */
@@ -164,18 +191,45 @@ export function useCapabilityMenu(options: {
   onAction: (action: CapabilityAction) => void
   /** Agent Team is armed for the next message. */
   agentTeamArmed: boolean
-  disarmAgentTeam(): void
+  disarmAgentTeam(scopeKey?: string): void
+  /** Explicitly apply a transferred armed/disarmed choice to the current (or specified) scope. */
+  setAgentTeamArmed(armed: boolean, scopeKey?: string): void
+  /** Move any manual Agent Team override when an empty session is replaced by a new ID. */
+  transferAgentTeamScope(fromKey: string, toKey: string): void
   agentTeamsNotice: AgentTeamsNotice
   computerUseConsent: ComputerUseConsent
   browserUseConsent: BrowserUseConsent
   browserUse: BrowserUseComposerState
 } {
-  const { open, cwd, references, handlers, lean = false, antigravity = false, agentProfile } = options
+  const {
+    open,
+    cwd,
+    references,
+    handlers,
+    lean = false,
+    antigravity = false,
+    defaultAgentTeamArmed = false,
+    agentTeamDefaultEligible = true,
+    agentTeamScopeKey = DEFAULT_AGENT_TEAM_SCOPE_KEY,
+    agentTeamDraftEmpty = false,
+    agentProfile,
+  } = options
   const t = useTranslation()
   const [data, setData] = useState<CapabilityMenuData>(EMPTY_DATA)
   const [popularSkills, setPopularSkills] = useState<NormalizedSkill[]>([])
   const [recentSkillIds, setRecentSkillIds] = useState<string[]>([])
-  const [armed, setArmed] = useState(false)
+  const agentTeamsEnabled = useSettingsStore(state => state.agentTeamsEnabled)
+  // Antigravity runs multi-agent swarms natively via `/swarm` without relying
+  // on Claude Code's experimental Agent Teams flag for manual arming.
+  const agentTeamAvailable = antigravity || agentTeamsEnabled
+  // Auto-arming requires `agentTeamsEnabled` as well so runtime behavior stays
+  // strictly aligned with Settings hiding the sub-toggle when Agent Teams is off.
+  const effectiveDefaultArmed = Boolean(defaultAgentTeamArmed) && Boolean(agentTeamDefaultEligible) && agentTeamsEnabled && agentTeamAvailable && !lean
+  const [armed, setArmed] = useState(() => effectiveDefaultArmed)
+  const userOverrodeAgentTeamRef = useRef(false)
+  const scopeStateByKeyRef = useRef(new Map<string, { armed: boolean, overridden: boolean }>())
+  const currentScopeKeyRef = useRef(agentTeamScopeKey)
+  const prevDefaultArmedPropRef = useRef(Boolean(defaultAgentTeamArmed))
   const [browserArmed, setBrowserArmed] = useState(false)
   const [consent, setConsent] = useState<{ open: boolean, loading: boolean }>({ open: false, loading: false })
   const [browserConsent, setBrowserConsent] = useState<{ open: boolean, loading: boolean }>({ open: false, loading: false })
@@ -193,12 +247,68 @@ export function useCapabilityMenu(options: {
   const remoteHostName = isRemoteMode
     ? (serverHostInfo?.hostname || t('serverConnection.remoteHostFallback'))
     : undefined
-  const agentTeamsEnabled = useSettingsStore(state => state.agentTeamsEnabled)
   const installingSkillIds = useMarketStore(state => state.installingIds)
-  // Antigravity runs multi-agent swarms natively via `/swarm` without relying
-  // on Claude Code's experimental Agent Teams flag in Settings.
-  const agentTeamAvailable = antigravity || agentTeamsEnabled
   const agentTeamArmed = armed && agentTeamAvailable && !lean
+
+  const saveAgentTeamScopeOverride = (key: string, nextArmed: boolean) => {
+    const map = scopeStateByKeyRef.current
+    map.delete(key)
+    map.set(key, { armed: nextArmed, overridden: true })
+    while (map.size > AGENT_TEAM_SCOPE_HISTORY_LIMIT) {
+      const oldest = map.keys().next()
+      if (oldest.done) break
+      map.delete(oldest.value)
+    }
+  }
+
+  const applyManualAgentTeamChoice = (nextArmed: boolean, scopeKey?: string) => {
+    const targetKey = typeof scopeKey === 'string' ? scopeKey : currentScopeKeyRef.current
+    saveAgentTeamScopeOverride(targetKey, nextArmed)
+    if (targetKey === currentScopeKeyRef.current) {
+      userOverrodeAgentTeamRef.current = true
+      setArmed(nextArmed)
+    }
+  }
+
+  const transferAgentTeamScope = (fromKey: string, toKey: string) => {
+    if (!fromKey || !toKey || fromKey === toKey) return
+    const saved = scopeStateByKeyRef.current.get(fromKey)
+    scopeStateByKeyRef.current.delete(fromKey)
+    if (saved?.overridden) {
+      saveAgentTeamScopeOverride(toKey, saved.armed)
+    }
+  }
+
+  useEffect(() => {
+    const scopeChanged = currentScopeKeyRef.current !== agentTeamScopeKey
+    const defaultProp = Boolean(defaultAgentTeamArmed)
+    const defaultPropChanged = prevDefaultArmedPropRef.current !== defaultProp
+    currentScopeKeyRef.current = agentTeamScopeKey
+    prevDefaultArmedPropRef.current = defaultProp
+
+    if (scopeChanged) {
+      const saved = scopeStateByKeyRef.current.get(agentTeamScopeKey)
+      if (saved?.overridden) {
+        userOverrodeAgentTeamRef.current = true
+        setArmed(saved.armed)
+      } else {
+        userOverrodeAgentTeamRef.current = false
+        setArmed(effectiveDefaultArmed)
+      }
+      return
+    }
+
+    if (defaultPropChanged && agentTeamDraftEmpty && agentTeamDefaultEligible) {
+      userOverrodeAgentTeamRef.current = false
+      scopeStateByKeyRef.current.delete(agentTeamScopeKey)
+      setArmed(effectiveDefaultArmed)
+      return
+    }
+
+    if (!userOverrodeAgentTeamRef.current) {
+      setArmed(effectiveDefaultArmed)
+    }
+  }, [agentTeamScopeKey, defaultAgentTeamArmed, agentTeamDefaultEligible, effectiveDefaultArmed, agentTeamDraftEmpty])
   const browserUseAvailable = !browserUseUnavailable && Boolean(browserUseConfig?.enabled) && !lean
   const browserUseArmed = browserArmed && browserUseAvailable
   const profileValue = agentProfile?.value
@@ -375,14 +485,14 @@ export function useCapabilityMenu(options: {
           handlers.onClose()
           return
         }
-        setArmed(previous => !previous)
+        applyManualAgentTeamChoice(!armed)
         return
       case 'setAgentProfile':
         if (!agentProfile?.onChange || action.profile === agentProfile.value) return
         // Lean has no Agent Teams: the draft drops the arming now, so
         // switching back to Standard does not bring it back unannounced.
-        if (action.profile === 'lean' && armed) {
-          setArmed(false)
+        if (action.profile === 'lean' && agentTeamArmed) {
+          applyManualAgentTeamChoice(false)
           useUIStore.getState().addToast({ type: 'info', message: t('agentProfile.teamReset') })
         }
         if (action.profile === 'lean' && browserArmed) {
@@ -440,7 +550,7 @@ export function useCapabilityMenu(options: {
     onConfirm: ({ dontRemind }) => {
       if (dontRemind) dismissAgentTeamsNotice()
       setAgentTeamsNoticeOpen(false)
-      setArmed(true)
+      applyManualAgentTeamChoice(true)
     },
   }
 
@@ -519,7 +629,10 @@ export function useCapabilityMenu(options: {
     })).filter(section => section.items.length > 0) : sections,
     onAction,
     agentTeamArmed,
-    disarmAgentTeam: () => setArmed(false),
+    disarmAgentTeam: (scopeKey?: string) => applyManualAgentTeamChoice(false, typeof scopeKey === 'string' ? scopeKey : undefined),
+    setAgentTeamArmed: (nextArmed: boolean, scopeKey?: string) =>
+      applyManualAgentTeamChoice(nextArmed, typeof scopeKey === 'string' ? scopeKey : undefined),
+    transferAgentTeamScope,
     agentTeamsNotice,
     computerUseConsent,
     browserUseConsent,

@@ -4,6 +4,7 @@ import { create } from 'zustand'
 import { modelsApi } from '../api/models'
 import { providersApi } from '../api/providers'
 import { useChatStore } from './chatStore'
+import { isMagpieProvider, useMagpieStore } from './magpieStore'
 import { useSessionRuntimeStore } from './sessionRuntimeStore'
 import { useSettingsStore } from './settingsStore'
 import {
@@ -76,6 +77,7 @@ type ProviderStore = {
   error: string | null
 
   fetchProviders: () => Promise<void>
+  syncExternalChanges: () => Promise<boolean>
   setOfficialCatalog: (providerId: string, models: ModelInfo[]) => void
   fetchOfficialCatalog: (providerId: string, options?: { forceRefresh?: boolean }) => Promise<ModelInfo[]>
   clearOfficialCatalog: (providerId: string) => void
@@ -156,11 +158,28 @@ function mergeSavedOrderIntoProviderOrder(providerOrder: string[], savedOrder: s
 }
 
 function providerModelIds(provider: SavedProvider): Set<string> {
-  return new Set(
+  const ids = new Set(
     (Object.keys(provider.models) as Array<keyof SavedProvider['models']>)
       .map((slot) => resolveProviderSlotModelId(provider, slot))
       .filter(Boolean),
   )
+  if (isMagpieProvider(provider)) {
+    for (const [rawId, contextWindow] of Object.entries(provider.modelContextWindows ?? {})) {
+      if (!rawId) continue
+      ids.add(rawId)
+      if (/claude/i.test(rawId) && contextWindow >= 1_000_000) {
+        ids.add(`${rawId}[1m]`)
+      }
+    }
+    for (const rawId of Object.keys(provider.modelMaxOutputTokens ?? {})) {
+      if (rawId) ids.add(rawId)
+    }
+    for (const model of useMagpieStore.getState().state?.models ?? []) {
+      if (model.id) ids.add(model.id)
+      if (model.runtimeId) ids.add(model.runtimeId)
+    }
+  }
+  return ids
 }
 
 function resolveRuntimeRefreshSelection(
@@ -171,9 +190,16 @@ function resolveRuntimeRefreshSelection(
   if (currentSelection?.providerId === provider.id) {
     const modelIds = providerModelIds(provider)
     const modelId = resolveProviderRuntimeModelId(provider, currentSelection.modelId)
+    // Magpie serves a dynamic /v1/models catalog beyond the four slot mappings.
+    // While the live catalog has not been fetched yet (e.g. cold start), keep
+    // any non-empty Magpie modelId rather than resetting it back to `main`.
+    const preserveUnloadedMagpieModel =
+      isMagpieProvider(provider) &&
+      Boolean(modelId) &&
+      !useMagpieStore.getState().state?.models
     return {
       providerId: provider.id,
-      modelId: modelIds.has(modelId)
+      modelId: modelIds.has(modelId) || preserveUnloadedMagpieModel
         ? modelId
         : resolveProviderSlotModelId(provider, 'main'),
       ...(currentSelection.effortLevel ? { effortLevel: currentSelection.effortLevel } : {}),
@@ -220,6 +246,7 @@ function refreshSessionsForProvider(provider: SavedProvider, activeId: string | 
 
 let inFlightAntigravityDiscovery: Promise<AntigravityStatus | undefined> | null = null
 let inFlightAntigravityUpdateCheck: Promise<AntigravityUpdateCheckResult | null> | null = null
+let inFlightExternalSync: Promise<boolean> | null = null
 const inFlightOfficialCatalogs = new Map<string, Promise<ModelInfo[]>>()
 const officialCatalogVersions = new Map<string, number>()
 
@@ -313,6 +340,61 @@ export const useProviderStore = create<ProviderStore>((set, get) => ({
         error: err instanceof Error ? err.message : String(err),
       })
     }
+  },
+
+  syncExternalChanges: async () => {
+    if (inFlightExternalSync) return inFlightExternalSync
+    inFlightExternalSync = (async () => {
+      try {
+        if (typeof providersApi.list !== 'function') return false
+        const prev = get()
+        const response = await providersApi.list()
+        if (!response || !Array.isArray(response.providers)) return false
+        const { providers, activeId, providerOrder, deepSeekAccountModels, antigravity } = response
+        const nextOrder = normalizeProviderOrder(providerOrder, providers)
+        const prevActive = prev.providers.find((provider) => provider.id === prev.activeId)
+        const nextActive = providers.find((provider) => provider.id === activeId)
+        const changed =
+          prev.activeId !== activeId ||
+          prevActive?.models.main !== nextActive?.models.main ||
+          prevActive?.baseUrl !== nextActive?.baseUrl ||
+          prev.providers.length !== providers.length ||
+          prev.providers.some((provider, index) => {
+            const other = providers[index]
+            return (
+              !other ||
+              other.id !== provider.id ||
+              other.models.main !== provider.models.main ||
+              other.baseUrl !== provider.baseUrl
+            )
+          })
+        const hydratedAntigravity = hydrateAntigravityWithCache(antigravity)
+        const shouldUpdateAntigravity = get().antigravity === prev.antigravity && hydratedAntigravity !== undefined
+        set({
+          providers,
+          providerOrder: nextOrder,
+          activeId,
+          ...(deepSeekAccountModels && { deepSeekAccountModels }),
+          ...(shouldUpdateAntigravity ? { antigravity: hydratedAntigravity } : {}),
+          hasLoadedProviders: true,
+        })
+        if (changed) {
+          const settingsStore = useSettingsStore.getState()
+          if (typeof settingsStore.refreshModelState === 'function') {
+            await settingsStore.refreshModelState()
+          }
+          if (providers.some(isMagpieProvider)) {
+            void useMagpieStore.getState().refresh()
+          }
+        }
+        return changed
+      } catch {
+        return false
+      } finally {
+        inFlightExternalSync = null
+      }
+    })()
+    return inFlightExternalSync
   },
 
   setOfficialCatalog: (providerId, models) => {

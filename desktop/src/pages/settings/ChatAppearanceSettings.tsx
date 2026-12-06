@@ -10,6 +10,10 @@ import {
 import { MarkdownRenderer } from '@/components/markdown/MarkdownRenderer'
 import { useTranslation } from '@/i18n'
 import { getChatAppearanceStyle, type ChatAppearance } from '@/lib/chatAppearance'
+import {
+  type ActivityDisplayMode,
+  useActivityDisplayModeStore,
+} from '@/stores/activityDisplayModeStore'
 import { useChatAppearanceStore } from '@/stores/chatAppearanceStore'
 import {
   type SelectionMenuPlacement,
@@ -20,6 +24,7 @@ export function ChatAppearanceSettings() {
   const t = useTranslation()
   const { appearance, setAppearance, resetAppearance } = useChatAppearanceStore()
   const { placement, setPlacement } = useSelectionMenuPlacementStore()
+  const { mode: activityDisplayMode, setMode: setActivityDisplayMode } = useActivityDisplayModeStore()
   const sizeId = useId()
   const previewId = useId()
 
@@ -91,6 +96,21 @@ export function ChatAppearanceSettings() {
             items={[
               { value: 'auto', label: t('settings.chatAppearance.selectionMenuPlacementAuto') },
               { value: 'above', label: t('settings.chatAppearance.selectionMenuPlacementAbove') },
+            ]}
+          />
+        </SettingsRow>
+        <SettingsRow
+          title={t('settings.chatAppearance.activityDisplayMode')}
+          description={t('settings.chatAppearance.activityDisplayModeHint')}
+        >
+          <SegmentedControl<ActivityDisplayMode>
+            label={t('settings.chatAppearance.activityDisplayMode')}
+            size="sm"
+            value={activityDisplayMode}
+            onChange={setActivityDisplayMode}
+            items={[
+              { value: 'compact', label: t('settings.chatAppearance.activityDisplayModeCompact') },
+              { value: 'detailed', label: t('settings.chatAppearance.activityDisplayModeDetailed') },
             ]}
           />
         </SettingsRow>

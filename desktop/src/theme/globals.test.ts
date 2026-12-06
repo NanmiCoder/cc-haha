@@ -538,9 +538,15 @@ describe('desktop window drag', () => {
       '@keyframes sidebar-expanded-band-enter',
       '@keyframes sidebar-rail-enter',
       '@keyframes sidebar-rail-exit',
+      '@keyframes sidebar-expanded-exit-right',
+      '@keyframes sidebar-expanded-band-enter-right',
+      '@keyframes sidebar-rail-enter-right',
+      '@keyframes sidebar-rail-exit-right',
     ]) {
       expect(normalizedCss).toContain(keyframe)
     }
+    expect(normalizedCss).toContain('.sidebar-shell[data-position="right"] .sidebar-resize-handle {\n  left: 0;\n  right: auto;\n}')
+    expect(normalizedCss).toContain('.sidebar-shell[data-position="right"] .sidebar-layer {\n  left: auto;\n  right: 0;\n}')
   })
 })
 
@@ -825,6 +831,18 @@ describe('V6C Calm Liquid Glass contract', () => {
     expect(normalizedCss).toContain('.codex-work-row {')
     expect(normalizedCss).toContain('.thinking-cursor {')
     expect(normalizedCss).toContain('.turn-status-shimmer {')
+    // Non-overflowing / un-scrolled edge-fade containers must drop the mask
+    // completely so short output text keeps crisp rendering without washing out (#2084).
+    const scrollEdgeNone = getThemeBlock('.scroll-edge-fade[data-fade-top="false"][data-fade-bottom="false"]')
+    expect(scrollEdgeNone).toContain('-webkit-mask-image: none;')
+    expect(scrollEdgeNone).toContain('mask-image: none;')
+    const codexEdgeNone = getThemeBlock('.codex-edge-fade[data-fade-top="false"][data-fade-bottom="false"]')
+    expect(codexEdgeNone).toContain('-webkit-mask-image: none;')
+    expect(codexEdgeNone).toContain('mask-image: none;')
+    expect(getThemeBlock('.scroll-edge-fade[data-fade-top="false"]')).toContain('--scroll-edge-fade-top-color: #000000;')
+    expect(getThemeBlock('.scroll-edge-fade[data-fade-bottom="false"]')).toContain('--scroll-edge-fade-bottom-color: #000000;')
+    expect(getThemeBlock('.codex-edge-fade[data-fade-top="false"]')).toContain('--edge-fade-top-color: #000000;')
+    expect(getThemeBlock('.codex-edge-fade[data-fade-bottom="false"]')).toContain('--edge-fade-bottom-color: #000000;')
   })
 
   it('reads on cool paper while <html> keeps the pre-paint ground', () => {

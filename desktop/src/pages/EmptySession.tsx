@@ -68,6 +68,7 @@ import {
   type ComposerEngine,
 } from '../lib/antigravityPreferences'
 import { isDesktopRuntime } from '../lib/desktopRuntime'
+import { isTouchH5Document } from '../lib/touchH5'
 import { getSessionBrowsablePath } from '../lib/sessionWorkspace'
 import {
   normalizeRuntimeSelection,
@@ -111,12 +112,18 @@ import { AgentTeamChip } from '@/components/chat/AgentTeamChip'
 import { ComputerUseEnableDialog } from '@/components/computer-use/ComputerUseEnableDialog'
 import { BrowserUseEnableDialog, BrowserUseTargetPill } from '@/components/browser-use/BrowserUseEnableDialog'
 import { AgentTeamsCostDialog } from '@/components/agentTeams/AgentTeamsCostDialog'
-import { withAgentTeamRequest, withAntigravitySwarmRequest } from '@/lib/agentTeamRequest'
+import {
+  isAntigravitySwarmRequest,
+  isLeadingSlashCommand,
+  withAgentTeamRequest,
+  withAntigravitySwarmRequest,
+} from '@/lib/agentTeamRequest'
 import { withBrowserUseRequest } from '@/lib/browserUseRequest'
 import { executeFastSlashCommand } from '@/lib/fastModeCommand'
 import { recordRecentSkills } from '@/lib/recentSkills'
 import { formatBytes } from '@/lib/formatBytes'
 import { checkUserMessageBudget } from '@/lib/userMessageBudget'
+import { primeCompletionSound } from '@/lib/completionSound'
 import type { AttachmentRef, UIAttachment } from '../types/chat'
 import type { AntigravityStatus, SavedProvider } from '../types/provider'
 import type { RuntimeSelection } from '../types/runtime'
@@ -273,6 +280,8 @@ type EmptySessionProps = {
 export function EmptySession({ initialWorkDir = '', visible = true, draftRevision }: EmptySessionProps = {}) {
   const t = useTranslation()
   const leanModeEnabled = useSettingsStore((state) => state.leanModeEnabled)
+  const agentTeamsEnabled = useSettingsStore((state) => state.agentTeamsEnabled)
+  const agentTeamsDefaultForNewSessions = useSettingsStore((state) => state.agentTeamsDefaultForNewSessions)
   const [selectedAgentProfile, setAgentProfile] = useState<AgentProfile>('standard')
   const agentProfile = leanModeEnabled ? selectedAgentProfile : 'standard'
   useEffect(() => {
@@ -305,9 +314,15 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
   // its seed. Follow it in place: a remount would drop the mode and permission
   // picked here. Our own folder picks write the same value back, a no-op.
   const [followedWorkDir, setFollowedWorkDir] = useState(initialWorkDir)
+  const [draftScopeNonce, setDraftScopeNonce] = useState(0)
   if (draftRevision !== undefined && followedWorkDir !== initialWorkDir) {
     setFollowedWorkDir(initialWorkDir)
-    if (initialWorkDir !== workDir) applyWorkDir(initialWorkDir)
+    if (initialWorkDir !== workDir) {
+      applyWorkDir(initialWorkDir)
+      // An external "New session" move to another project starts a fresh blank
+      // draft, so clear any per-draft Agent Team disarm carried from the prior project.
+      setDraftScopeNonce((nonce) => nonce + 1)
+    }
   }
   const [attachments, setAttachments] = useState<Attachment[]>([])
   const [plusMenuOpen, setPlusMenuOpen] = useState(false)
@@ -330,6 +345,12 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
   const slashCommandsProviderId = slashCommandState.providerId
   const [agentSlashCommands, setAgentSlashCommands] = useState<SlashCommandOption[]>([])
   const composerRef = useRef<MentionComposerHandle>(null)
+  // Touch-H5 raises the soft keyboard when the composer regains focus; a model
+  // pick there should close the sheet and leave the keyboard alone.
+  const focusComposerAfterModelSelect = useCallback(() => {
+    if (!visible || isSubmitting || isTouchH5Document()) return
+    composerRef.current?.focus()
+  }, [isSubmitting, visible])
   const materializingRef = useRef<{
     revision: number | undefined
     promise: Promise<{ sessionId: string, ownedDraft: boolean } | null>
@@ -338,6 +359,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
   const runSubmittingRef = useRef(false)
   const draftComposerRef = useRef({ input, attachments, mentions })
   draftComposerRef.current = { input, attachments, mentions }
+  const draftAgentTeamRef = useRef({ armed: false, isLean: false })
   const workspaceRequestAttemptRef = useRef(new Map<number, number>())
   const [materializationAttempt, setMaterializationAttempt] = useState(0)
   const composerContainerRef = useRef<HTMLDivElement>(null)
@@ -778,6 +800,19 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
     const ownsDraft = () => mounted.current && useUIStore.getState().newSessionDraft?.revision === submittedDraft?.revision
 
     try {
+      // Pick up external providers.json changes (for example Magpie Connect,
+      // model switch, or Disconnect) before checking credentials and resolving
+      // the default provider for this new session.
+      if (!isAntigravity && !explicitDraftSelection) {
+        await useProviderStore.getState().syncExternalChanges?.()
+      }
+      const latestProviderState = useProviderStore.getState()
+      const latestSettingsState = useSettingsStore.getState()
+      const resolvedActiveProviderId = latestProviderState.activeId
+      const resolvedProviders = latestProviderState.providers
+      const resolvedActiveProviderName = latestSettingsState.activeProviderName
+      const resolvedCurrentModel = latestSettingsState.currentModel
+
       // A model picked in this draft runs on its own provider, whatever the
       // global default is, so that provider's credentials are the ones to check.
       // Without a pick the server keeps judging the global default.
@@ -827,11 +862,11 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
       }
       if (!authStatus.hasAuth) {
         const providerName = resolveProviderName(
-          explicitDraftSelection ? explicitDraftSelection.providerId : activeProviderId,
-          providers,
+          explicitDraftSelection ? explicitDraftSelection.providerId : resolvedActiveProviderId,
+          resolvedProviders,
           t,
         )
-        const modelName = explicitDraftSelection?.modelId ?? currentModel?.name ?? currentModel?.id
+        const modelName = explicitDraftSelection?.modelId ?? resolvedCurrentModel?.name ?? resolvedCurrentModel?.id
         addToast({
           type: 'warning',
           message: modelName
@@ -846,15 +881,15 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
       const defaultActiveProviderSelection = explicitDraftSelection
         ? null
         : resolveActiveProviderRuntimeSelection(
-          activeProviderId,
-          activeProviderName,
-          providers,
-          currentModel?.id,
+          resolvedActiveProviderId,
+          resolvedActiveProviderName,
+          resolvedProviders,
+          resolvedCurrentModel?.id,
         )
       // The DeepSeek account provider is built in, so it is not in the saved
       // list, but it resolves effort exactly like a saved DeepSeek provider.
       const activeCustomProvider = defaultActiveProviderSelection
-        ? providers.find((provider) => provider.id === defaultActiveProviderSelection.providerId) ??
+        ? resolvedProviders.find((provider) => provider.id === defaultActiveProviderSelection.providerId) ??
           (defaultActiveProviderSelection.providerId === DEEPSEEK_ACCOUNT_PROVIDER_ID
             ? buildDeepSeekAccountProvider()
             : undefined)
@@ -876,11 +911,11 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
           : defaultActiveProviderSelection
       const claudeOAuthRuntimeSelection = !explicitDraftSelection &&
         authStatus.source === 'claude-oauth' &&
-        activeProviderId === null &&
-        currentModel?.id
+        resolvedActiveProviderId === null &&
+        resolvedCurrentModel?.id
         ? {
             providerId: null,
-            modelId: currentModel.id,
+            modelId: resolvedCurrentModel.id,
             effortLevel,
           }
         : undefined
@@ -1059,8 +1094,11 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
     // serialized from the live document; the bubble keeps the pill text.
     // Agent Team / Browser Use armed in the + menu: the model gets the
     // instruction block, the bubble keeps what the user typed plus the chip.
+    // Never wrap leading slash commands (`/clear`, `/init`, `/plan`, etc.) so
+    // server/CLI/Antigravity command dispatch still sees the command verbatim.
+    const isSlashCommandInput = isLeadingSlashCommand(serializedText)
     const sendAsBrowserUse = capabilityMenu.browserUse.armed
-    const sendAsTeam = capabilityMenu.agentTeamArmed
+    const sendAsTeam = capabilityMenu.agentTeamArmed && !isSlashCommandInput
     const contentWithBrowser = sendAsBrowserUse
       ? withBrowserUseRequest(serializedText, capabilityMenu.browserUse.preferredTarget)
       : serializedText
@@ -1079,6 +1117,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
       })
       return
     }
+    primeCompletionSound()
     setIsSubmitting(true)
     runSubmittingRef.current = true
     setMaterializationAttempt((attempt) => attempt + 1)
@@ -1096,8 +1135,19 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
         useSessionStore.getState().setActiveSession(activeTab?.type === 'session' ? activeTab.sessionId : null)
       }
       connectToSession(sessionId)
-      if (serializedText || attachmentPayload.length > 0) {
+      const sentFirstMessage = Boolean(serializedText || attachmentPayload.length > 0)
+      if (sentFirstMessage) {
         sendMessage(sessionId, contentForModel, attachmentPayload, { displayContent: text })
+      } else {
+        const expectedDefaultTeamArmed =
+          agentTeamsEnabled && agentTeamsDefaultForNewSessions && !isLean
+        if (capabilityMenu.agentTeamArmed !== expectedDefaultTeamArmed) {
+          useChatStore.getState().queueComposerPrefill(sessionId, {
+            text: '',
+            mode: 'replace',
+            agentTeamArmed: capabilityMenu.agentTeamArmed,
+          })
+        }
       }
       if (text) {
         const createdSession = useSessionStore.getState().sessions.find((session) => session.id === sessionId)
@@ -1113,7 +1163,12 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
         promptHistory.resetHistory()
       }
       recordRecentSkills(mentions.flatMap(mention => mention.kind === 'skill' && mention.id ? [mention.id] : []))
-      if (sendAsTeam) capabilityMenu.disarmAgentTeam()
+      const shouldDisarmTeam = sendAsTeam || (
+        capabilityMenu.agentTeamArmed &&
+        isAntigravity &&
+        isAntigravitySwarmRequest(serializedText)
+      )
+      if (shouldDisarmTeam && sentFirstMessage) capabilityMenu.disarmAgentTeam()
       if (sendAsBrowserUse) capabilityMenu.browserUse.disarm()
       setInput('')
       setMentions([])
@@ -1165,13 +1220,23 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
         useTabStore.getState().openTab(sessionId, t('sidebar.newSession'))
         if (activeTabId !== request.originatingTabId && activeTabId !== sessionId) useTabStore.getState().setActiveTab(activeTabId)
         connectToSession(sessionId)
-        // The editor stays usable during creation; carry its latest content.
+        // The editor stays usable during creation; carry its latest content and any explicit team override.
         const { input: draftText, attachments: draftAttachments, mentions: draftMentions } = draftComposerRef.current
-        if (!runAlreadySubmitting && (draftText || draftAttachments.length > 0 || draftMentions.length > 0)) {
+        const latestSettings = useSettingsStore.getState()
+        const expectedDefaultTeamArmed =
+          latestSettings.agentTeamsEnabled &&
+          latestSettings.agentTeamsDefaultForNewSessions &&
+          !draftAgentTeamRef.current.isLean
+        const carriedAgentTeamArmed =
+          draftAgentTeamRef.current.armed !== expectedDefaultTeamArmed
+            ? draftAgentTeamRef.current.armed
+            : undefined
+        if (!runAlreadySubmitting && (draftText || draftAttachments.length > 0 || draftMentions.length > 0 || carriedAgentTeamArmed !== undefined)) {
           useChatStore.getState().queueComposerPrefill(sessionId, {
             text: draftText,
             attachments: draftAttachments.map(toUIAttachment),
             mentions: draftMentions,
+            ...(carriedAgentTeamArmed !== undefined ? { agentTeamArmed: carriedAgentTeamArmed } : {}),
             mode: 'replace',
           })
         }
@@ -1547,6 +1612,9 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
     references: composerReferences,
     lean: isLean,
     antigravity: isAntigravity,
+    defaultAgentTeamArmed: agentTeamsDefaultForNewSessions,
+    agentTeamScopeKey: `empty:${draftRevision ?? 'standalone'}:${draftScopeNonce}`,
+    agentTeamDraftEmpty: !hasUnsentContent,
     // While the conversation is being created the mode is fixed, as it will be after.
     agentProfile: leanModeEnabled && !isMobileComposer && !isAntigravity
       ? { value: agentProfile, onChange: isSubmitting ? undefined : changeAgentProfile }
@@ -1581,6 +1649,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
       onClose: () => setPlusMenuOpen(false),
     },
   })
+  draftAgentTeamRef.current = { armed: capabilityMenu.agentTeamArmed, isLean }
 
   const handleEngineChange = (nextEngine: ComposerEngine) => {
     if (nextEngine === engine || isSubmitting) return
@@ -1913,7 +1982,18 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
                 {leanModeEnabled && isMobileComposer && !isAntigravity && <AgentProfileControl
                   ref={agentProfileRef}
                   value={agentProfile}
-                  onChange={changeAgentProfile}
+                  onChange={(profile) => {
+                    if (profile === 'lean') {
+                      if (capabilityMenu.agentTeamArmed) {
+                        capabilityMenu.disarmAgentTeam()
+                        addToast({ type: 'info', message: t('agentProfile.teamReset') })
+                      }
+                      if (capabilityMenu.browserUse.armed) {
+                        capabilityMenu.browserUse.disarm()
+                      }
+                    }
+                    changeAgentProfile(profile)
+                  }}
                   disabled={isSubmitting}
                 />}
                 {!isMobileComposer ? permissionSelector : null}
@@ -1923,6 +2003,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
                   lockedProviderId={isAntigravity ? ANTIGRAVITY_ACP_PROVIDER_ID : undefined}
                   disabled={isSubmitting}
                   compact={isMobileComposer}
+                  onSelectComplete={focusComposerAfterModelSelect}
                 />
                 <VoiceInputButton dictation={dictation} blocked={isSubmitting} mobile={isMobileComposer} />
                 <Button

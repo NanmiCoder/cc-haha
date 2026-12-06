@@ -462,6 +462,34 @@ export function hasTeammatesRequiringShutdown(state: AppState): boolean {
   return false
 }
 
+export function hasRunningBackgroundAgentTasks(state: AppState): boolean {
+  return getRunningTasks(state).some(
+    t =>
+      (t.type === 'local_agent' || t.type === 'local_workflow') &&
+      isBackgroundTask(t),
+  )
+}
+
+export function hasPendingBackgroundAgentNotifications(state: AppState): boolean {
+  return Object.values(state.tasks ?? {}).some(t => {
+    if (t.type !== 'local_agent' && t.type !== 'local_workflow') {
+      return false
+    }
+    if (t.ownerAgentId) {
+      return false
+    }
+    if ('isBackgrounded' in t && t.isBackgrounded === false) {
+      return false
+    }
+    return (
+      t.status !== 'running' &&
+      t.status !== 'pending' &&
+      t.status !== 'paused' &&
+      t.notified === false
+    )
+  })
+}
+
 export function createShutdownTeamPrompt(): QueuedCommand {
   return {
     mode: 'prompt',
@@ -2803,12 +2831,8 @@ function runHeadlessStreaming(
                 const currentState = getAppState()
                 if (
                   !suppressBackgroundTaskFollowUp &&
-                  getRunningTasks(currentState).some(
-                    t =>
-                      (t.type === 'local_agent' ||
-                        t.type === 'local_workflow') &&
-                      isBackgroundTask(t),
-                  )
+                  (hasRunningBackgroundAgentTasks(currentState) ||
+                    hasPendingBackgroundAgentNotifications(currentState))
                 ) {
                   heldBackResult = message
                 } else {
@@ -2875,6 +2899,32 @@ function runHeadlessStreaming(
         }
       }
 
+      const flushHeldBackResult = () => {
+        if (!heldBackResult) return
+        output.enqueue(heldBackResult)
+        heldBackResult = null
+        // Agents settled without a follow-up turn: predict for the finished
+        // user turn now that its result is out.
+        const owedContext = takeOwedSdkSuggestionContext(
+          suggestionState,
+          !!options.promptSuggestions,
+          getLastCacheSafeParams(),
+        )
+        if (owedContext) startPushSuggestion(owedContext)
+        if (suggestionState.pendingSuggestion) {
+          output.enqueue(suggestionState.pendingSuggestion)
+          // Now that the suggestion is actually delivered, record it for acceptance tracking
+          if (suggestionState.pendingLastEmittedEntry) {
+            suggestionState.lastEmitted = {
+              ...suggestionState.pendingLastEmittedEntry,
+              emittedAt: Date.now(),
+            }
+            suggestionState.pendingLastEmittedEntry = null
+          }
+          suggestionState.pendingSuggestion = null
+        }
+      }
+
       // Use a do-while loop to drain commands and then wait for any
       // background agents that are still running. When agents complete,
       // their notifications are enqueued and the loop re-drains.
@@ -2902,14 +2952,21 @@ function runHeadlessStreaming(
           const hasRunningBg = getRunningTasks(state).some(
             t => isBackgroundTask(t) && t.type !== 'in_process_teammate',
           )
+          const hasRunningBgAgents = hasRunningBackgroundAgentTasks(state)
+          const hasPendingBgAgents =
+            hasRunningBgAgents ||
+            (!suppressBackgroundTaskFollowUp &&
+              hasPendingBackgroundAgentNotifications(state))
           const hasMainThreadQueued = peek(isMainThread) !== undefined
           const agentFollowUp = suppressBackgroundTaskFollowUp
             ? undefined
-            : deferredAgentNotifications.takeIfSettled(hasRunningBg || hasMainThreadQueued)
+            : deferredAgentNotifications.takeIfSettled(hasPendingBgAgents || hasMainThreadQueued)
           if (agentFollowUp) {
             enqueue({ mode: 'prompt', value: agentFollowUp, priority: 'later', isMeta: true, origin: { kind: 'task-notification' } })
+          } else if (heldBackResult && !hasPendingBgAgents && !hasMainThreadQueued) {
+            flushHeldBackResult()
           }
-          if (hasRunningBg || hasMainThreadQueued || agentFollowUp) {
+          if (hasRunningBg || hasPendingBgAgents || hasMainThreadQueued || agentFollowUp) {
             waitingForAgents = true
             if (!hasMainThreadQueued && !agentFollowUp) {
               runPhase = 'waiting_for_agents'
@@ -2921,30 +2978,7 @@ function runHeadlessStreaming(
         }
       } while (waitingForAgents)
 
-      if (heldBackResult) {
-        output.enqueue(heldBackResult)
-        heldBackResult = null
-        // Agents settled without a follow-up turn: predict for the finished
-        // user turn now that its result is out.
-        const owedContext = takeOwedSdkSuggestionContext(
-          suggestionState,
-          !!options.promptSuggestions,
-          getLastCacheSafeParams(),
-        )
-        if (owedContext) startPushSuggestion(owedContext)
-        if (suggestionState.pendingSuggestion) {
-          output.enqueue(suggestionState.pendingSuggestion)
-          // Now that the suggestion is actually delivered, record it for acceptance tracking
-          if (suggestionState.pendingLastEmittedEntry) {
-            suggestionState.lastEmitted = {
-              ...suggestionState.pendingLastEmittedEntry,
-              emittedAt: Date.now(),
-            }
-            suggestionState.pendingLastEmittedEntry = null
-          }
-          suggestionState.pendingSuggestion = null
-        }
-      }
+      flushHeldBackResult()
     } catch (error) {
       // Emit error result message before shutting down
       // Write directly to structuredIO to ensure immediate delivery
@@ -3451,6 +3485,8 @@ function runHeadlessStreaming(
           suggestionState.abortController = null
           suggestionState.lastEmitted = null
           suggestionState.pendingSuggestion = null
+          suggestionState.pendingLastEmittedEntry = null
+          suggestionState.deferredUntilAgentsSettle = false
           await recordGoalClearedMessage(clearedMessage)
           sendControlResponseSuccess(message)
         } else if (message.request.subtype === 'end_session') {
@@ -3467,6 +3503,8 @@ function runHeadlessStreaming(
           suggestionState.abortController = null
           suggestionState.lastEmitted = null
           suggestionState.pendingSuggestion = null
+          suggestionState.pendingLastEmittedEntry = null
+          suggestionState.deferredUntilAgentsSettle = false
           sendControlResponseSuccess(message)
           break // exits for-await → falls through to inputClosed=true drain below
         } else if (message.request.subtype === 'initialize') {

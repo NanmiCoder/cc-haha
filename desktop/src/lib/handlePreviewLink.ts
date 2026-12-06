@@ -1,5 +1,6 @@
 import { classifyPreviewLink, type PreviewLinkTarget } from './previewLinkRouter'
 import { shouldOfferStaticHtmlPreview } from './htmlPreviewPolicy'
+import type { FileLinkOpenMode } from './openTargetPreferences'
 
 export type PreviewLinkReveal = { line: number; column?: number }
 
@@ -10,6 +11,10 @@ export type PreviewLinkDeps = {
   /** `reveal` carries the `:42` suffix through to the code view's scroll target. */
   openFilePreview: (sessionId: string, path: string, reveal?: PreviewLinkReveal) => void
   openSystemFile: (path: string) => void
+  /** Reveal a local file in the OS file manager (Finder / File Explorer / File Manager). */
+  revealInFileManager?: (path: string) => void
+  /** Preferred default action for local file links; defaults to `'workspace'`. */
+  fileLinkOpenMode?: FileLinkOpenMode
   openExternal: (url: string) => void
 }
 
@@ -81,9 +86,28 @@ export function filesystemImageUrl(base: string, filePath: string): string {
 /** Returns true if handled (caller should preventDefault). */
 export function handlePreviewLink(href: PreviewLinkTarget, deps: PreviewLinkDeps): boolean {
   const cls = classifyPreviewLink(href)
+  const fileLinkOpenMode = deps.fileLinkOpenMode ?? 'workspace'
   const reveal: PreviewLinkReveal | undefined = cls.line
     ? { line: cls.line, ...(cls.column ? { column: cls.column } : {}) }
     : undefined
+
+  // Local files honor the user's preferred left-click action while keeping
+  // loopback URLs (in-app browser) and remote URLs (external browser) intact.
+  const isLocalFile =
+    cls.kind === 'browser-file'
+    || cls.kind === 'file-preview'
+    || cls.kind === 'system-file'
+  if (isLocalFile && cls.path) {
+    if (fileLinkOpenMode === 'system') {
+      deps.openSystemFile(cls.path)
+      return true
+    }
+    if (fileLinkOpenMode === 'fileManager' && deps.revealInFileManager) {
+      deps.revealInFileManager(cls.path)
+      return true
+    }
+  }
+
   switch (cls.kind) {
     case 'browser-localhost':
       deps.openBrowser(deps.sessionId, cls.url!)

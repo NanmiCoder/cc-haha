@@ -1,5 +1,5 @@
 import { forwardRef, useState, useEffect, useMemo, useRef, type CSSProperties, type ReactNode } from 'react'
-import { AppWindow, Brain, ChevronDown, FolderInput, Palette, RotateCw } from 'lucide-react'
+import { AppWindow, Brain, ChevronDown, ExternalLink, FolderInput, FolderOpen, Palette, PanelLeft, PanelRight, RotateCw, Volume2 } from 'lucide-react'
 import {
   useSettingsStore,
   UI_ZOOM_DEFAULT,
@@ -36,13 +36,15 @@ import { isDarkThemeMode, isLightThemeMode, isMaxConcurrentSubagents } from '../
 import type { ThemeMode, NetworkProxyMode, WebSearchMode, AppMode, ChatSendBehavior, OutputStyleSource, ReasoningEffortLevel } from '../../types/settings'
 import type { Locale } from '../../i18n'
 import { useSessionStore } from '../../stores/sessionStore'
-import { useUIStore } from '../../stores/uiStore'
+import { useUIStore, type SidebarPosition } from '../../stores/uiStore'
 import { useCustomThemeStore } from '../../stores/customThemeStore'
 import { CustomThemeGallery } from '../../features/themeDiy/CustomThemeGallery'
-import { useOpenTargetStore } from '../../stores/openTargetStore'
+import { useOpenTargetStore, type FileLinkOpenMode } from '../../stores/openTargetStore'
 import { isDesktopRuntime } from '../../lib/desktopRuntime'
 import { getDesktopHost } from '../../lib/desktopHost'
 import { getDesktopNotificationPermission, notifyDesktop, getDesktopNotificationPlatform, openDesktopNotificationSettings, requestDesktopNotificationPermission, type DesktopNotificationPermission } from '../../lib/desktopNotifications'
+import { previewCompletionSound } from '../../lib/completionSound'
+import { useCompletionSoundStore } from '../../stores/completionSoundStore'
 import { isValidHttpProxyUrl } from '../settings/shared'
 import { isTouchH5Document } from '../../lib/touchH5'
 import { MODEL_REASONING_EFFORTS } from '../../../../src/shared/modelReasoning'
@@ -107,6 +109,8 @@ export function GeneralSettings() {
     setMaxOutputTokensEscalationMode,
     agentTeamsEnabled,
     setAgentTeamsEnabled,
+    agentTeamsDefaultForNewSessions,
+    setAgentTeamsDefaultForNewSessions,
     maxConcurrentSubagents,
     setMaxConcurrentSubagents,
     permissionMode,
@@ -158,6 +162,10 @@ export function GeneralSettings() {
   const lightTheme = useUIStore((s) => s.lightTheme)
   const darkTheme = useUIStore((s) => s.darkTheme)
   const setFollowSystemTheme = useUIStore((s) => s.setFollowSystemTheme)
+  const sidebarPosition = useUIStore((s) => s.sidebarPosition)
+  const setSidebarPosition = useUIStore((s) => s.setSidebarPosition)
+  const completionSoundEnabled = useCompletionSoundStore((s) => s.enabled)
+  const setCompletionSoundEnabled = useCompletionSoundStore((s) => s.setEnabled)
   const customThemeState = useCustomThemeStore((s) => s.state)
   const openThemeDiyStudio = useCustomThemeStore((s) => s.openStudio)
   const selectCustomTheme = useCustomThemeStore((s) => s.selectCustomTheme)
@@ -184,7 +192,8 @@ export function GeneralSettings() {
   const [promptSuggestionsSaving, setPromptSuggestionsSaving] = useState(false)
   const [autoDreamActionRunning, setAutoDreamActionRunning] = useState(false)
   const [agentTeamsSaving, setAgentTeamsSaving] = useState(false)
-  const [agentTeamsNoticeOpen, setAgentTeamsNoticeOpen] = useState(false)
+  const [agentTeamsDefaultSaving, setAgentTeamsDefaultSaving] = useState(false)
+  const [agentTeamsNoticeTarget, setAgentTeamsNoticeTarget] = useState<'enabled' | 'defaultForNewSessions' | null>(null)
   const [outputEscalationSaving, setOutputEscalationSaving] = useState(false)
   const [subagentLimitInput, setSubagentLimitInput] = useState(String(maxConcurrentSubagents ?? ''))
   const [subagentLimitSaving, setSubagentLimitSaving] = useState(false)
@@ -220,6 +229,8 @@ export function GeneralSettings() {
   const ensureOpenTargets = useOpenTargetStore((s) => s.ensureTargets)
   const editorTargetId = useOpenTargetStore((s) => s.editorTargetId)
   const setEditorTargetId = useOpenTargetStore((s) => s.setEditorTargetId)
+  const fileLinkOpenMode = useOpenTargetStore((s) => s.fileLinkOpenMode)
+  const setFileLinkOpenMode = useOpenTargetStore((s) => s.setFileLinkOpenMode)
   const detectedEditors = useMemo(
     () => openTargets.filter((target) => target.kind === 'ide'),
     [openTargets],
@@ -410,6 +421,34 @@ export function GeneralSettings() {
       description: t('settings.general.chatSendBehaviorModifierDescription'),
     },
   ]
+
+  const FILE_LINK_OPEN_MODE_ITEMS: Array<{
+    value: FileLinkOpenMode
+    label: string
+    description: string
+    icon: ReactNode
+  }> = [
+    {
+      value: 'workspace',
+      label: t('settings.general.fileLinkOpenModeWorkspace'),
+      description: t('settings.general.fileLinkOpenModeWorkspaceDescription'),
+      icon: <PanelRight size={14} strokeWidth={1.75} aria-hidden="true" />,
+    },
+    {
+      value: 'system',
+      label: t('settings.general.fileLinkOpenModeSystem'),
+      description: t('settings.general.fileLinkOpenModeSystemDescription'),
+      icon: <ExternalLink size={14} strokeWidth={1.75} aria-hidden="true" />,
+    },
+    {
+      value: 'fileManager',
+      label: t('settings.general.fileLinkOpenModeFileManager'),
+      description: t('settings.general.fileLinkOpenModeFileManagerDescription'),
+      icon: <FolderOpen size={14} strokeWidth={1.75} aria-hidden="true" />,
+    },
+  ]
+  const selectedFileLinkOpenMode =
+    FILE_LINK_OPEN_MODE_ITEMS.find((item) => item.value === fileLinkOpenMode) ?? FILE_LINK_OPEN_MODE_ITEMS[0]!
 
   const effortLabels: Record<ReasoningEffortLevel, string> = {
     low: t('settings.general.effort.low'),
@@ -699,6 +738,18 @@ export function GeneralSettings() {
       addToast({ type: 'error', message: t('settings.general.agentTeamsSaveFailed') })
     } finally {
       setAgentTeamsSaving(false)
+    }
+  }
+
+  const handleAgentTeamsDefaultChange = async (enabled: boolean) => {
+    if (agentTeamsDefaultSaving) return
+    setAgentTeamsDefaultSaving(true)
+    try {
+      await setAgentTeamsDefaultForNewSessions(enabled)
+    } catch {
+      addToast({ type: 'error', message: t('settings.general.agentTeamsSaveFailed') })
+    } finally {
+      setAgentTeamsDefaultSaving(false)
     }
   }
 
@@ -1038,6 +1089,32 @@ export function GeneralSettings() {
               useCustomThemeStore.getState().syncAppliedOverlay()
             }}
           />
+          {!isTouchH5Document() && (
+            <SettingsRow
+              title={t('settings.general.appearance.sidebarPosition')}
+              description={t('settings.general.appearance.sidebarPositionHint')}
+              data-testid="sidebar-position-setting"
+            >
+              <SegmentedControl<SidebarPosition>
+                label={t('settings.general.appearance.sidebarPosition')}
+                size="sm"
+                value={sidebarPosition}
+                onChange={setSidebarPosition}
+                items={[
+                  {
+                    value: 'left',
+                    label: t('settings.general.appearance.sidebarPositionLeft'),
+                    icon: <PanelLeft size={13} strokeWidth={1.75} aria-hidden="true" />,
+                  },
+                  {
+                    value: 'right',
+                    label: t('settings.general.appearance.sidebarPositionRight'),
+                    icon: <PanelRight size={13} strokeWidth={1.75} aria-hidden="true" />,
+                  },
+                ]}
+              />
+            </SettingsRow>
+          )}
         </SettingsGroup>
       </SettingsSection>
 
@@ -1232,6 +1309,27 @@ export function GeneralSettings() {
               />
             </SettingsRow>
           )}
+          {!isTouchH5Document() && (
+            <SettingsRow
+              title={t('settings.general.fileLinkOpenModeTitle')}
+              description={t('settings.general.fileLinkOpenModeDescription')}
+            >
+              <Dropdown<FileLinkOpenMode>
+                items={FILE_LINK_OPEN_MODE_ITEMS}
+                value={fileLinkOpenMode}
+                onChange={setFileLinkOpenMode}
+                width={300}
+                maxHeight={320}
+                align="right"
+                label={t('settings.general.fileLinkOpenModeTitle')}
+                trigger={
+                  <PickerButton aria-label={t('settings.general.fileLinkOpenModeTitle')}>
+                    {selectedFileLinkOpenMode.label}
+                  </PickerButton>
+                }
+              />
+            </SettingsRow>
+          )}
           <LeanModeSettings />
           <CyberRiskInstructionSettings />
           <SettingsSwitchRow
@@ -1253,11 +1351,26 @@ export function GeneralSettings() {
             checked={agentTeamsEnabled}
             onChange={(enabled) => {
               // Turning it on costs tokens and time: explain before saving.
-              if (enabled) setAgentTeamsNoticeOpen(true)
+              if (enabled) setAgentTeamsNoticeTarget('enabled')
               else void handleAgentTeamsChange(false)
             }}
             disabled={agentTeamsSaving}
           />
+          {agentTeamsEnabled && (
+            <SettingsSwitchRow
+              title={t('settings.general.agentTeamsDefaultForNewSessions')}
+              description={agentTeamsDefaultForNewSessions
+                ? t('settings.general.agentTeamsDefaultForNewSessionsHintOn')
+                : t('settings.general.agentTeamsDefaultForNewSessionsHintOff')}
+              checked={agentTeamsDefaultForNewSessions}
+              onChange={(enabled) => {
+                // Defaulting every new session to Agent Teams multiplies token usage: confirm first.
+                if (enabled) setAgentTeamsNoticeTarget('defaultForNewSessions')
+                else void handleAgentTeamsDefaultChange(false)
+              }}
+              disabled={agentTeamsSaving || agentTeamsDefaultSaving}
+            />
+          )}
           <SettingsRow
             title={t('settings.general.maxOutputTokensEscalationTitle')}
             description={t('settings.general.maxOutputTokensEscalationDescription')}
@@ -1384,6 +1497,25 @@ export function GeneralSettings() {
               )}
             </SettingsRow>
           )}
+          <SettingsSwitchRow
+            title={t('settings.general.completionSoundEnabled')}
+            description={completionSoundEnabled
+              ? t('settings.general.completionSoundHintOn')
+              : t('settings.general.completionSoundHintOff')}
+            checked={completionSoundEnabled}
+            onChange={setCompletionSoundEnabled}
+            action={(
+              <Button
+                size="sm"
+                variant="secondary"
+                className="whitespace-nowrap"
+                icon={<Volume2 size={14} strokeWidth={1.75} aria-hidden="true" />}
+                onClick={() => void previewCompletionSound()}
+              >
+                {t('settings.general.completionSoundTest')}
+              </Button>
+            )}
+          />
         </SettingsGroup>
       </SettingsSection>
 
@@ -1843,11 +1975,16 @@ export function GeneralSettings() {
       )}
 
       <AgentTeamsCostDialog
-        open={agentTeamsNoticeOpen}
-        onClose={() => setAgentTeamsNoticeOpen(false)}
+        open={agentTeamsNoticeTarget !== null}
+        onClose={() => setAgentTeamsNoticeTarget(null)}
         onConfirm={() => {
-          setAgentTeamsNoticeOpen(false)
-          void handleAgentTeamsChange(true)
+          const target = agentTeamsNoticeTarget
+          setAgentTeamsNoticeTarget(null)
+          if (target === 'enabled') {
+            void handleAgentTeamsChange(true)
+          } else if (target === 'defaultForNewSessions') {
+            void handleAgentTeamsDefaultChange(true)
+          }
         }}
       />
 

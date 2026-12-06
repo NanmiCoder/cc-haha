@@ -116,6 +116,8 @@ describe('Electron IPC capabilities', () => {
   it('validates structured payloads before they reach ipcRenderer.invoke', () => {
     expect(validateElectronIpcPayload(ELECTRON_IPC_CHANNELS.shellOpen, 'https://example.com')).toBe(true)
     expect(validateElectronIpcPayload(ELECTRON_IPC_CHANNELS.shellOpen, { url: 'https://example.com' })).toBe(false)
+    expect(validateElectronIpcPayload(ELECTRON_IPC_CHANNELS.shellShowItemInFolder, '/tmp/report.pdf')).toBe(true)
+    expect(validateElectronIpcPayload(ELECTRON_IPC_CHANNELS.shellShowItemInFolder, { path: '/tmp/report.pdf' })).toBe(false)
     expect(validateElectronIpcPayload(ELECTRON_IPC_CHANNELS.clipboardReadText, undefined)).toBe(true)
     expect(validateElectronIpcPayload(ELECTRON_IPC_CHANNELS.clipboardWriteText, 'paste me')).toBe(true)
     expect(validateElectronIpcPayload(ELECTRON_IPC_CHANNELS.clipboardWriteText, { text: 'paste me' })).toBe(false)
@@ -399,6 +401,7 @@ describe('Electron IPC capabilities', () => {
       ELECTRON_IPC_CHANNELS.runtimeGetLocalAccessToken,
       ELECTRON_IPC_CHANNELS.shellOpen,
       ELECTRON_IPC_CHANNELS.shellOpenPath,
+      ELECTRON_IPC_CHANNELS.shellShowItemInFolder,
       ELECTRON_IPC_CHANNELS.dialogOpen,
       ELECTRON_IPC_CHANNELS.petsCreateFromImage,
       ELECTRON_IPC_CHANNELS.petsCreateFromAtlas,
@@ -438,6 +441,7 @@ describe('Electron IPC capabilities', () => {
       ELECTRON_IPC_CHANNELS.appearanceSetApplied,
       ELECTRON_IPC_CHANNELS.zoomSet,
       ELECTRON_IPC_CHANNELS.shellOpen,
+      ELECTRON_IPC_CHANNELS.shellShowItemInFolder,
       ELECTRON_IPC_CHANNELS.terminalSpawn,
       ELECTRON_IPC_CHANNELS.commandInvoke,
     ]) {

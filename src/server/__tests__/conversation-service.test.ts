@@ -1649,17 +1649,29 @@ describe('ConversationService', () => {
     expect(env.CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING).toBe('1')
   })
 
-  test('uses bun entrypoint fallback on Windows dev mode', () => {
-    const service = new ConversationService() as any
-    const args = service.resolveCliArgs(['--print'])
+  test('uses bun entrypoint fallback with auto-mode features on Windows dev mode', () => {
+    const previousCliPath = process.env.CLAUDE_CLI_PATH
+    delete process.env.CLAUDE_CLI_PATH
+    try {
+      const service = new ConversationService() as any
+      const winArgs = service.resolveCliArgs(['--print'], 'win32')
+      expect(winArgs[0]).toBe(process.execPath)
+      expect(winArgs[1]).toBe('--feature=TRANSCRIPT_CLASSIFIER')
+      expect(winArgs[2]).toBe('--feature=POWERSHELL_AUTO_MODE')
+      expect(winArgs[3]).toBe('--preload')
+      expect(winArgs[4]).toContain('preload.ts')
+      expect(winArgs[5]).toContain(path.join('src', 'entrypoints', 'cli.tsx'))
+      expect(winArgs[6]).toBe('--print')
 
-    if (process.platform === 'win32') {
-      expect(args[0]).toBe(process.execPath)
-      expect(args[1]).toBe('--preload')
-      expect(args[2]).toContain('preload.ts')
-      expect(args[3]).toContain(path.join('src', 'entrypoints', 'cli.tsx'))
-    } else {
-      expect(args[0]).toContain(path.join('bin', 'claude-haha'))
+      const unixArgs = service.resolveCliArgs(['--print'], 'darwin')
+      expect(unixArgs[0]).toContain(path.join('bin', 'claude-haha'))
+      expect(unixArgs[1]).toBe('--print')
+    } finally {
+      if (previousCliPath === undefined) {
+        delete process.env.CLAUDE_CLI_PATH
+      } else {
+        process.env.CLAUDE_CLI_PATH = previousCliPath
+      }
     }
   })
 

@@ -19,6 +19,8 @@ describe('contentTypeForPath', () => {
     expect(contentTypeForPath('/x/data.json')).toBe('application/json; charset=utf-8')
     expect(contentTypeForPath('/x/logo.svg')).toBe('image/svg+xml')
     expect(contentTypeForPath('/x/p.png')).toBe('image/png')
+    expect(contentTypeForPath('/x/p.bmp')).toBe('image/bmp')
+    expect(contentTypeForPath('/x/p.avif')).toBe('image/avif')
   })
   it('maps video and audio extensions', () => {
     expect(contentTypeForPath('/x/clip.mp4')).toBe('video/mp4')

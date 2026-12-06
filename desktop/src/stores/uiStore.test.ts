@@ -553,3 +553,32 @@ describe('uiStore new-session draft navigation', () => {
     useUIStore.setState({ newSessionDraft: null })
   })
 })
+
+describe('uiStore primary sidebar position persistence', () => {
+  beforeEach(() => {
+    vi.resetModules()
+    window.localStorage.clear()
+  })
+
+  it('defaults to left, persists right, and rehydrates across store reloads', async () => {
+    const first = await import('./uiStore')
+    expect(first.useUIStore.getState().sidebarPosition).toBe('left')
+
+    first.useUIStore.getState().setSidebarPosition('right')
+    expect(first.useUIStore.getState().sidebarPosition).toBe('right')
+    expect(window.localStorage.getItem('cc-haha-sidebar-position')).toBe('right')
+
+    vi.resetModules()
+    const reloaded = await import('./uiStore')
+    expect(reloaded.useUIStore.getState().sidebarPosition).toBe('right')
+
+    reloaded.useUIStore.getState().setSidebarPosition('left')
+    expect(window.localStorage.getItem('cc-haha-sidebar-position')).toBe('left')
+  })
+
+  it('falls back to left when storage holds an invalid value', async () => {
+    window.localStorage.setItem('cc-haha-sidebar-position', 'bottom')
+    const { useUIStore } = await import('./uiStore')
+    expect(useUIStore.getState().sidebarPosition).toBe('left')
+  })
+})
