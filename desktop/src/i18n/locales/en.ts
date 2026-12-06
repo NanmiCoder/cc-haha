@@ -4476,6 +4476,11 @@ Row 9, all 8 cells: continuing from straight down, turning left through lower-le
   'app.copyDiagnostics': 'Copy diagnostics',
   'app.copiedDiagnostics': 'Copied',
   'app.launching': 'Launching local workspace...',
+  'app.connectingRemote': 'Connecting to remote workspace "{name}"...',
+  'app.connectingRemoteGeneric': 'Connecting to remote workspace...',
+  'app.remoteServerFailed': 'Could not connect to remote server',
+  'app.remoteServerFailedNamed': 'Could not connect to "{name}"',
+  'app.remoteServerFailedHint': 'The remote computer may be powered off, asleep, or unreachable on your network. You can retry the connection or switch back to Local.',
 
   // ─── Error Codes ──────────────────────────────────────
   'error.billing_error': 'The provider’s quota or balance is exhausted. Check its billing, wait for the quota to reset, or switch providers.',

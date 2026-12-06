@@ -4477,6 +4477,11 @@ export const jp: Record<TranslationKey, string> = {
   'app.copyDiagnostics': '診断情報をコピー',
   'app.copiedDiagnostics': 'コピーしました',
   'app.launching': 'ローカルワークスペースを起動中...',
+  'app.connectingRemote': 'リモートワークスペース「{name}」に接続中...',
+  'app.connectingRemoteGeneric': 'リモートワークスペースに接続中...',
+  'app.remoteServerFailed': 'リモートサーバーに接続できません',
+  'app.remoteServerFailedNamed': '「{name}」に接続できません',
+  'app.remoteServerFailedHint': 'リモートコンピューターの電源が切れているか、スリープ中、またはネットワークに到達できない可能性があります。再試行するか、ローカル実行に戻してください。',
 
   // ─── Error Codes ──────────────────────────────────────
   'error.billing_error': 'プロバイダーの利用枠または残高が不足しています。請求情報を確認し、利用枠の回復を待つか、別のプロバイダーに切り替えてください。',

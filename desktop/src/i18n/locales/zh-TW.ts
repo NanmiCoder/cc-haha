@@ -4476,6 +4476,11 @@ export const zh: Record<TranslationKey, string> = {
   'app.copyDiagnostics': '複製診斷資訊',
   'app.copiedDiagnostics': '已複製',
   'app.launching': '正在啟動本地工作區...',
+  'app.connectingRemote': '正在連線遠端工作區「{name}」...',
+  'app.connectingRemoteGeneric': '正在連線遠端工作區...',
+  'app.remoteServerFailed': '無法連線到遠端伺服器',
+  'app.remoteServerFailedNamed': '無法連線到「{name}」',
+  'app.remoteServerFailedHint': '遠端電腦可能已關機、休眠，或目前網路無法連線。你可以重試連線，或切換回本機執行。',
 
   // ─── Error Codes ──────────────────────────────────────
   'error.billing_error': '供應商額度或餘額不足。請檢查供應商的計費資訊、等待額度恢復，或切換至其他供應商。',

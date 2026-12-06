@@ -4474,6 +4474,11 @@ export const zh: Record<TranslationKey, string> = {
   'app.copyDiagnostics': '复制诊断信息',
   'app.copiedDiagnostics': '已复制',
   'app.launching': '正在启动本地工作区...',
+  'app.connectingRemote': '正在连接远程工作区「{name}」...',
+  'app.connectingRemoteGeneric': '正在连接远程工作区...',
+  'app.remoteServerFailed': '无法连接到远程服务器',
+  'app.remoteServerFailedNamed': '无法连接到「{name}」',
+  'app.remoteServerFailedHint': '远程电脑可能已关机、休眠，或当前网络不可达。你可以重试连接，或切换回本地运行。',
 
   // ─── Error Codes ──────────────────────────────────────
   'error.billing_error': '供应商额度或余额不足。请检查供应商的计费信息、等待额度恢复，或切换到其他供应商。',

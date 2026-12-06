@@ -3,7 +3,11 @@ import { ThemeDiyStudioHost } from '@/features/themeDiy/ThemeDiyStudioHost'
 import { ThemeVisualBackdrop } from '@/features/themeDiy/ThemeVisualBackdrop'
 import { useCustomThemeStore } from '@/stores/customThemeStore'
 import { useScheduledTasksSync } from '@/hooks/useScheduledTasksSync'
-import { useCallback, useEffect, useState } from 'react'
+import { Monitor } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Button } from '@/components/ui/Button'
+import { Spinner } from '@/components/ui/Spinner'
+import { LOCAL_SERVER_PROFILE_ID } from '@/lib/desktopHost/serverProfileConfiguration'
 import { Sidebar } from './Sidebar'
 import { ContentRouter } from './ContentRouter'
 import { ToastContainer } from '@/components/layout/Toast'
@@ -63,7 +67,27 @@ export function AppShell() {
   const [startupError, setStartupError] = useState<string | null>(null)
   const [h5StartupError, setH5StartupError] = useState<H5ConnectionRequiredError | null>(null)
   const [bootstrapNonce, setBootstrapNonce] = useState(0)
+  const bootstrapAbortRef = useRef<AbortController | null>(null)
+  const activeMode = useServerConnectionStore((s) => s.activeMode)
+  const activeProfileId = useServerConnectionStore((s) => s.activeProfileId)
+  const profiles = useServerConnectionStore((s) => s.profiles)
+  const switching = useServerConnectionStore((s) => s.switching)
   const switchGeneration = useServerConnectionStore((s) => s.switchGeneration)
+  const activeRemoteProfile = useMemo(
+    () => (activeMode === 'remote' ? profiles.find((entry) => entry.id === activeProfileId) ?? null : null),
+    [activeMode, activeProfileId, profiles],
+  )
+  const handleSwitchBackToLocal = useCallback(async () => {
+    bootstrapAbortRef.current?.abort()
+    try {
+      await useServerConnectionStore.getState().requestSwitchProfile(LOCAL_SERVER_PROFILE_ID)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      setStartupError(message)
+      setH5StartupError(null)
+      setReady(false)
+    }
+  }, [])
   const [desktopUiPreferencesRequest, setDesktopUiPreferencesRequest] = useState<
     Promise<DesktopUiPreferencesResponse> | null
   >(null)
@@ -125,6 +149,8 @@ export function AppShell() {
 
   useEffect(() => {
     let cancelled = false
+    const abortController = new AbortController()
+    bootstrapAbortRef.current = abortController
 
     const bootstrap = async () => {
       if (!cancelled) {
@@ -137,13 +163,15 @@ export function AppShell() {
       try {
         if (desktopRuntime) {
           await useServerConnectionStore.getState().hydrateFromHost()
+          if (cancelled || abortController.signal.aborted) return
         }
-        await initializeDesktopServerUrl()
+        await initializeDesktopServerUrl({ signal: abortController.signal })
+        if (cancelled || abortController.signal.aborted) return
         if (desktopRuntime) {
           void useServerConnectionStore.getState().refreshServerStatus()
         }
         await fetchSettings()
-        if (cancelled) return
+        if (cancelled || abortController.signal.aborted) return
 
         const displayNameHydrationRevision = captureProjectDisplayNameHydrationRevision()
         const preferencesRequest = desktopUiPreferencesApi.getPreferences()
@@ -185,7 +213,7 @@ export function AppShell() {
           }
         })().catch(() => {})
       } catch (error) {
-        if (!cancelled) {
+        if (!cancelled && !abortController.signal.aborted) {
           if (!desktopRuntime && isH5ConnectionRequiredError(error)) {
             setH5StartupError(error)
             setStartupError(null)
@@ -209,6 +237,10 @@ export function AppShell() {
 
     return () => {
       cancelled = true
+      abortController.abort()
+      if (bootstrapAbortRef.current === abortController) {
+        bootstrapAbortRef.current = null
+      }
     }
   }, [bootstrapNonce, fetchSettings, desktopRuntime, switchGeneration])
 
@@ -332,10 +364,50 @@ export function AppShell() {
   }
 
   if (startupError) {
-    return <StartupErrorView error={startupError} />
+    return (
+      <StartupErrorView
+        error={startupError}
+        onRetry={() => setBootstrapNonce((value) => value + 1)}
+        onSwitchBackToLocal={handleSwitchBackToLocal}
+      />
+    )
   }
 
   if (!ready || (shellLayout !== 'desktop' && mobileHandoff !== 'unavailable')) {
+    if (desktopRuntime && activeMode === 'remote') {
+      return (
+        <div className="app-shell-viewport v6c-main-canvas flex flex-col items-center justify-center gap-4 px-6 text-center">
+          <div className="flex flex-col items-center gap-1.5">
+            <div className="flex items-center gap-2 text-[13px] text-[var(--color-text-secondary)]">
+              <Spinner size={14} />
+              <span>
+                {activeRemoteProfile?.name
+                  ? t('app.connectingRemote', { name: activeRemoteProfile.name })
+                  : t('app.connectingRemoteGeneric')}
+              </span>
+            </div>
+            {activeRemoteProfile?.baseUrl ? (
+              <span className="font-mono text-[12px] text-[var(--color-text-tertiary)]">
+                {activeRemoteProfile.baseUrl}
+              </span>
+            ) : null}
+          </div>
+          <div className="[-webkit-app-region:no-drag]">
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              loading={switching}
+              icon={<Monitor size={14} strokeWidth={1.75} aria-hidden="true" />}
+              onClick={() => void handleSwitchBackToLocal()}
+            >
+              {t('serverConnection.switchBackToLocal')}
+            </Button>
+          </div>
+        </div>
+      )
+    }
+
     return (
       <div className="app-shell-viewport v6c-main-canvas flex items-center justify-center text-[13px] text-[var(--color-text-tertiary)]">
         {t('app.launching')}

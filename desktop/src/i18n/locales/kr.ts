@@ -4479,6 +4479,11 @@ export const kr: Record<TranslationKey, string> = {
   'app.copyDiagnostics': '진단 정보 복사',
   'app.copiedDiagnostics': '복사됨',
   'app.launching': '로컬 작업 공간을 시작하는 중...',
+  'app.connectingRemote': '원격 작업 공간 "{name}"에 연결하는 중...',
+  'app.connectingRemoteGeneric': '원격 작업 공간에 연결하는 중...',
+  'app.remoteServerFailed': '원격 서버에 연결할 수 없습니다',
+  'app.remoteServerFailedNamed': '"{name}"에 연결할 수 없습니다',
+  'app.remoteServerFailedHint': '원격 컴퓨터의 전원이 꺼져 있거나 절전 상태이거나 네트워크에 연결할 수 없을 수 있습니다. 다시 시도하거나 로컬 실행으로 전환할 수 있습니다.',
 
   // ─── Error Codes ──────────────────────────────────────
   'error.billing_error': '공급자의 사용 한도 또는 잔액이 소진되었습니다. 결제 정보를 확인하거나 한도가 갱신될 때까지 기다리거나 다른 공급자로 전환하세요.',
