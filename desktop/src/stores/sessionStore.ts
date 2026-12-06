@@ -1114,10 +1114,16 @@ function isSessionOlderThanBoundary(
 async function releaseDeletedSessions(ids: string[]): Promise<void> {
   if (!ids.length) return
   // chatStore uses sessionStore to update titles during live turns.
-  const { useChatStore } = await import('./chatStore')
+  const [{ useChatStore }, { useTeamPlanStore }, { useTeamStore }] = await Promise.all([
+    import('./chatStore'),
+    import('./teamPlanStore'),
+    import('./teamStore'),
+  ])
   for (const id of ids) {
     useChatStore.getState().markSessionCompletionRead(id)
     useSessionStore.getState().clearLocallyCreatedEmptySession(id)
+    useTeamPlanStore.getState().clearSession?.(id)
+    useTeamStore.getState().clearSessionState?.(id, { closeCompanionTabs: true })
     releaseWorkspaceSession(id)
     pendingCreatedSessionIds.delete(id)
     pendingSessionTitles.delete(id)

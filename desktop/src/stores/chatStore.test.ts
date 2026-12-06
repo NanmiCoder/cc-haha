@@ -17,6 +17,7 @@ import { registerSideChatSession, unregisterSideChatSession } from '../lib/sideC
 
 const {
   refreshTeamPlanMock,
+  clearTeamPlanSessionMock,
   sendMock,
   getMemberBySessionIdMock,
   sendMessageToMemberMock,
@@ -24,6 +25,7 @@ const {
   handleTeamUpdateMock,
   handleTeamWorkbenchUpdatedMock,
   handleTeamDeletedMock,
+  clearTeamSessionStateMock,
   fetchTeamForSessionMock,
   fetchSessionTasksMock,
   clearTasksMock,
@@ -49,6 +51,7 @@ const {
   providerStoreSnapshot,
 } = vi.hoisted(() => ({
   refreshTeamPlanMock: vi.fn(async () => {}),
+  clearTeamPlanSessionMock: vi.fn(),
   sendMock: vi.fn(),
   getMemberBySessionIdMock: vi.fn<(sessionId: string) => any>(() => null),
   sendMessageToMemberMock: vi.fn(async () => {}),
@@ -56,6 +59,7 @@ const {
   handleTeamUpdateMock: vi.fn(),
   handleTeamWorkbenchUpdatedMock: vi.fn(),
   handleTeamDeletedMock: vi.fn(),
+  clearTeamSessionStateMock: vi.fn(),
   fetchTeamForSessionMock: vi.fn(async () => {}),
   fetchSessionTasksMock: vi.fn(),
   clearTasksMock: vi.fn(),
@@ -95,7 +99,7 @@ const {
   providerStoreSnapshot: { providers: [] as SavedProvider[], activeId: null as string | null, hasLoadedProviders: false },
 }))
 
-vi.mock('./teamPlanStore', () => ({ useTeamPlanStore: { getState: () => ({ refresh: refreshTeamPlanMock }) } }))
+vi.mock('./teamPlanStore', () => ({ useTeamPlanStore: { getState: () => ({ refresh: refreshTeamPlanMock, clearSession: clearTeamPlanSessionMock }) } }))
 
 vi.mock('./providerStore', () => ({
   useProviderStore: { getState: () => providerStoreSnapshot },
@@ -148,6 +152,7 @@ vi.mock('./teamStore', () => ({
       handleTeamUpdate: handleTeamUpdateMock,
       handleTeamWorkbenchUpdated: handleTeamWorkbenchUpdatedMock,
       handleTeamDeleted: handleTeamDeletedMock,
+      clearSessionState: clearTeamSessionStateMock,
       fetchTeamForSession: fetchTeamForSessionMock,
     }),
   },
@@ -276,11 +281,12 @@ describe('Agent Teams workbench invalidation', () => {
       type: 'team_plan_updated', sessionId: 'other', teamName: 'team', planId: 'plan', incarnationId: 'incarnation', revision: 2, state: 'review_pending',
     })
     expect(refreshTeamPlanMock).toHaveBeenCalledTimes(1)
+    expect(refreshTeamPlanMock).toHaveBeenCalledWith('lead', { force: true })
     useChatStore.getState().handleServerMessage('lead', {
       type: 'team_plan_updated', sessionId: 'lead', teamName: 'team', planId: 'plan', incarnationId: 'incarnation', revision: 3, state: 'review_pending',
     })
     expect(refreshTeamPlanMock).toHaveBeenCalledTimes(2)
-    expect(refreshTeamPlanMock).toHaveBeenLastCalledWith('lead')
+    expect(refreshTeamPlanMock).toHaveBeenLastCalledWith('lead', { force: true })
   })
 
   it('binds team creation to the lead session before workbench hydration', () => {
@@ -332,6 +338,29 @@ describe('Agent Teams workbench invalidation', () => {
       },
     )
     expect(fetchTeamForSessionMock).toHaveBeenCalledWith('lead-session', { force: true })
+  })
+
+  it('reconciles durable team plans on team_deleted and clears team session state on session_cleared', () => {
+    handleTeamDeletedMock.mockReset()
+    refreshTeamPlanMock.mockClear()
+    clearTeamPlanSessionMock.mockClear()
+    clearTeamSessionStateMock.mockClear()
+
+    useChatStore.getState().handleServerMessage('socket-session', {
+      type: 'team_deleted',
+      teamName: 'visual-team',
+      leadSessionId: 'lead-session',
+    })
+    expect(handleTeamDeletedMock).toHaveBeenCalledWith('visual-team', 'lead-session', undefined)
+    expect(refreshTeamPlanMock).toHaveBeenCalledWith('lead-session', { force: true })
+
+    useChatStore.getState().handleServerMessage('lead-session', {
+      type: 'system_notification',
+      subtype: 'session_cleared',
+      message: 'Conversation cleared',
+    })
+    expect(clearTeamPlanSessionMock).toHaveBeenCalledWith('lead-session')
+    expect(clearTeamSessionStateMock).toHaveBeenCalledWith('lead-session', { closeCompanionTabs: true })
   })
 })
 

@@ -73,6 +73,7 @@ import {
 } from './sidebarProjectPreferenceStorage'
 import { useSessionListAutoRefresh } from '../../hooks/useSessionListAutoRefresh'
 import { useSidebarTransition } from '../../hooks/useSidebarTransition'
+import { useTeamRunningSessionIds } from '@/hooks/useTeamRunningSessionIds'
 import { runSessionMarkdownAction, type SessionMarkdownActionMode } from '@/lib/sessionMarkdown'
 import { copyTextToClipboard } from '@/lib/clipboard'
 import { SERVER_CONNECTION_UI_ENABLED } from '@/lib/serverModeState'
@@ -393,14 +394,19 @@ export function Sidebar({
     () => new Map(sessions.map((session) => [session.id, session])),
     [sessions],
   )
+  // A lead whose own turn is idle while its teammates still work (#2111).
+  // Merged into `runningSessionIds` so the row spinner, task-view grouping, and
+  // single/batch archive guards stay consistent with the tab bar (#1524).
+  const teamRunningSessionIds = useTeamRunningSessionIds()
   const runningSessionIds = useMemo(() => {
     const ids = new Set<string>()
     for (const tab of tabs) {
       if (tab.type === 'session' && tab.status === 'running') ids.add(tab.sessionId)
     }
     for (const sessionId of runningChatSessionIds) ids.add(sessionId)
+    for (const sessionId of teamRunningSessionIds) ids.add(sessionId)
     return ids
-  }, [runningChatSessionIds, tabs])
+  }, [runningChatSessionIds, tabs, teamRunningSessionIds])
   // 停在权限请求上的会话在 `runningSessionIds` 里也算「没结束」，但它不是在
   // 干活而是在等人。两个视图都要把这两种状态分开显示。
   // 判定看挂起的请求记录而不是 `chatState`：`status` / `session_state` 消息会在

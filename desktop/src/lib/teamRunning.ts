@@ -10,9 +10,16 @@ import type { TeamWorkbenchSnapshot } from '../types/team'
  * each store separately and stay cheap: neither touches the transcript.
  */
 
+const TERMINAL_TEAM_PLAN_STATES = new Set(['cancelled', 'interrupted', 'launch_failed', 'completed'])
+
 /** An approved plan whose team was launched and has not ended. */
 export function isTeamPlanActive(plan: { state: string } | null | undefined): boolean {
   return plan?.state === 'launching' || plan?.state === 'running'
+}
+
+/** A plan that reached an explicit terminal state and will not run again. */
+export function isTeamPlanTerminal(plan: { state: string } | null | undefined): boolean {
+  return typeof plan?.state === 'string' && TERMINAL_TEAM_PLAN_STATES.has(plan.state)
 }
 
 /**
@@ -35,7 +42,44 @@ export function isAntigravitySwarmTeamName(name: string | null | undefined): boo
   return typeof name === 'string' && name.startsWith(ANTIGRAVITY_SWARM_TEAM_PREFIX)
 }
 
+export type TeamRunningPlan = { state: string; teamName?: string; incarnationId?: string }
 type TeamRunningSnapshot = Pick<TeamWorkbenchSnapshot, 'team'> & { deletedAt?: string }
+
+/**
+ * Primitive string key for Zustand selectors (`useShallow` / `Object.is`), so
+ * unrelated plan edits (draft, revision, loading) never re-render callers while
+ * preserving `state`, `teamName`, and `incarnationId` for `isTeamRunning`.
+ */
+export function encodeActiveTeamPlanDescriptor(
+  plan: TeamRunningPlan | null | undefined,
+): string | null {
+  if (!isTeamPlanActive(plan) || !plan) return null
+  return `${plan.state}\u0000${plan.teamName ?? ''}\u0000${plan.incarnationId ?? ''}`
+}
+
+export function decodeActiveTeamPlanDescriptor(
+  descriptor: string | null | undefined,
+): TeamRunningPlan | undefined {
+  if (!descriptor) return undefined
+  const [state = 'running', teamName = '', incarnationId = ''] = descriptor.split('\u0000')
+  return {
+    state,
+    ...(teamName ? { teamName } : {}),
+    ...(incarnationId ? { incarnationId } : {}),
+  }
+}
+
+function snapshotMatchesPlan(
+  plan: TeamRunningPlan | null | undefined,
+  snapshot: TeamRunningSnapshot | null | undefined,
+): boolean {
+  if (!snapshot) return false
+  if (plan?.teamName && snapshot.team.name !== plan.teamName) return false
+  if (plan?.incarnationId && snapshot.team.incarnationId && snapshot.team.incarnationId !== plan.incarnationId) {
+    return false
+  }
+  return true
+}
 
 /**
  * Antigravity native Swarms do not use cc-haha's Claude TeamPlan store; a swarm
@@ -69,8 +113,12 @@ export function isAntigravitySwarmPaused(
 }
 
 export function isTeamRunning(
-  plan: { state: string } | null | undefined,
+  plan: TeamRunningPlan | null | undefined,
   snapshot: TeamRunningSnapshot | null | undefined,
 ): boolean {
-  return (isTeamPlanActive(plan) && !areTeamMembersAllStopped(snapshot?.team)) || isAntigravitySwarmRunning(snapshot)
+  if (isTeamPlanActive(plan)) {
+    if (!snapshotMatchesPlan(plan, snapshot)) return true
+    if (!snapshot?.deletedAt && !areTeamMembersAllStopped(snapshot?.team)) return true
+  }
+  return isAntigravitySwarmRunning(snapshot)
 }
