@@ -10253,6 +10253,142 @@ describe('chatStore history mapping', () => {
     })
   })
 
+  it('ignores stale in-flight permission_request frames for an already-responded requestId on the same connection', () => {
+    const input = {
+      questions: [
+        {
+          question: 'Should we persist data?',
+          options: [{ label: 'No' }, { label: 'Yes' }],
+        },
+      ],
+    }
+    useChatStore.setState({
+      sessions: { [TEST_SESSION_ID]: makeSession({ connectionState: 'connected' }) },
+    })
+    const store = useChatStore.getState()
+
+    store.handleServerMessage(TEST_SESSION_ID, {
+      type: 'permission_request',
+      requestId: 'perm-race-1',
+      toolName: 'AskUserQuestion',
+      toolUseId: 'tool-race-1',
+      input,
+    })
+    notifyDesktopMock.mockClear()
+
+    expect(store.respondToPermission(TEST_SESSION_ID, 'perm-race-1', true, {
+      updatedInput: { ...input, answers: { 'Should we persist data?': 'Yes' } },
+    })).toBe(true)
+
+    store.handleServerMessage(TEST_SESSION_ID, {
+      type: 'permission_request',
+      requestId: 'perm-race-1',
+      toolName: 'AskUserQuestion',
+      toolUseId: 'tool-race-1',
+      input,
+      autoAnswerDeadline: null,
+    })
+
+    const session = useChatStore.getState().sessions[TEST_SESSION_ID]
+    expect(session?.pendingPermission).toBeNull()
+    expect(session?.pendingPermissions).toEqual({})
+    expect(session?.chatState).toBe('tool_executing')
+    expect(notifyDesktopMock).not.toHaveBeenCalled()
+  })
+
+  it('recovers a lost permission response on reconnect while still suppressing replays for responses queued while reconnecting', () => {
+    const input = {
+      questions: [{ question: 'Pick one?', options: [{ label: 'A' }, { label: 'B' }] }],
+    }
+    const store = useChatStore.getState()
+    store.connectToSession(TEST_SESSION_ID, { minimalBootstrap: true, prewarm: false })
+    const emitConnectionState = connectionStateHandlers.get(TEST_SESSION_ID)!
+
+    emitConnectionState('connected')
+    store.handleServerMessage(TEST_SESSION_ID, {
+      type: 'permission_request',
+      requestId: 'perm-lost',
+      toolName: 'AskUserQuestion',
+      toolUseId: 'tool-lost',
+      input,
+    })
+    store.setAskUserQuestionDraft(TEST_SESSION_ID, 'tool-lost', {
+      activeTab: 0,
+      selections: { 0: ['A'] },
+      freeTexts: {},
+      submitted: true,
+    })
+    store.respondToPermission(TEST_SESSION_ID, 'perm-lost', true, {
+      updatedInput: { ...input, answers: { 'Pick one?': 'A' } },
+    })
+
+    // Socket drops after sending on the old connection: clear responded guard
+    // so a genuine server replay recovers the unanswered prompt.
+    emitConnectionState('reconnecting')
+    emitConnectionState('connected')
+    store.handleServerMessage(TEST_SESSION_ID, {
+      type: 'permission_request',
+      requestId: 'perm-lost',
+      toolName: 'AskUserQuestion',
+      toolUseId: 'tool-lost',
+      input,
+    })
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.pendingPermissions?.['perm-lost']).toBeDefined()
+    expect(useChatStore.getState().askUserQuestionDrafts[TEST_SESSION_ID]?.['tool-lost']).toEqual({
+      activeTab: 0,
+      selections: { 0: ['A'] },
+      freeTexts: {},
+    })
+
+    // Now drop again and submit while already reconnecting (queued in wsManager):
+    // reconnect retries and server open() replay must not resurrect the card.
+    emitConnectionState('reconnecting')
+    store.respondToPermission(TEST_SESSION_ID, 'perm-lost', true, {
+      updatedInput: { ...input, answers: { 'Pick one?': 'A' } },
+    })
+    emitConnectionState('reconnecting')
+    emitConnectionState('connected')
+    store.handleServerMessage(TEST_SESSION_ID, {
+      type: 'permission_request',
+      requestId: 'perm-lost',
+      toolName: 'AskUserQuestion',
+      toolUseId: 'tool-lost',
+      input,
+    })
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.pendingPermissions).toEqual({})
+  })
+
+  it('clears AskUserQuestion drafts when tool_result arrives for toolUseId or originalToolUseId', () => {
+    useChatStore.setState({
+      sessions: { [TEST_SESSION_ID]: makeSession({ connectionState: 'connected' }) },
+      askUserQuestionDrafts: {
+        [TEST_SESSION_ID]: {
+          'tool-direct': { activeTab: 0, selections: { 0: ['A'] }, freeTexts: {}, submitted: true },
+          'tool-sub-orig': { activeTab: 0, selections: { 0: ['B'] }, freeTexts: {}, submitted: true },
+        },
+      },
+    })
+    const store = useChatStore.getState()
+
+    store.handleServerMessage(TEST_SESSION_ID, {
+      type: 'tool_result',
+      toolUseId: 'tool-direct',
+      content: { questions: [], answers: { 'Q?': 'A' } },
+      isError: false,
+    })
+    store.handleServerMessage(TEST_SESSION_ID, {
+      type: 'tool_result',
+      toolUseId: 'agent-1/tool-sub-orig',
+      originalToolUseId: 'tool-sub-orig',
+      parentToolUseId: 'agent-1',
+      content: { questions: [], answers: { 'Q?': 'B' } },
+      isError: false,
+    })
+
+    expect(useChatStore.getState().askUserQuestionDrafts[TEST_SESSION_ID]?.['tool-direct']).toBeUndefined()
+    expect(useChatStore.getState().askUserQuestionDrafts[TEST_SESSION_ID]?.['tool-sub-orig']).toBeUndefined()
+  })
+
   it('keeps concurrent permission requests independently pending until each is answered', () => {
     useChatStore.setState({
       sessions: {
@@ -10348,12 +10484,10 @@ describe('chatStore history mapping', () => {
   })
 
   it('removes replayed or cancelled requests when the server resolves them', () => {
-    useChatStore.setState({
-      sessions: {
-        [TEST_SESSION_ID]: makeSession(),
-      },
-    })
     const store = useChatStore.getState()
+    store.connectToSession(TEST_SESSION_ID, { minimalBootstrap: true, prewarm: false })
+    const emitConnectionState = connectionStateHandlers.get(TEST_SESSION_ID)!
+    emitConnectionState('connected')
     const sendPermission = (requestId: string) => {
       store.handleServerMessage(TEST_SESSION_ID, {
         type: 'permission_request',
@@ -10367,6 +10501,10 @@ describe('chatStore history mapping', () => {
     sendPermission('perm-read-1')
     sendPermission('perm-read-2')
     store.respondToPermission(TEST_SESSION_ID, 'perm-read-2', true)
+    // Simulate a dropped socket where the server replays perm-read-2 on reconnect
+    // before another client / late response resolves it.
+    emitConnectionState('reconnecting')
+    emitConnectionState('connected')
     sendPermission('perm-read-2')
 
     let session = useChatStore.getState().sessions[TEST_SESSION_ID]

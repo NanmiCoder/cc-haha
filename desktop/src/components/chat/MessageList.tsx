@@ -920,12 +920,30 @@ export function buildRenderModel(
     return activeTeamCard
   }
 
+  const uniqueToolResultByOriginalId = new Map<string, ToolResult | null>()
   for (const msg of messages) {
     if (msg.type === 'tool_use') {
       toolUseIds.add(msg.toolUseId)
     }
     if (msg.type === 'tool_result') {
       toolResultMap.set(msg.toolUseId, msg)
+      if (msg.originalToolUseId) {
+        uniqueToolResultByOriginalId.set(
+          msg.originalToolUseId,
+          uniqueToolResultByOriginalId.has(msg.originalToolUseId) ? null : msg,
+        )
+      }
+    }
+  }
+  for (const msg of messages) {
+    if (
+      msg.type === 'tool_use' &&
+      msg.toolName === 'AskUserQuestion' &&
+      !msg.parentToolUseId &&
+      !toolResultMap.has(msg.toolUseId)
+    ) {
+      const matched = uniqueToolResultByOriginalId.get(msg.toolUseId)
+      if (matched) toolResultMap.set(msg.toolUseId, matched)
     }
   }
   const hasTeamLifecycleEvidence = Boolean(options.teamTaskWindows?.length) || messages.some((msg) => (
