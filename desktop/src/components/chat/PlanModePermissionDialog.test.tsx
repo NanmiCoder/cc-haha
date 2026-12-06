@@ -477,7 +477,7 @@ describe('plan mode permission UI', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Execution model' }))
     await screen.findByTestId('model-selector-dropdown')
-    expect(screen.queryByRole('button', { name: /^Sonnet 5(?![.\d])/ })).toBeNull()
+    expect(screen.queryByRole('option', { name: /^Sonnet 5(?![.\d])/ })).toBeNull()
     expect(screen.getByTestId('model-selector-dropdown').textContent).toContain('deepseek-v4-pro')
   })
 

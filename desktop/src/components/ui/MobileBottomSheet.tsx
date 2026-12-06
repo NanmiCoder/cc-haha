@@ -32,7 +32,6 @@ type Props = {
   panelClassName?: string
   panelRef?: Ref<HTMLDivElement>
   onKeyDown?: KeyboardEventHandler<HTMLDivElement>
-  tabIndex?: number
   testId?: string
   /**
    * Nearly the full screen, for content read in full before acting on it (a
@@ -57,7 +56,6 @@ export function MobileBottomSheet({
   panelClassName = '',
   panelRef,
   onKeyDown,
-  tabIndex,
   testId,
   tall = false,
 }: Props) {
@@ -103,7 +101,7 @@ export function MobileBottomSheet({
         aria-label={ariaLabel ?? (typeof title === 'string' ? title : undefined)}
         data-testid={testId}
         onKeyDown={onKeyDown}
-        tabIndex={tabIndex ?? -1}
+        tabIndex={-1}
         className={`dialog-glass animate-sheet-rise absolute inset-x-0 bottom-0 flex ${tall ? 'max-h-[92dvh]' : 'max-h-[min(78dvh,640px)]'} min-h-0 flex-col overflow-hidden rounded-t-[var(--radius-3xl)] border-x-0 border-b-0 border-t border-[var(--color-surface-glass-border)] focus:outline-none ${panelClassName}`}
         onClick={(event) => event.stopPropagation()}
       >

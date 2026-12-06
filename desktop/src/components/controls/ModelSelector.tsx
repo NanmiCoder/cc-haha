@@ -31,9 +31,10 @@ import { useSettingsStore } from '../../stores/settingsStore'
 import type { AntigravityStatus, MagpieModel, ModelMapping, SavedProvider } from '../../types/provider'
 import type { RuntimeSelection } from '../../types/runtime'
 import type { ModelInfo, ReasoningEffortLevel } from '../../types/settings'
-import { useDismissable } from '@/hooks/useDismissable'
+import { useDismissable, type DismissReason } from '@/hooks/useDismissable'
 import { useMobileViewport } from '../../hooks/useMobileViewport'
 import { isDesktopRuntime } from '../../lib/desktopRuntime'
+import { isTouchH5Document } from '../../lib/touchH5'
 import {
   getProviderModelCapabilityOverride,
   normalizeRuntimeSelection,
@@ -495,6 +496,9 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
   const [activeModelKey, setActiveModelKey] = useState<string | null>(null)
   const [dropdownPosition, setDropdownPosition] = useState<DropdownPosition | null>(null)
   const ref = useRef<HTMLDivElement>(null)
+  const triggerButtonRef = useRef<HTMLButtonElement>(null)
+  const searchInputRef = useRef<HTMLInputElement>(null)
+  const openerRef = useRef<HTMLElement | null>(null)
   const effortButtonRef = useRef<HTMLButtonElement>(null)
   const dropdownRef = useRef<HTMLDivElement>(null)
   const selectionFrameRef = useRef<number | null>(null)
@@ -604,7 +608,26 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     savedProvidersOnly,
   ])
 
-  const closeSelector = useCallback(() => setOpen(false), [])
+  const restoreFocusAfterDismiss = useCallback(() => {
+    if (isMobileBrowser || isTouchH5Document()) return
+    const opener = openerRef.current
+    if (opener && opener !== document.body && opener.isConnected) {
+      opener.focus({ preventScroll: true })
+      return
+    }
+    triggerButtonRef.current?.focus({ preventScroll: true })
+  }, [isMobileBrowser])
+
+  const closeSelector = useCallback((reason?: DismissReason) => {
+    if (selectionFrameRef.current !== null) {
+      cancelAnimationFrame(selectionFrameRef.current)
+      selectionFrameRef.current = null
+    }
+    setOpen(false)
+    if (reason === 'escape') {
+      restoreFocusAfterDismiss()
+    }
+  }, [restoreFocusAfterDismiss])
 
   // `ref` is the trigger row; `dropdownRef` is the portalled panel (or the
   // mobile sheet). `stopEscapePropagation` keeps one Escape from closing both
@@ -956,6 +979,11 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
 
   const openSelector = useCallback(() => {
     if (disabled) return
+    if (selectionFrameRef.current !== null) {
+      cancelAnimationFrame(selectionFrameRef.current)
+      selectionFrameRef.current = null
+    }
+    openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
     setEffortOpen(false)
     if (isAntigravityLocked || shouldIncludeAntigravity) {
       const currentAntigravity = useProviderStore.getState().antigravity
@@ -1081,10 +1109,16 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
   const completeModelSelection = () => {
     setOpen(false)
     if (selectionFrameRef.current !== null) cancelAnimationFrame(selectionFrameRef.current)
-    selectionFrameRef.current = requestAnimationFrame(() => {
-      selectionFrameRef.current = null
-      onSelectComplete?.()
-    })
+    if (onSelectComplete) {
+      selectionFrameRef.current = requestAnimationFrame(() => {
+        selectionFrameRef.current = null
+        onSelectComplete()
+      })
+      return
+    }
+    if (!isMobileBrowser && !isTouchH5Document()) {
+      triggerButtonRef.current?.focus({ preventScroll: true })
+    }
   }
 
   const handleRuntimeEffortSelect = (level: ReasoningEffortLevel) => {
@@ -1131,6 +1165,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
   }
   const searchField = (
     <SearchField
+      ref={searchInputRef}
       value={searchQuery}
       onChange={(query) => {
         setSearchQuery(query)
@@ -1148,7 +1183,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
       clearLabel={t('model.clearSearch')}
       onClear={() => setActiveModelKey(null)}
       size={isMobileBrowser ? 'xl' : 'md'}
-      autoFocus={!isMobileBrowser}
+      autoFocus={!isTouchH5Document()}
       onNavigate={navigateModels}
       controlsId={modelListId}
       activeDescendantId={activeModelOptionId}
@@ -1221,7 +1256,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
               const choiceBrandProviderId = choice.providerId === null ? 'claude-official' : choice.providerId
               return (
               <div key={choice.providerId ?? 'official'} role="group" aria-label={choice.providerName}>
-                <div role="presentation" className={`flex items-center justify-between gap-2 ${COMPOSER_MENU_SECTION}`}>
+                <div aria-hidden="true" className={`flex items-center justify-between gap-2 ${COMPOSER_MENU_SECTION}`}>
                   <span className="flex min-w-0 items-center gap-1.5">
                     <ModelBrandIcon
                       providerId={choiceBrandProviderId}
@@ -1249,6 +1284,13 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
                     const isActive = activeModelChoice?.providerId === choice.providerId &&
                       activeModelChoice.model.id === model.id
                     const optionId = `${modelListId}-${choice.providerId ?? 'official'}-${model.id}`
+                    const rowHighlightClass = isActive
+                      ? `${COMPOSER_MENU_ITEM_ACTIVE} ring-1 ring-inset ring-[var(--color-border-focus)]`
+                      : isSelected
+                        ? activeModelChoice
+                          ? 'bg-[var(--color-surface-hover)]'
+                          : COMPOSER_MENU_ITEM_ACTIVE
+                        : ''
                     return (
                       <button
                         key={`${choice.providerId ?? 'official'}:${model.id}`}
@@ -1323,7 +1365,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
                           completeModelSelection()
                         }}
                         aria-current={isSelected || undefined}
-                        className={`${COMPOSER_MENU_ITEM} ${isMobileBrowser ? 'min-h-[56px] py-3' : ''} ${isActive || isSelected ? COMPOSER_MENU_ITEM_ACTIVE : ''}`}
+                        className={`${COMPOSER_MENU_ITEM} ${isMobileBrowser ? 'min-h-[56px] py-3' : ''} ${rowHighlightClass}`}
                       >
                         <ModelBrandIcon
                           modelId={model.id}
@@ -1364,6 +1406,13 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
               const isSelected = model.id === selectedModel?.id
               const isActive = activeModelChoice?.model.id === model.id
               const optionId = `${modelListId}-${model.id}`
+              const rowHighlightClass = isActive
+                ? `${COMPOSER_MENU_ITEM_ACTIVE} ring-1 ring-inset ring-[var(--color-border-focus)]`
+                : isSelected
+                  ? activeModelChoice
+                    ? 'bg-[var(--color-surface-hover)]'
+                    : COMPOSER_MENU_ITEM_ACTIVE
+                  : ''
               return (
                 <button
                   key={model.id}
@@ -1380,7 +1429,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
                     completeModelSelection()
                   }}
                   aria-current={isSelected || undefined}
-                  className={`${COMPOSER_MENU_ITEM} ${isMobileBrowser ? 'min-h-[56px] py-3' : ''} ${isActive || isSelected ? COMPOSER_MENU_ITEM_ACTIVE : ''}`}
+                  className={`${COMPOSER_MENU_ITEM} ${isMobileBrowser ? 'min-h-[56px] py-3' : ''} ${rowHighlightClass}`}
                 >
                   <ModelBrandIcon
                     modelId={model.id}
@@ -1413,7 +1462,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     ? isMobileBrowser ? (
       <MobileBottomSheet
         open={open}
-        onClose={() => setOpen(false)}
+        onClose={() => closeSelector()}
         title={t('model.configuration')}
         closeLabel={t('tabs.close')}
         ariaLabel={t('model.configuration')}
@@ -1424,6 +1473,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
           if (event.target !== event.currentTarget) return
           if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
             event.preventDefault()
+            searchInputRef.current?.focus({ preventScroll: true })
             navigateModels(event.key === 'ArrowDown' ? 'down' : 'up')
           } else if (event.key === 'Enter' && activeModelChoice) {
             event.preventDefault()
@@ -1431,7 +1481,6 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
           }
         }}
         testId="model-selector-dropdown"
-        tabIndex={0}
       >
         {dropdownContent}
       </MobileBottomSheet>
@@ -1475,11 +1524,12 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
         } ${isMobileBrowser ? 'min-h-11' : ''} ${fluid ? 'w-full' : ''} ${disabled ? 'opacity-50' : ''}`}
       >
         <button
+          ref={triggerButtonRef}
           type="button"
           onClick={() => {
             if (disabled) return
             if (open) {
-              setOpen(false)
+              closeSelector()
               return
             }
             openSelector()

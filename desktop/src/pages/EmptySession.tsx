@@ -347,10 +347,10 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
   const composerRef = useRef<MentionComposerHandle>(null)
   // Touch-H5 raises the soft keyboard when the composer regains focus; a model
   // pick there should close the sheet and leave the keyboard alone.
-  const focusComposerAfterModelSelect = () => {
-    if (isTouchH5Document()) return
-    requestAnimationFrame(() => composerRef.current?.focus())
-  }
+  const focusComposerAfterModelSelect = useCallback(() => {
+    if (!visible || isSubmitting || isTouchH5Document()) return
+    composerRef.current?.focus()
+  }, [isSubmitting, visible])
   const materializingRef = useRef<{
     revision: number | undefined
     promise: Promise<{ sessionId: string, ownedDraft: boolean } | null>

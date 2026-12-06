@@ -42,9 +42,12 @@ describe('SearchField', () => {
     rerender(
       <SearchField label="Search" clearLabel="Clear search" value="abc" onChange={onChange} onClear={onClear} />,
     )
-    fireEvent.click(screen.getByRole('button', { name: 'Clear search' }))
+    const clearButton = screen.getByRole('button', { name: 'Clear search' })
+    clearButton.focus()
+    fireEvent.click(clearButton)
     expect(onChange).toHaveBeenCalledWith('')
     expect(onClear).toHaveBeenCalledTimes(1)
+    expect(screen.getByRole('searchbox')).toHaveFocus()
   })
 
   it('keeps the input and its clear button distinctly named', () => {

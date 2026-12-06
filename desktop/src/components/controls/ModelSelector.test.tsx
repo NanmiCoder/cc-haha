@@ -1,3 +1,4 @@
+import { createRef } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import '@testing-library/jest-dom'
@@ -15,7 +16,8 @@ vi.mock('../../lib/desktopRuntime', async (importOriginal) => {
   return { ...actual, isDesktopRuntime: () => runtimeMocks.isDesktopRuntime }
 })
 
-import { ModelSelector } from './ModelSelector'
+import { ModelSelector, type ModelSelectorHandle } from './ModelSelector'
+import { TOUCH_H5_ATTRIBUTE } from '../../lib/touchH5'
 import { useChatStore } from '../../stores/chatStore'
 import { useHahaOAuthStore } from '../../stores/hahaOAuthStore'
 import { useHahaOpenAIOAuthStore } from '../../stores/hahaOpenAIOAuthStore'
@@ -86,18 +88,26 @@ describe('ModelSelector', () => {
     expect(search).toHaveAttribute('role', 'combobox')
     expect(search).toHaveAttribute('aria-controls', alpha.closest('[role="listbox"]')?.id)
     expect(search).toHaveAttribute('aria-expanded', 'true')
+    // Before keyboard navigation begins, the selected option has the resting
+    // highlight without the active-option focus ring.
+    expect(alpha).toHaveClass('v6c-row-highlight')
+    expect(alpha).not.toHaveClass('ring-[var(--color-border-focus)]')
     fireEvent.change(search, { target: { value: 'model' } })
 
     fireEvent.keyDown(search, { key: 'ArrowDown' })
     expect(search).toHaveAttribute('aria-activedescendant', alpha.id)
     expect(alpha).toHaveAttribute('aria-selected', 'true')
-    expect(alpha).toHaveClass('v6c-row-highlight')
+    expect(alpha).toHaveClass('v6c-row-highlight', 'ring-[var(--color-border-focus)]')
 
     fireEvent.keyDown(search, { key: 'ArrowDown' })
     expect(search).toHaveAttribute('aria-activedescendant', beta.id)
     expect(beta).toHaveAttribute('aria-selected', 'false')
     expect(alpha).toHaveAttribute('aria-selected', 'true')
-    expect(beta).toHaveClass('v6c-row-highlight')
+    // Only the keyboard-active row keeps v6c-row-highlight; the previously
+    // selected row drops to a quiet hover tint so two rows never compete.
+    expect(beta).toHaveClass('v6c-row-highlight', 'ring-[var(--color-border-focus)]')
+    expect(alpha).not.toHaveClass('v6c-row-highlight')
+    expect(alpha).toHaveClass('bg-[var(--color-surface-hover)]')
 
     fireEvent.keyDown(search, { key: 'ArrowUp' })
     expect(search).toHaveAttribute('aria-activedescendant', alpha.id)
@@ -157,17 +167,22 @@ describe('ModelSelector', () => {
     const alpha = within(dropdown).getByRole('option', { name: /runtime-alpha/ })
     const beta = within(dropdown).getByRole('option', { name: /runtime-beta/ })
 
+    const group = within(dropdown).getByRole('group', { name: 'Keyboard Provider' })
+    expect(group.firstElementChild).toHaveAttribute('aria-hidden', 'true')
+
     expect(alpha).toHaveAttribute('aria-selected', 'true')
     expect(beta).toHaveAttribute('aria-selected', 'false')
     fireEvent.change(search, { target: { value: 'runtime' } })
     fireEvent.keyDown(search, { key: 'ArrowDown' })
     expect(search).toHaveAttribute('aria-activedescendant', alpha.id)
-    expect(alpha).toHaveClass('v6c-row-highlight')
+    expect(alpha).toHaveClass('v6c-row-highlight', 'ring-[var(--color-border-focus)]')
     fireEvent.keyDown(search, { key: 'ArrowDown' })
     expect(search).toHaveAttribute('aria-activedescendant', beta.id)
     expect(beta).toHaveAttribute('aria-selected', 'false')
     expect(alpha).toHaveAttribute('aria-selected', 'true')
-    expect(beta).toHaveClass('v6c-row-highlight')
+    expect(beta).toHaveClass('v6c-row-highlight', 'ring-[var(--color-border-focus)]')
+    expect(alpha).not.toHaveClass('v6c-row-highlight')
+    expect(alpha).toHaveClass('bg-[var(--color-surface-hover)]')
 
     rerender(
       <ModelSelector
@@ -291,12 +306,14 @@ describe('ModelSelector', () => {
     expect(screen.getByTestId('model-selector-dropdown')).toBeInTheDocument()
   })
 
-  it('closes without selecting on Escape after keyboard navigation (#2106)', async () => {
+  it('closes without selecting on Escape and restores focus to the trigger (#2106)', async () => {
     useSettingsStore.setState({ locale: 'en', availableModels: MODELS, currentModel: MODELS[0] })
     const onChange = vi.fn()
     const onSelectComplete = vi.fn()
     render(<ModelSelector value="alpha" onChange={onChange} onSelectComplete={onSelectComplete} />)
 
+    const trigger = screen.getByRole('button', { name: /alpha/i })
+    trigger.focus()
     await clickByRole(/alpha/i)
     const dropdown = screen.getByTestId('model-selector-dropdown')
     const search = within(dropdown).getByRole('combobox', { name: 'Search models' })
@@ -306,6 +323,91 @@ describe('ModelSelector', () => {
     expect(onChange).not.toHaveBeenCalled()
     expect(onSelectComplete).not.toHaveBeenCalled()
     expect(screen.queryByTestId('model-selector-dropdown')).not.toBeInTheDocument()
+    expect(trigger).toHaveFocus()
+  })
+
+  it('restores focus to an imperative opener (e.g. /model from composer) on Escape without stealing focus on outside click (#2106)', async () => {
+    useSettingsStore.setState({ locale: 'en', availableModels: MODELS, currentModel: MODELS[0] })
+    const ref = createRef<ModelSelectorHandle>()
+    render(
+      <>
+        <input aria-label="Mock composer" />
+        <button type="button">Outside target</button>
+        <ModelSelector ref={ref} value="alpha" onChange={vi.fn()} />
+      </>,
+    )
+
+    const composer = screen.getByRole('textbox', { name: 'Mock composer' })
+    composer.focus()
+    await act(async () => {
+      ref.current?.open()
+      await Promise.resolve()
+    })
+    const search = within(screen.getByTestId('model-selector-dropdown')).getByRole('combobox', { name: 'Search models' })
+    expect(search).toHaveFocus()
+
+    fireEvent.keyDown(search, { key: 'Escape' })
+    expect(screen.queryByTestId('model-selector-dropdown')).not.toBeInTheDocument()
+    expect(composer).toHaveFocus()
+
+    await act(async () => {
+      ref.current?.open()
+      await Promise.resolve()
+    })
+    const outside = screen.getByRole('button', { name: 'Outside target' })
+    outside.focus()
+    fireEvent.pointerDown(outside)
+    expect(screen.queryByTestId('model-selector-dropdown')).not.toBeInTheDocument()
+    expect(outside).toHaveFocus()
+  })
+
+  it('returns focus to the trigger after Enter selection when onSelectComplete is omitted (#2106)', async () => {
+    useSettingsStore.setState({ locale: 'en', availableModels: MODELS, currentModel: MODELS[0] })
+    const onChange = vi.fn()
+    render(<ModelSelector value="alpha" onChange={onChange} />)
+
+    const trigger = screen.getByRole('button', { name: /alpha/i })
+    await clickByRole(/alpha/i)
+    const search = within(screen.getByTestId('model-selector-dropdown')).getByRole('combobox', { name: 'Search models' })
+    fireEvent.keyDown(search, { key: 'ArrowDown' })
+    fireEvent.keyDown(search, { key: 'ArrowDown' })
+    fireEvent.keyDown(search, { key: 'Enter' })
+
+    expect(onChange).toHaveBeenCalledWith('beta')
+    expect(screen.queryByTestId('model-selector-dropdown')).not.toBeInTheDocument()
+    expect(trigger).toHaveFocus()
+  })
+
+  it('auto-focuses search on narrow desktop browsers while keeping touch H5 sheet focus off the input (#2106)', async () => {
+    Object.assign(runtimeMocks, { isMobileViewport: true, isDesktopRuntime: false })
+    useSettingsStore.setState({ locale: 'en', availableModels: MODELS, currentModel: MODELS[0] })
+
+    const { unmount } = render(<ModelSelector value="alpha" onChange={vi.fn()} />)
+    await clickByRole(/alpha/i)
+    let sheet = screen.getByTestId('model-selector-dropdown')
+    let search = within(sheet).getByRole('combobox', { name: 'Search models' })
+    expect(sheet).toHaveAttribute('tabindex', '-1')
+    expect(search).toHaveFocus()
+    unmount()
+
+    document.documentElement.setAttribute(TOUCH_H5_ATTRIBUTE, '')
+    try {
+      render(<ModelSelector value="alpha" onChange={vi.fn()} />)
+      await clickByRole(/alpha/i)
+      sheet = screen.getByTestId('model-selector-dropdown')
+      search = within(sheet).getByRole('combobox', { name: 'Search models' })
+      expect(sheet).toHaveAttribute('tabindex', '-1')
+      expect(sheet).toHaveFocus()
+      expect(search).not.toHaveFocus()
+
+      // A hardware-keyboard ArrowDown from the sheet moves focus into the
+      // combobox so aria-activedescendant lives on the focused element.
+      fireEvent.keyDown(sheet, { key: 'ArrowDown' })
+      expect(search).toHaveFocus()
+      expect(search).toHaveAttribute('aria-activedescendant', within(sheet).getByRole('option', { name: /Alpha/ }).id)
+    } finally {
+      document.documentElement.removeAttribute(TOUCH_H5_ATTRIBUTE)
+    }
   })
 
   it('resets keyboard navigation when the search query changes (#2106)', async () => {
@@ -541,7 +643,7 @@ describe('ModelSelector', () => {
     expect(screen.getByRole('option', { name: /Opus 4\.8/ })).toBeInTheDocument()
     expect(screen.getByRole('option', { name: /Sonnet 5\.5/ })).toBeInTheDocument()
     expect(screen.getByRole('option', { name: /^Sonnet 5 / })).toBeInTheDocument()
-    expect(screen.getAllByRole('button', { name: /Opus 4\.7/ }).length).toBeGreaterThan(0)
+    expect(screen.getByRole('option', { name: /Opus 4\.7/ })).toBeInTheDocument()
     await clickByRole(/Opus 5\.5/, 'option')
     expect(onRuntimeChange).toHaveBeenCalledWith(expect.objectContaining({
       providerId: null, modelId: 'claude-opus-5-5',
@@ -860,7 +962,7 @@ describe('ModelSelector', () => {
     expect(trigger.parentElement).toHaveClass('h-10', 'border-[var(--color-border)]')
     fireEvent.click(trigger)
     const dropdown = screen.getByTestId('model-selector-dropdown')
-    expect(within(dropdown).queryByRole('button', { name: /Alpha/ })).not.toBeInTheDocument()
+    expect(within(dropdown).queryByRole('option', { name: /Alpha/ })).not.toBeInTheDocument()
     fireEvent.click(within(dropdown).getByRole('option', { name: /Provider Model/ }))
 
     expect(onChange).toHaveBeenCalledWith('provider-model')
@@ -905,7 +1007,7 @@ describe('ModelSelector', () => {
     expect(dropdown).toHaveClass('overflow-hidden')
 
     fireEvent.change(search, { target: { value: 'careful' } })
-    expect(within(dropdown).queryByRole('button', { name: /Alpha/ })).not.toBeInTheDocument()
+    expect(within(dropdown).queryByRole('option', { name: /Alpha/ })).not.toBeInTheDocument()
     expect(within(dropdown).getByRole('option', { name: /Beta/ })).toBeInTheDocument()
 
     fireEvent.change(search, { target: { value: 'missing' } })
@@ -980,7 +1082,7 @@ describe('ModelSelector', () => {
     fireEvent.change(search, {
       target: { value: 'fast' },
     })
-    expect(within(dropdown).queryByRole('button', { name: /provider-main/ })).not.toBeInTheDocument()
+    expect(within(dropdown).queryByRole('option', { name: /provider-main/ })).not.toBeInTheDocument()
     await act(async () => {
       fireEvent.click(within(dropdown).getByRole('option', { name: /provider-fast/ }))
       await Promise.resolve()
@@ -2322,7 +2424,7 @@ describe('controlled runtime pickers outside the composer', () => {
     const loadingNotice = within(dropdown).getByTestId('antigravity-models-loading')
     expect(loadingNotice).toBeInTheDocument()
     expect(loadingNotice.querySelector('svg.animate-spin')).toBeInTheDocument()
-    expect(within(dropdown).queryByRole('button', { name: /Default model/ })).not.toBeInTheDocument()
+    expect(within(dropdown).queryByRole('option', { name: /Default model/ })).not.toBeInTheDocument()
 
     act(() => {
       useProviderStore.setState({
@@ -2334,7 +2436,7 @@ describe('controlled runtime pickers outside the composer', () => {
     const notice = within(screen.getByTestId('model-selector-dropdown')).getByRole('status')
     expect(notice).toHaveTextContent('agy acp --login')
     expect(notice).toHaveClass('rounded-[var(--radius-control)]')
-    expect(within(screen.getByTestId('model-selector-dropdown')).queryByRole('button', { name: /Default model/ })).not.toBeInTheDocument()
+    expect(within(screen.getByTestId('model-selector-dropdown')).queryByRole('option', { name: /Default model/ })).not.toBeInTheDocument()
   })
 
   it('adapts per-model Antigravity reasoning efforts: 3 levels for Carbon, 0 levels (hidden) for Orchestrator, and clamps xhigh on switch', async () => {
