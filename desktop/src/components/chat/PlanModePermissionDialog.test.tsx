@@ -395,7 +395,7 @@ describe('plan mode permission UI', () => {
       expect(screen.getByTestId('model-selector-dropdown')).toBeTruthy()
     })
     // Anchored so the official catalog's "Sonnet 5.5" is not also matched.
-    fireEvent.click(screen.getByRole('button', { name: /^Sonnet 5(?![.\d])/ }))
+    fireEvent.click(screen.getByRole('option', { name: /^Sonnet 5(?![.\d])/ }))
 
     await waitFor(() => {
       expect(screen.getByTestId('plan-execution-model').textContent).toContain('applies on submit')
@@ -440,7 +440,7 @@ describe('plan mode permission UI', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Execution model' }))
     await screen.findByTestId('model-selector-dropdown')
-    fireEvent.click(screen.getByRole('button', { name: /^Sonnet 5(?![.\d])/ }))
+    fireEvent.click(screen.getByRole('option', { name: /^Sonnet 5(?![.\d])/ }))
     fireEvent.click(screen.getByRole('button', { name: 'Approve plan' }))
     const store = useChatStore.getState()
     act(() => store.handleServerMessage('session-1', {
@@ -477,7 +477,7 @@ describe('plan mode permission UI', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Execution model' }))
     await screen.findByTestId('model-selector-dropdown')
-    expect(screen.queryByRole('button', { name: /^Sonnet 5(?![.\d])/ })).toBeNull()
+    expect(screen.queryByRole('option', { name: /^Sonnet 5(?![.\d])/ })).toBeNull()
     expect(screen.getByTestId('model-selector-dropdown').textContent).toContain('deepseek-v4-pro')
   })
 
@@ -524,7 +524,7 @@ describe('plan mode permission UI', () => {
     await waitFor(() => {
       expect(screen.getByTestId('model-selector-dropdown')).toBeTruthy()
     })
-    fireEvent.click(screen.getByRole('button', { name: /^Sonnet 5(?![.\d])/ }))
+    fireEvent.click(screen.getByRole('option', { name: /^Sonnet 5(?![.\d])/ }))
 
     await waitFor(() => {
       expect(screen.getByTestId('plan-execution-model').textContent).toContain('Sonnet 5')
@@ -575,7 +575,7 @@ describe('plan mode permission UI', () => {
     await waitFor(() => {
       expect(screen.getByTestId('model-selector-dropdown')).toBeTruthy()
     })
-    fireEvent.click(screen.getByRole('button', { name: /^Sonnet 5(?![.\d])/ }))
+    fireEvent.click(screen.getByRole('option', { name: /^Sonnet 5(?![.\d])/ }))
     await waitFor(() => {
       expect(screen.getByTestId('plan-execution-model').textContent).toContain('applies on submit')
     })
@@ -617,7 +617,7 @@ describe('plan mode permission UI', () => {
     await waitFor(() => {
       expect(screen.getByTestId('model-selector-dropdown')).toBeTruthy()
     })
-    fireEvent.click(screen.getByRole('button', { name: /^Sonnet 5(?![.\d])/ }))
+    fireEvent.click(screen.getByRole('option', { name: /^Sonnet 5(?![.\d])/ }))
     await waitFor(() => {
       expect(screen.getByTestId('plan-execution-model').textContent).toContain('applies on submit')
     })
@@ -627,7 +627,7 @@ describe('plan mode permission UI', () => {
     await waitFor(() => {
       expect(screen.getByTestId('model-selector-dropdown')).toBeTruthy()
     })
-    fireEvent.click(screen.getByRole('button', { name: /Opus 4\.8/ }))
+    fireEvent.click(screen.getByRole('option', { name: /Opus 4\.8/ }))
 
     await waitFor(() => {
       expect(screen.getByTestId('plan-execution-model').textContent).not.toContain('applies on submit')

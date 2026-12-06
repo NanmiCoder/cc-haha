@@ -463,6 +463,12 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   // they used to spell the condition out separately, which is how one branch
   // ends up locked while the other keeps accepting text.
   const composerDisabled = isWorkspaceMissing || launchTransitioning || isPreparingTurn || questionPending
+  // On a touch-H5 phone, focusing the composer raises the soft keyboard. The
+  // model sheet already avoids that on close; a model pick must not undo it.
+  const focusComposerAfterModelSelect = useCallback(() => {
+    if (!visible || composerDisabled || isTouchH5Document()) return
+    composerRef.current?.focus()
+  }, [composerDisabled, visible])
   // A hidden composer keeps its state but is not where the user is looking, so
   // dictation started in it must not survive the switch.
   const dictation = useComposerDictation({
@@ -2470,6 +2476,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
                   disabled={isActive}
                   compact={useCompactControls}
                   fluid={isMobileComposer}
+                  onSelectComplete={focusComposerAfterModelSelect}
                 />
               )}
               {memberRuntimeSelection && (
@@ -2480,6 +2487,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
                   disabled={isActive || memberRuntimeSaving || !memberRuntimeEditable}
                   compact={useCompactControls}
                   fluid={isMobileComposer}
+                  onSelectComplete={focusComposerAfterModelSelect}
                 />
               )}
               <VoiceInputButton dictation={dictation} blocked={composerDisabled} mobile={isMobileComposer} />
