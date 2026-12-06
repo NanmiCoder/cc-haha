@@ -13,6 +13,7 @@ import {
 import { CHAT_APPEARANCE_STORAGE_KEY, migrateChatAppearance } from './chatAppearance'
 import { COMPLETION_SOUND_STORAGE_KEY } from './completionSound'
 import { PREVENT_SLEEP_STORAGE_KEY } from './preventSleepPreference'
+import { SIDEBAR_POSITIONS, SIDEBAR_POSITION_STORAGE_KEY } from './sidebarPosition'
 import {
   ANTIGRAVITY_ENABLED_STORAGE_KEY,
   ANTIGRAVITY_LAST_ENGINE_STORAGE_KEY,
@@ -24,7 +25,7 @@ import {
   parseCustomThemeOverlay,
 } from '../theme/customThemeRuntime'
 
-export const CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION = 10
+export const CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION = 11
 export const DESKTOP_PERSISTENCE_VERSION_KEY = 'cc-haha.persistence.schemaVersion'
 
 type DesktopMigrationReport = {
@@ -470,6 +471,10 @@ export function runDesktopPersistenceMigrations(storage: StorageLike | null = ge
       report.migratedKeys.push(COMPLETION_SOUND_STORAGE_KEY)
     }
   })
+  // Schema 11 adds primary sidebar docking position ('left' | 'right').
+  // Unset means the default ('left'); valid choices survive upgrades and invalid values are cleared.
+  runMigrationStep(report, SIDEBAR_POSITION_STORAGE_KEY, () =>
+    normalizeEnumKey(storage, SIDEBAR_POSITION_STORAGE_KEY, [...SIDEBAR_POSITIONS], report))
   try {
     storage.setItem(DESKTOP_PERSISTENCE_VERSION_KEY, String(CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION))
   } catch {

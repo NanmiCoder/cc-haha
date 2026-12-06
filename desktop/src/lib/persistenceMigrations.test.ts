@@ -14,6 +14,7 @@ import {
 import { CHAT_APPEARANCE_STORAGE_KEY, DEFAULT_CHAT_APPEARANCE } from './chatAppearance'
 import { COMPLETION_SOUND_STORAGE_KEY } from './completionSound'
 import { PREVENT_SLEEP_STORAGE_KEY } from './preventSleepPreference'
+import { SIDEBAR_POSITION_STORAGE_KEY } from './sidebarPosition'
 import {
   ANTIGRAVITY_ENABLED_STORAGE_KEY,
   ANTIGRAVITY_LAST_ENGINE_STORAGE_KEY,
@@ -742,6 +743,34 @@ describe('desktop persistence migrations', () => {
     const normalized = runDesktopPersistenceMigrations()
     expect(normalized.migratedKeys).toContain(COMPLETION_SOUND_STORAGE_KEY)
     expect(window.localStorage.getItem(COMPLETION_SOUND_STORAGE_KEY)).toBe('0')
+  })
+
+  test('upgrades a frozen schema-10 install with sidebar position unset, preserves left/right, and drops invalid values', () => {
+    window.localStorage.setItem(DESKTOP_PERSISTENCE_VERSION_KEY, '10')
+    window.localStorage.setItem('cc-haha-theme', 'white')
+    window.localStorage.setItem(PREVENT_SLEEP_STORAGE_KEY, '0')
+    window.localStorage.setItem(COMPLETION_SOUND_STORAGE_KEY, '0')
+    window.localStorage.setItem('unrelated-user-key', 'keep')
+
+    const report = runDesktopPersistenceMigrations()
+    expect(window.localStorage.getItem(DESKTOP_PERSISTENCE_VERSION_KEY)).toBe(String(CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION))
+    expect(report.migratedKeys).not.toContain(SIDEBAR_POSITION_STORAGE_KEY)
+    expect(window.localStorage.getItem(SIDEBAR_POSITION_STORAGE_KEY)).toBeNull()
+    expect(window.localStorage.getItem('unrelated-user-key')).toBe('keep')
+
+    // Preserves valid 'left' and 'right' selections idempotently.
+    for (const valid of ['left', 'right'] as const) {
+      window.localStorage.setItem(SIDEBAR_POSITION_STORAGE_KEY, valid)
+      expect(runDesktopPersistenceMigrations().migratedKeys).toEqual([])
+      expect(window.localStorage.getItem(SIDEBAR_POSITION_STORAGE_KEY)).toBe(valid)
+    }
+
+    // Strips invalid values so the store falls back cleanly to 'left'.
+    window.localStorage.setItem(SIDEBAR_POSITION_STORAGE_KEY, 'top')
+    const normalized = runDesktopPersistenceMigrations()
+    expect(normalized.migratedKeys).toContain(SIDEBAR_POSITION_STORAGE_KEY)
+    expect(window.localStorage.getItem(SIDEBAR_POSITION_STORAGE_KEY)).toBeNull()
+    expect(runDesktopPersistenceMigrations().migratedKeys).toEqual([])
   })
 
 })

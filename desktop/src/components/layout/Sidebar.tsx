@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom'
 import { Archive, Bell, CalendarClock, Check, ChevronRight, Clock, Copy, Download, Ellipsis, Folder, FolderOpen, FolderPlus, ListChecks, Pencil, Pin, PinOff, Plus, RefreshCw, RotateCcw, Search, Settings, Smartphone, SquarePen, Store, Trash2, X } from 'lucide-react'
 import { releaseWorkspaceSession } from '../../lib/workspace/releaseSession'
 import { useSessionStore } from '../../stores/sessionStore'
-import { useUIStore } from '../../stores/uiStore'
+import { useUIStore, type SidebarPosition } from '../../stores/uiStore'
 import { useTranslation, type TranslationKey } from '../../i18n'
 import { BrandSeal } from '@/components/composite/BrandSeal'
 import { Button } from '@/components/ui/Button'
@@ -19,6 +19,7 @@ import { GlobalSearchModal } from '../search/GlobalSearchModal'
 import { FindInPageModal } from '../search/FindInPageModal'
 import { ProjectEditorModal, type ProjectEditorSubmission } from './ProjectEditorModal'
 import { ServerEnvironmentSwitcher } from './ServerEnvironmentSwitcher'
+import { hasCustomWindowControls } from './WindowControls'
 import { SidebarSessionCard } from './SidebarSessionCard'
 import { SidebarTaskList } from './SidebarTaskList'
 import { SIDEBAR_PROJECT_SESSION_PREVIEW_LIMIT } from '../../lib/sessionListPagination'
@@ -161,6 +162,7 @@ export function Sidebar({
   const setSessionsArchived = useSessionStore((s) => s.setSessionsArchived)
   const addToast = useUIStore((s) => s.addToast)
   const sidebarOpen = useUIStore((s) => s.sidebarOpen)
+  const sidebarPosition = useUIStore((s) => s.sidebarPosition)
   const setSidebarOpen = useUIStore((s) => s.setSidebarOpen)
   const toggleSidebar = useUIStore((s) => s.toggleSidebar)
   const activeModal = useUIStore((s) => s.activeModal)
@@ -315,6 +317,8 @@ export function Sidebar({
     }
   }, [closeAllSidebarMenus, hasOpenSidebarMenu])
 
+  const isRightSidebar = sidebarPosition === 'right'
+
   const sessionContextMenuPosition = useAnchoredPosition({
     open: contextMenu !== null,
     anchorRect: {
@@ -324,6 +328,7 @@ export function Sidebar({
       right: contextMenu?.x ?? 0,
     },
     floatingRef: sessionContextMenuRef,
+    placement: isRightSidebar ? 'bottom-end' : 'bottom-start',
     offset: 0,
     clampHeight: true,
   })
@@ -729,9 +734,11 @@ export function Sidebar({
     event.stopPropagation()
     const rect = event.currentTarget.getBoundingClientRect()
     const width = type === 'sort' ? 230 : 260
+    const fitsRight = rect.right + 8 + width <= window.innerWidth - 10
+    const preferredX = fitsRight ? rect.right + 8 : rect.left - width - 8
     setProjectHeaderSubmenu({
       type,
-      x: Math.max(10, Math.min(rect.right + 8, window.innerWidth - width - 10)),
+      x: Math.max(10, Math.min(preferredX, window.innerWidth - width - 10)),
       y: Math.max(10, Math.min(rect.top - 8, window.innerHeight - 170)),
     })
   }, [])
@@ -1331,6 +1338,9 @@ export function Sidebar({
   }, [handleExitBatchMode, isBatchMode, selectSessions, visibleBatchSessionIds])
 
   const isMacDesktop = getDesktopHost().isDesktop && detectPlatform() === 'mac'
+  const reserveMacTrafficLights = isMacDesktop && !isRightSidebar
+  const reserveWindowsControls = hasCustomWindowControls() && isRightSidebar
+  const reserveRailTopBar = reserveMacTrafficLights || reserveWindowsControls
   const sidebarTransition = useSidebarTransition(expanded)
   const expandedLayerRef = useCallback((node: HTMLDivElement | null) => {
     if (node) node.inert = sidebarTransition.expandedExiting
@@ -1350,6 +1360,7 @@ export function Sidebar({
           active={activeTabId === SCHEDULED_TAB_ID}
           collapsed={collapsed}
           label={t('sidebar.scheduled')}
+          tooltipPlacement={isRightSidebar ? 'bottom-end' : 'bottom-start'}
           onClick={() => {
             useTabStore.getState().openTab(SCHEDULED_TAB_ID, t('sidebar.scheduled'), 'scheduled')
           }}
@@ -1362,6 +1373,7 @@ export function Sidebar({
             active={phoneConnectionActive}
             collapsed={collapsed}
             label={t('settings.tab.h5Access')}
+            tooltipPlacement={isRightSidebar ? 'bottom-end' : 'bottom-start'}
             onClick={() => {
               useUIStore.getState().setPendingSettingsTab('h5Access')
               useUIStore.getState().setActiveSettingsTab('h5Access')
@@ -1376,6 +1388,7 @@ export function Sidebar({
           active={activeTabId === MARKET_TAB_ID || activeTabId === CONNECTORS_TAB_ID}
           collapsed={collapsed}
           label={t('sidebar.extensions')}
+          tooltipPlacement={isRightSidebar ? 'bottom-end' : 'bottom-start'}
           onClick={() => {
             useTabStore.getState().openTab(MARKET_TAB_ID, t('sidebar.extensions'), 'market')
           }}
@@ -1402,7 +1415,7 @@ export function Sidebar({
             collapsed={collapsed}
             label={t('sidebar.settings')}
             tooltip={appVersion ? `${t('sidebar.settings')} · v${appVersion}` : t('sidebar.settings')}
-            tooltipPlacement="top-start"
+            tooltipPlacement={isRightSidebar ? 'top-end' : 'top-start'}
             icon={<Settings size={iconSize} strokeWidth={ICON_STROKE} aria-hidden="true" />}
             onClick={() => {
               if (showPhoneConnection && activeSettingsTab === 'h5Access') {
@@ -1436,6 +1449,7 @@ export function Sidebar({
     <aside
       className="sidebar-panel relative h-full select-none"
       data-state={expanded ? 'open' : 'closed'}
+      data-position={sidebarPosition}
       data-transition-phase={sidebarTransition.phase}
       aria-label={t('sidebar.regionLabel')}
     >
@@ -1462,46 +1476,93 @@ export function Sidebar({
           <div
             data-testid={expandedLayerActive ? 'sidebar-title-region' : undefined}
             data-desktop-drag-region={expandedLayerActive ? true : undefined}
-            style={isMacDesktop ? { paddingLeft: 'calc(88px / var(--app-zoom, 1))' } : undefined}
-            className={`sidebar-band sidebar-band--header flex h-[52px] shrink-0 items-center pr-2 ${isMacDesktop ? '' : 'pl-2.5'}`}
+            style={reserveMacTrafficLights
+              ? { paddingLeft: 'calc(88px / var(--app-zoom, 1))' }
+              : reserveWindowsControls
+                ? { paddingRight: '142px' }
+                : undefined}
+            className={`sidebar-band sidebar-band--header flex h-[52px] shrink-0 items-center ${
+              isRightSidebar
+                ? `pl-2 ${reserveWindowsControls ? '' : 'pr-2.5'}`
+                : `pr-2 ${reserveMacTrafficLights ? '' : 'pl-2.5'}`
+            }`}
           >
-            <div className="flex w-full items-center justify-between gap-2">
-              {/* Expanded, the wordmark sits cleanly beside the macOS traffic lights
-                  (x ≈ 16..76 DIPs on macOS 26+, 16..68 DIPs on earlier releases, unscaled
-                  by webContents zoom) inside the shared 52px window topbar. */}
-              <div
-                data-testid={expandedLayerActive ? 'sidebar-brand-slot' : undefined}
-                className="flex min-w-0 items-center gap-2"
-              >
-                <span className="truncate text-[15px] font-semibold leading-5 tracking-tight text-[var(--color-text-primary)]">
-                  cc-<span className="text-[var(--color-brand)]">haha</span>
-                </span>
+            {isRightSidebar ? (
+              <div className="flex w-full min-w-0 items-center justify-between gap-1.5">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={toggleSidebar}
+                    data-testid={expandedLayerActive ? 'sidebar-collapse-button' : undefined}
+                    className="sidebar-toggle-button sidebar-toggle-button--open flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--radius-control)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--color-surface-sidebar)]"
+                    aria-label={t('sidebar.collapse')}
+                    title={t('sidebar.collapse')}
+                    tabIndex={expandedLayerActive ? undefined : -1}
+                  >
+                    <SidebarToggleIcon collapsed={false} position={sidebarPosition} />
+                  </button>
+                  <div
+                    data-testid={expandedLayerActive ? 'sidebar-brand-slot' : undefined}
+                    className="flex min-w-0 items-center gap-2"
+                  >
+                    <span className="truncate text-[15px] font-semibold leading-5 tracking-tight text-[var(--color-text-primary)]">
+                      cc-<span className="text-[var(--color-brand)]">haha</span>
+                    </span>
+                  </div>
+                </div>
+                <div className="flex shrink-0 items-center gap-0.5">
+                  <a
+                    href="https://github.com/NanmiCoder/cc-haha"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex h-7 w-7 items-center justify-center rounded-[var(--radius-control)] text-[var(--color-text-tertiary)] transition-colors hover:bg-[var(--color-sidebar-item-hover)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]"
+                    title="GitHub"
+                    tabIndex={expandedLayerActive ? undefined : -1}
+                    aria-hidden={!expandedLayerActive || undefined}
+                  >
+                    <GitHubIcon />
+                  </a>
+                </div>
               </div>
-              <div className="flex shrink-0 items-center gap-0.5">
-                <a
-                  href="https://github.com/NanmiCoder/cc-haha"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex h-7 w-7 items-center justify-center rounded-[var(--radius-control)] text-[var(--color-text-tertiary)] transition-colors hover:bg-[var(--color-sidebar-item-hover)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]"
-                  title="GitHub"
-                  tabIndex={expandedLayerActive ? undefined : -1}
-                  aria-hidden={!expandedLayerActive || undefined}
+            ) : (
+              <div className="flex w-full items-center justify-between gap-2">
+                {/* Expanded, the wordmark sits cleanly beside the macOS traffic lights
+                    (x ≈ 16..76 DIPs on macOS 26+, 16..68 DIPs on earlier releases, unscaled
+                    by webContents zoom) inside the shared 52px window topbar. */}
+                <div
+                  data-testid={expandedLayerActive ? 'sidebar-brand-slot' : undefined}
+                  className="flex min-w-0 items-center gap-2"
                 >
-                  <GitHubIcon />
-                </a>
-                <button
-                  type="button"
-                  onClick={toggleSidebar}
-                  data-testid={expandedLayerActive ? 'sidebar-collapse-button' : undefined}
-                  className="sidebar-toggle-button sidebar-toggle-button--open flex h-7 w-7 items-center justify-center rounded-[var(--radius-control)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--color-surface-sidebar)]"
-                  aria-label={t('sidebar.collapse')}
-                  title={t('sidebar.collapse')}
-                  tabIndex={expandedLayerActive ? undefined : -1}
-                >
-                  <SidebarToggleIcon collapsed={false} />
-                </button>
+                  <span className="truncate text-[15px] font-semibold leading-5 tracking-tight text-[var(--color-text-primary)]">
+                    cc-<span className="text-[var(--color-brand)]">haha</span>
+                  </span>
+                </div>
+                <div className="flex shrink-0 items-center gap-0.5">
+                  <a
+                    href="https://github.com/NanmiCoder/cc-haha"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex h-7 w-7 items-center justify-center rounded-[var(--radius-control)] text-[var(--color-text-tertiary)] transition-colors hover:bg-[var(--color-sidebar-item-hover)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]"
+                    title="GitHub"
+                    tabIndex={expandedLayerActive ? undefined : -1}
+                    aria-hidden={!expandedLayerActive || undefined}
+                  >
+                    <GitHubIcon />
+                  </a>
+                  <button
+                    type="button"
+                    onClick={toggleSidebar}
+                    data-testid={expandedLayerActive ? 'sidebar-collapse-button' : undefined}
+                    className="sidebar-toggle-button sidebar-toggle-button--open flex h-7 w-7 items-center justify-center rounded-[var(--radius-control)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--color-surface-sidebar)]"
+                    aria-label={t('sidebar.collapse')}
+                    title={t('sidebar.collapse')}
+                    tabIndex={expandedLayerActive ? undefined : -1}
+                  >
+                    <SidebarToggleIcon collapsed={false} position={sidebarPosition} />
+                  </button>
+                </div>
               </div>
-            </div>
+            )}
           </div>
 
           <div
@@ -2030,7 +2091,7 @@ export function Sidebar({
           <div
             data-testid={railLayerActive ? 'sidebar-title-region' : undefined}
             data-desktop-drag-region={railLayerActive ? true : undefined}
-            className={`px-2 pb-2 ${isMacDesktop ? 'pt-[52px]' : 'pt-3'}`}
+            className={`px-2 pb-2 ${reserveRailTopBar ? 'pt-[52px]' : 'pt-3'}`}
           >
             <div className="flex w-full flex-col items-center gap-2">
               <div
@@ -2049,7 +2110,7 @@ export function Sidebar({
                   title={t('sidebar.expand')}
                   tabIndex={railLayerActive ? undefined : -1}
                 >
-                  <SidebarToggleIcon collapsed />
+                  <SidebarToggleIcon collapsed position={sidebarPosition} />
                 </button>
               </div>
             </div>
@@ -2057,7 +2118,7 @@ export function Sidebar({
 
           <div className="flex flex-1 flex-col items-center gap-1.5 px-2 pt-1">
             <Tooltip
-              placement="bottom-start"
+              placement={isRightSidebar ? 'bottom-end' : 'bottom-start'}
               appearance="surface"
               content={(
                 <span className="flex items-center gap-2 whitespace-nowrap font-medium">
@@ -2799,7 +2860,7 @@ function NavItem({
   collapsed: boolean
   label: string
   tooltip?: string
-  tooltipPlacement?: 'top-start' | 'bottom-start'
+  tooltipPlacement?: 'top-start' | 'top-end' | 'bottom-start' | 'bottom-end'
   onClick: () => void
   icon: React.ReactNode
   /** Shown as a kbd on hover; desktop only. */
@@ -2854,7 +2915,8 @@ function GitHubIcon() {
   )
 }
 
-function SidebarToggleIcon({ collapsed }: { collapsed: boolean }) {
+function SidebarToggleIcon({ collapsed, position = 'left' }: { collapsed: boolean; position?: SidebarPosition }) {
+  const pointsRight = position === 'right' ? !collapsed : collapsed
   return (
     <svg
       width={collapsed ? 16 : 14}
@@ -2865,7 +2927,7 @@ function SidebarToggleIcon({ collapsed }: { collapsed: boolean }) {
       aria-hidden="true"
     >
       <path
-        d={collapsed ? 'M5 3 9 7l-4 4' : 'M9 3 5 7l4 4'}
+        d={pointsRight ? 'M5 3 9 7l-4 4' : 'M9 3 5 7l4 4'}
         className="sidebar-toggle-chevron"
       />
     </svg>

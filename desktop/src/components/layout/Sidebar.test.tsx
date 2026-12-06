@@ -3866,7 +3866,52 @@ describe('Sidebar', () => {
         rerender(<Sidebar />)
         expect(screen.getByTestId('sidebar-title-region')).toHaveClass('pt-[52px]')
         expect(screen.getByTestId('sidebar-title-region').style.paddingLeft).toBe('')
+
+        // Docked right on macOS: traffic lights sit over TabBar, so Sidebar drops
+        // its top-left macOS inset and flips the toggle chevron direction.
+        act(() => {
+          useUIStore.setState({ sidebarOpen: true, sidebarPosition: 'right' } as Partial<ReturnType<typeof useUIStore.getState>>)
+        })
+        rerender(<Sidebar />)
+        expect(screen.getByRole('complementary')).toHaveAttribute('data-position', 'right')
+        expect(screen.getByTestId('sidebar-title-region').style.paddingLeft).toBe('')
+        expect(screen.getByTestId('sidebar-title-region')).toHaveClass('pl-2')
+        expect(screen.getByTestId('sidebar-collapse-button').querySelector('path')).toHaveAttribute('d', 'M5 3 9 7l-4 4')
+
+        act(() => {
+          useUIStore.setState({ sidebarOpen: false, sidebarPosition: 'right' } as Partial<ReturnType<typeof useUIStore.getState>>)
+        })
+        rerender(<Sidebar />)
+        expect(screen.getByTestId('sidebar-title-region')).toHaveClass('pt-3')
+        expect(screen.getByTestId('sidebar-title-region')).not.toHaveClass('pt-[52px]')
+        expect(screen.getByTestId('sidebar-expand-button').querySelector('path')).toHaveAttribute('d', 'M9 3 5 7l4 4')
+
+        // Docked right on Windows desktop: reserve room for top-right window controls
+        // when expanded and drop the collapsed rail below the 52px titlebar strip.
+        window.desktopHost = {
+          ...browserHost,
+          kind: 'electron',
+          isDesktop: true,
+          capabilities: { ...browserHost.capabilities, windowControls: true },
+        }
+        Object.defineProperty(window.navigator, 'platform', { configurable: true, value: 'Win32' })
+        Object.defineProperty(window.navigator, 'userAgent', {
+          configurable: true,
+          value: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+        })
+        act(() => {
+          useUIStore.setState({ sidebarOpen: true, sidebarPosition: 'right' } as Partial<ReturnType<typeof useUIStore.getState>>)
+        })
+        rerender(<Sidebar />)
+        expect(screen.getByTestId('sidebar-title-region').style.paddingRight).toBe('142px')
+
+        act(() => {
+          useUIStore.setState({ sidebarOpen: false, sidebarPosition: 'right' } as Partial<ReturnType<typeof useUIStore.getState>>)
+        })
+        rerender(<Sidebar />)
+        expect(screen.getByTestId('sidebar-title-region')).toHaveClass('pt-[52px]')
       } finally {
+        useUIStore.setState({ sidebarOpen: true, sidebarPosition: 'left' } as Partial<ReturnType<typeof useUIStore.getState>>)
         window.desktopHost = previousHost
         if (previousPlatform) {
           Object.defineProperty(window.navigator, 'platform', previousPlatform)
@@ -4016,6 +4061,41 @@ describe('Sidebar', () => {
       const contextMenu = screen.getByRole('menu')
       expect(aside).not.toContainElement(contextMenu)
       expect(document.body).toContainElement(contextMenu)
+    })
+
+    it('opens the project header submenu to the left when there is no room on the right edge', () => {
+      const at = new Date(Date.now() - 5 * 60_000).toISOString()
+      useSessionStore.setState({
+        sessions: [makeSession('s-right-sub', 'Right Submenu', '/workspace/right-repo', at)],
+      })
+      useUIStore.setState({ sidebarOpen: true, sidebarPosition: 'right' } as Partial<ReturnType<typeof useUIStore.getState>>)
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1200 })
+
+      try {
+        render(<Sidebar />)
+        fireEvent.click(screen.getByRole('button', { name: 'Project menu' }))
+        const headerMenu = screen.getByRole('menu')
+        const organizeItem = within(headerMenu).getByRole('menuitem', { name: 'Organize sidebar' })
+        vi.spyOn(organizeItem, 'getBoundingClientRect').mockReturnValue({
+          left: 920,
+          right: 1180,
+          top: 120,
+          bottom: 152,
+          width: 260,
+          height: 32,
+          x: 920,
+          y: 120,
+          toJSON: () => ({}),
+        })
+
+        fireEvent.click(organizeItem)
+        const menus = screen.getAllByRole('menu')
+        expect(menus).toHaveLength(2)
+        // Submenu width is 260, so rect.left (920) - 260 - 8 = 652px instead of overlapping on the right.
+        expect(menus[1]).toHaveStyle({ left: '652px' })
+      } finally {
+        useUIStore.setState({ sidebarPosition: 'left' } as Partial<ReturnType<typeof useUIStore.getState>>)
+      }
     })
 
     it('uses mutually exclusive padding and primary text color on a highlighted project row', async () => {

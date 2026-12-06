@@ -222,6 +222,7 @@ describe('AppShell boot flow', () => {
     })
     mocks.tabState.activeTabId = null
     mocks.tabState.tabs = []
+    useUIStore.setState({ sidebarOpen: true, sidebarPosition: 'left' })
     useSessionStore.setState({ sessions: [], activeSessionId: null, isLoading: false, error: null })
     useUIStore.setState({ sidebarOpen: true })
     Reflect.deleteProperty(window, 'desktopHost')
@@ -642,5 +643,94 @@ describe('AppShell boot flow', () => {
       'border-[var(--color-border)]',
     )
     expect(main).not.toHaveClass('surface-grain', 'md:m-1.5', 'md:rounded-[var(--radius-lg)]')
+  })
+
+  it('reverses the desktop shell and flips the canvas border without remounting content when docked right', async () => {
+    mocks.layout = 'desktop'
+
+    const { container } = render(<AppShell />)
+
+    const content = await screen.findByText('content loaded')
+    const shell = container.querySelector('.app-shell')!
+    const sidebarShell = screen.getByTestId('sidebar-shell')
+    const main = screen.getByRole('main')
+
+    expect(shell).toHaveAttribute('data-sidebar-position', 'left')
+    expect(shell).not.toHaveClass('flex-row-reverse')
+    expect(sidebarShell).toHaveAttribute('data-position', 'left')
+    expect(main).toHaveClass('border-l')
+
+    act(() => {
+      useUIStore.getState().setSidebarPosition('right')
+    })
+
+    expect(shell).toHaveAttribute('data-sidebar-position', 'right')
+    expect(shell).toHaveClass('flex-row-reverse')
+    expect(sidebarShell).toHaveAttribute('data-position', 'right')
+    expect(main).toHaveAttribute('data-sidebar-position', 'right')
+    expect(main).toHaveClass('border-r')
+    expect(main).not.toHaveClass('border-l')
+    // Flipping sides via flex-row-reverse keeps mounted content intact (no webview/terminal reload).
+    expect(screen.getByText('content loaded')).toBe(content)
+  })
+
+  it('pins custom Windows window controls to the top-right corner of the shell when the sidebar is docked right', async () => {
+    mocks.layout = 'desktop'
+    const previousHost = window.desktopHost
+    const previousPlatform = Object.getOwnPropertyDescriptor(window.navigator, 'platform')
+    Object.defineProperty(window.navigator, 'platform', { configurable: true, value: 'Win32' })
+    window.desktopHost = {
+      kind: 'electron',
+      isDesktop: true,
+      capabilities: {
+        appMode: false,
+        dialogs: false,
+        notifications: false,
+        previewWebview: false,
+        shell: false,
+        terminal: false,
+        updates: false,
+        windowControls: true,
+        zoom: false,
+      },
+      window: {
+        minimize: vi.fn().mockResolvedValue(undefined),
+        toggleMaximize: vi.fn().mockResolvedValue(undefined),
+        close: vi.fn().mockResolvedValue(undefined),
+        startDragging: vi.fn().mockResolvedValue(undefined),
+        requestAttention: vi.fn().mockResolvedValue(undefined),
+        focus: vi.fn().mockResolvedValue(undefined),
+        isMaximized: vi.fn().mockResolvedValue(false),
+        onResized: vi.fn().mockResolvedValue(() => {}),
+        onNativeMenuNavigate: vi.fn().mockResolvedValue(() => {}),
+      },
+    } as any
+
+    try {
+      useUIStore.setState({ sidebarOpen: true, sidebarPosition: 'right' })
+      render(<AppShell />)
+      await screen.findByText('content loaded')
+
+      const shellControls = screen.getByTestId('app-shell-window-controls')
+      expect(shellControls).toBeInTheDocument()
+      expect(shellControls).not.toHaveClass('border-b')
+
+      act(() => {
+        useUIStore.getState().setSidebarOpen(false)
+      })
+      expect(screen.getByTestId('app-shell-window-controls')).toHaveClass('border-b', 'bg-[var(--color-surface)]')
+
+      act(() => {
+        useUIStore.getState().setSidebarPosition('left')
+      })
+      expect(screen.queryByTestId('app-shell-window-controls')).not.toBeInTheDocument()
+    } finally {
+      window.desktopHost = previousHost
+      if (previousPlatform) {
+        Object.defineProperty(window.navigator, 'platform', previousPlatform)
+      } else {
+        Reflect.deleteProperty(window.navigator, 'platform')
+      }
+    }
   })
 })

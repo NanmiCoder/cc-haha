@@ -155,4 +155,18 @@ describe('ServerEnvironmentSwitcher', () => {
     expect(useUIStore.getState().activeSettingsTab).toBe('serverConnection')
     expect(useTabStore.getState().activeTabId).toBe(SETTINGS_TAB_ID)
   })
+
+  it('opens cleanly in both expanded and collapsed modes when the sidebar is docked right', async () => {
+    useUIStore.setState({ sidebarPosition: 'right' })
+    try {
+      const { rerender } = render(<ServerEnvironmentSwitcher expanded={false} />)
+      fireEvent.click(screen.getByTestId('sidebar-server-switcher-trigger'))
+      expect(await screen.findByTestId('sidebar-server-switcher-menu')).toBeInTheDocument()
+
+      rerender(<ServerEnvironmentSwitcher expanded />)
+      expect(screen.getByTestId('sidebar-server-switcher-trigger')).toBeInTheDocument()
+    } finally {
+      useUIStore.setState({ sidebarPosition: 'left' })
+    }
+  })
 })
