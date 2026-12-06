@@ -128,14 +128,26 @@ run_priv() {
 run_as_target() {
   if [ "$IS_ROOT" -eq 1 ]; then
     (
+      # runuser -u and non-login su preserve root's HOME=/root by default, which
+      # makes tools like bun.sh/install and `bun install` fail with EACCES under
+      # /root when running as TARGET_USER. Always reset user/home env vars.
+      local target_env=(
+        "HOME=${TARGET_HOME}"
+        "USER=${TARGET_USER}"
+        "LOGNAME=${TARGET_USER}"
+        "BUN_INSTALL=${TARGET_HOME}/.bun"
+        "XDG_CONFIG_HOME=${TARGET_HOME}/.config"
+        "XDG_CACHE_HOME=${TARGET_HOME}/.cache"
+        "XDG_DATA_HOME=${TARGET_HOME}/.local/share"
+      )
       if command -v runuser >/dev/null 2>&1; then
         if ! runuser -u "$TARGET_USER" -- test -x "$PWD" 2>/dev/null; then
           cd "$TARGET_HOME" 2>/dev/null || cd /
         fi
-        exec runuser -u "$TARGET_USER" -- "$@"
+        exec runuser -u "$TARGET_USER" -- env "${target_env[@]}" "$@"
       else
         cd "$TARGET_HOME" 2>/dev/null || cd /
-        exec su -s /bin/bash "$TARGET_USER" -c "$(printf '%q ' "$@")"
+        exec su -s /bin/bash "$TARGET_USER" -c "$(printf '%q ' env "${target_env[@]}" "$@")"
       fi
     )
   else
@@ -199,7 +211,8 @@ ensure_target_user() {
     if [ -z "$TARGET_HOME" ]; then
       TARGET_HOME="/home/${TARGET_USER}"
     fi
-    mkdir -p "$TARGET_HOME/.claude" "$WORKSPACE_ROOT"
+    mkdir -p "$TARGET_HOME" "$TARGET_HOME/.claude" "$WORKSPACE_ROOT"
+    chown "${TARGET_USER}:${TARGET_USER}" "$TARGET_HOME"
     chown -R "${TARGET_USER}:${TARGET_USER}" "$TARGET_HOME/.claude" "$WORKSPACE_ROOT"
   fi
 }
@@ -382,7 +395,7 @@ ensure_bun() {
     warn "npmmirror Bun download did not succeed; falling back to ${BUN_INSTALL_URL}."
   fi
 
-  if ! run_as_target bash -c "curl -fsSL '${BUN_INSTALL_URL}' | bash"; then
+  if ! run_as_target bash -c "set -o pipefail; curl -fsSL '${BUN_INSTALL_URL}' | bash"; then
     err "Failed to install Bun from ${BUN_INSTALL_URL}."
     warn_proxy_env_if_set
     err "If GitHub is slow/unreachable on this server, re-run with --cn or pass CC_HAHA_BUN_INSTALL_URL=<mirror>."
@@ -475,6 +488,13 @@ if [ "\$(id -u)" -eq 0 ]; then
     unset CALLER_DIR
   fi
   ENV_ARGS=(
+    "HOME=${TARGET_HOME}"
+    "USER=${TARGET_USER}"
+    "LOGNAME=${TARGET_USER}"
+    "BUN_INSTALL=${TARGET_HOME}/.bun"
+    "XDG_CONFIG_HOME=${TARGET_HOME}/.config"
+    "XDG_CACHE_HOME=${TARGET_HOME}/.cache"
+    "XDG_DATA_HOME=${TARGET_HOME}/.local/share"
     "APP_VERSION=\${APP_VERSION}"
     "CLAUDE_CONFIG_DIR=\${CLAUDE_CONFIG_DIR}"
     "SERVER_PORT=\${SERVER_PORT}"
@@ -572,6 +592,7 @@ User=${TARGET_USER}
 Group=${TARGET_USER}
 WorkingDirectory=${INSTALL_DIR}
 Environment=NODE_ENV=production
+Environment=HOME=${TARGET_HOME}
 Environment=APP_VERSION=${APP_VERSION}
 Environment=CLAUDE_CONFIG_DIR=${TARGET_HOME}/.claude
 Environment=CC_HAHA_SERVER_MODE=remote
@@ -621,6 +642,7 @@ After=network-online.target
 Type=simple
 WorkingDirectory=${INSTALL_DIR}
 Environment=NODE_ENV=production
+Environment=HOME=${TARGET_HOME}
 Environment=APP_VERSION=${APP_VERSION}
 Environment=CC_HAHA_SERVER_MODE=remote
 ${PUBLIC_URL:+Environment=CC_HAHA_PUBLIC_URL=${PUBLIC_URL}}
