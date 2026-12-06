@@ -32,6 +32,7 @@ import {
 } from '../../stores/projectDisplayNameStore'
 import { openDesktopNotificationTarget } from '../../lib/desktopNotificationNavigation'
 import { TabBar } from './TabBar'
+import { WindowControls, hasCustomWindowControls } from './WindowControls'
 import { WorkspaceHeaderProvider } from './WorkspaceHeaderContext'
 import { StartupErrorView } from './StartupErrorView'
 import { useTabStore, SETTINGS_TAB_ID } from '../../stores/tabStore'
@@ -56,6 +57,7 @@ function isChatTab(tab: Tab | undefined) {
 export function AppShell() {
   const fetchSettings = useSettingsStore((s) => s.fetchAll)
   const sidebarOpen = useUIStore((s) => s.sidebarOpen)
+  const sidebarPosition = useUIStore((s) => s.sidebarPosition)
   const [ready, setReady] = useState(false)
   useScheduledTasksSync(ready)
   const [startupError, setStartupError] = useState<string | null>(null)
@@ -355,13 +357,20 @@ export function AppShell() {
     )
   }
 
+  const isRightSidebar = sidebarPosition === 'right'
+  const showRightSidebarWindowControls = isRightSidebar && hasCustomWindowControls()
+
   return (
-    <div className="app-shell app-shell-viewport v6c-ambient-shell flex overflow-hidden">
+    <div
+      data-sidebar-position={sidebarPosition}
+      className={`app-shell app-shell-viewport v6c-ambient-shell flex overflow-hidden${isRightSidebar ? ' flex-row-reverse' : ''}`}
+    >
       <div
         id="sidebar-shell"
         ref={sidebarResize.shellRef}
         data-testid="sidebar-shell"
         data-state={sidebarOpen ? 'open' : 'closed'}
+        data-position={sidebarPosition}
         data-mobile="false"
         className="sidebar-shell"
       >
@@ -392,11 +401,14 @@ export function AppShell() {
       <main
         id="content-area"
         data-sidebar-state={sidebarOpen ? 'open' : 'closed'}
+        data-sidebar-position={sidebarPosition}
         data-canvas-inset="false"
         className={`relative min-w-0 flex-1 flex flex-col overflow-hidden v6c-main-canvas ${
           isWorkspaceFullscreen
             ? ''
-            : 'border-l border-[var(--color-border)]'
+            : isRightSidebar
+              ? 'border-r border-[var(--color-border)]'
+              : 'border-l border-[var(--color-border)]'
         }`}
       >
         <ThemeVisualBackdrop surface="canvas" hideCornerMascot={!isActiveChatTab && activeTab?.type !== 'settings'} />
@@ -407,6 +419,16 @@ export function AppShell() {
           </WorkspaceHeaderProvider>
         </div>
       </main>
+      {showRightSidebarWindowControls && (
+        <div
+          data-testid="app-shell-window-controls"
+          className={`absolute right-0 top-0 z-[var(--z-sticky)] flex h-[52px] items-stretch [-webkit-app-region:no-drag] ${
+            sidebarOpen ? '' : 'border-b border-[var(--color-border)] bg-[var(--color-surface)]'
+          }`}
+        >
+          <WindowControls />
+        </div>
+      )}
       <ToastContainer />
       <UpdateChecker />
       <TaskEditorHost />

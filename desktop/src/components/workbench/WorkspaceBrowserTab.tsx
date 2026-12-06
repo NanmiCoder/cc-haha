@@ -96,6 +96,7 @@ export function WorkspaceBrowserTab({ sessionId, tab, active }: WorkspaceBrowser
   const panelRef = useRef<HTMLDivElement>(null)
   const appZoom = useSettingsStore((state) => state.uiZoom)
   const theme = useUIStore((state) => state.theme)
+  const sidebarPosition = useUIStore((state) => state.sidebarPosition)
   const available = useMemo(() => isWorkspaceBrowserAvailable(), [])
   const browserTabId = tab.browserTabId
   // Bumped when this page's registration settles; readiness itself is read
@@ -261,7 +262,7 @@ export function WorkspaceBrowserTab({ sessionId, tab, active }: WorkspaceBrowser
     const stage = stageRef.current
     if (!available || !stage) return
     return placeWorkspaceBrowserGuest(browserTabId, stage, pageVisible && ready)
-  }, [available, browserTabId, pageVisible, ready])
+  }, [available, browserTabId, pageVisible, ready, sidebarPosition])
 
   // Only the shown page acts as browser chrome in the host (shortcuts, the zoom
   // capsule), and a native menu of a page that goes away has to close with it.

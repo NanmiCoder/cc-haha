@@ -268,8 +268,8 @@ export function AskUserQuestion({
   const [selections, setSelections] = useState<QuestionSelections>(storedDraft?.selections ?? {})
   const [draftFreeTexts, setFreeTexts] = useState<QuestionFreeTexts>(storedDraft?.freeTexts ?? EMPTY_FREE_TEXTS)
   const [draftImages, setImagesByQuestion] = useState<QuestionImages>(storedDraft?.images ?? EMPTY_QUESTION_IMAGES)
-  const [hasSubmitted, setHasSubmitted] = useState(allowFreeText && storedDraft?.submitted === true)
-  const [handedOff, setHasRequestedChat] = useState(storedDraft?.handedOff === true)
+  const [hasSubmitted, setHasSubmitted] = useState(!pendingRequest && storedDraft?.submitted === true)
+  const [handedOff, setHasRequestedChat] = useState(!pendingRequest && storedDraft?.handedOff === true)
   // The question had no live request left, so the answers went out as a message.
   const [sentAsMessage, setHasSentAsMessage] = useState(storedDraft?.sentAsMessage === true)
   // Fixed-choice questions cannot restore free-text, image, or chat-handoff drafts.
@@ -320,18 +320,6 @@ export function AskUserQuestion({
     cardRef.current?.focus({ preventScroll: true })
   }, [clampedActiveTab])
 
-  // If the server rejects attachment materialization and restores the pending
-  // permission, reopen the card with the user's draft intact so they can retry.
-  useEffect(() => {
-    const prevId = prevPendingRequestIdRef.current
-    const currentId = pendingRequest?.requestId ?? null
-    prevPendingRequestIdRef.current = currentId
-    if (!prevId && currentId && (hasSubmitted || hasRequestedChat)) {
-      setHasSubmitted(false)
-      setHasRequestedChat(false)
-    }
-  }, [hasRequestedChat, hasSubmitted, pendingRequest?.requestId])
-
   // A choice can be made before the SDK permission request reaches the UI.
   // Protect that draft as soon as the matching request arrives.
   useEffect(() => {
@@ -376,6 +364,19 @@ export function AskUserQuestion({
   const hasTerminalResult = hasStructuredAnswers || resultHandedOff || resultText.length > 0
   const isHandedOff = hasRequestedChat || resultHandedOff
   const submitted = hasTerminalResult || hasSubmitted || isHandedOff || hasSentAsMessage
+
+  // If the server rejects attachment materialization or a genuine post-reconnect
+  // replay restores the pending permission, reopen the card with the user's
+  // draft intact so they can retry.
+  useEffect(() => {
+    const prevId = prevPendingRequestIdRef.current
+    const currentId = pendingRequest?.requestId ?? null
+    prevPendingRequestIdRef.current = currentId
+    if (!hasTerminalResult && !prevId && currentId && (hasSubmitted || hasRequestedChat)) {
+      setHasSubmitted(false)
+      setHasRequestedChat(false)
+    }
+  }, [hasRequestedChat, hasSubmitted, hasTerminalResult, pendingRequest?.requestId])
 
   // Mid-turn states. Here "no request yet" means "not yet", not "never": the card
   // renders as soon as the tool_use block is complete (`tool_use_complete` clears
@@ -508,14 +509,10 @@ export function AskUserQuestion({
       return
     }
     if (hasSubmitted) {
-      if (hasImages) {
-        // Keep the draft while async server-side image processing is in flight
-        // so unmounting before `tool_result` neither resurrects an empty form
-        // nor drops the user's images if materialization fails and retries.
-        store.setAskUserQuestionDraft(targetSessionId, toolUseId, { ...draft, submitted: true })
-      } else {
-        store.clearAskUserQuestionDraft(targetSessionId, toolUseId)
-      }
+      // Keep the draft until `tool_result` arrives so unmounting in flight
+      // (tab switch, virtualized scroll, history key reconciliation) neither
+      // resurrects an open form nor drops the user's answer on retry.
+      store.setAskUserQuestionDraft(targetSessionId, toolUseId, { ...draft, submitted: true })
       return
     }
     store.setAskUserQuestionDraft(targetSessionId, toolUseId, draft)

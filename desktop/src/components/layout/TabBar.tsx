@@ -37,6 +37,7 @@ import { SessionAttentionMark } from './SessionAttentionMark'
 import { TabAttentionJump } from './TabAttentionJump'
 import { WindowControls, showWindowControls } from './WindowControls'
 import { OpenProjectMenu } from './OpenProjectMenu'
+import { detectPlatform } from '../../lib/workspace/shortcuts'
 import { AppWindow, Bot, CalendarClock, ChevronLeft, ChevronRight, Link, Network, PanelRight, Settings, SquareTerminal, Store, X, type LucideIcon } from 'lucide-react'
 import { WorkspaceLayoutControls } from './WorkspaceLayoutControls'
 import { ActionDialog } from '@/components/ui/ActionDialog'
@@ -186,6 +187,12 @@ export function TabBar() {
   const isDraftHome = !activeTabId && !!newSessionDraft
   const requestDraftWorkspace = useUIStore((state) => state.requestDraftWorkspace)
   const activeView = useUIStore((state) => state.activeView)
+  const sidebarPosition = useUIStore((state) => state.sidebarPosition)
+  const sidebarOpen = useUIStore((state) => state.sidebarOpen)
+  const isRightSidebar = sidebarPosition === 'right'
+  const isMacDesktop = getDesktopHost().isDesktop && detectPlatform() === 'mac'
+  const reserveMacTrafficLights = isMacDesktop && isRightSidebar
+  const reserveWindowsCollapsedSpacer = showWindowControls && isRightSidebar && !sidebarOpen
   const activeSession = useSessionStore((state) =>
     activeTabId ? state.sessions.find((session) => session.id === activeTabId) : undefined,
   )
@@ -670,6 +677,15 @@ export function TabBar() {
       */
       className="flex min-h-[52px] items-stretch border-b border-[var(--color-border)] bg-transparent select-none"
     >
+      {reserveMacTrafficLights && (
+        <div
+          data-testid="tab-bar-macos-traffic-light-spacer"
+          data-desktop-drag-region
+          aria-hidden="true"
+          className="min-h-[52px] flex-shrink-0"
+          style={{ width: 'calc(88px / var(--app-zoom, 1))' }}
+        />
+      )}
 
       <div data-testid="workspace-session-header" className="contents">
       {canScrollLeft && (
@@ -771,6 +787,7 @@ export function TabBar() {
           <WorkspaceLayoutControls
             layout={workspaceLayout}
             bottomOpen={isTerminalPanelOpen}
+            workspaceSide={isRightSidebar ? 'left' : 'right'}
             leadingSlot={showActivityButton ? (
               <SessionActivityButton sessionId={activeTabId} size="sm" borderedWhenActive />
             ) : null}
@@ -785,6 +802,7 @@ export function TabBar() {
           <WorkspaceLayoutControls
             layout="hidden"
             bottomOpen={false}
+            workspaceSide={isRightSidebar ? 'left' : 'right'}
             onToggleFullscreen={() => requestDraftWorkspace('toggle-fullscreen', activeTabId, activeView)}
             onToggleBottom={() => requestDraftWorkspace('toggle-bottom', activeTabId, activeView)}
             onToggleWorkspace={() => requestDraftWorkspace('toggle-side', activeTabId, activeView)}
@@ -806,12 +824,20 @@ export function TabBar() {
           data-testid="tab-bar-drag-gutter"
           data-desktop-drag-region
           aria-hidden="true"
-          className={`min-h-[52px] flex-shrink-0 ${showWindowControls ? 'w-3' : 'w-4'}`}
+          className={`min-h-[52px] flex-shrink-0 ${showWindowControls && (!isRightSidebar || !sidebarOpen) ? 'w-3' : 'w-4'}`}
         />
       )}
 
       {rightScrollControl}
-      <WindowControls />
+      {!isRightSidebar && <WindowControls />}
+      {reserveWindowsCollapsedSpacer && (
+        <div
+          data-testid="tab-bar-window-controls-spacer"
+          data-desktop-drag-region
+          aria-hidden="true"
+          className="min-h-[52px] w-[66px] flex-shrink-0"
+        />
+      )}
       </div>
 
       {contextMenu && createPortal(

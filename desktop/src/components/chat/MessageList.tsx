@@ -28,6 +28,7 @@ import { SETTINGS_TAB_ID, useTabStore } from '../../stores/tabStore'
 import { teamTaskWindowsForSnapshot, useTeamStore } from '../../stores/teamStore'
 import { interruptedTeamNameOf, useTeamPlanStore } from '../../stores/teamPlanStore'
 import { useUIStore } from '../../stores/uiStore'
+import { useActivityDisplayModeStore } from '../../stores/activityDisplayModeStore'
 import { useChatAppearanceStore } from '../../stores/chatAppearanceStore'
 import { t as translateNow, useTranslation } from '../../i18n'
 import { prefersSelectionMenuAbove } from '../../stores/selectionMenuPlacementStore'
@@ -919,12 +920,30 @@ export function buildRenderModel(
     return activeTeamCard
   }
 
+  const uniqueToolResultByOriginalId = new Map<string, ToolResult | null>()
   for (const msg of messages) {
     if (msg.type === 'tool_use') {
       toolUseIds.add(msg.toolUseId)
     }
     if (msg.type === 'tool_result') {
       toolResultMap.set(msg.toolUseId, msg)
+      if (msg.originalToolUseId) {
+        uniqueToolResultByOriginalId.set(
+          msg.originalToolUseId,
+          uniqueToolResultByOriginalId.has(msg.originalToolUseId) ? null : msg,
+        )
+      }
+    }
+  }
+  for (const msg of messages) {
+    if (
+      msg.type === 'tool_use' &&
+      msg.toolName === 'AskUserQuestion' &&
+      !msg.parentToolUseId &&
+      !toolResultMap.has(msg.toolUseId)
+    ) {
+      const matched = uniqueToolResultByOriginalId.get(msg.toolUseId)
+      if (matched) toolResultMap.set(msg.toolUseId, matched)
     }
   }
   const hasTeamLifecycleEvidence = Boolean(options.teamTaskWindows?.length) || messages.some((msg) => (
@@ -2535,9 +2554,11 @@ export function MessageList({
     chatState === 'tool_executing' ||
     hasPendingPermissionCard ||
     (chatState === 'thinking' && Boolean(activeThinkingId))
-  const appearanceSignature = useChatAppearanceStore((state) =>
+  const chatAppearanceSignature = useChatAppearanceStore((state) =>
     `${state.appearance.font}:${state.appearance.fontSize}:${state.appearance.width}`,
   )
+  const activityDisplayMode = useActivityDisplayModeStore((state) => state.mode)
+  const appearanceSignature = `${chatAppearanceSignature}:${activityDisplayMode}`
   const previousAppearanceSignature = useRef(appearanceSignature)
   const pendingAppearanceScrollTop = useRef<number | null>(null)
   const messageListRef = useRef<HTMLDivElement>(null)

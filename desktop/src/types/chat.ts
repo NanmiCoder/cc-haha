@@ -123,6 +123,8 @@ export type ServerMessage =
       subagentName?: string
       supportsAllowAlways?: boolean
       allowAlwaysLabel?: string
+      /** Server epoch milliseconds; null cancels a previously announced automatic-answer timer. */
+      autoAnswerDeadline?: number | null
     }
   | {
       type: 'computer_use_permission_request'

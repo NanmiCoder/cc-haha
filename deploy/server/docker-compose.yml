@@ -5,7 +5,14 @@ services:
       context: ../..
       dockerfile: deploy/server/Dockerfile
       args:
-        APP_VERSION: ${APP_VERSION:-0.9.2-docker}
+        BUN_IMAGE: ${BUN_IMAGE:-oven/bun:1.4.3-debian}
+        APP_VERSION: ${APP_VERSION:-0.9.3-docker}
+        # Set CN_MIRROR=1 on Mainland China servers to use Aliyun Debian APT
+        # mirrors and npmmirror for npm / Node downloads during image build.
+        CN_MIRROR: ${CN_MIRROR:-0}
+        APT_MIRROR: ${APT_MIRROR:-}
+        NPM_REGISTRY: ${NPM_REGISTRY:-}
+        NODE_MIRROR: ${NODE_MIRROR:-}
         # Set INSTALL_H5=1 only if you also want the browser H5 bundle built inside
         # this image (installs Node 22 and compiles desktop/ + mobile/; default 0 is
         # faster and sufficient for CC-Haha Desktop Remote Mode).

@@ -8,7 +8,7 @@ set -euo pipefail
 #   curl -fsSL https://raw.githubusercontent.com/NanmiCoder/cc-haha/main/deploy/server/install.sh | bash -s -- --cn --public-url https://code.example.com
 #
 # Options:
-#   --cn                   Use China-friendly npmmirror registry (and honor CC_HAHA_REPO_URL / CC_HAHA_BUN_INSTALL_URL)
+#   --cn                   Use China-friendly npmmirror registry for Bun runtime & npm packages (honors CC_HAHA_REPO_URL / CC_HAHA_BUN_INSTALL_URL)
 #   --public-url <url>     Advertised public/domain URL for pairing connect URIs (sets CC_HAHA_PUBLIC_URL)
 #   --port <port>          Listen port (default: 3456)
 #   --host <host>          Bind address (default: 0.0.0.0)
@@ -27,7 +27,8 @@ set -euo pipefail
 #   CC_HAHA_HOST            Bind address (default: 0.0.0.0)
 #   CC_HAHA_PUBLIC_URL      Public/domain base URL embedded into pairing connect URIs
 #   CC_HAHA_REPO_URL        Git repository URL override (useful for China mirrors)
-#   CC_HAHA_BUN_INSTALL_URL Override Bun installer script URL (default: https://bun.sh/install)
+#   CC_HAHA_BUN_INSTALL_URL Override Bun installer script URL (default: https://bun.sh/install; --cn uses npmmirror by default)
+#   CC_HAHA_BUN_VERSION     Bun version to install from npmmirror when --cn is enabled (default: 1.4.3)
 #   CC_HAHA_CN_MIRROR       Set to 1 to enable China registry mirror (same as --cn)
 #   CC_HAHA_WITH_BROWSER    Set to 1 to install Chromium + CJK fonts (same as --with-browser)
 #   CC_HAHA_SKIP_H5_BUILD   Set to 0 to build desktop/H5 static assets (default: 1)
@@ -35,7 +36,12 @@ set -euo pipefail
 #   CC_HAHA_USER            Dedicated Linux system user when run as root (default: cchaha)
 
 REPO_URL="${CC_HAHA_REPO_URL:-https://github.com/NanmiCoder/cc-haha.git}"
+BUN_INSTALL_URL_EXPLICIT=0
+if [ -n "${CC_HAHA_BUN_INSTALL_URL:-}" ]; then
+  BUN_INSTALL_URL_EXPLICIT=1
+fi
 BUN_INSTALL_URL="${CC_HAHA_BUN_INSTALL_URL:-https://bun.sh/install}"
+BUN_VERSION="${CC_HAHA_BUN_VERSION:-1.4.3}"
 INSTALL_DIR="${CC_HAHA_INSTALL_DIR:-}"
 WORKSPACE_ROOT="${CC_HAHA_WORKSPACE_ROOT:-}"
 PORT="${CC_HAHA_PORT:-3456}"
@@ -53,7 +59,7 @@ warn() { printf '\033[1;33m[cc-haha]\033[0m %s\n' "$*"; }
 err()  { printf '\033[1;31m[cc-haha]\033[0m %s\n' "$*" >&2; }
 
 show_help() {
-  sed -n '3,36p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '3,37p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 while [ "$#" -gt 0 ]; do
@@ -121,11 +127,17 @@ run_priv() {
 
 run_as_target() {
   if [ "$IS_ROOT" -eq 1 ]; then
-    if command -v runuser >/dev/null 2>&1; then
-      runuser -u "$TARGET_USER" -- "$@"
-    else
-      su -s /bin/bash "$TARGET_USER" -c "$(printf '%q ' "$@")"
-    fi
+    (
+      if command -v runuser >/dev/null 2>&1; then
+        if ! runuser -u "$TARGET_USER" -- test -x "$PWD" 2>/dev/null; then
+          cd "$TARGET_HOME" 2>/dev/null || cd /
+        fi
+        exec runuser -u "$TARGET_USER" -- "$@"
+      else
+        cd "$TARGET_HOME" 2>/dev/null || cd /
+        exec su -s /bin/bash "$TARGET_USER" -c "$(printf '%q ' "$@")"
+      fi
+    )
   else
     "$@"
   fi
@@ -192,10 +204,18 @@ ensure_target_user() {
   fi
 }
 
+warn_proxy_env_if_set() {
+  local proxy_val="${https_proxy:-${HTTPS_PROXY:-${http_proxy:-${HTTP_PROXY:-}}}}"
+  if [ -n "$proxy_val" ]; then
+    err "Detected proxy in shell environment (${proxy_val})."
+    err "If that local proxy is offline or returning 502, retry after: unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY"
+  fi
+}
+
 ensure_linux_deps() {
   if command -v apt-get >/dev/null 2>&1; then
     local missing=()
-    local required_bins=(git rg curl python3 unzip)
+    local required_bins=(git rg curl python3 unzip ssh)
     if [ "$SKIP_H5_BUILD" != "1" ]; then
       required_bins+=(node make g++)
     fi
@@ -203,21 +223,46 @@ ensure_linux_deps() {
       command -v "$bin" >/dev/null 2>&1 || missing+=("$bin")
     done
     local apt_pkgs=()
+    if [ ! -f /etc/ssl/certs/ca-certificates.crt ]; then
+      apt_pkgs+=(ca-certificates)
+    fi
     for bin in "${missing[@]}"; do
       case "$bin" in
         rg) apt_pkgs+=(ripgrep) ;;
+        ssh) apt_pkgs+=(openssh-client) ;;
         node) apt_pkgs+=(nodejs npm) ;;
         make|g++) apt_pkgs+=(build-essential) ;;
         *) apt_pkgs+=("$bin") ;;
       esac
     done
+    local need_apt_update=0
+    if [ "${#apt_pkgs[@]}" -gt 0 ] || [ "$WITH_BROWSER" = "1" ]; then
+      need_apt_update=1
+    fi
+    if [ "$need_apt_update" -eq 1 ]; then
+      run_priv env DEBIAN_FRONTEND=noninteractive UCF_FORCE_CONFOLD=1 apt-get update -y </dev/null || \
+        warn "apt-get update reported warnings (e.g. third-party repo GPG keys); continuing with existing package index."
+    fi
     if [ "$WITH_BROWSER" = "1" ]; then
-      apt_pkgs+=(chromium fonts-noto-cjk fonts-liberation libnss3 libatk-bridge2.0-0 libdrm2 libxkbcommon0 libgbm1 libasound2)
+      local chromium_pkg=""
+      if apt-cache policy chromium 2>/dev/null | grep -Eq 'Candidate:[[:space:]]+[^[:space:]\(]'; then
+        chromium_pkg="chromium"
+      elif apt-cache policy chromium-browser 2>/dev/null | grep -Eq 'Candidate:[[:space:]]+[^[:space:]\(]'; then
+        chromium_pkg="chromium-browser"
+      else
+        warn "Neither 'chromium' nor 'chromium-browser' has an apt install candidate; install Chrome/Chromium manually or use Docker --profile browser."
+      fi
+      if [ -n "$chromium_pkg" ]; then
+        apt_pkgs+=("$chromium_pkg" fonts-noto-cjk fonts-liberation)
+      fi
     fi
     if [ "${#apt_pkgs[@]}" -gt 0 ]; then
       log "Installing Linux packages via apt-get: ${apt_pkgs[*]}"
-      run_priv apt-get update -y
-      run_priv apt-get install -y --no-install-recommends ca-certificates openssh-client "${apt_pkgs[@]}"
+      run_priv env DEBIAN_FRONTEND=noninteractive UCF_FORCE_CONFOLD=1 apt-get install -y \
+        --no-install-recommends \
+        -o Dpkg::Options::="--force-confdef" \
+        -o Dpkg::Options::="--force-confold" \
+        "${apt_pkgs[@]}" </dev/null
     fi
   elif command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; then
     local pm="dnf"
@@ -250,6 +295,68 @@ ensure_linux_deps() {
   fi
 }
 
+install_bun_from_npmmirror() {
+  local target_bun="${TARGET_HOME}/.bun/bin/bun"
+  local pkg=""
+  if [ "$OS" = "Linux" ]; then
+    local musl_suffix=""
+    if command -v ldd >/dev/null 2>&1 && ldd --version 2>&1 | grep -qi musl; then
+      musl_suffix="-musl"
+    fi
+    case "$ARCH" in
+      x86_64|amd64)
+        local baseline_suffix=""
+        if [ -r /proc/cpuinfo ] && ! grep -qwi avx2 /proc/cpuinfo 2>/dev/null; then
+          baseline_suffix="-baseline"
+        fi
+        pkg="bun-linux-x64${musl_suffix}${baseline_suffix}"
+        ;;
+      aarch64|arm64)
+        pkg="bun-linux-aarch64${musl_suffix}"
+        ;;
+      *)
+        return 1
+        ;;
+    esac
+  elif [ "$OS" = "Darwin" ]; then
+    case "$ARCH" in
+      arm64|aarch64) pkg="bun-darwin-aarch64" ;;
+      x86_64) pkg="bun-darwin-x64" ;;
+      *) return 1 ;;
+    esac
+  else
+    return 1
+  fi
+
+  local tarball_url="https://registry.npmmirror.com/@oven/${pkg}/-/${pkg}-${BUN_VERSION}.tgz"
+  log "Downloading Bun v${BUN_VERSION} (${pkg}) from registry.npmmirror.com..."
+  local tmp_dir
+  tmp_dir="$(mktemp -d)"
+  if ! curl -fsSL --connect-timeout 15 --max-time 180 "$tarball_url" -o "${tmp_dir}/bun.tgz"; then
+    rm -rf "$tmp_dir"
+    return 1
+  fi
+  if ! tar -xzf "${tmp_dir}/bun.tgz" -C "$tmp_dir" || [ ! -f "${tmp_dir}/package/bin/bun" ]; then
+    rm -rf "$tmp_dir"
+    return 1
+  fi
+
+  mkdir -p "${TARGET_HOME}/.bun/bin"
+  mv "${tmp_dir}/package/bin/bun" "$target_bun"
+  chmod 0755 "$target_bun"
+  ln -sf "$target_bun" "${TARGET_HOME}/.bun/bin/bunx"
+  rm -rf "$tmp_dir"
+  if [ "$IS_ROOT" -eq 1 ]; then
+    chown -R "${TARGET_USER}:${TARGET_USER}" "${TARGET_HOME}/.bun"
+  fi
+  if ! run_as_target "$target_bun" --version >/dev/null 2>&1; then
+    warn "Downloaded Bun binary from npmmirror failed self-check; falling back to ${BUN_INSTALL_URL}."
+    rm -f "$target_bun" "${TARGET_HOME}/.bun/bin/bunx"
+    return 1
+  fi
+  return 0
+}
+
 ensure_bun() {
   local target_bun="${TARGET_HOME}/.bun/bin/bun"
   if [ -x "$target_bun" ]; then
@@ -266,9 +373,19 @@ ensure_bun() {
   fi
 
   log "Installing Bun runtime for user '${TARGET_USER}'..."
+  if [ "$CN_MIRROR" = "1" ] && [ "$BUN_INSTALL_URL_EXPLICIT" -eq 0 ]; then
+    if install_bun_from_npmmirror && [ -x "$target_bun" ]; then
+      BUN_BIN="$target_bun"
+      log "Bun $(run_as_target "$BUN_BIN" --version) installed via npmmirror."
+      return 0
+    fi
+    warn "npmmirror Bun download did not succeed; falling back to ${BUN_INSTALL_URL}."
+  fi
+
   if ! run_as_target bash -c "curl -fsSL '${BUN_INSTALL_URL}' | bash"; then
     err "Failed to install Bun from ${BUN_INSTALL_URL}."
-    err "If GitHub is slow/unreachable on this server, install Bun manually or pass CC_HAHA_BUN_INSTALL_URL=<mirror>."
+    warn_proxy_env_if_set
+    err "If GitHub is slow/unreachable on this server, re-run with --cn or pass CC_HAHA_BUN_INSTALL_URL=<mirror>."
     exit 1
   fi
   if [ -x "$target_bun" ]; then
@@ -295,16 +412,22 @@ if [ -d "$INSTALL_DIR/.git" ]; then
   log "Updating existing installation at $INSTALL_DIR..."
   if ! run_as_target git -C "$INSTALL_DIR" pull --ff-only; then
     err "git pull --ff-only failed in ${INSTALL_DIR}. Clean local changes or re-clone."
+    warn_proxy_env_if_set
     exit 1
   fi
 else
   log "Cloning CC-Haha into $INSTALL_DIR..."
-  if [ -d "$INSTALL_DIR" ] && [ -z "$(ls -A "$INSTALL_DIR" 2>/dev/null)" ]; then
-    rmdir "$INSTALL_DIR" 2>/dev/null || true
+  if [ -d "$INSTALL_DIR" ] && [ -n "$(ls -A "$INSTALL_DIR" 2>/dev/null)" ]; then
+    err "Install directory '${INSTALL_DIR}' already exists and is not empty (and is not a git repo)."
+    err "Clean it or pass --install-dir <other-path>."
+    exit 1
   fi
-  if ! run_as_target git clone --depth 1 "$REPO_URL" "$INSTALL_DIR"; then
+  # Keep the pre-created empty directory owned by TARGET_USER so non-root `cchaha`
+  # can clone directly into root-owned parent directories like /opt.
+  if ! run_as_target git clone --depth 1 --single-branch --no-tags --progress "$REPO_URL" "$INSTALL_DIR" || [ ! -f "$INSTALL_DIR/package.json" ]; then
     err "Failed to clone repository from ${REPO_URL}."
-    err "For servers in China, re-run with CC_HAHA_REPO_URL=<your-git-mirror>."
+    warn_proxy_env_if_set
+    err "For servers in China where github.com is slow or throttled, re-run with CC_HAHA_REPO_URL=<your-git-mirror>."
     exit 1
   fi
 fi
@@ -332,54 +455,62 @@ else
   log "Skipping H5 static frontend build (default; standalone Desktop remote mode does not need it. Pass --with-h5 to build)."
 fi
 
-APP_VERSION="$(run_as_target "$BUN_BIN" -e "console.log(require('${INSTALL_DIR}/desktop/package.json').version)" 2>/dev/null || echo '0.9.2')"
+APP_VERSION="$(run_as_target "$BUN_BIN" -e "console.log(require('${INSTALL_DIR}/desktop/package.json').version)" 2>/dev/null || echo '0.9.3')"
 
-# Install convenient CLI shims: cc-haha-server and claude-haha
+# Install convenient CLI shims: claude-haha and cc-haha-server
 mkdir -p "$BIN_DIR"
 if [ "$IS_ROOT" -eq 1 ]; then
-  cat > "${BIN_DIR}/cc-haha-server" <<EOF
-#!/usr/bin/env bash
-set -euo pipefail
-export APP_VERSION="${APP_VERSION}"
-export CLAUDE_CONFIG_DIR="${TARGET_HOME}/.claude"
-${PUBLIC_URL:+export CC_HAHA_PUBLIC_URL="${PUBLIC_URL}"}
-if [ "\$(id -u)" -eq 0 ]; then
-  exec runuser -u "${TARGET_USER}" -- env APP_VERSION="${APP_VERSION}" CLAUDE_CONFIG_DIR="${TARGET_HOME}/.claude" ${PUBLIC_URL:+CC_HAHA_PUBLIC_URL="${PUBLIC_URL}"} "${BUN_BIN}" --no-env-file run "${INSTALL_DIR}/bin/claude-haha" server "\$@"
-fi
-exec "${BUN_BIN}" --no-env-file run "${INSTALL_DIR}/bin/claude-haha" server "\$@"
-EOF
-  chmod 0755 "${BIN_DIR}/cc-haha-server"
-
   cat > "${BIN_DIR}/claude-haha" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
 export APP_VERSION="${APP_VERSION}"
 export CLAUDE_CONFIG_DIR="${TARGET_HOME}/.claude"
-${PUBLIC_URL:+export CC_HAHA_PUBLIC_URL="${PUBLIC_URL}"}
+export SERVER_PORT="\${SERVER_PORT:-${PORT}}"
+${PUBLIC_URL:+export CC_HAHA_PUBLIC_URL="\${CC_HAHA_PUBLIC_URL:-${PUBLIC_URL}}"}
 if [ "\$(id -u)" -eq 0 ]; then
-  exec runuser -u "${TARGET_USER}" -- env APP_VERSION="${APP_VERSION}" CLAUDE_CONFIG_DIR="${TARGET_HOME}/.claude" ${PUBLIC_URL:+CC_HAHA_PUBLIC_URL="${PUBLIC_URL}"} "${BUN_BIN}" --no-env-file run "${INSTALL_DIR}/bin/claude-haha" "\$@"
+  if ! runuser -u "${TARGET_USER}" -- test -x "\$PWD" 2>/dev/null; then
+    cd "${TARGET_HOME}" 2>/dev/null || cd "${INSTALL_DIR}"
+  fi
+  if [ -n "\${CALLER_DIR:-}" ] && ! runuser -u "${TARGET_USER}" -- test -x "\$CALLER_DIR" 2>/dev/null; then
+    unset CALLER_DIR
+  fi
+  ENV_ARGS=(
+    "APP_VERSION=\${APP_VERSION}"
+    "CLAUDE_CONFIG_DIR=\${CLAUDE_CONFIG_DIR}"
+    "SERVER_PORT=\${SERVER_PORT}"
+  )
+  if [ -n "\${CC_HAHA_PUBLIC_URL:-}" ]; then
+    ENV_ARGS+=("CC_HAHA_PUBLIC_URL=\${CC_HAHA_PUBLIC_URL}")
+  fi
+  exec runuser -u "${TARGET_USER}" -- env "\${ENV_ARGS[@]}" "${BUN_BIN}" --no-env-file run "${INSTALL_DIR}/bin/claude-haha" "\$@"
 fi
 exec "${BUN_BIN}" --no-env-file run "${INSTALL_DIR}/bin/claude-haha" "\$@"
 EOF
   chmod 0755 "${BIN_DIR}/claude-haha"
-else
+
   cat > "${BIN_DIR}/cc-haha-server" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
-export APP_VERSION="${APP_VERSION}"
-${PUBLIC_URL:+export CC_HAHA_PUBLIC_URL="${PUBLIC_URL}"}
-exec "${BUN_BIN}" --no-env-file run "${INSTALL_DIR}/bin/claude-haha" server "\$@"
+exec "${BIN_DIR}/claude-haha" server "\$@"
 EOF
-  chmod +x "${BIN_DIR}/cc-haha-server"
-
+  chmod 0755 "${BIN_DIR}/cc-haha-server"
+else
   cat > "${BIN_DIR}/claude-haha" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
 export APP_VERSION="${APP_VERSION}"
-${PUBLIC_URL:+export CC_HAHA_PUBLIC_URL="${PUBLIC_URL}"}
+export SERVER_PORT="\${SERVER_PORT:-${PORT}}"
+${PUBLIC_URL:+export CC_HAHA_PUBLIC_URL="\${CC_HAHA_PUBLIC_URL:-${PUBLIC_URL}}"}
 exec "${BUN_BIN}" --no-env-file run "${INSTALL_DIR}/bin/claude-haha" "\$@"
 EOF
   chmod +x "${BIN_DIR}/claude-haha"
+
+  cat > "${BIN_DIR}/cc-haha-server" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+exec "${BIN_DIR}/claude-haha" server "\$@"
+EOF
+  chmod +x "${BIN_DIR}/cc-haha-server"
 
   case ":${PATH}:" in
     *":${BIN_DIR}:"*) ;;
@@ -594,7 +725,7 @@ fi
 if [ "$SERVICE_STARTED" -eq 1 ]; then
   HEALTH_OK=0
   for _ in $(seq 1 30); do
-    if curl -fsS "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
+    if curl --noproxy '*' -fsS "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
       HEALTH_OK=1
       break
     fi
@@ -607,7 +738,9 @@ if [ "$SERVICE_STARTED" -eq 1 ]; then
     if [ -n "$PUBLIC_URL" ]; then
       PAIR_ARGS+=(--public-url "$PUBLIC_URL")
     fi
-    "${BIN_DIR}/cc-haha-server" pair "${PAIR_ARGS[@]}" || true
+    if ! "${BIN_DIR}/cc-haha-server" pair "${PAIR_ARGS[@]}"; then
+      warn "Could not generate pairing string automatically; run '${BIN_DIR}/cc-haha-server pair' manually."
+    fi
   else
     err "Server service was started but http://127.0.0.1:${PORT}/health did not respond within 15s."
     if [ "$OS" = "Linux" ]; then
