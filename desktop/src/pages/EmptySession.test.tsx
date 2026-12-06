@@ -190,7 +190,7 @@ vi.mock('../components/controls/PermissionModeSelector', () => ({
 vi.mock('../components/controls/ModelSelector', async () => {
   const React = await vi.importActual<typeof import('react')>('react')
   return {
-    ModelSelector: React.forwardRef<{ open: () => void }, { compact?: boolean; fluid?: boolean; lockedProviderId?: string | null }>(({ compact, fluid, lockedProviderId }, ref) => {
+    ModelSelector: React.forwardRef<{ open: () => void }, { compact?: boolean; fluid?: boolean; lockedProviderId?: string | null; onSelectComplete?: () => void }>(({ compact, fluid, lockedProviderId, onSelectComplete }, ref) => {
       const [open, setOpen] = React.useState(false)
       React.useImperativeHandle(ref, () => ({ open: () => setOpen(true) }), [])
       return (
@@ -201,10 +201,11 @@ vi.mock('../components/controls/ModelSelector', async () => {
             data-compact={compact ? 'true' : 'false'}
             data-fluid={fluid ? 'true' : 'false'}
             data-locked-provider-id={lockedProviderId ?? ''}
+            onClick={() => setOpen(true)}
           >
             Model
           </button>
-          {open && <div data-testid="model-selector-dropdown">Model selector opened</div>}
+          {open && <button type="button" data-testid="model-selector-dropdown" onClick={() => { setOpen(false); onSelectComplete?.() }}>Model selector opened</button>}
         </>
       )
     }),
@@ -415,6 +416,37 @@ describe('EmptySession', () => {
     usePluginStore.setState(initialPluginState, true)
     useProviderStore.setState(initialProviderState, true)
     useWorkflowStore.setState(initialWorkflowState, true)
+  })
+
+  it('leaves the draft composer alone after a model pick on touch H5 (#2106)', async () => {
+    document.documentElement.setAttribute('data-touch-h5', '')
+    try {
+      render(<EmptySession />)
+      const editor = screen.getByTestId('empty-session-composer-shell').querySelector('[data-composer-editor]') as HTMLElement
+      const trigger = screen.getByTestId('model-selector')
+      trigger.focus()
+      fireEvent.click(trigger)
+      expect(editor).not.toHaveFocus()
+      fireEvent.click(screen.getByTestId('model-selector-dropdown'))
+
+      await waitFor(() => expect(screen.queryByTestId('model-selector-dropdown')).not.toBeInTheDocument())
+      expect(editor).not.toHaveFocus()
+    } finally {
+      document.documentElement.removeAttribute('data-touch-h5')
+    }
+  })
+
+  it('returns focus to the draft composer after selecting a model (#2106)', async () => {
+    render(<EmptySession />)
+    const editor = screen.getByTestId('empty-session-composer-shell').querySelector('[data-composer-editor]') as HTMLElement
+
+    const trigger = screen.getByTestId('model-selector')
+    trigger.focus()
+    fireEvent.click(trigger)
+    expect(editor).not.toHaveFocus()
+    fireEvent.click(screen.getByTestId('model-selector-dropdown'))
+
+    await waitFor(() => expect(editor).toHaveFocus())
   })
 
   it('drops a starter into the draft and keeps what was already typed', async () => {
