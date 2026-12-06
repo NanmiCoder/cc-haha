@@ -8,7 +8,7 @@ import { startCloudflareProxyTransport } from './cloudflareProxy'
 import { recordPublicAccessDiagnostic, sanitizePublicAccessDiagnosticText, type PublicAccessDiagnosticWriter } from './publicAccessDiagnostics'
 
 export type CloudflareTunnelPhase = 'starting' | 'registering' | 'ready'
-export type CloudflareTunnelErrorCode = 'runtime' | 'network' | 'configuration' | 'proxy' | 'token' | 'route'
+export type CloudflareTunnelErrorCode = 'runtime' | 'network' | 'configuration' | 'proxy' | 'proxy_tls' | 'token' | 'route'
 
 export class CloudflareTunnelError extends Error {
   constructor(
@@ -71,6 +71,19 @@ const SERVER_REFUSAL = /\bRegister tunnel error from server side\b/
 const TOKEN_REFUSALS = 2
 // zerolog's console writer prints string fields with Go's strconv.Quote.
 const PUSHED_CONFIGURATION = /\bUpdated to new configuration\b.*?\bconfig=("(?:[^"\\]|\\.)*")/
+// cloudflared reaches the edge by TLS with SNI h2.cftunnel.com, a name with no
+// public DNS record. A proxy that sniffs TLS and rewrites the CONNECT target to
+// the sniffed SNI breaks exactly this hop while CONNECT itself stays fine.
+// cloudflared cannot tell that apart from a failed proxy CONNECT (both surface as
+// "TLS handshake with edge ..."), so `proxy_tls` is only set when the bridge's own
+// edge proxy_connect diagnostic proves CONNECT succeeded — see `edgeConnectProven`.
+// Only edge-specific wording counts: a bare "TLS handshake failed" is also printed
+// for expired or untrusted certificates, which this proxy-sniffing code must not claim.
+// "Unable to establish connection with Cloudflare edge" wraps every edge failure,
+// including plain `dial tcp: i/o timeout`, so it is not enough on its own.
+const EDGE_TLS_FAILURE = /TLS handshake with edge/i
+/** The data connection cloudflared makes to the edge; the quick-service hop uses 443. */
+const EDGE_CONNECT_PORT = 7844
 const DEFAULT_START_TIMEOUT_MS = 30_000
 const DEFAULT_STOP_TIMEOUT_MS = 2_000
 
@@ -223,6 +236,9 @@ export async function startCloudflareTunnel(
     throw error
   }
   let transport: Awaited<ReturnType<typeof startCloudflareProxyTransport>> | undefined
+  let edgeConnectProven = false
+  let edgeConnectProvenAt = 0
+  let outputBytes = 0
   let child: ChildProcess | undefined
   let cleanupPromise: Promise<void> | undefined
   let transportStopPromise: Promise<void> | undefined
@@ -362,8 +378,21 @@ export async function startCloudflareTunnel(
     if (options.proxyUrl) {
       const proxyStartedAt = Date.now()
       try {
-        transport = await (dependencies.startProxyTransport ?? startCloudflareProxyTransport)(options.proxyUrl, { signal: options.signal,
-          ...(options.onDiagnostic ? { onDiagnostic: diagnostic } : {}) })
+        // Observe the transport's own CONNECT results so a failure can be told
+        // apart from a failed edge TLS handshake (see EDGE_TLS_FAILURE). The bridge
+        // also connects to the quick service on 443, and one proven edge CONNECT
+        // stays proven: a later failure on another hop cannot revoke it. Only
+        // output produced after the proof can be blamed on it, so record the
+        // window offset at that moment; an earlier edge TLS line came from a hop
+        // whose CONNECT never succeeded.
+        const onDiagnostic: PublicAccessDiagnosticWriter = event => {
+          if (event.stage === 'proxy_connect' && event.outcome === 'succeeded' && event.details?.targetPort === EDGE_CONNECT_PORT) {
+            edgeConnectProven = true
+            edgeConnectProvenAt = outputBytes
+          }
+          diagnostic(event)
+        }
+        transport = await (dependencies.startProxyTransport ?? startCloudflareProxyTransport)(options.proxyUrl, { signal: options.signal, onDiagnostic })
         if (!transport.edgeAddresses.length || transport.edgeAddresses.some(address => !isLoopbackAddress(address)) || !isLoopbackService(transport.quickServiceUrl)) {
           throw new Error('Invalid private proxy transport')
         }
@@ -429,11 +458,22 @@ export async function startCloudflareTunnel(
       if (stopping) return
       if (options.mode === 'named') onLines(data)
       if (startupSettled) return
-      logWindow = (logWindow + String(data)).slice(-LOG_WINDOW_BYTES)
+      const chunk = String(data)
+      logWindow = (logWindow + chunk).slice(-LOG_WINDOW_BYTES)
+      outputBytes += chunk.length
       quickUrl ??= logWindow.match(QUICK_URL)?.[0]
       registered ||= /\bRegistered tunnel connection\b/.test(logWindow)
       if (/provided.*token.*not valid|invalid tunnel token|failed to parse tunnel token/i.test(logWindow)) startupErrorCode = 'token'
       if (/incorrect usage|flag provided but not defined|unknown flag|unknown command/i.test(logWindow)) startupErrorCode = 'runtime'
+      // Only a proven edge CONNECT (edgeConnectProven) upgrades a generic proxy
+      // failure to proxy_tls, and never over a token/runtime diagnosis the user
+      // must act on first. An unproven CONNECT failure stays a plain `proxy` error.
+      // Only output newer than the proof counts: an edge TLS line already in the
+      // window came from a hop whose CONNECT had not succeeded. Once a connection
+      // registers, the edge hop is proven to work and a later failure belongs to
+      // another connection, which retrying can still recover.
+      if (options.proxyUrl && edgeConnectProven && !startupErrorCode && !registered
+        && EDGE_TLS_FAILURE.test(logWindow.slice(Math.max(0, logWindow.length - (outputBytes - edgeConnectProvenAt))))) startupErrorCode = 'proxy_tls'
       if (!registered && refusals >= TOKEN_REFUSALS) {
         reject(new CloudflareTunnelError('token', 'Cloudflare refused this tunnel token'), 'token_refused')
         return
@@ -456,7 +496,7 @@ export async function startCloudflareTunnel(
       releaseRouteWaiters()
       diagnostic({ stage: 'connector_exit', outcome: stopping ? 'cancelled' : 'failed', reason: stopping ? 'connector_stopped' : 'connector_exited',
         durationMs: Date.now() - startedAt, details: { exitCode: code, exitSignal: signal, logTail: diagnosticLogTail() } })
-      reject(new CloudflareTunnelError(startupErrorCode ?? (options.proxyUrl ? 'proxy' : 'network'), 'Cloudflare disconnected before the connection was ready'), 'exited_before_ready')
+      reject(new CloudflareTunnelError(startupErrorCode ?? (options.proxyUrl ? 'proxy' : 'network'), startupErrorCode === 'proxy_tls' ? 'Cloudflare edge TLS handshake failed through the proxy' : 'Cloudflare disconnected before the connection was ready'), 'exited_before_ready')
       if (!stopping) for (const callback of exitCallbacks) {
         try { callback(exitInfo) } catch { /* Keep other lifecycle observers informed. */ }
       }
@@ -475,12 +515,21 @@ export async function startCloudflareTunnel(
     child.stdout?.on('data', (data: Buffer | string) => { captureOutput('stdout', data); onData(data) })
     child.stderr?.on('data', (data: Buffer | string) => { captureOutput('stderr', data); onData(data) })
     options.signal?.addEventListener('abort', onAbort, { once: true })
-    startupTimer = setTimeout(() => reject(new CloudflareTunnelError(options.proxyUrl ? 'proxy' : 'network', 'Cloudflare connection timed out'), 'startup_timeout'), dependencies.timeoutMs ?? DEFAULT_START_TIMEOUT_MS)
+    startupTimer = setTimeout(() => {
+      // Only proxy_tls is a proven TLS problem here; token/runtime stay final via
+      // their own reject paths, so a timeout keeps the retried proxy/network code.
+      const code = startupErrorCode === 'proxy_tls' ? 'proxy_tls' : (options.proxyUrl ? 'proxy' : 'network')
+      // Host Mode surfaces this raw message, so name the real cause for a sniffing proxy.
+      const message = code === 'proxy_tls'
+        ? 'Cloudflare edge TLS handshake failed through the proxy (a proxy that sniffs TLS and rewrites the target breaks this hop)'
+        : 'Cloudflare connection timed out'
+      reject(new CloudflareTunnelError(code, message), 'startup_timeout')
+    }, dependencies.timeoutMs ?? DEFAULT_START_TIMEOUT_MS)
     phase(options, 'registering')
     if (options.signal?.aborted) onAbort()
 
     const url = await startup
-    if (exited || options.signal?.aborted) throw options.signal?.aborted ? aborted() : new CloudflareTunnelError('network', 'Cloudflare disconnected before the connection was ready')
+    if (exited || options.signal?.aborted) throw options.signal?.aborted ? aborted() : new CloudflareTunnelError(startupErrorCode ?? 'network', startupErrorCode === 'proxy_tls' ? 'Cloudflare edge TLS handshake failed through the proxy' : 'Cloudflare disconnected before the connection was ready')
     return {
       url,
       async publishedRoutes(seen, wait = {}) {

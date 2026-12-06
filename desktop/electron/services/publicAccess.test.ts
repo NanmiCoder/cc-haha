@@ -894,6 +894,7 @@ describe('Keeping the computer awake', () => {
 
 it('classifies actionable failures without using provider messages as UI content', () => {
   expect(classifyPublicAccessError(new CloudflareTunnelError('proxy', 'fake'))).toBe('proxy')
+  expect(classifyPublicAccessError(new CloudflareTunnelError('proxy_tls', 'fake'))).toBe('proxy_tls')
   expect(classifyPublicAccessError(new CloudflareTunnelError('token', 'fake'))).toBe('token')
   expect(classifyPublicAccessError(new CloudflareTunnelError('route', 'fake'))).toBe('route')
   expect(classifyPublicAccessError(new Error('EADDRINUSE'))).toBe('configuration')
@@ -927,6 +928,19 @@ describe('connection attempt diagnostics', () => {
     expect(events).toContainEqual(expect.objectContaining({ stage: 'gateway_enable', outcome: 'succeeded' }))
     expect(events).toContainEqual(expect.objectContaining({ stage: 'proxy_resolution', outcome: 'succeeded', details: { proxyUsed: true } }))
     expect(JSON.stringify(events)).not.toMatch(/fixture-user|fixture-password|ZmFrZS1maXh0dXJl/)
+  })
+
+  it('ends proxy_tls as a final failure with the alert, instead of an endless retry loop', async () => {
+    const events: PublicAccessDiagnostic[] = []
+    const f = fixture(named, event => events.push(event))
+    f.proxy('http://127.0.0.1:7890')
+    f.startTunnel.mockImplementationOnce(async () => {
+      throw new CloudflareTunnelError('proxy_tls', 'edge TLS handshake failed through the proxy')
+    })
+    await f.manager.start(PUBLIC_ACCESS_CONSENT_VERSION)
+    expect(f.manager.getStatus()).toMatchObject({ state: 'failed', error: 'proxy_tls' })
+    expect(f.request).not.toHaveBeenCalledWith('/disable', 'POST', { reason: 'restart' })
+    expect(events).toContainEqual(expect.objectContaining({ stage: 'connection', outcome: 'failed', reason: 'proxy_tls' }))
   })
 
   it('keeps individual public verification attempts and distinguishes exhausted checks from startup failure', async () => {

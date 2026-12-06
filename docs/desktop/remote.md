@@ -130,6 +130,7 @@ Cloudflare 连接使用 **设置 → 通用 → 网络代理** 中保存的方�
 |---|---|
 | 一直处于连接中或显示网络错误 | 电脑网络、保存的代理模式，以及系统代理或手动代理是否可用；修改后重新开启连接 |
 | 提示代理连接失败 | 代理地址、端口、认证信息及代理是否允许连接 Cloudflare；不要把模型服务商专用代理误当作全局代理 |
+| 提示代理已连通但 TLS 握手失败 | 代理开启了 TLS 嗅探并按域名改写目标（v2rayN/xray 的 sniffing、Clash 的 sniffer 等）。连接器到边缘的 TLS 使用 `h2.cftunnel.com`，该域名无公网解析，被改写后会握手失败。把嗅探设为 `routeOnly` 或关闭，并让 `*.argotunnel.com:7844` 直连后重试 |
 | 提示 Cloudflare 拒绝了 Tunnel Token | Token 属于别的隧道、已被轮换，或隧道已删除；在隧道详情页点 **Add a replica** 复制新的命令重新粘贴 |
 | 一直显示等待 Cloudflare 路由 | 在 Cloudflare 这条隧道的 Routes 中添加 Published application，Service URL 与页面上的本机地址一致；也要确认粘贴的是同一条隧道的命令 |
 | 固定域名连接失败 | HTTPS 域名的 DNS 是否已生效，以及电脑网络和代理是否可用 |

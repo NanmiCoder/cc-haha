@@ -779,6 +779,7 @@ export const zh: Record<TranslationKey, string> = {
   "publicAccess.checking": "正在檢查手機存取入口…",
   "publicAccess.runtimeError": "連線元件無法使用，請重試，或更新、重新安裝桌面版。",
   "publicAccess.proxyError": "代理連線失敗。請檢查「設定 → 一般」中的網路代理，然後重試。",
+  "publicAccess.proxyTlsError": "代理已連通，但連線 Cloudflare 邊緣時 TLS 握手失敗。這通常是代理開啟了 TLS 嗅探並依網域改寫目標所導致（例如 v2rayN/xray 的 sniffing、Clash 的 sniffer）：請將嗅探設為 routeOnly（或關閉），並讓 *.argotunnel.com:7844 直連，然後重試。",
   "publicAccess.tokenRejectedError": "Cloudflare 拒絕了這個 Tunnel Token。可能複製的是別的隧道、Token 已輪換，或隧道已被刪除。請在 Cloudflare 開啟這條隧道，點 Add a replica 複製新的指令，貼到上方後重新開啟。",
   "publicAccess.routeMissingError": "這條隧道的路由還沒有轉到 {service}。請在 Cloudflare 新增 Published application，或把現有路由的 Service URL 改成 {service}。",
   "publicAccess.proxyHint": "Cloudflare 連線使用「設定 → 一般」中儲存的網路代理。修改後重新開啟連線。手機網路仍需能夠存取公網位址。",

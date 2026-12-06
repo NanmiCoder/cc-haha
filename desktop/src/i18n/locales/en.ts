@@ -778,6 +778,7 @@ export const en = {
   "publicAccess.checking": "Checking phone access…",
   "publicAccess.runtimeError": "The connection component is unavailable. Retry, or update/reinstall the desktop app.",
   "publicAccess.proxyError": "Could not connect through the proxy. Check the proxy in Settings → General, then retry.",
+  "publicAccess.proxyTlsError": "The proxy connected, but the TLS handshake to the Cloudflare edge failed. This is usually a proxy that sniffs TLS and rewrites the target by domain (e.g. v2rayN/xray sniffing, Clash sniffer): set sniffing to routeOnly (or off), route *.argotunnel.com:7844 directly, then retry.",
   "publicAccess.tokenRejectedError": "Cloudflare rejected this Tunnel Token. It may belong to another tunnel or have been rotated, or the tunnel may have been deleted. Open the tunnel in Cloudflare, copy a fresh command from Add a replica, paste it above, and enable again.",
   "publicAccess.routeMissingError": "None of this tunnel's routes send traffic to {service} yet. In Cloudflare, add a Published application, or change the Service URL of an existing route to {service}.",
   "publicAccess.proxyHint": "Cloudflare connections use the network proxy saved in Settings → General. Restart this connection after changing it. Your phone still needs access to the public address.",

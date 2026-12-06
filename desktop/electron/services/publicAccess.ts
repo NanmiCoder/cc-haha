@@ -38,7 +38,7 @@ type Options = {
 }
 /** Settings files at this version or newer carry `keepAwake` (version 6 added `p2pEnabled`). */
 const SETTINGS_VERSION = 7
-const CONTROLLED_ERRORS = ['runtime', 'network', 'configuration', 'proxy', 'token', 'route'] as const
+const CONTROLLED_ERRORS = ['runtime', 'network', 'configuration', 'proxy', 'proxy_tls', 'token', 'route'] as const
 type ControlledError = typeof CONTROLLED_ERRORS[number]
 // Cloudflare normally pushes a dashboard tunnel's routes right after registration.
 const ROUTE_WAIT_MS = 5_000
@@ -116,8 +116,8 @@ export function classifyPublicAccessError(error: unknown): NonNullable<PublicAcc
 export async function readPublicAccessControlResponse<T>(response: Response): Promise<T> {
   if (response.ok) return await response.json() as T
   const value = await response.json().catch(() => ({})) as Record<string, unknown>
-  const code = ['network', 'configuration', 'runtime', 'proxy'].includes(String(value.code))
-    ? value.code as 'network' | 'configuration' | 'runtime' | 'proxy'
+  const code = ['network', 'configuration', 'runtime', 'proxy', 'proxy_tls'].includes(String(value.code))
+    ? value.code as 'network' | 'configuration' | 'runtime' | 'proxy' | 'proxy_tls'
     : 'configuration'
   throw new CloudflareTunnelError(code, 'Remote connection request failed')
 }
@@ -444,7 +444,9 @@ export class PublicAccessManager {
       }
       const category = classifyPublicAccessError(error)
       // A network or proxy failure is retried with the same gateway, so phones
-      // keep their resumable streams; anything final ends them.
+      // keep their resumable streams; anything final ends them. `proxy_tls` is
+      // final: the fix is the user's proxy settings (sniffing/domain rewrite),
+      // which retrying cannot change, and an endless "reconnecting" would hide it.
       const retrying = closed && (category === 'network' || category === 'proxy') && this.canRetry()
       report({ stage: 'connection', outcome: retrying ? 'retrying' : 'failed', durationMs: Date.now() - startedAt, reason: category,
         details: { retryDelayMs: retrying ? Math.min(30_000, 1000 * 2 ** this.retryCount) : null } })
