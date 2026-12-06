@@ -16,7 +16,8 @@ import {
 import type { TranslationKey } from '../../i18n'
 import type { UIMessage } from '../../types/chat'
 import { isExitPlanModeTool, isPlanRevisionResult } from './PlanModePreview'
-import { toolVerb } from './toolCallPresentation'
+import { thinkingPreview } from './thinkingPreview'
+import { formatDetailedToolTarget, toolVerb } from './toolCallPresentation'
 
 type ToolCall = Extract<UIMessage, { type: 'tool_use' }>
 type ToolResult = Extract<UIMessage, { type: 'tool_result' }>
@@ -413,18 +414,39 @@ function compactToolTarget(toolCall: ToolCall): string {
 
 /**
  * Concise single-line label for a single-step work row (`Read MessageList.tsx`,
- * `Create ui-smoke-output.txt`, `Run bun test`).
+ * `Create ui-smoke-output.txt`, `Run bun test`). When `detailed` is true,
+ * includes richer targets such as parent paths, Read line ranges, Bash commands
+ * alongside descriptions, search scopes, and active TodoWrite progress.
  */
-export function describeToolStep(toolCall: ToolCall, t: Translate): { action: string; detail: string } {
+export function describeToolStep(
+  toolCall: ToolCall,
+  t: Translate,
+  options: { detailed?: boolean } = {},
+): { action: string; detail: string; detailMono?: boolean } {
   const input = toolCall.input && typeof toolCall.input === 'object' && !Array.isArray(toolCall.input)
     ? (toolCall.input as Record<string, unknown>)
     : {}
-  if (
+  const shellDescription =
     (toolCall.toolName === 'Bash' || toolCall.toolName === 'PowerShell') &&
     typeof input.description === 'string' &&
     input.description.trim()
-  ) {
-    return { action: input.description.trim(), detail: '' }
+      ? input.description.trim()
+      : ''
+
+  if (options.detailed) {
+    const target = formatDetailedToolTarget(toolCall.toolName, input)
+    if (shellDescription) {
+      return { action: shellDescription, detail: target.text, detailMono: target.mono }
+    }
+    return {
+      action: toolVerb(toolCall.toolName, t),
+      detail: target.text,
+      detailMono: target.mono,
+    }
+  }
+
+  if (shellDescription) {
+    return { action: shellDescription, detail: '' }
   }
   return {
     action: toolVerb(toolCall.toolName, t),
@@ -433,39 +455,73 @@ export function describeToolStep(toolCall: ToolCall, t: Translate): { action: st
 }
 
 /**
- * Concise active label for a collapsed live activity strip (Codex style):
- * smoothly reflects what the model is doing right now without opening 30 rows.
+ * Concise active label for a live activity strip:
+ * smoothly reflects what the model is doing right now without opening 30 rows
+ * in compact mode, or surfaces live thinking tails and fuller tool targets in
+ * detailed mode.
  */
 export function describeLiveActivityStep(
   steps: ActivityStep[],
   resultMap: Map<string, ToolResult>,
   activeThinkingId: string | null | undefined,
   t: Translate,
-): { action: string; detail: string } {
-  if (
-    activeThinkingId &&
-    steps.some((step) => step.kind === 'thinking' && step.message.id === activeThinkingId)
-  ) {
-    return { action: t('thinking.label'), detail: '' }
+  options: { detailed?: boolean } = {},
+): { action: string; detail: string; detailMono?: boolean } {
+  if (activeThinkingId) {
+    const activeThinkingStep = steps.find(
+      (step) => step.kind === 'thinking' && step.message.id === activeThinkingId,
+    )
+    if (activeThinkingStep && activeThinkingStep.kind === 'thinking') {
+      return {
+        action: t('thinking.label'),
+        detail: options.detailed
+          ? thinkingPreview(activeThinkingStep.message.content, { streaming: true })
+          : '',
+        detailMono: false,
+      }
+    }
   }
 
   // Prefer the newest unresolved tool call.
   for (let index = steps.length - 1; index >= 0; index -= 1) {
     const step = steps[index]
     if (step?.kind === 'tool' && !resultMap.has(step.toolCall.toolUseId) && step.toolCall.status !== 'stopped') {
-      return describeToolStep(step.toolCall, t)
+      return describeToolStep(step.toolCall, t, options)
     }
   }
 
   // Otherwise reflect the tail step while waiting between tools.
   const lastStep = steps[steps.length - 1]
   if (lastStep?.kind === 'thinking') {
-    return { action: t('thinking.label'), detail: '' }
+    return {
+      action: t('thinking.label'),
+      detail: options.detailed
+        ? thinkingPreview(lastStep.message.content, { streaming: true })
+        : '',
+      detailMono: false,
+    }
   }
   if (lastStep?.kind === 'tool') {
-    return describeToolStep(lastStep.toolCall, t)
+    return describeToolStep(lastStep.toolCall, t, options)
   }
   return { action: t('serverVerb.Working'), detail: '' }
+}
+
+export function countActivityStepProgress(
+  steps: ActivityStep[],
+  resultMap: Map<string, ToolResult>,
+  childToolCallsByParent: Map<string, ToolCall[]>,
+  activeThinkingId?: string | null,
+): { completed: number; total: number } {
+  let completed = 0
+  for (const step of steps) {
+    if (step.kind === 'thinking') {
+      if (step.message.id !== activeThinkingId) completed += 1
+    } else if (isToolCallResolved(step.toolCall, resultMap, childToolCallsByParent)) {
+      completed += 1
+    }
+  }
+  return { completed, total: steps.length }
 }
 
 /**
