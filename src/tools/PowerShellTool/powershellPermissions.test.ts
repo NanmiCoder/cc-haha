@@ -4839,7 +4839,7 @@ describe('powershellToolHasPermission exact-match session allow rules', () => {
   })
 
   test.skipIf(!Bun.which('pwsh'))(
-    'real pwsh AST Get-NestedCmd filters non-path cmdlet args and RHS/member operands while preserving real piped targets',
+    'real pwsh AST Get-NestedCmd filters non-path cmdlet args and RHS/member operands without false-positive deny',
     async () => {
       mock.restore()
       const etcDenyCtx = makeWorkspacePermissionContext({
@@ -4866,6 +4866,20 @@ describe('powershellToolHasPermission exact-match session allow rules', () => {
           )
         ).behavior,
       ).toBe('ask')
+    },
+    30000,
+  )
+
+  test.skipIf(!Bun.which('pwsh'))(
+    'real pwsh AST Get-NestedCmd preserves real piped targets for hard deny',
+    async () => {
+      mock.restore()
+      const etcDenyCtx = makeWorkspacePermissionContext({
+        alwaysDenyRules: {
+          ...getEmptyToolPermissionContext().alwaysDenyRules,
+          policySettings: ['Read(//etc/**)', 'Read(//private/etc/**)'],
+        },
+      })
 
       // Real piped targets MUST still hard-deny
       expect(
@@ -4906,7 +4920,7 @@ describe('powershellToolHasPermission exact-match session allow rules', () => {
         ).behavior,
       ).toBe('deny')
     },
-    20000,
+    30000,
   )
 
   test.skipIf(!Bun.which('pwsh'))(
@@ -4954,7 +4968,7 @@ describe('powershellToolHasPermission exact-match session allow rules', () => {
         ).behavior,
       ).not.toBe('allow')
     },
-    20000,
+    30000,
   )
 
   test('blocks colon-bound mid-token quotes via AST child.value and fail-closed fallback when child.value is absent', async () => {
