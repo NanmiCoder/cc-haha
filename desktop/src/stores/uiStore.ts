@@ -29,6 +29,15 @@ import {
   paintCustomThemeOverlay,
   subscribeCustomThemeOverlayStorage,
 } from '../theme/customThemeRuntime'
+import {
+  normalizeSidebarPosition,
+  readStoredSidebarPosition,
+  SIDEBAR_POSITION_STORAGE_KEY,
+  writeStoredSidebarPosition,
+  type SidebarPosition,
+} from '../lib/sidebarPosition'
+
+export { SIDEBAR_POSITION_STORAGE_KEY, type SidebarPosition }
 
 const ACTIVE_SETTINGS_TAB_STORAGE_KEY = 'cc-haha-active-settings-tab'
 const SIDEBAR_WIDTH_STORAGE_KEY = 'cc-haha-sidebar-width'
@@ -343,6 +352,8 @@ type UIStore = {
   sidebarOpen: boolean
   /** Expanded-state sidebar width in px, user-resizable within the clamp range. */
   sidebarWidth: number
+  /** Which edge of the desktop window the primary navigation sidebar docks to. */
+  sidebarPosition: SidebarPosition
   activeView: ActiveView
   activeSettingsTab: SettingsTab
   pendingSettingsTab: SettingsTab | null
@@ -367,6 +378,7 @@ type UIStore = {
   toggleSidebar: () => void
   setSidebarOpen: (open: boolean) => void
   setSidebarWidth: (width: number) => void
+  setSidebarPosition: (position: SidebarPosition) => void
   setActiveView: (view: ActiveView) => void
   setActiveSettingsTab: (tab: SettingsTab) => void
   setPendingSettingsTab: (tab: SettingsTab | null) => void
@@ -399,6 +411,7 @@ export const useUIStore = create<UIStore>((set) => ({
   darkTheme: readStoredDarkTheme(),
   sidebarOpen: true,
   sidebarWidth: getStoredSidebarWidth(),
+  sidebarPosition: readStoredSidebarPosition(),
   activeView: 'code',
   activeSettingsTab: getStoredSettingsTab(),
   pendingSettingsTab: null,
@@ -472,6 +485,11 @@ export const useUIStore = create<UIStore>((set) => ({
     const clamped = clampSidebarWidth(width)
     persist(SIDEBAR_WIDTH_STORAGE_KEY, String(clamped))
     set({ sidebarWidth: clamped })
+  },
+  setSidebarPosition: (position) => {
+    const normalized = normalizeSidebarPosition(position)
+    writeStoredSidebarPosition(normalized)
+    set({ sidebarPosition: normalized })
   },
   setActiveView: (view) => set({ activeView: view }),
   setActiveSettingsTab: (tab) => {
