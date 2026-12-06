@@ -2,9 +2,12 @@ import { describe, expect, it } from 'vitest'
 import type { TeamMember, TeamWorkbenchSnapshot } from '../types/team'
 import {
   areTeamMembersAllStopped,
+  decodeActiveTeamPlanDescriptor,
+  encodeActiveTeamPlanDescriptor,
   isAntigravitySwarmPaused,
   isAntigravitySwarmRunning,
   isTeamPlanActive,
+  isTeamPlanTerminal,
   isTeamRunning,
 } from './teamRunning'
 
@@ -44,6 +47,26 @@ describe('isTeamPlanActive', () => {
   })
 })
 
+describe('isTeamPlanTerminal and active plan descriptor encoding', () => {
+  it.each(['cancelled', 'interrupted', 'launch_failed', 'completed'])('treats %s as terminal', (state) => {
+    expect(isTeamPlanTerminal({ state })).toBe(true)
+  })
+
+  it.each(['draft', 'review_pending', 'launching', 'running'])('treats %s as non-terminal', (state) => {
+    expect(isTeamPlanTerminal({ state })).toBe(false)
+  })
+
+  it('round-trips launching and running plans while ignoring inactive plans', () => {
+    const launching = encodeActiveTeamPlanDescriptor({ state: 'launching', teamName: 'alpha', incarnationId: 'inc-2' })
+    const running = encodeActiveTeamPlanDescriptor({ state: 'running', teamName: 'alpha', incarnationId: 'inc-2' })
+    expect(launching).not.toBe(running)
+    expect(decodeActiveTeamPlanDescriptor(launching)).toEqual({ state: 'launching', teamName: 'alpha', incarnationId: 'inc-2' })
+    expect(decodeActiveTeamPlanDescriptor(running)).toEqual({ state: 'running', teamName: 'alpha', incarnationId: 'inc-2' })
+    expect(encodeActiveTeamPlanDescriptor({ state: 'cancelled', teamName: 'alpha' })).toBeNull()
+    expect(decodeActiveTeamPlanDescriptor(null)).toBeUndefined()
+  })
+})
+
 describe('isTeamRunning (#1524)', () => {
   const running = { state: 'running' }
 
@@ -79,6 +102,22 @@ describe('isTeamRunning (#1524)', () => {
 
   it('trusts the plan when no roster has loaded yet', () => {
     expect(isTeamRunning(running, undefined)).toBe(true)
+  })
+
+  it('is false when the matching team snapshot has a deletedAt tombstone even with only the lead in the roster', () => {
+    const tombstone = { ...snapshot(), deletedAt: '2026-10-18T00:05:00.000Z' }
+    expect(isTeamRunning({ state: 'running', teamName: 'review-team' }, tombstone)).toBe(false)
+    expect(isTeamRunning(running, tombstone)).toBe(false)
+  })
+
+  it('does not let an older deleted team tombstone suppress a newer launching plan (different name or new incarnation)', () => {
+    const oldTombstone = {
+      team: { ...snapshot(worker({ status: 'idle', activity: 'stopped' })).team, incarnationId: 'inc-1' },
+      deletedAt: '2026-10-18T00:05:00.000Z',
+    }
+    expect(isTeamRunning({ state: 'launching', teamName: 'next-team' }, oldTombstone)).toBe(true)
+    expect(isTeamRunning({ state: 'launching', teamName: 'review-team', incarnationId: 'inc-2' }, oldTombstone)).toBe(true)
+    expect(isTeamRunning({ state: 'running', teamName: 'review-team', incarnationId: 'inc-1' }, oldTombstone)).toBe(false)
   })
 })
 

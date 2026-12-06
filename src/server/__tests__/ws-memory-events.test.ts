@@ -239,6 +239,37 @@ describe('WebSocket AskUserQuestion events', () => {
     ])
   })
 
+  it('forwards structured AskUserQuestion answers from snake_case live CLI tool_use_result metadata', () => {
+    expect(translateCliMessage({
+      type: 'user',
+      message: {
+        role: 'user',
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'ask-snake-1',
+            content: 'User has answered your questions: "Pick one?"="A". You can now continue with the user\'s answers in mind.',
+          },
+        ],
+      },
+      tool_use_result: {
+        questions: [{ question: 'Pick one?', options: [{ label: 'A' }] }],
+        answers: { 'Pick one?': 'A' },
+      },
+    }, 'session-1')).toEqual([
+      {
+        type: 'tool_result',
+        toolUseId: 'ask-snake-1',
+        content: {
+          questions: [{ question: 'Pick one?', options: [{ label: 'A' }] }],
+          answers: { 'Pick one?': 'A' },
+        },
+        isError: false,
+        parentToolUseId: undefined,
+      },
+    ])
+  })
+
   it('forwards AskUserQuestion annotations and sibling image attachments from CLI tool_result messages', () => {
     expect(translateCliMessage({
       type: 'user',

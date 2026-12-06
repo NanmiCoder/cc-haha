@@ -1,9 +1,10 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import '@testing-library/jest-dom'
 import { browserUseApi } from '@/api/browserUse'
 import { browserHost } from '@/lib/desktopHost/browserHost'
 import { clearDisclosureMemory } from '@/lib/disclosureMemory'
+import { useActivityDisplayModeStore } from '@/stores/activityDisplayModeStore'
 import { useBrowserUseStore } from '@/stores/browserUseStore'
 import { useServerConnectionStore } from '@/stores/serverConnectionStore'
 import { useSettingsStore } from '@/stores/settingsStore'
@@ -970,6 +971,37 @@ describe('BrowserActivityCard', () => {
       expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
     } finally {
       useServerConnectionStore.setState({ activeMode: prevMode, hostInfo: prevHost })
+    }
+  })
+
+  it('auto-expands browser step timelines and shows step progress in detailed mode while honoring manual collapse', () => {
+    useActivityDisplayModeStore.setState({ mode: 'detailed' })
+    try {
+      const b1 = makeCall({ id: 'bd-1', toolUseId: 'tu-bd-1', toolName: 'BrowserNavigate', input: { url: 'https://example.com' } })
+      const b2 = makeCall({ id: 'bd-2', toolUseId: 'tu-bd-2', toolName: 'BrowserSnapshot', input: {} })
+      render(
+        <BrowserActivityCard
+          sessionId="sess-detailed"
+          toolCalls={[b1, b2]}
+          resultMap={new Map([
+            ['tu-bd-1', { id: 'r-bd-1', type: 'tool_result', toolUseId: 'tu-bd-1', content: 'ok', isError: false, timestamp: 1000 }],
+          ])}
+          isLive
+          disclosureKey="browser-detailed-1"
+        />,
+      )
+
+      const card = screen.getByTestId('browser-activity-card')
+      expect(card).toHaveAttribute('data-expanded', 'true')
+      expect(card.querySelector('[data-browser-step-progress]')).toHaveTextContent('1/2 steps')
+      expect(screen.getByTestId('browser-activity-steps')).toBeInTheDocument()
+
+      fireEvent.click(card.querySelector('[data-chat-disclosure="true"]')!)
+      expect(screen.getByTestId('browser-activity-card')).toHaveAttribute('data-expanded', 'false')
+      expect(screen.queryByTestId('browser-activity-steps')).toBeNull()
+    } finally {
+      cleanup()
+      useActivityDisplayModeStore.setState({ mode: 'compact' })
     }
   })
 })

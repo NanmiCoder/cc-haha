@@ -43,6 +43,8 @@ export function ServerEnvironmentSwitcher({ expanded, activeLayer = true }: Serv
   const refreshServerStatus = useServerConnectionStore((s) => s.refreshServerStatus)
 
   const [open, setOpen] = useState(false)
+  const sidebarPosition = useUIStore((s) => s.sidebarPosition)
+  const menuPlacement = sidebarPosition === 'right' ? 'bottom-end' : 'bottom-start'
   const triggerRef = useRef<HTMLButtonElement | null>(null)
   const menuRef = useRef<HTMLDivElement | null>(null)
 
@@ -58,7 +60,7 @@ export function ServerEnvironmentSwitcher({ expanded, activeLayer = true }: Serv
     open,
     anchorRef: triggerRef,
     floatingRef: menuRef,
-    placement: 'bottom-start',
+    placement: menuPlacement,
     offset: 6,
     clampHeight: true,
   })
@@ -162,7 +164,7 @@ export function ServerEnvironmentSwitcher({ expanded, activeLayer = true }: Serv
           </button>
         </div>
       ) : (
-        <Tooltip placement="bottom-start" appearance="surface" content={summaryLabel}>
+        <Tooltip placement={menuPlacement} appearance="surface" content={summaryLabel}>
           <IconButton
             ref={triggerRef}
             data-testid={activeLayer ? 'sidebar-server-switcher-trigger' : undefined}

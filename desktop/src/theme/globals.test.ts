@@ -538,9 +538,15 @@ describe('desktop window drag', () => {
       '@keyframes sidebar-expanded-band-enter',
       '@keyframes sidebar-rail-enter',
       '@keyframes sidebar-rail-exit',
+      '@keyframes sidebar-expanded-exit-right',
+      '@keyframes sidebar-expanded-band-enter-right',
+      '@keyframes sidebar-rail-enter-right',
+      '@keyframes sidebar-rail-exit-right',
     ]) {
       expect(normalizedCss).toContain(keyframe)
     }
+    expect(normalizedCss).toContain('.sidebar-shell[data-position="right"] .sidebar-resize-handle {\n  left: 0;\n  right: auto;\n}')
+    expect(normalizedCss).toContain('.sidebar-shell[data-position="right"] .sidebar-layer {\n  left: auto;\n  right: 0;\n}')
   })
 })
 

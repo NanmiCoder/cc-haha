@@ -7,6 +7,8 @@ import './chatStore'
 import './providerStore'
 import { useSessionStore } from './sessionStore'
 import { isRemoteServerMode, useServerConnectionStore } from './serverConnectionStore'
+import { useTeamPlanStore } from './teamPlanStore'
+import { useTeamStore } from './teamStore'
 import {
   SERVER_PROFILE_TABS_STORAGE_KEY,
   getActiveTabProfileScope,
@@ -119,6 +121,29 @@ describe('useServerConnectionStore & remote workspace isolation', () => {
     useTabStore.getState().openTab('__scheduled__', 'Scheduled', 'scheduled')
     useSessionStore.setState({ locallyCreatedEmptySessionIds: new Set(['local-empty-1']) })
     useSessionStore.getState().setPinnedSessionIds(['local-pinned-session'])
+    useTeamPlanStore.setState({
+      bySession: {
+        'local-team-lead': {
+          plan: { state: 'running', teamName: 'local-team' } as never,
+          loading: false,
+          busy: false,
+          error: null,
+          conflict: false,
+        },
+      },
+    })
+    useTeamStore.setState({
+      teams: [{ name: 'local-team', createdAt: '2026-10-18T00:00:00.000Z', memberCount: 2, activeCount: 1 } as never],
+      teamNameBySession: { 'local-team-lead': 'local-team' },
+      workbenchesBySession: {
+        'local-team-lead': {
+          teamName: 'local-team',
+          loading: false,
+          error: null,
+          snapshots: [],
+        },
+      },
+    } as Partial<ReturnType<typeof useTeamStore.getState>>)
     window.localStorage.setItem('cc-haha-sidebar-pinned-sessions', JSON.stringify(['local-pinned-session']))
     expect(JSON.parse(window.localStorage.getItem('cc-haha-open-tabs')!).openTabs).toHaveLength(1)
 
@@ -141,6 +166,10 @@ describe('useServerConnectionStore & remote workspace isolation', () => {
     expect(useServerConnectionStore.getState().switchGeneration).toBe(1)
     expect(useUIStore.getState().newSessionDraft?.workDir).toBe('/workspace/app')
     expect(useSessionStore.getState().pinnedSessionIds).toEqual([])
+    expect(useTeamPlanStore.getState().bySession).toEqual({})
+    expect(useTeamStore.getState().workbenchesBySession).toEqual({})
+    expect(useTeamStore.getState().teamNameBySession).toEqual({})
+    expect(useTeamStore.getState().teams).toEqual([])
     expect(JSON.parse(window.localStorage.getItem('cc-haha-sidebar-pinned-sessions') ?? '[]')).toEqual([])
 
     // Remote tabs are persisted under cc-haha-server-profile-tabs[srv-ubuntu] without overwriting local tabs

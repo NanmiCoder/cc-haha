@@ -24,6 +24,7 @@ import { getDesktopHost } from '@/lib/desktopHost'
 import { getDisclosure, setDisclosure } from '@/lib/disclosureMemory'
 import { extractToolResultImages } from '@/lib/toolResultContent'
 import { workspaceOpen } from '@/lib/workspace/openTarget'
+import { useActivityDisplayModeStore } from '@/stores/activityDisplayModeStore'
 import { useBrowserUseStore } from '@/stores/browserUseStore'
 import { useServerConnectionStore } from '@/stores/serverConnectionStore'
 import { useUIStore } from '@/stores/uiStore'
@@ -157,10 +158,15 @@ export const BrowserActivityCard = memo(function BrowserActivityCard({
   presentation = 'inline',
 }: BrowserActivityCardProps) {
   const t = useTranslation()
-  const [localDisclosure, setLocalDisclosure] = useState({ expanded: false, rev: 0 })
-  const expanded = disclosureKey
+  const isDetailed = useActivityDisplayModeStore((state) => state.mode === 'detailed')
+  const [localDisclosure, setLocalDisclosure] = useState<{ expanded: boolean | null; rev: number }>({
+    expanded: null,
+    rev: 0,
+  })
+  const explicitExpanded = disclosureKey
     ? (getDisclosure(disclosureKey) ?? localDisclosure.expanded)
     : localDisclosure.expanded
+  const expanded = explicitExpanded ?? isDetailed
   const toggleExpanded = () => {
     const next = !expanded
     if (disclosureKey) setDisclosure(disclosureKey, next)
@@ -293,6 +299,12 @@ export const BrowserActivityCard = memo(function BrowserActivityCard({
     : t(steps.length === 1 ? 'browserUse.chat.summaryOne' : 'browserUse.chat.summaryMany', {
         count: steps.length,
       })
+  const browserStepProgress = isDetailed && isActive && steps.length > 1
+    ? {
+        completed: steps.filter((step) => step.status !== 'running').length,
+        total: steps.length,
+      }
+    : null
 
   const handleView = () => {
     if (!isDesktop) return
@@ -375,6 +387,17 @@ export const BrowserActivityCard = memo(function BrowserActivityCard({
                 ? t('settings.browserUse.targetChrome')
                 : t('settings.browserUse.targetWorkspace')}
             </Badge>
+            {browserStepProgress ? (
+              <span
+                data-browser-step-progress=""
+                className="shrink-0 whitespace-nowrap font-mono text-[11px] tabular-nums text-[var(--color-text-tertiary)]"
+              >
+                {t('toolGroup.stepProgress', {
+                  completed: browserStepProgress.completed,
+                  total: browserStepProgress.total,
+                })}
+              </span>
+            ) : null}
             <ChevronRight
               size={14}
               strokeWidth={1.75}

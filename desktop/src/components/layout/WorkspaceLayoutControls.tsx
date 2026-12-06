@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react'
-import { Maximize2, Minimize2, PanelBottom, PanelRight } from 'lucide-react'
+import { Maximize2, Minimize2, PanelBottom, PanelLeft, PanelRight } from 'lucide-react'
 import { IconButton } from '@/components/ui/IconButton'
 import { Kbd } from '@/components/ui/Kbd'
 import { Tooltip } from '@/components/ui/Tooltip'
@@ -10,6 +10,8 @@ import type { WorkspaceLayout } from '@/lib/workspace/types'
 export type WorkspaceLayoutControlsProps = {
   layout: WorkspaceLayout
   bottomOpen: boolean
+  /** Which side of the session area the workspace side panel docks to. */
+  workspaceSide?: 'left' | 'right'
   /** Optional leading icon toggle (e.g. session activity) joined into the cluster. */
   leadingSlot?: ReactNode
   onToggleFullscreen: () => void
@@ -21,6 +23,7 @@ export type WorkspaceLayoutControlsProps = {
 export function WorkspaceLayoutControls({
   layout,
   bottomOpen,
+  workspaceSide = 'right',
   leadingSlot,
   onToggleFullscreen,
   onToggleBottom,
@@ -74,7 +77,9 @@ export function WorkspaceLayoutControls({
       </Tooltip>
       <Tooltip placement="bottom-end" appearance="surface" content={hint(t('workspace.controls.toggleSide'), formatWorkspaceShortcut('toggle-workspace', platform))}>
         <IconButton
-          icon={<PanelRight size={15} strokeWidth={1.75} aria-hidden="true" />}
+          icon={workspaceSide === 'left'
+            ? <PanelLeft size={15} strokeWidth={1.75} aria-hidden="true" />
+            : <PanelRight size={15} strokeWidth={1.75} aria-hidden="true" />}
           label={t(isVisible ? 'tabs.hideWorkspace' : 'tabs.showWorkspace')}
           showTooltip={false}
           size="sm"
@@ -83,6 +88,7 @@ export function WorkspaceLayoutControls({
           bordered={isVisible}
           data-testid="workspace-toggle-side"
           data-workspace-focus="side-toggle"
+          data-workspace-side={workspaceSide}
           data-active={isVisible ? 'true' : 'false'}
           onClick={onToggleWorkspace}
         />
