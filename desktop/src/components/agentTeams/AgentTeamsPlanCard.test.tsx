@@ -12,7 +12,7 @@ import type { TeamPlanRecord } from '../../../../src/shared/teamPlan'
 
 vi.mock('@/api/teamPlans', () => ({ teamPlansApi: { get: vi.fn(), save: vi.fn(), act: vi.fn() } }))
 vi.mock('@/components/controls/ModelSelector', () => ({
-  ModelSelector: (props: { ariaLabel: string; runtimeSelection: { providerId: string | null; modelId: string; effortLevel?: string }; onRuntimeSelectionChange: (value: { providerId: string | null; modelId: string; effortLevel?: string }) => void; onEffortChange?: (level: string) => void; disabled?: boolean; runtimeKey?: string; effortEditable?: boolean }) => (
+  ModelSelector: (props: { ariaLabel: string; runtimeSelection: { providerId: string | null; modelId: string; effortLevel?: string; openAIFastMode?: boolean }; onRuntimeSelectionChange: (value: { providerId: string | null; modelId: string; effortLevel?: string; openAIFastMode?: boolean }) => void; onEffortChange?: (level: string) => void; onFastModeChange?: (enabled: boolean) => void; disabled?: boolean; runtimeKey?: string; effortEditable?: boolean; fastModeEditable?: boolean }) => (
     <>
       <button aria-label={props.ariaLabel} disabled={props.disabled} data-runtime-key={props.runtimeKey} onClick={() => props.onRuntimeSelectionChange({ providerId: 'economy', modelId: 'cheap' })}>
         {props.runtimeSelection.providerId ?? 'official'} / {props.runtimeSelection.modelId}
@@ -21,6 +21,14 @@ vi.mock('@/components/controls/ModelSelector', () => ({
       {props.effortEditable && (
         <button aria-label={`${props.ariaLabel} effort`} disabled={props.disabled} onClick={() => props.onEffortChange ? props.onEffortChange('low') : props.onRuntimeSelectionChange({ ...props.runtimeSelection, effortLevel: 'low' })}>
           {props.runtimeSelection.effortLevel ?? 'default'}
+        </button>
+      )}
+      {/* The real selector's OpenAI Fast switch, shown only when the picker can persist it. */}
+      {props.fastModeEditable && (
+        <button aria-label={`${props.ariaLabel} fast`} disabled={props.disabled} onClick={() => props.onFastModeChange
+          ? props.onFastModeChange(!props.runtimeSelection.openAIFastMode)
+          : props.onRuntimeSelectionChange({ ...props.runtimeSelection, openAIFastMode: !props.runtimeSelection.openAIFastMode })}>
+          {props.runtimeSelection.openAIFastMode ? 'fast on' : 'fast off'}
         </button>
       )}
     </>
@@ -39,6 +47,21 @@ function fixture(): TeamPlanRecord {
     ],
     tasks: [{ id: 'task', subject: 'Implement task', ownerId: 'build', dependencies: [] }],
   }
+}
+
+function openAIPlan(options: { builderFast?: boolean; reviewerFast?: boolean; leaderFast?: boolean } = {}): TeamPlanRecord {
+  const plan = fixture()
+  const runtime = (fast: boolean | undefined) => ({
+    providerId: 'openai-official',
+    modelId: 'gpt-6-sol',
+    ...(fast !== undefined ? { openAIFastMode: fast } : {}),
+  })
+  plan.leaderRuntime = { providerId: 'openai-official', modelId: 'leader-gpt', ...(options.leaderFast !== undefined ? { openAIFastMode: options.leaderFast } : {}) }
+  plan.members[0]!.runtime = runtime(options.builderFast)
+  plan.members[0]!.suggestedRuntime = runtime(options.builderFast)
+  plan.members[1]!.runtime = runtime(options.reviewerFast)
+  plan.members[1]!.suggestedRuntime = runtime(options.reviewerFast)
+  return plan
 }
 
 beforeEach(() => {
@@ -193,6 +216,114 @@ describe('AgentTeamsPlanCard', () => {
     expect(draft.members.map(member => member.runtime)).toEqual([
       { providerId: 'fast', modelId: 'small', effortLevel: 'low' },
       { providerId: 'strong', modelId: 'large', effortLevel: 'low' },
+    ])
+  })
+
+  it('keeps a member OpenAI Fast choice across member switches and clears it when the provider changes', async () => {
+    vi.mocked(teamPlansApi.get).mockResolvedValue({ plan: openAIPlan({ builderFast: false }) })
+    await open()
+    const builderFast = () => screen.getByRole('button', { name: 'Builder · Provider and model fast' })
+    expect(builderFast()).toHaveTextContent('fast off')
+
+    fireEvent.click(builderFast())
+    expect(useTeamPlanStore.getState().bySession.session!.draft!.members[0]!.runtime).toEqual({
+      providerId: 'openai-official', modelId: 'gpt-6-sol', openAIFastMode: true,
+    })
+
+    // Navigating away and back re-reads the saved draft, so the switch stays on.
+    fireEvent.click(screen.getByRole('button', { name: 'Configure Reviewer' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Configure Builder' }))
+    expect(builderFast()).toHaveTextContent('fast on')
+
+    // Switching to another provider emits a runtime with no Fast flag, and the
+    // draft must not retain the old value.
+    fireEvent.click(screen.getByRole('button', { name: 'Builder · Provider and model' }))
+    expect(useTeamPlanStore.getState().bySession.session!.draft!.members[0]!.runtime).toEqual({
+      providerId: 'economy', modelId: 'cheap',
+    })
+    expect(builderFast()).toHaveTextContent('fast off')
+  })
+
+  it('copies the full runtime including OpenAI Fast when a batch model change is applied', async () => {
+    vi.mocked(teamPlansApi.get).mockResolvedValue({ plan: openAIPlan({ builderFast: false, reviewerFast: false }) })
+    await open()
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select all members' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Set model for selected members fast' }))
+    const draft = useTeamPlanStore.getState().bySession.session!.draft!
+    expect(draft.members.map(member => member.runtime)).toEqual([
+      { providerId: 'openai-official', modelId: 'gpt-6-sol', openAIFastMode: true },
+      { providerId: 'openai-official', modelId: 'gpt-6-sol', openAIFastMode: true },
+    ])
+  })
+
+  it('toggles batch OpenAI Fast without copying models or touching non-official members', async () => {
+    const plan = openAIPlan({ builderFast: false, reviewerFast: false })
+    plan.members[0]!.runtime = { providerId: 'openai-official', modelId: 'gpt-6-sol', effortLevel: 'low', openAIFastMode: false }
+    plan.members[1]!.runtime = { providerId: 'openai-official', modelId: 'gpt-6-luna', effortLevel: 'high', openAIFastMode: false }
+    plan.members.push({
+      id: 'ops', name: 'Ops', agentType: 'reviewer', prompt: 'Operate',
+      runtime: { providerId: 'zhipu', modelId: 'glm-5.3', effortLevel: 'high' },
+      suggestedRuntime: { providerId: 'zhipu', modelId: 'glm-5.3', effortLevel: 'high' },
+    })
+    vi.mocked(teamPlansApi.get).mockResolvedValue({ plan })
+    await open()
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select all members' }))
+    const fast = () => screen.getByRole('button', { name: 'Set model for selected members fast' })
+
+    fireEvent.click(fast())
+    let draft = useTeamPlanStore.getState().bySession.session!.draft!
+    expect(draft.members.map(member => member.runtime)).toEqual([
+      { providerId: 'openai-official', modelId: 'gpt-6-sol', effortLevel: 'low', openAIFastMode: true },
+      { providerId: 'openai-official', modelId: 'gpt-6-luna', effortLevel: 'high', openAIFastMode: true },
+      { providerId: 'zhipu', modelId: 'glm-5.3', effortLevel: 'high' },
+    ])
+    expect(fast()).toHaveTextContent('fast on')
+
+    fireEvent.click(fast())
+    draft = useTeamPlanStore.getState().bySession.session!.draft!
+    expect(draft.members.map(member => member.runtime)).toEqual([
+      { providerId: 'openai-official', modelId: 'gpt-6-sol', effortLevel: 'low', openAIFastMode: false },
+      { providerId: 'openai-official', modelId: 'gpt-6-luna', effortLevel: 'high', openAIFastMode: false },
+      { providerId: 'zhipu', modelId: 'glm-5.3', effortLevel: 'high' },
+    ])
+  })
+
+  it('keeps each member own OpenAI Fast state when batching effort', async () => {
+    vi.mocked(teamPlansApi.get).mockResolvedValue({ plan: openAIPlan({ builderFast: true, reviewerFast: false }) })
+    await open()
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select all members' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Set model for selected members effort' }))
+    const draft = useTeamPlanStore.getState().bySession.session!.draft!
+    expect(draft.members.map(member => member.runtime)).toEqual([
+      { providerId: 'openai-official', modelId: 'gpt-6-sol', effortLevel: 'low', openAIFastMode: true },
+      { providerId: 'openai-official', modelId: 'gpt-6-sol', effortLevel: 'low', openAIFastMode: false },
+    ])
+  })
+
+  it('copies the leader current OpenAI Fast state when following the leader', async () => {
+    vi.mocked(teamPlansApi.get).mockResolvedValue({ plan: openAIPlan({ builderFast: false, reviewerFast: false, leaderFast: true }) })
+    await open()
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select all members' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Use lead model for selected' }))
+    const draft = useTeamPlanStore.getState().bySession.session!.draft!
+    expect(draft.members.map(member => member.runtime)).toEqual([
+      { providerId: 'openai-official', modelId: 'leader-gpt', openAIFastMode: true },
+      { providerId: 'openai-official', modelId: 'leader-gpt', openAIFastMode: true },
+    ])
+  })
+
+  it('follows the live session runtime Fast state instead of the stale plan snapshot', async () => {
+    vi.mocked(teamPlansApi.get).mockResolvedValue({ plan: openAIPlan({ builderFast: false, reviewerFast: false, leaderFast: false }) })
+    await open()
+    act(() => {
+      useSessionRuntimeStore.setState({ selections: { session: { providerId: 'openai-official', modelId: 'leader-gpt', effortLevel: 'high', openAIFastMode: true } } })
+    })
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select all members' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Use lead model for selected' }))
+    const draft = useTeamPlanStore.getState().bySession.session!.draft!
+    expect(draft.members.map(member => member.runtime)).toEqual([
+      { providerId: 'openai-official', modelId: 'leader-gpt', effortLevel: 'high', openAIFastMode: true },
+      { providerId: 'openai-official', modelId: 'leader-gpt', effortLevel: 'high', openAIFastMode: true },
     ])
   })
 

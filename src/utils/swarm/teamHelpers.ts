@@ -92,6 +92,7 @@ export type TeamFile = {
     providerId?: string | null
     providerName?: string
     effortLevel?: string
+    openAIFastMode?: boolean
     planMemberId?: string
     terminated?: boolean
     prompt?: string

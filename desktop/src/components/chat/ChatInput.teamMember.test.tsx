@@ -372,6 +372,55 @@ describe('ChatInput in a team member conversation', () => {
     await waitFor(() => expect(mocks.getWorkbench).toHaveBeenCalledWith(TEAM))
   })
 
+  it('shows the Fast state of an OpenAI Official member in the composer picker', async () => {
+    await renderMemberComposer({
+      ...baseMember, model: 'gpt-6-sol', providerId: 'openai-official', providerName: 'ChatGPT Official', effortLevel: 'high', openAIFastMode: true,
+    })
+    fireEvent.click(screen.getByRole('button', { name: /^Effort: High/ }))
+    const popover = await screen.findByTestId('reasoning-effort-popover')
+    expect(within(popover).getByRole('switch', { name: 'Fast mode' })).toBeChecked()
+  })
+
+  it('saves Fast on the same model through the team runtime and reflects it locally', async () => {
+    const tabId = await renderMemberComposer({
+      ...baseMember, model: 'gpt-6-sol', providerId: 'openai-official', providerName: 'ChatGPT Official', effortLevel: 'high',
+    })
+    mocks.getWorkbench.mockRejectedValue(new Error('offline'))
+    mocks.updateMemberRuntime.mockResolvedValueOnce({
+      ok: true,
+      member: { agentId: AGENT_ID, name: 'reviewer', model: 'gpt-6-sol', providerId: 'openai-official', providerName: 'ChatGPT Official', openAIFastMode: true },
+      control: runtimeControl('paused', 6),
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: /^Effort: High/ }))
+    fireEvent.click(screen.getByRole('switch', { name: 'Fast mode' }))
+
+    await waitFor(() => expect(mocks.updateMemberRuntime).toHaveBeenCalledTimes(1))
+    expect(mocks.updateMemberRuntime).toHaveBeenCalledWith(TEAM, AGENT_ID, {
+      providerId: 'openai-official', modelId: 'gpt-6-sol', effortLevel: 'high', openAIFastMode: true,
+      leadSessionId: 'lead-session', incarnationId: INCARNATION, expectedRevision: 5, sessionId: MEMBER_CLI_SESSION,
+    })
+    await waitFor(() => expect(useTeamStore.getState().getMemberBySessionId(tabId)?.openAIFastMode).toBe(true))
+  })
+
+  it('saves Fast being turned off even though provider, model and effort are unchanged', async () => {
+    await renderMemberComposer({
+      ...baseMember, model: 'gpt-6-sol', providerId: 'openai-official', providerName: 'ChatGPT Official', effortLevel: 'high', openAIFastMode: true,
+    })
+    mocks.getWorkbench.mockRejectedValue(new Error('offline'))
+    mocks.updateMemberRuntime.mockResolvedValueOnce({
+      ok: true,
+      member: { agentId: AGENT_ID, name: 'reviewer', model: 'gpt-6-sol', providerId: 'openai-official', providerName: 'ChatGPT Official', openAIFastMode: false },
+      control: runtimeControl('paused', 6),
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: /^Effort: High/ }))
+    fireEvent.click(screen.getByRole('switch', { name: 'Fast mode' }))
+
+    await waitFor(() => expect(mocks.updateMemberRuntime).toHaveBeenCalledTimes(1))
+    expect(mocks.updateMemberRuntime.mock.calls[0]![2]).toMatchObject({ openAIFastMode: false })
+  })
+
   it('keeps the old model and says why when the switch is refused', async () => {
     mocks.updateMemberRuntime.mockRejectedValueOnce(new ApiError(409, {
       error: 'MEMBER_RUNTIME_BUSY',

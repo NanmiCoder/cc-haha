@@ -61,6 +61,7 @@ type Harness = Awaited<ReturnType<typeof startHarness>>
  */
 async function startHarness(memberNames: string[], options: {
   tasks?: Array<{ id: string; subject: string; ownerId: string; dependencies: string[] }>
+  memberRuntime?: TeamPlanRecord['members'][number]['runtime']
   /** Members expected to get their instructions at launch (default: all). */
   instructedAtLaunch?: string[]
   /** Hold the initial member reply while an independently delayed lead speaks. */
@@ -94,6 +95,7 @@ async function startHarness(memberNames: string[], options: {
     await held
     return new Response(replies.shift() ?? 'fixture result')
   } })
+  process.env.FIXTURE_OPENAI_UPSTREAM_URL = upstream.url.toString()
   const bridge = Bun.serve<{ id: string }>({ hostname: '127.0.0.1', port: 0,
     fetch(request, server) {
       const url = new URL(request.url)
@@ -114,7 +116,7 @@ async function startHarness(memberNames: string[], options: {
   await withTaskListLifecycleLock(taskListId, () => beginTaskListLifecycle(taskListId, { teamName, createdAt, leadSessionId: parentId }))
   // The lead is a fixture process too; it only needs to answer control requests.
   await service.startSession(parentId, home, `ws://127.0.0.1:${bridge.port}/sdk/${parentId}?token=parent`, { providerId: provider.id, model: 'cheap', teamWorker: { parentSessionId: 'external', teamName: 'lead-fixture', memberId: 'lead', name: 'leader', systemPrompt: 'lead fixture' } })
-  const members = memberNames.map(name => ({ id: name, name, agentType: 'research', prompt: `Work as ${name}`, runtime: { providerId: provider.id, modelId: 'cheap' }, agentSnapshot: { systemPrompt: 'Read only', tools: ['Read'] } }))
+  const members = memberNames.map(name => ({ id: name, name, agentType: 'research', prompt: `Work as ${name}`, runtime: options.memberRuntime ?? { providerId: provider.id, modelId: 'cheap' }, agentSnapshot: { systemPrompt: 'Read only', tools: ['Read'] } }))
   const tasks = options.tasks ?? memberNames.map(name => ({ id: `task-${name}`, subject: `Task for ${name}`, ownerId: name, dependencies: [] }))
   const incarnationId = createHash('sha256').update(JSON.stringify([teamName, parentId, createdAt])).digest('hex')
   const planGroups = options.planGroups ?? [memberNames]
@@ -151,7 +153,7 @@ async function startHarness(memberNames: string[], options: {
       if (service.hasSession(parentId)) return
       await service.startSession(parentId, home, `ws://127.0.0.1:${bridge.port}/sdk/${parentId}?token=resumed-parent`, { providerId: provider.id, model: 'cheap', teamWorker: { parentSessionId: 'external', teamName: 'lead-fixture', memberId: 'lead', name: 'leader', systemPrompt: 'lead fixture' } })
     },
-    async runtimeEvents(): Promise<Array<{ type: string; pid: number; sessionId: string; agent: string; model?: string; resumed?: string | null; request?: Record<string, unknown>; acknowledgement?: Record<string, unknown>; error?: string }>> {
+    async runtimeEvents(): Promise<Array<{ type: string; pid: number; sessionId: string; agent: string; model?: string; openAIFastEnv?: string; resumed?: string | null; request?: Record<string, unknown>; acknowledgement?: Record<string, unknown>; error?: string }>> {
       try {
         return (await readFile(join(home, 'fixture-runtime-controls.jsonl'), 'utf8')).split('\n').filter(Boolean).map(line => JSON.parse(line))
       } catch (error) {
@@ -743,11 +745,15 @@ test('a team whose owner was lost is rehydrated dormant and its members restart 
     const runtime = await import('./teamPlanRuntime.js')
     // Simulate a server restart: the processes and the in-memory owner are gone.
     await h.service.stopSessionAndWait(h.memberIds.reader!, 1000, { requireExit: true })
+    // A roster write interrupted after the approval changed must not revive old Fast.
+    const { mutateTeamFileAsync } = await import('../../utils/swarm/teamHelpers.js')
+    await mutateTeamFileAsync(h.teamName, team => ({ ...team, members: team.members.map(entry => ({ ...entry, openAIFastMode: true })) }))
     runtime.forgetTeamPlanRuntimesForTests()
     expect(runtime.isTeamPlanRuntimeActive(h.planId)).toBe(false)
     expect(await runtime.rehydrateTeamPlanRuntimesForSession(h.parentId)).toBe(true)
     expect(runtime.isTeamPlanRuntimeActive(h.planId)).toBe(true)
     await h.waitFor(async () => (await h.teamMember('reader'))?.terminated === true, 'dormant member state')
+    expect(await h.teamMember('reader')).not.toHaveProperty('openAIFastMode')
     const before = h.memberRequests('reader').length
     await messageMember(h, 'reader', 'team-lead', 'Held lead instruction before the user resumed the recovered owner')
     await new Promise(resolve => setTimeout(resolve, 700))
@@ -1659,6 +1665,62 @@ test('paused runtime controls cancel an in-flight member command before explicit
     expect(await h.teamMember('reader')).toMatchObject({ sessionId, terminated: false })
   } finally {
     releaseReplies?.()
+    await h.cleanup()
+  }
+}, 30_000)
+
+test('an approved OpenAI Fast worker starts and resumes with its own Fast environment', async () => {
+  const memberRuntime = { providerId: 'openai-official', modelId: 'gpt-5.4', openAIFastMode: true }
+  const h = await startHarness(['reader'], { memberRuntime })
+  try {
+    await waitForInitialReports(h)
+    const starts = async () => (await h.runtimeEvents()).filter(event => event.type === 'process-start' && event.agent === 'reader')
+    expect(await starts()).toMatchObject([{ openAIFastEnv: '1', resumed: null }])
+    expect(h.service.getSessionRuntimeSelection(h.memberIds.reader!)).toMatchObject(memberRuntime)
+    expect(await h.teamMember('reader')).toMatchObject({ openAIFastMode: true })
+    await pauseReviewedTeam(h)
+    expect((await resumeReviewedTeam(h)).status).toBe('running')
+    expect((await starts()).at(-1)).toMatchObject({ openAIFastEnv: '1', resumed: h.memberIds.reader })
+  } finally {
+    await h.cleanup()
+  }
+}, 30_000)
+
+test('a paused runtime PATCH saves and clears Fast in the roster and approval without reviving it on resume', async () => {
+  const { handleTeamsApi } = await import('../api/teams.js')
+  const h = await startHarness(['reader'])
+  try {
+    await waitForInitialReports(h)
+    const paused = await pauseReviewedTeam(h)
+    const url = new URL(`http://localhost/api/teams/${h.teamName}/members/reader/runtime`)
+    const patch = async (providerId: string, modelId: string, openAIFastMode?: unknown) => {
+      const body = { ...await memberRuntimeIdentity(h, 'reader'), providerId, modelId, openAIFastMode }
+      return handleTeamsApi(new Request(url, { method: 'PATCH', body: JSON.stringify(body) }), url, url.pathname.slice(1).split('/'))
+    }
+    for (const invalid of ['true', 1, null]) {
+      expect((await patch('openai-official', 'gpt-5.4', invalid)).status).toBe(400)
+    }
+    expect((await runtimeControl(h)).revision).toBe(paused.revision)
+
+    const save = async (providerId: string, modelId: string, fast?: boolean) => {
+      const res = await patch(providerId, modelId, fast)
+      expect(res.status).toBe(200)
+      const { member } = await res.json() as { member: { openAIFastMode?: boolean } }
+      const plan = await reviewedPlan(h)
+      return [member, await h.teamMember('reader'), plan.members[0]!.runtime, plan.approvedSnapshot!.members[0]!.runtime]
+    }
+    for (const off of [false, undefined]) {
+      for (const entry of await save('openai-official', 'gpt-5.4', true)) expect(entry).toHaveProperty('openAIFastMode', true)
+      for (const entry of await save('openai-official', 'gpt-5.4', off)) expect(entry).not.toHaveProperty('openAIFastMode')
+    }
+    await save('openai-official', 'gpt-5.4', true)
+    for (const entry of await save(h.providerId, 'cheap', true)) expect(entry).not.toHaveProperty('openAIFastMode')
+    expect(h.service.hasSession(h.memberIds.reader!)).toBe(false)
+    expect((await resumeReviewedTeam(h)).status).toBe('running')
+    const start = (await h.runtimeEvents()).find(event => event.type === 'process-start' && event.resumed === h.memberIds.reader)
+    expect(start).toMatchObject({ model: 'cheap' })
+    expect(start).not.toHaveProperty('openAIFastEnv')
+  } finally {
     await h.cleanup()
   }
 }, 30_000)

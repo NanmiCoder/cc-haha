@@ -99,7 +99,7 @@ export async function mutateTeamPlan(teamName: string, identity: TeamPlanIdentit
 
 function preserveRuntimeExtensions(previous: TeamPlanRuntime | undefined, next: TeamPlanRuntime): TeamPlanRuntime {
   if (!previous) return next
-  const { providerId: _provider, modelId: _model, effortLevel: _effort, ...extensions } = previous
+  const { providerId: _provider, modelId: _model, effortLevel: _effort, openAIFastMode: _fast, ...extensions } = previous
   return { ...extensions, ...next }
 }
 function applyDraftPatch(plan: TeamPlanRecord, patch: TeamPlanPatch, preserveHumanRuntime: boolean): TeamPlanRecord {

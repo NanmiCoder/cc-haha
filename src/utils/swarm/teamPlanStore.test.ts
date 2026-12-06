@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { approveTeamPlan, ensureTeamDraft, findTeamPlanForSession, listTeamPlansAwaitingReview, readTeamPlan, replaceTeamPlan, stageMember, submitTeamPlan } from './teamPlanStore.js'
 import { getTeamDir, writeTeamFileAsync } from './teamHelpers.js'
 import type { TeamPlanRecord } from '../../shared/teamPlan.js'
+import { teamPlanRuntimeSchema } from '../../shared/teamPlan.js'
 let root: string
 const saved = { home: process.env.HOME, config: process.env.CLAUDE_CONFIG_DIR }
 beforeEach(async () => {
@@ -21,6 +22,11 @@ afterEach(async () => {
   await rm(root, { recursive: true, force: true })
 })
 const runtime = { providerId: 'fake', modelId: 'fixture' }
+test('runtime accepts a boolean OpenAI Fast mode, keeps legacy plans without it, and rejects non-booleans', async () => {
+  expect(teamPlanRuntimeSchema.parse(runtime).openAIFastMode).toBeUndefined()
+  expect(teamPlanRuntimeSchema.parse({ ...runtime, openAIFastMode: true }).openAIFastMode).toBe(true)
+  expect(() => teamPlanRuntimeSchema.parse({ ...runtime, openAIFastMode: 'yes' })).toThrow()
+})
 const identity = (plan: TeamPlanRecord) => ({ planId: plan.planId, sessionId: plan.sessionId, incarnationId: plan.incarnationId, expectedRevision: plan.revision })
 async function draft() {
   await ensureTeamDraft('review', 'session', runtime)
@@ -113,13 +119,13 @@ test('replace and submit is atomic and failed replacement preserves the prior re
 })
 
 
-test('nested persisted extensions survive runtime replacement and approval without retaining obsolete effort', async () => {
+test('nested persisted extensions survive provider changes and approval without retaining obsolete effort or Fast', async () => {
   const plan = await draft()
   const path = join(getTeamDir('review'), 'plan.json')
   const member = plan.members[0]!
   await writeFile(path, JSON.stringify({ ...plan,
     leaderRuntime: { ...runtime, futureLeader: true },
-    members: [{ ...member, futureMember: true, runtime: { ...runtime, effortLevel: 'high', futureRoute: { retained: true } } }],
+    members: [{ ...member, futureMember: true, runtime: { providerId: 'openai-official', modelId: 'gpt-5.4', openAIFastMode: true, effortLevel: 'high', futureRoute: { retained: true } } }],
     tasks: [{ ...plan.tasks[0], futureTask: true }],
     launch: { status: 'pending', futureLaunch: true },
   }))

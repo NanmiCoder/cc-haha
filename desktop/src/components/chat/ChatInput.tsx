@@ -425,14 +425,16 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   const memberModel = memberInfo?.model
   const memberProviderId = memberInfo?.providerId
   const memberEffortLevel = memberInfo?.effortLevel
+  const memberOpenAIFastMode = memberInfo?.openAIFastMode
   const memberRuntimeSelection = useMemo((): RuntimeSelection | null => {
     if (!memberCliSessionId || !memberModel) return null
     return {
       providerId: !memberProviderId || memberProviderId === CLAUDE_OFFICIAL_PROVIDER_ID ? null : memberProviderId,
       modelId: memberModel,
       ...(isRuntimeEffortLevel(memberEffortLevel) ? { effortLevel: memberEffortLevel } : {}),
+      ...(memberOpenAIFastMode !== undefined ? { openAIFastMode: memberOpenAIFastMode } : {}),
     }
-  }, [memberCliSessionId, memberEffortLevel, memberModel, memberProviderId])
+  }, [memberCliSessionId, memberEffortLevel, memberModel, memberOpenAIFastMode, memberProviderId])
   const memberRuntimeKey = memberRuntimeSelection
     ? `${memberRuntimeSelection.providerId ?? 'official'}:${memberRuntimeSelection.modelId}:${memberRuntimeSelection.effortLevel ?? 'auto'}`
     : undefined
@@ -1908,7 +1910,8 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     if (!activeTabId || !memberRuntimeSelection || !memberRuntimeEditable) return
     const sameModel = picked.providerId === memberRuntimeSelection.providerId &&
       picked.modelId === memberRuntimeSelection.modelId
-    if (sameModel && picked.effortLevel === memberRuntimeSelection.effortLevel) return
+    const sameFastMode = Boolean(picked.openAIFastMode) === Boolean(memberRuntimeSelection.openAIFastMode)
+    if (sameModel && picked.effortLevel === memberRuntimeSelection.effortLevel && sameFastMode) return
     // A member without an effort runs on its model's default. Picking another
     // model fills in the composer-wide effort, which it never chose; only an
     // edit of the effort itself sets one.
@@ -2477,6 +2480,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
                   runtimeSelection={memberRuntimeSelection}
                   onRuntimeSelectionChange={handleMemberRuntimeChange}
                   effortEditable
+                  fastModeEditable
                   disabled={isActive || memberRuntimeSaving || !memberRuntimeEditable}
                   compact={useCompactControls}
                   fluid={isMobileComposer}

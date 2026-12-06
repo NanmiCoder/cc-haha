@@ -9,6 +9,7 @@ import {
 } from './teamStore'
 import { registerAgentRunSession, useChatStore } from './chatStore'
 import { useTabStore } from './tabStore'
+import { useTeamRuntimeControlStore } from './teamRuntimeControlStore'
 import type { TeamMemberStatus, UIMessage } from '../types/chat'
 import type { TeamWorkbenchSnapshot } from '../types/team'
 
@@ -2529,6 +2530,41 @@ describe('teamStore member recovery states', () => {
     ] })
     await useTeamStore.getState().refreshMemberSession(sessionId)
     expect(useChatStore.getState().sessions[sessionId]?.chatState).toBe('thinking')
+  })
+})
+
+describe('teamStore member runtime Fast mode patch', () => {
+  afterEach(() => {
+    useTeamStore.getState().clearTeam()
+    useTeamRuntimeControlStore.getState().clear()
+    vi.restoreAllMocks()
+  })
+
+  it('reflects the saved Fast mode in the local member view without waiting for polling', async () => {
+    const fastTeam = {
+      name: 'fast-team',
+      leadSessionId: 'lead-session',
+      incarnationId: 'inc-fast',
+      leadAgentId: 'lead@fast-team',
+      members: [
+        { agentId: 'lead@fast-team', name: 'lead', role: 'lead' as const, status: 'idle' as const, model: 'lead-model', sessionId: 'lead-session' },
+        { agentId: 'worker@fast-team', name: 'worker', role: 'worker' as const, status: 'idle' as const, model: 'gpt-6-sol', providerId: 'openai-official', effortLevel: 'high', sessionId: 'worker-cli' },
+      ],
+    }
+    useTeamStore.getState().clearTeam()
+    useTeamStore.setState({ activeTeam: fastTeam })
+    getWorkbenchMock.mockRejectedValue(new Error('offline'))
+    vi.spyOn(useTeamRuntimeControlStore.getState(), 'saveMember').mockResolvedValue({
+      ok: true, member: { agentId: 'worker@fast-team', model: 'gpt-6-luna', providerId: 'openai-official', openAIFastMode: true },
+    } as never)
+
+    await useTeamStore.getState().updateMemberRuntime(memberSessionId('worker@fast-team', 'inc-fast'), {
+      providerId: 'openai-official', modelId: 'gpt-6-luna', openAIFastMode: true,
+    })
+
+    expect(useTeamStore.getState().activeTeam?.members.find(member => member.agentId === 'worker@fast-team')).toMatchObject({
+      model: 'gpt-6-luna', openAIFastMode: true,
+    })
   })
 })
 

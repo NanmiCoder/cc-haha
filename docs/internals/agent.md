@@ -337,6 +337,14 @@ Agent Teams 支持两种执行后端：
 | **tmux** | 独立 tmux pane 运行 | 需要独立终端视图 |
 | **iTerm2** | 独立 iTerm2 窗口运行 | macOS iTerm2 用户 |
 
+### 成员运行时的 OpenAI Fast
+
+团队成员运行时在 `providerId` / `modelId` / `effortLevel` 之外，还可以带可选的 `openAIFastMode`。它随团队计划草稿、审批快照、团队成员文件和运行时更新契约一路传递；暂停后保存只改写已批准的运行时，不会启动或重启成员进程。
+
+服务端只保留「ChatGPT 官方 + 显式 `true`」这一种组合：`resolveMemberRuntime`、计划 PATCH 归一化和运行时更新都会在其他服务商上删除该字段，避免残留值借扩展字段保留逻辑复活。worker 启动时，通过校验的 Fast 进入会话启动参数，Server 写入 `CC_HAHA_OPENAI_FAST_MODE=1`；OpenAI 请求层据此在请求体加入 `service_tier: "priority"`。旧计划和旧团队文件缺少该字段时按关闭处理，无需迁移。
+
+Fast 不随「继承队长」自动传播：计划提案和逐个 spawn 成员时都会先剥离队长的 Fast；只有用户显式选「跟随队长」时才复制。队长自己的 Fast 通过 `CC_HAHA_TEAM_LEADER_RUNTIME` 进入计划提案，用于在界面上显示队长状态。
+
 ## 自定义 Agent
 
 除了内置 Agent，你还可以创建自己的专业 Agent。

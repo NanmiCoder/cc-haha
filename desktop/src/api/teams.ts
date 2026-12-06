@@ -57,6 +57,7 @@ export type MemberRuntimeUpdate = {
   providerId: string | null
   modelId: string
   effortLevel?: string
+  openAIFastMode?: boolean
 } & TeamMemberRuntimeIdentity
 
 export type MemberRuntimeUpdateResponse = {
@@ -67,6 +68,7 @@ export type MemberRuntimeUpdateResponse = {
     model?: string
     providerId?: string | null
     providerName?: string
+    openAIFastMode?: boolean
   }
   control?: TeamRuntimeControlView
 }

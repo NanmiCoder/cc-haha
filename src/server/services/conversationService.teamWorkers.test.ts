@@ -112,6 +112,23 @@ test('independent configured providers produce disjoint child credentials and ro
   expect(process.env.ANTHROPIC_API_KEY).toBe('parent-key')
 })
 
+test('a Fast ChatGPT Official leader puts the flag in the team runtime envelope', async () => {
+  const service = new ConversationService() as any
+  const fast = await service.buildChildEnv(home, 'ws://127.0.0.1/sdk/fast?token=fast', {
+    providerId: 'openai-official', model: 'gpt-6-sol', effort: 'high', openAIFastMode: true,
+  })
+  expect(fast.CC_HAHA_OPENAI_FAST_MODE).toBe('1')
+  expect(JSON.parse(fast.CC_HAHA_TEAM_LEADER_RUNTIME)).toMatchObject({
+    providerId: 'openai-official', modelId: 'gpt-6-sol', effortLevel: 'high', openAIFastMode: true,
+  })
+
+  const off = await service.buildChildEnv(home, 'ws://127.0.0.1/sdk/off?token=off', {
+    providerId: 'openai-official', model: 'gpt-6-sol', openAIFastMode: false,
+  })
+  expect(off.CC_HAHA_OPENAI_FAST_MODE).toBeUndefined()
+  expect(JSON.parse(off.CC_HAHA_TEAM_LEADER_RUNTIME)).not.toHaveProperty('openAIFastMode')
+})
+
 test('never leaks browser bridge credentials into spawned CLI child environments', async () => {
   const originalToken = process.env.CC_HAHA_BROWSER_BRIDGE_TOKEN
   const originalUrl = process.env.CC_HAHA_BROWSER_BRIDGE_URL
