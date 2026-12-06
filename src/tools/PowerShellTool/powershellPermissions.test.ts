@@ -4905,7 +4905,14 @@ describe('powershellToolHasPermission exact-match session allow rules', () => {
           )
         ).behavior,
       ).toBe('deny')
+    },
+    20000,
+  )
 
+  test.skipIf(!Bun.which('pwsh'))(
+    'real pwsh AST colon-bound mid-token quotes never auto-allow in acceptEdits',
+    async () => {
+      mock.restore()
       // Round 10 Finding 1: colon-bound mid-token quotes resolved via AST
       // CommandParameterAst.Argument.Value must never auto-allow in acceptEdits
       const acceptEditsCtx = makeWorkspacePermissionContext({
