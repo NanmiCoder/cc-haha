@@ -14,6 +14,7 @@ import {
 import { ACTIVITY_DISPLAY_MODE_STORAGE_KEY } from './activityDisplayMode'
 import { CHAT_APPEARANCE_STORAGE_KEY, DEFAULT_CHAT_APPEARANCE } from './chatAppearance'
 import { COMPLETION_SOUND_STORAGE_KEY } from './completionSound'
+import { OPEN_TARGET_PREFERENCES_STORAGE_KEY } from './openTargetPreferences'
 import { PREVENT_SLEEP_STORAGE_KEY } from './preventSleepPreference'
 import { SIDEBAR_POSITION_STORAGE_KEY } from './sidebarPosition'
 import {
@@ -805,6 +806,77 @@ describe('desktop persistence migrations', () => {
     expect(normalized.migratedKeys).toContain(SIDEBAR_POSITION_STORAGE_KEY)
     expect(window.localStorage.getItem(SIDEBAR_POSITION_STORAGE_KEY)).toBeNull()
     expect(runDesktopPersistenceMigrations().migratedKeys).toEqual([])
+  })
+
+  test('upgrades a frozen schema-12 install with legacy open-target preferences, preserves choices and future schemas', () => {
+    window.localStorage.setItem(DESKTOP_PERSISTENCE_VERSION_KEY, '12')
+    window.localStorage.setItem(COMPLETION_SOUND_STORAGE_KEY, '0')
+    window.localStorage.setItem(PREVENT_SLEEP_STORAGE_KEY, '0')
+    window.localStorage.setItem(ACTIVITY_DISPLAY_MODE_STORAGE_KEY, 'compact')
+    window.localStorage.setItem(SIDEBAR_POSITION_STORAGE_KEY, 'left')
+    window.localStorage.setItem(OPEN_TARGET_PREFERENCES_STORAGE_KEY, JSON.stringify({
+      version: 1,
+      editorTargetId: 'vscode',
+      extraMetadata: 'keep',
+    }))
+    window.localStorage.setItem('unrelated-user-key', 'keep')
+
+    const report = runDesktopPersistenceMigrations()
+    expect(window.localStorage.getItem(DESKTOP_PERSISTENCE_VERSION_KEY)).toBe(String(CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION))
+    expect(report.migratedKeys).toContain(OPEN_TARGET_PREFERENCES_STORAGE_KEY)
+    expect(JSON.parse(window.localStorage.getItem(OPEN_TARGET_PREFERENCES_STORAGE_KEY)!)).toEqual({
+      version: 1,
+      editorTargetId: 'vscode',
+      fileLinkOpenMode: 'workspace',
+      extraMetadata: 'keep',
+    })
+    expect(window.localStorage.getItem(ACTIVITY_DISPLAY_MODE_STORAGE_KEY)).toBe('compact')
+    expect(window.localStorage.getItem(SIDEBAR_POSITION_STORAGE_KEY)).toBe('left')
+    expect(window.localStorage.getItem('unrelated-user-key')).toBe('keep')
+
+    // Idempotent on second run
+    expect(runDesktopPersistenceMigrations().migratedKeys).toEqual([])
+
+    // Preserves explicit user choices ('system' / 'fileManager')
+    for (const mode of ['system', 'fileManager'] as const) {
+      window.localStorage.setItem(OPEN_TARGET_PREFERENCES_STORAGE_KEY, JSON.stringify({
+        version: 1,
+        editorTargetId: 'cursor',
+        fileLinkOpenMode: mode,
+      }))
+      expect(runDesktopPersistenceMigrations().migratedKeys).toEqual([])
+      expect(JSON.parse(window.localStorage.getItem(OPEN_TARGET_PREFERENCES_STORAGE_KEY)!)).toEqual({
+        version: 1,
+        editorTargetId: 'cursor',
+        fileLinkOpenMode: mode,
+      })
+    }
+
+    // Normalizes invalid mode while keeping editorTargetId
+    window.localStorage.setItem(OPEN_TARGET_PREFERENCES_STORAGE_KEY, JSON.stringify({
+      version: 1,
+      editorTargetId: 'zed',
+      fileLinkOpenMode: 'unknown',
+    }))
+    const normalized = runDesktopPersistenceMigrations()
+    expect(normalized.migratedKeys).toContain(OPEN_TARGET_PREFERENCES_STORAGE_KEY)
+    expect(JSON.parse(window.localStorage.getItem(OPEN_TARGET_PREFERENCES_STORAGE_KEY)!)).toEqual({
+      version: 1,
+      editorTargetId: 'zed',
+      fileLinkOpenMode: 'workspace',
+    })
+
+    // Leaves a future schema untouched
+    const future = JSON.stringify({ version: 2, editorTargetId: 'vscode', fileLinkOpenMode: 'future' })
+    window.localStorage.setItem(OPEN_TARGET_PREFERENCES_STORAGE_KEY, future)
+    expect(runDesktopPersistenceMigrations().migratedKeys).not.toContain(OPEN_TARGET_PREFERENCES_STORAGE_KEY)
+    expect(window.localStorage.getItem(OPEN_TARGET_PREFERENCES_STORAGE_KEY)).toBe(future)
+
+    // Drops corrupt JSON cleanly
+    window.localStorage.setItem(OPEN_TARGET_PREFERENCES_STORAGE_KEY, '{corrupt')
+    const cleaned = runDesktopPersistenceMigrations()
+    expect(cleaned.migratedKeys).toContain(OPEN_TARGET_PREFERENCES_STORAGE_KEY)
+    expect(window.localStorage.getItem(OPEN_TARGET_PREFERENCES_STORAGE_KEY)).toBeNull()
   })
 
 })
