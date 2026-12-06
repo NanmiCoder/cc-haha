@@ -35,6 +35,7 @@ import { useTranslation } from '../../i18n'
 import type { TranslationKey } from '../../i18n'
 import { useScrollEdgeFade } from '@/hooks/useScrollEdgeFade'
 import { SETTINGS_TAB_ID, useTabStore } from '../../stores/tabStore'
+import { useActivityDisplayModeStore } from '@/stores/activityDisplayModeStore'
 import { listPendingPermissions, useChatStore } from '../../stores/chatStore'
 import { useUIStore } from '../../stores/uiStore'
 import { useWorkspaceContentStore } from '../../stores/workspaceContentStore'
@@ -78,12 +79,13 @@ function imageGenerationItems(
   })
 }
 
-function useExpandableCardState() {
-  const [expanded, setExpanded] = useState(false)
+function useExpandableCardState(defaultExpanded = false) {
+  const [pinnedExpanded, setPinnedExpanded] = useState<boolean | null>(null)
+  const expanded = pinnedExpanded ?? defaultExpanded
 
   const toggleExpanded = useCallback(() => {
-    setExpanded((value) => !value)
-  }, [])
+    setPinnedExpanded((value) => !(value ?? defaultExpanded))
+  }, [defaultExpanded])
 
   return { expanded, toggleExpanded }
 }
@@ -636,7 +638,8 @@ function AgentToolGroup({
   agentTaskStatuses,
   showOpenRun = true,
 }: Props) {
-  const { expanded, toggleExpanded } = useExpandableCardState()
+  const isDetailed = useActivityDisplayModeStore((state) => state.mode === 'detailed')
+  const { expanded, toggleExpanded } = useExpandableCardState(isDetailed)
   const t = useTranslation()
   const statuses = toolCalls.map((toolCall) =>
     getAgentStatus({

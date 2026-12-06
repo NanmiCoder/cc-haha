@@ -4905,6 +4905,14 @@ describe('powershellToolHasPermission exact-match session allow rules', () => {
           )
         ).behavior,
       ).toBe('deny')
+    },
+    60_000,
+  )
+
+  test.skipIf(!Bun.which('pwsh'))(
+    'real pwsh AST blocks colon-bound mid-token quotes in acceptEdits mode',
+    async () => {
+      mock.restore()
 
       // Round 10 Finding 1: colon-bound mid-token quotes resolved via AST
       // CommandParameterAst.Argument.Value must never auto-allow in acceptEdits
@@ -4947,7 +4955,7 @@ describe('powershellToolHasPermission exact-match session allow rules', () => {
         ).behavior,
       ).not.toBe('allow')
     },
-    20000,
+    60_000,
   )
 
   test('blocks colon-bound mid-token quotes via AST child.value and fail-closed fallback when child.value is absent', async () => {

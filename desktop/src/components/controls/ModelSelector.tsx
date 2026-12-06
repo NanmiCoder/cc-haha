@@ -1,7 +1,7 @@
 import { MODEL_SLOTS, type ModelSlot } from '@/lib/providerModelContext'
 import { forwardRef, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { createPortal } from 'react-dom'
-import { ArrowRight, Check, ChevronDown, Zap } from 'lucide-react'
+import { ArrowRight, Check, ChevronDown, Network, Zap } from 'lucide-react'
 import {
   COMPOSER_MENU_ITEM,
   COMPOSER_MENU_ITEM_ACTIVE,
@@ -14,13 +14,15 @@ import {
   ANTIGRAVITY_ACP_DEFAULT_MODEL_ID,
   ANTIGRAVITY_ACP_LOGIN_COMMAND,
   ANTIGRAVITY_ACP_PROVIDER_ID,
+  isAntigravityOrchestratorModelId,
+  parseAntigravityOrchestratorVariantLabel,
 } from '../../constants/antigravityAcp'
 import {
   CLAUDE_OFFICIAL_PROVIDER_ID,
   OPENAI_OFFICIAL_MODELS,
   OPENAI_OFFICIAL_PROVIDER_ID,
 } from '../../constants/openaiOfficialProvider'
-import { writeAntigravityLastSelection } from '../../lib/antigravityPreferences'
+import { readAntigravityLastSelection, writeAntigravityLastSelection } from '../../lib/antigravityPreferences'
 import { isSideChatSession } from '../../lib/sideChatSessions'
 import { useTranslation } from '../../i18n'
 import { useChatStore } from '../../stores/chatStore'
@@ -506,6 +508,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
   const requestedProvidersRef = useRef(false)
   const requestedOAuthStatusRef = useRef(false)
   const requestedOfficialCatalogsRef = useRef<Set<string>>(new Set())
+  const lastOrchestratorModelIdRef = useRef<string | null>(null)
 
   const EFFORT_OPTIONS: { value: ReasoningEffortLevel; label: string }[] = [
     { value: 'low', label: t('settings.general.effort.low') },
@@ -832,13 +835,31 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
         optionId: `${modelListId}-${model.id}`,
       }))
     }
-    return filteredProviderChoices.flatMap((choice) =>
-      choice.models.map((model) => ({
-        providerId: choice.providerId,
-        model,
-        optionId: `${modelListId}-${choice.providerId ?? 'official'}-${model.id}`,
-      })),
-    )
+    return filteredProviderChoices.flatMap((choice) => {
+      const isAntigravityChoice = choice.providerId === ANTIGRAVITY_ACP_PROVIDER_ID
+      const choiceOrchestratorModels = isAntigravityChoice
+        ? choice.models.filter((model) => isAntigravityOrchestratorModelId(model.id))
+        : []
+      const collapseOrchestrators = choiceOrchestratorModels.length > 1
+      let emittedOrchestratorGroup = false
+
+      return choice.models.flatMap((model) => {
+        if (collapseOrchestrators && isAntigravityOrchestratorModelId(model.id)) {
+          if (emittedOrchestratorGroup) return []
+          emittedOrchestratorGroup = true
+          return [{
+            providerId: choice.providerId,
+            model,
+            optionId: `${modelListId}-${ANTIGRAVITY_ACP_PROVIDER_ID}-orchestrator`,
+          }]
+        }
+        return [{
+          providerId: choice.providerId,
+          model,
+          optionId: `${modelListId}-${choice.providerId ?? 'official'}-${model.id}`,
+        }]
+      })
+    })
   }, [filteredAvailableModels, filteredProviderChoices, isRuntimeScoped, modelListId])
 
   const selectedModel = isControlled
@@ -896,15 +917,22 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
           ? selectedProviderChoice?.models.find((model) => baseModelId(model.id) === baseModelId(activeRuntimeSelection.modelId))
           : undefined)
         ?? (activeRuntimeSelection.providerId === ANTIGRAVITY_ACP_PROVIDER_ID
-          ? {
-              name: activeRuntimeSelection.modelId === ANTIGRAVITY_ACP_DEFAULT_MODEL_ID
-                ? t('settings.providers.antigravity.defaultModel')
-                : activeRuntimeSelection.modelId,
-              description: '',
-              context: '',
-              supportedReasoningEfforts: [...ANTIGRAVITY_ACP_DEFAULT_EFFORTS],
-              defaultReasoningEffort: antigravity?.currentEffortLevel ?? 'medium',
-            }
+          ? isAntigravityOrchestratorModelId(activeRuntimeSelection.modelId)
+            ? {
+                name: `${t('model.antigravityOrchestrator')} (${parseAntigravityOrchestratorVariantLabel({ id: activeRuntimeSelection.modelId })})`,
+                description: '',
+                context: '',
+                supportedReasoningEfforts: [],
+              }
+            : {
+                name: activeRuntimeSelection.modelId === ANTIGRAVITY_ACP_DEFAULT_MODEL_ID
+                  ? t('settings.providers.antigravity.defaultModel')
+                  : activeRuntimeSelection.modelId,
+                description: '',
+                context: '',
+                supportedReasoningEfforts: [...ANTIGRAVITY_ACP_DEFAULT_EFFORTS],
+                defaultReasoningEffort: antigravity?.currentEffortLevel ?? 'medium',
+              }
           : {
               name: activeRuntimeSelection.modelId,
               description: '',
@@ -922,14 +950,47 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     (selectedRuntimeProvider.apiFormat ?? 'anthropic') === 'anthropic' &&
     !isOpenAIReasoningModel(selectedRuntimeModel?.id ?? '')
 
-  const needsProviderConfiguration = isRuntimeScoped && !activeRuntimeSelection && providerChoices.length === 0
-  const buttonModelLabel = isRuntimeScoped
-    ? selectedRuntimeModel?.name
-      ?? (needsProviderConfiguration ? t('model.configureProvider') : t('model.selectModel'))
-    : selectedModel?.name ?? t('model.selectModel')
-  const buttonProviderLabel = isRuntimeScoped
-    ? selectedProviderChoice?.providerName ?? null
-    : null
+  const antigravityOrchestratorModels = useMemo(() => {
+    const sourceModels = selectedProviderChoice?.providerId === ANTIGRAVITY_ACP_PROVIDER_ID
+      ? selectedProviderChoice.models
+      : antigravityChoice.models
+    return sourceModels.filter((model) => isAntigravityOrchestratorModelId(model.id))
+  }, [antigravityChoice.models, selectedProviderChoice])
+
+  const isSelectedAntigravityOrchestrator = Boolean(
+    activeRuntimeSelection?.providerId === ANTIGRAVITY_ACP_PROVIDER_ID &&
+    isAntigravityOrchestratorModelId(activeRuntimeSelection.modelId),
+  )
+
+  useEffect(() => {
+    if (isSelectedAntigravityOrchestrator && activeRuntimeSelection?.modelId) {
+      lastOrchestratorModelIdRef.current = activeRuntimeSelection.modelId
+    }
+  }, [activeRuntimeSelection?.modelId, isSelectedAntigravityOrchestrator])
+
+  const resolvePreferredOrchestratorModel = useCallback((candidates: ModelInfo[]): ModelInfo | undefined => {
+    if (candidates.length === 0) return undefined
+    if (isSelectedAntigravityOrchestrator && activeRuntimeSelection) {
+      const current = candidates.find((model) => model.id === activeRuntimeSelection.modelId)
+      if (current) return current
+    }
+    const rememberedId = lastOrchestratorModelIdRef.current
+    if (rememberedId) {
+      const remembered = candidates.find((model) => model.id === rememberedId)
+      if (remembered) return remembered
+    }
+    if (antigravity?.currentModelId) {
+      const serverCurrent = candidates.find((model) => model.id === antigravity.currentModelId)
+      if (serverCurrent) return serverCurrent
+    }
+    const savedId = readAntigravityLastSelection()?.modelId
+    if (savedId) {
+      const saved = candidates.find((model) => model.id === savedId)
+      if (saved) return saved
+    }
+    return candidates[0]
+  }, [activeRuntimeSelection, antigravity?.currentModelId, isSelectedAntigravityOrchestrator])
+
   const supportedRuntimeEfforts = selectedRuntimeModel?.supportedReasoningEfforts
   const requestedRuntimeEffort = activeRuntimeSelection?.effortLevel ?? effortLevel
   const selectedRuntimeEffort = selectedRuntimeModel && !runtimeEffortSuppressedByProvider
@@ -951,6 +1012,34 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     ? EFFORT_OPTIONS.filter((option) => option.value !== 'xhigh')
     : EFFORT_OPTIONS.filter((option) => supportedRuntimeEfforts.includes(option.value))
   const showEffortPill = canEditRuntimeEffort && !!selectedRuntimeEffort && runtimeEffortOptions.length > 0
+  const showOrchestratorPresetPill = Boolean(
+    canEditRuntimeEffort &&
+    !effortLocked &&
+    !showEffortPill &&
+    isSelectedAntigravityOrchestrator &&
+    antigravityOrchestratorModels.length > 1,
+  )
+  const selectedOrchestratorVariantLabel = isSelectedAntigravityOrchestrator && selectedRuntimeModel
+    ? parseAntigravityOrchestratorVariantLabel(selectedRuntimeModel)
+    : undefined
+  const orchestratorPresetLabels = useMemo(
+    () => Object.fromEntries(
+      antigravityOrchestratorModels.map((model) => [model.id, parseAntigravityOrchestratorVariantLabel(model)]),
+    ) as Record<string, string>,
+    [antigravityOrchestratorModels],
+  )
+  const showSecondaryPill = showEffortPill || showOrchestratorPresetPill
+
+  const needsProviderConfiguration = isRuntimeScoped && !activeRuntimeSelection && providerChoices.length === 0
+  const buttonModelLabel = isRuntimeScoped
+    ? showOrchestratorPresetPill
+      ? t('model.antigravityOrchestrator')
+      : selectedRuntimeModel?.name
+        ?? (needsProviderConfiguration ? t('model.configureProvider') : t('model.selectModel'))
+    : selectedModel?.name ?? t('model.selectModel')
+  const buttonProviderLabel = isRuntimeScoped
+    ? selectedProviderChoice?.providerName ?? null
+    : null
   const showOpenAIFastMode = activeRuntimeSelection?.providerId === OPENAI_OFFICIAL_PROVIDER_ID && lockedProviderId === undefined
   const isClaudeOfficialSelection = activeRuntimeSelection?.providerId === null
   const isAnthropicSavedProvider =
@@ -1091,6 +1180,9 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
       provider ? getBundledPresetReasoningProviderKind(provider.presetId) : undefined,
     )
     if (effortLocked) normalizedSelection.effortLevel = activeRuntimeSelection?.effortLevel
+    if (normalizedSelection.providerId === ANTIGRAVITY_ACP_PROVIDER_ID && isAntigravityOrchestratorModelId(normalizedSelection.modelId)) {
+      lastOrchestratorModelIdRef.current = normalizedSelection.modelId
+    }
     if (normalizedSelection.providerId === ANTIGRAVITY_ACP_PROVIDER_ID && !(runtimeKey && isSideChatSession(runtimeKey))) {
       writeAntigravityLastSelection({
         modelId: normalizedSelection.modelId,
@@ -1130,6 +1222,14 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     handleRuntimeSelect({
       ...activeRuntimeSelection,
       effortLevel: level,
+    })
+  }
+
+  const handleOrchestratorPresetSelect = (modelId: string) => {
+    if (!activeRuntimeSelection || effortLocked || activeRuntimeSelection.modelId === modelId) return
+    handleRuntimeSelect({
+      providerId: ANTIGRAVITY_ACP_PROVIDER_ID,
+      modelId,
     })
   }
 
@@ -1277,123 +1377,200 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
                 </div>
 
                 <div className="space-y-px">
-                  {choice.models.map((model) => {
-                    const isSelected =
-                      activeRuntimeSelection?.providerId === choice.providerId &&
-                      activeRuntimeSelection.modelId === model.id
-                    const isActive = activeModelChoice?.providerId === choice.providerId &&
-                      activeModelChoice.model.id === model.id
-                    const optionId = `${modelListId}-${choice.providerId ?? 'official'}-${model.id}`
-                    const rowHighlightClass = isActive
-                      ? `${COMPOSER_MENU_ITEM_ACTIVE} ring-1 ring-inset ring-[var(--color-border-focus)]`
-                      : isSelected
-                        ? activeModelChoice
-                          ? 'bg-[var(--color-surface-hover)]'
-                          : COMPOSER_MENU_ITEM_ACTIVE
-                        : ''
-                    return (
-                      <button
-                        key={`${choice.providerId ?? 'official'}:${model.id}`}
-                        id={optionId}
-                        type="button"
-                        role="option"
-                        aria-selected={isSelected}
-                        onClick={() => {
-                          const supportedEfforts = model.supportedReasoningEfforts
-                          const explicitEffort = activeRuntimeSelection?.effortLevel
-                          const selectedProvider = providers.find(
-                            (provider) => provider.id === choice.providerId,
-                          )
-                          const isAntigravityChoice = choice.providerId === ANTIGRAVITY_ACP_PROVIDER_ID
-                          const normalizedProviderEffort = !isAntigravityChoice &&
-                            explicitEffort &&
-                            isModelReasoningEffort(explicitEffort)
-                            ? normalizeModelReasoningEffort(
-                                model.id,
-                                explicitEffort,
-                                selectedProvider?.apiFormat,
-                                selectedProvider
-                                  ? getProviderModelCapabilityOverride(selectedProvider, model.id)
-                                  : undefined,
-                                selectedProvider
-                                  ? getBundledPresetReasoningProviderKind(selectedProvider.presetId)
-                                  : undefined,
-                              )
-                            : undefined
-                          const supportedProviderEffort = normalizedProviderEffort && (
-                            supportedEfforts === undefined ||
-                            supportedEfforts.includes(normalizedProviderEffort)
-                          )
-                            ? normalizedProviderEffort
-                            : undefined
-                          const nextEffort = supportedEfforts === undefined
-                            ? explicitEffort ?? effortLevel
-                            : supportedEfforts.length
-                              ? supportedProviderEffort
-                                ?? (explicitEffort && supportedEfforts.includes(explicitEffort)
-                                ? explicitEffort
-                                : isAntigravityChoice
-                                  ? model.defaultReasoningEffort ?? supportedEfforts[0]
-                                  : supportedEfforts.includes(effortLevel)
-                                    ? effortLevel
-                                    : model.defaultReasoningEffort ?? supportedEfforts[0])
-                              : undefined
-                          const wasClaudeFastSupported = claudeFastModeSupported
-                          const nextProviderIsAnthropicEligible =
-                            choice.providerId === null ||
-                            (selectedProvider !== undefined &&
-                              (selectedProvider.apiFormat ?? 'anthropic') === 'anthropic' &&
-                              selectedProvider.disableExperimentalBetas !== true)
-                          const nextClaudeFastSupported =
-                            nextProviderIsAnthropicEligible && isClaudeFastModeSupportedModel(model.id)
-                          if (fastMode && wasClaudeFastSupported && !nextClaudeFastSupported) {
-                            useUIStore.getState().addToast({
-                              type: 'info',
-                              message: t('model.claudeFastModeAutoDegraded', { model: model.name }),
-                            })
-                          }
-                          handleRuntimeSelect({
-                            providerId: choice.providerId,
-                            modelId: model.id,
-                            ...(nextEffort ? { effortLevel: nextEffort } : {}),
-                            ...(choice.providerId === OPENAI_OFFICIAL_PROVIDER_ID &&
-                              activeRuntimeSelection?.providerId === OPENAI_OFFICIAL_PROVIDER_ID &&
-                              activeRuntimeSelection.openAIFastMode !== undefined
-                              ? { openAIFastMode: activeRuntimeSelection.openAIFastMode }
-                              : {}),
-                          })
-                          completeModelSelection()
-                        }}
-                        aria-current={isSelected || undefined}
-                        className={`${COMPOSER_MENU_ITEM} ${isMobileBrowser ? 'min-h-[56px] py-3' : ''} ${rowHighlightClass}`}
-                      >
-                        <ModelBrandIcon
-                          modelId={model.id}
-                          providerId={choiceBrandProviderId}
-                          presetId={choiceProvider?.presetId}
-                          providerName={choice.providerName}
-                          size={14}
-                          className={isSelected ? 'text-[var(--color-brand)]' : 'text-[var(--color-text-tertiary)]'}
-                        />
-                        <div className="grid min-w-0 flex-1 gap-px">
-                          {/* Model ids are identifiers, so they sit in the
-                              mono face alongside paths and token counts. */}
-                          <div className="truncate font-mono text-[13px] text-[var(--color-text-primary)]">
-                            {model.name}
-                          </div>
-                          {model.description && (
-                            <div className="truncate pr-[6px] text-xs text-[var(--color-text-tertiary)]">
-                              {model.description}
-                            </div>
-                          )}
-                        </div>
+                  {(() => {
+                    const isAntigravityChoice = choice.providerId === ANTIGRAVITY_ACP_PROVIDER_ID
+                    const choiceOrchestratorModels = isAntigravityChoice
+                      ? choice.models.filter((model) => isAntigravityOrchestratorModelId(model.id))
+                      : []
+                    const collapseOrchestrators = choiceOrchestratorModels.length > 1
+                    let renderedOrchestratorGroup = false
 
-                        {isSelected && (
-                          <Check aria-hidden="true" size={14} strokeWidth={1.75} className="flex-shrink-0 text-[var(--color-brand)]" />
-                        )}
-                      </button>
-                    )
-                  })}
+                    return choice.models.map((model) => {
+                      const isOrchestratorModel = isAntigravityChoice && isAntigravityOrchestratorModelId(model.id)
+                      if (collapseOrchestrators && isOrchestratorModel) {
+                        if (renderedOrchestratorGroup) return null
+                        renderedOrchestratorGroup = true
+                        const targetOrchestrator = resolvePreferredOrchestratorModel(choiceOrchestratorModels) ?? choiceOrchestratorModels[0]!
+                        const isOrchestratorSelected =
+                          activeRuntimeSelection?.providerId === ANTIGRAVITY_ACP_PROVIDER_ID &&
+                          choiceOrchestratorModels.some((entry) => entry.id === activeRuntimeSelection.modelId)
+                        const orchestratorOptionId = `${modelListId}-${ANTIGRAVITY_ACP_PROVIDER_ID}-orchestrator`
+                        const isOrchestratorActive = activeModelOptionId === orchestratorOptionId
+                        const orchestratorRowHighlightClass = isOrchestratorActive
+                          ? `${COMPOSER_MENU_ITEM_ACTIVE} ring-1 ring-inset ring-[var(--color-border-focus)]`
+                          : isOrchestratorSelected
+                            ? activeModelChoice
+                              ? 'bg-[var(--color-surface-hover)]'
+                              : COMPOSER_MENU_ITEM_ACTIVE
+                            : ''
+                        const activeVariantLabel = parseAntigravityOrchestratorVariantLabel(targetOrchestrator)
+
+                        return (
+                          <button
+                            key={`${choice.providerId}:orchestrator`}
+                            id={orchestratorOptionId}
+                            type="button"
+                            role="option"
+                            aria-selected={isOrchestratorSelected}
+                            data-testid="antigravity-orchestrator-option"
+                            onClick={() => {
+                              handleRuntimeSelect({
+                                providerId: choice.providerId,
+                                modelId: targetOrchestrator.id,
+                              })
+                              completeModelSelection()
+                            }}
+                            aria-current={isOrchestratorSelected || undefined}
+                            className={`${COMPOSER_MENU_ITEM} ${isMobileBrowser ? 'min-h-[56px] py-3' : ''} ${orchestratorRowHighlightClass}`}
+                          >
+                            <Network
+                              aria-hidden="true"
+                              size={14}
+                              strokeWidth={1.75}
+                              className={`shrink-0 ${isOrchestratorSelected ? 'text-[var(--color-brand)]' : 'text-[var(--color-text-tertiary)]'}`}
+                            />
+                            <div className="grid min-w-0 flex-1 gap-px">
+                              <div className="truncate font-mono text-[13px] text-[var(--color-text-primary)]">
+                                {t('model.antigravityOrchestrator')}
+                              </div>
+                              <div className="truncate pr-[6px] text-xs text-[var(--color-text-tertiary)]">
+                                {t('model.antigravityOrchestratorDescription')}
+                              </div>
+                            </div>
+                            <span className="shrink-0 text-[11px] font-medium text-[var(--color-text-tertiary)]">
+                              {activeVariantLabel}
+                            </span>
+                            {isOrchestratorSelected && (
+                              <Check aria-hidden="true" size={14} strokeWidth={1.75} className="flex-shrink-0 text-[var(--color-brand)]" />
+                            )}
+                          </button>
+                        )
+                      }
+
+                      const isSelected =
+                        activeRuntimeSelection?.providerId === choice.providerId &&
+                        activeRuntimeSelection.modelId === model.id
+                      const optionId = `${modelListId}-${choice.providerId ?? 'official'}-${model.id}`
+                      const isActive = activeModelOptionId === optionId
+                      const rowHighlightClass = isActive
+                        ? `${COMPOSER_MENU_ITEM_ACTIVE} ring-1 ring-inset ring-[var(--color-border-focus)]`
+                        : isSelected
+                          ? activeModelChoice
+                            ? 'bg-[var(--color-surface-hover)]'
+                            : COMPOSER_MENU_ITEM_ACTIVE
+                          : ''
+                      return (
+                        <button
+                          key={`${choice.providerId ?? 'official'}:${model.id}`}
+                          id={optionId}
+                          type="button"
+                          role="option"
+                          aria-selected={isSelected}
+                          onClick={() => {
+                            const supportedEfforts = model.supportedReasoningEfforts
+                            const explicitEffort = activeRuntimeSelection?.effortLevel
+                            const selectedProvider = providers.find(
+                              (provider) => provider.id === choice.providerId,
+                            )
+                            const normalizedProviderEffort = !isAntigravityChoice &&
+                              explicitEffort &&
+                              isModelReasoningEffort(explicitEffort)
+                              ? normalizeModelReasoningEffort(
+                                  model.id,
+                                  explicitEffort,
+                                  selectedProvider?.apiFormat,
+                                  selectedProvider
+                                    ? getProviderModelCapabilityOverride(selectedProvider, model.id)
+                                    : undefined,
+                                  selectedProvider
+                                    ? getBundledPresetReasoningProviderKind(selectedProvider.presetId)
+                                    : undefined,
+                                )
+                              : undefined
+                            const supportedProviderEffort = normalizedProviderEffort && (
+                              supportedEfforts === undefined ||
+                              supportedEfforts.includes(normalizedProviderEffort)
+                            )
+                              ? normalizedProviderEffort
+                              : undefined
+                            const nextEffort = supportedEfforts === undefined
+                              ? explicitEffort ?? effortLevel
+                              : supportedEfforts.length
+                                ? supportedProviderEffort
+                                  ?? (explicitEffort && supportedEfforts.includes(explicitEffort)
+                                  ? explicitEffort
+                                  : isAntigravityChoice
+                                    ? model.defaultReasoningEffort ?? supportedEfforts[0]
+                                    : supportedEfforts.includes(effortLevel)
+                                      ? effortLevel
+                                      : model.defaultReasoningEffort ?? supportedEfforts[0])
+                                : undefined
+                            const wasClaudeFastSupported = claudeFastModeSupported
+                            const nextProviderIsAnthropicEligible =
+                              choice.providerId === null ||
+                              (selectedProvider !== undefined &&
+                                (selectedProvider.apiFormat ?? 'anthropic') === 'anthropic' &&
+                                selectedProvider.disableExperimentalBetas !== true)
+                            const nextClaudeFastSupported =
+                              nextProviderIsAnthropicEligible && isClaudeFastModeSupportedModel(model.id)
+                            if (fastMode && wasClaudeFastSupported && !nextClaudeFastSupported) {
+                              useUIStore.getState().addToast({
+                                type: 'info',
+                                message: t('model.claudeFastModeAutoDegraded', { model: model.name }),
+                              })
+                            }
+                            handleRuntimeSelect({
+                              providerId: choice.providerId,
+                              modelId: model.id,
+                              ...(nextEffort ? { effortLevel: nextEffort } : {}),
+                              ...(choice.providerId === OPENAI_OFFICIAL_PROVIDER_ID &&
+                                activeRuntimeSelection?.providerId === OPENAI_OFFICIAL_PROVIDER_ID &&
+                                activeRuntimeSelection.openAIFastMode !== undefined
+                                ? { openAIFastMode: activeRuntimeSelection.openAIFastMode }
+                                : {}),
+                            })
+                            completeModelSelection()
+                          }}
+                          aria-current={isSelected || undefined}
+                          className={`${COMPOSER_MENU_ITEM} ${isMobileBrowser ? 'min-h-[56px] py-3' : ''} ${rowHighlightClass}`}
+                        >
+                          {isOrchestratorModel ? (
+                            <Network
+                              aria-hidden="true"
+                              size={14}
+                              strokeWidth={1.75}
+                              className={`shrink-0 ${isSelected ? 'text-[var(--color-brand)]' : 'text-[var(--color-text-tertiary)]'}`}
+                            />
+                          ) : (
+                            <ModelBrandIcon
+                              modelId={model.id}
+                              providerId={choiceBrandProviderId}
+                              presetId={choiceProvider?.presetId}
+                              providerName={choice.providerName}
+                              size={14}
+                              className={isSelected ? 'text-[var(--color-brand)]' : 'text-[var(--color-text-tertiary)]'}
+                            />
+                          )}
+                          <div className="grid min-w-0 flex-1 gap-px">
+                            {/* Model ids are identifiers, so they sit in the
+                                mono face alongside paths and token counts. */}
+                            <div className="truncate font-mono text-[13px] text-[var(--color-text-primary)]">
+                              {model.name}
+                            </div>
+                            {model.description && (
+                              <div className="truncate pr-[6px] text-xs text-[var(--color-text-tertiary)]">
+                                {model.description}
+                              </div>
+                            )}
+                          </div>
+
+                          {isSelected && (
+                            <Check aria-hidden="true" size={14} strokeWidth={1.75} className="flex-shrink-0 text-[var(--color-brand)]" />
+                          )}
+                        </button>
+                      )
+                    })
+                  })()}
                 </div>
               </div>
               )
@@ -1543,19 +1720,28 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
           // rounded down one side and square down the other.
           className={`flex min-w-0 items-center gap-1.5 text-xs text-[var(--color-text-secondary)] outline-none transition-colors focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] disabled:cursor-not-allowed ${
             appearance === 'field'
-              ? `h-full min-w-0 flex-1 px-3 text-left ${showEffortPill ? 'rounded-l-[var(--radius-card-inner)] focus-visible:rounded-[var(--radius-card-inner)]' : 'rounded-[var(--radius-card-inner)]'}`
-              : `rounded-l-[var(--radius-control)] focus-visible:rounded-[var(--radius-control)] pl-2 hover:bg-[var(--color-surface-hover)] ${open ? 'bg-[var(--color-surface-hover)]' : ''} ${fluid ? 'flex-1' : ''} ${compact ? 'max-w-[112px]' : 'max-w-[220px]'} ${showEffortPill ? 'pr-1.5' : 'rounded-r-[var(--radius-control)] pr-1.5'}`
+              ? `h-full min-w-0 flex-1 px-3 text-left ${showSecondaryPill ? 'rounded-l-[var(--radius-card-inner)] focus-visible:rounded-[var(--radius-card-inner)]' : 'rounded-[var(--radius-card-inner)]'}`
+              : `rounded-l-[var(--radius-control)] focus-visible:rounded-[var(--radius-control)] pl-2 hover:bg-[var(--color-surface-hover)] ${open ? 'bg-[var(--color-surface-hover)]' : ''} ${fluid ? 'flex-1' : ''} ${compact ? 'max-w-[112px]' : 'max-w-[220px]'} ${showSecondaryPill ? 'pr-1.5' : 'rounded-r-[var(--radius-control)] pr-1.5'}`
           }`}
         >
           {!needsProviderConfiguration && (selectedRuntimeModel?.id || selectedModel?.id) && (
-            <ModelBrandIcon
-              modelId={selectedRuntimeModel?.id ?? selectedModel?.id}
-              providerId={activeRuntimeSelection ? (activeRuntimeSelection.providerId ?? 'claude-official') : undefined}
-              presetId={selectedRuntimeProvider?.presetId}
-              providerName={buttonProviderLabel}
-              size={appearance === 'field' ? 15 : 13}
-              className="text-[var(--color-text-secondary)]"
-            />
+            isSelectedAntigravityOrchestrator ? (
+              <Network
+                aria-hidden="true"
+                size={appearance === 'field' ? 15 : 13}
+                strokeWidth={1.75}
+                className="shrink-0 text-[var(--color-text-secondary)]"
+              />
+            ) : (
+              <ModelBrandIcon
+                modelId={selectedRuntimeModel?.id ?? selectedModel?.id}
+                providerId={activeRuntimeSelection ? (activeRuntimeSelection.providerId ?? 'claude-official') : undefined}
+                presetId={selectedRuntimeProvider?.presetId}
+                providerName={buttonProviderLabel}
+                size={appearance === 'field' ? 15 : 13}
+                className="text-[var(--color-text-secondary)]"
+              />
+            )
           )}
           <span className={`${appearance === 'field' ? 'text-[13px]' : 'text-xs'} min-w-0 flex-1 truncate text-[var(--color-text-primary)]`}>
             {buttonModelLabel}
@@ -1600,6 +1786,37 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
               {showOpenAIFastMode && activeRuntimeSelection?.openAIFastMode && (
                 <span className="text-[11px] text-[var(--color-text-tertiary)]">{t('model.openAIFastMode')}</span>
               )}
+              <ChevronDown aria-hidden="true" size={12} strokeWidth={1.75} className="flex-shrink-0 text-[var(--color-text-tertiary)]" />
+            </button>
+          </>
+        )}
+
+        {showOrchestratorPresetPill && selectedOrchestratorVariantLabel && (
+          <>
+            <span aria-hidden="true" className="my-1.5 w-px shrink-0 bg-[var(--color-border)]" />
+            <button
+              ref={effortButtonRef}
+              type="button"
+              data-testid="antigravity-orchestrator-preset-trigger"
+              disabled={disabled || effortLocked}
+              aria-label={`${t('model.antigravityOrchestratorPreset')}: ${selectedOrchestratorVariantLabel}`}
+              aria-expanded={effortOpen}
+              onClick={() => {
+                if (disabled) return
+                setOpen(false)
+                setEffortOpen(!effortOpen)
+              }}
+              className={`flex shrink-0 items-center gap-1 text-[var(--color-text-secondary)] outline-none transition-colors hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)] focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] disabled:cursor-not-allowed ${
+                effortOpen ? 'bg-[var(--color-surface-hover)] text-[var(--color-text-primary)]' : ''
+              } ${
+                appearance === 'field'
+                  ? 'rounded-r-[var(--radius-card-inner)] px-2.5 focus-visible:rounded-[var(--radius-card-inner)]'
+                  : 'rounded-r-[var(--radius-control)] px-1.5 focus-visible:rounded-[var(--radius-control)]'
+              }`}
+            >
+              <span className="text-[11px] font-medium">
+                {selectedOrchestratorVariantLabel}
+              </span>
               <ChevronDown aria-hidden="true" size={12} strokeWidth={1.75} className="flex-shrink-0 text-[var(--color-text-tertiary)]" />
             </button>
           </>
@@ -1661,6 +1878,18 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
               : t('model.claudeFastModeUnsupported'),
             fastModeDisabled: !claudeFastModeSupported,
           } : {})}
+          onClose={() => setEffortOpen(false)}
+        />
+      )}
+      {showOrchestratorPresetPill && activeRuntimeSelection && (
+        <ReasoningEffortPopover<string>
+          open={effortOpen}
+          anchorRef={effortButtonRef}
+          options={antigravityOrchestratorModels.map((model) => model.id)}
+          value={activeRuntimeSelection.modelId}
+          labels={orchestratorPresetLabels}
+          ariaLabel={t('model.antigravityOrchestratorPreset')}
+          onChange={handleOrchestratorPresetSelect}
           onClose={() => setEffortOpen(false)}
         />
       )}

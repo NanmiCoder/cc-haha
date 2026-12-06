@@ -2897,4 +2897,143 @@ describe('controlled runtime pickers outside the composer', () => {
     expect(reopened.getByRole('option', { name: /deepseek-chat/ })).toBeInTheDocument()
     expect(reopened.getByRole('option', { name: /Gemini 4 Neon/ })).toBeInTheDocument()
   })
+
+  it('collapses multiple Antigravity Orchestrator presets into one row and switches presets from the right-hand segmented pill', async () => {
+    localStorage.removeItem('cc-haha-antigravity-last-selection')
+    useSettingsStore.setState({ locale: 'en', effortLevel: 'high' })
+    useProviderStore.setState({
+      hasLoadedProviders: true,
+      antigravityDiscovering: false,
+      antigravity: {
+        id: 'antigravity-acp',
+        kind: 'acp',
+        status: 'ready',
+        models: [
+          { id: 'gemini-4-neon', name: 'Gemini 4 Neon', supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh'], defaultReasoningEffort: 'high' },
+          { id: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)', supportedReasoningEfforts: [] },
+          { id: 'gemini-pro-orchestrator', name: 'Orchestrator (Carbon)', supportedReasoningEfforts: [] },
+          { id: 'gemini-pro-orchestrator-argon', name: 'Orchestrator (Argon)', supportedReasoningEfforts: [] },
+          { id: 'claude-opus-5-5', name: 'Claude Opus 5.5', supportedReasoningEfforts: ['low', 'medium', 'high'], defaultReasoningEffort: 'high' },
+        ],
+        currentModelId: 'gemini-4-neon',
+        currentEffortLevel: 'high',
+      },
+    })
+    useSessionRuntimeStore.getState().setSelection('ag-orchestrator-group', {
+      providerId: 'antigravity-acp',
+      modelId: 'gemini-4-neon',
+      effortLevel: 'high',
+    })
+
+    const onRuntimeSelectionChange = vi.fn()
+    render(
+      <ModelSelector
+        runtimeKey="ag-orchestrator-group"
+        lockedProviderId="antigravity-acp"
+        onRuntimeSelectionChange={onRuntimeSelectionChange}
+      />,
+    )
+
+    // Dropdown collapses all 3 Orchestrator presets into a single row showing the default variant
+    await clickByRole('Gemini 4 Neon, Antigravity')
+    let dropdown = within(screen.getByTestId('model-selector-dropdown'))
+    expect(dropdown.getAllByTestId('antigravity-orchestrator-option')).toHaveLength(1)
+    expect(dropdown.queryByRole('option', { name: /Orchestrator \(Neon\)/ })).not.toBeInTheDocument()
+    expect(dropdown.queryByRole('option', { name: /Orchestrator \(Carbon\)/ })).not.toBeInTheDocument()
+    expect(dropdown.queryByRole('option', { name: /Orchestrator \(Argon\)/ })).not.toBeInTheDocument()
+    expect(dropdown.getByTestId('antigravity-orchestrator-option')).toHaveTextContent('Orchestrator')
+    expect(dropdown.getByTestId('antigravity-orchestrator-option')).toHaveTextContent('Neon')
+
+    // Keyboard navigation steps across the single collapsed Orchestrator row without phantom stops
+    const searchInput = dropdown.getByPlaceholderText('Search models')
+    fireEvent.keyDown(searchInput, { key: 'ArrowDown' }) // Gemini 4 Neon
+    fireEvent.keyDown(searchInput, { key: 'ArrowDown' }) // Collapsed Orchestrator
+    expect(searchInput.getAttribute('aria-activedescendant')).toBe(
+      dropdown.getByTestId('antigravity-orchestrator-option').id,
+    )
+    fireEvent.keyDown(searchInput, { key: 'ArrowDown' }) // Claude Opus 5.5 (not a hidden Carbon/Argon row)
+    expect(searchInput.getAttribute('aria-activedescendant')).toBe(
+      dropdown.getByRole('option', { name: /Claude Opus 5\.5/ }).id,
+    )
+    fireEvent.keyDown(searchInput, { key: 'ArrowUp' }) // Back to collapsed Orchestrator
+    fireEvent.keyDown(searchInput, { key: 'Enter' })
+    expect(onRuntimeSelectionChange).toHaveBeenLastCalledWith({
+      providerId: 'antigravity-acp',
+      modelId: 'gemini-pro-orchestrator-neon',
+    })
+
+    // Trigger renders [ Orchestrator | Neon ] with no reasoning effort control
+    expect(screen.getByRole('button', { name: 'Orchestrator, Antigravity' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /Effort:/ })).not.toBeInTheDocument()
+    const presetTrigger = screen.getByTestId('antigravity-orchestrator-preset-trigger')
+    expect(presetTrigger).toHaveTextContent('Neon')
+
+    // Clicking the right-hand pill opens the segmented popover with Neon / Carbon / Argon
+    fireEvent.click(presetTrigger)
+    const presetPopover = within(screen.getByTestId('reasoning-effort-popover'))
+    expect(presetPopover.getAllByTestId('reasoning-effort-stop').map((el) => el.textContent)).toEqual([
+      'Neon', 'Carbon', 'Argon',
+    ])
+
+    // ArrowRight switches from Neon to Carbon (gemini-pro-orchestrator) cleanly
+    fireEvent.keyDown(presetPopover.getByRole('slider'), { key: 'ArrowRight' })
+    expect(onRuntimeSelectionChange).toHaveBeenLastCalledWith({
+      providerId: 'antigravity-acp',
+      modelId: 'gemini-pro-orchestrator',
+    })
+    expect(screen.getByTestId('antigravity-orchestrator-preset-trigger')).toHaveTextContent('Carbon')
+
+    // Switching to a single model and reopening remembers Carbon on the collapsed Orchestrator row
+    await clickByRole('Orchestrator, Antigravity')
+    dropdown = within(screen.getByTestId('model-selector-dropdown'))
+    fireEvent.click(dropdown.getByRole('option', { name: /Gemini 4 Neon/ }))
+    await clickByRole('Gemini 4 Neon, Antigravity')
+    dropdown = within(screen.getByTestId('model-selector-dropdown'))
+    expect(dropdown.getByTestId('antigravity-orchestrator-option')).toHaveTextContent('Carbon')
+    fireEvent.click(dropdown.getByTestId('antigravity-orchestrator-option'))
+    expect(onRuntimeSelectionChange).toHaveBeenLastCalledWith({
+      providerId: 'antigravity-acp',
+      modelId: 'gemini-pro-orchestrator',
+    })
+
+    // Searching a specific variant surfaces it directly for 1-click selection
+    await clickByRole('Orchestrator, Antigravity')
+    dropdown = within(screen.getByTestId('model-selector-dropdown'))
+    fireEvent.change(dropdown.getByPlaceholderText('Search models'), { target: { value: 'argon' } })
+    fireEvent.click(dropdown.getByRole('option', { name: /Orchestrator \(Argon\)/ }))
+    expect(onRuntimeSelectionChange).toHaveBeenLastCalledWith({
+      providerId: 'antigravity-acp',
+      modelId: 'gemini-pro-orchestrator-argon',
+    })
+    localStorage.removeItem('cc-haha-antigravity-last-selection')
+  })
+
+  it('does not flash a reasoning effort pill for an undiscovered Antigravity Orchestrator selection', () => {
+    useSettingsStore.setState({ locale: 'en', effortLevel: 'high' })
+    useProviderStore.setState({
+      hasLoadedProviders: true,
+      antigravityDiscovering: true,
+      antigravity: {
+        id: 'antigravity-acp',
+        kind: 'acp',
+        status: 'unchecked',
+        models: [],
+      },
+    })
+    useSessionRuntimeStore.getState().setSelection('ag-orchestrator-fallback', {
+      providerId: 'antigravity-acp',
+      modelId: 'gemini-pro-orchestrator-neon',
+    })
+
+    render(
+      <ModelSelector
+        runtimeKey="ag-orchestrator-fallback"
+        lockedProviderId="antigravity-acp"
+      />,
+    )
+
+    expect(screen.getByRole('button', { name: 'Orchestrator (Neon), Antigravity' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /Low|Medium|High|X-High/ })).not.toBeInTheDocument()
+    expect(screen.queryByTestId('antigravity-orchestrator-preset-trigger')).not.toBeInTheDocument()
+  })
 })
