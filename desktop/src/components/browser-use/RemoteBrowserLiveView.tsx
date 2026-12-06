@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   ArrowRight,
   Check,
+  Copy,
   Globe,
   Hand,
   LoaderCircle,
@@ -19,10 +20,16 @@ import {
 import { browserUseApi } from '@/api/browserUse'
 import { Badge, StatusDot } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
+import { CopyButton } from '@/components/ui/CopyButton'
 import { IconButton } from '@/components/ui/IconButton'
 import { Input } from '@/components/ui/Input'
 import { useTranslation } from '@/i18n'
+import {
+  buildRemoteBrowserInstallCommand,
+  isNoChromiumBrowserError,
+} from '@/lib/remoteBrowserInstallCommand'
 import { useBrowserUseStore } from '@/stores/browserUseStore'
+import { useServerConnectionStore } from '@/stores/serverConnectionStore'
 import { SETTINGS_TAB_ID, useTabStore } from '@/stores/tabStore'
 import { useUIStore } from '@/stores/uiStore'
 
@@ -621,7 +628,11 @@ export function RemoteBrowserLiveView({
     }
   }, [controlRef, handleTakeover, handleResume])
 
-  const isChromeNotRunningError = Boolean(error && CHROME_NOT_CONNECTED_RE.test(error))
+  const hostInfo = useServerConnectionStore((state) => state.hostInfo)
+  const resolvedHostLabel = hostLabel ?? hostInfo?.hostname ?? null
+  const isMissingBrowserError = isNoChromiumBrowserError(error)
+  const isChromeNotRunningError = Boolean(error && CHROME_NOT_CONNECTED_RE.test(error)) && !isMissingBrowserError
+  const installBrowserCommand = buildRemoteBrowserInstallCommand(hostInfo)
   const isWorkspace = variant === 'workspace'
   const showTabBar = connected && (isWorkspace ? remoteTabs.length > 0 : remoteTabs.length > 1)
 
@@ -933,13 +944,50 @@ export function RemoteBrowserLiveView({
             ) : null}
           </>
         ) : error || disconnected ? (
-          <div className="flex max-w-[380px] flex-col items-center gap-3 p-6 text-center text-xs text-[var(--color-text-secondary)]">
+          <div className="flex max-w-[420px] flex-col items-center gap-3 p-6 text-center text-xs text-[var(--color-text-secondary)]">
             <WifiOff size={20} strokeWidth={1.75} className="text-[var(--color-error)]" aria-hidden="true" />
             <span className="font-medium text-[var(--color-text-primary)]">
-              {isChromeNotRunningError
-                ? t('browserUse.liveView.chromeNotRunningHint')
-                : (error || t('browserUse.liveView.connectionError'))}
+              {isMissingBrowserError
+                ? resolvedHostLabel
+                  ? t('browserUse.liveView.missingBrowserRemoteNamed', { host: resolvedHostLabel })
+                  : t('browserUse.liveView.missingBrowserRemote')
+                : isChromeNotRunningError
+                  ? t('browserUse.liveView.chromeNotRunningHint')
+                  : (error || t('browserUse.liveView.connectionError'))}
             </span>
+            {isMissingBrowserError ? (
+              <div
+                data-testid="remote-browser-install-guidance"
+                className="w-full space-y-2 rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-surface)] p-3 text-left"
+              >
+                <p className="text-[12px] leading-[1.5] text-[var(--color-text-secondary)]">
+                  {t('browserUse.liveView.missingBrowserInstallHint')}
+                </p>
+                <div className="flex items-start gap-2 rounded-[var(--radius-sm)] border border-[var(--color-border)] bg-[var(--color-code-bg)] px-2.5 py-2">
+                  <code className="min-w-0 flex-1 break-all font-mono text-[11px] leading-[1.5] text-[var(--color-text-primary)]">
+                    {installBrowserCommand}
+                  </code>
+                  <CopyButton
+                    text={installBrowserCommand}
+                    label={t('browserUse.liveView.copyInstallCommand')}
+                    copiedLabel={t('browserUse.liveView.copiedInstallCommand')}
+                    displayLabel={(
+                      <span className="inline-flex items-center gap-1">
+                        <Copy size={12} strokeWidth={1.75} aria-hidden="true" />
+                        {t('browserUse.liveView.copyInstallCommand')}
+                      </span>
+                    )}
+                    displayCopiedLabel={(
+                      <span className="inline-flex items-center gap-1">
+                        <Check size={12} strokeWidth={1.75} aria-hidden="true" />
+                        {t('browserUse.liveView.copiedInstallCommand')}
+                      </span>
+                    )}
+                    className="v6c-raised v6c-pressable inline-flex h-6 shrink-0 items-center rounded-[var(--radius-sm)] border border-[var(--color-border)] px-2 text-[11px] font-medium text-[var(--color-text-primary)] transition-colors hover:border-[var(--color-outline)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]"
+                  />
+                </div>
+              </div>
+            ) : null}
             <div className="flex flex-wrap items-center justify-center gap-2">
               {isChromeNotRunningError ? (
                 <Button

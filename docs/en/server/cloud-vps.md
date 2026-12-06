@@ -121,7 +121,7 @@ Common installer flags:
 |---|---|
 | `--cn` | Use China-friendly `registry.npmmirror.com` for both Bun runtime and npm packages (set `CC_HAHA_REPO_URL=<mirror-url>` beforehand if GitHub cloning is slow) |
 | `--public-url <url>` | Set the external URL embedded in pairing strings (such as `https://code.example.com` or `http://100.x.y.z:3456`) |
-| `--with-browser` | Also install headless Chromium and CJK fonts (`fonts-noto-cjk`) so Remote Browser Use renders Chinese pages without missing-glyph boxes |
+| `--no-browser` | Skip installing headless Chrome / Chromium and CJK fonts (installed by default so Remote Browser Use works out of the box; pass this on ultra-minimal VMs) |
 | `--port <port>` | Override the listening port (default `3456`) |
 | `--host <host>` | Override the bind address (default `0.0.0.0`; set `127.0.0.1` when fronting with Caddy / Nginx) |
 | `--uninstall` | Stop and remove the registered systemd service and installation directory cleanly |

@@ -14,7 +14,8 @@ set -euo pipefail
 #   --host <host>          Bind address (default: 0.0.0.0)
 #   --workspace-root <dir> Default remote workspace root
 #   --install-dir <dir>    Install directory override
-#   --with-browser         Install headless Chromium + CJK fonts for remote Browser Use
+#   --with-browser         Install headless Chrome/Chromium + CJK fonts for remote Browser Use (default)
+#   --no-browser           Skip Chrome/Chromium + CJK fonts installation (lighter footprint on small VPS)
 #   --with-h5              Also build desktop/H5 static web bundle (requires Node >= 20 & >= 4GB RAM)
 #   --no-service           Skip systemd / launchd service registration
 #   --uninstall            Stop & remove CC-Haha Server service, shims, and app files (keeps ~/.claude & workspace)
@@ -30,7 +31,7 @@ set -euo pipefail
 #   CC_HAHA_BUN_INSTALL_URL Override Bun installer script URL (default: https://bun.sh/install; --cn uses npmmirror by default)
 #   CC_HAHA_BUN_VERSION     Bun version to install from npmmirror when --cn is enabled (default: 1.4.3)
 #   CC_HAHA_CN_MIRROR       Set to 1 to enable China registry mirror (same as --cn)
-#   CC_HAHA_WITH_BROWSER    Set to 1 to install Chromium + CJK fonts (same as --with-browser)
+#   CC_HAHA_WITH_BROWSER    Set to 0 to skip Chrome/Chromium + CJK fonts (default: 1; same as --no-browser)
 #   CC_HAHA_SKIP_H5_BUILD   Set to 0 to build desktop/H5 static assets (default: 1)
 #   CC_HAHA_NO_SERVICE      Set to 1 to skip systemd/launchd service registration
 #   CC_HAHA_USER            Dedicated Linux system user when run as root (default: cchaha)
@@ -48,7 +49,7 @@ PORT="${CC_HAHA_PORT:-3456}"
 HOST="${CC_HAHA_HOST:-0.0.0.0}"
 PUBLIC_URL="${CC_HAHA_PUBLIC_URL:-}"
 CN_MIRROR="${CC_HAHA_CN_MIRROR:-0}"
-WITH_BROWSER="${CC_HAHA_WITH_BROWSER:-0}"
+WITH_BROWSER="${CC_HAHA_WITH_BROWSER:-1}"
 SKIP_H5_BUILD="${CC_HAHA_SKIP_H5_BUILD:-1}"
 NO_SERVICE="${CC_HAHA_NO_SERVICE:-0}"
 RUN_USER="${CC_HAHA_USER:-cchaha}"
@@ -59,13 +60,14 @@ warn() { printf '\033[1;33m[cc-haha]\033[0m %s\n' "$*"; }
 err()  { printf '\033[1;31m[cc-haha]\033[0m %s\n' "$*" >&2; }
 
 show_help() {
-  sed -n '3,37p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '3,38p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --cn) CN_MIRROR=1; shift ;;
     --with-browser) WITH_BROWSER=1; shift ;;
+    --no-browser) WITH_BROWSER=0; shift ;;
     --with-h5) SKIP_H5_BUILD=0; shift ;;
     --no-service) NO_SERVICE=1; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
@@ -256,19 +258,6 @@ ensure_linux_deps() {
       run_priv env DEBIAN_FRONTEND=noninteractive UCF_FORCE_CONFOLD=1 apt-get update -y </dev/null || \
         warn "apt-get update reported warnings (e.g. third-party repo GPG keys); continuing with existing package index."
     fi
-    if [ "$WITH_BROWSER" = "1" ]; then
-      local chromium_pkg=""
-      if apt-cache policy chromium 2>/dev/null | grep -Eq 'Candidate:[[:space:]]+[^[:space:]\(]'; then
-        chromium_pkg="chromium"
-      elif apt-cache policy chromium-browser 2>/dev/null | grep -Eq 'Candidate:[[:space:]]+[^[:space:]\(]'; then
-        chromium_pkg="chromium-browser"
-      else
-        warn "Neither 'chromium' nor 'chromium-browser' has an apt install candidate; install Chrome/Chromium manually or use Docker --profile browser."
-      fi
-      if [ -n "$chromium_pkg" ]; then
-        apt_pkgs+=("$chromium_pkg" fonts-noto-cjk fonts-liberation)
-      fi
-    fi
     if [ "${#apt_pkgs[@]}" -gt 0 ]; then
       log "Installing Linux packages via apt-get: ${apt_pkgs[*]}"
       run_priv env DEBIAN_FRONTEND=noninteractive UCF_FORCE_CONFOLD=1 apt-get install -y \
@@ -297,14 +286,128 @@ ensure_linux_deps() {
     if ! command -v rg >/dev/null 2>&1; then
       run_priv "$pm" install -y ripgrep 2>/dev/null || warn "Optional package 'ripgrep' not available in default ${pm} repos; continuing."
     fi
-    if [ "$WITH_BROWSER" = "1" ]; then
-      log "Installing headless Chromium and CJK fonts via ${pm}..."
-      run_priv "$pm" install -y chromium google-noto-sans-cjk-ttc-fonts 2>/dev/null || \
-        run_priv "$pm" install -y chromium noto-sans-cjk-fonts 2>/dev/null || \
-        warn "Could not install Chromium/CJK fonts via ${pm}. Install Chromium manually or use Docker --profile browser."
-    fi
   else
     warn "No supported package manager (apt-get/dnf/yum) detected. Ensure git, curl, unzip, and python3 are installed."
+  fi
+}
+
+has_chromium_browser() {
+  local candidate
+  for candidate in \
+    /usr/bin/google-chrome \
+    /usr/bin/google-chrome-stable \
+    /opt/google/chrome/chrome \
+    /usr/bin/chromium \
+    /usr/bin/microsoft-edge \
+    /usr/bin/brave-browser \
+    /snap/bin/chromium
+  do
+    if [ -x "$candidate" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+install_linux_browser() {
+  # Best-effort: never fail the core server install if a mirror/distro lacks Chrome.
+  if command -v apt-get >/dev/null 2>&1; then
+    # Install CJK + Latin fonts so headless screenshots do not render tofu boxes.
+    if ! dpkg -s fonts-noto-cjk >/dev/null 2>&1 || ! dpkg -s fonts-liberation >/dev/null 2>&1; then
+      run_priv env DEBIAN_FRONTEND=noninteractive UCF_FORCE_CONFOLD=1 apt-get install -y \
+        --no-install-recommends \
+        -o Dpkg::Options::="--force-confdef" \
+        -o Dpkg::Options::="--force-confold" \
+        fonts-noto-cjk fonts-liberation </dev/null >/dev/null 2>&1 || \
+        warn "Could not install CJK fonts (fonts-noto-cjk); continuing."
+    fi
+
+    if has_chromium_browser; then
+      log "Detected existing Chromium-based browser; skipping browser install."
+      return 0
+    fi
+
+    # Debian provides a native non-Snap `chromium` package on amd64 and arm64.
+    if apt-cache policy chromium 2>/dev/null | grep -Eq 'Candidate:[[:space:]]+[^[:space:]\(]'; then
+      log "Installing native Chromium for remote Browser Use..."
+      if run_priv env DEBIAN_FRONTEND=noninteractive UCF_FORCE_CONFOLD=1 apt-get install -y \
+        --no-install-recommends \
+        -o Dpkg::Options::="--force-confdef" \
+        -o Dpkg::Options::="--force-confold" \
+        chromium </dev/null; then
+        return 0
+      fi
+    fi
+
+    # On Ubuntu amd64, `chromium-browser` is a Snap transitional package that often
+    # hits Snap/AppArmor confinement under the non-login `cchaha` systemd user.
+    # Prefer Google Chrome's official .deb package instead.
+    case "$ARCH" in
+      x86_64|amd64)
+        log "Installing Google Chrome (.deb) for remote Browser Use..."
+        local tmp_deb
+        tmp_deb="$(mktemp /tmp/cc-haha-chrome.XXXXXX.deb)"
+        if curl -fsSL --connect-timeout 15 --max-time 180 \
+          "https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb" \
+          -o "$tmp_deb"; then
+          if run_priv env DEBIAN_FRONTEND=noninteractive UCF_FORCE_CONFOLD=1 apt-get install -y \
+            --no-install-recommends \
+            -o Dpkg::Options::="--force-confdef" \
+            -o Dpkg::Options::="--force-confold" \
+            "$tmp_deb" </dev/null; then
+            rm -f "$tmp_deb"
+            return 0
+          fi
+        else
+          warn "Could not download Google Chrome .deb from dl.google.com; trying distro package fallback."
+        fi
+        rm -f "$tmp_deb"
+        ;;
+    esac
+
+    if apt-cache policy chromium-browser 2>/dev/null | grep -Eq 'Candidate:[[:space:]]+[^[:space:]\(]'; then
+      log "Installing chromium-browser fallback for remote Browser Use..."
+      if run_priv env DEBIAN_FRONTEND=noninteractive UCF_FORCE_CONFOLD=1 apt-get install -y \
+        --no-install-recommends \
+        -o Dpkg::Options::="--force-confdef" \
+        -o Dpkg::Options::="--force-confold" \
+        chromium-browser </dev/null; then
+        return 0
+      fi
+    fi
+
+    warn "Could not automatically install Chrome/Chromium for remote Browser Use. Server installation will continue; install Chrome/Chromium manually or pass --no-browser to silence this check."
+  elif command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; then
+    local pm="dnf"
+    command -v dnf >/dev/null 2>&1 || pm="yum"
+    run_priv "$pm" install -y google-noto-sans-cjk-ttc-fonts >/dev/null 2>&1 || \
+      run_priv "$pm" install -y noto-sans-cjk-fonts >/dev/null 2>&1 || true
+
+    if has_chromium_browser; then
+      log "Detected existing Chromium-based browser; skipping browser install."
+      return 0
+    fi
+
+    log "Installing headless Chrome/Chromium for remote Browser Use via ${pm}..."
+    if run_priv "$pm" install -y chromium >/dev/null 2>&1; then
+      return 0
+    fi
+    case "$ARCH" in
+      x86_64|amd64)
+        local tmp_rpm
+        tmp_rpm="$(mktemp /tmp/cc-haha-chrome.XXXXXX.rpm)"
+        if curl -fsSL --connect-timeout 15 --max-time 180 \
+          "https://dl.google.com/linux/direct/google-chrome-stable_current_x86_64.rpm" \
+          -o "$tmp_rpm"; then
+          if run_priv "$pm" install -y "$tmp_rpm"; then
+            rm -f "$tmp_rpm"
+            return 0
+          fi
+        fi
+        rm -f "$tmp_rpm"
+        ;;
+    esac
+    warn "Could not automatically install Chrome/Chromium via ${pm}. Server installation will continue; install Chrome/Chromium manually or use Docker --profile browser."
   fi
 }
 
@@ -411,6 +514,9 @@ ensure_bun() {
 
 if [ "$OS" = "Linux" ]; then
   ensure_linux_deps
+  if [ "$WITH_BROWSER" = "1" ]; then
+    install_linux_browser
+  fi
   ensure_target_user
 fi
 ensure_bun

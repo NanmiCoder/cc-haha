@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { browserUseApi } from '@/api/browserUse'
 import { useBrowserUseStore } from '@/stores/browserUseStore'
+import { useServerConnectionStore } from '@/stores/serverConnectionStore'
 import { RemoteBrowserLiveViewModal } from './RemoteBrowserLiveViewModal'
 
 class MockWebSocket {
@@ -314,5 +315,50 @@ describe('RemoteBrowserLiveViewModal', () => {
       const parsed = JSON.parse(payload) as { type?: string; tabId?: string }
       return parsed.type === 'switch_tab' && parsed.tabId === 'tab-b'
     })).toBe(true)
+  })
+
+  it('shows localized remote host guidance and a copyable install command when no Chromium browser is installed on the remote server', async () => {
+    const prevServerState = useServerConnectionStore.getState()
+    useServerConnectionStore.setState({
+      activeMode: 'remote',
+      hostInfo: { hostname: '2g2c-vps', platform: 'linux', arch: 'x64' },
+    })
+    try {
+      render(
+        <RemoteBrowserLiveViewModal
+          open
+          onClose={() => {}}
+          tabId="tab-1"
+          sessionId="sess-1"
+        />,
+      )
+
+      await waitFor(() => {
+        expect(MockWebSocket.instances).toHaveLength(1)
+      })
+      const ws = MockWebSocket.instances[0]!
+
+      act(() => {
+        ws.onopen?.()
+        ws.onmessage?.({
+          data: JSON.stringify({
+            type: 'status',
+            tabId: 'tab-1',
+            url: '',
+            title: '',
+            controlState: 'idle',
+            connected: false,
+            error: 'No Chromium-based browser (Chrome, Edge, Brave, Chromium) was detected on this machine.',
+          }),
+        })
+      })
+
+      expect(await screen.findByText('No Chrome or Chromium browser is installed on remote host "2g2c-vps".')).toBeInTheDocument()
+      const guidance = screen.getByTestId('remote-browser-install-guidance')
+      expect(guidance).toHaveTextContent('deploy/server/install.sh')
+      expect(screen.getByRole('button', { name: 'Copy command' })).toBeInTheDocument()
+    } finally {
+      useServerConnectionStore.setState(prevServerState)
+    }
   })
 })
