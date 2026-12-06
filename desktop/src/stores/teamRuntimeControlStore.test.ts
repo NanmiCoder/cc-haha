@@ -155,4 +155,21 @@ describe('team runtime control state', () => {
     await reading
     expect(useTeamRuntimeControlStore.getState().byTeam).toEqual({})
   })
+
+  it('clears a single lead session without disturbing other sessions and discards its in-flight refresh', async () => {
+    const otherScope: TeamRuntimeScope = { teamName: 'other-team', leadSessionId: 'other-lead', incarnationId: 'inc-other' }
+    mocks.getRuntimeControl.mockResolvedValueOnce({ control: { ...control(), ...otherScope } })
+    await useTeamRuntimeControlStore.getState().refresh(otherScope)
+
+    const response = deferred<{ control: TeamRuntimeControlView }>()
+    mocks.getRuntimeControl.mockReturnValueOnce(response.promise)
+    const reading = useTeamRuntimeControlStore.getState().refresh(scope)
+
+    useTeamRuntimeControlStore.getState().clearSession(scope.leadSessionId)
+    response.resolve({ control: control() })
+    await reading
+
+    expect(useTeamRuntimeControlStore.getState().byTeam[teamRuntimeControlKey(scope)]).toBeUndefined()
+    expect(useTeamRuntimeControlStore.getState().byTeam[teamRuntimeControlKey(otherScope)]?.control?.teamName).toBe('other-team')
+  })
 })

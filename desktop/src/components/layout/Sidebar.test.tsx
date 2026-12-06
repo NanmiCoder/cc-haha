@@ -284,6 +284,10 @@ import {
 } from '../../stores/projectDisplayNameStore'
 import type { SessionListItem } from '../../types/session'
 import type { PerSessionState } from '../../stores/chatStore'
+import { closeTabsWithPolicy, getRunningSessionIds } from '@/stores/tabClose'
+import { useTeamPlanStore } from '@/stores/teamPlanStore'
+import { useTeamStore } from '@/stores/teamStore'
+import type { TeamMember, TeamWorkbenchTimeline } from '@/types/team'
 
 const PROJECT_ORDER_STORAGE_KEY = 'cc-haha-sidebar-project-order'
 const PROJECT_PINNED_STORAGE_KEY = 'cc-haha-sidebar-pinned-projects'
@@ -560,6 +564,8 @@ describe('Sidebar', () => {
       sidebarOpen: true,
       addToast,
     } as Partial<ReturnType<typeof useUIStore.getState>>)
+    useTeamPlanStore.getState().reset()
+    useTeamStore.getState().clearTeam()
   })
 
   afterEach(() => {
@@ -570,12 +576,289 @@ describe('Sidebar', () => {
     })
     useTabStore.setState({ tabs: [], activeTabId: null })
     useUIStore.setState({ newSessionDraft: null })
+    useTeamPlanStore.getState().reset()
+    useTeamStore.getState().clearTeam()
     window.localStorage.removeItem(PROJECT_ORDER_STORAGE_KEY)
     window.localStorage.removeItem(PROJECT_PINNED_STORAGE_KEY)
     window.localStorage.removeItem(PROJECT_HIDDEN_STORAGE_KEY)
     window.localStorage.removeItem(PROJECT_COLLAPSED_STORAGE_KEY)
     window.localStorage.removeItem(PROJECT_ORGANIZATION_STORAGE_KEY)
     window.localStorage.removeItem(PROJECT_SORT_STORAGE_KEY)
+  })
+
+  // #2111: the lead's own turn can be idle while its team still works in the
+  // background. The sidebar must read the same team running state as the tab
+  // bar — row spinner (project, pinned, task views), task-view running group,
+  // and single/batch archive guards all share `runningSessionIds`.
+  describe('Agent Team running state (#2111)', () => {
+    const teamLeadId = 'team-lead'
+    const idlePeerId = 'idle-peer'
+    const teamProject = '/workspace/team-alpha'
+    const activeWorker: TeamMember = { agentId: 'worker', role: 'Worker', status: 'running', activity: 'active' }
+    const stoppedWorker: TeamMember = { agentId: 'worker', role: 'Worker', status: 'idle', activity: 'stopped' }
+
+    afterEach(() => {
+      useChatStore.setState({ sessions: {} } as Partial<ReturnType<typeof useChatStore.getState>>)
+    })
+
+    function teamTimeline(
+      members: TeamMember[],
+      options: { teamName?: string; leadAgentId?: string; version?: string; leadSessionId?: string; deletedAt?: string } = {},
+    ): TeamWorkbenchTimeline {
+      const teamName = options.teamName ?? 'review-team'
+      const leadAgentId = options.leadAgentId ?? 'lead'
+      const leadSessionId = options.leadSessionId ?? teamLeadId
+      const now = new Date().toISOString()
+      return {
+        teamName,
+        loading: false,
+        error: null,
+        snapshots: [{
+          version: options.version ?? 'v1',
+          generatedAt: now,
+          ...(options.deletedAt ? { deletedAt: options.deletedAt } : {}),
+          team: {
+            name: teamName,
+            leadAgentId,
+            leadSessionId,
+            createdAt: now,
+            members: [{ agentId: leadAgentId, role: 'Lead', status: 'idle', activity: 'idle' }, ...members],
+          },
+          tasks: [],
+          messages: [],
+        }],
+      }
+    }
+
+    function seedClaudeTeam(
+      members: TeamMember[],
+      options: { planState?: 'launching' | 'running' | 'completed'; withPeer?: boolean; pinned?: boolean } = {},
+    ) {
+      const now = new Date().toISOString()
+      const sessions = [makeSession(teamLeadId, 'Team Lead', teamProject, now)]
+      if (options.withPeer) {
+        sessions.push(makeSession(idlePeerId, 'Idle Peer', teamProject, now))
+      }
+      useSessionStore.setState({
+        sessions,
+        ...(options.pinned ? { pinnedSessionIds: [teamLeadId] } : {}),
+      })
+      useChatStore.setState({
+        sessions: {
+          [teamLeadId]: makeChatSessionState({
+            chatState: 'idle',
+            // Teammate containers are excluded from `hasRunningBackgroundTasks`;
+            // keeping one here mirrors the real runtime state from #2111.
+            backgroundAgentTasks: {
+              teammate: {
+                taskId: 'teammate',
+                taskType: 'in_process_teammate',
+                status: 'running',
+                startedAt: 1,
+                updatedAt: 1,
+              },
+            },
+          }),
+        },
+      } as Partial<ReturnType<typeof useChatStore.getState>>)
+      useTeamStore.setState({
+        workbenchesBySession: { [teamLeadId]: teamTimeline(members) },
+      } as Partial<ReturnType<typeof useTeamStore.getState>>)
+      useTeamPlanStore.setState({
+        bySession: {
+          [teamLeadId]: {
+            plan: { state: options.planState ?? 'running' } as never,
+            loading: false,
+            busy: false,
+            error: null,
+            conflict: false,
+          },
+        },
+      } as Partial<ReturnType<typeof useTeamPlanStore.getState>>)
+    }
+
+    function leadRow(): HTMLElement {
+      return screen.getByRole('button', { name: /^Team Lead/ })
+    }
+
+    it('shows the running spinner in project and pinned views while the lead is idle and a teammate works', () => {
+      seedClaudeTeam([activeWorker])
+      const { unmount } = render(<Sidebar />)
+      expect(within(leadRow()).getByLabelText('Session running')).toBeInTheDocument()
+      unmount()
+
+      seedClaudeTeam([activeWorker], { pinned: true })
+      render(<Sidebar />)
+      const pinnedSection = screen.getByTestId('sidebar-pinned-sessions-section')
+      const pinnedRow = within(pinnedSection).getByRole('button', { name: /^Team Lead/ })
+      expect(within(pinnedRow).getByLabelText('Session running')).toBeInTheDocument()
+    })
+
+    it('hoists the team-running session into the task view running group while keeping idle peers in their time bucket', async () => {
+      seedClaudeTeam([activeWorker], { withPeer: true })
+      render(<Sidebar />)
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Task view' })) })
+
+      const runningGroup = await screen.findByTestId('sidebar-task-group-running')
+      const row = within(runningGroup).getByRole('button', { name: /^Team Lead/ })
+      expect(within(row).getByLabelText('Session running')).toBeInTheDocument()
+
+      const todayGroup = screen.getByTestId('sidebar-task-group-today')
+      expect(within(todayGroup).getByRole('button', { name: /^Idle Peer/ })).toBeInTheDocument()
+      expect(within(todayGroup).queryByRole('button', { name: /^Team Lead/ })).not.toBeInTheDocument()
+    })
+
+    it('protects the team-running session from single-session and batch archiving', async () => {
+      seedClaudeTeam([activeWorker], { withPeer: true })
+      setSessionsArchived.mockResolvedValueOnce({ successes: [idlePeerId], failures: [] })
+      render(<Sidebar />)
+
+      fireEvent.contextMenu(screen.getByText('Team Lead'))
+      const archive = screen.getByRole('menuitem', { name: 'sidebar.archiveSession' })
+      expect(archive).toBeDisabled()
+      expect(archive).toHaveAttribute('title', 'sidebar.archiveBusy')
+
+      fireEvent.click(screen.getByRole('button', { name: 'Batch manage' }))
+      fireEvent.click(screen.getByRole('button', { name: 'Select all' }))
+      fireEvent.click(screen.getByRole('button', { name: 'sidebar.batchArchiveSelected' }))
+
+      await waitFor(() => expect(setSessionsArchived).toHaveBeenCalledWith([idlePeerId], true))
+      await waitFor(() => expect(addToast).toHaveBeenCalledWith({ type: 'error', message: 'sidebar.batchArchiveFailed' }))
+    })
+
+    it('clears the spinner, task-view running group, and archive guard once Stop pauses every teammate', async () => {
+      // Stop pauses the team without ending the plan, so `plan.state` stays
+      // 'running' while every non-lead member reads 'stopped'.
+      seedClaudeTeam([stoppedWorker], { planState: 'running' })
+      render(<Sidebar />)
+
+      expect(within(leadRow()).queryByLabelText('Session running')).not.toBeInTheDocument()
+      fireEvent.contextMenu(screen.getByText('Team Lead'))
+      expect(screen.getByRole('menuitem', { name: 'sidebar.archiveSession' })).not.toBeDisabled()
+
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Task view' })) })
+      expect(screen.queryByTestId('sidebar-task-group-running')).not.toBeInTheDocument()
+      const todayGroup = screen.getByTestId('sidebar-task-group-today')
+      expect(within(todayGroup).getByRole('button', { name: /^Team Lead/ })).toBeInTheDocument()
+    })
+
+    it('tracks Antigravity Swarm running and paused states without a Claude team plan', () => {
+      const swarmName = 'agy-swarm-0679f85e-556a-45da-82fa-d22c2c16206a'
+      const coordinatorId = `coordinator@${swarmName}`
+      const workerId = `worker@${swarmName}`
+      useSessionStore.setState({
+        sessions: [makeSession(teamLeadId, 'Team Lead', teamProject, new Date().toISOString())],
+      })
+      useChatStore.setState({
+        sessions: { [teamLeadId]: makeChatSessionState({ chatState: 'idle' }) },
+      } as Partial<ReturnType<typeof useChatStore.getState>>)
+      useTeamStore.setState({
+        workbenchesBySession: {
+          [teamLeadId]: teamTimeline(
+            [{ agentId: workerId, name: 'worker', role: 'worker', status: 'running', activity: 'active' }],
+            { teamName: swarmName, leadAgentId: coordinatorId },
+          ),
+        },
+      } as Partial<ReturnType<typeof useTeamStore.getState>>)
+
+      render(<Sidebar />)
+      expect(within(leadRow()).getByLabelText('Session running')).toBeInTheDocument()
+      fireEvent.contextMenu(screen.getByText('Team Lead'))
+      expect(screen.getByRole('menuitem', { name: 'sidebar.archiveSession' })).toBeDisabled()
+
+      act(() => {
+        useTeamStore.setState({
+          workbenchesBySession: {
+            [teamLeadId]: teamTimeline(
+              [{ agentId: workerId, name: 'worker', role: 'worker', status: 'idle', activity: 'stopped' }],
+              { teamName: swarmName, leadAgentId: coordinatorId, version: 'v2' },
+            ),
+          },
+        } as Partial<ReturnType<typeof useTeamStore.getState>>)
+      })
+
+      expect(within(leadRow()).queryByLabelText('Session running')).not.toBeInTheDocument()
+      fireEvent.contextMenu(screen.getByText('Team Lead'))
+      expect(screen.getByRole('menuitem', { name: 'sidebar.archiveSession' })).not.toBeDisabled()
+    })
+
+    it('does not re-render Sidebar on team roster polls that leave running status unchanged (#1480)', () => {
+      seedClaudeTeam([activeWorker])
+      const onRender = vi.fn()
+      render(<Profiler id="sidebar-team" onRender={onRender}><Sidebar /></Profiler>)
+      expect(within(leadRow()).getByLabelText('Session running')).toBeInTheDocument()
+
+      onRender.mockClear()
+      act(() => {
+        useTeamStore.setState({
+          workbenchesBySession: {
+            [teamLeadId]: teamTimeline([activeWorker], { version: 'v2' }),
+          },
+        } as Partial<ReturnType<typeof useTeamStore.getState>>)
+      })
+      expect(onRender).not.toHaveBeenCalled()
+
+      act(() => {
+        useTeamStore.setState({
+          workbenchesBySession: {
+            [teamLeadId]: teamTimeline([stoppedWorker], { version: 'v3' }),
+          },
+        } as Partial<ReturnType<typeof useTeamStore.getState>>)
+      })
+      expect(onRender).toHaveBeenCalled()
+      expect(within(leadRow()).queryByLabelText('Session running')).not.toBeInTheDocument()
+    })
+
+    it('clears the sidebar spinner and archive guard after Stop & Close while keeping them on Keep Running', () => {
+      seedClaudeTeam([activeWorker])
+      useTabStore.setState({
+        tabs: [{ sessionId: teamLeadId, title: 'Team Lead', type: 'session', status: 'idle' }],
+        activeTabId: teamLeadId,
+      })
+      useChatStore.setState({
+        stopGeneration: vi.fn(),
+        disconnectSession,
+      } as Partial<ReturnType<typeof useChatStore.getState>>)
+
+      render(<Sidebar />)
+      expect(within(leadRow()).getByLabelText('Session running')).toBeInTheDocument()
+
+      const tabs = useTabStore.getState().tabs
+      const runningIds = getRunningSessionIds(tabs)
+      expect(runningIds).toEqual([teamLeadId])
+
+      // Keep Running preserves the background spinner and archive guard.
+      act(() => {
+        closeTabsWithPolicy(tabs, runningIds, false)
+      })
+      expect(within(leadRow()).getByLabelText('Session running')).toBeInTheDocument()
+
+      // Reopen and Stop & Close: spinner and archive guard must clear immediately.
+      act(() => {
+        useTabStore.setState({
+          tabs: [{ sessionId: teamLeadId, title: 'Team Lead', type: 'session', status: 'idle' }],
+          activeTabId: teamLeadId,
+        })
+        closeTabsWithPolicy(useTabStore.getState().tabs, [teamLeadId], true)
+      })
+      expect(within(leadRow()).queryByLabelText('Session running')).not.toBeInTheDocument()
+      fireEvent.contextMenu(screen.getByText('Team Lead'))
+      expect(screen.getByRole('menuitem', { name: 'sidebar.archiveSession' })).not.toBeDisabled()
+    })
+
+    it('clears the spinner and archive guard when a deleted team tombstone leaves only the lead', () => {
+      seedClaudeTeam([], { planState: 'running' })
+      useTeamStore.setState({
+        workbenchesBySession: {
+          [teamLeadId]: teamTimeline([], { deletedAt: new Date().toISOString() }),
+        },
+      } as Partial<ReturnType<typeof useTeamStore.getState>>)
+
+      render(<Sidebar />)
+      expect(within(leadRow()).queryByLabelText('Session running')).not.toBeInTheDocument()
+      fireEvent.contextMenu(screen.getByText('Team Lead'))
+      expect(screen.getByRole('menuitem', { name: 'sidebar.archiveSession' })).not.toBeDisabled()
+    })
   })
 
   it('keeps an archive-only project as a quiet row and browses its archive in place of the list', async () => {

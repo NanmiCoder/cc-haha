@@ -1,5 +1,9 @@
 import { hasRunningSubagentTasks } from '../lib/backgroundTasks'
-import { areTeamMembersAllStopped, isAntigravitySwarmRunning, isTeamPlanActive } from '../lib/teamRunning'
+import {
+  decodeActiveTeamPlanDescriptor,
+  encodeActiveTeamPlanDescriptor,
+  isTeamRunning,
+} from '../lib/teamRunning'
 import { useChatStore } from '../stores/chatStore'
 import { useTabStore } from '../stores/tabStore'
 import { useTeamPlanStore } from '../stores/teamPlanStore'
@@ -26,18 +30,17 @@ export function useSessionStopOffer(sessionId: string | null | undefined): Sessi
   )
   // Approved team processes are tracked by their plan, not background-agent
   // notifications. Keep Stop available after the review card is dismissed.
-  const teamPlanRunning = useTeamPlanStore((state) =>
-    isTeamPlanActive(sessionId ? state.bySession[sessionId]?.plan : undefined))
-  // Stop pauses a running team without ending its plan, so the plan alone
-  // would keep offering Stop after every member is already stopped.
-  const teamMembersAllStopped = useTeamStore((state) =>
-    areTeamMembersAllStopped(sessionId ? state.workbenchesBySession[sessionId]?.snapshots.at(-1)?.team : undefined))
-  // Antigravity native Swarms run without a Claude TeamPlan; offer Stop while
-  // any swarm worker is actively running, and drop it once paused.
-  const antigravitySwarmRunning = useTeamStore((state) =>
-    isAntigravitySwarmRunning(sessionId ? state.workbenchesBySession[sessionId]?.snapshots.at(-1) : undefined))
+  // Returns `null` when no active plan, or a primitive descriptor carrying
+  // `teamName` and `incarnationId` so `isTeamRunning` matches same-name
+  // recreations and tombstones without re-rendering on unrelated plan edits.
+  const activeTeamPlanDescriptor = useTeamPlanStore((state) =>
+    encodeActiveTeamPlanDescriptor(sessionId ? state.bySession[sessionId]?.plan : undefined))
+  const teamRunning = useTeamStore((state) => {
+    const latest = sessionId ? state.workbenchesBySession[sessionId]?.snapshots.at(-1) : undefined
+    return isTeamRunning(decodeActiveTeamPlanDescriptor(activeTeamPlanDescriptor), latest)
+  })
   if (!sessionId || isMemberSession || isSubagentTab) return null
   if (turnRunning) return 'turn'
-  if (hasRunningSubagents || (teamPlanRunning && !teamMembersAllStopped) || antigravitySwarmRunning) return 'background'
+  if (hasRunningSubagents || teamRunning) return 'background'
   return null
 }
