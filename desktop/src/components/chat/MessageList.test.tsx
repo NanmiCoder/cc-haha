@@ -1796,6 +1796,57 @@ describe('MessageList nested tool calls', () => {
     })
   })
 
+  it('resolves root subagent AskUserQuestion cards from scoped tool_result originalToolUseId', () => {
+    const messages: UIMessage[] = [
+      {
+        id: 'agent-call',
+        type: 'tool_use',
+        toolName: 'Agent',
+        toolUseId: 'agent-1',
+        input: { prompt: 'Check options' },
+        timestamp: 1,
+      },
+      {
+        id: 'subagent-ask',
+        type: 'tool_use',
+        toolName: 'AskUserQuestion',
+        toolUseId: 'sub-ask-1',
+        input: {
+          questions: [{ question: 'Which target?', options: [{ label: 'Staging' }, { label: 'Prod' }] }],
+        },
+        timestamp: 2,
+      },
+      {
+        id: 'subagent-ask-result',
+        type: 'tool_result',
+        toolUseId: 'agent-1/sub-ask-1',
+        originalToolUseId: 'sub-ask-1',
+        parentToolUseId: 'agent-1',
+        content: {
+          questions: [{ question: 'Which target?', options: [{ label: 'Staging' }, { label: 'Prod' }] }],
+          answers: { 'Which target?': 'Staging' },
+        },
+        isError: false,
+        timestamp: 3,
+      },
+      {
+        id: 'later-user',
+        type: 'user_text',
+        content: 'Follow up',
+        timestamp: 4,
+      },
+    ]
+
+    const { toolResultMap, supersededAskUserQuestionIds } = buildRenderModel(messages, null)
+
+    expect(toolResultMap.get('sub-ask-1')).toMatchObject({
+      type: 'tool_result',
+      originalToolUseId: 'sub-ask-1',
+      content: { answers: { 'Which target?': 'Staging' } },
+    })
+    expect(supersededAskUserQuestionIds.has('sub-ask-1')).toBe(false)
+  })
+
   it('renders goal events as visible status cards', () => {
     useChatStore.setState({
       sessions: {

@@ -525,8 +525,9 @@ export class ConversationService {
     console.info(`[ConversationService] Automatic answer cancelled by user activity: session=${sessionId} request=${requestId}`)
     request.autoAnswerCancelled = true
     request.autoAnswerGeneration = (request.autoAnswerGeneration ?? 0) + 1
+    const hadActiveDeadline = typeof request.autoAnswerDeadline === 'number'
     request.autoAnswerDeadline = null
-    if (session) this.publishAutoQuestionDeadline(sessionId, session, requestId, request)
+    if (session && hadActiveDeadline) this.publishAutoQuestionDeadline(sessionId, session, requestId, request)
   }
 
   private publishAutoQuestionDeadline(sessionId: string, session: SessionProcess, requestId: string, request: TrackedPermissionRequest): void {
@@ -535,6 +536,10 @@ export class ConversationService {
       request: {
         subtype: 'can_use_tool', tool_name: request.toolName, tool_use_id: request.toolUseId,
         input: request.input, description: request.description, display_name: request.displayName,
+        ...(request.antigravityToolName ? { antigravity_tool_name: request.antigravityToolName } : {}),
+        ...(request.subagentName ? { subagent_name: request.subagentName } : {}),
+        ...(request.supportsAllowAlways !== undefined ? { supports_allow_always: request.supportsAllowAlways } : {}),
+        ...(request.allowAlwaysLabel ? { allow_always_label: request.allowAlwaysLabel } : {}),
         auto_answer_deadline: request.autoAnswerDeadline ?? null,
       },
     }
@@ -597,10 +602,17 @@ export class ConversationService {
         (request.autoAnswerGeneration ?? 0) !== generation || this.sessions.get(sessionId) !== session ||
         session.pendingPermissionRequests.get(requestId) !== request) return
       request.autoAnswerCreatedAt ??= Date.now()
-      request.autoAnswerDeadline = settings.enabled
+      const previousDeadline = request.autoAnswerDeadline
+      const nextDeadline = settings.enabled
         ? request.autoAnswerCreatedAt + settings.timeoutMinutes * 60_000
         : null
-      this.publishAutoQuestionDeadline(sessionId, session, requestId, request)
+      request.autoAnswerDeadline = nextDeadline
+      // Only re-broadcast control_request when an actual countdown starts,
+      // changes, or withdraws; emitting a no-op null deadline races with quick
+      // answers and looks like a fresh prompt to clients.
+      if (nextDeadline !== null ? nextDeadline !== previousDeadline : typeof previousDeadline === 'number') {
+        this.publishAutoQuestionDeadline(sessionId, session, requestId, request)
+      }
       if (request.autoAnswerDeadline === null) return
       const remainingMs = Math.max(0, request.autoAnswerDeadline - Date.now())
       console.info(`[ConversationService] Automatic answer scheduled: session=${sessionId} request=${requestId} remainingMs=${remainingMs}`)
