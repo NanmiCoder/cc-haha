@@ -15,6 +15,7 @@ function makeDeps(overrides?: Partial<PreviewLinkDeps>): PreviewLinkDeps {
     openBrowser: vi.fn(),
     openFilePreview: vi.fn(),
     openSystemFile: vi.fn(),
+    revealInFileManager: vi.fn(),
     openExternal: vi.fn(),
     ...overrides,
   }
@@ -275,4 +276,50 @@ describe('previewFsUrl', () => {
   it('reads the backslashes of a Windows path as separators, as the browser already did', () => {
     expect(previewFsUrl(BASE, 's1', 'C:\\proj\\out\\a.png')).toBe(`${BASE}/preview-fs/s1/C%3A/proj/out/a.png`)
   })
+})
+
+describe('handlePreviewLink fileLinkOpenMode', () => {
+  it.each([
+    ['out/thesis.pdf', 'out/thesis.pdf'],
+    ['docs/README.md', 'docs/README.md'],
+    ['src/app.ts:42:8', 'src/app.ts'],
+    ['out/report.html', 'out/report.html'],
+    ['/Users/x/page.htm', '/Users/x/page.htm'],
+    ['outputs/brief.pptx', 'outputs/brief.pptx'],
+  ])('routes local file %s to system default app when mode is system', (href, expectedPath) => {
+    const deps = makeDeps({ fileLinkOpenMode: 'system' })
+    expect(handlePreviewLink(href, deps)).toBe(true)
+    expect(deps.openSystemFile).toHaveBeenCalledWith(expectedPath)
+    expect(deps.openFilePreview).not.toHaveBeenCalled()
+    expect(deps.openBrowser).not.toHaveBeenCalled()
+    expect(deps.revealInFileManager).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['out/thesis.pdf', 'out/thesis.pdf'],
+    ['docs/README.md', 'docs/README.md'],
+    ['src/app.ts:42', 'src/app.ts'],
+    ['out/report.html', 'out/report.html'],
+    ['outputs/brief.pptx', 'outputs/brief.pptx'],
+  ])('routes local file %s to revealInFileManager when mode is fileManager', (href, expectedPath) => {
+    const deps = makeDeps({ fileLinkOpenMode: 'fileManager' })
+    expect(handlePreviewLink(href, deps)).toBe(true)
+    expect(deps.revealInFileManager).toHaveBeenCalledWith(expectedPath)
+    expect(deps.openFilePreview).not.toHaveBeenCalled()
+    expect(deps.openBrowser).not.toHaveBeenCalled()
+    expect(deps.openSystemFile).not.toHaveBeenCalled()
+  })
+
+  it.each(['system', 'fileManager'] as const)(
+    'keeps localhost and remote URLs on their browser routes when mode is %s',
+    (mode) => {
+      const deps = makeDeps({ fileLinkOpenMode: mode })
+      expect(handlePreviewLink('http://localhost:5173/', deps)).toBe(true)
+      expect(deps.openBrowser).toHaveBeenCalledWith('s1', 'http://localhost:5173/')
+      expect(handlePreviewLink('https://example.com/docs', deps)).toBe(true)
+      expect(deps.openExternal).toHaveBeenCalledWith('https://example.com/docs')
+      expect(deps.openSystemFile).not.toHaveBeenCalled()
+      expect(deps.revealInFileManager).not.toHaveBeenCalled()
+    },
+  )
 })

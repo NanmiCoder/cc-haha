@@ -1,5 +1,5 @@
 import { forwardRef, useState, useEffect, useMemo, useRef, type CSSProperties, type ReactNode } from 'react'
-import { AppWindow, Brain, ChevronDown, FolderInput, Palette, RotateCw, Volume2 } from 'lucide-react'
+import { AppWindow, Brain, ChevronDown, ExternalLink, FolderInput, FolderOpen, Palette, PanelRight, RotateCw, Volume2 } from 'lucide-react'
 import {
   useSettingsStore,
   UI_ZOOM_DEFAULT,
@@ -39,7 +39,7 @@ import { useSessionStore } from '../../stores/sessionStore'
 import { useUIStore } from '../../stores/uiStore'
 import { useCustomThemeStore } from '../../stores/customThemeStore'
 import { CustomThemeGallery } from '../../features/themeDiy/CustomThemeGallery'
-import { useOpenTargetStore } from '../../stores/openTargetStore'
+import { useOpenTargetStore, type FileLinkOpenMode } from '../../stores/openTargetStore'
 import { isDesktopRuntime } from '../../lib/desktopRuntime'
 import { getDesktopHost } from '../../lib/desktopHost'
 import { getDesktopNotificationPermission, notifyDesktop, getDesktopNotificationPlatform, openDesktopNotificationSettings, requestDesktopNotificationPermission, type DesktopNotificationPermission } from '../../lib/desktopNotifications'
@@ -227,6 +227,8 @@ export function GeneralSettings() {
   const ensureOpenTargets = useOpenTargetStore((s) => s.ensureTargets)
   const editorTargetId = useOpenTargetStore((s) => s.editorTargetId)
   const setEditorTargetId = useOpenTargetStore((s) => s.setEditorTargetId)
+  const fileLinkOpenMode = useOpenTargetStore((s) => s.fileLinkOpenMode)
+  const setFileLinkOpenMode = useOpenTargetStore((s) => s.setFileLinkOpenMode)
   const detectedEditors = useMemo(
     () => openTargets.filter((target) => target.kind === 'ide'),
     [openTargets],
@@ -417,6 +419,34 @@ export function GeneralSettings() {
       description: t('settings.general.chatSendBehaviorModifierDescription'),
     },
   ]
+
+  const FILE_LINK_OPEN_MODE_ITEMS: Array<{
+    value: FileLinkOpenMode
+    label: string
+    description: string
+    icon: ReactNode
+  }> = [
+    {
+      value: 'workspace',
+      label: t('settings.general.fileLinkOpenModeWorkspace'),
+      description: t('settings.general.fileLinkOpenModeWorkspaceDescription'),
+      icon: <PanelRight size={14} strokeWidth={1.75} aria-hidden="true" />,
+    },
+    {
+      value: 'system',
+      label: t('settings.general.fileLinkOpenModeSystem'),
+      description: t('settings.general.fileLinkOpenModeSystemDescription'),
+      icon: <ExternalLink size={14} strokeWidth={1.75} aria-hidden="true" />,
+    },
+    {
+      value: 'fileManager',
+      label: t('settings.general.fileLinkOpenModeFileManager'),
+      description: t('settings.general.fileLinkOpenModeFileManagerDescription'),
+      icon: <FolderOpen size={14} strokeWidth={1.75} aria-hidden="true" />,
+    },
+  ]
+  const selectedFileLinkOpenMode =
+    FILE_LINK_OPEN_MODE_ITEMS.find((item) => item.value === fileLinkOpenMode) ?? FILE_LINK_OPEN_MODE_ITEMS[0]!
 
   const effortLabels: Record<ReasoningEffortLevel, string> = {
     low: t('settings.general.effort.low'),
@@ -1246,6 +1276,27 @@ export function GeneralSettings() {
                   <PickerButton aria-label={t('settings.general.defaultEditorTitle')}>
                     {detectedEditors.find((target) => target.id === editorTargetId)?.label
                       ?? t('settings.general.defaultEditorAuto')}
+                  </PickerButton>
+                }
+              />
+            </SettingsRow>
+          )}
+          {!isTouchH5Document() && (
+            <SettingsRow
+              title={t('settings.general.fileLinkOpenModeTitle')}
+              description={t('settings.general.fileLinkOpenModeDescription')}
+            >
+              <Dropdown<FileLinkOpenMode>
+                items={FILE_LINK_OPEN_MODE_ITEMS}
+                value={fileLinkOpenMode}
+                onChange={setFileLinkOpenMode}
+                width={300}
+                maxHeight={320}
+                align="right"
+                label={t('settings.general.fileLinkOpenModeTitle')}
+                trigger={
+                  <PickerButton aria-label={t('settings.general.fileLinkOpenModeTitle')}>
+                    {selectedFileLinkOpenMode.label}
                   </PickerButton>
                 }
               />
