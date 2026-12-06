@@ -698,7 +698,15 @@ type ChatStore = {
       backgroundAgentTasks?: Record<string, BackgroundAgentTask>
     },
     /** Reject errors and skipped/incomplete reloads after a destructive rewind. */
-    options?: { requireApplied?: boolean },
+    options?: {
+      requireApplied?: boolean
+      /**
+       * Preserve unpersisted live rows (e.g. startup/turn errors and
+       * unconfirmed user prompts) while reconciling durable transcript rows
+       * from disk. Leave unset for destructive reloads such as `/rewind`.
+       */
+      preserveLiveMessages?: boolean
+    },
   ) => Promise<void>
   queueComposerPrefill: (
     sessionId: string,
@@ -2374,6 +2382,86 @@ function coalesceAnchoredLiveProse(
   }
 }
 
+function mergeRestoredErrorTranscriptIds(
+  messages: UIMessage[],
+  restoredMessages: UIMessage[],
+): UIMessage[] {
+  const restoredErrors = restoredMessages.filter((
+    message,
+  ): message is Extract<UIMessage, { type: 'error' }> =>
+    message.type === 'error' &&
+    typeof message.transcriptMessageId === 'string' &&
+    message.transcriptMessageId.length > 0)
+
+  if (restoredErrors.length === 0) return messages
+
+  const claimedErrorIds = new Set(messages.flatMap((message) => (
+    message.type === 'error' && message.transcriptMessageId
+      ? [message.transcriptMessageId]
+      : []
+  )))
+  let restoredCursor = 0
+  let changed = false
+  const merged = messages.map((message) => {
+    if (message.type !== 'error') return message
+    if (message.transcriptMessageId) {
+      const anchorIndex = restoredErrors.findIndex((candidate, index) =>
+        index >= restoredCursor &&
+        candidate.transcriptMessageId === message.transcriptMessageId)
+      if (anchorIndex >= 0) restoredCursor = anchorIndex + 1
+      return message
+    }
+    const matchIndex = restoredErrors.findIndex((candidate, index) =>
+      index >= restoredCursor &&
+      !claimedErrorIds.has(candidate.transcriptMessageId!) &&
+      candidate.message.trim() === message.message.trim())
+    if (matchIndex === -1) return message
+    const transcriptMessageId = restoredErrors[matchIndex]!.transcriptMessageId!
+    restoredCursor = matchIndex + 1
+    claimedErrorIds.add(transcriptMessageId)
+    changed = true
+    return {
+      ...message,
+      transcriptMessageId,
+    }
+  })
+
+  return changed ? merged : messages
+}
+
+function mergeNonDestructiveHistoryReload(
+  restoredMessages: UIMessage[],
+  liveMessages: UIMessage[],
+  liveGoalEventsWhileLoading: UIMessage[],
+): UIMessage[] {
+  const liveGoalEventIds = new Set(liveGoalEventsWhileLoading.map((message) => message.id))
+  const matchedLive = dropDuplicateTranscriptTextMessages(
+    mergeRestoredErrorTranscriptIds(
+      mergeRestoredTranscriptMessageIds(liveMessages, restoredMessages),
+      restoredMessages,
+    ),
+  )
+  // Durable foreground output (assistant text, thinking, tool calls/results)
+  // comes from disk on an idle reload, while transient client-only rows —
+  // startup/turn errors that are never written to JSONL, unconfirmed user
+  // prompts from a failed start, stopped notices, and task summaries — must
+  // survive background refreshes instead of flashing the chat back to empty.
+  const preservedLive = matchedLive.filter((message) => {
+    if (message.type === 'error') return true
+    if (message.type === 'user_text') {
+      return message.awaitingReplay === true || Boolean(message.transcriptMessageId)
+    }
+    if (message.type === 'task_summary') return true
+    if (message.type === 'system') {
+      return message.generationStopped === true || Boolean(message.backgroundContinueTaskIds?.length)
+    }
+    if (message.type === 'goal_event') return liveGoalEventIds.has(message.id)
+    return false
+  })
+  if (preservedLive.length === 0) return restoredMessages
+  return mergeColdRestoredHistoryIntoLiveMessages(restoredMessages, preservedLive)
+}
+
 function mergeColdRestoredHistoryIntoLiveMessages(
   restoredMessages: UIMessage[],
   liveMessages: UIMessage[],
@@ -2545,10 +2633,14 @@ function scheduleCollaborationHistoryRefresh(sessionId: string): void {
     const session = store.sessions[sessionId]
     if (!session || session.chatState !== 'idle') return
     if (session.historyBootstrapDisabled === true || session.awaitingReconnectSync === true) return
-    void store.reloadHistory(sessionId, {
-      messages: session.messages,
-      backgroundAgentTasks: session.backgroundAgentTasks,
-    })
+    void store.reloadHistory(
+      sessionId,
+      {
+        messages: session.messages,
+        backgroundAgentTasks: session.backgroundAgentTasks,
+      },
+      { preserveLiveMessages: true },
+    )
   }, 1200))
 }
 
@@ -2569,10 +2661,14 @@ function reconcileCompletedTranscriptHistory(
     return
   }
 
-  void get().reloadHistory(sessionId, {
-    messages: session.messages,
-    backgroundAgentTasks: session.backgroundAgentTasks,
-  })
+  void get().reloadHistory(
+    sessionId,
+    {
+      messages: session.messages,
+      backgroundAgentTasks: session.backgroundAgentTasks,
+    },
+    { preserveLiveMessages: true },
+  )
 }
 
 function normalizeMemoryEventFiles(data: unknown): MemoryEventFile[] {
@@ -4942,9 +5038,18 @@ export const useChatStore = create<ChatStore>((setState, get) => {
               uiMessages,
               session.messages === sessionAtFetchStart?.messages
                 ? dropDuplicateTranscriptTextMessages(
-                    mergeRestoredTranscriptMessageIds(session.messages, uiMessages),
+                    mergeRestoredErrorTranscriptIds(
+                      mergeRestoredTranscriptMessageIds(session.messages, uiMessages),
+                      uiMessages,
+                    ),
                   )
                 : session.messages,
+            )
+          : options?.preserveLiveMessages
+          ? mergeNonDestructiveHistoryReload(
+              uiMessages,
+              session.messages,
+              liveGoalEventsWhileLoading,
             )
           : liveGoalEventsWhileLoading.length > 0
           ? mergeColdRestoredHistoryIntoLiveMessages(
@@ -5614,10 +5719,14 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           ) {
             // A terminal task event may have been persisted while this renderer
             // was offline. Reconcile it without overwriting a newly started turn.
-            void get().reloadHistory(sessionId, {
-              messages: session.messages,
-              backgroundAgentTasks: session.backgroundAgentTasks,
-            })
+            void get().reloadHistory(
+              sessionId,
+              {
+                messages: session.messages,
+                backgroundAgentTasks: session.backgroundAgentTasks,
+              },
+              { preserveLiveMessages: true },
+            )
           } else if (!historyBootstrapDisabled && shouldBackfillSessionHistory) {
             // The connection-state callback advances the lifecycle on an
             // automatic reconnect. Wait for sync_state before choosing the
@@ -5671,10 +5780,14 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             void get().loadHistory(sessionId, { mode: 'terminal-reconnect' })
           }
         } else if (reconciledSession && !reconciledSession.historyBootstrapDisabled) {
-          void get().reloadHistory(sessionId, {
-            messages: reconciledSession.messages,
-            backgroundAgentTasks: reconciledSession.backgroundAgentTasks,
-          })
+          void get().reloadHistory(
+            sessionId,
+            {
+              messages: reconciledSession.messages,
+              backgroundAgentTasks: reconciledSession.backgroundAgentTasks,
+            },
+            { preserveLiveMessages: true },
+          )
         }
         break
       }
@@ -6545,7 +6658,6 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         const notification = marker
           ? buildAgentCompletionNotification(sessionId, finalMessages, text)
           : null
-        const hasRunningBackgroundAgents = hasRunningBackgroundTasks(session.backgroundAgentTasks)
         if (session.elapsedTimer) clearInterval(session.elapsedTimer)
         pendingGuidedMessageStash.delete(sessionId)
         set(state => ({
@@ -6570,7 +6682,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             historyMutationEpoch: (current.historyMutationEpoch ?? 0) + 1,
           })),
         }))
-        useTabStore.getState().updateTabStatus(sessionId, hasRunningBackgroundAgents ? 'running' : 'idle')
+        syncIdleTabStatus(sessionId, session.backgroundAgentTasks)
         if (notification) {
           void notifyDesktop({
             dedupeKey: notification.dedupeKey,
