@@ -38,6 +38,10 @@ import { useSettingsStore } from '../../stores/settingsStore'
 import { initializeChatAppearance, useChatAppearanceStore } from '../../stores/chatAppearanceStore'
 import { CHAT_APPEARANCE_STORAGE_KEY } from '../../lib/chatAppearance'
 import {
+  DEFAULT_ACTIVITY_DISPLAY_MODE,
+  useActivityDisplayModeStore,
+} from '../../stores/activityDisplayModeStore'
+import {
   DEFAULT_SELECTION_MENU_PLACEMENT,
   useSelectionMenuPlacementStore,
 } from '../../stores/selectionMenuPlacementStore'
@@ -342,6 +346,7 @@ describe('MessageList nested tool calls', () => {
     useChatStore.setState({ sessions: { [ACTIVE_TAB]: makeSessionState() } })
     useTeamStore.getState().clearTeam()
     useSelectionMenuPlacementStore.setState({ placement: DEFAULT_SELECTION_MENU_PLACEMENT })
+    useActivityDisplayModeStore.setState({ mode: DEFAULT_ACTIVITY_DISPLAY_MODE })
     useWorkspaceChatContextStore.setState(useWorkspaceChatContextStore.getInitialState(), true)
     // The workspace panel store is a shared singleton; reset it so preview tabs opened by
     // one test (clicking a change-card row) don't dedupe/leak into the next test.
@@ -11679,5 +11684,66 @@ describe('MessageList edit and resend', () => {
     expect(screen.queryByRole('button', { name: /Rewind to before this turn/i })).toBeNull()
     expect(screen.queryByRole('button', { name: /Roll back conversation/i })).toBeNull()
     expect(screen.queryByRole('button', { name: 'Edit and resend' })).toBeNull()
+  })
+
+  it('expands live activity steps and active thinking immediately when switching to detailed mode in MessageList', () => {
+    useChatStore.setState({
+      sessions: {
+        [ACTIVE_TAB]: makeSessionState({
+          chatState: 'tool_executing',
+          activeThinkingId: 'think-live-1',
+          messages: [
+            { id: 'user-1', type: 'user_text', content: 'Audit the settings', timestamp: 1_000 },
+            {
+              id: 'use-read-1',
+              type: 'tool_use',
+              toolUseId: 'tu-read-1',
+              toolName: 'Read',
+              input: { file_path: '/repo/desktop/src/pages/settings/ChatAppearanceSettings.tsx', offset: 1, limit: 60 },
+              timestamp: 1_200,
+            },
+            {
+              id: 'res-read-1',
+              type: 'tool_result',
+              toolUseId: 'tu-read-1',
+              content: 'line 1\nline 2',
+              isError: false,
+              timestamp: 1_400,
+            },
+            {
+              id: 'think-live-1',
+              type: 'thinking',
+              content: 'Reviewed settings structure.\nNow checking how ActivityGroup renders live steps.',
+              timestamp: 1_600,
+            },
+          ],
+        }),
+      },
+    })
+
+    const { container } = render(<MessageList />)
+
+    // Compact default: folded to a single quiet line.
+    const group = screen.getByTestId('activity-group')
+    expect(group.getAttribute('data-expanded')).toBe('false')
+    expect(container.querySelector('[data-thinking-content="expanded"]')).toBeNull()
+
+    // Switching to detailed mode immediately unfolds the live timeline, active thinking, and detailed targets.
+    act(() => {
+      useActivityDisplayModeStore.getState().setMode('detailed')
+    })
+
+    expect(screen.getByTestId('activity-group').getAttribute('data-expanded')).toBe('true')
+    expect(container.querySelector('[data-activity-step-progress]')?.textContent).toContain('1/2 steps')
+    expect(container.querySelector('[data-thinking-content="expanded"]')).not.toBeNull()
+    expect(screen.getByText('settings/ChatAppearanceSettings.tsx:1-60')).toBeTruthy()
+
+    // Switching back to compact restores the folded single-line summary.
+    act(() => {
+      useActivityDisplayModeStore.getState().setMode('compact')
+    })
+
+    expect(screen.getByTestId('activity-group').getAttribute('data-expanded')).toBe('false')
+    expect(container.querySelector('[data-thinking-content="expanded"]')).toBeNull()
   })
 })

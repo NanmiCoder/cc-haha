@@ -283,6 +283,10 @@ export const kr: Record<TranslationKey, string> = {
   "settings.chatAppearance.selectionMenuPlacementHint": "텍스트를 선택하면 나타나는 작업 메뉴입니다. 자동은 여러 줄 선택 시 오른쪽에 표시하고, 항상 위는 선택 영역 위에 표시해 이어서 읽을 텍스트를 가리지 않습니다.",
   "settings.chatAppearance.selectionMenuPlacementAuto": "자동",
   "settings.chatAppearance.selectionMenuPlacementAbove": "항상 위",
+  "settings.chatAppearance.activityDisplayMode": "실행 단계 및 사고 표시",
+  "settings.chatAppearance.activityDisplayModeHint": "'간결'은 실시간 도구 호출과 사고 과정을 한 줄 요약으로 접습니다. '상세'는 단계 타임라인과 진행 중인 사고를 자동으로 펼치고 더 구체적인 파일 경로, 명령 요약 및 사고 미리보기를 표시합니다.",
+  "settings.chatAppearance.activityDisplayModeCompact": "간결",
+  "settings.chatAppearance.activityDisplayModeDetailed": "상세",
   "settings.chatAppearance.preview": "글꼴 미리보기",
   "settings.chatAppearance.previewMarkdown": "### 편안하게 읽는 대화\n\n글자를 조정하여 편안하게 읽으세요. 中文・日本語・한국어 · Hello 123.\n\n- 목록에도 선택한 글꼴과 크기가 적용됩니다.\n- 인라인 코드는 고정폭을 유지합니다: `const answer = 42`.\n\n| 내용 | 예시 |\n| --- | --- |\n| 본문 | 자신의 속도로 읽기 |",
 
@@ -3854,6 +3858,7 @@ export const kr: Record<TranslationKey, string> = {
   'toolGroup.separator': ', ',
   'toolGroup.updatedTodos': '할 일 목록 업데이트',
   'toolGroup.managedTasks': '작업 관리',
+  'toolGroup.stepProgress': '{completed}/{total}단계',
   'toolVerb.search': '검색',
   'toolVerb.read': '읽기',
   'toolVerb.edit': '편집',

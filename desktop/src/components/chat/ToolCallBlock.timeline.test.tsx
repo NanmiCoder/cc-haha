@@ -1,7 +1,8 @@
-import { beforeEach, describe, expect, it } from 'vitest'
-import { fireEvent, render, screen, within } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import { ToolCallBlock } from './ToolCallBlock'
 import { ToolCallGroup } from './ToolCallGroup'
+import { useActivityDisplayModeStore } from '../../stores/activityDisplayModeStore'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { translate } from '../../i18n'
 
@@ -15,6 +16,12 @@ function openRow(container: HTMLElement) {
 describe('ToolCallBlock · timeline row', () => {
   beforeEach(() => {
     useSettingsStore.setState({ locale: 'en' })
+    useActivityDisplayModeStore.setState({ mode: 'compact' })
+  })
+
+  afterEach(() => {
+    cleanup()
+    useActivityDisplayModeStore.setState({ mode: 'compact' })
   })
 
   it('shows an edit as +N −N on the row and the same counts on its diff block', () => {
@@ -375,5 +382,87 @@ describe('ToolCallBlock · timeline row', () => {
     fireEvent.scroll(modalScroller)
     expect(modalScroller.getAttribute('data-fade-top')).toBe('true')
     expect(modalScroller.getAttribute('data-fade-bottom')).toBe('false')
+  })
+
+  it('surfaces fuller file paths, Bash commands, search scopes, and TodoWrite progress when detailed is enabled', () => {
+    const { container: bashRow } = render(
+      <ToolCallBlock
+        chrome="row"
+        detailed
+        toolName="Bash"
+        input={{ description: 'Run unit tests', command: 'bun run test -- ActivityGroup.test.tsx' }}
+        result={{ content: 'ok', isError: false }}
+      />,
+    )
+    const bashHead = bashRow.querySelector<HTMLElement>('[data-chat-disclosure="true"]')!
+    expect(bashHead.textContent).toContain('Run unit tests')
+    expect(bashHead.textContent).toContain('bun run test -- ActivityGroup.test.tsx')
+
+    const { container: readRow } = render(
+      <ToolCallBlock
+        chrome="row"
+        detailed
+        toolName="Read"
+        input={{ file_path: '/repo/desktop/src/components/chat/ActivityGroup.tsx', offset: 100, limit: 80 }}
+        result={{ content: 'line1\nline2', isError: false }}
+      />,
+    )
+    expect(readRow.querySelector('[data-chat-disclosure="true"]')?.textContent).toContain(
+      'chat/ActivityGroup.tsx:100-179',
+    )
+
+    const { container: grepRow } = render(
+      <ToolCallBlock
+        chrome="row"
+        detailed
+        toolName="Grep"
+        input={{ pattern: 'ThinkingBlock', path: '/repo/desktop/src/components/chat', glob: '*.tsx' }}
+        result={{ content: 'src/a.ts:1:ThinkingBlock', isError: false }}
+      />,
+    )
+    expect(grepRow.querySelector('[data-chat-disclosure="true"]')?.textContent).toContain(
+      'ThinkingBlock · components/chat · *.tsx',
+    )
+
+    const { container: todoRow } = render(
+      <ToolCallBlock
+        chrome="row"
+        detailed
+        toolName="TodoWrite"
+        input={{
+          todos: [
+            { content: 'Add store', status: 'completed' },
+            { content: 'Wire settings UI', status: 'in_progress' },
+          ],
+        }}
+        result={{ content: 'ok', isError: false }}
+      />,
+    )
+    expect(todoRow.querySelector('[data-chat-disclosure="true"]')?.textContent).toContain(
+      '1/2 · Wire settings UI',
+    )
+  })
+
+  it('auto-expands AgentToolGroup in detailed mode so dispatched subagents are visible without clicking', () => {
+    useActivityDisplayModeStore.setState({ mode: 'detailed' })
+    const agentCall = {
+      id: 'agent-detailed-1',
+      type: 'tool_use' as const,
+      toolUseId: 'tool-agent-detailed-1',
+      toolName: 'Agent',
+      input: { description: 'Audit persistence migrations', subagent_type: 'research' },
+      timestamp: 1000,
+    }
+    render(
+      <ToolCallGroup
+        toolCalls={[agentCall]}
+        resultMap={new Map()}
+        childToolCallsByParent={new Map()}
+        agentTaskNotifications={{}}
+      />,
+    )
+
+    expect(screen.getByText('Audit persistence migrations')).toBeTruthy()
+    expect(screen.getByText('research')).toBeTruthy()
   })
 })
