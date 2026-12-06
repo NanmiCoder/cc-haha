@@ -1,5 +1,5 @@
 import { forwardRef, useState, useEffect, useMemo, useRef, type CSSProperties, type ReactNode } from 'react'
-import { AppWindow, Brain, ChevronDown, FolderInput, Palette, RotateCw, Volume2 } from 'lucide-react'
+import { AppWindow, Brain, ChevronDown, FolderInput, Palette, PanelLeft, PanelRight, RotateCw, Volume2 } from 'lucide-react'
 import {
   useSettingsStore,
   UI_ZOOM_DEFAULT,
@@ -36,7 +36,7 @@ import { isDarkThemeMode, isLightThemeMode, isMaxConcurrentSubagents } from '../
 import type { ThemeMode, NetworkProxyMode, WebSearchMode, AppMode, ChatSendBehavior, OutputStyleSource, ReasoningEffortLevel } from '../../types/settings'
 import type { Locale } from '../../i18n'
 import { useSessionStore } from '../../stores/sessionStore'
-import { useUIStore } from '../../stores/uiStore'
+import { useUIStore, type SidebarPosition } from '../../stores/uiStore'
 import { useCustomThemeStore } from '../../stores/customThemeStore'
 import { CustomThemeGallery } from '../../features/themeDiy/CustomThemeGallery'
 import { useOpenTargetStore } from '../../stores/openTargetStore'
@@ -162,6 +162,8 @@ export function GeneralSettings() {
   const lightTheme = useUIStore((s) => s.lightTheme)
   const darkTheme = useUIStore((s) => s.darkTheme)
   const setFollowSystemTheme = useUIStore((s) => s.setFollowSystemTheme)
+  const sidebarPosition = useUIStore((s) => s.sidebarPosition)
+  const setSidebarPosition = useUIStore((s) => s.setSidebarPosition)
   const completionSoundEnabled = useCompletionSoundStore((s) => s.enabled)
   const setCompletionSoundEnabled = useCompletionSoundStore((s) => s.setEnabled)
   const customThemeState = useCustomThemeStore((s) => s.state)
@@ -1057,6 +1059,32 @@ export function GeneralSettings() {
               useCustomThemeStore.getState().syncAppliedOverlay()
             }}
           />
+          {!isTouchH5Document() && (
+            <SettingsRow
+              title={t('settings.general.appearance.sidebarPosition')}
+              description={t('settings.general.appearance.sidebarPositionHint')}
+              data-testid="sidebar-position-setting"
+            >
+              <SegmentedControl<SidebarPosition>
+                label={t('settings.general.appearance.sidebarPosition')}
+                size="sm"
+                value={sidebarPosition}
+                onChange={setSidebarPosition}
+                items={[
+                  {
+                    value: 'left',
+                    label: t('settings.general.appearance.sidebarPositionLeft'),
+                    icon: <PanelLeft size={13} strokeWidth={1.75} aria-hidden="true" />,
+                  },
+                  {
+                    value: 'right',
+                    label: t('settings.general.appearance.sidebarPositionRight'),
+                    icon: <PanelRight size={13} strokeWidth={1.75} aria-hidden="true" />,
+                  },
+                ]}
+              />
+            </SettingsRow>
+          )}
         </SettingsGroup>
       </SettingsSection>
 

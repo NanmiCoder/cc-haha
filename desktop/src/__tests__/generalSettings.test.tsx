@@ -439,6 +439,7 @@ describe('Settings > General tab', () => {
       // the follow-the-system cases turn it back on.
       followSystemTheme: false,
       lightTheme: 'white',
+      sidebarPosition: 'left',
     })
     useUpdateStore.setState({
       status: 'idle',
@@ -561,6 +562,37 @@ describe('Settings > General tab', () => {
     fireEvent.click(followSwitch)
 
     expect(useUIStore.getState().followSystemTheme).toBe(true)
+  })
+
+  it('lets desktop users switch primary sidebar position between left and right and hides it on touch H5', () => {
+    render(<Settings />)
+
+    fireEvent.click(screen.getByText('General'))
+
+    const row = screen.getByTestId('sidebar-position-setting')
+    const leftOption = within(row).getByRole('radio', { name: 'Left' })
+    const rightOption = within(row).getByRole('radio', { name: 'Right' })
+    expect(leftOption).toHaveAttribute('aria-checked', 'true')
+    expect(rightOption).toHaveAttribute('aria-checked', 'false')
+
+    fireEvent.click(rightOption)
+    expect(useUIStore.getState().sidebarPosition).toBe('right')
+    expect(window.localStorage.getItem('cc-haha-sidebar-position')).toBe('right')
+    expect(rightOption).toHaveAttribute('aria-checked', 'true')
+
+    fireEvent.click(leftOption)
+    expect(useUIStore.getState().sidebarPosition).toBe('left')
+    expect(window.localStorage.getItem('cc-haha-sidebar-position')).toBe('left')
+
+    cleanup()
+    document.documentElement.setAttribute('data-touch-h5', 'true')
+    try {
+      render(<Settings />)
+      expect(screen.getByRole('heading', { name: 'General' })).toBeInTheDocument()
+      expect(screen.queryByTestId('sidebar-position-setting')).not.toBeInTheDocument()
+    } finally {
+      document.documentElement.removeAttribute('data-touch-h5')
+    }
   })
 
   it('splits the picker into one row per ground while following the system', () => {
