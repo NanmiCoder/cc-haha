@@ -3937,6 +3937,18 @@ describe('EmptySession', () => {
     await waitFor(() => {
       expect(getComposerText()).toBe('fix login form')
     })
+
+    // Pressing Escape while a draft optimization is in flight cancels it.
+    let signalRef: AbortSignal | undefined
+    mocks.optimizeDraftPrompt.mockImplementationOnce((_body, signal) => {
+      signalRef = signal
+      return new Promise(() => {})
+    })
+    fireEvent.click(screen.getByTestId('prompt-optimize-button'))
+    await screen.findByRole('button', { name: 'Cancel prompt optimization' })
+    fireEvent.keyDown(getComposerElement(), { key: 'Escape' })
+    expect(signalRef?.aborted).toBe(true)
+    expect(mocks.cancelOptimizeDraftPrompt).toHaveBeenCalledWith(expect.any(String))
   })
 
   it('hides the prompt optimization button when Antigravity engine is selected on a draft session', () => {

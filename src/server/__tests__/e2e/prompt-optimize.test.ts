@@ -353,13 +353,65 @@ test('draft prompt optimize route works without creating sessions for saved prov
       optimizedPrompt: 'Optimized: draft via claude official (main idle)',
     })
 
-    // 6. Invalid input returns 400.
+    // 5b. Cancelling an in-flight ephemeral Claude Official optimization aborts cleanly.
+    const slowClaudeReqId = crypto.randomUUID()
+    const slowClaudePending = fetch(`${base}/api/prompt-optimize`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        requestId: slowClaudeReqId,
+        prompt: 'MOCK_SLOW cancel ephemeral claude',
+        workDir,
+        providerId: null,
+      }),
+    })
+    await Bun.sleep(150)
+    const slowClaudeCancel = await fetch(`${base}/api/prompt-optimize/${slowClaudeReqId}`, {
+      method: 'DELETE',
+    })
+    expect(slowClaudeCancel.status).toBe(200)
+    expect(await slowClaudeCancel.json()).toEqual({
+      requestId: slowClaudeReqId,
+      cancelled: true,
+    })
+    expect((await slowClaudePending).status).toBe(499)
+
+    // 5c. Without Claude OAuth login, explicit providerId: null returns 401.
+    await hahaOAuthService.deleteTokens()
+    const unauthClaudeResp = await fetch(`${base}/api/prompt-optimize`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        requestId: crypto.randomUUID(),
+        prompt: 'draft without claude login',
+        workDir,
+        providerId: null,
+      }),
+    })
+    expect(unauthClaudeResp.status).toBe(401)
+
+    // 6. Invalid input, bad UUID, extra route segments, and unsupported methods return 400/404/405.
     const invalid = await fetch(`${base}/api/prompt-optimize`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ requestId: crypto.randomUUID(), prompt: '   ' }),
     })
     expect(invalid.status).toBe(400)
+
+    const badDelete = await fetch(`${base}/api/prompt-optimize/not-a-uuid`, {
+      method: 'DELETE',
+    })
+    expect(badDelete.status).toBe(400)
+
+    const tooDeep = await fetch(`${base}/api/prompt-optimize/${crypto.randomUUID()}/extra`, {
+      method: 'DELETE',
+    })
+    expect(tooDeep.status).toBe(404)
+
+    const unsupportedMethod = await fetch(`${base}/api/prompt-optimize`, {
+      method: 'GET',
+    })
+    expect(unsupportedMethod.status).toBe(405)
 
     // 7. No persisted session was ever created by draft optimization.
     const listResp = await fetch(`${base}/api/sessions`)
