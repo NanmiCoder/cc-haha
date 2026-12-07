@@ -375,7 +375,15 @@ export function PublicAccessSettings() {
         )}
         <SettingsBlock className="space-y-2">
           <p className="text-xs leading-5 text-[var(--color-text-secondary)]">{t('publicAccess.proxyHint')}</p>
-          <Button size="base" variant="link" onClick={() => useUIStore.getState().setActiveSettingsTab('general')}>{t('publicAccess.proxySettings')}</Button>
+          <Button
+            size="base"
+            variant="link"
+            onClick={() => {
+              const ui = useUIStore.getState()
+              ui.setPendingGeneralSettingsCategory('network')
+              ui.setActiveSettingsTab('general')
+            }}
+          >{t('publicAccess.proxySettings')}</Button>
           <details className="text-xs text-[var(--color-text-secondary)]">
             <summary className="cursor-pointer">{t('publicAccess.privacyTitle')}</summary>
             <p className="mt-2 whitespace-pre-line leading-6 text-[var(--color-text-tertiary)]">{privacy}</p>

@@ -1,4 +1,4 @@
-import { useId } from 'react'
+import { useId, type ReactNode } from 'react'
 import { Button } from '@/components/ui/Button'
 import { SegmentedControl } from '@/components/ui/SegmentedControl'
 import {
@@ -20,7 +20,7 @@ import {
   useSelectionMenuPlacementStore,
 } from '@/stores/selectionMenuPlacementStore'
 
-export function ChatAppearanceSettings() {
+export function ChatAppearanceSettings({ titleBadge }: { titleBadge?: ReactNode } = {}) {
   const t = useTranslation()
   const { appearance, setAppearance, resetAppearance } = useChatAppearanceStore()
   const { placement, setPlacement } = useSelectionMenuPlacementStore()
@@ -30,7 +30,7 @@ export function ChatAppearanceSettings() {
 
   return (
     <SettingsSection
-      title={t('settings.chatAppearance.title')}
+      title={titleBadge ? <span className="inline-flex flex-wrap items-center gap-1.5"><span>{t('settings.chatAppearance.title')}</span>{titleBadge}</span> : t('settings.chatAppearance.title')}
       description={t('settings.chatAppearance.description')}
       action={(
         <Button size="sm" variant="ghost" onClick={resetAppearance}>

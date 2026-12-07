@@ -61,6 +61,7 @@ describe('General settings file link default open mode', () => {
   it('renders even when no editors are detected, defaults to workspace preview, and persists changes', () => {
     useOpenTargetStore.setState({ editorTargetId: 'vscode' })
     render(<GeneralSettings />)
+    fireEvent.click(screen.getByRole('tab', { name: '语言与工作流' }))
 
     const trigger = screen.getByRole('button', { name: '文件链接默认打开方式' })
     expect(trigger).toHaveTextContent('应用内工作台预览')
@@ -91,6 +92,7 @@ describe('General settings file link default open mode', () => {
   it('is hidden on touch H5 layouts', () => {
     document.documentElement.dataset.touchH5 = '1'
     render(<GeneralSettings />)
+    fireEvent.click(screen.getByRole('tab', { name: '语言与工作流' }))
 
     expect(screen.queryByRole('button', { name: '文件链接默认打开方式' })).not.toBeInTheDocument()
   })
@@ -115,6 +117,7 @@ describe('General settings file link default open mode', () => {
       </>,
     )
 
+    fireEvent.click(screen.getByRole('tab', { name: '语言与工作流' }))
     // Choose system default app in Settings, then left-click the file card.
     const trigger = screen.getByRole('button', { name: '文件链接默认打开方式' })
     fireEvent.click(trigger)

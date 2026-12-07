@@ -8,6 +8,14 @@ import { useSettingsStore } from '@/stores/settingsStore'
 import { GeneralSettings } from './GeneralSettings'
 
 function controls() {
+  const agentTab = screen.getByRole('tab', { name: 'Agent 行为' })
+  if (agentTab.getAttribute('aria-selected') !== 'true') {
+    fireEvent.click(agentTab)
+  }
+  const advancedToggle = screen.getByRole('button', { name: '高级与实验性调优' })
+  if (advancedToggle.getAttribute('aria-expanded') !== 'true') {
+    fireEvent.click(advancedToggle)
+  }
   const input = screen.getByRole('textbox', { name: '普通 SubAgent 并发上限' })
   const row = input.closest('[data-testid="subagent-concurrency-setting"]') as HTMLElement
   return { input, save: within(row).getByRole('button', { name: '保存' }) }

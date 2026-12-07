@@ -232,7 +232,11 @@ export function VoiceModelList({ catalog }: { catalog: VoiceCatalog }) {
                   <button
                     type="button"
                     className="font-medium text-[var(--color-text-accent)] hover:underline"
-                    onClick={() => useUIStore.getState().setActiveSettingsTab('general')}
+                    onClick={() => {
+                      const ui = useUIStore.getState()
+                      ui.setPendingGeneralSettingsCategory('network')
+                      ui.setActiveSettingsTab('general')
+                    }}
                   >
                     {t('voice.settings.downloadSource.changeProxy')}
                   </button>
