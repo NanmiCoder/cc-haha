@@ -565,13 +565,14 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     [],
   )
   const promptOptimize = usePromptOptimize({
-    sessionId: !isMemberSession ? (activeTabId ?? null) : null,
-    disabled: composerDisabled || dictationLive || (showLaunchControls && !launchReady),
+    sessionId: !isMemberSession && !isAntigravity ? (activeTabId ?? null) : null,
+    disabled: composerDisabled || dictationLive || isAntigravity || (showLaunchControls && !launchReady),
     getDraft: getPromptOptimizeDraft,
     applyDraft: applyOptimizedDraft,
   })
   const canOptimizePrompt =
     !isMemberSession &&
+    !isAntigravity &&
     Boolean(activeTabId) &&
     !composerDisabled &&
     !dictationLive &&
@@ -2508,7 +2509,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
                 />
               )}
               <VoiceInputButton dictation={dictation} blocked={composerDisabled} mobile={isMobileComposer} />
-              {!isMemberSession && activeTabId && (
+              {!isMemberSession && !isAntigravity && activeTabId && (
                 <PromptOptimizeButton
                   controller={promptOptimize}
                   canOptimize={canOptimizePrompt}
