@@ -366,22 +366,29 @@ export function GeneralSettings({ initialCategory = 'appearance' }: { initialCat
     scrollSettingsContainerToTop()
   }, [pendingGeneralSettingsCategory, scrollSettingsContainerToTop, setPendingGeneralSettingsCategory])
 
-  useEffect(() => {
-    if (migrationRunning) {
+  const handleMigrationBusyChange = useCallback((busy: boolean) => {
+    setMigrationRunning(busy)
+    if (busy) {
       setActiveCategory('network')
       setStorageDrawerOpen(true)
     }
-  }, [migrationRunning])
+  }, [])
 
-  const migrationNeedsAttention = migrationStatus.hasError
-    || migrationStatus.stage === 'failed'
-    || migrationStatus.stage === 'completed'
+  const handleMigrationStatusChange = useCallback(
+    (info: { stage: MigrationStatus['stage'] | null; hasError: boolean }) => {
+      setMigrationStatus(info)
+      if (info.hasError || info.stage === 'failed' || info.stage === 'completed') {
+        setStorageDrawerOpen(true)
+      }
+    },
+    [],
+  )
 
   useEffect(() => {
-    if (appModeRequiresRestart || modeError || migrationNeedsAttention) {
+    if (appModeRequiresRestart || modeError) {
       setStorageDrawerOpen(true)
     }
-  }, [appModeRequiresRestart, migrationNeedsAttention, modeError])
+  }, [appModeRequiresRestart, modeError])
 
   useEffect(() => {
     setPortableDirDraft(appMode.portableDir ?? '')
@@ -2657,8 +2664,8 @@ export function GeneralSettings({ initialCategory = 'appearance' }: { initialCat
           <DataMigrationSettings
             environmentControlled={isEnvironmentConfigDir}
             disabled={modeActionRunning || appModeRequiresRestart}
-            onBusyChange={setMigrationRunning}
-            onStatusChange={setMigrationStatus}
+            onBusyChange={handleMigrationBusyChange}
+            onStatusChange={handleMigrationStatusChange}
           />
         </GeneralSettingsCollapsibleCard>
         </div>

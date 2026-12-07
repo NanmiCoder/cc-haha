@@ -1119,11 +1119,13 @@ describe('Settings > General tab', () => {
     // The child's status render precedes its effect that reports the busy state
     // to General settings; observe the completed parent update as well.
     await waitFor(() => {
-      expect(screen.getByRole('button', { name: /Use system directory/ })).toBeDisabled()
-      expect(screen.getByLabelText('Custom data directory')).toBeDisabled()
-      expect(screen.getByRole('button', { name: 'Choose Folder' })).toBeDisabled()
-      expect(screen.getByRole('button', { name: 'Use This Folder and Restart' })).toBeDisabled()
+      expect(screen.getByTestId('general-tab-network')).toHaveAttribute('aria-selected', 'true')
+      expect(screen.getByTestId('general-storage-drawer').querySelector('button[aria-expanded="true"]')).toBeTruthy()
     })
+    expect(screen.getByRole('button', { name: /Use system directory/ })).toBeDisabled()
+    expect(screen.getByLabelText('Custom data directory')).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Choose Folder' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Use This Folder and Restart' })).toBeDisabled()
     expect(useSettingsStore.getState().setAppMode).not.toHaveBeenCalled()
   })
 
