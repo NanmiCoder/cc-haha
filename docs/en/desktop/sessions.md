@@ -137,6 +137,7 @@ With Agent Trace enabled in **Settings → General**, assistant lines also get a
 - **Context usage ring** — the small ring shows how much of the context window is used; hover it for used, free, and window size. When it fills up, run `/compact`.
 - **Model and effort** — switch models at any time. Effort has five levels — low, medium, high, xhigh, max — and models that don't support a level ignore it.
 - **Location** — shows the current project and branch. In a Git project you can switch branches here, or turn on **Isolated worktree** to keep an experiment off your main branch. See [Workspace](./workspace.md).
+- **Annotating chat text** — select text in any user or assistant message, in the main chat or a side chat, and the floating menu offers **Add to chat**, **Annotate**, and **Ask in side chat**. **Annotate** opens a small card beside the selection for what is wrong or what should change; the note is required, `Ctrl/Cmd+Enter` adds it, and Esc cancels. The annotated quote and note join the composer's references and travel with your next prompt as a comment on the quoted chat text. While the reference is pending the quoted text stays lightly highlighted—sending or removing it clears the highlight—and pending annotations can be edited from their card in the composer, while sent history is read-only.
 
 Enter sends and Shift+Enter inserts a newline by default; **Settings → General** can swap that to `Ctrl/Cmd+Enter`. `⌘.` stops the current generation.
 

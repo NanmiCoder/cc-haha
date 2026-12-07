@@ -142,6 +142,61 @@ describe('workspaceChatContextStore', () => {
     expect(prompt).not.toContain('Referenced workspace context:')
   })
 
+  it('carries a chat annotation note into the prompt as a comment above the quote', () => {
+    const prompt = formatWorkspaceReferencePrompt([
+      {
+        id: 'chat-ref-note',
+        kind: 'chat-selection',
+        path: 'chat://assistant/assistant-1',
+        name: 'Assistant message',
+        messageId: 'assistant-1',
+        sourceRole: 'assistant',
+        quote: 'Use the workspace panel selection menu.',
+        note: 'This still points at the old menu.',
+      },
+    ])
+
+    expect(prompt).toContain('Referenced chat context:')
+    expect(prompt).toContain('Assistant message:\nComment: This still points at the old menu.')
+    expect(prompt).toContain('```\nUse the workspace panel selection menu.\n```')
+  })
+
+  it('does not emit a comment line for a chat selection without a note', () => {
+    const prompt = formatWorkspaceReferencePrompt([
+      {
+        id: 'chat-ref-plain',
+        kind: 'chat-selection',
+        path: 'chat://user/user-1',
+        name: 'User message',
+        messageId: 'user-1',
+        sourceRole: 'user',
+        quote: 'Plain quote.',
+      },
+    ])
+
+    expect(prompt).toContain('User message:')
+    expect(prompt).not.toContain('Comment:')
+  })
+
+  it('preserves a multi-line chat annotation note', () => {
+    const note = 'First concern.\nSecond concern, with detail.'
+    const prompt = formatWorkspaceReferencePrompt([
+      {
+        id: 'chat-ref-multiline',
+        kind: 'chat-selection',
+        path: 'chat://assistant/assistant-2',
+        name: 'Assistant message',
+        messageId: 'assistant-2',
+        sourceRole: 'assistant',
+        quote: 'A quoted answer.',
+        note,
+      },
+    ])
+
+    expect(prompt).toContain(`Comment: ${note}`)
+    expect(prompt).toContain('```\nA quoted answer.\n```')
+  })
+
   it('does not add prompt text for plain file attachments', () => {
     const prompt = formatWorkspaceReferencePrompt([
       {
@@ -154,5 +209,69 @@ describe('workspaceChatContextStore', () => {
     ])
 
     expect(prompt).toBe('')
+  })
+
+  it('updates a chat annotation in place by id without duplicating or touching siblings', () => {
+    const store = useWorkspaceChatContextStore.getState()
+    store.addReference('session-update', {
+      id: 'chat-ref-a',
+      kind: 'chat-selection',
+      path: 'chat://assistant/assistant-1',
+      name: 'Assistant message',
+      messageId: 'assistant-1',
+      sourceRole: 'assistant',
+      quote: 'First quoted answer.',
+      note: 'Old first note',
+    })
+    store.addReference('session-update', {
+      id: 'chat-ref-b',
+      kind: 'chat-selection',
+      path: 'chat://assistant/assistant-2',
+      name: 'Assistant message',
+      messageId: 'assistant-2',
+      sourceRole: 'assistant',
+      quote: 'Second quoted answer.',
+      note: 'Second note',
+    })
+
+    store.updateReference('session-update', 'chat-ref-a', { note: 'Revised first note' })
+
+    const references = useWorkspaceChatContextStore.getState().referencesBySession['session-update'] ?? []
+    expect(references).toHaveLength(2)
+    expect(references[0]).toMatchObject({
+      id: 'chat-ref-a',
+      quote: 'First quoted answer.',
+      messageId: 'assistant-1',
+      sourceRole: 'assistant',
+      note: 'Revised first note',
+    })
+    expect(references[1]).toMatchObject({
+      id: 'chat-ref-b',
+      quote: 'Second quoted answer.',
+      note: 'Second note',
+    })
+    const prompt = formatWorkspaceReferencePrompt(references)
+    expect(prompt).toContain('Comment: Revised first note')
+    expect(prompt).not.toContain('Old first note')
+  })
+
+  it('leaves references untouched when updating an unknown id', () => {
+    const store = useWorkspaceChatContextStore.getState()
+    store.addReference('session-missing-update', {
+      id: 'chat-ref-a',
+      kind: 'chat-selection',
+      path: 'chat://user/user-1',
+      name: 'User message',
+      messageId: 'user-1',
+      sourceRole: 'user',
+      quote: 'Quoted question.',
+      note: 'Original note',
+    })
+
+    store.updateReference('session-missing-update', 'chat-ref-missing', { note: 'Should not apply' })
+
+    const references = useWorkspaceChatContextStore.getState().referencesBySession['session-missing-update'] ?? []
+    expect(references).toHaveLength(1)
+    expect(references[0]).toMatchObject({ id: 'chat-ref-a', note: 'Original note' })
   })
 })

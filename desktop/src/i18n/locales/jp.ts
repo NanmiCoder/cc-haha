@@ -244,7 +244,6 @@ export const jp: Record<TranslationKey, string> = {
   'sideChat.closeTitle': 'サイドチャットを閉じますか？',
   'sideChat.closeBody': 'この一時的な会話は削除され、実行中の応答も停止します。',
   'sideChat.emptyDescription': 'この一時的な会話はタブを閉じるかアプリを終了すると消去されます。',
-  'chat.selectedText': '選択したテキスト',
   'chat.magpieUnreachable': 'この会話はこのコンピューターの Magpie を使っていますが、応答がありません。Magpie が閉じている可能性があります。開いてからもう一度送信してください。',
   'sideChat.title': 'サイドチャット',
   'chat.askSelectionInSideChat': 'サイドチャットで質問',
@@ -1286,6 +1285,7 @@ export const jp: Record<TranslationKey, string> = {
   'attachments.nextImage': '次の画像',
   'attachments.selectionNote': '選択範囲のメモ：{note}',
   'attachments.openFailed': '{name} を開けませんでした。ファイルが移動または削除された可能性があります。',
+  'attachments.editAnnotation': '「{name}」の注釈を編集',
 
   // ─── Status Bar ──────────────────────────────────────
   'status.connected': '接続済み',
@@ -3439,6 +3439,11 @@ export const jp: Record<TranslationKey, string> = {
   'chat.workspaceReferencesOnly': 'ワークスペース参照を {count} 件追加しました',
   'chat.contextReferencesOnly': '参照を {count} 件追加しました',
   'chat.addSelectionToChat': 'チャットに追加',
+  'chat.annotateSelection': '注釈',
+  'chat.annotationTitle': '選択テキストに注釈',
+  'chat.annotationPlaceholder': 'このテキストの問題点や修正案を入力…',
+  'chat.annotationSubmit': '追加',
+  'chat.annotationSave': '注釈を保存',
   'chat.imageLoadFailed': '画像を読み込めません',
   'chat.imageLoadFailedHint': 'ファイルが破損しているか、ローカルサーバーが応答しませんでした。',
   'chat.imageCountOne': '画像 {count} 枚',

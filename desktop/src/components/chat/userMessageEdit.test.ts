@@ -96,6 +96,33 @@ describe('createUserMessageEditDraft', () => {
     expect(draft.attachments).toEqual([])
   })
 
+  it('keeps annotation comment lines in a chat context block through edit and resend', () => {
+    const chatBlock = [
+      'Referenced chat context:',
+      'Assistant message:',
+      'Comment: please tighten this wording',
+      '```',
+      'use a mutex',
+      '```',
+    ].join('\n')
+    const draft = createUserMessageEditDraft({
+      content: 'Why?',
+      modelContent: `${chatBlock}\n\nWhy?`,
+      attachments: [{
+        type: 'file',
+        name: 'Assistant message',
+        referenceKind: 'chat-selection',
+        quote: 'use a mutex',
+        note: 'please tighten this wording',
+      }],
+    })
+
+    expect(draft.text).toBe(`${chatBlock}\n\nWhy?`)
+    expect(draft.attachments).toEqual([])
+    const payload = buildUserMessageResendPayload(draft, labels)!
+    expect(payload.content).toBe(`${chatBlock}\n\nWhy?`)
+  })
+
   it.each([false, true])('preserves distinct suffix paths from composer references (loaded: %s)', (loaded) => {
     const reference: WorkspaceChatReference = {
       id: 'root-selection', kind: 'code-selection', name: 'config.ts',

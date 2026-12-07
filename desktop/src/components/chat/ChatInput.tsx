@@ -25,6 +25,7 @@ import { SETTINGS_TAB_ID, useTabStore } from '../../stores/tabStore'
 import { useUIStore } from '../../stores/uiStore'
 import { useSessionStore } from '../../stores/sessionStore'
 import { DRAFT_RUNTIME_SELECTION_KEY, useSessionRuntimeStore } from '../../stores/sessionRuntimeStore'
+import { useChatAnnotationStore } from '../../stores/chatAnnotationStore'
 import { useTeamStore } from '../../stores/teamStore'
 import { teamRuntimeControlKey, teamRuntimeScope, useTeamRuntimeControlStore } from '@/stores/teamRuntimeControlStore'
 import { useSettingsStore } from '../../stores/settingsStore'
@@ -52,7 +53,7 @@ import {
   ANTIGRAVITY_HOST_UI_SLASH_COMMANDS,
 } from '@/constants/antigravityAcp'
 import { memberHitContextLimit } from '@/components/agentTeams/agentTeamsModel'
-import { AttachmentGallery } from './AttachmentGallery'
+import { AttachmentGallery, type AttachmentPreview } from './AttachmentGallery'
 import { ComposerDropOverlay } from './ComposerDropOverlay'
 import { RepositoryLaunchControls, type RepositoryLaunchControlsHandle } from '@/components/chat/RepositoryLaunchControls'
 import { ComposerReferenceMenu, type ComposerReferenceMenuHandle } from './ComposerReferenceMenu'
@@ -282,6 +283,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     stopGeneration,
     clearComposerPrefill,
     clearComposerInsertion,
+    clearComposerFocus,
     queueUserMessage,
     updateQueuedUserMessage,
     removeQueuedUserMessage,
@@ -293,6 +295,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     stopGeneration: s.stopGeneration,
     clearComposerPrefill: s.clearComposerPrefill,
     clearComposerInsertion: s.clearComposerInsertion,
+    clearComposerFocus: s.clearComposerFocus,
     queueUserMessage: s.queueUserMessage,
     updateQueuedUserMessage: s.updateQueuedUserMessage,
     removeQueuedUserMessage: s.removeQueuedUserMessage,
@@ -323,6 +326,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   const slashCommands = sessionState?.slashCommands ?? []
   const composerPrefill = sessionState?.composerPrefill ?? null
   const composerInsertion = sessionState?.composerInsertion ?? null
+  const composerFocusRequest = sessionState?.composerFocusRequest ?? null
   const queuedUserMessages = sessionState?.queuedUserMessages ?? []
   const promptSuggestion = sessionState?.promptSuggestion ?? null
   const nextPromptSuggestionsEnabled = useSettingsStore((state) => state.nextPromptSuggestionsEnabled)
@@ -849,6 +853,15 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     promptHistory.resetHistory,
     setComposerInput,
   ])
+
+  // A focus-only request (no text) — e.g. after confirming a chat annotation.
+  // Cleared once honoured so a remount does not steal focus again; if this
+  // composer is hidden, the request stays pending until it is visible.
+  useEffect(() => {
+    if (composerFocusRequest == null || !activeTabId || !visible) return
+    clearComposerFocus(activeTabId, composerFocusRequest)
+    requestAnimationFrame(() => composerRef.current?.focus())
+  }, [activeTabId, clearComposerFocus, composerFocusRequest, visible])
 
   useEffect(() => {
     if (!visible || !activeTabId || isMemberSession) return
@@ -1798,6 +1811,30 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     if (activeTabId) removeWorkspaceReference(activeTabId, id)
   }
 
+  // Pending annotated chat-selection cards open the shared floating card in
+  // edit mode, anchored beside the card. The attachment only carries display
+  // fields, so look the source reference up by id for role/message identity.
+  const openAnnotationEditor = useCallback((attachment: AttachmentPreview, anchorRect: DOMRect) => {
+    if (!activeTabId) return
+    const reference = workspaceReferences.find((item) => item.id === attachment.id)
+    if (!reference || reference.kind !== 'chat-selection') return
+    const margin = 12
+    const viewportWidth = window.innerWidth || document.documentElement.clientWidth
+    const viewportHeight = window.innerHeight || document.documentElement.clientHeight
+    const x = Math.max(margin, Math.min(anchorRect.right + 8, viewportWidth - 360 - margin))
+    const y = Math.max(margin, Math.min(anchorRect.top, viewportHeight - 220 - margin))
+    useChatAnnotationStore.getState().openEdit({
+      sessionId: activeTabId,
+      quote: reference.quote ?? '',
+      x,
+      y,
+      sourceRole: reference.sourceRole ?? 'assistant',
+      messageId: reference.messageId ?? '',
+      referenceId: reference.id,
+      note: reference.note ?? '',
+    })
+  }, [activeTabId, workspaceReferences])
+
   const startEditingQueuedMessage = (messageId: string, content: string) => {
     setEditingQueuedMessageId(messageId)
     setEditingQueuedMessageText(content)
@@ -2242,7 +2279,12 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
 
           {composerAttachments.length > 0 && (
             <div className="px-2 pt-2">
-              <AttachmentGallery attachments={composerAttachments} variant="composer" onRemove={removeAttachment} />
+              <AttachmentGallery
+                attachments={composerAttachments}
+                variant="composer"
+                onRemove={removeAttachment}
+                onEditAnnotation={openAnnotationEditor}
+              />
             </div>
           )}
 

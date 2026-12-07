@@ -176,6 +176,7 @@ import { useSessionRuntimeStore } from '../../stores/sessionRuntimeStore'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { useTabStore } from '../../stores/tabStore'
 import { useWorkspaceChatContextStore } from '../../stores/workspaceChatContextStore'
+import { useChatAnnotationStore } from '../../stores/chatAnnotationStore'
 import { useWorkflowStore } from '../../stores/workflowStore'
 import { workflowsApi } from '../../api/workflows'
 import { computerUseApi } from '../../api/computerUse'
@@ -513,6 +514,35 @@ describe('ChatInput file mentions', () => {
       expect(useWorkspaceChatContextStore.getState().referencesBySession[sessionId]).toEqual([])
     })
     expect(screen.queryByTestId('diff-comment-card')).not.toBeInTheDocument()
+  })
+
+  it('opens the shared annotation card in edit mode from a pending annotated reference', () => {
+    useChatAnnotationStore.setState({ target: null })
+    act(() => {
+      useWorkspaceChatContextStore.getState().addReference(sessionId, {
+        id: 'chat-annotation-ref',
+        kind: 'chat-selection',
+        path: 'chat://assistant/existing',
+        name: 'Assistant message',
+        quote: 'Quoted reply text',
+        note: 'Fix the wording',
+        sourceRole: 'assistant',
+        messageId: 'existing',
+      })
+    })
+
+    render(<ChatInput compact />)
+    fireEvent.click(screen.getByRole('button', { name: 'Edit annotation for Assistant message' }))
+
+    expect(useChatAnnotationStore.getState().target).toMatchObject({
+      mode: 'edit',
+      sessionId,
+      referenceId: 'chat-annotation-ref',
+      note: 'Fix the wording',
+      quote: 'Quoted reply text',
+      sourceRole: 'assistant',
+      messageId: 'existing',
+    })
   })
 
   it('holds a long run of selected-text references in a capped tray above the editor (#1838)', () => {
@@ -3523,6 +3553,22 @@ describe('ChatInput file mentions', () => {
       modelContent: '@"/repo/src/App.tsx" 请看 @"src/App.tsx" 实现',
       attachments: [{ name: 'App.tsx', path: 'src/App.tsx' }],
     })
+  })
+
+  it('takes focus on a focus-only request without typing anything', async () => {
+    render(<ChatInput compact />)
+    // The composer autofocuses on mount; drop focus to prove the request moves it.
+    act(() => getComposerElement().blur())
+    expect(getComposerElement()).not.toHaveFocus()
+
+    act(() => {
+      useChatStore.getState().requestComposerFocus(sessionId)
+    })
+
+    await waitFor(() => expect(getComposerElement()).toHaveFocus())
+    expect(getComposerText()).toBe('')
+    // Consumed, so a later remount does not steal focus again.
+    expect(useChatStore.getState().sessions[sessionId]?.composerFocusRequest).toBeNull()
   })
 
   it('inserts a selected @ directory as an inline mention pill and sends its absolute path', async () => {

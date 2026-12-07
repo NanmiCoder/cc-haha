@@ -243,7 +243,6 @@ export const en = {
   'sideChat.closeTitle': 'Close side chat?',
   'sideChat.closeBody': 'This temporary conversation will be deleted and any running response will stop.',
   'sideChat.emptyDescription': 'This temporary conversation is cleared when you close its tab or quit the app.',
-  'chat.selectedText': 'Selected text',
   'chat.magpieUnreachable': 'This conversation runs on Magpie on this computer, which isn\'t answering. Magpie may be closed; open it and send again.',
   'sideChat.title': 'Side chat',
   'chat.askSelectionInSideChat': 'Ask in side chat',
@@ -1285,6 +1284,7 @@ export const en = {
   'attachments.nextImage': 'Next image',
   'attachments.selectionNote': 'Selection note: {note}',
   'attachments.openFailed': 'Could not open {name}. The file may have been moved or deleted.',
+  'attachments.editAnnotation': 'Edit annotation for {name}',
 
   // ─── Status Bar ──────────────────────────────────────
   'status.connected': 'Connected',
@@ -3438,6 +3438,11 @@ Row 9, all 8 cells: continuing from straight down, turning left through lower-le
   'chat.workspaceReferencesOnly': 'Added {count} workspace references',
   'chat.contextReferencesOnly': 'Added {count} references',
   'chat.addSelectionToChat': 'Add to chat',
+  'chat.annotateSelection': 'Annotate',
+  'chat.annotationTitle': 'Annotate selection',
+  'chat.annotationPlaceholder': 'What should change or what is wrong with this text?',
+  'chat.annotationSubmit': 'Add',
+  'chat.annotationSave': 'Save annotation',
   'chat.imageLoadFailed': 'Unable to load image',
   'chat.imageLoadFailedHint': 'The file may be damaged, or the local server did not respond.',
   'chat.imageCountOne': '{count} image',

@@ -15,6 +15,7 @@ import {
   shouldVirtualizeRenderItems,
   trailingStreamingRailPosition,
 } from './MessageList'
+import { CHAT_ANNOTATION_HIGHLIGHT } from './chatAnnotationHighlights'
 import type { ConversationNavigationItem } from './ConversationNavigator'
 import {
   dropSession,
@@ -33,6 +34,7 @@ import { resetWorkspaceFileStatsForTests } from '../../lib/workspaceFileStats'
 import { mapHistoryMessagesToUiMessages, reconstructRunActivityFromTranscript, useChatStore } from '../../stores/chatStore'
 import { buildSessionActivityModel } from '@/components/activity/sessionActivityModel'
 import { useWorkspaceChatContextStore } from '../../stores/workspaceChatContextStore'
+import { useChatAnnotationStore } from '../../stores/chatAnnotationStore'
 import { useWorkspaceStore } from '../../stores/workspaceStore'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { initializeChatAppearance, useChatAppearanceStore } from '../../stores/chatAppearanceStore'
@@ -348,6 +350,7 @@ describe('MessageList nested tool calls', () => {
     useSelectionMenuPlacementStore.setState({ placement: DEFAULT_SELECTION_MENU_PLACEMENT })
     useActivityDisplayModeStore.setState({ mode: DEFAULT_ACTIVITY_DISPLAY_MODE })
     useWorkspaceChatContextStore.setState(useWorkspaceChatContextStore.getInitialState(), true)
+    useChatAnnotationStore.setState({ target: null })
     // The workspace panel store is a shared singleton; reset it so preview tabs opened by
     // one test (clicking a change-card row) don't dedupe/leak into the next test.
     useWorkspaceStore.setState(useWorkspaceStore.getInitialState(), true)
@@ -4178,6 +4181,323 @@ describe('MessageList nested tool calls', () => {
       },
     ])
     expect(window.getSelection()?.toString()).toBe('')
+  })
+
+  it('offers Annotate alongside the existing selection actions', async () => {
+    useChatStore.setState({
+      sessions: {
+        [ACTIVE_TAB]: makeSessionState({
+          messages: [{
+            id: 'assistant-annotate-open',
+            type: 'assistant_text',
+            content: 'Annotate this reply text.',
+            timestamp: 1,
+          }],
+        }),
+      },
+    })
+
+    render(<MessageList />)
+
+    const assistantText = screen.getByText('Annotate this reply text.')
+    await selectMessageText(assistantText, 'Annotate this reply')
+
+    expect(screen.getByRole('button', { name: 'Add to chat' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Ask in side chat' })).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Annotate' }))
+
+    const dialog = await screen.findByRole('dialog', { name: 'Annotate selection' })
+    expect(within(dialog).getByText('Annotate this reply')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: 'Add to chat' })).toBeNull()
+  })
+
+  it('adds one annotated chat reference with quote and note when submitted', async () => {
+    useChatStore.setState({
+      sessions: {
+        [ACTIVE_TAB]: makeSessionState({
+          messages: [{
+            id: 'assistant-annotate-submit',
+            type: 'assistant_text',
+            content: 'Explain the caching layer.',
+            timestamp: 1,
+          }],
+        }),
+      },
+    })
+
+    render(<MessageList />)
+
+    await selectMessageText(screen.getByText('Explain the caching layer.'), 'caching layer')
+    fireEvent.click(screen.getByRole('button', { name: 'Annotate' }))
+
+    const dialog = await screen.findByRole('dialog', { name: 'Annotate selection' })
+    const addButton = within(dialog).getByRole('button', { name: 'Add' }) as HTMLButtonElement
+    expect(addButton.disabled).toBe(true)
+
+    fireEvent.change(within(dialog).getByRole('textbox'), { target: { value: 'This needs a cache key.' } })
+    expect(addButton.disabled).toBe(false)
+    fireEvent.click(addButton)
+
+    expect(useWorkspaceChatContextStore.getState().referencesBySession[ACTIVE_TAB]).toMatchObject([
+      {
+        kind: 'chat-selection',
+        path: 'chat://assistant/assistant-annotate-submit',
+        name: 'Assistant message',
+        messageId: 'assistant-annotate-submit',
+        sourceRole: 'assistant',
+        quote: 'caching layer',
+        note: 'This needs a cache key.',
+      },
+    ])
+    expect(screen.queryByRole('dialog', { name: 'Annotate selection' })).toBeNull()
+    expect(window.getSelection()?.toString()).toBe('')
+  })
+
+  it('highlights a pending annotated selection in its source message', () => {
+    const highlights = new Map<string, { ranges: Range[] }>()
+    class TestHighlight {
+      ranges: Range[] = []
+
+      add(range: Range) {
+        this.ranges.push(range)
+      }
+    }
+    vi.stubGlobal('CSS', { highlights })
+    vi.stubGlobal('Highlight', TestHighlight)
+    useChatStore.setState({
+      sessions: {
+        [ACTIVE_TAB]: makeSessionState({
+          messages: [{
+            id: 'assistant-highlight',
+            type: 'assistant_text',
+            content: 'The caching layer needs a key.',
+            timestamp: 1,
+          }],
+        }),
+      },
+    })
+    useWorkspaceChatContextStore.getState().addReference(ACTIVE_TAB, {
+      kind: 'chat-selection',
+      path: 'chat://assistant/assistant-highlight',
+      name: 'Assistant message',
+      quote: 'caching layer',
+      note: 'Needs a cache key.',
+      sourceRole: 'assistant',
+      messageId: 'assistant-highlight',
+    })
+
+    const { container } = render(<MessageList />)
+
+    expect(container.querySelector('[data-chat-message-id="assistant-highlight"]')).toBeTruthy()
+    const ranges = highlights.get(CHAT_ANNOTATION_HIGHLIGHT)?.ranges ?? []
+    expect(ranges).toHaveLength(1)
+    expect(ranges[0]!.toString()).toBe('caching layer')
+
+    act(() => useWorkspaceChatContextStore.getState().clearReferences(ACTIVE_TAB))
+
+    expect(highlights.has(CHAT_ANNOTATION_HIGHLIGHT)).toBe(false)
+  })
+
+  it('does not highlight plain add-to-chat references without a note', () => {
+    const highlights = new Map<string, { ranges: Range[] }>()
+    class TestHighlight {
+      ranges: Range[] = []
+
+      add(range: Range) {
+        this.ranges.push(range)
+      }
+    }
+    vi.stubGlobal('CSS', { highlights })
+    vi.stubGlobal('Highlight', TestHighlight)
+    useChatStore.setState({
+      sessions: {
+        [ACTIVE_TAB]: makeSessionState({
+          messages: [{
+            id: 'assistant-plain',
+            type: 'assistant_text',
+            content: 'A plain quoted sentence.',
+            timestamp: 1,
+          }],
+        }),
+      },
+    })
+    useWorkspaceChatContextStore.getState().addReference(ACTIVE_TAB, {
+      kind: 'chat-selection',
+      path: 'chat://assistant/assistant-plain',
+      name: 'Assistant message',
+      quote: 'plain quoted sentence',
+      sourceRole: 'assistant',
+      messageId: 'assistant-plain',
+    })
+
+    render(<MessageList />)
+
+    expect(highlights.has(CHAT_ANNOTATION_HIGHLIGHT)).toBe(false)
+  })
+
+  it('closes the annotation card on Escape without writing a reference', async () => {
+    useChatStore.setState({
+      sessions: {
+        [ACTIVE_TAB]: makeSessionState({
+          messages: [{
+            id: 'assistant-annotate-escape',
+            type: 'assistant_text',
+            content: 'Escape should discard this annotation.',
+            timestamp: 1,
+          }],
+        }),
+      },
+    })
+
+    render(<MessageList />)
+
+    await selectMessageText(screen.getByText('Escape should discard this annotation.'), 'discard this annotation')
+    fireEvent.click(screen.getByRole('button', { name: 'Annotate' }))
+
+    const dialog = await screen.findByRole('dialog', { name: 'Annotate selection' })
+    const textarea = within(dialog).getByRole('textbox')
+    fireEvent.change(textarea, { target: { value: 'Discard me.' } })
+    fireEvent.keyDown(textarea, { key: 'Escape' })
+
+    expect(screen.queryByRole('dialog', { name: 'Annotate selection' })).toBeNull()
+    expect(useWorkspaceChatContextStore.getState().referencesBySession[ACTIVE_TAB] ?? []).toEqual([])
+  })
+
+  it('cancels an annotation without writing a reference', async () => {
+    useChatStore.setState({
+      sessions: {
+        [ACTIVE_TAB]: makeSessionState({
+          messages: [{
+            id: 'assistant-annotate-cancel',
+            type: 'assistant_text',
+            content: 'Cancel should discard this annotation.',
+            timestamp: 1,
+          }],
+        }),
+      },
+    })
+
+    render(<MessageList />)
+
+    await selectMessageText(screen.getByText('Cancel should discard this annotation.'), 'discard this annotation')
+    fireEvent.click(screen.getByRole('button', { name: 'Annotate' }))
+
+    const dialog = await screen.findByRole('dialog', { name: 'Annotate selection' })
+    fireEvent.change(within(dialog).getByRole('textbox'), { target: { value: 'Discard me too.' } })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }))
+
+    expect(screen.queryByRole('dialog', { name: 'Annotate selection' })).toBeNull()
+    expect(useWorkspaceChatContextStore.getState().referencesBySession[ACTIVE_TAB] ?? []).toEqual([])
+  })
+
+  it('keeps Annotate but hides side chat in a lean session', async () => {
+    useSessionStore.setState({
+      sessions: [{
+        id: ACTIVE_TAB,
+        agentProfile: 'lean',
+        title: 'Lean',
+        createdAt: '',
+        modifiedAt: '',
+        messageCount: 1,
+        projectPath: '/tmp/project',
+        workDir: '/tmp/project',
+        workDirExists: true,
+      }],
+    })
+    useChatStore.setState({
+      sessions: {
+        [ACTIVE_TAB]: makeSessionState({
+          messages: [{
+            id: 'lean-annotate',
+            type: 'assistant_text',
+            content: 'Lean sessions still support annotation.',
+            timestamp: 1,
+          }],
+        }),
+      },
+    })
+
+    render(<MessageList />)
+
+    await selectMessageText(screen.getByText('Lean sessions still support annotation.'), 'still support annotation')
+    expect(screen.getByRole('button', { name: 'Annotate' })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: 'Ask in side chat' })).toBeNull()
+  })
+
+  it('closes an annotation target owned by a session the list leaves', () => {
+    const sessionA = 'annotation-session-a'
+    const sessionB = 'annotation-session-b'
+    useTabStore.setState({
+      activeTabId: sessionA,
+      tabs: [
+        { sessionId: sessionA, title: 'A', type: 'session' as const, status: 'idle' },
+        { sessionId: sessionB, title: 'B', type: 'session' as const, status: 'idle' },
+      ],
+    })
+    useChatStore.setState({
+      sessions: {
+        [sessionA]: makeSessionState({
+          messages: [{ id: 'a-message', type: 'assistant_text', content: 'Alpha answer', timestamp: 1 }],
+        }),
+        [sessionB]: makeSessionState({
+          messages: [{ id: 'b-message', type: 'assistant_text', content: 'Beta answer', timestamp: 1 }],
+        }),
+      },
+    })
+
+    const { rerender } = render(<MessageList sessionId={sessionA} />)
+    act(() => {
+      useChatAnnotationStore.getState().openCreate({
+        sessionId: sessionA,
+        quote: 'Alpha',
+        x: 10,
+        y: 20,
+        sourceRole: 'assistant',
+        messageId: 'a-message',
+      })
+    })
+    expect(useChatAnnotationStore.getState().target?.sessionId).toBe(sessionA)
+
+    rerender(<MessageList sessionId={sessionB} />)
+
+    expect(useChatAnnotationStore.getState().target).toBeNull()
+  })
+
+  it('hides the Annotate action on a direct subagent transcript', async () => {
+    const subagentTabId = '__subagent__parent-session__annotation-tool'
+    useTabStore.setState({
+      activeTabId: subagentTabId,
+      tabs: [{
+        sessionId: subagentTabId,
+        title: 'Subagent',
+        type: 'subagent',
+        status: 'idle',
+        sourceSessionId: 'parent-session',
+        subagentToolUseId: 'annotation-tool',
+      }],
+    })
+    useChatStore.setState({
+      sessions: {
+        [subagentTabId]: makeSessionState({
+          messages: [{
+            id: 'subagent-reply',
+            type: 'assistant_text',
+            content: 'Subagent output that cannot reach the model.',
+            timestamp: 1,
+          }],
+        }),
+      },
+    })
+
+    render(<MessageList sessionId={subagentTabId} />)
+
+    await selectMessageText(
+      screen.getByText('Subagent output that cannot reach the model.'),
+      'output that cannot reach',
+    )
+
+    expect(screen.queryByRole('button', { name: 'Annotate' })).toBeNull()
+    expect(screen.getByRole('button', { name: 'Add to chat' })).toBeTruthy()
   })
 
   it('cancels a pending Add to chat update when the native context menu opens', async () => {

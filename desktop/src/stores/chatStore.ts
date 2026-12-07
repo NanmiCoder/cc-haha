@@ -312,6 +312,12 @@ export type PerSessionState = {
     nonce: number
   } | null
   composerInsertion?: ComposerReferenceInsertion | null
+  /**
+   * Bumped to ask the composer for this session to take focus without typing
+   * anything (e.g. after confirming a chat annotation). A bare nonce rather
+   * than a boolean so two requests in a row both fire.
+   */
+  composerFocusRequest?: number | null
   composerDraft?: ComposerDraftState | null
   repositoryLaunchDraft?: RepositoryLaunchDraftState | null
   queuedUserMessages?: QueuedUserMessage[]
@@ -370,6 +376,7 @@ const DEFAULT_SESSION_STATE: PerSessionState = {
   elapsedTimer: null,
   composerPrefill: null,
   composerInsertion: null,
+  composerFocusRequest: null,
   composerDraft: null,
   repositoryLaunchDraft: null,
   queuedUserMessages: [],
@@ -733,6 +740,9 @@ type ChatStore = {
     insertion: Omit<ComposerReferenceInsertion, 'nonce'>,
   ) => void
   clearComposerInsertion: (sessionId: string, nonce?: number) => void
+  /** Ask the composer for `sessionId` to take focus without inserting text. */
+  requestComposerFocus: (sessionId: string) => void
+  clearComposerFocus: (sessionId: string, nonce?: number) => void
   setComposerDraft: (sessionId: string, draft: ComposerDraftState) => void
   clearComposerDraft: (sessionId: string) => void
   setRepositoryLaunchDraft: (sessionId: string, draft: RepositoryLaunchDraftState) => void
@@ -5292,6 +5302,23 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       sessions: updateSessionIn(state.sessions, sessionId, (session) => {
         if (nonce !== undefined && session.composerInsertion?.nonce !== nonce) return {}
         return { composerInsertion: null }
+      }),
+    }))
+  },
+
+  requestComposerFocus: (sessionId) => {
+    set((state) => ({
+      sessions: updateSessionIn(state.sessions, sessionId, () => ({
+        composerFocusRequest: Date.now(),
+      })),
+    }))
+  },
+
+  clearComposerFocus: (sessionId, nonce) => {
+    set((state) => ({
+      sessions: updateSessionIn(state.sessions, sessionId, (session) => {
+        if (nonce !== undefined && session.composerFocusRequest !== nonce) return {}
+        return { composerFocusRequest: null }
       }),
     }))
   },
