@@ -81,6 +81,8 @@ describe('CyberRiskInstructionSettings', () => {
 
   it('renders in GeneralSettings and persists toggling both ways', async () => {
     render(<GeneralSettings />)
+    fireEvent.click(screen.getByRole('tab', { name: 'Agent 行为' }))
+    fireEvent.click(screen.getByRole('button', { name: '高级与实验性调优' }))
     const toggle = screen.getByRole('switch', { name: '第三方模型跳过安全检查提示词' })
     expect(toggle).not.toBeChecked()
 

@@ -72,6 +72,7 @@ describe('General settings launch at login', () => {
 
   it('renders on GeneralSettings and toggles launch at login on and off', async () => {
     render(<GeneralSettings />)
+    fireEvent.click(screen.getByRole('tab', { name: '桌面与提醒' }))
     const toggle = await screen.findByRole('switch', { name: '登录系统时自动启动' })
     await waitFor(() => expect(toggle).not.toBeDisabled())
     expect(toggle).not.toBeChecked()
@@ -102,6 +103,7 @@ describe('General settings launch at login', () => {
     })
 
     render(<GeneralSettings />)
+    fireEvent.click(screen.getByRole('tab', { name: '桌面与提醒' }))
     const hiddenToggle = await screen.findByRole('switch', { name: '启动时隐藏主窗口' })
     expect(hiddenToggle).not.toBeChecked()
 
@@ -120,6 +122,7 @@ describe('General settings launch at login', () => {
       reason: 'unpackaged',
     })
     render(<GeneralSettings />)
+    fireEvent.click(screen.getByRole('tab', { name: '桌面与提醒' }))
     expect(await screen.findByText('仅正式安装的桌面客户端支持开机自启。')).toBeInTheDocument()
     expect(screen.getByRole('switch', { name: '登录系统时自动启动' })).toBeDisabled()
     cleanup()
@@ -133,6 +136,7 @@ describe('General settings launch at login', () => {
     })
     setLaunchAtLogin.mockRejectedValueOnce(new Error('fixture OS error'))
     render(<GeneralSettings />)
+    fireEvent.click(screen.getByRole('tab', { name: '桌面与提醒' }))
     expect(await screen.findByText('请在 macOS「系统设置 → 通用 → 登录项」中允许 cc-haha，以完成开启。')).toBeInTheDocument()
 
     const toggle = screen.getByRole('switch', { name: '登录系统时自动启动' })
@@ -157,6 +161,7 @@ describe('General settings launch at login', () => {
     })
 
     render(<GeneralSettings />)
+    fireEvent.click(screen.getByRole('tab', { name: '桌面与提醒' }))
     expect(await screen.findByRole('alert')).toHaveTextContent('读取开机自启状态失败，请重试。')
     fireEvent.click(screen.getByRole('button', { name: '重试' }))
     expect(await screen.findByText('请在 macOS「系统设置 → 通用 → 登录项」中允许 cc-haha，以完成开启。')).toBeInTheDocument()
@@ -178,6 +183,7 @@ describe('General settings launch at login', () => {
       reason: 'unsupported-platform',
     })
     render(<GeneralSettings />)
+    fireEvent.click(screen.getByRole('tab', { name: '桌面与提醒' }))
     await waitFor(() => {
       expect(screen.queryByRole('switch', { name: '登录系统时自动启动' })).not.toBeInTheDocument()
     })
@@ -185,6 +191,7 @@ describe('General settings launch at login', () => {
 
     Reflect.deleteProperty(window, 'desktopHost')
     await act(async () => { render(<GeneralSettings />) })
+    fireEvent.click(screen.getByRole('tab', { name: '桌面与提醒' }))
     expect(screen.queryByRole('switch', { name: '登录系统时自动启动' })).not.toBeInTheDocument()
   })
 })

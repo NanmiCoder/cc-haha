@@ -607,12 +607,14 @@ describe('VoiceInputSettings download source', () => {
   })
 
   it('opens the General tab, where the network proxy lives', async () => {
-    useUIStore.setState({ activeSettingsTab: 'voice' })
+    useUIStore.setState({ activeSettingsTab: 'voice', pendingGeneralSettingsCategory: null })
     await renderPage(makeCatalog(UNPREPARED))
 
     fireEvent.click(screen.getByRole('button', { name: 'Change proxy' }))
 
     expect(useUIStore.getState().activeSettingsTab).toBe('general')
+    expect(useUIStore.getState().pendingGeneralSettingsCategory).toBe('network')
+    useUIStore.setState({ pendingGeneralSettingsCategory: null })
   })
 })
 

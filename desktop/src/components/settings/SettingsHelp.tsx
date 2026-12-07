@@ -70,6 +70,13 @@ export function SettingsHelp({ title, entries, closeLabel }: SettingsHelpProps) 
     closeOnViewportChange: true,
   })
 
+  useEffect(() => {
+    if (!open) return
+    const dismiss = () => close(false)
+    window.addEventListener('cc-haha:dismiss-popovers', dismiss)
+    return () => window.removeEventListener('cc-haha:dismiss-popovers', dismiss)
+  }, [open, close])
+
   // Focus the card once it is placed, so a screen reader reads it on open.
   // Before `ready` it is still `visibility: hidden`, and focus would not land.
   // `preventScroll`: a focus-driven scroll would count as a viewport change
