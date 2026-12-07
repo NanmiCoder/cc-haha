@@ -5817,4 +5817,19 @@ describe('ChatInput file mentions', () => {
     }
   })
 
+  it('hides the prompt optimization button in Antigravity sessions', () => {
+    const sessionId = 'session-antigravity-no-optimize'
+    useTabStore.setState({
+      tabs: [{ sessionId, title: 'AGY', type: 'session', status: 'idle' }],
+      activeTabId: sessionId,
+    })
+    useSessionRuntimeStore.getState().setSelection(sessionId, {
+      providerId: 'antigravity-acp',
+      modelId: 'gemini-3.8-pro',
+    })
+
+    render(<ChatInput sessionId={sessionId} />)
+    expect(screen.queryByTestId('prompt-optimize-button')).not.toBeInTheDocument()
+  })
+
 })

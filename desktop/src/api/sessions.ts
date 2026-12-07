@@ -929,4 +929,27 @@ export const sessionsApi = {
       `/api/sessions/${sessionId}/optimize-prompt/${requestId}`,
     )
   },
+
+  optimizeDraftPrompt(
+    body: {
+      requestId: string
+      prompt: string
+      workDir?: string
+      providerId?: string | null
+      modelId?: string
+    },
+    signal?: AbortSignal,
+  ) {
+    return api.post<{ requestId: string; optimizedPrompt: string }>(
+      '/api/prompt-optimize',
+      body,
+      { timeout: 120_000, signal },
+    )
+  },
+
+  cancelOptimizeDraftPrompt(requestId: string) {
+    return api.delete<{ requestId: string; cancelled: boolean }>(
+      `/api/prompt-optimize/${requestId}`,
+    )
+  },
 }

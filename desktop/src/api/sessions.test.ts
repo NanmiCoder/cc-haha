@@ -675,4 +675,49 @@ describe('full session history assembly', () => {
       expect.objectContaining({ method: 'POST' }),
     )
   })
+
+  it('posts and cancels stateless draft prompt optimization requests', async () => {
+    const controller = new AbortController()
+    const fetchMock = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(response({ requestId: 'req-draft-1', optimizedPrompt: 'Refined draft prompt' }))
+      .mockResolvedValueOnce(response({ requestId: 'req-draft-1', cancelled: true }))
+
+    await expect(
+      sessionsApi.optimizeDraftPrompt(
+        {
+          requestId: 'req-draft-1',
+          prompt: 'draft prompt',
+          workDir: '/workspace/repo',
+          providerId: 'provider-1',
+          modelId: 'claude-sonnet-4-5',
+        },
+        controller.signal,
+      ),
+    ).resolves.toEqual({ requestId: 'req-draft-1', optimizedPrompt: 'Refined draft prompt' })
+
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      expect.stringContaining('/api/prompt-optimize'),
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          requestId: 'req-draft-1',
+          prompt: 'draft prompt',
+          workDir: '/workspace/repo',
+          providerId: 'provider-1',
+          modelId: 'claude-sonnet-4-5',
+        }),
+      }),
+    )
+
+    await expect(sessionsApi.cancelOptimizeDraftPrompt('req-draft-1')).resolves.toEqual({
+      requestId: 'req-draft-1',
+      cancelled: true,
+    })
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      expect.stringContaining('/api/prompt-optimize/req-draft-1'),
+      expect.objectContaining({ method: 'DELETE' }),
+    )
+  })
 })

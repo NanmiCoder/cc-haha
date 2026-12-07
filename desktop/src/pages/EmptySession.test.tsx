@@ -12,6 +12,8 @@ const mocks = vi.hoisted(() => ({
   getRepositoryContext: vi.fn(),
   getMessages: vi.fn(),
   getSlashCommands: vi.fn(),
+  optimizeDraftPrompt: vi.fn(),
+  cancelOptimizeDraftPrompt: vi.fn().mockResolvedValue({ requestId: 'req', cancelled: true }),
   listSkills: vi.fn(),
   listSkillCommands: vi.fn(),
   listAgents: vi.fn(),
@@ -62,6 +64,8 @@ vi.mock('../api/sessions', () => ({
     getRepositoryContext: mocks.getRepositoryContext,
     getMessages: mocks.getMessages,
     getSlashCommands: mocks.getSlashCommands,
+    optimizeDraftPrompt: mocks.optimizeDraftPrompt,
+    cancelOptimizeDraftPrompt: mocks.cancelOptimizeDraftPrompt,
   },
 }))
 
@@ -3004,14 +3008,16 @@ describe('EmptySession', () => {
       await screen.findByRole('button', { name: 'Transcribing…' })
     }
 
-    it('puts the microphone between the model picker and the send button', () => {
+    it('puts the microphone between the model picker and prompt optimization before the send button', () => {
       render(<EmptySession />)
 
       const model = screen.getByTestId('model-selector')
       const voice = screen.getByTestId('voice-input')
+      const optimize = screen.getByTestId('prompt-optimize')
       const run = screen.getByRole('button', { name: 'Run' })
       expect(model.nextElementSibling).toBe(voice)
-      expect(voice.nextElementSibling).toBe(run)
+      expect(voice.nextElementSibling).toBe(optimize)
+      expect(optimize.nextElementSibling).toBe(run)
     })
 
     it('keeps the microphone right after the model picker when the lean mode is enabled', () => {
@@ -3020,9 +3026,11 @@ describe('EmptySession', () => {
 
       const model = screen.getByTestId('model-selector')
       const voice = screen.getByTestId('voice-input')
+      const optimize = screen.getByTestId('prompt-optimize')
       const run = screen.getByRole('button', { name: 'Run' })
       expect(model.nextElementSibling).toBe(voice)
-      expect(voice.nextElementSibling).toBe(run)
+      expect(voice.nextElementSibling).toBe(optimize)
+      expect(optimize.nextElementSibling).toBe(run)
     })
 
     it('does not render the microphone until dictation is ready', () => {
@@ -3887,6 +3895,81 @@ describe('EmptySession', () => {
         capabilities: previousConn.capabilities,
       })
     }
+  })
+
+  it('shows prompt optimization immediately on a new draft session and optimizes without creating a session', async () => {
+    mocks.optimizeDraftPrompt.mockReset()
+    mocks.optimizeDraftPrompt.mockResolvedValueOnce({
+      requestId: 'draft-1',
+      optimizedPrompt: 'Inspect the login form and add validation error handling.',
+    })
+    useSessionRuntimeStore.getState().setSelection(DRAFT_RUNTIME_SELECTION_KEY, {
+      providerId: 'provider-1',
+      modelId: 'claude-sonnet-4-5',
+    })
+
+    render(<EmptySession initialWorkDir="/workspace/project" />)
+
+    const button = screen.getByTestId('prompt-optimize-button')
+    expect(button).toBeDisabled()
+
+    setComposerText('fix login form', 'fix login form'.length)
+
+    await waitFor(() => expect(button).toBeEnabled())
+    fireEvent.click(button)
+
+    await waitFor(() => {
+      expect(getComposerText()).toBe('Inspect the login form and add validation error handling.')
+    })
+    expect(mocks.createSession).not.toHaveBeenCalled()
+    expect(mocks.optimizeDraftPrompt).toHaveBeenCalledWith(
+      {
+        requestId: expect.any(String),
+        prompt: 'fix login form',
+        workDir: '/workspace/project',
+        providerId: 'provider-1',
+        modelId: 'claude-sonnet-4-5',
+      },
+      expect.any(AbortSignal),
+    )
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Restore' }))
+    await waitFor(() => {
+      expect(getComposerText()).toBe('fix login form')
+    })
+
+    // Pressing Escape while a draft optimization is in flight cancels it.
+    let signalRef: AbortSignal | undefined
+    mocks.optimizeDraftPrompt.mockImplementationOnce((_body, signal) => {
+      signalRef = signal
+      return new Promise(() => {})
+    })
+    fireEvent.click(screen.getByTestId('prompt-optimize-button'))
+    await screen.findByRole('button', { name: 'Cancel prompt optimization' })
+    fireEvent.keyDown(getComposerElement(), { key: 'Escape' })
+    expect(signalRef?.aborted).toBe(true)
+    expect(mocks.cancelOptimizeDraftPrompt).toHaveBeenCalledWith(expect.any(String))
+  })
+
+  it('hides the prompt optimization button when Antigravity engine is selected on a draft session', () => {
+    useProviderStore.setState({
+      antigravityEnabled: true,
+      antigravity: {
+        id: 'antigravity-acp',
+        kind: 'acp',
+        status: 'ready',
+        models: [{ id: 'gemini-3-pro', name: 'Gemini 3 Pro' }],
+        currentModelId: 'gemini-3-pro',
+      },
+    })
+    useSessionRuntimeStore.getState().setSelection(DRAFT_RUNTIME_SELECTION_KEY, {
+      providerId: 'antigravity-acp',
+      modelId: 'gemini-3-pro',
+    })
+
+    render(<EmptySession initialWorkDir="/workspace/project" />)
+
+    expect(screen.queryByTestId('prompt-optimize-button')).not.toBeInTheDocument()
   })
 
 })

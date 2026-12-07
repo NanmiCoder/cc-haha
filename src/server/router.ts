@@ -40,6 +40,7 @@ import { handleThemesApi } from './api/themes.js'
 import { handleTracesApi } from './api/traces.js'
 import { handleWorkflowsApi } from './api/workflows.js'
 import { handleVoiceApi } from './api/voice.js'
+import { handleDraftPromptOptimizeRoute } from './api/promptOptimize.js'
 import { apiPerformanceMonitor } from './services/apiPerformanceMonitor.js'
 
 import { hasOnlyRemoteBrowserUsePatchKeys, projectRemoteBrowserUseConfig, projectRemoteProvider, projectRemoteSettings, remoteBrowserUseRouteAllowed, remoteProviderRouteAllowed, remoteSettingsRouteAllowed, replaceRemoteCompatibility, validateRemoteBrowserUseConfigPatch, validateRemoteSettingsPatch, type ApiRequestContext } from './remoteBrowserPolicy.js'
@@ -266,6 +267,9 @@ async function routeApiRequest(req: Request, url: URL, context: ApiRequestContex
 
     case 'voice':
       return handleVoiceApi(req, url, segments)
+
+    case 'prompt-optimize':
+      return handleDraftPromptOptimizeRoute(req, url, segments)
 
     case 'traces':
       return handleTracesApi(req, url, segments)
