@@ -81,6 +81,8 @@ export type ProjectConfig = {
   lastAPIDurationWithoutRetries?: number
   lastDecodeDuration?: number
   lastTtftDuration?: number
+  lastTtftCount?: number
+  lastTtftMs?: number
   lastToolDuration?: number
   lastCost?: number
   lastDuration?: number
