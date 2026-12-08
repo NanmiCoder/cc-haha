@@ -11,10 +11,12 @@ import {
   acpModeToCcHahaPermissionMode,
   ccHahaPermissionModeToAcpMode,
   discoverAntigravity,
+  formatAntigravityAccountLabel,
   getAntigravityDiscoveredCommands,
   getAntigravityStatus,
   openAntigravityAcp,
   parseAntigravitySessionTitle,
+  readLocalAntigravityAuthSnapshot,
   resetAntigravityStatusForTests,
   type AntigravityAcp,
 } from '../services/antigravityAcp.js'
@@ -27,6 +29,7 @@ import type { AntigravityBrowserUseBridge } from '../services/antigravityBrowser
 import type { AntigravityComputerUseBridge } from '../services/antigravityComputerUseBridge.js'
 import type { AntigravitySessionReferenceBridge } from '../services/antigravitySessionReferenceBridge.js'
 import { resolveSessionReferenceContext, splitSessionReferenceContext } from '../services/sessionReferenceContext.js'
+import { clearAuthorizedSessionReferences, recordAuthorizedSessionReferences } from '../services/sessionTurnEvents.js'
 import { invalidateBrowserUseConfigCache, saveBrowserUseConfig } from '../../services/browserUse/config.js'
 import { handleProvidersApi } from '../api/providers.js'
 import { startServer } from '../index.js'
@@ -91,6 +94,7 @@ let currentMode = 'default'
 let sessionId = mode === 'fresh' ? 'native-session-fresh-2' : 'native-session-1'
 let pendingPermission = null
 let activeSlowPrompt = null
+let swarmPermSeq = 0
 
 const buildConfigOptions = () => [
   {
@@ -369,6 +373,41 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
         update(sessionId, 'agent_message_chunk', { content: { type: 'text', text: 'Dedup done' } })
         update(sessionId, 'usage_update', { used: 4700, size: 200000 })
         reply(rpc.id, { stopReason: 'end_turn', usage: { inputTokens: 80, outputTokens: 20 } })
+        break
+      }
+      if (promptText.includes('[swarm-subagent-perm]')) {
+        swarmPermSeq += 1
+        const toolCallId = 'child-conv-t05:call_swarm_' + swarmPermSeq
+        const rpcPermId = 'perm-swarm-' + swarmPermSeq
+        const childCmd = {
+          sessionUpdate: 'tool_call',
+          toolCallId,
+          name: 'run_command',
+          rawInput: { CommandLine: 'ls -la', WaitMsBeforeAsync: 5000, toolSummary: 'List files' },
+          status: 'pending',
+          kind: 'execute',
+          title: 'ls -la',
+        }
+        update(sessionId, 'tool_call', childCmd)
+        pendingPermission = {
+          rpcId: rpcPermId,
+          promptId: rpc.id,
+          toolCallId,
+          toolName: 'run_command',
+        }
+        send({
+          id: rpcPermId,
+          method: 'session/request_permission',
+          params: {
+            sessionId,
+            toolCall: childCmd,
+            options: [
+              { optionId: 'allow_once_swarm', name: 'Allow once', kind: 'allow_once' },
+              { optionId: 'allow_always_swarm', name: 'Always allow ls', kind: 'allow_always' },
+              { optionId: 'reject_once_swarm', name: 'Deny', kind: 'reject_once' },
+            ],
+          },
+        })
         break
       }
       if (promptText.includes('[subagent-perm-pause]')) {
@@ -1108,9 +1147,20 @@ describe('Antigravity ACP server core & integration', () => {
       PATH: process.env.PATH,
       CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR,
       ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
+      CC_HAHA_ANTIGRAVITY_APP_DATA_DIR: process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR,
+      AGY_ADC_AUTH: process.env.AGY_ADC_AUTH,
+      GOOGLE_APPLICATION_CREDENTIALS: process.env.GOOGLE_APPLICATION_CREDENTIALS,
+      GOOGLE_CLOUD_PROJECT: process.env.GOOGLE_CLOUD_PROJECT,
+      GOOGLE_CLOUD_LOCATION: process.env.GOOGLE_CLOUD_LOCATION,
     }
     process.env.CLAUDE_CONFIG_DIR = join(sandboxDir, '.claude')
+    process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR = join(sandboxDir, '.gemini', 'antigravity-cli')
+    delete process.env.AGY_ADC_AUTH
+    delete process.env.GOOGLE_APPLICATION_CREDENTIALS
+    delete process.env.GOOGLE_CLOUD_PROJECT
+    delete process.env.GOOGLE_CLOUD_LOCATION
     await mkdir(process.env.CLAUDE_CONFIG_DIR, { recursive: true })
+    await mkdir(process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR, { recursive: true })
     resetAntigravityStatusForTests()
   })
 
@@ -2219,7 +2269,10 @@ describe('Antigravity ACP server core & integration', () => {
       // #12c steerAntigravitySwarmMember steers mid-turn while responding, returns busy while a permission prompt is pending, and routes + emits session_state_changed when idle
       const busyTurnDoneBefore = received.filter(m => m.type === 'message_complete').length
       send({ type: 'user_message', content: 'hold [slow-turn]' })
-      await waitUntil(() => conversationService.isAntigravityResponding(sessionId))
+      await waitUntil(() =>
+        conversationService.isAntigravityResponding(sessionId) &&
+        received.some(m => m.type === 'content_delta' && typeof m.text === 'string' && m.text.includes('Working...')),
+      )
       const midTurnSteerRes = await conversationService.steerAntigravitySwarmMember({
         teamName: 'agy-swarm-native-session-1',
         nativeSessionId: 'native-session-1',
@@ -2711,8 +2764,284 @@ describe('Antigravity ACP server core & integration', () => {
     expect(snapshot.totalAPIDuration).toBe(apiMs)
     expect(snapshot.totalDuration).toBe(totalMs)
     expect(snapshot.totalDecodeDuration as number).toBeGreaterThanOrEqual(35)
-    expect(snapshot.totalTtftDuration as number).toBeGreaterThanOrEqual(20)
+    // Both Step 1 (~35ms prefill) and Step 2 (~15ms prefill after Bash completed) are sampled,
+    // excluding the ~260ms permission + Bash tool wait.
+    expect(snapshot.totalTtftCount).toBe(2)
+    expect(snapshot.totalTtftDuration as number).toBeGreaterThanOrEqual(35)
+    expect(snapshot.totalTtftDuration as number).toBeLessThan(200)
+    expect(snapshot.lastTtftDuration as number).toBeGreaterThanOrEqual(8)
     expect((snapshot.models as Array<Record<string, unknown>>)[0]?.outputTokens).toBe(200)
+  })
+
+  test('exposes Antigravity ACP TTFT live mid-turn before output tokens settle and skips untimed detached chunks', async () => {
+    let onMessage: ((method: string, params: Record<string, unknown>, id?: number | string) => void) | undefined
+    let releasePrompt!: (result: Record<string, unknown>) => void
+    const promptHold = new Promise<Record<string, unknown>>(resolve => { releasePrompt = resolve })
+    let releaseFirstChunk!: () => void
+    const firstChunkSent = new Promise<void>(resolve => { releaseFirstChunk = resolve })
+
+    const fakeAcp = {
+      sessionId: 'native-ttft-live-1',
+      modelId: 'gemini-4-neon',
+      supportsImages: true,
+      isOpen: true,
+      initialAvailableCommands: [],
+      launchedWithBypassPermissions: false,
+      permissionMode: 'default' as const,
+      drained: Promise.resolve(),
+      set onMessage(fn: ((method: string, params: Record<string, unknown>, id?: number | string) => void) | undefined) {
+        onMessage = fn
+      },
+      get onMessage() {
+        return onMessage
+      },
+      async prompt() {
+        await new Promise(resolve => setTimeout(resolve, 45))
+        onMessage?.('session/update', {
+          sessionId: 'native-ttft-live-1',
+          update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Thinking...' } },
+        })
+        releaseFirstChunk()
+        return await promptHold
+      },
+      reply: () => true,
+      cancel: () => true,
+      end: () => {},
+      close: () => {},
+    }
+
+    const conv = new AntigravityConversation(
+      fakeAcp as unknown as ConstructorParameters<typeof AntigravityConversation>[0],
+      () => {},
+      async () => {},
+    )
+
+    expect(conv.send([{ type: 'text', text: 'Measure live TTFT' }], 'u-ttft-live-1')).toBe(true)
+    await firstChunkSent
+
+    // Even before prompt resolves or transcript flushes output tokens, TTFT is already final.
+    const liveSnap = conv.getSessionUsageSnapshot() as Record<string, unknown>
+    expect(liveSnap.totalTtftCount).toBe(1)
+    expect(liveSnap.totalTtftDuration as number).toBeGreaterThanOrEqual(30)
+    expect(liveSnap.lastTtftDuration).toBe(liveSnap.totalTtftDuration)
+
+    releasePrompt({ stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 50 } })
+    await conv.pendingTurnCompletion
+
+    const settledSnap = conv.getSessionUsageSnapshot() as Record<string, unknown>
+    expect(settledSnap.totalTtftCount).toBe(1)
+    expect(settledSnap.totalTtftDuration).toBe(liveSnap.totalTtftDuration)
+
+    // A detached background chunk arriving with no observed modelPhaseStart must NOT record a fake 0ms TTFT.
+    onMessage?.('session/update', {
+      sessionId: 'native-ttft-live-1',
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Detached note' } },
+    })
+    const afterDetached = conv.getSessionUsageSnapshot() as Record<string, unknown>
+    expect(afterDetached.totalTtftCount).toBe(1)
+    expect(afterDetached.totalTtftDuration).toBe(settledSnap.totalTtftDuration)
+  })
+
+  test('samples Antigravity ACP TTFT for pure tool-call steps without double-counting mixed steps', async () => {
+    let onMessage: ((method: string, params: Record<string, unknown>, id?: number | string) => void) | undefined
+
+    const fakeAcp = {
+      sessionId: 'native-ttft-tool-only-1',
+      modelId: 'gemini-4-neon',
+      supportsImages: true,
+      isOpen: true,
+      initialAvailableCommands: [],
+      launchedWithBypassPermissions: false,
+      permissionMode: 'default' as const,
+      drained: Promise.resolve(),
+      set onMessage(fn: ((method: string, params: Record<string, unknown>, id?: number | string) => void) | undefined) {
+        onMessage = fn
+      },
+      get onMessage() {
+        return onMessage
+      },
+      async prompt() {
+        // Step 1: pure tool call (no thinking or text chunk first) after ~40ms
+        await new Promise(resolve => setTimeout(resolve, 40))
+        onMessage?.('session/update', {
+          sessionId: 'native-ttft-tool-only-1',
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'call_read_1',
+            name: 'read_file',
+            status: 'in_progress',
+            rawInput: { Path: '/tmp/a.ts' },
+            title: 'Read a.ts',
+          },
+        })
+        await new Promise(resolve => setTimeout(resolve, 30))
+        onMessage?.('session/update', {
+          sessionId: 'native-ttft-tool-only-1',
+          update: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'call_read_1',
+            status: 'completed',
+            rawOutput: { content: 'ok' },
+          },
+        })
+        // Step 2: thought chunk after ~30ms followed immediately by tool_call (must count ONCE, not twice)
+        await new Promise(resolve => setTimeout(resolve, 30))
+        onMessage?.('session/update', {
+          sessionId: 'native-ttft-tool-only-1',
+          update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Editing...' } },
+        })
+        onMessage?.('session/update', {
+          sessionId: 'native-ttft-tool-only-1',
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'call_edit_2',
+            name: 'edit_file',
+            status: 'in_progress',
+            rawInput: { Path: '/tmp/a.ts' },
+            title: 'Edit a.ts',
+          },
+        })
+        await new Promise(resolve => setTimeout(resolve, 20))
+        onMessage?.('session/update', {
+          sessionId: 'native-ttft-tool-only-1',
+          update: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'call_edit_2',
+            status: 'completed',
+            rawOutput: { ok: true },
+          },
+        })
+        // Step 3: pure plan update after ~25ms
+        await new Promise(resolve => setTimeout(resolve, 25))
+        onMessage?.('session/update', {
+          sessionId: 'native-ttft-tool-only-1',
+          update: {
+            sessionUpdate: 'plan',
+            entries: [{ content: 'Verify', status: 'completed' }],
+          },
+        })
+        return { stopReason: 'end_turn', usage: { inputTokens: 200, outputTokens: 80 } }
+      },
+      reply: () => true,
+      cancel: () => true,
+      end: () => {},
+      close: () => {},
+    }
+
+    const conv = new AntigravityConversation(
+      fakeAcp as unknown as ConstructorParameters<typeof AntigravityConversation>[0],
+      () => {},
+      async () => {},
+    )
+
+    expect(conv.send([{ type: 'text', text: 'Tool only turn' }], 'u-tool-only-1')).toBe(true)
+    await conv.pendingTurnCompletion
+
+    const snap = conv.getSessionUsageSnapshot() as Record<string, unknown>
+    expect(snap.totalTtftCount).toBe(3)
+    expect(snap.totalTtftDuration as number).toBeGreaterThanOrEqual(65)
+    expect(snap.lastTtftDuration as number).toBeGreaterThanOrEqual(12)
+  })
+
+  test('does not let child subagent tool calls wake parent modelPhaseStart or pollute parent TTFT during waiting_subagent', async () => {
+    let onMessage: ((method: string, params: Record<string, unknown>, id?: number | string) => void) | undefined
+
+    const fakeAcp = {
+      sessionId: 'native-ttft-subagent-1',
+      modelId: 'gemini-4-neon',
+      supportsImages: true,
+      isOpen: true,
+      initialAvailableCommands: [],
+      launchedWithBypassPermissions: false,
+      permissionMode: 'default' as const,
+      drained: Promise.resolve(),
+      set onMessage(fn: ((method: string, params: Record<string, unknown>, id?: number | string) => void) | undefined) {
+        onMessage = fn
+      },
+      get onMessage() {
+        return onMessage
+      },
+      async prompt() {
+        // Parent step 1: ~25ms prefill -> thought -> invoke_subagent completes (launches async child)
+        await new Promise(resolve => setTimeout(resolve, 25))
+        onMessage?.('session/update', {
+          sessionId: 'native-ttft-subagent-1',
+          update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Delegating...' } },
+        })
+        onMessage?.('session/update', {
+          sessionId: 'native-ttft-subagent-1',
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'call_sub_invoke',
+            name: 'invoke_subagent',
+            status: 'in_progress',
+            rawInput: { TypeName: 'research', Role: 'Researcher', Prompt: 'Inspect' },
+            title: 'Researcher',
+          },
+        })
+        onMessage?.('session/update', {
+          sessionId: 'native-ttft-subagent-1',
+          update: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'call_sub_invoke',
+            status: 'completed',
+            rawOutput: { conversationId: 'child-conv-1' },
+          },
+        })
+        // Parent goes idle waiting for subagent (> subagentWaitFlushMs = 30ms)
+        await new Promise(resolve => setTimeout(resolve, 50))
+        // Child subagent runs a tool call (<childId>:<toolId>) while parent is still asleep
+        onMessage?.('session/update', {
+          sessionId: 'native-ttft-subagent-1',
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'child-conv-1:call_c1',
+            name: 'read_file',
+            status: 'in_progress',
+            rawInput: { Path: '/tmp/x.ts' },
+            title: 'Read x.ts',
+          },
+        })
+        await new Promise(resolve => setTimeout(resolve, 20))
+        onMessage?.('session/update', {
+          sessionId: 'native-ttft-subagent-1',
+          update: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'child-conv-1:call_c1',
+            status: 'completed',
+            rawOutput: { content: 'ok' },
+          },
+        })
+        // Child continues background reasoning for ~90ms before waking parent
+        await new Promise(resolve => setTimeout(resolve, 90))
+        onMessage?.('session/update', {
+          sessionId: 'native-ttft-subagent-1',
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Done.' } },
+        })
+        return { stopReason: 'end_turn', usage: { inputTokens: 300, outputTokens: 120 } }
+      },
+      reply: () => true,
+      cancel: () => true,
+      end: () => {},
+      close: () => {},
+    }
+
+    const conv = new AntigravityConversation(
+      fakeAcp as unknown as ConstructorParameters<typeof AntigravityConversation>[0],
+      () => {},
+      async () => {},
+      { subagentPollIntervalMs: 15, subagentWaitFlushMs: 30 },
+    )
+
+    expect(conv.send([{ type: 'text', text: 'Delegate to subagent' }], 'u-subagent-ttft-1')).toBe(true)
+    await conv.pendingTurnCompletion
+
+    const snap = conv.getSessionUsageSnapshot() as Record<string, unknown>
+    // Only parent step 1 (~25ms) should be sampled; the child's 90ms background work must NOT
+    // be recorded as a second parent TTFT.
+    expect(snap.totalTtftCount).toBe(1)
+    expect(snap.totalTtftDuration as number).toBeGreaterThanOrEqual(15)
+    expect(snap.totalTtftDuration as number).toBeLessThan(80)
   })
 
   test('context breakdown splits System & tools, MCP tools (Computer Use), and Messages using turn-1 baseline and read-only disk fallback for resumed sessions', async () => {
@@ -6860,12 +7189,24 @@ describe('Antigravity ACP server core & integration', () => {
             params: { name: 'ReadSession', arguments: { sessionId: targetSessionId } },
           }),
         })
-        const json = await res.json() as { result: { content: Array<{ text: string }> } }
-        return json.result.content[0]!.text
+        const json = await res.json() as { result: { isError?: boolean; content: Array<{ text: string }> } }
+        return { isError: json.result.isError, text: json.result.content[0]!.text }
       }
 
-      expect(await callRead(2, claudeRef.sessionId)).toContain('Metrics server listens on port 9182.')
-      expect(await callRead(3, agyRef.sessionId)).toContain('We picked Valkey with LRU eviction.')
+      // Default session isolation: unreferenced sessions cannot be read before explicit @ reference
+      const unauthRead = await callRead(2, claudeRef.sessionId)
+      expect(unauthRead.isError).toBe(true)
+      expect(unauthRead.text).toContain('isolated by default')
+
+      // Once explicitly @-referenced by the user, both Claude Code and Antigravity sessions are readable
+      recordAuthorizedSessionReferences(mainSession.sessionId, [claudeRef.sessionId, agyRef.sessionId])
+      const claudeRead = await callRead(3, claudeRef.sessionId)
+      expect(claudeRead.isError).toBeUndefined()
+      expect(claudeRead.text).toContain('Metrics server listens on port 9182.')
+      const agyRead = await callRead(4, agyRef.sessionId)
+      expect(agyRead.isError).toBeUndefined()
+      expect(agyRead.text).toContain('We picked Valkey with LRU eviction.')
+      clearAuthorizedSessionReferences(mainSession.sessionId)
 
       // 2. Restart -> session/resume also injects cc-haha-session-reference MCP + systemPromptAppend
       await conversationService.stopSessionAndWait(mainSession.sessionId, undefined, { requireExit: true })
@@ -6935,6 +7276,764 @@ describe('Antigravity ACP server core & integration', () => {
       await conversationService.stopAllSessionsAndWait(2_000)
     }
   }, 25_000)
+
+  test('readLocalAntigravityAuthSnapshot extracts non-secret identity, ignores access-token refreshes, and handles ADC and fingerprint fallbacks', async () => {
+    const appDir = process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR!
+    const tokenFile = join(appDir, 'antigravity-oauth-token')
+
+    // Missing file -> authKey 'none'
+    expect(readLocalAntigravityAuthSnapshot()).toEqual({ authKey: 'none' })
+
+    // Consumer OAuth token with id_token_email
+    await writeFile(tokenFile, JSON.stringify({
+      token: {
+        access_token: 'access-1',
+        token_type: 'Bearer',
+        refresh_token: 'refresh-alice',
+        expiry: '2026-12-07T22:40:00Z',
+      },
+      auth_method: 'consumer',
+      id_token_email: 'alice@example.com',
+      writer_id: 'writer-1',
+    }), 'utf8')
+
+    const snapA1 = readLocalAntigravityAuthSnapshot()
+    expect(snapA1.authKey).toMatch(/^oauth:[0-9a-f]{64}$/)
+    expect(snapA1.account?.email).toBe('alice@example.com')
+    expect(snapA1.account?.authMethod).toBe('consumer')
+    expect(snapA1.account?.fingerprint).toMatch(/^[0-9a-f]{8}$/)
+    expect(JSON.stringify(snapA1)).not.toContain('access-1')
+    expect(JSON.stringify(snapA1)).not.toContain('refresh-alice')
+    expect(formatAntigravityAccountLabel(snapA1.account)).toBe('alice@example.com')
+
+    // Routine access_token / expiry / writer_id refresh for the SAME account keeps identical authKey
+    await writeFile(tokenFile, JSON.stringify({
+      token: {
+        access_token: 'access-2-refreshed',
+        token_type: 'Bearer',
+        refresh_token: 'refresh-alice',
+        expiry: '2026-12-07T23:40:00Z',
+      },
+      auth_method: 'consumer',
+      id_token_email: 'alice@example.com',
+      writer_id: 'writer-2',
+    }), 'utf8')
+    const snapA2 = readLocalAntigravityAuthSnapshot()
+    expect(snapA2.authKey).toBe(snapA1.authKey)
+    expect(snapA2.account).toEqual(snapA1.account)
+
+    // Switching to Account B changes authKey and email
+    await writeFile(tokenFile, JSON.stringify({
+      token: {
+        access_token: 'access-bob',
+        token_type: 'Bearer',
+        refresh_token: 'refresh-bob',
+        expiry: '2026-12-07T23:40:00Z',
+      },
+      auth_method: 'consumer',
+      id_token_email: 'bob@example.com',
+      writer_id: 'writer-3',
+    }), 'utf8')
+    const snapB = readLocalAntigravityAuthSnapshot()
+    expect(snapB.authKey).not.toBe(snapA1.authKey)
+    expect(snapB.account?.email).toBe('bob@example.com')
+
+    // Token without id_token_email falls back to non-secret short fingerprint
+    await writeFile(tokenFile, JSON.stringify({
+      token: { refresh_token: 'refresh-no-email', access_token: 'access-no-email' },
+      auth_method: 'enterprise',
+    }), 'utf8')
+    const snapNoEmail = readLocalAntigravityAuthSnapshot()
+    expect(snapNoEmail.account?.email).toBeUndefined()
+    expect(snapNoEmail.account?.authMethod).toBe('enterprise')
+    expect(snapNoEmail.account?.fingerprint).toMatch(/^[0-9a-f]{8}$/)
+    expect(formatAntigravityAccountLabel(snapNoEmail.account)).toBe(`#${snapNoEmail.account!.fingerprint}`)
+
+    // ADC environment mode with service account JSON
+    const adcFile = join(sandboxDir, 'adc-sa.json')
+    await writeFile(adcFile, JSON.stringify({ client_email: 'ci-bot@my-project.iam.gserviceaccount.com' }), 'utf8')
+    const snapAdc = readLocalAntigravityAuthSnapshot({
+      AGY_ADC_AUTH: '1',
+      GOOGLE_APPLICATION_CREDENTIALS: adcFile,
+      GOOGLE_CLOUD_PROJECT: 'my-project',
+    })
+    expect(snapAdc.authKey).toMatch(/^adc:[0-9a-f]{64}$/)
+    expect(snapAdc.account?.email).toBe('ci-bot@my-project.iam.gserviceaccount.com')
+    expect(snapAdc.account?.authMethod).toBe('adc')
+    expect(formatAntigravityAccountLabel(snapAdc.account)).toBe('ci-bot@my-project.iam.gserviceaccount.com')
+  })
+
+  test('external Antigravity account switch invalidates cached status/tier, tags Account A quota error, and reconnects the same WS session onto Account B', async () => {
+    const appDir = process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR!
+    const tokenFile = join(appDir, 'antigravity-oauth-token')
+    const binDir = join(sandboxDir, 'account-switch-bin')
+    const wireFile = join(sandboxDir, 'account-switch-wire.jsonl')
+    const stateFile = join(sandboxDir, 'account-switch-state.json')
+    const workDir = join(sandboxDir, 'account-switch-work')
+    await mkdir(binDir, { recursive: true })
+    await mkdir(workDir, { recursive: true })
+
+    // Fake agy binary that captures the OAuth token ONCE at process startup (matching real agy acp --process-per-session):
+    // - Account A (alice@example.com): Google AI Pro tier, always returns Individual quota reached on session/prompt
+    // - Account B (bob@example.com): no tier (verifies stale tier from Account A never leaks!), replies with bound email
+    // - No token: returns -32000 Authentication required
+    const fakeScript = String.raw`#!${process.execPath}
+import { appendFileSync, readFileSync } from 'node:fs'
+import { createInterface } from 'node:readline'
+
+const wireFile = ${JSON.stringify(wireFile)}
+const stateFile = ${JSON.stringify(stateFile)}
+const tokenFile = ${JSON.stringify(tokenFile)}
+
+function readTokenEmail() {
+  try {
+    const parsed = JSON.parse(readFileSync(tokenFile, 'utf8'))
+    return typeof parsed?.id_token_email === 'string' ? parsed.id_token_email : null
+  } catch {
+    return null
+  }
+}
+
+function readState() {
+  try { return JSON.parse(readFileSync(stateFile, 'utf8')) } catch { return {} }
+}
+
+// Capture credentials ONCE at process start, just like real agy acp --process-per-session
+const boundEmail = readTokenEmail()
+const send = (frame) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n')
+const log = (entry) => appendFileSync(wireFile, JSON.stringify({ pid: process.pid, boundEmail, ...entry }) + '\n')
+
+for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
+  if (!line.trim()) continue
+  const rpc = JSON.parse(line)
+  log({ method: rpc.method, params: rpc.params })
+  if (rpc.method === 'initialize') {
+    send({
+      id: rpc.id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: 'Antigravity ACP Server', version: '1.5.26' },
+        agentCapabilities: {
+          sessionCapabilities: { resume: {}, close: {} },
+          mcpCapabilities: { http: true },
+          _meta: { antigravity: { tier: true, systemPrompt: { append: true } } },
+        },
+      },
+    })
+    continue
+  }
+  if (rpc.method === 'session/new' || rpc.method === 'session/resume') {
+    if (!boundEmail) {
+      send({ id: rpc.id, error: { code: -32000, message: 'Authentication required' } })
+      continue
+    }
+    const st = readState()
+    if (rpc.method === 'session/resume' && st.rejectResume) {
+      send({ id: rpc.id, error: { code: -32002, message: 'Session belongs to another account' } })
+      continue
+    }
+    const meta = boundEmail === 'alice@example.com'
+      ? { antigravity: { tier: { id: 'pro', name: 'Google AI Pro' } } }
+      : {}
+    send({
+      id: rpc.id,
+      result: {
+        sessionId: rpc.method === 'session/resume' ? rpc.params.sessionId : 'native-acct-switch-1',
+        ...(Object.keys(meta).length ? { _meta: meta } : {}),
+        configOptions: [
+          {
+            id: 'model',
+            category: 'model',
+            type: 'select',
+            currentValue: 'claude-opus-5-5',
+            options: [{ value: 'claude-opus-5-5', name: 'Claude Opus 5.5' }],
+          },
+          {
+            id: 'mode',
+            category: 'mode',
+            type: 'select',
+            currentValue: 'default',
+            options: [{ value: 'default', name: 'Default' }],
+          },
+        ],
+      },
+    })
+    continue
+  }
+  if (rpc.method === 'session/prompt') {
+    if (boundEmail === 'alice@example.com') {
+      send({
+        method: 'session/update',
+        params: {
+          sessionId: rpc.params.sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: {
+              type: 'text',
+              text: '\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h23m51s.\n',
+            },
+          },
+        },
+      })
+      send({ id: rpc.id, result: { stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 0 } } })
+      continue
+    }
+    send({
+      method: 'session/update',
+      params: {
+        sessionId: rpc.params.sessionId,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'Handled by ' + boundEmail },
+        },
+      },
+    })
+    send({ id: rpc.id, result: { stopReason: 'end_turn', usage: { inputTokens: 15, outputTokens: 8 } } })
+    continue
+  }
+  send({ id: rpc.id, result: {} })
+}
+`
+    const agyBin = join(binDir, 'agy')
+    await writeFile(agyBin, fakeScript, 'utf8')
+    await chmod(agyBin, 0o755)
+    await writeFile(stateFile, JSON.stringify({ rejectResume: false }), 'utf8')
+    process.env.PATH = `${binDir}:/usr/bin:/bin`
+
+    // 1. Sign in as Account A (alice@example.com) and discover status
+    await writeFile(tokenFile, JSON.stringify({
+      token: { access_token: 'tok-a1', refresh_token: 'ref-a', expiry: '2026-12-07T23:00:00Z' },
+      auth_method: 'consumer',
+      id_token_email: 'alice@example.com',
+      writer_id: 'w1',
+    }), 'utf8')
+
+    const statusA = await discoverAntigravity()
+    expect(statusA.status).toBe('ready')
+    expect(statusA.tier?.name).toBe('Google AI Pro')
+    expect(statusA.account?.email).toBe('alice@example.com')
+
+    // Routine access_token refresh for Account A must NOT invalidate cached ready status
+    await writeFile(tokenFile, JSON.stringify({
+      token: { access_token: 'tok-a2', refresh_token: 'ref-a', expiry: '2026-12-08T00:00:00Z' },
+      auth_method: 'consumer',
+      id_token_email: 'alice@example.com',
+      writer_id: 'w2',
+    }), 'utf8')
+    expect(getAntigravityStatus().status).toBe('ready')
+    expect(getAntigravityStatus().account?.email).toBe('alice@example.com')
+
+    // 2. Start a real WS session under Account A -> Turn 1 hits Account A's quota error (tagged with alice@example.com)
+    const server = startServer(0, '127.0.0.1')
+    const baseUrl = `http://127.0.0.1:${server.port}`
+    const wsBaseUrl = `ws://127.0.0.1:${server.port}`
+    let ws: WebSocket | undefined
+    try {
+      const createRes = await fetch(`${baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          workDir,
+          providerId: ANTIGRAVITY_PROVIDER_ID,
+          modelId: 'claude-opus-5-5',
+          permissionMode: 'default',
+        }),
+      })
+      expect(createRes.status).toBe(201)
+      const { sessionId } = await createRes.json() as { sessionId: string }
+
+      const received: ServerMessage[] = []
+      ws = new WebSocket(`${wsBaseUrl}/ws/${sessionId}`)
+      await new Promise<void>((resolve, reject) => {
+        ws!.onopen = () => resolve()
+        ws!.onerror = () => reject(new Error('WS failed to connect'))
+      })
+      ws.onmessage = (event) => {
+        received.push(JSON.parse(String(event.data)) as ServerMessage)
+      }
+      const send = (msg: ClientMessage) => ws!.send(JSON.stringify(msg))
+
+      send({ type: 'user_message', content: 'Turn 1 under Account A' })
+      await waitUntil(() => received.some(m => m.type === 'message_complete'))
+
+      const quotaErr = received.find(m => m.type === 'error' && m.code === 'ANTIGRAVITY_TURN_FAILED')
+      expect(quotaErr).toBeDefined()
+      expect((quotaErr as { message?: string }).message).toContain('Individual quota reached')
+      expect((quotaErr as { message?: string }).message).toContain('Account: alice@example.com')
+      expect(conversationService.needsAntigravityAccountRestart(sessionId)).toBe(false)
+
+      // Routine access_token refresh for Account A must NOT request a session restart
+      await writeFile(tokenFile, JSON.stringify({
+        token: { access_token: 'tok-a3', refresh_token: 'ref-a', expiry: '2026-12-08T01:00:00Z' },
+        auth_method: 'consumer',
+        id_token_email: 'alice@example.com',
+        writer_id: 'w3',
+      }), 'utf8')
+      expect(conversationService.needsAntigravityAccountRestart(sessionId)).toBe(false)
+
+      // 3. Externally switch to Account B (bob@example.com)
+      await writeFile(tokenFile, JSON.stringify({
+        token: { access_token: 'tok-b1', refresh_token: 'ref-b', expiry: '2026-12-08T02:00:00Z' },
+        auth_method: 'consumer',
+        id_token_email: 'bob@example.com',
+        writer_id: 'w4',
+      }), 'utf8')
+
+      // Status cache invalidates immediately and exposes Account B without Account A's stale tier
+      const afterSwitchCached = getAntigravityStatus()
+      expect(afterSwitchCached.status).toBe('unchecked')
+      expect(afterSwitchCached.tier).toBeUndefined()
+      expect(afterSwitchCached.account?.email).toBe('bob@example.com')
+
+      // Refresh status probes Account B and does NOT carry over Account A's Google AI Pro tier
+      const statusB = await discoverAntigravity({ force: true })
+      expect(statusB.status).toBe('ready')
+      expect(statusB.account?.email).toBe('bob@example.com')
+      expect(statusB.tier).toBeUndefined()
+
+      // Running idle session detects the account switch
+      expect(conversationService.needsAntigravityAccountRestart(sessionId)).toBe(true)
+
+      // 4. Send Turn 2 in the SAME session -> reconnects via session/resume under Account B!
+      const completesBeforeTurn2 = received.filter(m => m.type === 'message_complete').length
+      send({ type: 'user_message', content: 'Turn 2 under Account B' })
+      await waitUntil(() => received.filter(m => m.type === 'message_complete').length > completesBeforeTurn2)
+
+      expect(conversationService.needsAntigravityAccountRestart(sessionId)).toBe(false)
+      expect(conversationService.getAntigravitySessionAccount(sessionId)?.email).toBe('bob@example.com')
+
+      const switchNotice = received.find(
+        m => m.type === 'system_notification' && m.subtype === 'antigravity_account_switched',
+      ) as { data?: { previousAccount?: string; currentAccount?: string } } | undefined
+      expect(switchNotice?.data).toEqual({
+        previousAccount: 'alice@example.com',
+        currentAccount: 'bob@example.com',
+      })
+
+      const assistantReplies = received
+        .filter(m => m.type === 'content_delta' && typeof m.text === 'string')
+        .map(m => (m as { text: string }).text)
+        .join('')
+      expect(assistantReplies).toContain('Handled by bob@example.com')
+
+      const wireLines = (await readFile(wireFile, 'utf8'))
+        .trim()
+        .split('\n')
+        .map(line => JSON.parse(line) as { pid: number; boundEmail: string | null; method: string })
+      const turn1Prompt = wireLines.find(entry => entry.method === 'session/prompt' && entry.boundEmail === 'alice@example.com')
+      const turn2Resume = wireLines.find(entry => entry.method === 'session/resume' && entry.boundEmail === 'bob@example.com')
+      const turn2Prompt = wireLines.find(entry => entry.method === 'session/prompt' && entry.boundEmail === 'bob@example.com')
+      expect(turn1Prompt).toBeDefined()
+      expect(turn2Resume).toBeDefined()
+      expect(turn2Prompt).toBeDefined()
+      expect(turn2Prompt!.pid).not.toBe(turn1Prompt!.pid)
+
+      // 5. Switch to Account C when CLI rejects cross-account session/resume -> clear actionable error naming the switch
+      await writeFile(stateFile, JSON.stringify({ rejectResume: true }), 'utf8')
+      await writeFile(tokenFile, JSON.stringify({
+        token: { access_token: 'tok-c1', refresh_token: 'ref-c', expiry: '2026-12-08T03:00:00Z' },
+        auth_method: 'consumer',
+        id_token_email: 'carol@example.com',
+        writer_id: 'w5',
+      }), 'utf8')
+      expect(conversationService.needsAntigravityAccountRestart(sessionId)).toBe(true)
+
+      send({ type: 'user_message', content: 'Turn 3 with rejected resume' })
+      await waitUntil(() => received.some(m => m.type === 'error' && m.code === 'ANTIGRAVITY_RESUME_FAILED'))
+      const resumeErr = received.find(m => m.type === 'error' && m.code === 'ANTIGRAVITY_RESUME_FAILED') as { message?: string }
+      expect(resumeErr.message).toContain('bob@example.com')
+      expect(resumeErr.message).toContain('carol@example.com')
+      expect(resumeErr.message).toContain('Start a new chat')
+    } finally {
+      ws?.close()
+      await conversationService.stopAllSessionsAndWait(2_000)
+      server.stop(true)
+    }
+  }, 25_000)
+  test('bypassPermissions (Turbo) auto-approves non-interactive subagent permissions with allow_once while preserving interactive questions, allow_always safety, reject fallback, and file snapshots', async () => {
+    const workDir = join(sandboxDir, 'work-turbo-unit')
+    const appDataDir = join(sandboxDir, 'agy-appdata-turbo-unit')
+    const targetFile = join(workDir, 'edited.txt')
+    await mkdir(workDir, { recursive: true })
+    await writeFile(targetFile, 'before\n', 'utf8')
+    const swarmDir = join(appDataDir, 'brain', 'native-turbo-unit', '.system_generated', 'swarm')
+    await mkdir(swarmDir, { recursive: true })
+    await writeFile(join(swarmDir, 'members.json'), JSON.stringify({
+      members: {
+        't05-old-reduction': { conversation_id: 'child-conv-t05' },
+      },
+    }), 'utf8')
+
+    let onMessage: ((method: string, params: Record<string, unknown>, id?: number | string) => void) | undefined
+    const promptResolvers: Array<(value: Record<string, unknown>) => void> = []
+    const replies: Array<{ id: number | string; result?: Record<string, unknown>; errorCode?: number }> = []
+    const emitted: Record<string, unknown>[] = []
+    const appended: Record<string, unknown>[] = []
+
+    const unitAcp = {
+      sessionId: 'native-turbo-unit',
+      modelId: 'gemini-4-neon',
+      supportsImages: true,
+      supportsHttpMcp: true,
+      supportsSystemPromptAppend: true,
+      isOpen: true,
+      initialAvailableCommands: [],
+      launchedWithBypassPermissions: true,
+      permissionMode: 'bypassPermissions' as 'default' | 'bypassPermissions',
+      drained: Promise.resolve(),
+      set onMessage(fn: typeof onMessage) { onMessage = fn },
+      get onMessage() { return onMessage },
+      prompt: () => new Promise<Record<string, unknown>>(resolve => { promptResolvers.push(resolve) }),
+      reply: (id: number | string, result?: Record<string, unknown>, errorCode?: number) => {
+        replies.push({ id, result, errorCode })
+        return true
+      },
+      cancel: () => {
+        const resolve = promptResolvers.pop()
+        if (resolve) setTimeout(() => resolve({ stopReason: 'cancelled' }), 5)
+        return true
+      },
+      end: () => {},
+      close: () => {},
+    }
+
+    const conv = new AntigravityConversation(
+      unitAcp as unknown as ConstructorParameters<typeof AntigravityConversation>[0],
+      msg => emitted.push(msg),
+      async entries => { appended.push(...entries) },
+      {
+        sessionId: 'turbo-unit-session',
+        workDir,
+        antigravityAppDataDir: appDataDir,
+      },
+    )
+
+    expect(conv.send([{ type: 'text', text: 'Run swarm task in Turbo' }], 'u-turbo-1')).toBe(true)
+    await waitUntil(() => promptResolvers.length === 1)
+
+    // 1. Subagent run_command with both allow_once and allow_always auto-approves with allow_once ONLY
+    onMessage?.('session/request_permission', {
+      sessionId: 'native-turbo-unit',
+      toolCall: {
+        toolCallId: 'child-conv-t05:call_cmd_1',
+        name: 'run_command',
+        title: 'ls -la',
+        rawInput: { CommandLine: 'ls -la', toolSummary: 'List files' },
+        status: 'pending',
+      },
+      options: [
+        { optionId: 'allow_always_cmd', name: 'Always allow ls', kind: 'allow_always' },
+        { optionId: 'allow_once_cmd', name: 'Allow once', kind: 'allow_once' },
+        { optionId: 'reject_once_cmd', name: 'Deny', kind: 'reject_once' },
+      ],
+    }, 'perm-cmd-1')
+
+    expect(replies).toContainEqual({
+      id: 'perm-cmd-1',
+      result: { outcome: { outcome: 'selected', optionId: 'allow_once_cmd' } },
+      errorCode: undefined,
+    })
+    expect(emitted.filter(m => m.type === 'control_request')).toHaveLength(0)
+    const cmdToolUse = emitted.find(m => {
+      const blocks = (m.message as { content?: Array<Record<string, unknown>> } | undefined)?.content
+      return blocks?.some(b => b.type === 'tool_use' && b.id === 'child-conv-t05:call_cmd_1')
+    })
+    expect(cmdToolUse).toBeDefined()
+    expect(((cmdToolUse!.message as { content: Array<Record<string, unknown>> }).content)[0]!).toMatchObject({
+      name: 'Bash',
+      input: {
+        command: 'ls -la',
+        description: 'List files',
+      },
+    })
+    onMessage?.('session/update', {
+      sessionId: 'native-turbo-unit',
+      update: { sessionUpdate: 'tool_call_update', toolCallId: 'child-conv-t05:call_cmd_1', status: 'completed', rawOutput: { output: 'edited.txt' } },
+    })
+
+    // 2. Subagent edit_file after sparse tool_call auto-approves with allow_once AND records pre-edit file snapshot
+    onMessage?.('session/update', {
+      sessionId: 'native-turbo-unit',
+      update: {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'child-conv-t05:call_edit_1',
+        name: 'edit_file',
+        title: 'Edit edited.txt',
+        status: 'in_progress',
+      },
+    })
+    onMessage?.('session/request_permission', {
+      sessionId: 'native-turbo-unit',
+      toolCall: {
+        toolCallId: 'child-conv-t05:call_edit_1',
+        name: 'edit_file',
+        rawInput: { Path: targetFile, Target: 'before', Replacement: 'after' },
+        status: 'pending',
+      },
+      options: [
+        { optionId: 'allow_once_edit', name: 'Allow once', kind: 'allow_once' },
+        { optionId: 'allow_always_edit', name: 'Always allow edits', kind: 'allow_always' },
+        { optionId: 'reject_once_edit', name: 'Deny', kind: 'reject_once' },
+      ],
+    }, 'perm-edit-1')
+
+    expect(replies).toContainEqual({
+      id: 'perm-edit-1',
+      result: { outcome: { outcome: 'selected', optionId: 'allow_once_edit' } },
+      errorCode: undefined,
+    })
+    expect(emitted.filter(m => m.type === 'control_request')).toHaveLength(0)
+    await writeFile(targetFile, 'after\n', 'utf8')
+    onMessage?.('session/update', {
+      sessionId: 'native-turbo-unit',
+      update: { sessionUpdate: 'tool_call_update', toolCallId: 'child-conv-t05:call_edit_1', status: 'completed', rawOutput: {} },
+    })
+
+    // 3. Subagent interactive <childId>:interaction_* question MUST still prompt even in Turbo
+    onMessage?.('session/request_permission', {
+      sessionId: 'native-turbo-unit',
+      toolCall: {
+        toolCallId: 'child-conv-t05:interaction_q1',
+        title: 'Pick deploy target',
+        rawInput: { question: 'Pick deploy target' },
+        status: 'pending',
+      },
+      options: [
+        { optionId: 'opt_staging', name: 'Staging', kind: 'allow_once' },
+        { optionId: 'opt_prod', name: 'Production', kind: 'allow_once' },
+      ],
+    }, 'perm-inter-1')
+
+    const interactionReqs = emitted.filter(m => m.type === 'control_request') as Array<{ request_id: string; request: Record<string, unknown> }>
+    expect(interactionReqs).toHaveLength(1)
+    expect(interactionReqs[0]!.request.tool_name).toBe('AskUserQuestion')
+    expect(interactionReqs[0]!.request.subagent_name).toBe('t05-old-reduction')
+    expect(conv.respond(interactionReqs[0]!.request_id, true, { answers: { 'Pick deploy target': 'Staging' } })).toBe(true)
+    expect(replies).toContainEqual({
+      id: 'perm-inter-1',
+      result: { outcome: { outcome: 'selected', optionId: 'opt_staging' } },
+      errorCode: undefined,
+    })
+
+    // 4. Native elicitation/create question MUST still prompt in Turbo
+    onMessage?.('elicitation/create', {
+      sessionId: 'native-turbo-unit',
+      toolCallId: 'call_elicit_turbo',
+      mode: 'form',
+      message: 'The agent has a question.',
+      requestedSchema: {
+        type: 'object',
+        properties: {
+          q1: {
+            type: 'string',
+            title: 'Release channel',
+            oneOf: [
+              { const: 'beta', title: 'Beta' },
+              { const: 'stable', title: 'Stable' },
+            ],
+          },
+          q1_other: { type: 'string', title: 'Other' },
+        },
+        required: ['q1'],
+      },
+    }, 'elicit-turbo-1')
+    const afterElicitReqs = emitted.filter(m => m.type === 'control_request') as Array<{ request_id: string; request: Record<string, unknown> }>
+    expect(afterElicitReqs).toHaveLength(2)
+    expect(afterElicitReqs[1]!.request.tool_name).toBe('AskUserQuestion')
+    expect(conv.respond(afterElicitReqs[1]!.request_id, true, { answers: { 'Release channel': 'Beta' } })).toBe(true)
+    expect(replies).toContainEqual({
+      id: 'elicit-turbo-1',
+      result: { action: 'accept', content: { q1: 'beta' } },
+      errorCode: undefined,
+    })
+
+    // 5. Permission with ONLY allow_always (no allow_once) MUST NOT silently promote to persistent allow_always
+    onMessage?.('session/request_permission', {
+      sessionId: 'native-turbo-unit',
+      toolCall: {
+        toolCallId: 'child-conv-t05:call_perm_only_always',
+        name: 'run_command',
+        title: 'Persistent grant',
+        rawInput: { CommandLine: 'chmod +x script.sh' },
+        status: 'pending',
+      },
+      options: [
+        { optionId: 'allow_always_only', name: 'Always allow chmod', kind: 'allow_always' },
+        { optionId: 'reject_only', name: 'Deny', kind: 'reject_once' },
+      ],
+    }, 'perm-always-only')
+
+    const afterAlwaysOnlyReqs = emitted.filter(m => m.type === 'control_request') as Array<{ request_id: string; request: Record<string, unknown> }>
+    expect(afterAlwaysOnlyReqs).toHaveLength(3)
+    expect(afterAlwaysOnlyReqs[2]!.request.tool_name).toBe('Bash')
+    expect(afterAlwaysOnlyReqs[2]!.request.subagent_name).toBe('t05-old-reduction')
+    expect(replies.some(r => r.id === 'perm-always-only')).toBe(false)
+    expect(conv.respond(afterAlwaysOnlyReqs[2]!.request_id, false)).toBe(true)
+    expect(replies).toContainEqual({
+      id: 'perm-always-only',
+      result: { outcome: { outcome: 'selected', optionId: 'reject_only' } },
+      errorCode: undefined,
+    })
+
+    // 6. Permission with no allow options falls back to reject_once without emitting a card
+    onMessage?.('session/request_permission', {
+      sessionId: 'native-turbo-unit',
+      toolCall: {
+        toolCallId: 'child-conv-t05:call_reject_only',
+        name: 'run_command',
+        title: 'Blocked command',
+        rawInput: { CommandLine: 'rm -rf /' },
+        status: 'pending',
+      },
+      options: [
+        { optionId: 'reject_blocked', name: 'Deny', kind: 'reject_once' },
+      ],
+    }, 'perm-reject-only')
+    expect(emitted.filter(m => m.type === 'control_request')).toHaveLength(3)
+    expect(replies).toContainEqual({
+      id: 'perm-reject-only',
+      result: { outcome: { outcome: 'selected', optionId: 'reject_blocked' } },
+      errorCode: undefined,
+    })
+
+    // 7. Non-bypass mode still prompts for subagent commands
+    unitAcp.permissionMode = 'default'
+    onMessage?.('session/request_permission', {
+      sessionId: 'native-turbo-unit',
+      toolCall: {
+        toolCallId: 'child-conv-t05:call_cmd_default',
+        name: 'run_command',
+        title: 'grep foo',
+        rawInput: { CommandLine: 'grep foo .' },
+        status: 'pending',
+      },
+      options: [
+        { optionId: 'allow_once_default', name: 'Allow once', kind: 'allow_once' },
+        { optionId: 'reject_once_default', name: 'Deny', kind: 'reject_once' },
+      ],
+    }, 'perm-default-1')
+    const afterDefaultReqs = emitted.filter(m => m.type === 'control_request') as Array<{ request_id: string; request: Record<string, unknown> }>
+    expect(afterDefaultReqs).toHaveLength(4)
+    expect(afterDefaultReqs[3]!.request.tool_name).toBe('Bash')
+    expect(afterDefaultReqs[3]!.request.subagent_name).toBe('t05-old-reduction')
+    expect(conv.respond(afterDefaultReqs[3]!.request_id, true)).toBe(true)
+
+    promptResolvers.pop()?.({ stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 25 } })
+    await conv.pendingTurnCompletion
+
+    // Verify file-history-snapshot recorded the auto-approved sparse edit's pre-edit state
+    const snapshotEntry = appended.find(e => e.type === 'file-history-snapshot') as {
+      snapshot?: { trackedFileBackups?: Record<string, { backupFileName?: string | null }> }
+    } | undefined
+    expect(snapshotEntry).toBeDefined()
+    const backups = snapshotEntry?.snapshot?.trackedFileBackups ?? {}
+    expect(Object.keys(backups).some(key => key.endsWith('edited.txt'))).toBe(true)
+  })
+
+  test('WS Turbo (bypassPermissions) auto-approves subagent commands on initial launch and after mid-turn switch to Turbo, and restores approval prompts after leaving Turbo', async () => {
+    const fake = await installFakeAgy(sandboxDir, 'ready')
+    process.env.PATH = `${fake.binDir}:/usr/bin:/bin`
+    const workDir = join(sandboxDir, 'work-turbo-ws')
+    const appDataDir = join(sandboxDir, 'agy-appdata-turbo-ws')
+    const prevAppDataDir = process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR
+    process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR = appDataDir
+    await mkdir(workDir, { recursive: true })
+    const swarmDir = join(appDataDir, 'brain', 'native-session-1', '.system_generated', 'swarm')
+    await mkdir(swarmDir, { recursive: true })
+    await writeFile(join(swarmDir, 'members.json'), JSON.stringify({
+      members: {
+        't05-old-reduction': { conversation_id: 'child-conv-t05' },
+      },
+    }), 'utf8')
+
+    const server = startServer(0, '127.0.0.1')
+    const baseUrl = `http://127.0.0.1:${server.port}`
+    const wsBaseUrl = `ws://127.0.0.1:${server.port}`
+
+    let ws: WebSocket | undefined
+    try {
+      // 1. New Antigravity session created in Turbo (bypassPermissions)
+      const createRes = await fetch(`${baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          workDir,
+          providerId: ANTIGRAVITY_PROVIDER_ID,
+          modelId: ANTIGRAVITY_DEFAULT_MODEL,
+          permissionMode: 'bypassPermissions',
+        }),
+      })
+      expect(createRes.status).toBe(201)
+      const { sessionId } = await createRes.json() as { sessionId: string }
+
+      const received: ServerMessage[] = []
+      ws = new WebSocket(`${wsBaseUrl}/ws/${sessionId}`)
+      await new Promise<void>((resolve, reject) => {
+        ws!.onopen = () => resolve()
+        ws!.onerror = () => reject(new Error('WS failed to connect'))
+      })
+      ws.onmessage = (event) => {
+        received.push(JSON.parse(String(event.data)) as ServerMessage)
+      }
+      const send = (msg: ClientMessage) => ws!.send(JSON.stringify(msg))
+
+      // Turn 1 in Turbo: subagent run_command auto-approves with allow_once without emitting permission_request
+      send({ type: 'user_message', content: 'Run team worker [swarm-subagent-perm]' })
+      await waitUntil(() => received.some(m => m.type === 'message_complete'))
+
+      expect(received.filter(m => m.type === 'permission_request')).toHaveLength(0)
+      expect(received.some(m => m.type === 'tool_use_complete' && m.toolUseId === 'child-conv-t05:call_swarm_1')).toBe(true)
+      expect(received.some(m => m.type === 'tool_result' && m.toolUseId === 'child-conv-t05:call_swarm_1')).toBe(true)
+
+      const wireAfterTurn1 = await fake.readWire()
+      const firstPermReply = wireAfterTurn1.find(w => w.id === 'perm-swarm-1')
+      expect(firstPermReply?.result).toEqual({ outcome: { outcome: 'selected', optionId: 'allow_once_swarm' } })
+
+      // 2. Leave Turbo -> default restarts without --dangerously-skip-permissions and restores subagent approval card
+      send({ type: 'set_permission_mode', mode: 'default' })
+      await waitUntil(() => received.some(m => m.type === 'permission_mode_changed' && m.mode === 'default'))
+
+      const completionsBeforeDefault = received.filter(m => m.type === 'message_complete').length
+      send({ type: 'user_message', content: 'Run team worker in default [swarm-subagent-perm]' })
+      await waitUntil(() => received.some(m => m.type === 'permission_request'))
+
+      const defaultPerm = received.find(m => m.type === 'permission_request') as Extract<ServerMessage, { type: 'permission_request' }>
+      expect(defaultPerm.toolName).toBe('Bash')
+      expect(defaultPerm.subagentName).toBe('t05-old-reduction')
+
+      // 3. Mid-turn switch from default -> Turbo defers restart until current turn completes, then restarts in Turbo
+      const spawnsBeforeMidTurnSwitch = (await fake.readWire()).filter(w => Array.isArray(w.argv)).length
+      send({ type: 'set_permission_mode', mode: 'bypassPermissions' })
+      await new Promise(resolve => setTimeout(resolve, 60))
+      expect((await fake.readWire()).filter(w => Array.isArray(w.argv)).length).toBe(spawnsBeforeMidTurnSwitch)
+
+      send({ type: 'permission_response', requestId: defaultPerm.requestId, allowed: true })
+      await waitUntil(() => received.filter(m => m.type === 'message_complete').length > completionsBeforeDefault)
+      await waitUntil(() => received.some(m => m.type === 'permission_mode_changed' && m.mode === 'bypassPermissions'))
+
+      const wireAfterReenter = await fake.readWire()
+      const reenterSpawn = wireAfterReenter.filter(w => Array.isArray(w.argv)).at(-1)
+      expect(reenterSpawn?.argv).toEqual(['acp', '--process-per-session', '--dangerously-skip-permissions'])
+
+      // 4. Subsequent turn after switching back to Turbo auto-approves subagent commands with zero new permission_request cards
+      const permCountBeforeTurbo2 = received.filter(m => m.type === 'permission_request').length
+      const completionsBeforeTurbo2 = received.filter(m => m.type === 'message_complete').length
+      send({ type: 'user_message', content: 'Run team worker after Turbo switch [swarm-subagent-perm]' })
+      await waitUntil(() => received.filter(m => m.type === 'message_complete').length > completionsBeforeTurbo2)
+
+      expect(received.filter(m => m.type === 'permission_request')).toHaveLength(permCountBeforeTurbo2)
+      const wireFinal = await fake.readWire()
+      const reenterPid = reenterSpawn!.pid
+      const reenterReply = wireFinal.find(w => w.pid === reenterPid && w.id === 'perm-swarm-1')
+      expect(reenterReply?.result).toEqual({ outcome: { outcome: 'selected', optionId: 'allow_once_swarm' } })
+    } finally {
+      ws?.close()
+      if (prevAppDataDir === undefined) delete process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR
+      else process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR = prevAppDataDir
+      await conversationService.stopAllSessionsAndWait(2_000)
+      server.stop(true)
+    }
+  }, 20_000)
 })
 
 async function waitUntil(predicate: () => boolean | Promise<boolean>, timeoutMs = 8_000): Promise<void> {

@@ -66,6 +66,7 @@ import { detectPlatform } from '../../lib/workspace/shortcuts'
 import {
   buildSidebarProjectPreferences,
   hasSidebarProjectPreferences,
+  normalizeProjectKeyList,
   normalizeSidebarProjectPreferences,
   readCachedSidebarProjectPreferences,
   readStoredProjectCollapsed,
@@ -80,6 +81,7 @@ import {
   type SidebarProjectSortBy,
 } from './sidebarProjectPreferenceStorage'
 import { useSessionListAutoRefresh } from '../../hooks/useSessionListAutoRefresh'
+import { useLiveSessionActivity } from '../../hooks/useLiveSessionActivity'
 import { useSidebarTransition } from '../../hooks/useSidebarTransition'
 import { useTeamRunningSessionIds } from '@/hooks/useTeamRunningSessionIds'
 import { runSessionMarkdownAction, type SessionMarkdownActionMode } from '@/lib/sessionMarkdown'
@@ -151,6 +153,7 @@ export function Sidebar({
   const t = useTranslation()
   const sessions = useSessionStore((s) => s.sessions)
   const projectHistory = useSessionStore((s) => s.projectHistory)
+  const recentHistory = useSessionStore((s) => s.recentHistory)
   const projectSessionTotals = useSessionStore((s) => s.projectSessionTotals)
   const projectArchivedTotals = useSessionStore((s) => s.projectArchivedTotals)
   const isLoading = useSessionStore((s) => s.isLoading)
@@ -191,9 +194,18 @@ export function Sidebar({
   const runningChatSessionIds = useChatStore(useShallow((s) =>
     Object.keys(s.sessions).filter((sessionId) => {
       const sessionState = s.sessions[sessionId]!
-      return sessionState.chatState !== 'idle' || hasRunningBackgroundTasks(sessionState.backgroundAgentTasks)
+      return (
+        sessionState.chatState !== 'idle' ||
+        sessionState.isPreparingTurn === true ||
+        sessionState.cliRunState === 'running' ||
+        hasRunningBackgroundTasks(sessionState.backgroundAgentTasks)
+      )
     })))
+  const connectedChatSessionIds = useChatStore(useShallow((s) =>
+    Object.keys(s.sessions).filter((sessionId) => s.sessions[sessionId]?.connectionState === 'connected'),
+  ))
   const attentionSessionIdList = useChatStore(useShallow((s) => collectAttentionIds(s.sessions)))
+  const liveActivity = useLiveSessionActivity()
   const closeTab = useTabStore((s) => s.closeTab)
   const disconnectSession = useChatStore((s) => s.disconnectSession)
   const fileManagerPlatform = useOpenTargetStore((s) => (
@@ -216,7 +228,8 @@ export function Sidebar({
   const [expandedProjectKeys, setExpandedProjectKeys] = useState<Set<string>>(new Set())
   const [collapsedProjectKeys, setCollapsedProjectKeys] = useState<Set<string>>(() => readStoredProjectCollapsed())
   const [projectOrder, setProjectOrder] = useState<string[]>(() => readStoredProjectOrder())
-  const [pinnedProjectKeys, setPinnedProjectKeys] = useState<Set<string>>(() => readStoredProjectPins())
+  const [pinnedProjectKeys, setPinnedProjectKeys] = useState<string[]>(() => readStoredProjectPins())
+  const pinnedProjectKeySet = useMemo(() => new Set(pinnedProjectKeys), [pinnedProjectKeys])
   const pinnedSessionIds = useSessionStore((s) => s.pinnedSessionIds)
   const [hiddenProjectKeys, setHiddenProjectKeys] = useState<Set<string>>(() => readStoredProjectHidden())
   const [projectOrganization, setProjectOrganizationState] = useState<SidebarProjectOrganization>(() => readStoredProjectOrganization())
@@ -398,7 +411,7 @@ export function Sidebar({
    * 一份持久化偏好比再引入一个平行开关更省事，也不会有两处互相说不通的状态。
    */
   const isTaskView = projectOrganization === 'time'
-  const showInitialLoading = isLoading && sessions.length === 0
+  const showInitialLoading = (isLoading || (isTaskView && recentHistory.isLoading)) && sessions.length === 0
   const showRefreshLoading = showInitialLoading
   // Every index state is an implementation detail of how the list is loaded,
   // not something the user acts on. Even `degraded` only changes the source
@@ -416,21 +429,59 @@ export function Sidebar({
   // Merged into `runningSessionIds` so the row spinner, task-view grouping, and
   // single/batch archive guards stay consistent with the tab bar (#1524).
   const teamRunningSessionIds = useTeamRunningSessionIds()
-  const runningSessionIds = useMemo(() => {
-    const ids = new Set<string>()
+  const connectedChatSessionIdSet = useMemo(() => new Set(connectedChatSessionIds), [connectedChatSessionIds])
+  const { runningSessionIds, attentionSessionIds } = useMemo(() => {
+    const running = new Set<string>()
+    const attention = new Set<string>(attentionSessionIdList)
     for (const tab of tabs) {
-      if (tab.type === 'session' && tab.status === 'running') ids.add(tab.sessionId)
+      if (tab.type === 'session' && tab.status === 'running') running.add(tab.sessionId)
     }
-    for (const sessionId of runningChatSessionIds) ids.add(sessionId)
-    for (const sessionId of teamRunningSessionIds) ids.add(sessionId)
-    return ids
-  }, [runningChatSessionIds, tabs, teamRunningSessionIds])
-  // 停在权限请求上的会话在 `runningSessionIds` 里也算「没结束」，但它不是在
-  // 干活而是在等人。两个视图都要把这两种状态分开显示。
-  // 判定看挂起的请求记录而不是 `chatState`：`status` / `session_state` 消息会在
-  // 卡片还开着的时候把 chatState 改掉，按它判定会在有卡的会话上熄灯。tab 栏与
-  // 这里共用同一个 `sessionNeedsAttention`，不要各写各的。
-  const attentionSessionIds = useMemo(() => new Set(attentionSessionIdList), [attentionSessionIdList])
+    for (const sessionId of runningChatSessionIds) running.add(sessionId)
+    for (const sessionId of teamRunningSessionIds) running.add(sessionId)
+    // Merge server-reported live activity for sessions this renderer does not
+    // hold a connected socket to (restored unvisited tabs, backgrounded runs,
+    // detached Antigravity ACP wakeups, or sessions active in another window).
+    for (const [sessionId, state] of liveActivity) {
+      if (connectedChatSessionIdSet.has(sessionId)) continue
+      if (state === 'waiting') {
+        attention.add(sessionId)
+        running.add(sessionId)
+      } else {
+        running.add(sessionId)
+      }
+    }
+    return { runningSessionIds: running, attentionSessionIds: attention }
+  }, [attentionSessionIdList, connectedChatSessionIdSet, liveActivity, runningChatSessionIds, tabs, teamRunningSessionIds])
+  const lastMissingLiveFetchKeyRef = useRef('')
+  useEffect(() => {
+    if (liveActivity.size === 0) {
+      lastMissingLiveFetchKeyRef.current = ''
+      return
+    }
+    if (isLoading) return
+    const missingIds = [...liveActivity.keys()].filter((id) => !sessionsById.has(id)).sort()
+    if (missingIds.length === 0) {
+      lastMissingLiveFetchKeyRef.current = ''
+      return
+    }
+    const missingKey = missingIds.join(',')
+    if (lastMissingLiveFetchKeyRef.current === missingKey) return
+    lastMissingLiveFetchKeyRef.current = missingKey
+    void fetchSessions()
+  }, [fetchSessions, isLoading, liveActivity, sessionsById])
+  useEffect(() => {
+    if (!isTaskView || archiveView) return
+    if (!recentHistory.initialized && !recentHistory.isLoading && !recentHistory.error) {
+      void useSessionStore.getState().loadMoreRecentSessions()
+    }
+  }, [archiveView, isTaskView, recentHistory.error, recentHistory.initialized, recentHistory.isLoading])
+  useEffect(() => {
+    if (isTaskView) return
+    useSessionStore.getState().releaseRecentHistory()
+  }, [isTaskView])
+  useEffect(() => () => {
+    useSessionStore.getState().releaseRecentHistory()
+  }, [])
   // Row times ("10m ago") and the task view's day buckets read the clock. They
   // used to refresh as a side effect of re-rendering on every streamed token;
   // a minute tick keeps them current without that.
@@ -616,7 +667,7 @@ export function Sidebar({
   ) => {
     const normalized = normalizeSidebarProjectPreferences(preferences)
     setProjectOrder(normalized.projectOrder)
-    setPinnedProjectKeys(new Set(normalized.pinnedProjects))
+    setPinnedProjectKeys(normalized.pinnedProjects)
     if (options?.authoritative) {
       useSessionStore.getState().hydratePinnedSessionsFromPreferences(normalized.pinnedSessions, {
         authoritative: true,
@@ -740,7 +791,7 @@ export function Sidebar({
   }, [isBatchMode])
 
   const handleProjectDragStart = useCallback((event: React.DragEvent, projectKey: string) => {
-    if (isBatchMode) {
+    if (isBatchMode || (!pinnedProjectKeySet.has(projectKey) && projectOrganization === 'project')) {
       event.preventDefault()
       return
     }
@@ -748,11 +799,17 @@ export function Sidebar({
     setDraggingProjectKey(projectKey)
     event.dataTransfer.effectAllowed = 'move'
     event.dataTransfer.setData('text/plain', projectKey)
-  }, [isBatchMode])
+  }, [isBatchMode, pinnedProjectKeySet, projectOrganization])
 
   const handleProjectDragOver = useCallback((event: React.DragEvent<HTMLElement>, projectKey: string) => {
     const sourceProjectKey = draggingProjectKey || event.dataTransfer.getData('text/plain')
     if (!sourceProjectKey || sourceProjectKey === projectKey) return
+    const sourcePinned = pinnedProjectKeySet.has(sourceProjectKey)
+    const targetPinned = pinnedProjectKeySet.has(projectKey)
+    if (sourcePinned !== targetPinned || (!sourcePinned && projectOrganization === 'project')) {
+      setProjectDropTarget((current) => (current ? null : current))
+      return
+    }
     event.preventDefault()
     event.dataTransfer.dropEffect = 'move'
     const position = getProjectDropPosition(event)
@@ -761,7 +818,7 @@ export function Sidebar({
         ? current
         : { key: projectKey, position }
     ))
-  }, [draggingProjectKey])
+  }, [draggingProjectKey, pinnedProjectKeySet, projectOrganization])
 
   const clearProjectDragState = useCallback(() => {
     setDraggingProjectKey(null)
@@ -782,8 +839,42 @@ export function Sidebar({
       return
     }
 
+    const sourcePinned = pinnedProjectKeySet.has(sourceProjectKey)
+    const targetPinned = pinnedProjectKeySet.has(targetProjectKey)
+    if (sourcePinned !== targetPinned || (!sourcePinned && projectOrganization === 'project')) {
+      clearProjectDragState()
+      return
+    }
+
+    if (sourcePinned) {
+      const nextPinned = moveProjectKey(
+        pinnedProjectKeys,
+        sourceProjectKey,
+        targetProjectKey,
+        dropPosition,
+      )
+      const pinnedUnchanged = nextPinned.length === pinnedProjectKeys.length
+        && nextPinned.every((key, index) => key === pinnedProjectKeys[index])
+      if (!pinnedUnchanged) {
+        setPinnedProjectKeys(nextPinned)
+        persistSidebarProjectPreferences(buildSidebarProjectPreferences(
+          projectOrder,
+          nextPinned,
+          hiddenProjectKeys,
+          projectOrganization,
+          projectSortBy,
+          pinnedSessionIdsRef.current,
+        ))
+      }
+      clearProjectDragState()
+      return
+    }
+
+    const unpinnedProjectKeys = orderedProjectGroups
+      .filter((project) => !pinnedProjectKeySet.has(project.key))
+      .map((project) => project.key)
     const nextOrder = moveProjectKey(
-      orderedProjectGroups.map((project) => project.key),
+      unpinnedProjectKeys,
       sourceProjectKey,
       targetProjectKey,
       dropPosition,
@@ -791,7 +882,7 @@ export function Sidebar({
     setProjectOrder(nextOrder)
     persistSidebarProjectPreferences(buildSidebarProjectPreferences(nextOrder, pinnedProjectKeys, hiddenProjectKeys, projectOrganization, projectSortBy, pinnedSessionIdsRef.current))
     clearProjectDragState()
-  }, [clearProjectDragState, draggingProjectKey, hiddenProjectKeys, orderedProjectGroups, persistSidebarProjectPreferences, pinnedProjectKeys, projectDropTarget, projectOrganization, projectSortBy])
+  }, [clearProjectDragState, draggingProjectKey, hiddenProjectKeys, orderedProjectGroups, persistSidebarProjectPreferences, pinnedProjectKeys, pinnedProjectKeySet, projectDropTarget, projectOrder, projectOrganization, projectSortBy])
 
   const openDraftForWorkDir = useCallback((workDir?: string) => {
     // Do not allocate a standard server session before the user can choose
@@ -1005,12 +1096,9 @@ export function Sidebar({
   const togglePinnedProject = useCallback((projectKey: string) => {
     setProjectContextMenu(null)
     setPinnedProjectKeys((current) => {
-      const next = new Set(current)
-      if (next.has(projectKey)) {
-        next.delete(projectKey)
-      } else {
-        next.add(projectKey)
-      }
+      const next = current.includes(projectKey)
+        ? current.filter((key) => key !== projectKey)
+        : normalizeProjectKeyList([projectKey, ...current])
       persistSidebarProjectPreferences(buildSidebarProjectPreferences(projectOrder, next, hiddenProjectKeys, projectOrganization, projectSortBy, pinnedSessionIdsRef.current))
       return next
     })
@@ -1804,7 +1892,21 @@ export function Sidebar({
               fadeTop
               fadeBottom
               onScroll={(event) => {
-                notifyProjectHistoryAtSidebarBottom(event.currentTarget)
+                const el = event.currentTarget
+                if (isTaskView && !archiveView) {
+                  const history = useSessionStore.getState().recentHistory
+                  if (
+                    history.initialized &&
+                    history.hasMore &&
+                    !history.isLoading &&
+                    !history.error &&
+                    el.scrollHeight - el.clientHeight - el.scrollTop <= 96
+                  ) {
+                    void useSessionStore.getState().loadMoreRecentSessions()
+                  }
+                  return
+                }
+                notifyProjectHistoryAtSidebarBottom(el)
               }}
               onScrollCapture={() => {
                 clearGitPrHoverTimers()
@@ -1840,7 +1942,7 @@ export function Sidebar({
                 <div className="px-2 py-4 text-center text-[12px] text-[var(--color-text-tertiary)]">
                   {t('common.loading')}
                 </div>
-              ) : filteredSessions.length === 0 && (isTaskView || visibleProjectGroups.length === 0) && (
+              ) : filteredSessions.length === 0 && !(isTaskView && recentHistory.error) && (isTaskView || visibleProjectGroups.length === 0) && (
                 <div className="px-2 py-2">
                   <EmptyState variant="inline" title={t('sidebar.noSessions')} />
                 </div>
@@ -1870,6 +1972,10 @@ export function Sidebar({
                   onGitPrHoverStart={handleGitPrHoverStart}
                   onGitPrHoverEnd={handleGitPrHoverEnd}
                   onGitPrOpenPopover={handleGitPrOpenPopover}
+                  hasMore={recentHistory.initialized && recentHistory.hasMore}
+                  isLoadingMore={recentHistory.isLoading && !showInitialLoading}
+                  loadMoreError={recentHistory.error}
+                  onLoadMore={() => void useSessionStore.getState().loadMoreRecentSessions()}
                   t={t}
                 />
               ) : (
@@ -1982,7 +2088,8 @@ export function Sidebar({
                     const groupSelectedCount = groupIds.filter((id) => selectedSessionIds.has(id)).length
                 const history = projectHistory[project.key]
                 const isProjectDragging = draggingProjectKey === project.key
-                const isProjectPinned = pinnedProjectKeys.has(project.key)
+                const isProjectPinned = pinnedProjectKeySet.has(project.key)
+                const canDragProject = !isBatchMode && (isProjectPinned || projectOrganization !== 'project')
                 const dropBefore = projectDropTarget?.key === project.key && projectDropTarget.position === 'before'
                 const dropAfter = projectDropTarget?.key === project.key && projectDropTarget.position === 'after'
                 const isHighlightedProject = highlightedProject?.key === project.key
@@ -2007,12 +2114,12 @@ export function Sidebar({
                       <button
                         type="button"
                         data-sidebar-project-header
-                        draggable={!isBatchMode}
+                        draggable={canDragProject}
                         onDragStart={(event) => handleProjectDragStart(event, project.key)}
                         onDragEnd={clearProjectDragState}
                         onClick={() => toggleProjectCollapsed(project.key)}
                         data-state={projectCollapsed ? 'closed' : 'open'}
-                        className={`flex h-7 min-w-0 flex-1 cursor-grab items-center gap-2 rounded-[var(--radius-control)] text-left transition-colors active:cursor-grabbing hover:bg-[var(--color-sidebar-item-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] ${
+                        className={`flex h-7 min-w-0 flex-1 ${canDragProject ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'} items-center gap-2 rounded-[var(--radius-control)] text-left transition-colors hover:bg-[var(--color-sidebar-item-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] ${
                           isHighlightedProject
                             ? 'v6c-raised v6c-active-bar pl-3 pr-2 text-[var(--color-text-primary)]'
                             : 'px-2'
@@ -2380,7 +2487,7 @@ export function Sidebar({
       {projectContextMenu && (() => {
         const project = orderedProjectGroups.find((group) => group.key === projectContextMenu.key)
         if (!project) return null
-        const pinned = pinnedProjectKeys.has(project.key)
+        const pinned = pinnedProjectKeySet.has(project.key)
         const hidden = hiddenProjectKeys.has(project.key)
         return createPortal(
           <div
@@ -2871,15 +2978,23 @@ function groupByProject(
 function applyProjectOrder(
   groups: ProjectGroup[],
   projectOrder: string[],
-  pinnedProjectKeys: Set<string>,
+  pinnedProjects: readonly string[],
   organization: SidebarProjectOrganization,
   sortBy: SidebarProjectSortBy,
 ): ProjectGroup[] {
+  const pinnedIndex = new Map<string, number>()
+  for (const key of pinnedProjects) {
+    if (!pinnedIndex.has(key)) pinnedIndex.set(key, pinnedIndex.size)
+  }
   const orderIndex = new Map(projectOrder.map((key, index) => [key, index]))
   return [...groups].sort((a, b) => {
-    const aPinned = pinnedProjectKeys.has(a.key)
-    const bPinned = pinnedProjectKeys.has(b.key)
-    if (aPinned !== bPinned) return aPinned ? -1 : 1
+    const aPinnedIndex = pinnedIndex.get(a.key)
+    const bPinnedIndex = pinnedIndex.get(b.key)
+    if (aPinnedIndex !== undefined && bPinnedIndex !== undefined) {
+      return aPinnedIndex - bPinnedIndex
+    }
+    if (aPinnedIndex !== undefined) return -1
+    if (bPinnedIndex !== undefined) return 1
     if (organization === 'project') {
       const titleOrder = a.title.localeCompare(b.title)
       return titleOrder || a.key.localeCompare(b.key)

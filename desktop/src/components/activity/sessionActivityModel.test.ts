@@ -4,6 +4,7 @@ import {
   buildSessionActivityModel,
   getMainSessionActivityModel,
   getVisibleActivitySections,
+  hasRunningSessionActivity,
   hasVisibleSessionActivity,
 } from './sessionActivityModel'
 import { createBackgroundTaskDismissKey } from '../../lib/backgroundTasks'
@@ -2993,5 +2994,52 @@ describe('delegated sessions', () => {
     const model = buildMainSessionActivityModel({ ...base, delegatedSessions: [] })
     expect(hasVisibleSessionActivity(model)).toBe(false)
     expect(model.badgeCount).toBe(0)
+  })
+})
+
+describe('hasRunningSessionActivity', () => {
+  const base = {
+    sessionId: 'session-running-check',
+    messages: [],
+    tasks: [],
+    completedAndDismissed: false,
+    backgroundTasks: [],
+    agentNotifications: [],
+  }
+
+  it('returns true while a SubAgent, CLI task, or background command is actively running', () => {
+    expect(hasRunningSessionActivity(buildMainSessionActivityModel({
+      ...base,
+      backgroundTasks: [background({ taskId: 'agent-1', taskType: 'local_agent', status: 'running' })],
+    }))).toBe(true)
+
+    expect(hasRunningSessionActivity(buildMainSessionActivityModel({
+      ...base,
+      tasks: [task({ id: 't1', status: 'in_progress' })],
+      isForegroundTurnActive: true,
+    }))).toBe(true)
+
+    expect(hasRunningSessionActivity(buildMainSessionActivityModel({
+      ...base,
+      backgroundTasks: [background({ taskId: 'sh-1', taskType: 'local_bash', status: 'running' })],
+    }))).toBe(true)
+  })
+
+  it('returns false when activity only contains pending, completed, failed, or stopped rows', () => {
+    const model = buildMainSessionActivityModel({
+      ...base,
+      tasks: [
+        task({ id: 't1', status: 'completed' }),
+        task({ id: 't2', status: 'pending' }),
+      ],
+      isForegroundTurnActive: true,
+      backgroundTasks: [
+        background({ taskId: 'agent-done', taskType: 'local_agent', status: 'completed' }),
+        background({ taskId: 'sh-failed', taskType: 'local_bash', status: 'failed' }),
+      ],
+    })
+
+    expect(hasVisibleSessionActivity(model)).toBe(true)
+    expect(hasRunningSessionActivity(model)).toBe(false)
   })
 })

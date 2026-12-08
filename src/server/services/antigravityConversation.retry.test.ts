@@ -1,5 +1,8 @@
 import { describe, expect, test } from 'bun:test'
-import type { AntigravityAcp } from './antigravityAcp.js'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { AntigravityError, readLocalAntigravityAuthSnapshot, type AntigravityAcp } from './antigravityAcp.js'
 import {
   AntigravityConversation,
   parseAntigravityExecutorWarning,
@@ -665,5 +668,96 @@ describe('AntigravityConversation upstream executor warning handling and retry',
     expect(parseAntigravityExecutorWarning('\n⚠ Remember to update the docs.\n')).toBeNull()
     expect(parseAntigravityExecutorWarning('Line 1\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n')).toBeNull()
     expect(parseAntigravityExecutorWarning('NOT_FOUND (code 404): Requested entity was not found.')).toBeNull()
+  })
+
+  test('tags quota and RPC quota errors with the bound account and reports mid-turn account switches', async () => {
+    const tmpAppDir = await mkdtemp(join(tmpdir(), 'cchaha-agy-retry-acct-'))
+    const prevAppDir = process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR
+    process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR = tmpAppDir
+    try {
+      const tokenPath = join(tmpAppDir, 'antigravity-oauth-token')
+      await mkdir(tmpAppDir, { recursive: true })
+      await writeFile(tokenPath, JSON.stringify({
+        token: { refresh_token: 'ref-alice', access_token: 'acc-alice' },
+        auth_method: 'consumer',
+        id_token_email: 'alice@example.com',
+      }), 'utf8')
+      const snapA = readLocalAntigravityAuthSnapshot()
+
+      // 1) Normal quota warning while still on Account A -> tagged with Account: alice@example.com
+      const emittedA: Frame[] = []
+      const mockA = createMockAcp(async (_blocks, { emit, sessionId }) => {
+        emit('session/update', {
+          sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: '\n⚠ Individual quota reached. Resets in 1h.\n' },
+          },
+        })
+        return { stopReason: 'end_turn' }
+      })
+      Object.assign(mockA.acp, { account: snapA.account, authKey: snapA.authKey, authEpoch: 0 })
+      const convA = new AntigravityConversation(mockA.acp, msg => emittedA.push(msg), async () => {})
+      expect(convA.send([{ type: 'text', text: 'hi' }], 'u-a')).toBe(true)
+      await convA.pendingTurnCompletion
+      const errA = emittedA.find(m => m.type === 'assistant' && m.isApiErrorMessage === true) as {
+        message?: { content?: Array<{ text?: string }> }
+      }
+      expect(errA?.message?.content?.[0]?.text).toBe('Individual quota reached. Resets in 1h. (Account: alice@example.com)')
+
+      // 2) Switch local token to Account B mid-turn -> error notes both bound account and new account with reconnect hint
+      await writeFile(tokenPath, JSON.stringify({
+        token: { refresh_token: 'ref-bob', access_token: 'acc-bob' },
+        auth_method: 'consumer',
+        id_token_email: 'bob@example.com',
+      }), 'utf8')
+
+      const emittedMidSwitch: Frame[] = []
+      const mockMidSwitch = createMockAcp(async () => {
+        throw new AntigravityError('ANTIGRAVITY_TURN_FAILED', 'Antigravity model quota is exhausted. Try another model or wait for quota refresh.')
+      })
+      Object.assign(mockMidSwitch.acp, { account: snapA.account, authKey: snapA.authKey, authEpoch: 0 })
+      const convMain = new AntigravityConversation(mockMidSwitch.acp, msg => emittedMidSwitch.push(msg), async () => {})
+      expect(convMain.send([{ type: 'text', text: 'hi' }], 'u-mid')).toBe(true)
+      await convMain.pendingTurnCompletion
+      const errMain = emittedMidSwitch.find(m => m.type === 'assistant' && m.isApiErrorMessage === true) as {
+        message?: { content?: Array<{ text?: string }> }
+      }
+      expect(errMain?.message?.content?.[0]?.text).toContain('Account: alice@example.com')
+      expect(errMain?.message?.content?.[0]?.text).toContain('bob@example.com')
+      expect(errMain?.message?.content?.[0]?.text).toContain('retry to reconnect this session')
+
+      // 3) Side chat hitting quota after external switch -> advises starting a new chat
+      const emittedSide: Frame[] = []
+      const mockSide = createMockAcp(async (_blocks, { emit, sessionId }) => {
+        emit('session/update', {
+          sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: '\n⚠ Individual quota reached. Resets in 1h.\n' },
+          },
+        })
+        return { stopReason: 'end_turn' }
+      })
+      Object.assign(mockSide.acp, { account: snapA.account, authKey: snapA.authKey, authEpoch: 0 })
+      const convSide = new AntigravityConversation(
+        mockSide.acp,
+        msg => emittedSide.push(msg),
+        async () => {},
+        { isSideChat: true },
+      )
+      expect(convSide.send([{ type: 'text', text: 'hi side' }], 'u-side')).toBe(true)
+      await convSide.pendingTurnCompletion
+      const errSide = emittedSide.find(m => m.type === 'assistant' && m.isApiErrorMessage === true) as {
+        message?: { content?: Array<{ text?: string }> }
+      }
+      expect(errSide?.message?.content?.[0]?.text).toContain('Account: alice@example.com')
+      expect(errSide?.message?.content?.[0]?.text).toContain('bob@example.com')
+      expect(errSide?.message?.content?.[0]?.text).toContain('start a new chat')
+    } finally {
+      if (prevAppDir === undefined) delete process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR
+      else process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR = prevAppDir
+      await rm(tmpAppDir, { recursive: true, force: true })
+    }
   })
 })

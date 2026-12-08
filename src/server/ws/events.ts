@@ -3,6 +3,20 @@ import type {
   BrowserTakeoverState,
   BrowserUseActivityEvent,
 } from '../../services/browserUse/types.js'
+
+export type ComputerUsePreviewEvent = {
+  sessionId: string
+  status: 'active' | 'ended'
+  platform: 'darwin' | 'win32' | 'linux'
+  appName?: string
+  bundleId?: string
+  actionLabel?: string
+  frameDataUrl?: string
+  width?: number
+  height?: number
+  cursor?: { x: number; y: number } | null
+  timestamp: number
+}
 /**
  * WebSocket event type definitions
  *
@@ -169,6 +183,7 @@ export type ServerMessage =
   | { type: 'prompt_suggestion'; suggestion: string }
   | { type: 'browser_use_activity'; activity: BrowserUseActivityEvent }
   | { type: 'browser_use_takeover'; takeover: BrowserTakeoverState }
+  | { type: 'computer_use_preview'; preview: ComputerUsePreviewEvent }
   | { type: 'theme_state_updated'; snapshot: import('../services/themeSpec.js').ThemeStateSnapshot }
 
 export type AgentRunStreamMessage =

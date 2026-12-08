@@ -391,3 +391,113 @@ export async function loadAntigravityForkSeedContext(
     return { status: 'error', error }
   }
 }
+
+const DEFAULT_AUX_SNAPSHOT_MAX_CHARS = 14_000
+const DEFAULT_AUX_DELTA_MAX_CHARS = 6_000
+
+export type AntigravityAuxContextSnapshot = {
+  text: string
+  lastUuid: string
+  assistantCount: number
+}
+
+export type AntigravityAuxContextDelta = {
+  foundAnchor: boolean
+  text?: string
+  lastUuid?: string
+  assistantCount: number
+}
+
+function findLastEntryUuid(entries: Record<string, unknown>[]): string | undefined {
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i]
+    if (!entry || entry.isSidechain === true || entry.isMeta === true) continue
+    if (entry.type !== 'user' && entry.type !== 'assistant') continue
+    if (typeof entry.uuid === 'string' && entry.uuid.trim()) {
+      return entry.uuid
+    }
+  }
+  return undefined
+}
+
+function countRenderedAssistantEntries(entries: Record<string, unknown>[]): number {
+  let count = 0
+  for (const entry of entries) {
+    if (!entry || entry.isSidechain === true || entry.isMeta === true) continue
+    if (entry.type === 'assistant') count += 1
+  }
+  return count
+}
+
+/**
+ * Build a tightly budgeted snapshot of a parent conversation for an ephemeral
+ * Antigravity helper session (prompt optimization or next-prompt suggestions).
+ */
+export function buildAntigravityAuxContextSnapshot(
+  entries: Record<string, unknown>[],
+  options: { maxChars?: number } = {},
+): AntigravityAuxContextSnapshot | null {
+  const lastUuid = findLastEntryUuid(entries)
+  if (!lastUuid) return null
+  const text = buildBudgetedSeedBody(entries, {
+    maxChars: options.maxChars ?? DEFAULT_AUX_SNAPSHOT_MAX_CHARS,
+  })
+  if (!text) return null
+  return {
+    text,
+    lastUuid,
+    assistantCount: countRenderedAssistantEntries(entries),
+  }
+}
+
+/**
+ * Build an incremental delta containing only the transcript entries recorded
+ * strictly after `afterUuid`. When `afterUuid` is no longer present (e.g. after
+ * rewind or `/clear`), `foundAnchor` is false so the caller resets its warm
+ * helper session and re-seeds from a fresh snapshot.
+ */
+export function buildAntigravityAuxContextDelta(
+  entries: Record<string, unknown>[],
+  afterUuid: string,
+  options: { maxChars?: number } = {},
+): AntigravityAuxContextDelta {
+  const assistantCount = countRenderedAssistantEntries(entries)
+  const anchorIndex = entries.findIndex(
+    entry =>
+      entry &&
+      entry.isSidechain !== true &&
+      entry.isMeta !== true &&
+      (entry.type === 'user' || entry.type === 'assistant') &&
+      entry.uuid === afterUuid,
+  )
+  if (anchorIndex < 0) {
+    return { foundAnchor: false, assistantCount }
+  }
+  const tail = entries.slice(anchorIndex + 1)
+  const lastUuid = findLastEntryUuid(tail)
+  if (!lastUuid) {
+    return { foundAnchor: true, lastUuid: afterUuid, assistantCount }
+  }
+  const text = buildBudgetedSeedBody(tail, {
+    maxChars: options.maxChars ?? DEFAULT_AUX_DELTA_MAX_CHARS,
+  })
+  return {
+    foundAnchor: true,
+    ...(text ? { text } : {}),
+    lastUuid,
+    assistantCount,
+  }
+}
+
+export async function readAntigravityAuxTranscriptEntries(
+  filePath: string,
+): Promise<Record<string, unknown>[]> {
+  if (!filePath) return []
+  try {
+    const content = await readFile(filePath)
+    return parseJSONL<Record<string, unknown>>(content)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
+    throw error
+  }
+}

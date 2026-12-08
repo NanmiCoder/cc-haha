@@ -736,13 +736,14 @@ export function createMockOnlyRunners(
       } finally { socket.close() }
     },
     async 'mock-session-message-handoff'(ctx) {
-      const target = await ctx.createSession()
-      const base = `${ctx.baseUrl}/api/session-collaboration/${target}`
+      const source = await ctx.createSession()
+      const outsider = await ctx.createSession()
+      let target!: string
       const waitForTarget = async (state: CollaborationState, consumedId?: string) => {
         const deadline = Date.now() + ctx.stepTimeoutMs
         let snapshot: CollaborationSnapshot
         do {
-          const response = await fetch(`${base}/status`)
+          const response = await fetch(`${ctx.baseUrl}/api/session-collaboration/${target}/status`)
           if (!response.ok) throw new Error(`Target status failed: ${response.status}`)
           snapshot = await response.json() as CollaborationSnapshot
           if (snapshot.members.find(member => member.sessionId === target)?.state === state &&
@@ -751,27 +752,100 @@ export function createMockOnlyRunners(
         } while (Date.now() < deadline)
         throw new Error(`Target did not reach ${state} with receipt ${consumedId ?? 'n/a'}: ${JSON.stringify(snapshot)}`)
       }
-      const firstTarget = await ctx.openSocket(target)
+      const runTool = async (
+        socket: Awaited<ReturnType<typeof ctx.openSocket>>,
+        tool: 'ListSessions' | 'ReadSession' | 'SendSessionMessage' | 'WaitSessions',
+        input: object,
+        extra: Record<string, unknown> = {},
+      ) => {
+        const since = requests.length
+        const start = socket.messages.length
+        socket.send({ type: 'user_message', content: `MOCK_SESSION_COLLABORATION ${tool} ${JSON.stringify(input)}`, ...extra })
+        await socket.waitFor(message => message.type === 'message_complete', ctx.stepTimeoutMs, tool, start)
+        const result = toolResultsSentUpstream(requests, since).at(-1)
+        if (!result) throw new Error(`${tool} produced no tool result`)
+        return result
+      }
+
+      // Establish a real collaboration group via CreateSessions + user confirmation so
+      // source and target share a group, while outsider remains an isolated session.
+      const initialSender = await ctx.openSocket(source)
       try {
-        ctx.pinRuntime(firstTarget)
-        firstTarget.send({ type: 'user_message', content: 'Complete the initial target turn.' })
-        await firstTarget.waitFor(message => message.type === 'message_complete', ctx.stepTimeoutMs, 'initial target turn')
+        ctx.pinRuntime(initialSender)
+        const start = initialSender.messages.length
+        initialSender.send({ type: 'user_message', content: 'MOCK_SESSION_DELEGATION' })
+        await initialSender.waitFor(message => message.type === 'message_complete', ctx.stepTimeoutMs, 'handoff delegation review', start)
+        const delegationUrl = `${ctx.baseUrl}/api/session-collaboration/${source}/delegation`
+        const snapshot = await (await fetch(delegationUrl)).json() as any
+        const batch = snapshot.batches.find((item: any) => item.requestId === 'mock-delegation')
+        if (!batch || batch.state !== 'review') throw new Error(`Expected pending delegation batch: ${JSON.stringify(snapshot)}`)
+        const confirmRes = await fetch(`${ctx.baseUrl}/api/session-collaboration/${source}/batches/${encodeURIComponent(batch.id)}/confirm`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ expectedRevision: batch.revision }),
+        })
+        if (!confirmRes.ok) throw new Error(`Failed to confirm handoff child: ${confirmRes.status}`)
+        const deadline = Date.now() + ctx.stepTimeoutMs
+        let launched: any
+        while (Date.now() < deadline) {
+          const current = await (await fetch(delegationUrl)).json() as any
+          launched = current.batches.find((item: any) => item.id === batch.id)
+          if (launched?.state === 'launched' && launched.sessions[0]?.sessionId) break
+          await Bun.sleep(100)
+        }
+        if (launched?.state !== 'launched' || !launched.sessions[0]?.sessionId) throw new Error(`Handoff child did not launch: ${JSON.stringify(launched)}`)
+        target = launched.sessions[0].sessionId
         await waitForTarget('completed')
-      } finally { firstTarget.close() }
+      } finally { initialSender.close() }
+
       if (!ctx.restartServer) throw new Error('The handoff scenario requires a real server restart')
       await ctx.restartServer()
-      const source = await ctx.createSession()
+
+      // Verify default isolation on an unrelated session before and after explicit @ reference.
+      const outsiderSocket = await ctx.openSocket(outsider)
+      try {
+        ctx.pinRuntime(outsiderSocket)
+        const isolatedList = await runTool(outsiderSocket, 'ListSessions', { limit: 10 })
+        if (isolatedList.is_error) throw new Error(`Isolated ListSessions failed: ${contentText(isolatedList.content)}`)
+        const isolatedRaw = contentText(isolatedList.content)
+        let isolatedSessions: Array<{ id: string }>
+        try {
+          isolatedSessions = (JSON.parse(isolatedRaw) as { sessions: Array<{ id: string }> }).sessions
+        } catch (error) {
+          throw new Error(`Isolated ListSessions returned non-JSON (${isolatedRaw.slice(0, 200)}): ${error}`)
+        }
+        if (isolatedSessions.length !== 0) throw new Error(`Isolated session enumerated unrelated sessions: ${JSON.stringify(isolatedSessions)}`)
+
+        const deniedRead = await runTool(outsiderSocket, 'ReadSession', { sessionId: target })
+        if (!deniedRead.is_error || !contentText(deniedRead.content).includes('isolated by default')) {
+          throw new Error(`Unreferenced ReadSession must be rejected: ${JSON.stringify(deniedRead)}`)
+        }
+        const deniedSend = await runTool(outsiderSocket, 'SendSessionMessage', { targetSessionId: target, content: 'Unauthorized ping' })
+        if (!deniedSend.is_error) throw new Error(`Unrelated SendSessionMessage must be rejected: ${JSON.stringify(deniedSend)}`)
+
+        // Explicit @ reference grants read-only access (ReadSession + ListSessions) but never SendSessionMessage.
+        const referencedRead = await runTool(outsiderSocket, 'ReadSession', { sessionId: target }, { sessionReferences: [{ sessionId: target }] })
+        if (referencedRead.is_error || !contentText(referencedRead.content).includes('Ready')) {
+          throw new Error(`Explicit @ reference ReadSession failed: ${contentText(referencedRead.content)}`)
+        }
+        const deniedSendAfterRef = await runTool(outsiderSocket, 'SendSessionMessage', { targetSessionId: target, content: 'Read-only ref cannot message' })
+        if (!deniedSendAfterRef.is_error) throw new Error(`@ reference must remain read-only for SendSessionMessage: ${JSON.stringify(deniedSendAfterRef)}`)
+      } finally { outsiderSocket.close() }
+
       const sender = await ctx.openSocket(source)
       try {
         ctx.pinRuntime(sender)
-        const call = async <T>(tool: 'ListSessions' | 'SendSessionMessage' | 'WaitSessions', input: object): Promise<T> => {
-          const since = requests.length
-          const start = sender.messages.length
-          sender.send({ type: 'user_message', content: `MOCK_SESSION_COLLABORATION ${tool} ${JSON.stringify(input)}` })
-          await sender.waitFor(message => message.type === 'message_complete', ctx.stepTimeoutMs, tool, start)
-          const result = toolResultsSentUpstream(requests, since).at(-1)
-          if (!result || result.is_error) throw new Error(`${tool} did not return data: ${contentText(result?.content)}`)
-          return JSON.parse(contentText(result.content)) as T
+        const parseToolJson = <T>(tool: string, raw: string): T => {
+          const cleaned = raw.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim()
+          try {
+            return JSON.parse(cleaned) as T
+          } catch (error) {
+            throw new Error(`${tool} returned non-JSON (${raw.slice(0, 400)}): ${error}`)
+          }
+        }
+        const call = async <T>(tool: 'ListSessions' | 'ReadSession' | 'SendSessionMessage' | 'WaitSessions', input: object): Promise<T> => {
+          const result = await runTool(sender, tool, input)
+          const raw = contentText(result.content)
+          if (result.is_error) throw new Error(`${tool} did not return data: ${raw}`)
+          return parseToolJson<T>(tool, raw)
         }
         const send = (id: string, content: string) => call<CollaborationMessage & { targetState: CollaborationState }>('SendSessionMessage', { targetSessionId: target, content, messageId: id })
         const listedState = async () => {

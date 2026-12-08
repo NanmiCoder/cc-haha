@@ -60,6 +60,11 @@ function request(params: Record<string, string>, method = 'GET') {
   return handleSessionsApi(new Request(url, { method }), url, ['api', 'sessions', 'project-history'])
 }
 
+function recentRequest(params: Record<string, string> = {}, method = 'GET') {
+  const url = new URL(`http://127.0.0.1/api/sessions/recent-history?${new URLSearchParams(params)}`)
+  return handleSessionsApi(new Request(url, { method }), url, ['api', 'sessions', 'recent-history'])
+}
+
 function sidebarRequest(params: Record<string, string>) {
   const url = new URL(`http://127.0.0.1/api/sessions?${new URLSearchParams(params)}`)
   return handleSessionsApi(new Request(url), url, ['api', 'sessions'])
@@ -428,5 +433,130 @@ describe('pinned session preview hydration', () => {
     } finally {
       hydrate.mockRestore()
     }
+  })
+
+  it('always hydrates non-archived alwaysIncludeIds without consuming perProjectLimit or duplicating rows', async () => {
+    const rows = await Promise.all(Array.from({ length: 10 }, (_, n) => seed(n)))
+    const { writeSessionArchive } = await import('../../utils/sessionArchiveStore.js')
+    writeSessionArchive(configDir, idFor(9), true)
+
+    const service = new SessionService(gateway(rows, 'on'))
+    const preview = await service.listProjectPreviews(2, {
+      alwaysIncludeIds: new Set([idFor(0), idFor(7), idFor(9)]),
+    })
+
+    // #0 is already in top-2 (no duplicate), #1 stays in top-2, #7 is hydrated past limit,
+    // and archived #9 is excluded from active sidebar previews.
+    expect(preview.sessions.map(session => session.id)).toEqual([
+      idFor(0), idFor(1), idFor(7),
+    ])
+    expect(preview.projects).toEqual([
+      { projectRoot, total: 9, archivedTotal: 1 },
+    ])
+  })
+
+  it('includes live active sessions older than perProjectLimit in GET /api/sessions?view=sidebar', async () => {
+    await Promise.all(Array.from({ length: 8 }, (_, n) => seed(n)))
+    const { __markActiveTurnForTests, __resetWebSocketHandlerStateForTests } = await import('../ws/handler.js')
+    __markActiveTurnForTests(idFor(7))
+    try {
+      const response = await sidebarRequest({ view: 'sidebar', perProjectLimit: '2' })
+      expect(response.status).toBe(200)
+      const body = await response.json() as { sessions: Array<{ id: string }>; liveSessionIds?: string[] }
+      const ids = body.sessions.map(session => session.id)
+      expect(ids).toContain(idFor(0))
+      expect(ids).toContain(idFor(1))
+      expect(ids).toContain(idFor(7))
+      expect(ids.filter(id => id === idFor(7))).toHaveLength(1)
+      expect(body.liveSessionIds).toContain(idFor(7))
+    } finally {
+      __resetWebSocketHandlerStateForTests()
+    }
+  })
+})
+
+describe('global recent session history', () => {
+  it('paginates sessions across multiple projects in global reverse-chronological order and isolates archived rows', async () => {
+    const anotherRoot = path.join(configDir, 'another-project')
+    await fs.mkdir(anotherRoot, { recursive: true })
+    const rows = await Promise.all([
+      seed(0, { root: projectRoot }),
+      seed(1, { root: anotherRoot }),
+      seed(2, { root: projectRoot }),
+      seed(3, { root: projectRoot }),
+      seed(4, { root: anotherRoot }),
+      seed(5, { root: projectRoot }),
+    ])
+    const { writeSessionArchive } = await import('../../utils/sessionArchiveStore.js')
+    writeSessionArchive(configDir, idFor(3), true)
+
+    const service = new SessionService(gateway(rows, 'on'))
+    const first = await service.listRecentHistory({ limit: 2 })
+    expect(first.sessions.map(session => session.id)).toEqual([idFor(0), idFor(1)])
+    expect(first.nextCursor).toBeTruthy()
+
+    const second = await service.listRecentHistory({ limit: 2, cursor: first.nextCursor! })
+    expect(second.sessions.map(session => session.id)).toEqual([idFor(2), idFor(4)])
+    expect(second.nextCursor).toBeTruthy()
+
+    const third = await service.listRecentHistory({ limit: 2, cursor: second.nextCursor! })
+    expect(third.sessions.map(session => session.id)).toEqual([idFor(5)])
+    expect(third.nextCursor).toBeNull()
+
+    const archived = await service.listRecentHistory({ limit: 10, archived: true })
+    expect(archived.sessions.map(session => session.id)).toEqual([idFor(3)])
+    expect(archived.nextCursor).toBeNull()
+  })
+
+  it('rejects expired and cross-view cursors and validates GET /api/sessions/recent-history', async () => {
+    let now = 0
+    const rows = await Promise.all([0, 1, 2].map(n => seed(n)))
+    const service = new SessionService(gateway(rows, 'off'), { now: () => now })
+
+    const recentFirst = await service.listRecentHistory({ limit: 1 })
+    const projectFirst = await service.listProjectHistory({ projectRoot, limit: 1 })
+
+    // Cross-view cursor isolation: project cursor rejected by recent-history and vice versa.
+    await expect(service.listRecentHistory({ cursor: projectFirst.nextCursor! })).rejects.toMatchObject({ statusCode: 400 })
+    await expect(service.listProjectHistory({ projectRoot, cursor: recentFirst.nextCursor! })).rejects.toMatchObject({ statusCode: 400 })
+
+    // Snapshot TTL expiry returns 409.
+    now = 300_001
+    await expect(service.listRecentHistory({ cursor: recentFirst.nextCursor! })).rejects.toMatchObject({ statusCode: 409 })
+
+    // HTTP route validation, clamping, and method enforcement.
+    const ok = await recentRequest({ limit: '2' })
+    expect(ok.status).toBe(200)
+    const page1 = await ok.json() as { sessions: Array<{ id: string }>; nextCursor: string | null }
+    expect(page1.sessions.map(session => session.id)).toEqual([idFor(0), idFor(1)])
+    expect(page1.nextCursor).toBeTruthy()
+
+    const ok2 = await recentRequest({ limit: '2', cursor: page1.nextCursor! })
+    expect(ok2.status).toBe(200)
+    const page2 = await ok2.json() as { sessions: Array<{ id: string }>; nextCursor: string | null }
+    expect(page2.sessions.map(session => session.id)).toEqual([idFor(2)])
+    expect(page2.nextCursor).toBeNull()
+
+    // Boundary resume (beforeModifiedAt + beforeId) skips already-loaded pages on a fresh snapshot.
+    const resumed = await recentRequest({
+      limit: '2',
+      beforeModifiedAt: rows[1]!.modifiedAt,
+      beforeId: idFor(1),
+    })
+    expect(resumed.status).toBe(200)
+    const resumedBody = await resumed.json() as { sessions: Array<{ id: string }>; nextCursor: string | null }
+    expect(resumedBody.sessions.map(session => session.id)).toEqual([idFor(2)])
+    expect(resumedBody.nextCursor).toBeNull()
+
+    for (const params of [
+      { limit: '-1' },
+      { limit: '2junk' },
+      { cursor: 'not-a-cursor' },
+      { beforeId: idFor(0) },
+      { cursor: page1.nextCursor!, beforeModifiedAt: rows[0]!.modifiedAt, beforeId: idFor(0) },
+    ]) {
+      expect((await recentRequest(params)).status).toBe(400)
+    }
+    expect((await recentRequest({}, 'POST')).status).toBe(405)
   })
 })

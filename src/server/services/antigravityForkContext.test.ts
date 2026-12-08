@@ -5,6 +5,8 @@ import { join } from 'node:path'
 import {
   ANTIGRAVITY_FORK_SYSTEM_PROMPT_APPEND,
   ANTIGRAVITY_SIDE_CHAT_SYSTEM_PROMPT_APPEND,
+  buildAntigravityAuxContextDelta,
+  buildAntigravityAuxContextSnapshot,
   buildAntigravityForkSeedContext,
   buildAntigravitySideChatSeedContext,
   extractAntigravitySideChatSnapshot,
@@ -196,5 +198,36 @@ describe('buildAntigravityForkSeedContext', () => {
     } finally {
       await rm(dir, { recursive: true, force: true })
     }
+  })
+
+  test('buildAntigravityAuxContextSnapshot and buildAntigravityAuxContextDelta produce bounded snapshots and incremental deltas', () => {
+    const entries = [
+      { type: 'session-meta', isMeta: true, workDir: '/repo' },
+      { type: 'user', uuid: 'u1', message: { role: 'user', content: 'Investigate flaky tests' } },
+      { type: 'assistant', uuid: 'a1', message: { role: 'assistant', content: [{ type: 'text', text: 'Found timer leak in worker.ts.' }] } },
+      { type: 'user', uuid: 'u2', message: { role: 'user', content: 'Fix the timer leak' } },
+      { type: 'assistant', uuid: 'a2', message: { role: 'assistant', content: [{ type: 'text', text: 'Cleared interval on shutdown.' }] } },
+    ]
+
+    const snapshot = buildAntigravityAuxContextSnapshot(entries.slice(0, 3))
+    expect(snapshot).not.toBeNull()
+    expect(snapshot!.lastUuid).toBe('a1')
+    expect(snapshot!.assistantCount).toBe(1)
+    expect(snapshot!.text).toContain('Investigate flaky tests')
+    expect(snapshot!.text).toContain('Found timer leak in worker.ts.')
+
+    const delta = buildAntigravityAuxContextDelta(entries, 'a1')
+    expect(delta.foundAnchor).toBe(true)
+    expect(delta.lastUuid).toBe('a2')
+    expect(delta.assistantCount).toBe(2)
+    expect(delta.text).toContain('Fix the timer leak')
+    expect(delta.text).toContain('Cleared interval on shutdown.')
+    expect(delta.text).not.toContain('Investigate flaky tests')
+
+    const noChange = buildAntigravityAuxContextDelta(entries, 'a2')
+    expect(noChange).toEqual({ foundAnchor: true, lastUuid: 'a2', assistantCount: 2 })
+
+    const rewound = buildAntigravityAuxContextDelta(entries, 'missing-uuid')
+    expect(rewound).toEqual({ foundAnchor: false, assistantCount: 2 })
   })
 })

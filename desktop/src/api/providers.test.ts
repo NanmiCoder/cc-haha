@@ -45,6 +45,9 @@ describe('providersApi.authStatus', () => {
   it('discovers local Antigravity ACP status via POST /api/providers/antigravity-acp/discover', () => {
     providersApi.discoverAntigravity()
     expect(apiPostMock).toHaveBeenCalledWith('/api/providers/antigravity-acp/discover')
+
+    providersApi.discoverAntigravity({ force: true })
+    expect(apiPostMock).toHaveBeenCalledWith('/api/providers/antigravity-acp/discover?force=1')
   })
 
   it('routes Antigravity CLI update check, update, login, and logout calls', () => {

@@ -1,0 +1,655 @@
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import {
+  ExternalLink,
+  Globe,
+  LoaderCircle,
+  Maximize2,
+  Minimize2,
+  Monitor,
+  PanelRightOpen,
+  Pause,
+  Play,
+  TriangleAlert,
+  X,
+} from 'lucide-react'
+import { computerUseApi } from '@/api/computerUse'
+import { Badge, StatusDot } from '@/components/ui/Badge'
+import { Button } from '@/components/ui/Button'
+import { IconButton } from '@/components/ui/IconButton'
+import { Modal } from '@/components/ui/Modal'
+import { useTranslation } from '@/i18n'
+import { cx } from '@/lib/cx'
+import { isTouchH5Document } from '@/lib/touchH5'
+import { workspaceOpen } from '@/lib/workspace/openTarget'
+import {
+  useLivePreviewPipStore,
+  type LivePreviewSource,
+  type LivePreviewTrack,
+  type RecordedPreviewFrame,
+} from '@/stores/livePreviewPipStore'
+import { useServerConnectionStore } from '@/stores/serverConnectionStore'
+import { useUIStore } from '@/stores/uiStore'
+import { EMPTY_WORKSPACE_SESSION, useWorkspaceStore } from '@/stores/workspaceStore'
+import { useBrowserPipStream } from './useBrowserPipStream'
+
+const REPLAY_INTERVAL_MS = 320
+const PIP_STAGE_ASPECT_RATIO = 16 / 10
+
+export function computeContainedCursorStyle(
+  cursor: { x: number; y: number },
+  frameWidth?: number,
+  frameHeight?: number,
+  stageAspectRatio = PIP_STAGE_ASPECT_RATIO,
+): { left: string; top: string } {
+  let scaleX = 1
+  let scaleY = 1
+  let offsetX = 0
+  let offsetY = 0
+
+  if (
+    typeof frameWidth === 'number'
+    && typeof frameHeight === 'number'
+    && Number.isFinite(frameWidth)
+    && Number.isFinite(frameHeight)
+    && frameWidth > 0
+    && frameHeight > 0
+    && stageAspectRatio > 0
+  ) {
+    const frameAspect = frameWidth / frameHeight
+    if (frameAspect >= stageAspectRatio) {
+      scaleY = stageAspectRatio / frameAspect
+      offsetY = (1 - scaleY) / 2
+    } else {
+      scaleX = frameAspect / stageAspectRatio
+      offsetX = (1 - scaleX) / 2
+    }
+  }
+
+  const leftPct = (offsetX + cursor.x * scaleX) * 100
+  const topPct = (offsetY + cursor.y * scaleY) * 100
+  return {
+    left: `${leftPct.toFixed(2)}%`,
+    top: `${topPct.toFixed(2)}%`,
+  }
+}
+
+function isBrowserTabVisibleInSidePanel(
+  layout: string,
+  activeSideTabId: string | null,
+  tabs: ReturnType<typeof useWorkspaceStore.getState>['bySession'][string] extends infer S
+    ? S extends { tabs: infer T } ? T : never
+    : never,
+  browserTrack: LivePreviewTrack | undefined,
+): boolean {
+  if (!browserTrack || layout === 'hidden') return false
+  const activeTab = tabs.find((tab) => tab.id === activeSideTabId)
+  if (!activeTab) return false
+  if (browserTrack.browserTarget === 'chrome') {
+    return activeTab.kind === 'remote-browser'
+  }
+  if (activeTab.kind !== 'browser') return false
+  if (!browserTrack.browserTabId) return true
+  return activeTab.browserTabId === browserTrack.browserTabId
+}
+
+export function useIsLiveAutomationPipVisible(sessionId: string | null | undefined): boolean {
+  const isTouchH5 = isTouchH5Document()
+  const enabled = useLivePreviewPipStore((s) => s.enabled)
+  const sessionPip = useLivePreviewPipStore((s) => (sessionId ? s.bySession[sessionId] : undefined))
+  const workspaceSession = useWorkspaceStore(
+    (s) => (sessionId ? s.bySession[sessionId] ?? EMPTY_WORKSPACE_SESSION : EMPTY_WORKSPACE_SESSION),
+  )
+
+  if (!enabled || isTouchH5 || !sessionId || !sessionPip || sessionPip.dismissed) {
+    return false
+  }
+  const computerTrack = sessionPip.tracks.computer
+  if (computerTrack && computerTrack.status !== 'idle') {
+    return true
+  }
+  const browserTrack = sessionPip.tracks.browser
+  if (browserTrack && browserTrack.status !== 'idle') {
+    return !isBrowserTabVisibleInSidePanel(
+      workspaceSession.layout,
+      workspaceSession.activeSideTabId,
+      workspaceSession.tabs,
+      browserTrack,
+    )
+  }
+  return false
+}
+
+export function LiveAutomationPip({
+  sessionId,
+  visible,
+  compact = false,
+}: {
+  sessionId: string | null | undefined
+  visible: boolean
+  compact?: boolean
+}) {
+  const t = useTranslation()
+  const isTouchH5 = isTouchH5Document()
+  const enabled = useLivePreviewPipStore((s) => s.enabled)
+  const sessionPip = useLivePreviewPipStore((s) => (sessionId ? s.bySession[sessionId] : undefined))
+  const setActiveSource = useLivePreviewPipStore((s) => s.setActiveSource)
+  const setCollapsed = useLivePreviewPipStore((s) => s.setCollapsed)
+  const dismissSession = useLivePreviewPipStore((s) => s.dismissSession)
+  const addToast = useUIStore((s) => s.addToast)
+
+  const workspaceSession = useWorkspaceStore(
+    (s) => (sessionId ? s.bySession[sessionId] ?? EMPTY_WORKSPACE_SESSION : EMPTY_WORKSPACE_SESSION),
+  )
+
+  const computerTrack = sessionPip?.tracks.computer
+  const browserTrack = sessionPip?.tracks.browser
+
+  const browserVisibleInSidePanel = useMemo(
+    () =>
+      isBrowserTabVisibleInSidePanel(
+        workspaceSession.layout,
+        workspaceSession.activeSideTabId,
+        workspaceSession.tabs,
+        browserTrack,
+      ),
+    [workspaceSession.activeSideTabId, workspaceSession.layout, workspaceSession.tabs, browserTrack],
+  )
+
+  const browserStreamActive = Boolean(
+    browserTrack && (browserTrack.status === 'active' || browserTrack.status === 'takeover'),
+  )
+
+  useBrowserPipStream({
+    sessionId,
+    enabled: enabled && !isTouchH5,
+    active: visible && browserStreamActive,
+    tabId: browserTrack?.browserTabId,
+    target: browserTrack?.browserTarget,
+    suppressedBySidePanel: browserVisibleInSidePanel,
+  })
+
+  const availableSources = useMemo(() => {
+    const list: LivePreviewSource[] = []
+    if (computerTrack && computerTrack.status !== 'idle') {
+      list.push('computer')
+    }
+    if (browserTrack && browserTrack.status !== 'idle' && !browserVisibleInSidePanel) {
+      list.push('browser')
+    }
+    return list
+  }, [browserTrack, browserVisibleInSidePanel, computerTrack])
+
+  const effectiveSource: LivePreviewSource | null = useMemo(() => {
+    if (availableSources.length === 0) return null
+    if (sessionPip?.activeSource && availableSources.includes(sessionPip.activeSource)) {
+      return sessionPip.activeSource
+    }
+    return availableSources[0] ?? null
+  }, [availableSources, sessionPip?.activeSource])
+
+  const track = effectiveSource === 'computer'
+    ? computerTrack
+    : effectiveSource === 'browser'
+      ? browserTrack
+      : undefined
+
+  const isReplayMode = track?.status === 'ended'
+  const recordedFrames = track?.frames ?? []
+  const frameCount = recordedFrames.length
+
+  const [replayIndex, setReplayIndex] = useState(0)
+  const [isPlaying, setIsPlaying] = useState(false)
+  const [modalOpen, setModalOpen] = useState(false)
+
+  // Keep replay index anchored at the latest frame when a run finishes or source changes.
+  useEffect(() => {
+    if (!track) {
+      setIsPlaying(false)
+      setReplayIndex(0)
+      return
+    }
+    if (track.status !== 'ended') {
+      setIsPlaying(false)
+      setReplayIndex(Math.max(0, track.frames.length - 1))
+      return
+    }
+    setReplayIndex((prev) => {
+      if (track.frames.length === 0) return 0
+      return Math.min(prev, track.frames.length - 1)
+    })
+  }, [track?.source, track?.status, track?.frames.length, track])
+
+  // When a track transitions into ended state, park scrubber on the latest frame.
+  useEffect(() => {
+    if (track?.status === 'ended' && track.frames.length > 0) {
+      setReplayIndex(track.frames.length - 1)
+      setIsPlaying(false)
+    }
+  }, [track?.source, track?.status, track?.endedAt, track?.frames.length])
+
+  useEffect(() => {
+    if (!isPlaying || !isReplayMode || frameCount <= 1) {
+      if (isPlaying && (!isReplayMode || frameCount <= 1)) {
+        setIsPlaying(false)
+      }
+      return
+    }
+    const timer = setInterval(() => {
+      setReplayIndex((prev) => {
+        if (prev + 1 >= frameCount) {
+          setIsPlaying(false)
+          return frameCount - 1
+        }
+        return prev + 1
+      })
+    }, REPLAY_INTERVAL_MS)
+    return () => clearInterval(timer)
+  }, [frameCount, isPlaying, isReplayMode])
+
+  const displayedFrame: RecordedPreviewFrame | null = useMemo(() => {
+    if (!track) return null
+    if (isReplayMode && recordedFrames.length > 0) {
+      return recordedFrames[Math.min(replayIndex, recordedFrames.length - 1)] ?? track.latestFrame
+    }
+    return track.latestFrame
+  }, [isReplayMode, recordedFrames, replayIndex, track])
+
+  const handleTogglePlay = useCallback(() => {
+    if (!isReplayMode || frameCount <= 1) return
+    setIsPlaying((playing) => {
+      if (!playing && replayIndex >= frameCount - 1) {
+        setReplayIndex(0)
+      }
+      return !playing
+    })
+  }, [frameCount, isReplayMode, replayIndex])
+
+  const handleExpandBrowserWorkspace = useCallback(() => {
+    if (!sessionId || !browserTrack) return
+    const workspaceStore = useWorkspaceStore.getState()
+    if (browserTrack.browserTarget === 'chrome') {
+      const serverConn = useServerConnectionStore.getState()
+      workspaceOpen.remoteBrowser(sessionId, {
+        remoteTabId: browserTrack.browserTabId ?? null,
+        url: browserTrack.subtitle ?? null,
+        title: browserTrack.title || null,
+        hostLabel: serverConn.hostInfo?.hostname ?? null,
+      })
+      return
+    }
+
+    if (browserTrack.browserTabId) {
+      const owner = workspaceStore.findBrowserTabOwner(browserTrack.browserTabId)
+      if (owner && owner.sessionId === sessionId) {
+        workspaceStore.activateTab(owner.sessionId, owner.tabId)
+        if (workspaceStore.getSession(owner.sessionId).layout === 'hidden') {
+          workspaceStore.setLayout(owner.sessionId, 'split')
+        }
+        return
+      }
+    }
+
+    const existingBrowserTab = workspaceStore
+      .getSession(sessionId)
+      .tabs.find((tab) => tab.kind === 'browser')
+    if (existingBrowserTab) {
+      workspaceStore.activateTab(sessionId, existingBrowserTab.id)
+      if (workspaceStore.getSession(sessionId).layout === 'hidden') {
+        workspaceStore.setLayout(sessionId, 'split')
+      }
+      return
+    }
+    workspaceOpen.browser(sessionId, browserTrack.subtitle ?? undefined)
+  }, [browserTrack, sessionId])
+
+  const handleFocusControlledApp = useCallback(() => {
+    const bundleId = computerTrack?.appBundleId
+    if (!bundleId) return
+    void computerUseApi.focusApp(bundleId).catch(() => {
+      addToast({ type: 'error', message: t('livePip.action.focusAppFailed') })
+    })
+  }, [addToast, computerTrack?.appBundleId, t])
+
+  if (!enabled || !visible || isTouchH5 || !sessionId || !sessionPip || sessionPip.dismissed || !track) {
+    return null
+  }
+
+  const isBrowser = track.source === 'browser'
+  const isTakeover = track.status === 'takeover'
+  const isLive = track.status === 'active'
+  const sourceLabel = isBrowser ? t('livePip.source.browser') : t('livePip.source.computer')
+  const displayTitle = displayedFrame?.title || track.title || sourceLabel
+  const displayAction = isTakeover
+    ? (track.takeoverMessage || t('livePip.takeoverHint'))
+    : (displayedFrame?.label || track.actionLabel || track.subtitle || '')
+  const statusTone = isTakeover ? 'warning' : isLive ? 'info' : 'neutral'
+  const statusBadgeLabel = isTakeover
+    ? t('livePip.badge.takeover')
+    : isLive
+      ? t('livePip.badge.live')
+      : t('livePip.badge.replay')
+  const activeCursor = isLive ? (displayedFrame?.cursor ?? track.cursor ?? null) : null
+  const activeCursorStyle = activeCursor
+    ? computeContainedCursorStyle(activeCursor, displayedFrame?.width, displayedFrame?.height)
+    : null
+  const canReplay = isReplayMode && frameCount > 1
+
+  const renderReplayControls = (large = false) => {
+    if (!isReplayMode || frameCount === 0) return null
+    return (
+      <div
+        data-testid={large ? 'live-pip-modal-replay-controls' : 'live-pip-replay-controls'}
+        className={cx(
+          'flex items-center gap-2 border-t border-[var(--color-border)] bg-[var(--color-surface-container-low)]',
+          large ? 'px-4 py-2.5' : 'px-2.5 py-1.5',
+        )}
+      >
+        <IconButton
+          icon={isPlaying
+            ? <Pause size={13} strokeWidth={1.75} aria-hidden="true" />
+            : <Play size={13} strokeWidth={1.75} aria-hidden="true" />}
+          label={isPlaying ? t('livePip.replay.pause') : t('livePip.replay.play')}
+          size="xs"
+          disabled={!canReplay}
+          onClick={handleTogglePlay}
+        />
+        <input
+          type="range"
+          min={0}
+          max={Math.max(0, frameCount - 1)}
+          value={Math.min(replayIndex, Math.max(0, frameCount - 1))}
+          disabled={!canReplay}
+          aria-label={t('livePip.replay.scrubber')}
+          onChange={(event) => {
+            setIsPlaying(false)
+            setReplayIndex(Number(event.target.value))
+          }}
+          className="h-1.5 min-w-0 flex-1 cursor-pointer accent-[var(--color-brand)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]"
+        />
+        <span className="shrink-0 text-[11px] tabular-nums text-[var(--color-text-tertiary)]">
+          {t('livePip.replay.frameProgress', {
+            current: String(Math.min(replayIndex + 1, frameCount)),
+            total: String(frameCount),
+          })}
+        </span>
+      </div>
+    )
+  }
+
+  if (sessionPip.collapsed) {
+    return (
+      <section
+        data-testid="live-automation-pip"
+        data-pip-source={track.source}
+        data-pip-state={track.status}
+        data-pip-collapsed="true"
+        aria-label={t('livePip.regionLabel')}
+        className="pointer-events-auto absolute right-4 bottom-4 z-[var(--z-nav)] flex max-w-[260px] items-center gap-1.5 rounded-[var(--radius-full)] border border-[var(--color-border-strong)] bg-[var(--color-surface-container-lowest)] py-1 pr-1.5 pl-2.5 [box-shadow:var(--shadow-dropdown)]"
+      >
+        <button
+          type="button"
+          onClick={() => setCollapsed(sessionId, false)}
+          aria-label={t('livePip.action.restore')}
+          className="flex min-w-0 flex-1 items-center gap-1.5 rounded-[var(--radius-full)] py-0.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]"
+        >
+          <StatusDot tone={statusTone} pulse={isLive || isTakeover} />
+          {isBrowser
+            ? <Globe size={13} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-secondary)]" />
+            : <Monitor size={13} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-secondary)]" />}
+          <span className="min-w-0 truncate text-xs font-medium text-[var(--color-text-primary)]">
+            {displayTitle}
+          </span>
+          <Badge size="xs" tone={statusTone}>
+            {isReplayMode && frameCount > 0
+              ? t('livePip.replay.framesCount', { count: String(frameCount) })
+              : statusBadgeLabel}
+          </Badge>
+        </button>
+        <IconButton
+          icon={<X size={13} strokeWidth={1.75} aria-hidden="true" />}
+          label={t('livePip.action.close')}
+          size="2xs"
+          onClick={() => dismissSession(sessionId)}
+        />
+      </section>
+    )
+  }
+
+  const stageActionLabel = isBrowser
+    ? t('livePip.clickToExpandBrowser')
+    : t('livePip.clickToInspectComputer')
+
+  return (
+    <>
+      <section
+        data-testid="live-automation-pip"
+        data-pip-source={track.source}
+        data-pip-state={track.status}
+        data-pip-collapsed="false"
+        aria-label={t('livePip.regionLabel')}
+        className={cx(
+          'pointer-events-auto absolute right-4 bottom-4 z-[var(--z-nav)] flex flex-col overflow-hidden rounded-[var(--radius-xl)] border bg-[var(--color-surface-container-lowest)] [box-shadow:var(--shadow-dropdown)] transition-[width] duration-200 ease-out motion-reduce:transition-none',
+          isTakeover ? 'border-[var(--color-warning)]' : 'border-[var(--color-border-strong)]',
+          compact ? 'w-[264px]' : 'w-[308px]',
+        )}
+      >
+        {/* Header */}
+        <div className="flex items-center gap-1.5 border-b border-[var(--color-border)] bg-[var(--color-surface-container-low)] px-2.5 py-1.5">
+          <StatusDot tone={statusTone} pulse={isLive || isTakeover} />
+          {isBrowser
+            ? <Globe size={13} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-secondary)]" />
+            : <Monitor size={13} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-secondary)]" />}
+          <span
+            title={displayTitle}
+            className="min-w-0 flex-1 truncate text-xs font-medium text-[var(--color-text-primary)]"
+          >
+            {displayTitle}
+          </span>
+          <Badge size="xs" tone={statusTone}>
+            {statusBadgeLabel}
+          </Badge>
+
+          {availableSources.length > 1 && (
+            <div className="flex items-center gap-0.5 border-l border-[var(--color-border)] pl-1">
+              {availableSources.map((src) => (
+                <IconButton
+                  key={src}
+                  icon={src === 'browser'
+                    ? <Globe size={12} strokeWidth={1.75} aria-hidden="true" />
+                    : <Monitor size={12} strokeWidth={1.75} aria-hidden="true" />}
+                  label={src === 'browser' ? t('livePip.source.browser') : t('livePip.source.computer')}
+                  size="2xs"
+                  pressed={src === track.source}
+                  onClick={() => setActiveSource(sessionId, src)}
+                />
+              ))}
+            </div>
+          )}
+
+          <div className="flex shrink-0 items-center gap-0.5">
+            {isBrowser ? (
+              <IconButton
+                icon={<PanelRightOpen size={13} strokeWidth={1.75} aria-hidden="true" />}
+                label={t('livePip.action.expandWorkspace')}
+                size="2xs"
+                onClick={handleExpandBrowserWorkspace}
+              />
+            ) : (
+              <>
+                {computerTrack?.appBundleId && (
+                  <IconButton
+                    icon={<ExternalLink size={12} strokeWidth={1.75} aria-hidden="true" />}
+                    label={t('livePip.action.focusApp')}
+                    size="2xs"
+                    onClick={handleFocusControlledApp}
+                  />
+                )}
+                <IconButton
+                  icon={<Maximize2 size={12} strokeWidth={1.75} aria-hidden="true" />}
+                  label={t('livePip.action.enlarge')}
+                  size="2xs"
+                  onClick={() => setModalOpen(true)}
+                />
+              </>
+            )}
+            <IconButton
+              icon={<Minimize2 size={12} strokeWidth={1.75} aria-hidden="true" />}
+              label={t('livePip.action.collapse')}
+              size="2xs"
+              onClick={() => setCollapsed(sessionId, true)}
+            />
+            <IconButton
+              icon={<X size={13} strokeWidth={1.75} aria-hidden="true" />}
+              label={t('livePip.action.close')}
+              size="2xs"
+              onClick={() => dismissSession(sessionId)}
+            />
+          </div>
+        </div>
+
+        {/* Interactive Stage */}
+        <button
+          type="button"
+          data-testid="live-pip-stage-button"
+          aria-label={stageActionLabel}
+          title={stageActionLabel}
+          onClick={() => {
+            if (isBrowser) {
+              handleExpandBrowserWorkspace()
+            } else {
+              setModalOpen(true)
+            }
+          }}
+          className="group relative flex aspect-[16/10] w-full items-center justify-center overflow-hidden bg-[var(--color-surface-dim)] text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)]"
+        >
+          {displayedFrame?.dataUrl ? (
+            <img
+              src={displayedFrame.dataUrl}
+              alt={displayTitle}
+              draggable={false}
+              className="h-full w-full object-contain select-none transition-transform duration-150 group-hover:scale-[1.01] motion-reduce:transition-none"
+            />
+          ) : (
+            <div className="flex flex-col items-center gap-1.5 px-4 text-center text-[var(--color-text-tertiary)]">
+              <LoaderCircle
+                size={18}
+                strokeWidth={1.75}
+                aria-hidden="true"
+                className={isLive ? 'animate-spin' : undefined}
+              />
+              <span className="text-[11px]">{t('livePip.waitingFrame')}</span>
+            </div>
+          )}
+
+          {activeCursorStyle && displayedFrame?.dataUrl && (
+            <span
+              aria-hidden="true"
+              data-testid="live-pip-cursor"
+              className="pointer-events-none absolute h-2.5 w-2.5 -translate-x-1/2 -translate-y-1/2 rounded-[var(--radius-full)] border border-[var(--color-surface-container-lowest)] bg-[var(--color-brand)] [box-shadow:var(--shadow-raised)]"
+              style={activeCursorStyle}
+            />
+          )}
+        </button>
+
+        {/* Takeover prompt bar */}
+        {isTakeover && (
+          <button
+            type="button"
+            data-testid="live-pip-takeover-banner"
+            onClick={handleExpandBrowserWorkspace}
+            className="flex w-full items-center gap-1.5 border-t border-[var(--color-warning)] bg-[var(--color-warning-container)] px-2.5 py-1.5 text-left text-[11px] font-medium text-[var(--color-on-warning-container)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)]"
+          >
+            <TriangleAlert size={13} strokeWidth={1.75} aria-hidden="true" className="shrink-0" />
+            <span className="min-w-0 flex-1 truncate">{displayAction}</span>
+          </button>
+        )}
+
+        {/* Replay timeline (when turn ended) */}
+        {renderReplayControls(false)}
+
+        {/* Action footer */}
+        {!isTakeover && (displayAction || (isLive && frameCount > 0)) && (
+          <div className="flex items-center justify-between gap-2 border-t border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] px-2.5 py-1.5 text-[11px] text-[var(--color-text-secondary)]">
+            <span className="min-w-0 flex-1 truncate" title={displayAction || stageActionLabel}>
+              {displayAction || stageActionLabel}
+            </span>
+            {isLive && frameCount > 0 && (
+              <span className="shrink-0 tabular-nums text-[var(--color-text-tertiary)]">
+                {t('livePip.replay.framesCount', { count: String(frameCount) })}
+              </span>
+            )}
+          </div>
+        )}
+      </section>
+
+      {/* Enlarged preview / replay modal */}
+      <Modal
+        open={modalOpen}
+        onClose={() => setModalOpen(false)}
+        title={t('livePip.modal.title', { target: displayTitle })}
+        width={820}
+        variant="media"
+        typography="interface"
+        footer={(
+          <div className="flex w-full items-center justify-between gap-3">
+            <span className="min-w-0 truncate text-xs text-[var(--color-text-secondary)]">
+              {displayAction || sourceLabel}
+            </span>
+            <div className="flex shrink-0 items-center gap-2">
+              {isBrowser ? (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  icon={<PanelRightOpen size={14} strokeWidth={1.75} aria-hidden="true" />}
+                  onClick={() => {
+                    setModalOpen(false)
+                    handleExpandBrowserWorkspace()
+                  }}
+                >
+                  {t('livePip.action.expandWorkspace')}
+                </Button>
+              ) : computerTrack?.appBundleId ? (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  icon={<ExternalLink size={14} strokeWidth={1.75} aria-hidden="true" />}
+                  onClick={handleFocusControlledApp}
+                >
+                  {t('livePip.action.focusApp')}
+                </Button>
+              ) : null}
+              <Button size="sm" variant="primary" onClick={() => setModalOpen(false)}>
+                {t('common.close')}
+              </Button>
+            </div>
+          </div>
+        )}
+      >
+        <div className="flex flex-col overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-dim)]">
+          <div className="relative flex aspect-[16/10] w-full items-center justify-center overflow-hidden">
+            {displayedFrame?.dataUrl ? (
+              <img
+                src={displayedFrame.dataUrl}
+                alt={displayTitle}
+                draggable={false}
+                className="h-full w-full object-contain select-none"
+              />
+            ) : (
+              <span className="text-xs text-[var(--color-text-tertiary)]">
+                {t('livePip.waitingFrame')}
+              </span>
+            )}
+            {activeCursorStyle && displayedFrame?.dataUrl && (
+              <span
+                aria-hidden="true"
+                className="pointer-events-none absolute h-3.5 w-3.5 -translate-x-1/2 -translate-y-1/2 rounded-[var(--radius-full)] border-2 border-[var(--color-surface-container-lowest)] bg-[var(--color-brand)] [box-shadow:var(--shadow-raised)]"
+                style={activeCursorStyle}
+              />
+            )}
+          </div>
+          {renderReplayControls(true)}
+        </div>
+      </Modal>
+    </>
+  )
+}

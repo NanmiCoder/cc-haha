@@ -126,6 +126,8 @@ function getSessionCollaborationOwner(): CollaborationOwner {
             indexUnavailable: content.indexUnavailable,
           }
         },
+        listByIds: (sessionIds, options) => sessionService.listSessionMetadataByIds(sessionIds, options),
+        referencedSessionIds: (sessionId, signal) => sessionService.getSessionReferencedIds(sessionId, signal),
         read: (sessionId, options) => sessionService.getSessionHistoryPage(sessionId, { ...options, projectContext: false }),
         exists: async sessionId => Boolean(await sessionService.getSessionSummary(sessionId)),
         existsForPower: sessionId => sessionService.hasSessionStrict(sessionId),

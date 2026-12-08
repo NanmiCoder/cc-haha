@@ -22,6 +22,7 @@ import { reconcileRuntimeSelection, resolveActiveProviderRuntimeSelection } from
 import { useSettingsStore } from './settingsStore'
 import { useUIStore } from './uiStore'
 import { useBrowserUseStore } from './browserUseStore'
+import { useLivePreviewPipStore } from './livePreviewPipStore'
 import { ASK_USER_QUESTION_CLARIFY_MESSAGE } from '../../../src/constants/messages'
 import { isModelReasoningEffort } from '../../../src/shared/modelReasoning'
 import { OPENAI_OFFICIAL_PROVIDER_ID } from '../constants/openaiOfficialProvider'
@@ -4396,6 +4397,9 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             ...session,
             messages: markPendingToolUseMessagesStopped(stoppedMessages),
             chatState: 'idle',
+            ...(session.cliRunState === 'running' && !hasRunningBackgroundAgents
+              ? { cliRunState: 'idle' }
+              : {}),
             awaitingStopIdle: true,
             promptSuggestion: null,
             activeToolUseId: null,
@@ -4419,6 +4423,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       }
     })
     useTabStore.getState().updateTabStatus(sessionId, hasRunningBackgroundAgents ? 'running' : 'idle')
+    useLivePreviewPipStore.getState().markSessionTurnEnded(sessionId)
   },
 
   stopBackgroundTask: (sessionId, taskId) => {
@@ -5478,6 +5483,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       activeGoal: null,
       streamingText: '',
       chatState: 'idle',
+      cliRunState: undefined,
       awaitingStopIdle: false,
       restoreIdleAfterPermissions: false,
       historyStatus: 'ready',
@@ -5693,14 +5699,18 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         const preserveDelegatedPermissions = hasOnlyDelegatedPendingPermissions(session)
 
         if (session.chatState === 'idle' && !preserveDelegatedPermissions) {
-          if (session.awaitingStopIdle || session.restoreIdleAfterPermissions) {
+          const shouldClearCliRunState = session.cliRunState === 'running'
+            && !hasRunningBackgroundTasks(session.backgroundAgentTasks)
+          if (session.awaitingStopIdle || session.restoreIdleAfterPermissions || shouldClearCliRunState) {
             update(() => ({
               ...(session.awaitingStopIdle ? { awaitingStopIdle: false } : {}),
               ...(session.restoreIdleAfterPermissions ? { restoreIdleAfterPermissions: false } : {}),
+              ...(shouldClearCliRunState ? { cliRunState: 'idle' } : {}),
             }))
           }
           clearElapsedTimer()
           syncIdleTabStatus(sessionId, session.backgroundAgentTasks)
+          useLivePreviewPipStore.getState().markSessionTurnEnded(sessionId)
           if (automaticReconnectSnapshot) {
             // An idle reconnect snapshot is authoritative for everything that
             // predates it. Preserve only rows that arrive after the REST
@@ -5747,9 +5757,12 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         const messagesWithText = text.trim()
           ? appendAssistantTextMessage(messagesWithThinking, text, Date.now())
           : messagesWithThinking
-        update(() => ({
+        update((current) => ({
           messages: markPendingToolUseMessagesStopped(messagesWithText),
           chatState: preserveDelegatedPermissions ? 'permission_pending' : 'idle',
+          ...(current.cliRunState === 'running' && !hasRunningBackgroundTasks(current.backgroundAgentTasks)
+            ? { cliRunState: 'idle' }
+            : {}),
           awaitingStopIdle: false,
           activeThinkingId: null,
           activeToolUseId: null,
@@ -5770,6 +5783,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         }))
         const reconciledSession = get().sessions[sessionId]
         syncIdleTabStatus(sessionId, reconciledSession?.backgroundAgentTasks)
+        useLivePreviewPipStore.getState().markSessionTurnEnded(sessionId)
         // The terminal event may have arrived while this renderer was offline.
         // Drop the stale baseline for the completed foreground turn, then merge
         // durable history with only rows that arrive after this request starts.
@@ -5850,7 +5864,18 @@ export const useChatStore = create<ChatStore>((setState, get) => {
               : msg.verb && msg.verb !== 'Thinking'
                 ? msg.verb
                 : '',
-            ...(msg.state === 'idle' ? { activeThinkingId: null, awaitingStopIdle: false } : msg.flushStream === true ? { activeThinkingId: null } : {}),
+            ...(msg.state === 'idle'
+              ? {
+                  activeThinkingId: null,
+                  awaitingStopIdle: false,
+                  ...(session.awaitingStopIdle &&
+                    session.cliRunState === 'running' &&
+                    !preserveDelegatedPermissions &&
+                    !hasRunningBackgroundTasks(session.backgroundAgentTasks)
+                    ? { cliRunState: 'idle' }
+                    : {}),
+                }
+              : msg.flushStream === true ? { activeThinkingId: null } : {}),
             ...(msg.state === 'idle' ? { apiRetry: null, streamingFallback: null } : {}),
             // Any new model activity makes the previous turn's prediction stale.
             ...(msg.state !== 'idle' && session.promptSuggestion ? { promptSuggestion: null } : {}),
@@ -5870,6 +5895,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         } else {
           clearElapsedTimer()
           syncIdleTabStatus(sessionId, get().sessions[sessionId]?.backgroundAgentTasks)
+          useLivePreviewPipStore.getState().markSessionTurnEnded(sessionId)
         }
         break
 
@@ -5979,6 +6005,9 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           }))
         }
         ensureElapsedTimer()
+        if (!msg.parentToolUseId) {
+          useTabStore.getState().updateTabStatus(sessionId, 'running')
+        }
         break
       }
 
@@ -6247,7 +6276,10 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             streamingResponseChars: s.streamingResponseChars + bufferedThinking.length + msg.text.length,
           }
         })
-        if (!skippedThinkingBlock) ensureElapsedTimer()
+        if (!skippedThinkingBlock) {
+          ensureElapsedTimer()
+          useTabStore.getState().updateTabStatus(sessionId, 'running')
+        }
         break
       }
 
@@ -6351,6 +6383,10 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             activeThinkingId: parentToolUseId ? s.activeThinkingId : null,
           }
         })
+        if (!parentToolUseId && get().sessions[sessionId]?.chatState === 'thinking') {
+          ensureElapsedTimer()
+          useTabStore.getState().updateTabStatus(sessionId, 'running')
+        }
         if (consumePendingTaskToolUseId(sessionId, msg.toolUseId)) {
           useCLITaskStore.getState().refreshTasks(sessionId)
         }
@@ -6548,12 +6584,14 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           clearElapsedTimer()
           const currentSession = get().sessions[sessionId]
           syncIdleTabStatus(sessionId, currentSession?.backgroundAgentTasks)
+          useLivePreviewPipStore.getState().markSessionTurnEnded(sessionId)
         }
         break
       }
 
       case 'permission_requests_snapshot': {
         let shouldSyncIdleTabStatus = false
+        let shouldSyncRunningTabStatus = false
         update((session) => {
           if (session.awaitingStopIdle) {
             if (!msg.turnActive) {
@@ -6566,6 +6604,9 @@ export const useChatStore = create<ChatStore>((setState, get) => {
               pendingComputerUsePermissions: {},
               pendingComputerUsePermission: null,
               chatState: 'idle',
+              ...(session.cliRunState === 'running' && !msg.turnActive && !hasRunningBackgroundTasks(session.backgroundAgentTasks)
+                ? { cliRunState: 'idle' }
+                : {}),
               restoreIdleAfterPermissions: false,
               ...(!msg.turnActive ? { awaitingStopIdle: false } : {}),
             }
@@ -6589,6 +6630,8 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             remainingPermissions.every(isDelegatedPermissionRequest)
           if ((!hasRemainingPermissions && !msg.turnActive) || (allRemainingAreDelegated && !msg.turnActive)) {
             shouldSyncIdleTabStatus = true
+          } else if (!hasRemainingPermissions && msg.turnActive) {
+            shouldSyncRunningTabStatus = true
           }
 
           return {
@@ -6607,15 +6650,22 @@ export const useChatStore = create<ChatStore>((setState, get) => {
                 : session.chatState === 'idle' || session.chatState === 'permission_pending'
                   ? 'thinking'
                   : session.chatState,
+            ...(session.cliRunState === 'running' && !msg.turnActive && !hasRunningBackgroundTasks(session.backgroundAgentTasks)
+              ? { cliRunState: 'idle' }
+              : {}),
             restoreIdleAfterPermissions: hasRemainingPermissions
               ? (msg.turnActive ? false : Boolean(session.restoreIdleAfterPermissions || allRemainingAreDelegated))
               : false,
           }
         })
-        if (shouldSyncIdleTabStatus) {
+        if (shouldSyncRunningTabStatus) {
+          ensureElapsedTimer()
+          useTabStore.getState().updateTabStatus(sessionId, 'running')
+        } else if (shouldSyncIdleTabStatus) {
           clearElapsedTimer()
           const currentSession = get().sessions[sessionId]
           syncIdleTabStatus(sessionId, currentSession?.backgroundAgentTasks)
+          useLivePreviewPipStore.getState().markSessionTurnEnded(sessionId)
         }
         break
       }
@@ -6667,6 +6717,11 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             scheduledTaskTurn: false,
             tokenUsage: msg.usage,
             chatState: 'idle',
+            ...(current.awaitingStopIdle &&
+              current.cliRunState === 'running' &&
+              !hasRunningBackgroundTasks(current.backgroundAgentTasks)
+              ? { cliRunState: 'idle' }
+              : {}),
             awaitingStopIdle: false,
             activeThinkingId: null,
             pendingPermission: null,
@@ -6683,6 +6738,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           })),
         }))
         syncIdleTabStatus(sessionId, session.backgroundAgentTasks)
+        useLivePreviewPipStore.getState().markSessionTurnEnded(sessionId)
         if (notification) {
           void notifyDesktop({
             dedupeKey: notification.dedupeKey,
@@ -6915,6 +6971,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           }
         })
         useTabStore.getState().updateTabStatus(sessionId, 'error')
+        useLivePreviewPipStore.getState().markSessionTurnEnded(sessionId)
         {
           const session = get().sessions[sessionId]
           if (session?.elapsedTimer) {
@@ -7008,9 +7065,14 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       }
       case 'browser_use_activity':
         useBrowserUseStore.getState().applyActivityEvent(sessionId, msg.activity)
+        useLivePreviewPipStore.getState().ingestBrowserActivity(sessionId, msg.activity)
         break
       case 'browser_use_takeover':
         useBrowserUseStore.getState().applyTakeoverEvent(sessionId, msg.takeover)
+        useLivePreviewPipStore.getState().ingestBrowserTakeover(sessionId, msg.takeover)
+        break
+      case 'computer_use_preview':
+        useLivePreviewPipStore.getState().ingestComputerUseEvent(msg.preview)
         break
       case 'theme_state_updated':
         void import('./customThemeStore').then(({ useCustomThemeStore }) => {
@@ -7027,6 +7089,23 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           if (typeof cwd === 'string' && cwd.trim()) {
             useSessionStore.getState().updateSessionWorkDir(sessionId, cwd)
           }
+        }
+        if (msg.subtype === 'antigravity_account_switched') {
+          const data = msg.data as { previousAccount?: unknown; currentAccount?: unknown } | undefined
+          const previousAccount = typeof data?.previousAccount === 'string' && data.previousAccount.trim()
+            ? data.previousAccount.trim()
+            : undefined
+          const currentAccount = typeof data?.currentAccount === 'string' && data.currentAccount.trim()
+            ? data.currentAccount.trim()
+            : undefined
+          const toastMessage = previousAccount && currentAccount && previousAccount !== currentAccount
+            ? t('chat.antigravityAccountSwitched', { from: previousAccount, to: currentAccount })
+            : currentAccount
+              ? t('chat.antigravityAccountReconnected', { account: currentAccount })
+              : t('chat.antigravityAccountReconnectedGeneric')
+          useUIStore.getState().addToast({ type: 'info', message: toastMessage })
+          void useProviderStore.getState().syncExternalChanges?.()
+          break
         }
         if (msg.subtype === 'fast_mode_status') {
           const data = msg.data as { fastModeState?: unknown; reason?: unknown } | undefined
@@ -7109,6 +7188,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             pendingComputerUsePermissions: {},
             restoreIdleAfterPermissions: false,
             chatState: 'idle',
+            cliRunState: undefined,
             elapsedTimer: null,
             elapsedSeconds: 0,
             statusVerb: '',
@@ -7141,6 +7221,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           clearPendingToolParentUseIds(sessionId)
           useCLITaskStore.getState().clearTasks(sessionId)
           useWorkflowStore.getState().clearSession(sessionId)
+          useLivePreviewPipStore.getState().clearSession(sessionId)
           useTeamPlanStore.getState().clearSession?.(sessionId)
           useTeamStore.getState().clearSessionState?.(sessionId, { closeCompanionTabs: true })
           useSessionStore.getState().updateSessionTitle(sessionId, 'New Session')

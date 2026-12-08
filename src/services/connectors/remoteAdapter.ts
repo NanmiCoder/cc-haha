@@ -1,13 +1,26 @@
 import { mkdir, rm } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
-import { buildRemotePlugin, createRemoteConnectorBridge, saveRemoteApiKey, type RemoteConnectorRecipe } from './remoteConnector.js'
+import {
+  buildRemotePlugin,
+  buildUserConfigSchema,
+  createRemoteConnectorBridge,
+  saveRemoteApiKey,
+  saveRemoteConfiguration,
+  validateAndNormalizeConfigurationValues,
+  type RemoteConnectorRecipe,
+} from './remoteConnector.js'
 import type { ConnectorAdapter, ConnectorDefinition, ConnectorInstallation } from './types.js'
 
 export type RemoteAdapterDependencies = {
   createBridge: typeof createRemoteConnectorBridge
   saveApiKey: typeof saveRemoteApiKey
+  saveConfiguration?: typeof saveRemoteConfiguration
 }
-const defaultDependencies: RemoteAdapterDependencies = { createBridge: createRemoteConnectorBridge, saveApiKey: saveRemoteApiKey }
+const defaultDependencies: RemoteAdapterDependencies = {
+  createBridge: createRemoteConnectorBridge,
+  saveApiKey: saveRemoteApiKey,
+  saveConfiguration: saveRemoteConfiguration,
+}
 
 export function createRemoteConnectorAdapter(definition: ConnectorDefinition, rootDirectory: string, recipe: RemoteConnectorRecipe, dependencies: RemoteAdapterDependencies = defaultDependencies): ConnectorAdapter {
   // Validate the catalog identity before constructing any paths or touching
@@ -17,13 +30,30 @@ export function createRemoteConnectorAdapter(definition: ConnectorDefinition, ro
   const directory = join(resolve(rootDirectory), 'remote', recipe.id, definition.version)
   const installation: ConnectorInstallation = { directory, command: '', args: [], env: {} }
   const bridge = dependencies.createBridge(recipe)
+  const hasMultiFieldSchema = Boolean(recipe.userConfig && recipe.userConfig.length > 0)
   function validateInstallation(value: ConnectorInstallation): void {
     if (resolve(value.directory) !== directory || value.command !== '' || value.args.length !== 0 || Object.keys(value.env).length !== 0) throw new Error('Invalid managed remote connector installation')
   }
   return {
     async configure(configuration) {
+      if (hasMultiFieldSchema) {
+        const schema = buildUserConfigSchema(
+          recipe.userConfig,
+          recipe.auth.type === 'api-key' ? { fieldKey: recipe.auth.fieldKey } : undefined,
+        )
+        const queryEncoded = new Set<string>()
+        if (recipe.auth.type === 'api-key' && recipe.auth.in === 'query') {
+          queryEncoded.add(recipe.auth.fieldKey ?? 'apiKey')
+        }
+        const normalized = validateAndNormalizeConfigurationValues(configuration, schema, queryEncoded)
+        if (Object.keys(normalized).length === 0) return
+        await bridge.deactivate()
+        const saveCfg = dependencies.saveConfiguration ?? saveRemoteConfiguration
+        saveCfg(recipe, configuration)
+        return
+      }
       if (Object.keys(configuration).some(key => key !== 'apiKey') || Object.values(configuration).some(value => typeof value !== 'string')) throw new Error('Unsupported remote connector configuration field')
-      const apiKey = configuration.apiKey?.trim()
+      const apiKey = typeof configuration.apiKey === 'string' ? configuration.apiKey.trim() : undefined
       // Blank fields from an edit form retain an existing secret. They never
       // clear credentials or reset a live connection as a side effect.
       if (!apiKey) return

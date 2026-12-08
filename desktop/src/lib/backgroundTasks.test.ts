@@ -7,6 +7,8 @@ import {
   hasRunningSubagentTasks,
   isVisibleSessionBackgroundTask,
   listRunningBackgroundTasks,
+  listRunningNonSubagentBackgroundTasks,
+  listRunningSubagentTasks,
 } from './backgroundTasks'
 import { translate } from '../i18n'
 
@@ -104,6 +106,37 @@ describe('hasRunningSubagentTasks', () => {
     expect(hasRunningSubagentTasks({
       agent: task('agent', { taskType: 'local_agent', status: 'stopped' }),
     })).toBe(false)
+  })
+})
+
+describe('listRunningNonSubagentBackgroundTasks & listRunningSubagentTasks', () => {
+  it('partitions running non-SubAgent tasks from running SubAgents cleanly', () => {
+    const tasks = {
+      shell: task('shell', { taskType: 'local_bash' }),
+      workflow: task('workflow', { taskType: 'local_workflow' }),
+      localAgent: task('local-agent', { taskType: 'local_agent' }),
+      remoteAgent: task('remote-agent', { taskType: 'remote_agent' }),
+      doneAgent: task('done-agent', { taskType: 'local_agent', status: 'completed' }),
+      doneShell: task('done-shell', { taskType: 'local_bash', status: 'failed' }),
+      dream: task('dream', { taskType: 'dream' }),
+      teammate: task('teammate', { taskType: 'in_process_teammate' }),
+    }
+
+    expect(listRunningNonSubagentBackgroundTasks(tasks).map((entry) => entry.taskId)).toEqual([
+      'shell',
+      'workflow',
+    ])
+    expect(listRunningSubagentTasks(tasks).map((entry) => entry.taskId)).toEqual([
+      'local-agent',
+      'remote-agent',
+    ])
+    // Session-busy contract still tracks the union of both.
+    expect(listRunningBackgroundTasks(tasks).map((entry) => entry.taskId)).toEqual([
+      'shell',
+      'workflow',
+      'local-agent',
+      'remote-agent',
+    ])
   })
 })
 

@@ -19,7 +19,13 @@ import { sessionMessageUuid } from '../../utils/sessionMessageInbox.js'
 import { parseSessionCollaborationEnvelope } from '../../utils/sessionCollaborationEnvelope.js'
 import { isShutdownTeamPrompt } from '../../utils/swarm/teamShutdownPrompt.js'
 import { isTeamLeadNotice } from '../../utils/swarm/teamLeadNotice.js'
-import { admitSessionUserTurn, emitSessionTurnEvent } from '../services/sessionTurnEvents.js'
+import {
+  admitSessionUserTurn,
+  clearAuthorizedSessionReferences,
+  emitSessionTurnEvent,
+  recordAuthorizedSessionReferences,
+  resetAuthorizedSessionReferencesForTests,
+} from '../services/sessionTurnEvents.js'
 import { ApiError } from '../middleware/errorHandler.js'
 import type { SessionRuntimeSelection } from '../../shared/sessionDelegation.js'
 import { validateSessionRuntime, resolveSessionRuntime } from '../services/sessionModelCatalog.js'
@@ -55,7 +61,10 @@ import {
   ANTIGRAVITY_DEFAULT_MODEL,
   ANTIGRAVITY_PROVIDER_ID,
   AntigravityError,
+  formatAntigravityAccountLabel,
   isAntigravitySupportedPermissionMode,
+  readLocalAntigravityAuthSnapshot,
+  type AntigravityAccountInfo,
 } from '../services/antigravityAcp.js'
 import { forgetAntigravitySwarmSessionMappingsForSession } from '../services/antigravitySwarmAdapter.js'
 import {
@@ -557,10 +566,9 @@ function trackCliRunState(sessionId: string, cliMsg: any): 'running' | 'idle' | 
     !conversationService.hasSession(sessionId)
   ) {
     // ConversationService removes a crashed subprocess before publishing its
-    // synthetic terminal result. No CLI idle event can follow that exit.
-    activeCliRuns.delete(sessionId)
-    cliRunsAwaitingBackgroundTasks.delete(sessionId)
-    bumpCliRunForegroundEpoch(sessionId)
+    // synthetic terminal result. No CLI idle event can follow that exit, so
+    // synthesize one for connected clients alongside clearing server state.
+    endReplacedCliRun(sessionId)
     clearSettledAutonomousStopState(sessionId, cliMsg)
     return 'idle'
   }
@@ -573,6 +581,7 @@ function trackCliRunState(sessionId: string, cliMsg: any): 'running' | 'idle' | 
     activeCliRuns.add(sessionId)
     bumpCliRunForegroundEpoch(sessionId)
     resumeCliRunForeground(sessionId)
+    clearSettledStopLatchesForAutonomousRun(sessionId)
     return 'running'
   }
   if (cliMsg.state === 'idle') {
@@ -599,7 +608,38 @@ function trackCliRunForegroundBoundary(sessionId: string, cliMsg: any): void {
     clearSettledAutonomousStopState(sessionId, cliMsg)
     return
   }
-  if (isRootModelActivity(cliMsg)) resumeCliRunForeground(sessionId)
+  if (isRootModelActivity(cliMsg)) {
+    resumeCliRunForeground(sessionId)
+    if (conversationService.isAntigravityResponding(sessionId)) {
+      clearSettledStopLatchesForAutonomousRun(sessionId)
+    }
+  }
+}
+
+/**
+ * Once a prior Stop has finished settling (no active/pending stopped turn and
+ * no background agent/shell stops still awaiting confirmation), a newly started
+ * autonomous or detached wakeup run must clear residual Stop latches so its
+ * live state and output are not swallowed.
+ */
+function clearSettledStopLatchesForAutonomousRun(sessionId: string): void {
+  if (
+    activeUserTurns.has(sessionId) ||
+    pendingInterruptedTurnResults.has(sessionId) ||
+    sessionStopRequested.has(sessionId)
+  ) {
+    return
+  }
+  const hasUnconfirmedAgentStop = [...(activeAgentTasks.get(sessionId)?.values() ?? [])].some(
+    (task) => !task.localStopConfirmed,
+  )
+  const hasUnconfirmedNonAgentStop = [...(activeNonAgentTasks.get(sessionId)?.values() ?? [])].some(
+    (task) => task.stopRequested && !task.localStopConfirmed,
+  )
+  if (hasUnconfirmedAgentStop || hasUnconfirmedNonAgentStop) return
+  interruptedSessionChats.delete(sessionId)
+  agentStopRequestedSessions.delete(sessionId)
+  nonAgentStopRequestedSessions.delete(sessionId)
 }
 
 function isRootModelActivity(cliMsg: any): boolean {
@@ -649,6 +689,7 @@ function hasActiveSessionWork(sessionId: string): boolean {
   return hasPendingOrActiveUserTurn(sessionId) ||
     hasActiveCliRun(sessionId) ||
     hasActiveBackgroundTasks(sessionId) ||
+    conversationService.isAntigravityResponding(sessionId) ||
     // An idle lead still owns a working team; reaping it after the renderer
     // disconnects (sleep, reload) would strand every member mid-task.
     hasActiveTeamWorkForParent(sessionId)
@@ -676,7 +717,8 @@ export function getSessionChatActivityState(sessionId: string): SessionChatActiv
   if (
     activeUserTurns.has(sessionId) ||
     hasActiveCliRun(sessionId) ||
-    hasActiveBackgroundTasks(sessionId)
+    hasActiveBackgroundTasks(sessionId) ||
+    conversationService.isAntigravityResponding(sessionId)
   ) return 'running'
   return terminalSessionChatStates.get(sessionId)
     ?? (legacyQueuedSessionChats.has(sessionId) ? 'running' : 'idle')
@@ -700,6 +742,7 @@ export function hasSessionPowerActivity(): boolean {
     if (activeUserTurns.has(id) || activeCliRuns.has(id) || legacyQueuedSessionChats.has(id)
       || runtimeTransitionPromises.has(id) || sessionStartupPromises.has(id) || sessionClearInProgress.has(id)
       || hasActiveBackgroundTasks(id)
+      || conversationService.isAntigravityResponding(id)
       || conversationService.getPendingPermissionRequests(id).length > 0
       || computerUseApprovalService.getPendingRequests(id).length > 0) return true
   }
@@ -724,6 +767,9 @@ export function listLiveSessionActivity(options: { includeTeamWorkers?: boolean 
   ])
   const live: LiveSessionActivity[] = []
   for (const id of ids) {
+    // Ephemeral Side Chats never appear in the session list and are tracked by
+    // their own popover socket.
+    if (isSideChatId(id)) continue
     // Power management must see workers even when their lead's turn is idle.
     // The phone/pet projection still hides them by default.
     if (!options.includeTeamWorkers && conversationService.isTeamWorkerSession(id)) continue
@@ -745,7 +791,9 @@ export function listMobileSessionActivity() {
     ...activeCliRuns, ...legacyQueuedSessionChats, ...terminalSessionChatStates.keys(),
     ...activeAgentTasks.keys(), ...activeNonAgentTasks.keys(),
   ])
-  return [...ids].filter(id => !conversationService.isTeamWorkerSession(id)).map(id => {
+  return [...ids]
+    .filter(id => !isSideChatId(id) && !conversationService.isTeamWorkerSession(id))
+    .map(id => {
     const activityState = getSessionChatActivityState(id)
     const request = activityState === 'waiting' ? conversationService.getPendingPermissionRequests(id)[0] : undefined
     const computerUse = activityState === 'waiting' ? computerUseApprovalService.getPendingRequests(id)[0] : undefined
@@ -877,6 +925,8 @@ export type WebSocketData = {
   channel: 'client' | 'sdk' | 'p2p' | 'browser-live'
   browserLiveTabId?: string
   browserLiveSessionId?: string
+  browserLiveTarget?: 'workspace' | 'chrome'
+  browserLiveMode?: 'live' | 'pip'
   browserLiveDetach?: () => void
   browserLiveSwitchTab?: (tabId: string) => Promise<string>
   browserLiveClosed?: boolean
@@ -1284,6 +1334,9 @@ async function handleUserMessage(
         message.sessionReferences,
         async id => Boolean(await sessionService.getSessionSummary(id)),
       )
+      if (message.sessionReferences?.length) {
+        recordAuthorizedSessionReferences(sessionId, message.sessionReferences.map(ref => ref.sessionId))
+      }
       steerResult = await conversationService.steerAntigravityMessage(
         sessionId,
         steerContent,
@@ -1342,6 +1395,9 @@ async function handleUserMessage(
   const content = await resolveSessionReferenceContext(message.content, message.sessionReferences,
     async id => Boolean(await sessionService.getSessionSummary(id)))
   if (activeUserTurns.get(sessionId) !== activeTurn || activeTurn.cancelled) return
+  if (message.sessionReferences?.length) {
+    recordAuthorizedSessionReferences(sessionId, message.sessionReferences.map(ref => ref.sessionId))
+  }
   let admission: Awaited<ReturnType<typeof admitSessionUserTurn>> | undefined
   if (!collaboration) {
     try {
@@ -1589,6 +1645,13 @@ async function handleUserMessage(
       detachActiveTurnOutput()
       detachTitleOutput()
       clearPendingTitleTurn()
+      if (
+        activeTurn.cancelled &&
+        !hasActiveCliRun(sessionId) &&
+        !conversationService.isAntigravityResponding(sessionId)
+      ) {
+        clearSettledAutonomousStopState(sessionId)
+      }
       await admission?.release()
     }
   }
@@ -1878,7 +1941,11 @@ export function getSessionTurnState(sessionId: string): 'running' | 'blocked' | 
   if (activeUserTurns.get(sessionId)?.admissionPending) return 'blocked'
   if (conversationService.getPendingPermissionRequests(sessionId).length > 0 ||
     computerUseApprovalService.getPendingRequests(sessionId).length > 0) return 'blocked'
-  return hasPendingOrActiveUserTurn(sessionId) || activeCliRuns.has(sessionId) ? 'running' : 'idle'
+  return hasPendingOrActiveUserTurn(sessionId) ||
+    activeCliRuns.has(sessionId) ||
+    conversationService.isAntigravityResponding(sessionId)
+    ? 'running'
+    : 'idle'
 }
 
 const sessionTurnObservers = new Map<string, (message: any) => void>()
@@ -1994,9 +2061,7 @@ function forceStopSharedRuntimeForAgentCancellation(sessionId: string): void {
   // can create their own process groups, and Windows has no lifetime guard.
   runtimeExitFailedSessions.add(sessionId)
   conversationService.stopSession(sessionId)
-  activeCliRuns.delete(sessionId)
-  cliRunsAwaitingBackgroundTasks.delete(sessionId)
-  bumpCliRunForegroundEpoch(sessionId)
+  endReplacedCliRun(sessionId)
   clearBackgroundTaskDisconnectCeiling(sessionId)
   cancelSessionDisconnectWatcher(sessionId)
   const stoppedTurn = activeUserTurns.get(sessionId)
@@ -2090,6 +2155,7 @@ function bindActiveUserTurnCompletion(
         if (stillOwnsTurn) {
           settleSessionChatActivity(sessionId, cliMsg)
           clearActiveUserTurn(sessionId, activeTurn)
+          clearSettledAutonomousStopState(sessionId, cliMsg)
         }
       }
       return
@@ -2358,6 +2424,7 @@ async function performDesktopClearCommand(
     } else {
       await sessionService.clearSessionTranscript(sessionId, workDir || undefined, permissionMode)
     }
+    clearAuthorizedSessionReferences(sessionId)
     forgetAntigravitySwarmSessionMappingsForSession(sessionId)
   } catch (err) {
     sessionClearInProgress.delete(sessionId)
@@ -3532,8 +3599,10 @@ function handleStopGeneration(
   cancelQueuedUserAdmissions(sessionId)
   emitSessionTurnEvent({ type: 'stopped', sessionId })
   const stoppedTurn = activeUserTurns.get(sessionId)
+  const antigravityResponding = conversationService.isAntigravityResponding(sessionId)
   const foregroundCliRunActive =
-    activeCliRuns.has(sessionId) && !cliRunsAwaitingBackgroundTasks.has(sessionId)
+    (activeCliRuns.has(sessionId) && !cliRunsAwaitingBackgroundTasks.has(sessionId)) ||
+    antigravityResponding
   const stoppedForegroundRunEpoch = !stoppedTurn && foregroundCliRunActive
     ? (cliRunForegroundEpochs.get(sessionId) ?? bumpCliRunForegroundEpoch(sessionId))
     : null
@@ -3549,7 +3618,10 @@ function handleStopGeneration(
   const backgroundTaskIds = backgroundTasks.map((task) => task.taskId)
   console.log(`[WS] Stop generation requested for session: ${sessionId}`)
 
-  if (stoppedTurn || foregroundCliRunActive) {
+  if (
+    (stoppedTurn && (stoppedTurn.messageSent || stoppedTurn.sendStarted === true)) ||
+    foregroundCliRunActive
+  ) {
     sessionStopRequested.add(sessionId)
   }
   if (stoppedTurn || foregroundCliRunActive || agentTasks.length > 0) {
@@ -4946,6 +5018,59 @@ async function resolveSessionWorkDir(sessionId: string, fallback = os.homedir())
   return workDir
 }
 
+function wrapAntigravityAccountResumeError(
+  error: unknown,
+  previousAccount: AntigravityAccountInfo | undefined,
+): unknown {
+  if (!(error instanceof AntigravityError) || error.code !== 'ANTIGRAVITY_RESUME_FAILED') {
+    return error
+  }
+  const prevLabel = formatAntigravityAccountLabel(previousAccount)
+  const nextLabel = formatAntigravityAccountLabel(readLocalAntigravityAuthSnapshot().account)
+  const switchDetail = prevLabel && nextLabel && prevLabel !== nextLabel
+    ? ` (${prevLabel} → ${nextLabel})`
+    : nextLabel
+      ? ` (${nextLabel})`
+      : prevLabel
+        ? ` (was ${prevLabel})`
+        : ''
+  return new AntigravityError(
+    'ANTIGRAVITY_RESUME_FAILED',
+    `Antigravity account changed${switchDetail}, and this session could not be resumed under the new account. Start a new chat to continue with the new account.`,
+  )
+}
+
+function notifyAntigravityAccountReconnected(
+  sessionId: string,
+  previousAccount: AntigravityAccountInfo | undefined,
+  previousAuthKey: string | undefined,
+): void {
+  const currentAccount = conversationService.getAntigravitySessionAccount(sessionId)
+  const currentAuthKey = conversationService.getAntigravitySessionAuthKey(sessionId)
+  const previousLabel = formatAntigravityAccountLabel(previousAccount)
+  const currentLabel = formatAntigravityAccountLabel(currentAccount)
+  const identityChanged =
+    (previousAuthKey !== undefined && currentAuthKey !== undefined && previousAuthKey !== currentAuthKey) ||
+    previousLabel !== currentLabel
+  if (!identityChanged) return
+
+  const message = previousLabel && currentLabel && previousLabel !== currentLabel
+    ? `Antigravity account switched (${previousLabel} → ${currentLabel}). Reconnected this session.`
+    : currentLabel
+      ? `Reconnected this Antigravity session to ${currentLabel}.`
+      : 'Reconnected this Antigravity session to the updated Antigravity account.'
+
+  sendToSession(sessionId, {
+    type: 'system_notification',
+    subtype: 'antigravity_account_switched',
+    message,
+    data: {
+      ...(previousLabel ? { previousAccount: previousLabel } : {}),
+      ...(currentLabel ? { currentAccount: currentLabel } : {}),
+    },
+  })
+}
+
 async function ensureCliSessionStarted(
   ws: SessionConnection,
   sessionId: string,
@@ -4991,13 +5116,26 @@ async function ensureCliSessionStarted(
     !conversationService.isAntigravityResponding(sessionId) &&
     conversationService.needsAntigravityCapabilityRestart(sessionId)
 
-  if (conversationService.hasSession(sessionId) && !needsCapabilityRestart) return
+  const needsAccountRestart =
+    reason === 'user_message' &&
+    conversationService.getSessionRuntimeSelection(sessionId)?.providerId === ANTIGRAVITY_PROVIDER_ID &&
+    !conversationService.isAntigravityResponding(sessionId) &&
+    conversationService.needsAntigravityAccountRestart(sessionId)
+
+  if (conversationService.hasSession(sessionId) && !needsCapabilityRestart && !needsAccountRestart) return
+
+  const previousAntigravityAccount = needsAccountRestart
+    ? conversationService.getAntigravitySessionAccount(sessionId)
+    : undefined
+  const previousAntigravityAuthKey = needsAccountRestart
+    ? conversationService.getAntigravitySessionAuthKey(sessionId)
+    : undefined
 
   const startupRuntimeVersion = runtimeOverrideVersions.get(sessionId) ?? 0
   sessionStartupRuntimeVersions.set(sessionId, startupRuntimeVersion)
 
   const startup = (async () => {
-    if (needsCapabilityRestart) {
+    if (needsCapabilityRestart || needsAccountRestart) {
       await conversationService.stopSessionAndWait(sessionId, undefined, { requireExit: true })
     }
     const workDir = await resolveSessionWorkDir(sessionId)
@@ -5009,7 +5147,14 @@ async function ensureCliSessionStarted(
     const sdkUrl = buildSdkWebSocketUrl(ws, sessionId)
     await sendRepositoryStartupStatus(ws, sessionId, reason)
     console.log(`[WS] Starting CLI for ${sessionId} due to ${reason}`)
-    await conversationService.startSession(sessionId, workDir, sdkUrl, startupSettings)
+    try {
+      await conversationService.startSession(sessionId, workDir, sdkUrl, startupSettings)
+    } catch (error) {
+      throw needsAccountRestart ? wrapAntigravityAccountResumeError(error, previousAntigravityAccount) : error
+    }
+    if (needsAccountRestart) {
+      notifyAntigravityAccountReconnected(sessionId, previousAntigravityAccount, previousAntigravityAuthKey)
+    }
     const initMessage = conversationService.getSessionInitMessage(sessionId)
     if (typeof initMessage?.cwd === 'string' && initMessage.cwd.trim()) {
       sendToSession(sessionId, {
@@ -5055,12 +5200,27 @@ export async function ensureCliSessionStartedForControl(
     return
   }
 
-  if (conversationService.hasSession(sessionId)) return
+  const needsAccountRestart =
+    conversationService.getSessionRuntimeSelection(sessionId)?.providerId === ANTIGRAVITY_PROVIDER_ID &&
+    !conversationService.isAntigravityResponding(sessionId) &&
+    conversationService.needsAntigravityAccountRestart(sessionId)
+
+  if (conversationService.hasSession(sessionId) && !needsAccountRestart) return
+
+  const previousAntigravityAccount = needsAccountRestart
+    ? conversationService.getAntigravitySessionAccount(sessionId)
+    : undefined
+  const previousAntigravityAuthKey = needsAccountRestart
+    ? conversationService.getAntigravitySessionAuthKey(sessionId)
+    : undefined
 
   const startupRuntimeVersion = runtimeOverrideVersions.get(sessionId) ?? 0
   sessionStartupRuntimeVersions.set(sessionId, startupRuntimeVersion)
 
   const startup = (async () => {
+    if (needsAccountRestart) {
+      await conversationService.stopSessionAndWait(sessionId, undefined, { requireExit: true })
+    }
     const workDir = await resolveSessionWorkDir(sessionId)
     lastResolvedStartupWorkDirs.set(sessionId, workDir)
     const runtimeSettings = await getRuntimeSettings(sessionId)
@@ -5083,12 +5243,19 @@ export async function ensureCliSessionStartedForControl(
     }
 
     console.log(`[WS] Starting CLI for ${sessionId} due to agent_message`)
-    await conversationService.startSession(
-      sessionId,
-      workDir,
-      sdkUrl.toString(),
-      { ...runtimeSettings, resumeInterruptedTurn: false },
-    )
+    try {
+      await conversationService.startSession(
+        sessionId,
+        workDir,
+        sdkUrl.toString(),
+        { ...runtimeSettings, resumeInterruptedTurn: false },
+      )
+    } catch (error) {
+      throw needsAccountRestart ? wrapAntigravityAccountResumeError(error, previousAntigravityAccount) : error
+    }
+    if (needsAccountRestart) {
+      notifyAntigravityAccountReconnected(sessionId, previousAntigravityAccount, previousAntigravityAuthKey)
+    }
     const initMessage = conversationService.getSessionInitMessage(sessionId)
     if (typeof initMessage?.cwd === 'string' && initMessage.cwd.trim()) {
       sendToSession(sessionId, {
@@ -5914,7 +6081,10 @@ function hasPendingOrActiveUserTurn(sessionId: string): boolean {
 
 function hasLiveUserTurnForClient(sessionId: string): boolean {
   const activeTurn = activeUserTurns.get(sessionId)
-  return Boolean(activeTurn && !activeTurn.cancelled)
+  if (activeTurn && !activeTurn.cancelled) return true
+  if (sessionStopRequested.has(sessionId) || interruptedSessionChats.has(sessionId)) return false
+  if (conversationService.isAntigravityResponding(sessionId)) return true
+  return activeCliRuns.has(sessionId) && !cliRunsAwaitingBackgroundTasks.has(sessionId)
 }
 
 /**
@@ -6596,7 +6766,11 @@ function shouldSuppressCliOutputDuringStop(
   if (isAgentRunMessageFrame(cliMsg)) {
     return agentStopRequestedSessions.has(sessionId) && cliMsg.event_kind === 'message'
   }
-  if (cliMsg?.type === 'control_cancel_request' || cliMsg?.type === 'control_response') {
+  if (
+    cliMsg?.type === 'control_cancel_request' ||
+    cliMsg?.type === 'control_response' ||
+    (cliMsg?.type === 'system' && cliMsg.subtype === 'session_state_changed' && cliMsg.state === 'idle')
+  ) {
     return false
   }
   if (hasStoppedTurnBoundary(sessionId)) return true
@@ -7259,6 +7433,7 @@ export function __resetWebSocketHandlerStateForTests(): void {
   runtimeOverrideVersions.clear()
   deferredRuntimeRestarts.clear()
   deferredPermissionModes.clear()
+  resetAuthorizedSessionReferencesForTests()
 }
 
 export function __markPrewarmPendingForTests(sessionId: string): void {

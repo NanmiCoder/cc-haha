@@ -48,12 +48,19 @@ import {
   ANTIGRAVITY_DEFAULT_MODEL,
   ANTIGRAVITY_PROVIDER_ID,
   AntigravityError,
+  getAntigravityAuthEpoch,
   isAntigravitySupportedPermissionMode,
   openAntigravityAcp,
+  readLocalAntigravityAuthSnapshot,
   terminateAntigravityAcpSubprocess,
+  type AntigravityAccountInfo,
   type AntigravitySlashCommand,
 } from './antigravityAcp.js'
-import { AntigravityConversation } from './antigravityConversation.js'
+import {
+  AntigravityConversation,
+  type AntigravityTurnFinishedInfo,
+} from './antigravityConversation.js'
+import { antigravityAuxSessionManager } from './antigravityAuxSession.js'
 import {
   ANTIGRAVITY_FORK_SYSTEM_PROMPT_APPEND,
   ANTIGRAVITY_SIDE_CHAT_SYSTEM_PROMPT_APPEND,
@@ -356,6 +363,9 @@ type SessionProcess = {
   antigravityHistoryDraining?: boolean
   antigravitySwarmPausePending?: boolean
   antigravityConfigUpdateDepth?: number
+  antigravityLastTurnUserStarted?: boolean
+  antigravitySuggestionAbort?: AbortController
+  antigravitySuggestionEpoch?: number
   outputCallbacks: SessionOutputCallback[]
   workDir: string
   permissionMode: string
@@ -1504,6 +1514,7 @@ export class ConversationService {
       side.antigravitySeedContext = undefined
     }
     this.sessions.set(sessionId, session)
+    this.syncPromptSuggestions(sessionId)
     session.antigravity = new AntigravityConversation(
       acp,
       message => {
@@ -1518,12 +1529,13 @@ export class ConversationService {
             () => ownsSession() && (!session.controlRevoked || session.antigravityHistoryDraining === true),
           ),
       {
+        isSideChat,
         computerUseBridge: bridge,
         browserUseBridge,
         sessionReferenceBridge,
         themeDiyBridge,
         resolveInlineSessionReferences: (sessionIds, signal) =>
-          buildInlineSessionReferenceFallbackContext(sessionIds, { signal }),
+          buildInlineSessionReferenceFallbackContext(sessionIds, { callerSessionId: sessionId, signal }),
         ...(pendingForkSeedContext ? {
           pendingForkSeedContext,
           ...(!isSideChat ? {
@@ -1554,6 +1566,10 @@ export class ConversationService {
                 console.error('[ConversationService] Session title listener failed', error)
               }
             }
+          },
+          onTurnFinished: (info: AntigravityTurnFinishedInfo) => {
+            if (!current()) return
+            this.maybeStartAntigravityPromptSuggestion(sessionId, session, info)
           },
         } : {}),
         onAvailableCommands: (commands: AntigravitySlashCommand[]) => {
@@ -1604,12 +1620,14 @@ export class ConversationService {
     )
     if (!isSideChat) rememberAntigravitySwarmSessionMapping(acp.sessionId, sessionId)
     void acp.proc.exited.then(async () => {
+      this.cancelAntigravityPromptSuggestion(sessionId, session)
       await session.antigravity!.waitForExit()
       await Promise.allSettled([
         session.antigravityBridge?.close(),
         session.antigravityBrowserUseBridge?.close(),
         session.antigravitySessionReferenceBridge?.close(),
         session.antigravityThemeDiyBridge?.close(),
+        ...(!isSideChat ? [antigravityAuxSessionManager.disposeSession(sessionId)] : []),
       ])
       if (current()) this.sessions.delete(sessionId)
     })
@@ -1681,6 +1699,32 @@ export class ConversationService {
     if (Boolean(session.antigravityBrowserUseBridge) !== isBrowserUseEnabled()) return true
     if (Boolean(session.antigravityBridge) !== isComputerUseEnabledForDispatch()) return true
     return false
+  }
+
+  /**
+   * True when an idle Antigravity session's ACP subprocess was spawned under a
+   * different local account or auth epoch than the current Antigravity CLI
+   * sign-in, so restarting via ACP `session/resume` rebinds it before the next turn.
+   */
+  needsAntigravityAccountRestart(sessionId: string): boolean {
+    if (isSideChatId(sessionId)) return false
+    const session = this.sessions.get(sessionId)
+    if (!session?.antigravity || session.controlRevoked) return false
+    const acp = session.antigravity.acp
+    if (acp.authEpoch !== getAntigravityAuthEpoch()) return true
+    return acp.authKey !== readLocalAntigravityAuthSnapshot().authKey
+  }
+
+  getAntigravitySessionAccount(sessionId: string): AntigravityAccountInfo | undefined {
+    const session = this.sessions.get(sessionId)
+    if (!session?.antigravity || session.controlRevoked) return undefined
+    return session.antigravity.acp.account
+  }
+
+  getAntigravitySessionAuthKey(sessionId: string): string | undefined {
+    const session = this.sessions.get(sessionId)
+    if (!session?.antigravity || session.controlRevoked) return undefined
+    return session.antigravity.acp.authKey
   }
 
   getAntigravityTurnCompletion(sessionId: string): Promise<boolean> | undefined {
@@ -1785,7 +1829,11 @@ export class ConversationService {
     if (!session.antigravity.isResponding) {
       return 'not_responding'
     }
+    this.cancelAntigravityPromptSuggestion(sessionId, session)
     const steered = session.antigravity.steer(userContent, options?.messageUuid ?? crypto.randomUUID())
+    if (steered) {
+      session.antigravityLastTurnUserStarted = true
+    }
     return steered ? 'steered' : 'busy'
   }
 
@@ -1875,7 +1923,7 @@ export class ConversationService {
     if (session.antigravity.isResponding) {
       return { routed: false, error: 'Antigravity is already processing a turn. Wait for it to settle and retry.' }
     }
-    const sent = await this.sendMessage(targetSessionId, payload.prompt)
+    const sent = await this.sendMessage(targetSessionId, payload.prompt, undefined, { synthetic: true })
     if (!sent) {
       return { routed: false, error: 'Could not deliver the swarm resume prompt to Antigravity.' }
     }
@@ -1913,8 +1961,12 @@ export class ConversationService {
     if (session?.antigravity) {
       await session.antigravity.waitForCancelledTurn()
       if (this.sessions.get(sessionId) !== session || session.controlRevoked || migrationMaintenance.isActive || (options?.canSend && !options.canSend())) return false
+      this.cancelAntigravityPromptSuggestion(sessionId, session)
       const sent = session.antigravity.send(userContent, options?.messageUuid ?? crypto.randomUUID())
-      if (sent) options?.onCommitted?.()
+      if (sent) {
+        session.antigravityLastTurnUserStarted = options?.synthetic !== true
+        options?.onCommitted?.()
+      }
       return sent
     }
     if (session && !await this.refreshNetworkEnvironmentBeforeTurn(sessionId, session)) {
@@ -2293,14 +2345,110 @@ export class ConversationService {
     if (!session) return
     const enabled = this.promptSuggestionsSettingEnabled &&
       !session.teamWorker &&
+      !isSideChatId(sessionId) &&
       this.promptSuggestionClientSessions.has(sessionId)
     if ((session.promptSuggestionsEnabled ?? false) === enabled) return
     session.promptSuggestionsEnabled = enabled
+    if (session.antigravity) {
+      if (!enabled) {
+        this.cancelAntigravityPromptSuggestion(sessionId, session)
+      }
+      return
+    }
     this.sendSdkMessage(sessionId, {
       type: 'control_request',
       request_id: crypto.randomUUID(),
       request: { subtype: 'set_prompt_suggestions', enabled },
     })
+  }
+
+  private cancelAntigravityPromptSuggestion(sessionId: string, session?: SessionProcess): void {
+    const target = session ?? this.sessions.get(sessionId)
+    if (!target?.antigravity) return
+    target.antigravitySuggestionEpoch = (target.antigravitySuggestionEpoch ?? 0) + 1
+    target.antigravitySuggestionAbort?.abort()
+    target.antigravitySuggestionAbort = undefined
+    antigravityAuxSessionManager.cancelSuggestion(sessionId)
+  }
+
+  private maybeStartAntigravityPromptSuggestion(
+    sessionId: string,
+    session: SessionProcess,
+    info: AntigravityTurnFinishedInfo,
+  ): void {
+    const userStarted = session.antigravityLastTurnUserStarted === true
+    session.antigravityLastTurnUserStarted = false
+    if (!session.promptSuggestionsEnabled) return
+    if (isSideChatId(sessionId) || session.teamWorker) return
+    if (!sessionService.shouldPersistSession()) return
+    if (!userStarted || info.cancelled || info.failed || info.isCompact || !info.hadOutput) return
+    if (info.permissionMode === 'plan' || session.permissionMode === 'plan') return
+    if (session.pendingPermissionRequests.size > 0) return
+
+    this.cancelAntigravityPromptSuggestion(sessionId, session)
+    const epoch = (session.antigravitySuggestionEpoch ?? 0) + 1
+    session.antigravitySuggestionEpoch = epoch
+    const abort = new AbortController()
+    session.antigravitySuggestionAbort = abort
+
+    const generationId = crypto.randomUUID()
+    const isStillCurrent = () =>
+      this.sessions.get(sessionId) === session &&
+      !session.controlRevoked &&
+      session.promptSuggestionsEnabled === true &&
+      session.antigravitySuggestionEpoch === epoch &&
+      !abort.signal.aborted &&
+      session.antigravity?.isResponding !== true
+
+    this.handleSdkPayload(
+      sessionId,
+      JSON.stringify({
+        type: 'system',
+        subtype: 'prompt_suggestion_activity',
+        generation_id: generationId,
+        active: true,
+        uuid: crypto.randomUUID(),
+        session_id: sessionId,
+      }),
+    )
+
+    void (async () => {
+      try {
+        const transcriptPath =
+          (await sessionService.findSessionFile(sessionId))?.filePath ||
+          (await sessionService.getSessionLaunchInfo(sessionId))?.filePath
+        if (!isStillCurrent() || !transcriptPath) return
+        const result = await antigravityAuxSessionManager.suggestNextPrompt({
+          sessionId,
+          workDir: session.workDir,
+          transcriptPath,
+          modelId: session.runtimeSelection?.modelId ?? session.antigravity?.acp.modelId,
+          signal: abort.signal,
+        })
+        if (!result?.suggestion || !isStillCurrent()) return
+        this.handleSdkPayload(
+          sessionId,
+          JSON.stringify({
+            type: 'prompt_suggestion',
+            suggestion: result.suggestion,
+            uuid: crypto.randomUUID(),
+            session_id: sessionId,
+          }),
+        )
+      } catch (error) {
+        if (!abort.signal.aborted) {
+          console.warn(
+            `[ConversationService] Antigravity prompt suggestion failed for ${sessionId}:`,
+            error,
+          )
+        }
+      } finally {
+        if (session.antigravitySuggestionAbort === abort) {
+          session.antigravitySuggestionAbort = undefined
+        }
+        this.trackPromptSuggestionActivity(session, generationId, false)
+      }
+    })()
   }
 
   setMaxThinkingTokensForActiveSessions(maxThinkingTokens: number | null): number {
@@ -2402,6 +2550,7 @@ export class ConversationService {
     const session = this.sessions.get(sessionId)
     if (session?.antigravity) {
       if (session.controlRevoked) return false
+      this.cancelAntigravityPromptSuggestion(sessionId, session)
       const nativeSessionId = session.antigravity.acp.sessionId
       const cancelled = session.antigravity.cancel()
       this.pauseAntigravitySwarmOnInterrupt(sessionId, session, nativeSessionId)
@@ -2532,7 +2681,11 @@ export class ConversationService {
         }
         const rawMessageId = typeof request.message_id === 'string' ? request.message_id.trim() : ''
         const replayUuid = rawMessageId ? sessionMessageUuid(rawMessageId) : crypto.randomUUID()
+        this.cancelAntigravityPromptSuggestion(sessionId, activeSession)
         const sent = activeSession.antigravity.send([{ type: 'text', text }], replayUuid)
+        if (sent) {
+          activeSession.antigravityLastTurnUserStarted = false
+        }
         return sent ? { status: 'queued' } : { status: 'busy' }
       }
       if (request.subtype === 'stop_task') {
@@ -3063,6 +3216,7 @@ export class ConversationService {
     const session = this.sessions.get(sessionId)
     if (!session) return
 
+    this.cancelAntigravityPromptSuggestion(sessionId, session)
     this.cancelPendingControlRequests(session)
     this.clearSessionAutoAnswerWaits(session)
     this.sessions.delete(sessionId)
@@ -3070,6 +3224,9 @@ export class ConversationService {
     void session.antigravityBrowserUseBridge?.close()
     void session.antigravitySessionReferenceBridge?.close()
     void session.antigravityThemeDiyBridge?.close()
+    if (session.antigravity && !isSideChatId(sessionId)) {
+      void antigravityAuxSessionManager.disposeSession(sessionId)
+    }
     this.killProcess(sessionId, session)
   }
 
@@ -3103,6 +3260,7 @@ export class ConversationService {
 
     session.controlRevoked = true
     session.pendingOutbound.length = 0
+    this.cancelAntigravityPromptSuggestion(sessionId, session)
     this.cancelPendingControlRequests(session)
     this.clearSessionAutoAnswerWaits(session)
     session.pendingPermissionRequests.clear()
@@ -3117,6 +3275,9 @@ export class ConversationService {
       session.antigravityBrowserUseBridge?.close(),
       session.antigravitySessionReferenceBridge?.close(),
       session.antigravityThemeDiyBridge?.close(),
+      ...(session.antigravity && !isSideChatId(sessionId)
+        ? [antigravityAuxSessionManager.disposeSession(sessionId)]
+        : []),
     ])
     if (this.sessions.get(sessionId) === session) this.sessions.delete(sessionId)
   }
@@ -3125,15 +3286,20 @@ export class ConversationService {
     for (const sessionId of this.getActiveSessions()) {
       this.stopSession(sessionId)
     }
+    void antigravityAuxSessionManager.disposeAll()
   }
 
   async stopAllSessionsAndWait(
     timeoutMs = DESKTOP_CLI_GRACEFUL_SHUTDOWN_TIMEOUT_MS,
   ): Promise<void> {
     const activeSessions = Array.from(this.sessions.entries())
-    if (activeSessions.length === 0) return
+    if (activeSessions.length === 0) {
+      await antigravityAuxSessionManager.disposeAll()
+      return
+    }
 
     await Promise.all(activeSessions.map(async ([sessionId, session]) => {
+      this.cancelAntigravityPromptSuggestion(sessionId, session)
       this.cancelPendingControlRequests(session)
       if (session.antigravity) {
         // 先撤销控制和实时输出（不能在关停时触发延迟重启），但保留历史写入所有权。
@@ -3153,6 +3319,7 @@ export class ConversationService {
       ])
       if (this.sessions.get(sessionId) === session) this.sessions.delete(sessionId)
     }))
+    await antigravityAuxSessionManager.disposeAll()
   }
 
   private async stopProcessAndWait(
@@ -3231,6 +3398,7 @@ export class ConversationService {
     }
     this.deletedSessions.add(sessionId)
     this.stopSession(sessionId)
+    void antigravityAuxSessionManager.disposeSession(sessionId)
   }
 
   markSessionsDeleted(sessionIds: string[]): void {

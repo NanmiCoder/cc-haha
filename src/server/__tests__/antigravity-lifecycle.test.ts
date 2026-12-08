@@ -9,6 +9,7 @@ import {
   compareAntigravitySemver,
   completeAntigravityLogin,
   discoverAntigravity,
+  getAntigravityAuthEpoch,
   logoutAntigravity,
   parseAntigravityAuthorizationUrl,
   parseAntigravityLoginCode,
@@ -447,6 +448,40 @@ describe('Antigravity CLI update, login, and logout lifecycle', () => {
 
     const afterSlow = await slowDiscover
     expect(afterSlow.status).toBe('login_required')
+  })
+
+  test('POST /discover?force=1 invalidates cached status and bumps authEpoch when keyring-only or auth changes, and login/logout bump authEpoch', async () => {
+    const fake = await installFakeAgy(sandboxDir, { version: '1.5.20', signedIn: true })
+    process.env.PATH = `${fake.binDir}:/usr/bin:/bin`
+
+    const epoch0 = getAntigravityAuthEpoch()
+    const initial = await discoverAntigravity()
+    expect(initial.status).toBe('ready')
+    expect(getAntigravityAuthEpoch()).toBe(epoch0)
+
+    // Manual forced refresh via API (`?force=1`) on keyring-only host (`authKey === 'none'`) bumps authEpoch
+    const forcedRes = await handleProvidersApi(
+      new Request(`http://127.0.0.1/api/providers/${ANTIGRAVITY_PROVIDER_ID}/discover?force=1`, { method: 'POST' }),
+      new URL(`http://127.0.0.1/api/providers/${ANTIGRAVITY_PROVIDER_ID}/discover?force=1`),
+      ['api', 'providers', ANTIGRAVITY_PROVIDER_ID, 'discover'],
+    )
+    expect(forcedRes.status).toBe(200)
+    const forcedBody = await forcedRes.json() as { antigravity: { status: string } }
+    expect(forcedBody.antigravity.status).toBe('ready')
+    const epochAfterForce = getAntigravityAuthEpoch()
+    expect(epochAfterForce).toBeGreaterThan(epoch0)
+
+    // Logout bumps authEpoch again
+    const loggedOut = await logoutAntigravity()
+    expect(loggedOut.status).toBe('login_required')
+    const epochAfterLogout = getAntigravityAuthEpoch()
+    expect(epochAfterLogout).toBeGreaterThan(epochAfterForce)
+
+    // Login completion bumps authEpoch again
+    const started = await startAntigravityLogin()
+    const completed = await completeAntigravityLogin(started.flowId, '4/0FreshAccountCode')
+    expect(completed.antigravity.status).toBe('ready')
+    expect(getAntigravityAuthEpoch()).toBeGreaterThan(epochAfterLogout)
   })
 })
 

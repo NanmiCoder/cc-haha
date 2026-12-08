@@ -1,5 +1,5 @@
 import { handleSideChatsRoute } from './sideChats.js'
-import { emitSessionTurnEvent } from '../services/sessionTurnEvents.js'
+import { clearAuthorizedSessionReferences, emitSessionTurnEvent } from '../services/sessionTurnEvents.js'
 /**
  * Session REST API Routes
  *
@@ -8,6 +8,7 @@ import { emitSessionTurnEvent } from '../services/sessionTurnEvents.js'
  * Routes:
  *   GET    /api/sessions            — 列出会话
  *   GET    /api/sessions/project-history — 按逻辑项目分批浏览历史会话
+ *   GET    /api/sessions/recent-history — 按全局最新活动时间分批浏览历史会话
  *   GET    /api/sessions/prompt-history — 按项目/会话读取输入框历史（共享 CLI history.jsonl）
  *   POST   /api/sessions/prompt-history — 追加桌面端输入框历史（共享 CLI history.jsonl）
  *   GET    /api/sessions/:id        — 获取会话详情
@@ -65,6 +66,7 @@ import { ReviewService, type ReviewSource } from '../services/reviewService.js'
 import {
   createRepositoryBranch,
   getRepositoryContext,
+  isMaterializedWorktreeLaunch,
   type CreateSessionRepositoryOptions,
   type RepositoryContextResult,
 } from '../services/repositoryLaunchService.js'
@@ -207,6 +209,21 @@ export async function handleSessionsApi(
       if (limit !== null && !/^\d+$/.test(limit)) throw ApiError.badRequest('Invalid limit parameter')
       return Response.json(await sessionService.listProjectHistory({
         projectRoot: url.searchParams.get('projectRoot') ?? '',
+        archived: parseArchivedFilter(url),
+        ...(limit !== null ? { limit: Number(limit) } : {}),
+        ...(url.searchParams.has('cursor') ? { cursor: url.searchParams.get('cursor')! } : {}),
+        ...(url.searchParams.has('beforeModifiedAt') ? { beforeModifiedAt: url.searchParams.get('beforeModifiedAt')! } : {}),
+        ...(url.searchParams.has('beforeId') ? { beforeId: url.searchParams.get('beforeId')! } : {}),
+      }))
+    }
+
+    if (sessionId === 'recent-history') {
+      if (req.method !== 'GET') return Response.json(
+        { error: 'METHOD_NOT_ALLOWED', message: `Method ${req.method} not allowed` }, { status: 405 },
+      )
+      const limit = url.searchParams.get('limit')
+      if (limit !== null && !/^\d+$/.test(limit)) throw ApiError.badRequest('Invalid limit parameter')
+      return Response.json(await sessionService.listRecentHistory({
         archived: parseArchivedFilter(url),
         ...(limit !== null ? { limit: Number(limit) } : {}),
         ...(url.searchParams.has('cursor') ? { cursor: url.searchParams.get('cursor')! } : {}),
@@ -673,8 +690,12 @@ async function listSessions(req: Request, url: URL): Promise<Response> {
     if (!Number.isSafeInteger(perProjectLimit) || perProjectLimit <= 0) {
       throw ApiError.badRequest('Invalid perProjectLimit parameter')
     }
+    const liveSessionIds = new Set(listLiveSessionActivity().map((entry) => entry.id))
     return Response.json({
-      ...await sessionService.listProjectPreviews(perProjectLimit),
+      ...await sessionService.listProjectPreviews(perProjectLimit, {
+        ...(liveSessionIds.size > 0 ? { alwaysIncludeIds: liveSessionIds } : {}),
+      }),
+      ...(liveSessionIds.size > 0 ? { liveSessionIds: [...liveSessionIds] } : {}),
       archivedSessionIds: sessionService.listArchivedSessionIds(),
       pinnedSessionIds: sessionService.listPinnedSessionIds(),
       index: localIndexCoordinator.getPublicStatus(),
@@ -1385,6 +1406,7 @@ async function deleteSession(sessionId: string): Promise<Response> {
     throw error
   }
   closeSessionConnection(sessionId, 'session deleted')
+  clearAuthorizedSessionReferences(sessionId)
   forgetAntigravitySwarmSessionMappingsForSession(sessionId)
   emitSessionTurnEvent({ type: 'deleted', sessionId })
   cleanupAdapterSessionMappings(sessionId)
@@ -1412,6 +1434,7 @@ async function batchDeleteSessions(req: Request): Promise<Response> {
 
   for (const sessionId of result.successes) {
     closeSessionConnection(sessionId, 'session deleted')
+    clearAuthorizedSessionReferences(sessionId)
     forgetAntigravitySwarmSessionMappingsForSession(sessionId)
     emitSessionTurnEvent({ type: 'deleted', sessionId })
     cleanupAdapterSessionMappings(sessionId)
@@ -1849,6 +1872,16 @@ function resolveSessionWorktreeLaunchMeta(
 ) {
   const repository = launchInfo?.repository
   const worktreeSession = launchInfo?.worktreeSession
+  const pendingLaunch =
+    launchInfo &&
+    launchInfo.transcriptMessageCount === 0 &&
+    repository &&
+    !isMaterializedWorktreeLaunch(launchInfo)
+      ? {
+          branch: repository.branch,
+          worktree: Boolean(repository.worktree),
+        }
+      : null
   const preferRepositoryBranch =
     Boolean(repository?.worktree) &&
     (!worktreeSession || sameResolvedPath(worktreeSession.worktreePath, repository.worktreePath))
@@ -1886,6 +1919,7 @@ function resolveSessionWorktreeLaunchMeta(
     worktreeSession !== null
 
   return {
+    pendingLaunch,
     sessionBranch,
     worktree,
     materializedWorktree,
@@ -1964,6 +1998,7 @@ async function getGitInfo(sessionId: string): Promise<Response> {
   registerFilesystemAccessRoot(workDir)
   const launchInfo = await sessionService.getSessionLaunchInfo(sessionId).catch(() => null)
   const {
+    pendingLaunch,
     sessionBranch,
     worktree,
     materializedWorktree,
@@ -1982,6 +2017,7 @@ async function getGitInfo(sessionId: string): Promise<Response> {
       workDir,
       changedFiles: 0,
       worktree,
+      ...(pendingLaunch ? { pendingLaunch } : {}),
     })
   }
 
@@ -2023,6 +2059,7 @@ async function getGitInfo(sessionId: string): Promise<Response> {
       workDir,
       changedFiles,
       worktree,
+      ...(pendingLaunch ? { pendingLaunch } : {}),
     })
   } catch {
     // Not a git repo or git not available
@@ -2032,6 +2069,7 @@ async function getGitInfo(sessionId: string): Promise<Response> {
       workDir,
       changedFiles: 0,
       worktree,
+      ...(pendingLaunch ? { pendingLaunch } : {}),
     })
   }
 }
@@ -2058,6 +2096,10 @@ async function rewindSession(req: Request, sessionId: string): Promise<Response>
   const result = body.dryRun
     ? await previewSessionRewind(sessionId, body)
     : await runSessionRewind(sessionId, stopRuntime => executeSessionRewind(sessionId, body, mode, stopRuntime))
+  if (!body.dryRun) {
+    clearAuthorizedSessionReferences(sessionId)
+    sessionService.invalidateSessionListCache()
+  }
 
   return Response.json(result)
 }

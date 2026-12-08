@@ -3,6 +3,7 @@ import { t } from '../i18n'
 import { useUIStore } from './uiStore'
 import { sessionsApi } from '../api/sessions'
 import { hasRunningBackgroundTasks, listRunningBackgroundTasks } from '../lib/backgroundTasks'
+import { getLiveSessionActivitySnapshot } from '../hooks/useLiveSessionActivity'
 import { isPlaceholderSessionTitle } from '../lib/sessionTitle'
 import { isTeamRunning } from '../lib/teamRunning'
 import { releaseWorkspaceSession } from '../lib/workspace/releaseSession'
@@ -161,12 +162,20 @@ export function getRunningSessionIds(targetTabs: Tab[]): string[] {
   const chatSessions = useChatStore.getState().sessions
   const teamPlans = useTeamPlanStore.getState().bySession
   const teamWorkbenches = useTeamStore.getState().workbenchesBySession
+  const liveActivity = getLiveSessionActivitySnapshot()
   return targetTabs
     .filter((tab) => isSessionTab(tab))
     .filter((tab) => {
       const sessionState = chatSessions[tab.sessionId]
-      if (sessionState &&
-        (sessionState.chatState !== 'idle' || hasRunningBackgroundTasks(sessionState.backgroundAgentTasks))) {
+      if (sessionState && (
+        sessionState.chatState !== 'idle' ||
+        sessionState.isPreparingTurn === true ||
+        sessionState.cliRunState === 'running' ||
+        hasRunningBackgroundTasks(sessionState.backgroundAgentTasks)
+      )) {
+        return true
+      }
+      if (sessionState?.connectionState !== 'connected' && liveActivity.has(tab.sessionId)) {
         return true
       }
       // The lead can be idle while its teammates are mid-turn (#1524).

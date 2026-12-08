@@ -7,6 +7,7 @@ import { t, useTranslation } from '../../i18n'
 import { useChatStore } from '../../stores/chatStore'
 import { useTabStore } from '../../stores/tabStore'
 import { useBrowserUseStore } from '../../stores/browserUseStore'
+import { useLivePreviewPipStore } from '../../stores/livePreviewPipStore'
 import { useServerConnectionStore } from '../../stores/serverConnectionStore'
 import { useWorkspaceStore } from '../../stores/workspaceStore'
 import { discardNavigatedBrowserSelections, handleBrowserSelectionEvent } from '../../lib/workspace/browserSelections'
@@ -490,10 +491,12 @@ export function useBrowserUseEventBridge() {
             // workspace store, Electron guest host, and server bridge. Open
             // directly on targetSessionId so side-chat ensure-tab stays scoped
             // to its own protocol session instead of splitting store vs host.
+            const livePipEnabled = useLivePreviewPipStore.getState().enabled
+            const shouldReveal = event.revealWorkbench !== false && !livePipEnabled
             const openedId = workspaceStore.openTarget(
               targetSessionId,
               { kind: 'browser', ...(event.url ? { url: event.url } : {}) },
-              { background: event.focus === false },
+              { background: event.focus === false, reveal: shouldReveal },
             )
             if (openedId) {
               targetTab = useWorkspaceStore.getState().getTab(targetSessionId, openedId) ?? undefined
@@ -515,6 +518,7 @@ export function useBrowserUseEventBridge() {
           }
           if (
             event.revealWorkbench !== false
+            && !useLivePreviewPipStore.getState().enabled
             && useWorkspaceStore.getState().getSession(ownerSessionId).layout === 'hidden'
           ) {
             workspaceStore.setLayout(ownerSessionId, 'split')
@@ -565,7 +569,11 @@ export function useBrowserUseEventBridge() {
           if (!owner) return
           if (event.sessionId && owner.sessionId !== event.sessionId) return
           workspaceStore.activateTab(owner.sessionId, owner.tabId)
-          if (event.revealWorkbench !== false && workspaceStore.getSession(owner.sessionId).layout === 'hidden') {
+          if (
+            event.revealWorkbench !== false
+            && !useLivePreviewPipStore.getState().enabled
+            && workspaceStore.getSession(owner.sessionId).layout === 'hidden'
+          ) {
             workspaceStore.setLayout(owner.sessionId, 'split')
           }
           break
@@ -581,7 +589,10 @@ export function useBrowserUseEventBridge() {
           const owner = workspaceStore.findBrowserTabOwner(event.tabId)
           if (event.sessionId && owner && owner.sessionId !== event.sessionId) return
           browserUseStore.applyHostEvent(event)
-          const shouldReveal = event.autoReveal ?? browserUseStore.config?.autoOpenWorkspacePanel ?? true
+          const livePipEnabled = useLivePreviewPipStore.getState().enabled
+          const shouldReveal = livePipEnabled
+            ? false
+            : (event.autoReveal ?? browserUseStore.config?.autoOpenWorkspacePanel ?? true)
           if (event.state !== 'idle' && shouldReveal) {
             if (owner && workspaceStore.getSession(owner.sessionId).layout === 'hidden') {
               workspaceStore.setLayout(owner.sessionId, 'split')
@@ -619,7 +630,8 @@ export function useBrowserUseEventBridge() {
       const serverConn = useServerConnectionStore.getState()
       if (serverConn.activeMode !== 'remote') return
       const hostLabel = serverConn.hostInfo?.hostname ?? null
-      const autoReveal = state.config?.autoOpenWorkspacePanel !== false
+      const livePipEnabled = useLivePreviewPipStore.getState().enabled
+      const autoReveal = !livePipEnabled && state.config?.autoOpenWorkspacePanel !== false
 
       if (state.activitiesBySession !== prevState.activitiesBySession) {
         for (const [sessionId, activities] of Object.entries(state.activitiesBySession)) {
@@ -662,6 +674,7 @@ export function useBrowserUseEventBridge() {
         for (const [sessionId, takeover] of Object.entries(state.takeoverBySession)) {
           if (!takeover || takeover === prevState.takeoverBySession[sessionId]) continue
           if (takeover.status !== 'pending' || takeover.target !== 'chrome') continue
+          if (livePipEnabled) continue
           openWorkspaceTarget({
             sessionId,
             target: {

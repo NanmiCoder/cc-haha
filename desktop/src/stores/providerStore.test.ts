@@ -685,6 +685,56 @@ describe('providerStore Antigravity ACP status', () => {
     expect(useProviderStore.getState().antigravityEnabled).toBe(true)
     expect(window.localStorage.getItem('cc-haha-antigravity-enabled')).toBe('1')
   })
+
+  it('auto-rediscovers Antigravity on syncExternalChanges when an external account switch invalidates status to unchecked and lets force refresh supersede an in-flight probe', async () => {
+    const accountA = {
+      id: 'antigravity-acp' as const,
+      kind: 'acp' as const,
+      status: 'ready' as const,
+      models: [{ id: 'claude-opus-5-5', name: 'Claude Opus 5.5' }],
+      tier: { id: 'pro', name: 'Google AI Pro' },
+      account: { email: 'alice@example.com', authMethod: 'consumer', fingerprint: '1111aaaa' },
+    }
+    const accountBUnchecked = {
+      id: 'antigravity-acp' as const,
+      kind: 'acp' as const,
+      status: 'unchecked' as const,
+      models: [],
+      account: { email: 'bob@example.com', authMethod: 'consumer', fingerprint: '2222bbbb' },
+    }
+    const accountBReady = {
+      id: 'antigravity-acp' as const,
+      kind: 'acp' as const,
+      status: 'ready' as const,
+      models: [{ id: 'claude-opus-5-5', name: 'Claude Opus 5.5' }],
+      tier: { id: 'ultra', name: 'Google AI Ultra' },
+      account: { email: 'bob@example.com', authMethod: 'consumer', fingerprint: '2222bbbb' },
+    }
+
+    let resolveAuto: (value: { antigravity: typeof accountA }) => void = () => {}
+    providersApiMock.list.mockResolvedValue({ providers: [], activeId: null, antigravity: accountBUnchecked })
+    providersApiMock.discoverAntigravity
+      .mockReturnValueOnce(new Promise((resolve) => { resolveAuto = resolve }))
+      .mockResolvedValueOnce({ antigravity: accountBReady })
+
+    const { useProviderStore } = await import('./providerStore')
+    useProviderStore.setState({ antigravity: accountA, antigravityEnabled: true, hasLoadedProviders: true })
+
+    await useProviderStore.getState().syncExternalChanges()
+    expect(providersApiMock.discoverAntigravity).toHaveBeenCalledTimes(1)
+    expect(providersApiMock.discoverAntigravity).toHaveBeenLastCalledWith()
+
+    // A manual force refresh bypasses the in-flight probe and wins even if the older probe settles later.
+    const forced = await useProviderStore.getState().discoverAntigravity({ force: true })
+    expect(providersApiMock.discoverAntigravity).toHaveBeenCalledTimes(2)
+    expect(providersApiMock.discoverAntigravity).toHaveBeenLastCalledWith({ force: true })
+    expect(forced).toEqual(accountBReady)
+    expect(useProviderStore.getState().antigravity).toEqual(accountBReady)
+
+    resolveAuto({ antigravity: accountA })
+    await Promise.resolve()
+    expect(useProviderStore.getState().antigravity).toEqual(accountBReady)
+  })
 })
 
 describe('providerStore Magpie live sync and session model preservation', () => {
