@@ -20,6 +20,11 @@ import type {
 } from '../lib/desktopHost/types'
 import { invalidateRecentProjectsCache } from '../lib/recentProjectsCache'
 import {
+  persistRemoteSwitchPreference,
+  readRemoteSwitchPreference,
+  type BusyPolicy,
+} from '../lib/remoteSwitchPreference'
+import {
   isRemoteServerMode,
   setActiveServerMode,
   setActiveTabProfileScope,
@@ -62,6 +67,13 @@ type PendingBusySwitch = {
   busy: LocalRuntimeBusyState
 }
 
+type PendingLocalStop = {
+  busy: LocalRuntimeBusyState
+}
+
+/** What the host is allowed to do with the local service when leaving it. */
+type SwitchPolicy = 'auto' | 'stop' | 'keep'
+
 type ServerConnectionStore = {
   initialized: boolean
   activeProfileId: string
@@ -79,6 +91,7 @@ type ServerConnectionStore = {
   workspaceRoots: string[]
   insecurePublicHttp: boolean
   pendingBusySwitch: PendingBusySwitch | null
+  pendingLocalStop: PendingLocalStop | null
   switching: boolean
   switchGeneration: number
 
@@ -88,8 +101,19 @@ type ServerConnectionStore = {
   deleteProfile: (id: string) => Promise<void>
   testConnection: (input: ServerConnectionTestInput) => Promise<ServerConnectionTestResult>
   claimPairing: (input: ServerPairingClaimInput) => Promise<ServerPairingClaimResult>
-  requestSwitchProfile: (profileId: string, policy?: 'auto' | 'stop' | 'keep') => Promise<boolean>
+  /**
+   * An explicit `policy` is the user's answer to the busy dialog and is never
+   * overridden by the remembered preference. Omitting it resolves the saved
+   * preference: `ask` asks the host to confirm, `keep`/`stop` decide up front.
+   */
+  requestSwitchProfile: (profileId: string, policy?: SwitchPolicy) => Promise<boolean>
+  /** Stores the answer the user just gave in the busy dialog as their standing preference. */
+  rememberBusyPolicy: (policy: BusyPolicy) => void
   cancelPendingBusySwitch: () => void
+  /** Resolves the current busy state so a stop can be confirmed only when it costs something. */
+  requestStopLocalService: () => Promise<void>
+  confirmStopLocalService: () => Promise<void>
+  cancelPendingLocalStop: () => void
   stopLocalSidecar: () => Promise<void>
 }
 
@@ -131,6 +155,34 @@ function applyProfilesState(
 async function saveOpenTabsBeforeSwitch() {
   const { useTabStore } = await import('./tabStore')
   useTabStore.getState().saveTabs()
+}
+
+const PUBLIC_ACCESS_ACTIVE_STATES = new Set(['connecting', 'online', 'reconnecting'])
+
+/**
+ * What stopping the local service right now would cost. Probing is best effort:
+ * an unreachable probe reads as idle, because the stop itself is what the user
+ * asked for and a failed probe must not block it.
+ */
+async function readLocalBusyState(): Promise<LocalRuntimeBusyState> {
+  const host = getDesktopHost()
+  const idle: LocalRuntimeBusyState = {
+    localRunning: true,
+    activeTasks: 0,
+    publicAccessActive: false,
+  }
+  try {
+    const [publicAccess, hostTunnel] = await Promise.all([
+      host.publicAccess.getStatus(),
+      host.hostTunnel?.getStatus() ?? Promise.resolve(null),
+    ])
+    const publicAccessActive =
+      PUBLIC_ACCESS_ACTIVE_STATES.has(publicAccess.state) ||
+      Boolean(hostTunnel?.running || hostTunnel?.starting)
+    return { ...idle, publicAccessActive }
+  } catch {
+    return idle
+  }
 }
 
 async function resetStoresForServerSwitch(defaultWorkDir?: string | null) {
@@ -195,6 +247,7 @@ export const useServerConnectionStore = create<ServerConnectionStore>((set, get)
   workspaceRoots: [],
   insecurePublicHttp: false,
   pendingBusySwitch: null,
+  pendingLocalStop: null,
   switching: false,
   switchGeneration: 0,
 
@@ -308,17 +361,20 @@ export const useServerConnectionStore = create<ServerConnectionStore>((set, get)
     return getDesktopHost().serverProfiles.claimPairing(input)
   },
 
-  requestSwitchProfile: async (profileId, policy = 'auto') => {
+  requestSwitchProfile: async (profileId, policy) => {
     const host = getDesktopHost()
     if (!host.isDesktop) return false
     if (get().switching) return false
+
+    const remembered = readRemoteSwitchPreference().busyPolicy
+    const resolvedPolicy: SwitchPolicy = policy ?? (remembered === 'ask' ? 'auto' : remembered)
 
     set({ switching: true })
     try {
       await saveOpenTabsBeforeSwitch()
       const outcome = await host.serverProfiles.switchProfile({
         profileId,
-        localSidecarPolicy: policy,
+        localSidecarPolicy: resolvedPolicy,
       })
       if (outcome.status === 'confirm_local_busy') {
         set({
@@ -333,7 +389,8 @@ export const useServerConnectionStore = create<ServerConnectionStore>((set, get)
 
       const prevProfileId = get().activeProfileId
       const targetProfile = outcome.state.profiles.find((entry) => entry.id === outcome.state.activeProfileId)
-      set({ pendingBusySwitch: null })
+      // The dialog is answered, so no confirmation may survive the switch.
+      set({ pendingBusySwitch: null, pendingLocalStop: null })
       setBaseUrl(outcome.serverUrl)
       setAuthToken(outcome.authToken)
       applyProfilesState(outcome.state, set, prevProfileId)
@@ -353,6 +410,38 @@ export const useServerConnectionStore = create<ServerConnectionStore>((set, get)
     set({ pendingBusySwitch: null })
   },
 
+  rememberBusyPolicy: (policy) => {
+    // Only `keep` and `stop` can be remembered; `ask` is what the dialog is.
+    if (policy === 'ask') return
+    persistRemoteSwitchPreference({
+      ...readRemoteSwitchPreference(),
+      busyPolicy: policy,
+    })
+  },
+
+  requestStopLocalService: async () => {
+    const host = getDesktopHost()
+    if (!host.isDesktop) return
+    if (!get().localSidecarRunning) return
+    // An idle local service has nothing to lose, so stopping it needs no
+    // confirmation; only a running task or a phone connection does.
+    const busy = await readLocalBusyState()
+    if (busy.activeTasks > 0 || busy.publicAccessActive) {
+      set({ pendingLocalStop: { busy } })
+      return
+    }
+    await get().stopLocalSidecar()
+  },
+
+  confirmStopLocalService: async () => {
+    set({ pendingLocalStop: null })
+    await get().stopLocalSidecar()
+  },
+
+  cancelPendingLocalStop: () => {
+    set({ pendingLocalStop: null })
+  },
+
   stopLocalSidecar: async () => {
     const host = getDesktopHost()
     if (!host.isDesktop) return
@@ -360,6 +449,7 @@ export const useServerConnectionStore = create<ServerConnectionStore>((set, get)
     set({
       localSidecarRunning: state.localSidecarRunning,
       profiles: state.profiles,
+      pendingLocalStop: null,
     })
   },
 }))
