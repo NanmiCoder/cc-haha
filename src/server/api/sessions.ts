@@ -65,6 +65,7 @@ import { ReviewService, type ReviewSource } from '../services/reviewService.js'
 import {
   createRepositoryBranch,
   getRepositoryContext,
+  isMaterializedWorktreeLaunch,
   type CreateSessionRepositoryOptions,
   type RepositoryContextResult,
 } from '../services/repositoryLaunchService.js'
@@ -1840,6 +1841,16 @@ async function getGitInfo(sessionId: string): Promise<Response> {
   const launchInfo = await sessionService.getSessionLaunchInfo(sessionId).catch(() => null)
   const repository = launchInfo?.repository
   const worktreeSession = launchInfo?.worktreeSession
+  const pendingLaunch =
+    launchInfo &&
+    launchInfo.transcriptMessageCount === 0 &&
+    repository &&
+    !isMaterializedWorktreeLaunch(launchInfo)
+      ? {
+          branch: repository.branch,
+          worktree: Boolean(repository.worktree),
+        }
+      : null
   const preferRepositoryBranch =
     Boolean(repository?.worktree) &&
     (!worktreeSession || sameResolvedPath(worktreeSession.worktreePath, repository.worktreePath))
@@ -1879,6 +1890,7 @@ async function getGitInfo(sessionId: string): Promise<Response> {
       workDir,
       changedFiles: 0,
       worktree,
+      ...(pendingLaunch ? { pendingLaunch } : {}),
     })
   }
 
@@ -1929,6 +1941,7 @@ async function getGitInfo(sessionId: string): Promise<Response> {
       workDir,
       changedFiles,
       worktree,
+      ...(pendingLaunch ? { pendingLaunch } : {}),
     })
   } catch {
     // Not a git repo or git not available
@@ -1938,6 +1951,7 @@ async function getGitInfo(sessionId: string): Promise<Response> {
       workDir,
       changedFiles: 0,
       worktree,
+      ...(pendingLaunch ? { pendingLaunch } : {}),
     })
   }
 }

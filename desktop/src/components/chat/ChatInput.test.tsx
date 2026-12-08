@@ -2560,6 +2560,102 @@ describe('ChatInput file mentions', () => {
       })
       expect(mocks.create).not.toHaveBeenCalled()
     })
+
+    it('replaces an empty session that holds a stale pending branch switch when the checkout is in a detached rebase conflict', async () => {
+      mocks.getRepositoryContext.mockResolvedValue({
+        ...okRepositoryContext(),
+        currentBranch: null,
+        headCommit: '54d2efa1bd2360c256f4881d828f60d1b6f4c526',
+        dirty: true,
+        branches: okRepositoryContext().branches.map((candidate) => ({ ...candidate, current: false })),
+      })
+      mocks.getGitInfo.mockResolvedValue({
+        branch: null,
+        repoName: 'repo',
+        workDir: '/repo',
+        changedFiles: 4,
+        worktree: null,
+        pendingLaunch: { branch: 'main', worktree: false },
+      })
+      mocks.create.mockResolvedValueOnce({ sessionId: 'clean-detached-session', workDir: '/repo' })
+      seedEmptySession()
+      render(<ChatInput variant="hero" />)
+
+      expect(await screen.findByRole('button', { name: 'Location: repo / HEAD 54d2efa' })).toBeInTheDocument()
+
+      setComposerText('resolve this rebase conflict', 28)
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+
+      await waitFor(() => {
+        expect(mocks.create).toHaveBeenCalledWith({
+          workDir: '/repo',
+        })
+      })
+      expect(mocks.wsSend).toHaveBeenCalledWith('clean-detached-session', {
+        type: 'user_message',
+        content: 'resolve this rebase conflict',
+        attachments: [],
+      })
+    })
+
+    it('replaces an empty session whose stale pending launch branch disagrees with a moved checkout', async () => {
+      mocks.getRepositoryContext.mockResolvedValue(movedToFeatureA())
+      mocks.getGitInfo.mockResolvedValue({
+        branch: 'feature/a',
+        repoName: 'repo',
+        workDir: '/repo',
+        changedFiles: 0,
+        worktree: null,
+        pendingLaunch: { branch: 'main', worktree: false },
+      })
+      mocks.create.mockResolvedValueOnce({ sessionId: 'moved-feature-session', workDir: '/repo' })
+      seedEmptySession()
+      render(<ChatInput variant="hero" />)
+
+      expect(await screen.findByRole('button', { name: 'Location: repo / feature/a' })).toBeInTheDocument()
+
+      setComposerText('stay on feature/a', 17)
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+
+      await waitFor(() => {
+        expect(mocks.create).toHaveBeenCalledWith({
+          workDir: '/repo',
+          repository: { branch: 'feature/a', worktree: false },
+        })
+      })
+      expect(mocks.wsSend).toHaveBeenCalledWith('moved-feature-session', {
+        type: 'user_message',
+        content: 'stay on feature/a',
+        attachments: [],
+      })
+    })
+
+    it('reuses an empty session directly when its pending launch already matches the requested branch', async () => {
+      mocks.getGitInfo.mockResolvedValue({
+        branch: 'main',
+        repoName: 'repo',
+        workDir: '/repo',
+        changedFiles: 0,
+        worktree: null,
+        pendingLaunch: { branch: 'feature/a', worktree: false },
+      })
+      seedEmptySession({ workDir: '/repo', branch: 'feature/a', useWorktree: false, branchAutomatic: false })
+      render(<ChatInput variant="hero" />)
+
+      expect(await screen.findByRole('button', { name: 'Location: repo / feature/a' })).toBeInTheDocument()
+
+      setComposerText('launch on pending feature/a', 27)
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+
+      await waitFor(() => {
+        expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, {
+          type: 'user_message',
+          content: 'launch on pending feature/a',
+          attachments: [],
+        })
+      })
+      expect(mocks.create).not.toHaveBeenCalled()
+    })
   })
 
   it('seeds the launch draft from the project root when the empty session sits in a stale worktree', async () => {

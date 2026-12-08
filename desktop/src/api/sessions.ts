@@ -80,12 +80,17 @@ export type SessionGitWorktreeInfo = {
   slug: string | null
   branch: string | null
 }
+export type SessionPendingLaunch = {
+  branch: string
+  worktree: boolean
+}
 export type SessionGitInfo = {
   branch: string | null
   repoName: string | null
   workDir: string
   changedFiles: number
   worktree: SessionGitWorktreeInfo | null
+  pendingLaunch?: SessionPendingLaunch | null
 }
 export type CreateSessionRepositoryOptions = {
   branch?: string | null
