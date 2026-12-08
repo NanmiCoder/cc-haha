@@ -5759,6 +5759,13 @@ describe('Antigravity ACP server core & integration', () => {
       )
       expect(initialSparseEdit).toBeDefined()
 
+      // Stream a text chunk right before sparse Edit completes to verify flushChunk
+      // runs BEFORE the enriched tool_use (preventing duplicate text broadcast in ws/handler.ts).
+      onMessage?.('session/update', {
+        sessionId: 'native-incremental-1',
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '准备应用修改…' } },
+      })
+
       // Late completion arrives for sparse Edit -> persists enriched Edit with the SAME UUID
       onMessage?.('session/update', {
         sessionId: 'native-incremental-1',
@@ -5780,6 +5787,26 @@ describe('Antigravity ACP server core & integration', () => {
       )
       expect(editEntries.length).toBeGreaterThanOrEqual(2)
       expect(editEntries.at(-1)?.uuid).toBe(initialSparseEdit!.uuid)
+      // Live WS consumers must receive the flushed text BEFORE the enriched Edit tool_use
+      // so ws/handler.ts does not clear `unidentifiedStreamScopes` prematurely and duplicate text.
+      const flushedTextIdx = emitted.findLastIndex(e =>
+        e.type === 'assistant' &&
+        Array.isArray((e.message as { content?: unknown[] })?.content) &&
+        (e.message as { content: Array<Record<string, unknown>> }).content[0]?.text === '准备应用修改…',
+      )
+      const liveEnrichedEditIdx = emitted.findLastIndex(e =>
+        e.type === 'assistant' &&
+        Array.isArray((e.message as { content?: unknown[] })?.content) &&
+        (e.message as { content: Array<Record<string, unknown>> }).content[0]?.id === 'call_sparse_edit',
+      )
+      expect(flushedTextIdx).toBeGreaterThanOrEqual(0)
+      expect(liveEnrichedEditIdx).toBeGreaterThan(flushedTextIdx)
+      const liveEnrichedEdit = emitted[liveEnrichedEditIdx]
+      expect((liveEnrichedEdit?.message as { content: Array<{ input?: Record<string, unknown> }> })?.content[0]?.input).toMatchObject({
+        file_path: '/repo/app.ts',
+        old_string: 'old()',
+        new_string: 'new()',
+      })
 
       // 3. Streaming text that pauses > chunkIdleFlushMs persists a cumulative checkpoint
       //    under a stable UUID without emitting content_block_stop, then merges cleanly when resumed.
@@ -5820,11 +5847,9 @@ describe('Antigravity ACP server core & integration', () => {
         Array.isArray(m.content) &&
         m.content.some(b => typeof b === 'object' && b !== null && (b as Record<string, unknown>).type === 'text'),
       )
-      expect(assistantTextMsgs).toHaveLength(1)
-      expect((assistantTextMsgs[0]!.content as Array<Record<string, unknown>>)[0]).toMatchObject({
-        type: 'text',
-        text: 'Part 1\n```ts\nconst x = 1\n```',
-      })
+      expect(
+        assistantTextMsgs.map(m => (m.content as Array<{ text?: string }>)[0]?.text),
+      ).toEqual(['准备应用修改…', 'Part 1\n```ts\nconst x = 1\n```'])
       const editHistoryMsgs = history.messages.filter(m =>
         m.type === 'tool_use' &&
         Array.isArray(m.content) &&

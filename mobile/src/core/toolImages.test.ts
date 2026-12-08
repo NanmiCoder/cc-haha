@@ -71,4 +71,20 @@ describe('tool image loader', () => {
     expect(loader.peek(ref(4), 'full')).toBeDefined()
     expect(loader.peek(ref(2), 'full')).toBeDefined()
   })
+
+  test('re-fetches an overwritten same-path image when version changes', async () => {
+    const fake = fakeClient()
+    const loader = createToolImageLoader(fake.client)
+    const v1 = { mimeType: 'image/png', url: '/api/sessions/s/media-image?path=%2Ftmp%2Fpreview.png', version: 'msg-1' }
+    const v2 = { mimeType: 'image/png', url: '/api/sessions/s/media-image?path=%2Ftmp%2Fpreview.png', version: 'msg-2' }
+    const first = loader.load(v1, 'thumb')
+    fake.release(`${v1.url}?thumb`)
+    await first
+    expect(loader.peek(v1, 'thumb')).toBeDefined()
+    expect(loader.peek(v2, 'thumb')).toBeUndefined()
+    const second = loader.load(v2, 'thumb')
+    fake.release(`${v2.url}?thumb`)
+    await second
+    expect(fake.calls).toHaveLength(2)
+  })
 })

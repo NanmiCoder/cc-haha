@@ -1,7 +1,7 @@
 import { serializeComposer, type ComposerReference } from '../../core/composerReferences'
 import { KeyboardViewport } from '../../ui/KeyboardViewport'
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from 'react'
-import { AppState, FlatList, Platform, View, type NativeScrollEvent } from 'react-native'
+import { AppState, FlatList, Linking, Platform, View, type NativeScrollEvent } from 'react-native'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { router, useFocusEffect, useLocalSearchParams } from 'expo-router'
 import * as Clipboard from 'expo-clipboard'
@@ -86,9 +86,9 @@ import {
   type ActionMenuItem,
 } from '../../ui/kit'
 import { errorText } from '../../ui/theme'
-import { buildChatRows, toggleGroupOpen, visibleChatRows, type ChatRow } from '../../ui/chat/steps'
+import { buildChatRows, relativePath, toggleGroupOpen, visibleChatRows, type ChatRow } from '../../ui/chat/steps'
 import { StepGroup, TurnFold, type StepContext, type StepUi } from '../../ui/chat/StepGroup'
-import { ToolImageLoaderContext } from '../../ui/chat/toolImageContext'
+import { ChatMediaContext, ToolImageLoaderContext } from '../../ui/chat/toolImageContext'
 import { createToolImageLoader } from '../../core/toolImages'
 import { QueuedMessages } from '../../ui/chat/QueuedMessages'
 import { OlderHistoryStatus } from '../../ui/chat/OlderHistoryStatus'
@@ -324,6 +324,32 @@ function ChatSession({
       },
     })
     const link = credential ? hostLinkFor(client.host, credential) : undefined
+    // 流式文本/思考 delta 可能每秒几十帧；结构不变的纯增量按 ~32ms 合批提交，避免反复整段重排。
+    const STREAM_COMMIT_MS = 32
+    let committed: ChatState | undefined
+    let pendingState: ChatState | undefined
+    let commitTimer: ReturnType<typeof setTimeout> | undefined
+    const commitState = (value: ChatState) => {
+      committed = value
+      pendingState = undefined
+      if (!alive) return
+      setState(value)
+      setHasOlder(Boolean(channel.historyPage?.page?.nextCursor))
+      trackTurn(value)
+    }
+    const isPureStreamDelta = (previous: ChatState | undefined, next: ChatState) =>
+      !!previous &&
+      next.turnActive &&
+      previous.turnActive &&
+      (next.status === 'streaming' || next.status === 'thinking') &&
+      next.status === previous.status &&
+      next.items.length === previous.items.length &&
+      next.activeTextId === previous.activeTextId &&
+      next.activeThinkingId === previous.activeThinkingId &&
+      next.activeToolId === previous.activeToolId &&
+      next.permissions.length === previous.permissions.length &&
+      next.computerUsePermissions.length === previous.computerUsePermissions.length &&
+      next.error === previous.error
     const channel = new SessionTransport({
       client,
       credential,
@@ -339,11 +365,22 @@ function ChatSession({
           ? (new WebSocket(options.url) as unknown as SocketLike)
           : (link?.socketFactory ?? nativeSocketFactory)(options),
       onState: (value) => {
-        if (alive) {
-          setState(value)
-          setHasOlder(Boolean(channel.historyPage?.page?.nextCursor))
-          trackTurn(value)
+        if (!alive) return
+        if (isPureStreamDelta(committed, value)) {
+          pendingState = value
+          if (commitTimer === undefined) {
+            commitTimer = setTimeout(() => {
+              commitTimer = undefined
+              if (pendingState) commitState(pendingState)
+            }, STREAM_COMMIT_MS)
+          }
+          return
         }
+        if (commitTimer !== undefined) {
+          clearTimeout(commitTimer)
+          commitTimer = undefined
+        }
+        commitState(value)
       },
       onConnection: (value) => {
         if (alive) {
@@ -398,6 +435,10 @@ function ChatSession({
     const stopNetwork = watchDeviceNetwork(() => channel.resume())
     return () => {
       alive = false
+      if (commitTimer !== undefined) {
+        clearTimeout(commitTimer)
+        commitTimer = undefined
+      }
       recovery.dispose()
       listener.remove()
       stopNetwork()
@@ -1063,11 +1104,11 @@ function ChatSession({
         buildChatRows(
           state.items.filter((item) => !item.parentToolUseId),
           state.turnActive,
-          { clock: turnClock }
+          { clock: turnClock, sessionId: id }
         ),
         ui.open
       ),
-    [state.items, state.turnActive, turnClock, ui.open]
+    [id, state.items, state.turnActive, turnClock, ui.open]
   )
   // 倒置列表从最新的一行排起。
   const latestFirst = useMemo(() => [...rows].reverse(), [rows])
@@ -1080,13 +1121,14 @@ function ChatSession({
     : ''
   const stepContext = useMemo<StepContext>(
     () => ({
+      sessionId: id,
       workDir: session?.workDir,
       waiting: new Set(waitingKey.split('\n').filter(Boolean)),
       background: new Set(runningBackgroundKey.split('\n').filter(Boolean)),
       activeThinkingId: state.activeThinkingId,
       turnActive: state.turnActive,
     }),
-    [session?.workDir, waitingKey, runningBackgroundKey, state.activeThinkingId, state.turnActive]
+    [id, session?.workDir, waitingKey, runningBackgroundKey, state.activeThinkingId, state.turnActive]
   )
   const toggleStep = useCallback(
     (key: string) => setUi((value) => ({ ...value, expanded: toggle(value.expanded, key) })),
@@ -1104,7 +1146,11 @@ function ChatSession({
   const renderRow = useCallback(
     ({ item: row }: { item: ChatRow }) =>
       row.kind === 'message' ? (
-        <Message item={row.item} onLongPress={longPress} />
+        <Message
+          item={row.item}
+          streaming={row.item.type === 'assistant' && row.item.id === state.activeTextId}
+          onLongPress={longPress}
+        />
       ) : row.kind === 'turn' ? (
         <TurnFold label={row.label} images={row.images} open={ui.open.has(row.key)} onToggle={() => toggleOpen(row.key)} />
       ) : (
@@ -1117,7 +1163,7 @@ function ChatSession({
           onReveal={reveal}
         />
       ),
-    [longPress, stepContext, ui, toggleStep, toggleOpen, reveal]
+    [longPress, state.activeTextId, stepContext, ui, toggleStep, toggleOpen, reveal]
   )
 
   // 一轮结束：不在运行、最后一条不是用户消息（长的一轮里用户消息可能还在更早的分页里）。
@@ -1389,8 +1435,37 @@ function ChatSession({
         ? '连上电脑后才能切换。'
         : undefined
 
+  const openLinkedFile = useCallback(
+    (targetPath: string) => {
+      const trimmed = targetPath.trim()
+      if (!trimmed) return
+      const isAbsolute = /^(?:~\/|\/|[A-Za-z]:[\\/])/.test(trimmed)
+      if (!isAbsolute) {
+        router.push({ pathname: '/file', params: { id, host: hostId, path: trimmed.replace(/^\.\//, '') } })
+        return
+      }
+      const rel = relativePath(trimmed, session?.workDir)
+      if (rel !== trimmed && !rel.startsWith('/') && !/^[A-Za-z]:[\\/]/.test(rel)) {
+        router.push({ pathname: '/file', params: { id, host: hostId, path: rel } })
+        return
+      }
+      showNotice('此文件在工作区外，请在电脑上查看。', true)
+    },
+    [hostId, id, session?.workDir]
+  )
+  const openWebUrl = useCallback((url: string) => {
+    void Linking.openURL(url).catch(() => {
+      showNotice('无法打开此链接。', true)
+    })
+  }, [])
+  const chatMedia = useMemo(
+    () => ({ sessionId: id, workDir: session?.workDir, onOpenFile: openLinkedFile, onOpenUrl: openWebUrl }),
+    [id, openLinkedFile, openWebUrl, session?.workDir]
+  )
+
   return (
     <ToolImageLoaderContext.Provider value={toolImages}>
+    <ChatMediaContext.Provider value={chatMedia}>
     <ScreenView>
       <NavBar
         floating
@@ -1846,6 +1921,7 @@ function ChatSession({
         onConfirm={() => void resendEdit()}
       />
     </ScreenView>
+    </ChatMediaContext.Provider>
     </ToolImageLoaderContext.Provider>
   )
 }

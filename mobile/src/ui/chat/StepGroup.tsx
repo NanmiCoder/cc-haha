@@ -1,10 +1,11 @@
-import { memo, type ReactNode } from 'react'
+import { memo, useMemo, type ReactNode } from 'react'
 import { Pressable, View } from 'react-native'
 import { Text } from '../Text'
 import type { ChatItem } from '../../core/types'
 import { DiffView, HaloDot, Icon, Mono, Spinner, useColors } from '../kit'
 import {
   activityLabel,
+  describeBrowserActSteps,
   describeStep,
   groupTail,
   editDiff,
@@ -17,9 +18,19 @@ import {
   type NamedToolImage,
   type StepState,
 } from './steps'
+import {
+  basenameOfPath,
+  parseInline,
+  parseMarkdown,
+  parseMarkdownStreaming,
+  windowMarkdown,
+  type MarkdownBlock,
+  type MarkdownLimit,
+} from './markdown'
 import { ToolImageStrip } from './ToolImages'
 
 export type StepContext = {
+  sessionId?: string
   workDir?: string | null
   /** 正在等审批的工具调用。 */
   waiting: ReadonlySet<string>
@@ -132,6 +143,15 @@ function StepText({ label }: { label: ReturnType<typeof describeStep> }) {
   )
 }
 
+function thinkingLiveSnippet(text: string): string | undefined {
+  const lines = text.split('\n')
+  for (let index = lines.length - 1; index >= 0; index--) {
+    const clean = lines[index]!.trim().replace(/^[#>*\-+\d.)\s]+/, '').replace(/\*\*/g, '').trim()
+    if (clean) return clean
+  }
+  return undefined
+}
+
 function StepRow({
   item,
   live,
@@ -145,6 +165,10 @@ function StepRow({
 }) {
   const label = describeStep(item, context.workDir)
   const state = stepState(item, live, context)
+  const displayLabel =
+    item.type === 'thinking' && state === 'running' && item.text
+      ? { ...label, object: thinkingLiveSnippet(item.text) }
+      : label
   return (
     <Pressable
       accessibilityRole="button"
@@ -160,7 +184,7 @@ function StepRow({
       })}
     >
       <Marker state={state} />
-      <StepText label={label} />
+      <StepText label={displayLabel} />
       <Trailing item={item} state={state} label={label} />
     </Pressable>
   )
@@ -196,24 +220,164 @@ function Omitted({ count, after }: { count: number; after?: boolean }) {
   )
 }
 
+function ThinkingInline({ text, bold }: { text: string; bold?: boolean }) {
+  const colors = useColors()
+  return (
+    <Text
+      selectable
+      style={{ fontSize: 13.5, lineHeight: 20, color: colors.ink2, ...(bold ? { fontWeight: '600', color: colors.ink } : {}) }}
+    >
+      {parseInline(text).map((segment, index) => {
+        if (segment.type === 'code') {
+          return (
+            <Mono key={index} style={{ fontSize: 12.5, color: colors.ink }}>
+              {segment.text}
+            </Mono>
+          )
+        }
+        if (segment.type === 'bold') {
+          return (
+            <Text key={index} style={{ fontWeight: '600', color: colors.ink }}>
+              {segment.text}
+            </Text>
+          )
+        }
+        if (segment.type === 'italic') {
+          return (
+            <Text key={index} style={{ fontStyle: 'italic' }}>
+              {segment.text}
+            </Text>
+          )
+        }
+        if (segment.type === 'link') return segment.text
+        if (segment.type === 'image') return segment.alt ? `[${segment.alt}]` : ''
+        return segment.text
+      })}
+    </Text>
+  )
+}
+
+const THINKING_MARKDOWN_LIMIT: MarkdownLimit = { head: 240, tail: 80 }
+
+function ThinkingMarkdown({ text, streaming }: { text: string; streaming: boolean }) {
+  const colors = useColors()
+  const blocks = useMemo(
+    () => (streaming ? parseMarkdownStreaming(text).blocks : parseMarkdown(text)),
+    [text, streaming]
+  )
+  const shown = useMemo(
+    () => windowMarkdown(blocks, THINKING_MARKDOWN_LIMIT),
+    [blocks]
+  )
+  const renderBlock = (block: MarkdownBlock, key: string) => {
+    switch (block.type) {
+      case 'code':
+        return (
+          <View
+            key={key}
+            style={{
+              backgroundColor: colors.code,
+              borderRadius: 8,
+              paddingHorizontal: 10,
+              paddingVertical: 8,
+            }}
+          >
+            <Mono selectable style={{ fontSize: 12, lineHeight: 18, color: colors.ink2 }}>
+              {block.text || ' '}
+            </Mono>
+          </View>
+        )
+      case 'heading':
+        return <ThinkingInline key={key} text={block.text} bold />
+      case 'list':
+        return (
+          <View key={key} style={{ gap: 3, paddingLeft: 2 }}>
+            {block.items.map((entry, itemIndex) => (
+              <View
+                key={itemIndex}
+                style={{ flexDirection: 'row', gap: 6, paddingLeft: (entry.indent ?? 0) * 12 }}
+              >
+                <Text style={{ fontSize: 13.5, lineHeight: 20, color: colors.ink3 }}>{entry.marker}</Text>
+                <View style={{ flex: 1, minWidth: 0 }}>
+                  <ThinkingInline text={entry.text} />
+                </View>
+              </View>
+            ))}
+          </View>
+        )
+      case 'quote':
+      case 'callout':
+        return (
+          <View key={key} style={{ borderLeftWidth: 2, borderLeftColor: colors.hair, paddingLeft: 8 }}>
+            <ThinkingInline text={block.text} />
+          </View>
+        )
+      case 'table':
+        return (
+          <View
+            key={key}
+            style={{
+              backgroundColor: colors.code,
+              borderRadius: 8,
+              paddingHorizontal: 10,
+              paddingVertical: 8,
+              gap: 4,
+            }}
+          >
+            <Text selectable style={{ fontSize: 12.5, lineHeight: 18, fontWeight: '600', color: colors.ink }}>
+              {block.header.join('  |  ')}
+            </Text>
+            {block.rows.map((row, rowIndex) => (
+              <Text key={rowIndex} selectable style={{ fontSize: 12.5, lineHeight: 18, color: colors.ink2 }}>
+                {row.join('  |  ')}
+              </Text>
+            ))}
+          </View>
+        )
+      case 'image': {
+        const label = block.alt.trim() || basenameOfPath(block.src) || '图片'
+        return (
+          <Text key={key} selectable style={{ fontSize: 13, lineHeight: 19, color: colors.ink3 }}>
+            {`[图片: ${label}]`}
+          </Text>
+        )
+      }
+      case 'rule':
+        return <View key={key} style={{ height: 1, backgroundColor: colors.hair }} />
+      default:
+        return <ThinkingInline key={key} text={block.text} />
+    }
+  }
+  const tailStart = blocks.length - shown.tail.length
+  return (
+    <View style={{ paddingHorizontal: 12, paddingBottom: 12, gap: 6 }}>
+      {shown.head.map((block, index) => renderBlock(block, `h${index}`))}
+      {shown.hidden ? (
+        <Text style={{ fontSize: 12.5, lineHeight: 18, color: colors.ink3 }}>
+          {`… 中间省略 ${shown.hidden} 段`}
+        </Text>
+      ) : null}
+      {shown.tail.map((block, index) => renderBlock(block, `t${tailStart + index}`))}
+    </View>
+  )
+}
+
 function StepDetail({ item, state }: { item: ChatItem; state: StepState }) {
   const colors = useColors()
   if (item.type === 'thinking')
-    return (
-      <Text
-        selectable
-        style={{ fontSize: 14, lineHeight: 21, color: colors.ink2, paddingHorizontal: 12, paddingBottom: 12 }}
-      >
-        {item.text}
-      </Text>
-    )
+    return <ThinkingMarkdown text={item.text} streaming={state === 'running'} />
   const input = stepInput(item)
   const name = item.toolName ?? ''
   const output = outputTail(item.text ?? '')
   const empty =
     state === 'running' ? '正在运行…' : state === 'missing' ? '没有拿到结果' : '（没有输出）'
-  if (name === 'Bash' || name === 'PowerShell') {
-    const command = typeof input?.command === 'string' ? input.command : ''
+  if (name === 'Bash' || name === 'PowerShell' || name === 'run_command') {
+    const command =
+      typeof input?.command === 'string'
+        ? input.command
+        : typeof input?.CommandLine === 'string'
+          ? input.CommandLine
+          : ''
     return (
       <CodeText>
         {command ? <Mono style={{ color: colors.ink }}>{`$ ${command}`}</Mono> : null}
@@ -223,7 +387,29 @@ function StepDetail({ item, state }: { item: ChatItem; state: StepState }) {
       </CodeText>
     )
   }
-  if (name === 'Edit' || name === 'MultiEdit') {
+  if (name === 'BrowserAct') {
+    const steps = describeBrowserActSteps(input)
+    if (steps.length) {
+      return (
+        <View style={{ paddingHorizontal: 12, paddingBottom: 10, gap: 4 }}>
+          {steps.map((line, index) => (
+            <Text key={index} selectable style={{ fontSize: 13.5, lineHeight: 19, color: colors.ink }}>
+              {`${index + 1}. ${line}`}
+            </Text>
+          ))}
+          {output.text ? (
+            <View style={{ marginTop: 4 }}>
+              <CodeText>
+                <Omitted count={output.omitted} />
+                {output.text}
+              </CodeText>
+            </View>
+          ) : null}
+        </View>
+      )
+    }
+  }
+  if (name === 'Edit' || name === 'MultiEdit' || name === 'edit_file') {
     const lines = editDiff(input)
     if (lines.length) {
       const shown = lines.slice(0, 80)
@@ -254,8 +440,14 @@ function StepDetail({ item, state }: { item: ChatItem; state: StepState }) {
       )
     }
   }
-  if (name === 'Write' && typeof input?.content === 'string') {
-    const all = input.content.replace(/\n$/, '').split('\n')
+  const writeContent =
+    (name === 'Write' || name === 'write_file') && typeof input?.content === 'string'
+      ? input.content
+      : (name === 'Write' || name === 'write_file') && typeof input?.Content === 'string'
+        ? input.Content
+        : undefined
+  if (writeContent !== undefined) {
+    const all = writeContent.replace(/\n$/, '').split('\n')
     return (
       <CodeText>
         {all.slice(0, 12).join('\n')}
@@ -408,7 +600,7 @@ export const StepGroup = memo(function StepGroup({
   if (!shown.length) return divider
   const tailColor = tail?.tone === 'err' ? colors.err : tail?.tone === 'run' ? colors.run : colors.attn
   // 和桌面一致：展开时图挂在对应步骤下，收起后集中放在摘要行下方。
-  const folded = open ? [] : shown.flatMap(stepImages)
+  const folded = open ? [] : shown.flatMap((step) => stepImages(step, context.sessionId))
   return (
     <View>
       <Pressable
@@ -452,7 +644,7 @@ export const StepGroup = memo(function StepGroup({
           }}
         >
           {shown.map((item) => {
-            const images = stepImages(item)
+            const images = stepImages(item, context.sessionId)
             return (
               <View key={item.id}>
                 {ui.expanded.has(item.id) ? (

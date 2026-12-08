@@ -143,8 +143,10 @@ export type ChatItem = {
  */
 export type ToolImage = {
   mimeType: string
-  /** 电脑上的读取地址（/api/sessions/:id/tool-images/...）。 */
+  /** 电脑上的读取地址（/api/sessions/:id/tool-images/... 或 /media-image?...）。 */
   url?: string
+  /** 本地内存缓存分代键（如所属消息 id），用于同名覆盖截图在不同消息中重新拉取。 */
+  version?: string
   /** 旧版电脑内联的 base64。 */
   data?: string
   width?: number
