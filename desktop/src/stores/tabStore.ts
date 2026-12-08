@@ -16,7 +16,23 @@ import { useUIStore } from './uiStore'
 export { getActiveTabProfileScope, setActiveTabProfileScope }
 
 const TAB_STORAGE_KEY = 'cc-haha-open-tabs'
+/**
+ * Legacy shared map, kept only so `persistenceMigrations` can split it into the
+ * per-profile keys below. Nothing reads or writes it at runtime anymore.
+ */
 export const SERVER_PROFILE_TABS_STORAGE_KEY = 'cc-haha-server-profile-tabs'
+const SERVER_PROFILE_TABS_KEY_PREFIX = `${SERVER_PROFILE_TABS_STORAGE_KEY}:`
+
+/**
+ * Each remote profile owns its own storage slot. Two windows on different
+ * profiles therefore never read-modify-write the same document, so a save from
+ * one can no longer drop the other's tabs. Must stay in sync with the identical
+ * builder in `persistenceMigrations.ts`; `persistenceMigrations.test.ts` pins
+ * that the two agree.
+ */
+export function serverProfileTabsStorageKey(profileId: string): string {
+  return `${SERVER_PROFILE_TABS_KEY_PREFIX}${profileId}`
+}
 
 function readScopedTabPersistence(): TabPersistence | null {
   const scope = getActiveTabProfileScope()
@@ -25,11 +41,9 @@ function readScopedTabPersistence(): TabPersistence | null {
     if (!raw) return null
     return JSON.parse(raw) as TabPersistence
   }
-  const rawMap = localStorage.getItem(SERVER_PROFILE_TABS_STORAGE_KEY)
-  if (!rawMap) return null
-  const parsedMap = JSON.parse(rawMap) as Record<string, TabPersistence | undefined>
-  if (!parsedMap || typeof parsedMap !== 'object' || Array.isArray(parsedMap)) return null
-  return parsedMap[scope] ?? null
+  const raw = localStorage.getItem(serverProfileTabsStorageKey(scope))
+  if (!raw) return null
+  return JSON.parse(raw) as TabPersistence
 }
 
 function writeScopedTabPersistence(data: TabPersistence | null): void {
@@ -39,28 +53,12 @@ function writeScopedTabPersistence(data: TabPersistence | null): void {
     else localStorage.setItem(TAB_STORAGE_KEY, JSON.stringify(data))
     return
   }
-  let map: Record<string, TabPersistence> = {}
-  const rawMap = localStorage.getItem(SERVER_PROFILE_TABS_STORAGE_KEY)
-  if (rawMap) {
-    try {
-      const parsed = JSON.parse(rawMap) as unknown
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        map = { ...(parsed as Record<string, TabPersistence>) }
-      }
-    } catch {
-      map = {}
-    }
-  }
+  const key = serverProfileTabsStorageKey(scope)
   if (!data || data.openTabs.length === 0) {
-    delete map[scope]
-  } else {
-    map[scope] = data
+    localStorage.removeItem(key)
+    return
   }
-  if (Object.keys(map).length === 0) {
-    localStorage.removeItem(SERVER_PROFILE_TABS_STORAGE_KEY)
-  } else {
-    localStorage.setItem(SERVER_PROFILE_TABS_STORAGE_KEY, JSON.stringify(map))
-  }
+  localStorage.setItem(key, JSON.stringify(data))
 }
 const MAX_CLOSED_SESSION_TABS = 10
 // Session ids are never reused, so a deleted one can be kept out of the closed

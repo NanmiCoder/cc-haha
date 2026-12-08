@@ -27,7 +27,7 @@ import {
   parseCustomThemeOverlay,
 } from '../theme/customThemeRuntime'
 
-export const CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION = 10
+export const CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION = 11
 export const DESKTOP_PERSISTENCE_VERSION_KEY = 'cc-haha.persistence.schemaVersion'
 
 type DesktopMigrationReport = {
@@ -38,6 +38,17 @@ type StorageLike = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>
 
 const TAB_STORAGE_KEY = 'cc-haha-open-tabs'
 export const SERVER_PROFILE_TABS_STORAGE_KEY = 'cc-haha-server-profile-tabs'
+const SERVER_PROFILE_TABS_KEY_PREFIX = `${SERVER_PROFILE_TABS_STORAGE_KEY}:`
+
+/**
+ * Each remote profile owns its own storage slot, so two windows on different
+ * profiles never read-modify-write the same document. Kept in sync with the
+ * identical builder in `tabStore.ts`; `persistenceMigrations.test.ts` pins that
+ * the two agree.
+ */
+export function serverProfileTabsStorageKey(profileId: string): string {
+  return `${SERVER_PROFILE_TABS_KEY_PREFIX}${profileId}`
+}
 const SESSION_RUNTIME_STORAGE_KEY = 'cc-haha-session-runtime'
 const THEME_STORAGE_KEY = 'cc-haha-theme'
 const FOLLOW_SYSTEM_THEME_STORAGE_KEY = 'cc-haha-follow-system-theme'
@@ -168,38 +179,47 @@ function migrateTabs(storage: StorageLike, report: DesktopMigrationReport): void
   report.migratedKeys.push(TAB_STORAGE_KEY)
 }
 
+/**
+ * Splits the legacy shared `{profileId: tabs}` map into one storage slot per
+ * remote profile. Every launch re-runs the migration steps, so the legacy key
+ * must be removed once split — otherwise a tab closed after the upgrade would
+ * come back from the stale map on the next launch.
+ *
+ * A legacy map that cannot be parsed is dropped without touching any
+ * per-profile slot, so corrupt shared data can never wipe the tabs of a profile
+ * that already saved its own.
+ */
 function migrateServerProfileTabs(storage: StorageLike, report: DesktopMigrationReport): void {
   const raw = storage.getItem(SERVER_PROFILE_TABS_STORAGE_KEY)
   if (raw === null) return
 
-  try {
-    const parsed = readJson(storage, SERVER_PROFILE_TABS_STORAGE_KEY)
-    if (!isRecord(parsed)) {
-      storage.removeItem(SERVER_PROFILE_TABS_STORAGE_KEY)
-      report.migratedKeys.push(SERVER_PROFILE_TABS_STORAGE_KEY)
-      return
-    }
-    const next: Record<string, { openTabs: Array<{ sessionId: string; title: string; type: string }>; activeTabId: string | null }> = {}
-    for (const [profileId, entry] of Object.entries(parsed)) {
-      if (!profileId || profileId === 'local' || profileId.length > 128) continue
-      const normalized = normalizeTabPersistenceDocument(entry)
-      if (normalized.openTabs.length > 0) {
-        next[profileId] = normalized
-      }
-    }
-    if (Object.keys(next).length === 0) {
-      storage.removeItem(SERVER_PROFILE_TABS_STORAGE_KEY)
-      report.migratedKeys.push(SERVER_PROFILE_TABS_STORAGE_KEY)
-      return
-    }
-    if (JSON.stringify(next) !== JSON.stringify(parsed)) {
-      writeJson(storage, SERVER_PROFILE_TABS_STORAGE_KEY, next)
-      report.migratedKeys.push(SERVER_PROFILE_TABS_STORAGE_KEY)
-    }
-  } catch {
+  const dropLegacyKey = () => {
     storage.removeItem(SERVER_PROFILE_TABS_STORAGE_KEY)
     report.migratedKeys.push(SERVER_PROFILE_TABS_STORAGE_KEY)
   }
+
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    dropLegacyKey()
+    return
+  }
+  if (!isRecord(parsed)) {
+    dropLegacyKey()
+    return
+  }
+
+  for (const [profileId, entry] of Object.entries(parsed)) {
+    // `local` owns `cc-haha-open-tabs`; a bucket under that id is a duplicate.
+    if (!profileId || profileId === 'local' || profileId.length > 128) continue
+    const normalized = normalizeTabPersistenceDocument(entry)
+    if (normalized.openTabs.length === 0) continue
+    // The legacy map is the authoritative pre-upgrade source, so a slot left
+    // behind by an interrupted run is replaced rather than merged.
+    writeJson(storage, serverProfileTabsStorageKey(profileId), normalized)
+  }
+  dropLegacyKey()
 }
 
 function migrateActiveSettingsTab(storage: StorageLike, report: DesktopMigrationReport): void {
@@ -413,6 +433,9 @@ export function runDesktopPersistenceMigrations(storage: StorageLike | null = ge
   if (!storage) return report
 
   runMigrationStep(report, TAB_STORAGE_KEY, () => migrateTabs(storage, report))
+  // Schema 11 splits the shared `{profileId: tabs}` remote map into one slot
+  // per profile, so two windows on different profiles stop overwriting each
+  // other's saved tabs. The legacy key is dropped once split.
   runMigrationStep(report, SERVER_PROFILE_TABS_STORAGE_KEY, () => migrateServerProfileTabs(storage, report))
   runMigrationStep(report, ACTIVE_SETTINGS_TAB_STORAGE_KEY, () => migrateActiveSettingsTab(storage, report))
   runMigrationStep(report, SESSION_RUNTIME_STORAGE_KEY, () => migrateSessionRuntime(storage, report))

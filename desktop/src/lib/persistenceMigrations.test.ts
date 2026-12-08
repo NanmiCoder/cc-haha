@@ -3,7 +3,9 @@ import {
   CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION,
   DESKTOP_PERSISTENCE_VERSION_KEY,
   runDesktopPersistenceMigrations,
+  serverProfileTabsStorageKey,
 } from './persistenceMigrations'
+import { serverProfileTabsStorageKey as serverProfileTabsStorageKeyFromStore } from '../stores/tabStore'
 import { WORKSPACE_STORAGE_VERSION } from './workspace/storageKey'
 import {
   hydrateWorkspace,
@@ -685,7 +687,7 @@ describe('desktop persistence migrations', () => {
     expect(runDesktopPersistenceMigrations().migratedKeys).toEqual([])
   })
 
-  test('upgrades schema-8 per-profile remote tabs and drops malformed remote profile buckets idempotently', () => {
+  test('upgrades schema-8 per-profile remote tabs into independent slots and drops malformed buckets idempotently', () => {
     window.localStorage.setItem(DESKTOP_PERSISTENCE_VERSION_KEY, '8')
     window.localStorage.setItem('cc-haha-server-profile-tabs', JSON.stringify({
       'srv-ubuntu': {
@@ -706,18 +708,70 @@ describe('desktop persistence migrations', () => {
     const report = runDesktopPersistenceMigrations()
     expect(window.localStorage.getItem(DESKTOP_PERSISTENCE_VERSION_KEY)).toBe(String(CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION))
     expect(report.migratedKeys).toContain('cc-haha-server-profile-tabs')
-    expect(JSON.parse(window.localStorage.getItem('cc-haha-server-profile-tabs')!)).toEqual({
-      'srv-ubuntu': {
-        openTabs: [
-          { sessionId: 'remote-session-1', title: 'Remote Task', type: 'session' },
-          { sessionId: '__market__', title: 'Connectors', type: 'market' },
-        ],
-        activeTabId: '__market__',
-      },
+    expect(JSON.parse(window.localStorage.getItem(serverProfileTabsStorageKey('srv-ubuntu'))!)).toEqual({
+      openTabs: [
+        { sessionId: 'remote-session-1', title: 'Remote Task', type: 'session' },
+        { sessionId: '__market__', title: 'Connectors', type: 'market' },
+      ],
+      activeTabId: '__market__',
     })
+    // The shared map is gone, so a tab closed after the upgrade cannot come
+    // back from a stale copy on the next launch.
+    expect(window.localStorage.getItem('cc-haha-server-profile-tabs')).toBeNull()
+    // `local` keeps its own key and the corrupt bucket never got a slot.
+    expect(window.localStorage.getItem(serverProfileTabsStorageKey('local'))).toBeNull()
+    expect(window.localStorage.getItem(serverProfileTabsStorageKey('srv-corrupt'))).toBeNull()
 
     // Idempotent on second run
     expect(runDesktopPersistenceMigrations().migratedKeys).toEqual([])
+  })
+
+  test('splits a shared remote tab map into one slot per profile and keeps both profiles intact', () => {
+    window.localStorage.setItem(DESKTOP_PERSISTENCE_VERSION_KEY, '10')
+    window.localStorage.setItem('cc-haha-server-profile-tabs', JSON.stringify({
+      'srv-ubuntu': {
+        openTabs: [{ sessionId: 'ubuntu-session', title: 'Ubuntu Task', type: 'session' }],
+        activeTabId: 'ubuntu-session',
+      },
+      'srv-mac': {
+        openTabs: [{ sessionId: 'mac-session', title: 'Mac Task', type: 'session' }],
+        activeTabId: 'mac-session',
+      },
+    }))
+
+    runDesktopPersistenceMigrations()
+
+    expect(JSON.parse(window.localStorage.getItem(serverProfileTabsStorageKey('srv-ubuntu'))!)).toEqual({
+      openTabs: [{ sessionId: 'ubuntu-session', title: 'Ubuntu Task', type: 'session' }],
+      activeTabId: 'ubuntu-session',
+    })
+    expect(JSON.parse(window.localStorage.getItem(serverProfileTabsStorageKey('srv-mac'))!)).toEqual({
+      openTabs: [{ sessionId: 'mac-session', title: 'Mac Task', type: 'session' }],
+      activeTabId: 'mac-session',
+    })
+  })
+
+  test('drops an unparsable shared remote tab map without touching per-profile slots', () => {
+    window.localStorage.setItem(DESKTOP_PERSISTENCE_VERSION_KEY, '10')
+    const ubuntuTabs = JSON.stringify({
+      openTabs: [{ sessionId: 'ubuntu-session', title: 'Ubuntu Task', type: 'session' }],
+      activeTabId: 'ubuntu-session',
+    })
+    window.localStorage.setItem(serverProfileTabsStorageKey('srv-ubuntu'), ubuntuTabs)
+    window.localStorage.setItem('cc-haha-server-profile-tabs', '{not json')
+
+    const report = runDesktopPersistenceMigrations()
+
+    expect(report.migratedKeys).toContain('cc-haha-server-profile-tabs')
+    expect(window.localStorage.getItem('cc-haha-server-profile-tabs')).toBeNull()
+    expect(window.localStorage.getItem(serverProfileTabsStorageKey('srv-ubuntu'))).toBe(ubuntuTabs)
+  })
+
+  test('pins the per-profile key builder shared by the store and the migration', () => {
+    expect(serverProfileTabsStorageKey('srv-ubuntu')).toBe('cc-haha-server-profile-tabs:srv-ubuntu')
+    expect(serverProfileTabsStorageKeyFromStore('srv-ubuntu')).toBe(
+      serverProfileTabsStorageKey('srv-ubuntu'),
+    )
   })
 
 })
