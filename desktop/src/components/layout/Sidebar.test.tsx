@@ -2446,6 +2446,287 @@ describe('Sidebar', () => {
     expect(JSON.parse(window.localStorage.getItem(PROJECT_PINNED_STORAGE_KEY) ?? '[]')).toEqual(['/workspace/beta'])
   })
 
+  it('prepends newly pinned projects and keeps pinned order stable when sessions update', async () => {
+    const base = new Date('2026-05-15T10:00:00.000Z').getTime()
+    useSessionStore.setState({
+      sessions: [
+        makeSession('alpha-1', 'Alpha Session', '/workspace/alpha', new Date(base).toISOString()),
+        makeSession('beta-1', 'Beta Session', '/workspace/beta', new Date(base - 20_000).toISOString()),
+        makeSession('gamma-1', 'Gamma Session', '/workspace/gamma', new Date(base - 40_000).toISOString()),
+      ],
+    })
+
+    render(<Sidebar />)
+
+    expect(projectGroupNames().slice(0, 3)).toEqual(['alpha', 'beta', 'gamma'])
+
+    fireEvent.click(screen.getByRole('button', { name: 'Project actions for beta' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Pin Project' }))
+    await waitFor(() => {
+      expect(projectGroupNames().slice(0, 3)).toEqual(['beta', 'alpha', 'gamma'])
+    })
+
+    // Pinning gamma inserts it at the top of the pinned zone, matching pinned conversations.
+    fireEvent.click(screen.getByRole('button', { name: 'Project actions for gamma' }))
+    await waitFor(() => {
+      expect(screen.getByRole('menuitem', { name: 'Pin Project' })).toBeInTheDocument()
+    })
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Pin Project' }))
+    await waitFor(() => {
+      expect(projectGroupNames().slice(0, 3)).toEqual(['gamma', 'beta', 'alpha'])
+    })
+    expect(JSON.parse(window.localStorage.getItem(PROJECT_PINNED_STORAGE_KEY) ?? '[]')).toEqual([
+      '/workspace/gamma',
+      '/workspace/beta',
+    ])
+
+    // Regression: updating sessions inside beta or alpha must not swap pinned projects gamma and beta.
+    act(() => {
+      useSessionStore.setState({
+        sessions: [
+          makeSession('alpha-1', 'Alpha Session', '/workspace/alpha', new Date(base + 120_000).toISOString()),
+          makeSession('beta-1', 'Beta Session', '/workspace/beta', new Date(base + 60_000).toISOString()),
+          makeSession('gamma-1', 'Gamma Session', '/workspace/gamma', new Date(base - 40_000).toISOString()),
+        ],
+      })
+    })
+    expect(projectGroupNames().slice(0, 3)).toEqual(['gamma', 'beta', 'alpha'])
+
+    // Unpinning gamma returns it to the unpinned section ordered by timestamp while beta stays pinned.
+    fireEvent.click(screen.getByRole('button', { name: 'Project actions for gamma' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Unpin Project' }))
+    await waitFor(() => {
+      expect(projectGroupNames().slice(0, 3)).toEqual(['beta', 'alpha', 'gamma'])
+    })
+    expect(JSON.parse(window.localStorage.getItem(PROJECT_PINNED_STORAGE_KEY) ?? '[]')).toEqual(['/workspace/beta'])
+  })
+
+  it('keeps pinned project order locked across sort condition and organization changes', async () => {
+    window.localStorage.setItem(PROJECT_PINNED_STORAGE_KEY, JSON.stringify([
+      '/workspace/gamma',
+      '/workspace/beta',
+    ]))
+    useSessionStore.setState({
+      sessions: [
+        {
+          ...makeSession('alpha-1', 'Alpha Session', '/workspace/alpha', '2026-05-15T10:00:00.000Z'),
+          createdAt: '2026-05-15T08:00:00.000Z',
+        },
+        {
+          ...makeSession('beta-1', 'Beta Session', '/workspace/beta', '2026-05-15T12:00:00.000Z'),
+          createdAt: '2026-05-15T12:00:00.000Z',
+        },
+        {
+          ...makeSession('gamma-1', 'Gamma Session', '/workspace/gamma', '2026-05-15T09:00:00.000Z'),
+          createdAt: '2026-05-15T09:00:00.000Z',
+        },
+        {
+          ...makeSession('delta-1', 'Delta Session', '/workspace/delta', '2026-05-15T11:00:00.000Z'),
+          createdAt: '2026-05-15T11:00:00.000Z',
+        },
+      ],
+    })
+
+    const projectKeys = () => screen
+      .getAllByTestId(/^sidebar-project-group-/)
+      .map((group) => group.getAttribute('data-sidebar-project-key'))
+
+    render(<Sidebar />)
+    expect(projectKeys()).toEqual([
+      '/workspace/gamma',
+      '/workspace/beta',
+      '/workspace/delta',
+      '/workspace/alpha',
+    ])
+
+    // Changing sort condition resets projectOrder but keeps pinned order locked.
+    fireEvent.click(screen.getByRole('button', { name: 'Project menu' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Sort condition' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Created time' }))
+    await waitFor(() => {
+      expect(projectKeys()).toEqual([
+        '/workspace/gamma',
+        '/workspace/beta',
+        '/workspace/delta',
+        '/workspace/alpha',
+      ])
+    })
+
+    // Switching to "By project" sorts unpinned projects alphabetically while keeping pinned order locked.
+    fireEvent.click(screen.getByRole('button', { name: 'Project menu' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Organize sidebar' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'By project' }))
+    await waitFor(() => {
+      expect(projectKeys()).toEqual([
+        '/workspace/gamma',
+        '/workspace/beta',
+        '/workspace/alpha',
+        '/workspace/delta',
+      ])
+    })
+  })
+
+  it('reorders pinned projects by drag independently from unpinned projects and blocks cross-zone drops', async () => {
+    window.localStorage.setItem(PROJECT_PINNED_STORAGE_KEY, JSON.stringify([
+      '/workspace/gamma',
+      '/workspace/offline',
+      '/workspace/beta',
+    ]))
+    const base = new Date('2026-05-15T10:00:00.000Z').getTime()
+    useSessionStore.setState({
+      sessions: [
+        makeSession('alpha-1', 'Alpha Session', '/workspace/alpha', new Date(base).toISOString()),
+        makeSession('beta-1', 'Beta Session', '/workspace/beta', new Date(base - 10_000).toISOString()),
+        makeSession('gamma-1', 'Gamma Session', '/workspace/gamma', new Date(base - 20_000).toISOString()),
+        makeSession('delta-1', 'Delta Session', '/workspace/delta', new Date(base - 30_000).toISOString()),
+      ],
+    })
+
+    const projectKeys = () => screen
+      .getAllByTestId(/^sidebar-project-group-/)
+      .map((group) => group.getAttribute('data-sidebar-project-key'))
+    const mockGroupRect = (element: HTMLElement) => {
+      vi.spyOn(element, 'getBoundingClientRect').mockReturnValue({
+        top: 0,
+        bottom: 100,
+        left: 0,
+        right: 280,
+        width: 280,
+        height: 100,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      })
+    }
+    const dispatchDragEvent = (
+      element: HTMLElement,
+      type: 'dragover' | 'drop',
+      clientY: number,
+      dataTransfer: ReturnType<typeof makeDataTransfer>,
+    ) => {
+      const event = new Event(type, { bubbles: true, cancelable: true })
+      Object.assign(event, { clientY, dataTransfer })
+      fireEvent(element, event)
+      return event
+    }
+
+    render(<Sidebar />)
+    expect(projectKeys()).toEqual([
+      '/workspace/gamma',
+      '/workspace/beta',
+      '/workspace/alpha',
+      '/workspace/delta',
+    ])
+
+    const gammaGroup = screen.getByTestId('sidebar-project-group-workspace-gamma')
+    const alphaGroup = screen.getByTestId('sidebar-project-group-workspace-alpha')
+    mockGroupRect(gammaGroup)
+    mockGroupRect(alphaGroup)
+
+    // 1. Drag pinned beta before pinned gamma -> updates pinnedProjects while preserving unloaded /workspace/offline.
+    const pinnedDrag = makeDataTransfer()
+    fireEvent.dragStart(screen.getByRole('button', { name: 'Collapse beta' }), { dataTransfer: pinnedDrag })
+    dispatchDragEvent(gammaGroup, 'dragover', 10, pinnedDrag)
+    dispatchDragEvent(gammaGroup, 'drop', 10, pinnedDrag)
+
+    await waitFor(() => {
+      expect(projectKeys()).toEqual([
+        '/workspace/beta',
+        '/workspace/gamma',
+        '/workspace/alpha',
+        '/workspace/delta',
+      ])
+    })
+    expect(JSON.parse(window.localStorage.getItem(PROJECT_PINNED_STORAGE_KEY) ?? '[]')).toEqual([
+      '/workspace/beta',
+      '/workspace/gamma',
+      '/workspace/offline',
+    ])
+    expect(JSON.parse(window.localStorage.getItem(PROJECT_ORDER_STORAGE_KEY) ?? '[]')).toEqual([])
+
+    // 2. Dragging across the pinned/unpinned boundary is ignored in both directions.
+    desktopUiPreferencesApiMock.updateSidebarPreferences.mockClear()
+    const crossDragFromPinned = makeDataTransfer()
+    fireEvent.dragStart(screen.getByRole('button', { name: 'Collapse gamma' }), { dataTransfer: crossDragFromPinned })
+    const pinnedOverUnpinned = dispatchDragEvent(alphaGroup, 'dragover', 10, crossDragFromPinned)
+    expect(pinnedOverUnpinned.defaultPrevented).toBe(false)
+    dispatchDragEvent(alphaGroup, 'drop', 10, crossDragFromPinned)
+
+    const crossDragFromUnpinned = makeDataTransfer()
+    fireEvent.dragStart(screen.getByRole('button', { name: 'Collapse alpha' }), { dataTransfer: crossDragFromUnpinned })
+    const unpinnedOverPinned = dispatchDragEvent(gammaGroup, 'dragover', 10, crossDragFromUnpinned)
+    expect(unpinnedOverPinned.defaultPrevented).toBe(false)
+    dispatchDragEvent(gammaGroup, 'drop', 10, crossDragFromUnpinned)
+
+    expect(projectKeys()).toEqual([
+      '/workspace/beta',
+      '/workspace/gamma',
+      '/workspace/alpha',
+      '/workspace/delta',
+    ])
+    expect(desktopUiPreferencesApiMock.updateSidebarPreferences).not.toHaveBeenCalled()
+
+    // 3. Dragging unpinned delta before unpinned alpha updates only unpinned projectOrder.
+    const unpinnedDrag = makeDataTransfer()
+    fireEvent.dragStart(screen.getByRole('button', { name: 'Collapse delta' }), { dataTransfer: unpinnedDrag })
+    dispatchDragEvent(alphaGroup, 'dragover', 10, unpinnedDrag)
+    dispatchDragEvent(alphaGroup, 'drop', 10, unpinnedDrag)
+
+    await waitFor(() => {
+      expect(projectKeys()).toEqual([
+        '/workspace/beta',
+        '/workspace/gamma',
+        '/workspace/delta',
+        '/workspace/alpha',
+      ])
+    })
+    expect(JSON.parse(window.localStorage.getItem(PROJECT_ORDER_STORAGE_KEY) ?? '[]')).toEqual([
+      '/workspace/delta',
+      '/workspace/alpha',
+    ])
+    expect(JSON.parse(window.localStorage.getItem(PROJECT_PINNED_STORAGE_KEY) ?? '[]')).toEqual([
+      '/workspace/beta',
+      '/workspace/gamma',
+      '/workspace/offline',
+    ])
+
+    // 4. In "By project" mode, pinned projects remain draggable while unpinned projects stay alphabetical.
+    fireEvent.click(screen.getByRole('button', { name: 'Project menu' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Organize sidebar' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'By project' }))
+    await waitFor(() => {
+      expect(projectKeys()).toEqual([
+        '/workspace/beta',
+        '/workspace/gamma',
+        '/workspace/alpha',
+        '/workspace/delta',
+      ])
+    })
+    expect(screen.getByRole('button', { name: 'Collapse beta' })).toHaveAttribute('draggable', 'true')
+    expect(screen.getByRole('button', { name: 'Collapse alpha' })).toHaveAttribute('draggable', 'false')
+
+    const betaGroup = screen.getByTestId('sidebar-project-group-workspace-beta')
+    mockGroupRect(betaGroup)
+    const pinnedDragInProjectMode = makeDataTransfer()
+    fireEvent.dragStart(screen.getByRole('button', { name: 'Collapse gamma' }), { dataTransfer: pinnedDragInProjectMode })
+    dispatchDragEvent(betaGroup, 'dragover', 10, pinnedDragInProjectMode)
+    dispatchDragEvent(betaGroup, 'drop', 10, pinnedDragInProjectMode)
+
+    await waitFor(() => {
+      expect(projectKeys()).toEqual([
+        '/workspace/gamma',
+        '/workspace/beta',
+        '/workspace/alpha',
+        '/workspace/delta',
+      ])
+    })
+    expect(JSON.parse(window.localStorage.getItem(PROJECT_PINNED_STORAGE_KEY) ?? '[]')).toEqual([
+      '/workspace/gamma',
+      '/workspace/beta',
+      '/workspace/offline',
+    ])
+  })
+
   it('removes a project from the sidebar without deleting its sessions', async () => {
     const base = new Date('2026-05-15T10:00:00.000Z').getTime()
     useSessionStore.setState({

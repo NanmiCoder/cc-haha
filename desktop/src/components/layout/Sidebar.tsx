@@ -58,6 +58,7 @@ import { detectPlatform } from '../../lib/workspace/shortcuts'
 import {
   buildSidebarProjectPreferences,
   hasSidebarProjectPreferences,
+  normalizeProjectKeyList,
   normalizeSidebarProjectPreferences,
   readCachedSidebarProjectPreferences,
   readStoredProjectCollapsed,
@@ -208,7 +209,8 @@ export function Sidebar({
   const [expandedProjectKeys, setExpandedProjectKeys] = useState<Set<string>>(new Set())
   const [collapsedProjectKeys, setCollapsedProjectKeys] = useState<Set<string>>(() => readStoredProjectCollapsed())
   const [projectOrder, setProjectOrder] = useState<string[]>(() => readStoredProjectOrder())
-  const [pinnedProjectKeys, setPinnedProjectKeys] = useState<Set<string>>(() => readStoredProjectPins())
+  const [pinnedProjectKeys, setPinnedProjectKeys] = useState<string[]>(() => readStoredProjectPins())
+  const pinnedProjectKeySet = useMemo(() => new Set(pinnedProjectKeys), [pinnedProjectKeys])
   const pinnedSessionIds = useSessionStore((s) => s.pinnedSessionIds)
   const [hiddenProjectKeys, setHiddenProjectKeys] = useState<Set<string>>(() => readStoredProjectHidden())
   const [projectOrganization, setProjectOrganizationState] = useState<SidebarProjectOrganization>(() => readStoredProjectOrganization())
@@ -511,7 +513,7 @@ export function Sidebar({
   ) => {
     const normalized = normalizeSidebarProjectPreferences(preferences)
     setProjectOrder(normalized.projectOrder)
-    setPinnedProjectKeys(new Set(normalized.pinnedProjects))
+    setPinnedProjectKeys(normalized.pinnedProjects)
     if (options?.authoritative) {
       useSessionStore.getState().hydratePinnedSessionsFromPreferences(normalized.pinnedSessions, {
         authoritative: true,
@@ -635,7 +637,7 @@ export function Sidebar({
   }, [isBatchMode])
 
   const handleProjectDragStart = useCallback((event: React.DragEvent, projectKey: string) => {
-    if (isBatchMode) {
+    if (isBatchMode || (!pinnedProjectKeySet.has(projectKey) && projectOrganization === 'project')) {
       event.preventDefault()
       return
     }
@@ -643,11 +645,17 @@ export function Sidebar({
     setDraggingProjectKey(projectKey)
     event.dataTransfer.effectAllowed = 'move'
     event.dataTransfer.setData('text/plain', projectKey)
-  }, [isBatchMode])
+  }, [isBatchMode, pinnedProjectKeySet, projectOrganization])
 
   const handleProjectDragOver = useCallback((event: React.DragEvent<HTMLElement>, projectKey: string) => {
     const sourceProjectKey = draggingProjectKey || event.dataTransfer.getData('text/plain')
     if (!sourceProjectKey || sourceProjectKey === projectKey) return
+    const sourcePinned = pinnedProjectKeySet.has(sourceProjectKey)
+    const targetPinned = pinnedProjectKeySet.has(projectKey)
+    if (sourcePinned !== targetPinned || (!sourcePinned && projectOrganization === 'project')) {
+      setProjectDropTarget((current) => (current ? null : current))
+      return
+    }
     event.preventDefault()
     event.dataTransfer.dropEffect = 'move'
     const position = getProjectDropPosition(event)
@@ -656,7 +664,7 @@ export function Sidebar({
         ? current
         : { key: projectKey, position }
     ))
-  }, [draggingProjectKey])
+  }, [draggingProjectKey, pinnedProjectKeySet, projectOrganization])
 
   const clearProjectDragState = useCallback(() => {
     setDraggingProjectKey(null)
@@ -677,8 +685,42 @@ export function Sidebar({
       return
     }
 
+    const sourcePinned = pinnedProjectKeySet.has(sourceProjectKey)
+    const targetPinned = pinnedProjectKeySet.has(targetProjectKey)
+    if (sourcePinned !== targetPinned || (!sourcePinned && projectOrganization === 'project')) {
+      clearProjectDragState()
+      return
+    }
+
+    if (sourcePinned) {
+      const nextPinned = moveProjectKey(
+        pinnedProjectKeys,
+        sourceProjectKey,
+        targetProjectKey,
+        dropPosition,
+      )
+      const pinnedUnchanged = nextPinned.length === pinnedProjectKeys.length
+        && nextPinned.every((key, index) => key === pinnedProjectKeys[index])
+      if (!pinnedUnchanged) {
+        setPinnedProjectKeys(nextPinned)
+        persistSidebarProjectPreferences(buildSidebarProjectPreferences(
+          projectOrder,
+          nextPinned,
+          hiddenProjectKeys,
+          projectOrganization,
+          projectSortBy,
+          pinnedSessionIdsRef.current,
+        ))
+      }
+      clearProjectDragState()
+      return
+    }
+
+    const unpinnedProjectKeys = orderedProjectGroups
+      .filter((project) => !pinnedProjectKeySet.has(project.key))
+      .map((project) => project.key)
     const nextOrder = moveProjectKey(
-      orderedProjectGroups.map((project) => project.key),
+      unpinnedProjectKeys,
       sourceProjectKey,
       targetProjectKey,
       dropPosition,
@@ -686,7 +728,7 @@ export function Sidebar({
     setProjectOrder(nextOrder)
     persistSidebarProjectPreferences(buildSidebarProjectPreferences(nextOrder, pinnedProjectKeys, hiddenProjectKeys, projectOrganization, projectSortBy, pinnedSessionIdsRef.current))
     clearProjectDragState()
-  }, [clearProjectDragState, draggingProjectKey, hiddenProjectKeys, orderedProjectGroups, persistSidebarProjectPreferences, pinnedProjectKeys, projectDropTarget, projectOrganization, projectSortBy])
+  }, [clearProjectDragState, draggingProjectKey, hiddenProjectKeys, orderedProjectGroups, persistSidebarProjectPreferences, pinnedProjectKeys, pinnedProjectKeySet, projectDropTarget, projectOrder, projectOrganization, projectSortBy])
 
   const openDraftForWorkDir = useCallback((workDir?: string) => {
     // Do not allocate a standard server session before the user can choose
@@ -900,12 +942,9 @@ export function Sidebar({
   const togglePinnedProject = useCallback((projectKey: string) => {
     setProjectContextMenu(null)
     setPinnedProjectKeys((current) => {
-      const next = new Set(current)
-      if (next.has(projectKey)) {
-        next.delete(projectKey)
-      } else {
-        next.add(projectKey)
-      }
+      const next = current.includes(projectKey)
+        ? current.filter((key) => key !== projectKey)
+        : normalizeProjectKeyList([projectKey, ...current])
       persistSidebarProjectPreferences(buildSidebarProjectPreferences(projectOrder, next, hiddenProjectKeys, projectOrganization, projectSortBy, pinnedSessionIdsRef.current))
       return next
     })
@@ -1861,7 +1900,8 @@ export function Sidebar({
                     const groupSelectedCount = groupIds.filter((id) => selectedSessionIds.has(id)).length
                 const history = projectHistory[project.key]
                 const isProjectDragging = draggingProjectKey === project.key
-                const isProjectPinned = pinnedProjectKeys.has(project.key)
+                const isProjectPinned = pinnedProjectKeySet.has(project.key)
+                const canDragProject = !isBatchMode && (isProjectPinned || projectOrganization !== 'project')
                 const dropBefore = projectDropTarget?.key === project.key && projectDropTarget.position === 'before'
                 const dropAfter = projectDropTarget?.key === project.key && projectDropTarget.position === 'after'
                 const isHighlightedProject = highlightedProject?.key === project.key
@@ -1886,12 +1926,12 @@ export function Sidebar({
                       <button
                         type="button"
                         data-sidebar-project-header
-                        draggable={!isBatchMode}
+                        draggable={canDragProject}
                         onDragStart={(event) => handleProjectDragStart(event, project.key)}
                         onDragEnd={clearProjectDragState}
                         onClick={() => toggleProjectCollapsed(project.key)}
                         data-state={projectCollapsed ? 'closed' : 'open'}
-                        className={`flex h-7 min-w-0 flex-1 cursor-grab items-center gap-2 rounded-[var(--radius-control)] text-left transition-colors active:cursor-grabbing hover:bg-[var(--color-sidebar-item-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] ${
+                        className={`flex h-7 min-w-0 flex-1 ${canDragProject ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'} items-center gap-2 rounded-[var(--radius-control)] text-left transition-colors hover:bg-[var(--color-sidebar-item-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] ${
                           isHighlightedProject
                             ? 'v6c-raised v6c-active-bar pl-3 pr-2 text-[var(--color-text-primary)]'
                             : 'px-2'
@@ -2227,7 +2267,7 @@ export function Sidebar({
       {projectContextMenu && (() => {
         const project = orderedProjectGroups.find((group) => group.key === projectContextMenu.key)
         if (!project) return null
-        const pinned = pinnedProjectKeys.has(project.key)
+        const pinned = pinnedProjectKeySet.has(project.key)
         const hidden = hiddenProjectKeys.has(project.key)
         return createPortal(
           <div
@@ -2718,15 +2758,23 @@ function groupByProject(
 function applyProjectOrder(
   groups: ProjectGroup[],
   projectOrder: string[],
-  pinnedProjectKeys: Set<string>,
+  pinnedProjects: readonly string[],
   organization: SidebarProjectOrganization,
   sortBy: SidebarProjectSortBy,
 ): ProjectGroup[] {
+  const pinnedIndex = new Map<string, number>()
+  for (const key of pinnedProjects) {
+    if (!pinnedIndex.has(key)) pinnedIndex.set(key, pinnedIndex.size)
+  }
   const orderIndex = new Map(projectOrder.map((key, index) => [key, index]))
   return [...groups].sort((a, b) => {
-    const aPinned = pinnedProjectKeys.has(a.key)
-    const bPinned = pinnedProjectKeys.has(b.key)
-    if (aPinned !== bPinned) return aPinned ? -1 : 1
+    const aPinnedIndex = pinnedIndex.get(a.key)
+    const bPinnedIndex = pinnedIndex.get(b.key)
+    if (aPinnedIndex !== undefined && bPinnedIndex !== undefined) {
+      return aPinnedIndex - bPinnedIndex
+    }
+    if (aPinnedIndex !== undefined) return -1
+    if (bPinnedIndex !== undefined) return 1
     if (organization === 'project') {
       const titleOrder = a.title.localeCompare(b.title)
       return titleOrder || a.key.localeCompare(b.key)
