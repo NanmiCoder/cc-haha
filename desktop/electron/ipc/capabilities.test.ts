@@ -143,6 +143,27 @@ describe('Electron IPC capabilities', () => {
     }
   })
 
+  it('accepts the same shape for a rebind, and never the reserved local profile id', () => {
+    const channel = ELECTRON_IPC_CHANNELS.serverWindowsRebindOwnWindow
+    expect(validateElectronIpcPayload(channel, { profileId: 'srv-1' })).toBe(true)
+    for (const policy of ['ask', 'keep', 'stop'] as const) {
+      expect(validateElectronIpcPayload(channel, { profileId: 'srv-1', busyPolicy: policy })).toBe(true)
+    }
+    for (const payload of [
+      undefined,
+      {},
+      { profileId: '' },
+      { profileId: '../escape' },
+      // A rebind moves this window to a remote environment; local goes through open().
+      { profileId: 'local' },
+      { profileId: 'srv-1', busyPolicy: 'auto' },
+      { profileId: 'srv-1', busyPolicy: 1 },
+      { profileId: 'srv-1', extra: true },
+    ]) {
+      expect(validateElectronIpcPayload(channel, payload)).toBe(false)
+    }
+  })
+
   it('takes no payload for the read-only window channels', () => {
     for (const channel of [
       ELECTRON_IPC_CHANNELS.serverWindowsGetOwnConnection,
@@ -160,6 +181,7 @@ describe('Electron IPC capabilities', () => {
       ELECTRON_IPC_CHANNELS.serverWindowsOpen,
       ELECTRON_IPC_CHANNELS.serverWindowsGetOwnConnection,
       ELECTRON_IPC_CHANNELS.serverWindowsSwitchOwnConnection,
+      ELECTRON_IPC_CHANNELS.serverWindowsRebindOwnWindow,
       ELECTRON_IPC_CHANNELS.serverWindowsList,
     ]) {
       expect(isElectronIpcChannelAllowedForPetWindow(channel)).toBe(false)

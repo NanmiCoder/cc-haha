@@ -282,4 +282,94 @@ describe('ServerWindowRegistry', () => {
     expect(created[2]!.connection.mode).toBe('local')
     expect(registry.hasWindow({ mode: 'remote', profileId: 'srv-a' })).toBe(true)
   })
+
+  it('rebinds a window to another profile without creating a second one', () => {
+    const { registry, created } = setup()
+    registry.openWindow({ mode: 'local' }, localConnection)
+
+    const rebound = registry.rebindWindow(
+      { mode: 'local' },
+      { mode: 'remote', profileId: 'srv-a' },
+      remoteConnection('srv-a'),
+    )
+
+    expect(created).toHaveLength(1)
+    expect(rebound.mode).toBe('remote')
+    expect(rebound.profileId).toBe('srv-a')
+    expect(registry.listSnapshots()).toHaveLength(1)
+    expect(registry.getConnection({ mode: 'remote', profileId: 'srv-a' })).toEqual(remoteConnection('srv-a'))
+  })
+
+  it('leaves the old locator unresolvable after a rebind', () => {
+    const { registry } = setup()
+    registry.openWindow({ mode: 'local' }, localConnection)
+    registry.rebindWindow({ mode: 'local' }, { mode: 'remote', profileId: 'srv-a' }, remoteConnection('srv-a'))
+
+    expect(registry.hasWindow({ mode: 'local' })).toBe(false)
+    expect(registry.getSnapshot({ mode: 'local' })).toBeNull()
+    expect(registry.getConnection({ mode: 'local' })).toBeNull()
+    // The vacated environment is free again, so a later local window is new.
+    registry.openWindow({ mode: 'local' }, localConnection)
+    expect(registry.listSnapshots()).toHaveLength(2)
+  })
+
+  it('rebinds one remote window to another remote profile', () => {
+    const { registry, created } = setup()
+    registry.openWindow({ mode: 'remote', profileId: 'srv-a' }, remoteConnection('srv-a'))
+
+    registry.rebindWindow(
+      { mode: 'remote', profileId: 'srv-a' },
+      { mode: 'remote', profileId: 'srv-b' },
+      remoteConnection('srv-b'),
+    )
+
+    expect(created).toHaveLength(1)
+    expect(registry.hasWindow({ mode: 'remote', profileId: 'srv-a' })).toBe(false)
+    expect(registry.getConnection({ mode: 'remote', profileId: 'srv-b' })).toEqual(remoteConnection('srv-b'))
+  })
+
+  it('refuses to rebind onto an environment that already has a window', () => {
+    const { registry, created } = setup()
+    registry.openWindow({ mode: 'local' }, localConnection)
+    registry.openWindow({ mode: 'remote', profileId: 'srv-a' }, remoteConnection('srv-a'))
+
+    expect(() => registry.rebindWindow(
+      { mode: 'local' },
+      { mode: 'remote', profileId: 'srv-a' },
+      remoteConnection('srv-a'),
+    )).toThrow(/already exists/)
+
+    // The occupied window and the caller both survive the refusal.
+    expect(created).toHaveLength(2)
+    expect(registry.getConnection({ mode: 'local' })).toEqual(localConnection)
+    expect(registry.getConnection({ mode: 'remote', profileId: 'srv-a' })).toEqual(remoteConnection('srv-a'))
+  })
+
+  it('rejects a rebind that would orphan a window or point at an unknown profile', () => {
+    const { registry } = setup()
+    registry.openWindow({ mode: 'local' }, localConnection)
+
+    expect(() => registry.rebindWindow({ mode: 'local' }, { mode: 'remote', profileId: 'missing' }, remoteConnection('missing')))
+      .toThrow(/Unknown server profile/)
+    // The connection has to belong to the target, not to the environment left behind.
+    expect(() => registry.rebindWindow({ mode: 'local' }, { mode: 'remote', profileId: 'srv-a' }, localConnection))
+      .toThrow(/Connection mode does not match/)
+    expect(registry.hasWindow({ mode: 'local' })).toBe(true)
+  })
+
+  it('clears a pending reconnect flag and announces the rebind', () => {
+    const { registry, events } = setup()
+    registry.openWindow({ mode: 'remote', profileId: 'srv-a' }, remoteConnection('srv-a'))
+    registry.handleProfileUpdated('srv-a')
+    events.length = 0
+
+    const rebound = registry.rebindWindow(
+      { mode: 'remote', profileId: 'srv-a' },
+      { mode: 'remote', profileId: 'srv-b' },
+      remoteConnection('srv-b'),
+    )
+
+    expect(rebound.needsReconnect).toBe(false)
+    expect(events).toEqual([{ type: 'connection-changed', window: rebound }])
+  })
 })

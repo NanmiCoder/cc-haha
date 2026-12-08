@@ -590,6 +590,8 @@ describe('electron desktop host', () => {
     await host.serverWindows.getOwnConnection()
     await host.serverWindows.switchOwnConnection('srv-1')
     await host.serverWindows.switchOwnConnection('srv-2', 'keep')
+    await host.serverWindows.rebindOwnWindow('srv-3')
+    await host.serverWindows.rebindOwnWindow('srv-4', 'stop')
     await host.serverWindows.list()
     await host.serverWindows.onWindowsChanged(handler)
 
@@ -606,13 +608,22 @@ describe('electron desktop host', () => {
       profileId: 'srv-2',
       busyPolicy: 'keep',
     })
-    expect(invoke).toHaveBeenNthCalledWith(6, ELECTRON_IPC_CHANNELS.serverWindowsList, undefined)
+    expect(invoke).toHaveBeenNthCalledWith(6, ELECTRON_IPC_CHANNELS.serverWindowsRebindOwnWindow, {
+      profileId: 'srv-3',
+    })
+    expect(invoke).toHaveBeenNthCalledWith(7, ELECTRON_IPC_CHANNELS.serverWindowsRebindOwnWindow, {
+      profileId: 'srv-4',
+      busyPolicy: 'stop',
+    })
+    expect(invoke).toHaveBeenNthCalledWith(8, ELECTRON_IPC_CHANNELS.serverWindowsList, undefined)
     expect(subscribe).toHaveBeenCalledWith(ELECTRON_EVENT_CHANNELS.serverWindowsChanged, handler)
 
     await expect(host.serverWindows.open({ mode: 'remote', profileId: 'local' })).rejects.toThrow('Invalid Electron IPC payload')
     await expect(host.serverWindows.open({ mode: 'remote' } as never)).rejects.toThrow('Invalid Electron IPC payload')
     await expect(host.serverWindows.switchOwnConnection('local')).rejects.toThrow('Invalid Electron IPC payload')
     await expect(host.serverWindows.switchOwnConnection('srv-1', 'auto' as never)).rejects.toThrow('Invalid Electron IPC payload')
+    await expect(host.serverWindows.rebindOwnWindow('local')).rejects.toThrow('Invalid Electron IPC payload')
+    await expect(host.serverWindows.rebindOwnWindow('srv-1', 'auto' as never)).rejects.toThrow('Invalid Electron IPC payload')
   })
 
   it('routes hostTunnel Cloudflare tunnel & keepAwake controls through validated Electron IPC and excludes secondary/browser callers', async () => {

@@ -832,8 +832,25 @@ export type DesktopHost = {
      * Points this window at `profileId`. Reconnecting the same profile refreshes
      * its connection; another profile focuses that profile's window when one
      * already exists and otherwise opens it, leaving this window untouched.
+     *
+     * This never repoints the calling window at a different environment — use
+     * `rebindOwnWindow` for that.
      */
     switchOwnConnection(
+      profileId: string,
+      busyPolicy?: ServerWindowBusyPolicy,
+    ): Promise<ServerWindowOpenResult>
+    /**
+     * Repoints **this** window at `profileId`, so the window the user is
+     * looking at becomes the target environment instead of a second window
+     * being opened for it.
+     *
+     * The caller must have established that `profileId` has no window yet;
+     * rebinding onto an occupied environment is rejected rather than orphaning
+     * that window. Leaving the local service for a remote profile runs the busy
+     * policy first, exactly as `switchOwnConnection` does.
+     */
+    rebindOwnWindow(
       profileId: string,
       busyPolicy?: ServerWindowBusyPolicy,
     ): Promise<ServerWindowOpenResult>

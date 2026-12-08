@@ -16,6 +16,7 @@ import { Checkbox } from '@/components/ui/Checkbox'
 import { IconButton } from '@/components/ui/IconButton'
 import { Tooltip } from '@/components/ui/Tooltip'
 import { SidebarMenuItem } from '@/components/layout/SidebarMenuItem'
+import { RemoteWindowModeDialog } from '@/components/layout/RemoteWindowModeDialog'
 import { useAnchoredPosition } from '@/hooks/useAnchoredPosition'
 import { useDismissable } from '@/hooks/useDismissable'
 import { LOCAL_SERVER_PROFILE_ID } from '@/lib/desktopHost/serverProfileConfiguration'
@@ -43,11 +44,13 @@ export function ServerEnvironmentSwitcher({ expanded, activeLayer = true }: Serv
   const pendingLocalStop = useServerConnectionStore((s) => s.pendingLocalStop)
   const switching = useServerConnectionStore((s) => s.switching)
   const requestSwitchProfile = useServerConnectionStore((s) => s.requestSwitchProfile)
+  const requestOpenProfile = useServerConnectionStore((s) => s.requestOpenProfile)
   const rememberBusyPolicy = useServerConnectionStore((s) => s.rememberBusyPolicy)
   const cancelPendingBusySwitch = useServerConnectionStore((s) => s.cancelPendingBusySwitch)
   const requestStopLocalService = useServerConnectionStore((s) => s.requestStopLocalService)
   const confirmStopLocalService = useServerConnectionStore((s) => s.confirmStopLocalService)
   const cancelPendingLocalStop = useServerConnectionStore((s) => s.cancelPendingLocalStop)
+  const restartLocalService = useServerConnectionStore((s) => s.restartLocalService)
   const refreshServerStatus = useServerConnectionStore((s) => s.refreshServerStatus)
 
   const [open, setOpen] = useState(false)
@@ -141,7 +144,9 @@ export function ServerEnvironmentSwitcher({ expanded, activeLayer = true }: Serv
   const handleSelectProfile = (profileId: string) => {
     setOpen(false)
     if (profileId === activeProfileId) return
-    void requestSwitchProfile(profileId)
+    // A remote target may already have a window, so this routes through the
+    // window-mode flow rather than switching this window's connection blindly.
+    void requestOpenProfile(profileId)
   }
 
   return (
@@ -282,6 +287,25 @@ export function ServerEnvironmentSwitcher({ expanded, activeLayer = true }: Serv
               </>
             ) : null}
 
+            {/* A local window whose service stopped has to say so and offer the way back. */}
+            {activeMode === 'local' && !localSidecarRunning ? (
+              <>
+                <p className="px-2.5 py-1 text-[11px] leading-4 text-[var(--color-text-tertiary)]">
+                  {t('serverConnection.localServiceStoppedNotice')}
+                </p>
+                <SidebarMenuItem
+                  icon={<Power size={15} strokeWidth={ICON_STROKE} aria-hidden="true" />}
+                  onClick={() => {
+                    setOpen(false)
+                    void restartLocalService()
+                  }}
+                >
+                  {t('serverConnection.restartLocalService')}
+                </SidebarMenuItem>
+                <div className="mx-1 my-1 border-t border-[var(--color-border)]" role="separator" />
+              </>
+            ) : null}
+
             {!hasRemoteProfiles ? (
               <SidebarMenuItem
                 icon={<Plus size={15} strokeWidth={ICON_STROKE} aria-hidden="true" />}
@@ -390,6 +414,8 @@ export function ServerEnvironmentSwitcher({ expanded, activeLayer = true }: Serv
           }
         />
       )}
+
+      {activeLayer && <RemoteWindowModeDialog />}
     </>
   )
 }

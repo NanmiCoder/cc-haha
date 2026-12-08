@@ -189,6 +189,44 @@ export class ServerWindowRegistry {
     return window
   }
 
+  /**
+   * Points the window registered under `from` at `to`, re-keying it so the old
+   * locator can no longer resolve it.
+   *
+   * This is the "switch in the current window" path: the window the user is
+   * looking at keeps its OS handle and becomes the target environment, instead
+   * of a second window being opened for it. The caller decides whether the
+   * target already has a window; rebinding onto an occupied locator would
+   * orphan that window, so it throws rather than silently dropping one.
+   */
+  rebindWindow(
+    from: ServerWindowLocator,
+    to: ServerWindowLocator,
+    connection: ServerWindowConnection,
+  ): ServerWindowSnapshot {
+    this.assertConnection(to, connection)
+    if (to.mode === 'remote' && !this.options.profiles.hasProfile(to.profileId)) {
+      throw new Error(`Unknown server profile: ${to.profileId}`)
+    }
+    const fromKey = locatorKey(from)
+    const toKey = locatorKey(to)
+    const entry = this.requireEntry(from)
+    if (fromKey !== toKey && this.entries.has(toKey)) {
+      throw new Error(`A workspace window already exists for ${toKey}`)
+    }
+
+    if (fromKey !== toKey) {
+      this.entries.delete(fromKey)
+      this.entries.set(toKey, entry)
+    }
+    entry.locator = to
+    entry.connection = { ...connection }
+    entry.needsReconnect = false
+    const window = this.snapshot(entry)
+    this.emit({ type: 'connection-changed', window })
+    return window
+  }
+
   getSnapshot(locator: ServerWindowLocator): ServerWindowSnapshot | null {
     const entry = this.entries.get(locatorKey(locator))
     return entry ? this.snapshot(entry) : null

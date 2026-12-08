@@ -178,6 +178,13 @@ let themeDiyWindow: BrowserWindow | null = null
  * window again when it has to send it something.
  */
 const workspaceWindows = new Map<string, BrowserWindow>()
+/**
+ * Each workspace window's current locator, held beside the native window so a
+ * rebind can update it. The handlers installed at creation time captured this
+ * holder rather than a locator value, so they follow the window to its new
+ * environment instead of acting on the one it left.
+ */
+const workspaceWindowLocators = new Map<BrowserWindow, { locator: ServerWindowLocator }>()
 let serverWindowRegistry: ServerWindowRegistry | null = null
 /** The workspace window the user last focused; the tray and second launch come back to it. */
 let lastFocusedWorkspaceWindowKey: string | null = null
@@ -1263,6 +1270,16 @@ function registerIpcHandlers() {
     broadcastServerProfileChanged()
     return result
   })
+  registerHandler(ELECTRON_IPC_CHANNELS.serverWindowsRebindOwnWindow, async (event, payload) => {
+    const locator = requireWorkspaceWindowLocator(event)
+    const { profileId, busyPolicy } = payload as {
+      profileId: string
+      busyPolicy?: ServerWindowBusyPolicy
+    }
+    const result = await rebindOwnWindowConnection(locator, profileId, busyPolicy)
+    broadcastServerProfileChanged()
+    return result
+  })
   registerHandler(ELECTRON_IPC_CHANNELS.serverWindowsList, () =>
     getServerWindowRegistry().listSnapshots().map(toHostWindowSnapshot))
   const oauthLocalRelay = new OAuthLocalRelayManager()
@@ -1958,6 +1975,60 @@ async function switchOwnWindowConnection(
   return { status: 'switched', window: await openWorkspaceWindow(target) }
 }
 
+/**
+ * Repoints the calling window at `profileId`, so the window the user is looking
+ * at becomes the target environment instead of a second window being opened.
+ *
+ * Leaving the local service runs the busy policy first, because this path does
+ * tear the local environment down for the window it moves. The renderer only
+ * asks for this once it knows `profileId` has no window of its own.
+ */
+async function rebindOwnWindowConnection(
+  locator: ServerWindowLocator,
+  profileId: string,
+  busyPolicy: ServerWindowBusyPolicy = 'ask',
+): Promise<ServerWindowOpenResult> {
+  const registry = getServerWindowRegistry()
+  const target: ServerWindowLocator = { mode: 'remote', profileId }
+
+  if (locator.mode === 'remote' && locator.profileId === profileId) {
+    const connection = await resolveWindowConnection(target)
+    return { status: 'switched', window: toHostWindowSnapshot(registry.switchConnection(target, connection)) }
+  }
+
+  if (locator.mode === 'local') {
+    const decision = await registry.evaluateBusyPolicy(busyPolicy)
+    if (decision.action === 'confirm') return { status: 'confirm_local_busy', busy: decision.busy }
+  }
+
+  const connection = await resolveWindowConnection(target)
+  const fromKey = workspaceWindowKey(locator)
+  const toKey = workspaceWindowKey(target)
+  const snapshot = registry.rebindWindow(locator, target, connection)
+
+  // `requireWorkspaceWindowLocator` reads the locator back out of this map's
+  // key, so the registry's re-key is only half of the rebind: without this the
+  // window would keep resolving to the environment it just left.
+  // `requireWorkspaceWindowLocator` reads the locator back out of this map's
+  // key, so the registry's re-key is only half of the rebind: without this the
+  // window would keep resolving to the environment it just left.
+  const window = workspaceWindows.get(fromKey)
+  if (window && fromKey !== toKey) {
+    workspaceWindows.delete(fromKey)
+    workspaceWindows.set(toKey, window)
+    const holder = workspaceWindowLocators.get(window)
+    if (holder) holder.locator = target
+  }
+  // `mainWindow` is the authorization identity for host-level channels, not just
+  // a handle. A window that becomes remote must lose it, and nothing may gain
+  // it here: a remote window would otherwise inherit local-only powers.
+  if (locator.mode === 'local' && mainWindow === window) mainWindow = null
+
+  // The document was loaded under a CSP that may not allow this origin yet.
+  reloadWorkspaceWindowsMissingRemoteOrigin(connection.serverUrl ?? '')
+  return { status: 'switched', window: toHostWindowSnapshot(snapshot) }
+}
+
 /** Whether `webContentsId` belongs to a window the registry still holds. */
 function isWorkspaceWindowWebContentsId(webContentsId: number | undefined): boolean {
   if (webContentsId === undefined) return false
@@ -1997,6 +2068,9 @@ function createWorkspaceWindowHandle(connection: ServerWindowConnection): Server
   const locator: ServerWindowLocator = connection.mode === 'local'
     ? { mode: 'local' }
     : { mode: 'remote', profileId: connection.profileId }
+  // One holder per OS window, so a rebind updates every handler that captured
+  // the locator at creation time without re-registering them.
+  const holder = { locator }
   const key = workspaceWindowKey(locator)
   const restoredState = readWorkspaceWindowState(app, locator, screen.getAllDisplays())
   const bounds = windowOptionsFromState(restoredState)
@@ -2022,6 +2096,7 @@ function createWorkspaceWindowHandle(connection: ServerWindowConnection): Server
     },
   })
   workspaceWindows.set(key, window)
+  workspaceWindowLocators.set(window, holder)
   if (connection.mode === 'local') mainWindow = window
   applyWindowsTaskbarIdentity(window, {
     ...identityPaths,
@@ -2039,14 +2114,19 @@ function createWorkspaceWindowHandle(connection: ServerWindowConnection): Server
   installWorkspaceWindowLifecycle({
     app,
     window,
-    kind: locator,
+    // A rebind keeps this OS window and changes its environment, so every
+    // handler below reads the holder's current locator rather than the one it
+    // was created with.
+    kind: () => holder.locator,
     shouldQuit: () => isQuitting,
     // Closing hides and keeps the connection; the registry owns that transition.
-    onCloseRequest: () => { getServerWindowRegistry().hideWindow(locator) },
+    onCloseRequest: () => { getServerWindowRegistry().hideWindow(holder.locator) },
   })
-  window.on('focus', () => { lastFocusedWorkspaceWindowKey = key })
+  window.on('focus', () => { lastFocusedWorkspaceWindowKey = workspaceWindowKey(holder.locator) })
   window.on('closed', () => {
-    if (workspaceWindows.get(key) === window) workspaceWindows.delete(key)
+    const currentKey = workspaceWindowKey(holder.locator)
+    if (workspaceWindows.get(currentKey) === window) workspaceWindows.delete(currentKey)
+    workspaceWindowLocators.delete(window)
     if (mainWindow === window) mainWindow = null
   })
   window.on('resize', () => {

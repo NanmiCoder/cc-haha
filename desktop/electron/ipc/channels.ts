@@ -9,6 +9,7 @@ export const ELECTRON_IPC_CHANNELS = {
   serverWindowsOpen: 'desktop:server-windows:open',
   serverWindowsGetOwnConnection: 'desktop:server-windows:get-own-connection',
   serverWindowsSwitchOwnConnection: 'desktop:server-windows:switch-own-connection',
+  serverWindowsRebindOwnWindow: 'desktop:server-windows:rebind-own-window',
   serverWindowsList: 'desktop:server-windows:list',
   localSyncScan: 'desktop:local-sync:scan',
   localSyncReadProviders: 'desktop:local-sync:read-providers',

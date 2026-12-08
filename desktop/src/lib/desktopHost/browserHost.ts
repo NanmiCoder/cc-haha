@@ -52,6 +52,7 @@ export const browserHost: DesktopHost = {
     async open() { return unsupported('Window-level server connections') },
     async getOwnConnection() { return unsupported('Window-level server connections') },
     async switchOwnConnection() { return unsupported('Window-level server connections') },
+    async rebindOwnWindow() { return unsupported('Window-level server connections') },
     async list() { return unsupported('Window-level server connections') },
     async onWindowsChanged() { return noopUnlisten },
   },

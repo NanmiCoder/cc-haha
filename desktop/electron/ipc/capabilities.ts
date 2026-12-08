@@ -458,6 +458,18 @@ const serverWindowSwitchOwnConnection: Validator = value =>
   && value.profileId !== LOCAL_SERVER_PROFILE_ID
   && isServerWindowBusyPolicy(value.busyPolicy)
 
+/**
+ * The same target and policy as `switchOwnConnection`, plus the explicit
+ * "repoint this window" intent. It is a separate channel because the two make
+ * opposite promises about the calling window: this one always rebinds it.
+ */
+const serverWindowRebindOwnWindow: Validator = value =>
+  isRecord(value)
+  && hasOnlyKeys(value, ['profileId', 'busyPolicy'])
+  && isValidProfileId(value.profileId)
+  && value.profileId !== LOCAL_SERVER_PROFILE_ID
+  && isServerWindowBusyPolicy(value.busyPolicy)
+
 export const ELECTRON_IPC_VALIDATORS = {
   [ELECTRON_IPC_CHANNELS.serverProfilesGetState]: noPayload,
   [ELECTRON_IPC_CHANNELS.serverProfilesSave]: isServerProfileSaveInput,
@@ -469,6 +481,7 @@ export const ELECTRON_IPC_VALIDATORS = {
   [ELECTRON_IPC_CHANNELS.serverWindowsOpen]: serverWindowOpen,
   [ELECTRON_IPC_CHANNELS.serverWindowsGetOwnConnection]: noPayload,
   [ELECTRON_IPC_CHANNELS.serverWindowsSwitchOwnConnection]: serverWindowSwitchOwnConnection,
+  [ELECTRON_IPC_CHANNELS.serverWindowsRebindOwnWindow]: serverWindowRebindOwnWindow,
   [ELECTRON_IPC_CHANNELS.serverWindowsList]: noPayload,
   [ELECTRON_IPC_CHANNELS.localSyncScan]: noPayload,
   [ELECTRON_IPC_CHANNELS.localSyncReadProviders]: localSyncReadProviders,
