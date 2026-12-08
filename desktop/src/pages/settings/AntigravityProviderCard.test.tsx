@@ -102,6 +102,7 @@ describe('AntigravityProviderCard', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Refresh status' }))
     await waitFor(() => {
       expect(discover).toHaveBeenCalledTimes(1)
+      expect(discover).toHaveBeenCalledWith({ force: true })
     })
 
     const enableSwitch = screen.getByRole('switch', { name: 'Show Antigravity in new sessions' })
@@ -417,5 +418,54 @@ describe('AntigravityProviderCard', () => {
     await waitFor(() => {
       expect(cancelSpy).toHaveBeenCalledWith('flow-cancel-1')
     })
+  })
+
+  it('displays the signed-in Antigravity account badge with email, ADC, and fingerprint fallbacks', async () => {
+    useProviderStore.setState({
+      antigravity: makeStatus({
+        account: { email: 'alice@example.com', authMethod: 'consumer', fingerprint: '1234abcd' },
+      }),
+      antigravityEnabled: true,
+    })
+
+    const { rerender } = render(<AntigravityProviderCard />)
+    const emailBadge = screen.getByTestId('antigravity-account-badge')
+    expect(emailBadge).toHaveTextContent('alice@example.com')
+    expect(emailBadge).toHaveAttribute('title', 'Current Antigravity account: alice@example.com')
+    await waitFor(() => {
+      expect(screen.getByText('Enabled')).toBeInTheDocument()
+    })
+
+    act(() => {
+      useProviderStore.setState({
+        antigravity: makeStatus({
+          account: { authMethod: 'adc', fingerprint: 'deadbeef' },
+        }),
+      })
+    })
+    rerender(<AntigravityProviderCard />)
+    expect(screen.getByTestId('antigravity-account-badge')).toHaveTextContent('ADC')
+
+    act(() => {
+      useProviderStore.setState({
+        antigravity: makeStatus({
+          account: { fingerprint: '9876fedc' },
+        }),
+      })
+    })
+    rerender(<AntigravityProviderCard />)
+    expect(screen.getByTestId('antigravity-account-badge')).toHaveTextContent('#9876fedc')
+
+    act(() => {
+      useProviderStore.setState({
+        antigravity: makeStatus({
+          status: 'login_required',
+          models: [],
+          account: { email: 'alice@example.com' },
+        }),
+      })
+    })
+    rerender(<AntigravityProviderCard />)
+    expect(screen.queryByTestId('antigravity-account-badge')).not.toBeInTheDocument()
   })
 })

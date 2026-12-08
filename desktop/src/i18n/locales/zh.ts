@@ -2143,6 +2143,8 @@ export const zh: Record<TranslationKey, string> = {
   'settings.providers.antigravity.openComputerUseSettings': '前往操作电脑设置',
   'settings.providers.antigravity.logout': '退出登录',
   'settings.providers.antigravity.logoutFailed': '退出 Antigravity CLI 登录失败。',
+  'settings.providers.antigravity.accountTooltip': '当前登录的 Antigravity 账号：{account}',
+  'settings.providers.antigravity.accountAdc': 'ADC 凭据',
   'settings.providers.antigravity.login.action': '登录',
   'settings.providers.antigravity.login.modalTitle': '登录 Antigravity',
   'settings.providers.antigravity.login.description': '通过 Google 账号直接登录本机 Antigravity CLI（agy），与本机终端和 IDE 共用登录态。',
@@ -4561,6 +4563,9 @@ export const zh: Record<TranslationKey, string> = {
   'chat.retry.retrying': '正在重试…',
   'chat.fallback.title': '网络波动，已切换为非流式请求',
   'chat.fallback.detail': '响应将一次性返回，可能需要较长时间',
+  'chat.antigravityAccountSwitched': 'Antigravity 账号已切换（{from} → {to}），当前会话已重连至新账号。',
+  'chat.antigravityAccountReconnected': '当前 Antigravity 会话已重连至账号 {account}。',
+  'chat.antigravityAccountReconnectedGeneric': '当前 Antigravity 会话已重连至最新账号。',
 
 
   // ─── Tabs ──────────────────────────────────────

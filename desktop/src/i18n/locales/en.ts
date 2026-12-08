@@ -2144,6 +2144,8 @@ Row 9, all 8 cells: continuing from straight down, turning left through lower-le
   'settings.providers.antigravity.openComputerUseSettings': 'Computer Use settings',
   'settings.providers.antigravity.logout': 'Sign out',
   'settings.providers.antigravity.logoutFailed': 'Could not sign out of Antigravity CLI.',
+  'settings.providers.antigravity.accountTooltip': 'Current Antigravity account: {account}',
+  'settings.providers.antigravity.accountAdc': 'ADC',
   'settings.providers.antigravity.login.action': 'Sign in',
   'settings.providers.antigravity.login.modalTitle': 'Sign in to Antigravity',
   'settings.providers.antigravity.login.description': 'Sign in to your local Antigravity CLI (agy) with Google. Existing terminal and IDE sessions share this sign-in.',
@@ -4563,6 +4565,9 @@ Row 9, all 8 cells: continuing from straight down, turning left through lower-le
   'chat.retry.retrying': 'retrying now…',
   'chat.fallback.title': 'Network hiccup — switched to non-streaming mode',
   'chat.fallback.detail': 'response arrives in one piece, this can take a while',
+  'chat.antigravityAccountSwitched': 'Antigravity account switched ({from} → {to}). Reconnected this session.',
+  'chat.antigravityAccountReconnected': 'Reconnected this Antigravity session to {account}.',
+  'chat.antigravityAccountReconnectedGeneric': 'Reconnected this Antigravity session to the updated account.',
 
 
   // ─── Tabs ──────────────────────────────────────

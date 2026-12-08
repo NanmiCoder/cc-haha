@@ -48,9 +48,12 @@ import {
   ANTIGRAVITY_DEFAULT_MODEL,
   ANTIGRAVITY_PROVIDER_ID,
   AntigravityError,
+  getAntigravityAuthEpoch,
   isAntigravitySupportedPermissionMode,
   openAntigravityAcp,
+  readLocalAntigravityAuthSnapshot,
   terminateAntigravityAcpSubprocess,
+  type AntigravityAccountInfo,
   type AntigravitySlashCommand,
 } from './antigravityAcp.js'
 import { AntigravityConversation } from './antigravityConversation.js'
@@ -1518,6 +1521,7 @@ export class ConversationService {
             () => ownsSession() && (!session.controlRevoked || session.antigravityHistoryDraining === true),
           ),
       {
+        isSideChat,
         computerUseBridge: bridge,
         browserUseBridge,
         sessionReferenceBridge,
@@ -1681,6 +1685,32 @@ export class ConversationService {
     if (Boolean(session.antigravityBrowserUseBridge) !== isBrowserUseEnabled()) return true
     if (Boolean(session.antigravityBridge) !== isComputerUseEnabledForDispatch()) return true
     return false
+  }
+
+  /**
+   * True when an idle Antigravity session's ACP subprocess was spawned under a
+   * different local account or auth epoch than the current Antigravity CLI
+   * sign-in, so restarting via ACP `session/resume` rebinds it before the next turn.
+   */
+  needsAntigravityAccountRestart(sessionId: string): boolean {
+    if (isSideChatId(sessionId)) return false
+    const session = this.sessions.get(sessionId)
+    if (!session?.antigravity || session.controlRevoked) return false
+    const acp = session.antigravity.acp
+    if (acp.authEpoch !== getAntigravityAuthEpoch()) return true
+    return acp.authKey !== readLocalAntigravityAuthSnapshot().authKey
+  }
+
+  getAntigravitySessionAccount(sessionId: string): AntigravityAccountInfo | undefined {
+    const session = this.sessions.get(sessionId)
+    if (!session?.antigravity || session.controlRevoked) return undefined
+    return session.antigravity.acp.account
+  }
+
+  getAntigravitySessionAuthKey(sessionId: string): string | undefined {
+    const session = this.sessions.get(sessionId)
+    if (!session?.antigravity || session.controlRevoked) return undefined
+    return session.antigravity.acp.authKey
   }
 
   getAntigravityTurnCompletion(sessionId: string): Promise<boolean> | undefined {

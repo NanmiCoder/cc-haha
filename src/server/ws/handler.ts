@@ -61,7 +61,10 @@ import {
   ANTIGRAVITY_DEFAULT_MODEL,
   ANTIGRAVITY_PROVIDER_ID,
   AntigravityError,
+  formatAntigravityAccountLabel,
   isAntigravitySupportedPermissionMode,
+  readLocalAntigravityAuthSnapshot,
+  type AntigravityAccountInfo,
 } from '../services/antigravityAcp.js'
 import { forgetAntigravitySwarmSessionMappingsForSession } from '../services/antigravitySwarmAdapter.js'
 import {
@@ -4959,6 +4962,59 @@ async function resolveSessionWorkDir(sessionId: string, fallback = os.homedir())
   return workDir
 }
 
+function wrapAntigravityAccountResumeError(
+  error: unknown,
+  previousAccount: AntigravityAccountInfo | undefined,
+): unknown {
+  if (!(error instanceof AntigravityError) || error.code !== 'ANTIGRAVITY_RESUME_FAILED') {
+    return error
+  }
+  const prevLabel = formatAntigravityAccountLabel(previousAccount)
+  const nextLabel = formatAntigravityAccountLabel(readLocalAntigravityAuthSnapshot().account)
+  const switchDetail = prevLabel && nextLabel && prevLabel !== nextLabel
+    ? ` (${prevLabel} → ${nextLabel})`
+    : nextLabel
+      ? ` (${nextLabel})`
+      : prevLabel
+        ? ` (was ${prevLabel})`
+        : ''
+  return new AntigravityError(
+    'ANTIGRAVITY_RESUME_FAILED',
+    `Antigravity account changed${switchDetail}, and this session could not be resumed under the new account. Start a new chat to continue with the new account.`,
+  )
+}
+
+function notifyAntigravityAccountReconnected(
+  sessionId: string,
+  previousAccount: AntigravityAccountInfo | undefined,
+  previousAuthKey: string | undefined,
+): void {
+  const currentAccount = conversationService.getAntigravitySessionAccount(sessionId)
+  const currentAuthKey = conversationService.getAntigravitySessionAuthKey(sessionId)
+  const previousLabel = formatAntigravityAccountLabel(previousAccount)
+  const currentLabel = formatAntigravityAccountLabel(currentAccount)
+  const identityChanged =
+    (previousAuthKey !== undefined && currentAuthKey !== undefined && previousAuthKey !== currentAuthKey) ||
+    previousLabel !== currentLabel
+  if (!identityChanged) return
+
+  const message = previousLabel && currentLabel && previousLabel !== currentLabel
+    ? `Antigravity account switched (${previousLabel} → ${currentLabel}). Reconnected this session.`
+    : currentLabel
+      ? `Reconnected this Antigravity session to ${currentLabel}.`
+      : 'Reconnected this Antigravity session to the updated Antigravity account.'
+
+  sendToSession(sessionId, {
+    type: 'system_notification',
+    subtype: 'antigravity_account_switched',
+    message,
+    data: {
+      ...(previousLabel ? { previousAccount: previousLabel } : {}),
+      ...(currentLabel ? { currentAccount: currentLabel } : {}),
+    },
+  })
+}
+
 async function ensureCliSessionStarted(
   ws: SessionConnection,
   sessionId: string,
@@ -5004,13 +5060,26 @@ async function ensureCliSessionStarted(
     !conversationService.isAntigravityResponding(sessionId) &&
     conversationService.needsAntigravityCapabilityRestart(sessionId)
 
-  if (conversationService.hasSession(sessionId) && !needsCapabilityRestart) return
+  const needsAccountRestart =
+    reason === 'user_message' &&
+    conversationService.getSessionRuntimeSelection(sessionId)?.providerId === ANTIGRAVITY_PROVIDER_ID &&
+    !conversationService.isAntigravityResponding(sessionId) &&
+    conversationService.needsAntigravityAccountRestart(sessionId)
+
+  if (conversationService.hasSession(sessionId) && !needsCapabilityRestart && !needsAccountRestart) return
+
+  const previousAntigravityAccount = needsAccountRestart
+    ? conversationService.getAntigravitySessionAccount(sessionId)
+    : undefined
+  const previousAntigravityAuthKey = needsAccountRestart
+    ? conversationService.getAntigravitySessionAuthKey(sessionId)
+    : undefined
 
   const startupRuntimeVersion = runtimeOverrideVersions.get(sessionId) ?? 0
   sessionStartupRuntimeVersions.set(sessionId, startupRuntimeVersion)
 
   const startup = (async () => {
-    if (needsCapabilityRestart) {
+    if (needsCapabilityRestart || needsAccountRestart) {
       await conversationService.stopSessionAndWait(sessionId, undefined, { requireExit: true })
     }
     const workDir = await resolveSessionWorkDir(sessionId)
@@ -5022,7 +5091,14 @@ async function ensureCliSessionStarted(
     const sdkUrl = buildSdkWebSocketUrl(ws, sessionId)
     await sendRepositoryStartupStatus(ws, sessionId, reason)
     console.log(`[WS] Starting CLI for ${sessionId} due to ${reason}`)
-    await conversationService.startSession(sessionId, workDir, sdkUrl, startupSettings)
+    try {
+      await conversationService.startSession(sessionId, workDir, sdkUrl, startupSettings)
+    } catch (error) {
+      throw needsAccountRestart ? wrapAntigravityAccountResumeError(error, previousAntigravityAccount) : error
+    }
+    if (needsAccountRestart) {
+      notifyAntigravityAccountReconnected(sessionId, previousAntigravityAccount, previousAntigravityAuthKey)
+    }
     const initMessage = conversationService.getSessionInitMessage(sessionId)
     if (typeof initMessage?.cwd === 'string' && initMessage.cwd.trim()) {
       sendToSession(sessionId, {
@@ -5068,12 +5144,27 @@ export async function ensureCliSessionStartedForControl(
     return
   }
 
-  if (conversationService.hasSession(sessionId)) return
+  const needsAccountRestart =
+    conversationService.getSessionRuntimeSelection(sessionId)?.providerId === ANTIGRAVITY_PROVIDER_ID &&
+    !conversationService.isAntigravityResponding(sessionId) &&
+    conversationService.needsAntigravityAccountRestart(sessionId)
+
+  if (conversationService.hasSession(sessionId) && !needsAccountRestart) return
+
+  const previousAntigravityAccount = needsAccountRestart
+    ? conversationService.getAntigravitySessionAccount(sessionId)
+    : undefined
+  const previousAntigravityAuthKey = needsAccountRestart
+    ? conversationService.getAntigravitySessionAuthKey(sessionId)
+    : undefined
 
   const startupRuntimeVersion = runtimeOverrideVersions.get(sessionId) ?? 0
   sessionStartupRuntimeVersions.set(sessionId, startupRuntimeVersion)
 
   const startup = (async () => {
+    if (needsAccountRestart) {
+      await conversationService.stopSessionAndWait(sessionId, undefined, { requireExit: true })
+    }
     const workDir = await resolveSessionWorkDir(sessionId)
     lastResolvedStartupWorkDirs.set(sessionId, workDir)
     const runtimeSettings = await getRuntimeSettings(sessionId)
@@ -5096,12 +5187,19 @@ export async function ensureCliSessionStartedForControl(
     }
 
     console.log(`[WS] Starting CLI for ${sessionId} due to agent_message`)
-    await conversationService.startSession(
-      sessionId,
-      workDir,
-      sdkUrl.toString(),
-      { ...runtimeSettings, resumeInterruptedTurn: false },
-    )
+    try {
+      await conversationService.startSession(
+        sessionId,
+        workDir,
+        sdkUrl.toString(),
+        { ...runtimeSettings, resumeInterruptedTurn: false },
+      )
+    } catch (error) {
+      throw needsAccountRestart ? wrapAntigravityAccountResumeError(error, previousAntigravityAccount) : error
+    }
+    if (needsAccountRestart) {
+      notifyAntigravityAccountReconnected(sessionId, previousAntigravityAccount, previousAntigravityAuthKey)
+    }
     const initMessage = conversationService.getSessionInitMessage(sessionId)
     if (typeof initMessage?.cwd === 'string' && initMessage.cwd.trim()) {
       sendToSession(sessionId, {

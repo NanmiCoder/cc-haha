@@ -12,8 +12,11 @@ import {
   ANTIGRAVITY_DEFAULT_MODEL,
   AntigravityError,
   configOption,
+  formatAntigravityAccountLabel,
+  getAntigravityAuthEpoch,
   parseAntigravitySessionTitle,
   parseAvailableCommands,
+  readLocalAntigravityAuthSnapshot,
   type AntigravityAcp,
   type AntigravitySlashCommand,
 } from './antigravityAcp.js'
@@ -334,6 +337,7 @@ export type AntigravityConversationOptions = {
   executorErrorRetryDelayMs?: number
   pendingForkSeedContext?: string
   onForkSeedConsumed?: () => Promise<void> | void
+  isSideChat?: boolean
   sessionId?: string
   workDir?: string
 }
@@ -1028,6 +1032,7 @@ export class AntigravityConversation {
   private lastSessionTitle?: string
   private pendingForkSeedContext?: string
   private readonly onForkSeedConsumed?: () => Promise<void> | void
+  private readonly isSideChat: boolean
   private readonly fileTracker?: AntigravityTurnFileTracker
 
   constructor(
@@ -1053,6 +1058,7 @@ export class AntigravityConversation {
     this.executorErrorRetryDelayMs = Math.max(0, Math.trunc(options.executorErrorRetryDelayMs ?? DEFAULT_EXECUTOR_ERROR_RETRY_DELAY_MS))
     this.pendingForkSeedContext = options.pendingForkSeedContext?.trim() || undefined
     this.onForkSeedConsumed = options.onForkSeedConsumed
+    this.isSideChat = options.isSideChat === true
     if (options.sessionId?.trim() && options.workDir?.trim()) {
       this.fileTracker = new AntigravityTurnFileTracker(options.sessionId.trim(), options.workDir.trim())
     }
@@ -2804,7 +2810,7 @@ export class AntigravityConversation {
         }
       }
     } catch (cause) {
-      error = cause instanceof AntigravityError ? cause : new AntigravityError('ANTIGRAVITY_TURN_FAILED', 'Could not save the Antigravity conversation.')
+      error = this.normalizeTurnFailureError(cause, 'Could not save the Antigravity conversation.')
     } finally {
       if (seq === turn.promptSeq) {
         this.pauseModelPhase(turn)
@@ -2818,6 +2824,63 @@ export class AntigravityConversation {
     this.finishPromptQuestion(turn, result.stopReason === 'end_turn' && !turn.cancelled && !error)
     turn.nativeEnd = { result, error }
     this.maybeFinish(turn)
+  }
+
+  private formatAccountScopedErrorMessage(message: string): string {
+    const boundLabel = formatAntigravityAccountLabel(this.acp.account)
+    const hasTrackedAuth = typeof this.acp.authKey === 'string'
+    const liveAuth = hasTrackedAuth ? readLocalAntigravityAuthSnapshot() : undefined
+    const accountChanged = Boolean(
+      hasTrackedAuth &&
+      liveAuth &&
+      (liveAuth.authKey !== this.acp.authKey ||
+        (typeof this.acp.authEpoch === 'number' && this.acp.authEpoch !== getAntigravityAuthEpoch())),
+    )
+    const liveLabel = formatAntigravityAccountLabel(liveAuth?.account)
+    if (!boundLabel && !accountChanged) return message
+
+    const details: string[] = []
+    if (boundLabel && !message.includes(boundLabel)) {
+      details.push(`Account: ${boundLabel}`)
+    }
+    if (accountChanged) {
+      const actionHint = this.isSideChat
+        ? 'start a new chat to use the new account'
+        : 'retry to reconnect this session with the new account'
+      if (liveLabel && liveLabel !== boundLabel) {
+        details.push(`local Antigravity account switched to ${liveLabel}; ${actionHint}`)
+      } else if (liveAuth?.authKey === 'none') {
+        details.push('local Antigravity CLI signed out; sign in again and retry')
+      } else {
+        details.push(`local Antigravity account changed; ${actionHint}`)
+      }
+    }
+    return details.length > 0 ? `${message} (${details.join('; ')})` : message
+  }
+
+  private errorForExecutorWarning(warning: AntigravityExecutorWarning): AntigravityError {
+    const shouldTagAccount =
+      warning.errorType === 'rate_limit' ||
+      warning.errorType === 'billing_error' ||
+      warning.errorType === 'authentication_error' ||
+      warning.errorType === 'permission_error'
+    const message = shouldTagAccount
+      ? this.formatAccountScopedErrorMessage(warning.message)
+      : warning.message
+    return new AntigravityError('ANTIGRAVITY_TURN_FAILED', message)
+  }
+
+  private normalizeTurnFailureError(cause: unknown, fallbackMessage: string): AntigravityError {
+    if (cause instanceof AntigravityError) {
+      if (
+        cause.code === 'ANTIGRAVITY_TURN_FAILED' &&
+        /\b(?:quota|prepaid balance|prepaid wallet|UNAUTHENTICATED|PERMISSION_DENIED)\b/i.test(cause.message)
+      ) {
+        return new AntigravityError(cause.code, this.formatAccountScopedErrorMessage(cause.message))
+      }
+      return cause
+    }
+    return new AntigravityError('ANTIGRAVITY_TURN_FAILED', fallbackMessage)
   }
 
   private canRetryExecutorWarning(turn: Turn, warning: AntigravityExecutorWarning): boolean {
@@ -2884,7 +2947,7 @@ export class AntigravityConversation {
         const warning = pendingWarning
         pendingWarning = undefined
         if (!this.canRetryExecutorWarning(turn, warning)) {
-          error = new AntigravityError('ANTIGRAVITY_TURN_FAILED', warning.message)
+          error = this.errorForExecutorWarning(warning)
           break
         }
         turn.executorRetryAttempts += 1
@@ -2930,7 +2993,7 @@ export class AntigravityConversation {
       if (!warning) break
       turn.executorWarning = undefined
       if (!this.canRetryExecutorWarning(turn, warning)) {
-        error = new AntigravityError('ANTIGRAVITY_TURN_FAILED', warning.message)
+        error = this.errorForExecutorWarning(warning)
         break
       }
       addAccumulatedUsage(turn.accumulatedUsage, readPromptUsage(result.usage))
@@ -2953,7 +3016,7 @@ export class AntigravityConversation {
     turn.replyOpen = false
     turn.nativeEnd = {
       result: turn.nativeEnd?.result ?? {},
-      error: new AntigravityError('ANTIGRAVITY_TURN_FAILED', warning.message),
+      error: this.errorForExecutorWarning(warning),
     }
   }
 
@@ -2974,7 +3037,7 @@ export class AntigravityConversation {
       result = outcome.result
       error = outcome.error
     } catch (cause) {
-      error = cause instanceof AntigravityError ? cause : new AntigravityError('ANTIGRAVITY_TURN_FAILED', 'Could not save the Antigravity conversation.')
+      error = this.normalizeTurnFailureError(cause, 'Could not save the Antigravity conversation.')
     } finally {
       if (seq === turn.promptSeq) {
         this.pauseModelPhase(turn)

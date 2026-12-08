@@ -2145,6 +2145,8 @@ export const jp: Record<TranslationKey, string> = {
   'settings.providers.antigravity.openComputerUseSettings': 'Computer Use 設定を開く',
   'settings.providers.antigravity.logout': 'サインアウト',
   'settings.providers.antigravity.logoutFailed': 'Antigravity CLI からサインアウトできませんでした。',
+  'settings.providers.antigravity.accountTooltip': '現在の Antigravity アカウント: {account}',
+  'settings.providers.antigravity.accountAdc': 'ADC',
   'settings.providers.antigravity.login.action': 'サインイン',
   'settings.providers.antigravity.login.modalTitle': 'Antigravity にサインイン',
   'settings.providers.antigravity.login.description': 'Google アカウントでローカルの Antigravity CLI（agy）にサインインします。端末や IDE のサインイン状態と共有されます。',
@@ -4564,6 +4566,9 @@ export const jp: Record<TranslationKey, string> = {
   'chat.retry.retrying': '再試行しています…',
   'chat.fallback.title': 'ネットワーク不調のため非ストリーミングに切替',
   'chat.fallback.detail': '応答は一括で届くため時間がかかることがあります',
+  'chat.antigravityAccountSwitched': 'Antigravity アカウントが切り替わりました（{from} → {to}）。このセッションを再接続しました。',
+  'chat.antigravityAccountReconnected': 'この Antigravity セッションを {account} に再接続しました。',
+  'chat.antigravityAccountReconnectedGeneric': 'この Antigravity セッションを最新のアカウントに再接続しました。',
 
 
   // ─── Tabs ──────────────────────────────────────

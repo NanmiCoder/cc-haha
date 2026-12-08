@@ -2147,6 +2147,8 @@ export const kr: Record<TranslationKey, string> = {
   'settings.providers.antigravity.openComputerUseSettings': 'Computer Use 설정',
   'settings.providers.antigravity.logout': '로그아웃',
   'settings.providers.antigravity.logoutFailed': 'Antigravity CLI 로그아웃에 실패했습니다.',
+  'settings.providers.antigravity.accountTooltip': '현재 로그인된 Antigravity 계정: {account}',
+  'settings.providers.antigravity.accountAdc': 'ADC',
   'settings.providers.antigravity.login.action': '로그인',
   'settings.providers.antigravity.login.modalTitle': 'Antigravity 로그인',
   'settings.providers.antigravity.login.description': 'Google 계정으로 로컬 Antigravity CLI(agy)에 로그인합니다. 터미널 및 IDE 로그인 상태와 공유됩니다.',
@@ -4566,6 +4568,9 @@ export const kr: Record<TranslationKey, string> = {
   'chat.retry.retrying': '지금 다시 시도 중…',
   'chat.fallback.title': '네트워크 불안정으로 비스트리밍 모드로 전환됨',
   'chat.fallback.detail': '응답이 한 번에 도착하므로 시간이 걸릴 수 있습니다',
+  'chat.antigravityAccountSwitched': 'Antigravity 계정이 전환되었습니다 ({from} → {to}). 이 세션을 새 계정으로 다시 연결했습니다.',
+  'chat.antigravityAccountReconnected': '이 Antigravity 세션을 {account} 계정으로 다시 연결했습니다.',
+  'chat.antigravityAccountReconnectedGeneric': '이 Antigravity 세션을 최신 계정으로 다시 연결했습니다.',
 
 
   // ─── Tabs ──────────────────────────────────────

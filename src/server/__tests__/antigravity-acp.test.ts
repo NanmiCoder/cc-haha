@@ -11,10 +11,12 @@ import {
   acpModeToCcHahaPermissionMode,
   ccHahaPermissionModeToAcpMode,
   discoverAntigravity,
+  formatAntigravityAccountLabel,
   getAntigravityDiscoveredCommands,
   getAntigravityStatus,
   openAntigravityAcp,
   parseAntigravitySessionTitle,
+  readLocalAntigravityAuthSnapshot,
   resetAntigravityStatusForTests,
   type AntigravityAcp,
 } from '../services/antigravityAcp.js'
@@ -1109,9 +1111,20 @@ describe('Antigravity ACP server core & integration', () => {
       PATH: process.env.PATH,
       CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR,
       ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
+      CC_HAHA_ANTIGRAVITY_APP_DATA_DIR: process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR,
+      AGY_ADC_AUTH: process.env.AGY_ADC_AUTH,
+      GOOGLE_APPLICATION_CREDENTIALS: process.env.GOOGLE_APPLICATION_CREDENTIALS,
+      GOOGLE_CLOUD_PROJECT: process.env.GOOGLE_CLOUD_PROJECT,
+      GOOGLE_CLOUD_LOCATION: process.env.GOOGLE_CLOUD_LOCATION,
     }
     process.env.CLAUDE_CONFIG_DIR = join(sandboxDir, '.claude')
+    process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR = join(sandboxDir, '.gemini', 'antigravity-cli')
+    delete process.env.AGY_ADC_AUTH
+    delete process.env.GOOGLE_APPLICATION_CREDENTIALS
+    delete process.env.GOOGLE_CLOUD_PROJECT
+    delete process.env.GOOGLE_CLOUD_LOCATION
     await mkdir(process.env.CLAUDE_CONFIG_DIR, { recursive: true })
+    await mkdir(process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR, { recursive: true })
     resetAntigravityStatusForTests()
   })
 
@@ -2220,7 +2233,10 @@ describe('Antigravity ACP server core & integration', () => {
       // #12c steerAntigravitySwarmMember steers mid-turn while responding, returns busy while a permission prompt is pending, and routes + emits session_state_changed when idle
       const busyTurnDoneBefore = received.filter(m => m.type === 'message_complete').length
       send({ type: 'user_message', content: 'hold [slow-turn]' })
-      await waitUntil(() => conversationService.isAntigravityResponding(sessionId))
+      await waitUntil(() =>
+        conversationService.isAntigravityResponding(sessionId) &&
+        received.some(m => m.type === 'content_delta' && typeof m.text === 'string' && m.text.includes('Working...')),
+      )
       const midTurnSteerRes = await conversationService.steerAntigravitySwarmMember({
         teamName: 'agy-swarm-native-session-1',
         nativeSessionId: 'native-session-1',
@@ -6946,6 +6962,380 @@ describe('Antigravity ACP server core & integration', () => {
       saveBrowserUseConfig({ enabled: false })
       invalidateBrowserUseConfigCache()
       await conversationService.stopAllSessionsAndWait(2_000)
+    }
+  }, 25_000)
+
+  test('readLocalAntigravityAuthSnapshot extracts non-secret identity, ignores access-token refreshes, and handles ADC and fingerprint fallbacks', async () => {
+    const appDir = process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR!
+    const tokenFile = join(appDir, 'antigravity-oauth-token')
+
+    // Missing file -> authKey 'none'
+    expect(readLocalAntigravityAuthSnapshot()).toEqual({ authKey: 'none' })
+
+    // Consumer OAuth token with id_token_email
+    await writeFile(tokenFile, JSON.stringify({
+      token: {
+        access_token: 'access-1',
+        token_type: 'Bearer',
+        refresh_token: 'refresh-alice',
+        expiry: '2026-12-07T22:40:00Z',
+      },
+      auth_method: 'consumer',
+      id_token_email: 'alice@example.com',
+      writer_id: 'writer-1',
+    }), 'utf8')
+
+    const snapA1 = readLocalAntigravityAuthSnapshot()
+    expect(snapA1.authKey).toMatch(/^oauth:[0-9a-f]{64}$/)
+    expect(snapA1.account?.email).toBe('alice@example.com')
+    expect(snapA1.account?.authMethod).toBe('consumer')
+    expect(snapA1.account?.fingerprint).toMatch(/^[0-9a-f]{8}$/)
+    expect(JSON.stringify(snapA1)).not.toContain('access-1')
+    expect(JSON.stringify(snapA1)).not.toContain('refresh-alice')
+    expect(formatAntigravityAccountLabel(snapA1.account)).toBe('alice@example.com')
+
+    // Routine access_token / expiry / writer_id refresh for the SAME account keeps identical authKey
+    await writeFile(tokenFile, JSON.stringify({
+      token: {
+        access_token: 'access-2-refreshed',
+        token_type: 'Bearer',
+        refresh_token: 'refresh-alice',
+        expiry: '2026-12-07T23:40:00Z',
+      },
+      auth_method: 'consumer',
+      id_token_email: 'alice@example.com',
+      writer_id: 'writer-2',
+    }), 'utf8')
+    const snapA2 = readLocalAntigravityAuthSnapshot()
+    expect(snapA2.authKey).toBe(snapA1.authKey)
+    expect(snapA2.account).toEqual(snapA1.account)
+
+    // Switching to Account B changes authKey and email
+    await writeFile(tokenFile, JSON.stringify({
+      token: {
+        access_token: 'access-bob',
+        token_type: 'Bearer',
+        refresh_token: 'refresh-bob',
+        expiry: '2026-12-07T23:40:00Z',
+      },
+      auth_method: 'consumer',
+      id_token_email: 'bob@example.com',
+      writer_id: 'writer-3',
+    }), 'utf8')
+    const snapB = readLocalAntigravityAuthSnapshot()
+    expect(snapB.authKey).not.toBe(snapA1.authKey)
+    expect(snapB.account?.email).toBe('bob@example.com')
+
+    // Token without id_token_email falls back to non-secret short fingerprint
+    await writeFile(tokenFile, JSON.stringify({
+      token: { refresh_token: 'refresh-no-email', access_token: 'access-no-email' },
+      auth_method: 'enterprise',
+    }), 'utf8')
+    const snapNoEmail = readLocalAntigravityAuthSnapshot()
+    expect(snapNoEmail.account?.email).toBeUndefined()
+    expect(snapNoEmail.account?.authMethod).toBe('enterprise')
+    expect(snapNoEmail.account?.fingerprint).toMatch(/^[0-9a-f]{8}$/)
+    expect(formatAntigravityAccountLabel(snapNoEmail.account)).toBe(`#${snapNoEmail.account!.fingerprint}`)
+
+    // ADC environment mode with service account JSON
+    const adcFile = join(sandboxDir, 'adc-sa.json')
+    await writeFile(adcFile, JSON.stringify({ client_email: 'ci-bot@my-project.iam.gserviceaccount.com' }), 'utf8')
+    const snapAdc = readLocalAntigravityAuthSnapshot({
+      AGY_ADC_AUTH: '1',
+      GOOGLE_APPLICATION_CREDENTIALS: adcFile,
+      GOOGLE_CLOUD_PROJECT: 'my-project',
+    })
+    expect(snapAdc.authKey).toMatch(/^adc:[0-9a-f]{64}$/)
+    expect(snapAdc.account?.email).toBe('ci-bot@my-project.iam.gserviceaccount.com')
+    expect(snapAdc.account?.authMethod).toBe('adc')
+    expect(formatAntigravityAccountLabel(snapAdc.account)).toBe('ci-bot@my-project.iam.gserviceaccount.com')
+  })
+
+  test('external Antigravity account switch invalidates cached status/tier, tags Account A quota error, and reconnects the same WS session onto Account B', async () => {
+    const appDir = process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR!
+    const tokenFile = join(appDir, 'antigravity-oauth-token')
+    const binDir = join(sandboxDir, 'account-switch-bin')
+    const wireFile = join(sandboxDir, 'account-switch-wire.jsonl')
+    const stateFile = join(sandboxDir, 'account-switch-state.json')
+    const workDir = join(sandboxDir, 'account-switch-work')
+    await mkdir(binDir, { recursive: true })
+    await mkdir(workDir, { recursive: true })
+
+    // Fake agy binary that captures the OAuth token ONCE at process startup (matching real agy acp --process-per-session):
+    // - Account A (alice@example.com): Google AI Pro tier, always returns Individual quota reached on session/prompt
+    // - Account B (bob@example.com): no tier (verifies stale tier from Account A never leaks!), replies with bound email
+    // - No token: returns -32000 Authentication required
+    const fakeScript = String.raw`#!${process.execPath}
+import { appendFileSync, readFileSync } from 'node:fs'
+import { createInterface } from 'node:readline'
+
+const wireFile = ${JSON.stringify(wireFile)}
+const stateFile = ${JSON.stringify(stateFile)}
+const tokenFile = ${JSON.stringify(tokenFile)}
+
+function readTokenEmail() {
+  try {
+    const parsed = JSON.parse(readFileSync(tokenFile, 'utf8'))
+    return typeof parsed?.id_token_email === 'string' ? parsed.id_token_email : null
+  } catch {
+    return null
+  }
+}
+
+function readState() {
+  try { return JSON.parse(readFileSync(stateFile, 'utf8')) } catch { return {} }
+}
+
+// Capture credentials ONCE at process start, just like real agy acp --process-per-session
+const boundEmail = readTokenEmail()
+const send = (frame) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n')
+const log = (entry) => appendFileSync(wireFile, JSON.stringify({ pid: process.pid, boundEmail, ...entry }) + '\n')
+
+for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
+  if (!line.trim()) continue
+  const rpc = JSON.parse(line)
+  log({ method: rpc.method, params: rpc.params })
+  if (rpc.method === 'initialize') {
+    send({
+      id: rpc.id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: 'Antigravity ACP Server', version: '1.5.26' },
+        agentCapabilities: {
+          sessionCapabilities: { resume: {}, close: {} },
+          mcpCapabilities: { http: true },
+          _meta: { antigravity: { tier: true, systemPrompt: { append: true } } },
+        },
+      },
+    })
+    continue
+  }
+  if (rpc.method === 'session/new' || rpc.method === 'session/resume') {
+    if (!boundEmail) {
+      send({ id: rpc.id, error: { code: -32000, message: 'Authentication required' } })
+      continue
+    }
+    const st = readState()
+    if (rpc.method === 'session/resume' && st.rejectResume) {
+      send({ id: rpc.id, error: { code: -32002, message: 'Session belongs to another account' } })
+      continue
+    }
+    const meta = boundEmail === 'alice@example.com'
+      ? { antigravity: { tier: { id: 'pro', name: 'Google AI Pro' } } }
+      : {}
+    send({
+      id: rpc.id,
+      result: {
+        sessionId: rpc.method === 'session/resume' ? rpc.params.sessionId : 'native-acct-switch-1',
+        ...(Object.keys(meta).length ? { _meta: meta } : {}),
+        configOptions: [
+          {
+            id: 'model',
+            category: 'model',
+            type: 'select',
+            currentValue: 'claude-opus-5-5',
+            options: [{ value: 'claude-opus-5-5', name: 'Claude Opus 5.5' }],
+          },
+          {
+            id: 'mode',
+            category: 'mode',
+            type: 'select',
+            currentValue: 'default',
+            options: [{ value: 'default', name: 'Default' }],
+          },
+        ],
+      },
+    })
+    continue
+  }
+  if (rpc.method === 'session/prompt') {
+    if (boundEmail === 'alice@example.com') {
+      send({
+        method: 'session/update',
+        params: {
+          sessionId: rpc.params.sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: {
+              type: 'text',
+              text: '\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h23m51s.\n',
+            },
+          },
+        },
+      })
+      send({ id: rpc.id, result: { stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 0 } } })
+      continue
+    }
+    send({
+      method: 'session/update',
+      params: {
+        sessionId: rpc.params.sessionId,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'Handled by ' + boundEmail },
+        },
+      },
+    })
+    send({ id: rpc.id, result: { stopReason: 'end_turn', usage: { inputTokens: 15, outputTokens: 8 } } })
+    continue
+  }
+  send({ id: rpc.id, result: {} })
+}
+`
+    const agyBin = join(binDir, 'agy')
+    await writeFile(agyBin, fakeScript, 'utf8')
+    await chmod(agyBin, 0o755)
+    await writeFile(stateFile, JSON.stringify({ rejectResume: false }), 'utf8')
+    process.env.PATH = `${binDir}:/usr/bin:/bin`
+
+    // 1. Sign in as Account A (alice@example.com) and discover status
+    await writeFile(tokenFile, JSON.stringify({
+      token: { access_token: 'tok-a1', refresh_token: 'ref-a', expiry: '2026-12-07T23:00:00Z' },
+      auth_method: 'consumer',
+      id_token_email: 'alice@example.com',
+      writer_id: 'w1',
+    }), 'utf8')
+
+    const statusA = await discoverAntigravity()
+    expect(statusA.status).toBe('ready')
+    expect(statusA.tier?.name).toBe('Google AI Pro')
+    expect(statusA.account?.email).toBe('alice@example.com')
+
+    // Routine access_token refresh for Account A must NOT invalidate cached ready status
+    await writeFile(tokenFile, JSON.stringify({
+      token: { access_token: 'tok-a2', refresh_token: 'ref-a', expiry: '2026-12-08T00:00:00Z' },
+      auth_method: 'consumer',
+      id_token_email: 'alice@example.com',
+      writer_id: 'w2',
+    }), 'utf8')
+    expect(getAntigravityStatus().status).toBe('ready')
+    expect(getAntigravityStatus().account?.email).toBe('alice@example.com')
+
+    // 2. Start a real WS session under Account A -> Turn 1 hits Account A's quota error (tagged with alice@example.com)
+    const server = startServer(0, '127.0.0.1')
+    const baseUrl = `http://127.0.0.1:${server.port}`
+    const wsBaseUrl = `ws://127.0.0.1:${server.port}`
+    let ws: WebSocket | undefined
+    try {
+      const createRes = await fetch(`${baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          workDir,
+          providerId: ANTIGRAVITY_PROVIDER_ID,
+          modelId: 'claude-opus-5-5',
+          permissionMode: 'default',
+        }),
+      })
+      expect(createRes.status).toBe(201)
+      const { sessionId } = await createRes.json() as { sessionId: string }
+
+      const received: ServerMessage[] = []
+      ws = new WebSocket(`${wsBaseUrl}/ws/${sessionId}`)
+      await new Promise<void>((resolve, reject) => {
+        ws!.onopen = () => resolve()
+        ws!.onerror = () => reject(new Error('WS failed to connect'))
+      })
+      ws.onmessage = (event) => {
+        received.push(JSON.parse(String(event.data)) as ServerMessage)
+      }
+      const send = (msg: ClientMessage) => ws!.send(JSON.stringify(msg))
+
+      send({ type: 'user_message', content: 'Turn 1 under Account A' })
+      await waitUntil(() => received.some(m => m.type === 'message_complete'))
+
+      const quotaErr = received.find(m => m.type === 'error' && m.code === 'ANTIGRAVITY_TURN_FAILED')
+      expect(quotaErr).toBeDefined()
+      expect((quotaErr as { message?: string }).message).toContain('Individual quota reached')
+      expect((quotaErr as { message?: string }).message).toContain('Account: alice@example.com')
+      expect(conversationService.needsAntigravityAccountRestart(sessionId)).toBe(false)
+
+      // Routine access_token refresh for Account A must NOT request a session restart
+      await writeFile(tokenFile, JSON.stringify({
+        token: { access_token: 'tok-a3', refresh_token: 'ref-a', expiry: '2026-12-08T01:00:00Z' },
+        auth_method: 'consumer',
+        id_token_email: 'alice@example.com',
+        writer_id: 'w3',
+      }), 'utf8')
+      expect(conversationService.needsAntigravityAccountRestart(sessionId)).toBe(false)
+
+      // 3. Externally switch to Account B (bob@example.com)
+      await writeFile(tokenFile, JSON.stringify({
+        token: { access_token: 'tok-b1', refresh_token: 'ref-b', expiry: '2026-12-08T02:00:00Z' },
+        auth_method: 'consumer',
+        id_token_email: 'bob@example.com',
+        writer_id: 'w4',
+      }), 'utf8')
+
+      // Status cache invalidates immediately and exposes Account B without Account A's stale tier
+      const afterSwitchCached = getAntigravityStatus()
+      expect(afterSwitchCached.status).toBe('unchecked')
+      expect(afterSwitchCached.tier).toBeUndefined()
+      expect(afterSwitchCached.account?.email).toBe('bob@example.com')
+
+      // Refresh status probes Account B and does NOT carry over Account A's Google AI Pro tier
+      const statusB = await discoverAntigravity({ force: true })
+      expect(statusB.status).toBe('ready')
+      expect(statusB.account?.email).toBe('bob@example.com')
+      expect(statusB.tier).toBeUndefined()
+
+      // Running idle session detects the account switch
+      expect(conversationService.needsAntigravityAccountRestart(sessionId)).toBe(true)
+
+      // 4. Send Turn 2 in the SAME session -> reconnects via session/resume under Account B!
+      const completesBeforeTurn2 = received.filter(m => m.type === 'message_complete').length
+      send({ type: 'user_message', content: 'Turn 2 under Account B' })
+      await waitUntil(() => received.filter(m => m.type === 'message_complete').length > completesBeforeTurn2)
+
+      expect(conversationService.needsAntigravityAccountRestart(sessionId)).toBe(false)
+      expect(conversationService.getAntigravitySessionAccount(sessionId)?.email).toBe('bob@example.com')
+
+      const switchNotice = received.find(
+        m => m.type === 'system_notification' && m.subtype === 'antigravity_account_switched',
+      ) as { data?: { previousAccount?: string; currentAccount?: string } } | undefined
+      expect(switchNotice?.data).toEqual({
+        previousAccount: 'alice@example.com',
+        currentAccount: 'bob@example.com',
+      })
+
+      const assistantReplies = received
+        .filter(m => m.type === 'content_delta' && typeof m.text === 'string')
+        .map(m => (m as { text: string }).text)
+        .join('')
+      expect(assistantReplies).toContain('Handled by bob@example.com')
+
+      const wireLines = (await readFile(wireFile, 'utf8'))
+        .trim()
+        .split('\n')
+        .map(line => JSON.parse(line) as { pid: number; boundEmail: string | null; method: string })
+      const turn1Prompt = wireLines.find(entry => entry.method === 'session/prompt' && entry.boundEmail === 'alice@example.com')
+      const turn2Resume = wireLines.find(entry => entry.method === 'session/resume' && entry.boundEmail === 'bob@example.com')
+      const turn2Prompt = wireLines.find(entry => entry.method === 'session/prompt' && entry.boundEmail === 'bob@example.com')
+      expect(turn1Prompt).toBeDefined()
+      expect(turn2Resume).toBeDefined()
+      expect(turn2Prompt).toBeDefined()
+      expect(turn2Prompt!.pid).not.toBe(turn1Prompt!.pid)
+
+      // 5. Switch to Account C when CLI rejects cross-account session/resume -> clear actionable error naming the switch
+      await writeFile(stateFile, JSON.stringify({ rejectResume: true }), 'utf8')
+      await writeFile(tokenFile, JSON.stringify({
+        token: { access_token: 'tok-c1', refresh_token: 'ref-c', expiry: '2026-12-08T03:00:00Z' },
+        auth_method: 'consumer',
+        id_token_email: 'carol@example.com',
+        writer_id: 'w5',
+      }), 'utf8')
+      expect(conversationService.needsAntigravityAccountRestart(sessionId)).toBe(true)
+
+      send({ type: 'user_message', content: 'Turn 3 with rejected resume' })
+      await waitUntil(() => received.some(m => m.type === 'error' && m.code === 'ANTIGRAVITY_RESUME_FAILED'))
+      const resumeErr = received.find(m => m.type === 'error' && m.code === 'ANTIGRAVITY_RESUME_FAILED') as { message?: string }
+      expect(resumeErr.message).toContain('bob@example.com')
+      expect(resumeErr.message).toContain('carol@example.com')
+      expect(resumeErr.message).toContain('Start a new chat')
+    } finally {
+      ws?.close()
+      await conversationService.stopAllSessionsAndWait(2_000)
+      server.stop(true)
     }
   }, 25_000)
 })

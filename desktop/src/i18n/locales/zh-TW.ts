@@ -2144,6 +2144,8 @@ export const zh: Record<TranslationKey, string> = {
   'settings.providers.antigravity.openComputerUseSettings': '前往操作電腦設定',
   'settings.providers.antigravity.logout': '登出',
   'settings.providers.antigravity.logoutFailed': '登出 Antigravity CLI 失敗。',
+  'settings.providers.antigravity.accountTooltip': '目前登入的 Antigravity 帳號：{account}',
+  'settings.providers.antigravity.accountAdc': 'ADC 憑證',
   'settings.providers.antigravity.login.action': '登入',
   'settings.providers.antigravity.login.modalTitle': '登入 Antigravity',
   'settings.providers.antigravity.login.description': '透過 Google 帳號直接登入本機 Antigravity CLI（agy），與本機終端機和 IDE 共用登入狀態。',
@@ -4563,6 +4565,9 @@ export const zh: Record<TranslationKey, string> = {
   'chat.retry.retrying': '正在重試…',
   'chat.fallback.title': '網路波動，已切換為非串流請求',
   'chat.fallback.detail': '回應將一次性返回，可能需要較長時間',
+  'chat.antigravityAccountSwitched': 'Antigravity 帳號已切換（{from} → {to}），目前工作階段已重新連線至新帳號。',
+  'chat.antigravityAccountReconnected': '目前 Antigravity 工作階段已重新連線至帳號 {account}。',
+  'chat.antigravityAccountReconnectedGeneric': '目前 Antigravity 工作階段已重新連線至最新帳號。',
 
 
   // ─── Tabs ──────────────────────────────────────

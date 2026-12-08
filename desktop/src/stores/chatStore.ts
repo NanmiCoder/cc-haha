@@ -7028,6 +7028,23 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             useSessionStore.getState().updateSessionWorkDir(sessionId, cwd)
           }
         }
+        if (msg.subtype === 'antigravity_account_switched') {
+          const data = msg.data as { previousAccount?: unknown; currentAccount?: unknown } | undefined
+          const previousAccount = typeof data?.previousAccount === 'string' && data.previousAccount.trim()
+            ? data.previousAccount.trim()
+            : undefined
+          const currentAccount = typeof data?.currentAccount === 'string' && data.currentAccount.trim()
+            ? data.currentAccount.trim()
+            : undefined
+          const toastMessage = previousAccount && currentAccount && previousAccount !== currentAccount
+            ? t('chat.antigravityAccountSwitched', { from: previousAccount, to: currentAccount })
+            : currentAccount
+              ? t('chat.antigravityAccountReconnected', { account: currentAccount })
+              : t('chat.antigravityAccountReconnectedGeneric')
+          useUIStore.getState().addToast({ type: 'info', message: toastMessage })
+          void useProviderStore.getState().syncExternalChanges?.()
+          break
+        }
         if (msg.subtype === 'fast_mode_status') {
           const data = msg.data as { fastModeState?: unknown; reason?: unknown } | undefined
           if (data?.reason === 'org_disabled' || data?.reason === 'overage_rejected') {

@@ -177,7 +177,8 @@ export async function handleProvidersApi(
       const subAction = segments[4]
       if (action === 'discover' && segments.length === 4) {
         if (req.method !== 'POST') throw methodNotAllowed(req.method)
-        return Response.json({ antigravity: await discoverAntigravity() })
+        const force = url.searchParams.get('force') === '1'
+        return Response.json({ antigravity: await discoverAntigravity(force ? { force: true } : undefined) })
       }
       if (action === 'update-check' && segments.length === 4) {
         if (req.method !== 'GET') throw methodNotAllowed(req.method)
