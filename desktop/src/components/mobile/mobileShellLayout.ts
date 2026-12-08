@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { isTouchH5Document } from '../../lib/touchH5'
 
 /**
  * Which shell the app draws.
@@ -7,9 +8,9 @@ import { useEffect, useState } from 'react'
  * - `phone`: anything narrower than a tablet outside Electron. One page at a
  *   time, a stack you go back through.
  * - `tablet`: a browser at least a tablet wide whose primary pointer is touch
- *   (iPad, Android tablets). A laptop with a touch screen still has a mouse or
- *   trackpad as its primary pointer and keeps the desktop app; its touch
- *   styling comes from `data-touch-h5` (touchH5.ts), not from the layout.
+ *   (iPad, Android tablets, or a legacy touch-H5 fallback). A laptop with a
+ *   touch screen still has a fine mouse or trackpad as its primary pointer and
+ *   keeps the desktop app and desktop controls.
  */
 export type MobileShellLayout = 'desktop' | 'phone' | 'tablet'
 
@@ -60,5 +61,9 @@ export function useMobileShellLayout(desktopRuntime: boolean): MobileShellLayout
     return () => query.removeEventListener?.('change', update)
   }, [])
 
-  return resolveMobileShellLayout({ desktopRuntime, coarsePointer: matchesCoarsePointer(), narrow })
+  return resolveMobileShellLayout({
+    desktopRuntime,
+    coarsePointer: matchesCoarsePointer() || isTouchH5Document(),
+    narrow,
+  })
 }

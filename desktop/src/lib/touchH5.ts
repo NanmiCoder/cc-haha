@@ -29,6 +29,8 @@ export type TouchH5Environment = {
   hasDesktopHost: boolean
   /** Primary pointer is coarse (touch) — phones/tablets, not touch laptops. */
   coarsePointer: boolean
+  /** Primary pointer is fine (mouse/trackpad) — desktops and touch laptops. */
+  finePointer: boolean
   maxTouchPoints: number
   userAgent: string
   platform: string
@@ -39,15 +41,21 @@ type WindowLike = Window & typeof globalThis
 export function detectTouchH5Environment(win: WindowLike = window): TouchH5Environment {
   const nav = win.navigator
   let coarsePointer = false
+  let finePointer = false
   try {
-    coarsePointer = typeof win.matchMedia === 'function' && win.matchMedia('(pointer: coarse)').matches
+    if (typeof win.matchMedia === 'function') {
+      coarsePointer = win.matchMedia('(pointer: coarse)').matches
+      finePointer = win.matchMedia('(pointer: fine)').matches
+    }
   } catch {
     coarsePointer = false
+    finePointer = false
   }
 
   return {
     hasDesktopHost: !!win.desktopHost,
     coarsePointer,
+    finePointer,
     maxTouchPoints: typeof nav?.maxTouchPoints === 'number' ? nav.maxTouchPoints : 0,
     userAgent: nav?.userAgent ?? '',
     platform: nav?.platform ?? '',
@@ -56,7 +64,9 @@ export function detectTouchH5Environment(win: WindowLike = window): TouchH5Envir
 
 export function isTouchH5Environment(env: TouchH5Environment): boolean {
   if (env.hasDesktopHost) return false
-  return env.coarsePointer || env.maxTouchPoints > 0
+  if (env.coarsePointer) return true
+  if (env.finePointer) return false
+  return env.maxTouchPoints > 0
 }
 
 /** iPadOS 13+ masquerades as macOS; the touch-point count gives it away. */
