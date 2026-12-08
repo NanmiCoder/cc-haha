@@ -4,6 +4,7 @@ import { areStorageWritesFrozen } from './storageMaintenance'
 import type { App, BrowserWindow, BrowserWindowConstructorOptions, Display } from 'electron'
 
 export const WINDOW_STATE_FILE = 'window-state.json'
+export const WORKSPACE_WINDOW_STATE_FILE = 'workspace-window-state.json'
 export const DEFAULT_WINDOW_WIDTH = 1280
 export const DEFAULT_WINDOW_HEIGHT = 820
 export const MIN_WINDOW_WIDTH = 960
@@ -35,6 +36,32 @@ export type WindowChromeOptions = Pick<
 export function windowStatePath(app: App, env: NodeJS.ProcessEnv = process.env): string {
   return path.join(env.CLAUDE_CONFIG_DIR || path.join(app.getPath('home'), '.claude'), WINDOW_STATE_FILE)
 }
+
+/**
+ * Where workspace windows persist their frames. The file holds one entry per
+ * window kind so a local window and a remote window never overwrite each other's
+ * position and size.
+ */
+export function workspaceWindowStatePath(app: App, env: NodeJS.ProcessEnv = process.env): string {
+  return path.join(
+    env.CLAUDE_CONFIG_DIR || path.join(app.getPath('home'), '.claude'),
+    WORKSPACE_WINDOW_STATE_FILE,
+  )
+}
+
+export type WorkspaceWindowStateKind =
+  | { mode: 'local' }
+  | { mode: 'remote'; profileId: string }
+
+/**
+ * The key a workspace window persists under: `local` for the single local
+ * window, `remote:<profileId>` for each remote window.
+ */
+export function workspaceWindowStateKey(kind: WorkspaceWindowStateKind): string {
+  return kind.mode === 'local' ? 'local' : `remote:${kind.profileId}`
+}
+
+export type StoredWorkspaceWindowStates = Record<string, StoredWindowState>
 
 export function isPersistableWindowState(state: StoredWindowState): boolean {
   return Number.isFinite(state.x)
@@ -238,6 +265,84 @@ export function saveWindowState(app: App, window: BrowserWindow) {
   if (state) writeWindowState(app, state)
 }
 
+const failedWorkspaceWindowStateWritePaths = new Set<string>()
+
+function readWorkspaceWindowStates(
+  app: App,
+  env: NodeJS.ProcessEnv,
+): StoredWorkspaceWindowStates {
+  const statePath = workspaceWindowStatePath(app, env)
+  if (!existsSync(statePath)) return {}
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(statePath, 'utf-8'))
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return {}
+    const states: StoredWorkspaceWindowStates = {}
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (isPersistableWindowState(value as StoredWindowState)) {
+        states[key] = value as StoredWindowState
+      }
+    }
+    return states
+  } catch (error) {
+    console.error(`[desktop] failed to read workspace window state ${statePath}:`, error)
+    return {}
+  }
+}
+
+/**
+ * Reads only this window kind's frame. Every other kind's entry is left alone,
+ * so restoring one kind can never drop or move another.
+ */
+export function readWorkspaceWindowState(
+  app: App,
+  kind: WorkspaceWindowStateKind,
+  displays: Array<Pick<Display, 'bounds' | 'workArea'>>,
+  env: NodeJS.ProcessEnv = process.env,
+  platform = process.platform,
+): StoredWindowState | null {
+  const state = readWorkspaceWindowStates(app, env)[workspaceWindowStateKey(kind)]
+  if (!state) return null
+  if (!isWindowStateVisibleOnAnyDisplay(state, displays)) return null
+  return platform === 'darwin'
+    ? clampWindowStateToVisibleWorkArea(state, displays)
+    : state
+}
+
+/** Merges this window kind's frame into the file, preserving every other kind. */
+export function writeWorkspaceWindowState(
+  app: App,
+  kind: WorkspaceWindowStateKind,
+  state: StoredWindowState,
+  env: NodeJS.ProcessEnv = process.env,
+) {
+  if (areStorageWritesFrozen() || !isPersistableWindowState(state)) return
+  const statePath = workspaceWindowStatePath(app, env)
+  try {
+    const next = {
+      ...readWorkspaceWindowStates(app, env),
+      [workspaceWindowStateKey(kind)]: state,
+    }
+    mkdirSync(path.dirname(statePath), { recursive: true })
+    writeFileSync(statePath, `${JSON.stringify(next, null, 2)}\n`)
+    failedWorkspaceWindowStateWritePaths.delete(statePath)
+  } catch (error) {
+    if (!failedWorkspaceWindowStateWritePaths.has(statePath)) {
+      failedWorkspaceWindowStateWritePaths.add(statePath)
+      console.error(`[desktop] failed to write workspace window state ${statePath}:`, error)
+    }
+  }
+}
+
+export function saveWorkspaceWindowState(
+  app: App,
+  window: BrowserWindow,
+  kind: WorkspaceWindowStateKind,
+  env: NodeJS.ProcessEnv = process.env,
+) {
+  const state = captureWindowState(window)
+  if (state) writeWorkspaceWindowState(app, kind, state, env)
+}
+
 export function hideWindowSafely(window: BrowserWindow, afterHide?: () => void) {
   if (!window.isFullScreen()) {
     window.hide()
@@ -331,4 +436,36 @@ export function installWindowLifecycle({
 
   window.on('move', () => saveWindowState(app, window))
   window.on('resize', () => saveWindowState(app, window))
+}
+
+/**
+ * The workspace-window variant: a native close hides the window and keeps its
+ * connection, and every frame change persists under this window's own kind so
+ * kinds never overwrite each other.
+ */
+export function installWorkspaceWindowLifecycle({
+  app,
+  window,
+  kind,
+  shouldQuit,
+  onCloseRequest,
+  env = process.env,
+}: {
+  app: App
+  window: BrowserWindow
+  kind: WorkspaceWindowStateKind
+  shouldQuit: () => boolean
+  onCloseRequest?: () => void
+  env?: NodeJS.ProcessEnv
+}) {
+  window.on('close', (event) => {
+    saveWorkspaceWindowState(app, window, kind, env)
+    if (shouldQuit()) return
+    event.preventDefault()
+    onCloseRequest?.()
+    hideWindowSafely(window)
+  })
+
+  window.on('move', () => saveWorkspaceWindowState(app, window, kind, env))
+  window.on('resize', () => saveWorkspaceWindowState(app, window, kind, env))
 }

@@ -9,12 +9,19 @@ import type {
   DesktopLaunchAtLoginOptions,
   DesktopPublicAccessConfiguration,
   DesktopPublicAccessStatus,
+  LocalRuntimeBusyState,
   ServerConnectionTestInput,
   ServerPairingClaimInput,
   ServerProfileSaveInput,
   ServerProfilesState,
   ServerSwitchOptions,
   ServerSwitchResult,
+  ServerWindowBusyPolicy,
+  ServerWindowConnection,
+  ServerWindowLocator,
+  ServerWindowOpenResult,
+  ServerWindowSnapshot,
+  ServerWindowStateChange,
 } from '../src/lib/desktopHost/types'
 import { LOCAL_SERVER_PROFILE_ID } from '../src/lib/desktopHost/serverProfileConfiguration'
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, nativeTheme, Notification, powerMonitor, powerSaveBlocker, safeStorage, screen, session, systemPreferences, WebContentsView, webContents } from 'electron'
@@ -115,7 +122,6 @@ import { createIdlePowerHost, installIdlePowerLifecycle } from './services/idleP
 import { installPreventSleepLifecycle, PreventSleepService, readPreventSleepActivity } from './services/preventSleep'
 import { applyLaunchAtLoginSettings, readLaunchAtLoginStatus, relaunchArgsWithoutHidden, shouldStartHiddenAtLogin } from './services/launchAtLogin'
 import { writeWindowSmokeSnapshot } from './services/windowSmoke'
-import { loadAndRevealMainWindow } from './services/windowStartup'
 import {
   PetWindowController,
   readPetWindowPosition,
@@ -146,11 +152,10 @@ import {
 import {
   installFullScreenKey,
   installMacosWindowButtonsSync,
-  installWindowLifecycle,
-  readWindowState,
+  installWorkspaceWindowLifecycle,
+  readWorkspaceWindowState,
   refreshWindowsDragHitTest,
-  restoreWindowMaximized,
-  saveWindowState,
+  saveWorkspaceWindowState,
   showMainWindow,
   syncMacosWindowButtons,
   windowChromeOptionsForPlatform,
@@ -158,9 +163,24 @@ import {
   MIN_WINDOW_HEIGHT,
   MIN_WINDOW_WIDTH,
 } from './services/windows'
+import {
+  ServerWindowRegistry,
+  type ServerWindowHandle,
+  type ServerWindowSnapshot as RegistryWindowSnapshot,
+  type ServerWindowStateChange as RegistryWindowStateChange,
+} from './services/serverWindowRegistry'
 
 let mainWindow: BrowserWindow | null = null
 let themeDiyWindow: BrowserWindow | null = null
+/**
+ * Every live workspace window, keyed by the registry's own locator key. The
+ * registry owns window bookkeeping; this map only lets the host find a native
+ * window again when it has to send it something.
+ */
+const workspaceWindows = new Map<string, BrowserWindow>()
+let serverWindowRegistry: ServerWindowRegistry | null = null
+/** The workspace window the user last focused; the tray and second launch come back to it. */
+let lastFocusedWorkspaceWindowKey: string | null = null
 let setNotificationBadge: ReturnType<typeof createNotificationBadge> | undefined
 let serverRuntime: ElectronServerRuntime | null = null
 let serverProfileManager: ServerProfileManager | null = null
@@ -178,6 +198,7 @@ let previewService: ElectronPreviewService | null = null
 let workspaceBrowserService: ElectronWorkspaceBrowserService | null = null
 let browserUseBridge: ElectronBrowserBridge | null = null
 let workspaceBrowserSessionConfigured = false
+let workspaceRendererSessionConfigured = false
 let petWindowController: PetWindowController | null = null
 let usageWidgetWindowController: UsageWidgetWindowController | null = null
 let usageMenuBarTrayController: TrayController | null = null
@@ -185,7 +206,6 @@ let isQuitting = false
 let quitCleanupStarted = false
 let quitCleanupFinished = false
 let initialHiddenLaunchConsumed = false
-let mainWindowRevealed = false
 let trayController: TrayController | null = null
 
 function relaunchApp() {
@@ -201,15 +221,15 @@ async function getIdlePowerService(): Promise<IdlePowerService> {
     locale: () => readLocalePreference(app) ?? resolveSupportedLocale(app.getPreferredSystemLanguages()),
     readActivity: signal => {
       if (isQuitting || dataMigration?.running || areStorageWritesFrozen()) throw new Error('Desktop is unavailable')
-      return readIdlePowerActivity(resolveMainRendererServerAccess(), signal)
+      return readIdlePowerActivity(resolveLocalServerAccess(), signal)
     },
     onChange: state => {
-      const window = mainWindow
-      if (isQuitting || !window || window.isDestroyed()) return
-      const contents = window.webContents
+      if (isQuitting) return
       // WebContents is destroyed before its owning window during shutdown.
       // stop() still emits so live renderers can clear a cancelled countdown.
-      if (!contents.isDestroyed()) contents.send(ELECTRON_EVENT_CHANNELS.powerIdleActionState, state)
+      for (const window of liveWorkspaceWindows()) {
+        window.webContents.send(ELECTRON_EVENT_CHANNELS.powerIdleActionState, state)
+      }
     },
   }).then(service => { idlePowerService = service; return service }).catch(error => { idlePowerInitialization = null; throw error })
   const service = await idlePowerInitialization
@@ -220,7 +240,7 @@ async function getIdlePowerService(): Promise<IdlePowerService> {
 }
 const preventSleepService = new PreventSleepService({
   blocker: powerSaveBlocker,
-  readActivity: signal => readPreventSleepActivity(resolveMainRendererServerAccess(), signal),
+  readActivity: signal => readPreventSleepActivity(resolveLocalServerAccess(), signal),
   onError: () => console.warn('[desktop] failed to refresh prevent-sleep activity'),
   beforeIdleRelease: () => idlePowerService?.prepareIdleHandoff(),
 })
@@ -388,6 +408,45 @@ function currentServerProfilesState(): ServerProfilesState {
   return getServerProfileManager().getState(isLocalSidecarRunning())
 }
 
+function workspaceWindowKey(locator: ServerWindowLocator): string {
+  return locator.mode === 'local' ? 'local' : `remote:${locator.profileId}`
+}
+
+function locatorFromWorkspaceWindowKey(key: string): ServerWindowLocator {
+  return key === 'local'
+    ? { mode: 'local' }
+    : { mode: 'remote', profileId: key.slice('remote:'.length) }
+}
+
+function liveWorkspaceWindows(): BrowserWindow[] {
+  const windows: BrowserWindow[] = []
+  for (const window of workspaceWindows.values()) {
+    if (window.isDestroyed() || window.webContents.isDestroyed()) continue
+    windows.push(window)
+  }
+  return windows
+}
+
+/** Sends an event to every workspace window, since each one resolves its own connection. */
+function broadcastToWorkspaceWindows(channel: string, payload?: unknown) {
+  for (const window of liveWorkspaceWindows()) {
+    window.webContents.send(channel, payload)
+  }
+}
+
+/** The workspace window the user last focused, falling back to any live one. */
+function lastFocusedWorkspaceWindow(): BrowserWindow | null {
+  if (lastFocusedWorkspaceWindowKey) {
+    const last = workspaceWindows.get(lastFocusedWorkspaceWindowKey)
+    if (last && !last.isDestroyed()) return last
+  }
+  return liveWorkspaceWindows()[0] ?? null
+}
+
+function focusLastWorkspaceWindow() {
+  showMainWindow(lastFocusedWorkspaceWindow(), app)
+}
+
 function broadcastServerProfileChanged() {
   if (isQuitting) return
   let state: ServerProfilesState
@@ -396,10 +455,7 @@ function broadcastServerProfileChanged() {
   } catch {
     return
   }
-  if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) {
-    return
-  }
-  mainWindow.webContents.send(ELECTRON_EVENT_CHANNELS.serverProfileChanged, state)
+  broadcastToWorkspaceWindows(ELECTRON_EVENT_CHANNELS.serverProfileChanged, state)
 }
 
 async function handleSwitchServerProfile(options: ServerSwitchOptions): Promise<ServerSwitchResult> {
@@ -458,31 +514,35 @@ async function handleSwitchServerProfile(options: ServerSwitchOptions): Promise<
   manager.setActiveProfileId(targetId)
   const state = manager.getState(isLocalSidecarRunning())
   broadcastServerProfileChanged()
-
-  // If onHeadersReceived applied a tight CSP before this plaintext HTTP remote
-  // profile existed, reload the main window so the refreshed CSP header includes
-  // the newly activated remote server origin immediately.
-  if (appliedMainRendererCspHttpOrigins) {
-    try {
-      const parsed = new URL(remote.serverUrl)
-      const isLoopback = parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '[::1]'
-      if (parsed.protocol === 'http:' && !isLoopback && !appliedMainRendererCspHttpOrigins.has(parsed.origin)) {
-        setImmediate(() => {
-          if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
-            mainWindow.webContents.reload()
-          }
-        })
-      }
-    } catch {
-      // Ignore malformed URLs (already validated on save)
-    }
-  }
+  reloadWorkspaceWindowsMissingRemoteOrigin(remote.serverUrl)
 
   return {
     status: 'switched',
     state,
     serverUrl: remote.serverUrl,
     authToken: remote.token,
+  }
+}
+
+/**
+ * A document already loaded under a tighter CSP cannot reach a remote origin
+ * that only became allowed afterwards, so the windows that were open before
+ * have to reload once the union grows.
+ */
+function reloadWorkspaceWindowsMissingRemoteOrigin(serverUrl: string) {
+  if (!appliedMainRendererCspHttpOrigins) return
+  try {
+    const parsed = new URL(serverUrl)
+    const isLoopback = parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '[::1]'
+    if (parsed.protocol !== 'http:' || isLoopback) return
+    if (appliedMainRendererCspHttpOrigins.has(parsed.origin)) return
+    setImmediate(() => {
+      for (const window of liveWorkspaceWindows()) {
+        window.webContents.reload()
+      }
+    })
+  } catch {
+    // Ignore malformed URLs (already validated on save)
   }
 }
 
@@ -536,7 +596,10 @@ function getDataMigration() {
     preview: () => getServerRuntime().getMigrationPreview(),
     async quiesce() {
       await Promise.allSettled([...hostOperations])
-      if (mainWindow && !mainWindow.isDestroyed()) saveWindowState(app, mainWindow)
+      for (const [key, window] of workspaceWindows) {
+        if (window.isDestroyed()) continue
+        saveWorkspaceWindowState(app, window, locatorFromWorkspaceWindowKey(key))
+      }
       petWindowController?.dispose()
       petWindowController = null
       usageWidgetWindowController?.dispose()
@@ -630,10 +693,7 @@ function getPublicAccessManager() {
 
 function broadcastHostTunnelStatus(status: DesktopHostTunnelStatus) {
   if (isQuitting) return
-  if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) {
-    return
-  }
-  mainWindow.webContents.send(ELECTRON_EVENT_CHANNELS.hostTunnelStatusChanged, status)
+  broadcastToWorkspaceWindows(ELECTRON_EVENT_CHANNELS.hostTunnelStatusChanged, status)
 }
 
 function getHostTunnelManager(): HostTunnelManager {
@@ -662,19 +722,20 @@ function getHostTunnelManager(): HostTunnelManager {
   return hostTunnelManager
 }
 
-function resolveRemoteRendererServerAccess(): PreviewLocalAccess | null {
-  const manager = getServerProfileManager()
-  if (manager.getActiveMode() !== 'remote') return null
-  const remote = manager.getActiveRemoteConnection()
-  return remote && remote.token
-    ? { serverUrl: remote.serverUrl, token: remote.token }
+/**
+ * The local connection, for the auxiliary windows and the idle/prevent-sleep
+ * probes that are pinned to the local environment. It never reads the process
+ * wide active profile, so a remote window cannot pull it into its own traffic.
+ */
+function resolveLocalServerAccess(): PreviewLocalAccess | null {
+  const runtime = getServerRuntime()
+  const serverUrl = runtime.getActiveServerUrl()
+  return serverUrl
+    ? { serverUrl, token: runtime.getLocalAccessToken() }
     : null
 }
 
 function resolvePetServerAccess(): PreviewLocalAccess | null {
-  if (getServerProfileManager().getActiveMode() === 'remote') {
-    return resolveRemoteRendererServerAccess()
-  }
   const runtime = getServerRuntime()
   const serverUrl = runtime.getActiveServerUrl()
   return serverUrl
@@ -683,9 +744,6 @@ function resolvePetServerAccess(): PreviewLocalAccess | null {
 }
 
 function resolveUsageWidgetServerAccess(): PreviewLocalAccess | null {
-  if (getServerProfileManager().getActiveMode() === 'remote') {
-    return resolveRemoteRendererServerAccess()
-  }
   const runtime = getServerRuntime()
   const serverUrl = runtime.getActiveServerUrl()
   return serverUrl
@@ -693,15 +751,25 @@ function resolveUsageWidgetServerAccess(): PreviewLocalAccess | null {
     : null
 }
 
-function resolveMainRendererServerAccess(): PreviewLocalAccess | null {
-  if (getServerProfileManager().getActiveMode() === 'remote') {
-    return resolveRemoteRendererServerAccess()
+/**
+ * Resolves the connection of the workspace window that owns a request, from
+ * the registry entry bound to it. A request whose sender is not a registered
+ * workspace window gets no token at all, so one window can never authenticate
+ * against another window's server.
+ */
+function resolveWorkspaceWindowServerAccess(
+  details: { webContentsId?: number },
+): PreviewLocalAccess | null {
+  if (details.webContentsId === undefined) return null
+  for (const [key, window] of workspaceWindows) {
+    if (window.isDestroyed() || window.webContents.isDestroyed()) continue
+    if (window.webContents.id !== details.webContentsId) continue
+    const connection = getServerWindowRegistry().getConnection(locatorFromWorkspaceWindowKey(key))
+    return connection?.serverUrl && connection.authToken
+      ? { serverUrl: connection.serverUrl, token: connection.authToken }
+      : null
   }
-  const runtime = getServerRuntime()
-  const serverUrl = runtime.getActiveServerUrl()
-  return serverUrl
-    ? { serverUrl, token: runtime.getLocalAccessToken() }
-    : null
+  return null
 }
 
 function getUpdaterService() {
@@ -994,6 +1062,28 @@ function currentWindow(event: Electron.IpcMainInvokeEvent) {
   return window
 }
 
+/**
+ * The registry locator of the workspace window that sent an IPC call. Auxiliary
+ * windows (pet, usage widget, Theme DIY) and any window the registry does not
+ * hold are rejected, so a window can only ever act on its own connection.
+ */
+function requireWorkspaceWindowLocator(event: Electron.IpcMainInvokeEvent): ServerWindowLocator {
+  const locator = workspaceWindowLocatorFor(event)
+  if (!locator) throw new Error('Window-level server connections require a workspace window')
+  return locator
+}
+
+/** The same lookup without the rejection, for callers that fall back to local. */
+function workspaceWindowLocatorFor(event: Electron.IpcMainInvokeEvent): ServerWindowLocator | null {
+  const senderWindow = BrowserWindow.fromWebContents(event.sender)
+  if (!senderWindow || event.senderFrame !== event.sender.mainFrame) return null
+  for (const [key, window] of workspaceWindows) {
+    if (window !== senderWindow || window.isDestroyed()) continue
+    return locatorFromWorkspaceWindowKey(key)
+  }
+  return null
+}
+
 function registerHandler<T>(
   channel: ElectronIpcChannel,
   handler: (event: Electron.IpcMainInvokeEvent, payload: unknown) => T | Promise<T>,
@@ -1003,6 +1093,9 @@ function registerHandler<T>(
       throw new Error(`Invalid Electron IPC payload for ${channel}`)
     }
     const senderWindow = BrowserWindow.fromWebContents(event.sender)
+    if (channel.startsWith('desktop:server-windows:') && event.senderFrame !== event.sender.mainFrame) {
+      throw new Error('Window-level server connections require a workspace window frame')
+    }
     if (channel.startsWith('desktop:power:') && (senderWindow !== mainWindow || event.senderFrame !== event.sender.mainFrame || isQuitting)) {
       throw new Error('Power settings require the main desktop window')
     }
@@ -1142,6 +1235,36 @@ function registerIpcHandlers() {
     broadcastServerProfileChanged()
     return state
   })
+  registerHandler(ELECTRON_IPC_CHANNELS.serverWindowsOpen, async (_event, payload) => {
+    const { locator } = payload as { locator: ServerWindowLocator }
+    const snapshot = await openWorkspaceWindow(locator)
+    broadcastServerProfileChanged()
+    return snapshot
+  })
+  registerHandler(ELECTRON_IPC_CHANNELS.serverWindowsGetOwnConnection, (event) => {
+    const locator = requireWorkspaceWindowLocator(event)
+    const connection = getServerWindowRegistry().getConnection(locator)
+    return connection
+      ? {
+          mode: connection.mode,
+          profileId: connection.profileId,
+          serverUrl: connection.serverUrl,
+          authToken: connection.authToken,
+        }
+      : null
+  })
+  registerHandler(ELECTRON_IPC_CHANNELS.serverWindowsSwitchOwnConnection, async (event, payload) => {
+    const locator = requireWorkspaceWindowLocator(event)
+    const { profileId, busyPolicy } = payload as {
+      profileId: string
+      busyPolicy?: ServerWindowBusyPolicy
+    }
+    const result = await switchOwnWindowConnection(locator, profileId, busyPolicy)
+    broadcastServerProfileChanged()
+    return result
+  })
+  registerHandler(ELECTRON_IPC_CHANNELS.serverWindowsList, () =>
+    getServerWindowRegistry().listSnapshots().map(toHostWindowSnapshot))
   const oauthLocalRelay = new OAuthLocalRelayManager()
   app.on('will-quit', () => oauthLocalRelay.disposeAll())
   registerHandler(ELECTRON_IPC_CHANNELS.localSyncScan, () => scanLocalConfigInventory())
@@ -1227,34 +1350,35 @@ function registerIpcHandlers() {
       return applyLaunchAtLoginSettings({ app }, payload as DesktopLaunchAtLoginOptions)
     },
   )
-  registerHandler(ELECTRON_IPC_CHANNELS.runtimeGetServerUrl, async () => {
-    const remote = getServerProfileManager().getActiveRemoteConnection()
-    if (remote) return remote.serverUrl
-    return getServerRuntime().getServerUrl()
+  // These feed the renderer's API client, so each window must get its own
+  // connection. A workspace window reads its registry entry; the auxiliary
+  // windows are pinned to the local service and never see a remote one.
+  registerHandler(ELECTRON_IPC_CHANNELS.runtimeGetServerUrl, async (event) => {
+    const locator = workspaceWindowLocatorFor(event)
+    if (!locator) return await getServerRuntime().getServerUrl()
+    const connection = getServerWindowRegistry().getConnection(locator)
+    // A local window whose service stopped still has to be able to report the
+    // failure and offer a restart, so it falls back to booting the sidecar.
+    if (connection?.mode === 'local') return await getServerRuntime().getServerUrl()
+    return connection?.serverUrl ?? null
   })
   registerHandler(
     ELECTRON_IPC_CHANNELS.runtimeGetLocalAccessToken,
-    () => {
-      const remote = getServerProfileManager().getActiveRemoteConnection()
-      if (remote) return remote.token
-      return getServerRuntime().getLocalAccessToken()
+    (event) => {
+      const locator = workspaceWindowLocatorFor(event)
+      if (!locator) return resolveLocalServerAccess()?.token ?? null
+      const connection = getServerWindowRegistry().getConnection(locator)
+      if (connection?.authToken) return connection.authToken
+      return connection?.mode === 'local' ? getServerRuntime().getLocalAccessToken() : null
     },
   )
   registerHandler(
     ELECTRON_IPC_CHANNELS.runtimeGetPetAccessToken,
-    () => {
-      const remote = getServerProfileManager().getActiveRemoteConnection()
-      if (remote) return remote.token
-      return getServerRuntime().getPetAccessToken()
-    },
+    () => resolvePetServerAccess()?.token ?? getServerRuntime().getPetAccessToken(),
   )
   registerHandler(
     ELECTRON_IPC_CHANNELS.runtimeGetUsageWidgetAccessToken,
-    () => {
-      const remote = getServerProfileManager().getActiveRemoteConnection()
-      if (remote) return remote.token
-      return getServerRuntime().getUsageWidgetAccessToken()
-    },
+    () => resolveUsageWidgetServerAccess()?.token ?? getServerRuntime().getUsageWidgetAccessToken(),
   )
   registerHandler(ELECTRON_IPC_CHANNELS.commandInvoke, (_event, payload) => handleCommandInvoke(payload))
   registerHandler(ELECTRON_IPC_CHANNELS.clipboardReadText, () => clipboard.readText())
@@ -1673,11 +1797,211 @@ function registerIpcHandlers() {
   })
 }
 
-async function createMainWindow() {
-  const restoredState = readWindowState(app, screen.getAllDisplays())
+/**
+ * Every remote origin the open remote windows actually use. The CSP allows
+ * exactly this union, so a remote window can reach its own server while a
+ * profile nobody has open stays unreachable.
+ */
+function openRemoteWindowServerUrls(): string[] {
+  const urls: string[] = []
+  for (const snapshot of getServerWindowRegistry().listSnapshots()) {
+    if (snapshot.mode !== 'remote' || !snapshot.connection.serverUrl) continue
+    urls.push(snapshot.connection.serverUrl)
+  }
+  return urls
+}
+
+function toHostWindowSnapshot(snapshot: RegistryWindowSnapshot): ServerWindowSnapshot {
+  return {
+    mode: snapshot.mode,
+    profileId: snapshot.profileId,
+    serverUrl: snapshot.connection.serverUrl,
+    visible: snapshot.visible,
+    needsReconnect: snapshot.needsReconnect,
+  }
+}
+
+function toHostWindowStateChange(
+  change: RegistryWindowStateChange,
+): ServerWindowStateChange {
+  if (change.type === 'local-service-changed') return change
+  return { type: change.type, window: toHostWindowSnapshot(change.window) }
+}
+
+function broadcastServerWindowsChanged(change: RegistryWindowStateChange) {
+  if (isQuitting) return
+  broadcastToWorkspaceWindows(
+    ELECTRON_EVENT_CHANNELS.serverWindowsChanged,
+    toHostWindowStateChange(change),
+  )
+}
+
+function currentLocalRuntimeBusyState(): Promise<LocalRuntimeBusyState> {
+  const publicState = publicAccessManager?.getStatus().state ?? 'disabled'
+  const hostTunnelStatus = hostTunnelManager?.getStatus()
+  const publicAccessActive =
+    publicState === 'connecting' ||
+    publicState === 'online' ||
+    publicState === 'reconnecting' ||
+    Boolean(hostTunnelStatus?.running || hostTunnelStatus?.starting)
+  return getServerRuntime()
+    .getMigrationPreview()
+    .then(preview => ({
+      localRunning: isLocalSidecarRunning(),
+      activeTasks: preview.activeTasks,
+      publicAccessActive,
+    }))
+    .catch(() => ({ localRunning: isLocalSidecarRunning(), activeTasks: 0, publicAccessActive }))
+}
+
+async function stopLocalResources() {
+  await publicAccessManager?.stop().catch(() => {})
+  await hostTunnelManager?.stop().catch(() => {})
+  await serverRuntime?.stopAllAndWait()
+}
+
+function getServerWindowRegistry(): ServerWindowRegistry {
+  if (serverWindowRegistry) return serverWindowRegistry
+  const registry = new ServerWindowRegistry({
+    windowFactory: {
+      create: connection => createWorkspaceWindowHandle(connection),
+    },
+    profiles: {
+      hasProfile: profileId => Boolean(getServerProfileManager().getRemoteConnectionById(profileId)),
+    },
+    localService: {
+      start: async () => { await getServerRuntime().startServer() },
+      stop: async () => { await stopLocalResources() },
+      isRunning: () => isLocalSidecarRunning(),
+    },
+    publicAccess: {
+      stop: async () => {
+        await publicAccessManager?.stop().catch(() => {})
+        await hostTunnelManager?.stop().catch(() => {})
+      },
+      isActive: () => currentLocalRuntimeBusyStateIsActive(),
+    },
+    getBusyState: () => currentLocalRuntimeBusyState(),
+  })
+  registry.onStateChange(change => {
+    broadcastServerWindowsChanged(change)
+    if (change.type === 'local-service-changed') broadcastServerProfileChanged()
+  })
+  serverWindowRegistry = registry
+  return registry
+}
+
+function currentLocalRuntimeBusyStateIsActive(): boolean {
+  const publicState = publicAccessManager?.getStatus().state ?? 'disabled'
+  const hostTunnelStatus = hostTunnelManager?.getStatus()
+  return publicState === 'connecting'
+    || publicState === 'online'
+    || publicState === 'reconnecting'
+    || Boolean(hostTunnelStatus?.running || hostTunnelStatus?.starting)
+}
+
+/**
+ * Resolves the connection a locator should bind to. The local window always
+ * binds to the local service; a remote window binds to its own profile, never
+ * to whichever profile happens to be active process-wide.
+ */
+async function resolveWindowConnection(locator: ServerWindowLocator): Promise<ServerWindowConnection> {
+  if (locator.mode === 'local') {
+    const serverUrl = await getServerRuntime().getServerUrl()
+    return {
+      mode: 'local',
+      profileId: LOCAL_SERVER_PROFILE_ID,
+      serverUrl,
+      authToken: getServerRuntime().getLocalAccessToken(),
+    }
+  }
+  const remote = getServerProfileManager().getRemoteConnectionById(locator.profileId)
+  if (!remote) throw new Error(`Unknown server profile: ${locator.profileId}`)
+  return {
+    mode: 'remote',
+    profileId: locator.profileId,
+    serverUrl: remote.serverUrl,
+    authToken: remote.token,
+  }
+}
+
+async function openWorkspaceWindow(locator: ServerWindowLocator): Promise<ServerWindowSnapshot> {
+  const connection = await resolveWindowConnection(locator)
+  return toHostWindowSnapshot(getServerWindowRegistry().openWindow(locator, connection))
+}
+
+/**
+ * Points the calling window at `profileId`. Reconnecting the same profile
+ * refreshes that window's connection; another profile focuses its existing
+ * window, or opens one, and leaves this window's own connection alone.
+ */
+async function switchOwnWindowConnection(
+  locator: ServerWindowLocator,
+  profileId: string,
+  busyPolicy: ServerWindowBusyPolicy = 'ask',
+): Promise<ServerWindowOpenResult> {
+  const registry = getServerWindowRegistry()
+  const target: ServerWindowLocator = { mode: 'remote', profileId }
+
+  if (locator.mode === 'remote' && locator.profileId === profileId) {
+    const connection = await resolveWindowConnection(target)
+    return { status: 'switched', window: toHostWindowSnapshot(registry.switchConnection(target, connection)) }
+  }
+
+  if (locator.mode === 'local') {
+    const decision = await registry.evaluateBusyPolicy(busyPolicy)
+    if (decision.action === 'confirm') return { status: 'confirm_local_busy', busy: decision.busy }
+  }
+
+  // A different profile's window is its own environment; showing it is never a
+  // reason to tear down the local service this window may still be using.
+  return { status: 'switched', window: await openWorkspaceWindow(target) }
+}
+
+/** Whether `webContentsId` belongs to a window the registry still holds. */
+function isWorkspaceWindowWebContentsId(webContentsId: number | undefined): boolean {
+  if (webContentsId === undefined) return false
+  for (const window of workspaceWindows.values()) {
+    if (window.isDestroyed() || window.webContents.isDestroyed()) continue
+    if (window.webContents.id === webContentsId) return true
+  }
+  return false
+}
+
+/**
+ * Media requests are only authenticated for the window that issued them. A
+ * shared session sees every window's traffic, so the allowlist has to be keyed
+ * by the requesting window rather than by one privileged window.
+ */
+function isAllowlistedWorkspaceWindowMediaRequest(details: {
+  method?: string
+  resourceType?: string
+  url: string
+  webContentsId?: number
+}): boolean {
+  if (details.webContentsId === undefined) return false
+  for (const window of workspaceWindows.values()) {
+    if (window.isDestroyed() || window.webContents.isDestroyed()) continue
+    if (window.webContents.id !== details.webContentsId) continue
+    return isAllowlistedMainRendererMediaRequest(details, window.webContents.id)
+  }
+  return false
+}
+
+/**
+ * Creates a workspace window bound to `connection`. The registry owns the
+ * bookkeeping; this only builds the native window and wires it, and returns
+ * synchronously because the registry's factory is synchronous.
+ */
+function createWorkspaceWindowHandle(connection: ServerWindowConnection): ServerWindowHandle {
+  const locator: ServerWindowLocator = connection.mode === 'local'
+    ? { mode: 'local' }
+    : { mode: 'remote', profileId: connection.profileId }
+  const key = workspaceWindowKey(locator)
+  const restoredState = readWorkspaceWindowState(app, locator, screen.getAllDisplays())
   const bounds = windowOptionsFromState(restoredState)
   const identityPaths = { desktopRoot: appRoot(), resourcesPath: process.resourcesPath }
-  mainWindow = new BrowserWindow({
+  const window = new BrowserWindow({
     ...bounds,
     icon: resolveWindowsWindowIcon(identityPaths),
     minWidth: MIN_WINDOW_WIDTH,
@@ -1697,7 +2021,9 @@ async function createMainWindow() {
       webviewTag: true,
     },
   })
-  applyWindowsTaskbarIdentity(mainWindow, {
+  workspaceWindows.set(key, window)
+  if (connection.mode === 'local') mainWindow = window
+  applyWindowsTaskbarIdentity(window, {
     ...identityPaths,
     isPackaged: app.isPackaged,
     executablePath: process.execPath,
@@ -1705,86 +2031,35 @@ async function createMainWindow() {
   // Before any guest can exist: its session denies OS permissions, and its
   // preferences are replaced with the sandboxed set the policy pins.
   workspaceBrowserSession()
-  installWorkspaceBrowserGuestPolicy(mainWindow.webContents, { preload: previewPreloadPath() })
-  const isMainAppUrl = createRendererUrlMatcher(rendererEntry())
-  configureMainRendererCsp(
-    mainWindow.webContents.session.webRequest,
-    {
-      resolveAllowedRemoteUrls: () => {
-        const manager = getServerProfileManager()
-        const active = manager.getActiveRemoteConnection()?.serverUrl
-        const allSaved = manager.listRemoteServerUrls()
-        return active ? [active, ...allSaved] : allSaved
-      },
-      isMainRendererDocument: (details) =>
-        details.resourceType === 'mainFrame' &&
-        details.webContentsId === mainWindow?.webContents.id &&
-        isMainAppUrl(details.url),
-      onPolicyApplied: (origins) => {
-        appliedMainRendererCspHttpOrigins = new Set(origins.httpOrigins)
-      },
-    },
-  )
-  configureLocalServerRequestAuth(
-    mainWindow.webContents.session.webRequest,
-    resolveMainRendererServerAccess,
-    details => isAllowlistedMainRendererMediaRequest(
-      details,
-      mainWindow!.webContents.id,
-    ),
-  )
-  // Audio capture (dictation) is limited to application windows showing the app
-  // entry: the main window and the detached trace window, which renders the same
-  // chat input. Preview and workspace pages use their own partitions. Other
-  // permissions stay as before.
-  installMicrophonePermissions(mainWindow.webContents.session, {
-    isAppContents: contents => {
-      const owner = BrowserWindow.fromWebContents(contents)
-      return !!owner && !owner.isDestroyed()
-    },
-    isAppUrl: createRendererUrlMatcher(rendererEntry()),
-    systemPreferences,
-  })
-  installMainWindowNavigationGuards(mainWindow.webContents, { openExternal: openExternalUrl })
-  installPreventSleepLifecycle(mainWindow.webContents, preventSleepService)
-  installIdlePowerLifecycle(mainWindow.webContents, () => idlePowerService, () => { idlePowerRendererGeneration += 1 })
-  await installRendererContextMenu(
-    mainWindow,
-    () => readLocalePreference(app) ?? resolveSupportedLocale(app.getPreferredSystemLanguages()),
-  )
-  installPreviewCleanupOnRendererNavigation(mainWindow.webContents, () => {
-    previewService?.close()
-    // A renderer reload discards every workspace tab, so the pages behind them
-    // have to go too rather than linger as orphaned webContents.
-    workspaceBrowserService?.closeAll()
-  })
-
-  installWindowLifecycle({
+  configureWorkspaceRendererSession(window)
+  installWorkspaceBrowserGuestPolicy(window.webContents, { preload: previewPreloadPath() })
+  installMainWindowNavigationGuards(window.webContents, { openExternal: openExternalUrl })
+  installFullScreenKey(window, process.platform)
+  installMacosWindowButtonsSync(window, process.platform)
+  installWorkspaceWindowLifecycle({
     app,
-    window: mainWindow,
+    window,
+    kind: locator,
     shouldQuit: () => isQuitting,
+    // Closing hides and keeps the connection; the registry owns that transition.
+    onCloseRequest: () => { getServerWindowRegistry().hideWindow(locator) },
   })
-  installFullScreenKey(mainWindow, process.platform)
-  installMacosWindowButtonsSync(mainWindow, process.platform)
+  window.on('focus', () => { lastFocusedWorkspaceWindowKey = key })
+  window.on('closed', () => {
+    if (workspaceWindows.get(key) === window) workspaceWindows.delete(key)
+    if (mainWindow === window) mainWindow = null
+  })
+  window.on('resize', () => {
+    if (window.isDestroyed()) return
+    window.webContents.send(ELECTRON_EVENT_CHANNELS.windowResized)
+  })
 
-  const window = mainWindow
-  setNotificationBadge = createNotificationBadge({
-    platform: process.platform, app, window,
-    loadWindowsIcons: () => nativeImage.createFromBuffer(
-      readFileSync(path.join(appRoot(), 'src-tauri', 'icons', 'windows', 'taskbar-badges.png')),
-    ),
-  })
   const diagnosticsFile = electronHostDiagnosticsFile(process.env)
   const recordRendererDiagnostic = (detail: string) => {
     const sanitized = sanitizeHostDiagnostic(detail)
     appendHostDiagnostic(diagnosticsFile, `[renderer] ${sanitized}`)
     return sanitized
   }
-
-  window.on('resize', () => {
-    if (window.isDestroyed()) return
-    window.webContents.send(ELECTRON_EVENT_CHANNELS.windowResized)
-  })
   installRendererLifecycle({
     window,
     isQuitting: () => isQuitting,
@@ -1799,44 +2074,131 @@ async function createMainWindow() {
         .catch(error => recordRendererDiagnostic(`[recovery-dialog-failed] ${String(error)}`))
     },
   })
-  writeWindowSmokeSnapshot(mainWindow, 'after-create')
+  writeWindowSmokeSnapshot(window, 'after-create')
+
+  void loadRendererEntry(window).catch((error) => {
+    const detail = sanitizeHostDiagnostic(error instanceof Error ? error.message : String(error))
+    console.error(`[desktop] failed to load Electron renderer: ${detail}`)
+    writeWindowSmokeSnapshot(window, 'renderer-load-failed')
+    dialog.showErrorBox(
+      '启动错误 / Startup Error',
+      `桌面界面加载失败，请重启应用。如果问题持续存在，请附上诊断日志反馈。\n\nThe desktop interface could not be loaded. Restart the app and include diagnostics when reporting the problem.\n\n${detail}`,
+    )
+  })
+
+  return {
+    show: () => { if (!window.isDestroyed()) window.show() },
+    focus: () => { if (!window.isDestroyed()) window.focus() },
+    hide: () => { if (!window.isDestroyed()) window.hide() },
+    destroy: () => { if (!window.isDestroyed()) window.destroy() },
+    isDestroyed: () => window.isDestroyed(),
+    isVisible: () => !window.isDestroyed() && window.isVisible(),
+    isMinimized: () => !window.isDestroyed() && window.isMinimized(),
+    restore: () => { if (!window.isDestroyed()) window.restore() },
+  }
+}
+
+/**
+ * Session-level wiring shared by every workspace window. It is installed once
+ * on the default session and resolves everything per requesting window, so a
+ * second window never replaces the first window's policy.
+ */
+function configureWorkspaceRendererSession(window: BrowserWindow) {
+  if (workspaceRendererSessionConfigured) return
+  workspaceRendererSessionConfigured = true
+  const rendererSession = window.webContents.session
+  const isMainAppUrl = createRendererUrlMatcher(rendererEntry())
+  configureMainRendererCsp(
+    rendererSession.webRequest,
+    {
+      resolveAllowedRemoteUrls: () => openRemoteWindowServerUrls(),
+      isMainRendererDocument: details =>
+        details.resourceType === 'mainFrame'
+        && isWorkspaceWindowWebContentsId(details.webContentsId)
+        && isMainAppUrl(details.url),
+      onPolicyApplied: (origins) => {
+        appliedMainRendererCspHttpOrigins = new Set(origins.httpOrigins)
+      },
+    },
+  )
+  configureLocalServerRequestAuth(
+    rendererSession.webRequest,
+    resolveWorkspaceWindowServerAccess,
+    details => isAllowlistedWorkspaceWindowMediaRequest(details),
+  )
+  // Audio capture (dictation) is limited to application windows showing the app
+  // entry: the main window and the detached trace window, which renders the same
+  // chat input. Preview and workspace pages use their own partitions. Other
+  // permissions stay as before.
+  installMicrophonePermissions(rendererSession, {
+    isAppContents: contents => {
+      const owner = BrowserWindow.fromWebContents(contents)
+      return !!owner && !owner.isDestroyed()
+    },
+    isAppUrl: isMainAppUrl,
+    systemPreferences,
+  })
+}
+
+async function createMainWindow() {
+  const registry = getServerWindowRegistry()
+  let serverUrl: string | null = null
+  try {
+    serverUrl = await getServerRuntime().getServerUrl()
+  } catch (error) {
+    console.error('[desktop] failed to start Electron server sidecar', error)
+  }
+  try {
+    await registry.startup({
+      serverUrl,
+      authToken: getServerRuntime().getLocalAccessToken(),
+    })
+  } catch (error) {
+    // The local window still has to exist so the user can see the failure and
+    // restart the service from inside it.
+    console.error('[desktop] failed to boot the local service during startup', error)
+    registry.openWindow({ mode: 'local' }, {
+      mode: 'local',
+      profileId: LOCAL_SERVER_PROFILE_ID,
+      serverUrl: null,
+      authToken: getServerRuntime().getLocalAccessToken(),
+    })
+  }
+  const window = mainWindow
+  if (!window || window.isDestroyed()) return
+  await installRendererContextMenu(
+    window,
+    () => readLocalePreference(app) ?? resolveSupportedLocale(app.getPreferredSystemLanguages()),
+  )
+  installPreventSleepLifecycle(window.webContents, preventSleepService)
+  installIdlePowerLifecycle(window.webContents, () => idlePowerService, () => { idlePowerRendererGeneration += 1 })
+  installPreviewCleanupOnRendererNavigation(window.webContents, () => {
+    previewService?.close()
+    // A renderer reload discards every workspace tab, so the pages behind them
+    // have to go too rather than linger as orphaned webContents.
+    workspaceBrowserService?.closeAll()
+  })
+  setNotificationBadge = createNotificationBadge({
+    platform: process.platform, app, window,
+    loadWindowsIcons: () => nativeImage.createFromBuffer(
+      readFileSync(path.join(appRoot(), 'src-tauri', 'icons', 'windows', 'taskbar-badges.png')),
+    ),
+  })
 
   const startHidden = !areStorageWritesFrozen() && !initialHiddenLaunchConsumed && shouldStartHiddenAtLogin({ app })
   initialHiddenLaunchConsumed = true
-  mainWindowRevealed = false
-  let pendingHiddenReveal = startHidden
-  window.once('show', () => {
-    mainWindowRevealed = true
-    if (!pendingHiddenReveal || window.isDestroyed()) return
-    pendingHiddenReveal = false
-    restoreWindowMaximized(window, restoredState)
-    refreshWindowsDragHitTest(window, process.platform)
-  })
-  await loadAndRevealMainWindow({
-    load: () => loadRendererEntry(mainWindow!),
-    beforeReveal: () => {
-      pendingHiddenReveal = false
-      restoreWindowMaximized(mainWindow!, restoredState)
-    },
-    reveal: () => showMainWindow(mainWindow, app),
-    startHidden,
-    onLoadFailure: (error) => {
-      const detail = sanitizeHostDiagnostic(error instanceof Error ? error.message : String(error))
-      console.error(`[desktop] failed to load Electron renderer: ${detail}`)
-      writeWindowSmokeSnapshot(mainWindow, 'renderer-load-failed')
-      dialog.showErrorBox(
-        '启动错误 / Startup Error',
-        `桌面界面加载失败，请重启应用。如果问题持续存在，请附上诊断日志反馈。\n\nThe desktop interface could not be loaded. Restart the app and include diagnostics when reporting the problem.\n\n${detail}`,
-      )
-    },
-  })
-  if (!pendingHiddenReveal) {
-    refreshWindowsDragHitTest(mainWindow, process.platform)
+  if (startHidden) {
+    // The registry raises the window it creates; a hidden login launch has to
+    // put it back before anything is painted.
+    registry.hideWindow({ mode: 'local' })
+    return
   }
-  writeWindowSmokeSnapshot(mainWindow, 'after-final-show')
+  showMainWindow(window, app)
+  refreshWindowsDragHitTest(window, process.platform)
+  writeWindowSmokeSnapshot(window, 'after-final-show')
 }
 
-if (!acquireSingleInstanceLock(app, () => mainWindow)) {
+if (!acquireSingleInstanceLock(app, () => lastFocusedWorkspaceWindow())) {
   process.exit(0)
 }
 
@@ -1873,47 +2235,41 @@ app.whenReady().then(async () => {
       previewService?.refreshBounds()
     }
   })
-  const startupRemoteConnection =
-    !validation && typeof getServerProfileManager !== 'undefined'
-      ? getServerProfileManager().getActiveRemoteConnection()
-      : null
-  if (startupRemoteConnection) {
-    console.log(`[desktop] starting in remote server mode (${startupRemoteConnection.serverUrl}); skipping local sidecar`)
-  } else {
-    try {
-      await getServerRuntime().startServer()
-      if (validation) {
-        await getServerRuntime().validateMigrationStartup()
-        await getDataMigration().completeValidation()
-        validation = false
-        await getServerRuntime().activateAfterMigrationValidation()
-        delete process.env.CC_HAHA_MIGRATION_VALIDATION
-      }
-    } catch (error) {
-      if (validation) {
-        try {
-          await getServerRuntime().stopAllAndWait()
-          await getDataMigration().failValidation(error)
-          delete process.env.CC_HAHA_MIGRATION_VALIDATION
-          clearAppManagedPortableEnv()
-          applyStartupPortableMode(app)
-          serverRuntime = null
-          await getServerRuntime().startServer().catch(startError => console.error('[desktop] original directory restart failed', startError))
-        } catch (recoveryError) {
-          setStorageWritesFrozen(true)
-          dialog.showErrorBox('数据目录不可用 / Data directory unavailable', recoveryError instanceof Error ? recoveryError.message : 'Migration recovery failed')
-          await createMainWindow()
-          return
-        }
-      } else console.error('[desktop] failed to start Electron server sidecar', error)
+  // Launch always boots the local service and opens only the local window; the
+  // persisted active profile only highlights the switcher, so it is ignored here.
+  try {
+    await getServerRuntime().startServer()
+    if (validation) {
+      await getServerRuntime().validateMigrationStartup()
+      await getDataMigration().completeValidation()
+      validation = false
+      await getServerRuntime().activateAfterMigrationValidation()
+      delete process.env.CC_HAHA_MIGRATION_VALIDATION
     }
+  } catch (error) {
+    if (validation) {
+      try {
+        await getServerRuntime().stopAllAndWait()
+        await getDataMigration().failValidation(error)
+        delete process.env.CC_HAHA_MIGRATION_VALIDATION
+        clearAppManagedPortableEnv()
+        applyStartupPortableMode(app)
+        serverRuntime = null
+        await getServerRuntime().startServer().catch(startError => console.error('[desktop] original directory restart failed', startError))
+      } catch (recoveryError) {
+        setStorageWritesFrozen(true)
+        dialog.showErrorBox('数据目录不可用 / Data directory unavailable', recoveryError instanceof Error ? recoveryError.message : 'Migration recovery failed')
+        await createMainWindow()
+        return
+      }
+    } else console.error('[desktop] failed to start Electron server sidecar', error)
   }
   await installApplicationMenu(app, () => mainWindow)
   if (shouldInstallTray(process.platform)) {
     trayController = await installTray({
       app,
       desktopRoot: appRoot(),
-      show: () => showMainWindow(mainWindow, app),
+      show: () => focusLastWorkspaceWindow(),
       toggleUsageWidget: () => {
         void getUsageWidgetWindowController().toggle()
       },
@@ -1934,8 +2290,9 @@ app.whenReady().then(async () => {
   })
 
   app.on('activate', () => {
-    if (mainWindow) {
-      showMainWindow(mainWindow, app)
+    const window = lastFocusedWorkspaceWindow()
+    if (window) {
+      showMainWindow(window, app)
       return
     }
     void createMainWindow()
@@ -1943,11 +2300,7 @@ app.whenReady().then(async () => {
 
   // A saved tunnel can wait on cloudflared and public network verification.
   // Finish local startup first so its settings and stop controls stay available.
-  if (
-    !isQuitting &&
-    (typeof getServerProfileManager === 'undefined' ||
-      getServerProfileManager().getActiveMode() === 'local')
-  ) {
+  if (!isQuitting) {
     void getPublicAccessManager().restore().catch(() => {})
   }
 })
@@ -1971,7 +2324,14 @@ app.on('before-quit', event => {
   const cleanupSteps = {
     preventSleep: () => preventSleepService.dispose(),
     idlePower: () => idlePowerService?.dispose(),
-    window: () => { if (mainWindow && mainWindowRevealed) saveWindowState(app, mainWindow) },
+    // Every workspace window persists under its own kind, so quitting cannot
+    // let one window's frame overwrite another's.
+    window: () => {
+      for (const [key, window] of workspaceWindows) {
+        if (window.isDestroyed()) continue
+        saveWorkspaceWindowState(app, window, locatorFromWorkspaceWindowKey(key))
+      }
+    },
     tray: () => { trayController?.dispose() },
     usageMenuBarTray: () => { usageMenuBarTrayController?.dispose() },
     terminal: () => { terminalService?.killAll() },

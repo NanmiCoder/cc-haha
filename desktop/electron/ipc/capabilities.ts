@@ -2,11 +2,14 @@ import { isIdlePowerSettings } from '../../src/lib/idlePower'
 import { PUBLIC_ACCESS_CONSENT_VERSION } from '../../src/lib/desktopHost/types'
 import { isPublicAccessConfiguration } from '../../src/lib/desktopHost/publicAccessConfiguration'
 import {
+  LOCAL_SERVER_PROFILE_ID,
   isServerConnectionTestInput,
   isServerPairingClaimInput,
   isServerProfileDeleteInput,
   isServerProfileSaveInput,
   isServerProfileSwitchInput,
+  isServerWindowLocator,
+  isValidProfileId,
 } from '../../src/lib/desktopHost/serverProfileConfiguration'
 import { ELECTRON_IPC_CHANNELS, type ElectronIpcChannel } from './channels'
 
@@ -439,6 +442,22 @@ const hostTunnelStart: Validator = value =>
   && (value.customUrl === undefined || (typeof value.customUrl === 'string' && value.customUrl.length <= 2_048))
   && (value.keepAwake === undefined || typeof value.keepAwake === 'boolean')
 
+const isServerWindowBusyPolicy = (value: unknown) =>
+  value === undefined || value === 'ask' || value === 'keep' || value === 'stop'
+
+// Opening a window never stops the local service, so it carries no busy policy.
+const serverWindowOpen: Validator = value =>
+  isRecord(value)
+  && hasOnlyKeys(value, ['locator'])
+  && isServerWindowLocator(value.locator)
+
+const serverWindowSwitchOwnConnection: Validator = value =>
+  isRecord(value)
+  && hasOnlyKeys(value, ['profileId', 'busyPolicy'])
+  && isValidProfileId(value.profileId)
+  && value.profileId !== LOCAL_SERVER_PROFILE_ID
+  && isServerWindowBusyPolicy(value.busyPolicy)
+
 export const ELECTRON_IPC_VALIDATORS = {
   [ELECTRON_IPC_CHANNELS.serverProfilesGetState]: noPayload,
   [ELECTRON_IPC_CHANNELS.serverProfilesSave]: isServerProfileSaveInput,
@@ -447,6 +466,10 @@ export const ELECTRON_IPC_VALIDATORS = {
   [ELECTRON_IPC_CHANNELS.serverProfilesClaimPairing]: isServerPairingClaimInput,
   [ELECTRON_IPC_CHANNELS.serverProfilesSwitch]: isServerProfileSwitchInput,
   [ELECTRON_IPC_CHANNELS.serverProfilesStopLocalSidecar]: noPayload,
+  [ELECTRON_IPC_CHANNELS.serverWindowsOpen]: serverWindowOpen,
+  [ELECTRON_IPC_CHANNELS.serverWindowsGetOwnConnection]: noPayload,
+  [ELECTRON_IPC_CHANNELS.serverWindowsSwitchOwnConnection]: serverWindowSwitchOwnConnection,
+  [ELECTRON_IPC_CHANNELS.serverWindowsList]: noPayload,
   [ELECTRON_IPC_CHANNELS.localSyncScan]: noPayload,
   [ELECTRON_IPC_CHANNELS.localSyncReadProviders]: localSyncReadProviders,
   [ELECTRON_IPC_CHANNELS.localSyncReadSkillBundle]: localSyncReadSkillBundle,

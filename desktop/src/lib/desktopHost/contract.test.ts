@@ -13,6 +13,7 @@ describe('desktop host contract', () => {
       dialogs: false,
       notifications: false,
       previewWebview: false,
+      serverWindows: false,
       workspaceBrowser: false,
       shell: false,
       terminal: false,
@@ -72,6 +73,12 @@ describe('desktop host contract', () => {
     await expect(browserHost.serverProfiles.testConnection({ baseUrl: 'https://code.example.com' })).rejects.toThrow('desktop app runtime')
     await expect(browserHost.serverProfiles.stopLocalSidecar()).rejects.toThrow('desktop app runtime')
     await expect(browserHost.serverProfiles.onProfileChanged(vi.fn())).resolves.toEqual(expect.any(Function))
+    await expect(browserHost.serverWindows.open({ mode: 'local' })).rejects.toThrow('desktop app runtime')
+    await expect(browserHost.serverWindows.open({ mode: 'remote', profileId: 'srv-1' })).rejects.toThrow('desktop app runtime')
+    await expect(browserHost.serverWindows.getOwnConnection()).rejects.toThrow('desktop app runtime')
+    await expect(browserHost.serverWindows.switchOwnConnection('srv-1')).rejects.toThrow('desktop app runtime')
+    await expect(browserHost.serverWindows.list()).rejects.toThrow('desktop app runtime')
+    await expect(browserHost.serverWindows.onWindowsChanged(vi.fn())).resolves.toEqual(expect.any(Function))
   })
 
   it('degrades the multi-page browser to resolved no-ops instead of throwing', async () => {

@@ -13,6 +13,7 @@ const browserCapabilities: DesktopHostCapabilities = {
   dialogs: false,
   notifications: false,
   previewWebview: false,
+  serverWindows: false,
   workspaceBrowser: false,
   shell: false,
   terminal: false,
@@ -46,6 +47,13 @@ export const browserHost: DesktopHost = {
     async switchProfile() { return unsupported('Server profile management') },
     async stopLocalSidecar() { return unsupported('Server profile management') },
     async onProfileChanged() { return noopUnlisten },
+  },
+  serverWindows: {
+    async open() { return unsupported('Window-level server connections') },
+    async getOwnConnection() { return unsupported('Window-level server connections') },
+    async switchOwnConnection() { return unsupported('Window-level server connections') },
+    async list() { return unsupported('Window-level server connections') },
+    async onWindowsChanged() { return noopUnlisten },
   },
   publicAccess: {
     async getStatus() { return unsupported('Public access management') },

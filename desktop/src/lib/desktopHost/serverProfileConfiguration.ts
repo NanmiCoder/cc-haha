@@ -4,6 +4,7 @@ import type {
   ServerPairingClaimInput,
   ServerProfileSaveInput,
   ServerSwitchOptions,
+  ServerWindowLocator,
 } from './types'
 
 export const LOCAL_SERVER_PROFILE_ID = 'local'
@@ -157,6 +158,19 @@ export function isServerPairingClaimInput(value: unknown): value is ServerPairin
     return false
   }
   return true
+}
+
+/**
+ * The window kind a renderer names when it asks the host to open or focus one.
+ * `local` is the single local window; `remote` names one remote profile, and the
+ * profile id must not be the reserved local id.
+ */
+export function isServerWindowLocator(value: unknown): value is ServerWindowLocator {
+  if (!isRecord(value)) return false
+  if (!hasOnlyKeys(value, ['mode', 'profileId'])) return false
+  if (value.mode === 'local') return value.profileId === undefined
+  if (value.mode !== 'remote') return false
+  return isValidProfileId(value.profileId) && value.profileId !== LOCAL_SERVER_PROFILE_ID
 }
 
 const ADMIN_TOKEN_RE = /\bcch_srv_[A-Za-z0-9_-]{16,}\b/

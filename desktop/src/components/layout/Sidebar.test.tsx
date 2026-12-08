@@ -3710,15 +3710,29 @@ describe('Sidebar', () => {
         expect(within(dock).queryByRole('button', { name: 'Scheduled' })).not.toBeInTheDocument()
         expect(within(dock).queryByRole('button', { name: 'Phone connection' })).not.toBeInTheDocument()
         expect(within(dock).queryByRole('button', { name: 'Extension Market' })).not.toBeInTheDocument()
-        expect(screen.queryByTestId('sidebar-server-switcher-trigger')).not.toBeInTheDocument()
+        // The remote connection entry is enabled, so the collapsed rail shows it too.
+        expect(screen.getByTestId('sidebar-server-switcher-trigger')).toBeInTheDocument()
       } finally {
         window.desktopHost = previousHost
       }
     })
 
-    it('hides the remote server environment switcher in desktop runtime while expanded', () => {
+    it('shows the remote server environment switcher in desktop runtime while expanded', () => {
       const previousHost = window.desktopHost
       window.desktopHost = { ...browserHost, kind: 'electron', isDesktop: true }
+      useUIStore.setState({ sidebarOpen: true } as Partial<ReturnType<typeof useUIStore.getState>>)
+
+      try {
+        render(<Sidebar />)
+        expect(screen.getByTestId('sidebar-server-switcher-trigger')).toBeInTheDocument()
+      } finally {
+        window.desktopHost = previousHost
+      }
+    })
+
+    it('keeps the remote server environment switcher out of a non-desktop runtime', () => {
+      const previousHost = window.desktopHost
+      window.desktopHost = browserHost
       useUIStore.setState({ sidebarOpen: true } as Partial<ReturnType<typeof useUIStore.getState>>)
 
       try {

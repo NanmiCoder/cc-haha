@@ -99,6 +99,74 @@ describe('Electron IPC capabilities', () => {
     expect(validateElectronIpcPayload(channel, { ...identity, bounds: { x: 0, y: 0, width: 1, height: 1 } })).toBe(false)
   })
 
+  it('accepts only a well-formed window locator and never the reserved local profile id', () => {
+    const channel = ELECTRON_IPC_CHANNELS.serverWindowsOpen
+    expect(validateElectronIpcPayload(channel, { locator: { mode: 'local' } })).toBe(true)
+    expect(validateElectronIpcPayload(channel, { locator: { mode: 'remote', profileId: 'srv-1' } })).toBe(true)
+    for (const payload of [
+      undefined,
+      null,
+      {},
+      { locator: { mode: 'local' }, busyPolicy: 'stop' },
+      { locator: { mode: 'local', profileId: 'srv-1' } },
+      { locator: { mode: 'remote' } },
+      { locator: { mode: 'remote', profileId: '' } },
+      { locator: { mode: 'remote', profileId: '../escape' } },
+      // The local profile is not addressable as a remote window.
+      { locator: { mode: 'remote', profileId: 'local' } },
+      { locator: { mode: 'hybrid', profileId: 'srv-1' } },
+      { locator: { mode: 'remote', profileId: 'srv-1', extra: true } },
+      { mode: 'local' },
+    ]) {
+      expect(validateElectronIpcPayload(channel, payload)).toBe(false)
+    }
+  })
+
+  it('accepts a remote target and an optional busy policy for an in-window switch', () => {
+    const channel = ELECTRON_IPC_CHANNELS.serverWindowsSwitchOwnConnection
+    expect(validateElectronIpcPayload(channel, { profileId: 'srv-1' })).toBe(true)
+    for (const policy of ['ask', 'keep', 'stop'] as const) {
+      expect(validateElectronIpcPayload(channel, { profileId: 'srv-1', busyPolicy: policy })).toBe(true)
+    }
+    for (const payload of [
+      undefined,
+      {},
+      { profileId: '' },
+      { profileId: '../escape' },
+      // Pointing this window back at local goes through open(), not this channel.
+      { profileId: 'local' },
+      { profileId: 'srv-1', busyPolicy: 'auto' },
+      { profileId: 'srv-1', busyPolicy: 1 },
+      { profileId: 'srv-1', extra: true },
+    ]) {
+      expect(validateElectronIpcPayload(channel, payload)).toBe(false)
+    }
+  })
+
+  it('takes no payload for the read-only window channels', () => {
+    for (const channel of [
+      ELECTRON_IPC_CHANNELS.serverWindowsGetOwnConnection,
+      ELECTRON_IPC_CHANNELS.serverWindowsList,
+    ]) {
+      expect(validateElectronIpcPayload(channel, undefined)).toBe(true)
+      for (const payload of [null, {}, { profileId: 'srv-1' }]) {
+        expect(validateElectronIpcPayload(channel, payload)).toBe(false)
+      }
+    }
+  })
+
+  it('keeps window-level connection channels away from auxiliary windows', () => {
+    for (const channel of [
+      ELECTRON_IPC_CHANNELS.serverWindowsOpen,
+      ELECTRON_IPC_CHANNELS.serverWindowsGetOwnConnection,
+      ELECTRON_IPC_CHANNELS.serverWindowsSwitchOwnConnection,
+      ELECTRON_IPC_CHANNELS.serverWindowsList,
+    ]) {
+      expect(isElectronIpcChannelAllowedForPetWindow(channel)).toBe(false)
+      expect(isElectronIpcChannelAllowedForUsageWidgetWindow(channel)).toBe(false)
+    }
+  })
+
   it('has a validator for every exposed invoke channel', () => {
     expect(Object.keys(ELECTRON_IPC_VALIDATORS).sort()).toEqual(
       Object.values(ELECTRON_IPC_CHANNELS).sort(),

@@ -16,6 +16,7 @@ export type DesktopHostCapability =
   | 'dialogs'
   | 'notifications'
   | 'previewWebview'
+  | 'serverWindows'
   | 'workspaceBrowser'
   | 'shell'
   | 'terminal'
@@ -722,6 +723,53 @@ export type ServerSwitchResult =
       busy: LocalRuntimeBusyState
     }
 
+/** Names the workspace window kind a renderer asks the host to open or focus. */
+export type ServerWindowLocator =
+  | { mode: 'local' }
+  | { mode: 'remote'; profileId: string }
+
+/** The connection a workspace window is bound to, as the renderer sees it. */
+export type ServerWindowConnection = {
+  mode: ServerProfileMode
+  /** `local` for the local window, the remote profile id otherwise. */
+  profileId: string
+  serverUrl: string | null
+  authToken: string | null
+}
+
+export type ServerWindowSnapshot = {
+  mode: ServerProfileMode
+  profileId: string
+  serverUrl: string | null
+  visible: boolean
+  needsReconnect: boolean
+}
+
+export type ServerWindowStateChange =
+  | { type: 'window-opened'; window: ServerWindowSnapshot }
+  | { type: 'window-shown'; window: ServerWindowSnapshot }
+  | { type: 'window-hidden'; window: ServerWindowSnapshot }
+  | { type: 'window-destroyed'; window: ServerWindowSnapshot }
+  | { type: 'connection-changed'; window: ServerWindowSnapshot }
+  | { type: 'needs-reconnect'; window: ServerWindowSnapshot }
+  | { type: 'local-service-changed'; running: boolean }
+
+/**
+ * The busy policy the main process validates last when a window leaves the
+ * local service for a remote environment.
+ */
+export type ServerWindowBusyPolicy = 'ask' | 'keep' | 'stop'
+
+export type ServerWindowBusyDecision =
+  | { action: 'proceed'; busy: LocalRuntimeBusyState }
+  | { action: 'confirm'; busy: LocalRuntimeBusyState }
+  | { action: 'keep'; busy: LocalRuntimeBusyState }
+  | { action: 'stopped'; busy: LocalRuntimeBusyState }
+
+export type ServerWindowOpenResult =
+  | { status: 'switched'; window: ServerWindowSnapshot }
+  | { status: 'confirm_local_busy'; busy: LocalRuntimeBusyState }
+
 export type DesktopLaunchAtLoginStatus = {
   /** Whether the current OS and build can manage login items. */
   supported: boolean
@@ -771,6 +819,27 @@ export type DesktopHost = {
     switchProfile(options: ServerSwitchOptions): Promise<ServerSwitchResult>
     stopLocalSidecar(): Promise<ServerProfilesState>
     onProfileChanged(handler: (state: ServerProfilesState) => void): Promise<DesktopHostUnlisten>
+  }
+  serverWindows: {
+    /**
+     * Opens or shows and focuses the window for `locator`, bound to its own
+     * connection. Opening a remote window never stops the local service.
+     */
+    open(locator: ServerWindowLocator): Promise<ServerWindowSnapshot>
+    /** The connection this window is bound to, or null when it is not a workspace window. */
+    getOwnConnection(): Promise<ServerWindowConnection | null>
+    /**
+     * Points this window at `profileId`. Reconnecting the same profile refreshes
+     * its connection; another profile focuses that profile's window when one
+     * already exists and otherwise opens it, leaving this window untouched.
+     */
+    switchOwnConnection(
+      profileId: string,
+      busyPolicy?: ServerWindowBusyPolicy,
+    ): Promise<ServerWindowOpenResult>
+    /** Every workspace window the host currently holds, hidden ones included. */
+    list(): Promise<ServerWindowSnapshot[]>
+    onWindowsChanged(handler: (change: ServerWindowStateChange) => void): Promise<DesktopHostUnlisten>
   }
   hostTunnel?: {
     getStatus(): Promise<DesktopHostTunnelStatus>
