@@ -22,6 +22,7 @@ import { reconcileRuntimeSelection, resolveActiveProviderRuntimeSelection } from
 import { useSettingsStore } from './settingsStore'
 import { useUIStore } from './uiStore'
 import { useBrowserUseStore } from './browserUseStore'
+import { useLivePreviewPipStore } from './livePreviewPipStore'
 import { ASK_USER_QUESTION_CLARIFY_MESSAGE } from '../../../src/constants/messages'
 import { isModelReasoningEffort } from '../../../src/shared/modelReasoning'
 import { OPENAI_OFFICIAL_PROVIDER_ID } from '../constants/openaiOfficialProvider'
@@ -4419,6 +4420,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       }
     })
     useTabStore.getState().updateTabStatus(sessionId, hasRunningBackgroundAgents ? 'running' : 'idle')
+    useLivePreviewPipStore.getState().markSessionTurnEnded(sessionId)
   },
 
   stopBackgroundTask: (sessionId, taskId) => {
@@ -5701,6 +5703,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           }
           clearElapsedTimer()
           syncIdleTabStatus(sessionId, session.backgroundAgentTasks)
+          useLivePreviewPipStore.getState().markSessionTurnEnded(sessionId)
           if (automaticReconnectSnapshot) {
             // An idle reconnect snapshot is authoritative for everything that
             // predates it. Preserve only rows that arrive after the REST
@@ -5770,6 +5773,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         }))
         const reconciledSession = get().sessions[sessionId]
         syncIdleTabStatus(sessionId, reconciledSession?.backgroundAgentTasks)
+        useLivePreviewPipStore.getState().markSessionTurnEnded(sessionId)
         // The terminal event may have arrived while this renderer was offline.
         // Drop the stale baseline for the completed foreground turn, then merge
         // durable history with only rows that arrive after this request starts.
@@ -5870,6 +5874,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         } else {
           clearElapsedTimer()
           syncIdleTabStatus(sessionId, get().sessions[sessionId]?.backgroundAgentTasks)
+          useLivePreviewPipStore.getState().markSessionTurnEnded(sessionId)
         }
         break
 
@@ -6548,6 +6553,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           clearElapsedTimer()
           const currentSession = get().sessions[sessionId]
           syncIdleTabStatus(sessionId, currentSession?.backgroundAgentTasks)
+          useLivePreviewPipStore.getState().markSessionTurnEnded(sessionId)
         }
         break
       }
@@ -6616,6 +6622,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           clearElapsedTimer()
           const currentSession = get().sessions[sessionId]
           syncIdleTabStatus(sessionId, currentSession?.backgroundAgentTasks)
+          useLivePreviewPipStore.getState().markSessionTurnEnded(sessionId)
         }
         break
       }
@@ -6683,6 +6690,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           })),
         }))
         syncIdleTabStatus(sessionId, session.backgroundAgentTasks)
+        useLivePreviewPipStore.getState().markSessionTurnEnded(sessionId)
         if (notification) {
           void notifyDesktop({
             dedupeKey: notification.dedupeKey,
@@ -6915,6 +6923,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           }
         })
         useTabStore.getState().updateTabStatus(sessionId, 'error')
+        useLivePreviewPipStore.getState().markSessionTurnEnded(sessionId)
         {
           const session = get().sessions[sessionId]
           if (session?.elapsedTimer) {
@@ -7008,9 +7017,14 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       }
       case 'browser_use_activity':
         useBrowserUseStore.getState().applyActivityEvent(sessionId, msg.activity)
+        useLivePreviewPipStore.getState().ingestBrowserActivity(sessionId, msg.activity)
         break
       case 'browser_use_takeover':
         useBrowserUseStore.getState().applyTakeoverEvent(sessionId, msg.takeover)
+        useLivePreviewPipStore.getState().ingestBrowserTakeover(sessionId, msg.takeover)
+        break
+      case 'computer_use_preview':
+        useLivePreviewPipStore.getState().ingestComputerUseEvent(msg.preview)
         break
       case 'theme_state_updated':
         void import('./customThemeStore').then(({ useCustomThemeStore }) => {
@@ -7158,6 +7172,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           clearPendingToolParentUseIds(sessionId)
           useCLITaskStore.getState().clearTasks(sessionId)
           useWorkflowStore.getState().clearSession(sessionId)
+          useLivePreviewPipStore.getState().clearSession(sessionId)
           useTeamPlanStore.getState().clearSession?.(sessionId)
           useTeamStore.getState().clearSessionState?.(sessionId, { closeCompanionTabs: true })
           useSessionStore.getState().updateSessionTitle(sessionId, 'New Session')

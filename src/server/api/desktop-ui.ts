@@ -99,6 +99,24 @@ export async function handleDesktopUiApi(
       })
     }
 
+    if (detail === 'live-preview-pip') {
+      if (req.method === 'GET') {
+        const result = await desktopUiPreferencesService.readPreferences()
+        return Response.json({
+          exists: result.exists,
+          livePreviewPip: result.preferences.livePreviewPip,
+        })
+      }
+      if (req.method !== 'PUT') throw methodNotAllowed(req.method)
+      const body = await parseJsonBody(req)
+      const preferences = await desktopUiPreferencesService.updateLivePreviewPipPreferences(body)
+      return Response.json({
+        ok: true,
+        preferences,
+        livePreviewPip: preferences.livePreviewPip,
+      })
+    }
+
     if (detail === 'profile') {
       const action = segments[4]
 

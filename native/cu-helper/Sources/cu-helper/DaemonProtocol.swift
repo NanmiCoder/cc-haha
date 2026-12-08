@@ -10,7 +10,7 @@ enum ComputerUseDaemonProtocol {
     static let version = "CCHahaComputerUseIPC-2"
     static let maxFrameBytes = 8 * 1024 * 1024
     private static let connectionScopedCommands: Set<String> = [
-        "ping", "check_permissions", "list_installed_apps", "shutdown",
+        "ping", "check_permissions", "list_installed_apps", "shutdown", "preview_configure",
     ]
 
     static func isTurnScoped(command: String) -> Bool {
@@ -57,6 +57,7 @@ enum ComputerUseDaemonProtocol {
             "supportsAbsoluteDeadlines": .bool(true),
             "supportsTurnEnd": .bool(true),
             "supportsCaptureDiagnostics": .bool(true),
+            "supportsLivePreview": .bool(true),
         ])
     }
 }
