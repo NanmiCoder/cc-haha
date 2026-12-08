@@ -54,6 +54,7 @@ import { LeanModeSettings } from './LeanModeSettings'
 import { CyberRiskInstructionSettings } from './CyberRiskInstructionSettings'
 import { LaunchAtLoginSettings } from './LaunchAtLoginSettings'
 import { PreventSleepSettings } from './PreventSleepSettings'
+import { RemoteSwitchSettings } from './RemoteSwitchSettings'
 import { IdlePowerSettings } from './IdlePowerSettings'
 import { UsageWidgetSettings } from './UsageWidgetSettings'
 import { SettingsHelpTopic } from './SettingsHelpTopic'
@@ -1391,6 +1392,8 @@ export function GeneralSettings() {
       <LaunchAtLoginSettings />
       <PreventSleepSettings />
       <IdlePowerSettings />
+
+      <RemoteSwitchSettings />
 
       <SettingsSection title={t('settings.general.networkTitle')} description={t('settings.general.networkDescription')}>
         <SettingsGroup>

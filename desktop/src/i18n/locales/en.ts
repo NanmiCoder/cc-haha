@@ -5821,6 +5821,23 @@ Row 9, all 8 cells: continuing from straight down, turning left through lower-le
   'serverConnection.guideSecureProxyDesc': "Lowest latency when you own a domain. Bind CC-Haha to 127.0.0.1:3456 and let Caddy/Nginx handle automatic HTTPS certificates and WebSocket Upgrade.",
   'serverConnection.guideSecureProxyLink': "Caddy / Nginx Reverse Proxy Guide",
   'serverConnection.guideSecureWsTroubleshootLink': "WebSocket & Proxy Troubleshooting",
+  'settings.remoteSwitch.title': 'Remote switching',
+  'settings.remoteSwitch.description': 'Choose what happens to the local service when you switch to a remote environment, and how remote environments open.',
+  'settings.remoteSwitch.busyPolicyTitle': 'When local tasks are running',
+  'settings.remoteSwitch.busyPolicyDescription': 'What to do with the local service while switching to a remote environment with tasks or phone access still active.',
+  'settings.remoteSwitch.busyPolicyAsk': 'Ask every time',
+  'settings.remoteSwitch.busyPolicyKeep': 'Keep running in background',
+  'settings.remoteSwitch.busyPolicyStop': 'Stop local service',
+  'settings.remoteSwitch.busyPolicyKeepHint': 'Keeping the local service running in the background only lasts until you quit the app, and is not restored after a restart.',
+  'settings.remoteSwitch.busyPolicyStopWarning': 'Stopping the local service ends running tasks and disconnects phone/remote access to this computer.',
+  'settings.remoteSwitch.windowModeTitle': 'How remote environments open',
+  'settings.remoteSwitch.windowModeDescription': 'Choose whether opening a remote environment uses a new window or the current window.',
+  'settings.remoteSwitch.windowModeAsk': 'Ask each time',
+  'settings.remoteSwitch.windowModeNewWindow': 'New window',
+  'settings.remoteSwitch.windowModeCurrentWindow': 'Current window',
+  'settings.remoteSwitch.reset': 'Restore default',
+  'settings.remoteSwitch.resetBusy': 'Restore default busy policy',
+  'settings.remoteSwitch.resetWindow': 'Restore default window mode',
 } as const
 
 export type TranslationKey = keyof typeof en
