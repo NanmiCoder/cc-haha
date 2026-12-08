@@ -1,3 +1,4 @@
+import type { SessionGitPrStatus } from '@/api/sessions'
 import type { TranslationKey } from '../../i18n'
 import type { SessionListItem } from '../../types/session'
 import { SidebarSessionCard } from './SidebarSessionCard'
@@ -37,6 +38,11 @@ export type SidebarTaskListProps = {
   onSessionClick: (event: React.MouseEvent, session: SessionListItem) => void
   onSessionContextMenu: (event: React.MouseEvent, sessionId: string) => void
   onSessionOpenMenu?: (event: React.MouseEvent<HTMLButtonElement>, sessionId: string) => void
+  gitPrStatuses?: Record<string, SessionGitPrStatus>
+  openGitPrSessionId?: string | null
+  onGitPrHoverStart?: (session: SessionListItem, anchorRect: DOMRect) => void
+  onGitPrHoverEnd?: () => void
+  onGitPrOpenPopover?: (session: SessionListItem, anchorRect: DOMRect) => void
   t: Translate
 }
 
@@ -57,6 +63,11 @@ export function SidebarTaskList({
   onSessionClick,
   onSessionContextMenu,
   onSessionOpenMenu,
+  gitPrStatuses,
+  openGitPrSessionId = null,
+  onGitPrHoverStart,
+  onGitPrHoverEnd,
+  onGitPrOpenPopover,
   t,
 }: SidebarTaskListProps) {
   return (
@@ -103,6 +114,11 @@ export function SidebarTaskList({
                     isRunning={runningSessionIds.has(session.id)}
                     needsAttention={attentionSessionIds.has(session.id)}
                     isBatchMode={isBatchMode}
+                    gitPrStatus={gitPrStatuses?.[session.id] ?? null}
+                    isGitPrPopoverOpen={openGitPrSessionId === session.id}
+                    onGitPrHoverStart={onGitPrHoverStart}
+                    onGitPrHoverEnd={onGitPrHoverEnd}
+                    onGitPrOpenPopover={onGitPrOpenPopover}
                     onClick={onSessionClick}
                     onContextMenu={onSessionContextMenu}
                     onOpenMenu={onSessionOpenMenu}

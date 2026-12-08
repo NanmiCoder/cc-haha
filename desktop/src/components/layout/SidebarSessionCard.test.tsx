@@ -2,6 +2,7 @@ import { fireEvent, render, screen, within } from '@testing-library/react'
 import '@testing-library/jest-dom'
 import { describe, expect, it, vi } from 'vitest'
 import { SidebarSessionCard } from './SidebarSessionCard'
+import type { SessionGitPrStatus } from '@/api/sessions'
 import type { SessionListItem } from '@/types/session'
 import type { TranslationKey } from '@/i18n'
 
@@ -20,6 +21,22 @@ const t = (key: TranslationKey, params?: Record<string, string | number>) => {
     'sidebar.pinnedSessions': 'Pinned',
     'session.lastUpdated': 'last updated {time}',
     'tasks.moreActions': 'More actions',
+    'sidebar.gitPr.draft': 'Draft',
+    'sidebar.gitPr.ciRunning': 'CI {passed}/{total}',
+    'sidebar.gitPr.ciPending': 'CI running',
+    'sidebar.gitPr.ciFailed': 'CI failed',
+    'sidebar.gitPr.ciFailedCount': 'CI failed ({count})',
+    'sidebar.gitPr.ciPassing': 'CI passed',
+    'sidebar.gitPr.readyToMerge': 'Ready',
+    'sidebar.gitPr.conflict': 'Conflict',
+    'sidebar.gitPr.changesRequested': 'Changes requested',
+    'sidebar.gitPr.merged': 'Merged',
+    'sidebar.gitPr.mergedInto': 'Merged into {branch}',
+    'sidebar.gitPr.closed': 'Closed',
+    'sidebar.gitPr.localBranch': 'Local branch',
+    'sidebar.gitPr.localMergedTag': 'Local',
+    'sidebar.gitPr.cleanUpHint': 'Clean',
+    'sidebar.gitPr.detailsTitle': 'Git & PR details',
   }
   const raw = dict[key] ?? key
   if (!params) return raw
@@ -231,5 +248,192 @@ describe('SidebarSessionCard', () => {
       </div>,
     )
     expect(screen.getByTestId('sidebar-pinned-badge')).toBeInTheDocument()
+  })
+
+  it('renders Option A inline Git/PR status pills for branch, merged, CI failed, and hides clean default branch', () => {
+    const baseStatus: SessionGitPrStatus = {
+      sessionId: 'session-1',
+      workDir: '/workspace/alpha',
+      isGitRepo: true,
+      branch: 'main',
+      defaultBranch: 'main',
+      isDefaultBranch: true,
+      isDetachedHead: false,
+      headSha: 'abc123',
+      dirtyFiles: 0,
+      ahead: 0,
+      behind: 0,
+      mergedLocally: false,
+      repoFullName: 'NanmiCoder/cc-haha',
+      state: 'default_clean',
+      pr: null,
+      updatedAt: 1_000,
+      ghAvailable: true,
+    }
+    const onHoverStart = vi.fn()
+    const onHoverEnd = vi.fn()
+    const onOpenPopover = vi.fn()
+    const onRowClick = vi.fn()
+
+    // 1. Clean default branch renders no pill
+    const { rerender } = render(
+      <div className="group/session-row relative mb-px">
+        <SidebarSessionCard
+          session={makeSession()}
+          variant="project"
+          isActive={false}
+          isSelected={false}
+          isRunning={false}
+          needsAttention={false}
+          isBatchMode={false}
+          gitPrStatus={baseStatus}
+          onGitPrHoverStart={onHoverStart}
+          onGitPrHoverEnd={onHoverEnd}
+          onClick={vi.fn()}
+          onContextMenu={vi.fn()}
+          t={t}
+        />
+      </div>,
+    )
+    expect(screen.queryByTestId('sidebar-git-pr-pill')).not.toBeInTheDocument()
+
+    // 2. Local feature branch shows branch name + dirty/ahead markers
+    rerender(
+      <div className="group/session-row relative mb-px">
+        <SidebarSessionCard
+          session={makeSession()}
+          variant="project"
+          isActive={false}
+          isSelected={false}
+          isRunning={false}
+          needsAttention={false}
+          isBatchMode={false}
+          gitPrStatus={{
+            ...baseStatus,
+            branch: 'feat/sidebar-pr',
+            isDefaultBranch: false,
+            dirtyFiles: 2,
+            ahead: 1,
+            state: 'branch_local',
+          }}
+          onGitPrHoverStart={onHoverStart}
+          onGitPrHoverEnd={onHoverEnd}
+          onClick={vi.fn()}
+          onContextMenu={vi.fn()}
+          t={t}
+        />
+      </div>,
+    )
+    const branchPill = screen.getByTestId('sidebar-git-pr-pill')
+    expect(branchPill).toHaveAttribute('data-git-pr-state', 'branch_local')
+    expect(within(branchPill).getByText('feat/sidebar-pr')).toBeInTheDocument()
+    expect(within(branchPill).getByText('●2 ↑1')).toBeInTheDocument()
+
+    // 3. CI failed shows PR number + failing check count and triggers hover popover callbacks
+    rerender(
+      <div className="group/session-row relative mb-px">
+        <SidebarSessionCard
+          session={makeSession()}
+          variant="project"
+          isActive={false}
+          isSelected={false}
+          isRunning={false}
+          needsAttention={false}
+          isBatchMode={false}
+          gitPrStatus={{
+            ...baseStatus,
+            branch: 'fix/lan-stall',
+            isDefaultBranch: false,
+            state: 'pr_ci_failed',
+            pr: {
+              number: 430,
+              url: 'https://github.com/NanmiCoder/cc-haha/pull/430',
+              title: 'fix: lan stall',
+              state: 'open',
+              isDraft: false,
+              baseBranch: 'main',
+              headBranch: 'fix/lan-stall',
+              headSha: 'abc123',
+              mergeable: 'MERGEABLE',
+              mergeStateStatus: 'UNSTABLE',
+              reviewDecision: 'APPROVED',
+              canMerge: false,
+              ciStatus: 'failing',
+              checks: [],
+              checksSummary: { total: 4, passed: 2, failed: 2, pending: 0, failedNames: ['check:desktop', 'typecheck'] },
+              mergedAt: null,
+            },
+          }}
+          onGitPrHoverStart={onHoverStart}
+          onGitPrHoverEnd={onHoverEnd}
+          onGitPrOpenPopover={onOpenPopover}
+          onClick={onRowClick}
+          onContextMenu={vi.fn()}
+          t={t}
+        />
+      </div>,
+    )
+    const ciFailPill = screen.getByTestId('sidebar-git-pr-pill')
+    expect(ciFailPill).toHaveAttribute('data-git-pr-state', 'pr_ci_failed')
+    expect(within(ciFailPill).getByText('#430')).toBeInTheDocument()
+    expect(within(ciFailPill).getByText('CI failed (2)')).toBeInTheDocument()
+    fireEvent.mouseEnter(ciFailPill)
+    expect(onHoverStart).toHaveBeenCalledTimes(1)
+    fireEvent.mouseLeave(ciFailPill)
+    expect(onHoverEnd).toHaveBeenCalledTimes(1)
+
+    // Keyboard & touch sibling details button opens popover without firing row selection or nesting buttons.
+    const detailsTrigger = screen.getByTestId('sidebar-git-pr-details-trigger')
+    expect(detailsTrigger).toHaveAttribute('aria-haspopup', 'dialog')
+    expect(detailsTrigger.closest('button')).toBe(detailsTrigger)
+    fireEvent.click(detailsTrigger)
+    expect(onOpenPopover).toHaveBeenCalledTimes(1)
+    expect(onRowClick).not.toHaveBeenCalled()
+
+    // 4. Merged PR shows #number · Merged + Clean hint
+    rerender(
+      <div className="group/session-row relative mb-px">
+        <SidebarSessionCard
+          session={makeSession()}
+          variant="project"
+          isActive={false}
+          isSelected={false}
+          isRunning={false}
+          needsAttention={false}
+          isBatchMode={false}
+          gitPrStatus={{
+            ...baseStatus,
+            branch: 'fix/density',
+            isDefaultBranch: false,
+            state: 'pr_merged',
+            pr: {
+              number: 419,
+              url: 'https://github.com/NanmiCoder/cc-haha/pull/419',
+              title: 'fix: density',
+              state: 'merged',
+              isDraft: false,
+              baseBranch: 'main',
+              headBranch: 'fix/density',
+              headSha: 'abc123',
+              mergeable: null,
+              mergeStateStatus: null,
+              reviewDecision: null,
+              canMerge: false,
+              ciStatus: 'none',
+              checks: [],
+              checksSummary: { total: 0, passed: 0, failed: 0, pending: 0, failedNames: [] },
+              mergedAt: '2026-12-04T14:18:00Z',
+            },
+          }}
+          onClick={vi.fn()}
+          onContextMenu={vi.fn()}
+          t={t}
+        />
+      </div>,
+    )
+    const mergedPill = screen.getByTestId('sidebar-git-pr-pill')
+    expect(mergedPill).toHaveAttribute('data-git-pr-state', 'pr_merged')
+    expect(within(mergedPill).getByText('#419 · Merged')).toBeInTheDocument()
+    expect(within(mergedPill).getByText('Clean')).toBeInTheDocument()
   })
 })

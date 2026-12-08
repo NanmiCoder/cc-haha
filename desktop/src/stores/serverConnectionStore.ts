@@ -150,6 +150,7 @@ async function resetStoresForServerSwitch(defaultWorkDir?: string | null) {
     { useTeamStore },
     { useTeamPlanStore },
     { useUIStore },
+    { useGitPrStatusStore },
   ] = await Promise.all([
     import('./tabStore'),
     import('./sessionStore'),
@@ -159,11 +160,13 @@ async function resetStoresForServerSwitch(defaultWorkDir?: string | null) {
     import('./teamStore'),
     import('./teamPlanStore'),
     import('./uiStore'),
+    import('./gitPrStatusStore'),
   ])
   useTabStore.getState().resetInMemoryTabsForProfileSwitch()
   useBrowserUseStore.getState().reset()
   useTeamStore.getState().clearTeam()
   useTeamPlanStore.getState().reset()
+  useGitPrStatusStore.getState().clearStatuses()
   useSessionStore.getState().resetForServerSwitch()
   useChatStore.setState({
     sessions: {},

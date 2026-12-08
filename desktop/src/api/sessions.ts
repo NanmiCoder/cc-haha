@@ -87,6 +87,78 @@ export type SessionGitInfo = {
   changedFiles: number
   worktree: SessionGitWorktreeInfo | null
 }
+export type GitPrLifecycleState =
+  | 'default_clean'
+  | 'branch_local'
+  | 'branch_merged_local'
+  | 'pr_draft'
+  | 'pr_open_pending'
+  | 'pr_ci_failed'
+  | 'pr_open_conflict'
+  | 'pr_open_ready'
+  | 'pr_merged'
+  | 'pr_closed'
+export type GitPrCiStatus = 'failing' | 'pending' | 'passing' | 'none'
+export type GitPrCheckStatus =
+  | 'passing'
+  | 'failing'
+  | 'pending'
+  | 'skipped'
+  | 'neutral'
+  | 'unknown'
+export type GitPrCheckItem = {
+  name: string
+  status: GitPrCheckStatus
+  detailsUrl: string | null
+  workflow: string | null
+}
+export type GitPrChecksSummary = {
+  total: number
+  passed: number
+  failed: number
+  pending: number
+  failedNames: string[]
+}
+export type GitPrPullRequestInfo = {
+  number: number
+  url: string
+  title: string
+  state: 'open' | 'merged' | 'closed'
+  isDraft: boolean
+  baseBranch: string
+  headBranch: string
+  headSha: string | null
+  mergeable: 'MERGEABLE' | 'CONFLICTING' | 'UNKNOWN' | null
+  mergeStateStatus: string | null
+  reviewDecision: 'APPROVED' | 'CHANGES_REQUESTED' | 'REVIEW_REQUIRED' | null
+  canMerge: boolean
+  ciStatus: GitPrCiStatus
+  checks: GitPrCheckItem[]
+  checksSummary: GitPrChecksSummary
+  mergedAt: string | null
+}
+export type SessionGitPrStatus = {
+  sessionId: string
+  workDir: string
+  isGitRepo: boolean
+  branch: string | null
+  defaultBranch: string | null
+  isDefaultBranch: boolean
+  isDetachedHead: boolean
+  headSha: string | null
+  dirtyFiles: number
+  ahead: number
+  behind: number
+  mergedLocally: boolean
+  repoFullName: string | null
+  state: GitPrLifecycleState
+  pr: GitPrPullRequestInfo | null
+  updatedAt: number
+  ghAvailable: boolean
+}
+export type SessionGitPrStatusesResponse = {
+  statuses: Record<string, SessionGitPrStatus>
+}
 export type CreateSessionRepositoryOptions = {
   branch?: string | null
   worktree?: boolean
@@ -721,6 +793,20 @@ export const sessionsApi = {
   },
 
   getGitInfo: getSessionGitInfo,
+
+  getGitPrStatuses(
+    sessionIds: string[],
+    options?: { force?: boolean; signal?: AbortSignal },
+  ) {
+    return api.post<SessionGitPrStatusesResponse>(
+      '/api/sessions/git-pr-status',
+      {
+        sessionIds,
+        ...(options?.force ? { force: true } : {}),
+      },
+      options?.signal ? { signal: options.signal } : undefined,
+    )
+  },
 
   invalidateGitInfo(sessionId: string) {
     // A cwd notification or explicit refresh supersedes requests reading an older checkout.

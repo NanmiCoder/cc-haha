@@ -287,6 +287,7 @@ import type { PerSessionState } from '../../stores/chatStore'
 import { closeTabsWithPolicy, getRunningSessionIds } from '@/stores/tabClose'
 import { useTeamPlanStore } from '@/stores/teamPlanStore'
 import { useTeamStore } from '@/stores/teamStore'
+import { useGitPrStatusStore } from '@/stores/gitPrStatusStore'
 import type { TeamMember, TeamWorkbenchTimeline } from '@/types/team'
 
 const PROJECT_ORDER_STORAGE_KEY = 'cc-haha-sidebar-project-order'
@@ -4851,6 +4852,87 @@ describe('Sidebar', () => {
       fireEvent.click(within(pinnedSection).getByRole('button', { name: /New Pin/ }), { shiftKey: true })
 
       expect([...useSessionStore.getState().selectedSessionIds].sort()).toEqual(['new-pin', 'old-pin'])
+    })
+
+    it('appends Fix CI prompt without wiping existing draft and cancels pending hover popover on scroll', async () => {
+      const targetSession = makeSession('ci-sess', 'Fix CI task', '/workspace/alpha', '2026-05-15T10:00:00.000Z')
+      useSessionStore.setState({ sessions: [targetSession] })
+      useGitPrStatusStore.setState({
+        statusesBySessionId: {
+          'ci-sess': {
+            sessionId: 'ci-sess',
+            workDir: '/workspace/alpha',
+            isGitRepo: true,
+            branch: 'fix/ci-fail',
+            defaultBranch: 'main',
+            isDefaultBranch: false,
+            isDetachedHead: false,
+            headSha: 'abc123',
+            dirtyFiles: 0,
+            ahead: 0,
+            behind: 0,
+            mergedLocally: false,
+            repoFullName: 'NanmiCoder/cc-haha',
+            state: 'pr_ci_failed',
+            pr: {
+              number: 430,
+              url: 'https://github.com/NanmiCoder/cc-haha/pull/430',
+              title: 'fix: ci',
+              state: 'open',
+              isDraft: false,
+              baseBranch: 'main',
+              headBranch: 'fix/ci-fail',
+              headSha: 'abc123',
+              mergeable: 'MERGEABLE',
+              mergeStateStatus: 'UNSTABLE',
+              reviewDecision: 'APPROVED',
+              canMerge: false,
+              ciStatus: 'failing',
+              checks: [
+                { name: 'check:desktop', status: 'failing', detailsUrl: 'https://github.com/NanmiCoder/cc-haha/runs/1', workflow: 'CI' },
+              ],
+              checksSummary: { total: 1, passed: 0, failed: 1, pending: 0, failedNames: ['check:desktop'] },
+              mergedAt: null,
+            },
+            updatedAt: 1_000,
+            ghAvailable: true,
+          },
+        },
+      })
+
+      const prefillSpy = vi.spyOn(useChatStore.getState(), 'queueComposerPrefill')
+      try {
+        render(<Sidebar />)
+
+        // 1. Opening via keyboard/touch details trigger and clicking Fix CI must pass mode: 'append'.
+        const detailsTrigger = screen.getByTestId('sidebar-git-pr-details-trigger')
+        fireEvent.click(detailsTrigger)
+        const popover = screen.getByTestId('sidebar-git-pr-popover')
+        fireEvent.click(within(popover).getByRole('button', { name: 'sidebar.gitPr.fixCiAction' }))
+
+        expect(prefillSpy).toHaveBeenCalledWith(
+          'ci-sess',
+          expect.objectContaining({ mode: 'append', text: expect.any(String) }),
+          { restoreMissingSession: true },
+        )
+        expect(screen.queryByTestId('sidebar-git-pr-popover')).not.toBeInTheDocument()
+
+        // 2. Hovering the pill then scrolling within the 220ms hover delay cancels the pending popover.
+        vi.useFakeTimers()
+        try {
+          fireEvent.mouseEnter(screen.getByTestId('sidebar-git-pr-pill'))
+          fireEvent.scroll(screen.getByTestId('sidebar-session-scroll-area'))
+          act(() => {
+            vi.advanceTimersByTime(300)
+          })
+          expect(screen.queryByTestId('sidebar-git-pr-popover')).not.toBeInTheDocument()
+        } finally {
+          vi.useRealTimers()
+        }
+      } finally {
+        prefillSpy.mockRestore()
+        useGitPrStatusStore.getState().clearStatuses()
+      }
     })
   })
 })

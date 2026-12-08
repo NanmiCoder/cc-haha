@@ -84,6 +84,7 @@ import {
 import { registerChangedFileAccessRoot, registerFilesystemAccessRoot } from '../services/filesystemAccessRoots.js'
 import { findExplicitProjectRoot, readProjectIdentity } from '../services/projectIdentity.js'
 import { findGitRoot } from '../../utils/git.js'
+import { gitPrStatusService, type SessionGitPrEntry } from '../services/gitPrStatusService.js'
 import { traceCaptureService, trimTraceCallPreviews } from '../services/traceCaptureService.js'
 import { getSubagentRunByAgentId, getSubagentRunByTool } from '../services/subagentRunService.js'
 import {
@@ -272,6 +273,17 @@ export async function handleSessionsApi(
         )
       }
       return await createSessionRepositoryBranch(req)
+    }
+
+    // Special collection route: /api/sessions/git-pr-status
+    if (sessionId === 'git-pr-status') {
+      if (req.method !== 'POST') {
+        return Response.json(
+          { error: 'METHOD_NOT_ALLOWED', message: `Method ${req.method} not allowed` },
+          { status: 405 }
+        )
+      }
+      return await getSessionsGitPrStatus(req)
     }
 
     // -----------------------------------------------------------------------
@@ -1829,13 +1841,12 @@ function repoNameFromWorkDir(workDir: string): string {
   return path.basename(workDir) || workDir.split(/[\\/]/).filter(Boolean).at(-1) || ''
 }
 
-async function getGitInfo(sessionId: string): Promise<Response> {
-  const workDir = conversationService.getSessionWorkDir(sessionId) || await sessionService.getSessionWorkDir(sessionId)
-  if (!workDir) {
-    throw ApiError.notFound(`Session not found: ${sessionId}`)
-  }
-  registerFilesystemAccessRoot(workDir)
-  const launchInfo = await sessionService.getSessionLaunchInfo(sessionId).catch(() => null)
+const MAX_GIT_PR_STATUS_BATCH = 50
+
+function resolveSessionWorktreeLaunchMeta(
+  workDir: string,
+  launchInfo: Awaited<ReturnType<typeof sessionService.getSessionLaunchInfo>> | null,
+) {
   const repository = launchInfo?.repository
   const worktreeSession = launchInfo?.worktreeSession
   const preferRepositoryBranch =
@@ -1864,6 +1875,100 @@ async function getGitInfo(sessionId: string): Promise<Response> {
         branch: worktreeSession?.worktreeBranch || repository?.worktreeBranch || null,
       }
     : null
+  const materializedWorktree = Boolean(worktree) && (
+    sameResolvedPath(workDir, worktree!.path) ||
+    sameResolvedPath(workDir, worktree!.plannedPath)
+  )
+  const plannedUnmaterializedWorktree = Boolean(worktree) &&
+    !materializedWorktree &&
+    (launchInfo?.transcriptMessageCount ?? 0) === 0 &&
+    Boolean(repository?.worktree) &&
+    worktreeSession !== null
+
+  return {
+    sessionBranch,
+    worktree,
+    materializedWorktree,
+    plannedUnmaterializedWorktree,
+  }
+}
+
+async function getSessionsGitPrStatus(req: Request): Promise<Response> {
+  let body: unknown
+  try {
+    body = await req.json()
+  } catch {
+    throw ApiError.badRequest('Invalid JSON body')
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    throw ApiError.badRequest('Object body is required')
+  }
+  const { sessionIds, force } = body as { sessionIds?: unknown; force?: unknown }
+  if (!Array.isArray(sessionIds)) {
+    throw ApiError.badRequest('sessionIds array is required')
+  }
+  const uniqueIds: string[] = []
+  const seen = new Set<string>()
+  for (const id of sessionIds) {
+    if (typeof id !== 'string') continue
+    const trimmed = id.trim()
+    if (!trimmed || seen.has(trimmed)) continue
+    seen.add(trimmed)
+    uniqueIds.push(trimmed)
+    if (uniqueIds.length >= MAX_GIT_PR_STATUS_BATCH) break
+  }
+
+  if (uniqueIds.length === 0) {
+    return Response.json({ statuses: {} }, { headers: { 'Cache-Control': 'no-store' } })
+  }
+
+  const resolved = await Promise.all(
+    uniqueIds.map(async (id): Promise<SessionGitPrEntry | null> => {
+      try {
+        const workDir =
+          conversationService.getSessionWorkDir(id) ||
+          (await sessionService.getSessionWorkDir(id))
+        if (!workDir) return null
+        const launchInfo =
+          typeof sessionService.getSessionLaunchInfo === 'function'
+            ? await sessionService.getSessionLaunchInfo(id).catch(() => null)
+            : null
+        const meta = resolveSessionWorktreeLaunchMeta(workDir, launchInfo)
+        return {
+          sessionId: id,
+          workDir,
+          businessBranch:
+            meta.materializedWorktree || meta.plannedUnmaterializedWorktree
+              ? meta.sessionBranch
+              : null,
+          worktreeBranch: meta.materializedWorktree ? (meta.worktree?.branch ?? null) : null,
+          isPlannedUnmaterializedWorktree: meta.plannedUnmaterializedWorktree,
+        }
+      } catch {
+        return null
+      }
+    }),
+  )
+  const entries = resolved.filter((entry): entry is SessionGitPrEntry => entry !== null)
+  const statuses = await gitPrStatusService.getStatusesForSessions(entries, {
+    force: Boolean(force),
+  })
+  return Response.json({ statuses }, { headers: { 'Cache-Control': 'no-store' } })
+}
+
+async function getGitInfo(sessionId: string): Promise<Response> {
+  const workDir = conversationService.getSessionWorkDir(sessionId) || await sessionService.getSessionWorkDir(sessionId)
+  if (!workDir) {
+    throw ApiError.notFound(`Session not found: ${sessionId}`)
+  }
+  registerFilesystemAccessRoot(workDir)
+  const launchInfo = await sessionService.getSessionLaunchInfo(sessionId).catch(() => null)
+  const {
+    sessionBranch,
+    worktree,
+    materializedWorktree,
+    plannedUnmaterializedWorktree,
+  } = resolveSessionWorktreeLaunchMeta(workDir, launchInfo)
 
   // Fast check: if workDir is not inside a git repo, skip spawning git commands.
   // findGitRoot uses fs.stat traversal with LRU cache (<5ms), avoiding 3 slow git
@@ -1886,15 +1991,6 @@ async function getGitInfo(sessionId: string): Promise<Response> {
     const rawGitBranch = await runGitInfoCommand(workDir, ['branch', '--show-current'])
     const isDetachedHead = rawGitBranch === ''
     const gitBranch = rawGitBranch || null
-    const materializedWorktree = !!worktree && (
-      sameResolvedPath(workDir, worktree.path) ||
-      sameResolvedPath(workDir, worktree.plannedPath)
-    )
-    const plannedUnmaterializedWorktree = !!worktree &&
-      !materializedWorktree &&
-      (launchInfo?.transcriptMessageCount ?? 0) === 0 &&
-      !!repository?.worktree &&
-      worktreeSession !== null
 
     let branch: string | null
     if (plannedUnmaterializedWorktree) {
