@@ -18,6 +18,10 @@ import {
   ANTIGRAVITY_LAST_ENGINE_STORAGE_KEY,
   ANTIGRAVITY_LAST_SELECTION_STORAGE_KEY,
 } from './antigravityPreferences'
+import {
+  REMOTE_SWITCH_PREFERENCE_STORAGE_KEY,
+  REMOTE_SWITCH_PREFERENCE_VERSION,
+} from './remoteSwitchPreference'
 
 describe('desktop persistence migrations', () => {
   beforeEach(() => {
@@ -733,4 +737,35 @@ test('merges legacy connector and skill market tabs while preserving the active 
     { sessionId: '__market__', title: 'Skills', type: 'market' },
   ], activeTabId: '__market__' })
   expect(JSON.parse(localStorage.getItem('custom-user-state')!)).toEqual({ selectedSkill: 'my-skill' })
+})
+
+test('migrates the remote-switch preference to a versioned, validated document', () => {
+  localStorage.clear()
+  localStorage.setItem(DESKTOP_PERSISTENCE_VERSION_KEY, '9')
+  localStorage.setItem(
+    REMOTE_SWITCH_PREFERENCE_STORAGE_KEY,
+    JSON.stringify({ busyPolicy: 'stop', windowMode: 'unknown' }),
+  )
+
+  const report = runDesktopPersistenceMigrations()
+  expect(report.migratedKeys).toContain(REMOTE_SWITCH_PREFERENCE_STORAGE_KEY)
+  expect(JSON.parse(localStorage.getItem(REMOTE_SWITCH_PREFERENCE_STORAGE_KEY)!)).toEqual({
+    version: REMOTE_SWITCH_PREFERENCE_VERSION,
+    busyPolicy: 'stop',
+    windowMode: 'ask',
+  })
+
+  // Idempotent: an already-normalized document is not rewritten again.
+  expect(runDesktopPersistenceMigrations().migratedKeys).not.toContain(REMOTE_SWITCH_PREFERENCE_STORAGE_KEY)
+
+  localStorage.setItem(
+    REMOTE_SWITCH_PREFERENCE_STORAGE_KEY,
+    JSON.stringify({ busyPolicy: 'keep', windowMode: 'newWindow' }),
+  )
+  runDesktopPersistenceMigrations()
+  expect(JSON.parse(localStorage.getItem(REMOTE_SWITCH_PREFERENCE_STORAGE_KEY)!)).toEqual({
+    version: REMOTE_SWITCH_PREFERENCE_VERSION,
+    busyPolicy: 'keep',
+    windowMode: 'newWindow',
+  })
 })

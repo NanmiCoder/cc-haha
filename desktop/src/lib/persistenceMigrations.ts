@@ -13,6 +13,10 @@ import {
 import { CHAT_APPEARANCE_STORAGE_KEY, migrateChatAppearance } from './chatAppearance'
 import { PREVENT_SLEEP_STORAGE_KEY } from './preventSleepPreference'
 import {
+  REMOTE_SWITCH_PREFERENCE_STORAGE_KEY,
+  migrateRemoteSwitchPreferenceKey,
+} from './remoteSwitchPreference'
+import {
   ANTIGRAVITY_ENABLED_STORAGE_KEY,
   ANTIGRAVITY_LAST_ENGINE_STORAGE_KEY,
   ANTIGRAVITY_LAST_SELECTION_STORAGE_KEY,
@@ -23,7 +27,7 @@ import {
   parseCustomThemeOverlay,
 } from '../theme/customThemeRuntime'
 
-export const CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION = 9
+export const CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION = 10
 export const DESKTOP_PERSISTENCE_VERSION_KEY = 'cc-haha.persistence.schemaVersion'
 
 type DesktopMigrationReport = {
@@ -458,6 +462,14 @@ export function runDesktopPersistenceMigrations(storage: StorageLike | null = ge
     if (!parseAntigravitySavedSelection(raw)) {
       storage.removeItem(ANTIGRAVITY_LAST_SELECTION_STORAGE_KEY)
       report.migratedKeys.push(ANTIGRAVITY_LAST_SELECTION_STORAGE_KEY)
+    }
+  })
+  // Schema 10 adds the remote-switch preference document. Missing keys mean
+  // defaults; only an incomplete, invalid, or unversioned document is rewritten
+  // so either explicit choice survives upgrades and the step stays idempotent.
+  runMigrationStep(report, REMOTE_SWITCH_PREFERENCE_STORAGE_KEY, () => {
+    if (migrateRemoteSwitchPreferenceKey(storage)) {
+      report.migratedKeys.push(REMOTE_SWITCH_PREFERENCE_STORAGE_KEY)
     }
   })
   try {
