@@ -15,6 +15,7 @@ import { isRemoteServerMode, useServerConnectionStore } from './serverConnection
 import {
   SERVER_PROFILE_TABS_STORAGE_KEY,
   getActiveTabProfileScope,
+  serverProfileTabsStorageKey,
   setActiveTabProfileScope,
   useTabStore,
 } from './tabStore'
@@ -304,13 +305,16 @@ describe('useServerConnectionStore & remote workspace isolation', () => {
     expect(useServerConnectionStore.getState().switchGeneration).toBe(1)
     expect(useUIStore.getState().newSessionDraft?.workDir).toBe('/workspace/app')
 
-    // Remote tabs are persisted under cc-haha-server-profile-tabs[srv-ubuntu] without overwriting local tabs
+    // Remote tabs are persisted under their own per-profile key without overwriting local tabs
     expect(useTabStore.getState().tabs).toEqual([])
     useTabStore.getState().openTab('__market__', 'Market', 'market')
-    const remoteTabsMap = JSON.parse(window.localStorage.getItem(SERVER_PROFILE_TABS_STORAGE_KEY)!)
-    expect(remoteTabsMap['srv-ubuntu'].openTabs).toEqual([
+    const remoteTabs = JSON.parse(
+      window.localStorage.getItem(serverProfileTabsStorageKey('srv-ubuntu'))!,
+    )
+    expect(remoteTabs.openTabs).toEqual([
       { sessionId: '__market__', title: 'Market', type: 'market' },
     ])
+    expect(window.localStorage.getItem(SERVER_PROFILE_TABS_STORAGE_KEY)).toBeNull()
     expect(JSON.parse(window.localStorage.getItem('cc-haha-open-tabs')!).openTabs).toEqual([
       { sessionId: '__scheduled__', title: 'Scheduled', type: 'scheduled' },
     ])
