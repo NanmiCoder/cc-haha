@@ -58,8 +58,8 @@ describe('ServerEnvironmentSwitcher', () => {
   })
 
   it('opens the profile menu in expanded mode, switches profiles, and navigates to Server Connection settings', async () => {
-    const switchSpy = vi.fn().mockResolvedValue(true)
-    useServerConnectionStore.setState({ requestSwitchProfile: switchSpy })
+    const openSpy = vi.fn().mockResolvedValue(true)
+    useServerConnectionStore.setState({ requestOpenProfile: openSpy })
 
     render(<ServerEnvironmentSwitcher expanded />)
 
@@ -72,7 +72,9 @@ describe('ServerEnvironmentSwitcher', () => {
 
     const remoteOption = screen.getByRole('menuitemradio', { name: /Ubuntu Cloud/i })
     fireEvent.click(remoteOption)
-    expect(switchSpy).toHaveBeenCalledWith('srv-ubuntu')
+    // Selecting a remote environment routes through the window-mode flow, so a
+    // target that already has a window is shown rather than switched to blindly.
+    expect(openSpy).toHaveBeenCalledWith('srv-ubuntu')
 
     // Reopen and click Manage server connections
     fireEvent.click(trigger)
@@ -211,13 +213,13 @@ describe('ServerEnvironmentSwitcher', () => {
   })
 
   it('offers the local window and a stop entry only while a remote window still has the local service running', async () => {
-    const switchSpy = vi.fn().mockResolvedValue(true)
+    const openSpy = vi.fn().mockResolvedValue(true)
     const stopSpy = vi.fn().mockResolvedValue(undefined)
     useServerConnectionStore.setState({
       activeProfileId: 'srv-ubuntu',
       activeMode: 'remote',
       localSidecarRunning: true,
-      requestSwitchProfile: switchSpy,
+      requestOpenProfile: openSpy,
       requestStopLocalService: stopSpy,
     })
 
@@ -226,7 +228,24 @@ describe('ServerEnvironmentSwitcher', () => {
 
     expect(await screen.findByText(/still running in the background/i)).toBeInTheDocument()
     fireEvent.click(screen.getByRole('menuitem', { name: /Open local window/i }))
-    expect(switchSpy).toHaveBeenCalledWith('local')
+    expect(openSpy).toHaveBeenCalledWith('local')
+  })
+
+  it('tells a local window its service stopped and offers the restart entry', async () => {
+    const restartSpy = vi.fn().mockResolvedValue(undefined)
+    useServerConnectionStore.setState({
+      activeProfileId: 'local',
+      activeMode: 'local',
+      localSidecarRunning: false,
+      restartLocalService: restartSpy,
+    })
+
+    render(<ServerEnvironmentSwitcher expanded />)
+    fireEvent.click(screen.getByTestId('sidebar-server-switcher-trigger'))
+
+    expect(await screen.findByText(/The local service is stopped/i)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('menuitem', { name: /Restart local service/i }))
+    expect(restartSpy).toHaveBeenCalledTimes(1)
   })
 
   it('hides the background entries once the local service has stopped', async () => {

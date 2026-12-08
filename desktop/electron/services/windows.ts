@@ -442,6 +442,11 @@ export function installWindowLifecycle({
  * The workspace-window variant: a native close hides the window and keeps its
  * connection, and every frame change persists under this window's own kind so
  * kinds never overwrite each other.
+ *
+ * `kind` may be a getter. A window that is repointed at another environment
+ * keeps its OS handle, so its handlers have to read the current kind rather
+ * than the one it was created with, or a later move would write this window's
+ * geometry back under the environment it just left.
  */
 export function installWorkspaceWindowLifecycle({
   app,
@@ -453,19 +458,21 @@ export function installWorkspaceWindowLifecycle({
 }: {
   app: App
   window: BrowserWindow
-  kind: WorkspaceWindowStateKind
+  kind: WorkspaceWindowStateKind | (() => WorkspaceWindowStateKind)
   shouldQuit: () => boolean
   onCloseRequest?: () => void
   env?: NodeJS.ProcessEnv
 }) {
+  const currentKind = () => (typeof kind === 'function' ? kind() : kind)
+
   window.on('close', (event) => {
-    saveWorkspaceWindowState(app, window, kind, env)
+    saveWorkspaceWindowState(app, window, currentKind(), env)
     if (shouldQuit()) return
     event.preventDefault()
     onCloseRequest?.()
     hideWindowSafely(window)
   })
 
-  window.on('move', () => saveWorkspaceWindowState(app, window, kind, env))
-  window.on('resize', () => saveWorkspaceWindowState(app, window, kind, env))
+  window.on('move', () => saveWorkspaceWindowState(app, window, currentKind(), env))
+  window.on('resize', () => saveWorkspaceWindowState(app, window, currentKind(), env))
 }

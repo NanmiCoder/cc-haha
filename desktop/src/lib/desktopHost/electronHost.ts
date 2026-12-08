@@ -80,6 +80,13 @@ export function createElectronHost(bridge: ElectronHostBridge): DesktopHost {
           ...(busyPolicy === undefined ? {} : { busyPolicy }),
         },
       ),
+      rebindOwnWindow: (profileId, busyPolicy) => invoke(
+        ELECTRON_IPC_CHANNELS.serverWindowsRebindOwnWindow,
+        {
+          profileId,
+          ...(busyPolicy === undefined ? {} : { busyPolicy }),
+        },
+      ),
       list: () => invoke(ELECTRON_IPC_CHANNELS.serverWindowsList),
       onWindowsChanged: handler => subscribe(ELECTRON_EVENT_CHANNELS.serverWindowsChanged, handler),
     },
