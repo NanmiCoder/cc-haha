@@ -94,6 +94,7 @@ let currentMode = 'default'
 let sessionId = mode === 'fresh' ? 'native-session-fresh-2' : 'native-session-1'
 let pendingPermission = null
 let activeSlowPrompt = null
+let swarmPermSeq = 0
 
 const buildConfigOptions = () => [
   {
@@ -372,6 +373,41 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
         update(sessionId, 'agent_message_chunk', { content: { type: 'text', text: 'Dedup done' } })
         update(sessionId, 'usage_update', { used: 4700, size: 200000 })
         reply(rpc.id, { stopReason: 'end_turn', usage: { inputTokens: 80, outputTokens: 20 } })
+        break
+      }
+      if (promptText.includes('[swarm-subagent-perm]')) {
+        swarmPermSeq += 1
+        const toolCallId = 'child-conv-t05:call_swarm_' + swarmPermSeq
+        const rpcPermId = 'perm-swarm-' + swarmPermSeq
+        const childCmd = {
+          sessionUpdate: 'tool_call',
+          toolCallId,
+          name: 'run_command',
+          rawInput: { CommandLine: 'ls -la', WaitMsBeforeAsync: 5000, toolSummary: 'List files' },
+          status: 'pending',
+          kind: 'execute',
+          title: 'ls -la',
+        }
+        update(sessionId, 'tool_call', childCmd)
+        pendingPermission = {
+          rpcId: rpcPermId,
+          promptId: rpc.id,
+          toolCallId,
+          toolName: 'run_command',
+        }
+        send({
+          id: rpcPermId,
+          method: 'session/request_permission',
+          params: {
+            sessionId,
+            toolCall: childCmd,
+            options: [
+              { optionId: 'allow_once_swarm', name: 'Allow once', kind: 'allow_once' },
+              { optionId: 'allow_always_swarm', name: 'Always allow ls', kind: 'allow_always' },
+              { optionId: 'reject_once_swarm', name: 'Deny', kind: 'reject_once' },
+            ],
+          },
+        })
         break
       }
       if (promptText.includes('[subagent-perm-pause]')) {
@@ -7338,6 +7374,390 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
       server.stop(true)
     }
   }, 25_000)
+  test('bypassPermissions (Turbo) auto-approves non-interactive subagent permissions with allow_once while preserving interactive questions, allow_always safety, reject fallback, and file snapshots', async () => {
+    const workDir = join(sandboxDir, 'work-turbo-unit')
+    const appDataDir = join(sandboxDir, 'agy-appdata-turbo-unit')
+    const targetFile = join(workDir, 'edited.txt')
+    await mkdir(workDir, { recursive: true })
+    await writeFile(targetFile, 'before\n', 'utf8')
+    const swarmDir = join(appDataDir, 'brain', 'native-turbo-unit', '.system_generated', 'swarm')
+    await mkdir(swarmDir, { recursive: true })
+    await writeFile(join(swarmDir, 'members.json'), JSON.stringify({
+      members: {
+        't05-old-reduction': { conversation_id: 'child-conv-t05' },
+      },
+    }), 'utf8')
+
+    let onMessage: ((method: string, params: Record<string, unknown>, id?: number | string) => void) | undefined
+    const promptResolvers: Array<(value: Record<string, unknown>) => void> = []
+    const replies: Array<{ id: number | string; result?: Record<string, unknown>; errorCode?: number }> = []
+    const emitted: Record<string, unknown>[] = []
+    const appended: Record<string, unknown>[] = []
+
+    const unitAcp = {
+      sessionId: 'native-turbo-unit',
+      modelId: 'gemini-4-neon',
+      supportsImages: true,
+      supportsHttpMcp: true,
+      supportsSystemPromptAppend: true,
+      isOpen: true,
+      initialAvailableCommands: [],
+      launchedWithBypassPermissions: true,
+      permissionMode: 'bypassPermissions' as 'default' | 'bypassPermissions',
+      drained: Promise.resolve(),
+      set onMessage(fn: typeof onMessage) { onMessage = fn },
+      get onMessage() { return onMessage },
+      prompt: () => new Promise<Record<string, unknown>>(resolve => { promptResolvers.push(resolve) }),
+      reply: (id: number | string, result?: Record<string, unknown>, errorCode?: number) => {
+        replies.push({ id, result, errorCode })
+        return true
+      },
+      cancel: () => {
+        const resolve = promptResolvers.pop()
+        if (resolve) setTimeout(() => resolve({ stopReason: 'cancelled' }), 5)
+        return true
+      },
+      end: () => {},
+      close: () => {},
+    }
+
+    const conv = new AntigravityConversation(
+      unitAcp as unknown as ConstructorParameters<typeof AntigravityConversation>[0],
+      msg => emitted.push(msg),
+      async entries => { appended.push(...entries) },
+      {
+        sessionId: 'turbo-unit-session',
+        workDir,
+        antigravityAppDataDir: appDataDir,
+      },
+    )
+
+    expect(conv.send([{ type: 'text', text: 'Run swarm task in Turbo' }], 'u-turbo-1')).toBe(true)
+    await waitUntil(() => promptResolvers.length === 1)
+
+    // 1. Subagent run_command with both allow_once and allow_always auto-approves with allow_once ONLY
+    onMessage?.('session/request_permission', {
+      sessionId: 'native-turbo-unit',
+      toolCall: {
+        toolCallId: 'child-conv-t05:call_cmd_1',
+        name: 'run_command',
+        title: 'ls -la',
+        rawInput: { CommandLine: 'ls -la', toolSummary: 'List files' },
+        status: 'pending',
+      },
+      options: [
+        { optionId: 'allow_always_cmd', name: 'Always allow ls', kind: 'allow_always' },
+        { optionId: 'allow_once_cmd', name: 'Allow once', kind: 'allow_once' },
+        { optionId: 'reject_once_cmd', name: 'Deny', kind: 'reject_once' },
+      ],
+    }, 'perm-cmd-1')
+
+    expect(replies).toContainEqual({
+      id: 'perm-cmd-1',
+      result: { outcome: { outcome: 'selected', optionId: 'allow_once_cmd' } },
+      errorCode: undefined,
+    })
+    expect(emitted.filter(m => m.type === 'control_request')).toHaveLength(0)
+    const cmdToolUse = emitted.find(m => {
+      const blocks = (m.message as { content?: Array<Record<string, unknown>> } | undefined)?.content
+      return blocks?.some(b => b.type === 'tool_use' && b.id === 'child-conv-t05:call_cmd_1')
+    })
+    expect(cmdToolUse).toBeDefined()
+    expect(((cmdToolUse!.message as { content: Array<Record<string, unknown>> }).content)[0]!).toMatchObject({
+      name: 'Bash',
+      input: {
+        command: 'ls -la',
+        description: 'List files',
+      },
+    })
+    onMessage?.('session/update', {
+      sessionId: 'native-turbo-unit',
+      update: { sessionUpdate: 'tool_call_update', toolCallId: 'child-conv-t05:call_cmd_1', status: 'completed', rawOutput: { output: 'edited.txt' } },
+    })
+
+    // 2. Subagent edit_file after sparse tool_call auto-approves with allow_once AND records pre-edit file snapshot
+    onMessage?.('session/update', {
+      sessionId: 'native-turbo-unit',
+      update: {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'child-conv-t05:call_edit_1',
+        name: 'edit_file',
+        title: 'Edit edited.txt',
+        status: 'in_progress',
+      },
+    })
+    onMessage?.('session/request_permission', {
+      sessionId: 'native-turbo-unit',
+      toolCall: {
+        toolCallId: 'child-conv-t05:call_edit_1',
+        name: 'edit_file',
+        rawInput: { Path: targetFile, Target: 'before', Replacement: 'after' },
+        status: 'pending',
+      },
+      options: [
+        { optionId: 'allow_once_edit', name: 'Allow once', kind: 'allow_once' },
+        { optionId: 'allow_always_edit', name: 'Always allow edits', kind: 'allow_always' },
+        { optionId: 'reject_once_edit', name: 'Deny', kind: 'reject_once' },
+      ],
+    }, 'perm-edit-1')
+
+    expect(replies).toContainEqual({
+      id: 'perm-edit-1',
+      result: { outcome: { outcome: 'selected', optionId: 'allow_once_edit' } },
+      errorCode: undefined,
+    })
+    expect(emitted.filter(m => m.type === 'control_request')).toHaveLength(0)
+    await writeFile(targetFile, 'after\n', 'utf8')
+    onMessage?.('session/update', {
+      sessionId: 'native-turbo-unit',
+      update: { sessionUpdate: 'tool_call_update', toolCallId: 'child-conv-t05:call_edit_1', status: 'completed', rawOutput: {} },
+    })
+
+    // 3. Subagent interactive <childId>:interaction_* question MUST still prompt even in Turbo
+    onMessage?.('session/request_permission', {
+      sessionId: 'native-turbo-unit',
+      toolCall: {
+        toolCallId: 'child-conv-t05:interaction_q1',
+        title: 'Pick deploy target',
+        rawInput: { question: 'Pick deploy target' },
+        status: 'pending',
+      },
+      options: [
+        { optionId: 'opt_staging', name: 'Staging', kind: 'allow_once' },
+        { optionId: 'opt_prod', name: 'Production', kind: 'allow_once' },
+      ],
+    }, 'perm-inter-1')
+
+    const interactionReqs = emitted.filter(m => m.type === 'control_request') as Array<{ request_id: string; request: Record<string, unknown> }>
+    expect(interactionReqs).toHaveLength(1)
+    expect(interactionReqs[0]!.request.tool_name).toBe('AskUserQuestion')
+    expect(interactionReqs[0]!.request.subagent_name).toBe('t05-old-reduction')
+    expect(conv.respond(interactionReqs[0]!.request_id, true, { answers: { 'Pick deploy target': 'Staging' } })).toBe(true)
+    expect(replies).toContainEqual({
+      id: 'perm-inter-1',
+      result: { outcome: { outcome: 'selected', optionId: 'opt_staging' } },
+      errorCode: undefined,
+    })
+
+    // 4. Native elicitation/create question MUST still prompt in Turbo
+    onMessage?.('elicitation/create', {
+      sessionId: 'native-turbo-unit',
+      toolCallId: 'call_elicit_turbo',
+      mode: 'form',
+      message: 'The agent has a question.',
+      requestedSchema: {
+        type: 'object',
+        properties: {
+          q1: {
+            type: 'string',
+            title: 'Release channel',
+            oneOf: [
+              { const: 'beta', title: 'Beta' },
+              { const: 'stable', title: 'Stable' },
+            ],
+          },
+          q1_other: { type: 'string', title: 'Other' },
+        },
+        required: ['q1'],
+      },
+    }, 'elicit-turbo-1')
+    const afterElicitReqs = emitted.filter(m => m.type === 'control_request') as Array<{ request_id: string; request: Record<string, unknown> }>
+    expect(afterElicitReqs).toHaveLength(2)
+    expect(afterElicitReqs[1]!.request.tool_name).toBe('AskUserQuestion')
+    expect(conv.respond(afterElicitReqs[1]!.request_id, true, { answers: { 'Release channel': 'Beta' } })).toBe(true)
+    expect(replies).toContainEqual({
+      id: 'elicit-turbo-1',
+      result: { action: 'accept', content: { q1: 'beta' } },
+      errorCode: undefined,
+    })
+
+    // 5. Permission with ONLY allow_always (no allow_once) MUST NOT silently promote to persistent allow_always
+    onMessage?.('session/request_permission', {
+      sessionId: 'native-turbo-unit',
+      toolCall: {
+        toolCallId: 'child-conv-t05:call_perm_only_always',
+        name: 'run_command',
+        title: 'Persistent grant',
+        rawInput: { CommandLine: 'chmod +x script.sh' },
+        status: 'pending',
+      },
+      options: [
+        { optionId: 'allow_always_only', name: 'Always allow chmod', kind: 'allow_always' },
+        { optionId: 'reject_only', name: 'Deny', kind: 'reject_once' },
+      ],
+    }, 'perm-always-only')
+
+    const afterAlwaysOnlyReqs = emitted.filter(m => m.type === 'control_request') as Array<{ request_id: string; request: Record<string, unknown> }>
+    expect(afterAlwaysOnlyReqs).toHaveLength(3)
+    expect(afterAlwaysOnlyReqs[2]!.request.tool_name).toBe('Bash')
+    expect(afterAlwaysOnlyReqs[2]!.request.subagent_name).toBe('t05-old-reduction')
+    expect(replies.some(r => r.id === 'perm-always-only')).toBe(false)
+    expect(conv.respond(afterAlwaysOnlyReqs[2]!.request_id, false)).toBe(true)
+    expect(replies).toContainEqual({
+      id: 'perm-always-only',
+      result: { outcome: { outcome: 'selected', optionId: 'reject_only' } },
+      errorCode: undefined,
+    })
+
+    // 6. Permission with no allow options falls back to reject_once without emitting a card
+    onMessage?.('session/request_permission', {
+      sessionId: 'native-turbo-unit',
+      toolCall: {
+        toolCallId: 'child-conv-t05:call_reject_only',
+        name: 'run_command',
+        title: 'Blocked command',
+        rawInput: { CommandLine: 'rm -rf /' },
+        status: 'pending',
+      },
+      options: [
+        { optionId: 'reject_blocked', name: 'Deny', kind: 'reject_once' },
+      ],
+    }, 'perm-reject-only')
+    expect(emitted.filter(m => m.type === 'control_request')).toHaveLength(3)
+    expect(replies).toContainEqual({
+      id: 'perm-reject-only',
+      result: { outcome: { outcome: 'selected', optionId: 'reject_blocked' } },
+      errorCode: undefined,
+    })
+
+    // 7. Non-bypass mode still prompts for subagent commands
+    unitAcp.permissionMode = 'default'
+    onMessage?.('session/request_permission', {
+      sessionId: 'native-turbo-unit',
+      toolCall: {
+        toolCallId: 'child-conv-t05:call_cmd_default',
+        name: 'run_command',
+        title: 'grep foo',
+        rawInput: { CommandLine: 'grep foo .' },
+        status: 'pending',
+      },
+      options: [
+        { optionId: 'allow_once_default', name: 'Allow once', kind: 'allow_once' },
+        { optionId: 'reject_once_default', name: 'Deny', kind: 'reject_once' },
+      ],
+    }, 'perm-default-1')
+    const afterDefaultReqs = emitted.filter(m => m.type === 'control_request') as Array<{ request_id: string; request: Record<string, unknown> }>
+    expect(afterDefaultReqs).toHaveLength(4)
+    expect(afterDefaultReqs[3]!.request.tool_name).toBe('Bash')
+    expect(afterDefaultReqs[3]!.request.subagent_name).toBe('t05-old-reduction')
+    expect(conv.respond(afterDefaultReqs[3]!.request_id, true)).toBe(true)
+
+    promptResolvers.pop()?.({ stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 25 } })
+    await conv.pendingTurnCompletion
+
+    // Verify file-history-snapshot recorded the auto-approved sparse edit's pre-edit state
+    const snapshotEntry = appended.find(e => e.type === 'file-history-snapshot') as {
+      snapshot?: { trackedFileBackups?: Record<string, { backupFileName?: string | null }> }
+    } | undefined
+    expect(snapshotEntry).toBeDefined()
+    const backups = snapshotEntry?.snapshot?.trackedFileBackups ?? {}
+    expect(Object.keys(backups).some(key => key.endsWith('edited.txt'))).toBe(true)
+  })
+
+  test('WS Turbo (bypassPermissions) auto-approves subagent commands on initial launch and after mid-turn switch to Turbo, and restores approval prompts after leaving Turbo', async () => {
+    const fake = await installFakeAgy(sandboxDir, 'ready')
+    process.env.PATH = `${fake.binDir}:/usr/bin:/bin`
+    const workDir = join(sandboxDir, 'work-turbo-ws')
+    const appDataDir = join(sandboxDir, 'agy-appdata-turbo-ws')
+    const prevAppDataDir = process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR
+    process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR = appDataDir
+    await mkdir(workDir, { recursive: true })
+    const swarmDir = join(appDataDir, 'brain', 'native-session-1', '.system_generated', 'swarm')
+    await mkdir(swarmDir, { recursive: true })
+    await writeFile(join(swarmDir, 'members.json'), JSON.stringify({
+      members: {
+        't05-old-reduction': { conversation_id: 'child-conv-t05' },
+      },
+    }), 'utf8')
+
+    const server = startServer(0, '127.0.0.1')
+    const baseUrl = `http://127.0.0.1:${server.port}`
+    const wsBaseUrl = `ws://127.0.0.1:${server.port}`
+
+    let ws: WebSocket | undefined
+    try {
+      // 1. New Antigravity session created in Turbo (bypassPermissions)
+      const createRes = await fetch(`${baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          workDir,
+          providerId: ANTIGRAVITY_PROVIDER_ID,
+          modelId: ANTIGRAVITY_DEFAULT_MODEL,
+          permissionMode: 'bypassPermissions',
+        }),
+      })
+      expect(createRes.status).toBe(201)
+      const { sessionId } = await createRes.json() as { sessionId: string }
+
+      const received: ServerMessage[] = []
+      ws = new WebSocket(`${wsBaseUrl}/ws/${sessionId}`)
+      await new Promise<void>((resolve, reject) => {
+        ws!.onopen = () => resolve()
+        ws!.onerror = () => reject(new Error('WS failed to connect'))
+      })
+      ws.onmessage = (event) => {
+        received.push(JSON.parse(String(event.data)) as ServerMessage)
+      }
+      const send = (msg: ClientMessage) => ws!.send(JSON.stringify(msg))
+
+      // Turn 1 in Turbo: subagent run_command auto-approves with allow_once without emitting permission_request
+      send({ type: 'user_message', content: 'Run team worker [swarm-subagent-perm]' })
+      await waitUntil(() => received.some(m => m.type === 'message_complete'))
+
+      expect(received.filter(m => m.type === 'permission_request')).toHaveLength(0)
+      expect(received.some(m => m.type === 'tool_use_complete' && m.toolUseId === 'child-conv-t05:call_swarm_1')).toBe(true)
+      expect(received.some(m => m.type === 'tool_result' && m.toolUseId === 'child-conv-t05:call_swarm_1')).toBe(true)
+
+      const wireAfterTurn1 = await fake.readWire()
+      const firstPermReply = wireAfterTurn1.find(w => w.id === 'perm-swarm-1')
+      expect(firstPermReply?.result).toEqual({ outcome: { outcome: 'selected', optionId: 'allow_once_swarm' } })
+
+      // 2. Leave Turbo -> default restarts without --dangerously-skip-permissions and restores subagent approval card
+      send({ type: 'set_permission_mode', mode: 'default' })
+      await waitUntil(() => received.some(m => m.type === 'permission_mode_changed' && m.mode === 'default'))
+
+      const completionsBeforeDefault = received.filter(m => m.type === 'message_complete').length
+      send({ type: 'user_message', content: 'Run team worker in default [swarm-subagent-perm]' })
+      await waitUntil(() => received.some(m => m.type === 'permission_request'))
+
+      const defaultPerm = received.find(m => m.type === 'permission_request') as Extract<ServerMessage, { type: 'permission_request' }>
+      expect(defaultPerm.toolName).toBe('Bash')
+      expect(defaultPerm.subagentName).toBe('t05-old-reduction')
+
+      // 3. Mid-turn switch from default -> Turbo defers restart until current turn completes, then restarts in Turbo
+      const spawnsBeforeMidTurnSwitch = (await fake.readWire()).filter(w => Array.isArray(w.argv)).length
+      send({ type: 'set_permission_mode', mode: 'bypassPermissions' })
+      await new Promise(resolve => setTimeout(resolve, 60))
+      expect((await fake.readWire()).filter(w => Array.isArray(w.argv)).length).toBe(spawnsBeforeMidTurnSwitch)
+
+      send({ type: 'permission_response', requestId: defaultPerm.requestId, allowed: true })
+      await waitUntil(() => received.filter(m => m.type === 'message_complete').length > completionsBeforeDefault)
+      await waitUntil(() => received.some(m => m.type === 'permission_mode_changed' && m.mode === 'bypassPermissions'))
+
+      const wireAfterReenter = await fake.readWire()
+      const reenterSpawn = wireAfterReenter.filter(w => Array.isArray(w.argv)).at(-1)
+      expect(reenterSpawn?.argv).toEqual(['acp', '--process-per-session', '--dangerously-skip-permissions'])
+
+      // 4. Subsequent turn after switching back to Turbo auto-approves subagent commands with zero new permission_request cards
+      const permCountBeforeTurbo2 = received.filter(m => m.type === 'permission_request').length
+      const completionsBeforeTurbo2 = received.filter(m => m.type === 'message_complete').length
+      send({ type: 'user_message', content: 'Run team worker after Turbo switch [swarm-subagent-perm]' })
+      await waitUntil(() => received.filter(m => m.type === 'message_complete').length > completionsBeforeTurbo2)
+
+      expect(received.filter(m => m.type === 'permission_request')).toHaveLength(permCountBeforeTurbo2)
+      const wireFinal = await fake.readWire()
+      const reenterPid = reenterSpawn!.pid
+      const reenterReply = wireFinal.find(w => w.pid === reenterPid && w.id === 'perm-swarm-1')
+      expect(reenterReply?.result).toEqual({ outcome: { outcome: 'selected', optionId: 'allow_once_swarm' } })
+    } finally {
+      ws?.close()
+      if (prevAppDataDir === undefined) delete process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR
+      else process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR = prevAppDataDir
+      await conversationService.stopAllSessionsAndWait(2_000)
+      server.stop(true)
+    }
+  }, 20_000)
 })
 
 async function waitUntil(predicate: () => boolean | Promise<boolean>, timeoutMs = 8_000): Promise<void> {

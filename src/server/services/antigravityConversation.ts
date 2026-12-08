@@ -3789,6 +3789,20 @@ export class AntigravityConversation {
       }
     }
 
+    // In Turbo (bypassPermissions), auto-approve non-interactive tool permission requests
+    // (such as native swarm/teamwork subagent tool calls that do not inherit the parent
+    // CLI's --dangerously-skip-permissions flag) with allow_once only, so session-scoped
+    // Turbo never promotes a one-shot approval into a persistent allow_always rule.
+    if (!question && this.acp.permissionMode === 'bypassPermissions') {
+      const allowOnceOption = options.find(option => option.kind === 'allow_once')
+      if (allowOnceOption) {
+        const projected = this.toolCall(turn, mergedTool)
+        this.recordFileToolPath(projected, 'pending')
+        this.replyPermission(rpcId, allowOnceOption)
+        return
+      }
+    }
+
     if (!question && !options.some(option => option.kind === 'allow_once' || option.kind === 'allow_always')) {
       this.replyPermission(rpcId, options.find(option => option.kind === 'reject_once'))
       return
