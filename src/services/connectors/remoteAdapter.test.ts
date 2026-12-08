@@ -80,3 +80,29 @@ test('OAuth and anonymous recipes need no local key and use the same check/auth 
     }
   } finally { await rm(root, { recursive: true, force: true }) }
 })
+
+test('remote adapter supports multi-field userConfig while preserving blank sensitive fields', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'remote-multifield-'))
+  try {
+    const f = fixture()
+    const saved: Array<Record<string, string | number | boolean>> = []
+    f.dependencies.saveConfiguration = (_r, cfg) => { saved.push(cfg) }
+    const multiRecipe: RemoteConnectorRecipe = {
+      ...recipe,
+      userConfig: [
+        { key: 'apiKey', type: 'string', title: 'API Key', sensitive: true, required: true },
+        { key: 'region', type: 'string', title: 'Region', options: ['cn', 'us'] },
+        { key: 'retries', type: 'number', title: 'Retries' },
+      ],
+    }
+    const adapter = createRemoteConnectorAdapter(definition, root, multiRecipe, f.dependencies)
+    await adapter.configure!({ apiKey: 'multi-secret', region: 'cn', retries: 3 })
+    expect(f.calls).toEqual(['deactivate'])
+    expect(saved).toEqual([{ apiKey: 'multi-secret', region: 'cn', retries: 3 }])
+    await expect(adapter.configure!({ region: 'invalid-region' })).rejects.toThrow('must be one of')
+    await expect(adapter.configure!({ unknownKey: 'nope' })).rejects.toThrow('Unsupported')
+    // Blank sensitive field only does not trigger deactivate/save
+    await adapter.configure!({ apiKey: '   ' })
+    expect(saved).toHaveLength(1)
+  } finally { await rm(root, { recursive: true, force: true }) }
+})

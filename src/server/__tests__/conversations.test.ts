@@ -2649,6 +2649,51 @@ describe('WebSocket Chat Integration', () => {
     expect(statusVerbs).not.toContain('Creating worktree')
   })
 
+  it('launches in place when a current-branch session enters a rebase conflict before its first turn', async () => {
+    const repoDir = await createCleanGitRepo()
+    // Create diverging edits on `upstream` and `main` so `git rebase upstream` stops in a conflict.
+    git(repoDir, 'checkout', '-b', 'upstream')
+    await fs.writeFile(path.join(repoDir, 'README.md'), 'upstream change\n')
+    git(repoDir, 'add', 'README.md')
+    git(repoDir, 'commit', '-m', 'upstream edit')
+    git(repoDir, 'checkout', 'main')
+    await fs.writeFile(path.join(repoDir, 'README.md'), 'local main change\n')
+    git(repoDir, 'add', 'README.md')
+    git(repoDir, 'commit', '-m', 'local edit')
+
+    // Session materialized while on `main` (e.g. opening the docked terminal on a new draft).
+    const { sessionId } = await sessionService.createSession(repoDir, {
+      branch: 'main',
+      worktree: false,
+    })
+
+    // User runs a conflicting rebase in the terminal before sending the first chat message.
+    expect(() => git(repoDir, 'rebase', 'upstream')).toThrow()
+    expect(git(repoDir, 'branch', '--show-current')).toBe('')
+
+    const messages = await runTurn(sessionId, 'Help me resolve this rebase conflict')
+    const types = messages.map((msg) => msg.type)
+    expect(types).not.toContain('error')
+    expect(types).toContain('message_complete')
+    // Must not abort or leave the in-progress rebase state.
+    expect(git(repoDir, 'branch', '--show-current')).toBe('')
+  })
+
+  it('does not revert a checkout switched in a terminal before the first turn of a current-branch session', async () => {
+    const repoDir = await createCleanGitRepo()
+    const { sessionId } = await sessionService.createSession(repoDir, {
+      branch: 'main',
+      worktree: false,
+    })
+
+    git(repoDir, 'switch', 'feature/rail')
+    expect(git(repoDir, 'branch', '--show-current')).toBe('feature/rail\n')
+
+    const messages = await runTurn(sessionId, 'Work on the switched branch')
+    expect(messages.map((msg) => msg.type)).toContain('message_complete')
+    expect(git(repoDir, 'branch', '--show-current')).toBe('feature/rail\n')
+  })
+
   it('emits the derived session title before the first response completes', async () => {
     const sessionId = `title-fast-${crypto.randomUUID()}`
     const messages: any[] = []

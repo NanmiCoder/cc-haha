@@ -137,3 +137,35 @@ test('lean discovery offers the compatible same-named skill the lean runtime wou
   expect(standard.skills).toHaveLength(1)
   expect(standard.skills[0]).toMatchObject({ name: 'review', source: 'bundled' })
 })
+
+test('exposes enabled custom connectors without static icons and standalone MCP servers as parseable pills', () => {
+  const custom = plugin('intranet-erp', {
+    source: 'intranet-erp@haha-custom',
+    repository: 'intranet-erp@haha-custom',
+    mcpServers: { service: { type: 'http', url: 'http://erp.internal/mcp' } },
+  })
+  const result = buildCapabilityMentions({
+    enabledPlugins: [custom],
+    commands: [],
+    brands: [{ id: 'intranet-erp', pluginId: 'intranet-erp@haha-custom', displayName: 'Intranet ERP', description: 'Internal orders', hasStaticIcon: false }],
+    standaloneMcpServers: [{ name: 'local-pg', description: 'MCP (stdio)' }, { name: 'ide' }, { name: 'plugin:foo:bar' }],
+  })
+  expect(result.plugins.map((item) => item.id)).toEqual(['intranet-erp@haha-custom', 'local-pg@mcp'])
+  const customMention = result.plugins.find((item) => item.id === 'intranet-erp@haha-custom')!
+  expect(customMention.displayName).toBe('Intranet ERP')
+  expect(customMention.icon).toBeUndefined()
+  const mcpMention = result.plugins.find((item) => item.id === 'local-pg@mcp')!
+  expect(mcpMention.mcpServerNames).toEqual(['local-pg'])
+  expect(parseUserMessageSegments(`${mcpMention.modelText} check tables`)).toEqual([
+    { type: 'plugin', id: 'local-pg@mcp', label: 'local-pg', modelText: mcpMention.modelText },
+    { type: 'text', text: ' check tables' },
+  ])
+  // Lean profile hides standalone MCP servers too
+  const lean = buildCapabilityMentions({
+    agentProfile: 'lean',
+    enabledPlugins: [custom],
+    commands: [],
+    standaloneMcpServers: [{ name: 'local-pg' }],
+  })
+  expect(lean.plugins).toEqual([])
+})

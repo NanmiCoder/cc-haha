@@ -227,7 +227,15 @@ export const browserUseApi = {
   abortTakeover(payload: { sessionId: string; takeoverId?: string; reason?: string }) {
     return api.post<TakeoverAbortResult>('/api/browser-use/takeover/abort', payload)
   },
-  buildLiveViewWsUrl(tabId?: string, options?: { ticket?: string | null; sessionId?: string | null }) {
+  buildLiveViewWsUrl(
+    tabId?: string,
+    options?: {
+      ticket?: string | null
+      sessionId?: string | null
+      target?: 'workspace' | 'chrome' | null
+      mode?: 'live' | 'pip' | null
+    },
+  ) {
     const base = getBaseUrl().replace(/\/+$/, '')
     const wsBase = base.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:')
     const targetTab = encodeURIComponent(tabId?.trim() || 'active')
@@ -243,14 +251,29 @@ export const browserUseApi = {
     if (sessionId) {
       params.set('sessionId', sessionId)
     }
+    if (options?.target === 'workspace' || options?.target === 'chrome') {
+      params.set('target', options.target)
+    }
+    if (options?.mode === 'pip') {
+      params.set('mode', 'pip')
+    }
     const qs = params.toString()
     return `${wsBase}/ws/browser-use-live/${targetTab}${qs ? `?${qs}` : ''}`
   },
-  async resolveLiveViewWsUrl(tabId?: string, options?: { sessionId?: string | null }): Promise<string> {
+  async resolveLiveViewWsUrl(
+    tabId?: string,
+    options?: {
+      sessionId?: string | null
+      target?: 'workspace' | 'chrome' | null
+      mode?: 'live' | 'pip' | null
+    },
+  ): Promise<string> {
     const ticket = await requestRemoteWsTicket()
     return this.buildLiveViewWsUrl(tabId, {
       ticket,
       ...(options?.sessionId ? { sessionId: options.sessionId } : {}),
+      ...(options?.target ? { target: options.target } : {}),
+      ...(options?.mode ? { mode: options.mode } : {}),
     })
   },
 }

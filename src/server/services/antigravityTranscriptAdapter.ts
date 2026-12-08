@@ -125,7 +125,11 @@ export function resolveAntigravityAppDataDir(override?: string): string {
   const configured = override?.trim()
     || process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR?.trim()
   if (configured) return path.resolve(configured)
-  return path.join(os.homedir(), '.gemini', 'antigravity-cli')
+  const userHome =
+    (process.platform === 'win32' ? process.env.USERPROFILE : process.env.HOME)?.trim() ||
+    process.env.HOME?.trim() ||
+    os.homedir()
+  return path.join(userHome, '.gemini', 'antigravity-cli')
 }
 
 export function isSafeAntigravityId(value: unknown): value is string {

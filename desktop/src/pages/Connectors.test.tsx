@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import '@testing-library/jest-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ALL_CONNECTORS } from '../../../src/services/connectors/catalog'
@@ -82,8 +82,7 @@ it('filters by added state and keeps a local fallback when a logo cannot load', 
   const view = render(<Connectors />)
   fireEvent.error(view.container.querySelector('img')!)
   expect(view.container.querySelector('img')).toBeNull()
-  fireEvent.click(screen.getByRole('button', { name: 'extensions.filter' }))
-  fireEvent.click(screen.getByRole('checkbox', { name: 'connectors.added' }))
+  fireEvent.click(screen.getByRole('button', { name: 'connectors.added' }))
   expect(screen.queryByText('connectors.feishu.name')).not.toBeInTheDocument()
   expect(screen.getByText('extensions.empty')).toBeInTheDocument()
 })
@@ -120,11 +119,14 @@ it.each(['feishu', 'dingtalk', 'wecom'] as const)('shows service-specific accoun
 })
 
 const remote: ConnectorDto = { ...item, id: 'remote-search', displayName: 'Remote Search', description: 'Search project documentation', category: 'search', capabilities: ['Search documents'], transport: 'mcp', credentialMode: 'isolated', setupFields: [{ key: 'apiKey', label: 'API key', secret: true }, { key: 'workspace', label: 'Workspace' }] }
+function pickDropdownFilter(triggerName: RegExp, listboxName: string, optionName: string) {
+  fireEvent.click(screen.getByRole('button', { name: triggerName }))
+  fireEvent.click(within(screen.getByRole('listbox', { name: listboxName })).getByRole('option', { name: optionName }))
+}
 it('filters remote catalog metadata by category and search', () => {
   useConnectorStore.setState({ items: [item, remote] })
   render(<Connectors />)
-  fireEvent.click(screen.getByRole('button', { name: 'extensions.filter' }))
-  fireEvent.change(screen.getByRole('combobox', { name: 'extensions.categories' }), { target: { value: 'search' } })
+  pickDropdownFilter(/extensions\.categories/, 'extensions.categories', 'connectors.category.search')
   expect(screen.getByRole('button', { name: 'Remote Search' })).toBeInTheDocument()
   expect(screen.queryByRole('button', { name: 'connectors.feishu.name' })).not.toBeInTheDocument()
   fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'absent' } })
@@ -134,6 +136,7 @@ it('validates partially entered remote configuration and sends it only on the ex
   useConnectorStore.setState({ items: [remote] })
   render(<Connectors />)
   fireEvent.click(screen.getByRole('button', { name: 'Remote Search' }))
+  fireEvent.click(screen.getByRole('tab', { name: 'connectors.tabs.connection' }))
   expect(screen.getByLabelText('API key')).toHaveAttribute('type', 'password')
   fireEvent.change(screen.getByLabelText('API key'), { target: { value: 'fake-key' } })
   fireEvent.click(screen.getByRole('button', { name: 'connectors.saveAndVerify' }))
@@ -168,6 +171,7 @@ it('still requires every setup field when a stored credential is being replaced'
   useConnectorStore.setState({ items: [{ ...remote, status: 'error', failedPhase: 'authorizing', connection: 'connected', verification: 'remote' }] })
   render(<Connectors />)
   fireEvent.click(screen.getByRole('button', { name: 'Remote Search' }))
+  fireEvent.click(screen.getByRole('tab', { name: 'connectors.tabs.connection' }))
   fireEvent.change(screen.getByLabelText('API key'), { target: { value: 'rotated-key' } })
   fireEvent.click(screen.getByRole('button', { name: 'connectors.saveAndVerify' }))
   expect(perform).not.toHaveBeenCalled()
@@ -226,6 +230,7 @@ it.each(['ready', 'disabled', 'error'] as const)('rotates configured credentials
   useConnectorStore.setState({ items: [{ ...remote, status, connection: 'connected', failedPhase: status === 'error' ? 'checking' : undefined }] })
   render(<Connectors />)
   fireEvent.click(screen.getByRole('button', { name: 'Remote Search' }))
+  fireEvent.click(screen.getByRole('tab', { name: 'connectors.tabs.connection' }))
   expect(screen.getByRole('button', { name: 'connectors.saveAndVerify' })).toBeDisabled()
   fireEvent.change(screen.getByLabelText('API key'), { target: { value: 'rotated-key' } })
   fireEvent.change(screen.getByLabelText('Workspace'), { target: { value: 'workspace' } })
@@ -244,16 +249,15 @@ it('separates tools from services and filters domestic and global services witho
   useConnectorStore.setState({ items: [item, { ...remote, region: 'global' }, tool] })
   const view = render(<Connectors />)
   expect(screen.queryByRole('button', { name: 'Test skill' })).not.toBeInTheDocument()
-  fireEvent.click(screen.getByRole('button', { name: 'extensions.filter' }))
-  fireEvent.change(screen.getByRole('combobox', { name: 'connectors.region' }), { target: { value: 'china' } })
+  pickDropdownFilter(/connectors\.region/, 'connectors.region', 'connectors.region.china')
   expect(screen.getByRole('button', { name: 'connectors.feishu.name' })).toBeInTheDocument()
   expect(screen.queryByRole('button', { name: 'Remote Search' })).not.toBeInTheDocument()
-  fireEvent.change(screen.getByRole('combobox', { name: 'connectors.region' }), { target: { value: 'global' } })
+  pickDropdownFilter(/connectors\.region/, 'connectors.region', 'connectors.region.global')
   expect(screen.queryByRole('button', { name: 'connectors.feishu.name' })).not.toBeInTheDocument()
   expect(screen.getByRole('button', { name: 'Remote Search' })).toBeInTheDocument()
   view.rerender(<Connectors mode="skills" />)
   expect(screen.getByRole('button', { name: 'Test skill' })).toBeInTheDocument()
-  expect(screen.queryByRole('combobox', { name: 'connectors.region' })).not.toBeInTheDocument()
+  expect(screen.queryByRole('button', { name: /connectors\.region/ })).not.toBeInTheDocument()
   expect(screen.queryByRole('button', { name: 'Remote Search' })).not.toBeInTheDocument()
 })
 it('describes installed skill bundles without account or runtime readiness claims and checks without credential consent', () => {
@@ -286,26 +290,28 @@ it('renders Remotion in the plugin catalog without duplicating it among pure ski
   const rows = () => view.container.querySelectorAll('img').length
   expect(rows()).toBe(50)
   expect(screen.getByRole('button', { name: 'Remotion' })).toBeInTheDocument()
-  fireEvent.click(screen.getByRole('button', { name: 'extensions.filter' }))
-  fireEvent.change(screen.getByRole('combobox', { name: 'connectors.region' }), { target: { value: 'china' } })
+  pickDropdownFilter(/connectors\.region/, 'connectors.region', 'connectors.region.china')
   expect(rows()).toBe(22)
-  fireEvent.change(screen.getByRole('combobox', { name: 'connectors.region' }), { target: { value: 'global' } })
+  pickDropdownFilter(/connectors\.region/, 'connectors.region', 'connectors.region.global')
   expect(rows()).toBe(24)
   view.rerender(<Connectors mode="skills" />)
   expect(rows()).toBe(5)
   expect(screen.queryByRole('button', { name: 'Remotion' })).not.toBeInTheDocument()
-  for (const category of ['development', 'design']) expect(screen.getByRole('option', { name: `connectors.category.${category}` })).toBeInTheDocument()
-  for (const category of ['office', 'search', 'maps', 'data', 'finance', 'legal', 'productivity']) expect(screen.queryByRole('option', { name: `connectors.category.${category}` })).not.toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button', { name: /extensions\.categories/ }))
+  const categoryList = screen.getByRole('listbox', { name: 'extensions.categories' })
+  for (const category of ['development', 'design']) expect(within(categoryList).getByRole('option', { name: `connectors.category.${category}` })).toBeInTheDocument()
+  for (const category of ['office', 'search', 'maps', 'data', 'finance', 'legal', 'productivity']) expect(within(categoryList).queryByRole('option', { name: `connectors.category.${category}` })).not.toBeInTheDocument()
 })
 
-it('uses plugin language for the mixed market and omits redundant connector badges on service rows', () => {
+it('uses unified search copy on the All tab with custom dropdown filter chips and omits redundant badges', () => {
   render(<Connectors />)
-  expect(screen.getByRole('searchbox', { name: 'extensions.searchPlugins' })).toHaveAttribute('placeholder', 'extensions.searchPlugins')
+  expect(screen.getByRole('searchbox', { name: 'extensions.searchAll' })).toHaveAttribute('placeholder', 'extensions.searchAll')
   expect(screen.queryByText('extensions.pluginsSubtitle')).not.toBeInTheDocument()
-  expect(screen.getByRole('button', { name: 'extensions.filter' })).toHaveAttribute('aria-expanded', 'false')
+  expect(screen.getByRole('button', { name: /connectors\.region/ })).toHaveAttribute('aria-haspopup', 'listbox')
+  expect(screen.getByRole('button', { name: /extensions\.categories/ })).toHaveAttribute('aria-haspopup', 'listbox')
+  expect(screen.getByRole('button', { name: 'connectors.added' })).toHaveAttribute('aria-pressed', 'false')
   expect(screen.queryByRole('radiogroup')).not.toBeInTheDocument()
   expect(screen.queryByRole('combobox')).not.toBeInTheDocument()
-  expect(screen.queryByRole('checkbox')).not.toBeInTheDocument()
   expect(screen.queryByText('connectors.kind')).not.toBeInTheDocument()
   expect(screen.queryByText('connectors.subtitle')).not.toBeInTheDocument()
 })
@@ -327,36 +333,33 @@ it('uses the shared skill query and installed filter without presenting a second
   expect(screen.getByRole('dialog')).not.toHaveTextContent('connectors.toolKind')
 })
 
-it('combines added state, region, category and search in the filter panel, restores focus on Escape, and resets only filters', () => {
+it('combines added state, region, category and search with custom dropdown chips, restores focus on Escape, and resets only filters', () => {
   useConnectorStore.setState({ items: [item, { ...remote, region: 'global', installed: true }, { ...remote, id: 'uninstalled-search', displayName: 'Uninstalled Search', region: 'global', installed: false }] })
   render(<Connectors />)
-  const trigger = screen.getByRole('button', { name: 'extensions.filter' })
-  expect(screen.queryByRole('region', { name: 'extensions.filter' })).not.toBeInTheDocument()
+  const addedChip = screen.getByRole('button', { name: 'connectors.added' })
+  const categoryChip = screen.getByRole('button', { name: /extensions\.categories/ })
   fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'Search' } })
-  fireEvent.click(trigger)
-  expect(trigger).toHaveAttribute('aria-expanded', 'true')
-  fireEvent.click(screen.getByRole('checkbox', { name: 'connectors.added' }))
-  fireEvent.change(screen.getByRole('combobox', { name: 'connectors.region' }), { target: { value: 'global' } })
-  const category = screen.getByRole('combobox', { name: 'extensions.categories' })
-  fireEvent.change(category, { target: { value: 'search' } })
+  fireEvent.click(addedChip)
+  expect(addedChip).toHaveAttribute('aria-pressed', 'true')
+  pickDropdownFilter(/connectors\.region/, 'connectors.region', 'connectors.region.global')
+  pickDropdownFilter(/extensions\.categories/, 'extensions.categories', 'connectors.category.search')
   expect(screen.getByRole('button', { name: 'Remote Search' })).toBeInTheDocument()
   expect(screen.queryByRole('button', { name: 'Uninstalled Search' })).not.toBeInTheDocument()
   expect(screen.queryByRole('button', { name: 'connectors.feishu.name' })).not.toBeInTheDocument()
-  expect(trigger).toHaveTextContent('3')
-  category.focus()
-  fireEvent.keyDown(category, { key: 'Escape' })
-  expect(screen.queryByRole('region', { name: 'extensions.filter' })).not.toBeInTheDocument()
-  expect(trigger).toHaveFocus()
-  expect(trigger).toHaveAttribute('aria-expanded', 'false')
-  fireEvent.click(trigger)
-  expect(screen.getByRole('checkbox', { name: 'connectors.added' })).toBeChecked()
+  // Escape closes an open filter dropdown and restores focus to its chip trigger.
+  fireEvent.click(categoryChip)
+  expect(screen.getByRole('listbox', { name: 'extensions.categories' })).toBeInTheDocument()
+  fireEvent.keyDown(document, { key: 'Escape' })
+  expect(screen.queryByRole('listbox')).not.toBeInTheDocument()
+  expect(categoryChip).toHaveFocus()
+  expect(categoryChip).toHaveAttribute('aria-expanded', 'false')
   fireEvent.click(screen.getByRole('button', { name: 'connectors.resetFilters' }))
-  expect(screen.getByRole('checkbox', { name: 'connectors.added' })).not.toBeChecked()
-  expect(screen.getByRole('combobox', { name: 'connectors.region' })).toHaveValue('all')
-  expect(screen.getByRole('combobox', { name: 'extensions.categories' })).toHaveValue('all')
+  expect(addedChip).toHaveAttribute('aria-pressed', 'false')
+  expect(screen.getByRole('button', { name: /connectors\.region/ })).toHaveTextContent('connectors.region.all')
+  expect(categoryChip).toHaveTextContent('connectors.all')
   expect(screen.getByRole('searchbox')).toHaveValue('Search')
   expect(screen.getByRole('button', { name: 'Uninstalled Search' })).toBeInTheDocument()
-  expect(trigger).not.toHaveTextContent('3')
+  expect(screen.queryByRole('button', { name: 'connectors.resetFilters' })).not.toBeInTheDocument()
 })
 
 it('manages all installed packages including pure skills without market filters or uninstalled entries', () => {
@@ -367,7 +370,9 @@ it('manages all installed packages including pure skills without market filters 
   expect(screen.getByRole('button', { name: 'Managed skill' })).toBeInTheDocument()
   expect(screen.queryByRole('button', { name: 'Remote Search' })).not.toBeInTheDocument()
   expect(screen.getAllByRole('button', { name: 'market.uninstall.action' })).toHaveLength(2)
-  expect(screen.queryByRole('button', { name: 'extensions.filter' })).not.toBeInTheDocument()
+  expect(screen.queryByRole('button', { name: /connectors\.region/ })).not.toBeInTheDocument()
+  expect(screen.queryByRole('button', { name: /extensions\.categories/ })).not.toBeInTheDocument()
+  expect(screen.queryByRole('button', { name: 'connectors.added' })).not.toBeInTheDocument()
   fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'Managed skill' } })
   expect(screen.queryByRole('button', { name: 'connectors.feishu.name' })).not.toBeInTheDocument()
   expect(screen.getByRole('button', { name: 'Managed skill' })).toBeInTheDocument()
@@ -427,4 +432,49 @@ it('colors each card status with the shared status vocabulary, never the brand',
     expect(status.className).not.toContain('brand')
     view.unmount()
   }
+})
+
+it('renders custom and third-party plugin badges, filters by scopeFilter, and approves custom connector trust', async () => {
+  const approveTrust = vi.fn(async () => ({ ...item, id: 'custom-wiki', source: 'custom' as const, trustState: 'trusted' as const }))
+  const customItem: ConnectorDto = {
+    ...remote,
+    id: 'custom-wiki',
+    displayName: 'Custom Wiki',
+    pluginId: 'custom-wiki@haha-custom',
+    source: 'custom',
+    customKind: 'mcp-remote',
+    mcpTransport: 'http',
+    endpoint: 'http://wiki.internal/mcp',
+    trustState: 'approval-required',
+    configHash: 'sha256-test123',
+    editable: true,
+    removable: true,
+    setupFields: undefined,
+  }
+  const pluginItem: ConnectorDto = {
+    ...remote,
+    id: 'plugin-sentry',
+    displayName: 'Sentry Plugin',
+    pluginId: 'sentry@team',
+    source: 'plugin',
+    setupFields: undefined,
+  }
+  useConnectorStore.setState({ items: [customItem, pluginItem], approveTrust })
+
+  const view = render(<Connectors scopeFilter="connectors" />)
+  expect(screen.getByRole('button', { name: 'Custom Wiki' })).toBeInTheDocument()
+  expect(screen.queryByRole('button', { name: 'Sentry Plugin' })).not.toBeInTheDocument()
+  expect(screen.getByText('connectors.source.custom')).toBeInTheDocument()
+  expect(screen.getByText('connectors.trust.approvalRequired')).toBeInTheDocument()
+
+  fireEvent.click(screen.getByRole('button', { name: 'Custom Wiki' }))
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', { name: 'connectors.trust.approve' }))
+  })
+  expect(approveTrust).toHaveBeenCalledWith('custom-wiki', 'sha256-test123')
+
+  view.rerender(<Connectors scopeFilter="plugins" />)
+  expect(screen.getByRole('button', { name: 'Sentry Plugin' })).toBeInTheDocument()
+  expect(screen.queryByRole('button', { name: 'Custom Wiki' })).not.toBeInTheDocument()
+  expect(screen.getByText('connectors.source.plugin')).toBeInTheDocument()
 })

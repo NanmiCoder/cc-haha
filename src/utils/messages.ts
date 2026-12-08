@@ -3335,10 +3335,8 @@ export function handleMessageFromStream(
     return
   }
 
-  if (message.event.type === 'message_start') {
-    if (message.ttftMs != null) {
-      onApiMetrics?.({ ttftMs: message.ttftMs })
-    }
+  if (message.ttftMs != null) {
+    onApiMetrics?.({ ttftMs: message.ttftMs })
   }
 
   if (message.event.type === 'message_stop') {

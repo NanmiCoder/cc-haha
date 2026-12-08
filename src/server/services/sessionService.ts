@@ -443,6 +443,8 @@ export type TranscriptUsageSnapshot = {
   totalAPIDuration: number
   totalDecodeDuration: number
   totalTtftDuration: number
+  totalTtftCount: number
+  lastTtftDuration: number | null
   totalDuration: number
   totalLinesAdded: number
   totalLinesRemoved: number
@@ -3915,6 +3917,8 @@ export class SessionService {
           // them from, so callers must treat 0 as "unknown" rather than "instant".
           totalDecodeDuration: 0,
           totalTtftDuration: 0,
+          totalTtftCount: 0,
+          lastTtftDuration: null,
           totalDuration:
             firstUsageAt !== null && lastUsageAt !== null
               ? Math.max(0, lastUsageAt - firstUsageAt)
@@ -3979,6 +3983,8 @@ export class SessionService {
           totalAPIDuration: 0,
           totalDecodeDuration: 0,
           totalTtftDuration: 0,
+          totalTtftCount: 0,
+          lastTtftDuration: null,
           totalDuration: totals.totalDuration,
           totalLinesAdded: 0,
           totalLinesRemoved: 0,

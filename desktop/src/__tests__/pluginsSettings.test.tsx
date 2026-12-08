@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import '@testing-library/jest-dom'
 
 import { DesktopSettings as Settings } from '../pages/Settings'
+import { pluginsApi } from '../api/plugins'
 import { usePluginStore } from '../stores/pluginStore'
 import { useSettingsStore } from '../stores/settingsStore'
 import { useSessionStore } from '../stores/sessionStore'
@@ -710,5 +711,63 @@ describe('Settings > Plugins tab', () => {
         `expected a warning toast, got ${JSON.stringify(toasts)}`,
       ).toBe(true)
     })
+  })
+
+  it('loads and saves live userConfig options in PluginDetail', async () => {
+    const getOptionsSpy = vi.spyOn(pluginsApi, 'getPluginOptions').mockResolvedValue({
+      pluginId: 'internal-plugin@team',
+      fields: [
+        { key: 'apiToken', title: 'API Token', type: 'string', sensitive: true, required: true },
+        { key: 'env', title: 'Environment', type: 'string', options: ['prod', 'staging'], required: true },
+      ],
+      values: { env: 'prod' },
+      configuredSecretKeys: ['apiToken'],
+    })
+    const saveOptionsSpy = vi.spyOn(pluginsApi, 'savePluginOptions').mockResolvedValue({
+      pluginId: 'internal-plugin@team',
+      fields: [],
+      values: { env: 'staging' },
+      configuredSecretKeys: ['apiToken'],
+    })
+
+    usePluginStore.setState({
+      selectedPlugin: {
+        id: 'internal-plugin@team',
+        name: 'internal-plugin',
+        marketplace: 'team',
+        scope: 'user',
+        enabled: true,
+        hasErrors: false,
+        isBuiltin: false,
+        description: 'Internal team plugin',
+        componentCounts: { commands: 0, agents: 0, skills: 0, hooks: 0, mcpServers: 1, lspServers: 0 },
+        capabilities: { commands: [], agents: [], skills: [], hooks: [], mcpServers: ['internal'], lspServers: [] },
+        commandEntries: [],
+        agentEntries: [],
+        hookEntries: [],
+        skillEntries: [],
+        mcpServerEntries: [],
+        errors: [],
+      },
+    })
+
+    render(<Settings />)
+    switchToPluginsTab()
+
+    await waitFor(() => expect(screen.getByText('Plugin settings')).toBeInTheDocument())
+    fireEvent.click(screen.getByLabelText(/Environment/))
+    fireEvent.click(screen.getByRole('option', { name: 'staging' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Save settings' }))
+
+    await waitFor(() => {
+      expect(saveOptionsSpy).toHaveBeenCalledWith({
+        id: 'internal-plugin@team',
+        values: { env: 'staging' },
+        cwd: '/workspace/project',
+      })
+    })
+
+    getOptionsSpy.mockRestore()
+    saveOptionsSpy.mockRestore()
   })
 })

@@ -565,14 +565,13 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     [],
   )
   const promptOptimize = usePromptOptimize({
-    sessionId: !isMemberSession && !isAntigravity ? (activeTabId ?? null) : null,
-    disabled: composerDisabled || dictationLive || isAntigravity || (showLaunchControls && !launchReady),
+    sessionId: !isMemberSession ? (activeTabId ?? null) : null,
+    disabled: composerDisabled || dictationLive || (showLaunchControls && !launchReady),
     getDraft: getPromptOptimizeDraft,
     applyDraft: applyOptimizedDraft,
   })
   const canOptimizePrompt =
     !isMemberSession &&
-    !isAntigravity &&
     Boolean(activeTabId) &&
     !composerDisabled &&
     !dictationLive &&
@@ -1466,36 +1465,50 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
         setLaunchTransitioning(false)
       }
     }
-    if (showLaunchControls && activeLaunchWorkDir && resolvedLaunchBranch) {
-      let currentSessionBranch = gitInfo?.branch ?? null
+    if (showLaunchControls && activeLaunchWorkDir) {
+      let currentGitInfo = gitInfo
+      let currentSessionBranch = currentGitInfo?.branch ?? null
       const shouldVerifyLiveBranch =
+        Boolean(resolvedLaunchBranch) &&
         !launchUseWorktree && (
           (!launchBranchAutomatic && currentSessionBranch === resolvedLaunchBranch) ||
           (launchBranchAutomatic && currentSessionBranch !== resolvedLaunchBranch)
         )
-      if (shouldVerifyLiveBranch) {
+      if (!currentGitInfo || shouldVerifyLiveBranch) {
         setLaunchTransitioning(true)
         try {
           const latestGitInfo = await refreshGitInfo()
           if (latestGitInfo) {
+            currentGitInfo = latestGitInfo
             currentSessionBranch = latestGitInfo.branch
           }
         } finally {
           setLaunchTransitioning(false)
         }
       }
+      const pendingLaunch = currentGitInfo?.pendingLaunch ?? null
+      const pendingLaunchMismatch = pendingLaunch !== null && (
+        pendingLaunch.worktree !== launchUseWorktree ||
+        pendingLaunch.branch !== resolvedLaunchBranch
+      )
+      const pendingLaunchMatches = pendingLaunch !== null && !pendingLaunchMismatch
       const shouldReplaceForRepositoryLaunch =
-        launchUseWorktree ||
-        (currentSessionBranch ? resolvedLaunchBranch !== currentSessionBranch : true)
+        pendingLaunchMismatch || (
+          !pendingLaunchMatches &&
+          Boolean(resolvedLaunchBranch) && (
+            launchUseWorktree ||
+            (currentSessionBranch ? resolvedLaunchBranch !== currentSessionBranch : true)
+          )
+        )
       if (shouldReplaceForRepositoryLaunch) {
         setLaunchTransitioning(true)
         const placeholderSessionId = targetSessionId
         setPreparingTurn(placeholderSessionId, true)
         try {
-          const newSessionId = await replaceEmptySession(activeLaunchWorkDir, {
-            branch: resolvedLaunchBranch,
-            worktree: launchUseWorktree,
-          })
+          const replacementRepository = resolvedLaunchBranch
+            ? { branch: resolvedLaunchBranch, worktree: launchUseWorktree }
+            : undefined
+          const newSessionId = await replaceEmptySession(activeLaunchWorkDir, replacementRepository)
           if (!newSessionId) {
             setPreparingTurn(placeholderSessionId, false)
             return
@@ -2509,7 +2522,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
                 />
               )}
               <VoiceInputButton dictation={dictation} blocked={composerDisabled} mobile={isMobileComposer} />
-              {!isMemberSession && !isAntigravity && activeTabId && (
+              {!isMemberSession && activeTabId && (
                 <PromptOptimizeButton
                   controller={promptOptimize}
                   canOptimize={canOptimizePrompt}

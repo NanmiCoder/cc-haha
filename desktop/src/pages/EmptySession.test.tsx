@@ -2609,6 +2609,63 @@ describe('EmptySession', () => {
       })
     })
 
+    it('carries automatic and explicit launch branch state onto the materialized empty session', async () => {
+      mocks.getRepositoryContext.mockResolvedValue(okRepositoryContext({
+        currentBranch: 'main',
+        branches: [
+          {
+            name: 'main',
+            current: true,
+            local: true,
+            remote: false,
+            checkedOut: true,
+            worktreePath: '/workspace/project',
+          },
+          {
+            name: 'feature-x',
+            current: false,
+            local: true,
+            remote: false,
+            checkedOut: false,
+          },
+        ],
+      }))
+      mocks.createSession.mockResolvedValueOnce({ sessionId: 'auto-branch-session' })
+      useUIStore.getState().startNewSessionDraft('/workspace/project')
+      const autoDraft = useUIStore.getState().newSessionDraft!
+      const { unmount } = render(<EmptySession draftRevision={autoDraft.revision} initialWorkDir="/workspace/project" />)
+      expect(await screen.findByRole('button', { name: 'Location: project / main' })).toBeInTheDocument()
+
+      act(() => useUIStore.getState().requestDraftWorkspace('toggle-side'))
+      await waitFor(() => expect(mocks.createSession).toHaveBeenCalledTimes(1))
+      expect(useChatStore.getState().sessions['auto-branch-session']?.repositoryLaunchDraft).toEqual({
+        workDir: '/workspace/project',
+        branch: 'main',
+        useWorktree: false,
+        branchAutomatic: true,
+      })
+      unmount()
+
+      mocks.createSession.mockResolvedValueOnce({ sessionId: 'explicit-branch-session' })
+      useUIStore.getState().startNewSessionDraft('/workspace/project')
+      const explicitDraft = useUIStore.getState().newSessionDraft!
+      render(<EmptySession draftRevision={explicitDraft.revision} initialWorkDir="/workspace/project" />)
+      fireEvent.click(await screen.findByRole('button', { name: 'Location: project / main' }))
+      fireEvent.click(await screen.findByRole('menuitem', { name: /Branch/ }))
+      fireEvent.click(await screen.findByRole('option', { name: /feature-x/ }))
+      fireEvent.keyDown(document, { key: 'Escape' })
+      expect(await screen.findByRole('button', { name: 'Location: project / feature-x' })).toBeInTheDocument()
+
+      act(() => useUIStore.getState().requestDraftWorkspace('toggle-side'))
+      await waitFor(() => expect(mocks.createSession).toHaveBeenCalledTimes(2))
+      expect(useChatStore.getState().sessions['explicit-branch-session']?.repositoryLaunchDraft).toEqual({
+        workDir: '/workspace/project',
+        branch: 'feature-x',
+        useWorktree: false,
+        branchAutomatic: false,
+      })
+    })
+
     it('completes workspace setup in the background after the user switches tabs', async () => {
       let complete!: (value: { sessionId: string }) => void
       mocks.createSession.mockImplementationOnce(() => new Promise((resolve) => { complete = resolve }))
@@ -3951,7 +4008,12 @@ describe('EmptySession', () => {
     expect(mocks.cancelOptimizeDraftPrompt).toHaveBeenCalledWith(expect.any(String))
   })
 
-  it('hides the prompt optimization button when Antigravity engine is selected on a draft session', () => {
+  it('supports draft prompt optimization when Antigravity engine is selected', async () => {
+    mocks.optimizeDraftPrompt.mockReset()
+    mocks.optimizeDraftPrompt.mockResolvedValueOnce({
+      requestId: 'draft-agy-1',
+      optimizedPrompt: 'Inspect the Antigravity ACP login handler and add tests.',
+    })
     useProviderStore.setState({
       antigravityEnabled: true,
       antigravity: {
@@ -3969,7 +4031,27 @@ describe('EmptySession', () => {
 
     render(<EmptySession initialWorkDir="/workspace/project" />)
 
-    expect(screen.queryByTestId('prompt-optimize-button')).not.toBeInTheDocument()
+    const button = screen.getByTestId('prompt-optimize-button')
+    expect(button).toBeDisabled()
+
+    setComposerText('fix agy login', 'fix agy login'.length)
+    expect(button).toBeEnabled()
+    fireEvent.click(button)
+
+    await waitFor(() => {
+      expect(getComposerText()).toBe('Inspect the Antigravity ACP login handler and add tests.')
+    })
+    expect(mocks.createSession).not.toHaveBeenCalled()
+    expect(mocks.optimizeDraftPrompt).toHaveBeenCalledWith(
+      {
+        requestId: expect.any(String),
+        prompt: 'fix agy login',
+        workDir: '/workspace/project',
+        providerId: 'antigravity-acp',
+        modelId: 'gemini-3-pro',
+      },
+      expect.any(AbortSignal),
+    )
   })
 
 })

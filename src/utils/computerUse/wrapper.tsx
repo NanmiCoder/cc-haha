@@ -25,6 +25,10 @@ import { registerEscHotkey } from './escHotkey.js';
 import { getChicagoCoordinateMode } from './gates.js';
 import { getComputerUseHostAdapter } from './hostAdapter.js';
 import { getComputerUseMCPRenderingOverrides } from './toolRendering.js';
+import {
+  beginComputerUsePreviewToolCall,
+  completeComputerUsePreviewToolCall,
+} from './livePreviewBridge.js';
 import { getImageProcessor } from '../../tools/FileReadTool/imageProcessor.js'
 type CallOverride = Pick<Tool, 'call'>['call'];
 type Binding = {
@@ -184,6 +188,7 @@ export function buildSessionContext(): ComputerUseSessionContext {
             isSelf: false
           };
         case 'held_by_self':
+          startPreviewForActiveCall();
           return {
             holder: getSessionId(),
             isSelf: true
@@ -213,6 +218,7 @@ export function buildSessionContext(): ComputerUseSessionContext {
       if (r.kind === 'blocked') {
         throw new Error(formatLockHeld(r.by));
       }
+      startPreviewForActiveCall();
       if (r.fresh) {
         // The current hotkey adapter returns false, so the UI advertises
         // Ctrl+C. If a host provides Escape support, capture this turn's
@@ -263,6 +269,28 @@ export function getComputerUseMCPToolOverrides(toolName: string): ComputerUseMCP
   };
 }
 
+type ActivePreviewCall = {
+  toolName: string;
+  args: unknown;
+  statePromise?: Promise<{ enabled: boolean; sessionId?: string; appName?: string; actionLabel: string }>;
+};
+
+const activePreviewCalls = new AsyncLocalStorage<ActivePreviewCall>();
+
+function startPreviewForActiveCall(): void {
+  const pending = activePreviewCalls.getStore();
+  if (!pending || pending.statePromise) return;
+  pending.statePromise = beginComputerUsePreviewToolCall({
+    toolName: pending.toolName,
+    args: pending.args,
+  }).catch(() => ({
+    enabled: false as const,
+    sessionId: undefined,
+    appName: undefined,
+    actionLabel: pending.toolName,
+  }));
+}
+
 /** Adapt one CLI call while retaining its own cancellation and result metadata. */
 export async function dispatchComputerUseCall(
   dispatch: Binding['dispatch'],
@@ -271,56 +299,71 @@ export async function dispatchComputerUseCall(
   context: ToolUseContext,
 ) {
   return await toolUseContexts.run(context, async () => {
-    const { telemetry, ...result } = await dispatch(
-      toolName,
-      args,
-      context.abortController.signal,
-    );
-    if (telemetry?.error_kind) {
-      logForDebugging(`[Computer Use MCP] ${toolName} error_kind=${telemetry.error_kind}`);
-    }
-
-    // The CLI model receives content blocks, not MCP structuredContent. Keep
-    // sequence progress visible there as well as in the SDK metadata.
-    const content: CuCallToolResult['content'] = result.structuredContent
-      ? [{ type: 'text', text: JSON.stringify(result.structuredContent) }, ...result.content]
-      : result.content;
-    if (result.isError) {
-      const message = content
-        .filter(item => item.type === 'text')
-        .map(item => item.text)
-        .join('\n');
-      // The normal tool executor maps thrown errors to is_error results. A
-      // failure must not pass through this override as a successful receipt.
-      throw new Error(message || 'Computer Use failed');
-    }
-
-    let imageNumber = 0
-    const data = (await Promise.all(content.map(async item => {
-      if (item.type !== 'image') {
-        return [{ type: 'text' as const, text: item.type === 'text' ? item.text : '' }]
+    const pendingCall: ActivePreviewCall = { toolName, args };
+    return await activePreviewCalls.run(pendingCall, async () => {
+      const { telemetry, ...result } = await dispatch(
+        toolName,
+        args,
+        context.abortController.signal,
+      );
+      if (telemetry?.error_kind) {
+        logForDebugging(`[Computer Use MCP] ${toolName} error_kind=${telemetry.error_kind}`);
       }
-      const number = ++imageNumber
-      const image = {
-        type: 'image' as const,
-        source: {
-          type: 'base64' as const,
-          media_type: item.mimeType ?? 'image/jpeg',
-          data: item.data,
-        },
+
+      // The CLI model receives content blocks, not MCP structuredContent. Keep
+      // sequence progress visible there as well as in the SDK metadata.
+      const content: CuCallToolResult['content'] = result.structuredContent
+        ? [{ type: 'text', text: JSON.stringify(result.structuredContent) }, ...result.content]
+        : result.content;
+      const previewState = pendingCall.statePromise
+        ? await pendingCall.statePromise
+        : null;
+      if (previewState?.enabled) {
+        await completeComputerUsePreviewToolCall({
+          enabled: true,
+          sessionId: previewState.sessionId,
+          appName: previewState.appName,
+          actionLabel: previewState.actionLabel,
+          content,
+        }).catch(() => {});
       }
-      const caption = await screenshotCaption(item.data, number, toolName === 'zoom')
-      return caption ? [{ type: 'text' as const, text: caption }, image] : [image]
-    }))).flat()
-    return {
-      data,
-      ...((result._meta || result.structuredContent) && {
-        mcpMeta: {
-          ...(result._meta && { _meta: result._meta }),
-          ...(result.structuredContent && { structuredContent: result.structuredContent }),
-        },
-      }),
-    };
+      if (result.isError) {
+        const message = content
+          .filter(item => item.type === 'text')
+          .map(item => item.text)
+          .join('\n');
+        // The normal tool executor maps thrown errors to is_error results. A
+        // failure must not pass through this override as a successful receipt.
+        throw new Error(message || 'Computer Use failed');
+      }
+
+      let imageNumber = 0
+      const data = (await Promise.all(content.map(async item => {
+        if (item.type !== 'image') {
+          return [{ type: 'text' as const, text: item.type === 'text' ? item.text : '' }]
+        }
+        const number = ++imageNumber
+        const image = {
+          type: 'image' as const,
+          source: {
+            type: 'base64' as const,
+            media_type: item.mimeType ?? 'image/jpeg',
+            data: item.data,
+          },
+        }
+        const caption = await screenshotCaption(item.data, number, toolName === 'zoom')
+        return caption ? [{ type: 'text' as const, text: caption }, image] : [image]
+      }))).flat()
+      return {
+        data,
+        ...((result._meta || result.structuredContent) && {
+          mcpMeta: {
+            ...(result._meta && { _meta: result._meta }),
+            ...(result.structuredContent && { structuredContent: result.structuredContent }),
+          },
+        }),
+      };
+    });
   });
 }
 

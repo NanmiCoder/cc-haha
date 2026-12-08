@@ -925,6 +925,8 @@ export type WebSocketData = {
   channel: 'client' | 'sdk' | 'p2p' | 'browser-live'
   browserLiveTabId?: string
   browserLiveSessionId?: string
+  browserLiveTarget?: 'workspace' | 'chrome'
+  browserLiveMode?: 'live' | 'pip'
   browserLiveDetach?: () => void
   browserLiveSwitchTab?: (tabId: string) => Promise<string>
   browserLiveClosed?: boolean

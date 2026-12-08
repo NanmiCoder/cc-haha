@@ -1,0 +1,464 @@
+import type { ComputerUsePreviewEvent } from '../../server/ws/events.js'
+import {
+  configureDaemonPreview,
+  subscribeDaemonPreviewEvents,
+  type DaemonPreviewEvent,
+} from './cuHelperDaemon.js'
+
+export type ComputerUsePreviewPayloadInput = Omit<ComputerUsePreviewEvent, 'platform' | 'timestamp'> & {
+  platform?: 'darwin' | 'win32' | 'linux'
+  timestamp?: number
+}
+
+type InProcessRuntime = {
+  isEnabled: () => Promise<boolean> | boolean
+  isEnabledSync?: () => boolean
+  publish: (event: ComputerUsePreviewEvent) => Promise<void> | void
+}
+
+const PREF_CACHE_TTL_MS = 2_000
+const MAX_PREVIEW_FRAME_DATA_URL_BYTES = 1_800_000
+const CLI_END_FLUSH_TIMEOUT_MS = 1_500
+
+let inProcessRuntime: InProcessRuntime | null = null
+let cachedRemoteEnabled: { value: boolean; fetchedAt: number } | null = null
+let activeDaemonSessionId: string | null = null
+let activeDaemonActionLabel: string | undefined
+let activeDaemonAppName: string | undefined
+let activeDaemonUnsub: (() => void) | null = null
+let activePreviewSessions = new Set<string>()
+let cliFlushPromise: Promise<void> | null = null
+const cliPendingQueue: Array<{
+  endpoint: { serverUrl: string; token: string; sessionId: string }
+  event: ComputerUsePreviewEvent
+}> = []
+
+function currentPlatform(): 'darwin' | 'win32' | 'linux' {
+  if (process.platform === 'win32') return 'win32'
+  if (process.platform === 'linux') return 'linux'
+  return 'darwin'
+}
+
+function getCliDesktopEndpoint(): {
+  serverUrl: string
+  token: string
+  sessionId: string
+} | null {
+  const serverUrl = process.env.CC_HAHA_DESKTOP_SERVER_URL?.trim()
+  const token = process.env.CC_HAHA_SESSION_COLLABORATION_TOKEN?.trim()
+  const sessionId = process.env.CC_HAHA_SESSION_ID?.trim()
+  if (!serverUrl || !token || !sessionId) return null
+  return { serverUrl: serverUrl.replace(/\/+$/, ''), token, sessionId }
+}
+
+/**
+ * Registered once by the Bun desktop server so in-process bridges (such as
+ * Antigravity ACP) publish directly to session WebSockets with zero HTTP hop.
+ */
+export function registerInProcessComputerUsePreviewRuntime(
+  runtime: InProcessRuntime | null,
+): void {
+  inProcessRuntime = runtime
+}
+
+export async function isComputerUseLivePreviewEnabled(): Promise<boolean> {
+  if (inProcessRuntime) {
+    try {
+      return (await inProcessRuntime.isEnabled()) === true
+    } catch {
+      return false
+    }
+  }
+  const endpoint = getCliDesktopEndpoint()
+  if (!endpoint) return false
+
+  const now = Date.now()
+  if (cachedRemoteEnabled && now - cachedRemoteEnabled.fetchedAt < PREF_CACHE_TTL_MS) {
+    return cachedRemoteEnabled.value
+  }
+  try {
+    const res = await fetch(`${endpoint.serverUrl}/api/computer-use/live-preview`, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${endpoint.token}`,
+        'X-CC-Haha-Session-Id': endpoint.sessionId,
+      },
+      signal: AbortSignal.timeout(1_500),
+    })
+    if (!res.ok) {
+      cachedRemoteEnabled = { value: false, fetchedAt: now }
+      return false
+    }
+    const body = (await res.json()) as { enabled?: unknown }
+    const enabled = body.enabled === true
+    cachedRemoteEnabled = { value: enabled, fetchedAt: now }
+    return enabled
+  } catch {
+    cachedRemoteEnabled = { value: false, fetchedAt: now }
+    return false
+  }
+}
+
+function stopActiveDaemonPreview(expectedSessionId?: string): void {
+  if (
+    expectedSessionId
+    && activeDaemonSessionId !== null
+    && activeDaemonSessionId !== expectedSessionId
+  ) {
+    return
+  }
+  const hadActiveDaemon = activeDaemonSessionId !== null || activeDaemonUnsub !== null
+  if (activeDaemonUnsub) {
+    activeDaemonUnsub()
+    activeDaemonUnsub = null
+  }
+  activeDaemonSessionId = null
+  activeDaemonActionLabel = undefined
+  activeDaemonAppName = undefined
+  if (process.platform === 'darwin' && hadActiveDaemon) {
+    void configureDaemonPreview(false).catch(() => {})
+  }
+}
+
+export function stopComputerUsePreviewOnDisable(): void {
+  stopActiveDaemonPreview()
+  activePreviewSessions.clear()
+  for (let i = cliPendingQueue.length - 1; i >= 0; i--) {
+    if (cliPendingQueue[i]?.event.status === 'active') {
+      cliPendingQueue.splice(i, 1)
+    }
+  }
+}
+
+function enqueueCliPreviewPost(
+  endpoint: { serverUrl: string; token: string; sessionId: string },
+  event: ComputerUsePreviewEvent,
+): Promise<void> {
+  if (event.status === 'active') {
+    const tail = cliPendingQueue[cliPendingQueue.length - 1]
+    if (tail && tail.event.status === 'active' && tail.endpoint.sessionId === endpoint.sessionId) {
+      // Coalesce rapid active frames within the same turn while keeping an
+      // already-queued screenshot if the newer update carries metadata only.
+      tail.event = event.frameDataUrl
+        ? event
+        : {
+            ...event,
+            ...(tail.event.frameDataUrl ? { frameDataUrl: tail.event.frameDataUrl } : {}),
+            ...(tail.event.width !== undefined ? { width: tail.event.width } : {}),
+            ...(tail.event.height !== undefined ? { height: tail.event.height } : {}),
+          }
+    } else {
+      cliPendingQueue.push({ endpoint, event })
+    }
+  } else {
+    // Drop a trailing frameless active event for this ending turn, but preserve
+    // a trailing active frame that holds a screenshot so it lands before ended.
+    const tail = cliPendingQueue[cliPendingQueue.length - 1]
+    if (
+      tail
+      && tail.event.status === 'active'
+      && tail.endpoint.sessionId === endpoint.sessionId
+      && !tail.event.frameDataUrl
+    ) {
+      cliPendingQueue.pop()
+    }
+    cliPendingQueue.push({ endpoint, event })
+  }
+
+  if (!cliFlushPromise) {
+    cliFlushPromise = drainCliPreviewQueue().finally(() => {
+      cliFlushPromise = null
+    })
+  }
+  return cliFlushPromise
+}
+
+async function drainCliPreviewQueue(): Promise<void> {
+  while (cliPendingQueue.length > 0) {
+    const item = cliPendingQueue.shift()!
+    try {
+      const response = await fetch(`${item.endpoint.serverUrl}/api/computer-use/live-preview`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${item.endpoint.token}`,
+          'X-CC-Haha-Session-Id': item.endpoint.sessionId,
+        },
+        body: JSON.stringify(item.event),
+        signal: AbortSignal.timeout(2_000),
+      })
+      if (response.ok) {
+        const data = await response.json().catch(() => null) as { enabled?: boolean } | null
+        if (data && data.enabled === false) {
+          cachedRemoteEnabled = { value: false, fetchedAt: Date.now() }
+          stopComputerUsePreviewOnDisable()
+        }
+      }
+    } catch {
+      // Live preview is strictly best-effort and must never fail a tool call.
+    }
+  }
+}
+
+export async function publishComputerUsePreviewEvent(
+  input: ComputerUsePreviewPayloadInput,
+): Promise<void> {
+  const sessionId = input.sessionId?.trim() || getCliDesktopEndpoint()?.sessionId
+  if (!sessionId) return
+
+  const frameDataUrl = input.frameDataUrl && input.frameDataUrl.length <= MAX_PREVIEW_FRAME_DATA_URL_BYTES
+    ? input.frameDataUrl
+    : undefined
+
+  const event: ComputerUsePreviewEvent = {
+    sessionId,
+    status: input.status,
+    platform: input.platform ?? currentPlatform(),
+    ...(input.appName ? { appName: input.appName } : {}),
+    ...(input.bundleId ? { bundleId: input.bundleId } : {}),
+    ...(input.actionLabel ? { actionLabel: input.actionLabel } : {}),
+    ...(frameDataUrl ? { frameDataUrl } : {}),
+    ...(typeof input.width === 'number' ? { width: input.width } : {}),
+    ...(typeof input.height === 'number' ? { height: input.height } : {}),
+    ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
+    timestamp: input.timestamp ?? Date.now(),
+  }
+
+  if (inProcessRuntime) {
+    try {
+      await inProcessRuntime.publish(event)
+    } catch {
+      // Best-effort
+    }
+    return
+  }
+
+  const endpoint = getCliDesktopEndpoint()
+  if (!endpoint) return
+  const flush = enqueueCliPreviewPost(endpoint, { ...event, sessionId: endpoint.sessionId })
+  if (event.status === 'ended') {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    await Promise.race([
+      flush,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, CLI_END_FLUSH_TIMEOUT_MS)
+      }),
+    ]).finally(() => {
+      if (timer !== undefined) clearTimeout(timer)
+    })
+  }
+}
+
+/** Extract a concise human-readable action summary and target app name from CU tool arguments. */
+export function summarizeComputerUseAction(
+  toolName: string,
+  args: unknown,
+): { appName?: string; actionLabel: string } {
+  const record = args && typeof args === 'object' ? (args as Record<string, unknown>) : {}
+  const normalizedTool = toolName.trim().toLowerCase()
+
+  if (normalizedTool === 'js') {
+    const code = typeof record.code === 'string' ? record.code : ''
+    const getAppMatch = /cua\.getApp\(\s*["'`]([^"'`]+)["'`]\s*\)/.exec(code)
+    const appName = getAppMatch?.[1]?.trim()
+
+    if (/\.drag\s*\(/.test(code)) return { appName, actionLabel: appName ? `Drag in ${appName}` : 'Drag' }
+    if (/\.typeText\s*\(|\.paste\s*\(/.test(code)) return { appName, actionLabel: appName ? `Type in ${appName}` : 'Type text' }
+    if (/\.pressKey\s*\(/.test(code)) return { appName, actionLabel: appName ? `Press key in ${appName}` : 'Press key' }
+    if (/\.click\s*\(/.test(code)) return { appName, actionLabel: appName ? `Click in ${appName}` : 'Click' }
+    if (/\.scroll\s*\(/.test(code)) return { appName, actionLabel: appName ? `Scroll ${appName}` : 'Scroll' }
+    if (/\.getAXStateAndScreenshot\s*\(|\.getScreenshot\s*\(/.test(code)) {
+      return { appName, actionLabel: appName ? `Inspect ${appName}` : 'Capture window' }
+    }
+    if (/\.getAXState\s*\(/.test(code)) {
+      return { appName, actionLabel: appName ? `Read UI of ${appName}` : 'Read accessibility tree' }
+    }
+    if (appName) return { appName, actionLabel: `Operate ${appName}` }
+    return { actionLabel: 'Run Computer Use script' }
+  }
+
+  if (normalizedTool === 'js_reset') {
+    return { actionLabel: 'Reset Computer Use session' }
+  }
+
+  if (normalizedTool === 'desktop') {
+    const command = typeof record.command === 'string' ? record.command.trim() : ''
+    const appName = typeof record.app === 'string'
+      ? record.app.trim()
+      : typeof record.title === 'string'
+        ? record.title.trim()
+        : undefined
+    const label = command
+      ? (appName ? `${command} · ${appName}` : command)
+      : (appName ? `Operate ${appName}` : 'Operate desktop')
+    return { appName, actionLabel: label }
+  }
+
+  return { actionLabel: toolName }
+}
+
+/** Pull the last base64 image block from an MCP tool result for fallback / Windows-Linux live frames. */
+export function extractPreviewFrameFromToolContent(content: unknown): string | undefined {
+  if (!Array.isArray(content)) return undefined
+  for (let i = content.length - 1; i >= 0; i--) {
+    const item = content[i]
+    if (!item || typeof item !== 'object') continue
+    const block = item as Record<string, unknown>
+    if (block.type === 'image') {
+      if (typeof block.data === 'string' && block.data.length > 0) {
+        const mimeType = typeof block.mimeType === 'string' ? block.mimeType : 'image/jpeg'
+        return `data:${mimeType};base64,${block.data}`
+      }
+      const source = block.source && typeof block.source === 'object'
+        ? (block.source as Record<string, unknown>)
+        : null
+      if (source && typeof source.data === 'string' && source.data.length > 0) {
+        const mediaType = typeof source.media_type === 'string' ? source.media_type : 'image/jpeg'
+        return `data:${mediaType};base64,${source.data}`
+      }
+    }
+  }
+  return undefined
+}
+
+function handleDaemonPreviewEvent(event: DaemonPreviewEvent): void {
+  const sessionId = activeDaemonSessionId
+  if (!sessionId) return
+  if (event.event === 'preview_stopped') {
+    return
+  }
+  if (inProcessRuntime?.isEnabledSync && !inProcessRuntime.isEnabledSync()) {
+    stopActiveDaemonPreview(sessionId)
+    return
+  }
+  if (!inProcessRuntime && cachedRemoteEnabled && !cachedRemoteEnabled.value) {
+    stopActiveDaemonPreview(sessionId)
+    return
+  }
+  if (event.appName) {
+    activeDaemonAppName = event.appName
+  }
+  const dataUrl = `data:${event.mimeType};base64,${event.data}`
+  void publishComputerUsePreviewEvent({
+    sessionId,
+    status: 'active',
+    platform: 'darwin',
+    appName: event.appName ?? activeDaemonAppName,
+    bundleId: event.bundleId,
+    actionLabel: activeDaemonActionLabel,
+    frameDataUrl: dataUrl,
+    width: event.width,
+    height: event.height,
+    cursor: event.cursor ?? null,
+  })
+}
+
+function ensureDaemonPreviewSubscribed(sessionId: string): void {
+  activeDaemonSessionId = sessionId
+  if (!activeDaemonUnsub) {
+    activeDaemonUnsub = subscribeDaemonPreviewEvents(handleDaemonPreviewEvent)
+  }
+}
+
+export async function beginComputerUsePreviewToolCall(options: {
+  sessionId?: string
+  toolName: string
+  args: unknown
+}): Promise<{ enabled: boolean; sessionId?: string; appName?: string; actionLabel: string }> {
+  const summary = summarizeComputerUseAction(options.toolName, options.args)
+  const enabled = await isComputerUseLivePreviewEnabled()
+  const sessionId = options.sessionId?.trim() || getCliDesktopEndpoint()?.sessionId
+  if (!enabled || !sessionId) {
+    if (!enabled) {
+      stopActiveDaemonPreview(sessionId)
+    }
+    return { enabled: false, sessionId, ...summary }
+  }
+
+  activePreviewSessions.add(sessionId)
+  activeDaemonActionLabel = summary.actionLabel
+  if (summary.appName) {
+    activeDaemonAppName = summary.appName
+  }
+
+  if (process.platform === 'darwin') {
+    ensureDaemonPreviewSubscribed(sessionId)
+    void configureDaemonPreview(true).catch(() => {})
+  }
+
+  await publishComputerUsePreviewEvent({
+    sessionId,
+    status: 'active',
+    appName: summary.appName ?? activeDaemonAppName,
+    actionLabel: summary.actionLabel,
+  })
+
+  return { enabled: true, sessionId, ...summary }
+}
+
+export async function completeComputerUsePreviewToolCall(options: {
+  enabled: boolean
+  sessionId?: string
+  appName?: string
+  actionLabel?: string
+  content: unknown
+}): Promise<void> {
+  if (!options.enabled || !options.sessionId) return
+  if (inProcessRuntime?.isEnabledSync && !inProcessRuntime.isEnabledSync()) {
+    stopActiveDaemonPreview(options.sessionId)
+    return
+  }
+  if (!inProcessRuntime && cachedRemoteEnabled && !cachedRemoteEnabled.value) {
+    stopActiveDaemonPreview(options.sessionId)
+    return
+  }
+  const frameDataUrl = extractPreviewFrameFromToolContent(options.content)
+  if (!frameDataUrl) return
+  await publishComputerUsePreviewEvent({
+    sessionId: options.sessionId,
+    status: 'active',
+    appName: options.appName ?? activeDaemonAppName,
+    actionLabel: options.actionLabel,
+    frameDataUrl,
+  })
+}
+
+export async function endComputerUsePreviewTurn(sessionIdOverride?: string): Promise<void> {
+  const explicitSessionId = sessionIdOverride?.trim() || undefined
+  const sessionId = explicitSessionId
+    || activeDaemonSessionId
+    || getCliDesktopEndpoint()?.sessionId
+    || undefined
+
+  // Never let a non-owning or lock-rejected session tear down another active
+  // session's daemon preview stream.
+  if (explicitSessionId && activeDaemonSessionId && activeDaemonSessionId !== explicitSessionId) {
+    if (!activePreviewSessions.has(explicitSessionId)) {
+      return
+    }
+  } else {
+    stopActiveDaemonPreview(explicitSessionId)
+  }
+
+  if (!sessionId || !activePreviewSessions.has(sessionId)) {
+    return
+  }
+  activePreviewSessions.delete(sessionId)
+  await publishComputerUsePreviewEvent({
+    sessionId,
+    status: 'ended',
+  })
+}
+
+export function __resetLivePreviewBridgeForTests(): void {
+  inProcessRuntime = null
+  cachedRemoteEnabled = null
+  activeDaemonSessionId = null
+  activeDaemonActionLabel = undefined
+  activeDaemonAppName = undefined
+  activeDaemonUnsub?.()
+  activeDaemonUnsub = null
+  activePreviewSessions.clear()
+  cliFlushPromise = null
+  cliPendingQueue.length = 0
+}
