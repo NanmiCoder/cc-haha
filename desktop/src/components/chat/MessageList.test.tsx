@@ -49,6 +49,7 @@ import { useSessionRuntimeStore } from '../../stores/sessionRuntimeStore'
 import { useSessionStore } from '../../stores/sessionStore'
 import { useSideChatStore } from '../../stores/sideChatStore'
 import { useTabStore } from '../../stores/tabStore'
+import { useActivityPanelStore } from '../../stores/activityPanelStore'
 import { useTrajectoryViewStore } from '../../stores/trajectoryViewStore'
 import { useUIStore } from '../../stores/uiStore'
 import { useTeamStore } from '../../stores/teamStore'
@@ -11796,5 +11797,96 @@ describe('MessageList edit and resend', () => {
 
     expect(screen.getByTestId('activity-group').getAttribute('data-expanded')).toBe('false')
     expect(container.querySelector('[data-thinking-content="expanded"]')).toBeNull()
+  })
+
+  it('separates SubAgents from Background Tasks and hides the inline SubAgent indicator when Activity is open', () => {
+    useActivityPanelStore.getState().close(ACTIVE_TAB)
+    useChatStore.setState({
+      sessions: {
+        [ACTIVE_TAB]: makeSessionState({
+          chatState: 'idle',
+          messages: [
+            { id: 'user-1', type: 'user_text', content: 'Implement plan A', timestamp: 1_000 },
+          ],
+          backgroundAgentTasks: {
+            'agent-1': {
+              taskId: 'agent-1',
+              toolUseId: 'tu-agent-1',
+              taskType: 'local_agent',
+              status: 'running',
+              description: 'CC-Haha Codebase Researcher',
+              startedAt: 1_100,
+              updatedAt: 1_200,
+            },
+          },
+        }),
+      },
+    })
+
+    const { rerender } = render(<MessageList />)
+
+    // Activity panel is closed: show the dedicated SubAgent indicator, never "Background Tasks".
+    expect(screen.queryByTestId('background-tasks-indicator')).toBeNull()
+    expect(screen.getByTestId('running-subagents-indicator')).toBeTruthy()
+
+    // Activity panel opens on the right: SubAgent is already tracked there, so hide the inline duplicate.
+    act(() => {
+      useActivityPanelStore.getState().open(ACTIVE_TAB)
+    })
+    expect(screen.queryByTestId('running-subagents-indicator')).toBeNull()
+    expect(screen.queryByTestId('session-running-indicators')).toBeNull()
+
+    // Right workspace opens (`compact={true}`): Activity rail is unavailable, so restore the SubAgent indicator.
+    rerender(<MessageList compact />)
+    expect(screen.getByTestId('running-subagents-indicator')).toBeTruthy()
+    expect(screen.queryByTestId('background-tasks-indicator')).toBeNull()
+
+    // Add a real shell background task: both indicators coexist with separate semantics.
+    act(() => {
+      useActivityPanelStore.getState().close(ACTIVE_TAB)
+      useChatStore.setState({
+        sessions: {
+          [ACTIVE_TAB]: makeSessionState({
+            chatState: 'idle',
+            messages: [
+              { id: 'user-1', type: 'user_text', content: 'Implement plan A', timestamp: 1_000 },
+            ],
+            backgroundAgentTasks: {
+              'agent-1': {
+                taskId: 'agent-1',
+                toolUseId: 'tu-agent-1',
+                taskType: 'local_agent',
+                status: 'running',
+                description: 'CC-Haha Codebase Researcher',
+                startedAt: 1_100,
+                updatedAt: 1_200,
+              },
+              'shell-1': {
+                taskId: 'shell-1',
+                toolUseId: 'tu-bash-1',
+                taskType: 'local_bash',
+                status: 'running',
+                description: 'Watch GitHub CI',
+                startedAt: 1_300,
+                updatedAt: 1_400,
+              },
+            },
+          }),
+        },
+      })
+    })
+    rerender(<MessageList />)
+    expect(screen.getByTestId('background-tasks-indicator')).toBeTruthy()
+    expect(screen.getByTestId('running-subagents-indicator')).toBeTruthy()
+
+    // Reopening Activity hides only the SubAgent duplicate, keeping the shell background task shortcut.
+    act(() => {
+      useActivityPanelStore.getState().open(ACTIVE_TAB)
+    })
+    expect(screen.getByTestId('background-tasks-indicator')).toBeTruthy()
+    expect(screen.queryByTestId('running-subagents-indicator')).toBeNull()
+    act(() => {
+      useActivityPanelStore.getState().close(ACTIVE_TAB)
+    })
   })
 })

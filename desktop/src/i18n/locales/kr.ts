@@ -3534,6 +3534,8 @@ export const kr: Record<TranslationKey, string> = {
   'chat.backgroundTasks.command': '백그라운드 명령',
   'chat.backgroundTasks.runningOne': '작업 1개 실행 중',
   'chat.backgroundTasks.runningMany': '작업 {count}개 실행 중',
+  'chat.subagents.runningOne': 'SubAgent 1개 실행 중',
+  'chat.subagents.runningMany': 'SubAgent {count}개 실행 중',
   'chat.backgroundTasks.workflow': '백그라운드 워크플로',
   'chat.backgroundTasks.task': '백그라운드 작업',
   'chat.backgroundTasks.type.agent': '에이전트',

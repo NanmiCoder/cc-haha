@@ -54,7 +54,7 @@ import { MagpieConnectionHint, isCliApiErrorText } from './MagpieConnectionHint'
 import { AskUserQuestion } from './AskUserQuestion'
 import { RenderItemBoundary } from './RenderItemBoundary'
 import { StreamingIndicator } from './StreamingIndicator'
-import { BackgroundTasksIndicator } from './BackgroundTasksIndicator'
+import { BackgroundTasksIndicator, RunningSubagentsIndicator } from './BackgroundTasksIndicator'
 import { InlineTaskSummary } from './InlineTaskSummary'
 import { CurrentTurnChangeCard } from './CurrentTurnChangeCard'
 import { describeRewindResult, getApiErrorMessage, rewindToTurnCheckpoint } from './turnRewind'
@@ -78,7 +78,12 @@ import {
 import type { AgentTaskNotification, BackgroundAgentTask, UIMessage } from '../../types/chat'
 import type { TeamDetail, TeamWorkbenchSnapshot } from '../../types/team'
 import { formatTokenCount } from '../../lib/formatTokenCount'
-import { hasRunningBackgroundTasks as hasAnyRunningBackgroundTasks } from '../../lib/backgroundTasks'
+import {
+  hasRunningBackgroundTasks as hasAnyRunningBackgroundTasks,
+  listRunningNonSubagentBackgroundTasks,
+  listRunningSubagentTasks,
+} from '../../lib/backgroundTasks'
+import { useActivityPanelStore } from '../../stores/activityPanelStore'
 import { buildTurnCompletionByMessageId, type TurnCompletion } from '../../lib/turnCompletion'
 import type { TurnOutputEvidence } from '../../lib/assistantOutputTargets'
 import { isTouchH5Document } from '../../lib/touchH5'
@@ -2539,6 +2544,22 @@ export function MessageList({
     return statuses
   }, [backgroundAgentTasks])
   const hasRunningBackgroundTasks = hasAnyRunningBackgroundTasks(backgroundAgentTasks)
+  const hasRunningNonSubagentTasks = useMemo(
+    () => listRunningNonSubagentBackgroundTasks(backgroundAgentTasks).length > 0,
+    [backgroundAgentTasks],
+  )
+  const hasRunningSubagents = useMemo(
+    () => listRunningSubagentTasks(backgroundAgentTasks).length > 0,
+    [backgroundAgentTasks],
+  )
+  const isActivityPanelOpen = useActivityPanelStore((state) => (
+    resolvedSessionId ? state.isOpen(resolvedSessionId) : false
+  ))
+  // Right-side workspace forces the Activity panel closed (`compact` mirrors
+  // `showRightPanel` on desktop), so fall back to the quiet inline SubAgent
+  // indicator whenever the Activity panel is not visibly tracking SubAgents.
+  const isActivityPanelVisible = isActivityPanelOpen && !compact
+  const showRunningSubagentsIndicator = hasRunningSubagents && !isActivityPanelVisible
   const pendingPermissions = listPendingPermissions(sessionState)
   const activeAskUserQuestionToolUseId =
     pendingPermissions
@@ -4390,13 +4411,27 @@ export function MessageList({
             </div>
           )}
 
-          {resolvedSessionId && hasRunningBackgroundTasks && (
-            <BackgroundTasksIndicator
-              sessionId={resolvedSessionId}
-              backgroundTasks={backgroundAgentTasks}
-              messages={messages}
-              onOpenAgentRun={onOpenAgentRun}
-            />
+          {resolvedSessionId && (hasRunningNonSubagentTasks || showRunningSubagentsIndicator) && (
+            <div
+              className="mt-2 mb-1 flex flex-wrap items-center gap-x-4 gap-y-1"
+              data-testid="session-running-indicators"
+            >
+              {hasRunningNonSubagentTasks && (
+                <BackgroundTasksIndicator
+                  sessionId={resolvedSessionId}
+                  backgroundTasks={backgroundAgentTasks}
+                  messages={messages}
+                />
+              )}
+              {showRunningSubagentsIndicator && (
+                <RunningSubagentsIndicator
+                  sessionId={resolvedSessionId}
+                  backgroundTasks={backgroundAgentTasks}
+                  messages={messages}
+                  onOpenAgentRun={onOpenAgentRun}
+                />
+              )}
+            </div>
           )}
 
           {turnChangeLoadError && (

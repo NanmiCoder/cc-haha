@@ -3531,6 +3531,8 @@ Row 9, all 8 cells: continuing from straight down, turning left through lower-le
   'chat.backgroundTasks.command': 'Background command',
   'chat.backgroundTasks.runningOne': '1 task running',
   'chat.backgroundTasks.runningMany': '{count} tasks running',
+  'chat.subagents.runningOne': '1 SubAgent running',
+  'chat.subagents.runningMany': '{count} SubAgents running',
   'chat.backgroundTasks.workflow': 'Background workflow',
   'chat.backgroundTasks.task': 'Background task',
   'chat.backgroundTasks.type.agent': 'Agent',

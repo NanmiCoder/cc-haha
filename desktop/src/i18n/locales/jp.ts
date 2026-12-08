@@ -3532,6 +3532,8 @@ export const jp: Record<TranslationKey, string> = {
   'chat.backgroundTasks.command': 'バックグラウンドコマンド',
   'chat.backgroundTasks.runningOne': '1 件のタスクを実行中',
   'chat.backgroundTasks.runningMany': '{count} 件のタスクを実行中',
+  'chat.subagents.runningOne': '1 件の SubAgent を実行中',
+  'chat.subagents.runningMany': '{count} 件の SubAgent を実行中',
   'chat.backgroundTasks.workflow': 'バックグラウンドワークフロー',
   'chat.backgroundTasks.task': 'バックグラウンドタスク',
   'chat.backgroundTasks.type.agent': 'エージェント',

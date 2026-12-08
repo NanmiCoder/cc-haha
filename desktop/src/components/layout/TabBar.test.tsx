@@ -1280,6 +1280,89 @@ describe('TabBar', () => {
     expect(screen.queryByTestId('session-activity-badge')).not.toBeInTheDocument()
   })
 
+  it('shows a quiet running dot on the Activity button while a SubAgent runs and hides it when opened or settled', async () => {
+    const { TabBar } = await import('./TabBar')
+    const { useTabStore } = await import('../../stores/tabStore')
+    const { useChatStore } = await import('../../stores/chatStore')
+    const { useSessionStore } = await import('../../stores/sessionStore')
+    const { useActivityPanelStore } = await import('../../stores/activityPanelStore')
+
+    const sessionId = 'session-subagent-dot'
+    useActivityPanelStore.getState().close(sessionId)
+    useTabStore.setState({
+      tabs: [{ sessionId, title: 'SubAgent Session', type: 'session', status: 'idle' }],
+      activeTabId: sessionId,
+    })
+    useSessionStore.setState({
+      sessions: [{ id: sessionId, title: 'SubAgent Session', workDir: '/tmp/project', workDirExists: true }],
+    } as Partial<ReturnType<typeof useSessionStore.getState>>)
+    useChatStore.setState({
+      sessions: {
+        [sessionId]: {
+          ...makeChatSession('idle'),
+          backgroundAgentTasks: {
+            'agent-1': {
+              taskId: 'agent-1',
+              toolUseId: 'tu-agent-1',
+              taskType: 'local_agent',
+              status: 'running',
+              description: 'CC-Haha Codebase Researcher',
+              startedAt: 1000,
+              updatedAt: 1000,
+            },
+          },
+        },
+      },
+      disconnectSession: vi.fn(),
+    } as Partial<ReturnType<typeof useChatStore.getState>>)
+
+    await act(async () => {
+      render(<TabBar />)
+    })
+
+    const button = screen.getByRole('button', { name: /activity/i })
+    expect(button).toHaveAttribute('data-running', 'true')
+    expect(screen.getByTestId('session-activity-running-dot')).toBeInTheDocument()
+    expect(screen.queryByTestId('session-activity-badge')).not.toBeInTheDocument()
+
+    // Opening the Activity panel hides the running dot since the panel itself shows the live status.
+    act(() => {
+      useActivityPanelStore.getState().open(sessionId)
+    })
+    expect(screen.queryByTestId('session-activity-running-dot')).not.toBeInTheDocument()
+
+    // Closing while still running restores the dot.
+    act(() => {
+      useActivityPanelStore.getState().close(sessionId)
+    })
+    expect(screen.getByTestId('session-activity-running-dot')).toBeInTheDocument()
+
+    // Once the SubAgent finishes, the dot disappears without leaving any attention badge behind.
+    act(() => {
+      useChatStore.setState({
+        sessions: {
+          [sessionId]: {
+            ...makeChatSession('idle'),
+            backgroundAgentTasks: {
+              'agent-1': {
+                taskId: 'agent-1',
+                toolUseId: 'tu-agent-1',
+                taskType: 'local_agent',
+                status: 'completed',
+                description: 'CC-Haha Codebase Researcher',
+                startedAt: 1000,
+                updatedAt: 2000,
+              },
+            },
+          },
+        },
+      })
+    })
+    expect(screen.getByRole('button', { name: /activity/i })).toHaveAttribute('data-running', 'false')
+    expect(screen.queryByTestId('session-activity-running-dot')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('session-activity-badge')).not.toBeInTheDocument()
+  })
+
   it('drops the glyph from chat tabs but keeps it on the ones that are not chats', async () => {
     const { TabBar } = await import('./TabBar')
     const { useTabStore } = await import('../../stores/tabStore')

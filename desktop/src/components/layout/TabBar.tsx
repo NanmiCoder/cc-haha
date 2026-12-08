@@ -41,7 +41,11 @@ import { detectPlatform } from '../../lib/workspace/shortcuts'
 import { AppWindow, Bot, CalendarClock, ChevronLeft, ChevronRight, Link, Network, PanelRight, Settings, SquareTerminal, Store, X, type LucideIcon } from 'lucide-react'
 import { WorkspaceLayoutControls } from './WorkspaceLayoutControls'
 import { ActionDialog } from '@/components/ui/ActionDialog'
-import { getMainSessionActivityModel, hasVisibleSessionActivity } from '../activity/sessionActivityModel'
+import {
+  getMainSessionActivityModel,
+  hasRunningSessionActivity,
+  hasVisibleSessionActivity,
+} from '../activity/sessionActivityModel'
 import { EMPTY_DELEGATED_SESSION_ROWS, useSessionDelegationStore } from '../../stores/sessionDelegationStore'
 import { SessionActivityButton } from '../activity/SessionActivityButton'
 import { useActivityPanelStore } from '../../stores/activityPanelStore'
@@ -250,10 +254,10 @@ export function TabBar() {
     activitySessionId ? state.sessions[activitySessionId]?.agentTaskNotifications : undefined)
   const activityDelegatedSessions = useSessionDelegationStore((state) =>
     activitySessionId ? state.bySession[activitySessionId]?.rows ?? EMPTY_DELEGATED_SESSION_ROWS : EMPTY_DELEGATED_SESSION_ROWS)
-  const hasVisibleActivity = useMemo(() => {
-    if (!activitySessionId) return false
+  const activityModel = useMemo(() => {
+    if (!activitySessionId) return null
     const includeCliTasks = cliTasksSessionId === activitySessionId
-    return hasVisibleSessionActivity(getMainSessionActivityModel({
+    return getMainSessionActivityModel({
       sessionId: activitySessionId,
       messages: activityMessages,
       tasks: includeCliTasks ? cliTasks : [],
@@ -265,7 +269,7 @@ export function TabBar() {
       agentNotifications: Object.values(activityNotificationRecord ?? {}),
       workflowRuns,
       delegatedSessions: activityDelegatedSessions,
-    }))
+    })
   }, [
     activeTeamStartedAt,
     activityBackgroundTaskRecord,
@@ -281,6 +285,8 @@ export function TabBar() {
     dismissedBackgroundTaskKeys,
     workflowRuns,
   ])
+  const hasVisibleActivity = activityModel ? hasVisibleSessionActivity(activityModel) : false
+  const hasRunningActivity = activityModel ? hasRunningSessionActivity(activityModel) : false
   const showActivityButton = activeTabId &&
     hasVisibleActivity &&
     !isWorkbenchOpen
@@ -789,7 +795,12 @@ export function TabBar() {
             bottomOpen={isTerminalPanelOpen}
             workspaceSide={isRightSidebar ? 'left' : 'right'}
             leadingSlot={showActivityButton ? (
-              <SessionActivityButton sessionId={activeTabId} size="sm" borderedWhenActive />
+              <SessionActivityButton
+                sessionId={activeTabId}
+                size="sm"
+                borderedWhenActive
+                hasRunningActivity={hasRunningActivity}
+              />
             ) : null}
             onToggleFullscreen={() => useWorkspaceStore.getState().toggleFullscreen(activeTabId)}
             onToggleBottom={() => useWorkspaceStore.getState().toggleBottomPanel(

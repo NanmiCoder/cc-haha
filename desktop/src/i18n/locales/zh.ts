@@ -3529,6 +3529,8 @@ export const zh: Record<TranslationKey, string> = {
   'chat.backgroundTasks.command': '后台命令',
   'chat.backgroundTasks.runningOne': '1 个任务运行中',
   'chat.backgroundTasks.runningMany': '{count} 个任务运行中',
+  'chat.subagents.runningOne': '1 个 SubAgent 运行中',
+  'chat.subagents.runningMany': '{count} 个 SubAgent 运行中',
   'chat.backgroundTasks.workflow': '后台工作流',
   'chat.backgroundTasks.task': '后台任务',
   'chat.backgroundTasks.type.agent': 'Agent',
