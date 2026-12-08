@@ -39,6 +39,10 @@ const DEFAULT_USAGE_WIDGET_PREFERENCES = {
   pinnedMetricKeys: ['claude-official:five_hour', 'openai-official:five_hour'],
 }
 
+const DEFAULT_LIVE_PREVIEW_PIP_PREFERENCES = {
+  enabled: false,
+}
+
 async function setup() {
   tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'desktop-ui-preferences-'))
   originalConfigDir = process.env.CLAUDE_CONFIG_DIR
@@ -87,7 +91,7 @@ describe('DesktopUiPreferencesService', () => {
 
     expect(result.exists).toBe(false)
     expect(result.preferences).toEqual({
-      schemaVersion: 10,
+      schemaVersion: 11,
       profile: {
         displayName: 'cc-haha',
         subtitle: 'github.com/NanmiCoder/cc-haha',
@@ -97,6 +101,7 @@ describe('DesktopUiPreferencesService', () => {
       pet: DEFAULT_PET_PREFERENCES,
       voiceInput: DEFAULT_VOICE_INPUT_PREFERENCES,
       usageWidget: DEFAULT_USAGE_WIDGET_PREFERENCES,
+      livePreviewPip: DEFAULT_LIVE_PREVIEW_PIP_PREFERENCES,
       projectAdditionalDirectories: {},
       explicitProjectRoots: [],
       projectDisplayNames: {},
@@ -148,7 +153,7 @@ describe('DesktopUiPreferencesService', () => {
 
     expect(before.exists).toBe(true)
     expect(before.preferences).toEqual({
-      schemaVersion: 10,
+      schemaVersion: 11,
       futureField: { keep: true },
       profile: {
         displayName: 'cc-haha',
@@ -159,6 +164,7 @@ describe('DesktopUiPreferencesService', () => {
       pet: DEFAULT_PET_PREFERENCES,
       voiceInput: DEFAULT_VOICE_INPUT_PREFERENCES,
       usageWidget: DEFAULT_USAGE_WIDGET_PREFERENCES,
+      livePreviewPip: DEFAULT_LIVE_PREVIEW_PIP_PREFERENCES,
       projectAdditionalDirectories: {},
       explicitProjectRoots: [],
       projectDisplayNames: {
@@ -174,7 +180,7 @@ describe('DesktopUiPreferencesService', () => {
       },
     })
     expect(after).toEqual({
-      schemaVersion: 10,
+      schemaVersion: 11,
       futureField: { keep: true },
       profile: {
         displayName: 'cc-haha',
@@ -185,6 +191,7 @@ describe('DesktopUiPreferencesService', () => {
       pet: DEFAULT_PET_PREFERENCES,
       voiceInput: DEFAULT_VOICE_INPUT_PREFERENCES,
       usageWidget: DEFAULT_USAGE_WIDGET_PREFERENCES,
+      livePreviewPip: DEFAULT_LIVE_PREVIEW_PIP_PREFERENCES,
       projectAdditionalDirectories: {},
       explicitProjectRoots: [],
       projectDisplayNames: {
@@ -226,7 +233,7 @@ describe('DesktopUiPreferencesService', () => {
     const read = await service.readPreferences()
     expect(read.exists).toBe(true)
     expect(read.preferences).toMatchObject({
-      schemaVersion: 10,
+      schemaVersion: 11,
       futureRootField: { keep: 'v9-root' },
       sidebar: {
         projectOrder: ['/workspace/alpha'],
@@ -248,7 +255,7 @@ describe('DesktopUiPreferencesService', () => {
     const putBody = await putRes.json() as { ok: boolean; preferences: Record<string, unknown> }
     expect(putBody.ok).toBe(true)
     expect(putBody.preferences).toMatchObject({
-      schemaVersion: 10,
+      schemaVersion: 11,
       futureRootField: { keep: 'v9-root' },
       sidebar: {
         projectOrder: ['/workspace/alpha'],
@@ -432,7 +439,7 @@ describe('DesktopUiPreferencesService', () => {
     })
 
     expect(after).toMatchObject({
-      schemaVersion: 10,
+      schemaVersion: 11,
       futureField: { keep: true },
       profile: {
         displayName: 'Local Operator',
@@ -511,7 +518,7 @@ describe('DesktopUiPreferencesService', () => {
     const after = await new DesktopUiPreferencesService().updatePetPreferences({ enabled: true })
 
     expect(after).toMatchObject({
-      schemaVersion: 10,
+      schemaVersion: 11,
       futureField: { keep: true },
       pet: {
         futurePetField: { keep: 'pet-too' },
@@ -613,7 +620,7 @@ describe('DesktopUiPreferencesService', () => {
     })
 
     expect(after).toEqual({
-      schemaVersion: 10,
+      schemaVersion: 11,
       profile: {
         displayName: 'Claude Captain',
         subtitle: 'local.example/profile',
@@ -623,6 +630,7 @@ describe('DesktopUiPreferencesService', () => {
       pet: DEFAULT_PET_PREFERENCES,
       voiceInput: DEFAULT_VOICE_INPUT_PREFERENCES,
       usageWidget: DEFAULT_USAGE_WIDGET_PREFERENCES,
+      livePreviewPip: DEFAULT_LIVE_PREVIEW_PIP_PREFERENCES,
       projectAdditionalDirectories: {},
       explicitProjectRoots: [],
       projectDisplayNames: {},
@@ -711,7 +719,7 @@ describe('desktop UI preferences API', () => {
     expect(putBody).toEqual({
       ok: true,
       preferences: {
-        schemaVersion: 10,
+        schemaVersion: 11,
         profile: {
           displayName: 'cc-haha',
           subtitle: 'github.com/NanmiCoder/cc-haha',
@@ -721,6 +729,7 @@ describe('desktop UI preferences API', () => {
         pet: DEFAULT_PET_PREFERENCES,
         voiceInput: DEFAULT_VOICE_INPUT_PREFERENCES,
         usageWidget: DEFAULT_USAGE_WIDGET_PREFERENCES,
+        livePreviewPip: DEFAULT_LIVE_PREVIEW_PIP_PREFERENCES,
         projectAdditionalDirectories: {},
         explicitProjectRoots: [],
         projectDisplayNames: {},
@@ -743,7 +752,7 @@ describe('desktop UI preferences API', () => {
     expect(getBody).toEqual({
       exists: true,
       preferences: {
-        schemaVersion: 10,
+        schemaVersion: 11,
         profile: {
           displayName: 'cc-haha',
           subtitle: 'github.com/NanmiCoder/cc-haha',
@@ -753,6 +762,7 @@ describe('desktop UI preferences API', () => {
         pet: DEFAULT_PET_PREFERENCES,
         voiceInput: DEFAULT_VOICE_INPUT_PREFERENCES,
         usageWidget: DEFAULT_USAGE_WIDGET_PREFERENCES,
+        livePreviewPip: DEFAULT_LIVE_PREVIEW_PIP_PREFERENCES,
         projectAdditionalDirectories: {},
         explicitProjectRoots: [],
         projectDisplayNames: {},
@@ -846,7 +856,7 @@ describe('desktop UI preferences API', () => {
     await expect(putRes.json()).resolves.toMatchObject({
       ok: true,
       preferences: {
-        schemaVersion: 10,
+        schemaVersion: 11,
         pet: {
           enabled: true,
           selectedPetId: 'seedy',
@@ -1147,7 +1157,7 @@ describe('DesktopUiPreferencesService voiceInput section', () => {
     const read = await service.readPreferences()
     expect(read.exists).toBe(true)
     expect(read.preferences).toMatchObject({
-      schemaVersion: 10,
+      schemaVersion: 11,
       futureField: { keep: true },
       pet: { enabled: true },
       voiceInput: DEFAULT_VOICE_INPUT_PREFERENCES,
@@ -1157,7 +1167,7 @@ describe('DesktopUiPreferencesService voiceInput section', () => {
 
     expect(after.voiceInput).toEqual({ ...DEFAULT_VOICE_INPUT_PREFERENCES, language: 'zh' })
     expect(await readDesktopUiFile()).toMatchObject({
-      schemaVersion: 10,
+      schemaVersion: 11,
       futureField: { keep: true },
       pet: { enabled: true },
       sidebar: { projectOrder: ['/workspace/alpha'] },
@@ -1329,7 +1339,61 @@ describe('DesktopUiPreferencesService voiceInput section', () => {
       futureField: 1,
       voiceInput: DEFAULT_VOICE_INPUT_PREFERENCES,
       usageWidget: DEFAULT_USAGE_WIDGET_PREFERENCES,
+      livePreviewPip: DEFAULT_LIVE_PREVIEW_PIP_PREFERENCES,
     })
+  })
+
+  test('normalizes old schema files from schema-10 without livePreviewPip and supports GET/PUT live-preview-pip API', async () => {
+    await writeDesktopUiFile({
+      schemaVersion: 10,
+      futureRootField: { keep: 'v10-root' },
+      usageWidget: DEFAULT_USAGE_WIDGET_PREFERENCES,
+    })
+    DesktopUiPreferencesService.resetLivePreviewPipCacheForTest()
+
+    const service = new DesktopUiPreferencesService()
+    const read = await service.readPreferences()
+    expect(read.preferences).toMatchObject({
+      schemaVersion: 11,
+      futureRootField: { keep: 'v10-root' },
+      livePreviewPip: DEFAULT_LIVE_PREVIEW_PIP_PREFERENCES,
+    })
+    expect(await service.isLivePreviewPipEnabled()).toBe(false)
+
+    const getReq = makeRequest('GET', '/api/desktop-ui/preferences/live-preview-pip')
+    const getRes = await handleDesktopUiApi(getReq.req, getReq.url, getReq.segments)
+    expect(getRes.status).toBe(200)
+    expect(await getRes.json()).toEqual({
+      exists: true,
+      livePreviewPip: { enabled: false },
+    })
+
+    const changes: boolean[] = []
+    const unsub = DesktopUiPreferencesService.subscribeLivePreviewPipChange((enabled) => {
+      changes.push(enabled)
+    })
+    try {
+      const putReq = makeRequest('PUT', '/api/desktop-ui/preferences/live-preview-pip', {
+        enabled: true,
+      })
+      const putRes = await handleDesktopUiApi(putReq.req, putReq.url, putReq.segments)
+      expect(putRes.status).toBe(200)
+      const putBody = await putRes.json() as {
+        ok: boolean
+        livePreviewPip: { enabled: boolean }
+      }
+      expect(putBody.ok).toBe(true)
+      expect(putBody.livePreviewPip).toEqual({ enabled: true })
+      expect(changes).toEqual([true])
+      expect(await service.isLivePreviewPipEnabled()).toBe(true)
+      expect(await readDesktopUiFile()).toMatchObject({
+        schemaVersion: 11,
+        futureRootField: { keep: 'v10-root' },
+        livePreviewPip: { enabled: true },
+      })
+    } finally {
+      unsub()
+    }
   })
 
   test('upgrades schema-8 desktop-ui.json without usageWidget and preserves unknown fields', async () => {
@@ -1342,7 +1406,7 @@ describe('DesktopUiPreferencesService voiceInput section', () => {
     const service = new DesktopUiPreferencesService()
     const read = await service.readPreferences()
     expect(read.preferences).toMatchObject({
-      schemaVersion: 10,
+      schemaVersion: 11,
       futureRootField: { keep: 'root' },
       usageWidget: DEFAULT_USAGE_WIDGET_PREFERENCES,
     })
@@ -1369,7 +1433,7 @@ describe('DesktopUiPreferencesService voiceInput section', () => {
       pinnedMetricKeys: ['claude-official:five_hour', 'grok-official:seven_day'],
     })
     expect(await readDesktopUiFile()).toMatchObject({
-      schemaVersion: 10,
+      schemaVersion: 11,
       futureRootField: { keep: 'root' },
       usageWidget: putBody.usageWidget,
     })

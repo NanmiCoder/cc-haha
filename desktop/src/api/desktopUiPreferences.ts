@@ -59,6 +59,14 @@ export const DEFAULT_DESKTOP_USAGE_WIDGET_PREFERENCES: DesktopUsageWidgetPrefere
   pinnedMetricKeys: ['claude-official:five_hour', 'openai-official:five_hour'],
 }
 
+export type DesktopLivePreviewPipPreferences = {
+  enabled: boolean
+}
+
+export const DEFAULT_DESKTOP_LIVE_PREVIEW_PIP_PREFERENCES: DesktopLivePreviewPipPreferences = {
+  enabled: false,
+}
+
 export type DesktopUiPreferences = {
   schemaVersion: number
   sidebar: SidebarProjectPreferences
@@ -68,6 +76,8 @@ export type DesktopUiPreferences = {
   voiceInput?: VoicePreferences
   /** Absent when talking to a server older than the usage widget feature. */
   usageWidget?: DesktopUsageWidgetPreferences
+  /** Absent when talking to a server older than the live preview PiP feature. */
+  livePreviewPip?: DesktopLivePreviewPipPreferences
   projectDisplayNames: Record<string, string>
   projectAdditionalDirectories?: Record<string, string[]>
   explicitProjectRoots?: string[]
@@ -158,6 +168,19 @@ export const desktopUiPreferencesApi = {
     return api.put<{ ok: true; preferences: DesktopUiPreferences; usageWidget: DesktopUsageWidgetPreferences }>(
       '/api/desktop-ui/preferences/usage-widget',
       usageWidget,
+    )
+  },
+
+  getLivePreviewPipPreferences() {
+    return api.get<{ exists: boolean; livePreviewPip: DesktopLivePreviewPipPreferences }>(
+      '/api/desktop-ui/preferences/live-preview-pip',
+    )
+  },
+
+  updateLivePreviewPipPreferences(livePreviewPip: Partial<DesktopLivePreviewPipPreferences>) {
+    return api.put<{ ok: true; preferences: DesktopUiPreferences; livePreviewPip: DesktopLivePreviewPipPreferences }>(
+      '/api/desktop-ui/preferences/live-preview-pip',
+      livePreviewPip,
     )
   },
 

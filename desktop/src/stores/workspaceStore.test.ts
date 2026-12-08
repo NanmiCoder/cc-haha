@@ -738,3 +738,14 @@ it('deduplicates background-task tabs by taskId and updates their title', () => 
   })
   expect(store().getSession(SESSION).layout).toBe('split')
 })
+
+it('keeps side panel hidden when opening a browser tab with reveal: false', () => {
+  const tabId = store().openTarget(
+    SESSION,
+    { kind: 'browser', url: 'https://example.com' },
+    { reveal: false },
+  )
+  expect(tabId).toBeTruthy()
+  expect(store().getTabs(SESSION, 'side')).toHaveLength(1)
+  expect(store().getSession(SESSION).layout).toBe('hidden')
+})

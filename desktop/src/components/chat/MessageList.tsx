@@ -56,6 +56,7 @@ import { RenderItemBoundary } from './RenderItemBoundary'
 import { StreamingIndicator } from './StreamingIndicator'
 import { BackgroundTasksIndicator } from './BackgroundTasksIndicator'
 import { InlineTaskSummary } from './InlineTaskSummary'
+import { useIsLiveAutomationPipVisible } from './LiveAutomationPip'
 import { CurrentTurnChangeCard } from './CurrentTurnChangeCard'
 import { describeRewindResult, getApiErrorMessage, rewindToTurnCheckpoint } from './turnRewind'
 import { useUserMessageEditResend, type EditableTurnCard } from './useUserMessageEditResend'
@@ -2462,6 +2463,7 @@ export function MessageList({
 }: MessageListProps = {}) {
   const activeTabId = useTabStore((s) => s.activeTabId)
   const resolvedSessionId = sessionId ?? activeTabId
+  const isLivePipVisible = useIsLiveAutomationPipVisible(resolvedSessionId)
   const isWorkspacePanelOpen = useWorkspaceStore((state) =>
     resolvedSessionId ? (state.bySession[resolvedSessionId]?.layout ?? 'hidden') !== 'hidden' : false,
   )
@@ -4439,7 +4441,7 @@ export function MessageList({
           // `dropdown-glass` sits after `.v6c-raised` in `@layer components`,
           // so its frosted rest surface wins while `@layer utilities` hover and
           // `focus-visible:ring-2` stay active on keyboard focus.
-          className="dropdown-glass popover-motion absolute bottom-4 right-5 z-[var(--z-sticky)] rounded-[var(--radius-control)] text-[13px] font-medium hover:-translate-y-px motion-reduce:hover:translate-y-0"
+          className={`dropdown-glass popover-motion absolute bottom-4 z-[var(--z-sticky)] rounded-[var(--radius-control)] text-[13px] font-medium hover:-translate-y-px motion-reduce:hover:translate-y-0 ${isLivePipVisible ? 'left-5' : 'right-5'}`}
           icon={<ArrowDown size={15} strokeWidth={1.75} aria-hidden="true" />}
         >
           {t('chat.jumpToLatest')}

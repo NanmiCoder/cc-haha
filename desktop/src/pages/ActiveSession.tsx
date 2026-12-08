@@ -42,6 +42,7 @@ import { NewSessionStarter } from '@/components/layout/NewSessionStarter'
 import { getSessionProjectKey, getSessionWorkspaceLabel } from '@/components/layout/sidebarTaskGroups'
 import { resolveProjectDisplayName, useProjectDisplayNameRevision } from '../stores/projectDisplayNameStore'
 import { MessageList } from '../components/chat/MessageList'
+import { LiveAutomationPip } from '../components/chat/LiveAutomationPip'
 import { ChatInput } from '../components/chat/ChatInput'
 import { TrajectoryViewSwitch } from '../components/trajectory/TrajectoryViewSwitch'
 import { TrajectoryLinkContext } from '../components/trajectory/TrajectoryLinkContext'
@@ -1062,7 +1063,7 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
               )}
 
               {/* The chat stays mounted under 轨迹 so its scroll position, measured heights and draft survive the switch. */}
-              <div className={showTrajectory ? 'hidden' : 'contents'}>
+              <div className={showTrajectory ? 'hidden' : 'relative flex min-h-0 flex-1 flex-col overflow-hidden'}>
                 {isHistoryLoading ? (
                   <div className="flex flex-1 items-center justify-center p-8">
                     <LoadingState label={t('common.loading')} variant="inline" size="md" />
@@ -1077,6 +1078,11 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
                       compact={showRightPanel} mobileLayout={isMobileLayout} decisionsInComposer={isMobileLayout} />
                   </TrajectoryLinkContext.Provider>
                 )}
+                <LiveAutomationPip
+                  sessionId={activeTabId}
+                  visible={active && !showTrajectory && !isWorkspaceFull}
+                  compact={showRightPanel}
+                />
               </div>
               {trajectoryOpened && activeTabId && !isMobileLayout ? (
                 <div className={showTrajectory ? 'flex min-h-0 flex-1 flex-col' : 'hidden'} data-testid="session-trajectory-panel">
