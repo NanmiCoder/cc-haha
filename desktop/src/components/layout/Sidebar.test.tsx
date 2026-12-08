@@ -32,6 +32,8 @@ const sessionsApiMock = vi.hoisted(() => ({
   create: vi.fn(),
   list: vi.fn(),
   listProjectHistory: vi.fn(),
+  listRecentHistory: vi.fn(),
+  getLiveStatus: vi.fn(),
   setPinned: vi.fn(),
   getFullHistory: vi.fn(),
   getGitInfo: vi.fn(),
@@ -146,6 +148,8 @@ vi.mock('../../i18n', () => ({
       'sidebar.taskGroup.last7Days': 'Previous 7 days',
       'sidebar.taskGroup.last30Days': 'Previous 30 days',
       'sidebar.taskGroup.earlier': 'Earlier',
+      'sidebar.archiveLoadMore': 'Load more',
+      'sidebar.projectHistoryFailed': 'Could not load earlier sessions.',
       'common.retry': 'Retry',
       'common.loading': 'Loading...',
       'common.cancel': 'Cancel',
@@ -273,6 +277,7 @@ vi.mock('./ProjectEditorModal', () => ({
 }))
 
 import { Sidebar } from './Sidebar'
+import { resetLiveSessionActivity } from '../../hooks/useLiveSessionActivity'
 import { browserHost } from '@/lib/desktopHost/browserHost'
 import { useChatStore } from '../../stores/chatStore'
 import { useSessionStore } from '../../stores/sessionStore'
@@ -490,6 +495,8 @@ describe('Sidebar', () => {
     sessionsApiMock.create.mockReset()
     sessionsApiMock.list.mockReset()
     sessionsApiMock.listProjectHistory.mockReset()
+    sessionsApiMock.listRecentHistory.mockReset()
+    sessionsApiMock.getLiveStatus.mockReset()
     sessionsApiMock.setPinned.mockReset()
     sessionsApiMock.setPinned.mockImplementation(async (_sessionId: string, pinned: boolean) => ({
       success: true as const,
@@ -499,6 +506,9 @@ describe('Sidebar', () => {
     sessionsApiMock.getFullHistory.mockReset()
     sessionsApiMock.getFullHistory.mockResolvedValue({ messages: [], page: { historyComplete: true, contentTruncated: false, omittedOversizedEntries: 0 } })
     sessionsApiMock.listProjectHistory.mockResolvedValue({ sessions: [], nextCursor: null })
+    sessionsApiMock.listRecentHistory.mockResolvedValue({ sessions: [], nextCursor: null })
+    sessionsApiMock.getLiveStatus.mockResolvedValue({ sessions: [] })
+    resetLiveSessionActivity()
     sessionsApiMock.getGitInfo.mockReset()
     sessionsApiMock.getRecentProjects.mockReset()
     sessionsApiMock.createRepositoryBranch.mockReset()
@@ -534,6 +544,7 @@ describe('Sidebar', () => {
 
     useTabStore.setState({ tabs: [], activeTabId: null })
     useUIStore.setState({ newSessionDraft: null, activeSettingsTab: 'providers', pendingSettingsTab: null })
+    useSessionStore.getState().releaseRecentHistory()
     useSessionStore.getState().setPinnedSessionIds([])
     useSessionStore.setState({
       sessions: [],
@@ -5132,6 +5143,119 @@ describe('Sidebar', () => {
       fireEvent.click(within(pinnedSection).getByRole('button', { name: /New Pin/ }), { shiftKey: true })
 
       expect([...useSessionStore.getState().selectedSessionIds].sort()).toEqual(['new-pin', 'old-pin'])
+    })
+
+    it('loads paginated global recent history in Task View beyond the 6-per-project cap, supports retry and scroll pagination, and releases on exit', async () => {
+      const base = new Date()
+      base.setHours(12, 0, 0, 0)
+      const alphaSessions = Array.from({ length: 10 }, (_, index) => (
+        makeSession(
+          `alpha-${index + 1}`,
+          `Alpha Task ${index + 1}`,
+          '/workspace/alpha',
+          new Date(base.getTime() - index * 60_000).toISOString(),
+        )
+      ))
+
+      // Initial sidebar preview only carries the top 6 sessions for /workspace/alpha.
+      useSessionStore.setState({
+        sessions: alphaSessions.slice(0, 6),
+        recentSessionIds: new Set(alphaSessions.slice(0, 6).map((s) => s.id)),
+      })
+
+      // Entering Task View loads global recent history page 1 (items 1..8) with a cursor.
+      sessionsApiMock.listRecentHistory
+        .mockResolvedValueOnce({ sessions: alphaSessions.slice(0, 8), nextCursor: 'cursor-page-2' })
+        .mockRejectedValueOnce(new Error('temporary outage'))
+        .mockResolvedValueOnce({ sessions: alphaSessions.slice(8, 10), nextCursor: null })
+
+      render(<Sidebar />)
+      fireEvent.click(screen.getByRole('button', { name: 'Task view' }))
+
+      await waitFor(() => {
+        expect(screen.getByText('Alpha Task 8')).toBeInTheDocument()
+      })
+      expect(screen.getByTestId('sidebar-task-list-load-more')).toBeInTheDocument()
+
+      // Clicking Load more hits an error and renders an inline retry control.
+      fireEvent.click(screen.getByTestId('sidebar-task-list-load-more'))
+      await waitFor(() => {
+        expect(screen.getByTestId('sidebar-task-list-error')).toBeInTheDocument()
+      })
+      expect(screen.getByText('Could not load earlier sessions.')).toBeInTheDocument()
+
+      // Retrying succeeds and loads items 9..10 with no remaining cursor.
+      fireEvent.click(within(screen.getByTestId('sidebar-task-list-error')).getByRole('button', { name: 'Retry' }))
+      await waitFor(() => {
+        expect(screen.getByText('Alpha Task 10')).toBeInTheDocument()
+      })
+      expect(screen.queryByTestId('sidebar-task-list-load-more')).not.toBeInTheDocument()
+
+      // Switching back to Project View releases the extra global pages while keeping the top 6.
+      fireEvent.click(screen.getByRole('button', { name: 'Task view' }))
+      await waitFor(() => {
+        expect(useSessionStore.getState().recentHistory.initialized).toBe(false)
+      })
+      expect(useSessionStore.getState().sessions.map((s) => s.id)).toEqual(
+        alphaSessions.slice(0, 6).map((s) => s.id),
+      )
+    })
+
+    it('merges server live-status for unconnected sessions, respects connected socket authority, fetches missing live sessions, and reflects cliRunState/isPreparingTurn', async () => {
+      const now = new Date()
+      now.setHours(11, 0, 0, 0)
+      const iso = now.toISOString()
+      useSessionStore.setState({
+        sessions: [
+          makeSession('remote-running', 'Remote Running', '/workspace/alpha', iso),
+          makeSession('remote-waiting', 'Remote Waiting', '/workspace/alpha', iso),
+          makeSession('connected-idle', 'Connected Idle', '/workspace/alpha', iso),
+          makeSession('cli-running', 'CLI Running', '/workspace/alpha', iso),
+          makeSession('preparing-turn', 'Preparing Turn', '/workspace/alpha', iso),
+        ],
+      })
+      useChatStore.setState({
+        sessions: {
+          'connected-idle': makeChatSessionState({ connectionState: 'connected', chatState: 'idle' }),
+          'cli-running': makeChatSessionState({ connectionState: 'connected', chatState: 'idle', cliRunState: 'running' }),
+          'preparing-turn': makeChatSessionState({ connectionState: 'connected', chatState: 'idle', isPreparingTurn: true }),
+        },
+      })
+      sessionsApiMock.getLiveStatus.mockResolvedValue({
+        sessions: [
+          { id: 'remote-running', activityState: 'running' },
+          { id: 'remote-waiting', activityState: 'waiting' },
+          { id: 'connected-idle', activityState: 'running' },
+          { id: 'missing-live-session', activityState: 'running' },
+        ],
+      })
+
+      render(<Sidebar />)
+
+      // Unconnected live sessions and local cliRunState/isPreparingTurn show indicators;
+      // connected-idle trusts local idle socket over stale live-status poll.
+      await waitFor(() => {
+        const runningRow = screen.getByRole('button', { name: /Remote Running/ })
+        expect(within(runningRow).getByLabelText('Session running')).toBeInTheDocument()
+      })
+      expect(within(screen.getByRole('button', { name: /Remote Waiting/ })).getByLabelText('Waiting for your approval')).toBeInTheDocument()
+      expect(within(screen.getByRole('button', { name: /Connected Idle/ })).queryByLabelText('Session running')).not.toBeInTheDocument()
+      expect(within(screen.getByRole('button', { name: /CLI Running/ })).getByLabelText('Session running')).toBeInTheDocument()
+      expect(within(screen.getByRole('button', { name: /Preparing Turn/ })).getByLabelText('Session running')).toBeInTheDocument()
+
+      // Missing live session ID triggers an extra sidebar fetchSessions() beyond initial auto-refresh mount.
+      await waitFor(() => {
+        expect(fetchSessions).toHaveBeenCalledTimes(2)
+      })
+
+      // In Task View, unconnected waiting and running sessions both hoist into In progress.
+      fireEvent.click(screen.getByRole('button', { name: 'Task view' }))
+      const runningGroup = await screen.findByTestId('sidebar-task-group-running')
+      expect(within(runningGroup).getByText('Remote Running')).toBeInTheDocument()
+      expect(within(runningGroup).getByText('Remote Waiting')).toBeInTheDocument()
+      expect(within(runningGroup).getByText('CLI Running')).toBeInTheDocument()
+      expect(within(runningGroup).getByText('Preparing Turn')).toBeInTheDocument()
+      expect(within(runningGroup).queryByText('Connected Idle')).not.toBeInTheDocument()
     })
   })
 })

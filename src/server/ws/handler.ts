@@ -566,10 +566,9 @@ function trackCliRunState(sessionId: string, cliMsg: any): 'running' | 'idle' | 
     !conversationService.hasSession(sessionId)
   ) {
     // ConversationService removes a crashed subprocess before publishing its
-    // synthetic terminal result. No CLI idle event can follow that exit.
-    activeCliRuns.delete(sessionId)
-    cliRunsAwaitingBackgroundTasks.delete(sessionId)
-    bumpCliRunForegroundEpoch(sessionId)
+    // synthetic terminal result. No CLI idle event can follow that exit, so
+    // synthesize one for connected clients alongside clearing server state.
+    endReplacedCliRun(sessionId)
     clearSettledAutonomousStopState(sessionId, cliMsg)
     return 'idle'
   }
@@ -582,6 +581,7 @@ function trackCliRunState(sessionId: string, cliMsg: any): 'running' | 'idle' | 
     activeCliRuns.add(sessionId)
     bumpCliRunForegroundEpoch(sessionId)
     resumeCliRunForeground(sessionId)
+    clearSettledStopLatchesForAutonomousRun(sessionId)
     return 'running'
   }
   if (cliMsg.state === 'idle') {
@@ -608,7 +608,38 @@ function trackCliRunForegroundBoundary(sessionId: string, cliMsg: any): void {
     clearSettledAutonomousStopState(sessionId, cliMsg)
     return
   }
-  if (isRootModelActivity(cliMsg)) resumeCliRunForeground(sessionId)
+  if (isRootModelActivity(cliMsg)) {
+    resumeCliRunForeground(sessionId)
+    if (conversationService.isAntigravityResponding(sessionId)) {
+      clearSettledStopLatchesForAutonomousRun(sessionId)
+    }
+  }
+}
+
+/**
+ * Once a prior Stop has finished settling (no active/pending stopped turn and
+ * no background agent/shell stops still awaiting confirmation), a newly started
+ * autonomous or detached wakeup run must clear residual Stop latches so its
+ * live state and output are not swallowed.
+ */
+function clearSettledStopLatchesForAutonomousRun(sessionId: string): void {
+  if (
+    activeUserTurns.has(sessionId) ||
+    pendingInterruptedTurnResults.has(sessionId) ||
+    sessionStopRequested.has(sessionId)
+  ) {
+    return
+  }
+  const hasUnconfirmedAgentStop = [...(activeAgentTasks.get(sessionId)?.values() ?? [])].some(
+    (task) => !task.localStopConfirmed,
+  )
+  const hasUnconfirmedNonAgentStop = [...(activeNonAgentTasks.get(sessionId)?.values() ?? [])].some(
+    (task) => task.stopRequested && !task.localStopConfirmed,
+  )
+  if (hasUnconfirmedAgentStop || hasUnconfirmedNonAgentStop) return
+  interruptedSessionChats.delete(sessionId)
+  agentStopRequestedSessions.delete(sessionId)
+  nonAgentStopRequestedSessions.delete(sessionId)
 }
 
 function isRootModelActivity(cliMsg: any): boolean {
@@ -658,6 +689,7 @@ function hasActiveSessionWork(sessionId: string): boolean {
   return hasPendingOrActiveUserTurn(sessionId) ||
     hasActiveCliRun(sessionId) ||
     hasActiveBackgroundTasks(sessionId) ||
+    conversationService.isAntigravityResponding(sessionId) ||
     // An idle lead still owns a working team; reaping it after the renderer
     // disconnects (sleep, reload) would strand every member mid-task.
     hasActiveTeamWorkForParent(sessionId)
@@ -685,7 +717,8 @@ export function getSessionChatActivityState(sessionId: string): SessionChatActiv
   if (
     activeUserTurns.has(sessionId) ||
     hasActiveCliRun(sessionId) ||
-    hasActiveBackgroundTasks(sessionId)
+    hasActiveBackgroundTasks(sessionId) ||
+    conversationService.isAntigravityResponding(sessionId)
   ) return 'running'
   return terminalSessionChatStates.get(sessionId)
     ?? (legacyQueuedSessionChats.has(sessionId) ? 'running' : 'idle')
@@ -709,6 +742,7 @@ export function hasSessionPowerActivity(): boolean {
     if (activeUserTurns.has(id) || activeCliRuns.has(id) || legacyQueuedSessionChats.has(id)
       || runtimeTransitionPromises.has(id) || sessionStartupPromises.has(id) || sessionClearInProgress.has(id)
       || hasActiveBackgroundTasks(id)
+      || conversationService.isAntigravityResponding(id)
       || conversationService.getPendingPermissionRequests(id).length > 0
       || computerUseApprovalService.getPendingRequests(id).length > 0) return true
   }
@@ -733,6 +767,9 @@ export function listLiveSessionActivity(options: { includeTeamWorkers?: boolean 
   ])
   const live: LiveSessionActivity[] = []
   for (const id of ids) {
+    // Ephemeral Side Chats never appear in the session list and are tracked by
+    // their own popover socket.
+    if (isSideChatId(id)) continue
     // Power management must see workers even when their lead's turn is idle.
     // The phone/pet projection still hides them by default.
     if (!options.includeTeamWorkers && conversationService.isTeamWorkerSession(id)) continue
@@ -754,7 +791,9 @@ export function listMobileSessionActivity() {
     ...activeCliRuns, ...legacyQueuedSessionChats, ...terminalSessionChatStates.keys(),
     ...activeAgentTasks.keys(), ...activeNonAgentTasks.keys(),
   ])
-  return [...ids].filter(id => !conversationService.isTeamWorkerSession(id)).map(id => {
+  return [...ids]
+    .filter(id => !isSideChatId(id) && !conversationService.isTeamWorkerSession(id))
+    .map(id => {
     const activityState = getSessionChatActivityState(id)
     const request = activityState === 'waiting' ? conversationService.getPendingPermissionRequests(id)[0] : undefined
     const computerUse = activityState === 'waiting' ? computerUseApprovalService.getPendingRequests(id)[0] : undefined
@@ -1604,6 +1643,13 @@ async function handleUserMessage(
       detachActiveTurnOutput()
       detachTitleOutput()
       clearPendingTitleTurn()
+      if (
+        activeTurn.cancelled &&
+        !hasActiveCliRun(sessionId) &&
+        !conversationService.isAntigravityResponding(sessionId)
+      ) {
+        clearSettledAutonomousStopState(sessionId)
+      }
       await admission?.release()
     }
   }
@@ -1893,7 +1939,11 @@ export function getSessionTurnState(sessionId: string): 'running' | 'blocked' | 
   if (activeUserTurns.get(sessionId)?.admissionPending) return 'blocked'
   if (conversationService.getPendingPermissionRequests(sessionId).length > 0 ||
     computerUseApprovalService.getPendingRequests(sessionId).length > 0) return 'blocked'
-  return hasPendingOrActiveUserTurn(sessionId) || activeCliRuns.has(sessionId) ? 'running' : 'idle'
+  return hasPendingOrActiveUserTurn(sessionId) ||
+    activeCliRuns.has(sessionId) ||
+    conversationService.isAntigravityResponding(sessionId)
+    ? 'running'
+    : 'idle'
 }
 
 const sessionTurnObservers = new Map<string, (message: any) => void>()
@@ -2009,9 +2059,7 @@ function forceStopSharedRuntimeForAgentCancellation(sessionId: string): void {
   // can create their own process groups, and Windows has no lifetime guard.
   runtimeExitFailedSessions.add(sessionId)
   conversationService.stopSession(sessionId)
-  activeCliRuns.delete(sessionId)
-  cliRunsAwaitingBackgroundTasks.delete(sessionId)
-  bumpCliRunForegroundEpoch(sessionId)
+  endReplacedCliRun(sessionId)
   clearBackgroundTaskDisconnectCeiling(sessionId)
   cancelSessionDisconnectWatcher(sessionId)
   const stoppedTurn = activeUserTurns.get(sessionId)
@@ -2105,6 +2153,7 @@ function bindActiveUserTurnCompletion(
         if (stillOwnsTurn) {
           settleSessionChatActivity(sessionId, cliMsg)
           clearActiveUserTurn(sessionId, activeTurn)
+          clearSettledAutonomousStopState(sessionId, cliMsg)
         }
       }
       return
@@ -3548,8 +3597,10 @@ function handleStopGeneration(
   cancelQueuedUserAdmissions(sessionId)
   emitSessionTurnEvent({ type: 'stopped', sessionId })
   const stoppedTurn = activeUserTurns.get(sessionId)
+  const antigravityResponding = conversationService.isAntigravityResponding(sessionId)
   const foregroundCliRunActive =
-    activeCliRuns.has(sessionId) && !cliRunsAwaitingBackgroundTasks.has(sessionId)
+    (activeCliRuns.has(sessionId) && !cliRunsAwaitingBackgroundTasks.has(sessionId)) ||
+    antigravityResponding
   const stoppedForegroundRunEpoch = !stoppedTurn && foregroundCliRunActive
     ? (cliRunForegroundEpochs.get(sessionId) ?? bumpCliRunForegroundEpoch(sessionId))
     : null
@@ -3565,7 +3616,10 @@ function handleStopGeneration(
   const backgroundTaskIds = backgroundTasks.map((task) => task.taskId)
   console.log(`[WS] Stop generation requested for session: ${sessionId}`)
 
-  if (stoppedTurn || foregroundCliRunActive) {
+  if (
+    (stoppedTurn && (stoppedTurn.messageSent || stoppedTurn.sendStarted === true)) ||
+    foregroundCliRunActive
+  ) {
     sessionStopRequested.add(sessionId)
   }
   if (stoppedTurn || foregroundCliRunActive || agentTasks.length > 0) {
@@ -6025,7 +6079,10 @@ function hasPendingOrActiveUserTurn(sessionId: string): boolean {
 
 function hasLiveUserTurnForClient(sessionId: string): boolean {
   const activeTurn = activeUserTurns.get(sessionId)
-  return Boolean(activeTurn && !activeTurn.cancelled)
+  if (activeTurn && !activeTurn.cancelled) return true
+  if (sessionStopRequested.has(sessionId) || interruptedSessionChats.has(sessionId)) return false
+  if (conversationService.isAntigravityResponding(sessionId)) return true
+  return activeCliRuns.has(sessionId) && !cliRunsAwaitingBackgroundTasks.has(sessionId)
 }
 
 /**
@@ -6707,7 +6764,11 @@ function shouldSuppressCliOutputDuringStop(
   if (isAgentRunMessageFrame(cliMsg)) {
     return agentStopRequestedSessions.has(sessionId) && cliMsg.event_kind === 'message'
   }
-  if (cliMsg?.type === 'control_cancel_request' || cliMsg?.type === 'control_response') {
+  if (
+    cliMsg?.type === 'control_cancel_request' ||
+    cliMsg?.type === 'control_response' ||
+    (cliMsg?.type === 'system' && cliMsg.subtype === 'session_state_changed' && cliMsg.state === 'idle')
+  ) {
     return false
   }
   if (hasStoppedTurnBoundary(sessionId)) return true

@@ -23,6 +23,7 @@ const openProjectMenuMock = vi.hoisted(() => ({
 }))
 const sessionsApiMock = vi.hoisted(() => ({
   delete: vi.fn(() => Promise.resolve()),
+  getLiveStatus: vi.fn(async () => ({ sessions: [] as Array<{ id: string; activityState: 'running' | 'waiting' }> })),
 }))
 const teamsApiMock = vi.hoisted(() => ({
   getWorkbenchForSession: vi.fn<() => Promise<TeamWorkbenchSessionTimeline>>(),
@@ -159,6 +160,7 @@ vi.mock('../../api/sessions', () => ({
     branch: vi.fn(),
     create: vi.fn(),
     delete: deleteSessionMock,
+    getLiveStatus: sessionsApiMock.getLiveStatus,
     list: vi.fn(),
     rename: vi.fn(),
   },
@@ -292,6 +294,8 @@ describe('TabBar', () => {
     openProjectMenuMock.paths = []
     sessionsApiMock.delete.mockClear()
     sessionsApiMock.delete.mockResolvedValue(undefined)
+    sessionsApiMock.getLiveStatus.mockReset()
+    sessionsApiMock.getLiveStatus.mockResolvedValue({ sessions: [] })
     teamsApiMock.getWorkbenchForSession.mockReset()
     windowControlsMock.show = true
     vi.resetModules()
@@ -4399,6 +4403,62 @@ describe('TabBar', () => {
           Reflect.deleteProperty(window.navigator, 'platform')
         }
       }
+    })
+
+    it('merges server live-status for unconnected tabs, respects connected socket state, and reflects cliRunState and isPreparingTurn', async () => {
+      const { TabBar } = await import('./TabBar')
+      const { useTabStore } = await import('../../stores/tabStore')
+      const { useChatStore } = await import('../../stores/chatStore')
+
+      sessionsApiMock.getLiveStatus.mockResolvedValue({
+        sessions: [
+          { id: 'tab-remote-running', activityState: 'running' },
+          { id: 'tab-remote-waiting', activityState: 'waiting' },
+          { id: 'tab-connected-idle', activityState: 'running' },
+        ],
+      })
+      useTabStore.setState({
+        tabs: [
+          { sessionId: 'tab-remote-running', title: 'Remote Running', type: 'session', status: 'idle' },
+          { sessionId: 'tab-remote-waiting', title: 'Remote Waiting', type: 'session', status: 'idle' },
+          { sessionId: 'tab-connected-idle', title: 'Connected Idle', type: 'session', status: 'idle' },
+          { sessionId: 'tab-cli-running', title: 'CLI Running', type: 'session', status: 'idle' },
+          { sessionId: 'tab-preparing', title: 'Preparing Turn', type: 'session', status: 'idle' },
+        ],
+        activeTabId: 'tab-connected-idle',
+      })
+      useChatStore.setState({
+        sessions: {
+          'tab-connected-idle': makeChatSession('idle', { connectionState: 'connected' }),
+          'tab-cli-running': makeChatSession('idle', { connectionState: 'connected', cliRunState: 'running' }),
+          'tab-preparing': makeChatSession('idle', { connectionState: 'connected', isPreparingTurn: true }),
+        },
+      } as Partial<ReturnType<typeof useChatStore.getState>>)
+
+      render(<TabBar />)
+
+      await waitFor(() => {
+        const remoteRunningTab = screen.getByText('Remote Running').closest('.tab-strip-item') as HTMLElement
+        expect(within(remoteRunningTab).getByLabelText('Session running')).toBeInTheDocument()
+      })
+
+      const remoteWaitingTab = screen.getByText('Remote Waiting').closest('.tab-strip-item') as HTMLElement
+      expect(remoteWaitingTab).toHaveAttribute('data-attention', 'true')
+
+      const connectedIdleTab = screen.getByText('Connected Idle').closest('.tab-strip-item') as HTMLElement
+      expect(within(connectedIdleTab).queryByLabelText('Session running')).not.toBeInTheDocument()
+
+      const cliRunningTab = screen.getByText('CLI Running').closest('.tab-strip-item') as HTMLElement
+      expect(within(cliRunningTab).getByLabelText('Session running')).toBeInTheDocument()
+
+      const preparingTab = screen.getByText('Preparing Turn').closest('.tab-strip-item') as HTMLElement
+      expect(within(preparingTab).getByLabelText('Session running')).toBeInTheDocument()
+
+      // Closing an unconnected live-status running tab opens the running-session confirmation dialog.
+      const remoteRunningTab = screen.getByText('Remote Running').closest('.tab-strip-item') as HTMLElement
+      fireEvent.click(within(remoteRunningTab).getByRole('button', { name: 'Close Remote Running' }))
+      expect(await screen.findByText('Session Running')).toBeInTheDocument()
+      expect(useTabStore.getState().tabs.some((tab) => tab.sessionId === 'tab-remote-running')).toBe(true)
     })
   })
 })

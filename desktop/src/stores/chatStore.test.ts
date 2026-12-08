@@ -10649,6 +10649,143 @@ describe('chatStore history mapping', () => {
     }
   })
 
+  it('starts the elapsed timer and marks the tab running when tool_result, content_start, thinking, or active permission snapshots resume work', () => {
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({
+          chatState: 'tool_executing',
+          activeToolUseId: 'tool-1',
+          elapsedTimer: null,
+          messages: [
+            {
+              id: 'msg-tool-1',
+              type: 'tool_use',
+              toolUseId: 'tool-1',
+              toolName: 'Bash',
+              input: { command: 'echo hi' },
+              timestamp: 1000,
+            },
+          ],
+        }),
+      },
+    })
+    updateTabStatusMock.mockClear()
+
+    // tool_result transitioning back to thinking starts elapsedTimer and updates tab status to running.
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'tool_result',
+      toolUseId: 'tool-1',
+      content: 'hi',
+      isError: false,
+    })
+    let session = useChatStore.getState().sessions[TEST_SESSION_ID]
+    expect(session?.chatState).toBe('thinking')
+    expect(session?.elapsedTimer).not.toBeNull()
+    expect(updateTabStatusMock).toHaveBeenCalledWith(TEST_SESSION_ID, 'running')
+
+    // Reconnect snapshot with turnActive: true from idle also starts elapsedTimer and marks tab running.
+    if (session?.elapsedTimer !== null && session?.elapsedTimer !== undefined) {
+      window.clearInterval(session.elapsedTimer)
+    }
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({ chatState: 'idle', elapsedTimer: null, cliRunState: 'running' }),
+      },
+    })
+    updateTabStatusMock.mockClear()
+
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'permission_requests_snapshot',
+      toolRequestIds: [],
+      computerUseRequestIds: [],
+      turnActive: true,
+    })
+    session = useChatStore.getState().sessions[TEST_SESSION_ID]
+    expect(session?.chatState).toBe('thinking')
+    expect(session?.elapsedTimer).not.toBeNull()
+    expect(updateTabStatusMock).toHaveBeenCalledWith(TEST_SESSION_ID, 'running')
+
+    // Idle snapshot with no running background tasks clears stale cliRunState back to idle.
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'permission_requests_snapshot',
+      toolRequestIds: [],
+      computerUseRequestIds: [],
+      turnActive: false,
+    })
+    session = useChatStore.getState().sessions[TEST_SESSION_ID]
+    expect(session?.chatState).toBe('idle')
+    expect(session?.cliRunState).toBe('idle')
+    expect(session?.elapsedTimer).toBeNull()
+
+    // content_start and thinking also ensure tab status is running.
+    updateTabStatusMock.mockClear()
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'thinking',
+      text: 'Reasoning...',
+    })
+    expect(updateTabStatusMock).toHaveBeenCalledWith(TEST_SESSION_ID, 'running')
+
+    // session_cleared resets cliRunState so cleared sessions do not linger as running.
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({ chatState: 'idle', cliRunState: 'running' }),
+      },
+    })
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'system_notification',
+      subtype: 'session_cleared',
+      message: '',
+    })
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.cliRunState).toBeUndefined()
+
+    // Idle session_state clears stale cliRunState when no background tasks are running.
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({ chatState: 'thinking', cliRunState: 'running' }),
+      },
+    })
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'session_state',
+      turnState: 'idle',
+      activeBackgroundTaskIds: [],
+    })
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.cliRunState).toBe('idle')
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.chatState).toBe('idle')
+
+    // stopGeneration immediately clears cliRunState when no background tasks are running,
+    // and preserves cliRunState when a background task is still running.
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({ chatState: 'streaming', cliRunState: 'running' }),
+      },
+    })
+    useChatStore.getState().stopGeneration(TEST_SESSION_ID)
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.chatState).toBe('idle')
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.cliRunState).toBe('idle')
+
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({
+          chatState: 'streaming',
+          cliRunState: 'running',
+          backgroundAgentTasks: {
+            'bg-1': {
+              taskId: 'bg-1',
+              toolUseId: 'tu-bg-1',
+              description: 'Running command',
+              taskType: 'local_bash',
+              status: 'running',
+              startedAt: 1000,
+              updatedAt: 1000,
+            },
+          },
+        }),
+      },
+    })
+    useChatStore.getState().stopGeneration(TEST_SESSION_ID)
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.cliRunState).toBe('running')
+  })
+
   it('keeps generic and Computer Use permissions pending in either arrival order', () => {
     const sendReadPermission = () => {
       useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {

@@ -4396,6 +4396,9 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             ...session,
             messages: markPendingToolUseMessagesStopped(stoppedMessages),
             chatState: 'idle',
+            ...(session.cliRunState === 'running' && !hasRunningBackgroundAgents
+              ? { cliRunState: 'idle' }
+              : {}),
             awaitingStopIdle: true,
             promptSuggestion: null,
             activeToolUseId: null,
@@ -5478,6 +5481,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       activeGoal: null,
       streamingText: '',
       chatState: 'idle',
+      cliRunState: undefined,
       awaitingStopIdle: false,
       restoreIdleAfterPermissions: false,
       historyStatus: 'ready',
@@ -5693,10 +5697,13 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         const preserveDelegatedPermissions = hasOnlyDelegatedPendingPermissions(session)
 
         if (session.chatState === 'idle' && !preserveDelegatedPermissions) {
-          if (session.awaitingStopIdle || session.restoreIdleAfterPermissions) {
+          const shouldClearCliRunState = session.cliRunState === 'running'
+            && !hasRunningBackgroundTasks(session.backgroundAgentTasks)
+          if (session.awaitingStopIdle || session.restoreIdleAfterPermissions || shouldClearCliRunState) {
             update(() => ({
               ...(session.awaitingStopIdle ? { awaitingStopIdle: false } : {}),
               ...(session.restoreIdleAfterPermissions ? { restoreIdleAfterPermissions: false } : {}),
+              ...(shouldClearCliRunState ? { cliRunState: 'idle' } : {}),
             }))
           }
           clearElapsedTimer()
@@ -5747,9 +5754,12 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         const messagesWithText = text.trim()
           ? appendAssistantTextMessage(messagesWithThinking, text, Date.now())
           : messagesWithThinking
-        update(() => ({
+        update((current) => ({
           messages: markPendingToolUseMessagesStopped(messagesWithText),
           chatState: preserveDelegatedPermissions ? 'permission_pending' : 'idle',
+          ...(current.cliRunState === 'running' && !hasRunningBackgroundTasks(current.backgroundAgentTasks)
+            ? { cliRunState: 'idle' }
+            : {}),
           awaitingStopIdle: false,
           activeThinkingId: null,
           activeToolUseId: null,
@@ -5850,7 +5860,18 @@ export const useChatStore = create<ChatStore>((setState, get) => {
               : msg.verb && msg.verb !== 'Thinking'
                 ? msg.verb
                 : '',
-            ...(msg.state === 'idle' ? { activeThinkingId: null, awaitingStopIdle: false } : msg.flushStream === true ? { activeThinkingId: null } : {}),
+            ...(msg.state === 'idle'
+              ? {
+                  activeThinkingId: null,
+                  awaitingStopIdle: false,
+                  ...(session.awaitingStopIdle &&
+                    session.cliRunState === 'running' &&
+                    !preserveDelegatedPermissions &&
+                    !hasRunningBackgroundTasks(session.backgroundAgentTasks)
+                    ? { cliRunState: 'idle' }
+                    : {}),
+                }
+              : msg.flushStream === true ? { activeThinkingId: null } : {}),
             ...(msg.state === 'idle' ? { apiRetry: null, streamingFallback: null } : {}),
             // Any new model activity makes the previous turn's prediction stale.
             ...(msg.state !== 'idle' && session.promptSuggestion ? { promptSuggestion: null } : {}),
@@ -5979,6 +6000,9 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           }))
         }
         ensureElapsedTimer()
+        if (!msg.parentToolUseId) {
+          useTabStore.getState().updateTabStatus(sessionId, 'running')
+        }
         break
       }
 
@@ -6247,7 +6271,10 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             streamingResponseChars: s.streamingResponseChars + bufferedThinking.length + msg.text.length,
           }
         })
-        if (!skippedThinkingBlock) ensureElapsedTimer()
+        if (!skippedThinkingBlock) {
+          ensureElapsedTimer()
+          useTabStore.getState().updateTabStatus(sessionId, 'running')
+        }
         break
       }
 
@@ -6351,6 +6378,10 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             activeThinkingId: parentToolUseId ? s.activeThinkingId : null,
           }
         })
+        if (!parentToolUseId && get().sessions[sessionId]?.chatState === 'thinking') {
+          ensureElapsedTimer()
+          useTabStore.getState().updateTabStatus(sessionId, 'running')
+        }
         if (consumePendingTaskToolUseId(sessionId, msg.toolUseId)) {
           useCLITaskStore.getState().refreshTasks(sessionId)
         }
@@ -6554,6 +6585,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
 
       case 'permission_requests_snapshot': {
         let shouldSyncIdleTabStatus = false
+        let shouldSyncRunningTabStatus = false
         update((session) => {
           if (session.awaitingStopIdle) {
             if (!msg.turnActive) {
@@ -6566,6 +6598,9 @@ export const useChatStore = create<ChatStore>((setState, get) => {
               pendingComputerUsePermissions: {},
               pendingComputerUsePermission: null,
               chatState: 'idle',
+              ...(session.cliRunState === 'running' && !msg.turnActive && !hasRunningBackgroundTasks(session.backgroundAgentTasks)
+                ? { cliRunState: 'idle' }
+                : {}),
               restoreIdleAfterPermissions: false,
               ...(!msg.turnActive ? { awaitingStopIdle: false } : {}),
             }
@@ -6589,6 +6624,8 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             remainingPermissions.every(isDelegatedPermissionRequest)
           if ((!hasRemainingPermissions && !msg.turnActive) || (allRemainingAreDelegated && !msg.turnActive)) {
             shouldSyncIdleTabStatus = true
+          } else if (!hasRemainingPermissions && msg.turnActive) {
+            shouldSyncRunningTabStatus = true
           }
 
           return {
@@ -6607,12 +6644,18 @@ export const useChatStore = create<ChatStore>((setState, get) => {
                 : session.chatState === 'idle' || session.chatState === 'permission_pending'
                   ? 'thinking'
                   : session.chatState,
+            ...(session.cliRunState === 'running' && !msg.turnActive && !hasRunningBackgroundTasks(session.backgroundAgentTasks)
+              ? { cliRunState: 'idle' }
+              : {}),
             restoreIdleAfterPermissions: hasRemainingPermissions
               ? (msg.turnActive ? false : Boolean(session.restoreIdleAfterPermissions || allRemainingAreDelegated))
               : false,
           }
         })
-        if (shouldSyncIdleTabStatus) {
+        if (shouldSyncRunningTabStatus) {
+          ensureElapsedTimer()
+          useTabStore.getState().updateTabStatus(sessionId, 'running')
+        } else if (shouldSyncIdleTabStatus) {
           clearElapsedTimer()
           const currentSession = get().sessions[sessionId]
           syncIdleTabStatus(sessionId, currentSession?.backgroundAgentTasks)
@@ -6667,6 +6710,11 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             scheduledTaskTurn: false,
             tokenUsage: msg.usage,
             chatState: 'idle',
+            ...(current.awaitingStopIdle &&
+              current.cliRunState === 'running' &&
+              !hasRunningBackgroundTasks(current.backgroundAgentTasks)
+              ? { cliRunState: 'idle' }
+              : {}),
             awaitingStopIdle: false,
             activeThinkingId: null,
             pendingPermission: null,
@@ -7126,6 +7174,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             pendingComputerUsePermissions: {},
             restoreIdleAfterPermissions: false,
             chatState: 'idle',
+            cliRunState: undefined,
             elapsedTimer: null,
             elapsedSeconds: 0,
             statusVerb: '',

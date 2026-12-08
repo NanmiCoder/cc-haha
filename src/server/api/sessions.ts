@@ -8,6 +8,7 @@ import { clearAuthorizedSessionReferences, emitSessionTurnEvent } from '../servi
  * Routes:
  *   GET    /api/sessions            — 列出会话
  *   GET    /api/sessions/project-history — 按逻辑项目分批浏览历史会话
+ *   GET    /api/sessions/recent-history — 按全局最新活动时间分批浏览历史会话
  *   GET    /api/sessions/prompt-history — 按项目/会话读取输入框历史（共享 CLI history.jsonl）
  *   POST   /api/sessions/prompt-history — 追加桌面端输入框历史（共享 CLI history.jsonl）
  *   GET    /api/sessions/:id        — 获取会话详情
@@ -206,6 +207,21 @@ export async function handleSessionsApi(
       if (limit !== null && !/^\d+$/.test(limit)) throw ApiError.badRequest('Invalid limit parameter')
       return Response.json(await sessionService.listProjectHistory({
         projectRoot: url.searchParams.get('projectRoot') ?? '',
+        archived: parseArchivedFilter(url),
+        ...(limit !== null ? { limit: Number(limit) } : {}),
+        ...(url.searchParams.has('cursor') ? { cursor: url.searchParams.get('cursor')! } : {}),
+        ...(url.searchParams.has('beforeModifiedAt') ? { beforeModifiedAt: url.searchParams.get('beforeModifiedAt')! } : {}),
+        ...(url.searchParams.has('beforeId') ? { beforeId: url.searchParams.get('beforeId')! } : {}),
+      }))
+    }
+
+    if (sessionId === 'recent-history') {
+      if (req.method !== 'GET') return Response.json(
+        { error: 'METHOD_NOT_ALLOWED', message: `Method ${req.method} not allowed` }, { status: 405 },
+      )
+      const limit = url.searchParams.get('limit')
+      if (limit !== null && !/^\d+$/.test(limit)) throw ApiError.badRequest('Invalid limit parameter')
+      return Response.json(await sessionService.listRecentHistory({
         archived: parseArchivedFilter(url),
         ...(limit !== null ? { limit: Number(limit) } : {}),
         ...(url.searchParams.has('cursor') ? { cursor: url.searchParams.get('cursor')! } : {}),
@@ -661,8 +677,12 @@ async function listSessions(req: Request, url: URL): Promise<Response> {
     if (!Number.isSafeInteger(perProjectLimit) || perProjectLimit <= 0) {
       throw ApiError.badRequest('Invalid perProjectLimit parameter')
     }
+    const liveSessionIds = new Set(listLiveSessionActivity().map((entry) => entry.id))
     return Response.json({
-      ...await sessionService.listProjectPreviews(perProjectLimit),
+      ...await sessionService.listProjectPreviews(perProjectLimit, {
+        ...(liveSessionIds.size > 0 ? { alwaysIncludeIds: liveSessionIds } : {}),
+      }),
+      ...(liveSessionIds.size > 0 ? { liveSessionIds: [...liveSessionIds] } : {}),
       archivedSessionIds: sessionService.listArchivedSessionIds(),
       pinnedSessionIds: sessionService.listPinnedSessionIds(),
       index: localIndexCoordinator.getPublicStatus(),

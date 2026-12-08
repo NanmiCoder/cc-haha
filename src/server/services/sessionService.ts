@@ -111,7 +111,9 @@ import {
   type ProjectHistoryOptions,
   type ProjectHistoryPage,
   type ProjectHistoryRow,
+  type ProjectPreviewOptions,
   type ProjectSessionPreviews,
+  type RecentHistoryOptions,
 } from './projectSessionHistory.js'
 
 // ============================================================================
@@ -4030,9 +4032,14 @@ export class SessionService {
     return this.projectHistory.list(options)
   }
 
+  /** Browse sessions across all projects in reverse-chronological pages. */
+  listRecentHistory(options?: RecentHistoryOptions): Promise<ProjectHistoryPage> {
+    return this.projectHistory.listRecent(options)
+  }
+
   /** Load the newest few sessions for every logical project in one request. */
-  listProjectPreviews(perProjectLimit?: number): Promise<ProjectSessionPreviews> {
-    return this.projectHistory.listPreviews(perProjectLimit)
+  listProjectPreviews(perProjectLimit?: number, options?: ProjectPreviewOptions): Promise<ProjectSessionPreviews> {
+    return this.projectHistory.listPreviews(perProjectLimit, options)
   }
 
   private projectHistoryRevision(): string {

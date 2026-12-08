@@ -7,6 +7,7 @@ import type { TraceCallRecord, TraceSession } from '../types/trace'
 
 export type SessionsResponse = {
   sessions: SessionListItem[]
+  liveSessionIds?: string[]
   archivedSessionIds?: string[]
   pinnedSessionIds?: string[]
   total: number
@@ -19,6 +20,13 @@ export type SessionsResponse = {
 }
 export type ProjectSessionHistoryParams = {
   projectRoot: string
+  archived?: boolean
+  limit?: number
+  cursor?: string
+  beforeModifiedAt?: string
+  beforeId?: string
+}
+export type RecentSessionHistoryParams = {
   archived?: boolean
   limit?: number
   cursor?: string
@@ -548,6 +556,17 @@ export const sessionsApi = {
     if (params.beforeId) query.set('beforeId', params.beforeId)
     if (params.archived !== undefined) query.set('archived', String(params.archived))
     return api.get<ProjectSessionHistoryResponse>(`/api/sessions/project-history?${query.toString()}`, options)
+  },
+
+  listRecentHistory(params?: RecentSessionHistoryParams, options?: ApiRequestOptions) {
+    const query = new URLSearchParams()
+    if (params?.limit !== undefined) query.set('limit', String(params.limit))
+    if (params?.cursor) query.set('cursor', params.cursor)
+    if (params?.beforeModifiedAt) query.set('beforeModifiedAt', params.beforeModifiedAt)
+    if (params?.beforeId) query.set('beforeId', params.beforeId)
+    if (params?.archived !== undefined) query.set('archived', String(params.archived))
+    const qs = query.toString()
+    return api.get<ProjectSessionHistoryResponse>(`/api/sessions/recent-history${qs ? `?${qs}` : ''}`, options)
   },
 
   // The timeline receives one assembled transcript. Ordinary sessions fit in
