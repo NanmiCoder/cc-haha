@@ -1,6 +1,11 @@
 import { existsSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
+import { ELECTRON_IPC_CHANNELS } from './ipc/channels'
+import {
+  isElectronIpcChannelAllowedForPetWindow,
+  isElectronIpcChannelAllowedForUsageWidgetWindow,
+} from './ipc/capabilities'
 import {
   configureLocalServerRequestAuth,
   configurePreviewSessionPermissions,
@@ -26,7 +31,7 @@ const previewServiceSource = mainSource.slice(
   mainSource.indexOf('function getPetWindowController()'),
 )
 const mainWindowSource = mainSource.slice(
-  mainSource.indexOf('async function createMainWindow()'),
+  mainSource.indexOf('function isAllowlistedWorkspaceWindowMediaRequest('),
   mainSource.indexOf('if (!acquireSingleInstanceLock'),
 )
 // The workspace browser is the app's *second* host for arbitrary remote pages,
@@ -67,6 +72,10 @@ describe('Electron preview security boundary', () => {
     expect(widgetControllerSource).toContain('configurePreviewSessionPermissions')
     expect(widgetControllerSource).toContain('resolveUsageWidgetServerAccess')
     expect(widgetControllerSource).not.toContain('resolveMainRendererServerAccess')
+    // The widget is pinned to the local connection; it must never reach a
+    // remote window's connection or the process-wide active profile.
+    expect(widgetControllerSource).not.toContain('resolveWorkspaceWindowServerAccess')
+    expect(widgetControllerSource).not.toContain('getActiveRemoteConnection')
   })
 
   it('uses a fresh in-memory session partition for every remote preview', () => {
@@ -83,7 +92,11 @@ describe('Electron preview security boundary', () => {
     expect(previewServiceSource).not.toContain('configureLocalServerRequestAuth')
     expect(previewServiceSource).not.toContain('resolveLocalServerAccess')
     expect(mainWindowSource).toContain('configureLocalServerRequestAuth')
+    // The shared session sees every workspace window's traffic, so the token
+    // and the media allowlist both have to resolve per requesting window.
     expect(mainWindowSource).toContain('isAllowlistedMainRendererMediaRequest')
+    expect(mainWindowSource).toContain('resolveWorkspaceWindowServerAccess')
+    expect(mainWindowSource).toContain('isAllowlistedWorkspaceWindowMediaRequest')
   })
 
   it('keeps the local access token away from the workspace browser', () => {
@@ -115,7 +128,7 @@ describe('Electron preview security boundary', () => {
       src: WORKSPACE_BROWSER_INITIAL_SRC,
     }, { preload: '/preview-preload.cjs' })).toBe(true)
     expect(preferences).toMatchObject({ sandbox: true, contextIsolation: true, nodeIntegration: false })
-    expect(mainWindowSource).toContain('installWorkspaceBrowserGuestPolicy(mainWindow.webContents')
+    expect(mainWindowSource).toContain('installWorkspaceBrowserGuestPolicy(window.webContents')
   })
 
   it('lets only the main window host workspace browser pages', () => {
@@ -175,7 +188,7 @@ describe('Electron preview security boundary', () => {
       src: WORKSPACE_BROWSER_INITIAL_SRC,
     }, { preload: '/preview-preload.cjs' })).toBe(true)
     expect(preferences).toMatchObject({ sandbox: true, contextIsolation: true, nodeIntegration: false })
-    expect(mainWindowSource).toContain('installWorkspaceBrowserGuestPolicy(mainWindow.webContents')
+    expect(mainWindowSource).toContain('installWorkspaceBrowserGuestPolicy(window.webContents')
   })
 
   it('lets only the main window host workspace browser pages', () => {
@@ -457,5 +470,123 @@ describe('Electron preview security boundary', () => {
       responseHeaders: { 'X-Keep': ['yes'] },
     }, subCallback)
     expect(subCallback).toHaveBeenCalledWith({ responseHeaders: { 'X-Keep': ['yes'] } })
+  })
+
+  it('scopes the renderer CSP to the union of open remote windows and never to saved profiles', () => {
+    // A profile nobody has a window for must stay unreachable: the union is
+    // read from the window registry, not from the saved profile list.
+    expect(mainWindowSource).toContain('resolveAllowedRemoteUrls: () => openRemoteWindowServerUrls()')
+    const union = mainSource.slice(
+      mainSource.indexOf('function openRemoteWindowServerUrls()'),
+      mainSource.indexOf('function toHostWindowSnapshot('),
+    )
+    expect(union).toContain("snapshot.mode !== 'remote'")
+    expect(union).not.toContain('listRemoteServerUrls')
+    expect(union).not.toContain('getActiveRemoteConnection')
+    // The CSP handler must accept any workspace window's document, not one window.
+    expect(mainWindowSource).toContain('isWorkspaceWindowWebContentsId(details.webContentsId)')
+    expect(mainWindowSource).not.toContain('details.webContentsId === mainWindow?.webContents.id')
+  })
+
+  it('drops the process-wide active connection from every workspace-window resolver', () => {
+    // Reading the global active profile would let one window authenticate
+    // against another window's server.
+    const resolver = mainSource.slice(
+      mainSource.indexOf('function resolveWorkspaceWindowServerAccess('),
+      mainSource.indexOf('function isAllowlistedWorkspaceWindowMediaRequest('),
+    )
+    expect(resolver).toContain('getConnection(locatorFromWorkspaceWindowKey(key))')
+    expect(resolver).not.toContain('getActiveRemoteConnection')
+    expect(resolver).not.toContain('getActiveMode')
+
+    // A request whose sender is not a registered workspace window gets nothing.
+    expect(resolver).toContain('if (details.webContentsId === undefined) return null')
+    expect(resolver).toContain('return null')
+
+    // The per-window locator guard rejects auxiliary windows and subframes.
+    const locatorGuard = mainSource.slice(
+      mainSource.indexOf('function requireWorkspaceWindowLocator('),
+      mainSource.indexOf('function registerHandler<'),
+    )
+    expect(locatorGuard).toContain('workspaceWindowLocatorFor(event)')
+    expect(locatorGuard).toContain('event.senderFrame !== event.sender.mainFrame')
+    expect(locatorGuard).toContain("throw new Error('Window-level server connections require a workspace window')")
+  })
+
+  it('keeps the pet and usage widget bootstraps on the local connection', () => {
+    // Both run `initializeDesktopServerUrl`, which calls runtimeGetServerUrl and
+    // runtimeGetLocalAccessToken. Those must resolve to the local service rather
+    // than reject now that a workspace window reads its own registry entry.
+    const runtimeHandlers = mainSource.slice(
+      mainSource.indexOf('ELECTRON_IPC_CHANNELS.runtimeGetServerUrl'),
+      mainSource.indexOf('ELECTRON_IPC_CHANNELS.runtimeGetPetAccessToken'),
+    )
+    expect(runtimeHandlers).toContain('workspaceWindowLocatorFor(event)')
+    expect(runtimeHandlers).toContain('if (!locator) return await getServerRuntime().getServerUrl()')
+    expect(runtimeHandlers).toContain('resolveLocalServerAccess()?.token ?? null')
+    // The window-level channels still reject a non-workspace caller outright.
+    expect(runtimeHandlers).not.toContain('requireWorkspaceWindowLocator')
+    expect(mainSource).toContain("throw new Error('Window-level server connections require a workspace window')")
+  })
+
+  it('keeps window-level connection IPC out of the pet and usage widget windows', () => {
+    for (const channel of [
+      ELECTRON_IPC_CHANNELS.serverWindowsOpen,
+      ELECTRON_IPC_CHANNELS.serverWindowsGetOwnConnection,
+      ELECTRON_IPC_CHANNELS.serverWindowsSwitchOwnConnection,
+      ELECTRON_IPC_CHANNELS.serverWindowsList,
+    ]) {
+      expect(isElectronIpcChannelAllowedForPetWindow(channel)).toBe(false)
+      expect(isElectronIpcChannelAllowedForUsageWidgetWindow(channel)).toBe(false)
+    }
+  })
+
+  it('authenticates only the requesting window so one window cannot reach another server', () => {
+    // Two windows share the default session, so the resolver receives the
+    // request details and must key on the sending webContents.
+    let beforeSendHeaders: ((details: {
+      method: string
+      resourceType: string
+      url: string
+      webContentsId: number
+      requestHeaders: Record<string, string>
+    }, callback: (response: { requestHeaders: Record<string, string> }) => void) => void) | undefined
+    const webRequest = {
+      onBeforeSendHeaders(handler: typeof beforeSendHeaders) {
+        beforeSendHeaders = handler
+      },
+    }
+    const connections = new Map<number, { serverUrl: string, token: string }>([
+      [41, { serverUrl: 'http://127.0.0.1:49321', token: 'local-window-token' }],
+      [42, { serverUrl: 'https://code.example.test', token: 'remote-window-token' }],
+    ])
+
+    configureLocalServerRequestAuth(
+      webRequest as never,
+      details => connections.get(details.webContentsId ?? -1) ?? null,
+      () => true,
+    )
+
+    const send = (webContentsId: number, url: string) => {
+      const callback = vi.fn()
+      beforeSendHeaders?.({
+        method: 'GET',
+        resourceType: 'xhr',
+        url,
+        webContentsId,
+        requestHeaders: { Accept: '*/*' },
+      }, callback)
+      return callback.mock.calls[0]?.[0]?.requestHeaders as Record<string, string>
+    }
+
+    expect(send(41, 'http://127.0.0.1:49321/api/sessions')['Authorization'])
+      .toBe('Bearer local-window-token')
+    expect(send(42, 'https://code.example.test/api/sessions')['Authorization'])
+      .toBe('Bearer remote-window-token')
+    // A window cannot borrow another window's token for a server it is not bound to.
+    expect(send(41, 'https://code.example.test/api/sessions')['Authorization']).toBeUndefined()
+    expect(send(42, 'http://127.0.0.1:49321/api/sessions')['Authorization']).toBeUndefined()
+    // An unregistered sender is never authenticated.
+    expect(send(99, 'http://127.0.0.1:49321/api/sessions')['Authorization']).toBeUndefined()
   })
 })

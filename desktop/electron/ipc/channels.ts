@@ -6,6 +6,10 @@ export const ELECTRON_IPC_CHANNELS = {
   serverProfilesClaimPairing: 'desktop:server-profiles:claim-pairing',
   serverProfilesSwitch: 'desktop:server-profiles:switch',
   serverProfilesStopLocalSidecar: 'desktop:server-profiles:stop-local-sidecar',
+  serverWindowsOpen: 'desktop:server-windows:open',
+  serverWindowsGetOwnConnection: 'desktop:server-windows:get-own-connection',
+  serverWindowsSwitchOwnConnection: 'desktop:server-windows:switch-own-connection',
+  serverWindowsList: 'desktop:server-windows:list',
   localSyncScan: 'desktop:local-sync:scan',
   localSyncReadProviders: 'desktop:local-sync:read-providers',
   localSyncReadSkillBundle: 'desktop:local-sync:read-skill-bundle',
@@ -135,6 +139,7 @@ export const ELECTRON_IPC_CHANNELS = {
 
 export const ELECTRON_EVENT_CHANNELS = {
   serverProfileChanged: 'desktop:server-profiles:changed',
+  serverWindowsChanged: 'desktop:server-windows:changed',
   hostTunnelStatusChanged: 'desktop:host-tunnel:status-changed',
   powerIdleActionState: 'desktop:power:idle-action-state',
   event: 'desktop:event',
