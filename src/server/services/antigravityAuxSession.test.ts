@@ -38,6 +38,8 @@ function createFakeAcp(
     effortLevel?: string
     availableEfforts?: string[]
     advertisedModels?: AntigravityModelInfo[]
+    authKey?: string
+    authEpoch?: number
     hasEffortConfig?: boolean
     failSetModel?: boolean
     onPrompt: FakeAcpBehavior
@@ -52,6 +54,8 @@ function createFakeAcp(
     effortLevel: options.effortLevel ?? 'high',
     availableEfforts: options.availableEfforts ?? ['low', 'medium', 'high', 'xhigh'],
     advertisedModels: options.advertisedModels,
+    authKey: options.authKey,
+    authEpoch: options.authEpoch,
     hasEffortConfig: options.hasEffortConfig ?? true,
     isOpen: true,
     proc: {
@@ -633,6 +637,84 @@ describe('AntigravityAuxSessionManager', () => {
     })
     expect(third.modelId).toBe('gemini-4-hydrogen')
     expect(usedModels).toEqual(['gemini-4-hydrogen', 'claude-sonnet-5-5', 'claude-sonnet-5-5', 'gemini-4-hydrogen'])
+
+    await manager.disposeAll()
+  })
+
+  test('resets warm helper and clears model cooldowns when the local Antigravity account switches', async () => {
+    const catalog: AntigravityModelInfo[] = [
+      { id: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+      { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' },
+      { id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5' },
+    ]
+    let authState = { authKey: 'oauth:account-a', authEpoch: 1 }
+    const handles: FakeAcpHandle[] = []
+    const deletedIds: string[] = []
+    const usedModels: string[] = []
+
+    const manager = new AntigravityAuxSessionManager({
+      getAuthState: () => authState,
+      quotaCooldownMs: 600_000,
+      openAcp: async () => {
+        const boundAuth = { ...authState }
+        const h = createFakeAcp(`aux-auth-${handles.length + 1}`, {
+          modelId: 'gemini-4-neon',
+          advertisedModels: catalog,
+          authKey: boundAuth.authKey,
+          authEpoch: boundAuth.authEpoch,
+          onPrompt: async (_text, acp) => {
+            usedModels.push(`${boundAuth.authKey}:${acp.modelId ?? 'unknown'}`)
+            if (boundAuth.authKey === 'oauth:account-a' && acp.modelId === 'gemini-4-hydrogen') {
+              acp.emitUpdate({
+                sessionUpdate: 'agent_message_chunk',
+                content: { type: 'text', text: '\n⚠ Individual quota reached (RESOURCE_EXHAUSTED code 429)\n' },
+              })
+              return { stopReason: 'end_turn', usage: {} }
+            }
+            acp.emitUpdate({
+              sessionUpdate: 'agent_message_chunk',
+              content: { type: 'text', text: `Rewritten under ${boundAuth.authKey} by ${acp.modelId}` },
+            })
+            return { stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 10 } }
+          },
+        })
+        handles.push(h)
+        return h
+      },
+      terminateAcp: async () => {},
+      deleteEphemeralConversation: async id => { deletedIds.push(id) },
+      readTranscriptEntries: async () => [],
+      idleTtlMs: 0,
+    })
+
+    // Account A exhausts hydrogen quota -> falls back to claude-sonnet-5-5 and cools hydrogen down.
+    const first = await manager.optimizeSessionPrompt({
+      sessionId: 'sess-account-switch',
+      workDir: '/repo',
+      modelId: 'claude-sonnet-5-5',
+      prompt: 'first',
+    })
+    expect(first.modelId).toBe('claude-sonnet-5-5')
+    expect(handles).toHaveLength(2)
+
+    // Switch local Antigravity account to Account B -> warm helper resets and Account A's cooldown is cleared.
+    authState = { authKey: 'oauth:account-b', authEpoch: 2 }
+    const second = await manager.optimizeSessionPrompt({
+      sessionId: 'sess-account-switch',
+      workDir: '/repo',
+      modelId: 'claude-sonnet-5-5',
+      prompt: 'second',
+    })
+    expect(second.reusedSession).toBe(false)
+    expect(second.modelId).toBe('gemini-4-hydrogen')
+    expect(second.optimizedPrompt).toBe('Rewritten under oauth:account-b by gemini-4-hydrogen')
+    expect(handles).toHaveLength(3)
+    expect(deletedIds).toEqual(['aux-auth-1', 'aux-auth-2'])
+    expect(usedModels).toEqual([
+      'oauth:account-a:gemini-4-hydrogen',
+      'oauth:account-a:claude-sonnet-5-5',
+      'oauth:account-b:gemini-4-hydrogen',
+    ])
 
     await manager.disposeAll()
   })

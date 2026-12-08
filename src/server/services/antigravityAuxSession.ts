@@ -3,7 +3,9 @@ import {
   ANTIGRAVITY_DEFAULT_MODEL,
   AntigravityError,
   deleteAntigravityEphemeralConversation,
+  getAntigravityAuthEpoch,
   openAntigravityAcp,
+  readLocalAntigravityAuthSnapshot,
   terminateAntigravityAcpSubprocess,
   type AntigravityAcp,
   type AntigravityModelInfo,
@@ -77,7 +79,14 @@ export type AntigravityAuxAcp = Pick<
   | 'setEffortLevel'
 > & {
   advertisedModels?: readonly AntigravityModelInfo[]
+  authKey?: string
+  authEpoch?: number
   onMessage?: AntigravityAcp['onMessage']
+}
+
+export type AntigravityAuxAuthState = {
+  authKey: string
+  authEpoch: number
 }
 
 export type AntigravityAuxManagerDeps = {
@@ -86,6 +95,7 @@ export type AntigravityAuxManagerDeps = {
   deleteEphemeralConversation?: (nativeSessionId: string) => Promise<void>
   readTranscriptEntries?: (filePath: string) => Promise<Record<string, unknown>[]>
   getAuxModelOverride?: () => string | undefined
+  getAuthState?: () => AntigravityAuxAuthState
   now?: () => number
   idleTtlMs?: number
   quotaCooldownMs?: number
@@ -497,11 +507,13 @@ function linkAbortSignals(
 export class AntigravityAuxSessionManager {
   private readonly slots = new Map<string, WarmAuxSlot>()
   private readonly modelCooldownUntil = new Map<string, number>()
+  private lastAuthState?: AntigravityAuxAuthState
   private readonly openAcp: (cwd: string, options?: OpenAntigravityAcpOptions) => Promise<AntigravityAuxAcp>
   private readonly terminateAcp: (acp: AntigravityAuxAcp) => Promise<void>
   private readonly deleteEphemeralConversation: (nativeSessionId: string) => Promise<void>
   private readonly readTranscriptEntries: (filePath: string) => Promise<Record<string, unknown>[]>
   private readonly getAuxModelOverride: () => string | undefined
+  private readonly getAuthState: () => AntigravityAuxAuthState
   private readonly now: () => number
   private readonly idleTtlMs: number
   private readonly quotaCooldownMs: number
@@ -517,6 +529,10 @@ export class AntigravityAuxSessionManager {
       deps.deleteEphemeralConversation ?? (id => deleteAntigravityEphemeralConversation(id))
     this.readTranscriptEntries = deps.readTranscriptEntries ?? readAntigravityAuxTranscriptEntries
     this.getAuxModelOverride = deps.getAuxModelOverride ?? (() => process.env[AUX_MODEL_OVERRIDE_ENV]?.trim() || undefined)
+    this.getAuthState = deps.getAuthState ?? (() => ({
+      authKey: readLocalAntigravityAuthSnapshot().authKey,
+      authEpoch: getAntigravityAuthEpoch(),
+    }))
     this.now = deps.now ?? Date.now
     this.idleTtlMs = deps.idleTtlMs ?? DEFAULT_IDLE_TTL_MS
     this.quotaCooldownMs = deps.quotaCooldownMs ?? DEFAULT_QUOTA_COOLDOWN_MS
@@ -526,7 +542,26 @@ export class AntigravityAuxSessionManager {
     this.deltaMaxChars = deps.deltaMaxChars ?? DEFAULT_DELTA_MAX_CHARS
   }
 
+  private syncAuthState(): AntigravityAuxAuthState {
+    const live = this.getAuthState()
+    if (
+      this.lastAuthState &&
+      (this.lastAuthState.authKey !== live.authKey || this.lastAuthState.authEpoch !== live.authEpoch)
+    ) {
+      this.modelCooldownUntil.clear()
+    }
+    this.lastAuthState = live
+    return live
+  }
+
+  private isWarmAcpAuthStale(acp: AntigravityAuxAcp, live: AntigravityAuxAuthState): boolean {
+    if (typeof acp.authEpoch === 'number' && acp.authEpoch !== live.authEpoch) return true
+    if (typeof acp.authKey === 'string' && acp.authKey !== live.authKey) return true
+    return false
+  }
+
   private getCoolingDownModels(extraExcluded?: ReadonlySet<string>): Set<string> {
+    this.syncAuthState()
     const currentTime = this.now()
     const excluded = new Set<string>(extraExcluded)
     for (const [modelId, until] of this.modelCooldownUntil) {
@@ -622,11 +657,13 @@ export class AntigravityAuxSessionManager {
     signal: AbortSignal,
     extraExcluded?: ReadonlySet<string>,
   ): Promise<{ acp: AntigravityAuxAcp; reusedSession: boolean }> {
+    const liveAuth = this.syncAuthState()
     const shouldReset =
       !slot.acp ||
       !slot.acp.isOpen ||
       slot.dirty ||
       slot.workDir !== workDir ||
+      this.isWarmAcpAuthStale(slot.acp, liveAuth) ||
       slot.turnCount >= this.maxAuxTurns ||
       slot.syncedChars >= this.maxSyncedChars
 
