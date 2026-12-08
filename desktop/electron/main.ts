@@ -640,6 +640,15 @@ function getDataMigration() {
   return dataMigration
 }
 
+/**
+ * The hidden P2P window is an auxiliary window fixed to the local environment.
+ *
+ * It reaches only `getServerRuntime()` — the local sidecar — and is authorized
+ * by its own per-launch endpoint token, never the local API token. It never
+ * reads a window's connection, so no remote window can pull it onto a remote
+ * server or drive it: its lifecycle follows the host-level public-access
+ * status, which only the local window/owner can change.
+ */
 function getP2PTerminator() {
   p2pTerminator ??= new P2PTerminator({
     createWindow: options => {
@@ -1091,6 +1100,39 @@ function workspaceWindowLocatorFor(event: Electron.IpcMainInvokeEvent): ServerWi
   return null
 }
 
+/**
+ * The terminal spawns processes on this machine, so it is a local capability.
+ *
+ * The gate is the *sending window's own connection*, not `mainWindow`: a remote
+ * window must never reach the local terminal, and the local window must keep it
+ * even after a rebind leaves `mainWindow` null. Windows the registry does not
+ * hold (auxiliary windows, subframes) are rejected outright by the locator
+ * lookup rather than being trusted as local.
+ */
+function requireLocalWorkspaceWindow(event: Electron.IpcMainInvokeEvent, capability: string): void {
+  const locator = requireWorkspaceWindowLocator(event)
+  const connection = getServerWindowRegistry().getConnection(locator)
+  if (connection?.mode !== 'local') {
+    throw new Error(`${capability} requires a window connected to the local server`)
+  }
+}
+
+/**
+ * Host-level capabilities act on this machine's application itself — updating
+ * it, restarting it, tearing down its sidecars — so they stay with the local
+ * window/owner rather than following a window's connection.
+ *
+ * `mainWindow` is that authorization identity: ticket 05 clears it when the
+ * window it names is rebound to a remote environment and never hands it to a
+ * remote window, so a remote window cannot reach these channels at all.
+ */
+function requireHostLevelWindow(event: Electron.IpcMainInvokeEvent, capability: string): void {
+  const senderWindow = BrowserWindow.fromWebContents(event.sender)
+  if (!mainWindow || senderWindow !== mainWindow || event.senderFrame !== event.sender.mainFrame) {
+    throw new Error(`${capability} requires the main desktop window`)
+  }
+}
+
 function registerHandler<T>(
   channel: ElectronIpcChannel,
   handler: (event: Electron.IpcMainInvokeEvent, payload: unknown) => T | Promise<T>,
@@ -1154,9 +1196,72 @@ function unsupported(name: string): never {
   throw new Error(`${name} is not implemented in the Electron host yet`)
 }
 
+/**
+ * Routes a notification click to the window that produced it.
+ *
+ * The profile id the sender stamped on the payload is authoritative: a
+ * notification raised by a remote environment must come back to that
+ * environment's window, and a window that is only hidden has to be shown
+ * again. Anything the registry cannot resolve — a payload from before this
+ * field existed, a profile whose window was destroyed, an auxiliary sender —
+ * falls back to the window the user last focused rather than dropping the
+ * click, which is what the old `mainWindow` hardcoding did once a window had
+ * been rebound to a remote environment.
+ */
 function emitNotificationAction(payload: unknown) {
-  showMainWindow(mainWindow, app)
-  mainWindow?.webContents.send(ELECTRON_EVENT_CHANNELS.notificationAction, payload)
+  const window = notificationTargetWindow(payload)
+  if (!window) return
+  showMainWindow(window, app)
+  window.webContents.send(ELECTRON_EVENT_CHANNELS.notificationAction, payload)
+}
+
+/** The workspace window a notification belongs to, or null when there is none. */
+function notificationTargetWindow(payload: unknown): BrowserWindow | null {
+  const profileId = readNotificationProfileId(payload)
+  if (profileId) {
+    const locator = profileId === LOCAL_SERVER_PROFILE_ID
+      ? { mode: 'local' } as const
+      : { mode: 'remote', profileId } as const
+    const registry = getServerWindowRegistry()
+    if (registry.hasWindow(locator)) {
+      // Raising a hidden window is the registry's job: it restores, shows and
+      // focuses, and keeps the connection bound to the existing OS window.
+      registry.showWindow(locator)
+      return workspaceWindows.get(workspaceWindowKey(locator)) ?? null
+    }
+  }
+  return lastFocusedWorkspaceWindow()
+}
+
+/**
+ * `extra.profileId` is written by the main process on send, so a payload
+ * without it is simply an older shape — the caller falls back rather than
+ * failing on a field the renderer never supplied.
+ */
+function readNotificationProfileId(payload: unknown): string | null {
+  if (!payload || typeof payload !== 'object') return null
+  const extra = (payload as { extra?: unknown }).extra
+  if (!extra || typeof extra !== 'object' || Array.isArray(extra)) return null
+  const profileId = (extra as { profileId?: unknown }).profileId
+  return typeof profileId === 'string' && profileId.length > 0 ? profileId : null
+}
+
+/**
+ * Stamps the sending window's profile onto a notification payload so the click
+ * can find its way back. A sender that is not a workspace window has no
+ * connection to name, so the payload is passed through unchanged and the click
+ * falls back to the last focused window.
+ */
+function withNotificationProfile(event: Electron.IpcMainInvokeEvent, payload: unknown): unknown {
+  const locator = workspaceWindowLocatorFor(event)
+  const connection = locator ? getServerWindowRegistry().getConnection(locator) : null
+  if (!connection) return payload
+  const options = (payload ?? {}) as Record<string, unknown>
+  const extra = options.extra && typeof options.extra === 'object' && !Array.isArray(options.extra)
+    ? { ...(options.extra as Record<string, unknown>) }
+    : {}
+  extra.profileId = connection.profileId
+  return { ...options, extra }
 }
 
 function broadcastLocaleChanged(locale: Locale) {
@@ -1166,7 +1271,10 @@ function broadcastLocaleChanged(locale: Locale) {
   }
 }
 
-async function handleCommandInvoke(payload: unknown): Promise<unknown> {
+async function handleCommandInvoke(
+  event: Electron.IpcMainInvokeEvent,
+  payload: unknown,
+): Promise<unknown> {
   const { command, args } = payload as { command: string, args?: Record<string, unknown> }
 
   switch (command) {
@@ -1182,7 +1290,7 @@ async function handleCommandInvoke(payload: unknown): Promise<unknown> {
     case 'macos_send_notification':
       return sendDesktopNotification({
         NotificationClass: Notification,
-        options: args,
+        options: withNotificationProfile(event, args),
         onAction: emitNotificationAction,
       })
     case 'macos_open_notification_settings':
@@ -1397,7 +1505,7 @@ function registerIpcHandlers() {
     ELECTRON_IPC_CHANNELS.runtimeGetUsageWidgetAccessToken,
     () => resolveUsageWidgetServerAccess()?.token ?? getServerRuntime().getUsageWidgetAccessToken(),
   )
-  registerHandler(ELECTRON_IPC_CHANNELS.commandInvoke, (_event, payload) => handleCommandInvoke(payload))
+  registerHandler(ELECTRON_IPC_CHANNELS.commandInvoke, (event, payload) => handleCommandInvoke(event, payload))
   registerHandler(ELECTRON_IPC_CHANNELS.clipboardReadText, () => clipboard.readText())
   registerHandler(ELECTRON_IPC_CHANNELS.clipboardWriteText, (_event, payload) => clipboard.writeText(String(payload)))
   registerHandler(ELECTRON_IPC_CHANNELS.shellOpen, (_event, payload) => openExternalUrl(String(payload)))
@@ -1579,13 +1687,20 @@ function registerIpcHandlers() {
     broadcastUsageWidgetPreferencesChanged(BrowserWindow.fromWebContents(event.sender))
   })
   registerHandler(ELECTRON_IPC_CHANNELS.usageWidgetGetTheme, () => resolveAppliedUsageWidgetTheme())
-  registerHandler(ELECTRON_IPC_CHANNELS.dialogOpen, (event, payload) =>
-    openDialog(currentWindow(event), payload as Parameters<typeof openDialog>[1]))
-  registerHandler(ELECTRON_IPC_CHANNELS.dialogSave, (event, payload) =>
-    saveDialog(currentWindow(event), payload as Parameters<typeof saveDialog>[1]))
-  registerHandler(ELECTRON_IPC_CHANNELS.updateCheck, (_event, payload) =>
-    getUpdaterService().checkForUpdates(payload as Parameters<ElectronUpdaterService['checkForUpdates']>[0]))
+  registerHandler(ELECTRON_IPC_CHANNELS.dialogOpen, (event, payload) => {
+    requireLocalWorkspaceWindow(event, 'Native file dialogs')
+    return openDialog(currentWindow(event), payload as Parameters<typeof openDialog>[1])
+  })
+  registerHandler(ELECTRON_IPC_CHANNELS.dialogSave, (event, payload) => {
+    requireLocalWorkspaceWindow(event, 'Native file dialogs')
+    return saveDialog(currentWindow(event), payload as Parameters<typeof saveDialog>[1])
+  })
+  registerHandler(ELECTRON_IPC_CHANNELS.updateCheck, (event, payload) => {
+    requireHostLevelWindow(event, 'Updater control')
+    return getUpdaterService().checkForUpdates(payload as Parameters<ElectronUpdaterService['checkForUpdates']>[0])
+  })
   registerHandler(ELECTRON_IPC_CHANNELS.updateDownload, event => {
+    requireHostLevelWindow(event, 'Updater control')
     const sender = event.sender
     return getUpdaterService().downloadUpdate(
       payload => {
@@ -1596,8 +1711,12 @@ function registerIpcHandlers() {
       { subscriberKey: `webContents:${sender.id}` },
     )
   })
-  registerHandler(ELECTRON_IPC_CHANNELS.updateInstall, () => getUpdaterService().stageDownloadedUpdate())
-  registerHandler(ELECTRON_IPC_CHANNELS.updatePrepareInstall, async () => {
+  registerHandler(ELECTRON_IPC_CHANNELS.updateInstall, (event) => {
+    requireHostLevelWindow(event, 'Updater control')
+    return getUpdaterService().stageDownloadedUpdate()
+  })
+  registerHandler(ELECTRON_IPC_CHANNELS.updatePrepareInstall, async (event) => {
+    requireHostLevelWindow(event, 'Updater control')
     await publicAccessManager?.stop()
     if (typeof hostTunnelManager !== 'undefined' && hostTunnelManager) {
       await hostTunnelManager.stop().catch(() => {})
@@ -1617,8 +1736,12 @@ function registerIpcHandlers() {
       )
     }
   })
-  registerHandler(ELECTRON_IPC_CHANNELS.updateCancelInstall, () => getUpdaterService().cancelInstall())
-  registerHandler(ELECTRON_IPC_CHANNELS.updateRelaunch, () => {
+  registerHandler(ELECTRON_IPC_CHANNELS.updateCancelInstall, (event) => {
+    requireHostLevelWindow(event, 'Updater control')
+    return getUpdaterService().cancelInstall()
+  })
+  registerHandler(ELECTRON_IPC_CHANNELS.updateRelaunch, (event) => {
+    requireHostLevelWindow(event, 'Updater control')
     if (getUpdaterService().hasStagedUpdate()) {
       isQuitting = true
       getUpdaterService().quitAndInstallDownloadedUpdate()
@@ -1629,9 +1752,9 @@ function registerIpcHandlers() {
   })
   registerHandler(ELECTRON_IPC_CHANNELS.notificationPermissionState, () => notificationPermissionState(Notification))
   registerHandler(ELECTRON_IPC_CHANNELS.notificationRequestPermission, () => requestNotificationPermission(Notification))
-  registerHandler(ELECTRON_IPC_CHANNELS.notificationSend, (_event, payload) => sendDesktopNotification({
+  registerHandler(ELECTRON_IPC_CHANNELS.notificationSend, (event, payload) => sendDesktopNotification({
     NotificationClass: Notification,
-    options: payload,
+    options: withNotificationProfile(event, payload),
     onAction: emitNotificationAction,
   }))
   registerHandler(ELECTRON_IPC_CHANNELS.notificationActionAck, (_event, payload) =>
@@ -1682,32 +1805,65 @@ function registerIpcHandlers() {
     })
     await loadRendererEntry(win, { themeDiyWindow: '1' })
   })
-  registerHandler(ELECTRON_IPC_CHANNELS.terminalSpawn, (event, payload) =>
-    getTerminalService().spawn((payload ?? {}) as TerminalSpawnInput, event.sender))
+  registerHandler(ELECTRON_IPC_CHANNELS.terminalSpawn, (event, payload) => {
+    requireLocalWorkspaceWindow(event, 'Local terminal')
+    return getTerminalService().spawn((payload ?? {}) as TerminalSpawnInput, event.sender)
+  })
   registerHandler(ELECTRON_IPC_CHANNELS.terminalWrite, (event, payload) => {
+    requireLocalWorkspaceWindow(event, 'Local terminal')
     const { sessionId, data } = payload as { sessionId: number, data: string }
     return getTerminalService().write(sessionId, data, event.sender)
   })
   registerHandler(ELECTRON_IPC_CHANNELS.terminalResize, (event, payload) => {
+    requireLocalWorkspaceWindow(event, 'Local terminal')
     const { sessionId, cols, rows } = payload as { sessionId: number, cols: number, rows: number }
     return getTerminalService().resize(sessionId, cols, rows, event.sender)
   })
   registerHandler(ELECTRON_IPC_CHANNELS.terminalKill, (event, payload) => {
+    requireLocalWorkspaceWindow(event, 'Local terminal')
     const { sessionId } = payload as { sessionId: number }
     return getTerminalService().kill(sessionId, event.sender)
   })
-  registerHandler(ELECTRON_IPC_CHANNELS.terminalGetBashPath, () => getTerminalService().getBashPath())
-  registerHandler(ELECTRON_IPC_CHANNELS.terminalSetBashPath, (_event, payload) => getTerminalService().setBashPath(payload as string | null))
+  registerHandler(ELECTRON_IPC_CHANNELS.terminalGetBashPath, (event) => {
+    requireLocalWorkspaceWindow(event, 'Local terminal')
+    return getTerminalService().getBashPath()
+  })
+  registerHandler(ELECTRON_IPC_CHANNELS.terminalSetBashPath, (event, payload) => {
+    requireLocalWorkspaceWindow(event, 'Local terminal')
+    return getTerminalService().setBashPath(payload as string | null)
+  })
+  // The preview view is a singleton auxiliary surface pinned to the local
+  // environment: it attaches to the window that opened it, so a remote window
+  // must not be able to host or drive it.
   registerHandler(ELECTRON_IPC_CHANNELS.previewOpen, (event, payload) => {
+    requireLocalWorkspaceWindow(event, 'The preview view')
     const { url, bounds } = payload as { url: string, bounds?: PreviewBounds }
     return getPreviewService().open(currentWindow(event), url, bounds ?? { x: 0, y: 0, width: 0, height: 0 })
   })
-  registerHandler(ELECTRON_IPC_CHANNELS.previewNavigate, (_event, payload) => getPreviewService().navigate(String(payload)))
-  registerHandler(ELECTRON_IPC_CHANNELS.previewSetBounds, (_event, payload) => getPreviewService().setBounds(payload as PreviewBounds))
-  registerHandler(ELECTRON_IPC_CHANNELS.previewSetVisible, (_event, payload) => getPreviewService().setVisible(Boolean(payload)))
-  registerHandler(ELECTRON_IPC_CHANNELS.previewSetZoom, (_event, payload) => getPreviewService().setZoomFactor(payload))
-  registerHandler(ELECTRON_IPC_CHANNELS.previewClose, () => getPreviewService().close())
-  registerHandler(ELECTRON_IPC_CHANNELS.previewMessage, (event, payload) => getPreviewService().message(payload, event.sender))
+  registerHandler(ELECTRON_IPC_CHANNELS.previewNavigate, (event, payload) => {
+    requireLocalWorkspaceWindow(event, 'The preview view')
+    return getPreviewService().navigate(String(payload))
+  })
+  registerHandler(ELECTRON_IPC_CHANNELS.previewSetBounds, (event, payload) => {
+    requireLocalWorkspaceWindow(event, 'The preview view')
+    return getPreviewService().setBounds(payload as PreviewBounds)
+  })
+  registerHandler(ELECTRON_IPC_CHANNELS.previewSetVisible, (event, payload) => {
+    requireLocalWorkspaceWindow(event, 'The preview view')
+    return getPreviewService().setVisible(Boolean(payload))
+  })
+  registerHandler(ELECTRON_IPC_CHANNELS.previewSetZoom, (event, payload) => {
+    requireLocalWorkspaceWindow(event, 'The preview view')
+    return getPreviewService().setZoomFactor(payload)
+  })
+  registerHandler(ELECTRON_IPC_CHANNELS.previewClose, (event) => {
+    requireLocalWorkspaceWindow(event, 'The preview view')
+    return getPreviewService().close()
+  })
+  registerHandler(ELECTRON_IPC_CHANNELS.previewMessage, (event, payload) => {
+    requireLocalWorkspaceWindow(event, 'The preview view')
+    return getPreviewService().message(payload, event.sender)
+  })
   registerHandler(ELECTRON_IPC_CHANNELS.workspaceBrowserCreate, (event, payload) => {
     // Pages are guests of the main window's renderer. Trace and pet windows
     // load the same preload, so without this a secondary window could register
@@ -1783,14 +1939,24 @@ function registerIpcHandlers() {
   registerHandler(ELECTRON_IPC_CHANNELS.migrationStart, (_event, payload) => getDataMigration().start((payload as { id: string }).id))
   registerHandler(ELECTRON_IPC_CHANNELS.migrationStatus, () => getDataMigration().status)
   registerHandler(ELECTRON_IPC_CHANNELS.migrationCancel, (_event, payload) => getDataMigration().cancel((payload as { id: string }).id))
-  registerHandler(ELECTRON_IPC_CHANNELS.appModeSet, (_event, payload) => setAppMode(app, payload as Parameters<typeof setAppMode>[1]))
-  registerHandler(ELECTRON_IPC_CHANNELS.appModePrepareRestart, () => getServerRuntime().stopAll(true))
-  registerHandler(ELECTRON_IPC_CHANNELS.appModeRestart, () => {
+  registerHandler(ELECTRON_IPC_CHANNELS.appModeSet, (event, payload) => {
+    requireHostLevelWindow(event, 'Application mode settings')
+    return setAppMode(app, payload as Parameters<typeof setAppMode>[1])
+  })
+  registerHandler(ELECTRON_IPC_CHANNELS.appModePrepareRestart, (event) => {
+    requireHostLevelWindow(event, 'Application mode settings')
+    return getServerRuntime().stopAll(true)
+  })
+  registerHandler(ELECTRON_IPC_CHANNELS.appModeRestart, (event) => {
+    requireHostLevelWindow(event, 'Application mode settings')
     isQuitting = true
     relaunchApp()
     app.quit()
   })
-  registerHandler(ELECTRON_IPC_CHANNELS.adaptersRestartSidecar, (_event, payload) => getServerRuntime().restartAdaptersSidecars((payload as { target?: 'wechat' } | undefined)?.target))
+  registerHandler(ELECTRON_IPC_CHANNELS.adaptersRestartSidecar, (event, payload) => {
+    requireHostLevelWindow(event, 'Adapter sidecar control')
+    return getServerRuntime().restartAdaptersSidecars((payload as { target?: 'wechat' } | undefined)?.target)
+  })
   registerHandler(ELECTRON_IPC_CHANNELS.zoomSet, (event, payload) => {
     const window = currentWindow(event)
     const factor = normalizeZoomFactor(payload)

@@ -369,6 +369,111 @@ describe('Electron preview security boundary', () => {
     expect(mainSource).toContain('Local config sync requires the main desktop frame')
   })
 
+  it('gates the local terminal on the sending window connection, not on mainWindow', () => {
+    // Terminal channels used to have no window check at all, so any window —
+    // including a remote one — could spawn a process on this machine. The gate
+    // has to read the sending window's own connection: gating on `mainWindow`
+    // would lock out the local window after a rebind clears it.
+    expect(mainSource).toContain('function requireLocalWorkspaceWindow(')
+    expect(mainSource).toContain('requireWorkspaceWindowLocator(event)')
+    expect(mainSource).toContain("if (connection?.mode !== 'local') {")
+
+    const terminalHandlers = mainSource.slice(
+      mainSource.indexOf('ELECTRON_IPC_CHANNELS.terminalSpawn'),
+      mainSource.indexOf('ELECTRON_IPC_CHANNELS.previewOpen'),
+    )
+    // Every terminal channel is guarded, and none of them falls back to mainWindow.
+    for (const channel of [
+      'terminalSpawn',
+      'terminalWrite',
+      'terminalResize',
+      'terminalKill',
+      'terminalGetBashPath',
+      'terminalSetBashPath',
+    ]) {
+      expect(terminalHandlers).toContain(`ELECTRON_IPC_CHANNELS.${channel}`)
+    }
+    expect(terminalHandlers.match(/requireLocalWorkspaceWindow\(event, 'Local terminal'\)/g))
+      .toHaveLength(6)
+    expect(terminalHandlers).not.toContain('mainWindow')
+  })
+
+  it('gates native file dialogs and the preview view on the sending window connection', () => {
+    // Both are local-only surfaces: a dialog enumerates this machine's
+    // filesystem and the preview view is a singleton pinned to the local
+    // environment, so a remote window must not host or drive either.
+    const dialogHandlers = mainSource.slice(
+      mainSource.indexOf('ELECTRON_IPC_CHANNELS.dialogOpen'),
+      mainSource.indexOf('ELECTRON_IPC_CHANNELS.updateCheck'),
+    )
+    expect(dialogHandlers).toContain("requireLocalWorkspaceWindow(event, 'Native file dialogs')")
+    expect(dialogHandlers.match(/requireLocalWorkspaceWindow\(event, 'Native file dialogs'\)/g))
+      .toHaveLength(2)
+
+    const previewHandlers = mainSource.slice(
+      mainSource.indexOf('ELECTRON_IPC_CHANNELS.previewOpen'),
+      mainSource.indexOf('ELECTRON_IPC_CHANNELS.workspaceBrowserCreate'),
+    )
+    expect(previewHandlers.match(/requireLocalWorkspaceWindow\(event, 'The preview view'\)/g))
+      .toHaveLength(7)
+  })
+
+  it('keeps updater, application-mode and adapter control host-level', () => {
+    // These act on the application itself — installing an update, restarting
+    // it, tearing down sidecars — so they stay with the local window/owner
+    // rather than following a window's connection.
+    const hostLevelHandlers = mainSource.slice(
+      mainSource.indexOf('ELECTRON_IPC_CHANNELS.updateCheck'),
+      mainSource.indexOf('ELECTRON_IPC_CHANNELS.notificationPermissionState'),
+    )
+    expect(hostLevelHandlers.match(/requireHostLevelWindow\(event, 'Updater control'\)/g))
+      .toHaveLength(6)
+
+    const appModeHandlers = mainSource.slice(
+      mainSource.indexOf('ELECTRON_IPC_CHANNELS.appModeSet'),
+      mainSource.indexOf('ELECTRON_IPC_CHANNELS.zoomSet'),
+    )
+    expect(appModeHandlers).toContain("requireHostLevelWindow(event, 'Application mode settings')")
+    expect(appModeHandlers).toContain("requireHostLevelWindow(event, 'Adapter sidecar control')")
+    // The guard itself must compare against mainWindow, which ticket 05 clears
+    // when a window is rebound to a remote environment.
+    expect(mainSource).toContain('function requireHostLevelWindow(')
+    expect(mainSource).toContain('senderWindow !== mainWindow || event.senderFrame !== event.sender.mainFrame')
+  })
+
+  it('routes a notification click to the window that raised it', () => {
+    // Clicking used to hardcode `mainWindow`, which is null once a window has
+    // been rebound to a remote environment — the click did nothing at all.
+    expect(mainSource).toContain('function notificationTargetWindow(')
+    expect(mainSource).toContain('function readNotificationProfileId(')
+    expect(mainSource).toContain('function withNotificationProfile(')
+    expect(mainSource).not.toContain('function emitNotificationAction(payload: unknown) {\n  showMainWindow(mainWindow, app)')
+
+    const emit = mainSource.slice(
+      mainSource.indexOf('function emitNotificationAction('),
+      mainSource.indexOf('function notificationTargetWindow('),
+    )
+    // The window is resolved first, then shown and sent to.
+    expect(emit).toContain('const window = notificationTargetWindow(payload)')
+    expect(emit).toContain('showMainWindow(window, app)')
+    expect(emit).toContain('window.webContents.send(ELECTRON_EVENT_CHANNELS.notificationAction, payload)')
+    expect(emit).not.toContain('mainWindow')
+
+    // A hidden window is raised through the registry so its connection survives.
+    const target = mainSource.slice(
+      mainSource.indexOf('function notificationTargetWindow('),
+      mainSource.indexOf('function readNotificationProfileId('),
+    )
+    expect(target).toContain('registry.showWindow(locator)')
+    // An unresolvable payload falls back to the last focused workspace window.
+    expect(target).toContain('return lastFocusedWorkspaceWindow()')
+
+    // The payload is stamped on both send paths, so routing never depends on
+    // the renderer having supplied a profile id.
+    expect(mainSource).toContain('options: withNotificationProfile(event, payload)')
+    expect(mainSource).toContain('options: withNotificationProfile(event, args)')
+  })
+
   it('restricts desktop:host-tunnel:* IPC channels to the main desktop frame and wires reattach + dispose', () => {
     const channelsText = readFileSync(path.join(desktopRoot, 'electron', 'ipc', 'channels.ts'), 'utf8')
     expect(mainSource).toContain("channel.startsWith('desktop:host-tunnel:')")
