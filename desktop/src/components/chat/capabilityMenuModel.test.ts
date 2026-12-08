@@ -415,3 +415,49 @@ describe('Antigravity capability menu', () => {
     })
   })
 })
+
+describe('custom connectors in capability menu', () => {
+  it('surfaces ready custom connectors with a lucide icon and flags unapproved ones under needs-action', () => {
+    const readyCustom = connector('intranet-wiki', {
+      displayName: 'Intranet Wiki',
+      description: 'Internal knowledge base',
+      pluginId: 'intranet-wiki@haha-custom',
+      source: 'custom',
+      trustState: 'trusted',
+      installed: true,
+      enabled: true,
+      status: 'configured',
+      connection: 'disconnected',
+    })
+    const untrustedCustom = connector('erp-api', {
+      displayName: 'ERP API',
+      description: 'Intranet ERP',
+      pluginId: 'erp-api@haha-custom',
+      source: 'custom',
+      trustState: 'approval-required',
+      installed: true,
+      enabled: false,
+      status: 'needs-auth',
+      connection: 'disconnected',
+    })
+
+    const item = rootItem(buildInput({ connectors: [readyCustom, untrustedCustom], plugins: [] }), 'connectors')
+    const readyRow = item.children!.find((child) => child.key === 'connector:intranet-wiki')!
+    expect(readyRow).toMatchObject({
+      label: 'Intranet Wiki',
+      status: 'ok',
+      group: 'chat.capabilities.connectorsConnected',
+      icon: { kind: 'lucide' },
+    })
+
+    const untrustedRow = item.children!.find((child) => child.key === 'connector:erp-api')!
+    expect(untrustedRow).toMatchObject({
+      label: 'ERP API',
+      status: 'attention',
+      group: 'chat.capabilities.connectorsNeedsAction',
+      description: 'chat.capabilities.connectorNeedsApproval',
+      button: { label: 'chat.capabilities.connectorReview', action: { type: 'market', section: 'plugins', connectorId: 'erp-api' } },
+      icon: { kind: 'lucide' },
+    })
+  })
+})
