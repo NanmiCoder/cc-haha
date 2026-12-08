@@ -319,6 +319,14 @@ type ProjectedTool = {
   isSubagentInvoke?: boolean
 }
 
+export type AntigravityTurnFinishedInfo = {
+  cancelled: boolean
+  failed: boolean
+  isCompact: boolean
+  hadOutput: boolean
+  permissionMode: string
+}
+
 export type AntigravityConversationOptions = {
   computerUseBridge?: AntigravityComputerUseBridge | null
   browserUseBridge?: AntigravityBrowserUseBridge | null
@@ -328,6 +336,7 @@ export type AntigravityConversationOptions = {
   onAvailableCommands?: (commands: AntigravitySlashCommand[]) => void
   onConfigOptionsUpdated?: (config: { modelId?: string; effortLevel?: string; permissionMode?: string; runtimeChanged: boolean }) => void
   onSessionTitleUpdated?: (title: string) => void
+  onTurnFinished?: (info: AntigravityTurnFinishedInfo) => void
   antigravityAppDataDir?: string
   subagentPollIntervalMs?: number
   subagentWaitFlushMs?: number
@@ -1027,6 +1036,7 @@ export class AntigravityConversation {
   private readonly onAvailableCommands?: (commands: AntigravitySlashCommand[]) => void
   private readonly onConfigOptionsUpdated?: (config: { modelId?: string; effortLevel?: string; permissionMode?: string; runtimeChanged: boolean }) => void
   private readonly onSessionTitleUpdated?: (title: string) => void
+  private readonly onTurnFinished?: (info: AntigravityTurnFinishedInfo) => void
   private readonly antigravityAppDataDir: string
   private lastProjectedPlanSignature?: string
   private lastSessionTitle?: string
@@ -1049,6 +1059,7 @@ export class AntigravityConversation {
     this.onAvailableCommands = options.onAvailableCommands
     this.onConfigOptionsUpdated = options.onConfigOptionsUpdated
     this.onSessionTitleUpdated = options.onSessionTitleUpdated
+    this.onTurnFinished = options.onTurnFinished
     this.antigravityAppDataDir = options.antigravityAppDataDir ?? resolveDefaultAppDataDir()
     this.subagentPollIntervalMs = Math.max(20, options.subagentPollIntervalMs ?? DEFAULT_SUBAGENT_POLL_INTERVAL_MS)
     this.subagentWaitFlushMs = Math.max(0, options.subagentWaitFlushMs ?? DEFAULT_SUBAGENT_WAIT_FLUSH_MS)
@@ -3231,6 +3242,17 @@ export class AntigravityConversation {
       },
     })
     if (turn.detached) this.emit({ type: 'system', subtype: 'session_state_changed', state: 'idle' })
+    try {
+      this.onTurnFinished?.({
+        cancelled: turn.cancelled,
+        failed: Boolean(failed),
+        isCompact: turn.isCompact,
+        hadOutput: turn.hasOutput,
+        permissionMode: this.acp.permissionMode,
+      })
+    } catch {
+      // Turn-completion listeners are best-effort and must not block turn resolution.
+    }
     turn.resolve()
   }
 

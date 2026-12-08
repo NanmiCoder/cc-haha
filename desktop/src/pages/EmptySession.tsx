@@ -577,10 +577,13 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
   )
 
   const getPromptOptimizeDraftContext = useCallback(() => {
-    const selection =
-      draftRuntimeSelection && draftRuntimeSelection.providerId !== ANTIGRAVITY_ACP_PROVIDER_ID
-        ? draftRuntimeSelection
-        : undefined
+    const selection = isAntigravity
+      ? (draftRuntimeSelection?.providerId === ANTIGRAVITY_ACP_PROVIDER_ID
+          ? draftRuntimeSelection
+          : { providerId: ANTIGRAVITY_ACP_PROVIDER_ID, modelId: antigravity?.currentModelId })
+      : (draftRuntimeSelection && draftRuntimeSelection.providerId !== ANTIGRAVITY_ACP_PROVIDER_ID
+          ? draftRuntimeSelection
+          : undefined)
     return {
       ...(workDir ? { workDir } : {}),
       ...(selection
@@ -590,19 +593,18 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
           }
         : {}),
     }
-  }, [draftRuntimeSelection, workDir])
+  }, [antigravity?.currentModelId, draftRuntimeSelection, isAntigravity, workDir])
 
   const promptOptimize = usePromptOptimize({
     sessionId: null,
-    draftContextKey: !isAntigravity ? String(draftRevision ?? 0) : null,
+    draftContextKey: String(draftRevision ?? 0),
     getDraftContext: getPromptOptimizeDraftContext,
-    disabled: isSubmitting || dictationLive || isAntigravity,
+    disabled: isSubmitting || dictationLive,
     getDraft: getPromptOptimizeDraft,
     applyDraft: applyOptimizedDraft,
   })
 
   const canOptimizePrompt =
-    !isAntigravity &&
     !isSubmitting &&
     !dictationLive &&
     isOptimizablePrompt(input)
@@ -2138,13 +2140,11 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
                   onSelectComplete={focusComposerAfterModelSelect}
                 />
                 <VoiceInputButton dictation={dictation} blocked={isSubmitting} mobile={isMobileComposer} />
-                {!isAntigravity && (
-                  <PromptOptimizeButton
-                    controller={promptOptimize}
-                    canOptimize={canOptimizePrompt}
-                    mobile={isMobileComposer}
-                  />
-                )}
+                <PromptOptimizeButton
+                  controller={promptOptimize}
+                  canOptimize={canOptimizePrompt}
+                  mobile={isMobileComposer}
+                />
                 <Button
                   variant="accent"
                   size="md"

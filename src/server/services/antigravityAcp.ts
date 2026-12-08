@@ -11,6 +11,7 @@ import {
   getNetworkProxyFetchOptions,
   loadNetworkSettings,
 } from './networkSettings.js'
+import { antigravityBrainDir, isSafeAntigravityId } from './antigravityTranscriptAdapter.js'
 
 export const ANTIGRAVITY_PROVIDER_ID = 'antigravity-acp'
 export const ANTIGRAVITY_DEFAULT_MODEL = 'agent-default'
@@ -202,9 +203,13 @@ export function acpObject(value: unknown): RpcObject | undefined {
 
 function executable(env: NodeJS.ProcessEnv = process.env): string | null {
   // 桌面端启动时 PATH 可能不含官方安装器的 ~/.local/bin 或 Windows %LOCALAPPDATA%\agy\bin。
-  // 忽略相对路径，避免工作目录中的文件冒充 AGY。
+  // 忽略相对路径，避免工作目录中的文件冒充 AGY；优先读 env.HOME/USERPROFILE，避免 Bun 缓存的 homedir 逃出测试沙箱。
   const dirs = (env.PATH ?? '').split(delimiter).filter(isAbsolute)
-  dirs.push(join(homedir(), '.local', 'bin'))
+  const userHome =
+    (process.platform === 'win32' ? env.USERPROFILE : env.HOME)?.trim() ||
+    env.HOME?.trim() ||
+    homedir()
+  dirs.push(join(userHome, '.local', 'bin'))
   if (process.platform === 'win32' && env.LOCALAPPDATA) {
     dirs.push(join(env.LOCALAPPDATA, 'agy', 'bin'))
   }
@@ -829,6 +834,7 @@ export class AntigravityAcp {
   get drained() { return this.rpc.drained }
   get isOpen() { return this.rpc.isOpen }
   get hasEffortConfig() { return Boolean(this.effortConfigId) }
+  get advertisedModels(): readonly AntigravityModelInfo[] { return this.availableModels }
   set onMessage(handler: AntigravityRpc['onMessage']) { this.rpc.onMessage = handler }
   prompt(prompt: unknown[]) { return this.rpc.request('session/prompt', { sessionId: this.sessionId, prompt }, 0) }
   cancel() { return this.rpc.notify('session/cancel', { sessionId: this.sessionId }) }
@@ -2212,5 +2218,62 @@ export async function logoutAntigravity(options?: { exitTimeoutMs?: number }): P
     throw error
   } finally {
     await rm(cwd, { recursive: true, force: true }).catch(() => {})
+  }
+}
+
+const EPHEMERAL_CLEAN_TIMEOUT_MS = 5_000
+
+/**
+ * Best-effort cleanup for a short-lived Antigravity ACP conversation created
+ * exclusively for internal helper work (prompt optimization / next-prompt
+ * suggestions). Runs `agy conversations clean -y <id>` to remove the CLI DB
+ * entry and removes the corresponding `brain/<id>` directory left on disk.
+ * Never call with a user-owned conversation ID.
+ */
+export async function deleteAntigravityEphemeralConversation(
+  nativeSessionId: string,
+  options?: {
+    appDataDir?: string
+    env?: NodeJS.ProcessEnv
+    timeoutMs?: number
+    skipCliClean?: boolean
+  },
+): Promise<void> {
+  if (!isSafeAntigravityId(nativeSessionId)) return
+  const env = options?.env ?? process.env
+  const binary = options?.skipCliClean ? null : executable(env)
+  if (binary) {
+    const cwd = tmpdir()
+    let proc: Bun.Subprocess<'ignore', 'ignore', 'ignore'> | undefined
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      proc = Bun.spawn([binary, 'conversations', 'clean', '-y', nativeSessionId], {
+        cwd,
+        env: antigravityEnvironment(cwd, env),
+        stdin: 'ignore',
+        stdout: 'ignore',
+        stderr: 'ignore',
+        windowsHide: true,
+      })
+      const timeoutMs = options?.timeoutMs ?? EPHEMERAL_CLEAN_TIMEOUT_MS
+      await Promise.race([
+        proc.exited.then(() => undefined),
+        new Promise<void>(resolve => {
+          timer = setTimeout(resolve, timeoutMs)
+        }),
+      ])
+      if (proc.exitCode === null) {
+        try { proc.kill('SIGKILL') } catch { /* already exited */ }
+        await waitForSubprocessExit(proc, 500, 500)
+      }
+    } catch {
+      // Best-effort cleanup; never fail caller flows on CLI cleanup errors.
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+  }
+  const brainDir = antigravityBrainDir(nativeSessionId, options?.appDataDir)
+  if (brainDir) {
+    await rm(brainDir, { recursive: true, force: true }).catch(() => {})
   }
 }

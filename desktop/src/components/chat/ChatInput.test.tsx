@@ -40,6 +40,8 @@ const mocks = vi.hoisted(() => ({
   getRepositoryContext: vi.fn(),
   createRepositoryBranch: vi.fn(),
   getRecentProjects: vi.fn(),
+  optimizePrompt: vi.fn(),
+  cancelOptimizePrompt: vi.fn(),
   search: vi.fn(),
   browse: vi.fn(),
   wsSend: vi.fn(),
@@ -80,6 +82,8 @@ vi.mock('../../api/sessions', () => ({
     getRepositoryContext: mocks.getRepositoryContext,
     createRepositoryBranch: mocks.createRepositoryBranch,
     getRecentProjects: mocks.getRecentProjects,
+    optimizePrompt: mocks.optimizePrompt,
+    cancelOptimizePrompt: mocks.cancelOptimizePrompt,
   },
 }))
 
@@ -5913,8 +5917,13 @@ describe('ChatInput file mentions', () => {
     }
   })
 
-  it('hides the prompt optimization button in Antigravity sessions', () => {
-    const sessionId = 'session-antigravity-no-optimize'
+  it('supports prompt optimization in Antigravity sessions', async () => {
+    mocks.optimizePrompt.mockReset()
+    mocks.optimizePrompt.mockResolvedValueOnce({
+      requestId: 'agy-opt-1',
+      optimizedPrompt: 'Inspect the Antigravity ACP handler and add regression tests.',
+    })
+    const sessionId = 'session-antigravity-optimize'
     useTabStore.setState({
       tabs: [{ sessionId, title: 'AGY', type: 'session', status: 'idle' }],
       activeTabId: sessionId,
@@ -5925,7 +5934,21 @@ describe('ChatInput file mentions', () => {
     })
 
     render(<ChatInput sessionId={sessionId} />)
-    expect(screen.queryByTestId('prompt-optimize-button')).not.toBeInTheDocument()
+    const button = screen.getByTestId('prompt-optimize-button')
+    expect(button).toBeDisabled()
+
+    setComposerText('fix acp handler', 'fix acp handler'.length)
+    expect(button).toBeEnabled()
+    fireEvent.click(button)
+
+    await waitFor(() => {
+      expect(getComposerText()).toBe('Inspect the Antigravity ACP handler and add regression tests.')
+    })
+    expect(mocks.optimizePrompt).toHaveBeenCalledWith(
+      sessionId,
+      { requestId: expect.any(String), prompt: 'fix acp handler' },
+      expect.any(AbortSignal),
+    )
   })
 
 })
