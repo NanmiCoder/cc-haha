@@ -3366,8 +3366,27 @@ export class AntigravityConversation {
         if (record?.type !== 'tool_use' || record.id !== toolUseId) continue
         const existingInput = acpObject(record.input) ?? {}
         if (this.shouldEnrichToolUse(record.name, existingInput, projected)) {
+          const enrichedInput = { ...existingInput, ...projected.input }
           record.name = projected.name
-          record.input = { ...existingInput, ...projected.input }
+          record.input = enrichedInput
+          // Push the enriched tool_use to live WS clients as well so desktop/mobile
+          // show the real file path and diff immediately instead of waiting for history reconcile.
+          this.emit({
+            type: 'assistant',
+            uuid: typeof entry.uuid === 'string' ? entry.uuid : crypto.randomUUID(),
+            timestamp: typeof entry.timestamp === 'string' ? entry.timestamp : new Date().toISOString(),
+            message: {
+              id: `agy_tool_enrich_${toolUseId}`,
+              role: 'assistant',
+              model: this.acp.modelId ?? 'Antigravity',
+              content: [{
+                type: 'tool_use',
+                id: toolUseId,
+                name: projected.name,
+                input: enrichedInput,
+              }],
+            },
+          })
         }
         return
       }
@@ -3377,7 +3396,7 @@ export class AntigravityConversation {
     // the enriched diff without ever head-of-line blocking mid-turn persistence.
     const flushed = turn.enrichableToolUses.get(toolUseId)
     if (!flushed || !this.shouldEnrichToolUse(flushed.name, flushed.input, projected)) return
-    turn.entries.push({
+    const enrichedMessage = {
       type: 'assistant',
       uuid: flushed.uuid,
       timestamp: flushed.timestamp,
@@ -3392,7 +3411,9 @@ export class AntigravityConversation {
           input: { ...flushed.input, ...projected.input },
         }],
       },
-    })
+    }
+    turn.entries.push(enrichedMessage)
+    this.emit(enrichedMessage)
   }
 
   private toolCall(turn: Turn, tool: Frame, overrideName?: string, overrideInput?: Frame): ProjectedTool {
@@ -3453,6 +3474,11 @@ export class AntigravityConversation {
     if (isSubagent && !this.hasActiveSubagentTool()) {
       this.flushSubagentPhase(turn)
     }
+    // Flush any active streamed text/thinking chunk BEFORE emitting an enriched
+    // tool_use (which carries a synthetic message.id): ws/handler.ts deletes
+    // `unidentifiedStreamScopes` whenever a message with an id arrives, so
+    // flushing first guarantees the chunk deduplicates against its live stream.
+    this.flushChunk(turn)
     if (tool.status === 'completed') {
       const completedProjection = this.projectTool(tool)
       this.enrichTurnToolUseEntry(turn, id, completedProjection)
@@ -3462,7 +3488,6 @@ export class AntigravityConversation {
     const startedAt = this.toolStartedAt.get(id)
     this.toolStartedAt.delete(id)
     const durationMs = typeof startedAt === 'number' ? Math.max(0, Date.now() - startedAt) : undefined
-    this.flushChunk(turn)
     const resolvedQuestion = turn.resolvedQuestions.get(id)
     if (resolvedQuestion) turn.resolvedQuestions.delete(id)
     const answer = turn.promptAnswer?.toolUseId === id ? turn.promptAnswer : undefined
