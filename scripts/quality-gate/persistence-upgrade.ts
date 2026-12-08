@@ -158,6 +158,16 @@ const checks: Check[] = [
     command: ['bun', 'run', 'test', '--', '--run', 'src/lib/persistenceMigrations.test.ts'],
     cwd: 'desktop',
   },
+  {
+    title: 'ProjectConfig legacy TTFT metrics preserve compatibility without skewing averages',
+    command: [
+      'bun',
+      'test',
+      './src/services/api/claudeStreamAccounting.review.test.ts',
+      '--test-name-pattern',
+      'legacy project config|clears any prior session lastTtftMs',
+    ],
+  },
 ]
 
 async function runCheck(check: Check): Promise<number> {

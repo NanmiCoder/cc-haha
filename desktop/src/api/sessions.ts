@@ -225,6 +225,10 @@ export type SessionUsageSnapshot = {
   totalDecodeDuration?: number
   /** Milliseconds spent waiting for the first token, summed over the session's requests. */
   totalTtftDuration?: number
+  /** Number of timed requests/steps contributing to `totalTtftDuration` (denominator for avg TTFT). */
+  totalTtftCount?: number
+  /** Most recent timed request/step's TTFT in milliseconds, when reported. */
+  lastTtftDuration?: number | null
   totalDuration: number
   totalLinesAdded: number
   totalLinesRemoved: number
