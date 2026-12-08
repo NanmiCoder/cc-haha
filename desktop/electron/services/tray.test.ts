@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { tmpdir } from 'node:os'
 import { describe, expect, it, vi } from 'vitest'
-import { installTray, resolveTrayIconPath, shouldInstallTray } from './tray'
+import { installTray, resolveTrayIconPath, shouldInstallTray, TRAY_LABELS } from './tray'
 
 function createElectronTrayMocks() {
   const handlers = new Map<string, () => void>()
@@ -60,12 +60,20 @@ describe('Electron tray service', () => {
       writeFileSync(iconPath, 'png')
       const show = vi.fn()
       const quit = vi.fn()
+      const openLocalWindow = vi.fn()
+      const showRemoteWindow = vi.fn()
+      const stopLocalService = vi.fn()
 
       const controller = await installTray({
         app: { name: 'Claude Code Haha' } as never,
         desktopRoot: root,
         show,
         quit,
+        labels: TRAY_LABELS.en,
+        readState: () => ({ remoteWindows: [], localServiceRunning: true }),
+        openLocalWindow,
+        showRemoteWindow,
+        stopLocalService,
         electronRuntime: {
           Menu: {
             buildFromTemplate: trayMocks.buildFromTemplate,
@@ -83,23 +91,98 @@ describe('Electron tray service', () => {
       expect(trayMocks.buildFromTemplate).toHaveBeenCalledTimes(1)
 
       const template = trayMocks.buildFromTemplate.mock.calls[0]?.[0] as Array<{ label?: string, click?: () => void, type?: string }>
+      // With no remote window and the service running, the menu is show / open
+      // local / separator / stop local / quit.
       expect(template.map(item => item.label ?? item.type)).toEqual([
         'Show cc-haha',
+        'Open Local Window',
         'separator',
+        'Stop Local Service',
         'Quit cc-haha',
       ])
 
       template[0]?.click?.()
-      template[2]?.click?.()
+      template[1]?.click?.()
+      template[3]?.click?.()
+      template[4]?.click?.()
       trayMocks.handlers.get('click')?.()
 
       expect(show).toHaveBeenCalledTimes(2)
+      expect(openLocalWindow).toHaveBeenCalledTimes(1)
+      expect(stopLocalService).toHaveBeenCalledTimes(1)
       expect(quit).toHaveBeenCalledTimes(1)
 
       controller.dispose()
       expect(trayMocks.tray.destroy).toHaveBeenCalledTimes(1)
     } finally {
       rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('lists open remote windows and hides the stop entry when the local service is stopped', async () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'electron-tray-remote-'))
+    try {
+      const trayMocks = createElectronTrayMocks()
+      const iconPath = path.join(root, 'src-tauri', 'icons', 'icon.png')
+      mkdirSync(path.dirname(iconPath), { recursive: true })
+      writeFileSync(iconPath, 'png')
+      const showRemoteWindow = vi.fn()
+
+      const controller = await installTray({
+        desktopRoot: root,
+        show: vi.fn(),
+        quit: vi.fn(),
+        labels: TRAY_LABELS.en,
+        readState: () => ({
+          remoteWindows: [{ profileId: 'srv-a', label: 'Mac mini' }],
+          localServiceRunning: false,
+        }),
+        openLocalWindow: vi.fn(),
+        showRemoteWindow,
+        stopLocalService: vi.fn(),
+        electronRuntime: {
+          Menu: { buildFromTemplate: trayMocks.buildFromTemplate },
+          Tray: trayMocks.Tray.mockImplementation(() => trayMocks.tray),
+          nativeImage: { createFromPath: trayMocks.createFromPath },
+        } as never,
+      })
+
+      const template = trayMocks.buildFromTemplate.mock.calls[0]?.[0] as Array<{
+        label?: string
+        type?: string
+        submenu?: Array<{ label?: string, click?: () => void }>
+      }>
+      expect(template.map(item => item.label ?? item.type)).toEqual([
+        'Show cc-haha',
+        'Open Local Window',
+        'Remote Windows',
+        'separator',
+        'Quit cc-haha',
+      ])
+      // A hidden remote window is still listed, and raising it goes through the
+      // registry so its connection survives.
+      expect(template[2]?.submenu?.map(item => item.label)).toEqual(['Mac mini'])
+      template[2]?.submenu?.[0]?.click?.()
+      expect(showRemoteWindow).toHaveBeenCalledWith('srv-a')
+
+      // Rebuilding picks up a window that appeared after install.
+      controller.refresh()
+      expect(trayMocks.buildFromTemplate).toHaveBeenCalledTimes(2)
+
+      controller.dispose()
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps the tray labels defined for every supported locale', () => {
+    for (const locale of ['en', 'zh', 'zh-TW', 'jp', 'kr'] as const) {
+      const labels = TRAY_LABELS[locale]
+      expect(labels.show).toBeTruthy()
+      expect(labels.openLocalWindow).toBeTruthy()
+      expect(labels.remoteWindows).toBeTruthy()
+      expect(labels.stopLocalService).toBeTruthy()
+      expect(labels.quit).toBeTruthy()
     }
   })
 })

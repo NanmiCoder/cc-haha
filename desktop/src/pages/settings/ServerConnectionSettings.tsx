@@ -105,6 +105,9 @@ export function ServerConnectionSettings() {
   const refreshServerStatus = useServerConnectionStore((s) => s.refreshServerStatus)
   const saveProfile = useServerConnectionStore((s) => s.saveProfile)
   const deleteProfile = useServerConnectionStore((s) => s.deleteProfile)
+  const windowsNeedingReconnect = useServerConnectionStore((s) => s.windowsNeedingReconnect)
+  const reconnectProfileWindow = useServerConnectionStore((s) => s.reconnectProfileWindow)
+  const dismissProfileReconnect = useServerConnectionStore((s) => s.dismissProfileReconnect)
   const testConnection = useServerConnectionStore((s) => s.testConnection)
   const claimPairing = useServerConnectionStore((s) => s.claimPairing)
   const requestSwitchProfile = useServerConnectionStore((s) => s.requestSwitchProfile)
@@ -167,6 +170,14 @@ export function ServerConnectionSettings() {
     () => profiles.find((entry) => entry.id === activeProfileId) ?? null,
     [activeProfileId, profiles],
   )
+
+  // Only this window's own environment can refresh its own binding, so the
+  // prompt is offered for the profile this window is bound to.
+  const pendingReconnectProfile = useMemo(
+    () => (windowsNeedingReconnect.includes(activeProfileId) ? activeProfile : null),
+    [windowsNeedingReconnect, activeProfileId, activeProfile],
+  )
+  const reconnecting = false
 
   const statusTone: Tone =
     connectionStatus === 'online'
@@ -445,6 +456,9 @@ export function ServerConnectionSettings() {
         title={t('serverConnection.title')}
         description={t('serverConnection.description')}
         action={(
+          // Adding a remote profile configures this machine's saved
+          // connections, so a remote window offers no entry to it.
+          activeMode === 'local' && (
           <>
             <Button
               variant="secondary"
@@ -465,6 +479,7 @@ export function ServerConnectionSettings() {
               {t('serverConnection.addProfile')}
             </Button>
           </>
+          )
         )}
       />
 
@@ -768,21 +783,27 @@ export function ServerConnectionSettings() {
                       {t('serverConnection.switchButton')}
                     </Button>
                   ) : null}
-                  <IconButton
-                    icon={<Pencil size={15} strokeWidth={ICON_STROKE} aria-hidden="true" />}
-                    label={t('serverConnection.editProfile')}
-                    size="md"
-                    tone="muted"
-                    onClick={() => openEditModal(profile)}
-                  />
-                  <IconButton
-                    icon={<Trash2 size={15} strokeWidth={ICON_STROKE} aria-hidden="true" />}
-                    label={t('serverConnection.deleteProfile')}
-                    size="md"
-                    tone="muted"
-                    hoverTone="danger"
-                    onClick={() => setPendingDelete(profile)}
-                  />
+                  {/* Editing or removing a saved profile is host-level state on
+                      this machine, so a remote window offers neither. */}
+                  {activeMode === 'local' && (
+                    <>
+                      <IconButton
+                        icon={<Pencil size={15} strokeWidth={ICON_STROKE} aria-hidden="true" />}
+                        label={t('serverConnection.editProfile')}
+                        size="md"
+                        tone="muted"
+                        onClick={() => openEditModal(profile)}
+                      />
+                      <IconButton
+                        icon={<Trash2 size={15} strokeWidth={ICON_STROKE} aria-hidden="true" />}
+                        label={t('serverConnection.deleteProfile')}
+                        size="md"
+                        tone="muted"
+                        hoverTone="danger"
+                        onClick={() => setPendingDelete(profile)}
+                      />
+                    </>
+                  )}
                 </SettingsRow>
               )
             })
@@ -1133,6 +1154,29 @@ export function ServerConnectionSettings() {
         cancelLabel={t('common.cancel')}
         confirmVariant="danger"
         loading={deleting}
+      />
+
+      {/* A window whose saved profile changed underneath it keeps working on
+          the connection it already has until the user chooses to reconnect. */}
+      <ConfirmDialog
+        open={pendingReconnectProfile !== null}
+        onClose={() => {
+          if (pendingReconnectProfile) dismissProfileReconnect(pendingReconnectProfile.id)
+        }}
+        onConfirm={() => {
+          if (pendingReconnectProfile) {
+            void reconnectProfileWindow(pendingReconnectProfile.id)
+          }
+        }}
+        title={t('serverConnection.reconnectConfirmTitle')}
+        body={
+          pendingReconnectProfile
+            ? t('serverConnection.reconnectConfirmBody', { name: pendingReconnectProfile.name })
+            : ''
+        }
+        confirmLabel={t('serverConnection.reconnectConfirm')}
+        cancelLabel={t('serverConnection.reconnectKeepOld')}
+        loading={reconnecting}
       />
 
       <RemoteSyncWizardModal
