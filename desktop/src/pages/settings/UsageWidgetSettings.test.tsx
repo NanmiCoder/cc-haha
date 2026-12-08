@@ -46,12 +46,14 @@ vi.mock('@/lib/desktopHost', () => ({
 
 import { UsageWidgetSettings } from './UsageWidgetSettings'
 import { DEFAULT_DESKTOP_USAGE_WIDGET_PREFERENCES } from '@/api/desktopUiPreferences'
+import { useServerConnectionStore } from '@/stores/serverConnectionStore'
 import { useUsageSummaryStore } from '@/stores/usageSummaryStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 
 beforeEach(() => {
   vi.clearAllMocks()
   useSettingsStore.setState({ locale: 'en' })
+  useServerConnectionStore.setState({ activeMode: 'local' })
   useUsageSummaryStore.setState({
     summary: null,
     preferences: { ...DEFAULT_DESKTOP_USAGE_WIDGET_PREFERENCES },
@@ -93,5 +95,16 @@ describe('UsageWidgetSettings', () => {
     await waitFor(() => {
       expect(syncMenuBarMock).toHaveBeenCalledWith(expect.objectContaining({ enabled: true }))
     })
+  })
+
+  it('offers no entry to the floating widget from a remote window', () => {
+    // The floating widget is an auxiliary window fixed to the local connection,
+    // so a remote window must not present controls that would drive it.
+    useServerConnectionStore.setState({ activeMode: 'remote' })
+
+    const { container } = render(<UsageWidgetSettings />)
+
+    expect(container).toBeEmptyDOMElement()
+    expect(screen.queryByRole('switch', { name: /Show in menu bar/i })).not.toBeInTheDocument()
   })
 })

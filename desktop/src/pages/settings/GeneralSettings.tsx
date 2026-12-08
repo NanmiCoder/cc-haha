@@ -40,6 +40,7 @@ import { useUIStore } from '../../stores/uiStore'
 import { useCustomThemeStore } from '../../stores/customThemeStore'
 import { CustomThemeGallery } from '../../features/themeDiy/CustomThemeGallery'
 import { useOpenTargetStore } from '../../stores/openTargetStore'
+import { useServerConnectionStore } from '../../stores/serverConnectionStore'
 import { isDesktopRuntime } from '../../lib/desktopRuntime'
 import { getDesktopHost } from '../../lib/desktopHost'
 import { getDesktopNotificationPermission, notifyDesktop, getDesktopNotificationPlatform, openDesktopNotificationSettings, requestDesktopNotificationPermission, type DesktopNotificationPermission } from '../../lib/desktopNotifications'
@@ -165,6 +166,9 @@ export function GeneralSettings() {
   const selectBuiltinTheme = useCustomThemeStore((s) => s.selectBuiltinTheme)
   const loadCustomThemes = useCustomThemeStore((s) => s.loadThemes)
   const customThemesLoaded = useCustomThemeStore((s) => s.loaded)
+  // Theme DIY is an auxiliary window fixed to the local connection, so a
+  // remote window offers no entry to it.
+  const isRemoteMode = useServerConnectionStore((s) => s.activeMode === 'remote')
   useEffect(() => {
     if (!customThemesLoaded) {
       void loadCustomThemes()
@@ -943,15 +947,17 @@ export function GeneralSettings() {
         title={t('settings.general.appearanceTitle')}
         description={t('settings.general.appearanceDescription')}
         action={
-          <Button
-            size="sm"
-            variant="tonal-outline"
-            data-testid="open-theme-diy-button"
-            icon={<Palette className="h-3.5 w-3.5" strokeWidth={1.75} />}
-            onClick={() => void openThemeDiyStudio()}
-          >
-            {t('themeDiy.entryButton')}
-          </Button>
+          isRemoteMode ? undefined : (
+            <Button
+              size="sm"
+              variant="tonal-outline"
+              data-testid="open-theme-diy-button"
+              icon={<Palette className="h-3.5 w-3.5" strokeWidth={1.75} />}
+              onClick={() => void openThemeDiyStudio()}
+            >
+              {t('themeDiy.entryButton')}
+            </Button>
+          )
         }
       >
         <SettingsGroup>
