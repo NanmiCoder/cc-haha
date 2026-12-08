@@ -27,6 +27,7 @@ import type { AntigravityBrowserUseBridge } from '../services/antigravityBrowser
 import type { AntigravityComputerUseBridge } from '../services/antigravityComputerUseBridge.js'
 import type { AntigravitySessionReferenceBridge } from '../services/antigravitySessionReferenceBridge.js'
 import { resolveSessionReferenceContext, splitSessionReferenceContext } from '../services/sessionReferenceContext.js'
+import { clearAuthorizedSessionReferences, recordAuthorizedSessionReferences } from '../services/sessionTurnEvents.js'
 import { invalidateBrowserUseConfigCache, saveBrowserUseConfig } from '../../services/browserUse/config.js'
 import { handleProvidersApi } from '../api/providers.js'
 import { startServer } from '../index.js'
@@ -6860,12 +6861,24 @@ describe('Antigravity ACP server core & integration', () => {
             params: { name: 'ReadSession', arguments: { sessionId: targetSessionId } },
           }),
         })
-        const json = await res.json() as { result: { content: Array<{ text: string }> } }
-        return json.result.content[0]!.text
+        const json = await res.json() as { result: { isError?: boolean; content: Array<{ text: string }> } }
+        return { isError: json.result.isError, text: json.result.content[0]!.text }
       }
 
-      expect(await callRead(2, claudeRef.sessionId)).toContain('Metrics server listens on port 9182.')
-      expect(await callRead(3, agyRef.sessionId)).toContain('We picked Valkey with LRU eviction.')
+      // Default session isolation: unreferenced sessions cannot be read before explicit @ reference
+      const unauthRead = await callRead(2, claudeRef.sessionId)
+      expect(unauthRead.isError).toBe(true)
+      expect(unauthRead.text).toContain('isolated by default')
+
+      // Once explicitly @-referenced by the user, both Claude Code and Antigravity sessions are readable
+      recordAuthorizedSessionReferences(mainSession.sessionId, [claudeRef.sessionId, agyRef.sessionId])
+      const claudeRead = await callRead(3, claudeRef.sessionId)
+      expect(claudeRead.isError).toBeUndefined()
+      expect(claudeRead.text).toContain('Metrics server listens on port 9182.')
+      const agyRead = await callRead(4, agyRef.sessionId)
+      expect(agyRead.isError).toBeUndefined()
+      expect(agyRead.text).toContain('We picked Valkey with LRU eviction.')
+      clearAuthorizedSessionReferences(mainSession.sessionId)
 
       // 2. Restart -> session/resume also injects cc-haha-session-reference MCP + systemPromptAppend
       await conversationService.stopSessionAndWait(mainSession.sessionId, undefined, { requireExit: true })

@@ -56,4 +56,14 @@ describe('desktop session bridge', () => {
       await expect(callSessionBridge('create', {})).rejects.toThrow('requires recovery')
     } finally { server.stop(true) }
   })
+
+  test('preserves structured session isolation denial details', async () => {
+    const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch() {
+      return Response.json({ error: 'SESSION_ACCESS_DENIED', message: 'Session access denied: sessions are isolated by default.' }, { status: 403 })
+    } })
+    try {
+      configure(server.url.origin)
+      await expect(callSessionBridge('read', { sessionId: 'other' })).rejects.toThrow('isolated by default')
+    } finally { server.stop(true) }
+  })
 })

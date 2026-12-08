@@ -1523,7 +1523,7 @@ export class ConversationService {
         sessionReferenceBridge,
         themeDiyBridge,
         resolveInlineSessionReferences: (sessionIds, signal) =>
-          buildInlineSessionReferenceFallbackContext(sessionIds, { signal }),
+          buildInlineSessionReferenceFallbackContext(sessionIds, { callerSessionId: sessionId, signal }),
         ...(pendingForkSeedContext ? {
           pendingForkSeedContext,
           ...(!isSideChat ? {

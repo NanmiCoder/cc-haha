@@ -351,8 +351,16 @@ test.each([
 test('user input reopens the inbox only after the shared admission commits to a ready CLI', async () => {
   let ready = false
   const delivered: CollaborationMessage[] = []
+  const statePath = join(directory, 'state.json')
+  await writeFile(statePath, JSON.stringify({
+    version: 1, revision: 0, messages: [],
+    members: {
+      sender: { sessionId: 'sender', rootSessionId: 'sender', parentSessionId: null, state: 'idle', stopped: false },
+      target: { sessionId: 'target', rootSessionId: 'sender', parentSessionId: 'sender', state: 'idle', stopped: false },
+    },
+  }))
   const service = new SessionCollaborationService({
-    statePath: join(directory, 'state.json'),
+    statePath,
     sessions: { exists: async () => true, list: async () => [], read: async () => [], create: async () => ({ sessionId: 'unused' }) },
     runtime: {
       getState: () => 'running', start: async () => { throw new Error('Should inject into the user turn') }, stop: async () => {},
@@ -370,8 +378,16 @@ test('user input reopens the inbox only after the shared admission commits to a 
 })
 
 test('terminal failure does not claim an accepted message was consumed', async () => {
+  const statePath = join(directory, 'state.json')
+  await writeFile(statePath, JSON.stringify({
+    version: 1, revision: 0, messages: [],
+    members: {
+      sender: { sessionId: 'sender', rootSessionId: 'sender', parentSessionId: null, state: 'idle', stopped: false },
+      target: { sessionId: 'target', rootSessionId: 'sender', parentSessionId: 'sender', state: 'idle', stopped: false },
+    },
+  }))
   const service = new SessionCollaborationService({
-    statePath: join(directory, 'state.json'),
+    statePath,
     sessions: { exists: async () => true, list: async () => [], read: async () => [], create: async () => ({ sessionId: 'unused' }) },
     runtime: { start: async () => {}, enqueue: async () => {}, stop: async () => {} },
   })
@@ -487,7 +503,7 @@ test('a full metadata page skips transcript search and returns immediately from 
     const result = await service.candidates('修复')
     expect(result.sessions.map(item => item.sessionId)).toEqual(sessions.map(item => item.id))
     expect(metadata).toHaveBeenCalledWith('修复', expect.objectContaining({ limit: 30, offset: 0, signal: undefined }))
-    expect(await service.list({ query: '修复' })).toMatchObject({ total: 20_000, totalIsLowerBound: true, truncated: true })
+    expect(await service.list({ callerSessionId: 'isolated-caller', query: '修复' })).toEqual({ sessions: [], total: 0 })
     expect(list).not.toHaveBeenCalled()
     expect(fullText).not.toHaveBeenCalled()
     expect(suggestions).not.toHaveBeenCalled()
@@ -545,8 +561,7 @@ test('content suggestions fill metadata pages without duplicate metadata hits or
   try {
     const service = await getSessionCollaborationService()
     expect((await service.candidates('修复')).sessions.map(item => item.sessionId)).toEqual(['title', 'body'])
-    expect((await service.list({ query: '修复', offset: 1, limit: 1 }) as any).sessions.map((item: any) => item.id)).toEqual(['body'])
-    expect((await service.list({ query: '修复', offset: 2, limit: 1 }) as any).sessions).toEqual([])
+    expect(await service.list({ callerSessionId: 'isolated-caller', query: '修复', offset: 0, limit: 5 })).toEqual({ sessions: [], total: 0 })
     expect(fullText).not.toHaveBeenCalled()
   } finally {
     dispose(); mock.restore()

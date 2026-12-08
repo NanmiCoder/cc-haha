@@ -27,7 +27,7 @@ export async function callSessionBridge(action: string, input: unknown, signal?:
     // Only expose the host's structured, expected API errors. Never include
     // arbitrary proxy bodies, stack traces, or internal diagnostics.
     const error = await response.json().catch(() => null)
-    const expected = ['BAD_REQUEST', 'NOT_FOUND', 'CONFLICT', 'WAIT_INTERRUPTED'].includes(error?.error)
+    const expected = ['BAD_REQUEST', 'FORBIDDEN', 'SESSION_ACCESS_DENIED', 'SESSION_COLLABORATION_DENIED', 'NOT_FOUND', 'CONFLICT', 'WAIT_INTERRUPTED'].includes(error?.error)
     const detail = expected && typeof error.message === 'string' ? `: ${error.message.slice(0, 1000)}` : ''
     throw new Error(`Session collaboration ${action} failed (${response.status})${detail}`)
   }

@@ -120,7 +120,7 @@ function latestUserPrompt(messages: RequestMessage[]) {
     if (message.role !== 'user') continue
     const texts = blocksOf(message)
       .filter((block) => block.type === 'text' && typeof block.text === 'string')
-      .map((block) => block.text!.replace(/<([a-z-]+)>[\s\S]*?<\/\1>/g, '').trim())
+      .map((block) => block.text!.replace(/<([a-z_-]+)>[\s\S]*?<\/\1>/g, '').trim())
       .filter(Boolean)
     if (texts.length > 0) return texts[texts.length - 1]!
   }
@@ -276,7 +276,7 @@ export function decideReply(request: MockRequest): MockReply {
   if (prompt === 'MOCK_SESSION_DELEGATION' && hasTool(request, 'CreateSessions')) {
     return toolUse('CreateSessions', { requestId: 'mock-delegation', sessions: [{ title: 'Independent review', prompt: 'Reply with Ready when you are.' }] })
   }
-  const collaborationCall = /^MOCK_SESSION_COLLABORATION (ListSessions|SendSessionMessage|WaitSessions) (.+)$/.exec(prompt)
+  const collaborationCall = /^MOCK_SESSION_COLLABORATION (ListSessions|ReadSession|SendSessionMessage|WaitSessions) ([^\n]+)(?:\n|$)/.exec(prompt)
   if (collaborationCall && hasTool(request, collaborationCall[1]!)) {
     return toolUse(collaborationCall[1]!, JSON.parse(collaborationCall[2]!))
   }
