@@ -1,7 +1,33 @@
-import type { ConnectorAction, ConnectorDto } from '@/types/connector'
+import type { ConnectorAction, ConnectorDto, ConnectorUserConfigField } from '@/types/connector'
+
+export function needsTrustApproval(connector: ConnectorDto): boolean {
+  return connector.trustState === 'approval-required' || connector.trustState === 'stale'
+}
+
+export function isCustomConnector(connector: ConnectorDto): boolean {
+  return connector.source === 'custom'
+}
+
+export function isPluginConnector(connector: ConnectorDto): boolean {
+  return connector.source === 'plugin'
+}
+
+export function getEffectiveConfigFields(connector: ConnectorDto): ConnectorUserConfigField[] {
+  if (connector.userConfigFields?.length) return connector.userConfigFields
+  if (!connector.setupFields?.length) return []
+  return connector.setupFields.map(field => ({
+    key: field.key,
+    type: 'string',
+    title: field.label,
+    placeholder: field.placeholder,
+    sensitive: field.secret,
+  }))
+}
 
 export function primaryAction(connector: ConnectorDto): Exclude<ConnectorAction, 'cancel' | 'remove' | 'deactivate'> | null {
   if (!connector.supported || connector.operation) return null
+  if (isPluginConnector(connector)) return null
+  if (needsTrustApproval(connector)) return null
   if (!connector.installed || connector.updateAvailable) return 'prepare'
   if (connector.status === 'disabled') return 'check'
   if (connector.status === 'error') {
@@ -21,6 +47,7 @@ export function primaryAction(connector: ConnectorDto): Exclude<ConnectorAction,
 // successful connection proves a credential exists, blank fields are
 // missing input instead of an implicit "use what is stored".
 export function hasStoredCredentials(connector: ConnectorDto): boolean {
+  if ((connector.configuredSecretKeys?.length ?? 0) > 0) return true
   return connector.connection === 'connected' || connector.status === 'ready' || connector.status === 'configured'
 }
 

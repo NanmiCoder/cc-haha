@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest'
-import { hasStoredCredentials, primaryAction, safeConnectorUrl } from './model'
+import {
+  getEffectiveConfigFields,
+  hasStoredCredentials,
+  isCustomConnector,
+  isPluginConnector,
+  needsTrustApproval,
+  primaryAction,
+  safeConnectorUrl,
+} from './model'
 import type { ConnectorDto } from '@/types/connector'
 const connector = { supported: true, installed: true, runtime: 'ready', status: 'needs-auth', connection: 'needs-auth' } as ConnectorDto
 
@@ -52,4 +60,31 @@ it('loads tool skills without requesting service authentication, including stale
   expect(primaryAction({ ...tool, status: 'error', failedPhase: 'downloading' })).toBe('prepare')
   expect(primaryAction({ ...tool, status: 'configured', enabled: true })).toBeNull()
   expect(primaryAction({ ...tool, status: 'disabled', enabled: false })).toBe('check')
+})
+
+it('blocks primary actions when trust approval is pending and normalizes userConfigFields vs legacy setupFields', () => {
+  const custom = {
+    ...connector,
+    source: 'custom' as const,
+    trustState: 'approval-required' as const,
+    configuredSecretKeys: ['apiKey'],
+    userConfigFields: [{ key: 'apiKey', title: 'Token', type: 'string' as const, sensitive: true, required: true }],
+  }
+  expect(isCustomConnector(custom)).toBe(true)
+  expect(isPluginConnector(custom)).toBe(false)
+  expect(needsTrustApproval(custom)).toBe(true)
+  expect(primaryAction(custom)).toBeNull()
+  expect(hasStoredCredentials(custom)).toBe(true)
+  expect(getEffectiveConfigFields(custom)).toEqual(custom.userConfigFields)
+
+  const legacy = {
+    ...connector,
+    source: 'plugin' as const,
+    setupFields: [{ key: 'token', label: 'API Key', secret: true }],
+  }
+  expect(isPluginConnector(legacy)).toBe(true)
+  expect(primaryAction(legacy)).toBeNull()
+  expect(getEffectiveConfigFields(legacy)).toEqual([
+    { key: 'token', type: 'string', title: 'API Key', placeholder: undefined, sensitive: true },
+  ])
 })

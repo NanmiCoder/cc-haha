@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import {
   ChevronRight,
   CircleCheck,
+  Compass,
   ListChecks,
   Puzzle,
   RefreshCw,
@@ -15,6 +16,7 @@ import {
 import { usePluginStore, type PluginActionTarget } from '../../stores/pluginStore'
 import { useSessionStore } from '../../stores/sessionStore'
 import { useTranslation } from '../../i18n'
+import { MARKET_TAB_ID, useTabStore } from '../../stores/tabStore'
 import { useUIStore } from '../../stores/uiStore'
 import { cx } from '@/lib/cx'
 import { Badge } from '@/components/ui/Badge'
@@ -238,6 +240,17 @@ export function PluginList() {
             })}
           </p>
           <div className="flex flex-wrap gap-2">
+            <Button
+              variant="secondary"
+              size="base"
+              icon={<Compass size={14} strokeWidth={1.75} aria-hidden="true" />}
+              onClick={() => {
+                useUIStore.getState().setPendingMarketTarget({ section: 'plugins' })
+                useTabStore.getState().openTab(MARKET_TAB_ID, t('sidebar.extensions'), 'market')
+              }}
+            >
+              {t('settings.plugins.openExtensionsHub')}
+            </Button>
             <Button
               variant="secondary"
               size="base"

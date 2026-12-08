@@ -90,8 +90,14 @@ const checks: Check[] = [
     command: ['bun', 'test', './src/server/services/sessionCollaborationService.test.ts', './src/server/services/sessionCollaborationService.delegation.test.ts', '--test-name-pattern', 'migrat|recover'],
   },
   {
-    title: 'Connector installation state migrations',
-    command: ['bun', 'test', './src/server/services/connectorsPersistence.test.ts'],
+    title: 'Connector installation state, custom registry, and trust store migrations',
+    command: [
+      'bun',
+      'test',
+      './src/server/services/connectorsPersistence.test.ts',
+      './src/services/connectors/customRegistry.test.ts',
+      './src/services/connectors/trustStore.test.ts',
+    ],
   },
   {
     title: 'Mobile push registration encryption and schema migration',

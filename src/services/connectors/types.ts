@@ -3,6 +3,120 @@ export type ConnectorId = string
 export type ConnectorCategory = 'office' | 'development' | 'search' | 'maps' | 'data' | 'design' | 'productivity' | 'finance' | 'legal'
 export type ConnectorAction = 'prepare' | 'authenticate' | 'check' | 'cancel' | 'deactivate' | 'remove'
 export type ConnectorStatus = 'not-installed' | 'preparing' | 'needs-auth' | 'authorizing' | 'configured' | 'ready' | 'disabled' | 'error'
+export type ConnectorSource = 'builtin' | 'custom' | 'plugin'
+export type ConnectorTrustState = 'trusted' | 'approval-required' | 'stale'
+export type McpTransportKind = 'http' | 'sse' | 'stdio'
+export type CustomConnectorKind = 'mcp-remote' | 'mcp-stdio' | 'http-api'
+
+export type ConnectorConfigurationValue = string | number | boolean
+export type ConnectorConfiguration = Record<string, ConnectorConfigurationValue>
+
+export type ConnectorUserConfigField = {
+  key: string
+  type: 'string' | 'number' | 'boolean' | 'directory' | 'file'
+  title: string
+  description?: string
+  required?: boolean
+  sensitive?: boolean
+  default?: string | number | boolean
+  placeholder?: string
+  options?: string[]
+}
+
+export type ConnectorToolInfo = {
+  name: string
+  description?: string
+  enabled: boolean
+  readOnly?: boolean
+  destructive?: boolean
+  openWorld?: boolean
+}
+
+export type ConnectorSkillInfo = {
+  name: string
+  description?: string
+}
+
+export type CustomConnectorAuth =
+  | { type: 'none' }
+  | { type: 'api-key', in: 'header' | 'query', name: string, prefix?: string, fieldKey?: string }
+  | { type: 'headers', headers: Record<string, string> }
+  | { type: 'oauth', clientId?: string, authServerMetadataUrl?: string, scopes?: string[] }
+
+export type HttpApiEndpointSpec = {
+  name: string
+  description: string
+  method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
+  path: string
+  queryParams?: Array<{ name: string, description?: string, required?: boolean }>
+  bodySchema?: Record<string, unknown>
+}
+
+export type HttpApiConnectorSpec = {
+  baseUrl: string
+  endpoints: HttpApiEndpointSpec[]
+  timeoutMs?: number
+}
+
+export type CustomConnectorInput = {
+  id?: string
+  displayName: string
+  description?: string
+  category?: ConnectorCategory
+  kind: CustomConnectorKind
+  mcpTransport?: McpTransportKind
+  endpoint?: string
+  headers?: Record<string, string>
+  headersHelper?: string
+  command?: string
+  args?: string[]
+  cwd?: string
+  env?: Record<string, string>
+  httpApi?: HttpApiConnectorSpec
+  bridgeScriptPath?: string
+  auth?: CustomConnectorAuth
+  userConfig?: ConnectorUserConfigField[]
+  skillMarkdown?: string
+  homepage?: string
+  example?: string
+  requirements?: string
+  capabilities?: string[]
+  disabledTools?: string[]
+  toolCallTimeoutMs?: number
+  importedFrom?: 'mcp-json' | 'manual'
+  autoApproveTrust?: boolean
+}
+
+export type CustomConnectorRecord = Omit<CustomConnectorInput, 'id' | 'autoApproveTrust'> & {
+  id: string
+  pluginId: string
+  version: string
+  createdAt: string
+  updatedAt: string
+  disabledTools?: string[]
+}
+
+export type CustomConnectorStoreFile = {
+  schemaVersion: 1
+  connectors: CustomConnectorRecord[]
+  [key: string]: unknown
+}
+
+export type ConnectorImportFormat = 'auto' | 'mcp-json'
+export type ConnectorImportDetectedFormat = 'mcp-json' | 'unknown'
+
+export type ConnectorImportPreviewItem = {
+  input: CustomConnectorInput
+  warnings: string[]
+  extractedSecrets: Array<{ key: string, value?: string, source?: string }>
+}
+
+export type ConnectorImportPreviewResult = {
+  detectedFormat: ConnectorImportDetectedFormat
+  items: ConnectorImportPreviewItem[]
+  warnings: string[]
+  errors: string[]
+}
 
 export type ConnectorDefinition = {
   id: ConnectorId
@@ -47,10 +161,34 @@ export type ConnectorDto = ConnectorDefinition & {
   lastCheckedAt?: string
   accountLabel?: string
   verification?: 'local' | 'remote'
+  source?: ConnectorSource
+  trustState?: ConnectorTrustState
+  configHash?: string
+  mcpTransport?: McpTransportKind
+  customKind?: CustomConnectorKind
+  editable?: boolean
+  removable?: boolean
+  userConfigFields?: ConnectorUserConfigField[]
+  configuredFields?: ConnectorConfiguration
+  configuredSecretKeys?: string[]
+  tools?: ConnectorToolInfo[]
+  disabledTools?: string[]
+  skills?: ConnectorSkillInfo[]
+  endpoint?: string
+  command?: string
+  args?: string[]
+  cwd?: string
+  env?: Record<string, string>
+  headers?: Record<string, string>
+  headersHelper?: string
+  authType?: CustomConnectorAuth['type']
+  auth?: CustomConnectorAuth
+  skillMarkdown?: string
+  httpApi?: HttpApiConnectorSpec
 }
 
 export type ConnectorActionOptions = {
-  configuration?: Record<string, string>
+  configuration?: ConnectorConfiguration
   acknowledgeSharedCredentials?: boolean
   sessionId?: string
 }
@@ -66,12 +204,14 @@ export type ConnectorCheck = {
   authenticated: boolean
   accountLabel?: string
   verification?: 'local' | 'remote'
+  toolCount?: number
+  tools?: ConnectorToolInfo[]
 }
 
 export type ConnectorProgress = (phase: string, authUrl?: string) => void
 
 export interface ConnectorAdapter {
-  configure?(configuration: Record<string, string>): Promise<void>
+  configure?(configuration: ConnectorConfiguration): Promise<void>
   prepare(signal: AbortSignal, progress: ConnectorProgress): Promise<ConnectorInstallation>
   authenticate(installation: ConnectorInstallation, signal: AbortSignal, progress: ConnectorProgress): Promise<void>
   check(installation: ConnectorInstallation, signal: AbortSignal): Promise<ConnectorCheck>
@@ -85,7 +225,11 @@ export type RemoteConnectorRecipe = {
   version: string
   endpoint: string
   transport: 'http' | 'sse'
-  auth: { type: 'none' } | { type: 'oauth', clientId?: string } | { type: 'api-key', in: 'header' | 'query', name: string, prefix?: string }
+  auth:
+    | { type: 'none' }
+    | { type: 'oauth', clientId?: string, authServerMetadataUrl?: string, scopes?: string[] }
+    | { type: 'api-key', in: 'header' | 'query', name: string, prefix?: string, fieldKey?: string }
+  userConfig?: ConnectorUserConfigField[]
 }
 
 export type SkillBundleRecipe = {

@@ -135,23 +135,30 @@ function pickScalars(source: Record<string, unknown>, keys: readonly string[]) {
 const CONNECTOR_PUBLIC_KEYS = [
   'id', 'displayName', 'description', 'category', 'transport', 'status', 'connection',
   'supported', 'installed', 'enabled', 'accountLabel', 'collection', 'pluginId',
+  'source', 'trustState',
 ] as const
+
+function projectSingleRemoteConnector(connector: Record<string, unknown>) {
+  const operation = connector.operation && typeof connector.operation === 'object' && !Array.isArray(connector.operation)
+    ? pickScalars(connector.operation as Record<string, unknown>, ['kind', 'phase'])
+    : undefined
+  return { ...pickScalars(connector, CONNECTOR_PUBLIC_KEYS), ...(operation ? { operation } : {}) }
+}
 
 /**
  * `GET /api/connectors` for a paired phone. The phone only shows which services
  * are connected or need attention, so OAuth links (`operation.authUrl`), error
- * text (can carry paths or command output), setup fields and package metadata
- * stay on the desktop. `operation` shrinks to its kind and phase, which is
- * enough to tell that a setup is in progress.
+ * text (can carry paths or command output), setup fields, custom connector
+ * secrets/env/headers/headersHelper/commands/endpoints/httpApi/skillMarkdown
+ * and package metadata stay on the desktop. `operation` shrinks to its kind
+ * and phase, which is enough to tell that a setup is in progress.
  */
 export function projectRemoteConnectors(body: Record<string, unknown>) {
+  if (body.connector && typeof body.connector === 'object' && !Array.isArray(body.connector)) {
+    return { connector: projectSingleRemoteConnector(body.connector as Record<string, unknown>) }
+  }
   return {
-    items: asRecords(body.items).map(connector => {
-      const operation = connector.operation && typeof connector.operation === 'object' && !Array.isArray(connector.operation)
-        ? pickScalars(connector.operation as Record<string, unknown>, ['kind', 'phase'])
-        : undefined
-      return { ...pickScalars(connector, CONNECTOR_PUBLIC_KEYS), ...(operation ? { operation } : {}) }
-    }),
+    items: asRecords(body.items).map(projectSingleRemoteConnector),
   }
 }
 

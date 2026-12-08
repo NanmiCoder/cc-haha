@@ -165,6 +165,32 @@ describe('useDismissable', () => {
     expect(onDismiss).toHaveBeenCalledWith('scroll')
   })
 
+  it('ignores a stale ancestor scroll event when scrollTop has not changed, and dismisses once it moves', () => {
+    const onDismiss = vi.fn()
+    function ScrollableAncestorHarness() {
+      const panelRef = useRef<HTMLDivElement>(null)
+      useDismissable({ open: true, refs: [panelRef], onDismiss, closeOnViewportChange: true })
+      return (
+        <div data-testid="modal-scroller">
+          <div ref={panelRef} data-testid="panel">Panel body</div>
+        </div>
+      )
+    }
+
+    render(<ScrollableAncestorHarness />)
+    const scroller = screen.getByTestId('modal-scroller')
+    scroller.scrollTop = 0
+
+    // Stale queued scroll event from pointerdown/focus before open: scrollTop is unchanged.
+    fireEvent.scroll(scroller)
+    expect(onDismiss).not.toHaveBeenCalled()
+
+    // Genuine user scroll after open: scrollTop actually moved.
+    scroller.scrollTop = 48
+    fireEvent.scroll(scroller)
+    expect(onDismiss).toHaveBeenCalledWith('scroll')
+  })
+
   it('ignores viewport changes by default', () => {
     const onDismiss = vi.fn()
     render(<Harness onDismiss={onDismiss} />)
