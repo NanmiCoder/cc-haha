@@ -63,7 +63,7 @@ import { saveWorkspaceBrowserPdf } from './services/workspaceBrowserPdf'
 import { workspaceBrowserMenuPosition } from './services/workspaceBrowserMenu'
 import type { WorkspaceBrowserMenuOptions } from '../src/lib/desktopHost/types'
 import { acquireSingleInstanceLock } from './services/singleInstance'
-import { installTray, installUsageMenuBarTray, shouldInstallTray, type TrayController } from './services/tray'
+import { installTray, installUsageMenuBarTray, shouldInstallTray, TRAY_LABELS, type TrayController } from './services/tray'
 import { ElectronUpdaterService, updaterSessionProxyConfig } from './services/updater'
 import { createUpdateSmokeUpdaterFromEnv } from './services/updateSmoke'
 import { ElectronTerminalService, type TerminalSpawnInput } from './services/terminal'
@@ -450,8 +450,26 @@ function lastFocusedWorkspaceWindow(): BrowserWindow | null {
   return liveWorkspaceWindows()[0] ?? null
 }
 
+/**
+ * The tray "show" action. It comes back to the workspace window the user last
+ * focused, and when every workspace window is closed or hidden it opens the
+ * local window instead — closing a window hides it and keeps its connection,
+ * so "nothing to show" is a state the user can reach and must be able to leave.
+ */
 function focusLastWorkspaceWindow() {
-  showMainWindow(lastFocusedWorkspaceWindow(), app)
+  const window = lastFocusedWorkspaceWindow()
+  if (window) {
+    showMainWindow(window, app)
+    return
+  }
+  void openWorkspaceWindow({ mode: 'local' })
+    .then(() => { broadcastServerProfileChanged() })
+    .catch(error => console.error('[desktop] failed to open the local window', error))
+}
+
+/** The locale the native menus and tray render in. */
+function resolveHostLocale(): Locale {
+  return readLocalePreference(app) ?? resolveSupportedLocale(app.getPreferredSystemLanguages())
 }
 
 function broadcastServerProfileChanged() {
@@ -1311,16 +1329,33 @@ function registerIpcHandlers() {
   })
   registerHandler(ELECTRON_IPC_CHANNELS.serverProfilesGetState, () => currentServerProfilesState())
   registerHandler(ELECTRON_IPC_CHANNELS.serverProfilesSave, (_event, payload) => {
-    const result = getServerProfileManager().saveProfile(
-      payload as ServerProfileSaveInput,
-      isLocalSidecarRunning(),
-    )
+    const input = payload as ServerProfileSaveInput
+    const manager = getServerProfileManager()
+    // A window bound to this profile holds the address and token it connected
+    // with, so an edit that changes either leaves it talking to the old
+    // endpoint. Flagging it keeps the old connection alive until the user
+    // chooses to reconnect, rather than silently repointing a live window.
+    const previous = input.id ? manager.getRemoteConnectionById(input.id) : null
+    const result = manager.saveProfile(input, isLocalSidecarRunning())
+    if (input.id && previous) {
+      const saved = manager.getRemoteConnectionById(input.id)
+      const connectionChanged = saved
+        ? saved.serverUrl !== previous.serverUrl || saved.token !== previous.token
+        : false
+      if (connectionChanged) {
+        const flagged = getServerWindowRegistry().handleProfileUpdated(input.id)
+        if (flagged) broadcastServerWindowsChanged({ type: 'needs-reconnect', window: flagged })
+      }
+    }
     broadcastServerProfileChanged()
     return result
   })
   registerHandler(ELECTRON_IPC_CHANNELS.serverProfilesDelete, async (_event, payload) => {
     const { id } = payload as { id: string }
     const { deletedActive } = getServerProfileManager().deleteProfile(id)
+    // The profile a window is bound to is gone, so that window can no longer
+    // reach its environment and must not be left showing a dead connection.
+    getServerWindowRegistry().handleProfileDeleted(id)
     if (deletedActive) {
       const serverUrl = await getServerRuntime().getServerUrl()
       const state = currentServerProfilesState()
@@ -2069,6 +2104,9 @@ function getServerWindowRegistry(): ServerWindowRegistry {
   registry.onStateChange(change => {
     broadcastServerWindowsChanged(change)
     if (change.type === 'local-service-changed') broadcastServerProfileChanged()
+    // The tray lists the windows that exist right now, so every window or
+    // service transition has to rebuild its menu.
+    trayController?.refresh()
   })
   serverWindowRegistry = registry
   return registry
@@ -2515,7 +2553,40 @@ app.whenReady().then(async () => {
     trayController = await installTray({
       app,
       desktopRoot: appRoot(),
-      show: () => focusLastWorkspaceWindow(),
+      labels: TRAY_LABELS[resolveHostLocale()],
+      // The tray shows the windows that exist right now, so it reads the
+      // registry rather than a snapshot taken when it was installed.
+      readState: () => ({
+        remoteWindows: getServerWindowRegistry().listSnapshots()
+          .filter(snapshot => snapshot.mode === 'remote')
+          .map((snapshot) => ({
+            profileId: snapshot.profileId,
+            label: getServerProfileManager().getRemoteConnectionById(snapshot.profileId)
+              ? currentServerProfilesState().profiles.find(p => p.id === snapshot.profileId)?.name
+                ?? snapshot.profileId
+              : snapshot.profileId,
+          })),
+        localServiceRunning: isLocalSidecarRunning(),
+      }),
+      show: () => { focusLastWorkspaceWindow() },
+      openLocalWindow: () => {
+        void openWorkspaceWindow({ mode: 'local' })
+          .then(() => { broadcastServerProfileChanged() })
+          .catch(error => console.error('[desktop] tray failed to open the local window', error))
+      },
+      showRemoteWindow: (profileId) => {
+        const registry = getServerWindowRegistry()
+        const locator: ServerWindowLocator = { mode: 'remote', profileId }
+        if (!registry.hasWindow(locator)) return
+        // Raising through the registry restores, shows and focuses, and keeps
+        // the connection bound to the window that already holds it.
+        registry.showWindow(locator)
+      },
+      stopLocalService: () => {
+        void getServerWindowRegistry().stopLocalService()
+          .then(() => { broadcastServerProfileChanged() })
+          .catch(error => console.error('[desktop] tray failed to stop the local service', error))
+      },
       toggleUsageWidget: () => {
         void getUsageWidgetWindowController().toggle()
       },

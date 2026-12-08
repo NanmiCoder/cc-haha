@@ -694,4 +694,54 @@ describe('Electron preview security boundary', () => {
     // An unregistered sender is never authenticated.
     expect(send(99, 'http://127.0.0.1:49321/api/sessions')['Authorization']).toBeUndefined()
   })
+
+  it('destroys a window whose profile was deleted and flags one whose profile changed', () => {
+    // Both registry entry points existed but nothing called them, so deleting a
+    // profile in use left its window showing a connection that no longer
+    // resolves, and editing one left it on the old address and token.
+    const deleteHandler = mainSource.slice(
+      mainSource.indexOf('ELECTRON_IPC_CHANNELS.serverProfilesDelete'),
+      mainSource.indexOf('ELECTRON_IPC_CHANNELS.serverProfilesTestConnection'),
+    )
+    expect(deleteHandler).toContain('getServerWindowRegistry().handleProfileDeleted(id)')
+
+    const saveHandler = mainSource.slice(
+      mainSource.indexOf('ELECTRON_IPC_CHANNELS.serverProfilesSave'),
+      mainSource.indexOf('ELECTRON_IPC_CHANNELS.serverProfilesDelete'),
+    )
+    expect(saveHandler).toContain('getServerWindowRegistry().handleProfileUpdated(input.id)')
+    // Only a change to the address or token can strand a window; renaming or
+    // moving the default work directory must not raise a reconnect prompt.
+    expect(saveHandler).toContain('saved.serverUrl !== previous.serverUrl || saved.token !== previous.token')
+    expect(saveHandler).toContain("broadcastServerWindowsChanged({ type: 'needs-reconnect', window: flagged })")
+  })
+
+  it('keeps the tray menu derived from the windows that exist right now', () => {
+    // A tray menu built once at startup would keep listing windows that have
+    // since been destroyed and would not offer to stop a service that has
+    // since started.
+    expect(mainSource).toContain('readState: () => ({')
+    expect(mainSource).toContain('getServerWindowRegistry().listSnapshots()')
+    expect(mainSource).toContain('trayController?.refresh()')
+
+    const traySource = readFileSync(path.join(desktopRoot, 'electron', 'services', 'tray.ts'), 'utf8')
+    expect(traySource).toContain('export function buildTrayMenuTemplate(')
+    expect(traySource).toContain('label: labels.openLocalWindow')
+    expect(traySource).toContain('label: labels.remoteWindows')
+    expect(traySource).toContain('label: labels.stopLocalService')
+    expect(traySource).toContain('label: labels.quit')
+  })
+
+  it('opens the local window when the tray shows with no workspace window left', () => {
+    // Closing a workspace window hides it and keeps its connection, so "no
+    // window to show" is reachable and the user must be able to leave it.
+    const focus = mainSource.slice(
+      mainSource.indexOf('function focusLastWorkspaceWindow()'),
+      mainSource.indexOf('function resolveHostLocale()'),
+    )
+    expect(focus).toContain('const window = lastFocusedWorkspaceWindow()')
+    expect(focus).toContain('if (window) {')
+    expect(focus).toContain('showMainWindow(window, app)')
+    expect(focus).toContain("openWorkspaceWindow({ mode: 'local' })")
+  })
 })

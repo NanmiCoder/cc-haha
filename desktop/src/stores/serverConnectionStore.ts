@@ -107,11 +107,21 @@ type ServerConnectionStore = {
   pendingWindowModeChoice: PendingWindowModeChoice | null
   switching: boolean
   switchGeneration: number
+  /**
+   * Profile ids whose open window still holds the address and token it
+   * connected with, after the saved profile changed underneath it. The old
+   * connection stays alive until the user chooses to reconnect.
+   */
+  windowsNeedingReconnect: string[]
 
   hydrateFromHost: () => Promise<ServerProfilesState | null>
   refreshServerStatus: () => Promise<void>
   saveProfile: (input: ServerProfileSaveInput) => Promise<ServerProfileSummary>
   deleteProfile: (id: string) => Promise<void>
+  /** Reconnects the window bound to `profileId` to the profile's saved connection. */
+  reconnectProfileWindow: (profileId: string) => Promise<boolean>
+  /** Leaves a flagged window on its old connection. */
+  dismissProfileReconnect: (profileId: string) => void
   testConnection: (input: ServerConnectionTestInput) => Promise<ServerConnectionTestResult>
   claimPairing: (input: ServerPairingClaimInput) => Promise<ServerPairingClaimResult>
   /**
@@ -433,6 +443,7 @@ export const useServerConnectionStore = create<ServerConnectionStore>((set, get)
   pendingWindowModeChoice: null,
   switching: false,
   switchGeneration: 0,
+  windowsNeedingReconnect: [],
 
   hydrateFromHost: async () => {
     const host = getDesktopHost()
@@ -469,6 +480,23 @@ export const useServerConnectionStore = create<ServerConnectionStore>((set, get)
         void host.serverWindows.onWindowsChanged((change) => {
           if (change.type === 'local-service-changed') {
             set({ localSidecarRunning: change.running })
+            return
+          }
+          if (change.type === 'needs-reconnect') {
+            // The window keeps working on the connection it already has; the
+            // user decides whether to pick up the edited profile.
+            set((state) => ({
+              windowsNeedingReconnect: state.windowsNeedingReconnect.includes(change.window.profileId)
+                ? state.windowsNeedingReconnect
+                : [...state.windowsNeedingReconnect, change.window.profileId],
+            }))
+            return
+          }
+          if (change.type === 'window-destroyed') {
+            set((state) => ({
+              windowsNeedingReconnect: state.windowsNeedingReconnect
+                .filter((id) => id !== change.window.profileId),
+            }))
           }
         }).catch(() => {
           windowsSubscriptionInstalled = false
@@ -554,6 +582,37 @@ export const useServerConnectionStore = create<ServerConnectionStore>((set, get)
       set((s) => ({ switchGeneration: s.switchGeneration + 1 }))
       void get().refreshServerStatus()
     }
+  },
+
+  /**
+   * Reconnects this window to its own profile's saved connection.
+   *
+   * Only the window bound to the profile can refresh that binding — the host
+   * scopes connection switches to the calling window — so this is a no-op when
+   * the flagged profile is not this window's environment.
+   */
+  reconnectProfileWindow: async (profileId) => {
+    const host = getDesktopHost()
+    if (!host.isDesktop) return false
+    if (get().activeProfileId !== profileId) return false
+    try {
+      await host.serverWindows.switchOwnConnection(profileId)
+      set((state) => ({
+        windowsNeedingReconnect: state.windowsNeedingReconnect.filter((id) => id !== profileId),
+      }))
+      void get().refreshServerStatus()
+      return true
+    } catch {
+      return false
+    }
+  },
+
+  dismissProfileReconnect: (profileId) => {
+    // The old connection stays live; the user just chose not to pick up the
+    // edited profile yet.
+    set((state) => ({
+      windowsNeedingReconnect: state.windowsNeedingReconnect.filter((id) => id !== profileId),
+    }))
   },
 
   testConnection: async (input) => {

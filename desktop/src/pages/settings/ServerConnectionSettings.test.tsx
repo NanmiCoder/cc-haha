@@ -96,6 +96,27 @@ describe('ServerConnectionSettings', () => {
     vi.restoreAllMocks()
   })
 
+  it('offers no profile add, edit or delete entries from a remote window', async () => {
+    // Saved profiles are host-level state on this machine, so a remote window
+    // shows the environment it is connected to without managing the list.
+    render(<ServerConnectionSettings />)
+
+    expect(screen.getByTestId('server-connection-settings')).toBeInTheDocument()
+    expect(screen.queryByTestId('server-profile-add-button')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('server-setup-guide-button')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /编辑|Edit/i })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /移除|Remove server/i })).not.toBeInTheDocument()
+  })
+
+  it('shows profile add, edit and delete entries in the local window', async () => {
+    useServerConnectionStore.setState({ activeMode: 'local', activeProfileId: 'local' })
+    render(<ServerConnectionSettings />)
+
+    expect(screen.getByTestId('server-profile-add-button')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /编辑|Edit/i })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /移除|Remove server/i })).toBeInTheDocument()
+  })
+
   it('displays active remote runtime metadata, workspace roots, and allows stopping local sidecar or switching back to local', async () => {
     render(<ServerConnectionSettings />)
 
@@ -113,6 +134,9 @@ describe('ServerConnectionSettings', () => {
   })
 
   it('opens the Add Remote Server modal with manual config collapsed by default, validates, warns on public HTTP, saves, and immediately switches', async () => {
+    // Adding a profile is host-level state on this machine, so this window has
+    // to be the local one for the entry to exist.
+    useServerConnectionStore.setState({ activeMode: 'local', activeProfileId: 'local' })
     testConnectionSpy.mockResolvedValue({
       ok: true,
       latencyMs: 31,
@@ -192,6 +216,9 @@ describe('ServerConnectionSettings', () => {
   })
 
   it('supports one-click Quick Paste pairing via cchaha://connect?...#pair=... and switches immediately when checked', async () => {
+    // Pairing saves a profile on this machine, so the entry only exists in the
+    // local window.
+    useServerConnectionStore.setState({ activeMode: 'local', activeProfileId: 'local' })
     claimPairingSpy.mockResolvedValue({
       ok: true,
       serverUrl: 'http://192.168.1.50:3456',

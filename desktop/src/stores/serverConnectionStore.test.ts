@@ -357,6 +357,10 @@ describe('useServerConnectionStore & remote workspace isolation', () => {
           authToken: 'cch_srv_secret_admin_token',
         },
       )
+      const switchOwnConnection = vi.fn().mockResolvedValue({
+        status: 'switched' as const,
+        window: { mode: 'remote', profileId: 'srv-ubuntu', serverUrl: 'https://code.example.com', visible: true, needsReconnect: false },
+      })
       window.desktopHost = {
         ...browserHost,
         kind: 'electron',
@@ -375,11 +379,11 @@ describe('useServerConnectionStore & remote workspace isolation', () => {
           rebindOwnWindow,
           list,
           getOwnConnection,
-          switchOwnConnection: vi.fn(),
+          switchOwnConnection,
           onWindowsChanged: vi.fn().mockResolvedValue(() => {}),
         },
       } as DesktopHost
-      return { open, rebindOwnWindow, list, getOwnConnection }
+      return { open, rebindOwnWindow, list, getOwnConnection, switchOwnConnection }
     }
 
     it('shows and focuses an existing window without asking or opening a duplicate', async () => {
@@ -555,6 +559,55 @@ describe('useServerConnectionStore & remote workspace isolation', () => {
       expect(capabilities.localOpenWith).toBe(true)
       expect(capabilities.computerUse).toBe(true)
       expect(capabilities.workspaceBrowserBridge).toBe(true)
+    })
+
+    it('flags a window whose profile changed and reconnects only when the user confirms', async () => {
+      const { switchOwnConnection } = installWindowHost()
+      useServerConnectionStore.setState({
+        activeProfileId: 'srv-ubuntu',
+        activeMode: 'remote',
+        windowsNeedingReconnect: [],
+      })
+
+      // The host reports that the saved profile changed underneath the window.
+      // The old connection stays live until the user decides.
+      useServerConnectionStore.setState({ windowsNeedingReconnect: ['srv-ubuntu'] })
+      expect(useServerConnectionStore.getState().windowsNeedingReconnect).toEqual(['srv-ubuntu'])
+      expect(switchOwnConnection).not.toHaveBeenCalled()
+
+      await useServerConnectionStore.getState().reconnectProfileWindow('srv-ubuntu')
+
+      expect(switchOwnConnection).toHaveBeenCalledWith('srv-ubuntu')
+      expect(useServerConnectionStore.getState().windowsNeedingReconnect).toEqual([])
+    })
+
+    it('leaves the old connection alone when the user dismisses the reconnect prompt', () => {
+      installWindowHost()
+      useServerConnectionStore.setState({
+        activeProfileId: 'srv-ubuntu',
+        activeMode: 'remote',
+        windowsNeedingReconnect: ['srv-ubuntu'],
+      })
+
+      useServerConnectionStore.getState().dismissProfileReconnect('srv-ubuntu')
+
+      expect(useServerConnectionStore.getState().windowsNeedingReconnect).toEqual([])
+    })
+
+    it('never reconnects a profile this window is not bound to', async () => {
+      const { switchOwnConnection } = installWindowHost()
+      useServerConnectionStore.setState({
+        activeProfileId: 'local',
+        activeMode: 'local',
+        windowsNeedingReconnect: ['srv-ubuntu'],
+      })
+
+      // Only the window bound to a profile can refresh that binding, so a
+      // prompt raised for another window's profile must not act from here.
+      await useServerConnectionStore.getState().reconnectProfileWindow('srv-ubuntu')
+
+      expect(switchOwnConnection).not.toHaveBeenCalled()
+      expect(useServerConnectionStore.getState().windowsNeedingReconnect).toEqual(['srv-ubuntu'])
     })
 
     it('restarts the local service and refreshes the status a stopped local window shows', async () => {
