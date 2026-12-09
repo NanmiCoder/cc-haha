@@ -733,7 +733,7 @@ describe('ThemeDiyStudio', () => {
       <ModelSelector runtimeKey={switchSessionId} allowCrossEngineSwitch />,
     )
     fireEvent.click(screen.getByRole('button', { name: /gemini-4-neon/i }))
-    const cchahaOption = screen.getAllByRole('button').find((btn) => /claude-sonnet-4-6/i.test(btn.textContent ?? ''))
+    const cchahaOption = screen.getAllByRole('option').find((btn) => /claude-sonnet-4-6/i.test(btn.textContent ?? ''))
     expect(cchahaOption).toBeTruthy()
     fireEvent.click(cchahaOption!)
     expect(setRuntimeSpy).toHaveBeenCalledWith(

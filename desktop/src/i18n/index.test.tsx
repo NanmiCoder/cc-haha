@@ -163,4 +163,18 @@ describe('useTranslation', () => {
     expect(translate('zh-TW', 'settings.providers.antigravity.openComputerUseSettings')).toBe('前往操作電腦設定')
     expect(translate('zh-TW', 'settings.browserUse.divisionNotice')).toContain('操作電腦')
   })
+
+  it('localizes sidebar conversation pinning labels in every registered locale', () => {
+    for (const locale of ['en', 'zh', 'zh-TW', 'jp', 'kr'] as const) {
+      for (const key of [
+        'sidebar.pinSession',
+        'sidebar.unpinSession',
+        'sidebar.pinnedSessions',
+        'sidebar.pinSessionFailed',
+        'sidebar.taskGroup.pinned',
+      ] as const) {
+        expect(translate(locale, key), `${locale} is missing ${key}`).not.toBe(key)
+      }
+    }
+  })
 })

@@ -156,6 +156,9 @@ export const browserHost: DesktopHost = {
     async openPath() {
       unsupported('Opening system file paths')
     },
+    async showItemInFolder() {
+      unsupported('Revealing system file paths')
+    },
   },
   pets: {
     async list() {

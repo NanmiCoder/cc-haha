@@ -38,6 +38,7 @@ import { LoadingState } from '@/components/ui/LoadingState'
 import { SegmentedControl } from '@/components/ui/SegmentedControl'
 import { Switch } from '@/components/ui/Switch'
 import { useTranslation } from '@/i18n'
+import { buildRemoteBrowserInstallCommand } from '@/lib/remoteBrowserInstallCommand'
 import { useBrowserUseStore } from '@/stores/browserUseStore'
 import { useServerConnectionStore } from '@/stores/serverConnectionStore'
 
@@ -507,9 +508,48 @@ export function BrowserUseSettings() {
                 {t('settings.browserUse.detectedBrowsersLabel')}
               </div>
               {detectedBrowsers.length === 0 ? (
-                <p className="text-xs text-[var(--color-text-tertiary)]">
-                  {t('settings.browserUse.noBrowsersDetected')}
-                </p>
+                isRemoteMode ? (
+                  <div
+                    data-testid="settings-remote-browser-install-guidance"
+                    className="space-y-2 rounded-[var(--radius-card-inner)] border border-[var(--color-border)] bg-[var(--color-surface)] p-3"
+                  >
+                    <p className="text-xs font-medium text-[var(--color-text-primary)]">
+                      {hostInfo?.hostname
+                        ? t('browserUse.liveView.missingBrowserRemoteNamed', { host: hostInfo.hostname })
+                        : t('browserUse.liveView.missingBrowserRemote')}
+                    </p>
+                    <p className="text-xs leading-[1.5] text-[var(--color-text-secondary)]">
+                      {t('browserUse.liveView.missingBrowserInstallHint')}
+                    </p>
+                    <div className="flex items-start gap-2 rounded-[var(--radius-sm)] border border-[var(--color-border)] bg-[var(--color-code-bg)] px-2.5 py-2">
+                      <code className="min-w-0 flex-1 break-all font-mono text-[11px] leading-[1.5] text-[var(--color-text-primary)]">
+                        {buildRemoteBrowserInstallCommand(hostInfo)}
+                      </code>
+                      <CopyButton
+                        text={buildRemoteBrowserInstallCommand(hostInfo)}
+                        label={t('browserUse.liveView.copyInstallCommand')}
+                        copiedLabel={t('browserUse.liveView.copiedInstallCommand')}
+                        displayLabel={(
+                          <span className="inline-flex items-center gap-1">
+                            <Copy size={12} strokeWidth={1.75} aria-hidden="true" />
+                            {t('browserUse.liveView.copyInstallCommand')}
+                          </span>
+                        )}
+                        displayCopiedLabel={(
+                          <span className="inline-flex items-center gap-1">
+                            <CircleCheck size={12} strokeWidth={1.75} aria-hidden="true" />
+                            {t('browserUse.liveView.copiedInstallCommand')}
+                          </span>
+                        )}
+                        className="v6c-raised v6c-pressable inline-flex h-6 shrink-0 items-center rounded-[var(--radius-sm)] border border-[var(--color-border)] px-2 text-[11px] font-medium text-[var(--color-text-primary)] transition-colors hover:border-[var(--color-outline)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]"
+                      />
+                    </div>
+                  </div>
+                ) : (
+                  <p className="text-xs text-[var(--color-text-tertiary)]">
+                    {t('settings.browserUse.noBrowsersDetected')}
+                  </p>
+                )
               ) : (
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   {detectedBrowsers.map((browser) => {

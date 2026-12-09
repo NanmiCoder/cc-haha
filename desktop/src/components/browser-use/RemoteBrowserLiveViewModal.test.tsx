@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { browserUseApi } from '@/api/browserUse'
 import { useBrowserUseStore } from '@/stores/browserUseStore'
+import { useServerConnectionStore } from '@/stores/serverConnectionStore'
 import { RemoteBrowserLiveViewModal } from './RemoteBrowserLiveViewModal'
 
 class MockWebSocket {
@@ -209,5 +210,155 @@ describe('RemoteBrowserLiveViewModal', () => {
     })
     expect(browserUseApi.buildLiveViewWsUrl).toHaveBeenCalledWith('tab-fallback')
     expect(MockWebSocket.instances[0]!.url).toBe('ws://127.0.0.1:3456/ws/browser-use-live/tab-1?token=test')
+  })
+
+  it('keeps modal Resume action synced with store takeover state and does not hijack keys on toolbar buttons', async () => {
+    useBrowserUseStore.setState({
+      takeoverBySession: {
+        'sess-1': {
+          takeoverId: 'tk-store-1',
+          tabId: 'tab-1',
+          target: 'chrome',
+          sessionId: 'sess-1',
+          reason: 'login',
+          message: 'Please sign in',
+          status: 'pending',
+          createdAt: Date.now(),
+        },
+      },
+    })
+
+    render(
+      <RemoteBrowserLiveViewModal
+        open
+        onClose={() => {}}
+        tabId="tab-1"
+        sessionId="sess-1"
+      />,
+    )
+
+    await waitFor(() => {
+      expect(MockWebSocket.instances).toHaveLength(1)
+    })
+    const ws = MockWebSocket.instances[0]!
+
+    // Even if an early WS status reports controlState: 'idle', pending store takeover keeps Resume visible.
+    act(() => {
+      ws.onopen?.()
+      ws.onmessage?.({
+        data: JSON.stringify({
+          type: 'status',
+          tabId: 'tab-1',
+          url: 'https://example.com/login',
+          title: 'Login',
+          controlState: 'idle',
+          connected: true,
+        }),
+      })
+    })
+    expect(await screen.findByRole('button', { name: /Done, continue/i })).toBeInTheDocument()
+
+    // Pressing Tab or Space while focused on a local toolbar button must NOT be prevented or forwarded to CDP.
+    const sentBefore = ws.sent.length
+    const reloadButton = screen.getByRole('button', { name: /Reload/i })
+    reloadButton.focus()
+    const tabEvent = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true })
+    reloadButton.dispatchEvent(tabEvent)
+    expect(tabEvent.defaultPrevented).toBe(false)
+    const spaceEvent = new KeyboardEvent('keydown', { key: ' ', code: 'Space', bubbles: true, cancelable: true })
+    reloadButton.dispatchEvent(spaceEvent)
+    expect(spaceEvent.defaultPrevented).toBe(false)
+    expect(ws.sent.slice(sentBefore)).toEqual([])
+  })
+
+  it('reconciles tabId changes that arrive while the WS ticket fetch or handshake is in flight', async () => {
+    let resolveTicket!: (url: string) => void
+    vi.spyOn(browserUseApi, 'resolveLiveViewWsUrl').mockImplementationOnce(
+      () => new Promise<string>((resolve) => {
+        resolveTicket = resolve
+      }),
+    )
+
+    const { rerender } = render(
+      <RemoteBrowserLiveViewModal
+        open
+        onClose={() => {}}
+        tabId="tab-a"
+        sessionId="sess-1"
+      />,
+    )
+
+    // Prop updates to tab-b BEFORE resolveLiveViewWsUrl resolves and BEFORE ws.onopen fires.
+    rerender(
+      <RemoteBrowserLiveViewModal
+        open
+        onClose={() => {}}
+        tabId="tab-b"
+        sessionId="sess-1"
+      />,
+    )
+
+    await act(async () => {
+      resolveTicket('ws://127.0.0.1:3456/ws/browser-use-live/tab-a?ticket=wst_race')
+      await Promise.resolve()
+    })
+
+    await waitFor(() => {
+      expect(MockWebSocket.instances).toHaveLength(1)
+    })
+    const ws = MockWebSocket.instances[0]!
+    act(() => {
+      ws.onopen?.()
+    })
+
+    expect(ws.sent.some((payload) => {
+      const parsed = JSON.parse(payload) as { type?: string; tabId?: string }
+      return parsed.type === 'switch_tab' && parsed.tabId === 'tab-b'
+    })).toBe(true)
+  })
+
+  it('shows localized remote host guidance and a copyable install command when no Chromium browser is installed on the remote server', async () => {
+    const prevServerState = useServerConnectionStore.getState()
+    useServerConnectionStore.setState({
+      activeMode: 'remote',
+      hostInfo: { hostname: '2g2c-vps', platform: 'linux', arch: 'x64' },
+    })
+    try {
+      render(
+        <RemoteBrowserLiveViewModal
+          open
+          onClose={() => {}}
+          tabId="tab-1"
+          sessionId="sess-1"
+        />,
+      )
+
+      await waitFor(() => {
+        expect(MockWebSocket.instances).toHaveLength(1)
+      })
+      const ws = MockWebSocket.instances[0]!
+
+      act(() => {
+        ws.onopen?.()
+        ws.onmessage?.({
+          data: JSON.stringify({
+            type: 'status',
+            tabId: 'tab-1',
+            url: '',
+            title: '',
+            controlState: 'idle',
+            connected: false,
+            error: 'No Chromium-based browser (Chrome, Edge, Brave, Chromium) was detected on this machine.',
+          }),
+        })
+      })
+
+      expect(await screen.findByText('No Chrome or Chromium browser is installed on remote host "2g2c-vps".')).toBeInTheDocument()
+      const guidance = screen.getByTestId('remote-browser-install-guidance')
+      expect(guidance).toHaveTextContent('deploy/server/install.sh')
+      expect(screen.getByRole('button', { name: 'Copy command' })).toBeInTheDocument()
+    } finally {
+      useServerConnectionStore.setState(prevServerState)
+    }
   })
 })

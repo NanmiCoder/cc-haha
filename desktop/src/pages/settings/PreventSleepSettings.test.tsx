@@ -42,6 +42,7 @@ describe('General settings prevent sleep', () => {
 
   it('exposes the default-off switch on the actual General page and persists on/off', async () => {
     render(<GeneralSettings />)
+    fireEvent.click(screen.getByRole('tab', { name: '桌面与提醒' }))
     const toggle = screen.getByRole('switch', { name: '运行任务时防止系统休眠' })
     expect(toggle).not.toBeChecked()
     fireEvent.click(toggle)
@@ -56,6 +57,7 @@ describe('General settings prevent sleep', () => {
   it('keeps the previous choice and displays an actionable error after a rejected save', async () => {
     setEnabled.mockRejectedValueOnce(new Error('fixture native failure'))
     render(<GeneralSettings />)
+    fireEvent.click(screen.getByRole('tab', { name: '桌面与提醒' }))
     const toggle = screen.getByRole('switch', { name: '运行任务时防止系统休眠' })
     fireEvent.click(toggle)
     expect(await screen.findByRole('alert')).toHaveTextContent('保存防休眠设置失败，请重试。')
@@ -66,6 +68,7 @@ describe('General settings prevent sleep', () => {
   it('hides the native setting in browser and H5 runtimes', async () => {
     Reflect.deleteProperty(window, 'desktopHost')
     await act(async () => { render(<GeneralSettings />) })
+    fireEvent.click(screen.getByRole('tab', { name: '桌面与提醒' }))
     expect(screen.queryByRole('switch', { name: '运行任务时防止系统休眠' })).not.toBeInTheDocument()
   })
 })

@@ -15,10 +15,13 @@ const CONTENT_TYPES: Record<string, string> = {
   json: 'application/json; charset=utf-8',
   svg: 'image/svg+xml',
   png: 'image/png',
+  apng: 'image/apng',
   jpg: 'image/jpeg',
   jpeg: 'image/jpeg',
   gif: 'image/gif',
   webp: 'image/webp',
+  bmp: 'image/bmp',
+  avif: 'image/avif',
   ico: 'image/x-icon',
   woff: 'font/woff',
   woff2: 'font/woff2',
@@ -46,6 +49,10 @@ const CONTENT_TYPES: Record<string, string> = {
 export function contentTypeForPath(filePath: string): string {
   const ext = path.extname(filePath).slice(1).toLowerCase()
   return CONTENT_TYPES[ext] ?? 'application/octet-stream'
+}
+
+export function previewFsSupportedExtensions(): string[] {
+  return Object.keys(CONTENT_TYPES)
 }
 
 export type ResolveWorkDir = (sessionId: string) => Promise<string | null>
@@ -151,6 +158,7 @@ export async function handlePreviewFs(
   url: URL,
   resolveWorkDir: ResolveWorkDir,
   reqHeaders?: Headers,
+  options?: { requiredCanonicalPath?: string },
 ): Promise<Response> {
   if (!url.pathname.startsWith(PREFIX)) {
     return new Response('forbidden', { status: 403 })
@@ -180,6 +188,9 @@ export async function handlePreviewFs(
     return new Response('not found', { status: 404 })
   }
   if (!isSameOrInsidePathForPlatform(canonicalTarget, canonicalRoot)) {
+    return new Response('forbidden', { status: 403 })
+  }
+  if (options?.requiredCanonicalPath && canonicalTarget !== options.requiredCanonicalPath) {
     return new Response('forbidden', { status: 403 })
   }
 

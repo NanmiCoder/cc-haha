@@ -148,6 +148,29 @@ describe('buildSidebarTaskGroups', () => {
 
     expect(groupIds(buildSidebarTaskGroups([skewed], new Set(), now))).toEqual(['today'])
   })
+
+  it('places pinned sessions first in deterministic pin order and does not duplicate running or timed rows', () => {
+    const now = localTime(2026, 8, 23, 12, 0)
+    const sessions = [
+      makeSession({ id: 'pin-newer', modifiedAt: localIso(2026, 8, 23, 11) }),
+      makeSession({ id: 'pin-older', modifiedAt: localIso(2026, 5, 1) }),
+      makeSession({ id: 'running-unpinned', modifiedAt: localIso(2026, 8, 23, 10) }),
+      makeSession({ id: 'today-unpinned', modifiedAt: localIso(2026, 8, 23, 9) }),
+    ]
+
+    // `pin-older` is listed ahead of `pin-newer` in pin order even though `pin-newer` is newer and running.
+    const groups = buildSidebarTaskGroups(
+      sessions,
+      new Set(['pin-newer', 'running-unpinned']),
+      now,
+      ['pin-older', 'missing-id', 'pin-newer', 'pin-older'],
+    )
+
+    expect(groupIds(groups)).toEqual(['pinned', 'running', 'today'])
+    expect(sessionIdsIn(groups, 'pinned')).toEqual(['pin-older', 'pin-newer'])
+    expect(sessionIdsIn(groups, 'running')).toEqual(['running-unpinned'])
+    expect(sessionIdsIn(groups, 'today')).toEqual(['today-unpinned'])
+  })
 })
 
 describe('getSessionWorkspaceLabel', () => {

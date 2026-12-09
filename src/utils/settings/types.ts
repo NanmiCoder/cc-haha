@@ -487,6 +487,10 @@ export const SettingsSchema = lazySchema(() =>
         .boolean()
         .optional()
         .describe('Enable Agent Teams for new cc-haha managed sessions. Overrides the legacy team environment setting.'),
+      agentTeamsDefaultForNewSessions: z
+        .boolean()
+        .optional()
+        .describe('Desktop: automatically arm Agent Teams in new sessions. Default: false.'),
       workflowKeywordTriggerEnabled: z
         .boolean()
         .optional()

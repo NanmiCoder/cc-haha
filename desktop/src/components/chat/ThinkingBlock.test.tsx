@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import '@testing-library/jest-dom'
 
 import { ThinkingBlock, thinkingPreview } from './ThinkingBlock'
+import { useActivityDisplayModeStore } from '../../stores/activityDisplayModeStore'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { clearDisclosureMemory } from '../../lib/disclosureMemory'
 
@@ -37,11 +38,13 @@ describe('thinkingPreview', () => {
 describe('ThinkingBlock', () => {
   beforeEach(() => {
     useSettingsStore.setState({ locale: 'zh' })
+    useActivityDisplayModeStore.setState({ mode: 'compact' })
   })
 
   afterEach(() => {
     cleanup()
     useSettingsStore.setState({ locale: 'zh' })
+    useActivityDisplayModeStore.setState({ mode: 'compact' })
   })
 
   it('shows the in-progress label while thinking is active', () => {
@@ -154,5 +157,112 @@ describe('ThinkingBlock', () => {
     first.unmount()
     const second = render(<ThinkingBlock content={content} disclosureKey="think-1" />)
     expect(second.container.querySelector('[data-thinking-content="expanded"]')).not.toBeNull()
+  })
+
+  it('keeps edge-fade off for non-overflowing thinking content and tracks scroll position when overflowing (#2084)', () => {
+    const { container } = render(<ThinkingBlock content={'Short thought line one\nShort thought line two'} />)
+    fireEvent.click(screen.getByRole('button'))
+    const expandedBody = container.querySelector<HTMLElement>('[data-thinking-content="expanded"]')!
+    expect(expandedBody).toHaveClass('codex-edge-fade', 'max-h-[8.75rem]')
+    expect(expandedBody).toHaveAttribute('data-fade-top', 'false')
+    expect(expandedBody).toHaveAttribute('data-fade-bottom', 'false')
+
+    let scrollTop = 0
+    Object.defineProperty(expandedBody, 'clientHeight', { configurable: true, get: () => 140 })
+    Object.defineProperty(expandedBody, 'scrollHeight', { configurable: true, get: () => 400 })
+    Object.defineProperty(expandedBody, 'scrollTop', {
+      configurable: true,
+      get: () => scrollTop,
+      set: (value: number) => { scrollTop = value },
+    })
+
+    fireEvent.scroll(expandedBody)
+    expect(expandedBody).toHaveAttribute('data-fade-top', 'false')
+    expect(expandedBody).toHaveAttribute('data-fade-bottom', 'true')
+
+    scrollTop = 100
+    fireEvent.scroll(expandedBody)
+    expect(expandedBody).toHaveAttribute('data-fade-top', 'true')
+    expect(expandedBody).toHaveAttribute('data-fade-bottom', 'true')
+
+    scrollTop = 260
+    fireEvent.scroll(expandedBody)
+    expect(expandedBody).toHaveAttribute('data-fade-top', 'true')
+    expect(expandedBody).toHaveAttribute('data-fade-bottom', 'false')
+  })
+
+  it('pins streaming thinking to the bottom before syncing fade so data-fade-bottom never flickers true (#2084)', () => {
+    const { container, rerender } = render(<ThinkingBlock content="Step 1: inspect" isActive />)
+    fireEvent.click(screen.getByRole('button'))
+    const expandedBody = container.querySelector<HTMLElement>('[data-thinking-content="expanded"]')!
+
+    let scrollHeight = 200
+    let scrollTop = 60
+    Object.defineProperty(expandedBody, 'clientHeight', { configurable: true, get: () => 140 })
+    Object.defineProperty(expandedBody, 'scrollHeight', { configurable: true, get: () => scrollHeight })
+    Object.defineProperty(expandedBody, 'scrollTop', {
+      configurable: true,
+      get: () => scrollTop,
+      set: (value: number) => { scrollTop = value },
+    })
+
+    const observedFadeBottomValues: Array<string | null> = []
+    const origSetAttribute = expandedBody.setAttribute.bind(expandedBody)
+    expandedBody.setAttribute = (name: string, value: string) => {
+      if (name === 'data-fade-bottom') observedFadeBottomValues.push(value)
+      origSetAttribute(name, value)
+    }
+
+    // Stream multiple new lines while keeping the viewport pinned to the bottom.
+    scrollHeight = 360
+    rerender(<ThinkingBlock content={'Step 1: inspect\n\nStep 2: verify mask'} isActive />)
+    expect(scrollTop).toBe(360)
+    expect(expandedBody).toHaveAttribute('data-fade-top', 'true')
+    expect(expandedBody).toHaveAttribute('data-fade-bottom', 'false')
+
+    scrollHeight = 520
+    rerender(<ThinkingBlock content={'Step 1: inspect\n\nStep 2: verify mask\n\nStep 3: done'} isActive />)
+    expect(scrollTop).toBe(520)
+    expect(expandedBody).toHaveAttribute('data-fade-top', 'true')
+    expect(expandedBody).toHaveAttribute('data-fade-bottom', 'false')
+    expect(observedFadeBottomValues).not.toContain('true')
+  })
+
+  it('auto-expands active thinking in detailed mode, respects manual collapse with a live preview, and settles into a preview row', () => {
+    clearDisclosureMemory()
+    useActivityDisplayModeStore.setState({ mode: 'detailed' })
+
+    const content = 'Checking the retry path first\nThen verifying the fallback branch'
+    const { container } = render(
+      <ThinkingBlock content={content} isActive disclosureKey="detailed-think-1" />,
+    )
+
+    // Auto-expanded while actively thinking in detailed mode.
+    expect(container.querySelector('[data-thinking-content="expanded"]')).not.toBeNull()
+    expect(container.querySelector('[data-thinking-preview]')).toBeNull()
+
+    // Clicking while active pins it collapsed and surfaces the streaming tail preview.
+    fireEvent.click(screen.getByRole('button'))
+    expect(container.querySelector('[data-thinking-content="expanded"]')).toBeNull()
+    expect(container.querySelector('[data-thinking-preview]')).toHaveTextContent('Then verifying the fallback branch')
+
+    // Unpinned active thinking settles onto the opening line preview when finished.
+    const settledView = render(
+      <ThinkingBlock content={content} isActive disclosureKey="detailed-think-2" />,
+    )
+    expect(settledView.container.querySelector('[data-thinking-content="expanded"]')).not.toBeNull()
+
+    settledView.rerender(
+      <ThinkingBlock content={content} isActive={false} disclosureKey="detailed-think-2" />,
+    )
+    expect(settledView.container.querySelector('[data-thinking-content="expanded"]')).toBeNull()
+    expect(settledView.container.querySelector('[data-thinking-preview]')).toHaveTextContent(
+      'Checking the retry path first',
+    )
+
+    // Clicking a settled detailed row opens it and hides the inline preview.
+    fireEvent.click(settledView.container.querySelector('button')!)
+    expect(settledView.container.querySelector('[data-thinking-content="expanded"]')).not.toBeNull()
+    expect(settledView.container.querySelector('[data-thinking-preview]')).toBeNull()
   })
 })

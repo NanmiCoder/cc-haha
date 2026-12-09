@@ -126,9 +126,9 @@ describe('bundled provider presets', () => {
       .not.toContain(id)
   })
 
-  it('keeps active sponsors selectable with AruHub and Modelflare', () => {
+  it('keeps active sponsors selectable with AruHub, Modelflare and ModelGo', () => {
     expect(selectableProviderPresets(BUNDLED_PROVIDER_PRESETS).filter((preset) => preset.featured).map((preset) => preset.id))
-      .toEqual(['aruhub', 'modelflare'])
+      .toEqual(['aruhub', 'modelflare', 'modelgo'])
   })
 
   it('retires Atlas Cloud without removing what saved providers resolve from the preset', () => {
@@ -184,6 +184,38 @@ describe('bundled provider presets', () => {
     expect(preset && presetMatchesBaseUrl(preset, ' HTTPS://MODELFLARE.DEV/ ')).toBe(true)
     expect(selectableProviderPresets(BUNDLED_PROVIDER_PRESETS).map((candidate) => candidate.id))
       .toContain('modelflare')
+  })
+
+  it('bundles ModelGo with its sponsor badges, console link and dotted Claude defaults', () => {
+    const preset = BUNDLED_PROVIDER_PRESETS.find((candidate) => candidate.id === 'modelgo')
+
+    expect(preset).toMatchObject({
+      name: 'ModelGo',
+      baseUrl: 'https://api.modelgo.ai',
+      apiFormat: 'anthropic',
+      authStrategy: 'auth_token',
+      websiteUrl: 'https://modelgo.ai',
+      apiKeyUrl: 'https://modelgo.ai/?utm_source=cc-haha&utm_medium=sponsorship&utm_content=app&campaign_id=cc-haha&ad_group_id=app',
+      promoText: '通过 cc-haha 链接注册 ModelGo 并充值最高可享25美元赠金',
+      featured: true,
+      isNew: true,
+      needsApiKey: true,
+      defaultModels: {
+        main: 'claude-opus-5.5',
+        fable: 'claude-fable-5.2',
+        haiku: 'claude-sonnet-5.5',
+        sonnet: 'claude-sonnet-5.5',
+        opus: 'claude-opus-5.5',
+      },
+      modelContextWindows: {
+        'claude-fable-5.2': 1000000,
+        'claude-opus-5.5': 1000000,
+        'claude-sonnet-5.5': 1000000,
+      },
+    })
+    expect(preset && presetMatchesBaseUrl(preset, ' HTTPS://API.MODELGO.AI/ ')).toBe(true)
+    expect(selectableProviderPresets(BUNDLED_PROVIDER_PRESETS).map((candidate) => candidate.id))
+      .toContain('modelgo')
   })
 
   it('retires ApiSmart without removing what saved providers resolve from the preset', () => {

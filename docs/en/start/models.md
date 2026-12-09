@@ -45,12 +45,12 @@ With an API key in hand, this is the fastest route. Click "Add Provider", pick s
 The built-in presets, as they appear in the dialog:
 
 - **DeepSeek** · **Zhipu GLM** · **Kimi** · **MiniMax** — major Chinese model vendors; the base URLs point at each one's Anthropic-compatible endpoint.
-- **XuanShu API** · **FennoAI** — routing services that give you access to official Claude models through their own gateways.
-- **Qiniu Cloud AI** · **OpenRouter** — aggregators: one key for DeepSeek, GLM, Kimi, Qwen, Claude, and more.
+- **AruHub** · **Modelflare** · **ModelGo** · **OpenCode Go** · **OpenRouter** — aggregators and routing services: one key reaches multiple vendors, with some routing protocols per model.
+- **Magpie** — local multi-model gateway; see the "Magpie" section below.
 - **LM Studio** · **Ollama** — local models; see the next section.
 - **Custom** — anything not listed above.
 
-Which models FennoAI and Qiniu Cloud AI give you depends on the plan you bought, so those two presets fill in the base URL only and pin no models: paste your key, hit "Fetch models", and pick one from the live list.
+When a provider's available models depend on your plan or change frequently, paste your key, hit "Fetch models", and pick one from the live list.
 
 When a preset has a signup page for API keys, a "Get API Key" button appears under the key field.
 
@@ -62,7 +62,7 @@ Three things to know:
 
 - **Model IDs carry an `author/slug` namespace**, e.g. `anthropic/claude-sonnet-5.5` or `deepseek/deepseek-v4-pro`. All four prefilled slots are Claude 5.5; for anything else, click "Fetch models" and pick from the live list instead of copying a name from elsewhere — with a catalogue this size, a hand-typed ID is easy to get wrong.
 - **Claude Code only guarantees full compatibility with Anthropic first-party providers.** Reaching another vendor's model through OpenRouter can hit differences in tool calling, thinking, or parameter shape. On a 400, check "Disable experimental beta headers" first, then try another model.
-- **To use `/fast`**, pin the slot to a specific Opus ID (`~…-latest` aliases don't carry the fast parameter) and add `CLAUDE_CODE_SKIP_FAST_MODE_ORG_CHECK=1` to `env` in "Settings JSON". To let Claude Code run its own model discovery, add `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1` there too.
+- **To use `/fast`**, pin the slot to a specific Opus ID (`~…-latest` aliases don't carry the fast parameter) and add `CLAUDE_CODE_SKIP_FAST_MODE_ORG_CHECK=1` to `env` in "Settings JSON".
 
 ## Local models
 
@@ -81,14 +81,14 @@ Whether a local model can complete an agent workflow depends on its tool-calling
 
 ## Magpie
 
-[Magpie](https://usemagpie.ai) is a local gateway: the API keys, subscriptions, local models and routing groups you set up in it are served to every agent from one address. If you already use Magpie, there is nothing to enter twice here.
+[Magpie](https://usemagpie.ai) is a local gateway: the API keys, subscriptions, local models and routing groups you set up in it are served to every agent from one address. If you already use Magpie, there is nothing to enter twice — connect from either side and both share the same Magpie provider entry:
 
-1. Open Magpie. "Magpie is running on this computer" appears at the top of the API Key list in Model Settings; click "Connect".
-2. Pick a main model and click "Connect and make default". No key, no address.
+- **From cc-haha**: Open Magpie. "Magpie is running on this computer" appears at the top of the API Key list in Settings → Providers; click "Connect", pick a main model, and click "Connect and make default" (no key, no address).
+- **From Magpie**: Magpie supports `cc-haha` as a built-in agent. You can connect, switch models, or disconnect directly from Magpie's Agents page or via `magpie cc-haha <model>` / `magpie cc-haha default`. Returning to a running desktop window, opening the model picker, or starting a new session syncs the updated provider automatically.
 
 Once connected, the composer's model picker lists every Magpie model, and each conversation can switch at any time. Each model's context length and reply limit come straight from Magpie, so the compaction point and the context percentage follow the model. A model Magpie gives no context length for (common for local models) is counted as 200K; set its length in Magpie. Compaction happens when the context is nearly full by default; to save usage, choose "At 272K" under the Magpie configuration's "Edit".
 
-While Magpie is closed, the configuration shows "Not running" and sending a message tells you to open Magpie; it never switches to another configuration on its own. If you change Magpie's port, the next check follows it.
+While Magpie is closed, the configuration shows "Not running" and sending a message tells you to open Magpie; it never switches to another configuration on its own. If you change Magpie's local port, the next check follows it; custom or LAN gateways configured via `MAGPIE_ADDR` keep their own base URL and gateway key.
 
 ## The Add Provider dialog, field by field
 
@@ -112,7 +112,7 @@ While Magpie is closed, the configuration shows "Not running" and sending a mess
 
 Presets pick the right one. If you're guessing, start with Bearer Token and switch to API Key if you get a 401.
 
-**Enable Tool Search** (on by default) — loads MCP tools and part of the tool definitions on demand, saving a large chunk of schema tokens on the first turn. It depends on the model supporting `tool_reference`. **Turn it off for weaker models, or for providers that reject this request shape.**
+**Enable Tool Search** (off by default) — when enabled, loads MCP tools and part of the tool definitions on demand, saving a large chunk of schema tokens on the first turn. It depends on the model supporting `tool_reference`. **Leave it off for weaker models or providers that reject this request shape.**
 
 **Disable experimental beta headers** — sets `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1` for this provider. Some third-party gateways error out on beta-shaped API requests; checking this stops the headers being sent. **Try this first when you see a 400 or an "unsupported parameter" error.**
 
@@ -126,7 +126,7 @@ Presets pick the right one. If you're guessing, start with Bearer Token and swit
 
 Each slot has a `1M` checkbox. Tick it only if that model genuinely supports a one-million-token context window.
 
-**API Format** — this field only appears when you pick the `Custom` preset or edit an existing provider. Three options: Anthropic Messages (native), OpenAI Chat Completions (proxied), and OpenAI Responses API (proxied). The proxied formats are translated by a loopback proxy the app starts locally — you don't deploy anything. Every built-in preset uses Anthropic native, which is why the field is hidden for them.
+**API Format** — shown when adding or editing any provider except presets that route protocols per model. In addition to Anthropic Messages (native), it supports proxied formats such as OpenAI Chat Completions, OpenAI Responses API, and Google Gemini / Vertex. Proxied formats are translated by a loopback proxy the app starts locally — you don't deploy anything.
 
 Click "Add" when you're done.
 
@@ -139,6 +139,8 @@ Back in the provider list, on the entry you just created:
 3. Multiple providers can be dragged to reorder. Order only affects how the list is displayed.
 
 Then start a new session and **pick the specific model from the model selector at the bottom right of the composer** — that list reflects what the active provider actually offers. The control next to it sets reasoning effort; leave it at the default if you're unsure.
+
+The model selector also works entirely from the keyboard: type in the search field, press `↓` to highlight the first result, use `↑` / `↓` to move, and press `Enter` to select and close. Focus returns to the composer so you can keep typing; `Esc` cancels and closes the selector.
 
 :::tip
 A passing test isn't a guarantee. It proves the endpoint is reachable and the credentials work — not that the model can sustain tool calls and long context. The real check is asking for a task that edits a file, and seeing whether it actually does.

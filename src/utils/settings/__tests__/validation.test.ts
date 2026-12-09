@@ -86,6 +86,20 @@ describe('validateSettingsFileContent', () => {
     }
   })
 
+  it('accepts agentTeamsDefaultForNewSessions booleans and rejects non-booleans', () => {
+    for (const enabled of [true, false]) {
+      expect(
+        validateSettingsFileContent(JSON.stringify({ agentTeamsDefaultForNewSessions: enabled })),
+      ).toEqual({ isValid: true })
+    }
+    expect(
+      validateSettingsFileContent(JSON.stringify({ agentTeamsDefaultForNewSessions: 'true' })).isValid,
+    ).toBe(false)
+    expect(
+      validateSettingsFileContent(JSON.stringify({ agentTeamsDefaultForNewSessions: 1 })).isValid,
+    ).toBe(false)
+  })
+
   it('accepts all three escalation mode values and rejects invalid ones', () => {
     for (const mode of ['auto', 'enabled', 'disabled']) {
       expect(

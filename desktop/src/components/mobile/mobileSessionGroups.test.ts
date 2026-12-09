@@ -60,6 +60,29 @@ describe('buildMobileSessionGroups', () => {
     const groups = buildMobileSessionGroups([session('a', '2026-10-06T09:00:00')], new Set(), new Set(), NOW)
     expect(groups.map((group) => group.id)).toEqual(['today'])
   })
+
+  it('places pinned sessions right after attention in pin order and lists each session once', () => {
+    const groups = buildMobileSessionGroups(
+      [
+        session('old-pin', '2026-09-01T10:00:00'),
+        session('new-pin', '2026-10-06T09:00:00'),
+        session('waiting-pin', '2026-09-15T10:00:00'),
+        session('working', '2026-10-05T10:00:00'),
+        session('today', '2026-10-06T08:00:00'),
+      ],
+      new Set(['working', 'new-pin']),
+      new Set(['waiting-pin']),
+      NOW,
+      ['old-pin', 'waiting-pin', 'new-pin'],
+    )
+
+    expect(groups.map((group) => [group.id, group.sessions.map((item) => item.id)])).toEqual([
+      ['attention', ['waiting-pin']],
+      ['pinned', ['old-pin', 'new-pin']],
+      ['running', ['working']],
+      ['today', ['today']],
+    ])
+  })
 })
 
 describe('mobile session filters', () => {

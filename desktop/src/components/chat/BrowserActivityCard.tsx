@@ -23,6 +23,8 @@ import { useTranslation } from '@/i18n'
 import { getDesktopHost } from '@/lib/desktopHost'
 import { getDisclosure, setDisclosure } from '@/lib/disclosureMemory'
 import { extractToolResultImages } from '@/lib/toolResultContent'
+import { workspaceOpen } from '@/lib/workspace/openTarget'
+import { useActivityDisplayModeStore } from '@/stores/activityDisplayModeStore'
 import { useBrowserUseStore } from '@/stores/browserUseStore'
 import { useServerConnectionStore } from '@/stores/serverConnectionStore'
 import { useUIStore } from '@/stores/uiStore'
@@ -156,10 +158,15 @@ export const BrowserActivityCard = memo(function BrowserActivityCard({
   presentation = 'inline',
 }: BrowserActivityCardProps) {
   const t = useTranslation()
-  const [localDisclosure, setLocalDisclosure] = useState({ expanded: false, rev: 0 })
-  const expanded = disclosureKey
+  const isDetailed = useActivityDisplayModeStore((state) => state.mode === 'detailed')
+  const [localDisclosure, setLocalDisclosure] = useState<{ expanded: boolean | null; rev: number }>({
+    expanded: null,
+    rev: 0,
+  })
+  const explicitExpanded = disclosureKey
     ? (getDisclosure(disclosureKey) ?? localDisclosure.expanded)
     : localDisclosure.expanded
+  const expanded = explicitExpanded ?? isDetailed
   const toggleExpanded = () => {
     const next = !expanded
     if (disclosureKey) setDisclosure(disclosureKey, next)
@@ -292,10 +299,28 @@ export const BrowserActivityCard = memo(function BrowserActivityCard({
     : t(steps.length === 1 ? 'browserUse.chat.summaryOne' : 'browserUse.chat.summaryMany', {
         count: steps.length,
       })
+  const browserStepProgress = isDetailed && isActive && steps.length > 1
+    ? {
+        completed: steps.filter((step) => step.status !== 'running').length,
+        total: steps.length,
+      }
+    : null
 
   const handleView = () => {
     if (!isDesktop) return
     focusWorkspaceBrowserTab(sessionId, activeTabId)
+  }
+
+  const handleOpenLiveView = () => {
+    if (isDesktop && sessionId) {
+      const hostLabel = useServerConnectionStore.getState().hostInfo?.hostname ?? null
+      const opened = workspaceOpen.remoteBrowser(sessionId, {
+        remoteTabId: activeTabId ?? null,
+        hostLabel,
+      })
+      if (opened) return
+    }
+    setLiveViewOpen(true)
   }
 
   const handleTakeover = () => {
@@ -362,6 +387,17 @@ export const BrowserActivityCard = memo(function BrowserActivityCard({
                 ? t('settings.browserUse.targetChrome')
                 : t('settings.browserUse.targetWorkspace')}
             </Badge>
+            {browserStepProgress ? (
+              <span
+                data-browser-step-progress=""
+                className="shrink-0 whitespace-nowrap font-mono text-[11px] tabular-nums text-[var(--color-text-tertiary)]"
+              >
+                {t('toolGroup.stepProgress', {
+                  completed: browserStepProgress.completed,
+                  total: browserStepProgress.total,
+                })}
+              </span>
+            ) : null}
             <ChevronRight
               size={14}
               strokeWidth={1.75}
@@ -387,7 +423,7 @@ export const BrowserActivityCard = memo(function BrowserActivityCard({
                     variant="ghost"
                     size="xs"
                     icon={<Monitor size={12} strokeWidth={1.75} aria-hidden="true" />}
-                    onClick={() => setLiveViewOpen(true)}
+                    onClick={handleOpenLiveView}
                   >
                     {t('browserUse.liveView.openBtn')}
                   </Button>
@@ -571,7 +607,18 @@ export function BrowserTakeoverCard({
               variant="secondary"
               size="sm"
               icon={<Monitor size={13} strokeWidth={1.75} aria-hidden="true" />}
-              onClick={() => setTakeoverLiveViewOpen(true)}
+              onClick={() => {
+                if (isDesktop && sessionId) {
+                  const hostLabel = useServerConnectionStore.getState().hostInfo?.hostname ?? null
+                  const opened = workspaceOpen.remoteBrowser(sessionId, {
+                    remoteTabId: takeover.tabId || null,
+                    url: takeover.url ?? null,
+                    hostLabel,
+                  })
+                  if (opened) return
+                }
+                setTakeoverLiveViewOpen(true)
+              }}
             >
               {t('browserUse.liveView.openAndTakeoverBtn')}
             </Button>

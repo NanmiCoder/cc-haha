@@ -1,4 +1,4 @@
-import { useId } from 'react'
+import { useId, type ReactNode } from 'react'
 import { Button } from '@/components/ui/Button'
 import { SegmentedControl } from '@/components/ui/SegmentedControl'
 import {
@@ -10,22 +10,27 @@ import {
 import { MarkdownRenderer } from '@/components/markdown/MarkdownRenderer'
 import { useTranslation } from '@/i18n'
 import { getChatAppearanceStyle, type ChatAppearance } from '@/lib/chatAppearance'
+import {
+  type ActivityDisplayMode,
+  useActivityDisplayModeStore,
+} from '@/stores/activityDisplayModeStore'
 import { useChatAppearanceStore } from '@/stores/chatAppearanceStore'
 import {
   type SelectionMenuPlacement,
   useSelectionMenuPlacementStore,
 } from '@/stores/selectionMenuPlacementStore'
 
-export function ChatAppearanceSettings() {
+export function ChatAppearanceSettings({ titleBadge }: { titleBadge?: ReactNode } = {}) {
   const t = useTranslation()
   const { appearance, setAppearance, resetAppearance } = useChatAppearanceStore()
   const { placement, setPlacement } = useSelectionMenuPlacementStore()
+  const { mode: activityDisplayMode, setMode: setActivityDisplayMode } = useActivityDisplayModeStore()
   const sizeId = useId()
   const previewId = useId()
 
   return (
     <SettingsSection
-      title={t('settings.chatAppearance.title')}
+      title={titleBadge ? <span className="inline-flex flex-wrap items-center gap-1.5"><span>{t('settings.chatAppearance.title')}</span>{titleBadge}</span> : t('settings.chatAppearance.title')}
       description={t('settings.chatAppearance.description')}
       action={(
         <Button size="sm" variant="ghost" onClick={resetAppearance}>
@@ -91,6 +96,21 @@ export function ChatAppearanceSettings() {
             items={[
               { value: 'auto', label: t('settings.chatAppearance.selectionMenuPlacementAuto') },
               { value: 'above', label: t('settings.chatAppearance.selectionMenuPlacementAbove') },
+            ]}
+          />
+        </SettingsRow>
+        <SettingsRow
+          title={t('settings.chatAppearance.activityDisplayMode')}
+          description={t('settings.chatAppearance.activityDisplayModeHint')}
+        >
+          <SegmentedControl<ActivityDisplayMode>
+            label={t('settings.chatAppearance.activityDisplayMode')}
+            size="sm"
+            value={activityDisplayMode}
+            onChange={setActivityDisplayMode}
+            items={[
+              { value: 'compact', label: t('settings.chatAppearance.activityDisplayModeCompact') },
+              { value: 'detailed', label: t('settings.chatAppearance.activityDisplayModeDetailed') },
             ]}
           />
         </SettingsRow>

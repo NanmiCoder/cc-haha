@@ -1,3 +1,4 @@
+import { createRef } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import '@testing-library/jest-dom'
@@ -15,7 +16,8 @@ vi.mock('../../lib/desktopRuntime', async (importOriginal) => {
   return { ...actual, isDesktopRuntime: () => runtimeMocks.isDesktopRuntime }
 })
 
-import { ModelSelector } from './ModelSelector'
+import { ModelSelector, type ModelSelectorHandle } from './ModelSelector'
+import { TOUCH_H5_ATTRIBUTE } from '../../lib/touchH5'
 import { useChatStore } from '../../stores/chatStore'
 import { useHahaOAuthStore } from '../../stores/hahaOAuthStore'
 import { useHahaOpenAIOAuthStore } from '../../stores/hahaOpenAIOAuthStore'
@@ -38,9 +40,9 @@ const MODELS: ModelInfo[] = [
   { id: 'beta', name: 'Beta', description: 'Careful model', context: '200k' },
 ]
 
-async function clickByRole(name: RegExp | string) {
+async function clickByRole(name: RegExp | string, role: 'button' | 'option' = 'button') {
   await act(async () => {
-    fireEvent.click(screen.getByRole('button', { name }))
+    fireEvent.click(screen.getByRole(role, { name }))
     await Promise.resolve()
   })
 }
@@ -71,6 +73,366 @@ beforeEach(() => {
 })
 
 describe('ModelSelector', () => {
+  it('navigates filtered models from the search field and selects with Enter (#2106)', async () => {
+    useSettingsStore.setState({ locale: 'en', availableModels: MODELS, currentModel: MODELS[0] })
+    const onChange = vi.fn()
+    const onSelectComplete = vi.fn()
+    render(<ModelSelector value="alpha" onChange={onChange} onSelectComplete={onSelectComplete} />)
+
+    await clickByRole(/alpha/i)
+    const dropdown = screen.getByTestId('model-selector-dropdown')
+    const search = within(dropdown).getByRole('combobox', { name: 'Search models' })
+    const alpha = within(dropdown).getByRole('option', { name: /Alpha/ })
+    const beta = within(dropdown).getByRole('option', { name: /Beta/ })
+
+    expect(search).toHaveAttribute('role', 'combobox')
+    expect(search).toHaveAttribute('aria-controls', alpha.closest('[role="listbox"]')?.id)
+    expect(search).toHaveAttribute('aria-expanded', 'true')
+    // Before keyboard navigation begins, the selected option has the resting
+    // highlight without the active-option focus ring.
+    expect(alpha).toHaveClass('v6c-row-highlight')
+    expect(alpha).not.toHaveClass('ring-[var(--color-border-focus)]')
+    fireEvent.change(search, { target: { value: 'model' } })
+
+    fireEvent.keyDown(search, { key: 'ArrowDown' })
+    expect(search).toHaveAttribute('aria-activedescendant', alpha.id)
+    expect(alpha).toHaveAttribute('aria-selected', 'true')
+    expect(alpha).toHaveClass('v6c-row-highlight', 'ring-[var(--color-border-focus)]')
+
+    fireEvent.keyDown(search, { key: 'ArrowDown' })
+    expect(search).toHaveAttribute('aria-activedescendant', beta.id)
+    expect(beta).toHaveAttribute('aria-selected', 'false')
+    expect(alpha).toHaveAttribute('aria-selected', 'true')
+    // Only the keyboard-active row keeps v6c-row-highlight; the previously
+    // selected row drops to a quiet hover tint so two rows never compete.
+    expect(beta).toHaveClass('v6c-row-highlight', 'ring-[var(--color-border-focus)]')
+    expect(alpha).not.toHaveClass('v6c-row-highlight')
+    expect(alpha).toHaveClass('bg-[var(--color-surface-hover)]')
+
+    fireEvent.keyDown(search, { key: 'ArrowUp' })
+    expect(search).toHaveAttribute('aria-activedescendant', alpha.id)
+    fireEvent.keyDown(search, { key: 'ArrowDown' })
+    expect(search).toHaveAttribute('aria-activedescendant', beta.id)
+    fireEvent.keyDown(search, { key: 'ArrowDown' })
+    expect(search).toHaveAttribute('aria-activedescendant', alpha.id)
+    fireEvent.keyDown(search, { key: 'ArrowUp' })
+    expect(search).toHaveAttribute('aria-activedescendant', beta.id)
+
+    fireEvent.keyDown(search, { key: 'Enter' })
+    expect(onChange).toHaveBeenCalledWith('beta')
+    await waitFor(() => expect(onSelectComplete).toHaveBeenCalledTimes(1))
+    expect(screen.queryByTestId('model-selector-dropdown')).not.toBeInTheDocument()
+  })
+
+  it('navigates provider-scoped runtime models with the keyboard (#2106)', async () => {
+    useSettingsStore.setState({
+      locale: 'en',
+      effortLevel: 'high',
+      activeProviderName: 'Keyboard Provider',
+      availableModels: [],
+      currentModel: null,
+    })
+    useProviderStore.setState({
+      activeId: 'keyboard-provider',
+      hasLoadedProviders: true,
+      isLoading: false,
+      providers: [{
+        id: 'keyboard-provider',
+        presetId: 'custom',
+        name: 'Keyboard Provider',
+        apiFormat: 'anthropic',
+        apiKey: 'fixture',
+        baseUrl: 'http://127.0.0.1:1',
+        models: { main: 'runtime-alpha', haiku: 'runtime-beta', sonnet: '', opus: '' },
+      }],
+    })
+    useSessionRuntimeStore.getState().setSelection('keyboard-session', {
+      providerId: 'keyboard-provider',
+      modelId: 'runtime-alpha',
+      effortLevel: 'high',
+    })
+    const onRuntimeSelectionChange = vi.fn()
+    const onSelectComplete = vi.fn()
+    const { rerender } = render(
+      <ModelSelector
+        runtimeKey="keyboard-session"
+        onRuntimeSelectionChange={onRuntimeSelectionChange}
+        onSelectComplete={onSelectComplete}
+      />,
+    )
+
+    await clickByRole('runtime-alpha, Keyboard Provider')
+    const dropdown = screen.getByTestId('model-selector-dropdown')
+    const search = within(dropdown).getByRole('combobox', { name: 'Search models' })
+    const alpha = within(dropdown).getByRole('option', { name: /runtime-alpha/ })
+    const beta = within(dropdown).getByRole('option', { name: /runtime-beta/ })
+
+    const group = within(dropdown).getByRole('group', { name: 'Keyboard Provider' })
+    expect(group.firstElementChild).toHaveAttribute('aria-hidden', 'true')
+
+    expect(alpha).toHaveAttribute('aria-selected', 'true')
+    expect(beta).toHaveAttribute('aria-selected', 'false')
+    fireEvent.change(search, { target: { value: 'runtime' } })
+    fireEvent.keyDown(search, { key: 'ArrowDown' })
+    expect(search).toHaveAttribute('aria-activedescendant', alpha.id)
+    expect(alpha).toHaveClass('v6c-row-highlight', 'ring-[var(--color-border-focus)]')
+    fireEvent.keyDown(search, { key: 'ArrowDown' })
+    expect(search).toHaveAttribute('aria-activedescendant', beta.id)
+    expect(beta).toHaveAttribute('aria-selected', 'false')
+    expect(alpha).toHaveAttribute('aria-selected', 'true')
+    expect(beta).toHaveClass('v6c-row-highlight', 'ring-[var(--color-border-focus)]')
+    expect(alpha).not.toHaveClass('v6c-row-highlight')
+    expect(alpha).toHaveClass('bg-[var(--color-surface-hover)]')
+
+    rerender(
+      <ModelSelector
+        runtimeKey="keyboard-session"
+        onRuntimeSelectionChange={onRuntimeSelectionChange}
+        onSelectComplete={onSelectComplete}
+      />,
+    )
+    fireEvent.keyDown(search, { key: 'Enter' })
+
+    expect(onRuntimeSelectionChange).toHaveBeenCalledWith({
+      providerId: 'keyboard-provider',
+      modelId: 'runtime-beta',
+      effortLevel: 'high',
+    })
+    expect(useSessionRuntimeStore.getState().selections['keyboard-session']).toEqual({
+      providerId: 'keyboard-provider',
+      modelId: 'runtime-beta',
+      effortLevel: 'high',
+    })
+    await waitFor(() => expect(onSelectComplete).toHaveBeenCalledTimes(1))
+  })
+
+  it('does not confirm a highlighted model while the search input is composing (#2106)', async () => {
+    useSettingsStore.setState({ locale: 'en', availableModels: MODELS, currentModel: MODELS[0] })
+    const onChange = vi.fn()
+    const onSelectComplete = vi.fn()
+    render(<ModelSelector value="alpha" onChange={onChange} onSelectComplete={onSelectComplete} />)
+
+    await clickByRole(/alpha/i)
+    const dropdown = screen.getByTestId('model-selector-dropdown')
+    const search = within(dropdown).getByRole('combobox', { name: 'Search models' })
+    fireEvent.keyDown(search, { key: 'ArrowDown' })
+
+    fireEvent.keyDown(search, { key: 'Enter', isComposing: true })
+    fireEvent.keyDown(search, { key: 'Enter', keyCode: 229 })
+    expect(onChange).not.toHaveBeenCalled()
+    expect(onSelectComplete).not.toHaveBeenCalled()
+    expect(screen.getByTestId('model-selector-dropdown')).toBeInTheDocument()
+
+    fireEvent.keyDown(search, { key: 'Enter' })
+    expect(onChange).toHaveBeenCalledWith('alpha')
+    await waitFor(() => expect(onSelectComplete).toHaveBeenCalledTimes(1))
+  })
+
+  it('keeps model options reachable with Tab (#2106)', async () => {
+    useSettingsStore.setState({ locale: 'en', availableModels: MODELS, currentModel: MODELS[0] })
+    render(<ModelSelector value="alpha" onChange={vi.fn()} />)
+
+    await clickByRole(/alpha/i)
+    const options = within(screen.getByTestId('model-selector-dropdown')).getAllByRole('option')
+    expect(options).toHaveLength(2)
+    for (const option of options) expect(option.tabIndex).toBe(0)
+  })
+
+  it('does not restore composer focus when only reasoning effort changes (#2106)', async () => {
+    useSettingsStore.setState({ locale: 'en', effortLevel: 'high' })
+    useProviderStore.setState({
+      activeId: 'focus-provider',
+      hasLoadedProviders: true,
+      isLoading: false,
+      providers: [{
+        id: 'focus-provider',
+        presetId: 'custom',
+        name: 'Focus Provider',
+        apiFormat: 'anthropic',
+        apiKey: 'fixture',
+        baseUrl: 'http://127.0.0.1:1',
+        models: { main: 'focus-model', haiku: '', sonnet: '', opus: '' },
+      }],
+    })
+    useSessionRuntimeStore.getState().setSelection('focus-session', {
+      providerId: 'focus-provider',
+      modelId: 'focus-model',
+      effortLevel: 'high',
+    })
+    const onRuntimeSelectionChange = vi.fn()
+    const onSelectComplete = vi.fn()
+    render(
+      <ModelSelector
+        runtimeKey="focus-session"
+        onRuntimeSelectionChange={onRuntimeSelectionChange}
+        onSelectComplete={onSelectComplete}
+      />,
+    )
+
+    await clickByRole('Effort: High')
+    const slider = screen.getByRole('slider', { name: 'Effort' })
+    slider.focus()
+    fireEvent.keyDown(slider, { key: 'ArrowRight' })
+
+    expect(onRuntimeSelectionChange).toHaveBeenCalledWith({
+      providerId: 'focus-provider',
+      modelId: 'focus-model',
+      effortLevel: 'xhigh',
+    })
+    expect(slider).toHaveFocus()
+    expect(onSelectComplete).not.toHaveBeenCalled()
+  })
+
+  it('keeps Enter and arrows inert when the model search has no matches (#2106)', async () => {
+    useSettingsStore.setState({ locale: 'en', availableModels: MODELS, currentModel: MODELS[0] })
+    const onChange = vi.fn()
+    const onSelectComplete = vi.fn()
+    render(<ModelSelector value="alpha" onChange={onChange} onSelectComplete={onSelectComplete} />)
+
+    await clickByRole(/alpha/i)
+    const dropdown = screen.getByTestId('model-selector-dropdown')
+    const search = within(dropdown).getByRole('combobox', { name: 'Search models' })
+    fireEvent.change(search, { target: { value: 'missing' } })
+    const status = within(dropdown).getByRole('status')
+    expect(status).toHaveTextContent('No matching models')
+    expect(within(dropdown).getByRole('listbox')).not.toContainElement(status)
+
+    fireEvent.keyDown(search, { key: 'ArrowDown' })
+    fireEvent.keyDown(search, { key: 'ArrowUp' })
+    expect(search).not.toHaveAttribute('aria-activedescendant')
+    fireEvent.keyDown(search, { key: 'Enter' })
+    expect(onChange).not.toHaveBeenCalled()
+    expect(onSelectComplete).not.toHaveBeenCalled()
+    expect(screen.getByTestId('model-selector-dropdown')).toBeInTheDocument()
+  })
+
+  it('closes without selecting on Escape and restores focus to the trigger (#2106)', async () => {
+    useSettingsStore.setState({ locale: 'en', availableModels: MODELS, currentModel: MODELS[0] })
+    const onChange = vi.fn()
+    const onSelectComplete = vi.fn()
+    render(<ModelSelector value="alpha" onChange={onChange} onSelectComplete={onSelectComplete} />)
+
+    const trigger = screen.getByRole('button', { name: /alpha/i })
+    trigger.focus()
+    await clickByRole(/alpha/i)
+    const dropdown = screen.getByTestId('model-selector-dropdown')
+    const search = within(dropdown).getByRole('combobox', { name: 'Search models' })
+    fireEvent.keyDown(search, { key: 'ArrowDown' })
+    fireEvent.keyDown(search, { key: 'Escape' })
+
+    expect(onChange).not.toHaveBeenCalled()
+    expect(onSelectComplete).not.toHaveBeenCalled()
+    expect(screen.queryByTestId('model-selector-dropdown')).not.toBeInTheDocument()
+    expect(trigger).toHaveFocus()
+  })
+
+  it('restores focus to an imperative opener (e.g. /model from composer) on Escape without stealing focus on outside click (#2106)', async () => {
+    useSettingsStore.setState({ locale: 'en', availableModels: MODELS, currentModel: MODELS[0] })
+    const ref = createRef<ModelSelectorHandle>()
+    render(
+      <>
+        <input aria-label="Mock composer" />
+        <button type="button">Outside target</button>
+        <ModelSelector ref={ref} value="alpha" onChange={vi.fn()} />
+      </>,
+    )
+
+    const composer = screen.getByRole('textbox', { name: 'Mock composer' })
+    composer.focus()
+    await act(async () => {
+      ref.current?.open()
+      await Promise.resolve()
+    })
+    const search = within(screen.getByTestId('model-selector-dropdown')).getByRole('combobox', { name: 'Search models' })
+    expect(search).toHaveFocus()
+
+    fireEvent.keyDown(search, { key: 'Escape' })
+    expect(screen.queryByTestId('model-selector-dropdown')).not.toBeInTheDocument()
+    expect(composer).toHaveFocus()
+
+    await act(async () => {
+      ref.current?.open()
+      await Promise.resolve()
+    })
+    const outside = screen.getByRole('button', { name: 'Outside target' })
+    outside.focus()
+    fireEvent.pointerDown(outside)
+    expect(screen.queryByTestId('model-selector-dropdown')).not.toBeInTheDocument()
+    expect(outside).toHaveFocus()
+  })
+
+  it('returns focus to the trigger after Enter selection when onSelectComplete is omitted (#2106)', async () => {
+    useSettingsStore.setState({ locale: 'en', availableModels: MODELS, currentModel: MODELS[0] })
+    const onChange = vi.fn()
+    render(<ModelSelector value="alpha" onChange={onChange} />)
+
+    const trigger = screen.getByRole('button', { name: /alpha/i })
+    await clickByRole(/alpha/i)
+    const search = within(screen.getByTestId('model-selector-dropdown')).getByRole('combobox', { name: 'Search models' })
+    fireEvent.keyDown(search, { key: 'ArrowDown' })
+    fireEvent.keyDown(search, { key: 'ArrowDown' })
+    fireEvent.keyDown(search, { key: 'Enter' })
+
+    expect(onChange).toHaveBeenCalledWith('beta')
+    expect(screen.queryByTestId('model-selector-dropdown')).not.toBeInTheDocument()
+    expect(trigger).toHaveFocus()
+  })
+
+  it('auto-focuses search on narrow desktop browsers while keeping touch H5 sheet focus off the input (#2106)', async () => {
+    Object.assign(runtimeMocks, { isMobileViewport: true, isDesktopRuntime: false })
+    useSettingsStore.setState({ locale: 'en', availableModels: MODELS, currentModel: MODELS[0] })
+
+    const { unmount } = render(<ModelSelector value="alpha" onChange={vi.fn()} />)
+    await clickByRole(/alpha/i)
+    let sheet = screen.getByTestId('model-selector-dropdown')
+    let search = within(sheet).getByRole('combobox', { name: 'Search models' })
+    expect(sheet).toHaveAttribute('tabindex', '-1')
+    expect(search).toHaveFocus()
+    unmount()
+
+    document.documentElement.setAttribute(TOUCH_H5_ATTRIBUTE, '')
+    try {
+      render(<ModelSelector value="alpha" onChange={vi.fn()} />)
+      await clickByRole(/alpha/i)
+      sheet = screen.getByTestId('model-selector-dropdown')
+      search = within(sheet).getByRole('combobox', { name: 'Search models' })
+      expect(sheet).toHaveAttribute('tabindex', '-1')
+      expect(sheet).toHaveFocus()
+      expect(search).not.toHaveFocus()
+
+      // A hardware-keyboard ArrowDown from the sheet moves focus into the
+      // combobox so aria-activedescendant lives on the focused element.
+      fireEvent.keyDown(sheet, { key: 'ArrowDown' })
+      expect(search).toHaveFocus()
+      expect(search).toHaveAttribute('aria-activedescendant', within(sheet).getByRole('option', { name: /Alpha/ }).id)
+    } finally {
+      document.documentElement.removeAttribute(TOUCH_H5_ATTRIBUTE)
+    }
+  })
+
+  it('resets keyboard navigation when the search query changes (#2106)', async () => {
+    useSettingsStore.setState({ locale: 'en', availableModels: MODELS, currentModel: MODELS[0] })
+    const onChange = vi.fn()
+    render(<ModelSelector value="alpha" onChange={onChange} />)
+
+    await clickByRole(/alpha/i)
+    const dropdown = screen.getByTestId('model-selector-dropdown')
+    const search = within(dropdown).getByRole('combobox', { name: 'Search models' })
+    fireEvent.keyDown(search, { key: 'ArrowDown' })
+    expect(search).toHaveAttribute('aria-activedescendant')
+
+    fireEvent.change(search, { target: { value: 'careful' } })
+    expect(search).not.toHaveAttribute('aria-activedescendant')
+    fireEvent.keyDown(search, { key: 'Enter' })
+    expect(onChange).not.toHaveBeenCalled()
+
+    fireEvent.keyDown(search, { key: 'ArrowDown' })
+    const beta = within(dropdown).getByRole('option', { name: /Beta/ })
+    expect(search).toHaveAttribute('aria-activedescendant', beta.id)
+    fireEvent.keyDown(search, { key: 'Enter' })
+    expect(onChange).toHaveBeenCalledWith('beta')
+  })
+
   it('lists every model Magpie serves on the Magpie provider, not only its mapped slots', async () => {
     useSettingsStore.setState({ locale: 'en' })
     const magpieState = {
@@ -98,9 +460,9 @@ describe('ModelSelector', () => {
 
     expect(refresh).toHaveBeenCalled()
     const dropdown = within(screen.getByTestId('model-selector-dropdown'))
-    expect(dropdown.getByRole('button', { name: /deepseek\/deepseek-v4-pro/ })).toHaveTextContent('DeepSeek V4 Pro · Context 1M')
-    expect(dropdown.getByRole('button', { name: /ollama\/qwen3.6:27b/ })).toHaveTextContent('Qwen3.6 27B · Context unknown')
-    fireEvent.click(dropdown.getByRole('button', { name: /deepseek\/deepseek-v4-pro/ }))
+    expect(dropdown.getByRole('option', { name: /deepseek\/deepseek-v4-pro/ })).toHaveTextContent('DeepSeek V4 Pro · Context 1M')
+    expect(dropdown.getByRole('option', { name: /ollama\/qwen3.6:27b/ })).toHaveTextContent('Qwen3.6 27B · Context unknown')
+    fireEvent.click(dropdown.getByRole('option', { name: /deepseek\/deepseek-v4-pro/ }))
     expect(runtimeChange).toHaveBeenLastCalledWith(expect.objectContaining({
       providerId: 'magpie-1', modelId: 'deepseek/deepseek-v4-pro',
     }))
@@ -165,7 +527,7 @@ describe('ModelSelector', () => {
     render(<ModelSelector runtimeKey="__draft__" onRuntimeSelectionChange={runtimeChange} />)
     for (const slot of ['main', 'fable', 'haiku', 'sonnet', 'opus']) {
       await clickByRole(/, Provider 1M$/)
-      fireEvent.click(within(screen.getByTestId('model-selector-dropdown')).getByRole('button', { name: new RegExp(`^${slot}-model`) }))
+      fireEvent.click(within(screen.getByTestId('model-selector-dropdown')).getByRole('option', { name: new RegExp(`^${slot}-model`) }))
       expect(runtimeChange).toHaveBeenLastCalledWith({
         providerId: 'provider-1m', modelId: `${slot}-model${enabled ? '[1m]' : ''}`, effortLevel: 'high',
       })
@@ -190,12 +552,12 @@ describe('ModelSelector', () => {
     render(<ModelSelector runtimeKey="__draft__" onRuntimeSelectionChange={runtimeChange} />)
     await clickByRole(/, AruHub$/)
     const dropdown = within(screen.getByTestId('model-selector-dropdown'))
-    const search = dropdown.getByRole('searchbox', { name: 'Search models' })
+    const search = dropdown.getByRole('combobox', { name: 'Search models' })
     for (const query of ['Aru', 'Fable Model', 'claude-fable-5-1']) {
       fireEvent.change(search, { target: { value: query } })
-      expect(dropdown.getByRole('button', { name: /claude-fable-5-1/ })).toBeInTheDocument()
+      expect(dropdown.getByRole('option', { name: /claude-fable-5-1/ })).toBeInTheDocument()
     }
-    fireEvent.click(dropdown.getByRole('button', { name: /claude-fable-5-1/ }))
+    fireEvent.click(dropdown.getByRole('option', { name: /claude-fable-5-1/ }))
     expect(runtimeChange).toHaveBeenLastCalledWith(expect.objectContaining({
       providerId: 'relay', modelId: 'claude-fable-5-1',
     }))
@@ -227,12 +589,12 @@ describe('ModelSelector', () => {
       render(<ModelSelector runtimeKey={sessionId} onRuntimeSelectionChange={runtimeChange} />)
 
       await clickByRole('model-1, Provider 1')
-      expect(screen.getByRole('button', { name: /model-2/ })).toBeEnabled()
-      expect(screen.getByRole('button', { name: /model-3/ })).toBeEnabled()
-      await clickByRole(/model-2/)
+      expect(screen.getByRole('option', { name: /model-2/ })).toBeEnabled()
+      expect(screen.getByRole('option', { name: /model-3/ })).toBeEnabled()
+      await clickByRole(/model-2/, 'option')
       expect(runtimeChange).toHaveBeenLastCalledWith(expect.objectContaining({ providerId: 'provider-b', modelId: 'model-2' }))
       await clickByRole('model-2, Provider 2')
-      await clickByRole(/model-3/)
+      await clickByRole(/model-3/, 'option')
       expect(runtimeChange).toHaveBeenLastCalledWith(expect.objectContaining({ providerId: 'provider-c', modelId: 'model-3' }))
     },
   )
@@ -275,14 +637,14 @@ describe('ModelSelector', () => {
 
     await clickByRole(/Opus 4\.7/i)
 
-    expect(screen.getByRole('button', { name: /Fable 5\.1/ })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /Opus 5\.5/ })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /^Opus 5 / })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /Opus 4\.8/ })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /Sonnet 5\.5/ })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /^Sonnet 5 / })).toBeInTheDocument()
-    expect(screen.getAllByRole('button', { name: /Opus 4\.7/ }).length).toBeGreaterThan(0)
-    await clickByRole(/Opus 5\.5/)
+    expect(screen.getByRole('option', { name: /Fable 5\.1/ })).toBeInTheDocument()
+    expect(screen.getByRole('option', { name: /Opus 5\.5/ })).toBeInTheDocument()
+    expect(screen.getByRole('option', { name: /^Opus 5 / })).toBeInTheDocument()
+    expect(screen.getByRole('option', { name: /Opus 4\.8/ })).toBeInTheDocument()
+    expect(screen.getByRole('option', { name: /Sonnet 5\.5/ })).toBeInTheDocument()
+    expect(screen.getByRole('option', { name: /^Sonnet 5 / })).toBeInTheDocument()
+    expect(screen.getByRole('option', { name: /Opus 4\.7/ })).toBeInTheDocument()
+    await clickByRole(/Opus 5\.5/, 'option')
     expect(onRuntimeChange).toHaveBeenCalledWith(expect.objectContaining({
       providerId: null, modelId: 'claude-opus-5-5',
     }))
@@ -292,7 +654,7 @@ describe('ModelSelector', () => {
     const onRuntimeChange = renderClaudeOfficialWithLegacyModels()
 
     await clickByRole(/Opus 4\.7/i)
-    await clickByRole(/Sonnet 5\.5/)
+    await clickByRole(/Sonnet 5\.5/, 'option')
 
     expect(onRuntimeChange).toHaveBeenCalledWith(expect.objectContaining({
       providerId: null, modelId: 'claude-sonnet-5-5',
@@ -506,7 +868,7 @@ describe('ModelSelector', () => {
     })
 
     const dropdown = await screen.findByTestId('model-selector-dropdown')
-    expect(within(dropdown).getByRole('button', { name: /Alpha/ })).toBeInTheDocument()
+    expect(within(dropdown).getByRole('option', { name: /Alpha/ })).toBeInTheDocument()
     expect(fetchClaudeStatus).toHaveBeenCalledTimes(1)
     expect(useUIStore.getState().pendingSettingsTab).toBeNull()
   })
@@ -553,7 +915,7 @@ describe('ModelSelector', () => {
     })
 
     const dropdown = await screen.findByTestId('model-selector-dropdown')
-    expect(within(dropdown).getByRole('button', { name: /late-main/ })).toBeInTheDocument()
+    expect(within(dropdown).getByRole('option', { name: /late-main/ })).toBeInTheDocument()
     expect(fetchProviders).toHaveBeenCalledTimes(1)
     expect(useUIStore.getState().pendingSettingsTab).toBeNull()
   })
@@ -569,7 +931,7 @@ describe('ModelSelector', () => {
     render(<ModelSelector value="alpha" onChange={onChange} />)
 
     await clickByRole(/alpha/i)
-    await clickByRole(/Beta/)
+    await clickByRole(/Beta/, 'option')
 
     expect(onChange).toHaveBeenCalledWith('beta')
   })
@@ -600,8 +962,8 @@ describe('ModelSelector', () => {
     expect(trigger.parentElement).toHaveClass('h-10', 'border-[var(--color-border)]')
     fireEvent.click(trigger)
     const dropdown = screen.getByTestId('model-selector-dropdown')
-    expect(within(dropdown).queryByRole('button', { name: /Alpha/ })).not.toBeInTheDocument()
-    fireEvent.click(within(dropdown).getByRole('button', { name: /Provider Model/ }))
+    expect(within(dropdown).queryByRole('option', { name: /Alpha/ })).not.toBeInTheDocument()
+    fireEvent.click(within(dropdown).getByRole('option', { name: /Provider Model/ }))
 
     expect(onChange).toHaveBeenCalledWith('provider-model')
   })
@@ -619,7 +981,7 @@ describe('ModelSelector', () => {
     render(<ModelSelector />)
 
     await clickByRole(/alpha/i)
-    await clickByRole(/Beta/)
+    await clickByRole(/Beta/, 'option')
     expect(setModel).toHaveBeenCalledWith('beta')
   })
 
@@ -635,7 +997,7 @@ describe('ModelSelector', () => {
 
     await clickByRole(/alpha/i)
     const dropdown = screen.getByTestId('model-selector-dropdown')
-    const search = within(dropdown).getByRole('searchbox', { name: 'Search models' })
+    const search = within(dropdown).getByRole('combobox', { name: 'Search models' })
 
     expect(search).toHaveFocus()
     // The header lives outside the scroll region: a sticky header inside
@@ -645,15 +1007,15 @@ describe('ModelSelector', () => {
     expect(dropdown).toHaveClass('overflow-hidden')
 
     fireEvent.change(search, { target: { value: 'careful' } })
-    expect(within(dropdown).queryByRole('button', { name: /Alpha/ })).not.toBeInTheDocument()
-    expect(within(dropdown).getByRole('button', { name: /Beta/ })).toBeInTheDocument()
+    expect(within(dropdown).queryByRole('option', { name: /Alpha/ })).not.toBeInTheDocument()
+    expect(within(dropdown).getByRole('option', { name: /Beta/ })).toBeInTheDocument()
 
     fireEvent.change(search, { target: { value: 'missing' } })
     expect(within(dropdown).getByRole('status')).toHaveTextContent('No matching models')
 
     fireEvent.click(within(dropdown).getByRole('button', { name: 'Clear model search' }))
-    expect(within(dropdown).getByRole('button', { name: /Alpha/ })).toBeInTheDocument()
-    expect(within(dropdown).getByRole('button', { name: /Beta/ })).toBeInTheDocument()
+    expect(within(dropdown).getByRole('option', { name: /Alpha/ })).toBeInTheDocument()
+    expect(within(dropdown).getByRole('option', { name: /Beta/ })).toBeInTheDocument()
   })
 
   it('keeps the H5 search field in the fixed sheet header with a 44px touch target', async () => {
@@ -668,7 +1030,7 @@ describe('ModelSelector', () => {
 
     await clickByRole(/alpha/i)
     const sheet = screen.getByTestId('model-selector-dropdown')
-    const search = within(sheet).getByRole('searchbox', { name: 'Search models' })
+    const search = within(sheet).getByRole('combobox', { name: 'Search models' })
     const scrollRegion = sheet.children[1]
 
     expect(search).toHaveClass('h-11')
@@ -712,17 +1074,17 @@ describe('ModelSelector', () => {
 
     await clickByRole(/provider-main/i)
     const dropdown = screen.getByTestId('model-selector-dropdown')
-    const search = within(dropdown).getByRole('searchbox', { name: 'Search models' })
+    const search = within(dropdown).getByRole('combobox', { name: 'Search models' })
     fireEvent.change(search, { target: { value: 'provider a' } })
-    expect(within(dropdown).getByRole('button', { name: /provider-main/ })).toBeInTheDocument()
-    expect(within(dropdown).getByRole('button', { name: /provider-fast/ })).toBeInTheDocument()
+    expect(within(dropdown).getByRole('option', { name: /provider-main/ })).toBeInTheDocument()
+    expect(within(dropdown).getByRole('option', { name: /provider-fast/ })).toBeInTheDocument()
 
     fireEvent.change(search, {
       target: { value: 'fast' },
     })
-    expect(within(dropdown).queryByRole('button', { name: /provider-main/ })).not.toBeInTheDocument()
+    expect(within(dropdown).queryByRole('option', { name: /provider-main/ })).not.toBeInTheDocument()
     await act(async () => {
-      fireEvent.click(within(dropdown).getByRole('button', { name: /provider-fast/ }))
+      fireEvent.click(within(dropdown).getByRole('option', { name: /provider-fast/ }))
       await Promise.resolve()
     })
 
@@ -777,7 +1139,7 @@ describe('ModelSelector', () => {
     })
 
     const configuredOption = screen
-      .getAllByRole('button', { name: /deepseek-v4-pro/i })
+      .getAllByRole('option', { name: /deepseek-v4-pro/i })
       .find((button) => button.textContent?.includes('Sonnet Model'))
     expect(configuredOption).toBeDefined()
     // V6C menu selection: raised glass row highlight plus the terracotta check.
@@ -965,7 +1327,7 @@ describe('ModelSelector', () => {
     expect(setSessionRuntime).toHaveBeenCalledWith('session-claude-future', expectedSelection)
 
     await clickByRole('claude-opus-5, XuanShu API')
-    await clickByRole(/claude-sonnet-5/i)
+    await clickByRole(/claude-sonnet-5/i, 'option')
 
     expect(screen.getByRole('button', { name: 'Effort: X-High' })).toBeInTheDocument()
     expect(useSessionRuntimeStore.getState().selections['session-claude-future']).toEqual({
@@ -1142,7 +1504,7 @@ describe('ModelSelector', () => {
 
     await clickByRole(/GPT-5\.3 Codex/i)
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: /GPT-5\.5/ }))
+      fireEvent.click(screen.getByRole('option', { name: /GPT-5\.5/ }))
       await Promise.resolve()
     })
 
@@ -1214,7 +1576,7 @@ describe('ModelSelector', () => {
     fireEvent.keyDown(screen.getByRole('slider', { name: 'Effort' }), { key: 'Escape' })
 
     await clickByRole(/GPT-5\.6-Sol/i)
-    await clickByRole(/GPT-5\.5/)
+    await clickByRole(/GPT-5\.5/, 'option')
 
     expect(useSessionRuntimeStore.getState().selections['session-openai-effort']).toEqual({
       providerId: OPENAI_OFFICIAL_PROVIDER_ID,
@@ -1248,25 +1610,30 @@ describe('ModelSelector', () => {
       providerId: OPENAI_OFFICIAL_PROVIDER_ID, modelId: 'gpt-6-sol', effortLevel: 'high',
     })
 
-    render(<ModelSelector runtimeKey="fast-session" />)
+    const onSelectComplete = vi.fn()
+    render(<ModelSelector runtimeKey="fast-session" onSelectComplete={onSelectComplete} />)
     await clickByRole('推理强度: 高')
     const fast = screen.getByRole('switch', { name: 'Fast 模式' })
     expect(fast).not.toBeChecked()
     expect(screen.getByText(/1.5/)).toBeInTheDocument()
     fireEvent.click(fast)
     expect(fast).toBeChecked()
+    expect(onSelectComplete).not.toHaveBeenCalled()
     expect(setSessionRuntime).toHaveBeenLastCalledWith('fast-session', {
       providerId: OPENAI_OFFICIAL_PROVIDER_ID, modelId: 'gpt-6-sol', effortLevel: 'high', openAIFastMode: true,
     })
     fireEvent.keyDown(screen.getByRole('slider', { name: '推理强度' }), { key: 'ArrowLeft' })
     expect(useSessionRuntimeStore.getState().selections['fast-session']).toMatchObject({ effortLevel: 'medium', openAIFastMode: true })
+    expect(onSelectComplete).not.toHaveBeenCalled()
     await clickByRole(/GPT-6-Sol/i)
-    await clickByRole(/GPT-6-Luna/i)
+    await clickByRole(/GPT-6-Luna/i, 'option')
     expect(useSessionRuntimeStore.getState().selections['fast-session']).toMatchObject({ modelId: 'gpt-6-luna', openAIFastMode: true })
+    await waitFor(() => expect(onSelectComplete).toHaveBeenCalledTimes(1))
     await clickByRole('推理强度: 中 · Fast 模式')
     fireEvent.click(screen.getByRole('switch', { name: 'Fast 模式' }))
     expect(useSessionRuntimeStore.getState().selections['fast-session']).toMatchObject({ openAIFastMode: false })
     expect(setSessionRuntime).toHaveBeenLastCalledWith('fast-session', expect.objectContaining({ openAIFastMode: false }))
+    expect(onSelectComplete).toHaveBeenCalledTimes(1)
   })
 
   it('offers Claude Fast mode (not OAuth openAIFastMode) for Claude Official and never offers Fast for non-Claude API-key providers', async () => {
@@ -1363,7 +1730,7 @@ describe('ModelSelector', () => {
     render(<ModelSelector runtimeKey="session-kimi-switch" />)
 
     await clickByRole(/GPT-5\.6-Sol/i)
-    await clickByRole(/^k3/i)
+    await clickByRole(/^k3/i, 'option')
 
     const expectedSelection = {
       providerId: 'kimi-provider',
@@ -1442,10 +1809,7 @@ describe('ModelSelector', () => {
 
     render(<ModelSelector runtimeKey="session-grok" />)
     await clickByRole(/Grok 4\.5/i)
-    await act(async () => {
-      fireEvent.click(screen.getAllByRole('button', { name: /Grok 4\.5/i })[1]!)
-      await Promise.resolve()
-    })
+    await clickByRole(/Grok 4\.5/i, 'option')
 
     expect(useSessionRuntimeStore.getState().selections['session-grok']).toMatchObject({
       providerId: 'grok-official',
@@ -1511,10 +1875,10 @@ describe('ModelSelector', () => {
       // The `[1m]` alias row stands for the listed Flash model instead of
       // repeating it; Pro remains available as an explicit alternative.
       expect(dropdown.textContent).not.toContain('deepseek-v4-flash')
-      expect(within(dropdown).getAllByRole('button', { name: /DeepSeek-V4\.1-Flash/ })).toHaveLength(1)
-      expect(within(dropdown).getAllByRole('button', { name: /DeepSeek-V4-Pro/ })).toHaveLength(1)
+      expect(within(dropdown).getAllByRole('option', { name: /DeepSeek-V4\.1-Flash/ })).toHaveLength(1)
+      expect(within(dropdown).getAllByRole('option', { name: /DeepSeek-V4-Pro/ })).toHaveLength(1)
       await act(async () => {
-        fireEvent.click(within(dropdown).getByRole('button', { name: /DeepSeek-V4\.1-Flash/ }))
+        fireEvent.click(within(dropdown).getByRole('option', { name: /DeepSeek-V4\.1-Flash/ }))
         await Promise.resolve()
       })
 
@@ -1543,9 +1907,9 @@ describe('ModelSelector', () => {
       await clickByRole(/provider-main/i)
 
       const dropdown = screen.getByTestId('model-selector-dropdown')
-      const flash = within(dropdown).getByRole('button', { name: /DeepSeek-V4\.1-Flash/ })
+      const flash = within(dropdown).getByRole('option', { name: /DeepSeek-V4\.1-Flash/ })
       expect(flash.textContent).toContain('Main Model · Haiku Model')
-      const pro = within(dropdown).getByRole('button', { name: /DeepSeek-V4-Pro/ })
+      const pro = within(dropdown).getByRole('option', { name: /DeepSeek-V4-Pro/ })
       expect(pro.textContent).toContain('Sonnet Model · Opus Model')
       // The default mapping's `[1m]` alias is not what the user saved.
       expect(dropdown.textContent).not.toContain('deepseek-v4-pro[1m]')
@@ -1587,7 +1951,7 @@ describe('ModelSelector', () => {
 
       const dropdown = screen.getByTestId('model-selector-dropdown')
       await act(async () => {
-        fireEvent.click(within(dropdown).getByRole('button', { name: /DeepSeek-V5-Preview/ }))
+        fireEvent.click(within(dropdown).getByRole('option', { name: /DeepSeek-V5-Preview/ }))
         await Promise.resolve()
       })
       expect(useSessionRuntimeStore.getState().selections['session-ds-live']).toMatchObject({
@@ -1731,7 +2095,7 @@ describe('ModelSelector', () => {
     expect(dropdown.textContent).toContain('alternate-a')
     expect(dropdown.textContent).not.toContain('Provider b')
     expect(dropdown.textContent).not.toContain('Claude Official')
-    await clickByRole(/alternate-a/i)
+    await clickByRole(/alternate-a/i, 'option')
     expect(useSessionRuntimeStore.getState().selections['side-model']?.effortLevel).toBe('high')
     const effort = screen.queryByRole('button', { name: /effort:/i })
     if (effort) expect(effort).toBeDisabled()
@@ -1833,7 +2197,7 @@ describe('delegation catalog', () => {
     ]} />)
     expect(screen.getByRole('button', { name: 'Delegated model' })).toHaveTextContent('Channel one')
     await clickByRole('Delegated model')
-    const matches = screen.getAllByRole('button', { name: 'Same' })
+    const matches = screen.getAllByRole('option', { name: 'Same' })
     fireEvent.click(matches[1]!)
     expect(onRuntimeSelectionChange).toHaveBeenCalledWith(expect.objectContaining({ providerId: 'server-two', modelId: 'same' }))
     expect(fetchProviders).not.toHaveBeenCalled()
@@ -1918,7 +2282,7 @@ describe('controlled runtime pickers outside the composer', () => {
     expect(within(picker).getByText('Session provider')).toBeInTheDocument()
     expect(within(picker).getByText('Zhipu')).toBeInTheDocument()
     expect(within(picker).queryByText('Claude Official')).not.toBeInTheDocument()
-    fireEvent.click(within(picker).getByRole('button', { name: /^opus/ }))
+    fireEvent.click(within(picker).getByRole('option', { name: /^opus/ }))
     expect(onRuntimeSelectionChange).toHaveBeenCalledWith(expect.objectContaining({ providerId: '__session__', modelId: 'opus' }))
   })
 
@@ -2001,8 +2365,8 @@ describe('controlled runtime pickers outside the composer', () => {
 
     await clickByRole('Gemini 3.8 Pro, Antigravity')
     const dropdown = within(screen.getByTestId('model-selector-dropdown'))
-    expect(dropdown.getByRole('button', { name: /Gemini 3\.8 Pro/ })).toBeInTheDocument()
-    expect(dropdown.getByRole('button', { name: /Gemini 3\.8 Flash/ })).toBeInTheDocument()
+    expect(dropdown.getByRole('option', { name: /Gemini 3\.8 Pro/ })).toBeInTheDocument()
+    expect(dropdown.getByRole('option', { name: /Gemini 3\.8 Flash/ })).toBeInTheDocument()
     expect(screen.getByTestId('model-selector-dropdown')).not.toHaveTextContent('Claude Official')
 
     // Thinking level popover is enabled even though lockedProviderId is set.
@@ -2019,7 +2383,7 @@ describe('controlled runtime pickers outside the composer', () => {
 
     // Switching model stays inside Antigravity.
     await clickByRole('Gemini 3.8 Pro, Antigravity')
-    fireEvent.click(within(screen.getByTestId('model-selector-dropdown')).getByRole('button', { name: /Gemini 3\.8 Flash/ }))
+    fireEvent.click(within(screen.getByTestId('model-selector-dropdown')).getByRole('option', { name: /Gemini 3\.8 Flash/ }))
     expect(onRuntimeSelectionChange).toHaveBeenLastCalledWith({
       providerId: 'antigravity-acp',
       modelId: 'gemini-3.8-flash',
@@ -2060,7 +2424,7 @@ describe('controlled runtime pickers outside the composer', () => {
     const loadingNotice = within(dropdown).getByTestId('antigravity-models-loading')
     expect(loadingNotice).toBeInTheDocument()
     expect(loadingNotice.querySelector('svg.animate-spin')).toBeInTheDocument()
-    expect(within(dropdown).queryByRole('button', { name: /Default model/ })).not.toBeInTheDocument()
+    expect(within(dropdown).queryByRole('option', { name: /Default model/ })).not.toBeInTheDocument()
 
     act(() => {
       useProviderStore.setState({
@@ -2072,7 +2436,7 @@ describe('controlled runtime pickers outside the composer', () => {
     const notice = within(screen.getByTestId('model-selector-dropdown')).getByRole('status')
     expect(notice).toHaveTextContent('agy acp --login')
     expect(notice).toHaveClass('rounded-[var(--radius-control)]')
-    expect(within(screen.getByTestId('model-selector-dropdown')).queryByRole('button', { name: /Default model/ })).not.toBeInTheDocument()
+    expect(within(screen.getByTestId('model-selector-dropdown')).queryByRole('option', { name: /Default model/ })).not.toBeInTheDocument()
   })
 
   it('adapts per-model Antigravity reasoning efforts: 3 levels for Carbon, 0 levels (hidden) for Orchestrator, and clamps xhigh on switch', async () => {
@@ -2118,7 +2482,7 @@ describe('controlled runtime pickers outside the composer', () => {
     // Switching from Neon (xhigh) to Carbon (3 levels) clamps effort to Carbon's default (high)
     await clickByRole('Gemini 4 Neon, Antigravity')
     let dropdown = within(screen.getByTestId('model-selector-dropdown'))
-    const carbonButton = dropdown.getByRole('button', { name: /Gemini 4 Carbon/ })
+    const carbonButton = dropdown.getByRole('option', { name: /Gemini 4 Carbon/ })
     expect(carbonButton).toHaveAttribute('type', 'button')
     fireEvent.click(carbonButton)
     expect(onRuntimeSelectionChange).toHaveBeenLastCalledWith({
@@ -2137,7 +2501,7 @@ describe('controlled runtime pickers outside the composer', () => {
     // Switching to Orchestrator (supportedReasoningEfforts: []) clears effortLevel and hides the effort control
     await clickByRole('Gemini 4 Carbon, Antigravity')
     dropdown = within(screen.getByTestId('model-selector-dropdown'))
-    fireEvent.click(dropdown.getByRole('button', { name: /Orchestrator \(Neon\)/ }))
+    fireEvent.click(dropdown.getByRole('option', { name: /Orchestrator \(Neon\)/ }))
     expect(onRuntimeSelectionChange).toHaveBeenLastCalledWith({
       providerId: 'antigravity-acp',
       modelId: 'gemini-pro-orchestrator-neon',
@@ -2182,7 +2546,7 @@ describe('controlled runtime pickers outside the composer', () => {
 
       // Switch model inside side chat (high is supported by Flash, so effort is preserved)
       await clickByRole('Gemini 4 Neon, Antigravity')
-      fireEvent.click(within(screen.getByTestId('model-selector-dropdown')).getByRole('button', { name: /Gemini 3\.8 Flash/ }))
+      fireEvent.click(within(screen.getByTestId('model-selector-dropdown')).getByRole('option', { name: /Gemini 3\.8 Flash/ }))
       expect(onRuntimeSelectionChange).toHaveBeenLastCalledWith({
         providerId: 'antigravity-acp',
         modelId: 'gemini-3.8-flash',
@@ -2279,15 +2643,15 @@ describe('controlled runtime pickers outside the composer', () => {
     const dropdown = within(screen.getByTestId('model-selector-dropdown'))
 
     await waitFor(() => {
-      expect(dropdown.getByRole('button', { name: /GPT-6\.2 Astra/ })).toBeInTheDocument()
-      expect(dropdown.getByRole('button', { name: /GPT-6\.2 Sol/ })).toBeInTheDocument()
-      expect(dropdown.getByRole('button', { name: /Grok 5 Live/ })).toBeInTheDocument()
+      expect(dropdown.getByRole('option', { name: /GPT-6\.2 Astra/ })).toBeInTheDocument()
+      expect(dropdown.getByRole('option', { name: /GPT-6\.2 Sol/ })).toBeInTheDocument()
+      expect(dropdown.getByRole('option', { name: /Grok 5 Live/ })).toBeInTheDocument()
     })
     expect(catalogSpy).toHaveBeenCalledWith('claude-official')
     expect(catalogSpy).toHaveBeenCalledWith('openai-official')
     expect(catalogSpy).toHaveBeenCalledWith('grok-official')
 
-    fireEvent.click(dropdown.getByRole('button', { name: /GPT-6\.2 Sol/ }))
+    fireEvent.click(dropdown.getByRole('option', { name: /GPT-6\.2 Sol/ }))
     expect(onRuntimeSelectionChange).toHaveBeenLastCalledWith(expect.objectContaining({
       providerId: OPENAI_OFFICIAL_PROVIDER_ID,
       modelId: 'gpt-6.2-sol',
@@ -2351,14 +2715,14 @@ describe('controlled runtime pickers outside the composer', () => {
     const dropdown = within(screen.getByTestId('model-selector-dropdown'))
 
     await waitFor(() => {
-      expect(dropdown.getByRole('button', { name: /Claude Live Preview/ })).toBeInTheDocument()
-      expect(dropdown.getByRole('button', { name: /DeepSeek V5 Live/ })).toBeInTheDocument()
+      expect(dropdown.getByRole('option', { name: /Claude Live Preview/ })).toBeInTheDocument()
+      expect(dropdown.getByRole('option', { name: /DeepSeek V5 Live/ })).toBeInTheDocument()
     })
     expect(catalogSpy).toHaveBeenCalledWith('claude-official')
     expect(catalogSpy).toHaveBeenCalledWith('deepseek-account')
     expect(catalogSpy).toHaveBeenCalledWith('openai-official')
 
-    fireEvent.click(dropdown.getByRole('button', { name: /Opus 5\.5/ }))
+    fireEvent.click(dropdown.getByRole('option', { name: /Opus 5\.5/ }))
     expect(onRuntimeSelectionChange).toHaveBeenLastCalledWith(expect.objectContaining({
       providerId: null,
       modelId: 'claude-opus-5-5',
@@ -2406,8 +2770,8 @@ describe('controlled runtime pickers outside the composer', () => {
     const dropdown = within(screen.getByTestId('model-selector-dropdown'))
 
     await waitFor(() => {
-      expect(dropdown.getByRole('button', { name: /GPT-6\.2-Sol/ })).toBeInTheDocument()
-      expect(dropdown.getByRole('button', { name: /GPT-6\.2 Astra/ })).toBeInTheDocument()
+      expect(dropdown.getByRole('option', { name: /GPT-6\.2-Sol/ })).toBeInTheDocument()
+      expect(dropdown.getByRole('option', { name: /GPT-6\.2 Astra/ })).toBeInTheDocument()
     })
     expect(catalogSpy).toHaveBeenCalledWith('openai-official')
   })
@@ -2455,7 +2819,7 @@ describe('controlled runtime pickers outside the composer', () => {
     await clickByRole(/^GPT-6-Sol, ChatGPT Official$/)
     const dropdown = within(screen.getByTestId('model-selector-dropdown'))
     await waitFor(() => {
-      expect(dropdown.getByRole('button', { name: /GPT-6\.2-Sol/ })).toBeInTheDocument()
+      expect(dropdown.getByRole('option', { name: /GPT-6\.2-Sol/ })).toBeInTheDocument()
     })
     expect(catalogSpy).toHaveBeenCalledTimes(2)
     expect(useProviderStore.getState().officialCatalogs['openai-official']).toEqual(liveModels)
@@ -2517,11 +2881,11 @@ describe('controlled runtime pickers outside the composer', () => {
 
     await clickByRole(/deepseek-chat/i)
     const dropdown = within(screen.getByTestId('model-selector-dropdown'))
-    expect(dropdown.getByRole('button', { name: /Gemini 4 Neon/ })).toBeInTheDocument()
-    expect(dropdown.getByRole('button', { name: /deepseek-chat/ })).toBeInTheDocument()
+    expect(dropdown.getByRole('option', { name: /Gemini 4 Neon/ })).toBeInTheDocument()
+    expect(dropdown.getByRole('option', { name: /deepseek-chat/ })).toBeInTheDocument()
 
     // Select Antigravity model
-    fireEvent.click(dropdown.getByRole('button', { name: /Gemini 4 Neon/ }))
+    fireEvent.click(dropdown.getByRole('option', { name: /Gemini 4 Neon/ }))
     expect(onRuntimeSelectionChange).toHaveBeenLastCalledWith(expect.objectContaining({
       providerId: 'antigravity-acp',
       modelId: 'gemini-4-neon',
@@ -2530,7 +2894,146 @@ describe('controlled runtime pickers outside the composer', () => {
     // Reopen while still unlocked: DeepSeek remains selectable so user can switch back before sending
     await clickByRole(/Gemini 4 Neon/)
     const reopened = within(screen.getByTestId('model-selector-dropdown'))
-    expect(reopened.getByRole('button', { name: /deepseek-chat/ })).toBeInTheDocument()
-    expect(reopened.getByRole('button', { name: /Gemini 4 Neon/ })).toBeInTheDocument()
+    expect(reopened.getByRole('option', { name: /deepseek-chat/ })).toBeInTheDocument()
+    expect(reopened.getByRole('option', { name: /Gemini 4 Neon/ })).toBeInTheDocument()
+  })
+
+  it('collapses multiple Antigravity Orchestrator presets into one row and switches presets from the right-hand segmented pill', async () => {
+    localStorage.removeItem('cc-haha-antigravity-last-selection')
+    useSettingsStore.setState({ locale: 'en', effortLevel: 'high' })
+    useProviderStore.setState({
+      hasLoadedProviders: true,
+      antigravityDiscovering: false,
+      antigravity: {
+        id: 'antigravity-acp',
+        kind: 'acp',
+        status: 'ready',
+        models: [
+          { id: 'gemini-4-neon', name: 'Gemini 4 Neon', supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh'], defaultReasoningEffort: 'high' },
+          { id: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)', supportedReasoningEfforts: [] },
+          { id: 'gemini-pro-orchestrator', name: 'Orchestrator (Carbon)', supportedReasoningEfforts: [] },
+          { id: 'gemini-pro-orchestrator-argon', name: 'Orchestrator (Argon)', supportedReasoningEfforts: [] },
+          { id: 'claude-opus-5-5', name: 'Claude Opus 5.5', supportedReasoningEfforts: ['low', 'medium', 'high'], defaultReasoningEffort: 'high' },
+        ],
+        currentModelId: 'gemini-4-neon',
+        currentEffortLevel: 'high',
+      },
+    })
+    useSessionRuntimeStore.getState().setSelection('ag-orchestrator-group', {
+      providerId: 'antigravity-acp',
+      modelId: 'gemini-4-neon',
+      effortLevel: 'high',
+    })
+
+    const onRuntimeSelectionChange = vi.fn()
+    render(
+      <ModelSelector
+        runtimeKey="ag-orchestrator-group"
+        lockedProviderId="antigravity-acp"
+        onRuntimeSelectionChange={onRuntimeSelectionChange}
+      />,
+    )
+
+    // Dropdown collapses all 3 Orchestrator presets into a single row showing the default variant
+    await clickByRole('Gemini 4 Neon, Antigravity')
+    let dropdown = within(screen.getByTestId('model-selector-dropdown'))
+    expect(dropdown.getAllByTestId('antigravity-orchestrator-option')).toHaveLength(1)
+    expect(dropdown.queryByRole('option', { name: /Orchestrator \(Neon\)/ })).not.toBeInTheDocument()
+    expect(dropdown.queryByRole('option', { name: /Orchestrator \(Carbon\)/ })).not.toBeInTheDocument()
+    expect(dropdown.queryByRole('option', { name: /Orchestrator \(Argon\)/ })).not.toBeInTheDocument()
+    expect(dropdown.getByTestId('antigravity-orchestrator-option')).toHaveTextContent('Orchestrator')
+    expect(dropdown.getByTestId('antigravity-orchestrator-option')).toHaveTextContent('Neon')
+
+    // Keyboard navigation steps across the single collapsed Orchestrator row without phantom stops
+    const searchInput = dropdown.getByPlaceholderText('Search models')
+    fireEvent.keyDown(searchInput, { key: 'ArrowDown' }) // Gemini 4 Neon
+    fireEvent.keyDown(searchInput, { key: 'ArrowDown' }) // Collapsed Orchestrator
+    expect(searchInput.getAttribute('aria-activedescendant')).toBe(
+      dropdown.getByTestId('antigravity-orchestrator-option').id,
+    )
+    fireEvent.keyDown(searchInput, { key: 'ArrowDown' }) // Claude Opus 5.5 (not a hidden Carbon/Argon row)
+    expect(searchInput.getAttribute('aria-activedescendant')).toBe(
+      dropdown.getByRole('option', { name: /Claude Opus 5\.5/ }).id,
+    )
+    fireEvent.keyDown(searchInput, { key: 'ArrowUp' }) // Back to collapsed Orchestrator
+    fireEvent.keyDown(searchInput, { key: 'Enter' })
+    expect(onRuntimeSelectionChange).toHaveBeenLastCalledWith({
+      providerId: 'antigravity-acp',
+      modelId: 'gemini-pro-orchestrator-neon',
+    })
+
+    // Trigger renders [ Orchestrator | Neon ] with no reasoning effort control
+    expect(screen.getByRole('button', { name: 'Orchestrator, Antigravity' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /Effort:/ })).not.toBeInTheDocument()
+    const presetTrigger = screen.getByTestId('antigravity-orchestrator-preset-trigger')
+    expect(presetTrigger).toHaveTextContent('Neon')
+
+    // Clicking the right-hand pill opens the segmented popover with Neon / Carbon / Argon
+    fireEvent.click(presetTrigger)
+    const presetPopover = within(screen.getByTestId('reasoning-effort-popover'))
+    expect(presetPopover.getAllByTestId('reasoning-effort-stop').map((el) => el.textContent)).toEqual([
+      'Neon', 'Carbon', 'Argon',
+    ])
+
+    // ArrowRight switches from Neon to Carbon (gemini-pro-orchestrator) cleanly
+    fireEvent.keyDown(presetPopover.getByRole('slider'), { key: 'ArrowRight' })
+    expect(onRuntimeSelectionChange).toHaveBeenLastCalledWith({
+      providerId: 'antigravity-acp',
+      modelId: 'gemini-pro-orchestrator',
+    })
+    expect(screen.getByTestId('antigravity-orchestrator-preset-trigger')).toHaveTextContent('Carbon')
+
+    // Switching to a single model and reopening remembers Carbon on the collapsed Orchestrator row
+    await clickByRole('Orchestrator, Antigravity')
+    dropdown = within(screen.getByTestId('model-selector-dropdown'))
+    fireEvent.click(dropdown.getByRole('option', { name: /Gemini 4 Neon/ }))
+    await clickByRole('Gemini 4 Neon, Antigravity')
+    dropdown = within(screen.getByTestId('model-selector-dropdown'))
+    expect(dropdown.getByTestId('antigravity-orchestrator-option')).toHaveTextContent('Carbon')
+    fireEvent.click(dropdown.getByTestId('antigravity-orchestrator-option'))
+    expect(onRuntimeSelectionChange).toHaveBeenLastCalledWith({
+      providerId: 'antigravity-acp',
+      modelId: 'gemini-pro-orchestrator',
+    })
+
+    // Searching a specific variant surfaces it directly for 1-click selection
+    await clickByRole('Orchestrator, Antigravity')
+    dropdown = within(screen.getByTestId('model-selector-dropdown'))
+    fireEvent.change(dropdown.getByPlaceholderText('Search models'), { target: { value: 'argon' } })
+    fireEvent.click(dropdown.getByRole('option', { name: /Orchestrator \(Argon\)/ }))
+    expect(onRuntimeSelectionChange).toHaveBeenLastCalledWith({
+      providerId: 'antigravity-acp',
+      modelId: 'gemini-pro-orchestrator-argon',
+    })
+    localStorage.removeItem('cc-haha-antigravity-last-selection')
+  })
+
+  it('does not flash a reasoning effort pill for an undiscovered Antigravity Orchestrator selection', () => {
+    useSettingsStore.setState({ locale: 'en', effortLevel: 'high' })
+    useProviderStore.setState({
+      hasLoadedProviders: true,
+      antigravityDiscovering: true,
+      antigravity: {
+        id: 'antigravity-acp',
+        kind: 'acp',
+        status: 'unchecked',
+        models: [],
+      },
+    })
+    useSessionRuntimeStore.getState().setSelection('ag-orchestrator-fallback', {
+      providerId: 'antigravity-acp',
+      modelId: 'gemini-pro-orchestrator-neon',
+    })
+
+    render(
+      <ModelSelector
+        runtimeKey="ag-orchestrator-fallback"
+        lockedProviderId="antigravity-acp"
+      />,
+    )
+
+    expect(screen.getByRole('button', { name: 'Orchestrator (Neon), Antigravity' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /Low|Medium|High|X-High/ })).not.toBeInTheDocument()
+    expect(screen.queryByTestId('antigravity-orchestrator-preset-trigger')).not.toBeInTheDocument()
   })
 })

@@ -1,6 +1,6 @@
 import { SessionScheduleMark } from '@/components/tasks/SessionScheduleMark'
 import { useCallback, useId, useState, type FormEvent, type ReactNode } from 'react'
-import { ChevronRight, PencilLine, Trash2 } from 'lucide-react'
+import { ChevronRight, PencilLine, Pin, PinOff, Trash2 } from 'lucide-react'
 import { useTranslation, type TranslationKey } from '../../i18n'
 import { Button } from '@/components/ui/Button'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
@@ -20,6 +20,7 @@ import type { MobileSessionGroup, MobileSessionGroupId } from './mobileSessionGr
 
 const GROUP_LABEL_KEYS: Record<MobileSessionGroupId, TranslationKey> = {
   attention: 'mobile.group.attention',
+  pinned: 'sidebar.taskGroup.pinned',
   running: 'sidebar.taskGroup.running',
   today: 'sidebar.taskGroup.today',
   yesterday: 'sidebar.taskGroup.yesterday',
@@ -28,16 +29,21 @@ const GROUP_LABEL_KEYS: Record<MobileSessionGroupId, TranslationKey> = {
   earlier: 'sidebar.taskGroup.earlier',
 }
 
+const EMPTY_PINNED_IDS: ReadonlySet<string> = new Set()
+
 type Props = {
   groups: MobileSessionGroup[]
   runningIds: ReadonlySet<string>
   attentionIds: ReadonlySet<string>
+  pinnedIds?: ReadonlySet<string>
   /** Surface ground the list sits on so sticky group headers blend cleanly. */
   surface?: 'home' | 'pane'
   /** Highlighted row, for the tablet pane where the open session sits beside the list. */
   selectedSessionId?: string | null
   workspaceLabelFor: (session: SessionListItem) => string
   onOpen: (session: SessionListItem) => void
+  onTogglePin?: (sessionId: string) => void
+  onSessionDeleted?: (sessionId: string) => void
 }
 
 /**
@@ -49,10 +55,13 @@ export function MobileSessionList({
   groups,
   runningIds,
   attentionIds,
+  pinnedIds = EMPTY_PINNED_IDS,
   surface = 'home',
   selectedSessionId = null,
   workspaceLabelFor,
   onOpen,
+  onTogglePin,
+  onSessionDeleted,
 }: Props) {
   const t = useTranslation()
   const [actionSession, setActionSession] = useState<SessionListItem | null>(null)
@@ -97,6 +106,7 @@ export function MobileSessionList({
       addToast({ type: 'error', message: t('mobile.session.deleteFailed') })
       return
     }
+    onSessionDeleted?.(sessionId)
     useChatStore.getState().disconnectSession(sessionId)
     releaseWorkspaceSession(sessionId)
     useTabStore.getState().closeTab(sessionId)
@@ -130,6 +140,7 @@ export function MobileSessionList({
                     session={session}
                     running={runningIds.has(session.id)}
                     waiting={attentionIds.has(session.id)}
+                    pinned={group.id === 'pinned' || pinnedIds.has(session.id)}
                     selected={session.id === selectedSessionId}
                     workspaceLabel={workspaceLabelFor(session)}
                     hintId={rowHintId}
@@ -152,6 +163,20 @@ export function MobileSessionList({
         testId="mobile-session-actions"
       >
         <div className="flex flex-col p-2" role="menu">
+          {onTogglePin && actionSession ? (
+            <SheetAction
+              icon={pinnedIds.has(actionSession.id)
+                ? <PinOff size={18} strokeWidth={1.75} aria-hidden="true" />
+                : <Pin size={18} strokeWidth={1.75} aria-hidden="true" />}
+              onClick={() => {
+                const targetId = actionSession.id
+                setActionSession(null)
+                onTogglePin(targetId)
+              }}
+            >
+              {t(pinnedIds.has(actionSession.id) ? 'sidebar.unpinSession' : 'sidebar.pinSession')}
+            </SheetAction>
+          ) : null}
           <SheetAction icon={<PencilLine size={18} strokeWidth={1.75} aria-hidden="true" />} onClick={startRename}>
             {t('common.rename')}
           </SheetAction>
@@ -212,6 +237,7 @@ function MobileSessionRow({
   session,
   running,
   waiting,
+  pinned = false,
   selected,
   workspaceLabel,
   hintId,
@@ -221,6 +247,7 @@ function MobileSessionRow({
   session: SessionListItem
   running: boolean
   waiting: boolean
+  pinned?: boolean
   selected: boolean
   workspaceLabel: string
   hintId: string
@@ -263,6 +290,15 @@ function MobileSessionRow({
           {[workspaceLabel, relativeTime].filter(Boolean).join(' · ')}
         </span>
       </span>
+      {pinned ? (
+        <span
+          data-testid="mobile-pinned-badge"
+          title={t('sidebar.pinnedSessions')}
+          className="inline-flex shrink-0 items-center text-[var(--color-text-tertiary)]"
+        >
+          <Pin size={13} strokeWidth={1.75} aria-hidden="true" />
+        </span>
+      ) : null}
       <SessionScheduleMark sessionId={session.id} />
       <ChevronRight size={16} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-tertiary)]" />
     </button>

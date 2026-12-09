@@ -88,7 +88,7 @@ function runCase(body: string) {
   }
 }
 
-test('address notifications left in the notification center are applied at launch, newest last, and cleared', () => {
+test('address notifications left in the notification center apply only the newest valid one and clear older valid ones', () => {
   runCase(`
     presented = [
       hostUrl('newer', NEWER, undefined, 2000),
@@ -97,9 +97,40 @@ test('address notifications left in the notification center are applied at launc
       { date: 500, request: { identifier: 'chat', content: { data: { hostId: 'desk', sessionId: 's', eventType: 'completed' } }, trigger: { type: 'push' } } },
     ]
     await render()
-    assert.deepEqual(relocated, [['desk', NEW], ['desk', NEWER]])
-    // A forged one is left alone (and never applied); chat notifications are not touched.
-    assert.deepEqual(dismissed, ['new', 'newer'])
+    assert.deepEqual(relocated, [['desk', NEWER]])
+    // A forged one is left alone (and never applied or poisons the date watermark); chat notifications are not touched.
+    assert.deepEqual(dismissed, ['newer', 'new'])
+    assert.deepEqual(pushed, [])
+  `)
+})
+
+test('tapping the newest address notification is not overwritten by older ones still in the notification center', () => {
+  runCase(`
+    const NEWEST = 'https://newest-tunnel.trycloudflare.com'
+    // iOS removes the tapped newest notification while leaving older ones in Notification Center.
+    presented = [
+      hostUrl('older-1', NEW, undefined, 1000),
+      hostUrl('older-2', NEWER, undefined, 2000),
+    ]
+    lastResponse = tap(hostUrl('newest', NEWEST, undefined, 3000))
+    await render()
+    assert.deepEqual(relocated, [['desk', NEWEST]])
+    assert.deepEqual(dismissed, ['newest', 'older-2', 'older-1'])
+    assert.deepEqual(pushed, [])
+  `)
+})
+
+test('tapping an older address notification still converges to a newer one waiting in the notification center', () => {
+  runCase(`
+    const NEWEST = 'https://newest-tunnel.trycloudflare.com'
+    presented = [
+      hostUrl('older-2', NEWER, undefined, 2000),
+      hostUrl('newest', NEWEST, undefined, 3000),
+    ]
+    lastResponse = tap(hostUrl('older-1', NEW, undefined, 1000))
+    await render()
+    assert.deepEqual(relocated, [['desk', NEW], ['desk', NEWEST]])
+    assert.deepEqual(dismissed, ['older-1', 'newest', 'older-2'])
     assert.deepEqual(pushed, [])
   `)
 })

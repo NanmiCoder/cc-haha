@@ -8,6 +8,9 @@ import { diffLines } from 'diff'
 import type { MessageEntry } from './sessionService.js'
 import type { FileHistorySnapshot } from '../../utils/fileHistory.js'
 import { getClaudeConfigHomeDir } from '../../utils/envUtils.js'
+import { expandTilde } from '../../utils/permissions/pathValidation.js'
+import { resolveRelocatedAttachmentPath } from '../../utils/storageRelocations.js'
+import { isAllowedFilesystemPath } from '../api/filesystem.js'
 import { isWithinRegisteredFilesystemRoot } from './filesystemAccessRoots.js'
 import {
   changedWorkspaceWatchEntries,
@@ -27,8 +30,11 @@ import {
   type WorkspaceDocumentFormat,
   type WorkspaceDocumentPreviewType,
 } from './workspaceDocumentPreview.js'
+import { issueWorkspaceMediaGrant } from './workspaceMediaGrant.js'
 
 const MAX_PREVIEW_BYTES = 1024 * 1024
+const MAX_IMAGE_PREVIEW_BYTES = 20 * 1024 * 1024
+const MAX_VIDEO_PREVIEW_BYTES = 2 * 1024 * 1024 * 1024
 export const MAX_WORKSPACE_DOWNLOAD_BYTES = 20 * 1024 * 1024
 const MAX_UNTRACKED_STAT_BYTES = 256 * 1024
 const MAX_UNTRACKED_STAT_CONCURRENCY = 16
@@ -114,12 +120,53 @@ const LANGUAGE_MAP: Record<string, string> = {
 const IMAGE_MIME_BY_EXTENSION: Record<string, string> = {
   apng: 'image/apng',
   avif: 'image/avif',
+  bmp: 'image/bmp',
   gif: 'image/gif',
+  ico: 'image/x-icon',
   jpeg: 'image/jpeg',
   jpg: 'image/jpeg',
   png: 'image/png',
   svg: 'image/svg+xml',
   webp: 'image/webp',
+}
+
+/**
+ * Video formats the workspace streams via HTTP byte-range routes (`/preview-fs`
+ * or `/local-file`) rather than buffering into JSON. Mirrors
+ * `WORKSPACE_VIDEO_EXTENSIONS` on the desktop and `CONTENT_TYPES` in `previewFs.ts`.
+ */
+const VIDEO_MIME_BY_EXTENSION: Record<string, string> = {
+  mp4: 'video/mp4',
+  webm: 'video/webm',
+  mov: 'video/quicktime',
+  m4v: 'video/x-m4v',
+}
+
+/**
+ * Audio formats the workspace streams via HTTP byte-range routes (`/preview-fs`
+ * or `/local-file`). Mirrors `WORKSPACE_AUDIO_EXTENSIONS` on the desktop and
+ * `CONTENT_TYPES` in `previewFs.ts`.
+ */
+const AUDIO_MIME_BY_EXTENSION: Record<string, string> = {
+  mp3: 'audio/mpeg',
+  wav: 'audio/wav',
+  m4a: 'audio/mp4',
+  ogg: 'audio/ogg',
+  flac: 'audio/flac',
+  aac: 'audio/aac',
+  opus: 'audio/ogg',
+}
+
+export function workspaceImageExtensions(): string[] {
+  return Object.keys(IMAGE_MIME_BY_EXTENSION)
+}
+
+export function workspaceVideoExtensions(): string[] {
+  return Object.keys(VIDEO_MIME_BY_EXTENSION)
+}
+
+export function workspaceAudioExtensions(): string[] {
+  return Object.keys(AUDIO_MIME_BY_EXTENSION)
 }
 
 export type WorkspaceFileStatus =
@@ -164,8 +211,9 @@ export type WorkspaceReadFileResult = {
    * `text` and `image` carry their payload in this response. A document type
    * (`pdf`, `docx`, `xlsx`) carries metadata only — the bytes come from the `raw`
    * route, so a watcher-triggered reload never re-ships a large file as JSON.
+   * `video` and `audio` carry metadata only and stream via HTTP byte-range routes.
    */
-  previewType?: 'text' | 'image' | WorkspaceDocumentPreviewType
+  previewType?: 'text' | 'image' | 'video' | 'audio' | WorkspaceDocumentPreviewType
   content?: string
   dataUrl?: string
   mimeType?: string
@@ -173,8 +221,10 @@ export type WorkspaceReadFileResult = {
   size: number
   truncated?: boolean
   readBytes?: number
-  /** Document types only: changes whenever the bytes may have changed. */
+  /** Document/media types only: changes whenever the bytes may have changed. */
   version?: string
+  /** Video/audio only: short-lived single-file grant for HTTP byte-range streaming. */
+  mediaToken?: string
   error?: string
 }
 
@@ -589,7 +639,9 @@ export class WorkspaceService {
     sessionId: string,
     filePath: string,
   ): Promise<WorkspaceReadFileResult> {
-    const resolvedPath = await this.resolveWorkspacePath(sessionId, filePath)
+    const resolvedPath = await this.resolveWorkspacePath(sessionId, filePath, {
+      allowAllowedLocalMedia: true,
+    })
 
     const stat = await this.safeStat(resolvedPath.absolutePath)
     if (stat.kind === 'error') {
@@ -627,6 +679,62 @@ export class WorkspaceService {
         language: documentFormat.previewType,
         size: stat.stat.size,
         version: workspaceFileVersion(stat.stat),
+      }
+    }
+
+    // Videos and audio stream via byte-range HTTP routes instead of buffering into JSON.
+    const videoMimeType = this.detectVideoMimeType(resolvedPath.absolutePath)
+    if (videoMimeType) {
+      const tooLarge = stat.stat.size > MAX_VIDEO_PREVIEW_BYTES
+      const isOutsideWorkDir = this.isRootedRequestPath(resolvedPath.relativePath)
+      return {
+        state: tooLarge ? 'too_large' : 'ok',
+        path: resolvedPath.relativePath,
+        previewType: 'video',
+        mimeType: videoMimeType,
+        language: 'video',
+        size: stat.stat.size,
+        version: workspaceFileVersion(stat.stat),
+        ...(tooLarge ? {} : {
+          mediaToken: issueWorkspaceMediaGrant({
+            route: isOutsideWorkDir ? 'local-file' : 'preview-fs',
+            canonicalPath: resolvedPath.canonicalTargetPath,
+            ...(isOutsideWorkDir ? {} : { sessionId }),
+          }),
+        }),
+      }
+    }
+
+    const audioMimeType = this.detectAudioMimeType(resolvedPath.absolutePath)
+    if (audioMimeType) {
+      const tooLarge = stat.stat.size > MAX_VIDEO_PREVIEW_BYTES
+      const isOutsideWorkDir = this.isRootedRequestPath(resolvedPath.relativePath)
+      return {
+        state: tooLarge ? 'too_large' : 'ok',
+        path: resolvedPath.relativePath,
+        previewType: 'audio',
+        mimeType: audioMimeType,
+        language: 'audio',
+        size: stat.stat.size,
+        version: workspaceFileVersion(stat.stat),
+        ...(tooLarge ? {} : {
+          mediaToken: issueWorkspaceMediaGrant({
+            route: isOutsideWorkDir ? 'local-file' : 'preview-fs',
+            canonicalPath: resolvedPath.canonicalTargetPath,
+            ...(isOutsideWorkDir ? {} : { sessionId }),
+          }),
+        }),
+      }
+    }
+
+    if (imageMimeType && stat.stat.size > MAX_IMAGE_PREVIEW_BYTES) {
+      return {
+        state: 'too_large',
+        path: resolvedPath.relativePath,
+        previewType: 'image',
+        mimeType: imageMimeType,
+        language: 'image',
+        size: stat.stat.size,
       }
     }
 
@@ -786,7 +894,7 @@ export class WorkspaceService {
       return {
         bytes: Buffer.concat(chunks, total),
         name,
-        mimeType: documentFormatForPath(name)?.mimeType ?? this.detectImageMimeType(name) ??
+        mimeType: documentFormatForPath(name)?.mimeType ?? this.detectImageMimeType(name) ?? this.detectVideoMimeType(name) ?? this.detectAudioMimeType(name) ??
           (path.extname(name).toLowerCase() === '.txt' ? 'text/plain' : 'application/octet-stream'),
       }
     } finally {
@@ -971,7 +1079,9 @@ export class WorkspaceService {
     }
     return Promise.all(filePaths.map(async (filePath): Promise<WorkspaceFileStat> => {
       try {
-        const resolvedPath = await this.resolveWorkspacePathIn(root, filePath)
+        const resolvedPath = await this.resolveWorkspacePathIn(root, filePath, {
+          allowAllowedLocalMedia: true,
+        })
         const stat = await this.safeStat(resolvedPath.absolutePath)
         if (stat.kind === 'error') return { path: filePath, state: 'unavailable' }
         if (stat.kind === 'missing' || !stat.stat.isFile()) return { path: filePath, state: 'missing' }
@@ -1588,8 +1698,9 @@ export class WorkspaceService {
   private async resolveWorkspacePath(
     sessionId: string,
     requestedPath: string,
+    options?: { allowAllowedLocalMedia?: boolean },
   ): Promise<WorkspacePathResolution> {
-    return this.resolveWorkspacePathIn(await this.resolveWorkspaceRoot(sessionId), requestedPath)
+    return this.resolveWorkspacePathIn(await this.resolveWorkspaceRoot(sessionId), requestedPath, options)
   }
 
   /** The session's workdir and its canonical root — the same for every path a request names. */
@@ -1608,16 +1719,34 @@ export class WorkspaceService {
   private async resolveWorkspacePathIn(
     { workDir, ...workspaceRoot }: ResolvedWorkspaceRoot,
     requestedPath: string,
+    options?: { allowAllowedLocalMedia?: boolean },
   ): Promise<WorkspacePathResolution> {
-    const requestedAbsolutePath = path.resolve(workDir, requestedPath || '.')
+    const isTildePath = this.isTildeRequestPath(requestedPath)
+    const requestedAbsolutePath = isTildePath
+      ? resolveRelocatedAttachmentPath(path.resolve(normalizeDriveRootPathForPlatform(expandTilde(requestedPath))))
+      : path.resolve(workDir, requestedPath || '.')
     if (!this.isWithinRoot(requestedAbsolutePath, workDir)) {
       // Files this session changed outside its workdir (the user pointed the
       // model at an absolute path elsewhere, possibly another drive) are
       // registered as access roots when the turn checkpoint is built. Preview
       // those by absolute path — they have no workspace-relative form — instead
       // of rejecting them as out-of-sandbox.
-      if (this.isAbsoluteRequestPath(requestedPath) && isWithinRegisteredFilesystemRoot(requestedAbsolutePath)) {
+      if (this.isRootedRequestPath(requestedPath) && isWithinRegisteredFilesystemRoot(requestedAbsolutePath)) {
         return this.resolveOutsideWorkspacePath(requestedAbsolutePath, requestedPath)
+      }
+      // Shell-generated media (ffmpeg / Remotion / screenshots saved under
+      // $HOME or /tmp) never go through the file-edit checkpoint that registers
+      // access roots, yet `/local-file/` and `/api/filesystem/file` already
+      // serve them. Allow read-only media preview & stat for rooted local media
+      // paths inside `isAllowedFilesystemPath`, while keeping text/code/config
+      // and relative traversals strictly confined to the workspace.
+      if (
+        options?.allowAllowedLocalMedia
+        && this.isRootedRequestPath(requestedPath)
+        && this.isLocalMediaPreviewPath(requestedAbsolutePath)
+        && isAllowedFilesystemPath(requestedAbsolutePath)
+      ) {
+        return this.resolveAllowedOutsideMediaPath(requestedAbsolutePath, requestedPath)
       }
       throw new Error(`Path is outside workspace: ${requestedPath}`)
     }
@@ -1686,9 +1815,9 @@ export class WorkspaceService {
     absolutePath: string,
     requestedPath: string,
   ): Promise<WorkspacePathResolution> {
-    let canonicalTargetPath = absolutePath
+    let canonicalTargetPath = normalizeDriveRootPathForPlatform(absolutePath)
     try {
-      canonicalTargetPath = await fs.realpath(absolutePath)
+      canonicalTargetPath = normalizeDriveRootPathForPlatform(await fs.realpath(absolutePath))
     } catch {
       // File may not exist yet, or realpath is unavailable — keep the raw path.
     }
@@ -1699,6 +1828,53 @@ export class WorkspaceService {
       canonicalWorkspaceRoot: path.dirname(canonicalTargetPath),
       canonicalTargetPath,
       relativePath: this.normalizeRequestedPath(requestedPath),
+    }
+  }
+
+  private async resolveAllowedOutsideMediaPath(
+    absolutePath: string,
+    requestedPath: string,
+  ): Promise<WorkspacePathResolution> {
+    const canonicalTargetPath = await this.resolveCanonicalPathAllowingMissingTail(absolutePath)
+    if (
+      !isAllowedFilesystemPath(canonicalTargetPath)
+      || !this.isLocalMediaPreviewPath(canonicalTargetPath)
+      || isProtectedDownloadPath(absolutePath)
+      || isProtectedDownloadPath(canonicalTargetPath)
+    ) {
+      throw new Error(`Path is outside workspace: ${requestedPath}`)
+    }
+    return {
+      absolutePath,
+      requestedPath,
+      workspaceRoot: path.dirname(absolutePath),
+      canonicalWorkspaceRoot: path.dirname(canonicalTargetPath),
+      canonicalTargetPath,
+      relativePath: this.normalizeRequestedPath(requestedPath),
+    }
+  }
+
+  private async resolveCanonicalPathAllowingMissingTail(absolutePath: string): Promise<string> {
+    let probePath = absolutePath
+    const missingSuffix: string[] = []
+
+    for (;;) {
+      try {
+        const canonicalBase = await fs.realpath(probePath)
+        return normalizeDriveRootPathForPlatform(path.resolve(canonicalBase, ...missingSuffix))
+      } catch (error) {
+        const err = error as NodeJS.ErrnoException
+        if (err.code === 'ENOENT' || err.code === 'ENOTDIR') {
+          missingSuffix.unshift(path.basename(probePath))
+          const parentPath = path.dirname(probePath)
+          if (parentPath === probePath) {
+            return normalizeDriveRootPathForPlatform(absolutePath)
+          }
+          probePath = parentPath
+          continue
+        }
+        throw error
+      }
     }
   }
 
@@ -1783,6 +1959,22 @@ export class WorkspaceService {
     return pathApi.isAbsolute(normalizeDriveRootPathForPlatform(requestedPath))
   }
 
+  private isTildeRequestPath(requestedPath: string): boolean {
+    return requestedPath === '~' || requestedPath.startsWith('~/') || requestedPath.startsWith('~\\')
+  }
+
+  private isRootedRequestPath(requestedPath: string): boolean {
+    return this.isTildeRequestPath(requestedPath) || this.isAbsoluteRequestPath(requestedPath)
+  }
+
+  private isLocalMediaPreviewPath(filePath: string): boolean {
+    return Boolean(
+      this.detectVideoMimeType(filePath)
+      || this.detectAudioMimeType(filePath)
+      || this.detectImageMimeType(filePath),
+    )
+  }
+
   private normalizeRelativePath(filePath: string): string {
     if (!filePath || filePath === '.') return ''
     return filePath.split(path.sep).join('/')
@@ -1859,6 +2051,16 @@ export class WorkspaceService {
   private detectImageMimeType(filePath: string): string | null {
     const ext = path.extname(filePath).slice(1).toLowerCase()
     return IMAGE_MIME_BY_EXTENSION[ext] ?? null
+  }
+
+  private detectVideoMimeType(filePath: string): string | null {
+    const ext = path.extname(filePath).slice(1).toLowerCase()
+    return VIDEO_MIME_BY_EXTENSION[ext] ?? null
+  }
+
+  private detectAudioMimeType(filePath: string): string | null {
+    const ext = path.extname(filePath).slice(1).toLowerCase()
+    return AUDIO_MIME_BY_EXTENSION[ext] ?? null
   }
 
   private async safeStat(targetPath: string): Promise<WorkspaceStatResult> {

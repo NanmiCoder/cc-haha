@@ -54,9 +54,15 @@ export function matchRuntimeCrashExitCode(text: string): string | null {
 
 type StartupErrorViewProps = {
   error: string
+  onRetry?: () => void
+  onSwitchBackToLocal?: () => Promise<void> | void
 }
 
-export function StartupErrorView({ error }: StartupErrorViewProps) {
+export function StartupErrorView({
+  error,
+  onRetry,
+  onSwitchBackToLocal,
+}: StartupErrorViewProps) {
   const t = useTranslation()
   const { message, logs, diagnostics } = useMemo(() => splitStartupError(error), [error])
   // After a startup timeout the host keeps the sidecar running; Retry resumes
@@ -64,9 +70,16 @@ export function StartupErrorView({ error }: StartupErrorViewProps) {
   const stillStarting = isRetainedSidecarStartupTimeout(message)
   const crashExitCode = useMemo(() => matchRuntimeCrashExitCode(error), [error])
   const [copied, setCopied] = useState(false)
+  const [switchError, setSwitchError] = useState<string | null>(null)
   const activeMode = useServerConnectionStore((s) => s.activeMode)
+  const activeProfileId = useServerConnectionStore((s) => s.activeProfileId)
+  const profiles = useServerConnectionStore((s) => s.profiles)
   const switching = useServerConnectionStore((s) => s.switching)
   const showSwitchBackToLocal = isDesktopRuntime() && activeMode === 'remote'
+  const activeRemoteProfile = useMemo(
+    () => (showSwitchBackToLocal ? profiles.find((entry) => entry.id === activeProfileId) ?? null : null),
+    [activeProfileId, profiles, showSwitchBackToLocal],
+  )
 
   const handleCopy = async () => {
     const ok = await copyTextToClipboard(diagnostics)
@@ -74,6 +87,19 @@ export function StartupErrorView({ error }: StartupErrorViewProps) {
 
     setCopied(true)
     window.setTimeout(() => setCopied(false), 1600)
+  }
+
+  const handleSwitchBackToLocal = async () => {
+    setSwitchError(null)
+    try {
+      if (onSwitchBackToLocal) {
+        await onSwitchBackToLocal()
+      } else {
+        await useServerConnectionStore.getState().requestSwitchProfile(LOCAL_SERVER_PROFILE_ID)
+      }
+    } catch (err) {
+      setSwitchError(err instanceof Error ? err.message : String(err))
+    }
   }
 
   return (
@@ -89,11 +115,22 @@ export function StartupErrorView({ error }: StartupErrorViewProps) {
         <div className="flex flex-col gap-4">
           <div>
             <h1 className="text-[22px] font-semibold tracking-tight text-[var(--color-text-primary)]">
-              {t(stillStarting ? 'app.serverStillStarting' : 'app.serverFailed')}
+              {showSwitchBackToLocal
+                ? activeRemoteProfile?.name
+                  ? t('app.remoteServerFailedNamed', { name: activeRemoteProfile.name })
+                  : t('app.remoteServerFailed')
+                : t(stillStarting ? 'app.serverStillStarting' : 'app.serverFailed')}
             </h1>
             <p className="mt-1.5 text-[13px] leading-6 text-[var(--color-text-tertiary)]">
-              {t(stillStarting ? 'app.serverStillStartingHint' : 'app.serverFailedHint')}
+              {showSwitchBackToLocal
+                ? t('app.remoteServerFailedHint')
+                : t(stillStarting ? 'app.serverStillStartingHint' : 'app.serverFailedHint')}
             </p>
+            {showSwitchBackToLocal && activeRemoteProfile?.baseUrl ? (
+              <p className="mt-1 font-mono text-[12px] text-[var(--color-text-tertiary)]">
+                {activeRemoteProfile.baseUrl}
+              </p>
+            ) : null}
           </div>
 
           <Card radius="md" surface="none" padding="sm" className="bg-[var(--color-code-bg)]">
@@ -133,7 +170,7 @@ export function StartupErrorView({ error }: StartupErrorViewProps) {
                 size="sm"
                 loading={switching}
                 icon={<Monitor size={14} strokeWidth={1.75} aria-hidden="true" />}
-                onClick={() => void useServerConnectionStore.getState().requestSwitchProfile(LOCAL_SERVER_PROFILE_ID)}
+                onClick={() => void handleSwitchBackToLocal()}
               >
                 {t('serverConnection.switchBackToLocal')}
               </Button>
@@ -152,13 +189,19 @@ export function StartupErrorView({ error }: StartupErrorViewProps) {
               variant="ghost"
               size="sm"
               icon={<RefreshCw size={14} strokeWidth={1.75} aria-hidden="true" />}
-              onClick={() => window.location.reload()}
+              onClick={() => (onRetry ? onRetry() : window.location.reload())}
             >
               {t('common.retry')}
             </Button>
           </div>
 
-          <DoctorPanel compact />
+          {switchError ? (
+            <p role="alert" className="text-[12px] text-[var(--color-error)]">
+              {switchError}
+            </p>
+          ) : null}
+
+          {!showSwitchBackToLocal ? <DoctorPanel compact /> : null}
         </div>
       </Card>
     </div>

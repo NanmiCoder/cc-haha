@@ -78,10 +78,21 @@ Look up the error or symptom you see below. For local desktop installation, blan
 
 ## Common Deployment & Remote Feature Pitfalls
 
-### 1. Slow GitHub, npm, or Docker pulls in Mainland China
+### 1. Slow GitHub, npm, or Docker pulls in Mainland China, or `curl: (22) ... 502`
 
-- **One-line installer**: pass `--cn` for China mirrors, and optionally set `CC_HAHA_REPO_URL=<git-mirror>` before running.
-- **Docker**: add your cloud provider's registry mirror in `/etc/docker/daemon.json` and run `sudo systemctl restart docker`.
+- **`curl: (22) The requested URL returned error: 502`**: Usually caused by a stale local proxy in the server's shell profile (for example `/etc/profile.d/proxy.sh` setting `http_proxy=http://127.0.0.1:8080` whose upstream is down). Run `env | grep -i proxy` and clear stale proxy variables before retrying:
+  ```bash
+  unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
+  ```
+- **One-line installer**: pass `--cn` (downloads both Bun runtime and npm packages from `registry.npmmirror.com`). If `raw.githubusercontent.com` times out, fetch `install.sh` via jsDelivr:
+  ```bash
+  curl -fsSL https://fastly.jsdelivr.net/gh/NanmiCoder/cc-haha@main/deploy/server/install.sh | bash -s -- --cn
+  ```
+  If `git clone` is also slow, set `CC_HAHA_REPO_URL=<git-mirror>` beforehand.
+- **Docker pulls & builds**: configure your cloud provider's registry mirror in `/etc/docker/daemon.json`, run `sudo systemctl restart docker`, and pass `CN_MIRROR=1` when building to use Aliyun APT mirrors and `npmmirror`:
+  ```bash
+  CN_MIRROR=1 docker compose -f deploy/server/docker-compose.yml up -d --build
+  ```
 
 ### 2. Remote Claude / ChatGPT / Grok OAuth times out on a Mainland China VM
 

@@ -1010,4 +1010,72 @@ describe('local index activity parity', () => {
       database.close()
     }
   }, 15_000)
+
+  it('excludes pure Antigravity ACP wrapper transcripts from Claude activity stats identically in both paths while preserving sidebar summary', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'cc-haha-agy-acp-parity-'))
+    tempDirs.push(root)
+    const projectDir = join(root, 'projects', 'demo-proj')
+    await mkdir(projectDir, { recursive: true })
+
+    const agyEntries = [
+      {
+        type: 'session-meta',
+        timestamp: '2026-07-14T09:00:00.000Z',
+        runtimeProviderId: 'antigravity-acp',
+        runtimeModelId: 'gemini-4-carbon',
+        nativeSessionId: 'agy-native-1',
+      },
+      user('agy-u1', '2026-07-14T09:00:01.000Z'),
+      {
+        type: 'assistant',
+        uuid: 'agy-a1',
+        timestamp: '2026-07-14T09:00:05.000Z',
+        message: {
+          role: 'assistant',
+          model: 'gemini-4-carbon',
+          content: [{ type: 'tool_use', name: 'Read', input: { file_path: 'a.ts' } }],
+        },
+      },
+    ]
+    const claudeEntries = [
+      user('cl-u1', '2026-07-14T10:00:00.000Z'),
+      assistant('cl-a1', '2026-07-14T10:00:05.000Z', { input_tokens: 100, output_tokens: 50 }),
+    ]
+
+    const agyPath = join(projectDir, 'agy-wrapper.jsonl')
+    const claudePath = join(projectDir, 'claude-real.jsonl')
+    await writeFile(agyPath, `${agyEntries.map(e => JSON.stringify(e)).join('\n')}\n`, 'utf8')
+    await writeFile(claudePath, `${claudeEntries.map(e => JSON.stringify(e)).join('\n')}\n`, 'utf8')
+    await utimes(agyPath, FIXED_NOW, FIXED_NOW)
+    await utimes(claudePath, FIXED_NOW, FIXED_NOW)
+
+    // Sidebar summary is still preserved on the reduced projection.
+    const agyProjection = project(agyEntries)
+    expect(agyProjection.summary.runtimeProviderId).toBe('antigravity-acp')
+    expect(agyProjection.summary.messageCount).toBe(2)
+    expect(agyProjection.activity?.firstTimestamp).toBeNull()
+    expect(agyProjection.activity?.daily).toEqual([])
+    expect(agyProjection.activity?.tools).toEqual([])
+
+    const previousConfig = process.env.CLAUDE_CONFIG_DIR
+    process.env.CLAUDE_CONFIG_DIR = root
+    const { database, index } = await withIndex()
+    try {
+      writeSource(database, agyPath, 'agy-wrapper', agyProjection, false, FIXED_NOW.getTime())
+      writeSource(database, claudePath, 'claude-real', project(claudeEntries), false, FIXED_NOW.getTime())
+
+      for (const range of ['7d', '30d', 'all'] as const) {
+        const canonical = await aggregateClaudeCodeStatsForRange(range, { now: FIXED_NOW })
+        const indexed = index.aggregateActivity(range, FIXED_NOW)
+        expect(indexed).toEqual(canonical)
+        expect(canonical.totalSessions).toBe(1)
+        expect(canonical.totalMessages).toBe(2)
+        expect(canonical.toolUsage).toEqual({})
+      }
+    } finally {
+      database.close()
+      if (previousConfig === undefined) delete process.env.CLAUDE_CONFIG_DIR
+      else process.env.CLAUDE_CONFIG_DIR = previousConfig
+    }
+  })
 })

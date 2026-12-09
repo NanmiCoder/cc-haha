@@ -1,5 +1,12 @@
 import { afterEach, describe, expect, it } from 'bun:test'
 import { feature } from 'bun:bundle'
+import { mkdtemp } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import {
+  createSandboxedTestEnvironment,
+  removeTestSandbox,
+} from '../../../scripts/pr/test-environment.js'
 import { setCachedClaudeMdContent } from '../../bootstrap/state.js'
 import { setCachedSettingsForSource, resetSettingsCache } from '../settings/settingsCache.js'
 
@@ -121,5 +128,112 @@ autoModeDescribe('external auto mode classifier policy', () => {
       'every matching soft-deny has been cleared by an allow-rule exception',
     )
     expect(prompt).not.toContain('no deny rule applies')
+  })
+})
+
+const powerShellAutoModeEnabled =
+  feature('TRANSCRIPT_CLASSIFIER') && feature('POWERSHELL_AUTO_MODE')
+    ? true
+    : false
+const powerShellAutoModeDescribe = powerShellAutoModeEnabled
+  ? describe
+  : describe.skip
+
+if (!powerShellAutoModeEnabled) {
+  describe('subprocess check: external auto mode PowerShell deny guidance', () => {
+    it('enforces external soft_deny + PowerShell deny guidance under feature-off server test runs', async () => {
+      const repoRoot = join(import.meta.dir, '../../..')
+      const sandboxHome = await mkdtemp(join(tmpdir(), 'cc-haha-yolo-ps-'))
+      const child = Bun.spawn(
+        [
+          process.execPath,
+          '--no-env-file',
+          '--feature=TRANSCRIPT_CLASSIFIER',
+          '--feature=POWERSHELL_AUTO_MODE',
+          'test',
+          '--preload',
+          join(repoRoot, 'preload.ts'),
+          '--test-name-pattern',
+          '^external auto mode PowerShell deny guidance ',
+          './src/utils/permissions/yoloClassifier.test.ts',
+        ],
+        {
+          cwd: repoRoot,
+          env: createSandboxedTestEnvironment(sandboxHome, {
+            ANTHROPIC_API_KEY: 'test-key',
+            CLAUDE_CODE_LOCAL_SKIP_REMOTE_PREFETCH: '1',
+          }),
+          stdout: 'pipe',
+          stderr: 'pipe',
+        },
+      )
+      const timeout = setTimeout(() => child.kill(), 10_000)
+      try {
+        const [exitCode, stdout, stderr] = await Promise.all([
+          child.exited,
+          new Response(child.stdout).text(),
+          new Response(child.stderr).text(),
+        ])
+        const combined = `${stdout}\n${stderr}`
+        expect(exitCode, combined).toBe(0)
+        expect(combined).toContain('2 pass')
+        expect(combined).toContain('0 fail')
+      } finally {
+        clearTimeout(timeout)
+        child.kill()
+        await child.exited.catch(() => {})
+        removeTestSandbox(sandboxHome, 'cc-haha-yolo-ps-')
+      }
+    }, 15_000)
+  })
+}
+
+powerShellAutoModeDescribe('external auto mode PowerShell deny guidance', () => {
+  it('appends PowerShell deny guidance additively without clobbering external soft_deny defaults', async () => {
+    const { buildYoloSystemPrompt, getDefaultExternalAutoModeRules } =
+      await loadClassifier()
+    const defaults = getDefaultExternalAutoModeRules()
+    const prompt = await buildYoloSystemPrompt({} as never)
+
+    for (const rule of defaults.soft_deny) {
+      expect(prompt).toContain(`- ${rule}`)
+    }
+    expect(prompt).toContain('PowerShell Download-and-Execute:')
+    expect(prompt).toContain('PowerShell Irreversible Destruction:')
+    expect(prompt).toContain('PowerShell Persistence:')
+    expect(prompt).toContain('PowerShell Elevation:')
+    expect(prompt.indexOf(defaults.soft_deny[0]!)).toBeLessThan(
+      prompt.indexOf('PowerShell Download-and-Execute:'),
+    )
+  })
+
+  it('preserves user soft_deny replacement and $defaults expansion alongside PowerShell deny guidance', async () => {
+    const { buildYoloSystemPrompt, getDefaultExternalAutoModeRules } =
+      await loadClassifier()
+    const defaults = getDefaultExternalAutoModeRules()
+
+    setCachedSettingsForSource('userSettings', {
+      autoMode: {
+        soft_deny: ['custom-soft-deny'],
+      },
+    } as never)
+    const replacedPrompt = await buildYoloSystemPrompt({} as never)
+    expect(replacedPrompt).toContain('- custom-soft-deny')
+    expect(replacedPrompt).not.toContain(`- ${defaults.soft_deny[0]!}`)
+    expect(replacedPrompt).toContain('PowerShell Download-and-Execute:')
+
+    setCachedSettingsForSource('userSettings', {
+      autoMode: {
+        soft_deny: ['$defaults', 'custom-soft-deny'],
+      },
+    } as never)
+    const expandedPrompt = await buildYoloSystemPrompt({} as never)
+    const firstDefault = `- ${defaults.soft_deny[0]!}`
+    expect(expandedPrompt.indexOf(firstDefault)).toBeGreaterThanOrEqual(0)
+    expect(expandedPrompt.indexOf(firstDefault)).toBe(
+      expandedPrompt.lastIndexOf(firstDefault),
+    )
+    expect(expandedPrompt).toContain('- custom-soft-deny')
+    expect(expandedPrompt).toContain('PowerShell Download-and-Execute:')
   })
 })

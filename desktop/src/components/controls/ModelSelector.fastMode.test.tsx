@@ -102,7 +102,7 @@ describe('ModelSelector Claude fast mode controls', () => {
       await Promise.resolve()
     })
     const dropdown = within(screen.getByTestId('model-selector-dropdown'))
-    fireEvent.click(dropdown.getByRole('button', { name: /^Sonnet 5\.5/ }))
+    fireEvent.click(dropdown.getByRole('option', { name: /^Sonnet 5\.5/ }))
 
     expect(useUIStore.getState().toasts.at(-1)?.message).toContain('Sonnet 5.5 does not support fast mode')
   })

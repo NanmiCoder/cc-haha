@@ -21,6 +21,7 @@ import {
 } from '../stores/tabStore'
 import { useSessionStore } from '../stores/sessionStore'
 import { useSessionRuntimeStore } from '../stores/sessionRuntimeStore'
+import { useUIStore } from '../stores/uiStore'
 import { useChatStore } from '../stores/chatStore'
 import { ANTIGRAVITY_ACP_PROVIDER_ID } from '../constants/antigravityAcp'
 import { useCLITaskStore } from '../stores/cliTaskStore'
@@ -188,7 +189,15 @@ function ActiveGoalStrip({
  */
 const WORKSPACE_SPLIT_PANEL_BOUNDS = 'max-w-[min(70%,calc(100%_-_401px))] min-w-[min(420px,54%,calc(100%_-_401px))]'
 
-function WorkspaceResizeHandle({ panelRef, active }: { panelRef: RefObject<HTMLElement>; active: boolean }) {
+function WorkspaceResizeHandle({
+  panelRef,
+  active,
+  side = 'right',
+}: {
+  panelRef: RefObject<HTMLElement>
+  active: boolean
+  side?: 'left' | 'right'
+}) {
   const t = useTranslation()
   const width = useWorkspaceStore((state) => state.sideWidth)
   const setWidth = useWorkspaceStore((state) => state.setSideWidth)
@@ -235,7 +244,8 @@ function WorkspaceResizeHandle({ panelRef, active }: { panelRef: RefObject<HTMLE
         stopDrag()
         return
       }
-      const next = current.startWidth + (current.startX - event.clientX) / current.scale
+      const delta = side === 'left' ? event.clientX - current.startX : current.startX - event.clientX
+      const next = current.startWidth + delta / current.scale
       const available = measureWorkspaceSidePanel(panelRef.current, current.startWidth).bounds
       setWidth(constrainWorkspaceSideWidth(next, available))
     }
@@ -256,7 +266,7 @@ function WorkspaceResizeHandle({ panelRef, active }: { panelRef: RefObject<HTMLE
       window.removeEventListener('blur', stopDrag)
       if (drag && drag.target.hasPointerCapture?.(drag.pointerId)) drag.target.releasePointerCapture(drag.pointerId)
     }
-  }, [dragging, panelRef, setWidth, stopDrag])
+  }, [dragging, panelRef, setWidth, side, stopDrag])
 
   return (
     <div
@@ -284,7 +294,8 @@ function WorkspaceResizeHandle({ panelRef, active }: { panelRef: RefObject<HTMLE
         if (!active || (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight')) return
         event.preventDefault()
         const measured = measureWorkspaceSidePanel(panelRef.current, width)
-        const next = measured.width + (event.key === 'ArrowLeft' ? WORKSPACE_RESIZE_STEP : -WORKSPACE_RESIZE_STEP)
+        const growKey = side === 'left' ? 'ArrowRight' : 'ArrowLeft'
+        const next = measured.width + (event.key === growKey ? WORKSPACE_RESIZE_STEP : -WORKSPACE_RESIZE_STEP)
         setWidth(constrainWorkspaceSideWidth(next, measured.bounds))
       }}
       className="relative z-[var(--z-raised)] w-px shrink-0 touch-none cursor-col-resize bg-[var(--color-border)] outline-none transition-colors hover:bg-[var(--color-border-focus)] focus-visible:bg-[var(--color-border-focus)]"
@@ -446,7 +457,7 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
     const workspace = activeTabId ? state.bySession[activeTabId] : undefined
     if (!workspace?.tabs.some((tab) => tab.kind === 'side-chat')) return false
     const activeTab = workspace.tabs.find((tab) => tab.id === workspace.activeSideTabId)
-    return activeTab?.kind === 'side-chat' || activeTab?.kind === 'file' || activeTab?.kind === 'browser'
+    return activeTab?.kind === 'side-chat' || activeTab?.kind === 'file' || activeTab?.kind === 'browser' || activeTab?.kind === 'remote-browser'
   })
   const workspaceEnabled = Boolean(activeTabId) &&
     isSessionTabState(activeTabId, activeTabType) &&
@@ -465,6 +476,8 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
   const compactWorkspace = useWorkspaceAdaptiveLayout(workbenchPanelRef, showWorkbench)
   const isWorkspaceFull = workspaceLayout === 'full' || compactWorkspace || (showWorkbench && isMobileLayout)
   const rightPanelWidth = useWorkspaceStore((state) => state.sideWidth)
+  const sidebarPosition = useUIStore((state) => state.sidebarPosition)
+  const workspacePanelSide: 'left' | 'right' = !isMobileLayout && sidebarPosition === 'right' ? 'left' : 'right'
   const showTerminalPanel = useWorkspaceStore((state) =>
     workspaceEnabled && activeTabId ? state.bySession[activeTabId]?.bottomOpen ?? false : false,
   )
@@ -874,14 +887,16 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
         />
       ) : null}
       chatColumnHidden={isWorkspaceFull}
+      sidePanelSide={workspacePanelSide}
       sidePanel={<>
         {showWorkbench ? (
         <>
-          {isWorkspaceFull ? null : <WorkspaceResizeHandle key={activeTabId} panelRef={workbenchPanelRef} active={active} />}
+          {isWorkspaceFull ? null : <WorkspaceResizeHandle key={activeTabId} panelRef={workbenchPanelRef} active={active} side={workspacePanelSide} />}
           <aside
             ref={workbenchPanelRef}
             data-testid="workbench-panel"
             data-workspace-layout={isWorkspaceFull ? 'full' : workspaceLayout}
+            data-workspace-side={workspacePanelSide}
             className={`flex h-full flex-col bg-[var(--color-surface)] ${isWorkspaceFull ? 'min-w-0' : WORKSPACE_SPLIT_PANEL_BOUNDS}`}
             style={isWorkspaceFull
               ? { flex: '1 1 auto' }

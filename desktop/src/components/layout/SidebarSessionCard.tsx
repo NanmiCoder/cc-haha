@@ -1,4 +1,4 @@
-import { Check, Ellipsis, Folder, GitBranch } from 'lucide-react'
+import { Check, Ellipsis, Folder, GitBranch, Pin } from 'lucide-react'
 import { ModelBrandIcon } from '@/components/composite/ModelBrandIcon'
 import { SessionScheduleMark } from '@/components/tasks/SessionScheduleMark'
 import { IconButton } from '@/components/ui/IconButton'
@@ -30,6 +30,7 @@ export type SidebarSessionCardProps = {
   variant: 'project' | 'task'
   /** Owning project/workspace label, displayed on Line 1 in task view. */
   workspaceLabel?: string
+  isPinned?: boolean
   isActive: boolean
   isSelected: boolean
   isRunning: boolean
@@ -57,6 +58,7 @@ export function SidebarSessionCard({
   session,
   variant,
   workspaceLabel,
+  isPinned = false,
   isActive,
   isSelected,
   isRunning,
@@ -74,6 +76,16 @@ export function SidebarSessionCard({
   const hasMetadataRow = isWorktree || isMissingDir
   const title = session.title || t('tabs.untitled')
   const showHoverSwap = Boolean(!isBatchMode && !needsAttention && onOpenMenu)
+
+  const pinnedMark = isPinned ? (
+    <span
+      data-testid="sidebar-pinned-badge"
+      title={t('sidebar.pinnedSessions')}
+      className="inline-flex shrink-0 items-center text-[var(--color-text-tertiary)]"
+    >
+      <Pin size={11} strokeWidth={ICON_STROKE} aria-hidden="true" />
+    </span>
+  ) : null
 
   const antigravityMark = isAntigravity ? (
     <span
@@ -189,6 +201,7 @@ export function SidebarSessionCard({
               <span className={`min-w-0 flex-1 truncate text-[13px] leading-[18px] ${isActive || isSelected ? 'font-medium' : ''}`}>
                 {title}
               </span>
+              {pinnedMark}
               {antigravityMark}
               <SessionScheduleMark sessionId={session.id} />
             </span>
@@ -206,6 +219,7 @@ export function SidebarSessionCard({
               <span className="min-w-0 flex-1 truncate text-[13px] leading-[18px]">
                 {title}
               </span>
+              {pinnedMark}
               {antigravityMark}
               <SessionScheduleMark sessionId={session.id} />
               {statusMeta}

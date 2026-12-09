@@ -116,7 +116,7 @@ describe('VoiceHistoryVocabularyDialog', () => {
     })
 
     fireEvent.click(within(dialog).getByRole('button', { name: 'Model used to pick' }))
-    fireEvent.click(within(screen.getByTestId('model-selector-dropdown')).getByRole('button', { name: /^kimi-k2/ }))
+    fireEvent.click(within(screen.getByTestId('model-selector-dropdown')).getByRole('option', { name: /^kimi-k2/ }))
     fireEvent.click(within(dialog).getByRole('button', { name: 'Start analysis' }))
 
     expect(api.suggestFromHistory).toHaveBeenCalledWith(['claude-code'], { providerId: 'kimi', modelId: 'kimi-k2' }, { signal: expect.any(AbortSignal) })

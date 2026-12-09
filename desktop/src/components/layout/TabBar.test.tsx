@@ -4272,5 +4272,50 @@ describe('TabBar', () => {
       expect(sessionTab).toHaveAttribute('title', 'Fix scrollbar\ncc-haha · /Users/dev/cc-haha')
       expect(settingsTab).toHaveAttribute('title', 'Localized Settings')
     })
+
+    it('reserves macOS traffic-light space, omits Windows controls, and mirrors workspace controls when the sidebar is docked right', async () => {
+      const previousPlatform = Object.getOwnPropertyDescriptor(window.navigator, 'platform')
+      const { TabBar } = await import('./TabBar')
+      const { useTabStore } = await import('../../stores/tabStore')
+      const { useUIStore } = await import('../../stores/uiStore')
+
+      useTabStore.setState({
+        tabs: [{ sessionId: 'tab-right', title: 'Right Sidebar Tab', type: 'session', status: 'idle' }],
+        activeTabId: 'tab-right',
+      })
+      useUIStore.setState({ sidebarPosition: 'right', sidebarOpen: true })
+      windowControlsMock.show = true
+
+      try {
+        Object.defineProperty(window.navigator, 'platform', { configurable: true, value: 'MacIntel' })
+        const { rerender } = render(<TabBar />)
+
+        const macSpacer = screen.getByTestId('tab-bar-macos-traffic-light-spacer')
+        expect(macSpacer).toHaveAttribute('data-desktop-drag-region')
+        expect(macSpacer.style.width).toBe('calc(88px / var(--app-zoom, 1))')
+        expect(screen.queryByTestId('window-controls')).not.toBeInTheDocument()
+        expect(screen.queryByTestId('tab-bar-window-controls-spacer')).not.toBeInTheDocument()
+        expect(screen.getByTestId('workspace-toggle-side')).toHaveAttribute('data-workspace-side', 'left')
+
+        // On Windows when collapsed to the 72px rail, reserve the remaining 66px so
+        // top-right window controls never overlap TabBar's workspace controls.
+        Object.defineProperty(window.navigator, 'platform', { configurable: true, value: 'Win32' })
+        act(() => {
+          useUIStore.setState({ sidebarOpen: false })
+        })
+        rerender(<TabBar />)
+        expect(screen.queryByTestId('tab-bar-macos-traffic-light-spacer')).not.toBeInTheDocument()
+        expect(screen.getByTestId('tab-bar-window-controls-spacer')).toHaveClass('w-[66px]')
+        expect(screen.getByTestId('tab-bar-window-controls-spacer')).toHaveAttribute('data-desktop-drag-region')
+      } finally {
+        useUIStore.setState({ sidebarPosition: 'left', sidebarOpen: true })
+        windowControlsMock.show = false
+        if (previousPlatform) {
+          Object.defineProperty(window.navigator, 'platform', previousPlatform)
+        } else {
+          Reflect.deleteProperty(window.navigator, 'platform')
+        }
+      }
+    })
   })
 })

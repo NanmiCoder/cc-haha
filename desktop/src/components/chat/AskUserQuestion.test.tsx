@@ -1998,15 +1998,114 @@ describe('AskUserQuestion', () => {
       fireEvent.click(screen.getByRole('button', { name: /submit/i }))
       first.unmount()
 
-      expect(storedDraft()).toBeUndefined()
+      // Before tool_result arrives, remounting (e.g. virtual scroll, tab switch,
+      // or history key reconciliation) must keep the submitted state instead of
+      // reopening an empty form.
+      expect(storedDraft()?.submitted).toBe(true)
+      const inFlight = render(<AskUserQuestion toolUseId="tool-1" input={TWO_QUESTIONS} />)
+      expect(screen.queryByRole('button', { name: /submit/i })).toBeNull()
+      expect(screen.queryByPlaceholderText('Type your answer...')).toBeNull()
+      expect(screen.getByText('A1; A2')).toBeTruthy()
+      inFlight.unmount()
 
       render(<AskUserQuestion toolUseId="tool-1" input={TWO_QUESTIONS} result={{ answers: {
         'First question?': 'A1',
         'Second question?': 'A2',
       } }} />)
 
+      expect(storedDraft()).toBeUndefined()
       expect(screen.queryByPlaceholderText('Type your answer...')).toBeNull()
       expect(sendMock.mock.calls.filter(([, message]) => message.type === 'permission_response')).toHaveLength(1)
+    })
+
+    it('keeps a submitted card closed when a stale in-flight permission_request arrives for the same requestId', () => {
+      const input = {
+        questions: [
+          {
+            question: 'Should we persist data?',
+            options: [{ label: 'No' }, { label: 'Yes' }],
+          },
+        ],
+      }
+      render(<AskUserQuestion toolUseId="tool-1" input={input} />)
+
+      fireEvent.click(screen.getByRole('button', { name: /^Yes$/ }))
+      fireEvent.click(screen.getByRole('button', { name: /^submit$/i }))
+      expect(screen.queryByRole('button', { name: /^submit$/i })).toBeNull()
+
+      // Simulate an in-flight deadline/activity broadcast or replay arriving
+      // after the optimistic submit cleared pendingPermissions.
+      act(() => {
+        useChatStore.getState().handleServerMessage(ACTIVE_TAB, {
+          type: 'permission_request',
+          requestId: 'perm-1',
+          toolName: 'AskUserQuestion',
+          toolUseId: 'tool-1',
+          input,
+          autoAnswerDeadline: null,
+        })
+      })
+
+      expect(useChatStore.getState().sessions[ACTIVE_TAB]?.pendingPermissions).toEqual({})
+      expect(screen.queryByRole('button', { name: /^submit$/i })).toBeNull()
+      expect(screen.queryByPlaceholderText('Type your answer...')).toBeNull()
+      expect(screen.getByText('Yes')).toBeTruthy()
+    })
+
+    it('keeps a fixed-choice submitted card closed across a remount before tool_result arrives', () => {
+      const fixedInput = {
+        allowFreeText: false,
+        questions: [
+          {
+            question: 'Pick a target environment',
+            options: [{ label: 'Staging' }, { label: 'Production' }],
+          },
+        ],
+      }
+      const first = render(<AskUserQuestion toolUseId="tool-1" input={fixedInput} />)
+
+      fireEvent.click(screen.getByRole('button', { name: /^Staging$/ }))
+      fireEvent.click(screen.getByRole('button', { name: /^submit$/i }))
+      first.unmount()
+
+      render(<AskUserQuestion toolUseId="tool-1" input={fixedInput} />)
+
+      expect(screen.queryByRole('button', { name: /^submit$/i })).toBeNull()
+      expect(screen.getByText('Staging')).toBeTruthy()
+    })
+
+    it('reopens with the saved draft when a genuine post-reconnect replay restores a lost submission', () => {
+      const input = {
+        questions: [
+          {
+            question: 'Should we persist data?',
+            options: [{ label: 'No' }, { label: 'Yes' }],
+          },
+        ],
+      }
+      const first = render(<AskUserQuestion toolUseId="tool-1" input={input} />)
+
+      fireEvent.click(screen.getByRole('button', { name: /^Yes$/ }))
+      fireEvent.click(screen.getByRole('button', { name: /^submit$/i }))
+      first.unmount()
+
+      // Simulate socket drop clearing responded tracking, then server replaying
+      // the still-pending permission request on reconnect before remounting.
+      act(() => {
+        patchSession({ respondedPermissionRequestIds: {}, connectionState: 'connected' })
+        useChatStore.getState().handleServerMessage(ACTIVE_TAB, {
+          type: 'permission_request',
+          requestId: 'perm-1',
+          toolName: 'AskUserQuestion',
+          toolUseId: 'tool-1',
+          input,
+        })
+      })
+
+      render(<AskUserQuestion toolUseId="tool-1" input={input} />)
+
+      expect(screen.getByRole('button', { name: /^submit$/i })).toBeTruthy()
+      expect(screen.getByRole('button', { name: /^Yes$/ }).getAttribute('aria-pressed')).toBe('true')
     })
 
     it('keeps the sent-as-message marker across a remount', () => {

@@ -8,11 +8,15 @@
 
 import type { ToolPermissionContext } from '../../Tool.js'
 import type { PermissionResult } from '../../utils/permissions/PermissionResult.js'
-import type { ParsedPowerShellCommand } from '../../utils/powershell/parser.js'
+import type {
+  ParsedCommandElement,
+  ParsedPowerShellCommand,
+} from '../../utils/powershell/parser.js'
 import {
   deriveSecurityFlags,
   getPipelineSegments,
   PS_TOKENIZER_DASH_CHARS,
+  stripPowerShellOuterQuotes,
 } from '../../utils/powershell/parser.js'
 import {
   argLeaksValue,
@@ -82,6 +86,7 @@ function isItemTypeParamAbbrev(p: string): boolean {
 export function isSymlinkCreatingCommand(cmd: {
   name: string
   args: string[]
+  children?: ParsedCommandElement['children']
 }): boolean {
   const canonical = resolveToCanonical(cmd.name)
   if (canonical !== 'new-item') return false
@@ -102,15 +107,23 @@ export function isSymlinkCreatingCommand(cmd: {
     // Strip backtick escapes: -Item`Type → -ItemType (bug #22)
     const param = paramRaw.replace(/`/g, '')
     if (!isItemTypeParamAbbrev(param)) continue
+    const colonChild = colonIdx > 0 ? cmd.children?.[i]?.[0] : undefined
+    const hasResolvedChildValue =
+      colonChild?.type === 'StringConstant' &&
+      typeof colonChild.value === 'string'
     const rawVal =
       colonIdx > 0
-        ? lower.slice(colonIdx + 1)
+        ? hasResolvedChildValue
+          ? colonChild.value!.toLowerCase()
+          : lower.slice(colonIdx + 1)
         : (cmd.args[i + 1]?.toLowerCase() ?? '')
-    // Strip backtick escapes from colon-bound value: -it:Sym`bolicLink → symboliclink
-    // Mirrors the param-name strip at L103. Space-separated args use .value
-    // (backtick-resolved by .NET parser), but colon-bound uses .text (raw source).
-    // Strip surrounding quotes: -it:'SymbolicLink' or -it:"Junction" (bug #6)
-    const val = rawVal.replace(/`/g, '').replace(/^['"]|['"]$/g, '')
+    // Strip backtick escapes and outer quotes only on raw colon-bound source
+    // without .NET-resolved child.value (e.g. -it:Sym`bolicLink, -it:‘SymbolicLink’).
+    // When child.value or space-separated .value is present, .NET already resolved it.
+    const val =
+      colonIdx > 0 && !hasResolvedChildValue
+        ? stripPowerShellOuterQuotes(rawVal.replace(/`/g, ''))
+        : rawVal
     if (LINK_ITEM_TYPES.has(val)) return true
   }
   return false

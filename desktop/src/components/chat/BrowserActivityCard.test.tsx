@@ -1,10 +1,12 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import '@testing-library/jest-dom'
 import { browserUseApi } from '@/api/browserUse'
 import { browserHost } from '@/lib/desktopHost/browserHost'
 import { clearDisclosureMemory } from '@/lib/disclosureMemory'
+import { useActivityDisplayModeStore } from '@/stores/activityDisplayModeStore'
 import { useBrowserUseStore } from '@/stores/browserUseStore'
+import { useServerConnectionStore } from '@/stores/serverConnectionStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { useUIStore } from '@/stores/uiStore'
 import { useWorkspaceStore } from '@/stores/workspaceStore'
@@ -925,5 +927,81 @@ describe('BrowserActivityCard', () => {
     expect(useWorkspaceStore.getState().getSession('sess-a').layout).toBe('hidden')
     expect(useWorkspaceStore.getState().getSession('sess-b').layout).toBe('split')
     expect(useWorkspaceStore.getState().getSession('sess-b').activeSideTabId).toBe(tabBId)
+  })
+
+  it('opens a right-side remote-browser workspace tab instead of a modal when clicking Live View in a desktop session', () => {
+    useWorkspaceStore.setState({ bySession: {} })
+    const prevMode = useServerConnectionStore.getState().activeMode
+    const prevHost = useServerConnectionStore.getState().hostInfo
+    useServerConnectionStore.setState({
+      activeMode: 'remote',
+      hostInfo: { hostname: 'Mac-mini', platform: 'darwin', arch: 'arm64' } as never,
+    })
+
+    try {
+      useBrowserUseStore.getState().applyActivityEvent('sess-remote', {
+        id: 'act-remote-live',
+        sessionId: 'sess-remote',
+        tabId: 'chrome-target-9',
+        target: 'chrome',
+        kind: 'navigate',
+        action: 'goto',
+        humanLabel: 'Opening page',
+        status: 'running',
+        timestamp: Date.now(),
+      })
+
+      const calls = [
+        makeCall({ id: 'c-remote', toolUseId: 'tu-remote', toolName: 'BrowserNavigate', input: { url: 'https://example.com' } }),
+      ]
+      render(
+        <BrowserActivityCard
+          sessionId="sess-remote"
+          toolCalls={calls}
+          resultMap={new Map()}
+          isLive
+        />,
+      )
+
+      fireEvent.click(screen.getByRole('button', { name: 'Live View' }))
+      const ws = useWorkspaceStore.getState().getSession('sess-remote')
+      const remoteTab = ws.tabs.find((tab) => tab.kind === 'remote-browser')
+      expect(remoteTab).toBeDefined()
+      expect(remoteTab?.kind === 'remote-browser' && remoteTab.remoteTabId).toBe('chrome-target-9')
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    } finally {
+      useServerConnectionStore.setState({ activeMode: prevMode, hostInfo: prevHost })
+    }
+  })
+
+  it('auto-expands browser step timelines and shows step progress in detailed mode while honoring manual collapse', () => {
+    useActivityDisplayModeStore.setState({ mode: 'detailed' })
+    try {
+      const b1 = makeCall({ id: 'bd-1', toolUseId: 'tu-bd-1', toolName: 'BrowserNavigate', input: { url: 'https://example.com' } })
+      const b2 = makeCall({ id: 'bd-2', toolUseId: 'tu-bd-2', toolName: 'BrowserSnapshot', input: {} })
+      render(
+        <BrowserActivityCard
+          sessionId="sess-detailed"
+          toolCalls={[b1, b2]}
+          resultMap={new Map([
+            ['tu-bd-1', { id: 'r-bd-1', type: 'tool_result', toolUseId: 'tu-bd-1', content: 'ok', isError: false, timestamp: 1000 }],
+          ])}
+          isLive
+          disclosureKey="browser-detailed-1"
+        />,
+      )
+
+      const card = screen.getByTestId('browser-activity-card')
+      expect(card).toHaveAttribute('data-expanded', 'true')
+      expect(card.querySelector('[data-browser-step-progress]')).toHaveTextContent('1/2 steps')
+      expect(screen.getByTestId('browser-activity-steps')).toBeInTheDocument()
+
+      fireEvent.click(card.querySelector('[data-chat-disclosure="true"]')!)
+      expect(screen.getByTestId('browser-activity-card')).toHaveAttribute('data-expanded', 'false')
+      expect(screen.queryByTestId('browser-activity-steps')).toBeNull()
+    } finally {
+      cleanup()
+      useActivityDisplayModeStore.setState({ mode: 'compact' })
+    }
   })
 })

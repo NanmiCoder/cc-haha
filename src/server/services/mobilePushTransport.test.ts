@@ -32,8 +32,9 @@ test('APNs HTTP/2 transport signs ES256 and uses the dedicated Live Activity top
     expect(verify('sha256', Buffer.from(jwt.slice(0, 2).join('.')), { key: key.publicKey, dsaEncoding: 'ieee-p1363' }, Buffer.from(jwt[2]!, 'base64url'))).toBe(true)
     expect(JSON.parse(Buffer.from(jwt[1]!, 'base64url').toString()).iss).toBe('FIXTURETEAM')
     status = 410
-    expect(await transport.send({ platform: 'ios', kind: 'notification', token: 'a'.repeat(64), payload: { aps: { alert: 'fixture' } } })).toBe('invalidToken')
+    expect(await transport.send({ platform: 'ios', kind: 'notification', collapseId: 'host-url-desk', token: 'a'.repeat(64), payload: { aps: { alert: 'fixture' } } })).toBe('invalidToken')
     expect(calls[1]?.headers['apns-topic']).toBe('app.fixture.mobile')
+    expect(calls[1]?.headers['apns-collapse-id']).toBe('host-url-desk')
   } finally { await new Promise<void>(resolve => server.close(() => resolve())); rmSync(directory, { recursive: true, force: true }) }
 })
 

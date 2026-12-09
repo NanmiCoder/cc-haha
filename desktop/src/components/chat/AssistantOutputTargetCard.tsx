@@ -36,7 +36,7 @@ export function AssistantOutputTargetCard({ target, sessionId, workDir }: Props)
       ? t('assistantOutputs.kind.html')
       : target.kind === 'markdown'
         ? t('assistantOutputs.kind.markdown')
-        : target.kind === 'file'
+        : target.kind === 'file' || target.kind === 'video'
           ? t(typeInfo.categoryKey as TranslationKey)
           : t('assistantOutputs.kind.image')
   const subtitle = target.subtitle ?? target.normalizedPath ?? target.href

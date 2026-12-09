@@ -172,6 +172,18 @@ describe('public transport boundary', () => {
       expect(response.ok).toBe(true)
     }
     expect(calls).toEqual([['network', { attemptId }], ['verify', { attemptId }], ['network', {}]])
+
+    // Opt-in quiet flag on /verify is forwarded for low-frequency liveness probes only when explicitly true.
+    calls.length = 0
+    for (const body of [{ quiet: true }, { quiet: false }, { quiet: 'yes' }]) {
+      const response = await f.service.control(new Request('http://localhost/api/public-access/verify', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer fixture-process-credential', 'Content-Type': 'application/json', 'X-CC-Haha-Connection-Attempt': attemptId },
+        body: JSON.stringify(body),
+      }))
+      expect(response.ok).toBe(true)
+    }
+    expect(calls).toEqual([['verify', { attemptId, quiet: true }], ['verify', { attemptId }], ['verify', { attemptId }]])
   })
   test('custom tunnels use the requested fixed port across restarts without changing device credentials', async () => {
     const f = fixture()
@@ -552,6 +564,39 @@ test('profile projection is authenticated and the only desktop preference route 
     '/api/desktop-ui/preferences/profile/',
   ]) expect((await f.native(blocked, claim.token)).status).toBe(403)
   expect(calls).toEqual([`GET ${route}`])
+})
+
+test('remote paired clients can sync and mutate session pins via /api/sessions without exposing desktop preferences', async () => {
+  const calls: string[] = []
+  const f = fixture(async (request, url) => {
+    calls.push(`${request.method} ${url.pathname}${url.search}`)
+    if (url.pathname === '/api/sessions') {
+      return Response.json({ sessions: [], pinnedSessionIds: ['s-1'], total: 0 })
+    }
+    return Response.json({ success: true, pinned: true, pinnedSessionIds: ['s-1'] })
+  })
+  const { claim } = await f.pairNative()
+  expect((await f.native('/api/sessions?view=sidebar&perProjectLimit=6', claim.token)).status).toBe(200)
+  expect((await f.native('/api/sessions/s-1/pin', claim.token, {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ pinned: true }),
+  })).status).toBe(200)
+  expect((await f.native('/api/sessions/s-1/pin', claim.token, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ pinned: false }),
+  })).status).toBe(200)
+  expect((await f.native('/api/desktop-ui/preferences/sidebar', claim.token, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ pinnedSessions: ['s-1'] }),
+  })).status).toBe(403)
+  expect(calls).toEqual([
+    'GET /api/sessions?view=sidebar&perProjectLimit=6',
+    'PATCH /api/sessions/s-1/pin',
+    'PUT /api/sessions/s-1/pin',
+  ])
 })
 
 test('push route allowlist refuses extra segments and unsupported methods', () => {
@@ -1145,8 +1190,12 @@ describe('a changed public address reaches paired phones', () => {
   }
   /** A non-loopback address of this machine: requests to it arrive like a phone's on the LAN. */
   const lanAddress = Object.values(os.networkInterfaces()).flat().find(entry => entry?.family === 'IPv4' && !entry.internal)?.address
-  const bareServer = (storePath: string, onOriginChanged: ConstructorParameters<typeof PublicAccessServer>[0]['onOriginChanged']) => new PublicAccessServer({
-    storePath, serverPort: () => 3456, onOriginChanged,
+  const bareServer = (
+    storePath: string,
+    onOriginChanged: ConstructorParameters<typeof PublicAccessServer>[0]['onOriginChanged'],
+    verifyGateway: ConstructorParameters<typeof PublicAccessServer>[0]['verifyGateway'] = async () => true,
+  ) => new PublicAccessServer({
+    storePath, serverPort: () => 3456, onOriginChanged, verifyGateway,
     handleApiRequest: async () => Response.json({}), handleStatic: async () => null,
     websocket: { message: () => {} },
   })
@@ -1185,7 +1234,7 @@ describe('a changed public address reaches paired phones', () => {
   })
 
   test.skipIf(!lanAddress)('from the LAN only the signed address lookup answers, never the gateway', async () => {
-    const remote = lanFixture()
+    const remote = lanFixture({ verifyGateway: async () => true })
     const { claim } = await remote.pairNative()
     const locator = await remote.native('/api/public-access/locator', claim.token)
     expect(locator.status).toBe(200)
@@ -1194,6 +1243,9 @@ describe('a changed public address reaches paired phones', () => {
     const lan = `http://${lanAddress}:${endpoint.port}`
     const nonce = 'n'.repeat(22)
     const id = sha256(sha256(claim.token))
+    // Before `/verify` succeeds, the LAN locator must not hand out an unverified address.
+    expect((await fetch(`${lan}/api/public-access/locate?id=${id}&nonce=${nonce}`)).status).toBe(404)
+    expect(await (await remote.control('verify')).json()).toEqual({ ok: true })
     const located = await fetch(`${lan}/api/public-access/locate?id=${id}&nonce=${nonce}`)
     expect(located.status).toBe(200)
     const body = await located.json() as { url: string, mac: string }
@@ -1212,31 +1264,98 @@ describe('a changed public address reaches paired phones', () => {
     await expect(fetch(`${lan}/api/public-access/locate?id=${id}&nonce=${nonce}`)).rejects.toThrow()
   })
 
-  test('a new address is announced once, signed per pairing, and remembered across restarts', async () => {
-    const changes: Array<{ url: string, previous: string, sign: (deviceId: string) => string | undefined }> = []
-    const remote = fixture(undefined, 'https://first-name.trycloudflare.com', { onOriginChanged: change => { changes.push(change) } })
+  test('a new address is announced only after verification succeeds, signed per pairing, and remembered across restarts', async () => {
+    const changes: Array<{ url: string, previous: string, sign: (deviceId: string) => string | undefined, isCurrent: () => boolean }> = []
+    let reachable = true
+    const remote = fixture(undefined, 'https://first-name.trycloudflare.com', {
+      verifyGateway: async () => reachable,
+      onOriginChanged: change => { changes.push(change) },
+    })
     const { claim } = await remote.pairNative()
+    // Initial verification records the first address without announcing it.
+    expect(await (await remote.control('verify')).json()).toEqual({ ok: true })
     expect(changes).toEqual([])
+
+    // Failed verification must never overwrite lastPublicUrl or announce a dead Quick Tunnel URL.
+    reachable = false
+    await remote.control('origin', { publicUrl: 'https://unverified-dead.trycloudflare.com' }, 'PUT')
+    expect(await (await remote.control('verify')).json()).toEqual({ ok: false })
+    expect(changes).toEqual([])
+    expect((JSON.parse(readFileSync(remote.storePath, 'utf8')) as { lastPublicUrl: string }).lastPublicUrl).toBe('https://first-name.trycloudflare.com')
+
+    // Once a new address actually passes verification, announce it once and remember it.
+    reachable = true
     await remote.control('origin', { publicUrl: 'https://second-name.trycloudflare.com' }, 'PUT')
-    await remote.control('origin', { publicUrl: 'https://second-name.trycloudflare.com' }, 'PUT')
+    expect(changes).toEqual([])
+    expect(await (await remote.control('verify')).json()).toEqual({ ok: true })
+    expect(await (await remote.control('verify')).json()).toEqual({ ok: true })
     expect(changes.map(({ url, previous }) => ({ url, previous }))).toEqual([{ url: 'https://second-name.trycloudflare.com', previous: 'https://first-name.trycloudflare.com' }])
+    expect(changes[0]!.isCurrent()).toBe(true)
     expect(changes[0]!.sign(claim.deviceId)).toBe(macFor(claim.token, 'cc-haha-host-url\nhttps://second-name.trycloudflare.com'))
     expect(changes[0]!.sign('not-a-device')).toBeUndefined()
 
     const restarted = bareServer(remote.storePath, change => { changes.push(change) })
     restarted.enable('https://second-name.trycloudflare.com')
+    const verifyRes = await restarted.control(new Request('http://localhost/api/public-access/verify', {
+      method: 'POST', headers: { Authorization: 'Bearer fixture-process-credential' }, body: '{}',
+    }))
+    expect(await verifyRes.json()).toEqual({ ok: true })
     restarted.disable()
     expect(changes).toHaveLength(1)
   })
 
-  test('a store written before addresses were remembered announces nothing on its first address', () => {
+  test('disabling the gateway while verify is in flight prevents a late verification from announcing', async () => {
     const changes: unknown[] = []
+    let releaseVerify!: (ok: boolean) => void
+    let markVerifyStarted!: () => void
+    const verifyStarted = new Promise<void>(resolve => { markVerifyStarted = resolve })
+    const oldToken = process.env.CC_HAHA_LOCAL_ACCESS_TOKEN
+    process.env.CC_HAHA_LOCAL_ACCESS_TOKEN = 'fixture-process-credential'
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'remote-access-inflight-'))
+    cleanups.push(() => {
+      if (oldToken === undefined) delete process.env.CC_HAHA_LOCAL_ACCESS_TOKEN
+      else process.env.CC_HAHA_LOCAL_ACCESS_TOKEN = oldToken
+      rmSync(dir, { recursive: true, force: true })
+    })
+    const storePath = path.join(dir, 'devices.json')
+    writeFileSync(storePath, JSON.stringify({ version: 1, devices: [], lastPublicUrl: 'https://first-name.trycloudflare.com' }))
+    const server = bareServer(
+      storePath,
+      change => { changes.push(change) },
+      () => new Promise<boolean>(resolve => { releaseVerify = resolve; markVerifyStarted() }),
+    )
+    server.enable('https://race-dead.trycloudflare.com')
+    const verifyPromise = server.control(new Request('http://localhost/api/public-access/verify', {
+      method: 'POST', headers: { Authorization: 'Bearer fixture-process-credential' }, body: '{}',
+    }))
+    await verifyStarted
+    server.disable()
+    releaseVerify(true)
+    await verifyPromise
+    expect(changes).toEqual([])
+    expect((JSON.parse(readFileSync(storePath, 'utf8')) as { lastPublicUrl: string }).lastPublicUrl).toBe('https://first-name.trycloudflare.com')
+  })
+
+  test('a store written before addresses were remembered announces nothing on its first verified address', async () => {
+    const changes: unknown[] = []
+    const oldToken = process.env.CC_HAHA_LOCAL_ACCESS_TOKEN
+    process.env.CC_HAHA_LOCAL_ACCESS_TOKEN = 'fixture-process-credential'
     const dir = mkdtempSync(path.join(os.tmpdir(), 'remote-access-legacy-'))
-    cleanups.push(() => rmSync(dir, { recursive: true, force: true }))
+    cleanups.push(() => {
+      if (oldToken === undefined) delete process.env.CC_HAHA_LOCAL_ACCESS_TOKEN
+      else process.env.CC_HAHA_LOCAL_ACCESS_TOKEN = oldToken
+      rmSync(dir, { recursive: true, force: true })
+    })
     const storePath = path.join(dir, 'devices.json')
     writeFileSync(storePath, JSON.stringify({ version: 1, devices: [{ id: 'old', name: 'Old phone', createdAt: 1, expiresAt: Date.now() + 60_000, tokenHash: 'a'.repeat(64) }] }))
     const service = bareServer(storePath, change => { changes.push(change) })
     service.enable('https://first-name.trycloudflare.com')
+    // Unverified enable must not persist lastPublicUrl yet.
+    expect((JSON.parse(readFileSync(storePath, 'utf8')) as { lastPublicUrl?: string }).lastPublicUrl).toBeUndefined()
+    const verifyRes = await service.control(new Request('http://localhost/api/public-access/verify', {
+      method: 'POST', headers: { Authorization: 'Bearer fixture-process-credential' }, body: '{}',
+    }))
+    expect(await verifyRes.json()).toEqual({ ok: true })
     service.disable()
     expect(changes).toEqual([])
     const stored = JSON.parse(readFileSync(storePath, 'utf8')) as { devices: Array<{ id: string }>, lastPublicUrl: string }

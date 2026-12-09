@@ -141,6 +141,29 @@ describe('remote browser API routing', () => {
     expect(SettingsService.prototype.updateUserSettings).not.toHaveBeenCalled()
   })
 
+  test('lets a remote browser read but not change agentTeamsDefaultForNewSessions', async () => {
+    for (const enabled of [false, true]) {
+      spyOn(SettingsService.prototype, 'getUserSettings').mockResolvedValue({
+        language: 'en',
+        agentTeamsDefaultForNewSessions: enabled,
+        env: { TOKEN: 'hidden' },
+      })
+      const remote = await (await request('/api/settings/user')).json()
+      expect(remote.agentTeamsDefaultForNewSessions).toBe(enabled)
+      expect(remote).not.toHaveProperty('env')
+    }
+    const rejected = await request('/api/settings/user', 'PUT', { agentTeamsDefaultForNewSessions: true })
+    expect(rejected.status).toBe(400)
+    expect(SettingsService.prototype.updateUserSettings).not.toHaveBeenCalled()
+
+    const mixedRejected = await request('/api/settings/user', 'PUT', {
+      language: 'zh-CN',
+      agentTeamsDefaultForNewSessions: true,
+    })
+    expect(mixedRejected.status).toBe(400)
+    expect(SettingsService.prototype.updateUserSettings).not.toHaveBeenCalled()
+  })
+
   test('rechecks waiting questions after automatic answer settings are saved', async () => {
     const refresh = spyOn(conversationService, 'refreshAutoQuestionSettings').mockImplementation(() => {})
     const patch = { autoQuestion: { enabled: true, timeoutMinutes: 5 } }

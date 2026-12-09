@@ -1,19 +1,24 @@
-import { useState, useEffect, useMemo, useRef } from 'react'
+import { useState, useCallback, useLayoutEffect, useMemo, useRef } from 'react'
 import { getDisclosure, setDisclosure } from '../../lib/disclosureMemory'
 import { ChevronRight } from 'lucide-react'
 import { useTranslation } from '../../i18n'
+import { useScrollEdgeFade } from '@/hooks/useScrollEdgeFade'
+import { useActivityDisplayModeStore } from '@/stores/activityDisplayModeStore'
 import { MarkdownRenderer } from '../markdown/MarkdownRenderer'
+import { thinkingPreview } from './thinkingPreview'
 import {
   EMPTY_STREAMING_MARKDOWN_SEGMENTS,
   splitStreamingMarkdown,
   type StreamingMarkdownSegments,
 } from '../../lib/streamingMarkdownSegments'
 
+export { thinkingPreview } from './thinkingPreview'
+
 /**
  * Quiet Codex-style reasoning row: a low-contrast muted label (`Thinking` with
  * subtle horizontal shimmer while streaming → `Thought` when settled) that
  * brightens on hover, with a borderless flush scroll container (`max-h-[8.75rem]`
- * + 1rem top edge-fade) on demand.
+ * + dynamic 1rem edge-fade when scrollable) on demand.
  */
 export function ThinkingBlock({
   content,
@@ -29,17 +34,33 @@ export function ThinkingBlock({
   disclosureKey?: string
 }) {
   const t = useTranslation()
-  const [localExpanded, setLocalExpanded] = useState(false)
-  const expanded = disclosureKey ? (getDisclosure(disclosureKey) ?? localExpanded) : localExpanded
-  const contentRef = useRef<HTMLDivElement>(null)
+  const isDetailed = useActivityDisplayModeStore((state) => state.mode === 'detailed')
+  const [pinnedExpanded, setPinnedExpanded] = useState<boolean | null>(null)
+  const defaultExpanded = isDetailed && isActive
+  const explicitExpanded = disclosureKey ? (getDisclosure(disclosureKey) ?? pinnedExpanded) : pinnedExpanded
+  const expanded = explicitExpanded ?? defaultExpanded
+  const contentRef = useRef<HTMLDivElement | null>(null)
+  const { ref: scrollFadeRef, fadeProps: scrollFadeProps, sync: syncScrollFade } = useScrollEdgeFade<HTMLDivElement>()
+  const setContentNode = useCallback((node: HTMLDivElement | null) => {
+    contentRef.current = node
+    scrollFadeRef(node)
+  }, [scrollFadeRef])
   const displayContent = useMemo(() => content.replace(/\r\n?/g, '\n').trimEnd(), [content])
   const hasDisplayContent = displayContent.trim().length > 0
+  const preview = useMemo(
+    () => (isDetailed && !expanded && hasDisplayContent
+      ? thinkingPreview(displayContent, { streaming: isActive })
+      : ''),
+    [displayContent, expanded, hasDisplayContent, isActive, isDetailed],
+  )
 
-  useEffect(() => {
-    if (expanded && isActive && contentRef.current) {
+  useLayoutEffect(() => {
+    if (!expanded || !hasDisplayContent) return
+    if (isActive && contentRef.current) {
       contentRef.current.scrollTop = contentRef.current.scrollHeight
     }
-  }, [displayContent, expanded, isActive])
+    syncScrollFade()
+  }, [displayContent, expanded, hasDisplayContent, isActive, syncScrollFade])
 
   const label = isActive
     ? t('thinking.label')
@@ -56,15 +77,23 @@ export function ThinkingBlock({
         onClick={() => {
           if (!hasDisplayContent) return
           const next = !expanded
-          setLocalExpanded(next)
+          setPinnedExpanded(next)
           if (disclosureKey) setDisclosure(disclosureKey, next)
         }}
         aria-expanded={hasDisplayContent ? expanded : undefined}
-        className="codex-work-row group/thinking inline-flex min-h-6 max-w-full items-center gap-1 rounded-[var(--radius-sm)] py-0.5 text-left text-[13px] text-[var(--color-text-tertiary)] transition-colors hover:text-[var(--color-text-primary)] focus:outline-none focus-visible:shadow-[var(--shadow-focus-ring)]"
+        className="codex-work-row group/thinking inline-flex min-h-6 max-w-full items-center gap-1.5 rounded-[var(--radius-sm)] py-0.5 text-left text-[13px] text-[var(--color-text-tertiary)] transition-colors hover:text-[var(--color-text-primary)] focus:outline-none focus-visible:shadow-[var(--shadow-focus-ring)]"
       >
-        <span className={isActive ? 'codex-shimmer-text font-medium' : 'font-normal'}>
+        <span className={`shrink-0 ${isActive ? 'codex-shimmer-text font-medium' : 'font-normal'}`}>
           {label}
         </span>
+        {preview ? (
+          <span
+            data-thinking-preview=""
+            className="min-w-0 truncate text-[12px] text-[var(--color-text-tertiary)]"
+          >
+            {preview}
+          </span>
+        ) : null}
         {hasDisplayContent ? (
           <ChevronRight
             size={14}
@@ -76,8 +105,9 @@ export function ThinkingBlock({
       </button>
       {expanded && hasDisplayContent && (
         <div
-          ref={contentRef}
+          ref={setContentNode}
           data-thinking-content="expanded"
+          {...scrollFadeProps}
           className="scrollbar-autohide codex-edge-fade relative mb-1.5 mt-1 max-h-[8.75rem] overflow-y-auto py-0.5 pl-1 text-[13px] text-[var(--color-text-secondary)]"
         >
           {isActive ? (
@@ -135,43 +165,4 @@ function StreamingThinkingMarkdown({ content }: { content: string }) {
       />
     </div>
   )
-}
-
-const THINKING_PREVIEW_MAX_CHARS = 160
-/** A short line ending in a colon is a heading for what comes after it. */
-const THINKING_OPENER_MAX_CHARS = 24
-
-function cleanThinkingLines(content: string): string[] {
-  const lines: string[] = []
-  for (const rawLine of content.split('\n')) {
-    const line = rawLine
-      .trim()
-      .replace(/^#{1,6}\s+/, '')
-      .replace(/^[-*+]\s+/, '')
-      .replace(/^>\s*/, '')
-      .replace(/^\d+\.\s+/, '')
-      .trim()
-    if (!line || line === '---') continue
-    lines.push(line)
-  }
-  return lines
-}
-
-export function thinkingPreview(content: string, options: { streaming?: boolean } = {}): string {
-  const lines = cleanThinkingLines(content)
-  if (lines.length === 0) return ''
-
-  const picked = options.streaming
-    ? lines[lines.length - 1]!
-    : pickSettledPreviewLine(lines)
-
-  return picked.length > THINKING_PREVIEW_MAX_CHARS
-    ? `${picked.slice(0, THINKING_PREVIEW_MAX_CHARS)}…`
-    : picked
-}
-
-function pickSettledPreviewLine(lines: string[]): string {
-  const first = lines[0]!
-  const isBareHeading = first.length <= THINKING_OPENER_MAX_CHARS && /[:：]$/.test(first)
-  return isBareHeading ? lines[1] ?? first : first
 }
