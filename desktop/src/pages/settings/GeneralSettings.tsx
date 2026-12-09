@@ -962,6 +962,14 @@ export function GeneralSettings() {
       >
         <SettingsGroup>
           <SettingsBlock className="px-4 py-4">
+            {isRemoteMode ? (
+              <p
+                data-testid="theme-diy-remote-notice"
+                className="mb-3 text-xs leading-5 text-[var(--color-text-secondary)]"
+              >
+                {t('settings.general.appearance.remoteThemeDiyNotice')}
+              </p>
+            ) : null}
             {followSystemTheme ? (
               <div className="flex flex-col gap-4">
                 <div>
@@ -982,11 +990,13 @@ export function GeneralSettings() {
                       />
                     ))}
                   </div>
-                  <CustomThemeGallery
-                    groundFilter="light"
-                    selectedThemeId={customThemeState.lightCustomThemeId}
-                    onSelect={(themeId) => void selectCustomTheme(themeId, 'light')}
-                  />
+                  {!isRemoteMode && (
+                    <CustomThemeGallery
+                      groundFilter="light"
+                      selectedThemeId={customThemeState.lightCustomThemeId}
+                      onSelect={(themeId) => void selectCustomTheme(themeId, 'light')}
+                    />
+                  )}
                 </div>
                 <div>
                   <p className="mb-2 text-xs text-[var(--color-text-tertiary)]">
@@ -1006,11 +1016,13 @@ export function GeneralSettings() {
                       />
                     ))}
                   </div>
-                  <CustomThemeGallery
-                    groundFilter="dark"
-                    selectedThemeId={customThemeState.darkCustomThemeId}
-                    onSelect={(themeId) => void selectCustomTheme(themeId, 'dark')}
-                  />
+                  {!isRemoteMode && (
+                    <CustomThemeGallery
+                      groundFilter="dark"
+                      selectedThemeId={customThemeState.darkCustomThemeId}
+                      onSelect={(themeId) => void selectCustomTheme(themeId, 'dark')}
+                    />
+                  )}
                 </div>
               </div>
             ) : (
@@ -1029,10 +1041,12 @@ export function GeneralSettings() {
                     />
                   ))}
                 </div>
-                <CustomThemeGallery
-                  selectedThemeId={customThemeState.activeCustomThemeId}
-                  onSelect={(themeId) => void selectCustomTheme(themeId, 'active')}
-                />
+                {!isRemoteMode && (
+                  <CustomThemeGallery
+                    selectedThemeId={customThemeState.activeCustomThemeId}
+                    onSelect={(themeId) => void selectCustomTheme(themeId, 'active')}
+                  />
+                )}
               </div>
             )}
           </SettingsBlock>

@@ -16,6 +16,7 @@ describe('ServerConnectionSettings', () => {
   const testConnectionSpy = vi.fn()
   const claimPairingSpy = vi.fn()
   const requestSwitchSpy = vi.fn()
+  const requestOpenSpy = vi.fn()
   const stopLocalSpy = vi.fn()
 
   beforeEach(() => {
@@ -26,6 +27,7 @@ describe('ServerConnectionSettings', () => {
     testConnectionSpy.mockReset()
     claimPairingSpy.mockReset()
     requestSwitchSpy.mockReset().mockResolvedValue(true)
+    requestOpenSpy.mockReset().mockResolvedValue(true)
     stopLocalSpy.mockReset().mockResolvedValue(undefined)
 
     useServerConnectionStore.setState({
@@ -82,6 +84,7 @@ describe('ServerConnectionSettings', () => {
       testConnection: testConnectionSpy,
       claimPairing: claimPairingSpy,
       requestSwitchProfile: requestSwitchSpy,
+      requestOpenProfile: requestOpenSpy,
       stopLocalSidecar: stopLocalSpy,
     })
   })
@@ -130,7 +133,21 @@ describe('ServerConnectionSettings', () => {
 
     const switchLocalBtn = screen.getByRole('button', { name: /切换回本地运行|Switch Back to Local/i })
     fireEvent.click(switchLocalBtn)
-    await waitFor(() => expect(requestSwitchSpy).toHaveBeenCalledWith('local'))
+    await waitFor(() => expect(requestOpenSpy).toHaveBeenCalledWith('local'))
+    // Switching back to local is the window adopting its own environment, not a
+    // process-wide switch, so the settings page never calls the process-level action.
+    expect(requestSwitchSpy).not.toHaveBeenCalled()
+  })
+
+  it('opens a remote environment through the window-level entry instead of switching the process', async () => {
+    useServerConnectionStore.setState({ activeMode: 'local', activeProfileId: 'local' })
+    render(<ServerConnectionSettings />)
+
+    const connectBtn = screen.getByRole('button', { name: 'Connect' })
+    fireEvent.click(connectBtn)
+
+    await waitFor(() => expect(requestOpenSpy).toHaveBeenCalledWith('srv-ubuntu'))
+    expect(requestSwitchSpy).not.toHaveBeenCalled()
   })
 
   it('opens the Add Remote Server modal with manual config collapsed by default, validates, warns on public HTTP, saves, and immediately switches', async () => {
@@ -211,7 +228,7 @@ describe('ServerConnectionSettings', () => {
       })
     })
     await waitFor(() => {
-      expect(requestSwitchSpy).toHaveBeenCalledWith('srv-2')
+      expect(requestOpenSpy).toHaveBeenCalledWith('srv-2')
     })
   })
 
@@ -263,7 +280,7 @@ describe('ServerConnectionSettings', () => {
       })
     })
     await waitFor(() => {
-      expect(requestSwitchSpy).toHaveBeenCalledWith('srv-paired')
+      expect(requestOpenSpy).toHaveBeenCalledWith('srv-paired')
     })
   })
 
@@ -340,7 +357,7 @@ describe('ServerConnectionSettings', () => {
       lastKnownOs: 'linux/x64',
       lastKnownVersion: '0.9.2',
     })
-    requestSwitchSpy.mockImplementation(async (profileId: string) => {
+    requestOpenSpy.mockImplementation(async (profileId: string) => {
       useServerConnectionStore.setState({
         activeProfileId: profileId,
         activeMode: 'remote',
