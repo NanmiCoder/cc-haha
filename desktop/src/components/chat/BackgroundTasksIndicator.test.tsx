@@ -195,6 +195,32 @@ describe('BackgroundTasksIndicator', () => {
     fireEvent.focus(trigger)
     expect(screen.getByTestId('background-tasks-popover')).toBeInTheDocument()
   })
+
+  it('opens the activity panel and adds touch target padding when clicking a shell task on mobile viewport', () => {
+    document.documentElement.setAttribute('data-touch-h5', 'true')
+    try {
+      render(
+        <BackgroundTasksIndicator
+          sessionId={SESSION_ID}
+          backgroundTasks={{
+            ci: makeTask({ taskId: 'ci-mobile', taskType: 'local_bash', description: 'Run mobile check' }),
+          }}
+          messages={[]}
+        />,
+      )
+
+      const trigger = screen.getByTestId('background-tasks-indicator')
+      expect(trigger).toHaveClass('min-h-9')
+
+      fireEvent.click(trigger)
+      fireEvent.click(screen.getByTestId('background-tasks-popover-item-ci-mobile'))
+
+      expect(useActivityPanelStore.getState().isOpen(SESSION_ID)).toBe(true)
+      expect(useWorkspaceStore.getState().getSession(SESSION_ID).tabs).toHaveLength(0)
+    } finally {
+      document.documentElement.removeAttribute('data-touch-h5')
+    }
+  })
 })
 
 describe('RunningSubagentsIndicator', () => {

@@ -23,6 +23,7 @@ import { useSettingsStore } from './settingsStore'
 import { useUIStore } from './uiStore'
 import { useBrowserUseStore } from './browserUseStore'
 import { useLivePreviewPipStore } from './livePreviewPipStore'
+import { canUseLivePreviewPip } from '../lib/livePreviewPipCapability'
 import { ASK_USER_QUESTION_CLARIFY_MESSAGE } from '../../../src/constants/messages'
 import { isModelReasoningEffort } from '../../../src/shared/modelReasoning'
 import { OPENAI_OFFICIAL_PROVIDER_ID } from '../constants/openaiOfficialProvider'
@@ -7065,14 +7066,20 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       }
       case 'browser_use_activity':
         useBrowserUseStore.getState().applyActivityEvent(sessionId, msg.activity)
-        useLivePreviewPipStore.getState().ingestBrowserActivity(sessionId, msg.activity)
+        if (canUseLivePreviewPip()) {
+          useLivePreviewPipStore.getState().ingestBrowserActivity(sessionId, msg.activity)
+        }
         break
       case 'browser_use_takeover':
         useBrowserUseStore.getState().applyTakeoverEvent(sessionId, msg.takeover)
-        useLivePreviewPipStore.getState().ingestBrowserTakeover(sessionId, msg.takeover)
+        if (canUseLivePreviewPip()) {
+          useLivePreviewPipStore.getState().ingestBrowserTakeover(sessionId, msg.takeover)
+        }
         break
       case 'computer_use_preview':
-        useLivePreviewPipStore.getState().ingestComputerUseEvent(msg.preview)
+        if (canUseLivePreviewPip()) {
+          useLivePreviewPipStore.getState().ingestComputerUseEvent(msg.preview)
+        }
         break
       case 'theme_state_updated':
         void import('./customThemeStore').then(({ useCustomThemeStore }) => {

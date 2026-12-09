@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   buildMainSessionActivityModel,
   buildSessionActivityModel,
+  countRunningSessionActivity,
   getMainSessionActivityModel,
   getVisibleActivitySections,
   hasRunningSessionActivity,
@@ -3041,5 +3042,25 @@ describe('hasRunningSessionActivity', () => {
 
     expect(hasVisibleSessionActivity(model)).toBe(true)
     expect(hasRunningSessionActivity(model)).toBe(false)
+    expect(countRunningSessionActivity(model)).toBe(0)
+    expect(model.badgeCount).toBeGreaterThan(0)
+  })
+
+  it('counts only actively running / in_progress non-group rows in countRunningSessionActivity', () => {
+    const model = buildMainSessionActivityModel({
+      ...base,
+      tasks: [
+        task({ id: 't1', subject: 'Run tests', status: 'in_progress' }),
+        task({ id: 't2', subject: 'Lint code', status: 'pending' }),
+        task({ id: 't3', subject: 'Build app', status: 'completed' }),
+      ],
+      isForegroundTurnActive: true,
+      backgroundTasks: [
+        background({ taskId: 'sh-run', toolUseId: 'tool-run', taskType: 'local_bash', status: 'running' }),
+        background({ taskId: 'sh-fail', toolUseId: 'tool-fail', taskType: 'local_bash', status: 'failed' }),
+      ],
+    })
+
+    expect(countRunningSessionActivity(model)).toBe(2)
   })
 })

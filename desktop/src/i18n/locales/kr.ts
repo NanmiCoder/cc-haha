@@ -3485,6 +3485,7 @@ export const kr: Record<TranslationKey, string> = {
   'chat.capabilities.skillInstall': '설치',
   'chat.capabilities.skillInstalling': '설치 중…',
   'chat.capabilities.skillsBrowse': '스킬 마켓 둘러보기',
+  'chat.capabilities.marketDesktopOnly': '커넥터 및 플러그인 관리는 데스크톱 앱에서 진행하세요.',
   'chat.capabilities.connectorsConnected': '연결됨',
   'chat.capabilities.connectorsNeedsAction': '확인 필요',
   'chat.capabilities.connectorsSuggested': '추천',

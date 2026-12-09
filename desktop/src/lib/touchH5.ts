@@ -16,12 +16,40 @@
 export const TOUCH_H5_ATTRIBUTE = 'data-touch-h5'
 export const TOUCH_H5_KEYBOARD_ATTRIBUTE = 'data-touch-h5-keyboard'
 export const TOUCH_H5_VIEWPORT_HEIGHT_VAR = '--touch-h5-viewport-height'
+/** Mirrored by the phone fast path in index.html. */
+export const COARSE_POINTER_QUERY = '(pointer: coarse)'
+export const FINE_POINTER_QUERY = '(pointer: fine)'
 
 /** True when initializeTouchH5 marked this document as a touch-H5 runtime. */
 export function isTouchH5Document(
   doc: Document | undefined = typeof document === 'undefined' ? undefined : document,
 ): boolean {
   return !!doc?.documentElement.hasAttribute(TOUCH_H5_ATTRIBUTE)
+}
+
+/**
+ * True when the current browser's primary pointer is touch (phones, tablets,
+ * undocked 2-in-1s, or legacy browsers that marked `data-touch-h5` without
+ * pointer media query support). Always false in the Electron desktop shell.
+ */
+export function isTouchPrimaryPointer(
+  win: WindowLike | undefined = typeof window === 'undefined' ? undefined : window,
+): boolean {
+  if (!win || win.desktopHost) return false
+  let coarse = false
+  let fine = false
+  try {
+    if (typeof win.matchMedia === 'function') {
+      coarse = win.matchMedia(COARSE_POINTER_QUERY).matches
+      fine = win.matchMedia(FINE_POINTER_QUERY).matches
+    }
+  } catch {
+    coarse = false
+    fine = false
+  }
+  if (coarse) return true
+  if (fine) return false
+  return isTouchH5Document(win.document)
 }
 
 export type TouchH5Environment = {

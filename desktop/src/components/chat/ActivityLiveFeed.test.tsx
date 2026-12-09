@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import '@testing-library/jest-dom'
 import { Brain, FileText, SquareTerminal } from 'lucide-react'
 import { ActivityLiveFeed, ThinkingLiveFeed } from './ActivityLiveFeed'
+import { ThinkingBlock } from './ThinkingBlock'
 import type { LiveActivityFeedSnapshot } from './activityGroupModel'
 import { useChatStore } from '@/stores/chatStore'
 import { useSettingsStore } from '@/stores/settingsStore'
@@ -140,10 +141,13 @@ describe('ActivityLiveFeed (V1-A)', () => {
     expect(feed.querySelector('[data-activity-live-label="true"]')).toHaveTextContent('Waiting for next step…')
   })
 
-  it('omits the previous row in singleRow (phone sheet) mode', () => {
+  it('omits the previous row and renders a min-h-9 button in singleRow (phone sheet) mode', () => {
     render(<ActivityLiveFeed snapshot={makeSnapshot()} stepCount={4} singleRow onExpand={() => {}} />)
 
     const feed = screen.getByTestId('activity-live-feed')
+    expect(feed.tagName).toBe('BUTTON')
+    expect(feed).toHaveAttribute('type', 'button')
+    expect(feed).toHaveClass('min-h-9')
     expect(feed.querySelector('[data-activity-live-prev="true"]')).toBeNull()
     expect(feed.querySelector('[data-activity-live-label="true"]')).toHaveTextContent('swift test --parallel')
   })
@@ -201,11 +205,32 @@ describe('ThinkingLiveFeed (V1-A)', () => {
     )
 
     const feed = screen.getByTestId('thinking-live-feed')
+    expect(feed.tagName).toBe('BUTTON')
+    expect(feed).toHaveAttribute('type', 'button')
     expect(feed.querySelector('[data-thinking-live-prev="true"]')).toHaveTextContent('Checking StatusBarController.swift')
     expect(feed.querySelector('[data-thinking-live-curr="true"]')).toHaveTextContent('Found stale visibleFrame cache')
     expect(feed.querySelector('.activity-live-cursor')).not.toBeNull()
 
     fireEvent.click(feed)
     expect(onExpand).toHaveBeenCalledTimes(1)
+  })
+
+  it('uses singleRow min-h-9 button when ThinkingBlock renders in touch/mobile viewport', () => {
+    document.documentElement.setAttribute('data-touch-h5', 'true')
+    try {
+      render(
+        <ThinkingBlock
+          isActive
+          content={'Checking StatusBarController.swift\nFound stale visibleFrame cache'}
+        />,
+      )
+      const feed = screen.getByTestId('thinking-live-feed')
+      expect(feed.tagName).toBe('BUTTON')
+      expect(feed).toHaveClass('min-h-9')
+      expect(feed.querySelector('[data-thinking-live-prev="true"]')).toBeNull()
+      expect(feed.querySelector('[data-thinking-live-curr="true"]')).toHaveTextContent('Found stale visibleFrame cache')
+    } finally {
+      document.documentElement.removeAttribute('data-touch-h5')
+    }
   })
 })

@@ -2,6 +2,7 @@ import { useState, useCallback, useLayoutEffect, useMemo, useRef } from 'react'
 import { getDisclosure, setDisclosure } from '../../lib/disclosureMemory'
 import { ChevronRight } from 'lucide-react'
 import { useTranslation } from '../../i18n'
+import { useMobileViewport } from '@/hooks/useMobileViewport'
 import { useScrollEdgeFade } from '@/hooks/useScrollEdgeFade'
 import { useActivityDisplayModeStore } from '@/stores/activityDisplayModeStore'
 import { MarkdownRenderer } from '../markdown/MarkdownRenderer'
@@ -41,6 +42,7 @@ export function ThinkingBlock({
   showLiveFeed?: boolean
 }) {
   const t = useTranslation()
+  const isMobileViewport = useMobileViewport()
   const isDetailed = useActivityDisplayModeStore((state) => state.mode === 'detailed')
   const [pinnedExpanded, setPinnedExpanded] = useState<boolean | null>(null)
   const defaultExpanded = isDetailed && isActive
@@ -120,6 +122,7 @@ export function ThinkingBlock({
         <ThinkingLiveFeed
           lines={liveFeedLines}
           sessionId={sessionId}
+          singleRow={isMobileViewport}
           onExpand={toggleExpanded}
         />
       ) : null}

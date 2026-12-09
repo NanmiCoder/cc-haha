@@ -4,6 +4,7 @@ import { Terminal, Users, Zap, type LucideIcon } from 'lucide-react'
 import { StatusDot } from '@/components/ui/Badge'
 import { useAnchoredPosition } from '@/hooks/useAnchoredPosition'
 import { useDismissable } from '@/hooks/useDismissable'
+import { useMobileViewport } from '@/hooks/useMobileViewport'
 import { useTranslation } from '@/i18n'
 import {
   listRunningNonSubagentBackgroundTasks,
@@ -72,6 +73,7 @@ function RunningItemsPopoverIndicator({
   onSelectItem,
 }: RunningItemsPopoverIndicatorProps) {
   const menuId = useId()
+  const isMobile = useMobileViewport()
   const triggerRef = useRef<HTMLButtonElement>(null)
   const popoverRef = useRef<HTMLDivElement>(null)
   const closeTimerRef = useRef<number | null>(null)
@@ -197,7 +199,9 @@ function RunningItemsPopoverIndicator({
           cancelScheduledClose()
           setOpen((current) => !current)
         }}
-        className="inline-flex items-center gap-1.5 rounded-[var(--radius-control)] py-0.5 text-[13px] font-normal leading-5 text-[var(--color-text-tertiary)] transition-colors hover:text-[var(--color-text-secondary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]"
+        className={`inline-flex items-center gap-1.5 rounded-[var(--radius-control)] ${
+          isMobile ? 'min-h-9 px-1.5' : 'py-0.5'
+        } text-[13px] font-normal leading-5 text-[var(--color-text-tertiary)] transition-colors hover:text-[var(--color-text-secondary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]`}
       >
         {leadingAdornment}
         <span>{label}</span>
@@ -213,6 +217,7 @@ export function BackgroundTasksIndicator({
   messages,
 }: BackgroundTasksIndicatorProps) {
   const t = useTranslation()
+  const isMobile = useMobileViewport()
 
   const items = useMemo<RunningTaskPopoverItem[]>(
     () => listRunningNonSubagentBackgroundTasks(backgroundTasks)
@@ -226,7 +231,7 @@ export function BackgroundTasksIndicator({
   )
 
   const handleOpenTask = useCallback((task: BackgroundAgentTask, title: string) => {
-    if (task.taskType === 'local_workflow') {
+    if (task.taskType === 'local_workflow' || isMobile) {
       useActivityPanelStore.getState().open(sessionId)
       return
     }
@@ -235,7 +240,7 @@ export function BackgroundTasksIndicator({
       title,
       toolUseId: task.toolUseId,
     })
-  }, [sessionId])
+  }, [isMobile, sessionId])
 
   if (items.length === 0) return null
 

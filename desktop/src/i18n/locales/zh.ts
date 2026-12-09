@@ -3480,6 +3480,7 @@ export const zh: Record<TranslationKey, string> = {
   'chat.capabilities.skillInstall': '安装',
   'chat.capabilities.skillInstalling': '安装中…',
   'chat.capabilities.skillsBrowse': '浏览技能市场',
+  'chat.capabilities.marketDesktopOnly': '请在电脑端管理连接器与插件。',
   'chat.capabilities.connectorsConnected': '已连接',
   'chat.capabilities.connectorsNeedsAction': '需要处理',
   'chat.capabilities.connectorsSuggested': '推荐',

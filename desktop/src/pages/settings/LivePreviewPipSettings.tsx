@@ -5,13 +5,13 @@ import {
   SettingsSwitchRow,
 } from '@/components/settings/SettingsSection'
 import { useTranslation } from '@/i18n'
-import { isTouchH5Document } from '@/lib/touchH5'
+import { canUseLivePreviewPip } from '@/lib/livePreviewPipCapability'
 import { useLivePreviewPipStore } from '@/stores/livePreviewPipStore'
 import { useUIStore } from '@/stores/uiStore'
 
 export function LivePreviewPipSettings({ titleBadge }: { titleBadge?: ReactNode } = {}) {
   const t = useTranslation()
-  const isTouchH5 = isTouchH5Document()
+  const pipSupported = canUseLivePreviewPip()
   const enabled = useLivePreviewPipStore((s) => s.enabled)
   const preferencesLoaded = useLivePreviewPipStore((s) => s.preferencesLoaded)
   const saving = useLivePreviewPipStore((s) => s.saving)
@@ -20,11 +20,11 @@ export function LivePreviewPipSettings({ titleBadge }: { titleBadge?: ReactNode 
   const addToast = useUIStore((s) => s.addToast)
 
   useEffect(() => {
-    if (isTouchH5 || preferencesLoaded) return
+    if (!pipSupported || preferencesLoaded) return
     void hydratePreferences()
-  }, [hydratePreferences, isTouchH5, preferencesLoaded])
+  }, [hydratePreferences, pipSupported, preferencesLoaded])
 
-  if (isTouchH5) return null
+  if (!pipSupported) return null
 
   return (
     <SettingsSection

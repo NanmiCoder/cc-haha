@@ -50,8 +50,9 @@ describe('ThinkingBlock', () => {
 
   it('shows the in-progress label while thinking is active', () => {
     render(<ThinkingBlock content="reasoning..." isActive />)
-    expect(screen.getByRole('button')).toHaveTextContent('思考中')
-    expect(screen.getByRole('button')).not.toHaveTextContent('已思考')
+    const toggle = screen.getByRole('button', { expanded: false })
+    expect(toggle).toHaveTextContent('思考中')
+    expect(toggle).not.toHaveTextContent('已思考')
   })
 
   it('shows the done label once thinking has completed', () => {
@@ -68,9 +69,9 @@ describe('ThinkingBlock', () => {
   it('localizes both labels in English', () => {
     useSettingsStore.setState({ locale: 'en' })
     const { rerender } = render(<ThinkingBlock content="reasoning..." isActive />)
-    expect(screen.getByRole('button')).toHaveTextContent('Thinking')
+    expect(screen.getByRole('button', { expanded: false })).toHaveTextContent('Thinking')
     rerender(<ThinkingBlock content="reasoning..." isActive={false} />)
-    expect(screen.getByRole('button')).toHaveTextContent('Thought')
+    expect(screen.getByRole('button', { expanded: false })).toHaveTextContent('Thought')
   })
 
   it('draws a quiet borderless row whose chevron turns and reveals a flush edge-faded body when open', () => {
@@ -111,7 +112,7 @@ describe('ThinkingBlock', () => {
     const settled = Array.from({ length: 4 }, (_, index) => paragraph(index + 1)).join('\n\n')
     const before = `${settled}\n\nStill thinking about`
     const { container, rerender } = render(<ThinkingBlock content={before} isActive />)
-    fireEvent.click(screen.getByRole('button'))
+    fireEvent.click(screen.getByRole('button', { expanded: false }))
     const body = container.querySelector('[data-thinking-content="expanded"]')!
     const segmentsBefore = Array.from(body.querySelectorAll('.markdown-prose'))
     expect(segmentsBefore.length).toBeGreaterThan(1)
@@ -132,7 +133,7 @@ describe('ThinkingBlock', () => {
     const paragraph = (index: number) => `Paragraph ${index}: ${'reasoning about the request '.repeat(40)}`.trim()
     const content = `${Array.from({ length: 4 }, (_, index) => paragraph(index + 1)).join('\n\n')}\n\nDone.`
     const { container, rerender } = render(<ThinkingBlock content={content} isActive />)
-    fireEvent.click(screen.getByRole('button'))
+    fireEvent.click(screen.getByRole('button', { expanded: false }))
     expect(container.querySelectorAll('.markdown-prose').length).toBeGreaterThan(1)
 
     rerender(<ThinkingBlock content={content} isActive={false} />)
@@ -194,7 +195,7 @@ describe('ThinkingBlock', () => {
 
   it('pins streaming thinking to the bottom before syncing fade so data-fade-bottom never flickers true (#2084)', () => {
     const { container, rerender } = render(<ThinkingBlock content="Step 1: inspect" isActive />)
-    fireEvent.click(screen.getByRole('button'))
+    fireEvent.click(screen.getByRole('button', { expanded: false }))
     const expandedBody = container.querySelector<HTMLElement>('[data-thinking-content="expanded"]')!
 
     let scrollHeight = 200

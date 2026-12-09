@@ -19,7 +19,7 @@ import { IconButton } from '@/components/ui/IconButton'
 import { Modal } from '@/components/ui/Modal'
 import { useTranslation } from '@/i18n'
 import { cx } from '@/lib/cx'
-import { isTouchH5Document } from '@/lib/touchH5'
+import { canUseLivePreviewPip } from '@/lib/livePreviewPipCapability'
 import { workspaceOpen } from '@/lib/workspace/openTarget'
 import {
   useLivePreviewPipStore,
@@ -93,14 +93,14 @@ function isBrowserTabVisibleInSidePanel(
 }
 
 export function useIsLiveAutomationPipVisible(sessionId: string | null | undefined): boolean {
-  const isTouchH5 = isTouchH5Document()
+  const pipSupported = canUseLivePreviewPip()
   const enabled = useLivePreviewPipStore((s) => s.enabled)
   const sessionPip = useLivePreviewPipStore((s) => (sessionId ? s.bySession[sessionId] : undefined))
   const workspaceSession = useWorkspaceStore(
     (s) => (sessionId ? s.bySession[sessionId] ?? EMPTY_WORKSPACE_SESSION : EMPTY_WORKSPACE_SESSION),
   )
 
-  if (!enabled || isTouchH5 || !sessionId || !sessionPip || sessionPip.dismissed) {
+  if (!enabled || !pipSupported || !sessionId || !sessionPip || sessionPip.dismissed) {
     return false
   }
   const computerTrack = sessionPip.tracks.computer
@@ -129,7 +129,7 @@ export function LiveAutomationPip({
   compact?: boolean
 }) {
   const t = useTranslation()
-  const isTouchH5 = isTouchH5Document()
+  const pipSupported = canUseLivePreviewPip()
   const enabled = useLivePreviewPipStore((s) => s.enabled)
   const sessionPip = useLivePreviewPipStore((s) => (sessionId ? s.bySession[sessionId] : undefined))
   const setActiveSource = useLivePreviewPipStore((s) => s.setActiveSource)
@@ -161,7 +161,7 @@ export function LiveAutomationPip({
 
   useBrowserPipStream({
     sessionId,
-    enabled: enabled && !isTouchH5,
+    enabled: enabled && pipSupported,
     active: visible && browserStreamActive,
     tabId: browserTrack?.browserTabId,
     target: browserTrack?.browserTarget,
@@ -310,7 +310,7 @@ export function LiveAutomationPip({
     })
   }, [addToast, computerTrack?.appBundleId, t])
 
-  if (!enabled || !visible || isTouchH5 || !sessionId || !sessionPip || sessionPip.dismissed || !track) {
+  if (!enabled || !visible || !pipSupported || !sessionId || !sessionPip || sessionPip.dismissed || !track) {
     return null
   }
 

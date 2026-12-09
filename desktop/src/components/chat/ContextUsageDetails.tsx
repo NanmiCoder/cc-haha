@@ -114,10 +114,12 @@ function SessionStatGrid({
   stats,
   labels,
   density,
+  showTtftDetail = false,
 }: {
   stats: ContextUsageSessionStats
   labels: ContextUsageDetailsProps['labels']
   density: 'compact' | 'comfortable'
+  showTtftDetail?: boolean
 }) {
   const labelClass = 'truncate text-xs text-[var(--color-text-tertiary)]'
   const valueClass = density === 'compact'
@@ -144,6 +146,14 @@ function SessionStatGrid({
         >
           {stats.avgTtftMs === null ? '--' : formatTtftMs(stats.avgTtftMs)}
         </div>
+        {showTtftDetail && stats.ttftTooltip && (
+          <div
+            data-testid="session-ttft-detail"
+            className="mt-0.5 text-[11px] leading-4 text-[var(--color-text-tertiary)]"
+          >
+            {stats.ttftTooltip}
+          </div>
+        )}
       </div>
       <div className="min-w-0">
         <div className={labelClass}>{labels.sessionCacheHit}</div>
@@ -264,7 +274,12 @@ function ReadyBody({
       )}
 
       {sessionStats && (
-        <SessionStatGrid stats={sessionStats} labels={labels} density={density} />
+        <SessionStatGrid
+          stats={sessionStats}
+          labels={labels}
+          density={density}
+          showTtftDetail={variant === 'sheet'}
+        />
       )}
 
       {categories.length > 0 && (

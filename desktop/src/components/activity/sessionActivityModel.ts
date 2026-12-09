@@ -183,16 +183,29 @@ export function hasVisibleSessionActivity(model: SessionActivityModel): boolean 
 }
 
 /**
+ * Count visible activity items actively executing right now.
+ * Unlike `badgeCount` (which also includes pending/failed items), this only
+ * counts live work so mobile/toolbar spinners stop once work settles.
+ */
+export function countRunningSessionActivity(model: SessionActivityModel): number {
+  let count = 0
+  for (const sectionId of VISIBLE_ACTIVITY_SECTION_ORDER) {
+    for (const row of model.sections[sectionId].rows) {
+      if (!row.groupProgress && (row.status === 'running' || row.status === 'in_progress')) {
+        count += 1
+      }
+    }
+  }
+  return count
+}
+
+/**
  * Whether any visible activity item is actively executing right now.
  * Unlike `badgeCount` (which also includes pending/failed items), this only
  * fires for live work so toolbar indicators stay quiet once work settles.
  */
 export function hasRunningSessionActivity(model: SessionActivityModel): boolean {
-  return VISIBLE_ACTIVITY_SECTION_ORDER.some((sectionId) => (
-    model.sections[sectionId].rows.some(
-      (row) => !row.groupProgress && (row.status === 'running' || row.status === 'in_progress'),
-    )
-  ))
+  return countRunningSessionActivity(model) > 0
 }
 
 function isBadgeStatus(status: ActivityStatus): boolean {

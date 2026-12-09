@@ -65,7 +65,12 @@ import {
   SessionActivityPanel,
   type OpenSubagentPayload,
 } from '../components/activity/SessionActivityPanel'
-import { getMainSessionActivityModel, hasVisibleSessionActivity, type ActivityRow } from '../components/activity/sessionActivityModel'
+import {
+  countRunningSessionActivity,
+  getMainSessionActivityModel,
+  hasVisibleSessionActivity,
+  type ActivityRow,
+} from '../components/activity/sessionActivityModel'
 import { runsForSession, useWorkflowStore } from '../stores/workflowStore'
 import type { SessionListItem } from '../types/session'
 import type { ActiveGoalState, TokenUsage } from '../types/chat'
@@ -685,14 +690,14 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
     workflowRuns,
   ])
   const hasVisibleActivity = activityModel ? hasVisibleSessionActivity(activityModel) : false
-  const activityBadgeCount = activityModel?.badgeCount ?? 0
+  const runningActivityCount = activityModel ? countRunningSessionActivity(activityModel) : 0
 
   // The phone's top bar lives outside this page; it draws the activity pill
   // from what is published here.
   useEffect(() => {
     if (!isMobileLayout || !active || !activeTabId) return
-    useActivityPanelStore.getState().setMobileSummary(activeTabId, { visible: hasVisibleActivity, count: activityBadgeCount })
-  }, [active, activeTabId, activityBadgeCount, hasVisibleActivity, isMobileLayout])
+    useActivityPanelStore.getState().setMobileSummary(activeTabId, { visible: hasVisibleActivity, count: runningActivityCount })
+  }, [active, activeTabId, hasVisibleActivity, isMobileLayout, runningActivityCount])
 
   useEffect(() => {
     if (!activeTabId || !isActivityPanelOpen || hasVisibleActivity) return

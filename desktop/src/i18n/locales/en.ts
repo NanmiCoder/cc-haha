@@ -3482,6 +3482,7 @@ Row 9, all 8 cells: continuing from straight down, turning left through lower-le
   'chat.capabilities.skillInstall': 'Install',
   'chat.capabilities.skillInstalling': 'Installing…',
   'chat.capabilities.skillsBrowse': 'Browse the skill market',
+  'chat.capabilities.marketDesktopOnly': 'Manage connectors and plugins in the desktop app.',
   'chat.capabilities.connectorsConnected': 'Connected',
   'chat.capabilities.connectorsNeedsAction': 'Needs attention',
   'chat.capabilities.connectorsSuggested': 'Suggested',

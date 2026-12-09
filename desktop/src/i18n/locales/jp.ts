@@ -3483,6 +3483,7 @@ export const jp: Record<TranslationKey, string> = {
   'chat.capabilities.skillInstall': 'インストール',
   'chat.capabilities.skillInstalling': 'インストール中…',
   'chat.capabilities.skillsBrowse': 'スキルマーケットを見る',
+  'chat.capabilities.marketDesktopOnly': 'コネクタとプラグインの管理はデスクトップアプリで行ってください。',
   'chat.capabilities.connectorsConnected': '接続済み',
   'chat.capabilities.connectorsNeedsAction': '対応が必要',
   'chat.capabilities.connectorsSuggested': 'おすすめ',

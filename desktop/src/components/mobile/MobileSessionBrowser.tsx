@@ -8,7 +8,9 @@ import { SearchField } from '@/components/ui/SearchField'
 import { SkeletonRows } from '@/components/ui/Skeleton'
 import type { DesktopUiPreferencesResponse } from '../../api/desktopUiPreferences'
 import { useSessionListAutoRefresh } from '../../hooks/useSessionListAutoRefresh'
+import { useSidebarGitPrStatuses } from '../../hooks/useSidebarGitPrStatuses'
 import { useChatStore } from '../../stores/chatStore'
+import { useGitPrStatusStore } from '../../stores/gitPrStatusStore'
 import {
   resolveProjectDisplayName,
   useProjectDisplayNameRevision,
@@ -67,6 +69,10 @@ export function MobileSessionBrowser({
   const error = useSessionStore((state) => state.error)
   const indexStatus = useSessionStore((state) => state.indexStatus)
   const fetchSessions = useSessionStore((state) => state.fetchSessions)
+  const recentHistory = useSessionStore((state) => state.recentHistory)
+  const projectHistory = useSessionStore((state) => state.projectHistory)
+  const projectSessionTotals = useSessionStore((state) => state.projectSessionTotals)
+  const gitPrStatuses = useGitPrStatusStore((state) => state.statusesBySessionId)
   const tabs = useTabStore((state) => state.tabs)
   const chatSessions = useChatStore((state) => state.sessions)
   const projectDisplayNameRevision = useProjectDisplayNameRevision()
@@ -113,6 +119,49 @@ export function MobileSessionBrowser({
     () => buildMobileSessionGroups(filteredSessions, runningIds, attentionIds, Date.now(), pinnedSessionIds),
     [attentionIds, filteredSessions, pinnedSessionIds, runningIds],
   )
+  const renderedSessionIds = useMemo(
+    () => groups.flatMap((group) => group.sessions.map((session) => session.id)),
+    [groups],
+  )
+  const sessionsById = useMemo(
+    () => new Map(sessions.map((session) => [session.id, session])),
+    [sessions],
+  )
+
+  useSidebarGitPrStatuses({
+    sessionIds: renderedSessionIds,
+    activeSessionId: selectedSessionId,
+    runningSessionIds: runningIds,
+  })
+
+  const lastMissingLiveFetchKeyRef = useRef('')
+  useEffect(() => {
+    if (live.size === 0) {
+      lastMissingLiveFetchKeyRef.current = ''
+      return
+    }
+    if (isLoading) return
+    const missingIds = [...live.keys()].filter((id) => !sessionsById.has(id)).sort()
+    if (missingIds.length === 0) {
+      lastMissingLiveFetchKeyRef.current = ''
+      return
+    }
+    const missingKey = missingIds.join(',')
+    if (lastMissingLiveFetchKeyRef.current === missingKey) return
+    lastMissingLiveFetchKeyRef.current = missingKey
+    void fetchSessions()
+  }, [fetchSessions, isLoading, live, sessionsById])
+
+  useEffect(() => {
+    if (effectiveProjectKey !== null) return
+    if (!recentHistory.initialized && !recentHistory.isLoading && !recentHistory.error) {
+      void useSessionStore.getState().loadMoreRecentSessions()
+    }
+  }, [effectiveProjectKey, recentHistory.error, recentHistory.initialized, recentHistory.isLoading])
+
+  useEffect(() => () => {
+    useSessionStore.getState().releaseRecentHistory()
+  }, [])
 
   useEffect(() => {
     if (searchOpen) searchRef.current?.focus()
@@ -129,6 +178,33 @@ export function MobileSessionBrowser({
 
   const filtering = Boolean(query.trim()) || effectiveProjectKey !== null
   const showInitialLoading = isLoading && sessions.length === 0
+  const activeProjectHistory = effectiveProjectKey ? projectHistory[effectiveProjectKey] : undefined
+  const activeProjectTotal = effectiveProjectKey ? projectSessionTotals[effectiveProjectKey] : undefined
+  const loadedProjectCount = useMemo(
+    () => (effectiveProjectKey
+      ? visibleSessions.filter((session) => getSessionProjectKey(session) === effectiveProjectKey).length
+      : 0),
+    [effectiveProjectKey, visibleSessions],
+  )
+  const hasUnloadedProjectSessions = activeProjectTotal !== undefined && activeProjectTotal > loadedProjectCount
+  const hasMore = effectiveProjectKey === null
+    ? recentHistory.initialized && recentHistory.hasMore
+    : activeProjectHistory
+      ? activeProjectHistory.hasMore
+      : hasUnloadedProjectSessions
+  const isLoadingMore = effectiveProjectKey === null
+    ? recentHistory.isLoading && !showInitialLoading
+    : Boolean(activeProjectHistory?.isLoading) && !showInitialLoading
+  const loadMoreError = effectiveProjectKey === null
+    ? recentHistory.error
+    : activeProjectHistory?.error ?? null
+  const handleLoadMore = useCallback(() => {
+    if (effectiveProjectKey === null) {
+      void useSessionStore.getState().loadMoreRecentSessions()
+      return
+    }
+    void useSessionStore.getState().loadMoreProjectSessions(effectiveProjectKey)
+  }, [effectiveProjectKey])
 
   return (
     <div
@@ -223,12 +299,17 @@ export function MobileSessionBrowser({
             runningIds={runningIds}
             attentionIds={attentionIds}
             pinnedIds={pinnedSessionIdSet}
+            gitPrStatuses={gitPrStatuses}
             surface={variant}
             selectedSessionId={variant === 'pane' ? selectedSessionId : null}
             workspaceLabelFor={workspaceLabelFor}
             onOpen={(session) => openMobileSession(session.id)}
             onTogglePin={togglePinnedSession}
             onSessionDeleted={prunePinnedSession}
+            hasMore={hasMore}
+            isLoadingMore={isLoadingMore}
+            loadMoreError={loadMoreError}
+            onLoadMore={handleLoadMore}
           />
         )}
       </div>

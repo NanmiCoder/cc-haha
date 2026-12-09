@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import '@testing-library/jest-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { computerUseApi } from '@/api/computerUse'
+import { getAuthToken, getBaseUrl, setAuthToken, setBaseUrl } from '@/api/client'
 import { releaseWorkspaceSession } from '@/lib/workspace/releaseSession'
 import { useChatStore } from '@/stores/chatStore'
 import { useLivePreviewPipStore } from '@/stores/livePreviewPipStore'
@@ -287,5 +288,89 @@ describe('LiveAutomationPip', () => {
     // Releasing the session frees its in-memory recorded frames.
     releaseWorkspaceSession('sess-1')
     expect(useLivePreviewPipStore.getState().bySession['sess-1']).toBeUndefined()
+  })
+
+  it('stays hidden, does not open /ws/browser-use-live, and skips chatStore ingestion in LAN H5 and Touch-H5', () => {
+    const prevBaseUrl = getBaseUrl()
+    const prevToken = getAuthToken()
+    try {
+      useLivePreviewPipStore.setState({ enabled: true })
+
+      // LAN Desktop H5 browser (non-loopback + H5 token, without data-touch-h5)
+      setBaseUrl('http://192.168.1.25:3456')
+      setAuthToken('h5-lan-token')
+
+      // chatStore must not ingest preview/browser PiP events into livePreviewPipStore
+      useChatStore.getState().handleServerMessage('sess-lan', {
+        type: 'computer_use_preview',
+        preview: {
+          sessionId: 'sess-lan',
+          status: 'active',
+          platform: 'darwin',
+          appName: 'Notes',
+          frameDataUrl: 'data:image/jpeg;base64,LEAK',
+          timestamp: 1_000,
+        },
+      })
+      useChatStore.getState().handleServerMessage('sess-lan', {
+        type: 'browser_use_activity',
+        activity: {
+          id: 'act-lan',
+          sessionId: 'sess-lan',
+          tabId: 'wb-lan',
+          target: 'workspace',
+          kind: 'navigate',
+          action: 'navigate',
+          humanLabel: 'Open page',
+          url: 'https://example.com',
+          status: 'running',
+          timestamp: 1_100,
+        },
+      })
+      expect(useLivePreviewPipStore.getState().bySession['sess-lan']).toBeUndefined()
+
+      // Even if store already had a browser track, LiveAutomationPip must not render or open WS.
+      useLivePreviewPipStore.getState().ingestBrowserActivity('sess-lan', {
+        id: 'act-lan-seed',
+        sessionId: 'sess-lan',
+        tabId: 'wb-lan',
+        target: 'workspace',
+        kind: 'navigate',
+        action: 'navigate',
+        humanLabel: 'Open page',
+        url: 'https://example.com',
+        status: 'running',
+        timestamp: 1_200,
+      })
+      const { container, unmount } = render(<LiveAutomationPip sessionId="sess-lan" visible />)
+      expect(container.firstChild).toBeNull()
+      expect(FakeWebSocket.instances).toHaveLength(0)
+      unmount()
+
+      // Touch-H5 on loopback also skips ingestion and rendering.
+      setBaseUrl('http://127.0.0.1:3456')
+      setAuthToken(null)
+      document.documentElement.setAttribute('data-touch-h5', 'true')
+      useChatStore.getState().handleServerMessage('sess-touch', {
+        type: 'computer_use_preview',
+        preview: {
+          sessionId: 'sess-touch',
+          status: 'active',
+          platform: 'darwin',
+          appName: 'Finder',
+          frameDataUrl: 'data:image/jpeg;base64,TOUCH_LEAK',
+          timestamp: 1_300,
+        },
+      })
+      expect(useLivePreviewPipStore.getState().bySession['sess-touch']).toBeUndefined()
+
+      const touchRender = render(<LiveAutomationPip sessionId="sess-lan" visible />)
+      expect(touchRender.container.firstChild).toBeNull()
+      expect(FakeWebSocket.instances).toHaveLength(0)
+    } finally {
+      document.documentElement.removeAttribute('data-touch-h5')
+      setBaseUrl(prevBaseUrl)
+      setAuthToken(prevToken)
+    }
   })
 })

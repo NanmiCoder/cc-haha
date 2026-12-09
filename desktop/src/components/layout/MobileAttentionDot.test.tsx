@@ -1,7 +1,23 @@
-import { act, cleanup, render, screen } from '@testing-library/react'
+import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import '@testing-library/jest-dom'
 import { createDefaultSessionState, useChatStore, type PerSessionState } from '../../stores/chatStore'
+
+const liveMocks = vi.hoisted(() => ({
+  live: [] as Array<{ id: string; activityState: 'running' | 'waiting' }>,
+}))
+
+vi.mock('../../api/sessions', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../api/sessions')>()
+  return {
+    ...actual,
+    sessionsApi: {
+      ...actual.sessionsApi,
+      getLiveStatus: vi.fn(async () => ({ sessions: liveMocks.live })),
+    },
+  }
+})
+
 import { MobileAttentionDot } from './MobileAttentionDot'
 
 vi.mock('../../i18n', () => ({
@@ -25,11 +41,13 @@ function seed(sessions: Record<string, PerSessionState>) {
 
 describe('MobileAttentionDot', () => {
   beforeEach(() => {
+    liveMocks.live = []
     useChatStore.setState({ sessions: {} })
   })
 
   afterEach(() => {
     cleanup()
+    liveMocks.live = []
     useChatStore.setState({ sessions: {} })
   })
 
@@ -93,5 +111,27 @@ describe('MobileAttentionDot', () => {
     render(<MobileAttentionDot activeSessionId="a" />)
 
     expect(screen.getByTestId('mobile-attention-dot')).toHaveAttribute('aria-hidden', 'true')
+  })
+
+  it('lights when live activity reports another unconnected session is waiting, and defers to connected local state', async () => {
+    liveMocks.live = [{ id: 'remote-waiting', activityState: 'waiting' }]
+    seed({ a: session() })
+
+    const { rerender } = render(<MobileAttentionDot activeSessionId="a" />)
+    await waitFor(() => {
+      expect(screen.getByTestId('mobile-attention-dot')).toBeInTheDocument()
+    })
+
+    // Does not light when the waiting live session IS the active session.
+    rerender(<MobileAttentionDot activeSessionId="remote-waiting" />)
+    expect(screen.queryByTestId('mobile-attention-dot')).not.toBeInTheDocument()
+
+    // Does not light when that session has an authoritative connected local socket with no pending permission.
+    rerender(<MobileAttentionDot activeSessionId="a" />)
+    seed({
+      a: session(),
+      'remote-waiting': session({ connectionState: 'connected' }),
+    })
+    expect(screen.queryByTestId('mobile-attention-dot')).not.toBeInTheDocument()
   })
 })

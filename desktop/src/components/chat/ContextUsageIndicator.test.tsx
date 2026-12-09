@@ -1465,8 +1465,27 @@ describe('ContextUsageIndicator session usage', () => {
     // 3000ms TTFT summed across 2 requests -> 1.5s average, with tooltip surfacing avg + latest + count.
     expect(screen.getByTestId('session-ttft')).toHaveTextContent('1.5s')
     expect(screen.getByTestId('session-ttft')).toHaveAttribute('title', 'Avg TTFT 1.5s · Latest 1.2s (2 requests)')
+    expect(screen.queryByTestId('session-ttft-detail')).not.toBeInTheDocument()
     expect(screen.getByTestId('session-cost')).toHaveTextContent('$1.23')
     expect(sessionsApiMock.getSessionUsage).toHaveBeenCalledWith('session-1', expect.anything())
+  })
+
+  it('renders TTFT detail subline inside the mobile sheet so touch users see latest TTFT without hover', async () => {
+    runtimeMocks.isMobileViewport = true
+    try {
+      render(
+        <ContextUsageIndicator sessionId="session-1" chatState="idle" messageCount={1} />,
+      )
+      await waitFor(() => {
+        expect(screen.getByTestId('context-usage-indicator')).toHaveTextContent('21%')
+      })
+      fireEvent.click(screen.getByTestId('context-usage-indicator'))
+
+      expect(await screen.findByTestId('session-ttft')).toHaveTextContent('1.5s')
+      expect(screen.getByTestId('session-ttft-detail')).toHaveTextContent('Avg TTFT 1.5s · Latest 1.2s (2 requests)')
+    } finally {
+      runtimeMocks.isMobileViewport = false
+    }
   })
 
   it('withholds the TTFT reading when totalTtftCount is zero or absent', async () => {

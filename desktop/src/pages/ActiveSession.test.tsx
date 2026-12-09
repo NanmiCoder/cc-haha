@@ -1721,6 +1721,26 @@ describe('ActiveSession task polling', () => {
     })
     expect(useActivityPanelStore.getState().isOpen(sessionId)).toBe(false)
 
+    // Pending (non-running) rows keep Activity visible without inflating the running spinner count.
+    act(() => {
+      useCLITaskStore.setState({
+        sessionId,
+        tasks: [{
+          id: 'task-1',
+          subject: 'Draft implementation plan',
+          description: 'Create the first activity row',
+          status: 'pending',
+          blocks: [],
+          blockedBy: [],
+          taskListId: sessionId,
+        }],
+        completedAndDismissed: false,
+      })
+    })
+    await waitFor(() => {
+      expect(useActivityPanelStore.getState().mobileSummaryBySession[sessionId]).toEqual({ visible: true, count: 0 })
+    })
+
     act(() => useActivityPanelStore.getState().open(sessionId))
     expect(await screen.findByTestId('session-activity-sheet')).toBeInTheDocument()
     act(() => useActivityPanelStore.getState().close())

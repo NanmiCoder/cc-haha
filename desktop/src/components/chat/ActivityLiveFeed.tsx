@@ -119,11 +119,14 @@ export const ActivityLiveFeed = memo(function ActivityLiveFeed({
     : ''
 
   return (
-    <div
+    <button
+      type="button"
       data-testid="activity-live-feed"
       title={t('toolGroup.expandLiveActivity')}
       onClick={onExpand}
-      className="activity-live-feed group/live-feed relative mt-1 block w-full max-w-[38rem] cursor-pointer rounded-[var(--radius-sm)] py-0.5 pl-4 pr-1 text-left"
+      className={`activity-live-feed group/live-feed relative mt-1 w-full max-w-[38rem] cursor-pointer rounded-[var(--radius-sm)] py-0.5 pl-4 pr-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] ${
+        singleRow ? 'flex min-h-9 items-center' : 'block'
+      }`}
     >
       <span aria-hidden="true" className="activity-live-rail">
         <span
@@ -133,13 +136,13 @@ export const ActivityLiveFeed = memo(function ActivityLiveFeed({
         />
       </span>
 
-      <div
-        className={`flex flex-col justify-end gap-0.5 overflow-hidden ${
+      <span
+        className={`flex w-full min-w-0 flex-col justify-end gap-0.5 overflow-hidden ${
           showPrev ? 'activity-live-lines--dual h-[42px]' : 'h-5'
         }`}
       >
         {showPrev && prev ? (
-          <div
+          <span
             data-activity-live-prev="true"
             data-cascade={cascadeParity}
             className="activity-live-row-prev flex h-5 min-w-0 items-center gap-1.5 overflow-hidden whitespace-nowrap text-[12px] leading-5 text-[var(--color-text-tertiary)] opacity-75"
@@ -165,10 +168,10 @@ export const ActivityLiveFeed = memo(function ActivityLiveFeed({
                 {prevDurationLabel}
               </span>
             ) : null}
-          </div>
+          </span>
         ) : null}
 
-        <div
+        <span
           data-activity-live-label="true"
           data-activity-live-kind={curr.kind}
           data-cascade={cascadeParity}
@@ -200,15 +203,17 @@ export const ActivityLiveFeed = memo(function ActivityLiveFeed({
             <span aria-hidden="true" className="activity-live-cursor" />
           ) : null}
           <LiveTokenBadge sessionId={sessionId} />
-        </div>
-      </div>
-    </div>
+        </span>
+      </span>
+    </button>
   )
 })
 
 type ThinkingLiveFeedProps = {
   lines: string[]
   sessionId?: string | null
+  /** Phone/touch layout keeps a single compact row with a taller touch hit area. */
+  singleRow?: boolean
   onExpand: () => void
 }
 
@@ -219,12 +224,13 @@ type ThinkingLiveFeedProps = {
 export const ThinkingLiveFeed = memo(function ThinkingLiveFeed({
   lines,
   sessionId,
+  singleRow = false,
   onExpand,
 }: ThinkingLiveFeedProps) {
   const t = useTranslation()
   const currLine = lines[lines.length - 1] ?? ''
   const prevLine = lines.length >= 2 ? lines[lines.length - 2] ?? '' : ''
-  const showPrev = prevLine.length > 0
+  const showPrev = !singleRow && prevLine.length > 0
   const pulseSignature = `${lines.length}:${Math.floor(currLine.length / 24)}`
   const railPulse = useThrottledRailPulse(pulseSignature, currLine.length > 0)
   const cascadeParity = useStepCascadeParity(`${lines.length}:${prevLine}`)
@@ -232,11 +238,14 @@ export const ThinkingLiveFeed = memo(function ThinkingLiveFeed({
   if (!currLine) return null
 
   return (
-    <div
+    <button
+      type="button"
       data-testid="thinking-live-feed"
       title={t('toolGroup.expandLiveActivity')}
       onClick={onExpand}
-      className="activity-live-feed relative mt-1 block w-full max-w-[38rem] cursor-pointer rounded-[var(--radius-sm)] py-0.5 pl-4 pr-1 text-left"
+      className={`activity-live-feed relative mt-1 w-full max-w-[38rem] cursor-pointer rounded-[var(--radius-sm)] py-0.5 pl-4 pr-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] ${
+        singleRow ? 'flex min-h-9 items-center' : 'block'
+      }`}
     >
       <span aria-hidden="true" className="activity-live-rail">
         <span
@@ -246,22 +255,22 @@ export const ThinkingLiveFeed = memo(function ThinkingLiveFeed({
         />
       </span>
 
-      <div
-        className={`flex flex-col justify-end gap-0.5 overflow-hidden ${
+      <span
+        className={`flex w-full min-w-0 flex-col justify-end gap-0.5 overflow-hidden ${
           showPrev ? 'activity-live-lines--dual h-[42px]' : 'h-5'
         }`}
       >
         {showPrev ? (
-          <div
+          <span
             data-thinking-live-prev="true"
             data-cascade={cascadeParity}
             className="activity-live-row-prev flex h-5 min-w-0 items-center overflow-hidden whitespace-nowrap text-[12px] leading-5 text-[var(--color-text-tertiary)] opacity-75"
           >
             <span className="min-w-0 truncate">{prevLine}</span>
-          </div>
+          </span>
         ) : null}
 
-        <div
+        <span
           data-thinking-live-curr="true"
           data-cascade={cascadeParity}
           className="activity-live-row-curr flex h-5 min-w-0 items-center gap-1.5 overflow-hidden whitespace-nowrap text-[12px] leading-5 text-[var(--color-text-secondary)]"
@@ -271,8 +280,8 @@ export const ThinkingLiveFeed = memo(function ThinkingLiveFeed({
             <span aria-hidden="true" className="activity-live-cursor" />
           </span>
           <LiveTokenBadge sessionId={sessionId} />
-        </div>
-      </div>
-    </div>
+        </span>
+      </span>
+    </button>
   )
 })

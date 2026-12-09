@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import '@testing-library/jest-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { desktopUiPreferencesApi } from '@/api/desktopUiPreferences'
+import { getAuthToken, getBaseUrl, setAuthToken, setBaseUrl } from '@/api/client'
 import { useLivePreviewPipStore } from '@/stores/livePreviewPipStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { useUIStore } from '@/stores/uiStore'
@@ -61,9 +62,23 @@ describe('LivePreviewPipSettings', () => {
     expect(toggle).not.toBeChecked()
   })
 
-  it('stays hidden in touch H5 mode', () => {
+  it('stays hidden in touch H5 and LAN browser H5 modes', () => {
     document.documentElement.setAttribute('data-touch-h5', 'true')
-    const { container } = render(<LivePreviewPipSettings />)
-    expect(container.firstChild).toBeNull()
+    const touch = render(<LivePreviewPipSettings />)
+    expect(touch.container.firstChild).toBeNull()
+    touch.unmount()
+    document.documentElement.removeAttribute('data-touch-h5')
+
+    const prevBaseUrl = getBaseUrl()
+    const prevToken = getAuthToken()
+    try {
+      setBaseUrl('http://192.168.1.25:3456')
+      setAuthToken('h5-lan-token')
+      const lan = render(<LivePreviewPipSettings />)
+      expect(lan.container.firstChild).toBeNull()
+    } finally {
+      setBaseUrl(prevBaseUrl)
+      setAuthToken(prevToken)
+    }
   })
 })
