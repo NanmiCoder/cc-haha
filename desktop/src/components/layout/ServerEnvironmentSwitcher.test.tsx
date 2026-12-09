@@ -198,6 +198,21 @@ describe('ServerEnvironmentSwitcher', () => {
     expect(rememberSpy).toHaveBeenCalledWith('stop')
   })
 
+  it('explains that keeping the local service only lasts for this app run', async () => {
+    useServerConnectionStore.setState({
+      pendingBusySwitch: {
+        targetProfileId: 'srv-ubuntu',
+        busy: { localRunning: true, activeTasks: 1, publicAccessActive: false },
+      },
+    })
+
+    render(<ServerEnvironmentSwitcher expanded />)
+
+    expect(await screen.findByTestId('busy-keep-local-hint')).toHaveTextContent(
+      /only applies to this run of the app/i,
+    )
+  })
+
   it('names the stop option as ending running tasks and the mobile connection', async () => {
     useServerConnectionStore.setState({
       pendingBusySwitch: {

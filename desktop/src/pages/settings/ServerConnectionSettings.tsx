@@ -110,7 +110,7 @@ export function ServerConnectionSettings() {
   const dismissProfileReconnect = useServerConnectionStore((s) => s.dismissProfileReconnect)
   const testConnection = useServerConnectionStore((s) => s.testConnection)
   const claimPairing = useServerConnectionStore((s) => s.claimPairing)
-  const requestSwitchProfile = useServerConnectionStore((s) => s.requestSwitchProfile)
+  const requestOpenProfile = useServerConnectionStore((s) => s.requestOpenProfile)
   const stopLocalSidecar = useServerConnectionStore((s) => s.stopLocalSidecar)
 
   const [editor, setEditor] = useState<EditorState>(INITIAL_EDITOR_STATE)
@@ -243,7 +243,7 @@ export function ServerConnectionSettings() {
   const maybeSwitchAfterSave = async (savedProfile: ServerProfileSummary | undefined, shouldSwitch: boolean) => {
     if (!shouldSwitch || !savedProfile?.id) return
     setPendingOnboardingProfileId(savedProfile.id)
-    const switched = await requestSwitchProfile(savedProfile.id)
+    const switched = await requestOpenProfile(savedProfile.id)
     if (!switched) {
       setPendingOnboardingProfileId(null)
     }
@@ -651,7 +651,7 @@ export function ServerConnectionSettings() {
                 variant="primary"
                 size="base"
                 loading={switching}
-                onClick={() => void requestSwitchProfile(LOCAL_SERVER_PROFILE_ID)}
+                onClick={() => void requestOpenProfile(LOCAL_SERVER_PROFILE_ID)}
               >
                 {t('serverConnection.switchBackToLocal')}
               </Button>
@@ -778,7 +778,7 @@ export function ServerConnectionSettings() {
                       variant="primary"
                       size="base"
                       loading={switching}
-                      onClick={() => void requestSwitchProfile(profile.id)}
+                      onClick={() => void requestOpenProfile(profile.id)}
                     >
                       {t('serverConnection.switchButton')}
                     </Button>

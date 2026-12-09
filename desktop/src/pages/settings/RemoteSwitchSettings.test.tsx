@@ -46,6 +46,10 @@ describe('RemoteSwitchSettings', () => {
     expect(screen.getByRole('alert')).toHaveTextContent(
       'Stopping the local service ends running tasks and disconnects phone/remote access to this computer.',
     )
+    // The warning is the description of the busy-policy group, so a screen
+    // reader announces it when the group is focused.
+    const busyGroup = screen.getByRole('radiogroup', { name: 'When local tasks are running' })
+    expect(busyGroup).toHaveAttribute('aria-describedby', screen.getByRole('alert').id)
     expect(readRemoteSwitchPreference()).toEqual({ busyPolicy: 'stop', windowMode: 'ask' })
   })
 

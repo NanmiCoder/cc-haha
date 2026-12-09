@@ -352,6 +352,12 @@ export function ServerEnvironmentSwitcher({ expanded, activeLayer = true }: Serv
                   checked={rememberChoice}
                   onChange={(event) => setRememberChoice(event.target.checked)}
                 />
+                <p
+                  data-testid="busy-keep-local-hint"
+                  className="text-xs leading-5 text-[var(--color-text-tertiary)]"
+                >
+                  {t('serverConnection.busyKeepLocalHint')}
+                </p>
               </div>
             ) : ''
           }

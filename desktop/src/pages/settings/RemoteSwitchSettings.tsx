@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useId, useState } from 'react'
 import {
   SettingsGroup,
   SettingsRow,
@@ -30,6 +30,7 @@ export function RemoteSwitchSettings() {
   const t = useTranslation()
   const isRemoteWindow = useServerConnectionStore((state) => state.activeMode === 'remote')
   const [preference, setPreference] = useState<RemoteSwitchPreference>(() => readRemoteSwitchPreference())
+  const busyWarningId = useId()
 
   useEffect(() => {
     if (typeof window === 'undefined') return
@@ -105,6 +106,7 @@ export function RemoteSwitchSettings() {
         >
           <SegmentedControl<BusyPolicy>
             label={t('settings.remoteSwitch.busyPolicyTitle')}
+            describedBy={preference.busyPolicy === 'stop' ? busyWarningId : undefined}
             value={preference.busyPolicy}
             items={busyItems}
             onChange={(busyPolicy) => update({ busyPolicy })}
@@ -137,7 +139,7 @@ export function RemoteSwitchSettings() {
         </SettingsRow>
       </SettingsGroup>
       {preference.busyPolicy === 'stop' ? (
-        <p role="alert" className="mt-2 px-0.5 text-xs leading-5 text-[var(--color-error)]">
+        <p id={busyWarningId} role="alert" className="mt-2 px-0.5 text-xs leading-5 text-[var(--color-error)]">
           {t('settings.remoteSwitch.busyPolicyStopWarning')}
         </p>
       ) : null}

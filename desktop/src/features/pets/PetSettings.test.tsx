@@ -3,6 +3,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import '@testing-library/jest-dom'
 import type { DesktopPetPreferences } from '../../api/desktopUiPreferences'
 import { useSettingsStore } from '../../stores/settingsStore'
+import { useServerConnectionStore } from '../../stores/serverConnectionStore'
 import { PetSettings } from './PetSettings'
 
 const {
@@ -536,5 +537,15 @@ describe('PetSettings', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent(
       '图片长宽都要在 32 到 4096 像素之间，总像素数不超过 16,777,216。',
     )
+  })
+
+  it('renders nothing in a remote window, where the pet window belongs to the local connection', () => {
+    useServerConnectionStore.setState({ activeMode: 'remote' })
+    try {
+      const { container } = render(<PetSettings />)
+      expect(container).toBeEmptyDOMElement()
+    } finally {
+      useServerConnectionStore.setState({ activeMode: 'local' })
+    }
   })
 })
