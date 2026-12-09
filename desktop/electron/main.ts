@@ -35,10 +35,20 @@ import {
   isElectronIpcChannelAllowedForUsageWidgetWindow,
   validateElectronIpcPayload,
 } from './ipc/capabilities'
+import {
+  isSenderAllowedForLocalCapability,
+  LOCAL_CAPABILITY_GUARDS,
+  type LocalCapabilityGuard,
+} from './ipc/channelWindowGuards'
+import {
+  isServerProfilesSenderAllowed,
+  serverProfilesChannelAccess,
+} from './ipc/serverProfilesChannel'
 import { ElectronServerRuntime } from './services/serverRuntime'
 import {
   ServerProfileManager,
   configureMainRendererCsp,
+  remoteCspNeedsReload,
 } from './services/serverProfiles'
 import {
   readLocalProvidersForSync,
@@ -169,6 +179,10 @@ import {
   type ServerWindowSnapshot as RegistryWindowSnapshot,
   type ServerWindowStateChange as RegistryWindowStateChange,
 } from './services/serverWindowRegistry'
+import {
+  parseWorkspaceWindowLocatorKey,
+  workspaceWindowLocatorKey,
+} from './services/windowLocatorKey'
 
 let mainWindow: BrowserWindow | null = null
 let themeDiyWindow: BrowserWindow | null = null
@@ -415,16 +429,6 @@ function currentServerProfilesState(): ServerProfilesState {
   return getServerProfileManager().getState(isLocalSidecarRunning())
 }
 
-function workspaceWindowKey(locator: ServerWindowLocator): string {
-  return locator.mode === 'local' ? 'local' : `remote:${locator.profileId}`
-}
-
-function locatorFromWorkspaceWindowKey(key: string): ServerWindowLocator {
-  return key === 'local'
-    ? { mode: 'local' }
-    : { mode: 'remote', profileId: key.slice('remote:'.length) }
-}
-
 function liveWorkspaceWindows(): BrowserWindow[] {
   const windows: BrowserWindow[] = []
   for (const window of workspaceWindows.values()) {
@@ -539,7 +543,7 @@ async function handleSwitchServerProfile(options: ServerSwitchOptions): Promise<
   manager.setActiveProfileId(targetId)
   const state = manager.getState(isLocalSidecarRunning())
   broadcastServerProfileChanged()
-  reloadWorkspaceWindowsMissingRemoteOrigin(remote.serverUrl)
+  reloadWorkspaceWindowsForRemoteCsp(remote.serverUrl)
 
   return {
     status: 'switched',
@@ -550,25 +554,30 @@ async function handleSwitchServerProfile(options: ServerSwitchOptions): Promise<
 }
 
 /**
- * A document already loaded under a tighter CSP cannot reach a remote origin
- * that only became allowed afterwards, so the windows that were open before
- * have to reload once the union grows.
+ * Reloads the live workspace windows when the set of allowed remote origins no
+ * longer matches the CSP their documents were loaded under.
+ *
+ * A document keeps the policy it was loaded with. Growing the set is handled
+ * when the window that needs the new origin loads (or reloads after a rebind);
+ * shrinking it otherwise leaves a closed remote profile reachable from every
+ * other window until that document is reloaded, so destroy/connection changes
+ * call this to re-apply the shrunken union. Only windows that still exist are
+ * reloaded — one that is being destroyed has already left `liveWorkspaceWindows`.
+ *
+ * `extraServerUrl` covers the process-wide profile switch, which has no window
+ * of its own yet.
  */
-function reloadWorkspaceWindowsMissingRemoteOrigin(serverUrl: string) {
+function reloadWorkspaceWindowsForRemoteCsp(extraServerUrl?: string) {
+  if (isQuitting) return
   if (!appliedMainRendererCspHttpOrigins) return
-  try {
-    const parsed = new URL(serverUrl)
-    const isLoopback = parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '[::1]'
-    if (parsed.protocol !== 'http:' || isLoopback) return
-    if (appliedMainRendererCspHttpOrigins.has(parsed.origin)) return
-    setImmediate(() => {
-      for (const window of liveWorkspaceWindows()) {
-        window.webContents.reload()
-      }
-    })
-  } catch {
-    // Ignore malformed URLs (already validated on save)
-  }
+  const nextUrls = openRemoteWindowServerUrls()
+  if (extraServerUrl) nextUrls.push(extraServerUrl)
+  if (!remoteCspNeedsReload(appliedMainRendererCspHttpOrigins, nextUrls)) return
+  setImmediate(() => {
+    for (const window of liveWorkspaceWindows()) {
+      window.webContents.reload()
+    }
+  })
 }
 
 function parseLoopbackUrlPort(rawUrl: string | null | undefined): number | null {
@@ -623,7 +632,7 @@ function getDataMigration() {
       await Promise.allSettled([...hostOperations])
       for (const [key, window] of workspaceWindows) {
         if (window.isDestroyed()) continue
-        saveWorkspaceWindowState(app, window, locatorFromWorkspaceWindowKey(key))
+        saveWorkspaceWindowState(app, window, parseWorkspaceWindowLocatorKey(key))
       }
       petWindowController?.dispose()
       petWindowController = null
@@ -798,7 +807,7 @@ function resolveWorkspaceWindowServerAccess(
   for (const [key, window] of workspaceWindows) {
     if (window.isDestroyed() || window.webContents.isDestroyed()) continue
     if (window.webContents.id !== details.webContentsId) continue
-    const connection = getServerWindowRegistry().getConnection(locatorFromWorkspaceWindowKey(key))
+    const connection = getServerWindowRegistry().getConnection(parseWorkspaceWindowLocatorKey(key))
     return connection?.serverUrl && connection.authToken
       ? { serverUrl: connection.serverUrl, token: connection.authToken }
       : null
@@ -1113,7 +1122,7 @@ function workspaceWindowLocatorFor(event: Electron.IpcMainInvokeEvent): ServerWi
   if (!senderWindow || event.senderFrame !== event.sender.mainFrame) return null
   for (const [key, window] of workspaceWindows) {
     if (window !== senderWindow || window.isDestroyed()) continue
-    return locatorFromWorkspaceWindowKey(key)
+    return parseWorkspaceWindowLocatorKey(key)
   }
   return null
 }
@@ -1132,6 +1141,33 @@ function requireLocalWorkspaceWindow(event: Electron.IpcMainInvokeEvent, capabil
   const connection = getServerWindowRegistry().getConnection(locator)
   if (connection?.mode !== 'local') {
     throw new Error(`${capability} requires a window connected to the local server`)
+  }
+}
+
+/**
+ * Enforces the audience of a channel that acts on this machine.
+ *
+ * The rule is a pure function so the tests can enumerate the channel table; the
+ * host only supplies the sender's facts. The pet and usage widgets are allowed
+ * on the channels they drive themselves, but a remote workspace window matches
+ * neither and is rejected.
+ */
+function enforceLocalCapabilityGuard(
+  event: Electron.IpcMainInvokeEvent,
+  guard: LocalCapabilityGuard,
+): void {
+  const senderWindow = BrowserWindow.fromWebContents(event.sender)
+  const locator = workspaceWindowLocatorFor(event)
+  const allowed = isSenderAllowedForLocalCapability(guard, {
+    isMainFrame: event.senderFrame === event.sender.mainFrame,
+    isPetWindow: Boolean(senderWindow && petWindowController?.owns(senderWindow)),
+    isUsageWidgetWindow: Boolean(senderWindow && usageWidgetWindowController?.owns(senderWindow)),
+    workspaceConnectionMode: locator
+      ? getServerWindowRegistry().getConnection(locator)?.mode ?? null
+      : null,
+  })
+  if (!allowed) {
+    throw new Error(`${guard.capability} requires a local workspace or companion window`)
   }
 }
 
@@ -1159,6 +1195,8 @@ function registerHandler<T>(
     if (!isElectronIpcChannel(channel) || !validateElectronIpcPayload(channel, payload)) {
       throw new Error(`Invalid Electron IPC payload for ${channel}`)
     }
+    const localGuard = LOCAL_CAPABILITY_GUARDS.get(channel)
+    if (localGuard) enforceLocalCapabilityGuard(event, localGuard)
     const senderWindow = BrowserWindow.fromWebContents(event.sender)
     if (channel.startsWith('desktop:server-windows:') && event.senderFrame !== event.sender.mainFrame) {
       throw new Error('Window-level server connections require a workspace window frame')
@@ -1173,8 +1211,24 @@ function registerHandler<T>(
     if ((dataMigration?.running || areStorageWritesFrozen()) && !migrationControl && channel !== ELECTRON_IPC_CHANNELS.shellOpenPath) {
       throw new Error('Data migration is in progress')
     }
-    if (channel.startsWith('desktop:server-profiles:') && (senderWindow !== mainWindow || event.senderFrame !== event.sender.mainFrame)) {
-      throw new Error('Server profile management requires the main desktop window')
+    // Profile management edits this machine's saved connections, so those
+    // channels stay with `mainWindow` rather than following a window's
+    // connection. The read-only state query is the exception: every workspace
+    // window needs the profile list (with token previews only) to render its
+    // switcher, including after ticket 05 clears `mainWindow` on a rebind.
+    // Subframes and auxiliary windows are still rejected for both.
+    const profilesAccess = serverProfilesChannelAccess(channel)
+    if (profilesAccess) {
+      const allowed = isServerProfilesSenderAllowed(profilesAccess, {
+        isMainFrame: event.senderFrame === event.sender.mainFrame,
+        isWorkspaceWindow: workspaceWindowLocatorFor(event) !== null,
+        isMainWindow: Boolean(senderWindow && senderWindow === mainWindow),
+      })
+      if (!allowed) {
+        throw new Error(profilesAccess === 'workspace-read'
+          ? 'Server profile state requires a workspace window frame'
+          : 'Server profile management requires the main desktop window')
+      }
     }
     if (channel.startsWith('desktop:public-access:') && (senderWindow !== mainWindow || event.senderFrame !== event.sender.mainFrame)) {
       throw new Error('Public access management requires the main desktop window')
@@ -1245,7 +1299,7 @@ function notificationTargetWindow(payload: unknown): BrowserWindow | null {
       // Raising a hidden window is the registry's job: it restores, shows and
       // focuses, and keeps the connection bound to the existing OS window.
       registry.showWindow(locator)
-      return workspaceWindows.get(workspaceWindowKey(locator)) ?? null
+      return workspaceWindows.get(workspaceWindowLocatorKey(locator)) ?? null
     }
   }
   return lastFocusedWorkspaceWindow()
@@ -2104,6 +2158,13 @@ function getServerWindowRegistry(): ServerWindowRegistry {
   registry.onStateChange(change => {
     broadcastServerWindowsChanged(change)
     if (change.type === 'local-service-changed') broadcastServerProfileChanged()
+    // A destroyed remote window removes its origin from the allowed union, and
+    // a connection change replaces it. Either way the documents already loaded
+    // keep the old CSP until they reload, so re-apply the union here. Opening a
+    // window needs no reload: it loads fresh under the current union.
+    if (change.type === 'window-destroyed' || change.type === 'connection-changed') {
+      reloadWorkspaceWindowsForRemoteCsp()
+    }
     // The tray lists the windows that exist right now, so every window or
     // service transition has to rebuild its menu.
     trayController?.refresh()
@@ -2169,6 +2230,43 @@ async function openWorkspaceWindow(locator: ServerWindowLocator): Promise<Server
 }
 
 /**
+ * The checks both window-switch paths share before pointing a window at a
+ * remote environment.
+ *
+ * Reconnecting the profile the window already holds refreshes its snapshot in
+ * place. Leaving the local service asks the busy question, because that path
+ * tears the local environment down. When neither returns a finished result, the
+ * caller still has to perform the switch and gets the target locator back.
+ */
+async function prepareRemoteSwitch(
+  locator: ServerWindowLocator,
+  profileId: string,
+  busyPolicy: ServerWindowBusyPolicy,
+): Promise<{ result: ServerWindowOpenResult } | { target: ServerWindowLocator }> {
+  const registry = getServerWindowRegistry()
+  const target: ServerWindowLocator = { mode: 'remote', profileId }
+
+  if (locator.mode === 'remote' && locator.profileId === profileId) {
+    const connection = await resolveWindowConnection(target)
+    return {
+      result: {
+        status: 'switched',
+        window: toHostWindowSnapshot(registry.switchConnection(target, connection)),
+      },
+    }
+  }
+
+  if (locator.mode === 'local') {
+    const decision = await registry.evaluateBusyPolicy(busyPolicy)
+    if (decision.action === 'confirm') {
+      return { result: { status: 'confirm_local_busy', busy: decision.busy } }
+    }
+  }
+
+  return { target }
+}
+
+/**
  * Points the calling window at `profileId`. Reconnecting the same profile
  * refreshes that window's connection; another profile focuses its existing
  * window, or opens one, and leaves this window's own connection alone.
@@ -2178,22 +2276,12 @@ async function switchOwnWindowConnection(
   profileId: string,
   busyPolicy: ServerWindowBusyPolicy = 'ask',
 ): Promise<ServerWindowOpenResult> {
-  const registry = getServerWindowRegistry()
-  const target: ServerWindowLocator = { mode: 'remote', profileId }
-
-  if (locator.mode === 'remote' && locator.profileId === profileId) {
-    const connection = await resolveWindowConnection(target)
-    return { status: 'switched', window: toHostWindowSnapshot(registry.switchConnection(target, connection)) }
-  }
-
-  if (locator.mode === 'local') {
-    const decision = await registry.evaluateBusyPolicy(busyPolicy)
-    if (decision.action === 'confirm') return { status: 'confirm_local_busy', busy: decision.busy }
-  }
+  const prepared = await prepareRemoteSwitch(locator, profileId, busyPolicy)
+  if ('result' in prepared) return prepared.result
 
   // A different profile's window is its own environment; showing it is never a
   // reason to tear down the local service this window may still be using.
-  return { status: 'switched', window: await openWorkspaceWindow(target) }
+  return { status: 'switched', window: await openWorkspaceWindow(prepared.target) }
 }
 
 /**
@@ -2209,27 +2297,15 @@ async function rebindOwnWindowConnection(
   profileId: string,
   busyPolicy: ServerWindowBusyPolicy = 'ask',
 ): Promise<ServerWindowOpenResult> {
-  const registry = getServerWindowRegistry()
-  const target: ServerWindowLocator = { mode: 'remote', profileId }
-
-  if (locator.mode === 'remote' && locator.profileId === profileId) {
-    const connection = await resolveWindowConnection(target)
-    return { status: 'switched', window: toHostWindowSnapshot(registry.switchConnection(target, connection)) }
-  }
-
-  if (locator.mode === 'local') {
-    const decision = await registry.evaluateBusyPolicy(busyPolicy)
-    if (decision.action === 'confirm') return { status: 'confirm_local_busy', busy: decision.busy }
-  }
+  const prepared = await prepareRemoteSwitch(locator, profileId, busyPolicy)
+  if ('result' in prepared) return prepared.result
+  const target = prepared.target
 
   const connection = await resolveWindowConnection(target)
-  const fromKey = workspaceWindowKey(locator)
-  const toKey = workspaceWindowKey(target)
-  const snapshot = registry.rebindWindow(locator, target, connection)
+  const fromKey = workspaceWindowLocatorKey(locator)
+  const toKey = workspaceWindowLocatorKey(target)
+  const snapshot = getServerWindowRegistry().rebindWindow(locator, target, connection)
 
-  // `requireWorkspaceWindowLocator` reads the locator back out of this map's
-  // key, so the registry's re-key is only half of the rebind: without this the
-  // window would keep resolving to the environment it just left.
   // `requireWorkspaceWindowLocator` reads the locator back out of this map's
   // key, so the registry's re-key is only half of the rebind: without this the
   // window would keep resolving to the environment it just left.
@@ -2245,8 +2321,8 @@ async function rebindOwnWindowConnection(
   // it here: a remote window would otherwise inherit local-only powers.
   if (locator.mode === 'local' && mainWindow === window) mainWindow = null
 
-  // The document was loaded under a CSP that may not allow this origin yet.
-  reloadWorkspaceWindowsMissingRemoteOrigin(connection.serverUrl ?? '')
+  // The registry's connection-changed event re-applies the remote-origin CSP and
+  // reloads the live windows, so this one picks up its new origin there.
   return { status: 'switched', window: toHostWindowSnapshot(snapshot) }
 }
 
@@ -2292,7 +2368,7 @@ function createWorkspaceWindowHandle(connection: ServerWindowConnection): Server
   // One holder per OS window, so a rebind updates every handler that captured
   // the locator at creation time without re-registering them.
   const holder = { locator }
-  const key = workspaceWindowKey(locator)
+  const key = workspaceWindowLocatorKey(locator)
   const restoredState = readWorkspaceWindowState(app, locator, screen.getAllDisplays())
   const bounds = windowOptionsFromState(restoredState)
   const identityPaths = { desktopRoot: appRoot(), resourcesPath: process.resourcesPath }
@@ -2343,9 +2419,9 @@ function createWorkspaceWindowHandle(connection: ServerWindowConnection): Server
     // Closing hides and keeps the connection; the registry owns that transition.
     onCloseRequest: () => { getServerWindowRegistry().hideWindow(holder.locator) },
   })
-  window.on('focus', () => { lastFocusedWorkspaceWindowKey = workspaceWindowKey(holder.locator) })
+  window.on('focus', () => { lastFocusedWorkspaceWindowKey = workspaceWindowLocatorKey(holder.locator) })
   window.on('closed', () => {
-    const currentKey = workspaceWindowKey(holder.locator)
+    const currentKey = workspaceWindowLocatorKey(holder.locator)
     if (workspaceWindows.get(currentKey) === window) workspaceWindows.delete(currentKey)
     workspaceWindowLocators.delete(window)
     if (mainWindow === window) mainWindow = null
@@ -2662,7 +2738,7 @@ app.on('before-quit', event => {
     window: () => {
       for (const [key, window] of workspaceWindows) {
         if (window.isDestroyed()) continue
-        saveWorkspaceWindowState(app, window, locatorFromWorkspaceWindowKey(key))
+        saveWorkspaceWindowState(app, window, parseWorkspaceWindowLocatorKey(key))
       }
     },
     tray: () => { trayController?.dispose() },

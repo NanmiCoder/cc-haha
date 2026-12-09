@@ -8,6 +8,11 @@ import {
   type ServerWindowHandle,
   type ServerWindowStateChange,
 } from './serverWindowRegistry'
+import {
+  parseWorkspaceWindowLocatorKey,
+  workspaceWindowLocatorKey,
+} from './windowLocatorKey'
+import { workspaceWindowStateKey } from './windows'
 
 class FakeWindow implements ServerWindowHandle {
   visible = false
@@ -371,5 +376,60 @@ describe('ServerWindowRegistry', () => {
 
     expect(rebound.needsReconnect).toBe(false)
     expect(events).toEqual([{ type: 'connection-changed', window: rebound }])
+  })
+
+  it('resolves a remote window whose profile id contains a colon', () => {
+    // Profile ids are user-supplied and may contain `:`. The registry must key
+    // on the whole id, not on the first segment.
+    const profileId = 'team:alpha'
+    const { registry } = setup({ profiles: [profileId] })
+
+    registry.openWindow({ mode: 'remote', profileId }, remoteConnection(profileId))
+
+    expect(registry.hasWindow({ mode: 'remote', profileId })).toBe(true)
+    expect(registry.getConnection({ mode: 'remote', profileId })?.profileId).toBe(profileId)
+    expect(registry.listSnapshots().map((snapshot) => snapshot.profileId)).toEqual([profileId])
+  })
+
+  it('drops a remote window from the open set when it is destroyed', () => {
+    // The CSP union is read from these snapshots; deleting a profile has to
+    // remove its origin, or a closed profile would stay reachable.
+    const { registry } = setup()
+    registry.openWindow({ mode: 'remote', profileId: 'srv-a' }, remoteConnection('srv-a'))
+
+    expect(registry.destroyWindow({ mode: 'remote', profileId: 'srv-a' })).toBe(true)
+    expect(registry.listSnapshots()).toEqual([])
+  })
+})
+
+describe('workspace window locator key', () => {
+  it('round-trips local, remote, and a colon-bearing profile id', () => {
+    const locators = [
+      { mode: 'local' as const },
+      { mode: 'remote' as const, profileId: 'srv-a' },
+      { mode: 'remote' as const, profileId: 'team:alpha:beta' },
+    ]
+
+    for (const locator of locators) {
+      const key = workspaceWindowLocatorKey(locator)
+      expect(parseWorkspaceWindowLocatorKey(key)).toEqual(locator)
+    }
+
+    expect(workspaceWindowLocatorKey({ mode: 'local' })).toBe('local')
+    expect(workspaceWindowLocatorKey({ mode: 'remote', profileId: 'a:b' })).toBe('remote:a:b')
+    // Parsing slices the prefix instead of splitting, so the whole id survives.
+    expect(parseWorkspaceWindowLocatorKey('remote:a:b')).toEqual({ mode: 'remote', profileId: 'a:b' })
+  })
+
+  it('keeps the registry, host and persisted-state keys identical', () => {
+    const locators = [
+      { mode: 'local' as const },
+      { mode: 'remote' as const, profileId: 'srv-a' },
+      { mode: 'remote' as const, profileId: 'team:alpha' },
+    ]
+
+    for (const locator of locators) {
+      expect(workspaceWindowStateKey(locator)).toBe(workspaceWindowLocatorKey(locator))
+    }
   })
 })
