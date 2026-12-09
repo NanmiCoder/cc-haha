@@ -113,8 +113,8 @@ vi.mock('../../lib/systemFileOpen', async (importOriginal) => ({
 }))
 
 vi.mock('../workspace/surfaces/MarkdownSurface', () => ({
-  MarkdownSurface: ({ value }: { value: string }) => (
-    <div data-testid="markdown-surface">{value}</div>
+  MarkdownSurface: ({ value, path }: { value: string; path: string }) => (
+    <div data-testid="markdown-surface" data-path={path}>{value}</div>
   ),
 }))
 
@@ -338,7 +338,32 @@ describe('content states', () => {
     renderTab('docs/README.md')
 
     expect(screen.getByTestId('markdown-surface')).toHaveTextContent('# Title')
+    expect(screen.getByTestId('markdown-surface')).toHaveAttribute('data-path', 'docs/README.md')
     expect(screen.queryByTestId('code-surface')).toBeNull()
+  })
+
+  it('passes the canonical workspace-relative path to MarkdownSurface when opened by absolute chat link', () => {
+    seedEntry('/repo/README_ZH.md', {
+      state: 'ok',
+      previewType: 'text',
+      watchPath: 'README_ZH.md',
+      content: '<img src="./assets/readme/hero.png">',
+    })
+    renderTab('/repo/README_ZH.md')
+
+    expect(screen.getByTestId('markdown-surface')).toHaveAttribute('data-path', 'README_ZH.md')
+  })
+
+  it('keeps an outside-workspace markdown path rooted when handing it to MarkdownSurface', () => {
+    seedEntry('/Users/me/notes/README.md', {
+      state: 'ok',
+      previewType: 'text',
+      watchPath: '/Users/me/notes/README.md',
+      content: '<img src="./shot.png">',
+    })
+    renderTab('/Users/me/notes/README.md')
+
+    expect(screen.getByTestId('markdown-surface')).toHaveAttribute('data-path', '/Users/me/notes/README.md')
   })
 
   describe('documents', () => {

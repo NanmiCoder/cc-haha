@@ -83,6 +83,28 @@ export function filesystemImageUrl(base: string, filePath: string): string {
   return `${base.replace(/\/$/, '')}/api/filesystem/file?path=${encodeURIComponent(filePath)}`
 }
 
+/**
+ * True when a `~/...` path climbs above `~` (e.g. `~/../outside.html`).
+ * Such paths cannot travel as PATH segments under `/local-file/` because WHATWG
+ * URL parsing collapses `..` and pops `~` (or even `/local-file/`), pointing
+ * the server at the wrong filesystem path.
+ */
+function homeRelativeClimbsAboveHome(p: string): boolean {
+  const slashed = p.replace(/\\/g, '/')
+  if (!slashed.startsWith('~/')) return false
+  let depth = 0
+  for (const segment of slashed.slice(2).split('/')) {
+    if (!segment || segment === '.') continue
+    if (segment === '..') {
+      depth -= 1
+      if (depth < 0) return true
+    } else {
+      depth += 1
+    }
+  }
+  return false
+}
+
 /** Returns true if handled (caller should preventDefault). */
 export function handlePreviewLink(href: PreviewLinkTarget, deps: PreviewLinkDeps): boolean {
   const cls = classifyPreviewLink(href)
@@ -119,6 +141,10 @@ export function handlePreviewLink(href: PreviewLinkTarget, deps: PreviewLinkDeps
       // Relative paths stay workspace-scoped via /preview-fs.
       if (!isRootedLocalPath(filePath) && !shouldOfferStaticHtmlPreview(filePath)) {
         deps.openFilePreview(deps.sessionId, filePath, reveal)
+        return true
+      }
+      if (homeRelativeClimbsAboveHome(filePath)) {
+        deps.openSystemFile(filePath)
         return true
       }
       const url = isRootedLocalPath(filePath)

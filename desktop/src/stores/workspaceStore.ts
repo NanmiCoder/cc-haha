@@ -4,6 +4,7 @@ import { useUIStore } from '@/stores/uiStore'
 import { destroyTerminalRuntime } from '../lib/terminalRuntime'
 import { releaseWorkspaceBrowserTab } from '../lib/workspace/browserHost'
 import { useWorkspaceBrowserStore } from './workspaceBrowserStore'
+import { useWorkspaceContentStore } from './workspaceContentStore'
 import { useBrowserUseStore } from './browserUseStore'
 import { clampWorkspaceSideWidth, WORKSPACE_SIDE_DEFAULT_WIDTH } from '../lib/workspace/sidePanelSize'
 import {
@@ -43,6 +44,43 @@ const UNDO_STACK_LIMIT = 12
  * page can open them in a loop until the machine gives out.
  */
 const MAX_TABS_PER_DOCK = 60
+
+function normalizeWorkspaceFileTabPath(
+  rawPath: string,
+  workDir: string | undefined,
+  watchPath: string | undefined,
+): string {
+  const source = (watchPath || rawPath).replaceAll('\\', '/')
+  if (!watchPath && workDir) {
+    const rootPrefix = `${workDir.replaceAll('\\', '/').replace(/\/+$/, '')}/`
+    const windowsRoot = /^(?:[A-Za-z]:|\/\/)/.test(rootPrefix)
+    const insideRoot = windowsRoot
+      ? source.toLowerCase().startsWith(rootPrefix.toLowerCase())
+      : source.startsWith(rootPrefix)
+    if (insideRoot) return source.slice(rootPrefix.length).replace(/^(?:\.\/)+/, '')
+  }
+  return source.replace(/^(?:\.\/)+/, '')
+}
+
+/**
+ * Match two file tab paths that refer to the same file in `sessionId` (for
+ * example, `/repo/README_ZH.md` opened from a chat `file://` link vs
+ * `README_ZH.md` resolved from a relative document link or file tree click).
+ */
+function sameWorkspaceFileTabPath(sessionId: string, leftPath: string, rightPath: string): boolean {
+  if (leftPath === rightPath) return true
+  if (!leftPath || !rightPath) return false
+  const contentState = useWorkspaceContentStore.getState?.()
+  const workDir = contentState?.statusBySession[sessionId]?.workDir
+  const leftWatch = contentState?.filesByKey[`${sessionId}::${leftPath}`]?.watchPath
+  const rightWatch = contentState?.filesByKey[`${sessionId}::${rightPath}`]?.watchPath
+  const normalizedLeft = normalizeWorkspaceFileTabPath(leftPath, workDir, leftWatch)
+  const normalizedRight = normalizeWorkspaceFileTabPath(rightPath, workDir, rightWatch)
+  if (normalizedLeft === normalizedRight) return true
+  const isWindows = Boolean(workDir && /^(?:[A-Za-z]:|\/\/)/.test(workDir.replaceAll('\\', '/')))
+    || (/^[A-Za-z]:\//.test(normalizedLeft) && /^[A-Za-z]:\//.test(normalizedRight))
+  return isWindows && normalizedLeft.toLowerCase() === normalizedRight.toLowerCase()
+}
 
 /**
  * Where the UI should put keyboard focus next, and a nonce so the same request
@@ -523,7 +561,7 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
       // --- Reuse rules -----------------------------------------------------
       if (target.kind === 'file') {
         const existing = dockTabs.find(
-          (tab) => tab.kind === 'file' && tab.path === target.path,
+          (tab) => tab.kind === 'file' && sameWorkspaceFileTabPath(sessionId, tab.path, target.path),
         )
         if (existing) {
           createdId = existing.id
@@ -876,7 +914,7 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
       for (const entry of [...group.tabs].sort((a, b) => a.dockIndex - b.dockIndex)) {
         const closedTab = entry.tab
         const existingIndex = closedTab.kind === 'file'
-          ? tabs.findIndex((candidate) => candidate.kind === 'file' && candidate.path === closedTab.path)
+          ? tabs.findIndex((candidate) => candidate.kind === 'file' && sameWorkspaceFileTabPath(sessionId, candidate.path, closedTab.path))
           : -1
         // The file may have been reopened since this close action. Keep its
         // current identity and location; undo is an explicit durable open.
