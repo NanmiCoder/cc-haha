@@ -2,8 +2,51 @@ import { existsSync } from 'node:fs'
 import path from 'node:path'
 import type { App, MenuItemConstructorOptions, Tray } from 'electron'
 import type { Locale } from '../../src/i18n/locale'
+import type { LocalRuntimeBusyState } from '../../src/lib/desktopHost/types'
 
 type ElectronTrayRuntime = Pick<typeof import('electron'), 'Menu' | 'Tray' | 'nativeImage'>
+
+export type TrayMessageBoxOptions = {
+  type: 'warning'
+  buttons: string[]
+  defaultId: number
+  cancelId: number
+  title: string
+  message: string
+  detail: string
+  noLink: boolean
+}
+
+/**
+ * Asks before the tray stops a busy local service. Stopping it ends running
+ * tasks and any active mobile connection, so the tray must not do that without
+ * the same confirmation the environment switcher requires.
+ *
+ * Returns true when the caller may stop the service: either it is idle, or the
+ * user chose to proceed.
+ */
+export async function confirmTrayStopLocalService({
+  busy,
+  labels,
+  showMessageBox,
+}: {
+  busy: LocalRuntimeBusyState
+  labels: TrayLabels
+  showMessageBox: (options: TrayMessageBoxOptions) => Promise<{ response: number }>
+}): Promise<boolean> {
+  if (busy.activeTasks <= 0 && !busy.publicAccessActive) return true
+  const { response } = await showMessageBox({
+    type: 'warning',
+    buttons: [labels.stopLocalConfirmCancel, labels.stopLocalConfirmProceed],
+    defaultId: 0,
+    cancelId: 0,
+    title: labels.stopLocalConfirmTitle,
+    message: labels.stopLocalConfirmTitle,
+    detail: labels.stopLocalConfirmBody.replace('{tasks}', String(busy.activeTasks)),
+    noLink: true,
+  })
+  return response === 1
+}
 
 export type TrayController = {
   tray: Tray
@@ -31,6 +74,10 @@ export type TrayLabels = {
   remoteWindows: string
   stopLocalService: string
   stopLocalServiceBusy: string
+  stopLocalConfirmTitle: string
+  stopLocalConfirmBody: string
+  stopLocalConfirmCancel: string
+  stopLocalConfirmProceed: string
   toggleUsageWidget: string
   quit: string
 }
@@ -42,6 +89,10 @@ export const TRAY_LABELS: Record<Locale, TrayLabels> = {
     remoteWindows: 'Remote Windows',
     stopLocalService: 'Stop Local Service',
     stopLocalServiceBusy: 'Stop Local Service (busy)',
+    stopLocalConfirmTitle: 'Stop the local service?',
+    stopLocalConfirmBody: 'This computer still has {tasks} running task(s) or an active mobile connection. Stopping the local service ends them.',
+    stopLocalConfirmCancel: 'Cancel',
+    stopLocalConfirmProceed: 'Stop local service',
     toggleUsageWidget: 'Toggle Usage Widget',
     quit: 'Quit cc-haha',
   },
@@ -51,6 +102,10 @@ export const TRAY_LABELS: Record<Locale, TrayLabels> = {
     remoteWindows: '远程窗口',
     stopLocalService: '停止本机服务',
     stopLocalServiceBusy: '停止本机服务（有任务）',
+    stopLocalConfirmTitle: '确认停止本机服务？',
+    stopLocalConfirmBody: '本机当前有 {tasks} 个正在运行的任务或已开启手机外出连接，停止本机服务会一并终止它们。',
+    stopLocalConfirmCancel: '取消',
+    stopLocalConfirmProceed: '停止本机服务',
     toggleUsageWidget: '切换用量悬浮窗',
     quit: '退出 cc-haha',
   },
@@ -60,6 +115,10 @@ export const TRAY_LABELS: Record<Locale, TrayLabels> = {
     remoteWindows: '遠端視窗',
     stopLocalService: '停止本機服務',
     stopLocalServiceBusy: '停止本機服務（有任務）',
+    stopLocalConfirmTitle: '確認停止本機服務？',
+    stopLocalConfirmBody: '本機目前有 {tasks} 個正在執行的任務或已開啟手機外出連線，停止本機服務會一併終止它們。',
+    stopLocalConfirmCancel: '取消',
+    stopLocalConfirmProceed: '停止本機服務',
     toggleUsageWidget: '切換用量懸浮窗',
     quit: '結束 cc-haha',
   },
@@ -69,6 +128,10 @@ export const TRAY_LABELS: Record<Locale, TrayLabels> = {
     remoteWindows: 'リモートウィンドウ',
     stopLocalService: 'ローカルサービスを停止',
     stopLocalServiceBusy: 'ローカルサービスを停止（実行中）',
+    stopLocalConfirmTitle: 'ローカルサービスを停止しますか？',
+    stopLocalConfirmBody: 'この PC には {tasks} 件の実行中タスクまたは有効なスマートフォン接続があります。停止すると、それらも終了します。',
+    stopLocalConfirmCancel: 'キャンセル',
+    stopLocalConfirmProceed: 'ローカルサービスを停止',
     toggleUsageWidget: '使用量ウィジェットを切り替え',
     quit: 'cc-haha を終了',
   },
@@ -78,6 +141,10 @@ export const TRAY_LABELS: Record<Locale, TrayLabels> = {
     remoteWindows: '원격 창',
     stopLocalService: '로컬 서비스 중지',
     stopLocalServiceBusy: '로컬 서비스 중지(작업 중)',
+    stopLocalConfirmTitle: '로컬 서비스를 중지할까요?',
+    stopLocalConfirmBody: '이 컴퓨터에 실행 중인 작업 {tasks}개 또는 활성 모바일 연결이 있습니다. 중지하면 함께 종료됩니다.',
+    stopLocalConfirmCancel: '취소',
+    stopLocalConfirmProceed: '로컬 서비스 중지',
     toggleUsageWidget: '사용량 위젯 전환',
     quit: 'cc-haha 종료',
   },
