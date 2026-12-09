@@ -3,8 +3,10 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
+import { ScriptTarget, transpile } from 'typescript'
 import { describe, expect, it, vi } from 'vitest'
 import { applyWindowsAppUserModelId, applyWindowsTaskbarIdentity, resolveWindowsWindowIcon, WINDOWS_APP_USER_MODEL_ID } from './appIdentity'
+import { workspaceWindowLocatorKey } from './windowLocatorKey'
 
 describe('applyWindowsAppUserModelId', () => {
   it('sets the AppUserModelID on Windows so toast notifications are attributed to the app', () => {
@@ -106,14 +108,18 @@ describe('Windows window and pinned taskbar identity', () => {
     }
   })
 
-  it('applies both identities to the actual main-window construction before it is shown', async () => {
+  it('applies both identities to the actual workspace window construction before it is shown', () => {
     const f = fixture()
     try {
       f.write(f.externalIcon)
       const desktopDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
       const source = readFileSync(path.join(desktopDir, 'electron', 'main.ts'), 'utf8')
-      const start = source.indexOf('async function createMainWindow()')
+      // Window construction moved out of createMainWindow into the per-window
+      // factory. Target the construction site so the assertion still covers it.
+      const start = source.indexOf('function createWorkspaceWindowHandle(')
       const end = source.indexOf('  // Before any guest can exist:', start)
+      expect(start).toBeGreaterThan(0)
+      expect(end).toBeGreaterThan(start)
       const window = { setAppDetails: vi.fn() }
       const BrowserWindow = vi.fn(function (_options: unknown) { return window })
       const context = {
@@ -121,8 +127,12 @@ describe('Windows window and pinned taskbar identity', () => {
         process: { resourcesPath: f.resourcesPath, execPath: f.executablePath, platform: 'win32' },
         appRoot: () => f.desktopRoot,
         mainWindow: null,
+        workspaceWindows: new Map(),
+        workspaceWindowLocators: new Map(),
+        workspaceWindowLocatorKey: (locator: Parameters<typeof workspaceWindowLocatorKey>[0]) =>
+          workspaceWindowLocatorKey(locator),
         screen: { getAllDisplays: () => [] },
-        readWindowState: () => null,
+        readWorkspaceWindowState: () => null,
         windowOptionsFromState: () => ({}),
         windowChromeOptionsForPlatform: () => ({}),
         resolveStartupWindowBackground: () => '#ffffff',
@@ -132,10 +142,12 @@ describe('Windows window and pinned taskbar identity', () => {
         BrowserWindow,
         resolveWindowsWindowIcon: (paths: Parameters<typeof resolveWindowsWindowIcon>[0]) => resolveWindowsWindowIcon(paths, 'win32'),
         applyWindowsTaskbarIdentity: (host: Parameters<typeof applyWindowsTaskbarIdentity>[0], paths: Parameters<typeof applyWindowsTaskbarIdentity>[1]) => applyWindowsTaskbarIdentity(host, paths, 'win32'),
-        createMainWindow: undefined as undefined | (() => Promise<unknown>),
       }
-      await runInNewContext(`${source.slice(start, end)}\n}`, context)
-      await context.createMainWindow!()
+      const createWorkspaceWindowHandle = runInNewContext(
+        `${transpile(`${source.slice(start, end)}\n}`, { target: ScriptTarget.ES2022 })}\ncreateWorkspaceWindowHandle`,
+        context,
+      ) as (connection: unknown) => unknown
+      createWorkspaceWindowHandle({ mode: 'local', profileId: 'local', serverUrl: null, authToken: null })
       expect(BrowserWindow.mock.calls[0]?.[0]).toMatchObject({ show: false, icon: f.externalIcon })
       expect(window.setAppDetails.mock.calls[0]?.[0]).toMatchObject({ appId: WINDOWS_APP_USER_MODEL_ID, appIconPath: f.externalIcon })
     } finally {

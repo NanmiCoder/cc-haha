@@ -15,6 +15,7 @@ function quitFixture(failingStep?: string, rejectServer = false, rejectPublicAcc
   expect(start).toBeGreaterThan(0)
   const app = new EventEmitter() as EventEmitter & { quit: () => void }
   const calls: string[] = []
+  const savedWindowStates: Array<{ mode: string; profileId?: string }> = []
   const error = new Error('Object has been destroyed')
   const cleanup = (name: string) => () => {
     calls.push(name)
@@ -32,21 +33,37 @@ function quitFixture(failingStep?: string, rejectServer = false, rejectPublicAcc
     return event
   }
   app.quit = vi.fn(requestQuit)
+  const liveWindow = { isDestroyed: () => false }
+  const destroyedWindow = { isDestroyed: () => true }
+  const workspaceWindows = new Map<string, { isDestroyed(): boolean }>([
+    ['local', liveWindow],
+    ['remote:srv-a', destroyedWindow],
+  ])
   const context = {
     app, isQuitting: false, quitCleanupStarted: false, quitCleanupFinished: false,
     dataMigration,
     preventSleepService: { dispose: cleanup('preventSleep') },
     idlePowerService: { dispose: cleanup('idlePower') },
-    mainWindow: {}, mainWindowRevealed: true, saveWindowState: cleanup('window'),
+    // Quitting persists each live workspace window under its own locator and
+    // skips a window that is already destroyed.
+    workspaceWindows,
+    saveWorkspaceWindowState: (_app: unknown, _window: unknown, locator: { mode: string; profileId?: string }) => {
+      calls.push('window')
+      savedWindowStates.push(locator)
+      if (failingStep === 'window') throw error
+    },
+    parseWorkspaceWindowLocatorKey: (key: string) => key === 'local'
+      ? { mode: 'local' }
+      : { mode: 'remote', profileId: key.slice('remote:'.length) },
     trayController: { dispose: cleanup('tray') },
     usageMenuBarTrayController: { dispose: cleanup('usageMenuBarTray') },
     terminalService: { killAll: cleanup('terminal') },
     previewService: { close: cleanup('preview') },
+    workspaceBrowserService: { closeAll: cleanup('workspaceBrowser') },
     petWindowController: { dispose: cleanup('pet') },
     usageWidgetWindowController: { dispose: cleanup('usageWidget') },
-    themeDiyWindow: null,
+    themeDiyWindow: { isDestroyed: () => false, destroy: cleanup('themeDiy') },
     p2pTerminator: { dispose: () => { cleanup('p2p')(); return p2pClosed } },
-    workspaceBrowserService: null,
     publicAccessManager: {
       dispose: () => {
         cleanup('publicAccess')()
@@ -61,7 +78,7 @@ function quitFixture(failingStep?: string, rejectServer = false, rejectPublicAcc
   }
   runInNewContext(source.slice(start), context)
   expect(app.listenerCount('before-quit')).toBe(1)
-  return { context, requestQuit, app, exit, calls, finishServer, error }
+  return { context, requestQuit, app, exit, calls, savedWindowStates, finishServer, error }
 }
 
 const settle = () => new Promise<void>(resolve => setImmediate(resolve))
@@ -92,7 +109,7 @@ describe('Electron quit lifecycle', () => {
     expect(fixture.requestQuit().preventDefault).toHaveBeenCalledOnce()
     expect(fixture.exit).not.toHaveBeenCalled()
     await settle()
-    expect(fixture.calls).toEqual(['preventSleep', 'idlePower', 'window', 'tray', 'usageMenuBarTray', 'terminal', 'preview', 'pet', 'usageWidget', 'p2p', 'publicAccess', 'server'])
+    expect(fixture.calls).toEqual(['preventSleep', 'idlePower', 'window', 'tray', 'usageMenuBarTray', 'terminal', 'preview', 'workspaceBrowser', 'pet', 'usageWidget', 'themeDiy', 'p2p', 'publicAccess', 'server'])
     expect(fixture.context.console.error).not.toHaveBeenCalled()
 
     fixture.finishServer()
@@ -101,13 +118,13 @@ describe('Electron quit lifecycle', () => {
     expect(fixture.exit).toHaveBeenCalledOnce()
   })
 
-  it.each(['idlePower', 'window', 'tray', 'terminal', 'preview', 'pet', 'p2p', 'publicAccess'])(
+  it.each(['idlePower', 'window', 'tray', 'terminal', 'preview', 'workspaceBrowser', 'pet', 'usageWidget', 'themeDiy', 'p2p', 'publicAccess'])(
     'still stops the server and quits when %s cleanup throws', async step => {
       const fixture = quitFixture(step)
       expect(() => fixture.requestQuit()).not.toThrow()
       fixture.requestQuit()
       await settle()
-      expect(fixture.calls).toEqual(['preventSleep', 'idlePower', 'window', 'tray', 'usageMenuBarTray', 'terminal', 'preview', 'pet', 'usageWidget', 'p2p', 'publicAccess', 'server'])
+      expect(fixture.calls).toEqual(['preventSleep', 'idlePower', 'window', 'tray', 'usageMenuBarTray', 'terminal', 'preview', 'workspaceBrowser', 'pet', 'usageWidget', 'themeDiy', 'p2p', 'publicAccess', 'server'])
       expect(fixture.exit).not.toHaveBeenCalled()
 
       fixture.finishServer()
@@ -124,7 +141,7 @@ describe('Electron quit lifecycle', () => {
     const fixture = quitFixture(undefined, false, false, null, directClosed)
     fixture.requestQuit()
     await settle()
-    expect(fixture.calls).toEqual(['preventSleep', 'idlePower', 'window', 'tray', 'usageMenuBarTray', 'terminal', 'preview', 'pet', 'usageWidget', 'p2p', 'publicAccess'])
+    expect(fixture.calls).toEqual(['preventSleep', 'idlePower', 'window', 'tray', 'usageMenuBarTray', 'terminal', 'preview', 'workspaceBrowser', 'pet', 'usageWidget', 'themeDiy', 'p2p', 'publicAccess'])
     closeDirect()
     await settle()
     expect(fixture.calls.at(-1)).toBe('server')
@@ -163,12 +180,15 @@ describe('Electron quit lifecycle', () => {
     expect(fixture.exit).toHaveBeenCalledOnce()
   })
 
-  it('does not overwrite saved window state when quitting before a hidden login window was ever shown', async () => {
+  it('persists each live workspace window under its own locator and skips a destroyed one', async () => {
+    // Ticket 05 replaced the single revealed-main-window save with per-window
+    // persistence. The window is created with its restored bounds, so saving it
+    // even before a hidden login launch is revealed cannot overwrite that state.
     const fixture = quitFixture()
-    fixture.context.mainWindowRevealed = false
     fixture.requestQuit()
     await settle()
-    expect(fixture.calls).not.toContain('window')
+    expect(fixture.calls.filter(step => step === 'window')).toHaveLength(1)
+    expect(fixture.savedWindowStates).toEqual([{ mode: 'local' }])
     fixture.finishServer()
     await settle()
     expect(fixture.exit).toHaveBeenCalledOnce()

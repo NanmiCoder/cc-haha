@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { runInNewContext } from 'node:vm'
+import { ScriptTarget, transpile } from 'typescript'
 import { describe, expect, it, vi } from 'vitest'
 
 // Run the actual startup registration with isolated host/runtime dependencies.
@@ -45,11 +46,17 @@ function startupFixture(
     getPublicAccessManager: vi.fn(() => ({ restore: async () => { step('publicAccess'); await options.restore } })),
     installApplicationMenu: vi.fn(async () => {}), shouldInstallTray: () => options.tray ?? false,
     installTray: vi.fn(async () => ({ dispose: vi.fn() })), trayController: null,
+    // Evaluated while building the tray menu template, even though installTray
+    // itself is a fixture.
+    TRAY_LABELS: { en: {} }, resolveHostLocale: () => 'en',
     appRoot: () => '/fixture/desktop', showMainWindow: vi.fn(), isQuitting: false,
     scheduleNotificationSmoke: vi.fn(), Notification: {}, emitNotificationAction: () => {},
     console: { error: vi.fn() },
   }
-  const startup = runInNewContext(source.slice(start, end), context) as Promise<void>
+  // The slice is TypeScript (it contains a typed `const locator`), so transpile
+  // it before handing it to the VM. Boundaries and assertions stay unchanged.
+  const startupSource = transpile(source.slice(start, end), { target: ScriptTarget.ES2022 })
+  const startup = runInNewContext(startupSource, context) as Promise<void>
   return { calls, context, env, startup }
 }
 

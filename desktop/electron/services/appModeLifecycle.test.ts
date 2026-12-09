@@ -51,6 +51,8 @@ function prepareInstallFixture() {
   runInNewContext(source.slice(start, end), {
     ELECTRON_IPC_CHANNELS: { updatePrepareInstall: 'update-prepare-install' },
     registerHandler: (_channel: string, fn: () => Promise<void>) => { handler = fn },
+    // The handler is host-level; its sender gate is covered by main.security.
+    requireHostLevelWindow: () => {},
     publicAccessManager: { stop: async () => { calls.push('publicAccess') } },
     getServerRuntime: () => ({
       stopAllAndWait: () => {

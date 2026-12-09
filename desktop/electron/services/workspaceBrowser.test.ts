@@ -364,9 +364,9 @@ const workspaceBrowserHostSource = mainSource
   // Comments explain what is deliberately absent, so they must not count as
   // the code being present.
   .replace(/^\s*\/\/.*$/gm, '')
-const mainWindowSource = mainSource.slice(
-  mainSource.indexOf('async function createMainWindow()'),
-  mainSource.indexOf('if (!acquireSingleInstanceLock'),
+const workspaceWindowHostSource = mainSource.slice(
+  mainSource.indexOf('function createWorkspaceWindowHandle('),
+  mainSource.indexOf('function configureWorkspaceRendererSession('),
 )
 
 describe('Electron workspace browser host wiring', () => {
@@ -377,12 +377,13 @@ describe('Electron workspace browser host wiring', () => {
 
   it('adopts only guests that pass the main-window attach policy', () => {
     // Sandboxing is pinned by the policy (see workspaceBrowserGuest.test.ts);
-    // here the wiring must install it before any page can exist.
+    // here the wiring must install it before any page can exist. Construction
+    // lives in the per-window factory now, not in createMainWindow.
     expect(workspaceBrowserHostSource).toContain('resolveWorkspaceBrowserGuest')
-    expect(mainWindowSource).toContain('webviewTag: true')
-    const policy = mainWindowSource.indexOf('installWorkspaceBrowserGuestPolicy(mainWindow.webContents')
-    const session = mainWindowSource.indexOf('workspaceBrowserSession()')
-    const load = mainWindowSource.indexOf('loadRendererEntry(mainWindow!)')
+    expect(workspaceWindowHostSource).toContain('webviewTag: true')
+    const policy = workspaceWindowHostSource.indexOf('installWorkspaceBrowserGuestPolicy(window.webContents')
+    const session = workspaceWindowHostSource.indexOf('workspaceBrowserSession()')
+    const load = workspaceWindowHostSource.indexOf('loadRendererEntry(window)')
     expect(policy).toBeGreaterThan(-1)
     expect(session).toBeGreaterThan(-1)
     expect(policy).toBeLessThan(load)

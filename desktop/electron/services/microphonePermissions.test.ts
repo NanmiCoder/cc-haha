@@ -252,12 +252,14 @@ describe('main window wiring', () => {
     : path.resolve(process.cwd(), 'desktop')
   const mainSource = readFileSync(path.join(desktopRoot, 'electron', 'main.ts'), 'utf8')
   const mainWindowSource = mainSource.slice(
+    mainSource.indexOf('function configureWorkspaceRendererSession('),
     mainSource.indexOf('async function createMainWindow()'),
-    mainSource.indexOf('if (!acquireSingleInstanceLock'),
   )
 
   it('installs the microphone policy once, on the shared app session, for any application window', () => {
-    expect(mainWindowSource).toContain('installMicrophonePermissions(mainWindow.webContents.session')
+    // The session-level wiring is installed once for every workspace window, so
+    // the policy cannot be tied to a single `mainWindow` construction.
+    expect(mainWindowSource).toContain('installMicrophonePermissions(rendererSession, {')
     expect(mainSource.match(/installMicrophonePermissions\(/g)).toHaveLength(1)
     // The policy covers every application window, so the gate cannot be "is mainWindow".
     expect(mainWindowSource).toContain('BrowserWindow.fromWebContents(contents)')
