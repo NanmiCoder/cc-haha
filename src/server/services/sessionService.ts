@@ -1019,6 +1019,7 @@ export class SessionService {
       archiveIds: () => readSessionArchives(this.getConfigDir()).ids,
       pinnedIds: () => readPinnedSessionIds(this.getConfigDir()).ids,
       pinnedRevision: () => readPinnedSessionIds(this.getConfigDir()).revision,
+      sectionIds: () => new DesktopUiPreferencesService(this.getConfigDir()).readSessionSectionIds(),
       hydrate: async (row, archived) => {
         try {
           await this.validateIndexedTranscriptPath(
@@ -4264,7 +4265,7 @@ export class SessionService {
 
   async setSessionArchived(sessionId: string, archived: boolean, assertIdle: () => void = () => {}): Promise<void> {
     const scope = this.getConfigDir()
-    await withSessionArchiveLock(scope, async () => {
+    const mutate = async () => {
       const found = await this.findSessionFile(sessionId)
       if (!found) throw ApiError.notFound(`Session not found: ${sessionId}`)
       if (scope !== this.getConfigDir()) throw ApiError.conflict('Session storage changed; retry')
@@ -4273,7 +4274,9 @@ export class SessionService {
       if (archived) assertIdle()
       writeSessionArchive(scope, sessionId, archived)
       this.invalidateSessionListCache()
-    })
+    }
+    if (archived) await new DesktopUiPreferencesService(scope).withSessionSectionPrune(sessionId, mutate)
+    else await withSessionArchiveLock(scope, mutate)
   }
 
   listPinnedSessionIds(): string[] {
@@ -5436,8 +5439,12 @@ export class SessionService {
    * Delete a session's JSONL file(s).
    */
   async deleteSession(sessionId: string, options?: { prunePins?: boolean }): Promise<void> {
-    await this.withSessionMetadataMutation(sessionId, async () => {
+    const scope = this.getConfigDir()
+    const preferences = new DesktopUiPreferencesService(scope)
+    await this.withSessionMetadataMutation(sessionId, () => preferences.withSessionSectionPrune(sessionId, async () => {
+      if (scope !== this.getConfigDir()) throw ApiError.conflict('Session storage changed; retry')
       const matches = await this.findSessionFiles(sessionId)
+      if (scope !== this.getConfigDir()) throw ApiError.conflict('Session storage changed; retry')
       const memKey = this.memorySessionKey(sessionId)
       if (matches.length === 0 && !this.memoryLaunchInfo.has(memKey) &&
         !this.knownSessionKeys.has(memKey)) {
@@ -5457,10 +5464,9 @@ export class SessionService {
       this.privateTitles.delete(memKey)
       this.antigravityAppendTargets.delete(memKey)
       this.invalidateSessionListCache()
-    })
+    }))
     if (options?.prunePins !== false) {
-      await new DesktopUiPreferencesService(this.getConfigDir())
-        .prunePinnedSessions([sessionId])
+      await preferences.prunePinnedSessions([sessionId])
         .catch(() => undefined)
     }
   }

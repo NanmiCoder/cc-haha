@@ -15,6 +15,7 @@
 
 import { ApiError, errorResponse } from '../middleware/errorHandler.js'
 import { DesktopUiPreferencesService } from '../services/desktopUiPreferencesService.js'
+import { sessionService } from '../services/sessionService.js'
 import { isPetAccessAuthorized } from '../localAccessAuth.js'
 
 const desktopUiPreferencesService = new DesktopUiPreferencesService()
@@ -42,9 +43,12 @@ export async function handleDesktopUiApi(
     if (detail === 'sidebar') {
       if (req.method !== 'PUT') throw methodNotAllowed(req.method)
       const body = await parseJsonBody(req)
+      if (Object.hasOwn(body ?? {}, 'sessionSections')) {
+        throw ApiError.badRequest('Use sessionSectionAction to update sidebar session sections')
+      }
       return Response.json({
         ok: true,
-        preferences: await desktopUiPreferencesService.updateSidebarPreferences(body),
+        preferences: await desktopUiPreferencesService.updateSidebarPreferences(body, async (id) => Boolean(await sessionService.findSessionFile(id))),
       })
     }
 

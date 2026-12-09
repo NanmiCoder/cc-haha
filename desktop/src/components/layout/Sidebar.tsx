@@ -21,6 +21,9 @@ import { ProjectEditorModal, type ProjectEditorSubmission } from './ProjectEdito
 import { ServerEnvironmentSwitcher } from './ServerEnvironmentSwitcher'
 import { hasCustomWindowControls } from './WindowControls'
 import { SidebarSessionCard } from './SidebarSessionCard'
+import { SidebarSessionSectionsList } from '@/components/layout/SidebarSessionSections'
+import { SIDEBAR_SESSION_SECTIONS, useSidebarSessionSections } from '@/components/layout/useSidebarSessionSections'
+import type { SidebarSessionSection } from '@/api/desktopUiPreferences'
 import { SidebarTaskList } from './SidebarTaskList'
 import { SIDEBAR_PROJECT_SESSION_PREVIEW_LIMIT } from '../../lib/sessionListPagination'
 import { ProjectSessionList, notifyProjectHistoryAtSidebarBottom } from '@/components/layout/ProjectSessionList'
@@ -192,7 +195,12 @@ export function Sidebar({
     s.platform ?? s.targets.find((target) => target.kind === 'file_manager')?.platform ?? null
   ))
   const ensureOpenTargets = useOpenTargetStore((s) => s.ensureTargets)
-  const [contextMenu, setContextMenu] = useState<{ id: string; x: number; y: number; anchorTop?: number } | null>(null)
+  const [contextMenu, setContextMenu] = useState<{ id: string; x: number; y: number; anchorTop?: number; showSections?: boolean; fromSection?: boolean } | null>(null)
+  const [renamingInSection, setRenamingInSection] = useState(false)
+  const onSectionSaveFailed = useCallback(() => {
+    addToast({ type: 'error', message: t('sidebar.sessionSection.saveFailed') })
+  }, [addToast, t])
+  const { sections: sessionSections, disabled: sectionEditsDisabled, update: updateSessionSections, forget: forgetSectionSessions } = useSidebarSessionSections(desktopUiPreferencesRequest, onSectionSaveFailed)
   // Archived sessions replace the project list in place, for one project or all.
   const [archiveView, setArchiveView] = useState<{ projectRoot?: string } | null>(null)
   const [projectContextMenu, setProjectContextMenu] = useState<{ key: string; x: number; y: number } | null>(null)
@@ -616,22 +624,37 @@ export function Sidebar({
     }
   }, [applySidebarProjectPreferences, desktopUiPreferencesRequest, onDesktopUiPreferencesConsumed])
 
-  const handleContextMenu = useCallback((e: React.MouseEvent, id: string) => {
+  const menuSection = contextMenu && SIDEBAR_SESSION_SECTIONS.find((section) => sessionSections[section].ids.includes(contextMenu.id))
+
+  const toggleSessionSection = (section: SidebarSessionSection) => {
+    void updateSessionSections({ type: 'collapse', section, collapsed: !sessionSections[section].collapsed })
+  }
+
+  const assignSessionSection = (id: string, section: SidebarSessionSection | null) => {
+    setContextMenu(null)
+    void updateSessionSections({ type: 'assign', id, section })
+  }
+
+  const reorderSessionSection = (section: SidebarSessionSection, source: string, target: string) => {
+    if (source !== target) void updateSessionSections({ type: 'reorder', section, source, target })
+  }
+
+  const handleContextMenu = useCallback((e: React.MouseEvent, id: string, fromSection = false) => {
     e.preventDefault()
     if (isBatchMode) return
     setProjectContextMenu(null)
     setProjectHeaderMenu(null)
     setProjectHeaderSubmenu(null)
-    setContextMenu({ id, x: e.clientX, y: e.clientY })
+    setContextMenu({ id, x: e.clientX, y: e.clientY, fromSection })
   }, [isBatchMode])
 
-  const handleOpenSessionMenu = useCallback((event: React.MouseEvent<HTMLButtonElement>, id: string) => {
+  const handleOpenSessionMenu = useCallback((event: React.MouseEvent<HTMLButtonElement>, id: string, fromSection = false) => {
     if (isBatchMode) return
     const rect = event.currentTarget.getBoundingClientRect()
     setProjectContextMenu(null)
     setProjectHeaderMenu(null)
     setProjectHeaderSubmenu(null)
-    setContextMenu({ id, x: rect.right, y: rect.bottom + 4, anchorTop: rect.top - 4 })
+    setContextMenu({ id, x: rect.right, y: rect.bottom + 4, anchorTop: rect.top - 4, fromSection })
   }, [isBatchMode])
 
   const handleProjectDragStart = useCallback((event: React.DragEvent, projectKey: string) => {
@@ -1035,24 +1058,26 @@ export function Sidebar({
       })
       return
     }
+    forgetSectionSessions([id])
     addToast({
       type: 'success',
       message: t('sidebar.archivedToast', { title }),
       duration: ARCHIVE_UNDO_DURATION_MS,
       action: { label: t('common.undo'), onClick: () => void restoreArchivedSessions([id]) },
     })
-  }, [addToast, restoreArchivedSessions, sessions, setSessionArchived, t])
+  }, [addToast, forgetSectionSessions, restoreArchivedSessions, sessions, setSessionArchived, t])
 
   const confirmDelete = useCallback(async () => {
     if (!pendingDeleteSessionId) return
     const sessionId = pendingDeleteSessionId
     await deleteSession(sessionId)
+    forgetSectionSessions([sessionId])
     prunePinnedSessions([sessionId])
     disconnectSession(sessionId)
     releaseWorkspaceSession(sessionId)
     closeTab(sessionId)
     setPendingDeleteSessionId(null)
-  }, [closeTab, deleteSession, disconnectSession, pendingDeleteSessionId, prunePinnedSessions])
+  }, [closeTab, deleteSession, disconnectSession, forgetSectionSessions, pendingDeleteSessionId, prunePinnedSessions])
 
   const handleBatchSessionClick = useCallback((event: React.MouseEvent, id: string) => {
     if (event.shiftKey && lastSelectedSessionId) {
@@ -1103,6 +1128,7 @@ export function Sidebar({
         ? await setSessionsArchived(eligibleIds, true)
         : { successes: [], failures: [] }
       if (successes.length > 0) {
+        forgetSectionSessions(successes)
         addToast({
           type: 'success',
           message: t('sidebar.batchArchiveSucceeded', { count: successes.length }),
@@ -1119,7 +1145,7 @@ export function Sidebar({
     } finally {
       setIsBatchArchiving(false)
     }
-  }, [addToast, attentionSessionIds, handleExitBatchMode, restoreArchivedSessions, runningSessionIds, setSessionsArchived, t])
+  }, [addToast, attentionSessionIds, forgetSectionSessions, handleExitBatchMode, restoreArchivedSessions, runningSessionIds, setSessionsArchived, t])
 
   const requestBatchDelete = useCallback((ids: string[]) => {
     if (ids.length === 0) return
@@ -1133,6 +1159,7 @@ export function Sidebar({
     setIsBatchDeleting(true)
     try {
       const result = await deleteSessions(ids)
+      forgetSectionSessions(result.successes)
       prunePinnedSessions(result.successes)
       for (const sessionId of result.successes) {
         disconnectSession(sessionId)
@@ -1161,7 +1188,7 @@ export function Sidebar({
     } finally {
       setIsBatchDeleting(false)
     }
-  }, [addToast, closeTab, deleteSessions, disconnectSession, handleExitBatchMode, pendingBatchDeleteSessionIds, prunePinnedSessions, t])
+  }, [addToast, closeTab, deleteSessions, disconnectSession, forgetSectionSessions, handleExitBatchMode, pendingBatchDeleteSessionIds, prunePinnedSessions, t])
 
   const toggleGroupSelection = useCallback((ids: string[]) => {
     const allSelected = ids.every((id) => selectedSessionIds.has(id))
@@ -1303,8 +1330,9 @@ export function Sidebar({
     }
   }, [])
 
-  const handleStartRename = useCallback((id: string, currentTitle: string) => {
+  const handleStartRename = useCallback((id: string, currentTitle: string, fromSection = false) => {
     setContextMenu(null)
+    setRenamingInSection(fromSection)
     setRenamingId(id)
     setRenameValue(currentTitle)
   }, [])
@@ -1745,7 +1773,7 @@ export function Sidebar({
                   pinnedSessionIds={pinnedSessionIdSet}
                   selectedSessionIds={selectedSessionIds}
                   isBatchMode={isBatchMode}
-                  renamingId={renamingId}
+                  renamingId={renamingInSection ? null : renamingId}
                   renameValue={renameValue}
                   workspaceLabelFor={workspaceLabelFor}
                   onRenameChange={setRenameValue}
@@ -1802,7 +1830,7 @@ export function Sidebar({
                               data-sidebar-session-id={session.id}
                               className="group/session-row relative mb-px last:mb-0"
                             >
-                              {renamingId === session.id ? (
+                              {!renamingInSection && renamingId === session.id ? (
                                 <input
                                   autoFocus
                                   aria-label={t('common.rename')}
@@ -2002,7 +2030,7 @@ export function Sidebar({
                               data-sidebar-session-id={session.id}
                               className="group/session-row relative mb-px last:mb-0"
                             >
-                              {renamingId === session.id ? (
+                              {!renamingInSection && renamingId === session.id ? (
                                 <input
                                   autoFocus
                                   aria-label={t('common.rename')}
@@ -2066,6 +2094,47 @@ export function Sidebar({
                     )
                   })}
                 </>
+              )}
+              {!archiveView && !isBatchMode && (
+                <SidebarSessionSectionsList
+                  sections={sessionSections}
+                  disabled={sectionEditsDisabled}
+                  sessions={sessionsById}
+                  onToggle={toggleSessionSection}
+                  onReorder={reorderSessionSection}
+                  t={t}
+                  renderSession={(session) => renamingInSection && renamingId === session.id ? (
+                    <input
+                      autoFocus
+                      aria-label={t('common.rename')}
+                      value={renameValue}
+                      onChange={(event) => setRenameValue(event.target.value)}
+                      onBlur={handleFinishRename}
+                      onKeyDown={(event) => {
+                        if (event.key === 'Enter') void handleFinishRename()
+                        if (event.key === 'Escape') cancelRename()
+                      }}
+                      className="v6c-field h-[30px] w-full rounded-[var(--radius-control)] border border-[var(--color-border-focus)] px-2 text-[13px] text-[var(--color-text-primary)] outline-none"
+                    />
+                  ) : (
+                    <SidebarSessionCard
+                      session={session}
+                      variant="task"
+                      workspaceLabel={workspaceLabelFor(session)}
+                      showIdleStatus
+                      isPinned={pinnedSessionIdSet.has(session.id)}
+                      isActive={session.id === activeTabId}
+                      isSelected={false}
+                      isRunning={runningSessionIds.has(session.id)}
+                      needsAttention={attentionSessionIds.has(session.id)}
+                      isBatchMode={false}
+                      onClick={handleSessionRowClick}
+                      onContextMenu={(event, id) => handleContextMenu(event, id, true)}
+                      onOpenMenu={(event, id) => handleOpenSessionMenu(event, id, true)}
+                      t={t}
+                    />
+                  )}
+                />
               )}
             </ScrollArea>
           </div>
@@ -2184,10 +2253,54 @@ export function Sidebar({
             {t(pinnedSessionIdSet.has(contextMenu.id) ? 'sidebar.unpinSession' : 'sidebar.pinSession')}
           </SidebarMenuItem>
           <SidebarMenuItem
+            icon={<ChevronRight size={16} strokeWidth={ICON_STROKE} className={contextMenu.showSections ? 'rotate-90' : undefined} aria-hidden="true" />}
+            disabled={sectionEditsDisabled}
+            expanded={Boolean(contextMenu.showSections)}
+            onClick={() => setContextMenu({ ...contextMenu, showSections: !contextMenu.showSections })}
+          >
+            {t('sidebar.sessionSections')}
+          </SidebarMenuItem>
+          {contextMenu.showSections && (
+            <div role="group" aria-label={t('sidebar.sessionSections')} className="ml-2 border-l border-[var(--color-border)] pl-1">
+              {SIDEBAR_SESSION_SECTIONS.map((section) => (
+                <SidebarMenuItem
+                  key={section}
+                  icon={section === 'history' ? <Clock size={16} strokeWidth={ICON_STROKE} aria-hidden="true" /> : <Folder size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
+                  disabled={sectionEditsDisabled}
+                  onClick={() => assignSessionSection(contextMenu.id, menuSection === section ? null : section)}
+                >
+                  {menuSection === section
+                    ? t('sidebar.sessionSection.remove', { section: t(`sidebar.sessionSection.${section}`) })
+                    : t(`sidebar.sessionSection.${section}`)}
+                </SidebarMenuItem>
+              ))}
+              {menuSection && ([-1, 1] as const).map((direction) => {
+                const ids = sessionSections[menuSection].ids.filter((id) => {
+                  const session = sessionsById.get(id)
+                  return session && !session.archived
+                })
+                const target = ids[ids.indexOf(contextMenu.id) + direction]
+                return (
+                  <SidebarMenuItem
+                    key={direction}
+                    icon={<ChevronRight size={16} strokeWidth={ICON_STROKE} className={direction < 0 ? '-rotate-90' : 'rotate-90'} aria-hidden="true" />}
+                    disabled={sectionEditsDisabled || !target}
+                    onClick={() => {
+                      if (target) reorderSessionSection(menuSection, contextMenu.id, target)
+                      setContextMenu(null)
+                    }}
+                  >
+                    {t(direction < 0 ? 'sidebar.sessionSection.moveUp' : 'sidebar.sessionSection.moveDown')}
+                  </SidebarMenuItem>
+                )
+              })}
+            </div>
+          )}
+          <SidebarMenuItem
             icon={<Pencil size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
             onClick={() => {
               const session = sessions.find((s) => s.id === contextMenu.id)
-              handleStartRename(contextMenu.id, session?.title || '')
+              handleStartRename(contextMenu.id, session?.title || '', contextMenu.fromSection)
             }}
           >
             {t('common.rename')}

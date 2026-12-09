@@ -42,6 +42,7 @@ export class ProjectSessionHistory {
     archiveIds: () => ReadonlySet<string>
     pinnedIds?: () => ReadonlySet<string>
     pinnedRevision?: () => string
+    sectionIds: () => Promise<ReadonlySet<string>>
   }) {}
 
   async list(options: ProjectHistoryOptions): Promise<ProjectHistoryPage> {
@@ -134,14 +135,14 @@ export class ProjectSessionHistory {
     for (let attempt = 0; attempt < 3; attempt += 1) {
       const mutation = this.source.mutation()
       const pinnedRevision = this.source.pinnedRevision?.() ?? ''
+      const sectionIds = await this.source.sectionIds()
       const catalog = await this.loadCatalog()
       if (scope !== this.source.scope()) throw this.expired()
       const archiveIds = this.source.archiveIds()
       const pinnedIds = this.source.pinnedIds?.() ?? EMPTY_PINNED_IDS
 
       const grouped = new Map<string, { total: number; archivedTotal: number; rows: ProjectHistoryRow[]; seen: Set<string> }>()
-      const pinnedRows: ProjectHistoryRow[] = []
-      const seenPinnedIds = new Set<string>()
+      const retainedRows = new Map<string, ProjectHistoryRow>()
       for (const row of catalog) {
         let project = grouped.get(row.logicalProjectRoot)
         if (!project) {
@@ -155,15 +156,13 @@ export class ProjectSessionHistory {
           continue
         }
         project.total += 1
-        // Pinned rows are always hydrated separately so pinning the newest
-        // sessions in a project never starves its unpinned preview budget.
-        if (pinnedIds.has(row.id)) {
-          if (!seenPinnedIds.has(row.id)) {
-            seenPinnedIds.add(row.id)
-            pinnedRows.push(row)
-          }
-          continue
+        const pinned = pinnedIds.has(row.id)
+        if ((pinned || sectionIds.has(row.id)) && !retainedRows.has(row.id)) {
+          retainedRows.set(row.id, row)
         }
+        // Pins keep their existing separate budget. Section membership just
+        // retains extra rows: it does not change which project rows are recent.
+        if (pinned) continue
         // Keep a bounded fallback tail so a handful of stale index rows do not
         // leave an otherwise healthy project preview empty.
         if (project.rows.length < limit * 2) project.rows.push(row)
@@ -183,14 +182,15 @@ export class ProjectSessionHistory {
           if (hydrated >= limit) break
         }
       }
-      // Always hydrate non-archived pinned sessions even when they have aged
-      // past a project's recent preview window.
-      for (const row of pinnedRows) {
+      // Return non-archived pins and section members even outside the project window.
+      for (const row of retainedRows.values()) {
         if (attemptedIds.has(row.id)) continue
         attemptedIds.add(row.id)
         const session = await this.source.hydrate(row, false)
         if (session) sessions.push(session)
       }
+      const latestSectionIds = await this.source.sectionIds()
+      if (sectionIds.size !== latestSectionIds.size || [...sectionIds].some(id => !latestSectionIds.has(id))) continue
       if (mutation !== this.source.mutation() || pinnedRevision !== (this.source.pinnedRevision?.() ?? '')) continue
       if (scope !== this.source.scope()) throw this.expired()
 

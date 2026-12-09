@@ -76,6 +76,11 @@ async function readDesktopUiFile(): Promise<Record<string, unknown>> {
   return JSON.parse(raw) as Record<string, unknown>
 }
 
+const DEFAULT_SESSION_SECTIONS = {
+  history: { ids: [], collapsed: true },
+  favorites: { ids: [], collapsed: true },
+}
+
 describe('DesktopUiPreferencesService', () => {
   beforeEach(setup)
   afterEach(teardown)
@@ -104,6 +109,7 @@ describe('DesktopUiPreferencesService', () => {
         projectOrder: [],
         pinnedProjects: [],
         pinnedSessions: [],
+        sessionSections: DEFAULT_SESSION_SECTIONS,
         hiddenProjects: [],
         projectOrganization: 'recentProject',
         projectSortBy: 'updatedAt',
@@ -168,6 +174,7 @@ describe('DesktopUiPreferencesService', () => {
         projectOrder: ['/workspace/alpha', '/workspace/beta'],
         pinnedProjects: ['/workspace/beta'],
         pinnedSessions: [],
+        sessionSections: DEFAULT_SESSION_SECTIONS,
         hiddenProjects: ['/workspace/gamma'],
         projectOrganization: 'recentProject',
         projectSortBy: 'updatedAt',
@@ -194,12 +201,55 @@ describe('DesktopUiPreferencesService', () => {
         projectOrder: ['/workspace/gamma'],
         pinnedProjects: [],
         pinnedSessions: [],
+        sessionSections: DEFAULT_SESSION_SECTIONS,
         hiddenProjects: ['/workspace/beta'],
         projectOrganization: 'recentProject',
         projectSortBy: 'updatedAt',
       },
     })
     expect(await readDesktopUiFile()).toEqual(after)
+  })
+
+  test('normalizes old schema files without sessionSections and preserves pins and unknown fields through scoped writes', async () => {
+    const dir = path.join(tmpDir, 'cc-haha')
+    const file = path.join(dir, 'desktop-ui.json')
+    const old = JSON.stringify({
+      schemaVersion: 10,
+      futureRoot: { keep: true },
+      sidebar: { pinnedSessions: ['also-pinned'], futureSidebar: { keep: true } },
+    })
+    await fs.mkdir(dir, { recursive: true })
+    await fs.writeFile(file, old)
+    const service = new DesktopUiPreferencesService()
+    const { preferences } = await service.readPreferences()
+    expect(preferences.sidebar.sessionSections).toEqual(DEFAULT_SESSION_SECTIONS)
+    expect(preferences.sidebar.pinnedSessions).toEqual(['also-pinned'])
+    expect(await fs.readFile(file, 'utf8')).toBe(old)
+
+    await service.updateSidebarPreferences({
+      sessionSections: {
+        history: { ids: ['history', 'also-pinned', 'history', '', 42], collapsed: false, futureHistory: true },
+        favorites: { ids: ['also-pinned'], collapsed: 'invalid' },
+        futureSection: { keep: true },
+      },
+    })
+    await service.updateSidebarPreferences({ projectOrder: ['/workspace/alpha'] })
+    const expected = {
+      futureRoot: { keep: true },
+      sidebar: {
+        pinnedSessions: ['also-pinned'],
+        futureSidebar: { keep: true },
+        projectOrder: ['/workspace/alpha'],
+        sessionSections: {
+          history: { ids: ['history'], collapsed: false, futureHistory: true },
+          favorites: { ids: ['also-pinned'], collapsed: true },
+          futureSection: { keep: true },
+        },
+      },
+    }
+    expect(await readDesktopUiFile()).toMatchObject(expected)
+    expect((await new DesktopUiPreferencesService().readPreferences()).preferences).toMatchObject(expected)
+    await expect(fs.access(path.join(dir, 'session-pins.json'))).rejects.toThrow()
   })
 
   test('normalizes old schema files from v9 without pinnedSessions while preserving unknown fields and validating pinnedSessions', async () => {
@@ -232,6 +282,7 @@ describe('DesktopUiPreferencesService', () => {
         projectOrder: ['/workspace/alpha'],
         pinnedProjects: ['/workspace/alpha'],
         pinnedSessions: [],
+        sessionSections: DEFAULT_SESSION_SECTIONS,
         hiddenProjects: ['/workspace/hidden'],
         projectOrganization: 'project',
         projectSortBy: 'createdAt',
@@ -630,6 +681,7 @@ describe('DesktopUiPreferencesService', () => {
         projectOrder: [],
         pinnedProjects: [],
         pinnedSessions: [],
+        sessionSections: DEFAULT_SESSION_SECTIONS,
         hiddenProjects: [],
         projectOrganization: 'recentProject',
         projectSortBy: 'updatedAt',
@@ -728,6 +780,7 @@ describe('desktop UI preferences API', () => {
           projectOrder: ['/workspace/beta', '/workspace/alpha'],
           pinnedProjects: ['/workspace/beta'],
           pinnedSessions: [],
+          sessionSections: DEFAULT_SESSION_SECTIONS,
           hiddenProjects: ['/workspace/old'],
           projectOrganization: 'project',
           projectSortBy: 'createdAt',
@@ -760,6 +813,7 @@ describe('desktop UI preferences API', () => {
           projectOrder: ['/workspace/beta', '/workspace/alpha'],
           pinnedProjects: ['/workspace/beta'],
           pinnedSessions: [],
+          sessionSections: DEFAULT_SESSION_SECTIONS,
           hiddenProjects: ['/workspace/old'],
           projectOrganization: 'project',
           projectSortBy: 'createdAt',

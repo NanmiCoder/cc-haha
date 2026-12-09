@@ -1,7 +1,15 @@
 import { ApiError, api, getApiUrl, getAuthToken } from './client'
 import type { VoicePreferences } from './voice'
 
+export type SidebarSessionSection = 'history' | 'favorites'
+export type SidebarSessionSections = Record<SidebarSessionSection, { ids: string[]; collapsed: boolean }>
+export type SidebarSessionSectionAction =
+  | { type: 'collapse'; section: SidebarSessionSection; collapsed: boolean }
+  | { type: 'assign'; id: string; section: SidebarSessionSection | null }
+  | { type: 'reorder'; section: SidebarSessionSection; source: string; target: string }
+
 export type SidebarProjectPreferences = {
+  sessionSections?: SidebarSessionSections
   projectOrder: string[]
   pinnedProjects: string[]
   /** Absent when talking to a server older than conversation pinning. */
@@ -120,7 +128,7 @@ export const desktopUiPreferencesApi = {
     return api.get<DesktopPetPreferencesResponse>('/api/desktop-ui/preferences/pet')
   },
 
-  updateSidebarPreferences(sidebar: Partial<SidebarProjectPreferences>) {
+  updateSidebarPreferences(sidebar: Partial<SidebarProjectPreferences> & { sessionSectionAction?: SidebarSessionSectionAction }) {
     return api.put<{ ok: true; preferences: DesktopUiPreferences }>(
       '/api/desktop-ui/preferences/sidebar',
       sidebar,

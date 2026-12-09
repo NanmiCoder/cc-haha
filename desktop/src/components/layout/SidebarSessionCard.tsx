@@ -30,6 +30,7 @@ export type SidebarSessionCardProps = {
   variant: 'project' | 'task'
   /** Owning project/workspace label, displayed on Line 1 in task view. */
   workspaceLabel?: string
+  showIdleStatus?: boolean
   isPinned?: boolean
   isActive: boolean
   isSelected: boolean
@@ -58,6 +59,7 @@ export function SidebarSessionCard({
   session,
   variant,
   workspaceLabel,
+  showIdleStatus = false,
   isPinned = false,
   isActive,
   isSelected,
@@ -133,7 +135,9 @@ export function SidebarSessionCard({
               <Spinner size={12} />
             </span>
           )}
-          <span className="flex-shrink-0">{relativeTime}</span>
+          {(!showIdleStatus || !isRunning) && (
+            <span className="flex-shrink-0">{showIdleStatus ? t('sidebar.sessionStatus.idle') : relativeTime}</span>
+          )}
         </>
       )}
     </span>

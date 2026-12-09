@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import { handleDesktopUiApi } from '../api/desktop-ui.js'
 import { handleSessionsApi } from '../api/sessions.js'
 import { handleSettingsApi } from '../api/settings.js'
 import { SessionService } from '../services/sessionService.js'
@@ -9,6 +10,7 @@ import { conversationService } from '../services/conversationService.js'
 import { clearLegacySessionChatState, markSessionChatQueued } from '../ws/handler.js'
 import * as socketHandler from '../ws/handler.js'
 import { sessionService } from '../services/sessionService.js'
+import { DesktopUiPreferencesService } from '../services/desktopUiPreferencesService.js'
 import type { IndexedSessionRow, LocalIndexGateway } from '../services/localIndex/sessionIndex.js'
 import { activeBackgroundTaskIds, activeNonAgentTasks } from '../ws/agentTaskState.js'
 import * as teamRuntime from '../services/teamPlanRuntime.js'
@@ -56,6 +58,133 @@ function request(resource = '', method = 'GET', body?: unknown) {
     ...(body !== undefined ? { body: JSON.stringify(body), headers: { 'content-type': 'application/json' } } : {}),
   }), url, url.pathname.split('/').filter(Boolean))
 }
+
+function putSidebar(body: Record<string, unknown>) {
+  const url = new URL('http://127.0.0.1/api/desktop-ui/preferences/sidebar')
+  return handleDesktopUiApi(new Request(url, {
+    method: 'PUT',
+    body: JSON.stringify(body),
+  }), url, ['api', 'desktop-ui', 'preferences', 'sidebar'])
+}
+
+function seedSections(history: string[], favorites: string[]) {
+  return new DesktopUiPreferencesService().updateSidebarPreferences({ sessionSections: {
+    history: { ids: history, collapsed: false },
+    favorites: { ids: favorites, collapsed: true },
+  } })
+}
+
+async function readSidebar() {
+  const url = new URL('http://127.0.0.1/api/desktop-ui/preferences')
+  const response = await handleDesktopUiApi(new Request(url), url, ['api', 'desktop-ui', 'preferences'])
+  expect(response.status).toBe(200)
+  return (await response.json()).preferences.sidebar
+}
+
+describe('sidebar session section lifecycle', () => {
+  it('applies a stale client collapse without replacing newer section members', async () => {
+    await Promise.all([seed(0), seed(1), seed(2)])
+    await seedSections([idFor(0)], [idFor(2)])
+    const stale = (await readSidebar()).sessionSections
+    const assigned = await putSidebar({ sessionSectionAction: { type: 'assign', id: idFor(1), section: 'history' } })
+    expect(assigned.status).toBe(200)
+
+    const response = await putSidebar({ sessionSectionAction: {
+      type: 'collapse', section: 'history', collapsed: !stale.history.collapsed,
+    } })
+    expect(response.status).toBe(200)
+    expect((await putSidebar({ sessionSections: stale })).status).toBe(400)
+
+    const sidebar = await readSidebar()
+    expect(sidebar.sessionSections).toEqual({
+      history: { ids: [idFor(0), idFor(1)], collapsed: true },
+      favorites: { ids: [idFor(2)], collapsed: true },
+    })
+    expect(sidebar).not.toHaveProperty('sessionSectionAction')
+  })
+
+  it('keeps both a concurrent section reorder and assignment', async () => {
+    await Promise.all([seed(0), seed(1), seed(2)])
+    await seedSections([idFor(0), idFor(1)], [idFor(2)])
+
+    const responses = await Promise.all([
+      putSidebar({ sessionSectionAction: { type: 'reorder', section: 'history', source: idFor(0), target: idFor(1) } }),
+      putSidebar({ sessionSectionAction: { type: 'assign', id: idFor(2), section: 'history' } }),
+    ])
+
+    expect(responses.map(response => response.status)).toEqual([200, 200])
+    expect((await readSidebar()).sessionSections).toEqual({
+      history: { ids: [idFor(1), idFor(0), idFor(2)], collapsed: false },
+      favorites: { ids: [], collapsed: true },
+    })
+  })
+
+  it('prunes only successful archives and deletes, without unpinning on archive or rejoining on restore', async () => {
+    const files = await Promise.all(Array.from({ length: 5 }, (_, n) => seed(n)))
+    await seedSections([idFor(0), idFor(2), idFor(4)], [idFor(1), idFor(3)])
+    expect((await request(`/${idFor(0)}/pin`, 'PATCH', { pinned: true })).status).toBe(200)
+    expect((await request(`/${idFor(1)}/pin`, 'PATCH', { pinned: true })).status).toBe(200)
+    markSessionChatQueued(idFor(0))
+    expect((await request(`/${idFor(0)}/archive`, 'PATCH', { archived: true })).status).toBe(409)
+    expect((await readSidebar()).sessionSections.history.ids).toContain(idFor(0))
+    clearLegacySessionChatState(idFor(0))
+
+    expect((await request(`/${idFor(0)}/archive`, 'PATCH', { archived: true })).status).toBe(200)
+    expect((await readSidebar()).sessionSections.history.ids).toEqual([idFor(2), idFor(4)])
+    expect((await putSidebar({ sessionSectionAction: { type: 'assign', id: idFor(0), section: 'history' } })).status).toBe(200)
+    expect((await readSidebar()).sessionSections.history.ids).not.toContain(idFor(0))
+    expect((await request(`/${idFor(0)}/archive`, 'PATCH', { archived: false })).status).toBe(200)
+    expect((await request(`/${idFor(1)}`, 'DELETE')).status).toBe(200)
+    const unlink = fs.unlink
+    const failOne = spyOn(fs, 'unlink').mockImplementation(async target => {
+      if (target === files[4]) throw new Error('Fixture transcript could not be deleted')
+      return unlink(target)
+    })
+    try {
+      const batch = await request('/batch-delete', 'POST', { sessionIds: [idFor(2), idFor(3), idFor(4)] })
+      expect(await batch.json()).toMatchObject({ successes: [idFor(2), idFor(3)], failures: [{ sessionId: idFor(4) }] })
+    } finally {
+      failOne.mockRestore()
+    }
+    expect(await readSidebar()).toMatchObject({
+      pinnedSessions: [idFor(0)],
+      sessionSections: {
+        history: { ids: [idFor(4)], collapsed: false },
+        favorites: { ids: [], collapsed: true },
+      },
+    })
+  })
+
+  it('cannot restore a deleted member with a stale section assignment queued during unlink', async () => {
+    const file = await seed(0)
+    await seed(1)
+    await seedSections([idFor(0)], [idFor(1)])
+    const unlink = fs.unlink
+    const entered = Promise.withResolvers<void>()
+    const resume = Promise.withResolvers<void>()
+    const pause = spyOn(fs, 'unlink').mockImplementation(async target => {
+      if (target === file) {
+        entered.resolve()
+        await resume.promise
+      }
+      return unlink(target)
+    })
+    try {
+      const deleting = request(`/${idFor(0)}`, 'DELETE')
+      await Promise.race([entered.promise, deleting.then(() => { throw new Error('Delete completed without unlinking fixture') })])
+      const updating = putSidebar({ sessionSectionAction: { type: 'assign', id: idFor(0), section: 'favorites' } })
+      resume.resolve()
+      expect((await deleting).status).toBe(200)
+      const response = await updating
+      expect(response.status).toBe(200)
+      expect((await response.json()).preferences.sidebar.sessionSections.favorites.ids).toEqual([idFor(1)])
+      expect((await readSidebar()).sessionSections.favorites.ids).toEqual([idFor(1)])
+    } finally {
+      resume.resolve()
+      pause.mockRestore()
+    }
+  })
+})
 
 describe('reversible session archive', () => {
   it('archives through the actual API, survives service reload, and restores unchanged transcripts', async () => {
