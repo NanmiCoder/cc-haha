@@ -9,7 +9,7 @@ import { useUIStore } from '../stores/uiStore'
 import { useMcpStore } from '../stores/mcpStore'
 import { useSessionStore } from '../stores/sessionStore'
 import { useSettingsStore } from '../stores/settingsStore'
-import type { McpReconnectResult, McpSessionSync } from '../types/mcp'
+import type { McpReconnectResult, McpServerRecord, McpSessionSync } from '../types/mcp'
 
 vi.mock('../api/sessions', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../api/sessions')>()
@@ -42,6 +42,30 @@ async function renderLoadedMcpSettings() {
     expect(screen.queryByRole('status')).not.toBeInTheDocument()
   })
   return result
+}
+
+function projectCopy(
+  projectPath: string,
+  overrides: Partial<McpServerRecord> = {},
+): McpServerRecord {
+  return {
+    name: 'shared-tools',
+    scope: 'project',
+    transport: 'stdio',
+    enabled: true,
+    status: 'connected',
+    statusLabel: 'Connected',
+    configLocation: `${projectPath}/.mcp.json`,
+    summary: 'npx shared-tools',
+    canEdit: true,
+    canRemove: true,
+    canReconnect: true,
+    canToggle: true,
+    projectPath,
+    activeInCurrentContext: true,
+    config: { type: 'stdio', command: 'npx', args: ['shared-tools'], env: {} },
+    ...overrides,
+  }
 }
 
 describe('McpSettings', () => {
@@ -944,6 +968,371 @@ describe('McpSettings', () => {
     expect(reconnectServer).toHaveBeenCalledWith(server, '/workspace/project', 'session-1')
     expect(addToast).toHaveBeenCalledWith({ type, message: expect.stringContaining(message) })
     expect(screen.queryByText('Reconnecting...')).not.toBeInTheDocument()
+  })
+
+  it('renders a single project copy without expansion controls', async () => {
+    useMcpStore.setState({ servers: [projectCopy('/workspace/project')] })
+
+    await renderLoadedMcpSettings()
+
+    expect(screen.queryByRole('button', { name: /Show projects/ })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /Hide projects/ })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Open shared-tools' })).toBeInTheDocument()
+  })
+
+  it('groups project servers with the same name into one expandable row and aggregates stats', async () => {
+    const active = projectCopy('/workspace/project')
+    const other = projectCopy('/workspace/other-project', { activeInCurrentContext: false })
+    useMcpStore.setState({ servers: [other, active] })
+
+    await renderLoadedMcpSettings()
+
+    expect(screen.getAllByText('shared-tools')).toHaveLength(1)
+    expect(screen.getByText('Total servers').parentElement).toHaveTextContent('1')
+    expect(screen.getByText('Connection checks for current project').parentElement).toHaveTextContent('1')
+    expect(screen.getByText('Need attention').parentElement).toHaveTextContent('0')
+    expect(screen.getByRole('heading', { name: /Project/ })).toHaveTextContent('Project1')
+    expect(screen.getByText('1/2 connected')).toBeInTheDocument()
+    expect(screen.getByText('2 projects')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Edit shared service shared-tools' })).toBeInTheDocument()
+
+    const expandButton = screen.getByRole('button', { name: 'Show projects for shared-tools' })
+    expect(expandButton).toHaveAttribute('aria-expanded', 'false')
+    const controlsId = expandButton.getAttribute('aria-controls')
+    expect(controlsId).toBeTruthy()
+    fireEvent.click(expandButton)
+
+    expect(document.getElementById(controlsId!)).toBeInTheDocument()
+    expect(screen.getAllByText(/\/workspace\/(project|other-project)$/).map((node) => node.textContent)).toEqual([
+      '/workspace/project',
+      '/workspace/other-project',
+    ])
+    expect(screen.getByText('Current project')).toBeInTheDocument()
+    const collapseButton = screen.getByRole('button', { name: 'Hide projects for shared-tools' })
+    expect(collapseButton).toHaveAttribute('aria-expanded', 'true')
+  })
+
+  it('shows disabled project copies and counts them on the service row', async () => {
+    const active = projectCopy('/workspace/project')
+    const disabled = projectCopy('/workspace/other-project', {
+      activeInCurrentContext: false,
+      enabled: false,
+      status: 'disabled',
+      statusLabel: 'Disabled',
+    })
+    useMcpStore.setState({ servers: [active, disabled] })
+
+    await renderLoadedMcpSettings()
+
+    expect(screen.getByText('1/2 connected')).toBeInTheDocument()
+    expect(screen.getByText('1 disabled')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Show projects for shared-tools' }))
+
+    expect(screen.getByText('Disabled')).toBeInTheDocument()
+    expect(screen.queryByText(
+      'Not loaded in the current chat. Open a chat in this project to use it.',
+    )).not.toBeInTheDocument()
+  })
+
+  it('marks config conflicts and hides group edit while keeping copies editable', async () => {
+    const active = projectCopy('/workspace/project')
+    const other = projectCopy('/workspace/other-project', {
+      activeInCurrentContext: false,
+      config: { type: 'stdio', command: 'uvx', args: ['other'], env: {} },
+    })
+    useMcpStore.setState({ servers: [active, other] })
+
+    await renderLoadedMcpSettings()
+
+    expect(screen.getByText('Config mismatch')).toBeInTheDocument()
+    expect(screen.getByText('Project copies differ. Edit each project separately.')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Edit shared service shared-tools' })).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Show projects for shared-tools' }))
+    expect(screen.getByRole('button', { name: 'Edit shared-tools in /workspace/project' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Edit shared-tools in /workspace/other-project' })).toBeEnabled()
+  })
+
+  it('opens the existing project sharing editor from the group gear button', async () => {
+    const active = projectCopy('/workspace/project')
+    const other = projectCopy('/workspace/other-project', { activeInCurrentContext: false })
+    vi.mocked(mcpApi.projectSharing).mockResolvedValue({
+      projects: [
+        { projectPath: '/workspace/project', revision: 'rev-1', selected: true },
+        { projectPath: '/workspace/other-project', revision: 'rev-2', selected: true },
+      ],
+    })
+    useMcpStore.setState({ servers: [active, other] })
+
+    await renderLoadedMcpSettings()
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Edit shared service shared-tools' }))
+    })
+
+    expect(screen.getByText('Target projects')).toBeInTheDocument()
+    await waitFor(() => {
+      expect(screen.getByText('2 projects selected')).toBeInTheDocument()
+    })
+  })
+
+  it('edits only the selected project copy via project sharing while preserving raw config, header reconnect, and expansion', async () => {
+    const active = projectCopy('/workspace/project')
+    const other = projectCopy('/workspace/other-project', { activeInCurrentContext: false })
+    const rawConfig = {
+      type: 'stdio' as const,
+      command: 'npx',
+      args: ['shared-tools'],
+      env: { API_TOKEN: '${API_TOKEN}' },
+    }
+    const sourceConfig = { ...rawConfig, customFlag: true }
+    vi.mocked(mcpApi.projectSharing).mockResolvedValue({
+      config: rawConfig,
+      sourceConfig,
+      projects: [
+        { projectPath: '/workspace/project', revision: 'rev-1', selected: true },
+        { projectPath: '/workspace/other-project', revision: 'rev-2', selected: true },
+      ],
+    })
+    const saveProjectSharing = vi.fn().mockResolvedValue({
+      results: [{ projectPath: '/workspace/project', selected: true, success: true, revision: 'rev-2' }],
+    })
+    const reconnectServer = vi.fn().mockResolvedValue({
+      server: { ...active, status: 'connected', statusLabel: 'Connected' },
+      sessionSync: { applied: true },
+    })
+    useMcpStore.setState({ servers: [active, other], saveProjectSharing, reconnectServer })
+
+    await renderLoadedMcpSettings()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Show projects for shared-tools' }))
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Edit shared-tools in /workspace/project' }))
+    })
+
+    expect(screen.getByRole('heading', { name: 'Configure shared-tools MCP' })).toBeInTheDocument()
+    expect(screen.getByText('/workspace/project')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /^Project/ })).not.toBeInTheDocument()
+    expect(screen.queryByText('Target projects')).not.toBeInTheDocument()
+
+    const commandInput = screen.getByLabelText(/Command to launch/)
+    await waitFor(() => {
+      expect(commandInput).toBeEnabled()
+    })
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /Reconnect/i }))
+    })
+    expect(reconnectServer).toHaveBeenCalledWith(active, '/workspace/project', 'session-1')
+    expect(screen.queryByText('Target projects')).not.toBeInTheDocument()
+
+    fireEvent.change(commandInput, { target: { value: 'uvx' } })
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    })
+
+    expect(saveProjectSharing).toHaveBeenCalledWith(
+      'shared-tools',
+      {
+        config: {
+          type: 'stdio',
+          command: 'uvx',
+          args: ['shared-tools'],
+          env: { API_TOKEN: '${API_TOKEN}' },
+        },
+        sourceCwd: '/workspace/project',
+        sourceConfig,
+        targets: [{ projectPath: '/workspace/project', selected: true, expectedRevision: 'rev-1' }],
+      },
+      '/workspace/project',
+    )
+    expect(screen.getByRole('button', { name: 'Hide projects for shared-tools' })).toBeInTheDocument()
+    expect(screen.getByText('/workspace/project')).toBeInTheDocument()
+  })
+
+  it('keeps non-editable project copies inspectable in details view with distinct labels', async () => {
+    const readonlyA = projectCopy('/workspace/project', { canEdit: false, transport: 'ws' })
+    const readonlyB = projectCopy('/workspace/other-project', {
+      canEdit: false,
+      transport: 'ws',
+      activeInCurrentContext: false,
+    })
+    useMcpStore.setState({ servers: [readonlyA, readonlyB] })
+
+    await renderLoadedMcpSettings()
+
+    expect(screen.queryByRole('button', { name: 'Edit shared service shared-tools' })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Show projects for shared-tools' }))
+
+    const openPrimary = screen.getByRole('button', { name: 'Open shared-tools (/workspace/project)' })
+    const openOther = screen.getByRole('button', { name: 'Open shared-tools (/workspace/other-project)' })
+    expect(openPrimary).toBeEnabled()
+    expect(openOther).toBeEnabled()
+    fireEvent.click(openPrimary)
+
+    expect(screen.getByText('/workspace/project/.mcp.json')).toBeInTheDocument()
+  })
+
+  it('surfaces load, conflict, and revision errors with in-place reload in locked per-copy edit', async () => {
+    const active = projectCopy('/workspace/project')
+    const other = projectCopy('/workspace/other-project', { activeInCurrentContext: false })
+    vi.mocked(mcpApi.projectSharing)
+      .mockResolvedValueOnce({
+        projects: [{ projectPath: '/workspace/project', revision: null, selected: false, error: 'Failed to read .mcp.json' }],
+      })
+      .mockResolvedValueOnce({
+        projects: [{ projectPath: '/workspace/project', revision: 'rev-2', selected: false, conflict: true }],
+      })
+      .mockResolvedValueOnce({
+        projects: [{ projectPath: '/workspace/project', revision: 'rev-3', selected: true }],
+      })
+    const saveProjectSharing = vi.fn().mockResolvedValueOnce({
+      results: [{ projectPath: '/workspace/project', selected: true, success: false, error: 'Project .mcp.json changed; reload the project list and retry' }],
+    })
+    const addToast = vi.fn()
+    useUIStore.setState({ addToast })
+    useMcpStore.setState({ servers: [active, other], saveProjectSharing })
+
+    await renderLoadedMcpSettings()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Show projects for shared-tools' }))
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Edit shared-tools in /workspace/project' }))
+    })
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Failed to read .mcp.json')
+    expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled()
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Reload project status' }))
+    })
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'A different configuration with this name exists here. It will be preserved.',
+    )
+    expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled()
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Reload project status' }))
+    })
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled()
+    })
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    })
+    expect(addToast).toHaveBeenCalledWith({
+      type: 'error',
+      message: 'Project .mcp.json changed; reload the project list and retry',
+    })
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Project .mcp.json changed; reload the project list and retry',
+    )
+  })
+
+  it('keeps pathless project servers visible and does not duplicate plugin-prefixed project servers', async () => {
+    const pathless = projectCopy('/workspace/project', {
+      name: 'pathless-project-mcp',
+      projectPath: undefined,
+    })
+    const pluginPrefixed = projectCopy('/workspace/project', {
+      name: 'plugin:custom:tool',
+    })
+    useMcpStore.setState({ servers: [pathless, pluginPrefixed] })
+
+    await renderLoadedMcpSettings()
+
+    expect(screen.getByText('Total servers').parentElement).toHaveTextContent('2')
+    expect(screen.getAllByText('pathless-project-mcp')).toHaveLength(1)
+    expect(screen.getAllByText('plugin:custom:tool')).toHaveLength(1)
+    expect(screen.getByRole('heading', { name: /Project/ })).toHaveTextContent('Project1')
+    expect(screen.getByRole('heading', { name: /Plugin/ })).toHaveTextContent('Plugin1')
+  })
+
+  it('toggles and removes only the selected project copy', async () => {
+    const active = projectCopy('/workspace/project')
+    const other = projectCopy('/workspace/other-project', { activeInCurrentContext: false })
+    const toggleServer = vi.fn().mockResolvedValue({
+      server: { ...other, enabled: false, status: 'disabled' },
+      sessionSync: { applied: true },
+    })
+    const deleteServer = vi.fn().mockResolvedValue(undefined)
+    useMcpStore.setState({ servers: [active, other], toggleServer, deleteServer })
+
+    await renderLoadedMcpSettings()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Show projects for shared-tools' }))
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('switch', { name: 'shared-tools (/workspace/other-project)' }))
+    })
+    expect(toggleServer).toHaveBeenCalledWith(other, '/workspace/other-project', 'session-1')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Remove shared-tools from /workspace/project' }))
+
+    expect(screen.getByText(
+      'Remove MCP server "shared-tools" from /workspace/project? This action cannot be undone.',
+    )).toBeInTheDocument()
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Delete' }))
+    })
+
+    expect(deleteServer).toHaveBeenCalledWith(active, '/workspace/project')
+  })
+
+  it('re-orders active project copy first when the active session changes', async () => {
+    useSessionStore.setState({
+      sessions: [
+        {
+          id: 'session-a',
+          title: 'Project A',
+          createdAt: '',
+          modifiedAt: '',
+          messageCount: 0,
+          projectPath: '/workspace/project-a',
+          workDir: '/workspace/project-a',
+          workDirExists: true,
+        },
+        {
+          id: 'session-b',
+          title: 'Project B',
+          createdAt: '',
+          modifiedAt: '',
+          messageCount: 0,
+          projectPath: '/workspace/project-b',
+          workDir: '/workspace/project-b',
+          workDirExists: true,
+        },
+      ],
+      activeSessionId: 'session-a',
+    })
+    useMcpStore.setState({
+      servers: [
+        projectCopy('/workspace/project-a'),
+        projectCopy('/workspace/project-b', { activeInCurrentContext: false }),
+      ],
+    })
+
+    await renderLoadedMcpSettings()
+    fireEvent.click(screen.getByRole('button', { name: 'Show projects for shared-tools' }))
+
+    expect(screen.getAllByText(/\/workspace\/project-[ab]$/).map((node) => node.textContent)).toEqual([
+      '/workspace/project-a',
+      '/workspace/project-b',
+    ])
+
+    act(() => {
+      useSessionStore.setState({ activeSessionId: 'session-b' })
+    })
+
+    await waitFor(() => {
+      expect(screen.getAllByText(/\/workspace\/project-[ab]$/).map((node) => node.textContent)).toEqual([
+        '/workspace/project-b',
+        '/workspace/project-a',
+      ])
+    })
   })
 
 })
