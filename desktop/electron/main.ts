@@ -564,6 +564,7 @@ async function handleSwitchServerProfile(options: ServerSwitchOptions): Promise<
  * of its own yet.
  */
 function reloadWorkspaceWindowsForRemoteCsp(extraServerUrl?: string) {
+  if (isQuitting) return
   if (!appliedMainRendererCspHttpOrigins) return
   const nextUrls = openRemoteWindowServerUrls()
   if (extraServerUrl) nextUrls.push(extraServerUrl)
