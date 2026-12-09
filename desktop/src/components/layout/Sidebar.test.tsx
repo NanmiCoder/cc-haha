@@ -275,6 +275,7 @@ vi.mock('./ProjectEditorModal', () => ({
 import { Sidebar } from './Sidebar'
 import { browserHost } from '@/lib/desktopHost/browserHost'
 import { useChatStore } from '../../stores/chatStore'
+import { useServerConnectionStore } from '../../stores/serverConnectionStore'
 import { useSessionStore } from '../../stores/sessionStore'
 import { useTabStore } from '../../stores/tabStore'
 import { useUIStore } from '../../stores/uiStore'
@@ -4060,6 +4061,22 @@ describe('Sidebar', () => {
         render(<Sidebar />)
         expect(screen.queryByTestId('sidebar-server-switcher-trigger')).not.toBeInTheDocument()
       } finally {
+        window.desktopHost = previousHost
+      }
+    })
+
+    it('hides the local-only phone connection entry in a remote window while keeping the environment switcher', () => {
+      const previousHost = window.desktopHost
+      window.desktopHost = { ...browserHost, kind: 'electron', isDesktop: true }
+      useUIStore.setState({ sidebarOpen: true } as Partial<ReturnType<typeof useUIStore.getState>>)
+      useServerConnectionStore.setState({ activeMode: 'remote', activeProfileId: 'srv-ubuntu' })
+
+      try {
+        render(<Sidebar />)
+        expect(screen.getByTestId('sidebar-server-switcher-trigger')).toBeInTheDocument()
+        expect(screen.queryByRole('button', { name: 'Phone connection' })).not.toBeInTheDocument()
+      } finally {
+        useServerConnectionStore.setState({ activeMode: 'local', activeProfileId: 'local' })
         window.desktopHost = previousHost
       }
     })
