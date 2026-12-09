@@ -133,7 +133,7 @@ export function StartupErrorView({ error }: StartupErrorViewProps) {
                 size="sm"
                 loading={switching}
                 icon={<Monitor size={14} strokeWidth={1.75} aria-hidden="true" />}
-                onClick={() => void useServerConnectionStore.getState().requestSwitchProfile(LOCAL_SERVER_PROFILE_ID)}
+                onClick={() => void useServerConnectionStore.getState().requestOpenProfile(LOCAL_SERVER_PROFILE_ID)}
               >
                 {t('serverConnection.switchBackToLocal')}
               </Button>
