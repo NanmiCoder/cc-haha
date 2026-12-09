@@ -1,10 +1,17 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { sessionsApi } from '../api/sessions'
 import { ApiError } from '../api/client'
 import { useSessionRuntimeStore } from './sessionRuntimeStore'
 import { useSessionStore } from './sessionStore'
 import { useUIStore } from './uiStore'
-import { SETTINGS_TAB_ID, MARKET_TAB_ID, CONNECTORS_TAB_ID, useTabStore } from './tabStore'
+import {
+  SETTINGS_TAB_ID,
+  MARKET_TAB_ID,
+  CONNECTORS_TAB_ID,
+  serverProfileTabsStorageKey,
+  setActiveTabProfileScope,
+  useTabStore,
+} from './tabStore'
 
 vi.mock('../api/sessions', () => ({
   sessionsApi: {
@@ -757,4 +764,58 @@ it('restores duplicate legacy markets as one tab and retains their active select
   await useTabStore.getState().restoreTabs()
   expect(useTabStore.getState().tabs.map(tab => tab.sessionId)).toEqual([SETTINGS_TAB_ID, MARKET_TAB_ID])
   expect(useTabStore.getState().activeTabId).toBe(MARKET_TAB_ID)
+})
+
+describe('per-profile remote tab storage', () => {
+  afterEach(() => {
+    setActiveTabProfileScope('local')
+  })
+
+  // Regression: the shared `{profileId: tabs}` map was rewritten whole on every
+  // save, so whichever window saved second dropped the other profile's tabs.
+  it('keeps both profiles when two windows save in turn', () => {
+    useTabStore.setState({ tabs: [], activeTabId: null })
+    setActiveTabProfileScope('srv-ubuntu')
+    useTabStore.getState().openTab('ubuntu-session', 'Ubuntu Task', 'session')
+    useTabStore.getState().saveTabs()
+
+    // The second window reads storage before the first one wrote, then saves.
+    setActiveTabProfileScope('srv-mac')
+    useTabStore.setState({ tabs: [], activeTabId: null })
+    useTabStore.getState().openTab('mac-session', 'Mac Task', 'session')
+    useTabStore.getState().saveTabs()
+
+    expect(JSON.parse(localStorage.getItem(serverProfileTabsStorageKey('srv-ubuntu'))!)).toEqual({
+      openTabs: [{ sessionId: 'ubuntu-session', title: 'Ubuntu Task', type: 'session' }],
+      activeTabId: 'ubuntu-session',
+    })
+    expect(JSON.parse(localStorage.getItem(serverProfileTabsStorageKey('srv-mac'))!)).toEqual({
+      openTabs: [{ sessionId: 'mac-session', title: 'Mac Task', type: 'session' }],
+      activeTabId: 'mac-session',
+    })
+    expect(localStorage.getItem('cc-haha-server-profile-tabs')).toBeNull()
+  })
+
+  it('reads back only the tabs of the active profile and removes its slot when emptied', async () => {
+    vi.mocked(sessionsApi.list).mockResolvedValue({ sessions: [] } as never)
+    localStorage.setItem(serverProfileTabsStorageKey('srv-ubuntu'), JSON.stringify({
+      openTabs: [{ sessionId: SETTINGS_TAB_ID, title: 'Settings', type: 'settings' }],
+      activeTabId: SETTINGS_TAB_ID,
+    }))
+    localStorage.setItem(serverProfileTabsStorageKey('srv-mac'), JSON.stringify({
+      openTabs: [{ sessionId: MARKET_TAB_ID, title: 'Skills', type: 'market' }],
+      activeTabId: MARKET_TAB_ID,
+    }))
+
+    useTabStore.setState({ tabs: [], activeTabId: null })
+    setActiveTabProfileScope('srv-mac')
+    await useTabStore.getState().restoreTabs()
+    expect(useTabStore.getState().tabs.map(tab => tab.sessionId)).toEqual([MARKET_TAB_ID])
+
+    // Closing the last tab clears this profile's slot and leaves the other alone.
+    useTabStore.setState({ tabs: [], activeTabId: null })
+    useTabStore.getState().saveTabs()
+    expect(localStorage.getItem(serverProfileTabsStorageKey('srv-mac'))).toBeNull()
+    expect(localStorage.getItem(serverProfileTabsStorageKey('srv-ubuntu'))).not.toBeNull()
+  })
 })

@@ -5,6 +5,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { matchRuntimeCrashExitCode, splitStartupError, StartupErrorView } from './StartupErrorView'
 import { formatSidecarStartupTimeout } from '../../lib/sidecarStartupError'
 import { browserHost } from '../../lib/desktopHost/browserHost'
+import { LOCAL_SERVER_PROFILE_ID } from '../../lib/desktopHost/serverProfileConfiguration'
+import type { DesktopHost } from '../../lib/desktopHost/types'
 import { useServerConnectionStore } from '../../stores/serverConnectionStore'
 import { useSettingsStore } from '../../stores/settingsStore'
 
@@ -139,7 +141,46 @@ describe('StartupErrorView', () => {
     }
   })
 
+  it('asks the store to open the local window, not switch this remote window back', async () => {
+    const originalHost = window.desktopHost
+    // A remote window reaches this screen when its environment fails to load,
+    // and its host-level switch channel is unavailable (`mainWindow` is null).
+    window.desktopHost = {
+      ...browserHost,
+      kind: 'electron',
+      isDesktop: true,
+    } as DesktopHost
+    useServerConnectionStore.setState({ activeMode: 'remote', activeProfileId: 'srv-ubuntu' })
+    const requestOpenProfile = vi
+      .spyOn(useServerConnectionStore.getState(), 'requestOpenProfile')
+      .mockResolvedValue(true)
+    const requestSwitchProfile = vi
+      .spyOn(useServerConnectionStore.getState(), 'requestSwitchProfile')
+      .mockResolvedValue(true)
+
+    try {
+      render(<StartupErrorView error={'startup failed'} />)
+
+      fireEvent.click(screen.getByRole('button', { name: '切换回本地运行' }))
+
+      await waitFor(() => {
+        expect(requestOpenProfile).toHaveBeenCalledWith(LOCAL_SERVER_PROFILE_ID)
+      })
+      expect(requestSwitchProfile).not.toHaveBeenCalled()
+    } finally {
+      requestOpenProfile.mockRestore()
+      requestSwitchProfile.mockRestore()
+      useServerConnectionStore.setState({ activeMode: 'local', activeProfileId: 'local' })
+      if (typeof originalHost === 'undefined') {
+        Reflect.deleteProperty(window, 'desktopHost')
+      } else {
+        window.desktopHost = originalHost
+      }
+    }
+  })
+
   it('shows remote unreachable messaging, hides local doctor panel, and surfaces switch-back failures', async () => {
+    const originalHost = window.desktopHost
     window.desktopHost = {
       ...browserHost,
       kind: 'electron',
@@ -169,23 +210,32 @@ describe('StartupErrorView', () => {
     const onRetry = vi.fn()
     const onSwitchBackToLocal = vi.fn().mockRejectedValueOnce(new Error('local sidecar failed'))
 
-    render(
-      <StartupErrorView
-        error="Server healthcheck failed: Timed out connecting to http://192.168.1.50:3456 after 5s"
-        onRetry={onRetry}
-        onSwitchBackToLocal={onSwitchBackToLocal}
-      />,
-    )
+    try {
+      render(
+        <StartupErrorView
+          error="Server healthcheck failed: Timed out connecting to http://192.168.1.50:3456 after 5s"
+          onRetry={onRetry}
+          onSwitchBackToLocal={onSwitchBackToLocal}
+        />,
+      )
 
-    expect(screen.getByRole('heading', { name: '无法连接到「工作室 Mac」' })).toBeInTheDocument()
-    expect(screen.getByText(/远程电脑可能已关机/)).toBeInTheDocument()
-    expect(screen.getByText('http://192.168.1.50:3456')).toBeInTheDocument()
-    expect(screen.queryByText('本地服务启动失败')).not.toBeInTheDocument()
+      expect(screen.getByRole('heading', { name: '无法连接到「工作室 Mac」' })).toBeInTheDocument()
+      expect(screen.getByText(/远程电脑可能已关机/)).toBeInTheDocument()
+      expect(screen.getByText('http://192.168.1.50:3456')).toBeInTheDocument()
+      expect(screen.queryByText('本地服务启动失败')).not.toBeInTheDocument()
 
-    fireEvent.click(screen.getByRole('button', { name: '重试' }))
-    expect(onRetry).toHaveBeenCalledTimes(1)
+      fireEvent.click(screen.getByRole('button', { name: '重试' }))
+      expect(onRetry).toHaveBeenCalledTimes(1)
 
-    fireEvent.click(screen.getByRole('button', { name: '切换回本地运行' }))
-    expect(await screen.findByRole('alert')).toHaveTextContent('local sidecar failed')
+      fireEvent.click(screen.getByRole('button', { name: '切换回本地运行' }))
+      expect(await screen.findByRole('alert')).toHaveTextContent('local sidecar failed')
+    } finally {
+      useServerConnectionStore.setState({ activeMode: 'local', activeProfileId: 'local', profiles: [] })
+      if (typeof originalHost === 'undefined') {
+        Reflect.deleteProperty(window, 'desktopHost')
+      } else {
+        window.desktopHost = originalHost
+      }
+    }
   })
 })

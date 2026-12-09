@@ -23,7 +23,7 @@ import { H5AccessSettings } from './H5AccessSettings'
 import { WechatConnectionStatus } from './WechatConnectionStatus'
 import { useAdapterStore } from '../../stores/adapterStore'
 import { useServerConnectionStore } from '../../stores/serverConnectionStore'
-import { SERVER_PROFILE_TABS_STORAGE_KEY, useTabStore } from '../../stores/tabStore'
+import { serverProfileTabsStorageKey, useTabStore } from '../../stores/tabStore'
 
 describe('remote server mode graceful degradations', () => {
   const originalDesktopHost = window.desktopHost
@@ -139,11 +139,11 @@ describe('remote server mode graceful degradations', () => {
     expect(await selectNativeImageAttachments()).toBeNull()
 
     const copySpy = vi.spyOn(clipboardModule, 'copyTextToClipboard').mockResolvedValue(true)
-    const switchSpy = vi.spyOn(useServerConnectionStore.getState(), 'requestSwitchProfile').mockResolvedValue(true)
+    const openSpy = vi.spyOn(useServerConnectionStore.getState(), 'requestOpenProfile').mockResolvedValue(true)
 
     const { unmount: unmountStartup } = render(<StartupErrorView error="Remote server unreachable" />)
     fireEvent.click(screen.getByRole('button', { name: /switch back to local/i }))
-    expect(switchSpy).toHaveBeenCalledWith('local')
+    expect(openSpy).toHaveBeenCalledWith('local')
     unmountStartup()
 
     const { unmount: unmountCu } = render(<ComputerUseSettings />)
@@ -198,11 +198,9 @@ describe('remote server mode graceful degradations', () => {
     await waitFor(() => expect(restartRuntimeSpy).toHaveBeenCalledWith('wechat'))
     unmount()
 
-    window.localStorage.setItem(SERVER_PROFILE_TABS_STORAGE_KEY, JSON.stringify({
-      'srv-ubuntu': {
-        openTabs: [{ sessionId: '__scheduled__', title: 'Scheduled', type: 'scheduled' }],
-        activeTabId: '__scheduled__',
-      },
+    window.localStorage.setItem(serverProfileTabsStorageKey('srv-ubuntu'), JSON.stringify({
+      openTabs: [{ sessionId: '__scheduled__', title: 'Scheduled', type: 'scheduled' }],
+      activeTabId: '__scheduled__',
     }))
     await useTabStore.getState().restoreTabs()
     expect(useTabStore.getState().tabs.map((tab) => tab.sessionId)).toEqual(['__scheduled__'])

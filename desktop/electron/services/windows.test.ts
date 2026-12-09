@@ -11,9 +11,11 @@ import {
   installFullScreenKey,
   installMacosWindowButtonsSync,
   installWindowLifecycle,
+  installWorkspaceWindowLifecycle,
   isPersistableWindowState,
   isWindowStateVisibleOnAnyDisplay,
   readWindowState,
+  readWorkspaceWindowState,
   refreshWindowsDragHitTest,
   restoreWindowMaximized,
   showMainWindow,
@@ -22,7 +24,10 @@ import {
   windowChromeOptionsForPlatform,
   windowOptionsFromState,
   windowStatePath,
+  workspaceWindowStateKey,
+  workspaceWindowStatePath,
   writeWindowState,
+  writeWorkspaceWindowState,
 } from './windows'
 
 const fakeApp = (home: string, userData = path.join(home, 'user-data')) => ({
@@ -420,7 +425,7 @@ describe('Electron window service', () => {
       }
     })
 
-    it('wires traffic-light sync into main window creation and zoom IPC in main.ts', () => {
+    it('wires traffic-light sync into workspace window creation and zoom IPC in main.ts', () => {
       const desktopRoot = existsSync(path.resolve(process.cwd(), 'electron', 'main.ts'))
         ? process.cwd()
         : path.resolve(process.cwd(), 'desktop')
@@ -430,7 +435,9 @@ describe('Electron window service', () => {
         mainSource.indexOf('ELECTRON_IPC_CHANNELS.appearanceSetApplied'),
       )
       expect(zoomHandler).toContain('syncMacosWindowButtons(')
-      expect(mainSource).toContain('installMacosWindowButtonsSync(mainWindow, process.platform)')
+      // Every workspace window kind comes from the same factory, so the sync
+      // has to be installed there rather than against one privileged window.
+      expect(mainSource).toContain('installMacosWindowButtonsSync(window, process.platform)')
     })
   })
 
@@ -794,5 +801,186 @@ describe('Electron window service', () => {
     } finally {
       rmSync(tmp, { recursive: true, force: true })
     }
+  })
+  describe('workspace window state per kind', () => {
+    const display = {
+      bounds: { x: 0, y: 0, width: 1440, height: 900 },
+      workArea: { x: 0, y: 0, width: 1440, height: 860 },
+    }
+
+    it('keys each window kind separately', () => {
+      expect(workspaceWindowStateKey({ mode: 'local' })).toBe('local')
+      expect(workspaceWindowStateKey({ mode: 'remote', profileId: 'srv-a' })).toBe('remote:srv-a')
+      expect(workspaceWindowStateKey({ mode: 'remote', profileId: 'srv-b' })).toBe('remote:srv-b')
+    })
+
+    it('persists local and remote frames without either overwriting the other', () => {
+      const tmp = mkdtempSync(path.join(tmpdir(), 'electron-workspace-window-state-'))
+      try {
+        const app = fakeApp(path.join(tmp, 'user-data'))
+        const env = { CLAUDE_CONFIG_DIR: tmp }
+        const local = { x: 10, y: 20, width: 1280, height: 820, maximized: false }
+        const remote = { x: 300, y: 40, width: 1400, height: 900, maximized: true }
+
+        writeWorkspaceWindowState(app as never, { mode: 'local' }, local, env)
+        writeWorkspaceWindowState(app as never, { mode: 'remote', profileId: 'srv-a' }, remote, env)
+
+        expect(readWorkspaceWindowState(app as never, { mode: 'local' }, [display], env, 'linux')).toEqual(local)
+        expect(readWorkspaceWindowState(
+          app as never,
+          { mode: 'remote', profileId: 'srv-a' },
+          [display],
+          env,
+          'linux',
+        )).toEqual(remote)
+        // A profile with no window yet has no frame of its own to restore.
+        expect(readWorkspaceWindowState(
+          app as never,
+          { mode: 'remote', profileId: 'srv-b' },
+          [display],
+          env,
+          'linux',
+        )).toBeNull()
+
+        // Writing one kind must leave every other kind untouched.
+        const moved = { x: 60, y: 80, width: 1000, height: 700, maximized: false }
+        writeWorkspaceWindowState(app as never, { mode: 'local' }, moved, env)
+        expect(readWorkspaceWindowState(app as never, { mode: 'local' }, [display], env, 'linux')).toEqual(moved)
+        expect(readWorkspaceWindowState(
+          app as never,
+          { mode: 'remote', profileId: 'srv-a' },
+          [display],
+          env,
+          'linux',
+        )).toEqual(remote)
+      } finally {
+        rmSync(tmp, { recursive: true, force: true })
+      }
+    })
+
+    it('keeps workspace frames out of the single-window state file', () => {
+      const tmp = mkdtempSync(path.join(tmpdir(), 'electron-workspace-window-state-file-'))
+      try {
+        const app = fakeApp(path.join(tmp, 'user-data'))
+        const env = { CLAUDE_CONFIG_DIR: tmp }
+
+        expect(workspaceWindowStatePath(app as never, env)).not.toBe(windowStatePath(app as never, env))
+        writeWorkspaceWindowState(
+          app as never,
+          { mode: 'local' },
+          { x: 1, y: 2, width: 1280, height: 820, maximized: false },
+          env,
+        )
+        expect(existsSync(windowStatePath(app as never, env))).toBe(false)
+      } finally {
+        rmSync(tmp, { recursive: true, force: true })
+      }
+    })
+
+    it('ignores a corrupt workspace state document and still accepts a later write', () => {
+      const tmp = mkdtempSync(path.join(tmpdir(), 'electron-workspace-window-state-corrupt-'))
+      const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      try {
+        const app = fakeApp(path.join(tmp, 'user-data'))
+        const env = { CLAUDE_CONFIG_DIR: tmp }
+        mkdirSync(path.dirname(workspaceWindowStatePath(app as never, env)), { recursive: true })
+        writeFileSync(workspaceWindowStatePath(app as never, env), '{ not json')
+
+        expect(readWorkspaceWindowState(app as never, { mode: 'local' }, [display], env, 'linux')).toBeNull()
+
+        const local = { x: 5, y: 6, width: 1280, height: 820, maximized: false }
+        writeWorkspaceWindowState(app as never, { mode: 'local' }, local, env)
+        expect(readWorkspaceWindowState(app as never, { mode: 'local' }, [display], env, 'linux')).toEqual(local)
+      } finally {
+        consoleError.mockRestore()
+        rmSync(tmp, { recursive: true, force: true })
+      }
+    })
+
+    it('hides a workspace window on close instead of letting it quit the app', () => {
+      const tmp = mkdtempSync(path.join(tmpdir(), 'electron-workspace-window-close-'))
+      try {
+        const app = fakeApp(path.join(tmp, 'user-data'))
+        const env = { CLAUDE_CONFIG_DIR: tmp }
+        const handlers = new Map<string, (...args: never[]) => void>()
+        const hide = vi.fn()
+        const onCloseRequest = vi.fn()
+        const window = {
+          on: vi.fn((event: string, handler: (...args: never[]) => void) => {
+            handlers.set(event, handler)
+          }),
+          hide,
+          isDestroyed: () => false,
+          isMinimized: () => false,
+          isFullScreen: () => false,
+          isMaximized: () => false,
+          getBounds: () => ({ x: 12, y: 34, width: 1280, height: 820 }),
+        }
+
+        installWorkspaceWindowLifecycle({
+          app: app as never,
+          window: window as never,
+          kind: { mode: 'remote', profileId: 'srv-a' },
+          shouldQuit: () => false,
+          onCloseRequest,
+          env,
+        })
+
+        const preventDefault = vi.fn()
+        handlers.get('close')?.({ preventDefault } as never)
+
+        expect(preventDefault).toHaveBeenCalledTimes(1)
+        expect(onCloseRequest).toHaveBeenCalledTimes(1)
+        expect(hide).toHaveBeenCalledTimes(1)
+        expect(readWorkspaceWindowState(
+          app as never,
+          { mode: 'remote', profileId: 'srv-a' },
+          [display],
+          env,
+          'linux',
+        )).toEqual({ x: 12, y: 34, width: 1280, height: 820, maximized: false })
+      } finally {
+        rmSync(tmp, { recursive: true, force: true })
+      }
+    })
+
+    it('lets the window close for real while the app is quitting', () => {
+      const tmp = mkdtempSync(path.join(tmpdir(), 'electron-workspace-window-quit-'))
+      try {
+        const app = fakeApp(path.join(tmp, 'user-data'))
+        const handlers = new Map<string, (...args: never[]) => void>()
+        const hide = vi.fn()
+        const onCloseRequest = vi.fn()
+        const window = {
+          on: vi.fn((event: string, handler: (...args: never[]) => void) => {
+            handlers.set(event, handler)
+          }),
+          hide,
+          isDestroyed: () => false,
+          isMinimized: () => false,
+          isFullScreen: () => false,
+          isMaximized: () => false,
+          getBounds: () => ({ x: 0, y: 0, width: 1280, height: 820 }),
+        }
+
+        installWorkspaceWindowLifecycle({
+          app: app as never,
+          window: window as never,
+          kind: { mode: 'local' },
+          shouldQuit: () => true,
+          onCloseRequest,
+          env: { CLAUDE_CONFIG_DIR: tmp },
+        })
+
+        const preventDefault = vi.fn()
+        handlers.get('close')?.({ preventDefault } as never)
+
+        expect(preventDefault).not.toHaveBeenCalled()
+        expect(hide).not.toHaveBeenCalled()
+        expect(onCloseRequest).not.toHaveBeenCalled()
+      } finally {
+        rmSync(tmp, { recursive: true, force: true })
+      }
+    })
   })
 })

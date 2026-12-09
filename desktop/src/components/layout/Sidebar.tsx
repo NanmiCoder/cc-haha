@@ -173,8 +173,11 @@ export function Sidebar({
   const tabs = useTabStore((s) => s.tabs)
   const activeSettingsTab = useUIStore((s) => s.activeSettingsTab)
   const isRemoteMode = useServerConnectionStore((s) => s.activeMode === 'remote')
-  const showPhoneConnection = getDesktopHost().isDesktop
-  const showServerEnvironmentSwitcher = SERVER_CONNECTION_UI_ENABLED && showPhoneConnection
+  const isDesktopHost = getDesktopHost().isDesktop
+  // Phone connection / public access controls belong to this machine only, so
+  // a remote window hides the sidebar entry instead of bouncing out of Settings.
+  const showPhoneConnection = isDesktopHost && !isRemoteMode
+  const showServerEnvironmentSwitcher = SERVER_CONNECTION_UI_ENABLED && isDesktopHost
   const phoneConnectionActive = showPhoneConnection && activeTabId === SETTINGS_TAB_ID && activeSettingsTab === 'h5Access'
   // Only which sessions are running or waiting, never the session map itself:
   // that changes on every streamed token of every session, and re-rendering the

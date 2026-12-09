@@ -95,7 +95,7 @@ export function StartupErrorView({
       if (onSwitchBackToLocal) {
         await onSwitchBackToLocal()
       } else {
-        await useServerConnectionStore.getState().requestSwitchProfile(LOCAL_SERVER_PROFILE_ID)
+        await useServerConnectionStore.getState().requestOpenProfile(LOCAL_SERVER_PROFILE_ID)
       }
     } catch (err) {
       setSwitchError(err instanceof Error ? err.message : String(err))

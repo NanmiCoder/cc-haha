@@ -70,6 +70,26 @@ export function createElectronHost(bridge: ElectronHostBridge): DesktopHost {
       stopLocalSidecar: () => invoke(ELECTRON_IPC_CHANNELS.serverProfilesStopLocalSidecar),
       onProfileChanged: handler => subscribe(ELECTRON_EVENT_CHANNELS.serverProfileChanged, handler),
     },
+    serverWindows: {
+      open: locator => invoke(ELECTRON_IPC_CHANNELS.serverWindowsOpen, { locator }),
+      getOwnConnection: () => invoke(ELECTRON_IPC_CHANNELS.serverWindowsGetOwnConnection),
+      switchOwnConnection: (profileId, busyPolicy) => invoke(
+        ELECTRON_IPC_CHANNELS.serverWindowsSwitchOwnConnection,
+        {
+          profileId,
+          ...(busyPolicy === undefined ? {} : { busyPolicy }),
+        },
+      ),
+      rebindOwnWindow: (profileId, busyPolicy) => invoke(
+        ELECTRON_IPC_CHANNELS.serverWindowsRebindOwnWindow,
+        {
+          profileId,
+          ...(busyPolicy === undefined ? {} : { busyPolicy }),
+        },
+      ),
+      list: () => invoke(ELECTRON_IPC_CHANNELS.serverWindowsList),
+      onWindowsChanged: handler => subscribe(ELECTRON_EVENT_CHANNELS.serverWindowsChanged, handler),
+    },
     hostTunnel: {
       getStatus: () => invoke(ELECTRON_IPC_CHANNELS.hostTunnelGetStatus),
       start: input => invoke(ELECTRON_IPC_CHANNELS.hostTunnelStart, input),
@@ -102,6 +122,7 @@ export function createElectronHost(bridge: ElectronHostBridge): DesktopHost {
       dialogs: true,
       notifications: true,
       previewWebview: true,
+      serverWindows: true,
       workspaceBrowser: true,
       shell: true,
       terminal: true,

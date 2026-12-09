@@ -582,6 +582,55 @@ describe('electron desktop host', () => {
     expect(isElectronIpcChannelAllowedForPetWindow(ELECTRON_IPC_CHANNELS.serverProfilesSwitch)).toBe(false)
   })
 
+  it('routes window-level connections through validated Electron IPC and reports the capability', async () => {
+    const invoke = vi.fn().mockResolvedValue(null)
+    const subscribe = vi.fn().mockResolvedValue(() => {})
+    const host = createElectronHost({ invoke, subscribe })
+    const handler = vi.fn()
+
+    expect(host.capabilities.serverWindows).toBe(true)
+
+    await host.serverWindows.open({ mode: 'local' })
+    await host.serverWindows.open({ mode: 'remote', profileId: 'srv-1' })
+    await host.serverWindows.getOwnConnection()
+    await host.serverWindows.switchOwnConnection('srv-1')
+    await host.serverWindows.switchOwnConnection('srv-2', 'keep')
+    await host.serverWindows.rebindOwnWindow('srv-3')
+    await host.serverWindows.rebindOwnWindow('srv-4', 'stop')
+    await host.serverWindows.list()
+    await host.serverWindows.onWindowsChanged(handler)
+
+    expect(invoke).toHaveBeenNthCalledWith(1, ELECTRON_IPC_CHANNELS.serverWindowsOpen, { locator: { mode: 'local' } })
+    expect(invoke).toHaveBeenNthCalledWith(2, ELECTRON_IPC_CHANNELS.serverWindowsOpen, {
+      locator: { mode: 'remote', profileId: 'srv-1' },
+    })
+    expect(invoke).toHaveBeenNthCalledWith(3, ELECTRON_IPC_CHANNELS.serverWindowsGetOwnConnection, undefined)
+    // An omitted busy policy is not sent, so the main process keeps its own default.
+    expect(invoke).toHaveBeenNthCalledWith(4, ELECTRON_IPC_CHANNELS.serverWindowsSwitchOwnConnection, {
+      profileId: 'srv-1',
+    })
+    expect(invoke).toHaveBeenNthCalledWith(5, ELECTRON_IPC_CHANNELS.serverWindowsSwitchOwnConnection, {
+      profileId: 'srv-2',
+      busyPolicy: 'keep',
+    })
+    expect(invoke).toHaveBeenNthCalledWith(6, ELECTRON_IPC_CHANNELS.serverWindowsRebindOwnWindow, {
+      profileId: 'srv-3',
+    })
+    expect(invoke).toHaveBeenNthCalledWith(7, ELECTRON_IPC_CHANNELS.serverWindowsRebindOwnWindow, {
+      profileId: 'srv-4',
+      busyPolicy: 'stop',
+    })
+    expect(invoke).toHaveBeenNthCalledWith(8, ELECTRON_IPC_CHANNELS.serverWindowsList, undefined)
+    expect(subscribe).toHaveBeenCalledWith(ELECTRON_EVENT_CHANNELS.serverWindowsChanged, handler)
+
+    await expect(host.serverWindows.open({ mode: 'remote', profileId: 'local' })).rejects.toThrow('Invalid Electron IPC payload')
+    await expect(host.serverWindows.open({ mode: 'remote' } as never)).rejects.toThrow('Invalid Electron IPC payload')
+    await expect(host.serverWindows.switchOwnConnection('local')).rejects.toThrow('Invalid Electron IPC payload')
+    await expect(host.serverWindows.switchOwnConnection('srv-1', 'auto' as never)).rejects.toThrow('Invalid Electron IPC payload')
+    await expect(host.serverWindows.rebindOwnWindow('local')).rejects.toThrow('Invalid Electron IPC payload')
+    await expect(host.serverWindows.rebindOwnWindow('srv-1', 'auto' as never)).rejects.toThrow('Invalid Electron IPC payload')
+  })
+
   it('routes hostTunnel Cloudflare tunnel & keepAwake controls through validated Electron IPC and excludes secondary/browser callers', async () => {
     const status = {
       running: true,

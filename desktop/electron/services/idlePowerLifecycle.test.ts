@@ -70,9 +70,20 @@ function fixture(pendingCapabilities?: Promise<{ lock: boolean, sleep: boolean, 
       show() {}
     },
     readLocalePreference: () => 'en', resolveSupportedLocale: () => 'en',
-    readIdlePowerActivity: readActivity, resolveMainRendererServerAccess: () => null,
+    readIdlePowerActivity: readActivity,
+    // The host reads activity against the local server; both resolvers are
+    // supplied so the callback's dependency is explicit in the fixture.
+    resolveLocalServerAccess: () => null,
+    resolveMainRendererServerAccess: () => null,
     areStorageWritesFrozen: () => false, dataMigration: null,
     ELECTRON_EVENT_CHANNELS, mainWindow: window as Window | null,
+    // Mirrors main.ts: only windows that still own a live renderer are sent to.
+    liveWorkspaceWindows: () => {
+      const candidate = context.mainWindow
+      return candidate && !candidate.isDestroyed() && !candidate.webContents.isDestroyed()
+        ? [candidate]
+        : []
+    },
     isQuitting: false, idlePowerRendererGeneration: 0,
     idlePowerInitialization: null, idlePowerService: null as IdlePowerService | null,
     createIdlePowerHost: async (options: Parameters<typeof createIdlePowerHost>[0]) => {

@@ -17,6 +17,8 @@ export type SegmentedControlProps<T extends string> = {
   onChange: (value: T) => void
   /** Required. Names the group for screen readers. */
   label: string
+  /** Connects a warning or hint rendered outside the group to it. */
+  describedBy?: string
   /**
    * `radiogroup` for picking a value, `tablist` for switching views. The
    * distinction matters: a screen reader announces "tab 2 of 4" only for the
@@ -70,6 +72,7 @@ export function SegmentedControl<T extends string>({
   value,
   onChange,
   label,
+  describedBy,
   as = 'radiogroup',
   appearance = 'solid',
   size = 'md',
@@ -105,6 +108,7 @@ export function SegmentedControl<T extends string>({
       ref={containerRef}
       role={as}
       aria-label={label}
+      aria-describedby={describedBy}
       onKeyDown={handleKeyDown}
       className={cx(
         isChip ? 'flex flex-wrap items-center gap-1.5' : 'inline-flex items-center',

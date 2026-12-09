@@ -16,6 +16,7 @@ describe('ServerConnectionSettings', () => {
   const testConnectionSpy = vi.fn()
   const claimPairingSpy = vi.fn()
   const requestSwitchSpy = vi.fn()
+  const requestOpenSpy = vi.fn()
   const stopLocalSpy = vi.fn()
 
   beforeEach(() => {
@@ -26,6 +27,7 @@ describe('ServerConnectionSettings', () => {
     testConnectionSpy.mockReset()
     claimPairingSpy.mockReset()
     requestSwitchSpy.mockReset().mockResolvedValue(true)
+    requestOpenSpy.mockReset().mockResolvedValue(true)
     stopLocalSpy.mockReset().mockResolvedValue(undefined)
 
     useServerConnectionStore.setState({
@@ -82,6 +84,7 @@ describe('ServerConnectionSettings', () => {
       testConnection: testConnectionSpy,
       claimPairing: claimPairingSpy,
       requestSwitchProfile: requestSwitchSpy,
+      requestOpenProfile: requestOpenSpy,
       stopLocalSidecar: stopLocalSpy,
     })
   })
@@ -94,6 +97,27 @@ describe('ServerConnectionSettings', () => {
       window.desktopHost = originalDesktopHost
     }
     vi.restoreAllMocks()
+  })
+
+  it('offers no profile add, edit or delete entries from a remote window', async () => {
+    // Saved profiles are host-level state on this machine, so a remote window
+    // shows the environment it is connected to without managing the list.
+    render(<ServerConnectionSettings />)
+
+    expect(screen.getByTestId('server-connection-settings')).toBeInTheDocument()
+    expect(screen.queryByTestId('server-profile-add-button')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('server-setup-guide-button')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /编辑|Edit/i })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /移除|Remove server/i })).not.toBeInTheDocument()
+  })
+
+  it('shows profile add, edit and delete entries in the local window', async () => {
+    useServerConnectionStore.setState({ activeMode: 'local', activeProfileId: 'local' })
+    render(<ServerConnectionSettings />)
+
+    expect(screen.getByTestId('server-profile-add-button')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /编辑|Edit/i })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /移除|Remove server/i })).toBeInTheDocument()
   })
 
   it('displays active remote runtime metadata, workspace roots, and allows stopping local sidecar or switching back to local', async () => {
@@ -109,10 +133,27 @@ describe('ServerConnectionSettings', () => {
 
     const switchLocalBtn = screen.getByRole('button', { name: /切换回本地运行|Switch Back to Local/i })
     fireEvent.click(switchLocalBtn)
-    await waitFor(() => expect(requestSwitchSpy).toHaveBeenCalledWith('local'))
+    await waitFor(() => expect(requestOpenSpy).toHaveBeenCalledWith('local'))
+    // Switching back to local is the window adopting its own environment, not a
+    // process-wide switch, so the settings page never calls the process-level action.
+    expect(requestSwitchSpy).not.toHaveBeenCalled()
+  })
+
+  it('opens a remote environment through the window-level entry instead of switching the process', async () => {
+    useServerConnectionStore.setState({ activeMode: 'local', activeProfileId: 'local' })
+    render(<ServerConnectionSettings />)
+
+    const connectBtn = screen.getByRole('button', { name: 'Connect' })
+    fireEvent.click(connectBtn)
+
+    await waitFor(() => expect(requestOpenSpy).toHaveBeenCalledWith('srv-ubuntu'))
+    expect(requestSwitchSpy).not.toHaveBeenCalled()
   })
 
   it('opens the Add Remote Server modal with manual config collapsed by default, validates, warns on public HTTP, saves, and immediately switches', async () => {
+    // Adding a profile is host-level state on this machine, so this window has
+    // to be the local one for the entry to exist.
+    useServerConnectionStore.setState({ activeMode: 'local', activeProfileId: 'local' })
     testConnectionSpy.mockResolvedValue({
       ok: true,
       latencyMs: 31,
@@ -187,11 +228,14 @@ describe('ServerConnectionSettings', () => {
       })
     })
     await waitFor(() => {
-      expect(requestSwitchSpy).toHaveBeenCalledWith('srv-2')
+      expect(requestOpenSpy).toHaveBeenCalledWith('srv-2')
     })
   })
 
   it('supports one-click Quick Paste pairing via cchaha://connect?...#pair=... and switches immediately when checked', async () => {
+    // Pairing saves a profile on this machine, so the entry only exists in the
+    // local window.
+    useServerConnectionStore.setState({ activeMode: 'local', activeProfileId: 'local' })
     claimPairingSpy.mockResolvedValue({
       ok: true,
       serverUrl: 'http://192.168.1.50:3456',
@@ -236,7 +280,7 @@ describe('ServerConnectionSettings', () => {
       })
     })
     await waitFor(() => {
-      expect(requestSwitchSpy).toHaveBeenCalledWith('srv-paired')
+      expect(requestOpenSpy).toHaveBeenCalledWith('srv-paired')
     })
   })
 
@@ -313,7 +357,7 @@ describe('ServerConnectionSettings', () => {
       lastKnownOs: 'linux/x64',
       lastKnownVersion: '0.9.2',
     })
-    requestSwitchSpy.mockImplementation(async (profileId: string) => {
+    requestOpenSpy.mockImplementation(async (profileId: string) => {
       useServerConnectionStore.setState({
         activeProfileId: profileId,
         activeMode: 'remote',

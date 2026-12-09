@@ -42,6 +42,7 @@ import { ActivitySettings } from './ActivitySettings'
 import { MemorySettings } from './MemorySettings'
 import { PetSettings } from '../features/pets/PetSettings'
 import { useUIStore, type SettingsTab } from '../stores/uiStore'
+import { useServerConnectionStore } from '../stores/serverConnectionStore'
 import { AgentManager } from '../components/settings/AgentManager'
 import { H5AccessSettings } from './settings/H5AccessSettings'
 import { GeneralSettings } from './settings/GeneralSettings'
@@ -86,6 +87,21 @@ const SETTINGS_NAV: SettingsNavEntry[] = ALL_SETTINGS_NAV.filter(
   (entry) => SERVER_CONNECTION_UI_ENABLED || entry.tab !== 'serverConnection',
 )
 
+/**
+ * Tabs that act on this machine rather than on the window's own environment.
+ *
+ * A remote window drives a remote server, so it must not offer entries that
+ * configure the local host: public access and the phone connection expose this
+ * machine to the network, and the pet window and usage widget are auxiliary
+ * windows fixed to the local connection. The main process rejects those calls
+ * anyway; hiding the tabs is what keeps the UI honest about what a remote
+ * window can do.
+ */
+const HOST_LEVEL_SETTINGS_TABS: ReadonlySet<SettingsTab> = new Set<SettingsTab>([
+  'h5Access',
+  'pets',
+])
+
 function resolveVisibleSettingsTab(tab: SettingsTab): SettingsTab {
   if (!SERVER_CONNECTION_UI_ENABLED && tab === 'serverConnection') {
     return 'providers'
@@ -109,6 +125,7 @@ function isEditableElement(target: EventTarget | null): boolean {
 
 export function DesktopSettings() {
   const storedActiveTab = useUIStore((s) => s.activeSettingsTab)
+  const isRemoteMode = useServerConnectionStore((s) => s.activeMode === 'remote')
   const activeTab = resolveVisibleSettingsTab(storedActiveTab)
   const setActiveTab = useUIStore((s) => s.setActiveSettingsTab)
   const pendingSettingsTab = useUIStore((s) => s.pendingSettingsTab)
@@ -117,11 +134,21 @@ export function DesktopSettings() {
   const [navQuery, setNavQuery] = useState('')
   const t = useTranslation()
 
+  // A remote window cannot reach host-level tabs, so a tab persisted from the
+  // local window (or requested by a pending navigation) has to fall back rather
+  // than render a pane whose every control would fail.
+  const hostLevelTabHidden = isRemoteMode && HOST_LEVEL_SETTINGS_TABS.has(activeTab)
+
   useEffect(() => {
     if (activeTab !== storedActiveTab) {
       setActiveTab(activeTab)
     }
   }, [activeTab, storedActiveTab, setActiveTab])
+
+  useEffect(() => {
+    if (!hostLevelTabHidden) return
+    setActiveTab('providers')
+  }, [hostLevelTabHidden, setActiveTab])
 
   useEffect(() => {
     if (contentRef.current) contentRef.current.scrollTop = 0
@@ -165,7 +192,12 @@ export function DesktopSettings() {
     [normalizedQuery, t],
   )
 
-  const filteredNav = useMemo(() => SETTINGS_NAV.filter(matchesEntry), [matchesEntry])
+  const filteredNav = useMemo(
+    () => SETTINGS_NAV.filter(
+      (entry) => matchesEntry(entry) && !(isRemoteMode && HOST_LEVEL_SETTINGS_TABS.has(entry.tab)),
+    ),
+    [matchesEntry, isRemoteMode],
+  )
   const showAbout = matchesEntry(SETTINGS_NAV_ABOUT)
   const visibleEntries = useMemo(
     () => (showAbout ? [...filteredNav, SETTINGS_NAV_ABOUT] : filteredNav),
@@ -283,7 +315,7 @@ export function DesktopSettings() {
             {activeTab === 'activity' && <ActivitySettings />}
             {activeTab === 'general' && <GeneralSettings />}
             {activeTab === 'voice' && <VoiceInputSettings />}
-            {activeTab === 'h5Access' && <H5AccessSettings />}
+            {!isRemoteMode && activeTab === 'h5Access' && <H5AccessSettings />}
             {activeTab === 'adapters' && <AdapterSettings />}
             {activeTab === 'terminal' && <TerminalSettings showPreferences />}
             {activeTab === 'mcp' && <McpSettings />}
@@ -291,7 +323,7 @@ export function DesktopSettings() {
             {activeTab === 'skills' && <SkillSettings />}
             {activeTab === 'memory' && <MemorySettings />}
             {activeTab === 'plugins' && <PluginSettings />}
-            {activeTab === 'pets' && <PetSettings />}
+            {!isRemoteMode && activeTab === 'pets' && <PetSettings />}
             {activeTab === 'browserUse' && <BrowserUseSettings />}
             {activeTab === 'computerUse' && <ComputerUseSettings />}
             {activeTab === 'diagnostics' && <DiagnosticsSettings />}

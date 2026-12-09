@@ -735,6 +735,52 @@ export type MainRendererCspDetails = {
   responseHeaders?: Record<string, string[]>
 }
 
+/**
+ * Whether an origin only works because it was added to the CSP dynamically.
+ *
+ * The baseline policy already allows `https:`/`wss:` and loopback HTTP, so only
+ * a plaintext, non-loopback origin depends on the exact-origin additions. Only
+ * a change to those can require a reload.
+ */
+function requiresExactCspOrigin(origin: string): boolean {
+  try {
+    const parsed = new URL(origin)
+    if (parsed.protocol !== 'http:') return false
+    const host = parsed.hostname
+    return host !== '127.0.0.1' && host !== 'localhost' && host !== '[::1]'
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Whether the CSP already applied to live documents must be replaced to match
+ * `nextServerUrls`.
+ *
+ * A document keeps the policy it was loaded under, so widening the set (a
+ * window opened or rebound onto a new remote origin) and narrowing it (the last
+ * window for an origin was destroyed) both need a reload before the other
+ * windows see the new policy. `applied` is the last set handed to the response
+ * handler; each reload response refreshes it. Origins already allowed by the
+ * baseline policy are ignored, so an HTTPS window closing never reloads every
+ * other window for no gain.
+ */
+export function remoteCspNeedsReload(
+  appliedHttpOrigins: ReadonlySet<string> | null,
+  nextServerUrls: ReadonlyArray<string | null | undefined>,
+): boolean {
+  if (!appliedHttpOrigins) return false
+  const desired = new Set(
+    buildRemoteServerCspOrigins(nextServerUrls).httpOrigins.filter(requiresExactCspOrigin),
+  )
+  const applied = [...appliedHttpOrigins].filter(requiresExactCspOrigin)
+  if (desired.size !== applied.length) return true
+  for (const origin of applied) {
+    if (!desired.has(origin)) return true
+  }
+  return false
+}
+
 export function configureMainRendererCsp(
   webRequest: {
     onHeadersReceived(

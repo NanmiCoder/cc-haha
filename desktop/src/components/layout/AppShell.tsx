@@ -80,7 +80,7 @@ export function AppShell() {
   const handleSwitchBackToLocal = useCallback(async () => {
     bootstrapAbortRef.current?.abort()
     try {
-      await useServerConnectionStore.getState().requestSwitchProfile(LOCAL_SERVER_PROFILE_ID)
+      await useServerConnectionStore.getState().requestOpenProfile(LOCAL_SERVER_PROFILE_ID)
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       setStartupError(message)

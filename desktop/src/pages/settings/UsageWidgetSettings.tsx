@@ -11,11 +11,15 @@ import {
 import type { UsageDisplayMode } from '@/api/desktopUiPreferences'
 import { useTranslation } from '@/i18n'
 import { getDesktopHost } from '@/lib/desktopHost'
+import { useServerConnectionStore } from '@/stores/serverConnectionStore'
 import { useUsageSummaryStore } from '@/stores/usageSummaryStore'
 
 export function UsageWidgetSettings({ titleBadge }: { titleBadge?: ReactNode } = {}) {
   const t = useTranslation()
   const host = getDesktopHost()
+  // The floating widget is an auxiliary window fixed to the local connection,
+  // so a remote window offers no entry to it.
+  const isRemoteMode = useServerConnectionStore((s) => s.activeMode === 'remote')
   const preferences = useUsageSummaryStore((s) => s.preferences)
   const preferencesLoaded = useUsageSummaryStore((s) => s.preferencesLoaded)
   const hydratePreferences = useUsageSummaryStore((s) => s.hydratePreferences)
@@ -27,7 +31,7 @@ export function UsageWidgetSettings({ titleBadge }: { titleBadge?: ReactNode } =
     void hydratePreferences()
   }, [host.isDesktop, hydratePreferences, preferencesLoaded])
 
-  if (!host.isDesktop) return null
+  if (!host.isDesktop || isRemoteMode) return null
 
   return (
     <SettingsSection

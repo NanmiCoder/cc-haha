@@ -23,6 +23,15 @@ export type LocalServerRequestAuthorizer = (
   details: LocalServerRequestDetails,
 ) => boolean
 
+/**
+ * Resolves the access a request should carry. It receives the request details
+ * so a session shared by several windows can hand each one its own connection
+ * instead of one process-wide connection.
+ */
+export type LocalServerAccessResolver = (
+  details: LocalServerRequestDetails,
+) => PreviewLocalAccess | null
+
 const MAIN_RENDERER_MEDIA_PATHS = [
   '/api/desktop-ui/preferences/profile/avatar',
   '/api/filesystem/file',
@@ -73,11 +82,11 @@ export function isAllowlistedMainRendererMediaRequest(
 
 export function configureLocalServerRequestAuth(
   webRequest: Pick<Session['webRequest'], 'onBeforeSendHeaders'>,
-  resolveLocalAccess: () => PreviewLocalAccess | null,
+  resolveLocalAccess: LocalServerAccessResolver,
   shouldAuthorize: LocalServerRequestAuthorizer = () => true,
 ): void {
   webRequest.onBeforeSendHeaders((details, callback) => {
-    const localAccess = resolveLocalAccess()
+    const localAccess = resolveLocalAccess(details)
     if (
       !localAccess ||
       !sameOrigin(details.url, localAccess.serverUrl) ||

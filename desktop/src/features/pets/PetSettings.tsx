@@ -18,6 +18,7 @@ import {
 import actionSheetGuideEn from '../../assets/pets/action-sheet-guide.en.png'
 import actionSheetGuideZh from '../../assets/pets/action-sheet-guide.zh.png'
 import { useSettingsStore } from '../../stores/settingsStore'
+import { useServerConnectionStore } from '../../stores/serverConnectionStore'
 import { Badge } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
 import { EmptyState } from '@/components/ui/EmptyState'
@@ -79,6 +80,9 @@ function petCreateErrorKey(method: PetCreationMethod, code: string): Translation
 export function PetSettings() {
   const t = useTranslation()
   const desktopAvailable = getDesktopHost().isDesktop
+  // The pet window is an auxiliary window fixed to the local connection, so a
+  // remote window offers no entry to it.
+  const isRemoteMode = useServerConnectionStore((s) => s.activeMode === 'remote')
   const [preferences, setPreferences] = useState<DesktopPetPreferences | null>(null)
   const preferencesRef = useRef<DesktopPetPreferences | null>(null)
   const preferenceRevisionRef = useRef(0)
@@ -349,6 +353,8 @@ export function PetSettings() {
   }
 
   const pets: readonly PetDescriptor[] = [...BUILTIN_PETS, ...customPets]
+
+  if (isRemoteMode) return null
 
   return (
     <div className="w-full min-w-0">

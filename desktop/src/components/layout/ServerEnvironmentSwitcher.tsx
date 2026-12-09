@@ -6,14 +6,17 @@ import {
   Cloud,
   Monitor,
   Plus,
+  Power,
   RefreshCw,
   SlidersHorizontal,
 } from 'lucide-react'
 import { ActionDialog } from '@/components/ui/ActionDialog'
 import { StatusDot, type Tone } from '@/components/ui/Badge'
+import { Checkbox } from '@/components/ui/Checkbox'
 import { IconButton } from '@/components/ui/IconButton'
 import { Tooltip } from '@/components/ui/Tooltip'
 import { SidebarMenuItem } from '@/components/layout/SidebarMenuItem'
+import { RemoteWindowModeDialog } from '@/components/layout/RemoteWindowModeDialog'
 import { useAnchoredPosition } from '@/hooks/useAnchoredPosition'
 import { useDismissable } from '@/hooks/useDismissable'
 import { LOCAL_SERVER_PROFILE_ID } from '@/lib/desktopHost/serverProfileConfiguration'
@@ -34,19 +37,41 @@ export function ServerEnvironmentSwitcher({ expanded, activeLayer = true }: Serv
   const activeProfileId = useServerConnectionStore((s) => s.activeProfileId)
   const activeMode = useServerConnectionStore((s) => s.activeMode)
   const profiles = useServerConnectionStore((s) => s.profiles)
+  const localSidecarRunning = useServerConnectionStore((s) => s.localSidecarRunning)
   const connectionStatus = useServerConnectionStore((s) => s.connectionStatus)
   const latencyMs = useServerConnectionStore((s) => s.latencyMs)
   const pendingBusySwitch = useServerConnectionStore((s) => s.pendingBusySwitch)
+  const pendingLocalStop = useServerConnectionStore((s) => s.pendingLocalStop)
   const switching = useServerConnectionStore((s) => s.switching)
   const requestSwitchProfile = useServerConnectionStore((s) => s.requestSwitchProfile)
+  const requestOpenProfile = useServerConnectionStore((s) => s.requestOpenProfile)
+  const rememberBusyPolicy = useServerConnectionStore((s) => s.rememberBusyPolicy)
   const cancelPendingBusySwitch = useServerConnectionStore((s) => s.cancelPendingBusySwitch)
+  const requestStopLocalService = useServerConnectionStore((s) => s.requestStopLocalService)
+  const confirmStopLocalService = useServerConnectionStore((s) => s.confirmStopLocalService)
+  const cancelPendingLocalStop = useServerConnectionStore((s) => s.cancelPendingLocalStop)
+  const restartLocalService = useServerConnectionStore((s) => s.restartLocalService)
   const refreshServerStatus = useServerConnectionStore((s) => s.refreshServerStatus)
 
   const [open, setOpen] = useState(false)
+  const [rememberChoice, setRememberChoice] = useState(false)
   const sidebarPosition = useUIStore((s) => s.sidebarPosition)
   const menuPlacement = sidebarPosition === 'right' ? 'bottom-end' : 'bottom-start'
   const triggerRef = useRef<HTMLButtonElement | null>(null)
   const menuRef = useRef<HTMLDivElement | null>(null)
+
+  // The checkbox is a per-question answer, never a sticky one: a remembered
+  // choice would silently apply the policy the next dialog never showed.
+  const closeBusyDialog = () => {
+    setRememberChoice(false)
+    cancelPendingBusySwitch()
+  }
+
+  const answerBusyDialog = (policy: 'keep' | 'stop') => {
+    if (rememberChoice) rememberBusyPolicy(policy)
+    setRememberChoice(false)
+    void requestSwitchProfile(pendingBusySwitch?.targetProfileId ?? '', policy)
+  }
 
   useDismissable({
     open,
@@ -121,7 +146,9 @@ export function ServerEnvironmentSwitcher({ expanded, activeLayer = true }: Serv
   const handleSelectProfile = (profileId: string) => {
     setOpen(false)
     if (profileId === activeProfileId) return
-    void requestSwitchProfile(profileId)
+    // A remote target may already have a window, so this routes through the
+    // window-mode flow rather than switching this window's connection blindly.
+    void requestOpenProfile(profileId)
   }
 
   return (
@@ -238,6 +265,49 @@ export function ServerEnvironmentSwitcher({ expanded, activeLayer = true }: Serv
 
             <div className="mx-1 my-1 border-t border-[var(--color-border)]" role="separator" />
 
+            {activeMode === 'remote' && localSidecarRunning ? (
+              <>
+                <p className="px-2.5 py-1 text-[11px] leading-4 text-[var(--color-text-tertiary)]">
+                  {t('serverConnection.localBackgroundRunning')}
+                </p>
+                <SidebarMenuItem
+                  icon={<Monitor size={15} strokeWidth={ICON_STROKE} aria-hidden="true" />}
+                  onClick={() => handleSelectProfile(LOCAL_SERVER_PROFILE_ID)}
+                >
+                  {t('serverConnection.openLocalWindow')}
+                </SidebarMenuItem>
+                <SidebarMenuItem
+                  icon={<Power size={15} strokeWidth={ICON_STROKE} aria-hidden="true" />}
+                  onClick={() => {
+                    setOpen(false)
+                    void requestStopLocalService()
+                  }}
+                >
+                  {t('serverConnection.stopLocalService')}
+                </SidebarMenuItem>
+                <div className="mx-1 my-1 border-t border-[var(--color-border)]" role="separator" />
+              </>
+            ) : null}
+
+            {/* A local window whose service stopped has to say so and offer the way back. */}
+            {activeMode === 'local' && !localSidecarRunning ? (
+              <>
+                <p className="px-2.5 py-1 text-[11px] leading-4 text-[var(--color-text-tertiary)]">
+                  {t('serverConnection.localServiceStoppedNotice')}
+                </p>
+                <SidebarMenuItem
+                  icon={<Power size={15} strokeWidth={ICON_STROKE} aria-hidden="true" />}
+                  onClick={() => {
+                    setOpen(false)
+                    void restartLocalService()
+                  }}
+                >
+                  {t('serverConnection.restartLocalService')}
+                </SidebarMenuItem>
+                <div className="mx-1 my-1 border-t border-[var(--color-border)]" role="separator" />
+              </>
+            ) : null}
+
             {!hasRemoteProfiles ? (
               <SidebarMenuItem
                 icon={<Plus size={15} strokeWidth={ICON_STROKE} aria-hidden="true" />}
@@ -268,14 +338,30 @@ export function ServerEnvironmentSwitcher({ expanded, activeLayer = true }: Serv
       {activeLayer && (
         <ActionDialog
           open={pendingBusySwitch !== null}
-          onClose={cancelPendingBusySwitch}
+          onClose={closeBusyDialog}
           title={t('serverConnection.busyDialogTitle')}
           body={
-            pendingBusySwitch
-              ? t('serverConnection.busyDialogBody', {
-                  tasks: pendingBusySwitch.busy.activeTasks,
-                })
-              : ''
+            pendingBusySwitch ? (
+              <div className="space-y-3">
+                <p className="text-sm leading-6 text-[var(--color-text-secondary)]">
+                  {t('serverConnection.busyDialogBody', {
+                    tasks: pendingBusySwitch.busy.activeTasks,
+                  })}
+                </p>
+                <Checkbox
+                  label={t('serverConnection.busyRememberChoice')}
+                  description={t('serverConnection.busyRememberChoiceHint')}
+                  checked={rememberChoice}
+                  onChange={(event) => setRememberChoice(event.target.checked)}
+                />
+                <p
+                  data-testid="busy-keep-local-hint"
+                  className="text-xs leading-5 text-[var(--color-text-tertiary)]"
+                >
+                  {t('serverConnection.busyKeepLocalHint')}
+                </p>
+              </div>
+            ) : ''
           }
           loading={switching}
           width={500}
@@ -285,25 +371,59 @@ export function ServerEnvironmentSwitcher({ expanded, activeLayer = true }: Serv
                   {
                     label: t('common.cancel'),
                     variant: 'ghost',
-                    onClick: cancelPendingBusySwitch,
+                    onClick: closeBusyDialog,
                   },
                   {
                     label: t('serverConnection.busyKeepLocal'),
                     variant: 'secondary',
-                    onClick: () =>
-                      void requestSwitchProfile(pendingBusySwitch.targetProfileId, 'keep'),
+                    onClick: () => answerBusyDialog('keep'),
                   },
                   {
                     label: t('serverConnection.busyStopLocal'),
                     variant: 'primary',
-                    onClick: () =>
-                      void requestSwitchProfile(pendingBusySwitch.targetProfileId, 'stop'),
+                    onClick: () => answerBusyDialog('stop'),
                   },
                 ]
               : []
           }
         />
       )}
+
+      {activeLayer && (
+        <ActionDialog
+          open={pendingLocalStop !== null}
+          onClose={cancelPendingLocalStop}
+          title={t('serverConnection.stopLocalConfirmTitle')}
+          body={
+            pendingLocalStop ? (
+              <p className="text-sm leading-6 text-[var(--color-text-secondary)]">
+                {t('serverConnection.stopLocalConfirmBody', {
+                  tasks: pendingLocalStop.busy.activeTasks,
+                })}
+              </p>
+            ) : ''
+          }
+          width={500}
+          actions={
+            pendingLocalStop
+              ? [
+                  {
+                    label: t('common.cancel'),
+                    variant: 'ghost',
+                    onClick: cancelPendingLocalStop,
+                  },
+                  {
+                    label: t('serverConnection.stopLocalService'),
+                    variant: 'danger',
+                    onClick: () => void confirmStopLocalService(),
+                  },
+                ]
+              : []
+          }
+        />
+      )}
+
+      {activeLayer && <RemoteWindowModeDialog />}
     </>
   )
 }

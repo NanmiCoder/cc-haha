@@ -42,6 +42,7 @@ import { useUIStore, type GeneralSettingsCategory, type SidebarPosition } from '
 import { useCustomThemeStore } from '../../stores/customThemeStore'
 import { CustomThemeGallery } from '../../features/themeDiy/CustomThemeGallery'
 import { useOpenTargetStore, type FileLinkOpenMode } from '../../stores/openTargetStore'
+import { useServerConnectionStore } from '../../stores/serverConnectionStore'
 import { isDesktopRuntime } from '../../lib/desktopRuntime'
 import { getDesktopHost, type MigrationStatus } from '../../lib/desktopHost'
 import { getDesktopNotificationPermission, notifyDesktop, getDesktopNotificationPlatform, openDesktopNotificationSettings, requestDesktopNotificationPermission, type DesktopNotificationPermission } from '../../lib/desktopNotifications'
@@ -58,6 +59,7 @@ import { LeanModeSettings } from './LeanModeSettings'
 import { CyberRiskInstructionSettings } from './CyberRiskInstructionSettings'
 import { LaunchAtLoginSettings } from './LaunchAtLoginSettings'
 import { PreventSleepSettings } from './PreventSleepSettings'
+import { RemoteSwitchSettings } from './RemoteSwitchSettings'
 import { IdlePowerSettings } from './IdlePowerSettings'
 import { UsageWidgetSettings } from './UsageWidgetSettings'
 import { SettingsHelpTopic } from './SettingsHelpTopic'
@@ -208,6 +210,9 @@ export function GeneralSettings({ initialCategory = 'appearance' }: { initialCat
   const selectBuiltinTheme = useCustomThemeStore((s) => s.selectBuiltinTheme)
   const loadCustomThemes = useCustomThemeStore((s) => s.loadThemes)
   const customThemesLoaded = useCustomThemeStore((s) => s.loaded)
+  // Theme DIY is an auxiliary window fixed to the local connection, so a
+  // remote window offers no entry to it.
+  const isRemoteMode = useServerConnectionStore((s) => s.activeMode === 'remote')
   useEffect(() => {
     if (!customThemesLoaded) {
       void loadCustomThemes()
@@ -1289,6 +1294,21 @@ export function GeneralSettings({ initialCategory = 'appearance' }: { initialCat
         t('power.action.shutdown'),
         'idle power lock sleep hibernate shutdown countdown scheduled 任务完成后 触发来源 定时任务 锁屏 睡眠 休眠 关机 倒计时',
       ]),
+      remoteSwitch: showDesktopOnlySections && !isRemoteMode && matchSection([
+        t('settings.remoteSwitch.title'),
+        t('settings.remoteSwitch.description'),
+        t('settings.remoteSwitch.busyPolicyTitle'),
+        t('settings.remoteSwitch.busyPolicyDescription'),
+        t('settings.remoteSwitch.busyPolicyAsk'),
+        t('settings.remoteSwitch.busyPolicyKeep'),
+        t('settings.remoteSwitch.busyPolicyStop'),
+        t('settings.remoteSwitch.windowModeTitle'),
+        t('settings.remoteSwitch.windowModeDescription'),
+        t('settings.remoteSwitch.windowModeAsk'),
+        t('settings.remoteSwitch.windowModeNewWindow'),
+        t('settings.remoteSwitch.windowModeCurrentWindow'),
+        'remote switch busy policy window mode new window current window 远程切换 忙时策略 窗口方式 新窗口 当前窗口',
+      ]),
       network: matchSection([
         t('settings.general.networkTitle'),
         t('settings.general.networkDescription'),
@@ -1337,7 +1357,7 @@ export function GeneralSettings({ initialCategory = 'appearance' }: { initialCat
     appearance: Number(sectionMatches.theme) + Number(sectionMatches.zoom) + Number(sectionMatches.chatAppearance),
     workflow: Number(sectionMatches.language) + Number(sectionMatches.input) + Number(sectionMatches.tabs) + Number(sectionMatches.files),
     agent: Number(sectionMatches.modelThinking) + Number(sectionMatches.multiAgent) + Number(sectionMatches.advancedAgent),
-    desktop: Number(sectionMatches.notifications) + Number(sectionMatches.usageWidget) + Number(sectionMatches.launchAtLogin) + Number(sectionMatches.preventSleep) + Number(sectionMatches.idlePower),
+    desktop: Number(sectionMatches.notifications) + Number(sectionMatches.usageWidget) + Number(sectionMatches.launchAtLogin) + Number(sectionMatches.preventSleep) + Number(sectionMatches.idlePower) + Number(sectionMatches.remoteSwitch),
     network: Number(sectionMatches.network) + Number(sectionMatches.webSearch) + Number(sectionMatches.trace) + Number(sectionMatches.retention) + Number(sectionMatches.storage),
   }
   const totalSearchMatches = Object.values(categoryMatchCounts).reduce((sum, count) => sum + count, 0)
@@ -1530,19 +1550,29 @@ export function GeneralSettings({ initialCategory = 'appearance' }: { initialCat
         title={withSearchTag(t('settings.general.appearanceTitle'), 'appearance')}
         description={t('settings.general.appearanceDescription')}
         action={
-          <Button
-            size="sm"
-            variant="tonal-outline"
-            data-testid="open-theme-diy-button"
-            icon={<Palette className="h-3.5 w-3.5" strokeWidth={1.75} />}
-            onClick={() => void openThemeDiyStudio()}
-          >
-            {t('themeDiy.entryButton')}
-          </Button>
+          isRemoteMode ? undefined : (
+            <Button
+              size="sm"
+              variant="tonal-outline"
+              data-testid="open-theme-diy-button"
+              icon={<Palette className="h-3.5 w-3.5" strokeWidth={1.75} />}
+              onClick={() => void openThemeDiyStudio()}
+            >
+              {t('themeDiy.entryButton')}
+            </Button>
+          )
         }
       >
         <SettingsGroup>
           <SettingsBlock className="px-4 py-4">
+            {isRemoteMode ? (
+              <p
+                data-testid="theme-diy-remote-notice"
+                className="mb-3 text-xs leading-5 text-[var(--color-text-secondary)]"
+              >
+                {t('settings.general.appearance.remoteThemeDiyNotice')}
+              </p>
+            ) : null}
             {followSystemTheme ? (
               <div className="flex flex-col gap-4">
                 <div>
@@ -1563,11 +1593,13 @@ export function GeneralSettings({ initialCategory = 'appearance' }: { initialCat
                       />
                     ))}
                   </div>
-                  <CustomThemeGallery
-                    groundFilter="light"
-                    selectedThemeId={customThemeState.lightCustomThemeId}
-                    onSelect={(themeId) => void selectCustomTheme(themeId, 'light')}
-                  />
+                  {!isRemoteMode && (
+                    <CustomThemeGallery
+                      groundFilter="light"
+                      selectedThemeId={customThemeState.lightCustomThemeId}
+                      onSelect={(themeId) => void selectCustomTheme(themeId, 'light')}
+                    />
+                  )}
                 </div>
                 <div>
                   <p className="mb-2 text-xs text-[var(--color-text-tertiary)]">
@@ -1587,11 +1619,13 @@ export function GeneralSettings({ initialCategory = 'appearance' }: { initialCat
                       />
                     ))}
                   </div>
-                  <CustomThemeGallery
-                    groundFilter="dark"
-                    selectedThemeId={customThemeState.darkCustomThemeId}
-                    onSelect={(themeId) => void selectCustomTheme(themeId, 'dark')}
-                  />
+                  {!isRemoteMode && (
+                    <CustomThemeGallery
+                      groundFilter="dark"
+                      selectedThemeId={customThemeState.darkCustomThemeId}
+                      onSelect={(themeId) => void selectCustomTheme(themeId, 'dark')}
+                    />
+                  )}
                 </div>
               </div>
             ) : (
@@ -1610,10 +1644,12 @@ export function GeneralSettings({ initialCategory = 'appearance' }: { initialCat
                     />
                   ))}
                 </div>
-                <CustomThemeGallery
-                  selectedThemeId={customThemeState.activeCustomThemeId}
-                  onSelect={(themeId) => void selectCustomTheme(themeId, 'active')}
-                />
+                {!isRemoteMode && (
+                  <CustomThemeGallery
+                    selectedThemeId={customThemeState.activeCustomThemeId}
+                    onSelect={(themeId) => void selectCustomTheme(themeId, 'active')}
+                  />
+                )}
               </div>
             )}
           </SettingsBlock>
@@ -2165,6 +2201,9 @@ export function GeneralSettings({ initialCategory = 'appearance' }: { initialCat
       </div>
       <div hidden={isSearching && !sectionMatches.idlePower}>
         <IdlePowerSettings titleBadge={categoryBadge('desktop')} />
+      </div>
+      <div hidden={isSearching && !sectionMatches.remoteSwitch}>
+        <RemoteSwitchSettings titleBadge={categoryBadge('desktop')} />
       </div>
       </div>
 
