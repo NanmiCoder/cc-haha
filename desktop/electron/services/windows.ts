@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { areStorageWritesFrozen } from './storageMaintenance'
 import type { App, BrowserWindow, BrowserWindowConstructorOptions, Display } from 'electron'
+import { type WorkspaceWindowLocator, workspaceWindowLocatorKey } from './windowLocatorKey'
 
 export const WINDOW_STATE_FILE = 'window-state.json'
 export const WORKSPACE_WINDOW_STATE_FILE = 'workspace-window-state.json'
@@ -49,16 +50,15 @@ export function workspaceWindowStatePath(app: App, env: NodeJS.ProcessEnv = proc
   )
 }
 
-export type WorkspaceWindowStateKind =
-  | { mode: 'local' }
-  | { mode: 'remote'; profileId: string }
+export type WorkspaceWindowStateKind = WorkspaceWindowLocator
 
 /**
  * The key a workspace window persists under: `local` for the single local
- * window, `remote:<profileId>` for each remote window.
+ * window, `remote:<profileId>` for each remote window. Delegates to the shared
+ * key builder so host, registry and persistence can never disagree.
  */
 export function workspaceWindowStateKey(kind: WorkspaceWindowStateKind): string {
-  return kind.mode === 'local' ? 'local' : `remote:${kind.profileId}`
+  return workspaceWindowLocatorKey(kind)
 }
 
 export type StoredWorkspaceWindowStates = Record<string, StoredWindowState>

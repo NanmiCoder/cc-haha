@@ -1,11 +1,16 @@
 import { existsSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
-import { ELECTRON_IPC_CHANNELS } from './ipc/channels'
+import { ELECTRON_IPC_CHANNELS, type ElectronIpcChannel } from './ipc/channels'
 import {
   isElectronIpcChannelAllowedForPetWindow,
   isElectronIpcChannelAllowedForUsageWidgetWindow,
 } from './ipc/capabilities'
+import {
+  isSenderAllowedForLocalCapability,
+  LOCAL_CAPABILITY_GUARDS,
+  type LocalCapabilitySender,
+} from './ipc/channelWindowGuards'
 import {
   configureLocalServerRequestAuth,
   configurePreviewSessionPermissions,
@@ -15,6 +20,7 @@ import {
 import {
   buildMainRendererCsp,
   configureMainRendererCsp,
+  remoteCspNeedsReload,
 } from './services/serverProfiles'
 import { applyWorkspaceBrowserAttachPolicy } from './services/workspaceBrowserGuest'
 import {
@@ -600,7 +606,7 @@ describe('Electron preview security boundary', () => {
       mainSource.indexOf('function resolveWorkspaceWindowServerAccess('),
       mainSource.indexOf('function isAllowlistedWorkspaceWindowMediaRequest('),
     )
-    expect(resolver).toContain('getConnection(locatorFromWorkspaceWindowKey(key))')
+    expect(resolver).toContain('getConnection(parseWorkspaceWindowLocatorKey(key))')
     expect(resolver).not.toContain('getActiveRemoteConnection')
     expect(resolver).not.toContain('getActiveMode')
 
@@ -757,5 +763,137 @@ describe('Electron preview security boundary', () => {
     expect(focus).toContain('if (window) {')
     expect(focus).toContain('showMainWindow(window, app)')
     expect(focus).toContain("openWorkspaceWindow({ mode: 'local' })")
+  })
+
+  it('guards every local-machine pet and usage channel through one audience table', () => {
+    // The table is the single place the audience is declared, and the host
+    // reads it for every channel before running its handler.
+    expect(mainSource).toContain('const localGuard = LOCAL_CAPABILITY_GUARDS.get(channel)')
+    expect(mainSource).toContain('if (localGuard) enforceLocalCapabilityGuard(event, localGuard)')
+    expect(mainSource).toContain('function enforceLocalCapabilityGuard(')
+    expect(mainSource).toContain('isSenderAllowedForLocalCapability(guard, {')
+
+    const expected = {
+      [ELECTRON_IPC_CHANNELS.shellOpenPath]: 'local-workspace',
+      [ELECTRON_IPC_CHANNELS.petsCreateFromImage]: 'local-workspace',
+      [ELECTRON_IPC_CHANNELS.petsCreateFromAtlas]: 'local-workspace',
+      [ELECTRON_IPC_CHANNELS.petsPickSourceSheet]: 'local-workspace',
+      [ELECTRON_IPC_CHANNELS.petsCreateFromAtlasBytes]: 'local-workspace',
+      [ELECTRON_IPC_CHANNELS.petsOpenFolder]: 'local-workspace',
+      [ELECTRON_IPC_CHANNELS.petsShow]: 'local-workspace',
+      [ELECTRON_IPC_CHANNELS.petsHide]: 'local-workspace-or-pet',
+      [ELECTRON_IPC_CHANNELS.petsShowContextMenu]: 'local-workspace-or-pet',
+      [ELECTRON_IPC_CHANNELS.petsFocusSession]: 'local-workspace-or-pet',
+      [ELECTRON_IPC_CHANNELS.usageWidgetShow]: 'local-workspace',
+      [ELECTRON_IPC_CHANNELS.usageWidgetHide]: 'local-workspace-or-usage',
+      [ELECTRON_IPC_CHANNELS.usageWidgetToggle]: 'local-workspace',
+    } as const
+
+    expect(LOCAL_CAPABILITY_GUARDS.size).toBe(Object.keys(expected).length)
+    for (const [channel, audience] of Object.entries(expected)) {
+      expect(LOCAL_CAPABILITY_GUARDS.get(channel as ElectronIpcChannel)?.audience)
+        .toBe(audience)
+    }
+  })
+
+  it.each([
+    ['shellOpenPath', 'local-workspace'],
+    ['petsCreateFromImage', 'local-workspace'],
+    ['petsCreateFromAtlas', 'local-workspace'],
+    ['petsPickSourceSheet', 'local-workspace'],
+    ['petsCreateFromAtlasBytes', 'local-workspace'],
+    ['petsOpenFolder', 'local-workspace'],
+    ['petsShow', 'local-workspace'],
+    ['petsHide', 'local-workspace-or-pet'],
+    ['petsShowContextMenu', 'local-workspace-or-pet'],
+    ['petsFocusSession', 'local-workspace-or-pet'],
+    ['usageWidgetShow', 'local-workspace'],
+    ['usageWidgetHide', 'local-workspace-or-usage'],
+    ['usageWidgetToggle', 'local-workspace'],
+  ] as const)('allows %s only for its declared audience', (channelName, audience) => {
+    const guard = LOCAL_CAPABILITY_GUARDS.get(
+      ELECTRON_IPC_CHANNELS[channelName as keyof typeof ELECTRON_IPC_CHANNELS],
+    )
+    expect(guard?.audience).toBe(audience)
+
+    const sender = (overrides: Partial<LocalCapabilitySender>): LocalCapabilitySender => ({
+      isMainFrame: true,
+      isPetWindow: false,
+      isUsageWidgetWindow: false,
+      workspaceConnectionMode: null,
+      ...overrides,
+    })
+
+    // The local workspace window always passes.
+    expect(isSenderAllowedForLocalCapability(guard!, sender({ workspaceConnectionMode: 'local' }))).toBe(true)
+    // A remote workspace window never does, even if it claims to be a companion.
+    expect(isSenderAllowedForLocalCapability(guard!, sender({ workspaceConnectionMode: 'remote' }))).toBe(false)
+    // Subframes are never trusted.
+    expect(isSenderAllowedForLocalCapability(guard!, sender({
+      isMainFrame: false,
+      workspaceConnectionMode: 'local',
+    }))).toBe(false)
+    // An unknown window (e.g. Theme DIY) matches neither workspace nor companion.
+    expect(isSenderAllowedForLocalCapability(guard!, sender({}))).toBe(false)
+
+    expect(isSenderAllowedForLocalCapability(guard!, sender({ isPetWindow: true })))
+      .toBe(audience === 'local-workspace-or-pet')
+    expect(isSenderAllowedForLocalCapability(guard!, sender({ isUsageWidgetWindow: true })))
+      .toBe(audience === 'local-workspace-or-usage')
+  })
+
+  it('declares the remote origin CSP reload for both growth and shrink', () => {
+    // A document keeps the CSP it loaded under, so an origin that disappears
+    // when its last window closes must trigger the same reload as a new one.
+    // Only plaintext, non-loopback origins depend on the exact-origin list.
+    const lan = 'http://192.168.1.50:3456'
+    const tailscale = 'http://100.88.12.34:3456'
+    expect(remoteCspNeedsReload(null, [lan])).toBe(false)
+    expect(remoteCspNeedsReload(new Set(), [])).toBe(false)
+    expect(remoteCspNeedsReload(new Set(), [lan])).toBe(true)
+    expect(remoteCspNeedsReload(new Set([lan]), [])).toBe(true)
+    expect(remoteCspNeedsReload(new Set([lan]), [tailscale])).toBe(true)
+    // Duplicates and ordering do not count as a change.
+    expect(remoteCspNeedsReload(
+      new Set([lan, tailscale]),
+      [tailscale, lan, lan],
+    )).toBe(false)
+    // HTTPS and loopback are already in the baseline policy, so they never
+    // force a reload of every other window.
+    expect(remoteCspNeedsReload(new Set(), ['https://code.example.com'])).toBe(false)
+    expect(remoteCspNeedsReload(new Set(['https://code.example.com']), [])).toBe(false)
+    expect(remoteCspNeedsReload(new Set(), ['http://127.0.0.1:3456'])).toBe(false)
+
+    // Destroying a remote window and changing a window's connection both
+    // recompute the union; opening one does not, since it loads fresh.
+    expect(mainSource).toContain("change.type === 'window-destroyed' || change.type === 'connection-changed'")
+    expect(mainSource).toContain('reloadWorkspaceWindowsForRemoteCsp()')
+
+    const reload = mainSource.slice(
+      mainSource.indexOf('function reloadWorkspaceWindowsForRemoteCsp('),
+      mainSource.indexOf('function parseLoopbackUrlPort('),
+    )
+    expect(reload).toContain('openRemoteWindowServerUrls()')
+    expect(reload).toContain('remoteCspNeedsReload(appliedMainRendererCspHttpOrigins, nextUrls)')
+    // Only windows that still exist are reloaded.
+    expect(reload).toContain('for (const window of liveWorkspaceWindows())')
+    expect(reload).not.toContain('webContents.loadURL')
+  })
+
+  it('keeps profile management behind mainWindow and reaches it again through the tray', () => {
+    // Ticket 05 clears `mainWindow` when the local window is rebound to a
+    // remote environment, so this gate is deliberately closed until a local
+    // window exists again. The tray always offers that window; widening the
+    // gate to remote windows would let a remote server edit local profiles.
+    expect(mainSource).toContain("channel.startsWith('desktop:server-profiles:')")
+    expect(mainSource).toContain('Server profile management requires the main desktop window')
+    expect(mainSource).toContain('Open Local Window')
+
+    const trayInstall = mainSource.slice(
+      mainSource.indexOf('trayController = await installTray({'),
+      mainSource.indexOf('scheduleNotificationSmoke({'),
+    )
+    expect(trayInstall).toContain('openLocalWindow: () =>')
+    expect(trayInstall).toContain("openWorkspaceWindow({ mode: 'local' })")
   })
 })

@@ -1,5 +1,9 @@
 import type { LocalRuntimeBusyState } from '../../src/lib/desktopHost/types'
 import { LOCAL_SERVER_PROFILE_ID } from '../../src/lib/desktopHost/serverProfileConfiguration'
+import {
+  type WorkspaceWindowLocator,
+  workspaceWindowLocatorKey,
+} from './windowLocatorKey'
 
 /**
  * Coordinates desktop workspace windows: at most one local window plus one
@@ -13,9 +17,7 @@ import { LOCAL_SERVER_PROFILE_ID } from '../../src/lib/desktopHost/serverProfile
 
 export type ServerWindowMode = 'local' | 'remote'
 
-export type ServerWindowLocator =
-  | { mode: 'local' }
-  | { mode: 'remote'; profileId: string }
+export type ServerWindowLocator = WorkspaceWindowLocator
 
 export type ServerWindowConnection = {
   mode: ServerWindowMode
@@ -101,10 +103,6 @@ type Entry = {
   needsReconnect: boolean
 }
 
-function locatorKey(locator: ServerWindowLocator): string {
-  return locator.mode === 'local' ? 'local' : `remote:${locator.profileId}`
-}
-
 export class ServerWindowRegistry {
   private readonly entries = new Map<string, Entry>()
   private readonly listeners = new Set<(change: ServerWindowStateChange) => void>()
@@ -125,7 +123,7 @@ export class ServerWindowRegistry {
       throw new Error(`Unknown server profile: ${locator.profileId}`)
     }
 
-    const key = locatorKey(locator)
+    const key = workspaceWindowLocatorKey(locator)
     let entry = this.entries.get(key)
     if (!entry || entry.handle.isDestroyed()) {
       const handle = this.options.windowFactory.create({ ...connection })
@@ -155,7 +153,7 @@ export class ServerWindowRegistry {
    * connection.
    */
   hideWindow(locator: ServerWindowLocator): ServerWindowSnapshot | null {
-    const entry = this.entries.get(locatorKey(locator))
+    const entry = this.entries.get(workspaceWindowLocatorKey(locator))
     if (!entry) return null
     if (!entry.handle.isDestroyed()) entry.handle.hide()
     const window = this.snapshot(entry)
@@ -165,7 +163,7 @@ export class ServerWindowRegistry {
 
   /** Destroys a window and forgets its connection. */
   destroyWindow(locator: ServerWindowLocator): boolean {
-    const key = locatorKey(locator)
+    const key = workspaceWindowLocatorKey(locator)
     const entry = this.entries.get(key)
     if (!entry) return false
     const window = this.snapshot(entry)
@@ -208,8 +206,8 @@ export class ServerWindowRegistry {
     if (to.mode === 'remote' && !this.options.profiles.hasProfile(to.profileId)) {
       throw new Error(`Unknown server profile: ${to.profileId}`)
     }
-    const fromKey = locatorKey(from)
-    const toKey = locatorKey(to)
+    const fromKey = workspaceWindowLocatorKey(from)
+    const toKey = workspaceWindowLocatorKey(to)
     const entry = this.requireEntry(from)
     if (fromKey !== toKey && this.entries.has(toKey)) {
       throw new Error(`A workspace window already exists for ${toKey}`)
@@ -228,22 +226,22 @@ export class ServerWindowRegistry {
   }
 
   getSnapshot(locator: ServerWindowLocator): ServerWindowSnapshot | null {
-    const entry = this.entries.get(locatorKey(locator))
+    const entry = this.entries.get(workspaceWindowLocatorKey(locator))
     return entry ? this.snapshot(entry) : null
   }
 
   getConnection(locator: ServerWindowLocator): ServerWindowConnection | null {
-    const entry = this.entries.get(locatorKey(locator))
+    const entry = this.entries.get(workspaceWindowLocatorKey(locator))
     return entry ? { ...entry.connection } : null
   }
 
   isVisible(locator: ServerWindowLocator): boolean {
-    const entry = this.entries.get(locatorKey(locator))
+    const entry = this.entries.get(workspaceWindowLocatorKey(locator))
     return entry ? this.snapshot(entry).visible : false
   }
 
   hasWindow(locator: ServerWindowLocator): boolean {
-    return this.entries.has(locatorKey(locator))
+    return this.entries.has(workspaceWindowLocatorKey(locator))
   }
 
   listSnapshots(): ServerWindowSnapshot[] {
@@ -305,7 +303,7 @@ export class ServerWindowRegistry {
 
   /** Editing the remote profile a window is bound to flags that window for reconnect. */
   handleProfileUpdated(profileId: string): ServerWindowSnapshot | null {
-    const entry = this.entries.get(locatorKey({ mode: 'remote', profileId }))
+    const entry = this.entries.get(workspaceWindowLocatorKey({ mode: 'remote', profileId }))
     if (!entry) return null
     entry.needsReconnect = true
     const window = this.snapshot(entry)
@@ -321,7 +319,7 @@ export class ServerWindowRegistry {
   }
 
   private requireEntry(locator: ServerWindowLocator): Entry {
-    const entry = this.entries.get(locatorKey(locator))
+    const entry = this.entries.get(workspaceWindowLocatorKey(locator))
     if (!entry) {
       throw new Error(`No workspace window for ${locator.mode === 'local' ? 'local' : locator.profileId}`)
     }
