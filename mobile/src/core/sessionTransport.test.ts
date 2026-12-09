@@ -848,6 +848,33 @@ describe('transport lifecycle and outbound commands', () => {
     h.transport.dispose()
   })
 
+  test('permission_mode_pending acknowledges a deferred permission switch without triggering CONFIG_TIMEOUT', async () => {
+    const h = harness()
+    const socket = await h.ready()
+    expect(
+      h.transport.send({ type: 'set_permission_mode', mode: 'plan' })
+    ).toBe(true)
+    expect(h.transport.state.configPending).toBe(true)
+
+    socket.receive({
+      type: 'permission_mode_pending',
+      mode: 'plan',
+      reason: 'after_turn',
+    })
+    expect(h.transport.state.configPending).toBe(false)
+    expect(h.transport.state.pendingPermissionMode).toBe('plan')
+
+    // Advancing past the 10s config timeout must not raise CONFIG_TIMEOUT
+    h.timers.advance(15000)
+    expect(h.errors).toEqual([])
+
+    // Final confirmation settles permissionMode and clears pendingPermissionMode
+    socket.receive({ type: 'permission_mode_changed', mode: 'plan' })
+    expect(h.transport.state.permissionMode).toBe('plan')
+    expect(h.transport.state.pendingPermissionMode).toBeUndefined()
+    h.transport.dispose()
+  })
+
   test('expired question activity and approval IDs are never sent', async () => {
     const h = harness()
     const socket = await h.ready()

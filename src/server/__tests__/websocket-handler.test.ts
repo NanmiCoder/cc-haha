@@ -989,6 +989,262 @@ describe('WebSocket handler session isolation', () => {
     })
   }
 
+  it('coalesces rapid queued set_permission_mode requests so superseded intermediate modes are skipped', async () => {
+    const sessionId = `coalesce-perm-${crypto.randomUUID()}`
+    const ws = makeClientSocket(sessionId)
+    const workDir = process.env.TMPDIR || '/tmp'
+    let releaseBlocker!: () => void
+    const blocker = new Promise<void>(resolve => { releaseBlocker = resolve })
+    const appliedModes: string[] = []
+    let currentMode = 'default'
+
+    spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue({
+      filePath: `${workDir}/coalesce.jsonl`,
+      projectDir: workDir,
+      workDir,
+      transcriptMessageCount: 1,
+      permissionMode: 'default',
+    } as any)
+    spyOn(sessionService, 'appendSessionMetadata').mockResolvedValue(undefined)
+    spyOn(conversationService, 'hasSession').mockReturnValue(true)
+    spyOn(conversationService, 'getSessionWorkDir').mockReturnValue(workDir)
+    spyOn(conversationService, 'getSessionPermissionMode').mockImplementation(() => currentMode)
+    spyOn(conversationService, 'setPermissionMode').mockImplementation(async (_id, mode) => {
+      appliedModes.push(mode)
+      currentMode = mode
+      return true
+    })
+    spyOn(conversationService, 'recordSessionPermissionMode').mockImplementation((_id, mode) => {
+      currentMode = mode
+      return true
+    })
+    spyOn(conversationService, 'onOutput').mockImplementation(() => {})
+    spyOn(conversationService, 'removeOutputCallback').mockImplementation(() => {})
+
+    try {
+      handleWebSocket.open(ws)
+      ws.sent.length = 0
+      void __enqueueRuntimeTransitionForTests(sessionId, blocker)
+      handleWebSocket.message(ws, JSON.stringify({ type: 'set_permission_mode', mode: 'plan' }))
+      handleWebSocket.message(ws, JSON.stringify({ type: 'set_permission_mode', mode: 'bypassPermissions' }))
+      handleWebSocket.message(ws, JSON.stringify({ type: 'set_permission_mode', mode: 'acceptEdits' }))
+      await flushMicrotasks(20)
+      expect(appliedModes).toEqual([])
+
+      releaseBlocker()
+      await flushMicrotasks(80)
+
+      expect(appliedModes).toEqual(['acceptEdits'])
+      const modeEvents = ws.sent
+        .map(payload => JSON.parse(payload))
+        .filter(message => message.type === 'permission_mode_changed')
+      expect(modeEvents).toEqual([{ type: 'permission_mode_changed', mode: 'acceptEdits' }])
+    } finally {
+      releaseBlocker()
+      await flushMicrotasks(20)
+    }
+  })
+
+  it('broadcasts permission_mode_pending when a legacy mid-turn bypass restart is deferred and replays it on reconnect', async () => {
+    const sessionId = `deferred-perm-pending-${crypto.randomUUID()}`
+    const ws1 = makeClientSocket(sessionId)
+    const ws2 = makeClientSocket(sessionId)
+    const workDir = process.env.TMPDIR || '/tmp'
+
+    spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue({
+      filePath: `${workDir}/deferred.jsonl`,
+      projectDir: workDir,
+      workDir,
+      transcriptMessageCount: 1,
+      permissionMode: 'default',
+    } as any)
+    spyOn(sessionService, 'getCustomTitle').mockResolvedValue(null)
+    spyOn(conversationService, 'hasSession').mockReturnValue(true)
+    spyOn(conversationService, 'getSessionWorkDir').mockReturnValue(workDir)
+    spyOn(conversationService, 'getSessionPermissionMode').mockReturnValue('default')
+    spyOn(conversationService, 'getAntigravityTurnCompletion').mockReturnValue(undefined)
+    spyOn(conversationService, 'setPermissionMode').mockRejectedValue(
+      new Error('Cannot set permission mode to bypassPermissions because the session was not launched with --dangerously-skip-permissions'),
+    )
+    spyOn(conversationService, 'onOutput').mockImplementation(() => {})
+    spyOn(conversationService, 'removeOutputCallback').mockImplementation(() => {})
+
+    handleWebSocket.open(ws1)
+    ws1.sent.length = 0
+    __markActiveTurnForTests(sessionId)
+    handleWebSocket.message(ws1, JSON.stringify({ type: 'set_permission_mode', mode: 'bypassPermissions' }))
+    await flushMicrotasks(60)
+
+    expect(ws1.sent.map(payload => JSON.parse(payload))).toContainEqual({
+      type: 'permission_mode_pending',
+      mode: 'bypassPermissions',
+      reason: 'after_turn',
+    })
+    expect(ws1.sent.map(payload => JSON.parse(payload)).some(m => m.type === 'permission_mode_changed')).toBe(false)
+
+    // Reconnecting / second tab immediately learns both the live active mode and the queued deferred switch.
+    handleWebSocket.open(ws2)
+    await flushMicrotasks(20)
+    expect(ws2.sent.map(payload => JSON.parse(payload))).toContainEqual({
+      type: 'permission_mode_changed',
+      mode: 'default',
+    })
+    expect(ws2.sent.map(payload => JSON.parse(payload))).toContainEqual({
+      type: 'permission_mode_pending',
+      mode: 'bypassPermissions',
+      reason: 'after_turn',
+    })
+
+    // A rejected subsequent invalid mode must tag scope='permission_mode' and re-emit the still-queued deferred mode.
+    ws1.sent.length = 0
+    handleWebSocket.message(ws1, JSON.stringify({ type: 'set_permission_mode', mode: 'bogus-mode' }))
+    await flushMicrotasks(30)
+    const afterReject = ws1.sent.map(payload => JSON.parse(payload))
+    expect(afterReject).toContainEqual(expect.objectContaining({
+      type: 'error',
+      code: 'PERMISSION_MODE_INVALID',
+      scope: 'permission_mode',
+    }))
+    expect(afterReject).toContainEqual({
+      type: 'permission_mode_pending',
+      mode: 'bypassPermissions',
+      reason: 'after_turn',
+    })
+  })
+
+  it('persists and acknowledges set_permission_mode when a pending startup (e.g. failed prewarm) exits without a live session', async () => {
+    const sessionId = `failed-prewarm-perm-${crypto.randomUUID()}`
+    const ws = makeClientSocket(sessionId)
+    const workDir = process.env.TMPDIR || '/tmp'
+    let rejectStartup!: (err: Error) => void
+    const failingStartup = new Promise<void>((_resolve, reject) => { rejectStartup = reject })
+    void failingStartup.catch(() => {})
+    const appended: Array<Record<string, unknown>> = []
+
+    __registerPendingSessionStartupForTests(sessionId, failingStartup)
+    spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue({
+      filePath: `${workDir}/failed-prewarm.jsonl`,
+      projectDir: workDir,
+      workDir,
+      transcriptMessageCount: 2,
+      permissionMode: 'bypassPermissions',
+    } as any)
+    spyOn(sessionService, 'getSessionWorkDir').mockResolvedValue(workDir)
+    spyOn(sessionService, 'appendSessionMetadata').mockImplementation(async (_id, meta) => {
+      appended.push(meta as Record<string, unknown>)
+    })
+    spyOn(conversationService, 'hasSession').mockReturnValue(false)
+    spyOn(conversationService, 'getSessionWorkDir').mockReturnValue('')
+
+    handleWebSocket.open(ws)
+    ws.sent.length = 0
+    handleWebSocket.message(ws, JSON.stringify({ type: 'set_permission_mode', mode: 'plan' }))
+    await flushMicrotasks(20)
+    rejectStartup(new Error('prewarm proxy unavailable'))
+    await flushMicrotasks(60)
+
+    expect(appended).toContainEqual({ workDir, permissionMode: 'plan' })
+    expect(ws.sent.map(payload => JSON.parse(payload))).toContainEqual({
+      type: 'permission_mode_changed',
+      mode: 'plan',
+    })
+  })
+
+  it('clears deferred permission mode on /clear so reconnecting clients do not receive a stale pending banner', async () => {
+    const sessionId = `clear-deferred-perm-${crypto.randomUUID()}`
+    const ws1 = makeClientSocket(sessionId)
+    const ws2 = makeClientSocket(sessionId)
+    const workDir = process.env.TMPDIR || '/tmp'
+
+    spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue({
+      filePath: `${workDir}/clear-deferred.jsonl`,
+      projectDir: workDir,
+      workDir,
+      transcriptMessageCount: 1,
+      permissionMode: 'default',
+    } as any)
+    spyOn(sessionService, 'getCustomTitle').mockResolvedValue(null)
+    spyOn(sessionService, 'clearSessionTranscript').mockResolvedValue(undefined)
+    spyOn(conversationService, 'hasSession').mockReturnValue(true)
+    spyOn(conversationService, 'getSessionWorkDir').mockReturnValue(workDir)
+    spyOn(conversationService, 'getSessionPermissionMode').mockReturnValue('default')
+    spyOn(conversationService, 'getAntigravityTurnCompletion').mockReturnValue(undefined)
+    spyOn(conversationService, 'setPermissionMode').mockRejectedValue(
+      new Error('Cannot set permission mode to bypassPermissions because the session was not launched with --dangerously-skip-permissions'),
+    )
+    spyOn(conversationService, 'stopSession').mockImplementation(() => {})
+    spyOn(conversationService, 'clearOutputCallbacks').mockImplementation(() => {})
+    spyOn(conversationService, 'onOutput').mockImplementation(() => {})
+    spyOn(conversationService, 'removeOutputCallback').mockImplementation(() => {})
+
+    handleWebSocket.open(ws1)
+    __markActiveTurnForTests(sessionId)
+    handleWebSocket.message(ws1, JSON.stringify({ type: 'set_permission_mode', mode: 'bypassPermissions' }))
+    await flushMicrotasks(40)
+
+    handleWebSocket.message(ws1, JSON.stringify({ type: 'user_message', content: '/clear' }))
+    await flushMicrotasks(80)
+
+    handleWebSocket.open(ws2)
+    await flushMicrotasks(20)
+    expect(ws2.sent.map(payload => JSON.parse(payload)).some(m => m.type === 'permission_mode_pending')).toBe(false)
+  })
+
+  it('applies deferred permission mode when Stop cancels a pre-send turn and avoids stale pending replay', async () => {
+    const sessionId = `stop-deferred-perm-${crypto.randomUUID()}`
+    const ws1 = makeClientSocket(sessionId)
+    const ws2 = makeClientSocket(sessionId)
+    const workDir = process.env.TMPDIR || '/tmp'
+    let attempts = 0
+    let activeMode = 'default'
+
+    spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue({
+      filePath: `${workDir}/stop-deferred.jsonl`,
+      projectDir: workDir,
+      workDir,
+      transcriptMessageCount: 1,
+      permissionMode: 'default',
+    } as any)
+    spyOn(sessionService, 'getCustomTitle').mockResolvedValue(null)
+    spyOn(sessionService, 'appendSessionMetadata').mockResolvedValue(undefined)
+    spyOn(conversationService, 'hasSession').mockReturnValue(true)
+    spyOn(conversationService, 'getSessionWorkDir').mockReturnValue(workDir)
+    spyOn(conversationService, 'getSessionPermissionMode').mockImplementation(() => activeMode)
+    spyOn(conversationService, 'getAntigravityTurnCompletion').mockReturnValue(undefined)
+    spyOn(conversationService, 'setPermissionMode').mockImplementation(async (_id, mode) => {
+      attempts++
+      if (attempts === 1) {
+        throw new Error('Cannot set permission mode to bypassPermissions because the session was not launched with --dangerously-skip-permissions')
+      }
+      activeMode = mode
+      return true
+    })
+    spyOn(conversationService, 'recordSessionPermissionMode').mockImplementation((_id, mode) => {
+      activeMode = mode
+      return true
+    })
+    spyOn(conversationService, 'sendInterrupt').mockReturnValue(true)
+    spyOn(conversationService, 'onOutput').mockImplementation(() => {})
+    spyOn(conversationService, 'removeOutputCallback').mockImplementation(() => {})
+
+    handleWebSocket.open(ws1)
+    __markActiveTurnForTests(sessionId)
+    handleWebSocket.message(ws1, JSON.stringify({ type: 'set_permission_mode', mode: 'bypassPermissions' }))
+    await flushMicrotasks(40)
+
+    // Register a pre-send active turn (or idle stop) and cancel via stop_generation -> deferred mode drains cleanly.
+    __registerPendingUserTurnForTests(sessionId)
+    handleWebSocket.message(ws1, JSON.stringify({ type: 'stop_generation' }))
+    await flushMicrotasks(80)
+
+    expect(activeMode).toBe('bypassPermissions')
+    handleWebSocket.open(ws2)
+    await flushMicrotasks(20)
+    const ws2Msgs = ws2.sent.map(payload => JSON.parse(payload))
+    expect(ws2Msgs.some(m => m.type === 'permission_mode_pending')).toBe(false)
+    expect(ws2Msgs).toContainEqual({ type: 'permission_mode_changed', mode: 'bypassPermissions' })
+  })
+
   it('starts a control-requested CLI on the local endpoint even when the request came through the phone listener', async () => {
     const sessionId = `control-remote-start-${crypto.randomUUID()}`
     const phoneUrl = new URL('https://phone-tunnel.fixture.test/api/teams/taskboard/plan/approve')

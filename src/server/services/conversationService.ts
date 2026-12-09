@@ -369,6 +369,8 @@ type SessionProcess = {
   outputCallbacks: SessionOutputCallback[]
   workDir: string
   permissionMode: string
+  /** Last permission mode persisted via `recordSessionPermissionMode`, kept separate from live ACP updates so disconnected broadcasts still flush to disk. */
+  persistedPermissionMode?: string
   teamWorker?: TeamWorkerStart
   providerId?: string | null
   claudeFastModeEligible?: boolean
@@ -1474,6 +1476,7 @@ export class ConversationService {
       proc: acp.proc,
       workDir,
       permissionMode: acp.permissionMode,
+      persistedPermissionMode: acp.permissionMode,
       providerId: ANTIGRAVITY_PROVIDER_ID,
       antigravityBridge: bridge,
       antigravityBrowserUseBridge: browserUseBridge,
@@ -2197,10 +2200,15 @@ export class ConversationService {
     if (!activeSession) return false
     if (activeSession.antigravity) {
       if (activeSession.controlRevoked) return false
-      await activeSession.antigravity.acp.setPermissionMode(mode)
-      if (this.sessions.get(sessionId) !== activeSession) return false
-      activeSession.permissionMode = activeSession.antigravity.acp.permissionMode
-      return true
+      this.trackPendingPermissionModeChange(sessionId, mode, 1)
+      try {
+        await activeSession.antigravity.acp.setPermissionMode(mode)
+        if (this.sessions.get(sessionId) !== activeSession) return false
+        activeSession.permissionMode = activeSession.antigravity.acp.permissionMode
+        return true
+      } finally {
+        this.trackPendingPermissionModeChange(sessionId, mode, -1)
+      }
     }
     this.trackPendingPermissionModeChange(sessionId, mode, 1)
 
@@ -2266,6 +2274,7 @@ export class ConversationService {
     const session = this.sessions.get(sessionId)
     if (!session) return false
     session.permissionMode = mode
+    session.persistedPermissionMode = mode
     return true
   }
 
@@ -2808,7 +2817,13 @@ export class ConversationService {
 
   getSessionPermissionMode(sessionId: string): string {
     const session = this.sessions.get(sessionId)
-    return session?.permissionMode || 'default'
+    return session?.antigravity?.acp.permissionMode || session?.permissionMode || 'default'
+  }
+
+  getPersistedSessionPermissionMode(sessionId: string): string | undefined {
+    const session = this.sessions.get(sessionId)
+    if (!session) return undefined
+    return session.persistedPermissionMode ?? session.permissionMode
   }
 
   getPendingPermissionRequests(sessionId: string): PendingPermissionRequest[] {

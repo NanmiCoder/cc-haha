@@ -1,4 +1,4 @@
-import { useChatStore } from '../../stores/chatStore'
+import { useChatStore, type PendingPermissionModeState } from '../../stores/chatStore'
 import { useSessionStore } from '../../stores/sessionStore'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { useSideChatStore } from '../../stores/sideChatStore'
@@ -22,6 +22,17 @@ export function useResolvedPermissionMode(sessionId?: string, value?: Permission
   )) as PermissionMode | undefined
   if (value !== undefined) return value
   return livePermissionMode || savedMode || sideChatMode || storeMode
+}
+
+export function usePendingPermissionMode(
+  sessionId?: string,
+  controlled = false,
+): PendingPermissionModeState | null {
+  const selectedTabId = useTabStore((s) => s.activeTabId)
+  const activeTabId = sessionId ?? selectedTabId
+  const pending = useChatStore((s) => activeTabId ? s.sessions[activeTabId]?.pendingPermissionMode ?? null : null)
+  if (controlled) return null
+  return pending
 }
 
 export const PERMISSION_MODE_LABEL_KEYS = {

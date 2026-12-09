@@ -4108,9 +4108,14 @@ export const zh: Record<TranslationKey, string> = {
   'permMode.antigravity.plan': '計畫模式',
   'permMode.antigravity.planDesc': '先仔細規劃任務方案，不直接修改檔案',
   'permMode.antigravity.bypass': 'Turbo（跳過全部權限）',
-  'permMode.antigravity.bypassDesc': '無限制自動執行所有編輯與命令（--dangerously-skip-permissions）',
+  'permMode.antigravity.bypassDesc': '目前會話內自動放行所有編輯與命令，無需逐次確認',
   'permMode.antigravity.enableBypassBody': 'Antigravity 將擁有<strong>不受限制的</strong>權限來執行 Shell 命令和修改以下目錄中的檔案:',
   'permMode.antigravity.label.bypassPermissions': 'Turbo',
+  'permMode.switchingTo': '正在切換為 {mode}…',
+  'permMode.pendingAfterTurn': '目前回合結束後將切換為 {mode}',
+  'permMode.badge.pending': '待生效',
+  'permMode.switchTimeout': '權限模式切換逾時，已恢復為目前模式',
+  'permMode.mobilePendingValue': '{current} · 待生效：{next}',
 
   // ─── Model Selector ──────────────────────────────────────
   'model.selectModel': '選擇模型',

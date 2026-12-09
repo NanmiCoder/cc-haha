@@ -11057,6 +11057,161 @@ describe('chatStore history mapping', () => {
     expect(sendMock).not.toHaveBeenCalled()
   })
 
+  it('tracks pending applying/deferred permission transitions, preserves newer targets across stale broadcasts, and rolls back on rejection without ending an active turn', () => {
+    sendMock.mockReset()
+    updateSessionPermissionModeMock.mockReset()
+    useUIStore.setState({ toasts: [] })
+
+    useChatStore.setState({
+      sessions: {
+        'session-pending': makeSession({ chatState: 'streaming', permissionMode: 'plan' }),
+      },
+    })
+
+    // 1. Clicking Turbo records pending applying state while keeping authoritative permissionMode on 'plan'
+    useChatStore.getState().setSessionPermissionMode('session-pending', 'bypassPermissions')
+    expect(sendMock).toHaveBeenCalledWith('session-pending', {
+      type: 'set_permission_mode',
+      mode: 'bypassPermissions',
+    })
+    expect(useChatStore.getState().sessions['session-pending']?.permissionMode).toBe('plan')
+    expect(useChatStore.getState().sessions['session-pending']?.pendingPermissionMode).toMatchObject({
+      target: 'bypassPermissions',
+      status: 'applying',
+    })
+
+    // 2. A stale earlier permission_mode_changed does not clear a newer applying target
+    useChatStore.getState().handleServerMessage('session-pending', {
+      type: 'permission_mode_changed',
+      mode: 'default',
+    })
+    expect(useChatStore.getState().sessions['session-pending']?.permissionMode).toBe('default')
+    expect(useChatStore.getState().sessions['session-pending']?.pendingPermissionMode?.target).toBe('bypassPermissions')
+
+    // 3. Matching confirmation settles permissionMode and clears pending state
+    useChatStore.getState().handleServerMessage('session-pending', {
+      type: 'permission_mode_changed',
+      mode: 'bypassPermissions',
+    })
+    expect(useChatStore.getState().sessions['session-pending']?.permissionMode).toBe('bypassPermissions')
+    expect(useChatStore.getState().sessions['session-pending']?.pendingPermissionMode).toBeNull()
+
+    // 4. Server-sent permission_mode_pending marks transition as deferred until turn ends
+    useChatStore.getState().handleServerMessage('session-pending', {
+      type: 'permission_mode_pending',
+      mode: 'plan',
+      reason: 'after_turn',
+    })
+    expect(useChatStore.getState().sessions['session-pending']?.permissionMode).toBe('bypassPermissions')
+    expect(useChatStore.getState().sessions['session-pending']?.pendingPermissionMode).toMatchObject({
+      target: 'plan',
+      status: 'deferred',
+    })
+
+    // 5. Permission rejection clears pending state, preserves active streaming turn, and raises an error toast
+    useChatStore.getState().handleServerMessage('session-pending', {
+      type: 'error',
+      code: 'PERMISSION_MODE_CHANGE_FAILED',
+      message: 'Failed to set permission mode: simulated rejection',
+    })
+    expect(useChatStore.getState().sessions['session-pending']?.pendingPermissionMode).toBeNull()
+    expect(useChatStore.getState().sessions['session-pending']?.chatState).toBe('streaming')
+    expect(useChatStore.getState().sessions['session-pending']?.permissionMode).toBe('bypassPermissions')
+    expect(useUIStore.getState().toasts.some((toast) => toast.message.includes('simulated rejection'))).toBe(true)
+  })
+
+  it('clears pendingPermissionMode when the session disconnects', () => {
+    useChatStore.setState({
+      sessions: {
+        'session-dc': makeSession({
+          chatState: 'idle',
+          connectionState: 'connected',
+          permissionMode: 'plan',
+          pendingPermissionMode: { target: 'bypassPermissions', status: 'applying', requestedAt: Date.now() },
+        }),
+      },
+    })
+
+    useChatStore.getState().disconnectSession('session-dc', { keepTranscript: true })
+    expect(useChatStore.getState().sessions['session-dc']?.pendingPermissionMode).toBeNull()
+  })
+
+  it('reverts applying pendingPermissionMode with an error toast when the server does not acknowledge within 15s', () => {
+    vi.useFakeTimers()
+    try {
+      sendMock.mockReset()
+      useUIStore.setState({ toasts: [] })
+      useChatStore.setState({
+        sessions: {
+          'session-timeout': makeSession({ chatState: 'idle', permissionMode: 'bypassPermissions' }),
+        },
+      })
+
+      useChatStore.getState().setSessionPermissionMode('session-timeout', 'plan')
+      expect(useChatStore.getState().sessions['session-timeout']?.pendingPermissionMode).toMatchObject({
+        target: 'plan',
+        status: 'applying',
+      })
+
+      vi.advanceTimersByTime(15_000)
+
+      expect(useChatStore.getState().sessions['session-timeout']?.pendingPermissionMode).toBeNull()
+      expect(useChatStore.getState().sessions['session-timeout']?.permissionMode).toBe('bypassPermissions')
+      expect(useUIStore.getState().toasts.some((toast) => toast.type === 'error')).toBe(true)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('only intercepts permission-scoped ANTIGRAVITY_UNSUPPORTED errors and clears pendingPermissionMode on session_cleared', () => {
+    useUIStore.setState({ toasts: [] })
+    useChatStore.setState({
+      sessions: {
+        'session-scope': makeSession({
+          chatState: 'streaming',
+          permissionMode: 'default',
+          pendingPermissionMode: { target: 'plan', status: 'deferred', requestedAt: Date.now() },
+        }),
+      },
+    })
+
+    // Permission-scoped ANTIGRAVITY_UNSUPPORTED clears pendingPermissionMode while keeping active turn running
+    useChatStore.getState().handleServerMessage('session-scope', {
+      type: 'error',
+      code: 'ANTIGRAVITY_UNSUPPORTED',
+      scope: 'permission_mode',
+      message: 'Permission mode "dontAsk" is not supported by Antigravity.',
+    })
+    expect(useChatStore.getState().sessions['session-scope']?.pendingPermissionMode).toBeNull()
+    expect(useChatStore.getState().sessions['session-scope']?.chatState).toBe('streaming')
+
+    // Re-arm deferred, then send an UNRELATED ANTIGRAVITY_UNSUPPORTED (no scope) — must follow fatal error path
+    useChatStore.getState().handleServerMessage('session-scope', {
+      type: 'permission_mode_pending',
+      mode: 'plan',
+      reason: 'after_turn',
+    })
+    useChatStore.getState().handleServerMessage('session-scope', {
+      type: 'error',
+      code: 'ANTIGRAVITY_UNSUPPORTED',
+      message: 'Images are not supported by this Antigravity CLI.',
+    })
+    expect(useChatStore.getState().sessions['session-scope']?.chatState).toBe('idle')
+
+    // session_cleared also clears pendingPermissionMode
+    useChatStore.getState().handleServerMessage('session-scope', {
+      type: 'permission_mode_pending',
+      mode: 'plan',
+      reason: 'after_turn',
+    })
+    expect(useChatStore.getState().sessions['session-scope']?.pendingPermissionMode?.target).toBe('plan')
+    useChatStore.getState().handleServerMessage('session-scope', {
+      type: 'system_notification',
+      subtype: 'session_cleared',
+    })
+    expect(useChatStore.getState().sessions['session-scope']?.pendingPermissionMode).toBeNull()
+  })
+
   it('replaces a resumed workflow across the Activity stores by stable run id', () => {
     const runId = 'wf_activity-resume-1'
     useChatStore.setState({

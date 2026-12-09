@@ -343,6 +343,8 @@ const scheduledTurnResults = new WeakMap<object, { sessionId: string; metadata: 
 const sessionClearInProgress = new Set<string>()
 const deferredRuntimeRestarts = new Map<string, RuntimeOverride>()
 const deferredPermissionModes = new Map<string, PermissionMode>()
+const permissionModeRequestSeq = new Map<string, number>()
+let nextPermissionModeRequestSeq = 0
 
 export type SessionChatActivityState =
   | 'waiting'
@@ -1081,6 +1083,16 @@ export const handleWebSocket = {
     const liveWorkDir = conversationService.getSessionWorkDir(sessionId)
     if (liveWorkDir) {
       sendMessage(ws, { type: 'system_notification', subtype: 'init', data: { cwd: liveWorkDir } })
+    }
+    if (conversationService.hasSession(sessionId)) {
+      const livePermissionMode = conversationService.getSessionPermissionMode(sessionId)
+      if (isPermissionMode(livePermissionMode)) {
+        sendMessage(ws, { type: 'permission_mode_changed', mode: livePermissionMode })
+      }
+    }
+    const pendingDeferredMode = deferredPermissionModes.get(sessionId)
+    if (pendingDeferredMode) {
+      sendMessage(ws, { type: 'permission_mode_pending', mode: pendingDeferredMode, reason: 'after_turn' })
     }
     // The persisted transcript is authoritative for a custom title, while the
     // SQLite session-list projection can still be catching up after startup.
@@ -2025,6 +2037,14 @@ function bindSessionTurnObserver(sessionId: string): void {
         }
       }
       if (!taskLifecycle?.suppressForward) {
+        const cliPermissionMode = getCliPermissionModeBroadcast(message)
+        if (
+          cliPermissionMode &&
+          !activeSessions.get(sessionId)?.size &&
+          !conversationService.isPermissionModeChangePending(sessionId, cliPermissionMode)
+        ) {
+          handleCliPermissionModeBroadcast(sessionId, message)
+        }
         persistThenForwardCliMessage(sessionId, message, () => {})
       }
     }
@@ -2204,6 +2224,7 @@ function bindActiveUserTurnCompletion(
           settleSessionChatActivity(sessionId, cliMsg)
           clearActiveUserTurn(sessionId, activeTurn)
           clearSettledAutonomousStopState(sessionId, cliMsg)
+          applyDeferredPermissionModeAfterActiveTurn(ws, sessionId)
         }
       }
       return
@@ -2257,6 +2278,7 @@ function deferAntigravityPermissionModeRestart(ws: SessionConnection, mode: Perm
   if (!completion) return false
   // Defer permission-mode restarts (entering or leaving bypass) until any active/detached ACP turn settles.
   deferredPermissionModes.set(sessionId, mode)
+  sendToSession(sessionId, { type: 'permission_mode_pending', mode, reason: 'after_turn' })
   void completion.then(current => {
     if (current && deferredPermissionModes.get(sessionId) === mode) {
       applyDeferredPermissionModeAfterActiveTurn(ws, sessionId)
@@ -2495,6 +2517,8 @@ async function performDesktopClearCommand(
   )
 
   clearAgentRuntimeState(sessionId)
+  deferredPermissionModes.delete(sessionId)
+  permissionModeRequestSeq.delete(sessionId)
   taskNotificationPersistence.delete(sessionId)
   sessionSlashCommands.delete(sessionId)
   sessionTitleState.delete(sessionId)
@@ -2963,6 +2987,13 @@ function handleComputerUsePermissionResponse(
   emitSessionTurnEvent({ type: 'output', sessionId, message: { type: 'control_response', request_id: message.requestId } })
 }
 
+function reemitDeferredPermissionModeIfPresent(ws: SessionConnection, sessionId: string): void {
+  const deferred = deferredPermissionModes.get(sessionId)
+  if (deferred) {
+    sendMessage(ws, { type: 'permission_mode_pending', mode: deferred, reason: 'after_turn' })
+  }
+}
+
 async function handleSetPermissionMode(
   ws: SessionConnection,
   message: Extract<ClientMessage, { type: 'set_permission_mode' }>
@@ -2973,37 +3004,70 @@ async function handleSetPermissionMode(
       type: 'error',
       message: 'Permission mode is invalid.',
       code: 'PERMISSION_MODE_INVALID',
+      scope: 'permission_mode',
     })
+    reemitDeferredPermissionModeIfPresent(ws, sessionId)
     return
   }
-  if (message.mode === 'plan' && (await sessionService.getSessionLaunchInfo(sessionId))?.agentProfile === 'lean') {
-    sendMessage(ws, { type: 'error', message: 'Plan mode is unavailable in lean sessions. Choose another permission mode.', code: 'LEAN_CAPABILITY_UNAVAILABLE' })
-    return
-  }
+  // Assign latest-wins sequence synchronously before any `await` so an earlier
+  // `plan` request awaiting session metadata can never overtake a newer mode.
+  const requestSeq = ++nextPermissionModeRequestSeq
+  permissionModeRequestSeq.set(sessionId, requestSeq)
   // Cold sessions must participate in the same transition queue: a following
   // turn or prewarm must not start with stale metadata while this write waits.
   await enqueueRuntimeTransition(sessionId, async () => {
+    if (permissionModeRequestSeq.get(sessionId) !== requestSeq) {
+      return
+    }
+    if (message.mode === 'plan' && (await sessionService.getSessionLaunchInfo(sessionId))?.agentProfile === 'lean') {
+      if (permissionModeRequestSeq.get(sessionId) !== requestSeq) return
+      sendMessage(ws, {
+        type: 'error',
+        message: 'Plan mode is unavailable in lean sessions. Choose another permission mode.',
+        code: 'LEAN_CAPABILITY_UNAVAILABLE',
+        scope: 'permission_mode',
+      })
+      reemitDeferredPermissionModeIfPresent(ws, sessionId)
+      return
+    }
     if (!isAntigravitySupportedPermissionMode(message.mode)) {
       const runtime = runtimeOverrides.get(sessionId) ?? await sessionService.getSessionLaunchInfo(sessionId)
+      if (permissionModeRequestSeq.get(sessionId) !== requestSeq) return
       const providerId = runtime && 'providerId' in runtime ? runtime.providerId : runtime?.runtimeProviderId
       if (providerId === ANTIGRAVITY_PROVIDER_ID) {
         sendMessage(ws, {
           type: 'error',
           code: 'ANTIGRAVITY_UNSUPPORTED',
+          scope: 'permission_mode',
           message: `Permission mode "${message.mode}" is not supported by Antigravity.`,
         })
+        reemitDeferredPermissionModeIfPresent(ws, sessionId)
         return
       }
     }
     const pendingStartup = sessionStartupPromises.get(sessionId)
     if (pendingStartup) {
       await pendingStartup.catch(() => undefined)
-      if (!conversationService.hasSession(sessionId)) return
+      if (permissionModeRequestSeq.get(sessionId) !== requestSeq) return
+      // If startup failed (e.g. background prewarm failure), fall through to
+      // cold-session persistence below rather than dropping the mode silently.
+    }
+
+    if (permissionModeRequestSeq.get(sessionId) !== requestSeq) {
+      return
     }
 
     if (!conversationService.hasSession(sessionId)) {
+      deferredPermissionModes.delete(sessionId)
       if (await persistSessionPermissionMode(sessionId, message.mode)) {
-        sendMessage(ws, { type: 'permission_mode_changed', mode: message.mode })
+        sendToSession(sessionId, { type: 'permission_mode_changed', mode: message.mode })
+      } else {
+        sendToSession(sessionId, {
+          type: 'error',
+          message: `Failed to set permission mode: unable to persist mode "${message.mode}".`,
+          code: 'PERMISSION_MODE_CHANGE_FAILED',
+          scope: 'permission_mode',
+        })
       }
       return
     }
@@ -3049,7 +3113,17 @@ async function applyPermissionModeToActiveSession(
   try {
     const ok = await conversationService.setPermissionMode(sessionId, mode)
     if (!ok) {
-      console.warn(`[WS] Ignored permission mode update for inactive session ${sessionId}`)
+      console.warn(`[WS] Permission mode update fell back after session exit for ${sessionId}`)
+      if (!conversationService.hasSession(sessionId) && await persistSessionPermissionMode(sessionId, mode)) {
+        sendToSession(sessionId, { type: 'permission_mode_changed', mode })
+        return
+      }
+      sendToSession(sessionId, {
+        type: 'error',
+        message: 'Failed to set permission mode: session is no longer active.',
+        code: 'PERMISSION_MODE_CHANGE_FAILED',
+        scope: 'permission_mode',
+      })
       return
     }
     await commitConfirmedPermissionMode(sessionId, mode)
@@ -3061,6 +3135,7 @@ async function applyPermissionModeToActiveSession(
       }
       if (shouldDeferRuntimeRestartForActiveTurn(sessionId)) {
         deferredPermissionModes.set(sessionId, mode)
+        sendToSession(sessionId, { type: 'permission_mode_pending', mode, reason: 'after_turn' })
         return
       }
       await restartSessionWithPermissionMode(ws, sessionId, mode)
@@ -3068,10 +3143,11 @@ async function applyPermissionModeToActiveSession(
     }
     const errMsg = err instanceof Error ? err.message : String(err)
     console.warn(`[WS] Failed to set permission mode for ${sessionId}: ${errMsg}`)
-    sendMessage(ws, {
+    sendToSession(sessionId, {
       type: 'error',
       message: `Failed to set permission mode: ${errMsg}`,
       code: 'PERMISSION_MODE_CHANGE_FAILED',
+      scope: 'permission_mode',
     })
   }
 }
@@ -3458,7 +3534,7 @@ async function restartSessionWithPermissionMode(
       details: { mode, error: err },
     })
     console.error(`[WS] Failed to restart CLI for ${sessionId}: ${errMsg}`)
-    sendMessage(ws, {
+    sendToSession(sessionId, {
       type: 'error',
       message: await buildSessionStartupDiagnosticMessage(
         sessionId,
@@ -3466,7 +3542,7 @@ async function restartSessionWithPermissionMode(
       ),
       code: 'CLI_RESTART_FAILED',
     })
-    sendMessage(ws, { type: 'status', state: 'idle' })
+    sendToSession(sessionId, { type: 'status', state: 'idle' })
   } finally {
     // A disconnect watcher was bound to the replaced runtime's output.
     scheduleDisconnectedSessionCleanupIfIdle(sessionId)
@@ -3597,12 +3673,21 @@ async function restartSessionWithRuntimeConfig(
     await emitAuthoritativeStoppedForActiveAgents(sessionId)
     await emitStoppedForNonAgentTasksAfterRuntimeExit(sessionId)
 
-    const runtimeSettings = await getRuntimeSettings(sessionId)
+    const deferredMode = deferredPermissionModes.get(sessionId)
+    deferredPermissionModes.delete(sessionId)
+    const runtimeSettings = {
+      ...await getRuntimeSettings(sessionId),
+      ...(deferredMode ? { permissionMode: deferredMode } : {}),
+    }
     const sdkUrl = buildSdkWebSocketUrl(ws, sessionId)
     await conversationService.startSession(sessionId, workDir, sdkUrl, runtimeSettings)
     runtimeExitStoppedSessions.delete(sessionId)
     runtimeExitFailedSessions.delete(sessionId)
 
+    if (deferredMode) {
+      await persistSessionPermissionMode(sessionId, deferredMode, workDir)
+      conversationService.recordSessionPermissionMode(sessionId, deferredMode)
+    }
     broadcastAppliedRuntimeConfig(sessionId)
     if (isPermissionMode(runtimeSettings.permissionMode)) {
       sendToSession(sessionId, {
@@ -3699,9 +3784,12 @@ function handleStopGeneration(
     stoppedTurn.cancelled = true
     stoppedTurn.replacementAfterStop = false
     releaseUserTurnWithoutResult(sessionId, stoppedTurn)
+    applyDeferredPermissionModeAfterActiveTurn(ws, sessionId)
   } else if (stoppedTurn) {
     stoppedTurn.cancelled = true
     stoppedTurn.replacementAfterStop = false
+  } else if (!foregroundCliRunActive) {
+    applyDeferredPermissionModeAfterActiveTurn(ws, sessionId)
   }
 
   void Promise.allSettled(
@@ -4946,6 +5034,7 @@ function cleanupSessionRuntimeState(
   interruptedSessionChats.delete(sessionId)
   deferredRuntimeRestarts.delete(sessionId)
   deferredPermissionModes.delete(sessionId)
+  permissionModeRequestSeq.delete(sessionId)
   runtimeTransitionPromises.delete(sessionId)
   sessionStartupPromises.delete(sessionId)
   lastResolvedStartupWorkDirs.delete(sessionId)
@@ -6862,8 +6951,10 @@ function handleCliPermissionModeBroadcast(sessionId: string, cliMsg: any): void 
   const mode = getCliPermissionModeBroadcast(cliMsg)
   if (!mode) return
 
-  const currentMode = conversationService.getSessionPermissionMode(sessionId)
-  if (currentMode === mode) return
+  const lastRecorded =
+    conversationService.getPersistedSessionPermissionMode?.(sessionId) ??
+    conversationService.getSessionPermissionMode(sessionId)
+  if (lastRecorded === mode) return
 
   if (!conversationService.recordSessionPermissionMode(sessionId, mode)) return
   void migrationMaintenance.track(persistSessionPermissionMode(sessionId, mode)).catch((err) => {
@@ -7494,6 +7585,7 @@ export function __resetWebSocketHandlerStateForTests(): void {
   runtimeOverrideVersions.clear()
   deferredRuntimeRestarts.clear()
   deferredPermissionModes.clear()
+  permissionModeRequestSeq.clear()
   resetAuthorizedSessionReferencesForTests()
 }
 

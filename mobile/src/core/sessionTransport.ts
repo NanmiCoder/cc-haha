@@ -828,8 +828,8 @@ export class SessionTransport {
           event.requestedConfig.providerId === pending.providerId))
     const modeAck =
       pending?.type === 'set_permission_mode' &&
-      event.type === 'permission_mode_changed' &&
-      event.mode === pending.mode
+      ((event.type === 'permission_mode_changed' && event.mode === pending.mode) ||
+        (event.type === 'permission_mode_pending' && event.mode === pending.mode))
     if (runtimeAck || modeAck || event.type === 'error')
       this.#clearConfigPending()
     this.#publish(chatReducer(this.state, event))

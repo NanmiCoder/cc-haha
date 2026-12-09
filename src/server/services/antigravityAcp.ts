@@ -36,8 +36,6 @@ const STRICT_SEMVER_RE = /^\d+\.\d+\.\d+$/
 const MAX_FRAME_CHARS = 16 * 1024 * 1024
 const MAX_SESSION_TITLE_CHARS = 120
 const LOGIN_MESSAGE = 'Antigravity CLI is not signed in. Run `agy acp --login` in a terminal on the server machine, then retry.'
-const BYPASS_CAPABILITY_UNAVAILABLE =
-  'Cannot set permission mode to bypassPermissions because the session was not launched with --dangerously-skip-permissions'
 export const ANTIGRAVITY_BYPASS_EXIT_REQUIRES_RESTART =
   'Cannot leave bypassPermissions in-process because the Antigravity session was launched with --dangerously-skip-permissions'
 
@@ -173,6 +171,18 @@ export function ccHahaPermissionModeToAcpMode(mode: string | undefined): Antigra
       return 'auto'
     case 'plan':
       return 'plan'
+    default:
+      return undefined
+  }
+}
+
+export function parseAntigravityAcpMode(mode: string | undefined): AntigravityAcpMode | undefined {
+  switch (mode) {
+    case 'default':
+    case 'accept-edits':
+    case 'auto':
+    case 'plan':
+      return mode
     default:
       return undefined
   }
@@ -751,6 +761,8 @@ type AntigravityAcpInitState = {
   modelId: string | undefined
   effortLevel: string | undefined
   permissionMode: AntigravityCcHahaPermissionMode
+  /** Raw ACP `mode` configOption `currentValue` reported by `agy acp` (preserved even if unrecognized). */
+  acpMode?: string
   launchedWithBypassPermissions: boolean
   supportsImages: boolean
   supportsHttpMcp: boolean
@@ -797,6 +809,8 @@ export class AntigravityAcp {
   private modelConfigId?: string
   private effortConfigId?: string
   private modeConfigId?: string
+  private acpMode?: string
+  private pendingVirtualBypass = false
   private availableModels: AntigravityModelInfo[]
   private availableModes: string[]
 
@@ -808,6 +822,11 @@ export class AntigravityAcp {
     this.modelId = state.modelId
     this.effortLevel = state.effortLevel
     this.permissionMode = state.permissionMode
+    this.acpMode = state.acpMode !== undefined
+      ? state.acpMode
+      : state.modeConfigId
+        ? ccHahaPermissionModeToAcpMode(state.permissionMode)
+        : undefined
     this.launchedWithBypassPermissions = state.launchedWithBypassPermissions
     this.supportsImages = state.supportsImages
     this.supportsHttpMcp = state.supportsHttpMcp
@@ -891,10 +910,38 @@ export class AntigravityAcp {
     if (typeof mode?.id === 'string') this.modeConfigId = mode.id
     const modeChoices = selectOptionEntries(mode?.options).map(o => o.id)
     if (modeChoices.length > 0) this.availableModes = modeChoices
-    if (!this.launchedWithBypassPermissions && typeof mode?.currentValue === 'string') {
-      const mapped = acpModeToCcHahaPermissionMode(mode.currentValue)
-      if (mapped) this.permissionMode = mapped
+    if (typeof mode?.currentValue === 'string') {
+      this.applyObservedAcpMode(mode.currentValue)
     }
+  }
+
+  /**
+   * Reconciles an ACP `mode` update from `agy acp` against our effective
+   * cc-haha `permissionMode`.
+   *
+   * Virtual Turbo (`bypassPermissions` overlaid on ACP `default`) keeps the
+   * subprocess alive across Turbo <-> non-Turbo transitions:
+   * - `default` updates while entering/holding virtual Turbo are expected
+   *   echoes (including model/effort `config_option_update` frames) and must
+   *   not downgrade `permissionMode` back to `default`.
+   * - Non-`default` updates (such as the agent entering `plan` via `/plan`)
+   *   are explicit mode transitions and are mirrored to `permissionMode`.
+   */
+  applyObservedAcpMode(modeValue: string | undefined): AntigravityCcHahaPermissionMode | undefined {
+    if (typeof modeValue !== 'string' || !modeValue) return undefined
+    // Preserve raw ACP mode string even when unrecognized so future switches
+    // to 'default' or virtual Turbo never falsely short-circuit.
+    this.acpMode = modeValue
+    const nextAcpMode = parseAntigravityAcpMode(modeValue)
+    if (!nextAcpMode) return undefined
+    if (this.launchedWithBypassPermissions) return undefined
+    if (this.pendingVirtualBypass && nextAcpMode === 'default') return undefined
+    if (this.permissionMode === 'bypassPermissions' && nextAcpMode === 'default') return undefined
+    const mapped = acpModeToCcHahaPermissionMode(nextAcpMode)
+    if (!mapped) return undefined
+    const changed = this.permissionMode !== mapped
+    this.permissionMode = mapped
+    return changed ? mapped : undefined
   }
 
   /**
@@ -982,7 +1029,32 @@ export class AntigravityAcp {
         this.permissionMode = 'bypassPermissions'
         return
       }
-      throw new Error(BYPASS_CAPABILITY_UNAVAILABLE)
+      if (this.permissionMode === 'bypassPermissions' && this.acpMode === 'default') {
+        return
+      }
+      // Virtual Turbo rides on ACP `default` with host-side `allow_once`
+      // approval (`antigravityConversation.ts`), avoiding a full `agy acp`
+      // subprocess restart when entering or leaving Turbo.
+      this.pendingVirtualBypass = true
+      try {
+        if (this.modeConfigId && this.acpMode !== 'default') {
+          const selection = await this.rpc.request('session/set_config_option', {
+            sessionId: this.sessionId,
+            configId: this.modeConfigId,
+            value: 'default',
+          })
+          const confirmed = configOption(selection, 'mode')?.currentValue
+          if (confirmed !== 'default') {
+            throw connectionError(`Antigravity did not confirm permission mode "${mode}".`)
+          }
+          this.syncConfigOptionsFromResponse(selection)
+          this.acpMode = 'default'
+        }
+        this.permissionMode = 'bypassPermissions'
+      } finally {
+        this.pendingVirtualBypass = false
+      }
+      return
     }
     const acpMode = ccHahaPermissionModeToAcpMode(mode)
     if (!acpMode) {
@@ -993,6 +1065,7 @@ export class AntigravityAcp {
     }
     if (!this.modeConfigId) {
       if (acpMode === 'default') {
+        this.acpMode = 'default'
         this.permissionMode = 'default'
         return
       }
@@ -1000,6 +1073,10 @@ export class AntigravityAcp {
     }
     if (this.availableModes.length > 0 && !this.availableModes.includes(acpMode)) {
       throw new AntigravityError('ANTIGRAVITY_UNSUPPORTED', `Permission mode "${mode}" is not supported by this Antigravity CLI.`)
+    }
+    if (this.acpMode === acpMode) {
+      this.permissionMode = mode as AntigravityCcHahaPermissionMode
+      return
     }
     const selection = await this.rpc.request('session/set_config_option', {
       sessionId: this.sessionId,
@@ -1010,8 +1087,9 @@ export class AntigravityAcp {
     if (confirmed !== acpMode) {
       throw connectionError(`Antigravity did not confirm permission mode "${mode}".`)
     }
-    this.syncConfigOptionsFromResponse(selection)
+    this.acpMode = acpMode
     this.permissionMode = mode as AntigravityCcHahaPermissionMode
+    this.syncConfigOptionsFromResponse(selection)
   }
 }
 
@@ -1049,11 +1127,14 @@ export async function openAntigravityAcp(
     throw connectionError('Check the network proxy in Settings before connecting to Antigravity CLI.')
   }
 
-  const launchedWithBypassPermissions = permissionMode === 'bypassPermissions'
+  // Never bake `--dangerously-skip-permissions` into the subprocess argv:
+  // `agy acp` has no `--allow-dangerously-skip-permissions` flag, so baking it
+  // in forced a multi-second process restart on every Turbo <-> non-Turbo switch.
+  // Instead, Turbo runs in-process over ACP `default` with host-side `allow_once`.
+  const launchedWithBypassPermissions = false
   const spawnArgs = [
     'acp',
     '--process-per-session',
-    ...(launchedWithBypassPermissions ? ['--dangerously-skip-permissions'] : []),
   ]
   const rpc = new AntigravityRpc(binary, spawnArgs, cwd, { ...process.env, ...networkEnv }, epoch, authSnapshot.authKey)
   let initialAvailableCommands: AntigravitySlashCommand[] = []
@@ -1215,15 +1296,15 @@ export async function openAntigravityAcp(
     }
 
     const currentAcpMode = typeof modeOpt?.currentValue === 'string' ? modeOpt.currentValue : undefined
-    const initialMode: AntigravityCcHahaPermissionMode = launchedWithBypassPermissions
-      ? 'bypassPermissions'
-      : acpModeToCcHahaPermissionMode(currentAcpMode) ?? 'default'
+    const initialMode: AntigravityCcHahaPermissionMode =
+      acpModeToCcHahaPermissionMode(currentAcpMode) ?? 'default'
 
     acp = new AntigravityAcp(rpc, {
       sessionId: nativeId,
       modelId: currentModelId,
       effortLevel: currentEffortLevel,
       permissionMode: initialMode,
+      acpMode: currentAcpMode,
       launchedWithBypassPermissions,
       supportsImages: acpObject(capabilities?.promptCapabilities)?.image === true,
       supportsHttpMcp,
@@ -1254,7 +1335,9 @@ export async function openAntigravityAcp(
         await acp.setEffortLevel(effortLevel)
       }
     }
-    if (!launchedWithBypassPermissions) {
+    if (permissionMode === 'bypassPermissions') {
+      await acp.setPermissionMode('bypassPermissions')
+    } else {
       const targetAcpMode = ccHahaPermissionModeToAcpMode(permissionMode) ?? 'default'
       if (typeof modeOpt?.id === 'string') {
         if (currentAcpMode !== targetAcpMode) {

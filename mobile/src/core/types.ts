@@ -205,6 +205,8 @@ export type ChatState = {
   workflows?: Record<string, import('./workflows').WorkflowLiveRun>
   runtime?: RuntimeConfig
   permissionMode?: PermissionMode
+  /** Target permission mode queued on the server to take effect after the running turn ends. */
+  pendingPermissionMode?: PermissionMode
   usage?: TokenUsage
   error?: { message: string; code: string; retryable?: boolean }
   title?: string

@@ -4111,9 +4111,14 @@ export const kr: Record<TranslationKey, string> = {
   'permMode.antigravity.plan': '계획 모드',
   'permMode.antigravity.planDesc': '파일을 수정하지 않고 실행 전에 작업을 신중하게 계획합니다',
   'permMode.antigravity.bypass': 'Turbo (모든 권한 건너뛰기)',
-  'permMode.antigravity.bypassDesc': '모든 편집과 명령을 제한 없이 실행합니다 (--dangerously-skip-permissions)',
+  'permMode.antigravity.bypassDesc': '현재 세션의 모든 편집과 명령을 묻지 않고 자동 승인합니다',
   'permMode.antigravity.enableBypassBody': 'Antigravity가 다음 디렉터리에서 셸 명령 실행 및 파일 수정을 <strong>제한 없이</strong> 수행할 수 있게 됩니다:',
   'permMode.antigravity.label.bypassPermissions': 'Turbo',
+  'permMode.switchingTo': '{mode}(으)로 전환 중…',
+  'permMode.pendingAfterTurn': '현재 턴이 끝나면 {mode}(으)로 전환됩니다',
+  'permMode.badge.pending': '다음 턴',
+  'permMode.switchTimeout': '권한 모드 전환 시간이 초과되어 현재 모드로 되돌렸습니다',
+  'permMode.mobilePendingValue': '{current} · 다음 턴: {next}',
 
   // ─── Model Selector ──────────────────────────────────────
   'model.selectModel': '모델 선택',

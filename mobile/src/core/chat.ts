@@ -165,6 +165,11 @@ export function parseServerEvent(raw: unknown): ServerEvent | null {
     case 'permission_mode_changed':
       valid = permissionModes.includes(String(v.mode))
       break
+    case 'permission_mode_pending':
+      valid =
+        permissionModes.includes(String(v.mode)) &&
+        v.reason === 'after_turn'
+      break
     case 'error':
       valid = string(v.message) && string(v.code)
       break
@@ -1069,23 +1074,36 @@ function reduceChat(state: ChatState, event: ServerEvent): ChatState {
         },
       }
     case 'permission_mode_changed':
-      return { ...state, permissionMode: event.mode }
+      return {
+        ...state,
+        permissionMode: event.mode,
+        pendingPermissionMode: undefined,
+      }
+    case 'permission_mode_pending':
+      return {
+        ...state,
+        pendingPermissionMode: event.mode,
+      }
     case 'error': {
       // A rejected settings change leaves the current run intact, matching desktop.
-      const configurationRejected = [
-        'RUNTIME_CONFIG_INVALID',
-        'PERMISSION_MODE_CHANGE_FAILED',
-        'LEAN_CAPABILITY_UNAVAILABLE',
-        'SIDE_CHAT_RUNTIME_RESTART_UNAVAILABLE',
-      ].includes(event.code)
+      const configurationRejected =
+        event.scope === 'permission_mode' ||
+        [
+          'RUNTIME_CONFIG_INVALID',
+          'PERMISSION_MODE_CHANGE_FAILED',
+          'PERMISSION_MODE_INVALID',
+          'LEAN_CAPABILITY_UNAVAILABLE',
+          'SIDE_CHAT_RUNTIME_RESTART_UNAVAILABLE',
+        ].includes(event.code)
       const next = configurationRejected
-        ? state
+        ? { ...state, pendingPermissionMode: undefined }
         : {
             ...clearActive(state),
             status: 'idle' as const,
             turnActive: false,
             permissions: [],
             computerUsePermissions: [],
+            pendingPermissionMode: undefined,
             items: state.items.map((item) =>
               item.pending ? { ...item, pending: false } : item
             ),

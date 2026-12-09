@@ -183,6 +183,12 @@ type PendingComputerUsePermission = {
 
 type PendingComputerUsePermissions = Record<string, PendingComputerUsePermission>
 
+export type PendingPermissionModeState = {
+  target: PermissionMode
+  status: 'applying' | 'deferred'
+  requestedAt: number
+}
+
 export type PerSessionState = {
   messages: UIMessage[]
   chatState: ChatState
@@ -196,6 +202,13 @@ export type PerSessionState = {
    */
   cliRunState?: 'running' | 'idle'
   permissionMode?: PermissionMode
+  /**
+   * Transient UI transition state for an in-flight or turn-deferred permission
+   * switch. Kept separate from the authoritative `permissionMode` so selectors
+   * can respond immediately while preserving the last server-confirmed mode
+   * for rollback and deferred-turn safety cues.
+   */
+  pendingPermissionMode?: PendingPermissionModeState | null
   /**
    * The first prompt is waiting for an empty placeholder session to be
    * replaced with its selected branch/worktree session. This is UI-only turn
@@ -327,6 +340,7 @@ export type PerSessionState = {
 const DEFAULT_SESSION_STATE: PerSessionState = {
   messages: [],
   chatState: 'idle',
+  pendingPermissionMode: null,
   isPreparingTurn: false,
   connectionState: 'disconnected',
   connectionSnapshotReady: false,
@@ -1341,6 +1355,16 @@ const pendingToolInputDeltaBySession = new Map<string, string>()
 const toolInputFlushTimerBySession = new Map<string, ReturnType<typeof setTimeout>>()
 const pendingThinkingDeltaBySession = new Map<string, string>()
 const thinkingFlushTimerBySession = new Map<string, ReturnType<typeof setTimeout>>()
+const PENDING_PERMISSION_MODE_TIMEOUT_MS = 15_000
+const pendingPermissionModeTimerBySession = new Map<string, ReturnType<typeof setTimeout>>()
+
+function clearPendingPermissionModeTimer(sessionId: string): void {
+  const timer = pendingPermissionModeTimerBySession.get(sessionId)
+  if (timer !== undefined) {
+    clearTimeout(timer)
+    pendingPermissionModeTimerBySession.delete(sessionId)
+  }
+}
 
 function consumePendingThinkingDelta(sessionId: string): string {
   const flushTimer = thinkingFlushTimerBySession.get(sessionId)
@@ -3839,6 +3863,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         clearPendingThinkingDelta(sessionId)
         clearPendingTaskToolUseIds(sessionId)
         clearPendingToolParentUseIds(sessionId)
+        clearPendingPermissionModeTimer(sessionId)
       }
       set((s) => ({
         sessions: updateSessionIn(s.sessions, sessionId, (session) => {
@@ -3848,7 +3873,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           return {
             connectionState,
             connectionSnapshotReady: false,
-            ...(shouldResetRespondedPermissions ? { respondedPermissionRequestIds: {} } : {}),
+            ...(shouldResetRespondedPermissions ? { respondedPermissionRequestIds: {}, pendingPermissionMode: null } : {}),
             ...(automaticReconnectStarted
               ? {
                   historyStatus: 'idle' as const,
@@ -3946,6 +3971,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     clearPendingToolInputDelta(sessionId)
     clearPendingTaskToolUseIds(sessionId)
     clearPendingToolParentUseIds(sessionId)
+    clearPendingPermissionModeTimer(sessionId)
     advanceHistoryLifecycle(sessionId)
     advanceSlashCommandGeneration(sessionId)
     useSessionStore.getState().clearLocallyCreatedEmptySession?.(sessionId)
@@ -3958,6 +3984,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           connectionSnapshotReady: false,
           confirmedEmptyHistory: false,
           respondedPermissionRequestIds: {},
+          pendingPermissionMode: null,
           elapsedTimer: null,
         })),
       }))
@@ -4345,8 +4372,42 @@ export const useChatStore = create<ChatStore>((setState, get) => {
   setSessionPermissionMode: (sessionId, mode) => {
     // Allowed mid-turn: the server applies it to the running CLI, so tool calls
     // after the switch use the new mode without interrupting the turn.
-    if (!get().sessions[sessionId]) return
+    const session = get().sessions[sessionId]
+    if (!session) return
     wsManager.send(sessionId, { type: 'set_permission_mode', mode })
+    if (session.permissionMode === mode && !session.pendingPermissionMode) {
+      return
+    }
+    const requestedAt = Date.now()
+    clearPendingPermissionModeTimer(sessionId)
+    const timer = setTimeout(() => {
+      pendingPermissionModeTimerBySession.delete(sessionId)
+      const latest = get().sessions[sessionId]
+      if (
+        latest?.pendingPermissionMode?.status === 'applying' &&
+        latest.pendingPermissionMode.requestedAt === requestedAt
+      ) {
+        set((s) => ({
+          sessions: updateSessionIn(s.sessions, sessionId, () => ({
+            pendingPermissionMode: null,
+          })),
+        }))
+        useUIStore?.getState().addToast({
+          type: 'error',
+          message: t('permMode.switchTimeout'),
+        })
+      }
+    }, PENDING_PERMISSION_MODE_TIMEOUT_MS)
+    pendingPermissionModeTimerBySession.set(sessionId, timer)
+    set((s) => ({
+      sessions: updateSessionIn(s.sessions, sessionId, () => ({
+        pendingPermissionMode: {
+          target: mode,
+          status: 'applying',
+          requestedAt,
+        },
+      })),
+    }))
   },
 
   stopGeneration: (sessionId) => {
@@ -5933,8 +5994,37 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         // 选择器拿到无法渲染的值。
         const KNOWN_MODES: PermissionMode[] = ['default', 'acceptEdits', 'auto', 'plan', 'bypassPermissions', 'dontAsk']
         if (KNOWN_MODES.includes(msg.mode)) {
-          update(() => ({ permissionMode: msg.mode }))
+          let keptApplying = false
+          update((s) => {
+            const keepNewerApplying =
+              s.pendingPermissionMode?.status === 'applying' &&
+              s.pendingPermissionMode.target !== msg.mode &&
+              Date.now() - s.pendingPermissionMode.requestedAt < PENDING_PERMISSION_MODE_TIMEOUT_MS
+            keptApplying = keepNewerApplying
+            return {
+              permissionMode: msg.mode,
+              pendingPermissionMode: keepNewerApplying ? s.pendingPermissionMode : null,
+            }
+          })
+          if (!keptApplying) {
+            clearPendingPermissionModeTimer(sessionId)
+          }
           useSessionStore.getState().updateSessionPermissionMode(sessionId, msg.mode)
+        }
+        break
+      }
+
+      case 'permission_mode_pending': {
+        const KNOWN_MODES: PermissionMode[] = ['default', 'acceptEdits', 'auto', 'plan', 'bypassPermissions', 'dontAsk']
+        if (KNOWN_MODES.includes(msg.mode)) {
+          clearPendingPermissionModeTimer(sessionId)
+          update((s) => ({
+            pendingPermissionMode: {
+              target: msg.mode,
+              status: 'deferred',
+              requestedAt: s.pendingPermissionMode?.requestedAt ?? Date.now(),
+            },
+          }))
         }
         break
       }
@@ -6918,10 +7008,26 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           update((s) => ({ messages: [...s.messages, errorMessage] }))
           break
         }
+        const isPermissionModeRejection =
+          msg.scope === 'permission_mode' ||
+          msg.code === 'PERMISSION_MODE_CHANGE_FAILED' ||
+          msg.code === 'PERMISSION_MODE_INVALID' ||
+          msg.code === 'LEAN_CAPABILITY_UNAVAILABLE'
         const guidedStash = pendingGuidedMessageStash.get(sessionId)
         const isNonFatalMidTurnGuideRejection =
           (msg.code === 'ANTIGRAVITY_TURN_BUSY' && session && session.chatState !== 'idle') ||
           (msg.code === 'ANTIGRAVITY_UNSUPPORTED' && Boolean(guidedStash?.length) && session && session.chatState !== 'idle')
+        if (isPermissionModeRejection) {
+          // A rejected permission-mode switch rolls back the selector cleanly
+          // without ending an active turn or discarding streaming output.
+          clearPendingPermissionModeTimer(sessionId)
+          update((s) => ({
+            pendingPermissionMode: null,
+            messages: [...s.messages, errorMessage],
+          }))
+          useUIStore?.getState().addToast({ type: 'error', message: msg.message })
+          break
+        }
         if (isNonFatalMidTurnGuideRejection) {
           const rejectedGuide = guidedStash?.shift()
           if (guidedStash && guidedStash.length === 0) {
@@ -6945,6 +7051,8 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           }
           break
         }
+        const hadPendingPermissionMode = Boolean(session?.pendingPermissionMode)
+        clearPendingPermissionModeTimer(sessionId)
         update((s) => {
           const bufferedThinking = consumePendingThinkingDelta(sessionId)
           const pendingText = `${s.streamingText}${consumePendingDelta(sessionId)}`
@@ -6965,12 +7073,16 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             pendingPermissions: {},
             pendingComputerUsePermission: null,
             pendingComputerUsePermissions: {},
+            pendingPermissionMode: null,
             restoreIdleAfterPermissions: false,
             apiRetry: null,
             streamingFallback: null,
             historyMutationEpoch: (s.historyMutationEpoch ?? 0) + 1,
           }
         })
+        if (hadPendingPermissionMode) {
+          useUIStore?.getState().addToast({ type: 'error', message: msg.message })
+        }
         useTabStore.getState().updateTabStatus(sessionId, 'error')
         useLivePreviewPipStore.getState().markSessionTurnEnded(sessionId)
         {
@@ -7193,6 +7305,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             pendingPermissions: {},
             pendingComputerUsePermission: null,
             pendingComputerUsePermissions: {},
+            pendingPermissionMode: null,
             restoreIdleAfterPermissions: false,
             chatState: 'idle',
             cliRunState: undefined,
@@ -7226,6 +7339,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           clearPendingDelta(sessionId)
           clearPendingTaskToolUseIds(sessionId)
           clearPendingToolParentUseIds(sessionId)
+          clearPendingPermissionModeTimer(sessionId)
           useCLITaskStore.getState().clearTasks(sessionId)
           useWorkflowStore.getState().clearSession(sessionId)
           useLivePreviewPipStore.getState().clearSession(sessionId)

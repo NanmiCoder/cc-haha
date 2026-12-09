@@ -4108,9 +4108,14 @@ Row 9, all 8 cells: continuing from straight down, turning left through lower-le
   'permMode.antigravity.plan': 'Plan',
   'permMode.antigravity.planDesc': 'Plan carefully before executing a task without editing files',
   'permMode.antigravity.bypass': 'Turbo (Bypass all)',
-  'permMode.antigravity.bypassDesc': 'Run all edits and commands without restrictions (--dangerously-skip-permissions)',
+  'permMode.antigravity.bypassDesc': 'Run all edits and commands without restrictions (auto-approved per session)',
   'permMode.antigravity.enableBypassBody': 'Antigravity will have <strong>unrestricted</strong> access to execute shell commands and modify files within:',
   'permMode.antigravity.label.bypassPermissions': 'Turbo',
+  'permMode.switchingTo': 'Switching to {mode}…',
+  'permMode.pendingAfterTurn': 'Will switch to {mode} after this turn',
+  'permMode.badge.pending': 'Next turn',
+  'permMode.switchTimeout': 'Permission mode switch timed out; reverted to current mode',
+  'permMode.mobilePendingValue': '{current} · Next: {next}',
 
   // ─── Model Selector ──────────────────────────────────────
   'model.selectModel': 'Select model',

@@ -18,7 +18,7 @@ import {
   parseAntigravitySessionTitle,
   readLocalAntigravityAuthSnapshot,
   resetAntigravityStatusForTests,
-  type AntigravityAcp,
+  AntigravityAcp,
 } from '../services/antigravityAcp.js'
 import { listAntigravitySkillSlashCommands } from '../api/skills.js'
 import {
@@ -1270,7 +1270,7 @@ describe('Antigravity ACP server core & integration', () => {
     })
   })
 
-  test('openAntigravityAcp passes additionalDirectories, mcpServers, systemPrompt.append, and enforces bypassPermissions launch guard', async () => {
+  test('openAntigravityAcp passes additionalDirectories, mcpServers, systemPrompt.append, and switches Turbo (bypassPermissions) in-process without --dangerously-skip-permissions', async () => {
     const fake = await installFakeAgy(sandboxDir, 'ready')
     process.env.PATH = `${fake.binDir}:/usr/bin:/bin`
     const workDir = join(sandboxDir, 'work')
@@ -1290,16 +1290,42 @@ describe('Antigravity ACP server core & integration', () => {
       expect(acp.modelId).toBe('gemini-3.8-flash')
       expect(acp.effortLevel).toBe('low')
       expect(acp.permissionMode).toBe('acceptEdits')
+      expect(acp.launchedWithBypassPermissions).toBe(false)
       expect(acp.initialAvailableCommands.map(c => c.name)).toEqual(['swarm', 'plan', 'boost'])
 
-      // Switching between supported modes works in-process
+      // Switching between all supported modes (including plan -> bypassPermissions -> default) works in-process
       await acp.setPermissionMode('auto')
       expect(acp.permissionMode).toBe('auto')
       await acp.setPermissionMode('plan')
       expect(acp.permissionMode).toBe('plan')
 
-      // Switching into bypassPermissions without launch flag MUST reject
-      await expect(acp.setPermissionMode('bypassPermissions')).rejects.toThrow('--dangerously-skip-permissions')
+      // Entering Turbo from plan resets underlying ACP mode to default and holds virtual bypassPermissions
+      await acp.setPermissionMode('bypassPermissions')
+      expect(acp.permissionMode).toBe('bypassPermissions')
+
+      // Switching model while in virtual Turbo must NOT downgrade permissionMode back to default
+      await acp.setModel('gemini-4-neon')
+      expect(acp.modelId).toBe('gemini-4-neon')
+      expect(acp.permissionMode).toBe('bypassPermissions')
+
+      // Leaving Turbo back to default succeeds in-process with zero extra mode RPC
+      const modeWritesBeforeLeave = (await fake.readWire()).filter(
+        w => w.method === 'session/set_config_option' && w.params?.configId === 'mode',
+      ).length
+      await acp.setPermissionMode('default')
+      expect(acp.permissionMode).toBe('default')
+      const modeWritesAfterLeave = (await fake.readWire()).filter(
+        w => w.method === 'session/set_config_option' && w.params?.configId === 'mode',
+      ).length
+      expect(modeWritesAfterLeave).toBe(modeWritesBeforeLeave)
+
+      // Agent-initiated non-default mode update (e.g. /plan) transitions out of virtual Turbo cleanly
+      await acp.setPermissionMode('bypassPermissions')
+      expect(acp.permissionMode).toBe('bypassPermissions')
+      expect(acp.applyObservedAcpMode('default')).toBeUndefined()
+      expect(acp.permissionMode).toBe('bypassPermissions')
+      expect(acp.applyObservedAcpMode('plan')).toBe('plan')
+      expect(acp.permissionMode).toBe('plan')
     } finally {
       acp.close()
       await acp.proc.exited
@@ -1315,10 +1341,11 @@ describe('Antigravity ACP server core & integration', () => {
       antigravity: { systemPrompt: { append: 'USE_CU_PROMPT' } },
     })
 
-    // Explicit bypassPermissions launch passes --dangerously-skip-permissions
+    // Explicit bypassPermissions launch also uses virtual Turbo (no --dangerously-skip-permissions argv)
+    // so leaving Turbo later never requires restarting the subprocess.
     const bypassAcp = await openAntigravityAcp(workDir, { permissionMode: 'bypassPermissions' })
     try {
-      expect(bypassAcp.launchedWithBypassPermissions).toBe(true)
+      expect(bypassAcp.launchedWithBypassPermissions).toBe(false)
       expect(bypassAcp.permissionMode).toBe('bypassPermissions')
     } finally {
       bypassAcp.close()
@@ -1326,7 +1353,7 @@ describe('Antigravity ACP server core & integration', () => {
     }
     const wireAfter = await fake.readWire()
     const bypassSpawn = wireAfter.filter(w => Array.isArray(w.argv)).at(-1)
-    expect(bypassSpawn?.argv).toEqual(['acp', '--process-per-session', '--dangerously-skip-permissions'])
+    expect(bypassSpawn?.argv).toEqual(['acp', '--process-per-session'])
   })
 
   test('projects Edit/Write/Bash previews, allow_always, invoke_subagent -> Agent with childId, and subagent permission attribution', async () => {
@@ -2024,7 +2051,7 @@ describe('Antigravity ACP server core & integration', () => {
     expect(fallbackCalls).toHaveLength(1)
   })
 
-  test('openAntigravityAcp rejects non-default mode when mode configOption is absent and bypassPermissions exit requires restart without set_config_option', async () => {
+  test('openAntigravityAcp rejects non-default mode when mode configOption is absent, allows in-process Turbo, and retains legacy launchedWithBypassPermissions exit guard', async () => {
     const fake = await installFakeAgy(sandboxDir, 'no-mode-config')
     process.env.PATH = `${fake.binDir}:/usr/bin:/bin`
     const workDir = join(sandboxDir, 'work-no-mode')
@@ -2044,12 +2071,13 @@ describe('Antigravity ACP server core & integration', () => {
       await defaultAcp.proc.exited
     }
 
-    // Leaving bypassPermissions on a bypassed process throws ANTIGRAVITY_BYPASS_EXIT_REQUIRES_RESTART without sending set_config_option
-    await writeFile(fake.modeFile, 'ready', 'utf8')
+    // Virtual bypassPermissions succeeds even without mode configOption and leaves cleanly to default
     const bypassAcp = await openAntigravityAcp(workDir, { permissionMode: 'bypassPermissions' })
     try {
-      await expect(bypassAcp.setPermissionMode('default')).rejects.toThrow(ANTIGRAVITY_BYPASS_EXIT_REQUIRES_RESTART)
-      await expect(bypassAcp.setPermissionMode('acceptEdits')).rejects.toThrow(ANTIGRAVITY_BYPASS_EXIT_REQUIRES_RESTART)
+      expect(bypassAcp.permissionMode).toBe('bypassPermissions')
+      await bypassAcp.setPermissionMode('default')
+      expect(bypassAcp.permissionMode).toBe('default')
+      await expect(bypassAcp.setPermissionMode('acceptEdits')).rejects.toMatchObject({ code: 'ANTIGRAVITY_UNSUPPORTED' })
       await expect(bypassAcp.setPermissionMode('dontAsk')).rejects.toMatchObject({ code: 'ANTIGRAVITY_UNSUPPORTED' })
     } finally {
       bypassAcp.close()
@@ -2057,6 +2085,81 @@ describe('Antigravity ACP server core & integration', () => {
     }
     const wire = await fake.readWire()
     expect(wire.filter(w => w.method === 'session/set_config_option' && w.params?.configId === 'mode')).toHaveLength(0)
+
+    // Defensive compatibility: a legacy process explicitly marked launchedWithBypassPermissions still refuses in-process exit
+    const rpcCalls: string[] = []
+    const legacyBypass = new AntigravityAcp(
+      {
+        request: async (method: string) => {
+          rpcCalls.push(method)
+          return {}
+        },
+      } as never,
+      {
+        sessionId: 'legacy-bypass-session',
+        modelId: 'gemini-4-neon',
+        effortLevel: 'high',
+        permissionMode: 'bypassPermissions',
+        launchedWithBypassPermissions: true,
+        supportsImages: true,
+        supportsHttpMcp: true,
+        supportsSystemPromptAppend: true,
+        supportsSessionClose: true,
+        supportsNativeFork: false,
+        authKey: 'test',
+        authEpoch: 0,
+        modeConfigId: 'mode',
+        availableModels: [],
+        availableEfforts: [],
+        availableModes: ['default', 'accept-edits', 'auto', 'plan'],
+        initialAvailableCommands: [],
+      },
+    )
+    await expect(legacyBypass.setPermissionMode('default')).rejects.toThrow(ANTIGRAVITY_BYPASS_EXIT_REQUIRES_RESTART)
+    await expect(legacyBypass.setPermissionMode('acceptEdits')).rejects.toThrow(ANTIGRAVITY_BYPASS_EXIT_REQUIRES_RESTART)
+    expect(rpcCalls).toHaveLength(0)
+
+    // Unknown initial ACP mode value (e.g. a future CLI mode 'review') must NOT be short-circuited as 'default'
+    const unknownRpcCalls: Array<{ method: string; params: Record<string, unknown> }> = []
+    const unknownModeAcp = new AntigravityAcp(
+      {
+        request: async (method: string, params: Record<string, unknown>) => {
+          unknownRpcCalls.push({ method, params })
+          return { configOptions: [{ id: 'mode', category: 'mode', type: 'select', currentValue: String(params.value) }] }
+        },
+      } as never,
+      {
+        sessionId: 'unknown-mode-session',
+        modelId: 'gemini-4-neon',
+        effortLevel: 'high',
+        permissionMode: 'default',
+        acpMode: 'review',
+        launchedWithBypassPermissions: false,
+        supportsImages: true,
+        supportsHttpMcp: true,
+        supportsSystemPromptAppend: true,
+        supportsSessionClose: true,
+        supportsNativeFork: false,
+        authKey: 'test',
+        authEpoch: 0,
+        modeConfigId: 'mode',
+        availableModels: [],
+        availableEfforts: [],
+        availableModes: ['default', 'accept-edits', 'auto', 'plan'],
+        initialAvailableCommands: [],
+      },
+    )
+    await unknownModeAcp.setPermissionMode('bypassPermissions')
+    expect(unknownModeAcp.permissionMode).toBe('bypassPermissions')
+    expect(unknownRpcCalls).toHaveLength(1)
+    expect(unknownRpcCalls[0]?.params).toMatchObject({ configId: 'mode', value: 'default' })
+
+    // Re-observing an unknown ACP mode also prevents a subsequent default switch from short-circuiting
+    expect(unknownModeAcp.applyObservedAcpMode('review')).toBeUndefined()
+    await unknownModeAcp.setPermissionMode('default')
+    expect(unknownModeAcp.permissionMode).toBe('default')
+    expect(unknownRpcCalls).toHaveLength(2)
+    expect(unknownRpcCalls[1]?.params).toMatchObject({ configId: 'mode', value: 'default' })
   })
 
   test('requestPermission merges prior tool_call fields for sparse permission payloads (CU auto-approve + Edit diff)', async () => {
@@ -2237,34 +2340,40 @@ describe('Antigravity ACP server core & integration', () => {
       expect(modelErr.code).toBe('ANTIGRAVITY_MODEL_UNAVAILABLE')
       expect(conversationService.getSessionRuntimeSelection(sessionId)?.modelId).toBe('gemini-3.8-flash')
 
-      // #4 Enter bypassPermissions -> restarts WITH --dangerously-skip-permissions & session/resume
+      // #4 Enter plan -> bypassPermissions (Turbo) stays IN-PROCESS on the same ACP PID (zero restart / resume)
+      const initialWire = await fake.readWire()
+      const initialSpawns = initialWire.filter(w => Array.isArray(w.argv))
+      expect(initialSpawns).toHaveLength(1)
+      const initialPid = initialSpawns[0]!.pid
+
+      const planEventsBeforeSwitch = received.filter(m => m.type === 'permission_mode_changed' && m.mode === 'plan').length
+      send({ type: 'set_permission_mode', mode: 'plan' })
+      await waitUntil(() => received.filter(m => m.type === 'permission_mode_changed' && m.mode === 'plan').length > planEventsBeforeSwitch)
+      // Give any duplicate in-flight current_mode_update a chance to surface and assert exactly one broadcast
+      await new Promise(resolve => setTimeout(resolve, 40))
+      expect(received.filter(m => m.type === 'permission_mode_changed' && m.mode === 'plan')).toHaveLength(planEventsBeforeSwitch + 1)
+
+      const defaultEventsBeforeTurbo = received.filter(m => m.type === 'permission_mode_changed' && m.mode === 'default').length
       send({ type: 'set_permission_mode', mode: 'bypassPermissions' })
       await waitUntil(() => received.some(m => m.type === 'permission_mode_changed' && m.mode === 'bypassPermissions'))
+      // Must NOT flash a transient 'default' mode broadcast while resetting ACP mode from plan -> default for virtual Turbo
+      expect(received.filter(m => m.type === 'permission_mode_changed' && m.mode === 'default')).toHaveLength(defaultEventsBeforeTurbo)
       let wire = await fake.readWire()
-      const enterBypassSpawn = wire.filter(w => Array.isArray(w.argv)).at(-1)
-      expect(enterBypassSpawn?.argv).toEqual(['acp', '--process-per-session', '--dangerously-skip-permissions'])
-      expect(wire.filter(w => w.method === 'session/resume').at(-1)?.params?.sessionId).toBe('native-session-1')
+      expect(wire.filter(w => Array.isArray(w.argv))).toHaveLength(1)
+      expect(wire.some(w => w.method === 'session/resume')).toBe(false)
 
-      // #4 Trigger a detached turn, then request leaving bypassPermissions while detached turn is active -> MUST defer until detached turn finishes!
+      // #4 Trigger a detached turn, then request leaving bypassPermissions while detached turn is active -> applies IN-PROCESS without killing or deferring the process!
       const completionsBeforeDetached = received.filter(m => m.type === 'message_complete').length
       send({ type: 'user_message', content: 'start [detached-after]' })
       await waitUntil(() => received.filter(m => m.type === 'message_complete').length > completionsBeforeDetached)
-      // Wait for detached turn to begin (getAntigravityTurnCompletion becomes active while activeUserTurns is empty)
       await waitUntil(() => conversationService.getAntigravityTurnCompletion(sessionId) !== undefined)
-      const spawnCountBeforeLeave = (await fake.readWire()).filter(w => Array.isArray(w.argv)).length
       send({ type: 'set_permission_mode', mode: 'default' })
-      // Should NOT have restarted immediately while detached turn is still running
-      await new Promise(resolve => setTimeout(resolve, 60))
-      expect((await fake.readWire()).filter(w => Array.isArray(w.argv)).length).toBe(spawnCountBeforeLeave)
-      // Once detached turn ends, deferred restart executes cleanly WITHOUT --dangerously-skip-permissions and with session/resume!
-      await waitUntil(() => received.some(m => m.type === 'permission_mode_changed' && m.mode === 'default'))
+      await waitUntil(() => received.filter(m => m.type === 'permission_mode_changed' && m.mode === 'default').length > defaultEventsBeforeTurbo)
+      // Wait for the detached turn to settle cleanly on the same subprocess
+      await waitUntil(() => conversationService.getAntigravityTurnCompletion(sessionId) === undefined)
       wire = await fake.readWire()
-      const leaveBypassSpawn = wire.filter(w => Array.isArray(w.argv)).at(-1)
-      expect(leaveBypassSpawn?.argv).toEqual(['acp', '--process-per-session'])
-      expect(wire.filter(w => w.method === 'session/resume').at(-1)?.params?.sessionId).toBe('native-session-1')
-      // Must never have sent set_config_option(mode) to the bypassed process!
-      const bypassPid = enterBypassSpawn!.pid
-      expect(wire.filter(w => w.pid === bypassPid && w.method === 'session/set_config_option' && w.params?.configId === 'mode')).toHaveLength(0)
+      expect(wire.filter(w => Array.isArray(w.argv))).toHaveLength(1)
+      expect(wire.filter(w => Array.isArray(w.argv))[0]?.pid).toBe(initialPid)
 
       // #12c steerAntigravitySwarmMember steers mid-turn while responding, returns busy while a permission prompt is pending, and routes + emits session_state_changed when idle
       const busyTurnDoneBefore = received.filter(m => m.type === 'message_complete').length
@@ -8011,12 +8120,17 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
       expect(received.some(m => m.type === 'tool_result' && m.toolUseId === 'child-conv-t05:call_swarm_1')).toBe(true)
 
       const wireAfterTurn1 = await fake.readWire()
+      const initialSpawns = wireAfterTurn1.filter(w => Array.isArray(w.argv))
+      expect(initialSpawns).toHaveLength(1)
+      expect(initialSpawns[0]?.argv).toEqual(['acp', '--process-per-session'])
+      const initialPid = initialSpawns[0]!.pid
       const firstPermReply = wireAfterTurn1.find(w => w.id === 'perm-swarm-1')
       expect(firstPermReply?.result).toEqual({ outcome: { outcome: 'selected', optionId: 'allow_once_swarm' } })
 
-      // 2. Leave Turbo -> default restarts without --dangerously-skip-permissions and restores subagent approval card
+      // 2. Leave Turbo -> default applies IN-PROCESS (same PID, zero restart) and restores subagent approval card
       send({ type: 'set_permission_mode', mode: 'default' })
       await waitUntil(() => received.some(m => m.type === 'permission_mode_changed' && m.mode === 'default'))
+      expect((await fake.readWire()).filter(w => Array.isArray(w.argv))).toHaveLength(1)
 
       const completionsBeforeDefault = received.filter(m => m.type === 'message_complete').length
       send({ type: 'user_message', content: 'Run team worker in default [swarm-subagent-perm]' })
@@ -8026,21 +8140,16 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
       expect(defaultPerm.toolName).toBe('Bash')
       expect(defaultPerm.subagentName).toBe('t05-old-reduction')
 
-      // 3. Mid-turn switch from default -> Turbo defers restart until current turn completes, then restarts in Turbo
-      const spawnsBeforeMidTurnSwitch = (await fake.readWire()).filter(w => Array.isArray(w.argv)).length
+      // 3. Mid-turn switch from default -> Turbo applies IMMEDIATELY in-process without restarting the subprocess,
+      // while the approval card already on screen remains pending until answered.
       send({ type: 'set_permission_mode', mode: 'bypassPermissions' })
-      await new Promise(resolve => setTimeout(resolve, 60))
-      expect((await fake.readWire()).filter(w => Array.isArray(w.argv)).length).toBe(spawnsBeforeMidTurnSwitch)
+      await waitUntil(() => received.some(m => m.type === 'permission_mode_changed' && m.mode === 'bypassPermissions'))
+      expect((await fake.readWire()).filter(w => Array.isArray(w.argv))).toHaveLength(1)
 
       send({ type: 'permission_response', requestId: defaultPerm.requestId, allowed: true })
       await waitUntil(() => received.filter(m => m.type === 'message_complete').length > completionsBeforeDefault)
-      await waitUntil(() => received.some(m => m.type === 'permission_mode_changed' && m.mode === 'bypassPermissions'))
 
-      const wireAfterReenter = await fake.readWire()
-      const reenterSpawn = wireAfterReenter.filter(w => Array.isArray(w.argv)).at(-1)
-      expect(reenterSpawn?.argv).toEqual(['acp', '--process-per-session', '--dangerously-skip-permissions'])
-
-      // 4. Subsequent turn after switching back to Turbo auto-approves subagent commands with zero new permission_request cards
+      // 4. Subsequent turn after switching back to Turbo auto-approves subagent commands on the SAME PID with zero new permission_request cards
       const permCountBeforeTurbo2 = received.filter(m => m.type === 'permission_request').length
       const completionsBeforeTurbo2 = received.filter(m => m.type === 'message_complete').length
       send({ type: 'user_message', content: 'Run team worker after Turbo switch [swarm-subagent-perm]' })
@@ -8048,9 +8157,9 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
 
       expect(received.filter(m => m.type === 'permission_request')).toHaveLength(permCountBeforeTurbo2)
       const wireFinal = await fake.readWire()
-      const reenterPid = reenterSpawn!.pid
-      const reenterReply = wireFinal.find(w => w.pid === reenterPid && w.id === 'perm-swarm-1')
-      expect(reenterReply?.result).toEqual({ outcome: { outcome: 'selected', optionId: 'allow_once_swarm' } })
+      expect(wireFinal.filter(w => Array.isArray(w.argv))).toHaveLength(1)
+      const permReplies = wireFinal.filter(w => w.pid === initialPid && w.id === 'perm-swarm-1')
+      expect(permReplies.at(-1)?.result).toEqual({ outcome: { outcome: 'selected', optionId: 'allow_once_swarm' } })
     } finally {
       ws?.close()
       if (prevAppDataDir === undefined) delete process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR
@@ -8059,6 +8168,71 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
       server.stop(true)
     }
   }, 20_000)
+
+  test('current_mode_update while in virtual Turbo notifies onConfigOptionsUpdated so ConversationService stays synced even without WS clients', async () => {
+    let onMessage: ((method: string, params: Record<string, unknown>, id?: string | number) => void) | undefined
+    const acp = new AntigravityAcp(
+      {
+        set onMessage(handler: typeof onMessage) { onMessage = handler },
+        get onMessage() { return onMessage },
+        request: async () => ({}),
+        reply: () => {},
+        notify: () => true,
+        close: () => {},
+        end: () => {},
+        isOpen: true,
+        drained: Promise.resolve(),
+        proc: { exited: Promise.resolve(0) },
+      } as never,
+      {
+        sessionId: 'native-sync-1',
+        modelId: 'gemini-4-neon',
+        effortLevel: 'high',
+        permissionMode: 'bypassPermissions',
+        acpMode: 'default',
+        launchedWithBypassPermissions: false,
+        supportsImages: true,
+        supportsHttpMcp: true,
+        supportsSystemPromptAppend: true,
+        supportsSessionClose: true,
+        supportsNativeFork: false,
+        authKey: 'test',
+        authEpoch: 0,
+        modeConfigId: 'mode',
+        availableModels: [],
+        availableEfforts: [],
+        availableModes: ['default', 'accept-edits', 'auto', 'plan'],
+        initialAvailableCommands: [],
+      },
+    )
+    const configUpdates: Array<{ permissionMode?: string; runtimeChanged: boolean }> = []
+    const emitted: Array<Record<string, unknown>> = []
+    new AntigravityConversation(
+      acp,
+      msg => emitted.push(msg),
+      async () => {},
+      { onConfigOptionsUpdated: (cfg) => configUpdates.push(cfg) },
+    )
+
+    // Redundant default mode echo must NOT downgrade virtual Turbo
+    onMessage?.('session/update', {
+      sessionId: 'native-sync-1',
+      update: { sessionUpdate: 'current_mode_update', currentModeId: 'default' },
+    })
+    expect(acp.permissionMode).toBe('bypassPermissions')
+    expect(configUpdates).toHaveLength(0)
+
+    // Agent-initiated /plan updates acp.permissionMode, emits status, and invokes onConfigOptionsUpdated
+    onMessage?.('session/update', {
+      sessionId: 'native-sync-1',
+      update: { sessionUpdate: 'current_mode_update', currentModeId: 'plan' },
+    })
+    expect(acp.permissionMode).toBe('plan')
+    expect(emitted).toContainEqual({ type: 'system', subtype: 'status', status: null, permissionMode: 'plan' })
+    expect(configUpdates).toEqual([
+      expect.objectContaining({ permissionMode: 'plan', runtimeChanged: false }),
+    ])
+  })
 })
 
 async function waitUntil(predicate: () => boolean | Promise<boolean>, timeoutMs = 8_000): Promise<void> {

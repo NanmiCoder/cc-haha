@@ -3654,10 +3654,24 @@ export class AntigravityConversation {
     }
     if (update.sessionUpdate === 'current_mode_update') {
       const modeId = typeof update.currentModeId === 'string' ? update.currentModeId : undefined
-      const mapped = acpModeToCcHahaPermissionMode(modeId)
-      if (mapped && !this.acp.launchedWithBypassPermissions) {
-        this.acp.permissionMode = mapped
-        this.emit({ type: 'system', subtype: 'status', status: null, permissionMode: mapped })
+      const applied = typeof this.acp.applyObservedAcpMode === 'function'
+        ? this.acp.applyObservedAcpMode(modeId)
+        : (() => {
+            const mapped = acpModeToCcHahaPermissionMode(modeId)
+            if (!mapped || this.acp.launchedWithBypassPermissions) return undefined
+            if (this.acp.permissionMode === 'bypassPermissions' && mapped === 'default') return undefined
+            if (this.acp.permissionMode === mapped) return undefined
+            this.acp.permissionMode = mapped
+            return mapped
+          })()
+      if (applied) {
+        this.emit({ type: 'system', subtype: 'status', status: null, permissionMode: applied })
+        this.onConfigOptionsUpdated?.({
+          modelId: this.acp.modelId,
+          effortLevel: this.acp.effortLevel,
+          permissionMode: applied,
+          runtimeChanged: false,
+        })
       }
       return
     }
@@ -3667,10 +3681,26 @@ export class AntigravityConversation {
       const prevPermissionMode = this.acp.permissionMode
       this.acp.syncConfigOptionsFromResponse(update)
       const modeOpt = configOption(update, 'mode')
-      const mapped = acpModeToCcHahaPermissionMode(typeof modeOpt?.currentValue === 'string' ? modeOpt.currentValue : undefined)
-      if (mapped && !this.acp.launchedWithBypassPermissions) {
-        this.acp.permissionMode = mapped
-        this.emit({ type: 'system', subtype: 'status', status: null, permissionMode: mapped })
+      const rawModeId = typeof modeOpt?.currentValue === 'string' ? modeOpt.currentValue : undefined
+      let applied: string | undefined
+      if (typeof this.acp.applyObservedAcpMode === 'function') {
+        if (this.acp.permissionMode !== prevPermissionMode) {
+          applied = this.acp.permissionMode
+        }
+      } else {
+        const mapped = acpModeToCcHahaPermissionMode(rawModeId)
+        if (
+          mapped &&
+          !this.acp.launchedWithBypassPermissions &&
+          !(this.acp.permissionMode === 'bypassPermissions' && mapped === 'default') &&
+          this.acp.permissionMode !== mapped
+        ) {
+          this.acp.permissionMode = mapped
+          applied = mapped
+        }
+      }
+      if (applied) {
+        this.emit({ type: 'system', subtype: 'status', status: null, permissionMode: applied })
       }
       const runtimeChanged =
         this.acp.modelId !== prevModelId ||
@@ -3886,9 +3916,8 @@ export class AntigravityConversation {
     }
 
     // In Turbo (bypassPermissions), auto-approve non-interactive tool permission requests
-    // (such as native swarm/teamwork subagent tool calls that do not inherit the parent
-    // CLI's --dangerously-skip-permissions flag) with allow_once only, so session-scoped
-    // Turbo never promotes a one-shot approval into a persistent allow_always rule.
+    // (both main-agent and native swarm/teamwork subagent tool calls) with allow_once only,
+    // so session-scoped Turbo stays in-process without promoting into persistent allow_always rules.
     if (!question && this.acp.permissionMode === 'bypassPermissions') {
       const allowOnceOption = options.find(option => option.kind === 'allow_once')
       if (allowOnceOption) {

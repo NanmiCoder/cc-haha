@@ -4109,9 +4109,14 @@ export const jp: Record<TranslationKey, string> = {
   'permMode.antigravity.plan': 'プランモード',
   'permMode.antigravity.planDesc': 'ファイルを変更せず、実行前にタスクを慎重に計画します',
   'permMode.antigravity.bypass': 'Turbo（全権限スキップ）',
-  'permMode.antigravity.bypassDesc': 'すべての編集とコマンドを制限なく実行します（--dangerously-skip-permissions）',
+  'permMode.antigravity.bypassDesc': 'このセッション内のすべての編集とコマンドを確認なしで自動承認します',
   'permMode.antigravity.enableBypassBody': 'Antigravity は以下のディレクトリ内でシェルコマンドの実行とファイル変更を<strong>無制限に</strong>行えるようになります:',
   'permMode.antigravity.label.bypassPermissions': 'Turbo',
+  'permMode.switchingTo': '{mode} に切り替え中…',
+  'permMode.pendingAfterTurn': 'このターン終了後に {mode} に切り替わります',
+  'permMode.badge.pending': '次回反映',
+  'permMode.switchTimeout': '権限モードの切り替えがタイムアウトしました。現在のモードに戻しました',
+  'permMode.mobilePendingValue': '{current} · 次回：{next}',
 
   // ─── Model Selector ──────────────────────────────────────
   'model.selectModel': 'モデルを選択',
