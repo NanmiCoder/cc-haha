@@ -1048,6 +1048,30 @@ for (const effortValue of ['medium', 'high', 'xhigh', 'max'] as const) {
   }, 10_000)
 }
 
+for (const effortValue of ['low', 'medium', 'high', 'xhigh', 'max'] as const) {
+  test(`MiniMax M4 sends adaptive thinking and ${effortValue} effort`, async () => {
+    const model = 'MiniMax-M4'
+    const { requests } = await captureQueryRequest({
+      model,
+      provider: {
+        id: 'minimax-test', presetId: 'minimax', name: 'MiniMax',
+        apiKey: 'loopback-test-key', authStrategy: 'auth_token',
+        baseUrl: 'https://provider.example.invalid',
+        apiFormat: 'anthropic', runtimeKind: 'anthropic_compatible',
+        models: { main: model, sonnet: model, opus: model, haiku: model },
+      },
+      configureCapabilityOverrides: false,
+      globalThinkingEnabled: false,
+      env: { CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING: '1' },
+      effortValue,
+    })
+    expect(requests).toHaveLength(1)
+    expect(requests[0]?.model).toBe(model)
+    expect(requests[0]?.thinking).toEqual({ type: 'adaptive' })
+    expect(requests[0]?.output_config).toEqual({ effort: effortValue })
+  }, 10_000)
+}
+
 test('Opus 5 preserves max effort with adaptive thinking enabled', async () => {
   const { requests } = await captureQueryRequest({
     model: 'claude-opus-5',

@@ -182,6 +182,13 @@ const MODEL_REASONING_CAPABILITY_REGISTRY: readonly ModelReasoningCapabilityEntr
   },
   {
     family: 'minimax',
+    apiFormats: ['anthropic', 'openai_chat', 'openai_responses'],
+    defaultReasoningEffort: 'max',
+    claudeCodeCapabilities: 'thinking,required_thinking,adaptive_thinking,effort,xhigh_effort,max_effort',
+    matches: modelId => modelId === 'minimax-m4',
+  },
+  {
+    family: 'minimax',
     apiFormats: ['anthropic', 'openai_chat'],
     claudeCodeCapabilities: 'thinking,effort,adaptive_thinking,xhigh_effort,max_effort',
     matches: modelId => (
