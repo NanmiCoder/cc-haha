@@ -1,6 +1,6 @@
 import { SessionScheduleMark } from '@/components/tasks/SessionScheduleMark'
 import { useCallback, useId, useState, type FormEvent, type ReactNode } from 'react'
-import { ChevronRight, PencilLine, Pin, PinOff, Trash2 } from 'lucide-react'
+import { ChevronRight, GitBranch, GitFork, PencilLine, Pin, PinOff, Trash2 } from 'lucide-react'
 import { useTranslation, type TranslationKey } from '../../i18n'
 import type { SessionGitPrStatus } from '@/api/sessions'
 import { Button } from '@/components/ui/Button'
@@ -23,6 +23,7 @@ import { useUIStore } from '../../stores/uiStore'
 import type { SessionListItem } from '../../types/session'
 import { SessionAttentionMark } from '../layout/SessionAttentionMark'
 import { GitPrStatusIcon } from '../layout/SidebarGitPrPopover'
+import { getSessionWorktreeName, isWorktreeSession } from '../layout/sidebarTaskGroups'
 import type { MobileSessionGroup, MobileSessionGroupId } from './mobileSessionGroups'
 
 const GROUP_LABEL_KEYS: Record<MobileSessionGroupId, TranslationKey> = {
@@ -315,7 +316,11 @@ function MobileSessionRow({
   const longPress = useLongPress({ onLongPress: () => onLongPress(session) })
   const relativeTime = formatRelativeTime(session.modifiedAt, t)
   const title = session.title || t('session.untitled')
-  const gitPrPresentation = gitPrStatus ? formatGitPrPillPresentation(gitPrStatus, t) : null
+  const isWorktree = isWorktreeSession(session)
+  const worktreeName = isWorktree ? getSessionWorktreeName(session) : null
+  const gitPrPresentation = gitPrStatus
+    ? formatGitPrPillPresentation(gitPrStatus, t, { isWorktree })
+    : null
 
   return (
     <button
@@ -347,28 +352,46 @@ function MobileSessionRow({
         <span className="truncate text-[12px] leading-4 text-[var(--color-text-tertiary)]">
           {[workspaceLabel, relativeTime].filter(Boolean).join(' · ')}
         </span>
-        {gitPrPresentation && gitPrStatus ? (
-          <span
-            data-testid="mobile-git-pr-pill"
-            data-git-pr-state={gitPrStatus.state}
-            className="mt-0.5 inline-flex min-w-0 max-w-full items-center gap-1.5"
-          >
-            <span
-              className={`inline-flex min-w-0 max-w-full items-center gap-1 rounded-[var(--radius-xs)] px-1.5 py-0.5 text-[11px] leading-none ${GIT_PR_PILL_TONE_CLASSES[gitPrPresentation.tone]}`}
-            >
-              <GitPrStatusIcon kind={gitPrPresentation.icon} size={11} />
+        {(isWorktree || (gitPrPresentation && gitPrStatus)) ? (
+          <span className="mt-0.5 inline-flex min-w-0 max-w-full items-center gap-1.5">
+            {isWorktree ? (
               <span
-                className={`truncate ${gitPrPresentation.monoPillText ? 'font-mono font-normal' : ''} ${gitPrPresentation.strikeThrough ? 'line-through' : ''}`}
+                data-testid="mobile-worktree-badge"
+                className="inline-flex shrink-0 items-center gap-1 rounded-[var(--radius-xs)] border border-[var(--color-border)] bg-[var(--color-surface-container-high)] px-1.5 py-0.5 text-[11px] font-medium leading-none text-[var(--color-text-secondary)]"
               >
-                {gitPrPresentation.pillText}
+                <GitFork size={11} strokeWidth={1.75} className="shrink-0" aria-hidden="true" />
+                <span>{t('sidebar.worktree')}</span>
               </span>
-            </span>
-            {gitPrPresentation.secondaryText ? (
+            ) : null}
+            {gitPrPresentation && gitPrStatus ? (
               <span
-                data-testid="mobile-git-pr-secondary"
-                className={`shrink-0 whitespace-nowrap text-[11px] leading-none tabular-nums ${GIT_PR_SECONDARY_TEXT_CLASSES[gitPrPresentation.secondaryTone]}`}
+                data-testid="mobile-git-pr-pill"
+                data-git-pr-state={gitPrStatus.state}
+                className="inline-flex min-w-0 max-w-full items-center gap-1.5"
               >
-                {gitPrPresentation.secondaryText}
+                <span
+                  className={`inline-flex min-w-0 max-w-full items-center gap-1 rounded-[var(--radius-xs)] px-1.5 py-0.5 text-[11px] leading-none ${GIT_PR_PILL_TONE_CLASSES[gitPrPresentation.tone]}`}
+                >
+                  <GitPrStatusIcon kind={gitPrPresentation.icon} size={11} />
+                  <span
+                    className={`truncate ${gitPrPresentation.monoPillText ? 'font-mono font-normal' : ''} ${gitPrPresentation.strikeThrough ? 'line-through' : ''}`}
+                  >
+                    {gitPrPresentation.pillText}
+                  </span>
+                </span>
+                {gitPrPresentation.secondaryText ? (
+                  <span
+                    data-testid="mobile-git-pr-secondary"
+                    className={`shrink-0 whitespace-nowrap text-[11px] leading-none tabular-nums ${GIT_PR_SECONDARY_TEXT_CLASSES[gitPrPresentation.secondaryTone]}`}
+                  >
+                    {gitPrPresentation.secondaryText}
+                  </span>
+                ) : null}
+              </span>
+            ) : isWorktree && worktreeName ? (
+              <span className="inline-flex min-w-0 max-w-full items-center gap-1 rounded-[var(--radius-xs)] border border-[var(--color-border)] bg-[var(--color-surface-container)] px-1.5 py-0.5 font-mono text-[11px] font-normal leading-none text-[var(--color-text-secondary)]">
+                <GitBranch size={11} strokeWidth={1.75} className="shrink-0" aria-hidden="true" />
+                <span className="truncate">{worktreeName}</span>
               </span>
             ) : null}
           </span>

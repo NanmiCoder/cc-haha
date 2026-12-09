@@ -176,11 +176,72 @@ export async function fetchGitPrStatuses(
   return merged
 }
 
+export type SessionWorktreeInfo = {
+  name: string | null
+  path: string
+}
+
+export type GitPrBadgeOptions = {
+  isWorktree?: boolean
+}
+
+function normalizePathForCompare(pathLike: string): string {
+  return pathLike.replace(/\\/g, '/').replace(/\/+$/, '')
+}
+
+function stripPrivateAlias(pathLike: string): string {
+  return pathLike.replace(/^\/private(?=\/(?:var|tmp|etc)(?:\/|$))/, '')
+}
+
+function isSameOrChildPath(childPath: string, parentPath: string): boolean {
+  const child = stripPrivateAlias(normalizePathForCompare(childPath))
+  const parent = stripPrivateAlias(normalizePathForCompare(parentPath))
+  return child === parent || child.startsWith(`${parent}/`)
+}
+
+function pathBasename(pathLike: string): string | null {
+  const normalized = normalizePathForCompare(pathLike)
+  const segments = normalized.split('/').filter(Boolean)
+  return segments[segments.length - 1] ?? null
+}
+
+export function isWorktreeSession(
+  session: { projectRoot?: string | null; workDir?: string | null } | null | undefined,
+): boolean {
+  if (!session?.workDir) return false
+  if (/[\\/]\.claude[\\/]worktrees[\\/]/.test(session.workDir)) return true
+  if (!session.projectRoot || session.workDir === session.projectRoot) return false
+  return !isSameOrChildPath(session.workDir, session.projectRoot)
+}
+
+export function getSessionWorktreeInfo(
+  session: { projectRoot?: string | null; workDir?: string | null } | null | undefined,
+): SessionWorktreeInfo | null {
+  if (!isWorktreeSession(session) || !session?.workDir) return null
+  const match = session.workDir.match(/[\\/]\.claude[\\/]worktrees[\\/]([^\\/]+)/)
+  return {
+    name: match?.[1] ?? pathBasename(session.workDir),
+    path: session.workDir,
+  }
+}
+
 export function formatGitPrBadge(
   status: SessionGitPrStatus | null | undefined,
+  options?: GitPrBadgeOptions,
 ): GitPrBadgeModel | null {
-  if (!status || !status.isGitRepo || status.state === 'default_clean') {
+  if (!status || !status.isGitRepo) {
     return null
+  }
+  if (status.state === 'default_clean') {
+    if (!options?.isWorktree || !status.branch) return null
+    return {
+      tone: 'neutral',
+      icon: 'branch',
+      label: status.branch,
+      statusLabel: '本地分支',
+      detail: null,
+      mono: true,
+    }
   }
 
   const pr = status.pr
@@ -280,7 +341,7 @@ export function formatGitPrBadge(
         icon: 'prDraft',
         label: pr ? `#${pr.number} ${statusLabel}` : statusLabel,
         statusLabel,
-        detail: status.dirtyFiles > 0 ? `●${status.dirtyFiles}` : null,
+        detail: null,
       }
     }
 
@@ -321,15 +382,12 @@ export function formatGitPrBadge(
     }
 
     case 'branch_local': {
-      const marks: string[] = []
-      if (status.dirtyFiles > 0) marks.push(`●${status.dirtyFiles}`)
-      if (status.ahead > 0) marks.push(`↑${status.ahead}`)
       return {
         tone: 'neutral',
         icon: 'branch',
         label: status.branch || '本地分支',
         statusLabel: '本地分支',
-        detail: marks.length > 0 ? marks.join(' ') : null,
+        detail: null,
         mono: Boolean(status.branch),
       }
     }

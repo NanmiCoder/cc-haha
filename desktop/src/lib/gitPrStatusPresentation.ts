@@ -72,18 +72,38 @@ export function isPrChangesRequestedOnly(pr: SessionGitPrStatus['pr']): boolean 
   return Boolean(pr && pr.reviewDecision === 'CHANGES_REQUESTED' && !isPrMergeConflict(pr))
 }
 
-export function shouldShowGitPrPill(status: SessionGitPrStatus | null | undefined): boolean {
-  return Boolean(status && status.isGitRepo && status.state !== 'default_clean')
+export type GitPrPresentationOptions = {
+  isWorktree?: boolean
+}
+
+export function shouldShowGitPrPill(
+  status: SessionGitPrStatus | null | undefined,
+  options?: GitPrPresentationOptions,
+): boolean {
+  if (!status || !status.isGitRepo) return false
+  return status.state !== 'default_clean' || Boolean(options?.isWorktree && status.branch)
 }
 
 export function formatGitPrPillPresentation(
   status: SessionGitPrStatus,
   t: Translate,
+  options?: GitPrPresentationOptions,
 ): GitPrPillPresentation | null {
-  if (!shouldShowGitPrPill(status)) return null
+  if (!shouldShowGitPrPill(status, options)) return null
 
   const pr = status.pr
   switch (status.state) {
+    case 'default_clean': {
+      return {
+        tone: 'neutral',
+        icon: 'branch',
+        pillText: status.branch || t('sidebar.gitPr.localBranch'),
+        monoPillText: Boolean(status.branch),
+        secondaryText: null,
+        secondaryTone: 'neutral',
+        statusLabel: t('sidebar.gitPr.localBranch'),
+      }
+    }
     case 'pr_ci_failed': {
       const failCount = pr?.checksSummary.failed ?? 0
       const failText =
@@ -189,7 +209,7 @@ export function formatGitPrPillPresentation(
         icon: 'prDraft',
         pillText: pr ? `#${pr.number} ${draftLabel}` : draftLabel,
         monoPillText: false,
-        secondaryText: status.dirtyFiles > 0 ? `●${status.dirtyFiles}` : null,
+        secondaryText: null,
         secondaryTone: 'neutral',
         statusLabel: draftLabel,
       }
@@ -238,15 +258,12 @@ export function formatGitPrPillPresentation(
     }
 
     case 'branch_local': {
-      const marks: string[] = []
-      if (status.dirtyFiles > 0) marks.push(`●${status.dirtyFiles}`)
-      if (status.ahead > 0) marks.push(`↑${status.ahead}`)
       return {
         tone: 'neutral',
         icon: 'branch',
         pillText: status.branch || t('sidebar.gitPr.localBranch'),
         monoPillText: Boolean(status.branch),
-        secondaryText: marks.length > 0 ? marks.join(' ') : null,
+        secondaryText: null,
         secondaryTone: 'neutral',
         statusLabel: t('sidebar.gitPr.localBranch'),
       }

@@ -7,7 +7,7 @@ import { Icon, IconButton, Mono, StatusGlyph, useColors, type StatusKind } from 
 import { radius } from '../palette'
 import { useTheme } from '../theme'
 import { relativeLabel, type DashboardRow } from '../../core/dashboard'
-import { formatGitPrBadge, type SessionGitPrStatus } from '../../core/gitPr'
+import { formatGitPrBadge, getSessionWorktreeInfo, type SessionGitPrStatus } from '../../core/gitPr'
 import { GitPrBadge } from '../chat/GitPrSheet'
 import { pendingWhileOffline } from './homeModel'
 import {
@@ -207,7 +207,9 @@ export function RecentRow({
   const now = useNow(30000, rowState(row) === 'stalled')
   const state = rowState(row)
   const line = recentLine(row, now)
-  const gitBadge = formatGitPrBadge(gitPr)
+  const worktree = getSessionWorktreeInfo(row.session)
+  const gitBadge = formatGitPrBadge(gitPr, { isWorktree: Boolean(worktree) })
+  const hasGitMetadata = Boolean(worktree || (gitBadge && gitPr))
   const Sub = line.mono ? Mono : Text
   const body = (
     <>
@@ -231,9 +233,9 @@ export function RecentRow({
         >
           {line.text}
         </Sub>
-        {gitBadge && gitPr ? (
+        {hasGitMetadata ? (
           <View style={{ marginTop: 2 }}>
-            <GitPrBadge status={gitPr} compact />
+            <GitPrBadge status={gitPr} worktree={worktree} compact />
           </View>
         ) : null}
       </View>
@@ -263,7 +265,7 @@ export function RecentRow({
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={[title(row), words, line.text, gitBadge?.label].filter(Boolean).join('，')}
+      accessibilityLabel={[title(row), words, line.text, worktree ? 'worktree' : null, gitBadge?.label ?? worktree?.name].filter(Boolean).join('，')}
       onPress={onPress}
       style={({ pressed }) => [base, pressed && { backgroundColor: colors.fill }]}
     >
@@ -382,20 +384,22 @@ export function ProjectSessionRow({
   const toneColor = useTone()
   const state = rowState(row)
   const trailing = projectTrailing(row)
-  const gitBadge = formatGitPrBadge(gitPr)
+  const worktree = getSessionWorktreeInfo(row.session)
+  const gitBadge = formatGitPrBadge(gitPr, { isWorktree: Boolean(worktree) })
+  const hasGitMetadata = Boolean(worktree || (gitBadge && gitPr))
   const lit = state === 'waiting' || state === 'running' || state === 'stalled' || state === 'failed'
   const words = stateWords(state)
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={[title(row), words, gitBadge?.label].filter(Boolean).join('，')}
+      accessibilityLabel={[title(row), words, worktree ? 'worktree' : null, gitBadge?.label ?? worktree?.name].filter(Boolean).join('，')}
       onPress={onPress}
       style={({ pressed }) => ({
         minHeight: 44,
         flexDirection: 'row',
         alignItems: 'center',
         gap: 12,
-        paddingVertical: gitBadge ? 6 : 0,
+        paddingVertical: hasGitMetadata ? 6 : 0,
         paddingLeft: 16,
         paddingRight: 16,
         marginHorizontal: -16,
@@ -410,7 +414,7 @@ export function ProjectSessionRow({
         <Text numberOfLines={1} style={{ fontSize: 15, color: colors.ink }}>
           {title(row)}
         </Text>
-        {gitBadge && gitPr ? <GitPrBadge status={gitPr} compact /> : null}
+        {hasGitMetadata ? <GitPrBadge status={gitPr} worktree={worktree} compact /> : null}
       </View>
       {trailing ? (
         <Text style={{ fontSize: 13, color: toneColor(trailing.tone) }}>{trailing.text}</Text>

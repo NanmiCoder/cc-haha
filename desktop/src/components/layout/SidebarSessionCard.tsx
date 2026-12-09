@@ -1,4 +1,4 @@
-import { Check, Ellipsis, Folder, GitBranch, Info, Pin } from 'lucide-react'
+import { Check, Ellipsis, Folder, GitBranch, GitFork, Info, Pin } from 'lucide-react'
 import type { SessionGitPrStatus } from '@/api/sessions'
 import { ModelBrandIcon } from '@/components/composite/ModelBrandIcon'
 import { SessionScheduleMark } from '@/components/tasks/SessionScheduleMark'
@@ -16,7 +16,7 @@ import type { TranslationKey } from '@/i18n'
 import type { SessionListItem } from '@/types/session'
 import { SessionAttentionMark } from './SessionAttentionMark'
 import { GitPrStatusIcon } from './SidebarGitPrPopover'
-import { isWorktreeSession } from './sidebarTaskGroups'
+import { getSessionWorktreeName, isWorktreeSession } from './sidebarTaskGroups'
 
 type Translate = (key: TranslationKey, params?: Record<string, string | number>) => string
 
@@ -25,12 +25,6 @@ const SIDEBAR_ROW_RAISED =
   'v6c-raised text-[var(--color-text-primary)]'
 
 const ICON_STROKE = 1.75
-
-function extractWorktreeLabel(workDir: string | null | undefined): string | null {
-  if (!workDir) return null
-  const match = workDir.match(/[\\/]\.claude[\\/]worktrees[\\/]([^\\/]+)/)
-  return match?.[1] ?? null
-}
 
 export type SidebarSessionCardProps = {
   session: SessionListItem
@@ -89,8 +83,10 @@ export function SidebarSessionCard({
   const isAntigravity = session.runtimeProviderId === ANTIGRAVITY_ACP_PROVIDER_ID
   const isWorktree = isWorktreeSession(session)
   const isMissingDir = getSessionWorkspaceState(session) === 'missing'
-  const worktreeName = isWorktree ? extractWorktreeLabel(session.workDir) : null
-  const gitPrPresentation = gitPrStatus ? formatGitPrPillPresentation(gitPrStatus, t) : null
+  const worktreeName = isWorktree ? getSessionWorktreeName(session) : null
+  const gitPrPresentation = gitPrStatus
+    ? formatGitPrPillPresentation(gitPrStatus, t, { isWorktree })
+    : null
   const hasMetadataRow = Boolean(gitPrPresentation) || isWorktree || isMissingDir
   const title = session.title || t('tabs.untitled')
   const showHoverSwap = Boolean(!isBatchMode && !needsAttention && onOpenMenu)
@@ -164,43 +160,61 @@ export function SidebarSessionCard({
     <span
       className={`mt-1 flex min-w-0 flex-wrap items-center gap-1.5 ${variant === 'task' ? 'order-3' : ''} ${showGitPrDetailsTrigger ? 'pr-5' : ''}`}
     >
-      {gitPrPresentation && gitPrStatus ? (
-        <span
-          data-testid="sidebar-git-pr-pill"
-          data-git-pr-state={gitPrStatus.state}
-          className="inline-flex min-w-0 max-w-full items-center gap-1.5"
-          onMouseEnter={(event) => onGitPrHoverStart?.(session, event.currentTarget.getBoundingClientRect())}
-          onMouseLeave={() => onGitPrHoverEnd?.()}
-        >
-          <span
-            className={`inline-flex min-w-0 max-w-full items-center gap-1 rounded-[var(--radius-xs)] px-1.5 py-0.5 text-[11px] leading-none ${GIT_PR_PILL_TONE_CLASSES[gitPrPresentation.tone]}`}
-            title={gitPrStatus.pr ? `#${gitPrStatus.pr.number} ${gitPrStatus.pr.title}` : (gitPrStatus.branch ?? undefined)}
-          >
-            <GitPrStatusIcon kind={gitPrPresentation.icon} size={11} />
+      {(isWorktree || (gitPrPresentation && gitPrStatus)) ? (
+        <span className="inline-flex min-w-0 max-w-full items-center gap-1.5">
+          {isWorktree ? (
             <span
-              className={`truncate ${gitPrPresentation.monoPillText ? 'font-mono font-normal' : ''} ${gitPrPresentation.strikeThrough ? 'line-through' : ''}`}
+              data-testid="sidebar-worktree-badge"
+              className="inline-flex shrink-0 items-center gap-1 rounded-[var(--radius-xs)] border border-[var(--color-border)] bg-[var(--color-surface-container-high)] px-1.5 py-0.5 text-[11px] font-medium leading-none text-[var(--color-text-secondary)]"
+              title={worktreeName ? `${t('sidebar.worktree')} · ${worktreeName}` : t('sidebar.worktree')}
+              onMouseEnter={
+                gitPrPresentation && gitPrStatus
+                  ? (event) => onGitPrHoverStart?.(session, event.currentTarget.getBoundingClientRect())
+                  : undefined
+              }
+              onMouseLeave={gitPrPresentation && gitPrStatus ? () => onGitPrHoverEnd?.() : undefined}
             >
-              {gitPrPresentation.pillText}
-            </span>
-          </span>
-          {gitPrPresentation.secondaryText ? (
-            <span
-              data-testid="sidebar-git-pr-secondary"
-              className={`flex-shrink-0 whitespace-nowrap text-[11px] leading-none tabular-nums ${GIT_PR_SECONDARY_TEXT_CLASSES[gitPrPresentation.secondaryTone]}`}
-            >
-              {gitPrPresentation.secondaryText}
+              <GitFork size={11} strokeWidth={ICON_STROKE} className="shrink-0" aria-hidden="true" />
+              <span>{t('sidebar.worktree')}</span>
             </span>
           ) : null}
-          {isWorktree ? <span className="sr-only">{t('sidebar.worktree')}</span> : null}
-        </span>
-      ) : isWorktree ? (
-        <span
-          className="inline-flex max-w-full items-center gap-1 rounded-[var(--radius-xs)] border border-[var(--color-border)] bg-[var(--color-surface-container)] px-1.5 py-0.5 font-mono text-[11px] font-normal leading-none text-[var(--color-text-secondary)]"
-          title={t('sidebar.worktree')}
-        >
-          <GitBranch size={11} strokeWidth={ICON_STROKE} className="flex-shrink-0" aria-hidden="true" />
-          {worktreeName ? <span className="truncate">{worktreeName}</span> : null}
-          <span className="sr-only">{t('sidebar.worktree')}</span>
+          {gitPrPresentation && gitPrStatus ? (
+            <span
+              data-testid="sidebar-git-pr-pill"
+              data-git-pr-state={gitPrStatus.state}
+              className="inline-flex min-w-0 max-w-full items-center gap-1.5"
+              onMouseEnter={(event) => onGitPrHoverStart?.(session, event.currentTarget.getBoundingClientRect())}
+              onMouseLeave={() => onGitPrHoverEnd?.()}
+            >
+              <span
+                className={`inline-flex min-w-0 max-w-full items-center gap-1 rounded-[var(--radius-xs)] px-1.5 py-0.5 text-[11px] leading-none ${GIT_PR_PILL_TONE_CLASSES[gitPrPresentation.tone]}`}
+                title={gitPrStatus.pr ? `#${gitPrStatus.pr.number} ${gitPrStatus.pr.title}` : (gitPrStatus.branch ?? undefined)}
+              >
+                <GitPrStatusIcon kind={gitPrPresentation.icon} size={11} />
+                <span
+                  className={`truncate ${gitPrPresentation.monoPillText ? 'font-mono font-normal' : ''} ${gitPrPresentation.strikeThrough ? 'line-through' : ''}`}
+                >
+                  {gitPrPresentation.pillText}
+                </span>
+              </span>
+              {gitPrPresentation.secondaryText ? (
+                <span
+                  data-testid="sidebar-git-pr-secondary"
+                  className={`flex-shrink-0 whitespace-nowrap text-[11px] leading-none tabular-nums ${GIT_PR_SECONDARY_TEXT_CLASSES[gitPrPresentation.secondaryTone]}`}
+                >
+                  {gitPrPresentation.secondaryText}
+                </span>
+              ) : null}
+            </span>
+          ) : isWorktree && worktreeName ? (
+            <span
+              className="inline-flex min-w-0 max-w-full items-center gap-1 rounded-[var(--radius-xs)] border border-[var(--color-border)] bg-[var(--color-surface-container)] px-1.5 py-0.5 font-mono text-[11px] font-normal leading-none text-[var(--color-text-secondary)]"
+              title={session.workDir ?? worktreeName}
+            >
+              <GitBranch size={11} strokeWidth={ICON_STROKE} className="flex-shrink-0" aria-hidden="true" />
+              <span className="truncate">{worktreeName}</span>
+            </span>
+          ) : null}
         </span>
       ) : null}
       {isMissingDir && (

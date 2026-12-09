@@ -984,6 +984,7 @@ export const zh: Record<TranslationKey, string> = {
   'sidebar.gitPr.refresh': '重新整理 Git 與 PR 狀態',
   'sidebar.gitPr.detailsTitle': '分支與 PR 詳情',
   'sidebar.gitPr.copyBranch': '複製分支名稱',
+  'sidebar.gitPr.copyWorktreePath': '複製 worktree 路徑',
   'sidebar.gitPr.fixCiPrompt': 'PR #{number}（{url}）的 CI 檢查失敗（{checks}）。請檢視失敗日誌定位根因、完成修復並驗證通過後推送。',
   'sidebar.gitPr.resolveConflictPrompt': 'PR #{number}（{url}）與 {base} 存在合併衝突。請同步 {base}、解決衝突並驗證通過後推送。',
   'sidebar.gitPr.addressReviewPrompt': 'PR #{number}（{url}）收到了審查修改意見。請檢視具體審查評論、完成修改並驗證通過後推送。',

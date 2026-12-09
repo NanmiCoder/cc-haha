@@ -16,6 +16,8 @@ import {
   buildResolveConflictPrompt,
   fetchGitPrStatuses,
   formatGitPrBadge,
+  getSessionWorktreeInfo,
+  isWorktreeSession,
   sanitizeExternalHttpUrl,
   type GitPrPullRequestInfo,
   type SessionGitPrStatus,
@@ -138,11 +140,47 @@ describe('fetchGitPrStatuses', () => {
 })
 
 describe('formatGitPrBadge', () => {
-  test('returns null for null, non-git repo, or clean default branch', () => {
+  test('returns null for null, non-git repo, or clean default branch, while keeping branch badge for clean worktrees', () => {
+    const defaultClean = makeStatus({ state: 'default_clean', branch: 'main', isDefaultBranch: true })
     expect(formatGitPrBadge(null)).toBeNull()
     expect(formatGitPrBadge(undefined)).toBeNull()
     expect(formatGitPrBadge(makeStatus({ isGitRepo: false }))).toBeNull()
-    expect(formatGitPrBadge(makeStatus({ state: 'default_clean', isDefaultBranch: true }))).toBeNull()
+    expect(formatGitPrBadge(makeStatus({ isGitRepo: false }), { isWorktree: true })).toBeNull()
+    expect(formatGitPrBadge(defaultClean)).toBeNull()
+    expect(formatGitPrBadge(defaultClean, { isWorktree: true })).toMatchObject({
+      tone: 'neutral',
+      icon: 'branch',
+      label: 'main',
+      statusLabel: '本地分支',
+      detail: null,
+      mono: true,
+    })
+  })
+
+  test('detects worktree sessions and extracts names consistently with Desktop', () => {
+    expect(isWorktreeSession({ projectRoot: '/repo/app', workDir: '/repo/app' })).toBe(false)
+    expect(isWorktreeSession({ projectRoot: '/private/var/folders/x/proj', workDir: '/var/folders/x/proj' })).toBe(false)
+    expect(getSessionWorktreeInfo({ projectRoot: '/repo/app', workDir: '/repo/app' })).toBeNull()
+
+    expect(
+      getSessionWorktreeInfo({
+        projectRoot: '/repo/app',
+        workDir: '/repo/app/.claude/worktrees/desktop-main-65a5d856',
+      }),
+    ).toEqual({
+      name: 'desktop-main-65a5d856',
+      path: '/repo/app/.claude/worktrees/desktop-main-65a5d856',
+    })
+
+    expect(
+      getSessionWorktreeInfo({
+        projectRoot: '/repo/app',
+        workDir: '/repo/app-experiment',
+      }),
+    ).toEqual({
+      name: 'app-experiment',
+      path: '/repo/app-experiment',
+    })
   })
 
   test('covers all PR and local git lifecycle states', () => {
@@ -262,7 +300,7 @@ describe('formatGitPrBadge', () => {
       ),
     ).toMatchObject({ tone: 'neutral', label: '#42 · 开启中', statusLabel: '开启中' })
 
-    // 8. draft
+    // 8. draft (dirty counts live in GitPrSheet rather than inline row badge)
     expect(
       formatGitPrBadge(
         makeStatus({
@@ -271,7 +309,7 @@ describe('formatGitPrBadge', () => {
           pr: makePr({ isDraft: true }),
         }),
       ),
-    ).toMatchObject({ tone: 'draft', icon: 'prDraft', label: '#42 草稿', detail: '●2' })
+    ).toMatchObject({ tone: 'draft', icon: 'prDraft', label: '#42 草稿', detail: null })
 
     // 9. merged & branch_merged_local
     expect(
@@ -309,7 +347,7 @@ describe('formatGitPrBadge', () => {
       strikeThrough: true,
     })
 
-    // local branch with dirty files & ahead commits
+    // local branch hides inline ●/↑ counters (shown inside GitPrSheet instead)
     expect(
       formatGitPrBadge(
         makeStatus({
@@ -324,7 +362,7 @@ describe('formatGitPrBadge', () => {
       icon: 'branch',
       label: 'feat/mobile-pr',
       mono: true,
-      detail: '●3 ↑2',
+      detail: null,
     })
   })
 })
@@ -608,6 +646,29 @@ test('GitPrBadge and GitPrSheet validate PR URLs and dispatch contextual quick p
     const badgeTree = GitPrBadge({ status: baseStatus, compact: true })
     assert.ok(JSON.stringify(badgeTree).includes('#77 · CI 失败'))
 
+    // Clean worktree renders both worktree badge and branch pill, and fallback works when status is absent.
+    const worktreeInfo = {
+      name: 'desktop-main-65a5d856',
+      path: '/repo/.claude/worktrees/desktop-main-65a5d856',
+    }
+    const cleanWorktreeBadge = GitPrBadge({
+      status: { ...baseStatus, branch: 'main', isDefaultBranch: true, state: 'default_clean', pr: null },
+      worktree: worktreeInfo,
+      compact: true,
+    })
+    const cleanWorktreeJson = JSON.stringify(cleanWorktreeBadge)
+    assert.ok(cleanWorktreeJson.includes('worktree-badge'))
+    assert.ok(cleanWorktreeJson.includes('"main"'))
+
+    const fallbackWorktreeBadge = GitPrBadge({
+      status: null,
+      worktree: worktreeInfo,
+      compact: true,
+    })
+    const fallbackJson = JSON.stringify(fallbackWorktreeBadge)
+    assert.ok(fallbackJson.includes('worktree-badge'))
+    assert.ok(fallbackJson.includes('desktop-main-65a5d856'))
+
     const openedUrls = []
     const quickPrompts = []
     let closed = 0
@@ -615,9 +676,15 @@ test('GitPrBadge and GitPrSheet validate PR URLs and dispatch contextual quick p
       visible: true,
       onClose: () => { closed++ },
       status: baseStatus,
+      worktree: worktreeInfo,
       onOpenUrl: (url) => openedUrls.push(url),
       onQuickPrompt: (prompt) => quickPrompts.push(prompt),
     })
+    const sheetJson = JSON.stringify(sheetTree)
+    assert.ok(sheetJson.includes('1 处未提交 · 领先 2 个提交'))
+    assert.ok(sheetJson.includes('git-pr-sheet-worktree'))
+    assert.ok(sheetJson.includes('desktop-main-65a5d856'))
+    assert.ok(sheetJson.includes('复制 worktree 路径'))
     const openPrButton = findAll(sheetTree, n => n.type === 'Button' && n.props?.title === '打开 PR')[0]
     assert.ok(openPrButton, 'valid https PR URL renders 打开 PR button')
     openPrButton.props.onPress()

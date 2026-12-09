@@ -8,6 +8,7 @@ import {
   Copy,
   ExternalLink,
   GitBranch,
+  GitFork,
   GitMerge,
   GitPullRequest,
   GitPullRequestClosed,
@@ -71,10 +72,16 @@ export function GitPrStatusIcon({
   }
 }
 
+export type SidebarGitPrPopoverWorktree = {
+  name: string | null
+  path: string
+}
+
 export type SidebarGitPrPopoverProps = {
   open: boolean
   sessionTitle: string
   status: SessionGitPrStatus
+  worktree?: SidebarGitPrPopoverWorktree | null
   anchorRect: Pick<DOMRect, 'top' | 'right' | 'bottom' | 'left'>
   preferLeft?: boolean
   isRefreshing?: boolean
@@ -94,6 +101,7 @@ export function SidebarGitPrPopover({
   open,
   sessionTitle,
   status,
+  worktree = null,
   anchorRect,
   preferLeft = false,
   isRefreshing = false,
@@ -131,7 +139,7 @@ export function SidebarGitPrPopover({
 
   if (!open) return null
 
-  const presentation = formatGitPrPillPresentation(status, t)
+  const presentation = formatGitPrPillPresentation(status, t, { isWorktree: Boolean(worktree) })
   const pr = status.pr
   const checksSummary = pr?.checksSummary
   const visibleChecks = pr?.checks.slice(0, 6) ?? []
@@ -144,6 +152,7 @@ export function SidebarGitPrPopover({
   const showArchive =
     (status.state === 'pr_merged' || status.state === 'branch_merged_local' || status.state === 'pr_closed') &&
     Boolean(onArchiveSession)
+  const hasActions = showFixCi || showResolveConflict || showAddressReview || showArchive || Boolean(pr)
 
   const content = (
     <div
@@ -184,6 +193,28 @@ export function SidebarGitPrPopover({
               />
             </div>
           )}
+          {worktree && (
+            <div
+              data-testid="sidebar-git-pr-popover-worktree"
+              className="mt-1.5 flex items-center gap-1.5 text-[11px] text-[var(--color-text-secondary)]"
+            >
+              <GitFork size={11} strokeWidth={ICON_STROKE} className="flex-shrink-0 text-[var(--color-text-tertiary)]" aria-hidden="true" />
+              <span className="flex-shrink-0 rounded-[var(--radius-xs)] border border-[var(--color-border)] bg-[var(--color-surface-container-high)] px-1 py-0.5 text-[11px] font-medium leading-none text-[var(--color-text-secondary)]">
+                {t('sidebar.worktree')}
+              </span>
+              <span className="min-w-0 flex-1 truncate font-mono" title={worktree.path}>
+                {worktree.name || worktree.path}
+              </span>
+              <CopyButton
+                text={worktree.path}
+                label={t('sidebar.gitPr.copyWorktreePath')}
+                copiedLabel={t('common.copied')}
+                displayLabel={<Copy size={11} strokeWidth={ICON_STROKE} aria-hidden="true" />}
+                displayCopiedLabel={<Check size={11} strokeWidth={ICON_STROKE} aria-hidden="true" />}
+                className="inline-flex h-4 w-4 flex-shrink-0 items-center justify-center rounded-[var(--radius-xs)] text-[var(--color-text-tertiary)] transition-colors hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]"
+              />
+            </div>
+          )}
         </div>
         <IconButton
           icon={<RefreshCw size={13} strokeWidth={ICON_STROKE} className={isRefreshing ? 'animate-spin' : undefined} aria-hidden="true" />}
@@ -195,7 +226,7 @@ export function SidebarGitPrPopover({
       </div>
 
       {presentation && (
-        <div className="py-2.5 border-b border-[var(--color-border)]">
+        <div className={hasActions ? 'py-2.5 border-b border-[var(--color-border)]' : 'pt-2.5'}>
           <div className="flex items-center justify-between gap-2">
             <span
               className={`inline-flex min-w-0 max-w-full items-center gap-1 rounded-[var(--radius-sm)] px-1.5 py-0.5 text-[11px] leading-4 ${GIT_PR_PILL_TONE_CLASSES[presentation.tone]}`}
@@ -300,74 +331,76 @@ export function SidebarGitPrPopover({
         </div>
       )}
 
-      <div className="mt-2.5 flex flex-wrap items-center justify-end gap-1.5">
-        {showFixCi && (
-          <Button
-            size="sm"
-            variant="danger"
-            onClick={() => {
-              onFixCi?.()
-              onDismiss()
-            }}
-          >
-            <Wrench size={12} strokeWidth={ICON_STROKE} aria-hidden="true" />
-            {t('sidebar.gitPr.fixCiAction')}
-          </Button>
-        )}
-        {showResolveConflict && (
-          <Button
-            size="sm"
-            variant="secondary"
-            onClick={() => {
-              onResolveConflict?.()
-              onDismiss()
-            }}
-          >
-            <Wrench size={12} strokeWidth={ICON_STROKE} aria-hidden="true" />
-            {t('sidebar.gitPr.resolveConflictAction')}
-          </Button>
-        )}
-        {showAddressReview && (
-          <Button
-            size="sm"
-            variant="secondary"
-            onClick={() => {
-              onAddressReview?.()
-              onDismiss()
-            }}
-          >
-            <MessageSquareCode size={12} strokeWidth={ICON_STROKE} aria-hidden="true" />
-            {t('sidebar.gitPr.addressReviewAction')}
-          </Button>
-        )}
-        {showArchive && (
-          <Button
-            size="sm"
-            variant="secondary"
-            disabled={!canArchive}
-            onClick={() => {
-              onArchiveSession?.()
-              onDismiss()
-            }}
-          >
-            <Archive size={12} strokeWidth={ICON_STROKE} aria-hidden="true" />
-            {t('sidebar.archiveSession')}
-          </Button>
-        )}
-        {pr && (
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={() => {
-              void openExternalHttpUrl(pr.url)
-              onDismiss()
-            }}
-          >
-            <ExternalLink size={12} strokeWidth={ICON_STROKE} aria-hidden="true" />
-            {t('sidebar.gitPr.openPr')}
-          </Button>
-        )}
-      </div>
+      {hasActions && (
+        <div className="mt-2.5 flex flex-wrap items-center justify-end gap-1.5">
+          {showFixCi && (
+            <Button
+              size="sm"
+              variant="danger"
+              onClick={() => {
+                onFixCi?.()
+                onDismiss()
+              }}
+            >
+              <Wrench size={12} strokeWidth={ICON_STROKE} aria-hidden="true" />
+              {t('sidebar.gitPr.fixCiAction')}
+            </Button>
+          )}
+          {showResolveConflict && (
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => {
+                onResolveConflict?.()
+                onDismiss()
+              }}
+            >
+              <Wrench size={12} strokeWidth={ICON_STROKE} aria-hidden="true" />
+              {t('sidebar.gitPr.resolveConflictAction')}
+            </Button>
+          )}
+          {showAddressReview && (
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => {
+                onAddressReview?.()
+                onDismiss()
+              }}
+            >
+              <MessageSquareCode size={12} strokeWidth={ICON_STROKE} aria-hidden="true" />
+              {t('sidebar.gitPr.addressReviewAction')}
+            </Button>
+          )}
+          {showArchive && (
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={!canArchive}
+              onClick={() => {
+                onArchiveSession?.()
+                onDismiss()
+              }}
+            >
+              <Archive size={12} strokeWidth={ICON_STROKE} aria-hidden="true" />
+              {t('sidebar.archiveSession')}
+            </Button>
+          )}
+          {pr && (
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => {
+                void openExternalHttpUrl(pr.url)
+                onDismiss()
+              }}
+            >
+              <ExternalLink size={12} strokeWidth={ICON_STROKE} aria-hidden="true" />
+              {t('sidebar.gitPr.openPr')}
+            </Button>
+          )}
+        </div>
+      )}
     </div>
   )
 

@@ -67,6 +67,7 @@ import { RunSheet } from '../../ui/compose/RunSheet'
 import { nextChosenModel, runCapsule } from '../../ui/compose/runLogic'
 import { useBrowserUse } from '../../core/useBrowserUse'
 import { useComputerUse } from '../../core/useComputerUse'
+import { formatGitPrBadge, getSessionWorktreeInfo } from '../../core/gitPr'
 import { useSessionGitPrStatus } from '../../core/useGitPrStatuses'
 import { teamMembersAllStopped, useSessionActivity } from '../../core/sessionActivity'
 import { registerSessionSender } from '../../core/sessionSender'
@@ -1579,18 +1580,26 @@ function ChatSession({
     () => ({ sessionId: id, workDir: session?.workDir, onOpenFile: openLinkedFile, onOpenUrl: openWebUrl }),
     [id, openLinkedFile, openWebUrl, session?.workDir]
   )
+  const sessionWorktree = useMemo(
+    () => getSessionWorktreeInfo(session),
+    [session],
+  )
+  const navGitBadge = useMemo(
+    () => formatGitPrBadge(gitPr.status, { isWorktree: Boolean(sessionWorktree) }),
+    [gitPr.status, sessionWorktree],
+  )
   const subtitleText = connectionNotice.label
     ? connectionLabels[connection]
     : sessionSubtitle(session, branch) || host?.name
   const navSubtitle =
-    !connectionNotice.label && gitPr.status ? (
+    !connectionNotice.label && (navGitBadge || sessionWorktree) ? (
       <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, maxWidth: '100%' }}>
         {subtitleText ? (
           <Text numberOfLines={1} style={{ flexShrink: 1, fontSize: 12, lineHeight: 16, color: colors.ink3 }}>
             {subtitleText}
           </Text>
         ) : null}
-        <GitPrBadge status={gitPr.status} onPress={() => setGitPrOpen(true)} compact />
+        <GitPrBadge status={gitPr.status} worktree={sessionWorktree} onPress={() => setGitPrOpen(true)} compact />
       </View>
     ) : (
       subtitleText
@@ -1881,6 +1890,7 @@ function ChatSession({
         visible={gitPrOpen}
         onClose={() => setGitPrOpen(false)}
         status={gitPr.status}
+        worktree={sessionWorktree}
         onOpenUrl={openWebUrl}
         onQuickPrompt={(prompt) => {
           setDraft(prompt)

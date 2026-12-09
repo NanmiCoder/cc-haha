@@ -953,4 +953,50 @@ describe('MobileShell', () => {
     fireEvent.click(screen.getByTestId('mobile-git-pr-open-link'))
     expect(mocks.openExternalHttpUrl).toHaveBeenCalledWith('https://github.com/example/repo/pull/42')
   })
+
+  it('shows worktree badge in MobileSessionRow and worktree details in MobileGitPrSheet for clean worktrees', async () => {
+    const worktreeDir = '/work/cc-haha/.claude/worktrees/desktop-main-65a5d856'
+    const cleanWorktreeStatus: SessionGitPrStatus = {
+      sessionId: 's-login',
+      workDir: worktreeDir,
+      isGitRepo: true,
+      branch: 'main',
+      defaultBranch: 'main',
+      isDefaultBranch: true,
+      isDetachedHead: false,
+      headSha: 'abc1234',
+      dirtyFiles: 0,
+      ahead: 0,
+      behind: 0,
+      mergedLocally: false,
+      repoFullName: 'example/repo',
+      state: 'default_clean',
+      updatedAt: Date.now(),
+      ghAvailable: true,
+      pr: null,
+    }
+    seed()
+    useSessionStore.setState((state) => ({
+      sessions: state.sessions.map((item) => (
+        item.id === 's-login'
+          ? { ...item, projectRoot: '/work/cc-haha', workDir: worktreeDir }
+          : item
+      )),
+    }))
+    mocks.getGitPrStatuses.mockResolvedValue({ statuses: { 's-login': cleanWorktreeStatus } })
+
+    renderShell()
+
+    expect(await screen.findByTestId('mobile-worktree-badge')).toHaveTextContent('sidebar.worktree')
+    const rowPill = await screen.findByTestId('mobile-git-pr-pill')
+    expect(rowPill).toHaveTextContent('main')
+
+    fireEvent.click(screen.getByText('Fix login i18n').closest('button')!)
+    const barPill = await screen.findByTestId('mobile-session-git-pr-pill')
+    expect(barPill).toHaveTextContent('main')
+
+    fireEvent.click(barPill)
+    const sheet = screen.getByTestId('mobile-git-pr-sheet')
+    expect(within(sheet).getByTestId('mobile-git-pr-sheet-worktree')).toHaveTextContent('desktop-main-65a5d856')
+  })
 })

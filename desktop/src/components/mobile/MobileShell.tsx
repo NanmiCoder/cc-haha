@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { CheckCircle2, ExternalLink, GitBranch, XCircle } from 'lucide-react'
+import { Check, CheckCircle2, Copy, ExternalLink, GitBranch, GitFork, XCircle } from 'lucide-react'
 import { useTranslation } from '../../i18n'
 import { StatusDot } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
+import { CopyButton } from '@/components/ui/CopyButton'
 import { MobileBottomSheet } from '@/components/ui/MobileBottomSheet'
 import { Spinner } from '@/components/ui/Spinner'
 import type { DesktopUiPreferencesResponse } from '../../api/desktopUiPreferences'
@@ -22,8 +23,8 @@ import { useTabStore } from '../../stores/tabStore'
 import { EmptySession } from '../../pages/EmptySession'
 import { H5SettingsShellContext, type H5SettingsSubpage } from '../../pages/settings/H5Settings'
 import { ContentRouter } from '../layout/ContentRouter'
-import { GitPrStatusIcon } from '../layout/SidebarGitPrPopover'
-import { getSessionWorkspaceLabel } from '../layout/sidebarTaskGroups'
+import { GitPrStatusIcon, type SidebarGitPrPopoverWorktree } from '../layout/SidebarGitPrPopover'
+import { getSessionWorkspaceLabel, getSessionWorktreeName, isWorktreeSession } from '../layout/sidebarTaskGroups'
 import { ToastContainer } from '../layout/Toast'
 import { UpdateChecker } from '../layout/UpdateChecker'
 import { WorkspaceHeaderProvider } from '../layout/WorkspaceHeaderContext'
@@ -241,9 +242,16 @@ function MobileSessionBar({
     enabled: pollGitPr,
   })
   const gitPrStatus = useGitPrStatusStore((state) => state.statusesBySessionId[sessionId] ?? null)
+  const isWorktree = Boolean(session && isWorktreeSession(session))
+  const worktree = useMemo<SidebarGitPrPopoverWorktree | null>(
+    () => (session && isWorktree && session.workDir
+      ? { name: getSessionWorktreeName(session), path: session.workDir }
+      : null),
+    [isWorktree, session],
+  )
   const gitPrPresentation = useMemo(
-    () => (gitPrStatus ? formatGitPrPillPresentation(gitPrStatus, t) : null),
-    [gitPrStatus, t],
+    () => (gitPrStatus ? formatGitPrPillPresentation(gitPrStatus, t, { isWorktree }) : null),
+    [gitPrStatus, isWorktree, t],
   )
   const [gitPrSheetOpen, setGitPrSheetOpen] = useState(false)
 
@@ -304,7 +312,11 @@ function MobileSessionBar({
                 <span
                   className={`inline-flex h-7 max-w-full items-center gap-1 rounded-[var(--radius-sm)] px-2 text-[11px] leading-none ${GIT_PR_PILL_TONE_CLASSES[gitPrPresentation.tone]}`}
                 >
-                  <GitPrStatusIcon kind={gitPrPresentation.icon} size={11} />
+                  {isWorktree && gitPrPresentation.icon === 'branch' ? (
+                    <GitFork size={11} strokeWidth={1.75} className="shrink-0" aria-hidden="true" />
+                  ) : (
+                    <GitPrStatusIcon kind={gitPrPresentation.icon} size={11} />
+                  )}
                   <span
                     className={`truncate ${gitPrPresentation.monoPillText ? 'font-mono font-normal' : ''} ${gitPrPresentation.strikeThrough ? 'line-through' : ''}`}
                   >
@@ -321,6 +333,7 @@ function MobileSessionBar({
         <MobileGitPrSheet
           open={gitPrSheetOpen}
           status={gitPrStatus}
+          worktree={worktree}
           onClose={() => setGitPrSheetOpen(false)}
         />
       ) : null}
@@ -331,14 +344,16 @@ function MobileSessionBar({
 function MobileGitPrSheet({
   open,
   status,
+  worktree = null,
   onClose,
 }: {
   open: boolean
   status: SessionGitPrStatus
+  worktree?: SidebarGitPrPopoverWorktree | null
   onClose: () => void
 }) {
   const t = useTranslation()
-  const presentation = formatGitPrPillPresentation(status, t)
+  const presentation = formatGitPrPillPresentation(status, t, { isWorktree: Boolean(worktree) })
   const pr = status.pr
   const checksSummary = pr?.checksSummary
   const visibleChecks = pr?.checks.slice(0, 6) ?? []
@@ -361,6 +376,29 @@ function MobileGitPrSheet({
                 → {status.defaultBranch}
               </span>
             ) : null}
+          </div>
+        ) : null}
+
+        {worktree ? (
+          <div
+            data-testid="mobile-git-pr-sheet-worktree"
+            className="flex items-center gap-1.5 text-[12px] text-[var(--color-text-secondary)]"
+          >
+            <GitFork size={13} strokeWidth={1.75} className="shrink-0 text-[var(--color-text-tertiary)]" aria-hidden="true" />
+            <span className="shrink-0 rounded-[var(--radius-xs)] border border-[var(--color-border)] bg-[var(--color-surface-container-high)] px-1.5 py-0.5 text-[11px] font-medium leading-none text-[var(--color-text-secondary)]">
+              {t('sidebar.worktree')}
+            </span>
+            <span className="min-w-0 flex-1 truncate font-mono" title={worktree.path}>
+              {worktree.name || worktree.path}
+            </span>
+            <CopyButton
+              text={worktree.path}
+              label={t('sidebar.gitPr.copyWorktreePath')}
+              copiedLabel={t('common.copied')}
+              displayLabel={<Copy size={12} strokeWidth={1.75} aria-hidden="true" />}
+              displayCopiedLabel={<Check size={12} strokeWidth={1.75} aria-hidden="true" />}
+              className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[var(--radius-xs)] text-[var(--color-text-tertiary)] transition-colors hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]"
+            />
           </div>
         ) : null}
 

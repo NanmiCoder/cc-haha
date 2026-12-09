@@ -9,6 +9,7 @@ import {
   type GitPrBadgeIcon,
   type GitPrBadgeTone,
   type SessionGitPrStatus,
+  type SessionWorktreeInfo,
 } from '../../core/gitPr'
 import * as Kit from '../kit'
 import { radius, type Palette } from '../palette'
@@ -93,20 +94,24 @@ async function copyText(value: string): Promise<boolean> {
 
 export function GitPrBadge({
   status,
+  worktree = null,
   onPress,
   compact,
 }: {
-  status: SessionGitPrStatus
+  status?: SessionGitPrStatus | null
+  worktree?: SessionWorktreeInfo | null
   onPress?: () => void
   compact?: boolean
 }) {
   const { Pressable, View } = ReactNative
   const colors = Kit.useColors()
-  const badge = formatGitPrBadge(status)
-  if (!badge) return null
+  const isWorktree = Boolean(worktree)
+  const badge = formatGitPrBadge(status, { isWorktree })
+  if (!badge && !worktree) return null
 
-  const palette = toneColors(colors, badge.tone)
-  const Label = badge.mono ? Kit.Mono : Text
+  const palette = badge ? toneColors(colors, badge.tone) : toneColors(colors, 'neutral')
+  const Label = badge?.mono ? Kit.Mono : Text
+  const fallbackName = !badge && worktree?.name ? worktree.name : null
   const pill = (
     <View
       style={{
@@ -114,40 +119,101 @@ export function GitPrBadge({
         alignItems: 'center',
         gap: compact ? 4 : 5,
         alignSelf: 'flex-start',
-        maxWidth: compact ? 200 : 240,
+        maxWidth: compact ? 240 : 280,
       }}
     >
-      <View
-        style={{
-          minHeight: compact ? 20 : 26,
-          paddingHorizontal: compact ? 6 : 9,
-          borderRadius: compact ? radius.sm : radius.full,
-          backgroundColor: palette.bg,
-          borderWidth: 1,
-          borderColor: palette.border,
-          borderStyle: palette.dashed ? 'dashed' : 'solid',
-          flexDirection: 'row',
-          alignItems: 'center',
-          gap: compact ? 4 : 5,
-          flexShrink: 1,
-        }}
-      >
-        <BadgeGlyph icon={badge.icon} color={palette.fg} size={compact ? 11 : 12} />
-        <Label
-          numberOfLines={1}
+      {worktree ? (
+        <View
+          testID="worktree-badge"
           style={{
-            flexShrink: 1,
-            fontSize: compact ? 11 : 12.5,
-            lineHeight: compact ? 15 : 17,
-            fontWeight: badge.tone === 'err' || badge.tone === 'ok' ? '600' : '500',
-            color: palette.fg,
-            ...(badge.strikeThrough ? { textDecorationLine: 'line-through' } : {}),
+            minHeight: compact ? 20 : 26,
+            paddingHorizontal: compact ? 6 : 9,
+            borderRadius: compact ? radius.sm : radius.full,
+            backgroundColor: colors.fill,
+            borderWidth: 1,
+            borderColor: colors.borderStrong,
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: compact ? 4 : 5,
+            flexShrink: 0,
           }}
         >
-          {badge.label}
-        </Label>
-      </View>
-      {badge.detail ? (
+          <Kit.Icon name="git-fork" size={compact ? 11 : 12} color={colors.ink2} strokeWidth={2.1} />
+          <Text
+            numberOfLines={1}
+            style={{
+              fontSize: compact ? 11 : 12.5,
+              lineHeight: compact ? 15 : 17,
+              fontWeight: '500',
+              color: colors.ink2,
+            }}
+          >
+            worktree
+          </Text>
+        </View>
+      ) : null}
+      {badge ? (
+        <View
+          style={{
+            minHeight: compact ? 20 : 26,
+            paddingHorizontal: compact ? 6 : 9,
+            borderRadius: compact ? radius.sm : radius.full,
+            backgroundColor: palette.bg,
+            borderWidth: 1,
+            borderColor: palette.border,
+            borderStyle: palette.dashed ? 'dashed' : 'solid',
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: compact ? 4 : 5,
+            flexShrink: 1,
+          }}
+        >
+          <BadgeGlyph icon={badge.icon} color={palette.fg} size={compact ? 11 : 12} />
+          <Label
+            numberOfLines={1}
+            style={{
+              flexShrink: 1,
+              fontSize: compact ? 11 : 12.5,
+              lineHeight: compact ? 15 : 17,
+              fontWeight: badge.tone === 'err' || badge.tone === 'ok' ? '600' : '500',
+              color: palette.fg,
+              ...(badge.strikeThrough ? { textDecorationLine: 'line-through' } : {}),
+            }}
+          >
+            {badge.label}
+          </Label>
+        </View>
+      ) : fallbackName ? (
+        <View
+          style={{
+            minHeight: compact ? 20 : 26,
+            paddingHorizontal: compact ? 6 : 9,
+            borderRadius: compact ? radius.sm : radius.full,
+            backgroundColor: colors.card,
+            borderWidth: 1,
+            borderColor: colors.hair,
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: compact ? 4 : 5,
+            flexShrink: 1,
+          }}
+        >
+          <Kit.Icon name="git-branch" size={compact ? 11 : 12} color={colors.ink2} strokeWidth={2.1} />
+          <Kit.Mono
+            numberOfLines={1}
+            style={{
+              flexShrink: 1,
+              fontSize: compact ? 11 : 12.5,
+              lineHeight: compact ? 15 : 17,
+              fontWeight: '500',
+              color: colors.ink2,
+            }}
+          >
+            {fallbackName}
+          </Kit.Mono>
+        </View>
+      ) : null}
+      {badge?.detail ? (
         <Kit.Mono
           numberOfLines={1}
           style={{
@@ -169,7 +235,7 @@ export function GitPrBadge({
     <Pressable
       testID="git-pr-badge"
       accessibilityRole="button"
-      accessibilityLabel={[badge.label, badge.detail].filter(Boolean).join('，')}
+      accessibilityLabel={[worktree ? 'worktree' : null, badge?.label ?? fallbackName, badge?.detail].filter(Boolean).join('，')}
       hitSlop={8}
       onPress={onPress}
       style={({ pressed }) => ({
@@ -186,12 +252,14 @@ export function GitPrSheet({
   visible,
   onClose,
   status,
+  worktree = null,
   onOpenUrl,
   onQuickPrompt,
 }: {
   visible: boolean
   onClose: () => void
   status: SessionGitPrStatus | null
+  worktree?: SessionWorktreeInfo | null
   onOpenUrl: (url: string) => void
   onQuickPrompt?: (prompt: string) => void
 }) {
@@ -199,8 +267,10 @@ export function GitPrSheet({
   const { Button, Icon, Mono, Sheet, TextButton } = Kit
   const colors = Kit.useColors()
   const [copied, setCopied] = useState(false)
+  const [copiedWorktree, setCopiedWorktree] = useState(false)
   const handleClose = () => {
     setCopied(false)
+    setCopiedWorktree(false)
     onClose()
   }
 
@@ -210,30 +280,38 @@ export function GitPrSheet({
     return () => clearTimeout(timer)
   }, [copied])
 
+  useEffect(() => {
+    if (!copiedWorktree) return
+    const timer = setTimeout(() => setCopiedWorktree(false), 1800)
+    return () => clearTimeout(timer)
+  }, [copiedWorktree])
+
   if (!Sheet) return null
 
-  if (!status) {
+  if (!status && !worktree) {
     return <Sheet visible={false} onClose={handleClose} title="分支与 PR 详情" />
   }
 
-  const pr = status.pr
-  const badge = formatGitPrBadge(status)
+  const pr = status?.pr ?? null
+  const badge = formatGitPrBadge(status, { isWorktree: Boolean(worktree) })
   const safePrUrl = sanitizeExternalHttpUrl(pr?.url)
-  const branchText = status.branch || (status.isDetachedHead ? 'detached HEAD' : '未知分支')
-  const localNotes = [
-    status.dirtyFiles > 0 ? `${status.dirtyFiles} 处未提交` : '',
-    status.ahead > 0 ? `领先 ${status.ahead} 个提交` : '',
-    status.behind > 0 ? `落后 ${status.behind} 个提交` : '',
-    status.mergedLocally && status.defaultBranch
-      ? `已合入 ${status.defaultBranch}`
-      : '',
-  ].filter(Boolean)
+  const branchText = status?.branch || (status?.isDetachedHead ? 'detached HEAD' : '未知分支')
+  const localNotes = status
+    ? [
+        status.dirtyFiles > 0 ? `${status.dirtyFiles} 处未提交` : '',
+        status.ahead > 0 ? `领先 ${status.ahead} 个提交` : '',
+        status.behind > 0 ? `落后 ${status.behind} 个提交` : '',
+        status.mergedLocally && status.defaultBranch
+          ? `已合入 ${status.defaultBranch}`
+          : '',
+      ].filter(Boolean)
+    : []
 
-  const fixCiPrompt = onQuickPrompt ? buildFixCiPrompt(status) : null
-  const resolveConflictPrompt = onQuickPrompt
+  const fixCiPrompt = status && onQuickPrompt ? buildFixCiPrompt(status) : null
+  const resolveConflictPrompt = status && onQuickPrompt
     ? buildResolveConflictPrompt(status)
     : null
-  const addressReviewPrompt = onQuickPrompt
+  const addressReviewPrompt = status && onQuickPrompt
     ? buildAddressReviewPrompt(status)
     : null
 
@@ -282,45 +360,124 @@ export function GitPrSheet({
       title="分支与 PR 详情"
       right={<TextButton title="完成" onPress={handleClose} />}
     >
-      <View
-        style={{
-          backgroundColor: colors.card,
-          borderRadius: radius.card,
-          borderWidth: 1,
-          borderColor: colors.hair,
-          padding: 14,
-          gap: 8,
-        }}
-      >
-        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-          <Icon name="git-branch" size={16} color={colors.ink2} />
-          <Text style={{ fontSize: 13, fontWeight: '600', color: colors.ink2 }}>
-            当前分支
-          </Text>
-          {status.repoFullName ? (
+      {status ? (
+        <View
+          style={{
+            backgroundColor: colors.card,
+            borderRadius: radius.card,
+            borderWidth: 1,
+            borderColor: colors.hair,
+            padding: 14,
+            gap: 8,
+          }}
+        >
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+            <Icon name="git-branch" size={16} color={colors.ink2} />
+            <Text style={{ fontSize: 13, fontWeight: '600', color: colors.ink2 }}>
+              当前分支
+            </Text>
+            {status.repoFullName ? (
+              <Mono
+                numberOfLines={1}
+                style={{ flex: 1, textAlign: 'right', fontSize: 12, color: colors.ink3 }}
+              >
+                {status.repoFullName}
+              </Mono>
+            ) : null}
+          </View>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
             <Mono
-              numberOfLines={1}
-              style={{ flex: 1, textAlign: 'right', fontSize: 12, color: colors.ink3 }}
+              selectable
+              numberOfLines={2}
+              style={{ flex: 1, fontSize: 14, lineHeight: 20, color: colors.ink }}
             >
-              {status.repoFullName}
+              {branchText}
             </Mono>
+            {status.branch ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="复制分支名"
+                onPress={() => {
+                  void copyText(status.branch!).then((ok) => {
+                    if (ok) setCopied(true)
+                  })
+                }}
+                style={({ pressed }) => ({
+                  minHeight: 32,
+                  paddingHorizontal: 10,
+                  borderRadius: radius.md,
+                  backgroundColor: colors.fill,
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 5,
+                  opacity: pressed ? 0.65 : 1,
+                })}
+              >
+                <Icon
+                  name={copied ? 'check' : 'copy'}
+                  size={13}
+                  color={copied ? colors.ok : colors.ink2}
+                />
+                <Text
+                  style={{
+                    fontSize: 12.5,
+                    fontWeight: '500',
+                    color: copied ? colors.okInk : colors.ink2,
+                  }}
+                >
+                  {copied ? '已复制' : '复制'}
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
+          {localNotes.length > 0 ? (
+            <Text style={{ fontSize: 13, lineHeight: 18, color: colors.ink3 }}>
+              {localNotes.join(' · ')}
+            </Text>
           ) : null}
         </View>
-        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
-          <Mono
-            selectable
-            numberOfLines={2}
-            style={{ flex: 1, fontSize: 14, lineHeight: 20, color: colors.ink }}
-          >
-            {branchText}
-          </Mono>
-          {status.branch ? (
+      ) : null}
+
+      {worktree ? (
+        <View
+          testID="git-pr-sheet-worktree"
+          style={{
+            backgroundColor: colors.card,
+            borderRadius: radius.card,
+            borderWidth: 1,
+            borderColor: colors.hair,
+            padding: 14,
+            gap: 8,
+          }}
+        >
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+            <Icon name="git-fork" size={16} color={colors.ink2} />
+            <Text style={{ fontSize: 13, fontWeight: '600', color: colors.ink2 }}>
+              worktree
+            </Text>
+            {worktree.name ? (
+              <Mono
+                numberOfLines={1}
+                style={{ flex: 1, textAlign: 'right', fontSize: 12, color: colors.ink3 }}
+              >
+                {worktree.name}
+              </Mono>
+            ) : null}
+          </View>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+            <Mono
+              selectable
+              numberOfLines={2}
+              style={{ flex: 1, fontSize: 12.5, lineHeight: 18, color: colors.ink2 }}
+            >
+              {worktree.path}
+            </Mono>
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="复制分支名"
+              accessibilityLabel="复制 worktree 路径"
               onPress={() => {
-                void copyText(status.branch!).then((ok) => {
-                  if (ok) setCopied(true)
+                void copyText(worktree.path).then((ok) => {
+                  if (ok) setCopiedWorktree(true)
                 })
               }}
               style={({ pressed }) => ({
@@ -335,28 +492,23 @@ export function GitPrSheet({
               })}
             >
               <Icon
-                name={copied ? 'check' : 'copy'}
+                name={copiedWorktree ? 'check' : 'copy'}
                 size={13}
-                color={copied ? colors.ok : colors.ink2}
+                color={copiedWorktree ? colors.ok : colors.ink2}
               />
               <Text
                 style={{
                   fontSize: 12.5,
                   fontWeight: '500',
-                  color: copied ? colors.okInk : colors.ink2,
+                  color: copiedWorktree ? colors.okInk : colors.ink2,
                 }}
               >
-                {copied ? '已复制' : '复制'}
+                {copiedWorktree ? '已复制' : '复制'}
               </Text>
             </Pressable>
-          ) : null}
+          </View>
         </View>
-        {localNotes.length > 0 ? (
-          <Text style={{ fontSize: 13, lineHeight: 18, color: colors.ink3 }}>
-            {localNotes.join(' · ')}
-          </Text>
-        ) : null}
-      </View>
+      ) : null}
 
       {pr ? (
         <View

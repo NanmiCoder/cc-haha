@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import '@testing-library/jest-dom'
 import { describe, expect, it, vi } from 'vitest'
 import type { SessionGitPrStatus } from '@/api/sessions'
@@ -20,6 +20,8 @@ const t = (key: TranslationKey, params?: Record<string, string | number>) => {
   const dict: Partial<Record<TranslationKey, string>> = {
     'sidebar.gitPr.detailsTitle': 'Git & PR details',
     'sidebar.gitPr.copyBranch': 'Copy branch name',
+    'sidebar.gitPr.copyWorktreePath': 'Copy worktree path',
+    'sidebar.worktree': 'worktree',
     'common.copied': 'Copied',
     'sidebar.gitPr.refresh': 'Refresh Git & PR status',
     'sidebar.gitPr.ciFailed': 'CI failed',
@@ -235,5 +237,67 @@ describe('SidebarGitPrPopover', () => {
     fireEvent.scroll(screen.getByTestId('nested-scroller'))
     fireEvent.resize(window)
     expect(onDismiss).toHaveBeenCalledTimes(3)
+  })
+
+  it('displays uncommitted file and ahead commit counts for local branches inside the popover card', () => {
+    render(
+      <SidebarGitPrPopover
+        open
+        sessionTitle="Fix README Image Display Bug"
+        status={makeStatus({
+          branch: 'main',
+          defaultBranch: 'main',
+          isDefaultBranch: true,
+          dirtyFiles: 10,
+          ahead: 28,
+          state: 'branch_local',
+          pr: null,
+        })}
+        anchorRect={ANCHOR}
+        onDismiss={vi.fn()}
+        onRefresh={vi.fn()}
+        t={t}
+      />,
+    )
+
+    expect(screen.getByText('10 uncommitted')).toBeInTheDocument()
+    expect(screen.getByText('28 ahead')).toBeInTheDocument()
+    expect(screen.queryByTestId('sidebar-git-pr-popover-worktree')).not.toBeInTheDocument()
+  })
+
+  it('displays worktree metadata and path copy action inside the popover even for a clean default-branch worktree', async () => {
+    copyMock.mockClear()
+    const worktreePath = '/workspace/alpha/.claude/worktrees/desktop-main-65a5d856'
+    render(
+      <SidebarGitPrPopover
+        open
+        sessionTitle="Migrate AgentTeams Features"
+        status={makeStatus({
+          workDir: worktreePath,
+          branch: 'main',
+          defaultBranch: 'main',
+          isDefaultBranch: true,
+          dirtyFiles: 0,
+          ahead: 0,
+          state: 'default_clean',
+          pr: null,
+        })}
+        worktree={{
+          name: 'desktop-main-65a5d856',
+          path: worktreePath,
+        }}
+        anchorRect={ANCHOR}
+        onDismiss={vi.fn()}
+        onRefresh={vi.fn()}
+        t={t}
+      />,
+    )
+
+    const worktreeRow = screen.getByTestId('sidebar-git-pr-popover-worktree')
+    expect(worktreeRow).toHaveTextContent('worktree')
+    expect(worktreeRow).toHaveTextContent('desktop-main-65a5d856')
+    fireEvent.click(screen.getByRole('button', { name: 'Copy worktree path' }))
+    await waitFor(() => expect(copyMock).toHaveBeenCalledWith(worktreePath))
+    expect(await screen.findByRole('button', { name: 'Copied' })).toBeInTheDocument()
   })
 })

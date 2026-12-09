@@ -983,6 +983,7 @@ export const en = {
   'sidebar.gitPr.refresh': 'Refresh Git & PR status',
   'sidebar.gitPr.detailsTitle': 'Git & PR details',
   'sidebar.gitPr.copyBranch': 'Copy branch name',
+  'sidebar.gitPr.copyWorktreePath': 'Copy worktree path',
   'sidebar.gitPr.fixCiPrompt': 'PR #{number} ({url}) has failing CI checks ({checks}). Please inspect the failed check logs, fix the root cause, verify locally, and push the fix.',
   'sidebar.gitPr.resolveConflictPrompt': 'PR #{number} ({url}) has merge conflicts with {base}. Please sync with {base}, resolve the conflicts, verify locally, and push.',
   'sidebar.gitPr.addressReviewPrompt': 'PR #{number} ({url}) has requested changes from reviewers. Please inspect the review comments, apply the necessary fixes, verify locally, and push the update.',

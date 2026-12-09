@@ -69,6 +69,13 @@ export function isWorktreeSession(session: SessionListItem): boolean {
   return !isSameOrChildPath(session.workDir, session.projectRoot)
 }
 
+export function getSessionWorktreeName(session: SessionListItem): string | null {
+  if (!isWorktreeSession(session) || !session.workDir) return null
+  const match = session.workDir.match(/[\\/]\.claude[\\/]worktrees[\\/]([^\\/]+)/)
+  if (match?.[1]) return match[1]
+  return projectTitle(session.workDir)
+}
+
 /**
  * 任务行第二行显示的所属目录名。与 `groupByProject` 的组标题同一套口径：
  * 用户改过名就用改过的名字，否则取路径末段。

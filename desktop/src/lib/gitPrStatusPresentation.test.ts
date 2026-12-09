@@ -64,10 +64,22 @@ function makeBase(overrides: Partial<SessionGitPrStatus> = {}): SessionGitPrStat
 }
 
 describe('gitPrStatusPresentation', () => {
-  it('hides default_clean and non-git statuses', () => {
-    expect(shouldShowGitPrPill(makeBase({ state: 'default_clean', isDefaultBranch: true }))).toBe(false)
+  it('hides default_clean for regular sessions and non-git statuses, but keeps branch pill for clean worktrees', () => {
+    const defaultClean = makeBase({ state: 'default_clean', branch: 'main', isDefaultBranch: true })
+    expect(shouldShowGitPrPill(defaultClean)).toBe(false)
     expect(shouldShowGitPrPill(makeBase({ isGitRepo: false }))).toBe(false)
-    expect(formatGitPrPillPresentation(makeBase({ state: 'default_clean' }), t)).toBeNull()
+    expect(shouldShowGitPrPill(makeBase({ isGitRepo: false }), { isWorktree: true })).toBe(false)
+    expect(formatGitPrPillPresentation(defaultClean, t)).toBeNull()
+
+    expect(shouldShowGitPrPill(defaultClean, { isWorktree: true })).toBe(true)
+    expect(formatGitPrPillPresentation(defaultClean, t, { isWorktree: true })).toMatchObject({
+      tone: 'neutral',
+      icon: 'branch',
+      pillText: 'main',
+      monoPillText: true,
+      secondaryText: null,
+      statusLabel: 'Local branch',
+    })
   })
 
   it('formats all Option A states cleanly', () => {
@@ -78,6 +90,53 @@ describe('gitPrStatusPresentation', () => {
       icon: 'merge',
       pillText: 'Merged into main',
       secondaryText: 'Local',
+    })
+
+    expect(
+      formatGitPrPillPresentation(
+        makeBase({ state: 'branch_local', branch: 'main', isDefaultBranch: true, dirtyFiles: 10, ahead: 28 }),
+        t,
+      ),
+    ).toMatchObject({
+      tone: 'neutral',
+      icon: 'branch',
+      pillText: 'main',
+      monoPillText: true,
+      secondaryText: null,
+    })
+
+    expect(
+      formatGitPrPillPresentation(
+        makeBase({
+          state: 'pr_draft',
+          dirtyFiles: 3,
+          ahead: 2,
+          pr: {
+            number: 99,
+            url: 'https://github.com/org/repo/pull/99',
+            title: 'wip',
+            state: 'open',
+            isDraft: true,
+            baseBranch: 'main',
+            headBranch: 'feat/demo',
+            headSha: 'abc',
+            mergeable: 'MERGEABLE',
+            mergeStateStatus: 'DRAFT',
+            reviewDecision: null,
+            canMerge: false,
+            ciStatus: 'none',
+            checks: [],
+            checksSummary: { total: 0, passed: 0, failed: 0, pending: 0, failedNames: [] },
+            mergedAt: null,
+          },
+        }),
+        t,
+      ),
+    ).toMatchObject({
+      tone: 'draft',
+      icon: 'prDraft',
+      pillText: '#99 Draft',
+      secondaryText: null,
     })
 
     expect(

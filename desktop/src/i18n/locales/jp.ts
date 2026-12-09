@@ -984,6 +984,7 @@ export const jp: Record<TranslationKey, string> = {
   'sidebar.gitPr.refresh': 'Git / PR 状態を更新',
   'sidebar.gitPr.detailsTitle': 'ブランチと PR の詳細',
   'sidebar.gitPr.copyBranch': 'ブランチ名をコピー',
+  'sidebar.gitPr.copyWorktreePath': 'worktree パスをコピー',
   'sidebar.gitPr.fixCiPrompt': 'PR #{number} ({url}) の CI チェックが失敗しています（{checks}）。失敗ログを確認し、原因を修正・検証してプッシュしてください。',
   'sidebar.gitPr.resolveConflictPrompt': 'PR #{number} ({url}) は {base} と競合しています。{base} を取り込んで競合を解消し、検証してプッシュしてください。',
   'sidebar.gitPr.addressReviewPrompt': 'PR #{number} ({url}) にレビュー修正依頼があります。レビューコメントを確認して修正・ローカル検証を行い、プッシュしてください。',

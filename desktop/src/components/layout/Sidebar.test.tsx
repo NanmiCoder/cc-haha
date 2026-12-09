@@ -3125,7 +3125,9 @@ describe('Sidebar', () => {
 
     const runningRow = screen.getByRole('button', { name: /Running Worktree/ })
     expect(within(runningRow).getByLabelText('Session running')).toBeInTheDocument()
-    expect(within(runningRow).getByText('worktree')).toHaveClass('sr-only')
+    const runningWorktreeBadge = within(runningRow).getByTestId('sidebar-worktree-badge')
+    expect(runningWorktreeBadge).toHaveTextContent('worktree')
+    expect(within(runningWorktreeBadge).getByText('worktree')).not.toHaveClass('sr-only')
     expect(within(runningRow).getByText('5h ago')).toBeInTheDocument()
 
     const backgroundRunningRow = screen.getByRole('button', { name: /Background Running/ })
@@ -3510,7 +3512,9 @@ describe('Sidebar', () => {
     render(<Sidebar />)
 
     expect(within(screen.getByRole('button', { name: /Temp project/ })).queryByText('worktree')).not.toBeInTheDocument()
-    expect(within(screen.getByRole('button', { name: /Worktree run/ })).getByText('worktree')).toHaveClass('sr-only')
+    const worktreeBadge = within(screen.getByRole('button', { name: /Worktree run/ })).getByTestId('sidebar-worktree-badge')
+    expect(worktreeBadge).toHaveTextContent('worktree')
+    expect(within(worktreeBadge).getByText('worktree')).not.toHaveClass('sr-only')
   })
 
   it('keeps one unified extension market entry in desktop navigation', () => {
@@ -5223,6 +5227,52 @@ describe('Sidebar', () => {
         }
       } finally {
         prefillSpy.mockRestore()
+        useGitPrStatusStore.getState().clearStatuses()
+      }
+    })
+
+    it('shows worktree badge and forwards worktree details to the Git/PR popover for clean worktree sessions', () => {
+      const worktreeDir = '/workspace/alpha/.claude/worktrees/desktop-main-65a5d856'
+      const worktreeSession = {
+        ...makeSession('wt-clean', 'Clean worktree task', '/workspace/alpha', '2026-05-15T10:00:00.000Z'),
+        workDir: worktreeDir,
+      }
+      useSessionStore.setState({ sessions: [worktreeSession] })
+      useGitPrStatusStore.setState({
+        statusesBySessionId: {
+          'wt-clean': {
+            sessionId: 'wt-clean',
+            workDir: worktreeDir,
+            isGitRepo: true,
+            branch: 'main',
+            defaultBranch: 'main',
+            isDefaultBranch: true,
+            isDetachedHead: false,
+            headSha: 'abc123',
+            dirtyFiles: 0,
+            ahead: 0,
+            behind: 0,
+            mergedLocally: false,
+            repoFullName: 'NanmiCoder/cc-haha',
+            state: 'default_clean',
+            pr: null,
+            updatedAt: 1_000,
+            ghAvailable: true,
+          },
+        },
+      })
+
+      try {
+        render(<Sidebar />)
+        expect(screen.getByTestId('sidebar-worktree-badge')).toHaveTextContent('worktree')
+        expect(screen.getByTestId('sidebar-git-pr-pill')).toHaveTextContent('main')
+
+        fireEvent.click(screen.getByTestId('sidebar-git-pr-details-trigger'))
+        const popover = screen.getByTestId('sidebar-git-pr-popover')
+        const worktreeRow = within(popover).getByTestId('sidebar-git-pr-popover-worktree')
+        expect(worktreeRow).toHaveTextContent('worktree')
+        expect(worktreeRow).toHaveTextContent('desktop-main-65a5d856')
+      } finally {
         useGitPrStatusStore.getState().clearStatuses()
       }
     })

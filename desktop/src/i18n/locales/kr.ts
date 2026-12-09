@@ -986,6 +986,7 @@ export const kr: Record<TranslationKey, string> = {
   'sidebar.gitPr.refresh': 'Git 및 PR 상태 새로고침',
   'sidebar.gitPr.detailsTitle': '브랜치 및 PR 상세',
   'sidebar.gitPr.copyBranch': '브랜치 이름 복사',
+  'sidebar.gitPr.copyWorktreePath': 'worktree 경로 복사',
   'sidebar.gitPr.fixCiPrompt': 'PR #{number}({url})의 CI 체크가 실패했습니다({checks}). 실패 로그를 확인하고 원인을 수정·검증한 뒤 푸시해 주세요.',
   'sidebar.gitPr.resolveConflictPrompt': 'PR #{number}({url})에 {base}와의 병합 충돌이 있습니다. {base}와 동기화하고 충돌을 해결·검증한 뒤 푸시해 주세요.',
   'sidebar.gitPr.addressReviewPrompt': 'PR #{number}({url})에 리뷰 변경 요청이 있습니다. 리뷰 코멘트를 확인해 수정하고 로컬 검증 후 푸시해 주세요.',
