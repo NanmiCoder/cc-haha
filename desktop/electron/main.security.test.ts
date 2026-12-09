@@ -819,9 +819,12 @@ describe('Electron preview security boundary', () => {
     // registered channels from main.ts and require every local companion channel
     // to be guarded, with only read-only theme access explicitly exempt.
     const registered = new Set(
-      Array.from(mainSource.matchAll(/registerHandler\(ELECTRON_IPC_CHANNELS\.(\w+)/g), match => match[1])
+      Array.from(mainSource.matchAll(/registerHandler\(\s*ELECTRON_IPC_CHANNELS\.(\w+)/g), match => match[1])
         .filter((name): name is string => typeof name === 'string'),
     )
+    // Multi-line registrations must be captured too; a missing one would let a
+    // future companion channel slip past this test.
+    expect(registered.has('runtimeGetLocalAccessToken')).toBe(true)
     const allowedUnguarded = new Set(['usageWidgetGetTheme'])
     for (const name of registered) {
       const channel = ELECTRON_IPC_CHANNELS[name as keyof typeof ELECTRON_IPC_CHANNELS]
