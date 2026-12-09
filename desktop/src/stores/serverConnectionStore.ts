@@ -685,9 +685,18 @@ export const useServerConnectionStore = create<ServerConnectionStore>((set, get)
     if (get().switching) return false
     if (profileId === get().activeProfileId) return false
 
-    // Local is this window's environment to adopt, never another window's.
+    // Local is a window in its own right, never a rebind of this (possibly
+    // remote) window. Opening it boots/reuses the local sidecar and
+    // creates/focuses the local window; the host then restores that window as
+    // `mainWindow`, so profile management becomes reachable again. Unlike the
+    // profile-switch channel, `server-windows:open` is not main-window gated.
     if (profileId === LOCAL_SERVER_PROFILE_ID) {
-      return get().requestSwitchProfile(profileId)
+      try {
+        await host.serverWindows.open({ mode: 'local' })
+        return true
+      } catch {
+        return false
+      }
     }
 
     const windows = await host.serverWindows.list().catch(() => null)

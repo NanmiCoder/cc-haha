@@ -361,12 +361,21 @@ describe('useServerConnectionStore & remote workspace isolation', () => {
         status: 'switched' as const,
         window: { mode: 'remote', profileId: 'srv-ubuntu', serverUrl: 'https://code.example.com', visible: true, needsReconnect: false },
       })
+      // The host-level switch channel is main-window gated, so a remote window
+      // must never reach it. Local targets go through `serverWindows.open`.
+      const switchProfile = vi.fn().mockResolvedValue({
+        status: 'switched' as const,
+        state: switchedState,
+        serverUrl: 'https://code.example.com',
+        authToken: 'cch_srv_secret_admin_token',
+      })
       window.desktopHost = {
         ...browserHost,
         kind: 'electron',
         isDesktop: true,
         serverProfiles: {
           ...browserHost.serverProfiles,
+          switchProfile,
           getState: vi.fn().mockResolvedValue({
             ...switchedState,
             activeProfileId: 'local',
@@ -383,8 +392,34 @@ describe('useServerConnectionStore & remote workspace isolation', () => {
           onWindowsChanged: vi.fn().mockResolvedValue(() => {}),
         },
       } as DesktopHost
-      return { open, rebindOwnWindow, list, getOwnConnection, switchOwnConnection }
+      return { open, rebindOwnWindow, list, getOwnConnection, switchOwnConnection, switchProfile }
     }
+
+    it('opens the local window from a remote window instead of switching, and never uses the main-window switch channel', async () => {
+      const { open, switchProfile } = installWindowHost({ windows: [] })
+      // This window is bound to a remote profile, so `mainWindow` is null and
+      // the host-gated `serverProfiles.switchProfile` would throw on the real
+      // host. The window-level open path has no such gate.
+      useServerConnectionStore.setState({ activeProfileId: 'srv-ubuntu', activeMode: 'remote' })
+
+      const opened = await useServerConnectionStore.getState().requestOpenProfile('local')
+
+      expect(opened).toBe(true)
+      expect(open).toHaveBeenCalledWith({ mode: 'local' })
+      expect(switchProfile).not.toHaveBeenCalled()
+    })
+
+    it('reports failure when the local window cannot be opened', async () => {
+      const { open, switchProfile } = installWindowHost({ windows: [] })
+      open.mockRejectedValueOnce(new Error('local sidecar failed to start'))
+      useServerConnectionStore.setState({ activeProfileId: 'srv-ubuntu', activeMode: 'remote' })
+
+      const opened = await useServerConnectionStore.getState().requestOpenProfile('local')
+
+      expect(opened).toBe(false)
+      expect(open).toHaveBeenCalledWith({ mode: 'local' })
+      expect(switchProfile).not.toHaveBeenCalled()
+    })
 
     it('shows and focuses an existing window without asking or opening a duplicate', async () => {
       const { open, rebindOwnWindow } = installWindowHost({
