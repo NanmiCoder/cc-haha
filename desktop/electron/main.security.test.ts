@@ -778,7 +778,9 @@ describe('Electron preview security boundary', () => {
     expect(mainSource).toContain('isSenderAllowedForLocalCapability(guard, {')
 
     const expected = {
+      [ELECTRON_IPC_CHANNELS.clipboardReadText]: 'local-workspace',
       [ELECTRON_IPC_CHANNELS.shellOpenPath]: 'local-workspace',
+      [ELECTRON_IPC_CHANNELS.petsList]: 'local-workspace-or-pet',
       [ELECTRON_IPC_CHANNELS.petsCreateFromImage]: 'local-workspace',
       [ELECTRON_IPC_CHANNELS.petsCreateFromAtlas]: 'local-workspace',
       [ELECTRON_IPC_CHANNELS.petsPickSourceSheet]: 'local-workspace',
@@ -786,11 +788,23 @@ describe('Electron preview security boundary', () => {
       [ELECTRON_IPC_CHANNELS.petsOpenFolder]: 'local-workspace',
       [ELECTRON_IPC_CHANNELS.petsShow]: 'local-workspace',
       [ELECTRON_IPC_CHANNELS.petsHide]: 'local-workspace-or-pet',
+      [ELECTRON_IPC_CHANNELS.petsDragWindow]: 'local-workspace-or-pet',
+      [ELECTRON_IPC_CHANNELS.petsSetIgnoreMouseEvents]: 'local-workspace-or-pet',
+      [ELECTRON_IPC_CHANNELS.petsSetInteractiveRegions]: 'local-workspace-or-pet',
+      [ELECTRON_IPC_CHANNELS.petsFocusMainWindow]: 'local-workspace-or-pet',
       [ELECTRON_IPC_CHANNELS.petsShowContextMenu]: 'local-workspace-or-pet',
       [ELECTRON_IPC_CHANNELS.petsFocusSession]: 'local-workspace-or-pet',
       [ELECTRON_IPC_CHANNELS.usageWidgetShow]: 'local-workspace',
       [ELECTRON_IPC_CHANNELS.usageWidgetHide]: 'local-workspace-or-usage',
       [ELECTRON_IPC_CHANNELS.usageWidgetToggle]: 'local-workspace',
+      [ELECTRON_IPC_CHANNELS.usageWidgetSyncMenuBar]: 'local-workspace-or-usage',
+      [ELECTRON_IPC_CHANNELS.usageWidgetSetCompact]: 'local-workspace-or-usage',
+      [ELECTRON_IPC_CHANNELS.usageWidgetSetAlwaysOnTop]: 'local-workspace-or-usage',
+      [ELECTRON_IPC_CHANNELS.usageWidgetSnapToTop]: 'local-workspace-or-usage',
+      [ELECTRON_IPC_CHANNELS.usageWidgetDragWindow]: 'local-workspace-or-usage',
+      [ELECTRON_IPC_CHANNELS.usageWidgetFocusMainWindow]: 'local-workspace-or-usage',
+      [ELECTRON_IPC_CHANNELS.usageWidgetNotifyPreferencesChanged]: 'local-workspace-or-usage',
+      [ELECTRON_IPC_CHANNELS.usageWidgetOpenSettings]: 'local-workspace',
     } as const
 
     expect(LOCAL_CAPABILITY_GUARDS.size).toBe(Object.keys(expected).length)
@@ -800,8 +814,43 @@ describe('Electron preview security boundary', () => {
     }
   })
 
+  it('guards every registered pets and usage-widget channel so a new one cannot slip through', () => {
+    // The size assertion above locks the table, not the handler set. Derive the
+    // registered channels from main.ts and require every local companion channel
+    // to be guarded, with only read-only theme access explicitly exempt.
+    const registered = new Set(
+      Array.from(mainSource.matchAll(/registerHandler\(ELECTRON_IPC_CHANNELS\.(\w+)/g), match => match[1])
+        .filter((name): name is string => typeof name === 'string'),
+    )
+    const allowedUnguarded = new Set(['usageWidgetGetTheme'])
+    for (const name of registered) {
+      const channel = ELECTRON_IPC_CHANNELS[name as keyof typeof ELECTRON_IPC_CHANNELS]
+      if (typeof channel !== 'string') continue
+      const isCompanionChannel =
+        channel.startsWith('desktop:pets:') || channel.startsWith('desktop:usage-widget:')
+      if (!isCompanionChannel || allowedUnguarded.has(name)) continue
+      expect(
+        LOCAL_CAPABILITY_GUARDS.has(channel as ElectronIpcChannel),
+        `${name} (${channel}) must have an audience guard`,
+      ).toBe(true)
+    }
+    // Guard entries must point at channels that are actually registered.
+    const registeredChannels = new Set<string>(
+      Array.from(registered)
+        .map(name => ELECTRON_IPC_CHANNELS[name as keyof typeof ELECTRON_IPC_CHANNELS] as string | undefined)
+        .filter((channel): channel is string => typeof channel === 'string'),
+    )
+    for (const channel of LOCAL_CAPABILITY_GUARDS.keys()) {
+      expect(registeredChannels.has(channel), `${channel} is guarded but never registered`).toBe(true)
+    }
+    expect(LOCAL_CAPABILITY_GUARDS.has(ELECTRON_IPC_CHANNELS.clipboardReadText)).toBe(true)
+    expect(LOCAL_CAPABILITY_GUARDS.has(ELECTRON_IPC_CHANNELS.shellOpenPath)).toBe(true)
+  })
+
   it.each([
+    ['clipboardReadText', 'local-workspace'],
     ['shellOpenPath', 'local-workspace'],
+    ['petsList', 'local-workspace-or-pet'],
     ['petsCreateFromImage', 'local-workspace'],
     ['petsCreateFromAtlas', 'local-workspace'],
     ['petsPickSourceSheet', 'local-workspace'],
@@ -809,11 +858,23 @@ describe('Electron preview security boundary', () => {
     ['petsOpenFolder', 'local-workspace'],
     ['petsShow', 'local-workspace'],
     ['petsHide', 'local-workspace-or-pet'],
+    ['petsDragWindow', 'local-workspace-or-pet'],
+    ['petsSetIgnoreMouseEvents', 'local-workspace-or-pet'],
+    ['petsSetInteractiveRegions', 'local-workspace-or-pet'],
+    ['petsFocusMainWindow', 'local-workspace-or-pet'],
     ['petsShowContextMenu', 'local-workspace-or-pet'],
     ['petsFocusSession', 'local-workspace-or-pet'],
     ['usageWidgetShow', 'local-workspace'],
     ['usageWidgetHide', 'local-workspace-or-usage'],
     ['usageWidgetToggle', 'local-workspace'],
+    ['usageWidgetSyncMenuBar', 'local-workspace-or-usage'],
+    ['usageWidgetSetCompact', 'local-workspace-or-usage'],
+    ['usageWidgetSetAlwaysOnTop', 'local-workspace-or-usage'],
+    ['usageWidgetSnapToTop', 'local-workspace-or-usage'],
+    ['usageWidgetDragWindow', 'local-workspace-or-usage'],
+    ['usageWidgetFocusMainWindow', 'local-workspace-or-usage'],
+    ['usageWidgetNotifyPreferencesChanged', 'local-workspace-or-usage'],
+    ['usageWidgetOpenSettings', 'local-workspace'],
   ] as const)('allows %s only for its declared audience', (channelName, audience) => {
     const guard = LOCAL_CAPABILITY_GUARDS.get(
       ELECTRON_IPC_CHANNELS[channelName as keyof typeof ELECTRON_IPC_CHANNELS],
