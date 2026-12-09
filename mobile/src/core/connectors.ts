@@ -16,6 +16,8 @@ export type Connector = {
   transport?: string
   collection?: string
   pluginId?: string
+  source?: 'builtin' | 'custom' | 'plugin'
+  trustState?: 'trusted' | 'approval-required' | 'stale'
   status?: string
   connection?: string
   supported?: boolean
@@ -64,18 +66,31 @@ export function normalizeConnectors(value: unknown): Connector[] | null {
     const raw = entry as Record<string, unknown>
     const id = text(raw.id)
     if (!id) continue
+    const source =
+      raw.source === 'builtin' || raw.source === 'custom' || raw.source === 'plugin'
+        ? raw.source
+        : undefined
+    const trustState =
+      raw.trustState === 'trusted' ||
+      raw.trustState === 'approval-required' ||
+      raw.trustState === 'stale'
+        ? raw.trustState
+        : undefined
+    const isBuiltin = source !== 'custom' && source !== 'plugin'
     const operation =
       raw.operation && typeof raw.operation === 'object'
         ? { kind: text((raw.operation as Record<string, unknown>).kind), phase: text((raw.operation as Record<string, unknown>).phase) }
         : undefined
     connectors.push({
       id,
-      displayName: text(raw.displayName) ?? nativeNames[id]?.name,
-      description: text(raw.description) ?? nativeNames[id]?.description,
+      displayName: text(raw.displayName) ?? (isBuiltin ? nativeNames[id]?.name : undefined),
+      description: text(raw.description) ?? (isBuiltin ? nativeNames[id]?.description : undefined),
       category: text(raw.category),
       transport: text(raw.transport),
       collection: text(raw.collection),
       pluginId: text(raw.pluginId),
+      ...(source ? { source } : {}),
+      ...(trustState ? { trustState } : {}),
       status: text(raw.status),
       connection: text(raw.connection),
       supported: flag(raw.supported),
@@ -95,12 +110,26 @@ export const isServiceConnector = (connector: Connector) =>
 export const isVisibleConnector = (connector: Connector) =>
   connector.supported === true && isServiceConnector(connector) && isPluginIdVisible(connector.pluginId ?? '')
 
-/** 已安装、没有正在进行的操作、又没连上，而且是要授权或出错了。 */
+/** 自定义/插件连接器尚未通过信任审批或配置已变更待复核。 */
+export const connectorNeedsTrust = (connector: Connector) =>
+  connector.trustState === 'approval-required' || connector.trustState === 'stale'
+
+/** 已就绪的连接器：未处于待信任状态，且已连接（或自定义连接器已 ready/configured）。 */
+export const isConnectorReady = (connector: Connector) =>
+  !connectorNeedsTrust(connector) &&
+  (connector.connection === 'connected' ||
+    (connector.source === 'custom' &&
+      (connector.status === 'ready' || connector.status === 'configured')))
+
+/** 没有正在进行的操作，且需要信任确认，或已安装未连上且需授权/出错。 */
 export const connectorNeedsAttention = (connector: Connector) =>
-  !!connector.installed &&
   !connector.operation &&
-  connector.connection !== 'connected' &&
-  (connector.connection === 'needs-auth' || connector.status === 'needs-auth' || connector.status === 'error')
+  (connectorNeedsTrust(connector) ||
+    (!!connector.installed &&
+      connector.connection !== 'connected' &&
+      (connector.connection === 'needs-auth' ||
+        connector.status === 'needs-auth' ||
+        connector.status === 'error')))
 
 export type ConnectorSections = {
   connected: Connector[]
@@ -112,12 +141,19 @@ export type ConnectorSections = {
 
 export function connectorSections(connectors: Connector[]): ConnectorSections {
   const visible = connectors.filter(isVisibleConnector)
-  const connected = visible.filter((connector) => connector.connection === 'connected')
+  const connected = visible.filter(isConnectorReady)
   const attention = visible.filter(connectorNeedsAttention)
+  const taken = new Set([...connected, ...attention].map((connector) => connector.id))
   const byId = new Map(visible.map((connector) => [connector.id, connector]))
   const suggested = SUGGESTED_CONNECTOR_IDS.map((id) => byId.get(id))
-    .filter((connector): connector is Connector => !!connector && !connector.installed && !connector.operation)
+    .filter(
+      (connector): connector is Connector =>
+        !!connector &&
+        !connector.installed &&
+        !connector.operation &&
+        !taken.has(connector.id)
+    )
     .slice(0, SUGGESTED_CONNECTOR_LIMIT)
-  const shown = new Set([...connected, ...attention, ...suggested].map((connector) => connector.id))
+  const shown = new Set([...taken, ...suggested.map((connector) => connector.id)])
   return { connected, attention, suggested, rest: visible.filter((connector) => !shown.has(connector.id)) }
 }

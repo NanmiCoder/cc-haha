@@ -56,6 +56,13 @@ export type CreateSessionInput = {
   effortLevel?: string
   repository?: { branch?: string | null; worktree?: boolean }
 }
+export type SessionReference = { sessionId: string; title?: string }
+export type BrowserTakeover = {
+  takeoverId?: string
+  reason?: string
+  message?: string
+  url?: string
+}
 export type HistoryEntry = {
   id: string
   type: 'user' | 'assistant' | 'system' | 'tool_use' | 'tool_result'
@@ -65,6 +72,7 @@ export type HistoryEntry = {
   model?: string
   parentToolUseId?: string
   isSidechain?: boolean
+  sessionReferences?: SessionReference[]
 }
 export type HistoryPage = {
   messages: HistoryEntry[]
@@ -136,6 +144,8 @@ export type ChatItem = {
   teammateFrom?: string
   /** 工具结果里的图片（读取截图等）。 */
   images?: ToolImage[]
+  /** 用户消息显式引用的其他会话（@引用）。 */
+  sessionReferences?: SessionReference[]
 }
 /**
  * 工具结果里的一张图。电脑按引用给出地址，用到时才下载；
@@ -200,6 +210,12 @@ export type ChatState = {
   title?: string
   /** 电脑推来的团队方案变化（planId:revision:state）；变了就重新读取方案。 */
   teamPlanSignal?: string
+  /** 浏览器操作等待用户在电脑端接管（登录、验证码、支付等）。 */
+  browserTakeover?: BrowserTakeover | null
+  /** CLI 侧上报的会话运行态（session_state_changed），不写入消息流。 */
+  cliRunState?: 'running' | 'idle'
+  /** 需要以轻提示展示的系统通知（如 Antigravity 账号切换），不写入消息流。 */
+  systemNotice?: { id: number; text: string }
   nextId: number
   activeTextId?: string
   activeThinkingId?: string

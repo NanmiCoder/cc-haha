@@ -8,6 +8,7 @@ import { useAndroidUpdate } from '../state/AndroidUpdateContext'
 import { useDashboard } from '../state/DashboardContext'
 import { isH5, reconnectH5 } from '../state/h5'
 import { groupDashboard, type DashboardRow } from '../core/dashboard'
+import { useGitPrStatuses } from '../core/useGitPrStatuses'
 import { EmptyState, Icon, InlineError, Loading, ScreenView, useColors } from '../ui/kit'
 import { Logo } from '../ui/Logo'
 import { canStartTask, hostLink, projectsOf } from '../ui/home/homeModel'
@@ -46,7 +47,7 @@ export default function Home() {
   const insets = useSafeAreaInsets()
   const { ready, error: storageError } = useApp()
   const { viewModel: updateViewModel } = useAndroidUpdate()
-  const { host, error: credentialError, credentialIssue } = useConnection()
+  const { host, client, error: credentialError, credentialIssue } = useConnection()
   const { snapshot, loading, fresh, error, failure, refresh } = useDashboard()
   const [searching, setSearching] = useState(false)
   // 状态筛选、项目展开都只在内存里，并且跟着电脑走：换电脑后回到默认。
@@ -110,6 +111,22 @@ export default function Home() {
     })
   const disconnected = link === 'offline' || link === 'unauthorized'
   const canStart = canStartTask(link)
+  const visibleGitPrSessionIds = useMemo(() => {
+    if (disconnected || searching) return []
+    const ids: string[] = recent.map((row) => row.session.id)
+    for (const group of groups) {
+      if (!group.expanded || !group.expandable) continue
+      const limit = shown[group.key] ?? projectPage
+      for (const row of group.rows.slice(0, limit)) ids.push(row.session.id)
+    }
+    for (const row of loose) ids.push(row.session.id)
+    return ids
+  }, [disconnected, searching, recent, groups, shown, loose])
+  const gitPr = useGitPrStatuses(
+    disconnected || searching ? null : client,
+    host?.id ?? null,
+    visibleGitPrSessionIds,
+  )
 
   if (searching && host)
     return (
@@ -193,7 +210,14 @@ export default function Home() {
           }}
           refreshControl={
             host ? (
-              <RefreshControl refreshing={loading} onRefresh={refresh} tintColor={colors.ink3} />
+              <RefreshControl
+                refreshing={loading}
+                onRefresh={() => {
+                  void refresh()
+                  gitPr.refresh(true)
+                }}
+                tintColor={colors.ink3}
+              />
             ) : undefined
           }
         >
@@ -261,6 +285,7 @@ export default function Home() {
                       key={row.session.id}
                       row={row}
                       background={background[row.session.id]}
+                      gitPr={gitPr.statuses[row.session.id]}
                       onPress={() => open(row)}
                     />
                   ))}
@@ -283,6 +308,7 @@ export default function Home() {
                               <ProjectSessionRow
                                 key={row.session.id}
                                 row={row}
+                                gitPr={gitPr.statuses[row.session.id]}
                                 onPress={() => open(row)}
                               />
                             ))}
@@ -307,6 +333,7 @@ export default function Home() {
                           key={row.session.id}
                           row={row}
                           background={background[row.session.id]}
+                          gitPr={gitPr.statuses[row.session.id]}
                           onPress={() => open(row)}
                         />
                       ))}

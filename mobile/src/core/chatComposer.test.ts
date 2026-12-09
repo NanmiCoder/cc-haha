@@ -8,6 +8,8 @@ import {
   materialsFootnote,
   persistedMessageId,
   restoreFileReferences,
+  splitSessionReferenceContext,
+  stripComposerRequestEnvelopes,
   validateMessageSize,
   visibleMessageText,
   withSkill,
@@ -211,5 +213,43 @@ describe('composer materials copy', () => {
     expect(draftSkill(withSkill('', skill))).toBe('review')
     expect(draftSkill('先 /review 一下')).toBeNull()
     expect(draftSkill('/')).toBeNull()
+  })
+})
+
+describe('session reference envelopes and payloads', () => {
+  test('parses valid trailing <session_references> envelopes and leaves malformed/literal tags untouched', () => {
+    const wrapped =
+      'Compare with earlier run\n\n<session_references>\nReferenced sessions:\n[{"sessionId":"sess-a"},{"sessionId":"sess-b","title":"Auth Fix"}]\n</session_references>'
+    expect(splitSessionReferenceContext(wrapped)).toEqual({
+      content: 'Compare with earlier run',
+      sessionReferences: [{ sessionId: 'sess-a' }, { sessionId: 'sess-b', title: 'Auth Fix' }],
+    })
+    expect(visibleMessageText(wrapped)).toBe('Compare with earlier run')
+    expect(stripComposerRequestEnvelopes(wrapped)).toEqual({
+      content: 'Compare with earlier run',
+      team: false,
+      sessionReferences: [{ sessionId: 'sess-a' }, { sessionId: 'sess-b', title: 'Auth Fix' }],
+    })
+
+    const literal = 'Discuss <session_references>\nnot json\n</session_references>'
+    expect(splitSessionReferenceContext(literal)).toEqual({ content: literal, sessionReferences: [] })
+
+    const invalidArray =
+      'Hi\n\n<session_references>\nReferenced sessions:\n[{"sessionId":""}]\n</session_references>'
+    expect(splitSessionReferenceContext(invalidArray)).toEqual({
+      content: invalidArray,
+      sessionReferences: [],
+    })
+  })
+
+  test('buildComposerMessage forwards deduplicated sessionReferences as structured wire field', () => {
+    const msg = buildComposerMessage('Compare both', [], false, {
+      sessionReferences: [{ sessionId: 's1' }, { sessionId: 's2' }, { sessionId: 's1' }],
+    })
+    expect(msg).toEqual({
+      type: 'user_message',
+      content: 'Compare both',
+      sessionReferences: [{ sessionId: 's1' }, { sessionId: 's2' }],
+    })
   })
 })

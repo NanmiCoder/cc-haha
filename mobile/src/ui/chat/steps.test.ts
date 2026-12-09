@@ -14,8 +14,10 @@ import {
   groupIsOpen,
   isSubstantialReply,
   lineDiff,
+  liveCascadeSteps,
   outputTail,
   relativePath,
+  resolveWorkspaceFilePath,
   stepImages,
   summarizeActivity,
   toggleGroupOpen,
@@ -540,5 +542,48 @@ describe('Browser Use, Computer Use, and Antigravity tool presentation', () => {
   test('relativePath matches Windows drive letters case-insensitively', () => {
     expect(relativePath('c:/repo/src/app.ts', 'C:\\repo')).toBe('src/app.ts')
     expect(relativePath('C:\\repo\\src\\app.ts', 'c:/repo')).toBe('src/app.ts')
+  })
+
+  test('resolveWorkspaceFilePath expands ~/ against macOS, Linux, and Windows workDirs', () => {
+    expect(resolveWorkspaceFilePath('~/workspace/app/src/index.ts', '/Users/nanmi/workspace/app')).toBe('src/index.ts')
+    expect(resolveWorkspaceFilePath('~/other/secret.ts', '/Users/nanmi/workspace/app')).toBeNull()
+    expect(resolveWorkspaceFilePath('~/projects/app/README.md', '/home/dev/projects/app')).toBe('README.md')
+    expect(resolveWorkspaceFilePath('~/repo/a.ts', 'C:\\Users\\alice\\repo')).toBe('a.ts')
+    expect(resolveWorkspaceFilePath('~/repo/a.ts', '/tmp/repo')).toBeNull()
+    expect(resolveWorkspaceFilePath('./src/a.ts', '/Users/nanmi/workspace/app')).toBe('src/a.ts')
+  })
+
+  test('groupTail shows 进行中 when collapsed and running, and liveCascadeSteps selects prev + curr', () => {
+    expect(groupTail(['done', 'running'])).toBeNull()
+    expect(groupTail(['done', 'running'], { collapsedLive: true })).toEqual({ text: '进行中', tone: 'run' })
+    expect(groupTail(['waiting', 'running'], { collapsedLive: true })).toEqual({ text: '等你批准', tone: 'attn' })
+
+    const steps: ChatItem[] = [
+      tool('r1', 'Read', { file_path: '/repo/a.ts' }, { result: 'ok', pending: false }),
+      tool('r2', 'Edit', { file_path: '/repo/b.ts' }, { result: 'ok', pending: false }),
+      tool('b1', 'Bash', { command: 'bun test' }, { pending: true }),
+    ]
+    const stateMap = new Map<string, 'done' | 'running'>([
+      ['r1', 'done'],
+      ['r2', 'done'],
+      ['b1', 'running'],
+    ])
+    const snapshot = liveCascadeSteps(steps, (step) => stateMap.get(step.id) ?? 'done')
+    expect(snapshot?.prev?.id).toBe('r2')
+    expect(snapshot?.curr.id).toBe('b1')
+    expect(snapshot?.currState).toBe('running')
+  })
+
+  test('editCounts and editDiff support raw ACP replace_file_content and multi_replace_file_content inputs', () => {
+    expect(
+      editCounts({ TargetContent: 'a\nb', ReplacementContent: 'a\nc\nd' })
+    ).toEqual({ added: 2, removed: 1 })
+    const diff = editDiff({
+      ReplacementChunks: [
+        { TargetContent: 'one', ReplacementContent: 'two' },
+        { TargetContent: 'three', ReplacementContent: 'four' },
+      ],
+    })
+    expect(diff.filter((line) => line.kind === 'hunk')).toHaveLength(2)
   })
 })

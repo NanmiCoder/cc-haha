@@ -1,0 +1,370 @@
+import type { ApiClient } from './client'
+
+export type GitPrLifecycleState =
+  | 'default_clean'
+  | 'branch_local'
+  | 'branch_merged_local'
+  | 'pr_draft'
+  | 'pr_open_pending'
+  | 'pr_ci_failed'
+  | 'pr_open_conflict'
+  | 'pr_open_ready'
+  | 'pr_merged'
+  | 'pr_closed'
+
+export type GitPrCiStatus = 'failing' | 'pending' | 'passing' | 'none'
+
+export type GitPrCheckStatus =
+  | 'passing'
+  | 'failing'
+  | 'pending'
+  | 'skipped'
+  | 'neutral'
+  | 'unknown'
+
+export type GitPrCheckItem = {
+  name: string
+  status: GitPrCheckStatus
+  detailsUrl: string | null
+  workflow: string | null
+}
+
+export type GitPrCheckSummary = {
+  total: number
+  passed: number
+  failed: number
+  pending: number
+  failedNames: string[]
+}
+
+export type GitPrPullRequestInfo = {
+  number: number
+  url: string
+  title: string
+  state: 'open' | 'merged' | 'closed'
+  isDraft: boolean
+  baseBranch: string
+  headBranch: string
+  headSha: string | null
+  mergeable: 'MERGEABLE' | 'CONFLICTING' | 'UNKNOWN' | null
+  mergeStateStatus: string | null
+  reviewDecision: 'APPROVED' | 'CHANGES_REQUESTED' | 'REVIEW_REQUIRED' | null
+  canMerge: boolean
+  ciStatus: GitPrCiStatus
+  checks: GitPrCheckItem[]
+  checksSummary: GitPrCheckSummary
+  mergedAt: string | null
+}
+
+export type SessionGitPrStatus = {
+  sessionId: string
+  workDir: string
+  isGitRepo: boolean
+  branch: string | null
+  defaultBranch: string | null
+  isDefaultBranch: boolean
+  isDetachedHead: boolean
+  headSha: string | null
+  dirtyFiles: number
+  ahead: number
+  behind: number
+  mergedLocally: boolean
+  repoFullName: string | null
+  state: GitPrLifecycleState
+  pr: GitPrPullRequestInfo | null
+  updatedAt: number
+  ghAvailable: boolean
+}
+
+export type GitPrBadgeTone =
+  | 'neutral'
+  | 'draft'
+  | 'info'
+  | 'ok'
+  | 'attn'
+  | 'err'
+  | 'merged'
+  | 'closed'
+
+export type GitPrBadgeIcon =
+  | 'branch'
+  | 'pr'
+  | 'prDraft'
+  | 'prClosed'
+  | 'merge'
+  | 'ciRunning'
+  | 'ciFailed'
+  | 'conflict'
+
+export type GitPrBadgeModel = {
+  tone: GitPrBadgeTone
+  icon: GitPrBadgeIcon
+  label: string
+  statusLabel: string
+  detail: string | null
+  mono?: boolean
+  strikeThrough?: boolean
+}
+
+/** Matches server MAX_GIT_PR_STATUS_BATCH (50 IDs per request). */
+export const GIT_PR_BATCH_SIZE = 50
+
+export function isPrMergeConflict(
+  pr: GitPrPullRequestInfo | null | undefined,
+): boolean {
+  return Boolean(
+    pr && (pr.mergeable === 'CONFLICTING' || pr.mergeStateStatus === 'DIRTY'),
+  )
+}
+
+export function isPrChangesRequestedOnly(
+  pr: GitPrPullRequestInfo | null | undefined,
+): boolean {
+  return Boolean(
+    pr && pr.reviewDecision === 'CHANGES_REQUESTED' && !isPrMergeConflict(pr),
+  )
+}
+
+export function sanitizeExternalHttpUrl(
+  raw: string | null | undefined,
+): string | null {
+  if (!raw) return null
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null
+    return parsed.toString()
+  } catch {
+    return null
+  }
+}
+
+export async function fetchGitPrStatuses(
+  client: ApiClient,
+  sessionIds: readonly string[],
+  options?: { force?: boolean; signal?: AbortSignal },
+): Promise<Record<string, SessionGitPrStatus>> {
+  const unique: string[] = []
+  const seen = new Set<string>()
+  for (const raw of sessionIds) {
+    const id = raw.trim()
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    unique.push(id)
+  }
+  if (!unique.length) return {}
+
+  const merged: Record<string, SessionGitPrStatus> = {}
+  for (let offset = 0; offset < unique.length; offset += GIT_PR_BATCH_SIZE) {
+    if (options?.signal?.aborted) break
+    const chunk = unique.slice(offset, offset + GIT_PR_BATCH_SIZE)
+    const response = await client.post<{
+      statuses?: Record<string, SessionGitPrStatus>
+    }>(
+      '/api/sessions/git-pr-status',
+      {
+        sessionIds: chunk,
+        ...(options?.force ? { force: true } : {}),
+      },
+      options?.signal ? { signal: options.signal } : undefined,
+    )
+    if (response?.statuses && typeof response.statuses === 'object') {
+      Object.assign(merged, response.statuses)
+    }
+  }
+  return merged
+}
+
+export function formatGitPrBadge(
+  status: SessionGitPrStatus | null | undefined,
+): GitPrBadgeModel | null {
+  if (!status || !status.isGitRepo || status.state === 'default_clean') {
+    return null
+  }
+
+  const pr = status.pr
+  switch (status.state) {
+    case 'pr_ci_failed': {
+      const failCount = pr?.checksSummary.failed ?? 0
+      const statusLabel = failCount > 1 ? `CI 失败 (${failCount})` : 'CI 失败'
+      return {
+        tone: 'err',
+        icon: 'ciFailed',
+        label: pr ? `#${pr.number} · ${statusLabel}` : statusLabel,
+        statusLabel,
+        detail: null,
+      }
+    }
+
+    case 'pr_open_conflict': {
+      const isReviewOnly = isPrChangesRequestedOnly(pr)
+      const statusLabel = isReviewOnly ? '需修改' : '有冲突'
+      return {
+        tone: 'attn',
+        icon: 'conflict',
+        label: pr ? `#${pr.number} · ${statusLabel}` : statusLabel,
+        statusLabel,
+        detail: null,
+      }
+    }
+
+    case 'pr_open_pending': {
+      const total = pr?.checksSummary.total ?? 0
+      const passed = pr?.checksSummary.passed ?? 0
+      const statusLabel = total > 0 ? `CI ${passed}/${total}` : 'CI 运行中'
+      return {
+        tone: 'info',
+        icon: 'ciRunning',
+        label: pr ? `#${pr.number} · ${statusLabel}` : statusLabel,
+        statusLabel,
+        detail: null,
+      }
+    }
+
+    case 'pr_open_ready': {
+      if (pr?.canMerge) {
+        const statusLabel = '可合并'
+        return {
+          tone: 'ok',
+          icon: 'pr',
+          label: `#${pr.number} · ${statusLabel}`,
+          statusLabel,
+          detail: null,
+        }
+      }
+      if (pr?.reviewDecision === 'APPROVED') {
+        const statusLabel = '已批准'
+        return {
+          tone: 'ok',
+          icon: 'pr',
+          label: `#${pr.number} · ${statusLabel}`,
+          statusLabel,
+          detail: null,
+        }
+      }
+      if (pr?.ciStatus === 'passing') {
+        const statusLabel = 'CI 通过'
+        return {
+          tone: 'ok',
+          icon: 'pr',
+          label: `#${pr.number} · ${statusLabel}`,
+          statusLabel,
+          detail: null,
+        }
+      }
+      if (pr?.reviewDecision === 'REVIEW_REQUIRED') {
+        const statusLabel = '待评审'
+        return {
+          tone: 'info',
+          icon: 'pr',
+          label: `#${pr.number} · ${statusLabel}`,
+          statusLabel,
+          detail: null,
+        }
+      }
+      const statusLabel = '开启中'
+      return {
+        tone: 'neutral',
+        icon: 'pr',
+        label: pr ? `#${pr.number} · ${statusLabel}` : statusLabel,
+        statusLabel,
+        detail: null,
+      }
+    }
+
+    case 'pr_draft': {
+      const statusLabel = '草稿'
+      return {
+        tone: 'draft',
+        icon: 'prDraft',
+        label: pr ? `#${pr.number} ${statusLabel}` : statusLabel,
+        statusLabel,
+        detail: status.dirtyFiles > 0 ? `●${status.dirtyFiles}` : null,
+      }
+    }
+
+    case 'pr_merged': {
+      const statusLabel = '已合并'
+      return {
+        tone: 'merged',
+        icon: 'merge',
+        label: pr ? `#${pr.number} · ${statusLabel}` : statusLabel,
+        statusLabel,
+        detail: status.dirtyFiles === 0 ? '可归档' : null,
+      }
+    }
+
+    case 'branch_merged_local': {
+      const statusLabel = status.defaultBranch
+        ? `已合入 ${status.defaultBranch}`
+        : '已合并'
+      return {
+        tone: 'merged',
+        icon: 'merge',
+        label: statusLabel,
+        statusLabel,
+        detail: '本地',
+      }
+    }
+
+    case 'pr_closed': {
+      const statusLabel = '已关闭'
+      return {
+        tone: 'closed',
+        icon: 'prClosed',
+        label: pr ? `#${pr.number} · ${statusLabel}` : statusLabel,
+        statusLabel,
+        detail: null,
+        strikeThrough: true,
+      }
+    }
+
+    case 'branch_local': {
+      const marks: string[] = []
+      if (status.dirtyFiles > 0) marks.push(`●${status.dirtyFiles}`)
+      if (status.ahead > 0) marks.push(`↑${status.ahead}`)
+      return {
+        tone: 'neutral',
+        icon: 'branch',
+        label: status.branch || '本地分支',
+        statusLabel: '本地分支',
+        detail: marks.length > 0 ? marks.join(' ') : null,
+        mono: Boolean(status.branch),
+      }
+    }
+
+    default:
+      return null
+  }
+}
+
+export function buildFixCiPrompt(status: SessionGitPrStatus): string | null {
+  if (!status.pr || status.pr.state !== 'open' || status.pr.ciStatus !== 'failing') {
+    return null
+  }
+  const checks = status.pr.checksSummary.failedNames.join(', ') || 'CI 失败'
+  return `PR #${status.pr.number}（${status.pr.url}）的 CI 检查失败（${checks}）。请查看失败日志定位根因、完成修复并验证通过后推送。`
+}
+
+export function buildResolveConflictPrompt(
+  status: SessionGitPrStatus,
+): string | null {
+  if (!status.pr || status.pr.state !== 'open' || !isPrMergeConflict(status.pr)) {
+    return null
+  }
+  return `PR #${status.pr.number}（${status.pr.url}）与 ${status.pr.baseBranch} 存在合并冲突。请同步 ${status.pr.baseBranch}、解决冲突并验证通过后推送。`
+}
+
+export function buildAddressReviewPrompt(
+  status: SessionGitPrStatus,
+): string | null {
+  if (
+    !status.pr ||
+    status.pr.state !== 'open' ||
+    !isPrChangesRequestedOnly(status.pr)
+  ) {
+    return null
+  }
+  return `PR #${status.pr.number}（${status.pr.url}）收到了评审修改意见。请查看具体评审评论、完成修改并验证通过后推送。`
+}

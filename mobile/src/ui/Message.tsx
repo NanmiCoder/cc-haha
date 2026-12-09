@@ -582,6 +582,9 @@ export const Message = memo(function Message({
   const text = envelopes.content
   const team = envelopes.team
   const browser = envelopes.browserTarget
+  const sessionReferences = item.sessionReferences?.length
+    ? item.sessionReferences
+    : envelopes.sessionReferences
   const longPress = () => {
     const node = bubble.current
     if (!node || !onLongPress) return
@@ -599,7 +602,14 @@ export const Message = memo(function Message({
           style={{ maxWidth: 300 }}
         >
           <View ref={bubble} collapsable={false}>
-            <UserBubble item={item} text={text} team={team} browser={browser} selectable={inlineSelectable} />
+            <UserBubble
+              item={item}
+              text={text}
+              team={team}
+              browser={browser}
+              sessionReferences={sessionReferences}
+              selectable={inlineSelectable}
+            />
           </View>
         </Pressable>
         {item.pending ? (
@@ -635,16 +645,18 @@ export function UserBubble({
   text,
   team,
   browser,
+  sessionReferences,
   selectable = false,
 }: {
   item: ChatItem
   text: string
   team: boolean
   browser?: BrowserPreferredTarget
+  sessionReferences?: ChatItem['sessionReferences']
   selectable?: boolean
 }) {
   const colors = useColors()
-  const display = userMessageDisplay(text, team, browser)
+  const display = userMessageDisplay(text, team, browser, sessionReferences ?? item.sessionReferences)
   return (
     <View
       style={{
@@ -699,9 +711,11 @@ function MessageCapability({ capability }: { capability: UserMessageCapability }
               ? 'users'
               : capability.kind === 'browser'
                 ? 'globe'
-                : capability.kind === 'command'
-                  ? 'terminal'
-                  : 'layers'
+                : capability.kind === 'session'
+                  ? 'clock'
+                  : capability.kind === 'command'
+                    ? 'terminal'
+                    : 'layers'
           }
           size={13}
           color={colors.run}

@@ -336,3 +336,50 @@ test('finished activity props never carry command text regardless of the setting
   expect(JSON.stringify(finished)).not.toContain('secret')
   expect(finished.every((item) => item.props.detail === '')).toBe(true)
 })
+
+test('browser takeover waiting states render cleanly without fake allow/deny links', () => {
+  const byTool = taskActivityData(
+    host,
+    sessions,
+    [
+      {
+        id: 'one',
+        activityState: 'waiting',
+        requestId: 'tk-1',
+        toolName: 'BrowserTakeover',
+        preview: '请在电脑端登录账号',
+      },
+    ],
+    true,
+    100
+  )!
+  expect(byTool).toMatchObject({
+    status: 'waiting',
+    label: '浏览器等待接管',
+    detail: '请在电脑端登录账号',
+    actionLabel: '查看详情',
+  })
+  expect(byTool.allowUrl).toBeUndefined()
+  expect(byTool.denyUrl).toBeUndefined()
+
+  const byReason = taskActivityData(
+    host,
+    sessions,
+    [
+      {
+        id: 'one',
+        activityState: 'waiting',
+        waitingReason: 'browser_takeover',
+      } as unknown as Parameters<typeof taskActivityData>[2][number],
+    ],
+    true,
+    100
+  )!
+  expect(byReason).toMatchObject({
+    status: 'waiting',
+    label: '浏览器等待接管',
+    detail: '请在电脑端浏览器完成操作后继续',
+    actionLabel: '查看详情',
+  })
+  expect(byReason.allowUrl).toBeUndefined()
+})

@@ -9,9 +9,11 @@ import type {
 import {
   applyImageMetadata,
   attachmentOnlyPlaceholder,
+  normalizeSessionReferences,
   parseImageMetadata,
   restoreFileReferences,
   restoreImageReplay,
+  splitSessionReferenceContext,
 } from './chatComposer'
 import { reduceSubagents } from './subagentLive'
 import { pruneInactiveRunningWorkflows, reduceWorkflowRuns } from './workflows'
@@ -218,6 +220,18 @@ export function parseServerEvent(raw: unknown): ServerEvent | null {
         (v.leadSessionId === undefined || string(v.leadSessionId)) &&
         (v.incarnationId === undefined || string(v.incarnationId))
       break
+    case 'browser_use_takeover': {
+      const takeover = record(v.takeover)
+      valid =
+        !!takeover &&
+        ['pending', 'resumed', 'aborted'].includes(String(takeover.status)) &&
+        (takeover.takeoverId === undefined || string(takeover.takeoverId)) &&
+        (takeover.sessionId === undefined || string(takeover.sessionId)) &&
+        (takeover.reason === undefined || string(takeover.reason)) &&
+        (takeover.message === undefined || string(takeover.message)) &&
+        (takeover.url === undefined || string(takeover.url))
+      break
+    }
   }
   return valid ? (value as ServerEvent) : null
 }
@@ -337,7 +351,12 @@ export function normalizeHistory(
           else text.push(value)
         }
       }
-      const restored = restoreFileReferences(text.join('\n'))
+      const split = splitSessionReferenceContext(text.join('\n'))
+      const restored = restoreFileReferences(split.content)
+      const sessionReferences = normalizeSessionReferences([
+        ...(entry.sessionReferences ?? []),
+        ...split.sessionReferences,
+      ])
       items.push({
         id: `${entry.id}:0`,
         sourceMessageId: entry.id,
@@ -352,6 +371,7 @@ export function normalizeHistory(
           ...restored.attachments,
           ...applyImageMetadata(images, metadata),
         ],
+        ...(sessionReferences.length ? { sessionReferences } : {}),
       })
       continue
     }
@@ -385,7 +405,15 @@ export function normalizeHistory(
       const pushText = (text: string) => {
         if (role === 'user' && attachmentOnlyPlaceholder(text) &&
           blocks.some(block => record(block)?.type === 'image')) return
-        const restored = role === 'user' ? restoreFileReferences(text) : null
+        const split = role === 'user' ? splitSessionReferenceContext(text) : null
+        const restored = role === 'user' ? restoreFileReferences(split!.content) : null
+        const sessionReferences =
+          role === 'user'
+            ? normalizeSessionReferences([
+                ...(entry.sessionReferences ?? []),
+                ...(split?.sessionReferences ?? []),
+              ])
+            : []
         items.push({
           ...base,
           type: role,
@@ -393,6 +421,7 @@ export function normalizeHistory(
           ...(restored?.attachments.length
             ? { attachments: restored.attachments, editableText: undefined }
             : {}),
+          ...(sessionReferences.length ? { sessionReferences } : {}),
         })
       }
       if (string(content)) {
@@ -643,14 +672,17 @@ function permissionStatus(state: ChatState): ChatState['status'] {
 export function appendPendingUserMessage(
   state: ChatState,
   text: string,
-  attachments?: ChatItem['attachments']
+  attachments?: ChatItem['attachments'],
+  sessionReferences?: ChatItem['sessionReferences']
 ): ChatState {
+  const refs = normalizeSessionReferences(sessionReferences)
   return append(
     { ...clearActive(state), error: undefined },
     {
       type: 'user',
       text,
       ...(attachments?.length ? { attachments } : {}),
+      ...(refs.length ? { sessionReferences: refs } : {}),
       pending: true,
       delivery: 'pending',
       awaitingReplay: true,
@@ -868,7 +900,7 @@ function reduceChat(state: ChatState, event: ServerEvent): ChatState {
       }
       return existing
         ? updateItem(state, existing.id, patch)
-        : append(clearActive(state), {
+        : append(event.parentToolUseId ? state : clearActive(state), {
             type: 'tool',
             toolUseId: event.toolUseId,
             parentToolUseId: event.parentToolUseId,
@@ -934,13 +966,22 @@ function reduceChat(state: ChatState, event: ServerEvent): ChatState {
           turnActive: true,
           status: state.status === 'idle' ? ('thinking' as const) : state.status,
         }
-      const restored = restoreFileReferences(event.content)
+      const splitRefs = splitSessionReferenceContext(event.content)
+      const replaySessionRefs = normalizeSessionReferences([
+        ...(event.sessionReferences ?? []),
+        ...splitRefs.sessionReferences,
+      ])
+      const restored = restoreFileReferences(splitRefs.content)
       let matchedText = restored.text
       let metadata: { path?: string }[] = []
       const matched = state.items.find((item) => {
         // 回合先结束时 pending 会被清掉，但 awaitingReplay 还留着：回放晚到也要对回原消息。
         if (item.type !== 'user' || !(item.pending || item.awaitingReplay)) return false
-        if (item.text === event.content || item.text === restored.text) {
+        if (
+          item.text === event.content ||
+          item.text === splitRefs.content ||
+          item.text === restored.text
+        ) {
           matchedText = item.text
           return true
         }
@@ -967,6 +1008,12 @@ function reduceChat(state: ChatState, event: ServerEvent): ChatState {
         turnActive: true,
         status: state.status === 'idle' ? ('thinking' as const) : state.status,
       }
+      const mergedSessionRefs = matched
+        ? normalizeSessionReferences([
+            ...(matched.sessionReferences ?? []),
+            ...replaySessionRefs,
+          ])
+        : replaySessionRefs
       return matched
         ? updateItem(next, matched.id, {
             text:
@@ -978,6 +1025,7 @@ function reduceChat(state: ChatState, event: ServerEvent): ChatState {
               : restored.attachments.length
                 ? { attachments: restored.attachments }
                 : {}),
+            ...(mergedSessionRefs.length ? { sessionReferences: mergedSessionRefs } : {}),
             pending: false,
             delivery: 'confirmed',
             awaitingReplay: false,
@@ -986,6 +1034,7 @@ function reduceChat(state: ChatState, event: ServerEvent): ChatState {
             type: 'user',
             text: restored.text,
             ...(restored.attachments.length ? { attachments: restored.attachments } : {}),
+            ...(replaySessionRefs.length ? { sessionReferences: replaySessionRefs } : {}),
             delivery: 'confirmed',
           })
     }
@@ -1069,8 +1118,60 @@ function reduceChat(state: ChatState, event: ServerEvent): ChatState {
       const signal = `deleted:${event.teamName}:${event.incarnationId ?? event.createdAt ?? ''}`
       return signal === state.teamPlanSignal ? state : { ...state, teamPlanSignal: signal }
     }
+    case 'browser_use_takeover': {
+      const takeover = event.takeover
+      if (takeover.sessionId && takeover.sessionId !== state.sessionId) return state
+      if (takeover.status === 'pending') {
+        return {
+          ...state,
+          browserTakeover: {
+            ...(takeover.takeoverId ? { takeoverId: takeover.takeoverId } : {}),
+            ...(takeover.reason ? { reason: takeover.reason } : {}),
+            ...(takeover.message ? { message: takeover.message } : {}),
+            ...(takeover.url ? { url: takeover.url } : {}),
+          },
+        }
+      }
+      if (
+        state.browserTakeover &&
+        (!takeover.takeoverId ||
+          !state.browserTakeover.takeoverId ||
+          state.browserTakeover.takeoverId === takeover.takeoverId)
+      ) {
+        return { ...state, browserTakeover: null }
+      }
+      return state
+    }
     case 'system_notification': {
       const data = record(event.data)
+      if (event.subtype === 'antigravity_account_switched') {
+        const previousAccount =
+          string(data?.previousAccount) && data.previousAccount.trim()
+            ? data.previousAccount.trim()
+            : undefined
+        const currentAccount =
+          string(data?.currentAccount) && data.currentAccount.trim()
+            ? data.currentAccount.trim()
+            : undefined
+        const text =
+          previousAccount && currentAccount && previousAccount !== currentAccount
+            ? `已切换 Antigravity 账号（${previousAccount} → ${currentAccount}），当前会话已重连。`
+            : currentAccount
+              ? `已切换 Antigravity 账号至 ${currentAccount}，当前会话已重连。`
+              : '已切换 Antigravity 账号，当前会话已重连。'
+        return {
+          ...state,
+          nextId: state.nextId + 1,
+          systemNotice: { id: state.nextId, text },
+        }
+      }
+      if (event.subtype === 'session_state_changed') {
+        const runState = data?.state
+        if (runState === 'running' || runState === 'idle') {
+          return { ...state, cliRunState: runState }
+        }
+        return state
+      }
       const taskId = string(data?.task_id) ? data.task_id.trim() : ''
       let next = state
       if (taskId) {

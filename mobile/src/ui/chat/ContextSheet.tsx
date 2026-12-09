@@ -11,6 +11,7 @@ import {
   categoryRows,
   fetchContextInspection,
   formatCacheHit,
+  formatTtftMs,
   menuContextLine,
   usageRows,
   type ContextSnapshot,
@@ -108,12 +109,24 @@ function Section({ title, footnote, children }: { title: string; footnote?: stri
   )
 }
 
-function Row({ label, value, fill, first }: { label: string; value: string; fill?: number; first?: boolean }) {
+function Row({
+  label,
+  value,
+  secondary,
+  fill,
+  first,
+}: {
+  label: string
+  value: string
+  secondary?: string
+  fill?: number
+  first?: boolean
+}) {
   const colors = useColors()
   return (
     <View
       accessible
-      accessibilityLabel={`${label}，${value}`}
+      accessibilityLabel={[label, value, secondary].filter(Boolean).join('，')}
       style={{
         minHeight: 44,
         justifyContent: 'center',
@@ -127,7 +140,12 @@ function Row({ label, value, fill, first }: { label: string; value: string; fill
         <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontSize: 15, color: colors.ink }}>
           {label}
         </Text>
-        <Mono style={{ fontSize: 14, color: colors.ink2 }}>{value}</Mono>
+        <View style={{ alignItems: 'flex-end' }}>
+          <Mono style={{ fontSize: 14, color: colors.ink2 }}>{value}</Mono>
+          {secondary ? (
+            <Text style={{ fontSize: 11.5, lineHeight: 15, color: colors.ink3 }}>{secondary}</Text>
+          ) : null}
+        </View>
       </View>
       {fill !== undefined ? <Meter fill={fill} color={colors.faint} height={3} /> : null}
     </View>
@@ -173,11 +191,22 @@ export function ContextSheet({
   const turn = usageRows(usage)
   const sessionRows = [
     stats?.tokensPerSecond ? { key: 'speed', label: '生成速度', value: `${formatRate(stats.tokensPerSecond)} tok/s` } : null,
+    stats?.avgTtftMs !== null && stats?.avgTtftMs !== undefined
+      ? {
+          key: 'ttft',
+          label: '首字延迟',
+          value: formatTtftMs(stats.avgTtftMs),
+          secondary:
+            stats.ttftCount > 1 && stats.lastTtftMs !== null
+              ? `最近 ${formatTtftMs(stats.lastTtftMs)}`
+              : undefined,
+        }
+      : null,
     stats?.cacheHitRate !== null && stats?.cacheHitRate !== undefined
       ? { key: 'cache', label: '缓存命中', value: formatCacheHit(stats.cacheHitRate) }
       : null,
     stats?.cost ? { key: 'cost', label: '会话费用', value: stats.cost } : null,
-  ].filter((row): row is { key: string; label: string; value: string } => row !== null)
+  ].filter((row): row is { key: string; label: string; value: string; secondary?: string } => row !== null)
   const color = toneColor(summary.tone, colors)
   const hasData = summary.source !== null
   return (
@@ -256,7 +285,13 @@ export function ContextSheet({
         {sessionRows.length ? (
           <Section title="本会话">
             {sessionRows.map((row, index) => (
-              <Row key={row.key} label={row.label} value={row.value} first={index === 0} />
+              <Row
+                key={row.key}
+                label={row.label}
+                value={row.value}
+                secondary={row.secondary}
+                first={index === 0}
+              />
             ))}
           </Section>
         ) : null}

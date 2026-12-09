@@ -1,4 +1,8 @@
-import { serializeComposer, type ComposerReference } from '../../core/composerReferences'
+import {
+  serializeComposer,
+  sessionReferencesFromComposer,
+  type ComposerReference,
+} from '../../core/composerReferences'
 import { KeyboardViewport } from '../../ui/KeyboardViewport'
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from 'react'
 import * as ReactNative from 'react-native'
@@ -15,6 +19,7 @@ import { ChatRecovery } from '../../core/chatRecovery'
 import {
   buildComposerMessage,
   persistedMessageId,
+  splitSessionReferenceContext,
   validateMessageSize,
   visibleMessageText,
   type ComposerAttachment,
@@ -42,7 +47,14 @@ import {
   type BackgroundTask,
   type Checkpoint,
 } from '../../core/operations'
-import type { ChatItem, ChatState, ClientMessage, PermissionMode, Session } from '../../core/types'
+import type {
+  ChatItem,
+  ChatState,
+  ClientMessage,
+  PermissionMode,
+  Session,
+  SessionReference,
+} from '../../core/types'
 import { Approval } from '../../ui/Approval'
 import { teamLaunchNotice, teamPlanSurface, teamRuntime } from '../../core/teamPlan'
 import { useTeamPlan } from '../../ui/team/useTeamPlan'
@@ -55,6 +67,7 @@ import { RunSheet } from '../../ui/compose/RunSheet'
 import { nextChosenModel, runCapsule } from '../../ui/compose/runLogic'
 import { useBrowserUse } from '../../core/useBrowserUse'
 import { useComputerUse } from '../../core/useComputerUse'
+import { useSessionGitPrStatus } from '../../core/useGitPrStatuses'
 import { teamMembersAllStopped, useSessionActivity } from '../../core/sessionActivity'
 import { registerSessionSender } from '../../core/sessionSender'
 import { ActivityCapsule } from '../../ui/activity/ActivityCapsule'
@@ -64,11 +77,13 @@ import { useNow } from '../../ui/activity/useNow'
 import { toAgentIdRef } from '../../core/workflows'
 import { StatusCaption } from '../../ui/chat/StatusCaption'
 import { ContextMenuHeader, ContextSheet, useContextInspection } from '../../ui/chat/ContextSheet'
+import { GitPrBadge, GitPrSheet } from '../../ui/chat/GitPrSheet'
 import { contextSummary } from '../../ui/chat/contextUsage'
 import { turnOutputTokens } from '../../core/streamRate'
 import { currentStepLabel, pendingStepLabel } from '../../ui/chat/captionModel'
 import { elapsedLabel } from '../../core/dashboard'
 import { SessionChangesCard } from '../../ui/SessionChangesCard'
+import * as Kit from '../../ui/kit'
 import {
   ActionMenu,
   Button,
@@ -86,7 +101,13 @@ import {
   type ActionMenuItem,
 } from '../../ui/kit'
 import { errorText } from '../../ui/theme'
-import { buildChatRows, relativePath, toggleGroupOpen, visibleChatRows, type ChatRow } from '../../ui/chat/steps'
+import {
+  buildChatRows,
+  resolveWorkspaceFilePath,
+  toggleGroupOpen,
+  visibleChatRows,
+  type ChatRow,
+} from '../../ui/chat/steps'
 import { StepGroup, TurnFold, type StepContext, type StepUi } from '../../ui/chat/StepGroup'
 import { ChatMediaContext, ToolImageLoaderContext } from '../../ui/chat/toolImageContext'
 import { createToolImageLoader } from '../../core/toolImages'
@@ -142,6 +163,25 @@ const toggle = (set: ReadonlySet<string>, key: string) => {
   return next
 }
 
+function browserTakeoverTitle(reason?: string): string {
+  switch (reason) {
+    case 'login':
+      return '浏览器需要你在电脑端接管 · 需要登录'
+    case 'two_factor':
+      return '浏览器需要你在电脑端接管 · 需要二次验证'
+    case 'captcha':
+      return '浏览器需要你在电脑端接管 · 需要完成验证码'
+    case 'payment':
+      return '浏览器需要你在电脑端接管 · 需要确认支付'
+    case 'destructive':
+      return '浏览器需要你在电脑端接管 · 需要确认高风险操作'
+    case 'permission':
+      return '浏览器需要你在电脑端接管 · 需要授权'
+    default:
+      return '浏览器需要你在电脑端接管'
+  }
+}
+
 export default function Chat() {
   const { id, host, notificationAction, requestId } = useLocalSearchParams<{
     id: string
@@ -184,7 +224,7 @@ function ChatSession({
   const draftKey = `${hostId}:${id}`
   const [initialTask] = useState(() => peekPendingTask(hostId, id))
   const handoff = useRef<{
-    task: typeof initialTask
+    task: (NonNullable<typeof initialTask> & { sessionReferences?: SessionReference[] }) | undefined
     phase: 'initial' | 'config' | 'done' | 'failed'
     /** 编辑重发前输入框里没发出的内容，发送成功后还回去。 */
     restore?: {
@@ -236,7 +276,10 @@ function ChatSession({
   const [menuBusy, setMenuBusy] = useState<'edit' | 'fork' | null>(null)
   const [selectText, setSelectText] = useState('')
   const [editText, setEditText] = useState('')
+  const [editSessionRefs, setEditSessionRefs] = useState<SessionReference[]>([])
   const [rewindPreview, setRewindPreview] = useState<RewindPreview | null>(null)
+  const [gitPrOpen, setGitPrOpen] = useState(false)
+  const [gitPrRefresh, setGitPrRefresh] = useState(0)
   const [revision, setRevision] = useState(0)
   const [hasOlder, setHasOlder] = useState(false)
   const [loadingOlder, setLoadingOlder] = useState(false)
@@ -352,6 +395,8 @@ function ChatSession({
       next.activeToolId === previous.activeToolId &&
       next.permissions.length === previous.permissions.length &&
       next.computerUsePermissions.length === previous.computerUsePermissions.length &&
+      next.browserTakeover === previous.browserTakeover &&
+      next.systemNotice === previous.systemNotice &&
       next.error === previous.error
     const channel = new SessionTransport({
       client,
@@ -619,6 +664,28 @@ function ChatSession({
     const timer = setTimeout(() => setTeamToast(''), 2600)
     return () => clearTimeout(timer)
   }, [teamToast])
+  const [systemToast, setSystemToast] = useState('')
+  const seenSystemNoticeId = useRef<number | undefined>(undefined)
+  useEffect(() => {
+    const nextNotice = state.systemNotice
+    if (!nextNotice || nextNotice.id === seenSystemNoticeId.current) return
+    seenSystemNoticeId.current = nextNotice.id
+    setSystemToast(nextNotice.text)
+    const timer = setTimeout(() => {
+      setSystemToast((current) => (current === nextNotice.text ? '' : current))
+    }, 3200)
+    return () => clearTimeout(timer)
+  }, [state.systemNotice])
+  const prevTurnActive = useRef(state.turnActive)
+  useEffect(() => {
+    if (prevTurnActive.current && !state.turnActive) {
+      setGitPrRefresh((value) => value + 1)
+    }
+    prevTurnActive.current = state.turnActive
+  }, [state.turnActive])
+  const gitPr = useSessionGitPrStatus(client, hostId || null, id, {
+    refreshTrigger: gitPrRefresh,
+  })
   const teamLaunching =
     teamPlan.plan?.state === 'launching'
       ? (teamPlan.plan.approvedSnapshot?.members ?? teamPlan.plan.members).length
@@ -718,7 +785,14 @@ function ChatSession({
         }
         return
       }
-      const message = buildComposerMessage(value.task.content, value.task.attachments, false)
+      const taskSessionRefs = value.task.sessionReferences?.length
+        ? value.task.sessionReferences.map(({ sessionId }) => ({ sessionId }))
+        : value.task.references
+          ? sessionReferencesFromComposer(value.task.references)
+          : []
+      const message = buildComposerMessage(value.task.content, value.task.attachments, false, {
+        ...(taskSessionRefs.length ? { sessionReferences: taskSessionRefs } : {}),
+      })
       validateMessageSize(message, host?.auth ?? 'lan')
       value.phase = 'done'
       if (transport.current?.send(message)) {
@@ -907,11 +981,16 @@ function ChatSession({
   function submit(): boolean {
     if (workspaceMissing) return false
     try {
+      const sessionRefs = sessionReferencesFromComposer(references)
       const message = buildComposerMessage(
         serializeComposer(draft, isAntigravity ? [] : references),
         attachments,
         teamOn,
-        { antigravity: isAntigravity, browserUse: browserOn ? browser.preferredTarget : false }
+        {
+          antigravity: isAntigravity,
+          browserUse: browserOn ? browser.preferredTarget : false,
+          ...(sessionRefs.length ? { sessionReferences: sessionRefs } : {}),
+        }
       )
       validateMessageSize(message, host?.auth ?? 'lan')
       if (busy) {
@@ -1023,7 +1102,11 @@ function ChatSession({
         { targetUserMessageId, dryRun: true, mode: 'conversation' }
       )
       if (mounted.current) {
+        const preservedRefs = item.sessionReferences?.length
+          ? item.sessionReferences
+          : splitSessionReferenceContext(item.editableText ?? item.text).sessionReferences
         setRewindPreview(preview)
+        setEditSessionRefs(preservedRefs)
         setEditText(visibleMessageText(item.editableText ?? item.text))
         openPanel('edit')
       }
@@ -1048,12 +1131,17 @@ function ChatSession({
       if (!mounted.current) return
       // A new controller must hydrate the truncated transcript before this intentional resend.
       handoff.current = {
-        task: { content: editText.trim(), attachments: [] },
+        task: {
+          content: editText.trim(),
+          attachments: [],
+          ...(editSessionRefs.length ? { sessionReferences: editSessionRefs } : {}),
+        },
         phase: 'initial',
         ...(draft.trim() || attachments.length || references.length || team || browserUse
           ? { restore: { text: draft, attachments, references, team, browserUse } }
           : {}),
       }
+      setEditSessionRefs([])
       setReferences([])
       setDraft(editText.trim())
       setAttachments([])
@@ -1233,6 +1321,28 @@ function ChatSession({
     workspaceMissing ? (
       <Callout key="workspace" tone="error">
         这段会话的工作目录已经不可用。请在电脑上恢复目录后继续。
+      </Callout>
+    ) : null,
+    state.browserTakeover ? (
+      <Callout key="browser-takeover" tone="attention">
+        <View style={{ gap: 4 }}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+            {Kit.Icon ? <Kit.Icon name="globe" size={14} color={colors.attn} strokeWidth={2} /> : null}
+            <Text style={{ flex: 1, fontSize: 13.5, lineHeight: 19, fontWeight: '600', color: colors.attnInk }}>
+              {browserTakeoverTitle(state.browserTakeover.reason)}
+            </Text>
+          </View>
+          {state.browserTakeover.message ? (
+            <Text selectable style={{ fontSize: 13, lineHeight: 19, color: colors.attnInk }}>
+              {state.browserTakeover.message}
+            </Text>
+          ) : null}
+          {state.browserTakeover.url ? (
+            <Mono numberOfLines={1} ellipsizeMode="middle" style={{ fontSize: 12, lineHeight: 17, color: colors.ink3 }}>
+              {state.browserTakeover.url}
+            </Mono>
+          ) : null}
+        </View>
       </Callout>
     ) : null,
     error ? <InlineError key="error" text={error} /> : null,
@@ -1442,13 +1552,8 @@ function ChatSession({
     (targetPath: string) => {
       const trimmed = targetPath.trim()
       if (!trimmed) return
-      const isAbsolute = /^(?:~\/|\/|[A-Za-z]:[\\/])/.test(trimmed)
-      if (!isAbsolute) {
-        router.push({ pathname: '/file', params: { id, host: hostId, path: trimmed.replace(/^\.\//, '') } })
-        return
-      }
-      const rel = relativePath(trimmed, session?.workDir)
-      if (rel !== trimmed && !rel.startsWith('/') && !/^[A-Za-z]:[\\/]/.test(rel)) {
+      const rel = resolveWorkspaceFilePath(trimmed, session?.workDir)
+      if (rel) {
         router.push({ pathname: '/file', params: { id, host: hostId, path: rel } })
         return
       }
@@ -1457,6 +1562,10 @@ function ChatSession({
     [hostId, id, session?.workDir]
   )
   const openWebUrl = useCallback((url: string) => {
+    if (Platform.OS === 'web' && /^mailto:/i.test(url)) {
+      if (typeof window !== 'undefined') window.location.href = url
+      return
+    }
     const linking = ReactNative.Linking
     if (!linking?.openURL) {
       showNotice('无法打开此链接。', true)
@@ -1470,6 +1579,22 @@ function ChatSession({
     () => ({ sessionId: id, workDir: session?.workDir, onOpenFile: openLinkedFile, onOpenUrl: openWebUrl }),
     [id, openLinkedFile, openWebUrl, session?.workDir]
   )
+  const subtitleText = connectionNotice.label
+    ? connectionLabels[connection]
+    : sessionSubtitle(session, branch) || host?.name
+  const navSubtitle =
+    !connectionNotice.label && gitPr.status ? (
+      <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, maxWidth: '100%' }}>
+        {subtitleText ? (
+          <Text numberOfLines={1} style={{ flexShrink: 1, fontSize: 12, lineHeight: 16, color: colors.ink3 }}>
+            {subtitleText}
+          </Text>
+        ) : null}
+        <GitPrBadge status={gitPr.status} onPress={() => setGitPrOpen(true)} compact />
+      </View>
+    ) : (
+      subtitleText
+    )
 
   return (
     <ToolImageLoaderContext.Provider value={toolImages}>
@@ -1479,7 +1604,7 @@ function ChatSession({
         floating
         back
         title={title}
-        subtitle={connectionNotice.label ? connectionLabels[connection] : sessionSubtitle(session, branch) || host?.name}
+        subtitle={navSubtitle}
         right={
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
             <ActivityCapsule
@@ -1500,7 +1625,7 @@ function ChatSession({
           </View>
         }
       />
-      <Toast text={teamToast} top={menuTop + 8} />
+      <Toast text={teamToast || systemToast} top={menuTop + 8} />
       <KeyboardViewport style={{ flex: 1 }}>
         <View style={{ flex: 1 }}>
           <FlatList
@@ -1751,6 +1876,16 @@ function ChatSession({
             />
           </>
         }
+      />
+      <GitPrSheet
+        visible={gitPrOpen}
+        onClose={() => setGitPrOpen(false)}
+        status={gitPr.status}
+        onOpenUrl={openWebUrl}
+        onQuickPrompt={(prompt) => {
+          setDraft(prompt)
+          drafts.set(draftKey, prompt)
+        }}
       />
       <ContextSheet
         visible={panel === 'context'}

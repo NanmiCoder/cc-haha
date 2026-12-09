@@ -1,7 +1,10 @@
 import { describe, expect, test } from 'bun:test'
 import {
   SUGGESTED_CONNECTOR_IDS,
+  connectorNeedsAttention,
+  connectorNeedsTrust,
   connectorSections,
+  isConnectorReady,
   isPluginIdVisible,
   normalizeConnectors,
   type Connector,
@@ -36,6 +39,25 @@ describe('normalizeConnectors', () => {
     ].map((value) => expect.objectContaining(value)))
     expect(JSON.stringify(result)).not.toContain('secret')
     expect(result![1]!.supported).toBeUndefined()
+  })
+
+  test('preserves valid source and trustState and ignores invalid values', () => {
+    const result = normalizeConnectors({
+      items: [
+        { id: 'my-mcp', displayName: 'My MCP', source: 'custom', trustState: 'approval-required', supported: true },
+        { id: 'ext-plugin', source: 'plugin', trustState: 'stale', supported: true },
+        { id: 'github', source: 'builtin', trustState: 'trusted', supported: true },
+        { id: 'feishu', source: 'custom', supported: true },
+        { id: 'bad', source: 'unknown', trustState: 'bogus', supported: true },
+      ],
+    })!
+    expect(result[0]).toMatchObject({ id: 'my-mcp', source: 'custom', trustState: 'approval-required' })
+    expect(result[1]).toMatchObject({ id: 'ext-plugin', source: 'plugin', trustState: 'stale' })
+    expect(result[2]).toMatchObject({ id: 'github', source: 'builtin', trustState: 'trusted' })
+    // Custom connector with same id as a native builtin does not inherit builtin Chinese fallback.
+    expect(result[3]?.displayName).toBeUndefined()
+    expect(result[4]?.source).toBeUndefined()
+    expect(result[4]?.trustState).toBeUndefined()
   })
 
   test('anything that is not an items list means the desktop has no usable connector API', () => {
@@ -98,6 +120,67 @@ describe('connectorSections', () => {
 
   test('an empty catalog has no sections', () => {
     expect(connectorSections([])).toEqual({ connected: [], attention: [], suggested: [], rest: [] })
+  })
+
+  test('custom connectors honor source ready/configured and trustState approval-required/stale', () => {
+    const customReady = make('custom-ready', {
+      source: 'custom',
+      trustState: 'trusted',
+      installed: true,
+      connection: 'disconnected',
+      status: 'ready',
+    })
+    const customConfigured = make('custom-configured', {
+      source: 'custom',
+      installed: true,
+      connection: 'disconnected',
+      status: 'configured',
+    })
+    const needsApproval = make('github', {
+      source: 'custom',
+      trustState: 'approval-required',
+      installed: false,
+      connection: 'connected',
+      status: 'ready',
+    })
+    const staleTrust = make('plugin-stale', {
+      source: 'plugin',
+      trustState: 'stale',
+      installed: true,
+      connection: 'connected',
+      status: 'ready',
+    })
+    const busyTrust = make('busy-trust', {
+      source: 'custom',
+      trustState: 'approval-required',
+      installed: true,
+      operation: { kind: 'approve' },
+    })
+
+    expect(connectorNeedsTrust(needsApproval)).toBe(true)
+    expect(connectorNeedsTrust(staleTrust)).toBe(true)
+    expect(connectorNeedsTrust(customReady)).toBe(false)
+    expect(isConnectorReady(customReady)).toBe(true)
+    expect(isConnectorReady(customConfigured)).toBe(true)
+    expect(isConnectorReady(needsApproval)).toBe(false)
+    expect(isConnectorReady(staleTrust)).toBe(false)
+    expect(connectorNeedsAttention(needsApproval)).toBe(true)
+    expect(connectorNeedsAttention(staleTrust)).toBe(true)
+    expect(connectorNeedsAttention(busyTrust)).toBe(false)
+
+    const sections = connectorSections([
+      customReady,
+      customConfigured,
+      needsApproval,
+      staleTrust,
+      busyTrust,
+      make('notion'),
+    ])
+    expect(ids(sections.connected)).toEqual(['custom-ready', 'custom-configured'])
+    expect(ids(sections.attention)).toEqual(['github', 'plugin-stale'])
+    // 'github' is already in attention so suggested skips it even with installed: false.
+    expect(ids(sections.suggested)).toEqual(['notion'])
+    expect(ids(sections.rest)).toEqual(['busy-trust'])
   })
 })
 

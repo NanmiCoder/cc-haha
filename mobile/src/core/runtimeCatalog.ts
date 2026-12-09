@@ -58,6 +58,13 @@ export type AntigravityModel = {
   defaultReasoningEffort?: string
 }
 
+export type AntigravityAccountInfo = {
+  email?: string
+  name?: string
+  authMethod?: string
+  fingerprint?: string
+}
+
 export type AntigravityStatus = {
   id: typeof ANTIGRAVITY_PROVIDER_ID
   kind: 'acp'
@@ -67,6 +74,7 @@ export type AntigravityStatus = {
   currentEffortLevel?: string
   version?: string
   tier?: { id?: string; name?: string }
+  account?: AntigravityAccountInfo
   error?: string
 }
 
@@ -185,6 +193,26 @@ export function parseAntigravityStatus(raw: unknown): AntigravityStatus | null {
             : {}),
         }
       : undefined
+  const rawAccount =
+    value.account && typeof value.account === 'object' && !Array.isArray(value.account)
+      ? (value.account as Record<string, unknown>)
+      : null
+  const account: AntigravityAccountInfo | undefined = rawAccount
+    ? {
+        ...(typeof rawAccount.email === 'string' && rawAccount.email.trim()
+          ? { email: rawAccount.email.trim() }
+          : {}),
+        ...(typeof rawAccount.name === 'string' && rawAccount.name.trim()
+          ? { name: rawAccount.name.trim() }
+          : {}),
+        ...(typeof rawAccount.authMethod === 'string' && rawAccount.authMethod.trim()
+          ? { authMethod: rawAccount.authMethod.trim() }
+          : {}),
+        ...(typeof rawAccount.fingerprint === 'string' && rawAccount.fingerprint.trim()
+          ? { fingerprint: rawAccount.fingerprint.trim() }
+          : {}),
+      }
+    : undefined
   return {
     id: ANTIGRAVITY_PROVIDER_ID,
     kind: 'acp',
@@ -201,6 +229,9 @@ export function parseAntigravityStatus(raw: unknown): AntigravityStatus | null {
       ? { version: value.version.trim() }
       : {}),
     ...(tier && (tier.id || tier.name) ? { tier } : {}),
+    ...(account && (account.email || account.name || account.authMethod || account.fingerprint)
+      ? { account }
+      : {}),
     ...(typeof value.error === 'string' && value.error.trim()
       ? { error: value.error.trim() }
       : {}),
@@ -272,6 +303,18 @@ export function antigravityStatusLabel(
   }
 }
 
+export function antigravityAccountLabel(
+  status: AntigravityStatus | null | undefined
+): string | null {
+  if (!status || status.status !== 'ready' || !status.account) return null
+  const { email, name, authMethod, fingerprint } = status.account
+  if (email?.trim()) return email.trim()
+  if (name?.trim()) return name.trim()
+  if (authMethod === 'adc') return 'ADC'
+  if (fingerprint?.trim()) return `#${fingerprint.trim()}`
+  return null
+}
+
 export function antigravitySourceDetail(
   antigravity: AntigravityStatus | null | undefined
 ): string | undefined {
@@ -280,7 +323,11 @@ export function antigravitySourceDetail(
   if (antigravity.status === 'error') return '状态待确认'
   if (antigravity.status === 'unchecked') return '待检测模型'
   return (
-    [antigravity.tier?.name, antigravity.version ? `v${antigravity.version}` : '']
+    [
+      antigravityAccountLabel(antigravity),
+      antigravity.tier?.name,
+      antigravity.version ? `v${antigravity.version}` : '',
+    ]
       .filter(Boolean)
       .join(' · ') || '本地 Agent 引擎'
   )
@@ -375,10 +422,12 @@ export function withAntigravityStatus(
 
 export async function discoverAntigravity(
   client: ApiClient,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  options?: { force?: boolean }
 ): Promise<AntigravityStatus | null> {
+  const query = options?.force ? '?force=1' : ''
   const response = await client.post<{ antigravity?: unknown }>(
-    `/api/providers/${ANTIGRAVITY_PROVIDER_ID}/discover`,
+    `/api/providers/${ANTIGRAVITY_PROVIDER_ID}/discover${query}`,
     {},
     {
       ...(signal ? { signal } : {}),

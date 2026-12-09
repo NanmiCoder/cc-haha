@@ -297,13 +297,50 @@ export function toggleGroupOpen<T extends GroupDisclosure>(ui: T, key: string, l
 /** done = 有结果；missing = 这一轮已经结束却没拿到结果（例如被停止）。 */
 export type StepState = 'running' | 'waiting' | 'background' | 'error' | 'done' | 'missing'
 
-/** 摘要行尾的状态：等批准 > 失败 > 后台进行中，颜色之外有文字。 */
-export function groupTail(states: readonly StepState[]): { text: string; tone: 'attn' | 'err' | 'run' } | null {
+/** 摘要行尾的状态：等批准 > 失败 > 后台进行中 > 进行中（收起运行中时），颜色之外有文字。 */
+export function groupTail(
+  states: readonly StepState[],
+  options?: { collapsedLive?: boolean }
+): { text: string; tone: 'attn' | 'err' | 'run' } | null {
   if (states.includes('waiting')) return { text: '等你批准', tone: 'attn' }
   const failed = states.filter((state) => state === 'error').length
   if (failed) return { text: failed === 1 ? '失败' : `${failed} 项失败`, tone: 'err' }
   if (states.includes('background')) return { text: '后台进行中', tone: 'run' }
+  if (options?.collapsedLive && states.includes('running')) return { text: '进行中', tone: 'run' }
   return null
+}
+
+export type LiveCascadeSnapshot = {
+  prev: ChatItem | null
+  curr: ChatItem
+  currState: StepState
+}
+
+/** 收起中的运行步骤组：取出最近已完成的一步（淡显）与当前正在跑的一步（高亮）。 */
+export function liveCascadeSteps(
+  steps: readonly ChatItem[],
+  stateOf: (step: ChatItem) => StepState
+): LiveCascadeSnapshot | null {
+  if (!steps.length) return null
+  let currIndex = -1
+  for (let index = steps.length - 1; index >= 0; index--) {
+    const state = stateOf(steps[index]!)
+    if (state === 'running' || state === 'waiting') {
+      currIndex = index
+      break
+    }
+  }
+  if (currIndex < 0) currIndex = steps.length - 1
+  const curr = steps[currIndex]!
+  let prev: ChatItem | null = null
+  for (let index = currIndex - 1; index >= 0; index--) {
+    const state = stateOf(steps[index]!)
+    if (state === 'done' || state === 'error') {
+      prev = steps[index]!
+      break
+    }
+  }
+  return { prev, curr, currState: stateOf(curr) }
 }
 
 /** 时长文案：45 秒 / 3 分 12 秒 / 1 小时 2 分；不到 1 秒返回空。 */
@@ -497,6 +534,30 @@ export function relativePath(path: string, workDir?: string | null) {
   }
   if (target.startsWith(`${base}/`)) return target.slice(base.length + 1)
   return path
+}
+
+/**
+ * 从会话工作目录推断本机用户主目录前缀（`/Users/<name>`、`/home/<name>` 或 Windows `C:/Users/<name>`），
+ * 把 `~/...` 展开后再做工作区相对路径判定，避免工作区内的 `~/...` 路径被误判为「在工作区外」。
+ */
+export function resolveWorkspaceFilePath(targetPath: string, workDir?: string | null): string | null {
+  const trimmed = targetPath.trim()
+  if (!trimmed) return null
+  const isAbsolute = /^(?:~\/|\/|[A-Za-z]:[\\/])/.test(trimmed)
+  if (!isAbsolute) return trimmed.replace(/^\.\//, '')
+  if (!workDir) return null
+  let candidate = trimmed
+  if (trimmed.startsWith('~/')) {
+    const normalizedWorkDir = workDir.replace(/\\/g, '/')
+    const homeMatch = /^(?:\/(?:Users|home)\/[^/]+|[A-Za-z]:\/Users\/[^/]+)/i.exec(normalizedWorkDir)
+    if (!homeMatch) return null
+    candidate = `${homeMatch[0]}/${trimmed.slice(2)}`
+  }
+  const rel = relativePath(candidate, workDir)
+  if (rel !== candidate && !rel.startsWith('/') && !/^[A-Za-z]:[\\/]/.test(rel)) {
+    return rel
+  }
+  return null
 }
 
 const firstLine = (value: string) => value.trim().split('\n')[0] ?? ''
@@ -750,7 +811,13 @@ export function describeStep(item: ChatItem, workDir?: string | null): StepLabel
 
 function editEntries(input: Record<string, unknown> | null): Record<string, unknown>[] {
   if (!input) return []
-  const list = Array.isArray(input.edits) ? input.edits : Array.isArray(input.Edits) ? input.Edits : null
+  const list = Array.isArray(input.edits)
+    ? input.edits
+    : Array.isArray(input.Edits)
+      ? input.Edits
+      : Array.isArray(input.ReplacementChunks)
+        ? input.ReplacementChunks
+        : null
   if (list) return list.map(record).filter((edit) => edit !== null)
   return [input]
 }
@@ -762,8 +829,8 @@ export function editCounts(input: Record<string, unknown> | null) {
   let removed = 0
   let counted = false
   for (const edit of edits) {
-    const before = str(edit.old_string) ?? str(edit.Target)
-    const after = str(edit.new_string) ?? str(edit.Replacement)
+    const before = str(edit.old_string) ?? str(edit.Target) ?? str(edit.TargetContent)
+    const after = str(edit.new_string) ?? str(edit.Replacement) ?? str(edit.ReplacementContent)
     if (before === undefined || after === undefined) continue
     counted = true
     for (const line of lineDiff(before, after)) {
@@ -834,8 +901,8 @@ export function editDiff(input: Record<string, unknown> | null): DiffLine[] {
   const edits = editEntries(input)
   const lines: DiffLine[] = []
   edits.forEach((edit, index) => {
-    const before = str(edit.old_string) ?? str(edit.Target)
-    const after = str(edit.new_string) ?? str(edit.Replacement)
+    const before = str(edit.old_string) ?? str(edit.Target) ?? str(edit.TargetContent)
+    const after = str(edit.new_string) ?? str(edit.Replacement) ?? str(edit.ReplacementContent)
     if (before === undefined || after === undefined) return
     if (edits.length > 1) lines.push({ text: `第 ${index + 1} 处`, kind: 'hunk' })
     lines.push(...lineDiff(before, after))

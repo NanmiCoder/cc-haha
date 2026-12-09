@@ -9,9 +9,12 @@ import {
   type PromptOptimizeState,
 } from './promptOptimize'
 import {
+  cancelOptimizeDraftPrompt,
   cancelOptimizePrompt,
+  optimizeDraftPrompt,
   optimizePrompt,
   PROMPT_OPTIMIZE_TIMEOUT_MS,
+  type DraftPromptOptimizeRequest,
 } from './promptOptimizeApi'
 import type { Host } from './types'
 
@@ -170,6 +173,73 @@ describe('promptOptimizeApi', () => {
       { url: 'http://192.168.1.10:3456/api/sessions/s1/optimize-prompt/req-2', method: 'DELETE' },
     ])
   })
+
+  test('POSTs /api/prompt-optimize and DELETEs /api/prompt-optimize/:requestId for stateless drafts', async () => {
+    const calls: { url: string; method: string; body?: string }[] = []
+    const client = new ApiClient(host, 'lan-token', {
+      fetch: async (input, init) => {
+        calls.push({
+          url: input,
+          method: init.method,
+          body: typeof init.body === 'string' ? init.body : undefined,
+        })
+        if (init.method === 'POST') {
+          return {
+            ok: true,
+            status: 200,
+            url: input,
+            redirected: false,
+            text: async () =>
+              JSON.stringify({
+                requestId: 'req-draft-1',
+                optimizedPrompt: 'Stateless optimized prompt',
+              }),
+          }
+        }
+        return {
+          ok: true,
+          status: 200,
+          url: input,
+          redirected: false,
+          text: async () =>
+            JSON.stringify({
+              requestId: 'req-draft-1',
+              cancelled: true,
+            }),
+        }
+      },
+    })
+
+    const result = await optimizeDraftPrompt(client, {
+      requestId: 'req-draft-1',
+      prompt: 'fix build',
+      workDir: ' /repo/app ',
+      providerId: null,
+      modelId: '  ',
+    })
+    expect(result).toEqual({
+      requestId: 'req-draft-1',
+      optimizedPrompt: 'Stateless optimized prompt',
+    })
+    expect(calls[0]).toEqual({
+      url: 'http://192.168.1.10:3456/api/prompt-optimize',
+      method: 'POST',
+      body: JSON.stringify({
+        requestId: 'req-draft-1',
+        prompt: 'fix build',
+        workDir: '/repo/app',
+        providerId: null,
+      }),
+    })
+
+    const cancelled = await cancelOptimizeDraftPrompt(client, 'req/draft 1')
+    expect(cancelled).toEqual({ requestId: 'req-draft-1', cancelled: true })
+    expect(calls[1]).toEqual({
+      url: 'http://192.168.1.10:3456/api/prompt-optimize/req%2Fdraft%201',
+      method: 'DELETE',
+      body: undefined,
+    })
+  })
 })
 
 describe('promptOptimizeIssue & abort detection', () => {
@@ -190,6 +260,38 @@ describe('promptOptimizeIssue & abort detection', () => {
     expect(promptOptimizeIssue(new ApiError('Not Found', 404, 'NOT_FOUND')).message).toContain('暂不支持提示词优化')
     expect(promptOptimizeIssue(new ApiError('Session not found: s1', 404, 'NOT_FOUND')).message).toContain('会话不存在')
     expect(promptOptimizeIssue(new Error('Provider unavailable')).message).toBe('Provider unavailable')
+  })
+
+  test('maps Antigravity and auth error codes accurately before generic 409 busy fallback', () => {
+    expect(
+      promptOptimizeIssue(new ApiError('not installed', 409, 'ANTIGRAVITY_NOT_INSTALLED')).message,
+    ).toBe('电脑端未安装 Antigravity，无法优化提示词。')
+    expect(
+      promptOptimizeIssue(
+        new ApiError('History disabled', 409, 'ANTIGRAVITY_UNSUPPORTED'),
+      ).message,
+    ).toBe('History disabled')
+    expect(
+      promptOptimizeIssue({ status: 409, code: 'ANTIGRAVITY_UNSUPPORTED' }).message,
+    ).toBe('当前电脑端关闭了历史记录持久化，暂不支持 Antigravity 提示词优化。')
+    expect(
+      promptOptimizeIssue(new ApiError('login required', 401, 'ANTIGRAVITY_LOGIN_REQUIRED')).message,
+    ).toBe('请先在电脑端登录 Antigravity 后重试。')
+    expect(
+      promptOptimizeIssue(new ApiError('no provider', 401, 'PROMPT_OPTIMIZE_NO_PROVIDER')).message,
+    ).toBe('电脑端尚未配置可用模型或认证失效，请检查后再试。')
+    expect(
+      promptOptimizeIssue(new ApiError('bad key', 401, 'PROMPT_OPTIMIZE_AUTH_FAILED')).message,
+    ).toBe('电脑端尚未配置可用模型或认证失效，请检查后再试。')
+    expect(
+      promptOptimizeIssue(new ApiError('unavailable', 400, 'ANTIGRAVITY_MODEL_UNAVAILABLE')).message,
+    ).toBe('当前选择的 Antigravity 模型暂不可用，请切换模型后重试。')
+    expect(promptOptimizeIssue(new ApiError('busy', 409, 'CONFLICT')).message).toBe(
+      '当前会话正在优化提示词，请稍候重试。',
+    )
+    expect(promptOptimizeIssue(new ApiError('busy', 409)).message).toBe(
+      '当前会话正在优化提示词，请稍候重试。',
+    )
   })
 })
 
@@ -430,5 +532,84 @@ describe('createPromptOptimize', () => {
     draft.blocked = true
     await controller.optimize()
     expect(calls).toBe(0)
+  })
+
+  test('supports stateless draft optimization and draft cancellation when sessionId is null with draftContext', async () => {
+    const draftRequests: DraftPromptOptimizeRequest[] = []
+    const draftCancels: { client: FakeClient; requestId: string }[] = []
+    let resolveDraft:
+      | ((value: { requestId: string; optimizedPrompt: string }) => void)
+      | undefined
+    const state = {
+      key: 'host-1:new',
+      client: { id: 'client-1' } as FakeClient | null,
+      sessionId: null as string | null,
+      draftContext: {
+        workDir: '/repo/project',
+        providerId: 'antigravity-acp' as string | null,
+        modelId: 'gemini-4-neon',
+      },
+      text: '写一个单元测试',
+      blocked: false,
+    }
+    let seq = 0
+    const controller = createPromptOptimize<FakeClient>({
+      read: () => ({ ...state }),
+      write: (text) => {
+        state.text = text
+      },
+      focus: () => {},
+      changed: () => {},
+      newRequestId: () => `00000000-0000-4000-8000-00000000000${++seq}`,
+      optimize: async () => {
+        throw new Error('session optimize must not run for stateless drafts')
+      },
+      cancel: async () => {
+        throw new Error('session cancel must not run for stateless drafts')
+      },
+      optimizeDraft: (_client, body) => {
+        draftRequests.push(body)
+        if (seq === 1) {
+          return Promise.resolve({
+            requestId: body.requestId,
+            optimizedPrompt: '请为核心模块补充覆盖边界条件的单元测试。',
+          })
+        }
+        return new Promise((resolve) => {
+          resolveDraft = resolve
+        })
+      },
+      cancelDraft: async (client, requestId) => {
+        draftCancels.push({ client, requestId })
+        return { requestId, cancelled: true }
+      },
+    })
+
+    await controller.optimize()
+    expect(draftRequests).toEqual([
+      {
+        requestId: '00000000-0000-4000-8000-000000000001',
+        prompt: '写一个单元测试',
+        workDir: '/repo/project',
+        providerId: 'antigravity-acp',
+        modelId: 'gemini-4-neon',
+      },
+    ])
+    expect(state.text).toBe('请为核心模块补充覆盖边界条件的单元测试。')
+    expect(controller.state().restoreSnapshot).toEqual({ id: 1, text: '写一个单元测试' })
+
+    const pending = controller.optimize()
+    expect(controller.state().phase).toBe('optimizing')
+    controller.cancel()
+    expect(controller.state().phase).toBe('idle')
+    expect(draftCancels).toEqual([
+      {
+        client: state.client!,
+        requestId: '00000000-0000-4000-8000-000000000002',
+      },
+    ])
+    resolveDraft?.({ requestId: '00000000-0000-4000-8000-000000000002', optimizedPrompt: 'stale' })
+    await pending
+    expect(state.text).toBe('请为核心模块补充覆盖边界条件的单元测试。')
   })
 })

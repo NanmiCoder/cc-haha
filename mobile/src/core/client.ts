@@ -77,6 +77,13 @@ export type ApiClientOptions = {
  */
 const BODY_TIMEOUT_MS = 60_000
 export type ToolImageVariant = 'thumb' | 'full'
+export type CollaborationSessionCandidate = {
+  sessionId: string
+  title: string
+  cwd: string
+  status: string
+  updatedAt: string
+}
 const TOOL_IMAGE_PATH = /^\/api\/sessions\/[^/?#]+\/tool-images\/[^/?#]+\/\d+$/
 const SESSION_MEDIA_IMAGE_PATH = /^\/api\/sessions\/[^/?#]+\/media-image\?path=[^&#]+$/
 
@@ -296,6 +303,12 @@ export class ApiClient {
   }
   listSessions() {
     return this.get<{ sessions: Session[]; total: number }>('/api/sessions')
+  }
+  listCollaborationSessions(query = '', options?: RequestControlOptions) {
+    return this.get<{ sessions: CollaborationSessionCandidate[] }>(
+      `/api/session-collaboration?query=${encodeURIComponent(query)}`,
+      options
+    )
   }
   createSession(input: CreateSessionInput) {
     return this.post<{ sessionId: string; workDir?: string }>(

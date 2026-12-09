@@ -11,10 +11,12 @@ import {
   editDiff,
   formatInput,
   groupIsOpen,
+  liveCascadeSteps,
   outputTail,
   stepImages,
   stepInput,
   type ChatRow,
+  type LiveCascadeSnapshot,
   type NamedToolImage,
   type StepState,
 } from './steps'
@@ -409,7 +411,13 @@ function StepDetail({ item, state }: { item: ChatItem; state: StepState }) {
       )
     }
   }
-  if (name === 'Edit' || name === 'MultiEdit' || name === 'edit_file') {
+  if (
+    name === 'Edit' ||
+    name === 'MultiEdit' ||
+    name === 'edit_file' ||
+    name === 'replace_file_content' ||
+    name === 'multi_replace_file_content'
+  ) {
     const lines = editDiff(input)
     if (lines.length) {
       const shown = lines.slice(0, 80)
@@ -440,12 +448,15 @@ function StepDetail({ item, state }: { item: ChatItem; state: StepState }) {
       )
     }
   }
+  const isWriteTool = name === 'Write' || name === 'write_file' || name === 'write_to_file'
   const writeContent =
-    (name === 'Write' || name === 'write_file') && typeof input?.content === 'string'
+    isWriteTool && typeof input?.content === 'string'
       ? input.content
-      : (name === 'Write' || name === 'write_file') && typeof input?.Content === 'string'
+      : isWriteTool && typeof input?.Content === 'string'
         ? input.Content
-        : undefined
+        : isWriteTool && typeof input?.CodeContent === 'string'
+          ? input.CodeContent
+          : undefined
   if (writeContent !== undefined) {
     const all = writeContent.replace(/\n$/, '').split('\n')
     return (
@@ -568,6 +579,96 @@ export const TurnFold = memo(function TurnFold({
   )
 })
 
+/** 收起运行中的步骤组下方显示的 1–2 行紧凑实时进展条（上一步淡显 + 当前运行步高亮）。 */
+function LiveCascadeFeed({
+  snapshot,
+  workDir,
+  onExpand,
+}: {
+  snapshot: LiveCascadeSnapshot
+  workDir?: string | null
+  onExpand(): void
+}) {
+  const colors = useColors()
+  const prevLabel = snapshot.prev ? describeStep(snapshot.prev, workDir) : null
+  const rawCurrLabel = describeStep(snapshot.curr, workDir)
+  const currLabel =
+    snapshot.curr.type === 'thinking' && snapshot.currState === 'running' && snapshot.curr.text
+      ? { ...rawCurrLabel, object: thinkingLiveSnippet(snapshot.curr.text) }
+      : rawCurrLabel
+  return (
+    <Pressable
+      testID="step-group-live-cascade"
+      accessibilityRole="button"
+      accessibilityLabel={[currLabel.verb, currLabel.object].filter(Boolean).join(' ')}
+      accessibilityHint="展开全部步骤"
+      onPress={onExpand}
+      style={({ pressed }) => ({
+        borderLeftWidth: 2,
+        borderLeftColor: colors.run,
+        marginLeft: 7,
+        marginTop: 4,
+        marginBottom: 2,
+        paddingLeft: 12,
+        paddingVertical: 2,
+        gap: 3,
+        opacity: pressed ? 0.65 : 1,
+      })}
+    >
+      {snapshot.prev && prevLabel ? (
+        <View
+          testID="step-group-live-cascade-prev"
+          style={{ minHeight: 20, flexDirection: 'row', alignItems: 'center', gap: 6, opacity: 0.72 }}
+        >
+          {snapshot.prev.isError ? (
+            <Icon name="circle-alert" size={12} color={colors.err} strokeWidth={2.2} />
+          ) : (
+            <Icon name="check" size={12} color={colors.ok} strokeWidth={2.4} />
+          )}
+          <Text style={{ fontSize: 12.5, color: colors.ink3, flexShrink: 0 }}>{prevLabel.verb}</Text>
+          {prevLabel.object ? (
+            prevLabel.mono ? (
+              <Mono numberOfLines={1} style={{ flex: 1, minWidth: 0, fontSize: 12, color: colors.ink3 }}>
+                {prevLabel.object}
+              </Mono>
+            ) : (
+              <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontSize: 12.5, color: colors.ink3 }}>
+                {prevLabel.object}
+              </Text>
+            )
+          ) : null}
+        </View>
+      ) : null}
+      <View
+        testID="step-group-live-cascade-curr"
+        style={{ minHeight: 22, flexDirection: 'row', alignItems: 'center', gap: 6 }}
+      >
+        {snapshot.currState === 'running' ? (
+          <Spinner size={12} thickness={2.2} />
+        ) : snapshot.currState === 'waiting' ? (
+          <HaloDot size={7} />
+        ) : snapshot.currState === 'error' ? (
+          <Icon name="circle-alert" size={12} color={colors.err} strokeWidth={2.2} />
+        ) : (
+          <Icon name="check" size={12} color={colors.ok} strokeWidth={2.4} />
+        )}
+        <Text style={{ fontSize: 13, fontWeight: '500', color: colors.ink2, flexShrink: 0 }}>{currLabel.verb}</Text>
+        {currLabel.object ? (
+          currLabel.mono ? (
+            <Mono numberOfLines={1} style={{ flex: 1, minWidth: 0, fontSize: 12.5, color: colors.ink }}>
+              {currLabel.object}
+            </Mono>
+          ) : (
+            <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontSize: 13, color: colors.ink }}>
+              {currLabel.object}
+            </Text>
+          )
+        ) : null}
+      </View>
+    </Pressable>
+  )
+}
+
 /**
  * 运行中在消息流里展开完整步骤时间线，包含正在执行的一步；读者仍可手动收起。
  * 结束后的历史组默认折成“已读 3 个文件 · 运行 2 条命令 ›”，点一下在原地展开。
@@ -592,7 +693,14 @@ export const StepGroup = memo(function StepGroup({
   const states = new Map(row.steps.map((item) => [item, stepState(item, row.live, context)] as const))
   const shown = row.steps
   const segments = row.segments
-  const tail = groupTail(shown.map((item) => states.get(item) ?? 'done'))
+  const collapsedLive = !open && row.live && context.turnActive
+  const tail = groupTail(
+    shown.map((item) => states.get(item) ?? 'done'),
+    { collapsedLive }
+  )
+  const cascade = collapsedLive
+    ? liveCascadeSteps(shown, (item) => states.get(item) ?? 'done')
+    : null
   const label = activityLabel(segments)
   const divider = row.turnEnd ? (
     <View aria-hidden style={{ height: 1, backgroundColor: colors.hair, marginTop: 6, marginBottom: 4 }} />
@@ -632,6 +740,13 @@ export const StepGroup = memo(function StepGroup({
           <Text style={{ fontSize: 12.5, color: tailColor, flexShrink: 0 }}>{tail.text}</Text>
         ) : null}
       </Pressable>
+      {cascade ? (
+        <LiveCascadeFeed
+          snapshot={cascade}
+          workDir={context.workDir}
+          onExpand={() => onToggleOpen(row.key, row.live)}
+        />
+      ) : null}
       {folded.length ? <ToolImageStrip images={folded} /> : null}
       {open ? (
         <View

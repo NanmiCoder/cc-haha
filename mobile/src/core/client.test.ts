@@ -553,4 +553,33 @@ describe('request outcomes for finding a moved computer', () => {
     })
     await expect(failing.get('/api/sessions')).rejects.toMatchObject({ code: 'NETWORK_ERROR' })
   })
+
+  test('lists collaboration sessions with URL-encoded query and forwards abort signal', async () => {
+    const calls: { url: string; signal: AbortSignal }[] = []
+    const client = new ApiClient(remote, 'fake-token', {
+      fetch: async (url, init) => {
+        calls.push({ url, signal: init.signal })
+        return response({
+          sessions: [
+            {
+              sessionId: 'sess-1',
+              title: 'Auth / 中文',
+              cwd: '/repo',
+              status: 'idle',
+              updatedAt: '2026-12-08T00:00:00Z',
+            },
+          ],
+        })
+      },
+    })
+    const controller = new AbortController()
+    const result = await client.listCollaborationSessions('Auth / 中文', {
+      signal: controller.signal,
+    })
+    expect(result.sessions).toHaveLength(1)
+    expect(result.sessions[0]?.sessionId).toBe('sess-1')
+    expect(calls[0]?.url).toBe(
+      `${remote.url}/api/session-collaboration?query=Auth%20%2F%20%E4%B8%AD%E6%96%87`
+    )
+  })
 })

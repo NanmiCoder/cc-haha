@@ -11,7 +11,7 @@ import { ChatMediaContext, ToolImageLoaderContext } from './toolImageContext'
 import { basenameOfPath, classifyMarkdownLink, sessionMediaImageUrl } from './markdown'
 import type { NamedToolImage } from './steps'
 
-const { Image, Keyboard, Pressable, View } = ReactNative
+const { Image, Keyboard, Platform, Pressable, View } = ReactNative
 
 const TILE_HEIGHT = 112
 const STRIP_LIMIT = 6
@@ -210,9 +210,32 @@ export function ToolImagePreview({ images, initialIndex, onClose }: { images: Na
     [images, loader, originals]
   )
   const start = Math.max(0, preview.findIndex((image) => image.attachmentIndex === initialIndex))
-  if (preview.length) return <ImagePreview images={preview} initialIndex={start} onClose={onClose} />
-  const activeName = images[initialIndex]?.name ?? '图片'
   const OverlayModal = ReactNative.Modal
+  const hasPreview = preview.length > 0
+  // On iOS UIKit, unmounting one native <Modal> and presenting <ImagePreview>'s fullScreen <Modal>
+  // in the same commit drops the second presentation. Dismiss the fallback modal first and mount
+  // <ImagePreview> only after onDismiss (with a 250ms fallback timer).
+  const useIosModalHandover = Platform?.OS === 'ios' && Boolean(OverlayModal)
+  const [fallbackDismissed, setFallbackDismissed] = useState(() => !useIosModalHandover || hasPreview)
+  if (useIosModalHandover && !hasPreview && fallbackDismissed) setFallbackDismissed(false)
+  useEffect(() => {
+    if (!useIosModalHandover || !hasPreview || fallbackDismissed) return
+    const timer = setTimeout(() => setFallbackDismissed(true), 250)
+    return () => clearTimeout(timer)
+  }, [useIosModalHandover, hasPreview, fallbackDismissed])
+  useEffect(() => {
+    if (Platform?.OS !== 'web' || (hasPreview && fallbackDismissed)) return
+    if (typeof document === 'undefined') return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onClose()
+    }
+    document.addEventListener('keydown', onKeyDown)
+    return () => document.removeEventListener('keydown', onKeyDown)
+  }, [hasPreview, fallbackDismissed, onClose])
+  if (hasPreview && fallbackDismissed) {
+    return <ImagePreview images={preview} initialIndex={start} onClose={onClose} />
+  }
+  const activeName = images[initialIndex]?.name ?? '图片'
   const dialog = (
     <View
       accessibilityViewIsModal
@@ -224,6 +247,12 @@ export function ToolImagePreview({ images, initialIndex, onClose }: { images: Na
         padding: 24,
       }}
     >
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel="关闭图片预览"
+        onPress={onClose}
+        style={{ position: 'absolute', top: 0, right: 0, bottom: 0, left: 0 }}
+      />
       <View
         style={{
           width: '100%',
@@ -275,7 +304,16 @@ export function ToolImagePreview({ images, initialIndex, onClose }: { images: Na
     </View>
   )
   return OverlayModal ? (
-    <OverlayModal visible transparent animationType="fade" onRequestClose={onClose}>
+    <OverlayModal
+      visible={!hasPreview}
+      transparent
+      animationType="fade"
+      statusBarTranslucent
+      onRequestClose={onClose}
+      onDismiss={() => {
+        if (hasPreview) setFallbackDismissed(true)
+      }}
+    >
       {dialog}
     </OverlayModal>
   ) : dialog
@@ -333,8 +371,14 @@ export function MarkdownInlineImage({
   }
 
   if (!image) {
-    const linkTarget = href ? classifyMarkdownLink(href) : null
-    const externalUrl = linkTarget?.kind === 'web' ? linkTarget.url : undefined
+    const hrefTarget = href ? classifyMarkdownLink(href) : null
+    const srcTarget = /^https?:\/\//i.test(src.trim()) ? classifyMarkdownLink(src) : null
+    const externalUrl =
+      hrefTarget?.kind === 'web'
+        ? hrefTarget.url
+        : srcTarget?.kind === 'web'
+          ? srcTarget.url
+          : undefined
     const pill = (
       <View
         style={{

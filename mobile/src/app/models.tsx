@@ -6,6 +6,7 @@ import type { ApiClient } from '../core/client'
 import {
   ANTIGRAVITY_LOGIN_GUIDANCE,
   ANTIGRAVITY_PROVIDER_ID,
+  antigravityAccountLabel,
   antigravityModels,
   antigravityStatusLabel,
   effortUnavailableReason,
@@ -185,6 +186,7 @@ function DefaultPicker({
   )
   const antigravityMeta = antigravity
     ? [
+        antigravityAccountLabel(antigravity),
         antigravity.tier?.name,
         antigravity.version ? `v${antigravity.version}` : '',
         antigravity.status === 'ready'
@@ -313,7 +315,7 @@ function DefaultPicker({
                 titleGrow
                 disabled={busy || choice.refreshingAntigravity}
                 onPress={() => {
-                  void choice.refreshAntigravity()
+                  void choice.refreshAntigravity({ force: true })
                 }}
                 label={`Antigravity，${antigravityStatusLabel(antigravity)}，点按刷新`}
               />

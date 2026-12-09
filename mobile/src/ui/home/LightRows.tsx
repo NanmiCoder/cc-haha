@@ -7,6 +7,8 @@ import { Icon, IconButton, Mono, StatusGlyph, useColors, type StatusKind } from 
 import { radius } from '../palette'
 import { useTheme } from '../theme'
 import { relativeLabel, type DashboardRow } from '../../core/dashboard'
+import { formatGitPrBadge, type SessionGitPrStatus } from '../../core/gitPr'
+import { GitPrBadge } from '../chat/GitPrSheet'
 import { pendingWhileOffline } from './homeModel'
 import {
   projectBadge,
@@ -191,11 +193,13 @@ export function SectionTitle({ children, bottom = 6 }: { children: string; botto
 export function RecentRow({
   row,
   background,
+  gitPr,
   onPress,
 }: {
   row: DashboardRow
   /** 这个会话正在跑的后台任务数；未知时不显示。 */
   background?: number
+  gitPr?: SessionGitPrStatus
   onPress?(): void
 }) {
   const colors = useColors()
@@ -203,6 +207,7 @@ export function RecentRow({
   const now = useNow(30000, rowState(row) === 'stalled')
   const state = rowState(row)
   const line = recentLine(row, now)
+  const gitBadge = formatGitPrBadge(gitPr)
   const Sub = line.mono ? Mono : Text
   const body = (
     <>
@@ -226,6 +231,11 @@ export function RecentRow({
         >
           {line.text}
         </Sub>
+        {gitBadge && gitPr ? (
+          <View style={{ marginTop: 2 }}>
+            <GitPrBadge status={gitPr} compact />
+          </View>
+        ) : null}
       </View>
       {state === 'running' || state === 'stalled' ? (
         <View style={{ alignItems: 'flex-end', gap: 2 }}>
@@ -253,7 +263,7 @@ export function RecentRow({
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={[title(row), words, line.text].filter(Boolean).join('，')}
+      accessibilityLabel={[title(row), words, line.text, gitBadge?.label].filter(Boolean).join('，')}
       onPress={onPress}
       style={({ pressed }) => [base, pressed && { backgroundColor: colors.fill }]}
     >
@@ -361,28 +371,31 @@ export function ProjectHeader({
 /** 项目下缩进的会话行：只有标题，需要说话的状态在右侧用文字，运行中走秒，其余是相对时间。 */
 export function ProjectSessionRow({
   row,
+  gitPr,
   onPress,
 }: {
   row: DashboardRow
+  gitPr?: SessionGitPrStatus
   onPress(): void
 }) {
   const colors = useColors()
   const toneColor = useTone()
   const state = rowState(row)
   const trailing = projectTrailing(row)
+  const gitBadge = formatGitPrBadge(gitPr)
   const lit = state === 'waiting' || state === 'running' || state === 'stalled' || state === 'failed'
   const words = stateWords(state)
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={[title(row), words].filter(Boolean).join('，')}
+      accessibilityLabel={[title(row), words, gitBadge?.label].filter(Boolean).join('，')}
       onPress={onPress}
       style={({ pressed }) => ({
         minHeight: 44,
         flexDirection: 'row',
         alignItems: 'center',
         gap: 12,
-        paddingVertical: 0,
+        paddingVertical: gitBadge ? 6 : 0,
         paddingLeft: 16,
         paddingRight: 16,
         marginHorizontal: -16,
@@ -393,9 +406,12 @@ export function ProjectSessionRow({
       <View style={{ width: 22, alignItems: 'center' }}>
         {lit ? <StatusGlyph status={glyphOf[state]} /> : null}
       </View>
-      <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontSize: 15, color: colors.ink }}>
-        {title(row)}
-      </Text>
+      <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+        <Text numberOfLines={1} style={{ fontSize: 15, color: colors.ink }}>
+          {title(row)}
+        </Text>
+        {gitBadge && gitPr ? <GitPrBadge status={gitPr} compact /> : null}
+      </View>
       {trailing ? (
         <Text style={{ fontSize: 13, color: toneColor(trailing.tone) }}>{trailing.text}</Text>
       ) : state === 'running' && row.activity?.startedAt ? (
