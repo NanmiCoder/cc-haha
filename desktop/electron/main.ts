@@ -63,7 +63,7 @@ import { saveWorkspaceBrowserPdf } from './services/workspaceBrowserPdf'
 import { workspaceBrowserMenuPosition } from './services/workspaceBrowserMenu'
 import type { WorkspaceBrowserMenuOptions } from '../src/lib/desktopHost/types'
 import { acquireSingleInstanceLock } from './services/singleInstance'
-import { installTray, installUsageMenuBarTray, shouldInstallTray, TRAY_LABELS, type TrayController } from './services/tray'
+import { confirmTrayStopLocalService, installTray, installUsageMenuBarTray, shouldInstallTray, TRAY_LABELS, type TrayController } from './services/tray'
 import { ElectronUpdaterService, updaterSessionProxyConfig } from './services/updater'
 import { createUpdateSmokeUpdaterFromEnv } from './services/updateSmoke'
 import { ElectronTerminalService, type TerminalSpawnInput } from './services/terminal'
@@ -2122,6 +2122,23 @@ function currentLocalRuntimeBusyStateIsActive(): boolean {
 }
 
 /**
+ * Stops the local service from the tray. A busy service (running tasks or an
+ * active mobile connection) needs a confirmation first, because stopping it
+ * ends both; an idle service stops immediately.
+ */
+async function stopLocalServiceFromTray(): Promise<void> {
+  const busy = await currentLocalRuntimeBusyState()
+  const proceed = await confirmTrayStopLocalService({
+    busy,
+    labels: TRAY_LABELS[resolveHostLocale()],
+    showMessageBox: options => dialog.showMessageBox(options),
+  })
+  if (!proceed) return
+  await getServerWindowRegistry().stopLocalService()
+  broadcastServerProfileChanged()
+}
+
+/**
  * Resolves the connection a locator should bind to. The local window always
  * binds to the local service; a remote window binds to its own profile, never
  * to whichever profile happens to be active process-wide.
@@ -2583,8 +2600,7 @@ app.whenReady().then(async () => {
         registry.showWindow(locator)
       },
       stopLocalService: () => {
-        void getServerWindowRegistry().stopLocalService()
-          .then(() => { broadcastServerProfileChanged() })
+        void stopLocalServiceFromTray()
           .catch(error => console.error('[desktop] tray failed to stop the local service', error))
       },
       toggleUsageWidget: () => {

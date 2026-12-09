@@ -732,6 +732,20 @@ describe('Electron preview security boundary', () => {
     expect(traySource).toContain('label: labels.quit')
   })
 
+  it('confirms before the tray stops a busy local service', () => {
+    // Stopping the local service ends running tasks and any active mobile
+    // connection; the tray must not do that without the same confirmation the
+    // environment switcher requires.
+    const stop = mainSource.slice(
+      mainSource.indexOf('async function stopLocalServiceFromTray()'),
+      mainSource.indexOf('async function resolveWindowConnection('),
+    )
+    expect(stop).toContain('currentLocalRuntimeBusyState()')
+    expect(stop).toContain('confirmTrayStopLocalService({')
+    expect(stop).toContain('if (!proceed) return')
+    expect(mainSource).toContain('void stopLocalServiceFromTray()')
+  })
+
   it('opens the local window when the tray shows with no workspace window left', () => {
     // Closing a workspace window hides it and keeps its connection, so "no
     // window to show" is reachable and the user must be able to leave it.

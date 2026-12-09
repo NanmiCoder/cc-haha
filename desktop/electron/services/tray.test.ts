@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { tmpdir } from 'node:os'
 import { describe, expect, it, vi } from 'vitest'
-import { installTray, resolveTrayIconPath, shouldInstallTray, TRAY_LABELS } from './tray'
+import { confirmTrayStopLocalService, installTray, resolveTrayIconPath, shouldInstallTray, TRAY_LABELS } from './tray'
 
 function createElectronTrayMocks() {
   const handlers = new Map<string, () => void>()
@@ -182,7 +182,64 @@ describe('Electron tray service', () => {
       expect(labels.openLocalWindow).toBeTruthy()
       expect(labels.remoteWindows).toBeTruthy()
       expect(labels.stopLocalService).toBeTruthy()
+      expect(labels.stopLocalConfirmTitle).toBeTruthy()
+      expect(labels.stopLocalConfirmBody).toContain('{tasks}')
+      expect(labels.stopLocalConfirmCancel).toBeTruthy()
+      expect(labels.stopLocalConfirmProceed).toBeTruthy()
       expect(labels.quit).toBeTruthy()
     }
+  })
+
+  it('stops an idle local service without asking', async () => {
+    const showMessageBox = vi.fn()
+
+    await expect(confirmTrayStopLocalService({
+      busy: { localRunning: true, activeTasks: 0, publicAccessActive: false },
+      labels: TRAY_LABELS.zh,
+      showMessageBox,
+    })).resolves.toBe(true)
+
+    expect(showMessageBox).not.toHaveBeenCalled()
+  })
+
+  it('asks before stopping a busy service and honours cancel', async () => {
+    const showMessageBox = vi.fn().mockResolvedValue({ response: 0 })
+
+    await expect(confirmTrayStopLocalService({
+      busy: { localRunning: true, activeTasks: 2, publicAccessActive: false },
+      labels: TRAY_LABELS.zh,
+      showMessageBox,
+    })).resolves.toBe(false)
+
+    expect(showMessageBox).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'warning',
+      buttons: [TRAY_LABELS.zh.stopLocalConfirmCancel, TRAY_LABELS.zh.stopLocalConfirmProceed],
+      defaultId: 0,
+      cancelId: 0,
+      title: TRAY_LABELS.zh.stopLocalConfirmTitle,
+      detail: expect.stringContaining('2'),
+    }))
+  })
+
+  it('proceeds when the user confirms stopping a busy service', async () => {
+    const showMessageBox = vi.fn().mockResolvedValue({ response: 1 })
+
+    await expect(confirmTrayStopLocalService({
+      busy: { localRunning: true, activeTasks: 1, publicAccessActive: false },
+      labels: TRAY_LABELS.en,
+      showMessageBox,
+    })).resolves.toBe(true)
+  })
+
+  it('asks when only the mobile connection is active', async () => {
+    const showMessageBox = vi.fn().mockResolvedValue({ response: 0 })
+
+    await expect(confirmTrayStopLocalService({
+      busy: { localRunning: true, activeTasks: 0, publicAccessActive: true },
+      labels: TRAY_LABELS.en,
+      showMessageBox,
+    })).resolves.toBe(false)
+
+    expect(showMessageBox).toHaveBeenCalledTimes(1)
   })
 })
