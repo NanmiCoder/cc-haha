@@ -65,9 +65,10 @@ export function quoteShellCommand(
     return addStdinRedirect ? `${quoted} < /dev/null` : quoted
   }
 
-  // For regular commands, use shell-quote
+  // For regular commands, use shell-quote and redirect eval itself so compound
+  // commands (A && B, A || B, A ; B) don't leave earlier clauses reading parent stdin.
   if (addStdinRedirect) {
-    return quote([command, '<', '/dev/null'])
+    return `${quote([command])} < /dev/null`
   }
 
   return quote([command])

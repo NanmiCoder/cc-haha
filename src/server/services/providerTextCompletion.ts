@@ -29,12 +29,15 @@ import {
   type NetworkSettings,
 } from './networkSettings.js'
 import { hahaOpenAIOAuthService } from './hahaOpenAIOAuthService.js'
+import { hahaGrokOAuthService } from './hahaGrokOAuthService.js'
 import { isOpenAIOfficialProviderId } from './openaiOfficialProvider.js'
+import { isGrokOfficialProviderId } from './grokOfficialProvider.js'
 import {
   isDeepSeekAccountProviderId,
   resolveDeepSeekAccountRequestHeaders,
 } from './deepseekAccountProvider.js'
 import { OPENAI_CODEX_API_ENDPOINT } from '../../services/openaiAuth/client.js'
+import { buildGrokIdentityHeaders, GROK_CLI_API_ENDPOINT } from '../../services/grokAuth/fetch.js'
 import { deepSeekAccountFetchInit } from '../../services/deepseekAuth/client.js'
 import { resolveOpenAICodexModel } from '../../services/openaiAuth/models.js'
 import { anthropicToOpenaiResponses } from '../proxy/transform/anthropicToOpenaiResponses.js'
@@ -270,6 +273,10 @@ export async function providerTextCompletion(
       return await completeWithOpenAIOfficial(request, networkSettings, overall, attemptTimeoutMs)
     }
 
+    if (isGrokOfficialProviderId(provider.id)) {
+      return await completeWithGrokOfficial(request, networkSettings, overall, attemptTimeoutMs)
+    }
+
     // The account route authenticates with its grant, not an API key.
     const accountHeaders = isDeepSeekAccountProviderId(provider.id)
       ? await resolveDeepSeekAccountRequestHeaders()
@@ -374,6 +381,50 @@ async function completeWithOpenAIOfficial(
   if (!response.body) return failure('upstream', 'The provider sent an empty response')
 
   const body = await raceAbort(openaiResponsesStreamToAnthropicResponse(response.body, mappedModel), overall)
+  const text = body.content.find((block) => block.type === 'text')?.text ?? ''
+  return { ok: true, text: stripThinkBlocks(text) }
+}
+
+async function completeWithGrokOfficial(
+  request: ProviderTextCompletionRequest,
+  networkSettings: NetworkSettings,
+  overall: AbortSignal | undefined,
+  attemptTimeoutMs: number,
+): Promise<ProviderTextCompletionResult> {
+  const tokens = await hahaGrokOAuthService.ensureFreshTokens()
+  if (!tokens?.accessToken) return failure('auth', 'Grok is not signed in')
+
+  const model = normalizeModelStringForAPI(request.modelId)
+  const requestBody = anthropicToOpenaiResponses({
+    model,
+    max_tokens: outputBudget(request),
+    system: request.system,
+    messages: [{ role: 'user', content: request.user }],
+    stream: true,
+    thinking: { type: 'disabled' },
+    ...(request.reasoningEffort ? { output_config: { effort: request.reasoningEffort } } : {}),
+  })
+  requestBody.model = model
+  requestBody.stream = true
+  requestBody.max_output_tokens = outputBudget(request)
+
+  const headers = buildGrokIdentityHeaders(tokens.accessToken)
+  headers.set('x-grok-model-override', model)
+
+  const response = await fetch(GROK_CLI_API_ENDPOINT, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(requestBody),
+    signal: combineSignals([AbortSignal.timeout(attemptTimeoutMs), overall]),
+    ...getNetworkProxyFetchOptions(networkSettings, GROK_CLI_API_ENDPOINT),
+  })
+
+  if (!response.ok) {
+    return failure(classifyProviderStatus(response.status), `The provider answered HTTP ${response.status}`, response.status)
+  }
+  if (!response.body) return failure('upstream', 'The provider sent an empty response')
+
+  const body = await raceAbort(openaiResponsesStreamToAnthropicResponse(response.body, model), overall)
   const text = body.content.find((block) => block.type === 'text')?.text ?? ''
   return { ok: true, text: stripThinkBlocks(text) }
 }

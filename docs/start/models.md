@@ -45,12 +45,12 @@ cc-haha 自己不带模型，它只是那个替你干活的壳。装完之后第
 内置预设（按弹窗里的排列）：
 
 - **DeepSeek** · **Zhipu GLM** · **Kimi** · **MiniMax** — 国内主流模型厂商，接口地址是各家的 Anthropic 兼容端点。
-- **玄枢API** · **FennoAI** — 中转类服务商，用它们的通道调 Claude 官方模型。
-- **七牛云 AI** · **OpenRouter** — 聚合平台：一个密钥调 DeepSeek、GLM、Kimi、通义、Claude 等多家模型。
+- **AruHub** · **Modelflare** · **ModelGo** · **OpenCode Go** · **OpenRouter** — 聚合或中转平台：一个密钥调多家模型，部分平台按模型路由不同协议。
+- **Magpie** — 本机多模型网关，见下文「Magpie」一节。
 - **LM Studio** · **Ollama** — 本地模型，见下一节。
 - **Custom** — 上面都没有，自己填。
 
-FennoAI 和七牛云 AI 能用哪些模型取决于你买的套餐，所以这两个预设只填接口地址、不预填模型：粘好密钥后点「拉取模型」，从实时列表里挑一个即可。
+如果某家服务商能用的模型取决于你买的套餐、或者目录经常更新，粘好密钥后点「拉取模型」，从实时列表里挑一个即可。
 
 选中预设后，如果这家服务商有申请密钥的页面，密钥输入框下面会出现一颗「获取 API Key」按钮，点开就是注册/取密钥的地址。
 
@@ -62,7 +62,7 @@ OpenRouter 是聚合平台，一个密钥就能调 Claude、DeepSeek、GLM、Kim
 
 - **模型 ID 带 `author/slug` 命名空间**，例如 `anthropic/claude-sonnet-5.5`、`deepseek/deepseek-v4-pro`。预设的四个槽位预填的都是 Claude 5.5；想换别的模型就点「拉取模型」从实时列表里挑，别照抄别处的名字——模型一多，手写很容易拼错。
 - **Claude Code 只保证 Anthropic 第一方服务商的完全兼容。** 经 OpenRouter 调其他厂商的模型，工具调用、thinking 或参数形态可能对不上；报 400 时先勾「关闭实验性 Beta 头」，再考虑换模型。
-- **要用 `/fast`**，模型槽位得固定写一个具体的 Opus ID（`~…-latest` 这类别名不会带上 fast 参数），并在「设置 JSON」的 `env` 里加 `CLAUDE_CODE_SKIP_FAST_MODE_ORG_CHECK=1`。想让 Claude Code 用自带的模型发现，同样在 `env` 里加 `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`。
+- **要用 `/fast`**，模型槽位得固定写一个具体的 Opus ID（`~…-latest` 这类别名不会带上 fast 参数），并在「设置 JSON」的 `env` 里加 `CLAUDE_CODE_SKIP_FAST_MODE_ORG_CHECK=1`。
 
 ## 本地模型
 
@@ -81,14 +81,14 @@ OpenRouter 是聚合平台，一个密钥就能调 Claude、DeepSeek、GLM、Kim
 
 ## Magpie
 
-[Magpie](https://usemagpie.ai) 是一个本机网关：你在它里面配好的 API Key、订阅、本地模型和路由组，都从同一个地址转给各个 Agent。已经在用 Magpie 的话，不用再在这里重复填一遍。
+[Magpie](https://usemagpie.ai) 是一个本机网关：你在它里面配好的 API Key、订阅、本地模型和路由组，都从同一个地址转给各个 Agent。已经在用 Magpie 的话，不用再在这里重复填一遍，以下两种接法任选其一，底层共享同一条 Magpie 服务商配置：
 
-1. 打开 Magpie。模型配置页的「API Key」列表最上面会出现「Magpie 正在本机运行」，点「接入」。
-2. 选一个主模型，点「接入并设为默认」。不需要密钥，也不用填地址。
+- **在 cc-haha 内接入**：打开 Magpie，在「设置 → 服务商」的 API Key 列表最上面会出现「Magpie 正在本机运行」，点「接入」，选一个主模型后点「接入并设为默认」（不需要密钥，也不用填地址）。
+- **在 Magpie 内一键接入**：Magpie 已内置 `cc-haha` Agent 支持，可直接在 Magpie 的 Agents 页一键接入、切换模型或断开，或在终端运行 `magpie cc-haha <model>` / `magpie cc-haha default`。切回正在运行的桌面端窗口、打开模型选择器或新建会话时，会自动同步最新配置。
 
 接入后，输入框的模型选择里会列出 Magpie 的全部模型，每个对话随时换。每个模型的上下文长度和最大输出都直接用 Magpie 给的值，压缩点和上下文百分比跟着模型走；Magpie 没给出上下文长度的模型（本地模型常见）先按 200K 计算，最好在 Magpie 里给它填上。默认在上下文快用满时压缩，想省用量可以在 Magpie 配置的「编辑」里改成「到 272K 时」。
 
-Magpie 没开时，这条配置会显示「没有运行」，发消息也会提示去打开 Magpie；它不会自动换到别的配置。在 Magpie 里改了端口，下次检测时自动跟上。
+Magpie 没开时，这条配置会显示「没有运行」，发消息也会提示去打开 Magpie；它不会自动换到别的配置。本机改了端口，下次检测时自动跟上；如果是通过 `MAGPIE_ADDR` 指向自定义地址或局域网网关，也会保留原有地址和网关密钥。
 
 ## 「添加服务商」弹窗逐个字段
 
@@ -112,7 +112,7 @@ Magpie 没开时，这条配置会显示「没有运行」，发消息也会提�
 
 预设会自动选对。自己填的时候拿不准就先用 Bearer Token，401 了再换 API Key。
 
-**启用 Tool Search**（默认开）— 开着的时候，MCP 工具和一部分工具定义按需加载，能省下首轮很大一块 schema token。但它依赖模型支持 `tool_reference`。**如果接的是能力较弱的模型，或者服务商直接拒绝这种请求形态，把它关掉。**
+**启用 Tool Search**（默认关闭）— 开启后，MCP 工具和一部分工具定义按需加载，能省下首轮很大一块 schema token。但它依赖模型支持 `tool_reference`。**接的是能力较弱的模型或不支持该形态的服务商时，保持关闭即可。**
 
 **关闭实验性 Beta 头** — 给这个服务商设置 `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1`。有些第三方通道见到 beta 形态的 API 请求会直接报错，勾上它就不发这些头了。**报 400 或者"不支持的参数"时优先试这个。**
 
@@ -126,7 +126,7 @@ Magpie 没开时，这条配置会显示「没有运行」，发消息也会提�
 
 每个槽位下面有个 `1M` 复选框，只有当这个模型确实支持一百万 token 上下文时才勾。
 
-**API 格式** — 这一项只在选了 `Custom` 预设、或者编辑已有服务商时才出现，三个选项：Anthropic Messages（原生）、OpenAI Chat Completions（代理转换）、OpenAI Responses API（代理转换）。后两种会由应用在本机起一个回环代理做协议转换，你不用自己部署任何东西。所有内置预设走的都是 Anthropic 原生，所以看不到这一项。
+**API 格式** — 除少数按模型自动路由协议的预设外，新建和编辑服务商时都会显示这一项。除 Anthropic Messages（原生直连）外，还支持 OpenAI Chat Completions、OpenAI Responses API、Google Gemini / Vertex 等代理转换格式；选非原生格式时，应用会在本机起一个回环代理完成协议转换，你不用自己部署任何东西。
 
 填完点「添加」。
 
@@ -139,6 +139,8 @@ Magpie 没开时，这条配置会显示「没有运行」，发消息也会提�
 3. 多个服务商可以拖动排序，顺序只影响列表显示。
 
 然后新建一条会话，**在输入框右下角的模型选择器里挑具体模型**——那里列出的才是当前服务商真正能用的模型。旁边那颗按钮是推理强度，不确定就保持默认。
+
+模型选择器也支持纯键盘操作：在搜索框输入后按 `↓` 高亮第一条结果，用 `↑` / `↓` 切换，按 `Enter` 选中并关闭，焦点会回到对话输入框；按 `Esc` 取消并关闭。
 
 :::tip
 测试通过不等于万事大吉。它只证明接口通、认证对，不代表这个模型能撑住工具调用和长上下文。真正的验收是发一条会真的改文件的任务，看它有没有动手。

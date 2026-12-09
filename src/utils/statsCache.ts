@@ -19,8 +19,11 @@ import type {
 
 // 8: a reply's usage is the per-field maximum over its content-block lines. Cached v7 aggregates
 //    counted only the first line, so replies written with zero/partial first usage were under-counted.
-export const STATS_CACHE_VERSION = 8
-const MIN_MIGRATABLE_VERSION = 8
+// 9: pure Antigravity ACP wrapper transcripts (runtimeProviderId === 'antigravity-acp' with no
+//    recorded billable usage) are excluded from Claude stats so they are counted once via
+//    Antigravity's native SQLite databases.
+export const STATS_CACHE_VERSION = 9
+const MIN_MIGRATABLE_VERSION = 9
 const STATS_CACHE_FILENAME = 'stats-cache.json'
 
 /**

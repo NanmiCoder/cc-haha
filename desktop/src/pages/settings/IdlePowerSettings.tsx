@@ -1,4 +1,4 @@
-import { useEffect, useId } from 'react'
+import { useEffect, useId, type ReactNode } from 'react'
 import { RotateCw } from 'lucide-react'
 import { SettingsGroup, SettingsRow, SettingsSection } from '@/components/settings/SettingsSection'
 import { Button } from '@/components/ui/Button'
@@ -8,7 +8,7 @@ import { getDesktopHost } from '@/lib/desktopHost'
 import { DEFAULT_IDLE_POWER_SETTINGS, IDLE_POWER_ACTIONS, type IdlePowerSettings as PowerSettings } from '@/lib/idlePower'
 import { useIdlePowerStore } from '@/stores/idlePowerStore'
 
-export function IdlePowerSettings() {
+export function IdlePowerSettings({ titleBadge }: { titleBadge?: ReactNode } = {}) {
   const t = useTranslation()
   const errorId = useId()
   const { snapshot, loading, saving, error, refresh, configure } = useIdlePowerStore()
@@ -30,7 +30,7 @@ export function IdlePowerSettings() {
 
   return (
     <SettingsSection
-      title={t('settings.general.idlePowerTitle')}
+      title={titleBadge ? <span className="inline-flex flex-wrap items-center gap-1.5"><span>{t('settings.general.idlePowerTitle')}</span>{titleBadge}</span> : t('settings.general.idlePowerTitle')}
       description={t('settings.general.idlePowerDescription')}
       action={(
         <Button

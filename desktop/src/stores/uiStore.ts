@@ -29,6 +29,15 @@ import {
   paintCustomThemeOverlay,
   subscribeCustomThemeOverlayStorage,
 } from '../theme/customThemeRuntime'
+import {
+  normalizeSidebarPosition,
+  readStoredSidebarPosition,
+  SIDEBAR_POSITION_STORAGE_KEY,
+  writeStoredSidebarPosition,
+  type SidebarPosition,
+} from '../lib/sidebarPosition'
+
+export { SIDEBAR_POSITION_STORAGE_KEY, type SidebarPosition }
 
 const ACTIVE_SETTINGS_TAB_STORAGE_KEY = 'cc-haha-active-settings-tab'
 const SIDEBAR_WIDTH_STORAGE_KEY = 'cc-haha-sidebar-width'
@@ -48,6 +57,8 @@ function getStoredSidebarWidth(): number {
   } catch { /* localStorage unavailable */ }
   return SIDEBAR_DEFAULT_WIDTH
 }
+
+export type GeneralSettingsCategory = 'appearance' | 'workflow' | 'agent' | 'desktop' | 'network'
 
 const SETTINGS_TABS = [
   'providers',
@@ -343,9 +354,12 @@ type UIStore = {
   sidebarOpen: boolean
   /** Expanded-state sidebar width in px, user-resizable within the clamp range. */
   sidebarWidth: number
+  /** Which edge of the desktop window the primary navigation sidebar docks to. */
+  sidebarPosition: SidebarPosition
   activeView: ActiveView
   activeSettingsTab: SettingsTab
   pendingSettingsTab: SettingsTab | null
+  pendingGeneralSettingsCategory: GeneralSettingsCategory | null
   pendingMemoryPath: string | null
   /** Where the extension market should open next (set by the composer + menu). */
   pendingMarketTarget: MarketTarget | null
@@ -367,9 +381,11 @@ type UIStore = {
   toggleSidebar: () => void
   setSidebarOpen: (open: boolean) => void
   setSidebarWidth: (width: number) => void
+  setSidebarPosition: (position: SidebarPosition) => void
   setActiveView: (view: ActiveView) => void
   setActiveSettingsTab: (tab: SettingsTab) => void
   setPendingSettingsTab: (tab: SettingsTab | null) => void
+  setPendingGeneralSettingsCategory: (category: GeneralSettingsCategory | null) => void
   setPendingMemoryPath: (path: string | null) => void
   setPendingMarketTarget: (target: MarketTarget | null) => void
   requestNewSession: () => void
@@ -399,9 +415,11 @@ export const useUIStore = create<UIStore>((set) => ({
   darkTheme: readStoredDarkTheme(),
   sidebarOpen: true,
   sidebarWidth: getStoredSidebarWidth(),
+  sidebarPosition: readStoredSidebarPosition(),
   activeView: 'code',
   activeSettingsTab: getStoredSettingsTab(),
   pendingSettingsTab: null,
+  pendingGeneralSettingsCategory: null,
   pendingMemoryPath: null,
   pendingMarketTarget: null,
   newSessionRequest: 0,
@@ -473,12 +491,18 @@ export const useUIStore = create<UIStore>((set) => ({
     persist(SIDEBAR_WIDTH_STORAGE_KEY, String(clamped))
     set({ sidebarWidth: clamped })
   },
+  setSidebarPosition: (position) => {
+    const normalized = normalizeSidebarPosition(position)
+    writeStoredSidebarPosition(normalized)
+    set({ sidebarPosition: normalized })
+  },
   setActiveView: (view) => set({ activeView: view }),
   setActiveSettingsTab: (tab) => {
     try { localStorage.setItem(ACTIVE_SETTINGS_TAB_STORAGE_KEY, tab) } catch { /* noop */ }
     set({ activeSettingsTab: tab })
   },
   setPendingSettingsTab: (tab) => set({ pendingSettingsTab: tab }),
+  setPendingGeneralSettingsCategory: (category) => set({ pendingGeneralSettingsCategory: category }),
   setPendingMemoryPath: (path) => set({ pendingMemoryPath: path }),
   setPendingMarketTarget: (target) => set({ pendingMarketTarget: target }),
   startNewSessionDraft: (workDir) => set(state => {

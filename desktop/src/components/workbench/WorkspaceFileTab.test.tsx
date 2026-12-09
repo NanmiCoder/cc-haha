@@ -279,6 +279,44 @@ describe('content states', () => {
     )
   })
 
+  it('renders a video payload through the workspace video preview', () => {
+    seedEntry('outputs/demo.mp4', {
+      state: 'ok',
+      previewType: 'video',
+      watchPath: 'outputs/demo.mp4',
+      mimeType: 'video/mp4',
+      size: 2048,
+      version: '123-2048',
+    })
+    const { container } = renderTab('outputs/demo.mp4')
+
+    const video = container.querySelector('video')
+    expect(video).not.toBeNull()
+    expect(video).toHaveAttribute('aria-label', 'outputs/demo.mp4')
+    expect(video?.getAttribute('src')).toContain(`/preview-fs/${SESSION}/outputs/demo.mp4?v=123-2048`)
+    expect(screen.queryByTestId('code-surface')).toBeNull()
+    expect(screen.queryByTestId('document-surface')).toBeNull()
+  })
+
+  it('renders an audio payload through the workspace audio preview', () => {
+    seedEntry('outputs/take.wav', {
+      state: 'ok',
+      previewType: 'audio',
+      watchPath: 'outputs/take.wav',
+      mimeType: 'audio/wav',
+      size: 4096,
+      version: '456-4096',
+    })
+    const { container } = renderTab('outputs/take.wav')
+
+    const audio = container.querySelector('audio')
+    expect(audio).not.toBeNull()
+    expect(audio).toHaveAttribute('aria-label', 'outputs/take.wav')
+    expect(audio?.getAttribute('src')).toContain(`/preview-fs/${SESSION}/outputs/take.wav?v=456-4096`)
+    expect(screen.queryByTestId('code-surface')).toBeNull()
+    expect(screen.queryByTestId('document-surface')).toBeNull()
+  })
+
   it('leaves a zoomed picture\'s scroll position to the picture, which has nothing to scroll until it has loaded', () => {
     // Restoring it here would be clamped to 0 by a picture not yet laid out at its zoom,
     // and the panel would then record that 0 over the position it was trying to restore.

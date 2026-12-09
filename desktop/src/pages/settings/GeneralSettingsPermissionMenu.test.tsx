@@ -27,6 +27,7 @@ describe('General settings default permission menu', () => {
   // left edge ran past the window and was clipped (#1474).
   it('opens the menu leftwards from the trigger at the end of the row', () => {
     render(<GeneralSettings />)
+    fireEvent.click(screen.getByRole('tab', { name: 'Agent 行为' }))
 
     fireEvent.click(screen.getByRole('button', { name: '询问权限' }))
 

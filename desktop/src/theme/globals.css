@@ -2485,6 +2485,101 @@ body.sidebar-resizing * {
   transform: translateX(0);
 }
 
+/* Right-docked primary sidebar overrides: move the resize handle to the inner
+   (left) edge, anchor fixed-width layers to the outer (right) edge so the
+   collapse/expand glide clips cleanly, and mirror horizontal motion & chevron
+   hover nudges. */
+.sidebar-shell[data-position="right"] .sidebar-resize-handle {
+  left: 0;
+  right: auto;
+}
+
+.sidebar-shell[data-position="right"] .sidebar-resize-handle::after {
+  left: 0;
+  right: auto;
+}
+
+.sidebar-shell[data-position="right"] .sidebar-layer {
+  left: auto;
+  right: 0;
+}
+
+.sidebar-shell[data-position="right"] .sidebar-layer--expanded-exiting {
+  animation-name: sidebar-expanded-exit-right;
+}
+
+.sidebar-shell[data-position="right"] .sidebar-layer--rail-entering {
+  animation-name: sidebar-rail-enter-right;
+}
+
+.sidebar-shell[data-position="right"] .sidebar-layer--rail-exiting {
+  animation-name: sidebar-rail-exit-right;
+}
+
+.sidebar-shell[data-position="right"] .sidebar-layer--expanded-entering .sidebar-band--header,
+.sidebar-shell[data-position="right"] .sidebar-layer--expanded-entering .sidebar-band--search,
+.sidebar-shell[data-position="right"] .sidebar-layer--expanded-entering .sidebar-band--nav,
+.sidebar-shell[data-position="right"] .sidebar-layer--expanded-entering .sidebar-band--list,
+.sidebar-shell[data-position="right"] .sidebar-layer--expanded-entering .sidebar-band--dock {
+  animation-name: sidebar-expanded-band-enter-right;
+}
+
+.sidebar-shell[data-position="right"] .sidebar-toggle-button--open:hover .sidebar-toggle-chevron {
+  transform: translateX(1.5px);
+}
+
+.sidebar-shell[data-position="right"] .sidebar-toggle-button--collapsed:hover .sidebar-toggle-chevron {
+  transform: translateX(-1.5px);
+}
+
+.sidebar-shell[data-position="right"] .sidebar-copy--hidden {
+  transform: translateX(10px);
+}
+
+@keyframes sidebar-expanded-exit-right {
+  from {
+    opacity: 1;
+    transform: translateX(0);
+  }
+  to {
+    opacity: 0;
+    transform: translateX(14px);
+  }
+}
+
+@keyframes sidebar-expanded-band-enter-right {
+  from {
+    opacity: 0;
+    transform: translateX(10px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes sidebar-rail-enter-right {
+  from {
+    opacity: 0;
+    transform: translateX(-8px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes sidebar-rail-exit-right {
+  from {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateX(8px) scale(0.96);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .sidebar-shell,
   .sidebar-panel,
@@ -2713,13 +2808,15 @@ body.sidebar-resizing * {
 .scroll-edge-fade {
   --scroll-edge-fade-top: var(--scroll-edge-fade-size);
   --scroll-edge-fade-bottom: var(--scroll-edge-fade-size);
+  --scroll-edge-fade-top-color: transparent;
+  --scroll-edge-fade-bottom-color: transparent;
   -webkit-mask-image:
     linear-gradient(
       to bottom,
-      transparent 0%,
+      var(--scroll-edge-fade-top-color) 0%,
       #000000 var(--scroll-edge-fade-top),
       #000000 calc(100% - var(--scroll-edge-fade-bottom)),
-      transparent 100%
+      var(--scroll-edge-fade-bottom-color) 100%
     ),
     linear-gradient(#000000, #000000);
   -webkit-mask-position: left, right;
@@ -2730,10 +2827,10 @@ body.sidebar-resizing * {
   mask-image:
     linear-gradient(
       to bottom,
-      transparent 0%,
+      var(--scroll-edge-fade-top-color) 0%,
       #000000 var(--scroll-edge-fade-top),
       #000000 calc(100% - var(--scroll-edge-fade-bottom)),
-      transparent 100%
+      var(--scroll-edge-fade-bottom-color) 100%
     ),
     linear-gradient(#000000, #000000);
   mask-position: left, right;
@@ -2745,10 +2842,17 @@ body.sidebar-resizing * {
 
 .scroll-edge-fade[data-fade-top="false"] {
   --scroll-edge-fade-top: 0px;
+  --scroll-edge-fade-top-color: #000000;
 }
 
 .scroll-edge-fade[data-fade-bottom="false"] {
   --scroll-edge-fade-bottom: 0px;
+  --scroll-edge-fade-bottom-color: #000000;
+}
+
+.scroll-edge-fade[data-fade-top="false"][data-fade-bottom="false"] {
+  -webkit-mask-image: none;
+  mask-image: none;
 }
 
 /* Clears the settings dock (8px inset + 30px row + 8px + hairline) with a
@@ -2930,28 +3034,37 @@ body.sidebar-resizing * {
   --edge-fade-distance: 1rem;
   --edge-fade-top: var(--edge-fade-distance);
   --edge-fade-bottom: var(--edge-fade-distance);
+  --edge-fade-top-color: transparent;
+  --edge-fade-bottom-color: transparent;
   -webkit-mask-image: linear-gradient(
     to bottom,
-    transparent 0,
+    var(--edge-fade-top-color) 0,
     #000000 var(--edge-fade-top),
     #000000 calc(100% - var(--edge-fade-bottom)),
-    transparent 100%
+    var(--edge-fade-bottom-color) 100%
   );
   mask-image: linear-gradient(
     to bottom,
-    transparent 0,
+    var(--edge-fade-top-color) 0,
     #000000 var(--edge-fade-top),
     #000000 calc(100% - var(--edge-fade-bottom)),
-    transparent 100%
+    var(--edge-fade-bottom-color) 100%
   );
 }
 
 .codex-edge-fade[data-fade-top="false"] {
   --edge-fade-top: 0px;
+  --edge-fade-top-color: #000000;
 }
 
 .codex-edge-fade[data-fade-bottom="false"] {
   --edge-fade-bottom: 0px;
+  --edge-fade-bottom-color: #000000;
+}
+
+.codex-edge-fade[data-fade-top="false"][data-fade-bottom="false"] {
+  -webkit-mask-image: none;
+  mask-image: none;
 }
 
 /* Hoisted thinking & turn-status rules (avoids per-instance inline <style> tags). */

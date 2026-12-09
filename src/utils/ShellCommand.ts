@@ -9,6 +9,10 @@ import {
   MAX_TASK_OUTPUT_BYTES_DISPLAY,
 } from './task/diskOutput.js'
 import { TaskOutput } from './task/TaskOutput.js'
+import {
+  killWindowsProcessTree,
+  type WindowsProcessTreeKillDeps,
+} from './windowsProcessTree.js'
 
 export type ExecResult = {
   stdout: string
@@ -32,7 +36,7 @@ export type ExecResult = {
 export type ShellCommand = {
   background: (backgroundTaskId: string) => boolean
   result: Promise<ExecResult>
-  kill: () => void
+  kill: () => Promise<void> | void
   status: 'running' | 'backgrounded' | 'completed' | 'killed'
   /**
    * Cleans up stream resources (event listeners).
@@ -64,6 +68,74 @@ export function killDetachedProcessGroup(pid: number): boolean {
   } catch {
     return false
   }
+}
+
+export type KillShellProcessTreeDeps = {
+  platform?: NodeJS.Platform
+  killPosixProcessGroup?: (pid: number) => boolean
+  killPosixTree?: (pid: number, signal: string) => void
+  killWindowsTree?: typeof killWindowsProcessTree
+  windowsKillDeps?: WindowsProcessTreeKillDeps
+}
+
+// Strictly below cleanupRegistry's 4_500ms ceiling so a hung taskkill.exe
+// still triggers killer.kill() + childProcess.kill() fallback inside gracefulShutdown.
+export const WINDOWS_SHELL_TREE_KILL_TIMEOUT_MS = 3_500
+
+function hasChildProcessExited(
+  childProcess: Pick<ChildProcess, 'exitCode'> & {
+    signalCode?: ChildProcess['signalCode']
+  },
+): boolean {
+  return childProcess.exitCode != null || childProcess.signalCode != null
+}
+
+export async function killShellProcessTree(
+  childProcess:
+    | (Pick<ChildProcess, 'pid' | 'exitCode' | 'kill'> & {
+        signalCode?: ChildProcess['signalCode']
+      })
+    | null
+    | undefined,
+  deps: KillShellProcessTreeDeps = {},
+): Promise<void> {
+  const pid = childProcess?.pid
+  if (!pid) {
+    return
+  }
+
+  const platform = deps.platform ?? process.platform
+  if (platform === 'win32') {
+    if (hasChildProcessExited(childProcess)) {
+      return
+    }
+    const killWindowsTree = deps.killWindowsTree ?? killWindowsProcessTree
+    const windowsKillDeps: WindowsProcessTreeKillDeps = {
+      timeoutMs: WINDOWS_SHELL_TREE_KILL_TIMEOUT_MS,
+      ...deps.windowsKillDeps,
+    }
+    let stopped = false
+    try {
+      stopped = await killWindowsTree(pid, windowsKillDeps)
+    } catch {
+      stopped = false
+    }
+    if (!stopped && !hasChildProcessExited(childProcess)) {
+      try {
+        childProcess.kill()
+      } catch {
+        // Process may have already exited
+      }
+    }
+    return
+  }
+
+  // Bash commands are spawned detached on POSIX, so npm/vite descendants
+  // share the shell's process group even if the CLI is exiting.
+  const killPosixGroup = deps.killPosixProcessGroup ?? killDetachedProcessGroup
+  const killPosixTree = deps.killPosixTree ?? treeKill
+  killPosixGroup(pid)
+  killPosixTree(pid, 'SIGKILL')
 }
 
 function prependStderr(prefix: string, stderr: string): string {
@@ -143,13 +215,14 @@ class ShellCommandImpl implements ShellCommand {
   #resultResolver: ((result: ExecResult) => void) | null = null
   #exitCodeResolver: ((code: number) => void) | null = null
   #boundAbortHandler: (() => void) | null = null
+  #killPromise: Promise<void> | null = null
   readonly taskOutput: TaskOutput
 
   static #handleTimeout(self: ShellCommandImpl): void {
     if (self.#shouldAutoBackground && self.#onTimeoutCallback) {
       self.#onTimeoutCallback(self.background.bind(self))
     } else {
-      self.#doKill(SIGTERM)
+      void self.#doKill(SIGTERM)
     }
   }
 
@@ -202,10 +275,13 @@ class ShellCommandImpl implements ShellCommand {
     if (this.#abortSignal.reason === 'interrupt') {
       return
     }
-    this.kill()
+    void this.kill()
   }
 
   #exitHandler(code: number | null, signal: NodeJS.Signals | null): void {
+    if (this.#status === 'killed') {
+      return
+    }
     const exitCode =
       code !== null && code !== undefined
         ? code
@@ -216,6 +292,9 @@ class ShellCommandImpl implements ShellCommand {
   }
 
   #errorHandler(): void {
+    if (this.#status === 'killed') {
+      return
+    }
     this.#resolveExitCode(1)
   }
 
@@ -262,7 +341,7 @@ class ShellCommandImpl implements ShellCommand {
           ) {
             this.#killedForSize = true
             this.#clearSizeWatchdog()
-            this.#doKill(SIGKILL)
+            void this.#doKill(SIGKILL)
           }
         },
         () => {
@@ -347,19 +426,23 @@ class ShellCommandImpl implements ShellCommand {
     }
   }
 
-  #doKill(code?: number): void {
+  #doKill(code?: number): Promise<void> {
     this.#status = 'killed'
-    if (this.#childProcess.pid) {
-      // Bash commands are spawned detached on POSIX, so npm/vite descendants
-      // share the shell's process group even if the CLI is exiting.
-      killDetachedProcessGroup(this.#childProcess.pid)
-      treeKill(this.#childProcess.pid, 'SIGKILL')
+    if (!this.#killPromise) {
+      const childProcess = this.#childProcess
+      this.#killPromise = childProcess?.pid
+        ? killShellProcessTree(childProcess)
+        : Promise.resolve()
+      const settle = (): void => {
+        this.#resolveExitCode(code ?? SIGKILL)
+      }
+      void this.#killPromise.then(settle, settle)
     }
-    this.#resolveExitCode(code ?? SIGKILL)
+    return this.#killPromise
   }
 
-  kill(): void {
-    this.#doKill()
+  kill(): Promise<void> {
+    return this.#doKill()
   }
 
   background(taskId: string): boolean {
@@ -445,7 +528,9 @@ class AbortedShellCommand implements ShellCommand {
     return false
   }
 
-  kill(): void {}
+  kill(): Promise<void> {
+    return Promise.resolve()
+  }
 
   cleanup(): void {}
 }
@@ -475,7 +560,9 @@ export function createFailedCommand(preSpawnError: string): ShellCommand {
     background(): boolean {
       return false
     },
-    kill(): void {},
+    kill(): Promise<void> {
+      return Promise.resolve()
+    },
     cleanup(): void {},
   }
 }

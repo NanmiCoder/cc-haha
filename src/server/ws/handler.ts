@@ -61,6 +61,7 @@ import { forgetAntigravitySwarmSessionMappingsForSession } from '../services/ant
 import {
   getPresetDefaultEnv,
   getPresetReasoningProviderKind,
+  resolveManagedSettingsModelForActiveProvider,
 } from '../services/providerRuntimeEnv.js'
 import { isOpenAIOfficialProviderId } from '../services/openaiOfficialProvider.js'
 import { isGrokOfficialProviderId } from '../services/grokOfficialProvider.js'
@@ -875,7 +876,9 @@ export type WebSocketData = {
   /** `p2p` is the desktop WebRTC endpoint's relay link; `browser-live` streams CDP screencast frames. */
   channel: 'client' | 'sdk' | 'p2p' | 'browser-live'
   browserLiveTabId?: string
+  browserLiveSessionId?: string
   browserLiveDetach?: () => void
+  browserLiveSwitchTab?: (tabId: string) => Promise<string>
   browserLiveClosed?: boolean
   /** True when the WebSocket client connected remotely (remote Desktop or remote H5 browser). */
   remoteClient?: boolean
@@ -5282,7 +5285,7 @@ export function translateCliMessage(cliMsg: any, sessionId: string): ServerMessa
               ...(parentToolUseId ? { originalToolUseId: block.tool_use_id } : {}),
               content: normalizeAskUserQuestionToolResult(
                 block.content,
-                cliMsg.toolUseResult,
+                cliMsg.toolUseResult ?? cliMsg.tool_use_result,
                 toolResultBlocks.length === 1 ? cliMsg.message.content : undefined,
               ),
               isError: !!block.is_error,
@@ -6899,11 +6902,17 @@ async function getDefaultRuntimeSettings(): Promise<RuntimeSettings> {
   const providerSettings = resolvedActiveId
     ? await providerService.getManagedSettings()
     : undefined
-  const modelSettings = providerSettings ?? userSettings
-  const modelContext =
-    typeof modelSettings.modelContext === 'string' && modelSettings.modelContext.trim()
-      ? modelSettings.modelContext
-      : undefined
+  const activeProvider = resolvedActiveId
+    ? providers.find((provider) => provider.id === resolvedActiveId)
+    : undefined
+  const managedModel = resolvedActiveId && providerSettings
+    ? resolveManagedSettingsModelForActiveProvider(providerSettings, resolvedActiveId, activeProvider)
+    : undefined
+  const modelContext = resolvedActiveId
+    ? managedModel?.modelContext
+    : (typeof userSettings.modelContext === 'string' && userSettings.modelContext.trim()
+      ? userSettings.modelContext
+      : undefined)
   let effort: string | undefined =
     resolveConfiguredEffortSetting(userSettings, {
       allowAntMaxEffortLevel: process.env.USER_TYPE === 'ant',
@@ -6915,12 +6924,9 @@ async function getDefaultRuntimeSettings(): Promise<RuntimeSettings> {
 
   let model: string | undefined
   if (resolvedActiveId) {
-    // Provider is active — only consult provider-managed cc-haha settings.
-    // Global ~/.claude/settings.json model values must not bleed into provider mode.
-    const baseModel =
-      typeof modelSettings.model === 'string' && modelSettings.model.trim()
-        ? modelSettings.model
-        : ''
+    // Provider is active — only consult provider-managed cc-haha settings when
+    // owned by and in sync with the active provider.
+    const baseModel = managedModel?.model ?? ''
     if (baseModel) {
       model = baseModel
       if (modelContext) model += `:${modelContext}`
@@ -6936,7 +6942,6 @@ async function getDefaultRuntimeSettings(): Promise<RuntimeSettings> {
       model = model || DEEPSEEK_ACCOUNT_PROVIDER.models.main
       effort = await normalizeSavedProviderRuntimeEffort(resolvedActiveId, model, effort)
     } else {
-      const activeProvider = providers.find((provider) => provider.id === resolvedActiveId)
       effort = await normalizeSavedProviderRuntimeEffort(
         resolvedActiveId,
         model ?? activeProvider?.models.main ?? '',

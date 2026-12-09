@@ -65,12 +65,20 @@ import { AgentProfileChip } from './AgentProfileChip'
 import { AgentTeamChip } from './AgentTeamChip'
 import { ComputerUseEnableDialog } from '@/components/computer-use/ComputerUseEnableDialog'
 import { BrowserUseEnableDialog, BrowserUseTargetPill } from '@/components/browser-use/BrowserUseEnableDialog'
+import { RemoteBrowserLiveViewModal } from '@/components/browser-use/RemoteBrowserLiveViewModal'
 import { AgentTeamsCostDialog } from '@/components/agentTeams/AgentTeamsCostDialog'
-import { withAgentTeamRequest, withAntigravitySwarmRequest } from '@/lib/agentTeamRequest'
+import {
+  isAntigravitySwarmRequest,
+  isLeadingSlashCommand,
+  withAgentTeamRequest,
+  withAntigravitySwarmRequest,
+} from '@/lib/agentTeamRequest'
 import { withBrowserUseRequest } from '@/lib/browserUseRequest'
+import { workspaceOpen } from '@/lib/workspace/openTarget'
 import { recordRecentSkills } from '@/lib/recentSkills'
 import { composerReferencesApi, mentionProviderId } from '@/api/composerReferences'
 import { useCapabilityCatalogStore } from '@/stores/capabilityCatalogStore'
+import { primeCompletionSound } from '@/lib/completionSound'
 import type { ComposerReferenceCandidate } from '@/types/composerReference'
 import { LocalSlashCommandPanel, type LocalSlashCommandName } from './LocalSlashCommandPanel'
 import { getSlashCommandOptionId, SlashCommandMenu } from './SlashCommandMenu'
@@ -141,6 +149,10 @@ const RUNTIME_EFFORT_LEVELS: ReadonlyArray<NonNullable<RuntimeSelection['effortL
 
 function isRuntimeEffortLevel(value: string | undefined): value is NonNullable<RuntimeSelection['effortLevel']> {
   return RUNTIME_EFFORT_LEVELS.some((level) => level === value)
+}
+
+function formatAgentTeamScopeKey(sessionId: string, clearGeneration = 0): string {
+  return `${sessionId}:${clearGeneration}`
 }
 
 /**
@@ -225,6 +237,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   const [launchTransitioning, setLaunchTransitioning] = useState(false)
   const [editingQueuedMessageId, setEditingQueuedMessageId] = useState<string | null>(null)
   const [editingQueuedMessageText, setEditingQueuedMessageText] = useState('')
+  const [remoteLiveViewOpen, setRemoteLiveViewOpen] = useState(false)
   const composingRef = useRef(false)
   const composerRef = useRef<MentionComposerHandle>(null)
   const composerContainerRef = useRef<HTMLDivElement>(null)
@@ -313,6 +326,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   const queuedUserMessages = sessionState?.queuedUserMessages ?? []
   const promptSuggestion = sessionState?.promptSuggestion ?? null
   const nextPromptSuggestionsEnabled = useSettingsStore((state) => state.nextPromptSuggestionsEnabled)
+  const agentTeamsDefaultForNewSessions = useSettingsStore((state) => state.agentTeamsDefaultForNewSessions)
   const runtimeSelection = useSessionRuntimeStore((state) =>
     activeTabId ? state.selections[activeTabId] : undefined,
   )
@@ -324,6 +338,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   const runtimeModelLabel = runtimeSelection?.modelId ?? currentModel?.name ?? currentModel?.id
   const sideChat = useSideChatStore(state => activeTabId ? state.entries[activeTabId] : undefined)
   const listedSession = useSessionStore((state) => activeTabId ? state.sessions.find((session) => session.id === activeTabId) ?? null : null)
+  const isLocallyCreatedEmptySession = useSessionStore((state) => Boolean(activeTabId && state.locallyCreatedEmptySessionIds?.has(activeTabId)))
   const activeSession = listedSession ?? (sideChat ? { ...sideChat, id: sideChat.sessionId, workDirExists: true, workspaceState: 'available' as const, messageCount: 1, projectRoot: sideChat.workDir } : null)
   const antigravity = useProviderStore((state) => state.antigravity)
   const antigravityEnabled = useProviderStore((state) => state.antigravityEnabled)
@@ -451,6 +466,12 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   // they used to spell the condition out separately, which is how one branch
   // ends up locked while the other keeps accepting text.
   const composerDisabled = isWorkspaceMissing || launchTransitioning || isPreparingTurn || questionPending
+  // On a touch-H5 phone, focusing the composer raises the soft keyboard. The
+  // model sheet already avoids that on close; a model pick must not undo it.
+  const focusComposerAfterModelSelect = useCallback(() => {
+    if (!visible || composerDisabled || isTouchH5Document()) return
+    composerRef.current?.focus()
+  }, [composerDisabled, visible])
   // A hidden composer keeps its state but is not where the user is looking, so
   // dictation started in it must not survive the switch.
   const dictation = useComposerDictation({
@@ -469,6 +490,27 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   const isHeroComposer = variant === 'hero' && !isMemberSession && !compact
   const resolvedWorkDir = activeSession?.workDir || gitInfo?.workDir || undefined
   const showLaunchControls = !isMemberSession && !sideChat && messageCount === 0
+  const clearGeneration = sessionState?.clearGeneration ?? 0
+  const agentTeamScopeKey = activeTabId ? formatAgentTeamScopeKey(activeTabId, clearGeneration) : '__none__'
+  const isConfirmedEmptySession = Boolean(
+    sessionState?.historyStatus !== 'error' && (
+      sessionState?.confirmedEmptyHistory === true ||
+      (sessionState?.historyHydrated === true && sessionState?.historyStatus === 'ready') ||
+      isLocallyCreatedEmptySession
+    ),
+  )
+  const isEmptyNewSession = Boolean(
+    activeTabId &&
+    listedSession &&
+    !isMemberSession &&
+    !sideChat &&
+    isConfirmedEmptySession &&
+    messageCount === 0 &&
+    chatState === 'idle' &&
+    !isPreparingTurn,
+  )
+  const applyPrefillAgentTeamRef = useRef<((armed: boolean, scopeKey?: string) => void) | null>(null)
+  const transferAgentTeamScopeRef = useRef<((fromKey: string, toKey: string) => void) | null>(null)
   const sideChatAvailable = !isLean && (Boolean(sideChat) || messageCount > 0)
   // `useCompactControls` is about room, so it asks the column how wide it is —
   // never "is a side panel open". Until a measurement lands (jsdom, first
@@ -523,13 +565,14 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     [],
   )
   const promptOptimize = usePromptOptimize({
-    sessionId: !isMemberSession ? (activeTabId ?? null) : null,
-    disabled: composerDisabled || dictationLive || (showLaunchControls && !launchReady),
+    sessionId: !isMemberSession && !isAntigravity ? (activeTabId ?? null) : null,
+    disabled: composerDisabled || dictationLive || isAntigravity || (showLaunchControls && !launchReady),
     getDraft: getPromptOptimizeDraft,
     applyDraft: applyOptimizedDraft,
   })
   const canOptimizePrompt =
     !isMemberSession &&
+    !isAntigravity &&
     Boolean(activeTabId) &&
     !composerDisabled &&
     !dictationLive &&
@@ -557,6 +600,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     setReferenceOptionId(undefined)
     setFileSearchOpen(false)
     setSlashMenuOpen(false)
+    setRemoteLiveViewOpen(false)
   }, [referenceContext])
 
   // The under-card strip only holds interactive launch controls for an empty
@@ -577,6 +621,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     !isPreparingTurn &&
     (!showLaunchControls || launchReady || !!pendingSlashUiAction) &&
     (input.trim().length > 0 || (!isMemberSession && (attachments.length > 0 || hasWorkspaceReferences)))
+  const showStopAction = stopOffer !== null && (!canSubmit || isMemberSession || questionPending)
   const composerAttachments = useMemo(
     () => [
       ...attachments,
@@ -753,10 +798,14 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
         composerRef.current?.setSelectionOffsets(composerPrefill.text.length)
       }
     })
+    if (typeof composerPrefill.agentTeamArmed === 'boolean') {
+      applyPrefillAgentTeamRef.current?.(composerPrefill.agentTeamArmed, agentTeamScopeKey)
+    }
     clearComposerPrefill(activeTabId, composerPrefill.nonce)
   }, [
     activeTabId,
     addWorkspaceReference,
+    agentTeamScopeKey,
     clearComposerPrefill,
     clearWorkspaceReferences,
     composerPrefill,
@@ -1174,12 +1223,29 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
       setRepositoryLaunchDraft(newId, repositoryLaunchDraft)
     }
     useSessionRuntimeStore.getState().moveSelection(oldId, newId)
+    transferAgentTeamScopeRef.current?.(
+      formatAgentTeamScopeKey(oldId, chatStore.sessions[oldId]?.clearGeneration ?? 0),
+      formatAgentTeamScopeKey(newId, 0),
+    )
     disconnectSession(oldId)
     replaceTabSession(oldId, newId)
     connectToSession(newId)
-    deleteSession(oldId).catch(() => {})
+    if (useSessionStore.getState().pinnedSessionIds.includes(oldId)) {
+      void sessionStore.migratePinnedSession(oldId, newId)
+        .catch(() => {
+          useUIStore.getState().addToast({
+            type: 'error',
+            message: t('sidebar.pinSessionFailed'),
+          })
+        })
+        .finally(() => {
+          deleteSession(oldId).catch(() => {})
+        })
+    } else {
+      deleteSession(oldId).catch(() => {})
+    }
     return newId
-  }, [activeTabId, isAntigravity, isLean])
+  }, [activeTabId, isAntigravity, isLean, t])
 
   const handleLaunchWorkDirChange = useCallback(async (newWorkDir: string) => {
     updateRepositoryLaunchDraft(() => ({
@@ -1285,6 +1351,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     }
 
     if (showLaunchControls && (!launchReady || launchTransitioning)) return
+    primeCompletionSound()
     promptOptimize.notifyDraftChanged()
 
     const workspaceReferencePrompt = !isMemberSession
@@ -1298,8 +1365,11 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     const joinedContent = [workspaceReferencePrompt, serializedText].filter(Boolean).join('\n\n')
     // Agent Team / Browser Use armed in the + menu: the model gets the
     // instruction block, the bubble keeps what the user typed plus the chip.
+    // Never wrap leading slash commands (`/clear`, `/init`, `/plan`, etc.) so
+    // server/CLI/Antigravity command dispatch still sees the command verbatim.
+    const isSlashCommandInput = isLeadingSlashCommand(joinedContent)
     const sendAsBrowserUse = capabilityMenu.browserUse.armed && !isMemberSession
-    const sendAsTeam = capabilityMenu.agentTeamArmed && !isMemberSession
+    const sendAsTeam = capabilityMenu.agentTeamArmed && !isMemberSession && !isSlashCommandInput
     const contentWithBrowser = sendAsBrowserUse
       ? withBrowserUseRequest(joinedContent, capabilityMenu.browserUse.preferredTarget)
       : joinedContent
@@ -1476,7 +1546,19 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
       promptHistory.resetHistory()
     }
     recordRecentSkills(mentions.flatMap(mention => mention.kind === 'skill' && mention.id ? [mention.id] : []))
-    if (sendAsTeam) capabilityMenu.disarmAgentTeam()
+    const shouldDisarmTeam = sendAsTeam || (
+      capabilityMenu.agentTeamArmed &&
+      !isMemberSession &&
+      isAntigravity &&
+      isAntigravitySwarmRequest(joinedContent)
+    )
+    if (shouldDisarmTeam) {
+      const targetClearGen = useChatStore.getState().sessions[targetSessionId]?.clearGeneration ?? 0
+      capabilityMenu.disarmAgentTeam(formatAgentTeamScopeKey(targetSessionId, targetClearGen))
+      if (targetSessionId !== activeTabId) {
+        capabilityMenu.disarmAgentTeam(agentTeamScopeKey)
+      }
+    }
     if (sendAsBrowserUse) capabilityMenu.browserUse.disarm()
     // The send can wait for the launch branch to be read again. If the user moved
     // to another chat meanwhile, the editor holds that chat's draft now, not what
@@ -1863,6 +1945,10 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     references: composerReferences,
     lean: isLean,
     antigravity: isAntigravity,
+    defaultAgentTeamArmed: agentTeamsDefaultForNewSessions,
+    agentTeamDefaultEligible: isEmptyNewSession,
+    agentTeamScopeKey,
+    agentTeamDraftEmpty: input.trim().length === 0 && attachments.length === 0 && !hasWorkspaceReferences,
     // A lean conversation's mode is fixed; its row only says so. A phone's "+"
     // sheet opens its own sheet from a settings row instead.
     agentProfile: isLean && !isAntigravity && !isMobileComposer ? { value: 'lean' } : undefined,
@@ -1895,6 +1981,17 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
       onClose: () => setPlusMenuOpen(false),
     },
   })
+  applyPrefillAgentTeamRef.current = capabilityMenu.setAgentTeamArmed
+  transferAgentTeamScopeRef.current = capabilityMenu.transferAgentTeamScope
+  const handleOpenRemoteLiveView = useCallback(() => {
+    if (activeTabId) {
+      const opened = workspaceOpen.remoteBrowser(activeTabId, {
+        hostLabel: capabilityMenu.browserUse.remoteHostName ?? null,
+      })
+      if (opened) return
+    }
+    setRemoteLiveViewOpen(true)
+  }, [activeTabId, capabilityMenu.browserUse.remoteHostName])
 
   const composerPlaceholder =
     capabilityMenu.agentTeamArmed && !isWorkspaceMissing && !questionPending && !isMemberSession
@@ -2247,7 +2344,9 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
               {capabilityMenu.browserUse.armed ? (
                 <BrowserUseTargetPill
                   target={capabilityMenu.browserUse.preferredTarget}
-                  onChange={capabilityMenu.browserUse.setPreferredTarget}
+                  remoteHostName={capabilityMenu.browserUse.remoteOnly ? capabilityMenu.browserUse.remoteHostName : undefined}
+                  onOpenLiveView={capabilityMenu.browserUse.remoteOnly ? handleOpenRemoteLiveView : undefined}
+                  onChange={capabilityMenu.browserUse.remoteOnly ? undefined : capabilityMenu.browserUse.setPreferredTarget}
                   onRemove={capabilityMenu.browserUse.disarm}
                   touch
                 />
@@ -2327,7 +2426,9 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
                   {!isMobileComposer && capabilityMenu.browserUse.armed && !isMemberSession ? (
                     <BrowserUseTargetPill
                       target={capabilityMenu.browserUse.preferredTarget}
-                      onChange={capabilityMenu.browserUse.setPreferredTarget}
+                      remoteHostName={capabilityMenu.browserUse.remoteOnly ? capabilityMenu.browserUse.remoteHostName : undefined}
+                      onOpenLiveView={capabilityMenu.browserUse.remoteOnly ? handleOpenRemoteLiveView : undefined}
+                      onChange={capabilityMenu.browserUse.remoteOnly ? undefined : capabilityMenu.browserUse.setPreferredTarget}
                       onRemove={capabilityMenu.browserUse.disarm}
                     />
                   ) : null}
@@ -2393,6 +2494,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
                   disabled={isActive}
                   compact={useCompactControls}
                   fluid={isMobileComposer}
+                  onSelectComplete={focusComposerAfterModelSelect}
                 />
               )}
               {memberRuntimeSelection && (
@@ -2403,43 +2505,30 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
                   disabled={isActive || memberRuntimeSaving || !memberRuntimeEditable}
                   compact={useCompactControls}
                   fluid={isMobileComposer}
+                  onSelectComplete={focusComposerAfterModelSelect}
                 />
               )}
               <VoiceInputButton dictation={dictation} blocked={composerDisabled} mobile={isMobileComposer} />
-              {!isMemberSession && activeTabId && (
+              {!isMemberSession && !isAntigravity && activeTabId && (
                 <PromptOptimizeButton
                   controller={promptOptimize}
                   canOptimize={canOptimizePrompt}
                   mobile={isMobileComposer}
                 />
               )}
-              {stopOffer === 'background' || (stopOffer === 'turn' && canSubmit && !isMemberSession) ? (
-                // Stopping background work, or stopping a running turn while a
-                // follow-up message is ready to queue: 36px 11px-radius stop key beside the primary CTA.
-                <Button
-                  variant="primary"
-                  size="md"
-                  shape="key"
-                  onClick={() => stopGeneration(activeTabId!)}
-                  aria-label={t('common.stop')}
-                  title={t('chat.stopTitle')}
-                  className={`shrink-0 hover:bg-[var(--color-error)] hover:text-[var(--color-on-error)] ${isMobileComposer ? 'h-11 w-11' : ''}`}
-                  icon={<Square data-icon="stop" size={isMobileComposer ? 12 : 11} strokeWidth={1.75} fill="currentColor" aria-hidden="true" />}
-                />
-              ) : null}
-              {/* Morphing 36px 11px-radius V6C send key (44px on mobile touch): switches cleanly
-                  between Send (up-arrow, sculptural `.v6c-send-btn`), Queue/Steer (when a turn is
-                  running and draft is ready), and Stop (ink key turning destructive on hover when
-                  a turn is running with empty draft). */}
+              {/* Single morphing 36px 11px-radius V6C action key (44px on mobile touch):
+                  switches in place between Stop (while a turn or background work is active
+                  and no draft is ready) and Send/Queue (once a draft or attachment is ready),
+                  never rendering two action keys side by side. */}
               <Button
-                variant={stopOffer === 'turn' && (!canSubmit || isMemberSession) ? 'primary' : 'accent'}
+                variant={showStopAction ? 'primary' : 'accent'}
                 size="md"
                 shape="key"
-                onClick={stopOffer === 'turn' && (!canSubmit || isMemberSession) ? () => stopGeneration(activeTabId!) : handleSubmit}
-                disabled={stopOffer === 'turn' && (!canSubmit || isMemberSession) ? false : !canSubmit}
-                aria-label={stopOffer === 'turn' && (!canSubmit || isMemberSession) ? t('common.stop') : isMemberSession ? t('common.send') : t('common.run')}
+                onClick={showStopAction ? () => stopGeneration(activeTabId!) : handleSubmit}
+                disabled={showStopAction ? false : !canSubmit}
+                aria-label={showStopAction ? t('common.stop') : isMemberSession ? t('common.send') : t('common.run')}
                 title={
-                  stopOffer === 'turn' && (!canSubmit || isMemberSession)
+                  showStopAction
                     ? t('chat.stopTitle')
                     : isMemberSession
                       ? t('common.send')
@@ -2448,11 +2537,11 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
                 // 44px on touch is the platform minimum for a primary target;
                 // the desktop key sits at 36×36 (`size="md" shape="key"`).
                 className={`shrink-0 ${
-                  stopOffer === 'turn' && (!canSubmit || isMemberSession)
+                  showStopAction
                     ? 'hover:bg-[var(--color-error)] hover:text-[var(--color-on-error)]'
                     : ''
                 } ${isMobileComposer ? 'h-11 w-11' : ''}`}
-                icon={stopOffer === 'turn' && (!canSubmit || isMemberSession)
+                icon={showStopAction
                   ? <Square data-icon="stop" size={isMobileComposer ? 12 : 11} strokeWidth={1.75} fill="currentColor" aria-hidden="true" />
                   : <ArrowUp data-icon="send" size={isMobileComposer ? 18 : 16} strokeWidth={1.75} aria-hidden="true" />}
               />
@@ -2501,6 +2590,13 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
         <input ref={fileInputRef} type="file" multiple className="hidden" onChange={handleFileSelect} />
       </div>
       <ComposerReferenceDetail mention={referenceDetail} onClose={() => setReferenceDetail(null)} />
+      {remoteLiveViewOpen ? (
+        <RemoteBrowserLiveViewModal
+          open={remoteLiveViewOpen}
+          onClose={() => setRemoteLiveViewOpen(false)}
+          sessionId={activeTabId ?? undefined}
+        />
+      ) : null}
     </div>
   )
 }

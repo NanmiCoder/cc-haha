@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from 'react'
+import { useEffect, useId, useState, type ReactNode } from 'react'
 import {
   SettingsGroup,
   SettingsRow,
@@ -26,7 +26,7 @@ import { useServerConnectionStore } from '@/stores/serverConnectionStore'
  * `localStorage`, so two windows stay in sync through the shared `storage`
  * event rather than a per-window cache.
  */
-export function RemoteSwitchSettings() {
+export function RemoteSwitchSettings({ titleBadge }: { titleBadge?: ReactNode } = {}) {
   const t = useTranslation()
   const isRemoteWindow = useServerConnectionStore((state) => state.activeMode === 'remote')
   const [preference, setPreference] = useState<RemoteSwitchPreference>(() => readRemoteSwitchPreference())
@@ -75,7 +75,7 @@ export function RemoteSwitchSettings() {
 
   return (
     <SettingsSection
-      title={t('settings.remoteSwitch.title')}
+      title={titleBadge ? <span className="inline-flex flex-wrap items-center gap-1.5"><span>{t('settings.remoteSwitch.title')}</span>{titleBadge}</span> : t('settings.remoteSwitch.title')}
       description={t('settings.remoteSwitch.description')}
     >
       <SettingsGroup>

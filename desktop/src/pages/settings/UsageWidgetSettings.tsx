@@ -1,4 +1,4 @@
-import { useEffect } from 'react'
+import { useEffect, type ReactNode } from 'react'
 import { PanelTop } from 'lucide-react'
 import { Button } from '@/components/ui/Button'
 import { SegmentedControl } from '@/components/ui/SegmentedControl'
@@ -14,7 +14,7 @@ import { getDesktopHost } from '@/lib/desktopHost'
 import { useServerConnectionStore } from '@/stores/serverConnectionStore'
 import { useUsageSummaryStore } from '@/stores/usageSummaryStore'
 
-export function UsageWidgetSettings() {
+export function UsageWidgetSettings({ titleBadge }: { titleBadge?: ReactNode } = {}) {
   const t = useTranslation()
   const host = getDesktopHost()
   // The floating widget is an auxiliary window fixed to the local connection,
@@ -34,7 +34,9 @@ export function UsageWidgetSettings() {
   if (!host.isDesktop || isRemoteMode) return null
 
   return (
-    <SettingsSection title={t('usageWidget.settingsTitle')}>
+    <SettingsSection
+      title={titleBadge ? <span className="inline-flex flex-wrap items-center gap-1.5"><span>{t('usageWidget.settingsTitle')}</span>{titleBadge}</span> : t('usageWidget.settingsTitle')}
+    >
       <SettingsGroup>
         <SettingsRow
           title={t('usageWidget.settingsDisplayModeTitle')}

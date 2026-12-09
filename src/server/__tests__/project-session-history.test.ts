@@ -340,3 +340,93 @@ it('refreshes indexed history and resolves parent and child rows separately afte
   expect((await service.listProjectHistory({ projectRoot: child })).sessions.map(session => session.id)).toEqual([idFor(901), idFor(902)])
   expect((await service.listProjectPreviews()).projects).toEqual([{ projectRoot, total: 1 }, { projectRoot: child, total: 2 }])
 })
+
+describe('pinned session preview hydration', () => {
+  it('always hydrates non-archived pinned sessions older than perProjectLimit without duplicating recent ones or including archived pins', async () => {
+    const rows = await Promise.all(Array.from({ length: 10 }, (_, n) => seed(n)))
+    const { DesktopUiPreferencesService } = await import('../services/desktopUiPreferencesService.js')
+    const { writeSessionArchive } = await import('../../utils/sessionArchiveStore.js')
+    const prefs = new DesktopUiPreferencesService()
+    // Pin #1 (inside top-2), #3 (inside limit*2 fallback tail but past limit),
+    // #8 (far past limit*2), and #9 (pinned + archived).
+    await prefs.updateSidebarPreferences({
+      pinnedSessions: [idFor(8), idFor(3), idFor(1), idFor(9)],
+    })
+    writeSessionArchive(configDir, idFor(9), true)
+
+    const service = new SessionService(gateway(rows, 'on'))
+    const internals = service as unknown as { hydrateIndexedSession: (...args: unknown[]) => Promise<unknown> }
+    const hydrate = spyOn(internals, 'hydrateIndexedSession')
+    try {
+      const preview = await service.listProjectPreviews(2)
+      // Pinned rows do not consume the per-project unpinned preview budget:
+      // unpinned top-2 are #0 and #2, plus non-archived pinned #1, #3, #8.
+      expect(preview.sessions.map(session => session.id)).toEqual([
+        idFor(0), idFor(1), idFor(2), idFor(3), idFor(8),
+      ])
+      expect(preview.projects).toEqual([
+        { projectRoot, total: 9, archivedTotal: 1 },
+      ])
+      expect(preview.total).toBe(9)
+      expect(hydrate).toHaveBeenCalledTimes(5)
+
+      // Updating pinnedSessions invalidates immediately on the next preview call without rebuilding catalog.
+      await prefs.updateSidebarPreferences({
+        pinnedSessions: [idFor(7)],
+      })
+      const updated = await service.listProjectPreviews(2)
+      expect(updated.sessions.map(session => session.id)).toEqual([
+        idFor(0), idFor(1), idFor(7),
+      ])
+    } finally {
+      hydrate.mockRestore()
+    }
+  })
+
+  it('keeps perProjectLimit unpinned sessions hydrated even when all newest sessions in a project are pinned', async () => {
+    const rows = await Promise.all(Array.from({ length: 14 }, (_, n) => seed(n)))
+    const { DesktopUiPreferencesService } = await import('../services/desktopUiPreferencesService.js')
+    await new DesktopUiPreferencesService().updateSidebarPreferences({
+      pinnedSessions: [idFor(0), idFor(1), idFor(2), idFor(3), idFor(4), idFor(5)],
+    })
+
+    const service = new SessionService(gateway(rows, 'on'))
+    const preview = await service.listProjectPreviews(6)
+
+    // 6 pinned (#0..#5) + 6 newest unpinned (#6..#11), never starving the project list.
+    expect(preview.sessions.map(session => session.id)).toEqual(
+      Array.from({ length: 12 }, (_, n) => idFor(n)),
+    )
+    expect(preview.projects).toEqual([{ projectRoot, total: 14 }])
+    expect(preview.total).toBe(14)
+  })
+
+  it('retries preview hydration when pinned sessions change mid-flight', async () => {
+    const rows = await Promise.all(Array.from({ length: 8 }, (_, n) => seed(n)))
+    const { DesktopUiPreferencesService } = await import('../services/desktopUiPreferencesService.js')
+    const prefs = new DesktopUiPreferencesService()
+    await prefs.updateSidebarPreferences({ pinnedSessions: [idFor(6)] })
+
+    const service = new SessionService(gateway(rows, 'on'))
+    const internals = service as unknown as {
+      hydrateIndexedSession: (row: IndexedSessionRow, ...args: unknown[]) => Promise<unknown>
+    }
+    const original = internals.hydrateIndexedSession.bind(service)
+    let mutated = false
+    const hydrate = spyOn(internals, 'hydrateIndexedSession').mockImplementation(async (row, ...rest) => {
+      if (!mutated && row.id === idFor(6)) {
+        mutated = true
+        await prefs.updateSidebarPreferences({ pinnedSessions: [idFor(7)] })
+      }
+      return original(row, ...rest)
+    })
+    try {
+      const preview = await service.listProjectPreviews(2)
+      expect(preview.sessions.map(session => session.id)).toEqual([
+        idFor(0), idFor(1), idFor(7),
+      ])
+    } finally {
+      hydrate.mockRestore()
+    }
+  })
+})

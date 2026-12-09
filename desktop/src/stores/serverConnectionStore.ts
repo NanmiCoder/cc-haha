@@ -198,7 +198,12 @@ function applyProfilesState(
 
 async function saveOpenTabsBeforeSwitch() {
   const { useTabStore } = await import('./tabStore')
-  useTabStore.getState().saveTabs()
+  const tabStore = useTabStore.getState()
+  // Never overwrite a remote profile's persisted tabs with [] when switching
+  // away before restoreTabs() ever ran (e.g. from startup recovery).
+  if (tabStore.tabs.length > 0) {
+    tabStore.saveTabs()
+  }
 }
 
 const PUBLIC_ACCESS_ACTIVE_STATES = new Set(['connecting', 'online', 'reconnecting'])
@@ -382,6 +387,8 @@ async function resetStoresForServerSwitch(defaultWorkDir?: string | null) {
     { useChatStore },
     { useProviderStore },
     { useBrowserUseStore },
+    { useTeamStore },
+    { useTeamPlanStore },
     { useUIStore },
   ] = await Promise.all([
     import('./tabStore'),
@@ -389,19 +396,15 @@ async function resetStoresForServerSwitch(defaultWorkDir?: string | null) {
     import('./chatStore'),
     import('./providerStore'),
     import('./browserUseStore'),
+    import('./teamStore'),
+    import('./teamPlanStore'),
     import('./uiStore'),
   ])
   useTabStore.getState().resetInMemoryTabsForProfileSwitch()
   useBrowserUseStore.getState().reset()
-  useSessionStore.setState({
-    sessions: [],
-    activeSessionId: null,
-    projectHistory: {},
-    projectSessionTotals: {},
-    projectArchivedTotals: {},
-    isLoading: false,
-    error: null,
-  })
+  useTeamStore.getState().clearTeam()
+  useTeamPlanStore.getState().reset()
+  useSessionStore.getState().resetForServerSwitch()
   useChatStore.setState({
     sessions: {},
   })
@@ -455,7 +458,7 @@ export const useServerConnectionStore = create<ServerConnectionStore>((set, get)
       // environment *this* window shows is this window's own connection. A
       // remote window must never adopt the process-wide active profile just
       // because another window switched.
-      const own = await host.serverWindows.getOwnConnection().catch(() => null)
+      const own = await host.serverWindows?.getOwnConnection().catch(() => null) ?? null
       applyProfilesState(
         { ...state, activeProfileId: own?.profileId ?? state.activeProfileId, activeMode: own?.mode ?? state.activeMode },
         set,
@@ -475,7 +478,7 @@ export const useServerConnectionStore = create<ServerConnectionStore>((set, get)
           hostSubscriptionInstalled = false
         })
       }
-      if (!windowsSubscriptionInstalled) {
+      if (!windowsSubscriptionInstalled && host.serverWindows?.onWindowsChanged) {
         windowsSubscriptionInstalled = true
         void host.serverWindows.onWindowsChanged((change) => {
           if (change.type === 'local-service-changed') {
@@ -510,12 +513,17 @@ export const useServerConnectionStore = create<ServerConnectionStore>((set, get)
 
   refreshServerStatus: async () => {
     const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now()
+    const generationAtStart = get().switchGeneration
+    const profileAtStart = get().activeProfileId
+    const isStale = () =>
+      get().switchGeneration !== generationAtStart || get().activeProfileId !== profileAtStart
     set((current) => ({
       connectionStatus: current.connectionStatus === 'online' ? 'online' : 'connecting',
       lastError: null,
     }))
     try {
       const status = await serverStatusApi.getStatus({ timeout: 8_000 })
+      if (isStale()) return
       const elapsed = Math.max(
         1,
         Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt),
@@ -547,6 +555,7 @@ export const useServerConnectionStore = create<ServerConnectionStore>((set, get)
         insecurePublicHttp: mode === 'remote' ? isInsecurePublicHttpServerUrl(getBaseUrl()) : false,
       })
     } catch (error) {
+      if (isStale()) return
       set({
         connectionStatus: 'error',
         lastError: error instanceof Error ? error.message : String(error),
@@ -691,6 +700,9 @@ export const useServerConnectionStore = create<ServerConnectionStore>((set, get)
     // `mainWindow`, so profile management becomes reachable again. Unlike the
     // profile-switch channel, `server-windows:open` is not main-window gated.
     if (profileId === LOCAL_SERVER_PROFILE_ID) {
+      if (!host.serverWindows?.open) {
+        return get().requestSwitchProfile(LOCAL_SERVER_PROFILE_ID)
+      }
       try {
         await host.serverWindows.open({ mode: 'local' })
         return true

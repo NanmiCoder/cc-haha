@@ -10,7 +10,7 @@ export type MobilePushPlatform = 'ios' | 'android'
  * any computer can send. `desktop`: the phone keeps pulling from this computer.
  */
 export type MobilePushProvider = 'expo' | 'desktop'
-export type PushDelivery = { token: string; platform: MobilePushPlatform; kind: 'notification' | 'liveActivity'; provider?: MobilePushProvider; payload: Record<string, unknown> }
+export type PushDelivery = { token: string; platform: MobilePushPlatform; kind: 'notification' | 'liveActivity'; provider?: MobilePushProvider; collapseId?: string; payload: Record<string, unknown> }
 export type PushTransport = { configured(platform: MobilePushPlatform, provider?: MobilePushProvider): boolean; send(delivery: PushDelivery): Promise<'sent' | 'invalidToken'> }
 const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url')
 
@@ -36,7 +36,7 @@ export class DirectMobilePushTransport implements PushTransport {
       let settled = false
       const finish = (error?: Error, result: 'sent' | 'invalidToken' = 'sent') => { if (settled) return; settled = true; clearTimeout(timer); connection.close(); error ? reject(error) : resolve(result) }
       connection.on('error', () => finish(new Error('APNs connection failed')))
-      const request = connection.request({ ':method': 'POST', ':path': `/3/device/${delivery.token}`, authorization: `bearer ${unsigned}.${signature}`, 'apns-topic': `${this.env.CC_HAHA_APNS_TOPIC}${delivery.kind === 'liveActivity' ? '.push-type.liveactivity' : ''}`, 'apns-push-type': delivery.kind === 'liveActivity' ? 'liveactivity' : 'alert', 'apns-priority': '10', 'apns-expiration': String(now + 300) })
+      const request = connection.request({ ':method': 'POST', ':path': `/3/device/${delivery.token}`, authorization: `bearer ${unsigned}.${signature}`, 'apns-topic': `${this.env.CC_HAHA_APNS_TOPIC}${delivery.kind === 'liveActivity' ? '.push-type.liveactivity' : ''}`, 'apns-push-type': delivery.kind === 'liveActivity' ? 'liveactivity' : 'alert', 'apns-priority': '10', 'apns-expiration': String(now + 300), ...(delivery.collapseId ? { 'apns-collapse-id': delivery.collapseId } : {}) })
       let status = 0, body = ''
       request.on('response', headers => { status = Number(headers[':status']) })
       request.on('data', chunk => { if (body.length < 4096) body += chunk.toString() })

@@ -316,6 +316,36 @@
     }
   },
   {
+    "id": "modelgo",
+    "name": "ModelGo",
+    "baseUrl": "https://api.modelgo.ai",
+    "apiFormat": "anthropic",
+    "defaultModels": {
+      "main": "claude-opus-5.5",
+      "fable": "claude-fable-5.2",
+      "haiku": "claude-sonnet-5.5",
+      "sonnet": "claude-sonnet-5.5",
+      "opus": "claude-opus-5.5"
+    },
+    "needsApiKey": true,
+    "websiteUrl": "https://modelgo.ai",
+    "apiKeyUrl": "https://modelgo.ai/?utm_source=cc-haha&utm_medium=sponsorship&utm_content=app&campaign_id=cc-haha&ad_group_id=app",
+    "promoText": "通过 cc-haha 链接注册 ModelGo 并充值最高可享25美元赠金",
+    "featured": true,
+    "isNew": true,
+    "authStrategy": "auth_token",
+    "defaultEnv": {},
+    "modelContextWindows": {
+      "claude-fable-5.2": 1000000,
+      "claude-fable-5.1": 1000000,
+      "claude-fable-5": 1000000,
+      "claude-opus-5.5": 1000000,
+      "claude-opus-5": 1000000,
+      "claude-sonnet-5.5": 1000000,
+      "claude-sonnet-5": 1000000
+    }
+  },
+  {
     "id": "atlascloud",
     "name": "Atlas Cloud",
     "baseUrl": "https://api.atlascloud.ai",

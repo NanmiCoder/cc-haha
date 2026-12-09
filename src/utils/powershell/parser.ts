@@ -43,6 +43,8 @@ type CommandElementType =
 export type CommandElementChild = {
   type: CommandElementType
   text: string
+  /** .NET-resolved string value when the argument node has a string `.Value` */
+  value?: string
 }
 
 /**
@@ -92,6 +94,14 @@ export type ParsedCommandElement = {
   children?: (CommandElementChild[] | undefined)[]
   /** Redirections on this command element (from nested commands in && / || chains) */
   redirections?: ParsedRedirection[]
+  /** True when this nested CommandAst is a non-first element of a PipelineAst */
+  hasPipelineInput?: boolean
+  /**
+   * Already-unquoted `.Value` strings from StringConstantExpressionAst nodes in
+   * upstream pipeline elements (`PipelineElements[0..ix-1]`, excluding nested
+   * script blocks). Populated only when `hasPipelineInput` is true.
+   */
+  pipelineSourceStrings?: string[]
 }
 
 /**
@@ -228,7 +238,7 @@ export type RawCommandElement = {
   text: string // .Extent.Text
   value?: string // .Value if available (resolves backtick escapes)
   expressionType?: string // .Expression.GetType().Name for CommandExpressionAst
-  children?: { type: string; text: string }[] // CommandParameterAst.Argument, one level
+  children?: { type: string; text: string; value?: string }[] // CommandParameterAst.Argument, one level
 }
 
 export type RawRedirection = {
@@ -244,6 +254,8 @@ export type RawPipelineElement = {
   commandElements?: RawCommandElement[]
   redirections?: RawRedirection[]
   expressionType?: string // for CommandExpressionAst: .Expression.GetType().Name
+  hasPipelineInput?: boolean
+  pipelineSourceStrings?: string[] | string
 }
 
 export type RawStatement = {
@@ -341,7 +353,7 @@ function Get-RawCommandElements {
         if ($ce -is [System.Management.Automation.Language.CommandExpressionAst]) {
             $ceData.expressionType = $ce.Expression.GetType().Name
         }
-        $a=$ce.Argument;if($a){$ceData.children=@(@{type=$a.GetType().Name;text=$a.Extent.Text})}
+        $a=$ce.Argument;if($a){$ch=@{type=$a.GetType().Name;text=$a.Extent.Text};if($a.PSObject.Properties['Value'] -and $a.Value -is [string]){$ch.value=$a.Value};$ceData.children=@($ch)}
         [void]$elems.Add($ceData)
     }
     return $elems
@@ -408,6 +420,54 @@ foreach ($tok in $tokens) {
 }
 
 $statements = [System.Collections.ArrayList]::new()
+$fc = {param($n) $n -is [System.Management.Automation.Language.CommandAst]}
+$fr = {param($n) $n -is [System.Management.Automation.Language.FileRedirectionAst]}
+$sf = {param($n) $n.GetType().Name -eq 'StringConstantExpressionAst'}
+
+function Add-PipeStr($root,$ps){
+    if(-not $root){return}
+    foreach($s in $root.FindAll($sf,$false)){
+        $ok=$true
+        for($u=$s;$u -and $u -ne $root;$u=$u.Parent){
+            $r=$u.Parent;$rt=$r.GetType().Name
+            if(($rt -like '*MemberExpressionAst' -and $r.Expression -ne $u) -or ($rt -eq 'BinaryExpressionAst' -and $r.Right -eq $u -and $r.Operator -ne 'QuestionQuestion')){$ok=$false;break}
+        }
+        if($ok -and $s.Value){[void]$ps.Add($s.Value)}
+    }
+}
+
+function Get-NestedCmds($node,$skipParent){
+    $out = [System.Collections.ArrayList]::new()
+    foreach($c in $node.FindAll($fc,$true)){
+        if($skipParent -and $c.Parent -eq $skipParent){continue}
+        $d=@{type='CommandAst';text=$c.Extent.Text;commandElements=@(Get-RawCommandElements -CmdAst $c);redirections=@(Get-RawRedirections -Redirections $c.Redirections)}
+        $p=$c.Parent
+        if($p -and $p.GetType().Name -eq 'PipelineAst'){
+            $ix=$p.PipelineElements.IndexOf($c)
+            if($ix -gt 0){
+                $d.hasPipelineInput=$true
+                $ps=[System.Collections.ArrayList]::new()
+                for($j=0;$j -lt $ix;$j++){
+                    $pe=$p.PipelineElements[$j];$pt=$pe.GetType().Name
+                    if($pt -eq 'CommandExpressionAst'){Add-PipeStr $pe $ps}
+                    elseif($pt -eq 'CommandAst'){
+                        $cn=$pe.GetCommandName()
+                        if($cn -and $cn.Split('\\')[-1] -match '^(write-output|echo|write)$'){
+                            for($k=1;$k -lt $pe.CommandElements.Count;$k++){
+                                $e=$pe.CommandElements[$k]
+                                $x=if($e.GetType().Name -eq 'CommandParameterAst'){$e.Argument}else{$e}
+                                Add-PipeStr $x $ps
+                            }
+                        }
+                    }
+                }
+                if($ps.Count -gt 0){$d.pipelineSourceStrings=@($ps)}
+            }
+        }
+        [void]$out.Add($d)
+    }
+    return @($out)
+}
 
 function Process-BlockStatements {
     param($Block)
@@ -439,47 +499,17 @@ function Process-BlockStatements {
             }
             $statement.elements = @($elements)
 
-            $allNestedCmds = $stmt.FindAll(
-                { param($node) $node -is [System.Management.Automation.Language.CommandAst] },
-                $true
-            )
-            $nestedCmds = [System.Collections.ArrayList]::new()
-            foreach ($cmd in $allNestedCmds) {
-                if ($cmd.Parent -eq $stmt) { continue }
-                $nested = @{
-                    type = $cmd.GetType().Name
-                    text = $cmd.Extent.Text
-                    commandElements = @(Get-RawCommandElements -CmdAst $cmd)
-                    redirections = @(Get-RawRedirections -Redirections $cmd.Redirections)
-                }
-                [void]$nestedCmds.Add($nested)
-            }
-            if ($nestedCmds.Count -gt 0) {
-                $statement.nestedCommands = @($nestedCmds)
-            }
-            $r = $stmt.FindAll({param($n) $n -is [System.Management.Automation.Language.FileRedirectionAst]}, $true)
+            $nc = @(Get-NestedCmds $stmt $stmt)
+            if ($nc.Count -gt 0) { $statement.nestedCommands = $nc }
+            $r = $stmt.FindAll($fr, $true)
             if ($r.Count -gt 0) {
                 $rr = @(Get-RawRedirections -Redirections $r)
                 $statement.redirections = if ($statement.redirections) { @($statement.redirections) + $rr } else { $rr }
             }
         } else {
-            $nestedCmdAsts = $stmt.FindAll(
-                { param($node) $node -is [System.Management.Automation.Language.CommandAst] },
-                $true
-            )
-            $nested = [System.Collections.ArrayList]::new()
-            foreach ($cmd in $nestedCmdAsts) {
-                [void]$nested.Add(@{
-                    type = 'CommandAst'
-                    text = $cmd.Extent.Text
-                    commandElements = @(Get-RawCommandElements -CmdAst $cmd)
-                    redirections = @(Get-RawRedirections -Redirections $cmd.Redirections)
-                })
-            }
-            if ($nested.Count -gt 0) {
-                $statement.nestedCommands = @($nested)
-            }
-            $r = $stmt.FindAll({param($n) $n -is [System.Management.Automation.Language.FileRedirectionAst]}, $true)
+            $nc = @(Get-NestedCmds $stmt $null)
+            if ($nc.Count -gt 0) { $statement.nestedCommands = $nc }
+            $r = $stmt.FindAll($fr, $true)
             if ($r.Count -gt 0) { $statement.redirections = @(Get-RawRedirections -Redirections $r) }
         }
 
@@ -495,24 +525,9 @@ function Process-BlockStatements {
                 type = 'TrapStatementAst'
                 text = $trap.Extent.Text
             }
-            $nestedCmdAsts = $trap.FindAll(
-                { param($node) $node -is [System.Management.Automation.Language.CommandAst] },
-                $true
-            )
-            $nestedCmds = [System.Collections.ArrayList]::new()
-            foreach ($cmd in $nestedCmdAsts) {
-                $nested = @{
-                    type = $cmd.GetType().Name
-                    text = $cmd.Extent.Text
-                    commandElements = @(Get-RawCommandElements -CmdAst $cmd)
-                    redirections = @(Get-RawRedirections -Redirections $cmd.Redirections)
-                }
-                [void]$nestedCmds.Add($nested)
-            }
-            if ($nestedCmds.Count -gt 0) {
-                $statement.nestedCommands = @($nestedCmds)
-            }
-            $r = $trap.FindAll({param($n) $n -is [System.Management.Automation.Language.FileRedirectionAst]}, $true)
+            $nc = @(Get-NestedCmds $trap $null)
+            if ($nc.Count -gt 0) { $statement.nestedCommands = $nc }
+            $r = $trap.FindAll($fr, $true)
             if ($r.Count -gt 0) { $statement.redirections = @(Get-RawRedirections -Redirections $r) }
             $sp = Get-SecurityPatterns $trap
             if ($sp) { $statement.securityPatterns = $sp }
@@ -529,15 +544,12 @@ Process-BlockStatements -Block $ast.DynamicParamBlock
 
 if ($ast.ParamBlock) {
   $pb = $ast.ParamBlock
-  $pn = [System.Collections.ArrayList]::new()
-  foreach ($c in $pb.FindAll({param($n) $n -is [System.Management.Automation.Language.CommandAst]}, $true)) {
-    [void]$pn.Add(@{type='CommandAst';text=$c.Extent.Text;commandElements=@(Get-RawCommandElements -CmdAst $c);redirections=@(Get-RawRedirections -Redirections $c.Redirections)})
-  }
-  $pr = $pb.FindAll({param($n) $n -is [System.Management.Automation.Language.FileRedirectionAst]}, $true)
+  $pn = @(Get-NestedCmds $pb $null)
+  $pr = $pb.FindAll($fr, $true)
   $ps = Get-SecurityPatterns $pb
   if ($pn.Count -gt 0 -or $pr.Count -gt 0 -or $ps) {
     $st = @{type='ParamBlockAst';text=$pb.Extent.Text}
-    if ($pn.Count -gt 0) { $st.nestedCommands = @($pn) }
+    if ($pn.Count -gt 0) { $st.nestedCommands = $pn }
     if ($pr.Count -gt 0) { $st.redirections = @(Get-RawRedirections -Redirections $pr) }
     if ($ps) { $st.securityPatterns = $ps }
     [void]$statements.Add($st)
@@ -856,17 +868,17 @@ export function transformCommandAst(
     const isFirstStringLiteral =
       first.type === 'StringConstantExpressionAst' ||
       first.type === 'ExpandableStringExpressionAst'
-    const rawNameUnstripped =
+    const hasResolvedFirstValue =
       isFirstStringLiteral && typeof first.value === 'string'
-        ? first.value
-        : first.text
-    // SECURITY: strip surrounding quotes from the command name. When .value is
-    // unavailable (no StaticType on the raw node), .text preserves quotes —
-    // `& 'Invoke-Expression' 'x'` yields "'Invoke-Expression'". Stripping here
-    // at the source means every downstream reader of element.name (deny-rule
-    // matching, GIT_SAFETY_WRITE_CMDLETS lookup, resolveToCanonical, etc.)
-    // sees the bare cmdlet name. No-op when .value already stripped.
-    const rawName = rawNameUnstripped.replace(/^['"]|['"]$/g, '')
+    // SECURITY: only strip surrounding quotes when .value is unavailable (raw
+    // .text preserves quotes, e.g. `& 'Invoke-Expression' 'x'` without
+    // StaticType). When .NET already resolved .value (e.g. `\u201FGet-Date`,
+    // `& "\u2018Get-Date"`, `& "'Get-Date"`), do NOT re-strip — those quote
+    // characters are part of the runtime command name and stripping them before
+    // the non-ASCII/cmdlet check below would spoof an allowlisted cmdlet.
+    const rawName = hasResolvedFirstValue
+      ? first.value!
+      : stripPowerShellOuterQuotes(first.text)
     // SECURITY: PowerShell built-in cmdlet names are ASCII-only. Non-ASCII
     // characters in cmdlet position are inherently suspicious — .NET
     // OrdinalIgnoreCase folds U+017F (ſ) → S and U+0131 (ı) → I per
@@ -907,6 +919,7 @@ export function transformCommandAst(
           rawChildren.map(c => ({
             type: mapElementType(c.type),
             text: c.text,
+            ...(typeof c.value === 'string' ? { value: c.value } : {}),
           })),
         )
       } else {
@@ -914,6 +927,10 @@ export function transformCommandAst(
       }
     }
   }
+
+  const rawPipelineSources = ensureArray(raw.pipelineSourceStrings).filter(
+    (s): s is string => typeof s === 'string' && s.length > 0,
+  )
 
   const result: ParsedCommandElement = {
     name,
@@ -923,6 +940,10 @@ export function transformCommandAst(
     text: raw.text,
     elementTypes,
     ...(hasChildren ? { children } : {}),
+    ...(raw.hasPipelineInput ? { hasPipelineInput: true } : {}),
+    ...(rawPipelineSources.length > 0
+      ? { pipelineSourceStrings: rawPipelineSources }
+      : {}),
   }
 
   // Preserve redirections from nested commands (e.g., in && / || chains)
@@ -1630,6 +1651,47 @@ export const PS_TOKENIZER_DASH_CHARS = new Set([
   '\u2014', // em-dash
   '\u2015', // horizontal bar
 ])
+
+/**
+ * PowerShell's CharExtensions recognizes ONLY ASCII `'` plus U+2018–U+201B as
+ * single-quote delimiters and ASCII `"` plus U+201C–U+201E as double-quote
+ * delimiters. U+201F (`‟`) is NOT a PowerShell quote delimiter (BareWord char).
+ */
+export const PS_SINGLE_QUOTE_CHARS = new Set([
+  "'",
+  '\u2018',
+  '\u2019',
+  '\u201A',
+  '\u201B',
+])
+
+export const PS_DOUBLE_QUOTE_CHARS = new Set([
+  '"',
+  '\u201C',
+  '\u201D',
+  '\u201E',
+])
+
+/**
+ * Strips at most ONE outer matching PowerShell quote pair from a raw-source
+ * token (never call on already-unquoted .NET AST `.value` strings). Both ends
+ * must belong to the same quote family (single or double), matching pwsh's
+ * pairing without stripping unmatched leading quotes, U+201F, or inner quotes.
+ */
+export function stripPowerShellOuterQuotes(token: string): string {
+  if (token.length < 2) {
+    return token
+  }
+  const first = token[0]!
+  const last = token[token.length - 1]!
+  if (
+    (PS_SINGLE_QUOTE_CHARS.has(first) && PS_SINGLE_QUOTE_CHARS.has(last)) ||
+    (PS_DOUBLE_QUOTE_CHARS.has(first) && PS_DOUBLE_QUOTE_CHARS.has(last))
+  ) {
+    return token.slice(1, -1)
+  }
+  return token
+}
 
 /**
  * Determines if an argument is a PowerShell parameter (flag), using the AST

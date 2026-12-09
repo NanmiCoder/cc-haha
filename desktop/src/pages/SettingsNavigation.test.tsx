@@ -243,7 +243,7 @@ describe('Settings section navigation', () => {
     expect(screen.getByRole('button', { name: '操作电脑' })).toBeInTheDocument()
   })
 
-  it('shows the Server & Cloud entry in settings navigation and opens it when selected', async () => {
+  it('exposes the Server & Cloud entry in settings navigation, supports keyword search, and renders its panel when selected', async () => {
     // The server-connection UI is enabled, so the desktop window offers the
     // entry that switches environments and returns here to manage them.
     useServerConnectionStore.setState({
@@ -268,6 +268,7 @@ describe('Settings section navigation', () => {
 
     // A pending navigation from another surface (the environment switcher)
     // also lands on the server pane rather than falling back.
+    useUIStore.setState({ activeSettingsTab: 'providers', pendingSettingsTab: null })
     act(() => useUIStore.getState().setPendingSettingsTab('serverConnection'))
     await waitFor(() => {
       expect(useUIStore.getState().pendingSettingsTab).toBeNull()

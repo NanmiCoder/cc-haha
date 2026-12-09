@@ -1,13 +1,17 @@
 import { describe, expect, it } from 'vitest'
 import {
+  WORKSPACE_AUDIO_EXTENSIONS,
   WORKSPACE_DOCUMENT_EXTENSIONS,
+  WORKSPACE_VIDEO_EXTENSIONS,
   fileExtension,
   isEditorOpenableFile,
   isDelimitedTextFile,
   isGeneratedArtifactFile,
   isOutputResourceFile,
+  isWorkspaceAudioFile,
   isWorkspaceDocumentFile,
   isWorkspacePreviewableFile,
+  isWorkspaceVideoFile,
 } from './fileCapabilities'
 
 describe('the workspace document gate', () => {
@@ -40,9 +44,33 @@ describe('the workspace document gate', () => {
   })
 
   it('leaves formats the workspace cannot draw with the system application', () => {
-    for (const path of ['deck.pptx', 'legacy.doc', 'archive.zip', 'song.mp3', 'clip.mp4', 'book.pages']) {
+    for (const path of ['deck.pptx', 'legacy.doc', 'archive.zip', 'clip.mkv', 'clip.avi', 'book.pages']) {
       expect(isWorkspaceDocumentFile(path)).toBe(false)
+      expect(isWorkspaceVideoFile(path)).toBe(false)
+      expect(isWorkspaceAudioFile(path)).toBe(false)
       expect(isWorkspacePreviewableFile(path)).toBe(false)
+      expect(isEditorOpenableFile(path)).toBe(false)
+    }
+  })
+
+  it('routes supported video formats to workspace preview while keeping them out of code editors', () => {
+    expect([...WORKSPACE_VIDEO_EXTENSIONS].sort()).toEqual(['m4v', 'mov', 'mp4', 'webm'])
+    for (const path of ['outputs/demo.mp4', 'outputs/DEMO.MOV', 'outputs/clip.webm', 'outputs/clip.m4v']) {
+      expect(isWorkspaceVideoFile(path)).toBe(true)
+      expect(isWorkspacePreviewableFile(path)).toBe(true)
+      expect(isOutputResourceFile(path)).toBe(true)
+      expect(isWorkspaceDocumentFile(path)).toBe(false)
+      expect(isEditorOpenableFile(path)).toBe(false)
+    }
+  })
+
+  it('routes supported audio formats to workspace preview while keeping them out of code editors', () => {
+    expect([...WORKSPACE_AUDIO_EXTENSIONS].sort()).toEqual(['aac', 'flac', 'm4a', 'mp3', 'ogg', 'opus', 'wav'])
+    for (const path of ['outputs/narration.mp3', 'outputs/TAKE.WAV', 'outputs/sfx.flac', 'outputs/clip.m4a']) {
+      expect(isWorkspaceAudioFile(path)).toBe(true)
+      expect(isWorkspacePreviewableFile(path)).toBe(true)
+      expect(isOutputResourceFile(path)).toBe(true)
+      expect(isWorkspaceDocumentFile(path)).toBe(false)
       expect(isEditorOpenableFile(path)).toBe(false)
     }
   })

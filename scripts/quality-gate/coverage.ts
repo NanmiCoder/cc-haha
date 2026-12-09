@@ -379,6 +379,7 @@ export function buildRootCoverageCommand(outputDir: string, serverFiles: string[
     'bun',
     '--no-env-file',
     '--feature=TRANSCRIPT_CLASSIFIER',
+    '--feature=POWERSHELL_AUTO_MODE',
     'test',
     // Preserve one LCOV universe without sharing globals/module caches across files.
     '--isolate',

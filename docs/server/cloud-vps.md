@@ -53,6 +53,9 @@ cd /opt/cc-haha
 # 1) 基础版：启动 cc-haha 服务端（默认监听 0.0.0.0:3456）
 docker compose -f deploy/server/docker-compose.yml up -d --build
 
+# 国内大陆服务器强烈建议加 CN_MIRROR=1（自动切换阿里云 Debian APT 源与 npmmirror，加速镜像构建）：
+CN_MIRROR=1 docker compose -f deploy/server/docker-compose.yml up -d --build
+
 # 2) 带远程浏览器版：额外拉起独立 Chromium 容器，开箱即用 Browser Use
 docker compose -f deploy/server/docker-compose.yml --profile browser up -d --build
 
@@ -68,6 +71,7 @@ docker compose -f deploy/server/docker-compose.yml --profile browser --profile t
 | 环境变量 | 默认值 | 说明 |
 |---|---|---|
 | `CC_HAHA_PUBLIC_URL` | 空 | **云服务器强烈建议设置**，例如 `https://code.example.com` 或 `http://100.x.y.z:3456`。设置后生成配对串时会自动填入这个外部地址，而不是容器内网 IP |
+| `CN_MIRROR` | `0` | 设为 `1` 开启国内构建加速（容器构建时自动使用阿里云 Debian 镜像源与 `npmmirror` 下载 Node / npm 依赖，避免在 `deb.debian.org` 卡住） |
 | `CC_HAHA_BIND` | `0.0.0.0:3456` | 宿主机监听地址。如果前面挂了 Caddy / Nginx 反代，改为 `127.0.0.1:3456` 锁死本机 |
 | `CC_HAHA_WORKSPACE_DIR` | `./workspace` | 宿主机挂载到容器 `/workspace` 的项目目录 |
 | `PUID` / `PGID` | `10001` | 容器运行用户 UID / GID。挂载宿主机已有代码目录（常见 `1000:1000`）时传 `PUID=$(id -u) PGID=$(id -g)` 防止无权写入 |
@@ -115,9 +119,9 @@ curl -fsSL https://raw.githubusercontent.com/NanmiCoder/cc-haha/main/deploy/serv
 
 | 参数 | 作用 |
 |---|---|
-| `--cn` | 开启国内 npm / 依赖镜像加速（如需替换 Git 仓库镜像，可在命令前加 `CC_HAHA_REPO_URL=<镜像仓库地址>`） |
+| `--cn` | 开启国内加速：通过 `registry.npmmirror.com` 下载 Bun 运行时与 npm 依赖（如 GitHub 克隆仓库慢，可在命令前加 `CC_HAHA_REPO_URL=<镜像仓库地址>`；如 `raw.githubusercontent.com` 超时，可改用 jsDelivr 链接下载 `install.sh`） |
 | `--public-url <url>` | 配置配对串使用的外部地址（如 `https://code.example.com` 或 `http://100.x.y.z:3456`） |
-| `--with-browser` | 顺手安装无头 Chromium 与中文字体包（`fonts-noto-cjk`），避免远程 Browser Use 截图出现中文豆腐块 |
+| `--no-browser` | 跳过无头 Chrome / Chromium 与中文字体安装（默认会自动安装，确保远程 Browser Use 开箱即用；极简小内存机器可用此参数跳过） |
 | `--port <port>` | 修改默认监听端口（默认 `3456`） |
 | `--host <host>` | 修改绑定地址（默认 `0.0.0.0`；配了 Caddy / Nginx 反代可设为 `127.0.0.1`） |
 | `--uninstall` | 停止服务并干净卸载已注册的系统服务与安装目录 |

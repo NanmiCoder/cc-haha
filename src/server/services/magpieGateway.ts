@@ -55,7 +55,7 @@ export type MagpieModel = {
   images?: boolean
 }
 
-type MagpieEnv = Pick<NodeJS.ProcessEnv, 'HOME' | 'USERPROFILE' | 'XDG_CONFIG_HOME'>
+type MagpieEnv = Pick<NodeJS.ProcessEnv, 'HOME' | 'USERPROFILE' | 'XDG_CONFIG_HOME' | 'MAGPIE_ADDR'>
 
 export function resolveMagpieConfigDir(env: MagpieEnv = process.env): string {
   const xdg = env.XDG_CONFIG_HOME?.trim()
@@ -80,6 +80,47 @@ export function magpieBaseUrl(port: number): string {
   return `http://127.0.0.1:${port}`
 }
 
+/**
+ * Normalizes a Magpie gateway address (full URL or host:port / :port from
+ * `MAGPIE_ADDR`) into an HTTP(S) base URL without trailing slashes.
+ */
+export function normalizeMagpieBaseUrl(raw: string | null | undefined): string | null {
+  const trimmed = raw?.trim()
+  if (!trimmed) return null
+  let candidate = trimmed
+  if (candidate.startsWith(':')) {
+    candidate = `http://127.0.0.1${candidate}`
+  } else if (!/^https?:\/\//i.test(candidate)) {
+    candidate = `http://${candidate}`
+  }
+  try {
+    const parsed = new URL(candidate)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+    if (parsed.hostname === '0.0.0.0' || parsed.hostname === '::' || parsed.hostname === '[::]') {
+      parsed.hostname = '127.0.0.1'
+    }
+    const cleanPath = parsed.pathname.replace(/\/+$/, '')
+    return cleanPath && cleanPath !== '/' ? `${parsed.origin}${cleanPath}` : parsed.origin
+  } catch {
+    return null
+  }
+}
+
+export function isLoopbackMagpieBaseUrl(baseUrl: string | null | undefined): boolean {
+  const normalized = normalizeMagpieBaseUrl(baseUrl)
+  if (!normalized) return false
+  try {
+    const { hostname } = new URL(normalized)
+    return hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '::1' || hostname === '[::1]'
+  } catch {
+    return false
+  }
+}
+
+export function resolveMagpieBaseUrl(env: MagpieEnv = process.env): string {
+  return normalizeMagpieBaseUrl(env.MAGPIE_ADDR) ?? magpieBaseUrl(readMagpiePort(env))
+}
+
 export function isMagpieProvider(provider: { presetId?: string } | null | undefined): boolean {
   return provider?.presetId === MAGPIE_PRESET_ID
 }
@@ -93,13 +134,19 @@ async function loopbackFetch(url: string, init: RequestInit): Promise<Response> 
   return fetch(url, { ...init, ...proxyOptions })
 }
 
-export async function probeMagpie(options: { env?: MagpieEnv; fetchImpl?: FetchLike } = {}): Promise<MagpieStatus> {
+export async function probeMagpie(
+  options: { env?: MagpieEnv; fetchImpl?: FetchLike; baseUrl?: string; apiKey?: string } = {},
+): Promise<MagpieStatus> {
   const env = options.env ?? process.env
-  const baseUrl = magpieBaseUrl(readMagpiePort(env))
+  const baseUrl = normalizeMagpieBaseUrl(options.baseUrl) ?? resolveMagpieBaseUrl(env)
   const installed = existsSync(resolveMagpieConfigDir(env))
+  const apiKey = options.apiKey?.trim()
   try {
     const response = await (options.fetchImpl ?? loopbackFetch)(`${baseUrl}/api/hello`, {
-      headers: { Accept: 'application/json' },
+      headers: {
+        Accept: 'application/json',
+        ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+      },
       signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
     })
     if (!response.ok) return { installed, running: false, baseUrl }
@@ -211,7 +258,7 @@ export function magpieModelLimits(models: readonly MagpieModel[]): {
   return { modelContextWindows, modelMaxOutputTokens }
 }
 
-let cachedCatalog: { baseUrl: string; at: number; models: MagpieModel[] } | null = null
+let cachedCatalog: { baseUrl: string; token: string; at: number; models: MagpieModel[] } | null = null
 
 export function clearMagpieCatalogCache(): void {
   cachedCatalog = null
@@ -225,24 +272,25 @@ export function getCachedMagpieModels(): readonly MagpieModel[] {
 /** The catalog, refetched at most every 30s; null when the gateway did not answer. */
 export async function fetchMagpieModels(
   baseUrl: string,
-  options: { fetchImpl?: FetchLike; force?: boolean; now?: number } = {},
+  options: { fetchImpl?: FetchLike; force?: boolean; now?: number; apiKey?: string } = {},
 ): Promise<MagpieModel[] | null> {
   const now = options.now ?? Date.now()
-  if (!options.force && cachedCatalog?.baseUrl === baseUrl && now - cachedCatalog.at < CATALOG_TTL_MS) {
+  const token = options.apiKey?.trim() || MAGPIE_CLIENT_KEY
+  if (!options.force && cachedCatalog?.baseUrl === baseUrl && cachedCatalog.token === token && now - cachedCatalog.at < CATALOG_TTL_MS) {
     return cachedCatalog.models
   }
   try {
     const response = await (options.fetchImpl ?? loopbackFetch)(`${baseUrl}/v1/models`, {
       headers: {
         Accept: 'application/json',
-        Authorization: `Bearer ${MAGPIE_CLIENT_KEY}`,
+        Authorization: `Bearer ${token}`,
         'User-Agent': 'cc-haha',
       },
       signal: AbortSignal.timeout(CATALOG_TIMEOUT_MS),
     })
     if (!response.ok) return null
     const models = parseMagpieModels(await response.json())
-    cachedCatalog = { baseUrl, at: now, models }
+    cachedCatalog = { baseUrl, token, at: now, models }
     return models
   } catch {
     return null

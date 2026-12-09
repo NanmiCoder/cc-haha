@@ -139,11 +139,11 @@ describe('remote server mode graceful degradations', () => {
     expect(await selectNativeImageAttachments()).toBeNull()
 
     const copySpy = vi.spyOn(clipboardModule, 'copyTextToClipboard').mockResolvedValue(true)
-    const switchSpy = vi.spyOn(useServerConnectionStore.getState(), 'requestSwitchProfile').mockResolvedValue(true)
+    const openSpy = vi.spyOn(useServerConnectionStore.getState(), 'requestOpenProfile').mockResolvedValue(true)
 
     const { unmount: unmountStartup } = render(<StartupErrorView error="Remote server unreachable" />)
     fireEvent.click(screen.getByRole('button', { name: /switch back to local/i }))
-    expect(switchSpy).toHaveBeenCalledWith('local')
+    expect(openSpy).toHaveBeenCalledWith('local')
     unmountStartup()
 
     const { unmount: unmountCu } = render(<ComputerUseSettings />)

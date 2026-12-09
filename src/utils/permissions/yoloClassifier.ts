@@ -498,20 +498,31 @@ export async function buildYoloSystemPrompt(
   )
 
   const autoMode = getAutoModeConfig()
+  const defaults = getDefaultExternalAutoModeRules()
   const includeBashPromptRules = feature('BASH_CLASSIFIER')
     ? !usingExternal
     : false
   const includePowerShellGuidance = feature('POWERSHELL_AUTO_MODE')
-    ? !usingExternal
+    ? true
     : false
   const allowDescriptions = [
     ...(includeBashPromptRules ? getBashPromptAllowDescriptions(context) : []),
     ...(autoMode?.allow ?? []),
   ]
+  // In the external template, <user_deny_rules_to_replace> wraps defaults.soft_deny
+  // so any non-empty userDeny replaces them. When POWERSHELL_AUTO_MODE adds
+  // built-in PowerShell guidance without a user soft_deny override, prepend
+  // defaults.soft_deny so PowerShell guidance stays additive rather than
+  // clobbering the default external soft-deny rules.
   const denyDescriptions = [
     ...(includeBashPromptRules ? getBashPromptDenyDescriptions(context) : []),
-    ...(includePowerShellGuidance ? POWERSHELL_DENY_GUIDANCE : []),
+    ...(usingExternal &&
+    autoMode?.soft_deny === undefined &&
+    includePowerShellGuidance
+      ? defaults.soft_deny
+      : []),
     ...(autoMode?.soft_deny ?? []),
+    ...(includePowerShellGuidance ? POWERSHELL_DENY_GUIDANCE : []),
   ]
   const hardDenyDescriptions = autoMode?.hard_deny
 
@@ -521,7 +532,6 @@ export async function buildYoloSystemPrompt(
   // anthropic template keeps its defaults outside the tags and uses an empty
   // tag pair at the end of each section, so user-provided values are
   // strictly ADDITIVE.
-  const defaults = getDefaultExternalAutoModeRules()
   const formatRules = (rules: string[] | undefined, inherited: string[]) =>
     rules === undefined
       ? undefined

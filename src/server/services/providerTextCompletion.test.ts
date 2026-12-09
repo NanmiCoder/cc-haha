@@ -341,6 +341,48 @@ describe('providerTextCompletion', () => {
     }
   })
 
+  test('routes Grok Official OAuth requests through the Grok Responses endpoint', async () => {
+    const { hahaGrokOAuthService } = await import('./hahaGrokOAuthService.js')
+    const { GROK_OFFICIAL_PROVIDER } = await import('./grokOfficialProvider.js')
+    await hahaGrokOAuthService.saveTokens({
+      accessToken: 'grok-fixture-token',
+      refreshToken: 'grok-fixture-refresh',
+      expiresAt: Date.now() + 60 * 60 * 1000,
+    })
+    let capturedUrl = ''
+    let capturedModelHeader: string | null = null
+    let capturedAuthHeader: string | null = null
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      capturedUrl = String(input)
+      const headers = new Headers(init?.headers)
+      capturedModelHeader = headers.get('x-grok-model-override')
+      capturedAuthHeader = headers.get('authorization')
+      const sse = [
+        'event: response.output_text.delta',
+        'data: {"type":"response.output_text.delta","delta":"grok ok"}',
+        '',
+        'event: response.completed',
+        'data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":5,"output_tokens":2}}}',
+        '',
+      ].join('\n')
+      return new Response(sse, {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      })
+    }) as unknown as typeof fetch
+
+    expect(await providerTextCompletion({
+      provider: GROK_OFFICIAL_PROVIDER,
+      modelId: 'grok-4',
+      system: 'SYSTEM',
+      user: 'USER',
+      maxTokens: 64,
+    })).toEqual({ ok: true, text: 'grok ok' })
+    expect(capturedUrl).toContain('grok.com')
+    expect(capturedModelHeader).toBe('grok-4')
+    expect(capturedAuthHeader).toBe('Bearer grok-fixture-token')
+  })
+
   test('strips closed and unterminated think blocks', () => {
     expect(stripThinkBlocks('<think>a</think>keep<THINK>b</THINK> this')).toBe('keep this')
     expect(stripThinkBlocks('answer<think>cut off')).toBe('answer')

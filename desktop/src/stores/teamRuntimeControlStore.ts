@@ -45,6 +45,7 @@ type TeamRuntimeControlState = {
   markPauseRequested: (scope: TeamRuntimeScope) => void
   resume: (scope: TeamRuntimeScope) => Promise<TeamRuntimeControlView | null>
   saveMember: (scope: TeamRuntimeScope, agentId: string, sessionId: string, runtime: RuntimeSelection) => Promise<MemberRuntimeUpdateResponse>
+  clearSession: (leadSessionId: string) => void
   clear: () => void
 }
 
@@ -216,6 +217,40 @@ export const useTeamRuntimeControlStore = create<TeamRuntimeControlState>((set, 
       } finally {
         if (storeEpoch === storeGeneration && actionGeneration === actionGenerations.get(key)) update(key, current => ({ ...current, busy: false, operation: null }))
       }
+    },
+    clearSession: (leadSessionId) => {
+      const matchingKeys = new Set<string>()
+      const collect = (keys: Iterable<string>) => {
+        for (const key of keys) {
+          try {
+            const parsed = JSON.parse(key) as unknown
+            if (Array.isArray(parsed) && parsed[1] === leadSessionId) matchingKeys.add(key)
+          } catch {
+            // Ignore malformed keys.
+          }
+        }
+      }
+      collect(Object.keys(get().byTeam))
+      collect(generations.keys())
+      collect(actionGenerations.keys())
+      collect(reads.keys())
+      collect(resumes.keys())
+      collect(resumeActions.keys())
+      collect(pauseTimers.keys())
+      if (matchingKeys.size === 0) return
+      for (const key of matchingKeys) {
+        invalidate(key)
+        actionGenerations.set(key, (actionGenerations.get(key) ?? 0) + 1)
+        resumes.delete(key)
+        resumeActions.delete(key)
+        clearPause(key)
+      }
+      set(state => {
+        const remaining = Object.fromEntries(
+          Object.entries(state.byTeam).filter(([key]) => !matchingKeys.has(key)),
+        )
+        return { byTeam: remaining }
+      })
     },
     clear: () => {
       storeGeneration += 1

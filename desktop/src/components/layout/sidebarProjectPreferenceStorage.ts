@@ -11,9 +11,13 @@ import type { SidebarProjectPreferences } from '../../api/desktopUiPreferences'
 
 export type SidebarProjectOrganization = 'project' | 'recentProject' | 'time'
 export type SidebarProjectSortBy = 'createdAt' | 'updatedAt'
+export type NormalizedSidebarProjectPreferences = SidebarProjectPreferences & {
+  pinnedSessions: string[]
+}
 
 const PROJECT_ORDER_STORAGE_KEY = 'cc-haha-sidebar-project-order'
 const PROJECT_PINNED_STORAGE_KEY = 'cc-haha-sidebar-pinned-projects'
+const SESSION_PINNED_STORAGE_KEY = 'cc-haha-sidebar-pinned-sessions'
 const PROJECT_HIDDEN_STORAGE_KEY = 'cc-haha-sidebar-hidden-projects'
 const PROJECT_COLLAPSED_STORAGE_KEY = 'cc-haha-sidebar-collapsed-projects'
 const PROJECT_ORGANIZATION_STORAGE_KEY = 'cc-haha-sidebar-project-organization'
@@ -54,6 +58,25 @@ export function writeStoredProjectPins(projectKeys: Set<string>): void {
     localStorage.setItem(PROJECT_PINNED_STORAGE_KEY, JSON.stringify([...projectKeys]))
   } catch {
     // Sidebar pinning is a UI preference; ignore storage failures.
+  }
+}
+
+export function readStoredSessionPins(): string[] {
+  if (typeof localStorage === 'undefined') return []
+  try {
+    const parsed = JSON.parse(localStorage.getItem(SESSION_PINNED_STORAGE_KEY) ?? '[]')
+    return normalizeProjectKeyList(parsed)
+  } catch {
+    return []
+  }
+}
+
+export function writeStoredSessionPins(sessionIds: readonly string[]): void {
+  if (typeof localStorage === 'undefined') return
+  try {
+    localStorage.setItem(SESSION_PINNED_STORAGE_KEY, JSON.stringify(normalizeProjectKeyList(sessionIds)))
+  } catch {
+    // Session pinning is a UI preference; ignore storage failures.
   }
 }
 
@@ -129,20 +152,23 @@ export function buildSidebarProjectPreferences(
   hiddenProjectKeys: Set<string>,
   projectOrganization: SidebarProjectOrganization,
   projectSortBy: SidebarProjectSortBy,
-): SidebarProjectPreferences {
+  pinnedSessions: readonly string[],
+): NormalizedSidebarProjectPreferences {
   return normalizeSidebarProjectPreferences({
     projectOrder,
     pinnedProjects: [...pinnedProjectKeys],
+    pinnedSessions: [...pinnedSessions],
     hiddenProjects: [...hiddenProjectKeys],
     projectOrganization,
     projectSortBy,
   })
 }
 
-export function readCachedSidebarProjectPreferences(): SidebarProjectPreferences {
+export function readCachedSidebarProjectPreferences(): NormalizedSidebarProjectPreferences {
   return {
     projectOrder: readStoredProjectOrder(),
     pinnedProjects: [...readStoredProjectPins()],
+    pinnedSessions: readStoredSessionPins(),
     hiddenProjects: [...readStoredProjectHidden()],
     projectOrganization: readStoredProjectOrganization(),
     projectSortBy: readStoredProjectSortBy(),
@@ -153,20 +179,26 @@ export function writeCachedSidebarProjectPreferences(preferences: SidebarProject
   const normalized = normalizeSidebarProjectPreferences(preferences)
   writeStoredProjectOrder(normalized.projectOrder)
   writeStoredProjectPins(new Set(normalized.pinnedProjects))
+  writeStoredSessionPins(normalized.pinnedSessions)
   writeStoredProjectHidden(new Set(normalized.hiddenProjects))
   writeStoredProjectOrganization(normalized.projectOrganization)
   writeStoredProjectSortBy(normalized.projectSortBy)
 }
 
-export function normalizeSidebarProjectPreferences(preferences: Partial<SidebarProjectPreferences> | undefined): SidebarProjectPreferences {
+export function normalizeSidebarProjectPreferences(
+  preferences: Partial<SidebarProjectPreferences> | undefined,
+): NormalizedSidebarProjectPreferences {
   return {
     projectOrder: normalizeProjectKeyList(preferences?.projectOrder),
     pinnedProjects: normalizeProjectKeyList(preferences?.pinnedProjects),
+    pinnedSessions: normalizeProjectKeyList(preferences?.pinnedSessions),
     hiddenProjects: normalizeProjectKeyList(preferences?.hiddenProjects),
     projectOrganization: normalizeProjectOrganization(preferences?.projectOrganization),
     projectSortBy: normalizeProjectSortBy(preferences?.projectSortBy),
   }
 }
+
+export const MAX_SIDEBAR_PREFERENCE_ENTRIES = 2_000
 
 export function normalizeProjectKeyList(values: unknown): string[] {
   if (!Array.isArray(values)) return []
@@ -177,6 +209,7 @@ export function normalizeProjectKeyList(values: unknown): string[] {
     if (typeof value !== 'string' || value.length === 0 || seen.has(value)) continue
     seen.add(value)
     normalized.push(value)
+    if (normalized.length >= MAX_SIDEBAR_PREFERENCE_ENTRIES) break
   }
 
   return normalized

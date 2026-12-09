@@ -7,6 +7,7 @@ import { t, useTranslation } from '../../i18n'
 import { useChatStore } from '../../stores/chatStore'
 import { useTabStore } from '../../stores/tabStore'
 import { useBrowserUseStore } from '../../stores/browserUseStore'
+import { useServerConnectionStore } from '../../stores/serverConnectionStore'
 import { useWorkspaceStore } from '../../stores/workspaceStore'
 import { discardNavigatedBrowserSelections, handleBrowserSelectionEvent } from '../../lib/workspace/browserSelections'
 import { useWorkspaceBrowserStore } from '../../stores/workspaceBrowserStore'
@@ -25,6 +26,7 @@ import { WorkspaceTabStrip } from './WorkspaceTabStrip'
 import { WorkspaceLauncher } from './WorkspaceLauncher'
 import { WorkspaceAddMenu } from './WorkspaceAddMenu'
 import { WorkspaceBrowserTab } from './WorkspaceBrowserTab'
+import { WorkspaceRemoteBrowserTab } from './WorkspaceRemoteBrowserTab'
 import { WorkspaceBackgroundTaskTab } from './WorkspaceBackgroundTaskTab'
 import { WorkspaceTerminalTab } from './WorkspaceTerminalTab'
 import { useWorkspaceFileWatch } from '@/lib/workspace/useWorkspaceFileWatch'
@@ -91,6 +93,8 @@ export function WorkspaceSurface({
   const defaultBranchRef = useWorkspaceContentStore(
     (state) => state.statusBySession[sessionId]?.branch ?? null,
   )
+  const isRemoteMode = useServerConnectionStore((state) => state.activeMode === 'remote')
+  const remoteHostName = useServerConnectionStore((state) => state.hostInfo?.hostname ?? null)
 
   const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? null
 
@@ -142,6 +146,16 @@ export function WorkspaceSurface({
       case 'browser':
         openWorkspaceTarget({ sessionId, target: { kind: 'browser' } })
         break
+      case 'remote-browser':
+        openWorkspaceTarget({
+          sessionId,
+          target: {
+            kind: 'remote-browser',
+            remoteTabId: null,
+            ...(remoteHostName ? { hostLabel: remoteHostName } : {}),
+          },
+        })
+        break
       case 'file':
         // The tree comes with the file view, so opening "Files" with nothing
         // chosen yet is a tree with an empty content pane rather than a modal.
@@ -152,7 +166,7 @@ export function WorkspaceSurface({
         })
         break
     }
-  }, [cwd, dock, sessionId, sideChatAvailable])
+  }, [cwd, dock, remoteHostName, sessionId, sideChatAvailable])
 
   // Let the menu finish its own focus cleanup before opening/focusing a resource.
   // Otherwise its close autofocus can pull focus out of a new address bar or tree.
@@ -194,6 +208,7 @@ export function WorkspaceSurface({
 
   const tabStrip = tabs.length > 0 ? (
       <WorkspaceTabStrip
+        sessionId={sessionId}
         dock={dock}
         placement="dock"
         tabs={tabs}
@@ -247,11 +262,14 @@ export function WorkspaceSurface({
             dock={dock}
             reviewUnavailableReason={reviewUnavailableReason}
             sideChatAvailable={sideChatAvailable}
+            remoteBrowserAvailable={isRemoteMode}
           />
         ) : activeTab === null ? null : activeTab.kind === 'side-chat' ? (
           <SideChatSurface parentSessionId={sessionId} sideChatId={activeTab.sideChatId} visible={visible} />
         ) : activeTab.kind === 'background-task' ? (
           <WorkspaceBackgroundTaskTab sessionId={sessionId} tab={activeTab} active={visible} />
+        ) : activeTab.kind === 'remote-browser' ? (
+          <WorkspaceRemoteBrowserTab sessionId={sessionId} tab={activeTab} active={visible} />
         ) : activeTab.kind === 'browser' ? (
           <WorkspaceBrowserTab sessionId={sessionId} tab={activeTab} active={visible} />
         ) : activeTab.kind === 'terminal' ? (
@@ -282,6 +300,7 @@ export function WorkspaceSurface({
           initialFocus={initialMenuFocus.current}
           reviewUnavailableReason={reviewUnavailableReason}
           sideChatAvailable={sideChatAvailable}
+          remoteBrowserAvailable={isRemoteMode}
           onSelect={selectFromMenu}
           onClose={closeMenu}
         />
@@ -595,9 +614,71 @@ export function useBrowserUseEventBridge() {
       else unsubscribeBrowserUse = dispose
     })
 
+    const autoOpenedRemoteTabs = new Set<string>()
+    const unsubscribeRemoteStore = useBrowserUseStore.subscribe((state, prevState) => {
+      const serverConn = useServerConnectionStore.getState()
+      if (serverConn.activeMode !== 'remote') return
+      const hostLabel = serverConn.hostInfo?.hostname ?? null
+      const autoReveal = state.config?.autoOpenWorkspacePanel !== false
+
+      if (state.activitiesBySession !== prevState.activitiesBySession) {
+        for (const [sessionId, activities] of Object.entries(state.activitiesBySession)) {
+          if (!activities || activities.length === 0 || activities === prevState.activitiesBySession[sessionId]) {
+            continue
+          }
+          const latest = activities[activities.length - 1]
+          if (!latest || latest.target !== 'chrome') continue
+          const workspaceStore = useWorkspaceStore.getState()
+          const existing = workspaceStore.getSession(sessionId).tabs.find(
+            (tab) => tab.kind === 'remote-browser',
+          )
+          if (existing && existing.kind === 'remote-browser') {
+            workspaceStore.updateRemoteBrowserTab(sessionId, existing.id, {
+              ...(latest.tabId ? { remoteTabId: latest.tabId } : {}),
+              ...(latest.url ? { url: latest.url } : {}),
+              ...(latest.title ? { title: latest.title } : {}),
+              ...(hostLabel ? { hostLabel } : {}),
+            })
+            continue
+          }
+          if (!autoReveal) continue
+          const openKey = `${sessionId}:${latest.tabId || 'active'}`
+          if (autoOpenedRemoteTabs.has(openKey)) continue
+          autoOpenedRemoteTabs.add(openKey)
+          openWorkspaceTarget({
+            sessionId,
+            target: {
+              kind: 'remote-browser',
+              remoteTabId: latest.tabId || null,
+              url: latest.url ?? null,
+              title: latest.title ?? null,
+              hostLabel,
+            },
+          })
+        }
+      }
+
+      if (state.takeoverBySession !== prevState.takeoverBySession) {
+        for (const [sessionId, takeover] of Object.entries(state.takeoverBySession)) {
+          if (!takeover || takeover === prevState.takeoverBySession[sessionId]) continue
+          if (takeover.status !== 'pending' || takeover.target !== 'chrome') continue
+          openWorkspaceTarget({
+            sessionId,
+            target: {
+              kind: 'remote-browser',
+              remoteTabId: takeover.tabId || null,
+              url: takeover.url ?? null,
+              hostLabel,
+            },
+          })
+        }
+      }
+    })
+
     return () => {
       cancelled = true
       unsubscribeBrowserUse?.()
+      unsubscribeRemoteStore()
     }
   }, [])
 }

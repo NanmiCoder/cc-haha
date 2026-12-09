@@ -49,7 +49,7 @@ export function expandTildePath(target: string, platform: NodeJS.Platform = proc
   return target
 }
 
-export function normalizeOpenPath(target: string): string {
+export function normalizeRevealPath(target: string): string {
   const filePath = expandTildePath(
     target.startsWith('file://') ? fileURLToPath(target) : target,
   )
@@ -61,6 +61,12 @@ export function normalizeOpenPath(target: string): string {
   if (!stat.isFile() && !stat.isDirectory()) {
     throw new Error('System file paths must point to a file or directory')
   }
+  return realPath
+}
+
+export function normalizeOpenPath(target: string): string {
+  const realPath = normalizeRevealPath(target)
+  const stat = statSync(realPath)
   if (isBlockedExecutablePath(realPath, stat.isDirectory())) {
     throw new Error('System file paths must not point to executable apps or scripts')
   }
@@ -97,4 +103,9 @@ export async function openSystemPath(target: string): Promise<void> {
   const { shell } = await import('electron')
   const error = await shell.openPath(normalizeOpenPath(target))
   if (error) throw new Error(error)
+}
+
+export async function showSystemItemInFolder(target: string): Promise<void> {
+  const { shell } = await import('electron')
+  shell.showItemInFolder(normalizeRevealPath(target))
 }

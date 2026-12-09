@@ -138,6 +138,7 @@ import { useTeamStore } from '../stores/teamStore'
 import { useTeamPlanStore } from '../stores/teamPlanStore'
 import type { TeamPlanRecord } from '../../../src/shared/teamPlan'
 import { useActivityPanelStore } from '../stores/activityPanelStore'
+import { useUIStore } from '../stores/uiStore'
 import { useSessionDelegationStore } from '../stores/sessionDelegationStore'
 import { sessionCollaborationApi, type SessionDelegationSnapshot } from '../api/sessionCollaboration'
 import { useTrajectoryViewStore } from '../stores/trajectoryViewStore'
@@ -197,6 +198,7 @@ afterEach(() => {
   useActivityPanelStore.setState(useActivityPanelStore.getInitialState(), true)
   useCLITaskStore.setState(useCLITaskStore.getInitialState(), true)
   useTrajectoryViewStore.setState({ modes: {}, opened: {}, nav: null })
+  useUIStore.setState({ sidebarPosition: 'left' })
 })
 
 describe('workspace split sizing', () => {
@@ -345,6 +347,29 @@ describe('workspace split sizing', () => {
     pointer('pointermove', 700)
     expect(useWorkspaceStore.getState().sideWidth).toBe(960)
     expect(document.body.style.userSelect).toBe('')
+  })
+
+  it('mirrors the workspace side panel to the left and reverses resize directions when the primary sidebar is docked right', () => {
+    useUIStore.setState({ sidebarPosition: 'right' })
+    const { handle, pointer } = fixture()
+
+    const row = screen.getByTestId('active-session-content-row')
+    const panel = screen.getByTestId('workbench-panel')
+    expect(row).toHaveAttribute('data-side-panel-side', 'left')
+    expect(row).toHaveClass('flex-row-reverse')
+    expect(panel).toHaveAttribute('data-workspace-side', 'left')
+
+    // Dragging the left-docked panel's right edge rightward grows the panel.
+    pointer('pointerdown', 1000)
+    pointer('pointermove', 1100)
+    act(() => { window.dispatchEvent(new Event('pointerup')) })
+    expect(useWorkspaceStore.getState().sideWidth).toBe(960)
+
+    // Keyboard arrows follow the mirrored edge: ArrowRight widens, ArrowLeft shrinks.
+    act(() => { fireEvent.keyDown(handle(), { key: 'ArrowRight' }) })
+    expect(useWorkspaceStore.getState().sideWidth).toBe(992)
+    act(() => { fireEvent.keyDown(handle(), { key: 'ArrowLeft' }) })
+    expect(useWorkspaceStore.getState().sideWidth).toBe(960)
   })
 })
 

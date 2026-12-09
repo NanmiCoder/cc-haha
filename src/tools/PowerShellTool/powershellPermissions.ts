@@ -33,6 +33,7 @@ import {
   PS_TOKENIZER_DASH_CHARS,
   parsePowerShellCommand,
   stripModulePrefix,
+  stripPowerShellOuterQuotes,
 } from '../../utils/powershell/parser.js'
 import { containsVulnerableUncPath } from '../../utils/shell/readOnlyCommandValidation.js'
 import { isDotGitPathPS, isGitInternalPathPS } from './gitSafety.js'
@@ -43,7 +44,9 @@ import {
 import {
   checkPathConstraints,
   dangerousRemovalDeny,
-  isDangerousRemovalRawPath,
+  findDangerousRemovalTarget,
+  isNestedControlFlowPathFallbackAsk,
+  isPathConstrainedCmdlet,
 } from './pathValidation.js'
 import { powershellCommandIsSafe } from './powershellSecurity.js'
 import {
@@ -60,6 +63,121 @@ import { POWERSHELL_TOOL_NAME } from './toolName.js'
 // Matches `$var = `, `$var += `, `$env:X = `, `$x ??= ` etc. Used to strip
 // nested assignment prefixes in the parse-failed fallback path.
 const PS_ASSIGN_PREFIX_RE = /^\$[\w:]+\s*(?:[+\-*/%]|\?\?)?\s*=\s*/
+
+// Matches `& cmd`, `. cmd`, `."cmd"`, `&'cmd'`, `.“cmd”`, `.("cmd")` without
+// touching relative script paths like `.\build.ps1` or `./script.ps1`.
+const PS_INVOCATION_PREFIX_RE = /^[&.](?:\s+|(?=['"\u2018-\u201E(]))/
+
+// PowerShell (.NET Char.IsWhiteSpace) treats U+0085 (NEL) as whitespace, while
+// JS `\s` does not. Also normalize Unicode line separators U+2028/U+2029.
+const PS_EXTRA_WHITESPACE_RE = /[\u0085\u2028\u2029]/g
+
+function stripPowerShellQuotes(token: string): string {
+  return stripPowerShellOuterQuotes(token)
+}
+
+// Provider prefix matches both the short form (`env:`, `HKLM:`) and the
+// fully-qualified form (`Microsoft.PowerShell.Core\Registry::HKLM\...`).
+// The optional `(?:[\w.]+\\)?` handles the module-qualified prefix; `::?`
+// matches either single-colon drive syntax or double-colon provider syntax.
+const NON_FS_PROVIDER_PATTERN =
+  /^(?:[\w.]+\\)?(env|hklm|hkcu|function|alias|variable|cert|wsman|registry)::?/i
+
+function extractProviderPathFromArg(arg: string): string {
+  // Handle colon parameter syntax: -Path:env:HOME or -Path:'env:HOME' → extract 'env:HOME'.
+  // SECURITY: PowerShell's tokenizer accepts en-dash/em-dash/horizontal-bar
+  // (U+2013/2014/2015) as parameter prefixes. Strip quotes both around the
+  // full token and AFTER slicing past `colonIdx` so `-Path:'env:SECRET'`
+  // matches NON_FS_PROVIDER_PATTERN.
+  let s = stripPowerShellQuotes(arg)
+  if (s.length > 0 && PS_TOKENIZER_DASH_CHARS.has(s[0]!)) {
+    const colonIdx = s.indexOf(':', 1) // skip the leading dash
+    if (colonIdx > 0) {
+      s = stripPowerShellQuotes(s.substring(colonIdx + 1))
+    }
+  }
+  // Strip backtick escapes before matching: `Registry`::HKLM\...` has a
+  // backtick before `::` that the PS tokenizer removes at runtime but that
+  // would otherwise prevent the ^-anchored pattern from matching.
+  return s.replace(/`/g, '')
+}
+
+/**
+ * Normalizes a degraded statement segment by stripping assignment prefixes,
+ * invocation operators (`&`, `.`), parenthesized command-name wrappers
+ * (`.("git") push --force` → `git push --force`), and surrounding quotes on
+ * the command token so multi-word `deny`/`ask` rules and removal scans still
+ * match when parsing fails.
+ */
+function normalizeDegradedStatement(segment: string): string {
+  let normalized = segment.replace(PS_EXTRA_WHITESPACE_RE, ' ').trim()
+  let strippedLeadingParen = false
+  let prev: string
+  do {
+    prev = normalized
+    normalized = normalized.replace(PS_INVOCATION_PREFIX_RE, '')
+    const trimmed = normalized.trimStart()
+    if (trimmed.startsWith('(') || /^[$@]\(/.test(trimmed)) {
+      strippedLeadingParen = true
+    }
+    normalized = normalized.replace(/^(?:[$@]?\(|\s)+/, '')
+    let m: RegExpMatchArray | null
+    while ((m = normalized.match(PS_ASSIGN_PREFIX_RE))) {
+      normalized = normalized.slice(m[0].length)
+    }
+    normalized = normalized.replace(PS_INVOCATION_PREFIX_RE, '')
+  } while (normalized !== prev)
+  if (!normalized) {
+    return ''
+  }
+  const rawFirst = normalized.split(/\s+/)[0] ?? ''
+  let rest = normalized.slice(rawFirst.length)
+  const unparenFirst = strippedLeadingParen
+    ? rawFirst.replace(/\)+$/, '')
+    : rawFirst
+  const firstTok = stripPowerShellQuotes(unparenFirst)
+  if (strippedLeadingParen) {
+    rest = rest.replace(/^\s*\)+/, '')
+  }
+  return firstTok + rest
+}
+
+/**
+ * Parse-independent dangerous-removal hard-deny scan for a single degraded
+ * statement or fragment. Handles module prefixes, tight quote invocations
+ * (`."Remove-Item"`), Unicode smart quotes, colon-bound parameters
+ * (`-Path:a,/`), comma arrays (`a,/`), parenthesized args (`("~")`),
+ * `FileSystem::` provider prefixes, and lexical/symlink traversal (`/tmp/..`).
+ */
+function checkDegradedDangerousRemoval(
+  segment: string,
+): PermissionResult | null {
+  const normalized = normalizeDegradedStatement(segment)
+  if (!normalized) {
+    return null
+  }
+  const tokens = normalized.split(/[\s()]+/).filter(Boolean)
+  const firstTok = stripPowerShellQuotes(tokens[0] ?? '')
+  if (resolveToCanonical(stripModulePrefix(firstTok)) !== 'remove-item') {
+    return null
+  }
+  const cwd = getCwd()
+  for (const rawArg of tokens.slice(1)) {
+    let value = rawArg
+    if (PS_TOKENIZER_DASH_CHARS.has(value[0] ?? '')) {
+      const colonIdx = value.indexOf(':', 1)
+      if (colonIdx < 0) continue
+      value = value.slice(colonIdx + 1)
+    }
+    for (const part of value.split(',')) {
+      const dangerousTarget = findDangerousRemovalTarget(part, cwd)
+      if (dangerousTarget !== null) {
+        return dangerousRemovalDeny(dangerousTarget)
+      }
+    }
+  }
+  return null
+}
 
 /**
  * Cmdlets that can place a file at a caller-specified path. The
@@ -135,6 +253,104 @@ export function powershellPermissionRule(
   return parsePermissionRule(permissionRule)
 }
 
+function isSingleLineText(text: string): boolean {
+  return !/[\r\n\u0085\u2028\u2029]/.test(text)
+}
+
+function hasFormatControlChars(text: string): boolean {
+  return /\p{Cf}/u.test(text)
+}
+
+/**
+ * Rejects command names containing ASCII case-folding confusables (`İ`, `ı`,
+ * `ſ`, `K`), invisible format/bidi controls (`\p{Cf}`), or alphanumeric/letter
+ * NFKC compatibility confusables (e.g. fullwidth Latin `ｓｔａｒｔ`, ligatures
+ * `ﬁ`, math alphanumerics), while allowing normal non-ASCII paths including
+ * CJK directories and fullwidth punctuation (`.\测试（1）\build.ps1`).
+ */
+function hasConfusableCommandName(name: string): boolean {
+  if (/[\u0130\u0131\u017F\u212A]/.test(name) || hasFormatControlChars(name)) {
+    return true
+  }
+  for (const ch of name.normalize('NFC')) {
+    if (/[\p{L}\p{N}]/u.test(ch) && ch.normalize('NFKC') !== ch) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * Returns true only when `result` was allowed by an explicit exact-command
+ * rule (e.g. `PowerShell(pwsh --version)` or `PowerShell(Write-Output $PSVersionTable.PSVersion)`),
+ * never for prefix (`:*`) or wildcard (`*`) rules.
+ */
+function isExplicitExactAllowRule(result: PermissionResult): boolean {
+  const ruleContent =
+    result.behavior === 'allow' && result.decisionReason?.type === 'rule'
+      ? result.decisionReason.rule.ruleValue.ruleContent
+      : undefined
+  return (
+    ruleContent !== undefined &&
+    powershellPermissionRule(ruleContent).type === 'exact'
+  )
+}
+
+/**
+ * Returns true only when `result` was allowed by an explicit exact-command
+ * rule whose ruleContent matches `command` verbatim (case-insensitively,
+ * without module-prefix stripping, alias rewriting, or whitespace collapsing).
+ */
+function isRawLiteralExactAllowRule(
+  result: PermissionResult,
+  command: string,
+): boolean {
+  const ruleContent =
+    result.behavior === 'allow' && result.decisionReason?.type === 'rule'
+      ? result.decisionReason.rule.ruleValue.ruleContent
+      : undefined
+  return (
+    ruleContent !== undefined &&
+    powershellPermissionRule(ruleContent).type === 'exact' &&
+    ruleContent.trim().toLowerCase() === command.trim().toLowerCase()
+  )
+}
+
+/**
+ * Checks whether a non-provably-safe statement (e.g. bare expression or
+ * assignment in a compound command) has an explicit verbatim single-line exact
+ * allow rule and no matching deny/ask rules.
+ */
+function isStatementExplicitlyAllowed(
+  stmt: ParsedPowerShellCommand['statements'][number],
+  toolPermissionContext: ToolPermissionContext,
+  hasCdSubCommand: boolean,
+  hasSymlinkCreate: boolean,
+): boolean {
+  const stmtText = stmt.text.trim()
+  if (
+    !stmtText ||
+    hasCdSubCommand ||
+    hasSymlinkCreate ||
+    !isSingleLineText(stmtText) ||
+    hasFormatControlChars(stmtText)
+  ) {
+    return false
+  }
+  const stmtCommands = [
+    ...stmt.commands.filter(c => c.elementType === 'CommandAst'),
+    ...(stmt.nestedCommands ?? []),
+  ]
+  if (stmtCommands.some(cmd => hasConfusableCommandName(cmd.name))) {
+    return false
+  }
+  const stmtPerm = powershellToolCheckPermission(
+    { command: stmtText },
+    toolPermissionContext,
+  )
+  return isRawLiteralExactAllowRule(stmtPerm, stmtText)
+}
+
 /**
  * Generate permission update suggestion for exact command match.
  *
@@ -148,7 +364,11 @@ export function powershellPermissionRule(
  *   anyway; prefix suggestion still offered. (finding #12)
  */
 function suggestionForExactCommand(command: string): PermissionUpdate[] {
-  if (command.includes('\n') || command.includes('*')) {
+  if (
+    !isSingleLineText(command) ||
+    command.includes('*') ||
+    hasFormatControlChars(command)
+  ) {
     return []
   }
   return sharedSuggestionForExactCommand(POWERSHELL_TOOL_NAME, command)
@@ -173,7 +393,14 @@ function filterRulesByContentsMatchingInput(
   matchMode: 'exact' | 'prefix',
   behavior: 'deny' | 'ask' | 'allow',
 ): PermissionRule[] {
-  const command = input.command.trim()
+  // SECURITY: PowerShell treats U+0085 (NEL) as whitespace, while JS `\s`
+  // does not. Normalize extra whitespace to `' '` for deny/ask matching so
+  // `Write-Output\u0085'hello world'` still hits exact/prefix deny/ask rules,
+  // while keeping `allow` rules strict (no normalization).
+  const command =
+    behavior === 'allow'
+      ? input.command.trim()
+      : input.command.replace(PS_EXTRA_WHITESPACE_RE, ' ').trim()
 
   function strEquals(a: string, b: string): boolean {
     return a.toLowerCase() === b.toLowerCase()
@@ -407,10 +634,28 @@ export function powershellToolCheckExactMatchPermission(
   }
 
   if (matchingAllowRules[0] !== undefined) {
+    // Prefer a raw verbatim exact rule, then any exact-type rule, over a
+    // prefix rule from an earlier source (e.g. `userSettings: PowerShell(pwsh:*)`
+    // must not shadow `session: PowerShell(pwsh)`).
+    const trimmedLower = trimmedCommand.toLowerCase()
+    const preferredAllowRule =
+      matchingAllowRules.find(
+        rule =>
+          rule.ruleValue.ruleContent !== undefined &&
+          powershellPermissionRule(rule.ruleValue.ruleContent).type ===
+            'exact' &&
+          rule.ruleValue.ruleContent.trim().toLowerCase() === trimmedLower,
+      ) ??
+      matchingAllowRules.find(
+        rule =>
+          rule.ruleValue.ruleContent !== undefined &&
+          powershellPermissionRule(rule.ruleValue.ruleContent).type === 'exact',
+      ) ??
+      matchingAllowRules[0]
     return {
       behavior: 'allow',
       updatedInput: input,
-      decisionReason: { type: 'rule', rule: matchingAllowRules[0] },
+      decisionReason: { type: 'rule', rule: preferredAllowRule },
     }
   }
 
@@ -722,59 +967,17 @@ export async function powershellToolHasPermission(
     }
   }
 
-  // 2c. Exact allow rules short-circuit here ONLY when parsing failed AND
-  // no pre-parse ask (2b prefix or UNC) is pending. Converting 2b/UNC from
-  // early-return to deferred-assign meant 2c
-  // fired before L648 consumed preParseAskDecision — silently overriding the
-  // ask with allow. Parse-succeeded path enforces ask > allow via the reduce
-  // (L917); without this guard, parse-failed was inconsistent.
-  // This ensures user-configured exact allow rules work even when pwsh is
-  // unavailable. When parsing succeeds, the exact allow check is deferred to
-  // after step 4.4 (sub-command deny/ask) — matching BashTool's ordering where
-  // the main-flow exact allow at bashPermissions.ts:1520 runs after sub-command
-  // deny checks (1442-1458). Without this, an exact allow on a compound command
-  // would bypass deny rules on sub-commands.
-  //
-  // SECURITY (parse-failed branch): the nameType guard in step 5 lives
-  // inside the sub-command loop, which only runs when parsed.valid.
-  // This is the !parsed.valid escape hatch. Input-side stripModulePrefix
-  // is unconditional — `scripts\build.exe --flag` strips to `build.exe`,
-  // canonicalCommand matches exact allow, and without this guard we'd
-  // return allow here and execute the local script. classifyCommandName
-  // is a pure string function (no AST needed). `scripts\build.exe` →
-  // 'application' (has `\`). Same tradeoff as step 5: `build.exe` alone
-  // also classifies 'application' (has `.`) so legitimate executable
-  // exact-allows downgrade to ask when pwsh is degraded — fail-safe.
-  // Module-qualified cmdlets (Module\Cmdlet) also classify 'application'
-  // (same `\`); same fail-safe over-fire.
-  if (
-    exactMatchResult.behavior === 'allow' &&
-    !parsed.valid &&
-    preParseAskDecision === null &&
-    classifyCommandName(command.split(/\s+/)[0] ?? '') !== 'application'
-  ) {
-    return exactMatchResult
-  }
-
   // 0. Check if command can be parsed - if not, require approval but don't suggest persisting
   // This matches Bash behavior: invalid syntax triggers a permission prompt but we don't
   // recommend saving invalid commands to settings
   // NOTE: This check is intentionally AFTER deny/ask rules so explicit rules still work
-  // even when the parser fails (e.g., pwsh unavailable).
+  // even when the parser fails (e.g., pwsh unavailable or command exceeds Windows max length).
   if (!parsed.valid) {
-    // SECURITY: Fallback sub-command deny scan for parse-failed path.
-    // The sub-command deny loop at L851+ needs the AST; when parsing fails
-    // (command exceeds MAX_COMMAND_LENGTH, pwsh unavailable, timeout, bad
-    // JSON), we'd return 'ask' without ever checking sub-command deny rules.
-    // Attack: `Get-ChildItem # <~2000 chars padding> ; Invoke-Expression evil`
-    // → padding forces valid=false → generic ask prompt, deny(iex:*) never
-    // fires. This fallback splits on PowerShell separators/grouping and runs
-    // each fragment through the SAME rule matcher as step 2a (prefix deny).
-    // Conservative: fragments inside string literals/comments may false-positive
-    // deny — safe here (parse-failed is already a degraded state, and this is
-    // a deny-DOWNGRADE fix). Match against full fragment (not just first token)
-    // so multi-word rules like `Remove-Item foo:*` still fire; the matcher's
-    // canonical resolution handles aliases (`iex` → `Invoke-Expression`).
+    // SECURITY: Fallback sub-command deny/ask and dangerous-removal scan for
+    // the parse-failed path. Must run BEFORE any exact-allow escape hatch so a
+    // session exact allow rule on a long (>1103 byte) or unparsed command can
+    // never bypass higher-priority sub-command deny/ask rules or hard-denied
+    // root deletion (`Remove-Item /`).
     //
     // SECURITY: backtick is PS escape/line-continuation, NOT a separator.
     // Splitting on it would fragment `Invoke-Ex`pression` into non-matching
@@ -782,63 +985,89 @@ export async function powershellToolHasPermission(
     // `Invoke-Ex`<nl>pression` rejoins, strip remaining backticks (escape
     // chars — ``x → x), then split on actual statement/grouping separators.
     const backtickStripped = command
-      .replace(/`[\r\n]+\s*/g, '')
+      .replace(/`[\r\n\u0085\u2028\u2029]+\s*/g, '')
       .replace(/`/g, '')
+      .replace(PS_EXTRA_WHITESPACE_RE, ' ')
+    // SECURITY: Scan statement segments split without `(` / `)` first so
+    // parenthesized removal args like `Remove-Item ("~")` and parenthesized
+    // command invocations like `.("git") push --force` stay intact for
+    // dangerous-removal and multi-word deny/ask rule matching.
+    let firstFragAskRule: PermissionRule | undefined
+    for (const stmtSegment of backtickStripped.split(/[;|\n\r{}&]+/)) {
+      const removalDeny = checkDegradedDangerousRemoval(stmtSegment)
+      if (removalDeny !== null) {
+        return removalDeny
+      }
+      const normalizedStmt = normalizeDegradedStatement(stmtSegment)
+      if (normalizedStmt && normalizedStmt !== command) {
+        const {
+          matchingDenyRules: stmtDenyRules,
+          matchingAskRules: stmtAskRules,
+        } = matchingRulesForInput(
+          { command: normalizedStmt },
+          toolPermissionContext,
+          'prefix',
+        )
+        if (stmtDenyRules[0] !== undefined) {
+          return {
+            behavior: 'deny',
+            message: `Permission to use ${POWERSHELL_TOOL_NAME} with command ${command} has been denied.`,
+            decisionReason: { type: 'rule', rule: stmtDenyRules[0] },
+          }
+        }
+        if (firstFragAskRule === undefined && stmtAskRules[0] !== undefined) {
+          firstFragAskRule = stmtAskRules[0]
+        }
+      }
+    }
+    const rawCommandFirstToken = stripPowerShellQuotes(
+      command.replace(PS_EXTRA_WHITESPACE_RE, ' ').split(/\s+/)[0] ?? '',
+    )
+    let hasConfusableFragment = hasConfusableCommandName(rawCommandFirstToken)
+    let hasApplicationFragment =
+      classifyCommandName(rawCommandFirstToken) === 'application'
+    let hasPathCmdletFragment = isPathConstrainedCmdlet(
+      stripModulePrefix(rawCommandFirstToken),
+    )
     for (const fragment of backtickStripped.split(/[;|\n\r{}()&]+/)) {
       const trimmedFrag = fragment.trim()
       if (!trimmedFrag) continue // skip empty fragments
-      // Skip the full command ONLY if it starts with a cmdlet name (no
-      // assignment prefix). The full command was already checked at 2a, but
-      // 2a uses the raw text — $x %= iex as first token `$x` misses the
-      // deny(iex:*) rule. If normalization would change the fragment
-      // (assignment prefix, dot-source), don't skip — let it be re-checked
-      // after normalization. (bug #10/#24)
-      if (
-        trimmedFrag === command &&
-        !/^\$[\w:]/.test(trimmedFrag) &&
-        !/^[&.]\s/.test(trimmedFrag)
-      ) {
-        continue
-      }
       // SECURITY: Normalize invocation-operator and assignment prefixes before
-      // rule matching (findings #5/#22). The splitter gives us the raw fragment
-      // text; matchingRulesForInput extracts the first token as the cmdlet name.
-      // Without normalization:
-      //   `$x = Invoke-Expression 'p'` → first token `$x` → deny(iex:*) misses
-      //   `. Invoke-Expression 'p'`    → first token `.`  → deny(iex:*) misses
-      //   `& 'Invoke-Expression' 'p'`  → first token `&` removed by split but
-      //                                  `'Invoke-Expression'` retains quotes
-      //                                  → deny(iex:*) misses
-      // The parse-succeeded path handles these via AST (parser.ts:839 strips
-      // quotes from rawNameUnstripped; invocation operators are separate AST
-      // nodes). This fallback mirrors that normalization.
-      // Loop strips nested assignments: $x = $y = iex → $y = iex → iex
+      // rule matching (findings #5/#22). Loop strips nested assignments:
+      // $x = $y = iex → $y = iex → iex
       let normalized = trimmedFrag
       let m: RegExpMatchArray | null
       while ((m = normalized.match(PS_ASSIGN_PREFIX_RE))) {
         normalized = normalized.slice(m[0].length)
       }
-      normalized = normalized.replace(/^[&.]\s+/, '') // & cmd, . cmd (dot-source)
+      normalized = normalized.replace(PS_INVOCATION_PREFIX_RE, '')
       const rawFirst = normalized.split(/\s+/)[0] ?? ''
-      const firstTok = rawFirst.replace(/^['"]|['"]$/g, '')
+      const firstTok = stripPowerShellQuotes(rawFirst)
       const normalizedFrag = firstTok + normalized.slice(rawFirst.length)
-      // SECURITY: parse-independent dangerous-removal hard-deny. The
-      // isDangerousRemovalPath check in checkPathConstraintsForStatement
-      // requires a valid AST; when pwsh times out or is unavailable,
-      // `Remove-Item /` degrades from hard-deny to generic ask. Check
-      // raw positional args here so root/home/system deletion is denied
-      // regardless of parser availability. Conservative: only positional
-      // args (skip -Param tokens); over-deny in degraded state is safe
-      // (same deny-downgrade rationale as the sub-command scan above).
-      if (resolveToCanonical(firstTok) === 'remove-item') {
-        for (const arg of normalized.split(/\s+/).slice(1)) {
-          if (PS_TOKENIZER_DASH_CHARS.has(arg[0] ?? '')) continue
-          if (isDangerousRemovalRawPath(arg)) {
-            return dangerousRemovalDeny(arg)
-          }
-        }
+      if (hasConfusableCommandName(firstTok)) {
+        hasConfusableFragment = true
       }
-      const { matchingDenyRules: fragDenyRules } = matchingRulesForInput(
+      if (classifyCommandName(firstTok) === 'application') {
+        hasApplicationFragment = true
+      }
+      if (isPathConstrainedCmdlet(stripModulePrefix(firstTok))) {
+        hasPathCmdletFragment = true
+      }
+      // Also run dangerous-removal scan on paren-split inner fragments so
+      // nested removals like `Write-Output (Remove-Item "/")` are hard-denied.
+      const fragRemovalDeny = checkDegradedDangerousRemoval(trimmedFrag)
+      if (fragRemovalDeny !== null) {
+        return fragRemovalDeny
+      }
+      // Skip redundant rule lookup ONLY when the normalized fragment is
+      // identical to the raw command already checked at step 2a/2b.
+      if (trimmedFrag === command && normalizedFrag === command) {
+        continue
+      }
+      const {
+        matchingDenyRules: fragDenyRules,
+        matchingAskRules: fragAskRules,
+      } = matchingRulesForInput(
         { command: normalizedFrag },
         toolPermissionContext,
         'prefix',
@@ -850,13 +1079,54 @@ export async function powershellToolHasPermission(
           decisionReason: { type: 'rule', rule: fragDenyRules[0] },
         }
       }
+      if (firstFragAskRule === undefined && fragAskRules[0] !== undefined) {
+        firstFragAskRule = fragAskRules[0]
+      }
     }
     // Preserve pre-parse ask messaging when parse fails. The deferred ask
     // (2b prefix rule or UNC) carries a better decisionReason than the
-    // generic parse-error ask. Sub-command deny can't run the AST loop
-    // without a parse, so the fallback scan above is best-effort.
+    // generic parse-error ask. Sub-command deny ran above so deny still wins.
     if (preParseAskDecision !== null) {
       return preParseAskDecision
+    }
+    if (firstFragAskRule !== undefined) {
+      return {
+        behavior: 'ask',
+        message: createPermissionRequestMessage(POWERSHELL_TOOL_NAME),
+        decisionReason: {
+          type: 'rule',
+          rule: firstFragAskRule,
+        },
+      }
+    }
+    // Exact-allow escape hatch for degraded/unparsed commands: runs ONLY after
+    // deny/ask/UNC/dangerous-removal scans pass, and fails closed on
+    // application/script paths, path-constrained cmdlets (since checkPathConstraints
+    // skips !parsed.valid), variable expansion (`$`), grouping (`(` / `)`),
+    // non-filesystem providers (`env:`, `HKLM:`), file redirections (`>`),
+    // format/bidi controls (`\p{Cf}`), confusable names, multiline text, and
+    // non-raw or prefix/wildcard rules.
+    const hasDegradedUnsafeToken =
+      command.includes('>') ||
+      command.includes('$') ||
+      command.includes('(') ||
+      command.includes(')') ||
+      backtickStripped
+        .split(/[\s;|{}()&,]+/)
+        .some(tok =>
+          NON_FS_PROVIDER_PATTERN.test(extractProviderPathFromArg(tok)),
+        )
+    if (
+      exactMatchResult.behavior === 'allow' &&
+      isSingleLineText(command) &&
+      !hasFormatControlChars(command) &&
+      !hasConfusableFragment &&
+      !hasApplicationFragment &&
+      !hasPathCmdletFragment &&
+      !hasDegradedUnsafeToken &&
+      isRawLiteralExactAllowRule(exactMatchResult, command)
+    ) {
+      return exactMatchResult
     }
     const decisionReason = {
       type: 'other' as const,
@@ -898,6 +1168,16 @@ export async function powershellToolHasPermission(
   const allSubCommands = await getSubCommandsForPermissionCheck(parsed, command)
 
   const decisions: PermissionResult[] = []
+  // Ask decisions that attach an exact-command allow suggestion (security
+  // pattern checks, using/#Requires directives, file redirections) and can be
+  // satisfied when the user has explicitly approved this exact command.
+  // Explicit ask rules, path constraints, UNC/provider checks, and git
+  // integrity guards are never added here.
+  const exactApprovableAsks = new Set<PermissionResult>()
+  const pushExactApprovableAsk = (ask: PermissionResult): void => {
+    exactApprovableAsks.add(ask)
+    decisions.push(ask)
+  }
 
   // Decision: deferred pre-parse ask (2b prefix ask or UNC path).
   // Pushed first so its message wins over later asks (first-of-behavior wins),
@@ -918,7 +1198,7 @@ export async function powershellToolHasPermission(
           ? safetyResult.message
           : 'This command contains patterns that could pose security risks and requires approval',
     }
-    decisions.push({
+    pushExactApprovableAsk({
       behavior: 'ask',
       message: createPermissionRequestMessage(
         POWERSHELL_TOOL_NAME,
@@ -943,7 +1223,7 @@ export async function powershellToolHasPermission(
       reason:
         'Command contains a `using` statement that may load external code (module or assembly)',
     }
-    decisions.push({
+    pushExactApprovableAsk({
       behavior: 'ask',
       message: createPermissionRequestMessage(
         POWERSHELL_TOOL_NAME,
@@ -959,7 +1239,7 @@ export async function powershellToolHasPermission(
       reason:
         'Command contains a `#Requires` directive that may trigger module loading',
     }
-    decisions.push({
+    pushExactApprovableAsk({
       behavior: 'ask',
       message: createPermissionRequestMessage(
         POWERSHELL_TOOL_NAME,
@@ -976,30 +1256,6 @@ export async function powershellToolHasPermission(
   // UNC check above (pre-parse) misses backtick-escaped forms; cmd.args has
   // backtick escapes resolved by the parser. Labeled loop breaks on FIRST
   // match (same as the previous early-return).
-  // Provider prefix matches both the short form (`env:`, `HKLM:`) and the
-  // fully-qualified form (`Microsoft.PowerShell.Core\Registry::HKLM\...`).
-  // The optional `(?:[\w.]+\\)?` handles the module-qualified prefix; `::?`
-  // matches either single-colon drive syntax or double-colon provider syntax.
-  const NON_FS_PROVIDER_PATTERN =
-    /^(?:[\w.]+\\)?(env|hklm|hkcu|function|alias|variable|cert|wsman|registry)::?/i
-  function extractProviderPathFromArg(arg: string): string {
-    // Handle colon parameter syntax: -Path:env:HOME → extract 'env:HOME'.
-    // SECURITY: PowerShell's tokenizer accepts en-dash/em-dash/horizontal-bar
-    // (U+2013/2014/2015) as parameter prefixes. `–Path:env:HOME` (en-dash)
-    // must also strip the `–Path:` prefix or NON_FS_PROVIDER_PATTERN won't
-    // match (pattern is `^(env|...):` which fails on `–Path:env:...`).
-    let s = arg
-    if (s.length > 0 && PS_TOKENIZER_DASH_CHARS.has(s[0]!)) {
-      const colonIdx = s.indexOf(':', 1) // skip the leading dash
-      if (colonIdx > 0) {
-        s = s.substring(colonIdx + 1)
-      }
-    }
-    // Strip backtick escapes before matching: `Registry`::HKLM\...` has a
-    // backtick before `::` that the PS tokenizer removes at runtime but that
-    // would otherwise prevent the ^-anchored pattern from matching.
-    return s.replace(/`/g, '')
-  }
   function providerOrUncDecisionForArg(arg: string): PermissionResult | null {
     const value = extractProviderPathFromArg(arg)
     if (NON_FS_PROVIDER_PATTERN.test(value)) {
@@ -1124,14 +1380,16 @@ export async function powershellToolHasPermission(
   // `Set-Location ./subdir` is not a TOCTOU risk (no later statement resolves
   // relative paths against stale cwd). Without this, standalone cd forces the
   // compound guard, suppressing the per-subcommand auto-allow path. (bug #25)
+  const isCompoundCommand =
+    allSubCommands.length > 1 || parsed.statements.length > 1
   const hasCdSubCommand =
-    allSubCommands.length > 1 &&
+    isCompoundCommand &&
     allSubCommands.some(({ element }) => isCwdChangingCmdlet(element.name))
   // Symlink-create compound guard (finding #18 / bug 001+004): when the
   // compound creates a filesystem link, subsequent writes through that link
   // land outside the validator's view. Same TOCTOU shape as cwd desync.
   const hasSymlinkCreate =
-    allSubCommands.length > 1 &&
+    isCompoundCommand &&
     allSubCommands.some(({ element }) => isSymlinkCreatingCommand(element))
   const hasGitSubCommand = allSubCommands.some(
     ({ element }) => resolveToCanonical(element.name) === 'git',
@@ -1185,9 +1443,17 @@ export async function powershellToolHasPermission(
         // PS ArrayLiteralAst (`New-Item a,hooks/pre-commit`) surfaces as a single
         // comma-joined arg — split before checking.
         if (
-          element.args
-            .flatMap(a => a.split(','))
-            .some(a => isGitInternalPathPS(a))
+          element.args.some((a, i) => {
+            const child = element.children?.[i]?.[0]
+            if (
+              child?.type === 'StringConstant' &&
+              typeof child.value === 'string' &&
+              isGitInternalPathPS(child.value)
+            ) {
+              return true
+            }
+            return a.split(',').some(part => isGitInternalPathPS(part))
+          })
         ) {
           return true
         }
@@ -1245,7 +1511,17 @@ export async function powershellToolHasPermission(
         }
         const canonical = resolveToCanonical(element.name)
         if (!GIT_SAFETY_WRITE_CMDLETS.has(canonical)) return false
-        return element.args.flatMap(a => a.split(',')).some(isDotGitPathPS)
+        return element.args.some((a, i) => {
+          const child = element.children?.[i]?.[0]
+          if (
+            child?.type === 'StringConstant' &&
+            typeof child.value === 'string' &&
+            isDotGitPathPS(child.value)
+          ) {
+            return true
+          }
+          return a.split(',').some(isDotGitPathPS)
+        })
       }) || getFileRedirections(parsed).some(r => isDotGitPathPS(r.target))
     if (found) {
       decisions.push({
@@ -1274,8 +1550,34 @@ export async function powershellToolHasPermission(
     toolPermissionContext,
     hasCdSubCommand,
   )
-  if (pathResult.behavior !== 'passthrough') {
+  // Real path constraints (deny, blockedPath, cd-compound, direct pipeline
+  // expression source, unvalidatable path arg, write-with-0-paths) always enter
+  // decisions[] and cannot be overridden by an exact PowerShell allow rule.
+  // When checkPathConstraints returns ONLY the belt-and-suspenders structural
+  // fallback for nested commands inside a non-CommandAst statement (e.g.
+  // `$v = Get-Date`, `(Get-Host).Version`, `(pwsh --version)`), defer to
+  // rawLiteralExactAllow or Step 5's fail-closed statement gate (which still
+  // blocks isReadOnlyCommand, checkPermissionMode, and inner-cmdlet-only rules).
+  const isStructuralPathFallback =
+    isNestedControlFlowPathFallbackAsk(pathResult)
+  if (pathResult.behavior !== 'passthrough' && !isStructuralPathFallback) {
     decisions.push(pathResult)
+  }
+
+  // Decision: invisible Unicode format/Bidi control characters (\p{Cf}, e.g.
+  // Trojan-Source U+202E RLO or U+200B ZWSP). Checked on the raw `command` so
+  // `#` comment-hidden Bidi and argument Bidi cannot slip through ANY
+  // post-parse auto-allow path (exact allow, read-only allowlist, acceptEdits
+  // / Auto fast-path, or Step 5 subcommand/statement allow), while still
+  // allowing higher-priority explicit/path/removal `deny` rules to win in
+  // REDUCE (`deny > blocking ask`).
+  if (hasFormatControlChars(command)) {
+    decisions.push({
+      behavior: 'ask',
+      message:
+        'Command contains invisible Unicode format or directional control characters that can obscure what will execute',
+      suggestions: [],
+    })
   }
 
   // Decision: exact allow (parse-succeeded case) — was step 4.45 (:861-867).
@@ -1283,7 +1585,7 @@ export async function powershellToolHasPermission(
   // allow. Reduce enforces deny > ask > allow, so the exact allow only
   // surfaces when no deny or ask fired — same as sequential.
   //
-  // SECURITY: nameType gate — mirrors the parse-failed guard at L696-700.
+  // SECURITY: nameType gate — mirrors the parse-failed guard.
   // Input-side stripModulePrefix is unconditional: `scripts\Get-Content`
   // strips to `Get-Content`, canonicalCommand matches exact allow. Without
   // this gate, allow enters decisions[] and reduce returns it before step 5
@@ -1302,15 +1604,36 @@ export async function powershellToolHasPermission(
   // `code\n.\build.ps1` (two statements) matches exact rule
   // `PowerShell(code .\build.ps1)`. Checking only allSubCommands[0] lets the
   // second statement (nameType=application, a script path) through. Require
-  // EVERY subcommand to have nameType !== 'application'.
-  if (
+  // EVERY subcommand to have nameType !== 'application' unless matched by a
+  // raw verbatim single-line exact allow rule.
+  const isSingleLineCommand = isSingleLineText(command)
+  const hasApplicationSubCommand = allSubCommands.some(
+    sc => sc.element.nameType === 'application',
+  )
+  const hasConfusableSubCommand = allSubCommands.some(
+    sc => sc.statement !== null && hasConfusableCommandName(sc.element.name),
+  )
+  const baseExactAllowEligible =
     exactMatchResult.behavior === 'allow' &&
+    isSingleLineCommand &&
+    !hasFormatControlChars(command) &&
     allSubCommands[0] !== undefined &&
-    allSubCommands.every(
-      sc =>
-        sc.element.nameType !== 'application' &&
-        !argLeaksValue(sc.text, sc.element),
-    )
+    !hasSymlinkCreate &&
+    !hasConfusableSubCommand
+  const rawLiteralExactAllow =
+    baseExactAllowEligible &&
+    isRawLiteralExactAllowRule(exactMatchResult, command)
+  const exactAllowEligible =
+    baseExactAllowEligible &&
+    (!hasApplicationSubCommand || rawLiteralExactAllow) &&
+    (!isStructuralPathFallback || rawLiteralExactAllow)
+  const explicitExactAllow =
+    exactAllowEligible && isExplicitExactAllowRule(exactMatchResult)
+  if (
+    explicitExactAllow ||
+    (!isStructuralPathFallback &&
+      exactAllowEligible &&
+      allSubCommands.every(sc => !argLeaksValue(sc.text, sc.element)))
   ) {
     decisions.push(exactMatchResult)
   }
@@ -1319,7 +1642,7 @@ export async function powershellToolHasPermission(
   // Mirrors Bash auto-allow for ls, cat, git status, etc. PowerShell
   // equivalents: Get-Process, Get-ChildItem, Get-Content, git log, etc.
   // Reduce places this below sub-command ask rules (ask > allow).
-  if (isReadOnlyCommand(command, parsed)) {
+  if (!isStructuralPathFallback && isReadOnlyCommand(command, parsed)) {
     decisions.push({
       behavior: 'allow',
       updatedInput: input,
@@ -1336,7 +1659,7 @@ export async function powershellToolHasPermission(
   // read-only allow above. Reduce places it above checkPermissionMode allow.
   const fileRedirections = getFileRedirections(parsed)
   if (fileRedirections.length > 0) {
-    decisions.push({
+    pushExactApprovableAsk({
       behavior: 'ask',
       message:
         'Command contains file redirections that could write to arbitrary paths',
@@ -1346,21 +1669,36 @@ export async function powershellToolHasPermission(
 
   // Decision: mode-specific handling (acceptEdits) — was step 4.7 (:902-906).
   // checkPermissionMode only returns 'allow' | 'passthrough'.
-  const modeResult = checkPermissionMode(input, parsed, toolPermissionContext)
-  if (modeResult.behavior !== 'passthrough') {
-    decisions.push(modeResult)
+  if (!isStructuralPathFallback) {
+    const modeResult = checkPermissionMode(input, parsed, toolPermissionContext)
+    if (modeResult.behavior !== 'passthrough') {
+      decisions.push(modeResult)
+    }
   }
 
-  // REDUCE: deny > ask > allow > passthrough. First of each behavior type
-  // wins (preserves step-order messaging for single-check cases). If nothing
-  // decided, fall through to step 5 per-sub-command approval collection.
+  // REDUCE: deny > blocking ask > explicit exact allow > exact-approvable ask > allow > passthrough.
+  // First of each behavior type wins (preserves step-order messaging for
+  // single-check cases). Explicit exact-command allow rules satisfy the
+  // exact-approvable asks above (matching BashTool's exact-match override at
+  // bashPermissions.ts:2108-2117), while deny rules, explicit ask rules,
+  // path constraints, UNC/provider checks, and git guards still win.
   const deniedDecision = decisions.find(d => d.behavior === 'deny')
   if (deniedDecision !== undefined) {
     return deniedDecision
   }
-  const askDecision = decisions.find(d => d.behavior === 'ask')
-  if (askDecision !== undefined) {
-    return askDecision
+  const blockingAskDecision = decisions.find(
+    d => d.behavior === 'ask' && !exactApprovableAsks.has(d),
+  )
+  if (blockingAskDecision !== undefined) {
+    return blockingAskDecision
+  }
+  if (!explicitExactAllow) {
+    const exactApprovableAsk = decisions.find(
+      d => d.behavior === 'ask' && exactApprovableAsks.has(d),
+    )
+    if (exactApprovableAsk !== undefined) {
+      return exactApprovableAsk
+    }
   }
   const allowDecision = decisions.find(d => d.behavior === 'allow')
   if (allowDecision !== undefined) {
@@ -1430,6 +1768,26 @@ export async function powershellToolHasPermission(
   const statementsSeenInLoop = new Set<
     ParsedPowerShellCommand['statements'][number]
   >()
+  const pushNeedsApproval = (
+    subCmd: string,
+    statement: ParsedPowerShellCommand['statements'][number] | null,
+  ): void => {
+    if (statement !== null) {
+      statementsSeenInLoop.add(statement)
+      if (!isProvablySafeStatement(statement)) {
+        // Approving only an inner cmdlet inside a non-provably-safe statement
+        // (e.g. `Get-Date` inside `$v = Get-Date`) won't satisfy the fail-closed
+        // statement gate on rerun. Suggest the full statement text instead.
+        if (!subCommandsNeedingApproval.includes(statement.text)) {
+          subCommandsNeedingApproval.push(statement.text)
+        }
+        return
+      }
+    }
+    if (!subCommandsNeedingApproval.includes(subCmd)) {
+      subCommandsNeedingApproval.push(subCmd)
+    }
+  }
 
   for (const { text: subCmd, element, statement } of subCommands) {
     // Check deny rules FIRST - user explicit rules take precedence over allowlist
@@ -1448,24 +1806,43 @@ export async function powershellToolHasPermission(
     }
 
     if (subResult.behavior === 'ask') {
-      if (statement !== null) {
-        statementsSeenInLoop.add(statement)
-      }
-      subCommandsNeedingApproval.push(subCmd)
+      pushNeedsApproval(subCmd, statement)
       continue
     }
 
-    // Explicitly allowed by a user rule — BUT NOT for applications/scripts.
+    // If an enclosing non-provably-safe statement (e.g. `$v = Get-Process` in
+    // `Get-Date; $v = Get-Process`) was explicitly approved verbatim as an
+    // exact single-line rule, and this subcommand had no deny/ask rule above,
+    // allow it through to the fail-closed statement gate (which also checks
+    // isStatementExplicitlyAllowed).
+    if (
+      statement !== null &&
+      !isProvablySafeStatement(statement) &&
+      isStatementExplicitlyAllowed(
+        statement,
+        toolPermissionContext,
+        hasCdSubCommand,
+        hasSymlinkCreate,
+      )
+    ) {
+      continue
+    }
+
+    // Explicitly allowed by a user rule — BUT NOT for cmdlet rules masquerading
+    // as applications/scripts.
     // SECURITY: INPUT-side stripModulePrefix is unconditional, so
     // `scripts\Get-Content /etc/shadow` strips to 'Get-Content' and matches
-    // an allow rule `Get-Content:*`. Without the nameType guard, continue
-    // skips all checks and the local script runs. nameType is classified from
-    // the RAW name pre-strip — `scripts\Get-Content` → 'application' (has `\`).
-    // Module-qualified cmdlets also classify 'application' — fail-safe over-fire.
-    // An application should NEVER be auto-allowed by a cmdlet allow rule.
+    // an allow rule `Get-Content:*` or `Get-Content /etc/shadow`. Only a raw
+    // verbatim single-line exact rule (without non-ASCII confusables) may allow
+    // a `nameType === 'application'` subcommand (e.g. `python.exe --version`).
+    const subAllowsApplication =
+      element.nameType !== 'application' ||
+      (!hasConfusableCommandName(element.name) &&
+        isSingleLineText(subCmd) &&
+        isRawLiteralExactAllowRule(subResult, subCmd))
     if (
       subResult.behavior === 'allow' &&
-      element.nameType !== 'application' &&
+      subAllowsApplication &&
       !hasSymlinkCreate
     ) {
       // SECURITY: User allow rule asserts the cmdlet is safe, NOT that
@@ -1481,24 +1858,20 @@ export async function powershellToolHasPermission(
       // can redirect subsequent reads to arbitrary paths. The built-in
       // allowlist path (below) and acceptEdits path both gate on
       // !hasSymlinkCreate; the user-rule path must too.
-      if (argLeaksValue(subCmd, element)) {
-        if (statement !== null) {
-          statementsSeenInLoop.add(statement)
-        }
-        subCommandsNeedingApproval.push(subCmd)
+      if (
+        !isExplicitExactAllowRule(subResult) &&
+        argLeaksValue(subCmd, element)
+      ) {
+        pushNeedsApproval(subCmd, statement)
         continue
       }
       continue
     }
     if (subResult.behavior === 'allow') {
-      // nameType === 'application' with a matching allow rule: the rule was
-      // written for a cmdlet, but this is a script/executable masquerading.
-      // Don't continue; fall through to approval (NOT deny — the user may
+      // nameType === 'application' with a non-verbatim/cmdlet allow rule:
+      // don't continue; fall through to approval (NOT deny — the user may
       // actually want to run `scripts\Get-Content` and will see a prompt).
-      if (statement !== null) {
-        statementsSeenInLoop.add(statement)
-      }
-      subCommandsNeedingApproval.push(subCmd)
+      pushNeedsApproval(subCmd, statement)
       continue
     }
 
@@ -1570,10 +1943,7 @@ export async function powershellToolHasPermission(
     }
 
     // Not allowlisted, no mode auto-allow, and no explicit rule — needs approval
-    if (statement !== null) {
-      statementsSeenInLoop.add(statement)
-    }
-    subCommandsNeedingApproval.push(subCmd)
+    pushNeedsApproval(subCmd, statement)
   }
 
   // SECURITY: fail-closed gate (second half). The step-5 loop above only
@@ -1591,7 +1961,17 @@ export async function powershellToolHasPermission(
   // the statement is NOT tracked and the gate re-checks it below — this is
   // the fail-closed property.
   for (const stmt of parsed.statements) {
-    if (!isProvablySafeStatement(stmt) && !statementsSeenInLoop.has(stmt)) {
+    if (
+      !isProvablySafeStatement(stmt) &&
+      !statementsSeenInLoop.has(stmt) &&
+      !isStatementExplicitlyAllowed(
+        stmt,
+        toolPermissionContext,
+        hasCdSubCommand,
+        hasSymlinkCreate,
+      ) &&
+      !subCommandsNeedingApproval.includes(stmt.text)
+    ) {
       subCommandsNeedingApproval.push(stmt.text)
     }
   }

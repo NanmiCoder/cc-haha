@@ -1,5 +1,4 @@
 import * as fs from 'node:fs/promises'
-import * as os from 'node:os'
 import * as path from 'node:path'
 import { randomBytes } from 'node:crypto'
 import { ApiError } from '../middleware/errorHandler.js'
@@ -9,8 +8,20 @@ import { normalizeVoicePreferences } from './voice/preferences.js'
 import { normalizeProjectAdditionalDirectories, resolveProjectDirectories, validateProjectAdditionalDirectories, type ProjectAdditionalDirectories, type ProjectDirectories } from './projectDirectories.js'
 import { normalizeExplicitProjectRoots } from './projectIdentity.js'
 import { DEFAULT_VOICE_PREFERENCES, type VoicePreferences } from './voice/types.js'
+import {
+  hasPinnedSessionsFile,
+  invalidatePinnedSessionIdsCache,
+  pinnedSessionsFilePath,
+  readPinnedSessionIds,
+  writePinnedSessions,
+  type PinnedSessionsSnapshot,
+} from '../../utils/pinnedSessionsStore.js'
+import { withSessionArchiveLock } from '../../utils/sessionArchiveStore.js'
+import { getClaudeConfigHomeDir } from '../../utils/envUtils.js'
 
-const CURRENT_DESKTOP_UI_PREFERENCES_SCHEMA_VERSION = 9
+export { readPinnedSessionIds, type PinnedSessionsSnapshot }
+
+const CURRENT_DESKTOP_UI_PREFERENCES_SCHEMA_VERSION = 10
 const MAX_PINNED_USAGE_METRICS = 24
 const MAX_PINNED_USAGE_METRIC_KEY_LENGTH = 120
 const MAX_PROJECT_PREFERENCE_ENTRIES = 2_000
@@ -37,6 +48,7 @@ const AVATAR_CONTENT_TYPES = {
 export type SidebarProjectPreferences = {
   projectOrder: string[]
   pinnedProjects: string[]
+  pinnedSessions: string[]
   hiddenProjects: string[]
   projectOrganization: 'project' | 'recentProject' | 'time'
   projectSortBy: 'createdAt' | 'updatedAt'
@@ -106,6 +118,7 @@ export type DesktopUiPreferencesReadResult = {
 const DEFAULT_SIDEBAR_PROJECT_PREFERENCES: SidebarProjectPreferences = {
   projectOrder: [],
   pinnedProjects: [],
+  pinnedSessions: [],
   hiddenProjects: [],
   projectOrganization: 'recentProject',
   projectSortBy: 'updatedAt',
@@ -146,7 +159,13 @@ function createProjectDisplayNames(): ProjectDisplayNames {
 function defaultPreferences(): DesktopUiPreferences {
   return {
     schemaVersion: CURRENT_DESKTOP_UI_PREFERENCES_SCHEMA_VERSION,
-    sidebar: { ...DEFAULT_SIDEBAR_PROJECT_PREFERENCES },
+    sidebar: {
+      ...DEFAULT_SIDEBAR_PROJECT_PREFERENCES,
+      projectOrder: [],
+      pinnedProjects: [],
+      pinnedSessions: [],
+      hiddenProjects: [],
+    },
     profile: { ...DEFAULT_PROFILE_PREFERENCES },
     pet: { ...DEFAULT_PET_PREFERENCES },
     voiceInput: { ...DEFAULT_VOICE_PREFERENCES },
@@ -252,7 +271,13 @@ function validateProjectDisplayNameUpdate(value: unknown): {
 
 export function normalizeSidebarProjectPreferences(value: unknown): SidebarProjectPreferences {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    return { ...DEFAULT_SIDEBAR_PROJECT_PREFERENCES }
+    return {
+      ...DEFAULT_SIDEBAR_PROJECT_PREFERENCES,
+      projectOrder: [],
+      pinnedProjects: [],
+      pinnedSessions: [],
+      hiddenProjects: [],
+    }
   }
 
   const record = value as Record<string, unknown>
@@ -260,6 +285,7 @@ export function normalizeSidebarProjectPreferences(value: unknown): SidebarProje
     ...record,
     projectOrder: normalizeStringArray(record.projectOrder),
     pinnedProjects: normalizeStringArray(record.pinnedProjects),
+    pinnedSessions: normalizeStringArray(record.pinnedSessions),
     hiddenProjects: normalizeStringArray(record.hiddenProjects),
     projectOrganization: normalizeProjectOrganization(record.projectOrganization),
     projectSortBy: normalizeProjectSortBy(record.projectSortBy),
@@ -472,8 +498,10 @@ function errnoCode(error: unknown): string | undefined {
 export class DesktopUiPreferencesService {
   private static writeLocks = new Map<string, Promise<void>>()
 
+  constructor(private readonly configDirOverride?: string) {}
+
   private getConfigDir(): string {
-    return process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude')
+    return path.resolve(this.configDirOverride || getClaudeConfigHomeDir())
   }
 
   private getPreferencesPath(): string {
@@ -532,6 +560,7 @@ export class DesktopUiPreferencesService {
     try {
       await fs.writeFile(tmpFile, contents, 'utf-8')
       await fs.rename(tmpFile, filePath)
+      invalidatePinnedSessionIdsCache(filePath)
     } catch (error) {
       await fs.unlink(tmpFile).catch(() => {})
       throw ApiError.internal(`Failed to write desktop-ui.json: ${error}`)
@@ -540,6 +569,7 @@ export class DesktopUiPreferencesService {
 
   async readPreferences(): Promise<DesktopUiPreferencesReadResult> {
     await ensurePersistentStorageUpgraded()
+    const configDir = this.getConfigDir()
     const filePath = this.getPreferencesPath()
     const existedBeforeRead = await this.fileExists(filePath)
     const preferences = await readRecoverableJsonFile({
@@ -549,20 +579,31 @@ export class DesktopUiPreferencesService {
       normalize: normalizeDesktopUiPreferences,
     })
     const existsAfterRead = await this.fileExists(filePath)
+    const mergedPreferences = hasPinnedSessionsFile(configDir)
+      ? {
+          ...preferences,
+          sidebar: {
+            ...preferences.sidebar,
+            pinnedSessions: [...readPinnedSessionIds(configDir).orderedIds],
+          },
+        }
+      : preferences
 
     return {
-      preferences,
+      preferences: mergedPreferences,
       exists: existedBeforeRead && existsAfterRead,
     }
   }
 
   async updateSidebarPreferences(sidebar: unknown): Promise<DesktopUiPreferences> {
+    const configDir = this.getConfigDir()
     const filePath = this.getPreferencesPath()
-    return this.withWriteLock(filePath, async () => {
+    const sidebarPatch = sidebar && typeof sidebar === 'object' && !Array.isArray(sidebar)
+      ? sidebar as Record<string, unknown>
+      : {}
+    const updatesPinnedSessions = Object.prototype.hasOwnProperty.call(sidebarPatch, 'pinnedSessions')
+    const applyUpdate = () => this.withWriteLock(filePath, async () => withSessionArchiveLock(configDir, async () => {
       const { preferences } = await this.readPreferences()
-      const sidebarPatch = sidebar && typeof sidebar === 'object' && !Array.isArray(sidebar)
-        ? sidebar as Record<string, unknown>
-        : {}
       const nextPreferences: DesktopUiPreferences = {
         ...preferences,
         schemaVersion: preferences.schemaVersion,
@@ -576,9 +617,111 @@ export class DesktopUiPreferencesService {
         projectDisplayNames: normalizeProjectDisplayNames(preferences.projectDisplayNames),
       }
 
+      if (updatesPinnedSessions) {
+        writePinnedSessions(configDir, nextPreferences.sidebar.pinnedSessions)
+      }
       await this.writePreferences(nextPreferences)
       return nextPreferences
-    })
+    }))
+
+    // Acquire pinsPath synchronously before filePath (acyclic lock order:
+    // pinsPath -> filePath -> withSessionArchiveLock) so concurrent
+    // `prunePinnedSessions` / `setSessionPinned` never observe an unlocked
+    // `pinsPath` fast path while a sidebar pin write is queued.
+    return updatesPinnedSessions
+      ? this.withWriteLock(pinnedSessionsFilePath(configDir), applyUpdate)
+      : applyUpdate()
+  }
+
+  /**
+   * Atomically pin or unpin a single conversation in durable `cc-haha/session-pins.json`.
+   *
+   * Acquires both the pin-store write lock and the cross-process retention lock
+   * (`withSessionArchiveLock`) so concurrent clients cannot overwrite each other,
+   * retention cleanup cannot race a pin write, and unrelated `desktop-ui.json`
+   * quarantine/writes can never erase retention-protected pins.
+   */
+  async setSessionPinned(
+    sessionId: string,
+    pinned: boolean,
+    options?: {
+      replaceSessionId?: string
+      beforeWrite?: () => Promise<void> | void
+    },
+  ): Promise<string[]> {
+    const normalizedId = typeof sessionId === 'string' ? sessionId.trim() : ''
+    if (!normalizedId) throw ApiError.badRequest('Invalid session ID')
+    const replaceId = typeof options?.replaceSessionId === 'string'
+      ? options.replaceSessionId.trim()
+      : ''
+
+    const configDir = this.getConfigDir()
+    const pinsPath = pinnedSessionsFilePath(configDir)
+    return this.withWriteLock(pinsPath, async () => withSessionArchiveLock(configDir, async () => {
+      await options?.beforeWrite?.()
+      const snapshot = readPinnedSessionIds(configDir, { strict: true })
+      const current = [...snapshot.orderedIds]
+      let next: string[]
+      if (pinned) {
+        if (replaceId && replaceId !== normalizedId) {
+          const withoutTarget = current.filter((id) => id !== normalizedId)
+          const replaceIndex = withoutTarget.indexOf(replaceId)
+          next = replaceIndex >= 0
+            ? [
+                ...withoutTarget.slice(0, replaceIndex),
+                normalizedId,
+                ...withoutTarget.slice(replaceIndex + 1),
+              ]
+            : [normalizedId, ...withoutTarget]
+        } else {
+          next = current.includes(normalizedId) ? current : [normalizedId, ...current]
+        }
+      } else {
+        next = current.filter((id) => id !== normalizedId)
+      }
+
+      const normalizedNext = normalizeStringArray(next)
+      const changed = normalizedNext.length !== current.length
+        || normalizedNext.some((id, index) => id !== current[index])
+
+      if (!changed && (hasPinnedSessionsFile(configDir) || !pinned)) {
+        return normalizedNext
+      }
+
+      return writePinnedSessions(configDir, normalizedNext)
+    }))
+  }
+
+  /**
+   * Remove deleted session IDs from durable `cc-haha/session-pins.json` without
+   * creating the file if none of the IDs are pinned.
+   */
+  async prunePinnedSessions(sessionIds: readonly string[]): Promise<string[]> {
+    const targets = new Set(sessionIds.filter((id): id is string => typeof id === 'string' && id.length > 0))
+    if (targets.size === 0) return []
+
+    const configDir = this.getConfigDir()
+    const pinsPath = pinnedSessionsFilePath(configDir)
+    if (!DesktopUiPreferencesService.writeLocks.has(pinsPath)) {
+      const currentSnapshot = readPinnedSessionIds(configDir)
+      let anyPinned = false
+      for (const id of targets) {
+        if (currentSnapshot.ids.has(id)) {
+          anyPinned = true
+          break
+        }
+      }
+      if (!anyPinned) return [...currentSnapshot.orderedIds]
+    }
+
+    return this.withWriteLock(pinsPath, async () => withSessionArchiveLock(configDir, async () => {
+      const current = [...readPinnedSessionIds(configDir, { strict: true }).orderedIds]
+      if (current.length === 0) return current
+      const next = current.filter((id) => !targets.has(id))
+      if (next.length === current.length) return current
+
+      return writePinnedSessions(configDir, next)
+    }))
   }
 
   async updateProfilePreferences(profile: unknown): Promise<DesktopUiPreferences> {

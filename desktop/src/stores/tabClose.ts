@@ -9,6 +9,7 @@ import { releaseWorkspaceSession } from '../lib/workspace/releaseSession'
 import { useChatStore } from './chatStore'
 import { useSessionStore } from './sessionStore'
 import { useTeamPlanStore } from './teamPlanStore'
+import { useTeamRuntimeControlStore } from './teamRuntimeControlStore'
 import { useTeamStore } from './teamStore'
 import {
   CONNECTORS_TAB_ID,
@@ -27,6 +28,112 @@ import {
 // A reopen must wait for deletion to settle, so it cannot reconnect to a
 // placeholder that is about to disappear. Failed deletions remain reopenable.
 const pendingEmptySessionDeletions = new Map<string, Promise<boolean>>()
+// Lead sessions whose own tab was closed via "Stop & Close" while a companion
+// tab (workbench, member, subagent) kept the shared socket alive. Once the last
+// companion tab closes too — before the server confirms the stop — finish
+// clearing cached team state and disconnecting. Automatically untracked as soon
+// as the stop settles, the team resumes/restarts, the lead reopens, or stores
+// reset on server switch (#2111).
+const stoppedReferencedLeadSessions = new Map<string, () => void>()
+
+function untrackStoppedReferencedLead(leadId: string): boolean {
+  const dispose = stoppedReferencedLeadSessions.get(leadId)
+  if (!dispose) return false
+  stoppedReferencedLeadSessions.delete(leadId)
+  dispose()
+  return true
+}
+
+const EMPTY_CLOSING_IDS: ReadonlySet<string> = new Set()
+
+function hasPendingMemberResumeSend(leadId: string): boolean {
+  return (useTeamStore.getState().pendingMemberResumeSendsBySession[leadId] ?? 0) > 0
+}
+
+function finishStoppedReferencedLead(leadId: string): void {
+  if (hasPendingMemberResumeSend(leadId)) return
+  if (!untrackStoppedReferencedLead(leadId)) return
+  useTeamPlanStore.getState().clearSession?.(leadId)
+  useTeamStore.getState().clearSessionState?.(leadId)
+  useChatStore.getState().disconnectSession(leadId)
+}
+
+function trackStoppedReferencedLead(leadId: string): void {
+  untrackStoppedReferencedLead(leadId)
+  const initialTeamState = useTeamStore.getState()
+  const initialTeamName = initialTeamState.teamNameBySession[leadId]
+    ?? initialTeamState.workbenchesBySession[leadId]?.teamName
+  const initialStartedAt = initialTeamState.activeTeamStartedAtBySession[leadId]
+  const initialResumeRevision = initialTeamState.memberResumeRevisionBySession[leadId] ?? 0
+  const isCurrentlyRunning = () => isTeamRunning(
+    useTeamPlanStore.getState().bySession[leadId]?.plan,
+    useTeamStore.getState().workbenchesBySession[leadId]?.snapshots.at(-1),
+  )
+  if (!isCurrentlyRunning()) return
+
+  const untrack = () => {
+    untrackStoppedReferencedLead(leadId)
+  }
+  const unsubTabs = useTabStore.subscribe?.((state) => {
+    if (state.tabs.some((tab) => tab.sessionId === leadId)) {
+      untrack()
+      return
+    }
+    const stillReferenced = state.tabs.some((candidate) => (
+      candidate.sessionId === leadId ||
+      candidate.sourceSessionId === leadId ||
+      candidate.teamLeadSessionId === leadId ||
+      candidate.workbenchSessionId === leadId
+    ))
+    // Covers both TabBar closes and direct `closeTab` paths such as
+    // `returnFromTeamWorkbench` / `returnFromSubagent`.
+    if (!stillReferenced) finishStoppedReferencedLead(leadId)
+  })
+  const unsubTeams = useTeamStore.subscribe?.((state) => {
+    const nextTeamName = state.teamNameBySession[leadId]
+      ?? state.workbenchesBySession[leadId]?.teamName
+    const nextStartedAt = state.activeTeamStartedAtBySession[leadId]
+    const switchedTeam = Boolean(
+      (initialTeamName && nextTeamName && nextTeamName !== initialTeamName) ||
+      (initialStartedAt !== undefined && nextStartedAt !== undefined && nextStartedAt > initialStartedAt),
+    )
+    const resumedByMemberMessage =
+      (state.memberResumeRevisionBySession[leadId] ?? 0) !== initialResumeRevision
+    if (switchedTeam || resumedByMemberMessage || !isCurrentlyRunning()) {
+      untrack()
+      return
+    }
+    if (
+      (state.pendingMemberResumeSendsBySession[leadId] ?? 0) === 0 &&
+      !hasRemainingTabReferencingSession(leadId, EMPTY_CLOSING_IDS)
+    ) {
+      finishStoppedReferencedLead(leadId)
+    }
+  })
+  const unsubPlans = useTeamPlanStore.subscribe?.(() => {
+    if (!isCurrentlyRunning()) untrack()
+  })
+  const unsubRuntime = useTeamRuntimeControlStore.subscribe?.((state) => {
+    for (const [key, entry] of Object.entries(state.byTeam)) {
+      if (entry?.operation !== 'resume') continue
+      try {
+        const parsed = JSON.parse(key) as unknown
+        if (Array.isArray(parsed) && parsed[1] === leadId) {
+          untrack()
+          return
+        }
+      } catch {
+        // Ignore malformed keys.
+      }
+    }
+  })
+  stoppedReferencedLeadSessions.set(leadId, () => {
+    unsubTabs?.()
+    unsubTeams?.()
+    unsubPlans?.()
+    unsubRuntime?.()
+  })
+}
 
 export function isSessionTabId(tabId: string | null) {
   if (!tabId) return false
@@ -68,6 +175,20 @@ export function getRunningSessionIds(targetTabs: Tab[]): string[] {
     .map((tab) => tab.sessionId)
 }
 
+function hasRemainingTabReferencingSession(
+  sessionId: string,
+  closingIds: ReadonlySet<string>,
+): boolean {
+  return useTabStore.getState().tabs.some((candidate) => (
+    !closingIds.has(candidate.sessionId) && (
+      candidate.sessionId === sessionId ||
+      candidate.sourceSessionId === sessionId ||
+      candidate.teamLeadSessionId === sessionId ||
+      candidate.workbenchSessionId === sessionId
+    )
+  ))
+}
+
 /**
  * Everything closing a tab does. A running chat listed in `runningSessionIds`
  * keeps its socket so the work can finish, unless `stopRunning` stops it first.
@@ -75,10 +196,14 @@ export function getRunningSessionIds(targetTabs: Tab[]): string[] {
  */
 export function closeTabsWithPolicy(targetTabs: Tab[], runningSessionIds: string[], stopRunning: boolean): void {
   const runningSessionSet = new Set(runningSessionIds)
+  const closingIds = new Set(targetTabs.map((tab) => tab.sessionId))
+  const companionLeadIds = new Set<string>()
+  const leadsToTrackAfterClose: string[] = []
 
   for (const tab of targetTabs) {
     if (isSessionTab(tab)) {
       const isRunning = runningSessionSet.has(tab.sessionId)
+      const stillReferenced = hasRemainingTabReferencingSession(tab.sessionId, closingIds)
       if (isRunning && stopRunning) {
         const chat = useChatStore.getState()
         const runningTasks = listRunningBackgroundTasks(chat.sessions[tab.sessionId]?.backgroundAgentTasks)
@@ -91,8 +216,21 @@ export function closeTabsWithPolicy(targetTabs: Tab[], runningSessionIds: string
         for (const task of runningTasks) {
           chat.stopBackgroundTask(tab.sessionId, task.taskId)
         }
+        // Only clear cached team state when we are also disconnecting this
+        // session's socket below. If a companion team/member/subagent tab stays
+        // open, the shared socket stays live so it receives the real post-stop
+        // team updates instead of triggering a premature pre-stop refetch (#2111).
+        if (!stillReferenced) {
+          untrackStoppedReferencedLead(tab.sessionId)
+          useTeamPlanStore.getState().clearSession?.(tab.sessionId)
+          useTeamStore.getState().clearSessionState?.(tab.sessionId)
+        } else {
+          leadsToTrackAfterClose.push(tab.sessionId)
+        }
+      } else {
+        untrackStoppedReferencedLead(tab.sessionId)
       }
-      if (!isRunning || stopRunning) {
+      if ((!isRunning || stopRunning) && !stillReferenced) {
         // Auto-delete only when both server metadata and the loaded transcript
         // confirm this is an empty placeholder. Missing state can mean a timed-out
         // recovery load, so treating it as empty risks deleting a real session.
@@ -101,6 +239,7 @@ export function closeTabsWithPolicy(targetTabs: Tab[], runningSessionIds: string
         if (
           sessionEntry?.messageCount === 0 &&
           isPlaceholderSessionTitle(sessionEntry.title) &&
+          !useSessionStore.getState().pinnedSessionIds.includes(tab.sessionId) &&
           chatEntry?.historyStatus === 'ready' &&
           chatEntry.messages.length === 0
         ) {
@@ -119,8 +258,28 @@ export function closeTabsWithPolicy(targetTabs: Tab[], runningSessionIds: string
         useChatStore.getState().disconnectSession(tab.sessionId)
       }
       releaseWorkspaceSession(tab.sessionId)
+    } else {
+      for (const refId of [tab.sourceSessionId, tab.teamLeadSessionId, tab.workbenchSessionId]) {
+        if (refId) companionLeadIds.add(refId)
+      }
     }
     useTabStore.getState().closeTab(tab.sessionId)
+  }
+
+  for (const leadId of companionLeadIds) {
+    if (closingIds.has(leadId)) continue
+    const openTabs = useTabStore.getState().tabs
+    if (openTabs.some((candidate) => candidate.sessionId === leadId)) {
+      untrackStoppedReferencedLead(leadId)
+      continue
+    }
+    if (!hasRemainingTabReferencingSession(leadId, closingIds)) {
+      finishStoppedReferencedLead(leadId)
+    }
+  }
+
+  for (const leadId of leadsToTrackAfterClose) {
+    trackStoppedReferencedLead(leadId)
   }
 }
 
@@ -147,6 +306,7 @@ export async function reopenClosedSessionTab(): Promise<boolean> {
         return false
       }
     }
+    untrackStoppedReferencedLead(session.id)
     useSessionStore.getState().openHistoricalSession(session)
     useChatStore.getState().connectToSession(session.id)
     return true

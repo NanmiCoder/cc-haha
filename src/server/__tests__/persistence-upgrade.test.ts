@@ -200,6 +200,35 @@ describe('persistent storage upgrade migrations', () => {
     expect(await new SettingsService().getAgentTeamsEnabled()).toBe(false)
   })
 
+  test('reads legacy settings without agentTeamsDefaultForNewSessions unchanged, persists booleans, and preserves unknown fields', async () => {
+    const userPath = path.join(tempDir, 'settings.json')
+    const legacy = {
+      env: { LEGACY_OTHER_ENV: 'preserved' },
+      unknownFuturePreference: { keep: true },
+    }
+    const original = JSON.stringify(legacy)
+    await fs.writeFile(userPath, original)
+
+    const service = new SettingsService()
+    expect((await service.getUserSettings()).agentTeamsDefaultForNewSessions).toBeUndefined()
+    expect(await fs.readFile(userPath, 'utf-8')).toBe(original)
+
+    await expect(service.updateUserSettings({ agentTeamsDefaultForNewSessions: 'true' }))
+      .rejects.toThrow('agentTeamsDefaultForNewSessions must be a boolean')
+    expect(await fs.readFile(userPath, 'utf-8')).toBe(original)
+
+    await service.updateUserSettings({ agentTeamsDefaultForNewSessions: true })
+    expect(JSON.parse(await fs.readFile(userPath, 'utf-8'))).toEqual({
+      ...legacy,
+      agentTeamsDefaultForNewSessions: true,
+    })
+    await service.updateUserSettings({ agentTeamsDefaultForNewSessions: false })
+    expect(JSON.parse(await fs.readFile(userPath, 'utf-8'))).toEqual({
+      ...legacy,
+      agentTeamsDefaultForNewSessions: false,
+    })
+  })
+
   test('upgrades the legacy lean mode preference on read without rewriting shared user settings', async () => {
     const userPath = path.join(tempDir, 'settings.json')
     const legacy = {
