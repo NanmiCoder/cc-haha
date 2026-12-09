@@ -1,9 +1,51 @@
 import { describe, expect, it, vi } from 'vitest'
 
 import { browserHost } from './browserHost'
+import { createElectronHost } from './electronHost'
 import { createDesktopHost, detectDesktopHostEnvironment } from './index'
+import type { DesktopHost } from './types'
+
+// A host group is a plain object (e.g. `serverWindows`). Scalar fields such as
+// `kind`/`isDesktop` are not groups, and `capabilities` is a flag record rather
+// than a callable surface, so neither takes part in method parity.
+const hostGroupEntries = (host: DesktopHost): Array<[string, Record<string, unknown>]> => {
+  const groups: Array<[string, Record<string, unknown>]> = []
+  for (const [name, value] of Object.entries(host)) {
+    if (name !== 'capabilities' && typeof value === 'object' && value !== null) {
+      groups.push([name, value as Record<string, unknown>])
+    }
+  }
+  return groups
+}
+
+// Comparing only function-valued keys keeps the parity assertion focused on
+// the callable surface. It also tolerates deliberate data-only differences
+// such as `terminal.supportsStartupCorrelation`, which only Electron reports.
+const methodNames = (group: Record<string, unknown>): string[] =>
+  Object.keys(group)
+    .filter((key) => typeof group[key] === 'function')
+    .sort()
 
 describe('desktop host contract', () => {
+  it('exposes the same methods in every group the browser and Electron hosts share', () => {
+    const electronHost = createElectronHost({ invoke: vi.fn(), subscribe: vi.fn() })
+    const browserGroups = new Map(hostGroupEntries(browserHost))
+    const sharedGroups = hostGroupEntries(electronHost).filter(([name]) => browserGroups.has(name))
+
+    // Guard the groups this iteration touched so the loop cannot silently go
+    // empty if a group is renamed on both sides.
+    expect(sharedGroups.map(([name]) => name)).toEqual(
+      expect.arrayContaining(['serverWindows', 'serverProfiles', 'runtime', 'terminal', 'browser']),
+    )
+
+    for (const [name, electronGroup] of sharedGroups) {
+      expect(methodNames(browserGroups.get(name) ?? {}), `host group "${name}" method parity`).toEqual(
+        methodNames(electronGroup),
+      )
+    }
+  })
+
+
   it('keeps browser fallback explicit for non-desktop runtimes', () => {
     expect(browserHost.kind).toBe('browser')
     expect(browserHost.isDesktop).toBe(false)

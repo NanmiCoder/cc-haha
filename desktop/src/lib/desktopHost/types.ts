@@ -760,12 +760,6 @@ export type ServerWindowStateChange =
  */
 export type ServerWindowBusyPolicy = 'ask' | 'keep' | 'stop'
 
-export type ServerWindowBusyDecision =
-  | { action: 'proceed'; busy: LocalRuntimeBusyState }
-  | { action: 'confirm'; busy: LocalRuntimeBusyState }
-  | { action: 'keep'; busy: LocalRuntimeBusyState }
-  | { action: 'stopped'; busy: LocalRuntimeBusyState }
-
 export type ServerWindowOpenResult =
   | { status: 'switched'; window: ServerWindowSnapshot }
   | { status: 'confirm_local_busy'; busy: LocalRuntimeBusyState }
