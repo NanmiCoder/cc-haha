@@ -273,6 +273,7 @@ vi.mock('./ProjectEditorModal', () => ({
 }))
 
 import { Sidebar } from './Sidebar'
+import { getBaseUrl, setBaseUrl } from '@/api/client'
 import { browserHost } from '@/lib/desktopHost/browserHost'
 import { useChatStore } from '../../stores/chatStore'
 import { useSessionStore } from '../../stores/sessionStore'
@@ -446,6 +447,174 @@ function projectGroupNames(): string[] {
 }
 
 describe('Sidebar', () => {
+  it('adds a session to the Favorites section without removing it from its project (#2151)', async () => {
+    useSessionStore.setState({ sessions: [makeSession('section-chat', 'Section chat', '/workspace/alpha', '2026-01-01')] })
+    const saved = makeDesktopUiPreferencesResponse()
+    saved.preferences.sidebar.sessionSections = {
+      history: { ids: [], collapsed: true },
+      favorites: { ids: ['section-chat'], collapsed: false },
+    }
+    desktopUiPreferencesApiMock.updateSidebarPreferences.mockResolvedValueOnce(saved)
+    render(<Sidebar />)
+    const project = screen.getByTestId('sidebar-project-group-workspace-alpha')
+    fireEvent.contextMenu(within(project).getByRole('button', { name: /^Section chat/ }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'sidebar.sessionSections' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'sidebar.sessionSection.favorites' }))
+    const section = screen.getByRole('region', { name: 'sidebar.sessionSection.favorites' })
+    expect(await within(section).findByRole('button', { name: /Section chat.*alpha/ })).toBeInTheDocument()
+    expect(desktopUiPreferencesApiMock.updateSidebarPreferences).toHaveBeenCalledWith({
+      sessionSectionAction: { type: 'assign', id: 'section-chat', section: 'favorites' },
+    })
+    expect(within(project).getByRole('button', { name: /^Section chat/ })).toBeInTheDocument()
+  })
+
+  it('hydrates saved sections, preserves hidden project context, and reorders Favorites (#2151)', async () => {
+    const alpha = makeSession('favorite-a', 'First favorite', '/workspace/alpha', '2026-01-01')
+    const beta = { ...makeSession('favorite-b', 'Second favorite', '/workspace/beta', '2026-01-01'), workDir: '/workspace/beta/worktree' }
+    useSessionStore.setState({ sessions: [alpha, beta] })
+    const saved = makeDesktopUiPreferencesResponse()
+    saved.preferences.sidebar.hiddenProjects = [beta.projectRoot!]
+    saved.preferences.sidebar.sessionSections = {
+      history: { ids: [], collapsed: true },
+      favorites: { ids: [alpha.id, beta.id], collapsed: false },
+    }
+    render(<Sidebar desktopUiPreferencesRequest={Promise.resolve(saved)} />)
+    const section = screen.getByRole('region', { name: 'sidebar.sessionSection.favorites' })
+    const first = await within(section).findByRole('button', { name: /First favorite.*alpha/ })
+    const second = within(section).getByRole('button', { name: /Second favorite.*beta/ })
+    expect(screen.queryByTestId('sidebar-project-group-workspace-beta')).not.toBeInTheDocument()
+    fireEvent.click(second)
+    expect(useTabStore.getState().activeTabId).toBe(beta.id)
+    expect(useSessionStore.getState().sessions.find((session) => session.id === beta.id)).toMatchObject({
+      projectRoot: beta.projectRoot,
+      workDir: beta.workDir,
+    })
+    expect(connectToSession).toHaveBeenCalledWith(beta.id)
+
+    const reordered = { ...saved.preferences.sidebar.sessionSections, favorites: { ids: [beta.id, alpha.id], collapsed: false } }
+    const collapsed = { ...reordered, favorites: { ...reordered.favorites, collapsed: true } }
+    desktopUiPreferencesApiMock.updateSidebarPreferences
+      .mockResolvedValueOnce({ preferences: { ...saved.preferences, sidebar: { ...saved.preferences.sidebar, sessionSections: reordered } } })
+      .mockResolvedValueOnce({ preferences: { ...saved.preferences, sidebar: { ...saved.preferences.sidebar, sessionSections: collapsed } } })
+    const dataTransfer = makeDataTransfer()
+    fireEvent.dragStart(second.closest('[draggable]')!, { dataTransfer })
+    fireEvent.dragOver(first.closest('[draggable]')!, { dataTransfer })
+    fireEvent.drop(first.closest('[draggable]')!, { dataTransfer })
+    await waitFor(() => expect(within(section).getAllByRole('button', { name: /favorite.*(?:alpha|beta)/i })).toEqual([second, first]))
+    const header = within(section).getByRole('button', { name: 'sidebar.sessionSection.favorites' })
+    fireEvent.click(header)
+    await waitFor(() => expect(header).toHaveAttribute('aria-expanded', 'false'))
+    expect(desktopUiPreferencesApiMock.updateSidebarPreferences).toHaveBeenLastCalledWith({
+      sessionSectionAction: { type: 'collapse', section: 'favorites', collapsed: true },
+    })
+  })
+
+  it('moves an item between sections, without unpinning, and removes it after successful archive (#2151)', async () => {
+    const session = makeSession('favorite-a', 'Favorite chat', '/workspace/alpha', '2026-01-01')
+    useSessionStore.setState({ sessions: [session], pinnedSessionIds: [session.id] })
+    const saved = makeDesktopUiPreferencesResponse()
+    saved.preferences.sidebar.pinnedSessions = [session.id]
+    saved.preferences.sidebar.sessionSections = {
+      history: { ids: [], collapsed: true },
+      favorites: { ids: [session.id], collapsed: false },
+    }
+    render(<Sidebar desktopUiPreferencesRequest={Promise.resolve(saved)} />)
+    const favorites = screen.getByRole('region', { name: 'sidebar.sessionSection.favorites' })
+    const history = screen.getByRole('region', { name: 'sidebar.sessionSection.history' })
+    fireEvent.contextMenu(await within(favorites).findByRole('button', { name: /Favorite chat/ }))
+    expect(screen.getByRole('menuitem', { name: 'Unpin conversation' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('menuitem', { name: 'sidebar.sessionSections' }))
+    desktopUiPreferencesApiMock.updateSidebarPreferences.mockResolvedValueOnce({
+      preferences: { ...saved.preferences, sidebar: { ...saved.preferences.sidebar, sessionSections: {
+        history: { ids: [session.id], collapsed: false },
+        favorites: { ids: [], collapsed: false },
+      } } },
+    })
+    fireEvent.click(screen.getByRole('menuitem', { name: 'sidebar.sessionSection.history' }))
+    const historyRow = await within(history).findByRole('button', { name: /Favorite chat/ })
+    expect(within(favorites).queryByRole('button', { name: /Favorite chat/ })).not.toBeInTheDocument()
+    fireEvent.contextMenu(historyRow)
+    fireEvent.click(screen.getByRole('menuitem', { name: 'sidebar.archiveSession' }))
+    await waitFor(() => expect(historyRow).not.toBeInTheDocument())
+    expect(setSessionArchived).toHaveBeenCalledWith(session.id, true)
+  })
+
+  it('keeps saved favorites when History is clicked before preferences load (#2151)', async () => {
+    const request = createDeferred<DesktopUiPreferencesResponse>()
+    const session = makeSession('favorite-a', 'Saved favorite', '/workspace/alpha', '2026-01-01')
+    useSessionStore.setState({ sessions: [session] })
+    render(<Sidebar desktopUiPreferencesRequest={request.promise} />)
+    fireEvent.click(screen.getByRole('button', { name: 'sidebar.sessionSection.history' }))
+    await act(async () => {
+      const saved = makeDesktopUiPreferencesResponse()
+      saved.preferences.sidebar.sessionSections = {
+        history: { ids: [], collapsed: true },
+        favorites: { ids: [session.id], collapsed: false },
+      }
+      request.resolve(saved)
+    })
+    const favorites = screen.getByRole('region', { name: 'sidebar.sessionSection.favorites' })
+    expect(within(favorites).getByRole('button', { name: /Saved favorite/ })).toBeInTheDocument()
+    expect(desktopUiPreferencesApiMock.updateSidebarPreferences).not.toHaveBeenCalled()
+  })
+
+  it('keeps displaying the last saved state after consecutive write failures (#2151)', async () => {
+    const firstSave = createDeferred<never>()
+    const secondSave = createDeferred<never>()
+    desktopUiPreferencesApiMock.updateSidebarPreferences
+      .mockReturnValueOnce(firstSave.promise)
+      .mockReturnValueOnce(secondSave.promise)
+    render(<Sidebar />)
+    const history = screen.getByRole('button', { name: 'sidebar.sessionSection.history' })
+    const favorites = screen.getByRole('button', { name: 'sidebar.sessionSection.favorites' })
+    fireEvent.click(history)
+    expect(history).toHaveAttribute('aria-expanded', 'false')
+    await act(async () => firstSave.reject(new Error('write failed')))
+    fireEvent.click(favorites)
+    await act(async () => secondSave.reject(new Error('write failed')))
+    expect(history).toHaveAttribute('aria-expanded', 'false')
+    expect(favorites).toHaveAttribute('aria-expanded', 'false')
+    expect(addToast).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not carry a pending section save across a server switch (#2151)', async () => {
+    const originalUrl = getBaseUrl()
+    const pendingSave = createDeferred<DesktopUiPreferencesResponse>()
+    desktopUiPreferencesApiMock.updateSidebarPreferences.mockReturnValueOnce(pendingSave.promise)
+    const { rerender } = render(<Sidebar />)
+    fireEvent.click(screen.getByRole('button', { name: 'sidebar.sessionSection.history' }))
+    fireEvent.click(screen.getByRole('button', { name: 'sidebar.sessionSection.favorites' }))
+    try {
+      setBaseUrl('http://127.0.0.1:54321')
+      const target = makeDesktopUiPreferencesResponse()
+      target.preferences.sidebar.sessionSections = {
+        history: { ids: [], collapsed: true },
+        favorites: { ids: [], collapsed: false },
+      }
+      rerender(<Sidebar desktopUiPreferencesRequest={Promise.resolve(target)} />)
+      const favorites = screen.getByRole('button', { name: 'sidebar.sessionSection.favorites' })
+      await waitFor(() => expect(favorites).toHaveAttribute('aria-expanded', 'true'))
+      await act(async () => {
+        const previous = makeDesktopUiPreferencesResponse()
+        previous.preferences.sidebar.sessionSections = {
+          history: { ids: [], collapsed: false },
+          favorites: { ids: [], collapsed: true },
+        }
+        pendingSave.resolve(previous)
+      })
+      expect(favorites).toHaveAttribute('aria-expanded', 'true')
+      expect(desktopUiPreferencesApiMock.updateSidebarPreferences).toHaveBeenCalledTimes(1)
+    } finally {
+      setBaseUrl(originalUrl)
+    }
+  })
+
+  it('keeps the archive browser separate from manually grouped history (#2151)', () => {
+    render(<Sidebar />)
+    expect(screen.getByRole('region', { name: 'sidebar.sessionSection.history' })).toBeInTheDocument()
+    expect(screen.queryByTestId('sidebar-archive-view')).not.toBeInTheDocument()
+  })
+
   it('keeps history inside project groups without a global history entry or dialog', () => {
     render(<Sidebar />)
     expect(screen.queryByRole('button', { name: 'sessionHistory.title' })).not.toBeInTheDocument()
@@ -946,7 +1115,7 @@ describe('Sidebar', () => {
     fireEvent.contextMenu(screen.getByText('Archive target'))
     const menu = screen.getByRole('menu')
     expect(within(menu).getAllByRole('menuitem').map((item) => item.textContent)).toEqual([
-      'Pin conversation', 'Rename', 'Copy Markdown', 'Export Markdown', 'sidebar.archiveSession', 'Delete',
+      'Pin conversation', 'sidebar.sessionSections', 'Rename', 'Copy Markdown', 'Export Markdown', 'sidebar.archiveSession', 'Delete',
     ])
     expect(within(menu).getByRole('separator')).toBeInTheDocument()
 

@@ -2,7 +2,7 @@ import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 import { randomBytes } from 'node:crypto'
 import { ApiError } from '../middleware/errorHandler.js'
-import { readRecoverableJsonFile } from './recoverableJsonFile.js'
+import { normalizeJsonObject, readRecoverableJsonFile } from './recoverableJsonFile.js'
 import { ensurePersistentStorageUpgraded } from './persistentStorageMigrations.js'
 import { normalizeVoicePreferences } from './voice/preferences.js'
 import { normalizeProjectAdditionalDirectories, resolveProjectDirectories, validateProjectAdditionalDirectories, type ProjectAdditionalDirectories, type ProjectDirectories } from './projectDirectories.js'
@@ -16,7 +16,7 @@ import {
   writePinnedSessions,
   type PinnedSessionsSnapshot,
 } from '../../utils/pinnedSessionsStore.js'
-import { withSessionArchiveLock } from '../../utils/sessionArchiveStore.js'
+import { readSessionArchives, withSessionArchiveLock } from '../../utils/sessionArchiveStore.js'
 import { getClaudeConfigHomeDir } from '../../utils/envUtils.js'
 
 export { readPinnedSessionIds, type PinnedSessionsSnapshot }
@@ -45,7 +45,14 @@ const AVATAR_CONTENT_TYPES = {
   'image/webp': { extension: 'webp', mediaType: 'image/webp' },
 } as const
 
+const SIDEBAR_SESSION_SECTIONS = ['favorites', 'history'] as const
+export type SidebarSessionSections = Record<(typeof SIDEBAR_SESSION_SECTIONS)[number], {
+  ids: string[]
+  collapsed: boolean
+}>
+
 export type SidebarProjectPreferences = {
+  sessionSections: SidebarSessionSections
   projectOrder: string[]
   pinnedProjects: string[]
   pinnedSessions: string[]
@@ -115,15 +122,6 @@ export type DesktopUiPreferencesReadResult = {
   exists: boolean
 }
 
-const DEFAULT_SIDEBAR_PROJECT_PREFERENCES: SidebarProjectPreferences = {
-  projectOrder: [],
-  pinnedProjects: [],
-  pinnedSessions: [],
-  hiddenProjects: [],
-  projectOrganization: 'recentProject',
-  projectSortBy: 'updatedAt',
-}
-
 const DEFAULT_PROFILE_PREFERENCES: DesktopProfilePreferences = {
   displayName: 'cc-haha',
   subtitle: DEFAULT_PROFILE_SUBTITLE,
@@ -159,13 +157,7 @@ function createProjectDisplayNames(): ProjectDisplayNames {
 function defaultPreferences(): DesktopUiPreferences {
   return {
     schemaVersion: CURRENT_DESKTOP_UI_PREFERENCES_SCHEMA_VERSION,
-    sidebar: {
-      ...DEFAULT_SIDEBAR_PROJECT_PREFERENCES,
-      projectOrder: [],
-      pinnedProjects: [],
-      pinnedSessions: [],
-      hiddenProjects: [],
-    },
+    sidebar: normalizeSidebarProjectPreferences(undefined),
     profile: { ...DEFAULT_PROFILE_PREFERENCES },
     pet: { ...DEFAULT_PET_PREFERENCES },
     voiceInput: { ...DEFAULT_VOICE_PREFERENCES },
@@ -269,20 +261,90 @@ function validateProjectDisplayNameUpdate(value: unknown): {
   return { projectKey: patch.projectKey, displayName }
 }
 
-export function normalizeSidebarProjectPreferences(value: unknown): SidebarProjectPreferences {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+function normalizeSessionSections(value: unknown, previous?: SidebarSessionSections): SidebarSessionSections {
+  const record = normalizeJsonObject(value)
+  const section = (key: keyof SidebarSessionSections) => {
+    const entry = { ...previous?.[key], ...normalizeJsonObject(record?.[key]) }
     return {
-      ...DEFAULT_SIDEBAR_PROJECT_PREFERENCES,
-      projectOrder: [],
-      pinnedProjects: [],
-      pinnedSessions: [],
-      hiddenProjects: [],
+      ...entry,
+      ids: normalizeStringArray(entry.ids),
+      collapsed: typeof entry.collapsed === 'boolean' ? entry.collapsed : true,
     }
   }
+  const favorites = section('favorites')
+  const history = section('history')
+  // Favorites wins if malformed data puts a session in both sections.
+  const favoriteIds = new Set(favorites.ids)
+  return {
+    ...previous,
+    ...record,
+    favorites,
+    history: { ...history, ids: history.ids.filter(id => !favoriteIds.has(id)) },
+  }
+}
 
-  const record = value as Record<string, unknown>
+type SessionSection = keyof SidebarSessionSections
+
+type SessionSectionAction =
+  | { type: 'collapse'; section: SessionSection; collapsed: boolean }
+  | { type: 'assign'; id: string; section: SessionSection | null }
+  | { type: 'reorder'; section: SessionSection; source: string; target: string }
+
+function isSessionSection(value: unknown): value is SessionSection {
+  return value === 'history' || value === 'favorites'
+}
+
+function isSessionSectionId(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0
+}
+
+function parseSessionSectionAction(value: unknown): SessionSectionAction {
+  const action = normalizeJsonObject(value) ?? {}
+  const { type, section, collapsed, id, source, target } = action
+  if (type === 'collapse' && isSessionSection(section) && typeof collapsed === 'boolean') {
+    return { type, section, collapsed }
+  }
+  if (type === 'assign' && (section === null || isSessionSection(section)) && isSessionSectionId(id)) {
+    return { type, id, section }
+  }
+  if (type === 'reorder' && isSessionSection(section) && isSessionSectionId(source) && isSessionSectionId(target)) {
+    return { type, section, source, target }
+  }
+  throw ApiError.badRequest('Invalid sessionSectionAction')
+}
+
+function applySessionSectionAction(sections: SidebarSessionSections, action: SessionSectionAction): void {
+  switch (action.type) {
+    case 'collapse':
+      sections[action.section].collapsed = action.collapsed
+      break
+    case 'assign':
+      for (const key of SIDEBAR_SESSION_SECTIONS) {
+        const section = sections[key]
+        section.ids = section.ids.filter(id => id !== action.id)
+        if (key === action.section) {
+          section.ids.push(action.id)
+          section.collapsed = false
+        }
+      }
+      break
+    case 'reorder': {
+      const { ids } = sections[action.section]
+      const from = ids.indexOf(action.source)
+      const to = ids.indexOf(action.target)
+      if (from === -1 || to === -1 || from === to) break
+      ids.splice(from, 1)
+      ids.splice(to, 0, action.source)
+      break
+    }
+  }
+}
+
+export function normalizeSidebarProjectPreferences(value: unknown): SidebarProjectPreferences {
+  const record = normalizeJsonObject(value) ?? {}
   return {
     ...record,
+    sessionSections: normalizeSessionSections(record.sessionSections),
     projectOrder: normalizeStringArray(record.projectOrder),
     pinnedProjects: normalizeStringArray(record.pinnedProjects),
     pinnedSessions: normalizeStringArray(record.pinnedSessions),
@@ -549,7 +611,24 @@ export class DesktopUiPreferencesService {
     }
   }
 
-  private async writePreferences(preferences: DesktopUiPreferences): Promise<void> {
+  // Lifecycle cleanup and compact previews must not recover or rewrite an
+  // unrelated damaged preferences file merely because they looked at it.
+  private async readStoredPreferences(): Promise<Record<string, unknown> | null> {
+    try {
+      return normalizeJsonObject(JSON.parse(await fs.readFile(this.getPreferencesPath(), 'utf-8')))
+    } catch (error) {
+      if (errnoCode(error) === 'ENOENT' || error instanceof SyntaxError) return null
+      throw error
+    }
+  }
+
+  async readSessionSectionIds(): Promise<ReadonlySet<string>> {
+    const stored = await this.readStoredPreferences().catch(() => null)
+    const sections = normalizeSessionSections(normalizeJsonObject(stored?.sidebar)?.sessionSections)
+    return new Set(SIDEBAR_SESSION_SECTIONS.flatMap(key => sections[key].ids))
+  }
+
+  private async writePreferences(preferences: Record<string, unknown>): Promise<void> {
     const filePath = this.getPreferencesPath()
     const dir = path.dirname(filePath)
     const contents = JSON.stringify(preferences, null, 2) + '\n'
@@ -595,21 +674,49 @@ export class DesktopUiPreferencesService {
     }
   }
 
-  async updateSidebarPreferences(sidebar: unknown): Promise<DesktopUiPreferences> {
+  async updateSidebarPreferences(
+    sidebar: unknown,
+    sessionExists?: (id: string) => Promise<boolean>,
+  ): Promise<DesktopUiPreferences> {
     const configDir = this.getConfigDir()
     const filePath = this.getPreferencesPath()
-    const sidebarPatch = sidebar && typeof sidebar === 'object' && !Array.isArray(sidebar)
-      ? sidebar as Record<string, unknown>
-      : {}
+    const { sessionSectionAction, ...sidebarPatch } = normalizeJsonObject(sidebar) ?? {}
+    const action = sessionSectionAction === undefined ? undefined : parseSessionSectionAction(sessionSectionAction)
     const updatesPinnedSessions = Object.prototype.hasOwnProperty.call(sidebarPatch, 'pinnedSessions')
     const applyUpdate = () => this.withWriteLock(filePath, async () => withSessionArchiveLock(configDir, async () => {
       const { preferences } = await this.readPreferences()
+      const previousSections = preferences.sidebar.sessionSections
+      const sessionSections = normalizeSessionSections(action ? undefined : sidebarPatch.sessionSections, previousSections)
+      if (action || Object.hasOwn(sidebarPatch, 'sessionSections')) {
+        const existingIds = new Set(SIDEBAR_SESSION_SECTIONS.flatMap(key => previousSections[key].ids))
+        let archivedIds: ReadonlySet<string> | undefined
+        const canAddSession = async (id: string) => {
+          archivedIds ??= readSessionArchives(configDir).ids
+          return !archivedIds.has(id) && (!sessionExists || await sessionExists(id))
+        }
+
+        if (action) {
+          // Moves within the stored sections don't introduce a new member.
+          if (action.type !== 'assign' || action.section === null || existingIds.has(action.id) || await canAddSession(action.id)) {
+            applySessionSectionAction(sessionSections, action)
+          }
+        } else {
+          for (const key of SIDEBAR_SESSION_SECTIONS) {
+            const ids = []
+            for (const id of sessionSections[key].ids) {
+              if (existingIds.has(id) || await canAddSession(id)) ids.push(id)
+            }
+            sessionSections[key].ids = ids
+          }
+        }
+      }
       const nextPreferences: DesktopUiPreferences = {
         ...preferences,
         schemaVersion: preferences.schemaVersion,
         sidebar: normalizeSidebarProjectPreferences({
           ...preferences.sidebar,
           ...sidebarPatch,
+          sessionSections,
         }),
         profile: normalizeProfilePreferences(preferences.profile),
         pet: normalizeDesktopPetPreferences(preferences.pet),
@@ -631,6 +738,33 @@ export class DesktopUiPreferencesService {
     return updatesPinnedSessions
       ? this.withWriteLock(pinnedSessionsFilePath(configDir), applyUpdate)
       : applyUpdate()
+  }
+
+  /** Run an archive/delete and its section cleanup in the same lock order as
+   * a sidebar patch. Pin cleanup remains a separate operation after release. */
+  async withSessionSectionPrune(sessionId: string, mutate: () => Promise<void>): Promise<void> {
+    const configDir = this.getConfigDir()
+    await this.withWriteLock(this.getPreferencesPath(), () => withSessionArchiveLock(configDir, async () => {
+      await mutate()
+      try {
+        const stored = await this.readStoredPreferences()
+        const sidebar = normalizeJsonObject(stored?.sidebar)
+        if (!sidebar || !sidebar.sessionSections) return
+        const sections = normalizeSessionSections(sidebar.sessionSections)
+        let changed = false
+        for (const key of SIDEBAR_SESSION_SECTIONS) {
+          const section = sections[key]
+          const ids = section.ids.filter(id => id !== sessionId)
+          changed ||= ids.length !== section.ids.length
+          section.ids = ids
+        }
+        if (changed) await this.writePreferences({ ...stored, sidebar: { ...sidebar, sessionSections: sections } })
+      } catch (error) {
+        // The transcript/archival mutation already succeeded. Do not report a
+        // failed deletion or make the caller retry it on a preference IO error.
+        console.warn('[desktop] Failed to prune sidebar session sections:', error)
+      }
+    }))
   }
 
   /**

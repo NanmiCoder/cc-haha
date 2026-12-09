@@ -6,11 +6,13 @@ export function SidebarMenuItem({
   disabled = false,
   danger = false,
   title,
+  expanded,
 }: {
   icon: React.ReactNode
   children: React.ReactNode
   onClick?: () => void
   disabled?: boolean
+  expanded?: boolean
   danger?: boolean
   /** Explains a disabled item, which has no other way to say why. */
   title?: string
@@ -19,6 +21,7 @@ export function SidebarMenuItem({
     <button
       type="button"
       role="menuitem"
+      aria-expanded={expanded}
       disabled={disabled}
       title={title}
       onClick={disabled ? undefined : onClick}

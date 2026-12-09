@@ -21,6 +21,10 @@ Closing a tab never deletes the session; it stays in the sidebar. Right-click an
 
 The small line under the session title is metadata: project path, branch, model. A session is bound to one directory — to work on a different project, start a new session.
 
+## Organizing sessions into sections
+
+In the desktop sidebar, right-click a session or open its actions menu and choose **Sections → Favorites** or **Sections → History**. Both sections can be collapsed, and you can drag sessions to reorder them when expanded. Removing a session from a section doesn't delete or archive it or change its project or working directory. **History** is a section you organize manually, not an archive. Archiving or deleting a session removes it from its section.
+
 ## Reading the conversation
 
 ![A release-notes conversation in the real project, with tool calls and the session list (Chinese interface)](../../images/app/en/session-main.webp)

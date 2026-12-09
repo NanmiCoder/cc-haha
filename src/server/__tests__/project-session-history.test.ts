@@ -341,6 +341,37 @@ it('refreshes indexed history and resolves parent and child rows separately afte
   expect((await service.listProjectPreviews()).projects).toEqual([{ projectRoot, total: 1 }, { projectRoot: child, total: 2 }])
 })
 
+it('retains old sidebar section members from hidden projects without changing the project window or pagination', async () => {
+  const hidden = path.join(await fs.realpath(configDir), 'hidden-project')
+  await fs.mkdir(hidden)
+  await Promise.all(Array.from({ length: 10 }, (_, n) => seed(n, n >= 5 ? { root: hidden } : {})))
+  const { DesktopUiPreferencesService } = await import('../services/desktopUiPreferencesService.js')
+  const prefs = new DesktopUiPreferencesService()
+  const params = { view: 'sidebar', perProjectLimit: '1' }
+  const before = await (await sidebarRequest(params)).json()
+  const first = await (await request({ projectRoot: hidden, limit: '1' })).json()
+  await prefs.updateSidebarPreferences({
+    hiddenProjects: [hidden],
+    pinnedSessions: [idFor(9)],
+    sessionSections: {
+      history: { ids: [idFor(0), idFor(8)], collapsed: true },
+      favorites: { ids: [idFor(4), idFor(9)], collapsed: false },
+    },
+  })
+
+  const response = await sidebarRequest(params)
+  expect(response.status).toBe(200)
+  const preview = await response.json()
+  expect(preview.sessions.map((session: { id: string }) => session.id)).toEqual([
+    idFor(0), idFor(4), idFor(5), idFor(8), idFor(9),
+  ])
+  expect(preview.projects).toEqual(before.projects)
+  expect(preview.total).toBe(before.total)
+  expect(preview.pinnedSessionIds).toEqual([idFor(9)])
+  const second = await (await request({ projectRoot: hidden, limit: '1', cursor: first.nextCursor })).json()
+  expect(second.sessions.map((session: { id: string }) => session.id)).toEqual([idFor(6)])
+})
+
 describe('pinned session preview hydration', () => {
   it('always hydrates non-archived pinned sessions older than perProjectLimit without duplicating recent ones or including archived pins', async () => {
     const rows = await Promise.all(Array.from({ length: 10 }, (_, n) => seed(n)))
