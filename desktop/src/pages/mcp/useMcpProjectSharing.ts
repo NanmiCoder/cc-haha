@@ -7,12 +7,13 @@ import type { McpEditableConfig, McpProjectSharingResult, McpProjectSnapshot } f
 type ProjectChoice = McpProjectSnapshot & { checked: boolean; saveError?: string }
 
 export function useMcpProjectSharing({
-  enabled, name, sourceCwd, currentWorkDir, onSourceConfig,
+  enabled, name, sourceCwd, currentWorkDir, lockedProjectPath, onSourceConfig,
 }: {
   enabled: boolean
   name: string
   sourceCwd?: string
   currentWorkDir?: string
+  lockedProjectPath?: string
   onSourceConfig: (config: McpEditableConfig) => void
 }) {
   const [projects, setProjects] = useState<ProjectChoice[]>([])
@@ -35,19 +36,55 @@ export function useMcpProjectSharing({
     setReady(false)
     setError(undefined)
     try {
-      const recent = await sessionsApi.getRecentProjects(50).catch(() => ({ projects: [] }))
-      const paths = dedupeMcpProjectPaths([sourceCwd, context.current.currentWorkDir, ...currentProjects.current.map(project => project.projectPath), ...recent.projects.map(project => project.realPath)])
+      const lockedKey = lockedProjectPath ? mcpProjectPathKey(lockedProjectPath) : ''
+      const paths = lockedProjectPath
+        ? dedupeMcpProjectPaths([lockedProjectPath])
+        : dedupeMcpProjectPaths([
+            sourceCwd,
+            context.current.currentWorkDir,
+            ...currentProjects.current.map(project => project.projectPath),
+            ...(await sessionsApi.getRecentProjects(50).catch(() => ({ projects: [] }))).projects.map(project => project.realPath),
+          ])
       const snapshot = await mcpApi.projectSharing(name, paths, sourceCwd, [...memberHashes.current])
       if (id !== requestId.current) return
+      const visibleProjects = lockedKey
+        ? snapshot.projects.filter(project => (
+            mcpProjectPathKey(project.projectPath) === lockedKey ||
+            mcpProjectPathKey(project.requestedPath) === lockedKey
+          ))
+        : snapshot.projects
       if (initializeConfig) {
         setSourceConfig(snapshot.sourceConfig)
-        for (const project of snapshot.projects) {
+        for (const project of visibleProjects) {
           if (project.selected && project.configHash) memberHashes.current.add(project.configHash)
         }
         if (snapshot.config) context.current.onSourceConfig(snapshot.config)
       }
+      if (lockedKey) {
+        const locked = visibleProjects[0]
+        if (!locked) {
+          setError('Project MCP server configuration is missing or invalid')
+          setProjects([])
+          setReady(false)
+          return
+        }
+        if (locked.error) {
+          setError(locked.error)
+          setProjects([{ ...locked, checked: false }])
+          setReady(false)
+          return
+        }
+        if (locked.conflict) {
+          setProjects([{ ...locked, checked: false }])
+          setReady(false)
+          return
+        }
+        setProjects([{ ...locked, selected: true, checked: true }])
+        setReady(true)
+        return
+      }
       const previous = new Map(currentProjects.current.map(project => [mcpProjectPathKey(project.projectPath), project]))
-      setProjects(snapshot.projects.map(project => ({
+      setProjects(visibleProjects.map(project => ({
         ...project,
         checked: project.error || project.conflict
           ? false
@@ -59,7 +96,7 @@ export function useMcpProjectSharing({
     } finally {
       if (id === requestId.current) setLoading(false)
     }
-  }, [name, sourceCwd])
+  }, [name, sourceCwd, lockedProjectPath])
 
   useEffect(() => {
     setProjects([])
@@ -72,6 +109,7 @@ export function useMcpProjectSharing({
   }, [enabled, load])
 
   const addProject = async (path: string) => {
+    if (lockedProjectPath) return
     const key = mcpProjectPathKey(path)
     if (!key) return
     const existing = projects.find(project => mcpProjectPathKey(project.projectPath) === key)
@@ -134,11 +172,14 @@ export function useMcpProjectSharing({
     canSave: ready && !loading && targets.length > 0,
     addProject,
     reload: () => load(),
-    toggle: (path: string) => setProjects(current => current.map(project => (
-      mcpProjectPathKey(project.projectPath) === mcpProjectPathKey(path)
-        ? { ...project, checked: !project.checked }
-        : project
-    ))),
+    toggle: (path: string) => {
+      if (lockedProjectPath) return
+      setProjects(current => current.map(project => (
+        mcpProjectPathKey(project.projectPath) === mcpProjectPathKey(path)
+          ? { ...project, checked: !project.checked }
+          : project
+      )))
+    },
     applyResults,
   }
 }
