@@ -3898,6 +3898,8 @@ export const zh: Record<TranslationKey, string> = {
   'toolGroup.updatedTodos': '更新任务清单',
   'toolGroup.managedTasks': '管理任务',
   'toolGroup.stepProgress': '{completed}/{total} 步',
+  'toolGroup.waitingNextStep': '等待下一步…',
+  'toolGroup.expandLiveActivity': '展开执行时间线',
   'toolVerb.search': '搜索',
   'toolVerb.read': '读取',
   'toolVerb.edit': '编辑',

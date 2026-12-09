@@ -3900,6 +3900,8 @@ Row 9, all 8 cells: continuing from straight down, turning left through lower-le
   'toolGroup.updatedTodos': 'updated the todo list',
   'toolGroup.managedTasks': 'managed tasks',
   'toolGroup.stepProgress': '{completed}/{total} steps',
+  'toolGroup.waitingNextStep': 'Waiting for next step…',
+  'toolGroup.expandLiveActivity': 'Expand activity timeline',
   'toolVerb.search': 'Search',
   'toolVerb.read': 'Read',
   'toolVerb.edit': 'Edit',

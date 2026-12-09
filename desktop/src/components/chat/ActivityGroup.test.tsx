@@ -98,17 +98,20 @@ describe('ActivityGroup', () => {
       <ActivityGroup steps={steps} resultMap={inFlight} childToolCallsByParent={new Map()} isLive isStreaming />,
     )
     let group = screen.getByTestId('activity-group')
-    // Defaults collapsed even while live (zero live-to-collapsed layout cliff).
+    // Defaults collapsed even while live: top row keeps the counted summary
+    // while V1-A ActivityLiveFeed cascades the just-finished + active step below.
     expect(group.getAttribute('data-expanded')).toBe('false')
     expect(group.className).not.toContain('v6c-glass-card')
+    expect(group.querySelector('[data-chat-disclosure="true"]')?.textContent).toContain('Thought 2 times')
     expect(group.querySelector('[data-activity-live-label="true"]')).not.toBeNull()
     expect(group.querySelector('.codex-shimmer-text')).not.toBeNull()
     expect(within(group).getByText('bun run lint')).toBeTruthy()
-    expect(within(group).queryByText('MessageList.tsx')).toBeNull()
+    expect(group.querySelector('[data-activity-live-prev="true"]')).toHaveTextContent('MessageList.tsx')
 
     // Reader can click to inspect live steps at any time.
     fireEvent.click(group.querySelector('[data-chat-disclosure="true"]')!)
     expect(screen.getByTestId('activity-group').getAttribute('data-expanded')).toBe('true')
+    expect(screen.queryByTestId('activity-live-feed')).toBeNull()
     expect(within(screen.getByTestId('activity-group')).getByText('MessageList.tsx')).toBeTruthy()
 
     // Fold back, then settle the turn: calm borderless counted digest.
@@ -118,6 +121,7 @@ describe('ActivityGroup', () => {
     )
     group = screen.getByTestId('activity-group')
     expect(group.getAttribute('data-expanded')).toBe('false')
+    expect(screen.queryByTestId('activity-live-feed')).toBeNull()
     expect(within(group).queryByText('MessageList.tsx')).toBeNull()
 
     const summary = group.querySelector('[data-chat-disclosure="true"]')!
@@ -578,6 +582,48 @@ describe('ActivityGroup', () => {
     expect(group.querySelectorAll('[data-tool-call-chrome="row"]')).toHaveLength(1)
     expect(group.querySelectorAll('[data-tool-call-details]')).toHaveLength(0)
     expect(within(group).getByText('src/MessageList.tsx')).toBeInTheDocument()
+  })
+
+  it('surfaces streaming thinking tails and inter-step waiting continuity inside V1-A live feed in compact mode', () => {
+    const steps: ActivityStep[] = [
+      { kind: 'tool', toolCall: readCall },
+      thinkingStep('think-compact-live', 'First thought\nChecking DPI switch offset in StatusBarController', 2_000),
+    ]
+    const resolvedRead = resultsOf([toolResult({ id: 'res-read', toolUseId: 'read-1', timestamp: 1_500 })])
+    const { rerender } = render(
+      <ActivityGroup
+        steps={steps}
+        resultMap={resolvedRead}
+        childToolCallsByParent={new Map()}
+        activeThinkingId="think-compact-live"
+        isLive
+      />,
+    )
+
+    const feed = screen.getByTestId('activity-live-feed')
+    expect(feed.querySelector('[data-activity-live-prev="true"]')).toHaveTextContent('MessageList.tsx')
+    expect(feed.querySelector('[data-activity-live-label="true"]')).toHaveTextContent(
+      'Checking DPI switch offset in StatusBarController',
+    )
+    expect(feed.querySelector('.activity-live-cursor')).not.toBeNull()
+
+    // Gap between steps while turn is still live (`activeThinkingId` cleared, all tools resolved).
+    rerender(
+      <ActivityGroup
+        steps={steps}
+        resultMap={resolvedRead}
+        childToolCallsByParent={new Map()}
+        activeThinkingId={null}
+        isLive
+      />,
+    )
+    expect(screen.getByTestId('activity-live-feed').querySelector('[data-activity-live-label="true"]'))
+      .toHaveTextContent('Waiting for next step…')
+
+    // Clicking the live feed itself opens the timeline and hides the feed.
+    fireEvent.click(screen.getByTestId('activity-live-feed'))
+    expect(screen.getByTestId('activity-group')).toHaveAttribute('data-expanded', 'true')
+    expect(screen.queryByTestId('activity-live-feed')).toBeNull()
   })
 })
 

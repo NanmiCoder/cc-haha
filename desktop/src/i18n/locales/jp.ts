@@ -3901,6 +3901,8 @@ export const jp: Record<TranslationKey, string> = {
   'toolGroup.updatedTodos': 'タスクリストを更新',
   'toolGroup.managedTasks': 'タスクを管理',
   'toolGroup.stepProgress': '{completed}/{total} ステップ',
+  'toolGroup.waitingNextStep': '次のステップを待機中…',
+  'toolGroup.expandLiveActivity': '実行タイムラインを展開',
   'toolVerb.search': '検索',
   'toolVerb.read': '読み取り',
   'toolVerb.edit': '編集',

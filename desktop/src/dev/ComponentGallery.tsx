@@ -3,6 +3,10 @@ import { Check, Ellipsis, Filter, Folder, RefreshCw, Settings, SlidersHorizontal
 
 import { AgentProfileChip } from '@/components/chat/AgentProfileChip'
 import { AgentProfileControl, type AgentProfileControlHandle } from '@/components/chat/AgentProfileControl'
+import { ActivityGroup } from '@/components/chat/ActivityGroup'
+import { ThinkingBlock } from '@/components/chat/ThinkingBlock'
+import type { ActivityStep } from '@/components/chat/activityGroupModel'
+import type { UIMessage } from '@/types/chat'
 import type { AgentProfile } from '@/types/session'
 import { AgentTeamsPlanCard } from '@/components/agentTeams/AgentTeamsPlanCard'
 import { installTeamPlanGalleryFixture, TEAM_PLAN_GALLERY_SESSION } from './teamPlanGalleryFixture'
@@ -889,6 +893,10 @@ export function ComponentGallery() {
         </MobileBottomSheet>
       </Section>
 
+      <Section title="ActivityLiveFeed (V1-A)" note="Borderless 2-row upward cascade + 1.5px event-driven rail drop under collapsed live activity & standalone thinking.">
+        <ActivityLiveFeedGalleryDemo />
+      </Section>
+
       <Section title="Overlay entrance animations" note="These classes replaced tailwindcss-animate; a static render means they are dead again.">
         <div className="flex flex-wrap gap-3">
           {['animate-overlay-in', 'animate-overlay-in-top', 'animate-overlay-in-bottom', 'animate-overlay-in-right'].map((cls) => (
@@ -901,6 +909,171 @@ export function ComponentGallery() {
           ))}
         </div>
       </Section>
+    </div>
+  )
+}
+
+type GalleryToolCall = Extract<UIMessage, { type: 'tool_use' }>
+type GalleryToolResult = Extract<UIMessage, { type: 'tool_result' }>
+
+const GALLERY_LIVE_BASE_TS = Date.now() - 45_000
+
+const GALLERY_LIVE_SEQUENCE: Array<{
+  step: ActivityStep
+  result?: GalleryToolResult
+  thinkingActive?: boolean
+}> = [
+  {
+    step: {
+      kind: 'thinking',
+      message: {
+        id: 'gal-think-1',
+        type: 'thinking',
+        content: 'Inspect StatusBarController.swift first.\nChecking visibleFrame offset cache on external 4K monitor hot-plug.',
+        timestamp: GALLERY_LIVE_BASE_TS,
+      },
+    },
+  },
+  {
+    step: {
+      kind: 'tool',
+      toolCall: {
+        id: 'gal-read-1',
+        type: 'tool_use',
+        toolUseId: 'gal-read-1',
+        toolName: 'Read',
+        input: { file_path: '/repo/Sources/VibeBar/StatusBarController.swift' },
+        timestamp: GALLERY_LIVE_BASE_TS + 5_000,
+      } as GalleryToolCall,
+    },
+    result: {
+      id: 'gal-res-read-1',
+      type: 'tool_result',
+      toolUseId: 'gal-read-1',
+      content: 'ok',
+      isError: false,
+      durationMs: 14,
+      timestamp: GALLERY_LIVE_BASE_TS + 5_014,
+    },
+  },
+  {
+    step: {
+      kind: 'tool',
+      toolCall: {
+        id: 'gal-grep-1',
+        type: 'tool_use',
+        toolUseId: 'gal-grep-1',
+        toolName: 'Grep',
+        input: { pattern: 'visibleFrame|screenParameters' },
+        timestamp: GALLERY_LIVE_BASE_TS + 12_000,
+      } as GalleryToolCall,
+    },
+    result: {
+      id: 'gal-res-grep-1',
+      type: 'tool_result',
+      toolUseId: 'gal-grep-1',
+      content: 'ok',
+      isError: false,
+      durationMs: 26,
+      timestamp: GALLERY_LIVE_BASE_TS + 12_026,
+    },
+  },
+  {
+    step: {
+      kind: 'tool',
+      toolCall: {
+        id: 'gal-bash-1',
+        type: 'tool_use',
+        toolUseId: 'gal-bash-1',
+        toolName: 'Bash',
+        input: { command: 'swift test --filter StatusBarPopoverAnchorTests' },
+        timestamp: GALLERY_LIVE_BASE_TS + 20_000,
+      } as GalleryToolCall,
+    },
+    result: {
+      id: 'gal-res-bash-1',
+      type: 'tool_result',
+      toolUseId: 'gal-bash-1',
+      content: 'ok',
+      isError: false,
+      durationMs: 842,
+      timestamp: GALLERY_LIVE_BASE_TS + 20_842,
+    },
+  },
+  {
+    step: {
+      kind: 'thinking',
+      message: {
+        id: 'gal-think-2',
+        type: 'thinking',
+        content: 'Found the stale frame cache in DisplayObserver.swift.\nPreparing minimal patch for StatusBarPopoverAnchor.swift.',
+        timestamp: GALLERY_LIVE_BASE_TS + 28_000,
+      },
+    },
+    thinkingActive: true,
+  },
+]
+
+function ActivityLiveFeedGalleryDemo() {
+  const [cursor, setCursor] = useState(3)
+  const [isLive, setIsLive] = useState(true)
+  const [waitingGap, setWaitingGap] = useState(false)
+
+  useEffect(() => {
+    if (!isLive || waitingGap) return undefined
+    const timer = window.setInterval(() => {
+      setCursor((current) => (current >= GALLERY_LIVE_SEQUENCE.length ? 2 : current + 1))
+    }, 1800)
+    return () => window.clearInterval(timer)
+  }, [isLive, waitingGap])
+
+  const visible = GALLERY_LIVE_SEQUENCE.slice(0, cursor)
+  const steps = visible.map((entry) => entry.step)
+  const resultMap = new Map<string, GalleryToolResult>()
+  visible.forEach((entry, index) => {
+    if (entry.result && (index < visible.length - 1 || waitingGap || !isLive)) {
+      resultMap.set(entry.result.toolUseId, entry.result)
+    }
+  })
+  const lastEntry = visible[visible.length - 1]
+  const activeThinkingId =
+    isLive && !waitingGap && lastEntry?.step.kind === 'thinking'
+      ? lastEntry.step.message.id
+      : null
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center gap-2">
+        <Button size="sm" variant="secondary" onClick={() => { setWaitingGap(false); setIsLive((v) => !v) }}>
+          {isLive ? 'Settle turn' : 'Resume live'}
+        </Button>
+        <Button size="sm" variant="secondary" onClick={() => { setIsLive(true); setWaitingGap((v) => !v) }}>
+          {waitingGap ? 'Resume events' : 'Simulate waiting gap'}
+        </Button>
+        <Button size="sm" variant="ghost" onClick={() => setCursor((c) => (c >= GALLERY_LIVE_SEQUENCE.length ? 2 : c + 1))}>
+          Step next
+        </Button>
+      </div>
+
+      <div className="rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface)] p-4">
+        <ActivityGroup
+          steps={steps}
+          resultMap={resultMap}
+          childToolCallsByParent={new Map()}
+          activeThinkingId={activeThinkingId}
+          isStreaming={isLive && !waitingGap && lastEntry?.step.kind === 'tool'}
+          isLive={isLive}
+          disclosureKey="gallery-v1a-activity"
+        />
+      </div>
+
+      <div className="rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface)] p-4">
+        <ThinkingBlock
+          content={'Inspecting StatusBarController.swift line 142.\nChecking visibleFrame cache invalidation on external display reconnect.'}
+          isActive={isLive}
+          disclosureKey="gallery-v1a-thinking"
+        />
+      </div>
     </div>
   )
 }

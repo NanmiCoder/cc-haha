@@ -4639,7 +4639,14 @@ export const MessageBlock = memo(function MessageBlock({
     case 'thinking':
       // No wrapper padding: the row's own `-mx-2 … px-2` already lands its text
       // on the column's left edge, the same as one inside a run.
-      return <ThinkingBlock content={message.content} isActive={message.id === activeThinkingId} disclosureKey={message.id} />
+      return (
+        <ThinkingBlock
+          content={message.content}
+          isActive={message.id === activeThinkingId}
+          disclosureKey={message.id}
+          sessionId={sessionId}
+        />
+      )
     case 'tool_use': {
       const scheduledResult = toolResult && parseScheduledTaskResult(message.toolName, toolResult.content, toolResult.isError)
       if (scheduledResult) return <ScheduledTaskCard result={scheduledResult} />

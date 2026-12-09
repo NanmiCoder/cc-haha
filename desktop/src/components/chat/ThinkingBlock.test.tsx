@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import '@testing-library/jest-dom'
 
 import { ThinkingBlock, thinkingPreview } from './ThinkingBlock'
+import { thinkingTailLines } from './thinkingPreview'
 import { useActivityDisplayModeStore } from '../../stores/activityDisplayModeStore'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { clearDisclosureMemory } from '../../lib/disclosureMemory'
@@ -264,5 +265,35 @@ describe('ThinkingBlock', () => {
     fireEvent.click(settledView.container.querySelector('button')!)
     expect(settledView.container.querySelector('[data-thinking-content="expanded"]')).not.toBeNull()
     expect(settledView.container.querySelector('[data-thinking-preview]')).toBeNull()
+  })
+
+  it('shows the V1-A live tail cascade under standalone active thinking in compact mode and clears it on expand or settle', () => {
+    const content = 'Checking StatusBarController.swift\nVerifying visibleFrame cache invalidation'
+    expect(thinkingTailLines(`# Heading\n- ${content}`, 2)).toEqual([
+      'Checking StatusBarController.swift',
+      'Verifying visibleFrame cache invalidation',
+    ])
+
+    render(<ThinkingBlock content={content} isActive />)
+
+    const feed = screen.getByTestId('thinking-live-feed')
+    expect(feed.querySelector('[data-thinking-live-prev="true"]')).toHaveTextContent('Checking StatusBarController.swift')
+    expect(feed.querySelector('[data-thinking-live-curr="true"]')).toHaveTextContent('Verifying visibleFrame cache invalidation')
+
+    // Clicking the feed expands the full thinking block and hides the live strip.
+    fireEvent.click(feed)
+    expect(screen.queryByTestId('thinking-live-feed')).toBeNull()
+
+    // Settling a collapsed active block removes the live feed cleanly.
+    cleanup()
+    const view = render(<ThinkingBlock content={content} isActive />)
+    expect(screen.getByTestId('thinking-live-feed')).toBeInTheDocument()
+    view.rerender(<ThinkingBlock content={content} isActive={false} />)
+    expect(screen.queryByTestId('thinking-live-feed')).toBeNull()
+
+    // Nested timeline thinking opts out via showLiveFeed={false}.
+    cleanup()
+    render(<ThinkingBlock content={content} isActive showLiveFeed={false} />)
+    expect(screen.queryByTestId('thinking-live-feed')).toBeNull()
   })
 })

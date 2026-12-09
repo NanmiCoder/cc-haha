@@ -37,6 +37,21 @@ export function thinkingPreview(content: string, options: { streaming?: boolean 
     : picked
 }
 
+/**
+ * Last `maxLines` non-empty cleaned lines of a live thinking block for the
+ * collapsed V1-A two-row cascade preview under standalone `ThinkingBlock`.
+ */
+export function thinkingTailLines(content: string, maxLines = 2): string[] {
+  if (maxLines <= 0) return []
+  const lines = cleanThinkingLines(content)
+  if (lines.length === 0) return []
+  return lines.slice(-maxLines).map((line) => (
+    line.length > THINKING_PREVIEW_MAX_CHARS
+      ? `${line.slice(0, THINKING_PREVIEW_MAX_CHARS)}…`
+      : line
+  ))
+}
+
 function pickSettledPreviewLine(lines: string[]): string {
   const first = lines[0]!
   const isBareHeading = first.length <= THINKING_OPENER_MAX_CHARS && /[:：]$/.test(first)

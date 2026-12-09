@@ -831,6 +831,10 @@ describe('V6C Calm Liquid Glass contract', () => {
     expect(normalizedCss).toContain('.codex-work-row {')
     expect(normalizedCss).toContain('.thinking-cursor {')
     expect(normalizedCss).toContain('.turn-status-shimmer {')
+    expect(normalizedCss).toContain('@keyframes activity-rail-drop-a')
+    expect(normalizedCss).toContain('@keyframes activity-cascade-curr-a')
+    expect(normalizedCss).toContain('.activity-live-rail {')
+    expect(normalizedCss).toContain('.activity-live-rail-drop {')
     // Non-overflowing / un-scrolled edge-fade containers must drop the mask
     // completely so short output text keeps crisp rendering without washing out (#2084).
     const scrollEdgeNone = getThemeBlock('.scroll-edge-fade[data-fade-top="false"][data-fade-bottom="false"]')

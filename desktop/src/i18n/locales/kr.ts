@@ -3903,6 +3903,8 @@ export const kr: Record<TranslationKey, string> = {
   'toolGroup.updatedTodos': '할 일 목록 업데이트',
   'toolGroup.managedTasks': '작업 관리',
   'toolGroup.stepProgress': '{completed}/{total}단계',
+  'toolGroup.waitingNextStep': '다음 단계 대기 중…',
+  'toolGroup.expandLiveActivity': '실행 타임라인 펼치기',
   'toolVerb.search': '검색',
   'toolVerb.read': '읽기',
   'toolVerb.edit': '편집',
