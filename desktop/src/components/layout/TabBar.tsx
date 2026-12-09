@@ -29,6 +29,7 @@ import { useTranslation } from '../../i18n'
 import { getDesktopHost } from '../../lib/desktopHost'
 import { hasRunningBackgroundTasks } from '../../lib/backgroundTasks'
 import { useHorizontalTabScroll } from '../../hooks/useHorizontalTabScroll'
+import { useLiveSessionActivity } from '../../hooks/useLiveSessionActivity'
 import { useTeamRunningSessionIds } from '../../hooks/useTeamRunningSessionIds'
 import { collectAttentionIds, nextAttentionSessionId } from '../../lib/sessionAttention'
 import { getSessionWorkspaceLabel } from './sidebarTaskGroups'
@@ -168,9 +169,16 @@ export function TabBar() {
   const activeChatSessionIds = useChatStore(useShallow((s) =>
     sessionTabIds.filter((sessionId) => {
       const sessionState = s.sessions[sessionId]
-      return !!sessionState &&
-        (sessionState.chatState !== 'idle' || hasRunningBackgroundTasks(sessionState.backgroundAgentTasks))
+      return !!sessionState && (
+        sessionState.chatState !== 'idle' ||
+        sessionState.isPreparingTurn === true ||
+        sessionState.cliRunState === 'running' ||
+        hasRunningBackgroundTasks(sessionState.backgroundAgentTasks)
+      )
     })
+  ))
+  const connectedChatSessionIds = useChatStore(useShallow((s) =>
+    sessionTabIds.filter((sessionId) => s.sessions[sessionId]?.connectionState === 'connected'),
   ))
   // A lead whose own turn is idle while its teammates still work (#1524).
   const teamRunningSessionIds = useTeamRunningSessionIds(sessionTabIds)
@@ -178,7 +186,17 @@ export function TabBar() {
   // outstanding requests rather than from `chatState` (see
   // `sessionNeedsAttention`), and `useShallow` for the same reason as above: a
   // fresh array from every store update would loop the subscription.
-  const attentionList = useChatStore(useShallow((s) => collectAttentionIds(s.sessions, sessionTabIds)))
+  const localAttentionList = useChatStore(useShallow((s) => collectAttentionIds(s.sessions, sessionTabIds)))
+  const liveActivity = useLiveSessionActivity()
+  const connectedChatSessionIdSet = useMemo(() => new Set(connectedChatSessionIds), [connectedChatSessionIds])
+  const attentionList = useMemo(() => {
+    const ids = new Set(localAttentionList)
+    for (const sessionId of sessionTabIds) {
+      if (connectedChatSessionIdSet.has(sessionId)) continue
+      if (liveActivity.get(sessionId) === 'waiting') ids.add(sessionId)
+    }
+    return sessionTabIds.filter((sessionId) => ids.has(sessionId))
+  }, [connectedChatSessionIdSet, liveActivity, localAttentionList, sessionTabIds])
   const attentionSet = useMemo(() => new Set(attentionList), [attentionList])
   // The waiting tabs other than the one on screen: the places a jump can take
   // you, and so the number on the button that offers it.
@@ -331,8 +349,12 @@ export function TabBar() {
     for (const sessionId of teamRunningSessionIds) {
       ids.add(sessionId)
     }
+    for (const sessionId of sessionTabIds) {
+      if (connectedChatSessionIdSet.has(sessionId)) continue
+      if (liveActivity.get(sessionId) === 'running') ids.add(sessionId)
+    }
     return ids
-  }, [activeChatSessionIds, teamRunningSessionIds, tabs])
+  }, [activeChatSessionIds, connectedChatSessionIdSet, liveActivity, sessionTabIds, teamRunningSessionIds, tabs])
 
   const updateScrollState = useCallback(() => {
     const el = scrollRef.current

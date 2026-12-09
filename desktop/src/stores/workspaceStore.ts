@@ -304,7 +304,7 @@ function removeTabs(
 function insertTab(
   state: WorkspaceSessionState,
   tab: WorkspaceTab,
-  options: { activate: boolean; replaceTabId?: string },
+  options: { activate: boolean; replaceTabId?: string; reveal?: boolean },
 ): WorkspaceSessionState {
   let tabs: WorkspaceTab[]
   if (options.replaceTabId) {
@@ -331,7 +331,7 @@ function insertTab(
     ...state,
     tabs,
     [key]: options.activate || replacedWasActive ? tab.id : (state[key] ?? tab.id),
-    layout: tab.dock === 'side' && state.layout === 'hidden' ? 'split' : state.layout,
+    layout: tab.dock === 'side' && state.layout === 'hidden' && options.reveal !== false ? 'split' : state.layout,
     bottomOpen: tab.dock === 'bottom' ? true : state.bottomOpen,
   }
 }
@@ -452,6 +452,7 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
   openTarget: (sessionId, target, options = {}) => {
     const activate = options.background !== true
     const preview = options.preview === true
+    const reveal = options.reveal !== false
     let createdId: string | null = null
 
     set((store) => {
@@ -701,9 +702,10 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
       createdId = tab.id
       const inserted = insertTab({ ...current, nextTerminalOrdinal }, tab, {
         activate,
+        reveal,
         ...(replaceTabId ? { replaceTabId } : {}),
       })
-      const next = activate
+      const next = activate && (dock !== 'side' || reveal || current.layout !== 'hidden')
         ? withFocus(inserted, dock === 'side' ? 'active-side-tab' : 'active-bottom-tab')
         : inserted
       return { bySession: { ...store.bySession, [sessionId]: next } }

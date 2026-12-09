@@ -5,6 +5,7 @@ import {
   formatCacheHitRate,
   formatCompactTokens,
   formatTokensPerSecond,
+  formatTtftMs,
 } from '../../lib/sessionUsageMetrics'
 
 type ContextCategory = {
@@ -22,6 +23,8 @@ type ContextCategory = {
 export type ContextUsageSessionStats = {
   cacheHitRate: number | null
   tokensPerSecond: number | null
+  avgTtftMs: number | null
+  ttftTooltip?: string
   /** Pre-formatted by the server (unknown-model sessions included), displayed verbatim. */
   costDisplay: string
 }
@@ -56,6 +59,7 @@ export type ContextUsageDetailsProps = {
     breakdown: string
     sessionCacheHit: string
     sessionSpeed: string
+    sessionTtft: string
     sessionCost: string
     sessionSpeedUnit: string
   }
@@ -103,8 +107,8 @@ function UsageMeter({
 }
 
 /**
- * The three numbers a user watches while a session runs: how fast it is generating, how much of
- * the prompt is being served from cache, and what the session has cost so far.
+ * The four numbers a user watches while a session runs, paired in a 2×2 grid:
+ * top row = responsiveness (generation speed & TTFT), bottom row = efficiency (cache hit & cost).
  */
 function SessionStatGrid({
   stats,
@@ -121,7 +125,7 @@ function SessionStatGrid({
     : 'mt-0.5 font-mono text-sm tabular-nums text-[var(--color-text-primary)]'
 
   return (
-    <div className="mt-3 grid grid-cols-3 gap-3 border-t border-[var(--color-border)] pt-3">
+    <div className="mt-3 grid grid-cols-2 gap-x-4 gap-y-2.5 border-t border-[var(--color-border)] pt-3">
       <div className="min-w-0">
         <div className={labelClass}>{labels.sessionSpeed}</div>
         <div className={valueClass} data-testid="session-speed">
@@ -129,6 +133,16 @@ function SessionStatGrid({
           {stats.tokensPerSecond !== null && (
             <span className="ml-1 text-[11px] text-[var(--color-text-tertiary)]">{labels.sessionSpeedUnit}</span>
           )}
+        </div>
+      </div>
+      <div className="min-w-0">
+        <div className={labelClass}>{labels.sessionTtft}</div>
+        <div
+          className={valueClass}
+          data-testid="session-ttft"
+          title={stats.ttftTooltip}
+        >
+          {stats.avgTtftMs === null ? '--' : formatTtftMs(stats.avgTtftMs)}
         </div>
       </div>
       <div className="min-w-0">

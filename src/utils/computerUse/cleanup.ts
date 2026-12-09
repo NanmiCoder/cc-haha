@@ -4,6 +4,7 @@ import { logForDebugging } from '../debug.js'
 import { errorMessage } from '../errors.js'
 import { withResolvers } from '../withResolvers.js'
 import { isLockHeldLocally, releaseComputerUseLock } from './computerUseLock.js'
+import { endComputerUsePreviewTurn } from './livePreviewBridge.js'
 import { unregisterEscHotkey } from './escHotkey.js'
 
 // cu.apps.unhide is NOT one of the four @MainActor methods wrapped by
@@ -58,6 +59,8 @@ export async function cleanupComputerUseAfterTurn(
 ): Promise<void> {
   const { ownedTurn } = deps
   if (ownedTurn !== undefined && !isLockHeldLocally(ownedTurn)) return
+
+  await endComputerUsePreviewTurn().catch(() => {})
 
   // Windows counterpart to the macOS overlay. Synchronous, no-throw, and a
   // no-op off-Windows, so it goes first and unconditionally: an orphaned badge

@@ -918,16 +918,28 @@ export async function resolveSessionWorkspaceLaunch(
     )
   }
 
-  return options.worktree
-    ? planIsolatedWorktree(context, branch, sessionId)
-    : {
-        workDir: context.workDir,
-        repository: {
-          requestedWorkDir: context.workDir,
-          repoRoot: context.repoRoot,
-          branch: branch.name,
-          worktree: false,
-          baseRef: branch.baseRef,
-        },
-      }
+  if (options.worktree) {
+    return planIsolatedWorktree(context, branch, sessionId)
+  }
+
+  // The checkout is already on the requested branch and no isolated worktree
+  // was requested, so there is no deferred branch switch to run on the first
+  // turn. Persisting `repository` here would turn an ordinary current-checkout
+  // session (e.g. one materialized when opening the docked terminal) into a
+  // forced `git switch <branch>` later — crashing if the repo enters a rebase
+  // conflict or reverting a branch switch made before the first message.
+  if (branch.name === context.currentBranch) {
+    return { workDir: context.workDir }
+  }
+
+  return {
+    workDir: context.workDir,
+    repository: {
+      requestedWorkDir: context.workDir,
+      repoRoot: context.repoRoot,
+      branch: branch.name,
+      worktree: false,
+      baseRef: branch.baseRef,
+    },
+  }
 }

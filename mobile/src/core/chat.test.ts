@@ -609,6 +609,81 @@ describe('paged transcript normalization', () => {
     older.page!.contentTruncated = true
     expect(mergeHistoryPages(current, older).page?.historyComplete).toBe(false)
   })
+
+  test('direct tool_use_complete without content_start (Antigravity ACP) activates tool_executing status', () => {
+    const started = run([
+      { type: 'tool_use_complete', toolUseId: 'agy-1', toolName: 'Edit', input: { file_path: '/repo/a.ts' } },
+    ])
+    expect(started.turnActive).toBe(true)
+    expect(started.status).toBe('tool_executing')
+    expect(started.items[0]).toMatchObject({ type: 'tool', toolUseId: 'agy-1', toolName: 'Edit', pending: true })
+
+    // Late enrichment updates the same tool item in place without losing its result.
+    const enriched = [
+      { type: 'tool_result' as const, toolUseId: 'agy-1', content: 'ok', isError: false },
+      {
+        type: 'tool_use_complete' as const,
+        toolUseId: 'agy-1',
+        toolName: 'Edit',
+        input: { file_path: '/repo/a.ts', old_string: 'a', new_string: 'b' },
+      },
+    ].reduce(chatReducer, started)
+    expect(enriched.items).toHaveLength(1)
+    expect(enriched.items[0]).toMatchObject({
+      pending: false,
+      text: 'ok',
+      input: { file_path: '/repo/a.ts', old_string: 'a', new_string: 'b' },
+    })
+  })
+
+  test('subagent tool_use_complete with parentToolUseId never hijacks idle turnActive or splits active text stream', () => {
+    // 1. Idle main session + background subagent tool activity must remain idle.
+    const idleAfterSubagent = run([
+      {
+        type: 'tool_use_complete',
+        toolUseId: 'sub-1',
+        parentToolUseId: 'parent-agent',
+        toolName: 'Read',
+        input: { file_path: '/repo/a.ts' },
+      },
+      {
+        type: 'tool_result',
+        toolUseId: 'sub-1',
+        parentToolUseId: 'parent-agent',
+        content: 'ok',
+        isError: false,
+      },
+    ])
+    expect(idleAfterSubagent.turnActive).toBe(false)
+    expect(idleAfterSubagent.status).toBe('idle')
+
+    // 2. Streaming root text interrupted by a parallel subagent tool_use_complete stays one intact bubble.
+    const streamed = run([
+      { type: 'content_start', blockType: 'text' },
+      { type: 'content_delta', text: '![对比图](/Users/nanmi/' },
+      {
+        type: 'tool_use_complete',
+        toolUseId: 'sub-2',
+        parentToolUseId: 'parent-agent',
+        toolName: 'Bash',
+        input: { command: 'ls' },
+      },
+      { type: 'content_delta', text: 'brain/01.png)' },
+    ])
+    const assistantTexts = streamed.items.filter((item) => item.type === 'assistant').map((item) => item.text)
+    expect(assistantTexts).toEqual(['![对比图](/Users/nanmi/brain/01.png)'])
+  })
+
+  test('switching from streaming text to a root tool clears activeTextId so earlier settled reply stops streaming', () => {
+    const state = run([
+      { type: 'content_start', blockType: 'text' },
+      { type: 'content_delta', text: '![图](/Users/nanmi/brain/01.png)' },
+      { type: 'tool_use_complete', toolUseId: 'root-1', toolName: 'TodoWrite', input: { todos: [] } },
+    ])
+    const assistant = state.items.find((item) => item.type === 'assistant')
+    expect(assistant).toBeDefined()
+    expect(state.activeTextId).toBeUndefined()
+  })
 })
 
 describe('Agent 团队成员之间的消息', () => {

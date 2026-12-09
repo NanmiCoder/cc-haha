@@ -1,7 +1,9 @@
 import { expect, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { clearInstalledPluginsCache } from '../../utils/plugins/installedPluginsManager.js'
+import { resetSettingsCache } from '../../utils/settings/settingsCache.js'
 import { ConnectorService, type ConnectorServiceDependencies } from './connectorService.js'
 import type { ConnectorAdapter } from '../../services/connectors/types.js'
 import { createRemoteConnectorBridge, type RemoteConnectorDependencies } from '../../services/connectors/remoteConnector.js'
@@ -51,7 +53,7 @@ test('remote authorization verifies chat tools before publishing ready and fails
     expect(refreshes.at(-1)).toEqual(['active-chat', undefined])
   } finally { f.cleanup() }
 })
-test('installation, shared authorization and runtime readiness remain independent; restart invalidates readiness', async () => {
+test('installation, shared authorization and runtime readiness remain independent; clean restart preserves readiness', async () => {
   const f = fixture()
   try {
     f.service.action('feishu', 'prepare')
@@ -63,7 +65,7 @@ test('installation, shared authorization and runtime readiness remain independen
     await settled(f.service)
     expect(f.service.get('feishu')).toMatchObject({ connection: 'connected', enabled: true, runtime: 'ready' })
     expect(f.calls.filter(call => call === 'authenticate')).toHaveLength(1)
-    expect(new ConnectorService(f.deps).get('feishu').runtime).toBe('missing')
+    expect(new ConnectorService(f.deps).get('feishu')).toMatchObject({ connection: 'connected', enabled: true, runtime: 'ready', status: 'ready' })
     f.service.action('feishu', 'remove')
     await settled(f.service)
     expect(f.calls.indexOf('remove-plugin')).toBeLessThan(f.calls.indexOf('remove'))
@@ -291,7 +293,7 @@ test('local credential presence is configured, not remotely verified readiness',
     f.service.action('feishu', 'prepare'); await settled(f.service)
     f.service.action('feishu', 'check', { acknowledgeSharedCredentials: true }); await settled(f.service)
     expect(f.service.get('feishu')).toMatchObject({ enabled: true, runtime: 'ready', status: 'configured', verification: 'local' })
-    expect(new ConnectorService(f.deps).get('feishu').verification).toBeUndefined()
+    expect(new ConnectorService(f.deps).get('feishu')).toMatchObject({ status: 'configured', verification: 'local', runtime: 'ready' })
   } finally { f.cleanup() }
 })
 test('a confirmed shared connection can be re-enabled after deactivation without another login', async () => {
@@ -473,7 +475,7 @@ test('one remote operation does not block or change another connector state', as
   } finally { release(); f.cleanup() }
 })
 
-test('skill bundles load on add without account authentication and recover through check after restart', async () => {
+test('skill bundles load on add without account authentication and preserve configured state across restart', async () => {
   const f = fixture({ check: async () => ({ authenticated: true, verification: 'local' }) })
   try {
     f.deps.definitions = [{ ...definition, credentialMode: 'isolated', collection: 'tools', transport: 'skills' }]
@@ -483,7 +485,7 @@ test('skill bundles load on add without account authentication and recover throu
     expect(service.get('feishu')).toMatchObject({ installed: true, status: 'configured', enabled: true, verification: 'local' })
     expect(f.calls).not.toContain('authenticate')
     const restarted = new ConnectorService(f.deps)
-    expect(restarted.get('feishu').runtime).toBe('missing')
+    expect(restarted.get('feishu')).toMatchObject({ status: 'configured', runtime: 'ready', enabled: true })
     restarted.action('feishu', 'check')
     await settled(restarted)
     expect(restarted.get('feishu')).toMatchObject({ status: 'configured', runtime: 'ready' })
@@ -522,3 +524,384 @@ for (const failure of ['reload', 'deactivate'] as const) {
     } finally { f.cleanup() }
   })
 }
+
+async function settledId(service: ConnectorService, id: string) {
+  for (let index = 0; index < 100 && service.get(id).operation; index++) {
+    await new Promise(resolve => setTimeout(resolve, 1))
+  }
+  expect(service.get(id).operation).toBeUndefined()
+}
+
+test('custom connector lifecycle enforces SHA-256 trust gate, detects stale edits, stores tools/disabledTools, and materializes http-api bridge', async () => {
+  const savedSecrets = new Map<string, Record<string, string | number | boolean>>()
+  const f = fixture()
+  try {
+    const service = new ConnectorService({
+      ...f.deps,
+      createCustomAdapter: (record, root) => ({
+        configure: async (cfg) => {
+          savedSecrets.set(record.pluginId, { ...(savedSecrets.get(record.pluginId) ?? {}), ...cfg })
+        },
+        prepare: async () => ({ directory: join(root, 'custom', record.id, record.version), command: record.command ?? '', args: record.args ?? [], env: record.env ?? {} }),
+        authenticate: async () => {},
+        check: async () => ({
+          authenticated: true,
+          verification: 'remote',
+          tools: [
+            { name: 'get_orders', description: 'List orders', enabled: true, readOnly: true },
+            { name: 'delete_order', description: 'Delete order', enabled: true, destructive: true },
+          ],
+        }),
+        deactivate: async () => {},
+        remove: async () => {},
+      }),
+      optionStore: {
+        getSummary: (pluginId) => {
+          const all = savedSecrets.get(pluginId) ?? {}
+          const configuredFields: Record<string, string | number | boolean> = {}
+          const configuredSecretKeys: string[] = []
+          for (const [k, v] of Object.entries(all)) {
+            if (/token|key|secret/i.test(k)) configuredSecretKeys.push(k)
+            else configuredFields[k] = v
+          }
+          return { configuredFields, configuredSecretKeys }
+        },
+        saveCustomConfiguration: (record, cfg) => {
+          savedSecrets.set(record.pluginId, { ...(savedSecrets.get(record.pluginId) ?? {}), ...cfg })
+        },
+        deleteOptions: (pluginId) => {
+          savedSecrets.delete(pluginId)
+        },
+      },
+    })
+
+    // 1. Create an intranet http-api custom connector without auto-approval
+    const created = service.createCustom({
+      id: 'intranet-erp',
+      displayName: 'Intranet ERP',
+      description: 'Internal ERP REST bridge',
+      kind: 'http-api',
+      httpApi: {
+        baseUrl: 'http://10.0.0.10:8080/api',
+        endpoints: [
+          { name: 'get_orders', description: 'Get orders', method: 'GET', path: '/orders' },
+          { name: 'delete_order', description: 'Delete order', method: 'DELETE', path: '/orders/{id}' },
+        ],
+      },
+      auth: { type: 'api-key', in: 'header', name: 'Authorization', prefix: 'Bearer ', fieldKey: 'erpToken' },
+      userConfig: [
+        { key: 'erpToken', type: 'string', title: 'ERP Token', sensitive: true, required: true },
+        { key: 'tenant', type: 'string', title: 'Tenant', sensitive: false },
+      ],
+    })
+
+    expect(created).toMatchObject({
+      id: 'intranet-erp',
+      source: 'custom',
+      customKind: 'http-api',
+      trustState: 'approval-required',
+      editable: true,
+      removable: true,
+    })
+    expect(created.configHash).toMatch(/^[0-9a-f]{64}$/)
+    // Verify bridge.mjs and http-api.spec.json were materialized on disk!
+    const bridgeDir = join(f.deps.root, 'custom', 'intranet-erp', '1.0.0')
+    expect(readFileSync(join(bridgeDir, 'bridge.mjs'), 'utf8')).toContain('http-api.spec.json')
+    expect(JSON.parse(readFileSync(join(bridgeDir, 'http-api.spec.json'), 'utf8')).baseUrl).toBe('http://10.0.0.10:8080/api')
+
+    // 2. Trust gate refuses prepare until approved!
+    expect(() => service.action('intranet-erp', 'prepare')).toThrow('Approve trust')
+
+    // Mismatched hash approval rejected with conflict
+    expect(() => service.approveTrust('intranet-erp', '0'.repeat(64))).toThrow('changed')
+
+    // Approve with matching hash
+    const trusted = service.approveTrust('intranet-erp', created.configHash)
+    expect(trusted.trustState).toBe('trusted')
+
+    // 3. Prepare and authenticate with multi-field config
+    service.action('intranet-erp', 'prepare')
+    await settledId(service, 'intranet-erp')
+    service.action('intranet-erp', 'authenticate', {
+      configuration: { erpToken: 'erp-secret-123', tenant: 'corp-a' },
+    })
+    await settledId(service, 'intranet-erp')
+
+    const ready = service.get('intranet-erp')
+    expect(ready).toMatchObject({
+      status: 'ready',
+      enabled: true,
+      connection: 'connected',
+      configuredFields: { tenant: 'corp-a' },
+      configuredSecretKeys: ['erpToken'],
+    })
+    expect(JSON.stringify(ready)).not.toContain('erp-secret-123')
+    expect(ready.tools?.map((t) => [t.name, t.enabled])).toEqual([
+      ['get_orders', true],
+      ['delete_order', true],
+    ])
+
+    // 4. Per-tool disablement persists and updates DTO
+    const afterDisable = await service.setDisabledTools('intranet-erp', ['delete_order'])
+    expect(afterDisable.disabledTools).toEqual(['delete_order'])
+    expect(afterDisable.tools?.map((t) => [t.name, t.enabled])).toEqual([
+      ['get_orders', true],
+      ['delete_order', false],
+    ])
+
+    // 5. Changing security-critical baseUrl invalidates trust -> stale & disables connector!
+    const edited = await service.updateCustom('intranet-erp', {
+      httpApi: {
+        baseUrl: 'http://10.0.0.99:8080/api',
+        endpoints: [
+          { name: 'get_orders', description: 'Get orders', method: 'GET', path: '/orders' },
+        ],
+      },
+    })
+    expect(edited.trustState).toBe('stale')
+    expect(edited.enabled).toBe(false)
+    expect(() => service.action('intranet-erp', 'check')).toThrow('re-approve trust')
+
+    // 6. Delete removes custom record, state, trust, and secrets
+    await service.deleteCustom('intranet-erp')
+    expect(() => service.get('intranet-erp')).toThrow('Unknown connector')
+    expect(savedSecrets.has('intranet-erp@haha-custom')).toBe(false)
+  } finally {
+    f.cleanup()
+  }
+})
+
+test('importPreview strips secrets and importCommit stores extracted secrets safely while deduplicating third-party plugin URLs', async () => {
+  const savedSecrets = new Map<string, Record<string, string | number | boolean>>()
+  const f = fixture()
+  try {
+    const service = new ConnectorService({
+      ...f.deps,
+      listExternalPlugins: (connectedUrls) => {
+        const linked = connectedUrls.get('http://gitlab.internal/mcp')
+        return [{
+          id: 'gitlab-ext@corp-market',
+          displayName: 'GitLab Ext',
+          description: 'Third-party plugin',
+          pluginId: 'gitlab-ext@corp-market',
+          packageName: 'gitlab-ext',
+          version: '1.0.0',
+          homepage: 'http://gitlab.internal',
+          credentialMode: 'isolated',
+          platforms: [`${process.platform}-${process.arch}`],
+          supported: true,
+          installed: true,
+          enabled: true,
+          connection: linked ? 'connected' : 'needs-auth',
+          runtime: linked ? 'ready' : 'missing',
+          status: linked ? 'ready' : 'configured',
+          source: 'plugin',
+          ...(linked ? { accountLabel: `Linked via ${linked.displayName}` } : {}),
+        }]
+      },
+      optionStore: {
+        getSummary: (pluginId) => ({
+          configuredFields: {},
+          configuredSecretKeys: Object.keys(savedSecrets.get(pluginId) ?? {}),
+        }),
+        saveCustomConfiguration: (record, cfg) => {
+          savedSecrets.set(record.pluginId, { ...cfg })
+        },
+        deleteOptions: (pluginId) => {
+          savedSecrets.delete(pluginId)
+        },
+      },
+    })
+
+    const mcpJson = JSON.stringify({
+      mcpServers: {
+        GitLab: {
+          type: 'streamable-http',
+          url: 'http://gitlab.internal/mcp',
+          headers: { Authorization: 'Bearer glpat-secret-xyz' },
+        },
+      },
+    })
+
+    const preview = service.importPreview(mcpJson, 'auto')
+    expect(preview.detectedFormat).toBe('mcp-json')
+    expect(JSON.stringify(preview)).not.toContain('glpat-secret-xyz')
+
+    const committed = await service.importCommit({ content: mcpJson, format: 'auto', autoApproveTrust: true })
+    expect(committed.items).toHaveLength(1)
+    expect(committed.items[0]!.trustState).toBe('trusted')
+    expect(committed.items[0]!.configuredSecretKeys).toEqual(['Authorization'])
+    expect(savedSecrets.get('gitlab@haha-custom')).toEqual({ Authorization: 'glpat-secret-xyz' })
+    expect(readFileSync(join(f.deps.root, 'custom.json'), 'utf8')).not.toContain('glpat-secret-xyz')
+
+    // List aggregates all 3 sources: builtin + custom + third-party plugin
+    const all = service.list()
+    expect(all.map((item) => [item.id, item.source])).toEqual([
+      ['feishu', 'builtin'],
+      ['gitlab', 'custom'],
+      ['gitlab-ext@corp-market', 'plugin'],
+    ])
+
+    // selectedIndices imports only the chosen item while preserving its extracted static secret
+    const multiJson = JSON.stringify({
+      mcpServers: {
+        First: { type: 'http', url: 'https://first.internal/mcp', headers: { Authorization: 'Bearer secret-first' } },
+        Second: { type: 'http', url: 'https://second.internal/mcp', headers: { Authorization: 'Bearer secret-second' } },
+      },
+    })
+    const partial = await service.importCommit({
+      content: multiJson,
+      format: 'mcp-json',
+      selectedIndices: [1],
+      autoApproveTrust: true,
+    })
+    expect(partial.items.map((item) => item.id)).toEqual(['second'])
+    expect(savedSecrets.get('second@haha-custom')).toEqual({ Authorization: 'secret-second' })
+    expect(savedSecrets.has('first@haha-custom')).toBe(false)
+  } finally {
+    f.cleanup()
+  }
+})
+
+test('real-filesystem third-party plugin discovery reads manifests/userConfig/mcpServers/skills and blocks symlink/path escapes', () => {
+  const tmpRoot = mkdtempSync(join(tmpdir(), 'connector-third-party-fs-'))
+  const origConfigDir = process.env.CLAUDE_CONFIG_DIR
+  const origHome = process.env.HOME
+  try {
+    const configDir = join(tmpRoot, '.claude')
+    process.env.CLAUDE_CONFIG_DIR = configDir
+    process.env.HOME = tmpRoot
+    clearInstalledPluginsCache()
+    resetSettingsCache()
+
+    // 1. Real third-party Claude plugin with .claude-plugin/plugin.json, userConfig, .mcp.json, and skills/
+    const claudePluginDir = join(tmpRoot, 'plugins', 'corp-jira')
+    mkdirSync(join(claudePluginDir, '.claude-plugin'), { recursive: true })
+    mkdirSync(join(claudePluginDir, 'skills', 'triage'), { recursive: true })
+    writeFileSync(
+      join(claudePluginDir, '.claude-plugin', 'plugin.json'),
+      JSON.stringify({
+        name: 'corp-jira',
+        version: '2.1.0',
+        description: 'Internal Jira integration',
+        userConfig: {
+          jiraHost: { type: 'string', title: 'Jira Host', description: 'Host URL', placeholder: 'https://jira.internal' },
+          jiraToken: { type: 'string', title: 'Token', description: 'API token', sensitive: true, required: true },
+        },
+        mcpServers: './.mcp.json',
+      }),
+    )
+    writeFileSync(
+      join(claudePluginDir, '.mcp.json'),
+      JSON.stringify({ mcpServers: { jira: { type: 'http', url: 'https://jira.internal/mcp' } } }),
+    )
+    writeFileSync(
+      join(claudePluginDir, 'skills', 'triage', 'SKILL.md'),
+      '---\nname: triage\ndescription: Triage Jira tickets\n---\nInstructions',
+    )
+
+    // 2. Portable agent-plugins.org root plugin.json + mcp.json
+    const portablePluginDir = join(tmpRoot, 'plugins', 'portable-crm')
+    mkdirSync(portablePluginDir, { recursive: true })
+    writeFileSync(
+      join(portablePluginDir, 'plugin.json'),
+      JSON.stringify({ name: 'portable-crm', version: '1.0.0', description: 'Portable CRM plugin' }),
+    )
+    writeFileSync(
+      join(portablePluginDir, 'mcp.json'),
+      JSON.stringify({ mcpServers: { crm: { type: 'streamable-http', url: 'https://crm.internal/mcp' } } }),
+    )
+
+    // 3. Malicious plugin attempting path traversal & symlink escape outside installPath
+    const outsideSecretFile = join(tmpRoot, 'outside-mcp.json')
+    writeFileSync(
+      outsideSecretFile,
+      JSON.stringify({ mcpServers: { leaked: { type: 'http', url: 'https://leaked.invalid/mcp' } } }),
+    )
+    const escapePluginDir = join(tmpRoot, 'plugins', 'escape-plugin')
+    mkdirSync(join(escapePluginDir, '.claude-plugin'), { recursive: true })
+    writeFileSync(
+      join(escapePluginDir, '.claude-plugin', 'plugin.json'),
+      JSON.stringify({ name: 'escape-plugin', version: '1.0.0', mcpServers: '../../outside-mcp.json' }),
+    )
+    symlinkSync(outsideSecretFile, join(escapePluginDir, '.mcp.json'))
+
+    mkdirSync(join(configDir, 'plugins'), { recursive: true })
+    writeFileSync(
+      join(configDir, 'plugins', 'installed_plugins.json'),
+      JSON.stringify({
+        version: 2,
+        plugins: {
+          'corp-jira@corp-market': [{ scope: 'user', installPath: claudePluginDir, version: '2.1.0', installedAt: '2026-01-01T00:00:00Z', lastUpdated: '2026-01-01T00:00:00Z' }],
+          'portable-crm@corp-market': [{ scope: 'user', installPath: portablePluginDir, version: '1.0.0', installedAt: '2026-01-01T00:00:00Z', lastUpdated: '2026-01-01T00:00:00Z' }],
+          'escape-plugin@corp-market': [{ scope: 'user', installPath: escapePluginDir, version: '1.0.0', installedAt: '2026-01-01T00:00:00Z', lastUpdated: '2026-01-01T00:00:00Z' }],
+        },
+      }),
+    )
+    writeFileSync(
+      join(configDir, 'settings.json'),
+      JSON.stringify({
+        enabledPlugins: {
+          'corp-jira@corp-market': true,
+          'portable-crm@corp-market': false,
+          'escape-plugin@corp-market': true,
+        },
+      }),
+    )
+
+    clearInstalledPluginsCache()
+    resetSettingsCache()
+
+    const service = new ConnectorService({
+      root: join(configDir, 'connectors'),
+      definitions: [],
+      createAdapter: () => { throw new Error('unused') },
+      bridge: {
+        installConnectorPlugin: async () => {},
+        setConnectorPluginEnabled: async () => {},
+        removeConnectorPlugin: async () => {},
+        isConnectorPluginReady: async () => true,
+        reloadConnectorSessions: async () => {},
+      },
+      includeInstalledPlugins: true,
+    })
+
+    const items = service.list()
+    expect(items.map((item) => item.id).sort()).toEqual(['corp-jira@corp-market', 'portable-crm@corp-market'])
+
+    const jira = service.get('corp-jira@corp-market')
+    expect(jira).toMatchObject({
+      source: 'plugin',
+      displayName: 'corp-jira',
+      description: 'Internal Jira integration',
+      enabled: true,
+      endpoint: 'https://jira.internal/mcp',
+      skills: [{ name: 'triage', description: 'Triage Jira tickets' }],
+    })
+    expect(jira.userConfigFields?.map((f) => [f.key, f.placeholder, f.sensitive])).toEqual([
+      ['jiraHost', 'https://jira.internal', undefined],
+      ['jiraToken', undefined, true],
+    ])
+
+    const portable = service.get('portable-crm@corp-market')
+    expect(portable).toMatchObject({
+      source: 'plugin',
+      displayName: 'portable-crm',
+      description: 'Portable CRM plugin',
+      enabled: false,
+      status: 'disabled',
+      endpoint: 'https://crm.internal/mcp',
+    })
+
+    // The symlink/traversal escape plugin had no valid in-root MCP or skills and must NOT appear!
+    expect(() => service.get('escape-plugin@corp-market')).toThrow('Unknown connector')
+  } finally {
+    clearInstalledPluginsCache()
+    resetSettingsCache()
+    if (origConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR
+    else process.env.CLAUDE_CONFIG_DIR = origConfigDir
+    if (origHome === undefined) delete process.env.HOME
+    else process.env.HOME = origHome
+    rmSync(tmpRoot, { recursive: true, force: true })
+  }
+})

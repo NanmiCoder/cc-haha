@@ -597,4 +597,35 @@ describe('team running state on tab close (#2111)', () => {
     expect(useTeamStore.getState().workbenchesBySession[id]).toBeUndefined()
     expect(useTabStore.getState().tabs.some((tab) => tab.sessionId === `__team__${id}`)).toBe(false)
   })
+
+  it('detects running tabs from cliRunState and isPreparingTurn so closing prompts confirmation', () => {
+    useChatStore.setState({
+      sessions: {
+        'cli-running': {
+          chatState: 'idle',
+          connectionState: 'connected',
+          cliRunState: 'running',
+          backgroundAgentTasks: {},
+        },
+        'preparing-turn': {
+          chatState: 'idle',
+          connectionState: 'connected',
+          isPreparingTurn: true,
+          backgroundAgentTasks: {},
+        },
+        'connected-idle': {
+          chatState: 'idle',
+          connectionState: 'connected',
+          backgroundAgentTasks: {},
+        },
+      } as never,
+    })
+
+    const running = getRunningSessionIds([
+      { sessionId: 'cli-running', title: 'CLI', type: 'session', status: 'idle' },
+      { sessionId: 'preparing-turn', title: 'Prep', type: 'session', status: 'idle' },
+      { sessionId: 'connected-idle', title: 'Idle', type: 'session', status: 'idle' },
+    ])
+    expect(running).toEqual(['cli-running', 'preparing-turn'])
+  })
 })

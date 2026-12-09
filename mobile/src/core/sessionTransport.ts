@@ -118,6 +118,7 @@ const startsTurn = (event: ServerEvent) =>
     'permission_request',
     'computer_use_permission_request',
   ].includes(event.type) ||
+  (event.type === 'tool_use_complete' && !event.parentToolUseId) ||
   (event.type === 'status' && event.state !== 'idle') ||
   (event.type === 'session_state' && event.turnState === 'running') ||
   (event.type === 'permission_requests_snapshot' && event.turnActive)

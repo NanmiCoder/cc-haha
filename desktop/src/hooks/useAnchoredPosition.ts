@@ -1,6 +1,12 @@
 import { useCallback, useLayoutEffect, useState, type CSSProperties } from 'react'
 
-export type AnchoredPlacement = 'bottom-start' | 'bottom-end' | 'top-start' | 'top-end'
+export type AnchoredPlacement =
+  | 'bottom-start'
+  | 'bottom-end'
+  | 'top-start'
+  | 'top-end'
+  | 'right-start'
+  | 'left-start'
 
 export type AnchoredRect = Pick<DOMRect, 'top' | 'right' | 'bottom' | 'left'>
 
@@ -82,38 +88,79 @@ export function useAnchoredPosition({
     const viewportWidth = window.innerWidth
     const viewportHeight = window.innerHeight
 
-    const wantsTop = placement.startsWith('top')
-    const wantsEnd = placement.endsWith('end')
-
     let resolved: AnchoredPlacement = placement
-    let top = wantsTop ? anchorBox.top - height - offset : anchorBox.bottom + offset
+    let top: number
+    let left: number
 
-    if (flip && height > 0) {
-      const overflowsBottom = !wantsTop && top + height > viewportHeight - viewportMargin
-      const overflowsTop = wantsTop && top < viewportMargin
-      if (overflowsBottom) {
-        const flipped = anchorBox.top - height - offset
-        if (flipped >= viewportMargin) {
-          top = flipped
-          resolved = (wantsEnd ? 'top-end' : 'top-start')
-        } else {
-          // Neither side fits; keep it on screen at the bottom edge.
-          top = Math.max(viewportMargin, viewportHeight - height - viewportMargin)
-        }
-      } else if (overflowsTop) {
-        const flipped = anchorBox.bottom + offset
-        if (flipped + height <= viewportHeight - viewportMargin) {
-          top = flipped
-          resolved = (wantsEnd ? 'bottom-end' : 'bottom-start')
-        } else {
-          top = viewportMargin
+    if (placement === 'right-start' || placement === 'left-start') {
+      const wantsLeft = placement === 'left-start'
+      left = wantsLeft ? anchorBox.left - width - offset : anchorBox.right + offset
+
+      if (flip && width > 0) {
+        const overflowsRight = !wantsLeft && left + width > viewportWidth - viewportMargin
+        const overflowsLeft = wantsLeft && left < viewportMargin
+        if (overflowsRight) {
+          const flipped = anchorBox.left - width - offset
+          if (flipped >= viewportMargin) {
+            left = flipped
+            resolved = 'left-start'
+          } else {
+            left = Math.max(viewportMargin, viewportWidth - width - viewportMargin)
+          }
+        } else if (overflowsLeft) {
+          const flipped = anchorBox.right + offset
+          if (flipped + width <= viewportWidth - viewportMargin) {
+            left = flipped
+            resolved = 'right-start'
+          } else {
+            left = viewportMargin
+          }
         }
       }
-    }
 
-    let left = wantsEnd ? anchorBox.right - width : anchorBox.left
-    if (shift && width > 0) {
-      left = Math.max(viewportMargin, Math.min(left, viewportWidth - width - viewportMargin))
+      if (shift && width > 0) {
+        left = Math.max(viewportMargin, Math.min(left, viewportWidth - width - viewportMargin))
+      }
+
+      top = anchorBox.top - 8
+      if (shift && height > 0) {
+        top = Math.max(viewportMargin, Math.min(top, viewportHeight - height - viewportMargin))
+      } else if (top < viewportMargin) {
+        top = viewportMargin
+      }
+    } else {
+      const wantsTop = placement.startsWith('top')
+      const wantsEnd = placement.endsWith('end')
+
+      top = wantsTop ? anchorBox.top - height - offset : anchorBox.bottom + offset
+
+      if (flip && height > 0) {
+        const overflowsBottom = !wantsTop && top + height > viewportHeight - viewportMargin
+        const overflowsTop = wantsTop && top < viewportMargin
+        if (overflowsBottom) {
+          const flipped = anchorBox.top - height - offset
+          if (flipped >= viewportMargin) {
+            top = flipped
+            resolved = (wantsEnd ? 'top-end' : 'top-start')
+          } else {
+            // Neither side fits; keep it on screen at the bottom edge.
+            top = Math.max(viewportMargin, viewportHeight - height - viewportMargin)
+          }
+        } else if (overflowsTop) {
+          const flipped = anchorBox.bottom + offset
+          if (flipped + height <= viewportHeight - viewportMargin) {
+            top = flipped
+            resolved = (wantsEnd ? 'bottom-end' : 'bottom-start')
+          } else {
+            top = viewportMargin
+          }
+        }
+      }
+
+      left = wantsEnd ? anchorBox.right - width : anchorBox.left
+      if (shift && width > 0) {
+        left = Math.max(viewportMargin, Math.min(left, viewportWidth - width - viewportMargin))
+      }
     }
 
     // Measured from where the overlay actually ended up, so a flip or an

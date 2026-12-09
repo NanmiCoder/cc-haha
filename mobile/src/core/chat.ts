@@ -826,14 +826,34 @@ function reduceChat(state: ChatState, event: ServerEvent): ChatState {
         partialInput: undefined,
         pending: true,
       }
-      return existing
-        ? updateItem(state, existing.id, {
+      const hasResult = existing?.result !== undefined
+      // 子 Agent 内部工具事件（带 parentToolUseId）不得打断主回复流式正文，
+      // 也不得在主回合已空闲时重新把主会话拉回 running/tool_executing。
+      if (event.parentToolUseId) {
+        return existing
+          ? updateItem(state, existing.id, {
+              ...item,
+              ...(hasResult ? { text: existing.text, pending: false } : {}),
+            })
+          : append(state, item)
+      }
+      const updated = existing
+        ? updateItem(clearActive(state), existing.id, {
             ...item,
-            ...(existing.result !== undefined
-              ? { text: existing.text, pending: false }
-              : {}),
+            ...(hasResult ? { text: existing.text, pending: false } : {}),
           })
         : append(clearActive(state), item)
+      const nextStatus: ChatState['status'] =
+        updated.permissions.length || updated.computerUsePermissions.length
+          ? 'permission_pending'
+          : hasResult
+            ? updated.status
+            : 'tool_executing'
+      return {
+        ...updated,
+        status: nextStatus,
+        turnActive: true,
+      }
     }
     case 'tool_result': {
       const existing = state.items.find(

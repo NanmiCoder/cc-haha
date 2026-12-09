@@ -13,7 +13,7 @@ export type MobileSessionStatus = {
 type ChatSource = Pick<
   PerSessionState,
   'chatState' | 'connectionState' | 'pendingPermission' | 'pendingPermissions' | 'backgroundAgentTasks'
->
+> & Partial<Pick<PerSessionState, 'isPreparingTurn' | 'cliRunState'>>
 
 /**
  * Running and waiting sessions for the phone list.
@@ -38,7 +38,12 @@ export function deriveMobileSessionStatus(
     if (session.connectionState === 'connected') authoritative.add(sessionId)
     if (sessionNeedsAttention(session)) {
       attentionIds.add(sessionId)
-    } else if (session.chatState !== 'idle' || hasRunningBackgroundTasks(session.backgroundAgentTasks)) {
+    } else if (
+      session.chatState !== 'idle' ||
+      session.isPreparingTurn === true ||
+      session.cliRunState === 'running' ||
+      hasRunningBackgroundTasks(session.backgroundAgentTasks)
+    ) {
       runningIds.add(sessionId)
     }
   }

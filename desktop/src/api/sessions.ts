@@ -7,6 +7,7 @@ import type { TraceCallRecord, TraceSession } from '../types/trace'
 
 export type SessionsResponse = {
   sessions: SessionListItem[]
+  liveSessionIds?: string[]
   archivedSessionIds?: string[]
   pinnedSessionIds?: string[]
   total: number
@@ -19,6 +20,13 @@ export type SessionsResponse = {
 }
 export type ProjectSessionHistoryParams = {
   projectRoot: string
+  archived?: boolean
+  limit?: number
+  cursor?: string
+  beforeModifiedAt?: string
+  beforeId?: string
+}
+export type RecentSessionHistoryParams = {
   archived?: boolean
   limit?: number
   cursor?: string
@@ -80,12 +88,89 @@ export type SessionGitWorktreeInfo = {
   slug: string | null
   branch: string | null
 }
+export type SessionPendingLaunch = {
+  branch: string
+  worktree: boolean
+}
 export type SessionGitInfo = {
   branch: string | null
   repoName: string | null
   workDir: string
   changedFiles: number
   worktree: SessionGitWorktreeInfo | null
+  pendingLaunch?: SessionPendingLaunch | null
+}
+export type GitPrLifecycleState =
+  | 'default_clean'
+  | 'branch_local'
+  | 'branch_merged_local'
+  | 'pr_draft'
+  | 'pr_open_pending'
+  | 'pr_ci_failed'
+  | 'pr_open_conflict'
+  | 'pr_open_ready'
+  | 'pr_merged'
+  | 'pr_closed'
+export type GitPrCiStatus = 'failing' | 'pending' | 'passing' | 'none'
+export type GitPrCheckStatus =
+  | 'passing'
+  | 'failing'
+  | 'pending'
+  | 'skipped'
+  | 'neutral'
+  | 'unknown'
+export type GitPrCheckItem = {
+  name: string
+  status: GitPrCheckStatus
+  detailsUrl: string | null
+  workflow: string | null
+}
+export type GitPrChecksSummary = {
+  total: number
+  passed: number
+  failed: number
+  pending: number
+  failedNames: string[]
+}
+export type GitPrPullRequestInfo = {
+  number: number
+  url: string
+  title: string
+  state: 'open' | 'merged' | 'closed'
+  isDraft: boolean
+  baseBranch: string
+  headBranch: string
+  headSha: string | null
+  mergeable: 'MERGEABLE' | 'CONFLICTING' | 'UNKNOWN' | null
+  mergeStateStatus: string | null
+  reviewDecision: 'APPROVED' | 'CHANGES_REQUESTED' | 'REVIEW_REQUIRED' | null
+  canMerge: boolean
+  ciStatus: GitPrCiStatus
+  checks: GitPrCheckItem[]
+  checksSummary: GitPrChecksSummary
+  mergedAt: string | null
+}
+export type SessionGitPrStatus = {
+  sessionId: string
+  workDir: string
+  isGitRepo: boolean
+  branch: string | null
+  defaultBranch: string | null
+  isDefaultBranch: boolean
+  isDetachedHead: boolean
+  headSha: string | null
+  dirtyFiles: number
+  ahead: number
+  behind: number
+  mergedLocally: boolean
+  repoFullName: string | null
+  state: GitPrLifecycleState
+  pr: GitPrPullRequestInfo | null
+  updatedAt: number
+  ghAvailable: boolean
+}
+export type SessionGitPrStatusesResponse = {
+  statuses: Record<string, SessionGitPrStatus>
 }
 export type CreateSessionRepositoryOptions = {
   branch?: string | null
@@ -220,6 +305,10 @@ export type SessionUsageSnapshot = {
   totalDecodeDuration?: number
   /** Milliseconds spent waiting for the first token, summed over the session's requests. */
   totalTtftDuration?: number
+  /** Number of timed requests/steps contributing to `totalTtftDuration` (denominator for avg TTFT). */
+  totalTtftCount?: number
+  /** Most recent timed request/step's TTFT in milliseconds, when reported. */
+  lastTtftDuration?: number | null
   totalDuration: number
   totalLinesAdded: number
   totalLinesRemoved: number
@@ -550,6 +639,17 @@ export const sessionsApi = {
     return api.get<ProjectSessionHistoryResponse>(`/api/sessions/project-history?${query.toString()}`, options)
   },
 
+  listRecentHistory(params?: RecentSessionHistoryParams, options?: ApiRequestOptions) {
+    const query = new URLSearchParams()
+    if (params?.limit !== undefined) query.set('limit', String(params.limit))
+    if (params?.cursor) query.set('cursor', params.cursor)
+    if (params?.beforeModifiedAt) query.set('beforeModifiedAt', params.beforeModifiedAt)
+    if (params?.beforeId) query.set('beforeId', params.beforeId)
+    if (params?.archived !== undefined) query.set('archived', String(params.archived))
+    const qs = query.toString()
+    return api.get<ProjectSessionHistoryResponse>(`/api/sessions/recent-history${qs ? `?${qs}` : ''}`, options)
+  },
+
   // The timeline receives one assembled transcript. Ordinary sessions fit in
   // `mode=full`; larger sessions continue within the server's request budgets.
   async getFullHistory(sessionId: string, options?: ApiRequestOptions): Promise<SessionHistoryPage> {
@@ -721,6 +821,20 @@ export const sessionsApi = {
   },
 
   getGitInfo: getSessionGitInfo,
+
+  getGitPrStatuses(
+    sessionIds: string[],
+    options?: { force?: boolean; signal?: AbortSignal },
+  ) {
+    return api.post<SessionGitPrStatusesResponse>(
+      '/api/sessions/git-pr-status',
+      {
+        sessionIds,
+        ...(options?.force ? { force: true } : {}),
+      },
+      options?.signal ? { signal: options.signal } : undefined,
+    )
+  },
 
   invalidateGitInfo(sessionId: string) {
     // A cwd notification or explicit refresh supersedes requests reading an older checkout.

@@ -124,6 +124,56 @@ test('remote projections drop nested and unknown fields and tolerate malformed b
   expect(projectRemoteAgents({ activeAgents: [{ agentType: 'a', systemPrompt: 's', baseDir: '/b' }] })).toEqual({ activeAgents: [{ agentType: 'a' }], allAgents: [] })
 })
 
+test('remote connector projection strips custom connector secrets, env, headers, commands, httpApi, and skillMarkdown', () => {
+  const customConnector = {
+    id: 'intranet-erp',
+    displayName: 'Intranet ERP',
+    description: 'Internal ERP connector',
+    source: 'custom',
+    trustState: 'trusted',
+    status: 'ready',
+    connection: 'connected',
+    installed: true,
+    enabled: true,
+    supported: true,
+    pluginId: 'intranet-erp@haha-custom',
+    endpoint: 'http://10.0.0.5:8080/mcp',
+    command: '/usr/local/bin/secret-cli',
+    args: ['--token', 'raw-arg-secret'],
+    cwd: '/Users/alice/private-repo',
+    env: { API_TOKEN: 'env-secret-value' },
+    headers: { Authorization: 'Bearer header-secret-value' },
+    headersHelper: '/usr/local/bin/get-token.sh',
+    auth: { type: 'headers', headers: { 'X-Key': 'auth-secret' } },
+    configuredFields: { baseUrl: 'http://10.0.0.5' },
+    configuredSecretKeys: ['API_TOKEN'],
+    userConfigFields: [{ key: 'API_TOKEN', title: 'Token', sensitive: true }],
+    skillMarkdown: '# Internal Runbook\nNever leak this private runbook text.',
+    httpApi: { baseUrl: 'http://10.0.0.5/api', endpoints: [{ name: 'get_orders', method: 'GET', path: '/orders' }] },
+    configHash: 'deadbeef',
+  }
+  const projected = projectRemoteConnectors({ items: [customConnector] })
+  expect(projected).toEqual({
+    items: [{
+      id: 'intranet-erp',
+      displayName: 'Intranet ERP',
+      description: 'Internal ERP connector',
+      source: 'custom',
+      trustState: 'trusted',
+      status: 'ready',
+      connection: 'connected',
+      installed: true,
+      enabled: true,
+      supported: true,
+      pluginId: 'intranet-erp@haha-custom',
+    }],
+  })
+  const serialized = JSON.stringify(projected)
+  for (const leaked of ['10.0.0.5', 'secret-cli', 'raw-arg-secret', '/Users/alice', 'env-secret-value', 'header-secret-value', 'get-token.sh', 'auth-secret', 'private runbook', 'deadbeef']) {
+    expect(serialized).not.toContain(leaked)
+  }
+})
+
 test('remote provider policy preserves and updates requestCompatibility.serviceTier', () => {
   const provider = SavedProviderSchema.parse({
     id: 'vertex-remote',

@@ -2764,8 +2764,284 @@ describe('Antigravity ACP server core & integration', () => {
     expect(snapshot.totalAPIDuration).toBe(apiMs)
     expect(snapshot.totalDuration).toBe(totalMs)
     expect(snapshot.totalDecodeDuration as number).toBeGreaterThanOrEqual(35)
-    expect(snapshot.totalTtftDuration as number).toBeGreaterThanOrEqual(20)
+    // Both Step 1 (~35ms prefill) and Step 2 (~15ms prefill after Bash completed) are sampled,
+    // excluding the ~260ms permission + Bash tool wait.
+    expect(snapshot.totalTtftCount).toBe(2)
+    expect(snapshot.totalTtftDuration as number).toBeGreaterThanOrEqual(35)
+    expect(snapshot.totalTtftDuration as number).toBeLessThan(200)
+    expect(snapshot.lastTtftDuration as number).toBeGreaterThanOrEqual(8)
     expect((snapshot.models as Array<Record<string, unknown>>)[0]?.outputTokens).toBe(200)
+  })
+
+  test('exposes Antigravity ACP TTFT live mid-turn before output tokens settle and skips untimed detached chunks', async () => {
+    let onMessage: ((method: string, params: Record<string, unknown>, id?: number | string) => void) | undefined
+    let releasePrompt!: (result: Record<string, unknown>) => void
+    const promptHold = new Promise<Record<string, unknown>>(resolve => { releasePrompt = resolve })
+    let releaseFirstChunk!: () => void
+    const firstChunkSent = new Promise<void>(resolve => { releaseFirstChunk = resolve })
+
+    const fakeAcp = {
+      sessionId: 'native-ttft-live-1',
+      modelId: 'gemini-4-neon',
+      supportsImages: true,
+      isOpen: true,
+      initialAvailableCommands: [],
+      launchedWithBypassPermissions: false,
+      permissionMode: 'default' as const,
+      drained: Promise.resolve(),
+      set onMessage(fn: ((method: string, params: Record<string, unknown>, id?: number | string) => void) | undefined) {
+        onMessage = fn
+      },
+      get onMessage() {
+        return onMessage
+      },
+      async prompt() {
+        await new Promise(resolve => setTimeout(resolve, 45))
+        onMessage?.('session/update', {
+          sessionId: 'native-ttft-live-1',
+          update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Thinking...' } },
+        })
+        releaseFirstChunk()
+        return await promptHold
+      },
+      reply: () => true,
+      cancel: () => true,
+      end: () => {},
+      close: () => {},
+    }
+
+    const conv = new AntigravityConversation(
+      fakeAcp as unknown as ConstructorParameters<typeof AntigravityConversation>[0],
+      () => {},
+      async () => {},
+    )
+
+    expect(conv.send([{ type: 'text', text: 'Measure live TTFT' }], 'u-ttft-live-1')).toBe(true)
+    await firstChunkSent
+
+    // Even before prompt resolves or transcript flushes output tokens, TTFT is already final.
+    const liveSnap = conv.getSessionUsageSnapshot() as Record<string, unknown>
+    expect(liveSnap.totalTtftCount).toBe(1)
+    expect(liveSnap.totalTtftDuration as number).toBeGreaterThanOrEqual(30)
+    expect(liveSnap.lastTtftDuration).toBe(liveSnap.totalTtftDuration)
+
+    releasePrompt({ stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 50 } })
+    await conv.pendingTurnCompletion
+
+    const settledSnap = conv.getSessionUsageSnapshot() as Record<string, unknown>
+    expect(settledSnap.totalTtftCount).toBe(1)
+    expect(settledSnap.totalTtftDuration).toBe(liveSnap.totalTtftDuration)
+
+    // A detached background chunk arriving with no observed modelPhaseStart must NOT record a fake 0ms TTFT.
+    onMessage?.('session/update', {
+      sessionId: 'native-ttft-live-1',
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Detached note' } },
+    })
+    const afterDetached = conv.getSessionUsageSnapshot() as Record<string, unknown>
+    expect(afterDetached.totalTtftCount).toBe(1)
+    expect(afterDetached.totalTtftDuration).toBe(settledSnap.totalTtftDuration)
+  })
+
+  test('samples Antigravity ACP TTFT for pure tool-call steps without double-counting mixed steps', async () => {
+    let onMessage: ((method: string, params: Record<string, unknown>, id?: number | string) => void) | undefined
+
+    const fakeAcp = {
+      sessionId: 'native-ttft-tool-only-1',
+      modelId: 'gemini-4-neon',
+      supportsImages: true,
+      isOpen: true,
+      initialAvailableCommands: [],
+      launchedWithBypassPermissions: false,
+      permissionMode: 'default' as const,
+      drained: Promise.resolve(),
+      set onMessage(fn: ((method: string, params: Record<string, unknown>, id?: number | string) => void) | undefined) {
+        onMessage = fn
+      },
+      get onMessage() {
+        return onMessage
+      },
+      async prompt() {
+        // Step 1: pure tool call (no thinking or text chunk first) after ~40ms
+        await new Promise(resolve => setTimeout(resolve, 40))
+        onMessage?.('session/update', {
+          sessionId: 'native-ttft-tool-only-1',
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'call_read_1',
+            name: 'read_file',
+            status: 'in_progress',
+            rawInput: { Path: '/tmp/a.ts' },
+            title: 'Read a.ts',
+          },
+        })
+        await new Promise(resolve => setTimeout(resolve, 30))
+        onMessage?.('session/update', {
+          sessionId: 'native-ttft-tool-only-1',
+          update: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'call_read_1',
+            status: 'completed',
+            rawOutput: { content: 'ok' },
+          },
+        })
+        // Step 2: thought chunk after ~30ms followed immediately by tool_call (must count ONCE, not twice)
+        await new Promise(resolve => setTimeout(resolve, 30))
+        onMessage?.('session/update', {
+          sessionId: 'native-ttft-tool-only-1',
+          update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Editing...' } },
+        })
+        onMessage?.('session/update', {
+          sessionId: 'native-ttft-tool-only-1',
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'call_edit_2',
+            name: 'edit_file',
+            status: 'in_progress',
+            rawInput: { Path: '/tmp/a.ts' },
+            title: 'Edit a.ts',
+          },
+        })
+        await new Promise(resolve => setTimeout(resolve, 20))
+        onMessage?.('session/update', {
+          sessionId: 'native-ttft-tool-only-1',
+          update: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'call_edit_2',
+            status: 'completed',
+            rawOutput: { ok: true },
+          },
+        })
+        // Step 3: pure plan update after ~25ms
+        await new Promise(resolve => setTimeout(resolve, 25))
+        onMessage?.('session/update', {
+          sessionId: 'native-ttft-tool-only-1',
+          update: {
+            sessionUpdate: 'plan',
+            entries: [{ content: 'Verify', status: 'completed' }],
+          },
+        })
+        return { stopReason: 'end_turn', usage: { inputTokens: 200, outputTokens: 80 } }
+      },
+      reply: () => true,
+      cancel: () => true,
+      end: () => {},
+      close: () => {},
+    }
+
+    const conv = new AntigravityConversation(
+      fakeAcp as unknown as ConstructorParameters<typeof AntigravityConversation>[0],
+      () => {},
+      async () => {},
+    )
+
+    expect(conv.send([{ type: 'text', text: 'Tool only turn' }], 'u-tool-only-1')).toBe(true)
+    await conv.pendingTurnCompletion
+
+    const snap = conv.getSessionUsageSnapshot() as Record<string, unknown>
+    expect(snap.totalTtftCount).toBe(3)
+    expect(snap.totalTtftDuration as number).toBeGreaterThanOrEqual(65)
+    expect(snap.lastTtftDuration as number).toBeGreaterThanOrEqual(12)
+  })
+
+  test('does not let child subagent tool calls wake parent modelPhaseStart or pollute parent TTFT during waiting_subagent', async () => {
+    let onMessage: ((method: string, params: Record<string, unknown>, id?: number | string) => void) | undefined
+
+    const fakeAcp = {
+      sessionId: 'native-ttft-subagent-1',
+      modelId: 'gemini-4-neon',
+      supportsImages: true,
+      isOpen: true,
+      initialAvailableCommands: [],
+      launchedWithBypassPermissions: false,
+      permissionMode: 'default' as const,
+      drained: Promise.resolve(),
+      set onMessage(fn: ((method: string, params: Record<string, unknown>, id?: number | string) => void) | undefined) {
+        onMessage = fn
+      },
+      get onMessage() {
+        return onMessage
+      },
+      async prompt() {
+        // Parent step 1: ~25ms prefill -> thought -> invoke_subagent completes (launches async child)
+        await new Promise(resolve => setTimeout(resolve, 25))
+        onMessage?.('session/update', {
+          sessionId: 'native-ttft-subagent-1',
+          update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Delegating...' } },
+        })
+        onMessage?.('session/update', {
+          sessionId: 'native-ttft-subagent-1',
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'call_sub_invoke',
+            name: 'invoke_subagent',
+            status: 'in_progress',
+            rawInput: { TypeName: 'research', Role: 'Researcher', Prompt: 'Inspect' },
+            title: 'Researcher',
+          },
+        })
+        onMessage?.('session/update', {
+          sessionId: 'native-ttft-subagent-1',
+          update: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'call_sub_invoke',
+            status: 'completed',
+            rawOutput: { conversationId: 'child-conv-1' },
+          },
+        })
+        // Parent goes idle waiting for subagent (> subagentWaitFlushMs = 30ms)
+        await new Promise(resolve => setTimeout(resolve, 50))
+        // Child subagent runs a tool call (<childId>:<toolId>) while parent is still asleep
+        onMessage?.('session/update', {
+          sessionId: 'native-ttft-subagent-1',
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'child-conv-1:call_c1',
+            name: 'read_file',
+            status: 'in_progress',
+            rawInput: { Path: '/tmp/x.ts' },
+            title: 'Read x.ts',
+          },
+        })
+        await new Promise(resolve => setTimeout(resolve, 20))
+        onMessage?.('session/update', {
+          sessionId: 'native-ttft-subagent-1',
+          update: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'child-conv-1:call_c1',
+            status: 'completed',
+            rawOutput: { content: 'ok' },
+          },
+        })
+        // Child continues background reasoning for ~90ms before waking parent
+        await new Promise(resolve => setTimeout(resolve, 90))
+        onMessage?.('session/update', {
+          sessionId: 'native-ttft-subagent-1',
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Done.' } },
+        })
+        return { stopReason: 'end_turn', usage: { inputTokens: 300, outputTokens: 120 } }
+      },
+      reply: () => true,
+      cancel: () => true,
+      end: () => {},
+      close: () => {},
+    }
+
+    const conv = new AntigravityConversation(
+      fakeAcp as unknown as ConstructorParameters<typeof AntigravityConversation>[0],
+      () => {},
+      async () => {},
+      { subagentPollIntervalMs: 15, subagentWaitFlushMs: 30 },
+    )
+
+    expect(conv.send([{ type: 'text', text: 'Delegate to subagent' }], 'u-subagent-ttft-1')).toBe(true)
+    await conv.pendingTurnCompletion
+
+    const snap = conv.getSessionUsageSnapshot() as Record<string, unknown>
+    // Only parent step 1 (~25ms) should be sampled; the child's 90ms background work must NOT
+    // be recorded as a second parent TTFT.
+    expect(snap.totalTtftCount).toBe(1)
+    expect(snap.totalTtftDuration as number).toBeGreaterThanOrEqual(15)
+    expect(snap.totalTtftDuration as number).toBeLessThan(80)
   })
 
   test('context breakdown splits System & tools, MCP tools (Computer Use), and Messages using turn-1 baseline and read-only disk fallback for resumed sessions', async () => {
@@ -5483,6 +5759,13 @@ describe('Antigravity ACP server core & integration', () => {
       )
       expect(initialSparseEdit).toBeDefined()
 
+      // Stream a text chunk right before sparse Edit completes to verify flushChunk
+      // runs BEFORE the enriched tool_use (preventing duplicate text broadcast in ws/handler.ts).
+      onMessage?.('session/update', {
+        sessionId: 'native-incremental-1',
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '准备应用修改…' } },
+      })
+
       // Late completion arrives for sparse Edit -> persists enriched Edit with the SAME UUID
       onMessage?.('session/update', {
         sessionId: 'native-incremental-1',
@@ -5504,6 +5787,26 @@ describe('Antigravity ACP server core & integration', () => {
       )
       expect(editEntries.length).toBeGreaterThanOrEqual(2)
       expect(editEntries.at(-1)?.uuid).toBe(initialSparseEdit!.uuid)
+      // Live WS consumers must receive the flushed text BEFORE the enriched Edit tool_use
+      // so ws/handler.ts does not clear `unidentifiedStreamScopes` prematurely and duplicate text.
+      const flushedTextIdx = emitted.findLastIndex(e =>
+        e.type === 'assistant' &&
+        Array.isArray((e.message as { content?: unknown[] })?.content) &&
+        (e.message as { content: Array<Record<string, unknown>> }).content[0]?.text === '准备应用修改…',
+      )
+      const liveEnrichedEditIdx = emitted.findLastIndex(e =>
+        e.type === 'assistant' &&
+        Array.isArray((e.message as { content?: unknown[] })?.content) &&
+        (e.message as { content: Array<Record<string, unknown>> }).content[0]?.id === 'call_sparse_edit',
+      )
+      expect(flushedTextIdx).toBeGreaterThanOrEqual(0)
+      expect(liveEnrichedEditIdx).toBeGreaterThan(flushedTextIdx)
+      const liveEnrichedEdit = emitted[liveEnrichedEditIdx]
+      expect((liveEnrichedEdit?.message as { content: Array<{ input?: Record<string, unknown> }> })?.content[0]?.input).toMatchObject({
+        file_path: '/repo/app.ts',
+        old_string: 'old()',
+        new_string: 'new()',
+      })
 
       // 3. Streaming text that pauses > chunkIdleFlushMs persists a cumulative checkpoint
       //    under a stable UUID without emitting content_block_stop, then merges cleanly when resumed.
@@ -5544,11 +5847,9 @@ describe('Antigravity ACP server core & integration', () => {
         Array.isArray(m.content) &&
         m.content.some(b => typeof b === 'object' && b !== null && (b as Record<string, unknown>).type === 'text'),
       )
-      expect(assistantTextMsgs).toHaveLength(1)
-      expect((assistantTextMsgs[0]!.content as Array<Record<string, unknown>>)[0]).toMatchObject({
-        type: 'text',
-        text: 'Part 1\n```ts\nconst x = 1\n```',
-      })
+      expect(
+        assistantTextMsgs.map(m => (m.content as Array<{ text?: string }>)[0]?.text),
+      ).toEqual(['准备应用修改…', 'Part 1\n```ts\nconst x = 1\n```'])
       const editHistoryMsgs = history.messages.filter(m =>
         m.type === 'tool_use' &&
         Array.isArray(m.content) &&

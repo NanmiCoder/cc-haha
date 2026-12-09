@@ -50,6 +50,9 @@ import {
 } from '../analytics/index.js'
 import { fetchClaudeAIMcpConfigsIfEligible } from './claudeai.js'
 import { expandEnvVarsInString } from './envExpansion.js'
+import { buildMcpToolName } from './mcpStringUtils.js'
+import { listCustomConnectors } from '../connectors/customRegistry.js'
+import { getClaudeConfigHomeDir } from '../../utils/envUtils.js'
 import {
   type ConfigScope,
   type McpHTTPServerConfig,
@@ -726,6 +729,7 @@ function expandEnvVars(config: McpServerConfig): {
         env: stdioConfig.env
           ? mapValues(stdioConfig.env, expandString)
           : undefined,
+        ...(stdioConfig.cwd ? { cwd: expandString(stdioConfig.cwd) } : {}),
       }
       break
     }
@@ -1890,4 +1894,171 @@ export function setMcpServerEnabled(name: string, enabled: boolean): void {
       enabled,
     })
   }
+}
+
+/**
+ * Build the canonical MCP tool name (`mcp__<server>__<tool>`) for a tool
+ * disabled on a connector. Preserves already-qualified `mcp__` names.
+ */
+export function buildConnectorDisallowedToolName(
+  serverName: string,
+  toolName: string,
+): string {
+  const trimmed = toolName.trim()
+  if (trimmed.startsWith('mcp__')) {
+    return trimmed
+  }
+  return buildMcpToolName(serverName, trimmed)
+}
+
+function readBuiltinConnectorDisabledTools(
+  connectorsDir: string,
+  customIds: ReadonlySet<string>,
+): Record<string, string[]> {
+  const statePath = join(connectorsDir, 'state.json')
+  let raw: string
+  try {
+    raw = getFsImplementation().readFileSync(statePath, { encoding: 'utf8' })
+  } catch {
+    return {}
+  }
+  const parsed = safeParseJSONWithoutCache(raw)
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return {}
+  }
+  const connectors = (parsed as { connectors?: unknown }).connectors
+  if (!connectors || typeof connectors !== 'object' || Array.isArray(connectors)) {
+    return {}
+  }
+  const result: Record<string, string[]> = {}
+  for (const [id, entry] of Object.entries(connectors as Record<string, unknown>)) {
+    if (customIds.has(id)) continue
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+    const disabled = (entry as { disabledTools?: unknown }).disabledTools
+    if (!Array.isArray(disabled)) continue
+    const names = disabled.filter(
+      (item): item is string => typeof item === 'string' && item.trim().length > 0,
+    )
+    if (names.length > 0) {
+      result[`plugin:office-${id}:service`] = names
+    }
+  }
+  return result
+}
+
+/**
+ * Collect fully-qualified MCP tool names (`mcp__<server>__<tool>`) that are
+ * disabled on custom connectors (`custom.json`), built-in connectors
+ * (`state.json`), and any caller-supplied `serverDisabledTools` overrides.
+ * Suitable for passing to session `--disallowedTools` or filtering tool lists.
+ */
+export function getConnectorDisabledMcpToolNames(options?: {
+  connectorsDir?: string
+  serverDisabledTools?: Record<string, readonly string[]>
+}): string[] {
+  const connectorsDir =
+    options?.connectorsDir ?? join(getClaudeConfigHomeDir(), 'connectors')
+  const disabled = new Set<string>()
+  const customIds = new Set<string>()
+
+  try {
+    for (const record of listCustomConnectors(connectorsDir)) {
+      customIds.add(record.id)
+      if (!record.disabledTools || record.disabledTools.length === 0) continue
+      const serverName = `plugin:${record.id}:service`
+      for (const toolName of record.disabledTools) {
+        if (!toolName.trim()) continue
+        disabled.add(buildConnectorDisallowedToolName(serverName, toolName))
+      }
+    }
+  } catch {
+    // Missing or unreadable custom registry should not break MCP loading
+  }
+
+  const builtinDisabled = readBuiltinConnectorDisabledTools(
+    connectorsDir,
+    customIds,
+  )
+  for (const [serverName, toolNames] of Object.entries(builtinDisabled)) {
+    for (const toolName of toolNames) {
+      disabled.add(buildConnectorDisallowedToolName(serverName, toolName))
+    }
+  }
+
+  if (options?.serverDisabledTools) {
+    for (const [serverName, toolNames] of Object.entries(
+      options.serverDisabledTools,
+    )) {
+      for (const toolName of toolNames) {
+        if (!toolName.trim()) continue
+        disabled.add(buildConnectorDisallowedToolName(serverName, toolName))
+      }
+    }
+  }
+
+  return [...disabled].sort()
+}
+
+export type FilterableMcpTool = {
+  name: string
+  mcpInfo?: {
+    serverName: string
+    toolName: string
+  }
+}
+
+/**
+ * Check whether an MCP tool is disabled by connector per-tool settings.
+ */
+export function isMcpToolDisabledByConnectors(
+  tool: FilterableMcpTool,
+  disabledToolNames?: readonly string[],
+): boolean {
+  const list = disabledToolNames ?? getConnectorDisabledMcpToolNames()
+  if (list.length === 0) return false
+  const disabledSet = new Set(list)
+  if (disabledSet.has(tool.name)) return true
+  if (tool.mcpInfo) {
+    const qualified = buildConnectorDisallowedToolName(
+      tool.mcpInfo.serverName,
+      tool.mcpInfo.toolName,
+    )
+    if (disabledSet.has(qualified)) return true
+  }
+  return false
+}
+
+/**
+ * Filter a list of MCP tools, removing any tool disabled via connector settings.
+ */
+export function filterMcpToolsByDisabledConnectors<
+  T extends FilterableMcpTool,
+>(
+  tools: readonly T[],
+  options?: {
+    connectorsDir?: string
+    disabledToolNames?: readonly string[]
+    serverDisabledTools?: Record<string, readonly string[]>
+  },
+): T[] {
+  const disabledList =
+    options?.disabledToolNames ??
+    getConnectorDisabledMcpToolNames({
+      connectorsDir: options?.connectorsDir,
+      serverDisabledTools: options?.serverDisabledTools,
+    })
+  if (disabledList.length === 0) return tools as T[]
+  const disabledSet = new Set(disabledList)
+  const filtered = tools.filter(tool => {
+    if (disabledSet.has(tool.name)) return false
+    if (tool.mcpInfo) {
+      const qualified = buildConnectorDisallowedToolName(
+        tool.mcpInfo.serverName,
+        tool.mcpInfo.toolName,
+      )
+      if (disabledSet.has(qualified)) return false
+    }
+    return true
+  })
+  return filtered.length === tools.length ? (tools as T[]) : filtered
 }

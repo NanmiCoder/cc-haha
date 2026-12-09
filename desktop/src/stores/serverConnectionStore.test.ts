@@ -262,8 +262,34 @@ describe('useServerConnectionStore & remote workspace isolation', () => {
       },
     }
 
+    const { useGitPrStatusStore } = await import('./gitPrStatusStore')
+    useGitPrStatusStore.setState({
+      statusesBySessionId: {
+        'remote-sess-1': {
+          sessionId: 'remote-sess-1',
+          workDir: '/remote/repo',
+          isGitRepo: true,
+          branch: 'feat/remote',
+          defaultBranch: 'main',
+          isDefaultBranch: false,
+          isDetachedHead: false,
+          headSha: 'abc',
+          dirtyFiles: 0,
+          ahead: 0,
+          behind: 0,
+          mergedLocally: false,
+          repoFullName: 'org/repo',
+          state: 'pr_merged',
+          pr: null,
+          updatedAt: 1_000,
+          ghAvailable: true,
+        },
+      },
+    })
+
     const switched = await useServerConnectionStore.getState().requestSwitchProfile('local')
     expect(switched).toBe(true)
+    expect(useGitPrStatusStore.getState().statusesBySessionId).toEqual({})
     const savedRemoteTabs = JSON.parse(window.localStorage.getItem(SERVER_PROFILE_TABS_STORAGE_KEY)!)
     expect(savedRemoteTabs['srv-lan'].openTabs).toEqual([
       { sessionId: 'remote-sess-1', title: 'Remote task', type: 'session' },

@@ -942,6 +942,48 @@ export async function handleComputerUseApi(
     return Response.json(result)
   }
 
+  if (action === 'focus-app' && req.method === 'POST') {
+    if (process.platform !== 'darwin') {
+      return Response.json(
+        { error: 'UNSUPPORTED_PLATFORM', message: 'Focus app is only supported on macOS' },
+        { status: 400 },
+      )
+    }
+    let body: unknown
+    try {
+      body = await req.json()
+    } catch {
+      return Response.json(
+        { error: 'INVALID_FOCUS_APP_REQUEST', message: 'Invalid focus app request' },
+        { status: 400 },
+      )
+    }
+    const bundleId = isPlainObject(body) && typeof body.bundleId === 'string'
+      ? body.bundleId.trim()
+      : ''
+    if (!bundleId || !/^[A-Za-z0-9._-]{1,200}$/.test(bundleId)) {
+      return Response.json(
+        { error: 'INVALID_BUNDLE_ID', message: 'Valid bundleId is required' },
+        { status: 400 },
+      )
+    }
+    const stored = await loadStoredComputerUseConfigResult()
+    if (stored.error || !stored.config.enabled) {
+      return Response.json(
+        { error: 'COMPUTER_USE_DISABLED', message: 'Computer Use is not enabled' },
+        { status: 403 },
+      )
+    }
+    const result = await runCommand('/usr/bin/open', ['-b', bundleId])
+    if (!result.ok) {
+      return Response.json(
+        { error: 'FOCUS_APP_FAILED', message: result.stderr || 'Could not focus application' },
+        { status: 500 },
+      )
+    }
+    return Response.json({ ok: true })
+  }
+
   if (action === 'request-access' && req.method === 'POST') {
     return Response.json(
       {

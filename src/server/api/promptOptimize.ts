@@ -5,6 +5,8 @@ import { conversationService } from '../services/conversationService.js'
 import { sessionService } from '../services/sessionService.js'
 import { ProviderService } from '../services/providerService.js'
 import { resolveClaudeOfficialRuntimeModel } from '../services/claudeOfficialRuntime.js'
+import { ANTIGRAVITY_PROVIDER_ID } from '../services/antigravityAcp.js'
+import { antigravityAuxSessionManager } from '../services/antigravityAuxSession.js'
 import {
   deleteSideChat,
   registerSideChat,
@@ -12,6 +14,7 @@ import {
   type SideChat,
 } from '../services/sideChatRegistry.js'
 import {
+  buildDraftPromptOptimizeSystemPrompt,
   DraftPromptOptimizeService,
   draftPromptOptimizeInputSchema,
   PromptOptimizeService,
@@ -128,10 +131,74 @@ async function runEphemeralClaudeOfficialPromptOptimize(options: {
   }
 }
 
+function assertAntigravityHistoryAllowed(): void {
+  if (!sessionService.shouldPersistSession()) {
+    throw new ApiError(
+      409,
+      'Antigravity CLI keeps its own history and is unavailable when session history is disabled.',
+      'ANTIGRAVITY_UNSUPPORTED',
+    )
+  }
+}
+
+async function isAntigravitySession(sessionId: string): Promise<boolean> {
+  if (conversationService.getSessionRuntimeSelection(sessionId)?.providerId === ANTIGRAVITY_PROVIDER_ID) {
+    return true
+  }
+  const launchInfo = await sessionService.getSessionLaunchInfo(sessionId)
+  return launchInfo?.runtimeProviderId === ANTIGRAVITY_PROVIDER_ID
+}
+
+async function runAntigravitySessionPromptOptimize(options: {
+  sessionId: string
+  requestId: string
+  prompt: string
+  signal: AbortSignal
+  timeoutMs: number
+}): Promise<string> {
+  assertAntigravityHistoryAllowed()
+  const launchInfo = await sessionService.getSessionLaunchInfo(options.sessionId)
+  const liveSelection = conversationService.getSessionRuntimeSelection(options.sessionId)
+  const liveWorkDir = conversationService.getSessionWorkDir(options.sessionId)
+  const workDir = resolveEffectiveDraftWorkDir(liveWorkDir ?? launchInfo?.workDir)
+  const modelId = liveSelection?.modelId ?? launchInfo?.runtimeModelId
+  const result = await antigravityAuxSessionManager.optimizeSessionPrompt({
+    sessionId: options.sessionId,
+    workDir,
+    ...(launchInfo?.filePath ? { transcriptPath: launchInfo.filePath } : {}),
+    ...(modelId ? { modelId } : {}),
+    prompt: options.prompt,
+    signal: options.signal,
+  })
+  return result.optimizedPrompt
+}
+
+async function runAntigravityDraftPromptOptimize(options: {
+  requestId: string
+  prompt: string
+  workDir?: string
+  modelId?: string
+  signal: AbortSignal
+  timeoutMs: number
+}): Promise<string> {
+  assertAntigravityHistoryAllowed()
+  const effectiveWorkDir = resolveEffectiveDraftWorkDir(options.workDir)
+  const result = await antigravityAuxSessionManager.optimizeDraftPrompt({
+    workDir: effectiveWorkDir,
+    ...(options.modelId ? { modelId: options.modelId } : {}),
+    systemPrompt: buildDraftPromptOptimizeSystemPrompt(options.workDir),
+    prompt: options.prompt,
+    signal: options.signal,
+  })
+  return result.optimizedPrompt
+}
+
 const service = new PromptOptimizeService({
   ensure: ensureCliSessionStartedForControl,
   control: (id, request, timeout, signal) =>
     conversationService.requestControl(id, request, timeout, signal),
+  isAntigravitySession,
+  runAntigravity: runAntigravitySessionPromptOptimize,
 })
 
 const draftService = new DraftPromptOptimizeService({
@@ -139,6 +206,7 @@ const draftService = new DraftPromptOptimizeService({
     resolveAndRunDraftPromptOptimize(input, url, signal, timeoutMs, {
       providerLookup: new ProviderService(),
       runClaudeOfficial: runEphemeralClaudeOfficialPromptOptimize,
+      runAntigravity: runAntigravityDraftPromptOptimize,
     }),
 })
 

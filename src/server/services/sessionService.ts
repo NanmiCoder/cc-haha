@@ -111,7 +111,9 @@ import {
   type ProjectHistoryOptions,
   type ProjectHistoryPage,
   type ProjectHistoryRow,
+  type ProjectPreviewOptions,
   type ProjectSessionPreviews,
+  type RecentHistoryOptions,
 } from './projectSessionHistory.js'
 
 // ============================================================================
@@ -441,6 +443,8 @@ export type TranscriptUsageSnapshot = {
   totalAPIDuration: number
   totalDecodeDuration: number
   totalTtftDuration: number
+  totalTtftCount: number
+  lastTtftDuration: number | null
   totalDuration: number
   totalLinesAdded: number
   totalLinesRemoved: number
@@ -3913,6 +3917,8 @@ export class SessionService {
           // them from, so callers must treat 0 as "unknown" rather than "instant".
           totalDecodeDuration: 0,
           totalTtftDuration: 0,
+          totalTtftCount: 0,
+          lastTtftDuration: null,
           totalDuration:
             firstUsageAt !== null && lastUsageAt !== null
               ? Math.max(0, lastUsageAt - firstUsageAt)
@@ -3977,6 +3983,8 @@ export class SessionService {
           totalAPIDuration: 0,
           totalDecodeDuration: 0,
           totalTtftDuration: 0,
+          totalTtftCount: 0,
+          lastTtftDuration: null,
           totalDuration: totals.totalDuration,
           totalLinesAdded: 0,
           totalLinesRemoved: 0,
@@ -4030,9 +4038,14 @@ export class SessionService {
     return this.projectHistory.list(options)
   }
 
+  /** Browse sessions across all projects in reverse-chronological pages. */
+  listRecentHistory(options?: RecentHistoryOptions): Promise<ProjectHistoryPage> {
+    return this.projectHistory.listRecent(options)
+  }
+
   /** Load the newest few sessions for every logical project in one request. */
-  listProjectPreviews(perProjectLimit?: number): Promise<ProjectSessionPreviews> {
-    return this.projectHistory.listPreviews(perProjectLimit)
+  listProjectPreviews(perProjectLimit?: number, options?: ProjectPreviewOptions): Promise<ProjectSessionPreviews> {
+    return this.projectHistory.listPreviews(perProjectLimit, options)
   }
 
   private projectHistoryRevision(): string {

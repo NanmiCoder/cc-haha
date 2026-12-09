@@ -100,8 +100,9 @@ export function Dropdown<T extends string>({
     setActiveIndex(-1)
     // Return focus to the trigger. Of the 28 hand-rolled dropdowns, exactly one
     // did this; everywhere else closing a menu dropped the keyboard user back
-    // at the top of the document.
-    triggerRef.current?.focus()
+    // at the top of the document. `preventScroll` keeps a trigger near the edge
+    // of a scrollable modal from jumping the viewport.
+    triggerRef.current?.focus({ preventScroll: true })
   }, [])
 
   useDismissable({
@@ -120,7 +121,7 @@ export function Dropdown<T extends string>({
     if (!open) return
     const selected = items.findIndex((item) => item.value === value)
     setActiveIndex(selected >= 0 ? selected : 0)
-    listRef.current?.focus()
+    listRef.current?.focus({ preventScroll: true })
     // Only on open: re-running on every `items` identity change would steal
     // focus back from a user who tabbed away.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -141,10 +142,17 @@ export function Dropdown<T extends string>({
 
   useEffect(() => {
     if (!open || activeIndex < 0) return
-    const options = listRef.current?.querySelectorAll<HTMLElement>('[role="option"]')
-    // Optional call: scrollIntoView's options argument is not universally
-    // supported, and jsdom omits the method entirely.
-    options?.[activeIndex]?.scrollIntoView?.({ block: 'nearest' })
+    const list = listRef.current
+    if (!list || list.scrollHeight <= list.clientHeight) return
+    const options = list.querySelectorAll<HTMLElement>('[role="option"]')
+    const option = options[activeIndex]
+    if (!option) return
+    // Scroll only the listbox itself: `scrollIntoView()` can also nudge an
+    // outer modal's scroll container, which then dismisses a portaled menu.
+    const top = option.offsetTop
+    const bottom = top + option.offsetHeight
+    if (top < list.scrollTop) list.scrollTop = top
+    else if (bottom > list.scrollTop + list.clientHeight) list.scrollTop = bottom - list.clientHeight
   }, [open, activeIndex])
 
   const step = (delta: number) => {

@@ -5,7 +5,9 @@ import {
   getDocsUrl,
   getServerDocsUrl,
   openExternalDocsUrl,
+  openExternalHttpUrl,
   openServerDocs,
+  sanitizeExternalHttpUrl,
 } from './docsLinks'
 import { browserHost } from '@/lib/desktopHost/browserHost'
 import type { DesktopHost } from '@/lib/desktopHost/types'
@@ -76,5 +78,33 @@ describe('docsLinks', () => {
     const windowOpen = vi.spyOn(window, 'open').mockImplementation(() => null)
     await openExternalDocsUrl('https://cchaha.ai/en/server')
     expect(windowOpen).toHaveBeenCalledWith('https://cchaha.ai/en/server', '_blank', 'noopener,noreferrer')
+  })
+
+  it('rejects non-http(s) URLs in sanitizeExternalHttpUrl and openExternalHttpUrl without invoking shell or window.open', async () => {
+    const shellOpen = vi.fn().mockResolvedValue(undefined)
+    const windowOpen = vi.spyOn(window, 'open').mockImplementation(() => null)
+    window.desktopHost = {
+      ...browserHost,
+      shell: {
+        ...browserHost.shell,
+        open: shellOpen,
+      },
+    }
+
+    expect(sanitizeExternalHttpUrl('javascript:alert(1)')).toBeNull()
+    expect(sanitizeExternalHttpUrl('mailto:user@example.com')).toBeNull()
+    expect(sanitizeExternalHttpUrl('vscode://file/etc/passwd')).toBeNull()
+    expect(sanitizeExternalHttpUrl('/api/sessions')).toBeNull()
+    expect(sanitizeExternalHttpUrl('https://github.com/org/repo/runs/1')).toBe('https://github.com/org/repo/runs/1')
+
+    await openExternalHttpUrl('javascript:alert(1)')
+    await openExternalHttpUrl('mailto:user@example.com')
+    await openExternalHttpUrl('vscode://evil/open')
+    await openExternalDocsUrl('file:///etc/passwd')
+    expect(shellOpen).not.toHaveBeenCalled()
+    expect(windowOpen).not.toHaveBeenCalled()
+
+    await openExternalHttpUrl('https://github.com/org/repo/pull/1')
+    expect(shellOpen).toHaveBeenCalledWith('https://github.com/org/repo/pull/1')
   })
 })
