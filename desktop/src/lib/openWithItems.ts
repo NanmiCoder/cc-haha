@@ -1,3 +1,4 @@
+import { copyTextToClipboard } from './clipboard'
 import { isEditorOpenableFile, isWorkspaceDocumentFile } from './fileCapabilities'
 import type { OpenTarget } from '../stores/openTargetStore'
 
@@ -64,7 +65,8 @@ export type OpenWithDeps = {
   openSystem: (urlOrPath: string) => void
   openWorkspacePreview: (relPath: string) => void
   openTarget: (targetId: string, absolutePath: string) => void
-  /** Omit to leave the copy entries out (a URL context has nothing to copy). */
+  copyLink?: (href: string) => void
+  /** Omit to leave the file copy entries out. */
   copyPath?: (absolutePath: string) => void
   copyFileContent?: (path: string) => void
   /**
@@ -77,7 +79,7 @@ export type OpenWithDeps = {
 }
 
 export type OpenWithContext =
-  | { kind: 'url'; url: string }
+  | { kind: 'url'; url: string; href: string }
   | { kind: 'file'; absolutePath: string; relPath?: string; previewable?: boolean; inAppBrowserUrl?: string }
 
 /**
@@ -117,6 +119,8 @@ export function buildOpenWithItems(ctx: OpenWithContext, targets: OpenTarget[], 
   if (ctx.kind === 'url') {
     items.push({ id: 'in-app', label: deps.t('openWith.inAppBrowser'), icon: 'in-app-browser', onSelect: () => deps.openInAppBrowser(ctx.url) })
     items.push({ id: 'system', label: deps.t('openWith.systemBrowser'), icon: 'system', onSelect: () => deps.openSystem(ctx.url) })
+    const copyLink = deps.copyLink ?? copyTextToClipboard
+    pushGroup(items, [{ id: 'copy-link', label: deps.t('openWith.copyLink'), icon: 'copy', onSelect: () => { void copyLink(ctx.href) } }])
     return items
   }
 

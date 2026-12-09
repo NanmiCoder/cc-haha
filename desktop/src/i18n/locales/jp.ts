@@ -1007,6 +1007,7 @@ export const jp: Record<TranslationKey, string> = {
   'openWith.revealIn.win32': 'エクスプローラーで表示',
   'openWith.revealIn.linux': 'ファイルマネージャーで表示',
   'openWith.revealIn.default': 'ファイルマネージャーで表示',
+  'openWith.copyLink': 'リンクをコピー',
   'openWith.copyPath': 'パスをコピー',
   'openWith.copyFileContent': 'ファイル内容をコピー',
   'openWith.fileType.document': 'ドキュメント',

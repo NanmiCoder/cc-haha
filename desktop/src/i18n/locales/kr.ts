@@ -1009,6 +1009,7 @@ export const kr: Record<TranslationKey, string> = {
   'openWith.revealIn.win32': '파일 탐색기에서 표시',
   'openWith.revealIn.linux': '파일 관리자에서 표시',
   'openWith.revealIn.default': '파일 관리자에서 표시',
+  'openWith.copyLink': '링크 복사',
   'openWith.copyPath': '경로 복사',
   'openWith.copyFileContent': '파일 내용 복사',
   'openWith.fileType.document': '문서',

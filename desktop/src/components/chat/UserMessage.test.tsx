@@ -5,6 +5,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 const openPreviewLink = vi.hoisted(() => vi.fn(() => true))
 vi.mock('../../lib/openPreviewLink', () => ({ openPreviewLink }))
 
+const copyTextToClipboard = vi.hoisted(() => vi.fn().mockResolvedValue(true))
+vi.mock('@/lib/clipboard', () => ({ copyTextToClipboard }))
+
 import { UserMessage, type UserMessageEditAction } from './UserMessage'
 import { withAgentTeamRequest } from '../../lib/agentTeamRequest'
 import { withBrowserUseRequest } from '../../lib/browserUseRequest'
@@ -165,6 +168,36 @@ describe('UserMessage bare-URL linkify', () => {
 
     fireEvent.click(screen.getByRole('link', { name: 'http://localhost:3000' }))
     expect(openPreviewLink).toHaveBeenCalledWith('http://localhost:3000', 's1')
+  })
+
+  it.each([
+    ['https://example.com:443/page?q=a%2Fb#heading', false],
+    ['http://localhost:3000?mode=preview#result', false],
+    ['http://localhost:3000/app#result', true],
+  ])('copies the exact user-message href %s (Markdown: %s)', async (href, renderMarkdown) => {
+    useSettingsStore.setState({ locale: 'en' })
+    copyTextToClipboard.mockClear()
+    const content = renderMarkdown ? `[Preview](${href})` : `Open ${href}`
+    render(<UserMessage sessionId="s1" content={content} renderMarkdown={renderMarkdown} />)
+    const link = screen.getByRole('link', { name: renderMarkdown ? 'Preview' : href })
+    expect(link.getAttribute('href')).toBe(href)
+    expect(fireEvent.contextMenu(link)).toBe(false)
+
+    const copy = await screen.findByRole('menuitem', { name: 'Copy link' })
+    expect(screen.getAllByRole('menuitem').map((item) => item.textContent)).toEqual([
+      'In-app browser', 'System browser', 'Copy link',
+    ])
+    expect(screen.getByRole('separator')).toBeTruthy()
+    fireEvent.click(copy)
+    expect(copyTextToClipboard).toHaveBeenCalledExactlyOnceWith(href)
+    expect(openPreviewLink).not.toHaveBeenCalled()
+    expect(screen.queryByRole('menu')).toBeNull()
+  })
+
+  it('leaves the native context menu alone on plain text', () => {
+    const { container } = render(<UserMessage sessionId="s1" content="Just a prompt" />)
+    expect(fireEvent.contextMenu(bubbleOf(container))).toBe(true)
+    expect(screen.queryByRole('menu')).toBeNull()
   })
 
   it('falls back to the anchor default when there is no session', () => {

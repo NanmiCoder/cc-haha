@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { buildOpenWithItems, describeFileType, isPreviewableChangedFile, type OpenWithContext, type OpenWithDeps } from './openWithItems'
 import type { OpenTarget } from '../stores/openTargetStore'
+import * as clipboard from './clipboard'
 
 // ──────────────────────────────────────────────────────────────────────────────
 // describeFileType tests
@@ -120,28 +121,45 @@ const appTarget: OpenTarget = { id: 'application:pages', kind: 'application', la
 const systemTarget: OpenTarget = { id: 'system-default', kind: 'system_default', label: 'System default', icon: 'system', platform: 'darwin' }
 
 describe('buildOpenWithItems – url context', () => {
-  it('returns exactly [in-app, system] for a url context', () => {
-    const deps = makeDeps()
-    const ctx: OpenWithContext = { kind: 'url', url: 'https://example.com' }
+  const ctx: OpenWithContext = { kind: 'url', url: 'https://example.com/', href: 'https://example.com' }
+
+  it('puts Copy link in its own group and copies the original href', () => {
+    const copyLink = vi.fn()
+    const deps = makeDeps({ copyLink })
     const items = buildOpenWithItems(ctx, [], deps)
-    expect(items.map((i) => i.id)).toEqual(['in-app', 'system'])
+    expect(items.map((item) => item.id)).toEqual(['in-app', 'system', 'copy-link'])
+    expect(items.filter((item) => item.separatorBefore).map((item) => item.id)).toEqual(['copy-link'])
+    expect(items[2]).toMatchObject({ label: 'openWith.copyLink', icon: 'copy' })
+    items[2]!.onSelect()
+    expect(copyLink).toHaveBeenCalledWith(ctx.href)
+    expect(deps.openInAppBrowser).not.toHaveBeenCalled()
+    expect(deps.openSystem).not.toHaveBeenCalled()
+  })
+
+  it('uses the clipboard helper when no copy callback is supplied', () => {
+    const copy = vi.spyOn(clipboard, 'copyTextToClipboard').mockResolvedValue(true)
+    try {
+      const items = buildOpenWithItems(ctx, [], makeDeps())
+      items.find((item) => item.id === 'copy-link')!.onSelect()
+      expect(copy).toHaveBeenCalledWith(ctx.href)
+    } finally {
+      copy.mockRestore()
+    }
   })
 
   it('in-app calls openInAppBrowser with url', () => {
     const deps = makeDeps()
-    const ctx: OpenWithContext = { kind: 'url', url: 'https://example.com' }
     const items = buildOpenWithItems(ctx, [], deps)
     items[0]!.onSelect()
-    expect(deps.openInAppBrowser).toHaveBeenCalledWith('https://example.com')
+    expect(deps.openInAppBrowser).toHaveBeenCalledWith(ctx.url)
     expect(deps.openSystem).not.toHaveBeenCalled()
   })
 
   it('system calls openSystem with url', () => {
     const deps = makeDeps()
-    const ctx: OpenWithContext = { kind: 'url', url: 'https://example.com' }
     const items = buildOpenWithItems(ctx, [], deps)
     items[1]!.onSelect()
-    expect(deps.openSystem).toHaveBeenCalledWith('https://example.com')
+    expect(deps.openSystem).toHaveBeenCalledWith(ctx.url)
     expect(deps.openInAppBrowser).not.toHaveBeenCalled()
   })
 })
