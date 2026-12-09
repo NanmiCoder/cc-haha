@@ -1,5 +1,5 @@
 import { useContext, useEffect, useMemo, useState } from 'react'
-import { Image, Keyboard, Modal, Pressable, View } from 'react-native'
+import * as ReactNative from 'react-native'
 import { ApiError, type ToolImageVariant } from '../../core/client'
 import type { ToolImage } from '../../core/types'
 import { Text } from '../Text'
@@ -10,6 +10,8 @@ import type { PreviewImage } from './attachmentPreview'
 import { ChatMediaContext, ToolImageLoaderContext } from './toolImageContext'
 import { basenameOfPath, classifyMarkdownLink, sessionMediaImageUrl } from './markdown'
 import type { NamedToolImage } from './steps'
+
+const { Image, Keyboard, Pressable, View } = ReactNative
 
 const TILE_HEIGHT = 112
 const STRIP_LIMIT = 6
@@ -210,69 +212,73 @@ export function ToolImagePreview({ images, initialIndex, onClose }: { images: Na
   const start = Math.max(0, preview.findIndex((image) => image.attachmentIndex === initialIndex))
   if (preview.length) return <ImagePreview images={preview} initialIndex={start} onClose={onClose} />
   const activeName = images[initialIndex]?.name ?? '图片'
-  return (
-    <Modal visible transparent animationType="fade" onRequestClose={onClose}>
+  const OverlayModal = ReactNative.Modal
+  const dialog = (
+    <View
+      accessibilityViewIsModal
+      style={{
+        flex: 1,
+        backgroundColor: 'rgba(0,0,0,0.72)',
+        alignItems: 'center',
+        justifyContent: 'center',
+        padding: 24,
+      }}
+    >
       <View
-        accessibilityViewIsModal
         style={{
-          flex: 1,
-          backgroundColor: 'rgba(0,0,0,0.72)',
+          width: '100%',
+          maxWidth: 300,
+          borderRadius: radius.card,
+          backgroundColor: colors.cardRaised,
+          padding: 20,
           alignItems: 'center',
-          justifyContent: 'center',
-          padding: 24,
+          gap: 12,
         }}
       >
-        <View
-          style={{
-            width: '100%',
-            maxWidth: 300,
-            borderRadius: radius.card,
-            backgroundColor: colors.cardRaised,
-            padding: 20,
-            alignItems: 'center',
-            gap: 12,
-          }}
-        >
-          {loading && !failed ? (
-            <>
-              <Spinner size={20} thickness={2.5} />
-              <Text numberOfLines={1} style={{ fontSize: 14, color: colors.ink2 }}>
-                {`正在加载 ${activeName}…`}
-              </Text>
-            </>
-          ) : (
-            <>
-              <Icon name="image" size={22} color={colors.ink3} />
-              <Text numberOfLines={2} style={{ fontSize: 14, color: colors.ink, textAlign: 'center' }}>
-                {`无法加载 ${activeName}`}
-              </Text>
-              <View style={{ flexDirection: 'row', gap: 16, marginTop: 4 }}>
-                <Pressable
-                  accessibilityRole="button"
-                  onPress={() => setAttempt((value) => value + 1)}
-                  style={{ paddingHorizontal: 14, paddingVertical: 8, borderRadius: radius.control, backgroundColor: colors.fill }}
-                >
-                  <Text style={{ fontSize: 14, fontWeight: '500', color: colors.ink }}>重试</Text>
-                </Pressable>
-                <Pressable
-                  accessibilityRole="button"
-                  onPress={onClose}
-                  style={{ paddingHorizontal: 14, paddingVertical: 8, borderRadius: radius.control, backgroundColor: colors.fill }}
-                >
-                  <Text style={{ fontSize: 14, color: colors.ink2 }}>关闭</Text>
-                </Pressable>
-              </View>
-            </>
-          )}
-          {loading && !failed ? (
-            <Pressable accessibilityRole="button" onPress={onClose} style={{ paddingVertical: 4, paddingHorizontal: 12 }}>
-              <Text style={{ fontSize: 13.5, color: colors.ink3 }}>取消</Text>
-            </Pressable>
-          ) : null}
-        </View>
+        {loading && !failed ? (
+          <>
+            <Spinner size={20} thickness={2.5} />
+            <Text numberOfLines={1} style={{ fontSize: 14, color: colors.ink2 }}>
+              {`正在加载 ${activeName}…`}
+            </Text>
+          </>
+        ) : (
+          <>
+            <Icon name="image" size={22} color={colors.ink3} />
+            <Text numberOfLines={2} style={{ fontSize: 14, color: colors.ink, textAlign: 'center' }}>
+              {`无法加载 ${activeName}`}
+            </Text>
+            <View style={{ flexDirection: 'row', gap: 16, marginTop: 4 }}>
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => setAttempt((value) => value + 1)}
+                style={{ paddingHorizontal: 14, paddingVertical: 8, borderRadius: radius.control, backgroundColor: colors.fill }}
+              >
+                <Text style={{ fontSize: 14, fontWeight: '500', color: colors.ink }}>重试</Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                onPress={onClose}
+                style={{ paddingHorizontal: 14, paddingVertical: 8, borderRadius: radius.control, backgroundColor: colors.fill }}
+              >
+                <Text style={{ fontSize: 14, color: colors.ink2 }}>关闭</Text>
+              </Pressable>
+            </View>
+          </>
+        )}
+        {loading && !failed ? (
+          <Pressable accessibilityRole="button" onPress={onClose} style={{ paddingVertical: 4, paddingHorizontal: 12 }}>
+            <Text style={{ fontSize: 13.5, color: colors.ink3 }}>取消</Text>
+          </Pressable>
+        ) : null}
       </View>
-    </Modal>
+    </View>
   )
+  return OverlayModal ? (
+    <OverlayModal visible transparent animationType="fade" onRequestClose={onClose}>
+      {dialog}
+    </OverlayModal>
+  ) : dialog
 }
 
 const INLINE_IMAGE_HEIGHT = 200

@@ -1,7 +1,7 @@
 import { serializeComposer, type ComposerReference } from '../../core/composerReferences'
 import { KeyboardViewport } from '../../ui/KeyboardViewport'
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from 'react'
-import { AppState, FlatList, Linking, Platform, View, type NativeScrollEvent } from 'react-native'
+import * as ReactNative from 'react-native'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { router, useFocusEffect, useLocalSearchParams } from 'expo-router'
 import * as Clipboard from 'expo-clipboard'
@@ -122,6 +122,9 @@ import {
 } from '../../ui/chat/session'
 import { showsReconnectBanner, useConnectionNotice } from '../../ui/chat/connectionNotice'
 import { simulatedPhoneChrome } from '../../ui/webChrome'
+
+const { AppState, FlatList, Platform, View } = ReactNative
+type NativeScrollEvent = ReactNative.NativeScrollEvent
 
 type Panel = 'menu' | 'rename' | 'delete' | 'run' | 'stop' | 'select' | 'edit' | 'activity' | 'workflows' | 'context' | null
 type RewindPreview = {
@@ -263,7 +266,7 @@ function ChatSession({
   const transport = useRef<SessionTransport | null>(null)
   // 消息流是倒置列表：offset 0 就是最新处。打开会话、键盘弹起、输入框变高、流式输出变长时
   // 由原生保持在底部，不需要 JS 算位置补滚动（那样会和原生尺寸变化赛跑，滚不到底）。
-  const list = useRef<FlatList<ChatRow>>(null)
+  const list = useRef<ReactNative.FlatList<ChatRow>>(null)
   // 离最新处的距离，以及列表可视高度和内容高度：决定什么时候提前往前翻。
   const scrollMetrics = useRef({ offset: 0 })
   const listSize = useRef({ viewport: 0, content: 0 })
@@ -1454,7 +1457,12 @@ function ChatSession({
     [hostId, id, session?.workDir]
   )
   const openWebUrl = useCallback((url: string) => {
-    void Linking.openURL(url).catch(() => {
+    const linking = ReactNative.Linking
+    if (!linking?.openURL) {
+      showNotice('无法打开此链接。', true)
+      return
+    }
+    void linking.openURL(url).catch(() => {
       showNotice('无法打开此链接。', true)
     })
   }, [])
