@@ -9,7 +9,7 @@ let tmpRoot: string
 let originalFetch: typeof fetch
 
 function makeMockBot() {
-  const fetchMock = mock(async (url: string | URL) => {
+  const fetchMock = mock(async (url: string | URL, _init?: RequestInit) => {
     const u = typeof url === 'string' ? url : url.toString()
     expect(u).toContain('/file/botFAKE_TOKEN/photos/abc.jpg')
     return new Response(Buffer.from('PHOTODATA'), {
@@ -44,6 +44,15 @@ afterEach(async () => {
 })
 
 describe('TelegramMediaService', () => {
+  it('downloadFile gives the fetch a timeout signal so a stalled download cannot hang', async () => {
+    const bot = makeMockBot()
+    const store = new AttachmentStore({ root: tmpRoot, retentionMs: 60_000 })
+    const svc = new TelegramMediaService(bot as any, store)
+    await svc.downloadFile('fid_123', 'sess-1', { fileName: 'abc.jpg', mimeType: 'image/jpeg' })
+    const init = bot.fetchMock.mock.calls[0]![1] as RequestInit | undefined
+    expect(init?.signal).toBeInstanceOf(AbortSignal)
+  })
+
   it('downloadFile fetches the real URL and stores a LocalAttachment', async () => {
     const bot = makeMockBot()
     const store = new AttachmentStore({ root: tmpRoot, retentionMs: 60_000 })
