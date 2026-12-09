@@ -40,6 +40,10 @@ import {
   LOCAL_CAPABILITY_GUARDS,
   type LocalCapabilityGuard,
 } from './ipc/channelWindowGuards'
+import {
+  isServerProfilesSenderAllowed,
+  serverProfilesChannelAccess,
+} from './ipc/serverProfilesChannel'
 import { ElectronServerRuntime } from './services/serverRuntime'
 import {
   ServerProfileManager,
@@ -1207,15 +1211,24 @@ function registerHandler<T>(
     if ((dataMigration?.running || areStorageWritesFrozen()) && !migrationControl && channel !== ELECTRON_IPC_CHANNELS.shellOpenPath) {
       throw new Error('Data migration is in progress')
     }
-    // Profile management edits this machine's saved connections, so it stays
-    // with `mainWindow` rather than following a window's connection. Ticket 05
-    // clears `mainWindow` when the local window is rebound to a remote
-    // environment, which makes this surface unreachable until a local window
-    // exists again — the tray's "Open Local Window" entry always can create one.
-    // Do not widen this gate to remote windows: that would let a remote server's
-    // UI rewrite the local profile list.
-    if (channel.startsWith('desktop:server-profiles:') && (senderWindow !== mainWindow || event.senderFrame !== event.sender.mainFrame)) {
-      throw new Error('Server profile management requires the main desktop window')
+    // Profile management edits this machine's saved connections, so those
+    // channels stay with `mainWindow` rather than following a window's
+    // connection. The read-only state query is the exception: every workspace
+    // window needs the profile list (with token previews only) to render its
+    // switcher, including after ticket 05 clears `mainWindow` on a rebind.
+    // Subframes and auxiliary windows are still rejected for both.
+    const profilesAccess = serverProfilesChannelAccess(channel)
+    if (profilesAccess) {
+      const allowed = isServerProfilesSenderAllowed(profilesAccess, {
+        isMainFrame: event.senderFrame === event.sender.mainFrame,
+        isWorkspaceWindow: workspaceWindowLocatorFor(event) !== null,
+        isMainWindow: Boolean(senderWindow && senderWindow === mainWindow),
+      })
+      if (!allowed) {
+        throw new Error(profilesAccess === 'workspace-read'
+          ? 'Server profile state requires a workspace window frame'
+          : 'Server profile management requires the main desktop window')
+      }
     }
     if (channel.startsWith('desktop:public-access:') && (senderWindow !== mainWindow || event.senderFrame !== event.sender.mainFrame)) {
       throw new Error('Public access management requires the main desktop window')

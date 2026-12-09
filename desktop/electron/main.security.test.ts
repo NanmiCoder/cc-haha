@@ -12,6 +12,10 @@ import {
   type LocalCapabilitySender,
 } from './ipc/channelWindowGuards'
 import {
+  isServerProfilesSenderAllowed,
+  serverProfilesChannelAccess,
+} from './ipc/serverProfilesChannel'
+import {
   configureLocalServerRequestAuth,
   configurePreviewSessionPermissions,
   createPreviewSessionPartition,
@@ -880,15 +884,55 @@ describe('Electron preview security boundary', () => {
     expect(reload).not.toContain('webContents.loadURL')
   })
 
-  it('keeps profile management behind mainWindow and reaches it again through the tray', () => {
-    // Ticket 05 clears `mainWindow` when the local window is rebound to a
-    // remote environment, so this gate is deliberately closed until a local
-    // window exists again. The tray always offers that window; widening the
-    // gate to remote windows would let a remote server edit local profiles.
-    expect(mainSource).toContain("channel.startsWith('desktop:server-profiles:')")
+  it('lets every workspace window read the profile list but keeps mutations on mainWindow', () => {
+    // The list carries only token previews and every window renders a switcher,
+    // so a remote window must be able to read it. Save/delete/switch still edit
+    // this machine and stay behind `mainWindow`.
+    expect(mainSource).toContain('const profilesAccess = serverProfilesChannelAccess(channel)')
+    expect(mainSource).toContain('isServerProfilesSenderAllowed(profilesAccess, {')
     expect(mainSource).toContain('Server profile management requires the main desktop window')
-    expect(mainSource).toContain('Open Local Window')
+    expect(mainSource).toContain('Server profile state requires a workspace window frame')
 
+    expect(serverProfilesChannelAccess(ELECTRON_IPC_CHANNELS.serverProfilesGetState))
+      .toBe('workspace-read')
+    for (const channel of [
+      ELECTRON_IPC_CHANNELS.serverProfilesSave,
+      ELECTRON_IPC_CHANNELS.serverProfilesDelete,
+      ELECTRON_IPC_CHANNELS.serverProfilesTestConnection,
+      ELECTRON_IPC_CHANNELS.serverProfilesClaimPairing,
+      ELECTRON_IPC_CHANNELS.serverProfilesSwitch,
+      ELECTRON_IPC_CHANNELS.serverProfilesStopLocalSidecar,
+    ]) {
+      expect(serverProfilesChannelAccess(channel)).toBe('main-window')
+    }
+    expect(serverProfilesChannelAccess(ELECTRON_IPC_CHANNELS.petsList)).toBeNull()
+
+    const localMainWindow = { isMainFrame: true, isWorkspaceWindow: true, isMainWindow: true }
+    const remoteWorkspace = { isMainFrame: true, isWorkspaceWindow: true, isMainWindow: false }
+    const subframe = { isMainFrame: false, isWorkspaceWindow: true, isMainWindow: false }
+    const auxiliary = { isMainFrame: true, isWorkspaceWindow: false, isMainWindow: false }
+
+    // Any workspace window's main frame may read the list, a remote one included.
+    expect(isServerProfilesSenderAllowed('workspace-read', remoteWorkspace)).toBe(true)
+    expect(isServerProfilesSenderAllowed('workspace-read', localMainWindow)).toBe(true)
+    // Subframes and auxiliary windows (pet/usage) may not.
+    expect(isServerProfilesSenderAllowed('workspace-read', subframe)).toBe(false)
+    expect(isServerProfilesSenderAllowed('workspace-read', auxiliary)).toBe(false)
+
+    // Every mutation stays with the local main window.
+    for (const channel of [
+      ELECTRON_IPC_CHANNELS.serverProfilesSave,
+      ELECTRON_IPC_CHANNELS.serverProfilesDelete,
+      ELECTRON_IPC_CHANNELS.serverProfilesSwitch,
+      ELECTRON_IPC_CHANNELS.serverProfilesStopLocalSidecar,
+    ]) {
+      const access = serverProfilesChannelAccess(channel)!
+      expect(isServerProfilesSenderAllowed(access, remoteWorkspace)).toBe(false)
+      expect(isServerProfilesSenderAllowed(access, localMainWindow)).toBe(true)
+      expect(isServerProfilesSenderAllowed(access, subframe)).toBe(false)
+    }
+
+    // With no local window, the tray still offers one to reach those mutations.
     const trayInstall = mainSource.slice(
       mainSource.indexOf('trayController = await installTray({'),
       mainSource.indexOf('scheduleNotificationSmoke({'),
