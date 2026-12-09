@@ -52,9 +52,11 @@ import { splitSessionReferenceContext } from './sessionReferenceContext.js'
 import {
   antigravityFullTranscriptPath,
   antigravityTranscriptPath,
+  parseAntigravityFirstTurnBaseline,
   parseAntigravityTranscriptUsageSummary,
   readAntigravitySubagentRegistry,
   readAntigravityTranscript,
+  type AntigravityTranscriptCheckpointInfo,
 } from './antigravityTranscriptAdapter.js'
 
 const CANCEL_TIMEOUT_MS = 3_000
@@ -196,6 +198,11 @@ type AccumulatedUsage = {
   cacheCreationTokens: number
 }
 
+type PromptUsageDetails = AccumulatedUsage & {
+  responseOutputTokens: number
+  totalTokens: number
+}
+
 function createEmptyUsage(): AccumulatedUsage {
   return {
     inputTokens: 0,
@@ -205,7 +212,7 @@ function createEmptyUsage(): AccumulatedUsage {
   }
 }
 
-function readPromptUsage(rawUsage: unknown): AccumulatedUsage {
+function readPromptUsageDetails(rawUsage: unknown): PromptUsageDetails {
   const usage = acpObject(rawUsage)
   const inputTokens = typeof usage?.inputTokens === 'number' && Number.isFinite(usage.inputTokens) ? usage.inputTokens : 0
   const rawOutputTokens = typeof usage?.outputTokens === 'number' && Number.isFinite(usage.outputTokens) ? usage.outputTokens : 0
@@ -220,7 +227,7 @@ function readPromptUsage(rawUsage: unknown): AccumulatedUsage {
     : typeof usage?.cacheCreationTokens === 'number' && Number.isFinite(usage.cacheCreationTokens)
       ? usage.cacheCreationTokens
       : 0
-  const totalTokens = typeof usage?.totalTokens === 'number' && Number.isFinite(usage.totalTokens) ? usage.totalTokens : undefined
+  const reportedTotalTokens = typeof usage?.totalTokens === 'number' && Number.isFinite(usage.totalTokens) ? usage.totalTokens : undefined
   // Real `agy acp` reports `outputTokens` inclusive of `thoughtTokens` (matching SQLite
   // ModelUsageStats field 3 = thinking + response), with `totalTokens = input + cached + output`.
   // When `totalTokens` proves inclusive semantics, do not add `thoughtTokens` twice.
@@ -228,17 +235,47 @@ function readPromptUsage(rawUsage: unknown): AccumulatedUsage {
   const thoughtIncludedInOutput =
     thoughtTokens > 0 &&
     rawOutputTokens >= thoughtTokens &&
-    totalTokens !== undefined &&
-    totalTokens > 0 &&
-    Math.abs(totalTokens - (promptSum + rawOutputTokens)) <
-      Math.abs(totalTokens - (promptSum + rawOutputTokens + thoughtTokens))
+    reportedTotalTokens !== undefined &&
+    reportedTotalTokens > 0 &&
+    Math.abs(reportedTotalTokens - (promptSum + rawOutputTokens)) <
+      Math.abs(reportedTotalTokens - (promptSum + rawOutputTokens + thoughtTokens))
   const outputTokens = thoughtIncludedInOutput ? rawOutputTokens : rawOutputTokens + thoughtTokens
+  const responseOutputTokens = thoughtIncludedInOutput
+    ? Math.max(0, rawOutputTokens - thoughtTokens)
+    : rawOutputTokens
+  const totalTokens = reportedTotalTokens !== undefined && reportedTotalTokens > 0
+    ? reportedTotalTokens
+    : promptSum + outputTokens
   return {
     inputTokens,
     outputTokens,
+    responseOutputTokens,
     cacheReadTokens,
     cacheCreationTokens,
+    totalTokens,
   }
+}
+
+function readPromptUsage(rawUsage: unknown): AccumulatedUsage {
+  const details = readPromptUsageDetails(rawUsage)
+  return {
+    inputTokens: details.inputTokens,
+    outputTokens: details.outputTokens,
+    cacheReadTokens: details.cacheReadTokens,
+    cacheCreationTokens: details.cacheCreationTokens,
+  }
+}
+
+function isCheckpointRequestUsage(
+  used: number,
+  checkpoint: Pick<AntigravityTranscriptCheckpointInfo, 'requestTotalTokens' | 'summaryTokens'>,
+): boolean {
+  if (checkpoint.requestTotalTokens <= 0) return false
+  const promptOnly = Math.max(0, checkpoint.requestTotalTokens - checkpoint.summaryTokens)
+  return (
+    used === checkpoint.requestTotalTokens ||
+    (promptOnly > 0 && used >= promptOnly && used <= checkpoint.requestTotalTokens)
+  )
 }
 
 function addAccumulatedUsage(target: AccumulatedUsage, delta: AccumulatedUsage): void {
@@ -276,6 +313,8 @@ type Turn = {
   isCompact: boolean
   preCompactTokens: number
   compactCommandXml?: string
+  lastUsageUpdateUsed?: number
+  lastTranscriptCheckpoint?: AntigravityTranscriptCheckpointInfo
   usedForkSeed?: boolean
   hasOutput: boolean
   userUuid?: string
@@ -1008,7 +1047,9 @@ export class AntigravityConversation {
   private firstTurnBaselineTokens?: number
   private firstTurnUserChars?: number
   private baselineDiskChecked = false
+  private baselineFromDisk = false
   private resumedContextDiskChecked = false
+  private hasLiveContextUpdate = false
   private cumulativeUsage: CumulativeUsageState = {
     inputTokens: 0,
     outputTokens: 0,
@@ -1146,7 +1187,7 @@ export class AntigravityConversation {
     const step = acpObject(parsed)
     if (!step) return
     const stepType = typeof step.type === 'string' ? step.type.toUpperCase() : ''
-    if (stepType !== 'PLANNER_RESPONSE') return
+    if (stepType !== 'PLANNER_RESPONSE' && stepType !== 'CHECKPOINT') return
     const status = typeof step.status === 'string' ? step.status.toUpperCase() : ''
     if (status && status !== 'DONE' && status !== 'COMPLETED' && status !== 'SUCCESS') return
     const stepIndex = typeof step.step_index === 'number' && Number.isFinite(step.step_index)
@@ -1168,7 +1209,41 @@ export class AntigravityConversation {
     const stepCacheWrite = typeof step.cache_creation_tokens === 'number' && Number.isFinite(step.cache_creation_tokens) && step.cache_creation_tokens > 0
       ? step.cache_creation_tokens
       : 0
+    if (stepType === 'CHECKPOINT') {
+      const summaryChars = typeof step.content === 'string' ? step.content.trim().length : 0
+      const summaryTokens = stepOut > 0
+        ? stepOut
+        : summaryChars > 0
+          ? Math.ceil(summaryChars / 4)
+          : 0
+      const requestTotalTokens = stepIn + stepCache + stepCacheWrite + stepOut
+      const checkpoint: AntigravityTranscriptCheckpointInfo = {
+        ...(stepIndex !== undefined ? { stepIndex } : {}),
+        summaryTokens,
+        requestTotalTokens,
+        inputTokens: stepIn,
+        outputTokens: stepOut,
+        cacheReadInputTokens: stepCache,
+        cacheCreationInputTokens: stepCacheWrite,
+      }
+      turn.lastTranscriptCheckpoint = checkpoint
+      if (this.contextUsage && isCheckpointRequestUsage(this.contextUsage.used, checkpoint)) {
+        const nextUsed = this.estimatePostCompactContextTokens({
+          summaryTokens: checkpoint.summaryTokens,
+          preCompactTokens: Math.max(turn.preCompactTokens, this.contextUsage.used),
+          maxTokens: this.contextUsage.size,
+        })
+        if (nextUsed !== undefined) {
+          this.contextUsage = {
+            ...this.contextUsage,
+            used: nextUsed,
+          }
+        }
+      }
+      return
+    }
     if (stepIn === 0 && stepOut === 0 && stepCache === 0 && stepCacheWrite === 0) return
+    turn.lastTranscriptCheckpoint = undefined
     turn.liveTranscriptUsage.inputTokens += stepIn
     turn.liveTranscriptUsage.outputTokens += stepOut
     turn.liveTranscriptUsage.cacheReadTokens += stepCache
@@ -1288,35 +1363,7 @@ export class AntigravityConversation {
         const lastNewline = chunk.lastIndexOf('\n')
         if (lastNewline >= 0) chunk = chunk.slice(0, lastNewline)
       }
-      let firstUserChars: number | undefined
-      for (const rawLine of chunk.split(/\r?\n/)) {
-        const line = rawLine.trim()
-        if (!line) continue
-        let parsed: unknown
-        try {
-          parsed = JSON.parse(line)
-        } catch {
-          continue
-        }
-        const step = acpObject(parsed)
-        if (!step) continue
-        const stepType = typeof step.type === 'string' ? step.type.toUpperCase() : ''
-        const stepSource = typeof step.source === 'string' ? step.source.toUpperCase() : ''
-        if (firstUserChars === undefined && (stepType === 'USER_INPUT' || stepSource === 'USER_EXPLICIT')) {
-          firstUserChars = typeof step.content === 'string' ? step.content.length : 0
-          continue
-        }
-        if (stepType === 'PLANNER_RESPONSE') {
-          const stepIn = typeof step.input_tokens === 'number' && Number.isFinite(step.input_tokens) ? step.input_tokens : 0
-          const stepCache = typeof step.cache_read_tokens === 'number' && Number.isFinite(step.cache_read_tokens) ? step.cache_read_tokens : 0
-          const observedPromptTokens = stepIn + stepCache
-          if (observedPromptTokens > 0) {
-            const estimatedUserTokens = Math.ceil((firstUserChars ?? 0) / 3.5)
-            return Math.max(0, observedPromptTokens - estimatedUserTokens)
-          }
-        }
-      }
-      return undefined
+      return parseAntigravityFirstTurnBaseline(chunk)
     } catch {
       return undefined
     } finally {
@@ -1334,6 +1381,85 @@ export class AntigravityConversation {
     const fromDisk = this.readBaselineFromAntigravityTranscript()
     if (fromDisk !== undefined) {
       this.firstTurnBaselineTokens = fromDisk
+      this.baselineFromDisk = true
+    }
+  }
+
+  private estimatePostCompactContextTokens(options: {
+    summaryTokens: number
+    preCompactTokens: number
+    maxTokens?: number
+    fallbackBaseline?: number
+  }): number | undefined {
+    this.ensureFirstTurnBaselineFromDisk()
+    const maxTokens = options.maxTokens && options.maxTokens > 0
+      ? options.maxTokens
+      : this.contextUsage?.size && this.contextUsage.size > 0
+        ? this.contextUsage.size
+        : this.resolveDefaultContextWindow(this.contextUsage?.model)
+    let baseline = this.firstTurnBaselineTokens ?? options.fallbackBaseline ?? 0
+    if (
+      baseline > 0 &&
+      options.preCompactTokens > 0 &&
+      !this.baselineFromDisk &&
+      baseline >= options.preCompactTokens * 0.9 &&
+      maxTokens > 0 &&
+      baseline > maxTokens * 0.25
+    ) {
+      // Do not keep an unverified single-turn inflated in-memory baseline (e.g. an unmeasured
+      // media attachment or synthetic fixture jumping straight to a huge prompt) baked in.
+      baseline = 0
+    }
+    const estimated = baseline + options.summaryTokens
+    if (estimated > 0) {
+      return maxTokens > 0 ? Math.min(estimated, maxTokens) : estimated
+    }
+    return options.preCompactTokens > 0 ? 0 : undefined
+  }
+
+  private reconcilePostCompactContextUsage(turn: Turn, finalUsage: PromptUsageDetails): void {
+    const observedUsed = turn.lastUsageUpdateUsed
+    const preTokens = turn.preCompactTokens
+    const turnPromptTokens =
+      finalUsage.inputTokens + finalUsage.cacheReadTokens + finalUsage.cacheCreationTokens
+    const turnTotalTokens = finalUsage.totalTokens
+    const checkpoint = turn.lastTranscriptCheckpoint
+
+    // Real `agy acp` emits `usage_update` directly from the `CHECKPOINT` step's
+    // `ModelUsageStats` (the pre-compact summarization request total), or omits
+    // `usage_update` on fallback compactions. Detect those stale readings while
+    // preserving genuinely post-compact updates from follow-up replies or newer CLIs.
+    const observedMatchesSummaryRequest =
+      observedUsed !== undefined && (
+        (turnTotalTokens > 0 && (
+          observedUsed === turnTotalTokens ||
+          (turnPromptTokens > 0 && observedUsed === turnPromptTokens)
+        )) ||
+        (checkpoint !== undefined && isCheckpointRequestUsage(observedUsed, checkpoint))
+      )
+
+    const staleAfterCompact =
+      observedUsed === undefined ||
+      observedMatchesSummaryRequest ||
+      (!turn.hasOutput && preTokens > 0 && observedUsed >= preTokens)
+
+    if (!staleAfterCompact) return
+
+    const summaryTokens = finalUsage.responseOutputTokens > 0
+      ? finalUsage.responseOutputTokens
+      : (checkpoint?.summaryTokens ?? 0)
+    const nextUsed = this.estimatePostCompactContextTokens({
+      summaryTokens,
+      preCompactTokens: Math.max(preTokens, observedUsed ?? 0),
+      maxTokens: this.contextUsage?.size,
+    })
+    if (nextUsed === undefined) return
+    const nextSize = this.contextUsage?.size
+    this.hasLiveContextUpdate = true
+    this.contextUsage = {
+      used: nextUsed,
+      ...(nextSize !== undefined ? { size: nextSize } : {}),
+      ...(this.contextUsage?.model ? { model: this.contextUsage.model } : {}),
     }
   }
 
@@ -1357,7 +1483,7 @@ export class AntigravityConversation {
   }
 
   private ensureResumedContextUsageFromDisk(): void {
-    if (this.contextUsage !== undefined || this.resumedContextDiskChecked) return
+    if (this.resumedContextDiskChecked || this.hasLiveContextUpdate) return
     this.resumedContextDiskChecked = true
     const transcriptPath = this.resolveAntigravityTranscriptPath()
     if (!transcriptPath) return
@@ -1379,10 +1505,33 @@ export class AntigravityConversation {
       const summary = parseAntigravityTranscriptUsageSummary(slice.toString('utf8'), startOffset > 0)
       if (!summary) return
       const step = summary.latestStep
-      const used = step.inputTokens + step.cacheReadInputTokens + step.cacheCreationInputTokens + step.outputTokens
-      if (used > 0) {
+      const latestPlannerUsed = step.inputTokens + step.cacheReadInputTokens + step.cacheCreationInputTokens + step.outputTokens
+      if (summary.trailingCheckpoint) {
+        const existingUsed = this.contextUsage?.used
+        const needsReconcile =
+          existingUsed === undefined ||
+          isCheckpointRequestUsage(existingUsed, summary.trailingCheckpoint) ||
+          (latestPlannerUsed > 0 && existingUsed >= latestPlannerUsed)
+        if (needsReconcile) {
+          const postCompactUsed = this.estimatePostCompactContextTokens({
+            summaryTokens: summary.trailingCheckpoint.summaryTokens,
+            preCompactTokens: Math.max(existingUsed ?? 0, latestPlannerUsed),
+            maxTokens: this.contextUsage?.size,
+            fallbackBaseline: summary.firstTurnBaselineTokens,
+          })
+          if (postCompactUsed !== undefined) {
+            this.contextUsage = {
+              ...(this.contextUsage ?? {}),
+              used: postCompactUsed,
+              ...(step.model && !this.contextUsage?.model ? { model: step.model } : {}),
+            }
+          }
+        }
+        return
+      }
+      if (this.contextUsage === undefined && latestPlannerUsed > 0) {
         this.contextUsage = {
-          used,
+          used: latestPlannerUsed,
           ...(step.model ? { model: step.model } : {}),
         }
       }
@@ -1400,6 +1549,7 @@ export class AntigravityConversation {
   getContextUsageSnapshot(): Record<string, unknown> {
     this.ensureFirstTurnBaselineFromDisk()
     this.ensureResumedContextUsageFromDisk()
+    const liveUsage = this.resolveLiveUsageTotals()
     const used = this.contextUsage?.used ?? 0
     const maxTokens = this.contextUsage?.size && this.contextUsage.size > 0
       ? this.contextUsage.size
@@ -1454,7 +1604,6 @@ export class AntigravityConversation {
       ]
     }
 
-    const liveUsage = this.resolveLiveUsageTotals()
     return {
       categories,
       totalTokens: used,
@@ -1588,6 +1737,10 @@ export class AntigravityConversation {
       }
     }
     const compactCommand = parseManualCompactPrompt(userContent)
+    if (compactCommand) {
+      this.ensureFirstTurnBaselineFromDisk()
+      this.ensureResumedContextUsageFromDisk()
+    }
     const preCompactTokens = compactCommand ? (this.contextUsage?.used ?? 0) : 0
     const forkSeedContext = !compactCommand ? this.pendingForkSeedContext : undefined
     const wirePrompt = forkSeedContext
@@ -3213,16 +3366,17 @@ export class AntigravityConversation {
         // Best-effort metadata persistence; do not fail a completed turn.
       }
     }
+    this.pollLiveTurnTranscriptUsage(turn)
+    const finalUsage = readPromptUsageDetails(end.result.usage)
     if (turn.isCompact) {
       if (compactBoundaryEvent && !turn.cancelled && !error) {
+        this.reconcilePostCompactContextUsage(turn, finalUsage)
         this.emit(compactBoundaryEvent)
       } else {
         this.emit({ type: 'system', subtype: 'status', status: null })
       }
     }
     if (failed) this.emit({ type: 'assistant', error: failed.code, isApiErrorMessage: true, message: { content: [{ type: 'text', text: failed.message }] } })
-    this.pollLiveTurnTranscriptUsage(turn)
-    const finalUsage = readPromptUsage(end.result.usage)
     const inputTokens = turn.accumulatedUsage.inputTokens + finalUsage.inputTokens
     const outputTokens = turn.accumulatedUsage.outputTokens + finalUsage.outputTokens
     const cacheReadTokens = turn.accumulatedUsage.cacheReadTokens + finalUsage.cacheReadTokens
@@ -3856,9 +4010,23 @@ export class AntigravityConversation {
         const used = typeof update.used === 'number' && Number.isFinite(update.used) ? update.used : undefined
         const size = typeof update.size === 'number' && Number.isFinite(update.size) && update.size > 0 ? update.size : undefined
         if (used !== undefined || size !== undefined) {
+          this.hasLiveContextUpdate = true
+          if (turn && used !== undefined) {
+            turn.lastUsageUpdateUsed = used
+          }
           const nextSize = size ?? this.contextUsage?.size
+          const checkpointAdjustedUsed =
+            used !== undefined &&
+            turn?.lastTranscriptCheckpoint &&
+            isCheckpointRequestUsage(used, turn.lastTranscriptCheckpoint)
+              ? this.estimatePostCompactContextTokens({
+                  summaryTokens: turn.lastTranscriptCheckpoint.summaryTokens,
+                  preCompactTokens: Math.max(turn.preCompactTokens, used),
+                  maxTokens: nextSize,
+                })
+              : undefined
           this.contextUsage = {
-            used: used ?? this.contextUsage?.used ?? 0,
+            used: checkpointAdjustedUsed ?? used ?? this.contextUsage?.used ?? 0,
             ...(nextSize !== undefined ? { size: nextSize } : {}),
           }
         }
