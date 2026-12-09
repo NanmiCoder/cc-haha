@@ -151,6 +151,8 @@ it('routes the actual Settings page to the browser-safe panels', async () => {
   useUIStore.setState({ activeSettingsTab: 'general' })
   render(<Settings />)
   expect(screen.queryByTestId('settings-navigation')).not.toBeInTheDocument()
+  // The desktop-only server management entry never appears outside the app.
+  expect(screen.queryByRole('button', { name: 'Server & Cloud' })).not.toBeInTheDocument()
   fireEvent.click(screen.getByTestId('h5-settings-providers'))
   expect(await screen.findByTestId('provider-fixture-provider')).toBeInTheDocument()
 })

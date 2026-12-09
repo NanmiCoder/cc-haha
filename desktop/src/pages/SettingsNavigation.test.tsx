@@ -3,6 +3,7 @@ import '@testing-library/jest-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { DesktopSettings as Settings } from './Settings'
+import { useServerConnectionStore } from '../stores/serverConnectionStore'
 import { useSettingsStore } from '../stores/settingsStore'
 import { useUIStore } from '../stores/uiStore'
 
@@ -29,6 +30,7 @@ describe('Settings section navigation', () => {
     cleanup()
     scrollIntoView.mockClear()
     useUIStore.setState({ activeSettingsTab: 'providers', pendingSettingsTab: null })
+    useServerConnectionStore.setState(useServerConnectionStore.getInitialState(), true)
   })
 
   it('opens the section a pending request asked for and clears the request', async () => {
@@ -241,25 +243,36 @@ describe('Settings section navigation', () => {
     expect(screen.getByRole('button', { name: '操作电脑' })).toBeInTheDocument()
   })
 
-  it('hides the Server & Cloud entry from settings navigation and falls back to providers when selected', async () => {
-    useUIStore.setState({ activeSettingsTab: 'serverConnection', pendingSettingsTab: null })
+  it('shows the Server & Cloud entry in settings navigation and opens it when selected', async () => {
+    // The server-connection UI is enabled, so the desktop window offers the
+    // entry that switches environments and returns here to manage them.
+    useServerConnectionStore.setState({
+      hydrateFromHost: vi.fn().mockResolvedValue(null),
+      refreshServerStatus: vi.fn().mockResolvedValue(undefined),
+    })
+    useUIStore.setState({ activeSettingsTab: 'providers', pendingSettingsTab: null })
     render(<Settings />)
 
-    expect(screen.queryByRole('button', { name: 'Server & Cloud' })).not.toBeInTheDocument()
-    expect(screen.queryByTestId('server-connection-settings')).not.toBeInTheDocument()
-    await waitFor(() => {
-      expect(useUIStore.getState().activeSettingsTab).toBe('providers')
-    })
+    expect(screen.getByRole('button', { name: 'Server & Cloud' })).toBeInTheDocument()
 
+    // It stays reachable through its domain keywords, not just its title.
     const search = screen.getByTestId('settings-nav-search')
     fireEvent.change(search, { target: { value: 'ubuntu' } })
-    expect(screen.getByTestId('settings-nav-empty')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Server & Cloud' })).toBeInTheDocument()
 
+    fireEvent.click(screen.getByRole('button', { name: 'Server & Cloud' }))
+    await waitFor(() => {
+      expect(useUIStore.getState().activeSettingsTab).toBe('serverConnection')
+    })
+    expect(screen.getByTestId('server-connection-settings')).toBeInTheDocument()
+
+    // A pending navigation from another surface (the environment switcher)
+    // also lands on the server pane rather than falling back.
     act(() => useUIStore.getState().setPendingSettingsTab('serverConnection'))
     await waitFor(() => {
       expect(useUIStore.getState().pendingSettingsTab).toBeNull()
     })
-    expect(useUIStore.getState().activeSettingsTab).toBe('providers')
-    expect(screen.queryByTestId('server-connection-settings')).not.toBeInTheDocument()
+    expect(useUIStore.getState().activeSettingsTab).toBe('serverConnection')
+    expect(screen.getByTestId('server-connection-settings')).toBeInTheDocument()
   })
 })
