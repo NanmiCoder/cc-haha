@@ -48,8 +48,8 @@ export type CapabilityAction =
   /** Insert `/command ` as plain text (agents and workflows run this way). */
   | { type: 'insertSlashText', command: string }
   | { type: 'settings', tab: SettingsTab }
-  /** Open the extension market; a connector id opens that connector's detail. */
-  | { type: 'market', section: 'plugins' | 'skills', connectorId?: string }
+  /** Open the plugins hub; a connector id opens that connector's detail. */
+  | { type: 'market', section: 'all' | 'connectors' | 'plugins' | 'skills', connectorId?: string }
   /** Install a curated market skill from the menu. */
   | { type: 'installSkill', id: string, name: string }
   /** Open the save-workflow panel above the composer. */
@@ -290,6 +290,8 @@ function buildConnectorChildren(input: CapabilityMenuInput): CapabilityMenuItem[
   const connectedGroup = t('chat.capabilities.connectorsConnected')
   const attentionGroup = t('chat.capabilities.connectorsNeedsAction')
   const suggestedGroup = t('chat.capabilities.connectorsSuggested')
+  const marketSectionFor = (connector: ConnectorDto): 'connectors' | 'plugins' =>
+    connector.source === 'plugin' ? 'plugins' : 'connectors'
   const pluginFor = (connector: ConnectorDto) => input.plugins.find(candidate => candidate.id === connector.pluginId)
 
   const connected: CapabilityMenuItem[] = visible
@@ -307,7 +309,7 @@ function buildConnectorChildren(input: CapabilityMenuInput): CapabilityMenuItem[
         group: connectedGroup,
         action: plugin
           ? { type: 'insertMention', reference: plugin }
-          : { type: 'market', section: 'plugins', connectorId: connector.id },
+          : { type: 'market', section: marketSectionFor(connector), connectorId: connector.id },
       }
     })
   // Plugins that bring their own MCP servers are connectors to the user, even
@@ -319,7 +321,7 @@ function buildConnectorChildren(input: CapabilityMenuInput): CapabilityMenuItem[
   }
 
   const attention: CapabilityMenuItem[] = visible.filter(connectorNeedsAttention).map(connector => {
-    const open: CapabilityAction = { type: 'market', section: 'plugins', connectorId: connector.id }
+    const open: CapabilityAction = { type: 'market', section: marketSectionFor(connector), connectorId: connector.id }
     const needsTrust = connectorNeedsTrust(connector)
     const needsAuth = !needsTrust && connector.status !== 'error'
     return {
@@ -355,7 +357,7 @@ function buildConnectorChildren(input: CapabilityMenuInput): CapabilityMenuItem[
     .filter((connector): connector is ConnectorDto => !!connector && !connector.installed && !connector.operation)
     .slice(0, SUGGESTED_CONNECTOR_LIMIT)
     .map(connector => {
-      const open: CapabilityAction = { type: 'market', section: 'plugins', connectorId: connector.id }
+      const open: CapabilityAction = { type: 'market', section: marketSectionFor(connector), connectorId: connector.id }
       return {
         key: `connector:${connector.id}`,
         label: connectorText(connector, 'name', t),
@@ -377,7 +379,7 @@ function buildConnectorChildren(input: CapabilityMenuInput): CapabilityMenuItem[
         ? t('chat.capabilities.connectorsBrowseCount', { count: visible.length })
         : t('chat.capabilities.connectorsBrowse'),
       icon: { kind: 'lucide', icon: Compass },
-      action: { type: 'market', section: 'plugins' },
+      action: { type: 'market', section: 'connectors' },
     },
   ]
 }

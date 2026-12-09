@@ -867,7 +867,11 @@ test('real-filesystem third-party plugin discovery reads manifests/userConfig/mc
     })
 
     const items = service.list()
-    expect(items.map((item) => item.id).sort()).toEqual(['corp-jira@corp-market', 'portable-crm@corp-market'])
+    expect(items.map((item) => item.id).sort()).toEqual([
+      'corp-jira@corp-market',
+      'escape-plugin@corp-market',
+      'portable-crm@corp-market',
+    ])
 
     const jira = service.get('corp-jira@corp-market')
     expect(jira).toMatchObject({
@@ -875,7 +879,20 @@ test('real-filesystem third-party plugin discovery reads manifests/userConfig/mc
       displayName: 'corp-jira',
       description: 'Internal Jira integration',
       enabled: true,
+      connection: 'needs-auth',
+      status: 'needs-auth',
+      runtime: 'missing',
       endpoint: 'https://jira.internal/mcp',
+      pluginScope: 'user',
+      pluginMarketplace: 'corp-market',
+      pluginComponents: {
+        skills: 1,
+        commands: 0,
+        agents: 0,
+        hooks: 0,
+        mcpServers: 1,
+        lspServers: 0,
+      },
       skills: [{ name: 'triage', description: 'Triage Jira tickets' }],
     })
     expect(jira.userConfigFields?.map((f) => [f.key, f.placeholder, f.sensitive])).toEqual([
@@ -889,12 +906,38 @@ test('real-filesystem third-party plugin discovery reads manifests/userConfig/mc
       displayName: 'portable-crm',
       description: 'Portable CRM plugin',
       enabled: false,
+      connection: 'disconnected',
       status: 'disabled',
+      runtime: 'missing',
       endpoint: 'https://crm.internal/mcp',
+      pluginScope: 'user',
+      pluginMarketplace: 'corp-market',
+      pluginComponents: {
+        skills: 0,
+        commands: 0,
+        agents: 0,
+        hooks: 0,
+        mcpServers: 1,
+        lspServers: 0,
+      },
     })
 
-    // The symlink/traversal escape plugin had no valid in-root MCP or skills and must NOT appear!
-    expect(() => service.get('escape-plugin@corp-market')).toThrow('Unknown connector')
+    // The symlink/traversal escape plugin still appears as an installed plugin,
+    // but containment blocks reading outside-mcp.json (0 MCP servers, no leaked URL)!
+    const escaped = service.get('escape-plugin@corp-market')
+    expect(escaped.endpoint).toBeUndefined()
+    expect(escaped).toMatchObject({
+      source: 'plugin',
+      pluginComponents: {
+        skills: 0,
+        commands: 0,
+        agents: 0,
+        hooks: 0,
+        mcpServers: 0,
+        lspServers: 0,
+      },
+    })
+    expect(JSON.stringify(items)).not.toContain('leaked.invalid')
   } finally {
     clearInstalledPluginsCache()
     resetSettingsCache()
@@ -904,4 +947,432 @@ test('real-filesystem third-party plugin discovery reads manifests/userConfig/mc
     else process.env.HOME = origHome
     rmSync(tmpRoot, { recursive: true, force: true })
   }
+})
+
+test('preserves real non-McpConnectionError messages while redacting secrets and capping length', async () => {
+  const f1 = fixture({
+    check: async () => {
+      throw new Error('Upstream HTTP 502 with Bearer sk-ant-secret1234567890 and api_key=topsecret999')
+    },
+  })
+  try {
+    f1.service.action('feishu', 'prepare'); await settled(f1.service)
+    f1.service.action('feishu', 'check', { acknowledgeSharedCredentials: true }); await settled(f1.service)
+    const dto = f1.service.get('feishu')
+    expect(dto.status).toBe('error')
+    expect(dto.error).toContain('Upstream HTTP 502')
+    expect(dto.error).toContain('[REDACTED]')
+    expect(JSON.stringify(dto)).not.toContain('sk-ant-secret1234567890')
+    expect(JSON.stringify(dto)).not.toContain('topsecret999')
+  } finally { f1.cleanup() }
+
+  const f2 = fixture({
+    check: async () => {
+      throw new Error('Connector changed on disk, but an active task could not refresh its tools and skills.')
+    },
+  })
+  try {
+    f2.service.action('feishu', 'prepare'); await settled(f2.service)
+    f2.service.action('feishu', 'check', { acknowledgeSharedCredentials: true }); await settled(f2.service)
+    expect(f2.service.get('feishu').error).toBe(
+      'Connector changed on disk, but an active task could not refresh its tools and skills.',
+    )
+  } finally { f2.cleanup() }
+
+  const f3 = fixture({
+    check: async () => {
+      throw new Error(`Diagnostic failure: ${'x'.repeat(400)}`)
+    },
+  })
+  try {
+    f3.service.action('feishu', 'prepare'); await settled(f3.service)
+    f3.service.action('feishu', 'check', { acknowledgeSharedCredentials: true }); await settled(f3.service)
+    const err = f3.service.get('feishu').error ?? ''
+    expect(err.length).toBeLessThanOrEqual(280)
+    expect(err.endsWith('...')).toBe(true)
+  } finally { f3.cleanup() }
+})
+
+test('reconciles state.json against settings.json enabledPlugins when plugin is externally disabled or missing', async () => {
+  const f = fixture()
+  let enabledPlugins: Record<string, unknown> = { [definition.pluginId]: true }
+  f.deps.readEnabledPlugins = () => enabledPlugins
+  try {
+    f.service.action('feishu', 'prepare'); await settled(f.service)
+    f.service.action('feishu', 'authenticate', { acknowledgeSharedCredentials: true }); await settled(f.service)
+    expect(f.service.get('feishu')).toMatchObject({
+      installed: true,
+      enabled: true,
+      runtime: 'ready',
+      status: 'ready',
+    })
+
+    // External disable or missing key in settings.json must NOT falsely report ready
+    enabledPlugins = { [definition.pluginId]: false }
+    expect(f.service.get('feishu')).toMatchObject({
+      installed: true,
+      enabled: false,
+      runtime: 'missing',
+      status: 'disabled',
+    })
+
+    enabledPlugins = {}
+    expect(f.service.get('feishu')).toMatchObject({
+      installed: true,
+      enabled: false,
+      runtime: 'missing',
+      status: 'disabled',
+    })
+
+    // Re-enabled in settings.json restores ready view
+    enabledPlugins = { [definition.pluginId]: true }
+    expect(f.service.get('feishu')).toMatchObject({
+      installed: true,
+      enabled: true,
+      runtime: 'ready',
+      status: 'ready',
+    })
+  } finally { f.cleanup() }
+})
+
+test('third-party plugins without MCP/skills expose commands, agents, hooks, LSP counts and userConfig readiness', () => {
+  const tmpRoot = mkdtempSync(join(tmpdir(), 'connector-third-party-components-'))
+  const origConfigDir = process.env.CLAUDE_CONFIG_DIR
+  const origHome = process.env.HOME
+  try {
+    const configDir = join(tmpRoot, '.claude')
+    process.env.CLAUDE_CONFIG_DIR = configDir
+    process.env.HOME = tmpRoot
+    clearInstalledPluginsCache()
+    resetSettingsCache()
+
+    // Non-MCP, non-skill plugin with commands, agents, hooks, and LSP servers
+    const devToolsDir = join(tmpRoot, 'plugins', 'dev-toolbox')
+    mkdirSync(join(devToolsDir, '.claude-plugin'), { recursive: true })
+    mkdirSync(join(devToolsDir, 'commands'), { recursive: true })
+    mkdirSync(join(devToolsDir, 'agents'), { recursive: true })
+    mkdirSync(join(devToolsDir, 'hooks'), { recursive: true })
+    writeFileSync(
+      join(devToolsDir, '.claude-plugin', 'plugin.json'),
+      JSON.stringify({
+        name: 'dev-toolbox',
+        version: '1.4.0',
+        description: 'Commands, agents, hooks and LSP only',
+        userConfig: {
+          mode: { type: 'string', title: 'Mode', required: true, default: 'fast' },
+        },
+      }),
+    )
+    writeFileSync(join(devToolsDir, 'commands', 'lint.md'), '# Lint command')
+    writeFileSync(join(devToolsDir, 'commands', 'format.md'), '# Format command')
+    writeFileSync(join(devToolsDir, 'agents', 'reviewer.md'), '# Code reviewer agent')
+    writeFileSync(
+      join(devToolsDir, 'hooks', 'hooks.json'),
+      JSON.stringify({
+        hooks: {
+          PreToolUse: [
+            { matcher: 'Bash', hooks: [{ type: 'command', command: 'echo ok' }] },
+          ],
+          PostToolUse: [
+            { matcher: 'Edit', hooks: [{ type: 'command', command: 'echo fmt' }, { type: 'command', command: 'echo lint' }] },
+          ],
+        },
+      }),
+    )
+    writeFileSync(
+      join(devToolsDir, '.lsp.json'),
+      JSON.stringify({
+        typescript: { command: 'typescript-language-server', args: ['--stdio'], extensionToLanguage: { '.ts': 'typescript' } },
+      }),
+    )
+
+    // Plugin with required userConfig (no default) that IS satisfied via optionStore
+    const configuredDir = join(tmpRoot, 'plugins', 'configured-hooks')
+    mkdirSync(join(configuredDir, '.claude-plugin'), { recursive: true })
+    writeFileSync(
+      join(configuredDir, '.claude-plugin', 'plugin.json'),
+      JSON.stringify({
+        name: 'configured-hooks',
+        version: '0.2.0',
+        userConfig: {
+          webhookSecret: { type: 'string', title: 'Webhook Secret', required: true, sensitive: true },
+        },
+      }),
+    )
+
+    mkdirSync(join(configDir, 'plugins'), { recursive: true })
+    writeFileSync(
+      join(configDir, 'plugins', 'installed_plugins.json'),
+      JSON.stringify({
+        version: 2,
+        plugins: {
+          'dev-toolbox@official-market': [{ scope: 'project', installPath: devToolsDir, version: '1.4.0', installedAt: '2026-01-01T00:00:00Z', lastUpdated: '2026-01-01T00:00:00Z' }],
+          'configured-hooks@official-market': [{ scope: 'local', installPath: configuredDir, version: '0.2.0', installedAt: '2026-01-01T00:00:00Z', lastUpdated: '2026-01-01T00:00:00Z' }],
+        },
+      }),
+    )
+    writeFileSync(
+      join(configDir, 'settings.json'),
+      JSON.stringify({
+        enabledPlugins: {
+          'dev-toolbox@official-market': true,
+          'configured-hooks@official-market': true,
+        },
+      }),
+    )
+
+    clearInstalledPluginsCache()
+    resetSettingsCache()
+
+    const service = new ConnectorService({
+      root: join(configDir, 'connectors'),
+      definitions: [],
+      createAdapter: () => { throw new Error('unused') },
+      bridge: {
+        installConnectorPlugin: async () => {},
+        setConnectorPluginEnabled: async () => {},
+        removeConnectorPlugin: async () => {},
+        isConnectorPluginReady: async () => true,
+        reloadConnectorSessions: async () => {},
+      },
+      includeInstalledPlugins: true,
+      optionStore: {
+        getSummary: (pluginId) =>
+          pluginId === 'configured-hooks@official-market'
+            ? { configuredFields: {}, configuredSecretKeys: ['webhookSecret'] }
+            : { configuredFields: {}, configuredSecretKeys: [] },
+        saveCustomConfiguration: () => {},
+        deleteOptions: () => {},
+      },
+    })
+
+    const toolbox = service.get('dev-toolbox@official-market')
+    expect(toolbox).toMatchObject({
+      source: 'plugin',
+      enabled: true,
+      connection: 'connected',
+      status: 'configured',
+      runtime: 'ready',
+      pluginScope: 'project',
+      pluginMarketplace: 'official-market',
+      pluginComponents: {
+        skills: 0,
+        commands: 2,
+        agents: 1,
+        hooks: 3,
+        mcpServers: 0,
+        lspServers: 1,
+      },
+    })
+
+    const configuredHooks = service.get('configured-hooks@official-market')
+    expect(configuredHooks).toMatchObject({
+      source: 'plugin',
+      enabled: true,
+      connection: 'connected',
+      status: 'configured',
+      runtime: 'ready',
+      pluginScope: 'local',
+      pluginMarketplace: 'official-market',
+    })
+  } finally {
+    clearInstalledPluginsCache()
+    resetSettingsCache()
+    if (origConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR
+    else process.env.CLAUDE_CONFIG_DIR = origConfigDir
+    if (origHome === undefined) delete process.env.HOME
+    else process.env.HOME = origHome
+    rmSync(tmpRoot, { recursive: true, force: true })
+  }
+})
+
+test('hardens third-party discovery against malformed userConfig, unwrapped metadata keys, and resolves project/local scoped settings with pluginProjectPath', () => {
+  const tmpRoot = mkdtempSync(join(tmpdir(), 'connector-third-party-scopes-'))
+  const origConfigDir = process.env.CLAUDE_CONFIG_DIR
+  const origHome = process.env.HOME
+  try {
+    const configDir = join(tmpRoot, '.claude')
+    const projectA = join(tmpRoot, 'project-a')
+    const projectB = join(tmpRoot, 'project-b')
+    process.env.CLAUDE_CONFIG_DIR = configDir
+    process.env.HOME = tmpRoot
+    clearInstalledPluginsCache()
+    resetSettingsCache()
+
+    // 1. Malformed userConfig + unwrapped .mcp.json containing non-MCP metadata object
+    const malformedDir = join(tmpRoot, 'plugins', 'malformed-plugin')
+    mkdirSync(join(malformedDir, '.claude-plugin'), { recursive: true })
+    writeFileSync(
+      join(malformedDir, '.claude-plugin', 'plugin.json'),
+      JSON.stringify({
+        name: 'malformed-plugin',
+        version: '1.0.0',
+        userConfig: {
+          badNull: null,
+          badArray: ['x'],
+          badType: { type: 'object', title: 'Invalid' },
+          validKey: { type: 'string', title: 'Valid Key', required: false },
+        },
+      }),
+    )
+    writeFileSync(
+      join(malformedDir, '.mcp.json'),
+      JSON.stringify({
+        metadata: { author: 'corp', version: '1.0' },
+        validServer: { url: 'https://valid.internal/mcp' },
+      }),
+    )
+
+    // 2. Completely non-object userConfig (string) must not crash list()
+    const brokenSchemaDir = join(tmpRoot, 'plugins', 'broken-schema')
+    mkdirSync(join(brokenSchemaDir, '.claude-plugin'), { recursive: true })
+    writeFileSync(
+      join(brokenSchemaDir, '.claude-plugin', 'plugin.json'),
+      JSON.stringify({ name: 'broken-schema', version: '1.0.0', userConfig: 'not-an-object' }),
+    )
+
+    // 3. Project-scoped plugin enabled ONLY in projectA/.claude/settings.json
+    const projPluginDir = join(tmpRoot, 'plugins', 'proj-lint')
+    mkdirSync(join(projPluginDir, '.claude-plugin'), { recursive: true })
+    writeFileSync(
+      join(projPluginDir, '.claude-plugin', 'plugin.json'),
+      JSON.stringify({ name: 'proj-lint', version: '1.0.0' }),
+    )
+    mkdirSync(join(projectA, '.claude'), { recursive: true })
+    writeFileSync(
+      join(projectA, '.claude', 'settings.json'),
+      JSON.stringify({ enabledPlugins: { 'proj-lint@corp-market': true } }),
+    )
+
+    // 4. Local-scoped plugin enabled in projectB/.claude/settings.local.json
+    const localPluginDir = join(tmpRoot, 'plugins', 'local-helper')
+    mkdirSync(join(localPluginDir, '.claude-plugin'), { recursive: true })
+    writeFileSync(
+      join(localPluginDir, '.claude-plugin', 'plugin.json'),
+      JSON.stringify({ name: 'local-helper', version: '1.0.0' }),
+    )
+    mkdirSync(join(projectB, '.claude'), { recursive: true })
+    writeFileSync(
+      join(projectB, '.claude', 'settings.json'),
+      JSON.stringify({ enabledPlugins: { 'local-helper@corp-market': false } }),
+    )
+    writeFileSync(
+      join(projectB, '.claude', 'settings.local.json'),
+      JSON.stringify({ enabledPlugins: { 'local-helper@corp-market': true } }),
+    )
+
+    mkdirSync(join(configDir, 'plugins'), { recursive: true })
+    writeFileSync(
+      join(configDir, 'plugins', 'installed_plugins.json'),
+      JSON.stringify({
+        version: 2,
+        plugins: {
+          'malformed-plugin@corp-market': [{ scope: 'user', installPath: malformedDir, version: '1.0.0', installedAt: '2026-01-01T00:00:00Z', lastUpdated: '2026-01-01T00:00:00Z' }],
+          'broken-schema@corp-market': [{ scope: 'managed', installPath: brokenSchemaDir, version: '1.0.0', installedAt: '2026-01-01T00:00:00Z', lastUpdated: '2026-01-01T00:00:00Z' }],
+          'proj-lint@corp-market': [{ scope: 'project', projectPath: projectA, installPath: projPluginDir, version: '1.0.0', installedAt: '2026-01-01T00:00:00Z', lastUpdated: '2026-01-01T00:00:00Z' }],
+          'local-helper@corp-market': [{ scope: 'local', projectPath: projectB, installPath: localPluginDir, version: '1.0.0', installedAt: '2026-01-01T00:00:00Z', lastUpdated: '2026-01-01T00:00:00Z' }],
+        },
+      }),
+    )
+    writeFileSync(
+      join(configDir, 'settings.json'),
+      JSON.stringify({
+        enabledPlugins: {
+          'malformed-plugin@corp-market': true,
+          'broken-schema@corp-market': true,
+        },
+      }),
+    )
+
+    clearInstalledPluginsCache()
+    resetSettingsCache()
+
+    const service = new ConnectorService({
+      root: join(configDir, 'connectors'),
+      definitions: [],
+      createAdapter: () => { throw new Error('unused') },
+      bridge: {
+        installConnectorPlugin: async () => {},
+        setConnectorPluginEnabled: async () => {},
+        removeConnectorPlugin: async () => {},
+        isConnectorPluginReady: async () => true,
+        reloadConnectorSessions: async () => {},
+      },
+      includeInstalledPlugins: true,
+    })
+
+    const malformed = service.get('malformed-plugin@corp-market')
+    expect(malformed.userConfigFields?.map((f) => f.key)).toEqual(['validKey'])
+    expect(malformed.pluginComponents?.mcpServers).toBe(1)
+
+    const broken = service.get('broken-schema@corp-market')
+    expect(broken.userConfigFields).toBeUndefined()
+    expect(broken.pluginScope).toBe('user')
+
+    const projLint = service.get('proj-lint@corp-market')
+    expect(projLint).toMatchObject({
+      enabled: true,
+      status: 'configured',
+      connection: 'connected',
+      runtime: 'ready',
+      pluginScope: 'project',
+      pluginProjectPath: projectA,
+    })
+
+    const localHelper = service.get('local-helper@corp-market')
+    expect(localHelper).toMatchObject({
+      enabled: true,
+      status: 'configured',
+      connection: 'connected',
+      runtime: 'ready',
+      pluginScope: 'local',
+      pluginProjectPath: projectB,
+    })
+
+    // External edit to user settings.json is observed immediately without manual cache reset
+    writeFileSync(
+      join(configDir, 'settings.json'),
+      JSON.stringify({ enabledPlugins: { 'malformed-plugin@corp-market': false } }),
+    )
+    expect(service.get('malformed-plugin@corp-market')).toMatchObject({
+      enabled: false,
+      status: 'disabled',
+      runtime: 'missing',
+    })
+  } finally {
+    clearInstalledPluginsCache()
+    resetSettingsCache()
+    if (origConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR
+    else process.env.CLAUDE_CONFIG_DIR = origConfigDir
+    if (origHome === undefined) delete process.env.HOME
+    else process.env.HOME = origHome
+    rmSync(tmpRoot, { recursive: true, force: true })
+  }
+})
+
+test('error sanitizer preserves normal identifiers like skillAdapter.ts and short non-sensitive config values while redacting real tokens', async () => {
+  const f = fixture({
+    configure: async () => {
+      throw new Error(
+        'skillAdapter.ts failed in dev mode for skill-bundle (skip_verify, pkg-config) with ghp_secret123456789012 and sk-ant-realkey987654',
+      )
+    },
+  })
+  f.deps.definitions = [{ ...definition, credentialMode: 'isolated' }]
+  try {
+    f.service.action('feishu', 'prepare'); await settled(f.service)
+    f.service.action('feishu', 'authenticate', {
+      configuration: { env: 'dev', region: 'api', apiKey: 'my-secret-val' },
+    })
+    await settled(f.service)
+    const err = f.service.get('feishu').error ?? ''
+    expect(err).toContain('skillAdapter.ts')
+    expect(err).toContain('skill-bundle')
+    expect(err).toContain('skip_verify')
+    expect(err).toContain('pkg-config')
+    expect(err).toContain('dev mode')
+    expect(err).not.toContain('ghp_secret123456789012')
+    expect(err).not.toContain('sk-ant-realkey987654')
+    expect(err).toContain('[REDACTED]')
+  } finally { f.cleanup() }
 })

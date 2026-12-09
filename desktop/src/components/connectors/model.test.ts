@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   getEffectiveConfigFields,
   hasStoredCredentials,
+  isCliConnector,
   isCustomConnector,
   isPluginConnector,
   needsTrustApproval,
@@ -44,7 +45,8 @@ it('follows prepared and deactivated service DTOs even while runtime registratio
   expect(primaryAction({ ...prepared, status: 'disabled', enabled: false })).toBe('check')
   expect(primaryAction({ ...prepared, status: 'error', failedPhase: 'downloading' })).toBe('prepare')
   expect(primaryAction({ ...prepared, status: 'error', failedPhase: 'awaiting-authorization' })).toBe('authenticate')
-  expect(primaryAction({ ...prepared, status: 'error', failedPhase: 'check' })).toBe('check')
+  expect(primaryAction({ ...prepared, transport: 'mcp', status: 'error', failedPhase: 'check' })).toBe('check')
+  expect(primaryAction({ ...prepared, status: 'error', failedPhase: 'check', connection: 'connected', accountLabel: 'Alice' })).toBe('check')
 })
 
 it('offers an update for an installed older connector without hiding active operations', () => {
@@ -87,4 +89,30 @@ it('blocks primary actions when trust approval is pending and normalizes userCon
   expect(getEffectiveConfigFields(legacy)).toEqual([
     { key: 'token', type: 'string', title: 'API Key', placeholder: undefined, sensitive: true },
   ])
+})
+
+it('treats native connectors with explicit or omitted transport as CLI connectors and offers authenticate when unverified in error', () => {
+  const cliError = {
+    ...connector,
+    id: 'feishu',
+    transport: 'cli' as const,
+    installed: true,
+    status: 'error' as const,
+    failedPhase: 'check',
+    connection: 'needs-auth' as const,
+    accountLabel: undefined,
+  }
+  expect(isCliConnector(cliError)).toBe(true)
+  expect(primaryAction(cliError)).toBe('authenticate')
+  expect(primaryAction({ ...cliError, connection: 'connected', accountLabel: 'Alice' })).toBe('check')
+
+  // Defensive fallback for native CLI DTOs where transport is omitted/undefined.
+  const cliOmittedTransport = { ...cliError, transport: undefined }
+  expect(isCliConnector(cliOmittedTransport)).toBe(true)
+  expect(primaryAction(cliOmittedTransport)).toBe('authenticate')
+
+  expect(isCliConnector({ ...cliError, transport: 'mcp' })).toBe(false)
+  expect(isCliConnector({ ...cliError, source: 'plugin', transport: undefined })).toBe(false)
+  expect(isCliConnector({ ...cliError, source: 'custom', transport: undefined })).toBe(false)
+  expect(isCliConnector({ ...cliError, collection: 'tools', transport: undefined })).toBe(false)
 })

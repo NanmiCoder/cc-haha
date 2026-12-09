@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import '@testing-library/jest-dom'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ConnectorDetailModal } from './ConnectorDetailModal'
@@ -230,5 +230,441 @@ describe('ConnectorDetailModal', () => {
     fireEvent.click(screen.getByRole('tab', { name: 'connectors.tabs.overview' }))
     expect(screen.getByRole('tab', { name: 'connectors.tabs.overview' })).toHaveAttribute('aria-selected', 'true')
     expect(screen.queryByLabelText(/CRM Token/)).not.toBeInTheDocument()
+  })
+
+  it('recovers a built-in CLI connector in error state without dead-end loops, hidden errors, or raw pluginId leaks', () => {
+    const onRequestAction = vi.fn()
+    const feishuError: ConnectorDto = {
+      id: 'feishu',
+      displayName: '飞书',
+      description: 'Feishu workplace collaboration',
+      pluginId: 'office-feishu@haha-connectors',
+      packageName: '@larksuite/cli',
+      version: '1.0.95',
+      installedVersion: '1.0.95',
+      homepage: 'https://github.com/larksuite/cli',
+      credentialMode: 'shared',
+      platforms: ['darwin-arm64'],
+      transport: 'cli',
+      source: 'builtin',
+      supported: true,
+      installed: true,
+      enabled: false,
+      connection: 'needs-auth',
+      runtime: 'error',
+      status: 'error',
+      failedPhase: 'check',
+      error: 'Connector setup failed. Retry or check the connection.',
+    }
+
+    renderModal({ detail: feishuError, onRequestAction, statusLabel: () => 'connectors.status.error' })
+
+    // Overview: BOTH Connect account and Check connection are exposed, error is localized, raw pluginId is never leaked.
+    expect(screen.getByRole('button', { name: 'connectors.action.authenticate' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'connectors.action.check' })).toBeInTheDocument()
+    expect(screen.getByRole('alert')).toHaveTextContent('connectors.error.setupFailed')
+    expect(screen.getByRole('dialog')).not.toHaveTextContent('office-feishu@haha-connectors')
+    expect(screen.getByText('connectors.detail.builtinCompanionSkills')).toBeInTheDocument()
+
+    // Connection & Auth tab: keeps error visible, shows CLI guidance and Connect account, avoids duplicate Test connection.
+    fireEvent.click(screen.getByRole('tab', { name: 'connectors.tabs.connection' }))
+    expect(screen.getByRole('alert')).toHaveTextContent('connectors.error.setupFailed')
+    expect(screen.getByText('connectors.detail.cliConnectionHint')).toBeInTheDocument()
+    expect(screen.getByText('connectors.detail.cliNeedsAuthHint')).toBeInTheDocument()
+    expect(screen.getByText('@larksuite/cli (1.0.95)')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'connectors.action.authenticate' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'connectors.action.check' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'connectors.detail.testConnection' })).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'connectors.action.authenticate' }))
+    expect(onRequestAction).toHaveBeenCalledWith(feishuError, 'authenticate', true)
+
+    fireEvent.click(screen.getByRole('button', { name: 'connectors.action.check' }))
+    expect(onRequestAction).toHaveBeenCalledWith(feishuError, 'check', true)
+  })
+
+  it('preserves specific backend error messages verbatim instead of replacing them with the generic fallback', () => {
+    const feishuSpecificError: ConnectorDto = {
+      ...customConnector,
+      id: 'feishu',
+      pluginId: 'office-feishu@haha-connectors',
+      source: 'builtin',
+      transport: 'cli',
+      trustState: undefined,
+      userConfigFields: undefined,
+      status: 'error',
+      failedPhase: 'checking',
+      error: 'lark-cli: user token expired, please run auth login',
+    }
+    renderModal({ detail: feishuSpecificError })
+
+    expect(screen.getByRole('alert')).toHaveTextContent('lark-cli: user token expired, please run auth login')
+    expect(screen.getByRole('alert')).not.toHaveTextContent('connectors.error.setupFailed')
+  })
+
+  it('supports direct enable/disable, uninstall, and component summary display for third-party plugins', async () => {
+    const onTogglePlugin = vi.fn().mockResolvedValue(undefined)
+    const onUninstallPlugin = vi.fn()
+    const onManagePlugin = vi.fn()
+    const pluginItem: ConnectorDto = {
+      ...customConnector,
+      id: 'plugin:code-review@official',
+      displayName: 'Code Review',
+      pluginId: 'code-review@official',
+      source: 'plugin',
+      trustState: undefined,
+      editable: false,
+      removable: false,
+      installed: true,
+      enabled: true,
+      status: 'configured',
+      connection: 'connected',
+      userConfigFields: undefined,
+      tools: undefined,
+      endpoint: undefined,
+      pluginScope: 'user',
+      pluginMarketplace: 'claude-plugins-official',
+      pluginComponents: {
+        skills: 2,
+        commands: 3,
+        agents: 1,
+        hooks: 1,
+        mcpServers: 0,
+        lspServers: 1,
+      },
+    }
+
+    const { rerender } = renderModal({
+      detail: pluginItem,
+      onTogglePlugin,
+      onUninstallPlugin,
+      onManagePlugin,
+    })
+
+    expect(screen.getAllByText('claude-plugins-official')).toHaveLength(1)
+    expect(screen.getByText('settings.plugins.scope.user')).toBeInTheDocument()
+    expect(screen.getByText('settings.plugins.capability.skills')).toBeInTheDocument()
+    expect(screen.getByText('connectors.detail.pluginComponent.commands')).toBeInTheDocument()
+    expect(screen.getByText('settings.plugins.capability.agents')).toBeInTheDocument()
+    expect(screen.getByText('connectors.detail.pluginComponent.hooks')).toBeInTheDocument()
+    expect(screen.getByText('connectors.detail.pluginComponent.lspServers')).toBeInTheDocument()
+    expect(screen.getByRole('dialog')).not.toHaveTextContent('code-review@official')
+
+    fireEvent.click(screen.getByRole('button', { name: 'settings.plugins.disable' }))
+    await waitFor(() => expect(onTogglePlugin).toHaveBeenCalledWith(pluginItem, false))
+
+    fireEvent.click(screen.getByRole('button', { name: 'settings.plugins.uninstall' }))
+    expect(onUninstallPlugin).toHaveBeenCalledWith(pluginItem)
+
+    // Disabled plugin switches button to Enable.
+    rerender(
+      <ConnectorDetailModal
+        detail={{ ...pluginItem, enabled: false, status: 'disabled', connection: 'disconnected' }}
+        open
+        mode="plugins"
+        error={null}
+        localError={null}
+        pending={false}
+        starting={false}
+        configuration={{}}
+        invalidFields={{}}
+        name={(item) => item.displayName || item.id}
+        nativeText={(item, field) => (field === 'name' ? item.displayName || item.id : item.description || '')}
+        isTool={() => false}
+        statusLabel={() => 'Disabled'}
+        statusTone={() => 'neutral'}
+        phaseLabel={(p) => p}
+        onClose={vi.fn()}
+        onConfigChange={vi.fn()}
+        onRequestAction={vi.fn()}
+        onDirectAction={vi.fn()}
+        onStart={vi.fn()}
+        onOpenUrl={vi.fn()}
+        onApproveTrust={vi.fn().mockResolvedValue(undefined)}
+        onToggleTool={vi.fn().mockResolvedValue(undefined)}
+        onTogglePlugin={onTogglePlugin}
+        onUninstallPlugin={onUninstallPlugin}
+        onManagePlugin={onManagePlugin}
+      />,
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'settings.plugins.enable' }))
+    await waitFor(() => expect(onTogglePlugin).toHaveBeenCalledWith(expect.objectContaining({ id: pluginItem.id }), true))
+  })
+
+  it('exposes userConfig form and Save settings for non-MCP third-party plugins even when collection=tools/transport=skills', async () => {
+    const onSavePluginOptions = vi.fn().mockResolvedValue(undefined)
+    const nonMcpPlugin: ConnectorDto = {
+      ...customConnector,
+      id: 'plugin:workflow-pack@team',
+      displayName: 'Workflow Pack',
+      pluginId: 'workflow-pack@team',
+      source: 'plugin',
+      collection: 'tools',
+      transport: 'skills',
+      trustState: undefined,
+      endpoint: undefined,
+      tools: undefined,
+      enabled: true,
+      installed: true,
+      status: 'needs-auth',
+      connection: 'needs-auth',
+      userConfigFields: [{ key: 'workspaceId', title: 'Workspace ID', type: 'string', required: true }],
+    }
+
+    renderModal({
+      detail: nonMcpPlugin,
+      isTool: (item) => item.collection === 'tools' || item.transport === 'skills',
+      configuration: { workspaceId: 'ws-42' },
+      onSavePluginOptions,
+    })
+
+    // Overview offers direct jump to configure connection despite collection=tools.
+    fireEvent.click(screen.getByRole('button', { name: 'connectors.detail.configureConnection' }))
+    expect(screen.getByLabelText(/Workspace ID/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'settings.plugins.optionsSave' }))
+    await waitFor(() => expect(onSavePluginOptions).toHaveBeenCalledWith(nonMcpPlugin))
+  })
+
+  it('omits OAuth authorize on mcp-stdio and unauthenticated http-api, avoids duplicate auth buttons on OAuth MCP, and guards mid-operation actions', () => {
+    const stdioCustom: ConnectorDto = {
+      ...customConnector,
+      customKind: 'mcp-stdio',
+      mcpTransport: 'stdio',
+      endpoint: undefined,
+      command: 'npx',
+      args: ['-y', 'demo-mcp'],
+      trustState: 'trusted',
+      authType: 'none',
+      userConfigFields: undefined,
+      status: 'needs-auth',
+      connection: 'needs-auth',
+    }
+    const view = renderModal({ detail: stdioCustom })
+    fireEvent.click(screen.getByRole('tab', { name: 'connectors.tabs.connection' }))
+    expect(screen.queryByRole('button', { name: 'connectors.detail.oauthAuthorize' })).not.toBeInTheDocument()
+
+    // Unauthenticated http-api with no configFields must never show OAuth authorize.
+    const unauthHttpApi: ConnectorDto = {
+      ...stdioCustom,
+      id: 'intranet-status-api',
+      customKind: 'http-api',
+      mcpTransport: undefined,
+      command: undefined,
+      httpApi: { baseUrl: 'http://status.internal', endpoints: [] },
+    }
+    view.rerender(
+      <ConnectorDetailModal
+        detail={unauthHttpApi}
+        open
+        mode="plugins"
+        error={null}
+        localError={null}
+        pending={false}
+        starting={false}
+        configuration={{}}
+        invalidFields={{}}
+        name={(item) => item.displayName || item.id}
+        nativeText={(item, field) => (field === 'name' ? item.displayName || item.id : item.description || '')}
+        isTool={() => false}
+        statusLabel={() => 'Configured'}
+        statusTone={() => 'success'}
+        phaseLabel={(p) => p}
+        onClose={vi.fn()}
+        onConfigChange={vi.fn()}
+        onRequestAction={vi.fn()}
+        onDirectAction={vi.fn()}
+        onStart={vi.fn()}
+        onOpenUrl={vi.fn()}
+        onApproveTrust={vi.fn().mockResolvedValue(undefined)}
+        onToggleTool={vi.fn().mockResolvedValue(undefined)}
+      />,
+    )
+    expect(screen.queryByRole('button', { name: 'connectors.detail.oauthAuthorize' })).not.toBeInTheDocument()
+
+    // Installed OAuth MCP on Connection tab shows ONE primary OAuth button (suppresses duplicate footer connectService).
+    const oauthMcp: ConnectorDto = {
+      ...customConnector,
+      id: 'notion',
+      source: 'builtin',
+      trustState: undefined,
+      authType: 'oauth',
+      userConfigFields: undefined,
+      status: 'needs-auth',
+      connection: 'needs-auth',
+    }
+    view.rerender(
+      <ConnectorDetailModal
+        detail={oauthMcp}
+        open
+        mode="plugins"
+        error={null}
+        localError={null}
+        pending={false}
+        starting={false}
+        configuration={{}}
+        invalidFields={{}}
+        name={(item) => item.displayName || item.id}
+        nativeText={(item, field) => (field === 'name' ? item.displayName || item.id : item.description || '')}
+        isTool={() => false}
+        statusLabel={() => 'Needs auth'}
+        statusTone={() => 'warning'}
+        phaseLabel={(p) => p}
+        onClose={vi.fn()}
+        onConfigChange={vi.fn()}
+        onRequestAction={vi.fn()}
+        onDirectAction={vi.fn()}
+        onStart={vi.fn()}
+        onOpenUrl={vi.fn()}
+        onApproveTrust={vi.fn().mockResolvedValue(undefined)}
+        onToggleTool={vi.fn().mockResolvedValue(undefined)}
+      />,
+    )
+    fireEvent.click(screen.getByRole('tab', { name: 'connectors.tabs.connection' }))
+    expect(screen.getByRole('button', { name: 'connectors.detail.oauthAuthorize' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'connectors.connectService' })).not.toBeInTheDocument()
+
+    // Active operation hides action buttons (preventing 409 conflicts) while keeping Cancel available.
+    const inFlight: ConnectorDto = {
+      ...oauthMcp,
+      status: 'authorizing',
+      operation: { id: 'op-1', kind: 'authenticate', phase: 'authorizing', startedAt: '2026-12-09T00:00:00Z' },
+    }
+    view.rerender(
+      <ConnectorDetailModal
+        detail={inFlight}
+        open
+        mode="plugins"
+        error={null}
+        localError={null}
+        pending={false}
+        starting={false}
+        configuration={{}}
+        invalidFields={{}}
+        name={(item) => item.displayName || item.id}
+        nativeText={(item, field) => (field === 'name' ? item.displayName || item.id : item.description || '')}
+        isTool={() => false}
+        statusLabel={() => 'Authorizing'}
+        statusTone={() => 'info'}
+        phaseLabel={(p) => p}
+        onClose={vi.fn()}
+        onConfigChange={vi.fn()}
+        onRequestAction={vi.fn()}
+        onDirectAction={vi.fn()}
+        onStart={vi.fn()}
+        onOpenUrl={vi.fn()}
+        onApproveTrust={vi.fn().mockResolvedValue(undefined)}
+        onToggleTool={vi.fn().mockResolvedValue(undefined)}
+      />,
+    )
+    expect(screen.queryByRole('button', { name: 'connectors.detail.oauthAuthorize' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'connectors.detail.testConnection' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'common.cancel' })).toBeInTheDocument()
+  })
+
+  it('keeps #connector-error and detail.error visible across tools and skills tabs so aria-describedby never dangles', () => {
+    const trustedWithError: ConnectorDto = {
+      ...customConnector,
+      trustState: 'trusted',
+      status: 'error',
+      failedPhase: 'checking',
+      error: 'Upstream 503',
+    }
+    renderModal({ detail: trustedWithError, localError: 'Network error' })
+
+    fireEvent.click(screen.getByRole('tab', { name: /connectors\.tabs\.tools/ }))
+    expect(document.getElementById('connector-error')).toBeInTheDocument()
+    expect(screen.getByText('Upstream 503')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('tab', { name: 'connectors.tabs.skills' }))
+    expect(document.getElementById('connector-error')).toBeInTheDocument()
+    expect(screen.getByText('Upstream 503')).toBeInTheDocument()
+  })
+
+  it('defensively treats native feishu DTO with omitted transport as CLI on both Overview and Connection tabs', () => {
+    const feishuOmittedTransport: ConnectorDto = {
+      id: 'feishu',
+      displayName: '飞书',
+      description: 'Feishu workplace collaboration',
+      pluginId: 'office-feishu@haha-connectors',
+      packageName: '@larksuite/cli',
+      version: '1.0.95',
+      installedVersion: '1.0.95',
+      homepage: 'https://github.com/larksuite/cli',
+      credentialMode: 'shared',
+      platforms: ['darwin-arm64'],
+      transport: undefined,
+      source: 'builtin',
+      supported: true,
+      installed: true,
+      enabled: false,
+      connection: 'needs-auth',
+      runtime: 'missing',
+      status: 'needs-auth',
+    }
+
+    renderModal({ detail: feishuOmittedTransport, statusLabel: () => 'connectors.status.needs-auth' })
+
+    // Overview shows BOTH Connect account and Check connection.
+    expect(screen.getByRole('button', { name: 'connectors.action.authenticate' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'connectors.action.check' })).toBeInTheDocument()
+
+    // Connection & Auth tab renders CLI account/package rows and CLI guidance.
+    fireEvent.click(screen.getByRole('tab', { name: 'connectors.tabs.connection' }))
+    expect(screen.getByText('@larksuite/cli (1.0.95)')).toBeInTheDocument()
+    expect(screen.getByText('connectors.detail.cliConnectionHint')).toBeInTheDocument()
+    expect(screen.getByText('connectors.detail.cliNeedsAuthHint')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'connectors.action.authenticate' })).toBeInTheDocument()
+    expect(screen.queryByText('connectors.detail.noConnectionSettings')).not.toBeInTheDocument()
+  })
+
+  it('omits duplicate plugin badge and misleading remote-service copy for non-MCP third-party plugins', () => {
+    const nonMcpPlugin: ConnectorDto = {
+      ...customConnector,
+      id: 'plugin:commands-only@local-mkt',
+      displayName: 'Commands Only Pack',
+      description: 'Adds custom slash commands and hooks',
+      pluginId: 'commands-only@local-mkt',
+      source: 'plugin',
+      collection: 'tools',
+      transport: 'skills',
+      trustState: undefined,
+      endpoint: undefined,
+      command: undefined,
+      tools: undefined,
+      userConfigFields: undefined,
+      requirements: undefined,
+      installed: true,
+      enabled: true,
+      status: 'configured',
+      connection: 'connected',
+      pluginScope: 'user',
+      pluginMarketplace: 'local-mkt',
+      pluginComponents: {
+        skills: 0,
+        commands: 1,
+        agents: 0,
+        hooks: 1,
+        mcpServers: 0,
+        lspServers: 0,
+      },
+    }
+
+    renderModal({
+      detail: nonMcpPlugin,
+      nativeText: (item, field) => {
+        if (field === 'name') return item.displayName || item.id
+        if (field === 'description') return item.description || ''
+        if (field === 'requirements') return ''
+        return ''
+      },
+      statusLabel: () => 'connectors.status.configured',
+    })
+
+    // Only one plugin badge in the Overview status row (no duplicate plain text + outline badge).
+    const statusRow = screen.getByText('connectors.status.configured').parentElement!
+    expect(within(statusRow).getAllByText('connectors.source.plugin')).toHaveLength(1)
+    expect(screen.queryByText('connectors.remoteRequirements')).not.toBeInTheDocument()
+    expect(screen.queryByText('connectors.isolated')).not.toBeInTheDocument()
+    expect(screen.queryByText('connectors.localVerification')).not.toBeInTheDocument()
   })
 })

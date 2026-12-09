@@ -39,7 +39,7 @@ import { TabAttentionJump } from './TabAttentionJump'
 import { WindowControls, showWindowControls } from './WindowControls'
 import { OpenProjectMenu } from './OpenProjectMenu'
 import { detectPlatform } from '../../lib/workspace/shortcuts'
-import { AppWindow, Bot, CalendarClock, ChevronLeft, ChevronRight, Link, Network, PanelRight, Settings, SquareTerminal, Store, X, type LucideIcon } from 'lucide-react'
+import { AppWindow, Bot, CalendarClock, ChevronLeft, ChevronRight, Network, PanelRight, Puzzle, Settings, SquareTerminal, X, type LucideIcon } from 'lucide-react'
 import { WorkspaceLayoutControls } from './WorkspaceLayoutControls'
 import { ActionDialog } from '@/components/ui/ActionDialog'
 import {
@@ -100,8 +100,8 @@ function clippedSide(
 const TAB_TYPE_ICON: Partial<Record<TabType, LucideIcon>> = {
   settings: Settings,
   scheduled: CalendarClock,
-  market: Store,
-  connectors: Link,
+  market: Puzzle,
+  connectors: Puzzle,
   terminal: SquareTerminal,
   workbench: PanelRight,
   subagent: Bot,

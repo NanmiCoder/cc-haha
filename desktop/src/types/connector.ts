@@ -13,6 +13,7 @@ export type {
   ConnectorUserConfigField,
   ConnectorToolInfo,
   ConnectorSkillInfo,
+  ConnectorPluginComponents,
   CustomConnectorAuth,
   HttpApiEndpointSpec,
   HttpApiConnectorSpec,

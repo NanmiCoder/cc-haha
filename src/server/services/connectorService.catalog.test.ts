@@ -69,3 +69,43 @@ test.each(ALL_CONNECTORS)('$id gates readiness on chat capabilities through conn
     expect(required).toHaveLength(3)
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
+
+test('real catalog native CLI connectors always serialize transport=cli via list() and get()', () => {
+  const root = mkdtempSync(join(tmpdir(), 'connector-catalog-transport-'))
+  try {
+    const service = new ConnectorService({
+      root,
+      definitions: ALL_CONNECTORS,
+      createAdapter: () => { throw new Error('unused') },
+      bridge: {
+        installConnectorPlugin: async () => {},
+        setConnectorPluginEnabled: async () => {},
+        removeConnectorPlugin: async () => {},
+        isConnectorPluginReady: async () => true,
+        reloadConnectorSessions: async () => {},
+      },
+    })
+    const listed = new Map(service.list().map((item) => [item.id, item]))
+    for (const id of ['feishu', 'dingtalk', 'wecom'] as const) {
+      expect(listed.get(id)?.transport).toBe('cli')
+      expect(service.get(id).transport).toBe('cli')
+    }
+    // Defensive default when a builtin native CLI definition omits transport
+    const legacyDef = { ...ALL_CONNECTORS.find((d) => d.id === 'feishu')!, transport: undefined }
+    const legacyService = new ConnectorService({
+      root,
+      definitions: [legacyDef],
+      createAdapter: () => { throw new Error('unused') },
+      bridge: {
+        installConnectorPlugin: async () => {},
+        setConnectorPluginEnabled: async () => {},
+        removeConnectorPlugin: async () => {},
+        isConnectorPluginReady: async () => true,
+        reloadConnectorSessions: async () => {},
+      },
+    })
+    expect(legacyService.get('feishu').transport).toBe('cli')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})

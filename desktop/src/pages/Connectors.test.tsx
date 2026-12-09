@@ -3,7 +3,9 @@ import '@testing-library/jest-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ALL_CONNECTORS } from '../../../src/services/connectors/catalog'
 import { Connectors } from './Connectors'
+import { pluginsApi } from '@/api/plugins'
 import { useConnectorStore } from '@/stores/connectorStore'
+import { usePluginStore } from '@/stores/pluginStore'
 import { en } from '@/i18n/locales/en'
 import { zh } from '@/i18n/locales/zh'
 import { jp } from '@/i18n/locales/jp'
@@ -13,7 +15,7 @@ const mocks = vi.hoisted(() => ({ create: vi.fn(), draft: vi.fn(), open: vi.fn()
 vi.mock('@/i18n', () => ({ useTranslation: () => (key: string) => mocks.translations?.[key] ?? key }))
 vi.mock('@/stores/sessionStore', () => ({ useSessionStore: { getState: () => ({ createSession: mocks.create, setActiveSession: mocks.active }) } }))
 vi.mock('@/stores/chatStore', () => ({ useChatStore: { getState: () => ({ setComposerDraft: mocks.draft }) } }))
-vi.mock('@/stores/tabStore', () => ({ useTabStore: { getState: () => ({ openTab: mocks.open }) } }))
+vi.mock('@/stores/tabStore', () => ({ SETTINGS_TAB_ID: '__settings__', useTabStore: { getState: () => ({ openTab: mocks.open }) } }))
 vi.mock('@/lib/desktopHost', () => ({ getDesktopHost: () => ({ shell: { open: mocks.external } }) }))
 const item: ConnectorDto = { id: 'feishu', pluginId: 'feishu', packageName: 'feishu-cli', version: '1', homepage: 'https://example.test', credentialMode: 'shared', platforms: ['darwin-arm64'], supported: true, installed: true, enabled: true, connection: 'needs-auth', runtime: 'missing', status: 'needs-auth' }
 const refresh = vi.fn(async () => {})
@@ -477,4 +479,192 @@ it('renders custom and third-party plugin badges, filters by scopeFilter, and ap
   expect(screen.getByRole('button', { name: 'Sentry Plugin' })).toBeInTheDocument()
   expect(screen.queryByRole('button', { name: 'Custom Wiki' })).not.toBeInTheDocument()
   expect(screen.getByText('connectors.source.plugin')).toBeInTheDocument()
+})
+
+it('renders no duplicate h1 and manages third-party plugins directly with enable/disable, uninstall, and localized settings fallback', async () => {
+  const enableSpy = vi.spyOn(pluginsApi, 'enable').mockResolvedValue({ ok: true, message: 'enabled' })
+  const disableSpy = vi.spyOn(pluginsApi, 'disable').mockResolvedValue({ ok: true, message: 'disabled' })
+  const uninstallSpy = vi.spyOn(pluginsApi, 'uninstall').mockResolvedValue({ ok: true, message: 'uninstalled' })
+  const reloadSpy = vi.spyOn(pluginsApi, 'reload').mockResolvedValue({
+    ok: true,
+    summary: { enabled: 1, skills: 1, errors: 0 },
+  } as never)
+  const fetchPluginsSpy = vi.spyOn(usePluginStore.getState(), 'fetchPlugins').mockResolvedValue(undefined)
+  const fetchPluginDetailSpy = vi.spyOn(usePluginStore.getState(), 'fetchPluginDetail').mockResolvedValue(undefined)
+
+  const pluginItem: ConnectorDto = {
+    ...remote,
+    id: 'plugin:sentry@team',
+    displayName: 'Sentry Plugin',
+    pluginId: 'sentry@team',
+    pluginScope: 'user',
+    pluginMarketplace: 'team-market',
+    source: 'plugin',
+    enabled: true,
+    installed: true,
+    status: 'configured',
+    connection: 'connected',
+    setupFields: undefined,
+  }
+  useConnectorStore.setState({ items: [pluginItem] })
+
+  try {
+    render(<Connectors management scopeFilter="plugins" />)
+    expect(screen.queryByRole('heading', { level: 1 })).not.toBeInTheDocument()
+
+    // Direct Disable in management card.
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'settings.plugins.disable' }))
+    })
+    expect(disableSpy).toHaveBeenCalledWith({ id: 'sentry@team', scope: 'user', cwd: undefined })
+    expect(refresh).toHaveBeenCalled()
+    expect(fetchPluginsSpy).toHaveBeenCalled()
+
+    // Direct Enable when plugin is disabled.
+    act(() => {
+      useConnectorStore.setState({ items: [{ ...pluginItem, enabled: false, status: 'disabled', connection: 'disconnected' }] })
+    })
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'settings.plugins.enable' }))
+    })
+    expect(enableSpy).toHaveBeenCalledWith({ id: 'sentry@team', scope: 'user', cwd: undefined })
+
+    // Open detail modal and verify localized sidebar.settings tab title on secondary manage link.
+    fireEvent.click(screen.getByRole('button', { name: 'Sentry Plugin' }))
+    fireEvent.click(screen.getByRole('button', { name: 'connectors.detail.managePlugin' }))
+    expect(mocks.open).toHaveBeenCalledWith('__settings__', 'sidebar.settings', 'settings')
+    expect(fetchPluginDetailSpy).toHaveBeenCalledWith('sentry@team', undefined)
+
+    // Direct Uninstall with ConfirmDialog from management card.
+    fireEvent.click(screen.getByRole('button', { name: 'settings.plugins.uninstall' }))
+    const dialog = screen.getByRole('dialog')
+    expect(dialog).toHaveTextContent('settings.plugins.confirmUninstall')
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole('button', { name: 'settings.plugins.uninstall' }))
+    })
+    expect(uninstallSpy).toHaveBeenCalledWith({
+      id: 'sentry@team',
+      scope: 'user',
+      keepData: false,
+      cwd: undefined,
+    })
+    expect(reloadSpy).toHaveBeenCalled()
+  } finally {
+    enableSpy.mockRestore()
+    disableSpy.mockRestore()
+    uninstallSpy.mockRestore()
+    reloadSpy.mockRestore()
+    fetchPluginsSpy.mockRestore()
+    fetchPluginDetailSpy.mockRestore()
+  }
+})
+
+it('routes project-scoped plugin actions with pluginProjectPath, preserves non-sensitive config on save, and matches sr-only heading to scopeFilter', async () => {
+  const disableSpy = vi.spyOn(pluginsApi, 'disable').mockResolvedValue({ ok: true, message: 'disabled' })
+  const uninstallSpy = vi.spyOn(pluginsApi, 'uninstall').mockResolvedValue({ ok: true, message: 'uninstalled' })
+  const saveOptionsSpy = vi.spyOn(pluginsApi, 'savePluginOptions').mockResolvedValue({
+    pluginId: 'lint-helper@corp',
+    fields: [],
+    values: {},
+    configuredSecretKeys: ['apiToken'],
+  })
+  const reloadSpy = vi.spyOn(pluginsApi, 'reload').mockResolvedValue({
+    ok: true,
+    summary: { enabled: 1, skills: 1, errors: 0 },
+  } as never)
+  const fetchPluginsSpy = vi.spyOn(usePluginStore.getState(), 'fetchPlugins').mockResolvedValue(undefined)
+  const fetchPluginDetailSpy = vi.spyOn(usePluginStore.getState(), 'fetchPluginDetail').mockResolvedValue(undefined)
+
+  const projectPlugin: ConnectorDto = {
+    ...remote,
+    id: 'plugin:lint-helper@corp',
+    displayName: 'Lint Helper',
+    pluginId: 'lint-helper@corp',
+    pluginScope: 'project',
+    pluginProjectPath: '/workspace/proj-alpha',
+    pluginMarketplace: 'corp-market',
+    source: 'plugin',
+    collection: 'tools',
+    transport: 'skills',
+    enabled: true,
+    installed: true,
+    status: 'needs-auth',
+    connection: 'needs-auth',
+    setupFields: undefined,
+    userConfigFields: [
+      { key: 'apiToken', title: 'API Token', type: 'string', sensitive: true, required: true },
+      { key: 'envName', title: 'Environment', type: 'string', required: false },
+    ],
+    configuredFields: { envName: 'staging' },
+  }
+  const unscopedPlugin: ConnectorDto = {
+    ...projectPlugin,
+    id: 'plugin:unscoped@corp',
+    displayName: 'Unscoped Plugin',
+    pluginId: 'unscoped@corp',
+    pluginScope: undefined,
+    pluginProjectPath: undefined,
+  }
+  useConnectorStore.setState({ items: [projectPlugin, unscopedPlugin] })
+
+  try {
+    const view = render(<Connectors scopeFilter="connectors" />)
+    expect(screen.getByRole('heading', { level: 2, name: 'extensions.connectors' })).toBeInTheDocument()
+
+    view.rerender(<Connectors management scopeFilter="plugins" />)
+    expect(screen.getByRole('heading', { level: 2, name: 'extensions.plugins' })).toBeInTheDocument()
+    // Non-MCP plugin in needs-auth reports real needs-auth status, not skillsPending.
+    expect(screen.getAllByText('connectors.status.needs-auth')).toHaveLength(2)
+    expect(screen.queryByText('connectors.skillsPending')).not.toBeInTheDocument()
+
+    // Disable passes project scope & pluginProjectPath.
+    await act(async () => {
+      fireEvent.click(screen.getAllByRole('button', { name: 'settings.plugins.disable' })[0]!)
+    })
+    expect(disableSpy).toHaveBeenCalledWith({
+      id: 'lint-helper@corp',
+      scope: 'project',
+      cwd: '/workspace/proj-alpha',
+    })
+
+    // Save plugin options passes cwd and clears only sensitive field while keeping non-sensitive input.
+    fireEvent.click(screen.getByRole('button', { name: 'Lint Helper' }))
+    fireEvent.click(screen.getByRole('tab', { name: 'connectors.tabs.connection' }))
+    fireEvent.change(screen.getByLabelText(/API Token/), { target: { value: 'secret-token-123' } })
+    fireEvent.change(screen.getByLabelText(/Environment/), { target: { value: 'prod' } })
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'settings.plugins.optionsSave' }))
+    })
+    expect(saveOptionsSpy).toHaveBeenCalledWith({
+      id: 'lint-helper@corp',
+      values: { apiToken: 'secret-token-123', envName: 'prod' },
+      cwd: '/workspace/proj-alpha',
+    })
+    expect(screen.getByLabelText(/API Token/)).toHaveValue('')
+    expect(screen.getByLabelText(/Environment/)).toHaveValue('prod')
+
+    // Secondary manage link forwards pluginProjectPath cwd.
+    fireEvent.click(screen.getByRole('button', { name: 'connectors.detail.managePlugin' }))
+    expect(fetchPluginDetailSpy).toHaveBeenCalledWith('lint-helper@corp', '/workspace/proj-alpha')
+
+    // Unscoped plugin uninstall defaults scope to 'user' (never undefined).
+    fireEvent.click(screen.getAllByRole('button', { name: 'settings.plugins.uninstall' })[1]!)
+    const dialog = screen.getByRole('dialog')
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole('button', { name: 'settings.plugins.uninstall' }))
+    })
+    expect(uninstallSpy).toHaveBeenCalledWith({
+      id: 'unscoped@corp',
+      scope: 'user',
+      keepData: false,
+      cwd: undefined,
+    })
+  } finally {
+    disableSpy.mockRestore()
+    uninstallSpy.mockRestore()
+    saveOptionsSpy.mockRestore()
+    reloadSpy.mockRestore()
+    fetchPluginsSpy.mockRestore()
+    fetchPluginDetailSpy.mockRestore()
+  }
 })

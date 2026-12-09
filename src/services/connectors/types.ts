@@ -37,6 +37,15 @@ export type ConnectorSkillInfo = {
   description?: string
 }
 
+export type ConnectorPluginComponents = {
+  skills: number
+  commands: number
+  agents: number
+  hooks: number
+  mcpServers: number
+  lspServers: number
+}
+
 export type CustomConnectorAuth =
   | { type: 'none' }
   | { type: 'api-key', in: 'header' | 'query', name: string, prefix?: string, fieldKey?: string }
@@ -185,6 +194,10 @@ export type ConnectorDto = ConnectorDefinition & {
   auth?: CustomConnectorAuth
   skillMarkdown?: string
   httpApi?: HttpApiConnectorSpec
+  pluginScope?: 'user' | 'project' | 'local'
+  pluginProjectPath?: string
+  pluginMarketplace?: string
+  pluginComponents?: ConnectorPluginComponents
 }
 
 export type ConnectorActionOptions = {

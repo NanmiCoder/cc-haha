@@ -92,7 +92,7 @@ type McpMutationBody = {
 
 type McpSessionSyncDto = {
   applied: boolean
-  reason?: 'not_running' | 'different_project' | 'failed' | 'no_session' | 'lean_profile'
+  reason?: 'not_running' | 'different_project' | 'failed' | 'no_session' | 'lean_profile' | 'unsupported_runtime'
   error?: string
 }
 
@@ -220,6 +220,9 @@ async function syncMcpActionToSession(
   if (!conversationService.hasSession(sessionId)) {
     return { applied: false, reason: 'not_running' }
   }
+  if (conversationService.isAntigravitySession?.(sessionId)) {
+    return { applied: false, reason: 'unsupported_runtime' }
+  }
 
   const sessionCwd = conversationService.getSessionWorkDir(sessionId)
   if (!sessionCwd || normalizePathForConfigKey(getProjectPathForConfig(sessionCwd)) !==
@@ -247,6 +250,9 @@ async function syncMcpActionToSession(
   if (!conversationService.hasSession(sessionId)) {
     return { applied: false, reason: 'not_running' }
   }
+  if (conversationService.isAntigravitySession?.(sessionId)) {
+    return { applied: false, reason: 'unsupported_runtime' }
+  }
   if (launchInfo?.agentProfile === 'lean') return { applied: false, reason: 'lean_profile' }
 
   try {
@@ -261,6 +267,14 @@ async function syncMcpActionToSession(
     // That cancellation must not mask a successful sync in another session.
     if (!conversationService.hasSession(sessionId)) {
       return { applied: false, reason: 'not_running' }
+    }
+    if (
+      error &&
+      typeof error === 'object' &&
+      'code' in error &&
+      (error as { code?: unknown }).code === 'ANTIGRAVITY_UNSUPPORTED'
+    ) {
+      return { applied: false, reason: 'unsupported_runtime' }
     }
     return {
       applied: false,

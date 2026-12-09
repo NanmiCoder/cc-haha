@@ -169,7 +169,7 @@ vi.mock('../../api/sessions', () => ({
 vi.mock('../../i18n', () => ({
   useTranslation: () => (key: string, params?: Record<string, string | number>) => {
     const translations: Record<string, string> = {
-      'sidebar.extensions': 'Extension Market',
+      'sidebar.extensions': 'Plugins',
       'sidebar.sessionNeedsAttention': 'Waiting for your approval',
       'tabs.close': 'Close',
       'tabs.closeOthers': 'Close Others',
@@ -1396,7 +1396,7 @@ describe('TabBar', () => {
     const glyphOf = (title: string) => screen.getByText(title).previousElementSibling
     expect(glyphOf('Idle Session')?.querySelector('svg')).toBeNull()
     expect(glyphOf('Terminal')?.querySelector('[data-tab-type-icon="terminal"]')).toHaveClass('lucide-square-terminal')
-    expect(glyphOf('Extension Market')?.querySelector('[data-tab-type-icon="market"]')).toHaveClass('lucide-store')
+    expect(glyphOf('Plugins')?.querySelector('[data-tab-type-icon="market"]')).toHaveClass('lucide-puzzle')
     // Glyphs are svg now; no icon-font ligature text leaks into the title row.
     expect(glyphOf('Terminal')?.textContent).toBe('')
   })
@@ -1992,7 +1992,7 @@ describe('TabBar', () => {
     for (const [title, id] of [
       ['Localized Settings', '__settings__'],
       ['Terminal', '__terminal__1'],
-      ['Extension Market', '__market__'],
+      ['Plugins', '__market__'],
       ['Header session', 'header-session'],
     ] as const) {
       fireEvent.click(screen.getByText(title))
@@ -2844,7 +2844,7 @@ describe('TabBar', () => {
       render(<TabBar />)
     })
 
-    fireEvent.click(screen.getByLabelText('Close Extension Market'))
+    fireEvent.click(screen.getByLabelText('Close Plugins'))
 
     expect(disconnectSession).not.toHaveBeenCalled()
     expect(useTabStore.getState().tabs.map((tab) => tab.sessionId)).toEqual(['tab-1'])

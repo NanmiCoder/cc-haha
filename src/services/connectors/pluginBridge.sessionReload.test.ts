@@ -59,3 +59,24 @@ test('an unrelated plugin load error in a chat does not veto the connector reloa
   })
   await expect(reloadConnectorSessions(undefined, remote)).resolves.toBeUndefined()
 })
+
+test('mixed Antigravity and Claude sessions skip Antigravity without failing connector reload', async () => {
+  spyOn(conversationService, 'getActiveSessions').mockReturnValue(['ag-tab', 'claude-tab'])
+  spyOn(conversationService, 'hasSession').mockReturnValue(true)
+  spyOn(conversationService, 'isAntigravitySession').mockImplementation((id: string) => id === 'ag-tab')
+  const requestControl = spyOn(conversationService, 'requestControl').mockResolvedValue({
+    plugins: [{ source: remote.pluginId }],
+    commands: [{ name: remoteSkill.skillName }],
+    mcpServers: [{ name: 'plugin:office-supabase:service', status: 'connected', tools: [{ name: 'list_tables' }] }],
+    error_count: 0,
+  })
+
+  await expect(reloadConnectorSessions('ag-tab', remote)).resolves.toBeUndefined()
+  expect(requestControl.mock.calls.map(call => call[0])).toEqual(['claude-tab'])
+
+  // Even when only Antigravity sessions are active, reload succeeds without throwing
+  spyOn(conversationService, 'getActiveSessions').mockReturnValue(['ag-tab'])
+  requestControl.mockClear()
+  await expect(reloadConnectorSessions('ag-tab', remote)).resolves.toBeUndefined()
+  expect(requestControl).not.toHaveBeenCalled()
+})

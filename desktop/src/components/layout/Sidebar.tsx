@@ -1,6 +1,6 @@
 import { forwardRef, useEffect, useLayoutEffect, useState, useCallback, useMemo, useRef } from 'react'
 import { createPortal } from 'react-dom'
-import { Archive, Bell, CalendarClock, Check, ChevronRight, Clock, Copy, Download, Ellipsis, Folder, FolderOpen, FolderPlus, ListChecks, Pencil, Pin, PinOff, Plus, RefreshCw, RotateCcw, Search, Settings, Smartphone, SquarePen, Store, Trash2, X } from 'lucide-react'
+import { Archive, Bell, CalendarClock, Check, ChevronRight, Clock, Copy, Download, Ellipsis, Folder, FolderOpen, FolderPlus, ListChecks, Pencil, Pin, PinOff, Plus, Puzzle, RefreshCw, RotateCcw, Search, Settings, Smartphone, SquarePen, Trash2, X } from 'lucide-react'
 import { releaseWorkspaceSession } from '../../lib/workspace/releaseSession'
 import { useSessionStore } from '../../stores/sessionStore'
 import { useUIStore, type SidebarPosition } from '../../stores/uiStore'
@@ -1593,7 +1593,7 @@ export function Sidebar({
           onClick={() => {
             useTabStore.getState().openTab(MARKET_TAB_ID, t('sidebar.extensions'), 'market')
           }}
-          icon={<Store size={iconSize} strokeWidth={ICON_STROKE} aria-hidden="true" />}
+          icon={<Puzzle size={iconSize} strokeWidth={ICON_STROKE} aria-hidden="true" />}
         >
           {t('sidebar.extensions')}
         </NavItem>

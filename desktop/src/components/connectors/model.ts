@@ -12,6 +12,15 @@ export function isPluginConnector(connector: ConnectorDto): boolean {
   return connector.source === 'plugin'
 }
 
+export function isCliConnector(connector: ConnectorDto): boolean {
+  return !isCustomConnector(connector)
+    && !isPluginConnector(connector)
+    && connector.collection !== 'tools'
+    && connector.transport !== 'mcp'
+    && connector.transport !== 'skills'
+    && (connector.transport ?? 'cli') === 'cli'
+}
+
 export function getEffectiveConfigFields(connector: ConnectorDto): ConnectorUserConfigField[] {
   if (connector.userConfigFields?.length) return connector.userConfigFields
   if (!connector.setupFields?.length) return []
@@ -34,6 +43,7 @@ export function primaryAction(connector: ConnectorDto): Exclude<ConnectorAction,
     if (['prepare', 'downloading', 'extracting', 'verifying'].includes(connector.failedPhase || '')) return 'prepare'
     if (connector.transport === 'skills' || connector.collection === 'tools') return 'check'
     if (['authenticate', 'authorizing', 'awaiting-authorization', 'configuring-account'].includes(connector.failedPhase || '')) return 'authenticate'
+    if (isCliConnector(connector) && (!connector.accountLabel || connector.connection === 'needs-auth')) return 'authenticate'
     return 'check'
   }
   if (connector.transport === 'skills' || connector.collection === 'tools') return connector.enabled && (connector.status === 'ready' || connector.status === 'configured') ? null : 'check'

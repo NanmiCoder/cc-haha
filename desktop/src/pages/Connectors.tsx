@@ -99,7 +99,9 @@ export function Connectors({
   mode = 'plugins',
   scopeFilter = 'all',
   embedded = false,
+  scrollContainer = true,
   externalQuery,
+  onQueryChange,
   installedFilter = 'all',
   management = false,
   focusConnectorId,
@@ -109,7 +111,9 @@ export function Connectors({
   mode?: 'plugins' | 'skills'
   scopeFilter?: ConnectorScopeFilter
   embedded?: boolean
+  scrollContainer?: boolean
   externalQuery?: string
+  onQueryChange?: (query: string) => void
   installedFilter?: 'all' | 'installed' | 'installable'
   management?: boolean
   focusConnectorId?: string
@@ -136,9 +140,17 @@ export function Connectors({
   const [confirmation, setConfirmation] = useState<{ item: ConnectorDto, action: ConnectorAction, options: ConnectorActionOptions } | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<ConnectorDto | null>(null)
   const [deletingCustom, setDeletingCustom] = useState(false)
+  const [uninstallPluginTarget, setUninstallPluginTarget] = useState<ConnectorDto | null>(null)
+  const [uninstallingPlugin, setUninstallingPlugin] = useState(false)
+  const [pluginActionPending, setPluginActionPending] = useState<Record<string, boolean>>({})
   const [editingCustom, setEditingCustom] = useState<ConnectorDto | null>(null)
   const [localError, setLocalError] = useState<string | null>(null)
   const [starting, setStarting] = useState(false)
+
+  const handleQueryChange = (value: string) => {
+    setQuery(value)
+    onQueryChange?.(value)
+  }
 
   const operating = items.some((item) => item.operation) || Object.values(pending).some(Boolean)
 
@@ -170,11 +182,12 @@ export function Connectors({
     if (field === 'name') return item.displayName || item.packageName || item.id
     if (field === 'description') return item.description || item.capabilities?.join(' · ') || ''
     if (field === 'example') return item.example?.trim() || t('connectors.remoteExample', { name: item.displayName || item.id })
+    if (isPluginConnector(item) && item.transport !== 'mcp') return item.requirements || ''
     return item.requirements || t('connectors.remoteRequirements')
   }
 
   const name = (item: ConnectorDto) => nativeText(item, 'name')
-  const isTool = (item: ConnectorDto) => item.collection === 'tools' || item.transport === 'skills'
+  const isTool = (item: ConnectorDto) => !isPluginConnector(item) && (item.collection === 'tools' || item.transport === 'skills')
 
   const statusLabel = (item: ConnectorDto) => {
     if (needsTrustApproval(item)) {
@@ -330,6 +343,27 @@ export function Connectors({
     await updateTools(item.id, [...currentDisabled])
   }
 
+  const resolvePluginSessionContext = () => {
+    const state = useSessionStore.getState() as {
+      sessions?: Array<{ id: string; workDir?: string }>
+      activeSessionId?: string | null
+    }
+    const activeSessionId = state.activeSessionId || undefined
+    const activeSession = state.sessions?.find((session) => session.id === activeSessionId)
+    return {
+      cwd: activeSession?.workDir || undefined,
+      sessionId: activeSessionId,
+    }
+  }
+
+  const resolvePluginTarget = (item: ConnectorDto) => {
+    const { cwd: sessionCwd, sessionId } = resolvePluginSessionContext()
+    const scope = item.pluginScope ?? 'user'
+    const cwd = item.pluginProjectPath || sessionCwd || undefined
+    const mutationCwd = scope === 'project' || scope === 'local' ? cwd : undefined
+    return { scope, cwd, mutationCwd, sessionId }
+  }
+
   const handleSavePluginOptions = async (item: ConnectorDto) => {
     setLocalError(null)
     const fields = getEffectiveConfigFields(item)
@@ -345,21 +379,94 @@ export function Connectors({
         payloadValues[field.key] = value
       }
     }
+    const { cwd } = resolvePluginTarget(item)
     try {
-      await pluginsApi.savePluginOptions({ id: item.pluginId, values: payloadValues })
+      await pluginsApi.savePluginOptions({ id: item.pluginId, values: payloadValues, cwd })
       addToast({ type: 'success', message: t('settings.plugins.optionsSaved', { name: name(item) }) })
-      setConfiguration({})
+      const secretKeys = new Set(fields.filter((field) => field.sensitive).map((field) => field.key))
+      setConfiguration((current) => {
+        const next: ConnectorConfiguration = {}
+        for (const [key, value] of Object.entries(current)) {
+          if (!secretKeys.has(key)) next[key] = value
+        }
+        return next
+      })
       await refresh()
     } catch (err) {
       setLocalError(err instanceof Error ? err.message : t('settings.plugins.optionsSaveFailed'))
     }
   }
 
+  const handleTogglePlugin = async (item: ConnectorDto, enabled: boolean) => {
+    setLocalError(null)
+    setPluginActionPending((state) => ({ ...state, [item.id]: true }))
+    const { scope, cwd, mutationCwd, sessionId } = resolvePluginTarget(item)
+    const payload = {
+      id: item.pluginId,
+      scope,
+      cwd: mutationCwd,
+    }
+    try {
+      if (enabled) {
+        await pluginsApi.enable(payload)
+      } else {
+        await pluginsApi.disable(payload)
+      }
+      await Promise.resolve(pluginsApi.reload?.(cwd, sessionId)).catch(() => {})
+      addToast({
+        type: 'success',
+        message: t(enabled ? 'connectors.plugin.enabledToast' : 'connectors.plugin.disabledToast', {
+          name: name(item),
+        }),
+      })
+      await refresh()
+      void usePluginStore.getState().fetchPlugins?.(cwd)
+    } catch (err) {
+      const message = err instanceof Error ? err.message : t('connectors.plugin.actionFailed')
+      setLocalError(message)
+      addToast({ type: 'error', message })
+    } finally {
+      setPluginActionPending((state) => ({ ...state, [item.id]: false }))
+    }
+  }
+
+  const handleConfirmUninstallPlugin = async () => {
+    if (!uninstallPluginTarget) return
+    const target = uninstallPluginTarget
+    setUninstallingPlugin(true)
+    setLocalError(null)
+    const { scope, cwd, mutationCwd, sessionId } = resolvePluginTarget(target)
+    try {
+      await pluginsApi.uninstall({
+        id: target.pluginId,
+        scope,
+        keepData: false,
+        cwd: mutationCwd,
+      })
+      await Promise.resolve(pluginsApi.reload?.(cwd, sessionId)).catch(() => {})
+      addToast({
+        type: 'success',
+        message: t('connectors.plugin.uninstalledToast', { name: name(target) }),
+      })
+      if (selected === target.id) closeDetail()
+      setUninstallPluginTarget(null)
+      await refresh()
+      void usePluginStore.getState().fetchPlugins?.(cwd)
+    } catch (err) {
+      const message = err instanceof Error ? err.message : t('connectors.plugin.actionFailed')
+      setLocalError(message)
+      addToast({ type: 'error', message })
+    } finally {
+      setUninstallingPlugin(false)
+    }
+  }
+
   const handleManagePlugin = (item: ConnectorDto) => {
+    const { cwd } = resolvePluginTarget(item)
     closeDetail()
     useUIStore.getState().setPendingSettingsTab('plugins')
-    useTabStore.getState().openTab(SETTINGS_TAB_ID, 'Settings', 'settings')
-    void usePluginStore.getState().fetchPluginDetail(item.pluginId)
+    useTabStore.getState().openTab(SETTINGS_TAB_ID, t('sidebar.settings'), 'settings')
+    void usePluginStore.getState().fetchPluginDetail(item.pluginId, cwd)
   }
 
   const handleConfirmDeleteCustom = async () => {
@@ -434,10 +541,18 @@ export function Connectors({
         ? 'extensions.searchPlugins'
         : 'extensions.searchAll'
 
+  const headingKey: TranslationKey = mode === 'skills'
+    ? 'extensions.skills'
+    : scopeFilter === 'connectors'
+      ? 'extensions.connectors'
+      : scopeFilter === 'plugins'
+        ? 'extensions.plugins'
+        : 'extensions.all'
+
   return (
-    <section className={`${embedded ? '' : 'scrollbar-autohide h-full overflow-y-auto'} bg-[var(--color-surface)] text-[var(--color-text-primary)]`}>
-      <div className={embedded ? 'py-4' : cx(EXTENSION_PAGE_COLUMN, 'pb-10 pt-5')}>
-        <h1 className="sr-only">{t(mode === 'skills' ? 'extensions.skills' : 'extensions.plugins')}</h1>
+    <section className={`${embedded || !scrollContainer ? '' : 'scrollbar-autohide h-full overflow-y-auto'} bg-[var(--color-surface)] text-[var(--color-text-primary)]`}>
+      <div className={embedded ? 'py-4' : cx(EXTENSION_PAGE_COLUMN, scrollContainer ? 'pb-10 pt-5' : 'pb-6 pt-5')}>
+        <h2 className="sr-only">{t(headingKey)}</h2>
         <header className={embedded ? '' : 'mb-4'}>
           {embedded && <h2 className="mb-3 text-[13px] font-semibold text-[var(--color-text-secondary)]">{t('extensions.featuredSkills')}</h2>}
           {!embedded && (
@@ -446,7 +561,7 @@ export function Connectors({
                 <SearchField
                   size="md"
                   value={query}
-                  onChange={setQuery}
+                  onChange={handleQueryChange}
                   label={t(searchPlaceholderKey)}
                   placeholder={t(searchPlaceholderKey)}
                   clearLabel={t('connectors.clear')}
@@ -570,15 +685,37 @@ export function Connectors({
                 statusTone={statusTone(item)}
                 added={item.installed || !!item.operation || management}
                 actionLabel={t('connectors.details')}
-                action={management && (item.installed || item.removable) && !item.operation && !isPluginConnector(item) ? (
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    disabled={pending[item.id]}
-                    onClick={() => item.removable ? setDeleteTarget(item) : requestAction(item, 'remove')}
-                  >
-                    {t(item.removable ? 'connectors.detail.delete' : 'market.uninstall.action')}
-                  </Button>
+                action={management && !item.operation ? (
+                  isPluginConnector(item) ? (
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        loading={Boolean(pluginActionPending[item.id])}
+                        disabled={Boolean(pluginActionPending[item.id])}
+                        onClick={() => void handleTogglePlugin(item, !item.enabled)}
+                      >
+                        {t(item.enabled ? 'settings.plugins.disable' : 'settings.plugins.enable')}
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="danger-ghost"
+                        disabled={Boolean(pluginActionPending[item.id])}
+                        onClick={() => setUninstallPluginTarget(item)}
+                      >
+                        {t('settings.plugins.uninstall')}
+                      </Button>
+                    </div>
+                  ) : (item.installed || item.removable) ? (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      disabled={pending[item.id]}
+                      onClick={() => item.removable ? setDeleteTarget(item) : requestAction(item, 'remove')}
+                    >
+                      {t(item.removable ? 'connectors.detail.delete' : 'market.uninstall.action')}
+                    </Button>
+                  ) : undefined
                 ) : undefined}
                 onDetails={() => showDetail(item)}
                 onAction={() => showDetail(item)}
@@ -601,18 +738,19 @@ export function Connectors({
               ? undefined
               : scopeFilter === 'plugins' && onOpenMarketplaces && !(externalQuery ?? query).trim() && activeFilters.length === 0
                 ? { label: t('connectors.openMarketplaces'), variant: 'secondary', onClick: onOpenMarketplaces }
-                : { label: t('connectors.resetFilters'), variant: 'secondary', onClick: () => { setFilter('all'); setCategory('all'); setRegion('all'); setQuery('') } }}
+                : { label: t('connectors.resetFilters'), variant: 'secondary', onClick: () => { setFilter('all'); setCategory('all'); setRegion('all'); handleQueryChange('') } }}
           />
         )}
       </div>
 
       <ConnectorDetailModal
         detail={detail}
-        open={!!detail && !confirmation && !deleteTarget && !editingCustom}
+        open={!!detail && !confirmation && !deleteTarget && !uninstallPluginTarget && !editingCustom}
         mode={mode}
         error={error}
         localError={localError}
         pending={detail ? Boolean(pending[detail.id]) : false}
+        pluginPending={detail ? Boolean(pluginActionPending[detail.id]) : false}
         starting={starting}
         configuration={configuration}
         invalidFields={invalidFields}
@@ -633,6 +771,8 @@ export function Connectors({
         onEditCustom={(item) => setEditingCustom(item)}
         onDeleteCustom={(item) => setDeleteTarget(item)}
         onSavePluginOptions={handleSavePluginOptions}
+        onTogglePlugin={handleTogglePlugin}
+        onUninstallPlugin={(item) => setUninstallPluginTarget(item)}
         onManagePlugin={handleManagePlugin}
       />
 
@@ -673,6 +813,18 @@ export function Connectors({
         confirmVariant="danger"
         loading={deletingCustom}
         onConfirm={() => void handleConfirmDeleteCustom()}
+      />
+
+      <ConfirmDialog
+        open={!!uninstallPluginTarget}
+        onClose={() => { if (!uninstallingPlugin) setUninstallPluginTarget(null) }}
+        title={t('settings.plugins.uninstall')}
+        body={uninstallPluginTarget ? t('settings.plugins.confirmUninstall', { name: name(uninstallPluginTarget) }) : ''}
+        confirmLabel={t('settings.plugins.uninstall')}
+        cancelLabel={t('common.cancel')}
+        confirmVariant="danger"
+        loading={uninstallingPlugin}
+        onConfirm={() => void handleConfirmUninstallPlugin()}
       />
     </section>
   )

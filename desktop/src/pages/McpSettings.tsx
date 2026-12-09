@@ -721,9 +721,11 @@ export function McpSettings() {
           ? t('settings.mcp.toast.syncDifferentProject')
           : sessionSync?.reason === 'lean_profile'
             ? t('settings.mcp.toast.syncLeanProfile')
-            : sessionSync?.reason === 'no_session' || !activeSessionId
-              ? t('settings.mcp.toast.syncNoSession')
-              : t('settings.mcp.toast.syncUnconfirmed')
+            : sessionSync?.reason === 'unsupported_runtime'
+              ? t('settings.mcp.toast.syncUnsupportedRuntime')
+              : sessionSync?.reason === 'no_session' || !activeSessionId
+                ? t('settings.mcp.toast.syncNoSession')
+                : t('settings.mcp.toast.syncUnconfirmed')
   }
 
   const handleToggle = async (server: McpServerRecord) => {
@@ -797,7 +799,7 @@ export function McpSettings() {
   }
 
   const openExtensionsHub = () => {
-    useUIStore.getState().setPendingMarketTarget({ section: 'plugins' })
+    useUIStore.getState().setPendingMarketTarget({ section: 'connectors' })
     useTabStore.getState().openTab(MARKET_TAB_ID, t('sidebar.extensions'), 'market')
   }
 

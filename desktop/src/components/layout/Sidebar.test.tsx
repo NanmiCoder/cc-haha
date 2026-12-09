@@ -78,7 +78,7 @@ vi.mock('../../i18n', () => ({
     const translations: Record<string, string> = {
       'sidebar.newSession': 'New Session',
       'sidebar.scheduled': 'Scheduled',
-      'sidebar.extensions': 'Extension Market',
+      'sidebar.extensions': 'Plugins',
       'sidebar.settings': 'Settings',
       'settings.tab.h5Access': 'Phone connection',
       'sidebar.searchPlaceholder': 'Search sessions',
@@ -3521,13 +3521,13 @@ describe('Sidebar', () => {
     render(<Sidebar />)
 
     expect(screen.queryByRole('button', { name: 'sidebar.connectors' })).not.toBeInTheDocument()
-    expect(screen.getAllByRole('button', { name: 'Extension Market' })).toHaveLength(1)
-    fireEvent.click(screen.getByRole('button', { name: 'Extension Market' }))
+    expect(screen.getAllByRole('button', { name: 'Plugins' })).toHaveLength(1)
+    fireEvent.click(screen.getByRole('button', { name: 'Plugins' }))
 
     expect(useTabStore.getState().activeTabId).toBe('__market__')
     expect(useTabStore.getState().tabs).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ sessionId: '__market__', title: 'Extension Market', type: 'market' }),
+        expect.objectContaining({ sessionId: '__market__', title: 'Plugins', type: 'market' }),
       ]),
     )
   })
@@ -4288,7 +4288,7 @@ describe('Sidebar', () => {
       // Top primary navigation sits below search/actions and above projects/sessions.
       const primaryNav = screen.getByTestId('sidebar-primary-nav')
       expect(within(primaryNav).getByRole('button', { name: 'Scheduled' })).toBeInTheDocument()
-      expect(within(primaryNav).getByRole('button', { name: 'Extension Market' })).toBeInTheDocument()
+      expect(within(primaryNav).getByRole('button', { name: 'Plugins' })).toBeInTheDocument()
       expect(within(primaryNav).queryByRole('button', { name: 'Settings' })).not.toBeInTheDocument()
 
       // ScrollArea with autohide and top/bottom edge fades.
@@ -4304,14 +4304,14 @@ describe('Sidebar', () => {
       const plainRow = screen.getByRole('button', { name: /Plain thread/ })
       expect(within(plainRow).queryByText('worktree')).not.toBeInTheDocument()
 
-      // Bottom dock stays focused on Settings (not crowded with Scheduled or Extension Market).
+      // Bottom dock stays focused on Settings (not crowded with Scheduled or Plugins).
       const dock = screen.getByTestId('sidebar-settings-dock')
       expect(within(dock).getByRole('button', { name: 'Settings' })).toBeInTheDocument()
       expect(within(dock).queryByRole('button', { name: 'Scheduled' })).not.toBeInTheDocument()
-      expect(within(dock).queryByRole('button', { name: 'Extension Market' })).not.toBeInTheDocument()
+      expect(within(dock).queryByRole('button', { name: 'Plugins' })).not.toBeInTheDocument()
     })
 
-    it('keeps Scheduled, Extension Market, and Phone connection in the top rail when collapsed and Settings in the bottom dock', () => {
+    it('keeps Scheduled, Plugins, and Phone connection in the top rail when collapsed and Settings in the bottom dock', () => {
       const previousHost = window.desktopHost
       window.desktopHost = { ...browserHost, kind: 'electron', isDesktop: true }
       useUIStore.setState({ sidebarOpen: false } as Partial<ReturnType<typeof useUIStore.getState>>)
@@ -4321,13 +4321,13 @@ describe('Sidebar', () => {
         const primaryNav = screen.getByTestId('sidebar-primary-nav')
         expect(within(primaryNav).getByRole('button', { name: 'Scheduled' })).toBeInTheDocument()
         expect(within(primaryNav).getByRole('button', { name: 'Phone connection' })).toBeInTheDocument()
-        expect(within(primaryNav).getByRole('button', { name: 'Extension Market' })).toBeInTheDocument()
+        expect(within(primaryNav).getByRole('button', { name: 'Plugins' })).toBeInTheDocument()
 
         const dock = screen.getByTestId('sidebar-settings-dock')
         expect(within(dock).getByRole('button', { name: 'Settings' })).toBeInTheDocument()
         expect(within(dock).queryByRole('button', { name: 'Scheduled' })).not.toBeInTheDocument()
         expect(within(dock).queryByRole('button', { name: 'Phone connection' })).not.toBeInTheDocument()
-        expect(within(dock).queryByRole('button', { name: 'Extension Market' })).not.toBeInTheDocument()
+        expect(within(dock).queryByRole('button', { name: 'Plugins' })).not.toBeInTheDocument()
         expect(screen.getByTestId('sidebar-server-switcher-trigger')).toBeInTheDocument()
       } finally {
         window.desktopHost = previousHost

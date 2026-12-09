@@ -33,7 +33,15 @@ const PREFETCH_MARGIN = '400px'
 
 const CATALOG_GRID_STYLE = { gridTemplateColumns: CATALOG_GRID_TEMPLATE, gap: CATALOG_GAP }
 
-export function MarketHome({ onRequestInstall, featured }: { onRequestInstall: (id: string, owner?: string) => void, featured?: ReactNode }) {
+export function MarketHome({
+  onRequestInstall,
+  featured,
+  onOpenInstalled,
+}: {
+  onRequestInstall: (id: string, owner?: string) => void
+  featured?: ReactNode
+  onOpenInstalled?: () => void
+}) {
   const t = useTranslation()
   const {
     items,
@@ -98,9 +106,13 @@ export function MarketHome({ onRequestInstall, featured }: { onRequestInstall: (
   }, [canAutoLoad, nextCursor, isLoading, isLoadingMore, loadMoreError, loadMore])
 
   const openInstalledSkills = useCallback(() => {
+    if (onOpenInstalled) {
+      onOpenInstalled()
+      return
+    }
     useUIStore.getState().setPendingSettingsTab('skills')
     useTabStore.getState().openTab(SETTINGS_TAB_ID, t('sidebar.settings'), 'settings')
-  }, [t])
+  }, [onOpenInstalled, t])
 
   const catalog = scope === 'catalog'
   const hasActiveFilters =

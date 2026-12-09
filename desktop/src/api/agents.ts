@@ -76,7 +76,7 @@ export type AgentMutationResponse = {
 
 export type AgentSessionReloadSummary = {
   applied: boolean
-  reason?: 'not_running' | 'failed'
+  reason?: 'not_running' | 'unsupported_runtime' | 'failed'
   commands: number
   agents: number
   plugins: number

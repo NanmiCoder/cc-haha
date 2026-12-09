@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
-import { chmodSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { accessSync, chmodSync, constants as fsConstants, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { basename, join } from 'node:path'
 import type {
   CustomConnectorAuth,
@@ -29,6 +30,8 @@ export type BridgeAuthSpec =
       name: string
       prefix?: string
       envVar: string
+      headers?: Record<string, string>
+      allowedEnvVars?: string[]
     }
   | {
       type: 'headers'
@@ -237,6 +240,16 @@ export function buildHttpApiBridgeAuth(
     }
     const envVar = `HAHA_HTTP_API_CFG_${fieldKey}`
     env[envVar] = `\${user_config.${fieldKey}}`
+    let extraSpec: { headers: Record<string, string>, allowedEnvVars: string[] } | undefined
+    if (extraHeaders && Object.keys(extraHeaders).length > 0) {
+      const builtExtra = buildHeaderAuthSpec(extraHeaders, env)
+      if (builtExtra.authSpec.type === 'headers') {
+        extraSpec = {
+          headers: builtExtra.authSpec.headers,
+          allowedEnvVars: builtExtra.authSpec.allowedEnvVars,
+        }
+      }
+    }
     return {
       authSpec: {
         type: 'api-key',
@@ -244,6 +257,7 @@ export function buildHttpApiBridgeAuth(
         name: targetName,
         ...(auth.prefix ? { prefix: auth.prefix } : {}),
         envVar,
+        ...(extraSpec ? { headers: extraSpec.headers, allowedEnvVars: extraSpec.allowedEnvVars } : {}),
       },
       env,
     }
@@ -291,12 +305,106 @@ function buildHeaderAuthSpec(
   }
 }
 
-export function resolveBridgeRuntimeCommand(override?: string): string {
-  if (override && override.trim()) return override.trim()
-  const execBase = basename(process.execPath).toLowerCase()
-  if (/^(?:bun|node)(?:\.exe)?$/.test(execBase)) {
-    return process.execPath
+export function extractUserConfigRefsFromHeaders(
+  ...headerMaps: Array<Record<string, string> | undefined>
+): string[] {
+  const keys: string[] = []
+  const seen = new Set<string>()
+  for (const headers of headerMaps) {
+    if (!headers) continue
+    for (const value of Object.values(headers)) {
+      if (typeof value !== 'string') continue
+      for (const match of value.matchAll(USER_CONFIG_REF_RE)) {
+        const key = match[1]
+        if (key && !seen.has(key)) {
+          seen.add(key)
+          keys.push(key)
+        }
+      }
+    }
   }
+  return keys
+}
+
+export type BridgeRuntimeProbeOptions = {
+  execPath?: string
+  pathEnv?: string
+  homeDir?: string
+  platform?: NodeJS.Platform
+  fallbackCandidates?: readonly string[]
+  isExecutable?: (candidate: string) => boolean
+}
+
+function defaultIsExecutable(candidate: string): boolean {
+  try {
+    accessSync(candidate, process.platform === 'win32' ? fsConstants.F_OK : fsConstants.X_OK)
+    return statSync(candidate).isFile()
+  } catch {
+    return false
+  }
+}
+
+export function resolveBridgeRuntimeCommand(
+  override?: string,
+  options?: BridgeRuntimeProbeOptions,
+): string {
+  if (override && override.trim()) return override.trim()
+  const execPath = options?.execPath ?? process.execPath
+  const platform = options?.platform ?? process.platform
+  const execBase = basename(execPath).toLowerCase()
+  if (/^(?:bun|node)(?:\.exe)?$/.test(execBase)) {
+    return execPath
+  }
+
+  const isExecutable = options?.isExecutable ?? defaultIsExecutable
+  const pathEnv = options?.pathEnv ?? process.env.PATH ?? ''
+  const homeDir = options?.homeDir ?? homedir()
+  const delimiter = platform === 'win32' ? ';' : ':'
+  const binaryNames = platform === 'win32' ? ['bun.exe', 'node.exe'] : ['bun', 'node']
+  const candidates: string[] = []
+  const seen = new Set<string>()
+  const pushCandidate = (candidate: string) => {
+    if (!candidate || seen.has(candidate)) return
+    seen.add(candidate)
+    candidates.push(candidate)
+  }
+
+  const pathDirs = pathEnv
+    .split(delimiter)
+    .map((dir) => dir.trim().replace(/^"(.*)"$/, '$1').trim())
+    .filter(Boolean)
+  for (const bin of binaryNames) {
+    for (const dir of pathDirs) {
+      pushCandidate(join(dir, bin))
+    }
+  }
+
+  const standardCandidates =
+    options?.fallbackCandidates ??
+    (platform === 'win32'
+      ? [
+          ...(homeDir ? [join(homeDir, '.bun', 'bin', 'bun.exe')] : []),
+          'C:\\Program Files\\nodejs\\node.exe',
+          'C:\\Program Files (x86)\\nodejs\\node.exe',
+        ]
+      : [
+          '/opt/homebrew/bin/bun',
+          '/opt/homebrew/bin/node',
+          '/usr/local/bin/bun',
+          '/usr/local/bin/node',
+          ...(homeDir ? [join(homeDir, '.bun', 'bin', 'bun')] : []),
+          '/usr/bin/node',
+        ])
+  for (const candidate of standardCandidates) {
+    pushCandidate(candidate)
+  }
+
+  for (const candidate of candidates) {
+    if (isExecutable(candidate)) {
+      return candidate
+    }
+  }
+
   return 'node'
 }
 
@@ -468,12 +576,36 @@ function buildTargetUrl(ep, args) {
   return target
 }
 
+function applyHeaderTemplates(headerTemplates, allowedEnvVars, headers, secrets) {
+  if (!headerTemplates || typeof headerTemplates !== 'object') return
+  const allowed = new Set(Array.isArray(allowedEnvVars) ? allowedEnvVars : [])
+  for (const [headerName, template] of Object.entries(headerTemplates)) {
+    if (typeof template !== 'string') continue
+    let missing = false
+    const resolved = template.replace(/\\$\\{([A-Za-z_][A-Za-z0-9_]*)\\}/g, (full, envVar) => {
+      if (!allowed.has(envVar)) return full
+      const val = process.env[envVar]
+      if (!val) {
+        missing = true
+        return ''
+      }
+      secrets.push(val)
+      return val
+    })
+    if (missing) {
+      throw new Error('Missing required authentication configuration for header ' + headerName)
+    }
+    headers[headerName] = resolved
+  }
+}
+
 function applyAuth(targetUrl, headers) {
   const secrets = []
   const auth = spec.auth
   if (!auth || auth.type === 'none') return secrets
 
   if (auth.type === 'api-key') {
+    applyHeaderTemplates(auth.headers, auth.allowedEnvVars, headers, secrets)
     const secret = typeof auth.envVar === 'string' ? process.env[auth.envVar] : undefined
     if (!secret) {
       throw new Error('Missing required authentication configuration')
@@ -487,26 +619,8 @@ function applyAuth(targetUrl, headers) {
     return secrets
   }
 
-  if (auth.type === 'headers' && auth.headers && typeof auth.headers === 'object') {
-    const allowed = new Set(Array.isArray(auth.allowedEnvVars) ? auth.allowedEnvVars : [])
-    for (const [headerName, template] of Object.entries(auth.headers)) {
-      if (typeof template !== 'string') continue
-      let missing = false
-      const resolved = template.replace(/\\$\\{([A-Za-z_][A-Za-z0-9_]*)\\}/g, (full, envVar) => {
-        if (!allowed.has(envVar)) return full
-        const val = process.env[envVar]
-        if (!val) {
-          missing = true
-          return ''
-        }
-        secrets.push(val)
-        return val
-      })
-      if (missing) {
-        throw new Error('Missing required authentication configuration for header ' + headerName)
-      }
-      headers[headerName] = resolved
-    }
+  if (auth.type === 'headers') {
+    applyHeaderTemplates(auth.headers, auth.allowedEnvVars, headers, secrets)
   }
 
   return secrets

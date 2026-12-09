@@ -177,4 +177,56 @@ describe('useTranslation', () => {
       }
     }
   })
+
+  it('unifies sidebar.extensions and Plugins hub copy across all locales without reverting to legacy Skills · Connectors', () => {
+    expect(translate('zh', 'sidebar.extensions')).toBe('插件')
+    expect(translate('en', 'sidebar.extensions')).toBe('Plugins')
+    expect(translate('zh-TW', 'sidebar.extensions')).toBe('外掛')
+    expect(translate('jp', 'sidebar.extensions')).toBe('プラグイン')
+    expect(translate('kr', 'sidebar.extensions')).toBe('플러그인')
+
+    expect(translate('zh', 'sidebar.extensions')).not.toBe('技能·连接器')
+    expect(translate('en', 'sidebar.extensions')).not.toBe('Skills · Connectors')
+
+    expect(translate('zh', 'extensions.myInstalled')).toBe('我的插件')
+    expect(translate('en', 'extensions.myInstalled')).toBe('My plugins')
+    expect(translate('zh', 'settings.mcp.openExtensionsHub')).toBe('打开插件中心')
+    expect(translate('en', 'settings.mcp.openExtensionsHub')).toBe('Open Plugins')
+    expect(translate('zh', 'settings.plugins.openExtensionsHub')).toBe('打开插件中心')
+    expect(translate('en', 'settings.plugins.openExtensionsHub')).toBe('Open Plugins')
+
+    for (const locale of ['en', 'zh', 'zh-TW', 'jp', 'kr'] as const) {
+      for (const key of [
+        'extensions.sections',
+        'extensions.pluginsSubtitle',
+        'extensions.allSubtitle',
+        'extensions.myInstalled',
+        'extensions.allInstalledSkills',
+        'extensions.allSkillsSection',
+        'extensions.allSkillsSectionHint',
+        'extensions.browseAllSkills',
+        'extensions.manageSkills',
+        'extensions.installedSkillsEmpty',
+        'connectors.error.setupFailed',
+        'connectors.detail.builtinCompanionSkills',
+        'connectors.detail.cliPackage',
+        'connectors.detail.cliConnectionHint',
+        'connectors.detail.cliNeedsAuthHint',
+        'connectors.detail.pluginMarketplace',
+        'connectors.detail.pluginScope',
+        'connectors.detail.pluginComponents',
+        'connectors.detail.pluginComponentsEmpty',
+        'connectors.detail.pluginComponent.commands',
+        'connectors.detail.pluginComponent.hooks',
+        'connectors.detail.pluginComponent.lspServers',
+        'connectors.plugin.enabledToast',
+        'connectors.plugin.disabledToast',
+        'connectors.plugin.uninstalledToast',
+        'connectors.plugin.actionFailed',
+        'settings.mcp.toast.syncUnsupportedRuntime',
+      ] as const) {
+        expect(translate(locale, key), `${locale} is missing ${key}`).not.toBe(key)
+      }
+    }
+  })
 })

@@ -1,5 +1,5 @@
 import { mkdir, rm } from 'node:fs/promises'
-import { basename, dirname, join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { clearMcpClientConfig, clearServerTokensFromLocalStorage, performMCPOAuthFlow } from '../mcp/auth.js'
 import { clearServerCache, connectToServer } from '../mcp/client.js'
 import { classifyMcpConnectionError, getMcpConnectionError, McpConnectionError } from '../mcp/connectionErrors.js'
@@ -23,6 +23,11 @@ import {
   validateCustomConnectorId,
   validateCustomConnectorInput,
 } from './customRegistry.js'
+import {
+  extractUserConfigRefsFromHeaders,
+  resolveBridgeRuntimeCommand,
+  type BridgeRuntimeProbeOptions,
+} from './httpApiBridge.js'
 import {
   buildUserConfigSchema,
   fetchConnectorToolsDetailed,
@@ -77,12 +82,18 @@ export type CustomAdapterDependencies = {
   bridgeScriptPath?: string
 }
 
-function resolveDefaultBridgeRuntimeCommand(): string {
-  const execBase = basename(process.execPath).toLowerCase()
-  if (/^(?:bun|node)(?:\.exe)?$/.test(execBase)) {
-    return process.execPath
-  }
-  return 'node'
+export function resolveDefaultBridgeRuntimeCommand(
+  options?: BridgeRuntimeProbeOptions,
+): string {
+  return resolveBridgeRuntimeCommand(undefined, options)
+}
+
+function extractHttpApiHeaderUserConfigKeys(record: CustomConnectorRecord): string[] {
+  if (record.kind !== 'http-api') return []
+  return extractUserConfigRefsFromHeaders(
+    record.headers,
+    record.auth?.type === 'headers' ? record.auth.headers : undefined,
+  )
 }
 
 function validateCustomRecord(record: CustomConnectorRecord): void {
@@ -99,10 +110,23 @@ function validateCustomRecord(record: CustomConnectorRecord): void {
 export function getCustomUserConfigSchema(
   record: CustomConnectorRecord,
 ): PluginOptionSchema {
-  return buildUserConfigSchema(
+  const schema = buildUserConfigSchema(
     record.userConfig,
     record.auth?.type === 'api-key' ? { fieldKey: record.auth.fieldKey } : undefined,
   )
+  for (const key of extractHttpApiHeaderUserConfigKeys(record)) {
+    if (!schema[key]) {
+      const sensitive = /token|key|secret|password|passwd|auth/i.test(key)
+      schema[key] = {
+        type: 'string',
+        title: key,
+        description: `Configuration value for ${key}`,
+        required: true,
+        ...(sensitive ? { sensitive: true } : {}),
+      }
+    }
+  }
+  return schema
 }
 
 function buildCustomMcpServerConfig(
@@ -135,7 +159,11 @@ function buildCustomMcpServerConfig(
     const env: Record<string, string> = { ...(record.env ?? {}) }
 
     const schema = getCustomUserConfigSchema(record)
-    for (const key of Object.keys(schema)) {
+    const envKeys = new Set([
+      ...Object.keys(schema),
+      ...extractHttpApiHeaderUserConfigKeys(record),
+    ])
+    for (const key of envKeys) {
       const bridgeEnvVar = `HAHA_HTTP_API_CFG_${key}`
       if (!(bridgeEnvVar in env)) {
         env[bridgeEnvVar] = `\${user_config.${key}}`

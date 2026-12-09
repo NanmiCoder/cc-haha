@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import {
   materializeHttpApiBridge,
+  resolveBridgeRuntimeCommand,
   validateHttpApiSpec,
 } from './httpApiBridge.js'
 
@@ -399,5 +400,68 @@ describe('httpApiBridge end-to-end stdio MCP server', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
+  })
+
+  test('preserves and interpolates extra record.headers alongside api-key auth', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'http-api-bridge-apikey-headers-'))
+    const secretKey = 'apikey-combo-secret-789'
+    const tenantToken = 'tenant-header-secret-321'
+    try {
+      const materialized = materializeHttpApiBridge(dir, {
+        id: 'erp-apikey-headers',
+        httpApi: {
+          baseUrl,
+          endpoints: [
+            { name: 'list_orders', description: 'List orders', method: 'GET', path: '/orders' },
+          ],
+        },
+        auth: {
+          type: 'api-key',
+          in: 'header',
+          name: 'Authorization',
+          prefix: 'Bearer ',
+          fieldKey: 'erpToken',
+        },
+        headers: {
+          'X-Tenant': '${user_config.tenantId}',
+          'X-Static': 'v2',
+        },
+      })
+
+      expect(materialized.env).toEqual({
+        HAHA_HTTP_API_CFG_erpToken: '${user_config.erpToken}',
+        HAHA_HTTP_API_CFG_tenantId: '${user_config.tenantId}',
+      })
+
+      const client = new StdioMcpTestClient(materialized.command, materialized.args, {
+        HAHA_HTTP_API_CFG_erpToken: secretKey,
+        HAHA_HTTP_API_CFG_tenantId: tenantToken,
+      })
+      try {
+        await client.request('initialize', { protocolVersion: '2025-03-26' })
+        const res = await client.request('tools/call', { name: 'list_orders', arguments: {} })
+        const result = res.result as { isError: boolean, content: Array<{ text: string }> }
+        expect(result.isError).toBe(false)
+        expect(capturedRequests.at(-1)?.headers.authorization).toBe(`Bearer ${secretKey}`)
+        expect(capturedRequests.at(-1)?.headers['x-tenant']).toBe(tenantToken)
+        expect(capturedRequests.at(-1)?.headers['x-static']).toBe('v2')
+      } finally {
+        await client.close()
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('resolveBridgeRuntimeCommand strips quotes around Windows PATH entries', () => {
+    expect(
+      resolveBridgeRuntimeCommand(undefined, {
+        execPath: 'C:\\Program Files\\CC-Haha\\claude-sidecar-win32-x64.exe',
+        platform: 'win32',
+        pathEnv: '"C:\\Custom Node\\bin";C:\\Windows\\System32',
+        homeDir: 'C:\\Users\\tester',
+        isExecutable: (p) => p === 'C:\\Custom Node\\bin/node.exe' || p === 'C:\\Custom Node\\bin\\node.exe',
+      }),
+    ).toMatch(/^C:\\Custom Node\\bin[\\/]node\.exe$/)
   })
 })

@@ -161,7 +161,7 @@ export function PluginDetail() {
 
   const openSettingsTab = (tab: 'agents' | 'mcp') => {
     useUIStore.getState().setPendingSettingsTab(tab)
-    useTabStore.getState().openTab(SETTINGS_TAB_ID, 'Settings', 'settings')
+    useTabStore.getState().openTab(SETTINGS_TAB_ID, t('sidebar.settings'), 'settings')
   }
 
   const handleOpenSkill = async (skillName: string) => {
@@ -173,7 +173,7 @@ export function PluginDetail() {
       return
     }
     useUIStore.getState().setPendingSettingsTab('skills')
-    useTabStore.getState().openTab(SETTINGS_TAB_ID, 'Settings', 'settings')
+    useTabStore.getState().openTab(SETTINGS_TAB_ID, t('sidebar.settings'), 'settings')
     await fetchSkillDetail('plugin', skillName, currentWorkDir, 'plugins')
 
     const { selectedSkill, error } = useSkillStore.getState()

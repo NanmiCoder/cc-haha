@@ -6,6 +6,8 @@ import {
   buildCustomConnectorPlugin,
   createCustomConnectorAdapter,
   createCustomConnectorBridge,
+  getCustomUserConfigSchema,
+  resolveDefaultBridgeRuntimeCommand,
   saveCustomConnectorConfiguration,
   type CustomConnectorDependencies,
 } from './customAdapter.js'
@@ -280,5 +282,96 @@ describe('customAdapter & multi-transport custom connectors', () => {
         openWorld: true,
       },
     ])
+  })
+
+  test('http-api headers and auth.headers user_config references populate schema and HAHA_HTTP_API_CFG_* env', () => {
+    const record = baseRecord({
+      id: 'erp-headers-api',
+      pluginId: 'erp-headers-api@haha-custom',
+      kind: 'http-api',
+      mcpTransport: 'stdio',
+      httpApi: {
+        baseUrl: 'http://erp.internal/api',
+        endpoints: [
+          { name: 'list_items', description: 'List items', method: 'GET', path: '/items' },
+        ],
+      },
+      headers: {
+        'X-Region': '${user_config.region}',
+      },
+      auth: {
+        type: 'headers',
+        headers: {
+          Authorization: 'Bearer ${user_config.apiToken}',
+          'X-Tenant': '${user_config.tenantId}',
+        },
+      },
+      userConfig: [
+        { key: 'tenantId', type: 'string', title: 'Custom Tenant Label', required: false },
+      ],
+    })
+
+    const schema = getCustomUserConfigSchema(record)
+    expect(schema.tenantId).toMatchObject({ title: 'Custom Tenant Label', required: false })
+    expect(schema.apiToken).toMatchObject({ type: 'string', required: true, sensitive: true })
+    expect(schema.region).toMatchObject({ type: 'string', required: true })
+    expect(schema.region?.sensitive).toBeUndefined()
+
+    const built = buildCustomConnectorPlugin(record)
+    expect(built.mcpConfig.mcpServers.service).toMatchObject({
+      type: 'stdio',
+      env: {
+        HAHA_HTTP_API_CFG_tenantId: '${user_config.tenantId}',
+        HAHA_HTTP_API_CFG_region: '${user_config.region}',
+        HAHA_HTTP_API_CFG_apiToken: '${user_config.apiToken}',
+      },
+    })
+  })
+
+  test('resolveDefaultBridgeRuntimeCommand probes PATH and standard macOS/home locations for packaged sidecars', () => {
+    const sidecarExec = '/Applications/CC-Haha.app/Contents/Resources/claude-sidecar-darwin-arm64'
+
+    // Finds executable in PATH first
+    expect(
+      resolveDefaultBridgeRuntimeCommand({
+        execPath: sidecarExec,
+        platform: 'darwin',
+        pathEnv: '/custom/bin:/usr/bin',
+        homeDir: '/Users/tester',
+        isExecutable: (p) => p === '/custom/bin/bun',
+      }),
+    ).toBe('/custom/bin/bun')
+
+    // When GUI app has empty PATH, falls back to standard Homebrew / home bun locations
+    expect(
+      resolveDefaultBridgeRuntimeCommand({
+        execPath: sidecarExec,
+        platform: 'darwin',
+        pathEnv: '',
+        homeDir: '/Users/tester',
+        isExecutable: (p) => p === '/Users/tester/.bun/bin/bun',
+      }),
+    ).toBe('/Users/tester/.bun/bin/bun')
+
+    expect(
+      resolveDefaultBridgeRuntimeCommand({
+        execPath: sidecarExec,
+        platform: 'darwin',
+        pathEnv: '',
+        homeDir: '/Users/tester',
+        isExecutable: (p) => p === '/opt/homebrew/bin/node',
+      }),
+    ).toBe('/opt/homebrew/bin/node')
+
+    // Falls back to literal 'node' when nothing is executable
+    expect(
+      resolveDefaultBridgeRuntimeCommand({
+        execPath: sidecarExec,
+        platform: 'darwin',
+        pathEnv: '',
+        homeDir: '/Users/tester',
+        isExecutable: () => false,
+      }),
+    ).toBe('node')
   })
 })

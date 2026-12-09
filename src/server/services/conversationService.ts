@@ -2799,6 +2799,10 @@ export class ConversationService {
     return this.sessions.has(sessionId)
   }
 
+  isAntigravitySession(sessionId: string): boolean {
+    return Boolean(this.sessions.get(sessionId)?.antigravity)
+  }
+
   /** Team workers report through their lead: their requests already count there. */
   isTeamWorkerSession(sessionId: string): boolean {
     return Boolean(this.sessions.get(sessionId)?.teamWorker)
