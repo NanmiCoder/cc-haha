@@ -1070,6 +1070,22 @@ describe('BrowserUseService', () => {
         message: 'Captcha B',
       })
       expect(takeoverA.takeoverId).not.toBe(takeoverB.takeoverId)
+      expect(service.getPendingTakeover('sess-A')).toMatchObject({
+        takeoverId: takeoverA.takeoverId,
+        sessionId: 'sess-A',
+        reason: 'login',
+        status: 'pending',
+      })
+      expect(service.getPendingTakeover('sess-B')).toMatchObject({
+        takeoverId: takeoverB.takeoverId,
+        sessionId: 'sess-B',
+        reason: 'captcha',
+        status: 'pending',
+      })
+      expect(service.listPendingTakeovers().map((item) => item.sessionId).sort()).toEqual([
+        'sess-A',
+        'sess-B',
+      ])
 
       const controlCallsBeforeResume = fakeBridge.rpcCalls.filter(
         c => c.method === 'ui.controlState' && c.params.tabId === navA.tabId && c.params.state === 'idle',
@@ -1080,6 +1096,8 @@ describe('BrowserUseService', () => {
       })
       expect(resumedA.resumed).toBe(true)
       expect(resumedSessions).toEqual(['sess-A'])
+      expect(service.getPendingTakeover('sess-A')).toBeNull()
+      expect(service.listPendingTakeovers().map((item) => item.sessionId)).toEqual(['sess-B'])
       expect(
         fakeBridge.rpcCalls.filter(
           c => c.method === 'ui.controlState' && c.params.tabId === navA.tabId && c.params.state === 'idle',
@@ -1093,6 +1111,8 @@ describe('BrowserUseService', () => {
         reason: 'done',
       })
       expect(abortedB.takeover?.status).toBe('aborted')
+      expect(service.getPendingTakeover('sess-B')).toBeNull()
+      expect(service.listPendingTakeovers()).toEqual([])
     } finally {
       await service.dispose()
     }

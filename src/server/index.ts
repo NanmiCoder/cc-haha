@@ -951,6 +951,10 @@ export function startServer(port = PORT, host = HOST) {
               serverHost: localConnectHost,
               mediaRefs: url.searchParams.get('media') === 'ref',
               promptSuggestions: !petAccessAuthorized && url.searchParams.get('suggestions') === '1',
+              livePreview:
+                !petAccessAuthorized &&
+                url.searchParams.get('livePreview') === '1' &&
+                (wsRequestKind === 'local-trusted' || wsRequestKind === 'remote-desktop'),
               ...(petAccessAuthorized ? {} : { resume: parseResumeRequest(url.searchParams) }),
               ...(wsAdminTokenId ? { adminTokenId: wsAdminTokenId } : {}),
             } as TrackedWebSocketData,

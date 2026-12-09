@@ -51,6 +51,7 @@ import { endTeamsForParent, hasActiveTeamWorkForParent, listTeamPlanRuntimeParen
 import { powerActivityClock } from '../services/powerActivityClock.js'
 import { releasePowerActivityLease } from '../services/powerActivityLease.js'
 import { computerUseApprovalService } from '../services/computerUseApprovalService.js'
+import { peekBrowserUseService } from '../services/browserUseService.js'
 import {
   sessionService,
 } from '../services/sessionService.js'
@@ -704,6 +705,11 @@ export function assertSessionCanArchive(sessionId: string): void {
 }
 
 export function getSessionChatActivityState(sessionId: string): SessionChatActivityState {
+  // Pending browser takeover explicitly pauses the session until resumed or
+  // aborted (even when user-initiated takeover interrupted the active turn).
+  if (peekBrowserUseService()?.hasPendingTakeover(sessionId)) {
+    return 'waiting'
+  }
   // An explicit stop wins over permission queues that the CLI has not emitted
   // cancellation events for yet. Otherwise the stopped pet would remain stuck
   // in waiting until that asynchronous cleanup arrived.
@@ -762,6 +768,7 @@ export function listLiveSessionActivity(options: { includeTeamWorkers?: boolean 
     ...activeUserTurns.keys(),
     ...activeCliRuns,
     ...legacyQueuedSessionChats,
+    ...(peekBrowserUseService()?.listPendingTakeovers().map(takeover => takeover.sessionId) ?? []),
     // Independent workers can keep working after their lead CLI exits.
     ...(options.includeTeamWorkers ? listTeamPlanRuntimeParentIds() : []),
   ])
@@ -785,11 +792,38 @@ export function listLiveSessionActivity(options: { includeTeamWorkers?: boolean 
   return live
 }
 
+function formatBrowserTakeoverPreview(takeover: { reason?: string; message?: string }): string {
+  const message = typeof takeover.message === 'string'
+    ? takeover.message.replace(/\s+/g, ' ').trim().slice(0, 200)
+    : ''
+  if (message) return message
+  switch (takeover.reason) {
+    case 'login':
+      return '浏览器需要登录，请在电脑上完成并继续'
+    case 'two_factor':
+      return '浏览器需要二次验证，请在电脑上完成并继续'
+    case 'captcha':
+      return '浏览器需要完成验证码，请在电脑上处理并继续'
+    case 'payment':
+      return '浏览器需要支付确认，请在电脑上处理并继续'
+    case 'destructive':
+      return '浏览器需要确认敏感操作，请在电脑上处理并继续'
+    case 'permission':
+      return '浏览器需要权限确认，请在电脑上处理并继续'
+    default:
+      return '浏览器等待你接管操作'
+  }
+}
+
 export function listMobileSessionActivity() {
+  const browserTakeovers = new Map(
+    (peekBrowserUseService()?.listPendingTakeovers() ?? []).map(takeover => [takeover.sessionId, takeover]),
+  )
   const ids = new Set([
     ...conversationService.getActiveSessions(), ...activeUserTurns.keys(),
     ...activeCliRuns, ...legacyQueuedSessionChats, ...terminalSessionChatStates.keys(),
     ...activeAgentTasks.keys(), ...activeNonAgentTasks.keys(),
+    ...browserTakeovers.keys(),
   ])
   return [...ids]
     .filter(id => !isSideChatId(id) && !conversationService.isTeamWorkerSession(id))
@@ -797,6 +831,7 @@ export function listMobileSessionActivity() {
     const activityState = getSessionChatActivityState(id)
     const request = activityState === 'waiting' ? conversationService.getPendingPermissionRequests(id)[0] : undefined
     const computerUse = activityState === 'waiting' ? computerUseApprovalService.getPendingRequests(id)[0] : undefined
+    const browserTakeover = activityState === 'waiting' ? browserTakeovers.get(id) : undefined
     const timing = getMobileActivityTiming(id)
     const questions = request?.toolName === 'AskUserQuestion' ? request.input.questions : undefined
     const firstQuestion = Array.isArray(questions) ? questions[0] : undefined
@@ -813,7 +848,18 @@ export function listMobileSessionActivity() {
         toolName: request.toolName,
         preview: preview || (request.toolName === 'AskUserQuestion' ? '等待你回答问题' : request.toolName === 'ExitPlanMode' ? '计划等待确认' : '等待工具权限确认'),
         ...(request.autoAnswerDeadline !== undefined ? { autoAnswerDeadline: request.autoAnswerDeadline } : {}),
-      } : computerUse ? { requestId: computerUse.requestId, toolName: 'ComputerUse', preview: '等待电脑操作权限确认' } : {}),
+      } : computerUse ? {
+        requestId: computerUse.requestId,
+        toolName: 'ComputerUse',
+        preview: '等待电脑操作权限确认',
+      } : browserTakeover ? {
+        decision: 'browser_takeover' as const,
+        preview: formatBrowserTakeoverPreview(browserTakeover),
+        browserTakeover: {
+          takeoverId: browserTakeover.takeoverId,
+          reason: browserTakeover.reason,
+        },
+      } : {}),
     }
   })
 }
@@ -942,6 +988,8 @@ export type WebSocketData = {
   mediaRefs?: boolean
   /** The client shows next-prompt suggestions in its composer (`?suggestions=1`). */
   promptSuggestions?: boolean
+  /** The client explicitly opted into live automation preview frames (`?livePreview=1`). */
+  livePreview?: boolean
   /** The client opted into a resumable stream (see resumableStreams.ts). */
   resume?: import('./resumableStreams.js').ResumeRequest
   /** This socket's close must end its resumable stream (revoke, origin change, user disable). */
@@ -6044,10 +6092,23 @@ function sendMessage(ws: SessionConnection, message: ServerMessage) {
   let outgoing = ws.data.clientKind === 'pet'
     ? toPetServerMessage(message)
     : message
-  if (outgoing?.type === 'tool_result' && ws.data.mediaRefs) {
+  if (!outgoing) return
+  if (outgoing.type === 'computer_use_preview' && !ws.data.livePreview) {
+    return
+  }
+  if (
+    outgoing.type === 'browser_use_activity' &&
+    ws.data.mediaRefs &&
+    !ws.data.livePreview &&
+    'screenshotDataUrl' in outgoing.activity
+  ) {
+    const { screenshotDataUrl: _screenshotDataUrl, ...activity } = outgoing.activity
+    outgoing = { ...outgoing, activity }
+  }
+  if (outgoing.type === 'tool_result' && ws.data.mediaRefs) {
     outgoing = projectLiveToolResult(outgoing, ws.data.sessionId)
   }
-  if (outgoing) ws.send(JSON.stringify(outgoing))
+  ws.send(JSON.stringify(outgoing))
 }
 
 function sendError(ws: SessionConnection, message: string, code: string) {

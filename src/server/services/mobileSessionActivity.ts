@@ -2,6 +2,11 @@ import { ApiError } from '../middleware/errorHandler.js'
 import type { SessionCompletionState } from './sessionCollaborationService.js'
 import type { CronScheduler } from './cronScheduler.js'
 
+export type MobileBrowserTakeover = {
+  takeoverId: string
+  reason: string
+}
+
 export type MobileSessionActivity = {
   id: string
   activityState: 'running' | 'waiting' | 'failed' | 'idle' | 'review'
@@ -14,8 +19,10 @@ export type MobileSessionActivity = {
   toolName?: string
   preview?: string
   autoAnswerDeadline?: number | null
-  /** A decision that is not a tool permission: the lead's team plan waits for approval. */
-  decision?: 'team_plan'
+  /** A decision that is not a tool permission: a team plan review or a browser takeover. */
+  decision?: 'team_plan' | 'browser_takeover'
+  /** Present when `decision === 'browser_takeover'`. */
+  browserTakeover?: MobileBrowserTakeover
 }
 /** A team plan the lead submitted; its lead does nothing more until a person decides. */
 export type TeamPlanReview = { sessionId: string; addition: boolean }
@@ -77,8 +84,8 @@ export function projectMobileSessionActivity(
   }
   for (const review of reviews) {
     const current = rows.get(review.sessionId)
-    // A pending tool permission is answerable from the list itself; keep it.
-    if (current?.activityState === 'waiting' && current.requestId) continue
+    // A pending tool permission or browser takeover is an active blocker; keep it.
+    if (current?.activityState === 'waiting' && (current.requestId || current.decision === 'browser_takeover')) continue
     // The lead's turn may have ended ("completed"), but nothing runs until the
     // plan is approved, so the session waits on the user rather than being done.
     rows.set(review.sessionId, {

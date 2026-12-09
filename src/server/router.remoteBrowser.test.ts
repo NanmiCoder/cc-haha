@@ -1,5 +1,9 @@
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from 'bun:test'
+import { mkdtempSync, rmSync } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { handleApiRequest } from './router.js'
+import { ConnectorService } from './services/connectorService.js'
 import { ProviderService } from './services/providerService.js'
 import { SettingsService } from './services/settingsService.js'
 import { conversationService } from './services/conversationService.js'
@@ -204,5 +208,120 @@ describe('remote browser API routing', () => {
     expect(ProviderService.prototype.addProvider).not.toHaveBeenCalled()
     // Non-settings APIs retain the existing router behavior under remote context.
     expect((await request('/api/nonexistent')).status).toBe(404)
+  })
+
+  test('projects GET /api/connectors on remoteBrowser while stripping custom connector secrets and metadata', async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'remote-browser-connectors-'))
+    const previousConfigDir = process.env.CLAUDE_CONFIG_DIR
+    process.env.CLAUDE_CONFIG_DIR = tmpDir
+    const customConnector = {
+      id: 'custom-crm',
+      displayName: 'Internal CRM',
+      description: 'Company CRM connector',
+      category: 'custom',
+      transport: 'stdio',
+      status: 'connected',
+      connection: 'connected',
+      supported: true,
+      installed: true,
+      enabled: true,
+      source: 'custom',
+      trustState: 'approved',
+      operation: { kind: 'authenticate', phase: 'waiting', authUrl: 'https://secret.invalid/oauth?code=123' },
+      error: '/Users/alice/.claude/secret-error',
+      env: { API_TOKEN: 'fake-connector-env-secret' },
+      headers: { Authorization: 'Bearer fake-header-secret' },
+      headersHelper: '/usr/local/bin/fetch-token.sh',
+      command: '/usr/local/bin/crm-mcp',
+      args: ['--secret', 'arg-secret'],
+      cwd: '/Users/alice/private-repo',
+      endpoint: 'https://internal.crm.invalid/mcp',
+      httpApi: { baseUrl: 'https://internal.crm.invalid/api', endpoints: [] },
+      skillMarkdown: '# Internal CRM instructions',
+    }
+    spyOn(ConnectorService.prototype, 'list').mockReturnValue([customConnector as never])
+
+    try {
+      const remoteRes = await request('/api/connectors')
+      expect(remoteRes.status).toBe(200)
+      const remoteBody = await remoteRes.json()
+      expect(remoteBody).toEqual({
+        items: [{
+          id: 'custom-crm',
+          displayName: 'Internal CRM',
+          description: 'Company CRM connector',
+          category: 'custom',
+          transport: 'stdio',
+          status: 'connected',
+          connection: 'connected',
+          supported: true,
+          installed: true,
+          enabled: true,
+          source: 'custom',
+          trustState: 'approved',
+          operation: { kind: 'authenticate', phase: 'waiting' },
+        }],
+      })
+      const serialized = JSON.stringify(remoteBody)
+      for (const forbidden of [
+        'fake-connector-env-secret',
+        'fake-header-secret',
+        'headersHelper',
+        '/usr/local/bin/crm-mcp',
+        'arg-secret',
+        '/Users/alice',
+        'internal.crm.invalid',
+        'httpApi',
+        'skillMarkdown',
+        'authUrl',
+      ]) {
+        expect(serialized).not.toContain(forbidden)
+      }
+
+      // Desktop context keeps the full connector record.
+      const desktopRes = await request('/api/connectors', 'GET', undefined, false)
+      expect(desktopRes.status).toBe(200)
+      const desktopBody = await desktopRes.json()
+      expect(desktopBody.items[0].command).toBe('/usr/local/bin/crm-mcp')
+      expect(desktopBody.items[0].env).toEqual({ API_TOKEN: 'fake-connector-env-secret' })
+    } finally {
+      if (previousConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR
+      else process.env.CLAUDE_CONFIG_DIR = previousConfigDir
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test('blocks desktop-only connector, plugin, and MCP authorize routes under remoteBrowser', async () => {
+    const blocked: Array<[string, string, unknown?]> = [
+      ['/api/connectors', 'POST', { name: 'Custom' }],
+      ['/api/connectors/custom-crm', 'GET'],
+      ['/api/connectors/custom-crm', 'PUT', { displayName: 'Edited' }],
+      ['/api/connectors/custom-crm', 'DELETE'],
+      ['/api/connectors/custom-crm/trust', 'POST', {}],
+      ['/api/connectors/custom-crm/tools', 'PUT', { disabledTools: [] }],
+      ['/api/connectors/custom-crm/authenticate', 'POST', {}],
+      ['/api/connectors/import', 'POST', { content: '{}' }],
+      ['/api/connectors/import/preview', 'POST', { content: '{}' }],
+      ['/api/plugins/install', 'POST', { spec: 'jira@team' }],
+      ['/api/plugins/options', 'PUT', { id: 'jira@team', values: {} }],
+      ['/api/plugins/options?id=jira%40team', 'GET'],
+      ['/api/plugins/marketplaces', 'GET'],
+      ['/api/plugins/marketplaces', 'POST', { source: 'org/plugins' }],
+      ['/api/plugins/detail?id=jira%40team', 'GET'],
+      ['/api/plugins/enable', 'POST', { id: 'jira@team' }],
+      ['/api/mcp/demo/authorize', 'POST', {}],
+      ['/api/mcp/demo/authorize', 'GET'],
+      ['/api/mcp/demo/authorize', 'DELETE'],
+      ['/api/mcp/preflight', 'POST', { servers: [] }],
+      ['/api/mcp', 'POST', { name: 'demo', config: { type: 'stdio', command: 'echo' } }],
+      ['/api/mcp/demo', 'PUT', { config: { type: 'stdio', command: 'echo' } }],
+      ['/api/mcp/demo', 'DELETE'],
+    ]
+
+    for (const [pathname, method, body] of blocked) {
+      const res = await request(pathname, method, body)
+      expect([method, pathname, res.status]).toEqual([method, pathname, 403])
+      expect(await res.json()).toEqual({ error: 'Desktop-only capability' })
+    }
   })
 })

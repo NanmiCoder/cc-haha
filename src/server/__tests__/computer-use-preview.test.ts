@@ -1,10 +1,14 @@
-import { afterEach, describe, expect, test } from 'bun:test'
+import { afterEach, describe, expect, mock, spyOn, test } from 'bun:test'
+import type { ServerWebSocket } from 'bun'
 import {
   ComputerUsePreviewService,
   handleComputerUseLivePreviewApi,
   sanitizeComputerUsePreviewEvent,
 } from '../services/computerUsePreviewService.js'
-import type { ComputerUsePreviewEvent } from '../ws/events.js'
+import { conversationService } from '../services/conversationService.js'
+import type { ComputerUsePreviewEvent, ServerMessage } from '../ws/events.js'
+import { handleWebSocket, sendToSession, type WebSocketData } from '../ws/handler.js'
+import { createResumableSocketHandler, type ResumeRequest } from '../ws/resumableStreams.js'
 import {
   __resetLivePreviewBridgeForTests,
   beginComputerUsePreviewToolCall,
@@ -198,5 +202,172 @@ describe('ComputerUsePreviewService & livePreviewBridge', () => {
     expect(events[0]?.appName).toBe('Safari')
     expect(events[1]?.frameDataUrl).toBe('data:image/jpeg;base64,/9j/4AAQ')
     expect(events[2]?.status).toBe('ended')
+  })
+})
+
+function makeClientSocket(
+  sessionId: string,
+  extra: Partial<WebSocketData> & { resume?: ResumeRequest } = {},
+) {
+  const sent: string[] = []
+  return {
+    data: {
+      sessionId,
+      connectedAt: Date.now(),
+      channel: 'client',
+      clientKind: 'full',
+      sdkToken: null,
+      serverPort: 0,
+      serverHost: '127.0.0.1',
+      ...extra,
+    },
+    send: mock((payload: string) => {
+      sent.push(payload)
+      return payload.length
+    }),
+    close: mock(() => {}),
+    sent,
+    frames: () => sent.map((payload) => JSON.parse(payload) as Record<string, unknown>),
+  } as unknown as ServerWebSocket<WebSocketData> & {
+    sent: string[]
+    frames: () => Record<string, unknown>[]
+  }
+}
+
+describe('WebSocket livePreview opt-in gating', () => {
+  afterEach(() => {
+    mock.restore()
+  })
+
+  test('delivers computer_use_preview only to livePreview sockets and strips browser_use_activity.screenshotDataUrl for mediaRefs sockets without livePreview', () => {
+    const sessionId = `preview-gate-${crypto.randomUUID()}`
+    spyOn(conversationService, 'hasSession').mockReturnValue(false)
+    spyOn(conversationService, 'getPendingPermissionRequests').mockReturnValue([])
+
+    const desktopOptIn = makeClientSocket(sessionId, { livePreview: true })
+    const desktopNoOptIn = makeClientSocket(sessionId, { livePreview: false })
+    const mobileMediaRef = makeClientSocket(sessionId, { mediaRefs: true, livePreview: false })
+
+    handleWebSocket.open(desktopOptIn)
+    handleWebSocket.open(desktopNoOptIn)
+    handleWebSocket.open(mobileMediaRef)
+    desktopOptIn.sent.length = 0
+    desktopNoOptIn.sent.length = 0
+    mobileMediaRef.sent.length = 0
+
+    const previewMsg: ServerMessage = {
+      type: 'computer_use_preview',
+      preview: {
+        sessionId,
+        status: 'active',
+        platform: 'darwin',
+        appName: 'Notes',
+        actionLabel: 'Click button',
+        frameDataUrl: 'data:image/jpeg;base64,/9j/4AAQ',
+        timestamp: 1234,
+      },
+    }
+    const browserActivityMsg: ServerMessage = {
+      type: 'browser_use_activity',
+      activity: {
+        id: 'act-1',
+        timestamp: 1235,
+        sessionId,
+        tabId: 'tab-1',
+        target: 'chrome',
+        kind: 'snapshot',
+        humanLabel: 'Snapshot page',
+        url: 'https://example.test',
+        status: 'completed',
+        screenshotDataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+      },
+    }
+
+    sendToSession(sessionId, previewMsg)
+    sendToSession(sessionId, browserActivityMsg)
+
+    expect(desktopOptIn.frames().map((f) => f.type)).toEqual([
+      'computer_use_preview',
+      'browser_use_activity',
+    ])
+    expect((desktopOptIn.frames()[1]?.activity as Record<string, unknown>).screenshotDataUrl).toBe(
+      'data:image/png;base64,iVBORw0KGgo=',
+    )
+
+    expect(desktopNoOptIn.frames().map((f) => f.type)).toEqual(['browser_use_activity'])
+    expect((desktopNoOptIn.frames()[0]?.activity as Record<string, unknown>).screenshotDataUrl).toBe(
+      'data:image/png;base64,iVBORw0KGgo=',
+    )
+
+    expect(mobileMediaRef.frames().map((f) => f.type)).toEqual(['browser_use_activity'])
+    const mobileActivity = mobileMediaRef.frames()[0]?.activity as Record<string, unknown>
+    expect(mobileActivity.humanLabel).toBe('Snapshot page')
+    expect('screenshotDataUrl' in mobileActivity).toBe(false)
+
+    handleWebSocket.close(desktopOptIn, 1000, '')
+    handleWebSocket.close(desktopNoOptIn, 1000, '')
+    handleWebSocket.close(mobileMediaRef, 1000, '')
+  })
+
+  test('resumable mobile socket never receives computer_use_preview or inline browser_use_activity screenshots across detach/resume', () => {
+    const sessionId = `preview-resume-${crypto.randomUUID()}`
+    const streamId = 'PPPPPPPPPPPPPPPPPPPPPP'
+    spyOn(conversationService, 'hasSession').mockReturnValue(false)
+    spyOn(conversationService, 'getPendingPermissionRequests').mockReturnValue([])
+
+    const resumable = createResumableSocketHandler(handleWebSocket, { epoch: 'preview-epoch' })
+    const first = makeClientSocket(sessionId, {
+      mediaRefs: true,
+      livePreview: false,
+      resume: { streamId, ack: 0 },
+    })
+    resumable.open(first as never)
+    const lastSeq = first.frames().reduce(
+      (max, frame) => (typeof frame.seq === 'number' ? Math.max(max, frame.seq) : max),
+      0,
+    )
+    resumable.close(first as never, 1006, '')
+
+    sendToSession(sessionId, {
+      type: 'computer_use_preview',
+      preview: {
+        sessionId,
+        status: 'active',
+        platform: 'darwin',
+        appName: 'Safari',
+        frameDataUrl: 'data:image/jpeg;base64,' + 'A'.repeat(2048),
+        timestamp: 2000,
+      },
+    })
+    sendToSession(sessionId, {
+      type: 'browser_use_activity',
+      activity: {
+        id: 'act-resume',
+        timestamp: 2001,
+        sessionId,
+        tabId: 'tab-1',
+        target: 'workspace',
+        kind: 'act',
+        humanLabel: 'Click submit',
+        status: 'completed',
+        screenshotDataUrl: 'data:image/jpeg;base64,' + 'B'.repeat(2048),
+      },
+    })
+
+    const second = makeClientSocket(sessionId, {
+      mediaRefs: true,
+      livePreview: false,
+      resume: { streamId, ack: lastSeq, epoch: 'preview-epoch' },
+    })
+    resumable.open(second as never)
+
+    const replayed = second.frames()
+    expect(replayed[0]).toMatchObject({ type: 'stream_attached', resumed: true })
+    expect(replayed.some((frame) => frame.type === 'computer_use_preview')).toBe(false)
+    const activityFrame = replayed.find((frame) => frame.type === 'browser_use_activity')
+    expect(activityFrame).toBeDefined()
+    expect('screenshotDataUrl' in (activityFrame!.activity as Record<string, unknown>)).toBe(false)
+
+    resumable.message(second as never, '{"type":"stream_end"}')
   })
 })

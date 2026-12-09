@@ -17,6 +17,7 @@ import { H5AccessService } from '../services/h5AccessService.js'
 import { ProviderService } from '../services/providerService.js'
 import { sessionService } from '../services/sessionService.js'
 import { hasPowerActivityLeases, releasePowerActivityLease } from '../services/powerActivityLease.js'
+import { sendToSession } from '../ws/handler.js'
 
 let server: ReturnType<typeof Bun.serve> | undefined
 let baseUrl = ''
@@ -1625,5 +1626,89 @@ describe('remote H5 auth and CORS integration', () => {
     expect(wrongTokenResponse.status).toBe(401)
 
     await expectWebSocketOpen(`${wsBaseUrl}/ws/h5-auth-test?token=${token}`)
+  })
+
+  test('grants livePreview WS opt-in only to local-trusted or remote-desktop sockets, never h5-browser', async () => {
+    const token = await enableH5Access({
+      allowedOrigins: [PHONE_ORIGIN],
+    })
+    const sessionId = 'live-preview-upgrade-test'
+
+    const openAndCollect = async (url: string, headers?: Record<string, string>) => {
+      const messages: Record<string, unknown>[] = []
+      const ws = new WebSocket(url, headers ? { headers } : undefined)
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`Timed out opening ${url}`)), 3000)
+        ws.addEventListener('open', () => {
+          clearTimeout(timer)
+          resolve()
+        })
+        ws.addEventListener('message', (event) => {
+          try {
+            messages.push(JSON.parse(String(event.data)) as Record<string, unknown>)
+          } catch {
+            // ignore non-json
+          }
+        })
+        ws.addEventListener('error', () => {
+          clearTimeout(timer)
+          reject(new Error(`Failed opening ${url}`))
+        })
+      })
+      return { ws, messages }
+    }
+
+    const localOptIn = await openAndCollect(`${wsBaseUrl}/ws/${sessionId}?livePreview=1`)
+    const localDefault = await openAndCollect(`${wsBaseUrl}/ws/${sessionId}`)
+    const h5Browser = await openAndCollect(
+      `${wsBaseUrl}/ws/${sessionId}?livePreview=1&media=ref&token=${token}`,
+      { Origin: PHONE_ORIGIN },
+    )
+
+    try {
+      await Bun.sleep(20)
+      localOptIn.messages.length = 0
+      localDefault.messages.length = 0
+      h5Browser.messages.length = 0
+
+      sendToSession(sessionId, {
+        type: 'computer_use_preview',
+        preview: {
+          sessionId,
+          status: 'active',
+          platform: 'darwin',
+          appName: 'Notes',
+          frameDataUrl: 'data:image/jpeg;base64,/9j/4AAQ',
+          timestamp: Date.now(),
+        },
+      })
+      sendToSession(sessionId, {
+        type: 'browser_use_activity',
+        activity: {
+          id: 'act-upgrade',
+          timestamp: Date.now(),
+          sessionId,
+          tabId: 'tab-1',
+          target: 'chrome',
+          kind: 'snapshot',
+          humanLabel: 'Inspect page',
+          status: 'completed',
+          screenshotDataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+        },
+      })
+      await Bun.sleep(40)
+
+      expect(localOptIn.messages.some((m) => m.type === 'computer_use_preview')).toBe(true)
+      expect(localDefault.messages.some((m) => m.type === 'computer_use_preview')).toBe(false)
+      expect(h5Browser.messages.some((m) => m.type === 'computer_use_preview')).toBe(false)
+
+      const h5Activity = h5Browser.messages.find((m) => m.type === 'browser_use_activity')
+      expect(h5Activity).toBeDefined()
+      expect('screenshotDataUrl' in (h5Activity!.activity as Record<string, unknown>)).toBe(false)
+    } finally {
+      localOptIn.ws.close()
+      localDefault.ws.close()
+      h5Browser.ws.close()
+    }
   })
 })

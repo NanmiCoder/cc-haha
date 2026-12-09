@@ -778,3 +778,82 @@ test('rapid address changes coalesce within cooldown and drop if cancelled befor
   await new Promise(resolve => setTimeout(resolve, 60))
   expect(sent).toHaveLength(2)
 })
+
+test('pending browser takeover delivers decision push, Android pull, and Live Activity updates without tool quick actions', async () => {
+  const f = relayFixture()
+  f.service.register(input({ provider: 'expo', token: expoToken, delivery: { timeSensitive: true } }), {})
+  f.service.register(input({ provider: 'desktop', platform: 'android', token: pullToken, delivery: { channels: 'split' } }), {})
+  f.state([{ id: 's', activityState: 'running' }]); await f.service.tick()
+
+  const takeoverOne: MobileActivity = {
+    id: 's',
+    activityState: 'waiting',
+    decision: 'browser_takeover',
+    preview: 'Complete login in browser',
+    browserTakeover: { takeoverId: 'tk-1', reason: 'login' },
+  }
+  f.state([takeoverOne]); await f.service.tick(); await f.service.tick()
+  expect(f.sent).toHaveLength(1)
+  expect(f.sent[0]).toEqual({
+    platform: 'ios',
+    kind: 'notification',
+    provider: 'expo',
+    token: expoToken,
+    payload: {
+      title: 'fixture session',
+      body: 'Complete login in browser',
+      data: {
+        hostId: 'local-phone-host-a',
+        sessionId: 's',
+        decision: 'browser_takeover',
+        takeoverId: 'tk-1',
+        eventType: 'decision',
+      },
+      categoryId: 'cchahaDecision',
+      sound: 'default',
+      priority: 'high',
+      ttl: 300,
+      interruptionLevel: 'time-sensitive',
+    },
+  })
+  const pulled = await f.service.pull(pullToken, undefined, {}, new AbortController().signal)
+  expect(pulled).toMatchObject([{
+    title: 'fixture session',
+    body: 'Complete login in browser',
+    category: 'cchahaDecision',
+    channelId: 'cc-haha-decisions',
+    data: {
+      hostId: 'local-phone-host-a',
+      sessionId: 's',
+      decision: 'browser_takeover',
+      takeoverId: 'tk-1',
+      eventType: 'decision',
+    },
+  }])
+
+  // A distinct takeoverId fires a fresh decision push while identical state stays deduplicated.
+  const takeoverTwo: MobileActivity = {
+    id: 's',
+    activityState: 'waiting',
+    decision: 'browser_takeover',
+    preview: 'Solve captcha in browser',
+    browserTakeover: { takeoverId: 'tk-2', reason: 'captcha' },
+  }
+  expect(pushEvent(takeoverOne, takeoverOne)).toBeUndefined()
+  expect(pushEvent(takeoverOne, takeoverTwo)).toBe('decision')
+  f.state([takeoverTwo]); await f.service.tick()
+  expect(f.sent).toHaveLength(2)
+  expect(f.sent[1]?.payload).toMatchObject({ body: 'Solve captcha in browser', categoryId: 'cchahaDecision' })
+
+  // Direct Live Activity updates without allowUrl/denyUrl and honors showCommand privacy.
+  const la = fixture()
+  la.service.register(live({ delivery: { liveActivity: 'decisions', showCommand: false } }), {})
+  la.state([takeoverOne]); await la.service.tick()
+  expect(la.sent[0]?.payload.aps).toMatchObject({ event: 'update' })
+  const laProps = props(la.sent[0]!)
+  expect(laProps).toMatchObject({ status: 'waiting', detail: '需要你做决定' })
+  expect(laProps.allowUrl).toBeUndefined()
+  expect(laProps.denyUrl).toBeUndefined()
+  la.state([{ id: 's', activityState: 'running' }]); await la.service.tick()
+  expect(la.sent[1]?.payload.aps).toMatchObject({ event: 'end' })
+})

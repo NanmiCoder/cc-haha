@@ -2057,25 +2057,51 @@ export class BrowserUseService {
     return takeover
   }
 
-  hasPendingTakeover(sessionId: string): boolean {
-    if (this.sessionTakeovers.get(sessionId)?.status === 'pending') {
-      return true
+  getPendingTakeover(sessionId: string): BrowserTakeoverState | null {
+    const tracked = this.sessionTakeovers.get(sessionId)
+    if (tracked?.status === 'pending') {
+      return { ...tracked, sessionId }
     }
     const workspaceTakeover = this.workspaceEngine?.getActiveTakeover({ sessionId })
     if (
       workspaceTakeover?.status === 'pending' &&
       workspaceTakeover.sessionId === sessionId
     ) {
-      return true
+      return { ...workspaceTakeover, sessionId }
     }
     const chromeTakeover = this.chromeEngine?.getActiveTakeover({ sessionId })
     if (
       chromeTakeover?.status === 'pending' &&
       chromeTakeover.sessionId === sessionId
     ) {
-      return true
+      return { ...chromeTakeover, sessionId }
     }
-    return false
+    return null
+  }
+
+  listPendingTakeovers(): Array<BrowserTakeoverState & { sessionId: string }> {
+    const bySession = new Map<string, BrowserTakeoverState & { sessionId: string }>()
+    for (const [sessionId, takeover] of this.sessionTakeovers) {
+      if (takeover.status === 'pending') {
+        bySession.set(sessionId, { ...takeover, sessionId })
+      }
+    }
+    for (const engine of [this.workspaceEngine, this.chromeEngine]) {
+      for (const takeover of engine?.getActiveTakeovers() ?? []) {
+        if (
+          takeover.status === 'pending' &&
+          takeover.sessionId &&
+          !bySession.has(takeover.sessionId)
+        ) {
+          bySession.set(takeover.sessionId, { ...takeover, sessionId: takeover.sessionId })
+        }
+      }
+    }
+    return [...bySession.values()]
+  }
+
+  hasPendingTakeover(sessionId: string): boolean {
+    return this.getPendingTakeover(sessionId) !== null
   }
 
   private claimPendingTakeover(
@@ -3805,6 +3831,11 @@ export function getBrowserUseService(): BrowserUseService {
   if (!singletonService) {
     singletonService = new BrowserUseService()
   }
+  return singletonService
+}
+
+/** Read-only peek that never lazily constructs the BrowserUseService singleton. */
+export function peekBrowserUseService(): BrowserUseService | null {
   return singletonService
 }
 
