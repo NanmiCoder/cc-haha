@@ -227,20 +227,30 @@ export const browserUseApi = {
   abortTakeover(payload: { sessionId: string; takeoverId?: string; reason?: string }) {
     return api.post<TakeoverAbortResult>('/api/browser-use/takeover/abort', payload)
   },
-  buildLiveViewWsUrl(tabId?: string, options?: { ticket?: string | null }) {
+  buildLiveViewWsUrl(tabId?: string, options?: { ticket?: string | null; sessionId?: string | null }) {
     const base = getBaseUrl().replace(/\/+$/, '')
     const wsBase = base.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:')
     const targetTab = encodeURIComponent(tabId?.trim() || 'active')
+    const params = new URLSearchParams()
     const ticket = options?.ticket?.trim() || null
     if (ticket) {
-      return `${wsBase}/ws/browser-use-live/${targetTab}?ticket=${encodeURIComponent(ticket)}`
+      params.set('ticket', ticket)
+    } else {
+      const token = getAuthToken()
+      if (token) params.set('token', token)
     }
-    const token = getAuthToken()
-    const query = token ? `?token=${encodeURIComponent(token)}` : ''
-    return `${wsBase}/ws/browser-use-live/${targetTab}${query}`
+    const sessionId = options?.sessionId?.trim() || null
+    if (sessionId) {
+      params.set('sessionId', sessionId)
+    }
+    const qs = params.toString()
+    return `${wsBase}/ws/browser-use-live/${targetTab}${qs ? `?${qs}` : ''}`
   },
-  async resolveLiveViewWsUrl(tabId?: string): Promise<string> {
+  async resolveLiveViewWsUrl(tabId?: string, options?: { sessionId?: string | null }): Promise<string> {
     const ticket = await requestRemoteWsTicket()
-    return this.buildLiveViewWsUrl(tabId, { ticket })
+    return this.buildLiveViewWsUrl(tabId, {
+      ticket,
+      ...(options?.sessionId ? { sessionId: options.sessionId } : {}),
+    })
   },
 }

@@ -83,6 +83,16 @@ claude-haha server status --url http://127.0.0.1:3456 --token <admin-token>
 
 You can also supply a static admin token via `CC_HAHA_SERVER_ADMIN_TOKEN`, or connect Browser Use to an external / Docker Chromium sidecar via `CC_HAHA_CHROME_CDP_URL` (for example `http://cc-haha-browser:9222`) and `CC_HAHA_CHROME_NO_SANDBOX=1`. When starting in `remote` mode or on a non-loopback address with zero configured admin tokens, the server automatically generates a one-time `bootstrap` token and prints it to stdout. For Docker, one-line installer, Mac mini Host Mode, and secure public access steps, see [Cloud Deployment and Remote Connection](../server/index.md).
 
+### Remote mode architecture and communication flow
+
+The 4-layer architecture and security boundaries between a remote Desktop client and `Bun.serve` (running either as a Mac Host Mode sidecar or a standalone Linux server):
+
+![CC-Haha Server Mode 4-layer technical architecture diagram: Electron client, encrypted transport boundary, Bun.serve core, and remote runtime (Chinese diagram)](../../images/server/03-server-mode-architecture.png)
+
+The end-to-end communication sequence covering one-time pairing, 30-second single-use `ws-ticket` WebSocket setup, Browser Live View, and headless OAuth loopback relay:
+
+![CC-Haha Server Mode communication sequence diagram: 10-second pairing, REST and 30-second ws-ticket WebSocket flow, Browser Live View, and OAuth loopback relay (Chinese diagram)](../../images/server/02-server-mode-sequence.png)
+
 ## Serve the H5 client
 
 For a source launch, build the Desktop web assets first:

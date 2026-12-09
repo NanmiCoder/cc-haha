@@ -65,6 +65,7 @@ import { AgentProfileChip } from './AgentProfileChip'
 import { AgentTeamChip } from './AgentTeamChip'
 import { ComputerUseEnableDialog } from '@/components/computer-use/ComputerUseEnableDialog'
 import { BrowserUseEnableDialog, BrowserUseTargetPill } from '@/components/browser-use/BrowserUseEnableDialog'
+import { RemoteBrowserLiveViewModal } from '@/components/browser-use/RemoteBrowserLiveViewModal'
 import { AgentTeamsCostDialog } from '@/components/agentTeams/AgentTeamsCostDialog'
 import {
   isAntigravitySwarmRequest,
@@ -73,6 +74,7 @@ import {
   withAntigravitySwarmRequest,
 } from '@/lib/agentTeamRequest'
 import { withBrowserUseRequest } from '@/lib/browserUseRequest'
+import { workspaceOpen } from '@/lib/workspace/openTarget'
 import { recordRecentSkills } from '@/lib/recentSkills'
 import { composerReferencesApi, mentionProviderId } from '@/api/composerReferences'
 import { useCapabilityCatalogStore } from '@/stores/capabilityCatalogStore'
@@ -235,6 +237,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   const [launchTransitioning, setLaunchTransitioning] = useState(false)
   const [editingQueuedMessageId, setEditingQueuedMessageId] = useState<string | null>(null)
   const [editingQueuedMessageText, setEditingQueuedMessageText] = useState('')
+  const [remoteLiveViewOpen, setRemoteLiveViewOpen] = useState(false)
   const composingRef = useRef(false)
   const composerRef = useRef<MentionComposerHandle>(null)
   const composerContainerRef = useRef<HTMLDivElement>(null)
@@ -562,13 +565,14 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     [],
   )
   const promptOptimize = usePromptOptimize({
-    sessionId: !isMemberSession ? (activeTabId ?? null) : null,
-    disabled: composerDisabled || dictationLive || (showLaunchControls && !launchReady),
+    sessionId: !isMemberSession && !isAntigravity ? (activeTabId ?? null) : null,
+    disabled: composerDisabled || dictationLive || isAntigravity || (showLaunchControls && !launchReady),
     getDraft: getPromptOptimizeDraft,
     applyDraft: applyOptimizedDraft,
   })
   const canOptimizePrompt =
     !isMemberSession &&
+    !isAntigravity &&
     Boolean(activeTabId) &&
     !composerDisabled &&
     !dictationLive &&
@@ -596,6 +600,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     setReferenceOptionId(undefined)
     setFileSearchOpen(false)
     setSlashMenuOpen(false)
+    setRemoteLiveViewOpen(false)
   }, [referenceContext])
 
   // The under-card strip only holds interactive launch controls for an empty
@@ -1978,6 +1983,15 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   })
   applyPrefillAgentTeamRef.current = capabilityMenu.setAgentTeamArmed
   transferAgentTeamScopeRef.current = capabilityMenu.transferAgentTeamScope
+  const handleOpenRemoteLiveView = useCallback(() => {
+    if (activeTabId) {
+      const opened = workspaceOpen.remoteBrowser(activeTabId, {
+        hostLabel: capabilityMenu.browserUse.remoteHostName ?? null,
+      })
+      if (opened) return
+    }
+    setRemoteLiveViewOpen(true)
+  }, [activeTabId, capabilityMenu.browserUse.remoteHostName])
 
   const composerPlaceholder =
     capabilityMenu.agentTeamArmed && !isWorkspaceMissing && !questionPending && !isMemberSession
@@ -2330,7 +2344,9 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
               {capabilityMenu.browserUse.armed ? (
                 <BrowserUseTargetPill
                   target={capabilityMenu.browserUse.preferredTarget}
-                  onChange={capabilityMenu.browserUse.setPreferredTarget}
+                  remoteHostName={capabilityMenu.browserUse.remoteOnly ? capabilityMenu.browserUse.remoteHostName : undefined}
+                  onOpenLiveView={capabilityMenu.browserUse.remoteOnly ? handleOpenRemoteLiveView : undefined}
+                  onChange={capabilityMenu.browserUse.remoteOnly ? undefined : capabilityMenu.browserUse.setPreferredTarget}
                   onRemove={capabilityMenu.browserUse.disarm}
                   touch
                 />
@@ -2410,7 +2426,9 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
                   {!isMobileComposer && capabilityMenu.browserUse.armed && !isMemberSession ? (
                     <BrowserUseTargetPill
                       target={capabilityMenu.browserUse.preferredTarget}
-                      onChange={capabilityMenu.browserUse.setPreferredTarget}
+                      remoteHostName={capabilityMenu.browserUse.remoteOnly ? capabilityMenu.browserUse.remoteHostName : undefined}
+                      onOpenLiveView={capabilityMenu.browserUse.remoteOnly ? handleOpenRemoteLiveView : undefined}
+                      onChange={capabilityMenu.browserUse.remoteOnly ? undefined : capabilityMenu.browserUse.setPreferredTarget}
                       onRemove={capabilityMenu.browserUse.disarm}
                     />
                   ) : null}
@@ -2491,7 +2509,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
                 />
               )}
               <VoiceInputButton dictation={dictation} blocked={composerDisabled} mobile={isMobileComposer} />
-              {!isMemberSession && activeTabId && (
+              {!isMemberSession && !isAntigravity && activeTabId && (
                 <PromptOptimizeButton
                   controller={promptOptimize}
                   canOptimize={canOptimizePrompt}
@@ -2572,6 +2590,13 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
         <input ref={fileInputRef} type="file" multiple className="hidden" onChange={handleFileSelect} />
       </div>
       <ComposerReferenceDetail mention={referenceDetail} onClose={() => setReferenceDetail(null)} />
+      {remoteLiveViewOpen ? (
+        <RemoteBrowserLiveViewModal
+          open={remoteLiveViewOpen}
+          onClose={() => setRemoteLiveViewOpen(false)}
+          sessionId={activeTabId ?? undefined}
+        />
+      ) : null}
     </div>
   )
 }

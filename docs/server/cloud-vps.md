@@ -121,7 +121,7 @@ curl -fsSL https://raw.githubusercontent.com/NanmiCoder/cc-haha/main/deploy/serv
 |---|---|
 | `--cn` | 开启国内加速：通过 `registry.npmmirror.com` 下载 Bun 运行时与 npm 依赖（如 GitHub 克隆仓库慢，可在命令前加 `CC_HAHA_REPO_URL=<镜像仓库地址>`；如 `raw.githubusercontent.com` 超时，可改用 jsDelivr 链接下载 `install.sh`） |
 | `--public-url <url>` | 配置配对串使用的外部地址（如 `https://code.example.com` 或 `http://100.x.y.z:3456`） |
-| `--with-browser` | 顺手安装无头 Chromium 与中文字体包（`fonts-noto-cjk`），避免远程 Browser Use 截图出现中文豆腐块 |
+| `--no-browser` | 跳过无头 Chrome / Chromium 与中文字体安装（默认会自动安装，确保远程 Browser Use 开箱即用；极简小内存机器可用此参数跳过） |
 | `--port <port>` | 修改默认监听端口（默认 `3456`） |
 | `--host <host>` | 修改绑定地址（默认 `0.0.0.0`；配了 Caddy / Nginx 反代可设为 `127.0.0.1`） |
 | `--uninstall` | 停止服务并干净卸载已注册的系统服务与安装目录 |

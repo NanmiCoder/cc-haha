@@ -395,9 +395,10 @@ export function startServer(port = PORT, host = HOST) {
         broker.attachEndpoint(ws)
       } else if (ws.data.channel === 'browser-live') {
         ws.data.browserLiveClosed = false
+        const requestedTabId = ws.data.browserLiveTabId
         void getBrowserUseService()
           .attachLiveView(
-            ws.data.browserLiveTabId,
+            requestedTabId,
             (msg) => {
               if (ws.data.browserLiveClosed) return
               try {
@@ -407,13 +408,21 @@ export function startServer(port = PORT, host = HOST) {
               }
             },
             {
+              sessionId: ws.data.browserLiveSessionId,
+              followActive:
+                !requestedTabId ||
+                requestedTabId === 'active' ||
+                Boolean(ws.data.browserLiveSessionId),
+              onTabChanged: (nextTabId) => {
+                ws.data.browserLiveTabId = nextTabId
+              },
               isCongested: () => {
                 const buffered = (ws as unknown as { getBufferedAmount?: () => number }).getBufferedAmount?.() ?? 0
                 return buffered > 512 * 1024
               },
             },
           )
-          .then(({ tabId, detach }) => {
+          .then(({ tabId, detach, switchToTab }) => {
             // If the WebSocket closed while attachLiveView was awaiting CDP
             // round-trips, immediately release the screencast viewer so
             // Page.stopScreencast is sent and nothing leaks.
@@ -423,6 +432,7 @@ export function startServer(port = PORT, host = HOST) {
             }
             ws.data.browserLiveTabId = tabId
             ws.data.browserLiveDetach = detach
+            ws.data.browserLiveSwitchTab = switchToTab
           })
           .catch((err) => {
             if (ws.data.browserLiveClosed) return
@@ -449,21 +459,75 @@ export function startServer(port = PORT, host = HOST) {
       if (ws.data.channel === 'p2p') {
         broker.receive(ws, String(message))
       } else if (ws.data.channel === 'browser-live') {
+        const reportActionError = (err: unknown) => {
+          if (ws.data.browserLiveClosed) return
+          try {
+            ws.send(JSON.stringify({
+              type: 'status',
+              tabId: ws.data.browserLiveTabId ?? '',
+              url: '',
+              title: '',
+              controlState: getBrowserUseService().getLiveTabControlState(ws.data.browserLiveTabId),
+              connected: true,
+              actionError: err instanceof Error ? err.message : String(err),
+            }))
+          } catch {
+            // socket closed
+          }
+        }
         try {
           const parsed = JSON.parse(String(message)) as Record<string, unknown>
+          const service = getBrowserUseService()
           if (parsed.type === 'takeover') {
-            void getBrowserUseService()
+            void service
               .requestTakeoverFromUi({
                 tabId: ws.data.browserLiveTabId,
-                sessionId: typeof parsed.sessionId === 'string' ? parsed.sessionId : undefined,
+                sessionId: typeof parsed.sessionId === 'string' ? parsed.sessionId : ws.data.browserLiveSessionId,
                 reason: typeof parsed.reason === 'string' ? parsed.reason : undefined,
               })
-              .catch(() => {})
+              .catch(reportActionError)
             return
           }
-          void getBrowserUseService()
+          if (parsed.type === 'switch_tab' && typeof parsed.tabId === 'string' && parsed.tabId.trim()) {
+            const switcher = ws.data.browserLiveSwitchTab
+            if (switcher) {
+              void switcher(parsed.tabId.trim())
+                .then((nextTabId) => {
+                  ws.data.browserLiveTabId = nextTabId
+                })
+                .catch(reportActionError)
+            }
+            return
+          }
+          if (parsed.type === 'new_tab') {
+            const nextUrl = typeof parsed.url === 'string' ? parsed.url : undefined
+            void service
+              .openLiveTab(nextUrl)
+              .then(async (newTabId) => {
+                const switcher = ws.data.browserLiveSwitchTab
+                if (switcher) {
+                  ws.data.browserLiveTabId = await switcher(newTabId)
+                }
+              })
+              .catch(reportActionError)
+            return
+          }
+          if (parsed.type === 'close_tab' && typeof parsed.tabId === 'string' && parsed.tabId.trim()) {
+            const targetTabId = parsed.tabId.trim()
+            void service
+              .closeLiveTab(targetTabId, ws.data.browserLiveTabId)
+              .then(async (result) => {
+                const switcher = ws.data.browserLiveSwitchTab
+                if (result.closedActive && result.nextTabId && switcher) {
+                  ws.data.browserLiveTabId = await switcher(result.nextTabId)
+                }
+              })
+              .catch(reportActionError)
+            return
+          }
+          void service
             .dispatchLiveInput(ws.data.browserLiveTabId, parsed as Parameters<ReturnType<typeof getBrowserUseService>['dispatchLiveInput']>[1])
-            .catch(() => {})
+            .catch(reportActionError)
         } catch {
           // ignore malformed input messages
         }
@@ -479,6 +543,7 @@ export function startServer(port = PORT, host = HOST) {
         ws.data.browserLiveClosed = true
         ws.data.browserLiveDetach?.()
         ws.data.browserLiveDetach = undefined
+        ws.data.browserLiveSwitchTab = undefined
       } else {
         sessionSockets.close(ws, code, reason)
       }
@@ -811,12 +876,18 @@ export function startServer(port = PORT, host = HOST) {
             )
           }
           const rawTabId = decodeURIComponent(url.pathname.slice('/ws/browser-use-live/'.length))
+          const rawLiveSessionId = url.searchParams.get('sessionId')?.trim() || ''
+          const browserLiveSessionId =
+            rawLiveSessionId && /^[0-9a-zA-Z_-]{1,64}$/.test(rawLiveSessionId)
+              ? rawLiveSessionId
+              : undefined
           const upgraded = server.upgrade(req, {
             data: {
               sessionId: 'browser-live',
               connectedAt: Date.now(),
               channel: 'browser-live',
               browserLiveTabId: rawTabId || 'active',
+              ...(browserLiveSessionId ? { browserLiveSessionId } : {}),
               sdkToken: null,
               serverPort,
               serverHost: localConnectHost,

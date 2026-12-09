@@ -408,8 +408,12 @@ async function handleSwitchServerProfile(options: ServerSwitchOptions): Promise<
   const policy = options.localSidecarPolicy ?? 'auto'
 
   if (targetId === LOCAL_SERVER_PROFILE_ID) {
-    const serverUrl = await getServerRuntime().getServerUrl()
+    // Persist the switch back to Local before awaiting sidecar startup so the
+    // user is never trapped on an unreachable remote profile if they reload or
+    // the local sidecar takes a moment to boot.
     manager.setActiveProfileId(LOCAL_SERVER_PROFILE_ID)
+    broadcastServerProfileChanged()
+    const serverUrl = await getServerRuntime().getServerUrl()
     const state = manager.getState(true)
     broadcastServerProfileChanged()
     return {

@@ -5,6 +5,7 @@ import { AGENT_TEAMS_NOTICE_STORAGE_KEY, dismissAgentTeamsNotice, isAgentTeamsNo
 import { browserHost } from '@/lib/desktopHost/browserHost'
 import { useBrowserUseStore } from '@/stores/browserUseStore'
 import { useMarketStore } from '@/stores/marketStore'
+import { useServerConnectionStore } from '@/stores/serverConnectionStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { MARKET_TAB_ID, useTabStore } from '@/stores/tabStore'
 import { useUIStore } from '@/stores/uiStore'
@@ -533,6 +534,48 @@ describe('the Agent mode row', () => {
 
     act(() => result.current.browserUse.disarm())
     expect(result.current.browserUse.armed).toBe(false)
+  })
+
+  it('locks Browser Use composer target to remote Chrome when connected to a remote host without a workspace browser bridge', async () => {
+    const prevMode = useServerConnectionStore.getState().activeMode
+    const prevCaps = useServerConnectionStore.getState().capabilities
+    const prevHost = useServerConnectionStore.getState().hostInfo
+    useServerConnectionStore.setState({
+      activeMode: 'remote',
+      capabilities: { ...prevCaps, workspaceBrowserBridge: false },
+      hostInfo: { hostname: 'Mac-mini', platform: 'darwin', arch: 'arm64' } as never,
+    })
+    mocks.browserUseGetConfig.mockResolvedValue({
+      enabled: true,
+      preferredTarget: 'workspace',
+      showCursorOverlay: true,
+      autoOpenWorkspacePanel: true,
+      managedChromeHeadless: false,
+    })
+
+    try {
+      const composer = handlers()
+      const { result } = renderHook(() => useCapabilityMenu({
+        open: true,
+        cwd: '/repo',
+        references: [],
+        handlers: composer,
+      }))
+      await waitFor(() => expect(result.current.browserUse.enabled).toBe(true))
+      expect(result.current.browserUse.remoteOnly).toBe(true)
+      expect(result.current.browserUse.remoteHostName).toBe('Mac-mini')
+      expect(result.current.browserUse.preferredTarget).toBe('chrome')
+
+      mocks.browserUseUpdateConfig.mockClear()
+      act(() => result.current.browserUse.setPreferredTarget('workspace'))
+      expect(mocks.browserUseUpdateConfig).not.toHaveBeenCalled()
+    } finally {
+      useServerConnectionStore.setState({
+        activeMode: prevMode,
+        capabilities: prevCaps,
+        hostInfo: prevHost,
+      })
+    }
   })
 
   it('auto-arms Agent Team on fresh drafts including async hydration, isolates scopes, respects global changes on blank drafts, and aligns gating with agentTeamsEnabled', () => {

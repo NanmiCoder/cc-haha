@@ -88,4 +88,28 @@ describe('BrowserUseTargetPill', () => {
     expect(pill).toHaveTextContent('Workspace')
     expect(screen.queryByRole('button')).toBeNull()
   })
+
+  it('locks to the remote host Chrome and opens live view on click when remoteHostName is provided', () => {
+    const onOpenLiveView = vi.fn()
+    const onChange = vi.fn()
+    const onRemove = vi.fn()
+    render(
+      <BrowserUseTargetPill
+        target="chrome"
+        remoteHostName="Mac-mini"
+        onOpenLiveView={onOpenLiveView}
+        onChange={onChange}
+        onRemove={onRemove}
+      />,
+    )
+
+    const pill = screen.getByTestId('browser-use-target-pill')
+    expect(pill).toHaveTextContent('Remote (Mac-mini)')
+    const liveBtn = screen.getByRole('button', { name: /Open remote browser live view on Mac-mini/i })
+    fireEvent.click(liveBtn)
+    expect(onOpenLiveView).toHaveBeenCalledTimes(1)
+    expect(onChange).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: 'Remove Browser Use' }))
+    expect(onRemove).toHaveBeenCalledTimes(1)
+  })
 })

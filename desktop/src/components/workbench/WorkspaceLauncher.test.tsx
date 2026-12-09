@@ -84,6 +84,16 @@ describe('WorkspaceLauncher', () => {
     fireEvent.click(screen.getByTestId('workspace-launcher-file'))
     expect(onSelect).toHaveBeenCalledWith('file')
   })
+
+  it('offers Remote Browser in the side launcher when connected to a remote host', () => {
+    const onSelect = vi.fn()
+    render(<WorkspaceLauncher onSelect={onSelect} remoteBrowserAvailable />)
+
+    const remoteBtn = screen.getByTestId('workspace-launcher-remote-browser')
+    expect(remoteBtn).toBeInTheDocument()
+    fireEvent.click(remoteBtn)
+    expect(onSelect).toHaveBeenCalledWith('remote-browser')
+  })
 })
 
 /**

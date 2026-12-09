@@ -6,6 +6,7 @@ import { browserHost } from '@/lib/desktopHost/browserHost'
 import { clearDisclosureMemory } from '@/lib/disclosureMemory'
 import { useActivityDisplayModeStore } from '@/stores/activityDisplayModeStore'
 import { useBrowserUseStore } from '@/stores/browserUseStore'
+import { useServerConnectionStore } from '@/stores/serverConnectionStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { useUIStore } from '@/stores/uiStore'
 import { useWorkspaceStore } from '@/stores/workspaceStore'
@@ -926,6 +927,51 @@ describe('BrowserActivityCard', () => {
     expect(useWorkspaceStore.getState().getSession('sess-a').layout).toBe('hidden')
     expect(useWorkspaceStore.getState().getSession('sess-b').layout).toBe('split')
     expect(useWorkspaceStore.getState().getSession('sess-b').activeSideTabId).toBe(tabBId)
+  })
+
+  it('opens a right-side remote-browser workspace tab instead of a modal when clicking Live View in a desktop session', () => {
+    useWorkspaceStore.setState({ bySession: {} })
+    const prevMode = useServerConnectionStore.getState().activeMode
+    const prevHost = useServerConnectionStore.getState().hostInfo
+    useServerConnectionStore.setState({
+      activeMode: 'remote',
+      hostInfo: { hostname: 'Mac-mini', platform: 'darwin', arch: 'arm64' } as never,
+    })
+
+    try {
+      useBrowserUseStore.getState().applyActivityEvent('sess-remote', {
+        id: 'act-remote-live',
+        sessionId: 'sess-remote',
+        tabId: 'chrome-target-9',
+        target: 'chrome',
+        kind: 'navigate',
+        action: 'goto',
+        humanLabel: 'Opening page',
+        status: 'running',
+        timestamp: Date.now(),
+      })
+
+      const calls = [
+        makeCall({ id: 'c-remote', toolUseId: 'tu-remote', toolName: 'BrowserNavigate', input: { url: 'https://example.com' } }),
+      ]
+      render(
+        <BrowserActivityCard
+          sessionId="sess-remote"
+          toolCalls={calls}
+          resultMap={new Map()}
+          isLive
+        />,
+      )
+
+      fireEvent.click(screen.getByRole('button', { name: 'Live View' }))
+      const ws = useWorkspaceStore.getState().getSession('sess-remote')
+      const remoteTab = ws.tabs.find((tab) => tab.kind === 'remote-browser')
+      expect(remoteTab).toBeDefined()
+      expect(remoteTab?.kind === 'remote-browser' && remoteTab.remoteTabId).toBe('chrome-target-9')
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    } finally {
+      useServerConnectionStore.setState({ activeMode: prevMode, hostInfo: prevHost })
+    }
   })
 
   it('auto-expands browser step timelines and shows step progress in detailed mode while honoring manual collapse', () => {

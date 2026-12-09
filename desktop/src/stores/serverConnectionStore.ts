@@ -130,7 +130,12 @@ function applyProfilesState(
 
 async function saveOpenTabsBeforeSwitch() {
   const { useTabStore } = await import('./tabStore')
-  useTabStore.getState().saveTabs()
+  const tabStore = useTabStore.getState()
+  // Never overwrite a remote profile's persisted tabs with [] when switching
+  // away before restoreTabs() ever ran (e.g. from startup recovery).
+  if (tabStore.tabs.length > 0) {
+    tabStore.saveTabs()
+  }
 }
 
 async function resetStoresForServerSwitch(defaultWorkDir?: string | null) {
@@ -224,12 +229,17 @@ export const useServerConnectionStore = create<ServerConnectionStore>((set, get)
 
   refreshServerStatus: async () => {
     const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now()
+    const generationAtStart = get().switchGeneration
+    const profileAtStart = get().activeProfileId
+    const isStale = () =>
+      get().switchGeneration !== generationAtStart || get().activeProfileId !== profileAtStart
     set((current) => ({
       connectionStatus: current.connectionStatus === 'online' ? 'online' : 'connecting',
       lastError: null,
     }))
     try {
       const status = await serverStatusApi.getStatus({ timeout: 8_000 })
+      if (isStale()) return
       const elapsed = Math.max(
         1,
         Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt),
@@ -261,6 +271,7 @@ export const useServerConnectionStore = create<ServerConnectionStore>((set, get)
         insecurePublicHttp: mode === 'remote' ? isInsecurePublicHttpServerUrl(getBaseUrl()) : false,
       })
     } catch (error) {
+      if (isStale()) return
       set({
         connectionStatus: 'error',
         lastError: error instanceof Error ? error.message : String(error),

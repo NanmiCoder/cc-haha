@@ -376,4 +376,33 @@ describe('BrowserUseSettings', () => {
       useServerConnectionStore.setState(prevState)
     }
   })
+
+  it('shows remote install command guidance in Browser Use settings when a remote host has no browser detected', async () => {
+    const prevState = useServerConnectionStore.getState()
+    useServerConnectionStore.setState({
+      activeMode: 'remote',
+      hostInfo: { hostname: '2g2c-vps', platform: 'linux', arch: 'x64' },
+      capabilities: {
+        ...prevState.capabilities,
+        workspaceBrowserBridge: false,
+      },
+    })
+    apiMock.getStatus.mockResolvedValueOnce({
+      ...baseStatus,
+      chrome: {
+        ...baseStatus.chrome,
+        detectedBrowsers: [],
+      },
+    })
+
+    try {
+      render(<BrowserUseSettings />)
+      const guidance = await screen.findByTestId('settings-remote-browser-install-guidance')
+      expect(guidance).toHaveTextContent('No Chrome or Chromium browser is installed on remote host "2g2c-vps".')
+      expect(guidance).toHaveTextContent('deploy/server/install.sh')
+      expect(screen.getByRole('button', { name: 'Copy command' })).toBeInTheDocument()
+    } finally {
+      useServerConnectionStore.setState(prevState)
+    }
+  })
 })

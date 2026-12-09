@@ -106,11 +106,14 @@ import {
 } from '../components/chat/composerUtils'
 import { ComposerCapabilityMenu } from '@/components/chat/ComposerCapabilityMenu'
 import { MobileComposerSheet, type MobileComposerSetting } from '@/components/chat/MobileComposerSheet'
+import { PromptOptimizeButton } from '@/components/chat/PromptOptimizeButton'
+import { isOptimizablePrompt, usePromptOptimize } from '@/components/chat/usePromptOptimize'
 import { useCapabilityMenu } from '@/components/chat/useCapabilityMenu'
 import { AgentProfileChip } from '@/components/chat/AgentProfileChip'
 import { AgentTeamChip } from '@/components/chat/AgentTeamChip'
 import { ComputerUseEnableDialog } from '@/components/computer-use/ComputerUseEnableDialog'
 import { BrowserUseEnableDialog, BrowserUseTargetPill } from '@/components/browser-use/BrowserUseEnableDialog'
+import { RemoteBrowserLiveViewModal } from '@/components/browser-use/RemoteBrowserLiveViewModal'
 import { AgentTeamsCostDialog } from '@/components/agentTeams/AgentTeamsCostDialog'
 import {
   isAntigravitySwarmRequest,
@@ -296,6 +299,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
   const [input, setInput] = useState('')
   const [mentions, setMentions] = useState<ComposerMention[]>([])
   const [referenceDetail, setReferenceDetail] = useState<ComposerMention | null>(null)
+  const [remoteLiveViewOpen, setRemoteLiveViewOpen] = useState(false)
   const [referenceOptionId, setReferenceOptionId] = useState<string | undefined>()
   const [referenceState, setReferenceState] = useState<{ context: string, items: ComposerReferenceCandidate[], loading: boolean, error: boolean } | null>(null)
   const [isSubmitting, setIsSubmitting] = useState(false)
@@ -524,17 +528,84 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
     },
   })
 
+  const applyOptimizedDraft = useCallback((
+    text: string,
+    nextMentions: ComposerMention[],
+    options?: { flash?: boolean },
+  ) => {
+    promptHistory.resetHistory()
+    draftComposerRef.current = {
+      ...draftComposerRef.current,
+      input: text,
+      mentions: nextMentions,
+    }
+    if (composerRef.current) {
+      composerRef.current.replaceContentWithHistory(text, nextMentions, options)
+    } else {
+      setInput(text)
+      setMentions(nextMentions)
+    }
+    setSlashMenuOpen(false)
+    setFileSearchOpen(false)
+    setAtFilter('')
+    setAtCursorPos(-1)
+    requestAnimationFrame(() => {
+      if (visible) composerRef.current?.focus()
+    })
+  }, [promptHistory.resetHistory, visible])
+
+  const getPromptOptimizeDraft = useCallback(
+    () => ({
+      text: draftComposerRef.current.input,
+      mentions: draftComposerRef.current.mentions,
+    }),
+    [],
+  )
+
+  const getPromptOptimizeDraftContext = useCallback(() => {
+    const selection =
+      draftRuntimeSelection && draftRuntimeSelection.providerId !== ANTIGRAVITY_ACP_PROVIDER_ID
+        ? draftRuntimeSelection
+        : undefined
+    return {
+      ...(workDir ? { workDir } : {}),
+      ...(selection
+        ? {
+            providerId: selection.providerId,
+            ...(selection.modelId ? { modelId: selection.modelId } : {}),
+          }
+        : {}),
+    }
+  }, [draftRuntimeSelection, workDir])
+
+  const promptOptimize = usePromptOptimize({
+    sessionId: null,
+    draftContextKey: !isAntigravity ? String(draftRevision ?? 0) : null,
+    getDraftContext: getPromptOptimizeDraftContext,
+    disabled: isSubmitting || dictationLive || isAntigravity,
+    getDraft: getPromptOptimizeDraft,
+    applyDraft: applyOptimizedDraft,
+  })
+
+  const canOptimizePrompt =
+    !isAntigravity &&
+    !isSubmitting &&
+    !dictationLive &&
+    isOptimizablePrompt(input)
+
   useEffect(() => {
     if (visible) composerRef.current?.focus()
     else {
       promptHistory.resetHistory()
+      promptOptimize.cancel()
       setPlusMenuOpen(false)
       setSlashMenuOpen(false)
       setFileSearchOpen(false)
       setReferenceDetail(null)
       setLocalSlashPanel(null)
+      setRemoteLiveViewOpen(false)
     }
-  }, [promptHistory.resetHistory, visible])
+  }, [promptHistory.resetHistory, promptOptimize.cancel, visible])
 
   useDismissable({
     // On a phone the + opens a sheet that closes itself; see ChatInput.
@@ -1012,6 +1083,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
   const handleSubmit = async () => {
     const text = input.trim()
     if (!canSubmit || !visible) return
+    promptOptimize.notifyDraftChanged()
     if (isLean && isUnsupportedLeanSlashInput(text, [...allSlashCommands, ...slashCommands, ...getLocalizedFallbackCommands(t)], listedLeanNames)) {
       addToast({ type: 'info', message: t('agentProfile.draftCommandUnavailable') })
       return
@@ -1284,6 +1356,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
 
   const handleComposerChange = (value: string, nextMentions: ComposerMention[]) => {
     promptHistory.resetHistory()
+    promptOptimize.notifyDraftChanged()
     draftComposerRef.current = {
       ...draftComposerRef.current,
       input: value,
@@ -1387,6 +1460,12 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
         setSlashMenuOpen(false)
         return true
       }
+    }
+
+    if (promptOptimize.isOptimizing && event.key === 'Escape' && !slashMenuOpen && !fileSearchOpen) {
+      event.preventDefault()
+      promptOptimize.cancel()
+      return true
     }
 
     if (
@@ -1496,6 +1575,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
 
   const selectSlashCommand = (command: string) => {
     promptHistory.resetHistory()
+    promptOptimize.notifyDraftChanged()
     const cursorPos = composerRef.current?.getSelectionOffsets().start ?? input.length
     const option = allSlashCommands.find(item => item.name === command)
     let nextCursor: number
@@ -1525,6 +1605,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
 
   const insertSlashCommand = () => {
     promptHistory.resetHistory()
+    promptOptimize.notifyDraftChanged()
     const cursorPos = composerRef.current?.getSelectionOffsets().start ?? input.length
     const replacement = insertSlashTrigger(input, cursorPos)
     setInput(replacement.value)
@@ -1539,6 +1620,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
 
   const insertSelectedFileMention = (mention: NewComposerMention) => {
     promptHistory.resetHistory()
+    promptOptimize.notifyDraftChanged()
     const cursorPos = composerRef.current?.getSelectionOffsets().start ?? input.length
     const inserted = insertMentionIntoText(input, mentions, cursorPos, cursorPos, mention)
     setInput(inserted.text)
@@ -1890,7 +1972,9 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
                 {capabilityMenu.browserUse.armed ? (
                   <BrowserUseTargetPill
                     target={capabilityMenu.browserUse.preferredTarget}
-                    onChange={capabilityMenu.browserUse.setPreferredTarget}
+                    remoteHostName={capabilityMenu.browserUse.remoteOnly ? capabilityMenu.browserUse.remoteHostName : undefined}
+                    onOpenLiveView={capabilityMenu.browserUse.remoteOnly ? () => setRemoteLiveViewOpen(true) : undefined}
+                    onChange={capabilityMenu.browserUse.remoteOnly ? undefined : capabilityMenu.browserUse.setPreferredTarget}
                     onRemove={capabilityMenu.browserUse.disarm}
                     touch
                   />
@@ -1960,7 +2044,9 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
                 {!isMobileComposer && capabilityMenu.browserUse.armed ? (
                   <BrowserUseTargetPill
                     target={capabilityMenu.browserUse.preferredTarget}
-                    onChange={capabilityMenu.browserUse.setPreferredTarget}
+                    remoteHostName={capabilityMenu.browserUse.remoteOnly ? capabilityMenu.browserUse.remoteHostName : undefined}
+                    onOpenLiveView={capabilityMenu.browserUse.remoteOnly ? () => setRemoteLiveViewOpen(true) : undefined}
+                    onChange={capabilityMenu.browserUse.remoteOnly ? undefined : capabilityMenu.browserUse.setPreferredTarget}
                     onRemove={capabilityMenu.browserUse.disarm}
                   />
                 ) : null}
@@ -2006,6 +2092,13 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
                   onSelectComplete={focusComposerAfterModelSelect}
                 />
                 <VoiceInputButton dictation={dictation} blocked={isSubmitting} mobile={isMobileComposer} />
+                {!isAntigravity && (
+                  <PromptOptimizeButton
+                    controller={promptOptimize}
+                    canOptimize={canOptimizePrompt}
+                    mobile={isMobileComposer}
+                  />
+                )}
                 <Button
                   variant="accent"
                   size="md"
@@ -2092,6 +2185,12 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
       )}
 
       <ComposerReferenceDetail mention={referenceDetail} onClose={() => setReferenceDetail(null)} />
+      {remoteLiveViewOpen ? (
+        <RemoteBrowserLiveViewModal
+          open={remoteLiveViewOpen}
+          onClose={() => setRemoteLiveViewOpen(false)}
+        />
+      ) : null}
       <input ref={fileInputRef} type="file" multiple className="hidden" onChange={handleFileSelect} />
     </div>
   )

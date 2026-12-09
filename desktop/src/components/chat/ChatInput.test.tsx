@@ -5,6 +5,7 @@ import { useTeamStore } from '@/stores/teamStore'
 import type { TeamDetail, TeamMember } from '@/types/team'
 import type { TeamPlanRecord } from '../../../../src/shared/teamPlan'
 import { useSideChatStore } from '@/stores/sideChatStore'
+import { registerSideChatSession, unregisterSideChatSession } from '@/lib/sideChatSessions'
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import '@testing-library/jest-dom'
@@ -180,6 +181,7 @@ import { workflowsApi } from '../../api/workflows'
 import { computerUseApi } from '../../api/computerUse'
 import { browserUseApi } from '../../api/browserUse'
 import { useBrowserUseStore } from '../../stores/browserUseStore'
+import { useServerConnectionStore } from '../../stores/serverConnectionStore'
 import { browserHost } from '../../lib/desktopHost/browserHost'
 import { settingsApi } from '../../api/settings'
 import { useCapabilityCatalogStore } from '../../stores/capabilityCatalogStore'
@@ -3314,6 +3316,97 @@ describe('ChatInput file mentions', () => {
     }
   })
 
+  it('falls back to RemoteBrowserLiveViewModal when clicking remote Browser Use pill inside a SideChat', async () => {
+    const previousHost = window.desktopHost
+    const previousConn = useServerConnectionStore.getState()
+    const originalWs = globalThis.WebSocket
+    class StubWs {
+      static OPEN = 1
+      static CLOSED = 3
+      readyState = 1
+      onopen: (() => void) | null = null
+      onmessage: ((e: { data: string }) => void) | null = null
+      onerror: (() => void) | null = null
+      onclose: (() => void) | null = null
+      send() {}
+      close() { this.readyState = 3 }
+    }
+    const sideSessionId = 'side-chat-remote-1'
+    window.desktopHost = { ...browserHost, kind: 'electron', isDesktop: true }
+    vi.stubGlobal('WebSocket', StubWs)
+    useBrowserUseStore.getState().reset()
+    useBrowserUseStore.setState({
+      config: {
+        enabled: true,
+        preferredTarget: 'chrome',
+        showCursorOverlay: true,
+        autoOpenWorkspacePanel: true,
+        managedChromeHeadless: false,
+      },
+      loaded: true,
+    })
+    useServerConnectionStore.setState({
+      activeMode: 'remote',
+      hostInfo: { hostname: 'Mac-mini', platform: 'darwin', arch: 'arm64' } as never,
+      capabilities: { ...previousConn.capabilities, workspaceBrowserBridge: false },
+    })
+    registerSideChatSession(sideSessionId, sessionId, '/repo')
+    useSideChatStore.setState({
+      entries: {
+        [sideSessionId]: {
+          sessionId: sideSessionId,
+          parentSessionId: sessionId,
+          title: 'Side question',
+          workDir: '/repo',
+          ephemeral: true,
+        },
+      },
+    })
+    const getConfigSpy = vi.spyOn(browserUseApi, 'getConfig').mockResolvedValue({
+      enabled: true,
+      preferredTarget: 'chrome',
+      showCursorOverlay: true,
+      autoOpenWorkspacePanel: true,
+      managedChromeHeadless: false,
+    })
+    const resolveSpy = vi.spyOn(browserUseApi, 'resolveLiveViewWsUrl').mockResolvedValue(
+      'ws://mac-mini.local:3456/ws/browser-use-live/active?ticket=wst_side',
+    )
+
+    try {
+      render(<ChatInput sessionId={sideSessionId} compact />)
+      fireEvent.click(screen.getByLabelText('Open composer tools'))
+      const row = await screen.findByRole('option', { name: /Browser Use/ })
+      await waitFor(() => expect(row.querySelector('input[type="checkbox"]')).not.toBeNull())
+      fireEvent.click(row.querySelector('input[type="checkbox"]')!)
+
+      const pill = await screen.findByTestId('browser-use-target-pill')
+      expect(pill).toHaveTextContent('Remote (Mac-mini)')
+
+      // SideChat cannot open a remote-browser workspace tab (openTarget returns null),
+      // so clicking the pill falls back cleanly to opening the modal.
+      fireEvent.click(within(pill).getByRole('button', { name: /Open remote browser live view on Mac-mini/i }))
+      expect(await screen.findByRole('dialog')).toHaveTextContent(/Remote Browser Live View/i)
+      await waitFor(() => {
+        expect(resolveSpy).toHaveBeenCalled()
+      })
+    } finally {
+      window.desktopHost = previousHost
+      vi.unstubAllGlobals()
+      globalThis.WebSocket = originalWs
+      resolveSpy.mockRestore()
+      getConfigSpy.mockRestore()
+      useBrowserUseStore.getState().reset()
+      unregisterSideChatSession(sideSessionId)
+      useSideChatStore.setState({ entries: {} })
+      useServerConnectionStore.setState({
+        activeMode: previousConn.activeMode,
+        hostInfo: previousConn.hostInfo,
+        capabilities: previousConn.capabilities,
+      })
+    }
+  })
+
   it('lists a skill under Recently used after it was sent', async () => {
     const design = {
       kind: 'skill' as const, id: 'design', name: 'design', displayName: 'Design',
@@ -5722,6 +5815,21 @@ describe('ChatInput file mentions', () => {
       useSessionStore.getState().clearLocallyCreatedEmptySession(freshId)
       useSettingsStore.setState({ agentTeamsDefaultForNewSessions: false })
     }
+  })
+
+  it('hides the prompt optimization button in Antigravity sessions', () => {
+    const sessionId = 'session-antigravity-no-optimize'
+    useTabStore.setState({
+      tabs: [{ sessionId, title: 'AGY', type: 'session', status: 'idle' }],
+      activeTabId: sessionId,
+    })
+    useSessionRuntimeStore.getState().setSelection(sessionId, {
+      providerId: 'antigravity-acp',
+      modelId: 'gemini-3.8-pro',
+    })
+
+    render(<ChatInput sessionId={sessionId} />)
+    expect(screen.queryByTestId('prompt-optimize-button')).not.toBeInTheDocument()
   })
 
 })
