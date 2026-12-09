@@ -510,4 +510,89 @@ describe('transcript context after switching providers', () => {
     expect(withDefaultModel?.contextEstimate?.totalTokens).toBe(336_142)
     expect(withDefaultModel?.contextEstimate?.percentage).toBe(32)
   })
+
+  it('reports post-compaction context usage for an inactive Antigravity session ending on a CHECKPOINT step', async () => {
+    const nativeSessionId = 'native-agy-post-compact-1'
+    const appDataDir = join(configDir, 'antigravity-cli-compact')
+    process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR = appDataDir
+    const nativeLogsDir = join(appDataDir, 'brain', nativeSessionId, '.system_generated', 'logs')
+    await mkdir(nativeLogsDir, { recursive: true })
+    await writeFile(
+      join(nativeLogsDir, 'transcript.jsonl'),
+      [
+        JSON.stringify({
+          step_index: 0,
+          source: 'USER_EXPLICIT',
+          type: 'USER_INPUT',
+          status: 'DONE',
+          created_at: '2026-12-09T06:00:00Z',
+          content: 'Start plugin audit',
+        }),
+        JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          model: 'gemini-4-neon-xhigh',
+          created_at: '2026-12-09T06:00:10Z',
+          input_tokens: 25_815,
+          cache_read_tokens: 0,
+          output_tokens: 600,
+        }),
+        JSON.stringify({
+          step_index: 998,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          model: 'gemini-4-neon-xhigh',
+          created_at: '2026-12-09T07:07:40Z',
+          input_tokens: 2_406,
+          cache_read_tokens: 505_181,
+          output_tokens: 927,
+        }),
+        JSON.stringify({
+          step_index: 1000,
+          source: 'SYSTEM',
+          type: 'CHECKPOINT',
+          status: 'DONE',
+          created_at: '2026-12-09T07:11:58Z',
+          input_tokens: 3_132,
+          cache_read_tokens: 506_292,
+          output_tokens: 3_543,
+          content: 'Compacted summary',
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+
+    await writeFile(
+      filePath,
+      [
+        {
+          type: 'session-meta',
+          isMeta: true,
+          workDir: join(configDir, 'project'),
+          runtimeProviderId: 'antigravity-acp',
+          runtimeModelId: 'gemini-4-neon',
+          nativeSessionId,
+        },
+        {
+          type: 'user',
+          uuid: 'agy-u-1',
+          message: { role: 'user', content: 'Start plugin audit' },
+        },
+        {
+          type: 'system',
+          subtype: 'compact_boundary',
+          uuid: 'agy-cb-1',
+          content: 'Conversation compacted',
+          compactMetadata: { trigger: 'manual', preTokens: 508_514 },
+        },
+      ].map(entry => JSON.stringify(entry)).join('\n') + '\n',
+    )
+
+    const snapshot = await new SessionService().getInspectionTranscriptSnapshot(sessionId)
+    expect(snapshot?.contextEstimate?.rawMaxTokens).toBe(1_048_576)
+    // baseline (25,815 - ceil(18 / 3.5) = 25,809) + summary (3,543) = 29,352 (~3%, NOT 49%!)
+    expect(snapshot?.contextEstimate?.totalTokens).toBe(29_352)
+    expect(snapshot?.contextEstimate?.percentage).toBe(3)
+  })
 })

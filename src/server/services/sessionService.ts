@@ -3960,18 +3960,30 @@ export class SessionService {
         launchInfo,
         officialRuntimeEnvs,
       )
+      const trailingCheckpoint = antigravityNativeUsage.trailingCheckpoint
+      const postCompactTokens = trailingCheckpoint
+        ? (antigravityNativeUsage.firstTurnBaselineTokens ?? 0) + trailingCheckpoint.summaryTokens
+        : 0
       contextEstimate = this.buildTranscriptContextEstimate(
         rawMaxTokens,
-        {
-          model: resolvedModel,
-          inputTokens: antigravityNativeUsage.latestStep.inputTokens,
-          outputTokens: antigravityNativeUsage.latestStep.outputTokens,
-          cacheReadInputTokens: antigravityNativeUsage.latestStep.cacheReadInputTokens,
-          cacheCreationInputTokens: antigravityNativeUsage.latestStep.cacheCreationInputTokens,
-        },
-        contextState.estimatedTokensFromMessages,
+        trailingCheckpoint
+          ? {
+              model: resolvedModel,
+              inputTokens: postCompactTokens,
+              outputTokens: 0,
+              cacheReadInputTokens: 0,
+              cacheCreationInputTokens: 0,
+            }
+          : {
+              model: resolvedModel,
+              inputTokens: antigravityNativeUsage.latestStep.inputTokens,
+              outputTokens: antigravityNativeUsage.latestStep.outputTokens,
+              cacheReadInputTokens: antigravityNativeUsage.latestStep.cacheReadInputTokens,
+              cacheCreationInputTokens: antigravityNativeUsage.latestStep.cacheCreationInputTokens,
+            },
+        trailingCheckpoint ? 0 : contextState.estimatedTokensFromMessages,
         0,
-        contextState.transcriptHasMediaInput,
+        trailingCheckpoint ? false : contextState.transcriptHasMediaInput,
       )
       if (!usage) {
         const totals = antigravityNativeUsage.totals

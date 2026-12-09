@@ -315,6 +315,21 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
           reply(rpc.id, { stopReason: 'refusal' })
           break
         }
+        if (promptText.includes('[checkpoint-usage]')) {
+          // Matches real agy 1.5.27 CHECKPOINT summarization usage_update (pre-compact prompt + summary output).
+          update(sessionId, 'usage_update', { used: 512_967, size: 1_048_576 })
+          reply(rpc.id, {
+            stopReason: 'end_turn',
+            usage: {
+              inputTokens: 3_132,
+              cachedReadTokens: 506_292,
+              outputTokens: 3_543,
+              thoughtTokens: 65,
+              totalTokens: 512_967,
+            },
+          })
+          break
+        }
         // Matches real agy 1.5.18 silent /compact behavior: only usage_update + end_turn, zero text chunks.
         update(sessionId, 'usage_update', { used: 4200, size: 200000 })
         reply(rpc.id, { stopReason: 'end_turn', usage: { inputTokens: 0, outputTokens: 0 } })
@@ -2678,8 +2693,21 @@ describe('Antigravity ACP server core & integration', () => {
       // Context inspection reflects compacted token count
       const inspRes = await fetch(`${baseUrl}/api/sessions/${sessionId}/inspection?contextOnly=1&summaryOnly=1`)
       expect(inspRes.status).toBe(200)
-      const inspBody = await inspRes.json() as { context?: { totalTokens?: number } }
+      const inspBody = await inspRes.json() as { context?: { totalTokens?: number; percentage?: number } }
       expect(inspBody.context?.totalTokens).toBe(4200)
+
+      // Turn 2b: /compact when agy emits pre-compact CHECKPOINT summarization usage_update (512,967 / 1M = 49%)
+      // still drops Composer context inspection down to post-compact baseline + summary output (~3%).
+      const completionsBeforeCheckpointCompact = received.filter(m => m.type === 'message_complete').length
+      send({ type: 'user_message', content: '/compact [checkpoint-usage]' })
+      await waitUntil(() => received.filter(m => m.type === 'message_complete').length > completionsBeforeCheckpointCompact)
+      const checkpointInspRes = await fetch(`${baseUrl}/api/sessions/${sessionId}/inspection?contextOnly=1&summaryOnly=1`)
+      expect(checkpointInspRes.status).toBe(200)
+      const checkpointInspBody = await checkpointInspRes.json() as { context?: { totalTokens?: number; maxTokens?: number; percentage?: number } }
+      // baseline from Turn 1 (~24,000 - ceil(16 / 3.5) = 23,995) + responseOutput (3,543 - 65 = 3,478) = 27,473 (~3% of 1M, NOT 49%!)
+      expect(checkpointInspBody.context?.totalTokens).toBe(27_473)
+      expect(checkpointInspBody.context?.maxTokens).toBe(1_048_576)
+      expect(checkpointInspBody.context?.percentage).toBe(3)
 
       // Reload persistence: sessionService.getSessionMessages returns the compact boundary as a system message and omits raw '/compact' user entry
       const reloaded = await sessionService.getSessionMessages(sessionId)
@@ -8232,6 +8260,296 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
     expect(configUpdates).toEqual([
       expect.objectContaining({ permissionMode: 'plan', runtimeChanged: false }),
     ])
+  })
+
+  test('manual /compact drops context usage when agy reports pre-compact CHECKPOINT summarization usage_update or omits usage_update, while preserving authoritative post-compact updates', async () => {
+    // Case 1: Real agy 1.5.27 behavior — Turn 1 establishes baseline (~26K), Turn 2 grows context to 49% (508,514 / 1,048,576),
+    // and /compact emits usage_update with the CHECKPOINT summarization call's totalTokens (512,967 = 49%!).
+    const createHarness = (options: {
+      sessionId?: string
+      initialContextUsage?: { used?: number; size?: number }
+      antigravityAppDataDir?: string
+      onPrompt: (prompt: Array<Record<string, unknown>>, notify: (update: Record<string, unknown>) => void) => Promise<Record<string, unknown>>
+    }) => {
+      let onMessage: ((method: string, params: Record<string, unknown>, id?: string | number) => void) | undefined
+      const nativeSessionId = options.sessionId ?? 'native-compact-ctx-1'
+      const notify = (update: Record<string, unknown>) => {
+        onMessage?.('session/update', { sessionId: nativeSessionId, update })
+      }
+      const acp = {
+        sessionId: nativeSessionId,
+        modelId: 'gemini-4-neon',
+        supportsImages: true,
+        isOpen: true,
+        initialAvailableCommands: [],
+        initialContextUsage: options.initialContextUsage,
+        launchedWithBypassPermissions: false,
+        permissionMode: 'default' as const,
+        drained: Promise.resolve(),
+        set onMessage(handler: typeof onMessage) { onMessage = handler },
+        get onMessage() { return onMessage },
+        prompt: (prompt: Array<Record<string, unknown>>) => options.onPrompt(prompt, notify),
+        reply: () => true,
+        cancel: () => true,
+        end: () => {},
+        close: () => {},
+      }
+      const emitted: Array<Record<string, unknown>> = []
+      const snapshotOnBoundary: Array<Record<string, unknown>> = []
+      const conv = new AntigravityConversation(
+        acp as unknown as ConstructorParameters<typeof AntigravityConversation>[0],
+        (msg) => {
+          emitted.push(msg)
+          if (msg.type === 'system' && msg.subtype === 'compact_boundary') {
+            snapshotOnBoundary.push(conv.getContextUsageSnapshot())
+          }
+        },
+        async () => {},
+        {
+          ...(options.antigravityAppDataDir ? { antigravityAppDataDir: options.antigravityAppDataDir } : {}),
+        },
+      )
+      return { conv, emitted, snapshotOnBoundary, notify }
+    }
+
+    let turnIndex = 0
+    const case1 = createHarness({
+      onPrompt: async (prompt, notify) => {
+        turnIndex += 1
+        const text = String(prompt[0]?.text ?? '')
+        if (turnIndex === 1) {
+          // Turn 1: initial baseline ~25,809 (25,814 - ceil(15/3.5)=5)
+          notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Initial reply' } })
+          notify({ sessionUpdate: 'usage_update', used: 25_814, size: 1_048_576 })
+          return { stopReason: 'end_turn', usage: { inputTokens: 25_814, outputTokens: 500, totalTokens: 26_314 } }
+        }
+        if (turnIndex === 2) {
+          // Turn 2: context grows to 49% (508,514 / 1,048,576)
+          notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Heavy analysis done' } })
+          notify({ sessionUpdate: 'usage_update', used: 508_514, size: 1_048_576 })
+          return {
+            stopReason: 'end_turn',
+            usage: { inputTokens: 2_406, cachedReadTokens: 505_181, outputTokens: 927, totalTokens: 508_514 },
+          }
+        }
+        if (text === '/compact') {
+          // Real agy 1.5.27 CHECKPOINT summarization usage_update & result.usage:
+          // input + cache_read = pre-compact 509,424; output = 3,543 (thought = 65, summary = 3,478) -> total = 512,967 (49%!)
+          notify({ sessionUpdate: 'usage_update', used: 512_967, size: 1_048_576 })
+          return {
+            stopReason: 'end_turn',
+            usage: {
+              inputTokens: 3_132,
+              cachedReadTokens: 506_292,
+              outputTokens: 3_543,
+              thoughtTokens: 65,
+              totalTokens: 512_967,
+            },
+          }
+        }
+        return { stopReason: 'end_turn', usage: { inputTokens: 0, outputTokens: 0 } }
+      },
+    })
+
+    expect(case1.conv.send([{ type: 'text', text: 'Start task here' }], 'u-1')).toBe(true)
+    await case1.conv.pendingTurnCompletion
+    expect(case1.conv.send([{ type: 'text', text: 'Do heavy analysis' }], 'u-2')).toBe(true)
+    await case1.conv.pendingTurnCompletion
+    expect(case1.conv.getContextUsageSnapshot()).toMatchObject({ totalTokens: 508_514, percentage: 48 })
+
+    expect(case1.conv.send([{ type: 'text', text: '/compact' }], 'u-3')).toBe(true)
+    await case1.conv.pendingTurnCompletion
+
+    // compact_boundary must preserve pre_tokens (508,514) AND context snapshot must ALREADY be compacted
+    // at the exact moment compact_boundary is emitted so the UI's forced refresh reads the new value.
+    const boundary = case1.emitted.find(m => m.type === 'system' && m.subtype === 'compact_boundary')
+    expect(boundary?.compact_metadata).toEqual({ trigger: 'manual', pre_tokens: 508_514 })
+    expect(case1.snapshotOnBoundary).toHaveLength(1)
+    // baseline (25,809) + responseOutput (3,543 - 65 = 3,478) = 29,287 (~3% of 1,048,576)
+    expect(case1.snapshotOnBoundary[0]).toMatchObject({
+      totalTokens: 29_287,
+      maxTokens: 1_048_576,
+      percentage: 3,
+    })
+    expect(case1.conv.getContextUsageSnapshot()).toMatchObject({
+      totalTokens: 29_287,
+      percentage: 3,
+    })
+
+    // Case 2: Fallback /compact where agy sends NO usage_update and zero prompt usage,
+    // but writes a CHECKPOINT step to native transcript.jsonl.
+    const appDataDir = join(sandboxDir, 'compact-fallback-agy')
+    const fallbackSessionId = 'native-compact-fallback-1'
+    const logsDir = join(appDataDir, 'brain', fallbackSessionId, '.system_generated', 'logs')
+    await mkdir(logsDir, { recursive: true })
+    const transcriptFile = join(logsDir, 'transcript.jsonl')
+    await writeFile(
+      transcriptFile,
+      [
+        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: 'Init' }),
+        JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-4-neon-xhigh', input_tokens: 24_002, output_tokens: 400 }),
+        JSON.stringify({ step_index: 50, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-4-neon-xhigh', input_tokens: 2_000, cache_read_tokens: 500_000, output_tokens: 800 }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+    const case2 = createHarness({
+      sessionId: fallbackSessionId,
+      antigravityAppDataDir: appDataDir,
+      initialContextUsage: { used: 502_800, size: 1_048_576 },
+      onPrompt: async () => {
+        await appendFile(
+          transcriptFile,
+          JSON.stringify({
+            step_index: 52,
+            source: 'SYSTEM',
+            type: 'CHECKPOINT',
+            status: 'DONE',
+            content: 'Summary '.repeat(500),
+          }) + '\n',
+          'utf8',
+        )
+        // Zero usage_update emitted!
+        return { stopReason: 'end_turn', usage: { inputTokens: 0, outputTokens: 0 } }
+      },
+    })
+    expect(case2.conv.getContextUsageSnapshot()).toMatchObject({ totalTokens: 502_800, percentage: 48 })
+    expect(case2.conv.send([{ type: 'text', text: '/compact' }], 'u-fb')).toBe(true)
+    await case2.conv.pendingTurnCompletion
+    // baseline (24,000) + ceil(4000 / 4 = 1000) = 25,000 -> 2%
+    expect(case2.conv.getContextUsageSnapshot()).toMatchObject({ totalTokens: 25_000, percentage: 2 })
+
+    // Case 3: `/compact <follow-up>` runs CHECKPOINT (stale 512,967) then answers with a real post-compact PLANNER_RESPONSE (33,299)
+    let case3Turn = 0
+    const case3 = createHarness({
+      sessionId: 'native-compact-followup-1',
+      onPrompt: async (_prompt, notify) => {
+        case3Turn += 1
+        if (case3Turn === 1) {
+          notify({ sessionUpdate: 'usage_update', used: 26_000, size: 1_048_576 })
+          return { stopReason: 'end_turn', usage: { inputTokens: 26_000, outputTokens: 200 } }
+        }
+        if (case3Turn === 2) {
+          notify({ sessionUpdate: 'usage_update', used: 508_514, size: 1_048_576 })
+          return { stopReason: 'end_turn', usage: { inputTokens: 2_406, cachedReadTokens: 505_181, outputTokens: 927 } }
+        }
+        // Compact + immediate answer
+        notify({ sessionUpdate: 'usage_update', used: 512_967, size: 1_048_576 })
+        notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Continuing after compact.' } })
+        notify({ sessionUpdate: 'usage_update', used: 33_299, size: 1_048_576 })
+        return {
+          stopReason: 'end_turn',
+          usage: { inputTokens: 35_680, cachedReadTokens: 506_292, outputTokens: 4_294, totalTokens: 546_266 },
+        }
+      },
+    })
+    expect(case3.conv.send([{ type: 'text', text: 'Hi' }], 'u-c3-1')).toBe(true)
+    await case3.conv.pendingTurnCompletion
+    expect(case3.conv.send([{ type: 'text', text: 'Grow' }], 'u-c3-2')).toBe(true)
+    await case3.conv.pendingTurnCompletion
+    expect(case3.conv.send([{ type: 'text', text: '/compact keep going' }], 'u-c3-3')).toBe(true)
+    await case3.conv.pendingTurnCompletion
+    expect(case3.conv.getContextUsageSnapshot()).toMatchObject({ totalTokens: 33_299, percentage: 3 })
+
+    // Case 4: Future agy that directly sends authoritative post-compact usage_update (30,500) alongside summarization result.usage (512,967)
+    let case4Turn = 0
+    const case4 = createHarness({
+      sessionId: 'native-compact-future-agy-1',
+      onPrompt: async (_prompt, notify) => {
+        case4Turn += 1
+        if (case4Turn === 1) {
+          notify({ sessionUpdate: 'usage_update', used: 26_000, size: 1_048_576 })
+          return { stopReason: 'end_turn', usage: { inputTokens: 26_000, outputTokens: 200 } }
+        }
+        if (case4Turn === 2) {
+          notify({ sessionUpdate: 'usage_update', used: 508_514, size: 1_048_576 })
+          return { stopReason: 'end_turn', usage: { inputTokens: 2_406, cachedReadTokens: 505_181, outputTokens: 927 } }
+        }
+        notify({ sessionUpdate: 'usage_update', used: 30_500, size: 1_048_576 })
+        return {
+          stopReason: 'end_turn',
+          usage: { inputTokens: 3_132, cachedReadTokens: 506_292, outputTokens: 3_543, thoughtTokens: 65, totalTokens: 512_967 },
+        }
+      },
+    })
+    expect(case4.conv.send([{ type: 'text', text: 'Hi' }], 'u-c4-1')).toBe(true)
+    await case4.conv.pendingTurnCompletion
+    expect(case4.conv.send([{ type: 'text', text: 'Grow' }], 'u-c4-2')).toBe(true)
+    await case4.conv.pendingTurnCompletion
+    expect(case4.conv.send([{ type: 'text', text: '/compact' }], 'u-c4-3')).toBe(true)
+    await case4.conv.pendingTurnCompletion
+    expect(case4.conv.getContextUsageSnapshot()).toMatchObject({ totalTokens: 30_500, percentage: 3 })
+
+    // Case 5: Mid-turn auto-compaction CHECKPOINT updates live context usage before the next PLANNER_RESPONSE finishes
+    const autoSessionId = 'native-auto-compact-live-1'
+    const autoLogsDir = join(appDataDir, 'brain', autoSessionId, '.system_generated', 'logs')
+    await mkdir(autoLogsDir, { recursive: true })
+    const autoTranscriptFile = join(autoLogsDir, 'transcript.jsonl')
+    await writeFile(
+      autoTranscriptFile,
+      [
+        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: 'Init' }),
+        JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-4-neon-xhigh', input_tokens: 25_811, output_tokens: 400 }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+    let resolveAutoTurn!: (v: Record<string, unknown>) => void
+    const case5 = createHarness({
+      sessionId: autoSessionId,
+      antigravityAppDataDir: appDataDir,
+      initialContextUsage: { used: 510_393, size: 1_048_576 },
+      onPrompt: () => new Promise(resolve => { resolveAutoTurn = resolve }),
+    })
+    expect(case5.conv.send([{ type: 'text', text: 'Continue long task' }], 'u-c5-1')).toBe(true)
+    // Simulate agy auto-compacting mid-turn: emits CHECKPOINT usage_update (523,349 = 50%) and flushes CHECKPOINT step to transcript.jsonl
+    case5.notify({ sessionUpdate: 'usage_update', used: 523_349, size: 1_048_576 })
+    await appendFile(
+      autoTranscriptFile,
+      JSON.stringify({
+        step_index: 703,
+        source: 'SYSTEM',
+        type: 'CHECKPOINT',
+        status: 'DONE',
+        input_tokens: 6_701,
+        cache_read_tokens: 509_129,
+        output_tokens: 7_519,
+        content: 'Auto compacted summary',
+      }) + '\n',
+      'utf8',
+    )
+    // Live poll while next PLANNER_RESPONSE is still thinking drops from 50% to ~3% (baseline 25,809 + 7,519 = 33,328)
+    expect(case5.conv.getContextUsageSnapshot()).toMatchObject({ totalTokens: 33_328, percentage: 3 })
+    // When the post-compact PLANNER_RESPONSE finishes, live usage_update snaps to exact 35,627
+    case5.notify({ sessionUpdate: 'usage_update', used: 35_627, size: 1_048_576 })
+    resolveAutoTurn({ stopReason: 'end_turn', usage: { inputTokens: 34_956, outputTokens: 671 } })
+    await case5.conv.pendingTurnCompletion
+    expect(case5.conv.getContextUsageSnapshot()).toMatchObject({ totalTokens: 35_627, percentage: 3 })
+
+    // Case 6: Resumed session ending on a CHECKPOINT where agy replays initialContextUsage=512,967 (49%)
+    const resumedSessionId = 'native-compact-resumed-1'
+    const resumedLogsDir = join(appDataDir, 'brain', resumedSessionId, '.system_generated', 'logs')
+    await mkdir(resumedLogsDir, { recursive: true })
+    await writeFile(
+      join(resumedLogsDir, 'transcript.jsonl'),
+      [
+        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: 'Init' }),
+        JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-4-neon-xhigh', input_tokens: 25_811, output_tokens: 400 }),
+        JSON.stringify({ step_index: 998, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-4-neon-xhigh', input_tokens: 2_406, cache_read_tokens: 505_181, output_tokens: 927 }),
+        JSON.stringify({ step_index: 1000, source: 'SYSTEM', type: 'CHECKPOINT', status: 'DONE', input_tokens: 3_132, cache_read_tokens: 506_292, output_tokens: 3_543, content: 'Summary' }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+    const case6 = createHarness({
+      sessionId: resumedSessionId,
+      antigravityAppDataDir: appDataDir,
+      initialContextUsage: { used: 512_967, size: 1_048_576 },
+      onPrompt: async () => ({ stopReason: 'end_turn' }),
+    })
+    // Reconciles stale replayed CHECKPOINT usage (49%) to baseline (25,809) + summary (3,543) = 29,352 (3%)
+    expect(case6.conv.getContextUsageSnapshot()).toMatchObject({
+      totalTokens: 29_352,
+      maxTokens: 1_048_576,
+      percentage: 3,
+    })
   })
 })
 
