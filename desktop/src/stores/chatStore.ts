@@ -7179,7 +7179,14 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       case 'browser_use_activity':
         useBrowserUseStore.getState().applyActivityEvent(sessionId, msg.activity)
         if (canUseLivePreviewPip()) {
-          useLivePreviewPipStore.getState().ingestBrowserActivity(sessionId, msg.activity)
+          const currentSession = get().sessions[sessionId]
+          const turnActive = Boolean(
+            currentSession && (
+              currentSession.chatState !== 'idle'
+              || Object.values(currentSession.backgroundAgentTasks ?? {}).some((t) => t.status === 'running')
+            ),
+          )
+          useLivePreviewPipStore.getState().ingestBrowserActivity(sessionId, msg.activity, { turnActive })
         }
         break
       case 'browser_use_takeover':
@@ -7190,7 +7197,14 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         break
       case 'computer_use_preview':
         if (canUseLivePreviewPip()) {
-          useLivePreviewPipStore.getState().ingestComputerUseEvent(msg.preview)
+          const currentSession = get().sessions[sessionId]
+          const turnActive = Boolean(
+            currentSession && (
+              currentSession.chatState !== 'idle'
+              || Object.values(currentSession.backgroundAgentTasks ?? {}).some((t) => t.status === 'running')
+            ),
+          )
+          useLivePreviewPipStore.getState().ingestComputerUseEvent(msg.preview, { turnActive })
         }
         break
       case 'theme_state_updated':

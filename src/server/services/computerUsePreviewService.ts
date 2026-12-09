@@ -150,9 +150,10 @@ export function initComputerUsePreviewService(): ComputerUsePreviewService {
 
 export async function handleComputerUseLivePreviewApi(
   req: Request,
-  caller: { sessionId: string },
+  caller: string | { sessionId: string },
   service: ComputerUsePreviewService = getComputerUsePreviewService(),
 ): Promise<Response> {
+  const sessionId = typeof caller === 'string' ? caller : caller.sessionId
   if (req.method === 'GET') {
     return Response.json({ enabled: await service.isEnabled() })
   }
@@ -163,8 +164,16 @@ export async function handleComputerUseLivePreviewApi(
     } catch {
       return Response.json({ error: 'Invalid JSON payload' }, { status: 400 })
     }
+    if (
+      body
+      && typeof body === 'object'
+      && !Array.isArray(body)
+      && (body as Record<string, unknown>).action === 'status'
+    ) {
+      return Response.json({ enabled: await service.isEnabled() })
+    }
     const enabled = await service.isEnabled()
-    const published = await service.publish(caller.sessionId, body)
+    const published = await service.publish(sessionId, body)
     return Response.json({ ok: true, published, enabled })
   }
   return Response.json({ error: 'Method not allowed' }, { status: 405 })

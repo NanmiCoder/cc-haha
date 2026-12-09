@@ -69,6 +69,7 @@ export type LivePreviewTrack = {
   startedAt: number | null
   endedAt: number | null
   updatedAt: number
+  lastEventTimestamp?: number
 }
 
 export type SessionPipState = {
@@ -81,6 +82,7 @@ export type SessionPipState = {
 
 export const MAX_RECORDED_PIP_FRAMES = 60
 const MIN_FRAME_RECORD_INTERVAL_MS = 250
+const TRAILING_ENDED_EVENT_WINDOW_MS = 2_000
 const MAX_CACHED_SESSIONS = 8
 
 let preferenceMutationSeq = 0
@@ -107,6 +109,7 @@ function formatUrlHost(url: string | undefined): string {
 function appendRecordedFrame(
   existing: RecordedPreviewFrame[],
   candidate: RecordedPreviewFrame,
+  options?: { force?: boolean },
 ): RecordedPreviewFrame[] {
   const previous = existing[existing.length - 1]
   if (previous) {
@@ -115,15 +118,21 @@ function appendRecordedFrame(
     if (sameImage && sameLabel) {
       return existing
     }
-    if (sameImage && candidate.timestamp - previous.timestamp < MIN_FRAME_RECORD_INTERVAL_MS) {
-      return [...existing.slice(0, -1), { ...previous, label: candidate.label ?? previous.label }]
+    if (sameImage) {
+      if (!options?.force && candidate.timestamp - previous.timestamp < MIN_FRAME_RECORD_INTERVAL_MS) {
+        return [...existing.slice(0, -1), { ...previous, label: candidate.label ?? previous.label }]
+      }
+      return existing
     }
+    // Keep the last recorded keyframe anchored during rapid 160-180ms live
+    // streams instead of replacing it in place (sliding `previous.timestamp`
+    // forward on every frame collapsed entire runs down to a single keyframe).
     if (
-      !sameImage
-      && candidate.timestamp - previous.timestamp < MIN_FRAME_RECORD_INTERVAL_MS
+      !options?.force
       && sameLabel
+      && candidate.timestamp - previous.timestamp < MIN_FRAME_RECORD_INTERVAL_MS
     ) {
-      return [...existing.slice(0, -1), candidate]
+      return existing
     }
   }
   const next = [...existing, candidate]
@@ -131,6 +140,14 @@ function appendRecordedFrame(
     return next.slice(next.length - MAX_RECORDED_PIP_FRAMES)
   }
   return next
+}
+
+function finalizeRecordedFrames(
+  frames: RecordedPreviewFrame[],
+  latestFrame: RecordedPreviewFrame | null,
+): RecordedPreviewFrame[] {
+  if (!latestFrame) return frames
+  return appendRecordedFrame(frames, latestFrame, { force: true })
 }
 
 function pruneSessions(
@@ -206,10 +223,21 @@ type LivePreviewPipStore = {
 
   hydratePreferences: (initial?: DesktopLivePreviewPipPreferences | null) => Promise<void>
   setEnabled: (enabled: boolean) => Promise<boolean>
-  ingestComputerUseEvent: (event: ComputerUsePreviewPayload) => void
-  ingestBrowserActivity: (sessionId: string, activity: BrowserUseActivityEvent) => void
+  ingestComputerUseEvent: (
+    event: ComputerUsePreviewPayload,
+    options?: { turnActive?: boolean },
+  ) => void
+  ingestBrowserActivity: (
+    sessionId: string,
+    activity: BrowserUseActivityEvent,
+    options?: { turnActive?: boolean },
+  ) => void
   ingestBrowserTakeover: (sessionId: string, takeover: BrowserTakeoverState) => void
   ingestBrowserLiveFrame: (sessionId: string, frame: BrowserLivePipFramePayload) => void
+  syncBrowserStreamTab: (
+    sessionId: string,
+    info: { tabId: string; target?: 'workspace' | 'chrome'; url?: string; title?: string },
+  ) => void
   markSessionTurnEnded: (sessionId: string) => void
   setActiveSource: (sessionId: string, source: LivePreviewSource) => void
   setCollapsed: (sessionId: string, collapsed: boolean) => void
@@ -274,7 +302,7 @@ export const useLivePreviewPipStore = create<LivePreviewPipStore>((set, get) => 
     }
   },
 
-  ingestComputerUseEvent: (event) => {
+  ingestComputerUseEvent: (event, options) => {
     if (!get().enabled || !event.sessionId) return
     const now = typeof event.timestamp === 'number' && Number.isFinite(event.timestamp)
       ? event.timestamp
@@ -282,11 +310,25 @@ export const useLivePreviewPipStore = create<LivePreviewPipStore>((set, get) => 
     set((state) => {
       const currentSession = state.bySession[event.sessionId] ?? createEmptySessionState()
       const previous = currentSession.tracks.computer
+      const isTimestampOlder = previous?.lastEventTimestamp !== undefined
+        && (options?.turnActive === true
+          ? now < previous.lastEventTimestamp
+          : now <= previous.lastEventTimestamp)
+      const isStaleTrailingActive = event.status === 'active'
+        && previous?.status === 'ended'
+        && (options?.turnActive === false || isTimestampOlder)
       const isNewRun = event.status === 'active'
+        && !isStaleTrailingActive
         && (!previous || previous.status === 'idle' || previous.status === 'ended')
       const baseFrames = isNewRun ? [] : (previous?.frames ?? [])
-      const nextTitle = event.appName?.trim() || (isNewRun ? '' : previous?.title) || ''
-      const nextBundleId = event.bundleId?.trim() || (isNewRun ? undefined : previous?.appBundleId)
+      const incomingAppName = event.appName?.trim() || ''
+      const switchedApp = !isNewRun
+        && Boolean(incomingAppName)
+        && Boolean(previous?.title)
+        && incomingAppName !== previous?.title
+      const nextTitle = incomingAppName || (isNewRun ? '' : previous?.title) || ''
+      const nextBundleId = event.bundleId?.trim()
+        || (isNewRun || switchedApp ? undefined : previous?.appBundleId)
       const nextActionLabel = event.actionLabel?.trim() || (isNewRun ? undefined : previous?.actionLabel)
       const nextCursor = event.cursor !== undefined
         ? normalizeCursor(event.cursor)
@@ -311,25 +353,31 @@ export const useLivePreviewPipStore = create<LivePreviewPipStore>((set, get) => 
           cursor: nextCursor,
         }
         latestFrame = frame
-        frames = appendRecordedFrame(baseFrames, frame)
+        frames = appendRecordedFrame(baseFrames, frame, { force: isStaleTrailingActive })
+      }
+      const nextStatus: LivePreviewTrackStatus =
+        event.status === 'ended' || isStaleTrailingActive ? 'ended' : 'active'
+      if (nextStatus === 'ended') {
+        frames = finalizeRecordedFrames(frames, latestFrame)
       }
 
       const nextTrack: LivePreviewTrack = {
         source: 'computer',
-        status: event.status === 'ended' ? 'ended' : 'active',
+        status: nextStatus,
         title: nextTitle,
         subtitle: nextActionLabel,
         actionLabel: nextActionLabel,
         appBundleId: nextBundleId,
-        cursor: event.status === 'ended' ? null : nextCursor,
+        cursor: nextStatus === 'ended' ? null : nextCursor,
         latestFrame,
         frames,
         startedAt: isNewRun ? now : (previous?.startedAt ?? now),
-        endedAt: event.status === 'ended' ? now : null,
+        endedAt: nextStatus === 'ended' ? (isStaleTrailingActive ? (previous?.endedAt ?? now) : now) : null,
         updatedAt: now,
+        lastEventTimestamp: Math.max(now, isNewRun ? now : (previous?.lastEventTimestamp ?? now)),
       }
 
-      const sourceSelection = event.status === 'active'
+      const sourceSelection = nextStatus === 'active'
         ? resolveNextActiveSource(currentSession, 'computer', { isNewRun })
         : {
             activeSource: currentSession.activeSource ?? 'computer',
@@ -356,7 +404,7 @@ export const useLivePreviewPipStore = create<LivePreviewPipStore>((set, get) => 
     })
   },
 
-  ingestBrowserActivity: (sessionId, activity) => {
+  ingestBrowserActivity: (sessionId, activity, options) => {
     if (!get().enabled) return
     const targetSessionId = activity.sessionId || sessionId
     if (!targetSessionId) return
@@ -366,11 +414,24 @@ export const useLivePreviewPipStore = create<LivePreviewPipStore>((set, get) => 
     set((state) => {
       const currentSession = state.bySession[targetSessionId] ?? createEmptySessionState()
       const previous = currentSession.tracks.browser
+      const endedAnchor = previous?.lastEventTimestamp
+      const withinTrailingWindow = endedAnchor !== undefined
+        && now <= endedAnchor + TRAILING_ENDED_EVENT_WINDOW_MS
+      const isTrailingEndedActivity = previous?.status === 'ended'
+        && activity.takeover?.status !== 'pending'
+        && activity.status !== 'running'
+        && (
+          options?.turnActive === false
+          || (options?.turnActive === undefined && withinTrailingWindow)
+        )
       const nextStatus: LivePreviewTrackStatus = activity.takeover?.status === 'pending'
         ? 'takeover'
-        : 'active'
-      const isNewRun = !previous || previous.status === 'idle' || previous.status === 'ended'
-      const baseFrames = isNewRun ? [] : previous.frames
+        : isTrailingEndedActivity
+          ? 'ended'
+          : 'active'
+      const isNewRun = !isTrailingEndedActivity
+        && (!previous || previous.status === 'idle' || previous.status === 'ended')
+      const baseFrames = isNewRun ? [] : (previous?.frames ?? [])
       const nextTitle = activity.title?.trim()
         || formatUrlHost(activity.url)
         || (isNewRun ? '' : previous?.title)
@@ -388,7 +449,7 @@ export const useLivePreviewPipStore = create<LivePreviewPipStore>((set, get) => 
           subtitle: activity.url,
         }
         latestFrame = frame
-        frames = appendRecordedFrame(baseFrames, frame)
+        frames = appendRecordedFrame(baseFrames, frame, { force: isTrailingEndedActivity })
       }
 
       const nextTrack: LivePreviewTrack = {
@@ -405,14 +466,20 @@ export const useLivePreviewPipStore = create<LivePreviewPipStore>((set, get) => 
         latestFrame,
         frames,
         startedAt: isNewRun ? now : (previous?.startedAt ?? now),
-        endedAt: null,
+        endedAt: nextStatus === 'ended' ? (previous?.endedAt ?? now) : null,
         updatedAt: now,
+        lastEventTimestamp: Math.max(now, isNewRun ? now : (previous?.lastEventTimestamp ?? now)),
       }
 
-      const sourceSelection = resolveNextActiveSource(currentSession, 'browser', {
-        isNewRun,
-        forceFocus: nextStatus === 'takeover',
-      })
+      const sourceSelection = isTrailingEndedActivity
+        ? {
+            activeSource: currentSession.activeSource ?? 'browser',
+            userPinnedSource: currentSession.userPinnedSource,
+          }
+        : resolveNextActiveSource(currentSession, 'browser', {
+            isNewRun,
+            forceFocus: nextStatus === 'takeover',
+          })
 
       const nextSession: SessionPipState = {
         ...currentSession,
@@ -462,10 +529,13 @@ export const useLivePreviewPipStore = create<LivePreviewPipStore>((set, get) => 
         browserTabId: takeover.tabId || previous?.browserTabId,
         browserTarget: takeover.target || previous?.browserTarget,
         latestFrame: previous?.latestFrame ?? null,
-        frames: previous?.frames ?? [],
+        frames: nextStatus === 'ended'
+          ? finalizeRecordedFrames(previous?.frames ?? [], previous?.latestFrame ?? null)
+          : (previous?.frames ?? []),
         startedAt: previous?.startedAt ?? now,
         endedAt: nextStatus === 'ended' ? now : (isResumed ? null : (previous?.endedAt ?? null)),
         updatedAt: now,
+        lastEventTimestamp: previous?.lastEventTimestamp,
       }
 
       const sourceSelection = isPending
@@ -548,6 +618,45 @@ export const useLivePreviewPipStore = create<LivePreviewPipStore>((set, get) => 
     })
   },
 
+  syncBrowserStreamTab: (sessionId, info) => {
+    if (!get().enabled || !sessionId || !info.tabId) return
+    set((state) => {
+      const currentSession = state.bySession[sessionId]
+      const previous = currentSession?.tracks.browser
+      if (!currentSession || !previous) return state
+      const nextTitle = info.title?.trim() || formatUrlHost(info.url) || previous.title
+      const nextSubtitle = info.url || previous.subtitle
+      const nextTarget = info.target || previous.browserTarget
+      if (
+        previous.browserTabId === info.tabId
+        && previous.title === nextTitle
+        && previous.subtitle === nextSubtitle
+        && previous.browserTarget === nextTarget
+      ) {
+        return state
+      }
+      return {
+        bySession: {
+          ...state.bySession,
+          [sessionId]: {
+            ...currentSession,
+            tracks: {
+              ...currentSession.tracks,
+              browser: {
+                ...previous,
+                browserTabId: info.tabId,
+                browserTarget: nextTarget,
+                title: nextTitle,
+                subtitle: nextSubtitle,
+                updatedAt: Date.now(),
+              },
+            },
+          },
+        },
+      }
+    })
+  },
+
   markSessionTurnEnded: (sessionId) => {
     if (!sessionId) return
     const now = Date.now()
@@ -566,6 +675,7 @@ export const useLivePreviewPipStore = create<LivePreviewPipStore>((set, get) => 
             ...track,
             status: 'ended',
             cursor: null,
+            frames: finalizeRecordedFrames(track.frames, track.latestFrame),
             endedAt: now,
             updatedAt: now,
           }

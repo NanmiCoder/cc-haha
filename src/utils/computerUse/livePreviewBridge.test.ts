@@ -7,6 +7,7 @@ import {
   endComputerUsePreviewTurn,
   extractPreviewFrameFromToolContent,
   isComputerUseLivePreviewEnabled,
+  publishComputerUseObservedFrame,
   registerInProcessComputerUsePreviewRuntime,
   summarizeComputerUseAction,
 } from './livePreviewBridge.js'
@@ -135,19 +136,22 @@ describe('livePreviewBridge', () => {
 
     globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
-      if (init?.method !== 'POST') {
+      const headers = new Headers(init?.headers)
+      expect(headers.get('x-session-id')).toBe('sess-cli')
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      if (body.action === 'status') {
         return new Response(JSON.stringify({ enabled: true }), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         })
       }
       expect(url).toContain('/api/computer-use/live-preview')
-      const body = JSON.parse(String(init.body ?? '{}')) as ComputerUsePreviewEvent
+      const event = body as unknown as ComputerUsePreviewEvent
       const idx = ++postIndex
       if (idx === 1) {
         await firstPostGate
       }
-      received.push({ status: body.status, hasFrame: Boolean(body.frameDataUrl) })
+      received.push({ status: event.status, hasFrame: Boolean(event.frameDataUrl) })
       return new Response(JSON.stringify({ ok: true, published: true, enabled: true }), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
@@ -208,7 +212,8 @@ describe('livePreviewBridge', () => {
 
     let postCount = 0
     globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
-      if (init?.method !== 'POST') {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      if (body.action === 'status') {
         return new Response(JSON.stringify({ enabled: true }), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
@@ -274,5 +279,219 @@ describe('livePreviewBridge', () => {
     await endComputerUsePreviewTurn('sess-owner')
     expect(published.filter((e) => e.status === 'ended')).toHaveLength(1)
     expect(published.at(-1)?.sessionId).toBe('sess-owner')
+  })
+
+  test('publishes observed get_app_state screenshots even when tool result content has no image block', async () => {
+    const published: ComputerUsePreviewEvent[] = []
+    registerInProcessComputerUsePreviewRuntime({
+      isEnabled: () => true,
+      publish: (event) => {
+        published.push(event)
+      },
+    })
+
+    const state = await beginComputerUsePreviewToolCall({
+      sessionId: 'sess-obs',
+      toolName: 'js',
+      args: { code: 'var app = await cua.getApp("Calculator")\nawait app.getAXState()' },
+    })
+    expect(state.enabled).toBe(true)
+
+    await publishComputerUseObservedFrame({
+      base64: '/9j/OBSERVED',
+      mimeType: 'image/jpeg',
+      width: 640,
+      height: 480,
+      appName: 'Calculator',
+      bundleId: 'com.apple.calculator',
+    })
+
+    await completeComputerUsePreviewToolCall({
+      enabled: state.enabled,
+      sessionId: state.sessionId,
+      appName: state.appName,
+      actionLabel: state.actionLabel,
+      content: [{ type: 'text', text: 'App=Calculator' }],
+    })
+
+    await endComputerUsePreviewTurn('sess-obs')
+
+    const frameEvents = published.filter((e) => Boolean(e.frameDataUrl))
+    expect(frameEvents).toHaveLength(1)
+    expect(frameEvents[0]).toMatchObject({
+      sessionId: 'sess-obs',
+      appName: 'Calculator',
+      bundleId: 'com.apple.calculator',
+      frameDataUrl: 'data:image/jpeg;base64,/9j/OBSERVED',
+      width: 640,
+      height: 480,
+    })
+  })
+
+  test('compresses oversized fallback screenshots (>1.8 MB) to JPEG instead of dropping them', async () => {
+    const { getImageProcessor } = await import('../../tools/FileReadTool/imageProcessor.js')
+    const processor = await getImageProcessor()
+    // Generate deterministic high-entropy RGB pixels so uncompressed/low-compression PNG > 1.8 MB base64.
+    const width = 1280
+    const height = 800
+    const raw = Buffer.allocUnsafe(width * height * 3)
+    let seed = 0x12345678
+    for (let i = 0; i < raw.length; i++) {
+      seed = (seed * 1664525 + 1013904223) >>> 0
+      raw[i] = seed >>> 24
+    }
+    const oversizedPng = await processor(raw, { raw: { width, height, channels: 3 } })
+      .png({ compressionLevel: 0 })
+      .toBuffer()
+    const oversizedBase64 = oversizedPng.toString('base64')
+    expect(`data:image/png;base64,${oversizedBase64}`.length).toBeGreaterThan(1_800_000)
+
+    const published: ComputerUsePreviewEvent[] = []
+    registerInProcessComputerUsePreviewRuntime({
+      isEnabled: () => true,
+      publish: (event) => {
+        published.push(event)
+      },
+    })
+
+    const state = await beginComputerUsePreviewToolCall({
+      sessionId: 'sess-big',
+      toolName: 'js',
+      args: { code: 'var app = await cua.getApp("Preview")' },
+    })
+
+    await completeComputerUsePreviewToolCall({
+      enabled: state.enabled,
+      sessionId: state.sessionId,
+      appName: state.appName,
+      actionLabel: state.actionLabel,
+      content: [{ type: 'image', mimeType: 'image/png', data: oversizedBase64 }],
+    })
+    await endComputerUsePreviewTurn('sess-big')
+
+    const frameEvents = published.filter((e) => Boolean(e.frameDataUrl))
+    expect(frameEvents).toHaveLength(1)
+    expect(frameEvents[0]?.frameDataUrl?.startsWith('data:image/jpeg;base64,')).toBe(true)
+    expect(frameEvents[0]!.frameDataUrl!.length).toBeLessThan(1_800_000)
+    expect(frameEvents[0]?.width).toBe(720)
+  })
+
+  test('drops in-flight observed or result frames if the turn ends during async compression', async () => {
+    const { getImageProcessor } = await import('../../tools/FileReadTool/imageProcessor.js')
+    const processor = await getImageProcessor()
+    const width = 1280
+    const height = 800
+    const raw = Buffer.allocUnsafe(width * height * 3)
+    let seed = 0x87654321
+    for (let i = 0; i < raw.length; i++) {
+      seed = (seed * 1664525 + 1013904223) >>> 0
+      raw[i] = seed >>> 24
+    }
+    const oversizedPng = await processor(raw, { raw: { width, height, channels: 3 } })
+      .png({ compressionLevel: 0 })
+      .toBuffer()
+    const oversizedBase64 = oversizedPng.toString('base64')
+
+    const published: ComputerUsePreviewEvent[] = []
+    registerInProcessComputerUsePreviewRuntime({
+      isEnabled: () => true,
+      publish: (event) => {
+        published.push(event)
+      },
+    })
+
+    const state = await beginComputerUsePreviewToolCall({
+      sessionId: 'sess-race',
+      toolName: 'js',
+      args: { code: 'var app = await cua.getApp("Preview")' },
+    })
+
+    // Fire-and-forget observed frame begins async sharp compression while turn ends.
+    const obsPromise = publishComputerUseObservedFrame({
+      base64: oversizedBase64,
+      mimeType: 'image/png',
+      width,
+      height,
+      appName: 'Preview',
+      bundleId: 'com.apple.Preview',
+    })
+    await endComputerUsePreviewTurn('sess-race')
+    await obsPromise
+
+    // A late completeComputerUsePreviewToolCall after turn end must also be ignored.
+    await completeComputerUsePreviewToolCall({
+      enabled: state.enabled,
+      sessionId: state.sessionId,
+      appName: state.appName,
+      actionLabel: state.actionLabel,
+      content: [{ type: 'image', mimeType: 'image/png', data: '/9j/LATE' }],
+    })
+
+    const endedIndex = published.findIndex((e) => e.status === 'ended')
+    expect(endedIndex).toBeGreaterThanOrEqual(0)
+    expect(published.slice(endedIndex + 1)).toEqual([])
+  })
+
+  test('clears stale bundleId on app switch, defaults omitted observed mimeType to PNG, extracts desktop args, and suppresses clipboard-get images', async () => {
+    const published: ComputerUsePreviewEvent[] = []
+    registerInProcessComputerUsePreviewRuntime({
+      isEnabled: () => true,
+      publish: (event) => {
+        published.push(event)
+      },
+    })
+
+    // 1. Notes with explicit bundleId, then switch to Calculator without bundleId.
+    await beginComputerUsePreviewToolCall({
+      sessionId: 'sess-meta',
+      toolName: 'js',
+      args: { code: 'var app = await cua.getApp("Notes")' },
+    })
+    await publishComputerUseObservedFrame({
+      base64: 'iVBORw0KGgo=',
+      appName: 'Notes',
+      bundleId: 'com.apple.Notes',
+    })
+    await beginComputerUsePreviewToolCall({
+      sessionId: 'sess-meta',
+      toolName: 'js',
+      args: { code: 'var app = await cua.getApp("Calculator")' },
+    })
+
+    const notesObs = published.find((e) => e.frameDataUrl === 'data:image/png;base64,iVBORw0KGgo=')
+    expect(notesObs).toMatchObject({
+      appName: 'Notes',
+      bundleId: 'com.apple.Notes',
+    })
+
+    const calcEvent = published.find((e) => e.appName === 'Calculator')
+    expect(calcEvent).toBeDefined()
+    expect(calcEvent?.bundleId).toBeUndefined()
+
+    // 2. Windows/Linux desktop tool parses --app from args and never leaks clipboard-get images.
+    expect(summarizeComputerUseAction('desktop', {
+      command: 'click',
+      args: ['--app', 'Notepad', '@e4'],
+    })).toEqual({
+      appName: 'Notepad',
+      actionLabel: 'click · Notepad',
+    })
+
+    const clipState = await beginComputerUsePreviewToolCall({
+      sessionId: 'sess-meta',
+      toolName: 'desktop',
+      args: { command: 'clipboard-get', args: ['--app', 'Notepad'] },
+    })
+    expect(clipState.suppressResultFrame).toBe(true)
+    await completeComputerUsePreviewToolCall({
+      enabled: clipState.enabled,
+      sessionId: clipState.sessionId,
+      appName: clipState.appName,
+      actionLabel: clipState.actionLabel,
+      content: [{ type: 'image', mimeType: 'image/png', data: 'SECRET_CLIPBOARD_PNG' }],
+    })
+    await endComputerUsePreviewTurn('sess-meta')
+
+    expect(published.some((e) => e.frameDataUrl?.includes('SECRET_CLIPBOARD_PNG'))).toBe(false)
   })
 })

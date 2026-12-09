@@ -1,5 +1,6 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { browserUseApi } from '@/api/browserUse'
+import { setWorkspaceBrowserPipActive } from '@/lib/workspace/browserGuests'
 import { useLivePreviewPipStore } from '@/stores/livePreviewPipStore'
 
 type LiveFrameMsg = {
@@ -17,6 +18,8 @@ type LiveFrameMsg = {
 type LiveStatusMsg = {
   type: 'status'
   tabId?: string
+  url?: string
+  title?: string
   connected?: boolean
 }
 
@@ -33,6 +36,10 @@ export function useBrowserPipStream(options: {
 }): void {
   const { sessionId, enabled, active, tabId, target, suppressedBySidePanel } = options
   const wsRef = useRef<WebSocket | null>(null)
+  const serverBoundTabIdRef = useRef<string | undefined>(undefined)
+  const activeWorkspaceTabIdRef = useRef<string | null>(null)
+  const [connectTabId, setConnectTabId] = useState<string | undefined>(tabId)
+
   const shouldConnect = Boolean(
     enabled
     && active
@@ -41,8 +48,37 @@ export function useBrowserPipStream(options: {
     && !suppressedBySidePanel,
   )
 
+  // Keep connectTabId aligned when an activity explicitly moves to a tab the
+  // existing WebSocket has not already been rebound to by the server.
+  useEffect(() => {
+    if (!shouldConnect) {
+      serverBoundTabIdRef.current = undefined
+      setConnectTabId(tabId)
+      return
+    }
+    if (tabId && tabId === serverBoundTabIdRef.current) {
+      return
+    }
+    setConnectTabId(tabId)
+  }, [shouldConnect, tabId])
+
   useEffect(() => {
     if (!shouldConnect || !sessionId || !target) return
+
+    const syncActiveWorkspaceTab = (nextTabId: string | null) => {
+      const normalized = target === 'workspace' && nextTabId ? nextTabId : null
+      if (activeWorkspaceTabIdRef.current === normalized) return
+      if (activeWorkspaceTabIdRef.current) {
+        setWorkspaceBrowserPipActive(activeWorkspaceTabIdRef.current, false)
+      }
+      activeWorkspaceTabIdRef.current = normalized
+      if (normalized) {
+        setWorkspaceBrowserPipActive(normalized, true)
+      }
+    }
+
+    syncActiveWorkspaceTab(connectTabId ?? null)
+    serverBoundTabIdRef.current = connectTabId
 
     let disposed = false
     let reconnectAttempt = 0
@@ -62,35 +98,54 @@ export function useBrowserPipStream(options: {
 
     const connect = async () => {
       if (disposed) return
+      const targetTab = serverBoundTabIdRef.current ?? connectTabId
       let wsUrl: string
       const wsOptions = { sessionId, target, mode: 'pip' as const }
       try {
         if (typeof browserUseApi.resolveLiveViewWsUrl === 'function') {
-          wsUrl = await browserUseApi.resolveLiveViewWsUrl(tabId, wsOptions)
+          wsUrl = await browserUseApi.resolveLiveViewWsUrl(targetTab, wsOptions)
         } else {
-          wsUrl = browserUseApi.buildLiveViewWsUrl(tabId, wsOptions)
+          wsUrl = browserUseApi.buildLiveViewWsUrl(targetTab, wsOptions)
         }
       } catch {
-        wsUrl = browserUseApi.buildLiveViewWsUrl(tabId, wsOptions)
+        wsUrl = browserUseApi.buildLiveViewWsUrl(targetTab, wsOptions)
       }
       if (disposed) return
 
       const ws = new WebSocket(wsUrl)
       wsRef.current = ws
 
-      ws.onopen = () => {
-        if (disposed) return
-        reconnectAttempt = 0
-      }
-
       ws.onmessage = (event) => {
         if (disposed) return
         try {
           const msg = JSON.parse(String(event.data)) as LiveFrameMsg | LiveStatusMsg
+          if (msg.type === 'status') {
+            if (msg.connected === true) {
+              reconnectAttempt = 0
+            }
+            if (typeof msg.tabId === 'string' && msg.tabId.trim()) {
+              const reboundTabId = msg.tabId.trim()
+              serverBoundTabIdRef.current = reboundTabId
+              syncActiveWorkspaceTab(reboundTabId)
+              useLivePreviewPipStore.getState().syncBrowserStreamTab(sessionId, {
+                tabId: reboundTabId,
+                target,
+                url: msg.url,
+                title: msg.title,
+              })
+            }
+            return
+          }
           if (msg.type === 'frame' && typeof msg.data === 'string' && msg.data.length > 0) {
+            reconnectAttempt = 0
+            const frameTabId = msg.tabId || serverBoundTabIdRef.current || connectTabId || ''
+            if (frameTabId) {
+              serverBoundTabIdRef.current = frameTabId
+              syncActiveWorkspaceTab(frameTabId)
+            }
             const mime = msg.format === 'png' ? 'image/png' : 'image/jpeg'
             useLivePreviewPipStore.getState().ingestBrowserLiveFrame(sessionId, {
-              tabId: msg.tabId || tabId || '',
+              tabId: frameTabId,
               target,
               dataUrl: `data:${mime};base64,${msg.data}`,
               width: msg.width,
@@ -130,11 +185,12 @@ export function useBrowserPipStream(options: {
 
     return () => {
       disposed = true
+      syncActiveWorkspaceTab(null)
       if (reconnectTimer) {
         clearTimeout(reconnectTimer)
         reconnectTimer = null
       }
       closeSocket()
     }
-  }, [sessionId, shouldConnect, tabId, target])
+  }, [connectTabId, sessionId, shouldConnect, target])
 }

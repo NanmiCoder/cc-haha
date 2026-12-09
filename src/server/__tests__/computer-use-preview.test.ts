@@ -5,6 +5,7 @@ import {
   handleComputerUseLivePreviewApi,
   sanitizeComputerUsePreviewEvent,
 } from '../services/computerUsePreviewService.js'
+import { authenticateCollaborationCaller } from '../sessionCollaborationAuth.js'
 import { conversationService } from '../services/conversationService.js'
 import type { ComputerUsePreviewEvent, ServerMessage } from '../ws/events.js'
 import { handleWebSocket, sendToSession, type WebSocketData } from '../ws/handler.js'
@@ -202,6 +203,67 @@ describe('ComputerUsePreviewService & livePreviewBridge', () => {
     expect(events[0]?.appName).toBe('Safari')
     expect(events[1]?.frameDataUrl).toBe('data:image/jpeg;base64,/9j/4AAQ')
     expect(events[2]?.status).toBe('ended')
+  })
+
+  test('CLI HTTP preview client authenticates through authenticateCollaborationCaller (POST + x-session-id) and publishes frames end-to-end', async () => {
+    const origUrl = process.env.CC_HAHA_DESKTOP_SERVER_URL
+    const origToken = process.env.CC_HAHA_SESSION_COLLABORATION_TOKEN
+    const origSession = process.env.CC_HAHA_SESSION_ID
+    const origFetch = globalThis.fetch
+
+    process.env.CC_HAHA_DESKTOP_SERVER_URL = 'http://127.0.0.1:41998'
+    process.env.CC_HAHA_SESSION_COLLABORATION_TOKEN = 'sdk-secret-token'
+    process.env.CC_HAHA_SESSION_ID = 'sess-cli-auth'
+
+    const published: ComputerUsePreviewEvent[] = []
+    const service = new ComputerUsePreviewService({
+      isEnabled: () => true,
+      broadcastToSession: (_sessionId, event) => {
+        published.push(event)
+        return true
+      },
+    })
+
+    // Route fetch through the EXACT server auth + API handler used by src/server/index.ts.
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const req = new Request(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url, init)
+      const caller = authenticateCollaborationCaller(
+        req,
+        (id, token) => id === 'sess-cli-auth' && token === 'sdk-secret-token',
+      )
+      if (!caller) return Response.json({ error: 'Invalid session credential' }, { status: 401 })
+      return handleComputerUseLivePreviewApi(req, { sessionId: caller }, service)
+    }) as typeof fetch
+
+    try {
+      const state = await beginComputerUsePreviewToolCall({
+        toolName: 'js',
+        args: { code: 'var app = await cua.getApp("Notes")\nawait app.click("g1:1")' },
+      })
+      expect(state.enabled).toBe(true)
+
+      await completeComputerUsePreviewToolCall({
+        enabled: state.enabled,
+        sessionId: state.sessionId,
+        appName: state.appName,
+        actionLabel: state.actionLabel,
+        content: [{ type: 'image', mimeType: 'image/jpeg', data: '/9j/4AAQ' }],
+      })
+
+      await endComputerUsePreviewTurn()
+
+      expect(published.map((e) => e.status)).toEqual(['active', 'active', 'ended'])
+      expect(published[0]?.sessionId).toBe('sess-cli-auth')
+      expect(published[1]?.frameDataUrl).toBe('data:image/jpeg;base64,/9j/4AAQ')
+    } finally {
+      globalThis.fetch = origFetch
+      if (origUrl === undefined) delete process.env.CC_HAHA_DESKTOP_SERVER_URL
+      else process.env.CC_HAHA_DESKTOP_SERVER_URL = origUrl
+      if (origToken === undefined) delete process.env.CC_HAHA_SESSION_COLLABORATION_TOKEN
+      else process.env.CC_HAHA_SESSION_COLLABORATION_TOKEN = origToken
+      if (origSession === undefined) delete process.env.CC_HAHA_SESSION_ID
+      else process.env.CC_HAHA_SESSION_ID = origSession
+    }
   })
 })
 

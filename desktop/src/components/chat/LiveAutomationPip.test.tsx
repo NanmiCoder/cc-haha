@@ -3,13 +3,18 @@ import '@testing-library/jest-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { computerUseApi } from '@/api/computerUse'
 import { getAuthToken, getBaseUrl, setAuthToken, setBaseUrl } from '@/api/client'
+import * as browserGuests from '@/lib/workspace/browserGuests'
 import { releaseWorkspaceSession } from '@/lib/workspace/releaseSession'
 import { useChatStore } from '@/stores/chatStore'
 import { useLivePreviewPipStore } from '@/stores/livePreviewPipStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { useTabStore } from '@/stores/tabStore'
 import { useWorkspaceStore } from '@/stores/workspaceStore'
-import { computeContainedCursorStyle, LiveAutomationPip } from './LiveAutomationPip'
+import {
+  computeAdaptivePipWidth,
+  computeContainedCursorStyle,
+  LiveAutomationPip,
+} from './LiveAutomationPip'
 
 class FakeWebSocket {
   static instances: FakeWebSocket[] = []
@@ -371,6 +376,305 @@ describe('LiveAutomationPip', () => {
       document.documentElement.removeAttribute('data-touch-h5')
       setBaseUrl(prevBaseUrl)
       setAuthToken(prevToken)
+    }
+  })
+
+  it('adapts PiP width to the host chat container width and stays compact on narrow panes', () => {
+    expect(computeAdaptivePipWidth(1200, false)).toBe(248)
+    expect(computeAdaptivePipWidth(1000, false)).toBe(210)
+    expect(computeAdaptivePipWidth(800, false)).toBe(184)
+    expect(computeAdaptivePipWidth(600, true)).toBe(172)
+    expect(computeAdaptivePipWidth(180, true)).toBe(156)
+
+    useLivePreviewPipStore.setState({ enabled: true })
+    useLivePreviewPipStore.getState().ingestComputerUseEvent({
+      sessionId: 'sess-1',
+      status: 'active',
+      platform: 'darwin',
+      appName: 'Notes',
+      frameDataUrl: 'data:image/jpeg;base64,W1',
+      timestamp: 1_000,
+    })
+
+    const stubRect = (width: number) => (node: HTMLDivElement | null) => {
+      if (!node) return
+      node.getBoundingClientRect = () => ({
+        width,
+        height: 700,
+        top: 0,
+        left: 0,
+        right: width,
+        bottom: 700,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      })
+    }
+
+    const { rerender } = render(
+      <div ref={stubRect(960)}>
+        <LiveAutomationPip sessionId="sess-1" visible />
+      </div>,
+    )
+    expect(screen.getByTestId('live-automation-pip')).toHaveStyle({ width: '202px' })
+
+    rerender(
+      <div ref={stubRect(520)}>
+        <LiveAutomationPip sessionId="sess-1" visible compact />
+      </div>,
+    )
+    expect(screen.getByTestId('live-automation-pip')).toHaveStyle({ width: '172px' })
+  })
+
+  it('supports Browser Use keyframe replay scrubbing and enlarged replay modal after turn end', async () => {
+    useLivePreviewPipStore.setState({ enabled: true })
+
+    useLivePreviewPipStore.getState().ingestBrowserActivity('sess-1', {
+      id: 'act-rep-1',
+      sessionId: 'sess-1',
+      tabId: 'wb-rep',
+      target: 'workspace',
+      kind: 'navigate',
+      action: 'navigate',
+      humanLabel: '打开额度页',
+      url: 'https://modeldial.com/quota',
+      title: 'ModelDial Quota',
+      status: 'running',
+      timestamp: 1_000,
+    })
+
+    render(<LiveAutomationPip sessionId="sess-1" visible />)
+
+    await waitFor(() => {
+      expect(FakeWebSocket.instances).toHaveLength(1)
+    })
+    const ws = FakeWebSocket.instances[0]!
+
+    // Deliver multiple live frames over the PiP WebSocket, then end the turn.
+    act(() => {
+      ws.onmessage?.({
+        data: JSON.stringify({
+          type: 'frame',
+          tabId: 'wb-rep',
+          data: 'FRAME_A',
+          format: 'jpeg',
+          width: 1280,
+          height: 800,
+          title: 'ModelDial Quota',
+        }),
+      })
+    })
+    act(() => {
+      useLivePreviewPipStore.getState().ingestBrowserLiveFrame('sess-1', {
+        tabId: 'wb-rep',
+        target: 'workspace',
+        dataUrl: 'data:image/jpeg;base64,FRAME_B',
+        width: 1280,
+        height: 800,
+        title: 'ModelDial Quota',
+        timestamp: Date.now() + 500,
+      })
+      useLivePreviewPipStore.getState().markSessionTurnEnded('sess-1')
+    })
+
+    // Replay controls are visible and interactive for Browser Use too.
+    expect(screen.getByTestId('live-automation-pip')).toHaveAttribute('data-pip-state', 'ended')
+    const scrubber = screen.getByRole('slider', { name: '回放进度条' })
+    expect(scrubber).not.toBeDisabled()
+    expect(screen.getByText('2/2')).toBeInTheDocument()
+    expect(ws.closed).toBe(true)
+
+    // Clicking the stage in Replay mode opens the enlarged keyframe replay modal
+    // (instead of expanding workspace and hiding replay).
+    fireEvent.click(screen.getByTestId('live-pip-stage-button'))
+    expect(screen.getByRole('dialog')).toBeInTheDocument()
+    expect(screen.getByTestId('live-pip-modal-replay-controls')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '上一关键帧' }))
+    expect(screen.getAllByText('1/2').length).toBeGreaterThanOrEqual(1)
+  })
+
+  it('shows empty replay copy instead of waiting spinner when a turn ends with zero frames', () => {
+    useLivePreviewPipStore.setState({ enabled: true })
+    useLivePreviewPipStore.getState().ingestBrowserActivity('sess-1', {
+      id: 'act-empty',
+      sessionId: 'sess-1',
+      tabId: 'wb-empty',
+      target: 'workspace',
+      kind: 'navigate',
+      action: 'navigate',
+      humanLabel: 'Opening page',
+      url: 'https://example.com',
+      title: 'Example',
+      status: 'running',
+      timestamp: 1_000,
+    })
+    useLivePreviewPipStore.getState().markSessionTurnEnded('sess-1')
+
+    render(<LiveAutomationPip sessionId="sess-1" visible />)
+    expect(screen.getByText('暂无可回放画面')).toBeInTheDocument()
+    expect(screen.queryByText('正在同步实时画面…')).not.toBeInTheDocument()
+  })
+
+  it('rebinds hidden workspace tab compositing on WS status without reconnecting, and releases stream on dismiss', async () => {
+    const pipActiveSpy = vi.spyOn(browserGuests, 'setWorkspaceBrowserPipActive')
+    useLivePreviewPipStore.setState({ enabled: true })
+
+    useLivePreviewPipStore.getState().ingestBrowserActivity('sess-1', {
+      id: 'act-tab-1',
+      sessionId: 'sess-1',
+      tabId: 'wb-1',
+      target: 'workspace',
+      kind: 'navigate',
+      action: 'goto',
+      humanLabel: '打开标签 A',
+      url: 'https://a.example.com',
+      title: 'Tab A',
+      status: 'running',
+      timestamp: 1_000,
+    })
+
+    render(<LiveAutomationPip sessionId="sess-1" visible />)
+    await waitFor(() => {
+      expect(FakeWebSocket.instances).toHaveLength(1)
+    })
+    const ws = FakeWebSocket.instances[0]!
+    expect(pipActiveSpy).toHaveBeenCalledWith('wb-1', true)
+
+    // Server rebinds follow viewer to a new hidden tab wb-2 (e.g. BrowserTabs open/focus).
+    act(() => {
+      ws.onmessage?.({
+        data: JSON.stringify({
+          type: 'status',
+          tabId: 'wb-2',
+          url: 'https://b.example.com',
+          title: 'Tab B',
+          connected: true,
+        }),
+      })
+    })
+
+    expect(pipActiveSpy).toHaveBeenCalledWith('wb-1', false)
+    expect(pipActiveSpy).toHaveBeenCalledWith('wb-2', true)
+    expect(useLivePreviewPipStore.getState().bySession['sess-1']?.tracks.browser?.browserTabId).toBe('wb-2')
+    expect(screen.getByText('Tab B')).toBeInTheDocument()
+    // Same WebSocket remains open without redundant teardown/reconnect.
+    expect(FakeWebSocket.instances).toHaveLength(1)
+    expect(ws.closed).toBe(false)
+
+    // Dismissing PiP immediately closes WS and releases hidden-webview background compositing.
+    fireEvent.click(screen.getByRole('button', { name: '关闭小窗' }))
+    expect(ws.closed).toBe(true)
+    expect(pipActiveSpy).toHaveBeenCalledWith('wb-2', false)
+  })
+
+  it('renders dual-source switcher outside the header with accessible narrow-width dot, re-attaches ResizeObserver after dismiss restore, and resets modalOpen when hidden', () => {
+    const observedTargets: Element[] = []
+    let resizeCallback: ((entries: Array<{ contentRect: { width: number } }>) => void) | null = null
+    class MockResizeObserver {
+      constructor(cb: (entries: Array<{ contentRect: { width: number } }>) => void) {
+        resizeCallback = cb
+      }
+      observe(target: Element) {
+        observedTargets.push(target)
+      }
+      disconnect() {}
+    }
+    vi.stubGlobal('ResizeObserver', MockResizeObserver)
+
+    try {
+      useLivePreviewPipStore.setState({ enabled: true })
+      useLivePreviewPipStore.getState().ingestComputerUseEvent({
+        sessionId: 'sess-1',
+        status: 'active',
+        platform: 'darwin',
+        appName: 'Notes',
+        bundleId: 'com.apple.Notes',
+        frameDataUrl: 'data:image/jpeg;base64,CU1',
+        timestamp: 1_000,
+      })
+      useLivePreviewPipStore.getState().ingestBrowserActivity('sess-1', {
+        id: 'act-dual',
+        sessionId: 'sess-1',
+        tabId: 'wb-dual',
+        target: 'workspace',
+        kind: 'navigate',
+        action: 'goto',
+        humanLabel: '打开页面',
+        url: 'https://example.com',
+        title: 'Example',
+        status: 'running',
+        screenshotDataUrl: 'data:image/jpeg;base64,BR1',
+        timestamp: 1_200,
+      })
+
+      const stubRect = (width: number) => (node: HTMLDivElement | null) => {
+        if (!node) return
+        node.getBoundingClientRect = () => ({
+          width,
+          height: 700,
+          top: 0,
+          left: 0,
+          right: width,
+          bottom: 700,
+          x: 0,
+          y: 0,
+          toJSON: () => ({}),
+        })
+      }
+
+      const { rerender } = render(
+        <div ref={stubRect(520)}>
+          <LiveAutomationPip sessionId="sess-1" visible compact />
+        </div>,
+      )
+
+      // Dual-source switcher sits in dedicated strip; narrow width hides badge and passes label to StatusDot.
+      expect(screen.getByTestId('live-pip-source-switcher')).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: '关闭小窗' })).toBeInTheDocument()
+      expect(screen.getByRole('status', { name: '实时' })).toBeInTheDocument()
+
+      // Open enlarged modal, then dismiss PiP -> modal resets and does not auto-reopen on restore.
+      fireEvent.click(screen.getByRole('button', { name: '放大预览' }))
+      expect(screen.getByRole('dialog')).toBeInTheDocument()
+
+      fireEvent.click(screen.getByRole('button', { name: '关闭小窗' }))
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+
+      // Toggle visible off and back on while dismissed, then restore via new run.
+      rerender(
+        <div ref={stubRect(520)}>
+          <LiveAutomationPip sessionId="sess-1" visible={false} compact />
+        </div>,
+      )
+      rerender(
+        <div ref={stubRect(520)}>
+          <LiveAutomationPip sessionId="sess-1" visible compact />
+        </div>,
+      )
+      const countBeforeRestore = observedTargets.length
+
+      act(() => {
+        useLivePreviewPipStore.getState().markSessionTurnEnded('sess-1')
+        useLivePreviewPipStore.getState().ingestComputerUseEvent({
+          sessionId: 'sess-1',
+          status: 'active',
+          platform: 'darwin',
+          appName: 'Calculator',
+          frameDataUrl: 'data:image/jpeg;base64,CU2',
+          timestamp: Date.now() + 5_000,
+        })
+      })
+
+      // Modal stayed closed and ResizeObserver re-attached on the restored PiP section.
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+      expect(observedTargets.length).toBeGreaterThan(countBeforeRestore)
+
+      act(() => {
+        resizeCallback?.([{ contentRect: { width: 1000 } }])
+      })
+      expect(screen.getByTestId('live-automation-pip')).toHaveStyle({ width: '216px' })
+    } finally {
+      vi.unstubAllGlobals()
     }
   })
 })

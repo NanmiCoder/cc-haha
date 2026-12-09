@@ -34,6 +34,7 @@ import {
 // Platform-routed helper: macOS → native cu-helper (no cursor steal),
 // Windows → Python helper (pyautogui, which does move the real cursor).
 import { callHelper } from './helperBridge.js'
+import { publishComputerUseObservedFrame } from './livePreviewBridge.js'
 
 const SCREENSHOT_JPEG_QUALITY = 0.75
 const MOVE_SETTLE_MS = 50
@@ -166,10 +167,21 @@ export function createCodexEngine(): CodexComputerEngine {
       target: AppTarget,
       opts?: { disableDiff?: boolean },
     ): Promise<AppStateResult> {
-      return callHelper<AppStateResult>('get_app_state', {
+      const result = await callHelper<AppStateResult>('get_app_state', {
         ...appTargetPayload(target),
         ...(opts?.disableDiff === undefined ? {} : { disableDiff: opts.disableDiff }),
       })
+      if (result.screenshot?.base64) {
+        void publishComputerUseObservedFrame({
+          base64: result.screenshot.base64,
+          mimeType: result.screenshot.mimeType,
+          width: result.screenshot.width,
+          height: result.screenshot.height,
+          appName: result.appName ?? target.app,
+          bundleId: result.bundleId ?? target.bundleId ?? target.expectedProcessIdentity?.bundleId,
+        }).catch(() => {})
+      }
+      return result
     },
 
     async click(args: {

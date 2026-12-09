@@ -697,7 +697,7 @@ export function startServer(port = PORT, host = HOST) {
         if (url.pathname === '/api/computer-use/live-preview') {
           const caller = authenticateCollaborationCaller(req, (id, token) => conversationService.authorizeSdkConnection(id, token))
           if (!caller) return Response.json({ error: 'Invalid session credential' }, { status: 401 })
-          return handleComputerUseLivePreviewApi(req, caller)
+          return handleComputerUseLivePreviewApi(req, { sessionId: caller })
         }
         const origin = req.headers.get('Origin')
         const clientAddress = server.requestIP(req)?.address ?? null
