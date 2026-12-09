@@ -1,4 +1,5 @@
 import type { ComputerUsePreviewEvent } from '../../server/ws/events.js'
+import { getImageProcessor } from '../../tools/FileReadTool/imageProcessor.js'
 import {
   configureDaemonPreview,
   subscribeDaemonPreviewEvents,
@@ -18,20 +19,50 @@ type InProcessRuntime = {
 
 const PREF_CACHE_TTL_MS = 2_000
 const MAX_PREVIEW_FRAME_DATA_URL_BYTES = 1_800_000
+const FALLBACK_FRAME_MAX_WIDTH = 720
+const FALLBACK_FRAME_JPEG_QUALITY = 70
 const CLI_END_FLUSH_TIMEOUT_MS = 1_500
+const OBSERVED_FRAME_SETTLE_TIMEOUT_MS = 500
 
 let inProcessRuntime: InProcessRuntime | null = null
 let cachedRemoteEnabled: { value: boolean; fetchedAt: number } | null = null
 let activeDaemonSessionId: string | null = null
 let activeDaemonActionLabel: string | undefined
 let activeDaemonAppName: string | undefined
+let activeDaemonBundleId: string | undefined
 let activeDaemonUnsub: (() => void) | null = null
 let activePreviewSessions = new Set<string>()
+const sessionPreviewGenerations = new Map<string, number>()
+const suppressResultFrameBySession = new Map<string, boolean>()
+const inFlightObservedFrames = new Map<string, Set<Promise<void>>>()
+let pendingBeginPromise: Promise<unknown> | null = null
 let cliFlushPromise: Promise<void> | null = null
 const cliPendingQueue: Array<{
   endpoint: { serverUrl: string; token: string; sessionId: string }
   event: ComputerUsePreviewEvent
 }> = []
+
+function bumpSessionPreviewGeneration(sessionId: string): number {
+  const next = (sessionPreviewGenerations.get(sessionId) ?? 0) + 1
+  sessionPreviewGenerations.set(sessionId, next)
+  return next
+}
+
+function isSessionPreviewActive(sessionId: string, expectedGeneration: number | undefined): boolean {
+  if (!activePreviewSessions.has(sessionId)) return false
+  if (expectedGeneration === undefined) return true
+  return sessionPreviewGenerations.get(sessionId) === expectedGeneration
+}
+
+function isPreviewRuntimeEnabledSync(): boolean {
+  if (inProcessRuntime?.isEnabledSync && !inProcessRuntime.isEnabledSync()) {
+    return false
+  }
+  if (!inProcessRuntime && cachedRemoteEnabled && !cachedRemoteEnabled.value) {
+    return false
+  }
+  return true
+}
 
 function currentPlatform(): 'darwin' | 'win32' | 'linux' {
   if (process.platform === 'win32') return 'win32'
@@ -78,11 +109,13 @@ export async function isComputerUseLivePreviewEnabled(): Promise<boolean> {
   }
   try {
     const res = await fetch(`${endpoint.serverUrl}/api/computer-use/live-preview`, {
-      method: 'GET',
+      method: 'POST',
       headers: {
+        'Content-Type': 'application/json',
         Authorization: `Bearer ${endpoint.token}`,
-        'X-CC-Haha-Session-Id': endpoint.sessionId,
+        'x-session-id': endpoint.sessionId,
       },
+      body: JSON.stringify({ action: 'status' }),
       signal: AbortSignal.timeout(1_500),
     })
     if (!res.ok) {
@@ -115,6 +148,7 @@ function stopActiveDaemonPreview(expectedSessionId?: string): void {
   activeDaemonSessionId = null
   activeDaemonActionLabel = undefined
   activeDaemonAppName = undefined
+  activeDaemonBundleId = undefined
   if (process.platform === 'darwin' && hadActiveDaemon) {
     void configureDaemonPreview(false).catch(() => {})
   }
@@ -122,7 +156,12 @@ function stopActiveDaemonPreview(expectedSessionId?: string): void {
 
 export function stopComputerUsePreviewOnDisable(): void {
   stopActiveDaemonPreview()
+  for (const sessionId of activePreviewSessions) {
+    bumpSessionPreviewGeneration(sessionId)
+  }
   activePreviewSessions.clear()
+  suppressResultFrameBySession.clear()
+  inFlightObservedFrames.clear()
   for (let i = cliPendingQueue.length - 1; i >= 0; i--) {
     if (cliPendingQueue[i]?.event.status === 'active') {
       cliPendingQueue.splice(i, 1)
@@ -182,7 +221,7 @@ async function drainCliPreviewQueue(): Promise<void> {
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${item.endpoint.token}`,
-          'X-CC-Haha-Session-Id': item.endpoint.sessionId,
+          'x-session-id': item.endpoint.sessionId,
         },
         body: JSON.stringify(item.event),
         signal: AbortSignal.timeout(2_000),
@@ -283,11 +322,11 @@ export function summarizeComputerUseAction(
 
   if (normalizedTool === 'desktop') {
     const command = typeof record.command === 'string' ? record.command.trim() : ''
-    const appName = typeof record.app === 'string'
-      ? record.app.trim()
-      : typeof record.title === 'string'
-        ? record.title.trim()
-        : undefined
+    const appFromArgs = extractDesktopTargetFromArgs(record.args)
+    const appName = appFromArgs
+      || (typeof record.app === 'string' ? record.app.trim() : undefined)
+      || (typeof record.title === 'string' ? record.title.trim() : undefined)
+      || undefined
     const label = command
       ? (appName ? `${command} · ${appName}` : command)
       : (appName ? `Operate ${appName}` : 'Operate desktop')
@@ -295,6 +334,36 @@ export function summarizeComputerUseAction(
   }
 
   return { actionLabel: toolName }
+}
+
+function extractDesktopTargetFromArgs(args: unknown): string | undefined {
+  if (!Array.isArray(args)) return undefined
+  const flags = new Set(['--app', '--window', '--title', '-a'])
+  for (let i = 0; i < args.length; i++) {
+    const raw = args[i]
+    if (typeof raw !== 'string') continue
+    const token = raw.trim()
+    if (flags.has(token)) {
+      const next = args[i + 1]
+      if (typeof next === 'string' && next.trim() && !next.trim().startsWith('-')) {
+        return next.trim()
+      }
+    }
+    for (const prefix of ['--app=', '--window=', '--title=']) {
+      if (token.startsWith(prefix)) {
+        const value = token.slice(prefix.length).trim()
+        if (value) return value
+      }
+    }
+  }
+  return undefined
+}
+
+function shouldSuppressResultFrame(toolName: string, args: unknown): boolean {
+  if (toolName.trim().toLowerCase() !== 'desktop') return false
+  const record = args && typeof args === 'object' ? (args as Record<string, unknown>) : {}
+  const command = typeof record.command === 'string' ? record.command.trim().toLowerCase() : ''
+  return command === 'clipboard-get'
 }
 
 /** Pull the last base64 image block from an MCP tool result for fallback / Windows-Linux live frames. */
@@ -338,19 +407,133 @@ function handleDaemonPreviewEvent(event: DaemonPreviewEvent): void {
   if (event.appName) {
     activeDaemonAppName = event.appName
   }
+  if (event.bundleId) {
+    activeDaemonBundleId = event.bundleId
+  }
   const dataUrl = `data:${event.mimeType};base64,${event.data}`
   void publishComputerUsePreviewEvent({
     sessionId,
     status: 'active',
     platform: 'darwin',
     appName: event.appName ?? activeDaemonAppName,
-    bundleId: event.bundleId,
+    bundleId: event.bundleId ?? activeDaemonBundleId,
     actionLabel: activeDaemonActionLabel,
     frameDataUrl: dataUrl,
     width: event.width,
     height: event.height,
     cursor: event.cursor ?? null,
   })
+}
+
+async function prepareFallbackPreviewFrame(
+  dataUrl: string,
+  dims?: { width?: number; height?: number },
+): Promise<{ dataUrl: string; width?: number; height?: number } | null> {
+  if (dataUrl.length <= MAX_PREVIEW_FRAME_DATA_URL_BYTES) {
+    return {
+      dataUrl,
+      ...(dims?.width !== undefined ? { width: dims.width } : {}),
+      ...(dims?.height !== undefined ? { height: dims.height } : {}),
+    }
+  }
+  const match = /^data:image\/(?:jpeg|png|webp);base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl)
+  if (!match?.[1]) return null
+  try {
+    const imageProcessor = await getImageProcessor()
+    const { data, info } = await imageProcessor(Buffer.from(match[1], 'base64'))
+      .resize({ width: FALLBACK_FRAME_MAX_WIDTH, withoutEnlargement: true })
+      .jpeg({ quality: FALLBACK_FRAME_JPEG_QUALITY })
+      .toBuffer({ resolveWithObject: true })
+    const encoded = `data:image/jpeg;base64,${data.toString('base64')}`
+    if (encoded.length > MAX_PREVIEW_FRAME_DATA_URL_BYTES) return null
+    return {
+      dataUrl: encoded,
+      width: info.width,
+      height: info.height,
+    }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Forward a screenshot captured internally by `get_app_state` (e.g. during
+ * `cua.getApp()` / `app.getAXState()`, where the REPL hides the image from the
+ * model's final text-only content) so the PiP and keyframe replay always show
+ * frames even if SCStream hasn't ticked yet or is unavailable.
+ */
+export async function publishComputerUseObservedFrame(options: {
+  base64: string
+  mimeType?: string
+  width?: number
+  height?: number
+  appName?: string
+  bundleId?: string
+}): Promise<void> {
+  if (!options.base64) return
+  if (pendingBeginPromise) {
+    await pendingBeginPromise.catch(() => {})
+  }
+  const sessionId = activeDaemonSessionId
+    || (activePreviewSessions.size === 1 ? [...activePreviewSessions][0] : undefined)
+  if (!sessionId || !activePreviewSessions.has(sessionId)) return
+  if (!isPreviewRuntimeEnabledSync()) {
+    stopActiveDaemonPreview(sessionId)
+    return
+  }
+  const generation = sessionPreviewGenerations.get(sessionId)
+
+  const task = (async () => {
+    const mimeType = options.mimeType === 'image/jpeg'
+      || options.mimeType === 'image/webp'
+      || options.mimeType === 'image/png'
+      ? options.mimeType
+      : 'image/png'
+    const prepared = await prepareFallbackPreviewFrame(
+      `data:${mimeType};base64,${options.base64}`,
+      { width: options.width, height: options.height },
+    )
+    if (!prepared) return
+    // Re-check turn ownership and preview preference after async compression so
+    // an observed frame can never overtake turn end and reopen an ended PiP.
+    if (!isSessionPreviewActive(sessionId, generation)) return
+    if (!isPreviewRuntimeEnabledSync()) {
+      stopActiveDaemonPreview(sessionId)
+      return
+    }
+    const nextAppName = options.appName?.trim() || undefined
+    const nextBundleId = options.bundleId?.trim() || undefined
+    if (nextAppName && activeDaemonAppName && activeDaemonAppName !== nextAppName && !nextBundleId) {
+      activeDaemonBundleId = undefined
+    }
+    if (nextAppName) activeDaemonAppName = nextAppName
+    if (nextBundleId) activeDaemonBundleId = nextBundleId
+    await publishComputerUsePreviewEvent({
+      sessionId,
+      status: 'active',
+      appName: nextAppName ?? activeDaemonAppName,
+      bundleId: nextBundleId ?? activeDaemonBundleId,
+      actionLabel: activeDaemonActionLabel,
+      frameDataUrl: prepared.dataUrl,
+      ...(prepared.width !== undefined ? { width: prepared.width } : {}),
+      ...(prepared.height !== undefined ? { height: prepared.height } : {}),
+    })
+  })()
+
+  let tracked = inFlightObservedFrames.get(sessionId)
+  if (!tracked) {
+    tracked = new Set()
+    inFlightObservedFrames.set(sessionId, tracked)
+  }
+  tracked.add(task)
+  try {
+    await task
+  } finally {
+    tracked.delete(task)
+    if (tracked.size === 0 && inFlightObservedFrames.get(sessionId) === tracked) {
+      inFlightObservedFrames.delete(sessionId)
+    }
+  }
 }
 
 function ensureDaemonPreviewSubscribed(sessionId: string): void {
@@ -364,36 +547,62 @@ export async function beginComputerUsePreviewToolCall(options: {
   sessionId?: string
   toolName: string
   args: unknown
-}): Promise<{ enabled: boolean; sessionId?: string; appName?: string; actionLabel: string }> {
-  const summary = summarizeComputerUseAction(options.toolName, options.args)
-  const enabled = await isComputerUseLivePreviewEnabled()
-  const sessionId = options.sessionId?.trim() || getCliDesktopEndpoint()?.sessionId
-  if (!enabled || !sessionId) {
-    if (!enabled) {
-      stopActiveDaemonPreview(sessionId)
+}): Promise<{
+  enabled: boolean
+  sessionId?: string
+  appName?: string
+  actionLabel: string
+  suppressResultFrame?: boolean
+}> {
+  const run = (async () => {
+    const summary = summarizeComputerUseAction(options.toolName, options.args)
+    const suppressResultFrame = shouldSuppressResultFrame(options.toolName, options.args)
+    const enabled = await isComputerUseLivePreviewEnabled()
+    const sessionId = options.sessionId?.trim() || getCliDesktopEndpoint()?.sessionId
+    if (!enabled || !sessionId) {
+      if (!enabled) {
+        stopActiveDaemonPreview(sessionId)
+      }
+      return { enabled: false, sessionId, ...summary, ...(suppressResultFrame ? { suppressResultFrame: true } : {}) }
     }
-    return { enabled: false, sessionId, ...summary }
+
+    if (!activePreviewSessions.has(sessionId)) {
+      bumpSessionPreviewGeneration(sessionId)
+      activePreviewSessions.add(sessionId)
+    }
+    suppressResultFrameBySession.set(sessionId, suppressResultFrame)
+    activeDaemonActionLabel = summary.actionLabel
+    if (summary.appName) {
+      if (activeDaemonAppName && activeDaemonAppName !== summary.appName) {
+        activeDaemonBundleId = undefined
+      }
+      activeDaemonAppName = summary.appName
+    }
+
+    if (process.platform === 'darwin') {
+      ensureDaemonPreviewSubscribed(sessionId)
+      void configureDaemonPreview(true).catch(() => {})
+    }
+
+    await publishComputerUsePreviewEvent({
+      sessionId,
+      status: 'active',
+      appName: summary.appName ?? activeDaemonAppName,
+      bundleId: activeDaemonBundleId,
+      actionLabel: summary.actionLabel,
+    })
+
+    return { enabled: true, sessionId, ...summary, ...(suppressResultFrame ? { suppressResultFrame: true } : {}) }
+  })()
+
+  pendingBeginPromise = run
+  try {
+    return await run
+  } finally {
+    if (pendingBeginPromise === run) {
+      pendingBeginPromise = null
+    }
   }
-
-  activePreviewSessions.add(sessionId)
-  activeDaemonActionLabel = summary.actionLabel
-  if (summary.appName) {
-    activeDaemonAppName = summary.appName
-  }
-
-  if (process.platform === 'darwin') {
-    ensureDaemonPreviewSubscribed(sessionId)
-    void configureDaemonPreview(true).catch(() => {})
-  }
-
-  await publishComputerUsePreviewEvent({
-    sessionId,
-    status: 'active',
-    appName: summary.appName ?? activeDaemonAppName,
-    actionLabel: summary.actionLabel,
-  })
-
-  return { enabled: true, sessionId, ...summary }
 }
 
 export async function completeComputerUsePreviewToolCall(options: {
@@ -402,24 +611,49 @@ export async function completeComputerUsePreviewToolCall(options: {
   appName?: string
   actionLabel?: string
   content: unknown
+  suppressResultFrame?: boolean
 }): Promise<void> {
   if (!options.enabled || !options.sessionId) return
-  if (inProcessRuntime?.isEnabledSync && !inProcessRuntime.isEnabledSync()) {
+  if (!activePreviewSessions.has(options.sessionId)) return
+  if (!isPreviewRuntimeEnabledSync()) {
     stopActiveDaemonPreview(options.sessionId)
     return
   }
-  if (!inProcessRuntime && cachedRemoteEnabled && !cachedRemoteEnabled.value) {
+  const generation = sessionPreviewGenerations.get(options.sessionId)
+  const observedTasks = inFlightObservedFrames.get(options.sessionId)
+  if (observedTasks && observedTasks.size > 0) {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    await Promise.race([
+      Promise.allSettled([...observedTasks]),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, OBSERVED_FRAME_SETTLE_TIMEOUT_MS)
+      }),
+    ]).finally(() => {
+      if (timer !== undefined) clearTimeout(timer)
+    })
+  }
+  if (!isSessionPreviewActive(options.sessionId, generation)) return
+  if (options.suppressResultFrame || suppressResultFrameBySession.get(options.sessionId)) {
+    return
+  }
+  const rawFrameDataUrl = extractPreviewFrameFromToolContent(options.content)
+  if (!rawFrameDataUrl) return
+  const prepared = await prepareFallbackPreviewFrame(rawFrameDataUrl)
+  if (!prepared) return
+  if (!isSessionPreviewActive(options.sessionId, generation)) return
+  if (!isPreviewRuntimeEnabledSync()) {
     stopActiveDaemonPreview(options.sessionId)
     return
   }
-  const frameDataUrl = extractPreviewFrameFromToolContent(options.content)
-  if (!frameDataUrl) return
   await publishComputerUsePreviewEvent({
     sessionId: options.sessionId,
     status: 'active',
     appName: options.appName ?? activeDaemonAppName,
+    bundleId: activeDaemonBundleId,
     actionLabel: options.actionLabel,
-    frameDataUrl,
+    frameDataUrl: prepared.dataUrl,
+    ...(prepared.width !== undefined ? { width: prepared.width } : {}),
+    ...(prepared.height !== undefined ? { height: prepared.height } : {}),
   })
 }
 
@@ -443,7 +677,10 @@ export async function endComputerUsePreviewTurn(sessionIdOverride?: string): Pro
   if (!sessionId || !activePreviewSessions.has(sessionId)) {
     return
   }
+  bumpSessionPreviewGeneration(sessionId)
   activePreviewSessions.delete(sessionId)
+  suppressResultFrameBySession.delete(sessionId)
+  inFlightObservedFrames.delete(sessionId)
   await publishComputerUsePreviewEvent({
     sessionId,
     status: 'ended',
@@ -456,9 +693,14 @@ export function __resetLivePreviewBridgeForTests(): void {
   activeDaemonSessionId = null
   activeDaemonActionLabel = undefined
   activeDaemonAppName = undefined
+  activeDaemonBundleId = undefined
   activeDaemonUnsub?.()
   activeDaemonUnsub = null
   activePreviewSessions.clear()
+  sessionPreviewGenerations.clear()
+  suppressResultFrameBySession.clear()
+  inFlightObservedFrames.clear()
+  pendingBeginPromise = null
   cliFlushPromise = null
   cliPendingQueue.length = 0
 }

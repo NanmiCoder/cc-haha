@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
+  ChevronLeft,
+  ChevronRight,
   ExternalLink,
   Globe,
   LoaderCircle,
@@ -34,6 +36,26 @@ import { useBrowserPipStream } from './useBrowserPipStream'
 
 const REPLAY_INTERVAL_MS = 320
 const PIP_STAGE_ASPECT_RATIO = 16 / 10
+const PIP_WIDTH_DEFAULT_MIN = 184
+const PIP_WIDTH_DEFAULT_MAX = 248
+const PIP_WIDTH_COMPACT_MIN = 172
+const PIP_WIDTH_COMPACT_MAX = 216
+const PIP_CONTAINER_MARGIN_DEFAULT = 32
+const PIP_CONTAINER_MARGIN_COMPACT = 24
+const PIP_HIDE_BADGE_BELOW_WIDTH = 212
+
+export function computeAdaptivePipWidth(
+  containerWidth: number,
+  compact: boolean,
+): number {
+  const margin = compact ? PIP_CONTAINER_MARGIN_COMPACT : PIP_CONTAINER_MARGIN_DEFAULT
+  const maxFit = Math.max(148, Math.floor(containerWidth - margin))
+  const minWidth = compact ? PIP_WIDTH_COMPACT_MIN : PIP_WIDTH_DEFAULT_MIN
+  const maxWidth = compact ? PIP_WIDTH_COMPACT_MAX : PIP_WIDTH_DEFAULT_MAX
+  const ratio = compact ? 0.28 : 0.21
+  const preferred = Math.round(Math.min(maxWidth, Math.max(minWidth, containerWidth * ratio)))
+  return Math.min(preferred, maxFit)
+}
 
 export function computeContainedCursorStyle(
   cursor: { x: number; y: number },
@@ -156,7 +178,9 @@ export function LiveAutomationPip({
   )
 
   const browserStreamActive = Boolean(
-    browserTrack && (browserTrack.status === 'active' || browserTrack.status === 'takeover'),
+    !sessionPip?.dismissed
+    && browserTrack
+    && (browserTrack.status === 'active' || browserTrack.status === 'takeover'),
   )
 
   useBrowserPipStream({
@@ -197,9 +221,52 @@ export function LiveAutomationPip({
   const recordedFrames = track?.frames ?? []
   const frameCount = recordedFrames.length
 
+  const isRendered = Boolean(
+    enabled && visible && pipSupported && sessionId && sessionPip && !sessionPip.dismissed && track,
+  )
+
   const [replayIndex, setReplayIndex] = useState(0)
   const [isPlaying, setIsPlaying] = useState(false)
   const [modalOpen, setModalOpen] = useState(false)
+  const [containerWidth, setContainerWidth] = useState<number | null>(null)
+  const [pipSectionEl, setPipSectionEl] = useState<HTMLElement | null>(null)
+
+  const measureContainer = useCallback((sectionEl: HTMLElement | null) => {
+    const parent = sectionEl?.parentElement
+    if (!parent) return
+    const width = parent.getBoundingClientRect().width
+    if (Number.isFinite(width) && width > 0) {
+      setContainerWidth((prev) => (prev === Math.round(width) ? prev : Math.round(width)))
+    }
+  }, [])
+
+  const attachPipSectionRef = useCallback((node: HTMLElement | null) => {
+    setPipSectionEl(node)
+    measureContainer(node)
+  }, [measureContainer])
+
+  useEffect(() => {
+    const parent = pipSectionEl?.parentElement
+    if (!parent) return
+    measureContainer(pipSectionEl)
+    if (typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[0]
+      const width = entry?.contentRect?.width ?? parent.getBoundingClientRect().width
+      if (Number.isFinite(width) && width > 0) {
+        setContainerWidth((prev) => (prev === Math.round(width) ? prev : Math.round(width)))
+      }
+    })
+    observer.observe(parent)
+    return () => observer.disconnect()
+  }, [compact, measureContainer, pipSectionEl])
+
+  // Close any open enlarged preview modal if the PiP hides or switches session.
+  useEffect(() => {
+    if (!isRendered) {
+      setModalOpen(false)
+    }
+  }, [isRendered, sessionId])
 
   // Keep replay index anchored at the latest frame when a run finishes or source changes.
   useEffect(() => {
@@ -263,6 +330,12 @@ export function LiveAutomationPip({
       return !playing
     })
   }, [frameCount, isReplayMode, replayIndex])
+
+  const handleStepFrame = useCallback((delta: number) => {
+    if (!isReplayMode || frameCount <= 1) return
+    setIsPlaying(false)
+    setReplayIndex((prev) => Math.min(frameCount - 1, Math.max(0, prev + delta)))
+  }, [frameCount, isReplayMode])
 
   const handleExpandBrowserWorkspace = useCallback(() => {
     if (!sessionId || !browserTrack) return
@@ -333,15 +406,27 @@ export function LiveAutomationPip({
     ? computeContainedCursorStyle(activeCursor, displayedFrame?.width, displayedFrame?.height)
     : null
   const canReplay = isReplayMode && frameCount > 1
+  const adaptiveWidth = containerWidth !== null
+    ? computeAdaptivePipWidth(containerWidth, compact)
+    : null
+  const pipWidthStyle = adaptiveWidth !== null
+    ? { width: `${adaptiveWidth}px` }
+    : {
+        width: compact
+          ? `clamp(${PIP_WIDTH_COMPACT_MIN}px, 28%, ${PIP_WIDTH_COMPACT_MAX}px)`
+          : `clamp(${PIP_WIDTH_DEFAULT_MIN}px, 21%, ${PIP_WIDTH_DEFAULT_MAX}px)`,
+      }
+  const showHeaderBadge = adaptiveWidth === null || adaptiveWidth >= PIP_HIDE_BADGE_BELOW_WIDTH
 
   const renderReplayControls = (large = false) => {
     if (!isReplayMode || frameCount === 0) return null
+    const clampedIndex = Math.min(replayIndex, Math.max(0, frameCount - 1))
     return (
       <div
         data-testid={large ? 'live-pip-modal-replay-controls' : 'live-pip-replay-controls'}
         className={cx(
-          'flex items-center gap-2 border-t border-[var(--color-border)] bg-[var(--color-surface-container-low)]',
-          large ? 'px-4 py-2.5' : 'px-2.5 py-1.5',
+          'flex items-center border-t border-[var(--color-border)] bg-[var(--color-surface-container-low)]',
+          large ? 'gap-2 px-4 py-2.5' : 'gap-1.5 px-2 py-1.5',
         )}
       >
         <IconButton
@@ -349,15 +434,33 @@ export function LiveAutomationPip({
             ? <Pause size={13} strokeWidth={1.75} aria-hidden="true" />
             : <Play size={13} strokeWidth={1.75} aria-hidden="true" />}
           label={isPlaying ? t('livePip.replay.pause') : t('livePip.replay.play')}
-          size="xs"
+          size={large ? 'xs' : '2xs'}
           disabled={!canReplay}
           onClick={handleTogglePlay}
         />
+        {large && (
+          <>
+            <IconButton
+              icon={<ChevronLeft size={13} strokeWidth={1.75} aria-hidden="true" />}
+              label={t('livePip.replay.prevFrame')}
+              size="xs"
+              disabled={!canReplay || clampedIndex <= 0}
+              onClick={() => handleStepFrame(-1)}
+            />
+            <IconButton
+              icon={<ChevronRight size={13} strokeWidth={1.75} aria-hidden="true" />}
+              label={t('livePip.replay.nextFrame')}
+              size="xs"
+              disabled={!canReplay || clampedIndex >= frameCount - 1}
+              onClick={() => handleStepFrame(1)}
+            />
+          </>
+        )}
         <input
           type="range"
           min={0}
           max={Math.max(0, frameCount - 1)}
-          value={Math.min(replayIndex, Math.max(0, frameCount - 1))}
+          value={clampedIndex}
           disabled={!canReplay}
           aria-label={t('livePip.replay.scrubber')}
           onChange={(event) => {
@@ -368,7 +471,7 @@ export function LiveAutomationPip({
         />
         <span className="shrink-0 text-[11px] tabular-nums text-[var(--color-text-tertiary)]">
           {t('livePip.replay.frameProgress', {
-            current: String(Math.min(replayIndex + 1, frameCount)),
+            current: String(Math.min(clampedIndex + 1, frameCount)),
             total: String(frameCount),
           })}
         </span>
@@ -379,12 +482,13 @@ export function LiveAutomationPip({
   if (sessionPip.collapsed) {
     return (
       <section
+        ref={attachPipSectionRef}
         data-testid="live-automation-pip"
         data-pip-source={track.source}
         data-pip-state={track.status}
         data-pip-collapsed="true"
         aria-label={t('livePip.regionLabel')}
-        className="pointer-events-auto absolute right-4 bottom-4 z-[var(--z-nav)] flex max-w-[260px] items-center gap-1.5 rounded-[var(--radius-full)] border border-[var(--color-border-strong)] bg-[var(--color-surface-container-lowest)] py-1 pr-1.5 pl-2.5 [box-shadow:var(--shadow-dropdown)]"
+        className="pointer-events-auto absolute right-4 bottom-4 z-[var(--z-nav)] flex max-w-[min(232px,calc(100%-2rem))] items-center gap-1.5 rounded-[var(--radius-full)] border border-[var(--color-border-strong)] bg-[var(--color-surface-container-lowest)] py-1 pr-1.5 pl-2.5 [box-shadow:var(--shadow-dropdown)]"
       >
         <button
           type="button"
@@ -415,65 +519,67 @@ export function LiveAutomationPip({
     )
   }
 
-  const stageActionLabel = isBrowser
-    ? t('livePip.clickToExpandBrowser')
-    : t('livePip.clickToInspectComputer')
+  const stageActionLabel = isReplayMode && frameCount > 0
+    ? t('livePip.clickToReplay')
+    : isBrowser
+      ? t('livePip.clickToExpandBrowser')
+      : t('livePip.clickToInspectComputer')
 
   return (
     <>
       <section
+        ref={attachPipSectionRef}
         data-testid="live-automation-pip"
         data-pip-source={track.source}
         data-pip-state={track.status}
         data-pip-collapsed="false"
         aria-label={t('livePip.regionLabel')}
+        style={pipWidthStyle}
         className={cx(
-          'pointer-events-auto absolute right-4 bottom-4 z-[var(--z-nav)] flex flex-col overflow-hidden rounded-[var(--radius-xl)] border bg-[var(--color-surface-container-lowest)] [box-shadow:var(--shadow-dropdown)] transition-[width] duration-200 ease-out motion-reduce:transition-none',
+          'pointer-events-auto absolute right-3 bottom-3 z-[var(--z-nav)] flex max-w-[calc(100%-1.5rem)] flex-col overflow-hidden rounded-[var(--radius-xl)] border bg-[var(--color-surface-container-lowest)] [box-shadow:var(--shadow-dropdown)] transition-[width] duration-200 ease-out motion-reduce:transition-none sm:right-4 sm:bottom-4',
           isTakeover ? 'border-[var(--color-warning)]' : 'border-[var(--color-border-strong)]',
-          compact ? 'w-[264px]' : 'w-[308px]',
         )}
       >
         {/* Header */}
-        <div className="flex items-center gap-1.5 border-b border-[var(--color-border)] bg-[var(--color-surface-container-low)] px-2.5 py-1.5">
-          <StatusDot tone={statusTone} pulse={isLive || isTakeover} />
+        <div className="flex items-center gap-1 border-b border-[var(--color-border)] bg-[var(--color-surface-container-low)] px-2 py-1.5">
+          <StatusDot
+            tone={statusTone}
+            pulse={isLive || isTakeover}
+            label={showHeaderBadge ? undefined : statusBadgeLabel}
+          />
           {isBrowser
-            ? <Globe size={13} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-secondary)]" />
-            : <Monitor size={13} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-secondary)]" />}
+            ? <Globe size={12} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-secondary)]" />
+            : <Monitor size={12} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-secondary)]" />}
           <span
             title={displayTitle}
             className="min-w-0 flex-1 truncate text-xs font-medium text-[var(--color-text-primary)]"
           >
             {displayTitle}
           </span>
-          <Badge size="xs" tone={statusTone}>
-            {statusBadgeLabel}
-          </Badge>
-
-          {availableSources.length > 1 && (
-            <div className="flex items-center gap-0.5 border-l border-[var(--color-border)] pl-1">
-              {availableSources.map((src) => (
-                <IconButton
-                  key={src}
-                  icon={src === 'browser'
-                    ? <Globe size={12} strokeWidth={1.75} aria-hidden="true" />
-                    : <Monitor size={12} strokeWidth={1.75} aria-hidden="true" />}
-                  label={src === 'browser' ? t('livePip.source.browser') : t('livePip.source.computer')}
-                  size="2xs"
-                  pressed={src === track.source}
-                  onClick={() => setActiveSource(sessionId, src)}
-                />
-              ))}
-            </div>
+          {showHeaderBadge && (
+            <Badge size="xs" tone={statusTone}>
+              {statusBadgeLabel}
+            </Badge>
           )}
 
           <div className="flex shrink-0 items-center gap-0.5">
             {isBrowser ? (
-              <IconButton
-                icon={<PanelRightOpen size={13} strokeWidth={1.75} aria-hidden="true" />}
-                label={t('livePip.action.expandWorkspace')}
-                size="2xs"
-                onClick={handleExpandBrowserWorkspace}
-              />
+              <>
+                <IconButton
+                  icon={<PanelRightOpen size={12} strokeWidth={1.75} aria-hidden="true" />}
+                  label={t('livePip.action.expandWorkspace')}
+                  size="2xs"
+                  onClick={handleExpandBrowserWorkspace}
+                />
+                {(frameCount > 0 || isReplayMode) && (
+                  <IconButton
+                    icon={<Maximize2 size={12} strokeWidth={1.75} aria-hidden="true" />}
+                    label={t('livePip.action.enlarge')}
+                    size="2xs"
+                    onClick={() => setModalOpen(true)}
+                  />
+                )}
+              </>
             ) : (
               <>
                 {computerTrack?.appBundleId && (
@@ -499,13 +605,48 @@ export function LiveAutomationPip({
               onClick={() => setCollapsed(sessionId, true)}
             />
             <IconButton
-              icon={<X size={13} strokeWidth={1.75} aria-hidden="true" />}
+              icon={<X size={12} strokeWidth={1.75} aria-hidden="true" />}
               label={t('livePip.action.close')}
               size="2xs"
               onClick={() => dismissSession(sessionId)}
             />
           </div>
         </div>
+
+        {/* Dual-source switcher strip (dedicated row keeps narrow headers unclipped) */}
+        {availableSources.length > 1 && (
+          <div
+            role="group"
+            data-testid="live-pip-source-switcher"
+            aria-label={t('livePip.regionLabel')}
+            className="flex items-center gap-1 border-b border-[var(--color-border)] bg-[var(--color-surface-container-low)] px-1.5 py-1"
+          >
+            {availableSources.map((src) => {
+              const selected = src === track.source
+              const label = src === 'browser' ? t('livePip.source.browser') : t('livePip.source.computer')
+              return (
+                <button
+                  key={src}
+                  type="button"
+                  aria-pressed={selected}
+                  aria-label={label}
+                  onClick={() => setActiveSource(sessionId, src)}
+                  className={cx(
+                    'flex min-w-0 flex-1 items-center justify-center gap-1 rounded-[var(--radius-sm)] px-1.5 py-0.5 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]',
+                    selected
+                      ? 'bg-[var(--color-surface-container-lowest)] text-[var(--color-text-primary)] [box-shadow:var(--shadow-segment)]'
+                      : 'text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)]',
+                  )}
+                >
+                  {src === 'browser'
+                    ? <Globe size={11} strokeWidth={1.75} aria-hidden="true" className="shrink-0" />
+                    : <Monitor size={11} strokeWidth={1.75} aria-hidden="true" className="shrink-0" />}
+                  <span className="truncate">{label}</span>
+                </button>
+              )
+            })}
+          </div>
+        )}
 
         {/* Interactive Stage */}
         <button
@@ -514,7 +655,7 @@ export function LiveAutomationPip({
           aria-label={stageActionLabel}
           title={stageActionLabel}
           onClick={() => {
-            if (isBrowser) {
+            if (isBrowser && !isReplayMode) {
               handleExpandBrowserWorkspace()
             } else {
               setModalOpen(true)
@@ -530,14 +671,18 @@ export function LiveAutomationPip({
               className="h-full w-full object-contain select-none transition-transform duration-150 group-hover:scale-[1.01] motion-reduce:transition-none"
             />
           ) : (
-            <div className="flex flex-col items-center gap-1.5 px-4 text-center text-[var(--color-text-tertiary)]">
-              <LoaderCircle
-                size={18}
-                strokeWidth={1.75}
-                aria-hidden="true"
-                className={isLive ? 'animate-spin' : undefined}
-              />
-              <span className="text-[11px]">{t('livePip.waitingFrame')}</span>
+            <div className="flex flex-col items-center gap-1.5 px-3 text-center text-[var(--color-text-tertiary)]">
+              {!isReplayMode && (
+                <LoaderCircle
+                  size={16}
+                  strokeWidth={1.75}
+                  aria-hidden="true"
+                  className={isLive ? 'animate-spin' : undefined}
+                />
+              )}
+              <span className="text-[11px]">
+                {isReplayMode ? t('livePip.noFrames') : t('livePip.waitingFrame')}
+              </span>
             </div>
           )}
 
@@ -636,7 +781,7 @@ export function LiveAutomationPip({
               />
             ) : (
               <span className="text-xs text-[var(--color-text-tertiary)]">
-                {t('livePip.waitingFrame')}
+                {isReplayMode ? t('livePip.noFrames') : t('livePip.waitingFrame')}
               </span>
             )}
             {activeCursorStyle && displayedFrame?.dataUrl && (

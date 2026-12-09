@@ -708,11 +708,12 @@ async function negotiateDaemonProtocol(state: DaemonState): Promise<void> {
     }
     daemonSupportsLivePreview = hello.supportsLivePreview === true
     if (daemonSupportsLivePreview && desiredPreviewEnabled) {
-      void dispatchDaemonCommand<boolean>(state, 'preview_configure', { enabled: true })
-        .then((ok) => {
-          actualPreviewEnabled = ok === true
-        })
-        .catch(() => {})
+      try {
+        const ok = await dispatchDaemonCommand<boolean>(state, 'preview_configure', { enabled: true })
+        actualPreviewEnabled = ok === true
+      } catch {
+        actualPreviewEnabled = false
+      }
     }
   } catch (err) {
     state.socket.destroy()
@@ -823,9 +824,19 @@ export async function configureDaemonPreview(
   options?: { intervalMs?: number; maxWidth?: number; jpegQuality?: number },
 ): Promise<boolean> {
   desiredPreviewEnabled = enabled
-  if (!statePromise) {
+  const existing = statePromise
+  if (!existing) {
     actualPreviewEnabled = false
     return false
+  }
+  try {
+    await existing
+  } catch {
+    actualPreviewEnabled = false
+    return false
+  }
+  if (desiredPreviewEnabled !== enabled) {
+    return actualPreviewEnabled
   }
   if (!daemonSupportsLivePreview) {
     actualPreviewEnabled = false
@@ -1011,6 +1022,10 @@ export function __resetDaemonClientForTests(): void {
   overlayRevision = 0
   overlayReconcilePromise = undefined
   daemonStartCount = 0
+  daemonSupportsLivePreview = false
+  desiredPreviewEnabled = false
+  actualPreviewEnabled = false
+  previewListeners.clear()
   requestTimeoutMs = REQUEST_TIMEOUT_MS
   shutdownGraceMs = SHUTDOWN_GRACE_MS
   activeTurnId = undefined

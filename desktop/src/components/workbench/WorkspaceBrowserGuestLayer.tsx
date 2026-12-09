@@ -18,7 +18,7 @@ export function WorkspaceBrowserGuestLayer() {
     <div
       ref={register}
       data-testid="workspace-browser-guest-layer"
-      className="pointer-events-none absolute inset-0 z-0"
+      className="pointer-events-none absolute inset-0 z-0 overflow-hidden"
     />
   )
 }
