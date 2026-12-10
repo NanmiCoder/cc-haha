@@ -678,6 +678,12 @@ it('explains a proxy failure and links to the existing network settings', async 
   useUIStore.setState({ pendingGeneralSettingsCategory: null })
 })
 
+it('names TLS sniffing as the cause when the proxy connects but the edge handshake fails', async () => {
+  mocks.getStatus.mockResolvedValue({ ...savedStatus(), state: 'failed', error: 'proxy_tls' })
+  render(<PublicAccessSettings />)
+  expect(await screen.findByRole('alert')).toHaveTextContent(/TLS handshake to the Cloudflare edge/)
+})
+
 it('direct phone connections are on by default and can be switched off', async () => {
   const online = { ...mockOnline(), p2pEnabled: true }
   mocks.getStatus.mockResolvedValue(online)

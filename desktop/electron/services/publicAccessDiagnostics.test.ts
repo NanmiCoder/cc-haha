@@ -22,6 +22,15 @@ describe('private remote connection diagnostics', () => {
     expect(events[1]).toMatchObject({ error: { code: 'CERT_HAS_EXPIRED' } })
   })
 
+  it('keeps the proxy_tls controlled code intact when a proxy credential is a substring of it', () => {
+    const events: unknown[] = []
+    recordPublicAccessDiagnostic(event => events.push(event), {
+      stage: 'tunnel_start', outcome: 'failed', reason: 'proxy_tls',
+      error: Object.assign(new Error('edge TLS handshake failed through the proxy'), { code: 'proxy_tls' }),
+    }, ['http://tls:p@127.0.0.1:7890'])
+    expect(events[0]).toMatchObject({ reason: 'proxy_tls', error: { code: 'proxy_tls' } })
+  })
+
   it('preserves nested transport causes while redacting unlabeled credentials before truncation', () => {
     const token = 'fixture-tunnel-token-never-export'
     const proxy = 'http://private-user:private-password@127.0.0.1:7890'

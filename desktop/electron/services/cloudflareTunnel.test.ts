@@ -118,6 +118,167 @@ describe('Quick Tunnel readiness', () => {
     for (const secret of [token, 'fixture-user', 'fixture-password']) expect(JSON.stringify(events)).not.toContain(secret)
   })
 
+  it('blames a proxy TLS sniffing/rewrite only when the bridge proved CONNECT succeeded', async () => {
+    const startProxyTransport = async (_url: string, opts: { onDiagnostic?: (event: Record<string, unknown>) => void }) => {
+      // The bridge reports a successful upstream CONNECT; only the edge TLS hop fails.
+      opts.onDiagnostic?.({ stage: 'proxy_connect', outcome: 'succeeded', details: { targetHost: 'region1.v2.argotunnel.com', targetPort: 7844 } })
+      return { edgeAddresses: ['127.0.0.1:18301'], quickServiceUrl: 'http://127.0.0.1:18302/private', stop: async () => {} }
+    }
+    const f = fixture({ timeoutMs: 35, startProxyTransport: startProxyTransport as never })
+    const pending = f.start({ proxyUrl: 'http://127.0.0.1:7890' })
+    await f.spawned()
+    f.child.stderr.write('ERR Unable to establish connection with Cloudflare edge error="TLS handshake with edge error: EOF" connIndex=0 event=0 ip=127.0.0.1\n')
+    await expect(pending).rejects.toMatchObject({
+      code: 'proxy_tls',
+      message: 'Cloudflare edge TLS handshake failed through the proxy (a proxy that sniffs TLS and rewrites the target breaks this hop)',
+    })
+  })
+
+  it('keeps a plain proxy code when CONNECT itself never succeeded, even with identical edge logs', async () => {
+    const startProxyTransport = async (_url: string, opts: { onDiagnostic?: (event: Record<string, unknown>) => void }) => {
+      // Upstream CONNECT was rejected: cloudflared sees the loopback socket torn down
+      // and emits the same "TLS handshake with edge" line as a real edge failure.
+      opts.onDiagnostic?.({ stage: 'proxy_connect', outcome: 'failed', reason: 'http_connect_rejected', details: { targetHost: 'region1.v2.argotunnel.com', targetPort: 7844 } })
+      return { edgeAddresses: ['127.0.0.1:18301'], quickServiceUrl: 'http://127.0.0.1:18302/private', stop: async () => {} }
+    }
+    const f = fixture({ timeoutMs: 35, startProxyTransport: startProxyTransport as never })
+    const pending = f.start({ proxyUrl: 'http://127.0.0.1:7890' })
+    await f.spawned()
+    f.child.stderr.write('ERR Unable to establish connection with Cloudflare edge error="TLS handshake with edge error: EOF" connIndex=0 event=0 ip=127.0.0.1\n')
+    await expect(pending).rejects.toMatchObject({ code: 'proxy' })
+  })
+
+  it('ignores a quick-service CONNECT on 443 and a later failed hop when the edge CONNECT was proven', async () => {
+    const startProxyTransport = async (_url: string, opts: { onDiagnostic?: (event: Record<string, unknown>) => void }) => {
+      // The edge hop is proven first; the quick-service hop and a retried edge
+      // attempt both fail afterwards and must not revoke that proof.
+      opts.onDiagnostic?.({ stage: 'proxy_connect', outcome: 'succeeded', details: { targetHost: 'region1.v2.argotunnel.com', targetPort: 7844 } })
+      opts.onDiagnostic?.({ stage: 'proxy_connect', outcome: 'failed', reason: 'http_connect_rejected', details: { targetHost: 'api.trycloudflare.com', targetPort: 443 } })
+      opts.onDiagnostic?.({ stage: 'proxy_connect', outcome: 'failed', reason: 'connect_timeout', details: { targetHost: 'region2.v2.argotunnel.com', targetPort: 7844 } })
+      return { edgeAddresses: ['127.0.0.1:18301'], quickServiceUrl: 'http://127.0.0.1:18302/private', stop: async () => {} }
+    }
+    const f = fixture({ timeoutMs: 35, startProxyTransport: startProxyTransport as never })
+    const pending = f.start({ proxyUrl: 'http://127.0.0.1:7890' })
+    await f.spawned()
+    f.child.stderr.write('ERR Unable to establish connection with Cloudflare edge error="TLS handshake with edge error: EOF" connIndex=0 event=0 ip=127.0.0.1\n')
+    await expect(pending).rejects.toMatchObject({ code: 'proxy_tls' })
+  })
+
+  it('does not blame an edge TLS line that was already logged before the edge CONNECT was proven', async () => {
+    let report: ((event: Record<string, unknown>) => void) | undefined
+    const startProxyTransport = async (_url: string, opts: { onDiagnostic?: (event: Record<string, unknown>) => void }) => {
+      report = opts.onDiagnostic
+      // The first edge CONNECT was rejected, so the TLS line below came from a
+      // torn-down loopback socket rather than from a proxy rewriting the edge hop.
+      report?.({ stage: 'proxy_connect', outcome: 'failed', reason: 'http_connect_rejected', details: { targetHost: 'region1.v2.argotunnel.com', targetPort: 7844 } })
+      return { edgeAddresses: ['127.0.0.1:18301'], quickServiceUrl: 'http://127.0.0.1:18302/private', stop: async () => {} }
+    }
+    const f = fixture({ timeoutMs: 35, startProxyTransport: startProxyTransport as never })
+    const pending = f.start({ proxyUrl: 'http://127.0.0.1:7890' })
+    await f.spawned()
+    f.child.stderr.write('ERR Unable to establish connection with Cloudflare edge error="TLS handshake with edge error: EOF" connIndex=0 event=0 ip=127.0.0.1\n')
+    // A later region proves CONNECT; that proof cannot explain output it did not cause.
+    report?.({ stage: 'proxy_connect', outcome: 'succeeded', details: { targetHost: 'region2.v2.argotunnel.com', targetPort: 7844 } })
+    f.child.stderr.write('INF Retrying connection in up to 32s connIndex=0 event=0 ip=127.0.0.1\n')
+    await expect(pending).rejects.toMatchObject({ code: 'proxy' })
+  })
+
+  it('does not claim proxy sniffing when only the quick-service hop connected', async () => {
+    const startProxyTransport = async (_url: string, opts: { onDiagnostic?: (event: Record<string, unknown>) => void }) => {
+      // Only the 443 quick-service CONNECT succeeded; every edge CONNECT was
+      // rejected, so the edge TLS line is a torn-down loopback socket, not sniffing.
+      opts.onDiagnostic?.({ stage: 'proxy_connect', outcome: 'succeeded', details: { targetHost: 'api.trycloudflare.com', targetPort: 443 } })
+      opts.onDiagnostic?.({ stage: 'proxy_connect', outcome: 'failed', reason: 'http_connect_rejected', details: { targetHost: 'region1.v2.argotunnel.com', targetPort: 7844 } })
+      return { edgeAddresses: ['127.0.0.1:18301'], quickServiceUrl: 'http://127.0.0.1:18302/private', stop: async () => {} }
+    }
+    const f = fixture({ timeoutMs: 35, startProxyTransport: startProxyTransport as never })
+    const pending = f.start({ proxyUrl: 'http://127.0.0.1:7890' })
+    await f.spawned()
+    f.child.stderr.write('ERR Unable to establish connection with Cloudflare edge error="TLS handshake with edge error: EOF" connIndex=0 event=0 ip=127.0.0.1\n')
+    await expect(pending).rejects.toMatchObject({ code: 'proxy' })
+  })
+
+  it('keeps a non-edge TLS failure out of proxy_tls even when the edge CONNECT was proven', async () => {
+    const startProxyTransport = async (_url: string, opts: { onDiagnostic?: (event: Record<string, unknown>) => void }) => {
+      opts.onDiagnostic?.({ stage: 'proxy_connect', outcome: 'succeeded', details: { targetHost: 'region1.v2.argotunnel.com', targetPort: 7844 } })
+      return { edgeAddresses: ['127.0.0.1:18301'], quickServiceUrl: 'http://127.0.0.1:18302/private', stop: async () => {} }
+    }
+    const f = fixture({ timeoutMs: 35, startProxyTransport: startProxyTransport as never })
+    const pending = f.start({ proxyUrl: 'http://127.0.0.1:7890' })
+    await f.spawned()
+    // An expired or untrusted certificate is not a proxy sniffing the edge hop.
+    f.child.stderr.write('ERR TLS handshake failed: certificate has expired\n')
+    await expect(pending).rejects.toMatchObject({ code: 'proxy' })
+  })
+
+  it('keeps an edge failure that never mentions TLS out of proxy_tls', async () => {
+    const startProxyTransport = async (_url: string, opts: { onDiagnostic?: (event: Record<string, unknown>) => void }) => {
+      opts.onDiagnostic?.({ stage: 'proxy_connect', outcome: 'succeeded', details: { targetHost: 'region1.v2.argotunnel.com', targetPort: 7844 } })
+      return { edgeAddresses: ['127.0.0.1:18301'], quickServiceUrl: 'http://127.0.0.1:18302/private', stop: async () => {} }
+    }
+    const f = fixture({ timeoutMs: 35, startProxyTransport: startProxyTransport as never })
+    const pending = f.start({ proxyUrl: 'http://127.0.0.1:7890' })
+    await f.spawned()
+    // The wrapper covers every edge failure, so a plain dial timeout is still retryable.
+    f.child.stderr.write('ERR Unable to establish connection with Cloudflare edge error="dial tcp 127.0.0.1:7844: i/o timeout" connIndex=0 event=0 ip=127.0.0.1\n')
+    await expect(pending).rejects.toMatchObject({ code: 'proxy' })
+  })
+
+  it('stops blaming proxy sniffing once a connection has registered on the edge', async () => {
+    const startProxyTransport = async (_url: string, opts: { onDiagnostic?: (event: Record<string, unknown>) => void }) => {
+      opts.onDiagnostic?.({ stage: 'proxy_connect', outcome: 'succeeded', details: { targetHost: 'region1.v2.argotunnel.com', targetPort: 7844 } })
+      return { edgeAddresses: ['127.0.0.1:18301'], quickServiceUrl: 'http://127.0.0.1:18302/private', stop: async () => {} }
+    }
+    const f = fixture({ timeoutMs: 35, startProxyTransport: startProxyTransport as never })
+    const pending = f.start({ proxyUrl: 'http://127.0.0.1:7890' })
+    await f.spawned()
+    // A registered connection proves the edge hop works, so a later failure on
+    // another connection is retryable rather than a sniffing proxy.
+    f.child.stderr.write('INF Registered tunnel connection connIndex=0 event=0 ip=127.0.0.1\n')
+    f.child.stderr.write('ERR Unable to establish connection with Cloudflare edge error="TLS handshake with edge error: EOF" connIndex=1 event=0 ip=127.0.0.1\n')
+    await expect(pending).rejects.toMatchObject({ code: 'proxy' })
+  })
+
+  it('still blames proxy sniffing when the proof lands after the window has rolled over', async () => {
+    const startProxyTransport = async (_url: string, opts: { onDiagnostic?: (event: Record<string, unknown>) => void }) => {
+      opts.onDiagnostic?.({ stage: 'proxy_connect', outcome: 'succeeded', details: { targetHost: 'region1.v2.argotunnel.com', targetPort: 7844 } })
+      return { edgeAddresses: ['127.0.0.1:18301'], quickServiceUrl: 'http://127.0.0.1:18302/private', stop: async () => {} }
+    }
+    const f = fixture({ timeoutMs: 80, startProxyTransport: startProxyTransport as never })
+    const pending = f.start({ proxyUrl: 'http://127.0.0.1:7890' })
+    await f.spawned()
+    // The proven line sits 8000 bytes into a window that has rolled over once, so
+    // the slice start goes negative and an unclamped start would count back from
+    // the end and skip it. The clamp has to widen to the whole window instead.
+    const filler = 'INF Retrying connection in up to 32s connIndex=0 event=0 ip=127.0.0.1\n'.repeat(220)
+    f.child.stderr.write(`${filler.slice(0, 8_000)}ERR Unable to establish connection with Cloudflare edge error="TLS handshake with edge error: EOF" connIndex=0 event=0 ip=127.0.0.1\n${filler.slice(0, 15_868)}`)
+    await expect(pending).rejects.toMatchObject({ code: 'proxy_tls' })
+  })
+
+  it('never reports proxy_tls without a configured proxy', async () => {
+    const f = fixture({ timeoutMs: 35 })
+    const pending = f.start({})
+    await f.spawned()
+    f.child.stderr.write('ERR Unable to establish connection with Cloudflare edge error="TLS handshake with edge error: EOF" connIndex=0 event=0 ip=127.0.0.1\n')
+    await expect(pending).rejects.toMatchObject({ code: 'network' })
+  })
+
+  it('does not let an edge TLS line override a refused tunnel token', async () => {
+    const startProxyTransport = async (_url: string, opts: { onDiagnostic?: (event: Record<string, unknown>) => void }) => {
+      opts.onDiagnostic?.({ stage: 'proxy_connect', outcome: 'succeeded', details: { targetHost: 'region1.v2.argotunnel.com', targetPort: 7844 } })
+      return { edgeAddresses: ['127.0.0.1:18301'], quickServiceUrl: 'http://127.0.0.1:18302/private', stop: async () => {} }
+    }
+    const f = fixture({ timeoutMs: 35, startProxyTransport: startProxyTransport as never })
+    const pending = f.start({ mode: 'named', token: 'fake-tunnel-token-never-used', proxyUrl: 'http://127.0.0.1:7890' })
+    await f.spawned()
+    f.child.stderr.write('ERR provided tunnel token is not valid\n')
+    f.child.stderr.write('ERR Unable to establish connection with Cloudflare edge error="TLS handshake with edge error: EOF" connIndex=0 event=0 ip=127.0.0.1\n')
+    // The exit path reports the strongest diagnosis; the token the user must
+    // re-copy outranks a proxy sniffing hint the edge TLS line would otherwise add.
+    f.child.emit('exit', 23, null)
+    await expect(pending).rejects.toMatchObject({ code: 'token' })
+  })
+
   it('records an early connector exit with its exit status and underlying log reason', async () => {
     const events: unknown[] = []
     const f = fixture()
@@ -293,7 +454,7 @@ describe('named tunnels and proxy routing', () => {
     await f.spawned()
     f.child.stderr.write('https://abc.trycloudflare.com\nRegistered tunnel connection\n')
     const tunnel = await pending
-    expect(startProxyTransport).toHaveBeenCalledWith('http://127.0.0.1:7890', { signal: f.controller.signal })
+    expect(startProxyTransport).toHaveBeenCalledWith('http://127.0.0.1:7890', { signal: f.controller.signal, onDiagnostic: expect.any(Function) })
     const [, args] = f.spawnFn.mock.calls[0] as unknown as [string, string[]]
     expect(args[args.indexOf('--protocol') + 1]).toBe('http2')
     expect(args).toContain('--no-prechecks')

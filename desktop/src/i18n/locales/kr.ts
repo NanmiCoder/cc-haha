@@ -817,6 +817,7 @@ export const kr: Record<TranslationKey, string> = {
   "publicAccess.checking": "휴대폰 접근 확인 중…",
   "publicAccess.runtimeError": "연결 구성 요소를 사용할 수 없습니다. 다시 시도하거나 데스크톱 앱을 업데이트 또는 재설치하세요.",
   "publicAccess.proxyError": "프록시를 통해 연결하지 못했습니다. 설정 → 일반의 네트워크 프록시를 확인한 후 다시 시도하세요.",
+  "publicAccess.proxyTlsError": "프록시 연결은 되었지만 Cloudflare 엣지와의 TLS 핸드셰이크에 실패했습니다. 보통 프록시가 TLS 스니핑으로 도메인 기준 대상을 재작성하기 때문입니다(예: v2rayN/xray sniffing, Clash sniffer). 스니핑을 routeOnly(또는 끄기)로 설정하고 *.argotunnel.com:7844를 직접 연결한 뒤 다시 시도하세요.",
   "publicAccess.tokenRejectedError": "Cloudflare가 이 Tunnel Token을 거부했습니다. 다른 터널의 Token이거나, 교체되었거나, 터널이 삭제되었을 수 있습니다. Cloudflare에서 터널을 열고 Add a replica에서 새 명령어를 복사해 위에 붙여 넣은 뒤 다시 켜세요.",
   "publicAccess.routeMissingError": "이 터널에는 아직 {service}(으)로 보내는 경로가 없습니다. Cloudflare에서 Published application을 추가하거나 기존 경로의 Service URL을 {service}(으)로 변경하세요.",
   "publicAccess.proxyHint": "Cloudflare 연결은 설정 → 일반에 저장된 네트워크 프록시를 사용합니다. 변경 후 연결을 다시 켜세요. 휴대폰 네트워크에서도 공개 주소에 접근할 수 있어야 합니다.",

@@ -815,6 +815,7 @@ export const jp: Record<TranslationKey, string> = {
   "publicAccess.checking": "スマートフォンのアクセスを確認中…",
   "publicAccess.runtimeError": "接続コンポーネントを利用できません。再試行するか、デスクトップアプリを更新・再インストールしてください。",
   "publicAccess.proxyError": "プロキシ経由で接続できませんでした。「設定 → 一般」のネットワークプロキシを確認して再試行してください。",
+  "publicAccess.proxyTlsError": "プロキシ自体は接続できましたが、Cloudflare エッジへの TLS ハンドシェイクに失敗しました。多くの場合、プロキシが TLS スニッフィングを行いドメインで遷移先を書き換えていることが原因です（例: v2rayN/xray の sniffing、Clash の sniffer）。スニッフィングを routeOnly（または無効）にし、*.argotunnel.com:7844 を直結させてから再試行してください。",
   "publicAccess.tokenRejectedError": "Cloudflare がこの Tunnel Token を拒否しました。別のトンネルのもの、ローテーション済み、またはトンネルが削除された可能性があります。Cloudflare でトンネルを開き、Add a replica から新しいコマンドをコピーして上に貼り付け、もう一度有効にしてください。",
   "publicAccess.routeMissingError": "このトンネルには、まだ {service} に転送するルートがありません。Cloudflare で Published application を追加するか、既存ルートの Service URL を {service} に変更してください。",
   "publicAccess.proxyHint": "Cloudflare 接続は「設定 → 一般」に保存されたネットワークプロキシを使用します。変更後は接続を再開してください。スマートフォンからも公開アドレスに接続できる必要があります。",

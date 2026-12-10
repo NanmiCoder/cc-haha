@@ -504,8 +504,11 @@ export type DesktopPublicAccessConfiguration = {
 export type DesktopPublicAccessStatus = Omit<DesktopPublicAccessConfiguration, 'tunnelToken'> & {
   state: 'unconfigured' | 'disabled' | 'connecting' | 'online' | 'reconnecting' | 'failed'
   publicUrl: string | null
-  /** `token`: Cloudflare refused the saved credential. `route`: while waiting, the tunnel's pushed routes send no hostname to the local gateway. */
-  error: 'network' | 'configuration' | 'stop' | 'runtime' | 'proxy' | 'token' | 'route' | null
+  /**
+   * `token`: Cloudflare refused the saved credential. `route`: while waiting, the tunnel's pushed routes send no hostname to the local gateway.
+   * `proxy_tls`: CONNECT succeeded but the edge TLS handshake failed, which a proxy's TLS sniffing / domain rewrite causes.
+   */
+  error: 'network' | 'configuration' | 'stop' | 'runtime' | 'proxy' | 'proxy_tls' | 'token' | 'route' | null
   tokenSet: boolean
   /** The tunnel UUID inside the saved token, which is also visible in the Cloudflare dashboard. */
   tunnelId: string | null
@@ -758,7 +761,7 @@ export type DesktopHostTunnelStatus = {
   targetPort: number | null
   keepAwake: boolean
   error: string | null
-  errorCode: 'runtime' | 'network' | 'configuration' | 'proxy' | 'token' | 'route' | null
+  errorCode: 'runtime' | 'network' | 'configuration' | 'proxy' | 'proxy_tls' | 'token' | 'route' | null
 }
 
 export type DesktopHost = {

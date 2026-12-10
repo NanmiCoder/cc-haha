@@ -202,7 +202,7 @@ export function PublicAccessSettings() {
   }
   const savedServiceUrl = `http://127.0.0.1:${status?.localPort ?? DEFAULT_PUBLIC_ACCESS_PORT}`
   const errorLabels = {
-    network: t('publicAccess.networkError'), configuration: t('publicAccess.customConfigurationError'), stop: t('publicAccess.stopError'), runtime: t('publicAccess.runtimeError'), proxy: t('publicAccess.proxyError'),
+    network: t('publicAccess.networkError'), configuration: t('publicAccess.customConfigurationError'), stop: t('publicAccess.stopError'), runtime: t('publicAccess.runtimeError'), proxy: t('publicAccess.proxyError'), proxy_tls: t('publicAccess.proxyTlsError'),
     token: t('publicAccess.tokenRejectedError'),
     route: t('publicAccess.routeMissingError', { service: savedServiceUrl }),
   }
