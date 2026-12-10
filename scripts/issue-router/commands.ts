@@ -106,3 +106,56 @@ export const commandSchema = z.discriminatedUnion('command', [
 
 export type Command = z.infer<typeof commandSchema>
 export type Token = { run_id: string; owner: string; generation: number }
+
+export type CommandDescriptor = {
+  name: string
+  required: string[]
+  optional: string[]
+}
+
+export function listCommandDescriptors(): CommandDescriptor[] {
+  return commandSchema.options.map((option) => {
+    const shape = option.shape as Record<string, z.ZodType>
+    const commandField = shape.command as unknown as { value?: string; _zod?: { def?: { values?: string[] } } }
+    const name = commandField.value ?? commandField._zod?.def?.values?.[0] ?? ''
+    const required: string[] = []
+    const optional: string[] = []
+    for (const [field, schema] of Object.entries(shape)) {
+      if (field === 'command') continue
+      if (schema.isOptional()) optional.push(field)
+      else required.push(field)
+    }
+    return { name, required, optional }
+  })
+}
+
+export function formatCommandHelp(commandName?: string): string | null {
+  const descriptors = listCommandDescriptors()
+  if (commandName) {
+    const found = descriptors.find((item) => item.name === commandName)
+    if (!found) return null
+    const lines = [
+      `Usage: bun run issue-router ${found.name} [--cwd PATH] [--input JSON_FILE|-]`,
+      `Required fields: ${found.required.length > 0 ? found.required.join(', ') : '(none)'}`,
+      `Optional fields: ${found.optional.length > 0 ? found.optional.join(', ') : '(none)'}`,
+      'Output: single-line JSON {"ok":true,"result":...} or {"ok":false,"error":{"code","message"}}',
+      'Workflow contract: .agents/workflows/issue-router.md',
+    ]
+    return `${lines.join('\n')}\n`
+  }
+
+  const lines = [
+    'Usage: bun run issue-router COMMAND [--cwd PATH] [--input JSON_FILE|-]',
+    '       bun run issue-router --help | help [COMMAND] | COMMAND --help',
+    '',
+    'Commands (derived from scripts/issue-router/commands.ts; ? = optional):',
+    ...descriptors.map((item) => {
+      const fields = [...item.required, ...item.optional.map((field) => `${field}?`)]
+      return `  ${item.name.padEnd(24)}${fields.length > 0 ? fields.join(', ') : '(no input fields)'}`
+    }),
+    '',
+    'Output: single-line JSON {"ok":true,"result":...} or {"ok":false,"error":{"code","message"}}',
+    'Workflow & external-adapter contract: .agents/workflows/issue-router.md',
+  ]
+  return `${lines.join('\n')}\n`
+}

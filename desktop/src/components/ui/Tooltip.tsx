@@ -1,4 +1,4 @@
-import { cloneElement, useCallback, useId, useRef, useState, type ReactElement, type ReactNode } from 'react'
+import { cloneElement, useCallback, useEffect, useId, useRef, useState, type ReactElement, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 
 import { useAnchoredPosition, type AnchoredPlacement } from '@/hooks/useAnchoredPosition'
@@ -56,6 +56,19 @@ export function Tooltip({
     placement,
     offset: 6,
   })
+
+  // A trigger that does not forward its ref leaves anchorRef null, so the
+  // tooltip silently parks at 0,0 instead of anchoring to the control.
+  useEffect(() => {
+    if (!import.meta.env.DEV) return
+    if (open && !anchorRef.current) {
+      console.warn(
+        '[Tooltip] The trigger did not forward its ref. If it is a custom component, '
+        + 'wrap it in forwardRef and spread the remaining props onto its DOM node — '
+        + 'otherwise this tooltip cannot be anchored.',
+      )
+    }
+  }, [open])
 
   const cancelTimer = useCallback(() => {
     if (timerRef.current !== null) {

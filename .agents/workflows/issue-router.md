@@ -31,7 +31,7 @@ CLI 解析 NUL porcelain 并验证共享 Git 目录身份，将唯一状态根�
 
 ## 可执行 CLI 与适配契约
 
-需要 packageManager 指定的 Bun（当前 1.4.3）及 frozen install。可从任意目录调用工具所在 checkout 的绝对脚本路径，同时用 `--cwd` 指定这个仓库的任意工作区。`bun run issue-router COMMAND` 是在已包含本工具的 checkout 内的简写。请求是 `--input FILE` 或 `--input -` 的 JSON 对象；无请求字段的命令可省略 input。标准输出只有一行 `{ "ok": true, "result": ... }` 或 `{ "ok": false, "error": { "code", "message" } }`，失败退出码 1。严格输入 schema 在 [commands.ts](../../scripts/issue-router/commands.ts)；未知字段会报错。
+需要 packageManager 指定的 Bun（当前 1.4.3）及 frozen install。可从任意目录调用工具所在 checkout 的绝对脚本路径，同时用 `--cwd` 指定这个仓库的任意工作区。`bun run issue-router COMMAND` 是在已包含本工具的 checkout 内的简写；运行 `bun run issue-router --help` 或 `bun run issue-router <COMMAND> --help` 可直接查看与 [commands.ts](../../scripts/issue-router/commands.ts) 实时同步的全部命令及必填/可选字段。请求是 `--input FILE` 或 `--input -` 的 JSON 对象；无请求字段的命令可省略 input。标准输出只有一行 `{ "ok": true, "result": ... }` 或 `{ "ok": false, "error": { "code", "message" } }`，失败退出码 1；未知字段会报错。
 
 先运行 `locate`，人工核对 primary/commonDir/database。首次初始化是有意创建一个新的管家；缺库恢复时不能运行 init。主工作区尚无 tracked ignore 时，显式运行 `install-exclude`，它保留 common Git info/exclude 原有内容、幂等追加 `/.issue-router/`，不改主工作区源码。init 会再次检查整个目录被忽略。例：
 
@@ -62,7 +62,7 @@ bun run issue-router enqueue --input - <<'JSON'
 JSON
 ```
 
-上例候选只是输入形状示例，正式 baseline 必须提交已完整读取的所有候选。启用后的每轮两小时扫描处理全部符合创建边界和其他派单条件的 issue；发现五个就可领取五个，不设在办总数上限。同模块也可并行，每个 issue 使用独立会话和 worktree；modules 保留为影响范围记录，业务交叉在集成和审查时核对。`cover` 输入 number/covered_by/reference，记录有复现证据支持的重复覆盖；相似标题不足以判重。
+上例候选只是输入形状示例，正式 baseline 必须提交已完整读取的所有候选。启用后的每轮两小时扫描处理全部符合创建边界和其他派单条件的 issue；发现五个就可领取五个，不设在办总数上限。同模块也可并行，每个 issue 使用独立会话和 worktree；modules 保留为影响范围记录，业务交叉在集成和审查时核对。已有外部补丁或关联 PR 时优先评审与验证，不另起重复实现。`cover` 输入 number/covered_by/reference，记录有复现证据支持的重复覆盖；相似标题不足以判重。
 
 claim 前适配器按 issue、稳定分支、PR 和历史标记搜索所有相关会话/PR，记录完整结果；discovery.observed_at 取本次真实查询时间，需在 15 分钟内。owner 是本轮协调持有者的稳定不透明 ID。claim 返回 run 和 action；后续所有 run 操作传同一组 `run_id` / `owner` / `generation`（下称 token）。不能把整个返回对象原样作为请求。
 
@@ -122,7 +122,7 @@ bun run issue-router recovery-confirm --input /path/to/recovery-audit.json
 
 backup 使用 SQLite VACUUM INTO 生成一致快照，返回主目录 .issue-router/backups/ 下唯一文件，包括已提交 WAL 数据。migrate 显式把 v1/v2/v3 升级到 v4，先自动备份；版本未知、身份错误或损坏会停派。v4 为既有 issue 增加未知的 created_at，删除旧 slot/module 开发锁，保留所有 issue、owner/代次/发送状态以及 main-merge、desktop-smoke 资源；随后显式 configure 并通过 observe 补齐真实创建时间，无需重新 baseline。旧动作结果仍需先对账，v1/v2 的当前材料在原会话上重新确认一次 revision 交付；不会自动重建会话。两者都不重开任务。恢复请求形状是 `{"backup":"备份绝对路径","clients_stopped":true}`。先停所有客户端、核对数据库与会话/PR，将原 state.sqlite3、-wal、-shm 一起保留到隔离位置；restore 只允许不存在的目标，原子发布已验证快照。不能删除旧库当作重新 init。
 
-恢复后的库有 recovery_required 屏障，只能 status/backup/migrate；核对所有会话、分支、PR、in-flight 操作和资源后，提交 `{"clients_stopped":true,"reference":"完整恢复核对记录"}` 给 recovery-confirm，再逐一 reconcile 已知结果。所有 owner/generation/unknown 状态保留。SQLite 快照之后发生的外部动作必须从原始工具结果/会话标记/PR 补齐，未核实前不能恢复派单。定位登记丢失时从已核实的主目录恢复 common Git metadata；不要从 linked worktree 猜路径。
+恢复后的库有 recovery_required 屏障，只能 status/backup/migrate；核对所有会话、分支、PR、in-flight 操作和资源后，提交 `{"clients_stopped":true,"reference":"完整恢复核对记录"}` 给 recovery-confirm，再逐一 reconcile 已知结果。所有 owner/generation/unknown 状态保留。SQLite 快照之后发生的外部动作必须从原始工具结果/会话标记/PR 补齐，未核实前不能恢复派单。定位登记丢失时从已核实的主目录恢复 common Git metadata；不要从 linked worktree 猜路径。报告可导出供人阅读，但不反向覆盖权威状态；执行者不直接绕过协调入口改库。
 
 确定性测试只在临时 Git 仓库/隔离 HOME、mock GitHub/会话输入下运行，不读真实 ~/.claude/providers，不消费 live quota。CLI 和进程争抢测试覆盖真实入口，不涉及桌面 UI；首次真实 issue pilot 是另一个验收层，不能把 mock 通过写成 live 会话/PR 已验收。
 
@@ -137,30 +137,6 @@ backup 使用 SQLite VACUUM INTO 生成一致快照，返回主目录 .issue-rou
 调度核心只依赖这些能力：读取问题与代码版本、创建/查找/读取/继续执行会话、建立独立 worktree、获取验证证据、查询 PR/CI 与带版本条件的合并。客户端负责适配其会话工具；数据库中的会话引用包含 client、host 和 opaque session_id，不能把某一客户端的 threadId 当作所有 Agent 都能使用的 ID。
 
 换客户端时，新管家先读取共享状态并对账。不能访问原客户端的执行会话时，不把它判定为已停止；先核对原执行者、worktree、分支与 PR，确认不会继续写入后，再交接或替换 owner。新旧 Agent 不能同时拥有同一任务。
-
-## 去重、并发与恢复
-
-建议以 SQLite 为权威状态，至少记录：
-
-- issues：稳定 repository_id 与 issue number、真实创建时间、类别、当前状态、材料指纹、已投递指纹、重复覆盖关系。
-- runs：run_id、owner 与递增代次、client/host/session 引用、worktree、分支、PR、base/head、审查与 CI 版本、最后活动、阻塞和下一步。
-- inbox/outbox：已观察事件、待派单/续单动作、唯一 action_key、发送状态和真实结果。
-- resources：一个桌面冒烟名额、一个 main 合并名额；不同 issue 的在办数量与模块并发不设上限。
-- events/meta：状态历史、证据位置、扫描游标、仓库身份、配置与 schema 版本。
-
-核心约束是同一个 issue 最多一个 active run；历史任务可以保留。建议用唯一部分索引约束 active=1 的 repository_id/issue_number。等待审查、CI 和合并仍保留唯一 owner，不能因为执行会话已结束就重新开任务。
-
-抢占使用短写事务，将创建时间资格、issue 状态和唯一 owner 一起检查并落盘；只有抢占成功的动作可以创建会话。事务不能跨网络请求、模型推理或执行者长任务。同模块允许独立会话与 worktree 并行，业务兼容性仍须通过最新 main 的集成、验证与审查确认；main 合并始终串行。
-
-扫描按更新时间增量查询，包含新建、重开、补充材料与关闭状态，排除 API 中的 PR，读完分页。候选事件与扫描游标一起提交，再消费队列；失败不推进游标。查询保留重叠窗口，并周期性对账 open issue。首次先建立历史基线；之后每轮处理全部符合固定创建边界的候选，早于边界的历史 issue 即使最近更新也不新派单。
-
-派单前检查本地台账、已有会话和关联 PR。材料未变则不重新分析；新材料只续发给原执行者。相似标题只是重复线索，按错误签名、复现、版本和验收确认覆盖关系后，记录 covered_by，不另派实现。已有补丁或 PR 优先评审、验证。
-
-外部操作前先将 pending 动作抢占并提交为 sending；只有成功转换的持有者调用外部工具。创建标记同时写入会话标题前部与初始任务。结果未知时按标记对账，不能盲目重试。临时创建 ID 不能冒充可查询的真实会话 ID。
-
-租约过期只触发核查，不能自动释放 owner 和共享资源。迟到结果按 owner/代次条件更新，不能覆盖新 owner。若客户端无法按唯一标记确认建聊结果，保留“创建结果未知”，宁可等待也不再开一个。跨外部服务不能仅靠本地 SQLite 宣称严格 exactly-once。
-
-数据库缺失、损坏、身份不符或不可读时停止新派单，使用一致性备份与会话/PR 对账恢复，不新建空库后重做所有任务。迁移要有版本、备份和旧 fixture 回归。报告可导出供人阅读，但不反向覆盖权威状态。执行者不直接绕过协调入口改库；任何客户端接管管家角色也使用同一事务规则。
 
 ## 实施与验证
 
