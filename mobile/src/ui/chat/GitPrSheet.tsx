@@ -95,18 +95,20 @@ async function copyText(value: string): Promise<boolean> {
 export function GitPrBadge({
   status,
   worktree = null,
+  scope,
   onPress,
   compact,
 }: {
   status?: SessionGitPrStatus | null
   worktree?: SessionWorktreeInfo | null
+  scope?: 'session' | 'project'
   onPress?: () => void
   compact?: boolean
 }) {
   const { Pressable, View } = ReactNative
   const colors = Kit.useColors()
   const isWorktree = Boolean(worktree)
-  const badge = formatGitPrBadge(status, { isWorktree })
+  const badge = formatGitPrBadge(status, { isWorktree, scope })
   if (!badge && !worktree) return null
 
   const palette = badge ? toneColors(colors, badge.tone) : toneColors(colors, 'neutral')

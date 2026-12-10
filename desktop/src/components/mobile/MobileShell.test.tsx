@@ -1000,4 +1000,65 @@ describe('MobileShell', () => {
     const sheet = screen.getByTestId('mobile-git-pr-sheet')
     expect(within(sheet).getByTestId('mobile-git-pr-sheet-worktree')).toHaveTextContent('desktop-main-65a5d856')
   })
+
+  it('deduplicates shared main-workspace PR/CI pills across non-worktree rows in MobileSessionList', async () => {
+    seed()
+    const makeSharedPrStatus = (sessionId: string, updatedAt: number): SessionGitPrStatus => ({
+      sessionId,
+      workDir: '/work/cc-haha',
+      isGitRepo: true,
+      branch: 'release/v0.9.5',
+      defaultBranch: 'main',
+      isDefaultBranch: false,
+      isDetachedHead: false,
+      headSha: 'abc1234',
+      dirtyFiles: 0,
+      ahead: 0,
+      behind: 0,
+      mergedLocally: false,
+      repoFullName: 'example/repo',
+      state: 'pr_open_pending',
+      updatedAt,
+      ghAvailable: true,
+      pr: {
+        number: 2166,
+        url: 'https://github.com/example/repo/pull/2166',
+        title: 'release: v0.9.5',
+        state: 'open',
+        isDraft: false,
+        baseBranch: 'main',
+        headBranch: 'release/v0.9.5',
+        headSha: 'abc1234',
+        mergeable: 'MERGEABLE',
+        mergeStateStatus: 'BLOCKED',
+        reviewDecision: null,
+        canMerge: false,
+        ciStatus: 'pending',
+        checksSummary: { total: 20, passed: 5, failed: 0, pending: 15, failedNames: [] },
+        checks: [],
+        mergedAt: null,
+      },
+    })
+
+    const existing = useSessionStore.getState().sessions
+    const baseSession = existing.find((s) => s.id === 's-login')!
+    useSessionStore.setState({
+      sessions: [
+        { ...baseSession, id: 's-main-new', title: 'Release newest', projectRoot: '/work/cc-haha', workDir: '/work/cc-haha', modifiedAt: '2026-05-15T12:00:00.000Z' },
+        { ...baseSession, id: 's-main-old', title: 'Old main session', projectRoot: '/work/cc-haha', workDir: '/work/cc-haha', modifiedAt: '2026-05-15T10:00:00.000Z' },
+      ],
+    })
+    mocks.getGitPrStatuses.mockResolvedValue({
+      statuses: {
+        's-main-new': makeSharedPrStatus('s-main-new', 2_000),
+        's-main-old': makeSharedPrStatus('s-main-old', 1_000),
+      },
+    })
+
+    renderShell()
+
+    const pills = await screen.findAllByTestId('mobile-git-pr-pill')
+    expect(pills).toHaveLength(1)
+    expect(pills[0]).toHaveTextContent('#2166')
+  })
 })

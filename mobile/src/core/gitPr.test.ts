@@ -18,7 +18,10 @@ import {
   formatGitPrBadge,
   getSessionWorktreeInfo,
   isWorktreeSession,
+  normalizeGitPrWorkDirKey,
+  resolveProjectMainGitPrStatus,
   sanitizeExternalHttpUrl,
+  selectSessionGitPrStatusesForFlatList,
   type GitPrPullRequestInfo,
   type SessionGitPrStatus,
 } from './gitPr'
@@ -457,9 +460,12 @@ test('useGitPrStatuses & useSessionGitPrStatus isolate host cache and force-refr
       },
     }))
     const calls = []
+    let clock = 1_000
     mock.module(${JSON.stringify(import.meta.resolve('./gitPr'))}, () => ({
+      normalizeGitPrWorkDirKey: (p) => (p ? p.trim().replace(/\\\\/g, '/').replace(/\\/+$/, '') : ''),
       fetchGitPrStatuses: async (client, sessionIds, opts) => {
         calls.push({ host: client.host.id, sessionIds, force: Boolean(opts?.force) })
+        const ts = ++clock
         return Object.fromEntries(
           sessionIds.map(id => [id, {
             sessionId: id,
@@ -477,7 +483,7 @@ test('useGitPrStatuses & useSessionGitPrStatus isolate host cache and force-refr
             repoFullName: null,
             state: 'branch_local',
             pr: null,
-            updatedAt: Date.now(),
+            updatedAt: ts,
             ghAvailable: true,
           }])
         )
@@ -517,9 +523,12 @@ test('useGitPrStatuses & useSessionGitPrStatus isolate host cache and force-refr
     assert.equal(sessionResult.status.branch, 'host-a-s1')
     assert.equal(calls.some(c => c.force), false, 'initial mount must not force-refresh')
 
-    // Changing refreshTrigger triggers a { force: true } refresh for the session.
+    // Changing refreshTrigger triggers a { force: true } refresh for the session,
+    // and propagates the fresher checkout snapshot to sibling cached sessions in the same workDir.
     await act(() => setState(prev => ({ ...prev, trigger: 1 })))
     assert.equal(sessionResult.status.branch, 'host-a-s1-forced')
+    assert.equal(listResult.statuses.s2.branch, 'host-a-s1-forced')
+    assert.equal(listResult.statuses.s2.sessionId, 's2')
     assert.equal(calls.at(-1).force, true)
 
     // Switching hosts clears prior host statuses immediately and fetches for the new host.
@@ -726,3 +735,91 @@ test('GitPrBadge and GitPrSheet validate PR URLs and dispatch contextual quick p
     removeTestSandbox(sandboxHome, 'git pr sheet')
   }
 }, 15000)
+
+describe('project main-workspace resolution and flat-list deduplication', () => {
+  test('suppresses 可归档 detail for project-scoped merged PR badges', () => {
+    const merged: SessionGitPrStatus = {
+      sessionId: 's1',
+      workDir: '/repo',
+      isGitRepo: true,
+      branch: 'release/v0.9.5',
+      defaultBranch: 'main',
+      isDefaultBranch: false,
+      isDetachedHead: false,
+      headSha: 'abc',
+      dirtyFiles: 0,
+      ahead: 0,
+      behind: 0,
+      mergedLocally: false,
+      repoFullName: 'acme/repo',
+      state: 'pr_merged',
+      pr: makePr({ number: 2166, state: 'merged', ciStatus: 'none' }),
+      updatedAt: 100,
+      ghAvailable: true,
+    }
+
+    expect(formatGitPrBadge(merged)?.detail).toBe('可归档')
+    expect(formatGitPrBadge(merged, { scope: 'project' })?.detail).toBeNull()
+  })
+
+  test('hoists one project main-workspace status and deduplicates flat lists by shared workDir', () => {
+    const sessions = [
+      { id: 'main-old', workDir: '/repo', projectRoot: '/repo', modifiedAt: '2026-12-09T08:00:00Z' },
+      { id: 'main-new', workDir: '/repo/', projectRoot: '/repo', modifiedAt: '2026-12-09T10:00:00Z' },
+      {
+        id: 'wt-1',
+        workDir: '/repo/.claude/worktrees/desktop-main-111',
+        projectRoot: '/repo',
+        modifiedAt: '2026-12-09T09:00:00Z',
+      },
+    ]
+    const makeMain = (sessionId: string, updatedAt: number): SessionGitPrStatus => ({
+      sessionId,
+      workDir: '/repo',
+      isGitRepo: true,
+      branch: 'release/v0.9.5',
+      defaultBranch: 'main',
+      isDefaultBranch: false,
+      isDetachedHead: false,
+      headSha: 'abc',
+      dirtyFiles: 0,
+      ahead: 0,
+      behind: 0,
+      mergedLocally: false,
+      repoFullName: 'acme/repo',
+      state: 'pr_open_pending',
+      pr: makePr({
+        number: 2166,
+        ciStatus: 'pending',
+        checksSummary: { total: 20, passed: 5, failed: 0, pending: 15, failedNames: [] },
+      }),
+      updatedAt,
+      ghAvailable: true,
+    })
+    const statuses: Record<string, SessionGitPrStatus> = {
+      'main-old': makeMain('main-old', 2_000),
+      'main-new': makeMain('main-new', 1_000),
+      'wt-1': {
+        ...makeMain('wt-1', 1_500),
+        workDir: '/repo/.claude/worktrees/desktop-main-111',
+        branch: 'main',
+        isDefaultBranch: true,
+        state: 'default_clean',
+        pr: null,
+      },
+    }
+
+    const projectMain = resolveProjectMainGitPrStatus(sessions, statuses, { projectWorkDir: '/repo' })
+    expect(projectMain?.targetSession.id).toBe('main-new')
+    expect(projectMain?.status.updatedAt).toBe(2_000)
+
+    const flat = selectSessionGitPrStatusesForFlatList(sessions, statuses)
+    expect(Object.keys(flat).sort()).toEqual(['main-new', 'wt-1'])
+    expect(flat['main-new']?.updatedAt).toBe(2_000)
+
+    const excluded = selectSessionGitPrStatusesForFlatList(sessions, statuses, {
+      excludedWorkDirKeys: new Set([normalizeGitPrWorkDirKey('/repo')]),
+    })
+    expect(Object.keys(excluded)).toEqual(['wt-1'])
+  })
+})

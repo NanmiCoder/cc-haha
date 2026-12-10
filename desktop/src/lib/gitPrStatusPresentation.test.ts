@@ -6,6 +6,9 @@ import {
   buildFixCiPrompt,
   buildResolveConflictPrompt,
   formatGitPrPillPresentation,
+  normalizeGitPrWorkDirKey,
+  resolveProjectMainGitPrStatus,
+  selectSessionGitPrStatusesForFlatList,
   shouldShowGitPrPill,
 } from './gitPrStatusPresentation'
 
@@ -352,5 +355,130 @@ describe('gitPrStatusPresentation', () => {
     expect(buildAddressReviewPrompt(reviewStatus, t)).toBe(
       'Address review #88 (https://github.com/org/repo/pull/88)',
     )
+  })
+
+  it('suppresses per-session cleanUpHint when formatting at project scope', () => {
+    const merged = makeBase({
+      state: 'pr_merged',
+      dirtyFiles: 0,
+      pr: {
+        number: 2166,
+        url: 'https://github.com/org/repo/pull/2166',
+        title: 'release: v0.9.5',
+        state: 'merged',
+        isDraft: false,
+        baseBranch: 'main',
+        headBranch: 'release/v0.9.5',
+        headSha: 'abc',
+        mergeable: null,
+        mergeStateStatus: null,
+        reviewDecision: null,
+        canMerge: false,
+        ciStatus: 'none',
+        checks: [],
+        checksSummary: { total: 0, passed: 0, failed: 0, pending: 0, failedNames: [] },
+        mergedAt: '2026-12-09T00:00:00Z',
+      },
+    })
+
+    expect(formatGitPrPillPresentation(merged, t)?.secondaryText).toBe('Clean')
+    expect(formatGitPrPillPresentation(merged, t, { scope: 'project' })?.secondaryText).toBeNull()
+  })
+
+  it('resolves one project-level main-workspace status while ignoring worktrees and preferring fresher checkout snapshots', () => {
+    const sessions = [
+      { id: 's-old', workDir: '/repo', projectRoot: '/repo', modifiedAt: '2026-12-09T08:00:00Z' },
+      { id: 's-new', workDir: '/repo', projectRoot: '/repo', modifiedAt: '2026-12-09T10:00:00Z' },
+      {
+        id: 's-wt',
+        workDir: '/repo/.claude/worktrees/desktop-main-111',
+        projectRoot: '/repo',
+        modifiedAt: '2026-12-09T11:00:00Z',
+      },
+    ]
+    const statuses: Record<string, SessionGitPrStatus> = {
+      's-old': makeBase({ sessionId: 's-old', workDir: '/repo', branch: 'release/v0.9.5', updatedAt: 2_000 }),
+      's-new': makeBase({ sessionId: 's-new', workDir: '/repo', branch: 'release/v0.9.5', updatedAt: 1_000 }),
+      's-wt': makeBase({
+        sessionId: 's-wt',
+        workDir: '/repo/.claude/worktrees/desktop-main-111',
+        branch: 'feat/wt-only',
+        updatedAt: 5_000,
+      }),
+    }
+
+    const resolved = resolveProjectMainGitPrStatus(sessions, statuses, {
+      projectWorkDir: '/repo',
+      activeSessionId: 's-old',
+    })
+    expect(resolved?.targetSession.id).toBe('s-old')
+    expect(resolved?.status.branch).toBe('release/v0.9.5')
+    expect(resolved?.status.updatedAt).toBe(2_000)
+
+    // Without activeSessionId, targetSession falls back to the newest main-workspace session
+    // while still picking the freshest status snapshot (updatedAt: 2_000 from s-old).
+    const newestTarget = resolveProjectMainGitPrStatus(sessions, statuses, {
+      projectWorkDir: '/repo',
+    })
+    expect(newestTarget?.targetSession.id).toBe('s-new')
+    expect(newestTarget?.status.updatedAt).toBe(2_000)
+
+    // Default clean main checkout yields null (no extra project bar).
+    const cleanOnly = resolveProjectMainGitPrStatus(sessions, {
+      's-new': makeBase({ sessionId: 's-new', workDir: '/repo', branch: 'main', isDefaultBranch: true, state: 'default_clean' }),
+      's-wt': statuses['s-wt']!,
+    })
+    expect(cleanOnly).toBeNull()
+  })
+
+  it('deduplicates shared-workDir non-worktree statuses in flat lists while keeping all worktrees', () => {
+    const sessions = [
+      { id: 'main-older', workDir: '/repo', projectRoot: '/repo', modifiedAt: '2026-12-09T08:00:00Z' },
+      { id: 'main-newer', workDir: '/repo/', projectRoot: '/repo', modifiedAt: '2026-12-09T10:00:00Z' },
+      {
+        id: 'wt-1',
+        workDir: '/repo/.claude/worktrees/desktop-main-111',
+        projectRoot: '/repo',
+        modifiedAt: '2026-12-09T09:00:00Z',
+      },
+      {
+        id: 'wt-2',
+        workDir: '/repo/.claude/worktrees/desktop-main-222',
+        projectRoot: '/repo',
+        modifiedAt: '2026-12-09T07:00:00Z',
+      },
+    ]
+    const statuses: Record<string, SessionGitPrStatus> = {
+      'main-older': makeBase({ sessionId: 'main-older', workDir: '/repo', branch: 'release/v0.9.5', updatedAt: 2_500 }),
+      'main-newer': makeBase({ sessionId: 'main-newer', workDir: '/repo/', branch: 'release/v0.9.5', updatedAt: 1_500 }),
+      'wt-1': makeBase({
+        sessionId: 'wt-1',
+        workDir: '/repo/.claude/worktrees/desktop-main-111',
+        branch: 'main',
+        isDefaultBranch: true,
+        state: 'default_clean',
+      }),
+      'wt-2': makeBase({
+        sessionId: 'wt-2',
+        workDir: '/repo/.claude/worktrees/desktop-main-222',
+        branch: 'feat/wt-2',
+      }),
+    }
+
+    const deduped = selectSessionGitPrStatusesForFlatList(sessions, statuses)
+    expect(Object.keys(deduped).sort()).toEqual(['main-newer', 'wt-1', 'wt-2'])
+    expect(deduped['main-newer']?.updatedAt).toBe(2_500)
+
+    // Running main-workspace session takes precedence over an idle newer one.
+    const withRunning = selectSessionGitPrStatusesForFlatList(sessions, statuses, {
+      runningSessionIds: new Set(['main-older']),
+    })
+    expect(Object.keys(withRunning).sort()).toEqual(['main-older', 'wt-1', 'wt-2'])
+
+    // WorkDir already covered by a visible project header is excluded for non-worktrees, not worktrees.
+    const excluded = selectSessionGitPrStatusesForFlatList(sessions, statuses, {
+      excludedWorkDirKeys: new Set([normalizeGitPrWorkDirKey('/repo')]),
+    })
+    expect(Object.keys(excluded).sort()).toEqual(['wt-1', 'wt-2'])
   })
 })

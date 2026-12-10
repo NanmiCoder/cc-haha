@@ -5276,6 +5276,232 @@ describe('Sidebar', () => {
       }
     })
 
+    it('hoists shared main-workspace PR/CI status once beneath the project header and keeps worktree pills on their rows', () => {
+      const worktreeDir = '/workspace/alpha/.claude/worktrees/desktop-main-abc'
+      const sMainNewest = makeSession('main-1', 'Release v0.9.5', '/workspace/alpha', '2026-05-15T12:00:00.000Z')
+      const sMainOlder = makeSession('main-2', 'Computer Use window', '/workspace/alpha', '2026-05-15T11:00:00.000Z')
+      const sMainOldest = makeSession('main-3', 'ADB build task', '/workspace/alpha', '2026-05-15T10:00:00.000Z')
+      const sWorktree = {
+        ...makeSession('wt-1', 'Worktree task', '/workspace/alpha', '2026-05-15T09:00:00.000Z'),
+        workDir: worktreeDir,
+      }
+
+      const makeMainPrStatus = (sessionId: string, passed: number, updatedAt: number) => ({
+        sessionId,
+        workDir: '/workspace/alpha',
+        isGitRepo: true,
+        branch: 'release/v0.9.5',
+        defaultBranch: 'main',
+        isDefaultBranch: false,
+        isDetachedHead: false,
+        headSha: 'abc123',
+        dirtyFiles: 0,
+        ahead: 0,
+        behind: 0,
+        mergedLocally: false,
+        repoFullName: 'NanmiCoder/cc-haha',
+        state: 'pr_open_pending' as const,
+        pr: {
+          number: 2166,
+          url: 'https://github.com/NanmiCoder/cc-haha/pull/2166',
+          title: 'release: v0.9.5',
+          state: 'open' as const,
+          isDraft: false,
+          baseBranch: 'main',
+          headBranch: 'release/v0.9.5',
+          headSha: 'abc123',
+          mergeable: 'MERGEABLE' as const,
+          mergeStateStatus: 'BLOCKED',
+          reviewDecision: null,
+          canMerge: false,
+          ciStatus: 'pending' as const,
+          checks: [],
+          checksSummary: { total: 20, passed, failed: 0, pending: 20 - passed, failedNames: [] },
+          mergedAt: null,
+        },
+        updatedAt,
+        ghAvailable: true,
+      })
+
+      useSessionStore.setState({
+        sessions: [sMainNewest, sMainOlder, sMainOldest, sWorktree],
+        pinnedSessionIds: ['main-2'],
+      })
+      useGitPrStatusStore.setState({
+        statusesBySessionId: {
+          'main-1': makeMainPrStatus('main-1', 5, 2_000),
+          'main-2': makeMainPrStatus('main-2', 5, 2_000),
+          'main-3': makeMainPrStatus('main-3', 4, 1_000),
+          'wt-1': {
+            sessionId: 'wt-1',
+            workDir: worktreeDir,
+            isGitRepo: true,
+            branch: 'main',
+            defaultBranch: 'main',
+            isDefaultBranch: true,
+            isDetachedHead: false,
+            headSha: 'def456',
+            dirtyFiles: 0,
+            ahead: 0,
+            behind: 0,
+            mergedLocally: false,
+            repoFullName: 'NanmiCoder/cc-haha',
+            state: 'default_clean',
+            pr: null,
+            updatedAt: 2_000,
+            ghAvailable: true,
+          },
+        },
+      })
+
+      try {
+        render(<Sidebar />)
+
+        // Project header shows a single hoisted PR/CI bar using the freshest snapshot (5/20).
+        const projectBar = screen.getByTestId('sidebar-project-git-pr-bar')
+        expect(within(projectBar).getByTestId('sidebar-git-pr-pill')).toHaveTextContent('#2166')
+        expect(within(projectBar).getByTestId('sidebar-git-pr-secondary')).toHaveTextContent('sidebar.gitPr.ciRunning')
+
+        // None of the three non-worktree session rows (including the pinned one) repeat #2166.
+        for (const id of ['main-1', 'main-2', 'main-3']) {
+          const row = document.querySelector(`[data-sidebar-session-id="${id}"]`) as HTMLElement
+          expect(row).toBeTruthy()
+          expect(within(row).queryByTestId('sidebar-git-pr-pill')).not.toBeInTheDocument()
+        }
+
+        // The isolated worktree row still renders its own worktree badge and branch pill.
+        const wtRow = document.querySelector('[data-sidebar-session-id="wt-1"]') as HTMLElement
+        expect(within(wtRow).getByTestId('sidebar-worktree-badge')).toHaveTextContent('worktree')
+        expect(within(wtRow).getByTestId('sidebar-git-pr-pill')).toHaveTextContent('main')
+
+        // Project-level popover uses the project title and never offers per-session archive.
+        fireEvent.click(within(projectBar).getByTestId('sidebar-git-pr-pill'))
+        const popover = screen.getByTestId('sidebar-git-pr-popover')
+        expect(popover).toHaveTextContent('alpha')
+        expect(within(popover).queryByRole('button', { name: 'sidebar.archiveSession' })).not.toBeInTheDocument()
+
+        // Collapsing the project still keeps the project-level PR/CI bar visible.
+        const projectHeader = document.querySelector('[data-sidebar-project-header]') as HTMLElement
+        fireEvent.click(projectHeader)
+        expect(screen.getByTestId('sidebar-project-git-pr-bar')).toBeInTheDocument()
+        expect(document.querySelector('[data-sidebar-session-id="main-1"]')).toBeNull()
+      } finally {
+        useGitPrStatusStore.getState().clearStatuses()
+      }
+    })
+
+    it('deduplicates shared main-workspace PR/CI pills to a single row in Task View', () => {
+      const base = new Date()
+      base.setHours(12, 0, 0, 0)
+      const sNewest = makeSession('task-main-1', 'Release cut', '/workspace/alpha', new Date(base.getTime()).toISOString())
+      const sOlder = makeSession('task-main-2', 'Unrelated task', '/workspace/alpha', new Date(base.getTime() - 60_000).toISOString())
+      const worktreeDir = '/workspace/alpha/.claude/worktrees/desktop-main-xyz'
+      const sWorktree = {
+        ...makeSession('task-wt-1', 'Isolated worktree', '/workspace/alpha', new Date(base.getTime() - 120_000).toISOString()),
+        workDir: worktreeDir,
+      }
+
+      const sharedPr = {
+        number: 2166,
+        url: 'https://github.com/NanmiCoder/cc-haha/pull/2166',
+        title: 'release: v0.9.5',
+        state: 'open' as const,
+        isDraft: false,
+        baseBranch: 'main',
+        headBranch: 'release/v0.9.5',
+        headSha: 'abc123',
+        mergeable: 'MERGEABLE' as const,
+        mergeStateStatus: 'BLOCKED',
+        reviewDecision: null,
+        canMerge: false,
+        ciStatus: 'pending' as const,
+        checks: [],
+        checksSummary: { total: 20, passed: 5, failed: 0, pending: 15, failedNames: [] },
+        mergedAt: null,
+      }
+
+      useSessionStore.setState({
+        sessions: [sNewest, sOlder, sWorktree],
+        recentSessionIds: new Set(['task-main-1', 'task-main-2', 'task-wt-1']),
+      })
+      useGitPrStatusStore.setState({
+        statusesBySessionId: {
+          'task-main-1': {
+            sessionId: 'task-main-1',
+            workDir: '/workspace/alpha',
+            isGitRepo: true,
+            branch: 'release/v0.9.5',
+            defaultBranch: 'main',
+            isDefaultBranch: false,
+            isDetachedHead: false,
+            headSha: 'abc123',
+            dirtyFiles: 0,
+            ahead: 0,
+            behind: 0,
+            mergedLocally: false,
+            repoFullName: 'NanmiCoder/cc-haha',
+            state: 'pr_open_pending',
+            pr: sharedPr,
+            updatedAt: 2_000,
+            ghAvailable: true,
+          },
+          'task-main-2': {
+            sessionId: 'task-main-2',
+            workDir: '/workspace/alpha',
+            isGitRepo: true,
+            branch: 'release/v0.9.5',
+            defaultBranch: 'main',
+            isDefaultBranch: false,
+            isDetachedHead: false,
+            headSha: 'abc123',
+            dirtyFiles: 0,
+            ahead: 0,
+            behind: 0,
+            mergedLocally: false,
+            repoFullName: 'NanmiCoder/cc-haha',
+            state: 'pr_open_pending',
+            pr: sharedPr,
+            updatedAt: 1_000,
+            ghAvailable: true,
+          },
+          'task-wt-1': {
+            sessionId: 'task-wt-1',
+            workDir: worktreeDir,
+            isGitRepo: true,
+            branch: 'main',
+            defaultBranch: 'main',
+            isDefaultBranch: true,
+            isDetachedHead: false,
+            headSha: 'def456',
+            dirtyFiles: 0,
+            ahead: 0,
+            behind: 0,
+            mergedLocally: false,
+            repoFullName: 'NanmiCoder/cc-haha',
+            state: 'default_clean',
+            pr: null,
+            updatedAt: 2_000,
+            ghAvailable: true,
+          },
+        },
+      })
+
+      try {
+        render(<Sidebar />)
+        fireEvent.click(screen.getByRole('button', { name: 'Task view' }))
+
+        const newestRow = document.querySelector('[data-sidebar-session-id="task-main-1"]') as HTMLElement
+        const olderRow = document.querySelector('[data-sidebar-session-id="task-main-2"]') as HTMLElement
+        const wtRow = document.querySelector('[data-sidebar-session-id="task-wt-1"]') as HTMLElement
+
+        expect(within(newestRow).getByTestId('sidebar-git-pr-pill')).toHaveTextContent('#2166')
+        expect(within(olderRow).queryByTestId('sidebar-git-pr-pill')).not.toBeInTheDocument()
+        expect(within(wtRow).getByTestId('sidebar-git-pr-pill')).toHaveTextContent('main')
+      } finally {
+        useGitPrStatusStore.getState().clearStatuses()
+      }
+    })
+
     it('loads paginated global recent history in Task View beyond the 6-per-project cap, supports retry and scroll pagination, and releases on exit', async () => {
       const base = new Date()
       base.setHours(12, 0, 0, 0)

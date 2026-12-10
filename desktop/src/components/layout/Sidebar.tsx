@@ -22,6 +22,7 @@ import { ServerEnvironmentSwitcher } from './ServerEnvironmentSwitcher'
 import { hasCustomWindowControls } from './WindowControls'
 import { SidebarSessionCard } from './SidebarSessionCard'
 import { SidebarGitPrPopover } from './SidebarGitPrPopover'
+import { SidebarProjectGitPrBar } from './SidebarProjectGitPrBar'
 import { SidebarTaskList } from './SidebarTaskList'
 import { useGitPrStatusStore } from '@/stores/gitPrStatusStore'
 import { useSidebarGitPrStatuses } from '@/hooks/useSidebarGitPrStatuses'
@@ -29,6 +30,11 @@ import {
   buildAddressReviewPrompt,
   buildFixCiPrompt,
   buildResolveConflictPrompt,
+  normalizeGitPrWorkDirKey,
+  pickPrimaryMainWorkspaceSession,
+  resolveProjectMainGitPrStatus,
+  selectSessionGitPrStatusesForFlatList,
+  type ProjectMainGitPrResolution,
 } from '@/lib/gitPrStatusPresentation'
 import { SIDEBAR_PROJECT_SESSION_PREVIEW_LIMIT } from '../../lib/sessionListPagination'
 import { ProjectSessionList, notifyProjectHistoryAtSidebarBottom } from '@/components/layout/ProjectSessionList'
@@ -242,11 +248,23 @@ export function Sidebar({
   const [projectEditorError, setProjectEditorError] = useState<string | null>(null)
   const [projectEditorLoading, setProjectEditorLoading] = useState(false)
   const [highlightedProject, setHighlightedProject] = useState<{ key: string; nonce: number } | null>(null)
-  const [hoveredGitPr, setHoveredGitPr] = useState<{
-    sessionId: string
-    anchorRect: Pick<DOMRect, 'top' | 'right' | 'bottom' | 'left'>
-    pinned?: boolean
-  } | null>(null)
+  const [hoveredGitPr, setHoveredGitPr] = useState<
+    | {
+        kind: 'session'
+        sessionId: string
+        anchorRect: Pick<DOMRect, 'top' | 'right' | 'bottom' | 'left'>
+        pinned?: boolean
+      }
+    | {
+        kind: 'project'
+        projectKey: string
+        sessionId: string
+        title: string
+        anchorRect: Pick<DOMRect, 'top' | 'right' | 'bottom' | 'left'>
+        pinned?: boolean
+      }
+    | null
+  >(null)
   const gitPrShowTimerRef = useRef<number | null>(null)
   const gitPrHideTimerRef = useRef<number | null>(null)
   const gitPrStatuses = useGitPrStatusStore((s) => s.statusesBySessionId)
@@ -565,10 +583,67 @@ export function Sidebar({
     return current?.type === 'session' ? current.sessionId : null
   }, [activeTabId, tabs])
 
-  const gitPrTrackedSessionIds = useMemo(
-    () => (expanded && !archiveView ? renderedSessionIds : []),
-    [archiveView, expanded, renderedSessionIds],
+  const projectMainGitPrByKey = useMemo(() => {
+    if (isTaskView) return new Map<string, ProjectMainGitPrResolution<SessionListItem>>()
+    const resolved = new Map<string, ProjectMainGitPrResolution<SessionListItem>>()
+    for (const project of visibleProjectGroups) {
+      const entry = resolveProjectMainGitPrStatus(project.sessions, gitPrStatuses, {
+        projectWorkDir: project.workDir,
+        activeSessionId: activeTabId,
+        runningSessionIds,
+      })
+      if (entry) resolved.set(project.key, entry)
+    }
+    return resolved
+  }, [activeTabId, gitPrStatuses, isTaskView, runningSessionIds, visibleProjectGroups])
+
+  const coveredProjectMainWorkDirKeys = useMemo(() => {
+    const keys = new Set<string>()
+    for (const project of visibleProjectGroups) {
+      const entry = projectMainGitPrByKey.get(project.key)
+      if (!entry) continue
+      const statusDirKey = normalizeGitPrWorkDirKey(entry.status.workDir)
+      if (statusDirKey) keys.add(statusDirKey)
+      const projectDirKey = normalizeGitPrWorkDirKey(project.workDir)
+      if (projectDirKey) keys.add(projectDirKey)
+    }
+    return keys
+  }, [projectMainGitPrByKey, visibleProjectGroups])
+
+  const pinnedGitPrStatuses = useMemo(
+    () => (
+      isTaskView
+        ? {}
+        : selectSessionGitPrStatusesForFlatList(visiblePinnedSessions, gitPrStatuses, {
+            runningSessionIds,
+            excludedWorkDirKeys: coveredProjectMainWorkDirKeys,
+          })
+    ),
+    [coveredProjectMainWorkDirKeys, gitPrStatuses, isTaskView, runningSessionIds, visiblePinnedSessions],
   )
+
+  const taskViewGitPrStatuses = useMemo(() => {
+    if (!isTaskView) return {}
+    const flatSessions = taskGroups.flatMap((group) => group.sessions)
+    return selectSessionGitPrStatusesForFlatList(flatSessions, gitPrStatuses, {
+      runningSessionIds,
+    })
+  }, [gitPrStatuses, isTaskView, runningSessionIds, taskGroups])
+
+  const gitPrTrackedSessionIds = useMemo(() => {
+    if (!expanded || archiveView) return []
+    if (isTaskView) return renderedSessionIds
+    const ids = [...renderedSessionIds]
+    const seen = new Set(ids)
+    for (const project of visibleProjectGroups) {
+      const primaryMainSession = pickPrimaryMainWorkspaceSession(project.sessions)
+      if (primaryMainSession && !seen.has(primaryMainSession.id)) {
+        seen.add(primaryMainSession.id)
+        ids.push(primaryMainSession.id)
+      }
+    }
+    return ids
+  }, [archiveView, expanded, isTaskView, renderedSessionIds, visibleProjectGroups])
 
   useSidebarGitPrStatuses({
     sessionIds: gitPrTrackedSessionIds,
@@ -607,7 +682,11 @@ export function Sidebar({
     clearGitPrHoverTimers()
     const anchorRect = { top: rect.top, right: rect.right, bottom: rect.bottom, left: rect.left }
     gitPrShowTimerRef.current = window.setTimeout(() => {
-      setHoveredGitPr((current) => (current?.pinned ? current : { sessionId: session.id, anchorRect, pinned: false }))
+      setHoveredGitPr((current) => (
+        current?.pinned
+          ? current
+          : { kind: 'session', sessionId: session.id, anchorRect, pinned: false }
+      ))
     }, 220)
   }, [clearGitPrHoverTimers, hasOpenSidebarMenu, isBatchMode])
 
@@ -623,9 +702,43 @@ export function Sidebar({
     clearGitPrHoverTimers()
     const anchorRect = { top: rect.top, right: rect.right, bottom: rect.bottom, left: rect.left }
     setHoveredGitPr((current) => (
-      current?.sessionId === session.id && current.pinned
+      current?.kind === 'session' && current.sessionId === session.id && current.pinned
         ? null
-        : { sessionId: session.id, anchorRect, pinned: true }
+        : { kind: 'session', sessionId: session.id, anchorRect, pinned: true }
+    ))
+  }, [clearGitPrHoverTimers, hasOpenSidebarMenu, isBatchMode])
+
+  const handleProjectGitPrHoverStart = useCallback((
+    projectKey: string,
+    title: string,
+    sessionId: string,
+    rect: DOMRect,
+  ) => {
+    if (hasOpenSidebarMenu || isBatchMode) return
+    clearGitPrHoverTimers()
+    const anchorRect = { top: rect.top, right: rect.right, bottom: rect.bottom, left: rect.left }
+    gitPrShowTimerRef.current = window.setTimeout(() => {
+      setHoveredGitPr((current) => (
+        current?.pinned
+          ? current
+          : { kind: 'project', projectKey, title, sessionId, anchorRect, pinned: false }
+      ))
+    }, 220)
+  }, [clearGitPrHoverTimers, hasOpenSidebarMenu, isBatchMode])
+
+  const handleProjectGitPrOpenPopover = useCallback((
+    projectKey: string,
+    title: string,
+    sessionId: string,
+    rect: DOMRect,
+  ) => {
+    if (hasOpenSidebarMenu || isBatchMode) return
+    clearGitPrHoverTimers()
+    const anchorRect = { top: rect.top, right: rect.right, bottom: rect.bottom, left: rect.left }
+    setHoveredGitPr((current) => (
+      current?.kind === 'project' && current.projectKey === projectKey && current.pinned
+        ? null
+        : { kind: 'project', projectKey, title, sessionId, anchorRect, pinned: true }
     ))
   }, [clearGitPrHoverTimers, hasOpenSidebarMenu, isBatchMode])
 
@@ -1969,8 +2082,8 @@ export function Sidebar({
                   onSessionClick={handleSessionRowClick}
                   onSessionContextMenu={handleContextMenu}
                   onSessionOpenMenu={handleOpenSessionMenu}
-                  gitPrStatuses={gitPrStatuses}
-                  openGitPrSessionId={hoveredGitPr?.sessionId ?? null}
+                  gitPrStatuses={taskViewGitPrStatuses}
+                  openGitPrSessionId={hoveredGitPr?.kind === 'session' ? hoveredGitPr.sessionId : null}
                   onGitPrHoverStart={handleGitPrHoverStart}
                   onGitPrHoverEnd={handleGitPrHoverEnd}
                   onGitPrOpenPopover={handleGitPrOpenPopover}
@@ -2050,8 +2163,8 @@ export function Sidebar({
                                   isRunning={runningSessionIds.has(session.id)}
                                   needsAttention={attentionSessionIds.has(session.id)}
                                   isBatchMode={isBatchMode}
-                                  gitPrStatus={gitPrStatuses[session.id] ?? null}
-                                  isGitPrPopoverOpen={hoveredGitPr?.sessionId === session.id}
+                                  gitPrStatus={pinnedGitPrStatuses[session.id] ?? null}
+                                  isGitPrPopoverOpen={hoveredGitPr?.kind === 'session' && hoveredGitPr.sessionId === session.id}
                                   onGitPrHoverStart={handleGitPrHoverStart}
                                   onGitPrHoverEnd={handleGitPrHoverEnd}
                                   onGitPrOpenPopover={handleGitPrOpenPopover}
@@ -2094,6 +2207,9 @@ export function Sidebar({
                 const canDragProject = !isBatchMode && (isProjectPinned || projectOrganization !== 'project')
                 const dropBefore = projectDropTarget?.key === project.key && projectDropTarget.position === 'before'
                 const dropAfter = projectDropTarget?.key === project.key && projectDropTarget.position === 'after'
+                const projectMainGitPr = projectMainGitPrByKey.get(project.key) ?? null
+                const isProjectGitPrPopoverOpen =
+                  hoveredGitPr?.kind === 'project' && hoveredGitPr.projectKey === project.key
                 const isHighlightedProject = highlightedProject?.key === project.key
                 return (
                   <section
@@ -2209,6 +2325,29 @@ export function Sidebar({
                         )}
                       </div>
                     </div>
+                    {projectMainGitPr && (
+                      <SidebarProjectGitPrBar
+                        status={projectMainGitPr.status}
+                        isPopoverOpen={isProjectGitPrPopoverOpen}
+                        disabled={isBatchMode}
+                        onHoverStart={(rect) =>
+                          handleProjectGitPrHoverStart(
+                            project.key,
+                            project.title,
+                            projectMainGitPr.targetSession.id,
+                            rect,
+                          )}
+                        onHoverEnd={handleGitPrHoverEnd}
+                        onOpenPopover={(rect) =>
+                          handleProjectGitPrOpenPopover(
+                            project.key,
+                            project.title,
+                            projectMainGitPr.targetSession.id,
+                            rect,
+                          )}
+                        t={t}
+                      />
+                    )}
                     {!projectCollapsed && (
                       <div className="mt-px">
                         <ProjectSessionList
@@ -2254,8 +2393,8 @@ export function Sidebar({
                                   isRunning={runningSessionIds.has(session.id)}
                                   needsAttention={attentionSessionIds.has(session.id)}
                                   isBatchMode={isBatchMode}
-                                  gitPrStatus={gitPrStatuses[session.id] ?? null}
-                                  isGitPrPopoverOpen={hoveredGitPr?.sessionId === session.id}
+                                  gitPrStatus={isWorktreeSession(session) ? (gitPrStatuses[session.id] ?? null) : null}
+                                  isGitPrPopoverOpen={hoveredGitPr?.kind === 'session' && hoveredGitPr.sessionId === session.id}
                                   onGitPrHoverStart={handleGitPrHoverStart}
                                   onGitPrHoverEnd={handleGitPrHoverEnd}
                                   onGitPrOpenPopover={handleGitPrOpenPopover}
@@ -2404,6 +2543,32 @@ export function Sidebar({
       )}
 
       {hoveredGitPr && (() => {
+        if (hoveredGitPr.kind === 'project') {
+          const projectMain = projectMainGitPrByKey.get(hoveredGitPr.projectKey)
+          const targetSessionId = projectMain?.targetSession.id ?? hoveredGitPr.sessionId
+          const hoveredStatus = projectMain?.status ?? gitPrStatuses[targetSessionId]
+          if (!hoveredStatus) return null
+          return (
+            <SidebarGitPrPopover
+              open
+              sessionTitle={hoveredGitPr.title}
+              status={hoveredStatus}
+              worktree={null}
+              anchorRect={hoveredGitPr.anchorRect}
+              preferLeft={isRightSidebar}
+              isRefreshing={Boolean(refreshingGitPrIds[targetSessionId])}
+              canArchive={false}
+              onMouseEnter={handleGitPrPopoverMouseEnter}
+              onMouseLeave={handleGitPrHoverEnd}
+              onDismiss={handleGitPrDismiss}
+              onRefresh={() => void useGitPrStatusStore.getState().fetchStatuses([targetSessionId], { force: true })}
+              onFixCi={() => handleGitPrPromptAction(targetSessionId, buildFixCiPrompt(hoveredStatus, t))}
+              onResolveConflict={() => handleGitPrPromptAction(targetSessionId, buildResolveConflictPrompt(hoveredStatus, t))}
+              onAddressReview={() => handleGitPrPromptAction(targetSessionId, buildAddressReviewPrompt(hoveredStatus, t))}
+              t={t}
+            />
+          )
+        }
         const hoveredSession = sessionsById.get(hoveredGitPr.sessionId)
         const hoveredStatus = gitPrStatuses[hoveredGitPr.sessionId]
         if (!hoveredSession || !hoveredStatus) return null

@@ -1,5 +1,5 @@
 import { SessionScheduleMark } from '@/components/tasks/SessionScheduleMark'
-import { useCallback, useId, useState, type FormEvent, type ReactNode } from 'react'
+import { useCallback, useId, useMemo, useState, type FormEvent, type ReactNode } from 'react'
 import { ChevronRight, GitBranch, GitFork, PencilLine, Pin, PinOff, Trash2 } from 'lucide-react'
 import { useTranslation, type TranslationKey } from '../../i18n'
 import type { SessionGitPrStatus } from '@/api/sessions'
@@ -14,6 +14,7 @@ import {
   formatGitPrPillPresentation,
   GIT_PR_PILL_TONE_CLASSES,
   GIT_PR_SECONDARY_TEXT_CLASSES,
+  selectSessionGitPrStatusesForFlatList,
 } from '@/lib/gitPrStatusPresentation'
 import { releaseWorkspaceSession } from '../../lib/workspace/releaseSession'
 import { useSessionStore } from '../../stores/sessionStore'
@@ -92,6 +93,12 @@ export function MobileSessionList({
 
   const closeActions = useCallback(() => setActionSession(null), [])
   const rowHintId = useId()
+  const effectiveGitPrStatuses = useMemo(() => {
+    const flatSessions = groups.flatMap((group) => group.sessions)
+    return selectSessionGitPrStatusesForFlatList(flatSessions, gitPrStatuses, {
+      runningSessionIds: runningIds,
+    })
+  }, [gitPrStatuses, groups, runningIds])
 
   const startRename = () => {
     if (!actionSession) return
@@ -161,7 +168,7 @@ export function MobileSessionList({
                     pinned={group.id === 'pinned' || pinnedIds.has(session.id)}
                     selected={session.id === selectedSessionId}
                     workspaceLabel={workspaceLabelFor(session)}
-                    gitPrStatus={gitPrStatuses?.[session.id] ?? null}
+                    gitPrStatus={effectiveGitPrStatuses[session.id] ?? null}
                     hintId={rowHintId}
                     onOpen={onOpen}
                     onLongPress={setActionSession}

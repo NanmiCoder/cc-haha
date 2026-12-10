@@ -1,5 +1,6 @@
 import { create } from 'zustand'
 import { sessionsApi, type SessionGitPrStatus } from '@/api/sessions'
+import { normalizeGitPrWorkDirKey } from '@/lib/gitPrStatusPresentation'
 
 const MAX_BATCH_IDS = 50
 
@@ -59,10 +60,12 @@ export const useGitPrStatusStore = create<GitPrStatusStoreState>((set) => ({
           continue
         }
         // Merging per-session by updatedAt keeps newer statuses even when a single-session
-        // force refresh overlaps a sidebar batch.
+        // force refresh overlaps a sidebar batch, and propagates fresher live checkout
+        // snapshots to sibling sessions cached for the same workDir.
         set((state) => {
           const nextStatuses = { ...state.statusesBySessionId }
           let changed = false
+          const fresherByWorkDir = new Map<string, SessionGitPrStatus>()
           for (const id of chunk) {
             const incoming = response.statuses[id]
             if (!incoming) continue
@@ -72,6 +75,26 @@ export const useGitPrStatusStore = create<GitPrStatusStoreState>((set) => ({
             }
             nextStatuses[id] = incoming
             changed = true
+            if (incoming.headSha !== null) {
+              const workDirKey = normalizeGitPrWorkDirKey(incoming.workDir)
+              if (workDirKey) {
+                const currentBest = fresherByWorkDir.get(workDirKey)
+                if (!currentBest || incoming.updatedAt >= currentBest.updatedAt) {
+                  fresherByWorkDir.set(workDirKey, incoming)
+                }
+              }
+            }
+          }
+          if (fresherByWorkDir.size > 0) {
+            for (const [sessionId, existing] of Object.entries(nextStatuses)) {
+              // Skip planned unmaterialized worktrees (headSha === null) so they keep their own branch view.
+              if (existing.headSha === null) continue
+              const workDirKey = normalizeGitPrWorkDirKey(existing.workDir)
+              const fresher = workDirKey ? fresherByWorkDir.get(workDirKey) : undefined
+              if (!fresher || existing.updatedAt >= fresher.updatedAt) continue
+              nextStatuses[sessionId] = { ...fresher, sessionId }
+              changed = true
+            }
           }
           return changed ? { statusesBySessionId: nextStatuses } : state
         })

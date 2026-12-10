@@ -3,12 +3,26 @@ import { AppState } from 'react-native'
 import { useFocusEffect } from 'expo-router'
 import { foregroundTransitions, isAppForeground } from './appVisibility'
 import type { ApiClient } from './client'
-import { fetchGitPrStatuses, type SessionGitPrStatus } from './gitPr'
+import {
+  fetchGitPrStatuses,
+  normalizeGitPrWorkDirKey,
+  type SessionGitPrStatus,
+} from './gitPr'
 
 const POLL_INTERVAL_MS = 30_000
 const MAX_CACHED_HOSTS = 8
 
 const hostStatusCache = new Map<string, Record<string, SessionGitPrStatus>>()
+const hostCacheListeners = new Set<(hostId: string, next: Record<string, SessionGitPrStatus>) => void>()
+
+function subscribeHostCache(
+  listener: (hostId: string, next: Record<string, SessionGitPrStatus>) => void,
+): () => void {
+  hostCacheListeners.add(listener)
+  return () => {
+    hostCacheListeners.delete(listener)
+  }
+}
 
 function readHostCache(hostId: string | null): Record<string, SessionGitPrStatus> {
   if (!hostId) return {}
@@ -20,12 +34,42 @@ function writeHostCache(
   patch: Record<string, SessionGitPrStatus>,
 ): Record<string, SessionGitPrStatus> {
   const prev = hostStatusCache.get(hostId) ?? {}
-  const next = { ...prev, ...patch }
+  const next: Record<string, SessionGitPrStatus> = { ...prev }
+  const fresherByWorkDir = new Map<string, SessionGitPrStatus>()
+
+  for (const [sessionId, incoming] of Object.entries(patch)) {
+    const existing = next[sessionId]
+    if (existing && existing.updatedAt > incoming.updatedAt) continue
+    next[sessionId] = incoming
+    if (incoming.headSha !== null) {
+      const workDirKey = normalizeGitPrWorkDirKey(incoming.workDir)
+      if (workDirKey) {
+        const currentBest = fresherByWorkDir.get(workDirKey)
+        if (!currentBest || incoming.updatedAt >= currentBest.updatedAt) {
+          fresherByWorkDir.set(workDirKey, incoming)
+        }
+      }
+    }
+  }
+
+  if (fresherByWorkDir.size > 0) {
+    for (const [sessionId, existing] of Object.entries(next)) {
+      if (existing.headSha === null) continue
+      const workDirKey = normalizeGitPrWorkDirKey(existing.workDir)
+      const fresher = workDirKey ? fresherByWorkDir.get(workDirKey) : undefined
+      if (!fresher || existing.updatedAt >= fresher.updatedAt) continue
+      next[sessionId] = { ...fresher, sessionId }
+    }
+  }
+
   hostStatusCache.delete(hostId)
   hostStatusCache.set(hostId, next)
   if (hostStatusCache.size > MAX_CACHED_HOSTS) {
     const oldest = hostStatusCache.keys().next().value
     if (oldest !== undefined) hostStatusCache.delete(oldest)
+  }
+  for (const listener of hostCacheListeners) {
+    listener(hostId, next)
   }
   return next
 }
@@ -97,6 +141,15 @@ export function useGitPrStatuses(
       abortRef.current = null
     }
   }, [])
+
+  useEffect(() => {
+    if (!hostId) return
+    return subscribeHostCache((updatedHostId, values) => {
+      if (updatedHostId === hostId && mountedRef.current) {
+        setEntry({ hostId, values })
+      }
+    })
+  }, [hostId])
 
   useEffect(() => {
     return () => {
@@ -233,6 +286,19 @@ export function useSessionGitPrStatus(
       abortRef.current = null
     }
   }, [])
+
+  useEffect(() => {
+    if (!hostId || !normalizedId) return
+    return subscribeHostCache((updatedHostId, values) => {
+      if (updatedHostId === hostId && mountedRef.current) {
+        setEntry({
+          hostId,
+          sessionId: normalizedId,
+          status: values[normalizedId] ?? null,
+        })
+      }
+    })
+  }, [hostId, normalizedId])
 
   useEffect(() => {
     return () => {

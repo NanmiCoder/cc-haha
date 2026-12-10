@@ -183,6 +183,30 @@ export type SessionWorktreeInfo = {
 
 export type GitPrBadgeOptions = {
   isWorktree?: boolean
+  /** Project-header presentation suppresses per-session cleanup hints like "可归档". */
+  scope?: 'session' | 'project'
+}
+
+export type GitPrSessionLike = {
+  id: string
+  workDir?: string | null
+  projectRoot?: string | null
+  modifiedAt?: string | null
+}
+
+export type ProjectMainGitPrResolution<T extends GitPrSessionLike = GitPrSessionLike> = {
+  status: SessionGitPrStatus
+  targetSession: T
+}
+
+export function normalizeGitPrWorkDirKey(pathLike: string | null | undefined): string {
+  if (!pathLike) return ''
+  const trimmed = pathLike.trim()
+  if (!trimmed) return ''
+  const slashes = trimmed.replace(/\\/g, '/')
+  const normalized = slashes.replace(/\/+$/, '') || slashes
+  const withoutPrivate = normalized.replace(/^\/private(?=\/(?:var|tmp|etc)(?:\/|$))/, '')
+  return /^[A-Za-z]:(?:\/|$)/.test(withoutPrivate) ? withoutPrivate.toLowerCase() : withoutPrivate
 }
 
 function normalizePathForCompare(pathLike: string): string {
@@ -352,7 +376,8 @@ export function formatGitPrBadge(
         icon: 'merge',
         label: pr ? `#${pr.number} · ${statusLabel}` : statusLabel,
         statusLabel,
-        detail: status.dirtyFiles === 0 ? '可归档' : null,
+        detail:
+          options?.scope !== 'project' && status.dirtyFiles === 0 ? '可归档' : null,
       }
     }
 
@@ -425,4 +450,162 @@ export function buildAddressReviewPrompt(
     return null
   }
   return `PR #${status.pr.number}（${status.pr.url}）收到了评审修改意见。请查看具体评审评论、完成修改并验证通过后推送。`
+}
+
+function sessionModifiedTimestamp(session: GitPrSessionLike): number {
+  const ts = Date.parse(session.modifiedAt ?? '')
+  return Number.isFinite(ts) ? ts : 0
+}
+
+export function pickPrimaryMainWorkspaceSession<T extends GitPrSessionLike>(
+  sessions: readonly T[],
+  options?: {
+    activeSessionId?: string | null
+    runningSessionIds?: ReadonlySet<string>
+  },
+): T | null {
+  let best: T | null = null
+  let bestRank = -1
+  let bestTs = -1
+
+  for (const session of sessions) {
+    if (isWorktreeSession(session)) continue
+    const rank =
+      options?.activeSessionId && session.id === options.activeSessionId
+        ? 2
+        : options?.runningSessionIds?.has(session.id)
+          ? 1
+          : 0
+    const ts = sessionModifiedTimestamp(session)
+    if (!best || rank > bestRank || (rank === bestRank && ts > bestTs)) {
+      best = session
+      bestRank = rank
+      bestTs = ts
+    }
+  }
+
+  return best
+}
+
+export function resolveProjectMainGitPrStatus<T extends GitPrSessionLike>(
+  sessions: readonly T[],
+  statusesBySessionId: Record<string, SessionGitPrStatus> | undefined,
+  options?: {
+    projectWorkDir?: string | null
+    activeSessionId?: string | null
+    runningSessionIds?: ReadonlySet<string>
+  },
+): ProjectMainGitPrResolution<T> | null {
+  if (!statusesBySessionId) return null
+  const mainSessions = sessions.filter((session) => !isWorktreeSession(session))
+  if (mainSessions.length === 0) return null
+
+  const targetSession = pickPrimaryMainWorkspaceSession(mainSessions, options)
+  if (!targetSession) return null
+
+  const projectWorkDirKey = normalizeGitPrWorkDirKey(options?.projectWorkDir)
+  let bestStatus: SessionGitPrStatus | null = null
+  let bestScore = -1
+  let bestUpdatedAt = -1
+  let bestIsTarget = false
+
+  for (const session of mainSessions) {
+    const candidate = statusesBySessionId[session.id]
+    if (!candidate) continue
+    const matchesProjectRoot =
+      Boolean(projectWorkDirKey) && normalizeGitPrWorkDirKey(candidate.workDir) === projectWorkDirKey
+    const isMaterializedCheckout = candidate.headSha !== null
+    const isTarget = session.id === targetSession.id
+    const score = (matchesProjectRoot ? 2 : 0) + (isMaterializedCheckout ? 1 : 0)
+
+    if (
+      !bestStatus ||
+      score > bestScore ||
+      (score === bestScore && candidate.updatedAt > bestUpdatedAt) ||
+      (score === bestScore && candidate.updatedAt === bestUpdatedAt && isTarget && !bestIsTarget)
+    ) {
+      bestStatus = candidate
+      bestScore = score
+      bestUpdatedAt = candidate.updatedAt
+      bestIsTarget = isTarget
+    }
+  }
+
+  if (!bestStatus || !formatGitPrBadge(bestStatus, { isWorktree: false, scope: 'project' })) {
+    return null
+  }
+
+  return {
+    status: bestStatus,
+    targetSession,
+  }
+}
+
+export function selectSessionGitPrStatusesForFlatList<T extends GitPrSessionLike>(
+  sessions: readonly T[],
+  statusesBySessionId: Record<string, SessionGitPrStatus> | undefined,
+  options?: {
+    runningSessionIds?: ReadonlySet<string>
+    excludedWorkDirKeys?: ReadonlySet<string>
+  },
+): Record<string, SessionGitPrStatus> {
+  if (!statusesBySessionId || sessions.length === 0) return {}
+
+  const selected: Record<string, SessionGitPrStatus> = {}
+  type SharedCandidate = {
+    session: T
+    status: SessionGitPrStatus
+    rank: number
+    ts: number
+    index: number
+  }
+  const sharedWinnerByWorkDir = new Map<string, SharedCandidate>()
+  const freshestStatusByWorkDir = new Map<string, SessionGitPrStatus>()
+
+  sessions.forEach((session, index) => {
+    const status = statusesBySessionId[session.id]
+    if (!status) return
+
+    if (isWorktreeSession(session)) {
+      selected[session.id] = status
+      return
+    }
+
+    if (!formatGitPrBadge(status, { isWorktree: false })) return
+
+    const workDirKey = normalizeGitPrWorkDirKey(
+      status.workDir || session.workDir || session.projectRoot,
+    )
+    if (workDirKey && options?.excludedWorkDirKeys?.has(workDirKey)) {
+      return
+    }
+
+    const groupKey = workDirKey || `session:${session.id}`
+    const prevFreshest = freshestStatusByWorkDir.get(groupKey)
+    if (!prevFreshest || status.updatedAt > prevFreshest.updatedAt) {
+      freshestStatusByWorkDir.set(groupKey, status)
+    }
+
+    const rank = options?.runningSessionIds?.has(session.id) ? 1 : 0
+    const ts = sessionModifiedTimestamp(session)
+    const prev = sharedWinnerByWorkDir.get(groupKey)
+    if (
+      !prev ||
+      rank > prev.rank ||
+      (rank === prev.rank && ts > prev.ts) ||
+      (rank === prev.rank && ts === prev.ts && index < prev.index)
+    ) {
+      sharedWinnerByWorkDir.set(groupKey, { session, status, rank, ts, index })
+    }
+  })
+
+  for (const [groupKey, winner] of sharedWinnerByWorkDir.entries()) {
+    const freshest = freshestStatusByWorkDir.get(groupKey) ?? winner.status
+    selected[winner.session.id] =
+      freshest.sessionId === winner.session.id
+        ? freshest
+        : { ...freshest, sessionId: winner.session.id }
+  }
+
+  return selected
 }

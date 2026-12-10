@@ -311,11 +311,13 @@ export function OfflineRow({ row }: { row: DashboardRow }) {
 /** 项目头：文件夹 + 项目名（点开/收起），折叠时右侧提示有人在等/在跑，最右是在此项目新任务。 */
 export function ProjectHeader({
   group,
+  gitPr,
   canStart,
   onToggle,
   onNewTask,
 }: {
   group: ProjectGroup
+  gitPr?: SessionGitPrStatus | null
   canStart: boolean
   onToggle(): void
   onNewTask(): void
@@ -323,49 +325,57 @@ export function ProjectHeader({
   const colors = useColors()
   const toneColor = useTone()
   const badge = group.expanded ? null : projectBadge(group)
+  const gitBadge = formatGitPrBadge(gitPr, { isWorktree: false, scope: 'project' })
   return (
-    <View style={{ height: 48, flexDirection: 'row', alignItems: 'center', marginHorizontal: -16, paddingLeft: 16, paddingRight: 4 }}>
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={`${group.name}，${group.total} 个任务${badge ? `，${badge.text}` : ''}`}
-        accessibilityState={group.expandable ? { expanded: group.expanded } : undefined}
-        disabled={!group.expandable}
-        onPress={onToggle}
-        style={({ pressed }) => ({
-          flex: 1,
-          minWidth: 0,
-          height: 48,
-          flexDirection: 'row',
-          alignItems: 'center',
-          gap: 12,
-          opacity: pressed ? 0.6 : 1,
-        })}
-      >
-        <View style={{ width: 22, alignItems: 'center' }}>
-          <Icon name="folder" size={22} color={colors.ink2} />
+    <View style={{ marginHorizontal: -16 }}>
+      <View style={{ height: 48, flexDirection: 'row', alignItems: 'center', paddingLeft: 16, paddingRight: 4 }}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={[`${group.name}，${group.total} 个任务`, badge?.text, gitBadge?.label].filter(Boolean).join('，')}
+          accessibilityState={group.expandable ? { expanded: group.expanded } : undefined}
+          disabled={!group.expandable}
+          onPress={onToggle}
+          style={({ pressed }) => ({
+            flex: 1,
+            minWidth: 0,
+            height: 48,
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 12,
+            opacity: pressed ? 0.6 : 1,
+          })}
+        >
+          <View style={{ width: 22, alignItems: 'center' }}>
+            <Icon name="folder" size={22} color={colors.ink2} />
+          </View>
+          <Text numberOfLines={1} style={{ flexShrink: 1, fontSize: 16, fontWeight: '600', color: colors.ink }}>
+            {group.name}
+          </Text>
+          {badge ? (
+            <Text style={{ marginLeft: 'auto', paddingRight: 2, fontSize: 13, color: toneColor(badge.tone) }}>
+              {badge.text}
+            </Text>
+          ) : (
+            <Text style={{ marginLeft: 'auto', paddingRight: 2, fontSize: 13, color: colors.ink3 }}>
+              {`${group.total} 个任务`}
+            </Text>
+          )}
+        </Pressable>
+        <IconButton
+          icon="compose"
+          label={`在 ${group.name} 新任务`}
+          color={colors.ink2}
+          iconSize={20}
+          strokeWidth={1.75}
+          disabled={!canStart}
+          onPress={onNewTask}
+        />
+      </View>
+      {gitBadge && gitPr ? (
+        <View style={{ paddingLeft: 50, paddingRight: 16, paddingBottom: 6, marginTop: -4 }}>
+          <GitPrBadge status={gitPr} scope="project" compact />
         </View>
-        <Text numberOfLines={1} style={{ flexShrink: 1, fontSize: 16, fontWeight: '600', color: colors.ink }}>
-          {group.name}
-        </Text>
-        {badge ? (
-          <Text style={{ marginLeft: 'auto', paddingRight: 2, fontSize: 13, color: toneColor(badge.tone) }}>
-            {badge.text}
-          </Text>
-        ) : (
-          <Text style={{ marginLeft: 'auto', paddingRight: 2, fontSize: 13, color: colors.ink3 }}>
-            {`${group.total} 个任务`}
-          </Text>
-        )}
-      </Pressable>
-      <IconButton
-        icon="compose"
-        label={`在 ${group.name} 新任务`}
-        color={colors.ink2}
-        iconSize={20}
-        strokeWidth={1.75}
-        disabled={!canStart}
-        onPress={onNewTask}
-      />
+      ) : null}
     </View>
   )
 }
