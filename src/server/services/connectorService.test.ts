@@ -1391,6 +1391,9 @@ test('built-in dual-auth remote connector supports one-click OAuth prepare, auth
 
   const deps: ConnectorServiceDependencies = {
     root,
+    // Remote connectors only ship darwin/win32 artifacts; pin the host platform so
+    // this adapter-flow test is not rejected by the platform gate on Linux CI.
+    platform: 'darwin-arm64',
     definitions: [cloudflareDef],
     optionStore: {
       getSummary: (pluginId) => ({

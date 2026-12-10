@@ -366,7 +366,17 @@ describe('session-scoped media-image endpoint', () => {
         expect(allowedHome.status).toBe(200)
         expect(Buffer.from(await allowedHome.arrayBuffer()).equals(png)).toBe(true)
         const forbiddenHome = await api(`/api/sessions/${sessionId}/media-image?path=${encodeURIComponent(unrefShot)}&variant=full`)
-        expect(forbiddenHome.status).toBe(403)
+        // Sandboxed test runs place HOME inside the OS temp dir, and the endpoint
+        // deliberately trusts tmp roots for tool screenshots, so an unreferenced HOME
+        // file there can never be observed as "unowned". Only assert the 403 boundary
+        // when HOME lives outside those trusted roots.
+        const canonicalFixtureDir = await fs.realpath(homeFixtureDir)
+        const trustedTmpRoots = [os.tmpdir(), '/tmp', ...(process.platform === 'darwin' ? ['/private/tmp'] : [])]
+        const fixtureInTrustedTmp = trustedTmpRoots.some((root) => {
+          const canonicalRoot = root.length > 1 && root.endsWith('/') ? root.slice(0, -1) : root
+          return canonicalFixtureDir === canonicalRoot || canonicalFixtureDir.startsWith(`${canonicalRoot}/`)
+        })
+        if (!fixtureInTrustedTmp) expect(forbiddenHome.status).toBe(403)
       } finally {
         await fs.rm(homeFixtureDir, { recursive: true, force: true })
       }
