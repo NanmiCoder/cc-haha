@@ -745,12 +745,12 @@ export function ComponentGallery() {
 
       <Section
         title="V6C surfaces"
-        note="V6C Pure Neutral surface utilities from globals.css: the neutral shell wall, paper canvas, frosted sidebar, glass card, raised/field/track controls, menu highlight, active bar, status rings and the monochrome send key. No colored outer glow anywhere."
+        note="V6C Pure Neutral surface utilities from globals.css: the neutral shell wall, paper canvas, frosted sidebar, glass card, raised/field/track controls, menu highlight, status rings and the monochrome send key. No colored outer glow anywhere."
       >
         <div className="v6c-ambient-shell grid gap-3 rounded-[var(--radius-2xl)] p-4 sm:grid-cols-[180px_1fr]">
           <div className="v6c-sidebar-glass flex flex-col gap-1 rounded-[var(--radius-xl)] p-2">
-            <div className="v6c-raised v6c-active-bar flex h-[34px] items-center rounded-[var(--radius-control)] pl-4 text-[13px] text-[var(--color-text-primary)]">Active row</div>
-            <div className="flex h-[34px] items-center rounded-[var(--radius-control)] pl-4 text-[13px] text-[var(--color-text-secondary)]">Idle row</div>
+            <div className="v6c-raised flex h-[34px] items-center rounded-[var(--radius-control)] px-3 text-[13px] font-medium text-[var(--color-text-primary)]">Active row</div>
+            <div className="flex h-[34px] items-center rounded-[var(--radius-control)] px-3 text-[13px] text-[var(--color-text-secondary)]">Idle row</div>
             <div className="v6c-field flex h-8 items-center rounded-[var(--radius-card-inner)] px-3 text-[12px] text-[var(--color-text-tertiary)]">Search field</div>
           </div>
           <div className="v6c-main-canvas flex flex-col gap-3 rounded-[var(--radius-xl)] p-4">

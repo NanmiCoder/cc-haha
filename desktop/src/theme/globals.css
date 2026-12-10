@@ -1834,24 +1834,6 @@ body > :not(#root, [role="tooltip"]) * {
     box-shadow: var(--glass-rim), var(--v6c-row-highlight-shadow);
   }
 
-  /* The selected item's 3px accent bar on its leading edge (sidebar
-     rows, settings navigation). Apply only to the selected element. */
-  .v6c-active-bar {
-    position: relative;
-  }
-
-  .v6c-active-bar::before {
-    content: '';
-    position: absolute;
-    left: 4px;
-    top: 9px;
-    bottom: 9px;
-    width: 3px;
-    border-radius: 3px;
-    background: var(--color-brand);
-    pointer-events: none;
-  }
-
   /* Status rings: crisp 1.5px inset outlines layered with card elevation and
      glass rim so overflow-hidden or tight cards never clip the edges. */
   .v6c-ring-running { box-shadow: var(--v6c-ring-running), var(--shadow-card), var(--glass-rim); }

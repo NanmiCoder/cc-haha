@@ -321,9 +321,9 @@ function TabButton({ icon: Icon, label, active, onClick }: { icon: LucideIcon; l
       type="button"
       onClick={onClick}
       aria-current={active ? 'page' : undefined}
-      className={`flex h-[30px] w-full shrink-0 items-center gap-2.5 rounded-[var(--radius-control)] border pl-3 pr-2.5 text-left text-[13px] transition-[background-color,color,border-color,box-shadow] duration-150 ease-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] ${
+      className={`flex h-[30px] w-full shrink-0 items-center gap-2.5 rounded-[var(--radius-control)] border px-2.5 text-left text-[13px] transition-[background-color,color,border-color,box-shadow] duration-150 ease-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] ${
         active
-          ? 'v6c-active-bar v6c-raised border-transparent font-medium text-[var(--color-text-primary)]'
+          ? 'v6c-row-highlight border-transparent font-medium text-[var(--color-text-primary)]'
           : 'border-transparent text-[var(--color-text-secondary)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)]'
       }`}
     >
@@ -331,7 +331,7 @@ function TabButton({ icon: Icon, label, active, onClick }: { icon: LucideIcon; l
         size={15}
         strokeWidth={1.75}
         aria-hidden="true"
-        className={`shrink-0 ${active ? 'text-[var(--color-brand)]' : 'text-[var(--color-text-tertiary)]'}`}
+        className={`shrink-0 ${active ? 'text-[var(--color-text-primary)]' : 'text-[var(--color-text-tertiary)]'}`}
       />
       <span className="min-w-0 truncate">{label}</span>
     </button>

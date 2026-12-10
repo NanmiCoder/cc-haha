@@ -330,9 +330,9 @@ function MobileSessionRow({
       aria-describedby={hintId}
       onClick={() => onOpen(session)}
       {...longPress}
-      className={`v6c-pressable flex min-h-[56px] w-full select-none items-center gap-3 rounded-[var(--radius-control)] py-2 pl-3.5 pr-2.5 text-left transition-[background-color,box-shadow] duration-150 ease-out [-webkit-touch-callout:none] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)] ${
+      className={`v6c-pressable flex min-h-[56px] w-full select-none items-center gap-3 rounded-[var(--radius-control)] px-3 py-2 text-left transition-[background-color,box-shadow] duration-150 ease-out [-webkit-touch-callout:none] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)] ${
         selected
-          ? 'v6c-raised v6c-active-bar'
+          ? 'v6c-raised'
           : 'hover:bg-[var(--color-surface-hover)] active:bg-[var(--color-surface-hover)]'
       }`}
     >

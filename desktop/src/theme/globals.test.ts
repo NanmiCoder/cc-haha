@@ -905,12 +905,13 @@ describe('V6C Calm Liquid Glass contract', () => {
     expect(layerStart).toBeGreaterThanOrEqual(0)
     for (const selector of [
       '.v6c-ambient-shell {', '.v6c-main-canvas {', '.v6c-sidebar-glass {', '.v6c-glass-card {',
-      '.v6c-raised {', '.v6c-field {', '.v6c-track {', '.v6c-row-highlight {', '.v6c-active-bar::before {',
+      '.v6c-raised {', '.v6c-field {', '.v6c-track {', '.v6c-row-highlight {',
       '.v6c-ring-running {', '.v6c-ring-waiting {', '.v6c-ring-success {', '.v6c-ring-error {',
       '.v6c-pressable {', '.v6c-send-btn {', '.v6c-send-btn:disabled {',
     ]) {
       expect(layered, `missing utility ${selector}`).toContain(selector)
     }
+    expect(normalizedCss).not.toContain('.v6c-active-bar')
     expect(getThemeBlock('.v6c-send-btn')).toContain('box-shadow: var(--v6c-send-shadow);')
   })
 

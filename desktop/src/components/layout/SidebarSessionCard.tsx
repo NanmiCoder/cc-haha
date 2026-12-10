@@ -118,9 +118,9 @@ export function SidebarSessionCard({
   const updatedLabel = t('session.lastUpdated', { time: relativeTime })
 
   const stateClass = isSelected
-    ? `sidebar-session-row--selected ${SIDEBAR_ROW_RAISED}${isActive ? ' v6c-active-bar' : ''} font-medium`
+    ? `sidebar-session-row--selected ${SIDEBAR_ROW_RAISED} font-medium`
     : isActive
-      ? `sidebar-session-row--active ${SIDEBAR_ROW_RAISED} v6c-active-bar font-medium`
+      ? `sidebar-session-row--active ${SIDEBAR_ROW_RAISED} font-medium`
       : 'sidebar-session-row--idle text-[var(--color-text-secondary)] hover:bg-[var(--color-sidebar-item-hover)] hover:text-[var(--color-text-primary)]'
 
   const metaSwapClass = showHoverSwap
@@ -250,7 +250,7 @@ export function SidebarSessionCard({
         className={`
           group/session flex w-full flex-col rounded-[var(--radius-control)] py-1.5 min-h-[30px] text-left transition-[background,color,box-shadow] duration-150
           focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] focus-visible:ring-offset-1 focus-visible:ring-offset-[var(--color-surface-sidebar)]
-          ${variant === 'project' ? 'pl-8 pr-2' : 'pl-3 pr-2.5'}
+          ${variant === 'project' ? 'pl-8 pr-2' : 'px-2.5'}
           ${stateClass}
         `}
         aria-pressed={isBatchMode ? isSelected : undefined}

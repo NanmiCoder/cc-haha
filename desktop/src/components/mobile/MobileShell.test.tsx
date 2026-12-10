@@ -431,7 +431,7 @@ describe('MobileShell', () => {
     expect(useTabStore.getState().tabs).toHaveLength(0)
   })
 
-  it('applies V6C ambient shell, glass chrome, raised selected row with active bar, and 16px sheet top', async () => {
+  it('applies V6C ambient shell, glass chrome, raised selected row without active bar, and 16px sheet top', async () => {
     seed({
       tabs: [{ sessionId: 's-login', title: 'Fix login i18n', type: 'session', status: 'idle' }],
       activeTabId: 's-login',
@@ -447,7 +447,8 @@ describe('MobileShell', () => {
     expect(topBar).toHaveClass('surface-glass')
 
     const selectedRow = (await within(screen.getByTestId('mobile-tablet-pane')).findByText('Fix login i18n')).closest('button')!
-    expect(selectedRow).toHaveClass('v6c-raised', 'v6c-active-bar', 'rounded-[var(--radius-control)]')
+    expect(selectedRow).toHaveClass('v6c-raised', 'rounded-[var(--radius-control)]')
+    expect(selectedRow).not.toHaveClass('v6c-active-bar')
 
     act(() => useActivityPanelStore.getState().setMobileSummary('s-login', { visible: true, count: 2 }))
     const pill = screen.getByTestId('mobile-activity-pill')

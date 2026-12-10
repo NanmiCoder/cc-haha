@@ -3313,16 +3313,15 @@ describe('Sidebar', () => {
 
     expect(screen.getByRole('button', { name: /First Session/ }).parentElement).toHaveClass('mb-px')
     expect(screen.getByRole('button', { name: /First Session/ })).toHaveClass('sidebar-session-row--selected')
-    // Both the batch selection and the open session use the V6C raised glass row;
-    // the active session also carries the 3px terracotta leading bar.
+    // Both the batch selection and the open session use the V6C raised glass row
+    // without any left accent bar.
     for (const name of [/First Session/, /Second Session/]) {
       expect(screen.getByRole('button', { name })).toHaveClass(
         'v6c-raised',
         'text-[var(--color-text-primary)]',
       )
+      expect(screen.getByRole('button', { name })).not.toHaveClass('v6c-active-bar')
     }
-    expect(screen.getByRole('button', { name: /Second Session/ })).toHaveClass('v6c-active-bar')
-    expect(screen.getByRole('button', { name: /First Session/ })).not.toHaveClass('v6c-active-bar')
     expect(screen.getByRole('button', { name: /Third Session/ })).not.toHaveClass('v6c-raised')
     expect(screen.getByRole('button', { name: /Third Session/ })).not.toHaveClass('v6c-active-bar')
     expect(screen.getByRole('button', { name: /Second Session/ })).toHaveClass('sidebar-session-row--active')
@@ -4678,7 +4677,7 @@ describe('Sidebar', () => {
       }
     })
 
-    it('uses mutually exclusive padding and primary text color on a highlighted project row', async () => {
+    it('keeps symmetric padding and primary text color on a highlighted project row without a left accent bar', async () => {
       const at = new Date(Date.now() - 5 * 60_000).toISOString()
       useSessionStore.setState({
         sessions: [
@@ -4699,14 +4698,14 @@ describe('Sidebar', () => {
       fireEvent.click(screen.getByRole('option', { name: /alpha-repo/i }))
 
       const alphaHeader = await screen.findByRole('button', { name: 'Collapse alpha-repo' })
-      expect(alphaHeader).toHaveClass('v6c-raised', 'v6c-active-bar', 'pl-3', 'pr-2', 'text-[var(--color-text-primary)]')
-      expect(alphaHeader).not.toHaveClass('px-2')
+      expect(alphaHeader).toHaveClass('v6c-raised', 'px-2', 'text-[var(--color-text-primary)]')
+      expect(alphaHeader).not.toHaveClass('v6c-active-bar', 'pl-3')
       expect(within(alphaHeader).getByText('alpha-repo')).toHaveClass('text-[var(--color-text-primary)]')
       expect(within(alphaHeader).getByText('alpha-repo')).not.toHaveClass('text-[var(--color-text-secondary)]')
 
       const betaHeader = screen.getByRole('button', { name: 'Collapse beta-repo' })
       expect(betaHeader).toHaveClass('px-2')
-      expect(betaHeader).not.toHaveClass('pl-3', 'pr-2', 'v6c-active-bar')
+      expect(betaHeader).not.toHaveClass('v6c-raised', 'v6c-active-bar')
       expect(within(betaHeader).getByText('beta-repo')).toHaveClass('text-[var(--color-text-secondary)]')
     })
   })

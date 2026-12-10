@@ -84,7 +84,8 @@ describe('SidebarSessionCard', () => {
     )
 
     const row = screen.getByRole('button', { name: /Fix sidebar layout/ })
-    expect(row).toHaveClass('pl-8', 'sidebar-session-row--active')
+    expect(row).toHaveClass('pl-8', 'sidebar-session-row--active', 'v6c-raised')
+    expect(row).not.toHaveClass('v6c-active-bar')
     expect(within(row).queryByText('worktree')).not.toBeInTheDocument()
     expect(within(row).queryByText('Directory missing')).not.toBeInTheDocument()
 
