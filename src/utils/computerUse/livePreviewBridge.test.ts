@@ -8,8 +8,10 @@ import {
   extractPreviewFrameFromToolContent,
   isComputerUseLivePreviewEnabled,
   publishComputerUseObservedFrame,
+  publishComputerUsePreviewEvent,
   registerInProcessComputerUsePreviewRuntime,
   summarizeComputerUseAction,
+  updateComputerUsePreviewTarget,
 } from './livePreviewBridge.js'
 
 describe('livePreviewBridge', () => {
@@ -493,5 +495,254 @@ describe('livePreviewBridge', () => {
     await endComputerUsePreviewTurn('sess-meta')
 
     expect(published.some((e) => e.frameDataUrl?.includes('SECRET_CLIPBOARD_PNG'))).toBe(false)
+  })
+
+  test('extracts bundleId from reverse-DNS cua.getApp selectors, upgrades to localized displayName without downgrading, and preserves metadata across CLI coalescing', async () => {
+    expect(
+      summarizeComputerUseAction('js', {
+        code: 'var app = await cua.getApp("com.netease.163music")\nawait app.getScreenshot()',
+      }),
+    ).toEqual({
+      appName: 'com.netease.163music',
+      bundleId: 'com.netease.163music',
+      actionLabel: 'Inspect com.netease.163music',
+    })
+
+    const published: ComputerUsePreviewEvent[] = []
+    registerInProcessComputerUsePreviewRuntime({
+      isEnabled: () => true,
+      publish: (event) => {
+        published.push(event)
+      },
+    })
+
+    await beginComputerUsePreviewToolCall({
+      sessionId: 'sess-upgrade',
+      toolName: 'js',
+      args: { code: 'var app = await cua.getApp("com.anthropic.claudefordesktop")' },
+    })
+    expect(published.at(-1)).toMatchObject({
+      appName: 'com.anthropic.claudefordesktop',
+      bundleId: 'com.anthropic.claudefordesktop',
+    })
+
+    // Switching target via resolve_app_target / AX-only get_app_state updates both displayName and bundleId.
+    await updateComputerUsePreviewTarget({
+      appName: '网易云音乐',
+      bundleId: 'com.netease.163music',
+    })
+    expect(published.at(-1)).toMatchObject({
+      appName: '网易云音乐',
+      bundleId: 'com.netease.163music',
+    })
+
+    // Re-calling cua.getApp("com.netease.163music") keeps the localized displayName instead of regressing to bundleId.
+    await beginComputerUsePreviewToolCall({
+      sessionId: 'sess-upgrade',
+      toolName: 'js',
+      args: { code: 'var app = await cua.getApp("com.netease.163music")\nawait app.click([10, 20])' },
+    })
+    expect(published.at(-1)).toMatchObject({
+      appName: '网易云音乐',
+      bundleId: 'com.netease.163music',
+      actionLabel: 'Click in com.netease.163music',
+    })
+
+    await endComputerUsePreviewTurn('sess-upgrade')
+  })
+
+  test('CLI queue coalescing preserves queued frame appName, bundleId, and cursor when a frameless metadata update follows', async () => {
+    const origUrl = process.env.CC_HAHA_DESKTOP_SERVER_URL
+    const origToken = process.env.CC_HAHA_SESSION_COLLABORATION_TOKEN
+    const origSession = process.env.CC_HAHA_SESSION_ID
+    const origFetch = globalThis.fetch
+
+    process.env.CC_HAHA_DESKTOP_SERVER_URL = 'http://127.0.0.1:41999'
+    process.env.CC_HAHA_SESSION_COLLABORATION_TOKEN = 'tok-coalesce'
+    process.env.CC_HAHA_SESSION_ID = 'sess-coalesce'
+
+    const received: ComputerUsePreviewEvent[] = []
+    let releaseFirst!: () => void
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve
+    })
+    let postCount = 0
+
+    globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      if (body.action === 'status') {
+        return new Response(JSON.stringify({ enabled: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+      if (++postCount === 1) {
+        await firstGate
+      }
+      received.push(body as unknown as ComputerUsePreviewEvent)
+      return new Response(JSON.stringify({ ok: true, published: true, enabled: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }) as typeof fetch
+
+    try {
+      await beginComputerUsePreviewToolCall({
+        toolName: 'js',
+        args: { code: 'var app = await cua.getApp("网易云音乐")' },
+      })
+      await publishComputerUseObservedFrame({
+        base64: '/9j/FRAME',
+        mimeType: 'image/jpeg',
+        width: 640,
+        height: 400,
+        appName: '网易云音乐',
+        bundleId: 'com.netease.163music',
+      })
+      // Next frameless tool call coalesces onto the queued frame and must preserve bundleId/frame.
+      await beginComputerUsePreviewToolCall({
+        toolName: 'js',
+        args: { code: 'await app.click([20, 30])' },
+      })
+
+      releaseFirst()
+      await endComputerUsePreviewTurn()
+
+      const frameEvent = received.find((event) => Boolean(event.frameDataUrl))
+      expect(frameEvent).toMatchObject({
+        appName: '网易云音乐',
+        bundleId: 'com.netease.163music',
+        actionLabel: 'Click',
+        frameDataUrl: 'data:image/jpeg;base64,/9j/FRAME',
+      })
+    } finally {
+      globalThis.fetch = origFetch
+      if (origUrl === undefined) delete process.env.CC_HAHA_DESKTOP_SERVER_URL
+      else process.env.CC_HAHA_DESKTOP_SERVER_URL = origUrl
+      if (origToken === undefined) delete process.env.CC_HAHA_SESSION_COLLABORATION_TOKEN
+      else process.env.CC_HAHA_SESSION_COLLABORATION_TOKEN = origToken
+      if (origSession === undefined) delete process.env.CC_HAHA_SESSION_ID
+      else process.env.CC_HAHA_SESSION_ID = origSession
+    }
+  })
+
+  test('CLI queue applies latest-frame-wins backpressure when multiple JPEG frames queue while HTTP POST is in flight', async () => {
+    const origUrl = process.env.CC_HAHA_DESKTOP_SERVER_URL
+    const origToken = process.env.CC_HAHA_SESSION_COLLABORATION_TOKEN
+    const origSession = process.env.CC_HAHA_SESSION_ID
+    const origFetch = globalThis.fetch
+
+    process.env.CC_HAHA_DESKTOP_SERVER_URL = 'http://127.0.0.1:41998'
+    process.env.CC_HAHA_SESSION_COLLABORATION_TOKEN = 'tok-lfw'
+    process.env.CC_HAHA_SESSION_ID = 'sess-lfw'
+
+    const received: ComputerUsePreviewEvent[] = []
+    let releaseFirst!: () => void
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve
+    })
+    let postCount = 0
+
+    globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      if (body.action === 'status') {
+        return new Response(JSON.stringify({ enabled: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+      if (++postCount === 1) {
+        await firstGate
+      }
+      received.push(body as unknown as ComputerUsePreviewEvent)
+      return new Response(JSON.stringify({ ok: true, published: true, enabled: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }) as typeof fetch
+
+    try {
+      await beginComputerUsePreviewToolCall({
+        toolName: 'js',
+        args: { code: 'var app = await cua.getApp("Notes")' },
+      })
+      await publishComputerUsePreviewEvent({
+        sessionId: 'sess-lfw',
+        status: 'active',
+        frameDataUrl: 'data:image/jpeg;base64,FRAME1',
+        width: 640,
+        height: 400,
+      })
+      await publishComputerUsePreviewEvent({
+        sessionId: 'sess-lfw',
+        status: 'active',
+        frameDataUrl: 'data:image/jpeg;base64,FRAME2',
+        width: 640,
+        height: 400,
+      })
+      await publishComputerUsePreviewEvent({
+        sessionId: 'sess-lfw',
+        status: 'active',
+        frameDataUrl: 'data:image/jpeg;base64,FRAME3',
+        width: 640,
+        height: 400,
+      })
+
+      releaseFirst()
+      await endComputerUsePreviewTurn()
+
+      const frameUrls = received
+        .map((e) => e.frameDataUrl)
+        .filter((d): d is string => Boolean(d))
+      expect(frameUrls).toEqual(['data:image/jpeg;base64,FRAME3'])
+    } finally {
+      globalThis.fetch = origFetch
+      if (origUrl === undefined) delete process.env.CC_HAHA_DESKTOP_SERVER_URL
+      else process.env.CC_HAHA_DESKTOP_SERVER_URL = origUrl
+      if (origToken === undefined) delete process.env.CC_HAHA_SESSION_COLLABORATION_TOKEN
+      else process.env.CC_HAHA_SESSION_COLLABORATION_TOKEN = origToken
+      if (origSession === undefined) delete process.env.CC_HAHA_SESSION_ID
+      else process.env.CC_HAHA_SESSION_ID = origSession
+    }
+  })
+
+  test('summarizes Windows desktop launch/focus-window targets and propagates windowId metadata', async () => {
+    expect(summarizeComputerUseAction('desktop', {
+      command: 'launch',
+      args: ['Notepad'],
+    })).toEqual({
+      appName: 'Notepad',
+      actionLabel: 'launch · Notepad',
+    })
+    expect(summarizeComputerUseAction('desktop', {
+      command: 'focus-window',
+      args: ['w-0x1020'],
+    })).toEqual({
+      windowId: 'w-0x1020',
+      actionLabel: 'focus-window · w-0x1020',
+    })
+
+    const published: ComputerUsePreviewEvent[] = []
+    registerInProcessComputerUsePreviewRuntime({
+      isEnabled: () => true,
+      publish: (event) => {
+        published.push(event)
+      },
+    })
+
+    await beginComputerUsePreviewToolCall({
+      sessionId: 'sess-win-meta',
+      toolName: 'desktop',
+      args: { command: 'launch', args: ['Notepad'] },
+    })
+    await updateComputerUsePreviewTarget({
+      appName: 'Notepad',
+      windowId: 'w-0x2040',
+    })
+    expect(published.at(-1)).toMatchObject({
+      appName: 'Notepad',
+      windowId: 'w-0x2040',
+    })
+    await endComputerUsePreviewTurn('sess-win-meta')
   })
 })

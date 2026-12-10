@@ -10,6 +10,7 @@ export type ComputerUsePreviewEvent = {
   platform: 'darwin' | 'win32' | 'linux'
   appName?: string
   bundleId?: string
+  windowId?: string
   actionLabel?: string
   frameDataUrl?: string
   width?: number

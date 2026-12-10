@@ -375,13 +375,22 @@ export function LiveAutomationPip({
     workspaceOpen.browser(sessionId, browserTrack.subtitle ?? undefined)
   }, [browserTrack, sessionId])
 
+  const canFocusControlledApp = Boolean(computerTrack?.appBundleId || computerTrack?.appWindowId)
+
   const handleFocusControlledApp = useCallback(() => {
     const bundleId = computerTrack?.appBundleId
-    if (!bundleId) return
-    void computerUseApi.focusApp(bundleId).catch(() => {
+    const windowId = computerTrack?.appWindowId
+    if (!bundleId && !windowId) return
+    const target = bundleId && !windowId
+      ? bundleId
+      : {
+          ...(bundleId ? { bundleId } : {}),
+          ...(windowId ? { windowId } : {}),
+        }
+    void computerUseApi.focusApp(target).catch(() => {
       addToast({ type: 'error', message: t('livePip.action.focusAppFailed') })
     })
-  }, [addToast, computerTrack?.appBundleId, t])
+  }, [addToast, computerTrack?.appBundleId, computerTrack?.appWindowId, t])
 
   if (!enabled || !visible || !pipSupported || !sessionId || !sessionPip || sessionPip.dismissed || !track) {
     return null
@@ -391,10 +400,14 @@ export function LiveAutomationPip({
   const isTakeover = track.status === 'takeover'
   const isLive = track.status === 'active'
   const sourceLabel = isBrowser ? t('livePip.source.browser') : t('livePip.source.computer')
-  const displayTitle = displayedFrame?.title || track.title || sourceLabel
+  const displayTitle = isReplayMode
+    ? (displayedFrame?.title || track.title || sourceLabel)
+    : (track.title || displayedFrame?.title || sourceLabel)
   const displayAction = isTakeover
     ? (track.takeoverMessage || t('livePip.takeoverHint'))
-    : (displayedFrame?.label || track.actionLabel || track.subtitle || '')
+    : isReplayMode
+      ? (displayedFrame?.label || track.actionLabel || track.subtitle || '')
+      : (track.actionLabel || displayedFrame?.label || track.subtitle || '')
   const statusTone = isTakeover ? 'warning' : isLive ? 'info' : 'neutral'
   const statusBadgeLabel = isTakeover
     ? t('livePip.badge.takeover')
@@ -582,7 +595,7 @@ export function LiveAutomationPip({
               </>
             ) : (
               <>
-                {computerTrack?.appBundleId && (
+                {canFocusControlledApp && (
                   <IconButton
                     icon={<ExternalLink size={12} strokeWidth={1.75} aria-hidden="true" />}
                     label={t('livePip.action.focusApp')}
@@ -753,7 +766,7 @@ export function LiveAutomationPip({
                 >
                   {t('livePip.action.expandWorkspace')}
                 </Button>
-              ) : computerTrack?.appBundleId ? (
+              ) : canFocusControlledApp ? (
                 <Button
                   size="sm"
                   variant="secondary"

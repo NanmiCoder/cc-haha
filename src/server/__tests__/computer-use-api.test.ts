@@ -961,4 +961,13 @@ describe('POST /api/computer-use/focus-app', () => {
       })
     }
   })
+
+  it('formats agent-desktop focus-window arguments with --window-id flag', async () => {
+    const mod = await importComputerUseApi()
+    expect(mod.buildFocusWindowArgs('w-0x1234')).toEqual([
+      'focus-window',
+      '--window-id',
+      'w-0x1234',
+    ])
+  })
 })

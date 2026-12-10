@@ -6,9 +6,9 @@ import UniformTypeIdentifiers
 
 struct LivePreviewConfig: Equatable, Sendable {
     var enabled: Bool = false
-    var intervalMs: Int = 180
-    var maxWidth: Int = 560
-    var jpegQuality: Double = 0.62
+    var intervalMs: Int = 100
+    var maxWidth: Int = 640
+    var jpegQuality: Double = 0.68
 
     static let minIntervalMs = 80
     static let maxIntervalMs = 1_000
@@ -25,16 +25,16 @@ struct LivePreviewConfig: Equatable, Sendable {
     ) -> LivePreviewConfig {
         let clampedInterval = min(
             maxIntervalMs,
-            max(minIntervalMs, intervalMs ?? 180)
+            max(minIntervalMs, intervalMs ?? 100)
         )
         let clampedWidth = min(
             maxMaxWidth,
-            max(minMaxWidth, maxWidth ?? 560)
+            max(minMaxWidth, maxWidth ?? 640)
         )
-        let rawQuality = jpegQuality ?? 0.62
+        let rawQuality = jpegQuality ?? 0.68
         let clampedQuality = rawQuality.isFinite
             ? min(maxJpegQuality, max(minJpegQuality, rawQuality))
-            : 0.62
+            : 0.68
         return LivePreviewConfig(
             enabled: enabled,
             intervalMs: clampedInterval,
@@ -57,17 +57,49 @@ struct EncodedLivePreviewFrame: Equatable, Sendable {
 }
 
 enum LivePreviewEncoder {
+    /// Sample an 8x8 grid of BGRA pixels and reject buffers whose alpha channel
+    /// is completely zero (blank/unpainted ScreenCaptureKit frames, matching
+    /// Codex's 8x8 OffscreenCanvas alpha guard).
+    static func isBlankOrTransparent(frame: WindowCaptureStreamFrame) -> Bool {
+        guard frame.width > 0,
+              frame.height > 0,
+              frame.bytesPerRow >= frame.width * 4,
+              frame.bytes.count >= frame.bytesPerRow * frame.height else {
+            return true
+        }
+        let sampleCols = min(8, frame.width)
+        let sampleRows = min(8, frame.height)
+        return frame.bytes.withUnsafeBytes { raw in
+            guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                return true
+            }
+            for rowStep in 0..<sampleRows {
+                let y = sampleRows == 1
+                    ? 0
+                    : (rowStep * (frame.height - 1)) / (sampleRows - 1)
+                let rowOffset = y * frame.bytesPerRow
+                for colStep in 0..<sampleCols {
+                    let x = sampleCols == 1
+                        ? 0
+                        : (colStep * (frame.width - 1)) / (sampleCols - 1)
+                    let alpha = ptr[rowOffset + x * 4 + 3]
+                    if alpha > 0 {
+                        return false
+                    }
+                }
+            }
+            return true
+        }
+    }
+
     /// Downscale a BGRA `WindowCaptureStreamFrame` into a compact JPEG payload.
-    /// Runs completely off the main actor; returns nil on malformed buffers.
+    /// Runs completely off the main actor; returns nil on malformed or blank buffers.
     static func encodeJPEG(
         frame: WindowCaptureStreamFrame,
         maxWidth: Int,
         quality: Double
     ) -> EncodedLivePreviewFrame? {
-        guard frame.width > 0,
-              frame.height > 0,
-              frame.bytesPerRow >= frame.width * 4,
-              frame.bytes.count >= frame.bytesPerRow * frame.height else {
+        guard !isBlankOrTransparent(frame: frame) else {
             return nil
         }
 
@@ -170,16 +202,24 @@ enum LivePreviewEncoder {
 
 /// Throttled live-preview frame publisher owned by `Daemon`.
 ///
-/// Piggybacks on the daemon's existing ScreenCaptureKit `WindowCaptureStream`
-/// mailbox so enabling live preview never starts a second capture stream or
-/// triggers additional TCC prompts. Completely inert when `config.enabled` is
-/// `false`.
+/// Uses a dedicated turn-scoped `desktopIndependentWindow` preview stream
+/// (modeled on Codex's `RemoteHostedPIPWindowRenderer`) with an immediate seed
+/// capture for static/covered/other-Space/Stage-Manager windows, falling back
+/// to the daemon's `WindowCaptureStream` snapshot provider when no dedicated
+/// controller is attached (e.g. unit tests). Completely inert when
+/// `config.enabled` is `false`.
 @MainActor
 final class LivePreviewStreamer {
     typealias AppMetadataLookup = @MainActor (pid_t) -> (appName: String?, bundleId: String?)
     typealias FrameEncoder = @Sendable (WindowCaptureStreamFrame, Int, Double) async -> EncodedLivePreviewFrame?
 
+    private enum SnapshotOrigin: Equatable {
+        case dedicatedPreview
+        case fallbackWindowStream
+    }
+
     private let snapshotProvider: () -> WindowCapturePreviewSnapshot?
+    private let captureController: LivePreviewWindowCaptureController?
     private let cursorPositionProvider: () -> CGPoint?
     private let appMetadataLookup: AppMetadataLookup
     private let frameEncoder: FrameEncoder
@@ -189,13 +229,17 @@ final class LivePreviewStreamer {
     private var activeEncodeEpoch: UInt64?
     private var emitter: ((Data) -> Void)?
     private var loopTask: Task<Void, Never>?
+    private var lastSentOrigin: SnapshotOrigin?
     private var lastSentGeneration: UInt64?
     private var lastSentSequence: UInt64?
     private var lastSentCursor: LivePreviewNormalizedCursor?
     private var emittedAnyFrameInTurn = false
+    private var lastTarget: ProvenProcessTarget?
+    private var lastPreferredWindowID: CGWindowID?
 
     init(
         snapshotProvider: @escaping () -> WindowCapturePreviewSnapshot?,
+        captureController: LivePreviewWindowCaptureController? = nil,
         cursorPositionProvider: @escaping () -> CGPoint?,
         appMetadataLookup: @escaping AppMetadataLookup = { pid in
             let app = NSRunningApplication(processIdentifier: pid)
@@ -212,12 +256,35 @@ final class LivePreviewStreamer {
         }
     ) {
         self.snapshotProvider = snapshotProvider
+        self.captureController = captureController
         self.cursorPositionProvider = cursorPositionProvider
         self.appMetadataLookup = appMetadataLookup
         self.frameEncoder = frameEncoder
+        captureController?.onGeometryChanged = { [weak self] in
+            self?.handleGeometryChanged()
+        }
     }
 
     var isEnabled: Bool { config.enabled }
+
+    func setTarget(
+        _ target: ProvenProcessTarget?,
+        preferredWindowID: CGWindowID? = nil
+    ) {
+        let nextPreferred = preferredWindowID
+            ?? (target == lastTarget ? lastPreferredWindowID : nil)
+        let changed = target != lastTarget || nextPreferred != lastPreferredWindowID
+        lastTarget = target
+        lastPreferredWindowID = nextPreferred
+        captureController?.setTarget(target, preferredWindowID: nextPreferred)
+        if changed, config.enabled, isTurnActive {
+            restartLoopIfNeeded()
+        }
+    }
+
+    func invalidateCapture() {
+        captureController?.stopCapture(clearDesiredTarget: false)
+    }
 
     func configure(
         _ next: LivePreviewConfig,
@@ -230,6 +297,7 @@ final class LivePreviewStreamer {
             turnEpoch &+= 1
             activeEncodeEpoch = nil
             stopLoop()
+            captureController?.stopCapture(clearDesiredTarget: false)
             resetDedupState()
             if wasEnabled && emittedAnyFrameInTurn {
                 emittedAnyFrameInTurn = false
@@ -258,7 +326,10 @@ final class LivePreviewStreamer {
         turnEpoch &+= 1
         activeEncodeEpoch = nil
         isTurnActive = false
+        lastTarget = nil
+        lastPreferredWindowID = nil
         stopLoop()
+        captureController?.stopCapture(clearDesiredTarget: true)
         resetDedupState()
         let shouldEmitStopped = config.enabled && emittedAnyFrameInTurn
         emittedAnyFrameInTurn = false
@@ -274,14 +345,43 @@ final class LivePreviewStreamer {
         config.enabled = false
         emitter = nil
         emittedAnyFrameInTurn = false
+        lastTarget = nil
+        lastPreferredWindowID = nil
         stopLoop()
+        captureController?.stopCapture(clearDesiredTarget: true)
         resetDedupState()
     }
 
     /// Exposed for deterministic tests: runs one poll/dedup/encode cycle.
     func pollOnce() async {
         guard config.enabled, isTurnActive, activeEncodeEpoch != turnEpoch else { return }
-        guard let snapshot = snapshotProvider() else { return }
+        let capturedEpoch = turnEpoch
+        if let captureController {
+            await captureController.ensureCapture(config: config)
+            guard config.enabled, isTurnActive, turnEpoch == capturedEpoch else { return }
+        }
+
+        let resolved: (origin: SnapshotOrigin, snapshot: WindowCapturePreviewSnapshot)?
+        if let captureController {
+            // Never fall back to the router's long-lived full-res WindowCaptureStream
+            // when a dedicated preview controller owns capture; doing so would
+            // encode full-resolution duplicate frames from a separate stream.
+            if let dedicated = captureController.latestSnapshot() {
+                resolved = (.dedicatedPreview, dedicated)
+            } else {
+                resolved = nil
+            }
+        } else if let fallback = snapshotProvider() {
+            resolved = (.fallbackWindowStream, fallback)
+        } else {
+            resolved = nil
+        }
+        guard let resolved else { return }
+        let origin = resolved.origin
+        let snapshot = resolved.snapshot
+        guard !LivePreviewEncoder.isBlankOrTransparent(frame: snapshot.frame) else {
+            return
+        }
 
         let normalizedCursor: LivePreviewNormalizedCursor?
         if let cursorPos = cursorPositionProvider() {
@@ -293,7 +393,8 @@ final class LivePreviewStreamer {
             normalizedCursor = nil
         }
 
-        let sameFrame = lastSentGeneration == snapshot.generation
+        let sameFrame = lastSentOrigin == origin
+            && lastSentGeneration == snapshot.generation
             && lastSentSequence == snapshot.frame.sequence
         let cursorMoved = hasMaterialCursorChange(from: lastSentCursor, to: normalizedCursor)
         if sameFrame && !cursorMoved {
@@ -307,7 +408,6 @@ final class LivePreviewStreamer {
         let windowID = snapshot.target.key.windowID
         let generation = snapshot.generation
         let sequence = frame.sequence
-        let capturedEpoch = turnEpoch
 
         activeEncodeEpoch = capturedEpoch
         defer {
@@ -327,6 +427,7 @@ final class LivePreviewStreamer {
             return
         }
 
+        lastSentOrigin = origin
         lastSentGeneration = generation
         lastSentSequence = sequence
         lastSentCursor = normalizedCursor
@@ -363,6 +464,7 @@ final class LivePreviewStreamer {
     }
 
     private func resetDedupState() {
+        lastSentOrigin = nil
         lastSentGeneration = nil
         lastSentSequence = nil
         lastSentCursor = nil
@@ -380,6 +482,12 @@ final class LivePreviewStreamer {
         default:
             return true
         }
+    }
+
+    private func handleGeometryChanged() {
+        guard config.enabled, isTurnActive else { return }
+        captureController?.markGeometryDirty()
+        restartLoopIfNeeded()
     }
 
     private func encodeFrameEvent(

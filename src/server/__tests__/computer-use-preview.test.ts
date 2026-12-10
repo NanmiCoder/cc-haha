@@ -86,6 +86,26 @@ describe('ComputerUsePreviewService & livePreviewBridge', () => {
       frameDataUrl: 'data:text/html;base64,PHNjcmlwdD4=',
     })
     expect(sanitized?.frameDataUrl).toBeUndefined()
+
+    // Accept valid windowId and image data URLs; reject invalid base64 or unsafe windowId.
+    const validWindow = sanitizeComputerUsePreviewEvent('sess-1', {
+      status: 'active',
+      platform: 'win32',
+      windowId: 'w-8623',
+      frameDataUrl: 'data:image/jpeg;base64,/9j/4AAQ',
+      width: 640,
+      height: 400,
+    })
+    expect(validWindow?.windowId).toBe('w-8623')
+    expect(validWindow?.frameDataUrl).toBe('data:image/jpeg;base64,/9j/4AAQ')
+
+    const badFields = sanitizeComputerUsePreviewEvent('sess-1', {
+      status: 'active',
+      windowId: 'bad;rm -rf /',
+      frameDataUrl: 'data:image/jpeg;base64,not valid base64!!!',
+    })
+    expect(badFields?.windowId).toBeUndefined()
+    expect(badFields?.frameDataUrl).toBeUndefined()
   })
 
   test('handleComputerUseLivePreviewApi serves GET status and scoped POST events', async () => {

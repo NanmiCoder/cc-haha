@@ -81,6 +81,15 @@ export function isDaemonLivePreviewSupported(): boolean {
   return daemonSupportsLivePreview
 }
 
+function parsePreviewCursor(rawCursor: unknown): { x: number; y: number } | undefined {
+  const cursorObj = rawCursor && typeof rawCursor === 'object'
+    ? (rawCursor as Record<string, unknown>)
+    : null
+  return cursorObj && typeof cursorObj.x === 'number' && typeof cursorObj.y === 'number'
+    ? { x: cursorObj.x, y: cursorObj.y }
+    : undefined
+}
+
 function emitDaemonPreviewEvent(raw: Record<string, unknown>): void {
   if (raw.event === 'preview_stopped') {
     for (const listener of previewListeners) {
@@ -98,12 +107,7 @@ function emitDaemonPreviewEvent(raw: Record<string, unknown>): void {
   ) {
     return
   }
-  const cursorObj = raw.cursor && typeof raw.cursor === 'object'
-    ? (raw.cursor as Record<string, unknown>)
-    : null
-  const cursor = cursorObj && typeof cursorObj.x === 'number' && typeof cursorObj.y === 'number'
-    ? { x: cursorObj.x, y: cursorObj.y }
-    : undefined
+  const cursor = parsePreviewCursor(raw.cursor)
   const parsed: DaemonPreviewFrameEvent = {
     event: 'preview_frame',
     data: raw.data,

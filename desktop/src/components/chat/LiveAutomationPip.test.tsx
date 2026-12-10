@@ -677,4 +677,68 @@ describe('LiveAutomationPip', () => {
       vi.unstubAllGlobals()
     }
   })
+
+  it('reflects live target metadata updates immediately while active and preserves per-frame labels in replay', () => {
+    useLivePreviewPipStore.setState({ enabled: true })
+
+    useLivePreviewPipStore.getState().ingestComputerUseEvent({
+      sessionId: 'sess-1',
+      status: 'active',
+      platform: 'darwin',
+      appName: 'com.netease.163music',
+      bundleId: 'com.netease.163music',
+      actionLabel: 'Inspect com.netease.163music',
+      frameDataUrl: 'data:image/jpeg;base64,FRAME1',
+      timestamp: 1_000,
+    })
+
+    render(<LiveAutomationPip sessionId="sess-1" visible />)
+    expect(screen.getByText('com.netease.163music')).toBeInTheDocument()
+
+    // Frameless metadata update arrives mid-turn while live -> header & footer update immediately.
+    act(() => {
+      useLivePreviewPipStore.getState().ingestComputerUseEvent({
+        sessionId: 'sess-1',
+        status: 'active',
+        platform: 'darwin',
+        appName: '网易云音乐',
+        bundleId: 'com.netease.163music',
+        actionLabel: 'Type text',
+        timestamp: 1_200,
+      })
+    })
+    expect(screen.getByText('网易云音乐')).toBeInTheDocument()
+    expect(screen.getByText('Type text')).toBeInTheDocument()
+
+    // Once ended, replay scrubber displays the historical frame's own title/label.
+    act(() => {
+      useLivePreviewPipStore.getState().markSessionTurnEnded('sess-1')
+    })
+    expect(screen.getByText('com.netease.163music')).toBeInTheDocument()
+    expect(screen.getByText('Inspect com.netease.163music')).toBeInTheDocument()
+  })
+
+  it('enables the focus-window button for Windows Computer Use sessions carrying windowId without bundleId', () => {
+    const focusSpy = vi.spyOn(computerUseApi, 'focusApp').mockResolvedValue({ ok: true })
+    useLivePreviewPipStore.setState({ enabled: true })
+
+    useLivePreviewPipStore.getState().ingestComputerUseEvent({
+      sessionId: 'sess-win',
+      status: 'active',
+      platform: 'win32',
+      appName: 'Notepad',
+      windowId: 'w-0x1234',
+      actionLabel: 'click · Notepad',
+      frameDataUrl: 'data:image/jpeg;base64,WIN_FRAME',
+      width: 640,
+      height: 360,
+      timestamp: 1_000,
+    })
+
+    render(<LiveAutomationPip sessionId="sess-win" visible />)
+    const focusBtn = screen.getByRole('button', { name: '切换到被控应用' })
+    fireEvent.click(focusBtn)
+    expect(focusSpy).toHaveBeenCalledWith({ windowId: 'w-0x1234' })
+    focusSpy.mockRestore()
+  })
 })

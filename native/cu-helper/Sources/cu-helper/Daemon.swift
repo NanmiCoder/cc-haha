@@ -115,15 +115,21 @@ public final class Daemon {
         }
         self.cursor = cursor
         self.windowCaptureProvider = windowCaptureProvider
-        self.livePreviewStreamer = LivePreviewStreamer(
+        let livePreviewCapture = LivePreviewWindowCaptureController()
+        let livePreviewStreamer = LivePreviewStreamer(
             snapshotProvider: { windowCaptureProvider?.latestPreviewSnapshot() },
+            captureController: livePreviewCapture,
             cursorPositionProvider: { cursor.position }
         )
+        self.livePreviewStreamer = livePreviewStreamer
         self.router = CommandRouter(
             cursor: cursor,
             capabilities: Capabilities(headless: false),
             inputMonitor: inputMonitor,
-            windowCaptureProvider: windowCaptureProvider
+            windowCaptureProvider: windowCaptureProvider,
+            onResolvedTarget: { [weak livePreviewStreamer] target, windowID in
+                livePreviewStreamer?.setTarget(target, preferredWindowID: windowID)
+            }
         )
     }
 
@@ -614,6 +620,7 @@ public final class Daemon {
         // hidden rather than framing frontmost; the command's defer below will
         // re-aim as soon as the real process is resolved.
         cursor.setVisualTarget(explicitOverlayTarget)
+        livePreviewStreamer.setTarget(explicitOverlayTarget, preferredWindowID: nil)
         cursor.show()
     }
 
@@ -628,6 +635,7 @@ public final class Daemon {
         }
         explicitOverlayTarget = target
         cursor.setVisualTarget(target)
+        livePreviewStreamer.setTarget(target, preferredWindowID: nil)
     }
 
     private func stopOverlaySession() {
@@ -733,6 +741,7 @@ public final class Daemon {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.router.invalidateWindowCaptureStream()
+                self.livePreviewStreamer.invalidateCapture()
                 // Re-warm cursor windows for the new screen set.
                 self.cursor.preload()
             }

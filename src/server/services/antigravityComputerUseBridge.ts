@@ -330,6 +330,10 @@ export async function createAntigravityComputerUseBridge(
 
   const releaseLock = async (): Promise<void> => {
     await endComputerUsePreviewTurn(sessionId).catch(() => {})
+    if (platform === 'darwin') {
+      const { overlayHide } = await import('../../utils/computerUse/cuHelperDaemon.js')
+      await overlayHide().catch(() => {})
+    }
     if (activeBridgeLock?.turn === lockTurn) {
       activeBridgeLock = null
     }

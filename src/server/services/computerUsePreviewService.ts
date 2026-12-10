@@ -8,7 +8,36 @@ import {
 
 const MAX_FRAME_DATA_URL_LENGTH = 1_800_000
 const MAX_TEXT_LENGTH = 240
-const DATA_URL_IMAGE_RE = /^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/
+const ALLOWED_IMAGE_DATA_URL_PREFIXES = [
+  'data:image/jpeg;base64,',
+  'data:image/png;base64,',
+  'data:image/webp;base64,',
+] as const
+const WINDOW_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/
+
+function isValidImageDataUrl(value: string): boolean {
+  if (value.length > MAX_FRAME_DATA_URL_LENGTH) return false
+  let payloadStart = -1
+  for (const prefix of ALLOWED_IMAGE_DATA_URL_PREFIXES) {
+    if (value.startsWith(prefix)) {
+      payloadStart = prefix.length
+      break
+    }
+  }
+  if (payloadStart < 0 || payloadStart >= value.length) return false
+  for (let i = payloadStart; i < value.length; i++) {
+    const code = value.charCodeAt(i)
+    const isValidBase64Char =
+      (code >= 65 && code <= 90)    // A-Z
+      || (code >= 97 && code <= 122) // a-z
+      || (code >= 48 && code <= 57)  // 0-9
+      || code === 43                 // +
+      || code === 47                 // /
+      || code === 61                 // =
+    if (!isValidBase64Char) return false
+  }
+  return true
+}
 
 export type ComputerUsePreviewServiceDeps = {
   isEnabled?: () => Promise<boolean> | boolean
@@ -41,6 +70,16 @@ function normalizeCursor(value: unknown): { x: number; y: number } | null | unde
   }
 }
 
+function sanitizeWindowId(value: unknown): string | undefined {
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) {
+    return String(value)
+  }
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  if (!trimmed || !WINDOW_ID_RE.test(trimmed)) return undefined
+  return trimmed
+}
+
 export function sanitizeComputerUsePreviewEvent(
   sessionId: string,
   raw: unknown,
@@ -55,15 +94,11 @@ export function sanitizeComputerUsePreviewEvent(
       : (process.platform === 'win32' || process.platform === 'linux' ? process.platform : 'darwin')
 
   let frameDataUrl: string | undefined
-  if (typeof record.frameDataUrl === 'string') {
-    if (
-      record.frameDataUrl.length <= MAX_FRAME_DATA_URL_LENGTH
-      && DATA_URL_IMAGE_RE.test(record.frameDataUrl)
-    ) {
-      frameDataUrl = record.frameDataUrl
-    }
+  if (typeof record.frameDataUrl === 'string' && isValidImageDataUrl(record.frameDataUrl)) {
+    frameDataUrl = record.frameDataUrl
   }
 
+  const windowId = sanitizeWindowId(record.windowId)
   const width = typeof record.width === 'number' && Number.isFinite(record.width) && record.width > 0
     ? Math.round(record.width)
     : undefined
@@ -77,6 +112,7 @@ export function sanitizeComputerUsePreviewEvent(
     platform,
     ...(clampText(record.appName) ? { appName: clampText(record.appName) } : {}),
     ...(clampText(record.bundleId, 200) ? { bundleId: clampText(record.bundleId, 200) } : {}),
+    ...(windowId ? { windowId } : {}),
     ...(clampText(record.actionLabel) ? { actionLabel: clampText(record.actionLabel) } : {}),
     ...(frameDataUrl ? { frameDataUrl } : {}),
     ...(width !== undefined ? { width } : {}),

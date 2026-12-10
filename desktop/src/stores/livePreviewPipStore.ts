@@ -33,6 +33,7 @@ export type ComputerUsePreviewPayload = {
   platform: 'darwin' | 'win32' | 'linux'
   appName?: string
   bundleId?: string
+  windowId?: string
   actionLabel?: string
   frameDataUrl?: string
   width?: number
@@ -61,6 +62,7 @@ export type LivePreviewTrack = {
   actionLabel?: string
   takeoverMessage?: string
   appBundleId?: string
+  appWindowId?: string
   browserTabId?: string
   browserTarget?: 'workspace' | 'chrome'
   cursor?: LivePreviewCursor | null
@@ -329,6 +331,8 @@ export const useLivePreviewPipStore = create<LivePreviewPipStore>((set, get) => 
       const nextTitle = incomingAppName || (isNewRun ? '' : previous?.title) || ''
       const nextBundleId = event.bundleId?.trim()
         || (isNewRun || switchedApp ? undefined : previous?.appBundleId)
+      const nextWindowId = event.windowId?.trim()
+        || (isNewRun || switchedApp ? undefined : previous?.appWindowId)
       const nextActionLabel = event.actionLabel?.trim() || (isNewRun ? undefined : previous?.actionLabel)
       const nextCursor = event.cursor !== undefined
         ? normalizeCursor(event.cursor)
@@ -368,6 +372,7 @@ export const useLivePreviewPipStore = create<LivePreviewPipStore>((set, get) => 
         subtitle: nextActionLabel,
         actionLabel: nextActionLabel,
         appBundleId: nextBundleId,
+        appWindowId: nextWindowId,
         cursor: nextStatus === 'ended' ? null : nextCursor,
         latestFrame,
         frames,

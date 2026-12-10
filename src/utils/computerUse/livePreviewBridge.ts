@@ -5,6 +5,12 @@ import {
   subscribeDaemonPreviewEvents,
   type DaemonPreviewEvent,
 } from './cuHelperDaemon.js'
+import {
+  configureAgentDesktopPreview,
+  subscribeAgentDesktopPreviewEvents,
+  updateAgentDesktopPreviewTarget,
+  type AgentDesktopPreviewEvent,
+} from './agentDesktopPreview.js'
 
 export type ComputerUsePreviewPayloadInput = Omit<ComputerUsePreviewEvent, 'platform' | 'timestamp'> & {
   platform?: 'darwin' | 'win32' | 'linux'
@@ -23,6 +29,11 @@ const FALLBACK_FRAME_MAX_WIDTH = 720
 const FALLBACK_FRAME_JPEG_QUALITY = 70
 const CLI_END_FLUSH_TIMEOUT_MS = 1_500
 const OBSERVED_FRAME_SETTLE_TIMEOUT_MS = 500
+const BUNDLE_ID_RE = /^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+){2,}$/
+
+function looksLikeBundleId(value: string | undefined): boolean {
+  return Boolean(value && BUNDLE_ID_RE.test(value.trim()))
+}
 
 let inProcessRuntime: InProcessRuntime | null = null
 let cachedRemoteEnabled: { value: boolean; fetchedAt: number } | null = null
@@ -30,7 +41,9 @@ let activeDaemonSessionId: string | null = null
 let activeDaemonActionLabel: string | undefined
 let activeDaemonAppName: string | undefined
 let activeDaemonBundleId: string | undefined
+let activeDaemonWindowId: string | undefined
 let activeDaemonUnsub: (() => void) | null = null
+let activeWindowsPreviewUnsub: (() => void) | null = null
 let activePreviewSessions = new Set<string>()
 const sessionPreviewGenerations = new Map<string, number>()
 const suppressResultFrameBySession = new Map<string, boolean>()
@@ -141,16 +154,25 @@ function stopActiveDaemonPreview(expectedSessionId?: string): void {
     return
   }
   const hadActiveDaemon = activeDaemonSessionId !== null || activeDaemonUnsub !== null
+  const hadActiveWindowsPreview = activeWindowsPreviewUnsub !== null
   if (activeDaemonUnsub) {
     activeDaemonUnsub()
     activeDaemonUnsub = null
+  }
+  if (activeWindowsPreviewUnsub) {
+    activeWindowsPreviewUnsub()
+    activeWindowsPreviewUnsub = null
   }
   activeDaemonSessionId = null
   activeDaemonActionLabel = undefined
   activeDaemonAppName = undefined
   activeDaemonBundleId = undefined
+  activeDaemonWindowId = undefined
   if (process.platform === 'darwin' && hadActiveDaemon) {
     void configureDaemonPreview(false).catch(() => {})
+  }
+  if (hadActiveWindowsPreview || process.platform === 'win32') {
+    void configureAgentDesktopPreview(false).catch(() => {})
   }
 }
 
@@ -176,22 +198,28 @@ function enqueueCliPreviewPost(
   if (event.status === 'active') {
     const tail = cliPendingQueue[cliPendingQueue.length - 1]
     if (tail && tail.event.status === 'active' && tail.endpoint.sessionId === endpoint.sessionId) {
-      // Coalesce rapid active frames within the same turn while keeping an
-      // already-queued screenshot if the newer update carries metadata only.
+      // Latest-frame-wins backpressure: coalesce rapid active frames while
+      // preserving an already-queued screenshot and resolved metadata when a
+      // metadata-only update follows.
       tail.event = event.frameDataUrl
         ? event
         : {
+            ...tail.event,
             ...event,
+            ...(event.appName ? { appName: event.appName } : tail.event.appName ? { appName: tail.event.appName } : {}),
+            ...(event.bundleId ? { bundleId: event.bundleId } : tail.event.bundleId ? { bundleId: tail.event.bundleId } : {}),
+            ...(event.windowId ? { windowId: event.windowId } : tail.event.windowId ? { windowId: tail.event.windowId } : {}),
             ...(tail.event.frameDataUrl ? { frameDataUrl: tail.event.frameDataUrl } : {}),
             ...(tail.event.width !== undefined ? { width: tail.event.width } : {}),
             ...(tail.event.height !== undefined ? { height: tail.event.height } : {}),
+            ...(event.cursor !== undefined ? { cursor: event.cursor } : tail.event.cursor !== undefined ? { cursor: tail.event.cursor } : {}),
           }
     } else {
       cliPendingQueue.push({ endpoint, event })
     }
   } else {
-    // Drop a trailing frameless active event for this ending turn, but preserve
-    // a trailing active frame that holds a screenshot so it lands before ended.
+    // Drop a trailing frameless active event for this ending turn, while
+    // preserving a trailing screenshot so replay captures the final frame.
     const tail = cliPendingQueue[cliPendingQueue.length - 1]
     if (
       tail
@@ -255,6 +283,7 @@ export async function publishComputerUsePreviewEvent(
     platform: input.platform ?? currentPlatform(),
     ...(input.appName ? { appName: input.appName } : {}),
     ...(input.bundleId ? { bundleId: input.bundleId } : {}),
+    ...(input.windowId ? { windowId: input.windowId } : {}),
     ...(input.actionLabel ? { actionLabel: input.actionLabel } : {}),
     ...(frameDataUrl ? { frameDataUrl } : {}),
     ...(typeof input.width === 'number' ? { width: input.width } : {}),
@@ -292,7 +321,7 @@ export async function publishComputerUsePreviewEvent(
 export function summarizeComputerUseAction(
   toolName: string,
   args: unknown,
-): { appName?: string; actionLabel: string } {
+): { appName?: string; bundleId?: string; windowId?: string; actionLabel: string } {
   const record = args && typeof args === 'object' ? (args as Record<string, unknown>) : {}
   const normalizedTool = toolName.trim().toLowerCase()
 
@@ -300,19 +329,24 @@ export function summarizeComputerUseAction(
     const code = typeof record.code === 'string' ? record.code : ''
     const getAppMatch = /cua\.getApp\(\s*["'`]([^"'`]+)["'`]\s*\)/.exec(code)
     const appName = getAppMatch?.[1]?.trim()
+    const bundleId = looksLikeBundleId(appName) ? appName : undefined
+    const targetMeta = {
+      appName,
+      ...(bundleId ? { bundleId } : {}),
+    }
 
-    if (/\.drag\s*\(/.test(code)) return { appName, actionLabel: appName ? `Drag in ${appName}` : 'Drag' }
-    if (/\.typeText\s*\(|\.paste\s*\(/.test(code)) return { appName, actionLabel: appName ? `Type in ${appName}` : 'Type text' }
-    if (/\.pressKey\s*\(/.test(code)) return { appName, actionLabel: appName ? `Press key in ${appName}` : 'Press key' }
-    if (/\.click\s*\(/.test(code)) return { appName, actionLabel: appName ? `Click in ${appName}` : 'Click' }
-    if (/\.scroll\s*\(/.test(code)) return { appName, actionLabel: appName ? `Scroll ${appName}` : 'Scroll' }
+    if (/\.drag\s*\(/.test(code)) return { ...targetMeta, actionLabel: appName ? `Drag in ${appName}` : 'Drag' }
+    if (/\.typeText\s*\(|\.paste\s*\(/.test(code)) return { ...targetMeta, actionLabel: appName ? `Type in ${appName}` : 'Type text' }
+    if (/\.pressKey\s*\(/.test(code)) return { ...targetMeta, actionLabel: appName ? `Press key in ${appName}` : 'Press key' }
+    if (/\.click\s*\(/.test(code)) return { ...targetMeta, actionLabel: appName ? `Click in ${appName}` : 'Click' }
+    if (/\.scroll\s*\(/.test(code)) return { ...targetMeta, actionLabel: appName ? `Scroll ${appName}` : 'Scroll' }
     if (/\.getAXStateAndScreenshot\s*\(|\.getScreenshot\s*\(/.test(code)) {
-      return { appName, actionLabel: appName ? `Inspect ${appName}` : 'Capture window' }
+      return { ...targetMeta, actionLabel: appName ? `Inspect ${appName}` : 'Capture window' }
     }
     if (/\.getAXState\s*\(/.test(code)) {
-      return { appName, actionLabel: appName ? `Read UI of ${appName}` : 'Read accessibility tree' }
+      return { ...targetMeta, actionLabel: appName ? `Read UI of ${appName}` : 'Read accessibility tree' }
     }
-    if (appName) return { appName, actionLabel: `Operate ${appName}` }
+    if (appName) return { ...targetMeta, actionLabel: `Operate ${appName}` }
     return { actionLabel: 'Run Computer Use script' }
   }
 
@@ -322,41 +356,81 @@ export function summarizeComputerUseAction(
 
   if (normalizedTool === 'desktop') {
     const command = typeof record.command === 'string' ? record.command.trim() : ''
-    const appFromArgs = extractDesktopTargetFromArgs(record.args)
-    const appName = appFromArgs
+    const extracted = extractDesktopTargetFromArgs(command, record.args)
+    const appName = extracted.appName
       || (typeof record.app === 'string' ? record.app.trim() : undefined)
       || (typeof record.title === 'string' ? record.title.trim() : undefined)
       || undefined
+    const windowId = extracted.windowId
+    const displayTarget = appName || windowId
     const label = command
-      ? (appName ? `${command} · ${appName}` : command)
-      : (appName ? `Operate ${appName}` : 'Operate desktop')
-    return { appName, actionLabel: label }
+      ? (displayTarget ? `${command} · ${displayTarget}` : command)
+      : (displayTarget ? `Operate ${displayTarget}` : 'Operate desktop')
+    return {
+      ...(appName ? { appName } : {}),
+      ...(windowId ? { windowId } : {}),
+      actionLabel: label,
+    }
   }
 
   return { actionLabel: toolName }
 }
 
-function extractDesktopTargetFromArgs(args: unknown): string | undefined {
-  if (!Array.isArray(args)) return undefined
-  const flags = new Set(['--app', '--window', '--title', '-a'])
+function extractDesktopTargetFromArgs(
+  command: string,
+  args: unknown,
+): { appName?: string; windowId?: string } {
+  if (!Array.isArray(args)) return {}
+  let appName: string | undefined
+  let windowId: string | undefined
+  const appFlags = new Set(['--app', '--title', '-a'])
+  const windowFlags = new Set(['--window', '--window-id'])
   for (let i = 0; i < args.length; i++) {
     const raw = args[i]
     if (typeof raw !== 'string') continue
     const token = raw.trim()
-    if (flags.has(token)) {
+    if (appFlags.has(token)) {
       const next = args[i + 1]
       if (typeof next === 'string' && next.trim() && !next.trim().startsWith('-')) {
-        return next.trim()
+        appName ??= next.trim()
       }
+      continue
     }
-    for (const prefix of ['--app=', '--window=', '--title=']) {
+    if (windowFlags.has(token)) {
+      const next = args[i + 1]
+      if (typeof next === 'string' && next.trim() && !next.trim().startsWith('-')) {
+        windowId ??= next.trim()
+      }
+      continue
+    }
+    for (const prefix of ['--app=', '--title=']) {
       if (token.startsWith(prefix)) {
         const value = token.slice(prefix.length).trim()
-        if (value) return value
+        if (value) appName ??= value
+      }
+    }
+    for (const prefix of ['--window=', '--window-id=']) {
+      if (token.startsWith(prefix)) {
+        const value = token.slice(prefix.length).trim()
+        if (value) windowId ??= value
       }
     }
   }
-  return undefined
+  const normalizedCommand = command.toLowerCase()
+  const firstPositional = args.find(
+    (entry): entry is string => typeof entry === 'string' && entry.trim().length > 0 && !entry.trim().startsWith('-'),
+  )?.trim()
+  if (firstPositional) {
+    if ((normalizedCommand === 'launch' || normalizedCommand === 'close-app') && !appName) {
+      appName = firstPositional
+    } else if (
+      (normalizedCommand === 'focus-window' || normalizedCommand === 'resize-window' || normalizedCommand === 'move-window')
+      && !windowId
+    ) {
+      windowId = firstPositional
+    }
+  }
+  return { appName, windowId }
 }
 
 function shouldSuppressResultFrame(toolName: string, args: unknown): boolean {
@@ -404,11 +478,15 @@ function handleDaemonPreviewEvent(event: DaemonPreviewEvent): void {
     stopActiveDaemonPreview(sessionId)
     return
   }
+  const windowId = event.windowId !== undefined ? String(event.windowId) : undefined
   if (event.appName) {
     activeDaemonAppName = event.appName
   }
   if (event.bundleId) {
     activeDaemonBundleId = event.bundleId
+  }
+  if (windowId) {
+    activeDaemonWindowId = windowId
   }
   const dataUrl = `data:${event.mimeType};base64,${event.data}`
   void publishComputerUsePreviewEvent({
@@ -417,6 +495,7 @@ function handleDaemonPreviewEvent(event: DaemonPreviewEvent): void {
     platform: 'darwin',
     appName: event.appName ?? activeDaemonAppName,
     bundleId: event.bundleId ?? activeDaemonBundleId,
+    windowId: windowId ?? activeDaemonWindowId,
     actionLabel: activeDaemonActionLabel,
     frameDataUrl: dataUrl,
     width: event.width,
@@ -456,6 +535,106 @@ async function prepareFallbackPreviewFrame(
   }
 }
 
+function applyTargetMetadata(next: {
+  appName?: string
+  bundleId?: string
+  windowId?: string
+}): { changed: boolean; appName?: string; bundleId?: string; windowId?: string } {
+  const rawName = next.appName?.trim() || undefined
+  const rawBundleId = next.bundleId?.trim() || (looksLikeBundleId(rawName) ? rawName : undefined)
+  const rawWindowId = next.windowId?.trim() || undefined
+  const prevAppName = activeDaemonAppName
+  const prevBundleId = activeDaemonBundleId
+  const prevWindowId = activeDaemonWindowId
+
+  const bundleSwitched = Boolean(rawBundleId && activeDaemonBundleId && rawBundleId !== activeDaemonBundleId)
+  const nameSwitchedWithoutBundle = Boolean(
+    rawName
+    && !rawBundleId
+    && activeDaemonAppName
+    && rawName !== activeDaemonAppName,
+  )
+
+  if (bundleSwitched) {
+    activeDaemonBundleId = rawBundleId
+    activeDaemonAppName = rawName ?? rawBundleId
+    activeDaemonWindowId = rawWindowId
+  } else {
+    if (rawBundleId) {
+      activeDaemonBundleId = rawBundleId
+    } else if (nameSwitchedWithoutBundle) {
+      activeDaemonBundleId = undefined
+    }
+    if (rawWindowId) {
+      activeDaemonWindowId = rawWindowId
+    } else if (nameSwitchedWithoutBundle) {
+      activeDaemonWindowId = undefined
+    }
+    if (rawName) {
+      const sameBundleRawFallback = Boolean(
+        looksLikeBundleId(rawName)
+        && activeDaemonBundleId === rawName
+        && activeDaemonAppName
+        && !looksLikeBundleId(activeDaemonAppName),
+      )
+      if (!sameBundleRawFallback) {
+        activeDaemonAppName = rawName
+      }
+    } else if (rawBundleId && !activeDaemonAppName) {
+      activeDaemonAppName = rawBundleId
+    }
+  }
+
+  return {
+    changed:
+      activeDaemonAppName !== prevAppName
+      || activeDaemonBundleId !== prevBundleId
+      || activeDaemonWindowId !== prevWindowId,
+    appName: activeDaemonAppName,
+    bundleId: activeDaemonBundleId,
+    windowId: activeDaemonWindowId,
+  }
+}
+
+/**
+ * Propagate resolved native target identity (`displayName` / `bundleId` / `windowId`)
+ * from `resolve_app_target`, AX-only `get_app_state` reads, or Windows/Linux
+ * `agent-desktop` commands so the PiP header and focus button stay accurate.
+ */
+export async function updateComputerUsePreviewTarget(options: {
+  appName?: string
+  bundleId?: string
+  windowId?: string
+}): Promise<void> {
+  if (!options.appName?.trim() && !options.bundleId?.trim() && !options.windowId?.trim()) return
+  if (pendingBeginPromise) {
+    await pendingBeginPromise.catch(() => {})
+  }
+  const sessionId = activeDaemonSessionId
+    || (activePreviewSessions.size === 1 ? [...activePreviewSessions][0] : undefined)
+  if (!sessionId || !activePreviewSessions.has(sessionId)) return
+  if (!isPreviewRuntimeEnabledSync()) {
+    stopActiveDaemonPreview(sessionId)
+    return
+  }
+  const { changed, appName, bundleId, windowId } = applyTargetMetadata(options)
+  if (process.platform === 'win32' || activeWindowsPreviewUnsub) {
+    updateAgentDesktopPreviewTarget({
+      ...(windowId ? { windowId } : {}),
+      ...(appName ? { app: appName } : {}),
+    })
+  }
+  if (!changed) return
+  await publishComputerUsePreviewEvent({
+    sessionId,
+    status: 'active',
+    appName,
+    bundleId,
+    windowId,
+    actionLabel: activeDaemonActionLabel,
+  })
+}
+
 /**
  * Forward a screenshot captured internally by `get_app_state` (e.g. during
  * `cua.getApp()` / `app.getAXState()`, where the REPL hides the image from the
@@ -469,6 +648,7 @@ export async function publishComputerUseObservedFrame(options: {
   height?: number
   appName?: string
   bundleId?: string
+  windowId?: string
 }): Promise<void> {
   if (!options.base64) return
   if (pendingBeginPromise) {
@@ -501,18 +681,17 @@ export async function publishComputerUseObservedFrame(options: {
       stopActiveDaemonPreview(sessionId)
       return
     }
-    const nextAppName = options.appName?.trim() || undefined
-    const nextBundleId = options.bundleId?.trim() || undefined
-    if (nextAppName && activeDaemonAppName && activeDaemonAppName !== nextAppName && !nextBundleId) {
-      activeDaemonBundleId = undefined
-    }
-    if (nextAppName) activeDaemonAppName = nextAppName
-    if (nextBundleId) activeDaemonBundleId = nextBundleId
+    const { appName, bundleId, windowId } = applyTargetMetadata({
+      appName: options.appName,
+      bundleId: options.bundleId,
+      windowId: options.windowId,
+    })
     await publishComputerUsePreviewEvent({
       sessionId,
       status: 'active',
-      appName: nextAppName ?? activeDaemonAppName,
-      bundleId: nextBundleId ?? activeDaemonBundleId,
+      appName,
+      bundleId,
+      windowId,
       actionLabel: activeDaemonActionLabel,
       frameDataUrl: prepared.dataUrl,
       ...(prepared.width !== undefined ? { width: prepared.width } : {}),
@@ -533,6 +712,49 @@ export async function publishComputerUseObservedFrame(options: {
     if (tracked.size === 0 && inFlightObservedFrames.get(sessionId) === tracked) {
       inFlightObservedFrames.delete(sessionId)
     }
+  }
+}
+
+function handleAgentDesktopPreviewEvent(event: AgentDesktopPreviewEvent): void {
+  const sessionId = activeDaemonSessionId
+  if (!sessionId) return
+  if (event.event === 'preview_stopped') {
+    return
+  }
+  if (inProcessRuntime?.isEnabledSync && !inProcessRuntime.isEnabledSync()) {
+    stopActiveDaemonPreview(sessionId)
+    return
+  }
+  if (!inProcessRuntime && cachedRemoteEnabled && !cachedRemoteEnabled.value) {
+    stopActiveDaemonPreview(sessionId)
+    return
+  }
+  const displayName = event.appName || event.title
+  if (displayName) {
+    activeDaemonAppName = displayName
+  }
+  if (event.windowId) {
+    activeDaemonWindowId = event.windowId
+  }
+  const dataUrl = `data:${event.mimeType};base64,${event.data}`
+  void publishComputerUsePreviewEvent({
+    sessionId,
+    status: 'active',
+    platform: 'win32',
+    appName: displayName ?? activeDaemonAppName,
+    windowId: event.windowId ?? activeDaemonWindowId,
+    actionLabel: activeDaemonActionLabel,
+    frameDataUrl: dataUrl,
+    width: event.width,
+    height: event.height,
+    cursor: event.cursor ?? null,
+  })
+}
+
+function ensureWindowsPreviewSubscribed(sessionId: string): void {
+  activeDaemonSessionId = sessionId
+  if (!activeWindowsPreviewUnsub) {
+    activeWindowsPreviewUnsub = subscribeAgentDesktopPreviewEvents(handleAgentDesktopPreviewEvent)
   }
 }
 
@@ -572,23 +794,31 @@ export async function beginComputerUsePreviewToolCall(options: {
     }
     suppressResultFrameBySession.set(sessionId, suppressResultFrame)
     activeDaemonActionLabel = summary.actionLabel
-    if (summary.appName) {
-      if (activeDaemonAppName && activeDaemonAppName !== summary.appName) {
-        activeDaemonBundleId = undefined
-      }
-      activeDaemonAppName = summary.appName
+    if (summary.appName || summary.bundleId || summary.windowId) {
+      applyTargetMetadata({
+        appName: summary.appName,
+        bundleId: summary.bundleId,
+        windowId: summary.windowId,
+      })
     }
 
     if (process.platform === 'darwin') {
       ensureDaemonPreviewSubscribed(sessionId)
       void configureDaemonPreview(true).catch(() => {})
+    } else if (process.platform === 'win32') {
+      ensureWindowsPreviewSubscribed(sessionId)
+      void configureAgentDesktopPreview(true, {
+        ...(activeDaemonWindowId || summary.windowId ? { windowId: activeDaemonWindowId ?? summary.windowId } : {}),
+        ...(activeDaemonAppName || summary.appName ? { app: activeDaemonAppName ?? summary.appName } : {}),
+      }).catch(() => {})
     }
 
     await publishComputerUsePreviewEvent({
       sessionId,
       status: 'active',
-      appName: summary.appName ?? activeDaemonAppName,
-      bundleId: activeDaemonBundleId,
+      appName: activeDaemonAppName ?? summary.appName,
+      bundleId: activeDaemonBundleId ?? summary.bundleId,
+      windowId: activeDaemonWindowId ?? summary.windowId,
       actionLabel: summary.actionLabel,
     })
 
@@ -648,8 +878,9 @@ export async function completeComputerUsePreviewToolCall(options: {
   await publishComputerUsePreviewEvent({
     sessionId: options.sessionId,
     status: 'active',
-    appName: options.appName ?? activeDaemonAppName,
+    appName: activeDaemonAppName ?? options.appName,
     bundleId: activeDaemonBundleId,
+    windowId: activeDaemonWindowId,
     actionLabel: options.actionLabel,
     frameDataUrl: prepared.dataUrl,
     ...(prepared.width !== undefined ? { width: prepared.width } : {}),
@@ -694,8 +925,11 @@ export function __resetLivePreviewBridgeForTests(): void {
   activeDaemonActionLabel = undefined
   activeDaemonAppName = undefined
   activeDaemonBundleId = undefined
+  activeDaemonWindowId = undefined
   activeDaemonUnsub?.()
   activeDaemonUnsub = null
+  activeWindowsPreviewUnsub?.()
+  activeWindowsPreviewUnsub = null
   activePreviewSessions.clear()
   sessionPreviewGenerations.clear()
   suppressResultFrameBySession.clear()

@@ -162,7 +162,7 @@ pub(crate) fn interop_is_available() -> bool {
     item_interop().is_ok()
 }
 
-fn item_for_window(handle: WindowHandle) -> Result<GraphicsCaptureItem, AdapterError> {
+pub(crate) fn item_for_window(handle: WindowHandle) -> Result<GraphicsCaptureItem, AdapterError> {
     let interop = item_interop()?;
     unsafe {
         interop
