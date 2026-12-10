@@ -593,6 +593,7 @@ final class LivePreviewWindowCaptureController {
     struct StreamSignature: Equatable, Sendable {
         let key: WindowCaptureStreamKey
         let associatedWindowIDs: [CGWindowID]
+        let intervalMs: Int
     }
 
     struct Runtime {
@@ -813,7 +814,8 @@ final class LivePreviewWindowCaptureController {
         )
         let nextSignature = StreamSignature(
             key: nextTarget.key,
-            associatedWindowIDs: plan.associatedWindowIDs
+            associatedWindowIDs: plan.associatedWindowIDs,
+            intervalMs: config.intervalMs
         )
 
         // Single-window desktopIndependentWindow streams track moves automatically

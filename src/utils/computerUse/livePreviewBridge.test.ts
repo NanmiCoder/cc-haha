@@ -1,5 +1,10 @@
+import { EventEmitter } from 'node:events'
 import { afterEach, describe, expect, test } from 'bun:test'
 import type { ComputerUsePreviewEvent } from '../../server/ws/events.js'
+import {
+  __resetDaemonClientForTests,
+  __setDaemonSocketForTests,
+} from './cuHelperDaemon.js'
 import {
   __resetLivePreviewBridgeForTests,
   beginComputerUsePreviewToolCall,
@@ -17,6 +22,7 @@ import {
 describe('livePreviewBridge', () => {
   afterEach(() => {
     __resetLivePreviewBridgeForTests()
+    __resetDaemonClientForTests()
   })
 
   test('is disabled by default when neither in-process runtime nor desktop env is configured', async () => {
@@ -333,9 +339,10 @@ describe('livePreviewBridge', () => {
   test('compresses oversized fallback screenshots (>1.8 MB) to JPEG instead of dropping them', async () => {
     const { getImageProcessor } = await import('../../tools/FileReadTool/imageProcessor.js')
     const processor = await getImageProcessor()
-    // Generate deterministic high-entropy RGB pixels so uncompressed/low-compression PNG > 1.8 MB base64.
-    const width = 1280
-    const height = 800
+    // Generate deterministic high-entropy RGB pixels wider than 1280px so
+    // uncompressed PNG exceeds 1.8 MB base64 and rescales cleanly to 1280px JPEG.
+    const width = 1600
+    const height = 1000
     const raw = Buffer.allocUnsafe(width * height * 3)
     let seed = 0x12345678
     for (let i = 0; i < raw.length; i++) {
@@ -375,7 +382,7 @@ describe('livePreviewBridge', () => {
     expect(frameEvents).toHaveLength(1)
     expect(frameEvents[0]?.frameDataUrl?.startsWith('data:image/jpeg;base64,')).toBe(true)
     expect(frameEvents[0]!.frameDataUrl!.length).toBeLessThan(1_800_000)
-    expect(frameEvents[0]?.width).toBe(720)
+    expect(frameEvents[0]?.width).toBe(1280)
   })
 
   test('drops in-flight observed or result frames if the turn ends during async compression', async () => {
@@ -744,5 +751,115 @@ describe('livePreviewBridge', () => {
       windowId: 'w-0x2040',
     })
     await endComputerUsePreviewTurn('sess-win-meta')
+  })
+
+  test('suppresses competing observed and tool-result frames once live daemon stream is active, while keeping metadata updates and post-switch fallbacks', async () => {
+    if (process.platform !== 'darwin') return
+
+    class FakeDaemonSocket extends EventEmitter {
+      destroyed = false
+      write(_data: string) {
+        return true
+      }
+      destroy() {
+        this.destroyed = true
+      }
+    }
+
+    const socket = new FakeDaemonSocket()
+    __setDaemonSocketForTests(socket as never, 1_000)
+
+    const published: ComputerUsePreviewEvent[] = []
+    registerInProcessComputerUsePreviewRuntime({
+      isEnabled: () => true,
+      publish: (event) => {
+        published.push(event)
+      },
+    })
+
+    const state = await beginComputerUsePreviewToolCall({
+      sessionId: 'sess-dedup',
+      toolName: 'js',
+      args: { code: 'var app = await cua.getApp("com.netease.163music")\nawait app.getAXStateAndScreenshot()' },
+    })
+
+    // Seed-only frame (sequence 0) does NOT suppress observed fallback frames yet.
+    socket.emit('data', Buffer.from(`${JSON.stringify({
+      event: 'preview_frame',
+      data: '/9j/SEED0',
+      mimeType: 'image/jpeg',
+      width: 1280,
+      height: 911,
+      sequence: 0,
+      windowId: 8623,
+      appName: 'com.netease.163music',
+      bundleId: 'com.netease.163music',
+    })}\n`))
+    await new Promise((r) => setTimeout(r, 10))
+
+    await publishComputerUseObservedFrame({
+      base64: '/9j/OBS_BEFORE_LIVE',
+      mimeType: 'image/jpeg',
+      width: 1057,
+      height: 752,
+      appName: 'com.netease.163music',
+      bundleId: 'com.netease.163music',
+    })
+    expect(published.some((e) => e.frameDataUrl === 'data:image/jpeg;base64,/9j/OBS_BEFORE_LIVE')).toBe(true)
+
+    // Live SCStream frame (sequence >= 1) takes ownership for this target.
+    socket.emit('data', Buffer.from(`${JSON.stringify({
+      event: 'preview_frame',
+      data: '/9j/LIVE_STREAM_1',
+      mimeType: 'image/jpeg',
+      width: 1280,
+      height: 911,
+      sequence: 1,
+      windowId: 8623,
+      appName: 'com.netease.163music',
+      bundleId: 'com.netease.163music',
+    })}\n`))
+    await new Promise((r) => setTimeout(r, 10))
+
+    // Subsequent get_app_state screenshot for the SAME bundleId must NOT overwrite
+    // the live stream frame, while still upgrading localized appName metadata.
+    await publishComputerUseObservedFrame({
+      base64: '/9j/OBS_SUPPRESSED',
+      mimeType: 'image/jpeg',
+      width: 1057,
+      height: 752,
+      appName: '网易云音乐',
+      bundleId: 'com.netease.163music',
+    })
+    expect(published.some((e) => e.frameDataUrl === 'data:image/jpeg;base64,/9j/OBS_SUPPRESSED')).toBe(false)
+    expect(published.at(-1)).toMatchObject({
+      appName: '网易云音乐',
+      bundleId: 'com.netease.163music',
+    })
+    expect(published.at(-1)?.frameDataUrl).toBeUndefined()
+
+    // Tool-result screenshot for the SAME target must also be suppressed.
+    await completeComputerUsePreviewToolCall({
+      enabled: state.enabled,
+      sessionId: state.sessionId,
+      appName: state.appName,
+      actionLabel: state.actionLabel,
+      content: [{ type: 'image', mimeType: 'image/jpeg', data: '/9j/RESULT_SUPPRESSED' }],
+    })
+    expect(published.some((e) => e.frameDataUrl === 'data:image/jpeg;base64,/9j/RESULT_SUPPRESSED')).toBe(false)
+
+    // Switching to another app clears live-stream suppression so the new app's
+    // initial observed screenshot displays immediately before its SCStream ticks.
+    await publishComputerUseObservedFrame({
+      base64: '/9j/CALC_FALLBACK',
+      mimeType: 'image/jpeg',
+      width: 600,
+      height: 800,
+      appName: 'Calculator',
+      bundleId: 'com.apple.calculator',
+    })
+    expect(published.some((e) => e.frameDataUrl === 'data:image/jpeg;base64,/9j/CALC_FALLBACK')).toBe(true)
+
+    await endComputerUsePreviewTurn('sess-dedup')
   })
 })

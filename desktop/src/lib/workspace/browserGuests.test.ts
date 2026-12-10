@@ -364,10 +364,24 @@ describe('workspace browser guests', () => {
     expect(slot.style.visibility).toBe('visible')
     expect(slot.style.opacity).toBe('0')
     expect(slot.style.zIndex).toBe('-1')
+    expect(slot.style.isolation).toBe('isolate')
     expect(slot.style.pointerEvents).toBe('none')
     expect(slot.style.width).toBe('1280px')
     expect(slot.style.height).toBe('800px')
     expect(slot.dataset.backgroundComposite).toBe('true')
+
+    // App-wide pointer gestures must NOT touch hidden/background-composited slot styles.
+    const visibilitySetter = vi.spyOn(slot.style, 'visibility', 'set')
+    const opacitySetter = vi.spyOn(slot.style, 'opacity', 'set')
+    const zIndexSetter = vi.spyOn(slot.style, 'zIndex', 'set')
+    document.body.dispatchEvent(new Event('pointerdown', { bubbles: true }))
+    window.dispatchEvent(new Event('pointerup'))
+    expect(visibilitySetter).not.toHaveBeenCalled()
+    expect(opacitySetter).not.toHaveBeenCalled()
+    expect(zIndexSetter).not.toHaveBeenCalled()
+    visibilitySetter.mockRestore()
+    opacitySetter.mockRestore()
+    zIndexSetter.mockRestore()
 
     // PiP detaches -> reverts to visibility:hidden so Chromium suspends compositing.
     registry.setWorkspaceBrowserPipActive('tab-pip', false)

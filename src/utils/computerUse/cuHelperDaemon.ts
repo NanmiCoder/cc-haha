@@ -64,11 +64,31 @@ export type DaemonPreviewStoppedEvent = {
 
 export type DaemonPreviewEvent = DaemonPreviewFrameEvent | DaemonPreviewStoppedEvent
 
+export type DaemonPreviewOptions = {
+  intervalMs?: number
+  maxWidth?: number
+  jpegQuality?: number
+}
+
 type DaemonPreviewListener = (event: DaemonPreviewEvent) => void
 const previewListeners = new Set<DaemonPreviewListener>()
 let daemonSupportsLivePreview = false
 let desiredPreviewEnabled = false
+let desiredPreviewOptions: DaemonPreviewOptions | undefined
 let actualPreviewEnabled = false
+let actualPreviewConfigKey: string | undefined
+
+function buildPreviewConfigurePayload(
+  enabled: boolean,
+  options?: DaemonPreviewOptions,
+): Record<string, unknown> {
+  return {
+    enabled,
+    ...(enabled && options?.intervalMs !== undefined ? { intervalMs: options.intervalMs } : {}),
+    ...(enabled && options?.maxWidth !== undefined ? { maxWidth: options.maxWidth } : {}),
+    ...(enabled && options?.jpegQuality !== undefined ? { jpegQuality: options.jpegQuality } : {}),
+  }
+}
 
 export function subscribeDaemonPreviewEvents(listener: DaemonPreviewListener): () => void {
   previewListeners.add(listener)
@@ -509,6 +529,7 @@ function resetState(reason: string, expectedGeneration?: number): void {
   overlayRevision++
   daemonSupportsLivePreview = false
   actualPreviewEnabled = false
+  actualPreviewConfigKey = undefined
   activeTurnId = undefined
   unregisterDaemonCleanup?.()
   unregisterDaemonCleanup = undefined
@@ -712,11 +733,15 @@ async function negotiateDaemonProtocol(state: DaemonState): Promise<void> {
     }
     daemonSupportsLivePreview = hello.supportsLivePreview === true
     if (daemonSupportsLivePreview && desiredPreviewEnabled) {
+      const payload = buildPreviewConfigurePayload(true, desiredPreviewOptions)
+      const configKey = JSON.stringify(payload)
       try {
-        const ok = await dispatchDaemonCommand<boolean>(state, 'preview_configure', { enabled: true })
+        const ok = await dispatchDaemonCommand<boolean>(state, 'preview_configure', payload)
         actualPreviewEnabled = ok === true
+        actualPreviewConfigKey = ok === true ? configKey : undefined
       } catch {
         actualPreviewEnabled = false
+        actualPreviewConfigKey = undefined
       }
     }
   } catch (err) {
@@ -825,18 +850,30 @@ export async function callDaemon<T>(command: string, payload: Record<string, unk
  */
 export async function configureDaemonPreview(
   enabled: boolean,
-  options?: { intervalMs?: number; maxWidth?: number; jpegQuality?: number },
+  options?: DaemonPreviewOptions,
 ): Promise<boolean> {
   desiredPreviewEnabled = enabled
+  if (enabled) {
+    if (options !== undefined) {
+      desiredPreviewOptions = { ...options }
+    }
+  } else {
+    desiredPreviewOptions = undefined
+  }
+  const effectiveOptions = enabled ? desiredPreviewOptions : undefined
+  const payload = buildPreviewConfigurePayload(enabled, effectiveOptions)
+  const configKey = JSON.stringify(payload)
   const existing = statePromise
   if (!existing) {
     actualPreviewEnabled = false
+    actualPreviewConfigKey = undefined
     return false
   }
   try {
     await existing
   } catch {
     actualPreviewEnabled = false
+    actualPreviewConfigKey = undefined
     return false
   }
   if (desiredPreviewEnabled !== enabled) {
@@ -844,22 +881,20 @@ export async function configureDaemonPreview(
   }
   if (!daemonSupportsLivePreview) {
     actualPreviewEnabled = false
+    actualPreviewConfigKey = undefined
     return false
   }
-  if (actualPreviewEnabled === enabled && !options) {
+  if (actualPreviewEnabled === enabled && actualPreviewConfigKey === configKey) {
     return actualPreviewEnabled
   }
   try {
-    const result = await callExistingDaemon<boolean>('preview_configure', {
-      enabled,
-      ...(options?.intervalMs !== undefined ? { intervalMs: options.intervalMs } : {}),
-      ...(options?.maxWidth !== undefined ? { maxWidth: options.maxWidth } : {}),
-      ...(options?.jpegQuality !== undefined ? { jpegQuality: options.jpegQuality } : {}),
-    })
+    const result = await callExistingDaemon<boolean>('preview_configure', payload)
     actualPreviewEnabled = result === true
+    actualPreviewConfigKey = result === enabled ? configKey : undefined
     return actualPreviewEnabled
   } catch {
     actualPreviewEnabled = false
+    actualPreviewConfigKey = undefined
     return false
   }
 }
@@ -1028,7 +1063,9 @@ export function __resetDaemonClientForTests(): void {
   daemonStartCount = 0
   daemonSupportsLivePreview = false
   desiredPreviewEnabled = false
+  desiredPreviewOptions = undefined
   actualPreviewEnabled = false
+  actualPreviewConfigKey = undefined
   previewListeners.clear()
   requestTimeoutMs = REQUEST_TIMEOUT_MS
   shutdownGraceMs = SHUTDOWN_GRACE_MS

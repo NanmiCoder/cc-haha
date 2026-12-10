@@ -733,7 +733,7 @@ export type RemoteBrowserLiveInputEvent =
     type: 'refresh'
   }
 
-const LIVE_SCREENCAST_QUALITY = 65
+const LIVE_SCREENCAST_QUALITY = 76
 const LIVE_SCREENCAST_EVERY_NTH_FRAME = 1
 const LIVE_SCREENCAST_MIN_FRAME_INTERVAL_MS = 80
 const LIVE_SCREENCAST_KEEPALIVE_MS = 22_000
@@ -2992,9 +2992,9 @@ export class BrowserUseService {
     return pipMode
       ? {
           format: 'jpeg',
-          quality: 62,
-          maxWidth: 640,
-          maxHeight: 420,
+          quality: 74,
+          maxWidth: 960,
+          maxHeight: 600,
           everyNthFrame: 2,
         }
       : {

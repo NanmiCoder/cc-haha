@@ -114,31 +114,83 @@ function isBrowserTabVisibleInSidePanel(
   return activeTab.browserTabId === browserTrack.browserTabId
 }
 
+function useDecodedImageSrc(
+  src: string | null | undefined,
+  resetKey: string,
+): string | null {
+  const canPreDecode = typeof Image !== 'undefined' && typeof Image.prototype.decode === 'function'
+  const [decoded, setDecoded] = useState<{ key: string; src: string } | null>(() => (
+    src ? { key: resetKey, src } : null
+  ))
+
+  useEffect(() => {
+    if (!src) {
+      setDecoded(null)
+      return
+    }
+    if (!canPreDecode) {
+      setDecoded({ key: resetKey, src })
+      return
+    }
+    let cancelled = false
+    const loader = new Image()
+    loader.src = src
+    void loader.decode().then(
+      () => {
+        if (!cancelled) setDecoded({ key: resetKey, src })
+      },
+      () => {
+        if (!cancelled) setDecoded({ key: resetKey, src })
+      },
+    )
+    return () => {
+      cancelled = true
+    }
+  }, [canPreDecode, resetKey, src])
+
+  if (!src) return null
+  if (!canPreDecode) return src
+  return decoded && decoded.key === resetKey ? decoded.src : src
+}
+
 export function useIsLiveAutomationPipVisible(sessionId: string | null | undefined): boolean {
   const pipSupported = canUseLivePreviewPip()
-  const enabled = useLivePreviewPipStore((s) => s.enabled)
-  const sessionPip = useLivePreviewPipStore((s) => (sessionId ? s.bySession[sessionId] : undefined))
-  const workspaceSession = useWorkspaceStore(
-    (s) => (sessionId ? s.bySession[sessionId] ?? EMPTY_WORKSPACE_SESSION : EMPTY_WORKSPACE_SESSION),
-  )
+  // Return primitives from every Zustand selector so incoming 6-10fps live
+  // preview frames never force MessageList to re-render while visibility stays
+  // unchanged.
+  const pipMode = useLivePreviewPipStore((s): 'none' | 'computer' | 'browser' => {
+    if (!s.enabled || !pipSupported || !sessionId) return 'none'
+    const sessionPip = s.bySession[sessionId]
+    if (!sessionPip || sessionPip.dismissed) return 'none'
+    const computerTrack = sessionPip.tracks.computer
+    if (computerTrack && computerTrack.status !== 'idle') return 'computer'
+    const browserTrack = sessionPip.tracks.browser
+    if (browserTrack && browserTrack.status !== 'idle') return 'browser'
+    return 'none'
+  })
+  const browserTarget = useLivePreviewPipStore((s) => (
+    pipMode === 'browser' && sessionId ? s.bySession[sessionId]?.tracks.browser?.browserTarget : undefined
+  ))
+  const browserTabId = useLivePreviewPipStore((s) => (
+    pipMode === 'browser' && sessionId ? s.bySession[sessionId]?.tracks.browser?.browserTabId : undefined
+  ))
+  const browserVisibleInSidePanel = useWorkspaceStore((s): boolean => {
+    if (pipMode !== 'browser' || !sessionId) return false
+    const workspaceSession = s.bySession[sessionId]
+    if (!workspaceSession || workspaceSession.layout === 'hidden') return false
+    const activeTab = workspaceSession.tabs.find((tab) => tab.id === workspaceSession.activeSideTabId)
+    if (!activeTab) return false
+    if (browserTarget === 'chrome') {
+      return activeTab.kind === 'remote-browser'
+    }
+    if (activeTab.kind !== 'browser') return false
+    if (!browserTabId) return true
+    return activeTab.browserTabId === browserTabId
+  })
 
-  if (!enabled || !pipSupported || !sessionId || !sessionPip || sessionPip.dismissed) {
-    return false
-  }
-  const computerTrack = sessionPip.tracks.computer
-  if (computerTrack && computerTrack.status !== 'idle') {
-    return true
-  }
-  const browserTrack = sessionPip.tracks.browser
-  if (browserTrack && browserTrack.status !== 'idle') {
-    return !isBrowserTabVisibleInSidePanel(
-      workspaceSession.layout,
-      workspaceSession.activeSideTabId,
-      workspaceSession.tabs,
-      browserTrack,
-    )
-  }
-  return false
+  if (pipMode === 'none') return false
+  if (pipMode === 'computer') return true
+  return !browserVisibleInSidePanel
 }
 
 export function LiveAutomationPip({
@@ -268,31 +320,33 @@ export function LiveAutomationPip({
     }
   }, [isRendered, sessionId])
 
-  // Keep replay index anchored at the latest frame when a run finishes or source changes.
+  // Keep replay state bounded without churning replayIndex on every live frame.
+  const trackSource = track?.source
+  const trackStatus = track?.status
+  const trackEndedAt = track?.endedAt
   useEffect(() => {
-    if (!track) {
+    if (!trackSource || !trackStatus) {
       setIsPlaying(false)
       setReplayIndex(0)
       return
     }
-    if (track.status !== 'ended') {
+    if (trackStatus !== 'ended') {
       setIsPlaying(false)
-      setReplayIndex(Math.max(0, track.frames.length - 1))
       return
     }
     setReplayIndex((prev) => {
-      if (track.frames.length === 0) return 0
-      return Math.min(prev, track.frames.length - 1)
+      if (frameCount === 0) return 0
+      return Math.min(prev, frameCount - 1)
     })
-  }, [track?.source, track?.status, track?.frames.length, track])
+  }, [frameCount, trackSource, trackStatus])
 
   // When a track transitions into ended state, park scrubber on the latest frame.
   useEffect(() => {
-    if (track?.status === 'ended' && track.frames.length > 0) {
-      setReplayIndex(track.frames.length - 1)
+    if (trackStatus === 'ended' && frameCount > 0) {
+      setReplayIndex(frameCount - 1)
       setIsPlaying(false)
     }
-  }, [track?.source, track?.status, track?.endedAt, track?.frames.length])
+  }, [frameCount, trackEndedAt, trackSource, trackStatus])
 
   useEffect(() => {
     if (!isPlaying || !isReplayMode || frameCount <= 1) {
@@ -320,6 +374,11 @@ export function LiveAutomationPip({
     }
     return track.latestFrame
   }, [isReplayMode, recordedFrames, replayIndex, track])
+
+  const renderedFrameSrc = useDecodedImageSrc(
+    displayedFrame?.dataUrl,
+    `${sessionId ?? ''}:${trackSource ?? ''}`,
+  )
 
   const handleTogglePlay = useCallback(() => {
     if (!isReplayMode || frameCount <= 1) return
@@ -676,10 +735,11 @@ export function LiveAutomationPip({
           }}
           className="group relative flex aspect-[16/10] w-full items-center justify-center overflow-hidden bg-[var(--color-surface-dim)] text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)]"
         >
-          {displayedFrame?.dataUrl ? (
+          {renderedFrameSrc ? (
             <img
-              src={displayedFrame.dataUrl}
+              src={renderedFrameSrc}
               alt={displayTitle}
+              decoding="sync"
               draggable={false}
               className="h-full w-full object-contain select-none transition-transform duration-150 group-hover:scale-[1.01] motion-reduce:transition-none"
             />
@@ -746,13 +806,17 @@ export function LiveAutomationPip({
         onClose={() => setModalOpen(false)}
         title={t('livePip.modal.title', { target: displayTitle })}
         width={820}
-        variant="media"
         typography="interface"
         footer={(
           <div className="flex w-full items-center justify-between gap-3">
-            <span className="min-w-0 truncate text-xs text-[var(--color-text-secondary)]">
-              {displayAction || sourceLabel}
-            </span>
+            <div className="flex min-w-0 items-center gap-2">
+              <Badge size="xs" tone={statusTone}>
+                {statusBadgeLabel}
+              </Badge>
+              <span className="min-w-0 truncate text-xs text-[var(--color-text-secondary)]">
+                {displayAction || sourceLabel}
+              </span>
+            </div>
             <div className="flex shrink-0 items-center gap-2">
               {isBrowser ? (
                 <Button
@@ -783,27 +847,33 @@ export function LiveAutomationPip({
           </div>
         )}
       >
-        <div className="flex flex-col overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-dim)]">
-          <div className="relative flex aspect-[16/10] w-full items-center justify-center overflow-hidden">
-            {displayedFrame?.dataUrl ? (
-              <img
-                src={displayedFrame.dataUrl}
-                alt={displayTitle}
-                draggable={false}
-                className="h-full w-full object-contain select-none"
-              />
-            ) : (
-              <span className="text-xs text-[var(--color-text-tertiary)]">
-                {isReplayMode ? t('livePip.noFrames') : t('livePip.waitingFrame')}
-              </span>
-            )}
-            {activeCursorStyle && displayedFrame?.dataUrl && (
-              <span
-                aria-hidden="true"
-                className="pointer-events-none absolute h-3.5 w-3.5 -translate-x-1/2 -translate-y-1/2 rounded-[var(--radius-full)] border-2 border-[var(--color-surface-container-lowest)] bg-[var(--color-brand)] [box-shadow:var(--shadow-raised)]"
-                style={activeCursorStyle}
-              />
-            )}
+        <div
+          data-testid="live-pip-modal-stage"
+          className="flex flex-col overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-dim)]"
+        >
+          <div className="flex w-full items-center justify-center bg-[var(--color-surface-dim)]">
+            <div className="relative flex aspect-[16/10] w-full max-w-[min(100%,max(240px,calc((85vh-200px)*1.6)))] items-center justify-center overflow-hidden">
+              {renderedFrameSrc ? (
+                <img
+                  src={renderedFrameSrc}
+                  alt={displayTitle}
+                  decoding="sync"
+                  draggable={false}
+                  className="h-full w-full object-contain select-none"
+                />
+              ) : (
+                <span className="text-xs text-[var(--color-text-tertiary)]">
+                  {isReplayMode ? t('livePip.noFrames') : t('livePip.waitingFrame')}
+                </span>
+              )}
+              {activeCursorStyle && displayedFrame?.dataUrl && (
+                <span
+                  aria-hidden="true"
+                  className="pointer-events-none absolute h-3.5 w-3.5 -translate-x-1/2 -translate-y-1/2 rounded-[var(--radius-full)] border-2 border-[var(--color-surface-container-lowest)] bg-[var(--color-brand)] [box-shadow:var(--shadow-raised)]"
+                  style={activeCursorStyle}
+                />
+              )}
+            </div>
           </div>
           {renderReplayControls(true)}
         </div>

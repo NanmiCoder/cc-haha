@@ -1342,7 +1342,7 @@ describe('BrowserUseService', () => {
         keepaliveIntervalMs: 0,
         fallbackPollIntervalMs: 0,
       })
-      expect(chromeScreencastStarts.at(-1)).toEqual({ maxWidth: 640, maxHeight: 420 })
+      expect(chromeScreencastStarts.at(-1)).toEqual({ maxWidth: 960, maxHeight: 600 })
 
       const fullViewer = await service.attachLiveView('ch-tab-1', () => {}, {
         target: 'chrome',

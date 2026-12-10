@@ -261,6 +261,11 @@ final class LivePreviewStreamerTests: XCTestCase {
     func testPolicyAndProtocolAllowPreviewConfigureAsConnectionScoped() {
         XCTAssertTrue(HelperClientPolicy.isDaemonCommandAllowed("preview_configure"))
         XCTAssertFalse(ComputerUseDaemonProtocol.isTurnScoped(command: "preview_configure"))
+
+        let defaults = LivePreviewConfig.normalized(enabled: true)
+        XCTAssertEqual(defaults.intervalMs, 150)
+        XCTAssertEqual(defaults.maxWidth, 1_280)
+        XCTAssertEqual(defaults.jpegQuality, 0.80, accuracy: 0.001)
     }
 
     func testEncoderAndMailboxRejectBlankTransparentFrames() {
@@ -739,6 +744,28 @@ final class LivePreviewStreamerTests: XCTestCase {
         await streamer.pollOnce()
         XCTAssertEqual(state.keyWindowChecks, 2)
         XCTAssertEqual(state.windowDescriptorChecks, 2)
+
+        // Updating maxWidth mid-turn marks geometry dirty immediately (even within
+        // reconcileIntervalSeconds) and recreates the capture stream at the new width.
+        let previousSource = try XCTUnwrap(state.source)
+        state.now = 12.1
+        streamer.configure(
+            LivePreviewConfig.normalized(enabled: true, intervalMs: 150, maxWidth: 1_280, jpegQuality: 0.80),
+            emitter: emit
+        )
+        await streamer.pollOnce()
+        XCTAssertEqual(previousSource.retireCount, 1)
+        XCTAssertEqual(state.source?.targetKey.pixelWidth, 1_280)
+
+        // AX geometry bursts while a cadence loop is running must mark dirty for
+        // the next scheduled tick without bypassing `intervalMs` with an immediate
+        // extra reconciliation storm.
+        state.now = 12.2
+        state.geometryCallback?()
+        await Task.yield()
+        XCTAssertEqual(state.keyWindowChecks, 3, "AX burst must wait for the running cadence tick")
+        await streamer.pollOnce()
+        XCTAssertEqual(state.keyWindowChecks, 4, "Next cadence tick reconciles the dirty geometry")
 
         // Ending turn stops geometry observer and emits preview_stopped.
         streamer.endTurn()

@@ -762,4 +762,71 @@ describe('cu-helper daemon live preview negotiation', () => {
       unsub()
     }
   })
+
+  test('preserves pre-startup clarity options through negotiation and reconciles updated preview options', async () => {
+    const socket = new FakeSocket()
+
+    // Request high-clarity preview before daemon exists.
+    expect(
+      await configureDaemonPreview(true, {
+        intervalMs: 150,
+        maxWidth: 1_280,
+        jpegQuality: 0.8,
+      }),
+    ).toBe(false)
+
+    __setDaemonSocketForTests(socket as never, 1_000)
+    const negotiatePromise = __negotiateDaemonProtocolForTests()
+
+    await waitForWriteCount(socket, 1)
+    reply(socket, 0, {
+      ok: true,
+      result: {
+        protocolVersion: CU_HELPER_PROTOCOL_VERSION,
+        supportsAbsoluteDeadlines: true,
+        supportsTurnEnd: true,
+        supportsLivePreview: true,
+      },
+    })
+
+    await waitForWriteCount(socket, 2)
+    const cfgReq = JSON.parse(socket.writes[1]!)
+    expect(cfgReq.cmd).toBe('preview_configure')
+    expect(cfgReq.payload).toEqual({
+      enabled: true,
+      intervalMs: 150,
+      maxWidth: 1_280,
+      jpegQuality: 0.8,
+    })
+    reply(socket, 1, { ok: true, result: true })
+    await negotiatePromise
+
+    // Re-calling with identical options is an idempotent no-op.
+    expect(
+      await configureDaemonPreview(true, {
+        intervalMs: 150,
+        maxWidth: 1_280,
+        jpegQuality: 0.8,
+      }),
+    ).toBe(true)
+    expect(socket.writes).toHaveLength(2)
+
+    // Updating clarity options mid-session dispatches a fresh preview_configure.
+    const updatePromise = configureDaemonPreview(true, {
+      intervalMs: 120,
+      maxWidth: 960,
+      jpegQuality: 0.85,
+    })
+    await waitForWriteCount(socket, 3)
+    const updateReq = JSON.parse(socket.writes[2]!)
+    expect(updateReq.cmd).toBe('preview_configure')
+    expect(updateReq.payload).toEqual({
+      enabled: true,
+      intervalMs: 120,
+      maxWidth: 960,
+      jpegQuality: 0.85,
+    })
+    reply(socket, 2, { ok: true, result: true })
+    expect(await updatePromise).toBe(true)
+  })
 })

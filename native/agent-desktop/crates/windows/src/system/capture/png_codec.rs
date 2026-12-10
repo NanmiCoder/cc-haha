@@ -8,7 +8,7 @@ use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_ContainerFormatPng,
     GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat32bppBGRA, IWICBitmapEncoder,
     IWICBitmapFrameEncode, IWICBitmapSource, IWICImagingFactory, IWICPalette,
-    WICBitmapDitherTypeNone, WICBitmapEncoderNoCache, WICBitmapInterpolationModeLinear,
+    WICBitmapDitherTypeNone, WICBitmapEncoderNoCache, WICBitmapInterpolationModeFant,
     WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
 };
 use windows::Win32::System::Com::StructuredStorage::{CreateStreamOnHGlobal, IPropertyBag2};
@@ -31,7 +31,7 @@ pub(crate) fn encode_bgra_to_png(
     encode_bgra_to_png_wic(&pixels[..needed], width, height, stride)
 }
 
-/// Scales a 32bpp BGRA buffer in memory with WIC bilinear filtering and encodes
+/// Scales a 32bpp BGRA buffer in memory with WIC Fant filtering and encodes
 /// it directly to JPEG (`GUID_ContainerFormatJpeg`) without touching disk.
 pub(crate) fn encode_bgra_to_scaled_jpeg(
     pixels: &[u8],
@@ -215,7 +215,7 @@ fn encode_bgra_to_scaled_jpeg_wic(
                     &bitmap,
                     target_width,
                     target_height,
-                    WICBitmapInterpolationModeLinear,
+                    WICBitmapInterpolationModeFant,
                 )
                 .map_err(|error| codec_error(error.code().0, "scale BGRA preview frame"))?;
             scaler

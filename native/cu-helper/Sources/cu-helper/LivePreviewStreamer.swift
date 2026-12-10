@@ -6,9 +6,9 @@ import UniformTypeIdentifiers
 
 struct LivePreviewConfig: Equatable, Sendable {
     var enabled: Bool = false
-    var intervalMs: Int = 100
-    var maxWidth: Int = 640
-    var jpegQuality: Double = 0.68
+    var intervalMs: Int = 150
+    var maxWidth: Int = 1_280
+    var jpegQuality: Double = 0.80
 
     static let minIntervalMs = 80
     static let maxIntervalMs = 1_000
@@ -25,16 +25,16 @@ struct LivePreviewConfig: Equatable, Sendable {
     ) -> LivePreviewConfig {
         let clampedInterval = min(
             maxIntervalMs,
-            max(minIntervalMs, intervalMs ?? 100)
+            max(minIntervalMs, intervalMs ?? 150)
         )
         let clampedWidth = min(
             maxMaxWidth,
-            max(minMaxWidth, maxWidth ?? 640)
+            max(minMaxWidth, maxWidth ?? 1_280)
         )
-        let rawQuality = jpegQuality ?? 0.68
+        let rawQuality = jpegQuality ?? 0.80
         let clampedQuality = rawQuality.isFinite
             ? min(maxJpegQuality, max(minJpegQuality, rawQuality))
-            : 0.68
+            : 0.80
         return LivePreviewConfig(
             enabled: enabled,
             intervalMs: clampedInterval,
@@ -149,7 +149,7 @@ enum LivePreviewEncoder {
             ) else {
                 return nil
             }
-            ctx.interpolationQuality = .medium
+            ctx.interpolationQuality = .high
             ctx.draw(sourceImage, in: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
             guard let scaled = ctx.makeImage() else { return nil }
             outputImage = scaled
@@ -290,7 +290,8 @@ final class LivePreviewStreamer {
         _ next: LivePreviewConfig,
         emitter: @escaping (Data) -> Void
     ) {
-        let wasEnabled = config.enabled
+        let previous = config
+        let wasEnabled = previous.enabled
         config = next
         self.emitter = next.enabled ? emitter : nil
         if !next.enabled {
@@ -306,6 +307,9 @@ final class LivePreviewStreamer {
                 }
             }
             return
+        }
+        if previous.maxWidth != next.maxWidth || previous.intervalMs != next.intervalMs {
+            captureController?.markGeometryDirty()
         }
         if isTurnActive {
             restartLoopIfNeeded()
@@ -487,7 +491,12 @@ final class LivePreviewStreamer {
     private func handleGeometryChanged() {
         guard config.enabled, isTurnActive else { return }
         captureController?.markGeometryDirty()
-        restartLoopIfNeeded()
+        // Let an already-running cadence loop reconcile on its next tick
+        // instead of cancelling its sleep and bypassing `config.intervalMs`
+        // during noisy AX element-destruction bursts in Chromium/CEF apps.
+        if loopTask == nil {
+            restartLoopIfNeeded()
+        }
     }
 
     private func encodeFrameEvent(

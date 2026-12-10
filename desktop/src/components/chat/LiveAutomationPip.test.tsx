@@ -14,6 +14,7 @@ import {
   computeAdaptivePipWidth,
   computeContainedCursorStyle,
   LiveAutomationPip,
+  useIsLiveAutomationPipVisible,
 } from './LiveAutomationPip'
 
 class FakeWebSocket {
@@ -740,5 +741,226 @@ describe('LiveAutomationPip', () => {
     fireEvent.click(focusBtn)
     expect(focusSpy).toHaveBeenCalledWith({ windowId: 'w-0x1234' })
     focusSpy.mockRestore()
+  })
+
+  it('opens the enlarged preview as a centered floating dialog with header close button instead of filling the whole app window', () => {
+    useLivePreviewPipStore.setState({ enabled: true })
+    useLivePreviewPipStore.getState().ingestComputerUseEvent({
+      sessionId: 'sess-modal',
+      status: 'active',
+      platform: 'darwin',
+      appName: '网易云音乐',
+      bundleId: 'com.netease.163music',
+      actionLabel: 'Click in 网易云音乐',
+      frameDataUrl: 'data:image/jpeg;base64,HD_FRAME',
+      width: 1280,
+      height: 911,
+      timestamp: 1_000,
+    })
+
+    render(<LiveAutomationPip sessionId="sess-modal" visible />)
+
+    fireEvent.click(screen.getByRole('button', { name: '放大预览' }))
+    const dialog = screen.getByRole('dialog', { name: '操控过程预览 · 网易云音乐' })
+
+    // Regression: variant="media" previously ignored width/title and stretched to
+    // calc(100vw-24px) x calc(100dvh-24px) under the macOS traffic lights with no
+    // dialog close button. It must render as a bounded floating dialog card.
+    expect(dialog).toHaveClass('dialog-panel', 'max-h-[85vh]')
+    expect(dialog).not.toHaveClass('h-[calc(100dvh-24px)]', 'w-[calc(100vw-24px)]', 'bg-[var(--color-media-bg)]')
+    expect(dialog).toHaveStyle({ width: '820px' })
+    expect(dialog.previousElementSibling).toHaveClass('dialog-backdrop')
+    expect(screen.getByRole('heading', { name: '操控过程预览 · 网易云音乐' })).toBeInTheDocument()
+    expect(screen.getByTestId('live-pip-modal-stage')).toBeInTheDocument()
+
+    // Clicking the dialog's own top-right close button dismisses only the preview modal.
+    fireEvent.click(screen.getByRole('button', { name: 'Close dialog' }))
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(screen.getByTestId('live-automation-pip')).toBeInTheDocument()
+
+    // Re-open and verify backdrop click also dismisses the enlarged preview modal.
+    fireEvent.click(screen.getByRole('button', { name: '放大预览' }))
+    const reopened = screen.getByRole('dialog', { name: '操控过程预览 · 网易云音乐' })
+    fireEvent.click(reopened.previousElementSibling!)
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  })
+
+  it('does not re-render useIsLiveAutomationPipVisible consumers on every incoming live preview frame', () => {
+    useLivePreviewPipStore.setState({ enabled: true })
+    let renderCount = 0
+    function VisibilityProbe({ sessionId }: { sessionId: string }) {
+      renderCount += 1
+      const visible = useIsLiveAutomationPipVisible(sessionId)
+      return <div data-testid="pip-vis-probe">{String(visible)}</div>
+    }
+
+    render(<VisibilityProbe sessionId="sess-storm" />)
+    expect(screen.getByTestId('pip-vis-probe')).toHaveTextContent('false')
+    expect(renderCount).toBe(1)
+
+    // First frame makes PiP visible -> exactly one re-render.
+    act(() => {
+      useLivePreviewPipStore.getState().ingestComputerUseEvent({
+        sessionId: 'sess-storm',
+        status: 'active',
+        platform: 'darwin',
+        appName: 'NetEaseMusic',
+        frameDataUrl: 'data:image/jpeg;base64,F0',
+        timestamp: 1_000,
+      })
+    })
+    expect(screen.getByTestId('pip-vis-probe')).toHaveTextContent('true')
+    expect(renderCount).toBe(2)
+
+    // Streaming 15 subsequent frames must NOT trigger MessageList re-renders.
+    for (let i = 1; i <= 15; i += 1) {
+      act(() => {
+        useLivePreviewPipStore.getState().ingestComputerUseEvent({
+          sessionId: 'sess-storm',
+          status: 'active',
+          platform: 'darwin',
+          appName: 'NetEaseMusic',
+          actionLabel: `Frame ${i}`,
+          frameDataUrl: `data:image/jpeg;base64,F${i}`,
+          cursor: { x: i / 20, y: 0.5 },
+          timestamp: 1_000 + i * 150,
+        })
+      })
+    }
+    expect(screen.getByTestId('pip-vis-probe')).toHaveTextContent('true')
+    expect(renderCount).toBe(2)
+
+    // Dismissing hides PiP -> one transition re-render.
+    act(() => {
+      useLivePreviewPipStore.getState().dismissSession('sess-storm')
+    })
+    expect(screen.getByTestId('pip-vis-probe')).toHaveTextContent('false')
+    expect(renderCount).toBe(3)
+
+    // Browser Use live frames must also avoid re-rendering MessageList, while
+    // opening the matching browser tab in the right workspace hides PiP once.
+    act(() => {
+      useLivePreviewPipStore.getState().clearSession('sess-storm')
+      useLivePreviewPipStore.getState().ingestBrowserActivity('sess-storm', {
+        id: 'act-storm-1',
+        sessionId: 'sess-storm',
+        tabId: 'wb-1',
+        target: 'workspace',
+        kind: 'navigate',
+        action: 'navigate',
+        humanLabel: 'Navigate',
+        status: 'running',
+        url: 'https://example.com',
+        title: 'Example',
+        timestamp: 2_000,
+      })
+    })
+    expect(screen.getByTestId('pip-vis-probe')).toHaveTextContent('true')
+    const countAfterBrowserStart = renderCount
+
+    for (let i = 1; i <= 10; i += 1) {
+      act(() => {
+        useLivePreviewPipStore.getState().ingestBrowserLiveFrame('sess-storm', {
+          tabId: 'wb-1',
+          target: 'workspace',
+          dataUrl: `data:image/jpeg;base64,BF${i}`,
+          url: 'https://example.com',
+          title: 'Example',
+          timestamp: 2_000 + i * 160,
+        })
+      })
+    }
+    expect(renderCount).toBe(countAfterBrowserStart)
+
+    act(() => {
+      useWorkspaceStore.getState().openTarget(
+        'sess-storm',
+        { kind: 'browser', url: 'https://example.com' },
+      )
+      const tab = useWorkspaceStore.getState().getSession('sess-storm').tabs.find((t) => t.kind === 'browser')
+      if (tab && tab.kind === 'browser') {
+        useLivePreviewPipStore.getState().syncBrowserStreamTab('sess-storm', {
+          tabId: tab.browserTabId,
+          target: 'workspace',
+          url: 'https://example.com',
+          title: 'Example',
+        })
+      }
+    })
+    expect(screen.getByTestId('pip-vis-probe')).toHaveTextContent('false')
+  })
+
+  it('holds the previous decoded preview frame until the incoming frame finishes async decode', async () => {
+    const pendingDecodes: Array<{ src: string; resolve: () => void }> = []
+    class DeferredDecodeImage {
+      src = ''
+      decode() {
+        return new Promise<void>((resolve) => {
+          pendingDecodes.push({ src: this.src, resolve })
+        })
+      }
+    }
+    vi.stubGlobal('Image', DeferredDecodeImage)
+
+    try {
+      useLivePreviewPipStore.setState({ enabled: true })
+      useLivePreviewPipStore.getState().ingestComputerUseEvent({
+        sessionId: 'sess-decode',
+        status: 'active',
+        platform: 'darwin',
+        appName: 'NetEaseMusic',
+        frameDataUrl: 'data:image/jpeg;base64,FRAME_1',
+        timestamp: 1_000,
+      })
+
+      render(<LiveAutomationPip sessionId="sess-decode" visible />)
+      const getImg = () => screen.getByTestId('live-pip-stage-button').querySelector('img') as HTMLImageElement
+      expect(getImg().getAttribute('src')).toBe('data:image/jpeg;base64,FRAME_1')
+      expect(getImg().getAttribute('decoding')).toBe('sync')
+
+      // Resolve frame 1 decode, then push frame 2 and frame 3 before frame 2 resolves.
+      await act(async () => {
+        pendingDecodes.shift()?.resolve()
+      })
+
+      act(() => {
+        useLivePreviewPipStore.getState().ingestComputerUseEvent({
+          sessionId: 'sess-decode',
+          status: 'active',
+          platform: 'darwin',
+          appName: 'NetEaseMusic',
+          frameDataUrl: 'data:image/jpeg;base64,FRAME_2',
+          timestamp: 1_150,
+        })
+      })
+      // While FRAME_2 is decoding, FRAME_1 stays painted (no blank frame).
+      expect(getImg().getAttribute('src')).toBe('data:image/jpeg;base64,FRAME_1')
+
+      act(() => {
+        useLivePreviewPipStore.getState().ingestComputerUseEvent({
+          sessionId: 'sess-decode',
+          status: 'active',
+          platform: 'darwin',
+          appName: 'NetEaseMusic',
+          frameDataUrl: 'data:image/jpeg;base64,FRAME_3',
+          timestamp: 1_300,
+        })
+      })
+
+      // Resolving stale FRAME_2 out of order must NOT overwrite once superseded by FRAME_3.
+      const frame2Decode = pendingDecodes.find((entry) => entry.src === 'data:image/jpeg;base64,FRAME_2')
+      const frame3Decode = pendingDecodes.find((entry) => entry.src === 'data:image/jpeg;base64,FRAME_3')
+      await act(async () => {
+        frame3Decode?.resolve()
+      })
+      expect(getImg().getAttribute('src')).toBe('data:image/jpeg;base64,FRAME_3')
+
+      await act(async () => {
+        frame2Decode?.resolve()
+      })
+      expect(getImg().getAttribute('src')).toBe('data:image/jpeg;base64,FRAME_3')
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })

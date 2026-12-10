@@ -252,6 +252,7 @@ function createGuest(tabId: string): GuestRecord {
     overflow: 'hidden',
     visibility: 'hidden',
     pointerEvents: 'none',
+    isolation: 'isolate',
   })
   const webview = document.createElement('webview') as WebviewElement
   // Attributes the host's attach policy requires; it denies anything else.
@@ -432,12 +433,12 @@ function setShown(
   if (keepCompositing) {
     // In Chromium/Electron, `visibility: hidden` pauses OOPIF compositing so
     // `Page.startScreencast` produces 0 frames and `Page.captureScreenshot`
-    // times out. Keeping `visibility: visible` with `opacity: 0` and `inert`
-    // keeps the guest visually invisible and non-interactive while compositing
-    // live frames for PiP streaming and background snapshots.
-    record.slot.style.visibility = 'visible'
-    record.slot.style.opacity = '0'
+    // times out. Set `zIndex: -1` and `opacity: 0` BEFORE `visibility: visible`
+    // so the guest stays behind ActiveSession's opaque canvas and never flashes
+    // on top of the app while compositing live PiP frames and snapshots.
     record.slot.style.zIndex = '-1'
+    record.slot.style.opacity = '0'
+    record.slot.style.visibility = 'visible'
     record.slot.dataset.backgroundComposite = 'true'
   } else {
     record.slot.style.visibility = 'hidden'
@@ -475,7 +476,12 @@ function setGesture(active: boolean): void {
   if (gesture === active) return
   gesture = active
   for (const record of guests.values()) {
-    setShown(record, record.slot.dataset.shown === 'true')
+    // Hidden and background-composited slots already keep `pointer-events: none`;
+    // only toggle pointer events on visible slots so app-wide clicks/drags never
+    // churn visibility/opacity/z-index styles on hidden OOPIF webviews.
+    if (record.slot.dataset.shown === 'true') {
+      record.slot.style.pointerEvents = !gesture ? 'auto' : 'none'
+    }
   }
   for (const listener of gestureListeners) listener(active)
 }

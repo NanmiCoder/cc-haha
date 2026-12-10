@@ -17,7 +17,7 @@ pub(crate) const PREVIEW_STREAM_ENV: &str = "AGENT_DESKTOP_INTERNAL_PREVIEW_STRE
 const DEFAULT_INTERVAL_MS: u64 = 160;
 const MIN_INTERVAL_MS: u64 = 80;
 const MAX_INTERVAL_MS: u64 = 1_000;
-const DEFAULT_MAX_WIDTH: u32 = 640;
+const DEFAULT_MAX_WIDTH: u32 = 1_280;
 const MIN_MAX_WIDTH: u32 = 160;
 const MAX_MAX_WIDTH: u32 = 1_280;
 const ALPHA_DROP_RATIO_THRESHOLD: f64 = 0.02;
@@ -520,6 +520,8 @@ mod tests {
     #[test]
     fn settings_clamp_interval_and_width_and_preserve_target_on_partial_update() {
         let mut settings = PreviewStreamSettings::default();
+        assert_eq!(settings.max_width, DEFAULT_MAX_WIDTH);
+        assert_eq!(settings.max_width, 1_280);
         settings.apply_target(
             Some("w-42".to_string()),
             Some("Calculator".to_string()),

@@ -25,14 +25,24 @@ type InProcessRuntime = {
 
 const PREF_CACHE_TTL_MS = 2_000
 const MAX_PREVIEW_FRAME_DATA_URL_BYTES = 1_800_000
-const FALLBACK_FRAME_MAX_WIDTH = 720
-const FALLBACK_FRAME_JPEG_QUALITY = 70
+const LIVE_PREVIEW_MAX_WIDTH = 1_280
+const LIVE_PREVIEW_JPEG_QUALITY = 0.8
+const LIVE_PREVIEW_DARWIN_INTERVAL_MS = 150
+const LIVE_PREVIEW_WINDOWS_INTERVAL_MS = 160
+const FALLBACK_FRAME_MAX_WIDTH = 1_280
+const FALLBACK_FRAME_JPEG_QUALITY = 80
 const CLI_END_FLUSH_TIMEOUT_MS = 1_500
 const OBSERVED_FRAME_SETTLE_TIMEOUT_MS = 500
 const BUNDLE_ID_RE = /^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+){2,}$/
 
 function looksLikeBundleId(value: string | undefined): boolean {
   return Boolean(value && BUNDLE_ID_RE.test(value.trim()))
+}
+
+type LiveStreamDelivery = {
+  bundleId?: string
+  appName?: string
+  windowId?: string
 }
 
 let inProcessRuntime: InProcessRuntime | null = null
@@ -48,6 +58,7 @@ let activePreviewSessions = new Set<string>()
 const sessionPreviewGenerations = new Map<string, number>()
 const suppressResultFrameBySession = new Map<string, boolean>()
 const inFlightObservedFrames = new Map<string, Set<Promise<void>>>()
+const activeLiveStreamBySession = new Map<string, LiveStreamDelivery>()
 let pendingBeginPromise: Promise<unknown> | null = null
 let cliFlushPromise: Promise<void> | null = null
 const cliPendingQueue: Array<{
@@ -168,6 +179,11 @@ function stopActiveDaemonPreview(expectedSessionId?: string): void {
   activeDaemonAppName = undefined
   activeDaemonBundleId = undefined
   activeDaemonWindowId = undefined
+  if (expectedSessionId) {
+    activeLiveStreamBySession.delete(expectedSessionId)
+  } else {
+    activeLiveStreamBySession.clear()
+  }
   if (process.platform === 'darwin' && hadActiveDaemon) {
     void configureDaemonPreview(false).catch(() => {})
   }
@@ -184,6 +200,7 @@ export function stopComputerUsePreviewOnDisable(): void {
   activePreviewSessions.clear()
   suppressResultFrameBySession.clear()
   inFlightObservedFrames.clear()
+  activeLiveStreamBySession.clear()
   for (let i = cliPendingQueue.length - 1; i >= 0; i--) {
     if (cliPendingQueue[i]?.event.status === 'active') {
       cliPendingQueue.splice(i, 1)
@@ -464,10 +481,32 @@ export function extractPreviewFrameFromToolContent(content: unknown): string | u
   return undefined
 }
 
+function hasActiveLiveStreamForTarget(
+  sessionId: string,
+  target: { appName?: string; bundleId?: string; windowId?: string },
+): boolean {
+  const stream = activeLiveStreamBySession.get(sessionId)
+  if (!stream) return false
+  const bundleId = target.bundleId?.trim() || undefined
+  const windowId = target.windowId?.trim() || undefined
+  const appName = target.appName?.trim() || undefined
+  if (bundleId && stream.bundleId && bundleId !== stream.bundleId) {
+    return false
+  }
+  if (windowId && stream.windowId && windowId !== stream.windowId) {
+    return false
+  }
+  if (!bundleId && !windowId && appName && stream.appName && appName !== stream.appName) {
+    return false
+  }
+  return true
+}
+
 function handleDaemonPreviewEvent(event: DaemonPreviewEvent): void {
   const sessionId = activeDaemonSessionId
   if (!sessionId) return
   if (event.event === 'preview_stopped') {
+    activeLiveStreamBySession.delete(sessionId)
     return
   }
   if (inProcessRuntime?.isEnabledSync && !inProcessRuntime.isEnabledSync()) {
@@ -487,6 +526,16 @@ function handleDaemonPreviewEvent(event: DaemonPreviewEvent): void {
   }
   if (windowId) {
     activeDaemonWindowId = windowId
+  }
+  // Sequence 0 is a one-shot seed capture; sequence >= 1 proves the dedicated
+  // SCStream is actively delivering live frames, so competing get_app_state /
+  // tool-result screenshots must not oscillate over it at a different scale.
+  if (event.sequence >= 1) {
+    activeLiveStreamBySession.set(sessionId, {
+      bundleId: event.bundleId ?? activeDaemonBundleId,
+      appName: event.appName ?? activeDaemonAppName,
+      windowId: windowId ?? activeDaemonWindowId,
+    })
   }
   const dataUrl = `data:${event.mimeType};base64,${event.data}`
   void publishComputerUsePreviewEvent({
@@ -539,7 +588,7 @@ function applyTargetMetadata(next: {
   appName?: string
   bundleId?: string
   windowId?: string
-}): { changed: boolean; appName?: string; bundleId?: string; windowId?: string } {
+}): { changed: boolean; targetSwitched: boolean; appName?: string; bundleId?: string; windowId?: string } {
   const rawName = next.appName?.trim() || undefined
   const rawBundleId = next.bundleId?.trim() || (looksLikeBundleId(rawName) ? rawName : undefined)
   const rawWindowId = next.windowId?.trim() || undefined
@@ -554,6 +603,7 @@ function applyTargetMetadata(next: {
     && activeDaemonAppName
     && rawName !== activeDaemonAppName,
   )
+  const windowSwitched = Boolean(rawWindowId && activeDaemonWindowId && rawWindowId !== activeDaemonWindowId)
 
   if (bundleSwitched) {
     activeDaemonBundleId = rawBundleId
@@ -590,6 +640,7 @@ function applyTargetMetadata(next: {
       activeDaemonAppName !== prevAppName
       || activeDaemonBundleId !== prevBundleId
       || activeDaemonWindowId !== prevWindowId,
+    targetSwitched: bundleSwitched || nameSwitchedWithoutBundle || windowSwitched,
     appName: activeDaemonAppName,
     bundleId: activeDaemonBundleId,
     windowId: activeDaemonWindowId,
@@ -617,7 +668,10 @@ export async function updateComputerUsePreviewTarget(options: {
     stopActiveDaemonPreview(sessionId)
     return
   }
-  const { changed, appName, bundleId, windowId } = applyTargetMetadata(options)
+  const { changed, targetSwitched, appName, bundleId, windowId } = applyTargetMetadata(options)
+  if (targetSwitched) {
+    activeLiveStreamBySession.delete(sessionId)
+  }
   if (process.platform === 'win32' || activeWindowsPreviewUnsub) {
     updateAgentDesktopPreviewTarget({
       ...(windowId ? { windowId } : {}),
@@ -662,6 +716,33 @@ export async function publishComputerUseObservedFrame(options: {
     return
   }
   const generation = sessionPreviewGenerations.get(sessionId)
+  const initialMeta = applyTargetMetadata({
+    appName: options.appName,
+    bundleId: options.bundleId,
+    windowId: options.windowId,
+  })
+  if (initialMeta.targetSwitched) {
+    activeLiveStreamBySession.delete(sessionId)
+  }
+  if (
+    hasActiveLiveStreamForTarget(sessionId, {
+      appName: initialMeta.appName,
+      bundleId: initialMeta.bundleId,
+      windowId: initialMeta.windowId,
+    })
+  ) {
+    if (initialMeta.changed) {
+      await publishComputerUsePreviewEvent({
+        sessionId,
+        status: 'active',
+        appName: initialMeta.appName,
+        bundleId: initialMeta.bundleId,
+        windowId: initialMeta.windowId,
+        actionLabel: activeDaemonActionLabel,
+      })
+    }
+    return
+  }
 
   const task = (async () => {
     const mimeType = options.mimeType === 'image/jpeg'
@@ -674,8 +755,9 @@ export async function publishComputerUseObservedFrame(options: {
       { width: options.width, height: options.height },
     )
     if (!prepared) return
-    // Re-check turn ownership and preview preference after async compression so
-    // an observed frame can never overtake turn end and reopen an ended PiP.
+    // Re-check turn ownership, preview preference, and live-stream takeover
+    // after async compression so an observed frame can never overtake turn end
+    // or flash a different resolution over an active live stream.
     if (!isSessionPreviewActive(sessionId, generation)) return
     if (!isPreviewRuntimeEnabledSync()) {
       stopActiveDaemonPreview(sessionId)
@@ -686,6 +768,9 @@ export async function publishComputerUseObservedFrame(options: {
       bundleId: options.bundleId,
       windowId: options.windowId,
     })
+    if (hasActiveLiveStreamForTarget(sessionId, { appName, bundleId, windowId })) {
+      return
+    }
     await publishComputerUsePreviewEvent({
       sessionId,
       status: 'active',
@@ -719,6 +804,7 @@ function handleAgentDesktopPreviewEvent(event: AgentDesktopPreviewEvent): void {
   const sessionId = activeDaemonSessionId
   if (!sessionId) return
   if (event.event === 'preview_stopped') {
+    activeLiveStreamBySession.delete(sessionId)
     return
   }
   if (inProcessRuntime?.isEnabledSync && !inProcessRuntime.isEnabledSync()) {
@@ -735,6 +821,12 @@ function handleAgentDesktopPreviewEvent(event: AgentDesktopPreviewEvent): void {
   }
   if (event.windowId) {
     activeDaemonWindowId = event.windowId
+  }
+  if (event.sequence >= 1) {
+    activeLiveStreamBySession.set(sessionId, {
+      appName: displayName ?? activeDaemonAppName,
+      windowId: event.windowId ?? activeDaemonWindowId,
+    })
   }
   const dataUrl = `data:${event.mimeType};base64,${event.data}`
   void publishComputerUsePreviewEvent({
@@ -795,19 +887,28 @@ export async function beginComputerUsePreviewToolCall(options: {
     suppressResultFrameBySession.set(sessionId, suppressResultFrame)
     activeDaemonActionLabel = summary.actionLabel
     if (summary.appName || summary.bundleId || summary.windowId) {
-      applyTargetMetadata({
+      const targetMeta = applyTargetMetadata({
         appName: summary.appName,
         bundleId: summary.bundleId,
         windowId: summary.windowId,
       })
+      if (targetMeta.targetSwitched) {
+        activeLiveStreamBySession.delete(sessionId)
+      }
     }
 
     if (process.platform === 'darwin') {
       ensureDaemonPreviewSubscribed(sessionId)
-      void configureDaemonPreview(true).catch(() => {})
+      void configureDaemonPreview(true, {
+        intervalMs: LIVE_PREVIEW_DARWIN_INTERVAL_MS,
+        maxWidth: LIVE_PREVIEW_MAX_WIDTH,
+        jpegQuality: LIVE_PREVIEW_JPEG_QUALITY,
+      }).catch(() => {})
     } else if (process.platform === 'win32') {
       ensureWindowsPreviewSubscribed(sessionId)
       void configureAgentDesktopPreview(true, {
+        intervalMs: LIVE_PREVIEW_WINDOWS_INTERVAL_MS,
+        maxWidth: LIVE_PREVIEW_MAX_WIDTH,
         ...(activeDaemonWindowId || summary.windowId ? { windowId: activeDaemonWindowId ?? summary.windowId } : {}),
         ...(activeDaemonAppName || summary.appName ? { app: activeDaemonAppName ?? summary.appName } : {}),
       }).catch(() => {})
@@ -866,6 +967,15 @@ export async function completeComputerUsePreviewToolCall(options: {
   if (options.suppressResultFrame || suppressResultFrameBySession.get(options.sessionId)) {
     return
   }
+  if (
+    hasActiveLiveStreamForTarget(options.sessionId, {
+      appName: activeDaemonAppName ?? options.appName,
+      bundleId: activeDaemonBundleId,
+      windowId: activeDaemonWindowId,
+    })
+  ) {
+    return
+  }
   const rawFrameDataUrl = extractPreviewFrameFromToolContent(options.content)
   if (!rawFrameDataUrl) return
   const prepared = await prepareFallbackPreviewFrame(rawFrameDataUrl)
@@ -873,6 +983,15 @@ export async function completeComputerUsePreviewToolCall(options: {
   if (!isSessionPreviewActive(options.sessionId, generation)) return
   if (!isPreviewRuntimeEnabledSync()) {
     stopActiveDaemonPreview(options.sessionId)
+    return
+  }
+  if (
+    hasActiveLiveStreamForTarget(options.sessionId, {
+      appName: activeDaemonAppName ?? options.appName,
+      bundleId: activeDaemonBundleId,
+      windowId: activeDaemonWindowId,
+    })
+  ) {
     return
   }
   await publishComputerUsePreviewEvent({
@@ -912,6 +1031,7 @@ export async function endComputerUsePreviewTurn(sessionIdOverride?: string): Pro
   activePreviewSessions.delete(sessionId)
   suppressResultFrameBySession.delete(sessionId)
   inFlightObservedFrames.delete(sessionId)
+  activeLiveStreamBySession.delete(sessionId)
   await publishComputerUsePreviewEvent({
     sessionId,
     status: 'ended',
@@ -934,6 +1054,7 @@ export function __resetLivePreviewBridgeForTests(): void {
   sessionPreviewGenerations.clear()
   suppressResultFrameBySession.clear()
   inFlightObservedFrames.clear()
+  activeLiveStreamBySession.clear()
   pendingBeginPromise = null
   cliFlushPromise = null
   cliPendingQueue.length = 0
