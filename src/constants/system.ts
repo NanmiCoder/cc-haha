@@ -6,11 +6,16 @@ import { isEnvDefinedFalsy } from '../utils/envUtils.js'
 import { getAPIProvider } from '../utils/model/providers.js'
 import { readProviderEnv } from '../utils/model/providerEnvScope.js'
 import { getWorkload } from '../utils/workloadContext.js'
-import { formatClaudeCodeBillingHeader } from './claudeCodeCompatibility.js'
+import {
+  CLAUDE_AGENT_SDK_CLAUDE_CODE_PRESET_PREFIX,
+  CLAUDE_AGENT_SDK_SYSPROMPT_PREFIX,
+  CLAUDE_CODE_SYSPROMPT_PREFIX,
+  formatClaudeCodeBillingHeader,
+} from './claudeCodeCompatibility.js'
 
-const DEFAULT_PREFIX = `You are Claude Code, Anthropic's official CLI for Claude.`
-const AGENT_SDK_CLAUDE_CODE_PRESET_PREFIX = `You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.`
-const AGENT_SDK_PREFIX = `You are a Claude agent, built on Anthropic's Claude Agent SDK.`
+const DEFAULT_PREFIX = CLAUDE_CODE_SYSPROMPT_PREFIX
+const AGENT_SDK_CLAUDE_CODE_PRESET_PREFIX = CLAUDE_AGENT_SDK_CLAUDE_CODE_PRESET_PREFIX
+const AGENT_SDK_PREFIX = CLAUDE_AGENT_SDK_SYSPROMPT_PREFIX
 
 const CLI_SYSPROMPT_PREFIX_VALUES = [
   DEFAULT_PREFIX,
