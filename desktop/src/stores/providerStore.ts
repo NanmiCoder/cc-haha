@@ -81,7 +81,7 @@ type ProviderStore = {
   setOfficialCatalog: (providerId: string, models: ModelInfo[]) => void
   fetchOfficialCatalog: (providerId: string, options?: { forceRefresh?: boolean }) => Promise<ModelInfo[]>
   clearOfficialCatalog: (providerId: string) => void
-  discoverAntigravity: () => Promise<AntigravityStatus | undefined>
+  discoverAntigravity: (options?: { force?: boolean }) => Promise<AntigravityStatus | undefined>
   checkAntigravityUpdate: (options?: { force?: boolean }) => Promise<AntigravityUpdateCheckResult | null>
   updateAntigravityCli: () => Promise<AntigravityUpdateResult>
   logoutAntigravity: () => Promise<AntigravityStatus>
@@ -245,6 +245,7 @@ function refreshSessionsForProvider(provider: SavedProvider, activeId: string | 
 }
 
 let inFlightAntigravityDiscovery: Promise<AntigravityStatus | undefined> | null = null
+let antigravityDiscoverySeq = 0
 let inFlightAntigravityUpdateCheck: Promise<AntigravityUpdateCheckResult | null> | null = null
 let inFlightExternalSync: Promise<boolean> | null = null
 const inFlightOfficialCatalogs = new Map<string, Promise<ModelInfo[]>>()
@@ -378,6 +379,14 @@ export const useProviderStore = create<ProviderStore>((set, get) => ({
           ...(shouldUpdateAntigravity ? { antigravity: hydratedAntigravity } : {}),
           hasLoadedProviders: true,
         })
+        if (
+          shouldUpdateAntigravity &&
+          hydratedAntigravity?.status === 'unchecked' &&
+          get().antigravityEnabled &&
+          typeof providersApi.discoverAntigravity === 'function'
+        ) {
+          void get().discoverAntigravity().catch(() => {})
+        }
         if (changed) {
           const settingsStore = useSettingsStore.getState()
           if (typeof settingsStore.refreshModelState === 'function') {
@@ -448,17 +457,24 @@ export const useProviderStore = create<ProviderStore>((set, get) => ({
     return promise
   },
 
-  discoverAntigravity: async () => {
-    if (inFlightAntigravityDiscovery) return inFlightAntigravityDiscovery
+  discoverAntigravity: async (options) => {
+    if (!options?.force && inFlightAntigravityDiscovery) return inFlightAntigravityDiscovery
+    const seq = ++antigravityDiscoverySeq
     set({ antigravityDiscovering: true })
     const promise = (async () => {
       try {
-        const response = await providersApi.discoverAntigravity()
+        const response = options?.force
+          ? await providersApi.discoverAntigravity({ force: true })
+          : await providersApi.discoverAntigravity()
         const antigravity = hydrateAntigravityWithCache(response.antigravity)
-        set({ antigravity, antigravityDiscovering: false })
+        if (seq === antigravityDiscoverySeq) {
+          set({ antigravity, antigravityDiscovering: false })
+        }
         return antigravity
       } catch (error) {
-        set({ antigravityDiscovering: false })
+        if (seq === antigravityDiscoverySeq) {
+          set({ antigravityDiscovering: false })
+        }
         throw error
       }
     })()

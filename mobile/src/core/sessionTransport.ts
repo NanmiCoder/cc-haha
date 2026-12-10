@@ -118,6 +118,7 @@ const startsTurn = (event: ServerEvent) =>
     'permission_request',
     'computer_use_permission_request',
   ].includes(event.type) ||
+  (event.type === 'tool_use_complete' && !event.parentToolUseId) ||
   (event.type === 'status' && event.state !== 'idle') ||
   (event.type === 'session_state' && event.turnState === 'running') ||
   (event.type === 'permission_requests_snapshot' && event.turnActive)
@@ -827,8 +828,8 @@ export class SessionTransport {
           event.requestedConfig.providerId === pending.providerId))
     const modeAck =
       pending?.type === 'set_permission_mode' &&
-      event.type === 'permission_mode_changed' &&
-      event.mode === pending.mode
+      ((event.type === 'permission_mode_changed' && event.mode === pending.mode) ||
+        (event.type === 'permission_mode_pending' && event.mode === pending.mode))
     if (runtimeAck || modeAck || event.type === 'error')
       this.#clearConfigPending()
     this.#publish(chatReducer(this.state, event))

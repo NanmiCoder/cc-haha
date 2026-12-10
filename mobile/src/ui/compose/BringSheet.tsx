@@ -6,8 +6,14 @@ import type { Detent } from '../detents'
 import { Button, Callout, Dot, Icon, Mono, Spinner, useColors, type IconName } from '../kit'
 import { Glyph } from './glyphs'
 import { ConnectorIcon } from '../ConnectorIcon'
-import type { ApiClient } from '../../core/client'
-import type { ComposerCandidate, ComposerReference } from '../../core/composerReferences'
+import type { ApiClient, CollaborationSessionCandidate } from '../../core/client'
+import {
+  mergeComposerReferences,
+  type ComposerCandidate,
+  type ComposerReference,
+  type SessionComposerReference,
+  type SkillOrPluginReference,
+} from '../../core/composerReferences'
 import { computerUseReference, isComputerUseReference } from '../../core/computerUse'
 import type { RecentItem } from '../../core/recentSkills'
 import { recentRepository } from './recentStore'
@@ -278,7 +284,17 @@ function ConnectorPage({ hits, selected, onToggle, onNotice, browsing, onBrowse 
 }
 
 /** 已选的小胶囊：点一下移除。 */
-function SelectedChips({ selected, onRemove }: { selected: BringItem[]; onRemove(item: BringItem): void }) {
+function SelectedChips({
+  selected,
+  sessions,
+  onRemove,
+  onRemoveSession,
+}: {
+  selected: BringItem[]
+  sessions: SessionComposerReference[]
+  onRemove(item: BringItem): void
+  onRemoveSession(item: SessionComposerReference): void
+}) {
   const colors = useColors()
   return (
     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
@@ -312,6 +328,117 @@ function SelectedChips({ selected, onRemove }: { selected: BringItem[]; onRemove
           </View>
         </Pressable>
       ))}
+      {sessions.map((session) => (
+        <Pressable
+          key={`session:${session.id}`}
+          accessibilityRole="button"
+          accessibilityLabel={`移除引用会话 ${session.label}`}
+          onPress={() => onRemoveSession(session)}
+          style={{ height: 44, justifyContent: 'center' }}
+        >
+          <View
+            style={{
+              height: 32,
+              paddingLeft: 10,
+              paddingRight: 8,
+              borderRadius: 16,
+              backgroundColor: colors.runTint,
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 6,
+            }}
+          >
+            <Icon name="clock" size={13} color={colors.run} strokeWidth={2} />
+            <Text numberOfLines={1} style={{ maxWidth: 160, fontSize: 14, fontWeight: '500', color: colors.run }}>
+              {`@${session.label}`}
+            </Text>
+            <Icon name="x" size={13} color={colors.run} strokeWidth={2.6} />
+          </View>
+        </Pressable>
+      ))}
+    </View>
+  )
+}
+
+function projectBasename(cwd: string): string | undefined {
+  const base = cwd.replace(/\\/g, '/').replace(/\/+$/, '').split('/').filter(Boolean).at(-1)
+  return base || undefined
+}
+
+function sessionRefFromCandidate(candidate: CollaborationSessionCandidate): SessionComposerReference {
+  return {
+    kind: 'session',
+    id: candidate.sessionId,
+    label: candidate.title?.trim() || `会话 ${candidate.sessionId.slice(0, 8)}`,
+    project: projectBasename(candidate.cwd),
+  }
+}
+
+function SessionResultList({
+  sessions,
+  selected,
+  onToggle,
+}: {
+  sessions: CollaborationSessionCandidate[]
+  selected: SessionComposerReference[]
+  onToggle(item: SessionComposerReference): void
+}) {
+  const colors = useColors()
+  return (
+    <View style={{ backgroundColor: colors.card, borderRadius: 14, overflow: 'hidden' }}>
+      {sessions.map((candidate, index) => {
+        const ref = sessionRefFromCandidate(candidate)
+        const active = selected.some((item) => item.id === ref.id)
+        const subtitle = [ref.project, candidate.sessionId.slice(0, 8)].filter(Boolean).join(' · ')
+        return (
+          <View key={candidate.sessionId}>
+            {index > 0 ? <Divider inset={14} /> : null}
+            <Pressable
+              accessibilityRole="checkbox"
+              accessibilityLabel={`引用会话 ${ref.label}${subtitle ? `，${subtitle}` : ''}`}
+              accessibilityState={{ checked: active }}
+              aria-checked={active}
+              onPress={() => onToggle(ref)}
+              style={({ pressed }) => ({
+                minHeight: 52,
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 12,
+                paddingVertical: 7,
+                paddingHorizontal: 14,
+                backgroundColor: pressed ? colors.fill : 'transparent',
+              })}
+            >
+              <View style={{ width: 28, height: 28, borderRadius: 8, backgroundColor: colors.fill, alignItems: 'center', justifyContent: 'center' }}>
+                <Icon name="clock" size={15} color={colors.ink2} />
+              </View>
+              <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+                <Text numberOfLines={1} style={{ fontSize: 14, lineHeight: 20, fontWeight: '500', color: colors.ink }}>
+                  {ref.label}
+                </Text>
+                {subtitle ? (
+                  <Text numberOfLines={1} style={{ fontSize: 12.5, lineHeight: 17, color: colors.ink3 }}>
+                    {subtitle}
+                  </Text>
+                ) : null}
+              </View>
+              <View
+                style={{
+                  width: 24,
+                  height: 24,
+                  borderRadius: 12,
+                  backgroundColor: active ? colors.run : 'transparent',
+                  boxShadow: active ? undefined : `inset 0 0 0 1.5px ${colors.chevron}`,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+              >
+                {active ? <Icon name="check" size={14} color={colors.onBrand} strokeWidth={3} /> : null}
+              </View>
+            </Pressable>
+          </View>
+        )
+      })}
     </View>
   )
 }
@@ -327,8 +454,8 @@ function SearchBar({ value, onChange, focused, onFocus, onBlur, onCancel, inputR
   antigravity?: boolean
 }) {
   const colors = useColors()
-  const searchLabel = antigravity ? '搜索斜杠命令' : '搜索技能、命令、连接器、Agent'
-  const searchPlaceholder = antigravity ? '搜斜杠命令' : '搜技能、命令、连接器、Agent'
+  const searchLabel = antigravity ? '搜索斜杠命令或会话' : '搜索技能、命令、连接器、会话'
+  const searchPlaceholder = antigravity ? '搜斜杠命令、会话' : '搜技能、命令、连接器、会话'
   return (
     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
       <View
@@ -388,7 +515,7 @@ function SearchBar({ value, onChange, focused, onFocus, onBlur, onCancel, inputR
   )
 }
 
-type Page = 'root' | BringGroup
+type Page = 'root' | BringGroup | 'session'
 
 /**
  * ＋ 带什么：半高是搜索、材料、最近用过和各类入口；点进入口或开始搜索就升到全高，
@@ -398,6 +525,7 @@ export function BringSheet({
   visible,
   onClose,
   client,
+  currentSessionId,
   workDir,
   lean,
   antigravity = false,
@@ -420,6 +548,7 @@ export function BringSheet({
   visible: boolean
   onClose(): void
   client: ApiClient | null
+  currentSessionId?: string
   workDir?: string
   lean: boolean
   antigravity?: boolean
@@ -450,6 +579,11 @@ export function BringSheet({
   const [focused, setFocused] = useState(false)
   const [initial, setInitial] = useState<BringItem[]>([])
   const [selected, setSelected] = useState<BringItem[]>([])
+  const [initialSessions, setInitialSessions] = useState<SessionComposerReference[]>([])
+  const [selectedSessions, setSelectedSessions] = useState<SessionComposerReference[]>([])
+  const [sessionCandidates, setSessionCandidates] = useState<CollaborationSessionCandidate[]>([])
+  const [sessionsLoading, setSessionsLoading] = useState(false)
+  const [sessionsError, setSessionsError] = useState('')
   const [recents, setRecents] = useState<RecentItem[]>([])
   const [browsing, setBrowsing] = useState(false)
   const [notice, setNotice] = useState('')
@@ -457,8 +591,14 @@ export function BringSheet({
   if (shown !== visible) {
     setShown(visible)
     if (visible) {
-      // 每次打开都从头开始：半高、根页面、没有搜索词，输入框里已有的技能算已选。
-      const start = initialSelection(references)
+      // 每次打开都从头开始：半高、根页面、没有搜索词，输入框里已有的技能/会话算已选。
+      const skillPluginRefs = references.filter(
+        (reference): reference is SkillOrPluginReference => reference.kind !== 'session'
+      )
+      const sessionRefs = references.filter(
+        (reference): reference is SessionComposerReference => reference.kind === 'session'
+      )
+      const start = initialSelection(skillPluginRefs)
       setDetent('half')
       setPage('root')
       setQuery('')
@@ -467,6 +607,9 @@ export function BringSheet({
       setNotice('')
       setInitial(start)
       setSelected(start)
+      setInitialSessions(sessionRefs)
+      setSelectedSessions(sessionRefs)
+      setSessionsError('')
     }
   }
   const browserRef = useRef(browser)
@@ -503,15 +646,56 @@ export function BringSheet({
   const quick = useMemo(() => resolveRecents(recents, items), [recents, items])
   const searching = query.trim().length > 0
   const results = useMemo(() => searchBringItems(items, query), [items, query])
+  const canReferenceSessions = Boolean(client && typeof client.listCollaborationSessions === 'function' && !lean)
 
-  function finish(chosen: BringItem[], base: BringItem[]) {
+  useEffect(() => {
+    if (!visible || !canReferenceSessions || (page !== 'session' && !searching)) return
+    const controller = new AbortController()
+    const delay = searching ? 160 : 0
+    const timer = setTimeout(() => {
+      if (controller.signal.aborted) return
+      setSessionsLoading(true)
+      setSessionsError('')
+      client!
+        .listCollaborationSessions(query.trim(), { signal: controller.signal })
+        .then((response) => {
+          if (controller.signal.aborted) return
+          const rows = Array.isArray(response?.sessions) ? response.sessions : []
+          setSessionCandidates(rows.filter((entry) => entry.sessionId !== currentSessionId))
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) {
+            setSessionCandidates([])
+            setSessionsError('暂时无法读取会话列表')
+          }
+        })
+        .finally(() => {
+          if (!controller.signal.aborted) setSessionsLoading(false)
+        })
+    }, delay)
+    return () => {
+      clearTimeout(timer)
+      controller.abort()
+    }
+  }, [visible, canReferenceSessions, page, searching, query, client, currentSessionId])
+
+  function finish(chosen: BringItem[], base: BringItem[], sessions: SessionComposerReference[] = selectedSessions) {
     const next = applyBringSelection({ draft, selected: chosen, initial: base })
     if (next.added.length) {
       void recentRepository.record(next.added.map(toRecent)).catch(() => {})
     }
-    onApply({ draft: next.draft, references: next.references })
+    onApply({
+      draft: next.draft,
+      references: mergeComposerReferences(next.references, sessions),
+    })
   }
   const toggle = (item: BringItem) => setSelected((value) => toggleBringItem(value, item))
+  const toggleSession = (item: SessionComposerReference) =>
+    setSelectedSessions((value) =>
+      value.some((entry) => entry.id === item.id)
+        ? value.filter((entry) => entry.id !== item.id)
+        : [...value, item]
+    )
   // 手机上做不了的事（授权、连接）：在搜索框下面说一句，几秒后收起。
   useEffect(() => {
     if (!notice) return
@@ -530,10 +714,15 @@ export function BringSheet({
     setNotice('')
     if (!searching) setDetent('half')
   }
-  const listed = page === 'root' ? [] : groupItems(items, page)
+  const listed = page === 'root' || page === 'session' ? [] : groupItems(items, page)
   const listHits: BringHit[] = listed.map((item) => ({ item, titleRanges: [], descriptionRanges: [] }))
-  const footerVisible = showDone({ page: page === 'root' ? 'root' : 'list', searching, selected, initial })
-  const chipsVisible = selected.length > 0 && (searching || page !== 'root')
+  const sessionsChanged =
+    selectedSessions.length !== initialSessions.length ||
+    selectedSessions.some((item) => !initialSessions.some((base) => base.id === item.id))
+  const footerVisible =
+    showDone({ page: page === 'root' ? 'root' : 'list', searching, selected, initial }) || sessionsChanged
+  const totalSelected = selected.length + selectedSessions.length
+  const chipsVisible = totalSelected > 0 && (searching || page !== 'root')
 
   return (
     <DetentSheet
@@ -541,7 +730,7 @@ export function BringSheet({
       onClose={onClose}
       detent={detent}
       onDetentChange={setDetent}
-      title={page !== 'root' ? bringEntryTitle[page] : undefined}
+      title={page === 'session' ? '引用其他会话' : page !== 'root' ? bringEntryTitle[page] : undefined}
       overlayOpen={Boolean(browser?.consentOpen)}
       onOverlayClose={() => browser?.cancelConsent()}
       overlay={browser ? <BrowserUseConsent inline browser={browser} /> : undefined}
@@ -575,7 +764,14 @@ export function BringSheet({
             inputRef={input}
             antigravity={antigravity}
           />
-          {chipsVisible ? <SelectedChips selected={selected} onRemove={toggle} /> : null}
+          {chipsVisible ? (
+            <SelectedChips
+              selected={selected}
+              sessions={selectedSessions}
+              onRemove={toggle}
+              onRemoveSession={toggleSession}
+            />
+          ) : null}
           {notice ? (
             <View accessibilityLiveRegion="polite">
               <Callout tone="info">{notice}</Callout>
@@ -586,7 +782,7 @@ export function BringSheet({
       footer={
         footerVisible ? (
           <Button
-            title={doneLabel(selected.length)}
+            title={doneLabel(totalSelected)}
             size="lg"
             onPress={() => finish(selected, initial)}
           />
@@ -594,16 +790,52 @@ export function BringSheet({
       }
     >
       {searching ? (
-        results.length ? (
-          results.map((group) => (
-            <View key={group.group}>
-              <SectionTitle title={group.title} count={group.hits.length} />
-              <ResultList hits={group.hits} selected={selected} onToggle={toggle} onNotice={setNotice} />
-            </View>
-          ))
+        results.length || sessionCandidates.length ? (
+          <>
+            {results.map((group) => (
+              <View key={group.group}>
+                <SectionTitle title={group.title} count={group.hits.length} />
+                <ResultList hits={group.hits} selected={selected} onToggle={toggle} onNotice={setNotice} />
+              </View>
+            ))}
+            {sessionCandidates.length ? (
+              <View>
+                <SectionTitle title="引用其他会话" count={sessionCandidates.length} />
+                <SessionResultList
+                  sessions={sessionCandidates}
+                  selected={selectedSessions}
+                  onToggle={toggleSession}
+                />
+              </View>
+            ) : null}
+          </>
         ) : (
           <Text style={{ paddingVertical: 24, textAlign: 'center', fontSize: 14, color: colors.ink3 }}>
-            {loading ? '正在读取…' : antigravity ? '没有匹配的斜杠命令' : '没有匹配的技能、命令或连接器'}
+            {loading || sessionsLoading
+              ? '正在读取…'
+              : antigravity
+                ? '没有匹配的斜杠命令或会话'
+                : '没有匹配的技能、命令、连接器或会话'}
+          </Text>
+        )
+      ) : page === 'session' ? (
+        sessionsLoading && !sessionCandidates.length ? (
+          <View style={{ padding: 24, alignItems: 'center' }}>
+            <Spinner size={18} />
+          </View>
+        ) : sessionsError ? (
+          <Text style={{ paddingVertical: 24, textAlign: 'center', fontSize: 14, color: colors.err }}>
+            {sessionsError}
+          </Text>
+        ) : sessionCandidates.length ? (
+          <SessionResultList
+            sessions={sessionCandidates}
+            selected={selectedSessions}
+            onToggle={toggleSession}
+          />
+        ) : (
+          <Text style={{ paddingVertical: 24, textAlign: 'center', fontSize: 14, color: colors.ink3 }}>
+            这台电脑上还没有可引用的其他会话
           </Text>
         )
       ) : page === 'connector' ? (
@@ -686,6 +918,42 @@ export function BringSheet({
             </View>
           ) : null}
           <View style={{ height: 14 }} />
+          {canReferenceSessions ? (
+            <View style={{ marginBottom: 12 }}>
+              <Card>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={
+                    selectedSessions.length
+                      ? `引用其他会话，已选 ${selectedSessions.length} 个`
+                      : '引用其他会话'
+                  }
+                  onPress={() => {
+                    setPage('session')
+                    setDetent('full')
+                  }}
+                  style={({ pressed }) => ({
+                    height: 48,
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 12,
+                    paddingHorizontal: 14,
+                    borderRadius: 14,
+                    backgroundColor: pressed ? colors.fill : 'transparent',
+                  })}
+                >
+                  <View style={{ width: 28, height: 28, borderRadius: 8, backgroundColor: colors.fill, alignItems: 'center', justifyContent: 'center' }}>
+                    <Icon name="clock" size={16} color={colors.ink2} />
+                  </View>
+                  <Text style={{ flex: 1, fontSize: 16, color: colors.ink }}>引用其他会话</Text>
+                  {selectedSessions.length ? (
+                    <Mono style={{ fontSize: 14, color: colors.run }}>{selectedSessions.length}</Mono>
+                  ) : null}
+                  <Icon name="chevron-right" size={16} color={colors.chevron} strokeWidth={2.2} />
+                </Pressable>
+              </Card>
+            </View>
+          ) : null}
           {hasEntries ? (
             <View style={{ gap: 12 }}>
               {cards.map((card) => (

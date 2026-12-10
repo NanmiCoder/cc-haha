@@ -4,6 +4,7 @@ import { chatReducer, createChatState } from '../../core/chat'
 import {
   activityLabel,
   buildChatRows,
+  describeBrowserActSteps,
   describeStep,
   editCounts,
   editDiff,
@@ -13,8 +14,11 @@ import {
   groupIsOpen,
   isSubstantialReply,
   lineDiff,
+  liveCascadeSteps,
   outputTail,
   relativePath,
+  resolveWorkspaceFilePath,
+  stepImages,
   summarizeActivity,
   toggleGroupOpen,
   turnFoldLabel,
@@ -459,5 +463,127 @@ describe('turn fold never hides the answer or a failure silently', () => {
     const label = (buildChatRows(items, false).find((row) => row.kind === 'turn') as { label: string }).label
     expect(label).toBe('处理过程 · 2 步失败')
     expect(turnFoldLabel(user, [tool('x')])).toBe('处理过程')
+  })
+})
+
+describe('Browser Use, Computer Use, and Antigravity tool presentation', () => {
+  test('groups browser, computer-use, session-reference, and Antigravity fallback tools cleanly', () => {
+    const summary = activityLabel(
+      summarizeActivity([
+        tool('1', 'BrowserNavigate', { url: 'https://example.com' }),
+        tool('2', 'BrowserSnapshot', { screenshot: true }),
+        tool('3', 'BrowserAct', { steps: [{ action: 'click', ref: '@e4', label: '登录' }] }),
+        tool('4', 'mcp__cc-haha-computer-use__js', { code: 'await cua.getApp("Safari")' }),
+        tool('5', 'ReadSession', { sessionId: 's-prev' }),
+        tool('6', 'Antigravity: Run custom tool', {}),
+      ])
+    )
+    expect(summary).toBe('操作浏览器 3 次 · 操作电脑 · 读取历史会话 · 执行 1 步操作')
+  })
+
+  test('describes BrowserAct steps in Chinese, drops raw @eN refs, and masks passwords', () => {
+    const steps = describeBrowserActSteps({
+      steps: [
+        { action: 'click', ref: '@e12', label: '提交订单' },
+        { action: 'click', ref: '@e14', label: '@e14' },
+        { action: 'fill', ref: '@e15', label: '密码', text: 'hunter2' },
+        { action: 'fill', ref: '@e16', label: 'API Key', text: 'sk-live', sensitive: true },
+      ],
+    })
+    expect(steps).toEqual([
+      '点击「提交订单」',
+      '点击页面元素',
+      '在「密码」输入 ••••••',
+      '在「API Key」输入 ••••••',
+    ])
+    expect(describeStep(tool('1', 'BrowserSnapshot', { screenshot: true }))).toEqual({
+      verb: '网页截图',
+      object: '结构与截图',
+      mono: false,
+    })
+    expect(describeStep(tool('2', 'Antigravity: Check status', { Path: '/repo/a.ts' }), '/repo')).toEqual({
+      verb: '执行',
+      object: 'Check status · a.ts',
+      mono: true,
+    })
+  })
+
+  test('stepImages also surfaces local raster screenshot paths printed by tools', () => {
+    const item = tool('b1', 'Bash', { command: 'node snap.mjs' }, {
+      text: 'Saved /Users/nanmi/.gemini/antigravity-cli/brain/c1/screenshots/01.png successfully',
+      isError: false,
+    })
+    expect(stepImages(item, 'sess-1')).toEqual([
+      {
+        image: {
+          mimeType: 'image/png',
+          url: '/api/sessions/sess-1/media-image?path=%2FUsers%2Fnanmi%2F.gemini%2Fantigravity-cli%2Fbrain%2Fc1%2Fscreenshots%2F01.png',
+          version: 'b1',
+        },
+        name: '01.png',
+        optional: true,
+      },
+    ])
+  })
+
+  test('short replies containing Markdown images are substantial and never folded into turn summary', () => {
+    const imgReply = assistant('a1', '对比图如下：\n\n![浅色对比](/Users/nanmi/brain/c1/01.png)')
+    expect(isSubstantialReply(imgReply)).toBe(true)
+    const rows = buildChatRows(
+      [user('u1'), imgReply, tool('t1', 'TodoWrite', { todos: [] }), assistant('a2', '全部完成。')],
+      false
+    )
+    const visibleIds = visibleChatRows(rows, new Set())
+      .filter((row) => row.kind === 'message')
+      .map((row) => (row as { item: ChatItem }).item.id)
+    expect(visibleIds).toEqual(['u1', 'a1', 'a2'])
+  })
+
+  test('relativePath matches Windows drive letters case-insensitively', () => {
+    expect(relativePath('c:/repo/src/app.ts', 'C:\\repo')).toBe('src/app.ts')
+    expect(relativePath('C:\\repo\\src\\app.ts', 'c:/repo')).toBe('src/app.ts')
+  })
+
+  test('resolveWorkspaceFilePath expands ~/ against macOS, Linux, and Windows workDirs', () => {
+    expect(resolveWorkspaceFilePath('~/workspace/app/src/index.ts', '/Users/nanmi/workspace/app')).toBe('src/index.ts')
+    expect(resolveWorkspaceFilePath('~/other/secret.ts', '/Users/nanmi/workspace/app')).toBeNull()
+    expect(resolveWorkspaceFilePath('~/projects/app/README.md', '/home/dev/projects/app')).toBe('README.md')
+    expect(resolveWorkspaceFilePath('~/repo/a.ts', 'C:\\Users\\alice\\repo')).toBe('a.ts')
+    expect(resolveWorkspaceFilePath('~/repo/a.ts', '/tmp/repo')).toBeNull()
+    expect(resolveWorkspaceFilePath('./src/a.ts', '/Users/nanmi/workspace/app')).toBe('src/a.ts')
+  })
+
+  test('groupTail shows 进行中 when collapsed and running, and liveCascadeSteps selects prev + curr', () => {
+    expect(groupTail(['done', 'running'])).toBeNull()
+    expect(groupTail(['done', 'running'], { collapsedLive: true })).toEqual({ text: '进行中', tone: 'run' })
+    expect(groupTail(['waiting', 'running'], { collapsedLive: true })).toEqual({ text: '等你批准', tone: 'attn' })
+
+    const steps: ChatItem[] = [
+      tool('r1', 'Read', { file_path: '/repo/a.ts' }, { result: 'ok', pending: false }),
+      tool('r2', 'Edit', { file_path: '/repo/b.ts' }, { result: 'ok', pending: false }),
+      tool('b1', 'Bash', { command: 'bun test' }, { pending: true }),
+    ]
+    const stateMap = new Map<string, 'done' | 'running'>([
+      ['r1', 'done'],
+      ['r2', 'done'],
+      ['b1', 'running'],
+    ])
+    const snapshot = liveCascadeSteps(steps, (step) => stateMap.get(step.id) ?? 'done')
+    expect(snapshot?.prev?.id).toBe('r2')
+    expect(snapshot?.curr.id).toBe('b1')
+    expect(snapshot?.currState).toBe('running')
+  })
+
+  test('editCounts and editDiff support raw ACP replace_file_content and multi_replace_file_content inputs', () => {
+    expect(
+      editCounts({ TargetContent: 'a\nb', ReplacementContent: 'a\nc\nd' })
+    ).toEqual({ added: 2, removed: 1 })
+    const diff = editDiff({
+      ReplacementChunks: [
+        { TargetContent: 'one', ReplacementContent: 'two' },
+        { TargetContent: 'three', ReplacementContent: 'four' },
+      ],
+    })
+    expect(diff.filter((line) => line.kind === 'hunk')).toHaveLength(2)
   })
 })

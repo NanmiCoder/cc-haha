@@ -507,6 +507,217 @@ export function describeLiveActivityStep(
   return { action: t('serverVerb.Working'), detail: '' }
 }
 
+export type LiveActivityFeedRow = {
+  stepKey: string
+  kind: 'thinking' | 'tool' | 'waiting'
+  action: string
+  detail: string
+  detailMono: boolean
+  icon: LucideIcon
+  durationMs?: number
+  isStreamingThinking?: boolean
+}
+
+export type LiveActivityFeedSnapshot = {
+  prev: LiveActivityFeedRow | null
+  curr: LiveActivityFeedRow
+  isWaitingGap: boolean
+}
+
+function rawToolDurationMs(
+  toolCall: Pick<ToolCall, 'timestamp'>,
+  result?: Pick<ToolResult, 'timestamp' | 'durationMs'>,
+): number | undefined {
+  if (!result) return undefined
+  if (
+    typeof result.durationMs === 'number' &&
+    Number.isFinite(result.durationMs) &&
+    result.durationMs >= 0
+  ) {
+    return result.durationMs
+  }
+  const elapsed = result.timestamp - toolCall.timestamp
+  return Number.isFinite(elapsed) && elapsed >= 0 ? elapsed : undefined
+}
+
+function findLatestUnresolvedChild(
+  toolCall: ToolCall,
+  resultMap: Map<string, ToolResult>,
+  childToolCallsByParent: Map<string, ToolCall[]>,
+): ToolCall | null {
+  const children = childToolCallsByParent.get(toolCall.toolUseId)
+  if (!children || children.length === 0) return null
+  for (let index = children.length - 1; index >= 0; index -= 1) {
+    const child = children[index]
+    if (!child) continue
+    const nested = findLatestUnresolvedChild(child, resultMap, childToolCallsByParent)
+    if (nested) return nested
+    if (!resultMap.has(child.toolUseId) && child.status !== 'stopped') {
+      return child
+    }
+  }
+  return null
+}
+
+function findLatestResolvedChild(
+  toolCall: ToolCall,
+  resultMap: Map<string, ToolResult>,
+  childToolCallsByParent: Map<string, ToolCall[]>,
+  excludeId?: string,
+): ToolCall | null {
+  const children = childToolCallsByParent.get(toolCall.toolUseId)
+  if (!children || children.length === 0) return null
+  for (let index = children.length - 1; index >= 0; index -= 1) {
+    const child = children[index]
+    if (!child || child.id === excludeId) continue
+    const nested = findLatestResolvedChild(child, resultMap, childToolCallsByParent, excludeId)
+    if (nested) return nested
+    if (resultMap.has(child.toolUseId)) return child
+  }
+  return null
+}
+
+function describeFinishedToolForFeed(
+  toolCall: ToolCall,
+  resultMap: Map<string, ToolResult>,
+  t: Translate,
+  options: { detailed?: boolean } = {},
+): LiveActivityFeedRow | null {
+  const result = resultMap.get(toolCall.toolUseId)
+  if (!result && toolCall.status !== 'stopped') return null
+  const described = describeToolStep(toolCall, t, options)
+  return {
+    stepKey: toolCall.id,
+    kind: 'tool',
+    action: described.action,
+    detail: described.detail,
+    detailMono: described.detailMono !== false,
+    icon: activitySegmentIcon(toolCall.toolName),
+    durationMs: rawToolDurationMs(toolCall, result),
+  }
+}
+
+function describeFinishedStepForFeed(
+  step: ActivityStep,
+  resultMap: Map<string, ToolResult>,
+  t: Translate,
+  options: { detailed?: boolean } = {},
+): LiveActivityFeedRow | null {
+  if (step.kind === 'tool') {
+    return describeFinishedToolForFeed(step.toolCall, resultMap, t, options)
+  }
+  const preview = thinkingPreview(step.message.content, { streaming: false })
+  return {
+    stepKey: step.message.id,
+    kind: 'thinking',
+    action: t('thinking.labelDone'),
+    detail: preview,
+    detailMono: false,
+    icon: Brain,
+  }
+}
+
+function findPreviousCompletedRow(
+  steps: ActivityStep[],
+  skipIndex: number,
+  resultMap: Map<string, ToolResult>,
+  t: Translate,
+  options: { detailed?: boolean } = {},
+): LiveActivityFeedRow | null {
+  for (let index = steps.length - 1; index >= 0; index -= 1) {
+    if (index === skipIndex) continue
+    const step = steps[index]
+    if (!step) continue
+    const row = describeFinishedStepForFeed(step, resultMap, t, options)
+    if (row) return row
+  }
+  return null
+}
+
+/**
+ * Builds the V1-A two-row live cascade snapshot (`prev` just-finished step +
+ * `curr` active step) shown beneath a collapsed running `ActivityGroup`.
+ *
+ * Always surfaces live streaming thinking tails even in compact mode so users
+ * see real backend progress instead of a static "Thinking" label, and keeps
+ * momentum across brief inter-step waiting gaps while `isLive` remains true.
+ */
+export function buildLiveActivityFeedRows(
+  steps: ActivityStep[],
+  resultMap: Map<string, ToolResult>,
+  childToolCallsByParent: Map<string, ToolCall[]>,
+  activeThinkingId: string | null | undefined,
+  t: Translate,
+  options: { detailed?: boolean } = {},
+): LiveActivityFeedSnapshot {
+  if (activeThinkingId) {
+    const activeIndex = steps.findIndex(
+      (step) => step.kind === 'thinking' && step.message.id === activeThinkingId,
+    )
+    if (activeIndex >= 0) {
+      const activeStep = steps[activeIndex]
+      if (activeStep?.kind === 'thinking') {
+        const curr: LiveActivityFeedRow = {
+          stepKey: activeStep.message.id,
+          kind: 'thinking',
+          action: t('thinking.label'),
+          detail: thinkingPreview(activeStep.message.content, { streaming: true }),
+          detailMono: false,
+          icon: Brain,
+          isStreamingThinking: true,
+        }
+        return {
+          prev: findPreviousCompletedRow(steps, activeIndex, resultMap, t, options),
+          curr,
+          isWaitingGap: false,
+        }
+      }
+    }
+  }
+
+  // Prefer the newest unresolved tool call (or its newest running child call).
+  for (let index = steps.length - 1; index >= 0; index -= 1) {
+    const step = steps[index]
+    if (step?.kind === 'tool' && !resultMap.has(step.toolCall.toolUseId) && step.toolCall.status !== 'stopped') {
+      const activeChild = findLatestUnresolvedChild(step.toolCall, resultMap, childToolCallsByParent)
+      const activeTool = activeChild ?? step.toolCall
+      const described = describeToolStep(activeTool, t, options)
+      const curr: LiveActivityFeedRow = {
+        stepKey: activeTool.id,
+        kind: 'tool',
+        action: described.action,
+        detail: described.detail,
+        detailMono: described.detailMono !== false,
+        icon: activitySegmentIcon(activeTool.toolName),
+        isStreamingThinking: false,
+      }
+      const prevChild = activeChild
+        ? findLatestResolvedChild(step.toolCall, resultMap, childToolCallsByParent, activeChild.id)
+        : null
+      const prev = prevChild
+        ? describeFinishedToolForFeed(prevChild, resultMap, t, options)
+        : findPreviousCompletedRow(steps, index, resultMap, t, options)
+      return { prev, curr, isWaitingGap: false }
+    }
+  }
+
+  // Inter-step waiting gap while the turn is still live (`isLive === true`).
+  const prev = findPreviousCompletedRow(steps, -1, resultMap, t, options)
+  return {
+    prev,
+    curr: {
+      stepKey: `waiting:${steps.length}`,
+      kind: 'waiting',
+      action: t('toolGroup.waitingNextStep'),
+      detail: '',
+      detailMono: false,
+      icon: Brain,
+      isStreamingThinking: false,
+    },
+    isWaitingGap: true,
+  }
+}
+
 export function countActivityStepProgress(
   steps: ActivityStep[],
   resultMap: Map<string, ToolResult>,

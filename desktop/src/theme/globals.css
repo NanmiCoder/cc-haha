@@ -712,6 +712,9 @@
   --color-warning: #B8470B;
   --color-warning-container: #FDF2EB;
   --color-on-warning-container: #923B0F;
+  --color-merged: #7C3AED;
+  --color-merged-container: #F3EEFF;
+  --color-on-merged-container: #5B21B6;
 
   /* Software chrome shares a crisp modern geometric sans-serif family. */
   /* Latin runs in the self-hosted Inter (400–600); CJK falls through to the
@@ -801,6 +804,10 @@
   --cc-info: #0169CC;
   --cc-info-soft: #EBF5FF;
   --cc-info-ink: #0157AD;
+  /* Git merged state — restrained GitHub-aligned purple. */
+  --cc-mg: #7C3AED;
+  --cc-mg-soft: #F3EEFF;
+  --cc-mg-ink: #5B21B6;
 
   --cc-teal: #1F6F68;
   --cc-teal-soft: #EEF6F5;
@@ -892,6 +899,9 @@
   --cc-info: #66B5FF;
   --cc-info-soft: #16273A;
   --cc-info-ink: #83C3FF;
+  --cc-mg: #A78BFA;
+  --cc-mg-soft: #241B35;
+  --cc-mg-ink: #C4B5FD;
 
   --cc-teal: #6BCAC0;
   --cc-teal-soft: #172625;
@@ -1116,6 +1126,9 @@
   --color-info: var(--cc-info);
   --color-info-container: var(--cc-info-soft);
   --color-on-info-container: var(--cc-info-ink);
+  --color-merged: var(--cc-mg);
+  --color-merged-container: var(--cc-mg-soft);
+  --color-on-merged-container: var(--cc-mg-ink);
 
   /* Language identity is independent of the app's status/brand palette. */
   --color-file-typescript-container: #DDEDFC;
@@ -1819,24 +1832,6 @@ body > :not(#root, [role="tooltip"]) * {
   .v6c-row-highlight {
     background: var(--v6c-row-highlight);
     box-shadow: var(--glass-rim), var(--v6c-row-highlight-shadow);
-  }
-
-  /* The selected item's 3px accent bar on its leading edge (sidebar
-     rows, settings navigation). Apply only to the selected element. */
-  .v6c-active-bar {
-    position: relative;
-  }
-
-  .v6c-active-bar::before {
-    content: '';
-    position: absolute;
-    left: 4px;
-    top: 9px;
-    bottom: 9px;
-    width: 3px;
-    border-radius: 3px;
-    background: var(--color-brand);
-    pointer-events: none;
   }
 
   /* Status rings: crisp 1.5px inset outlines layered with card elevation and
@@ -2982,6 +2977,44 @@ body.sidebar-resizing * {
   0% { background-position: -100% 0; }
   40%, 100% { background-position: 250% 0; }
 }
+@keyframes activity-rail-drop-a {
+  0% { transform: translateY(-100%); opacity: 0; }
+  28% { opacity: 0.95; }
+  100% { transform: translateY(220%); opacity: 0; }
+}
+@keyframes activity-rail-drop-b {
+  0% { transform: translateY(-100%); opacity: 0; }
+  28% { opacity: 0.95; }
+  100% { transform: translateY(220%); opacity: 0; }
+}
+@keyframes activity-cascade-prev-a {
+  from { transform: translateY(12px); opacity: 0.92; }
+  to { transform: translateY(0); opacity: 0.72; }
+}
+@keyframes activity-cascade-prev-b {
+  from { transform: translateY(12px); opacity: 0.92; }
+  to { transform: translateY(0); opacity: 0.72; }
+}
+@keyframes activity-cascade-curr-a {
+  from { transform: translateY(9px); opacity: 0.16; }
+  to { transform: translateY(0); opacity: 1; }
+}
+@keyframes activity-cascade-curr-b {
+  from { transform: translateY(9px); opacity: 0.16; }
+  to { transform: translateY(0); opacity: 1; }
+}
+@keyframes activity-feed-enter {
+  from { opacity: 0; transform: translateY(3px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes activity-summary-tick-a {
+  0% { background-color: var(--color-brand-soft); color: var(--color-brand); }
+  100% { background-color: transparent; color: inherit; }
+}
+@keyframes activity-summary-tick-b {
+  0% { background-color: var(--color-brand-soft); color: var(--color-brand); }
+  100% { background-color: transparent; color: inherit; }
+}
 @keyframes thinking-cursor-blink {
   0%, 100% { opacity: 1; }
   50% { opacity: 0; }
@@ -3111,6 +3144,83 @@ body.sidebar-resizing * {
   color: transparent;
 }
 
+/* V1-A collapsed live activity feed: borderless 2-row upward cascade + 1.5px
+   event-driven rail pulse (zero rectangular canvas glare). */
+.activity-live-feed {
+  animation: activity-feed-enter 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.activity-live-rail {
+  position: absolute;
+  left: 4px;
+  top: 4px;
+  bottom: 4px;
+  width: 1.5px;
+  border-radius: var(--radius-full);
+  background: var(--color-border);
+  overflow: hidden;
+}
+
+.activity-live-rail-drop {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  height: 55%;
+  border-radius: var(--radius-full);
+  background: linear-gradient(180deg, transparent 0%, var(--color-brand) 72%, transparent 100%);
+  opacity: 0;
+  will-change: transform, opacity;
+}
+
+.activity-live-rail-drop[data-pulse="a"] {
+  animation: activity-rail-drop-a 540ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.activity-live-rail-drop[data-pulse="b"] {
+  animation: activity-rail-drop-b 540ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.activity-live-lines--dual {
+  -webkit-mask-image: linear-gradient(to bottom, rgba(0, 0, 0, 0.36) 0%, #000000 54%, #000000 100%);
+  mask-image: linear-gradient(to bottom, rgba(0, 0, 0, 0.36) 0%, #000000 54%, #000000 100%);
+}
+
+.activity-live-row-prev[data-cascade="a"] {
+  animation: activity-cascade-prev-a 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.activity-live-row-prev[data-cascade="b"] {
+  animation: activity-cascade-prev-b 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.activity-live-row-curr[data-cascade="a"] {
+  animation: activity-cascade-curr-a 260ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.activity-live-row-curr[data-cascade="b"] {
+  animation: activity-cascade-curr-b 260ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.activity-summary-segment[data-tick="a"] {
+  animation: activity-summary-tick-a 480ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.activity-summary-segment[data-tick="b"] {
+  animation: activity-summary-tick-b 480ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.activity-live-cursor {
+  display: inline-block;
+  width: 2px;
+  height: 0.92em;
+  background: var(--color-brand);
+  vertical-align: -0.12em;
+  margin-left: 2px;
+  border-radius: 1px;
+  animation: thinking-cursor-blink 0.95s step-end infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .animate-screen-pop,
   .popover-motion { animation: overlay-fade-in 1ms linear; }
@@ -3128,7 +3238,17 @@ body.sidebar-resizing * {
     color: var(--color-text-secondary);
   }
   .thinking-cursor,
-  .thinking-dots::after {
+  .thinking-dots::after,
+  .activity-live-feed,
+  .activity-live-cursor,
+  .activity-live-rail-drop[data-pulse="a"],
+  .activity-live-rail-drop[data-pulse="b"],
+  .activity-live-row-prev[data-cascade="a"],
+  .activity-live-row-prev[data-cascade="b"],
+  .activity-live-row-curr[data-cascade="a"],
+  .activity-live-row-curr[data-cascade="b"],
+  .activity-summary-segment[data-tick="a"],
+  .activity-summary-segment[data-tick="b"] {
     animation: none;
   }
 }

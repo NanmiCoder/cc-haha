@@ -470,6 +470,7 @@ function ToolCallGroupContent({
 
   return (
     <ActivityGroup
+      sessionId={sessionId}
       steps={steps}
       resultMap={resultMap}
       childToolCallsByParent={childToolCallsByParent}

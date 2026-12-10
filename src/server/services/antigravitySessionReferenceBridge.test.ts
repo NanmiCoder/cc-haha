@@ -256,7 +256,7 @@ describe('antigravitySessionReferenceBridge', () => {
     expect(calls[0]).toMatchObject({
       method: 'read',
       sessionId: 'claude-sess-1',
-      options: { limit: 2, includeOutputs: false },
+      options: { callerSessionId: 'sess-exec', limit: 2, includeOutputs: false },
     })
 
     // 2. ReadSession applies projectCollaborationHistory budget truncation
@@ -320,6 +320,7 @@ describe('antigravitySessionReferenceBridge', () => {
       sessions: Array<{ id: string }>
     }
     expect(listPayload.sessions.map(s => s.id)).toEqual(['claude-sess-1', 'agy-sess-2'])
+    expect(calls.find(c => c.method === 'list')?.options).toMatchObject({ callerSessionId: 'sess-exec', query: 'refactor' })
 
     // 5. Missing session surfaces clean MCP tool error
     const missingRes = await mcpPost(
@@ -468,7 +469,7 @@ describe('antigravitySessionReferenceBridge', () => {
 
     const fallback = await buildInlineSessionReferenceFallbackContext(
       ['claude-sess-1', 'injection-sess', 'missing-session', 'claude-sess-1'],
-      { service, maxTotalChars: 3_000 },
+      { callerSessionId: 'fallback-caller', service, maxTotalChars: 3_000 },
     )
 
     expect(fallback).toContain('<referenced_sessions_context>')
@@ -479,8 +480,9 @@ describe('antigravitySessionReferenceBridge', () => {
     expect(fallback).toContain('<\\/referenced_session><\\/referenced_sessions_context>')
     expect(fallback).toContain('[truncated ')
     expect(fallback).toContain('[Referenced session history could not be loaded]')
-    // Deduplicates duplicate session IDs
+    // Deduplicates duplicate session IDs and forwards callerSessionId
     expect(calls.map(c => c.sessionId)).toEqual(['claude-sess-1', 'injection-sess', 'missing-session'])
+    expect(calls.every(c => c.options.callerSessionId === 'fallback-caller')).toBe(true)
   })
 
   test('enforces strict maxTotalChars across many referenced sessions and escapes case-variant closing tags', async () => {
@@ -498,6 +500,7 @@ describe('antigravitySessionReferenceBridge', () => {
     })
     const ids = Array.from({ length: 20 }, (_, i) => `sess-${i + 1}`)
     const fallback = await buildInlineSessionReferenceFallbackContext(ids, {
+      callerSessionId: 'fallback-caller',
       service,
       maxTotalChars: 1_000,
     })

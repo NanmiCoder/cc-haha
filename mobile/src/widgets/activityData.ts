@@ -31,7 +31,23 @@ export type TaskActivityProps = {
 export const TASK_ACTIVITY_NAME = 'CCHahaTaskActivity'
 /** 结束态在锁屏上停留的时间，与电脑端 APNs 结束推送的 dismissal-date（60 秒）一致。 */
 export const FINISHED_ACTIVITY_MS = 60_000
-const SIMPLE_DECISIONS = ['AskUserQuestion', 'ExitPlanMode', 'ComputerUse']
+const SIMPLE_DECISIONS = ['AskUserQuestion', 'ExitPlanMode', 'ComputerUse', 'BrowserTakeover']
+
+type WaitingActivity = MobileActivity & {
+  waitingReason?: string
+  reason?: string
+}
+
+function isBrowserTakeoverWaiting(item: WaitingActivity): boolean {
+  if (item.toolName === 'BrowserTakeover') return true
+  if ((item.decision as string | undefined) === 'browser_takeover') return true
+  const reason = (item.waitingReason ?? item.reason ?? '').toLowerCase()
+  return (
+    reason.includes('browser_takeover') ||
+    reason.includes('browser-takeover') ||
+    reason === 'takeover'
+  )
+}
 
 export function activityBridgeAction(state: {
   hostsReady: boolean
@@ -95,8 +111,9 @@ export type LiveActivityOptions = {
 }
 
 /** 等待态的等宽详情：命令带 “$ ”，提问是题目，计划提示去看全文。 */
-function waitingDetail(item: MobileActivity, showCommand: boolean) {
+function waitingDetail(item: WaitingActivity, showCommand: boolean) {
   const preview = item.preview?.trim()
+  if (isBrowserTakeoverWaiting(item)) return preview || '请在电脑端浏览器完成操作后继续'
   if (item.decision === 'team_plan') return preview || '团队组好了，等你确认'
   if (item.toolName === 'Bash')
     return showCommand && preview ? `$ ${preview}` : '打开 App 查看命令'
@@ -134,8 +151,10 @@ export function taskActivityData(
   const session = sessions.find((item) => item.id === candidate.id)
   if (!session) return null
   const waiting = candidate.activityState === 'waiting'
+  const browserTakeover = waiting && isBrowserTakeoverWaiting(candidate)
   const canAnswer =
     waiting &&
+    !browserTakeover &&
     candidate.requestId &&
     candidate.toolName &&
     !SIMPLE_DECISIONS.includes(candidate.toolName) &&
@@ -155,11 +174,14 @@ export function taskActivityData(
     ).slice(0, 160),
     status: waiting ? 'waiting' : 'running',
     activeCount: activeCount(activity),
-    ...(waiting ? { label: decisionLabel(candidate.toolName) } : {}),
+    ...(waiting
+      ? { label: browserTakeover ? '浏览器等待接管' : decisionLabel(candidate.toolName) }
+      : {}),
     ...(waiting && !canAnswer
       ? {
-          actionLabel:
-            candidate.decision === 'team_plan'
+          actionLabel: browserTakeover
+            ? '查看详情'
+            : candidate.decision === 'team_plan'
               ? '查看并配置'
               : candidate.toolName === 'AskUserQuestion'
                 ? '去回答'

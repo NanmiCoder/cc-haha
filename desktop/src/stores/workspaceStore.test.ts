@@ -30,6 +30,7 @@ import {
   useWorkspaceStore,
   workspaceTabTitle,
 } from './workspaceStore'
+import { useWorkspaceContentStore } from './workspaceContentStore'
 import type {
   WorkspaceBrowserTab,
   WorkspaceTerminalTab,
@@ -737,4 +738,109 @@ it('deduplicates background-task tabs by taskId and updates their title', () => 
     toolUseId: 'tool-1',
   })
   expect(store().getSession(SESSION).layout).toBe('split')
+})
+
+it('keeps side panel hidden when opening a browser tab with reveal: false', () => {
+  const tabId = store().openTarget(
+    SESSION,
+    { kind: 'browser', url: 'https://example.com' },
+    { reveal: false },
+  )
+  expect(tabId).toBeTruthy()
+  expect(store().getTabs(SESSION, 'side')).toHaveLength(1)
+  expect(store().getSession(SESSION).layout).toBe('hidden')
+})
+
+describe('file tab path deduplication across absolute and relative opens', () => {
+  beforeEach(() => {
+    useWorkspaceContentStore.setState({
+      filesByKey: {},
+      statusBySession: {
+        [SESSION]: {
+          state: 'ok',
+          workDir: '/repo',
+          repoName: 'repo',
+          branch: 'main',
+          isGitRepo: true,
+          changedFiles: [],
+        },
+      },
+    })
+  })
+
+  it('reuses a chat-opened absolute file tab when a relative link reopens the same file or sibling', () => {
+    // Regression anchor: clicking file:///repo/README_ZH.md in chat stores the
+    // absolute path on the tab, while links inside MarkdownSurface resolve to
+    // workspace-relative paths (`README_ZH.md`, `README.md`).
+    const zhId = store().openTarget(SESSION, { kind: 'file', path: '/repo/README_ZH.md' })!
+    const enId = store().openTarget(SESSION, { kind: 'file', path: '/repo/README.md' })!
+
+    const selfJumpId = store().openTarget(SESSION, {
+      kind: 'file',
+      path: 'README_ZH.md',
+      reveal: { line: 20 },
+    })
+    const siblingJumpId = store().openTarget(SESSION, { kind: 'file', path: 'README.md' })
+
+    expect(selfJumpId).toBe(zhId)
+    expect(siblingJumpId).toBe(enId)
+    expect(sideTabs()).toHaveLength(2)
+    expect(store().getTab(SESSION, zhId)).toMatchObject({
+      kind: 'file',
+      path: '/repo/README_ZH.md',
+      reveal: { line: 20 },
+    })
+  })
+
+  it('reuses a tab via server watchPath alias and across Windows drive casing', () => {
+    useWorkspaceContentStore.setState((state) => ({
+      filesByKey: {
+        ...state.filesByKey,
+        [`${SESSION}::/resolved/alias/README_ZH.md`]: {
+          path: '/resolved/alias/README_ZH.md',
+          watchPath: 'README_ZH.md',
+          state: 'ok',
+        },
+      },
+    }))
+    const aliasId = store().openTarget(SESSION, { kind: 'file', path: '/resolved/alias/README_ZH.md' })!
+    expect(store().openTarget(SESSION, { kind: 'file', path: 'README_ZH.md' })).toBe(aliasId)
+    expect(sideTabs()).toHaveLength(1)
+
+    useWorkspaceContentStore.setState((state) => ({
+      statusBySession: {
+        ...state.statusBySession,
+        [OTHER]: {
+          state: 'ok',
+          workDir: 'C:\\Repo',
+          repoName: 'Repo',
+          branch: 'main',
+          isGitRepo: true,
+          changedFiles: [],
+        },
+      },
+    }))
+    const winId = store().openTarget(OTHER, { kind: 'file', path: 'c:\\repo\\docs\\Guide.md' })!
+    expect(store().openTarget(OTHER, { kind: 'file', path: 'docs/guide.md' })).toBe(winId)
+    expect(sideTabs(OTHER)).toHaveLength(1)
+  })
+
+  it('does not collide an outside-workspace file with a workspace file sharing the same filename', () => {
+    const wsId = store().openTarget(SESSION, { kind: 'file', path: 'README.md' })!
+    const outsideId = store().openTarget(SESSION, { kind: 'file', path: '/Users/me/notes/README.md' })!
+
+    expect(outsideId).not.toBe(wsId)
+    expect(sideTabs()).toHaveLength(2)
+  })
+
+  it('deduplicates undo-close when an equivalent relative/absolute tab was already reopened', () => {
+    const absId = store().openTarget(SESSION, { kind: 'file', path: '/repo/README.md' })!
+    store().closeTab(SESSION, absId)
+    const relId = store().openTarget(SESSION, { kind: 'file', path: 'README.md' })!
+
+    const restoredId = store().reopenClosedTab(SESSION)
+
+    expect(restoredId).toBe(relId)
+    expect(sideTabs()).toHaveLength(1)
+  })
 })

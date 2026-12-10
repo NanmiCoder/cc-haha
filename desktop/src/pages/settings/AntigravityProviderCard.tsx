@@ -8,6 +8,7 @@ import {
   LogOut,
   MonitorSmartphone,
   RefreshCw,
+  User,
 } from 'lucide-react'
 import { computerUseApi } from '@/api/computerUse'
 import { ModelBrandIcon } from '@/components/composite/ModelBrandIcon'
@@ -107,6 +108,12 @@ export function AntigravityProviderCard({ browserMode = false }: { browserMode?:
     updateCheck.latestVersion &&
     (!installedVersion || compareAntigravitySemver(installedVersion, updateCheck.latestVersion) < 0),
   )
+  const accountLabel = status === 'ready'
+    ? antigravity.account?.email
+      || antigravity.account?.name
+      || (antigravity.account?.authMethod === 'adc' ? t('settings.providers.antigravity.accountAdc') : undefined)
+      || (antigravity.account?.fingerprint ? `#${antigravity.account.fingerprint}` : undefined)
+    : undefined
   const changelogUrl = updateCheck?.changelogUrl ?? ANTIGRAVITY_CLI_CHANGELOG_URL
 
   const openExternalUrl = (url: string) => {
@@ -126,7 +133,7 @@ export function AntigravityProviderCard({ browserMode = false }: { browserMode?:
     setUpdateError(null)
     setUpdatedToVersion(null)
     try {
-      const next = await discover()
+      const next = await discover({ force: true })
       const installedAfterDiscover = Boolean(next ? next.status !== 'not_installed' : isInstalled)
       if (installedAfterDiscover && typeof checkAntigravityUpdate === 'function') {
         await checkAntigravityUpdate({ force: true })
@@ -223,6 +230,19 @@ export function AntigravityProviderCard({ browserMode = false }: { browserMode?:
               ) : null}
               {antigravity.tier?.name ? (
                 <Badge tone="info" pill={false}>{antigravity.tier.name}</Badge>
+              ) : null}
+              {accountLabel ? (
+                <Badge
+                  tone="neutral"
+                  variant="outline"
+                  pill={false}
+                  icon={<User size={11} strokeWidth={1.75} aria-hidden="true" className="shrink-0" />}
+                  title={t('settings.providers.antigravity.accountTooltip', { account: accountLabel })}
+                  data-testid="antigravity-account-badge"
+                  className="max-w-[260px]"
+                >
+                  <span className="truncate">{accountLabel}</span>
+                </Badge>
               ) : null}
             </div>
           )}

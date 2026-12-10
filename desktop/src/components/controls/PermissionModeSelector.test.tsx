@@ -16,52 +16,64 @@ vi.mock('../../lib/desktopRuntime', () => ({
 }))
 
 vi.mock('../../i18n', () => ({
-  useTranslation: () => (key: string) => ({
-    'permMode.askPermissions': 'Ask permissions',
-    'permMode.askPermDesc': 'Ask before changing files or running commands',
-    'permMode.autoAccept': 'Auto accept edits',
-    'permMode.autoAcceptDesc': 'Automatically accept edit operations',
-    'permMode.autoMode': 'Auto mode',
-    'permMode.autoModeDesc': 'Automatically review tool calls before running them',
-    'permMode.planMode': 'Plan mode',
-    'permMode.planModeDesc': 'Plan before executing',
-    'permMode.bypass': 'Bypass permissions',
-    'permMode.bypassDesc': 'Run without permission prompts',
-    'permMode.executionPermissions': 'Execution Permissions',
-    'permMode.label.default': 'Ask permissions',
-    'permMode.label.acceptEdits': 'Auto accept edits',
-    'permMode.label.auto': 'Auto mode',
-    'permMode.label.plan': 'Plan mode',
-    'permMode.label.bypassPermissions': 'Bypass permissions',
-    'permMode.label.dontAsk': 'Bypass permissions',
-    'permMode.enableBypassTitle': 'Enable bypass mode',
-    'permMode.enableBypassSubtitle': 'This is risky',
-    'permMode.enableBypassBody': 'Bypass permissions for this workspace.',
-    'permMode.permReadWrite': 'Read and write files',
-    'permMode.permShell': 'Run shell commands',
-    'permMode.permPackages': 'Install packages',
-    'permMode.enableBypassBtn': 'Enable bypass',
-    'permMode.enableAutoTitle': 'Enable Auto mode?',
-    'permMode.enableAutoBody': 'Auto mode reduces prompts but does not guarantee safety.',
-    'permMode.enableAutoDetail': 'Claude reviews tool calls and blocks actions it considers risky.',
-    'permMode.enableAutoBtn': 'Enable Auto mode',
-    'permMode.badge.optIn': 'Opt-in required',
-    'permMode.badge.risky': 'High risk',
-    'permMode.antigravity.default': 'Default',
-    'permMode.antigravity.defaultDesc': 'Ask before edits and commands, per your Antigravity permission settings',
-    'permMode.antigravity.acceptEdits': 'Accept edits',
-    'permMode.antigravity.acceptEditsDesc': 'Approve file edits in the workspace without asking',
-    'permMode.antigravity.auto': 'Auto',
-    'permMode.antigravity.autoDesc': 'Approve edits and safe commands; ask before irreversible actions',
-    'permMode.antigravity.plan': 'Plan',
-    'permMode.antigravity.planDesc': 'Plan carefully before executing a task without editing files',
-    'permMode.antigravity.bypass': 'Turbo (Bypass all)',
-    'permMode.antigravity.bypassDesc': 'Run all edits and commands without restrictions (--dangerously-skip-permissions)',
-    'permMode.antigravity.enableBypassBody': 'Antigravity will have unrestricted access to execute shell commands and modify files within:',
-    'permMode.antigravity.label.bypassPermissions': 'Turbo',
-    'common.cancel': 'Cancel',
-    'tabs.close': 'Close',
-  }[key] ?? key),
+  useTranslation: () => (key: string, params?: Record<string, string | number>) => {
+    const table: Record<string, string> = {
+      'permMode.askPermissions': 'Ask permissions',
+      'permMode.askPermDesc': 'Ask before changing files or running commands',
+      'permMode.autoAccept': 'Auto accept edits',
+      'permMode.autoAcceptDesc': 'Automatically accept edit operations',
+      'permMode.autoMode': 'Auto mode',
+      'permMode.autoModeDesc': 'Automatically review tool calls before running them',
+      'permMode.planMode': 'Plan mode',
+      'permMode.planModeDesc': 'Plan before executing',
+      'permMode.bypass': 'Bypass permissions',
+      'permMode.bypassDesc': 'Run without permission prompts',
+      'permMode.executionPermissions': 'Execution Permissions',
+      'permMode.label.default': 'Ask permissions',
+      'permMode.label.acceptEdits': 'Auto accept edits',
+      'permMode.label.auto': 'Auto mode',
+      'permMode.label.plan': 'Plan mode',
+      'permMode.label.bypassPermissions': 'Bypass permissions',
+      'permMode.label.dontAsk': 'Bypass permissions',
+      'permMode.enableBypassTitle': 'Enable bypass mode',
+      'permMode.enableBypassSubtitle': 'This is risky',
+      'permMode.enableBypassBody': 'Bypass permissions for this workspace.',
+      'permMode.permReadWrite': 'Read and write files',
+      'permMode.permShell': 'Run shell commands',
+      'permMode.permPackages': 'Install packages',
+      'permMode.enableBypassBtn': 'Enable bypass',
+      'permMode.enableAutoTitle': 'Enable Auto mode?',
+      'permMode.enableAutoBody': 'Auto mode reduces prompts but does not guarantee safety.',
+      'permMode.enableAutoDetail': 'Claude reviews tool calls and blocks actions it considers risky.',
+      'permMode.enableAutoBtn': 'Enable Auto mode',
+      'permMode.badge.optIn': 'Opt-in required',
+      'permMode.badge.risky': 'High risk',
+      'permMode.badge.pending': 'Next turn',
+      'permMode.switchingTo': 'Switching to {mode}…',
+      'permMode.pendingAfterTurn': 'Will switch to {mode} after this turn',
+      'permMode.antigravity.default': 'Default',
+      'permMode.antigravity.defaultDesc': 'Ask before edits and commands, per your Antigravity permission settings',
+      'permMode.antigravity.acceptEdits': 'Accept edits',
+      'permMode.antigravity.acceptEditsDesc': 'Approve file edits in the workspace without asking',
+      'permMode.antigravity.auto': 'Auto',
+      'permMode.antigravity.autoDesc': 'Approve edits and safe commands; ask before irreversible actions',
+      'permMode.antigravity.plan': 'Plan',
+      'permMode.antigravity.planDesc': 'Plan carefully before executing a task without editing files',
+      'permMode.antigravity.bypass': 'Turbo (Bypass all)',
+      'permMode.antigravity.bypassDesc': 'Run all edits and commands without restrictions (auto-approved per session)',
+      'permMode.antigravity.enableBypassBody': 'Antigravity will have unrestricted access to execute shell commands and modify files within:',
+      'permMode.antigravity.label.bypassPermissions': 'Turbo',
+      'common.cancel': 'Cancel',
+      'tabs.close': 'Close',
+    }
+    let text = table[key] ?? key
+    if (params) {
+      for (const [k, v] of Object.entries(params)) {
+        text = text.replace(new RegExp(`\\{${k}\\}`, 'g'), String(v))
+      }
+    }
+    return text
+  },
 }))
 
 import { createRef } from 'react'
@@ -942,6 +954,181 @@ describe('the quiet trigger', () => {
       expect(menu.style.transform).toBe('translateX(188px)')
     } finally {
       HTMLElement.prototype.getBoundingClientRect = origRect
+    }
+  })
+
+  it('shows the target mode immediately while applying, reveals a spinner only after 150ms, and settles or rolls back cleanly', () => {
+    vi.useFakeTimers()
+    try {
+      viewportMocks.isMobile = false
+      const requestedAt = Date.now()
+      useTabStore.setState({ activeTabId: 'agy-tab' })
+      useChatStore.setState({
+        sessions: {
+          'agy-tab': {
+            ...makeChatSession('idle'),
+            permissionMode: 'plan',
+            pendingPermissionMode: {
+              target: 'bypassPermissions',
+              status: 'applying',
+              requestedAt,
+            },
+          },
+        },
+      })
+
+      render(
+        <PermissionModeSelector
+          antigravity
+          allowedModes={['default', 'acceptEdits', 'auto', 'plan', 'bypassPermissions']}
+          sessionId="agy-tab"
+        />,
+      )
+
+      // 0ms: immediately renders target label ('Turbo') with pulsing dot and NO spinner yet (flicker-free for fast switches)
+      const trigger = screen.getByRole('button', { name: 'Turbo' })
+      expect(trigger).toHaveAttribute('aria-busy', 'true')
+      expect(trigger).toHaveAttribute('title', 'Switching to Turbo…')
+      expect(screen.getByTestId('permission-mode-dot')).toHaveClass('animate-pulse-dot')
+      expect(screen.queryByTestId('permission-mode-spinner')).not.toBeInTheDocument()
+
+      // Menu shows spinner on the in-flight target item while retaining the authoritative check on Plan
+      fireEvent.click(trigger)
+      expect(screen.getByTestId('permission-mode-item-spinner')).toBeInTheDocument()
+      fireEvent.click(trigger)
+
+      // After 150ms: slow switch reveals the inline spinner
+      act(() => {
+        vi.advanceTimersByTime(160)
+      })
+      expect(screen.getByTestId('permission-mode-spinner')).toBeInTheDocument()
+      expect(screen.queryByTestId('permission-mode-dot')).not.toBeInTheDocument()
+
+      // Rollback (pending cleared without mode change) returns immediately to Plan with solid dot
+      act(() => {
+        useChatStore.setState({
+          sessions: {
+            'agy-tab': {
+              ...makeChatSession('idle'),
+              permissionMode: 'plan',
+              pendingPermissionMode: null,
+            },
+          },
+        })
+      })
+      const rolledBack = screen.getByRole('button', { name: 'Plan mode' })
+      expect(rolledBack).not.toHaveAttribute('aria-busy')
+      expect(screen.getByTestId('permission-mode-dot')).not.toHaveClass('animate-pulse-dot')
+      expect(screen.queryByTestId('permission-mode-spinner')).not.toBeInTheDocument()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps the active high-risk mode visible when a downgrade is deferred until turn end and marks the queued mode in the menu', () => {
+    viewportMocks.isMobile = false
+    useTabStore.setState({ activeTabId: 'agy-deferred' })
+    useChatStore.setState({
+      sessions: {
+        'agy-deferred': {
+          ...makeChatSession('streaming'),
+          permissionMode: 'bypassPermissions',
+          pendingPermissionMode: {
+            target: 'plan',
+            status: 'deferred',
+            requestedAt: Date.now(),
+          },
+        },
+      },
+    })
+
+    render(
+      <PermissionModeSelector
+        antigravity
+        allowedModes={['default', 'acceptEdits', 'auto', 'plan', 'bypassPermissions']}
+        sessionId="agy-deferred"
+      />,
+    )
+
+    // Must NOT claim Plan is already active while Turbo is still executing the running turn
+    const trigger = screen.getByRole('button', { name: 'Turbo' })
+    expect(trigger).not.toHaveAttribute('aria-busy')
+    expect(trigger).toHaveAttribute('title', 'Will switch to Plan mode after this turn')
+    expect(screen.getByTestId('permission-mode-dot')).toHaveClass('animate-pulse-dot')
+    expect(screen.getByTestId('permission-mode-deferred-icon')).toBeInTheDocument()
+
+    // Opening the menu marks the queued target with a 'Next turn' badge
+    fireEvent.click(trigger)
+    expect(screen.getByTestId('permission-mode-deferred-badge')).toHaveTextContent('Next turn')
+  })
+
+  it('holds the active high-risk mode during an active turn downgrade until confirmed, and shows a compact deferred dot cue', () => {
+    vi.useFakeTimers()
+    try {
+      viewportMocks.isMobile = false
+      const requestedAt = Date.now()
+      useTabStore.setState({ activeTabId: 'agy-downgrade' })
+      useChatStore.setState({
+        sessions: {
+          'agy-downgrade': {
+            ...makeChatSession('streaming'),
+            permissionMode: 'bypassPermissions',
+            pendingPermissionMode: {
+              target: 'plan',
+              status: 'applying',
+              requestedAt,
+            },
+          },
+        },
+      })
+
+      const { rerender } = render(
+        <PermissionModeSelector
+          antigravity
+          allowedModes={['default', 'acceptEdits', 'auto', 'plan', 'bypassPermissions']}
+          sessionId="agy-downgrade"
+        />,
+      )
+
+      // Mid-turn Turbo -> Plan while applying must still display 'Turbo' (not premature green 'Plan')
+      const trigger = screen.getByRole('button', { name: 'Turbo' })
+      expect(trigger).toHaveAttribute('aria-busy', 'true')
+      expect(trigger).toHaveAttribute('title', 'Switching to Plan mode…')
+      expect(screen.getByTestId('permission-mode-dot')).toHaveClass('animate-pulse-dot')
+
+      // After 150ms, spinner replaces dot while still holding 'Turbo'
+      act(() => {
+        vi.advanceTimersByTime(160)
+      })
+      expect(screen.getByTestId('permission-mode-spinner')).toBeInTheDocument()
+
+      // Compact glyphOnly mode with deferred state still shows a visible pulsing dot cue
+      act(() => {
+        useChatStore.setState({
+          sessions: {
+            'agy-downgrade': {
+              ...makeChatSession('streaming'),
+              permissionMode: 'bypassPermissions',
+              pendingPermissionMode: {
+                target: 'plan',
+                status: 'deferred',
+                requestedAt,
+              },
+            },
+          },
+        })
+      })
+      rerender(
+        <PermissionModeSelector
+          antigravity
+          compact
+          allowedModes={['default', 'acceptEdits', 'auto', 'plan', 'bypassPermissions']}
+          sessionId="agy-downgrade"
+        />,
+      )
+      expect(screen.getByTestId('permission-mode-dot')).toHaveClass('animate-pulse-dot')
+    } finally {
+      vi.useRealTimers()
     }
   })
 })

@@ -1070,6 +1070,22 @@ describe('BrowserUseService', () => {
         message: 'Captcha B',
       })
       expect(takeoverA.takeoverId).not.toBe(takeoverB.takeoverId)
+      expect(service.getPendingTakeover('sess-A')).toMatchObject({
+        takeoverId: takeoverA.takeoverId,
+        sessionId: 'sess-A',
+        reason: 'login',
+        status: 'pending',
+      })
+      expect(service.getPendingTakeover('sess-B')).toMatchObject({
+        takeoverId: takeoverB.takeoverId,
+        sessionId: 'sess-B',
+        reason: 'captcha',
+        status: 'pending',
+      })
+      expect(service.listPendingTakeovers().map((item) => item.sessionId).sort()).toEqual([
+        'sess-A',
+        'sess-B',
+      ])
 
       const controlCallsBeforeResume = fakeBridge.rpcCalls.filter(
         c => c.method === 'ui.controlState' && c.params.tabId === navA.tabId && c.params.state === 'idle',
@@ -1080,6 +1096,8 @@ describe('BrowserUseService', () => {
       })
       expect(resumedA.resumed).toBe(true)
       expect(resumedSessions).toEqual(['sess-A'])
+      expect(service.getPendingTakeover('sess-A')).toBeNull()
+      expect(service.listPendingTakeovers().map((item) => item.sessionId)).toEqual(['sess-B'])
       expect(
         fakeBridge.rpcCalls.filter(
           c => c.method === 'ui.controlState' && c.params.tabId === navA.tabId && c.params.state === 'idle',
@@ -1093,6 +1111,249 @@ describe('BrowserUseService', () => {
         reason: 'done',
       })
       expect(abortedB.takeover?.status).toBe('aborted')
+      expect(service.getPendingTakeover('sess-B')).toBeNull()
+      expect(service.listPendingTakeovers()).toEqual([])
+    } finally {
+      await service.dispose()
+    }
+  })
+
+  test('suppresses workspace panel auto-reveal and streams workspace screencast when livePreviewPip is enabled', async () => {
+    const env = createEnv()
+    saveBrowserUseConfig(
+      { enabled: true, preferredTarget: 'workspace', autoOpenWorkspacePanel: true },
+      { env },
+    )
+    const fakeBridge = new FakeBridgeServer()
+    const bridgeClient = new ElectronBridgeRpcClient({
+      config: resolveElectronBridgeConfig(env)!,
+      fetchFn: fakeBridge.createFetch(),
+      webSocketFactory: fakeBridge.createWebSocketFactory(),
+    })
+
+    const service = new BrowserUseService({
+      env,
+      serverPort: 3456,
+      bridgeClient,
+      broadcastToSession: () => true,
+      isLivePreviewPipEnabled: () => true,
+    })
+
+    try {
+      const nav = await service.executeNavigate({
+        sessionId: 'sess-pip',
+        target: 'workspace',
+        url: 'http://127.0.0.1:5173/',
+        waitUntil: 'none',
+      })
+
+      const ensureCall = fakeBridge.rpcCalls.find((c) => c.method === 'tabs.ensure')
+      expect(ensureCall?.params.revealWorkbench).toBe(false)
+
+      const controlCalls = fakeBridge.rpcCalls.filter((c) => c.method === 'ui.controlState')
+      expect(controlCalls.length).toBeGreaterThan(0)
+      for (const call of controlCalls) {
+        expect(call.params.autoReveal).toBe(false)
+      }
+
+      const received: Array<{ type: string; data?: string; tabId?: string }> = []
+      const live = await service.attachLiveView(
+        nav.tabId,
+        (event) => {
+          received.push(event as { type: string; data?: string; tabId?: string })
+        },
+        {
+          target: 'workspace',
+          pipMode: true,
+          sessionId: 'sess-pip',
+          minFrameIntervalMs: 0,
+          keepaliveIntervalMs: 0,
+          fallbackPollIntervalMs: 0,
+        },
+      )
+
+      expect(live.tabId).toBe(nav.tabId)
+      const cdpMethods = fakeBridge.rpcCalls
+        .filter((c) => c.method === 'cdp.send')
+        .map((c) => c.params.method)
+      expect(cdpMethods).toContain('Page.startScreencast')
+      expect(cdpMethods).not.toContain('Target.activateTarget')
+
+      fakeBridge.emitPush('cdp.event', {
+        tabId: nav.tabId,
+        method: 'Page.screencastFrame',
+        params: {
+          data: 'd29ya3NwYWNlLWZyYW1l',
+          sessionId: 9,
+          metadata: { deviceWidth: 640, deviceHeight: 400 },
+        },
+      })
+
+      const frameMsg = received.find((m) => m.type === 'frame' && m.data === 'd29ya3NwYWNlLWZyYW1l')
+      expect(frameMsg).toBeDefined()
+      expect(frameMsg?.tabId).toBe(nav.tabId)
+
+      live.detach()
+      const methodsAfterDetach = fakeBridge.rpcCalls
+        .filter((c) => c.method === 'cdp.send')
+        .map((c) => c.params.method)
+      expect(methodsAfterDetach).toContain('Page.screencastFrameAck')
+      expect(methodsAfterDetach).toContain('Page.stopScreencast')
+    } finally {
+      await service.dispose()
+    }
+  })
+
+  test('isolates workspace PiP tabs per session, avoids post-cleanup lease leaks, cleans up closed workspace streams, and upgrades shared Chrome PiP to HD', async () => {
+    const env = createEnv()
+    saveBrowserUseConfig(
+      { enabled: true, preferredTarget: 'workspace', autoOpenWorkspacePanel: true },
+      { env },
+    )
+    const fakeBridge = new FakeBridgeServer()
+    const bridgeClient = new ElectronBridgeRpcClient({
+      config: resolveElectronBridgeConfig(env)!,
+      fetchFn: fakeBridge.createFetch(),
+      webSocketFactory: fakeBridge.createWebSocketFactory(),
+    })
+
+    const chromeScreencastStarts: Array<{ maxWidth?: number; maxHeight?: number }> = []
+    let chromeConnected = true
+    const fakeChromeTransport: CdpTransport = {
+      async send(method, params) {
+        if (method === 'Target.getTargets') {
+          return {
+            targetInfos: [
+              { targetId: 'ch-tab-1', type: 'page', title: 'Chrome Tab', url: 'https://example.com' },
+            ],
+          } as never
+        }
+        if (method === 'Target.attachToTarget') {
+          return { sessionId: 'ch-cdp-1' } as never
+        }
+        if (method === 'Page.startScreencast') {
+          chromeScreencastStarts.push({
+            maxWidth: typeof params?.maxWidth === 'number' ? params.maxWidth : undefined,
+            maxHeight: typeof params?.maxHeight === 'number' ? params.maxHeight : undefined,
+          })
+          return {} as never
+        }
+        return {} as never
+      },
+      onEvent: () => () => {},
+      isConnected: () => chromeConnected,
+      async close() {
+        chromeConnected = false
+      },
+    }
+    const fakeChromeManager = new ChromeConnectionManager({
+      platform: 'darwin',
+      env,
+      fs: {
+        existsSync: (p) => p.includes('Google Chrome') || p.endsWith('DevToolsActivePort'),
+        readFileSync: () => '9222\n/devtools/browser/test-upgrade\n',
+        unlinkSync: () => {},
+        mkdirSync: () => {},
+      },
+      transportFactory: async () => {
+        chromeConnected = true
+        return fakeChromeTransport
+      },
+    })
+
+    const service = new BrowserUseService({
+      env,
+      serverPort: 3456,
+      bridgeClient,
+      chromeManager: fakeChromeManager,
+      broadcastToSession: () => true,
+      isLivePreviewPipEnabled: () => true,
+    })
+
+    try {
+      // Session A opens a private workspace browser tab.
+      const navA = await service.executeNavigate({
+        sessionId: 'sess-iso-a',
+        target: 'workspace',
+        url: 'http://127.0.0.1:5173/private-a',
+        waitUntil: 'none',
+      })
+
+      // 1. Session B MUST NOT attach to Session A's workspace tab (neither via 'active' nor via explicit tabId).
+      await expect(
+        service.attachLiveView(undefined, () => {}, {
+          target: 'workspace',
+          pipMode: true,
+          sessionId: 'sess-iso-b',
+          keepaliveIntervalMs: 0,
+          fallbackPollIntervalMs: 0,
+        }),
+      ).rejects.toThrow(/No active Workspace browser tab/)
+      await expect(
+        service.attachLiveView(navA.tabId, () => {}, {
+          target: 'workspace',
+          pipMode: true,
+          sessionId: 'sess-iso-b',
+          keepaliveIntervalMs: 0,
+          fallbackPollIntervalMs: 0,
+        }),
+      ).rejects.toThrow(/belongs to another session/)
+
+      // 2. Post-cleanup detach MUST NOT re-acquire a leaked CDP lease.
+      const liveA = await service.attachLiveView(navA.tabId, () => {}, {
+        target: 'workspace',
+        pipMode: true,
+        sessionId: 'sess-iso-a',
+        keepaliveIntervalMs: 0,
+        fallbackPollIntervalMs: 0,
+      })
+      await service.cleanupAfterTurn({ sessionId: 'sess-iso-a' })
+      const acquireBeforeDetach = fakeBridge.rpcCalls.filter((c) => c.method === 'cdp.acquire').length
+      liveA.detach()
+      await new Promise((r) => setTimeout(r, 20))
+      const acquireAfterDetach = fakeBridge.rpcCalls.filter((c) => c.method === 'cdp.acquire').length
+      expect(acquireAfterDetach).toBe(acquireBeforeDetach)
+
+      // 3. Closing a workspace tab cleans up active workspace live stream and notifies viewer connected: false.
+      const closeEvents: Array<{ type: string; connected?: boolean }> = []
+      const liveClose = await service.attachLiveView(navA.tabId, (ev) => {
+        closeEvents.push(ev as { type: string; connected?: boolean })
+      }, {
+        target: 'workspace',
+        pipMode: true,
+        sessionId: 'sess-iso-a',
+        keepaliveIntervalMs: 0,
+        fallbackPollIntervalMs: 0,
+      })
+      await service.executeTabs({
+        sessionId: 'sess-iso-a',
+        target: 'workspace',
+        action: 'close',
+        tabId: navA.tabId,
+      })
+      expect(closeEvents.some((e) => e.type === 'status' && e.connected === false)).toBe(true)
+      liveClose.detach()
+
+      // 4. Shared Chrome live stream started in compact PiP mode upgrades to 1280x800 when a full viewer attaches.
+      await service.connectChrome({ browserId: 'chrome' })
+      const pipViewer = await service.attachLiveView('ch-tab-1', () => {}, {
+        target: 'chrome',
+        pipMode: true,
+        keepaliveIntervalMs: 0,
+        fallbackPollIntervalMs: 0,
+      })
+      expect(chromeScreencastStarts.at(-1)).toEqual({ maxWidth: 960, maxHeight: 600 })
+
+      const fullViewer = await service.attachLiveView('ch-tab-1', () => {}, {
+        target: 'chrome',
+        pipMode: false,
+        keepaliveIntervalMs: 0,
+        fallbackPollIntervalMs: 0,
+      })
+      expect(chromeScreencastStarts.at(-1)).toEqual({ maxWidth: 1280, maxHeight: 800 })
+
+      fullViewer.detach()
+      pipViewer.detach()
     } finally {
       await service.dispose()
     }

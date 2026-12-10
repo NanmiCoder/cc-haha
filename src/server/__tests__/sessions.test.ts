@@ -5271,10 +5271,50 @@ describe('Sessions API', () => {
 
     const res = await fetch(`${baseUrl}/api/sessions/${sessionId}/git-info`)
     expect(res.status).toBe(200)
-    const body = (await res.json()) as { branch: string | null; worktree: { enabled: boolean; path: string | null } | null }
+    const body = (await res.json()) as {
+      branch: string | null
+      worktree: { enabled: boolean; path: string | null } | null
+      pendingLaunch?: { branch: string; worktree: boolean } | null
+    }
     expect(body.branch).toBe('feature/rail')
     expect(body.worktree?.enabled).toBe(true)
     expect(body.worktree?.path).toBeNull()
+    expect(body.pendingLaunch).toEqual({ branch: 'feature/rail', worktree: true })
+  })
+
+  it('GET /api/sessions/:id/git-info reports pendingLaunch only for unstarted sessions with a deferred repository launch', async () => {
+    const workDir = await createCleanGitRepo(tmpDir)
+
+    // Same current branch without worktree isolation: no deferred launch directive.
+    const { sessionId: currentBranchSessionId } = await sessionService.createSession(
+      workDir,
+      { branch: 'main', worktree: false },
+    )
+    const currentRes = await fetch(`${baseUrl}/api/sessions/${currentBranchSessionId}/git-info`)
+    expect(currentRes.status).toBe(200)
+    const currentBody = (await currentRes.json()) as { pendingLaunch?: { branch: string; worktree: boolean } | null }
+    expect(currentBody.pendingLaunch).toBeUndefined()
+
+    // Non-current branch without worktree isolation: reports pendingLaunch until the first turn starts.
+    const { sessionId: deferredSwitchSessionId } = await sessionService.createSession(
+      workDir,
+      { branch: 'feature/rail', worktree: false },
+    )
+    const deferredRes = await fetch(`${baseUrl}/api/sessions/${deferredSwitchSessionId}/git-info`)
+    expect(deferredRes.status).toBe(200)
+    const deferredBody = (await deferredRes.json()) as { pendingLaunch?: { branch: string; worktree: boolean } | null }
+    expect(deferredBody.pendingLaunch).toEqual({ branch: 'feature/rail', worktree: false })
+
+    const launchInfo = await sessionService.getSessionLaunchInfo(deferredSwitchSessionId)
+    await fs.appendFile(
+      launchInfo!.filePath,
+      `${JSON.stringify(makeUserEntry('First message written'))}\n`,
+      'utf-8',
+    )
+    const startedRes = await fetch(`${baseUrl}/api/sessions/${deferredSwitchSessionId}/git-info`)
+    expect(startedRes.status).toBe(200)
+    const startedBody = (await startedRes.json()) as { pendingLaunch?: { branch: string; worktree: boolean } | null }
+    expect(startedBody.pendingLaunch).toBeUndefined()
   })
 
   it('GET /api/sessions/:id/git-info should report a custom branch switched inside a materialized worktree and clear after ExitWorktree', async () => {

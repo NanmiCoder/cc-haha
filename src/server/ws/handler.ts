@@ -19,7 +19,13 @@ import { sessionMessageUuid } from '../../utils/sessionMessageInbox.js'
 import { parseSessionCollaborationEnvelope } from '../../utils/sessionCollaborationEnvelope.js'
 import { isShutdownTeamPrompt } from '../../utils/swarm/teamShutdownPrompt.js'
 import { isTeamLeadNotice } from '../../utils/swarm/teamLeadNotice.js'
-import { admitSessionUserTurn, emitSessionTurnEvent } from '../services/sessionTurnEvents.js'
+import {
+  admitSessionUserTurn,
+  clearAuthorizedSessionReferences,
+  emitSessionTurnEvent,
+  recordAuthorizedSessionReferences,
+  resetAuthorizedSessionReferencesForTests,
+} from '../services/sessionTurnEvents.js'
 import { ApiError } from '../middleware/errorHandler.js'
 import type { SessionRuntimeSelection } from '../../shared/sessionDelegation.js'
 import { validateSessionRuntime, resolveSessionRuntime } from '../services/sessionModelCatalog.js'
@@ -45,6 +51,7 @@ import { endTeamsForParent, hasActiveTeamWorkForParent, listTeamPlanRuntimeParen
 import { powerActivityClock } from '../services/powerActivityClock.js'
 import { releasePowerActivityLease } from '../services/powerActivityLease.js'
 import { computerUseApprovalService } from '../services/computerUseApprovalService.js'
+import { peekBrowserUseService } from '../services/browserUseService.js'
 import {
   sessionService,
 } from '../services/sessionService.js'
@@ -55,7 +62,10 @@ import {
   ANTIGRAVITY_DEFAULT_MODEL,
   ANTIGRAVITY_PROVIDER_ID,
   AntigravityError,
+  formatAntigravityAccountLabel,
   isAntigravitySupportedPermissionMode,
+  readLocalAntigravityAuthSnapshot,
+  type AntigravityAccountInfo,
 } from '../services/antigravityAcp.js'
 import { forgetAntigravitySwarmSessionMappingsForSession } from '../services/antigravitySwarmAdapter.js'
 import {
@@ -333,6 +343,8 @@ const scheduledTurnResults = new WeakMap<object, { sessionId: string; metadata: 
 const sessionClearInProgress = new Set<string>()
 const deferredRuntimeRestarts = new Map<string, RuntimeOverride>()
 const deferredPermissionModes = new Map<string, PermissionMode>()
+const permissionModeRequestSeq = new Map<string, number>()
+let nextPermissionModeRequestSeq = 0
 
 export type SessionChatActivityState =
   | 'waiting'
@@ -557,10 +569,9 @@ function trackCliRunState(sessionId: string, cliMsg: any): 'running' | 'idle' | 
     !conversationService.hasSession(sessionId)
   ) {
     // ConversationService removes a crashed subprocess before publishing its
-    // synthetic terminal result. No CLI idle event can follow that exit.
-    activeCliRuns.delete(sessionId)
-    cliRunsAwaitingBackgroundTasks.delete(sessionId)
-    bumpCliRunForegroundEpoch(sessionId)
+    // synthetic terminal result. No CLI idle event can follow that exit, so
+    // synthesize one for connected clients alongside clearing server state.
+    endReplacedCliRun(sessionId)
     clearSettledAutonomousStopState(sessionId, cliMsg)
     return 'idle'
   }
@@ -573,6 +584,7 @@ function trackCliRunState(sessionId: string, cliMsg: any): 'running' | 'idle' | 
     activeCliRuns.add(sessionId)
     bumpCliRunForegroundEpoch(sessionId)
     resumeCliRunForeground(sessionId)
+    clearSettledStopLatchesForAutonomousRun(sessionId)
     return 'running'
   }
   if (cliMsg.state === 'idle') {
@@ -599,7 +611,38 @@ function trackCliRunForegroundBoundary(sessionId: string, cliMsg: any): void {
     clearSettledAutonomousStopState(sessionId, cliMsg)
     return
   }
-  if (isRootModelActivity(cliMsg)) resumeCliRunForeground(sessionId)
+  if (isRootModelActivity(cliMsg)) {
+    resumeCliRunForeground(sessionId)
+    if (conversationService.isAntigravityResponding(sessionId)) {
+      clearSettledStopLatchesForAutonomousRun(sessionId)
+    }
+  }
+}
+
+/**
+ * Once a prior Stop has finished settling (no active/pending stopped turn and
+ * no background agent/shell stops still awaiting confirmation), a newly started
+ * autonomous or detached wakeup run must clear residual Stop latches so its
+ * live state and output are not swallowed.
+ */
+function clearSettledStopLatchesForAutonomousRun(sessionId: string): void {
+  if (
+    activeUserTurns.has(sessionId) ||
+    pendingInterruptedTurnResults.has(sessionId) ||
+    sessionStopRequested.has(sessionId)
+  ) {
+    return
+  }
+  const hasUnconfirmedAgentStop = [...(activeAgentTasks.get(sessionId)?.values() ?? [])].some(
+    (task) => !task.localStopConfirmed,
+  )
+  const hasUnconfirmedNonAgentStop = [...(activeNonAgentTasks.get(sessionId)?.values() ?? [])].some(
+    (task) => task.stopRequested && !task.localStopConfirmed,
+  )
+  if (hasUnconfirmedAgentStop || hasUnconfirmedNonAgentStop) return
+  interruptedSessionChats.delete(sessionId)
+  agentStopRequestedSessions.delete(sessionId)
+  nonAgentStopRequestedSessions.delete(sessionId)
 }
 
 function isRootModelActivity(cliMsg: any): boolean {
@@ -649,6 +692,7 @@ function hasActiveSessionWork(sessionId: string): boolean {
   return hasPendingOrActiveUserTurn(sessionId) ||
     hasActiveCliRun(sessionId) ||
     hasActiveBackgroundTasks(sessionId) ||
+    conversationService.isAntigravityResponding(sessionId) ||
     // An idle lead still owns a working team; reaping it after the renderer
     // disconnects (sleep, reload) would strand every member mid-task.
     hasActiveTeamWorkForParent(sessionId)
@@ -663,6 +707,11 @@ export function assertSessionCanArchive(sessionId: string): void {
 }
 
 export function getSessionChatActivityState(sessionId: string): SessionChatActivityState {
+  // Pending browser takeover explicitly pauses the session until resumed or
+  // aborted (even when user-initiated takeover interrupted the active turn).
+  if (peekBrowserUseService()?.hasPendingTakeover(sessionId)) {
+    return 'waiting'
+  }
   // An explicit stop wins over permission queues that the CLI has not emitted
   // cancellation events for yet. Otherwise the stopped pet would remain stuck
   // in waiting until that asynchronous cleanup arrived.
@@ -676,7 +725,8 @@ export function getSessionChatActivityState(sessionId: string): SessionChatActiv
   if (
     activeUserTurns.has(sessionId) ||
     hasActiveCliRun(sessionId) ||
-    hasActiveBackgroundTasks(sessionId)
+    hasActiveBackgroundTasks(sessionId) ||
+    conversationService.isAntigravityResponding(sessionId)
   ) return 'running'
   return terminalSessionChatStates.get(sessionId)
     ?? (legacyQueuedSessionChats.has(sessionId) ? 'running' : 'idle')
@@ -700,6 +750,7 @@ export function hasSessionPowerActivity(): boolean {
     if (activeUserTurns.has(id) || activeCliRuns.has(id) || legacyQueuedSessionChats.has(id)
       || runtimeTransitionPromises.has(id) || sessionStartupPromises.has(id) || sessionClearInProgress.has(id)
       || hasActiveBackgroundTasks(id)
+      || conversationService.isAntigravityResponding(id)
       || conversationService.getPendingPermissionRequests(id).length > 0
       || computerUseApprovalService.getPendingRequests(id).length > 0) return true
   }
@@ -719,11 +770,15 @@ export function listLiveSessionActivity(options: { includeTeamWorkers?: boolean 
     ...activeUserTurns.keys(),
     ...activeCliRuns,
     ...legacyQueuedSessionChats,
+    ...(peekBrowserUseService()?.listPendingTakeovers().map(takeover => takeover.sessionId) ?? []),
     // Independent workers can keep working after their lead CLI exits.
     ...(options.includeTeamWorkers ? listTeamPlanRuntimeParentIds() : []),
   ])
   const live: LiveSessionActivity[] = []
   for (const id of ids) {
+    // Ephemeral Side Chats never appear in the session list and are tracked by
+    // their own popover socket.
+    if (isSideChatId(id)) continue
     // Power management must see workers even when their lead's turn is idle.
     // The phone/pet projection still hides them by default.
     if (!options.includeTeamWorkers && conversationService.isTeamWorkerSession(id)) continue
@@ -739,16 +794,46 @@ export function listLiveSessionActivity(options: { includeTeamWorkers?: boolean 
   return live
 }
 
+function formatBrowserTakeoverPreview(takeover: { reason?: string; message?: string }): string {
+  const message = typeof takeover.message === 'string'
+    ? takeover.message.replace(/\s+/g, ' ').trim().slice(0, 200)
+    : ''
+  if (message) return message
+  switch (takeover.reason) {
+    case 'login':
+      return '浏览器需要登录，请在电脑上完成并继续'
+    case 'two_factor':
+      return '浏览器需要二次验证，请在电脑上完成并继续'
+    case 'captcha':
+      return '浏览器需要完成验证码，请在电脑上处理并继续'
+    case 'payment':
+      return '浏览器需要支付确认，请在电脑上处理并继续'
+    case 'destructive':
+      return '浏览器需要确认敏感操作，请在电脑上处理并继续'
+    case 'permission':
+      return '浏览器需要权限确认，请在电脑上处理并继续'
+    default:
+      return '浏览器等待你接管操作'
+  }
+}
+
 export function listMobileSessionActivity() {
+  const browserTakeovers = new Map(
+    (peekBrowserUseService()?.listPendingTakeovers() ?? []).map(takeover => [takeover.sessionId, takeover]),
+  )
   const ids = new Set([
     ...conversationService.getActiveSessions(), ...activeUserTurns.keys(),
     ...activeCliRuns, ...legacyQueuedSessionChats, ...terminalSessionChatStates.keys(),
     ...activeAgentTasks.keys(), ...activeNonAgentTasks.keys(),
+    ...browserTakeovers.keys(),
   ])
-  return [...ids].filter(id => !conversationService.isTeamWorkerSession(id)).map(id => {
+  return [...ids]
+    .filter(id => !isSideChatId(id) && !conversationService.isTeamWorkerSession(id))
+    .map(id => {
     const activityState = getSessionChatActivityState(id)
     const request = activityState === 'waiting' ? conversationService.getPendingPermissionRequests(id)[0] : undefined
     const computerUse = activityState === 'waiting' ? computerUseApprovalService.getPendingRequests(id)[0] : undefined
+    const browserTakeover = activityState === 'waiting' ? browserTakeovers.get(id) : undefined
     const timing = getMobileActivityTiming(id)
     const questions = request?.toolName === 'AskUserQuestion' ? request.input.questions : undefined
     const firstQuestion = Array.isArray(questions) ? questions[0] : undefined
@@ -765,7 +850,18 @@ export function listMobileSessionActivity() {
         toolName: request.toolName,
         preview: preview || (request.toolName === 'AskUserQuestion' ? '等待你回答问题' : request.toolName === 'ExitPlanMode' ? '计划等待确认' : '等待工具权限确认'),
         ...(request.autoAnswerDeadline !== undefined ? { autoAnswerDeadline: request.autoAnswerDeadline } : {}),
-      } : computerUse ? { requestId: computerUse.requestId, toolName: 'ComputerUse', preview: '等待电脑操作权限确认' } : {}),
+      } : computerUse ? {
+        requestId: computerUse.requestId,
+        toolName: 'ComputerUse',
+        preview: '等待电脑操作权限确认',
+      } : browserTakeover ? {
+        decision: 'browser_takeover' as const,
+        preview: formatBrowserTakeoverPreview(browserTakeover),
+        browserTakeover: {
+          takeoverId: browserTakeover.takeoverId,
+          reason: browserTakeover.reason,
+        },
+      } : {}),
     }
   })
 }
@@ -877,6 +973,8 @@ export type WebSocketData = {
   channel: 'client' | 'sdk' | 'p2p' | 'browser-live'
   browserLiveTabId?: string
   browserLiveSessionId?: string
+  browserLiveTarget?: 'workspace' | 'chrome'
+  browserLiveMode?: 'live' | 'pip'
   browserLiveDetach?: () => void
   browserLiveSwitchTab?: (tabId: string) => Promise<string>
   browserLiveClosed?: boolean
@@ -892,6 +990,8 @@ export type WebSocketData = {
   mediaRefs?: boolean
   /** The client shows next-prompt suggestions in its composer (`?suggestions=1`). */
   promptSuggestions?: boolean
+  /** The client explicitly opted into live automation preview frames (`?livePreview=1`). */
+  livePreview?: boolean
   /** The client opted into a resumable stream (see resumableStreams.ts). */
   resume?: import('./resumableStreams.js').ResumeRequest
   /** This socket's close must end its resumable stream (revoke, origin change, user disable). */
@@ -983,6 +1083,16 @@ export const handleWebSocket = {
     const liveWorkDir = conversationService.getSessionWorkDir(sessionId)
     if (liveWorkDir) {
       sendMessage(ws, { type: 'system_notification', subtype: 'init', data: { cwd: liveWorkDir } })
+    }
+    if (conversationService.hasSession(sessionId)) {
+      const livePermissionMode = conversationService.getSessionPermissionMode(sessionId)
+      if (isPermissionMode(livePermissionMode)) {
+        sendMessage(ws, { type: 'permission_mode_changed', mode: livePermissionMode })
+      }
+    }
+    const pendingDeferredMode = deferredPermissionModes.get(sessionId)
+    if (pendingDeferredMode) {
+      sendMessage(ws, { type: 'permission_mode_pending', mode: pendingDeferredMode, reason: 'after_turn' })
     }
     // The persisted transcript is authoritative for a custom title, while the
     // SQLite session-list projection can still be catching up after startup.
@@ -1284,6 +1394,9 @@ async function handleUserMessage(
         message.sessionReferences,
         async id => Boolean(await sessionService.getSessionSummary(id)),
       )
+      if (message.sessionReferences?.length) {
+        recordAuthorizedSessionReferences(sessionId, message.sessionReferences.map(ref => ref.sessionId))
+      }
       steerResult = await conversationService.steerAntigravityMessage(
         sessionId,
         steerContent,
@@ -1342,6 +1455,9 @@ async function handleUserMessage(
   const content = await resolveSessionReferenceContext(message.content, message.sessionReferences,
     async id => Boolean(await sessionService.getSessionSummary(id)))
   if (activeUserTurns.get(sessionId) !== activeTurn || activeTurn.cancelled) return
+  if (message.sessionReferences?.length) {
+    recordAuthorizedSessionReferences(sessionId, message.sessionReferences.map(ref => ref.sessionId))
+  }
   let admission: Awaited<ReturnType<typeof admitSessionUserTurn>> | undefined
   if (!collaboration) {
     try {
@@ -1589,6 +1705,13 @@ async function handleUserMessage(
       detachActiveTurnOutput()
       detachTitleOutput()
       clearPendingTitleTurn()
+      if (
+        activeTurn.cancelled &&
+        !hasActiveCliRun(sessionId) &&
+        !conversationService.isAntigravityResponding(sessionId)
+      ) {
+        clearSettledAutonomousStopState(sessionId)
+      }
       await admission?.release()
     }
   }
@@ -1878,7 +2001,11 @@ export function getSessionTurnState(sessionId: string): 'running' | 'blocked' | 
   if (activeUserTurns.get(sessionId)?.admissionPending) return 'blocked'
   if (conversationService.getPendingPermissionRequests(sessionId).length > 0 ||
     computerUseApprovalService.getPendingRequests(sessionId).length > 0) return 'blocked'
-  return hasPendingOrActiveUserTurn(sessionId) || activeCliRuns.has(sessionId) ? 'running' : 'idle'
+  return hasPendingOrActiveUserTurn(sessionId) ||
+    activeCliRuns.has(sessionId) ||
+    conversationService.isAntigravityResponding(sessionId)
+    ? 'running'
+    : 'idle'
 }
 
 const sessionTurnObservers = new Map<string, (message: any) => void>()
@@ -1910,6 +2037,14 @@ function bindSessionTurnObserver(sessionId: string): void {
         }
       }
       if (!taskLifecycle?.suppressForward) {
+        const cliPermissionMode = getCliPermissionModeBroadcast(message)
+        if (
+          cliPermissionMode &&
+          !activeSessions.get(sessionId)?.size &&
+          !conversationService.isPermissionModeChangePending(sessionId, cliPermissionMode)
+        ) {
+          handleCliPermissionModeBroadcast(sessionId, message)
+        }
         persistThenForwardCliMessage(sessionId, message, () => {})
       }
     }
@@ -1994,9 +2129,7 @@ function forceStopSharedRuntimeForAgentCancellation(sessionId: string): void {
   // can create their own process groups, and Windows has no lifetime guard.
   runtimeExitFailedSessions.add(sessionId)
   conversationService.stopSession(sessionId)
-  activeCliRuns.delete(sessionId)
-  cliRunsAwaitingBackgroundTasks.delete(sessionId)
-  bumpCliRunForegroundEpoch(sessionId)
+  endReplacedCliRun(sessionId)
   clearBackgroundTaskDisconnectCeiling(sessionId)
   cancelSessionDisconnectWatcher(sessionId)
   const stoppedTurn = activeUserTurns.get(sessionId)
@@ -2090,6 +2223,8 @@ function bindActiveUserTurnCompletion(
         if (stillOwnsTurn) {
           settleSessionChatActivity(sessionId, cliMsg)
           clearActiveUserTurn(sessionId, activeTurn)
+          clearSettledAutonomousStopState(sessionId, cliMsg)
+          applyDeferredPermissionModeAfterActiveTurn(ws, sessionId)
         }
       }
       return
@@ -2143,6 +2278,7 @@ function deferAntigravityPermissionModeRestart(ws: SessionConnection, mode: Perm
   if (!completion) return false
   // Defer permission-mode restarts (entering or leaving bypass) until any active/detached ACP turn settles.
   deferredPermissionModes.set(sessionId, mode)
+  sendToSession(sessionId, { type: 'permission_mode_pending', mode, reason: 'after_turn' })
   void completion.then(current => {
     if (current && deferredPermissionModes.get(sessionId) === mode) {
       applyDeferredPermissionModeAfterActiveTurn(ws, sessionId)
@@ -2358,6 +2494,7 @@ async function performDesktopClearCommand(
     } else {
       await sessionService.clearSessionTranscript(sessionId, workDir || undefined, permissionMode)
     }
+    clearAuthorizedSessionReferences(sessionId)
     forgetAntigravitySwarmSessionMappingsForSession(sessionId)
   } catch (err) {
     sessionClearInProgress.delete(sessionId)
@@ -2380,6 +2517,8 @@ async function performDesktopClearCommand(
   )
 
   clearAgentRuntimeState(sessionId)
+  deferredPermissionModes.delete(sessionId)
+  permissionModeRequestSeq.delete(sessionId)
   taskNotificationPersistence.delete(sessionId)
   sessionSlashCommands.delete(sessionId)
   sessionTitleState.delete(sessionId)
@@ -2848,6 +2987,13 @@ function handleComputerUsePermissionResponse(
   emitSessionTurnEvent({ type: 'output', sessionId, message: { type: 'control_response', request_id: message.requestId } })
 }
 
+function reemitDeferredPermissionModeIfPresent(ws: SessionConnection, sessionId: string): void {
+  const deferred = deferredPermissionModes.get(sessionId)
+  if (deferred) {
+    sendMessage(ws, { type: 'permission_mode_pending', mode: deferred, reason: 'after_turn' })
+  }
+}
+
 async function handleSetPermissionMode(
   ws: SessionConnection,
   message: Extract<ClientMessage, { type: 'set_permission_mode' }>
@@ -2858,37 +3004,70 @@ async function handleSetPermissionMode(
       type: 'error',
       message: 'Permission mode is invalid.',
       code: 'PERMISSION_MODE_INVALID',
+      scope: 'permission_mode',
     })
+    reemitDeferredPermissionModeIfPresent(ws, sessionId)
     return
   }
-  if (message.mode === 'plan' && (await sessionService.getSessionLaunchInfo(sessionId))?.agentProfile === 'lean') {
-    sendMessage(ws, { type: 'error', message: 'Plan mode is unavailable in lean sessions. Choose another permission mode.', code: 'LEAN_CAPABILITY_UNAVAILABLE' })
-    return
-  }
+  // Assign latest-wins sequence synchronously before any `await` so an earlier
+  // `plan` request awaiting session metadata can never overtake a newer mode.
+  const requestSeq = ++nextPermissionModeRequestSeq
+  permissionModeRequestSeq.set(sessionId, requestSeq)
   // Cold sessions must participate in the same transition queue: a following
   // turn or prewarm must not start with stale metadata while this write waits.
   await enqueueRuntimeTransition(sessionId, async () => {
+    if (permissionModeRequestSeq.get(sessionId) !== requestSeq) {
+      return
+    }
+    if (message.mode === 'plan' && (await sessionService.getSessionLaunchInfo(sessionId))?.agentProfile === 'lean') {
+      if (permissionModeRequestSeq.get(sessionId) !== requestSeq) return
+      sendMessage(ws, {
+        type: 'error',
+        message: 'Plan mode is unavailable in lean sessions. Choose another permission mode.',
+        code: 'LEAN_CAPABILITY_UNAVAILABLE',
+        scope: 'permission_mode',
+      })
+      reemitDeferredPermissionModeIfPresent(ws, sessionId)
+      return
+    }
     if (!isAntigravitySupportedPermissionMode(message.mode)) {
       const runtime = runtimeOverrides.get(sessionId) ?? await sessionService.getSessionLaunchInfo(sessionId)
+      if (permissionModeRequestSeq.get(sessionId) !== requestSeq) return
       const providerId = runtime && 'providerId' in runtime ? runtime.providerId : runtime?.runtimeProviderId
       if (providerId === ANTIGRAVITY_PROVIDER_ID) {
         sendMessage(ws, {
           type: 'error',
           code: 'ANTIGRAVITY_UNSUPPORTED',
+          scope: 'permission_mode',
           message: `Permission mode "${message.mode}" is not supported by Antigravity.`,
         })
+        reemitDeferredPermissionModeIfPresent(ws, sessionId)
         return
       }
     }
     const pendingStartup = sessionStartupPromises.get(sessionId)
     if (pendingStartup) {
       await pendingStartup.catch(() => undefined)
-      if (!conversationService.hasSession(sessionId)) return
+      if (permissionModeRequestSeq.get(sessionId) !== requestSeq) return
+      // If startup failed (e.g. background prewarm failure), fall through to
+      // cold-session persistence below rather than dropping the mode silently.
+    }
+
+    if (permissionModeRequestSeq.get(sessionId) !== requestSeq) {
+      return
     }
 
     if (!conversationService.hasSession(sessionId)) {
+      deferredPermissionModes.delete(sessionId)
       if (await persistSessionPermissionMode(sessionId, message.mode)) {
-        sendMessage(ws, { type: 'permission_mode_changed', mode: message.mode })
+        sendToSession(sessionId, { type: 'permission_mode_changed', mode: message.mode })
+      } else {
+        sendToSession(sessionId, {
+          type: 'error',
+          message: `Failed to set permission mode: unable to persist mode "${message.mode}".`,
+          code: 'PERMISSION_MODE_CHANGE_FAILED',
+          scope: 'permission_mode',
+        })
       }
       return
     }
@@ -2934,7 +3113,17 @@ async function applyPermissionModeToActiveSession(
   try {
     const ok = await conversationService.setPermissionMode(sessionId, mode)
     if (!ok) {
-      console.warn(`[WS] Ignored permission mode update for inactive session ${sessionId}`)
+      console.warn(`[WS] Permission mode update fell back after session exit for ${sessionId}`)
+      if (!conversationService.hasSession(sessionId) && await persistSessionPermissionMode(sessionId, mode)) {
+        sendToSession(sessionId, { type: 'permission_mode_changed', mode })
+        return
+      }
+      sendToSession(sessionId, {
+        type: 'error',
+        message: 'Failed to set permission mode: session is no longer active.',
+        code: 'PERMISSION_MODE_CHANGE_FAILED',
+        scope: 'permission_mode',
+      })
       return
     }
     await commitConfirmedPermissionMode(sessionId, mode)
@@ -2946,6 +3135,7 @@ async function applyPermissionModeToActiveSession(
       }
       if (shouldDeferRuntimeRestartForActiveTurn(sessionId)) {
         deferredPermissionModes.set(sessionId, mode)
+        sendToSession(sessionId, { type: 'permission_mode_pending', mode, reason: 'after_turn' })
         return
       }
       await restartSessionWithPermissionMode(ws, sessionId, mode)
@@ -2953,10 +3143,11 @@ async function applyPermissionModeToActiveSession(
     }
     const errMsg = err instanceof Error ? err.message : String(err)
     console.warn(`[WS] Failed to set permission mode for ${sessionId}: ${errMsg}`)
-    sendMessage(ws, {
+    sendToSession(sessionId, {
       type: 'error',
       message: `Failed to set permission mode: ${errMsg}`,
       code: 'PERMISSION_MODE_CHANGE_FAILED',
+      scope: 'permission_mode',
     })
   }
 }
@@ -3343,7 +3534,7 @@ async function restartSessionWithPermissionMode(
       details: { mode, error: err },
     })
     console.error(`[WS] Failed to restart CLI for ${sessionId}: ${errMsg}`)
-    sendMessage(ws, {
+    sendToSession(sessionId, {
       type: 'error',
       message: await buildSessionStartupDiagnosticMessage(
         sessionId,
@@ -3351,7 +3542,7 @@ async function restartSessionWithPermissionMode(
       ),
       code: 'CLI_RESTART_FAILED',
     })
-    sendMessage(ws, { type: 'status', state: 'idle' })
+    sendToSession(sessionId, { type: 'status', state: 'idle' })
   } finally {
     // A disconnect watcher was bound to the replaced runtime's output.
     scheduleDisconnectedSessionCleanupIfIdle(sessionId)
@@ -3482,12 +3673,21 @@ async function restartSessionWithRuntimeConfig(
     await emitAuthoritativeStoppedForActiveAgents(sessionId)
     await emitStoppedForNonAgentTasksAfterRuntimeExit(sessionId)
 
-    const runtimeSettings = await getRuntimeSettings(sessionId)
+    const deferredMode = deferredPermissionModes.get(sessionId)
+    deferredPermissionModes.delete(sessionId)
+    const runtimeSettings = {
+      ...await getRuntimeSettings(sessionId),
+      ...(deferredMode ? { permissionMode: deferredMode } : {}),
+    }
     const sdkUrl = buildSdkWebSocketUrl(ws, sessionId)
     await conversationService.startSession(sessionId, workDir, sdkUrl, runtimeSettings)
     runtimeExitStoppedSessions.delete(sessionId)
     runtimeExitFailedSessions.delete(sessionId)
 
+    if (deferredMode) {
+      await persistSessionPermissionMode(sessionId, deferredMode, workDir)
+      conversationService.recordSessionPermissionMode(sessionId, deferredMode)
+    }
     broadcastAppliedRuntimeConfig(sessionId)
     if (isPermissionMode(runtimeSettings.permissionMode)) {
       sendToSession(sessionId, {
@@ -3532,8 +3732,10 @@ function handleStopGeneration(
   cancelQueuedUserAdmissions(sessionId)
   emitSessionTurnEvent({ type: 'stopped', sessionId })
   const stoppedTurn = activeUserTurns.get(sessionId)
+  const antigravityResponding = conversationService.isAntigravityResponding(sessionId)
   const foregroundCliRunActive =
-    activeCliRuns.has(sessionId) && !cliRunsAwaitingBackgroundTasks.has(sessionId)
+    (activeCliRuns.has(sessionId) && !cliRunsAwaitingBackgroundTasks.has(sessionId)) ||
+    antigravityResponding
   const stoppedForegroundRunEpoch = !stoppedTurn && foregroundCliRunActive
     ? (cliRunForegroundEpochs.get(sessionId) ?? bumpCliRunForegroundEpoch(sessionId))
     : null
@@ -3549,7 +3751,10 @@ function handleStopGeneration(
   const backgroundTaskIds = backgroundTasks.map((task) => task.taskId)
   console.log(`[WS] Stop generation requested for session: ${sessionId}`)
 
-  if (stoppedTurn || foregroundCliRunActive) {
+  if (
+    (stoppedTurn && (stoppedTurn.messageSent || stoppedTurn.sendStarted === true)) ||
+    foregroundCliRunActive
+  ) {
     sessionStopRequested.add(sessionId)
   }
   if (stoppedTurn || foregroundCliRunActive || agentTasks.length > 0) {
@@ -3579,9 +3784,12 @@ function handleStopGeneration(
     stoppedTurn.cancelled = true
     stoppedTurn.replacementAfterStop = false
     releaseUserTurnWithoutResult(sessionId, stoppedTurn)
+    applyDeferredPermissionModeAfterActiveTurn(ws, sessionId)
   } else if (stoppedTurn) {
     stoppedTurn.cancelled = true
     stoppedTurn.replacementAfterStop = false
+  } else if (!foregroundCliRunActive) {
+    applyDeferredPermissionModeAfterActiveTurn(ws, sessionId)
   }
 
   void Promise.allSettled(
@@ -4826,6 +5034,7 @@ function cleanupSessionRuntimeState(
   interruptedSessionChats.delete(sessionId)
   deferredRuntimeRestarts.delete(sessionId)
   deferredPermissionModes.delete(sessionId)
+  permissionModeRequestSeq.delete(sessionId)
   runtimeTransitionPromises.delete(sessionId)
   sessionStartupPromises.delete(sessionId)
   lastResolvedStartupWorkDirs.delete(sessionId)
@@ -4946,6 +5155,59 @@ async function resolveSessionWorkDir(sessionId: string, fallback = os.homedir())
   return workDir
 }
 
+function wrapAntigravityAccountResumeError(
+  error: unknown,
+  previousAccount: AntigravityAccountInfo | undefined,
+): unknown {
+  if (!(error instanceof AntigravityError) || error.code !== 'ANTIGRAVITY_RESUME_FAILED') {
+    return error
+  }
+  const prevLabel = formatAntigravityAccountLabel(previousAccount)
+  const nextLabel = formatAntigravityAccountLabel(readLocalAntigravityAuthSnapshot().account)
+  const switchDetail = prevLabel && nextLabel && prevLabel !== nextLabel
+    ? ` (${prevLabel} → ${nextLabel})`
+    : nextLabel
+      ? ` (${nextLabel})`
+      : prevLabel
+        ? ` (was ${prevLabel})`
+        : ''
+  return new AntigravityError(
+    'ANTIGRAVITY_RESUME_FAILED',
+    `Antigravity account changed${switchDetail}, and this session could not be resumed under the new account. Start a new chat to continue with the new account.`,
+  )
+}
+
+function notifyAntigravityAccountReconnected(
+  sessionId: string,
+  previousAccount: AntigravityAccountInfo | undefined,
+  previousAuthKey: string | undefined,
+): void {
+  const currentAccount = conversationService.getAntigravitySessionAccount(sessionId)
+  const currentAuthKey = conversationService.getAntigravitySessionAuthKey(sessionId)
+  const previousLabel = formatAntigravityAccountLabel(previousAccount)
+  const currentLabel = formatAntigravityAccountLabel(currentAccount)
+  const identityChanged =
+    (previousAuthKey !== undefined && currentAuthKey !== undefined && previousAuthKey !== currentAuthKey) ||
+    previousLabel !== currentLabel
+  if (!identityChanged) return
+
+  const message = previousLabel && currentLabel && previousLabel !== currentLabel
+    ? `Antigravity account switched (${previousLabel} → ${currentLabel}). Reconnected this session.`
+    : currentLabel
+      ? `Reconnected this Antigravity session to ${currentLabel}.`
+      : 'Reconnected this Antigravity session to the updated Antigravity account.'
+
+  sendToSession(sessionId, {
+    type: 'system_notification',
+    subtype: 'antigravity_account_switched',
+    message,
+    data: {
+      ...(previousLabel ? { previousAccount: previousLabel } : {}),
+      ...(currentLabel ? { currentAccount: currentLabel } : {}),
+    },
+  })
+}
+
 async function ensureCliSessionStarted(
   ws: SessionConnection,
   sessionId: string,
@@ -4991,13 +5253,26 @@ async function ensureCliSessionStarted(
     !conversationService.isAntigravityResponding(sessionId) &&
     conversationService.needsAntigravityCapabilityRestart(sessionId)
 
-  if (conversationService.hasSession(sessionId) && !needsCapabilityRestart) return
+  const needsAccountRestart =
+    reason === 'user_message' &&
+    conversationService.getSessionRuntimeSelection(sessionId)?.providerId === ANTIGRAVITY_PROVIDER_ID &&
+    !conversationService.isAntigravityResponding(sessionId) &&
+    conversationService.needsAntigravityAccountRestart(sessionId)
+
+  if (conversationService.hasSession(sessionId) && !needsCapabilityRestart && !needsAccountRestart) return
+
+  const previousAntigravityAccount = needsAccountRestart
+    ? conversationService.getAntigravitySessionAccount(sessionId)
+    : undefined
+  const previousAntigravityAuthKey = needsAccountRestart
+    ? conversationService.getAntigravitySessionAuthKey(sessionId)
+    : undefined
 
   const startupRuntimeVersion = runtimeOverrideVersions.get(sessionId) ?? 0
   sessionStartupRuntimeVersions.set(sessionId, startupRuntimeVersion)
 
   const startup = (async () => {
-    if (needsCapabilityRestart) {
+    if (needsCapabilityRestart || needsAccountRestart) {
       await conversationService.stopSessionAndWait(sessionId, undefined, { requireExit: true })
     }
     const workDir = await resolveSessionWorkDir(sessionId)
@@ -5009,7 +5284,14 @@ async function ensureCliSessionStarted(
     const sdkUrl = buildSdkWebSocketUrl(ws, sessionId)
     await sendRepositoryStartupStatus(ws, sessionId, reason)
     console.log(`[WS] Starting CLI for ${sessionId} due to ${reason}`)
-    await conversationService.startSession(sessionId, workDir, sdkUrl, startupSettings)
+    try {
+      await conversationService.startSession(sessionId, workDir, sdkUrl, startupSettings)
+    } catch (error) {
+      throw needsAccountRestart ? wrapAntigravityAccountResumeError(error, previousAntigravityAccount) : error
+    }
+    if (needsAccountRestart) {
+      notifyAntigravityAccountReconnected(sessionId, previousAntigravityAccount, previousAntigravityAuthKey)
+    }
     const initMessage = conversationService.getSessionInitMessage(sessionId)
     if (typeof initMessage?.cwd === 'string' && initMessage.cwd.trim()) {
       sendToSession(sessionId, {
@@ -5055,12 +5337,27 @@ export async function ensureCliSessionStartedForControl(
     return
   }
 
-  if (conversationService.hasSession(sessionId)) return
+  const needsAccountRestart =
+    conversationService.getSessionRuntimeSelection(sessionId)?.providerId === ANTIGRAVITY_PROVIDER_ID &&
+    !conversationService.isAntigravityResponding(sessionId) &&
+    conversationService.needsAntigravityAccountRestart(sessionId)
+
+  if (conversationService.hasSession(sessionId) && !needsAccountRestart) return
+
+  const previousAntigravityAccount = needsAccountRestart
+    ? conversationService.getAntigravitySessionAccount(sessionId)
+    : undefined
+  const previousAntigravityAuthKey = needsAccountRestart
+    ? conversationService.getAntigravitySessionAuthKey(sessionId)
+    : undefined
 
   const startupRuntimeVersion = runtimeOverrideVersions.get(sessionId) ?? 0
   sessionStartupRuntimeVersions.set(sessionId, startupRuntimeVersion)
 
   const startup = (async () => {
+    if (needsAccountRestart) {
+      await conversationService.stopSessionAndWait(sessionId, undefined, { requireExit: true })
+    }
     const workDir = await resolveSessionWorkDir(sessionId)
     lastResolvedStartupWorkDirs.set(sessionId, workDir)
     const runtimeSettings = await getRuntimeSettings(sessionId)
@@ -5083,12 +5380,19 @@ export async function ensureCliSessionStartedForControl(
     }
 
     console.log(`[WS] Starting CLI for ${sessionId} due to agent_message`)
-    await conversationService.startSession(
-      sessionId,
-      workDir,
-      sdkUrl.toString(),
-      { ...runtimeSettings, resumeInterruptedTurn: false },
-    )
+    try {
+      await conversationService.startSession(
+        sessionId,
+        workDir,
+        sdkUrl.toString(),
+        { ...runtimeSettings, resumeInterruptedTurn: false },
+      )
+    } catch (error) {
+      throw needsAccountRestart ? wrapAntigravityAccountResumeError(error, previousAntigravityAccount) : error
+    }
+    if (needsAccountRestart) {
+      notifyAntigravityAccountReconnected(sessionId, previousAntigravityAccount, previousAntigravityAuthKey)
+    }
     const initMessage = conversationService.getSessionInitMessage(sessionId)
     if (typeof initMessage?.cwd === 'string' && initMessage.cwd.trim()) {
       sendToSession(sessionId, {
@@ -5877,10 +6181,23 @@ function sendMessage(ws: SessionConnection, message: ServerMessage) {
   let outgoing = ws.data.clientKind === 'pet'
     ? toPetServerMessage(message)
     : message
-  if (outgoing?.type === 'tool_result' && ws.data.mediaRefs) {
+  if (!outgoing) return
+  if (outgoing.type === 'computer_use_preview' && !ws.data.livePreview) {
+    return
+  }
+  if (
+    outgoing.type === 'browser_use_activity' &&
+    ws.data.mediaRefs &&
+    !ws.data.livePreview &&
+    'screenshotDataUrl' in outgoing.activity
+  ) {
+    const { screenshotDataUrl: _screenshotDataUrl, ...activity } = outgoing.activity
+    outgoing = { ...outgoing, activity }
+  }
+  if (outgoing.type === 'tool_result' && ws.data.mediaRefs) {
     outgoing = projectLiveToolResult(outgoing, ws.data.sessionId)
   }
-  if (outgoing) ws.send(JSON.stringify(outgoing))
+  ws.send(JSON.stringify(outgoing))
 }
 
 function sendError(ws: SessionConnection, message: string, code: string) {
@@ -5914,7 +6231,10 @@ function hasPendingOrActiveUserTurn(sessionId: string): boolean {
 
 function hasLiveUserTurnForClient(sessionId: string): boolean {
   const activeTurn = activeUserTurns.get(sessionId)
-  return Boolean(activeTurn && !activeTurn.cancelled)
+  if (activeTurn && !activeTurn.cancelled) return true
+  if (sessionStopRequested.has(sessionId) || interruptedSessionChats.has(sessionId)) return false
+  if (conversationService.isAntigravityResponding(sessionId)) return true
+  return activeCliRuns.has(sessionId) && !cliRunsAwaitingBackgroundTasks.has(sessionId)
 }
 
 /**
@@ -6596,7 +6916,11 @@ function shouldSuppressCliOutputDuringStop(
   if (isAgentRunMessageFrame(cliMsg)) {
     return agentStopRequestedSessions.has(sessionId) && cliMsg.event_kind === 'message'
   }
-  if (cliMsg?.type === 'control_cancel_request' || cliMsg?.type === 'control_response') {
+  if (
+    cliMsg?.type === 'control_cancel_request' ||
+    cliMsg?.type === 'control_response' ||
+    (cliMsg?.type === 'system' && cliMsg.subtype === 'session_state_changed' && cliMsg.state === 'idle')
+  ) {
     return false
   }
   if (hasStoppedTurnBoundary(sessionId)) return true
@@ -6627,8 +6951,10 @@ function handleCliPermissionModeBroadcast(sessionId: string, cliMsg: any): void 
   const mode = getCliPermissionModeBroadcast(cliMsg)
   if (!mode) return
 
-  const currentMode = conversationService.getSessionPermissionMode(sessionId)
-  if (currentMode === mode) return
+  const lastRecorded =
+    conversationService.getPersistedSessionPermissionMode?.(sessionId) ??
+    conversationService.getSessionPermissionMode(sessionId)
+  if (lastRecorded === mode) return
 
   if (!conversationService.recordSessionPermissionMode(sessionId, mode)) return
   void migrationMaintenance.track(persistSessionPermissionMode(sessionId, mode)).catch((err) => {
@@ -7259,6 +7585,8 @@ export function __resetWebSocketHandlerStateForTests(): void {
   runtimeOverrideVersions.clear()
   deferredRuntimeRestarts.clear()
   deferredPermissionModes.clear()
+  permissionModeRequestSeq.clear()
+  resetAuthorizedSessionReferencesForTests()
 }
 
 export function __markPrewarmPendingForTests(sessionId: string): void {

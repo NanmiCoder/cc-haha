@@ -1,5 +1,6 @@
 import type {
   CancelPromptOptimizeResponse,
+  DraftPromptOptimizeRequest,
   PromptOptimizeRequest,
   PromptOptimizeResponse,
 } from './promptOptimizeApi'
@@ -21,10 +22,17 @@ export type PromptOptimizeState = {
   issue: PromptOptimizeIssue | null
 }
 
+export type PromptOptimizeDraftContext = {
+  workDir?: string
+  providerId?: string | null
+  modelId?: string
+}
+
 export type PromptOptimizeDraft<TClient = unknown> = {
   key: string
   client: TClient | null
   sessionId: string | null
+  draftContext?: PromptOptimizeDraftContext
   text: string
   blocked: boolean
 }
@@ -46,12 +54,21 @@ type Dependencies<TClient = unknown> = {
     sessionId: string,
     requestId: string,
   ): Promise<CancelPromptOptimizeResponse | unknown>
+  optimizeDraft?: (
+    client: TClient,
+    body: DraftPromptOptimizeRequest,
+    signal: AbortSignal,
+  ) => Promise<PromptOptimizeResponse>
+  cancelDraft?: (
+    client: TClient,
+    requestId: string,
+  ) => Promise<CancelPromptOptimizeResponse | unknown>
 }
 
 type Run<TClient> = {
   key: string
   client: TClient
-  sessionId: string
+  sessionId: string | null
   requestId: string
   baselineText: string
   abort: AbortController
@@ -107,7 +124,26 @@ export function promptOptimizeIssue(error: unknown): PromptOptimizeIssue {
   if (code === 'NETWORK_ERROR') {
     return { code, message: '无法连接电脑，请检查连接后重试。' }
   }
-  if (status === 409) {
+  if (code === 'ANTIGRAVITY_NOT_INSTALLED') {
+    return { code, message: '电脑端未安装 Antigravity，无法优化提示词。' }
+  }
+  if (code === 'ANTIGRAVITY_UNSUPPORTED') {
+    return {
+      code,
+      message:
+        rawMessage || '当前电脑端关闭了历史记录持久化，暂不支持 Antigravity 提示词优化。',
+    }
+  }
+  if (code === 'ANTIGRAVITY_LOGIN_REQUIRED') {
+    return { code, message: '请先在电脑端登录 Antigravity 后重试。' }
+  }
+  if (code === 'PROMPT_OPTIMIZE_NO_PROVIDER' || code === 'PROMPT_OPTIMIZE_AUTH_FAILED') {
+    return { code, message: '电脑端尚未配置可用模型或认证失效，请检查后再试。' }
+  }
+  if (code === 'ANTIGRAVITY_MODEL_UNAVAILABLE') {
+    return { code, message: '当前选择的 Antigravity 模型暂不可用，请切换模型后重试。' }
+  }
+  if (code === 'CONFLICT' || status === 409) {
     return { code, message: '当前会话正在优化提示词，请稍候重试。' }
   }
   if (status === 413 || code === 'BODY_TOO_LARGE' || code === 'PROMPT_TOO_LONG') {
@@ -158,16 +194,21 @@ export function createPromptOptimize<TClient = unknown>(deps: Dependencies<TClie
     active = undefined
     run.abort.abort()
     change({ phase: 'idle' })
-    void deps.cancel(run.client, run.sessionId, run.requestId).catch(() => {})
+    const promise = run.sessionId
+      ? deps.cancel(run.client, run.sessionId, run.requestId)
+      : deps.cancelDraft?.(run.client, run.requestId)
+    void promise?.catch(() => {})
   }
 
   return {
     state: () => state,
     async optimize() {
       const draft = deps.read()
+      const hasSession = Boolean(draft.sessionId)
+      const hasDraft = !hasSession && Boolean(draft.draftContext && deps.optimizeDraft)
       if (
         !draft.client ||
-        !draft.sessionId ||
+        (!hasSession && !hasDraft) ||
         draft.blocked ||
         active ||
         !isOptimizablePrompt(draft.text)
@@ -186,7 +227,7 @@ export function createPromptOptimize<TClient = unknown>(deps: Dependencies<TClie
       const run: Run<TClient> = {
         key: draft.key,
         client: draft.client,
-        sessionId: draft.sessionId,
+        sessionId: draft.sessionId || null,
         requestId: deps.newRequestId(),
         baselineText: draft.text,
         abort: new AbortController(),
@@ -201,17 +242,36 @@ export function createPromptOptimize<TClient = unknown>(deps: Dependencies<TClie
       })
 
       try {
-        const response = await deps.optimize(
-          run.client,
-          run.sessionId,
-          { requestId: run.requestId, prompt: run.baselineText },
-          run.abort.signal,
-        )
+        const response = run.sessionId
+          ? await deps.optimize(
+              run.client,
+              run.sessionId,
+              { requestId: run.requestId, prompt: run.baselineText },
+              run.abort.signal,
+            )
+          : await deps.optimizeDraft!(
+              run.client,
+              {
+                requestId: run.requestId,
+                prompt: run.baselineText,
+                ...(draft.draftContext?.workDir !== undefined
+                  ? { workDir: draft.draftContext.workDir }
+                  : {}),
+                ...(draft.draftContext?.providerId !== undefined
+                  ? { providerId: draft.draftContext.providerId }
+                  : {}),
+                ...(draft.draftContext?.modelId !== undefined
+                  ? { modelId: draft.draftContext.modelId }
+                  : {}),
+              },
+              run.abort.signal,
+            )
         if (active !== run || run.abort.signal.aborted) return
         const latest = deps.read()
         if (
           latest.key !== run.key ||
           latest.client !== run.client ||
+          (latest.sessionId || null) !== run.sessionId ||
           latest.blocked ||
           latest.text !== run.baselineText
         ) {

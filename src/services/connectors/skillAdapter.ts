@@ -1,8 +1,23 @@
 import { mkdir, readFile, rename, rm, writeFile, lstat } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { downloadVerified, verifyIntegrity } from './managedRuntime.js'
+import { downloadVerified, verifyIntegrity, type DownloadVerifiedOptions } from './managedRuntime.js'
 import type { ConnectorAdapter, ConnectorDefinition, ConnectorInstallation, SkillBundleRecipe } from './types.js'
+
+type SkillBundleDownloader = (
+  urls: string[],
+  integrity: string,
+  signal: AbortSignal,
+  options?: DownloadVerifiedOptions,
+) => Promise<Uint8Array>
+
+const SKILL_FILE_DOWNLOAD_TIMEOUT_MS = 20_000
+
+const SKILL_MIRROR_BUILDERS: ReadonlyArray<(repo: string, commit: string, encodedSource: string) => string> = [
+  (repo, commit, encoded) => `https://raw.githubusercontent.com/${repo}/${commit}/${encoded}`,
+  (repo, commit, encoded) => `https://cdn.jsdelivr.net/gh/${repo}@${commit}/${encoded}`,
+  (repo, commit, encoded) => `https://fastly.jsdelivr.net/gh/${repo}@${commit}/${encoded}`,
+]
 
 function validateRecipe(recipe: SkillBundleRecipe) {
   if (!/^[a-z][a-z0-9-]*$/.test(recipe.id) || !/^\d+\.\d+\.\d+$/.test(recipe.version) || !/^[\w.-]+\/[\w.-]+$/.test(recipe.repository) || !/^[a-f0-9]{40}$/.test(recipe.commit)) throw new Error('Invalid skill bundle identity')
@@ -40,7 +55,12 @@ export async function readSkillBundleFiles(recipe: SkillBundleRecipe, directory:
   return output
 }
 
-export function createSkillBundleAdapter(definition: ConnectorDefinition, root: string, recipe: SkillBundleRecipe, download = downloadVerified): ConnectorAdapter {
+export function createSkillBundleAdapter(
+  definition: ConnectorDefinition,
+  root: string,
+  recipe: SkillBundleRecipe,
+  download: SkillBundleDownloader = downloadVerified,
+): ConnectorAdapter {
   validateRecipe(recipe)
   if (definition.id !== recipe.id || definition.version !== recipe.version || definition.pluginId !== `office-${recipe.id}@haha-connectors`) throw new Error('Invalid managed skill identity')
   const directory = join(resolve(root), 'bundles', recipe.id, recipe.version)
@@ -59,10 +79,22 @@ export function createSkillBundleAdapter(definition: ConnectorDefinition, root: 
       try {
         progress('downloading')
         let total = 0
+        const mirrorOrder = SKILL_MIRROR_BUILDERS.map((_, index) => index)
         for (const file of recipe.files) {
           signal.throwIfAborted()
-          const url = `https://raw.githubusercontent.com/${recipe.repository}/${recipe.commit}/${file.source.split('/').map(encodeURIComponent).join('/')}`
-          const bytes = await download([url], file.integrity, signal)
+          const encodedSource = file.source.split('/').map(encodeURIComponent).join('/')
+          const urls = mirrorOrder.map(idx => SKILL_MIRROR_BUILDERS[idx]!(recipe.repository, recipe.commit, encodedSource))
+          let resolvedPosition = 0
+          const bytes = await download(urls, file.integrity, signal, {
+            timeoutMs: SKILL_FILE_DOWNLOAD_TIMEOUT_MS,
+            onResolvedIndex: (position) => {
+              resolvedPosition = position
+            },
+          })
+          if (resolvedPosition > 0 && resolvedPosition < mirrorOrder.length) {
+            const [winner] = mirrorOrder.splice(resolvedPosition, 1)
+            mirrorOrder.unshift(winner!)
+          }
           verifyIntegrity(bytes, file.integrity)
           total += bytes.length
           if (bytes.length > 8 * 1024 * 1024 || total > 32 * 1024 * 1024) throw new Error('Skill bundle exceeds size limit')

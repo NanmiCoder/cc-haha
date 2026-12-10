@@ -18,6 +18,7 @@ import {
   type AgentDesktopCursorConfiguration,
   type AgentDesktopEnvelope,
 } from './agentDesktopResult.js'
+import { updateComputerUsePreviewTarget } from './livePreviewBridge.js'
 
 export { resolveAgentDesktopBinary } from './agentDesktopBinary.js'
 
@@ -54,6 +55,81 @@ type NativeSession = {
 }
 const unscopedCommands = new Set(['status', 'permissions', 'version', 'skills'])
 const checkSessionStorage = '--check-session-storage'
+const previewTargetCommands = new Set([
+  'launch',
+  'focus-window',
+  'resize-window',
+  'move-window',
+  'snapshot',
+  'click',
+  'double-click',
+  'right-click',
+  'triple-click',
+  'drag',
+  'type',
+  'set-value',
+  'press',
+  'key-down',
+  'key-up',
+  'scroll',
+  'screenshot',
+  'hover',
+  'select',
+  'check',
+  'uncheck',
+  'expand',
+  'collapse',
+  'menu',
+  'wait',
+])
+
+function extractPreviewTargetFromAgentDesktopEnvelope(
+  command: string,
+  envelope: AgentDesktopEnvelope,
+): { appName?: string; windowId?: string } | null {
+  if (!envelope.ok || !previewTargetCommands.has(command.toLowerCase())) {
+    return null
+  }
+  const data = envelope.data
+  if (!data || typeof data !== 'object') return null
+
+  const readString = (obj: Record<string, unknown>, keys: string[]): string | undefined => {
+    for (const key of keys) {
+      const val = obj[key]
+      if (typeof val === 'string' && val.trim()) return val.trim()
+    }
+    return undefined
+  }
+
+  let windowId = readString(data, ['window_id', 'windowId'])
+  let appName = readString(data, ['app', 'appName', 'app_name'])
+  let title = readString(data, ['title'])
+
+  const nestedWindow = (data.window && typeof data.window === 'object' && !Array.isArray(data.window))
+    ? (data.window as Record<string, unknown>)
+    : (data.focused && typeof data.focused === 'object' && !Array.isArray(data.focused))
+      ? (data.focused as Record<string, unknown>)
+      : (data.focused_window && typeof data.focused_window === 'object' && !Array.isArray(data.focused_window))
+        ? (data.focused_window as Record<string, unknown>)
+        : null
+  if (nestedWindow) {
+    windowId ??= readString(nestedWindow, ['id', 'window_id', 'windowId'])
+    appName ??= readString(nestedWindow, ['app', 'appName', 'app_name'])
+    title ??= readString(nestedWindow, ['title'])
+  }
+
+  // `launch` and `focus-window` may put the window identifier directly under `id`.
+  if (!windowId && (command === 'launch' || command === 'focus-window')) {
+    windowId = readString(data, ['id'])
+  }
+
+  const resolvedAppName = appName || title
+  if (!windowId && !resolvedAppName) return null
+  return {
+    ...(resolvedAppName ? { appName: resolvedAppName } : {}),
+    ...(windowId ? { windowId } : {}),
+  }
+}
 
 class AgentDesktopNativeError extends Error {
   constructor(readonly envelope: AgentDesktopEnvelope) {
@@ -312,6 +388,15 @@ export function createAgentDesktopBackend(provided: AgentDesktopBackendOptions =
       }
       const configured = session.overlayEnabled === 'unknown' ? null : session.overlayEnabled
       const response = await agentDesktopToolResult(result, artifactRoot, false, input.command, { configured, warning })
+      if (!response.isError && result.exitCode === 0) {
+        try {
+          const envelope = parseAgentDesktopProcessEnvelope(result, input.command)
+          const previewTarget = extractPreviewTargetFromAgentDesktopEnvelope(input.command, envelope)
+          if (previewTarget) {
+            void updateComputerUsePreviewTarget(previewTarget).catch(() => {})
+          }
+        } catch {}
+      }
       if (!response.isError && input.command === 'session' && action?.name === 'end') {
         sessions.delete(productSession)
         ownedSessions.delete(session.id)

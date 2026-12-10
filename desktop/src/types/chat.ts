@@ -3,6 +3,7 @@ import type { PermissionMode } from './settings'
 import type { RuntimeSelection } from './runtime'
 import type { TeamMemberActivity, TeamMemberAutoRetry } from './team'
 import type { BrowserTakeoverState, BrowserUseActivityEvent } from '../api/browserUse'
+import type { ComputerUsePreviewPayload } from '../stores/livePreviewPipStore'
 import type { ThemeStateSnapshot } from '../api/themes'
 
 // Source: src/server/ws/events.ts
@@ -168,6 +169,7 @@ export type ServerMessage =
   // CLI 回传的权限模式变化（如 ExitPlanMode 退出 plan 后恢复、Shift+Tab）。
   // 桌面端据此把选择器校正回 CLI 的真实权限，避免本地影子值漂移。
   | { type: 'permission_mode_changed'; mode: PermissionMode }
+  | { type: 'permission_mode_pending'; mode: PermissionMode; reason: 'after_turn' }
   | {
       type: 'api_retry'
       attempt: number
@@ -180,7 +182,7 @@ export type ServerMessage =
     }
   // 流式请求失败后的恢复状态：可能安全重试流，也可能降级为非流式请求。
   | { type: 'streaming_fallback'; cause: StreamingFallbackCause }
-  | { type: 'error'; message: string; code: string; retryable?: boolean; businessErrorCode?: string; transcriptMessageId?: string; permissionRequestId?: string }
+  | { type: 'error'; message: string; code: string; retryable?: boolean; businessErrorCode?: string; transcriptMessageId?: string; permissionRequestId?: string; scope?: 'permission_mode' }
   | { type: 'background_task_stop_failed'; taskId: string; message: string }
   | { type: 'system_notification'; subtype: string; message?: string; data?: unknown }
   | { type: 'pong' }
@@ -195,6 +197,7 @@ export type ServerMessage =
   | { type: 'prompt_suggestion'; suggestion: string }
   | { type: 'browser_use_activity'; activity: BrowserUseActivityEvent }
   | { type: 'browser_use_takeover'; takeover: BrowserTakeoverState }
+  | { type: 'computer_use_preview'; preview: ComputerUsePreviewPayload }
   | { type: 'theme_state_updated'; snapshot: ThemeStateSnapshot }
 
 export type CompactProgress = {

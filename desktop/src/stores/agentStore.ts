@@ -514,6 +514,7 @@ async function getSessionReloadWarning(
   try {
     const { session } = await agentsApi.reload(sessionId)
     if (!session.applied) {
+      if (session.reason === 'unsupported_runtime') return null
       return session.error || (session.reason === 'not_running'
         ? 'The active CLI session is not running; the saved agent will load when the session starts again.'
         : 'Failed to reload agent definitions in the active CLI session')

@@ -11,6 +11,14 @@ export type PromptOptimizeRequest = {
   prompt: string
 }
 
+export type DraftPromptOptimizeRequest = {
+  requestId: string
+  prompt: string
+  workDir?: string
+  providerId?: string | null
+  modelId?: string
+}
+
 export type PromptOptimizeResponse = {
   requestId: string
   optimizedPrompt: string
@@ -116,6 +124,40 @@ export async function cancelOptimizePrompt(
   }
   return client.request<CancelPromptOptimizeResponse>(
     `/api/sessions/${encodeURIComponent(sessionId)}/optimize-prompt/${encodeURIComponent(requestId)}`,
+    { method: 'DELETE', timeoutMs: PROMPT_OPTIMIZE_CANCEL_TIMEOUT_MS },
+  )
+}
+
+export async function optimizeDraftPrompt(
+  client: ApiClient,
+  body: DraftPromptOptimizeRequest,
+  signal?: AbortSignal,
+): Promise<PromptOptimizeResponse> {
+  const workDir = body.workDir?.trim()
+  const modelId = body.modelId?.trim()
+  const payload: DraftPromptOptimizeRequest = {
+    requestId: body.requestId,
+    prompt: body.prompt,
+    ...(workDir ? { workDir } : {}),
+    ...(body.providerId === null
+      ? { providerId: null }
+      : typeof body.providerId === 'string' && body.providerId.trim()
+        ? { providerId: body.providerId.trim() }
+        : {}),
+    ...(modelId ? { modelId } : {}),
+  }
+  return client.post<PromptOptimizeResponse>('/api/prompt-optimize', payload, {
+    signal,
+    timeoutMs: PROMPT_OPTIMIZE_TIMEOUT_MS,
+  })
+}
+
+export async function cancelOptimizeDraftPrompt(
+  client: ApiClient,
+  requestId: string,
+): Promise<CancelPromptOptimizeResponse> {
+  return client.request<CancelPromptOptimizeResponse>(
+    `/api/prompt-optimize/${encodeURIComponent(requestId)}`,
     { method: 'DELETE', timeoutMs: PROMPT_OPTIMIZE_CANCEL_TIMEOUT_MS },
   )
 }

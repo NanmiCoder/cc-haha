@@ -40,6 +40,8 @@ const mocks = vi.hoisted(() => ({
   getRepositoryContext: vi.fn(),
   createRepositoryBranch: vi.fn(),
   getRecentProjects: vi.fn(),
+  optimizePrompt: vi.fn(),
+  cancelOptimizePrompt: vi.fn(),
   search: vi.fn(),
   browse: vi.fn(),
   wsSend: vi.fn(),
@@ -80,6 +82,8 @@ vi.mock('../../api/sessions', () => ({
     getRepositoryContext: mocks.getRepositoryContext,
     createRepositoryBranch: mocks.createRepositoryBranch,
     getRecentProjects: mocks.getRecentProjects,
+    optimizePrompt: mocks.optimizePrompt,
+    cancelOptimizePrompt: mocks.cancelOptimizePrompt,
   },
 }))
 
@@ -2555,6 +2559,102 @@ describe('ChatInput file mentions', () => {
         expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, {
           type: 'user_message',
           content: 'run in current checkout',
+          attachments: [],
+        })
+      })
+      expect(mocks.create).not.toHaveBeenCalled()
+    })
+
+    it('replaces an empty session that holds a stale pending branch switch when the checkout is in a detached rebase conflict', async () => {
+      mocks.getRepositoryContext.mockResolvedValue({
+        ...okRepositoryContext(),
+        currentBranch: null,
+        headCommit: '54d2efa1bd2360c256f4881d828f60d1b6f4c526',
+        dirty: true,
+        branches: okRepositoryContext().branches.map((candidate) => ({ ...candidate, current: false })),
+      })
+      mocks.getGitInfo.mockResolvedValue({
+        branch: null,
+        repoName: 'repo',
+        workDir: '/repo',
+        changedFiles: 4,
+        worktree: null,
+        pendingLaunch: { branch: 'main', worktree: false },
+      })
+      mocks.create.mockResolvedValueOnce({ sessionId: 'clean-detached-session', workDir: '/repo' })
+      seedEmptySession()
+      render(<ChatInput variant="hero" />)
+
+      expect(await screen.findByRole('button', { name: 'Location: repo / HEAD 54d2efa' })).toBeInTheDocument()
+
+      setComposerText('resolve this rebase conflict', 28)
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+
+      await waitFor(() => {
+        expect(mocks.create).toHaveBeenCalledWith({
+          workDir: '/repo',
+        })
+      })
+      expect(mocks.wsSend).toHaveBeenCalledWith('clean-detached-session', {
+        type: 'user_message',
+        content: 'resolve this rebase conflict',
+        attachments: [],
+      })
+    })
+
+    it('replaces an empty session whose stale pending launch branch disagrees with a moved checkout', async () => {
+      mocks.getRepositoryContext.mockResolvedValue(movedToFeatureA())
+      mocks.getGitInfo.mockResolvedValue({
+        branch: 'feature/a',
+        repoName: 'repo',
+        workDir: '/repo',
+        changedFiles: 0,
+        worktree: null,
+        pendingLaunch: { branch: 'main', worktree: false },
+      })
+      mocks.create.mockResolvedValueOnce({ sessionId: 'moved-feature-session', workDir: '/repo' })
+      seedEmptySession()
+      render(<ChatInput variant="hero" />)
+
+      expect(await screen.findByRole('button', { name: 'Location: repo / feature/a' })).toBeInTheDocument()
+
+      setComposerText('stay on feature/a', 17)
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+
+      await waitFor(() => {
+        expect(mocks.create).toHaveBeenCalledWith({
+          workDir: '/repo',
+          repository: { branch: 'feature/a', worktree: false },
+        })
+      })
+      expect(mocks.wsSend).toHaveBeenCalledWith('moved-feature-session', {
+        type: 'user_message',
+        content: 'stay on feature/a',
+        attachments: [],
+      })
+    })
+
+    it('reuses an empty session directly when its pending launch already matches the requested branch', async () => {
+      mocks.getGitInfo.mockResolvedValue({
+        branch: 'main',
+        repoName: 'repo',
+        workDir: '/repo',
+        changedFiles: 0,
+        worktree: null,
+        pendingLaunch: { branch: 'feature/a', worktree: false },
+      })
+      seedEmptySession({ workDir: '/repo', branch: 'feature/a', useWorktree: false, branchAutomatic: false })
+      render(<ChatInput variant="hero" />)
+
+      expect(await screen.findByRole('button', { name: 'Location: repo / feature/a' })).toBeInTheDocument()
+
+      setComposerText('launch on pending feature/a', 27)
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+
+      await waitFor(() => {
+        expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, {
+          type: 'user_message',
+          content: 'launch on pending feature/a',
           attachments: [],
         })
       })
@@ -5817,8 +5917,13 @@ describe('ChatInput file mentions', () => {
     }
   })
 
-  it('hides the prompt optimization button in Antigravity sessions', () => {
-    const sessionId = 'session-antigravity-no-optimize'
+  it('supports prompt optimization in Antigravity sessions', async () => {
+    mocks.optimizePrompt.mockReset()
+    mocks.optimizePrompt.mockResolvedValueOnce({
+      requestId: 'agy-opt-1',
+      optimizedPrompt: 'Inspect the Antigravity ACP handler and add regression tests.',
+    })
+    const sessionId = 'session-antigravity-optimize'
     useTabStore.setState({
       tabs: [{ sessionId, title: 'AGY', type: 'session', status: 'idle' }],
       activeTabId: sessionId,
@@ -5829,7 +5934,21 @@ describe('ChatInput file mentions', () => {
     })
 
     render(<ChatInput sessionId={sessionId} />)
-    expect(screen.queryByTestId('prompt-optimize-button')).not.toBeInTheDocument()
+    const button = screen.getByTestId('prompt-optimize-button')
+    expect(button).toBeDisabled()
+
+    setComposerText('fix acp handler', 'fix acp handler'.length)
+    expect(button).toBeEnabled()
+    fireEvent.click(button)
+
+    await waitFor(() => {
+      expect(getComposerText()).toBe('Inspect the Antigravity ACP handler and add regression tests.')
+    })
+    expect(mocks.optimizePrompt).toHaveBeenCalledWith(
+      sessionId,
+      { requestId: expect.any(String), prompt: 'fix acp handler' },
+      expect.any(AbortSignal),
+    )
   })
 
 })

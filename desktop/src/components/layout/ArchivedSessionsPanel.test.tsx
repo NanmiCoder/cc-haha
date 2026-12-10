@@ -147,8 +147,9 @@ describe('ArchivedSessionsPanel', () => {
     // The opened session reads as the current row, and the next one is still a click away.
     act(() => useTabStore.setState({ activeTabId: 'a' }))
     rerender(<ArchivedSessionsPanel projectRoot="/work/project" onBack={onBack} />)
-    expect(row('Session a').className).toContain('font-medium')
-    expect(row('Session b').className).not.toContain('font-medium')
+    expect(row('Session a')).toHaveClass('v6c-raised', 'font-medium')
+    expect(row('Session a')).not.toHaveClass('v6c-active-bar')
+    expect(row('Session b')).not.toHaveClass('v6c-raised', 'font-medium')
     fireEvent.click(row('Session b'))
     expect(mocks.connectToSession).toHaveBeenLastCalledWith('b')
   })

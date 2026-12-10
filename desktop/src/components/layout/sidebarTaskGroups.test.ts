@@ -3,6 +3,7 @@ import type { SessionListItem } from '../../types/session'
 import {
   buildSidebarTaskGroups,
   getSessionWorkspaceLabel,
+  getSessionWorktreeName,
   isWorktreeSession,
   type SidebarTaskGroupId,
 } from './sidebarTaskGroups'
@@ -253,5 +254,31 @@ describe('isWorktreeSession', () => {
       projectRoot: '/private/var/folders/x/T/proj',
       workDir: '/var/folders/x/T/proj-feature',
     }))).toBe(true)
+  })
+})
+
+describe('getSessionWorktreeName', () => {
+  it('extracts the slug from .claude/worktrees paths', () => {
+    expect(getSessionWorktreeName(makeSession({
+      id: 'a',
+      projectRoot: '/Users/dev/work/alpha',
+      workDir: '/Users/dev/work/alpha/.claude/worktrees/desktop-main-65a5d856',
+    }))).toBe('desktop-main-65a5d856')
+  })
+
+  it('falls back to the folder name for external worktree checkouts', () => {
+    expect(getSessionWorktreeName(makeSession({
+      id: 'a',
+      projectRoot: '/Users/dev/work/alpha',
+      workDir: '/Users/dev/work/alpha-experiment',
+    }))).toBe('alpha-experiment')
+  })
+
+  it('returns null for non-worktree sessions', () => {
+    expect(getSessionWorktreeName(makeSession({
+      id: 'a',
+      projectRoot: '/Users/dev/work/alpha',
+      workDir: '/Users/dev/work/alpha',
+    }))).toBeNull()
   })
 })

@@ -66,8 +66,9 @@ export async function handleSessionCollaborationApi(req: Request, action: string
       body = value
     } catch { throw ApiError.badRequest('A JSON object is required') }
     switch (action) {
-      case 'list': return Response.json(await service.list({ query: stringField(body, 'query'), limit: numberField(body, 'limit'), offset: numberField(body, 'offset'), signal: req.signal }))
+      case 'list': return Response.json(await service.list({ callerSessionId, query: stringField(body, 'query'), limit: numberField(body, 'limit'), offset: numberField(body, 'offset'), signal: req.signal }))
       case 'read': return Response.json(await service.read(stringField(body, 'sessionId', true)!, {
+        callerSessionId,
         cursor: stringField(body, 'cursor'), limit: numberField(body, 'limit'), signal: req.signal,
         includeOutputs: body.includeOutputs === true, maxOutputCharsPerItem: numberField(body, 'maxOutputCharsPerItem'),
       }))

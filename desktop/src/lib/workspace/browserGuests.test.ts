@@ -301,10 +301,20 @@ describe('workspace browser guests', () => {
     const release = registry.placeWorkspaceBrowserGuest('tab-agent', stage, true)
     registry.setWorkspaceBrowserAgentActive('tab-agent', true)
 
-    // Switching away to a code file tab releases placement; slot must stay non-zero while hidden.
+    // Switching away to a code file tab releases placement; slot must stay non-zero
+    // and background-compositing (`visibility: visible; opacity: 0; inert`) so CDP
+    // screencast and screenshots keep producing frames without showing on screen.
     release()
-    expect(slot.style.visibility).toBe('hidden')
+    expect(slot.style.visibility).toBe('visible')
+    expect(slot.style.opacity).toBe('0')
+    expect(slot.style.zIndex).toBe('-1')
     expect(slot.style.pointerEvents).toBe('none')
+    expect(slot.dataset.shown).toBe('false')
+    expect(slot.dataset.backgroundComposite).toBe('true')
+    expect(slot.getAttribute('aria-hidden')).toBe('true')
+    expect(slot.hasAttribute('inert')).toBe(true)
+    expect(slot.style.left).toBe('0px')
+    expect(slot.style.top).toBe('0px')
     expect(slot.style.width).toBe('640px')
     expect(slot.style.height).toBe('480px')
 
@@ -314,11 +324,69 @@ describe('workspace browser guests', () => {
     expect(slot.style.width).toBe('640px')
     expect(slot.style.height).toBe('480px')
     expect(slot.dataset.shown).toBe('false')
+    expect(slot.dataset.backgroundComposite).toBe('true')
 
     // Pointer events starting inside the in-slot overlay must not trigger app-drag gesture suppression.
     rect(stage, { left: 100, top: 50, width: 640, height: 480 })
     registry.placeWorkspaceBrowserGuest('tab-agent', stage, true)
+    expect(slot.style.opacity).toBe('')
+    expect(slot.style.zIndex).toBe('')
+    expect(slot.dataset.shown).toBe('true')
+    expect(slot.dataset.backgroundComposite).toBeUndefined()
+    expect(slot.hasAttribute('aria-hidden')).toBe(false)
+    expect(slot.hasAttribute('inert')).toBe(false)
     overlayHost!.dispatchEvent(new Event('pointerdown', { bubbles: true }))
     expect(slot.style.pointerEvents).toBe('auto')
+
+    // Ending agent control while hidden suspends background compositing back to visibility:hidden.
+    const releaseAgain = registry.placeWorkspaceBrowserGuest('tab-agent', stage, false)
+    registry.setWorkspaceBrowserAgentActive('tab-agent', false)
+    expect(slot.style.visibility).toBe('hidden')
+    expect(slot.style.opacity).toBe('')
+    expect(slot.dataset.backgroundComposite).toBeUndefined()
+    releaseAgain()
+  })
+
+  it('keeps a hidden workspace guest compositing while PiP streaming is active and suspends on detach', async () => {
+    registry.setWorkspaceBrowserGuestLayer(layer)
+    const ready = registry.ensureWorkspaceBrowserGuest('tab-pip', async () => {})
+    await settle()
+    const webview = webviews()[0]!
+    attach(webview)
+    await ready
+
+    const slot = webview.parentElement!
+    // Initially created hidden at 0x0.
+    expect(slot.style.visibility).toBe('hidden')
+
+    // PiP streaming attaches while workspace panel stays closed -> 1280x800 background compositing.
+    registry.setWorkspaceBrowserPipActive('tab-pip', true)
+    expect(slot.style.visibility).toBe('visible')
+    expect(slot.style.opacity).toBe('0')
+    expect(slot.style.zIndex).toBe('-1')
+    expect(slot.style.isolation).toBe('isolate')
+    expect(slot.style.pointerEvents).toBe('none')
+    expect(slot.style.width).toBe('1280px')
+    expect(slot.style.height).toBe('800px')
+    expect(slot.dataset.backgroundComposite).toBe('true')
+
+    // App-wide pointer gestures must NOT touch hidden/background-composited slot styles.
+    const visibilitySetter = vi.spyOn(slot.style, 'visibility', 'set')
+    const opacitySetter = vi.spyOn(slot.style, 'opacity', 'set')
+    const zIndexSetter = vi.spyOn(slot.style, 'zIndex', 'set')
+    document.body.dispatchEvent(new Event('pointerdown', { bubbles: true }))
+    window.dispatchEvent(new Event('pointerup'))
+    expect(visibilitySetter).not.toHaveBeenCalled()
+    expect(opacitySetter).not.toHaveBeenCalled()
+    expect(zIndexSetter).not.toHaveBeenCalled()
+    visibilitySetter.mockRestore()
+    opacitySetter.mockRestore()
+    zIndexSetter.mockRestore()
+
+    // PiP detaches -> reverts to visibility:hidden so Chromium suspends compositing.
+    registry.setWorkspaceBrowserPipActive('tab-pip', false)
+    expect(slot.style.visibility).toBe('hidden')
+    expect(slot.style.opacity).toBe('')
+    expect(slot.dataset.backgroundComposite).toBeUndefined()
   })
 })

@@ -1,6 +1,7 @@
 import type { Server } from '@modelcontextprotocol/sdk/server/index.js'
-import { ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
+import { CallToolRequestSchema, ListToolsRequestSchema, type CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import {
+  bindSessionContext,
   buildPlatformComputerUseTools,
   createComputerUseMcpServer,
   type ComputerUseHostAdapter,
@@ -8,6 +9,11 @@ import {
   type CoordinateMode,
   type ScreenshotDims,
 } from '../../vendor/computer-use-mcp/index.js'
+import {
+  beginComputerUsePreviewToolCall,
+  completeComputerUsePreviewToolCall,
+  endComputerUsePreviewTurn,
+} from '../../utils/computerUse/livePreviewBridge.js'
 import { getComputerUsePrompt } from '../../skills/bundled/computerUse.js'
 import {
   checkComputerUseLock,
@@ -157,7 +163,7 @@ export async function createAntigravityComputerUseBridge(
   let displayResolvedForApps: string | undefined
   let lastScreenshotDims: ScreenshotDims | undefined
 
-  const buildContext = (): ComputerUseSessionContext => ({
+  const buildContext = (onLockConfirmed?: () => void): ComputerUseSessionContext => ({
     getAgentId: () => `antigravity:${sessionId}`,
     // Single global consent boundary in Settings (per repository rules):
     // never prompt per-app or consume per-app allowlists/denylists.
@@ -195,9 +201,11 @@ export async function createAntigravityComputerUseBridge(
         case 'free':
           return { holder: undefined, isSelf: false }
         case 'held_by_self':
-          return activeBridgeLock && activeBridgeLock.turn === lockTurn
-            ? { holder: sessionId, isSelf: true }
-            : { holder: undefined, isSelf: false }
+          if (activeBridgeLock && activeBridgeLock.turn === lockTurn) {
+            onLockConfirmed?.()
+            return { holder: sessionId, isSelf: true }
+          }
+          return { holder: undefined, isSelf: false }
         case 'blocked':
           return { holder: result.by, isSelf: false }
       }
@@ -238,6 +246,7 @@ export async function createAntigravityComputerUseBridge(
         throw new Error(formatLockHeldMessage(acquired.by))
       }
       activeBridgeLock = { sessionId, turn: lockTurn }
+      onLockConfirmed?.()
     },
     formatLockHeldMessage,
   })
@@ -248,7 +257,64 @@ export async function createAntigravityComputerUseBridge(
       serverName: ANTIGRAVITY_COMPUTER_USE_SERVER_NAME,
       isDisabled: () => host.isClosed() || !isEnabled() || adapter.isDisabled(),
     }
-    const server = createComputerUseMcpServer(gatedAdapter, coordinateMode, buildContext())
+    type PendingPreviewCall = {
+      toolName: string
+      args: unknown
+      statePromise?: Promise<{ enabled: boolean; sessionId?: string; appName?: string; actionLabel: string }>
+    }
+    let currentPreviewCall: PendingPreviewCall | null = null
+    const startPreviewForCurrentCall = () => {
+      const pending = currentPreviewCall
+      if (!pending || pending.statePromise) return
+      pending.statePromise = beginComputerUsePreviewToolCall({
+        sessionId,
+        toolName: pending.toolName,
+        args: pending.args,
+      }).catch(() => ({
+        enabled: false as const,
+        sessionId,
+        appName: undefined,
+        actionLabel: pending.toolName,
+      }))
+    }
+    const sessionCtx = buildContext(startPreviewForCurrentCall)
+    const server = createComputerUseMcpServer(gatedAdapter, coordinateMode, sessionCtx)
+    const dispatch = bindSessionContext(gatedAdapter, coordinateMode, sessionCtx)
+    server.setRequestHandler(
+      CallToolRequestSchema,
+      async (request, extra): Promise<CallToolResult> => {
+        const toolName = request.params.name
+        const toolArgs = request.params.arguments ?? {}
+        const pendingCall: PendingPreviewCall = { toolName, args: toolArgs }
+        currentPreviewCall = pendingCall
+        let result: CallToolResult
+        try {
+          const { screenshot: _s, telemetry: _t, ...toolResult } = await dispatch(
+            toolName,
+            toolArgs,
+            extra.signal,
+          )
+          result = toolResult
+        } finally {
+          if (currentPreviewCall === pendingCall) {
+            currentPreviewCall = null
+          }
+        }
+        const previewState = pendingCall.statePromise
+          ? await pendingCall.statePromise
+          : null
+        if (previewState?.enabled) {
+          await completeComputerUsePreviewToolCall({
+            enabled: true,
+            sessionId: previewState.sessionId,
+            appName: previewState.appName,
+            actionLabel: previewState.actionLabel,
+            content: result.content,
+          }).catch(() => {})
+        }
+        return result
+      },
+    )
     if (deps.installedAppNames) {
       const tools = buildPlatformComputerUseTools(
         gatedAdapter.executor.capabilities,
@@ -263,6 +329,11 @@ export async function createAntigravityComputerUseBridge(
   }
 
   const releaseLock = async (): Promise<void> => {
+    await endComputerUsePreviewTurn(sessionId).catch(() => {})
+    if (platform === 'darwin') {
+      const { overlayHide } = await import('../../utils/computerUse/cuHelperDaemon.js')
+      await overlayHide().catch(() => {})
+    }
     if (activeBridgeLock?.turn === lockTurn) {
       activeBridgeLock = null
     }

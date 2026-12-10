@@ -72,6 +72,7 @@ describe('desktop theme tokens', () => {
     '--cc-wn', '--cc-wn-soft', '--cc-wn-ink',
     '--cc-er', '--cc-er-soft', '--cc-er-soft-hover', '--cc-er-ink',
     '--cc-info', '--cc-info-soft', '--cc-info-ink',
+    '--cc-mg', '--cc-mg-soft', '--cc-mg-ink',
     '--cc-teal', '--cc-teal-soft', '--cc-teal-border', '--cc-teal-icon',
     '--cc-diff-add', '--cc-diff-add-gutter', '--cc-diff-add-word',
     '--cc-diff-del', '--cc-diff-del-gutter', '--cc-diff-del-word',
@@ -107,6 +108,9 @@ describe('desktop theme tokens', () => {
     '--color-info',
     '--color-info-container',
     '--color-warning-container',
+    '--color-merged',
+    '--color-merged-container',
+    '--color-on-merged-container',
     '--color-goal-accent',
     '--color-goal-surface',
     '--color-goal-border',
@@ -831,6 +835,10 @@ describe('V6C Calm Liquid Glass contract', () => {
     expect(normalizedCss).toContain('.codex-work-row {')
     expect(normalizedCss).toContain('.thinking-cursor {')
     expect(normalizedCss).toContain('.turn-status-shimmer {')
+    expect(normalizedCss).toContain('@keyframes activity-rail-drop-a')
+    expect(normalizedCss).toContain('@keyframes activity-cascade-curr-a')
+    expect(normalizedCss).toContain('.activity-live-rail {')
+    expect(normalizedCss).toContain('.activity-live-rail-drop {')
     // Non-overflowing / un-scrolled edge-fade containers must drop the mask
     // completely so short output text keeps crisp rendering without washing out (#2084).
     const scrollEdgeNone = getThemeBlock('.scroll-edge-fade[data-fade-top="false"][data-fade-bottom="false"]')
@@ -897,12 +905,13 @@ describe('V6C Calm Liquid Glass contract', () => {
     expect(layerStart).toBeGreaterThanOrEqual(0)
     for (const selector of [
       '.v6c-ambient-shell {', '.v6c-main-canvas {', '.v6c-sidebar-glass {', '.v6c-glass-card {',
-      '.v6c-raised {', '.v6c-field {', '.v6c-track {', '.v6c-row-highlight {', '.v6c-active-bar::before {',
+      '.v6c-raised {', '.v6c-field {', '.v6c-track {', '.v6c-row-highlight {',
       '.v6c-ring-running {', '.v6c-ring-waiting {', '.v6c-ring-success {', '.v6c-ring-error {',
       '.v6c-pressable {', '.v6c-send-btn {', '.v6c-send-btn:disabled {',
     ]) {
       expect(layered, `missing utility ${selector}`).toContain(selector)
     }
+    expect(normalizedCss).not.toContain('.v6c-active-bar')
     expect(getThemeBlock('.v6c-send-btn')).toContain('box-shadow: var(--v6c-send-shadow);')
   })
 

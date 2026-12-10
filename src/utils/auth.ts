@@ -72,6 +72,7 @@ import {
   clearKeychainCache,
   getMacOsKeychainStorageServiceName,
   getUsername,
+  isMacOsKeychainAvailable,
 } from './secureStorage/macOsKeychainHelpers.js'
 import {
   getSettings_DEPRECATED,
@@ -1065,7 +1066,7 @@ export const getApiKeyFromConfigOrMacOSKeychain = memoize(
   (): { key: string; source: ApiKeySource } | null => {
     if (isBareMode()) return null
     // TODO: migrate to SecureStorage
-    if (process.platform === 'darwin') {
+    if (isMacOsKeychainAvailable()) {
       // keychainPrefetch.ts fires this read at main.tsx top-level in parallel
       // with module imports. If it completed, use that instead of spawning a
       // sync `security` subprocess here (~33ms).
@@ -1114,7 +1115,7 @@ export async function saveApiKey(apiKey: string): Promise<void> {
   // Store as primary API key
   await maybeRemoveApiKeyFromMacOSKeychain()
   let savedToKeychain = false
-  if (process.platform === 'darwin') {
+  if (isMacOsKeychainAvailable()) {
     try {
       // TODO: migrate to SecureStorage
       const storageServiceName = getMacOsKeychainStorageServiceName()

@@ -55,6 +55,7 @@ import {
   loadAllPlugins,
   loadPluginManifest,
 } from '../../utils/plugins/pluginLoader.js'
+import { getCustomConnectorPluginTrustStatus } from '../connectors/customRegistry.js'
 import { deletePluginOptions } from '../../utils/plugins/pluginOptionsStorage.js'
 import { isPluginBlockedByPolicy } from '../../utils/plugins/pluginPolicy.js'
 import { getPluginEditableScopes } from '../../utils/plugins/pluginStartupCheck.js'
@@ -713,6 +714,19 @@ export async function setPluginEnabledOp(
     return {
       success: false,
       message: `Plugin "${plugin}" is installed at ${found.scope} scope, not ${scope}. Use --scope ${found.scope} or omit --scope to auto-detect.`,
+    }
+  }
+
+  // Refuse enabling untrusted or tampered custom connector plugins (*@haha-custom).
+  if (enabled) {
+    const trust = getCustomConnectorPluginTrustStatus(pluginId)
+    if (trust.isCustom && !trust.trusted) {
+      return {
+        success: false,
+        message:
+          trust.reason ??
+          `Custom connector plugin "${pluginId}" requires trust approval before enabling`,
+      }
     }
   }
 

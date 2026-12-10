@@ -47,7 +47,7 @@ function estimateTokens(contentLength: number) {
  * source icons share one neutral tile — the four tinted chips they had were
  * status colors standing in for categories that have no state.
  */
-export function SkillList({ compact = false }: { compact?: boolean }) {
+export function SkillList({ compact = false, externalQuery }: { compact?: boolean; externalQuery?: string }) {
   const { skills, isLoading, error, fetchSkills, fetchSkillDetail } =
     useSkillStore()
   const sessions = useSessionStore((s) => s.sessions)
@@ -56,7 +56,9 @@ export function SkillList({ compact = false }: { compact?: boolean }) {
   const activeSession = sessions.find((session) => session.id === activeSessionId)
   const currentWorkDir = activeSession?.workDir || undefined
   const [searchQuery, setSearchQuery] = useState('')
-  const normalizedSearchQuery = searchQuery.trim().toLocaleLowerCase()
+  const usingExternalQuery = externalQuery !== undefined
+  const effectiveQuery = usingExternalQuery ? externalQuery : searchQuery
+  const normalizedSearchQuery = effectiveQuery.trim().toLocaleLowerCase()
 
   useEffect(() => {
     fetchSkills(currentWorkDir)
@@ -123,24 +125,26 @@ export function SkillList({ compact = false }: { compact?: boolean }) {
 
   return (
     <div className="flex min-w-0 flex-col gap-5">
-      <div className="flex flex-col gap-1.5">
-        <SearchField
-          label={t('settings.skills.searchLabel')}
-          placeholder={t('settings.skills.searchPlaceholder')}
-          value={searchQuery}
-          onChange={setSearchQuery}
-          onClear={() => setSearchQuery('')}
-          clearLabel={t('settings.skills.clearSearch')}
-        />
-        {normalizedSearchQuery && (
-          <p className="text-xs text-[var(--color-text-tertiary)]">
-            {t('settings.skills.searchResultCount', {
-              count: String(filteredSkills.length),
-              total: String(skills.length),
-            })}
-          </p>
-        )}
-      </div>
+      {!usingExternalQuery && (
+        <div className="flex flex-col gap-1.5">
+          <SearchField
+            label={t('settings.skills.searchLabel')}
+            placeholder={t('settings.skills.searchPlaceholder')}
+            value={searchQuery}
+            onChange={setSearchQuery}
+            onClear={() => setSearchQuery('')}
+            clearLabel={t('settings.skills.clearSearch')}
+          />
+          {normalizedSearchQuery && (
+            <p className="text-xs text-[var(--color-text-tertiary)]">
+              {t('settings.skills.searchResultCount', {
+                count: String(filteredSkills.length),
+                total: String(skills.length),
+              })}
+            </p>
+          )}
+        </div>
+      )}
 
       {!compact && (
         // Column count follows the track width, not the viewport: three fixed
@@ -169,7 +173,7 @@ export function SkillList({ compact = false }: { compact?: boolean }) {
           icon={<SearchX size={20} strokeWidth={1.75} aria-hidden="true" />}
           title={t('settings.skills.noSearchResults')}
           description={t('settings.skills.noSearchResultsHint')}
-          action={{ label: t('settings.skills.clearSearch'), onClick: () => setSearchQuery('') }}
+          action={usingExternalQuery ? undefined : { label: t('settings.skills.clearSearch'), onClick: () => setSearchQuery('') }}
         />
       )}
 

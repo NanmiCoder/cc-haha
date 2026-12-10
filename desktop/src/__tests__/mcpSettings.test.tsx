@@ -30,6 +30,8 @@ vi.mock('../api/mcp', async (importOriginal) => {
       ...actual.mcpApi,
       projectPaths: vi.fn(),
       projectSharing: vi.fn(),
+      startMcpAuthorize: vi.fn(),
+      getMcpAuthorizeStatus: vi.fn(),
     },
   }
 })
@@ -638,6 +640,7 @@ describe('McpSettings', () => {
     [{ applied: false, reason: 'different_project' }, 'warning', 'different project'],
     [{ applied: false, reason: 'no_session' }, 'warning', 'No chat was selected'],
     [{ applied: false, reason: 'lean_profile' }, 'warning', 'Lean mode, which does not use MCP servers'],
+    [{ applied: false, reason: 'unsupported_runtime' }, 'warning', 'another runtime that does not use Claude Code MCP servers'],
     [undefined, 'warning', 'not confirmed'],
     [{ applied: true }, 'success', 'Disabled MCP server'],
   ] as const)('reports the runtime receipt after a saved toggle: %j', async (sessionSync, type, message) => {
@@ -926,6 +929,7 @@ describe('McpSettings', () => {
     [{ applied: false, reason: 'not_running' }, 'warning', 'The current chat is not running'],
     [{ applied: false, reason: 'no_session' }, 'warning', 'No chat was selected'],
     [{ applied: false, reason: 'lean_profile' }, 'warning', 'The current chat uses Lean mode'],
+    [{ applied: false, reason: 'unsupported_runtime' }, 'warning', 'another runtime that does not use Claude Code MCP servers'],
     [undefined, 'warning', 'The current chat update was not confirmed'],
   ] as Array<[McpSessionSync | undefined, string, string]>)('reports reconnect receipt %j without mistaking the settings probe for chat success', async (sessionSync, type, message) => {
     const addToast = vi.fn()
@@ -944,6 +948,48 @@ describe('McpSettings', () => {
     expect(reconnectServer).toHaveBeenCalledWith(server, '/workspace/project', 'session-1')
     expect(addToast).toHaveBeenCalledWith({ type, message: expect.stringContaining(message) })
     expect(screen.queryByText('Reconnecting...')).not.toBeInTheDocument()
+  })
+
+  it('shows an Authorize button for remote HTTP/SSE servers in needs-auth state and runs OAuth flow', async () => {
+    const addToast = vi.fn()
+    useUIStore.setState({ addToast })
+    const server = {
+      name: 'remote-oauth',
+      scope: 'user',
+      transport: 'http',
+      enabled: true,
+      status: 'needs-auth' as const,
+      statusLabel: 'Needs authentication',
+      configLocation: '/tmp/config',
+      summary: 'https://mcp.example.test/mcp',
+      canEdit: true,
+      canRemove: true,
+      canReconnect: true,
+      canToggle: true,
+      config: { type: 'http' as const, url: 'https://mcp.example.test/mcp', headers: {} },
+    }
+    vi.mocked(mcpApi.startMcpAuthorize).mockResolvedValue({
+      status: 'authorized',
+      server: { ...server, status: 'connected', statusLabel: 'Connected' },
+    })
+    useMcpStore.setState({ servers: [server] })
+
+    await renderLoadedMcpSettings()
+
+    const openPluginsButton = screen.getByRole('button', { name: 'Open Plugins' })
+    expect(openPluginsButton).toBeInTheDocument()
+    const authorizeButton = screen.getByRole('button', { name: 'Authorize' })
+    expect(authorizeButton).toBeInTheDocument()
+
+    await act(async () => {
+      fireEvent.click(authorizeButton)
+    })
+
+    expect(mcpApi.startMcpAuthorize).toHaveBeenCalledWith('remote-oauth', '/workspace/project', 'session-1')
+    expect(addToast).toHaveBeenCalledWith({ type: 'success', message: 'Authorized remote-oauth.' })
+
+    fireEvent.click(openPluginsButton)
+    expect(useUIStore.getState().pendingMarketTarget).toEqual({ section: 'connectors' })
   })
 
 })

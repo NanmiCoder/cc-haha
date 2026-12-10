@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import type { ComposerCandidate, ComposerReference } from '../../core/composerReferences'
+import type { ComposerCandidate, SkillOrPluginReference } from '../../core/composerReferences'
 import type { RecentItem } from '../../core/recentSkills'
 import type { Connector } from '../../core/connectors'
 import {
@@ -28,7 +28,12 @@ import {
   type BringItem,
 } from './bringModel'
 
-const reference = (kind: 'skill' | 'plugin', id: string, displayName: string, extra: Partial<ComposerReference> = {}): ComposerReference => ({
+const reference = (
+  kind: 'skill' | 'plugin',
+  id: string,
+  displayName: string,
+  extra: Partial<SkillOrPluginReference> = {}
+): SkillOrPluginReference => ({
   kind,
   id,
   name: id,
@@ -160,6 +165,61 @@ describe('catalog to items', () => {
     expect(row('connector:dingtalk')).toMatchObject({ dot: 'attn', unavailable: '需授权', tone: 'attn', notice: '请在电脑上完成授权', description: '需要登录授权' })
     expect(row('connector:broken')).toMatchObject({ dot: 'attn', unavailable: '需处理', tone: 'attn', description: '连接出错' })
     expect(toggleBringItem([], row('connector:dingtalk'))).toEqual([])
+  })
+
+  test('custom and plugin connectors use generic plug icon (iconId undefined) and surface trust confirmation copy first', () => {
+    const customRows = connectorBringItems(
+      [
+        {
+          id: 'github',
+          displayName: '内网 GitHub MCP',
+          source: 'custom',
+          trustState: 'approval-required',
+          installed: true,
+          connection: 'disconnected',
+          status: 'error',
+          supported: true,
+        },
+        {
+          id: 'feishu',
+          displayName: '团队飞书插件',
+          pluginId: 'feishu@market',
+          source: 'plugin',
+          trustState: 'trusted',
+          installed: true,
+          connection: 'connected',
+          status: 'ready',
+          supported: true,
+        },
+        {
+          id: 'custom-ready',
+          displayName: '内部工具',
+          source: 'custom',
+          trustState: 'trusted',
+          installed: true,
+          connection: 'disconnected',
+          status: 'configured',
+          supported: true,
+        },
+      ],
+      items,
+    )
+    const approvalRow = customRows.find((item) => item.key === 'connector:github')!
+    expect(approvalRow).toMatchObject({
+      section: 'attention',
+      dot: 'attn',
+      tone: 'attn',
+      description: '需要信任确认',
+      unavailable: '需确认',
+      notice: '请在电脑上查看并批准信任',
+    })
+    expect(approvalRow.iconId).toBeUndefined()
+    const pluginRow = customRows.find((item) => item.key === 'ref:plugin:feishu@market')!
+    expect(pluginRow.section).toBe('connected')
+    expect(pluginRow.iconId).toBeUndefined()
+    const readyRow = customRows.find((item) => item.key === 'connector:custom-ready')!
+    expect(readyRow.section).toBe('connected')
+    expect(readyRow.iconId).toBeUndefined()
   })
 
   test('suggestions are not installable from the phone: they say to connect on the computer', () => {

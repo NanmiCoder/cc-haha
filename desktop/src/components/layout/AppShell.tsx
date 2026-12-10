@@ -45,6 +45,8 @@ import { useServerConnectionStore } from '../../stores/serverConnectionStore'
 import { useSessionStore } from '../../stores/sessionStore'
 import { useWorkspaceStore } from '../../stores/workspaceStore'
 import { useUsageSummaryStore } from '../../stores/usageSummaryStore'
+import { useLivePreviewPipStore } from '../../stores/livePreviewPipStore'
+import { canUseLivePreviewPip } from '../../lib/livePreviewPipCapability'
 import { useTranslation } from '../../i18n'
 import { H5ConnectionView } from './H5ConnectionView'
 import { MobileShell } from '../mobile/MobileShell'
@@ -185,6 +187,11 @@ export function AppShell() {
             )
             if (preferences.usageWidget) {
               void useUsageSummaryStore.getState().hydratePreferences(preferences.usageWidget)
+            }
+            if (canUseLivePreviewPip()) {
+              void useLivePreviewPipStore.getState().hydratePreferences(
+                preferences.livePreviewPip ?? { enabled: false },
+              )
             }
             if (desktopRuntime && preferences.usageWidget?.floatingEnabled) {
               void getDesktopHost().usageWidget?.show({

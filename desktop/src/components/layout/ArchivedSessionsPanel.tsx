@@ -248,7 +248,7 @@ function ArchivedSessionList({ projectRoot, onBack }: Props) {
                     title={title}
                     className={`flex h-[30px] w-full items-center gap-1.5 rounded-[var(--radius-control)] pl-8 pr-2 text-left text-[13px] transition-[background,color,box-shadow] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] ${
                       session.id === activeTabId
-                        ? 'v6c-raised v6c-active-bar font-medium text-[var(--color-text-primary)]'
+                        ? 'v6c-raised font-medium text-[var(--color-text-primary)]'
                         : 'text-[var(--color-text-secondary)] hover:bg-[var(--color-sidebar-item-hover)] hover:text-[var(--color-text-primary)]'
                     }`}
                   >

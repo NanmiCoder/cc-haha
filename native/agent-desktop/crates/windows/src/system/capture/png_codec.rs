@@ -5,10 +5,11 @@ use std::ptr::{null, null_mut};
 
 use windows::Win32::Foundation::HGLOBAL;
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA,
-    IWICBitmapEncoder, IWICBitmapFrameEncode, IWICImagingFactory, IWICPalette,
-    WICBitmapDitherTypeNone, WICBitmapEncoderNoCache, WICBitmapPaletteTypeCustom,
-    WICDecodeMetadataCacheOnDemand,
+    CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_ContainerFormatPng,
+    GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat32bppBGRA, IWICBitmapEncoder,
+    IWICBitmapFrameEncode, IWICBitmapSource, IWICImagingFactory, IWICPalette,
+    WICBitmapDitherTypeNone, WICBitmapEncoderNoCache, WICBitmapInterpolationModeFant,
+    WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
 };
 use windows::Win32::System::Com::StructuredStorage::{CreateStreamOnHGlobal, IPropertyBag2};
 use windows::Win32::System::Com::{
@@ -28,6 +29,32 @@ pub(crate) fn encode_bgra_to_png(
     deadline.ensure_remaining()?;
     let needed = validate_encode_input(pixels, width, height, stride)?;
     encode_bgra_to_png_wic(&pixels[..needed], width, height, stride)
+}
+
+/// Scales a 32bpp BGRA buffer in memory with WIC Fant filtering and encodes
+/// it directly to JPEG (`GUID_ContainerFormatJpeg`) without touching disk.
+pub(crate) fn encode_bgra_to_scaled_jpeg(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    stride: u32,
+    target_width: u32,
+    target_height: u32,
+    deadline: Deadline,
+) -> Result<Vec<u8>, AdapterError> {
+    deadline.ensure_remaining()?;
+    if target_width == 0 || target_height == 0 {
+        return Err(invalid_image("JPEG target dimensions must be non-zero"));
+    }
+    let needed = validate_encode_input(pixels, width, height, stride)?;
+    encode_bgra_to_scaled_jpeg_wic(
+        &pixels[..needed],
+        width,
+        height,
+        stride,
+        target_width,
+        target_height,
+    )
 }
 
 pub(crate) fn decode_png_to_bgra(
@@ -157,6 +184,94 @@ fn encode_bgra_to_png_wic(
         encoder
             .Commit()
             .map_err(|error| codec_error(error.code().0, "commit the WIC PNG encoder"))?;
+        read_stream_bytes(&stream)
+    }
+}
+
+fn encode_bgra_to_scaled_jpeg_wic(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    stride: u32,
+    target_width: u32,
+    target_height: u32,
+) -> Result<Vec<u8>, AdapterError> {
+    use windows::core::Interface;
+
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+                .map_err(|error| codec_error(error.code().0, "create the WIC imaging factory"))?;
+        let bitmap = factory
+            .CreateBitmapFromMemory(width, height, &GUID_WICPixelFormat32bppBGRA, stride, pixels)
+            .map_err(|error| codec_error(error.code().0, "wrap BGRA pixels as a WIC bitmap"))?;
+
+        let source: IWICBitmapSource = if target_width != width || target_height != height {
+            let scaler = factory
+                .CreateBitmapScaler()
+                .map_err(|error| codec_error(error.code().0, "create a WIC bitmap scaler"))?;
+            scaler
+                .Initialize(
+                    &bitmap,
+                    target_width,
+                    target_height,
+                    WICBitmapInterpolationModeFant,
+                )
+                .map_err(|error| codec_error(error.code().0, "scale BGRA preview frame"))?;
+            scaler
+                .cast()
+                .map_err(|error| codec_error(error.code().0, "cast scaler to IWICBitmapSource"))?
+        } else {
+            bitmap
+                .cast()
+                .map_err(|error| codec_error(error.code().0, "cast bitmap to IWICBitmapSource"))?
+        };
+
+        let converter = factory
+            .CreateFormatConverter()
+            .map_err(|error| codec_error(error.code().0, "create a WIC format converter"))?;
+        converter
+            .Initialize(
+                &source,
+                &GUID_WICPixelFormat24bppBGR,
+                WICBitmapDitherTypeNone,
+                None::<&IWICPalette>,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+            .map_err(|error| {
+                codec_error(error.code().0, "convert BGRA preview frame to 24bpp BGR")
+            })?;
+
+        let stream: IStream = CreateStreamOnHGlobal(HGLOBAL(null_mut()), true)
+            .map_err(|error| codec_error(error.code().0, "create an in-memory WIC JPEG stream"))?;
+        let encoder: IWICBitmapEncoder = factory
+            .CreateEncoder(&GUID_ContainerFormatJpeg, null())
+            .map_err(|error| codec_error(error.code().0, "create the WIC JPEG encoder"))?;
+        encoder
+            .Initialize(&stream, WICBitmapEncoderNoCache)
+            .map_err(|error| codec_error(error.code().0, "initialize the WIC JPEG encoder"))?;
+
+        let mut frame: Option<IWICBitmapFrameEncode> = None;
+        let mut props: Option<IPropertyBag2> = None;
+        encoder
+            .CreateNewFrame(&mut frame, &mut props)
+            .map_err(|error| codec_error(error.code().0, "create a WIC JPEG frame"))?;
+        let frame = frame.ok_or_else(|| {
+            AdapterError::internal("WIC JPEG encoder returned no frame encode object")
+        })?;
+        frame
+            .Initialize(props.as_ref())
+            .map_err(|error| codec_error(error.code().0, "initialize the WIC JPEG frame"))?;
+        frame
+            .WriteSource(&converter, null())
+            .map_err(|error| codec_error(error.code().0, "write pixels into the JPEG frame"))?;
+        frame
+            .Commit()
+            .map_err(|error| codec_error(error.code().0, "commit the WIC JPEG frame"))?;
+        encoder
+            .Commit()
+            .map_err(|error| codec_error(error.code().0, "commit the WIC JPEG encoder"))?;
         read_stream_bytes(&stream)
     }
 }

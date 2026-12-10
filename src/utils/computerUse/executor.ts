@@ -34,6 +34,10 @@ import {
 // Platform-routed helper: macOS → native cu-helper (no cursor steal),
 // Windows → Python helper (pyautogui, which does move the real cursor).
 import { callHelper } from './helperBridge.js'
+import {
+  publishComputerUseObservedFrame,
+  updateComputerUsePreviewTarget,
+} from './livePreviewBridge.js'
 
 const SCREENSHOT_JPEG_QUALITY = 0.75
 const MOVE_SETTLE_MS = 50
@@ -159,17 +163,42 @@ export function createCodexEngine(): CodexComputerEngine {
     async resolveTarget(target: AppTarget): Promise<ResolvedAppTarget> {
       // Sent as-is: the daemon owns the selector→process mapping, and it must
       // never launch anything to satisfy a match.
-      return callHelper<ResolvedAppTarget>('resolve_app_target', target)
+      const resolved = await callHelper<ResolvedAppTarget>('resolve_app_target', target)
+      if (resolved.displayName || resolved.bundleId) {
+        void updateComputerUsePreviewTarget({
+          appName: resolved.displayName,
+          bundleId: resolved.bundleId,
+        }).catch(() => {})
+      }
+      return resolved
     },
 
     async getAppState(
       target: AppTarget,
       opts?: { disableDiff?: boolean },
     ): Promise<AppStateResult> {
-      return callHelper<AppStateResult>('get_app_state', {
+      const result = await callHelper<AppStateResult>('get_app_state', {
         ...appTargetPayload(target),
         ...(opts?.disableDiff === undefined ? {} : { disableDiff: opts.disableDiff }),
       })
+      const resolvedAppName = result.appName ?? target.app
+      const resolvedBundleId = result.bundleId ?? target.bundleId ?? target.expectedProcessIdentity?.bundleId
+      if (result.screenshot?.base64) {
+        void publishComputerUseObservedFrame({
+          base64: result.screenshot.base64,
+          mimeType: result.screenshot.mimeType,
+          width: result.screenshot.width,
+          height: result.screenshot.height,
+          appName: resolvedAppName,
+          bundleId: resolvedBundleId,
+        }).catch(() => {})
+      } else if (resolvedAppName || resolvedBundleId) {
+        void updateComputerUsePreviewTarget({
+          appName: resolvedAppName,
+          bundleId: resolvedBundleId,
+        }).catch(() => {})
+      }
+      return result
     },
 
     async click(args: {

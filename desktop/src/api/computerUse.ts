@@ -197,6 +197,10 @@ export const computerUseApi = {
   openSettings(pane: 'Privacy_ScreenCapture' | 'Privacy_Accessibility') {
     return api.post<{ ok: true }>('/api/computer-use/open-settings', { pane })
   },
+  focusApp(target: string | { bundleId?: string; windowId?: string }) {
+    const payload = typeof target === 'string' ? { bundleId: target } : target
+    return api.post<{ ok: true }>('/api/computer-use/focus-app', payload)
+  },
   /**
    * A blob URL for an installed app's own icon, or null when it has none.
    *

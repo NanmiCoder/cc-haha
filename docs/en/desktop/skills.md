@@ -15,7 +15,7 @@ A skill is a procedure someone else already worked out. Install it and Claude fo
 
 ![The Skills Market: categories, curated cards and security badges](../../images/app/en/skill-market.webp)
 
-Click **Skills · Connectors** in the sidebar, then switch to **Skills** at the top.
+Click **Plugins** in the sidebar, then switch to **Skills** at the top.
 
 ClawHub and SkillHub hold well over a hundred thousand skills between them, and most are duplicates, copies or abandoned experiments. So the market home doesn't list them directly. It opens on a **curated catalogue** instead: about 400 popular skills picked from both sources, sorted into 13 categories such as Agent Boost, Search & Research, Development and Office & Docs. Skills marked **Featured** are editor's picks. The catalogue ships with the app, so it appears instantly without waiting on the network. Its update date is shown at the top; download and star counts on the cards are from that date.
 

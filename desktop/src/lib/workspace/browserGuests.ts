@@ -50,6 +50,7 @@ let layerWaiters: Array<(element: HTMLElement) => void> = []
 const guests = new Map<string, GuestRecord>()
 const placements = new Map<string, Placement>()
 const agentActiveTabs = new Set<string>()
+const pipActiveTabs = new Set<string>()
 const overlayListeners = new Map<string, Set<(host: HTMLDivElement | null) => void>>()
 const gestureListeners = new Set<(active: boolean) => void>()
 let gesture = false
@@ -167,13 +168,31 @@ export function subscribeWorkspaceBrowserGesture(listener: (active: boolean) => 
 /**
  * Marks a browser tab as actively driven by the Browser Use agent. While
  * active, hiding or switching away from the tab preserves its last valid
- * non-zero viewport dimensions (or a safe default if never shown) so CDP
- * layout metrics, hit-testing, and screenshots never collapse to 0x0.
+ * non-zero viewport dimensions (or a safe default if never shown) and keeps
+ * Chromium's GPU compositor alive via `visibility: visible; opacity: 0` so CDP
+ * `Page.startScreencast`, `Page.captureScreenshot`, layout metrics, and
+ * hit-testing never stall or collapse to 0x0.
  */
 export function setWorkspaceBrowserAgentActive(tabId: string, active: boolean): void {
   if (active) agentActiveTabs.add(tabId)
   else agentActiveTabs.delete(tabId)
   applyPlacement(tabId)
+}
+
+/**
+ * Marks a workspace browser tab as actively streamed into the floating Live
+ * Automation PiP. Keeps hidden-guest compositing alive while the PiP viewer is
+ * attached even when the agent is idle between steps or running read-only
+ * snapshots, then suspends back to `visibility: hidden` on detach.
+ */
+export function setWorkspaceBrowserPipActive(tabId: string, active: boolean): void {
+  if (active) pipActiveTabs.add(tabId)
+  else pipActiveTabs.delete(tabId)
+  applyPlacement(tabId)
+}
+
+function shouldKeepBackgroundCompositing(tabId: string): boolean {
+  return agentActiveTabs.has(tabId) || pipActiveTabs.has(tabId)
 }
 
 /**
@@ -206,6 +225,7 @@ export function placeWorkspaceBrowserGuest(
 /** Ends the page: removing its element destroys the guest. */
 export function disposeWorkspaceBrowserGuest(tabId: string): void {
   agentActiveTabs.delete(tabId)
+  pipActiveTabs.delete(tabId)
   const record = guests.get(tabId)
   if (record) dispose(record)
   placements.get(tabId)?.observer?.disconnect()
@@ -215,6 +235,7 @@ export function disposeWorkspaceBrowserGuest(tabId: string): void {
 /** The host reported the guest gone; forget it so a retry builds a new one. */
 export function forgetLostWorkspaceBrowserGuest(tabId: string): void {
   agentActiveTabs.delete(tabId)
+  pipActiveTabs.delete(tabId)
   const record = guests.get(tabId)
   if (record) dispose(record)
 }
@@ -231,6 +252,7 @@ function createGuest(tabId: string): GuestRecord {
     overflow: 'hidden',
     visibility: 'hidden',
     pointerEvents: 'none',
+    isolation: 'isolate',
   })
   const webview = document.createElement('webview') as WebviewElement
   // Attributes the host's attach policy requires; it denies anything else.
@@ -342,14 +364,18 @@ function ensureNonZeroHiddenSize(record: GuestRecord): void {
 function applyPlacement(tabId: string): void {
   const record = guests.get(tabId)
   if (!record) return
-  const agentActive = agentActiveTabs.has(tabId)
+  const keepCompositing = shouldKeepBackgroundCompositing(tabId)
   const placement = placements.get(tabId)
   if (!placement || !layer || !placement.stage.isConnected) {
     // Parked pages keep their last size, so hiding never reflows the page.
-    // When under active agent control, guarantee non-zero bounds even if the
-    // tab was created while hidden.
-    if (agentActive) ensureNonZeroHiddenSize(record)
-    setShown(record, false)
+    // When under active agent control or PiP streaming, guarantee non-zero
+    // viewport-intersecting bounds so Chromium keeps compositing CDP frames.
+    if (keepCompositing) {
+      ensureNonZeroHiddenSize(record)
+      record.slot.style.left = '0px'
+      record.slot.style.top = '0px'
+    }
+    setShown(record, false, keepCompositing)
     return
   }
   const stage = placement.stage.getBoundingClientRect()
@@ -359,16 +385,19 @@ function applyPlacement(tabId: string): void {
   const snap = (value: number) => Math.round(value * ratio) / ratio
   const width = snap(stage.width)
   const height = snap(stage.height)
+  const shown = placement.visible && stage.width > 0 && stage.height > 0
   if (width > 0 && height > 0) {
     record.lastValidSize = { width, height }
     Object.assign(record.slot.style, {
-      left: `${snap(stage.left - origin.left)}px`,
-      top: `${snap(stage.top - origin.top)}px`,
+      left: shown || !keepCompositing ? `${snap(stage.left - origin.left)}px` : '0px',
+      top: shown || !keepCompositing ? `${snap(stage.top - origin.top)}px` : '0px',
       width: `${width}px`,
       height: `${height}px`,
     })
-  } else if (agentActive) {
+  } else if (keepCompositing) {
     ensureNonZeroHiddenSize(record)
+    record.slot.style.left = '0px'
+    record.slot.style.top = '0px'
   } else {
     Object.assign(record.slot.style, {
       left: `${snap(stage.left - origin.left)}px`,
@@ -377,13 +406,46 @@ function applyPlacement(tabId: string): void {
       height: `${height}px`,
     })
   }
-  setShown(record, placement.visible && stage.width > 0 && stage.height > 0)
+  setShown(record, shown, keepCompositing)
 }
 
-function setShown(record: GuestRecord, shown: boolean): void {
-  record.slot.style.visibility = shown ? 'visible' : 'hidden'
-  record.slot.dataset.shown = shown ? 'true' : 'false'
-  record.slot.style.pointerEvents = shown && !gesture ? 'auto' : 'none'
+function setShown(
+  record: GuestRecord,
+  shown: boolean,
+  keepCompositing = shouldKeepBackgroundCompositing(record.tabId),
+): void {
+  if (shown) {
+    record.slot.style.visibility = 'visible'
+    record.slot.style.opacity = ''
+    record.slot.style.zIndex = ''
+    record.slot.dataset.shown = 'true'
+    delete record.slot.dataset.backgroundComposite
+    record.slot.style.pointerEvents = !gesture ? 'auto' : 'none'
+    record.slot.removeAttribute('aria-hidden')
+    record.slot.removeAttribute('inert')
+    return
+  }
+
+  record.slot.dataset.shown = 'false'
+  record.slot.style.pointerEvents = 'none'
+  record.slot.setAttribute('aria-hidden', 'true')
+  record.slot.setAttribute('inert', '')
+  if (keepCompositing) {
+    // In Chromium/Electron, `visibility: hidden` pauses OOPIF compositing so
+    // `Page.startScreencast` produces 0 frames and `Page.captureScreenshot`
+    // times out. Set `zIndex: -1` and `opacity: 0` BEFORE `visibility: visible`
+    // so the guest stays behind ActiveSession's opaque canvas and never flashes
+    // on top of the app while compositing live PiP frames and snapshots.
+    record.slot.style.zIndex = '-1'
+    record.slot.style.opacity = '0'
+    record.slot.style.visibility = 'visible'
+    record.slot.dataset.backgroundComposite = 'true'
+  } else {
+    record.slot.style.visibility = 'hidden'
+    record.slot.style.opacity = ''
+    record.slot.style.zIndex = ''
+    delete record.slot.dataset.backgroundComposite
+  }
 }
 
 /**
@@ -414,7 +476,12 @@ function setGesture(active: boolean): void {
   if (gesture === active) return
   gesture = active
   for (const record of guests.values()) {
-    setShown(record, record.slot.dataset.shown === 'true')
+    // Hidden and background-composited slots already keep `pointer-events: none`;
+    // only toggle pointer events on visible slots so app-wide clicks/drags never
+    // churn visibility/opacity/z-index styles on hidden OOPIF webviews.
+    if (record.slot.dataset.shown === 'true') {
+      record.slot.style.pointerEvents = !gesture ? 'auto' : 'none'
+    }
   }
   for (const listener of gestureListeners) listener(active)
 }

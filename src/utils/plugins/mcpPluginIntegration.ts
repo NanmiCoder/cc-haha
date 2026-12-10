@@ -1,4 +1,5 @@
 import { join } from 'path'
+import { getCustomConnectorPluginTrustStatus } from '../../services/connectors/customRegistry.js'
 import { expandEnvVarsInString } from '../../services/mcp/envExpansion.js'
 import {
   type McpServerConfig,
@@ -373,6 +374,24 @@ export async function extractMcpServersFromPlugins(
     plugins.map(async plugin => {
       if (!plugin.enabled) return null
 
+      const trust = getCustomConnectorPluginTrustStatus(plugin.source)
+      if (trust.isCustom && !trust.trusted) {
+        const reason =
+          trust.reason ??
+          `Custom connector "${plugin.name}" requires trust approval`
+        logForDebugging(
+          `Blocking untrusted custom connector plugin ${plugin.source}: ${reason}`,
+          { level: 'warn' },
+        )
+        errors?.push({
+          type: 'generic-error',
+          source: plugin.source,
+          plugin: plugin.name,
+          error: reason,
+        })
+        return null
+      }
+
       const servers = await loadPluginMcpServers(plugin, errors)
       if (!servers) return null
 
@@ -449,7 +468,14 @@ function buildMcpUserConfig(
   // ${user_config.X} ref. The manifest check also skips the unconditional
   // keychain read (~50-100ms on macOS) for plugins that don't use options.
   const topLevel = plugin.manifest.userConfig
-    ? loadPluginOptions(getPluginStorageId(plugin))
+    ? {
+        ...Object.fromEntries(
+          Object.entries(plugin.manifest.userConfig)
+            .filter(([, field]) => field.default !== undefined)
+            .map(([key, field]) => [key, field.default!]),
+        ),
+        ...loadPluginOptions(getPluginStorageId(plugin)),
+      }
     : undefined
   const channelSpecific = loadChannelUserConfig(plugin, serverName)
 
@@ -505,6 +531,11 @@ export function resolvePluginMcpEnvironment(
       // Resolve args
       if (stdioConfig.args) {
         stdioConfig.args = stdioConfig.args.map(arg => resolveValue(arg))
+      }
+
+      // Resolve working directory if configured
+      if (stdioConfig.cwd) {
+        stdioConfig.cwd = resolveValue(stdioConfig.cwd)
       }
 
       // Resolve environment variables and add CLAUDE_PLUGIN_ROOT / CLAUDE_PLUGIN_DATA
@@ -591,6 +622,24 @@ export async function getPluginMcpServers(
   errors: PluginError[] = [],
 ): Promise<Record<string, ScopedMcpServerConfig> | undefined> {
   if (!plugin.enabled) {
+    return undefined
+  }
+
+  const trust = getCustomConnectorPluginTrustStatus(plugin.source)
+  if (trust.isCustom && !trust.trusted) {
+    const reason =
+      trust.reason ??
+      `Custom connector "${plugin.name}" requires trust approval`
+    logForDebugging(
+      `Blocking untrusted custom connector plugin ${plugin.source}: ${reason}`,
+      { level: 'warn' },
+    )
+    errors?.push({
+      type: 'generic-error',
+      source: plugin.source,
+      plugin: plugin.name,
+      error: reason,
+    })
     return undefined
   }
 

@@ -42,7 +42,110 @@ const CONNECTION_SCOPED_COMMANDS = new Set([
   'check_permissions',
   'list_installed_apps',
   'shutdown',
+  'preview_configure',
 ])
+
+export type DaemonPreviewFrameEvent = {
+  event: 'preview_frame'
+  data: string
+  mimeType: string
+  width: number
+  height: number
+  sequence: number
+  windowId?: number
+  appName?: string
+  bundleId?: string
+  cursor?: { x: number; y: number }
+}
+
+export type DaemonPreviewStoppedEvent = {
+  event: 'preview_stopped'
+}
+
+export type DaemonPreviewEvent = DaemonPreviewFrameEvent | DaemonPreviewStoppedEvent
+
+export type DaemonPreviewOptions = {
+  intervalMs?: number
+  maxWidth?: number
+  jpegQuality?: number
+}
+
+type DaemonPreviewListener = (event: DaemonPreviewEvent) => void
+const previewListeners = new Set<DaemonPreviewListener>()
+let daemonSupportsLivePreview = false
+let desiredPreviewEnabled = false
+let desiredPreviewOptions: DaemonPreviewOptions | undefined
+let actualPreviewEnabled = false
+let actualPreviewConfigKey: string | undefined
+
+function buildPreviewConfigurePayload(
+  enabled: boolean,
+  options?: DaemonPreviewOptions,
+): Record<string, unknown> {
+  return {
+    enabled,
+    ...(enabled && options?.intervalMs !== undefined ? { intervalMs: options.intervalMs } : {}),
+    ...(enabled && options?.maxWidth !== undefined ? { maxWidth: options.maxWidth } : {}),
+    ...(enabled && options?.jpegQuality !== undefined ? { jpegQuality: options.jpegQuality } : {}),
+  }
+}
+
+export function subscribeDaemonPreviewEvents(listener: DaemonPreviewListener): () => void {
+  previewListeners.add(listener)
+  return () => {
+    previewListeners.delete(listener)
+  }
+}
+
+export function isDaemonLivePreviewSupported(): boolean {
+  return daemonSupportsLivePreview
+}
+
+function parsePreviewCursor(rawCursor: unknown): { x: number; y: number } | undefined {
+  const cursorObj = rawCursor && typeof rawCursor === 'object'
+    ? (rawCursor as Record<string, unknown>)
+    : null
+  return cursorObj && typeof cursorObj.x === 'number' && typeof cursorObj.y === 'number'
+    ? { x: cursorObj.x, y: cursorObj.y }
+    : undefined
+}
+
+function emitDaemonPreviewEvent(raw: Record<string, unknown>): void {
+  if (raw.event === 'preview_stopped') {
+    for (const listener of previewListeners) {
+      try {
+        listener({ event: 'preview_stopped' })
+      } catch {}
+    }
+    return
+  }
+  if (
+    raw.event !== 'preview_frame'
+    || typeof raw.data !== 'string'
+    || typeof raw.width !== 'number'
+    || typeof raw.height !== 'number'
+  ) {
+    return
+  }
+  const cursor = parsePreviewCursor(raw.cursor)
+  const parsed: DaemonPreviewFrameEvent = {
+    event: 'preview_frame',
+    data: raw.data,
+    mimeType: typeof raw.mimeType === 'string' ? raw.mimeType : 'image/jpeg',
+    width: raw.width,
+    height: raw.height,
+    sequence: typeof raw.sequence === 'number' ? raw.sequence : 0,
+    ...(typeof raw.windowId === 'number' ? { windowId: raw.windowId } : {}),
+    ...(typeof raw.appName === 'string' ? { appName: raw.appName } : {}),
+    ...(typeof raw.bundleId === 'string' ? { bundleId: raw.bundleId } : {}),
+    ...(cursor ? { cursor } : {}),
+  }
+  for (const listener of previewListeners) {
+    try {
+      listener(parsed)
+    } catch {}
+  }
+}
 
 /**
  * Thrown ONLY for daemon INFRASTRUCTURE failures known to happen before the
@@ -424,6 +527,9 @@ function resetState(reason: string, expectedGeneration?: number): void {
   overlayCleanupRequested = false
   overlayActualKey = undefined
   overlayRevision++
+  daemonSupportsLivePreview = false
+  actualPreviewEnabled = false
+  actualPreviewConfigKey = undefined
   activeTurnId = undefined
   unregisterDaemonCleanup?.()
   unregisterDaemonCleanup = undefined
@@ -574,10 +680,22 @@ function attachSocketHandlers(state: DaemonState): void {
       const line = state.buf.slice(0, nl)
       state.buf = state.buf.slice(nl + 1)
       if (!line.trim()) continue
-      let msg: { id?: string; ok?: boolean; result?: unknown; error?: { message?: string; code?: unknown } }
+      let msg: {
+        id?: string
+        ok?: boolean
+        result?: unknown
+        error?: { message?: string; code?: unknown }
+        event?: unknown
+        [key: string]: unknown
+      }
       try { msg = JSON.parse(line) } catch { continue }
       const id = msg.id
-      if (!id) continue
+      if (!id) {
+        if (typeof msg.event === 'string') {
+          emitDaemonPreviewEvent(msg)
+        }
+        continue
+      }
       const pending = state.pending.get(id)
       if (!pending) continue
       state.pending.delete(id)
@@ -604,6 +722,7 @@ async function negotiateDaemonProtocol(state: DaemonState): Promise<void> {
       protocolVersion?: string
       supportsAbsoluteDeadlines?: boolean
       supportsTurnEnd?: boolean
+      supportsLivePreview?: boolean
     }>(state, 'ping', {})
     if (
       hello.protocolVersion !== CU_HELPER_PROTOCOL_VERSION
@@ -611,6 +730,19 @@ async function negotiateDaemonProtocol(state: DaemonState): Promise<void> {
       || hello.supportsTurnEnd !== true
     ) {
       throw new Error(`unexpected hello ${JSON.stringify(hello)}`)
+    }
+    daemonSupportsLivePreview = hello.supportsLivePreview === true
+    if (daemonSupportsLivePreview && desiredPreviewEnabled) {
+      const payload = buildPreviewConfigurePayload(true, desiredPreviewOptions)
+      const configKey = JSON.stringify(payload)
+      try {
+        const ok = await dispatchDaemonCommand<boolean>(state, 'preview_configure', payload)
+        actualPreviewEnabled = ok === true
+        actualPreviewConfigKey = ok === true ? configKey : undefined
+      } catch {
+        actualPreviewEnabled = false
+        actualPreviewConfigKey = undefined
+      }
     }
   } catch (err) {
     state.socket.destroy()
@@ -709,6 +841,62 @@ function dispatchDaemonCommand<T>(
 /** Send one command to the daemon and await its response. */
 export async function callDaemon<T>(command: string, payload: Record<string, unknown> = {}): Promise<T> {
   return dispatchDaemonCommand<T>(await ensureDaemon(), command, payload)
+}
+
+/**
+ * Enable or disable throttled WindowCaptureStream preview frame pushing on the
+ * running macOS cu-helper daemon. Safe no-op on older helpers or when no daemon
+ * is active.
+ */
+export async function configureDaemonPreview(
+  enabled: boolean,
+  options?: DaemonPreviewOptions,
+): Promise<boolean> {
+  desiredPreviewEnabled = enabled
+  if (enabled) {
+    if (options !== undefined) {
+      desiredPreviewOptions = { ...options }
+    }
+  } else {
+    desiredPreviewOptions = undefined
+  }
+  const effectiveOptions = enabled ? desiredPreviewOptions : undefined
+  const payload = buildPreviewConfigurePayload(enabled, effectiveOptions)
+  const configKey = JSON.stringify(payload)
+  const existing = statePromise
+  if (!existing) {
+    actualPreviewEnabled = false
+    actualPreviewConfigKey = undefined
+    return false
+  }
+  try {
+    await existing
+  } catch {
+    actualPreviewEnabled = false
+    actualPreviewConfigKey = undefined
+    return false
+  }
+  if (desiredPreviewEnabled !== enabled) {
+    return actualPreviewEnabled
+  }
+  if (!daemonSupportsLivePreview) {
+    actualPreviewEnabled = false
+    actualPreviewConfigKey = undefined
+    return false
+  }
+  if (actualPreviewEnabled === enabled && actualPreviewConfigKey === configKey) {
+    return actualPreviewEnabled
+  }
+  try {
+    const result = await callExistingDaemon<boolean>('preview_configure', payload)
+    actualPreviewEnabled = result === true
+    actualPreviewConfigKey = result === enabled ? configKey : undefined
+    return actualPreviewEnabled
+  } catch {
+    actualPreviewEnabled = false
+    actualPreviewConfigKey = undefined
+    return false
+  }
 }
 
 /** Send only when this exact daemon is already owned. Never starts a helper. */
@@ -873,6 +1061,12 @@ export function __resetDaemonClientForTests(): void {
   overlayRevision = 0
   overlayReconcilePromise = undefined
   daemonStartCount = 0
+  daemonSupportsLivePreview = false
+  desiredPreviewEnabled = false
+  desiredPreviewOptions = undefined
+  actualPreviewEnabled = false
+  actualPreviewConfigKey = undefined
+  previewListeners.clear()
   requestTimeoutMs = REQUEST_TIMEOUT_MS
   shutdownGraceMs = SHUTDOWN_GRACE_MS
   activeTurnId = undefined

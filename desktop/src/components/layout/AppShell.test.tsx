@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ServerProfilesState } from '../../lib/desktopHost/types'
 import { useUIStore } from '../../stores/uiStore'
 import { useSessionStore } from '../../stores/sessionStore'
+import { useLivePreviewPipStore } from '../../stores/livePreviewPipStore'
 import { useServerConnectionStore } from '../../stores/serverConnectionStore'
 import {
   hydrateProjectDisplayNames,
@@ -933,5 +934,32 @@ describe('AppShell boot flow', () => {
     fireEvent.click(screen.getByRole('button', { name: 'serverConnection.switchBackToLocal' }))
     expect(await screen.findByText('sidebar loaded')).toBeInTheDocument()
     expect(useServerConnectionStore.getState().activeMode).toBe('local')
+  })
+
+  it('skips hydrating livePreviewPipStore preferences in Touch-H5 mode', async () => {
+    useLivePreviewPipStore.getState().reset()
+    document.documentElement.setAttribute('data-touch-h5', 'true')
+    mocks.getDesktopUiPreferences.mockResolvedValue({
+      exists: true,
+      preferences: {
+        pet: { enabled: false },
+        projectDisplayNames: {},
+        livePreviewPip: { enabled: true },
+      },
+    })
+    mocks.initializeDesktopServerUrl.mockResolvedValue('http://127.0.0.1:3456')
+
+    try {
+      render(<AppShell />)
+      await waitFor(() => expect(mocks.getDesktopUiPreferences).toHaveBeenCalled())
+      await act(async () => {
+        await Promise.resolve()
+      })
+      expect(useLivePreviewPipStore.getState().enabled).toBe(false)
+      expect(useLivePreviewPipStore.getState().preferencesLoaded).toBe(false)
+    } finally {
+      document.documentElement.removeAttribute('data-touch-h5')
+      useLivePreviewPipStore.getState().reset()
+    }
   })
 })

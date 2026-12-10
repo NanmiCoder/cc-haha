@@ -50,6 +50,7 @@ const directory = { activeId: null, antigravity: null, sources:[{id:null,auth:'r
 mock.module(\`\${root}/mobile/src/core/runtimeCatalog\`, () => ({
   ANTIGRAVITY_LOGIN_GUIDANCE: '请先在电脑终端运行 agy acp --login 完成登录，然后回到这里刷新。',
   ANTIGRAVITY_PROVIDER_ID: 'antigravity-acp',
+  antigravityAccountLabel: () => null,
   antigravityNeedsDiscovery: () => false,
   antigravitySourceDetail: () => undefined,
   canSetRuntimeEffort:()=>true, runtimeProviderIdentity:(id:any)=>id, modelDetail:()=>'', runtimeModelSelection:(providerId,model)=>({providerId,modelId:model.id}),
@@ -146,7 +147,7 @@ mock.module(\`\${root}/mobile/src/ui/Text\`, () => ({ Text: 'Text' }))
 mock.module(\`\${root}/mobile/src/ui/kit\`, () => ({ Button:'Button',Callout:'Callout',InlineError:'InlineError',Loading:'Loading',Sheet:'Sheet',SearchField:'SearchField',TextButton:'TextButton',useColors:()=>({}) }))
 mock.module(\`\${root}/mobile/src/ui/theme\`, () => ({ errorText:String }))
 mock.module(\`\${root}/mobile/src/ui/newtask/ChoiceRow\`, () => ({ ChoiceRow:'ChoiceRow' }))
-let discoverCalls = 0
+let discoverCalls: Array<boolean | undefined> = []
 const initialDir = {
   activeId: null,
   antigravity: { id: 'antigravity-acp', kind: 'acp', status: 'unchecked', models: [] },
@@ -164,6 +165,7 @@ const readyStatus = {
 mock.module(\`\${root}/mobile/src/core/runtimeCatalog\`, () => ({
   ANTIGRAVITY_LOGIN_GUIDANCE: '请先在电脑终端运行 agy acp --login 完成登录，然后回到这里刷新。',
   ANTIGRAVITY_PROVIDER_ID: 'antigravity-acp',
+  antigravityAccountLabel: () => null,
   antigravityNeedsDiscovery: (status: any, opts?: { includeError?: boolean }) =>
     Boolean(
       status &&
@@ -177,7 +179,7 @@ mock.module(\`\${root}/mobile/src/core/runtimeCatalog\`, () => ({
   modelDetail: () => '',
   runtimeModelSelection: (providerId: any, model: any) => ({ providerId, modelId: model.id }),
   loadRuntimeDirectory: async () => initialDir,
-  discoverAntigravity: async () => { discoverCalls++; return readyStatus },
+  discoverAntigravity: async (_client: any, _signal: any, opts?: { force?: boolean }) => { discoverCalls.push(opts?.force); return readyStatus },
   withAntigravityStatus: (dir: any, antigravity: any) => ({
     ...dir,
     antigravity,
@@ -205,7 +207,7 @@ async function settle() {
   }
 }
 await settle()
-assert.equal(discoverCalls, 1, 'unchecked Antigravity triggers discover once automatically')
+assert.deepEqual(discoverCalls, [undefined], 'unchecked Antigravity triggers discover once automatically without force')
 assert.equal(choice!.providerId, 'antigravity-acp')
 assert.equal(choice!.sources.map((s) => s.id).join(','), 'antigravity-acp')
 assert.equal(choice!.models[0].id, 'gemini-4-neon')
@@ -213,10 +215,10 @@ assert.equal(choice!.models[0].id, 'gemini-4-neon')
 choice!.selectProvider(null)
 await settle()
 assert.equal(choice!.providerId, 'antigravity-acp')
-// Explicit refresh triggers discover again.
+// Explicit refresh triggers discover again with force: true.
 await choice!.refreshAntigravity()
 await settle()
-assert.equal(discoverCalls, 2)
+assert.deepEqual(discoverCalls, [undefined, true])
   `
   try {
     const file = join(dir, 'hook-ag.ts')
@@ -282,6 +284,7 @@ let skipFlags: Array<boolean | undefined> = []
 mock.module(\`\${root}/mobile/src/core/runtimeCatalog\`, () => ({
   ANTIGRAVITY_LOGIN_GUIDANCE: '请先在电脑终端运行 agy acp --login 完成登录，然后回到这里刷新。',
   ANTIGRAVITY_PROVIDER_ID: 'antigravity-acp',
+  antigravityAccountLabel: () => null,
   antigravityNeedsDiscovery: (status: any, opts?: { includeError?: boolean }) =>
     Boolean(
       status &&

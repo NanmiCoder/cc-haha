@@ -107,6 +107,60 @@ describe('CLI executor Codex engine — daemon payload alignment', () => {
     }
   })
 
+  test('resolveTarget and screenshot-less getAppState propagate resolved appName and bundleId to live preview', async () => {
+    const {
+      __resetLivePreviewBridgeForTests,
+      beginComputerUsePreviewToolCall,
+      endComputerUsePreviewTurn,
+      registerInProcessComputerUsePreviewRuntime,
+    } = await import('./livePreviewBridge.js')
+    const { createCodexEngine } = await import('./executor.js')
+    const published: Array<{ appName?: string; bundleId?: string; status: string }> = []
+    registerInProcessComputerUsePreviewRuntime({
+      isEnabled: () => true,
+      publish: (event) => {
+        published.push({
+          appName: event.appName,
+          bundleId: event.bundleId,
+          status: event.status,
+        })
+      },
+    })
+    try {
+      await beginComputerUsePreviewToolCall({
+        sessionId: 'sess-exec-meta',
+        toolName: 'js',
+        args: { code: 'var app = await cua.getApp("com.netease.163music")' },
+      })
+      const engine = createCodexEngine()
+      nextResolvedTarget = {
+        pid: 3267,
+        bundleId: 'com.netease.163music',
+        displayName: '网易云音乐',
+        path: '/Applications/NeteaseMusic.app',
+      }
+      await engine.resolveTarget({ app: 'com.netease.163music' })
+      // AX-only getAppState (no screenshot) switching to Notes updates metadata too.
+      nextResult = {
+        pid: 4001,
+        appName: 'Notes',
+        bundleId: 'com.apple.Notes',
+        elementCount: 1,
+        truncated: false,
+        durationMs: 5,
+        axText: 'App=com.apple.Notes',
+      }
+      await engine.getAppState({ app: 'Notes' })
+      await new Promise((r) => setTimeout(r, 10))
+      await endComputerUsePreviewTurn('sess-exec-meta')
+
+      expect(published.some((e) => e.appName === '网易云音乐' && e.bundleId === 'com.netease.163music')).toBe(true)
+      expect(published.some((e) => e.appName === 'Notes' && e.bundleId === 'com.apple.Notes')).toBe(true)
+    } finally {
+      __resetLivePreviewBridgeForTests()
+    }
+  })
+
   itEngine('getAppState sends {app} target and returns the daemon result', async () => {
     const exec = await loadExecutor()
     const daemonResult = {

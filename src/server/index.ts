@@ -6,6 +6,7 @@ import { handleScheduledTaskToolsApi } from './api/scheduledTaskTools.js'
 import { handleThemeDiyToolsApi } from './api/themes.js'
 import { browserUseToolAction, handleBrowserUseToolApi } from './api/browser-use.js'
 import { configureBrowserUseHost, getBrowserUseService } from './services/browserUseService.js'
+import { handleComputerUseLivePreviewApi, initComputerUsePreviewService } from './services/computerUsePreviewService.js'
 /**
  * Claude Code Desktop App — HTTP + WebSocket Server
  *
@@ -409,6 +410,8 @@ export function startServer(port = PORT, host = HOST) {
             },
             {
               sessionId: ws.data.browserLiveSessionId,
+              target: ws.data.browserLiveTarget,
+              pipMode: ws.data.browserLiveMode === 'pip',
               followActive:
                 !requestedTabId ||
                 requestedTabId === 'active' ||
@@ -691,6 +694,11 @@ export function startServer(port = PORT, host = HOST) {
           if (!caller) return Response.json({ error: 'Invalid session credential' }, { status: 401 })
           return handleBrowserUseToolApi(req, browserUseAction, caller, getBrowserUseService())
         }
+        if (url.pathname === '/api/computer-use/live-preview') {
+          const caller = authenticateCollaborationCaller(req, (id, token) => conversationService.authorizeSdkConnection(id, token))
+          if (!caller) return Response.json({ error: 'Invalid session credential' }, { status: 401 })
+          return handleComputerUseLivePreviewApi(req, { sessionId: caller })
+        }
         const origin = req.headers.get('Origin')
         const clientAddress = server.requestIP(req)?.address ?? null
         const localTokenOverride = url.searchParams.get('localToken') ?? url.searchParams.get('token')
@@ -881,6 +889,11 @@ export function startServer(port = PORT, host = HOST) {
             rawLiveSessionId && /^[0-9a-zA-Z_-]{1,64}$/.test(rawLiveSessionId)
               ? rawLiveSessionId
               : undefined
+          const rawTarget = url.searchParams.get('target')?.trim()
+          const browserLiveTarget =
+            rawTarget === 'workspace' || rawTarget === 'chrome' ? rawTarget : undefined
+          const rawMode = url.searchParams.get('mode')?.trim()
+          const browserLiveMode = rawMode === 'pip' ? 'pip' : 'live'
           const upgraded = server.upgrade(req, {
             data: {
               sessionId: 'browser-live',
@@ -888,6 +901,8 @@ export function startServer(port = PORT, host = HOST) {
               channel: 'browser-live',
               browserLiveTabId: rawTabId || 'active',
               ...(browserLiveSessionId ? { browserLiveSessionId } : {}),
+              ...(browserLiveTarget ? { browserLiveTarget } : {}),
+              browserLiveMode,
               sdkToken: null,
               serverPort,
               serverHost: localConnectHost,
@@ -936,6 +951,10 @@ export function startServer(port = PORT, host = HOST) {
               serverHost: localConnectHost,
               mediaRefs: url.searchParams.get('media') === 'ref',
               promptSuggestions: !petAccessAuthorized && url.searchParams.get('suggestions') === '1',
+              livePreview:
+                !petAccessAuthorized &&
+                url.searchParams.get('livePreview') === '1' &&
+                (wsRequestKind === 'local-trusted' || wsRequestKind === 'remote-desktop'),
               ...(petAccessAuthorized ? {} : { resume: parseResumeRequest(url.searchParams) }),
               ...(wsAdminTokenId ? { adminTokenId: wsAdminTokenId } : {}),
             } as TrackedWebSocketData,
@@ -1149,6 +1168,7 @@ export function startServer(port = PORT, host = HOST) {
     const disposeCollaboration = configureSessionCollaborationHost(localConnectHost, server.port)
     const disposeScheduledTaskHost = configureScheduledTaskHost(localConnectHost, server.port)
     const disposeBrowserUseHost = configureBrowserUseHost(localConnectHost, server.port)
+    initComputerUsePreviewService()
     const disposeMcpHostProxy = configureMcpHostProxy()
     const stop = server.stop.bind(server)
     server.stop = (closeActiveConnections?: boolean) => {

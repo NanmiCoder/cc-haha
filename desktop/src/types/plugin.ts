@@ -102,7 +102,7 @@ export type PluginReloadSummary = {
 
 export type PluginSessionReloadSummary = {
   applied: boolean
-  reason?: 'not_running' | 'failed'
+  reason?: 'not_running' | 'unsupported_runtime' | 'failed'
   commands: number
   agents: number
   plugins: number

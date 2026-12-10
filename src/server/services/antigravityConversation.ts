@@ -12,8 +12,11 @@ import {
   ANTIGRAVITY_DEFAULT_MODEL,
   AntigravityError,
   configOption,
+  formatAntigravityAccountLabel,
+  getAntigravityAuthEpoch,
   parseAntigravitySessionTitle,
   parseAvailableCommands,
+  readLocalAntigravityAuthSnapshot,
   type AntigravityAcp,
   type AntigravitySlashCommand,
 } from './antigravityAcp.js'
@@ -49,9 +52,11 @@ import { splitSessionReferenceContext } from './sessionReferenceContext.js'
 import {
   antigravityFullTranscriptPath,
   antigravityTranscriptPath,
+  parseAntigravityFirstTurnBaseline,
   parseAntigravityTranscriptUsageSummary,
   readAntigravitySubagentRegistry,
   readAntigravityTranscript,
+  type AntigravityTranscriptCheckpointInfo,
 } from './antigravityTranscriptAdapter.js'
 
 const CANCEL_TIMEOUT_MS = 3_000
@@ -193,6 +198,11 @@ type AccumulatedUsage = {
   cacheCreationTokens: number
 }
 
+type PromptUsageDetails = AccumulatedUsage & {
+  responseOutputTokens: number
+  totalTokens: number
+}
+
 function createEmptyUsage(): AccumulatedUsage {
   return {
     inputTokens: 0,
@@ -202,7 +212,7 @@ function createEmptyUsage(): AccumulatedUsage {
   }
 }
 
-function readPromptUsage(rawUsage: unknown): AccumulatedUsage {
+function readPromptUsageDetails(rawUsage: unknown): PromptUsageDetails {
   const usage = acpObject(rawUsage)
   const inputTokens = typeof usage?.inputTokens === 'number' && Number.isFinite(usage.inputTokens) ? usage.inputTokens : 0
   const rawOutputTokens = typeof usage?.outputTokens === 'number' && Number.isFinite(usage.outputTokens) ? usage.outputTokens : 0
@@ -217,7 +227,7 @@ function readPromptUsage(rawUsage: unknown): AccumulatedUsage {
     : typeof usage?.cacheCreationTokens === 'number' && Number.isFinite(usage.cacheCreationTokens)
       ? usage.cacheCreationTokens
       : 0
-  const totalTokens = typeof usage?.totalTokens === 'number' && Number.isFinite(usage.totalTokens) ? usage.totalTokens : undefined
+  const reportedTotalTokens = typeof usage?.totalTokens === 'number' && Number.isFinite(usage.totalTokens) ? usage.totalTokens : undefined
   // Real `agy acp` reports `outputTokens` inclusive of `thoughtTokens` (matching SQLite
   // ModelUsageStats field 3 = thinking + response), with `totalTokens = input + cached + output`.
   // When `totalTokens` proves inclusive semantics, do not add `thoughtTokens` twice.
@@ -225,17 +235,47 @@ function readPromptUsage(rawUsage: unknown): AccumulatedUsage {
   const thoughtIncludedInOutput =
     thoughtTokens > 0 &&
     rawOutputTokens >= thoughtTokens &&
-    totalTokens !== undefined &&
-    totalTokens > 0 &&
-    Math.abs(totalTokens - (promptSum + rawOutputTokens)) <
-      Math.abs(totalTokens - (promptSum + rawOutputTokens + thoughtTokens))
+    reportedTotalTokens !== undefined &&
+    reportedTotalTokens > 0 &&
+    Math.abs(reportedTotalTokens - (promptSum + rawOutputTokens)) <
+      Math.abs(reportedTotalTokens - (promptSum + rawOutputTokens + thoughtTokens))
   const outputTokens = thoughtIncludedInOutput ? rawOutputTokens : rawOutputTokens + thoughtTokens
+  const responseOutputTokens = thoughtIncludedInOutput
+    ? Math.max(0, rawOutputTokens - thoughtTokens)
+    : rawOutputTokens
+  const totalTokens = reportedTotalTokens !== undefined && reportedTotalTokens > 0
+    ? reportedTotalTokens
+    : promptSum + outputTokens
   return {
     inputTokens,
     outputTokens,
+    responseOutputTokens,
     cacheReadTokens,
     cacheCreationTokens,
+    totalTokens,
   }
+}
+
+function readPromptUsage(rawUsage: unknown): AccumulatedUsage {
+  const details = readPromptUsageDetails(rawUsage)
+  return {
+    inputTokens: details.inputTokens,
+    outputTokens: details.outputTokens,
+    cacheReadTokens: details.cacheReadTokens,
+    cacheCreationTokens: details.cacheCreationTokens,
+  }
+}
+
+function isCheckpointRequestUsage(
+  used: number,
+  checkpoint: Pick<AntigravityTranscriptCheckpointInfo, 'requestTotalTokens' | 'summaryTokens'>,
+): boolean {
+  if (checkpoint.requestTotalTokens <= 0) return false
+  const promptOnly = Math.max(0, checkpoint.requestTotalTokens - checkpoint.summaryTokens)
+  return (
+    used === checkpoint.requestTotalTokens ||
+    (promptOnly > 0 && used >= promptOnly && used <= checkpoint.requestTotalTokens)
+  )
 }
 
 function addAccumulatedUsage(target: AccumulatedUsage, delta: AccumulatedUsage): void {
@@ -264,13 +304,17 @@ type Turn = {
   started: number
   apiDurationMs: number
   decodeDurationMs: number
-  ttftMs?: number
+  ttftDurationMs: number
+  ttftCount: number
+  lastTtftMs?: number
   modelPhaseStart?: number
   decodeStart?: number
   lastChunkAt?: number
   isCompact: boolean
   preCompactTokens: number
   compactCommandXml?: string
+  lastUsageUpdateUsed?: number
+  lastTranscriptCheckpoint?: AntigravityTranscriptCheckpointInfo
   usedForkSeed?: boolean
   hasOutput: boolean
   userUuid?: string
@@ -316,6 +360,14 @@ type ProjectedTool = {
   isSubagentInvoke?: boolean
 }
 
+export type AntigravityTurnFinishedInfo = {
+  cancelled: boolean
+  failed: boolean
+  isCompact: boolean
+  hadOutput: boolean
+  permissionMode: string
+}
+
 export type AntigravityConversationOptions = {
   computerUseBridge?: AntigravityComputerUseBridge | null
   browserUseBridge?: AntigravityBrowserUseBridge | null
@@ -325,6 +377,7 @@ export type AntigravityConversationOptions = {
   onAvailableCommands?: (commands: AntigravitySlashCommand[]) => void
   onConfigOptionsUpdated?: (config: { modelId?: string; effortLevel?: string; permissionMode?: string; runtimeChanged: boolean }) => void
   onSessionTitleUpdated?: (title: string) => void
+  onTurnFinished?: (info: AntigravityTurnFinishedInfo) => void
   antigravityAppDataDir?: string
   subagentPollIntervalMs?: number
   subagentWaitFlushMs?: number
@@ -334,6 +387,7 @@ export type AntigravityConversationOptions = {
   executorErrorRetryDelayMs?: number
   pendingForkSeedContext?: string
   onForkSeedConsumed?: () => Promise<void> | void
+  isSideChat?: boolean
   sessionId?: string
   workDir?: string
 }
@@ -352,6 +406,8 @@ type CumulativeUsageState = {
   totalAPIDuration: number
   totalDecodeDuration: number
   totalTtftDuration: number
+  totalTtftCount: number
+  lastTtftDuration: number | null
   totalDuration: number
   totalLinesAdded: number
   totalLinesRemoved: number
@@ -991,7 +1047,9 @@ export class AntigravityConversation {
   private firstTurnBaselineTokens?: number
   private firstTurnUserChars?: number
   private baselineDiskChecked = false
+  private baselineFromDisk = false
   private resumedContextDiskChecked = false
+  private hasLiveContextUpdate = false
   private cumulativeUsage: CumulativeUsageState = {
     inputTokens: 0,
     outputTokens: 0,
@@ -1000,6 +1058,8 @@ export class AntigravityConversation {
     totalAPIDuration: 0,
     totalDecodeDuration: 0,
     totalTtftDuration: 0,
+    totalTtftCount: 0,
+    lastTtftDuration: null,
     totalDuration: 0,
     totalLinesAdded: 0,
     totalLinesRemoved: 0,
@@ -1023,11 +1083,13 @@ export class AntigravityConversation {
   private readonly onAvailableCommands?: (commands: AntigravitySlashCommand[]) => void
   private readonly onConfigOptionsUpdated?: (config: { modelId?: string; effortLevel?: string; permissionMode?: string; runtimeChanged: boolean }) => void
   private readonly onSessionTitleUpdated?: (title: string) => void
+  private readonly onTurnFinished?: (info: AntigravityTurnFinishedInfo) => void
   private readonly antigravityAppDataDir: string
   private lastProjectedPlanSignature?: string
   private lastSessionTitle?: string
   private pendingForkSeedContext?: string
   private readonly onForkSeedConsumed?: () => Promise<void> | void
+  private readonly isSideChat: boolean
   private readonly fileTracker?: AntigravityTurnFileTracker
 
   constructor(
@@ -1044,6 +1106,7 @@ export class AntigravityConversation {
     this.onAvailableCommands = options.onAvailableCommands
     this.onConfigOptionsUpdated = options.onConfigOptionsUpdated
     this.onSessionTitleUpdated = options.onSessionTitleUpdated
+    this.onTurnFinished = options.onTurnFinished
     this.antigravityAppDataDir = options.antigravityAppDataDir ?? resolveDefaultAppDataDir()
     this.subagentPollIntervalMs = Math.max(20, options.subagentPollIntervalMs ?? DEFAULT_SUBAGENT_POLL_INTERVAL_MS)
     this.subagentWaitFlushMs = Math.max(0, options.subagentWaitFlushMs ?? DEFAULT_SUBAGENT_WAIT_FLUSH_MS)
@@ -1053,6 +1116,7 @@ export class AntigravityConversation {
     this.executorErrorRetryDelayMs = Math.max(0, Math.trunc(options.executorErrorRetryDelayMs ?? DEFAULT_EXECUTOR_ERROR_RETRY_DELAY_MS))
     this.pendingForkSeedContext = options.pendingForkSeedContext?.trim() || undefined
     this.onForkSeedConsumed = options.onForkSeedConsumed
+    this.isSideChat = options.isSideChat === true
     if (options.sessionId?.trim() && options.workDir?.trim()) {
       this.fileTracker = new AntigravityTurnFileTracker(options.sessionId.trim(), options.workDir.trim())
     }
@@ -1123,7 +1187,7 @@ export class AntigravityConversation {
     const step = acpObject(parsed)
     if (!step) return
     const stepType = typeof step.type === 'string' ? step.type.toUpperCase() : ''
-    if (stepType !== 'PLANNER_RESPONSE') return
+    if (stepType !== 'PLANNER_RESPONSE' && stepType !== 'CHECKPOINT') return
     const status = typeof step.status === 'string' ? step.status.toUpperCase() : ''
     if (status && status !== 'DONE' && status !== 'COMPLETED' && status !== 'SUCCESS') return
     const stepIndex = typeof step.step_index === 'number' && Number.isFinite(step.step_index)
@@ -1145,7 +1209,41 @@ export class AntigravityConversation {
     const stepCacheWrite = typeof step.cache_creation_tokens === 'number' && Number.isFinite(step.cache_creation_tokens) && step.cache_creation_tokens > 0
       ? step.cache_creation_tokens
       : 0
+    if (stepType === 'CHECKPOINT') {
+      const summaryChars = typeof step.content === 'string' ? step.content.trim().length : 0
+      const summaryTokens = stepOut > 0
+        ? stepOut
+        : summaryChars > 0
+          ? Math.ceil(summaryChars / 4)
+          : 0
+      const requestTotalTokens = stepIn + stepCache + stepCacheWrite + stepOut
+      const checkpoint: AntigravityTranscriptCheckpointInfo = {
+        ...(stepIndex !== undefined ? { stepIndex } : {}),
+        summaryTokens,
+        requestTotalTokens,
+        inputTokens: stepIn,
+        outputTokens: stepOut,
+        cacheReadInputTokens: stepCache,
+        cacheCreationInputTokens: stepCacheWrite,
+      }
+      turn.lastTranscriptCheckpoint = checkpoint
+      if (this.contextUsage && isCheckpointRequestUsage(this.contextUsage.used, checkpoint)) {
+        const nextUsed = this.estimatePostCompactContextTokens({
+          summaryTokens: checkpoint.summaryTokens,
+          preCompactTokens: Math.max(turn.preCompactTokens, this.contextUsage.used),
+          maxTokens: this.contextUsage.size,
+        })
+        if (nextUsed !== undefined) {
+          this.contextUsage = {
+            ...this.contextUsage,
+            used: nextUsed,
+          }
+        }
+      }
+      return
+    }
     if (stepIn === 0 && stepOut === 0 && stepCache === 0 && stepCacheWrite === 0) return
+    turn.lastTranscriptCheckpoint = undefined
     turn.liveTranscriptUsage.inputTokens += stepIn
     turn.liveTranscriptUsage.outputTokens += stepOut
     turn.liveTranscriptUsage.cacheReadTokens += stepCache
@@ -1232,7 +1330,7 @@ export class AntigravityConversation {
       ? (turn.apiDurationMs > 0
         ? turn.apiDurationMs
         : turn.modelPhaseStart !== undefined
-          ? Math.max(0, Date.now() - turn.modelPhaseStart)
+          ? Math.max(0, performance.now() - turn.modelPhaseStart)
           : 0)
       : 0
     return {
@@ -1240,9 +1338,11 @@ export class AntigravityConversation {
       outputTokens: this.cumulativeUsage.outputTokens + inFlightOutput,
       cacheReadTokens: this.cumulativeUsage.cacheReadTokens + inFlightCacheRead,
       cacheCreationTokens: this.cumulativeUsage.cacheCreationTokens + inFlightCacheCreation,
-      totalAPIDuration: this.cumulativeUsage.totalAPIDuration + inFlightApiDuration,
-      totalDecodeDuration: this.cumulativeUsage.totalDecodeDuration + (inFlightOutput > 0 ? turn.decodeDurationMs : 0),
-      totalTtftDuration: this.cumulativeUsage.totalTtftDuration + (inFlightOutput > 0 ? (turn.ttftMs ?? 0) : 0),
+      totalAPIDuration: Math.round(this.cumulativeUsage.totalAPIDuration + inFlightApiDuration),
+      totalDecodeDuration: Math.round(this.cumulativeUsage.totalDecodeDuration + (inFlightOutput > 0 ? turn.decodeDurationMs : 0)),
+      totalTtftDuration: Math.round(this.cumulativeUsage.totalTtftDuration + turn.ttftDurationMs),
+      totalTtftCount: this.cumulativeUsage.totalTtftCount + turn.ttftCount,
+      lastTtftDuration: turn.lastTtftMs !== undefined ? Math.round(turn.lastTtftMs) : this.cumulativeUsage.lastTtftDuration,
       totalDuration: this.cumulativeUsage.totalDuration + Math.max(0, Date.now() - turn.started),
       totalLinesAdded: this.cumulativeUsage.totalLinesAdded,
       totalLinesRemoved: this.cumulativeUsage.totalLinesRemoved,
@@ -1263,35 +1363,7 @@ export class AntigravityConversation {
         const lastNewline = chunk.lastIndexOf('\n')
         if (lastNewline >= 0) chunk = chunk.slice(0, lastNewline)
       }
-      let firstUserChars: number | undefined
-      for (const rawLine of chunk.split(/\r?\n/)) {
-        const line = rawLine.trim()
-        if (!line) continue
-        let parsed: unknown
-        try {
-          parsed = JSON.parse(line)
-        } catch {
-          continue
-        }
-        const step = acpObject(parsed)
-        if (!step) continue
-        const stepType = typeof step.type === 'string' ? step.type.toUpperCase() : ''
-        const stepSource = typeof step.source === 'string' ? step.source.toUpperCase() : ''
-        if (firstUserChars === undefined && (stepType === 'USER_INPUT' || stepSource === 'USER_EXPLICIT')) {
-          firstUserChars = typeof step.content === 'string' ? step.content.length : 0
-          continue
-        }
-        if (stepType === 'PLANNER_RESPONSE') {
-          const stepIn = typeof step.input_tokens === 'number' && Number.isFinite(step.input_tokens) ? step.input_tokens : 0
-          const stepCache = typeof step.cache_read_tokens === 'number' && Number.isFinite(step.cache_read_tokens) ? step.cache_read_tokens : 0
-          const observedPromptTokens = stepIn + stepCache
-          if (observedPromptTokens > 0) {
-            const estimatedUserTokens = Math.ceil((firstUserChars ?? 0) / 3.5)
-            return Math.max(0, observedPromptTokens - estimatedUserTokens)
-          }
-        }
-      }
-      return undefined
+      return parseAntigravityFirstTurnBaseline(chunk)
     } catch {
       return undefined
     } finally {
@@ -1309,6 +1381,85 @@ export class AntigravityConversation {
     const fromDisk = this.readBaselineFromAntigravityTranscript()
     if (fromDisk !== undefined) {
       this.firstTurnBaselineTokens = fromDisk
+      this.baselineFromDisk = true
+    }
+  }
+
+  private estimatePostCompactContextTokens(options: {
+    summaryTokens: number
+    preCompactTokens: number
+    maxTokens?: number
+    fallbackBaseline?: number
+  }): number | undefined {
+    this.ensureFirstTurnBaselineFromDisk()
+    const maxTokens = options.maxTokens && options.maxTokens > 0
+      ? options.maxTokens
+      : this.contextUsage?.size && this.contextUsage.size > 0
+        ? this.contextUsage.size
+        : this.resolveDefaultContextWindow(this.contextUsage?.model)
+    let baseline = this.firstTurnBaselineTokens ?? options.fallbackBaseline ?? 0
+    if (
+      baseline > 0 &&
+      options.preCompactTokens > 0 &&
+      !this.baselineFromDisk &&
+      baseline >= options.preCompactTokens * 0.9 &&
+      maxTokens > 0 &&
+      baseline > maxTokens * 0.25
+    ) {
+      // Do not keep an unverified single-turn inflated in-memory baseline (e.g. an unmeasured
+      // media attachment or synthetic fixture jumping straight to a huge prompt) baked in.
+      baseline = 0
+    }
+    const estimated = baseline + options.summaryTokens
+    if (estimated > 0) {
+      return maxTokens > 0 ? Math.min(estimated, maxTokens) : estimated
+    }
+    return options.preCompactTokens > 0 ? 0 : undefined
+  }
+
+  private reconcilePostCompactContextUsage(turn: Turn, finalUsage: PromptUsageDetails): void {
+    const observedUsed = turn.lastUsageUpdateUsed
+    const preTokens = turn.preCompactTokens
+    const turnPromptTokens =
+      finalUsage.inputTokens + finalUsage.cacheReadTokens + finalUsage.cacheCreationTokens
+    const turnTotalTokens = finalUsage.totalTokens
+    const checkpoint = turn.lastTranscriptCheckpoint
+
+    // Real `agy acp` emits `usage_update` directly from the `CHECKPOINT` step's
+    // `ModelUsageStats` (the pre-compact summarization request total), or omits
+    // `usage_update` on fallback compactions. Detect those stale readings while
+    // preserving genuinely post-compact updates from follow-up replies or newer CLIs.
+    const observedMatchesSummaryRequest =
+      observedUsed !== undefined && (
+        (turnTotalTokens > 0 && (
+          observedUsed === turnTotalTokens ||
+          (turnPromptTokens > 0 && observedUsed === turnPromptTokens)
+        )) ||
+        (checkpoint !== undefined && isCheckpointRequestUsage(observedUsed, checkpoint))
+      )
+
+    const staleAfterCompact =
+      observedUsed === undefined ||
+      observedMatchesSummaryRequest ||
+      (!turn.hasOutput && preTokens > 0 && observedUsed >= preTokens)
+
+    if (!staleAfterCompact) return
+
+    const summaryTokens = finalUsage.responseOutputTokens > 0
+      ? finalUsage.responseOutputTokens
+      : (checkpoint?.summaryTokens ?? 0)
+    const nextUsed = this.estimatePostCompactContextTokens({
+      summaryTokens,
+      preCompactTokens: Math.max(preTokens, observedUsed ?? 0),
+      maxTokens: this.contextUsage?.size,
+    })
+    if (nextUsed === undefined) return
+    const nextSize = this.contextUsage?.size
+    this.hasLiveContextUpdate = true
+    this.contextUsage = {
+      used: nextUsed,
+      ...(nextSize !== undefined ? { size: nextSize } : {}),
+      ...(this.contextUsage?.model ? { model: this.contextUsage.model } : {}),
     }
   }
 
@@ -1332,7 +1483,7 @@ export class AntigravityConversation {
   }
 
   private ensureResumedContextUsageFromDisk(): void {
-    if (this.contextUsage !== undefined || this.resumedContextDiskChecked) return
+    if (this.resumedContextDiskChecked || this.hasLiveContextUpdate) return
     this.resumedContextDiskChecked = true
     const transcriptPath = this.resolveAntigravityTranscriptPath()
     if (!transcriptPath) return
@@ -1354,10 +1505,33 @@ export class AntigravityConversation {
       const summary = parseAntigravityTranscriptUsageSummary(slice.toString('utf8'), startOffset > 0)
       if (!summary) return
       const step = summary.latestStep
-      const used = step.inputTokens + step.cacheReadInputTokens + step.cacheCreationInputTokens + step.outputTokens
-      if (used > 0) {
+      const latestPlannerUsed = step.inputTokens + step.cacheReadInputTokens + step.cacheCreationInputTokens + step.outputTokens
+      if (summary.trailingCheckpoint) {
+        const existingUsed = this.contextUsage?.used
+        const needsReconcile =
+          existingUsed === undefined ||
+          isCheckpointRequestUsage(existingUsed, summary.trailingCheckpoint) ||
+          (latestPlannerUsed > 0 && existingUsed >= latestPlannerUsed)
+        if (needsReconcile) {
+          const postCompactUsed = this.estimatePostCompactContextTokens({
+            summaryTokens: summary.trailingCheckpoint.summaryTokens,
+            preCompactTokens: Math.max(existingUsed ?? 0, latestPlannerUsed),
+            maxTokens: this.contextUsage?.size,
+            fallbackBaseline: summary.firstTurnBaselineTokens,
+          })
+          if (postCompactUsed !== undefined) {
+            this.contextUsage = {
+              ...(this.contextUsage ?? {}),
+              used: postCompactUsed,
+              ...(step.model && !this.contextUsage?.model ? { model: step.model } : {}),
+            }
+          }
+        }
+        return
+      }
+      if (this.contextUsage === undefined && latestPlannerUsed > 0) {
         this.contextUsage = {
-          used,
+          used: latestPlannerUsed,
           ...(step.model ? { model: step.model } : {}),
         }
       }
@@ -1375,6 +1549,7 @@ export class AntigravityConversation {
   getContextUsageSnapshot(): Record<string, unknown> {
     this.ensureFirstTurnBaselineFromDisk()
     this.ensureResumedContextUsageFromDisk()
+    const liveUsage = this.resolveLiveUsageTotals()
     const used = this.contextUsage?.used ?? 0
     const maxTokens = this.contextUsage?.size && this.contextUsage.size > 0
       ? this.contextUsage.size
@@ -1429,7 +1604,6 @@ export class AntigravityConversation {
       ]
     }
 
-    const liveUsage = this.resolveLiveUsageTotals()
     return {
       categories,
       totalTokens: used,
@@ -1461,6 +1635,8 @@ export class AntigravityConversation {
       totalAPIDuration: totals.totalAPIDuration,
       totalDecodeDuration: totals.totalDecodeDuration,
       totalTtftDuration: totals.totalTtftDuration,
+      totalTtftCount: totals.totalTtftCount,
+      lastTtftDuration: totals.lastTtftDuration,
       totalDuration: totals.totalDuration,
       totalLinesAdded: totals.totalLinesAdded,
       totalLinesRemoved: totals.totalLinesRemoved,
@@ -1561,6 +1737,10 @@ export class AntigravityConversation {
       }
     }
     const compactCommand = parseManualCompactPrompt(userContent)
+    if (compactCommand) {
+      this.ensureFirstTurnBaselineFromDisk()
+      this.ensureResumedContextUsageFromDisk()
+    }
     const preCompactTokens = compactCommand ? (this.contextUsage?.used ?? 0) : 0
     const forkSeedContext = !compactCommand ? this.pendingForkSeedContext : undefined
     const wirePrompt = forkSeedContext
@@ -1601,6 +1781,7 @@ export class AntigravityConversation {
     this.sessionReferenceBridge?.resetTurnAbort()
     this.themeDiyBridge?.resetTurnAbort()
     this.clearTurnTimers(turn)
+    this.pauseModelPhase(turn)
     this.flushChunk(turn)
     turn.enrichableToolUses.clear()
     const user: Frame = {
@@ -1696,13 +1877,14 @@ export class AntigravityConversation {
         }
       }
       turn.permissions.delete(requestId)
+      const isSubagentPermission = Boolean(parseSubagentToolCallPrefix(pending.toolUseId))
       if (!pending.hasNativeToolCall) {
         this.projectToolState(turn, pending.toolUseId, {
           toolCallId: pending.toolUseId,
           status: allowed || Boolean(denyMessage?.trim()) ? 'completed' : 'failed',
         })
       }
-      this.maybeResumeModelPhase(turn)
+      this.maybeResumeModelPhase(turn, performance.now(), isSubagentPermission)
       this.maybeFinish(turn)
       return true
     }
@@ -1738,7 +1920,7 @@ export class AntigravityConversation {
       this.toolStartedAt.set(pending.toolUseId, Date.now())
     }
     turn.permissions.delete(requestId)
-    this.maybeResumeModelPhase(turn)
+    this.maybeResumeModelPhase(turn, performance.now(), Boolean(parseSubagentToolCallPrefix(pending.toolUseId)))
     this.maybeFinish(turn)
     return true
   }
@@ -2102,7 +2284,7 @@ export class AntigravityConversation {
     const turn: Turn = {
       entries: [], permissions: new Map(), pendingAskTools: new Map(), resolvedQuestions: new Map(),
       nextIndex: 0, started: Date.now(),
-      apiDurationMs: 0, decodeDurationMs: 0, isCompact: false, preCompactTokens: 0, hasOutput: false,
+      apiDurationMs: 0, decodeDurationMs: 0, ttftDurationMs: 0, ttftCount: 0, isCompact: false, preCompactTokens: 0, hasOutput: false,
       detached,
       promptSeq: 0,
       accumulatedUsage: createEmptyUsage(),
@@ -2146,7 +2328,7 @@ export class AntigravityConversation {
     return false
   }
 
-  private flushSubagentPhase(turn: Turn, now = Date.now()): void {
+  private flushSubagentPhase(turn: Turn, now = performance.now()): void {
     if (turn.subagentPhaseStart === undefined) return
     turn.subagentDurationMs += Math.max(0, now - turn.subagentPhaseStart)
     turn.subagentPhaseStart = undefined
@@ -2162,7 +2344,7 @@ export class AntigravityConversation {
     return false
   }
 
-  private startModelPhase(turn: Turn, now = Date.now()): void {
+  private startModelPhase(turn: Turn, now = performance.now()): void {
     // Keep modelPhase and subagentPhase strictly disjoint to avoid double-counting overlapping time.
     this.flushSubagentPhase(turn, now)
     if (turn.modelPhaseStart !== undefined) return
@@ -2171,7 +2353,7 @@ export class AntigravityConversation {
     turn.lastChunkAt = undefined
   }
 
-  private pauseModelPhase(turn: Turn, now = Date.now()): void {
+  private pauseModelPhase(turn: Turn, now = performance.now()): void {
     if (turn.modelPhaseStart === undefined) return
     turn.apiDurationMs += Math.max(0, now - turn.modelPhaseStart)
     if (turn.decodeStart !== undefined && turn.lastChunkAt !== undefined) {
@@ -2182,15 +2364,30 @@ export class AntigravityConversation {
     turn.lastChunkAt = undefined
   }
 
-  private recordModelChunk(turn: Turn, now = Date.now()): void {
+  private recordModelFirstResponse(turn: Turn, now = performance.now()): void {
+    if (turn.modelPhaseStart === undefined || turn.decodeStart !== undefined) return
+    turn.decodeStart = now
+    turn.lastChunkAt = now
+    const sampleMs = Math.max(0, now - turn.modelPhaseStart)
+    turn.ttftDurationMs += sampleMs
+    turn.ttftCount += 1
+    turn.lastTtftMs = sampleMs
+  }
+
+  private recordModelChunk(turn: Turn, now = performance.now()): void {
     turn.subagentWaitNotified = false
-    if (turn.modelPhaseStart === undefined) {
+    const hadModelPhase = turn.modelPhaseStart !== undefined
+    if (!hadModelPhase) {
       this.startModelPhase(turn, now)
     }
     if (turn.decodeStart === undefined) {
-      turn.decodeStart = now
-      if (turn.ttftMs === undefined) {
-        turn.ttftMs = Math.max(0, now - turn.modelPhaseStart!)
+      // Record TTFT for every timed model step (initial prompt and each post-tool resume),
+      // while refusing to fabricate a 0ms sample when no explicit phase start was observed
+      // (for example, after a subagent wake-up).
+      if (hadModelPhase) {
+        this.recordModelFirstResponse(turn, now)
+      } else {
+        turn.decodeStart = now
       }
     }
     turn.lastChunkAt = now
@@ -2306,7 +2503,7 @@ export class AntigravityConversation {
     this.stopSubagentPoller()
   }
 
-  private maybeFlushIdleChunkForSubagentWait(now = Date.now()): void {
+  private maybeFlushIdleChunkForSubagentWait(now = performance.now()): void {
     const turn = this.turn
     if (
       !turn
@@ -2518,7 +2715,7 @@ export class AntigravityConversation {
     }
   }
 
-  private maybeResumeModelPhase(turn: Turn, now = Date.now()): void {
+  private maybeResumeModelPhase(turn: Turn, now = performance.now(), fromSubagentTool = false): void {
     if (turn.cancelled || turn.finishing || turn.nativeEnd) return
     if (turn.permissions.size === 0 && (this.hasActiveSubagentTool() || (this.activeSubagents.size > 0 && turn.subagentWaitNotified))) {
       if (turn.modelPhaseStart === undefined && turn.subagentPhaseStart === undefined) {
@@ -2526,6 +2723,9 @@ export class AntigravityConversation {
       }
       return
     }
+    // A child subagent/swarm tool finishing does not mean the parent model resumed;
+    // starting parent modelPhaseStart here would fold subagent work into parent TTFT.
+    if (fromSubagentTool) return
     if (!this.hasActiveNonDaemonWork(turn)) {
       this.startModelPhase(turn, now)
     }
@@ -2804,7 +3004,7 @@ export class AntigravityConversation {
         }
       }
     } catch (cause) {
-      error = cause instanceof AntigravityError ? cause : new AntigravityError('ANTIGRAVITY_TURN_FAILED', 'Could not save the Antigravity conversation.')
+      error = this.normalizeTurnFailureError(cause, 'Could not save the Antigravity conversation.')
     } finally {
       if (seq === turn.promptSeq) {
         this.pauseModelPhase(turn)
@@ -2818,6 +3018,63 @@ export class AntigravityConversation {
     this.finishPromptQuestion(turn, result.stopReason === 'end_turn' && !turn.cancelled && !error)
     turn.nativeEnd = { result, error }
     this.maybeFinish(turn)
+  }
+
+  private formatAccountScopedErrorMessage(message: string): string {
+    const boundLabel = formatAntigravityAccountLabel(this.acp.account)
+    const hasTrackedAuth = typeof this.acp.authKey === 'string'
+    const liveAuth = hasTrackedAuth ? readLocalAntigravityAuthSnapshot() : undefined
+    const accountChanged = Boolean(
+      hasTrackedAuth &&
+      liveAuth &&
+      (liveAuth.authKey !== this.acp.authKey ||
+        (typeof this.acp.authEpoch === 'number' && this.acp.authEpoch !== getAntigravityAuthEpoch())),
+    )
+    const liveLabel = formatAntigravityAccountLabel(liveAuth?.account)
+    if (!boundLabel && !accountChanged) return message
+
+    const details: string[] = []
+    if (boundLabel && !message.includes(boundLabel)) {
+      details.push(`Account: ${boundLabel}`)
+    }
+    if (accountChanged) {
+      const actionHint = this.isSideChat
+        ? 'start a new chat to use the new account'
+        : 'retry to reconnect this session with the new account'
+      if (liveLabel && liveLabel !== boundLabel) {
+        details.push(`local Antigravity account switched to ${liveLabel}; ${actionHint}`)
+      } else if (liveAuth?.authKey === 'none') {
+        details.push('local Antigravity CLI signed out; sign in again and retry')
+      } else {
+        details.push(`local Antigravity account changed; ${actionHint}`)
+      }
+    }
+    return details.length > 0 ? `${message} (${details.join('; ')})` : message
+  }
+
+  private errorForExecutorWarning(warning: AntigravityExecutorWarning): AntigravityError {
+    const shouldTagAccount =
+      warning.errorType === 'rate_limit' ||
+      warning.errorType === 'billing_error' ||
+      warning.errorType === 'authentication_error' ||
+      warning.errorType === 'permission_error'
+    const message = shouldTagAccount
+      ? this.formatAccountScopedErrorMessage(warning.message)
+      : warning.message
+    return new AntigravityError('ANTIGRAVITY_TURN_FAILED', message)
+  }
+
+  private normalizeTurnFailureError(cause: unknown, fallbackMessage: string): AntigravityError {
+    if (cause instanceof AntigravityError) {
+      if (
+        cause.code === 'ANTIGRAVITY_TURN_FAILED' &&
+        /\b(?:quota|prepaid balance|prepaid wallet|UNAUTHENTICATED|PERMISSION_DENIED)\b/i.test(cause.message)
+      ) {
+        return new AntigravityError(cause.code, this.formatAccountScopedErrorMessage(cause.message))
+      }
+      return cause
+    }
+    return new AntigravityError('ANTIGRAVITY_TURN_FAILED', fallbackMessage)
   }
 
   private canRetryExecutorWarning(turn: Turn, warning: AntigravityExecutorWarning): boolean {
@@ -2884,7 +3141,7 @@ export class AntigravityConversation {
         const warning = pendingWarning
         pendingWarning = undefined
         if (!this.canRetryExecutorWarning(turn, warning)) {
-          error = new AntigravityError('ANTIGRAVITY_TURN_FAILED', warning.message)
+          error = this.errorForExecutorWarning(warning)
           break
         }
         turn.executorRetryAttempts += 1
@@ -2930,7 +3187,7 @@ export class AntigravityConversation {
       if (!warning) break
       turn.executorWarning = undefined
       if (!this.canRetryExecutorWarning(turn, warning)) {
-        error = new AntigravityError('ANTIGRAVITY_TURN_FAILED', warning.message)
+        error = this.errorForExecutorWarning(warning)
         break
       }
       addAccumulatedUsage(turn.accumulatedUsage, readPromptUsage(result.usage))
@@ -2953,7 +3210,7 @@ export class AntigravityConversation {
     turn.replyOpen = false
     turn.nativeEnd = {
       result: turn.nativeEnd?.result ?? {},
-      error: new AntigravityError('ANTIGRAVITY_TURN_FAILED', warning.message),
+      error: this.errorForExecutorWarning(warning),
     }
   }
 
@@ -2974,7 +3231,7 @@ export class AntigravityConversation {
       result = outcome.result
       error = outcome.error
     } catch (cause) {
-      error = cause instanceof AntigravityError ? cause : new AntigravityError('ANTIGRAVITY_TURN_FAILED', 'Could not save the Antigravity conversation.')
+      error = this.normalizeTurnFailureError(cause, 'Could not save the Antigravity conversation.')
     } finally {
       if (seq === turn.promptSeq) {
         this.pauseModelPhase(turn)
@@ -3109,16 +3366,17 @@ export class AntigravityConversation {
         // Best-effort metadata persistence; do not fail a completed turn.
       }
     }
+    this.pollLiveTurnTranscriptUsage(turn)
+    const finalUsage = readPromptUsageDetails(end.result.usage)
     if (turn.isCompact) {
       if (compactBoundaryEvent && !turn.cancelled && !error) {
+        this.reconcilePostCompactContextUsage(turn, finalUsage)
         this.emit(compactBoundaryEvent)
       } else {
         this.emit({ type: 'system', subtype: 'status', status: null })
       }
     }
     if (failed) this.emit({ type: 'assistant', error: failed.code, isApiErrorMessage: true, message: { content: [{ type: 'text', text: failed.message }] } })
-    this.pollLiveTurnTranscriptUsage(turn)
-    const finalUsage = readPromptUsage(end.result.usage)
     const inputTokens = turn.accumulatedUsage.inputTokens + finalUsage.inputTokens
     const outputTokens = turn.accumulatedUsage.outputTokens + finalUsage.outputTokens
     const cacheReadTokens = turn.accumulatedUsage.cacheReadTokens + finalUsage.cacheReadTokens
@@ -3138,12 +3396,13 @@ export class AntigravityConversation {
       turn.usedSubagent &&
       turn.subagentDurationMs > 0 &&
       outputTokens > turn.liveTranscriptUsage.outputTokens
-    const effectiveApiDurationMs = includesSubagentOutput
+    const effectiveApiDurationMs = Math.round(includesSubagentOutput
       ? turn.apiDurationMs + turn.subagentDurationMs
-      : turn.apiDurationMs
-    const effectiveDecodeDurationMs = includesSubagentOutput
+      : turn.apiDurationMs)
+    const effectiveDecodeDurationMs = Math.round(includesSubagentOutput
       ? turn.decodeDurationMs + turn.subagentDurationMs
-      : turn.decodeDurationMs
+      : turn.decodeDurationMs)
+    const turnTtftDurationMs = Math.round(turn.ttftDurationMs)
     const totalDurationMs = Math.max(0, Date.now() - turn.started)
     this.cumulativeUsage.inputTokens += inputTokens
     this.cumulativeUsage.outputTokens += outputTokens
@@ -3151,7 +3410,11 @@ export class AntigravityConversation {
     this.cumulativeUsage.cacheCreationTokens += cacheCreationTokens
     this.cumulativeUsage.totalAPIDuration += effectiveApiDurationMs
     this.cumulativeUsage.totalDecodeDuration += effectiveDecodeDurationMs
-    this.cumulativeUsage.totalTtftDuration += turn.ttftMs ?? 0
+    this.cumulativeUsage.totalTtftDuration += turnTtftDurationMs
+    this.cumulativeUsage.totalTtftCount += turn.ttftCount
+    if (turn.lastTtftMs !== undefined) {
+      this.cumulativeUsage.lastTtftDuration = Math.round(turn.lastTtftMs)
+    }
     this.cumulativeUsage.totalDuration += totalDurationMs
     this.emit({
       type: 'result', subtype: failed ? 'error' : 'success', is_error: Boolean(failed),
@@ -3159,7 +3422,7 @@ export class AntigravityConversation {
       duration_ms: totalDurationMs,
       duration_api_ms: effectiveApiDurationMs,
       ...(effectiveDecodeDurationMs > 0 ? { decode_ms: effectiveDecodeDurationMs } : {}),
-      ...(turn.ttftMs !== undefined ? { ttft_ms: turn.ttftMs } : {}),
+      ...(turn.ttftCount > 0 ? { ttft_ms: turnTtftDurationMs } : {}),
       usage: {
         input_tokens: inputTokens,
         output_tokens: outputTokens,
@@ -3168,6 +3431,17 @@ export class AntigravityConversation {
       },
     })
     if (turn.detached) this.emit({ type: 'system', subtype: 'session_state_changed', state: 'idle' })
+    try {
+      this.onTurnFinished?.({
+        cancelled: turn.cancelled,
+        failed: Boolean(failed),
+        isCompact: turn.isCompact,
+        hadOutput: turn.hasOutput,
+        permissionMode: this.acp.permissionMode,
+      })
+    } catch {
+      // Turn-completion listeners are best-effort and must not block turn resolution.
+    }
     turn.resolve()
   }
 
@@ -3281,8 +3555,27 @@ export class AntigravityConversation {
         if (record?.type !== 'tool_use' || record.id !== toolUseId) continue
         const existingInput = acpObject(record.input) ?? {}
         if (this.shouldEnrichToolUse(record.name, existingInput, projected)) {
+          const enrichedInput = { ...existingInput, ...projected.input }
           record.name = projected.name
-          record.input = { ...existingInput, ...projected.input }
+          record.input = enrichedInput
+          // Push the enriched tool_use to live WS clients as well so desktop/mobile
+          // show the real file path and diff immediately instead of waiting for history reconcile.
+          this.emit({
+            type: 'assistant',
+            uuid: typeof entry.uuid === 'string' ? entry.uuid : crypto.randomUUID(),
+            timestamp: typeof entry.timestamp === 'string' ? entry.timestamp : new Date().toISOString(),
+            message: {
+              id: `agy_tool_enrich_${toolUseId}`,
+              role: 'assistant',
+              model: this.acp.modelId ?? 'Antigravity',
+              content: [{
+                type: 'tool_use',
+                id: toolUseId,
+                name: projected.name,
+                input: enrichedInput,
+              }],
+            },
+          })
         }
         return
       }
@@ -3292,7 +3585,7 @@ export class AntigravityConversation {
     // the enriched diff without ever head-of-line blocking mid-turn persistence.
     const flushed = turn.enrichableToolUses.get(toolUseId)
     if (!flushed || !this.shouldEnrichToolUse(flushed.name, flushed.input, projected)) return
-    turn.entries.push({
+    const enrichedMessage = {
       type: 'assistant',
       uuid: flushed.uuid,
       timestamp: flushed.timestamp,
@@ -3307,14 +3600,20 @@ export class AntigravityConversation {
           input: { ...flushed.input, ...projected.input },
         }],
       },
-    })
+    }
+    turn.entries.push(enrichedMessage)
+    this.emit(enrichedMessage)
   }
 
   private toolCall(turn: Turn, tool: Frame, overrideName?: string, overrideInput?: Frame): ProjectedTool {
     const projected = this.projectTool(tool)
     const id = tool.toolCallId
     if (typeof id !== 'string' || this.tools.has(id)) return projected
-    turn.subagentWaitNotified = false
+    // Only root-level tool activity clears the parent's waiting_subagent marker;
+    // child `<childConvId>:<toolId>` activity belongs to the background subagent.
+    if (!parseSubagentToolCallPrefix(id)) {
+      turn.subagentWaitNotified = false
+    }
     if (tool.status === 'pending') {
       this.recordFileToolPath(projected, 'pending')
     }
@@ -3360,7 +3659,7 @@ export class AntigravityConversation {
         }
       }
       if (isSubagent && turn.permissions.size === 0 && turn.modelPhaseStart === undefined && turn.subagentPhaseStart === undefined) {
-        turn.subagentPhaseStart = Date.now()
+        turn.subagentPhaseStart = performance.now()
       }
       return
     }
@@ -3368,6 +3667,11 @@ export class AntigravityConversation {
     if (isSubagent && !this.hasActiveSubagentTool()) {
       this.flushSubagentPhase(turn)
     }
+    // Flush any active streamed text/thinking chunk BEFORE emitting an enriched
+    // tool_use (which carries a synthetic message.id): ws/handler.ts deletes
+    // `unidentifiedStreamScopes` whenever a message with an id arrives, so
+    // flushing first guarantees the chunk deduplicates against its live stream.
+    this.flushChunk(turn)
     if (tool.status === 'completed') {
       const completedProjection = this.projectTool(tool)
       this.enrichTurnToolUseEntry(turn, id, completedProjection)
@@ -3377,7 +3681,6 @@ export class AntigravityConversation {
     const startedAt = this.toolStartedAt.get(id)
     this.toolStartedAt.delete(id)
     const durationMs = typeof startedAt === 'number' ? Math.max(0, Date.now() - startedAt) : undefined
-    this.flushChunk(turn)
     const resolvedQuestion = turn.resolvedQuestions.get(id)
     if (resolvedQuestion) turn.resolvedQuestions.delete(id)
     const answer = turn.promptAnswer?.toolUseId === id ? turn.promptAnswer : undefined
@@ -3423,7 +3726,7 @@ export class AntigravityConversation {
     } else {
       this.scheduleIncrementalFlush(turn)
     }
-    this.maybeResumeModelPhase(turn)
+    this.maybeResumeModelPhase(turn, performance.now(), Boolean(parseSubagentToolCallPrefix(id)))
   }
 
   private receive(method: string, params: Frame, rpcId?: number | string): void {
@@ -3436,6 +3739,9 @@ export class AntigravityConversation {
         return
       }
       const turn = this.turn ?? this.beginTurn(true)
+      if (!parseSubagentToolCallPrefix(tool.toolCallId)) {
+        this.recordModelFirstResponse(turn)
+      }
       this.requestPermission(turn, tool, params.options, rpcId)
       this.maybeFinish(turn)
       return
@@ -3454,6 +3760,9 @@ export class AntigravityConversation {
       const rawToolCallId = typeof params.toolCallId === 'string' && params.toolCallId.trim()
         ? params.toolCallId.trim()
         : undefined
+      if (!parseSubagentToolCallPrefix(rawToolCallId)) {
+        this.recordModelFirstResponse(turn)
+      }
       const toolUseId = rawToolCallId ?? `elicitation_${String(rpcId)}`
       const heldTool = rawToolCallId ? turn.pendingAskTools.get(rawToolCallId) : undefined
       if (rawToolCallId) turn.pendingAskTools.delete(rawToolCallId)
@@ -3499,10 +3808,24 @@ export class AntigravityConversation {
     }
     if (update.sessionUpdate === 'current_mode_update') {
       const modeId = typeof update.currentModeId === 'string' ? update.currentModeId : undefined
-      const mapped = acpModeToCcHahaPermissionMode(modeId)
-      if (mapped && !this.acp.launchedWithBypassPermissions) {
-        this.acp.permissionMode = mapped
-        this.emit({ type: 'system', subtype: 'status', status: null, permissionMode: mapped })
+      const applied = typeof this.acp.applyObservedAcpMode === 'function'
+        ? this.acp.applyObservedAcpMode(modeId)
+        : (() => {
+            const mapped = acpModeToCcHahaPermissionMode(modeId)
+            if (!mapped || this.acp.launchedWithBypassPermissions) return undefined
+            if (this.acp.permissionMode === 'bypassPermissions' && mapped === 'default') return undefined
+            if (this.acp.permissionMode === mapped) return undefined
+            this.acp.permissionMode = mapped
+            return mapped
+          })()
+      if (applied) {
+        this.emit({ type: 'system', subtype: 'status', status: null, permissionMode: applied })
+        this.onConfigOptionsUpdated?.({
+          modelId: this.acp.modelId,
+          effortLevel: this.acp.effortLevel,
+          permissionMode: applied,
+          runtimeChanged: false,
+        })
       }
       return
     }
@@ -3512,10 +3835,26 @@ export class AntigravityConversation {
       const prevPermissionMode = this.acp.permissionMode
       this.acp.syncConfigOptionsFromResponse(update)
       const modeOpt = configOption(update, 'mode')
-      const mapped = acpModeToCcHahaPermissionMode(typeof modeOpt?.currentValue === 'string' ? modeOpt.currentValue : undefined)
-      if (mapped && !this.acp.launchedWithBypassPermissions) {
-        this.acp.permissionMode = mapped
-        this.emit({ type: 'system', subtype: 'status', status: null, permissionMode: mapped })
+      const rawModeId = typeof modeOpt?.currentValue === 'string' ? modeOpt.currentValue : undefined
+      let applied: string | undefined
+      if (typeof this.acp.applyObservedAcpMode === 'function') {
+        if (this.acp.permissionMode !== prevPermissionMode) {
+          applied = this.acp.permissionMode
+        }
+      } else {
+        const mapped = acpModeToCcHahaPermissionMode(rawModeId)
+        if (
+          mapped &&
+          !this.acp.launchedWithBypassPermissions &&
+          !(this.acp.permissionMode === 'bypassPermissions' && mapped === 'default') &&
+          this.acp.permissionMode !== mapped
+        ) {
+          this.acp.permissionMode = mapped
+          applied = mapped
+        }
+      }
+      if (applied) {
+        this.emit({ type: 'system', subtype: 'status', status: null, permissionMode: applied })
       }
       const runtimeChanged =
         this.acp.modelId !== prevModelId ||
@@ -3582,6 +3921,9 @@ export class AntigravityConversation {
         turn ??= this.beginTurn(true)
         if (!parseSubagentToolCallPrefix(update.toolCallId)) {
           this.noteLiveAgentActivity(turn)
+          if (acpObject(update.rawInput)?.IsDaemon !== true) {
+            this.recordModelFirstResponse(turn)
+          }
         }
         if (
           turn.nativeEnd
@@ -3641,6 +3983,7 @@ export class AntigravityConversation {
         if (signature === this.lastProjectedPlanSignature) break
         this.lastProjectedPlanSignature = signature
         turn ??= this.beginTurn(true)
+        this.recordModelFirstResponse(turn)
         const syntheticId = `acp_plan_${crypto.randomUUID()}`
         this.flushChunk(turn)
         this.assistant(turn, {
@@ -3667,9 +4010,23 @@ export class AntigravityConversation {
         const used = typeof update.used === 'number' && Number.isFinite(update.used) ? update.used : undefined
         const size = typeof update.size === 'number' && Number.isFinite(update.size) && update.size > 0 ? update.size : undefined
         if (used !== undefined || size !== undefined) {
+          this.hasLiveContextUpdate = true
+          if (turn && used !== undefined) {
+            turn.lastUsageUpdateUsed = used
+          }
           const nextSize = size ?? this.contextUsage?.size
+          const checkpointAdjustedUsed =
+            used !== undefined &&
+            turn?.lastTranscriptCheckpoint &&
+            isCheckpointRequestUsage(used, turn.lastTranscriptCheckpoint)
+              ? this.estimatePostCompactContextTokens({
+                  summaryTokens: turn.lastTranscriptCheckpoint.summaryTokens,
+                  preCompactTokens: Math.max(turn.preCompactTokens, used),
+                  maxTokens: nextSize,
+                })
+              : undefined
           this.contextUsage = {
-            used: used ?? this.contextUsage?.used ?? 0,
+            used: checkpointAdjustedUsed ?? used ?? this.contextUsage?.used ?? 0,
             ...(nextSize !== undefined ? { size: nextSize } : {}),
           }
         }
@@ -3722,6 +4079,19 @@ export class AntigravityConversation {
       if (allowOption) {
         this.toolCall(turn, mergedTool)
         this.replyPermission(rpcId, allowOption)
+        return
+      }
+    }
+
+    // In Turbo (bypassPermissions), auto-approve non-interactive tool permission requests
+    // (both main-agent and native swarm/teamwork subagent tool calls) with allow_once only,
+    // so session-scoped Turbo stays in-process without promoting into persistent allow_always rules.
+    if (!question && this.acp.permissionMode === 'bypassPermissions') {
+      const allowOnceOption = options.find(option => option.kind === 'allow_once')
+      if (allowOnceOption) {
+        const projected = this.toolCall(turn, mergedTool)
+        this.recordFileToolPath(projected, 'pending')
+        this.replyPermission(rpcId, allowOnceOption)
         return
       }
     }

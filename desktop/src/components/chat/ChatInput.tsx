@@ -38,7 +38,7 @@ import {
 import { sessionsApi } from '../../api/sessions'
 import { agentsApi } from '../../api/agents'
 import { PermissionModeSelector, type PermissionModeSelectorHandle } from '../controls/PermissionModeSelector'
-import { PERMISSION_MODE_LABEL_KEYS, useResolvedPermissionMode } from '../controls/permissionModeState'
+import { PERMISSION_MODE_LABEL_KEYS, usePendingPermissionMode, useResolvedPermissionMode } from '../controls/permissionModeState'
 import { ModelSelector, type ModelSelectorHandle } from '../controls/ModelSelector'
 import type { AttachmentRef } from '../../types/chat'
 import type { RuntimeSelection } from '../../types/runtime'
@@ -459,6 +459,28 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   const memberContextFull = memberInfo?.status === 'error' && memberHitContextLimit(memberInfo)
   const isActive = chatState !== 'idle'
   const resolvedPermissionMode = useResolvedPermissionMode(activeTabId ?? undefined)
+  const pendingPermissionMode = usePendingPermissionMode(activeTabId ?? undefined)
+  const permissionRiskRank: Record<string, number> = {
+    plan: 0,
+    default: 0,
+    acceptEdits: 1,
+    auto: 1,
+    bypassPermissions: 2,
+    dontAsk: 2,
+  }
+  const holdCurrentPermissionForDowngrade =
+    pendingPermissionMode?.status === 'applying' &&
+    isActive &&
+    (permissionRiskRank[pendingPermissionMode.target] ?? 0) < (permissionRiskRank[resolvedPermissionMode] ?? 0)
+  const displayPermissionMode =
+    pendingPermissionMode?.status === 'applying' && !holdCurrentPermissionForDowngrade
+      ? pendingPermissionMode.target
+      : resolvedPermissionMode
+  const formatPermissionLabel = (mode: typeof resolvedPermissionMode) => t(
+    isAntigravity && mode === 'bypassPermissions'
+      ? 'permMode.antigravity.label.bypassPermissions'
+      : PERMISSION_MODE_LABEL_KEYS[mode],
+  )
   const stopOffer = useSessionStopOffer(activeTabId)
   const workspaceState = getSessionWorkspaceState(activeSession)
   const isWorkspaceMissing = workspaceState !== 'available'
@@ -565,14 +587,13 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     [],
   )
   const promptOptimize = usePromptOptimize({
-    sessionId: !isMemberSession && !isAntigravity ? (activeTabId ?? null) : null,
-    disabled: composerDisabled || dictationLive || isAntigravity || (showLaunchControls && !launchReady),
+    sessionId: !isMemberSession ? (activeTabId ?? null) : null,
+    disabled: composerDisabled || dictationLive || (showLaunchControls && !launchReady),
     getDraft: getPromptOptimizeDraft,
     applyDraft: applyOptimizedDraft,
   })
   const canOptimizePrompt =
     !isMemberSession &&
-    !isAntigravity &&
     Boolean(activeTabId) &&
     !composerDisabled &&
     !dictationLive &&
@@ -1466,36 +1487,50 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
         setLaunchTransitioning(false)
       }
     }
-    if (showLaunchControls && activeLaunchWorkDir && resolvedLaunchBranch) {
-      let currentSessionBranch = gitInfo?.branch ?? null
+    if (showLaunchControls && activeLaunchWorkDir) {
+      let currentGitInfo = gitInfo
+      let currentSessionBranch = currentGitInfo?.branch ?? null
       const shouldVerifyLiveBranch =
+        Boolean(resolvedLaunchBranch) &&
         !launchUseWorktree && (
           (!launchBranchAutomatic && currentSessionBranch === resolvedLaunchBranch) ||
           (launchBranchAutomatic && currentSessionBranch !== resolvedLaunchBranch)
         )
-      if (shouldVerifyLiveBranch) {
+      if (!currentGitInfo || shouldVerifyLiveBranch) {
         setLaunchTransitioning(true)
         try {
           const latestGitInfo = await refreshGitInfo()
           if (latestGitInfo) {
+            currentGitInfo = latestGitInfo
             currentSessionBranch = latestGitInfo.branch
           }
         } finally {
           setLaunchTransitioning(false)
         }
       }
+      const pendingLaunch = currentGitInfo?.pendingLaunch ?? null
+      const pendingLaunchMismatch = pendingLaunch !== null && (
+        pendingLaunch.worktree !== launchUseWorktree ||
+        pendingLaunch.branch !== resolvedLaunchBranch
+      )
+      const pendingLaunchMatches = pendingLaunch !== null && !pendingLaunchMismatch
       const shouldReplaceForRepositoryLaunch =
-        launchUseWorktree ||
-        (currentSessionBranch ? resolvedLaunchBranch !== currentSessionBranch : true)
+        pendingLaunchMismatch || (
+          !pendingLaunchMatches &&
+          Boolean(resolvedLaunchBranch) && (
+            launchUseWorktree ||
+            (currentSessionBranch ? resolvedLaunchBranch !== currentSessionBranch : true)
+          )
+        )
       if (shouldReplaceForRepositoryLaunch) {
         setLaunchTransitioning(true)
         const placeholderSessionId = targetSessionId
         setPreparingTurn(placeholderSessionId, true)
         try {
-          const newSessionId = await replaceEmptySession(activeLaunchWorkDir, {
-            branch: resolvedLaunchBranch,
-            worktree: launchUseWorktree,
-          })
+          const replacementRepository = resolvedLaunchBranch
+            ? { branch: resolvedLaunchBranch, worktree: launchUseWorktree }
+            : undefined
+          const newSessionId = await replaceEmptySession(activeLaunchWorkDir, replacementRepository)
           if (!newSessionId) {
             setPreparingTurn(placeholderSessionId, false)
             return
@@ -1859,7 +1894,12 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
         key: 'permission',
         icon: <ShieldCheck size={16} strokeWidth={1.75} aria-hidden="true" />,
         label: t('permMode.executionPermissions'),
-        value: t(PERMISSION_MODE_LABEL_KEYS[resolvedPermissionMode]),
+        value: pendingPermissionMode?.status === 'deferred'
+          ? t('permMode.mobilePendingValue', {
+              current: formatPermissionLabel(resolvedPermissionMode),
+              next: formatPermissionLabel(pendingPermissionMode.target),
+            })
+          : formatPermissionLabel(displayPermissionMode),
         onSelect: () => openFromComposerSheet(() => permissionSelectorRef.current?.open()),
       },
       ...(activeTabId ? [
@@ -2509,7 +2549,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
                 />
               )}
               <VoiceInputButton dictation={dictation} blocked={composerDisabled} mobile={isMobileComposer} />
-              {!isMemberSession && !isAntigravity && activeTabId && (
+              {!isMemberSession && activeTabId && (
                 <PromptOptimizeButton
                   controller={promptOptimize}
                   canOptimize={canOptimizePrompt}

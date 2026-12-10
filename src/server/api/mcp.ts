@@ -2,6 +2,7 @@ import { dirname } from 'path'
 import {
   clearMcpClientConfig,
   clearServerTokensFromLocalStorage,
+  performMCPOAuthFlow,
 } from '../../services/mcp/auth.js'
 import {
   clearServerCache,
@@ -91,7 +92,7 @@ type McpMutationBody = {
 
 type McpSessionSyncDto = {
   applied: boolean
-  reason?: 'not_running' | 'different_project' | 'failed' | 'no_session' | 'lean_profile'
+  reason?: 'not_running' | 'different_project' | 'failed' | 'no_session' | 'lean_profile' | 'unsupported_runtime'
   error?: string
 }
 
@@ -104,6 +105,88 @@ type McpServerIdentity = {
 type McpSessionAction =
   | { subtype: 'mcp_reconnect'; serverName: string }
   | { subtype: 'mcp_toggle'; serverName: string; enabled: boolean; alreadyPersisted: true }
+
+export type McpAuthorizeStatusDto = {
+  status: 'idle' | 'pending' | 'authorizing' | 'awaiting-authorization' | 'authorized' | 'connected' | 'failed' | 'error'
+  authUrl?: string
+  error?: string
+  server?: McpServerDto
+}
+
+type McpAuthorizeEntry = {
+  status: McpAuthorizeStatusDto['status']
+  authUrl?: string
+  error?: string
+  server?: McpServerDto
+  controller?: AbortController
+  updatedAt: number
+}
+
+type McpOAuthRunner = (
+  serverName: string,
+  serverConfig: McpSSEServerConfig | McpHTTPServerConfig,
+  onAuthorizationUrl: (url: string) => void,
+  abortSignal?: AbortSignal,
+  options?: { skipBrowserOpen?: boolean },
+) => Promise<void>
+
+const AUTHORIZE_STATE_TTL_MS = 10 * 60_000
+const AUTHORIZE_FLOW_TIMEOUT_MS = 300_000
+const AUTHORIZE_INITIAL_WAIT_MS = 250
+const mcpAuthorizeStates = new Map<string, McpAuthorizeEntry>()
+let mcpOAuthRunner: McpOAuthRunner = performMCPOAuthFlow
+
+function validateOAuthAuthorizationUrl(candidate: string): string {
+  let parsed: URL
+  try {
+    parsed = new URL(candidate)
+  } catch {
+    throw new Error('Invalid OAuth authorization URL returned by server')
+  }
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+    throw new Error('Invalid OAuth authorization URL returned by server')
+  }
+  return parsed.toString()
+}
+
+export function __setMcpOAuthRunnerForTests(runner?: McpOAuthRunner): void {
+  mcpOAuthRunner = runner ?? performMCPOAuthFlow
+  for (const entry of mcpAuthorizeStates.values()) {
+    entry.controller?.abort()
+  }
+  mcpAuthorizeStates.clear()
+}
+
+function getAuthorizeStateKey(name: string): string {
+  return JSON.stringify([getProjectPathForConfig(getCwd()), name])
+}
+
+function pruneExpiredAuthorizeStates(): void {
+  const now = Date.now()
+  for (const [key, entry] of mcpAuthorizeStates.entries()) {
+    if (!entry.controller && now - entry.updatedAt > AUTHORIZE_STATE_TTL_MS) {
+      mcpAuthorizeStates.delete(key)
+    }
+  }
+}
+
+function toAuthorizeStatusDto(entry?: McpAuthorizeEntry): McpAuthorizeStatusDto {
+  if (!entry) return { status: 'idle' }
+  return {
+    status: entry.status,
+    ...(entry.authUrl ? { authUrl: entry.authUrl } : {}),
+    ...(entry.error ? { error: entry.error } : {}),
+    ...(entry.server ? { server: entry.server } : {}),
+  }
+}
+
+function sanitizeOAuthError(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error)
+  if (!message || /bearer|token|secret|password|authorization/i.test(message)) {
+    return 'OAuth authorization failed. Verify the server OAuth settings and try again.'
+  }
+  return message.slice(0, 300)
+}
 
 const EDITABLE_SCOPES = new Set<ConfigScope>(['local', 'project', 'user'])
 
@@ -137,6 +220,9 @@ async function syncMcpActionToSession(
   if (!conversationService.hasSession(sessionId)) {
     return { applied: false, reason: 'not_running' }
   }
+  if (conversationService.isAntigravitySession?.(sessionId)) {
+    return { applied: false, reason: 'unsupported_runtime' }
+  }
 
   const sessionCwd = conversationService.getSessionWorkDir(sessionId)
   if (!sessionCwd || normalizePathForConfigKey(getProjectPathForConfig(sessionCwd)) !==
@@ -164,6 +250,9 @@ async function syncMcpActionToSession(
   if (!conversationService.hasSession(sessionId)) {
     return { applied: false, reason: 'not_running' }
   }
+  if (conversationService.isAntigravitySession?.(sessionId)) {
+    return { applied: false, reason: 'unsupported_runtime' }
+  }
   if (launchInfo?.agentProfile === 'lean') return { applied: false, reason: 'lean_profile' }
 
   try {
@@ -178,6 +267,14 @@ async function syncMcpActionToSession(
     // That cancellation must not mask a successful sync in another session.
     if (!conversationService.hasSession(sessionId)) {
       return { applied: false, reason: 'not_running' }
+    }
+    if (
+      error &&
+      typeof error === 'object' &&
+      'code' in error &&
+      (error as { code?: unknown }).code === 'ANTIGRAVITY_UNSUPPORTED'
+    ) {
+      return { applied: false, reason: 'unsupported_runtime' }
     }
     return {
       applied: false,
@@ -910,6 +1007,137 @@ async function reconnectServer(name: string, sessionId?: string): Promise<Respon
   })
 }
 
+async function startAuthorizeServer(name: string, sessionId?: string): Promise<Response> {
+  pruneExpiredAuthorizeStates()
+  const existing = await resolveServerForRuntimeAction(name)
+  if (!existing) {
+    throw ApiError.notFound(`MCP server not found: ${name}`)
+  }
+  if (existing.type !== 'http' && existing.type !== 'sse') {
+    throw ApiError.badRequest(`OAuth authorization is only supported for HTTP and SSE MCP servers (got "${existing.type ?? 'stdio'}")`)
+  }
+
+  const key = getAuthorizeStateKey(name)
+  const active = mcpAuthorizeStates.get(key)
+  if (
+    active &&
+    active.controller &&
+    (active.status === 'pending' || active.status === 'authorizing' || active.status === 'awaiting-authorization')
+  ) {
+    return Response.json(toAuthorizeStatusDto(active), { status: 202 })
+  }
+
+  const controller = new AbortController()
+  const entry: McpAuthorizeEntry = {
+    status: 'authorizing',
+    controller,
+    updatedAt: Date.now(),
+  }
+  mcpAuthorizeStates.set(key, entry)
+
+  const capturedCwd = getCwd()
+  const serverIdentity = getServerIdentity(name, existing)
+  let resolveInitialSignal!: () => void
+  const initialSignal = new Promise<void>((resolve) => {
+    resolveInitialSignal = resolve
+  })
+
+  const timeoutSignal = AbortSignal.timeout(AUTHORIZE_FLOW_TIMEOUT_MS)
+  const flowSignal = AbortSignal.any([controller.signal, timeoutSignal])
+
+  void (async () => {
+    try {
+      await mcpOAuthRunner(
+        name,
+        existing,
+        (authUrl) => {
+          if (mcpAuthorizeStates.get(key) !== entry) return
+          let validatedUrl: string
+          try {
+            validatedUrl = validateOAuthAuthorizationUrl(authUrl)
+          } catch (validationError) {
+            entry.controller = undefined
+            entry.authUrl = undefined
+            entry.status = 'failed'
+            entry.error = validationError instanceof Error ? validationError.message : 'Invalid OAuth authorization URL'
+            entry.updatedAt = Date.now()
+            controller.abort()
+            resolveInitialSignal()
+            return
+          }
+          entry.authUrl = validatedUrl
+          entry.status = 'awaiting-authorization'
+          entry.updatedAt = Date.now()
+          resolveInitialSignal()
+        },
+        flowSignal,
+        { skipBrowserOpen: true },
+      )
+      if (mcpAuthorizeStates.get(key) !== entry) return
+      entry.controller = undefined
+      entry.authUrl = undefined
+      await runWithCwdOverride(capturedCwd, async () => {
+        await clearServerCache(name, existing).catch(() => {})
+        await syncMcpActionToSessions(sessionId, serverIdentity, {
+          subtype: 'mcp_reconnect',
+          serverName: name,
+        }).catch(() => {})
+        const server = await serializeServerWithLiveStatus(name, existing).catch(() =>
+          serializeServerSnapshot(name, existing),
+        )
+        entry.server = server
+        entry.status = server.status === 'connected' ? 'connected' : 'authorized'
+        entry.updatedAt = Date.now()
+      })
+    } catch (error) {
+      if (mcpAuthorizeStates.get(key) !== entry) return
+      // Preserve a validation failure error already recorded by onAuthorizationUrl.
+      const alreadyFailed = entry.status === 'failed' && Boolean(entry.error)
+      entry.controller = undefined
+      entry.authUrl = undefined
+      entry.status = 'failed'
+      if (!alreadyFailed) {
+        entry.error = timeoutSignal.aborted
+          ? 'OAuth authorization timed out. Try again.'
+          : controller.signal.aborted
+            ? 'OAuth authorization was cancelled.'
+            : sanitizeOAuthError(error)
+      }
+      entry.updatedAt = Date.now()
+    } finally {
+      resolveInitialSignal()
+    }
+  })()
+
+  await Promise.race([
+    initialSignal,
+    new Promise<void>((resolve) => setTimeout(resolve, AUTHORIZE_INITIAL_WAIT_MS)),
+  ])
+
+  const statusCode = entry.status === 'connected' || entry.status === 'authorized' ? 200 : 202
+  return Response.json(toAuthorizeStatusDto(entry), { status: statusCode })
+}
+
+async function getAuthorizeServerStatus(name: string): Promise<Response> {
+  pruneExpiredAuthorizeStates()
+  const existing = await resolveServerForRuntimeAction(name)
+  if (!existing) {
+    throw ApiError.notFound(`MCP server not found: ${name}`)
+  }
+  const entry = mcpAuthorizeStates.get(getAuthorizeStateKey(name))
+  return Response.json(toAuthorizeStatusDto(entry))
+}
+
+async function cancelAuthorizeServer(name: string): Promise<Response> {
+  const key = getAuthorizeStateKey(name)
+  const entry = mcpAuthorizeStates.get(key)
+  // Delete BEFORE aborting so the rejected runner catch block sees
+  // `mcpAuthorizeStates.get(key) !== entry` and cannot clobber status back to 'failed'.
+  mcpAuthorizeStates.delete(key)
+  entry?.controller?.abort()
+  return Response.json({ status: 'idle' } satisfies McpAuthorizeStatusDto)
+}
+
 export async function handleMcpApi(
   req: Request,
   url: URL,
@@ -965,6 +1193,18 @@ export async function handleMcpApi(
 
       if (req.method === 'POST' && serverName && action === 'reconnect') {
         return reconnectServer(serverName, optionalString(body?.sessionId))
+      }
+
+      if (serverName && action === 'authorize') {
+        if (req.method === 'POST') {
+          return startAuthorizeServer(serverName, optionalString(body?.sessionId))
+        }
+        if (req.method === 'GET') {
+          return getAuthorizeServerStatus(serverName)
+        }
+        if (req.method === 'DELETE') {
+          return cancelAuthorizeServer(serverName)
+        }
       }
 
       throw new ApiError(405, `Method ${req.method} not allowed`, 'METHOD_NOT_ALLOWED')

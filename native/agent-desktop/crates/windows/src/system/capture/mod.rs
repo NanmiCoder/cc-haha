@@ -17,6 +17,8 @@ pub(crate) mod gdi_surface;
 #[cfg(target_os = "windows")]
 pub(crate) mod png_codec;
 #[cfg(target_os = "windows")]
+pub(crate) mod preview_stream;
+#[cfg(target_os = "windows")]
 pub(crate) mod screenshot;
 
 #[cfg(target_os = "windows")]

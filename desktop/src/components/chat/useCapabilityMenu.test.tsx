@@ -125,6 +125,26 @@ describe('useCapabilityMenu', () => {
     expect(composer.onClose).toHaveBeenCalled()
   })
 
+  it('closes the menu and shows an info toast instead of opening Market in Touch-H5', () => {
+    useTabStore.setState({ activeTabId: 'sess-current', tabs: [] })
+    useUIStore.setState({ pendingMarketTarget: null, toasts: [] })
+    document.documentElement.setAttribute('data-touch-h5', 'true')
+    try {
+      const { result, composer } = renderMenu()
+      act(() => result.current.onAction({ type: 'market', section: 'plugins', connectorId: 'github' }))
+      expect(useTabStore.getState().activeTabId).toBe('sess-current')
+      expect(useUIStore.getState().pendingMarketTarget).toBeNull()
+      expect(composer.onClose).toHaveBeenCalled()
+      expect(useUIStore.getState().toasts).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ type: 'info' }),
+        ]),
+      )
+    } finally {
+      document.documentElement.removeAttribute('data-touch-h5')
+    }
+  })
+
   it('reads the curated catalog once for every composer', async () => {
     const first = renderMenu()
     await waitFor(() => expect(skillChildKeys(first.result)).toContain('market-skill:excalidraw'))

@@ -221,6 +221,12 @@ export type WorkspaceOpenOptions = {
   /** Leave the current tab active — used by background/agent-driven opens. */
   background?: boolean
   /**
+   * Whether opening a side-dock tab should expand a currently hidden workspace
+   * panel into split layout. Defaults to true; Browser Use passes false when
+   * running silently behind the floating live preview PiP.
+   */
+  reveal?: boolean
+  /**
    * Identity of the task that asked. A request that names a task other than
    * the foreground one lands in that task's workspace and never steals focus.
    */

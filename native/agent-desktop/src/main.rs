@@ -8,6 +8,7 @@ mod command_host;
 mod command_policy;
 mod diagnostic;
 mod dispatch;
+mod preview_stream;
 mod visual_debug;
 
 /// Shared blanket-default `PlatformAdapter` test double, sourced once from
@@ -50,6 +51,9 @@ fn run_command() -> ExitCode {
         } else {
             ExitCode::FAILURE
         };
+    }
+    if preview_stream::is_preview_stream_process() {
+        return preview_stream::run();
     }
     #[cfg(target_os = "macos")]
     if let Some(exit_code) = run_permission_prompt_helper() {

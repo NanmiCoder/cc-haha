@@ -5,6 +5,7 @@ import type { ApiClient } from '../core/client'
 import {
   ANTIGRAVITY_LOGIN_GUIDANCE,
   ANTIGRAVITY_PROVIDER_ID,
+  antigravityAccountLabel,
   antigravityNeedsDiscovery,
   antigravitySourceDetail,
   canSetRuntimeEffort,
@@ -221,13 +222,15 @@ export function useRuntimeChoice({
   const canSetEffort = canSetRuntimeEffort(effectiveProviderId, defaultScope)
   const refreshingAntigravity =
     manualRefreshingAntigravity || autoDiscoveringAntigravity
-  async function refreshAntigravity() {
+  async function refreshAntigravity(options?: { force?: boolean }) {
     if (!client || !directory || refreshingAntigravity) return
     setAutoDiscoveredFor(request)
     setManualRefreshingAntigravity(true)
     setModelError(null)
     try {
-      const fresh = await discoverAntigravity(client)
+      const fresh = await discoverAntigravity(client, undefined, {
+        force: options?.force ?? true,
+      })
       setLoaded((current) =>
         current?.directory === directory
           ? { ...current, directory: withAntigravityStatus(directory, fresh) }
@@ -313,6 +316,9 @@ export function RuntimeChoiceView({
     !search || `${model.name} ${model.id} ${model.description ?? ''}`.toLocaleLowerCase().includes(search)
   )
   const isAntigravity = choice.providerId === ANTIGRAVITY_PROVIDER_ID
+  const antigravityAccount = isAntigravity
+    ? antigravityAccountLabel(choice.antigravity)
+    : null
   const antigravityNeedsLogin =
     isAntigravity &&
     (choice.source?.runtimeStatus === 'login_required' ||
@@ -329,13 +335,20 @@ export function RuntimeChoiceView({
         {activeStep === 'models' && !locked ? (
           <TextButton title="‹ 供应商" onPress={() => { setStep('providers'); setQuery('') }} />
         ) : null}
-        <Text numberOfLines={1} style={{ flex: 1, fontSize: 14, color: colors.ink2, paddingHorizontal: 4 }}>
-          {activeStep === 'providers'
-            ? '先选择供应商'
-            : locked
-              ? `${choice.source?.name ?? (isAntigravity ? 'Antigravity' : '当前引擎')}（已锁定引擎）`
-              : choice.source?.name ?? '供应商已不可用'}
-        </Text>
+        <View style={{ flex: 1, minWidth: 0, paddingHorizontal: 4 }}>
+          <Text numberOfLines={1} style={{ fontSize: 14, color: colors.ink2 }}>
+            {activeStep === 'providers'
+              ? '先选择供应商'
+              : locked
+                ? `${choice.source?.name ?? (isAntigravity ? 'Antigravity' : '当前引擎')}（已锁定引擎）`
+                : choice.source?.name ?? '供应商已不可用'}
+          </Text>
+          {activeStep === 'models' && antigravityAccount ? (
+            <Text numberOfLines={1} style={{ fontSize: 12, lineHeight: 16, color: colors.ink3 }}>
+              {antigravityAccount}
+            </Text>
+          ) : null}
+        </View>
       </View>
       <SearchField
         value={query}
@@ -406,7 +419,7 @@ export function RuntimeChoiceView({
         <TextButton
           title={choice.refreshingAntigravity ? '正在刷新…' : '刷新 Antigravity'}
           disabled={refreshDisabled}
-          onPress={() => { void choice.refreshAntigravity() }}
+          onPress={() => { void choice.refreshAntigravity({ force: true }) }}
         />
       ) : (
         <TextButton title="重新读取" disabled={busy || choice.loading} onPress={choice.reload} />

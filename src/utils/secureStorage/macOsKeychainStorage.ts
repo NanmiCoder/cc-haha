@@ -8,6 +8,7 @@ import {
   clearKeychainCache,
   getMacOsKeychainStorageServiceName,
   getUsername,
+  isMacOsKeychainAvailable,
   KEYCHAIN_CACHE_TTL_MS,
   keychainCacheState,
 } from './macOsKeychainHelpers.js'
@@ -209,12 +210,11 @@ let keychainLockedCache: boolean | undefined
  * Keychain lock state doesn't change during a CLI session.
  */
 export function isMacOsKeychainLocked(): boolean {
-  if (keychainLockedCache !== undefined) return keychainLockedCache
-  // Only check on macOS
-  if (process.platform !== 'darwin') {
-    keychainLockedCache = false
+  // Only check on macOS when a user keychain directory exists for this HOME
+  if (!isMacOsKeychainAvailable()) {
     return false
   }
+  if (keychainLockedCache !== undefined) return keychainLockedCache
 
   try {
     const result = execaSync('security', ['show-keychain-info'], {

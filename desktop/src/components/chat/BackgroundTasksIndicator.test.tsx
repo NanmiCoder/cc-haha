@@ -1,7 +1,7 @@
 import '@testing-library/jest-dom/vitest'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
-import { BackgroundTasksIndicator } from './BackgroundTasksIndicator'
+import { BackgroundTasksIndicator, RunningSubagentsIndicator } from './BackgroundTasksIndicator'
 import { useTabStore } from '@/stores/tabStore'
 import { useWorkspaceStore } from '@/stores/workspaceStore'
 import { useActivityPanelStore } from '@/stores/activityPanelStore'
@@ -11,7 +11,10 @@ vi.mock('@/i18n', () => ({
   useTranslation: () => (key: string, params?: Record<string, string | number>) => {
     if (key === 'chat.backgroundTasks.runningOne') return '1 task running'
     if (key === 'chat.backgroundTasks.runningMany') return `${params?.count} tasks running`
+    if (key === 'chat.subagents.runningOne') return '1 SubAgent running'
+    if (key === 'chat.subagents.runningMany') return `${params?.count} SubAgents running`
     if (key === 'session.activity.section.backgroundTasks') return 'Background Tasks'
+    if (key === 'session.activity.section.subagents') return 'SubAgents'
     return key
   },
 }))
@@ -42,7 +45,7 @@ describe('BackgroundTasksIndicator', () => {
     vi.useRealTimers()
   })
 
-  it('renders nothing when there are no running visible background tasks', () => {
+  it('renders nothing when there are only finished, internal, or SubAgent tasks', () => {
     const { container } = render(
       <BackgroundTasksIndicator
         sessionId={SESSION_ID}
@@ -50,6 +53,18 @@ describe('BackgroundTasksIndicator', () => {
           done: makeTask({ taskId: 'done', status: 'completed' }),
           dream: makeTask({ taskId: 'dream', taskType: 'dream' }),
           teammate: makeTask({ taskId: 'mate', taskType: 'in_process_teammate' }),
+          localAgent: makeTask({
+            taskId: 'agent-1',
+            taskType: 'local_agent',
+            toolUseId: 'tool-agent-1',
+            description: 'CC-Haha Codebase Researcher',
+          }),
+          remoteAgent: makeTask({
+            taskId: 'agent-2',
+            taskType: 'remote_agent',
+            toolUseId: 'tool-agent-2',
+            description: 'Remote reviewer',
+          }),
         }}
         messages={[]}
       />,
@@ -112,8 +127,7 @@ describe('BackgroundTasksIndicator', () => {
     })
   })
 
-  it('routes subagent and workflow running tasks to their respective surfaces', () => {
-    const onOpenAgentRun = vi.fn()
+  it('excludes running SubAgents from the Background Tasks popover while still routing workflows', () => {
     render(
       <BackgroundTasksIndicator
         sessionId={SESSION_ID}
@@ -133,23 +147,14 @@ describe('BackgroundTasksIndicator', () => {
           }),
         }}
         messages={[]}
-        onOpenAgentRun={onOpenAgentRun}
       />,
     )
 
     const trigger = screen.getByTestId('background-tasks-indicator')
-    expect(trigger).toHaveTextContent('2 tasks running')
+    expect(trigger).toHaveTextContent('1 task running')
 
     fireEvent.click(trigger)
-    fireEvent.click(screen.getByTestId('background-tasks-popover-item-agent-1'))
-    expect(onOpenAgentRun).toHaveBeenCalledWith({
-      sessionId: SESSION_ID,
-      taskId: 'agent-1',
-      toolUseId: 'tool-agent',
-      title: 'Explore repository',
-    })
-
-    fireEvent.click(trigger)
+    expect(screen.queryByTestId('background-tasks-popover-item-agent-1')).not.toBeInTheDocument()
     fireEvent.click(screen.getByTestId('background-tasks-popover-item-wf-1'))
     expect(useActivityPanelStore.getState().isOpen(SESSION_ID)).toBe(true)
   })
@@ -189,5 +194,164 @@ describe('BackgroundTasksIndicator', () => {
     // Keyboard focus without pointer interaction still opens the popover.
     fireEvent.focus(trigger)
     expect(screen.getByTestId('background-tasks-popover')).toBeInTheDocument()
+  })
+
+  it('opens the activity panel and adds touch target padding when clicking a shell task on mobile viewport', () => {
+    document.documentElement.setAttribute('data-touch-h5', 'true')
+    try {
+      render(
+        <BackgroundTasksIndicator
+          sessionId={SESSION_ID}
+          backgroundTasks={{
+            ci: makeTask({ taskId: 'ci-mobile', taskType: 'local_bash', description: 'Run mobile check' }),
+          }}
+          messages={[]}
+        />,
+      )
+
+      const trigger = screen.getByTestId('background-tasks-indicator')
+      expect(trigger).toHaveClass('min-h-9')
+
+      fireEvent.click(trigger)
+      fireEvent.click(screen.getByTestId('background-tasks-popover-item-ci-mobile'))
+
+      expect(useActivityPanelStore.getState().isOpen(SESSION_ID)).toBe(true)
+      expect(useWorkspaceStore.getState().getSession(SESSION_ID).tabs).toHaveLength(0)
+    } finally {
+      document.documentElement.removeAttribute('data-touch-h5')
+    }
+  })
+})
+
+describe('RunningSubagentsIndicator', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+    useWorkspaceStore.setState({ bySession: {} })
+    useTabStore.setState({ activeTabId: SESSION_ID })
+    useActivityPanelStore.getState().close(SESSION_ID)
+  })
+
+  afterEach(() => {
+    cleanup()
+    vi.useRealTimers()
+  })
+
+  it('renders nothing when no SubAgents are running', () => {
+    const { container } = render(
+      <RunningSubagentsIndicator
+        sessionId={SESSION_ID}
+        backgroundTasks={{
+          shell: makeTask({ taskId: 'ci-1', taskType: 'local_bash' }),
+          wf: makeTask({ taskId: 'wf-1', taskType: 'local_workflow' }),
+          doneAgent: makeTask({ taskId: 'agent-done', taskType: 'local_agent', status: 'completed' }),
+        }}
+        messages={[]}
+      />,
+    )
+    expect(container.firstChild).toBeNull()
+  })
+
+  it('uses SubAgents semantics and opens the SubAgent run on click', () => {
+    const onOpenAgentRun = vi.fn()
+    render(
+      <RunningSubagentsIndicator
+        sessionId={SESSION_ID}
+        backgroundTasks={{
+          shell: makeTask({ taskId: 'ci-1', taskType: 'local_bash', description: 'Watch CI' }),
+          agent1: makeTask({
+            taskId: 'agent-1',
+            taskType: 'local_agent',
+            toolUseId: 'tool-agent-1',
+            description: 'CC-Haha Codebase Researcher',
+            startedAt: 1000,
+          }),
+          agent2: makeTask({
+            taskId: 'agent-2',
+            taskType: 'remote_agent',
+            toolUseId: 'tool-agent-2',
+            description: 'Security Auditor',
+            startedAt: 2000,
+          }),
+        }}
+        messages={[]}
+        onOpenAgentRun={onOpenAgentRun}
+      />,
+    )
+
+    const trigger = screen.getByTestId('running-subagents-indicator')
+    expect(trigger).toHaveTextContent('2 SubAgents running')
+
+    fireEvent.mouseEnter(trigger)
+    const popover = screen.getByTestId('running-subagents-popover')
+    expect(popover).toHaveTextContent('SubAgents')
+    expect(popover).toHaveTextContent('CC-Haha Codebase Researcher')
+    expect(popover).toHaveTextContent('Security Auditor')
+    expect(screen.queryByTestId('running-subagents-popover-item-ci-1')).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByTestId('running-subagents-popover-item-agent-1'))
+    expect(screen.queryByTestId('running-subagents-popover')).not.toBeInTheDocument()
+    expect(onOpenAgentRun).toHaveBeenCalledWith({
+      sessionId: SESSION_ID,
+      taskId: 'agent-1',
+      toolUseId: 'tool-agent-1',
+      title: 'CC-Haha Codebase Researcher',
+    })
+  })
+
+  it('opens a subagent tab when onOpenAgentRun is omitted and falls back to Activity when toolUseId is missing', () => {
+    const openSubagentTab = vi.fn(() => 'subagent-tab-1')
+    const originalOpenSubagentTab = useTabStore.getState().openSubagentTab
+    useTabStore.setState({ openSubagentTab })
+    try {
+      const { rerender } = render(
+        <RunningSubagentsIndicator
+          sessionId={SESSION_ID}
+          backgroundTasks={{
+            agent1: makeTask({
+              taskId: 'agent-1',
+              taskType: 'local_agent',
+              toolUseId: 'tool-agent-1',
+              description: 'CC-Haha Codebase Researcher',
+            }),
+          }}
+          messages={[]}
+        />,
+      )
+
+      const trigger = screen.getByTestId('running-subagents-indicator')
+      expect(trigger).toHaveTextContent('1 SubAgent running')
+
+      fireEvent.click(trigger)
+      fireEvent.click(screen.getByTestId('running-subagents-popover-item-agent-1'))
+      expect(openSubagentTab).toHaveBeenCalledWith(
+        SESSION_ID,
+        'tool-agent-1',
+        'CC-Haha Codebase Researcher',
+        'agent-1',
+      )
+      expect(useActivityPanelStore.getState().isOpen('subagent-tab-1')).toBe(true)
+
+      useActivityPanelStore.getState().close()
+      rerender(
+        <RunningSubagentsIndicator
+          sessionId={SESSION_ID}
+          backgroundTasks={{
+            agentNoTool: makeTask({
+              taskId: 'agent-no-tool',
+              taskType: 'local_agent',
+              toolUseId: undefined,
+              description: 'Detached SubAgent',
+            }),
+          }}
+          messages={[]}
+        />,
+      )
+
+      fireEvent.click(screen.getByTestId('running-subagents-indicator'))
+      fireEvent.click(screen.getByTestId('running-subagents-popover-item-agent-no-tool'))
+      expect(useActivityPanelStore.getState().isOpen(SESSION_ID)).toBe(true)
+    } finally {
+      useTabStore.setState({ openSubagentTab: originalOpenSubagentTab })
+    }
   })
 })

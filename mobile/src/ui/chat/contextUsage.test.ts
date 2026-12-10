@@ -5,6 +5,7 @@ import {
   contextSummary,
   fetchContextInspection,
   formatCacheHit,
+  formatTtftMs,
   menuContextLine,
   parseContextInspection,
   parseSessionUsage,
@@ -76,7 +77,52 @@ describe('parseSessionUsage', () => {
         costDisplay: '$0.42',
       },
     })
-    expect(stats).toEqual({ tokensPerSecond: 50, cacheHitRate: 0.6, cost: '$0.42' })
+    expect(stats).toEqual({
+      tokensPerSecond: 50,
+      cacheHitRate: 0.6,
+      avgTtftMs: null,
+      lastTtftMs: null,
+      ttftCount: 0,
+      cost: '$0.42',
+    })
+  })
+  test('解析平均与最近首字延迟，且在 token 为 0 但已有实时首字延迟时不返回 null', () => {
+    expect(
+      parseSessionUsage({
+        usage: {
+          totalInputTokens: 100,
+          totalOutputTokens: 200,
+          totalTtftDuration: 2_400,
+          totalTtftCount: 3,
+          lastTtftDuration: 650,
+        },
+      })
+    ).toEqual({
+      tokensPerSecond: null,
+      cacheHitRate: 0,
+      avgTtftMs: 800,
+      lastTtftMs: 650,
+      ttftCount: 3,
+      cost: undefined,
+    })
+    expect(
+      parseSessionUsage({
+        usage: {
+          totalInputTokens: 0,
+          totalOutputTokens: 0,
+          totalTtftDuration: 420,
+          totalTtftCount: 1,
+          lastTtftDuration: 420,
+        },
+      })
+    ).toEqual({
+      tokensPerSecond: null,
+      cacheHitRate: null,
+      avgTtftMs: 420,
+      lastTtftMs: 420,
+      ttftCount: 1,
+      cost: undefined,
+    })
   })
   test('没有 API 时长不编速度；什么都没产生返回 null', () => {
     expect(parseSessionUsage({ usage: { totalInputTokens: 10, totalOutputTokens: 5 } })?.tokensPerSecond).toBeNull()
@@ -266,5 +312,18 @@ describe('formatCacheHit', () => {
     expect(formatCacheHit(0.6)).toBe('60%')
     expect(formatCacheHit(0)).toBe('0%')
     expect(formatCacheHit(Number.NaN)).toBe('0%')
+  })
+})
+
+describe('formatTtftMs', () => {
+  test('按毫秒、秒、分秒紧凑格式化并正确进位边界', () => {
+    expect(formatTtftMs(0)).toBe('0ms')
+    expect(formatTtftMs(380)).toBe('380ms')
+    expect(formatTtftMs(999.6)).toBe('1.0s')
+    expect(formatTtftMs(1_240)).toBe('1.2s')
+    expect(formatTtftMs(59_960)).toBe('1m0s')
+    expect(formatTtftMs(65_000)).toBe('1m5s')
+    expect(formatTtftMs(-1)).toBe('--')
+    expect(formatTtftMs(Number.NaN)).toBe('--')
   })
 })

@@ -27,6 +27,7 @@ import {
   CREDENTIALS_SERVICE_SUFFIX,
   getMacOsKeychainStorageServiceName,
   getUsername,
+  isMacOsKeychainAvailable,
   primeKeychainCacheFromPrefetch,
 } from './macOsKeychainHelpers.js'
 
@@ -67,7 +68,7 @@ function spawnSecurity(serviceName: string): Promise<SpawnResult> {
  * immediately after startMdmRawRead(). Non-darwin is a no-op.
  */
 export function startKeychainPrefetch(): void {
-  if (process.platform !== 'darwin' || prefetchPromise || isBareMode()) return
+  if (!isMacOsKeychainAvailable() || prefetchPromise || isBareMode()) return
 
   // Fire both subprocesses immediately (non-blocking). They run in parallel
   // with each other AND with main.tsx imports. The await in Promise.all

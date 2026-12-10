@@ -53,6 +53,15 @@ describe('handlePreviewLink', () => {
     },
   )
 
+  it.each(['~/../outside.html', '~/docs/../../outside.html'])(
+    'does not route home-climbing HTML %s through path-based /local-file where WHATWG collapses ~', (filePath) => {
+      const deps = makeDeps()
+      expect(handlePreviewLink(filePath, deps)).toBe(true)
+      expect(deps.openBrowser).not.toHaveBeenCalled()
+      expect(deps.openSystemFile).toHaveBeenCalledWith(filePath)
+    },
+  )
+
   it('routes loopback urls to openBrowser with the url', () => {
     const deps = makeDeps()
     const handled = handlePreviewLink('http://localhost:5173/', deps)

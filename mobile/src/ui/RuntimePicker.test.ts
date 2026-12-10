@@ -97,10 +97,16 @@ test('locked Antigravity view starts on models, hides provider back button, show
     mock.module(${JSON.stringify(import.meta.resolve('./theme'))}, () => ({ errorText: String }))
     const { RuntimeChoiceView } = require(${JSON.stringify(import.meta.resolve('./RuntimePicker'))})
     const { ANTIGRAVITY_LOGIN_GUIDANCE, ANTIGRAVITY_PROVIDER_ID, runtimeModelSelection } = require(${JSON.stringify(import.meta.resolve('../core/runtimeCatalog'))})
-    let refreshed = 0
+    let refreshCalls = []
     const choice = {
       locked: true,
-      antigravity: { id: ANTIGRAVITY_PROVIDER_ID, kind: 'acp', status: 'ready', models: [] },
+      antigravity: {
+        id: ANTIGRAVITY_PROVIDER_ID,
+        kind: 'acp',
+        status: 'ready',
+        account: { email: 'active@example.com' },
+        models: [],
+      },
       sources: [{ id: ANTIGRAVITY_PROVIDER_ID, name: 'Antigravity', auth: 'ready', kind: 'acp', runtimeStatus: 'ready' }],
       directory: { sources: [{ id: ANTIGRAVITY_PROVIDER_ID, name: 'Antigravity', auth: 'ready', kind: 'acp', runtimeStatus: 'ready' }] },
       providerId: ANTIGRAVITY_PROVIDER_ID,
@@ -111,7 +117,7 @@ test('locked Antigravity view starts on models, hides provider back button, show
       selectProvider() {},
       selectModel(id) { choice.modelId = id },
       selectConfig(model) { return runtimeModelSelection(choice.providerId, model, { effortLevel: 'high' }) },
-      refreshAntigravity() { refreshed++ },
+      refreshAntigravity(opts) { refreshCalls.push(opts) },
       reload() {},
     }
     let applied
@@ -123,13 +129,14 @@ test('locked Antigravity view starts on models, hides provider back button, show
       return out
     }
     let root = render()
-    // Locked starts directly on models and never renders the provider back button.
+    // Locked starts directly on models, shows active account, and never renders the provider back button.
+    assert.ok(JSON.stringify(root).includes('active@example.com'))
     assert.equal(findAll(root, n => n.type === 'SearchField')[0].props.placeholder, '搜索模型')
     assert.equal(findAll(root, n => n.type === 'TextButton' && n.props.title === '‹ 供应商').length, 0)
     const refreshBtn = findAll(root, n => n.type === 'TextButton' && n.props.title === '刷新 Antigravity')[0]
     assert.ok(refreshBtn)
     refreshBtn.props.onPress()
-    assert.equal(refreshed, 1)
+    assert.deepEqual(refreshCalls, [{ force: true }])
     const list = findAll(root, n => n.type === 'FlatList')[0]
     list.props.renderItem({ item: list.props.data[0] }).props.onPress()
     assert.deepEqual(applied, { providerId: ANTIGRAVITY_PROVIDER_ID, modelId: 'gemini-4-neon', effortLevel: 'high' })

@@ -1,12 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-const { branchMock, createMock, deleteMock, batchDeleteMock, listMock, projectHistoryMock, archiveMock, setPinnedMock, summaryMock, invalidateRecentProjectsCacheMock } = vi.hoisted(() => ({
+const { branchMock, createMock, deleteMock, batchDeleteMock, listMock, projectHistoryMock, recentHistoryMock, archiveMock, setPinnedMock, summaryMock, invalidateRecentProjectsCacheMock } = vi.hoisted(() => ({
   branchMock: vi.fn(),
   createMock: vi.fn(),
   deleteMock: vi.fn(),
   batchDeleteMock: vi.fn(),
   listMock: vi.fn(),
   projectHistoryMock: vi.fn(),
+  recentHistoryMock: vi.fn(),
   archiveMock: vi.fn(),
   setPinnedMock: vi.fn(),
   summaryMock: vi.fn(),
@@ -19,6 +20,7 @@ vi.mock('../api/sessions', () => ({
     create: createMock,
     list: listMock,
     listProjectHistory: projectHistoryMock,
+    listRecentHistory: recentHistoryMock,
     delete: deleteMock,
     batchDelete: batchDeleteMock,
     rename: vi.fn(),
@@ -96,11 +98,13 @@ describe('sessionStore', () => {
     batchDeleteMock.mockReset()
     listMock.mockReset()
     projectHistoryMock.mockReset()
+    recentHistoryMock.mockReset()
     archiveMock.mockReset()
     setPinnedMock.mockReset()
     summaryMock.mockReset()
     invalidateRecentProjectsCacheMock.mockReset()
     localStorage.removeItem('cc-haha-sidebar-pinned-sessions')
+    useSessionStore.getState().releaseRecentHistory()
     useSessionStore.getState().setPinnedSessionIds([])
     useSessionStore.setState({
       ...initialState,
@@ -1818,5 +1822,140 @@ describe('sessionStore', () => {
     await useSessionStore.getState().loadMoreProjectSessions('/repo')
     expect(useSessionStore.getState().locallyCreatedEmptySessionIds.has('s-proj-nonempty')).toBe(false)
     expect(useSessionStore.getState().locallyCreatedEmptySessionIds.has('s-still-empty')).toBe(true)
+  })
+
+  it('retains open-tab sessions that age past the sidebar preview cap and releases them once closed', async () => {
+    const aged = makeSession('created-open', '2026-12-01T00:00:00.000Z', 'Created Open')
+    const newer = Array.from({ length: 6 }, (_, index) => (
+      makeSession(`newer-${index + 1}`, `2026-12-02T00:00:0${6 - index}.000Z`, `Newer ${index + 1}`)
+    ))
+    useSessionStore.setState({
+      sessions: [aged],
+      recentSessionIds: new Set([aged.id]),
+    })
+    useTabStore.setState({
+      tabs: [{ sessionId: aged.id, title: aged.title, type: 'session', status: 'idle' }],
+      activeTabId: aged.id,
+    })
+
+    listMock.mockResolvedValueOnce({ sessions: newer, total: 7 })
+    await useSessionStore.getState().fetchSessions()
+
+    expect(useSessionStore.getState().sessions.map((session) => session.id)).toContain(aged.id)
+    expect(useSessionStore.getState().historicalSessionIds.has(aged.id)).toBe(true)
+
+    // Closing the tab releases it on the next sidebar refresh.
+    useTabStore.setState({ tabs: [], activeTabId: null })
+    listMock.mockResolvedValueOnce({ sessions: newer, total: 7 })
+    await useSessionStore.getState().fetchSessions()
+
+    expect(useSessionStore.getState().sessions.map((session) => session.id)).not.toContain(aged.id)
+    expect(useSessionStore.getState().historicalSessionIds.has(aged.id)).toBe(false)
+  })
+
+  it('paginates global recentHistory, recovers from 409 expired cursors, refreshes page 1 head, and releases cleanly', async () => {
+    const page1 = [
+      makeSession('r-1', '2026-12-03T10:00:00.000Z', 'Recent 1'),
+      makeSession('r-2', '2026-12-03T09:00:00.000Z', 'Recent 2'),
+    ]
+    const page2 = [
+      makeSession('r-3', '2026-12-03T08:00:00.000Z', 'Recent 3'),
+      makeSession('r-4', '2026-12-03T07:00:00.000Z', 'Recent 4'),
+    ]
+    const page3 = [
+      makeSession('r-5', '2026-12-03T06:00:00.000Z', 'Recent 5'),
+    ]
+    const newerHead = [
+      makeSession('r-0', '2026-12-03T11:00:00.000Z', 'Recent 0'),
+      ...page1,
+    ]
+
+    recentHistoryMock.mockResolvedValueOnce({ sessions: page1, nextCursor: 'cursor-1' })
+    await useSessionStore.getState().loadMoreRecentSessions()
+    expect(recentHistoryMock).toHaveBeenCalledWith({ limit: 50 }, expect.objectContaining({ signal: expect.any(AbortSignal) }))
+    expect(useSessionStore.getState().recentHistory).toMatchObject({
+      initialized: true,
+      hasMore: true,
+      nextCursor: 'cursor-1',
+      loadedPages: 1,
+      isLoading: false,
+      error: null,
+    })
+    expect(useSessionStore.getState().sessions.map((session) => session.id)).toEqual(['r-1', 'r-2'])
+
+    // Page 2 succeeds normally.
+    recentHistoryMock.mockResolvedValueOnce({ sessions: page2, nextCursor: 'cursor-2' })
+    await useSessionStore.getState().loadMoreRecentSessions()
+    expect(useSessionStore.getState().recentHistory).toMatchObject({
+      initialized: true,
+      hasMore: true,
+      nextCursor: 'cursor-2',
+      loadedPages: 2,
+    })
+    expect(useSessionStore.getState().sessions.map((session) => session.id)).toEqual(['r-1', 'r-2', 'r-3', 'r-4'])
+
+    // Page 3 fails with 409 expired cursor AND its immediate resume request fails once:
+    // initialized stays true (so head refresh still works) and Retry resumes from r-4 rather than page 1.
+    recentHistoryMock
+      .mockRejectedValueOnce(new ApiError(409, { code: 'PROJECT_HISTORY_CURSOR_EXPIRED' }))
+      .mockRejectedValueOnce(new Error('transient network blip'))
+    await useSessionStore.getState().loadMoreRecentSessions()
+    expect(useSessionStore.getState().recentHistory).toMatchObject({
+      initialized: true,
+      hasMore: true,
+      nextCursor: null,
+      loadedPages: 2,
+      error: 'transient network blip',
+    })
+
+    recentHistoryMock.mockResolvedValueOnce({ sessions: page3, nextCursor: null })
+    await useSessionStore.getState().loadMoreRecentSessions()
+    expect(recentHistoryMock).toHaveBeenLastCalledWith(
+      { limit: 50, beforeModifiedAt: '2026-12-03T07:00:00.000Z', beforeId: 'r-4' },
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    )
+    expect(useSessionStore.getState().recentHistory).toMatchObject({
+      initialized: true,
+      hasMore: false,
+      nextCursor: null,
+      loadedPages: 3,
+      error: null,
+    })
+    expect(useSessionStore.getState().sessions.map((session) => session.id)).toEqual(['r-1', 'r-2', 'r-3', 'r-4', 'r-5'])
+
+    // Background fetchSessions refreshes page 1 head without discarding scrolled older pages.
+    listMock.mockResolvedValueOnce({ sessions: [newerHead[0]!], total: 6 })
+    recentHistoryMock.mockResolvedValueOnce({ sessions: newerHead, nextCursor: 'cursor-head' })
+    await useSessionStore.getState().fetchSessions()
+    expect(useSessionStore.getState().sessions.map((session) => session.id)).toEqual(['r-0', 'r-1', 'r-2', 'r-3', 'r-4', 'r-5'])
+    expect(useSessionStore.getState().recentSessionIds).toEqual(new Set(['r-0']))
+
+    // Releasing recentHistory keeps recentSessionIds and open tabs while pruning older global pages.
+    useTabStore.setState({
+      tabs: [{ sessionId: 'r-5', title: 'Recent 5', type: 'session', status: 'idle' }],
+      activeTabId: 'r-5',
+    })
+    useSessionStore.getState().releaseRecentHistory()
+    expect(useSessionStore.getState().recentHistory.initialized).toBe(false)
+    expect(useSessionStore.getState().sessions.map((session) => session.id)).toEqual(['r-0', 'r-5'])
+    expect(useSessionStore.getState().historicalSessionIds.has('r-5')).toBe(true)
+  })
+
+  it('excludes always-included liveSessionIds from recentProjectBoundaries so older running rows never skip history', async () => {
+    const regular1 = makeSession('reg-1', '2026-12-03T10:00:00.000Z', 'Reg 1')
+    const regular2 = makeSession('reg-2', '2026-12-03T09:00:00.000Z', 'Reg 2')
+    const olderLive = makeSession('old-live', '2026-09-01T00:00:00.000Z', 'Old Live')
+    listMock.mockResolvedValueOnce({
+      sessions: [regular1, regular2, olderLive],
+      liveSessionIds: [olderLive.id],
+      total: 10,
+    })
+
+    await useSessionStore.getState().fetchSessions()
+
+    expect(useSessionStore.getState().recentProjectBoundaries['/workspace/project']).toEqual({
+      beforeModifiedAt: regular2.modifiedAt,
+      beforeId: regular2.id,
+    })
   })
 })

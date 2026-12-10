@@ -34,6 +34,16 @@ unsafe extern "system" {
 
 const MINIMIZED_ORIGIN_SENTINEL: i32 = -32_000;
 
+pub(crate) fn capture_window_bgra_raw(
+    handle: WindowHandle,
+) -> Result<(Vec<u8>, u32, u32), AdapterError> {
+    ensure_handle_alive(handle)?;
+    ensure_window_is_pumping(handle)?;
+    let (width, height) = window_capture_size(handle)?;
+    let pixels = print_window_bgra(handle, width, height)?;
+    Ok((pixels, width, height))
+}
+
 /// Captures `handle` into a PNG [`ImageBuffer`] using GDI `PrintWindow`.
 ///
 /// Requires the caller to have already verified window identity. Performs the

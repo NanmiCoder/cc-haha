@@ -53,6 +53,7 @@ const CONTAINERS: Record<string, Classification> = {
   authoritativeStoppedTaskIds: { kind: 'cleared' },
   backgroundTaskCleanupTimers: { kind: 'cleared' },
   deferredPermissionModes: { kind: 'cleared' },
+  permissionModeRequestSeq: { kind: 'cleared' },
   deferredRuntimeRestarts: { kind: 'cleared' },
   interruptedSessionChats: { kind: 'cleared' },
   lastResolvedStartupWorkDirs: { kind: 'cleared' },

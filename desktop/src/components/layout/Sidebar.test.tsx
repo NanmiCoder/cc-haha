@@ -32,6 +32,8 @@ const sessionsApiMock = vi.hoisted(() => ({
   create: vi.fn(),
   list: vi.fn(),
   listProjectHistory: vi.fn(),
+  listRecentHistory: vi.fn(),
+  getLiveStatus: vi.fn(),
   setPinned: vi.fn(),
   getFullHistory: vi.fn(),
   getGitInfo: vi.fn(),
@@ -76,7 +78,7 @@ vi.mock('../../i18n', () => ({
     const translations: Record<string, string> = {
       'sidebar.newSession': 'New Session',
       'sidebar.scheduled': 'Scheduled',
-      'sidebar.extensions': 'Extension Market',
+      'sidebar.extensions': 'Plugins',
       'sidebar.settings': 'Settings',
       'settings.tab.h5Access': 'Phone connection',
       'sidebar.searchPlaceholder': 'Search sessions',
@@ -146,6 +148,8 @@ vi.mock('../../i18n', () => ({
       'sidebar.taskGroup.last7Days': 'Previous 7 days',
       'sidebar.taskGroup.last30Days': 'Previous 30 days',
       'sidebar.taskGroup.earlier': 'Earlier',
+      'sidebar.archiveLoadMore': 'Load more',
+      'sidebar.projectHistoryFailed': 'Could not load earlier sessions.',
       'common.retry': 'Retry',
       'common.loading': 'Loading...',
       'common.cancel': 'Cancel',
@@ -273,6 +277,7 @@ vi.mock('./ProjectEditorModal', () => ({
 }))
 
 import { Sidebar } from './Sidebar'
+import { resetLiveSessionActivity } from '../../hooks/useLiveSessionActivity'
 import { browserHost } from '@/lib/desktopHost/browserHost'
 import { useChatStore } from '../../stores/chatStore'
 import { useSessionStore } from '../../stores/sessionStore'
@@ -287,6 +292,7 @@ import type { PerSessionState } from '../../stores/chatStore'
 import { closeTabsWithPolicy, getRunningSessionIds } from '@/stores/tabClose'
 import { useTeamPlanStore } from '@/stores/teamPlanStore'
 import { useTeamStore } from '@/stores/teamStore'
+import { useGitPrStatusStore } from '@/stores/gitPrStatusStore'
 import type { TeamMember, TeamWorkbenchTimeline } from '@/types/team'
 
 const PROJECT_ORDER_STORAGE_KEY = 'cc-haha-sidebar-project-order'
@@ -490,6 +496,8 @@ describe('Sidebar', () => {
     sessionsApiMock.create.mockReset()
     sessionsApiMock.list.mockReset()
     sessionsApiMock.listProjectHistory.mockReset()
+    sessionsApiMock.listRecentHistory.mockReset()
+    sessionsApiMock.getLiveStatus.mockReset()
     sessionsApiMock.setPinned.mockReset()
     sessionsApiMock.setPinned.mockImplementation(async (_sessionId: string, pinned: boolean) => ({
       success: true as const,
@@ -499,6 +507,9 @@ describe('Sidebar', () => {
     sessionsApiMock.getFullHistory.mockReset()
     sessionsApiMock.getFullHistory.mockResolvedValue({ messages: [], page: { historyComplete: true, contentTruncated: false, omittedOversizedEntries: 0 } })
     sessionsApiMock.listProjectHistory.mockResolvedValue({ sessions: [], nextCursor: null })
+    sessionsApiMock.listRecentHistory.mockResolvedValue({ sessions: [], nextCursor: null })
+    sessionsApiMock.getLiveStatus.mockResolvedValue({ sessions: [] })
+    resetLiveSessionActivity()
     sessionsApiMock.getGitInfo.mockReset()
     sessionsApiMock.getRecentProjects.mockReset()
     sessionsApiMock.createRepositoryBranch.mockReset()
@@ -534,6 +545,7 @@ describe('Sidebar', () => {
 
     useTabStore.setState({ tabs: [], activeTabId: null })
     useUIStore.setState({ newSessionDraft: null, activeSettingsTab: 'providers', pendingSettingsTab: null })
+    useSessionStore.getState().releaseRecentHistory()
     useSessionStore.getState().setPinnedSessionIds([])
     useSessionStore.setState({
       sessions: [],
@@ -2446,6 +2458,287 @@ describe('Sidebar', () => {
     expect(JSON.parse(window.localStorage.getItem(PROJECT_PINNED_STORAGE_KEY) ?? '[]')).toEqual(['/workspace/beta'])
   })
 
+  it('prepends newly pinned projects and keeps pinned order stable when sessions update', async () => {
+    const base = new Date('2026-05-15T10:00:00.000Z').getTime()
+    useSessionStore.setState({
+      sessions: [
+        makeSession('alpha-1', 'Alpha Session', '/workspace/alpha', new Date(base).toISOString()),
+        makeSession('beta-1', 'Beta Session', '/workspace/beta', new Date(base - 20_000).toISOString()),
+        makeSession('gamma-1', 'Gamma Session', '/workspace/gamma', new Date(base - 40_000).toISOString()),
+      ],
+    })
+
+    render(<Sidebar />)
+
+    expect(projectGroupNames().slice(0, 3)).toEqual(['alpha', 'beta', 'gamma'])
+
+    fireEvent.click(screen.getByRole('button', { name: 'Project actions for beta' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Pin Project' }))
+    await waitFor(() => {
+      expect(projectGroupNames().slice(0, 3)).toEqual(['beta', 'alpha', 'gamma'])
+    })
+
+    // Pinning gamma inserts it at the top of the pinned zone, matching pinned conversations.
+    fireEvent.click(screen.getByRole('button', { name: 'Project actions for gamma' }))
+    await waitFor(() => {
+      expect(screen.getByRole('menuitem', { name: 'Pin Project' })).toBeInTheDocument()
+    })
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Pin Project' }))
+    await waitFor(() => {
+      expect(projectGroupNames().slice(0, 3)).toEqual(['gamma', 'beta', 'alpha'])
+    })
+    expect(JSON.parse(window.localStorage.getItem(PROJECT_PINNED_STORAGE_KEY) ?? '[]')).toEqual([
+      '/workspace/gamma',
+      '/workspace/beta',
+    ])
+
+    // Regression: updating sessions inside beta or alpha must not swap pinned projects gamma and beta.
+    act(() => {
+      useSessionStore.setState({
+        sessions: [
+          makeSession('alpha-1', 'Alpha Session', '/workspace/alpha', new Date(base + 120_000).toISOString()),
+          makeSession('beta-1', 'Beta Session', '/workspace/beta', new Date(base + 60_000).toISOString()),
+          makeSession('gamma-1', 'Gamma Session', '/workspace/gamma', new Date(base - 40_000).toISOString()),
+        ],
+      })
+    })
+    expect(projectGroupNames().slice(0, 3)).toEqual(['gamma', 'beta', 'alpha'])
+
+    // Unpinning gamma returns it to the unpinned section ordered by timestamp while beta stays pinned.
+    fireEvent.click(screen.getByRole('button', { name: 'Project actions for gamma' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Unpin Project' }))
+    await waitFor(() => {
+      expect(projectGroupNames().slice(0, 3)).toEqual(['beta', 'alpha', 'gamma'])
+    })
+    expect(JSON.parse(window.localStorage.getItem(PROJECT_PINNED_STORAGE_KEY) ?? '[]')).toEqual(['/workspace/beta'])
+  })
+
+  it('keeps pinned project order locked across sort condition and organization changes', async () => {
+    window.localStorage.setItem(PROJECT_PINNED_STORAGE_KEY, JSON.stringify([
+      '/workspace/gamma',
+      '/workspace/beta',
+    ]))
+    useSessionStore.setState({
+      sessions: [
+        {
+          ...makeSession('alpha-1', 'Alpha Session', '/workspace/alpha', '2026-05-15T10:00:00.000Z'),
+          createdAt: '2026-05-15T08:00:00.000Z',
+        },
+        {
+          ...makeSession('beta-1', 'Beta Session', '/workspace/beta', '2026-05-15T12:00:00.000Z'),
+          createdAt: '2026-05-15T12:00:00.000Z',
+        },
+        {
+          ...makeSession('gamma-1', 'Gamma Session', '/workspace/gamma', '2026-05-15T09:00:00.000Z'),
+          createdAt: '2026-05-15T09:00:00.000Z',
+        },
+        {
+          ...makeSession('delta-1', 'Delta Session', '/workspace/delta', '2026-05-15T11:00:00.000Z'),
+          createdAt: '2026-05-15T11:00:00.000Z',
+        },
+      ],
+    })
+
+    const projectKeys = () => screen
+      .getAllByTestId(/^sidebar-project-group-/)
+      .map((group) => group.getAttribute('data-sidebar-project-key'))
+
+    render(<Sidebar />)
+    expect(projectKeys()).toEqual([
+      '/workspace/gamma',
+      '/workspace/beta',
+      '/workspace/delta',
+      '/workspace/alpha',
+    ])
+
+    // Changing sort condition resets projectOrder but keeps pinned order locked.
+    fireEvent.click(screen.getByRole('button', { name: 'Project menu' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Sort condition' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Created time' }))
+    await waitFor(() => {
+      expect(projectKeys()).toEqual([
+        '/workspace/gamma',
+        '/workspace/beta',
+        '/workspace/delta',
+        '/workspace/alpha',
+      ])
+    })
+
+    // Switching to "By project" sorts unpinned projects alphabetically while keeping pinned order locked.
+    fireEvent.click(screen.getByRole('button', { name: 'Project menu' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Organize sidebar' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'By project' }))
+    await waitFor(() => {
+      expect(projectKeys()).toEqual([
+        '/workspace/gamma',
+        '/workspace/beta',
+        '/workspace/alpha',
+        '/workspace/delta',
+      ])
+    })
+  })
+
+  it('reorders pinned projects by drag independently from unpinned projects and blocks cross-zone drops', async () => {
+    window.localStorage.setItem(PROJECT_PINNED_STORAGE_KEY, JSON.stringify([
+      '/workspace/gamma',
+      '/workspace/offline',
+      '/workspace/beta',
+    ]))
+    const base = new Date('2026-05-15T10:00:00.000Z').getTime()
+    useSessionStore.setState({
+      sessions: [
+        makeSession('alpha-1', 'Alpha Session', '/workspace/alpha', new Date(base).toISOString()),
+        makeSession('beta-1', 'Beta Session', '/workspace/beta', new Date(base - 10_000).toISOString()),
+        makeSession('gamma-1', 'Gamma Session', '/workspace/gamma', new Date(base - 20_000).toISOString()),
+        makeSession('delta-1', 'Delta Session', '/workspace/delta', new Date(base - 30_000).toISOString()),
+      ],
+    })
+
+    const projectKeys = () => screen
+      .getAllByTestId(/^sidebar-project-group-/)
+      .map((group) => group.getAttribute('data-sidebar-project-key'))
+    const mockGroupRect = (element: HTMLElement) => {
+      vi.spyOn(element, 'getBoundingClientRect').mockReturnValue({
+        top: 0,
+        bottom: 100,
+        left: 0,
+        right: 280,
+        width: 280,
+        height: 100,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      })
+    }
+    const dispatchDragEvent = (
+      element: HTMLElement,
+      type: 'dragover' | 'drop',
+      clientY: number,
+      dataTransfer: ReturnType<typeof makeDataTransfer>,
+    ) => {
+      const event = new Event(type, { bubbles: true, cancelable: true })
+      Object.assign(event, { clientY, dataTransfer })
+      fireEvent(element, event)
+      return event
+    }
+
+    render(<Sidebar />)
+    expect(projectKeys()).toEqual([
+      '/workspace/gamma',
+      '/workspace/beta',
+      '/workspace/alpha',
+      '/workspace/delta',
+    ])
+
+    const gammaGroup = screen.getByTestId('sidebar-project-group-workspace-gamma')
+    const alphaGroup = screen.getByTestId('sidebar-project-group-workspace-alpha')
+    mockGroupRect(gammaGroup)
+    mockGroupRect(alphaGroup)
+
+    // 1. Drag pinned beta before pinned gamma -> updates pinnedProjects while preserving unloaded /workspace/offline.
+    const pinnedDrag = makeDataTransfer()
+    fireEvent.dragStart(screen.getByRole('button', { name: 'Collapse beta' }), { dataTransfer: pinnedDrag })
+    dispatchDragEvent(gammaGroup, 'dragover', 10, pinnedDrag)
+    dispatchDragEvent(gammaGroup, 'drop', 10, pinnedDrag)
+
+    await waitFor(() => {
+      expect(projectKeys()).toEqual([
+        '/workspace/beta',
+        '/workspace/gamma',
+        '/workspace/alpha',
+        '/workspace/delta',
+      ])
+    })
+    expect(JSON.parse(window.localStorage.getItem(PROJECT_PINNED_STORAGE_KEY) ?? '[]')).toEqual([
+      '/workspace/beta',
+      '/workspace/gamma',
+      '/workspace/offline',
+    ])
+    expect(JSON.parse(window.localStorage.getItem(PROJECT_ORDER_STORAGE_KEY) ?? '[]')).toEqual([])
+
+    // 2. Dragging across the pinned/unpinned boundary is ignored in both directions.
+    desktopUiPreferencesApiMock.updateSidebarPreferences.mockClear()
+    const crossDragFromPinned = makeDataTransfer()
+    fireEvent.dragStart(screen.getByRole('button', { name: 'Collapse gamma' }), { dataTransfer: crossDragFromPinned })
+    const pinnedOverUnpinned = dispatchDragEvent(alphaGroup, 'dragover', 10, crossDragFromPinned)
+    expect(pinnedOverUnpinned.defaultPrevented).toBe(false)
+    dispatchDragEvent(alphaGroup, 'drop', 10, crossDragFromPinned)
+
+    const crossDragFromUnpinned = makeDataTransfer()
+    fireEvent.dragStart(screen.getByRole('button', { name: 'Collapse alpha' }), { dataTransfer: crossDragFromUnpinned })
+    const unpinnedOverPinned = dispatchDragEvent(gammaGroup, 'dragover', 10, crossDragFromUnpinned)
+    expect(unpinnedOverPinned.defaultPrevented).toBe(false)
+    dispatchDragEvent(gammaGroup, 'drop', 10, crossDragFromUnpinned)
+
+    expect(projectKeys()).toEqual([
+      '/workspace/beta',
+      '/workspace/gamma',
+      '/workspace/alpha',
+      '/workspace/delta',
+    ])
+    expect(desktopUiPreferencesApiMock.updateSidebarPreferences).not.toHaveBeenCalled()
+
+    // 3. Dragging unpinned delta before unpinned alpha updates only unpinned projectOrder.
+    const unpinnedDrag = makeDataTransfer()
+    fireEvent.dragStart(screen.getByRole('button', { name: 'Collapse delta' }), { dataTransfer: unpinnedDrag })
+    dispatchDragEvent(alphaGroup, 'dragover', 10, unpinnedDrag)
+    dispatchDragEvent(alphaGroup, 'drop', 10, unpinnedDrag)
+
+    await waitFor(() => {
+      expect(projectKeys()).toEqual([
+        '/workspace/beta',
+        '/workspace/gamma',
+        '/workspace/delta',
+        '/workspace/alpha',
+      ])
+    })
+    expect(JSON.parse(window.localStorage.getItem(PROJECT_ORDER_STORAGE_KEY) ?? '[]')).toEqual([
+      '/workspace/delta',
+      '/workspace/alpha',
+    ])
+    expect(JSON.parse(window.localStorage.getItem(PROJECT_PINNED_STORAGE_KEY) ?? '[]')).toEqual([
+      '/workspace/beta',
+      '/workspace/gamma',
+      '/workspace/offline',
+    ])
+
+    // 4. In "By project" mode, pinned projects remain draggable while unpinned projects stay alphabetical.
+    fireEvent.click(screen.getByRole('button', { name: 'Project menu' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Organize sidebar' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'By project' }))
+    await waitFor(() => {
+      expect(projectKeys()).toEqual([
+        '/workspace/beta',
+        '/workspace/gamma',
+        '/workspace/alpha',
+        '/workspace/delta',
+      ])
+    })
+    expect(screen.getByRole('button', { name: 'Collapse beta' })).toHaveAttribute('draggable', 'true')
+    expect(screen.getByRole('button', { name: 'Collapse alpha' })).toHaveAttribute('draggable', 'false')
+
+    const betaGroup = screen.getByTestId('sidebar-project-group-workspace-beta')
+    mockGroupRect(betaGroup)
+    const pinnedDragInProjectMode = makeDataTransfer()
+    fireEvent.dragStart(screen.getByRole('button', { name: 'Collapse gamma' }), { dataTransfer: pinnedDragInProjectMode })
+    dispatchDragEvent(betaGroup, 'dragover', 10, pinnedDragInProjectMode)
+    dispatchDragEvent(betaGroup, 'drop', 10, pinnedDragInProjectMode)
+
+    await waitFor(() => {
+      expect(projectKeys()).toEqual([
+        '/workspace/gamma',
+        '/workspace/beta',
+        '/workspace/alpha',
+        '/workspace/delta',
+      ])
+    })
+    expect(JSON.parse(window.localStorage.getItem(PROJECT_PINNED_STORAGE_KEY) ?? '[]')).toEqual([
+      '/workspace/gamma',
+      '/workspace/beta',
+      '/workspace/offline',
+    ])
+  })
+
   it('removes a project from the sidebar without deleting its sessions', async () => {
     const base = new Date('2026-05-15T10:00:00.000Z').getTime()
     useSessionStore.setState({
@@ -2832,7 +3125,9 @@ describe('Sidebar', () => {
 
     const runningRow = screen.getByRole('button', { name: /Running Worktree/ })
     expect(within(runningRow).getByLabelText('Session running')).toBeInTheDocument()
-    expect(within(runningRow).getByText('worktree')).toHaveClass('sr-only')
+    const runningWorktreeBadge = within(runningRow).getByTestId('sidebar-worktree-badge')
+    expect(runningWorktreeBadge).toHaveTextContent('worktree')
+    expect(within(runningWorktreeBadge).getByText('worktree')).not.toHaveClass('sr-only')
     expect(within(runningRow).getByText('5h ago')).toBeInTheDocument()
 
     const backgroundRunningRow = screen.getByRole('button', { name: /Background Running/ })
@@ -3018,16 +3313,15 @@ describe('Sidebar', () => {
 
     expect(screen.getByRole('button', { name: /First Session/ }).parentElement).toHaveClass('mb-px')
     expect(screen.getByRole('button', { name: /First Session/ })).toHaveClass('sidebar-session-row--selected')
-    // Both the batch selection and the open session use the V6C raised glass row;
-    // the active session also carries the 3px terracotta leading bar.
+    // Both the batch selection and the open session use the V6C raised glass row
+    // without any left accent bar.
     for (const name of [/First Session/, /Second Session/]) {
       expect(screen.getByRole('button', { name })).toHaveClass(
         'v6c-raised',
         'text-[var(--color-text-primary)]',
       )
+      expect(screen.getByRole('button', { name })).not.toHaveClass('v6c-active-bar')
     }
-    expect(screen.getByRole('button', { name: /Second Session/ })).toHaveClass('v6c-active-bar')
-    expect(screen.getByRole('button', { name: /First Session/ })).not.toHaveClass('v6c-active-bar')
     expect(screen.getByRole('button', { name: /Third Session/ })).not.toHaveClass('v6c-raised')
     expect(screen.getByRole('button', { name: /Third Session/ })).not.toHaveClass('v6c-active-bar')
     expect(screen.getByRole('button', { name: /Second Session/ })).toHaveClass('sidebar-session-row--active')
@@ -3217,20 +3511,22 @@ describe('Sidebar', () => {
     render(<Sidebar />)
 
     expect(within(screen.getByRole('button', { name: /Temp project/ })).queryByText('worktree')).not.toBeInTheDocument()
-    expect(within(screen.getByRole('button', { name: /Worktree run/ })).getByText('worktree')).toHaveClass('sr-only')
+    const worktreeBadge = within(screen.getByRole('button', { name: /Worktree run/ })).getByTestId('sidebar-worktree-badge')
+    expect(worktreeBadge).toHaveTextContent('worktree')
+    expect(within(worktreeBadge).getByText('worktree')).not.toHaveClass('sr-only')
   })
 
   it('keeps one unified extension market entry in desktop navigation', () => {
     render(<Sidebar />)
 
     expect(screen.queryByRole('button', { name: 'sidebar.connectors' })).not.toBeInTheDocument()
-    expect(screen.getAllByRole('button', { name: 'Extension Market' })).toHaveLength(1)
-    fireEvent.click(screen.getByRole('button', { name: 'Extension Market' }))
+    expect(screen.getAllByRole('button', { name: 'Plugins' })).toHaveLength(1)
+    fireEvent.click(screen.getByRole('button', { name: 'Plugins' }))
 
     expect(useTabStore.getState().activeTabId).toBe('__market__')
     expect(useTabStore.getState().tabs).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ sessionId: '__market__', title: 'Extension Market', type: 'market' }),
+        expect.objectContaining({ sessionId: '__market__', title: 'Plugins', type: 'market' }),
       ]),
     )
   })
@@ -3991,7 +4287,7 @@ describe('Sidebar', () => {
       // Top primary navigation sits below search/actions and above projects/sessions.
       const primaryNav = screen.getByTestId('sidebar-primary-nav')
       expect(within(primaryNav).getByRole('button', { name: 'Scheduled' })).toBeInTheDocument()
-      expect(within(primaryNav).getByRole('button', { name: 'Extension Market' })).toBeInTheDocument()
+      expect(within(primaryNav).getByRole('button', { name: 'Plugins' })).toBeInTheDocument()
       expect(within(primaryNav).queryByRole('button', { name: 'Settings' })).not.toBeInTheDocument()
 
       // ScrollArea with autohide and top/bottom edge fades.
@@ -4007,14 +4303,14 @@ describe('Sidebar', () => {
       const plainRow = screen.getByRole('button', { name: /Plain thread/ })
       expect(within(plainRow).queryByText('worktree')).not.toBeInTheDocument()
 
-      // Bottom dock stays focused on Settings (not crowded with Scheduled or Extension Market).
+      // Bottom dock stays focused on Settings (not crowded with Scheduled or Plugins).
       const dock = screen.getByTestId('sidebar-settings-dock')
       expect(within(dock).getByRole('button', { name: 'Settings' })).toBeInTheDocument()
       expect(within(dock).queryByRole('button', { name: 'Scheduled' })).not.toBeInTheDocument()
-      expect(within(dock).queryByRole('button', { name: 'Extension Market' })).not.toBeInTheDocument()
+      expect(within(dock).queryByRole('button', { name: 'Plugins' })).not.toBeInTheDocument()
     })
 
-    it('keeps Scheduled, Extension Market, and Phone connection in the top rail when collapsed and Settings in the bottom dock', () => {
+    it('keeps Scheduled, Plugins, and Phone connection in the top rail when collapsed and Settings in the bottom dock', () => {
       const previousHost = window.desktopHost
       window.desktopHost = { ...browserHost, kind: 'electron', isDesktop: true }
       useUIStore.setState({ sidebarOpen: false } as Partial<ReturnType<typeof useUIStore.getState>>)
@@ -4024,13 +4320,13 @@ describe('Sidebar', () => {
         const primaryNav = screen.getByTestId('sidebar-primary-nav')
         expect(within(primaryNav).getByRole('button', { name: 'Scheduled' })).toBeInTheDocument()
         expect(within(primaryNav).getByRole('button', { name: 'Phone connection' })).toBeInTheDocument()
-        expect(within(primaryNav).getByRole('button', { name: 'Extension Market' })).toBeInTheDocument()
+        expect(within(primaryNav).getByRole('button', { name: 'Plugins' })).toBeInTheDocument()
 
         const dock = screen.getByTestId('sidebar-settings-dock')
         expect(within(dock).getByRole('button', { name: 'Settings' })).toBeInTheDocument()
         expect(within(dock).queryByRole('button', { name: 'Scheduled' })).not.toBeInTheDocument()
         expect(within(dock).queryByRole('button', { name: 'Phone connection' })).not.toBeInTheDocument()
-        expect(within(dock).queryByRole('button', { name: 'Extension Market' })).not.toBeInTheDocument()
+        expect(within(dock).queryByRole('button', { name: 'Plugins' })).not.toBeInTheDocument()
         expect(screen.getByTestId('sidebar-server-switcher-trigger')).toBeInTheDocument()
       } finally {
         window.desktopHost = previousHost
@@ -4381,7 +4677,7 @@ describe('Sidebar', () => {
       }
     })
 
-    it('uses mutually exclusive padding and primary text color on a highlighted project row', async () => {
+    it('keeps symmetric padding and primary text color on a highlighted project row without a left accent bar', async () => {
       const at = new Date(Date.now() - 5 * 60_000).toISOString()
       useSessionStore.setState({
         sessions: [
@@ -4402,14 +4698,14 @@ describe('Sidebar', () => {
       fireEvent.click(screen.getByRole('option', { name: /alpha-repo/i }))
 
       const alphaHeader = await screen.findByRole('button', { name: 'Collapse alpha-repo' })
-      expect(alphaHeader).toHaveClass('v6c-raised', 'v6c-active-bar', 'pl-3', 'pr-2', 'text-[var(--color-text-primary)]')
-      expect(alphaHeader).not.toHaveClass('px-2')
+      expect(alphaHeader).toHaveClass('v6c-raised', 'px-2', 'text-[var(--color-text-primary)]')
+      expect(alphaHeader).not.toHaveClass('v6c-active-bar', 'pl-3')
       expect(within(alphaHeader).getByText('alpha-repo')).toHaveClass('text-[var(--color-text-primary)]')
       expect(within(alphaHeader).getByText('alpha-repo')).not.toHaveClass('text-[var(--color-text-secondary)]')
 
       const betaHeader = screen.getByRole('button', { name: 'Collapse beta-repo' })
       expect(betaHeader).toHaveClass('px-2')
-      expect(betaHeader).not.toHaveClass('pl-3', 'pr-2', 'v6c-active-bar')
+      expect(betaHeader).not.toHaveClass('v6c-raised', 'v6c-active-bar')
       expect(within(betaHeader).getByText('beta-repo')).toHaveClass('text-[var(--color-text-secondary)]')
     })
   })
@@ -4851,6 +5147,472 @@ describe('Sidebar', () => {
       fireEvent.click(within(pinnedSection).getByRole('button', { name: /New Pin/ }), { shiftKey: true })
 
       expect([...useSessionStore.getState().selectedSessionIds].sort()).toEqual(['new-pin', 'old-pin'])
+    })
+
+    it('appends Fix CI prompt without wiping existing draft and cancels pending hover popover on scroll', async () => {
+      const targetSession = makeSession('ci-sess', 'Fix CI task', '/workspace/alpha', '2026-05-15T10:00:00.000Z')
+      useSessionStore.setState({ sessions: [targetSession] })
+      useGitPrStatusStore.setState({
+        statusesBySessionId: {
+          'ci-sess': {
+            sessionId: 'ci-sess',
+            workDir: '/workspace/alpha',
+            isGitRepo: true,
+            branch: 'fix/ci-fail',
+            defaultBranch: 'main',
+            isDefaultBranch: false,
+            isDetachedHead: false,
+            headSha: 'abc123',
+            dirtyFiles: 0,
+            ahead: 0,
+            behind: 0,
+            mergedLocally: false,
+            repoFullName: 'NanmiCoder/cc-haha',
+            state: 'pr_ci_failed',
+            pr: {
+              number: 430,
+              url: 'https://github.com/NanmiCoder/cc-haha/pull/430',
+              title: 'fix: ci',
+              state: 'open',
+              isDraft: false,
+              baseBranch: 'main',
+              headBranch: 'fix/ci-fail',
+              headSha: 'abc123',
+              mergeable: 'MERGEABLE',
+              mergeStateStatus: 'UNSTABLE',
+              reviewDecision: 'APPROVED',
+              canMerge: false,
+              ciStatus: 'failing',
+              checks: [
+                { name: 'check:desktop', status: 'failing', detailsUrl: 'https://github.com/NanmiCoder/cc-haha/runs/1', workflow: 'CI' },
+              ],
+              checksSummary: { total: 1, passed: 0, failed: 1, pending: 0, failedNames: ['check:desktop'] },
+              mergedAt: null,
+            },
+            updatedAt: 1_000,
+            ghAvailable: true,
+          },
+        },
+      })
+
+      const prefillSpy = vi.spyOn(useChatStore.getState(), 'queueComposerPrefill')
+      try {
+        render(<Sidebar />)
+
+        // 1. Opening via keyboard/touch details trigger and clicking Fix CI must pass mode: 'append'.
+        const detailsTrigger = screen.getByTestId('sidebar-git-pr-details-trigger')
+        fireEvent.click(detailsTrigger)
+        const popover = screen.getByTestId('sidebar-git-pr-popover')
+        fireEvent.click(within(popover).getByRole('button', { name: 'sidebar.gitPr.fixCiAction' }))
+
+        expect(prefillSpy).toHaveBeenCalledWith(
+          'ci-sess',
+          expect.objectContaining({ mode: 'append', text: expect.any(String) }),
+          { restoreMissingSession: true },
+        )
+        expect(screen.queryByTestId('sidebar-git-pr-popover')).not.toBeInTheDocument()
+
+        // 2. Hovering the pill then scrolling within the 220ms hover delay cancels the pending popover.
+        vi.useFakeTimers()
+        try {
+          fireEvent.mouseEnter(screen.getByTestId('sidebar-git-pr-pill'))
+          fireEvent.scroll(screen.getByTestId('sidebar-session-scroll-area'))
+          act(() => {
+            vi.advanceTimersByTime(300)
+          })
+          expect(screen.queryByTestId('sidebar-git-pr-popover')).not.toBeInTheDocument()
+        } finally {
+          vi.useRealTimers()
+        }
+      } finally {
+        prefillSpy.mockRestore()
+        useGitPrStatusStore.getState().clearStatuses()
+      }
+    })
+
+    it('shows worktree badge and forwards worktree details to the Git/PR popover for clean worktree sessions', () => {
+      const worktreeDir = '/workspace/alpha/.claude/worktrees/desktop-main-65a5d856'
+      const worktreeSession = {
+        ...makeSession('wt-clean', 'Clean worktree task', '/workspace/alpha', '2026-05-15T10:00:00.000Z'),
+        workDir: worktreeDir,
+      }
+      useSessionStore.setState({ sessions: [worktreeSession] })
+      useGitPrStatusStore.setState({
+        statusesBySessionId: {
+          'wt-clean': {
+            sessionId: 'wt-clean',
+            workDir: worktreeDir,
+            isGitRepo: true,
+            branch: 'main',
+            defaultBranch: 'main',
+            isDefaultBranch: true,
+            isDetachedHead: false,
+            headSha: 'abc123',
+            dirtyFiles: 0,
+            ahead: 0,
+            behind: 0,
+            mergedLocally: false,
+            repoFullName: 'NanmiCoder/cc-haha',
+            state: 'default_clean',
+            pr: null,
+            updatedAt: 1_000,
+            ghAvailable: true,
+          },
+        },
+      })
+
+      try {
+        render(<Sidebar />)
+        expect(screen.getByTestId('sidebar-worktree-badge')).toHaveTextContent('worktree')
+        expect(screen.getByTestId('sidebar-git-pr-pill')).toHaveTextContent('main')
+
+        fireEvent.click(screen.getByTestId('sidebar-git-pr-details-trigger'))
+        const popover = screen.getByTestId('sidebar-git-pr-popover')
+        const worktreeRow = within(popover).getByTestId('sidebar-git-pr-popover-worktree')
+        expect(worktreeRow).toHaveTextContent('worktree')
+        expect(worktreeRow).toHaveTextContent('desktop-main-65a5d856')
+      } finally {
+        useGitPrStatusStore.getState().clearStatuses()
+      }
+    })
+
+    it('hoists shared main-workspace PR/CI status once beneath the project header and keeps worktree pills on their rows', () => {
+      const worktreeDir = '/workspace/alpha/.claude/worktrees/desktop-main-abc'
+      const sMainNewest = makeSession('main-1', 'Release v0.9.5', '/workspace/alpha', '2026-05-15T12:00:00.000Z')
+      const sMainOlder = makeSession('main-2', 'Computer Use window', '/workspace/alpha', '2026-05-15T11:00:00.000Z')
+      const sMainOldest = makeSession('main-3', 'ADB build task', '/workspace/alpha', '2026-05-15T10:00:00.000Z')
+      const sWorktree = {
+        ...makeSession('wt-1', 'Worktree task', '/workspace/alpha', '2026-05-15T09:00:00.000Z'),
+        workDir: worktreeDir,
+      }
+
+      const makeMainPrStatus = (sessionId: string, passed: number, updatedAt: number) => ({
+        sessionId,
+        workDir: '/workspace/alpha',
+        isGitRepo: true,
+        branch: 'release/v0.9.5',
+        defaultBranch: 'main',
+        isDefaultBranch: false,
+        isDetachedHead: false,
+        headSha: 'abc123',
+        dirtyFiles: 0,
+        ahead: 0,
+        behind: 0,
+        mergedLocally: false,
+        repoFullName: 'NanmiCoder/cc-haha',
+        state: 'pr_open_pending' as const,
+        pr: {
+          number: 2166,
+          url: 'https://github.com/NanmiCoder/cc-haha/pull/2166',
+          title: 'release: v0.9.5',
+          state: 'open' as const,
+          isDraft: false,
+          baseBranch: 'main',
+          headBranch: 'release/v0.9.5',
+          headSha: 'abc123',
+          mergeable: 'MERGEABLE' as const,
+          mergeStateStatus: 'BLOCKED',
+          reviewDecision: null,
+          canMerge: false,
+          ciStatus: 'pending' as const,
+          checks: [],
+          checksSummary: { total: 20, passed, failed: 0, pending: 20 - passed, failedNames: [] },
+          mergedAt: null,
+        },
+        updatedAt,
+        ghAvailable: true,
+      })
+
+      useSessionStore.setState({
+        sessions: [sMainNewest, sMainOlder, sMainOldest, sWorktree],
+        pinnedSessionIds: ['main-2'],
+      })
+      useGitPrStatusStore.setState({
+        statusesBySessionId: {
+          'main-1': makeMainPrStatus('main-1', 5, 2_000),
+          'main-2': makeMainPrStatus('main-2', 5, 2_000),
+          'main-3': makeMainPrStatus('main-3', 4, 1_000),
+          'wt-1': {
+            sessionId: 'wt-1',
+            workDir: worktreeDir,
+            isGitRepo: true,
+            branch: 'main',
+            defaultBranch: 'main',
+            isDefaultBranch: true,
+            isDetachedHead: false,
+            headSha: 'def456',
+            dirtyFiles: 0,
+            ahead: 0,
+            behind: 0,
+            mergedLocally: false,
+            repoFullName: 'NanmiCoder/cc-haha',
+            state: 'default_clean',
+            pr: null,
+            updatedAt: 2_000,
+            ghAvailable: true,
+          },
+        },
+      })
+
+      try {
+        render(<Sidebar />)
+
+        // Project header shows a single hoisted PR/CI bar using the freshest snapshot (5/20).
+        const projectBar = screen.getByTestId('sidebar-project-git-pr-bar')
+        expect(within(projectBar).getByTestId('sidebar-git-pr-pill')).toHaveTextContent('#2166')
+        expect(within(projectBar).getByTestId('sidebar-git-pr-secondary')).toHaveTextContent('sidebar.gitPr.ciRunning')
+
+        // None of the three non-worktree session rows (including the pinned one) repeat #2166.
+        for (const id of ['main-1', 'main-2', 'main-3']) {
+          const row = document.querySelector(`[data-sidebar-session-id="${id}"]`) as HTMLElement
+          expect(row).toBeTruthy()
+          expect(within(row).queryByTestId('sidebar-git-pr-pill')).not.toBeInTheDocument()
+        }
+
+        // The isolated worktree row still renders its own worktree badge and branch pill.
+        const wtRow = document.querySelector('[data-sidebar-session-id="wt-1"]') as HTMLElement
+        expect(within(wtRow).getByTestId('sidebar-worktree-badge')).toHaveTextContent('worktree')
+        expect(within(wtRow).getByTestId('sidebar-git-pr-pill')).toHaveTextContent('main')
+
+        // Project-level popover uses the project title and never offers per-session archive.
+        fireEvent.click(within(projectBar).getByTestId('sidebar-git-pr-pill'))
+        const popover = screen.getByTestId('sidebar-git-pr-popover')
+        expect(popover).toHaveTextContent('alpha')
+        expect(within(popover).queryByRole('button', { name: 'sidebar.archiveSession' })).not.toBeInTheDocument()
+
+        // Collapsing the project still keeps the project-level PR/CI bar visible.
+        const projectHeader = document.querySelector('[data-sidebar-project-header]') as HTMLElement
+        fireEvent.click(projectHeader)
+        expect(screen.getByTestId('sidebar-project-git-pr-bar')).toBeInTheDocument()
+        expect(document.querySelector('[data-sidebar-session-id="main-1"]')).toBeNull()
+      } finally {
+        useGitPrStatusStore.getState().clearStatuses()
+      }
+    })
+
+    it('deduplicates shared main-workspace PR/CI pills to a single row in Task View', () => {
+      const base = new Date()
+      base.setHours(12, 0, 0, 0)
+      const sNewest = makeSession('task-main-1', 'Release cut', '/workspace/alpha', new Date(base.getTime()).toISOString())
+      const sOlder = makeSession('task-main-2', 'Unrelated task', '/workspace/alpha', new Date(base.getTime() - 60_000).toISOString())
+      const worktreeDir = '/workspace/alpha/.claude/worktrees/desktop-main-xyz'
+      const sWorktree = {
+        ...makeSession('task-wt-1', 'Isolated worktree', '/workspace/alpha', new Date(base.getTime() - 120_000).toISOString()),
+        workDir: worktreeDir,
+      }
+
+      const sharedPr = {
+        number: 2166,
+        url: 'https://github.com/NanmiCoder/cc-haha/pull/2166',
+        title: 'release: v0.9.5',
+        state: 'open' as const,
+        isDraft: false,
+        baseBranch: 'main',
+        headBranch: 'release/v0.9.5',
+        headSha: 'abc123',
+        mergeable: 'MERGEABLE' as const,
+        mergeStateStatus: 'BLOCKED',
+        reviewDecision: null,
+        canMerge: false,
+        ciStatus: 'pending' as const,
+        checks: [],
+        checksSummary: { total: 20, passed: 5, failed: 0, pending: 15, failedNames: [] },
+        mergedAt: null,
+      }
+
+      useSessionStore.setState({
+        sessions: [sNewest, sOlder, sWorktree],
+        recentSessionIds: new Set(['task-main-1', 'task-main-2', 'task-wt-1']),
+      })
+      useGitPrStatusStore.setState({
+        statusesBySessionId: {
+          'task-main-1': {
+            sessionId: 'task-main-1',
+            workDir: '/workspace/alpha',
+            isGitRepo: true,
+            branch: 'release/v0.9.5',
+            defaultBranch: 'main',
+            isDefaultBranch: false,
+            isDetachedHead: false,
+            headSha: 'abc123',
+            dirtyFiles: 0,
+            ahead: 0,
+            behind: 0,
+            mergedLocally: false,
+            repoFullName: 'NanmiCoder/cc-haha',
+            state: 'pr_open_pending',
+            pr: sharedPr,
+            updatedAt: 2_000,
+            ghAvailable: true,
+          },
+          'task-main-2': {
+            sessionId: 'task-main-2',
+            workDir: '/workspace/alpha',
+            isGitRepo: true,
+            branch: 'release/v0.9.5',
+            defaultBranch: 'main',
+            isDefaultBranch: false,
+            isDetachedHead: false,
+            headSha: 'abc123',
+            dirtyFiles: 0,
+            ahead: 0,
+            behind: 0,
+            mergedLocally: false,
+            repoFullName: 'NanmiCoder/cc-haha',
+            state: 'pr_open_pending',
+            pr: sharedPr,
+            updatedAt: 1_000,
+            ghAvailable: true,
+          },
+          'task-wt-1': {
+            sessionId: 'task-wt-1',
+            workDir: worktreeDir,
+            isGitRepo: true,
+            branch: 'main',
+            defaultBranch: 'main',
+            isDefaultBranch: true,
+            isDetachedHead: false,
+            headSha: 'def456',
+            dirtyFiles: 0,
+            ahead: 0,
+            behind: 0,
+            mergedLocally: false,
+            repoFullName: 'NanmiCoder/cc-haha',
+            state: 'default_clean',
+            pr: null,
+            updatedAt: 2_000,
+            ghAvailable: true,
+          },
+        },
+      })
+
+      try {
+        render(<Sidebar />)
+        fireEvent.click(screen.getByRole('button', { name: 'Task view' }))
+
+        const newestRow = document.querySelector('[data-sidebar-session-id="task-main-1"]') as HTMLElement
+        const olderRow = document.querySelector('[data-sidebar-session-id="task-main-2"]') as HTMLElement
+        const wtRow = document.querySelector('[data-sidebar-session-id="task-wt-1"]') as HTMLElement
+
+        expect(within(newestRow).getByTestId('sidebar-git-pr-pill')).toHaveTextContent('#2166')
+        expect(within(olderRow).queryByTestId('sidebar-git-pr-pill')).not.toBeInTheDocument()
+        expect(within(wtRow).getByTestId('sidebar-git-pr-pill')).toHaveTextContent('main')
+      } finally {
+        useGitPrStatusStore.getState().clearStatuses()
+      }
+    })
+
+    it('loads paginated global recent history in Task View beyond the 6-per-project cap, supports retry and scroll pagination, and releases on exit', async () => {
+      const base = new Date()
+      base.setHours(12, 0, 0, 0)
+      const alphaSessions = Array.from({ length: 10 }, (_, index) => (
+        makeSession(
+          `alpha-${index + 1}`,
+          `Alpha Task ${index + 1}`,
+          '/workspace/alpha',
+          new Date(base.getTime() - index * 60_000).toISOString(),
+        )
+      ))
+
+      // Initial sidebar preview only carries the top 6 sessions for /workspace/alpha.
+      useSessionStore.setState({
+        sessions: alphaSessions.slice(0, 6),
+        recentSessionIds: new Set(alphaSessions.slice(0, 6).map((s) => s.id)),
+      })
+
+      // Entering Task View loads global recent history page 1 (items 1..8) with a cursor.
+      sessionsApiMock.listRecentHistory
+        .mockResolvedValueOnce({ sessions: alphaSessions.slice(0, 8), nextCursor: 'cursor-page-2' })
+        .mockRejectedValueOnce(new Error('temporary outage'))
+        .mockResolvedValueOnce({ sessions: alphaSessions.slice(8, 10), nextCursor: null })
+
+      render(<Sidebar />)
+      fireEvent.click(screen.getByRole('button', { name: 'Task view' }))
+
+      await waitFor(() => {
+        expect(screen.getByText('Alpha Task 8')).toBeInTheDocument()
+      })
+      expect(screen.getByTestId('sidebar-task-list-load-more')).toBeInTheDocument()
+
+      // Clicking Load more hits an error and renders an inline retry control.
+      fireEvent.click(screen.getByTestId('sidebar-task-list-load-more'))
+      await waitFor(() => {
+        expect(screen.getByTestId('sidebar-task-list-error')).toBeInTheDocument()
+      })
+      expect(screen.getByText('Could not load earlier sessions.')).toBeInTheDocument()
+
+      // Retrying succeeds and loads items 9..10 with no remaining cursor.
+      fireEvent.click(within(screen.getByTestId('sidebar-task-list-error')).getByRole('button', { name: 'Retry' }))
+      await waitFor(() => {
+        expect(screen.getByText('Alpha Task 10')).toBeInTheDocument()
+      })
+      expect(screen.queryByTestId('sidebar-task-list-load-more')).not.toBeInTheDocument()
+
+      // Switching back to Project View releases the extra global pages while keeping the top 6.
+      fireEvent.click(screen.getByRole('button', { name: 'Task view' }))
+      await waitFor(() => {
+        expect(useSessionStore.getState().recentHistory.initialized).toBe(false)
+      })
+      expect(useSessionStore.getState().sessions.map((s) => s.id)).toEqual(
+        alphaSessions.slice(0, 6).map((s) => s.id),
+      )
+    })
+
+    it('merges server live-status for unconnected sessions, respects connected socket authority, fetches missing live sessions, and reflects cliRunState/isPreparingTurn', async () => {
+      const now = new Date()
+      now.setHours(11, 0, 0, 0)
+      const iso = now.toISOString()
+      useSessionStore.setState({
+        sessions: [
+          makeSession('remote-running', 'Remote Running', '/workspace/alpha', iso),
+          makeSession('remote-waiting', 'Remote Waiting', '/workspace/alpha', iso),
+          makeSession('connected-idle', 'Connected Idle', '/workspace/alpha', iso),
+          makeSession('cli-running', 'CLI Running', '/workspace/alpha', iso),
+          makeSession('preparing-turn', 'Preparing Turn', '/workspace/alpha', iso),
+        ],
+      })
+      useChatStore.setState({
+        sessions: {
+          'connected-idle': makeChatSessionState({ connectionState: 'connected', chatState: 'idle' }),
+          'cli-running': makeChatSessionState({ connectionState: 'connected', chatState: 'idle', cliRunState: 'running' }),
+          'preparing-turn': makeChatSessionState({ connectionState: 'connected', chatState: 'idle', isPreparingTurn: true }),
+        },
+      })
+      sessionsApiMock.getLiveStatus.mockResolvedValue({
+        sessions: [
+          { id: 'remote-running', activityState: 'running' },
+          { id: 'remote-waiting', activityState: 'waiting' },
+          { id: 'connected-idle', activityState: 'running' },
+          { id: 'missing-live-session', activityState: 'running' },
+        ],
+      })
+
+      render(<Sidebar />)
+
+      // Unconnected live sessions and local cliRunState/isPreparingTurn show indicators;
+      // connected-idle trusts local idle socket over stale live-status poll.
+      await waitFor(() => {
+        const runningRow = screen.getByRole('button', { name: /Remote Running/ })
+        expect(within(runningRow).getByLabelText('Session running')).toBeInTheDocument()
+      })
+      expect(within(screen.getByRole('button', { name: /Remote Waiting/ })).getByLabelText('Waiting for your approval')).toBeInTheDocument()
+      expect(within(screen.getByRole('button', { name: /Connected Idle/ })).queryByLabelText('Session running')).not.toBeInTheDocument()
+      expect(within(screen.getByRole('button', { name: /CLI Running/ })).getByLabelText('Session running')).toBeInTheDocument()
+      expect(within(screen.getByRole('button', { name: /Preparing Turn/ })).getByLabelText('Session running')).toBeInTheDocument()
+
+      // Missing live session ID triggers an extra sidebar fetchSessions() beyond initial auto-refresh mount.
+      await waitFor(() => {
+        expect(fetchSessions).toHaveBeenCalledTimes(2)
+      })
+
+      // In Task View, unconnected waiting and running sessions both hoist into In progress.
+      fireEvent.click(screen.getByRole('button', { name: 'Task view' }))
+      const runningGroup = await screen.findByTestId('sidebar-task-group-running')
+      expect(within(runningGroup).getByText('Remote Running')).toBeInTheDocument()
+      expect(within(runningGroup).getByText('Remote Waiting')).toBeInTheDocument()
+      expect(within(runningGroup).getByText('CLI Running')).toBeInTheDocument()
+      expect(within(runningGroup).getByText('Preparing Turn')).toBeInTheDocument()
+      expect(within(runningGroup).queryByText('Connected Idle')).not.toBeInTheDocument()
     })
   })
 })

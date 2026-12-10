@@ -17,6 +17,9 @@ export type SessionUsageLike = {
   totalCacheCreationInputTokens: number
   totalDecodeDuration?: number
   totalAPIDuration?: number
+  totalTtftDuration?: number
+  totalTtftCount?: number
+  lastTtftDuration?: number | null
 }
 
 export type SessionUsageMetrics = {
@@ -35,10 +38,24 @@ export type SessionUsageMetrics = {
    * Decode-only spans exclude TTFT and read as a peak the user never felt.
    */
   tokensPerSecond: number | null
+  /**
+   * Mean time to first token in milliseconds across timed requests (`totalTtftDuration / totalTtftCount`).
+   * `null` when no request reported a first-token measurement (transcript-only restore,
+   * non-streaming fallback, or older runtime omitting `totalTtftCount`).
+   */
+  avgTtftMs: number | null
+  /** Most recent timed request's TTFT in milliseconds, or `null` when unreported. */
+  lastTtftMs: number | null
+  /** Number of timed requests included in `avgTtftMs`. */
+  ttftCount: number
 }
 
 function finite(value: number | undefined): number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0
+}
+
+function nonNegativeFinite(value: number | null | undefined): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null
 }
 
 /**
@@ -47,6 +64,9 @@ function finite(value: number | undefined): number {
  * `tokensPerSecond` divides output tokens by the time the API was actually running, including
  * prefill. A caller that only has a transcript (no API duration) gets `null` rather than a rate
  * computed against wall clock that includes `Bash`.
+ *
+ * `avgTtftMs` averages first-token wait across `totalTtftCount` measured requests so a long
+ * multi-step agent loop never presents a cumulative multi-request sum as one response's TTFT.
  */
 export function deriveSessionUsageMetrics(usage: SessionUsageLike): SessionUsageMetrics {
   const input = finite(usage.totalInputTokens)
@@ -54,6 +74,10 @@ export function deriveSessionUsageMetrics(usage: SessionUsageLike): SessionUsage
   const cacheRead = finite(usage.totalCacheReadInputTokens)
   const cacheWrite = finite(usage.totalCacheCreationInputTokens)
   const apiMs = finite(usage.totalAPIDuration)
+  const rawTtftCount = finite(usage.totalTtftCount)
+  const ttftCount = rawTtftCount > 0 ? Math.floor(rawTtftCount) : 0
+  const ttftTotalMs = nonNegativeFinite(usage.totalTtftDuration)
+  const lastTtftMs = nonNegativeFinite(usage.lastTtftDuration)
 
   const promptTokens = input + cacheRead + cacheWrite
   return {
@@ -62,6 +86,9 @@ export function deriveSessionUsageMetrics(usage: SessionUsageLike): SessionUsage
     cachedTokens: cacheRead,
     cacheHitRate: promptTokens > 0 ? cacheRead / promptTokens : null,
     tokensPerSecond: apiMs > 0 && output > 0 ? output / (apiMs / 1000) : null,
+    avgTtftMs: ttftCount > 0 && ttftTotalMs !== null ? ttftTotalMs / ttftCount : null,
+    lastTtftMs: ttftCount > 0 ? lastTtftMs : null,
+    ttftCount,
   }
 }
 
@@ -88,6 +115,24 @@ export function formatCacheHitRate(rate: number): string {
 export function formatTokensPerSecond(value: number): string {
   if (!Number.isFinite(value) || value <= 0) return '--'
   return value >= 10 ? `${Math.round(value)}` : `${value.toFixed(1)}`
+}
+
+/**
+ * Formats a time-to-first-token reading compactly for the context stat grid:
+ * `380ms` under a second, `1.2s` / `12.4s` under a minute, `1m5s` from there on.
+ * Boundary values promote cleanly so `999.6ms` never prints as `1000ms` and `59.96s` never prints
+ * as `60.0s`.
+ */
+export function formatTtftMs(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return '--'
+  const roundedMs = Math.round(ms)
+  if (roundedMs < 1_000) return `${roundedMs}ms`
+  const tenths = Math.round(roundedMs / 100)
+  if (tenths < 600) return `${(tenths / 10).toFixed(1)}s`
+  const totalSeconds = Math.round(roundedMs / 1_000)
+  const minutes = Math.floor(totalSeconds / 60)
+  const seconds = totalSeconds % 60
+  return `${minutes}m${seconds}s`
 }
 
 /** `1.2M`, `375K`, `812` — compact enough for a stat row, never a lie about magnitude. */

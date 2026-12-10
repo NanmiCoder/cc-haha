@@ -1,15 +1,17 @@
-import { useMemo, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import {
   ArrowLeft,
   Bot,
   Box,
   ChevronRight,
   Network,
+  SlidersHorizontal,
   SquareTerminal,
   Webhook,
   Zap,
   type LucideIcon,
 } from 'lucide-react'
+import { pluginsApi } from '../../api/plugins'
 import { usePluginStore } from '../../stores/pluginStore'
 import { useSessionStore } from '../../stores/sessionStore'
 import { useTranslation } from '../../i18n'
@@ -20,6 +22,12 @@ import { Card } from '@/components/ui/Card'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
 import { ErrorState } from '@/components/ui/ErrorState'
 import { LoadingState } from '@/components/ui/LoadingState'
+import { UserConfigForm } from '@/components/connectors/UserConfigForm'
+import type {
+  ConnectorConfiguration,
+  ConnectorConfigurationValue,
+  ConnectorUserConfigField,
+} from '@/types/connector'
 import type { PluginCapabilityKey } from '../../types/plugin'
 import { SETTINGS_TAB_ID, useTabStore } from '../../stores/tabStore'
 import { useSkillStore } from '../../stores/skillStore'
@@ -53,9 +61,35 @@ export function PluginDetail() {
   const t = useTranslation()
   const [actionKey, setActionKey] = useState<string | null>(null)
   const [showUninstallDialog, setShowUninstallDialog] = useState(false)
+  const [optionFields, setOptionFields] = useState<ConnectorUserConfigField[]>([])
+  const [optionValues, setOptionValues] = useState<ConnectorConfiguration>({})
+  const [optionSecrets, setOptionSecrets] = useState<string[]>([])
+  const [savingOptions, setSavingOptions] = useState(false)
+  const [optionsError, setOptionsError] = useState<string | null>(null)
 
   const activeSession = sessions.find((session) => session.id === activeSessionId)
   const currentWorkDir = activeSession?.workDir || undefined
+
+  const selectedPluginId = selectedPlugin?.id
+  useEffect(() => {
+    setOptionFields([])
+    setOptionValues({})
+    setOptionSecrets([])
+    setOptionsError(null)
+    if (!selectedPluginId) return
+    let active = true
+    void pluginsApi.getPluginOptions(selectedPluginId, currentWorkDir)
+      .then((response) => {
+        if (!active) return
+        setOptionFields(response.fields ?? [])
+        setOptionValues(response.values ?? {})
+        setOptionSecrets(response.configuredSecretKeys ?? [])
+      })
+      .catch(() => {
+        // Older servers or plugins without userConfig silently omit the settings card.
+      })
+    return () => { active = false }
+  }, [selectedPluginId, currentWorkDir])
 
   const otherCapabilityItems = useMemo(
     () =>
@@ -127,7 +161,7 @@ export function PluginDetail() {
 
   const openSettingsTab = (tab: 'agents' | 'mcp') => {
     useUIStore.getState().setPendingSettingsTab(tab)
-    useTabStore.getState().openTab(SETTINGS_TAB_ID, 'Settings', 'settings')
+    useTabStore.getState().openTab(SETTINGS_TAB_ID, t('sidebar.settings'), 'settings')
   }
 
   const handleOpenSkill = async (skillName: string) => {
@@ -139,7 +173,7 @@ export function PluginDetail() {
       return
     }
     useUIStore.getState().setPendingSettingsTab('skills')
-    useTabStore.getState().openTab(SETTINGS_TAB_ID, 'Settings', 'settings')
+    useTabStore.getState().openTab(SETTINGS_TAB_ID, t('sidebar.settings'), 'settings')
     await fetchSkillDetail('plugin', skillName, currentWorkDir, 'plugins')
 
     const { selectedSkill, error } = useSkillStore.getState()
@@ -197,6 +231,41 @@ export function PluginDetail() {
     }
 
     selectServer(server)
+  }
+
+  const handleOptionChange = (key: string, value: ConnectorConfigurationValue) => {
+    setOptionValues((current) => ({ ...current, [key]: value }))
+    setOptionsError(null)
+  }
+
+  const handleSaveOptions = async () => {
+    setSavingOptions(true)
+    setOptionsError(null)
+    try {
+      const payloadValues: ConnectorConfiguration = {}
+      for (const field of optionFields) {
+        const value = optionValues[field.key]
+        if (field.sensitive && typeof value === 'string' && value.trim() === '') continue
+        if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+          payloadValues[field.key] = value
+        }
+      }
+      const saved = await pluginsApi.savePluginOptions({
+        id: selectedPlugin.id,
+        values: payloadValues,
+        cwd: currentWorkDir,
+      })
+      setOptionValues(saved.values ?? {})
+      setOptionSecrets(saved.configuredSecretKeys ?? [])
+      addToast({
+        type: 'success',
+        message: t('settings.plugins.optionsSaved', { name: selectedPlugin.name }),
+      })
+    } catch (err) {
+      setOptionsError(err instanceof Error ? err.message : t('settings.plugins.optionsSaveFailed'))
+    } finally {
+      setSavingOptions(false)
+    }
   }
 
   return (
@@ -368,6 +437,40 @@ export function PluginDetail() {
             </span>
           }
         />
+      )}
+
+      {optionFields.length > 0 && (
+        <Card as="section" radius="lg" surface="none" padding="none" className="v6c-glass-card overflow-hidden">
+          <div className="flex h-10 items-center gap-2 border-b border-[var(--color-border)] px-4">
+            <SlidersHorizontal className="flex-shrink-0 text-[var(--color-text-tertiary)]" size={15} strokeWidth={1.75} aria-hidden="true" />
+            <div className="min-w-0 flex-1 text-[13px] font-medium text-[var(--color-text-primary)]">
+              {t('settings.plugins.optionsTitle')}
+            </div>
+          </div>
+          <div className="space-y-4 px-4 py-3.5">
+            <p className="text-xs text-[var(--color-text-tertiary)]">
+              {t('settings.plugins.optionsHint')}
+            </p>
+            {optionsError && <ErrorState size="sm" title={optionsError} />}
+            <UserConfigForm
+              fields={optionFields}
+              values={optionValues}
+              configuredSecretKeys={optionSecrets}
+              disabled={savingOptions}
+              onChange={handleOptionChange}
+            />
+            <div className="flex justify-end">
+              <Button
+                size="sm"
+                variant="primary"
+                loading={savingOptions}
+                onClick={() => void handleSaveOptions()}
+              >
+                {t('settings.plugins.optionsSave')}
+              </Button>
+            </div>
+          </div>
+        </Card>
       )}
 
       <section className="flex min-w-0 flex-col gap-4">

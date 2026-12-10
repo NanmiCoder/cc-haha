@@ -476,9 +476,29 @@ describe('slow links and tool images', () => {
     })
     await expect(client('image/png').image('/api/sessions/s/messages', 'full')).rejects.toMatchObject({ code: 'INVALID_PATH' })
     await expect(client('image/png').image('/api/sessions/s/tool-images/t/0?variant=x', 'full')).rejects.toMatchObject({ code: 'INVALID_PATH' })
+    await expect(client('image/png').image('/api/sessions/s/media-image?path=a.png&variant=x', 'full')).rejects.toMatchObject({ code: 'INVALID_PATH' })
+    await expect(client('image/png').image('/api/filesystem/file?path=/tmp/a.png', 'full')).rejects.toMatchObject({ code: 'INVALID_PATH' })
     await expect(client('image/svg+xml').image('/api/sessions/s/tool-images/t/0', 'full')).rejects.toMatchObject({ code: 'INVALID_RESPONSE' })
     await expect(client('text/html').image('/api/sessions/s/tool-images/t/0', 'full')).rejects.toMatchObject({ code: 'INVALID_RESPONSE' })
     await expect(client('application/json', 404).image('/api/sessions/s/tool-images/t/0', 'full')).rejects.toMatchObject({ status: 404, message: 'Tool image not found' })
+  })
+
+  test('downloads session-scoped media-image references with &variant=', async () => {
+    const calls: string[] = []
+    const bytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47])
+    const client = new ApiClient(remote, 'fake-token', {
+      fetch: async (url) => {
+        calls.push(url)
+        return response({}, 200, {
+          headers: { get: (name) => (name.toLowerCase() === 'content-type' ? 'image/webp' : null) },
+          arrayBuffer: async () => bytes.buffer,
+        })
+      },
+    })
+    const pathParam = encodeURIComponent('/Users/nanmi/.gemini/antigravity-cli/brain/c1/screenshots/01.png')
+    const uri = await client.image(`/api/sessions/s-1/media-image?path=${pathParam}`, 'thumb')
+    expect(uri).toBe(`data:image/webp;base64,${Buffer.from(bytes).toString('base64')}`)
+    expect(calls[0]).toBe(`${remote.url}/api/sessions/s-1/media-image?path=${pathParam}&variant=thumb`)
   })
 
   test('base64 encoding matches the platform encoder at every padding length', () => {
@@ -532,5 +552,34 @@ describe('request outcomes for finding a moved computer', () => {
       onSettled: () => { throw new Error('observer bug') },
     })
     await expect(failing.get('/api/sessions')).rejects.toMatchObject({ code: 'NETWORK_ERROR' })
+  })
+
+  test('lists collaboration sessions with URL-encoded query and forwards abort signal', async () => {
+    const calls: { url: string; signal: AbortSignal }[] = []
+    const client = new ApiClient(remote, 'fake-token', {
+      fetch: async (url, init) => {
+        calls.push({ url, signal: init.signal })
+        return response({
+          sessions: [
+            {
+              sessionId: 'sess-1',
+              title: 'Auth / 中文',
+              cwd: '/repo',
+              status: 'idle',
+              updatedAt: '2026-12-08T00:00:00Z',
+            },
+          ],
+        })
+      },
+    })
+    const controller = new AbortController()
+    const result = await client.listCollaborationSessions('Auth / 中文', {
+      signal: controller.signal,
+    })
+    expect(result.sessions).toHaveLength(1)
+    expect(result.sessions[0]?.sessionId).toBe('sess-1')
+    expect(calls[0]?.url).toBe(
+      `${remote.url}/api/session-collaboration?query=Auth%20%2F%20%E4%B8%AD%E6%96%87`
+    )
   })
 })

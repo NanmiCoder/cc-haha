@@ -106,6 +106,52 @@ const cases = {
       } finally { if (!disposed) await h.dispose() }
     }
   `,
+  draftScope: `
+    const h = await mount({
+      sessionId: undefined,
+      contextKey: 'host:new',
+      draftContext: { workDir: '/repo-a', providerId: null, modelId: 'claude-sonnet' },
+    })
+    try {
+      await h.action(() => h.optimize.optimize())
+      assert.equal(h.fixture.optimizeCalls.length, 0)
+      assert.equal(h.fixture.draftOptimizeCalls.length, 1)
+      assert.deepEqual(h.fixture.draftOptimizeCalls[0].body, {
+        requestId: '00000000-0000-4000-8000-000000000001',
+        prompt: '旧草稿',
+        workDir: '/repo-a',
+        providerId: null,
+        modelId: 'claude-sonnet',
+      })
+      assert.equal(h.writes[0], '优化后的草稿提示词')
+      await h.acceptDraft()
+
+      // Fresh object identity with identical draftContext values must NOT cancel an in-flight optimization.
+      h.fixture.pending = deferred()
+      await h.action(() => h.optimize.optimize())
+      assert.equal(h.optimize.optimizing, true)
+      await h.update({ draftContext: { workDir: '/repo-a', providerId: null, modelId: 'claude-sonnet' } })
+      assert.equal(h.optimize.optimizing, true, 'identical draftContext values must keep in-flight run alive')
+      assert.equal(h.fixture.draftCancelCalls.length, 0)
+
+      // Changing workDir or modelId must synchronously cancel the stale in-flight draft optimization.
+      await h.update({ draftContext: { workDir: '/repo-b', providerId: null, modelId: 'claude-sonnet' } })
+      assert.equal(h.optimize.optimizing, false)
+      assert.equal(h.fixture.draftOptimizeCalls[1].signal.aborted, true)
+      assert.equal(h.fixture.draftCancelCalls.length, 1)
+      h.fixture.pending.resolve({ requestId: '00000000-0000-4000-8000-000000000001', optimizedPrompt: '过期草稿结果' })
+      await h.action(() => {})
+      assert.equal(h.writes.length, 1, 'late response after workDir change must not write')
+
+      // Switching providerId/modelId also cancels in-flight draft optimization.
+      h.fixture.pending = deferred()
+      await h.action(() => h.optimize.optimize())
+      assert.equal(h.optimize.optimizing, true)
+      await h.update({ draftContext: { workDir: '/repo-b', providerId: 'antigravity-acp', modelId: 'gemini-4-neon' } })
+      assert.equal(h.optimize.optimizing, false)
+      assert.equal(h.fixture.draftCancelCalls.length, 2)
+    } finally { await h.dispose() }
+  `,
 } as const
 
 const harness = `
@@ -171,10 +217,20 @@ const harness = `
       fixture.cancelCalls.push({ client, sessionId, requestId })
       return { requestId, cancelled: true }
     },
+    optimizeDraftPrompt: async (client, body, signal) => {
+      const fixture = activeFixture
+      fixture.draftOptimizeCalls.push({ client, body, signal })
+      return fixture.pending ? fixture.pending.promise : { requestId: body.requestId, optimizedPrompt: '优化后的草稿提示词' }
+    },
+    cancelOptimizeDraftPrompt: async (client, requestId) => {
+      const fixture = activeFixture
+      fixture.draftCancelCalls.push({ client, requestId })
+      return { requestId, cancelled: true }
+    },
   }))
   const { usePromptOptimize } = await import(${JSON.stringify(import.meta.resolve('./usePromptOptimize'))})
   async function mount(overrides = {}) {
-    const fixture = { optimizeCalls: [], cancelCalls: [], pending: null }
+    const fixture = { optimizeCalls: [], cancelCalls: [], draftOptimizeCalls: [], draftCancelCalls: [], pending: null }
     activeFixture = fixture
     const writes = []
     let focuses = 0
