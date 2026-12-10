@@ -449,7 +449,7 @@ describe('Antigravity prompt optimize & next-prompt suggestions E2E', () => {
     home = await mkdtemp(join(tmpdir(), 'agy-prompt-assist-guards-'))
     originalEnv = { ...process.env }
     const appDataDir = join(home, '.gemini', 'antigravity-cli')
-    const { binDir } = await setupFakeAgy(home)
+    const { binDir, wireFile } = await setupFakeAgy(home)
     const env = createSandboxedTestEnvironment(home, {
       PATH: `${binDir}:${originalEnv.PATH ?? ''}`,
       CC_HAHA_ANTIGRAVITY_APP_DATA_DIR: appDataDir,
@@ -484,7 +484,20 @@ describe('Antigravity prompt optimize & next-prompt suggestions E2E', () => {
         modelId: 'gemini-4-neon',
       }),
     })
-    await Bun.sleep(150)
+    // Wait until the slow draft request actually reached the fake ACP CLI instead of
+    // sleeping a fixed 150ms: the server's first-request startup on slow CI runners
+    // can outrun that budget, and a DELETE before the request registers would mark
+    // the requestId as seen and make the POST fail with 409.
+    const slowDeadline = Date.now() + 5_000
+    let slowStarted = false
+    while (Date.now() < slowDeadline && !slowStarted) {
+      const wire = await readWireLog(wireFile)
+      slowStarted = wire.some(
+        w => w.method === 'session/prompt' && JSON.stringify(w.params ?? {}).includes('SLOW_AGY_OPT'),
+      )
+      if (!slowStarted) await Bun.sleep(50)
+    }
+    expect(slowStarted).toBe(true)
     const cancelResp = await fetch(`${base}/api/prompt-optimize/${cancelId}`, { method: 'DELETE' })
     expect(cancelResp.status).toBe(200)
     expect(await cancelResp.json()).toEqual({ requestId: cancelId, cancelled: true })
