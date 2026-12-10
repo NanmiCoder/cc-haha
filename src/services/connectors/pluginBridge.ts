@@ -15,7 +15,12 @@ import { getRemoteRecipe } from './remoteCatalog.js'
 import { buildRemotePlugin } from './remoteConnector.js'
 import { getSkillRecipe } from './skillCatalog.js'
 import { readSkillBundleFiles } from './skillAdapter.js'
-import type { ConnectorDefinition, ConnectorInstallation, CustomConnectorRecord } from './types.js'
+import type {
+  ConnectorDefinition,
+  ConnectorInstallation,
+  CustomConnectorRecord,
+  RemoteConnectorAuthMode,
+} from './types.js'
 
 import { nativeConnectorRecipes as recipes, renderNativeConnectorSkill } from './nativeConnectorSkill.js'
 
@@ -31,6 +36,7 @@ export type ConnectorPluginExtraFile = {
 export type InstallConnectorPluginOptions = {
   customRecord?: CustomConnectorRecord
   extraFiles?: ConnectorPluginExtraFile[]
+  authMode?: RemoteConnectorAuthMode
 }
 
 type PluginIdentity = {
@@ -280,7 +286,7 @@ export function installConnectorPlugin(
       }
       version = `${definition.version}-connector.1`
       const remoteRecipe = getRemoteRecipe(definition.id)
-      const remote = remoteRecipe ? buildRemotePlugin(remoteRecipe) : undefined
+      const remote = remoteRecipe ? buildRemotePlugin(remoteRecipe, options?.authMode) : undefined
       manifest = {
         ...remote?.manifest,
         name,

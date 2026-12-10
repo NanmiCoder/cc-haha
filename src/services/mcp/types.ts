@@ -52,6 +52,7 @@ const McpOAuthConfigSchema = lazySchema(() =>
         message: 'authServerMetadataUrl must use https://',
       })
       .optional(),
+    scopes: z.array(z.string()).optional(),
     xaa: McpXaaConfigSchema().optional(),
   }),
 )

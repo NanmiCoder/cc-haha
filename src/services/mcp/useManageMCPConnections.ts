@@ -283,7 +283,15 @@ export function useManageMCPConnections(
         const updatedTools =
           tools === undefined
             ? mcp.tools
-            : [...reject(mcp.tools, t => t.name?.startsWith(prefix)), ...tools]
+            : [
+                ...reject(
+                  mcp.tools,
+                  t =>
+                    t.mcpInfo?.serverName === client.name ||
+                    t.name?.startsWith(prefix),
+                ),
+                ...tools,
+              ]
 
         const updatedCommands =
           commands === undefined

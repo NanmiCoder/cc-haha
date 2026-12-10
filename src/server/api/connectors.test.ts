@@ -214,3 +214,36 @@ test('custom connector CRUD, trust approval, per-tool toggle, and import preview
     rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('action routes validate authMode and autoAuthenticate options', async () => {
+  const calls: Array<{ id: string, action: string, options: unknown }> = []
+  const handler = createConnectorsApi(async () => ({
+    list: () => [],
+    get: () => ({} as ConnectorDto),
+    action: (id, action, options) => {
+      calls.push({ id, action, options })
+      return { id } as ConnectorDto
+    },
+  }))
+  const post = (path: string, body: unknown) =>
+    handler(
+      new Request(`http://localhost/api/connectors${path}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      }),
+      new URL(`http://localhost/api/connectors${path}`),
+      ['api', 'connectors', ...path.slice(1).split('/')],
+    )
+
+  expect((await post('/cloudflare/prepare', { authMode: 'oauth', autoAuthenticate: true })).status).toBe(202)
+  expect(calls.at(-1)).toEqual({
+    id: 'cloudflare',
+    action: 'prepare',
+    options: { authMode: 'oauth', autoAuthenticate: true },
+  })
+  expect((await post('/cloudflare/prepare', { authMode: 'invalid-mode' })).status).toBe(400)
+  expect((await post('/cloudflare/check', { authMode: 'oauth' })).status).toBe(400)
+  expect((await post('/cloudflare/authenticate', { autoAuthenticate: true })).status).toBe(400)
+  expect((await post('/cloudflare/prepare', { autoAuthenticate: 'yes' })).status).toBe(400)
+})

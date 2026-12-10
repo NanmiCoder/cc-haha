@@ -29,7 +29,7 @@ export const CUSTOM_CONNECTOR_MARKETPLACE = 'haha-custom'
 export const CUSTOM_STORE_SCHEMA_VERSION = 1
 
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,62}$/
-const USER_CONFIG_KEY_RE = /^[A-Za-z_]\w*$/
+const USER_CONFIG_KEY_RE = /^[A-Za-z][A-Za-z0-9_]{0,63}$/
 const HEADER_NAME_RE = /^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/
 const HTTP_METHOD_SET = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE'])
 const TOOL_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
@@ -171,20 +171,64 @@ function validateAuth(auth: CustomConnectorAuth | undefined): void {
     return
   }
   if (auth.type === 'oauth') {
-    if (auth.authServerMetadataUrl) {
-      let parsed: URL
-      try {
-        parsed = new URL(auth.authServerMetadataUrl)
-      } catch {
+    if (auth.clientId !== undefined) {
+      if (
+        typeof auth.clientId !== 'string' ||
+        !auth.clientId.trim() ||
+        auth.clientId.length > 256 ||
+        /[\r\n\u0000]/.test(auth.clientId)
+      ) {
+        throw new Error('Invalid OAuth clientId')
+      }
+    }
+    if (auth.authServerMetadataUrl !== undefined) {
+      if (typeof auth.authServerMetadataUrl !== 'string') {
         throw new Error('Invalid OAuth authServerMetadataUrl')
       }
-      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-        throw new Error('OAuth authServerMetadataUrl must use http:// or https://')
+      if (auth.authServerMetadataUrl.trim()) {
+        let parsed: URL
+        try {
+          parsed = new URL(auth.authServerMetadataUrl)
+        } catch {
+          throw new Error('Invalid OAuth authServerMetadataUrl')
+        }
+        if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+          throw new Error('OAuth authServerMetadataUrl must use https:// without embedded credentials')
+        }
+      }
+    }
+    if (auth.scopes !== undefined) {
+      if (
+        !Array.isArray(auth.scopes) ||
+        auth.scopes.some(
+          scope =>
+            typeof scope !== 'string' ||
+            !scope.trim() ||
+            scope.length > 256 ||
+            /[\s\u0000]/.test(scope),
+        )
+      ) {
+        throw new Error('Invalid OAuth scopes: must be an array of non-empty strings without whitespace')
       }
     }
     return
   }
   throw new Error('Unsupported custom connector auth type')
+}
+
+function safeHttpsUrl(raw: string | undefined): string | undefined {
+  if (!raw || typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  if (!trimmed) return undefined
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+      return undefined
+    }
+    return parsed.href
+  } catch {
+    return undefined
+  }
 }
 
 function validateHttpUrl(raw: string, label: string): void {
@@ -249,6 +293,16 @@ export function validateCustomConnectorInput(input: CustomConnectorInput): void 
   validateUserConfigFields(input.userConfig)
   validateAuth(input.auth)
 
+  if (input.homepage !== undefined) {
+    if (typeof input.homepage !== 'string') {
+      throw new Error('Invalid homepage: must be a valid https:// URL')
+    }
+    const trimmedHomepage = input.homepage.trim()
+    if (trimmedHomepage && !safeHttpsUrl(trimmedHomepage)) {
+      throw new Error('Invalid homepage: must use https:// without embedded credentials')
+    }
+  }
+
   if (input.headersHelper && /[\r\n\u0000]/.test(input.headersHelper)) {
     throw new Error('Invalid headersHelper command')
   }
@@ -283,7 +337,7 @@ export function validateCustomConnectorInput(input: CustomConnectorInput): void 
       }
       const trimmedCwd = input.cwd.trim()
       if (trimmedCwd) {
-        const hasTemplate = /^\$\{(?:CLAUDE_PLUGIN_ROOT|CLAUDE_PLUGIN_DATA|user_config\.[A-Za-z_]\w*)\}/.test(trimmedCwd)
+        const hasTemplate = /^\$\{(?:CLAUDE_PLUGIN_ROOT|CLAUDE_PLUGIN_DATA|user_config\.[A-Za-z][A-Za-z0-9_]{0,63})\}/.test(trimmedCwd)
         if (!isAbsolute(trimmedCwd) && !hasTemplate) {
           throw new Error('mcp-stdio cwd must be an absolute path or start with ${CLAUDE_PLUGIN_ROOT}/${user_config.*}')
         }
@@ -442,10 +496,10 @@ export function customRecordToDefinition(
     packageName: record.id,
     version: record.version,
     homepage:
-      record.homepage ??
-      record.endpoint ??
-      record.httpApi?.baseUrl ??
-      'https://github.com/NanmiCoder/cc-haha',
+      safeHttpsUrl(record.homepage) ??
+      safeHttpsUrl(record.endpoint) ??
+      safeHttpsUrl(record.httpApi?.baseUrl) ??
+      '',
     credentialMode: 'isolated',
     platforms: ALL_PLATFORMS,
   }
@@ -492,7 +546,8 @@ export function createCustomConnector(
   }
 
   const now = new Date().toISOString()
-  const { id: _ignoredId, autoApproveTrust: _ignoredAuto, ...rest } = input
+  const { id: _ignoredId, autoApproveTrust: _ignoredAuto, homepage: rawHomepage, ...rest } = input
+  const trimmedHomepage = typeof rawHomepage === 'string' ? rawHomepage.trim() : ''
   const mcpTransport: McpTransportKind =
     input.kind === 'mcp-remote'
       ? input.mcpTransport === 'sse'
@@ -503,6 +558,7 @@ export function createCustomConnector(
   const record: CustomConnectorRecord = {
     ...rest,
     displayName: input.displayName.trim(),
+    ...(trimmedHomepage ? { homepage: trimmedHomepage } : {}),
     ...(input.endpoint !== undefined ? { endpoint: input.endpoint.trim() } : {}),
     ...(input.command !== undefined ? { command: input.command.trim() } : {}),
     ...(input.disabledTools !== undefined
@@ -642,6 +698,9 @@ export function updateCustomConnector(
       : {}),
     ...(typeof mergedInput.cwd === 'string'
       ? { cwd: mergedInput.cwd.trim() }
+      : {}),
+    ...(typeof mergedInput.homepage === 'string' && mergedInput.homepage.trim()
+      ? { homepage: mergedInput.homepage.trim() }
       : {}),
     ...(cleanPatch.disabledTools !== undefined
       ? { disabledTools: normalizeDisabledTools(cleanPatch.disabledTools) }

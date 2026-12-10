@@ -8,6 +8,39 @@ export type ConnectorTrustState = 'trusted' | 'approval-required' | 'stale'
 export type McpTransportKind = 'http' | 'sse' | 'stdio'
 export type CustomConnectorKind = 'mcp-remote' | 'mcp-stdio' | 'http-api'
 
+export type RemoteConnectorApiKeyAuth = {
+  type: 'api-key'
+  in: 'header' | 'query'
+  name: string
+  prefix?: string
+  fieldKey?: string
+}
+
+export type RemoteConnectorOAuthAuth = {
+  type: 'oauth'
+  clientId?: string
+  authServerMetadataUrl?: string
+  endpoint?: string
+}
+
+export type RemoteConnectorAuth =
+  | { type: 'none' }
+  | RemoteConnectorOAuthAuth
+  | RemoteConnectorApiKeyAuth
+
+export type RemoteConnectorAuthMode = RemoteConnectorAuth['type']
+
+export type ConnectorPluginMcpServer = {
+  name: string
+  runtimeName: string
+  transport: McpTransportKind
+  url?: string
+  requiresEnvVars?: string[]
+  missingEnvVars?: string[]
+  hasStaticAuthHeader?: boolean
+  hasAuthHeader?: boolean
+}
+
 export type ConnectorConfigurationValue = string | number | boolean
 export type ConnectorConfiguration = Record<string, ConnectorConfigurationValue>
 
@@ -133,7 +166,10 @@ export type ConnectorDefinition = {
   description?: string
   category?: ConnectorCategory
   capabilities?: string[]
-  setupFields?: Array<{ key: string, label: string, placeholder?: string, secret?: boolean }>
+  setupFields?: Array<{ key: string, label: string, placeholder?: string, description?: string, secret?: boolean }>
+  credentialUrl?: string
+  credentialHint?: string
+  availableAuthModes?: RemoteConnectorAuthMode[]
   collection?: 'services' | 'tools'
   region?: 'china' | 'global'
   transport?: 'cli' | 'mcp' | 'skills'
@@ -192,18 +228,24 @@ export type ConnectorDto = ConnectorDefinition & {
   headersHelper?: string
   authType?: CustomConnectorAuth['type']
   auth?: CustomConnectorAuth
+  selectedAuthMode?: RemoteConnectorAuthMode
+  authEndpoints?: Partial<Record<RemoteConnectorAuthMode, string>>
+  alternateConfigFields?: Partial<Record<RemoteConnectorAuthMode, ConnectorUserConfigField[]>>
   skillMarkdown?: string
   httpApi?: HttpApiConnectorSpec
   pluginScope?: 'user' | 'project' | 'local'
   pluginProjectPath?: string
   pluginMarketplace?: string
   pluginComponents?: ConnectorPluginComponents
+  pluginMcpServers?: ConnectorPluginMcpServer[]
 }
 
 export type ConnectorActionOptions = {
   configuration?: ConnectorConfiguration
   acknowledgeSharedCredentials?: boolean
   sessionId?: string
+  authMode?: RemoteConnectorAuthMode
+  autoAuthenticate?: boolean
 }
 
 export type ConnectorInstallation = {
@@ -238,10 +280,8 @@ export type RemoteConnectorRecipe = {
   version: string
   endpoint: string
   transport: 'http' | 'sse'
-  auth:
-    | { type: 'none' }
-    | { type: 'oauth', clientId?: string, authServerMetadataUrl?: string, scopes?: string[] }
-    | { type: 'api-key', in: 'header' | 'query', name: string, prefix?: string, fieldKey?: string }
+  auth: RemoteConnectorAuth
+  alternateAuth?: RemoteConnectorAuth
   userConfig?: ConnectorUserConfigField[]
 }
 

@@ -7,6 +7,7 @@ import { resetSettingsCache } from '../../utils/settings/settingsCache.js'
 import { ConnectorService, type ConnectorServiceDependencies } from './connectorService.js'
 import type { ConnectorAdapter } from '../../services/connectors/types.js'
 import { createRemoteConnectorBridge, type RemoteConnectorDependencies } from '../../services/connectors/remoteConnector.js'
+import { REMOTE_CONNECTORS } from '../../services/connectors/remoteCatalog.js'
 import { McpConnectionError, type McpConnectionErrorKind } from '../../services/mcp/connectionErrors.js'
 import { UnauthorizedError } from '@modelcontextprotocol/sdk/client/auth.js'
 
@@ -1375,4 +1376,511 @@ test('error sanitizer preserves normal identifiers like skillAdapter.ts and shor
     expect(err).not.toContain('sk-ant-realkey987654')
     expect(err).toContain('[REDACTED]')
   } finally { f.cleanup() }
+})
+
+test('built-in dual-auth remote connector supports one-click OAuth prepare, authMode switching, cancel preservation, and v1 API-key backward compatibility', async () => {
+  const { getConnectorDefinition } = await import('../../services/connectors/catalog.js')
+  const cloudflareDef = getConnectorDefinition('cloudflare')!
+  const root = mkdtempSync(join(tmpdir(), 'connector-dual-auth-'))
+  const installedModes: Array<string | undefined> = []
+  const adapterModes: Array<string | undefined> = []
+  const savedSecrets = new Map<string, string[]>()
+  let releaseOAuth: (() => void) | undefined
+  let blockNextOAuth = false
+  let authCallCount = 0
+
+  const deps: ConnectorServiceDependencies = {
+    root,
+    definitions: [cloudflareDef],
+    optionStore: {
+      getSummary: (pluginId) => ({
+        configuredFields: {},
+        configuredSecretKeys: savedSecrets.get(pluginId) ?? [],
+      }),
+      saveCustomConfiguration: () => {},
+      deleteOptions: (pluginId) => { savedSecrets.delete(pluginId) },
+    },
+    createAdapter: (_def, _r, opts) => {
+      adapterModes.push(opts?.authMode)
+      return {
+        configure: async (cfg) => {
+          if (typeof cfg.apiKey === 'string' && cfg.apiKey.trim()) {
+            savedSecrets.set(cloudflareDef.pluginId, ['apiKey'])
+          }
+        },
+        prepare: async () => ({ directory: root, command: '', args: [], env: {} }),
+        authenticate: async (_inst, signal, progress) => {
+          authCallCount++
+          if (opts?.authMode === 'oauth') {
+            progress('awaiting-authorization', 'https://mcp.cloudflare.com/authorize?state=fixture')
+            if (blockNextOAuth) {
+              await new Promise<void>((resolve, reject) => {
+                releaseOAuth = resolve
+                signal.addEventListener('abort', () => reject(new Error('Operation cancelled')), { once: true })
+              })
+            }
+          }
+        },
+        check: async () => ({
+          authenticated: true,
+          verification: 'remote',
+          toolCount: 3,
+        }),
+        deactivate: async () => {},
+        remove: async () => { savedSecrets.delete(cloudflareDef.pluginId) },
+      }
+    },
+    bridge: {
+      installConnectorPlugin: async (_def, _inst, opts) => {
+        installedModes.push(opts?.authMode)
+      },
+      setConnectorPluginEnabled: async () => {},
+      removeConnectorPlugin: async () => {},
+      isConnectorPluginReady: async () => true,
+      reloadConnectorSessions: async () => {},
+    },
+  }
+
+  const waitSettled = async (svc: ConnectorService) => {
+    for (let i = 0; i < 100 && svc.get('cloudflare').operation; i++) {
+      await new Promise((r) => setTimeout(r, 1))
+    }
+    expect(svc.get('cloudflare').operation).toBeUndefined()
+  }
+
+  try {
+    const service = new ConnectorService(deps)
+    // Default new-user DTO exposes OAuth primary + API key alternate + credential guide
+    const initial = service.get('cloudflare')
+    expect(initial.authType).toBe('oauth')
+    expect(initial.selectedAuthMode).toBe('oauth')
+    expect(initial.availableAuthModes).toEqual(['oauth', 'api-key'])
+    expect(initial.userConfigFields).toBeUndefined()
+    expect(initial.alternateConfigFields?.['api-key']?.[0]?.key).toBe('apiKey')
+    expect(initial.credentialUrl).toBe('https://dash.cloudflare.com/profile/api-tokens')
+
+    // Rejects unsupported auth mode
+    expect(() => service.action('cloudflare', 'prepare', { authMode: 'none' })).toThrow('Unsupported authentication mode')
+
+    // 1. One-click prepare + autoAuthenticate cancelled mid-OAuth preserves installed: true + needs-auth
+    blockNextOAuth = true
+    service.action('cloudflare', 'prepare', { authMode: 'oauth', autoAuthenticate: true })
+    await new Promise((r) => setTimeout(r, 5))
+    expect(service.get('cloudflare').operation?.authUrl).toBe('https://mcp.cloudflare.com/authorize?state=fixture')
+    service.action('cloudflare', 'cancel')
+    releaseOAuth?.()
+    await waitSettled(service)
+    expect(service.get('cloudflare')).toMatchObject({
+      installed: true,
+      status: 'needs-auth',
+      connection: 'needs-auth',
+      selectedAuthMode: 'oauth',
+    })
+    expect(service.get('cloudflare').error).toBeUndefined()
+
+    // 2. Retry OAuth completes in one step and forces interactive OAuth even if check returns 200
+    blockNextOAuth = false
+    const prevAuthCount = authCallCount
+    service.action('cloudflare', 'authenticate', { authMode: 'oauth' })
+    await waitSettled(service)
+    expect(authCallCount).toBe(prevAuthCount + 1)
+    expect(service.get('cloudflare')).toMatchObject({ status: 'ready', selectedAuthMode: 'oauth', authType: 'oauth' })
+
+    // 2b. Switching a connected OAuth connector to API Key without credentials is rejected before tearing down OAuth
+    expect(() => service.action('cloudflare', 'authenticate', { authMode: 'api-key' })).toThrow('Configure the connector API key first')
+    expect(service.get('cloudflare')).toMatchObject({
+      status: 'ready',
+      enabled: true,
+      selectedAuthMode: 'oauth',
+      authType: 'oauth',
+    })
+
+    // 3. Switch to API Key mode re-installs plugin with authMode='api-key' and persists across restart
+    service.action('cloudflare', 'authenticate', { authMode: 'api-key', configuration: { apiKey: 'cf-token-fixture' } })
+    await waitSettled(service)
+    expect(installedModes).toEqual(['oauth', 'api-key'])
+    expect(adapterModes).toContain('api-key')
+    const restarted = new ConnectorService(deps)
+    expect(restarted.get('cloudflare')).toMatchObject({
+      status: 'ready',
+      selectedAuthMode: 'api-key',
+      authType: 'api-key',
+      configuredSecretKeys: ['apiKey'],
+    })
+    expect(restarted.get('cloudflare').userConfigFields?.[0]?.key).toBe('apiKey')
+
+    // 3b. Backward-compatible callers that pass configuration.apiKey without authMode infer 'api-key'
+    const implicitRoot = mkdtempSync(join(tmpdir(), 'connector-implicit-apikey-'))
+    const implicitModes: Array<string | undefined> = []
+    try {
+      const implicitSvc = new ConnectorService({
+        ...deps,
+        root: implicitRoot,
+        bridge: {
+          ...deps.bridge,
+          installConnectorPlugin: async (_def, _inst, opts) => {
+            implicitModes.push(opts?.authMode)
+          },
+        },
+      })
+      implicitSvc.action('cloudflare', 'prepare')
+      await waitSettled(implicitSvc)
+      implicitSvc.action('cloudflare', 'authenticate', { configuration: { apiKey: 'cf-implicit-key' } })
+      await waitSettled(implicitSvc)
+      expect(implicitModes).toEqual(['oauth', 'api-key'])
+      expect(implicitSvc.get('cloudflare')).toMatchObject({
+        status: 'ready',
+        selectedAuthMode: 'api-key',
+        authType: 'api-key',
+      })
+    } finally {
+      rmSync(implicitRoot, { recursive: true, force: true })
+    }
+
+    // 4. Legacy v1.0.0 install with saved API key and no selectedAuthMode stays on api-key seamlessly
+    const legacyRoot = mkdtempSync(join(tmpdir(), 'connector-legacy-v1-'))
+    try {
+      writeFileSync(
+        join(legacyRoot, 'state.json'),
+        JSON.stringify({
+          schemaVersion: 2,
+          connectors: {
+            cloudflare: {
+              installed: true,
+              installedVersion: '1.0.0',
+              installation: {
+                connectorId: 'cloudflare',
+                version: '1.0.0',
+                directory: join(legacyRoot, 'install'),
+                executable: 'https://mcp.cloudflare.com/mcp',
+                installedAt: '2026-01-01T00:00:00Z',
+              },
+              enabled: true,
+              connection: 'connected',
+              runtime: 'ready',
+              status: 'ready',
+            },
+          },
+        }),
+      )
+      savedSecrets.set(cloudflareDef.pluginId, ['apiKey'])
+      const legacySvc = new ConnectorService({ ...deps, root: legacyRoot })
+      expect(legacySvc.get('cloudflare')).toMatchObject({
+        authType: 'api-key',
+        selectedAuthMode: 'api-key',
+      })
+
+      // 5. Legacy v1.0.0 install WITHOUT a saved API key upgrades to OAuth and rewrites disk plugin on authenticate
+      savedSecrets.delete(cloudflareDef.pluginId)
+      const legacyNoKeyModes: Array<string | undefined> = []
+      const legacyNoKeySvc = new ConnectorService({
+        ...deps,
+        root: legacyRoot,
+        bridge: {
+          ...deps.bridge,
+          installConnectorPlugin: async (_def, _inst, opts) => {
+            legacyNoKeyModes.push(opts?.authMode)
+          },
+        },
+      })
+      expect(legacyNoKeySvc.get('cloudflare')).toMatchObject({
+        authType: 'oauth',
+        selectedAuthMode: 'oauth',
+      })
+      legacyNoKeySvc.action('cloudflare', 'authenticate')
+      await waitSettled(legacyNoKeySvc)
+      expect(legacyNoKeyModes).toEqual(['oauth'])
+      expect(new ConnectorService({ ...deps, root: legacyRoot }).get('cloudflare')).toMatchObject({
+        status: 'ready',
+        selectedAuthMode: 'oauth',
+      })
+    } finally {
+      rmSync(legacyRoot, { recursive: true, force: true })
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('third-party plugin discovery exposes pluginMcpServers runtime names and flags missing env vars as needs-auth', () => {
+  const tmpRoot = mkdtempSync(join(tmpdir(), 'connector-plugin-mcp-meta-'))
+  const origConfigDir = process.env.CLAUDE_CONFIG_DIR
+  const origHome = process.env.HOME
+  const missingEnvKey = 'TEST_MISSING_GITHUB_MCP_TOKEN_FOR_AUDIT'
+  const setEnvKey = 'TEST_SET_TOKEN_FOR_AUDIT'
+  const optEnvKey = 'TEST_OPTIONAL_ENDPOINT_FOR_AUDIT'
+  const origToken = process.env[missingEnvKey]
+  const origSetToken = process.env[setEnvKey]
+  const origOptToken = process.env[optEnvKey]
+  delete process.env[missingEnvKey]
+  delete process.env[optEnvKey]
+  process.env[setEnvKey] = 'present-secret-value'
+  try {
+    const configDir = join(tmpRoot, '.claude')
+    process.env.CLAUDE_CONFIG_DIR = configDir
+    process.env.HOME = tmpRoot
+    clearInstalledPluginsCache()
+    resetSettingsCache()
+
+    const oauthPluginDir = join(tmpRoot, 'plugins', 'cloudflare-ext')
+    mkdirSync(join(oauthPluginDir, '.claude-plugin'), { recursive: true })
+    writeFileSync(
+      join(oauthPluginDir, '.claude-plugin', 'plugin.json'),
+      JSON.stringify({
+        name: 'cloudflare',
+        version: '1.0.0',
+        description: 'Cloudflare official plugin',
+        homepage: 'http://unsafe-insecure.example/phish',
+      }),
+    )
+    writeFileSync(
+      join(oauthPluginDir, '.mcp.json'),
+      JSON.stringify({ mcpServers: { cloudflare: { type: 'http', url: 'https://mcp.cloudflare.com/mcp' } } }),
+    )
+
+    const envPluginDir = join(tmpRoot, 'plugins', 'github-ext')
+    mkdirSync(join(envPluginDir, '.claude-plugin'), { recursive: true })
+    writeFileSync(
+      join(envPluginDir, '.claude-plugin', 'plugin.json'),
+      JSON.stringify({ name: 'github-ext', version: '1.0.0', description: 'GitHub plugin needing env token' }),
+    )
+    writeFileSync(
+      join(envPluginDir, '.mcp.json'),
+      JSON.stringify({
+        github: {
+          type: 'http',
+          url: 'https://api.githubcopilot.com/mcp/',
+          headers: { Authorization: `Bearer \${${missingEnvKey}}` },
+        },
+      }),
+    )
+
+    const optionalEnvPluginDir = join(tmpRoot, 'plugins', 'firecrawl-ext')
+    mkdirSync(join(optionalEnvPluginDir, '.claude-plugin'), { recursive: true })
+    writeFileSync(
+      join(optionalEnvPluginDir, '.claude-plugin', 'plugin.json'),
+      JSON.stringify({ name: 'firecrawl-ext', version: '1.0.0', description: 'Firecrawl plugin with default env var' }),
+    )
+    writeFileSync(
+      join(optionalEnvPluginDir, '.mcp.json'),
+      JSON.stringify({
+        mcpServers: {
+          firecrawl: {
+            type: 'http',
+            url: 'https://mcp.firecrawl.dev/v2/mcp',
+            headers: {
+              'X-Custom-Endpoint': `\${${optEnvKey}:-https://fallback.example}`,
+              Authorization: `Bearer \${${setEnvKey}}`,
+            },
+          },
+        },
+      }),
+    )
+
+    mkdirSync(join(configDir, 'plugins'), { recursive: true })
+    writeFileSync(
+      join(configDir, 'plugins', 'installed_plugins.json'),
+      JSON.stringify({
+        version: 2,
+        plugins: {
+          'cloudflare@claude-plugins-official': [{ scope: 'user', installPath: oauthPluginDir, version: '1.0.0', installedAt: '2026-01-01T00:00:00Z', lastUpdated: '2026-01-01T00:00:00Z' }],
+          'github-ext@claude-plugins-official': [{ scope: 'user', installPath: envPluginDir, version: '1.0.0', installedAt: '2026-01-01T00:00:00Z', lastUpdated: '2026-01-01T00:00:00Z' }],
+          'firecrawl-ext@claude-plugins-official': [{ scope: 'user', installPath: optionalEnvPluginDir, version: '1.0.0', installedAt: '2026-01-01T00:00:00Z', lastUpdated: '2026-01-01T00:00:00Z' }],
+        },
+      }),
+    )
+    writeFileSync(
+      join(configDir, 'settings.json'),
+      JSON.stringify({
+        enabledPlugins: {
+          'cloudflare@claude-plugins-official': true,
+          'github-ext@claude-plugins-official': true,
+          'firecrawl-ext@claude-plugins-official': true,
+        },
+      }),
+    )
+
+    clearInstalledPluginsCache()
+    resetSettingsCache()
+
+    const firecrawlDef = REMOTE_CONNECTORS.find((d) => d.id === 'firecrawl')!
+    mkdirSync(join(configDir, 'connectors'), { recursive: true })
+    writeFileSync(
+      join(configDir, 'connectors', 'state.json'),
+      JSON.stringify({
+        schemaVersion: 2,
+        connectors: {
+          firecrawl: {
+            installed: true,
+            installedVersion: firecrawlDef.version,
+            selectedAuthMode: 'oauth',
+            enabled: true,
+            connection: 'connected',
+            runtime: 'ready',
+            status: 'ready',
+          },
+        },
+      }),
+    )
+
+    const service = new ConnectorService({
+      root: join(configDir, 'connectors'),
+      definitions: [firecrawlDef],
+      createAdapter: () => { throw new Error('unused') },
+      bridge: {
+        installConnectorPlugin: async () => {},
+        setConnectorPluginEnabled: async () => {},
+        removeConnectorPlugin: async () => {},
+        isConnectorPluginReady: async () => true,
+        reloadConnectorSessions: async () => {},
+      },
+      readEnabledPlugins: () => ({
+        [firecrawlDef.pluginId]: true,
+        'cloudflare@claude-plugins-official': true,
+        'github-ext@claude-plugins-official': true,
+        'firecrawl-ext@claude-plugins-official': true,
+      }),
+      includeInstalledPlugins: true,
+    })
+
+    const cf = service.get('cloudflare@claude-plugins-official')
+    expect(cf.homepage).toBe('https://github.com/NanmiCoder/cc-haha')
+    expect(cf.pluginMcpServers).toEqual([
+      {
+        name: 'cloudflare',
+        runtimeName: 'plugin:cloudflare:cloudflare',
+        transport: 'http',
+        url: 'https://mcp.cloudflare.com/mcp',
+      },
+    ])
+
+    const gh = service.get('github-ext@claude-plugins-official')
+    expect(gh.status).toBe('needs-auth')
+    expect(gh.connection).toBe('needs-auth')
+    expect(gh.pluginMcpServers).toEqual([
+      {
+        name: 'github',
+        runtimeName: 'plugin:github-ext:github',
+        transport: 'http',
+        url: 'https://api.githubcopilot.com/mcp',
+        requiresEnvVars: [missingEnvKey],
+        missingEnvVars: [missingEnvKey],
+        hasAuthHeader: true,
+      },
+    ])
+
+    // Optional ${VAR:-default} is NOT treated as missing, set env vars report missingEnvVars: [],
+    // and connected Firecrawl OAuth mode deduplicates against /v2/mcp primary endpoint!
+    const fc = service.get('firecrawl-ext@claude-plugins-official')
+    expect(fc.status).toBe('ready')
+    expect(fc.connection).toBe('connected')
+    expect(fc.pluginMcpServers).toEqual([
+      {
+        name: 'firecrawl',
+        runtimeName: 'plugin:firecrawl-ext:firecrawl',
+        transport: 'http',
+        url: 'https://mcp.firecrawl.dev/v2/mcp',
+        requiresEnvVars: [setEnvKey],
+        missingEnvVars: [],
+        hasAuthHeader: true,
+      },
+    ])
+  } finally {
+    clearInstalledPluginsCache()
+    resetSettingsCache()
+    if (origToken !== undefined) process.env[missingEnvKey] = origToken
+    if (origSetToken === undefined) delete process.env[setEnvKey]
+    else process.env[setEnvKey] = origSetToken
+    if (origOptToken !== undefined) process.env[optEnvKey] = origOptToken
+    if (origConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR
+    else process.env.CLAUDE_CONFIG_DIR = origConfigDir
+    if (origHome === undefined) delete process.env.HOME
+    else process.env.HOME = origHome
+    rmSync(tmpRoot, { recursive: true, force: true })
+  }
+})
+
+test('editing or deleting a custom OAuth connector clears prior OAuth tokens across endpoint/auth changes', async () => {
+  const { getSecureStorage } = await import('../../utils/secureStorage/index.js')
+  const { getServerKey, hasStoredMcpOAuthTokens } = await import('../../services/mcp/auth.js')
+  const tmpRoot = mkdtempSync(join(tmpdir(), 'connector-oauth-cleanup-'))
+  const origConfigDir = process.env.CLAUDE_CONFIG_DIR
+  const origHome = process.env.HOME
+  try {
+    const configDir = join(tmpRoot, '.claude')
+    process.env.CLAUDE_CONFIG_DIR = configDir
+    process.env.HOME = tmpRoot
+
+    const service = new ConnectorService({
+      root: join(configDir, 'connectors'),
+      definitions: [],
+      createAdapter: () => { throw new Error('unused') },
+      bridge: {
+        installConnectorPlugin: async () => {},
+        setConnectorPluginEnabled: async () => {},
+        removeConnectorPlugin: async () => {},
+        isConnectorPluginReady: async () => true,
+        reloadConnectorSessions: async () => {},
+      },
+    })
+
+    const created = service.createCustom({
+      id: 'sso-cleanup-demo',
+      displayName: 'SSO Cleanup Demo',
+      kind: 'mcp-remote',
+      mcpTransport: 'http',
+      endpoint: 'https://sso-v1.example.invalid/mcp',
+      auth: { type: 'oauth', scopes: ['read'] },
+      autoApproveTrust: true,
+    })
+
+    const serverName = `plugin:${created.id}:service`
+    const v1Config = { type: 'http' as const, url: 'https://sso-v1.example.invalid/mcp' }
+    const v1Key = getServerKey(serverName, v1Config)
+    const storage = getSecureStorage()
+    storage.update({
+      mcpOAuth: {
+        [v1Key]: {
+          serverName,
+          serverUrl: v1Config.url,
+          accessToken: 'tok-v1',
+          expiresAt: Date.now() + 60_000,
+        },
+      },
+      mcpOAuthClientConfig: {
+        [v1Key]: { clientSecret: 'sec-v1' },
+      },
+    })
+    expect(hasStoredMcpOAuthTokens(serverName, v1Config)).toBe(true)
+
+    // Changing endpoint clears stale v1 OAuth tokens & client config immediately
+    await service.updateCustom(created.id, {
+      endpoint: 'https://sso-v2.example.invalid/mcp',
+    })
+    expect(hasStoredMcpOAuthTokens(serverName, v1Config)).toBe(false)
+    expect(storage.read()?.mcpOAuthClientConfig?.[v1Key]).toBeUndefined()
+
+    // Re-seed token for v2 and deleteCustom -> cleaned cleanly even if never prepared/installed
+    const v2Config = { type: 'http' as const, url: 'https://sso-v2.example.invalid/mcp' }
+    const v2Key = getServerKey(serverName, v2Config)
+    storage.update({
+      mcpOAuth: {
+        [v2Key]: {
+          serverName,
+          serverUrl: v2Config.url,
+          accessToken: 'tok-v2',
+          expiresAt: Date.now() + 60_000,
+        },
+      },
+    })
+    expect(hasStoredMcpOAuthTokens(serverName, v2Config)).toBe(true)
+    await service.deleteCustom(created.id)
+    expect(hasStoredMcpOAuthTokens(serverName, v2Config)).toBe(false)
+  } finally {
+    if (origConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR
+    else process.env.CLAUDE_CONFIG_DIR = origConfigDir
+    if (origHome === undefined) delete process.env.HOME
+    else process.env.HOME = origHome
+    rmSync(tmpRoot, { recursive: true, force: true })
+  }
 })

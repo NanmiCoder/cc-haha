@@ -1,6 +1,6 @@
 import { connectToServer, fetchToolsForClientStrict, clearServerCache } from '../mcp/client.js'
 import { classifyMcpConnectionError, getMcpConnectionError, McpConnectionError } from '../mcp/connectionErrors.js'
-import { performMCPOAuthFlow, clearServerTokensFromLocalStorage, clearMcpClientConfig } from '../mcp/auth.js'
+import { performMCPOAuthFlow, clearServerTokensFromLocalStorage, clearMcpClientConfig, hasStoredMcpOAuthTokens } from '../mcp/auth.js'
 import type { MCPServerConnection, McpHTTPServerConfig, McpSSEServerConfig, ScopedMcpServerConfig } from '../mcp/types.js'
 import { savePluginOptions, loadPluginOptions, deletePluginOptions, type PluginOptionSchema, type PluginOptionValues } from '../../utils/plugins/pluginOptionsStorage.js'
 import { resolvePluginMcpEnvironment } from '../../utils/plugins/mcpPluginIntegration.js'
@@ -9,6 +9,8 @@ import type {
   ConnectorConfiguration,
   ConnectorToolInfo,
   ConnectorUserConfigField,
+  RemoteConnectorAuth,
+  RemoteConnectorAuthMode,
   RemoteConnectorRecipe,
 } from './types.js'
 export type { RemoteConnectorRecipe } from './types.js'
@@ -28,6 +30,7 @@ export type RemoteConnectorDependencies = {
   saveOptions: (pluginId: string, values: PluginOptionValues, schema: PluginOptionSchema) => void
   deleteOptions: (pluginId: string) => void
   clearOAuth: (name: string, config: RemoteConfig) => void
+  hasOAuthTokens?: (name: string, config: RemoteConfig) => boolean
 }
 
 function ownedName(recipe: RemoteConnectorRecipe): string {
@@ -35,15 +38,71 @@ function ownedName(recipe: RemoteConnectorRecipe): string {
   return `office-${recipe.id}`
 }
 
+function validateHttpsEndpoint(raw: string): void {
+  const endpoint = new URL(raw)
+  if (endpoint.protocol !== 'https:' || endpoint.username || endpoint.password || endpoint.hash || raw.includes('${')) {
+    throw new Error('Remote connector requires an official HTTPS endpoint')
+  }
+}
+
+function validateAuth(auth: RemoteConnectorAuth): void {
+  if (auth.type === 'api-key') {
+    if (!/^[A-Za-z][A-Za-z0-9_-]*$/.test(auth.name)) throw new Error('Invalid remote connector credential field')
+    if (/[\r\n]/.test(auth.prefix ?? '')) throw new Error('Invalid remote connector credential prefix')
+    if (auth.fieldKey && !/^[A-Za-z_]\w*$/.test(auth.fieldKey)) throw new Error('Invalid remote connector userConfig fieldKey')
+  }
+  if (auth.type === 'oauth') {
+    if (auth.endpoint !== undefined) validateHttpsEndpoint(auth.endpoint)
+    if (auth.authServerMetadataUrl !== undefined) validateHttpsEndpoint(auth.authServerMetadataUrl)
+  }
+}
+
 function validateRecipe(recipe: RemoteConnectorRecipe): void {
   ownedName(recipe)
-  const endpoint = new URL(recipe.endpoint)
-  if (endpoint.protocol !== 'https:' || endpoint.username || endpoint.password || endpoint.hash || recipe.endpoint.includes('${')) throw new Error('Remote connector requires an official HTTPS endpoint')
+  validateHttpsEndpoint(recipe.endpoint)
   if (!['http', 'sse'].includes(recipe.transport)) throw new Error('Unsupported remote connector transport')
-  if (recipe.auth.type === 'api-key') {
-    if (!/^[A-Za-z][A-Za-z0-9_-]*$/.test(recipe.auth.name)) throw new Error('Invalid remote connector credential field')
-    if (/[\r\n]/.test(recipe.auth.prefix ?? '')) throw new Error('Invalid remote connector credential prefix')
-    if (recipe.auth.fieldKey && !/^[A-Za-z_]\w*$/.test(recipe.auth.fieldKey)) throw new Error('Invalid remote connector userConfig fieldKey')
+  validateAuth(recipe.auth)
+  if (recipe.alternateAuth) {
+    if (recipe.alternateAuth.type === recipe.auth.type) {
+      throw new Error('Alternate remote connector auth mode must differ from primary auth mode')
+    }
+    validateAuth(recipe.alternateAuth)
+  }
+}
+
+export function getAvailableRemoteAuthModes(recipe: RemoteConnectorRecipe): RemoteConnectorAuthMode[] {
+  return recipe.alternateAuth ? [recipe.auth.type, recipe.alternateAuth.type] : [recipe.auth.type]
+}
+
+export function getRemoteEndpointForAuthMode(
+  recipe: RemoteConnectorRecipe,
+  authMode?: RemoteConnectorAuthMode,
+): string {
+  return resolveRemoteRecipe(recipe, authMode).endpoint
+}
+
+export function resolveRemoteRecipe(
+  recipe: RemoteConnectorRecipe,
+  authMode?: RemoteConnectorAuthMode,
+): RemoteConnectorRecipe {
+  validateRecipe(recipe)
+  let selectedAuth: RemoteConnectorAuth
+  if (!authMode || authMode === recipe.auth.type) {
+    selectedAuth = recipe.auth
+  } else if (recipe.alternateAuth && authMode === recipe.alternateAuth.type) {
+    selectedAuth = recipe.alternateAuth
+  } else {
+    throw new Error(`Unsupported authentication mode "${authMode}" for connector "${recipe.id}"`)
+  }
+  const effectiveEndpoint =
+    selectedAuth.type === 'oauth' && selectedAuth.endpoint
+      ? selectedAuth.endpoint
+      : recipe.endpoint
+  return {
+    ...recipe,
+    endpoint: effectiveEndpoint,
+    auth: selectedAuth,
+    alternateAuth: undefined,
   }
 }
 
@@ -140,35 +199,35 @@ export async function fetchConnectorToolsDetailed(
   )
 }
 
-export function buildRemotePlugin(recipe: RemoteConnectorRecipe) {
-  validateRecipe(recipe)
-  const config: RemoteConfig = { type: recipe.transport, url: recipe.endpoint }
-  if (recipe.auth.type === 'oauth') {
+export function buildRemotePlugin(recipe: RemoteConnectorRecipe, authMode?: RemoteConnectorAuthMode) {
+  const effective = resolveRemoteRecipe(recipe, authMode)
+  const config: RemoteConfig = { type: effective.transport, url: effective.endpoint }
+  if (effective.auth.type === 'oauth') {
     const oauth: NonNullable<RemoteConfig['oauth']> = {}
-    if (recipe.auth.clientId) oauth.clientId = recipe.auth.clientId
-    if (recipe.auth.authServerMetadataUrl?.startsWith('https://')) {
-      oauth.authServerMetadataUrl = recipe.auth.authServerMetadataUrl
+    if (effective.auth.clientId) oauth.clientId = effective.auth.clientId
+    if (effective.auth.authServerMetadataUrl?.startsWith('https://')) {
+      oauth.authServerMetadataUrl = effective.auth.authServerMetadataUrl
     }
     if (Object.keys(oauth).length > 0) config.oauth = oauth
   }
-  if (recipe.auth.type === 'api-key') {
-    const fieldKey = recipe.auth.fieldKey ?? 'apiKey'
+  if (effective.auth.type === 'api-key') {
+    const fieldKey = effective.auth.fieldKey ?? 'apiKey'
     const placeholder = `\${user_config.${fieldKey}}`
-    if (recipe.auth.in === 'header') config.headers = { [recipe.auth.name]: `${recipe.auth.prefix ?? ''}${placeholder}` }
+    if (effective.auth.in === 'header') config.headers = { [effective.auth.name]: `${effective.auth.prefix ?? ''}${placeholder}` }
     else {
       // URLSearchParams would percent-encode the substitution marker itself.
       // Encode only the parameter name here. The saved value is URI encoded.
-      const url = new URL(recipe.endpoint)
-      url.searchParams.delete(recipe.auth.name)
-      config.url = `${url.toString()}${url.search ? '&' : '?'}${encodeURIComponent(recipe.auth.name)}=${placeholder}`
+      const url = new URL(effective.endpoint)
+      url.searchParams.delete(effective.auth.name)
+      config.url = `${url.toString()}${url.search ? '&' : '?'}${encodeURIComponent(effective.auth.name)}=${placeholder}`
     }
   }
-  const userConfig = recipeUserConfigSchema(recipe)
+  const userConfig = recipeUserConfigSchema(effective)
   return {
     manifest: {
-      name: ownedName(recipe),
-      version: recipe.version,
-      description: `Managed ${recipe.id} connector`,
+      name: ownedName(effective),
+      version: effective.version,
+      description: `Managed ${effective.id} connector`,
       ...(Object.keys(userConfig).length > 0 ? { userConfig } : {}),
     },
     mcpConfig: { mcpServers: { service: config } },
@@ -211,18 +270,24 @@ const defaultDependencies: RemoteConnectorDependencies = {
     clearServerTokensFromLocalStorage(name, config)
     clearMcpClientConfig(name, config)
   },
+  hasOAuthTokens: hasStoredMcpOAuthTokens,
 }
 
-export function saveRemoteApiKey(recipe: RemoteConnectorRecipe, rawKey: string, dependencies: RemoteConnectorDependencies = defaultDependencies): void {
-  validateRecipe(recipe)
-  if (recipe.auth.type !== 'api-key') throw new Error('This connector does not use an API key')
+export function saveRemoteApiKey(
+  recipe: RemoteConnectorRecipe,
+  rawKey: string,
+  dependencies: RemoteConnectorDependencies = defaultDependencies,
+  authMode?: RemoteConnectorAuthMode,
+): void {
+  const effective = resolveRemoteRecipe(recipe, authMode)
+  if (effective.auth.type !== 'api-key') throw new Error('This connector does not use an API key')
   const key = rawKey.trim()
   if (!key || key.length > 8192 || /[\u0000-\u001f\u007f]/.test(key) || key.includes('${')) throw new Error('A valid connector API key is required')
-  const fieldKey = recipe.auth.fieldKey ?? 'apiKey'
-  const schema = recipeUserConfigSchema(recipe)
+  const fieldKey = effective.auth.fieldKey ?? 'apiKey'
+  const schema = recipeUserConfigSchema(effective)
   // Query values must be encoded before the existing plugin substitution path;
   // both the probe and normal plugin loader read this same sensitive slot.
-  dependencies.saveOptions(recipe.pluginId, { [fieldKey]: recipe.auth.in === 'query' ? encodeURIComponent(key) : key }, schema)
+  dependencies.saveOptions(effective.pluginId, { [fieldKey]: effective.auth.in === 'query' ? encodeURIComponent(key) : key }, schema)
 }
 
 export function validateAndNormalizeConfigurationValues(
@@ -277,29 +342,35 @@ export function saveRemoteConfiguration(
   recipe: RemoteConnectorRecipe,
   configuration: ConnectorConfiguration,
   dependencies: RemoteConnectorDependencies = defaultDependencies,
+  authMode?: RemoteConnectorAuthMode,
 ): void {
-  validateRecipe(recipe)
-  const schema = recipeUserConfigSchema(recipe)
+  const effective = resolveRemoteRecipe(recipe, authMode)
+  const schema = recipeUserConfigSchema(effective)
   const queryEncodedKeys = new Set<string>()
-  if (recipe.auth.type === 'api-key' && recipe.auth.in === 'query') {
-    queryEncodedKeys.add(recipe.auth.fieldKey ?? 'apiKey')
+  if (effective.auth.type === 'api-key' && effective.auth.in === 'query') {
+    queryEncodedKeys.add(effective.auth.fieldKey ?? 'apiKey')
   }
   const values = validateAndNormalizeConfigurationValues(configuration, schema, queryEncodedKeys)
   if (Object.keys(values).length === 0) return
-  dependencies.saveOptions(recipe.pluginId, values, schema)
+  dependencies.saveOptions(effective.pluginId, values, schema)
 }
 
-export function createRemoteConnectorBridge(recipe: RemoteConnectorRecipe, dependencies: RemoteConnectorDependencies = defaultDependencies) {
-  const built = buildRemotePlugin(recipe)
+export function createRemoteConnectorBridge(
+  recipe: RemoteConnectorRecipe,
+  dependencies: RemoteConnectorDependencies = defaultDependencies,
+  authMode?: RemoteConnectorAuthMode,
+) {
+  const effective = resolveRemoteRecipe(recipe, authMode)
+  const built = buildRemotePlugin(effective)
   const template = built.mcpConfig.mcpServers.service
-  const schema = recipeUserConfigSchema(recipe)
-  const serverName = `plugin:${ownedName(recipe)}:service`
+  const schema = recipeUserConfigSchema(effective)
+  const serverName = `plugin:${ownedName(effective)}:service`
   function isConfigured(): boolean {
     const requiredKeys = Object.entries(schema)
       .filter(([, field]) => field.required === true)
       .map(([key]) => key)
     if (requiredKeys.length === 0) return true
-    const options = dependencies.loadOptions(recipe.pluginId)
+    const options = dependencies.loadOptions(effective.pluginId)
     return requiredKeys.every(key => {
       const value = options[key]
       if (typeof value === 'string') return Boolean(value)
@@ -308,14 +379,17 @@ export function createRemoteConnectorBridge(recipe: RemoteConnectorRecipe, depen
   }
   function config(): ScopedMcpServerConfig & RemoteConfig {
     if (!isConfigured()) throw new Error('Configure the connector API key first')
-    const resolved = resolvePluginMcpEnvironment(template, { path: '', source: recipe.pluginId }, dependencies.loadOptions(recipe.pluginId)) as RemoteConfig
-    return { ...resolved, scope: 'dynamic', pluginSource: recipe.pluginId }
+    const resolved = resolvePluginMcpEnvironment(template, { path: '', source: effective.pluginId }, dependencies.loadOptions(effective.pluginId)) as RemoteConfig
+    return { ...resolved, scope: 'dynamic', pluginSource: effective.pluginId }
   }
   return {
     serverName,
     isConfigured,
     async check(signal: AbortSignal): Promise<RemoteConnectorCheck> {
       const remote = config()
+      if (effective.auth.type === 'oauth' && dependencies.hasOAuthTokens && !dependencies.hasOAuthTokens(serverName, remote)) {
+        return { authenticated: false, verification: 'remote', toolCount: 0 }
+      }
       let result: Awaited<ReturnType<RemoteConnectorDependencies['probe']>>
       try {
         signal.throwIfAborted()
@@ -342,7 +416,7 @@ export function createRemoteConnectorBridge(recipe: RemoteConnectorRecipe, depen
       }
     },
     async authenticate(signal: AbortSignal, progress: (phase: string, authUrl?: string) => void): Promise<void> {
-      if (recipe.auth.type !== 'oauth') { if (!isConfigured()) throw new Error('Configure the connector API key first'); return }
+      if (effective.auth.type !== 'oauth') { if (!isConfigured()) throw new Error('Configure the connector API key first'); return }
       progress('authorizing')
       const remote = config()
       try { await dependencies.oauth(serverName, remote, (candidate) => {
@@ -365,9 +439,20 @@ export function createRemoteConnectorBridge(recipe: RemoteConnectorRecipe, depen
       if (isConfigured()) {
         const remote = config()
         await dependencies.disconnect(serverName, remote)
-        if (recipe.auth.type === 'oauth') dependencies.clearOAuth(serverName, remote)
+        if (effective.auth.type === 'oauth') dependencies.clearOAuth(serverName, remote)
       }
-      dependencies.deleteOptions(recipe.pluginId)
+      // Also clear OAuth tokens if the recipe supports OAuth in an alternate mode.
+      if (effective.auth.type !== 'oauth' && (recipe.auth.type === 'oauth' || recipe.alternateAuth?.type === 'oauth')) {
+        const oauthPlugin = buildRemotePlugin(recipe, 'oauth')
+        const oauthRemote: ScopedMcpServerConfig & RemoteConfig = {
+          ...oauthPlugin.mcpConfig.mcpServers.service,
+          scope: 'dynamic',
+          pluginSource: effective.pluginId,
+        }
+        await dependencies.disconnect(serverName, oauthRemote)
+        dependencies.clearOAuth(serverName, oauthRemote)
+      }
+      dependencies.deleteOptions(effective.pluginId)
     },
   }
 }

@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { ALL_CONNECTORS, CONNECTORS, getConnectorDefinition } from './catalog.js'
 import { REMOTE_CONNECTORS, REMOTE_RECIPES } from './remoteCatalog.js'
-import { buildRemotePlugin } from './remoteConnector.js'
+import { buildRemotePlugin, getAvailableRemoteAuthModes, resolveRemoteRecipe } from './remoteConnector.js'
 
 // These hosts and path quirks were independently checked against vendor docs.
 const officialEndpoints: Record<string, string> = {
@@ -60,7 +60,7 @@ test('all 55 services and tool packages have unique plugin identities and packag
   }
 })
 
-test('remote recipes preserve official endpoints and generate only credential placeholders', () => {
+test('remote recipes preserve official endpoints, dual-auth modes, credential guides, and safe placeholders', () => {
   expect(REMOTE_RECIPES.map(item => item.id).sort()).toEqual(Object.keys(officialEndpoints).sort())
   for (const recipe of REMOTE_RECIPES) {
     expect(recipe.endpoint).toBe(officialEndpoints[recipe.id])
@@ -68,24 +68,49 @@ test('remote recipes preserve official endpoints and generate only credential pl
     const def = getConnectorDefinition(recipe.id)!
     expect(def.homepage).toStartWith('https://')
     expect(def.credentialMode).toBe('isolated')
-    const plugin = buildRemotePlugin(recipe)
-    const config = plugin.mcpConfig.mcpServers.service
+    const modes = getAvailableRemoteAuthModes(recipe)
+    const supportsApiKey = modes.includes('api-key')
+    if (supportsApiKey) {
+      expect(def.credentialUrl).toStartWith('https://')
+      expect(def.credentialHint?.length).toBeGreaterThan(8)
+    }
+    if (modes.length > 1) {
+      expect(def.availableAuthModes).toEqual(modes)
+    }
     if (recipe.auth.type === 'api-key') {
-      expect(def.setupFields).toEqual([{ key: 'apiKey', label: 'API Key / Token', secret: true }])
-      expect(plugin.manifest.userConfig?.apiKey.sensitive).toBe(true)
-      if (recipe.auth.in === 'header') {
-        expect(config.url).toBe(recipe.endpoint)
-        expect(config.headers).toEqual({ [recipe.auth.name]: `${recipe.auth.prefix ?? ''}\${user_config.apiKey}` })
-      } else {
-        expect(config.url).toContain(`${recipe.auth.name}=\${user_config.apiKey}`)
-        expect(config.headers).toBeUndefined()
-      }
+      expect(def.setupFields).toHaveLength(1)
+      expect(def.setupFields?.[0]).toMatchObject({ key: 'apiKey', label: 'API Key / Token', secret: true })
     } else {
       expect(def.setupFields).toBeUndefined()
-      expect(config.url).toBe(recipe.endpoint)
-      expect(config.headers).toBeUndefined()
+    }
+    for (const mode of modes) {
+      const effective = resolveRemoteRecipe(recipe, mode)
+      const plugin = buildRemotePlugin(recipe, mode)
+      const config = plugin.mcpConfig.mcpServers.service
+      if (effective.auth.type === 'api-key') {
+        expect(plugin.manifest.userConfig?.apiKey.sensitive).toBe(true)
+        if (effective.auth.in === 'header') {
+          expect(config.url).toBe(effective.endpoint)
+          expect(config.headers).toEqual({ [effective.auth.name]: `${effective.auth.prefix ?? ''}\${user_config.apiKey}` })
+        } else {
+          expect(config.url).toContain(`${effective.auth.name}=\${user_config.apiKey}`)
+          expect(config.headers).toBeUndefined()
+        }
+      } else {
+        expect(config.url).toBe(effective.endpoint)
+        expect(config.headers).toBeUndefined()
+      }
     }
   }
-  expect(REMOTE_RECIPES.find(item => item.id === 'tencent-docs')?.auth).toEqual({ type: 'api-key', in: 'header', name: 'Authorization' })
+  expect(REMOTE_RECIPES.find(item => item.id === 'cloudflare')?.auth).toEqual({ type: 'oauth' })
+  expect(REMOTE_RECIPES.find(item => item.id === 'cloudflare')?.alternateAuth).toMatchObject({ type: 'api-key', prefix: 'Bearer ' })
+  expect(REMOTE_RECIPES.find(item => item.id === 'intercom')?.auth).toEqual({ type: 'oauth' })
+  expect(REMOTE_RECIPES.find(item => item.id === 'neon')?.auth).toEqual({ type: 'oauth' })
+  expect(REMOTE_RECIPES.find(item => item.id === 'firecrawl')?.auth).toEqual({ type: 'oauth', endpoint: 'https://mcp.firecrawl.dev/v2/mcp-oauth' })
+  expect(REMOTE_RECIPES.find(item => item.id === 'render')?.auth).toEqual({ type: 'oauth', clientId: 'claude' })
+  expect(REMOTE_RECIPES.find(item => item.id === 'tavily')?.auth).toEqual({ type: 'oauth' })
+  expect(REMOTE_RECIPES.find(item => item.id === 'huggingface')?.auth).toEqual({ type: 'oauth', endpoint: 'https://huggingface.co/mcp?login' })
+  expect(REMOTE_RECIPES.find(item => item.id === 'tencent-docs')?.auth).toEqual({ type: 'oauth' })
+  expect(REMOTE_RECIPES.find(item => item.id === 'tencent-docs')?.alternateAuth).toEqual({ type: 'api-key', in: 'header', name: 'Authorization' })
   expect(REMOTE_RECIPES.find(item => item.id === 'github')?.auth).toMatchObject({ type: 'api-key', prefix: 'Bearer ' })
 })

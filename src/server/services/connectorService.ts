@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs'
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type {
   ConnectorAction,
@@ -12,11 +12,14 @@ import type {
   ConnectorImportPreviewResult,
   ConnectorInstallation,
   ConnectorPluginComponents,
+  ConnectorPluginMcpServer,
   ConnectorSkillInfo,
   ConnectorToolInfo,
   ConnectorUserConfigField,
   CustomConnectorInput,
   CustomConnectorRecord,
+  RemoteConnectorAuthMode,
+  RemoteConnectorRecipe,
 } from '../../services/connectors/types.js'
 import {
   createCustomConnectorAdapter,
@@ -35,6 +38,7 @@ import {
   updateCustomConnector,
 } from '../../services/connectors/customRegistry.js'
 import {
+  buildHttpApiBridgeAuth,
   materializeHttpApiBridge,
   validateHttpApiSpec,
 } from '../../services/connectors/httpApiBridge.js'
@@ -46,13 +50,19 @@ import {
   BUILTIN_CONNECTOR_MARKETPLACE,
   type InstallConnectorPluginOptions,
 } from '../../services/connectors/pluginBridge.js'
-import { getRemoteRecipe } from '../../services/connectors/remoteCatalog.js'
+import { getRemoteCatalogEntry, getRemoteRecipe } from '../../services/connectors/remoteCatalog.js'
+import {
+  getAvailableRemoteAuthModes,
+  getRemoteEndpointForAuthMode,
+  resolveRemoteRecipe,
+} from '../../services/connectors/remoteConnector.js'
 import {
   approveTrust as approveTrustEntry,
   computeConnectorTrustHash,
   getTrustState,
   revokeTrust,
 } from '../../services/connectors/trustStore.js'
+import { clearAllServerOAuthStateByName } from '../../services/mcp/auth.js'
 import { classifyMcpConnectionError, McpConnectionError } from '../../services/mcp/connectionErrors.js'
 import { isEnabledPluginSettingValue } from '../../utils/plugins/dependencyResolver.js'
 import { loadInstalledPluginsV2 } from '../../utils/plugins/installedPluginsManager.js'
@@ -135,7 +145,11 @@ export type ConnectorImportCommitResult = {
 
 export type ConnectorServiceDependencies = {
   definitions: readonly ConnectorDefinition[]
-  createAdapter(def: ConnectorDefinition, root: string): ConnectorAdapter
+  createAdapter(
+    def: ConnectorDefinition,
+    root: string,
+    options?: { authMode?: RemoteConnectorAuthMode },
+  ): ConnectorAdapter
   createCustomAdapter?(record: CustomConnectorRecord, root: string): ConnectorAdapter
   bridge: Bridge
   root: string
@@ -362,15 +376,53 @@ function resolvePluginManifestPathSync(
   return null
 }
 
-function readPluginMcpEndpoints(installPath: string, manifestMcpServers: unknown): {
+function safeHttpsHomepage(raw: unknown): string | undefined {
+  if (typeof raw !== 'string' || !raw.trim()) return undefined
+  try {
+    const url = new URL(raw.trim())
+    if (url.protocol !== 'https:' || url.username || url.password) return undefined
+    return url.href
+  } catch {
+    return undefined
+  }
+}
+
+function extractEnvVarPlaceholders(value: unknown): string[] {
+  const vars = new Set<string>()
+  const scan = (input: unknown) => {
+    if (typeof input === 'string') {
+      // Only extract required ${VAR} placeholders without a :-default fallback,
+      // matching expandEnvVarsInString in src/services/mcp/envExpansion.ts.
+      for (const match of input.matchAll(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g)) {
+        const name = match[1]
+        if (name && name !== 'CLAUDE_PLUGIN_ROOT' && name !== 'CLAUDE_PLUGIN_DATA') {
+          vars.add(name)
+        }
+      }
+      return
+    }
+    if (Array.isArray(input)) {
+      for (const item of input) scan(item)
+      return
+    }
+    if (input && typeof input === 'object') {
+      for (const v of Object.values(input as Record<string, unknown>)) scan(v)
+    }
+  }
+  scan(value)
+  return [...vars]
+}
+
+function readPluginMcpEndpoints(installPath: string, manifestMcpServers: unknown, pluginName: string): {
   hasMcp: boolean
   serverCount: number
   remoteUrls: string[]
   transport?: 'http' | 'sse' | 'stdio'
+  servers: ConnectorPluginMcpServer[]
 } {
   const remoteUrls: string[] = []
   const seenUrls = new Set<string>()
-  const serverNames = new Set<string>()
+  const serversByName = new Map<string, ConnectorPluginMcpServer>()
   let transport: 'http' | 'sse' | 'stdio' | undefined
 
   const inspectServersMap = (servers: unknown, wrapped: boolean) => {
@@ -383,18 +435,55 @@ function readPluginMcpEndpoints(installPath: string, manifestMcpServers: unknown
         typeof rec.command === 'string' ||
         typeof rec.type === 'string'
       if (!wrapped && !looksLikeMcpServer) continue
-      serverNames.add(serverName)
+      const requiresEnvVars = extractEnvVarPlaceholders({
+        url: rec.url,
+        headers: rec.headers,
+        env: rec.env,
+        args: rec.args,
+      })
+      const missingEnvVars = requiresEnvVars.filter((varName) => !process.env[varName]?.trim())
+      const headers = rec.headers && typeof rec.headers === 'object' && !Array.isArray(rec.headers)
+        ? (rec.headers as Record<string, unknown>)
+        : undefined
+      const authHeaderEntries = headers
+        ? Object.entries(headers).filter(
+            ([k, v]) =>
+              /^(?:authorization|x-api-key|api-key|open-authorization)$/i.test(k) &&
+              typeof v === 'string' &&
+              v.trim().length > 0,
+          )
+        : []
+      const hasAuthHeader = authHeaderEntries.length > 0
+      const hasStaticAuthHeader = authHeaderEntries.some(([, v]) => !(v as string).includes('${'))
       if (typeof rec.url === 'string') {
         const normalized = normalizeEndpointUrl(rec.url)
         if (normalized && !seenUrls.has(normalized)) {
           seenUrls.add(normalized)
           remoteUrls.push(normalized)
         }
+        const serverTransport: 'http' | 'sse' = rec.type === 'sse' ? 'sse' : 'http'
         if (!transport) {
-          transport = rec.type === 'sse' ? 'sse' : 'http'
+          transport = serverTransport
         }
-      } else if (typeof rec.command === 'string' && !transport) {
-        transport = 'stdio'
+        serversByName.set(serverName, {
+          name: serverName,
+          runtimeName: `plugin:${pluginName}:${serverName}`,
+          transport: serverTransport,
+          ...(normalized ? { url: normalized } : {}),
+          ...(requiresEnvVars.length > 0 ? { requiresEnvVars, missingEnvVars } : {}),
+          ...(hasStaticAuthHeader ? { hasStaticAuthHeader } : {}),
+          ...(hasAuthHeader ? { hasAuthHeader } : {}),
+        })
+      } else if (typeof rec.command === 'string') {
+        if (!transport) {
+          transport = 'stdio'
+        }
+        serversByName.set(serverName, {
+          name: serverName,
+          runtimeName: `plugin:${pluginName}:${serverName}`,
+          transport: 'stdio',
+          ...(requiresEnvVars.length > 0 ? { requiresEnvVars, missingEnvVars } : {}),
+        })
       }
     }
   }
@@ -431,7 +520,8 @@ function readPluginMcpEndpoints(installPath: string, manifestMcpServers: unknown
   readContainedJsonFile('.mcp.json')
   readContainedJsonFile('mcp.json')
 
-  return { hasMcp: serverNames.size > 0, serverCount: serverNames.size, remoteUrls, transport }
+  const servers = [...serversByName.values()]
+  return { hasMcp: servers.length > 0, serverCount: servers.length, remoteUrls, transport, servers }
 }
 
 function readPluginSkills(installPath: string, manifestSkills?: unknown): ConnectorSkillInfo[] {
@@ -785,7 +875,8 @@ function discoverThirdPartyPluginConnectors(
         manifest = {}
       }
 
-      const mcpInfo = readPluginMcpEndpoints(installPath, manifest.mcpServers)
+      const displayName = typeof manifest.name === 'string' && manifest.name.trim() ? manifest.name.trim() : pluginName
+      const mcpInfo = readPluginMcpEndpoints(installPath, manifest.mcpServers, displayName)
       const skills = readPluginSkills(installPath, manifest.skills)
       const pluginComponents: ConnectorPluginComponents = {
         skills: skills.length,
@@ -844,11 +935,10 @@ function discoverThirdPartyPluginConnectors(
         (typeof manifest.version === 'string' && manifest.version) ||
         '1.0.0'
       const description = typeof manifest.description === 'string' ? manifest.description : ''
-      const displayName = typeof manifest.name === 'string' && manifest.name.trim() ? manifest.name.trim() : pluginName
       const homepage =
-        typeof manifest.homepage === 'string' && manifest.homepage.trim()
-          ? manifest.homepage.trim()
-          : 'https://github.com/NanmiCoder/cc-haha'
+        safeHttpsHomepage(manifest.homepage) ?? 'https://github.com/NanmiCoder/cc-haha'
+
+      const hasMissingEnvVars = mcpInfo.servers.some((srv) => (srv.missingEnvVars?.length ?? 0) > 0)
 
       let connection: ConnectorDto['connection']
       let status: ConnectorDto['status']
@@ -857,7 +947,7 @@ function discoverThirdPartyPluginConnectors(
         connection = 'disconnected'
         status = 'disabled'
         runtime = 'missing'
-      } else if (hasMissingRequiredConfig) {
+      } else if (hasMissingRequiredConfig || hasMissingEnvVars) {
         connection = 'needs-auth'
         status = 'needs-auth'
         runtime = 'missing'
@@ -912,6 +1002,7 @@ function discoverThirdPartyPluginConnectors(
         ...(pluginProjectPath ? { pluginProjectPath } : {}),
         ...(marketplace ? { pluginMarketplace: marketplace } : {}),
         pluginComponents,
+        ...(mcpInfo.servers.length > 0 ? { pluginMcpServers: mcpInfo.servers } : {}),
       })
     } catch {
       // Never let a single malformed third-party plugin crash connector discovery
@@ -983,6 +1074,31 @@ export class ConnectorService {
     }
   }
 
+  private resolveRemoteAuthMode(
+    def: ConnectorDefinition,
+    state: ConnectorRecord,
+    remoteRecipe: RemoteConnectorRecipe | undefined,
+    optionSummary?: { configuredSecretKeys: string[] },
+  ): RemoteConnectorAuthMode | undefined {
+    if (!remoteRecipe) return undefined
+    const allowed = getAvailableRemoteAuthModes(remoteRecipe)
+    if (state.selectedAuthMode && allowed.includes(state.selectedAuthMode)) {
+      return state.selectedAuthMode
+    }
+    // Backward compatibility: preserve existing v1 API-key installs when a
+    // catalog entry upgrades its primary mode to OAuth with an API-key fallback.
+    if (
+      state.installed &&
+      !state.selectedAuthMode &&
+      remoteRecipe.alternateAuth?.type === 'api-key' &&
+      optionSummary &&
+      optionSummary.configuredSecretKeys.length > 0
+    ) {
+      return 'api-key'
+    }
+    return remoteRecipe.auth.type
+  }
+
   private buildBuiltinDto(
     def: ConnectorDefinition,
     enabledPluginsSnapshot?: Record<string, unknown> | null,
@@ -991,22 +1107,59 @@ export class ConnectorService {
     const disabledTools = state.disabledTools
     const tools = applyDisabledToolsOverlay(state.tools, disabledTools)
     const remoteRecipe = getRemoteRecipe(def.id)
-    const userConfigFields = remoteRecipe?.userConfig && remoteRecipe.userConfig.length > 0
-      ? remoteRecipe.userConfig
-      : def.setupFields?.map((field) => ({
-          key: field.key,
-          type: 'string' as const,
-          title: field.label,
-          ...(field.placeholder ? { placeholder: field.placeholder } : {}),
-          ...(field.secret ? { sensitive: true } : {}),
+    const catalogEntry = remoteRecipe ? getRemoteCatalogEntry(def.id) : undefined
+    const availableAuthModes = remoteRecipe ? getAvailableRemoteAuthModes(remoteRecipe) : undefined
+    const supportsApiKey = Boolean(
+      remoteRecipe &&
+      (remoteRecipe.auth.type === 'api-key' || remoteRecipe.alternateAuth?.type === 'api-key'),
+    )
+    const apiKeyField: ConnectorUserConfigField | undefined = supportsApiKey
+      ? {
+          key: 'apiKey',
+          type: 'string',
+          title: 'API Key / Token',
+          ...(catalogEntry?.apiKeyPlaceholder ? { placeholder: catalogEntry.apiKeyPlaceholder } : {}),
+          ...(catalogEntry?.credentialHint ? { description: catalogEntry.credentialHint } : {}),
+          sensitive: true,
           required: true,
-        }))
-    const optionSummary =
+        }
+      : undefined
+    const shouldReadOptionSummary = Boolean(
       (this.deps.includeInstalledPlugins || this.deps.optionStore) &&
-      userConfigFields &&
-      userConfigFields.length > 0
-        ? this.optionStore.getSummary(def.pluginId)
+      (supportsApiKey || (remoteRecipe?.userConfig && remoteRecipe.userConfig.length > 0) || (def.setupFields && def.setupFields.length > 0)),
+    )
+    const optionSummary = shouldReadOptionSummary ? this.optionStore.getSummary(def.pluginId) : undefined
+    const effectiveAuthMode = this.resolveRemoteAuthMode(def, state, remoteRecipe, optionSummary)
+    const effectiveEndpoint = remoteRecipe ? getRemoteEndpointForAuthMode(remoteRecipe, effectiveAuthMode) : undefined
+
+    const userConfigFields: ConnectorUserConfigField[] | undefined =
+      remoteRecipe?.userConfig && remoteRecipe.userConfig.length > 0
+        ? remoteRecipe.userConfig
+        : remoteRecipe
+          ? effectiveAuthMode === 'api-key' && apiKeyField
+            ? [apiKeyField]
+            : undefined
+          : def.setupFields?.map((field) => ({
+              key: field.key,
+              type: 'string' as const,
+              title: field.label,
+              ...(field.placeholder ? { placeholder: field.placeholder } : {}),
+              ...(field.description ? { description: field.description } : {}),
+              ...(field.secret ? { sensitive: true } : {}),
+              required: true,
+            }))
+
+    const alternateConfigFields =
+      availableAuthModes && availableAuthModes.length > 1 && apiKeyField
+        ? { 'api-key': [apiKeyField] }
         : undefined
+    const authEndpoints =
+      remoteRecipe && availableAuthModes && availableAuthModes.length > 1
+        ? Object.fromEntries(
+            availableAuthModes.map((mode) => [mode, getRemoteEndpointForAuthMode(remoteRecipe, mode)]),
+          )
+        : undefined
+
     const enabledPlugins =
       enabledPluginsSnapshot !== undefined ? enabledPluginsSnapshot : this.readUserEnabledPlugins()
     const settingsOutOfSync =
@@ -1022,11 +1175,22 @@ export class ConnectorService {
       def.transport ?? (remoteRecipe ? 'mcp' : def.collection === 'tools' ? 'skills' : 'cli')
     return {
       ...def,
+      ...(remoteRecipe && effectiveAuthMode !== 'api-key' ? { setupFields: undefined } : {}),
       transport: resolvedTransport,
       source: 'builtin',
       editable: false,
       removable: false,
-      ...(remoteRecipe ? { mcpTransport: remoteRecipe.transport, authType: remoteRecipe.auth.type, endpoint: remoteRecipe.endpoint } : {}),
+      ...(remoteRecipe
+        ? {
+            mcpTransport: remoteRecipe.transport,
+            authType: effectiveAuthMode ?? remoteRecipe.auth.type,
+            selectedAuthMode: effectiveAuthMode ?? remoteRecipe.auth.type,
+            endpoint: effectiveEndpoint ?? remoteRecipe.endpoint,
+          }
+        : {}),
+      ...(availableAuthModes && availableAuthModes.length > 1 ? { availableAuthModes } : {}),
+      ...(authEndpoints ? { authEndpoints } : {}),
+      ...(alternateConfigFields ? { alternateConfigFields } : {}),
       supported: def.platforms.includes(this.deps.platform ?? `${process.platform}-${process.arch}`),
       installed: state.installed ?? false,
       installedVersion: state.installedVersion,
@@ -1154,9 +1318,16 @@ export class ConnectorService {
     for (const item of known) {
       existingPluginIds.add(item.pluginId)
       if (item.connection === 'connected') {
-        const normalized = normalizeEndpointUrl(item.endpoint ?? item.homepage)
-        if (normalized && !connectedUrls.has(normalized)) {
-          connectedUrls.set(normalized, item)
+        const endpointUrls = [
+          ...(item.endpoint ? [item.endpoint] : []),
+          ...Object.values(item.authEndpoints ?? {}),
+        ]
+        const candidates = endpointUrls.length > 0 ? endpointUrls : [item.homepage]
+        for (const candidate of candidates) {
+          const normalized = normalizeEndpointUrl(candidate)
+          if (normalized && !connectedUrls.has(normalized)) {
+            connectedUrls.set(normalized, item)
+          }
         }
       }
     }
@@ -1256,6 +1427,9 @@ export class ConnectorService {
     if (nextKind === 'http-api') {
       try {
         validateHttpApiSpec(nextHttpApi!)
+        const nextAuth = patch.auth !== undefined ? patch.auth : existing.auth
+        const nextHeaders = patch.headers !== undefined ? patch.headers : existing.headers
+        buildHttpApiBridgeAuth(nextAuth, nextHeaders)
       } catch (error) {
         throw ConnectorServiceError.badRequest(error instanceof Error ? error.message : String(error))
       }
@@ -1266,7 +1440,32 @@ export class ConnectorService {
     } catch (error) {
       throw ConnectorServiceError.badRequest(error instanceof Error ? error.message : String(error))
     }
-    this.materializeHttpApiForRecord(updated)
+    try {
+      this.materializeHttpApiForRecord(updated)
+    } catch (error) {
+      // Roll back custom.json if HTTP API bridge materialization rejects headers/fieldKeys.
+      try {
+        updateCustomConnector(id, existing, this.deps.root)
+      } catch {
+        // Best-effort rollback
+      }
+      throw ConnectorServiceError.badRequest(error instanceof Error ? error.message : String(error))
+    }
+
+    const oauthConnectionChanged =
+      existing.auth?.type === 'oauth' &&
+      (updated.kind !== existing.kind ||
+        updated.auth?.type !== 'oauth' ||
+        updated.endpoint !== existing.endpoint ||
+        updated.mcpTransport !== existing.mcpTransport ||
+        JSON.stringify(updated.headers ?? {}) !== JSON.stringify(existing.headers ?? {}))
+    if (oauthConnectionChanged) {
+      try {
+        clearAllServerOAuthStateByName(`plugin:${existing.id}:service`)
+      } catch {
+        // Best-effort cleanup of stale OAuth state for previous endpoint/auth mode
+      }
+    }
 
     const newHash = computeConnectorTrustHash(updated)
     if (patch.autoApproveTrust === true) {
@@ -1312,9 +1511,19 @@ export class ConnectorService {
       }
     }
     try {
+      clearAllServerOAuthStateByName(`plugin:${existing.id}:service`)
+    } catch {
+      // Best-effort cleanup of any stored OAuth tokens/client configs
+    }
+    try {
       this.optionStore.deleteOptions(existing.pluginId)
     } catch {
       // Best-effort cleanup
+    }
+    try {
+      rmSync(join(this.deps.root, 'custom', id), { recursive: true, force: true })
+    } catch {
+      // Best-effort cleanup of materialized bridge files even if never prepared
     }
     revokeTrust(id, this.deps.root)
     removeCustomConnector(id, this.deps.root)
@@ -1566,6 +1775,38 @@ export class ConnectorService {
     if (options.configuration && !['prepare', 'authenticate'].includes(action)) {
       throw ConnectorServiceError.badRequest('Configuration is only accepted during setup or authentication')
     }
+    if (options.authMode !== undefined) {
+      if (!['prepare', 'authenticate'].includes(action)) {
+        throw ConnectorServiceError.badRequest('authMode is only accepted during setup or authentication')
+      }
+      const remoteRecipe = customRecord ? undefined : getRemoteRecipe(def.id)
+      if (!remoteRecipe || !getAvailableRemoteAuthModes(remoteRecipe).includes(options.authMode)) {
+        throw ConnectorServiceError.badRequest('Unsupported authentication mode for this connector')
+      }
+      if (action === 'authenticate' && options.authMode === 'api-key') {
+        const storedState = this.persistence.get(id)
+        const optionSummary =
+          this.deps.includeInstalledPlugins || this.deps.optionStore
+            ? this.optionStore.getSummary(def.pluginId)
+            : { configuredFields: {}, configuredSecretKeys: [] }
+        const previousAuthMode = this.resolveRemoteAuthMode(def, storedState, remoteRecipe, optionSummary)
+        if (previousAuthMode !== 'api-key') {
+          const resolvedApiKey = resolveRemoteRecipe(remoteRecipe, 'api-key')
+          const fieldKey = resolvedApiKey.auth.type === 'api-key' ? (resolvedApiKey.auth.fieldKey ?? 'apiKey') : 'apiKey'
+          const provided = options.configuration?.[fieldKey]
+          const hasProvided = typeof provided === 'string' ? provided.trim().length > 0 : provided !== undefined
+          const hasStored =
+            optionSummary.configuredSecretKeys.includes(fieldKey) ||
+            optionSummary.configuredFields[fieldKey] !== undefined
+          if (!hasProvided && !hasStored) {
+            throw ConnectorServiceError.badRequest('Configure the connector API key first')
+          }
+        }
+      }
+    }
+    if (options.autoAuthenticate !== undefined && action !== 'prepare') {
+      throw ConnectorServiceError.badRequest('autoAuthenticate is only accepted during setup')
+    }
     if (
       action === 'prepare' &&
       current.installed &&
@@ -1605,11 +1846,48 @@ export class ConnectorService {
     const { id } = def
     let adapter: ConnectorAdapter | undefined
     let published = false
+    let inAutoAuthPhase = false
     const bridge = this.deps.bridge
     const signal = controller.signal
     const assertActive = () => {
       if (signal.aborted) throw new Error('Operation cancelled')
     }
+    const remoteRecipe = customRecord ? undefined : getRemoteRecipe(def.id)
+    const previousOptionSummary =
+      remoteRecipe && (this.deps.includeInstalledPlugins || this.deps.optionStore)
+        ? this.optionStore.getSummary(def.pluginId)
+        : undefined
+    const previousAuthMode = this.resolveRemoteAuthMode(def, previous, remoteRecipe, previousOptionSummary)
+    // Backward compatibility: when a dual-auth connector defaults to OAuth/none
+    // and an API caller passes configuration.apiKey without an explicit authMode,
+    // infer 'api-key' mode rather than failing with "does not use an API key".
+    const inferredApiKeyAuthMode: RemoteConnectorAuthMode | undefined =
+      remoteRecipe &&
+      !options.authMode &&
+      (action === 'prepare' || action === 'authenticate') &&
+      typeof options.configuration?.apiKey === 'string' &&
+      options.configuration.apiKey.trim().length > 0 &&
+      getAvailableRemoteAuthModes(remoteRecipe).includes('api-key')
+        ? 'api-key'
+        : undefined
+    const requestedAuthMode = options.authMode ?? inferredApiKeyAuthMode
+    const effectiveAuthMode = remoteRecipe ? (requestedAuthMode ?? previousAuthMode) : undefined
+    const authModeChanged = Boolean(
+      remoteRecipe && requestedAuthMode && previous.installed && requestedAuthMode !== previousAuthMode,
+    )
+    // Legacy v1 installations persisted `installed: true` without `selectedAuthMode`.
+    // When a connector upgrades from v1 api-key to default oauth with no stored key,
+    // rewrite the disk `.mcp.json` / `plugin.json` so sessions load the OAuth template.
+    const needsLegacyAuthRewrite = Boolean(
+      remoteRecipe &&
+      previous.installed &&
+      !previous.selectedAuthMode &&
+      effectiveAuthMode &&
+      effectiveAuthMode !== 'api-key',
+    )
+    const shouldRewritePluginForAuth = Boolean(
+      effectiveAuthMode && (authModeChanged || needsLegacyAuthRewrite),
+    )
     const progress = (phase: string, authUrl?: string) => {
       if (
         ![
@@ -1637,6 +1915,79 @@ export class ConnectorService {
         }
       }
     }
+    const runAuthAndVerify = async (
+      installation: ConnectorInstallation,
+      forceInteractiveAuth: boolean,
+    ): Promise<void> => {
+      if (!adapter) throw new Error('Connector adapter not initialized')
+      let checked
+      if (forceInteractiveAuth) {
+        progress('authorizing')
+        assertActive()
+        await adapter.authenticate(installation, signal, progress)
+        assertActive()
+        progress('checking')
+        assertActive()
+        checked = await adapter.check(installation, signal)
+        assertActive()
+      } else {
+        progress('checking')
+        assertActive()
+        checked = await adapter.check(installation, signal)
+        assertActive()
+        if ((action === 'authenticate' || options.autoAuthenticate) && checked.authenticated === false) {
+          progress('authorizing')
+          assertActive()
+          await adapter.authenticate(installation, signal, progress)
+          assertActive()
+          progress('checking')
+          assertActive()
+          checked = await adapter.check(installation, signal)
+          assertActive()
+        }
+      }
+      const disabledTools = customRecord?.disabledTools ?? this.persistence.get(id).disabledTools
+      this.patch(id, {
+        lastCheckedAt: new Date().toISOString(),
+        accountLabel: checked.accountLabel,
+        verification: checked.verification,
+        ...(checked.tools ? { tools: applyDisabledToolsOverlay(checked.tools, disabledTools) } : {}),
+      })
+      if (!checked.authenticated) {
+        this.patch(id, {
+          connection: 'needs-auth',
+          runtime: 'missing',
+          enabled: false,
+          status: 'needs-auth',
+          error:
+            def.transport === 'mcp' && checked.verification === 'remote'
+              ? new McpConnectionError('authentication').message
+              : undefined,
+        })
+      } else {
+        this.patch(id, {
+          connection: 'connected',
+          sharedCredentialsAcknowledged: def.credentialMode === 'shared' ? true : undefined,
+        })
+        progress('enabling-plugin')
+        assertActive()
+        await bridge.setConnectorPluginEnabled(def, true)
+        assertActive()
+        progress('refreshing-sessions')
+        assertActive()
+        await bridge.reloadConnectorSessions(options.sessionId, def)
+        assertActive()
+        progress('verifying-runtime')
+        assertActive()
+        if (!(await bridge.isConnectorPluginReady(def))) throw new Error('Connector runtime is not ready')
+        assertActive()
+        this.patch(id, {
+          enabled: true,
+          runtime: 'ready',
+          status: checked.verification === 'remote' ? 'ready' : 'configured',
+        })
+      }
+    }
     try {
       if (customRecord) {
         adapter = this.createAdapterForCustom(customRecord, previous, action === 'prepare')
@@ -1644,6 +1995,7 @@ export class ConnectorService {
         adapter = this.deps.createAdapter(
           action === 'prepare' ? def : this.installedDefinition(def, previous),
           this.deps.root,
+          effectiveAuthMode ? { authMode: effectiveAuthMode } : undefined,
         )
       }
       if (action === 'authenticate' || action === 'check') {
@@ -1658,6 +2010,35 @@ export class ConnectorService {
         await bridge.setConnectorPluginEnabled(def, false)
         await bridge.reloadConnectorSessions(options.sessionId)
         assertActive()
+      }
+      if ((action === 'authenticate' || action === 'check') && shouldRewritePluginForAuth && effectiveAuthMode) {
+        const installation = this.persistence.get(id).installation!
+        // Detach any cached MCP transport for the previous auth mode before rewriting .mcp.json.
+        const prevAdapter = this.deps.createAdapter(
+          this.installedDefinition(def, previous),
+          this.deps.root,
+          previousAuthMode ? { authMode: previousAuthMode } : undefined,
+        )
+        await prevAdapter.deactivate().catch(() => {})
+        progress('installing-plugin')
+        assertActive()
+        await bridge.installConnectorPlugin(
+          this.installedDefinition(def, previous),
+          installation,
+          { authMode: effectiveAuthMode },
+        )
+        this.patch(id, { selectedAuthMode: effectiveAuthMode })
+        await bridge.setConnectorPluginEnabled(def, false)
+        await bridge.reloadConnectorSessions(options.sessionId)
+        assertActive()
+      } else if (
+        action === 'authenticate' &&
+        remoteRecipe &&
+        previous.installed &&
+        !previous.selectedAuthMode &&
+        effectiveAuthMode
+      ) {
+        this.patch(id, { selectedAuthMode: effectiveAuthMode })
       }
       if (options.configuration && Object.keys(options.configuration).length) {
         if (!adapter.configure || !['prepare', 'authenticate'].includes(action)) {
@@ -1675,11 +2056,14 @@ export class ConnectorService {
         assertActive()
         progress('installing-plugin')
         assertActive()
-        await bridge.installConnectorPlugin(
-          def,
-          installation,
-          customRecord ? { customRecord } : undefined,
-        )
+        const installOptions: InstallConnectorPluginOptions | undefined =
+          customRecord || effectiveAuthMode
+            ? {
+                ...(customRecord ? { customRecord } : {}),
+                ...(effectiveAuthMode ? { authMode: effectiveAuthMode } : {}),
+              }
+            : undefined
+        await bridge.installConnectorPlugin(def, installation, installOptions)
         published = true
         await bridge.setConnectorPluginEnabled(def, false)
         assertActive()
@@ -1689,6 +2073,7 @@ export class ConnectorService {
           installation,
           installed: true,
           installedVersion: def.version,
+          ...(effectiveAuthMode ? { selectedAuthMode: effectiveAuthMode } : {}),
           sharedCredentialsAcknowledged: previous.sharedCredentialsAcknowledged ?? false,
           enabled: false,
           connection: 'needs-auth',
@@ -1716,64 +2101,19 @@ export class ConnectorService {
             status: 'configured',
             verification: 'local',
           })
+        } else if (options.autoAuthenticate && def.transport === 'mcp' && !customRecord) {
+          inAutoAuthPhase = true
+          this.patch(id, { status: 'authorizing' })
+          await runAuthAndVerify(installation, effectiveAuthMode === 'oauth')
         }
       } else if (action === 'authenticate' || action === 'check') {
         const installation = this.persistence.get(id).installation!
-        progress('checking')
-        assertActive()
-        let checked = await adapter.check(installation, signal)
-        assertActive()
-        if (action === 'authenticate' && checked.authenticated === false) {
-          progress('authorizing')
-          assertActive()
-          await adapter.authenticate(installation, signal, progress)
-          assertActive()
-          progress('checking')
-          assertActive()
-          checked = await adapter.check(installation, signal)
-          assertActive()
-        }
-        const disabledTools = customRecord?.disabledTools ?? this.persistence.get(id).disabledTools
-        this.patch(id, {
-          lastCheckedAt: new Date().toISOString(),
-          accountLabel: checked.accountLabel,
-          verification: checked.verification,
-          ...(checked.tools ? { tools: applyDisabledToolsOverlay(checked.tools, disabledTools) } : {}),
-        })
-        if (!checked.authenticated) {
-          this.patch(id, {
-            connection: 'needs-auth',
-            runtime: 'missing',
-            enabled: false,
-            status: 'needs-auth',
-            error:
-              def.transport === 'mcp' && checked.verification === 'remote'
-                ? new McpConnectionError('authentication').message
-                : undefined,
-          })
-        } else {
-          this.patch(id, {
-            connection: 'connected',
-            sharedCredentialsAcknowledged: def.credentialMode === 'shared' ? true : undefined,
-          })
-          progress('enabling-plugin')
-          assertActive()
-          await bridge.setConnectorPluginEnabled(def, true)
-          assertActive()
-          progress('refreshing-sessions')
-          assertActive()
-          await bridge.reloadConnectorSessions(options.sessionId, def)
-          assertActive()
-          progress('verifying-runtime')
-          assertActive()
-          if (!(await bridge.isConnectorPluginReady(def))) throw new Error('Connector runtime is not ready')
-          assertActive()
-          this.patch(id, {
-            enabled: true,
-            runtime: 'ready',
-            status: checked.verification === 'remote' ? 'ready' : 'configured',
-          })
-        }
+        const isOAuthConnector = Boolean(
+          (remoteRecipe && effectiveAuthMode === 'oauth') ||
+          (customRecord?.kind === 'mcp-remote' && customRecord.auth?.type === 'oauth'),
+        )
+        const forceOAuth = Boolean(action === 'authenticate' && isOAuthConnector)
+        await runAuthAndVerify(installation, forceOAuth)
       } else {
         await bridge.setConnectorPluginEnabled(def, false)
         this.patch(id, { enabled: false, runtime: 'missing', status: 'disabled' })
@@ -1788,6 +2128,7 @@ export class ConnectorService {
             installed: false,
             installedVersion: undefined,
             installation: undefined,
+            selectedAuthMode: undefined,
             sharedCredentialsAcknowledged: false,
             connection: 'disconnected',
             status: 'not-installed',
@@ -1809,7 +2150,7 @@ export class ConnectorService {
       if (!cancelled) {
         console.error(`[ConnectorService] ${action} failed for ${id} (phase=${failedPhase}): ${setupError}`)
       }
-      const rollbackNeeded = action === 'prepare' && !!previous.installed && !!previous.installation
+      const rollbackNeeded = action === 'prepare' && !inAutoAuthPhase && !!previous.installed && !!previous.installation
       let restored = false
       if (rollbackNeeded) {
         try {
@@ -1817,7 +2158,11 @@ export class ConnectorService {
           await bridge.installConnectorPlugin(
             oldDefinition,
             previous.installation!,
-            customRecord ? { customRecord: { ...customRecord, version: oldDefinition.version } } : undefined,
+            customRecord
+              ? { customRecord: { ...customRecord, version: oldDefinition.version } }
+              : previousAuthMode
+                ? { authMode: previousAuthMode }
+                : undefined,
           )
           await bridge.setConnectorPluginEnabled(oldDefinition, previous.enabled ?? false)
           await bridge.reloadConnectorSessions(options.sessionId, previous.enabled ? oldDefinition : undefined)
@@ -1842,7 +2187,7 @@ export class ConnectorService {
         }
       }
       if (cancelled && !persistenceFailed && !cleanupFailed) {
-        if (action === 'prepare' && (restored || (!rollbackNeeded && !published))) {
+        if (action === 'prepare' && !inAutoAuthPhase && (restored || (!rollbackNeeded && !published))) {
           this.patch(
             id,
             restored
@@ -1855,7 +2200,7 @@ export class ConnectorService {
                   connection: previous.installed ? 'needs-auth' : 'disconnected',
                 },
           )
-        } else if (action === 'authenticate' || action === 'check') {
+        } else if (action === 'authenticate' || action === 'check' || inAutoAuthPhase) {
           this.patch(id, {
             connection: 'needs-auth',
             runtime: 'missing',
@@ -1877,7 +2222,7 @@ export class ConnectorService {
         }
       } else {
         this.patch(id, {
-          ...(action === 'prepare' ? previous : {}),
+          ...(action === 'prepare' && !inAutoAuthPhase ? previous : {}),
           enabled: restored ? previous.enabled ?? false : false,
           runtime: 'error',
           status: 'error',
@@ -1907,12 +2252,12 @@ export function getConnectorService(): Promise<ConnectorService> {
     ([catalog, adapter, bridge, { getClaudeConfigHomeDir }, remoteCatalog, remoteAdapter, skillCatalog, skillAdapter]) =>
       new ConnectorService({
         definitions: catalog.ALL_CONNECTORS,
-        createAdapter: (definition, root) => {
+        createAdapter: (definition, root, adapterOptions) => {
           const bundle = skillCatalog.getSkillRecipe(definition.id, definition.version)
           if (bundle) return skillAdapter.createSkillBundleAdapter(definition, root, bundle)
           const remote = remoteCatalog.getRemoteRecipe(definition.id)
           return remote
-            ? remoteAdapter.createRemoteConnectorAdapter(definition, root, remote)
+            ? remoteAdapter.createRemoteConnectorAdapter(definition, root, remote, undefined, adapterOptions?.authMode)
             : adapter.createConnectorAdapter(definition, root)
         },
         bridge,

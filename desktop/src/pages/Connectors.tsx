@@ -1,4 +1,4 @@
-import { forwardRef, useEffect, useState, type ButtonHTMLAttributes } from 'react'
+import { forwardRef, useEffect, useRef, useState, type ButtonHTMLAttributes } from 'react'
 import { Check, ChevronDown } from 'lucide-react'
 import { useTranslation, type TranslationKey } from '@/i18n'
 import { Dropdown } from '@/components/ui/Dropdown'
@@ -12,8 +12,9 @@ import { Skeleton } from '@/components/ui/Skeleton'
 import { EmptyState } from '@/components/ui/EmptyState'
 import { ErrorState } from '@/components/ui/ErrorState'
 import { ConnectorRow, type ConnectorRowBadge } from '@/components/connectors/ConnectorRow'
-import { ConnectorDetailModal } from '@/components/connectors/ConnectorDetailModal'
+import { ConnectorDetailModal, type PluginMcpRuntimeState } from '@/components/connectors/ConnectorDetailModal'
 import { CustomConnectorModal } from '@/components/connectors/CustomConnectorModal'
+import { mcpApi } from '@/api/mcp'
 import { pluginsApi } from '@/api/plugins'
 import { useConnectorStore } from '@/stores/connectorStore'
 import { usePluginStore } from '@/stores/pluginStore'
@@ -23,6 +24,7 @@ import { SETTINGS_TAB_ID, useTabStore } from '@/stores/tabStore'
 import { useUIStore } from '@/stores/uiStore'
 import { getDesktopHost } from '@/lib/desktopHost'
 import {
+  getEffectiveAuthMode,
   getEffectiveConfigFields,
   hasStoredCredentials,
   isCustomConnector,
@@ -37,6 +39,8 @@ import type {
   ConnectorConfigurationValue,
   ConnectorDto,
   ConnectorId,
+  ConnectorPluginMcpServer,
+  RemoteConnectorAuthMode,
 } from '@/types/connector'
 
 const CATEGORIES = ['office', 'development', 'search', 'maps', 'data', 'design', 'productivity', 'finance', 'legal'] as const
@@ -135,6 +139,7 @@ export function Connectors({
   const resetFilters = () => { setFilter('all'); setRegion('all'); setCategory('all') }
 
   const [selected, setSelected] = useState<ConnectorId | null>(null)
+  const [selectedAuthMode, setSelectedAuthMode] = useState<RemoteConnectorAuthMode | undefined>(undefined)
   const [configuration, setConfiguration] = useState<ConnectorConfiguration>({})
   const [invalidFields, setInvalidFields] = useState<Record<string, string>>({})
   const [confirmation, setConfirmation] = useState<{ item: ConnectorDto, action: ConnectorAction, options: ConnectorActionOptions } | null>(null)
@@ -143,9 +148,49 @@ export function Connectors({
   const [uninstallPluginTarget, setUninstallPluginTarget] = useState<ConnectorDto | null>(null)
   const [uninstallingPlugin, setUninstallingPlugin] = useState(false)
   const [pluginActionPending, setPluginActionPending] = useState<Record<string, boolean>>({})
+  const [pluginMcpStates, setPluginMcpStates] = useState<Record<string, PluginMcpRuntimeState>>({})
   const [editingCustom, setEditingCustom] = useState<ConnectorDto | null>(null)
   const [localError, setLocalError] = useState<string | null>(null)
   const [starting, setStarting] = useState(false)
+  const openedAuthKeysRef = useRef<Set<string>>(new Set())
+  const mountedRef = useRef(true)
+  const pluginMcpPollTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map())
+  const pluginMcpSessionGenRef = useRef(0)
+  const activePluginMcpAuthRef = useRef<Map<string, { cwd?: string }>>(new Map())
+
+  const resetPluginMcpAuthorizationSession = (updateState = true) => {
+    pluginMcpSessionGenRef.current += 1
+    for (const timer of pluginMcpPollTimersRef.current.values()) clearTimeout(timer)
+    pluginMcpPollTimersRef.current.clear()
+    const activeEntries = [...activePluginMcpAuthRef.current.entries()]
+    activePluginMcpAuthRef.current.clear()
+    for (const [runtimeName, { cwd }] of activeEntries) {
+      void Promise.resolve(mcpApi.cancelMcpAuthorize?.(runtimeName, cwd)).catch(() => {})
+    }
+    if (updateState) {
+      setPluginMcpStates((prev) => {
+        let changed = false
+        const next: Record<string, PluginMcpRuntimeState> = {}
+        for (const [key, state] of Object.entries(prev)) {
+          if (state.authorizing || state.loading || state.authUrl) {
+            changed = true
+            next[key] = { ...state, authorizing: false, loading: false, authUrl: undefined }
+          } else {
+            next[key] = state
+          }
+        }
+        return changed ? next : prev
+      })
+    }
+  }
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      resetPluginMcpAuthorizationSession(false)
+    }
+  }, [])
 
   const handleQueryChange = (value: string) => {
     setQuery(value)
@@ -172,13 +217,16 @@ export function Connectors({
     return () => { clearTimeout(timer); controller.abort() }
   }, [operating, refresh])
 
-  const nativeText = (item: ConnectorDto, field: 'name' | 'description' | 'example' | 'requirements') => {
+  const nativeText = (item: ConnectorDto, field: 'name' | 'description' | 'example' | 'requirements' | 'credentialHint') => {
     if (!isCustomConnector(item) && !isPluginConnector(item)) {
       const key = `connectors.${item.id}.${field}` as TranslationKey
       const translated = t(key)
       if (translated !== key) return translated
-      if (item.id === 'feishu' || item.id === 'dingtalk' || item.id === 'wecom') return t(`connectors.${item.id}.${field}`)
+      if (field !== 'credentialHint' && (item.id === 'feishu' || item.id === 'dingtalk' || item.id === 'wecom')) {
+        return t(`connectors.${item.id}.${field}`)
+      }
     }
+    if (field === 'credentialHint') return item.credentialHint || ''
     if (field === 'name') return item.displayName || item.packageName || item.id
     if (field === 'description') return item.description || item.capabilities?.join(' · ') || ''
     if (field === 'example') return item.example?.trim() || t('connectors.remoteExample', { name: item.displayName || item.id })
@@ -215,6 +263,73 @@ export function Connectors({
   const phaseLabel = (phase: string) => t(PHASE_KEYS[phase] || 'connectors.waiting')
   const detail = items.find((item) => item.id === selected) ?? null
 
+  // Automatically open safe OAuth / CLI authorization URLs once per operation
+  // when the user is actively viewing the connector modal (keeping the manual
+  // button visible as a fallback if the browser tab was closed or blocked).
+  useEffect(() => {
+    if (!detail || !detail.operation?.authUrl) return
+    const safe = safeConnectorUrl(detail.operation.authUrl)
+    if (!safe) return
+    const key = `${detail.id}:${detail.operation.id}:${safe}`
+    if (openedAuthKeysRef.current.has(key)) return
+    openedAuthKeysRef.current.add(key)
+    void Promise.resolve(getDesktopHost().shell.open(safe)).catch(() => {})
+  }, [detail?.id, detail?.operation?.id, detail?.operation?.authUrl])
+
+  const pluginMcpServerKey =
+    detail && isPluginConnector(detail) && detail.enabled && detail.pluginMcpServers?.length
+      ? detail.pluginMcpServers.map((srv) => srv.runtimeName).join('\0')
+      : ''
+
+  // Load live MCP status for third-party plugins that declare MCP servers.
+  useEffect(() => {
+    if (!detail || !isPluginConnector(detail) || !detail.enabled || !pluginMcpServerKey) {
+      return
+    }
+    let cancelled = false
+    const runtimeNames = pluginMcpServerKey.split('\0').filter(Boolean)
+    const state = useSessionStore.getState() as {
+      sessions?: Array<{ id: string; workDir?: string }>
+      activeSessionId?: string | null
+    }
+    const activeSession = state.sessions?.find((session) => session.id === state.activeSessionId)
+    const cwd = detail.pluginProjectPath || activeSession?.workDir || undefined
+    for (const runtimeName of runtimeNames) {
+      if (activePluginMcpAuthRef.current.has(runtimeName)) continue
+      setPluginMcpStates((prev) => ({
+        ...prev,
+        [runtimeName]: { ...prev[runtimeName], loading: true },
+      }))
+      void mcpApi.status(runtimeName, cwd)
+        .then(({ server }) => {
+          if (cancelled || !mountedRef.current) return
+          setPluginMcpStates((prev) => ({
+            ...prev,
+            [runtimeName]: {
+              ...prev[runtimeName],
+              status: server.status,
+              loading: false,
+              error: server.status === 'failed' ? server.statusDetail : undefined,
+            },
+          }))
+        })
+        .catch(() => {
+          if (cancelled || !mountedRef.current) return
+          setPluginMcpStates((prev) => ({
+            ...prev,
+            [runtimeName]: {
+              ...prev[runtimeName],
+              status: prev[runtimeName]?.status ?? 'unknown',
+              loading: false,
+            },
+          }))
+        })
+    }
+    return () => {
+      cancelled = true
+    }
+  }, [detail?.id, detail?.enabled, detail?.pluginProjectPath, pluginMcpServerKey])
+
   const initConfigForItem = (item: ConnectorDto): ConnectorConfiguration => {
     if (!item.configuredFields) return {}
     const initial: ConnectorConfiguration = {}
@@ -225,9 +340,20 @@ export function Connectors({
     return initial
   }
 
+  const resolveInitialAuthMode = (item?: ConnectorDto): RemoteConnectorAuthMode | undefined => {
+    if (!item?.availableAuthModes?.length) return undefined
+    const candidate = item.selectedAuthMode ?? item.authType
+    if (candidate === 'none' || candidate === 'oauth' || candidate === 'api-key') {
+      return candidate
+    }
+    return item.availableAuthModes[0]
+  }
+
   const showDetail = (item: ConnectorDto) => {
     if (selected !== item.id) {
+      resetPluginMcpAuthorizationSession(true)
       setConfiguration(initConfigForItem(item))
+      setSelectedAuthMode(resolveInitialAuthMode(item))
       setInvalidFields({})
       setLocalError(null)
     }
@@ -235,7 +361,9 @@ export function Connectors({
   }
 
   const closeDetail = () => {
+    resetPluginMcpAuthorizationSession(true)
     setSelected(null)
+    setSelectedAuthMode(undefined)
     setConfiguration({})
     setInvalidFields({})
     setLocalError(null)
@@ -245,13 +373,21 @@ export function Connectors({
   // catalog has it (the modal reads `items`, so an early id simply waits).
   useEffect(() => {
     if (!focusConnectorId) return
+    resetPluginMcpAuthorizationSession(true)
     const target = items.find((item) => item.id === focusConnectorId)
     setConfiguration(target ? initConfigForItem(target) : {})
+    setSelectedAuthMode(resolveInitialAuthMode(target))
     setInvalidFields({})
     setLocalError(null)
     setSelected(focusConnectorId)
     onFocusHandled?.()
   }, [focusConnectorId, onFocusHandled, items])
+
+  const handleAuthModeChange = (nextMode: RemoteConnectorAuthMode) => {
+    setSelectedAuthMode(nextMode)
+    setInvalidFields({})
+    setLocalError(null)
+  }
 
   const handleConfigChange = (key: string, value: ConnectorConfigurationValue) => {
     setConfiguration((state) => ({ ...state, [key]: value }))
@@ -265,11 +401,31 @@ export function Connectors({
 
   const requestAction = (item: ConnectorDto, action: ConnectorAction, fromDetail = false) => {
     if (!(management && action === 'remove' && !fromDetail)) showDetail(item)
-    const fields = isTool(item) ? [] : getEffectiveConfigFields(item)
+    const activeAuthMode = item.id === selected ? selectedAuthMode : resolveInitialAuthMode(item)
+    const effectiveAuthType = getEffectiveAuthMode(item, activeAuthMode)
+    const fields = isTool(item) ? [] : getEffectiveConfigFields(item, activeAuthMode)
     const configAction = action === 'prepare' || action === 'authenticate'
-    if (fields.length && configAction && !fromDetail) return
-    const values = fromDetail && configAction ? configuration : {}
-    if (fields.length && configAction && action === 'authenticate') {
+    // Updating an already-installed connector runs `prepare` without changing
+    // saved credentials; sending pre-populated non-sensitive fields there fails
+    // the server guard ("Use authentication to change credentials on an installed connector").
+    const sendConfigOnAction = action === 'authenticate' || (action === 'prepare' && !item.installed)
+    if (fields.length && sendConfigOnAction && !fromDetail) return
+    const values = fromDetail && sendConfigOnAction ? configuration : {}
+    const isBuiltinRemotePrepareWithAuthType = Boolean(
+      action === 'prepare'
+      && !item.installed
+      && !isTool(item)
+      && !isCustomConnector(item)
+      && !isPluginConnector(item)
+      && item.transport === 'mcp'
+      && effectiveAuthType !== undefined,
+    )
+    const requiresFieldValidation = Boolean(
+      fields.length
+      && configAction
+      && (action === 'authenticate' || (isBuiltinRemotePrepareWithAuthType && effectiveAuthType === 'api-key')),
+    )
+    if (requiresFieldValidation) {
       // Any typed field selects the "replace the stored credential" path, so
       // every required setup field must be complete. An entirely blank form is
       // only valid when a credential is already stored; otherwise the missing
@@ -277,14 +433,24 @@ export function Connectors({
       const entered = Object.values(values).some(isConfigValueEntered)
       const savedSecrets = new Set(item.configuredSecretKeys ?? [])
       const missing: Record<string, string> = {}
-      if (entered || !hasStoredCredentials(item)) {
+      if (entered || !hasStoredCredentials(item, activeAuthMode)) {
         for (const field of fields) {
           if (field.required === false) continue
           if (field.type === 'boolean') continue
+          if (field.default !== undefined && isConfigValueEntered(field.default)) continue
           const val = values[field.key]
           const hasValue = isConfigValueEntered(val)
-          const canKeepSavedSecret = Boolean(item.userConfigFields?.length && field.sensitive && savedSecrets.has(field.key))
-          if (!hasValue && !canKeepSavedSecret) {
+          const canKeepSavedSecret = Boolean(
+            (item.userConfigFields?.length || item.alternateConfigFields?.['api-key']?.length)
+            && field.sensitive
+            && savedSecrets.has(field.key),
+          )
+          const canKeepSavedNonSecret = Boolean(
+            !field.sensitive
+            && !(field.key in values)
+            && isConfigValueEntered(item.configuredFields?.[field.key]),
+          )
+          if (!hasValue && !canKeepSavedSecret && !canKeepSavedNonSecret) {
             missing[field.key] = t('connectors.fieldRequired')
           }
         }
@@ -302,12 +468,29 @@ export function Connectors({
         nonemptyValues[key] = value
       }
     }
-    const options: ConnectorActionOptions = Object.keys(nonemptyValues).length ? { configuration: nonemptyValues } : {}
+    const options: ConnectorActionOptions = {
+      ...(Object.keys(nonemptyValues).length ? { configuration: nonemptyValues } : {}),
+      ...(configAction && item.availableAuthModes?.length && activeAuthMode ? { authMode: activeAuthMode } : {}),
+      ...(isBuiltinRemotePrepareWithAuthType ? { autoAuthenticate: true } : {}),
+    }
     if ((!isTool(item) && item.credentialMode === 'shared' && (action === 'authenticate' || action === 'check')) || action === 'remove') {
       setConfirmation({ item, action, options })
     } else {
       void act(item.id, action, options)
-      setConfiguration({})
+      if (action === 'deactivate') {
+        setConfiguration({})
+      } else {
+        // Clear sensitive inputs after dispatch while keeping non-sensitive
+        // fields populated across prepare -> authenticate flows in the modal.
+        const secretKeys = new Set(fields.filter((field) => field.sensitive).map((field) => field.key))
+        setConfiguration((current) => {
+          const next: ConnectorConfiguration = {}
+          for (const [key, value] of Object.entries(current)) {
+            if (!secretKeys.has(key)) next[key] = value
+          }
+          return next
+        })
+      }
     }
   }
 
@@ -379,9 +562,10 @@ export function Connectors({
         payloadValues[field.key] = value
       }
     }
-    const { cwd } = resolvePluginTarget(item)
+    const { cwd, sessionId } = resolvePluginTarget(item)
     try {
       await pluginsApi.savePluginOptions({ id: item.pluginId, values: payloadValues, cwd })
+      await Promise.resolve(pluginsApi.reload?.(cwd, sessionId)).catch(() => {})
       addToast({ type: 'success', message: t('settings.plugins.optionsSaved', { name: name(item) }) })
       const secretKeys = new Set(fields.filter((field) => field.sensitive).map((field) => field.key))
       setConfiguration((current) => {
@@ -467,6 +651,212 @@ export function Connectors({
     useUIStore.getState().setPendingSettingsTab('plugins')
     useTabStore.getState().openTab(SETTINGS_TAB_ID, t('sidebar.settings'), 'settings')
     void usePluginStore.getState().fetchPluginDetail(item.pluginId, cwd)
+  }
+
+  const clearPluginMcpPollTimer = (runtimeName: string) => {
+    const existing = pluginMcpPollTimersRef.current.get(runtimeName)
+    if (existing) {
+      clearTimeout(existing)
+      pluginMcpPollTimersRef.current.delete(runtimeName)
+    }
+  }
+
+  const handleAuthorizePluginMcp = async (item: ConnectorDto, server: ConnectorPluginMcpServer) => {
+    const { cwd, sessionId } = resolvePluginTarget(item)
+    const runtimeName = server.runtimeName
+    const sessionGen = pluginMcpSessionGenRef.current
+    const isSessionActive = () => mountedRef.current && pluginMcpSessionGenRef.current === sessionGen
+    clearPluginMcpPollTimer(runtimeName)
+    activePluginMcpAuthRef.current.set(runtimeName, { cwd })
+    let openedUrl = false
+
+    const maybeOpen = async (url?: string) => {
+      if (!url || openedUrl || !isSessionActive()) return
+      const safe = safeConnectorUrl(url)
+      if (!safe) return
+      openedUrl = true
+      try {
+        await getDesktopHost().shell.open(safe)
+      } catch {
+        // Keep manual Open Auth Page fallback visible.
+      }
+    }
+
+    setPluginMcpStates((prev) => ({
+      ...prev,
+      [runtimeName]: { ...prev[runtimeName], authorizing: true, authUrl: undefined, error: undefined },
+    }))
+
+    const poll = (attemptsLeft: number) => {
+      if (!isSessionActive() || attemptsLeft <= 0) {
+        activePluginMcpAuthRef.current.delete(runtimeName)
+        if (isSessionActive()) {
+          setPluginMcpStates((prev) => ({
+            ...prev,
+            [runtimeName]: { ...prev[runtimeName], authorizing: false, authUrl: undefined },
+          }))
+        }
+        return
+      }
+      const timer = setTimeout(async () => {
+        pluginMcpPollTimersRef.current.delete(runtimeName)
+        if (!isSessionActive()) return
+        try {
+          const status = await mcpApi.getMcpAuthorizeStatus(runtimeName, cwd)
+          if (!isSessionActive()) return
+          if (status.authUrl) {
+            setPluginMcpStates((prev) => ({
+              ...prev,
+              [runtimeName]: { ...prev[runtimeName], authUrl: status.authUrl },
+            }))
+            await maybeOpen(status.authUrl)
+            if (!isSessionActive()) return
+          }
+          if (status.status === 'authorized' || status.status === 'connected') {
+            activePluginMcpAuthRef.current.delete(runtimeName)
+            setPluginMcpStates((prev) => ({
+              ...prev,
+              [runtimeName]: {
+                ...prev[runtimeName],
+                authorizing: false,
+                authUrl: undefined,
+                status: status.server?.status ?? 'connected',
+                error: undefined,
+              },
+            }))
+            await refresh()
+            return
+          }
+          if (status.status === 'failed' || status.status === 'error') {
+            activePluginMcpAuthRef.current.delete(runtimeName)
+            setPluginMcpStates((prev) => ({
+              ...prev,
+              [runtimeName]: {
+                ...prev[runtimeName],
+                authorizing: false,
+                authUrl: undefined,
+                status: 'failed',
+                error: status.error || t('connectors.error.setupFailed'),
+              },
+            }))
+            return
+          }
+          if (status.status === 'idle') {
+            activePluginMcpAuthRef.current.delete(runtimeName)
+            setPluginMcpStates((prev) => ({
+              ...prev,
+              [runtimeName]: { ...prev[runtimeName], authorizing: false, authUrl: undefined },
+            }))
+            return
+          }
+          poll(attemptsLeft - 1)
+        } catch (err) {
+          activePluginMcpAuthRef.current.delete(runtimeName)
+          if (!isSessionActive()) return
+          setPluginMcpStates((prev) => ({
+            ...prev,
+            [runtimeName]: {
+              ...prev[runtimeName],
+              authorizing: false,
+              authUrl: undefined,
+              error: err instanceof Error ? err.message : String(err),
+            },
+          }))
+        }
+      }, 1500)
+      pluginMcpPollTimersRef.current.set(runtimeName, timer)
+    }
+
+    try {
+      const started = await mcpApi.startMcpAuthorize(runtimeName, cwd, sessionId)
+      if (!isSessionActive()) return
+      if (started.authUrl) {
+        setPluginMcpStates((prev) => ({
+          ...prev,
+          [runtimeName]: { ...prev[runtimeName], authUrl: started.authUrl },
+        }))
+        await maybeOpen(started.authUrl)
+        if (!isSessionActive()) return
+      }
+      if (started.status === 'authorized' || started.status === 'connected') {
+        activePluginMcpAuthRef.current.delete(runtimeName)
+        setPluginMcpStates((prev) => ({
+          ...prev,
+          [runtimeName]: {
+            ...prev[runtimeName],
+            authorizing: false,
+            authUrl: undefined,
+            status: started.server?.status ?? 'connected',
+            error: undefined,
+          },
+        }))
+        await refresh()
+        return
+      }
+      if (started.status === 'failed' || started.status === 'error') {
+        activePluginMcpAuthRef.current.delete(runtimeName)
+        setPluginMcpStates((prev) => ({
+          ...prev,
+          [runtimeName]: {
+            ...prev[runtimeName],
+            authorizing: false,
+            authUrl: undefined,
+            status: 'failed',
+            error: started.error || t('connectors.error.setupFailed'),
+          },
+        }))
+        return
+      }
+      poll(80)
+    } catch (err) {
+      activePluginMcpAuthRef.current.delete(runtimeName)
+      if (!isSessionActive()) return
+      setPluginMcpStates((prev) => ({
+        ...prev,
+        [runtimeName]: {
+          ...prev[runtimeName],
+          authorizing: false,
+          authUrl: undefined,
+          status: 'failed',
+          error: err instanceof Error ? err.message : String(err),
+        },
+      }))
+    }
+  }
+
+  const handleReconnectPluginMcp = async (item: ConnectorDto, server: ConnectorPluginMcpServer) => {
+    const { cwd, sessionId } = resolvePluginTarget(item)
+    const runtimeName = server.runtimeName
+    const sessionGen = pluginMcpSessionGenRef.current
+    setPluginMcpStates((prev) => ({
+      ...prev,
+      [runtimeName]: { ...prev[runtimeName], loading: true, error: undefined },
+    }))
+    try {
+      const result = await mcpApi.reconnect(runtimeName, cwd, sessionId)
+      if (!mountedRef.current || pluginMcpSessionGenRef.current !== sessionGen) return
+      setPluginMcpStates((prev) => ({
+        ...prev,
+        [runtimeName]: {
+          ...prev[runtimeName],
+          loading: false,
+          status: result.server.status,
+          error: result.server.status === 'failed' ? result.server.statusDetail : undefined,
+        },
+      }))
+      await refresh()
+    } catch (err) {
+      if (!mountedRef.current || pluginMcpSessionGenRef.current !== sessionGen) return
+      setPluginMcpStates((prev) => ({
+        ...prev,
+        [runtimeName]: {
+          ...prev[runtimeName],
+          loading: false,
+          status: 'failed',
+          error: err instanceof Error ? err.message : String(err),
+        },
+      }))
+    }
   }
 
   const handleConfirmDeleteCustom = async () => {
@@ -754,6 +1144,8 @@ export function Connectors({
         starting={starting}
         configuration={configuration}
         invalidFields={invalidFields}
+        selectedAuthMode={selectedAuthMode}
+        onAuthModeChange={handleAuthModeChange}
         name={name}
         nativeText={nativeText}
         isTool={isTool}
@@ -774,6 +1166,9 @@ export function Connectors({
         onTogglePlugin={handleTogglePlugin}
         onUninstallPlugin={(item) => setUninstallPluginTarget(item)}
         onManagePlugin={handleManagePlugin}
+        pluginMcpStates={pluginMcpStates}
+        onAuthorizePluginMcp={(item, srv) => void handleAuthorizePluginMcp(item, srv)}
+        onReconnectPluginMcp={(item, srv) => void handleReconnectPluginMcp(item, srv)}
       />
 
       <CustomConnectorModal

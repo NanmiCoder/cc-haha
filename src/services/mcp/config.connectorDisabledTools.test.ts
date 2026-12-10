@@ -10,12 +10,15 @@ import {
   setCustomConnectorDisabledTools,
 } from '../connectors/customRegistry.js'
 import { resolvePluginMcpEnvironment } from '../../utils/plugins/mcpPluginIntegration.js'
+import { getEmptyToolPermissionContext, type Tool } from '../../Tool.js'
+import { assembleToolPool } from '../../tools.js'
 import {
   clearMcpToolsCacheForServer,
   clearServerCache,
   connectToServer,
   fetchToolsForClient,
   fetchToolsForClientStrict,
+  getMcpToolsCommandsAndResources,
   redactMcpHeadersForLogging,
   sanitizeMcpUrlForLogging,
 } from './client.js'
@@ -299,6 +302,91 @@ describe('MCP connector per-tool disablement & stdio cwd runtime wiring', () => 
       const text = readFileSync(file, 'utf8')
       expect(text).not.toContain('super-secret-header-123')
       expect(text).not.toContain('super-secret-query-987')
+    }
+  })
+
+  test('assembleToolPool filters connector-disabled tools live and TUI reload path refreshes tools on disable/re-enable', async () => {
+    const custom = createCustomConnector({
+      displayName: 'TUI Live Filter',
+      kind: 'mcp-remote',
+      endpoint: 'http://127.0.0.1:1/mcp',
+    })
+    const serverName = `plugin:${custom.id}:service`
+    const readToolName = buildConnectorDisallowedToolName(serverName, 'read_doc')
+    const writeToolName = buildConnectorDisallowedToolName(serverName, 'write_doc')
+    const mcpTools = [
+      { name: readToolName, isMcp: true, mcpInfo: { serverName, toolName: 'read_doc' } } as Tool,
+      { name: writeToolName, isMcp: true, mcpInfo: { serverName, toolName: 'write_doc' } } as Tool,
+    ]
+    const permissions = getEmptyToolPermissionContext()
+
+    // 1. assembleToolPool (shared by TUI REPL, subagents, headless) hides disabled tools immediately
+    expect(assembleToolPool(permissions, mcpTools).map(t => t.name)).toContain(writeToolName)
+    setCustomConnectorDisabledTools(custom.id, ['write_doc'])
+    const afterDisablePool = assembleToolPool(permissions, mcpTools).map(t => t.name)
+    expect(afterDisablePool).toContain(readToolName)
+    expect(afterDisablePool).not.toContain(writeToolName)
+    setCustomConnectorDisabledTools(custom.id, [])
+    expect(assembleToolPool(permissions, mcpTools).map(t => t.name)).toContain(writeToolName)
+
+    // 2. getMcpToolsCommandsAndResources (triggered by useManageMCPConnections on /reload-plugins)
+    //    refreshes filtered tools on an already-connected memoized server across disable & re-enable
+    const server = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const body = await req.json() as { id?: number | string; method?: string; params?: { protocolVersion?: string } }
+        if (body.method === 'initialize') {
+          return Response.json({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              protocolVersion: body.params?.protocolVersion ?? '2025-03-26',
+              capabilities: { tools: {} },
+              serverInfo: { name: 'tui-reload-test', version: '1.0.0' },
+            },
+          })
+        }
+        if (body.method === 'tools/list') {
+          return Response.json({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              tools: [
+                { name: 'read_doc', description: 'Read', inputSchema: { type: 'object', properties: {} } },
+                { name: 'write_doc', description: 'Write', inputSchema: { type: 'object', properties: {} } },
+              ],
+            },
+          })
+        }
+        return Response.json({ jsonrpc: '2.0', id: body.id, result: {} })
+      },
+    })
+    const cfg = {
+      type: 'http' as const,
+      url: `http://127.0.0.1:${server.port}/mcp`,
+      scope: 'dynamic' as const,
+    }
+    try {
+      const observed: string[][] = []
+      const runReload = () =>
+        getMcpToolsCommandsAndResources(
+          ({ tools }) => { observed.push(tools.map(t => t.mcpInfo?.toolName ?? t.name)) },
+          { [serverName]: cfg },
+        )
+
+      await runReload()
+      expect(observed.at(-1)).toEqual(['read_doc', 'write_doc'])
+
+      setCustomConnectorDisabledTools(custom.id, ['write_doc'])
+      await runReload()
+      expect(observed.at(-1)).toEqual(['read_doc'])
+
+      setCustomConnectorDisabledTools(custom.id, [])
+      await runReload()
+      expect(observed.at(-1)).toEqual(['read_doc', 'write_doc'])
+    } finally {
+      await clearServerCache(serverName, cfg)
+      await server.stop(true)
     }
   })
 })

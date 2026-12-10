@@ -468,7 +468,14 @@ function buildMcpUserConfig(
   // ${user_config.X} ref. The manifest check also skips the unconditional
   // keychain read (~50-100ms on macOS) for plugins that don't use options.
   const topLevel = plugin.manifest.userConfig
-    ? loadPluginOptions(getPluginStorageId(plugin))
+    ? {
+        ...Object.fromEntries(
+          Object.entries(plugin.manifest.userConfig)
+            .filter(([, field]) => field.default !== undefined)
+            .map(([key, field]) => [key, field.default!]),
+        ),
+        ...loadPluginOptions(getPluginStorageId(plugin)),
+      }
     : undefined
   const channelSpecific = loadChannelUserConfig(plugin, serverName)
 

@@ -54,6 +54,9 @@ type UserConfigRow = {
   options: string
   sensitive: boolean
   required: boolean
+  description?: string
+  default?: string | number | boolean
+  placeholder?: string
 }
 type QueryParamRow = {
   id: string
@@ -68,6 +71,7 @@ type EndpointRow = {
   path: string
   description: string
   queryParams: QueryParamRow[]
+  bodySchema?: HttpApiEndpointSpec['bodySchema']
 }
 
 let nextRowId = 1
@@ -93,6 +97,9 @@ function makeConfigFieldRow(field?: ConnectorUserConfigField): UserConfigRow {
     options: field?.options?.join(', ') ?? '',
     sensitive: Boolean(field?.sensitive),
     required: field?.required ?? true,
+    ...(field?.description !== undefined ? { description: field.description } : {}),
+    ...(field?.default !== undefined ? { default: field.default } : {}),
+    ...(field?.placeholder !== undefined ? { placeholder: field.placeholder } : {}),
   }
 }
 
@@ -113,6 +120,7 @@ function makeEndpointRow(endpoint?: HttpApiEndpointSpec): EndpointRow {
     path: endpoint?.path ?? '',
     description: endpoint?.description ?? '',
     queryParams: (endpoint?.queryParams ?? []).map(makeQueryParamRow),
+    ...(endpoint?.bodySchema !== undefined ? { bodySchema: endpoint.bodySchema } : {}),
   }
 }
 
@@ -145,6 +153,9 @@ function fieldsFromRows(rows: UserConfigRow[]): ConnectorUserConfigField[] {
       sensitive: row.sensitive,
       required: row.required,
       ...(options.length > 0 ? { options } : {}),
+      ...(row.description !== undefined ? { description: row.description } : {}),
+      ...(row.default !== undefined ? { default: row.default } : {}),
+      ...(row.placeholder !== undefined ? { placeholder: row.placeholder } : {}),
     })
   }
   return fields
@@ -236,7 +247,9 @@ export function CustomConnectorModal({
       setCategory(editingConnector.category || 'development')
       setSkillMarkdown(editingConnector.skillMarkdown || '')
       setConfigFields((editingConnector.userConfigFields ?? []).map(makeConfigFieldRow))
-      setTrustApproved(editingConnector.trustState === 'trusted')
+      // Require explicit re-confirmation when saving edits instead of silently
+      // auto-approving security-critical changes on previously trusted connectors.
+      setTrustApproved(false)
 
       const isStdio = editingConnector.customKind === 'mcp-stdio' || editingConnector.mcpTransport === 'stdio'
       setMcpKind(isStdio ? 'mcp-stdio' : 'mcp-remote')
@@ -313,6 +326,25 @@ export function CustomConnectorModal({
     setImportContent('')
   }, [open, editingConnector, initialTab])
 
+  const handleAuthTypeChange = (nextType: AuthOption) => {
+    if (authType === 'api-key' && nextType !== 'api-key') {
+      const staleKey = apiKeyFieldKey.trim() || 'apiKey'
+      const placeholder = `\${user_config.${staleKey}}`
+      const referencedElsewhere = [
+        ...headerRows.map((row) => row.value),
+        ...envRows.map((row) => row.value),
+        ...args.map((row) => row.value),
+        cwd,
+      ].some((value) => value.includes(placeholder))
+      if (!referencedElsewhere) {
+        setConfigFields((prev) =>
+          prev.filter((field) => !(field.key.trim() === staleKey && field.sensitive)),
+        )
+      }
+    }
+    setAuthType(nextType)
+  }
+
   const buildAuth = (allowOauth: boolean): CustomConnectorAuth => {
     if (authType === 'api-key') {
       return {
@@ -330,7 +362,7 @@ export function CustomConnectorModal({
       }
     }
     if (authType === 'oauth' && allowOauth) {
-      const scopes = oauthScopes.split(',').map((s) => s.trim()).filter(Boolean)
+      const scopes = oauthScopes.split(/[,\s]+/).map((s) => s.trim()).filter(Boolean)
       return {
         type: 'oauth',
         ...(oauthClientId.trim() ? { clientId: oauthClientId.trim() } : {}),
@@ -339,6 +371,14 @@ export function CustomConnectorModal({
       }
     }
     return { type: 'none' }
+  }
+
+  const resolveSubmittedHeaders = (auth: CustomConnectorAuth): Record<string, string> => {
+    if (auth.type === 'headers') return auth.headers
+    if (editingConnector && editingConnector.auth?.type !== 'headers' && editingConnector.headers) {
+      return editingConnector.headers
+    }
+    return {}
   }
 
   const handleSubmitForm = async () => {
@@ -374,6 +414,7 @@ export function CustomConnectorModal({
             path: ep.path.trim(),
             description: ep.description.trim() || `${ep.method} ${ep.path.trim()}`,
             ...(queryParams.length > 0 ? { queryParams } : {}),
+            ...(ep.bodySchema !== undefined ? { bodySchema: ep.bodySchema } : {}),
           }
         })
       if (parsedEndpoints.length === 0) {
@@ -404,9 +445,12 @@ export function CustomConnectorModal({
         httpApi: {
           baseUrl: trimmedBaseUrl,
           endpoints: parsedEndpoints,
+          ...(editingConnector?.httpApi?.timeoutMs !== undefined
+            ? { timeoutMs: editingConnector.httpApi.timeoutMs }
+            : {}),
         },
         auth,
-        headers: auth.type === 'headers' ? auth.headers : {},
+        headers: resolveSubmittedHeaders(auth),
         userConfig: effectiveUserConfig,
         skillMarkdown: skillMarkdown.trim(),
         importedFrom: editingConnector?.source === 'custom' ? undefined : 'manual',
@@ -465,7 +509,7 @@ export function CustomConnectorModal({
         mcpTransport,
         endpoint: trimmedEndpoint,
         auth,
-        headers: auth.type === 'headers' ? auth.headers : {},
+        headers: resolveSubmittedHeaders(auth),
         userConfig: effectiveUserConfig,
         skillMarkdown: skillMarkdown.trim(),
         importedFrom: editingConnector?.source === 'custom' ? undefined : 'manual',
@@ -539,6 +583,10 @@ export function CustomConnectorModal({
         selectedIndices,
         autoApproveTrust: importTrust,
       })
+      if (response.items.length === 0 && response.errors?.length) {
+        setFormError(response.errors.join('; '))
+        return
+      }
       addToast({
         type: 'success',
         message: t('connectors.custom.importedToast', { count: response.items.length }),
@@ -687,7 +735,7 @@ export function CustomConnectorModal({
           size="md"
           label={t('connectors.custom.authType')}
           value={authType}
-          onChange={setAuthType}
+          onChange={handleAuthTypeChange}
           options={authOptions}
         />
 

@@ -190,4 +190,144 @@ describe('CustomConnectorModal', () => {
     })
     expect(onImported).toHaveBeenCalledWith([mockConnector])
   })
+
+  it('requires explicit trust re-confirmation on edit and surfaces import errors instead of closing on 0 imports', async () => {
+    const trustedConnector: ConnectorDto = {
+      ...mockConnector,
+      id: 'trusted-api',
+      pluginId: 'trusted-api@haha-custom',
+      displayName: 'Trusted API',
+      customKind: 'http-api',
+      trustState: 'trusted',
+      httpApi: {
+        baseUrl: 'https://api.internal',
+        timeoutMs: 45_000,
+        endpoints: [
+          {
+            name: 'create_item',
+            description: 'Create item',
+            method: 'POST',
+            path: '/items',
+            bodySchema: { type: 'object', properties: { title: { type: 'string' } } },
+          },
+        ],
+      },
+      userConfigFields: [
+        { key: 'env', title: 'Env', type: 'string', required: false, default: 'prod', placeholder: 'prod', description: 'Target env' },
+      ],
+    }
+
+    const { unmount } = render(<CustomConnectorModal open editingConnector={trustedConnector} onClose={vi.fn()} />)
+    const trustBox = screen.getByRole('checkbox', { name: 'connectors.custom.trustCheckbox' })
+    expect(trustBox).not.toBeChecked()
+    fireEvent.click(screen.getByRole('button', { name: 'connectors.custom.saveAction' }))
+    await waitFor(() => {
+      expect(updateCustom).toHaveBeenCalledWith(
+        'trusted-api',
+        expect.objectContaining({
+          autoApproveTrust: false,
+          httpApi: expect.objectContaining({
+            timeoutMs: 45_000,
+            endpoints: [
+              expect.objectContaining({
+                name: 'create_item',
+                bodySchema: { type: 'object', properties: { title: { type: 'string' } } },
+              }),
+            ],
+          }),
+          userConfig: [
+            expect.objectContaining({
+              key: 'env',
+              default: 'prod',
+              placeholder: 'prod',
+              description: 'Target env',
+            }),
+          ],
+        }),
+      )
+    })
+    unmount()
+
+    // Import commit with 0 created items and errors stays open and renders error alert
+    vi.mocked(connectorsApi.previewImport).mockResolvedValue({
+      detectedFormat: 'mcp-json',
+      items: [{ input: { displayName: 'Bad', kind: 'mcp-remote', endpoint: 'https://bad.internal/mcp' }, warnings: [], extractedSecrets: [] }],
+      warnings: [],
+      errors: [],
+    })
+    commitImport.mockResolvedValueOnce({ items: [], errors: ['Invalid endpoint placeholder'] })
+    const onClose = vi.fn()
+    render(<CustomConnectorModal open onClose={onClose} />)
+    fireEvent.click(screen.getByRole('tab', { name: 'connectors.custom.tabImport' }))
+    fireEvent.change(screen.getByLabelText('connectors.custom.importContent'), { target: { value: '{}' } })
+    fireEvent.click(screen.getByRole('button', { name: 'connectors.custom.previewAction' }))
+    await waitFor(() => expect(screen.getByText('Bad')).toBeInTheDocument())
+    fireEvent.click(screen.getByRole('button', { name: /connectors\.custom\.importAction/ }))
+    await waitFor(() => expect(screen.getByText('Invalid endpoint placeholder')).toBeInTheDocument())
+    expect(onClose).not.toHaveBeenCalled()
+  })
+
+  it('preserves fixed non-auth headers on edit, splits space-separated OAuth scopes, and clears stale apiKey when switching to oauth', async () => {
+    const oauthWithFixedHeaders: ConnectorDto = {
+      ...mockConnector,
+      id: 'oauth-fixed-hdr',
+      pluginId: 'oauth-fixed-hdr@haha-custom',
+      displayName: 'OAuth With Fixed Headers',
+      customKind: 'mcp-remote',
+      mcpTransport: 'http',
+      endpoint: 'https://mcp.example.com/oauth',
+      authType: 'oauth',
+      auth: { type: 'oauth', clientId: 'cid-1', scopes: ['read'] },
+      headers: { 'X-Tenant': 'acme' },
+    }
+    const view1 = render(<CustomConnectorModal open editingConnector={oauthWithFixedHeaders} onClose={vi.fn()} />)
+    fireEvent.change(screen.getByLabelText('connectors.custom.oauthScopes'), {
+      target: { value: 'openid profile email' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'connectors.custom.saveAction' }))
+    await waitFor(() => {
+      expect(updateCustom).toHaveBeenCalledWith(
+        'oauth-fixed-hdr',
+        expect.objectContaining({
+          headers: { 'X-Tenant': 'acme' },
+          auth: expect.objectContaining({
+            type: 'oauth',
+            clientId: 'cid-1',
+            scopes: ['openid', 'profile', 'email'],
+          }),
+        }),
+      )
+    })
+    view1.unmount()
+
+    updateCustom.mockClear()
+    const apiKeyConnector: ConnectorDto = {
+      ...mockConnector,
+      id: 'switch-to-oauth',
+      pluginId: 'switch-to-oauth@haha-custom',
+      displayName: 'Switch To OAuth',
+      customKind: 'mcp-remote',
+      mcpTransport: 'http',
+      endpoint: 'https://mcp.example.com/mcp',
+      authType: 'api-key',
+      auth: { type: 'api-key', in: 'header', name: 'Authorization', prefix: 'Bearer ', fieldKey: 'apiKey' },
+      userConfigFields: [
+        { key: 'apiKey', title: 'Authorization', type: 'string', sensitive: true, required: true },
+      ],
+    }
+    render(<CustomConnectorModal open editingConnector={apiKeyConnector} onClose={vi.fn()} />)
+    const authTrigger = screen.getByRole('button', { name: /connectors\.custom\.authType/ })
+    fireEvent.click(authTrigger)
+    fireEvent.click(screen.getByRole('option', { name: /connectors\.detail\.authType\.oauth/ }))
+    fireEvent.click(screen.getByRole('button', { name: 'connectors.custom.saveAction' }))
+    await waitFor(() => {
+      expect(updateCustom).toHaveBeenCalledWith(
+        'switch-to-oauth',
+        expect.objectContaining({
+          auth: { type: 'oauth' },
+          userConfig: [],
+        }),
+      )
+    })
+  })
 })

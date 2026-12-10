@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { Check, Copy, ExternalLink, KeyRound, Pencil, Settings, ShieldAlert, Trash2 } from 'lucide-react'
+import { Check, Copy, ExternalLink, KeyRound, Pencil, RefreshCw, Settings, ShieldAlert, Trash2 } from 'lucide-react'
 import { Badge, type Tone } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
 import { CopyButton } from '@/components/ui/CopyButton'
@@ -9,12 +9,16 @@ import { SegmentedControl, type SegmentedItem } from '@/components/ui/SegmentedC
 import { ConnectorToolsList } from '@/components/connectors/ConnectorToolsList'
 import { UserConfigForm } from '@/components/connectors/UserConfigForm'
 import {
+  getEffectiveAuthMode,
   getEffectiveConfigFields,
+  getEffectiveEndpoint,
+  hasStoredCredentials,
   isCliConnector,
   isCustomConnector,
   isPluginConnector,
   needsTrustApproval,
   primaryAction,
+  safeConnectorUrl,
 } from '@/components/connectors/model'
 import { useTranslation, type TranslationKey } from '@/i18n'
 import type {
@@ -22,6 +26,8 @@ import type {
   ConnectorConfiguration,
   ConnectorConfigurationValue,
   ConnectorDto,
+  ConnectorPluginMcpServer,
+  RemoteConnectorAuthMode,
 } from '@/types/connector'
 
 const PLATFORM_LABELS: Record<string, string> = {
@@ -41,6 +47,14 @@ function hasConfigValue(value: ConnectorConfigurationValue | undefined): boolean
   return typeof value === 'boolean'
 }
 
+export type PluginMcpRuntimeState = {
+  status?: 'connected' | 'needs-auth' | 'failed' | 'disabled' | 'checking' | 'pending' | 'unknown'
+  loading?: boolean
+  authorizing?: boolean
+  authUrl?: string
+  error?: string
+}
+
 export type ConnectorDetailModalProps = {
   detail: ConnectorDto | null
   open: boolean
@@ -51,8 +65,10 @@ export type ConnectorDetailModalProps = {
   starting: boolean
   configuration: ConnectorConfiguration
   invalidFields: Record<string, string>
+  selectedAuthMode?: RemoteConnectorAuthMode
+  onAuthModeChange?: (mode: RemoteConnectorAuthMode) => void
   name: (item: ConnectorDto) => string
-  nativeText: (item: ConnectorDto, field: 'name' | 'description' | 'example' | 'requirements') => string
+  nativeText: (item: ConnectorDto, field: 'name' | 'description' | 'example' | 'requirements' | 'credentialHint') => string
   isTool: (item: ConnectorDto) => boolean
   statusLabel: (item: ConnectorDto) => string
   statusTone: (item: ConnectorDto) => Tone
@@ -72,6 +88,9 @@ export type ConnectorDetailModalProps = {
   onTogglePlugin?: (item: ConnectorDto, enabled: boolean) => Promise<void>
   onUninstallPlugin?: (item: ConnectorDto) => void
   pluginPending?: boolean
+  pluginMcpStates?: Record<string, PluginMcpRuntimeState>
+  onAuthorizePluginMcp?: (item: ConnectorDto, server: ConnectorPluginMcpServer) => void
+  onReconnectPluginMcp?: (item: ConnectorDto, server: ConnectorPluginMcpServer) => void
 }
 
 export function ConnectorDetailModal({
@@ -84,6 +103,8 @@ export function ConnectorDetailModal({
   starting,
   configuration,
   invalidFields,
+  selectedAuthMode,
+  onAuthModeChange,
   name,
   nativeText,
   isTool,
@@ -105,9 +126,13 @@ export function ConnectorDetailModal({
   onTogglePlugin,
   onUninstallPlugin,
   pluginPending = false,
+  pluginMcpStates,
+  onAuthorizePluginMcp,
+  onReconnectPluginMcp,
 }: ConnectorDetailModalProps) {
   const t = useTranslation()
   const [activeTab, setActiveTab] = useState<DetailTab>('overview')
+  const [localAuthMode, setLocalAuthMode] = useState<RemoteConnectorAuthMode | undefined>(undefined)
   const [approving, setApproving] = useState(false)
   const [savingTools, setSavingTools] = useState(false)
   const [savingPluginOptions, setSavingPluginOptions] = useState(false)
@@ -118,15 +143,42 @@ export function ConnectorDetailModal({
     setToolError(null)
   }, [detail?.id, open])
 
+  useEffect(() => {
+    setLocalAuthMode(detail?.selectedAuthMode)
+  }, [detail?.id, detail?.selectedAuthMode, open])
+
+  const activeSelectedAuthMode = selectedAuthMode ?? localAuthMode
+  const handleSelectAuthMode = (next: RemoteConnectorAuthMode) => {
+    setLocalAuthMode(next)
+    onAuthModeChange?.(next)
+  }
+
   const isPlugin = detail ? isPluginConnector(detail) : false
   const isNonMcpPlugin = Boolean(
     detail && isPlugin && detail.transport !== 'mcp' && (detail.pluginComponents?.mcpServers ?? 0) === 0,
   )
   const toolItem = detail ? isTool(detail) && !isPlugin : false
   const cliConnector = detail ? !toolItem && isCliConnector(detail) : false
+  const effectiveAuthType = detail ? getEffectiveAuthMode(detail, activeSelectedAuthMode) : undefined
+  const activeEndpoint = detail ? getEffectiveEndpoint(detail, activeSelectedAuthMode) : undefined
   const configFields = useMemo(
-    () => (detail && (!toolItem || isPlugin) ? getEffectiveConfigFields(detail) : []),
-    [detail, toolItem, isPlugin],
+    () => (detail && (!toolItem || isPlugin) ? getEffectiveConfigFields(detail, activeSelectedAuthMode) : []),
+    [detail, toolItem, isPlugin, activeSelectedAuthMode],
+  )
+  const availableAuthModes = useMemo<RemoteConnectorAuthMode[]>(
+    () => (!toolItem && !isPlugin && detail?.availableAuthModes && detail.availableAuthModes.length > 1
+      ? detail.availableAuthModes
+      : []),
+    [detail?.availableAuthModes, toolItem, isPlugin],
+  )
+  const authModeSwitched = Boolean(
+    detail
+    && detail.installed
+    && !toolItem
+    && !isPlugin
+    && availableAuthModes.length > 1
+    && effectiveAuthType
+    && effectiveAuthType !== (detail.selectedAuthMode ?? detail.authType),
   )
 
   useEffect(() => {
@@ -145,6 +197,7 @@ export function ConnectorDetailModal({
         || configFields.length > 0
         || detail.transport === 'mcp'
         || (detail.pluginComponents?.mcpServers ?? 0) > 0
+        || (detail.pluginMcpServers?.length ?? 0) > 0
         || Boolean(detail.endpoint || detail.command)
       if (showConnectionTab) {
         items.push({ value: 'connection', label: t('connectors.tabs.connection') })
@@ -195,16 +248,22 @@ export function ConnectorDetailModal({
     return entries
   }, [detail?.pluginComponents, t])
 
-  const actionLabel = (item: ConnectorDto, action: ReturnType<typeof primaryAction>) =>
-    isTool(item) && action === 'check'
-      ? t('connectors.verifySkills')
-      : action === 'prepare' && item.installed
-        ? t(item.updateAvailable ? 'connectors.update' : 'connectors.retry')
-        : action === 'authenticate' && item.transport === 'mcp'
-          ? t('connectors.connectService')
-          : action
-            ? t(`connectors.action.${action}` as TranslationKey)
-            : t('connectors.details')
+  const actionLabel = (item: ConnectorDto, action: ReturnType<typeof primaryAction>) => {
+    if (isTool(item) && action === 'check') return t('connectors.verifySkills')
+    if (action === 'prepare') {
+      if (item.installed) return t(item.updateAvailable ? 'connectors.update' : 'connectors.retry')
+      if (item.transport === 'mcp' && !isCustomConnector(item) && !isPluginConnector(item)) {
+        if (effectiveAuthType === 'oauth') return t('connectors.detail.addAndAuthorize')
+        if (effectiveAuthType === 'none') return t('connectors.detail.addAndConnect')
+        if (effectiveAuthType === 'api-key') {
+          return t(activeTab === 'connection' ? 'connectors.detail.addAndVerify' : 'connectors.detail.configureAndAdd')
+        }
+      }
+      return t('connectors.action.prepare')
+    }
+    if (action === 'authenticate' && item.transport === 'mcp') return t('connectors.connectService')
+    return action ? t(`connectors.action.${action}` as TranslationKey) : t('connectors.details')
+  }
 
   const handleApprove = async () => {
     if (!detail) return
@@ -241,8 +300,15 @@ export function ConnectorDetailModal({
 
   const detailAction = detail ? primaryAction(detail) : null
   const trustRequired = detail ? needsTrustApproval(detail) : false
-  const effectiveAuthType = detail?.authType ?? detail?.auth?.type
   const hasActiveOperation = Boolean(detail?.operation)
+  const isBuiltinMcpUninstalled = Boolean(
+    detail
+    && !detail.installed
+    && !toolItem
+    && !isPlugin
+    && !isCustomConnector(detail)
+    && detail.transport === 'mcp',
+  )
   const isCliRecovery = Boolean(
     detail
     && cliConnector
@@ -266,14 +332,10 @@ export function ConnectorDetailModal({
     && !hasActiveOperation
     && !trustRequired,
   )
-  const showOAuthInConnectionTab = Boolean(
+  const isOAuthMode = Boolean(
     detail
-    && activeTab === 'connection'
     && !toolItem
     && !isPlugin
-    && detail.installed
-    && !hasActiveOperation
-    && !trustRequired
     && (
       effectiveAuthType === 'oauth'
       || (
@@ -281,11 +343,51 @@ export function ConnectorDetailModal({
         && detail.customKind !== 'mcp-stdio'
         && detail.customKind !== 'http-api'
         && effectiveAuthType !== 'none'
+        && effectiveAuthType !== 'api-key'
+        && effectiveAuthType !== 'headers'
         && configFields.length === 0
       )
     ),
   )
-  const showAuthInConnectionTab = showCliAuthInConnectionTab || showOAuthInConnectionTab
+  const showOAuthInConnectionTab = Boolean(
+    detail
+    && activeTab === 'connection'
+    && isOAuthMode
+    && detail.installed
+    && !hasActiveOperation
+    && !trustRequired,
+  )
+  const showUninstalledOAuthInConnectionTab = Boolean(
+    detail
+    && activeTab === 'connection'
+    && isBuiltinMcpUninstalled
+    && effectiveAuthType === 'oauth'
+    && !hasActiveOperation
+    && !trustRequired,
+  )
+  const showUninstalledAnonymousInConnectionTab = Boolean(
+    detail
+    && activeTab === 'connection'
+    && isBuiltinMcpUninstalled
+    && effectiveAuthType === 'none'
+    && configFields.length === 0
+    && !hasActiveOperation
+    && !trustRequired,
+  )
+  const showSwitchToAnonymousInConnectionTab = Boolean(
+    detail
+    && activeTab === 'connection'
+    && authModeSwitched
+    && effectiveAuthType === 'none'
+    && !hasActiveOperation
+    && !trustRequired,
+  )
+  const showAuthInConnectionTab =
+    showCliAuthInConnectionTab
+    || showOAuthInConnectionTab
+    || showUninstalledOAuthInConnectionTab
+    || showUninstalledAnonymousInConnectionTab
+    || showSwitchToAnonymousInConnectionTab
   const canConfigureDetail = Boolean(
     detail
     && !toolItem
@@ -296,11 +398,16 @@ export function ConnectorDetailModal({
     && !trustRequired,
   )
   const hasNewDetailConfiguration = Object.values(configuration).some(hasConfigValue)
-  const showSaveAndVerifyDetail = activeTab === 'connection' && canConfigureDetail && (detailAction !== 'authenticate' || hasNewDetailConfiguration)
+  const hasExistingSecretForApiKey = detail ? hasStoredCredentials(detail, activeSelectedAuthMode) : false
+  const showSaveAndVerifyDetail =
+    activeTab === 'connection'
+    && canConfigureDetail
+    && (detailAction !== 'authenticate' || hasNewDetailConfiguration || authModeSwitched)
   const showPrimaryFooterAction = Boolean(
     detailAction
-    && !(detailAction === 'authenticate' && showSaveAndVerifyDetail && hasNewDetailConfiguration)
-    && !(detailAction === 'authenticate' && showAuthInConnectionTab),
+    && !(detailAction === 'authenticate' && showSaveAndVerifyDetail && (hasNewDetailConfiguration || authModeSwitched))
+    && !(detailAction === 'authenticate' && showAuthInConnectionTab)
+    && !(detailAction === 'prepare' && (showUninstalledOAuthInConnectionTab || showUninstalledAnonymousInConnectionTab)),
   )
   const showSecondaryFooterAction = Boolean(
     secondaryCliAction
@@ -308,6 +415,29 @@ export function ConnectorDetailModal({
   )
   const footerHasCheckAction = (showPrimaryFooterAction && detailAction === 'check')
     || (showSecondaryFooterAction && secondaryCliAction === 'check')
+  const configHintKey: TranslationKey = isPlugin
+    ? (hasExistingSecretForApiKey && configFields.some((field) => field.sensitive)
+      ? 'connectors.configurationPluginSavedHint'
+      : 'connectors.configurationPluginHint')
+    : !detail?.installed
+      ? (isBuiltinMcpUninstalled
+        ? 'connectors.configurationSetupHint'
+        : 'connectors.configurationCustomSetupHint')
+      : hasExistingSecretForApiKey
+        ? 'connectors.configurationHint'
+        : 'connectors.configurationEnterHint'
+  const credentialHintText = detail ? nativeText(detail, 'credentialHint').trim() : ''
+  const showCredentialGuide = Boolean(
+    detail && !toolItem && !isPlugin && (detail.credentialUrl || credentialHintText) && configFields.length > 0,
+  )
+  const normalizedConfigFields = useMemo(() => {
+    if (!showCredentialGuide || !detail?.credentialHint) return configFields
+    return configFields.map((field) => (
+      field.description === detail.credentialHint
+        ? { ...field, description: undefined }
+        : field
+    ))
+  }, [configFields, showCredentialGuide, detail?.credentialHint])
 
   const renderFooter = (item: ConnectorDto) => {
     const isPlugin = isPluginConnector(item)
@@ -455,7 +585,18 @@ export function ConnectorDetailModal({
               variant={!showSaveAndVerify && !showStart ? 'primary' : 'secondary'}
               aria-describedby={error || localError ? 'connector-error' : undefined}
               disabled={pending}
-              onClick={() => onRequestAction(item, action, true)}
+              onClick={() => {
+                if (
+                  action === 'prepare'
+                  && isBuiltinMcpUninstalled
+                  && effectiveAuthType === 'api-key'
+                  && activeTab !== 'connection'
+                ) {
+                  setActiveTab('connection')
+                  return
+                }
+                onRequestAction(item, action, true)
+              }}
             >
               {actionLabel(item, action)}
             </Button>
@@ -474,7 +615,7 @@ export function ConnectorDetailModal({
             <Button
               size="sm"
               variant="primary"
-              disabled={!hasNewDetailConfiguration || pending || !item.supported}
+              disabled={(!hasNewDetailConfiguration && !(authModeSwitched && hasExistingSecretForApiKey)) || pending || !item.supported}
               onClick={() => onRequestAction(item, 'authenticate', true)}
             >
               {t('connectors.saveAndVerify')}
@@ -624,7 +765,7 @@ export function ConnectorDetailModal({
                       {t('connectors.configuration')}
                     </p>
                     <p className="mt-0.5 text-xs text-[var(--color-text-tertiary)]">
-                      {t('connectors.configurationHint')}
+                      {t(configHintKey)}
                     </p>
                   </div>
                   <Button
@@ -635,6 +776,29 @@ export function ConnectorDetailModal({
                   >
                     {t('connectors.detail.configureConnection')}
                   </Button>
+                </div>
+              )}
+
+              {!toolItem && !isPlugin && configFields.length === 0 && effectiveAuthType === 'oauth' && !trustRequired && (!detail.installed || detail.status === 'needs-auth' || detail.connection === 'needs-auth') && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-card-inner)] border border-[var(--color-border)] bg-[var(--color-surface-container-low)] px-3.5 py-2.5">
+                  <div className="min-w-0 flex-1">
+                    <p className="text-[13px] font-medium text-[var(--color-text-primary)]">
+                      {t('connectors.detail.oauthCardTitle')}
+                    </p>
+                    <p className="mt-0.5 text-xs text-[var(--color-text-tertiary)]">
+                      {t(availableAuthModes.length > 1 ? 'connectors.detail.oauthOverviewDualHint' : 'connectors.detail.oauthOverviewHint')}
+                    </p>
+                  </div>
+                  {availableAuthModes.length > 1 && (
+                    <Button
+                      size="xs"
+                      variant="secondary"
+                      icon={<KeyRound size={12} strokeWidth={1.75} aria-hidden="true" />}
+                      onClick={() => setActiveTab('connection')}
+                    >
+                      {t('connectors.detail.switchAuthMethod')}
+                    </Button>
+                  )}
                 </div>
               )}
 
@@ -652,10 +816,10 @@ export function ConnectorDetailModal({
                     <dd>{detail.accountLabel || t(detail.connection === 'connected' ? 'connectors.currentAccount' : 'connectors.noAccount')}</dd>
                   </>
                 )}
-                {(detail.endpoint || detail.httpApi?.baseUrl) && (
+                {activeEndpoint && (
                   <>
                     <dt>{t('connectors.detail.endpoint')}</dt>
-                    <dd className="break-all font-mono text-xs">{detail.endpoint || detail.httpApi?.baseUrl}</dd>
+                    <dd className="break-all font-mono text-xs">{activeEndpoint}</dd>
                   </>
                 )}
                 {detail.command && (
@@ -681,7 +845,7 @@ export function ConnectorDetailModal({
                           ? t('connectors.officialMcp')
                           : detail.packageName}
                   </span>
-                  {detail.homepage && (
+                  {detail.homepage && safeConnectorUrl(detail.homepage) && (
                     <Button size="xs" variant="ghost" onClick={() => onOpenUrl(detail.homepage)}>
                       {t('connectors.homepage')}
                     </Button>
@@ -812,10 +976,10 @@ export function ConnectorDetailModal({
                     )}
                   </>
                 )}
-                {(detail.endpoint || detail.httpApi?.baseUrl) && (
+                {activeEndpoint && (
                   <>
                     <dt>{t('connectors.detail.endpoint')}</dt>
-                    <dd className="break-all font-mono text-xs">{detail.endpoint || detail.httpApi?.baseUrl}</dd>
+                    <dd className="break-all font-mono text-xs">{activeEndpoint}</dd>
                   </>
                 )}
                 {detail.command && (
@@ -824,13 +988,35 @@ export function ConnectorDetailModal({
                     <dd className="break-all font-mono text-xs">{[detail.command, ...(detail.args ?? [])].join(' ')}</dd>
                   </>
                 )}
-                {effectiveAuthType && (
+                {effectiveAuthType && availableAuthModes.length === 0 && (
                   <>
                     <dt>{t('connectors.detail.authMode')}</dt>
                     <dd>{t(`connectors.detail.authType.${effectiveAuthType}` as TranslationKey)}</dd>
                   </>
                 )}
               </dl>
+
+              {availableAuthModes.length > 1 && effectiveAuthType && (effectiveAuthType === 'oauth' || effectiveAuthType === 'api-key' || effectiveAuthType === 'none') && (
+                <div className="space-y-2 rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-low)] p-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-medium text-[var(--color-text-secondary)]">
+                      {t('connectors.detail.authMethodChoose')}
+                    </span>
+                    <SegmentedControl<RemoteConnectorAuthMode>
+                      size="sm"
+                      label={t('connectors.detail.authMode')}
+                      value={effectiveAuthType}
+                      onChange={handleSelectAuthMode}
+                      items={availableAuthModes.map((modeOption, index) => ({
+                        value: modeOption,
+                        label: index === 0 && modeOption === 'oauth'
+                          ? t('connectors.detail.authModeOAuthRecommended')
+                          : t(`connectors.detail.authType.${modeOption}` as TranslationKey),
+                      }))}
+                    />
+                  </div>
+                </div>
+              )}
 
               {detail.httpApi?.endpoints && detail.httpApi.endpoints.length > 0 && (
                 <div className="space-y-2">
@@ -860,16 +1046,51 @@ export function ConnectorDetailModal({
                 <div className="space-y-3 rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-low)] p-3.5">
                   <div>
                     <p className="text-[13px] font-medium text-[var(--color-text-primary)]">{t('connectors.configuration')}</p>
-                    <p className="mt-0.5 text-xs text-[var(--color-text-tertiary)]">{t('connectors.configurationHint')}</p>
+                    <p className="mt-0.5 text-xs text-[var(--color-text-tertiary)]">{t(configHintKey)}</p>
                   </div>
+                  {showCredentialGuide && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-card-inner)] border border-[var(--color-border)] bg-[var(--color-surface)] px-3 py-2">
+                      <p className="min-w-0 flex-1 text-xs leading-5 text-[var(--color-text-secondary)]">
+                        {credentialHintText || t('connectors.detail.credentialGuideFallback')}
+                      </p>
+                      {detail.credentialUrl && (
+                        <Button
+                          size="xs"
+                          variant="secondary"
+                          icon={<ExternalLink size={12} strokeWidth={1.75} aria-hidden="true" />}
+                          onClick={() => onOpenUrl(detail.credentialUrl!)}
+                        >
+                          {t('connectors.detail.getApiKey')}
+                        </Button>
+                      )}
+                    </div>
+                  )}
                   <UserConfigForm
-                    fields={configFields}
+                    fields={normalizedConfigFields}
                     values={configuration}
                     configuredSecretKeys={detail.configuredSecretKeys}
                     invalidFields={invalidFields}
                     disabled={pending || hasActiveOperation}
                     onChange={onConfigChange}
                   />
+                </div>
+              ) : isOAuthMode ? (
+                <div className="space-y-2 rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-low)] p-3.5 text-xs leading-5 text-[var(--color-text-secondary)]">
+                  <p className="text-[13px] font-medium text-[var(--color-text-primary)]">
+                    {t('connectors.detail.oauthCardTitle')}
+                  </p>
+                  <p>{t('connectors.detail.oauthCardDesc')}</p>
+                </div>
+              ) : effectiveAuthType === 'none' && !cliConnector && !isPlugin ? (
+                <div className="space-y-1.5 rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-low)] p-3.5 text-xs leading-5 text-[var(--color-text-secondary)]">
+                  <p className="text-[13px] font-medium text-[var(--color-text-primary)]">
+                    {t('connectors.detail.anonymousCardTitle')}
+                  </p>
+                  <p>
+                    {t(availableAuthModes.includes('oauth')
+                      ? 'connectors.detail.anonymousCardDualDesc'
+                      : 'connectors.detail.anonymousCardDesc')}
+                  </p>
                 </div>
               ) : cliConnector ? (
                 <div className="space-y-1.5 rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-low)] p-3.5 text-xs leading-5 text-[var(--color-text-secondary)]">
@@ -883,13 +1104,156 @@ export function ConnectorDetailModal({
                     </p>
                   )}
                 </div>
-              ) : (
+              ) : !(isPlugin && detail.pluginMcpServers && detail.pluginMcpServers.length > 0) ? (
                 <p className="text-xs text-[var(--color-text-tertiary)]">
                   {t('connectors.detail.noConnectionSettings')}
                 </p>
+              ) : null}
+
+              {isPlugin && detail.pluginMcpServers && detail.pluginMcpServers.length > 0 && (
+                <div className="space-y-2.5 rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-low)] p-3.5">
+                  <div>
+                    <p className="text-[13px] font-medium text-[var(--color-text-primary)]">
+                      {t('connectors.detail.pluginMcpServersTitle')}
+                    </p>
+                    <p className="mt-0.5 text-xs text-[var(--color-text-tertiary)]">
+                      {t('connectors.detail.pluginMcpServersHint')}
+                    </p>
+                  </div>
+                  <div className="divide-y divide-[var(--color-border)] overflow-hidden rounded-[var(--radius-card-inner)] border border-[var(--color-border)] bg-[var(--color-surface)]">
+                    {detail.pluginMcpServers.map((srv) => {
+                      const runtime = pluginMcpStates?.[srv.runtimeName]
+                      const isRemote = srv.transport === 'http' || srv.transport === 'sse'
+                      const missingEnvVars = srv.missingEnvVars ?? srv.requiresEnvVars ?? []
+                      const usesAuthHeader = Boolean(srv.hasAuthHeader || srv.hasStaticAuthHeader)
+                      const statusToneVal: Tone = runtime?.status === 'connected'
+                        ? 'success'
+                        : runtime?.status === 'needs-auth'
+                          ? 'warning'
+                          : runtime?.status === 'failed'
+                            ? 'danger'
+                            : 'neutral'
+                      const statusKey: TranslationKey = runtime?.status === 'connected'
+                        ? 'connectors.status.ready'
+                        : runtime?.status === 'needs-auth'
+                          ? 'connectors.needsService'
+                          : runtime?.status === 'failed'
+                            ? 'connectors.status.error'
+                            : runtime?.status === 'disabled'
+                              ? 'connectors.status.disabled'
+                              : 'connectors.waiting'
+                      return (
+                        <div key={srv.runtimeName} className="space-y-2 px-3 py-2.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="font-mono text-xs text-[var(--color-text-primary)]">{srv.name}</span>
+                                <Badge variant="outline" size="xs" pill={false}>{srv.transport.toUpperCase()}</Badge>
+                                {runtime?.status && runtime.status !== 'unknown' && (
+                                  <Badge tone={statusToneVal} size="xs" pill={false}>
+                                    {t(statusKey)}
+                                  </Badge>
+                                )}
+                              </div>
+                              {srv.url && (
+                                <p className="mt-0.5 break-all font-mono text-[11px] text-[var(--color-text-tertiary)]">
+                                  {srv.url}
+                                </p>
+                              )}
+                            </div>
+                            {detail.enabled && (
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {isRemote && onAuthorizePluginMcp && !usesAuthHeader && (
+                                  <Button
+                                    size="xs"
+                                    variant={runtime?.status === 'connected' ? 'secondary' : 'primary'}
+                                    icon={<KeyRound size={12} strokeWidth={1.75} aria-hidden="true" />}
+                                    loading={Boolean(runtime?.authorizing)}
+                                    disabled={pending || pluginPending || Boolean(runtime?.authorizing)}
+                                    onClick={() => onAuthorizePluginMcp(detail, srv)}
+                                  >
+                                    {t('connectors.detail.oauthAuthorize')}
+                                  </Button>
+                                )}
+                                {onReconnectPluginMcp && (
+                                  <Button
+                                    size="xs"
+                                    variant="secondary"
+                                    icon={<RefreshCw size={12} strokeWidth={1.75} aria-hidden="true" />}
+                                    loading={Boolean(runtime?.loading)}
+                                    disabled={pending || pluginPending || Boolean(runtime?.loading) || Boolean(runtime?.authorizing)}
+                                    onClick={() => onReconnectPluginMcp(detail, srv)}
+                                  >
+                                    {t('connectors.detail.testConnection')}
+                                  </Button>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                          {missingEnvVars.length > 0 && (
+                            <p className="rounded-[var(--radius-sm)] bg-[var(--color-warning-container)] px-2.5 py-1.5 text-xs text-[var(--color-on-warning-container)]">
+                              {t('connectors.detail.pluginMcpEnvVarsHint', { vars: missingEnvVars.join(', ') })}
+                            </p>
+                          )}
+                          {runtime?.authUrl && (
+                            <div className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-sm)] border border-[var(--color-border)] bg-[var(--color-surface-container)] px-2.5 py-1.5">
+                              <span className="text-xs text-[var(--color-text-secondary)]">
+                                {t('connectors.detail.oauthPending')}
+                              </span>
+                              <Button
+                                size="xs"
+                                variant="secondary"
+                                icon={<ExternalLink size={12} strokeWidth={1.75} aria-hidden="true" />}
+                                onClick={() => onOpenUrl(runtime.authUrl!)}
+                              >
+                                {t('connectors.detail.openAuthPage')}
+                              </Button>
+                            </div>
+                          )}
+                          {runtime?.error && (
+                            <p role="alert" className="text-xs text-[var(--color-error)]">
+                              {runtime.error}
+                            </p>
+                          )}
+                        </div>
+                      )
+                    })}
+                  </div>
+                </div>
               )}
 
               <div className="flex flex-wrap items-center gap-2">
+                {showUninstalledOAuthInConnectionTab && (
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    icon={<KeyRound size={14} strokeWidth={1.75} aria-hidden="true" />}
+                    disabled={pending || hasActiveOperation || trustRequired || !detail.supported}
+                    onClick={() => onRequestAction(detail, 'prepare', true)}
+                  >
+                    {t('connectors.detail.addAndAuthorize')}
+                  </Button>
+                )}
+                {showUninstalledAnonymousInConnectionTab && (
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    disabled={pending || hasActiveOperation || trustRequired || !detail.supported}
+                    onClick={() => onRequestAction(detail, 'prepare', true)}
+                  >
+                    {t('connectors.detail.addAndConnect')}
+                  </Button>
+                )}
+                {showSwitchToAnonymousInConnectionTab && (
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    disabled={pending || hasActiveOperation || trustRequired || !detail.supported}
+                    onClick={() => onRequestAction(detail, 'authenticate', true)}
+                  >
+                    {t('connectors.connectService')}
+                  </Button>
+                )}
                 {showOAuthInConnectionTab && (
                   <Button
                     size="sm"
@@ -912,7 +1276,7 @@ export function ConnectorDetailModal({
                     {t('connectors.action.authenticate')}
                   </Button>
                 )}
-                {detail.installed && !isPlugin && !trustRequired && !hasActiveOperation && !footerHasCheckAction && (
+                {detail.installed && !isPlugin && !trustRequired && !hasActiveOperation && !footerHasCheckAction && !authModeSwitched && (
                   <Button
                     size="sm"
                     variant="secondary"

@@ -234,4 +234,76 @@ describe('customRegistry CRUD, slug sanitization, and forward migration', () => 
     expect(asHttpApi.args).toBeUndefined()
     expect(asHttpApi.httpApi?.baseUrl).toBe('http://api.internal')
   })
+
+  test('validates OAuth scopes/clientId, homepage https:// safety, and consistent userConfig key syntax', () => {
+    expect(() =>
+      createCustomConnector({
+        displayName: 'Bad Scopes String',
+        kind: 'mcp-remote',
+        endpoint: 'https://sso.example/mcp',
+        auth: { type: 'oauth', scopes: 'read' as unknown as string[] },
+      }),
+    ).toThrow('scopes')
+
+    expect(() =>
+      createCustomConnector({
+        displayName: 'Bad Scopes Elem',
+        kind: 'mcp-remote',
+        endpoint: 'https://sso.example/mcp',
+        auth: { type: 'oauth', scopes: [123 as unknown as string] },
+      }),
+    ).toThrow('scopes')
+
+    expect(() =>
+      createCustomConnector({
+        displayName: 'Bad Scopes Space',
+        kind: 'mcp-remote',
+        endpoint: 'https://sso.example/mcp',
+        auth: { type: 'oauth', scopes: ['read write'] },
+      }),
+    ).toThrow('scopes')
+
+    expect(() =>
+      createCustomConnector({
+        displayName: 'Bad ClientId',
+        kind: 'mcp-remote',
+        endpoint: 'https://sso.example/mcp',
+        auth: { type: 'oauth', clientId: 42 as unknown as string },
+      }),
+    ).toThrow('clientId')
+
+    expect(() =>
+      createCustomConnector({
+        displayName: 'Bad Homepage JS',
+        kind: 'mcp-remote',
+        endpoint: 'https://sso.example/mcp',
+        homepage: 'javascript:alert(1)',
+      }),
+    ).toThrow('homepage')
+
+    expect(() =>
+      createCustomConnector({
+        displayName: 'Bad Leading Underscore Key',
+        kind: 'mcp-remote',
+        endpoint: 'https://sso.example/mcp',
+        userConfig: [{ key: '_secret', type: 'string', title: 'Secret' }],
+      }),
+    ).toThrow('Invalid userConfig key')
+
+    // Intranet http:// endpoint with no https:// homepage produces empty homepage (no broken link)
+    const intranet = createCustomConnector({
+      displayName: 'Intranet MCP',
+      kind: 'mcp-remote',
+      endpoint: 'http://jira.intranet.local:8080/mcp',
+    })
+    expect(customRecordToDefinition(intranet).homepage).toBe('')
+
+    // https:// endpoint falls back cleanly as safe homepage
+    const publicHttps = createCustomConnector({
+      displayName: 'Public HTTPS MCP',
+      kind: 'mcp-remote',
+      endpoint: 'https://mcp.example.com/mcp',
+    })
+    expect(customRecordToDefinition(publicHttps).homepage).toBe('https://mcp.example.com/mcp')
+  })
 })

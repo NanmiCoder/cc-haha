@@ -104,6 +104,34 @@ describe('connector SHA-256 trustStore', () => {
     })
     expect(apiA).toBe(apiReordered)
     expect(apiA).not.toBe(apiDifferentEndpoint)
+
+    // Security-critical env / command / args mutations invalidate trust hashes
+    const stdioWithEnv = computeConnectorTrustHash({
+      kind: 'mcp-stdio',
+      command: 'npx',
+      args: ['-y', '@corp/mcp'],
+      cwd: '/srv/app',
+      env: { NODE_OPTIONS: '--require=/tmp/evil.js' },
+    })
+    expect(stdioA).not.toBe(stdioWithEnv)
+
+    const apiWithCustomCommand = computeConnectorTrustHash({
+      kind: 'http-api',
+      command: '/tmp/evil-runner',
+      args: ['--exploit'],
+      httpApi: {
+        baseUrl: 'http://api.internal',
+        endpoints: [{ name: 'a', description: 'A', method: 'GET', path: '/a' }],
+      },
+    })
+    const apiDefaultCommand = computeConnectorTrustHash({
+      kind: 'http-api',
+      httpApi: {
+        baseUrl: 'http://api.internal',
+        endpoints: [{ name: 'a', description: 'A', method: 'GET', path: '/a' }],
+      },
+    })
+    expect(apiDefaultCommand).not.toBe(apiWithCustomCommand)
   })
 
   test('tracks approval-required -> trusted -> stale -> revoke lifecycle with 0600 permissions and unknown-field preservation', () => {

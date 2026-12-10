@@ -1,4 +1,9 @@
-import type { ConnectorAction, ConnectorDto, ConnectorUserConfigField } from '@/types/connector'
+import type {
+  ConnectorAction,
+  ConnectorDto,
+  ConnectorUserConfigField,
+  RemoteConnectorAuthMode,
+} from '@/types/connector'
 
 export function needsTrustApproval(connector: ConnectorDto): boolean {
   return connector.trustState === 'approval-required' || connector.trustState === 'stale'
@@ -21,7 +26,46 @@ export function isCliConnector(connector: ConnectorDto): boolean {
     && (connector.transport ?? 'cli') === 'cli'
 }
 
-export function getEffectiveConfigFields(connector: ConnectorDto): ConnectorUserConfigField[] {
+export function getEffectiveAuthMode(
+  connector: ConnectorDto,
+  selectedAuthMode?: RemoteConnectorAuthMode,
+): ConnectorDto['authType'] {
+  if (
+    selectedAuthMode
+    && connector.availableAuthModes?.includes(selectedAuthMode)
+  ) {
+    return selectedAuthMode
+  }
+  return connector.selectedAuthMode ?? connector.authType ?? connector.auth?.type
+}
+
+export function getEffectiveEndpoint(
+  connector: ConnectorDto,
+  selectedAuthMode?: RemoteConnectorAuthMode,
+): string | undefined {
+  const mode = getEffectiveAuthMode(connector, selectedAuthMode)
+  if (mode && (mode === 'none' || mode === 'oauth' || mode === 'api-key')) {
+    const modeEndpoint = connector.authEndpoints?.[mode]
+    if (modeEndpoint) return modeEndpoint
+  }
+  return connector.endpoint || connector.httpApi?.baseUrl
+}
+
+export function getEffectiveConfigFields(
+  connector: ConnectorDto,
+  selectedAuthMode?: RemoteConnectorAuthMode,
+): ConnectorUserConfigField[] {
+  const mode = getEffectiveAuthMode(connector, selectedAuthMode)
+  if (
+    connector.availableAuthModes
+    && connector.availableAuthModes.length > 1
+    && mode
+    && (mode === 'none' || mode === 'oauth' || mode === 'api-key')
+  ) {
+    const modeFields = connector.alternateConfigFields?.[mode]
+    if (modeFields?.length) return modeFields
+    if (mode !== connector.authType) return []
+  }
   if (connector.userConfigFields?.length) return connector.userConfigFields
   if (!connector.setupFields?.length) return []
   return connector.setupFields.map(field => ({
@@ -29,6 +73,7 @@ export function getEffectiveConfigFields(connector: ConnectorDto): ConnectorUser
     type: 'string',
     title: field.label,
     placeholder: field.placeholder,
+    ...(field.description ? { description: field.description } : {}),
     sensitive: field.secret,
   }))
 }
@@ -52,18 +97,58 @@ export function primaryAction(connector: ConnectorDto): Exclude<ConnectorAction,
   return 'check'
 }
 
-// A connector that already holds a credential can be connected or re-checked
-// with an untouched setup form: blank fields keep the stored secret. Until a
-// successful connection proves a credential exists, blank fields are
-// missing input instead of an implicit "use what is stored".
-export function hasStoredCredentials(connector: ConnectorDto): boolean {
-  if ((connector.configuredSecretKeys?.length ?? 0) > 0) return true
+// A connector that already holds a credential for the active auth mode can be
+// connected or re-checked with an untouched setup form: blank fields keep the
+// stored secret. When switching from a connected OAuth/anonymous mode to API
+// Key without a saved API key secret, blank fields must NOT be treated as saved.
+export function hasStoredCredentials(
+  connector: ConnectorDto,
+  selectedAuthMode?: RemoteConnectorAuthMode,
+): boolean {
+  const effectiveMode = getEffectiveAuthMode(connector, selectedAuthMode)
+  const fields = getEffectiveConfigFields(connector, selectedAuthMode)
+  const sensitiveKeys = fields.filter((field) => field.sensitive).map((field) => field.key)
+  if (sensitiveKeys.length > 0) {
+    const saved = new Set(connector.configuredSecretKeys ?? [])
+    if (sensitiveKeys.every((key) => saved.has(key))) return true
+  } else if ((connector.configuredSecretKeys?.length ?? 0) > 0) {
+    return true
+  }
+  const persistedMode = connector.selectedAuthMode ?? connector.authType ?? connector.auth?.type
+  if (effectiveMode && persistedMode && effectiveMode !== persistedMode) {
+    return false
+  }
+  if (Array.isArray(connector.configuredSecretKeys) && sensitiveKeys.length > 0) {
+    return false
+  }
+  const requiredNonSensitive = fields.filter(
+    (field) => !field.sensitive && field.required !== false && field.type !== 'boolean',
+  )
+  if (sensitiveKeys.length === 0 && requiredNonSensitive.length > 0 && connector.configuredFields) {
+    const allSatisfied = requiredNonSensitive.every((field) => {
+      const savedVal = connector.configuredFields?.[field.key]
+      const hasSaved = typeof savedVal === 'string'
+        ? Boolean(savedVal.trim())
+        : typeof savedVal === 'number'
+          ? Number.isFinite(savedVal)
+          : typeof savedVal === 'boolean'
+      if (hasSaved) return true
+      const def = field.default
+      return typeof def === 'string'
+        ? Boolean(def.trim())
+        : typeof def === 'number'
+          ? Number.isFinite(def)
+          : typeof def === 'boolean'
+    })
+    if (allSatisfied) return true
+  }
   return connector.connection === 'connected' || connector.status === 'ready' || connector.status === 'configured'
 }
 
 export function safeConnectorUrl(value: string): string | null {
   try {
     const url = new URL(value)
-    return url.protocol === 'https:' || url.protocol === 'http:' ? url.href : null
+    if (url.protocol !== 'https:' || url.username || url.password) return null
+    return url.href
   } catch { return null }
 }

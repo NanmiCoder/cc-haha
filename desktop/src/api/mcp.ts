@@ -85,4 +85,9 @@ export const mcpApi = {
     const query = cwd ? `?cwd=${encodeURIComponent(cwd)}` : ''
     return api.get<McpAuthorizeStatus>(`/api/mcp/${encodeURIComponent(name)}/authorize${query}`)
   },
+
+  cancelMcpAuthorize: (name: string, cwd?: string) => {
+    const query = cwd ? `?cwd=${encodeURIComponent(cwd)}` : ''
+    return api.delete<McpAuthorizeStatus>(`/api/mcp/${encodeURIComponent(name)}/authorize${query}`)
+  },
 }

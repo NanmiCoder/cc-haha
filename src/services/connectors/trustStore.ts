@@ -39,6 +39,7 @@ export type TrustHashableConnector = Pick<
   | 'command'
   | 'args'
   | 'cwd'
+  | 'env'
   | 'headersHelper'
   | 'httpApi'
   | 'bridgeScriptPath'
@@ -132,6 +133,9 @@ export function computeConnectorTrustHash(
     payload.command = record.command ?? ''
     payload.args = Array.isArray(record.args) ? record.args : []
     payload.cwd = record.cwd ?? ''
+    if (record.env && Object.keys(record.env).length > 0) {
+      payload.env = record.env
+    }
   } else if (record.kind === 'http-api') {
     payload.mcpTransport = 'stdio'
     payload.httpApi = {
@@ -140,6 +144,15 @@ export function computeConnectorTrustHash(
     }
     if (record.bridgeScriptPath) {
       payload.bridgeScriptPath = record.bridgeScriptPath
+    }
+    if (record.command && record.command.trim()) {
+      payload.command = record.command.trim()
+    }
+    if (Array.isArray(record.args) && record.args.length > 0) {
+      payload.args = record.args
+    }
+    if (record.env && Object.keys(record.env).length > 0) {
+      payload.env = record.env
     }
   } else {
     const { origin, protocol } = extractUrlSecurityTuple(record.endpoint)

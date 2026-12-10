@@ -252,6 +252,7 @@ import {
 } from 'src/services/mcp/client.js'
 import {
   filterMcpServersByPolicy,
+  filterMcpToolsByDisabledConnectors,
   getMcpConfigByName,
   isMcpServerDisabledForExecution,
   setMcpServerEnabled,
@@ -2072,6 +2073,7 @@ function runHeadlessStreaming(
       !(tool.mcpInfo && disabledServers.has(tool.mcpInfo.serverName)) &&
       !disabledPrefixes.some(prefix => tool.name.startsWith(prefix)),
     )
+    allTools = filterMcpToolsByDisabledConnectors(allTools)
     if (options.permissionPromptToolName) {
       allTools = allTools.filter(
         tool => !toolMatchesName(tool, options.permissionPromptToolName!),
@@ -2135,6 +2137,7 @@ function runHeadlessStreaming(
 
   function applyMcpServerChanges(
     servers: Record<string, McpServerConfigForProcessTransport>,
+    options?: { reconcileStartupPlugins?: boolean },
   ): Promise<{
     response: SDKControlMcpSetServersResponse
     sdkServersChanged: boolean
@@ -2146,11 +2149,19 @@ function runHeadlessStreaming(
       sdkServersChanged: boolean
     }> => {
       const oldSdkClientNames = new Set(sdkClients.map(c => c.name))
+      const currentAppState = getAppState()
+      const baseDynamicState = options?.reconcileStartupPlugins
+        ? mergeStartupPluginMcpState(
+            dynamicMcpState,
+            uniqBy([...currentAppState.mcp.clients, ...mcpClients], 'name'),
+            uniqBy([...currentAppState.mcp.tools, ...tools], 'name'),
+          )
+        : dynamicMcpState
 
       const result = await handleMcpSetServers(
         servers,
         { configs: sdkMcpConfigs, clients: sdkClients, tools: sdkTools },
-        dynamicMcpState,
+        baseDynamicState,
         setAppState,
       )
 
@@ -2162,6 +2173,23 @@ function runHeadlessStreaming(
       sdkClients = result.newSdkState.clients
       sdkTools = result.newSdkState.tools
       dynamicMcpState = result.newDynamicState
+
+      // Drop startup snapshots for any server now managed or removed by
+      // reconcileMcpServers so buildAllTools() never resurrects stale tools
+      // after a plugin connector is deactivated, deleted, trust-stale, or edited.
+      const managedServerNames = new Set([
+        ...Object.keys(baseDynamicState.configs),
+        ...Object.keys(result.newDynamicState.configs),
+      ])
+      if (managedServerNames.size > 0) {
+        const pruned = pruneManagedStartupMcpState(
+          tools,
+          mcpClients,
+          managedServerNames,
+        )
+        tools = pruned.tools
+        mcpClients = pruned.clients
+      }
 
       // Keep appState.mcp.tools in sync so subagents can see SDK MCP tools.
       // Use both old and new SDK client names to remove stale tools.
@@ -2402,7 +2430,9 @@ function runHeadlessStreaming(
       }
     }
     const { response, sdkServersChanged } =
-      await applyMcpServerChanges(supportedConfigs)
+      await applyMcpServerChanges(supportedConfigs, {
+        reconcileStartupPlugins: true,
+      })
     if (sdkServersChanged) {
       void updateSdkMcp()
     }
@@ -6382,6 +6412,82 @@ export async function handleMcpSetServers(
 }
 
 /**
+ * Seeds startup-loaded plugin MCP servers (`plugin:*`) into DynamicMcpState
+ * before plugin reload reconciliation so disabling, deleting, or marking a
+ * connector trust-stale removes and cleans up its startup clients and tools.
+ */
+export function mergeStartupPluginMcpState(
+  currentState: DynamicMcpState,
+  startupClients: readonly MCPServerConnection[],
+  startupTools: readonly Tool[],
+): DynamicMcpState {
+  const configs: Record<string, ScopedMcpServerConfig> = {
+    ...currentState.configs,
+  }
+  const clients = [...currentState.clients]
+  const tools = [...currentState.tools]
+  const trackedNames = new Set(Object.keys(configs))
+  const trackedClients = new Set(clients.map(c => c.name))
+  const trackedTools = new Set(tools.map(t => t.name))
+
+  for (const client of startupClients) {
+    if (!client.name.startsWith('plugin:')) continue
+    if (trackedNames.has(client.name)) continue
+    const type = client.config.type
+    if (
+      type !== undefined &&
+      type !== 'stdio' &&
+      type !== 'sse' &&
+      type !== 'http'
+    ) {
+      continue
+    }
+    configs[client.name] = client.config
+    trackedNames.add(client.name)
+    if (!trackedClients.has(client.name)) {
+      clients.push(client)
+      trackedClients.add(client.name)
+    }
+    const prefix = getMcpPrefix(client.name)
+    for (const tool of startupTools) {
+      if (
+        (tool.mcpInfo?.serverName === client.name ||
+          tool.name.startsWith(prefix)) &&
+        !trackedTools.has(tool.name)
+      ) {
+        tools.push(tool)
+        trackedTools.add(tool.name)
+      }
+    }
+  }
+
+  return { clients, tools, configs }
+}
+
+/**
+ * Removes startup snapshot tools and clients for servers whose lifecycle is
+ * now owned (or removed) by DynamicMcpState.
+ */
+export function pruneManagedStartupMcpState(
+  startupTools: Tools,
+  startupClients: MCPServerConnection[],
+  managedServerNames: ReadonlySet<string>,
+): { tools: Tools; clients: MCPServerConnection[] } {
+  if (managedServerNames.size === 0) {
+    return { tools: startupTools, clients: startupClients }
+  }
+  const managedPrefixes = [...managedServerNames].map(getMcpPrefix)
+  return {
+    tools: startupTools.filter(
+      tool =>
+        !(tool.mcpInfo && managedServerNames.has(tool.mcpInfo.serverName)) &&
+        !managedPrefixes.some(prefix => tool.name.startsWith(prefix)),
+    ),
+    clients: startupClients.filter(client => !managedServerNames.has(client.name)),
+  }
+}
+
+/**
  * Reconciles the current set of dynamic MCP servers with a new desired state.
  * Handles additions, removals, and config changes.
  */
@@ -6405,6 +6511,10 @@ export async function reconcileMcpServers(
     const currentConfig = currentState.configs[name]
     const desiredConfigRaw = desiredConfigs[name]
     if (!currentConfig || !desiredConfigRaw) return true
+    // Reconnect servers that previously needed OAuth auth so newly-acquired
+    // tokens take effect on plugin reload even when the URL config is unchanged.
+    const currentClient = currentState.clients.find(c => c.name === name)
+    if (currentClient && currentClient.type === 'needs-auth') return true
     const desiredConfig = toScopedConfig(desiredConfigRaw)
     return !areMcpConfigsEqual(currentConfig, desiredConfig)
   })
@@ -6477,6 +6587,21 @@ export async function reconcileMcpServers(
     }
   }
 
+  // Refresh per-tool disablement overlays for unchanged connected servers
+  // so re-enabling or disabling individual connector tools hot-reloads in active sessions.
+  for (const name of toCheck) {
+    if (toReplace.includes(name)) continue
+    const client = newClients.find(c => c.name === name)
+    if (!client || client.type !== 'connected') continue
+    const prefix = getMcpPrefix(name)
+    try {
+      const refreshedTools = await fetchToolsForClient(client)
+      newTools = [...newTools.filter(t => !t.name.startsWith(prefix)), ...refreshedTools]
+    } catch (e) {
+      logError(e)
+    }
+  }
+
   // Build new configs
   const newConfigs: Record<string, ScopedMcpServerConfig> = {}
   for (const name of desiredNames) {
@@ -6503,7 +6628,10 @@ export async function reconcileMcpServers(
     // Remove old dynamic tools
     const nonDynamicTools = prev.mcp.tools.filter(t => {
       for (const serverName of allDynamicServerNames) {
-        if (t.name.startsWith(getMcpPrefix(serverName))) {
+        if (
+          t.mcpInfo?.serverName === serverName ||
+          t.name.startsWith(getMcpPrefix(serverName))
+        ) {
           return false
         }
       }
@@ -6515,12 +6643,25 @@ export async function reconcileMcpServers(
       return !allDynamicServerNames.has(c.name)
     })
 
+    const nextCommands =
+      removed.length > 0
+        ? prev.mcp.commands.filter(
+            c => !removed.some(name => commandBelongsToServer(c, name)),
+          )
+        : prev.mcp.commands
+    const nextResources =
+      removed.length > 0
+        ? omit(prev.mcp.resources, removed)
+        : prev.mcp.resources
+
     return {
       ...prev,
       mcp: {
         ...prev.mcp,
         tools: [...nonDynamicTools, ...newTools],
         clients: [...nonDynamicClients, ...newClients],
+        commands: nextCommands,
+        resources: nextResources,
       },
     }
   })

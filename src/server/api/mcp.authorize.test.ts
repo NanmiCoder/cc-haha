@@ -155,19 +155,25 @@ describe('MCP /authorize endpoints', () => {
     })
     expect((await handleMcpApi(createHttp.req, createHttp.url, createHttp.segments)).status).toBe(201)
 
-    // 1. Disallowed javascript: authUrl must fail safely and never store authUrl
-    __setMcpOAuthRunnerForTests(async (_name, _config, onAuthUrl, signal) => {
-      onAuthUrl('javascript:alert(1)')
-      await new Promise<void>((_, reject) => {
-        signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+    // 1. Disallowed javascript:, plaintext http:, and embedded-credential authUrls must fail safely
+    for (const badUrl of [
+      'javascript:alert(1)',
+      'http://192.168.1.1/oauth',
+      'https://cloudflare.com:secret@evil.example/oauth',
+    ]) {
+      __setMcpOAuthRunnerForTests(async (_name, _config, onAuthUrl, signal) => {
+        onAuthUrl(badUrl)
+        await new Promise<void>((_, reject) => {
+          signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+        })
       })
-    })
-    const badStart = makeRequest('POST', '/api/mcp/hardened-oauth/authorize', { cwd: tmpDir })
-    const badRes = await handleMcpApi(badStart.req, badStart.url, badStart.segments)
-    const badBody = (await badRes.json()) as McpAuthorizeStatusDto
-    expect(badBody.status).toBe('failed')
-    expect(badBody.authUrl).toBeUndefined()
-    expect(badBody.error).toContain('Invalid OAuth authorization URL')
+      const badStart = makeRequest('POST', '/api/mcp/hardened-oauth/authorize', { cwd: tmpDir })
+      const badRes = await handleMcpApi(badStart.req, badStart.url, badStart.segments)
+      const badBody = (await badRes.json()) as McpAuthorizeStatusDto
+      expect(badBody.status).toBe('failed')
+      expect(badBody.authUrl).toBeUndefined()
+      expect(badBody.error).toContain('Invalid OAuth authorization URL')
+    }
 
     // 2. Cancelling an active flow via DELETE stays idle even when runner rejects after abort
     let runnerAborted = false

@@ -59,7 +59,13 @@ function renderModal(overrides: Partial<React.ComponentProps<typeof ConnectorDet
       configuration={{}}
       invalidFields={{}}
       name={(item) => item.displayName || item.id}
-      nativeText={(item, field) => (field === 'name' ? item.displayName || item.id : item.description || '')}
+      nativeText={(item, field) => (
+        field === 'name'
+          ? item.displayName || item.id
+          : field === 'credentialHint'
+            ? item.credentialHint || ''
+            : item.description || ''
+      )}
       isTool={() => false}
       statusLabel={() => 'Needs approval'}
       statusTone={() => 'warning'}
@@ -369,7 +375,13 @@ describe('ConnectorDetailModal', () => {
         configuration={{}}
         invalidFields={{}}
         name={(item) => item.displayName || item.id}
-        nativeText={(item, field) => (field === 'name' ? item.displayName || item.id : item.description || '')}
+        nativeText={(item, field) => (
+        field === 'name'
+          ? item.displayName || item.id
+          : field === 'credentialHint'
+            ? item.credentialHint || ''
+            : item.description || ''
+      )}
         isTool={() => false}
         statusLabel={() => 'Disabled'}
         statusTone={() => 'neutral'}
@@ -464,7 +476,13 @@ describe('ConnectorDetailModal', () => {
         configuration={{}}
         invalidFields={{}}
         name={(item) => item.displayName || item.id}
-        nativeText={(item, field) => (field === 'name' ? item.displayName || item.id : item.description || '')}
+        nativeText={(item, field) => (
+        field === 'name'
+          ? item.displayName || item.id
+          : field === 'credentialHint'
+            ? item.credentialHint || ''
+            : item.description || ''
+      )}
         isTool={() => false}
         statusLabel={() => 'Configured'}
         statusTone={() => 'success'}
@@ -504,7 +522,13 @@ describe('ConnectorDetailModal', () => {
         configuration={{}}
         invalidFields={{}}
         name={(item) => item.displayName || item.id}
-        nativeText={(item, field) => (field === 'name' ? item.displayName || item.id : item.description || '')}
+        nativeText={(item, field) => (
+        field === 'name'
+          ? item.displayName || item.id
+          : field === 'credentialHint'
+            ? item.credentialHint || ''
+            : item.description || ''
+      )}
         isTool={() => false}
         statusLabel={() => 'Needs auth'}
         statusTone={() => 'warning'}
@@ -541,7 +565,13 @@ describe('ConnectorDetailModal', () => {
         configuration={{}}
         invalidFields={{}}
         name={(item) => item.displayName || item.id}
-        nativeText={(item, field) => (field === 'name' ? item.displayName || item.id : item.description || '')}
+        nativeText={(item, field) => (
+        field === 'name'
+          ? item.displayName || item.id
+          : field === 'credentialHint'
+            ? item.credentialHint || ''
+            : item.description || ''
+      )}
         isTool={() => false}
         statusLabel={() => 'Authorizing'}
         statusTone={() => 'info'}
@@ -666,5 +696,360 @@ describe('ConnectorDetailModal', () => {
     expect(screen.queryByText('connectors.remoteRequirements')).not.toBeInTheDocument()
     expect(screen.queryByText('connectors.isolated')).not.toBeInTheDocument()
     expect(screen.queryByText('connectors.localVerification')).not.toBeInTheDocument()
+  })
+
+  it('offers one-click OAuth add for dual-auth built-in connectors and reveals API key guide + direct URL when switched', () => {
+    const onOpenUrl = vi.fn()
+    const onRequestAction = vi.fn()
+    const onAuthModeChange = vi.fn()
+    const cloudflare: ConnectorDto = {
+      ...customConnector,
+      id: 'cloudflare',
+      displayName: 'Cloudflare',
+      source: 'builtin',
+      customKind: undefined,
+      trustState: undefined,
+      editable: false,
+      removable: false,
+      installed: false,
+      enabled: false,
+      status: 'not-installed',
+      connection: 'disconnected',
+      authType: 'oauth',
+      selectedAuthMode: 'oauth',
+      availableAuthModes: ['oauth', 'api-key'],
+      endpoint: 'https://mcp.cloudflare.com/mcp',
+      authEndpoints: {
+        oauth: 'https://mcp.cloudflare.com/mcp',
+        'api-key': 'https://mcp.cloudflare.com/mcp',
+      },
+      userConfigFields: undefined,
+      alternateConfigFields: {
+        'api-key': [
+          {
+            key: 'apiKey',
+            type: 'string',
+            title: 'API Key / Token',
+            placeholder: 'Cloudflare API Token',
+            description: 'Cloudflare console -> API Tokens',
+            sensitive: true,
+            required: true,
+          },
+        ],
+      },
+      credentialUrl: 'https://dash.cloudflare.com/profile/api-tokens',
+      credentialHint: 'Cloudflare console -> API Tokens',
+    }
+
+    renderModal({
+      detail: cloudflare,
+      onOpenUrl,
+      onRequestAction,
+      onAuthModeChange,
+      statusLabel: () => 'connectors.status.not-installed',
+    })
+
+    // Overview shows one-click OAuth add button (no premature API key prompt).
+    expect(screen.getByRole('button', { name: 'connectors.detail.addAndAuthorize' })).toBeInTheDocument()
+    expect(screen.queryByText('connectors.configurationHint')).not.toBeInTheDocument()
+
+    // Switch to Connection tab: OAuth mode shows guidance card + Add & Authorize (never "no connection settings").
+    fireEvent.click(screen.getByRole('tab', { name: 'connectors.tabs.connection' }))
+    expect(screen.getByText('connectors.detail.oauthCardTitle')).toBeInTheDocument()
+    expect(screen.queryByText('connectors.detail.noConnectionSettings')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'connectors.detail.addAndAuthorize' }))
+    expect(onRequestAction).toHaveBeenCalledWith(cloudflare, 'prepare', true)
+
+    // Switch to API Key mode: reveals direct credential URL button, setup hint (not "keep saved"), and input with placeholder.
+    fireEvent.click(screen.getByRole('radio', { name: 'connectors.detail.authType.api-key' }))
+    expect(onAuthModeChange).toHaveBeenCalledWith('api-key')
+    expect(screen.getByText('connectors.configurationSetupHint')).toBeInTheDocument()
+    expect(screen.queryByText('connectors.configurationHint')).not.toBeInTheDocument()
+    expect(screen.getByPlaceholderText('Cloudflare API Token')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'connectors.detail.getApiKey' }))
+    expect(onOpenUrl).toHaveBeenCalledWith('https://dash.cloudflare.com/profile/api-tokens')
+    expect(screen.getByRole('button', { name: 'connectors.detail.addAndVerify' })).toBeInTheDocument()
+  })
+
+  it('renders bundled MCP server OAuth authorize, reconnect, and missing env var hints for third-party plugins', () => {
+    const onAuthorizePluginMcp = vi.fn()
+    const onReconnectPluginMcp = vi.fn()
+    const onOpenUrl = vi.fn()
+    const mcpPlugin: ConnectorDto = {
+      ...customConnector,
+      id: 'cloudflare@claude-plugins-official',
+      pluginId: 'cloudflare@claude-plugins-official',
+      displayName: 'Cloudflare Official',
+      source: 'plugin',
+      trustState: undefined,
+      editable: false,
+      removable: false,
+      installed: true,
+      enabled: true,
+      status: 'configured',
+      connection: 'connected',
+      userConfigFields: undefined,
+      pluginMcpServers: [
+        {
+          name: 'cloudflare',
+          runtimeName: 'plugin:cloudflare:cloudflare',
+          transport: 'http',
+          url: 'https://mcp.cloudflare.com/mcp',
+        },
+        {
+          name: 'github',
+          runtimeName: 'plugin:cloudflare:github',
+          transport: 'http',
+          url: 'https://api.githubcopilot.com/mcp',
+          requiresEnvVars: ['GITHUB_PERSONAL_ACCESS_TOKEN'],
+        },
+      ],
+    }
+
+    renderModal({
+      detail: mcpPlugin,
+      pluginMcpStates: {
+        'plugin:cloudflare:cloudflare': {
+          status: 'needs-auth',
+          authUrl: 'https://mcp.cloudflare.com/authorize?state=abc',
+        },
+      },
+      onAuthorizePluginMcp,
+      onReconnectPluginMcp,
+      onOpenUrl,
+    })
+
+    fireEvent.click(screen.getByRole('tab', { name: 'connectors.tabs.connection' }))
+    expect(screen.getByText('connectors.detail.pluginMcpServersTitle')).toBeInTheDocument()
+    expect(screen.getByText('https://mcp.cloudflare.com/mcp')).toBeInTheDocument()
+    expect(screen.getByText('connectors.detail.pluginMcpEnvVarsHint')).toBeInTheDocument()
+
+    const authButtons = screen.getAllByRole('button', { name: 'connectors.detail.oauthAuthorize' })
+    fireEvent.click(authButtons[0]!)
+    expect(onAuthorizePluginMcp).toHaveBeenCalledWith(mcpPlugin, mcpPlugin.pluginMcpServers![0])
+
+    const testButtons = screen.getAllByRole('button', { name: 'connectors.detail.testConnection' })
+    fireEvent.click(testButtons[0]!)
+    expect(onReconnectPluginMcp).toHaveBeenCalledWith(mcpPlugin, mcpPlugin.pluginMcpServers![0])
+
+    fireEvent.click(screen.getByRole('button', { name: 'connectors.detail.openAuthPage' }))
+    expect(onOpenUrl).toHaveBeenCalledWith('https://mcp.cloudflare.com/authorize?state=abc')
+  })
+
+  it('keeps API Key save disabled when switching from connected OAuth without saved key, preserves active tab on selectedAuthMode refresh, and adapts hints per source', () => {
+    const connectedCloudflare: ConnectorDto = {
+      ...customConnector,
+      id: 'cloudflare',
+      displayName: 'Cloudflare',
+      source: 'builtin',
+      customKind: undefined,
+      trustState: undefined,
+      installed: true,
+      enabled: true,
+      status: 'ready',
+      connection: 'connected',
+      authType: 'oauth',
+      selectedAuthMode: 'oauth',
+      availableAuthModes: ['oauth', 'api-key'],
+      endpoint: 'https://mcp.cloudflare.com/mcp',
+      userConfigFields: undefined,
+      configuredSecretKeys: [],
+      alternateConfigFields: {
+        'api-key': [
+          {
+            key: 'apiKey',
+            type: 'string',
+            title: 'API Key / Token',
+            sensitive: true,
+            required: true,
+          },
+        ],
+      },
+      credentialUrl: 'https://dash.cloudflare.com/profile/api-tokens',
+      credentialHint: 'Cloudflare console hint',
+    }
+
+    const view = renderModal({
+      detail: connectedCloudflare,
+      nativeText: (item, field) => (field === 'credentialHint' ? 'Localized Cloudflare Hint' : item.displayName || item.id),
+    })
+
+    // Switch to Connection tab, switch to API Key: must NOT claim saved credentials or enable blank save.
+    fireEvent.click(screen.getByRole('tab', { name: 'connectors.tabs.connection' }))
+    fireEvent.click(screen.getByRole('radio', { name: 'connectors.detail.authType.api-key' }))
+    expect(screen.getByText('connectors.configurationEnterHint')).toBeInTheDocument()
+    expect(screen.queryByText('connectors.configurationHint')).not.toBeInTheDocument()
+    expect(screen.getByText('Localized Cloudflare Hint')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'connectors.saveAndVerify' })).toBeDisabled()
+
+    // Backend updating selectedAuthMode must NOT kick the user back to Overview tab.
+    view.rerender(
+      <ConnectorDetailModal
+        detail={{ ...connectedCloudflare, selectedAuthMode: 'api-key', authType: 'api-key' }}
+        open
+        mode="plugins"
+        error={null}
+        localError={null}
+        pending={false}
+        starting={false}
+        configuration={{}}
+        invalidFields={{}}
+        name={(item) => item.displayName || item.id}
+        nativeText={(item, field) => (field === 'credentialHint' ? 'Localized Cloudflare Hint' : item.displayName || item.id)}
+        isTool={() => false}
+        statusLabel={() => 'Ready'}
+        statusTone={() => 'success'}
+        phaseLabel={(p) => p}
+        onClose={vi.fn()}
+        onConfigChange={vi.fn()}
+        onRequestAction={vi.fn()}
+        onDirectAction={vi.fn()}
+        onStart={vi.fn()}
+        onOpenUrl={vi.fn()}
+        onApproveTrust={vi.fn().mockResolvedValue(undefined)}
+        onToggleTool={vi.fn().mockResolvedValue(undefined)}
+      />,
+    )
+    expect(screen.getByRole('tab', { name: 'connectors.tabs.connection' })).toHaveAttribute('aria-selected', 'true')
+
+    // Third-party plugin with all env vars satisfied (missingEnvVars: []) and auth header hides warning banner and OAuth button, and uses plugin config hint.
+    const pluginWithHeader: ConnectorDto = {
+      ...customConnector,
+      id: 'github-ext@market',
+      pluginId: 'github-ext@market',
+      displayName: 'GitHub Ext',
+      source: 'plugin',
+      trustState: undefined,
+      installed: true,
+      enabled: true,
+      status: 'configured',
+      connection: 'connected',
+      configuredSecretKeys: [],
+      userConfigFields: [{ key: 'org', title: 'Org', type: 'string', required: false }],
+      pluginMcpServers: [
+        {
+          name: 'github',
+          runtimeName: 'plugin:github-ext:github',
+          transport: 'http',
+          url: 'https://api.githubcopilot.com/mcp',
+          requiresEnvVars: ['GITHUB_TOKEN'],
+          missingEnvVars: [],
+          hasAuthHeader: true,
+        },
+      ],
+    }
+    view.rerender(
+      <ConnectorDetailModal
+        detail={pluginWithHeader}
+        open
+        mode="plugins"
+        error={null}
+        localError={null}
+        pending={false}
+        starting={false}
+        configuration={{}}
+        invalidFields={{}}
+        name={(item) => item.displayName || item.id}
+        nativeText={(item) => item.displayName || item.id}
+        isTool={() => false}
+        statusLabel={() => 'Configured'}
+        statusTone={() => 'success'}
+        phaseLabel={(p) => p}
+        onClose={vi.fn()}
+        onConfigChange={vi.fn()}
+        onRequestAction={vi.fn()}
+        onDirectAction={vi.fn()}
+        onStart={vi.fn()}
+        onOpenUrl={vi.fn()}
+        onApproveTrust={vi.fn().mockResolvedValue(undefined)}
+        onToggleTool={vi.fn().mockResolvedValue(undefined)}
+        onSavePluginOptions={vi.fn().mockResolvedValue(undefined)}
+        onAuthorizePluginMcp={vi.fn()}
+        onReconnectPluginMcp={vi.fn()}
+      />,
+    )
+    fireEvent.click(screen.getByRole('tab', { name: 'connectors.tabs.connection' }))
+    expect(screen.getByText('connectors.configurationPluginHint')).toBeInTheDocument()
+    expect(screen.queryByText('connectors.detail.pluginMcpEnvVarsHint')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'connectors.detail.oauthAuthorize' })).not.toBeInTheDocument()
+
+    // Static-header custom mcp-remote connector must NOT be misclassified as OAuth
+    const staticHeaderCustom: ConnectorDto = {
+      ...customConnector,
+      id: 'static-hdr-custom',
+      pluginId: 'static-hdr-custom@haha-custom',
+      displayName: 'Static Header MCP',
+      source: 'custom',
+      customKind: 'mcp-remote',
+      trustState: 'trusted',
+      installed: true,
+      enabled: false,
+      status: 'needs-auth',
+      connection: 'needs-auth',
+      authType: 'headers',
+      auth: { type: 'headers', headers: { 'X-Team': 'ops' } },
+      userConfigFields: undefined,
+    }
+    view.rerender(
+      <ConnectorDetailModal
+        detail={staticHeaderCustom}
+        open
+        mode="plugins"
+        error={null}
+        localError={null}
+        pending={false}
+        starting={false}
+        configuration={{}}
+        invalidFields={{}}
+        name={(item) => item.displayName || item.id}
+        nativeText={(item) => item.displayName || item.id}
+        isTool={() => false}
+        statusLabel={() => 'Needs auth'}
+        statusTone={() => 'warning'}
+        phaseLabel={(p) => p}
+        onClose={vi.fn()}
+        onConfigChange={vi.fn()}
+        onRequestAction={vi.fn()}
+        onDirectAction={vi.fn()}
+        onStart={vi.fn()}
+        onOpenUrl={vi.fn()}
+        onApproveTrust={vi.fn().mockResolvedValue(undefined)}
+        onToggleTool={vi.fn().mockResolvedValue(undefined)}
+      />,
+    )
+    fireEvent.click(screen.getByRole('tab', { name: 'connectors.tabs.connection' }))
+    expect(screen.queryByText('connectors.detail.oauthCardTitle')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'connectors.detail.oauthAuthorize' })).not.toBeInTheDocument()
+
+    // Intranet http:// homepage does not render a broken Homepage link button
+    view.rerender(
+      <ConnectorDetailModal
+        detail={{ ...staticHeaderCustom, homepage: 'http://jira.intranet.local:8080/mcp' }}
+        open
+        mode="plugins"
+        error={null}
+        localError={null}
+        pending={false}
+        starting={false}
+        configuration={{}}
+        invalidFields={{}}
+        name={(item) => item.displayName || item.id}
+        nativeText={(item) => item.displayName || item.id}
+        isTool={() => false}
+        statusLabel={() => 'Needs auth'}
+        statusTone={() => 'warning'}
+        phaseLabel={(p) => p}
+        onClose={vi.fn()}
+        onConfigChange={vi.fn()}
+        onRequestAction={vi.fn()}
+        onDirectAction={vi.fn()}
+        onStart={vi.fn()}
+        onOpenUrl={vi.fn()}
+        onApproveTrust={vi.fn().mockResolvedValue(undefined)}
+        onToggleTool={vi.fn().mockResolvedValue(undefined)}
+      />,
+    )
+    fireEvent.click(screen.getByRole('tab', { name: 'connectors.tabs.overview' }))
+    expect(screen.queryByRole('button', { name: 'connectors.homepage' })).not.toBeInTheDocument()
   })
 })

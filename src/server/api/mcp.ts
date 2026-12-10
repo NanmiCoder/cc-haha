@@ -143,7 +143,7 @@ function validateOAuthAuthorizationUrl(candidate: string): string {
   } catch {
     throw new Error('Invalid OAuth authorization URL returned by server')
   }
-  if ((parsed.protocol !== 'https:' && parsed.protocol !== 'http:') || parsed.username || parsed.password) {
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
     throw new Error('Invalid OAuth authorization URL returned by server')
   }
   return parsed.toString()

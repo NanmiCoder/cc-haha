@@ -13,6 +13,7 @@ import {
 } from '../services/connectorService.js'
 
 const actions = new Set<string>(['prepare', 'authenticate', 'check', 'cancel', 'deactivate', 'remove'])
+const validAuthModes = new Set<string>(['none', 'oauth', 'api-key'])
 const validImportFormats = new Set<ConnectorImportFormat>(['auto', 'mcp-json'])
 const CONFIG_KEY_RE = /^[a-zA-Z][a-zA-Z0-9_]{0,63}$/
 
@@ -240,7 +241,7 @@ export function createConnectorsApi(getService: () => Promise<ConnectorsApiServi
         throw new ApiError(405, 'Method not allowed', 'METHOD_NOT_ALLOWED')
       }
       const options = await parseJsonObject(req)
-      if (Object.keys(options).some((key) => !['acknowledgeSharedCredentials', 'sessionId', 'configuration'].includes(key))) {
+      if (Object.keys(options).some((key) => !['acknowledgeSharedCredentials', 'sessionId', 'configuration', 'authMode', 'autoAuthenticate'].includes(key))) {
         throw ApiError.badRequest('Unknown connector action field')
       }
       if ('acknowledgeSharedCredentials' in options && typeof options.acknowledgeSharedCredentials !== 'boolean') {
@@ -248,6 +249,22 @@ export function createConnectorsApi(getService: () => Promise<ConnectorsApiServi
       }
       if ('sessionId' in options && (typeof options.sessionId !== 'string' || !options.sessionId.trim() || options.sessionId.length > 256)) {
         throw ApiError.badRequest('Invalid sessionId')
+      }
+      if ('authMode' in options) {
+        if (!['prepare', 'authenticate'].includes(rawSegment3)) {
+          throw ApiError.badRequest('authMode is only accepted during setup or authentication')
+        }
+        if (typeof options.authMode !== 'string' || !validAuthModes.has(options.authMode)) {
+          throw ApiError.badRequest('Invalid authMode')
+        }
+      }
+      if ('autoAuthenticate' in options) {
+        if (rawSegment3 !== 'prepare') {
+          throw ApiError.badRequest('autoAuthenticate is only accepted during setup')
+        }
+        if (typeof options.autoAuthenticate !== 'boolean') {
+          throw ApiError.badRequest('autoAuthenticate must be a boolean')
+        }
       }
       if ('configuration' in options) {
         if (!['prepare', 'authenticate'].includes(rawSegment3)) {

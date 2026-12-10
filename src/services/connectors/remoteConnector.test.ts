@@ -166,3 +166,18 @@ test('each explicit remote check clears only its own cached connection before fr
   await expect(bridge.check(aborted.signal)).rejects.toThrow()
   expect(f.calls).toHaveLength(count)
 })
+
+test('oauth remote check fails closed without probing anonymous tools when no OAuth token is stored', async () => {
+  const f = fixture()
+  let hasToken = false
+  f.dependencies.hasOAuthTokens = () => hasToken
+  // Even if the remote endpoint serves HTTP 200 anonymous tools, an explicit OAuth
+  // mode check must not report authenticated while zero OAuth tokens exist.
+  const bridge = createRemoteConnectorBridge(recipe({ type: 'oauth' }), f.dependencies)
+  expect(await bridge.check(signal())).toEqual({ authenticated: false, verification: 'remote', toolCount: 0 })
+  expect(f.calls.filter(call => call.kind === 'probe')).toHaveLength(0)
+
+  hasToken = true
+  expect(await bridge.check(signal())).toMatchObject({ authenticated: true, verification: 'remote', toolCount: 2 })
+  expect(f.calls.filter(call => call.kind === 'probe')).toHaveLength(1)
+})

@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import {
+  getEffectiveAuthMode,
   getEffectiveConfigFields,
+  getEffectiveEndpoint,
   hasStoredCredentials,
   isCliConnector,
   isCustomConnector,
@@ -28,9 +30,11 @@ describe('connector actions', () => {
     expect(hasStoredCredentials({ ...connector, verification: 'remote' })).toBe(false)
     expect(hasStoredCredentials({ ...connector, accountLabel: 'Existing account' })).toBe(false)
   })
-  it('rejects executable and malformed authorization links', () => {
+  it('rejects executable, plaintext http, embedded-credential, and malformed authorization links', () => {
     expect(safeConnectorUrl('javascript:alert(1)')).toBeNull()
     expect(safeConnectorUrl('file:///private/file')).toBeNull()
+    expect(safeConnectorUrl('http://192.168.1.1/admin')).toBeNull()
+    expect(safeConnectorUrl('https://cloudflare.com:secret@evil.example/oauth')).toBeNull()
     expect(safeConnectorUrl('bad')).toBeNull()
     expect(safeConnectorUrl('https://example.test/auth')).toBe('https://example.test/auth')
   })
@@ -115,4 +119,69 @@ it('treats native connectors with explicit or omitted transport as CLI connector
   expect(isCliConnector({ ...cliError, source: 'plugin', transport: undefined })).toBe(false)
   expect(isCliConnector({ ...cliError, source: 'custom', transport: undefined })).toBe(false)
   expect(isCliConnector({ ...cliError, collection: 'tools', transport: undefined })).toBe(false)
+})
+
+it('resolves effective auth mode, endpoint, and config fields for dual-auth remote connectors', () => {
+  const firecrawl = {
+    ...connector,
+    id: 'firecrawl',
+    transport: 'mcp' as const,
+    authType: 'oauth' as const,
+    selectedAuthMode: 'oauth' as const,
+    availableAuthModes: ['oauth', 'api-key'] as Array<'oauth' | 'api-key'>,
+    endpoint: 'https://mcp.firecrawl.dev/v2/mcp-oauth',
+    authEndpoints: {
+      oauth: 'https://mcp.firecrawl.dev/v2/mcp-oauth',
+      'api-key': 'https://mcp.firecrawl.dev/v2/mcp',
+    },
+    alternateConfigFields: {
+      'api-key': [{ key: 'apiKey', title: 'API Key / Token', type: 'string' as const, sensitive: true, required: true, placeholder: 'fc-...' }],
+    },
+  }
+  expect(getEffectiveAuthMode(firecrawl)).toBe('oauth')
+  expect(getEffectiveEndpoint(firecrawl)).toBe('https://mcp.firecrawl.dev/v2/mcp-oauth')
+  expect(getEffectiveConfigFields(firecrawl, 'oauth')).toEqual([])
+
+  expect(getEffectiveAuthMode(firecrawl, 'api-key')).toBe('api-key')
+  expect(getEffectiveEndpoint(firecrawl, 'api-key')).toBe('https://mcp.firecrawl.dev/v2/mcp')
+  expect(getEffectiveConfigFields(firecrawl, 'api-key')).toEqual(firecrawl.alternateConfigFields['api-key'])
+  // Unsupported mode falls back to active mode
+  expect(getEffectiveAuthMode(firecrawl, 'none')).toBe('oauth')
+
+  // Connected OAuth mode does NOT imply an API Key is stored when switching to API Key
+  const connectedOAuth: ConnectorDto = {
+    ...firecrawl,
+    status: 'ready',
+    connection: 'connected',
+    configuredSecretKeys: [],
+  }
+  expect(hasStoredCredentials(connectedOAuth, 'api-key')).toBe(false)
+  expect(hasStoredCredentials({ ...connectedOAuth, configuredSecretKeys: undefined }, 'api-key')).toBe(false)
+  expect(hasStoredCredentials({ ...connectedOAuth, configuredSecretKeys: ['apiKey'] }, 'api-key')).toBe(true)
+
+  // Connector with only required non-sensitive fields saved in configuredFields is considered stored
+  const nonSecretCustom: ConnectorDto = {
+    ...connector,
+    id: 'local-repo',
+    source: 'custom',
+    transport: 'mcp',
+    status: 'needs-auth',
+    connection: 'needs-auth',
+    userConfigFields: [
+      { key: 'workDir', title: 'Work Dir', type: 'directory', required: true },
+      { key: 'envLabel', title: 'Env', type: 'string', required: true, default: 'staging' },
+    ],
+    configuredFields: { workDir: '/srv/repo' },
+    configuredSecretKeys: [],
+  }
+  expect(hasStoredCredentials(nonSecretCustom)).toBe(true)
+  expect(hasStoredCredentials({ ...nonSecretCustom, configuredFields: {} })).toBe(false)
+  // Adding an unsaved sensitive required field still requires credentials
+  expect(hasStoredCredentials({
+    ...nonSecretCustom,
+    userConfigFields: [
+      ...nonSecretCustom.userConfigFields!,
+      { key: 'token', title: 'Token', type: 'string', required: true, sensitive: true },
+    ],
+  })).toBe(false)
 })

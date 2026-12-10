@@ -1,6 +1,12 @@
 import { mkdir, rm } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
-import { clearMcpClientConfig, clearServerTokensFromLocalStorage, performMCPOAuthFlow } from '../mcp/auth.js'
+import {
+  clearAllServerOAuthStateByName,
+  clearMcpClientConfig,
+  clearServerTokensFromLocalStorage,
+  hasStoredMcpOAuthTokens,
+  performMCPOAuthFlow,
+} from '../mcp/auth.js'
 import { clearServerCache, connectToServer } from '../mcp/client.js'
 import { classifyMcpConnectionError, getMcpConnectionError, McpConnectionError } from '../mcp/connectionErrors.js'
 import type {
@@ -73,6 +79,8 @@ export type CustomConnectorDependencies = {
   ) => void
   deleteOptions: (pluginId: string) => void
   clearOAuth: (name: string, config: CustomRemoteConfig) => void
+  clearAllOAuthByName?: (name: string) => void
+  hasOAuthTokens?: (name: string, config: CustomRemoteConfig) => boolean
 }
 
 export type CustomAdapterDependencies = {
@@ -88,12 +96,43 @@ export function resolveDefaultBridgeRuntimeCommand(
   return resolveBridgeRuntimeCommand(undefined, options)
 }
 
-function extractHttpApiHeaderUserConfigKeys(record: CustomConnectorRecord): string[] {
-  if (record.kind !== 'http-api') return []
-  return extractUserConfigRefsFromHeaders(
-    record.headers,
-    record.auth?.type === 'headers' ? record.auth.headers : undefined,
-  )
+const USER_CONFIG_PLACEHOLDER_RE = /\$\{user_config\.([A-Za-z][A-Za-z0-9_]{0,63})\}/g
+
+function extractUserConfigRefsFromStrings(values: Iterable<unknown>): string[] {
+  const keys = new Set<string>()
+  for (const value of values) {
+    if (typeof value !== 'string') continue
+    for (const match of value.matchAll(USER_CONFIG_PLACEHOLDER_RE)) {
+      if (match[1]) keys.add(match[1])
+    }
+  }
+  return [...keys]
+}
+
+function extractCustomUserConfigRefs(record: CustomConnectorRecord): string[] {
+  const keys = new Set<string>()
+  if (record.kind === 'http-api' || record.kind === 'mcp-remote') {
+    for (const key of extractUserConfigRefsFromHeaders(
+      record.headers,
+      record.auth?.type === 'headers' ? record.auth.headers : undefined,
+    )) {
+      keys.add(key)
+    }
+    for (const key of extractUserConfigRefsFromStrings([record.headersHelper])) {
+      keys.add(key)
+    }
+  }
+  if (record.kind === 'mcp-stdio' || record.kind === 'http-api') {
+    for (const key of extractUserConfigRefsFromStrings([
+      record.command,
+      record.cwd,
+      ...Object.values(record.env ?? {}),
+      ...(record.args ?? []),
+    ])) {
+      keys.add(key)
+    }
+  }
+  return [...keys]
 }
 
 function validateCustomRecord(record: CustomConnectorRecord): void {
@@ -114,7 +153,7 @@ export function getCustomUserConfigSchema(
     record.userConfig,
     record.auth?.type === 'api-key' ? { fieldKey: record.auth.fieldKey } : undefined,
   )
-  for (const key of extractHttpApiHeaderUserConfigKeys(record)) {
+  for (const key of extractCustomUserConfigRefs(record)) {
     if (!schema[key]) {
       const sensitive = /token|key|secret|password|passwd|auth/i.test(key)
       schema[key] = {
@@ -159,11 +198,16 @@ function buildCustomMcpServerConfig(
     const env: Record<string, string> = { ...(record.env ?? {}) }
 
     const schema = getCustomUserConfigSchema(record)
-    const envKeys = new Set([
-      ...Object.keys(schema),
-      ...extractHttpApiHeaderUserConfigKeys(record),
+    const referencedKeys = new Set<string>([
+      ...extractCustomUserConfigRefs(record),
+      ...(record.auth?.type === 'api-key' ? [record.auth.fieldKey ?? 'apiKey'] : []),
     ])
-    for (const key of envKeys) {
+    for (const [key, field] of Object.entries(schema)) {
+      if (field.required === true || field.default !== undefined || referencedKeys.has(key)) {
+        referencedKeys.add(key)
+      }
+    }
+    for (const key of referencedKeys) {
       const bridgeEnvVar = `HAHA_HTTP_API_CFG_${key}`
       if (!(bridgeEnvVar in env)) {
         env[bridgeEnvVar] = `\${user_config.${key}}`
@@ -212,6 +256,9 @@ function buildCustomMcpServerConfig(
     if (record.auth.clientId) oauth.clientId = record.auth.clientId
     if (record.auth.authServerMetadataUrl?.startsWith('https://')) {
       oauth.authServerMetadataUrl = record.auth.authServerMetadataUrl
+    }
+    if (record.auth.scopes && record.auth.scopes.length > 0) {
+      oauth.scopes = [...record.auth.scopes]
     }
     if (Object.keys(oauth).length > 0) {
       config.oauth = oauth
@@ -305,6 +352,8 @@ const defaultDependencies: CustomConnectorDependencies = {
     clearServerTokensFromLocalStorage(name, config)
     clearMcpClientConfig(name, config)
   },
+  clearAllOAuthByName: clearAllServerOAuthStateByName,
+  hasOAuthTokens: hasStoredMcpOAuthTokens,
 }
 
 export function saveCustomConnectorConfiguration(
@@ -343,12 +392,22 @@ export function createCustomConnectorBridge(
   const schema = built.userConfigSchema
   const serverName = built.serverName
 
+  function loadOptionsWithDefaults(): PluginOptionValues {
+    const defaults: PluginOptionValues = {}
+    for (const [key, field] of Object.entries(schema)) {
+      if (field.default !== undefined) {
+        defaults[key] = field.default
+      }
+    }
+    return { ...defaults, ...dependencies.loadOptions(record.pluginId) }
+  }
+
   function isConfigured(): boolean {
     const requiredKeys = Object.entries(schema)
       .filter(([, field]) => field.required === true)
       .map(([key]) => key)
     if (requiredKeys.length === 0) return true
-    const stored = dependencies.loadOptions(record.pluginId)
+    const stored = loadOptionsWithDefaults()
     return requiredKeys.every(key => {
       const value = stored[key]
       if (typeof value === 'string') return Boolean(value)
@@ -363,7 +422,7 @@ export function createCustomConnectorBridge(
     const resolved = resolvePluginMcpEnvironment(
       template,
       { path: options?.pluginRoot ?? '', source: record.pluginId },
-      dependencies.loadOptions(record.pluginId),
+      loadOptionsWithDefaults(),
     )
     return {
       ...resolved,
@@ -377,6 +436,14 @@ export function createCustomConnectorBridge(
     isConfigured,
     async check(signal: AbortSignal): Promise<ConnectorCheck> {
       const serverConfig = config()
+      if (
+        record.kind === 'mcp-remote' &&
+        record.auth?.type === 'oauth' &&
+        dependencies.hasOAuthTokens &&
+        !dependencies.hasOAuthTokens(serverName, serverConfig as CustomRemoteConfig)
+      ) {
+        return { authenticated: false, verification: 'remote', toolCount: 0 }
+      }
       let result: CustomConnectorProbeResult
       try {
         signal.throwIfAborted()
@@ -429,7 +496,7 @@ export function createCustomConnectorBridge(
           candidate => {
             const parsed = new URL(candidate)
             if (
-              (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') ||
+              parsed.protocol !== 'https:' ||
               parsed.username ||
               parsed.password
             ) {
@@ -461,6 +528,10 @@ export function createCustomConnectorBridge(
           )
         }
       }
+      // Clear any OAuth tokens/client registrations stored under prior endpoint,
+      // header, or auth-mode hashes even if the connector is currently unconfigured
+      // or no longer uses OAuth.
+      dependencies.clearAllOAuthByName?.(serverName)
       dependencies.deleteOptions(record.pluginId)
     },
   }

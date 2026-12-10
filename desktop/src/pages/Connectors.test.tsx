@@ -3,6 +3,7 @@ import '@testing-library/jest-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ALL_CONNECTORS } from '../../../src/services/connectors/catalog'
 import { Connectors } from './Connectors'
+import { mcpApi } from '@/api/mcp'
 import { pluginsApi } from '@/api/plugins'
 import { useConnectorStore } from '@/stores/connectorStore'
 import { usePluginStore } from '@/stores/pluginStore'
@@ -666,5 +667,399 @@ it('routes project-scoped plugin actions with pluginProjectPath, preserves non-s
     reloadSpy.mockRestore()
     fetchPluginsSpy.mockRestore()
     fetchPluginDetailSpy.mockRestore()
+  }
+})
+
+it('auto-opens safe OAuth authorization URLs once per operation, dispatches one-click dual-auth options, and authorizes third-party plugin MCP servers', async () => {
+  const statusSpy = vi.spyOn(mcpApi, 'status').mockResolvedValue({
+    server: {
+      name: 'plugin:cloudflare:cloudflare',
+      scope: 'dynamic',
+      transport: 'http',
+      status: 'needs-auth',
+      enabled: true,
+      toolCount: 0,
+    } as never,
+  })
+  const startAuthSpy = vi.spyOn(mcpApi, 'startMcpAuthorize').mockResolvedValue({
+    status: 'awaiting-authorization',
+    authUrl: 'https://mcp.cloudflare.com/authorize?state=plugin-oauth',
+  })
+  const pollAuthSpy = vi.spyOn(mcpApi, 'getMcpAuthorizeStatus').mockResolvedValue({
+    status: 'connected',
+    server: {
+      name: 'plugin:cloudflare:cloudflare',
+      scope: 'dynamic',
+      transport: 'http',
+      status: 'connected',
+      enabled: true,
+      toolCount: 5,
+    } as never,
+  })
+  const reconnectSpy = vi.spyOn(mcpApi, 'reconnect').mockResolvedValue({
+    server: {
+      name: 'plugin:cloudflare:cloudflare',
+      scope: 'dynamic',
+      transport: 'http',
+      status: 'connected',
+      enabled: true,
+      toolCount: 5,
+    } as never,
+  } as never)
+
+  const cloudflare: ConnectorDto = {
+    ...remote,
+    id: 'cloudflare',
+    displayName: 'Cloudflare',
+    source: 'builtin',
+    installed: false,
+    status: 'not-installed',
+    connection: 'disconnected',
+    authType: 'oauth',
+    selectedAuthMode: 'oauth',
+    availableAuthModes: ['oauth', 'api-key'],
+    setupFields: undefined,
+    userConfigFields: undefined,
+    alternateConfigFields: {
+      'api-key': [{ key: 'apiKey', title: 'API Key / Token', type: 'string', sensitive: true, required: true }],
+    },
+    credentialUrl: 'https://dash.cloudflare.com/profile/api-tokens',
+    credentialHint: 'Cloudflare -> API Tokens',
+  }
+  const thirdPartyPlugin: ConnectorDto = {
+    ...item,
+    id: 'cloudflare@claude-plugins-official',
+    pluginId: 'cloudflare@claude-plugins-official',
+    displayName: 'Cloudflare Plugin',
+    source: 'plugin',
+    transport: 'mcp',
+    installed: true,
+    enabled: true,
+    status: 'configured',
+    connection: 'connected',
+    pluginMcpServers: [
+      {
+        name: 'cloudflare',
+        runtimeName: 'plugin:cloudflare:cloudflare',
+        transport: 'http',
+        url: 'https://mcp.cloudflare.com/mcp',
+      },
+    ],
+  }
+
+  try {
+    useConnectorStore.setState({ items: [cloudflare, thirdPartyPlugin] })
+    const view = render(<Connectors />)
+
+    // 1. One-click OAuth add sends authMode + autoAuthenticate
+    fireEvent.click(screen.getByRole('button', { name: 'Cloudflare' }))
+    fireEvent.click(screen.getByRole('button', { name: 'connectors.detail.addAndAuthorize' }))
+    expect(perform).toHaveBeenCalledWith('cloudflare', 'prepare', { authMode: 'oauth', autoAuthenticate: true })
+
+    // 2. When backend emits safe operation.authUrl, browser opens automatically once
+    act(() => {
+      useConnectorStore.setState({
+        items: [
+          {
+            ...cloudflare,
+            status: 'authorizing',
+            operation: {
+              id: 'op-cf-1',
+              kind: 'prepare',
+              phase: 'awaiting-authorization',
+              startedAt: '',
+              authUrl: 'https://mcp.cloudflare.com/authorize?state=auto-open',
+            },
+          },
+          thirdPartyPlugin,
+        ],
+      })
+    })
+    expect(mocks.external).toHaveBeenCalledTimes(1)
+    expect(mocks.external).toHaveBeenCalledWith('https://mcp.cloudflare.com/authorize?state=auto-open')
+
+    // Re-rendering with same opId + authUrl does not double-open the browser
+    view.rerender(<Connectors />)
+    expect(mocks.external).toHaveBeenCalledTimes(1)
+
+    // 3. Third-party plugin modal fetches live MCP status and runs OAuth authorize + auto-open
+    fireEvent.keyDown(document, { key: 'Escape' })
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Cloudflare Plugin' }))
+    })
+    expect(statusSpy).toHaveBeenCalledWith('plugin:cloudflare:cloudflare', undefined)
+    fireEvent.click(screen.getByRole('tab', { name: 'connectors.tabs.connection' }))
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'connectors.detail.testConnection' }))
+    })
+    expect(reconnectSpy).toHaveBeenCalledWith('plugin:cloudflare:cloudflare', undefined, undefined)
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'connectors.detail.oauthAuthorize' }))
+    })
+    expect(startAuthSpy).toHaveBeenCalledWith('plugin:cloudflare:cloudflare', undefined, undefined)
+    expect(mocks.external).toHaveBeenCalledWith('https://mcp.cloudflare.com/authorize?state=plugin-oauth')
+    expect(screen.getByRole('button', { name: 'connectors.detail.testConnection' })).toBeDisabled()
+  } finally {
+    statusSpy.mockRestore()
+    startAuthSpy.mockRestore()
+    pollAuthSpy.mockRestore()
+    reconnectSpy.mockRestore()
+  }
+})
+
+it('cancels in-flight third-party plugin MCP OAuth on modal close without leaking late popups or deadlocking reopen', async () => {
+  let resolveStartAuth: ((val: { status: 'awaiting-authorization'; authUrl: string }) => void) | null = null
+  const statusSpy = vi.spyOn(mcpApi, 'status').mockResolvedValue({
+    server: {
+      name: 'plugin:cloudflare:cloudflare',
+      scope: 'dynamic',
+      transport: 'http',
+      status: 'needs-auth',
+      enabled: true,
+    } as never,
+  })
+  const startAuthSpy = vi.spyOn(mcpApi, 'startMcpAuthorize').mockImplementation(
+    () => new Promise((resolve) => { resolveStartAuth = resolve }) as never,
+  )
+  const cancelAuthSpy = vi.spyOn(mcpApi, 'cancelMcpAuthorize').mockResolvedValue({ status: 'idle' })
+  const pollAuthSpy = vi.spyOn(mcpApi, 'getMcpAuthorizeStatus').mockResolvedValue({ status: 'idle' })
+
+  const thirdPartyPlugin: ConnectorDto = {
+    ...item,
+    id: 'cloudflare@claude-plugins-official',
+    pluginId: 'cloudflare@claude-plugins-official',
+    displayName: 'Cloudflare Plugin',
+    source: 'plugin',
+    transport: 'mcp',
+    installed: true,
+    enabled: true,
+    status: 'configured',
+    connection: 'connected',
+    pluginMcpServers: [
+      {
+        name: 'cloudflare',
+        runtimeName: 'plugin:cloudflare:cloudflare',
+        transport: 'http',
+        url: 'https://mcp.cloudflare.com/mcp',
+      },
+    ],
+  }
+
+  try {
+    useConnectorStore.setState({ items: [thirdPartyPlugin] })
+    render(<Connectors />)
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Cloudflare Plugin' }))
+    })
+    fireEvent.click(screen.getByRole('tab', { name: 'connectors.tabs.connection' }))
+    fireEvent.click(screen.getByRole('button', { name: 'connectors.detail.oauthAuthorize' }))
+    expect(screen.getByRole('button', { name: 'connectors.detail.oauthAuthorize' })).toBeDisabled()
+
+    // Close modal while startMcpAuthorize is still pending -> cancels backend flow and resets state
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(cancelAuthSpy).toHaveBeenCalledWith('plugin:cloudflare:cloudflare', undefined)
+
+    // Late resolution after modal close must NOT open browser or schedule polling
+    await act(async () => {
+      resolveStartAuth?.({
+        status: 'awaiting-authorization',
+        authUrl: 'https://mcp.cloudflare.com/authorize?state=late-ghost',
+      })
+      await Promise.resolve()
+    })
+    expect(mocks.external).not.toHaveBeenCalled()
+    expect(pollAuthSpy).not.toHaveBeenCalled()
+
+    // Reopening the modal must leave Authorize and Test Connection unlocked (not deadlocked)
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Cloudflare Plugin' }))
+    })
+    fireEvent.click(screen.getByRole('tab', { name: 'connectors.tabs.connection' }))
+    expect(screen.getByRole('button', { name: 'connectors.detail.oauthAuthorize' })).not.toBeDisabled()
+    expect(screen.getByRole('button', { name: 'connectors.detail.testConnection' })).not.toBeDisabled()
+  } finally {
+    statusSpy.mockRestore()
+    startAuthSpy.mockRestore()
+    cancelAuthSpy.mockRestore()
+    pollAuthSpy.mockRestore()
+  }
+})
+
+it('omits pre-populated non-sensitive and boolean configuration when updating an installed custom connector', () => {
+  const perform = vi.fn(async () => {})
+  useConnectorStore.setState({ act: perform })
+  const installedCustomUpdate: ConnectorDto = {
+    ...remote,
+    id: 'custom-update-bool',
+    pluginId: 'custom-update-bool@haha-custom',
+    displayName: 'Custom With Bool',
+    source: 'custom',
+    customKind: 'mcp-stdio',
+    trustState: 'trusted',
+    installed: true,
+    installedVersion: '1.0.0',
+    version: '1.0.1',
+    updateAvailable: true,
+    status: 'ready',
+    connection: 'connected',
+    userConfigFields: [
+      { key: 'envName', title: 'Env Name', type: 'string', required: false },
+      { key: 'strictMode', title: 'Strict Mode', type: 'boolean', required: false },
+    ],
+    configuredFields: { envName: 'staging', strictMode: true },
+  }
+  useConnectorStore.setState({ items: [installedCustomUpdate] })
+  render(<Connectors />)
+
+  fireEvent.click(screen.getByRole('button', { name: 'Custom With Bool' }))
+  fireEvent.click(screen.getByRole('button', { name: 'connectors.update' }))
+  expect(perform).toHaveBeenCalledWith('custom-update-bool', 'prepare', {})
+})
+
+it('accepts defaulted required fields, preserves non-sensitive fields across prepare->authenticate, reloads active session on plugin option save, and avoids redundant plugin status probes', async () => {
+  const perform = vi.fn(async () => {})
+  useConnectorStore.setState({ act: perform })
+
+  const defaultedCustom: ConnectorDto = {
+    ...remote,
+    id: 'defaulted-stdio',
+    pluginId: 'defaulted-stdio@haha-custom',
+    displayName: 'Defaulted Stdio',
+    source: 'custom',
+    customKind: 'mcp-stdio',
+    trustState: 'trusted',
+    installed: true,
+    enabled: false,
+    status: 'needs-auth',
+    connection: 'needs-auth',
+    userConfigFields: [
+      { key: 'ENV_LABEL', title: 'Env Label', type: 'string', required: true, default: 'staging' },
+      { key: 'TOKEN', title: 'Token', type: 'string', required: true, sensitive: true },
+    ],
+    configuredFields: {},
+    configuredSecretKeys: [],
+  }
+
+  const updateThenAuth: ConnectorDto = {
+    ...remote,
+    id: 'nonsecret-update',
+    pluginId: 'nonsecret-update@haha-custom',
+    displayName: 'NonSecret Update',
+    source: 'custom',
+    customKind: 'mcp-stdio',
+    trustState: 'trusted',
+    installed: true,
+    installedVersion: '1.0.0',
+    version: '1.0.1',
+    updateAvailable: true,
+    status: 'needs-auth',
+    connection: 'needs-auth',
+    userConfigFields: [
+      { key: 'workDir', title: 'Work Dir', type: 'directory', required: true },
+    ],
+    configuredFields: { workDir: '/srv/repo' },
+    configuredSecretKeys: [],
+  }
+
+  const pluginWithConfig: ConnectorDto = {
+    ...item,
+    id: 'cfg-plugin@mkt',
+    pluginId: 'cfg-plugin@mkt',
+    displayName: 'Configurable Plugin',
+    source: 'plugin',
+    transport: 'mcp',
+    installed: true,
+    enabled: true,
+    status: 'configured',
+    connection: 'connected',
+    userConfigFields: [
+      { key: 'endpointTag', title: 'Endpoint Tag', type: 'string', required: false },
+    ],
+    pluginMcpServers: [
+      { name: 'svc', runtimeName: 'plugin:cfg-plugin:svc', transport: 'http', url: 'https://mcp.example.com/mcp' },
+    ],
+  }
+
+  const statusSpy = vi.spyOn(mcpApi, 'status').mockResolvedValue({
+    server: {
+      name: 'plugin:cfg-plugin:svc',
+      scope: 'dynamic',
+      transport: 'http',
+      status: 'connected',
+      enabled: true,
+    } as never,
+  })
+  const saveOptsSpy = vi.spyOn(pluginsApi, 'savePluginOptions').mockResolvedValue({ ok: true } as never)
+  const reloadSpy = vi.spyOn(pluginsApi, 'reload').mockResolvedValue({} as never)
+
+  try {
+    useConnectorStore.setState({ items: [defaultedCustom, updateThenAuth, pluginWithConfig] })
+    render(<Connectors />)
+
+    // 1. Defaulted required field does not block submitting TOKEN
+    fireEvent.click(screen.getByRole('button', { name: 'Defaulted Stdio' }))
+    fireEvent.click(screen.getByRole('tab', { name: 'connectors.tabs.connection' }))
+    fireEvent.change(screen.getByLabelText(/Token/), { target: { value: 'tok-999' } })
+    fireEvent.click(screen.getByRole('button', { name: 'connectors.saveAndVerify' }))
+    expect(perform).toHaveBeenCalledWith('defaulted-stdio', 'authenticate', {
+      configuration: { TOKEN: 'tok-999' },
+    })
+    fireEvent.keyDown(document, { key: 'Escape' })
+
+    // 2. Updating installed non-secret custom connector preserves workDir for subsequent authenticate
+    perform.mockClear()
+    fireEvent.click(screen.getByRole('button', { name: 'NonSecret Update' }))
+    fireEvent.click(screen.getByRole('button', { name: 'connectors.update' }))
+    expect(perform).toHaveBeenCalledWith('nonsecret-update', 'prepare', {})
+    act(() => {
+      useConnectorStore.setState({
+        items: [
+          defaultedCustom,
+          { ...updateThenAuth, updateAvailable: false, installedVersion: '1.0.1' },
+          pluginWithConfig,
+        ],
+      })
+    })
+    fireEvent.click(screen.getByRole('tab', { name: 'connectors.tabs.connection' }))
+    fireEvent.click(screen.getByRole('button', { name: 'connectors.saveAndVerify' }))
+    expect(perform).toHaveBeenCalledWith('nonsecret-update', 'authenticate', {
+      configuration: { workDir: '/srv/repo' },
+    })
+    fireEvent.keyDown(document, { key: 'Escape' })
+
+    // 3. Third-party plugin options save triggers pluginsApi.reload, and refreshing items with a new
+    //    pluginMcpServers array reference does not redundantly re-call mcpApi.status.
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Configurable Plugin' }))
+    })
+    expect(statusSpy).toHaveBeenCalledTimes(1)
+    act(() => {
+      useConnectorStore.setState({
+        items: [
+          defaultedCustom,
+          updateThenAuth,
+          { ...pluginWithConfig, pluginMcpServers: [{ ...pluginWithConfig.pluginMcpServers![0]! }] },
+        ],
+      })
+    })
+    expect(statusSpy).toHaveBeenCalledTimes(1)
+
+    fireEvent.click(screen.getByRole('tab', { name: 'connectors.tabs.connection' }))
+    fireEvent.change(screen.getByLabelText(/Endpoint Tag/), { target: { value: 'prod' } })
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'settings.plugins.optionsSave' }))
+    })
+    expect(saveOptsSpy).toHaveBeenCalledWith({
+      id: 'cfg-plugin@mkt',
+      values: { endpointTag: 'prod' },
+      cwd: undefined,
+    })
+    expect(reloadSpy).toHaveBeenCalledTimes(1)
+  } finally {
+    statusSpy.mockRestore()
+    saveOptsSpy.mockRestore()
+    reloadSpy.mockRestore()
   }
 })
