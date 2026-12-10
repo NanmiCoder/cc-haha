@@ -355,6 +355,8 @@ describe('provider presets API', () => {
     expect(minimax?.defaultEnv?.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBeUndefined()
     expect(minimax?.defaultEnv).toEqual({})
     expect(minimax?.modelContextWindows?.['MiniMax-M3']).toBe(1000000)
+    expect(minimax?.modelContextWindows?.['MiniMax-M4']).toBe(1000000)
+    expect(minimax?.modelContextWindows?.['MiniMax-M4[1m]']).toBe(1000000)
     expect(shengsuanyun?.baseUrl).toBe('https://router.shengsuanyun.com/api')
     expect(shengsuanyun?.authStrategy).toBe('auth_token')
     expect(shengsuanyun?.defaultModels.main).toBe('anthropic/claude-sonnet-4.6')
