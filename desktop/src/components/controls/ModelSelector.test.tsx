@@ -3342,4 +3342,86 @@ describe('cold-start provider and OAuth resolution (#2117)', () => {
     expect(within(dropdown).getByRole('option', { name: /Gemini 4 Neon/ })).toBeInTheDocument()
     expect(useUIStore.getState().pendingSettingsTab).toBeNull()
   })
+
+  it('reuses the in-flight cold-start fetchProviders promise when clicked before providers finish loading (#2117)', async () => {
+    let resolveProviders!: () => void
+    const provider = {
+      id: 'provider-inflight',
+      presetId: 'custom',
+      name: 'In-Flight Provider',
+      apiKey: 'fixture',
+      baseUrl: 'http://127.0.0.1:1',
+      apiFormat: 'anthropic' as const,
+      models: { main: 'inflight-main', haiku: '', sonnet: '', opus: '' },
+    }
+    const fetchProviders = vi.fn(() => new Promise<void>((resolve) => {
+      resolveProviders = () => {
+        useProviderStore.setState({
+          providers: [provider],
+          activeId: provider.id,
+          hasLoadedProviders: true,
+          isLoading: false,
+          error: null,
+        })
+        resolve()
+      }
+    }))
+    useSettingsStore.setState({ locale: 'en', activeProviderName: null, currentModel: null })
+    useProviderStore.setState({
+      providers: [],
+      activeId: null,
+      hasLoadedProviders: false,
+      isLoading: false,
+      error: null,
+      fetchProviders,
+    })
+
+    render(<ModelSelector runtimeKey="__draft__" />)
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Loading...' }))
+      resolveProviders()
+      await Promise.resolve()
+    })
+
+    const dropdown = await screen.findByTestId('model-selector-dropdown')
+    expect(within(dropdown).getByRole('option', { name: /inflight-main/ })).toBeInTheDocument()
+    expect(fetchProviders).toHaveBeenCalledTimes(1)
+  })
+
+  it('routes a savedProvidersOnly cold-start picker to provider settings without querying OAuth when no saved providers exist (#2117)', async () => {
+    const fetchClaudeStatus = vi.fn(async () => {})
+    useHahaOAuthStore.setState({ status: null, fetchStatus: fetchClaudeStatus })
+    const fetchProviders = vi.fn(async () => {
+      useProviderStore.setState({
+        providers: [],
+        activeId: null,
+        hasLoadedProviders: true,
+        isLoading: false,
+        error: null,
+      })
+    })
+    useSettingsStore.setState({ locale: 'en', activeProviderName: null, currentModel: null })
+    useProviderStore.setState({
+      providers: [],
+      activeId: null,
+      hasLoadedProviders: false,
+      isLoading: true,
+      error: null,
+      fetchProviders,
+    })
+
+    render(<ModelSelector runtimeKey="saved-only-cold" savedProvidersOnly />)
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Loading...' }))
+      await Promise.resolve()
+    })
+
+    await waitFor(() => {
+      expect(useUIStore.getState().pendingSettingsTab).toBe('providers')
+    })
+    expect(fetchClaudeStatus).not.toHaveBeenCalled()
+    expect(useTabStore.getState().activeTabId).toBe(SETTINGS_TAB_ID)
+  })
 })

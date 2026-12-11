@@ -541,16 +541,20 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     (runtimeKey !== undefined || onRuntimeSelectionChange !== undefined)
   const canEditRuntimeEffort = runtimeKey !== undefined || effortEditable
 
+  const clearProviderRetryTimer = useCallback(() => {
+    if (providerRetryTimerRef.current !== null) {
+      clearTimeout(providerRetryTimerRef.current)
+      providerRetryTimerRef.current = null
+    }
+  }, [])
+
   useEffect(() => {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
-      if (providerRetryTimerRef.current !== null) {
-        clearTimeout(providerRetryTimerRef.current)
-        providerRetryTimerRef.current = null
-      }
+      clearProviderRetryTimer()
     }
-  }, [])
+  }, [clearProviderRetryTimer])
 
   const fetchAllOAuthStatuses = useCallback((): Promise<void> => {
     if (inFlightOAuthCheckRef.current) return inFlightOAuthCheckRef.current
@@ -582,10 +586,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
       providerRetryAttemptRef.current = 0
       setProviderRetryScheduled(false)
       setProviderLoadError(false)
-      if (providerRetryTimerRef.current !== null) {
-        clearTimeout(providerRetryTimerRef.current)
-        providerRetryTimerRef.current = null
-      }
+      clearProviderRetryTimer()
       return
     }
     if (
@@ -600,14 +601,8 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     requestedProvidersRef.current = true
     setProviderRetryScheduled(false)
     setProviderLoadError(false)
-    let rawRequest: Promise<void>
-    try {
-      rawRequest = Promise.resolve(fetchProviders())
-    } catch (error) {
-      rawRequest = Promise.reject(error)
-    }
     let threw = false
-    const trackedRequest = rawRequest
+    const trackedRequest = Promise.resolve(fetchProviders())
       .catch(() => {
         threw = true
       })
@@ -643,7 +638,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
         setProviderRetryTick((tick) => tick + 1)
       }, delayMs)
     })
-  }, [fetchProviders, hasLoadedProviders, isRuntimeScoped, providerRetryTick, providersLoading, runtimeChoices])
+  }, [clearProviderRetryTimer, fetchProviders, hasLoadedProviders, isRuntimeScoped, providerRetryTick, providersLoading, runtimeChoices])
 
   useEffect(() => {
     if (!open) {
@@ -1276,44 +1271,21 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
       setOpen(true)
       return
     }
-    if (isAntigravityAvailableForSelector(providerState)) {
-      triggerAntigravityDiscoveryIfNeeded(providerState)
+    if (!savedProvidersOnly && statuses.some((status) => status?.loggedIn === true)) {
       setOpen(true)
       return
     }
-    if (savedProvidersOnly) {
-      if (providerState.hasLoadedProviders) {
-        navigateToProviderSettings()
-        return
-      }
-    } else {
-      if (statuses.some((status) => status?.loggedIn === true)) {
-        setOpen(true)
-        return
-      }
-      if (providerState.hasLoadedProviders && statuses.every((status) => status !== null)) {
-        navigateToProviderSettings()
-        return
-      }
+    if (providerState.hasLoadedProviders && (savedProvidersOnly || statuses.every((status) => status !== null))) {
+      navigateToProviderSettings()
+      return
     }
 
     void (async () => {
-      if (providerRetryTimerRef.current !== null) {
-        clearTimeout(providerRetryTimerRef.current)
-        providerRetryTimerRef.current = null
-        setProviderRetryScheduled(false)
-      }
+      clearProviderRetryTimer()
+      setProviderRetryScheduled(false)
       const latestProviderState = useProviderStore.getState()
       if (!latestProviderState.hasLoadedProviders) {
-        if (inFlightProvidersRef.current) {
-          await inFlightProvidersRef.current
-        } else {
-          try {
-            await latestProviderState.fetchProviders()
-          } catch {
-            // Fall through and inspect refreshed provider/OAuth state below.
-          }
-        }
+        await (inFlightProvidersRef.current ?? Promise.resolve(latestProviderState.fetchProviders()).catch(() => {}))
       }
       if (!mountedRef.current) return
       const refreshedProviderState = useProviderStore.getState()
@@ -1337,11 +1309,10 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
         useHahaGrokOAuthStore.getState().status,
         useHahaDeepSeekOAuthStore.getState().status,
       ]
-      if (currentStatuses.some((status) => status?.loggedIn === true)) {
-        setOpen(true)
-        return
-      }
-      if (currentStatuses.some((status) => status === null)) {
+      if (
+        !currentStatuses.some((status) => status?.loggedIn === true) &&
+        currentStatuses.some((status) => status === null)
+      ) {
         await fetchAllOAuthStatuses()
       }
       if (!mountedRef.current) return
@@ -1358,6 +1329,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
       }
     })()
   }, [
+    clearProviderRetryTimer,
     disabled,
     discoverAntigravity,
     fetchAllOAuthStatuses,
