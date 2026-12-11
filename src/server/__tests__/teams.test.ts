@@ -2943,17 +2943,27 @@ describe('TeamService', () => {
       'agent-teams',
       `${crypto.createHash('sha256').update(leadSessionId).digest('hex')}.json`,
     )
-    const archive = JSON.parse(await fs.readFile(archivePath, 'utf8')) as {
-      teams: Array<{ snapshots: TeamWorkbenchSnapshot[] }>
+    const archiveOnDisk = JSON.parse(await fs.readFile(archivePath, 'utf8')) as {
+      schemaVersion: number
+      sessionId: string
+      updatedAt: string
+      teams: Array<{
+        teamName: string
+        incarnationId: string
+        updatedAt: string
+        teamPool: Array<{ members: Array<{ name: string }> }>
+      }>
     }
-    expect(archive.teams[0]?.snapshots.at(-1)?.team.members.map(member => member.name)).toContain(
+    expect(archiveOnDisk.schemaVersion).toBe(2)
+    const hydratedBeforeRewrite = await service.getWorkbenchForSession(leadSessionId)
+    expect(hydratedBeforeRewrite?.snapshots.at(-1)?.team.members.map(member => member.name)).toContain(
       'Worker Agent',
     )
 
-    // Recreate the pre-fix persisted transition: early snapshots know the
+    // Recreate the pre-fix persisted v1 transition: early snapshots know the
     // worker, but shutdown removes it from every later roster while its task
     // keeps the durable owner string.
-    archive.teams[0]!.snapshots = archive.teams[0]!.snapshots.map((snapshot, index) => (
+    const legacySnapshots = (hydratedBeforeRewrite?.snapshots ?? []).map((snapshot, index) => (
       index === 0
         ? snapshot
         : {
@@ -2965,8 +2975,18 @@ describe('TeamService', () => {
             },
           }
     ))
-    const orphanedVersion = archive.teams[0]!.snapshots.at(-1)!.version
-    await fs.writeFile(archivePath, JSON.stringify(archive), 'utf8')
+    const orphanedVersion = legacySnapshots.at(-1)!.version
+    await fs.writeFile(archivePath, JSON.stringify({
+      schemaVersion: 1,
+      sessionId: leadSessionId,
+      updatedAt: archiveOnDisk.updatedAt,
+      teams: [{
+        teamName: 'shrinking-roster',
+        incarnationId: beforeRemoval.team.incarnationId,
+        updatedAt: archiveOnDisk.updatedAt,
+        snapshots: legacySnapshots,
+      }],
+    }), 'utf8')
     await fs.rm(path.join(tmpDir, 'teams', 'shrinking-roster'), { recursive: true, force: true })
     await fs.rm(path.join(tmpDir, 'tasks', 'shrinking-roster'), { recursive: true, force: true })
 
@@ -3109,6 +3129,626 @@ describe('TeamService', () => {
     expect(migrated?.snapshots.map((snapshot) => snapshot.version)).toEqual([
       newSnapshot.version,
     ])
+  })
+
+  it('deduplicates workbench archive snapshots in compact v2 format and hydrates exact timeline frames', async () => {
+    const sessionId = 'dedupe-v2-session'
+    const teamName = 'dedupe-v2-team'
+    const createdAt = 1700001000000
+    const incarnationId = teamIncarnationId({ name: teamName, createdAt, leadSessionId: sessionId })
+    const baseTeam = {
+      name: teamName,
+      description: 'Deduplication regression',
+      createdAt,
+      incarnationId,
+      leadAgentId: `team-lead@${teamName}`,
+      leadSessionId: sessionId,
+      memberCount: 2,
+      activeMemberCount: 2,
+      members: [
+        {
+          agentId: `team-lead@${teamName}`,
+          name: 'team-lead',
+          status: 'running' as const,
+          activity: 'active' as const,
+          joinedAt: createdAt,
+          cwd: '/tmp/project',
+        },
+        {
+          agentId: `worker@${teamName}`,
+          name: 'worker',
+          status: 'running' as const,
+          activity: 'active' as const,
+          joinedAt: createdAt,
+          cwd: '/tmp/project',
+        },
+      ],
+    }
+
+    const expectedSnapshots: TeamWorkbenchSnapshot[] = []
+    const cumulativeMessages: TeamWorkbenchSnapshot['messages'] = []
+    const sharedTasks: TeamWorkbenchSnapshot['tasks'] = Array.from({ length: 12 }, (_, idx) => ({
+      id: String(idx + 1),
+      subject: `Task ${idx + 1}`,
+      description: `Detailed description for task ${idx + 1}: ${'x'.repeat(240)}`,
+      status: 'pending' as const,
+      blocks: [],
+      blockedBy: [],
+      taskListId: teamName,
+    }))
+
+    for (let frame = 0; frame < 60; frame += 1) {
+      cumulativeMessages.push({
+        id: `mailbox:msg-${frame}`,
+        from: frame % 2 === 0 ? 'team-lead' : 'worker',
+        to: frame % 2 === 0 ? 'worker' : 'team-lead',
+        recipients: [frame % 2 === 0 ? 'worker' : 'team-lead'],
+        kind: 'direct',
+        text: `Frame ${frame} cumulative payload ${'m'.repeat(600)}`,
+        timestamp: new Date(createdAt + frame * 1000).toISOString(),
+      })
+      const tasks = sharedTasks.map((task, idx) => (
+        idx === frame % sharedTasks.length
+          ? { ...task, status: 'in_progress' as const }
+          : task
+      ))
+      const snapshot: TeamWorkbenchSnapshot = {
+        version: `v2-dedupe-${frame}`,
+        generatedAt: new Date(createdAt + frame * 1000).toISOString(),
+        taskListRevision: frame,
+        team: baseTeam,
+        tasks,
+        messages: [...cumulativeMessages],
+      }
+      expectedSnapshots.push(snapshot)
+      await service.archiveWorkbenchSnapshot(snapshot)
+    }
+
+    const archivePath = path.join(
+      tmpDir,
+      'cc-haha',
+      'agent-teams',
+      `${crypto.createHash('sha256').update(sessionId).digest('hex')}.json`,
+    )
+    const rawText = await fs.readFile(archivePath, 'utf8')
+    expect(rawText.includes('\n  ')).toBe(false)
+
+    const persisted = JSON.parse(rawText) as {
+      schemaVersion: number
+      teams: Array<{
+        teamPool: unknown[]
+        taskPool: unknown[]
+        messagePool: unknown[]
+        snapshots: Array<Record<string, unknown>>
+      }>
+    }
+    expect(persisted.schemaVersion).toBe(2)
+    expect(persisted.teams).toHaveLength(1)
+    expect(persisted.teams[0]!.teamPool).toHaveLength(1)
+    expect(persisted.teams[0]!.messagePool).toHaveLength(60)
+    expect(persisted.teams[0]!.snapshots).toHaveLength(60)
+    expect(persisted.teams[0]!.snapshots.slice(1).every((frame) => (
+      Array.isArray(frame.messageAppend) && frame.messageRefs === undefined && frame.teamRef === undefined
+    ))).toBe(true)
+
+    const equivalentV1Bytes = Buffer.byteLength(
+      JSON.stringify({
+        schemaVersion: 1,
+        sessionId,
+        updatedAt: expectedSnapshots.at(-1)!.generatedAt,
+        teams: [{ teamName, incarnationId, updatedAt: expectedSnapshots.at(-1)!.generatedAt, snapshots: expectedSnapshots }],
+      }, null, 2),
+      'utf8',
+    )
+    const persistedBytes = Buffer.byteLength(rawText, 'utf8')
+    expect(persistedBytes).toBeLessThan(equivalentV1Bytes * 0.1)
+
+    const hydrated = await service.getWorkbenchForSession(sessionId)
+    expect(hydrated?.source).toBe('archive')
+    expect(hydrated?.snapshots).toEqual(expectedSnapshots)
+  })
+
+  it('skips redundant disk writes on unchanged workbench versions and avoids double reads in getWorkbenchForSession', async () => {
+    const teamName = 'no-redundant-io-team'
+    const leadSessionId = 'no-redundant-io-lead'
+    await writeTeamConfig(teamName, makeTeamConfig({
+      name: teamName,
+      leadSessionId,
+    }))
+    await writeTeamTask(teamName, {
+      id: '1',
+      subject: 'Stable task',
+      description: 'Should not rewrite archive when unchanged',
+      status: 'in_progress',
+      blocks: [],
+      blockedBy: [],
+    })
+
+    const initial = await service.getWorkbench(teamName)
+    const archivePath = path.join(
+      tmpDir,
+      'cc-haha',
+      'agent-teams',
+      `${crypto.createHash('sha256').update(leadSessionId).digest('hex')}.json`,
+    )
+    const statAfterInitial = await fs.stat(archivePath)
+
+    let archiveWrites = 0
+    let archiveReads = 0
+    const originalWriteFile = fs.writeFile.bind(fs)
+    const originalReadFile = fs.readFile.bind(fs)
+    const writeSpy = spyOn(fs, 'writeFile').mockImplementation(((targetPath, data, options) => {
+      if (String(targetPath).startsWith(archivePath)) archiveWrites += 1
+      return originalWriteFile(targetPath, data, options as never)
+    }) as typeof fs.writeFile)
+    const readSpy = spyOn(fs, 'readFile').mockImplementation(((targetPath, options) => {
+      if (String(targetPath) === archivePath) archiveReads += 1
+      return originalReadFile(targetPath, options as never)
+    }) as typeof fs.readFile)
+
+    try {
+      const repeated = await service.getWorkbench(teamName)
+      expect(repeated.version).toBe(initial.version)
+      expect(archiveWrites).toBe(0)
+      expect(archiveReads).toBe(1)
+
+      archiveReads = 0
+      archiveWrites = 0
+      const timeline = await service.getWorkbenchForSession(leadSessionId)
+      expect(timeline?.source).toBe('live')
+      expect(timeline?.snapshots.at(-1)?.version).toBe(initial.version)
+      expect(archiveWrites).toBe(0)
+      expect(archiveReads).toBe(1)
+    } finally {
+      writeSpy.mockRestore()
+      readSpy.mockRestore()
+    }
+
+    const statAfterRepeated = await fs.stat(archivePath)
+    expect(statAfterRepeated.ino).toBe(statAfterInitial.ino)
+  })
+
+  it('migrates a frozen v1 workbench archive fixture forward to v2 while preserving unknown fields', async () => {
+    const sessionId = 'legacy-v1-fixture-session'
+    const teamName = 'legacy-v1-fixture-team'
+    const createdAt = 1700002000000
+    const incarnationId = teamIncarnationId({ name: teamName, createdAt, leadSessionId: sessionId })
+    const message1 = {
+      id: 'mailbox:legacy-1',
+      from: 'team-lead',
+      to: 'worker',
+      recipients: ['worker'],
+      kind: 'direct' as const,
+      text: 'Kick off the v1 fixture',
+      timestamp: '2026-01-01T00:00:01.000Z',
+      futureMessageField: { keep: true },
+    }
+    const message2 = {
+      id: 'mailbox:legacy-2',
+      from: 'worker',
+      to: 'team-lead',
+      recipients: ['team-lead'],
+      kind: 'direct' as const,
+      text: 'Completed v1 fixture work',
+      timestamp: '2026-01-01T00:00:02.000Z',
+    }
+    const team = {
+      name: teamName,
+      createdAt,
+      incarnationId,
+      leadAgentId: `team-lead@${teamName}`,
+      leadSessionId: sessionId,
+      memberCount: 2,
+      activeMemberCount: 1,
+      futureTeamField: 'keep-team',
+      members: [
+        {
+          agentId: `team-lead@${teamName}`,
+          name: 'team-lead',
+          status: 'running' as const,
+          joinedAt: createdAt,
+          cwd: '/tmp/project',
+        },
+        {
+          agentId: `worker@${teamName}`,
+          name: 'worker',
+          status: 'completed' as const,
+          joinedAt: createdAt,
+          cwd: '/tmp/project',
+        },
+      ],
+    }
+    const task1 = {
+      id: '1',
+      subject: 'Legacy v1 task',
+      description: 'Upgrade cleanly',
+      status: 'completed' as const,
+      blocks: [],
+      blockedBy: [],
+      taskListId: teamName,
+      futureTaskField: 99,
+    }
+    const legacyFixture = {
+      schemaVersion: 1,
+      sessionId,
+      updatedAt: '2026-01-01T00:00:02.000Z',
+      futureRootMeta: { preserved: 'root-ok' },
+      teams: [{
+        teamName,
+        incarnationId,
+        updatedAt: '2026-01-01T00:00:02.000Z',
+        futureEntryTag: 'entry-ok',
+        snapshots: [
+          {
+            version: 'legacy-v1-frame-1',
+            generatedAt: '2026-01-01T00:00:01.000Z',
+            futureSnapshotFlag: 'snap-1-ok',
+            team,
+            tasks: [{ ...task1, status: 'in_progress' }],
+            messages: [message1],
+          },
+          {
+            version: 'legacy-v1-frame-2',
+            generatedAt: '2026-01-01T00:00:02.000Z',
+            futureSnapshotFlag: 'snap-2-ok',
+            team,
+            tasks: [task1],
+            messages: [message1, message2],
+          },
+        ],
+      }],
+    }
+
+    const archivePath = path.join(
+      tmpDir,
+      'cc-haha',
+      'agent-teams',
+      `${crypto.createHash('sha256').update(sessionId).digest('hex')}.json`,
+    )
+    await fs.mkdir(path.dirname(archivePath), { recursive: true })
+    await fs.writeFile(archivePath, `${JSON.stringify(legacyFixture, null, 2)}\n`, 'utf8')
+
+    // First read-only open must hydrate faithfully AND migrate on disk to v2.
+    const firstOpen = await service.getWorkbenchForSession(sessionId)
+    expect(firstOpen?.source).toBe('archive')
+    expect(firstOpen?.snapshots).toHaveLength(2)
+    expect((firstOpen?.snapshots[0] as Record<string, unknown>).futureSnapshotFlag).toBe('snap-1-ok')
+    expect((firstOpen?.snapshots[1] as Record<string, unknown>).futureSnapshotFlag).toBe('snap-2-ok')
+    expect(firstOpen?.snapshots[1]?.messages.map((message) => message.id)).toEqual([
+      'mailbox:legacy-1',
+      'mailbox:legacy-2',
+    ])
+    expect((firstOpen?.snapshots[1]?.messages[0] as Record<string, unknown>).futureMessageField).toEqual({
+      keep: true,
+    })
+
+    const migratedRaw = await fs.readFile(archivePath, 'utf8')
+    const migratedDoc = JSON.parse(migratedRaw) as Record<string, unknown> & {
+      schemaVersion: number
+      teams: Array<Record<string, unknown> & {
+        teamPool: Array<Record<string, unknown>>
+        taskPool: Array<Record<string, unknown>>
+        messagePool: Array<Record<string, unknown>>
+        snapshots: Array<Record<string, unknown>>
+      }>
+    }
+    expect(migratedDoc.schemaVersion).toBe(2)
+    expect(migratedDoc.futureRootMeta).toEqual({ preserved: 'root-ok' })
+    expect(migratedDoc.teams[0]!.futureEntryTag).toBe('entry-ok')
+    expect(migratedDoc.teams[0]!.snapshots[0]!.futureSnapshotFlag).toBe('snap-1-ok')
+    expect(migratedDoc.teams[0]!.snapshots[1]!.futureSnapshotFlag).toBe('snap-2-ok')
+    expect(migratedDoc.teams[0]!.teamPool[0]!.futureTeamField).toBe('keep-team')
+    expect(migratedDoc.teams[0]!.taskPool[0]!.futureTaskField).toBe(99)
+    expect(migratedDoc.teams[0]!.messagePool).toHaveLength(2)
+
+    // Second open must be idempotent without rewriting the migrated v2 file.
+    const statAfterMigration = await fs.stat(archivePath)
+    const secondOpen = await service.getWorkbenchForSession(sessionId)
+    expect(secondOpen?.snapshots).toEqual(firstOpen?.snapshots)
+    const statAfterSecondOpen = await fs.stat(archivePath)
+    expect(statAfterSecondOpen.ino).toBe(statAfterMigration.ino)
+    expect(statAfterSecondOpen.mtimeMs).toBe(statAfterMigration.mtimeMs)
+  })
+
+  it('compacts an already-bloated legacy v1 workbench archive on first open via streaming migration', async () => {
+    const sessionId = 'bloated-v1-first-open-session'
+    const baseCreatedAt = 1700003000000
+    const buildBloatedTeam = (teamIndex: number, frameCount: number) => {
+      const teamName = `bloated-team-${teamIndex}`
+      const createdAt = baseCreatedAt + teamIndex * 1_000_000
+      const incarnationId = teamIncarnationId({ name: teamName, createdAt, leadSessionId: sessionId })
+      const team = {
+        name: teamName,
+        createdAt,
+        incarnationId,
+        leadAgentId: `team-lead@${teamName}`,
+        leadSessionId: sessionId,
+        memberCount: 2,
+        activeMemberCount: 0,
+        members: [
+          {
+            agentId: `team-lead@${teamName}`,
+            name: 'team-lead',
+            status: 'completed' as const,
+            activity: 'exited' as const,
+            joinedAt: createdAt,
+            cwd: '/tmp/project',
+          },
+          {
+            agentId: `worker@${teamName}`,
+            name: 'worker',
+            status: 'completed' as const,
+            activity: 'exited' as const,
+            joinedAt: createdAt,
+            cwd: '/tmp/project',
+          },
+        ],
+      }
+      const tasks = Array.from({ length: 8 }, (_, taskIdx) => ({
+        id: String(taskIdx + 1),
+        subject: `Task ${taskIdx + 1}`,
+        description: `Bloated fixture task ${taskIdx + 1} ${'t'.repeat(160)}`,
+        status: 'completed' as const,
+        blocks: [],
+        blockedBy: [],
+        taskListId: teamName,
+      }))
+      const cumulativeMessages: TeamWorkbenchSnapshot['messages'] = Array.from({ length: 80 }, (_, idx) => ({
+        id: `mailbox:t${teamIndex}-seed-${idx}`,
+        from: 'team-lead',
+        to: 'worker',
+        recipients: ['worker'],
+        kind: 'direct' as const,
+        text: `Seed message ${idx} for ${teamName}: ${'p'.repeat(320)}`,
+        timestamp: new Date(createdAt + idx * 10).toISOString(),
+      }))
+      const snapshots: TeamWorkbenchSnapshot[] = []
+      for (let frame = 0; frame < frameCount; frame += 1) {
+        cumulativeMessages.push({
+          id: `mailbox:t${teamIndex}-step-${frame}`,
+          from: 'worker',
+          to: 'team-lead',
+          recipients: ['team-lead'],
+          kind: 'direct' as const,
+          text: `Step ${frame} report for ${teamName}: ${'q'.repeat(320)}`,
+          timestamp: new Date(createdAt + 10_000 + frame * 1000).toISOString(),
+        })
+        const generatedAt = new Date(createdAt + 10_000 + frame * 1000).toISOString()
+        snapshots.push({
+          version: `bloated-${teamIndex}-v${frame}`,
+          generatedAt,
+          taskListRevision: frame,
+          ...(frame === frameCount - 1 ? { deletedAt: generatedAt, terminalTaskFrameId: `term-${teamIndex}` } : {}),
+          team,
+          tasks,
+          messages: [...cumulativeMessages],
+        })
+      }
+      return {
+        teamName,
+        incarnationId,
+        updatedAt: snapshots.at(-1)!.generatedAt,
+        snapshots,
+      }
+    }
+
+    // 2 incarnations x 120 full snapshots of ~60KB+ pretty-printed JSON = ~10MB+ legacy v1 file.
+    const teams = [buildBloatedTeam(0, 120), buildBloatedTeam(1, 120)]
+    const legacyV1Text = `${JSON.stringify({
+      schemaVersion: 1,
+      sessionId,
+      updatedAt: teams[1]!.updatedAt,
+      teams,
+    }, null, 2)}\n`
+    const legacyV1Bytes = Buffer.byteLength(legacyV1Text, 'utf8')
+    expect(legacyV1Bytes).toBeGreaterThan(8 * 1024 * 1024)
+
+    const archivePath = path.join(
+      tmpDir,
+      'cc-haha',
+      'agent-teams',
+      `${crypto.createHash('sha256').update(sessionId).digest('hex')}.json`,
+    )
+    await fs.mkdir(path.dirname(archivePath), { recursive: true })
+    await fs.writeFile(archivePath, legacyV1Text, 'utf8')
+
+    // Default streamThresholdBytes is 8 MiB, so this exercises the real streaming v1 parser!
+    const reopened = await service.getWorkbenchForSession(sessionId)
+    expect(reopened?.source).toBe('archive')
+    expect(reopened?.teamName).toBe('bloated-team-1')
+    expect(reopened?.snapshots.at(-1)?.version).toBe('bloated-1-v119')
+    expect(reopened?.snapshots.at(-1)?.messages).toHaveLength(200)
+    expect(reopened?.snapshots.at(-1)?.tasks).toHaveLength(8)
+
+    const compactedStat = await fs.stat(archivePath)
+    // Expect >95% reduction on disk after first-open compaction.
+    expect(compactedStat.size).toBeLessThan(legacyV1Bytes * 0.05)
+
+    const compactedDoc = JSON.parse(await fs.readFile(archivePath, 'utf8')) as {
+      schemaVersion: number
+      teams: Array<{ teamName: string; messagePool: unknown[]; snapshots: unknown[] }>
+    }
+    expect(compactedDoc.schemaVersion).toBe(2)
+    expect(compactedDoc.teams).toHaveLength(2)
+    expect(compactedDoc.teams[0]!.messagePool).toHaveLength(200)
+    expect(compactedDoc.teams[1]!.messagePool).toHaveLength(200)
+    expect(compactedDoc.teams[1]!.snapshots).toHaveLength(120)
+  })
+
+  it('enforces per-incarnation and per-session archive byte budgets while preserving live incarnations and terminal bases', async () => {
+    const sessionId = 'budgeted-archive-session'
+    const boundedService = new TeamService({
+      archiveBudgets: {
+        historyLimit: 50,
+        compactedDeletedHistoryLimit: 2,
+        maxTeams: 4,
+        entryMaxBytes: 12 * 1024,
+        fileMaxBytes: 24 * 1024,
+        timelineResponseMaxBytes: 6 * 1024,
+      },
+    })
+
+    const makeSnapshot = (
+      teamName: string,
+      createdAt: number,
+      frame: number,
+      options: { deletedAt?: string; payloadSize?: number } = {},
+    ): TeamWorkbenchSnapshot => {
+      const incarnationId = teamIncarnationId({ name: teamName, createdAt, leadSessionId: sessionId })
+      const generatedAt = options.deletedAt ?? new Date(createdAt + frame * 1000).toISOString()
+      const payloadSize = options.payloadSize ?? 700
+      return {
+        version: `${teamName}-v${frame}${options.deletedAt ? ':deleted' : ''}`,
+        generatedAt,
+        taskListRevision: frame,
+        ...(options.deletedAt ? { deletedAt: options.deletedAt, terminalTaskFrameId: `term-${teamName}` } : {}),
+        team: {
+          name: teamName,
+          createdAt,
+          incarnationId,
+          leadAgentId: `team-lead@${teamName}`,
+          leadSessionId: sessionId,
+          memberCount: 1,
+          activeMemberCount: options.deletedAt ? 0 : 1,
+          members: [{
+            agentId: `team-lead@${teamName}`,
+            name: 'team-lead',
+            status: options.deletedAt ? 'completed' : 'running',
+            activity: options.deletedAt ? 'exited' : 'active',
+            joinedAt: createdAt,
+            cwd: '/tmp/project',
+          }],
+        },
+        tasks: [{
+          id: '1',
+          subject: `Task ${teamName} frame ${frame}`,
+          description: 'd'.repeat(payloadSize),
+          status: options.deletedAt ? 'completed' : 'in_progress',
+          blocks: [],
+          blockedBy: [],
+          taskListId: teamName,
+        }],
+        messages: [{
+          id: `mailbox:${teamName}-f${frame}`,
+          from: 'team-lead',
+          to: 'worker',
+          recipients: ['worker'],
+          kind: 'direct',
+          text: `Unique message ${teamName}-${frame}: ${'u'.repeat(payloadSize)}`,
+          timestamp: generatedAt,
+        }],
+      }
+    }
+
+    // Archive 5 old deleted incarnations with multiple distinct frames each, plus 1 active live incarnation.
+    for (let teamIndex = 0; teamIndex < 5; teamIndex += 1) {
+      const name = `deleted-team-${teamIndex}`
+      const createdAt = 1700004000000 + teamIndex * 100_000
+      for (let frame = 0; frame < 8; frame += 1) {
+        await boundedService.archiveWorkbenchSnapshot(makeSnapshot(name, createdAt, frame))
+      }
+      await boundedService.archiveWorkbenchSnapshot(
+        makeSnapshot(name, createdAt, 8, {
+          deletedAt: new Date(createdAt + 9_000).toISOString(),
+        }),
+      )
+    }
+
+    const liveCreatedAt = 1700005000000
+    for (let frame = 0; frame < 8; frame += 1) {
+      await boundedService.archiveWorkbenchSnapshot(makeSnapshot('active-live-team', liveCreatedAt, frame))
+    }
+
+    const archivePath = path.join(
+      tmpDir,
+      'cc-haha',
+      'agent-teams',
+      `${crypto.createHash('sha256').update(sessionId).digest('hex')}.json`,
+    )
+    const fileStat = await fs.stat(archivePath)
+    expect(fileStat.size).toBeLessThanOrEqual(24 * 1024)
+
+    const persisted = JSON.parse(await fs.readFile(archivePath, 'utf8')) as {
+      schemaVersion: number
+      teams: Array<{ teamName: string; snapshots: Array<{ deletedAt?: string }> }>
+    }
+    expect(persisted.schemaVersion).toBe(2)
+    expect(persisted.teams.length).toBeLessThanOrEqual(4)
+    // Live incarnation must never be evicted while deleted incarnations exist.
+    expect(persisted.teams.some((entry) => entry.teamName === 'active-live-team')).toBe(true)
+    // Any surviving deleted incarnation that was compacted must keep its non-deleted base before tombstone.
+    for (const entry of persisted.teams) {
+      if (entry.teamName.startsWith('deleted-team-') && entry.snapshots.length >= 2) {
+        expect(entry.snapshots.at(-1)?.deletedAt).toBeDefined()
+        expect(entry.snapshots.some((frame) => !frame.deletedAt)).toBe(true)
+      }
+    }
+
+    // Hydrated timeline response is also bounded by timelineResponseMaxBytes while preserving latest frame.
+    const liveTimeline = await boundedService.getWorkbenchForSession(sessionId, {
+      teamName: 'active-live-team',
+    })
+    expect(liveTimeline?.snapshots.at(-1)?.version).toBe('active-live-team-v7')
+    const hydratedResponseBytes = Buffer.byteLength(JSON.stringify(liveTimeline?.snapshots ?? []), 'utf8')
+    expect(hydratedResponseBytes).toBeLessThanOrEqual(6 * 1024 + 512)
+
+    // Extreme single-snapshot safety valve: even one snapshot with huge messages stays within entryMaxBytes.
+    const giantSessionId = 'giant-single-snapshot-session'
+    const giantService = new TeamService({
+      archiveBudgets: {
+        entryMaxBytes: 4 * 1024,
+        fileMaxBytes: 8 * 1024,
+      },
+    })
+    const giantCreatedAt = 1700006000000
+    const giantIncarnationId = teamIncarnationId({
+      name: 'giant-team',
+      createdAt: giantCreatedAt,
+      leadSessionId: giantSessionId,
+    })
+    await giantService.archiveWorkbenchSnapshot({
+      version: 'giant-v1',
+      generatedAt: new Date(giantCreatedAt + 1000).toISOString(),
+      team: {
+        name: 'giant-team',
+        createdAt: giantCreatedAt,
+        incarnationId: giantIncarnationId,
+        leadAgentId: 'team-lead@giant-team',
+        leadSessionId: giantSessionId,
+        memberCount: 1,
+        activeMemberCount: 1,
+        members: [{
+          agentId: 'team-lead@giant-team',
+          name: 'team-lead',
+          status: 'running',
+          joinedAt: giantCreatedAt,
+          cwd: '/tmp/project',
+        }],
+      },
+      tasks: [],
+      messages: Array.from({ length: 20 }, (_, idx) => ({
+        id: `mailbox:giant-${idx}`,
+        from: 'worker',
+        to: 'team-lead',
+        recipients: ['team-lead'],
+        kind: 'direct' as const,
+        text: `Giant message ${idx}: ${'g'.repeat(500)}`,
+        timestamp: new Date(giantCreatedAt + idx * 100).toISOString(),
+      })),
+    })
+    const giantArchivePath = path.join(
+      tmpDir,
+      'cc-haha',
+      'agent-teams',
+      `${crypto.createHash('sha256').update(giantSessionId).digest('hex')}.json`,
+    )
+    const giantStat = await fs.stat(giantArchivePath)
+    expect(giantStat.size).toBeLessThanOrEqual(8 * 1024)
+    const giantReopened = await giantService.getWorkbenchForSession(giantSessionId)
+    expect(giantReopened?.snapshots).toHaveLength(1)
+    expect(giantReopened?.snapshots[0]!.messages.length).toBeGreaterThan(0)
+    expect(giantReopened?.snapshots[0]!.messages.length).toBeLessThan(20)
+    expect(giantReopened?.snapshots[0]!.messages.at(-1)?.id).toBe('mailbox:giant-19')
   })
 
   it('does not merge same-name teammate transcripts across incarnations', async () => {
