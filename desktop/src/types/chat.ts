@@ -318,6 +318,10 @@ export type ComputerUsePermissionResponse = {
   userConsented?: boolean
 }
 
+export type ActivityTruncatedField = 'prompt' | 'result' | 'summary' | 'description'
+
+export type ActivityTruncatedFields = Partial<Record<ActivityTruncatedField, true>>
+
 export type AgentTaskNotification = {
   taskId: string
   toolUseId: string
@@ -330,6 +334,8 @@ export type AgentTaskNotification = {
   outputFile?: string
   usage?: BackgroundAgentTaskUsage
   timestamp?: string
+  /** Fields trimmed by the in-memory activity budget; full text remains on disk. */
+  truncatedFields?: ActivityTruncatedFields
 }
 
 export type BackgroundAgentTaskUsage = {
@@ -354,6 +360,8 @@ export type BackgroundAgentTask = {
   usage?: BackgroundAgentTaskUsage
   startedAt: number
   updatedAt: number
+  /** Fields trimmed by the in-memory activity budget; full text remains on disk. */
+  truncatedFields?: ActivityTruncatedFields
 }
 
 export type MemoryEventFile = {

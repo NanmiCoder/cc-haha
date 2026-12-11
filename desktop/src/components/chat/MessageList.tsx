@@ -2537,6 +2537,7 @@ export function MessageList({
   const hasApiRetry = Boolean(sessionState?.apiRetry)
   const hasStreamingFallback = Boolean(sessionState?.streamingFallback)
   const agentTaskNotifications = sessionState?.agentTaskNotifications ?? EMPTY_AGENT_TASK_NOTIFICATIONS
+  const agentTaskNotificationsEvicted = Boolean(sessionState?.agentTaskNotificationsEvicted)
   const backgroundAgentTasks = sessionState?.backgroundAgentTasks
   const agentTaskStatuses = useMemo<Record<string, BackgroundAgentTask['status']>>(() => {
     const statuses: Record<string, BackgroundAgentTask['status']> = {}
@@ -4146,6 +4147,7 @@ export function MessageList({
               childToolCallsByParent={childToolCallsByParent}
               errorSeverityByToolUseId={toolErrorSeverityMap}
               agentTaskNotifications={agentTaskNotifications}
+              agentTaskNotificationsEvicted={agentTaskNotificationsEvicted}
               agentTaskStatuses={agentTaskStatuses}
               activeThinkingId={activeThinkingId}
               isStreaming={

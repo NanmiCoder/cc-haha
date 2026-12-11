@@ -842,11 +842,15 @@ describe('ModelSelector', () => {
   })
 
   it('opens Claude Official models when the configuration check finds a login', async () => {
-    const fetchClaudeStatus = vi.fn(async () => {
-      useHahaOAuthStore.setState({
-        status: { loggedIn: true, expiresAt: null, scopes: [], subscriptionType: 'pro' },
-      })
-    })
+    let resolveClaudeStatus!: () => void
+    const fetchClaudeStatus = vi.fn(() => new Promise<void>((resolve) => {
+      resolveClaudeStatus = () => {
+        useHahaOAuthStore.setState({
+          status: { loggedIn: true, expiresAt: null, scopes: [], subscriptionType: 'pro' },
+        })
+        resolve()
+      }
+    }))
     useHahaOAuthStore.setState({ fetchStatus: fetchClaudeStatus })
     useSettingsStore.setState({
       locale: 'en',
@@ -862,8 +866,10 @@ describe('ModelSelector', () => {
     })
 
     render(<ModelSelector runtimeKey="claude-login-session" />)
+    expect(screen.queryByRole('button', { name: 'Configure model provider' })).not.toBeInTheDocument()
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Configure model provider' }))
+      fireEvent.click(screen.getByRole('button', { name: 'Loading...' }))
+      resolveClaudeStatus()
       await Promise.resolve()
     })
 
@@ -909,8 +915,9 @@ describe('ModelSelector', () => {
     })
 
     render(<ModelSelector runtimeKey="provider-loading-session" />)
+    expect(screen.queryByRole('button', { name: 'Configure model provider' })).not.toBeInTheDocument()
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Configure model provider' }))
+      fireEvent.click(screen.getByRole('button', { name: 'Loading...' }))
       await Promise.resolve()
     })
 
@@ -3035,5 +3042,386 @@ describe('controlled runtime pickers outside the composer', () => {
     expect(screen.getByRole('button', { name: 'Orchestrator (Neon), Antigravity' })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /Low|Medium|High|X-High/ })).not.toBeInTheDocument()
     expect(screen.queryByTestId('antigravity-orchestrator-preset-trigger')).not.toBeInTheDocument()
+  })
+})
+
+describe('cold-start provider and OAuth resolution (#2117)', () => {
+  it('shows a loading state instead of Configure model provider on cold start before providers finish loading (#2117)', async () => {
+    let resolveProviders!: () => void
+    const provider = {
+      id: 'provider-cold-start',
+      presetId: 'custom',
+      name: 'Cold Start Provider',
+      apiKey: 'fixture',
+      baseUrl: 'http://127.0.0.1:1',
+      apiFormat: 'anthropic' as const,
+      models: { main: 'cold-main', haiku: '', sonnet: '', opus: '' },
+    }
+    const fetchProviders = vi.fn(() => new Promise<void>((resolve) => {
+      resolveProviders = () => {
+        useProviderStore.setState({
+          providers: [provider],
+          activeId: provider.id,
+          hasLoadedProviders: true,
+          isLoading: false,
+          error: null,
+        })
+        resolve()
+      }
+    }))
+    useSettingsStore.setState({ locale: 'en', activeProviderName: null, currentModel: null })
+    useProviderStore.setState({
+      providers: [],
+      activeId: null,
+      hasLoadedProviders: false,
+      isLoading: false,
+      error: null,
+      fetchProviders,
+    })
+
+    render(<ModelSelector runtimeKey="__draft__" />)
+
+    expect(fetchProviders).toHaveBeenCalledTimes(1)
+    expect(screen.queryByRole('button', { name: 'Configure model provider' })).not.toBeInTheDocument()
+    const loadingButton = screen.getByRole('button', { name: 'Loading...' })
+    expect(loadingButton).toBeInTheDocument()
+    expect(loadingButton.querySelector('svg.animate-spin')).toBeInTheDocument()
+
+    await act(async () => {
+      resolveProviders()
+      await Promise.resolve()
+    })
+
+    expect(screen.getByRole('button', { name: 'cold-main, Cold Start Provider' })).toBeInTheDocument()
+  })
+
+  it('checks official OAuth status on cold start when no saved providers exist so OAuth-only users are not stuck on Configure model provider (#2117)', async () => {
+    let resolveClaudeOAuth!: () => void
+    const fetchClaudeStatus = vi.fn(() => new Promise<void>((resolve) => {
+      resolveClaudeOAuth = () => {
+        useHahaOAuthStore.setState({
+          status: { loggedIn: true, expiresAt: null, scopes: [], subscriptionType: 'pro' },
+        })
+        resolve()
+      }
+    }))
+    const fetchOpenAIStatus = vi.fn(async () => {
+      useHahaOpenAIOAuthStore.setState({ status: { loggedIn: false } })
+    })
+    const fetchGrokStatus = vi.fn(async () => {
+      useHahaGrokOAuthStore.setState({ status: { loggedIn: false } })
+    })
+    const fetchDeepSeekStatus = vi.fn(async () => {
+      useHahaDeepSeekOAuthStore.setState({ status: { loggedIn: false } })
+    })
+    useHahaOAuthStore.setState({ status: null, fetchStatus: fetchClaudeStatus })
+    useHahaOpenAIOAuthStore.setState({ status: null, fetchStatus: fetchOpenAIStatus })
+    useHahaGrokOAuthStore.setState({ status: null, fetchStatus: fetchGrokStatus })
+    useHahaDeepSeekOAuthStore.setState({ status: null, fetchStatus: fetchDeepSeekStatus })
+
+    const fetchProviders = vi.fn(async () => {
+      useProviderStore.setState({
+        providers: [],
+        activeId: null,
+        hasLoadedProviders: true,
+        isLoading: false,
+        error: null,
+      })
+    })
+    useSettingsStore.setState({
+      locale: 'en',
+      availableModels: MODELS,
+      currentModel: MODELS[0],
+      activeProviderName: null,
+    })
+    useProviderStore.setState({
+      providers: [],
+      activeId: null,
+      hasLoadedProviders: false,
+      isLoading: false,
+      error: null,
+      fetchProviders,
+    })
+
+    render(<ModelSelector runtimeKey="__draft__" />)
+
+    await waitFor(() => {
+      expect(fetchClaudeStatus).toHaveBeenCalledTimes(1)
+    })
+    expect(screen.queryByRole('button', { name: 'Configure model provider' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Loading...' })).toBeInTheDocument()
+
+    await act(async () => {
+      resolveClaudeOAuth()
+      await Promise.resolve()
+    })
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Alpha, Claude Official' })).toBeInTheDocument()
+    })
+    expect(screen.queryByRole('button', { name: 'Configure model provider' })).not.toBeInTheDocument()
+  })
+
+  it('recovers automatically when the initial cold-start fetchProviders attempt fails (#2117)', async () => {
+    vi.useFakeTimers()
+    try {
+      const provider = {
+        id: 'provider-recovered',
+        presetId: 'custom',
+        name: 'Recovered Provider',
+        apiKey: 'fixture',
+        baseUrl: 'http://127.0.0.1:1',
+        apiFormat: 'anthropic' as const,
+        models: { main: 'recovered-main', haiku: '', sonnet: '', opus: '' },
+      }
+      let attempts = 0
+      const fetchProviders = vi.fn(async () => {
+        attempts += 1
+        useProviderStore.setState({ isLoading: true, error: null })
+        if (attempts === 1) {
+          useProviderStore.setState({
+            isLoading: false,
+            error: 'Sidecar still starting',
+            hasLoadedProviders: false,
+          })
+          return
+        }
+        useProviderStore.setState({
+          providers: [provider],
+          activeId: provider.id,
+          hasLoadedProviders: true,
+          isLoading: false,
+          error: null,
+        })
+      })
+      useSettingsStore.setState({ locale: 'en', activeProviderName: null, currentModel: null })
+      useProviderStore.setState({
+        providers: [],
+        activeId: null,
+        hasLoadedProviders: false,
+        isLoading: false,
+        error: null,
+        fetchProviders,
+      })
+
+      render(<ModelSelector runtimeKey="__draft__" />)
+
+      await act(async () => {
+        await Promise.resolve()
+      })
+      expect(fetchProviders).toHaveBeenCalledTimes(1)
+      expect(screen.queryByRole('button', { name: 'Configure model provider' })).not.toBeInTheDocument()
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_000)
+      })
+
+      expect(fetchProviders).toHaveBeenCalledTimes(2)
+      expect(screen.getByRole('button', { name: 'recovered-main, Recovered Provider' })).toBeInTheDocument()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('falls back to a neutral Select model state after bounded cold-start retries fail and still recovers on click (#2117)', async () => {
+    vi.useFakeTimers()
+    try {
+      const provider = {
+        id: 'provider-click-recover',
+        presetId: 'custom',
+        name: 'Click Recovery Provider',
+        apiKey: 'fixture',
+        baseUrl: 'http://127.0.0.1:1',
+        apiFormat: 'anthropic' as const,
+        models: { main: 'click-main', haiku: '', sonnet: '', opus: '' },
+      }
+      let attempts = 0
+      const fetchProviders = vi.fn(async () => {
+        attempts += 1
+        if (attempts <= 4) {
+          throw new Error('ECONNREFUSED')
+        }
+        useProviderStore.setState({
+          providers: [provider],
+          activeId: provider.id,
+          hasLoadedProviders: true,
+          isLoading: false,
+          error: null,
+        })
+      })
+      useSettingsStore.setState({ locale: 'en', activeProviderName: null, currentModel: null })
+      useProviderStore.setState({
+        providers: [],
+        activeId: null,
+        hasLoadedProviders: false,
+        isLoading: false,
+        error: null,
+        fetchProviders,
+      })
+
+      render(<ModelSelector runtimeKey="__draft__" />)
+
+      for (const stepMs of [0, 1_000, 2_000, 4_000, 5_000]) {
+        await act(async () => {
+          if (stepMs > 0) {
+            await vi.advanceTimersByTimeAsync(stepMs)
+          } else {
+            await Promise.resolve()
+          }
+        })
+      }
+
+      // 1 initial attempt + 3 bounded backoff retries (1s, 2s, 4s); never tight-loops.
+      expect(fetchProviders).toHaveBeenCalledTimes(4)
+      expect(screen.queryByRole('button', { name: 'Configure model provider' })).not.toBeInTheDocument()
+      const neutralButton = screen.getByRole('button', { name: 'Select model' })
+      expect(neutralButton).toBeInTheDocument()
+
+      // Clicking after bounded retries still retries fetchProviders and opens the model dropdown.
+      await act(async () => {
+        fireEvent.click(neutralButton)
+        await Promise.resolve()
+      })
+
+      expect(fetchProviders).toHaveBeenCalledTimes(5)
+      expect(screen.getByTestId('model-selector-dropdown')).toBeInTheDocument()
+      expect(within(screen.getByTestId('model-selector-dropdown')).getByRole('option', { name: /click-main/ })).toBeInTheDocument()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('opens Antigravity models from openSelector on cold start when includeAntigravity is enabled and no other provider exists (#2117)', async () => {
+    const fetchProviders = vi.fn(async () => {
+      useProviderStore.setState({
+        providers: [],
+        activeId: null,
+        hasLoadedProviders: true,
+        isLoading: false,
+        antigravityEnabled: true,
+        antigravity: {
+          id: 'antigravity-acp',
+          kind: 'acp',
+          status: 'ready',
+          currentModelId: 'gemini-4-neon',
+          models: [
+            {
+              id: 'gemini-4-neon',
+              name: 'Gemini 4 Neon',
+              supportedReasoningEfforts: ['low', 'medium', 'high'],
+              defaultReasoningEffort: 'high',
+            },
+          ],
+        },
+      })
+    })
+    useHahaOAuthStore.setState({ status: { loggedIn: false } })
+    useHahaOpenAIOAuthStore.setState({ status: { loggedIn: false } })
+    useHahaGrokOAuthStore.setState({ status: { loggedIn: false } })
+    useHahaDeepSeekOAuthStore.setState({ status: { loggedIn: false } })
+    useSettingsStore.setState({ locale: 'en', activeProviderName: null, currentModel: null })
+    useProviderStore.setState({
+      providers: [],
+      activeId: null,
+      hasLoadedProviders: false,
+      isLoading: true,
+      antigravityEnabled: true,
+      antigravity: undefined,
+      fetchProviders,
+    })
+
+    render(<ModelSelector runtimeKey="side-theme-cold" includeAntigravity />)
+
+    expect(screen.queryByRole('button', { name: 'Configure model provider' })).not.toBeInTheDocument()
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Loading...' }))
+      await Promise.resolve()
+    })
+
+    const dropdown = await screen.findByTestId('model-selector-dropdown')
+    expect(within(dropdown).getByRole('option', { name: /Gemini 4 Neon/ })).toBeInTheDocument()
+    expect(useUIStore.getState().pendingSettingsTab).toBeNull()
+  })
+
+  it('reuses the in-flight cold-start fetchProviders promise when clicked before providers finish loading (#2117)', async () => {
+    let resolveProviders!: () => void
+    const provider = {
+      id: 'provider-inflight',
+      presetId: 'custom',
+      name: 'In-Flight Provider',
+      apiKey: 'fixture',
+      baseUrl: 'http://127.0.0.1:1',
+      apiFormat: 'anthropic' as const,
+      models: { main: 'inflight-main', haiku: '', sonnet: '', opus: '' },
+    }
+    const fetchProviders = vi.fn(() => new Promise<void>((resolve) => {
+      resolveProviders = () => {
+        useProviderStore.setState({
+          providers: [provider],
+          activeId: provider.id,
+          hasLoadedProviders: true,
+          isLoading: false,
+          error: null,
+        })
+        resolve()
+      }
+    }))
+    useSettingsStore.setState({ locale: 'en', activeProviderName: null, currentModel: null })
+    useProviderStore.setState({
+      providers: [],
+      activeId: null,
+      hasLoadedProviders: false,
+      isLoading: false,
+      error: null,
+      fetchProviders,
+    })
+
+    render(<ModelSelector runtimeKey="__draft__" />)
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Loading...' }))
+      resolveProviders()
+      await Promise.resolve()
+    })
+
+    const dropdown = await screen.findByTestId('model-selector-dropdown')
+    expect(within(dropdown).getByRole('option', { name: /inflight-main/ })).toBeInTheDocument()
+    expect(fetchProviders).toHaveBeenCalledTimes(1)
+  })
+
+  it('routes a savedProvidersOnly cold-start picker to provider settings without querying OAuth when no saved providers exist (#2117)', async () => {
+    const fetchClaudeStatus = vi.fn(async () => {})
+    useHahaOAuthStore.setState({ status: null, fetchStatus: fetchClaudeStatus })
+    const fetchProviders = vi.fn(async () => {
+      useProviderStore.setState({
+        providers: [],
+        activeId: null,
+        hasLoadedProviders: true,
+        isLoading: false,
+        error: null,
+      })
+    })
+    useSettingsStore.setState({ locale: 'en', activeProviderName: null, currentModel: null })
+    useProviderStore.setState({
+      providers: [],
+      activeId: null,
+      hasLoadedProviders: false,
+      isLoading: true,
+      error: null,
+      fetchProviders,
+    })
+
+    render(<ModelSelector runtimeKey="saved-only-cold" savedProvidersOnly />)
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Loading...' }))
+      await Promise.resolve()
+    })
+
+    await waitFor(() => {
+      expect(useUIStore.getState().pendingSettingsTab).toBe('providers')
+    })
+    expect(fetchClaudeStatus).not.toHaveBeenCalled()
+    expect(useTabStore.getState().activeTabId).toBe(SETTINGS_TAB_ID)
   })
 })
