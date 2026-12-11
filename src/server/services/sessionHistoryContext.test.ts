@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
-import { appendFile, mkdtemp, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { appendFile, mkdtemp, rename, rm, stat, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { readHistoryContexts } from './sessionHistoryContext.js'
+import { withHistoryReadBudget } from './boundedSessionHistory.js'
 
 let directory: string
 let file: string
@@ -38,6 +39,49 @@ test('root reads hide unowned sidechains while a child transcript keeps them, fr
   expect(child.scannedBytes).toBe(0)
   expect([...child.contexts.values()].map(context => context.hidden)).toEqual([false, false, false, false])
   expect([...((await readHistoryContexts(options)).contexts.values())].map(context => context.hidden)).toEqual([false, false, true, false])
+})
+
+test.each(['empty', 'truncated'] as const)('finishes %s zero-byte snapshots and indexes later appends', async state => {
+  if (state === 'truncated') {
+    await writeFile(file, row('side', { isSidechain: true }) + '\n')
+    await readHistoryContexts({ filePath: file, sourceVersion: await version(), offsets: [0], agentToolId })
+  }
+  await writeFile(file, '')
+  const options = { filePath: file, sourceVersion: await version(), offsets: [], agentToolId }
+  const result = await readHistoryContexts({ ...options, signal: AbortSignal.timeout(500) })
+  expect(result.contexts.size).toBe(0)
+  expect(result.scannedBytes).toBe(0)
+  expect((await readHistoryContexts({ ...options, signal: AbortSignal.timeout(500) })).scannedBytes).toBe(0)
+  await expect(readHistoryContexts({ ...options, offsets: [0], signal: AbortSignal.timeout(500) })).rejects.toMatchObject({ statusCode: 409, code: 'HISTORY_CHANGED' })
+
+  const appended = row('root') + '\n'
+  await appendFile(file, appended)
+  const fresh = await readHistoryContexts({ ...options, sourceVersion: await version(), offsets: [0] })
+  expect(fresh.contexts.get(0)).toEqual({ owner: undefined, hidden: false })
+  expect(fresh.scannedBytes).toBe(Buffer.byteLength(appended))
+})
+
+test('validates warm caches without waiting for a saturated context scan queue', async () => {
+  await writeFile(file, row('side', { isSidechain: true }) + '\n')
+  const options = { filePath: file, sourceVersion: await version(), offsets: [0], agentToolId }
+  await readHistoryContexts(options)
+  const entered = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const blocker = withHistoryReadBudget(undefined, async () => { entered.resolve(); await release.promise }, 'context')
+  await entered.promise
+  const controller = new AbortController()
+  const queued = Array.from({ length: 4 }, () => withHistoryReadBudget(controller.signal, async () => {}, 'context').catch(() => {}))
+  try {
+    const warm = await readHistoryContexts({ ...options, signal: AbortSignal.timeout(500) })
+    expect(warm.scannedBytes).toBe(0)
+    expect(warm.contexts.get(0)).toEqual({ owner: undefined, hidden: true })
+    await writeFile(file, row('new') + '\n')
+    await expect(readHistoryContexts({ ...options, signal: AbortSignal.timeout(500) })).rejects.toMatchObject({ statusCode: 409, code: 'HISTORY_CHANGED' })
+  } finally {
+    controller.abort()
+    release.resolve()
+    await Promise.all([blocker, ...queued])
+  }
 })
 
 test('indexes EOF records and resumes at their boundary when a newline and new records are appended', async () => {
@@ -100,6 +144,63 @@ test('rebuilds scalar context after an in-place rewrite grows beyond the cached 
   expect(rebuilt.contexts.get(0)?.hidden).toBe(false)
   expect(rebuilt.scannedBytes).toBe(Number((await stat(file)).size))
 })
+
+test('rebuilds context after an in-place rewrite shrinks the transcript', async () => {
+  const initial = row('owner', { agent: 'old-agent', padding: 'x'.repeat(256) }) + '\n'
+    + row('child', { isSidechain: true, parentUuid: 'owner' }) + '\n'
+  await writeFile(file, initial)
+  const before = await stat(file, { bigint: true })
+  await readHistoryContexts({ filePath: file, sourceVersion: await version(), offsets: [0], agentToolId })
+
+  const first = row('replacement') + '\n'
+  const replacement = first + row('orphan', { isSidechain: true }) + '\n'
+  await writeFile(file, replacement)
+  const after = await stat(file, { bigint: true })
+  expect(after.ino).toBe(before.ino)
+  expect(after.size < before.size).toBe(true)
+
+  const options = { filePath: file, sourceVersion: await version(), offsets: [0, Buffer.byteLength(first)], agentToolId }
+  const rebuilt = await readHistoryContexts(options)
+  expect([...rebuilt.contexts.values()]).toEqual([
+    { owner: undefined, hidden: false },
+    { owner: undefined, hidden: true },
+  ])
+  expect(rebuilt.scannedBytes).toBe(Buffer.byteLength(replacement))
+  expect((await readHistoryContexts(options)).scannedBytes).toBe(0)
+})
+
+test('rejects stale cached snapshots after an equal-size in-place rewrite', async () => {
+  const initial = row('root') + '\n'
+  await writeFile(file, initial)
+  const oldOptions = { filePath: file, sourceVersion: await version(), offsets: [0], agentToolId }
+  await readHistoryContexts(oldOptions)
+  const replacement = row('next') + '\n'
+  expect(Buffer.byteLength(replacement)).toBe(Buffer.byteLength(initial))
+  await writeFile(file, replacement)
+  await utimes(file, new Date('2026-01-01T00:00:00Z'), new Date('2026-01-01T00:00:00Z'))
+
+  await expect(readHistoryContexts(oldOptions)).rejects.toMatchObject({ statusCode: 409, code: 'HISTORY_CHANGED' })
+  const rebuilt = await readHistoryContexts({ ...oldOptions, sourceVersion: await version() })
+  expect(rebuilt.scannedBytes).toBe(Buffer.byteLength(replacement))
+  expect(rebuilt.contexts.get(0)).toEqual({ owner: undefined, hidden: false })
+})
+
+test('reuses a newer context cache for a valid older page snapshot', async () => {
+  const parent = row('owner', { agent: 'agent-tool' }) + '\n'
+  const child = row('child', { isSidechain: true, parentUuid: 'owner' }) + '\n'
+  await writeFile(file, parent + child)
+  const oldOptions = { filePath: file, sourceVersion: await version(), offsets: [Buffer.byteLength(parent)], agentToolId }
+  await readHistoryContexts(oldOptions)
+  const suffix = row('later') + '\n'
+  await appendFile(file, suffix)
+  const currentOptions = { ...oldOptions, sourceVersion: await version() }
+  expect((await readHistoryContexts(currentOptions)).scannedBytes).toBe(Buffer.byteLength(suffix))
+
+  const older = await readHistoryContexts(oldOptions)
+  expect(older.scannedBytes).toBe(0)
+  expect(older.contexts.get(Buffer.byteLength(parent))).toEqual({ owner: 'agent-tool', hidden: false })
+  expect((await readHistoryContexts(currentOptions)).scannedBytes).toBe(0)
+}, 2000)
 
 test('oversized Agent input preserves the sidechain owner for later small records', async () => {
   const parent = row('parent', { type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id: 'agent-tool', name: 'Agent', input: { prompt: 'x'.repeat(9 * 1024 * 1024) } }] } }) + '\n'
