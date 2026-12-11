@@ -10,6 +10,7 @@
 
 import type { UUID } from 'crypto'
 import { randomUUID } from 'crypto'
+import { getSessionId } from '../bootstrap/state.js'
 import type { PromptCommand } from '../commands.js'
 import type { QuerySource } from '../constants/querySource.js'
 import type { CanUseToolFn } from '../hooks/useCanUseTool.js'
@@ -41,6 +42,7 @@ import {
   type ContentReplacementState,
   cloneContentReplacementState,
 } from './toolResultStorage.js'
+import { isForkInheritedUsageRecord } from './usageAccounting.js'
 import { createAgentId } from './uuid.js'
 
 /**
@@ -507,6 +509,34 @@ export function createSubagentContext(
  * })
  * ```
  */
+/**
+ * Stamp inherited parent-thread messages with `forkedFrom` provenance before persisting them into
+ * a forked subagent sidechain transcript (such as `agent-acompact-*.jsonl`). Leaves the in-memory
+ * `forkContextMessages` and `query()` inputs untouched, preserves any existing `forkedFrom`
+ * marker, and keeps single-transcript readers from re-billing parent history under the subagent.
+ */
+export function tagInheritedForkMessages(
+  messages: readonly Message[],
+  parentSessionId: string,
+): Message[] {
+  if (!parentSessionId) return [...messages]
+  return messages.map(message => {
+    if (isForkInheritedUsageRecord(message as { forkedFrom?: unknown })) {
+      return message
+    }
+    if (typeof message.uuid !== 'string' || message.uuid.length === 0) {
+      return message
+    }
+    return {
+      ...message,
+      forkedFrom: {
+        sessionId: parentSessionId,
+        messageUuid: message.uuid,
+      },
+    } as Message
+  })
+}
+
 export async function runForkedAgent({
   promptMessages,
   cacheSafeParams,
@@ -550,10 +580,15 @@ export async function runForkedAgent({
   const agentId = skipTranscript ? undefined : createAgentId(forkLabel)
   let lastRecordedUuid: UUID | null = null
   if (agentId) {
-    await recordSidechainTranscript(initialMessages, agentId).catch(err =>
-      logForDebugging(
-        `Forked agent [${forkLabel}] failed to record initial transcript: ${err}`,
-      ),
+    const persistedInitialMessages: Message[] = [
+      ...tagInheritedForkMessages(forkContextMessages, getSessionId()),
+      ...promptMessages,
+    ]
+    await recordSidechainTranscript(persistedInitialMessages, agentId).catch(
+      err =>
+        logForDebugging(
+          `Forked agent [${forkLabel}] failed to record initial transcript: ${err}`,
+        ),
     )
     // Track the last recorded message UUID for parent chain continuity
     lastRecordedUuid =
