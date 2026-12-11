@@ -1078,4 +1078,240 @@ describe('local index activity parity', () => {
       else process.env.CLAUDE_CONFIG_DIR = previousConfig
     }
   })
+
+  it('deduplicates shared reply keys across parent and multiple agent-acompact transcripts with full scan/index parity', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'cc-haha-activity-acompact-parity-'))
+    tempDirs.push(root)
+    const configDir = join(root, 'config')
+    const previousConfig = process.env.CLAUDE_CONFIG_DIR
+    process.env.CLAUDE_CONFIG_DIR = configDir
+    const projectDir = join(configDir, 'projects', 'compact-project')
+    const sessionId = 'parent-compact'
+    const parentPath = join(projectDir, `${sessionId}.jsonl`)
+    const compactOnePath = join(projectDir, sessionId, 'subagents', 'agent-acompact-4f24f4f3.jsonl')
+    const compactTwoPath = join(projectDir, sessionId, 'subagents', 'agent-acompact-edb0fee8.jsonl')
+    await mkdir(join(projectDir, sessionId, 'subagents'), { recursive: true })
+
+    const now = new Date()
+    const today = now.toISOString().slice(0, 10)
+    const yesterdayDate = new Date(now)
+    yesterdayDate.setUTCDate(yesterdayDate.getUTCDate() - 1)
+    const yesterday = yesterdayDate.toISOString().slice(0, 10)
+
+    const keyedAssistant = (
+      uuid: string,
+      timestamp: string,
+      messageId: string,
+      requestId: string,
+      model: string,
+      usage: Record<string, number>,
+      isSidechain = false,
+    ) => ({
+      type: 'assistant',
+      uuid,
+      timestamp,
+      isSidechain,
+      requestId,
+      version: '2.1.0',
+      sessionId,
+      message: {
+        id: messageId,
+        role: 'assistant',
+        model,
+        usage,
+        content: [{ type: 'text', text: uuid }],
+      },
+    })
+
+    const parentEntries = [
+      user('parent-u1', `${yesterday}T10:00:00.000Z`),
+      // Partial usage on parent for a priced Claude model
+      keyedAssistant(
+        'parent-a1',
+        `${yesterday}T10:01:00.000Z`,
+        'msg_shared_priced',
+        'req_shared_priced',
+        'claude-sonnet-5',
+        { input_tokens: 1000, output_tokens: 20, cache_read_input_tokens: 50_000 },
+      ),
+      // Shared reply on an unpriced gateway model
+      keyedAssistant(
+        'parent-a2',
+        `${yesterday}T10:02:00.000Z`,
+        'msg_shared_unpriced',
+        'req_shared_unpriced',
+        'group/auto-deepseek-v4-1-flash',
+        { input_tokens: 500, output_tokens: 100, cache_read_input_tokens: 20_000 },
+      ),
+      // Unkeyed legacy reply that should never deduplicate
+      assistant('parent-unkeyed', `${today}T09:00:00.000Z`, {
+        input_tokens: 11,
+        output_tokens: 12,
+      }),
+    ]
+    const compactOneEntries = [
+      user('c1-u1', `${yesterday}T10:00:00.000Z`, true),
+      // Fuller usage snapshot for the shared priced reply (higher output + cache creation)
+      keyedAssistant(
+        'c1-a1',
+        `${yesterday}T10:01:00.000Z`,
+        'msg_shared_priced',
+        'req_shared_priced',
+        'claude-sonnet-5',
+        {
+          input_tokens: 1000,
+          output_tokens: 250,
+          cache_read_input_tokens: 50_000,
+          cache_creation_input_tokens: 300,
+        },
+        true,
+      ),
+      keyedAssistant(
+        'c1-a2',
+        `${yesterday}T10:02:00.000Z`,
+        'msg_shared_unpriced',
+        'req_shared_unpriced',
+        'group/auto-deepseek-v4-1-flash',
+        { input_tokens: 500, output_tokens: 100, cache_read_input_tokens: 20_000 },
+        true,
+      ),
+      // Compact 1's own new reply today
+      keyedAssistant(
+        'c1-own',
+        `${today}T10:05:00.000Z`,
+        'msg_compact_1',
+        'req_compact_1',
+        'claude-sonnet-5',
+        { input_tokens: 400, output_tokens: 80 },
+        true,
+      ),
+    ]
+    const compactTwoEntries = [
+      user('c2-u1', `${yesterday}T10:00:00.000Z`, true),
+      keyedAssistant(
+        'c2-a1',
+        `${yesterday}T10:01:00.000Z`,
+        'msg_shared_priced',
+        'req_shared_priced',
+        'claude-sonnet-5',
+        { input_tokens: 1000, output_tokens: 20, cache_read_input_tokens: 50_000 },
+        true,
+      ),
+      keyedAssistant(
+        'c2-a2',
+        `${yesterday}T10:02:00.000Z`,
+        'msg_shared_unpriced',
+        'req_shared_unpriced',
+        'group/auto-deepseek-v4-1-flash',
+        { input_tokens: 500, output_tokens: 100, cache_read_input_tokens: 20_000 },
+        true,
+      ),
+      // Compact 2's own new reply today
+      keyedAssistant(
+        'c2-own',
+        `${today}T10:06:00.000Z`,
+        'msg_compact_2',
+        'req_compact_2',
+        'claude-haiku-4-5',
+        { input_tokens: 200, output_tokens: 50 },
+        true,
+      ),
+    ]
+
+    await writeFile(parentPath, chunks(parentEntries).map(chunk => chunk.text).join(''))
+    await writeFile(compactOnePath, chunks(compactOneEntries).map(chunk => chunk.text).join(''))
+    await writeFile(compactTwoPath, chunks(compactTwoEntries).map(chunk => chunk.text).join(''))
+    await utimes(parentPath, now, now)
+    await utimes(compactOnePath, now, now)
+    await utimes(compactTwoPath, now, now)
+
+    let watcherOptions!: ReconciliationWatcherOptions
+    const watcher: ReconciliationWatcher = {
+      async start() {},
+      async stop() {},
+      queueTranscriptPath() {},
+      queueFullSweep() {},
+      getMetrics: () => ({
+        queuedPaths: 0,
+        maxBatchSize: 0,
+        yielded: 0,
+        fullSweeps: 0,
+        watchFailures: 0,
+      }),
+    }
+    const coordinator = createLocalIndexCoordinator({
+      resolveMode: () => ({ mode: 'on', warningCode: null }),
+      resolveScope: () => configDir,
+      resolveDatabasePath: () => join(configDir, 'cc-haha', 'db', 'index-v1.sqlite'),
+      createWatcher: options => {
+        watcherOptions = options
+        return watcher
+      },
+    })
+    try {
+      await coordinator.start()
+      await waitFor(() => coordinator.isActivityScopeReady())
+
+      for (const range of ['7d', '30d', 'all'] as const) {
+        const canonical = await aggregateClaudeCodeStatsForRange(range, { now })
+        const indexed = coordinator.getActivityStats(range, now)
+        expect(indexed).toEqual(canonical)
+        expect(canonical.modelUsage['claude-sonnet-5']).toMatchObject({
+          inputTokens: 1400,
+          outputTokens: 330,
+          cacheReadInputTokens: 50_000,
+          cacheCreationInputTokens: 300,
+        })
+        expect(canonical.modelUsage['group/auto-deepseek-v4-1-flash']).toMatchObject({
+          inputTokens: 500,
+          outputTokens: 100,
+          cacheReadInputTokens: 20_000,
+          costUSD: 0,
+        })
+        expect(canonical.modelUsage['claude-haiku-4-5']).toMatchObject({
+          inputTokens: 200,
+          outputTokens: 50,
+        })
+        expect(canonical.modelUsage['claude-test']).toMatchObject({
+          inputTokens: 11,
+          outputTokens: 12,
+        })
+        expect(canonical.dailyModelTokens).toEqual([
+          {
+            date: yesterday,
+            tokensByModel: {
+              'claude-sonnet-5': 51_550,
+              'group/auto-deepseek-v4-1-flash': 20_600,
+            },
+          },
+          {
+            date: today,
+            tokensByModel: {
+              'claude-haiku-4-5': 250,
+              'claude-sonnet-5': 480,
+              'claude-test': 23,
+            },
+          },
+        ])
+      }
+
+      // Removing compact 1 drops its fuller snapshot and its own reply cleanly without disturbing
+      // parent + compact 2's shared deduplication.
+      await rm(compactOnePath)
+      await watcherOptions.onBatch({ paths: [], fullSweep: true })
+      const afterDeleteCanonical = await aggregateClaudeCodeStatsForRange('7d', { now })
+      const afterDeleteIndexed = coordinator.getActivityStats('7d', now)
+      expect(afterDeleteIndexed).toEqual(afterDeleteCanonical)
+      expect(afterDeleteIndexed?.modelUsage['claude-sonnet-5']).toMatchObject({
+        inputTokens: 1000,
+        outputTokens: 20,
+        cacheReadInputTokens: 50_000,
+        cacheCreationInputTokens: 0,
+      })
+    } finally {
+      await coordinator.stop()
+      if (previousConfig === undefined) delete process.env.CLAUDE_CONFIG_DIR
+      else process.env.CLAUDE_CONFIG_DIR = previousConfig
+    }
+  })
 })

@@ -125,6 +125,13 @@ const checks: Check[] = [
     ],
   },
   {
+    title: 'Local index v8 to v9 migration adds activity_usage_records without losing rows',
+    command: [
+      'bun', 'test', './src/server/services/localIndex/database.test.ts',
+      '--test-name-pattern', 'frozen v8',
+    ],
+  },
+  {
     title: 'Trace projection resource-window schema migrations',
     command: ['bun', 'test', './src/server/services/localIndex/traceIndex.test.ts'],
   },

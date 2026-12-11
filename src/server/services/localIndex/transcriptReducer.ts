@@ -16,6 +16,7 @@ import type {
   ActivityDailyProjection,
   ActivityModelProjection,
   ActivityNamedUsageProjection,
+  ActivityUsageRecordProjection,
   PersistedRepositorySession,
   PersistedWorktreeSession,
   SessionListSummary,
@@ -115,6 +116,8 @@ type ReducerState = {
   activityShotCount: number | null
   activityDaily: Map<string, ActivityDailyProjection>
   activityModels: Map<string, ActivityModelProjection>
+  activityKeyedUsage: Map<string, ActivityUsageRecordProjection>
+  activityUnkeyedUsage: Map<string, ActivityUsageRecordProjection>
   activityTools: Map<string, ActivityNamedUsageProjection>
   activitySkills: Map<string, ActivityNamedUsageProjection>
   // Usage already counted per (message.id, requestId) for this source. Claude Code writes one
@@ -243,6 +246,12 @@ function cloneState(state: ReducerState): ReducerState {
     activityModels: new Map(
       [...state.activityModels].map(([key, value]) => [key, { ...value }]),
     ),
+    activityKeyedUsage: new Map(
+      [...state.activityKeyedUsage].map(([key, value]) => [key, { ...value }]),
+    ),
+    activityUnkeyedUsage: new Map(
+      [...state.activityUnkeyedUsage].map(([key, value]) => [key, { ...value }]),
+    ),
     activityTools: new Map(
       [...state.activityTools].map(([key, value]) => [key, { ...value }]),
     ),
@@ -307,6 +316,16 @@ function createInitialState(
         { ...model },
       ]),
     ),
+    activityKeyedUsage: new Map(
+      (activity?.usageRecords ?? [])
+        .filter(record => record.isKeyed)
+        .map(record => [record.usageKey, { ...record }]),
+    ),
+    activityUnkeyedUsage: new Map(
+      (activity?.usageRecords ?? [])
+        .filter(record => !record.isKeyed)
+        .map(record => [`${record.date}\0${record.model}`, { ...record }]),
+    ),
     activityTools: new Map(
       (activity?.tools ?? []).map(tool => [
         `${tool.date}\0${tool.name}`,
@@ -362,17 +381,90 @@ function usageIdentity(entry: ReducerEntry) {
 }
 
 /**
- * Fold this line's usage into the reply's running total and return what it adds. Another
- * content-block line of an already-counted reply adds only the fields that grew.
+ * Fold this line's usage into the reply's running total and return its key + what it adds.
+ * Another content-block line of an already-counted reply adds only the fields that grew.
  */
 function claimUsageRecord(
   state: ReducerState,
   entry: ReducerEntry,
   tokens: PricedTokens,
   suffix = '',
-): UsageIncrement {
+): { key: string | null; increment: UsageIncrement } {
   const key = usageRecordKey(usageIdentity(entry), suffix)
-  return claimUsageIncrement(state.activityUsageLedger, key, tokens)
+  return {
+    key,
+    increment: claimUsageIncrement(state.activityUsageLedger, key, tokens),
+  }
+}
+
+function recordUsageProjection(
+  state: ReducerState,
+  key: string | null,
+  date: string,
+  model: string,
+  speed: string | undefined,
+  increment: UsageIncrement,
+): void {
+  if (key !== null) {
+    const existing = state.activityKeyedUsage.get(key)
+    if (!existing) {
+      state.activityKeyedUsage.set(key, {
+        usageKey: key,
+        isKeyed: true,
+        date,
+        model,
+        speed: speed ?? null,
+        inputTokens: increment.total.inputTokens,
+        outputTokens: increment.total.outputTokens,
+        cacheReadInputTokens: increment.total.cacheReadInputTokens,
+        cacheCreationInputTokens: increment.total.cacheCreationInputTokens,
+        webSearchRequests: increment.total.webSearchRequests,
+        costUSD: estimateCostUSD(model, increment.total, speed) ?? 0,
+      })
+    } else {
+      if (date < existing.date) existing.date = date
+      if (model < existing.model) existing.model = model
+      if (speed && (!existing.speed || speed > existing.speed)) {
+        existing.speed = speed
+      }
+      existing.inputTokens = increment.total.inputTokens
+      existing.outputTokens = increment.total.outputTokens
+      existing.cacheReadInputTokens = increment.total.cacheReadInputTokens
+      existing.cacheCreationInputTokens = increment.total.cacheCreationInputTokens
+      existing.webSearchRequests = increment.total.webSearchRequests
+      existing.costUSD =
+        estimateCostUSD(existing.model, increment.total, existing.speed ?? undefined) ?? 0
+    }
+    return
+  }
+
+  const unkeyedKey = `${date}\0${model}`
+  let aggregate = state.activityUnkeyedUsage.get(unkeyedKey)
+  if (!aggregate) {
+    aggregate = {
+      usageKey: unkeyedKey,
+      isKeyed: false,
+      date,
+      model,
+      speed: null,
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadInputTokens: 0,
+      cacheCreationInputTokens: 0,
+      webSearchRequests: 0,
+      costUSD: 0,
+    }
+    state.activityUnkeyedUsage.set(unkeyedKey, aggregate)
+  }
+  aggregate.inputTokens += increment.delta.inputTokens
+  aggregate.outputTokens += increment.delta.outputTokens
+  aggregate.cacheReadInputTokens += increment.delta.cacheReadInputTokens
+  aggregate.cacheCreationInputTokens += increment.delta.cacheCreationInputTokens
+  aggregate.webSearchRequests += increment.delta.webSearchRequests
+  const recordCost = estimateCostUSD(model, increment.total, speed)
+  if (recordCost !== null) {
+    aggregate.costUSD += recordCost
+  }
 }
 
 function pricedTokens(usage: ReducerUsage): PricedTokens {
@@ -457,7 +549,8 @@ function accumulateAdvisorUsage(
     // key as the first line's Nth advisor rather than shifting by the number already claimed.
     const index = advisorIndex
     advisorIndex += 1
-    const increment = claimUsageRecord(state, entry, pricedTokens(record), `\0advisor:${index}`)
+    const { key, increment } = claimUsageRecord(state, entry, pricedTokens(record), `\0advisor:${index}`)
+    recordUsageProjection(state, key, date, record.model, record.speed, increment)
     if (increment.isEmpty && increment.previous) continue
     accumulateUsage(state, date, record.model, record.speed, increment)
   }
@@ -539,7 +632,8 @@ function applyActivityEntry(state: ReducerState, entry: ReducerEntry): void {
   if (!isBillableUsageRecord(usageIdentity(entry))) return
   // Every content-block line of this reply carries a usage object; bill each field's excess over
   // what earlier lines of the same reply already reported.
-  const increment = claimUsageRecord(state, entry, pricedTokens(usage))
+  const { key, increment } = claimUsageRecord(state, entry, pricedTokens(usage))
+  recordUsageProjection(state, key, timestamp.date, model, usage.speed, increment)
   if (!(increment.isEmpty && increment.previous)) {
     accumulateUsage(state, timestamp.date, model, usage.speed, increment)
   }
@@ -701,6 +795,7 @@ function cloneProjection(projection: TranscriptProjection): TranscriptProjection
           ...projection.activity,
           daily: projection.activity.daily.map(value => ({ ...value })),
           models: projection.activity.models.map(value => ({ ...value })),
+          usageRecords: projection.activity.usageRecords.map(value => ({ ...value })),
           tools: projection.activity.tools.map(value => ({ ...value })),
           skills: projection.activity.skills.map(value => ({ ...value })),
         }
@@ -864,6 +959,14 @@ export function reduceTranscriptWithLocators(
       models: hasValidActivity
         ? [...state.activityModels.values()].sort((left, right) =>
             left.date.localeCompare(right.date) || left.model.localeCompare(right.model))
+        : [],
+      usageRecords: hasValidActivity
+        ? [
+            ...state.activityKeyedUsage.values(),
+            ...state.activityUnkeyedUsage.values(),
+          ].sort((left, right) =>
+            (left.isKeyed === right.isKeyed ? 0 : left.isKeyed ? -1 : 1) ||
+            (left.usageKey < right.usageKey ? -1 : left.usageKey > right.usageKey ? 1 : 0))
         : [],
       tools: hasValidActivity
         ? [...state.activityTools.values()].sort((left, right) =>
