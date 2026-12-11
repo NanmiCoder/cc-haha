@@ -1,6 +1,11 @@
 import { ApiError } from '../api/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
+  WORKBENCH_STORE_MAX_BYTES,
+  WORKBENCH_TIMELINE_MAX_BYTES,
+  boundWorkbenchesBySession,
+  boundWorkbenchSnapshots,
+  estimateWorkbenchSnapshotBytes,
   memberSessionId,
   memberReplySettlement,
   mergeMemberTranscriptDelta,
@@ -2806,5 +2811,234 @@ describe('teamStore execution provider snapshots', () => {
     expect(useTeamStore.getState().memberColors.size).toBe(0)
     expect(useTeamRuntimeControlStore.getState().byTeam[keyA]).toBeUndefined()
     expect(useTeamRuntimeControlStore.getState().byTeam[keyB]).toBeDefined()
+  })
+
+  it('bounds workbench snapshot history by byte budget while keeping timeline scrubbing and latest frame intact', async () => {
+    const heavyText = 'x'.repeat(250_000)
+    const makeHeavySnapshot = (index: number, sessionId = 'lead-heavy'): TeamWorkbenchSnapshot => ({
+      version: `heavy-v${index}`,
+      generatedAt: new Date(1700000000000 + index * 1000).toISOString(),
+      team: {
+        name: 'heavy-team',
+        incarnationId: `inc-${sessionId}`,
+        leadAgentId: 'lead@heavy-team',
+        leadSessionId: sessionId,
+        createdAt: String(1700000000000),
+        members: [{ agentId: 'lead@heavy-team', name: 'Lead', role: 'lead', status: 'running' }],
+      },
+      tasks: [{
+        id: '1',
+        subject: 'Heavy task',
+        description: `Task state ${index}`,
+        status: index === 29 ? 'completed' : 'in_progress',
+        blocks: [],
+        blockedBy: [],
+        taskListId: 'heavy-team',
+      }],
+      messages: [
+        {
+          id: 'shared-seed',
+          from: 'lead',
+          to: 'worker',
+          recipients: ['worker'],
+          kind: 'direct',
+          text: heavyText,
+          timestamp: '2026-01-01T00:00:00.000Z',
+        },
+        {
+          id: `msg-${index}`,
+          from: 'worker',
+          to: 'lead',
+          recipients: ['lead'],
+          kind: 'direct',
+          text: heavyText,
+          timestamp: new Date(1700000000000 + index * 1000).toISOString(),
+        },
+      ],
+    })
+
+    const rawSnapshots = Array.from({ length: 30 }, (_, index) => makeHeavySnapshot(index))
+    // Direct helper check with explicit budget
+    const tightlyBounded = boundWorkbenchSnapshots(rawSnapshots, 200, 3 * 1024 * 1024)
+    expect(tightlyBounded.length).toBeGreaterThanOrEqual(2)
+    expect(tightlyBounded.length).toBeLessThan(rawSnapshots.length)
+    expect(tightlyBounded.at(-1)?.version).toBe('heavy-v29')
+    const retainedBytes = tightlyBounded.reduce((sum, snap) => sum + estimateWorkbenchSnapshotBytes(snap), 0)
+    expect(retainedBytes).toBeLessThanOrEqual(3 * 1024 * 1024)
+
+    // Store fetchTeamForSession check: bounds timeline bytes AND shares immutable message references across frames.
+    getWorkbenchForSessionMock.mockResolvedValueOnce({
+      sessionId: 'lead-heavy',
+      teamName: 'heavy-team',
+      incarnationId: 'inc-lead-heavy',
+      source: 'archive',
+      snapshots: rawSnapshots,
+    })
+    await useTeamStore.getState().fetchTeamForSession('lead-heavy')
+
+    const timeline = useTeamStore.getState().workbenchesBySession['lead-heavy']
+    expect(timeline).toBeDefined()
+    expect(timeline!.snapshots.length).toBeLessThan(rawSnapshots.length)
+    expect(timeline!.snapshots.length).toBeGreaterThanOrEqual(2)
+    expect(timeline!.snapshots.at(-1)?.version).toBe('heavy-v29')
+    const timelineBytes = timeline!.snapshots.reduce((sum, snap) => sum + estimateWorkbenchSnapshotBytes(snap), 0)
+    expect(timelineBytes).toBeLessThanOrEqual(WORKBENCH_TIMELINE_MAX_BYTES)
+    // Identical seed message objects are shared by reference across retained timeline frames.
+    expect(timeline!.snapshots[0]!.messages[0]).toBe(timeline!.snapshots.at(-1)!.messages[0])
+    // Timeline scrubbing works across the bounded window.
+    useTeamStore.getState().setWorkbenchHistoryIndex('lead-heavy', 0)
+    expect(useTeamStore.getState().workbenchHistoryIndexBySession['lead-heavy']).toBe(0)
+  })
+
+  it('shares message references during live fetchWorkbench updates and trims inactive sessions under store byte budget', async () => {
+    const chunk = 'y'.repeat(400_000)
+    const makeSessionSnapshot = (sessionId: string, index: number): TeamWorkbenchSnapshot => ({
+      version: `${sessionId}-v${index}`,
+      generatedAt: new Date(1700001000000 + index * 1000).toISOString(),
+      team: {
+        name: `team-${sessionId}`,
+        incarnationId: `inc-${sessionId}`,
+        leadAgentId: `lead@team-${sessionId}`,
+        leadSessionId: sessionId,
+        createdAt: String(1700001000000),
+        members: [{ agentId: `lead@team-${sessionId}`, name: 'Lead', role: 'lead', status: 'running' }],
+      },
+      tasks: [{
+        id: '1',
+        subject: 'Live task',
+        description: 'Stable description',
+        status: 'in_progress',
+        blocks: [],
+        blockedBy: [],
+        taskListId: `team-${sessionId}`,
+      }],
+      messages: [
+        {
+          id: `${sessionId}-shared`,
+          from: 'lead',
+          to: 'worker',
+          recipients: ['worker'],
+          kind: 'direct',
+          text: chunk,
+          timestamp: '2026-01-01T00:00:00.000Z',
+        },
+        {
+          id: `${sessionId}-step-${index}`,
+          from: 'worker',
+          to: 'lead',
+          recipients: ['lead'],
+          kind: 'direct',
+          text: chunk,
+          timestamp: new Date(1700001000000 + index * 1000).toISOString(),
+        },
+      ],
+    })
+
+    // Stream two live snapshots to verify reference sharing on identical messages & tasks.
+    getWorkbenchMock
+      .mockResolvedValueOnce(makeSessionSnapshot('live-ref', 0))
+      .mockResolvedValueOnce(makeSessionSnapshot('live-ref', 1))
+    await useTeamStore.getState().fetchWorkbench('team-live-ref')
+    await useTeamStore.getState().fetchWorkbench('team-live-ref')
+    const liveSnaps = useTeamStore.getState().workbenchesBySession['live-ref']?.snapshots ?? []
+    expect(liveSnaps).toHaveLength(2)
+    expect(liveSnaps[0]!.messages[0]).toBe(liveSnaps[1]!.messages[0])
+    expect(liveSnaps[0]!.tasks[0]).toBe(liveSnaps[1]!.tasks[0])
+
+    // Load multiple heavy sessions exceeding WORKBENCH_STORE_MAX_BYTES total:
+    // inactive sessions must trim down to [latest] while the newest active session retains history.
+    for (const sessionId of ['sess-1', 'sess-2', 'sess-3', 'sess-4', 'sess-5']) {
+      getWorkbenchForSessionMock.mockResolvedValueOnce({
+        sessionId,
+        teamName: `team-${sessionId}`,
+        incarnationId: `inc-${sessionId}`,
+        source: 'archive',
+        snapshots: Array.from({ length: 4 }, (_, idx) => makeSessionSnapshot(sessionId, idx)),
+      })
+      await useTeamStore.getState().fetchTeamForSession(sessionId)
+    }
+
+    const workbenches = useTeamStore.getState().workbenchesBySession
+    const totalStoreBytes = Object.values(workbenches).reduce((sum, timeline) => (
+      sum + (timeline?.snapshots.reduce((inner, snap) => inner + estimateWorkbenchSnapshotBytes(snap), 0) ?? 0)
+    ), 0)
+    expect(totalStoreBytes).toBeLessThanOrEqual(WORKBENCH_STORE_MAX_BYTES)
+    // Latest active session retains multi-frame history; older inactive sessions keep their latest snapshot.
+    expect(workbenches['sess-5']?.snapshots.length).toBeGreaterThanOrEqual(2)
+    expect(workbenches['sess-1']?.snapshots).toHaveLength(1)
+    expect(workbenches['sess-1']?.snapshots[0]?.version).toBe('sess-1-v3')
+
+    // Cover priority-session trimming when other sessions alone nearly fill maxTotalBytes,
+    // plus task/message diff branches (metadata, recipients/blocks changes, numeric/boolean fields).
+    const snapA: TeamWorkbenchSnapshot = {
+      ...makeSessionSnapshot('prio', 0),
+      tasks: [{
+        id: '1',
+        subject: 'Task A',
+        description: 'Desc',
+        status: 'in_progress',
+        blocks: ['2'],
+        blockedBy: [],
+        metadata: { retries: 1, done: false },
+        taskListId: 'team-prio',
+      }],
+    }
+    const snapB: TeamWorkbenchSnapshot = {
+      ...makeSessionSnapshot('prio', 1),
+      tasks: [{
+        id: '1',
+        subject: 'Task A',
+        description: 'Desc',
+        status: 'in_progress',
+        blocks: ['3'],
+        blockedBy: [],
+        metadata: { retries: 1, done: false },
+        taskListId: 'team-prio',
+      }],
+    }
+    const snapC: TeamWorkbenchSnapshot = {
+      ...makeSessionSnapshot('prio', 2),
+      tasks: [{
+        id: '1',
+        subject: 'Task A',
+        description: 'Desc',
+        status: 'in_progress',
+        blocks: ['3'],
+        blockedBy: [],
+        metadata: { retries: 1, done: false },
+        taskListId: 'team-prio',
+      }],
+      messages: [
+        {
+          ...makeSessionSnapshot('prio', 0).messages[0]!,
+          recipients: ['worker', 'reviewer'],
+        },
+      ],
+    }
+    getWorkbenchMock
+      .mockResolvedValueOnce(snapA)
+      .mockResolvedValueOnce(snapB)
+      .mockResolvedValueOnce(snapC)
+    await useTeamStore.getState().fetchWorkbench('team-prio')
+    await useTeamStore.getState().fetchWorkbench('team-prio')
+    await useTeamStore.getState().fetchWorkbench('team-prio')
+    const prioTimeline = useTeamStore.getState().workbenchesBySession['prio']!
+    expect(prioTimeline.snapshots).toHaveLength(3)
+    expect(prioTimeline.snapshots[0]!.tasks[0]).not.toBe(prioTimeline.snapshots[1]!.tasks[0])
+    expect(prioTimeline.snapshots[1]!.tasks[0]).toBe(prioTimeline.snapshots[2]!.tasks[0])
+
+    const singleBytes = estimateWorkbenchSnapshotBytes(snapA)
+    const tightlyCapped = boundWorkbenchesBySession(
+      {
+        other: { teamName: 'team-other', loading: false, error: null, snapshots: [snapA, snapB] },
+        prio: prioTimeline,
+        empty: undefined,
+      },
+      'prio',
+      Math.floor(singleBytes * 2.2),
+    )
+    expect(tightlyCapped.other?.snapshots).toHaveLength(1)
+    expect(tightlyCapped.prio?.snapshots.length).toBeLessThan(3)
+    expect(tightlyCapped.prio?.snapshots.at(-1)?.version).toBe('prio-v2')
   })
 })

@@ -56,6 +56,28 @@ import {
   type AntigravitySwarmSteerHandler,
   type SendAntigravitySwarmMessageResponse,
 } from './antigravitySwarmAdapter.js'
+import {
+  TEAM_WORKBENCH_ARCHIVE_SCHEMA_VERSION,
+  boundHydratedWorkbenchSnapshots,
+  carryForwardArchivedMembers,
+  compactTeamWorkbenchArchiveDocument,
+  readArchiveFileIdentity,
+  readTeamWorkbenchArchiveFile,
+  resolveArchiveBudgets,
+  sameArchiveFileIdentity,
+  sameExtraSnapshotFields,
+  teamIncarnationId,
+  writeCompactedArchiveJson,
+  type LoadedTeamWorkbenchArchive,
+  type ResolvedTeamWorkbenchArchiveBudgets,
+  type TeamWorkbenchArchiveBudgetOptions,
+  type TeamWorkbenchArchiveDocument,
+  type TeamWorkbenchArchiveEntry,
+} from './teamWorkbenchArchive.js'
+export {
+  teamIncarnationId,
+  type TeamWorkbenchArchiveBudgetOptions,
+} from './teamWorkbenchArchive.js'
 export {
   ANTIGRAVITY_SWARM_TEAM_PREFIX,
   antigravitySwarmTeamName,
@@ -249,9 +271,7 @@ const MESSAGE_ENTRY_TYPES = new Set([
 ])
 const PERSISTED_TASK_NOTIFICATION_ENTRY_TYPE = 'cc-haha-task-notification'
 const TASK_NOTIFICATION_BLOCK_RE = /<task-notification>\s*[\s\S]*?<\/task-notification>/i
-
-const TEAM_WORKBENCH_ARCHIVE_SCHEMA_VERSION = 1
-const TEAM_WORKBENCH_ARCHIVE_HISTORY_LIMIT = 200
+const CONFIRMED_ARCHIVE_WATERMARK_MAX_ENTRIES = 256
 
 /**
  * How recently a teammate must have written to its transcript to still count as
@@ -261,22 +281,6 @@ const TEAM_WORKBENCH_ARCHIVE_HISTORY_LIMIT = 200
  * while waiting on a single slow tool call.
  */
 const TEAM_MEMBER_ACTIVE_WINDOW_MS = 15_000
-
-type TeamWorkbenchArchiveEntry = {
-  teamName: string
-  incarnationId: string
-  updatedAt: string
-  snapshots: TeamWorkbenchSnapshot[]
-  [key: string]: unknown
-}
-
-type TeamWorkbenchArchiveDocument = {
-  schemaVersion: 1
-  sessionId: string
-  updatedAt: string
-  teams: TeamWorkbenchArchiveEntry[]
-  [key: string]: unknown
-}
 
 type ProjectedTeamState = {
   name: string
@@ -291,91 +295,12 @@ type ProjectedTeamState = {
   deletedAt?: string
 }
 
-function memberArchiveIdentity(member: TeamMember): string {
-  return member.agentId || member.name
-}
-
-/**
- * CLI team config is a live roster and removes a teammate as soon as it exits.
- * A workbench archive is a run history, so dropping that member would also
- * orphan every durable task owner and make the member transcript unreachable.
- */
-function carryForwardArchivedMembers(
-  snapshot: TeamWorkbenchSnapshot,
-  previous: TeamWorkbenchSnapshot | undefined,
-): TeamWorkbenchSnapshot {
-  if (!previous) return snapshot
-
-  const currentByIdentity = new Map(
-    snapshot.team.members.map(member => [memberArchiveIdentity(member), member]),
-  )
-  const historicalIdentities = new Set<string>()
-  const members = previous.team.members.map((historicalMember) => {
-    const identity = memberArchiveIdentity(historicalMember)
-    historicalIdentities.add(identity)
-    const currentMember = currentByIdentity.get(identity)
-    if (currentMember) {
-      return {
-        ...historicalMember,
-        ...currentMember,
-        ...(currentMember.model === undefined && historicalMember.model !== undefined
-          ? { model: historicalMember.model }
-          : {}),
-      }
-    }
-    return {
-      ...historicalMember,
-      status: historicalMember.status === 'failed'
-        ? 'failed' as const
-        : 'completed' as const,
-      activity: 'exited' as const,
-    }
-  })
-  for (const member of snapshot.team.members) {
-    if (!historicalIdentities.has(memberArchiveIdentity(member))) members.push(member)
-  }
-
-  const team = {
-    ...snapshot.team,
-    memberCount: members.length,
-    activeMemberCount: members.filter(member => member.status === 'running').length,
-    members,
-  }
-  if (JSON.stringify(team) === JSON.stringify(snapshot.team)) return snapshot
-
-  return {
-    ...snapshot,
-    version: hash(JSON.stringify({
-      team,
-      tasks: snapshot.tasks,
-      messages: snapshot.messages,
-      deletedAt: snapshot.deletedAt,
-    })),
-    team,
-  }
-}
-
 function hash(bytes: Buffer | string): string {
   return crypto.createHash('sha256').update(bytes).digest('hex')
 }
 
 function physicalAgentIdFromTranscriptPath(filePath: string): string | undefined {
   return path.basename(filePath).match(/^agent-(.+)\.jsonl$/)?.[1]
-}
-
-/**
- * A CLI Team directory is a mutable name, not an identity. The same name can
- * be deleted and recreated (including under the same lead session), so every
- * durable join uses the creation tuple instead of the directory name alone.
- */
-export function teamIncarnationId(
-  team: Pick<TeamSummary, 'name' | 'createdAt'> & { leadSessionId?: string },
-): string {
-  return hash(JSON.stringify([
-    team.name,
-    team.leadSessionId ?? '',
-    Number.isFinite(team.createdAt) ? team.createdAt : 0,
-  ]))
 }
 
 function objectValue(value: unknown): Record<string, unknown> | null {
@@ -1480,7 +1405,13 @@ export class TeamService {
   private readonly antigravitySteerHandler: AntigravitySwarmSteerHandler | null | undefined
   private readonly localIndexGateway: LocalIndexGateway
   private readonly targetedEntryReader: typeof readSessionEntriesByLocator
+  private readonly archiveBudgets: ResolvedTeamWorkbenchArchiveBudgets
   private readonly archiveWriteLocks = new Map<string, Promise<unknown>>()
+  private readonly confirmedArchiveWatermarks = new Map<string, {
+    version: string
+    generatedAt: string
+    taskListRevision?: number
+  }>()
   private pendingMemberMessages = 0
 
   constructor(options: {
@@ -1491,6 +1422,7 @@ export class TeamService {
     antigravitySteerHandler?: AntigravitySwarmSteerHandler | null
     localIndexGateway?: LocalIndexGateway
     targetedEntryReader?: typeof readSessionEntriesByLocator
+    archiveBudgets?: TeamWorkbenchArchiveBudgetOptions
   } = {}) {
     this.sessionLocator = options.sessionLocator ?? sessionService
     this.sessionReader = options.sessionReader
@@ -1499,6 +1431,7 @@ export class TeamService {
     this.antigravitySteerHandler = options.antigravitySteerHandler
     this.localIndexGateway = options.localIndexGateway ?? localIndexCoordinator
     this.targetedEntryReader = options.targetedEntryReader ?? readSessionEntriesByLocator
+    this.archiveBudgets = resolveArchiveBudgets(options.archiveBudgets)
   }
 
   private async resolveAntigravitySession(
@@ -1747,7 +1680,7 @@ export class TeamService {
     // during shutdown before the team directory itself is removed, so a
     // successful config load can still require the durable archive identity.
     if (!memberName && leadSessionId) {
-      const archive = await this.readArchiveDocument(leadSessionId)
+      const archive = await this.readArchiveDocument(leadSessionId, { compactIfNeeded: true })
       const archivedEntry = this.archiveEntryForTeam(
         archive,
         teamName,
@@ -1975,13 +1908,19 @@ export class TeamService {
    * inbox entry as read or otherwise mutates CLI state.
    */
   async getWorkbench(name: string): Promise<TeamWorkbenchSnapshot> {
+    return (await this.getWorkbenchWithArchive(name)).snapshot
+  }
+
+  private async getWorkbenchWithArchive(
+    name: string,
+  ): Promise<{ snapshot: TeamWorkbenchSnapshot; archive: TeamWorkbenchArchiveDocument | null }> {
     const antigravityNativeId = nativeSessionIdFromSwarmTeamName(name)
     if (antigravityNativeId) {
       const snapshot = await readAntigravitySwarmSnapshot(antigravityNativeId, {
         appDataDir: this.antigravityAppDataDir,
       })
       if (!snapshot) throw ApiError.notFound(`Team not found: ${name}`)
-      return snapshot
+      return { snapshot, archive: null }
     }
     return withTaskListLifecycleLock(getCanonicalTeamTaskListId(name), async () => {
       const config = await this.loadTeamConfig(name)
@@ -2021,8 +1960,8 @@ export class TeamService {
         tasks,
         messages,
       }
-      await this.archiveWorkbenchSnapshot(snapshot)
-      return snapshot
+      const archive = await this.archiveWorkbenchSnapshotInternal(snapshot)
+      return { snapshot, archive }
     })
   }
 
@@ -2053,18 +1992,24 @@ export class TeamService {
 
     const liveTeams = await this.listTeams()
     const liveIncarnations = new Set<string>()
+    let archive: TeamWorkbenchArchiveDocument | null | undefined
     for (const summary of liveTeams) {
       try {
         const team = await this.getTeam(summary.name)
         if (team.leadSessionId !== sessionId) continue
-        const snapshot = await this.getWorkbench(team.name)
-        liveIncarnations.add(snapshot.team.incarnationId)
+        const result = await this.getWorkbenchWithArchive(team.name)
+        liveIncarnations.add(result.snapshot.team.incarnationId)
+        if (result.archive && result.archive.sessionId === sessionId) {
+          archive = result.archive
+        }
       } catch {
         // Another CLI process can remove a team between list and detail reads.
       }
     }
 
-    let archive = await this.readArchiveDocument(sessionId)
+    if (archive === undefined) {
+      archive = await this.readArchiveDocument(sessionId, { compactIfNeeded: true })
+    }
     let archived = this.archiveEntryForLookup(archive, lookup)
     const archivedLatest = archived?.snapshots.at(-1)
     let shouldRefreshArchive = Boolean(
@@ -2088,12 +2033,12 @@ export class TeamService {
       }
     }
     if (archived && shouldRefreshArchive) {
-      await this.markWorkbenchArchiveDeleted(
+      const updatedArchive = await this.markWorkbenchArchiveDeletedInternal(
         archived.teamName,
         sessionId,
         archived.incarnationId,
       )
-      archive = await this.readArchiveDocument(sessionId)
+      if (updatedArchive) archive = updatedArchive
       archived = this.archiveEntryForLookup(archive, lookup)
     }
     if (archived) {
@@ -2101,7 +2046,10 @@ export class TeamService {
         sessionId,
         teamName: archived.teamName,
         incarnationId: archived.incarnationId,
-        snapshots: archived.snapshots,
+        snapshots: boundHydratedWorkbenchSnapshots(
+          archived.snapshots,
+          this.archiveBudgets.timelineResponseMaxBytes,
+        ),
         source: liveIncarnations.has(archived.incarnationId) ? 'live' : 'archive',
       }
     }
@@ -2114,22 +2062,88 @@ export class TeamService {
       return null
     }
     const projected = projectTeamWorkbenchesFromTranscript(sessionId, messages)
-    for (const snapshot of projected) {
-      await this.archiveWorkbenchSnapshot(snapshot)
+    if (projected.length > 0) {
+      archive = await this.archiveWorkbenchSnapshotsBatch(sessionId, projected)
     }
-    archive = await this.readArchiveDocument(sessionId)
     const migrated = this.archiveEntryForLookup(archive, lookup)
     if (!migrated) return null
     return {
       sessionId,
       teamName: migrated.teamName,
       incarnationId: migrated.incarnationId,
-      snapshots: migrated.snapshots,
+      snapshots: boundHydratedWorkbenchSnapshots(
+        migrated.snapshots,
+        this.archiveBudgets.timelineResponseMaxBytes,
+      ),
       source: 'transcript',
     }
   }
 
+  private archiveWatermarkKey(sessionId: string, incarnationId: string): string {
+    return `${sessionId}\u0000${incarnationId}`
+  }
+
+  private recordConfirmedWatermark(
+    sessionId: string,
+    incarnationId: string,
+    snapshot: TeamWorkbenchSnapshot,
+  ): void {
+    const key = this.archiveWatermarkKey(sessionId, incarnationId)
+    const existing = this.confirmedArchiveWatermarks.get(key)
+    const incomingAt = Date.parse(snapshot.generatedAt)
+    const existingAt = existing ? Date.parse(existing.generatedAt) : Number.NEGATIVE_INFINITY
+    if (
+      existing &&
+      existing.version === snapshot.version &&
+      Number.isFinite(existingAt) &&
+      (!Number.isFinite(incomingAt) || incomingAt <= existingAt)
+    ) {
+      return
+    }
+    this.confirmedArchiveWatermarks.delete(key)
+    this.confirmedArchiveWatermarks.set(key, {
+      version: snapshot.version,
+      generatedAt: snapshot.generatedAt,
+      ...(snapshot.taskListRevision !== undefined ? { taskListRevision: snapshot.taskListRevision } : {}),
+    })
+    if (this.confirmedArchiveWatermarks.size > CONFIRMED_ARCHIVE_WATERMARK_MAX_ENTRIES) {
+      const oldestKey = this.confirmedArchiveWatermarks.keys().next().value
+      if (oldestKey !== undefined) this.confirmedArchiveWatermarks.delete(oldestKey)
+    }
+  }
+
+  private clearConfirmedWatermark(sessionId: string, incarnationId: string): void {
+    this.confirmedArchiveWatermarks.delete(this.archiveWatermarkKey(sessionId, incarnationId))
+  }
+
+  private applyConfirmedWatermark(
+    sessionId: string,
+    incarnationId: string,
+    snapshot: TeamWorkbenchSnapshot | undefined,
+  ): TeamWorkbenchSnapshot | undefined {
+    if (!snapshot) return undefined
+    const watermark = this.confirmedArchiveWatermarks.get(
+      this.archiveWatermarkKey(sessionId, incarnationId),
+    )
+    if (!watermark || watermark.version !== snapshot.version) return snapshot
+    const snapshotAt = Date.parse(snapshot.generatedAt)
+    const watermarkAt = Date.parse(watermark.generatedAt)
+    if (!Number.isFinite(watermarkAt) || (Number.isFinite(snapshotAt) && watermarkAt <= snapshotAt)) {
+      return snapshot
+    }
+    return {
+      ...snapshot,
+      generatedAt: watermark.generatedAt,
+    }
+  }
+
   async archiveWorkbenchSnapshot(snapshot: TeamWorkbenchSnapshot): Promise<void> {
+    await this.archiveWorkbenchSnapshotInternal(snapshot)
+  }
+
+  private async archiveWorkbenchSnapshotInternal(
+    snapshot: TeamWorkbenchSnapshot,
+  ): Promise<TeamWorkbenchArchiveDocument | null> {
     const normalizedSnapshot: TeamWorkbenchSnapshot = {
       ...snapshot,
       team: {
@@ -2138,72 +2152,126 @@ export class TeamService {
       },
     }
     const sessionId = normalizedSnapshot.team.leadSessionId
-    if (!sessionId) return
-    const incarnationId = normalizedSnapshot.team.incarnationId
+    if (!sessionId) return null
+    return this.archiveWorkbenchSnapshotsBatch(sessionId, [normalizedSnapshot])
+  }
+
+  private async archiveWorkbenchSnapshotsBatch(
+    sessionId: string,
+    rawSnapshots: TeamWorkbenchSnapshot[],
+  ): Promise<TeamWorkbenchArchiveDocument | null> {
+    const matchingSnapshots = rawSnapshots
+      .map((snapshot): TeamWorkbenchSnapshot => ({
+        ...snapshot,
+        team: {
+          ...snapshot.team,
+          incarnationId: snapshot.team.incarnationId || teamIncarnationId(snapshot.team),
+        },
+      }))
+      .filter((snapshot) => snapshot.team.leadSessionId === sessionId)
+    if (matchingSnapshots.length === 0) return null
+
     const filePath = this.getWorkbenchArchivePath(sessionId)
-    await this.withArchiveWriteLock(filePath, async () => {
-      const current = await this.readArchiveDocument(sessionId) ?? {
+    return this.withArchiveWriteLock(filePath, async () => {
+      const loaded = await this.readArchiveDocumentUnlocked(sessionId)
+      let current: TeamWorkbenchArchiveDocument = loaded?.document ?? {
         schemaVersion: TEAM_WORKBENCH_ARCHIVE_SCHEMA_VERSION,
         sessionId,
-        updatedAt: normalizedSnapshot.generatedAt,
+        updatedAt: matchingSnapshots[0]!.generatedAt,
         teams: [],
       }
       const teams = [...current.teams]
-      const index = teams.findIndex((entry) => entry.incarnationId === incarnationId)
-      const existing = index >= 0 ? teams[index] : undefined
-      const snapshotWithRoster = carryForwardArchivedMembers(
-        normalizedSnapshot,
-        existing?.snapshots.at(-1),
-      )
-      const latest = existing?.snapshots.at(-1)
-      const incomingAt = Date.parse(snapshotWithRoster.generatedAt)
-      const latestAt = latest ? Date.parse(latest.generatedAt) : Number.NEGATIVE_INFINITY
-      const incomingRevision = snapshotWithRoster.taskListRevision
-      const latestRevision = latest?.taskListRevision
-      const comparableRevisions = Number.isSafeInteger(incomingRevision) &&
-        Number.isSafeInteger(latestRevision)
-      // Archive entries are a monotonic state machine. A delayed watcher read
-      // must never move the replay boundary backward, and no live snapshot may
-      // resurrect an incarnation after its deletion tombstone was committed.
-      if (
-        (latest?.deletedAt && !snapshotWithRoster.deletedAt) ||
-        (comparableRevisions && incomingRevision! < latestRevision!) ||
-        (
+      let mutated = false
+      let documentUpdatedAt = current.updatedAt
+
+      for (const normalizedSnapshot of matchingSnapshots) {
+        const incarnationId = normalizedSnapshot.team.incarnationId
+        const index = teams.findIndex((entry) => entry.incarnationId === incarnationId)
+        const existing = index >= 0 ? teams[index] : undefined
+        const snapshotWithRoster = carryForwardArchivedMembers(
+          normalizedSnapshot,
+          existing?.snapshots.at(-1),
+        )
+        const latest = existing?.snapshots.at(-1)
+        const effectiveLatest = this.applyConfirmedWatermark(sessionId, incarnationId, latest)
+        const incomingAt = Date.parse(snapshotWithRoster.generatedAt)
+        const latestAt = effectiveLatest
+          ? Date.parse(effectiveLatest.generatedAt)
+          : Number.NEGATIVE_INFINITY
+        const incomingRevision = snapshotWithRoster.taskListRevision
+        const latestRevision = latest?.taskListRevision
+        const comparableRevisions = Number.isSafeInteger(incomingRevision) &&
+          Number.isSafeInteger(latestRevision)
+        // Archive entries are a monotonic state machine. A delayed watcher read
+        // must never move the replay boundary backward, and no live snapshot may
+        // resurrect an incarnation after its deletion tombstone was committed.
+        if (
+          (latest?.deletedAt && !snapshotWithRoster.deletedAt) ||
+          (comparableRevisions && incomingRevision! < latestRevision!) ||
           (
-            !comparableRevisions ||
-            incomingRevision === latestRevision
-          ) &&
-          Number.isFinite(incomingAt) &&
-          Number.isFinite(latestAt) &&
-          (
-            incomingAt < latestAt ||
             (
-              incomingAt === latestAt &&
-              latest?.version !== snapshotWithRoster.version
+              !comparableRevisions ||
+              incomingRevision === latestRevision
+            ) &&
+            Number.isFinite(incomingAt) &&
+            Number.isFinite(latestAt) &&
+            (
+              incomingAt < latestAt ||
+              (
+                incomingAt === latestAt &&
+                latest?.version !== snapshotWithRoster.version
+              )
             )
           )
+        ) continue
+
+        const unchangedFromLatest = Boolean(
+          latest &&
+          existing &&
+          latest.version === snapshotWithRoster.version &&
+          existing.teamName === snapshotWithRoster.team.name &&
+          latest.taskListRevision === snapshotWithRoster.taskListRevision &&
+          latest.terminalTaskFrameId === snapshotWithRoster.terminalTaskFrameId &&
+          latest.deletedAt === snapshotWithRoster.deletedAt &&
+          sameExtraSnapshotFields(latest, snapshotWithRoster),
         )
-      ) return
-      const snapshots = latest?.version === snapshotWithRoster.version
-        ? [...existing.snapshots.slice(0, -1), snapshotWithRoster]
-        : [...(existing?.snapshots ?? []), snapshotWithRoster]
-            .slice(-TEAM_WORKBENCH_ARCHIVE_HISTORY_LIMIT)
-      const nextEntry: TeamWorkbenchArchiveEntry = {
-        ...(existing ?? {}),
-        teamName: snapshotWithRoster.team.name,
-        incarnationId,
-        updatedAt: snapshotWithRoster.generatedAt,
-        snapshots,
+        if (unchangedFromLatest) {
+          this.recordConfirmedWatermark(sessionId, incarnationId, snapshotWithRoster)
+          continue
+        }
+
+        const snapshots = latest?.version === snapshotWithRoster.version
+          ? [...existing!.snapshots.slice(0, -1), snapshotWithRoster]
+          : [...(existing?.snapshots ?? []), snapshotWithRoster]
+        const nextEntry: TeamWorkbenchArchiveEntry = {
+          ...(existing ?? {}),
+          teamName: snapshotWithRoster.team.name,
+          incarnationId,
+          updatedAt: snapshotWithRoster.generatedAt,
+          snapshots,
+        }
+        if (index >= 0) teams[index] = nextEntry
+        else teams.push(nextEntry)
+        documentUpdatedAt = normalizedSnapshot.generatedAt
+        this.recordConfirmedWatermark(sessionId, incarnationId, snapshotWithRoster)
+        mutated = true
       }
-      if (index >= 0) teams[index] = nextEntry
-      else teams.push(nextEntry)
-      await this.writeArchiveDocument(filePath, {
+
+      if (!mutated) {
+        if (loaded?.needsCompaction) {
+          return this.writeArchiveDocument(filePath, current)
+        }
+        return loaded ? current : null
+      }
+
+      current = {
         ...current,
         schemaVersion: TEAM_WORKBENCH_ARCHIVE_SCHEMA_VERSION,
         sessionId,
-        updatedAt: normalizedSnapshot.generatedAt,
+        updatedAt: documentUpdatedAt,
         teams,
-      })
+      }
+      return this.writeArchiveDocument(filePath, current)
     })
   }
 
@@ -2212,7 +2280,15 @@ export class TeamService {
     sessionId: string | undefined,
     incarnationId?: string,
   ): Promise<void> {
-    if (!sessionId) return
+    await this.markWorkbenchArchiveDeletedInternal(teamName, sessionId, incarnationId)
+  }
+
+  private async markWorkbenchArchiveDeletedInternal(
+    teamName: string,
+    sessionId: string | undefined,
+    incarnationId?: string,
+  ): Promise<TeamWorkbenchArchiveDocument | null> {
+    if (!sessionId) return null
     let messages: SessionMessageEntry[] | undefined
     let lifecycle: TaskListLifecycleState | undefined
     try {
@@ -2230,38 +2306,48 @@ export class TeamService {
       // the last archived snapshot remain available as legacy fallbacks.
     }
     const filePath = this.getWorkbenchArchivePath(sessionId)
-    await this.withArchiveWriteLock(filePath, async () => {
-      const current = await this.readArchiveDocument(sessionId)
+    return this.withArchiveWriteLock(filePath, async () => {
+      const loaded = await this.readArchiveDocumentUnlocked(sessionId)
+      const current = loaded?.document ?? null
       const entry = this.archiveEntryForTeam(current, teamName, incarnationId)
       const latest = entry?.snapshots.at(-1)
-      if (!current || !entry || !latest) return
+      if (!current || !entry || !latest) return current
       const base = latest.deletedAt
         ? [...entry.snapshots].reverse().find(snapshot => !snapshot.deletedAt)
         : latest
-      if (!base) return
+      if (!base) {
+        if (loaded?.needsCompaction) return this.writeArchiveDocument(filePath, current)
+        return current
+      }
+      const effectiveBase = this.applyConfirmedWatermark(sessionId, entry.incarnationId, base) ?? base
       const transcriptReconciled = messages
-        ? reconcileArchivedTasksFromTranscript(base, messages)
+        ? reconcileArchivedTasksFromTranscript(effectiveBase, messages)
         : null
       const reconciled = preferTerminalTaskFrame(
         transcriptReconciled,
-        terminalLifecycleTasks(base, lifecycle),
+        terminalLifecycleTasks(effectiveBase, lifecycle),
       )
 
       if (latest.deletedAt) {
         // A watcher can observe directory deletion before the TeamDelete tool
         // result is durable. The tombstone remains terminal, but a later GET
         // or mark may enrich its payload from that authoritative final frame.
-        if (!reconciled?.terminalTaskFrameId) return
         if (
-          latest.terminalTaskFrameId === reconciled.terminalTaskFrameId &&
-          (latest.taskListRevision ?? -1) >=
-            (reconciled.taskListRevision ?? -1)
-        ) return
-        if (
-          latest.taskListRevision !== undefined &&
-          reconciled.taskListRevision !== undefined &&
-          reconciled.taskListRevision < latest.taskListRevision
-        ) return
+          !reconciled?.terminalTaskFrameId ||
+          (
+            latest.terminalTaskFrameId === reconciled.terminalTaskFrameId &&
+            (latest.taskListRevision ?? -1) >=
+              (reconciled.taskListRevision ?? -1)
+          ) ||
+          (
+            latest.taskListRevision !== undefined &&
+            reconciled.taskListRevision !== undefined &&
+            reconciled.taskListRevision < latest.taskListRevision
+          )
+        ) {
+          if (loaded?.needsCompaction) return this.writeArchiveDocument(filePath, current)
+          return current
+        }
         const enriched: TeamWorkbenchSnapshot = {
           ...latest,
           version: `${base.version}:tasks:${hash(JSON.stringify(reconciled.tasks))}:deleted`,
@@ -2277,8 +2363,8 @@ export class TeamService {
           ...entry,
           snapshots: [...entry.snapshots.slice(0, -1), enriched],
         }
-        await this.writeArchiveDocument(filePath, { ...current, teams })
-        return
+        this.clearConfirmedWatermark(sessionId, entry.incarnationId)
+        return this.writeArchiveDocument(filePath, { ...current, teams })
       }
 
       const reconciledLatest = reconciled
@@ -2316,10 +2402,10 @@ export class TeamService {
       teams[index] = {
         ...entry,
         updatedAt: deletedAt,
-        snapshots: [...entry.snapshots, tombstone]
-          .slice(-TEAM_WORKBENCH_ARCHIVE_HISTORY_LIMIT),
+        snapshots: [...entry.snapshots, tombstone],
       }
-      await this.writeArchiveDocument(filePath, {
+      this.clearConfirmedWatermark(sessionId, entry.incarnationId)
+      return this.writeArchiveDocument(filePath, {
         ...current,
         updatedAt: deletedAt,
         teams,
@@ -2408,95 +2494,52 @@ export class TeamService {
     return Number.isFinite(createdAt) ? createdAt! : 0
   }
 
+  private async readArchiveDocumentUnlocked(
+    sessionId: string,
+  ): Promise<LoadedTeamWorkbenchArchive | null> {
+    return readTeamWorkbenchArchiveFile(
+      this.getWorkbenchArchivePath(sessionId),
+      sessionId,
+      this.archiveBudgets,
+    )
+  }
+
   private async readArchiveDocument(
     sessionId: string,
+    options: { compactIfNeeded?: boolean } = {},
   ): Promise<TeamWorkbenchArchiveDocument | null> {
-    try {
-      const raw = JSON.parse(
-        await fs.readFile(this.getWorkbenchArchivePath(sessionId), 'utf8'),
-      ) as Record<string, unknown>
-      if (
-        raw.schemaVersion !== TEAM_WORKBENCH_ARCHIVE_SCHEMA_VERSION ||
-        raw.sessionId !== sessionId ||
-        !Array.isArray(raw.teams)
-      ) return null
-      const groupedTeams = new Map<string, TeamWorkbenchArchiveEntry>()
-      for (const value of raw.teams) {
-        const entry = objectValue(value)
-        const teamName = stringValue(entry?.teamName)
-        const updatedAt = stringValue(entry?.updatedAt)
-        if (!entry || !teamName || !updatedAt || !Array.isArray(entry.snapshots)) continue
+    const loaded = await this.readArchiveDocumentUnlocked(sessionId)
+    if (!loaded) return null
+    if (!options.compactIfNeeded || !loaded.needsCompaction) {
+      return loaded.document
+    }
 
-        for (const snapshotValue of entry.snapshots) {
-          const record = objectValue(snapshotValue)
-          const teamRecord = objectValue(record?.team)
-          if (
-            !record ||
-            !teamRecord ||
-            !stringValue(record.version) ||
-            !stringValue(record.generatedAt) ||
-            !Array.isArray(record.tasks) ||
-            !Array.isArray(record.messages)
-          ) continue
-          const createdAt = typeof teamRecord.createdAt === 'number'
-            ? teamRecord.createdAt
-            : Number(teamRecord.createdAt)
-          const incarnationId = stringValue(teamRecord.incarnationId) ?? teamIncarnationId({
-            name: stringValue(teamRecord.name) ?? teamName,
-            createdAt: Number.isFinite(createdAt) ? createdAt : 0,
-            leadSessionId: stringValue(teamRecord.leadSessionId),
-          })
-          const rawSnapshot = {
-            ...record,
-            team: {
-              ...teamRecord,
-              incarnationId,
-            },
-          } as TeamWorkbenchSnapshot
-          const key = `${teamName}\u0000${incarnationId}`
-          const existing = groupedTeams.get(key)
-          const snapshot = carryForwardArchivedMembers(
-            rawSnapshot,
-            existing?.snapshots.at(-1),
-          )
-          const snapshots = existing?.snapshots.at(-1)?.version === snapshot.version
-            ? existing.snapshots
-            : [...(existing?.snapshots ?? []), snapshot]
-          groupedTeams.set(key, {
-            ...(existing ?? entry),
-            teamName,
-            incarnationId,
-            updatedAt: snapshot.generatedAt,
-            snapshots,
-          })
+    const filePath = this.getWorkbenchArchivePath(sessionId)
+    try {
+      return await this.withArchiveWriteLock(filePath, async () => {
+        const currentStat = await readArchiveFileIdentity(filePath)
+        if (currentStat && sameArchiveFileIdentity(currentStat, loaded.stat)) {
+          return this.writeArchiveDocument(filePath, loaded.document)
         }
-      }
-      const teams = [...groupedTeams.values()]
-      return {
-        ...raw,
-        schemaVersion: TEAM_WORKBENCH_ARCHIVE_SCHEMA_VERSION,
-        sessionId,
-        updatedAt: stringValue(raw.updatedAt) ?? teams.at(-1)?.updatedAt ?? new Date(0).toISOString(),
-        teams,
-      }
+        const reloaded = await this.readArchiveDocumentUnlocked(sessionId)
+        if (!reloaded) return loaded.document
+        if (!reloaded.needsCompaction) return reloaded.document
+        return this.writeArchiveDocument(filePath, reloaded.document)
+      })
     } catch {
-      return null
+      // Never block reading a valid archive if first-open compaction encounters
+      // a transient filesystem error (e.g. read-only directory).
+      return loaded.document
     }
   }
 
   private async writeArchiveDocument(
     filePath: string,
     document: TeamWorkbenchArchiveDocument,
-  ): Promise<void> {
-    await fs.mkdir(path.dirname(filePath), { recursive: true })
-    const temporaryPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(6).toString('hex')}`
-    try {
-      await fs.writeFile(temporaryPath, `${JSON.stringify(document, null, 2)}\n`, 'utf8')
-      await fs.rename(temporaryPath, filePath)
-    } catch (error) {
-      await fs.unlink(temporaryPath).catch(() => {})
-      throw error
-    }
+  ): Promise<TeamWorkbenchArchiveDocument> {
+    const compacted = compactTeamWorkbenchArchiveDocument(document, this.archiveBudgets)
+    await writeCompactedArchiveJson(filePath, compacted.json)
+    return compacted.document
   }
 
   private async withArchiveWriteLock<T>(
