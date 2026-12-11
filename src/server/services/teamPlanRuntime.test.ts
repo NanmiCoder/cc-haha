@@ -149,7 +149,8 @@ describe('ending a team at the user\'s request', () => {
   })
 
   test('a launch cut off before any member joined takes back its tasks; one a member joined is left as it is', async () => {
-    const { mutateTeamFileAsync } = await import('../../utils/swarm/teamHelpers.js')
+    const { mutateTeamFileAsync, readTeamFile } = await import('../../utils/swarm/teamHelpers.js')
+    const { ensureTeamRuntimeControl, readTeamRuntimeControl, teamControlIdentity } = await import('../../utils/swarm/teamRuntimeControlStore.js')
     const { reclaimUnstartedLaunch } = await import('./teamPlanRuntime.js')
     const tasks = await import('../../utils/tasks.js')
     const listId = tasks.getCanonicalTeamTaskListId('review')
@@ -157,20 +158,26 @@ describe('ending a team at the user\'s request', () => {
     const plan = { ...draft, approvedSnapshot: { revision: 1, members: [{ id: 'w', name: 'worker' }], tasks: [], leaderRuntime: runtime, approvedAt: 1, requestId: 'r' } } as unknown as TeamPlanRecord
     const own = (subject: string) => tasks.createTask(listId, { subject, description: '', status: 'pending', owner: 'worker', blocks: [], blockedBy: [], metadata: { teamPlanId: plan.planId, teamPlanTaskId: subject } })
     const subjects = async () => (await tasks.listTasks(listId)).map(task => task.subject).sort()
+    const identity = teamControlIdentity(readTeamFile('review')!)
 
-    // The app stopped after the tasks were written and before the roster was.
+    // The app stopped after runtime-control and tasks were written and before the roster was.
+    await ensureTeamRuntimeControl('review', identity, 'lost-owner', { approvedLaunch: true })
     await own('read')
     expect(await reclaimUnstartedLaunch(plan)).toBe(true)
     // Only this plan's tasks go; the one the helper made for another plan stays.
     expect(await subjects()).toEqual(['materialized by the launch'])
+    expect(await readTeamRuntimeControl('review', identity)).toBeNull()
 
     // A task already under way, or a member on the roster, means work may have started.
+    await ensureTeamRuntimeControl('review', identity, 'live-owner', { approvedLaunch: true })
     const started = await own('write')
     await tasks.updateTask(listId, started, { status: 'in_progress' })
     expect(await reclaimUnstartedLaunch(plan)).toBe(false)
+    expect(await readTeamRuntimeControl('review', identity)).not.toBeNull()
     await tasks.updateTask(listId, started, { status: 'pending' })
     await mutateTeamFileAsync('review', current => ({ ...current, members: [...current.members, { agentId: 'worker@review', name: 'worker', joinedAt: 1, tmuxPaneId: '', cwd: home, subscriptions: [] }] }))
     expect(await reclaimUnstartedLaunch(plan)).toBe(false)
+    expect(await readTeamRuntimeControl('review', identity)).not.toBeNull()
     expect(await subjects()).toEqual(['materialized by the launch', 'write'])
   })
 

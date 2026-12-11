@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { aggregateClaudeCodeStatsForRange } from '../stats.js'
 import { loadStatsCache, STATS_CACHE_VERSION } from '../statsCache.js'
+import { estimateCostUSD } from '../usageAccounting.js'
 
 let tmpConfigDir: string
 let originalConfigDir: string | undefined
@@ -467,12 +468,142 @@ describe('activity stats token accounting', () => {
     }
   })
 
-  it('invalidates pre-v8 stats caches because token aggregates may under-count zero-first replies or include inherited fork usage', async () => {
+  it('deduplicates shared reply keys across parent and multiple agent-acompact transcripts while keeping compact-owned replies', async () => {
+    const day = dateKey(-1)
+    const sessionId = 'compact-dedup-session'
+    const keyedReply = (
+      uuid: string,
+      messageId: string,
+      requestId: string,
+      model: string,
+      usage: Record<string, number>,
+      options: { isSidechain?: boolean; timestamp?: string } = {},
+    ) => ({
+      type: 'assistant',
+      uuid,
+      parentUuid: null,
+      isSidechain: options.isSidechain ?? false,
+      requestId,
+      version: '2.1.0',
+      sessionId,
+      timestamp: options.timestamp ?? at(day, '10:01:00'),
+      message: {
+        id: messageId,
+        role: 'assistant',
+        model,
+        content: [{ type: 'text', text: uuid }],
+        usage,
+      },
+    })
+
+    // Parent transcript holds two replies; the first carries partial output tokens.
+    await writeJsonl(projectFile(sessionId), [
+      userEntry('parent-user', at(day, '10:00:00')),
+      keyedReply('parent-a1', 'msg_shared_1', 'req_shared_1', 'claude-sonnet-5', {
+        input_tokens: 1000,
+        output_tokens: 20,
+        cache_read_input_tokens: 50_000,
+      }),
+      keyedReply('parent-a2', 'msg_shared_2', 'req_shared_2', 'group/auto-deepseek-v4-1-flash', {
+        input_tokens: 500,
+        output_tokens: 100,
+        cache_read_input_tokens: 10_000,
+      }, { timestamp: at(day, '10:02:00') }),
+    ])
+
+    // Two existing `agent-acompact-*.jsonl` files copied parent history without `forkedFrom`.
+    // The first copy holds a more complete usage snapshot for msg_shared_1 plus its own reply.
+    await writeJsonl(subagentFile(sessionId, 'acompact-4f24f4f3'), [
+      userEntry('c1-u1', at(day, '10:00:00'), true),
+      keyedReply('c1-a1', 'msg_shared_1', 'req_shared_1', 'claude-sonnet-5', {
+        input_tokens: 1000,
+        output_tokens: 250,
+        cache_read_input_tokens: 50_000,
+        cache_creation_input_tokens: 300,
+      }, { isSidechain: true }),
+      keyedReply('c1-a2', 'msg_shared_2', 'req_shared_2', 'group/auto-deepseek-v4-1-flash', {
+        input_tokens: 500,
+        output_tokens: 100,
+        cache_read_input_tokens: 10_000,
+      }, { isSidechain: true, timestamp: at(day, '10:02:00') }),
+      keyedReply('c1-own', 'msg_compact_1', 'req_compact_1', 'claude-sonnet-5', {
+        input_tokens: 400,
+        output_tokens: 80,
+      }, { isSidechain: true, timestamp: at(day, '10:05:00') }),
+    ])
+
+    await writeJsonl(subagentFile(sessionId, 'acompact-edb0fee8'), [
+      userEntry('c2-u1', at(day, '10:00:00'), true),
+      keyedReply('c2-a1', 'msg_shared_1', 'req_shared_1', 'claude-sonnet-5', {
+        input_tokens: 1000,
+        output_tokens: 20,
+        cache_read_input_tokens: 50_000,
+      }, { isSidechain: true }),
+      keyedReply('c2-a2', 'msg_shared_2', 'req_shared_2', 'group/auto-deepseek-v4-1-flash', {
+        input_tokens: 500,
+        output_tokens: 100,
+        cache_read_input_tokens: 10_000,
+      }, { isSidechain: true, timestamp: at(day, '10:02:00') }),
+      keyedReply('c2-own', 'msg_compact_2', 'req_compact_2', 'claude-haiku-4-5', {
+        input_tokens: 200,
+        output_tokens: 50,
+      }, { isSidechain: true, timestamp: at(day, '10:06:00') }),
+    ])
+
+    const expectedSonnetCost =
+      (estimateCostUSD('claude-sonnet-5', {
+        inputTokens: 1000,
+        outputTokens: 250,
+        cacheReadInputTokens: 50_000,
+        cacheCreationInputTokens: 300,
+      }) ?? 0) +
+      (estimateCostUSD('claude-sonnet-5', {
+        inputTokens: 400,
+        outputTokens: 80,
+        cacheReadInputTokens: 0,
+        cacheCreationInputTokens: 0,
+      }) ?? 0)
+
+    for (const range of ['7d', 'all'] as const) {
+      const stats = await aggregateClaudeCodeStatsForRange(range)
+      expect(stats.totalSessions).toBe(1)
+      expect(stats.modelUsage['claude-sonnet-5']).toMatchObject({
+        inputTokens: 1400,
+        outputTokens: 330,
+        cacheReadInputTokens: 50_000,
+        cacheCreationInputTokens: 300,
+      })
+      expect(stats.modelUsage['claude-sonnet-5']?.costUSD).toBeCloseTo(expectedSonnetCost, 10)
+      expect(stats.modelUsage['group/auto-deepseek-v4-1-flash']).toMatchObject({
+        inputTokens: 500,
+        outputTokens: 100,
+        cacheReadInputTokens: 10_000,
+        cacheCreationInputTokens: 0,
+        costUSD: 0,
+      })
+      expect(stats.modelUsage['claude-haiku-4-5']).toMatchObject({
+        inputTokens: 200,
+        outputTokens: 50,
+      })
+      expect(stats.dailyModelTokens).toEqual([
+        {
+          date: day,
+          tokensByModel: {
+            'claude-haiku-4-5': 250,
+            'claude-sonnet-5': 52_030,
+            'group/auto-deepseek-v4-1-flash': 10_600,
+          },
+        },
+      ])
+    }
+  })
+
+  it('invalidates pre-v10 stats caches because earlier token aggregates could double-count cross-transcript usage', async () => {
     await mkdir(tmpConfigDir, { recursive: true })
     await writeFile(
       join(tmpConfigDir, 'stats-cache.json'),
       JSON.stringify({
-        version: 7,
+        version: 9,
         lastComputedDate: dateKey(-1),
         dailyActivity: [{ date: dateKey(-1), messageCount: 1, sessionCount: 1, toolCallCount: 0 }],
         dailyModelTokens: [{ date: dateKey(-1), tokensByModel: { stale: 1 } }],
@@ -491,7 +622,7 @@ describe('activity stats token accounting', () => {
 
     const cache = await loadStatsCache()
 
-    expect(STATS_CACHE_VERSION).toBe(9)
+    expect(STATS_CACHE_VERSION).toBe(10)
     expect(cache.dailyModelTokens).toEqual([])
     expect(cache.toolUsage).toEqual({})
     expect(cache.skillUsage).toEqual({})

@@ -24,7 +24,8 @@ import { getClaudeAgentModelFamily } from '../../utils/model/agentModelRouting.j
 import { getCanonicalName } from '../../utils/model/model.js'
 import { powerActivityClock } from './powerActivityClock.js'
 import { teamService } from './teamService.js'
-import { ensureTeamRuntimeControl, mutateTeamRuntimeControl, readTeamRuntimeControl, teamControlIdentity } from '../../utils/swarm/teamRuntimeControlStore.js'
+import { deleteTeamRuntimeControlIfUnstarted, ensureTeamRuntimeControl, mutateTeamRuntimeControl, readTeamRuntimeControl, teamControlIdentity } from '../../utils/swarm/teamRuntimeControlStore.js'
+import type { SessionFailureDiagnostics } from './conversationService.js'
 import type { TeamMemberRuntimeIdentity } from '../../shared/teamRuntimeControl.js'
 
 const providerService = new ProviderService()
@@ -36,15 +37,18 @@ const WORKER_RESTART_WINDOW_MS = 10 * 60_000
 const WORKER_MAX_RESTARTS_IN_WINDOW = 3
 /** Let a member finish its own bookkeeping before a newly ready task wakes it. */
 const UNBLOCKED_TASK_WAKE_DELAY_MS = 3_000
+const WORKER_SET_MODEL_TIMEOUT_MS = 30_000
 const timing = {
   autoContinueDelaysMs: WORKER_AUTO_CONTINUE_DELAYS_MS,
   unblockedTaskWakeDelayMs: UNBLOCKED_TASK_WAKE_DELAY_MS,
+  workerSetModelTimeoutMs: WORKER_SET_MODEL_TIMEOUT_MS,
 }
 
 /** Tests shorten the supervisor's real-time backoffs; `null` restores them. */
 export function setTeamRuntimeTimingForTests(overrides: Partial<typeof timing> | null): void {
   timing.autoContinueDelaysMs = overrides?.autoContinueDelaysMs ?? WORKER_AUTO_CONTINUE_DELAYS_MS
   timing.unblockedTaskWakeDelayMs = overrides?.unblockedTaskWakeDelayMs ?? UNBLOCKED_TASK_WAKE_DELAY_MS
+  timing.workerSetModelTimeoutMs = overrides?.workerSetModelTimeoutMs ?? WORKER_SET_MODEL_TIMEOUT_MS
 }
 const RESULT_TEXT_LIMIT = 4_000
 const FAILURE_REASON_LIMIT = 200
@@ -382,6 +386,9 @@ async function startWorkerProcess(launch: TeamLaunch, worker: WorkerRuntime, res
   if (resume && conversationService.hasSession(launch.parentId)) {
     launch.permissionMode = conversationService.getSessionPermissionMode(launch.parentId)
   }
+  let phase: 'start_session' | 'set_model' = 'start_session'
+  const startedAt = Date.now()
+  let startSessionMs: number | undefined
   try {
     await conversationService.startSession(worker.sessionId, launch.plan.workDir, workerSdkUrl(worker.sessionId), {
       providerId: member.runtime.providerId === CLAUDE_OFFICIAL_PROVIDER_ID ? null : member.runtime.providerId,
@@ -395,9 +402,41 @@ async function startWorkerProcess(launch: TeamLaunch, worker: WorkerRuntime, res
         ...(resume ? { resume: true } : {}),
       },
     })
-    await conversationService.requestControl(worker.sessionId, { subtype: 'set_model', model: member.runtime.modelId }, 30_000)
+    startSessionMs = Date.now() - startedAt
+    phase = 'set_model'
+    await conversationService.requestControl(
+      worker.sessionId,
+      { subtype: 'set_model', model: member.runtime.modelId },
+      timing.workerSetModelTimeoutMs,
+    )
   } catch (error) {
-    await conversationService.stopSessionAndWait(worker.sessionId, undefined, { requireExit: true })
+    const reason = error instanceof Error ? error.message : String(error)
+    const elapsedMs = Date.now() - startedAt
+    let captured: SessionFailureDiagnostics | undefined
+    await conversationService.stopSessionAndWait(worker.sessionId, undefined, {
+      requireExit: true,
+      failureDiagnostic: {
+        eventType: 'team_worker_start_failed',
+        summary: `Team worker ${member.name} failed during ${phase}: ${reason}`,
+        details: {
+          teamName: launch.plan.teamName,
+          memberName: member.name,
+          memberId: member.id,
+          parentSessionId: launch.parentId,
+          phase,
+          resume,
+          elapsedMs,
+          ...(startSessionMs !== undefined ? { startSessionMs } : {}),
+          providerId: member.runtime.providerId,
+          model: member.runtime.modelId,
+          error: reason,
+        },
+        onCaptured: (snapshot) => { captured = snapshot },
+      },
+    })
+    if (captured?.capturedOutput && !reason.includes(captured.capturedOutput)) {
+      throw new Error(`${reason} (${capText(captured.capturedOutput, 500)})`)
+    }
     throw error
   }
   conversationService.onOutput(worker.sessionId, message => {
@@ -1252,6 +1291,12 @@ async function stopTeamPlanRuntimeOnce(planId: string): Promise<void> {
       await deleteTask(getCanonicalTeamTaskListId(plan.teamName), id)
         .catch(error => console.error(`[TeamPlanRuntime] cannot take back task #${id} of a launch that did not start`, error))
     }
+    const hasOtherReleasedLaunch = getTeamRuntimeLaunches(plan.sessionId, plan.teamName)
+      .some(other => other.plan.incarnationId === plan.incarnationId && (other.running || other.released))
+    if (!hasOtherReleasedLaunch) {
+      await deleteTeamRuntimeControlIfUnstarted(plan.teamName, teamControlIdentity(team))
+        .catch(error => console.error('[TeamPlanRuntime] cannot reset runtime control of a launch that did not start', error))
+    }
   })
   if (launch.released) {
     const tasks = await listTasks(getCanonicalTeamTaskListId(plan.teamName))
@@ -1387,6 +1432,8 @@ export async function reclaimUnstartedLaunch(plan: TeamPlanRecord): Promise<bool
     const tasks = (await listTasks(listId)).filter(task => task.metadata?.teamPlanId === plan.planId)
     if (tasks.some(task => task.status !== 'pending')) return false
     for (const task of tasks) await deleteTask(listId, task.id)
+    await deleteTeamRuntimeControlIfUnstarted(plan.teamName, teamControlIdentity(team))
+      .catch(error => console.error('[TeamPlanRuntime] cannot reset runtime control of an unstarted launch', error))
     return true
   })
 }

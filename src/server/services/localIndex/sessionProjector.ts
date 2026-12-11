@@ -54,7 +54,9 @@ import type {
 //     rebuild already-indexed sessions so messageCount, modifiedAt, and firstUserTitle refresh.
 // 16: exclude pure Antigravity ACP wrapper transcripts from Claude activity projections so they
 //     are counted once via Antigravity's native SQLite databases without double-counting.
-export const SESSION_SUMMARY_PARSER_VERSION = 16
+// 17: persist per-reply activity_usage_records so usage can be deduplicated across transcripts
+//     (e.g. `agent-acompact-*.jsonl` inheriting parent history) before daily/model aggregation.
+export const SESSION_SUMMARY_PARSER_VERSION = 17
 
 export type SessionSourceCandidate = {
   path: string
