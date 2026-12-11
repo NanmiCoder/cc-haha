@@ -35,9 +35,13 @@ import { teamRuntimeScope, useTeamRuntimeControlStore } from './teamRuntimeContr
 
 const MEMBER_POLL_INTERVAL_MS = 1500
 const MEMBER_TRANSCRIPT_MATCH_WINDOW_MS = 120_000
-const WORKBENCH_HISTORY_LIMIT = 200
+export const WORKBENCH_HISTORY_LIMIT = 200
+export const WORKBENCH_TIMELINE_MAX_BYTES = 8 * 1024 * 1024
+export const WORKBENCH_STORE_MAX_BYTES = 24 * 1024 * 1024
 const TEAM_DISCOVERY_TTL_MS = 5_000
 const ABSENT_WORKBENCH_TTL_MS = 60_000
+
+const workbenchObjectBytes = new WeakMap<object, number>()
 
 /** Generate a synthetic sessionId for team member tabs */
 export const memberSessionId = teamMemberSessionId
@@ -389,14 +393,239 @@ function updateActiveTeamScope(
   }
 }
 
+function estimateWorkbenchObjectBytes(value: object): number {
+  const cached = workbenchObjectBytes.get(value)
+  if (cached !== undefined) return cached
+  let bytes = 64
+  const pending: unknown[] = [value]
+  const seen = new Set<object>()
+  while (pending.length > 0) {
+    const current = pending.pop()
+    if (typeof current === 'string') {
+      bytes += current.length * 2
+    } else if (current && typeof current === 'object') {
+      if (seen.has(current)) continue
+      seen.add(current)
+      bytes += 64
+      if (Array.isArray(current)) {
+        for (const item of current) pending.push(item)
+      } else {
+        for (const [key, child] of Object.entries(current)) {
+          bytes += 32 + key.length * 2
+          pending.push(child)
+        }
+      }
+    } else {
+      bytes += 8
+    }
+  }
+  workbenchObjectBytes.set(value, bytes)
+  return bytes
+}
+
+export function estimateWorkbenchSnapshotBytes(snapshot: TeamWorkbenchSnapshot): number {
+  let bytes = 256 + estimateWorkbenchObjectBytes(snapshot.team)
+  for (const task of snapshot.tasks) {
+    bytes += estimateWorkbenchObjectBytes(task)
+  }
+  for (const message of snapshot.messages) {
+    bytes += estimateWorkbenchObjectBytes(message)
+  }
+  return bytes
+}
+
+function sameStringArray(left: readonly string[], right: readonly string[]): boolean {
+  if (left === right) return true
+  if (left.length !== right.length) return false
+  for (let index = 0; index < left.length; index += 1) {
+    if (left[index] !== right[index]) return false
+  }
+  return true
+}
+
+function sameWorkbenchMessage(
+  left: TeamWorkbenchSnapshot['messages'][number],
+  right: TeamWorkbenchSnapshot['messages'][number],
+): boolean {
+  return (
+    left === right || (
+      left.id === right.id &&
+      left.from === right.from &&
+      left.to === right.to &&
+      left.kind === right.kind &&
+      left.text === right.text &&
+      left.timestamp === right.timestamp &&
+      left.summary === right.summary &&
+      left.color === right.color &&
+      left.taskId === right.taskId &&
+      left.protocolType === right.protocolType &&
+      sameStringArray(left.recipients, right.recipients)
+    )
+  )
+}
+
+function sameWorkbenchTask(
+  left: TeamWorkbenchSnapshot['tasks'][number],
+  right: TeamWorkbenchSnapshot['tasks'][number],
+): boolean {
+  return (
+    left === right || (
+      left.id === right.id &&
+      left.subject === right.subject &&
+      left.description === right.description &&
+      left.activeForm === right.activeForm &&
+      left.owner === right.owner &&
+      left.status === right.status &&
+      left.taskListId === right.taskListId &&
+      sameStringArray(left.blocks, right.blocks) &&
+      sameStringArray(left.blockedBy, right.blockedBy) &&
+      (
+        left.metadata === right.metadata ||
+        JSON.stringify(left.metadata) === JSON.stringify(right.metadata)
+      )
+    )
+  )
+}
+
+function shareSnapshotPayloadReferences(
+  snapshot: TeamWorkbenchSnapshot,
+  previous: TeamWorkbenchSnapshot | undefined,
+): TeamWorkbenchSnapshot {
+  if (!previous) return snapshot
+  const prevTasksById = new Map(previous.tasks.map((task) => [task.id, task]))
+  let reusedAnyTask = false
+  const tasks = snapshot.tasks.map((task) => {
+    const existing = prevTasksById.get(task.id)
+    if (existing && sameWorkbenchTask(existing, task)) {
+      reusedAnyTask = true
+      return existing
+    }
+    return task
+  })
+
+  const prevMessagesById = new Map(previous.messages.map((message) => [message.id, message]))
+  let reusedAnyMessage = false
+  const messages = snapshot.messages.map((message) => {
+    const existing = prevMessagesById.get(message.id)
+    if (existing && sameWorkbenchMessage(existing, message)) {
+      reusedAnyMessage = true
+      return existing
+    }
+    return message
+  })
+
+  if (!reusedAnyTask && !reusedAnyMessage) return snapshot
+  return {
+    ...snapshot,
+    ...(reusedAnyTask ? { tasks } : {}),
+    ...(reusedAnyMessage ? { messages } : {}),
+  }
+}
+
+function deduplicateTimelineReferences(
+  snapshots: TeamWorkbenchSnapshot[],
+): TeamWorkbenchSnapshot[] {
+  if (snapshots.length <= 1) return snapshots
+  const result: TeamWorkbenchSnapshot[] = [snapshots[0]!]
+  for (let index = 1; index < snapshots.length; index += 1) {
+    result.push(shareSnapshotPayloadReferences(snapshots[index]!, result[index - 1]))
+  }
+  return result
+}
+
+export function boundWorkbenchSnapshots(
+  snapshots: TeamWorkbenchSnapshot[],
+  maxCount = WORKBENCH_HISTORY_LIMIT,
+  maxBytes = WORKBENCH_TIMELINE_MAX_BYTES,
+): TeamWorkbenchSnapshot[] {
+  const countLimit = Math.max(1, maxCount)
+  const trimmedByCount = snapshots.length > countLimit
+    ? snapshots.slice(-countLimit)
+    : snapshots
+  if (trimmedByCount.length <= 1) return trimmedByCount
+
+  const byteLimit = Math.max(1024, maxBytes)
+  const retainedReversed: TeamWorkbenchSnapshot[] = []
+  let totalBytes = 0
+  for (let index = trimmedByCount.length - 1; index >= 0; index -= 1) {
+    const snapshot = trimmedByCount[index]!
+    const bytes = estimateWorkbenchSnapshotBytes(snapshot)
+    if (retainedReversed.length > 0 && totalBytes + bytes > byteLimit) {
+      break
+    }
+    retainedReversed.push(snapshot)
+    totalBytes += bytes
+  }
+  return retainedReversed.length === trimmedByCount.length
+    ? trimmedByCount
+    : retainedReversed.reverse()
+}
+
+function estimateTimelineBytes(timeline: TeamWorkbenchTimeline | undefined): number {
+  if (!timeline) return 0
+  let total = 0
+  for (const snapshot of timeline.snapshots) {
+    total += estimateWorkbenchSnapshotBytes(snapshot)
+  }
+  return total
+}
+
+export function boundWorkbenchesBySession(
+  workbenchesBySession: Record<string, TeamWorkbenchTimeline | undefined>,
+  prioritySessionId?: string,
+  maxTotalBytes = WORKBENCH_STORE_MAX_BYTES,
+): Record<string, TeamWorkbenchTimeline | undefined> {
+  const entries = Object.entries(workbenchesBySession)
+  let totalBytes = 0
+  const bytesBySession = new Map<string, number>()
+  for (const [sessionId, timeline] of entries) {
+    const bytes = estimateTimelineBytes(timeline)
+    bytesBySession.set(sessionId, bytes)
+    totalBytes += bytes
+  }
+  if (totalBytes <= maxTotalBytes) return workbenchesBySession
+
+  const next: Record<string, TeamWorkbenchTimeline | undefined> = { ...workbenchesBySession }
+  // Trim historical frames from non-priority sessions down to their latest
+  // snapshot first so cards/member links stay intact while freeing memory.
+  for (const [sessionId, timeline] of entries) {
+    if (totalBytes <= maxTotalBytes) break
+    if (sessionId === prioritySessionId || !timeline || timeline.snapshots.length <= 1) continue
+    const latest = timeline.snapshots.at(-1)!
+    const prevBytes = bytesBySession.get(sessionId) ?? 0
+    const nextBytes = estimateWorkbenchSnapshotBytes(latest)
+    next[sessionId] = { ...timeline, snapshots: [latest] }
+    bytesBySession.set(sessionId, nextBytes)
+    totalBytes -= Math.max(0, prevBytes - nextBytes)
+  }
+
+  if (totalBytes > maxTotalBytes && prioritySessionId) {
+    const priorityTimeline = next[prioritySessionId]
+    if (priorityTimeline && priorityTimeline.snapshots.length > 1) {
+      const otherBytes = totalBytes - (bytesBySession.get(prioritySessionId) ?? 0)
+      const remainingBudget = Math.max(1024, maxTotalBytes - otherBytes)
+      const bounded = boundWorkbenchSnapshots(
+        priorityTimeline.snapshots,
+        WORKBENCH_HISTORY_LIMIT,
+        Math.min(WORKBENCH_TIMELINE_MAX_BYTES, remainingBudget),
+      )
+      next[prioritySessionId] = { ...priorityTimeline, snapshots: bounded }
+    }
+  }
+
+  return next
+}
+
 function appendWorkbenchSnapshot(
   timeline: TeamWorkbenchTimeline | undefined,
   snapshot: TeamWorkbenchSnapshot,
 ): TeamWorkbenchTimeline {
-  if (timeline?.snapshots.at(-1)?.version === snapshot.version) {
-    return { ...timeline, source: 'live', loading: false, error: null }
+  const previous = timeline?.snapshots.at(-1)
+  if (previous?.version === snapshot.version) {
+    return { ...timeline!, source: 'live', loading: false, error: null }
   }
-  const snapshots = [...(timeline?.snapshots ?? []), snapshot].slice(-WORKBENCH_HISTORY_LIMIT)
+  const deduped = shareSnapshotPayloadReferences(snapshot, previous)
+  const snapshots = boundWorkbenchSnapshots([...(timeline?.snapshots ?? []), deduped])
   return {
     teamName: snapshot.team.name,
     source: 'live',
@@ -1251,13 +1480,17 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
         teamStoreGeneration !== storeGeneration ||
         teamDiscoveryGenerations.get(sessionId) !== discoveryGeneration
       ) return
-      const snapshots = timeline.snapshots.slice(-WORKBENCH_HISTORY_LIMIT).map((snapshot) => {
-        const team = toTeamDetail(snapshot.team as unknown as Record<string, unknown>)
-        if (!team.incarnationId && timeline.incarnationId) {
-          team.incarnationId = timeline.incarnationId
-        }
-        return { ...snapshot, team }
-      })
+      const snapshots = boundWorkbenchSnapshots(
+        deduplicateTimelineReferences(
+          timeline.snapshots.slice(-WORKBENCH_HISTORY_LIMIT).map((snapshot) => {
+            const team = toTeamDetail(snapshot.team as unknown as Record<string, unknown>)
+            if (!team.incarnationId && timeline.incarnationId) {
+              team.incarnationId = timeline.incarnationId
+            }
+            return { ...snapshot, team }
+          }),
+        ),
+      )
       const latest = snapshots.at(-1)
       if (!latest) return
       const detail = latest.team
@@ -1336,7 +1569,7 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
           latest.deletedAt ? undefined : timeline.teamName,
           teamTimestamp(detail.createdAt),
         ),
-        workbenchesBySession: {
+        workbenchesBySession: boundWorkbenchesBySession({
           ...state.workbenchesBySession,
           [sessionId]: {
             teamName: timeline.teamName,
@@ -1345,7 +1578,7 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
             loading: false,
             error: null,
           },
-        },
+        }, sessionId),
       }))
       syncTeamMemberSessions(detail, latest)
       teamDiscoveryCompletedAt.set(sessionId, Date.now())
@@ -1416,13 +1649,13 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
           snapshot.deletedAt ? undefined : team.name,
           teamTimestamp(team.createdAt),
         ),
-        workbenchesBySession: {
+        workbenchesBySession: boundWorkbenchesBySession({
           ...state.workbenchesBySession,
           [sessionId]: appendWorkbenchSnapshot(
             state.workbenchesBySession[sessionId],
             snapshot,
           ),
-        },
+        }, sessionId),
       }))
       syncTeamMemberSessions(team, snapshot)
     } catch (err) {

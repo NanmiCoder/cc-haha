@@ -74,6 +74,16 @@ const checks: Check[] = [
     command: ['bun', 'test', './src/utils/teammateMailbox.test.ts', '--test-name-pattern', 'legacy inbox files'],
   },
   {
+    title: 'Agent Teams workbench snapshot archive v1 to compact v2 migration and first-open compaction',
+    command: [
+      'bun',
+      'test',
+      './src/server/__tests__/teams.test.ts',
+      '--test-name-pattern',
+      'splits a legacy archive entry|migrates a frozen v1 workbench archive fixture|compacts an already-bloated legacy v1 workbench archive',
+    ],
+  },
+  {
     title: 'Agent Teams members recorded before deferred instructions rehydrate as already instructed',
     command: ['bun', 'test', './src/server/services/teamPlanRuntime.supervisor.test.ts', '--test-name-pattern', 'written before deferred instructions'],
   },
@@ -122,6 +132,13 @@ const checks: Check[] = [
     command: [
       'bun', 'test', './src/server/services/localIndex/database.test.ts',
       '--test-name-pattern', 'frozen v[45]',
+    ],
+  },
+  {
+    title: 'Local index v8 to v9 migration adds activity_usage_records without losing rows',
+    command: [
+      'bun', 'test', './src/server/services/localIndex/database.test.ts',
+      '--test-name-pattern', 'frozen v8',
     ],
   },
   {

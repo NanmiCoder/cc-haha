@@ -1,6 +1,6 @@
 import type { Database } from 'bun:sqlite'
 
-export const LOCAL_INDEX_SCHEMA_VERSION = 8
+export const LOCAL_INDEX_SCHEMA_VERSION = 9
 export const LOCAL_INDEX_SCHEMA_UNSUPPORTED =
   'LOCAL_INDEX_SCHEMA_UNSUPPORTED' as const
 
@@ -203,6 +203,31 @@ const SCHEMA_V8 = `
 ALTER TABLE sessions ADD COLUMN agent_profile TEXT NOT NULL DEFAULT 'standard' CHECK (agent_profile IN ('standard', 'lean'));
 `
 
+// Per-transcript deduplicated usage records keyed by (message.id, requestId) so cross-transcript
+// copies (such as `agent-acompact-*.jsonl` inheriting parent history) can be deduplicated before
+// daily/model aggregation. Unkeyed records (is_keyed = 0) stay aggregated per (transcript, date,
+// model) and sum without cross-transcript deduplication.
+const SCHEMA_V9 = `
+CREATE TABLE activity_usage_records (
+  transcript_path TEXT NOT NULL REFERENCES activity_sources(path) ON DELETE CASCADE,
+  usage_key TEXT NOT NULL,
+  is_keyed INTEGER NOT NULL CHECK (is_keyed IN (0, 1)),
+  date TEXT NOT NULL,
+  model TEXT NOT NULL,
+  speed TEXT,
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  cache_read_input_tokens INTEGER NOT NULL DEFAULT 0,
+  cache_creation_input_tokens INTEGER NOT NULL DEFAULT 0,
+  web_search_requests INTEGER NOT NULL DEFAULT 0,
+  cost_usd REAL NOT NULL DEFAULT 0,
+  PRIMARY KEY (transcript_path, is_keyed, usage_key)
+);
+
+CREATE INDEX activity_usage_records_date_idx
+  ON activity_usage_records(is_keyed, date, transcript_path);
+`
+
 const MIGRATIONS = [
   { version: 1, sql: SCHEMA_V1 },
   { version: 2, sql: SCHEMA_V2 },
@@ -212,6 +237,7 @@ const MIGRATIONS = [
   { version: 6, sql: SCHEMA_V6 },
   { version: 7, sql: SCHEMA_V7 },
   { version: 8, sql: SCHEMA_V8 },
+  { version: 9, sql: SCHEMA_V9 },
 ] as const
 
 export class UnsupportedLocalIndexSchemaError extends Error {
