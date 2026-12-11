@@ -22,8 +22,11 @@ import type {
 // 9: pure Antigravity ACP wrapper transcripts (runtimeProviderId === 'antigravity-acp' with no
 //    recorded billable usage) are excluded from Claude stats so they are counted once via
 //    Antigravity's native SQLite databases.
-export const STATS_CACHE_VERSION = 9
-const MIN_MIGRATABLE_VERSION = 9
+// 10: billable usage records are deduplicated by (message.id, requestId) across transcripts so
+//     copied parent history in subagent transcripts (e.g. `agent-acompact-*.jsonl`) is not billed
+//     multiple times.
+export const STATS_CACHE_VERSION = 10
+const MIN_MIGRATABLE_VERSION = 10
 const STATS_CACHE_FILENAME = 'stats-cache.json'
 
 /**

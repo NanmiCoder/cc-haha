@@ -809,4 +809,73 @@ describe('reduceTranscript activity usage', () => {
     expect(first.activity?.activeDurationMs).toBe(5 * 60 * 1000)
     expect(second.activity?.activeDurationMs).toBe(11 * 60 * 1000)
   })
+
+  it('emits keyed and unkeyed usageRecords across incremental reads including advisor iterations', () => {
+    const lines = assistantBlockLines({
+      messageId: 'msg_rec',
+      requestId: 'req_rec',
+      timestamp: '2026-01-01T10:00:00.000Z',
+      usage: {
+        ...STANDARD_USAGE,
+        iterations: [
+          {
+            type: 'advisor_message',
+            model: 'claude-opus-4-8',
+            input_tokens: 400,
+            output_tokens: 20,
+          },
+        ],
+      },
+      blocks: [
+        { type: 'text', text: 'first' },
+        { type: 'text', text: 'final' },
+      ],
+    })
+    lines[0]!.message.usage = { ...STANDARD_USAGE, output_tokens: 0 }
+    const unkeyed = {
+      type: 'assistant',
+      timestamp: '2026-01-01T10:05:00.000Z',
+      message: {
+        role: 'assistant',
+        model: 'claude-sonnet-5',
+        content: [{ type: 'text', text: 'anon' }],
+        usage: { input_tokens: 10, output_tokens: 5 },
+      },
+    }
+
+    const first = reduceTranscript(completeChunks([lines[0]!]), initialProjection())
+    const second = reduceTranscript(
+      completeChunks([lines[1]!, unkeyed], first.indexedBytes),
+      first,
+    )
+
+    expect(second.activity?.usageRecords).toEqual([
+      expect.objectContaining({
+        usageKey: 'msg_rec\0req_rec',
+        isKeyed: true,
+        date: '2026-01-01',
+        model: 'claude-opus-5',
+        inputTokens: 1000,
+        outputTokens: 200,
+        cacheReadInputTokens: 50_000,
+        cacheCreationInputTokens: 300,
+      }),
+      expect.objectContaining({
+        usageKey: 'msg_rec\0req_rec\0advisor:0',
+        isKeyed: true,
+        date: '2026-01-01',
+        model: 'claude-opus-4-8',
+        inputTokens: 400,
+        outputTokens: 20,
+      }),
+      expect.objectContaining({
+        usageKey: '2026-01-01\0claude-sonnet-5',
+        isKeyed: false,
+        date: '2026-01-01',
+        model: 'claude-sonnet-5',
+        inputTokens: 10,
+        outputTokens: 5,
+      }),
+    ])
+  })
 })

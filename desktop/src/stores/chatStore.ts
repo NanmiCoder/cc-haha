@@ -6,7 +6,7 @@ import { isSideChatSession } from '@/lib/sideChatSessions'
 import { CHAT_HISTORY_CACHE_BYTES, historyCacheBytes } from '../lib/chatHistoryCache'
 import { normalizeSessionReferences, splitSessionReferenceContext } from '@/lib/sessionReferences'
 import { create } from 'zustand'
-import { boundActivityText, CHAT_TERMINAL_ACTIVITY_MAX_PER_SESSION, CHAT_TERMINAL_ACTIVITY_MAX_TOTAL } from '../lib/chatHistoryBudget'
+import { boundActivityText, CHAT_TERMINAL_ACTIVITY_MAX_PER_SESSION, CHAT_TERMINAL_ACTIVITY_MAX_TOTAL, didBoundActivityEvict } from '../lib/chatHistoryBudget'
 import { wsManager } from '../api/websocket'
 import { sessionsApi, type SessionHistoryPage } from '../api/sessions'
 import { ApiError, ApiResponseParseError } from '../api/client'
@@ -286,6 +286,8 @@ export type PerSessionState = {
   streamingFallback?: StreamingFallbackState | null
   slashCommands: SlashCommandOption[]
   agentTaskNotifications: Record<string, AgentTaskNotification>
+  /** True once in-memory terminal-count bounding evicted at least one notification for this session. */
+  agentTaskNotificationsEvicted?: boolean
   backgroundAgentTasks?: Record<string, BackgroundAgentTask>
   stoppingBackgroundTaskIds?: Record<string, boolean>
   pendingBackgroundTaskStopFailures?: Record<string, string>
@@ -3574,9 +3576,19 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         const activityBudget = Math.floor(budget / 8)
         const tasks = boundActivityText(session.backgroundAgentTasks, activityBudget, terminalLimit)
         const notifications = boundActivityText(session.agentTaskNotifications, activityBudget, terminalLimit)!
-        if (tasks === session.backgroundAgentTasks && notifications === session.agentTaskNotifications) continue
+        const evicted = Boolean(session.agentTaskNotificationsEvicted || didBoundActivityEvict(notifications))
+        if (
+          tasks === session.backgroundAgentTasks &&
+          notifications === session.agentTaskNotifications &&
+          evicted === Boolean(session.agentTaskNotificationsEvicted)
+        ) continue
         if (sessions === patch.sessions) sessions = { ...sessions }
-        sessions[id] = { ...session, backgroundAgentTasks: tasks, agentTaskNotifications: notifications }
+        sessions[id] = {
+          ...session,
+          backgroundAgentTasks: tasks,
+          agentTaskNotifications: notifications,
+          ...(evicted ? { agentTaskNotificationsEvicted: true } : {}),
+        }
       }
       // Bound the aggregate across tabs. Evict oldest-inserted idle caches;
       // re-entry uses the ordinary cold history path on the existing
@@ -4795,6 +4807,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
                   discardBaselineMessages && historyComplete,
                 ),
                 agentTaskNotifications,
+                ...(discardBaselineMessages && historyComplete ? { agentTaskNotificationsEvicted: false } : {}),
                 backgroundAgentTasks,
                 tokenUsage: nextTokenUsage,
                 ...reconcilePendingBackgroundTaskStopFailures(
@@ -4884,6 +4897,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
                 discardBaselineMessages && historyComplete,
               ),
               agentTaskNotifications,
+              ...(discardBaselineMessages && historyComplete ? { agentTaskNotificationsEvicted: false } : {}),
               backgroundAgentTasks,
               tokenUsage: nextTokenUsage,
               ...reconcilePendingBackgroundTaskStopFailures(
@@ -7335,6 +7349,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             backgroundAgentTasks: {},
             stoppingBackgroundTaskIds: {},
             agentTaskNotifications: {},
+            agentTaskNotificationsEvicted: false,
             pendingBackgroundTaskStopFailures: {},
             stopAllSubagentsRequested: false,
             awaitingStopIdle: false,
@@ -8171,6 +8186,13 @@ function upsertBackgroundAgentTask(
     (existing.status !== 'running' && event.status === 'running') ||
     (existing.status !== 'running' && event.status !== 'running' && hasTerminalTaskPayloadChanged(existing, event))
   ))
+  const nextTruncatedFields: NonNullable<BackgroundAgentTask['truncatedFields']> = {}
+  for (const field of ['prompt', 'result', 'summary', 'description'] as const) {
+    const cameFromEvent = event[field] !== undefined
+    if (cameFromEvent ? event.truncatedFields?.[field] : existing?.truncatedFields?.[field]) {
+      nextTruncatedFields[field] = true
+    }
+  }
   return {
     ...next,
     [event.taskId]: {
@@ -8189,6 +8211,7 @@ function upsertBackgroundAgentTask(
       usage: event.usage ?? existing?.usage,
       startedAt: startsNewLifecycle ? now : existing?.startedAt ?? now,
       updatedAt: now,
+      ...(Object.keys(nextTruncatedFields).length > 0 ? { truncatedFields: nextTruncatedFields } : {}),
     },
   }
 }
@@ -8539,6 +8562,19 @@ function mergeAgentTaskNotificationRecords(
   backgroundTasks: Record<string, BackgroundAgentTask>,
 ): Record<string, AgentTaskNotification> {
   const merged = { ...restored, ...current }
+  for (const [toolUseId, existing] of Object.entries(current)) {
+    const restoredEntry = restored[toolUseId]
+    if (
+      existing.truncatedFields &&
+      restoredEntry &&
+      !restoredEntry.truncatedFields &&
+      restoredEntry.taskId === existing.taskId &&
+      restoredEntry.status === existing.status
+    ) {
+      const { truncatedFields: _dropped, ...base } = existing
+      merged[toolUseId] = { ...base, ...restoredEntry }
+    }
+  }
   const survivingWorkflowTaskByRunId = new Map<string, string>()
   for (const task of Object.values(backgroundTasks)) {
     if (task.workflowRunId) {
