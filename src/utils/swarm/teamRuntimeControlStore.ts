@@ -23,6 +23,10 @@ function requireTeam(name: string, identity: TeamRuntimeControlIdentity): TeamFi
   return team
 }
 
+function hasStartedTeamMembers(team: TeamFile): boolean {
+  return team.members.some(member => member.agentId !== team.leadAgentId)
+}
+
 function parseControl(raw: string, name: string, identity: TeamRuntimeControlIdentity): TeamRuntimeControlRecord {
   let parsed: ReturnType<typeof teamRuntimeControlRecordSchema.safeParse>
   try { parsed = teamRuntimeControlRecordSchema.safeParse(JSON.parse(raw)) }
@@ -77,9 +81,21 @@ export async function ensureTeamRuntimeControl(
   options: { approvedLaunch?: boolean; recoverOwner?: boolean } = {},
 ): Promise<TeamRuntimeControlRecord> {
   return withTaskListLifecycleLock(getCanonicalTeamTaskListId(name), async () => {
-    requireTeam(name, identity)
+    const team = requireTeam(name, identity)
     const current = await readTeamRuntimeControl(name, identity)
     if (current) {
+      if (options.approvedLaunch && !hasStartedTeamMembers(team)) {
+        if (current.ownerId === ownerId && current.status === 'running' && !options.recoverOwner) return current
+        const { pausedAt: _pausedAt, error: _error, memberErrors: _memberErrors, resume: _resume, ...rest } = current
+        return writeControl(name, {
+          ...rest,
+          ownerId,
+          status: 'running',
+          epoch: current.epoch + 1,
+          revision: current.revision + 1,
+          updatedAt: Date.now(),
+        })
+      }
       if (current.ownerId === ownerId && !options.recoverOwner) return current
       return writeControl(name, { ...current, ownerId, status: 'paused', epoch: current.epoch + 1, revision: current.revision + 1, pausedAt: Date.now(), updatedAt: Date.now(), error: undefined, memberErrors: undefined })
     }
@@ -94,6 +110,30 @@ export async function ensureTeamRuntimeControl(
     }
     const now = Date.now()
     return writeControl(name, { schemaVersion: 1, teamName: name, ...identity, ownerId, revision: 1, epoch: options.approvedLaunch ? 0 : 1, status: options.approvedLaunch ? 'running' : 'paused', updatedAt: now, ...(options.approvedLaunch ? {} : { pausedAt: now }) })
+  })
+}
+
+/**
+ * Remove a runtime-control sidecar left behind by an approved launch that
+ * failed or lost its owner before any member joined the team. Teams with
+ * started members keep their durable control state untouched.
+ */
+export async function deleteTeamRuntimeControlIfUnstarted(
+  name: string,
+  identity: TeamRuntimeControlIdentity,
+): Promise<boolean> {
+  return withTaskListLifecycleLock(getCanonicalTeamTaskListId(name), async () => {
+    const team = requireTeam(name, identity)
+    if (hasStartedTeamMembers(team)) return false
+    const current = await readTeamRuntimeControl(name, identity)
+    if (!current) return false
+    try {
+      await unlink(controlPath(name))
+      return true
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
+      throw error
+    }
   })
 }
 
