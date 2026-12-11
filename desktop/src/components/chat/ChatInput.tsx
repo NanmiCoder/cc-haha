@@ -2618,7 +2618,23 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
               onLaunchReadyChange={setLaunchReady}
               disabled={isActive || launchTransitioning}
               placement={useCompactControls ? 'outside' : 'toolbar'}
+              onRequestComposerFocus={() => {
+                // Focusing the composer is what returns the user to this
+                // panel, so treat it as programmatic: otherwise the panel's
+                // focus capture re-reads the repo and can overwrite a branch
+                // that was just created.
+                programmaticFocusRef.current = true
+                try {
+                  // The launch flow ends with the keyboard ready to type, so
+                  // the caret goes after the existing draft, not where it
+                  // was last left.
+                  composerRef.current?.focusAtEnd()
+                } finally {
+                  programmaticFocusRef.current = false
+                }
+              }}
             />
+
           </div>
         )}
 

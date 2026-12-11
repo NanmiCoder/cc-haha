@@ -2182,6 +2182,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
               disabled={isSubmitting}
               visible={visible}
               placement="toolbar"
+              onRequestComposerFocus={() => composerRef.current?.focusAtEnd()}
             />
             {engineSwitcher}
           </div>
@@ -2212,6 +2213,9 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
               onLaunchReadyChange={setRepositoryLaunchReady}
               disabled={isSubmitting}
               visible={visible}
+              // No composer focus on the touch layout: completing a choice
+              // would otherwise pop the soft keyboard over the sheet as it
+              // closes.
             />
             {engineSwitcher}
           </div>

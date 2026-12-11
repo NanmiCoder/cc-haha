@@ -252,6 +252,7 @@ export function AskUserQuestion({
   const t = useTranslation()
   const textareaId = useId()
   const questions = useMemo(() => parseInput(input), [input])
+  const optionRefs = useRef<(HTMLButtonElement | null)[]>([])
   const inputObject = isRecord(input) ? input : {}
   const subagentName = pendingRequest?.subagentName
     ?? (typeof inputObject.subagentName === 'string' && inputObject.subagentName.trim()
@@ -280,7 +281,6 @@ export function AskUserQuestion({
   const composingRef = useRef(false)
   const activitySentForRequest = useRef<string | null>(null)
   const cardRef = useRef<HTMLDivElement>(null)
-  const firstOptionRef = useRef<HTMLButtonElement>(null)
   const imageInputRef = useRef<HTMLInputElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const focusAfterTabChangeRef = useRef<TabChangeFocusTarget>(null)
@@ -314,7 +314,7 @@ export function AskUserQuestion({
       return
     }
     if (focusTarget === 'answer') {
-      ;(firstOptionRef.current ?? textareaRef.current)?.focus()
+      ;(optionRefs.current[0] ?? textareaRef.current)?.focus()
       return
     }
     cardRef.current?.focus({ preventScroll: true })
@@ -758,6 +758,36 @@ export function AskUserQuestion({
     })
   }
 
+  /**
+   * Arrow keys walk the options in order and step into the free-text field
+   * after the last one; from the field's first line, ArrowUp steps back out.
+   * Multiline editing keeps the caret: the field only yields at its top edge.
+   *
+   * The visible option count comes from the question, not from `optionRefs`:
+   * the refs are keyed by position and keep slots from a previously shown
+   * question with more options, so their length is not the current card count.
+   */
+  const optionCount = activeQuestion?.options?.length ?? 0
+  const handleOptionKeyDown = (index: number, event: React.KeyboardEvent<HTMLButtonElement>) => {
+    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
+    event.preventDefault()
+    if (event.key === 'ArrowDown') {
+      if (index === optionCount - 1) textareaRef.current?.focus()
+      else optionRefs.current[index + 1]?.focus()
+      return
+    }
+    optionRefs.current[Math.max(0, index - 1)]?.focus()
+  }
+
+  const handleFreeTextKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.key !== 'ArrowUp') return
+    const textarea = event.currentTarget
+    if (textarea.selectionStart !== 0 && textarea.value.slice(0, textarea.selectionStart).includes('\n')) return
+    if (optionCount === 0) return
+    event.preventDefault()
+    optionRefs.current[optionCount - 1]?.focus()
+  }
+
   const collectAttachmentRefs = (): AttachmentRef[] =>
     canAttachImages ? allLocalImages.map(toAttachmentRef) : []
 
@@ -1099,9 +1129,10 @@ export function AskUserQuestion({
                 return (
                   <button
                     key={optIndex}
-                    ref={optIndex === 0 ? firstOptionRef : undefined}
+                    ref={(el) => { optionRefs.current[optIndex] = el }}
                     type="button"
                     onClick={() => handleSelect(safeActiveTab, opt.label, optIndex)}
+                    onKeyDown={(event) => handleOptionKeyDown(optIndex, event)}
                     disabled={submitted || readOnly}
                     aria-pressed={isSelected}
                     className={`flex w-full cursor-pointer items-start gap-2.5 rounded-[var(--radius-card-inner)] px-3 py-2.5 text-left transition-[background-color,box-shadow] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] disabled:cursor-default ${
@@ -1197,6 +1228,12 @@ export function AskUserQuestion({
                   onPaste={(e) => handlePaste(safeActiveTab, e)}
                   onCompositionStart={() => { composingRef.current = true }}
                   onCompositionEnd={() => { composingRef.current = false }}
+                  onKeyDown={(e) => {
+                    if (composingRef.current || e.nativeEvent.isComposing || e.keyCode === 229) return
+                    // Ctrl/Cmd+Enter submit and the question shortcuts bubble
+                    // to the card handler; only the arrow bridge is local.
+                    handleFreeTextKeyDown(e)
+                  }}
                   placeholder={t('question.typePlaceholder')}
                   rows={3}
                   wrap="soft"
