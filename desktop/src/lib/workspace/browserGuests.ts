@@ -31,6 +31,7 @@ type GuestRecord = {
   webview: WebviewElement
   overlayHost: HTMLDivElement
   webContentsId: number | null
+  mounted: boolean
   attach: Promise<number> | null
   registration: Promise<void> | null
   registered: boolean
@@ -91,7 +92,10 @@ export function ensureWorkspaceBrowserGuest(
   register: (webContentsId: number) => Promise<void>,
 ): Promise<void> {
   let record = guests.get(tabId)
-  if (record && !record.slot.isConnected) {
+  // Only treat a disconnected slot as an orphan from an unmounted layer once it
+  // has actually been mounted; an in-flight guest waiting on `waitForLayer()`
+  // is not yet connected and must be reused.
+  if (record && record.mounted && !record.slot.isConnected) {
     forget(record)
     record = undefined
   }
@@ -280,6 +284,7 @@ function createGuest(tabId: string): GuestRecord {
     webview,
     overlayHost,
     webContentsId: null,
+    mounted: false,
     attach: null,
     registration: null,
     registered: false,
@@ -298,33 +303,43 @@ function notifyOverlayHost(tabId: string, host: HTMLDivElement | null): void {
 function attachGuest(record: GuestRecord): Promise<number> {
   if (record.webContentsId !== null) return Promise.resolve(record.webContentsId)
   if (record.attach) return record.attach
-  record.attach = waitForLayer().then(target => new Promise<number>((resolve, reject) => {
+  const mount = (target: HTMLElement): Promise<number> => {
     if (guests.get(record.tabId) !== record) {
-      reject(new Error('Browser page was closed before it attached'))
-      return
+      return Promise.reject(new Error('Browser page was closed before it attached'))
     }
-    const timer = setTimeout(() => {
-      record.webview.removeEventListener('dom-ready', onReady)
-      reject(new Error('Browser page failed to attach'))
-    }, ATTACH_TIMEOUT_MS)
-    // Only now is a guest id readable; `did-attach` fires too early for it.
-    // `dom-ready` repeats on every navigation, so take the first one only.
-    function onReady() {
-      clearTimeout(timer)
-      record.webview.removeEventListener('dom-ready', onReady)
-      try {
-        const id = record.webview.getWebContentsId()
-        record.webContentsId = id
-        resolve(id)
-      } catch (error) {
-        reject(error instanceof Error ? error : new Error(String(error)))
+    if (target !== layer) {
+      return waitForLayer().then(mount)
+    }
+    return new Promise<number>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        record.webview.removeEventListener('dom-ready', onReady)
+        reject(new Error('Browser page failed to attach'))
+      }, ATTACH_TIMEOUT_MS)
+      // Only now is a guest id readable; `did-attach` fires too early for it.
+      // `dom-ready` repeats on every navigation, so take the first one only.
+      function onReady() {
+        clearTimeout(timer)
+        record.webview.removeEventListener('dom-ready', onReady)
+        if (guests.get(record.tabId) !== record) {
+          reject(new Error('Browser page was closed before it attached'))
+          return
+        }
+        try {
+          const id = record.webview.getWebContentsId()
+          record.webContentsId = id
+          resolve(id)
+        } catch (error) {
+          reject(error instanceof Error ? error : new Error(String(error)))
+        }
       }
-    }
-    record.webview.addEventListener('dom-ready', onReady)
-    target.appendChild(record.slot)
-    notifyOverlayHost(record.tabId, record.overlayHost)
-    applyPlacement(record.tabId)
-  }))
+      record.webview.addEventListener('dom-ready', onReady)
+      target.appendChild(record.slot)
+      record.mounted = true
+      notifyOverlayHost(record.tabId, record.overlayHost)
+      applyPlacement(record.tabId)
+    })
+  }
+  record.attach = waitForLayer().then(mount)
   return record.attach
 }
 
