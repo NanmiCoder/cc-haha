@@ -147,6 +147,7 @@ const DROPDOWN_GAP = 8
 const VIEWPORT_MARGIN = 16
 const DROPDOWN_MAX_HEIGHT = 420
 const DROPDOWN_MIN_HEIGHT = 180
+const PROVIDER_RETRY_DELAYS_MS = [1_000, 2_000, 4_000]
 function officialChoices(
   providerId: string | null,
   models: ModelInfo[],
@@ -497,6 +498,10 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
   const [searchQuery, setSearchQuery] = useState('')
   const [activeModelKey, setActiveModelKey] = useState<string | null>(null)
   const [dropdownPosition, setDropdownPosition] = useState<DropdownPosition | null>(null)
+  const [providerRetryTick, setProviderRetryTick] = useState(0)
+  const [providerRetryScheduled, setProviderRetryScheduled] = useState(false)
+  const [providerLoadError, setProviderLoadError] = useState(false)
+  const [oauthStatusCheckSettled, setOauthStatusCheckSettled] = useState(false)
   const ref = useRef<HTMLDivElement>(null)
   const triggerButtonRef = useRef<HTMLButtonElement>(null)
   const searchInputRef = useRef<HTMLInputElement>(null)
@@ -505,8 +510,13 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
   const dropdownRef = useRef<HTMLDivElement>(null)
   const selectionFrameRef = useRef<number | null>(null)
   const modelListId = useId()
+  const mountedRef = useRef(true)
   const requestedProvidersRef = useRef(false)
+  const inFlightProvidersRef = useRef<Promise<void> | null>(null)
+  const providerRetryAttemptRef = useRef(0)
+  const providerRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const requestedOAuthStatusRef = useRef(false)
+  const inFlightOAuthCheckRef = useRef<Promise<void> | null>(null)
   const requestedOfficialCatalogsRef = useRef<Set<string>>(new Set())
   const lastOrchestratorModelIdRef = useRef<string | null>(null)
 
@@ -532,34 +542,108 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
   const canEditRuntimeEffort = runtimeKey !== undefined || effortEditable
 
   useEffect(() => {
-    if (
-      runtimeChoices !== undefined ||
-      !isRuntimeScoped ||
-      hasLoadedProviders ||
-      providersLoading ||
-      requestedProvidersRef.current
-    ) return
-    requestedProvidersRef.current = true
-    void fetchProviders()
-  }, [fetchProviders, hasLoadedProviders, isRuntimeScoped, providersLoading, runtimeChoices])
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      if (providerRetryTimerRef.current !== null) {
+        clearTimeout(providerRetryTimerRef.current)
+        providerRetryTimerRef.current = null
+      }
+    }
+  }, [])
 
-  useEffect(() => {
-    if (runtimeChoices !== undefined || savedProvidersOnly || !isRuntimeScoped || !open || requestedOAuthStatusRef.current) return
+  const fetchAllOAuthStatuses = useCallback((): Promise<void> => {
+    if (inFlightOAuthCheckRef.current) return inFlightOAuthCheckRef.current
     requestedOAuthStatusRef.current = true
-    void fetchClaudeOAuthStatus()
-    void fetchOpenAIOAuthStatus()
-    void fetchGrokOAuthStatus()
-    void fetchDeepSeekOAuthStatus()
+    const request = Promise.allSettled([
+      fetchClaudeOAuthStatus(),
+      fetchOpenAIOAuthStatus(),
+      fetchGrokOAuthStatus(),
+      fetchDeepSeekOAuthStatus(),
+    ]).then(() => {
+      if (inFlightOAuthCheckRef.current === request) {
+        inFlightOAuthCheckRef.current = null
+      }
+      if (mountedRef.current) {
+        setOauthStatusCheckSettled(true)
+      }
+    })
+    inFlightOAuthCheckRef.current = request
+    return request
   }, [
     fetchClaudeOAuthStatus,
     fetchDeepSeekOAuthStatus,
     fetchGrokOAuthStatus,
     fetchOpenAIOAuthStatus,
-    isRuntimeScoped,
-    runtimeChoices,
-    savedProvidersOnly,
-    open,
   ])
+
+  useEffect(() => {
+    if (hasLoadedProviders) {
+      providerRetryAttemptRef.current = 0
+      setProviderRetryScheduled(false)
+      setProviderLoadError(false)
+      if (providerRetryTimerRef.current !== null) {
+        clearTimeout(providerRetryTimerRef.current)
+        providerRetryTimerRef.current = null
+      }
+      return
+    }
+    if (
+      runtimeChoices !== undefined ||
+      !isRuntimeScoped ||
+      providersLoading ||
+      requestedProvidersRef.current ||
+      providerRetryTimerRef.current !== null ||
+      providerRetryAttemptRef.current > PROVIDER_RETRY_DELAYS_MS.length
+    ) return
+
+    requestedProvidersRef.current = true
+    setProviderRetryScheduled(false)
+    setProviderLoadError(false)
+    let rawRequest: Promise<void>
+    try {
+      rawRequest = Promise.resolve(fetchProviders())
+    } catch (error) {
+      rawRequest = Promise.reject(error)
+    }
+    let threw = false
+    const trackedRequest = rawRequest
+      .catch(() => {
+        threw = true
+      })
+      .finally(() => {
+        if (inFlightProvidersRef.current === trackedRequest) {
+          inFlightProvidersRef.current = null
+        }
+      })
+    inFlightProvidersRef.current = trackedRequest
+
+    void trackedRequest.then(() => {
+      if (!mountedRef.current) return
+      const latest = useProviderStore.getState()
+      if (latest.hasLoadedProviders) {
+        providerRetryAttemptRef.current = 0
+        setProviderLoadError(false)
+        return
+      }
+      const failed = threw || latest.error !== null
+      if (!failed) return
+
+      requestedProvidersRef.current = false
+      setProviderLoadError(true)
+      const delayMs = PROVIDER_RETRY_DELAYS_MS[providerRetryAttemptRef.current]
+      providerRetryAttemptRef.current += 1
+      if (delayMs === undefined) return
+
+      setProviderRetryScheduled(true)
+      providerRetryTimerRef.current = setTimeout(() => {
+        providerRetryTimerRef.current = null
+        if (!mountedRef.current) return
+        setProviderRetryScheduled(false)
+        setProviderRetryTick((tick) => tick + 1)
+      }, delayMs)
+    })
+  }, [fetchProviders, hasLoadedProviders, isRuntimeScoped, providerRetryTick, providersLoading, runtimeChoices])
 
   useEffect(() => {
     if (!open) {
@@ -1030,12 +1114,76 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
   )
   const showSecondaryPill = showEffortPill || showOrchestratorPresetPill
 
-  const needsProviderConfiguration = isRuntimeScoped && !activeRuntimeSelection && providerChoices.length === 0
+  const allOAuthStatusesKnown =
+    savedProvidersOnly ||
+    (
+      claudeOAuthStatus !== null &&
+      openAIOAuthStatus !== null &&
+      grokOAuthStatus !== null &&
+      deepSeekOAuthStatus !== null
+    )
+  const shouldFetchOAuthForColdStart = Boolean(
+    hasLoadedProviders &&
+    !providersLoading &&
+    providers.length === 0 &&
+    !activeRuntimeSelection &&
+    !isAntigravityLocked &&
+    !allOAuthStatusesKnown,
+  )
+
+  useEffect(() => {
+    if (
+      runtimeChoices !== undefined ||
+      savedProvidersOnly ||
+      !isRuntimeScoped ||
+      requestedOAuthStatusRef.current
+    ) return
+    if (!open && !shouldFetchOAuthForColdStart) return
+    void fetchAllOAuthStatuses()
+  }, [
+    fetchAllOAuthStatuses,
+    isRuntimeScoped,
+    open,
+    runtimeChoices,
+    savedProvidersOnly,
+    shouldFetchOAuthForColdStart,
+  ])
+
+  const oauthCheckReady = allOAuthStatusesKnown || oauthStatusCheckSettled
+  const providerChecksComplete =
+    runtimeChoices !== undefined ||
+    (hasLoadedProviders && !providersLoading && oauthCheckReady)
+  const isCheckingProviders =
+    isRuntimeScoped &&
+    runtimeChoices === undefined &&
+    !activeRuntimeSelection &&
+    (
+      providersLoading ||
+      providerRetryScheduled ||
+      (!hasLoadedProviders && !providerLoadError) ||
+      (
+        hasLoadedProviders &&
+        providerChoices.length === 0 &&
+        !isAntigravityLocked &&
+        !oauthCheckReady
+      )
+    )
+  const needsProviderConfiguration =
+    isRuntimeScoped &&
+    !activeRuntimeSelection &&
+    providerChoices.length === 0 &&
+    providerChecksComplete
   const buttonModelLabel = isRuntimeScoped
     ? showOrchestratorPresetPill
       ? t('model.antigravityOrchestrator')
       : selectedRuntimeModel?.name
-        ?? (needsProviderConfiguration ? t('model.configureProvider') : t('model.selectModel'))
+        ?? (
+          isCheckingProviders
+            ? t('common.loading')
+            : needsProviderConfiguration
+              ? t('model.configureProvider')
+              : t('model.selectModel')
+        )
     : selectedModel?.name ?? t('model.selectModel')
   const buttonProviderLabel = isRuntimeScoped
     ? selectedProviderChoice?.providerName ?? null
@@ -1074,8 +1222,19 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     }
     openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
     setEffortOpen(false)
-    if (isAntigravityLocked || shouldIncludeAntigravity) {
-      const currentAntigravity = useProviderStore.getState().antigravity
+
+    const isAntigravityAvailableForSelector = (
+      state: ReturnType<typeof useProviderStore.getState>,
+    ) => Boolean(
+      (isAntigravityLocked || (includeAntigravity && !savedProvidersOnly)) &&
+      state.antigravity &&
+      state.antigravity.status !== 'not_installed' &&
+      state.antigravityEnabled,
+    )
+    const triggerAntigravityDiscoveryIfNeeded = (
+      state: ReturnType<typeof useProviderStore.getState>,
+    ) => {
+      const currentAntigravity = state.antigravity
       const needsDiscovery =
         !currentAntigravity ||
         currentAntigravity.status === 'unchecked' ||
@@ -1084,6 +1243,10 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
       if (needsDiscovery) {
         void discoverAntigravity().catch(() => {})
       }
+    }
+
+    if (isAntigravityLocked || shouldIncludeAntigravity) {
+      triggerAntigravityDiscoveryIfNeeded(useProviderStore.getState())
       if (isAntigravityLocked) {
         setOpen(true)
         return
@@ -1113,32 +1276,75 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
       setOpen(true)
       return
     }
-    if (statuses.some((status) => status?.loggedIn === true)) {
+    if (isAntigravityAvailableForSelector(providerState)) {
+      triggerAntigravityDiscoveryIfNeeded(providerState)
       setOpen(true)
       return
     }
-    if (providerState.hasLoadedProviders && statuses.every((status) => status !== null)) {
-      navigateToProviderSettings()
-      return
-    }
-
-    void (async () => {
-      const latestProviderState = useProviderStore.getState()
-      if (!latestProviderState.hasLoadedProviders) {
-        await latestProviderState.fetchProviders()
+    if (savedProvidersOnly) {
+      if (providerState.hasLoadedProviders) {
+        navigateToProviderSettings()
+        return
       }
-      if (useProviderStore.getState().providers.length > 0) {
+    } else {
+      if (statuses.some((status) => status?.loggedIn === true)) {
         setOpen(true)
         return
       }
+      if (providerState.hasLoadedProviders && statuses.every((status) => status !== null)) {
+        navigateToProviderSettings()
+        return
+      }
+    }
 
-      requestedOAuthStatusRef.current = true
-      await Promise.all([
-        fetchClaudeOAuthStatus(),
-        fetchOpenAIOAuthStatus(),
-        fetchGrokOAuthStatus(),
-        fetchDeepSeekOAuthStatus(),
-      ])
+    void (async () => {
+      if (providerRetryTimerRef.current !== null) {
+        clearTimeout(providerRetryTimerRef.current)
+        providerRetryTimerRef.current = null
+        setProviderRetryScheduled(false)
+      }
+      const latestProviderState = useProviderStore.getState()
+      if (!latestProviderState.hasLoadedProviders) {
+        if (inFlightProvidersRef.current) {
+          await inFlightProvidersRef.current
+        } else {
+          try {
+            await latestProviderState.fetchProviders()
+          } catch {
+            // Fall through and inspect refreshed provider/OAuth state below.
+          }
+        }
+      }
+      if (!mountedRef.current) return
+      const refreshedProviderState = useProviderStore.getState()
+      if (refreshedProviderState.providers.length > 0) {
+        setOpen(true)
+        return
+      }
+      if (isAntigravityAvailableForSelector(refreshedProviderState)) {
+        triggerAntigravityDiscoveryIfNeeded(refreshedProviderState)
+        setOpen(true)
+        return
+      }
+      if (savedProvidersOnly) {
+        navigateToProviderSettings()
+        return
+      }
+
+      const currentStatuses = [
+        useHahaOAuthStore.getState().status,
+        useHahaOpenAIOAuthStore.getState().status,
+        useHahaGrokOAuthStore.getState().status,
+        useHahaDeepSeekOAuthStore.getState().status,
+      ]
+      if (currentStatuses.some((status) => status?.loggedIn === true)) {
+        setOpen(true)
+        return
+      }
+      if (currentStatuses.some((status) => status === null)) {
+        await fetchAllOAuthStatuses()
+      }
+      if (!mountedRef.current) return
       const hasOfficialLogin = [
         useHahaOAuthStore.getState().status,
         useHahaOpenAIOAuthStore.getState().status,
@@ -1154,16 +1360,15 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
   }, [
     disabled,
     discoverAntigravity,
-    fetchClaudeOAuthStatus,
-    fetchDeepSeekOAuthStatus,
-    fetchGrokOAuthStatus,
-    fetchOpenAIOAuthStatus,
+    fetchAllOAuthStatuses,
+    includeAntigravity,
     isAntigravityLocked,
     shouldIncludeAntigravity,
     isRuntimeScoped,
     navigateToProviderSettings,
     providerChoices.length,
     runtimeChoices,
+    savedProvidersOnly,
   ])
 
   useImperativeHandle(selectorRef, () => ({
@@ -1712,6 +1917,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
             openSelector()
           }}
           disabled={disabled}
+          aria-busy={isCheckingProviders || undefined}
           aria-label={ariaLabel ?? (buttonProviderLabel ? `${buttonModelLabel}, ${buttonProviderLabel}` : buttonModelLabel)}
           title={buttonProviderLabel ? `${buttonProviderLabel} · ${buttonModelLabel}` : buttonModelLabel}
           // `focus-visible:rounded-*` restores the other pair of corners while
@@ -1724,7 +1930,12 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
               : `rounded-l-[var(--radius-control)] focus-visible:rounded-[var(--radius-control)] pl-2 hover:bg-[var(--color-surface-hover)] ${open ? 'bg-[var(--color-surface-hover)]' : ''} ${fluid ? 'flex-1' : ''} ${compact ? 'max-w-[112px]' : 'max-w-[220px]'} ${showSecondaryPill ? 'pr-1.5' : 'rounded-r-[var(--radius-control)] pr-1.5'}`
           }`}
         >
-          {!needsProviderConfiguration && (selectedRuntimeModel?.id || selectedModel?.id) && (
+          {isCheckingProviders ? (
+            <Spinner
+              size={appearance === 'field' ? 14 : 12}
+              className="text-[var(--color-text-tertiary)]"
+            />
+          ) : !needsProviderConfiguration && (isRuntimeScoped ? selectedRuntimeModel?.id : selectedModel?.id) && (
             isSelectedAntigravityOrchestrator ? (
               <Network
                 aria-hidden="true"
@@ -1743,7 +1954,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
               />
             )
           )}
-          <span className={`${appearance === 'field' ? 'text-[13px]' : 'text-xs'} min-w-0 flex-1 truncate text-[var(--color-text-primary)]`}>
+          <span className={`${appearance === 'field' ? 'text-[13px]' : 'text-xs'} min-w-0 flex-1 truncate ${isCheckingProviders ? 'text-[var(--color-text-tertiary)]' : 'text-[var(--color-text-primary)]'}`}>
             {buttonModelLabel}
           </span>
           {(appearance === 'field' || !canEditRuntimeEffort) && !compact && buttonProviderLabel && (
