@@ -201,6 +201,7 @@ export const en = {
   "teamPlan.save": "Save draft",
   "teamPlan.return": "Request revision",
   "teamPlan.cancel": "Cancel team",
+  "teamPlan.discardDraft": "Discard draft",
   "teamPlan.end": "End team",
   "teamPlan.approve": "Approve and launch",
   "teamPlan.retry": "Review again",

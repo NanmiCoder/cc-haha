@@ -3,7 +3,7 @@ import { ApiError } from '../middleware/errorHandler.js'
 import { sessionService } from './sessionService.js'
 import { z } from 'zod/v4'
 import { teamPlanRuntimeSchema, type TeamPlanAction, type TeamPlanIdentity, type TeamPlanRecord } from '../../shared/teamPlan.js'
-import { approveTeamPlan, findTeamPlanForSession, mutateTeamPlan, readTeamPlan, replaceTeamPlan, TeamPlanError } from '../../utils/swarm/teamPlanStore.js'
+import { approveTeamPlan, cancelTeamPlan, findTeamPlanForSession, mutateTeamPlan, readTeamPlan, replaceTeamPlan, TeamPlanError } from '../../utils/swarm/teamPlanStore.js'
 import { resolvePresetProviderRuntime } from '../../utils/swarm/teamPlanPresetRuntime.js'
 
 const identitySchema = z.object({
@@ -185,17 +185,25 @@ export class TeamPlanService {
       })
       return plan
     }
+    if (kind === 'cancel') {
+      const { plan, cancelledPlan, restoredParent } = await cancelTeamPlan(teamName, action, action.feedback)
+      let notice: TeamPlanLeaderNotice = 'cancelled'
+      await this.runtime.stop(cancelledPlan.planId)
+      if (!restoredParent && await this.runtime.end?.(cancelledPlan, { unlessStarted: true })) notice = 'removed'
+      try {
+        await this.runtime.notifyLeader?.(cancelledPlan, notice)
+      } catch (error) {
+        if (notice === 'removed' || restoredParent) return plan
+        return mutateTeamPlan(teamName, { ...plan, expectedRevision: plan.revision }, current => ({ ...current, controlDeliveryError: error instanceof Error ? error.message : String(error) }))
+      }
+      return plan
+    }
     const plan = await mutateTeamPlan(teamName, action, current => {
       if (kind === 'return' && current.state !== 'draft' && current.state !== 'review_pending') throw new TeamPlanError('Only a pending plan can return to planning')
-      if (kind === 'cancel' && current.state === 'running') throw new TeamPlanError('Use the running team stop control')
       if (kind === 'end' && current.state !== 'interrupted') throw new TeamPlanError('Only an interrupted team can be ended')
       return { ...current, state: kind === 'return' ? 'draft' : 'cancelled', feedback: action.feedback }
     })
     let notice: TeamPlanLeaderNotice = kind === 'return' ? 'returned' : 'cancelled'
-    if (kind === 'cancel') {
-      await this.runtime.stop(plan.planId)
-      if (await this.runtime.end?.(plan, { unlessStarted: true })) notice = 'removed'
-    }
     if (kind === 'end') {
       await this.runtime.end?.(plan)
       notice = 'ended'
@@ -206,7 +214,7 @@ export class TeamPlanService {
       // The control transition already committed. Preserve the delivery failure
       // on the durable draft instead of inviting a duplicate control action; a
       // removed team has no record left to keep it on.
-      if (notice === 'removed' || notice === 'ended') return plan
+      if (notice === 'ended') return plan
       return mutateTeamPlan(teamName, { ...plan, expectedRevision: plan.revision }, current => ({ ...current, controlDeliveryError: error instanceof Error ? error.message : String(error) }))
     }
     return plan

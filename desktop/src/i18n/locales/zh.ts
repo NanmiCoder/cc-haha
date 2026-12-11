@@ -203,6 +203,7 @@ export const zh: Record<TranslationKey, string> = {
   "teamPlan.save": "保存草稿",
   "teamPlan.return": "退回调整",
   "teamPlan.cancel": "取消团队",
+  "teamPlan.discardDraft": "放弃草稿",
   "teamPlan.end": "结束团队",
   "teamPlan.approve": "确认并启动",
   "teamPlan.retry": "重新审阅",

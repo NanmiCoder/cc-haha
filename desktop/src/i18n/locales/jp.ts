@@ -203,6 +203,7 @@ export const jp: Record<TranslationKey, string> = {
   "teamPlan.save": "下書きを保存",
   "teamPlan.return": "修正を依頼",
   "teamPlan.cancel": "チームをキャンセル",
+  "teamPlan.discardDraft": "下書きを破棄",
   "teamPlan.end": "チームを終了",
   "teamPlan.approve": "承認して開始",
   "teamPlan.retry": "再確認",

@@ -203,6 +203,7 @@ export const kr: Record<TranslationKey, string> = {
   "teamPlan.save": "초안 저장",
   "teamPlan.return": "수정 요청",
   "teamPlan.cancel": "팀 취소",
+  "teamPlan.discardDraft": "초안 폐기",
   "teamPlan.end": "팀 종료",
   "teamPlan.approve": "승인 및 시작",
   "teamPlan.retry": "다시 검토",

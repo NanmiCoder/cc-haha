@@ -141,15 +141,16 @@ export function AgentTeamsPlanCard({ sessionId }: { sessionId: string }) {
   }, [refresh, sessionId])
 
   const approved = plan?.state === 'launching' || plan?.state === 'running'
+  const dismissed = plan?.state === 'cancelled'
   useEffect(() => {
-    if (approved) setOpen(false)
-  }, [approved])
+    if (approved || dismissed) setOpen(false)
+  }, [approved, dismissed])
 
   // Keep polling for failed launches and subsequent reviews, but release the
   // composer once approval has handed control to the running team, or once the
-  // user cancelled a team's plan: nothing is left on it to decide. A cancelled
-  // addition to a running team keeps the card for that team's Stop.
-  if (!plan || approved || (plan.state === 'cancelled' && !plan.parentPlanId)) return null
+  // plan (including an incremental child plan) has been cancelled: running
+  // teams have dedicated pause/resume controls in the workbench.
+  if (!plan || approved || dismissed) return null
   const leaderRuntime = currentLeaderSelection ? runtimeFor(currentLeaderSelection) : plan.leaderRuntime
   const agents = Object.entries(plan.agentCatalog ?? {}).map(([agentType, definition]) => ({ agentType, ...definition }))
   const draft = entry.draft
@@ -160,7 +161,7 @@ export function AgentTeamsPlanCard({ sessionId }: { sessionId: string }) {
   const hasUnassignedTasks = tasks.some(task => !members.some(member => member.id === task.ownerId))
   const invalidNames = members.filter(member => !isValidTeamMemberName(member.name)).map(member => member.name)
   const presetChanged = members.some(member => plan.members.find(previous => previous.id === member.id)?.agentType !== member.agentType)
-  const canStop = Boolean(plan.parentPlanId)
+  const canStop = Boolean(plan.parentPlanId) && plan.state !== 'draft' && plan.state !== 'cancelled'
   const editable = plan.state === 'review_pending' && !entry.busy && !entry.conflict
   const runtimeName = (runtime: TeamPlanRuntime) => {
     const provider = runtime.providerId === CLAUDE_OFFICIAL_PROVIDER_ID
@@ -233,6 +234,9 @@ export function AgentTeamsPlanCard({ sessionId }: { sessionId: string }) {
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <Button variant="ghost" disabled={entry.busy} onClick={() => setOpen(false)}>{t('teamPlan.close')}</Button>
+            {plan.state === 'draft' && (
+              <Button data-testid="team-plan-cancel-draft" variant="ghost" disabled={entry.busy || entry.conflict} onClick={() => void act(sessionId, 'cancel')}>{plan.parentPlanId ? t('teamPlan.discardDraft') : t('teamPlan.cancel')}</Button>
+            )}
             {plan.state === 'review_pending' && <>
               <Button variant="ghost" disabled={!editable} onClick={() => void act(sessionId, 'cancel')}>{t('teamPlan.cancel')}</Button>
               <Button data-testid="team-plan-approve" disabled={!editable || presetChanged || hasUnassignedTasks || invalidNames.length > 0} loading={entry.busy} onClick={() => void act(sessionId, 'approve')}>{t('teamPlan.approve')}</Button>
