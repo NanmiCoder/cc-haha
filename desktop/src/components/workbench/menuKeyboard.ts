@@ -10,8 +10,8 @@ import { useCallback, useEffect, type KeyboardEvent, type RefObject } from 'reac
  *
  * The items are queried from the DOM rather than passed in, because one of the
  * three fills its menu from a component this directory does not own. Anything
- * carrying `role="menuitem"` participates, which is also what assistive tech
- * walks.
+ * carrying `role="menuitem"` or `role="menuitemradio"` participates, which is
+ * also what assistive tech walks.
  */
 export type MenuKeyboardOptions = {
   open: boolean
@@ -23,9 +23,9 @@ export type MenuKeyboardOptions = {
   loop?: boolean
 }
 
-function menuItemsOf(menu: HTMLElement | null): HTMLElement[] {
+export function menuItemsOf(menu: HTMLElement | null): HTMLElement[] {
   if (!menu) return []
-  return Array.from(menu.querySelectorAll<HTMLElement>('[role="menuitem"]'))
+  return Array.from(menu.querySelectorAll<HTMLElement>('[role="menuitem"], [role="menuitemradio"]'))
     .filter((item) => !item.hasAttribute('disabled') && item.getAttribute('aria-disabled') !== 'true')
 }
 
