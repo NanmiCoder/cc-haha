@@ -218,10 +218,18 @@ async function handleMemoryFile(req: Request, url: URL): Promise<Response> {
   if (req.method === 'GET') {
     const projectId = requireProjectId(url)
     const relativePath = requireMemoryPath(url.searchParams.get('path'))
-    const fullPath = await resolveMemoryFilePath(projectId, relativePath, {
+    const { fullPath } = await resolveMemoryFilePath(projectId, relativePath, {
       mustExist: true,
     })
-    const fileHandle = await fs.open(fullPath, 'r')
+    let fileHandle: fs.FileHandle
+    try {
+      fileHandle = await fs.open(fullPath, 'r')
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        throw ApiError.notFound(`Memory file not found: ${relativePath}`)
+      }
+      throw error
+    }
     try {
       const before = await fileHandle.stat()
       if (before.size > MAX_MEMORY_FILE_BYTES) {
@@ -277,13 +285,13 @@ async function handleMemoryFile(req: Request, url: URL): Promise<Response> {
       )
     }
 
-    const fullPath = await resolveMemoryFilePath(projectId, relativePath, {
+    const { memoryDir, fullPath } = await resolveMemoryFilePath(projectId, relativePath, {
       mustExist: false,
     })
-    const memoryDir = await ensureMemoryDirBoundary(projectId, { mustExist: false })
+    await assertWithinDirectory(path.dirname(fullPath), memoryDir, true)
     await fs.mkdir(path.dirname(fullPath), { recursive: true, mode: 0o700 })
     await assertWithinDirectory(path.dirname(fullPath), memoryDir, true)
-    if (await fileExists(fullPath)) {
+    if (await lstatIfExists(fullPath)) {
       await assertWithinDirectory(fullPath, memoryDir, true)
     }
     const stat = await enqueueMemoryFileWrite(fullPath, async () => {
@@ -353,13 +361,13 @@ async function resolveMemoryFilePath(
   projectId: string,
   relativePath: string,
   opts: { mustExist: boolean },
-): Promise<string> {
+): Promise<{ memoryDir: string; fullPath: string }> {
   const memoryDir = await ensureMemoryDirBoundary(projectId, {
     mustExist: opts.mustExist,
   })
-  const candidate = path.resolve(memoryDir, relativePath)
-  await assertWithinDirectory(candidate, memoryDir, opts.mustExist)
-  return candidate
+  const fullPath = path.resolve(memoryDir, relativePath)
+  await assertWithinDirectory(fullPath, memoryDir, opts.mustExist)
+  return { memoryDir, fullPath }
 }
 
 async function ensureMemoryDirBoundary(
@@ -372,17 +380,34 @@ async function ensureMemoryDirBoundary(
   const projectsDir = path.resolve(getProjectsDir())
   const projectDir = path.resolve(projectsDir, projectId)
   await assertWithinDirectory(projectDir, projectsDir, false)
-  const memoryDir = path.resolve(projectDir, 'memory')
-  if (await directoryExists(projectDir)) {
+  const projectDirEntry = await lstatIfExists(projectDir)
+  if (projectDirEntry) {
+    await assertValidDirectoryEntry(projectDir, projectDirEntry, 'Project')
     await assertWithinDirectory(projectDir, projectsDir, true)
   }
-  if (await directoryExists(memoryDir)) {
-    await assertWithinDirectory(memoryDir, projectDir, true)
+  const memoryDir = path.resolve(projectDir, 'memory')
+  await assertWithinDirectory(memoryDir, projectDir, false)
+  const memoryDirEntry = await lstatIfExists(memoryDir)
+  if (memoryDirEntry) {
+    await assertValidDirectoryEntry(memoryDir, memoryDirEntry, 'Memory')
+    return await fs.realpath(memoryDir)
   }
-  if (opts.mustExist && !(await directoryExists(memoryDir))) {
+  if (opts.mustExist) {
     throw ApiError.notFound(`Memory project not found: ${projectId}`)
   }
   return memoryDir
+}
+
+async function assertValidDirectoryEntry(
+  entryPath: string,
+  entry: import('node:fs').Stats,
+  label: string,
+): Promise<void> {
+  if (await directoryExists(entryPath)) return
+  const message = entry.isSymbolicLink()
+    ? `${label} directory symlink target is missing or not a directory`
+    : `${label} path is not a directory`
+  throw ApiError.badRequest(message)
 }
 
 async function assertWithinDirectory(
@@ -391,10 +416,10 @@ async function assertWithinDirectory(
   mustExist: boolean,
 ): Promise<void> {
   const resolvedDirectory = mustExist
-    ? await safeRealpath(directory)
+    ? await resolveRealPath(directory)
     : path.resolve(directory)
   const resolvedCandidate = mustExist
-    ? await safeRealpath(candidate)
+    ? await resolveRealPath(candidate)
     : path.resolve(candidate)
   const boundary = resolvedDirectory.endsWith(path.sep)
     ? resolvedDirectory
@@ -404,11 +429,31 @@ async function assertWithinDirectory(
   }
 }
 
-async function safeRealpath(targetPath: string): Promise<string> {
-  try {
-    return await fs.realpath(targetPath)
-  } catch {
-    return path.resolve(targetPath)
+async function resolveRealPath(targetPath: string): Promise<string> {
+  let current = path.resolve(targetPath)
+  const missingSegments: string[] = []
+
+  while (true) {
+    try {
+      const resolved = await fs.realpath(current)
+      return missingSegments.length > 0
+        ? path.join(resolved, ...missingSegments.reverse())
+        : resolved
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code === 'ENOENT') {
+        if (await lstatIfExists(current)) {
+          throw ApiError.badRequest('Path escapes memory directory')
+        }
+        const parent = path.dirname(current)
+        if (parent === current) return path.resolve(targetPath)
+        missingSegments.push(path.basename(current))
+        current = parent
+        continue
+      }
+      if (code === 'ELOOP') throw ApiError.badRequest('Path escapes memory directory')
+      throw error
+    }
   }
 }
 
@@ -565,12 +610,14 @@ async function directoryExists(dir: string): Promise<boolean> {
   }
 }
 
-async function fileExists(filePath: string): Promise<boolean> {
+async function lstatIfExists(
+  targetPath: string,
+): Promise<import('node:fs').Stats | undefined> {
   try {
-    const stat = await fs.stat(filePath)
-    return stat.isFile()
-  } catch {
-    return false
+    return await fs.lstat(targetPath)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+    throw error
   }
 }
 
