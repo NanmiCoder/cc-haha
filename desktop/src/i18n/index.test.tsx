@@ -229,4 +229,10 @@ describe('useTranslation', () => {
       }
     }
   })
+
+  it('localizes teamPlan.discardDraft in every registered locale', () => {
+    for (const locale of ['en', 'zh', 'zh-TW', 'jp', 'kr'] as const) {
+      expect(translate(locale, 'teamPlan.discardDraft'), `${locale} is missing teamPlan.discardDraft`).not.toBe('teamPlan.discardDraft')
+    }
+  })
 })

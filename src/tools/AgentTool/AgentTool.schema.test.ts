@@ -21,6 +21,8 @@ import {
   readTeamFile,
   type TeamFile,
 } from '../../utils/swarm/teamHelpers.js'
+import * as spawnMultiAgent from '../shared/spawnMultiAgent.js'
+import { createTeammateContext, runWithTeammateContext } from '../../utils/teammateContext.js'
 import * as agentToolUtils from './agentToolUtils.js'
 import { AgentTool, assertAgentTeamExists, inputSchema } from './AgentTool.js'
 import { GENERAL_PURPOSE_AGENT } from './built-in/generalPurposeAgent.js'
@@ -88,6 +90,176 @@ describe('AgentTool model schema', () => {
       leadAgentId: 'team-lead@existing-team',
       members: [],
     })).not.toThrow()
+  })
+})
+
+describe('AgentTool ordinary subagents with name inside an active team session (#2158)', () => {
+  const prevSwarmsEnv = process.env.CC_HAHA_AGENT_TEAMS_ENABLED
+
+  beforeEach(() => {
+    process.env.CC_HAHA_AGENT_TEAMS_ENABLED = '1'
+  })
+
+  afterEach(() => {
+    if (prevSwarmsEnv === undefined) {
+      delete process.env.CC_HAHA_AGENT_TEAMS_ENABLED
+    } else {
+      process.env.CC_HAHA_AGENT_TEAMS_ENABLED = prevSwarmsEnv
+    }
+  })
+
+  async function setupTeamSessionContext(teamName: string) {
+    const teamFilePath = getTeamFilePath(teamName)
+    await mkdir(dirname(teamFilePath), { recursive: true })
+    await writeFile(teamFilePath, JSON.stringify({
+      name: teamName,
+      createdAt: Date.now(),
+      leadAgentId: `team-lead@${teamName}`,
+      members: [],
+    }))
+    let appState = {
+      ...getDefaultAppState(),
+      agentDefinitions: {
+        activeAgents: [GENERAL_PURPOSE_AGENT],
+        allAgents: [GENERAL_PURPOSE_AGENT],
+      },
+      teamContext: {
+        teamName,
+        teamFilePath,
+        leadAgentId: `team-lead@${teamName}`,
+        teammates: {},
+      },
+    }
+    const toolUseContext = {
+      options: {
+        mainLoopModel: 'sonnet',
+        tools: [],
+        mcpClients: [],
+        agentDefinitions: appState.agentDefinitions,
+      },
+      getAppState: () => appState,
+      setAppState: (update: (prev: typeof appState) => typeof appState) => {
+        appState = update(appState)
+      },
+      messages: [],
+      toolUseId: 'toolu_named_subagent',
+    } as unknown as ToolUseContext
+    return { toolUseContext, getAppState: () => appState }
+  }
+
+  test.each([undefined, '', '   '])('runs a named Agent call without explicit team_name (%p) as an ordinary subagent instead of spawning a teammate', async (omittedTeamName) => {
+    const { toolUseContext, getAppState } = await setupTeamSessionContext('active-team')
+    const spawnTeammateSpy = spyOn(spawnMultiAgent, 'spawnTeammate').mockResolvedValue({
+      data: {
+        staged: true,
+        teammate_id: '',
+        agent_id: '',
+        agent_type: 'general-purpose',
+        name: 'audit-skills',
+        team_name: 'active-team',
+        tmux_session_name: '',
+        tmux_window_name: '',
+        tmux_pane_id: '',
+      },
+    })
+    spyOn(localAgentTask, 'registerAsyncAgent').mockImplementation(params => ({
+      agentId: params.agentId ?? 'ordinary-subagent-1',
+      abortController: new AbortController(),
+    }) as never)
+    spyOn(agentToolUtils, 'runAsyncAgentLifecycle').mockResolvedValue(undefined)
+    spyOn(runAgentModule, 'runAgent').mockImplementation(
+      (async function* () {}) as typeof runAgentModule.runAgent,
+    )
+
+    const result = await AgentTool.call(
+      {
+        description: 'Audit skills paths',
+        prompt: 'Inspect skill paths.',
+        name: 'audit-skills',
+        team_name: omittedTeamName,
+        subagent_type: GENERAL_PURPOSE_AGENT.agentType,
+        run_in_background: true,
+      },
+      toolUseContext,
+      (async () => ({ behavior: 'allow' })) as never,
+      createAssistantMessage({ content: 'Launch named ordinary subagent.' }),
+    )
+
+    expect(spawnTeammateSpy).not.toHaveBeenCalled()
+    expect(result.data).toMatchObject({
+      isAsync: true,
+      status: 'async_launched',
+    })
+    const launchedId = (result.data as { agentId: string }).agentId
+    expect(launchedId).toBeTruthy()
+    expect(getAppState().agentNameRegistry.get('audit-skills')).toBe(launchedId)
+  })
+
+  test('still spawns a teammate when both team_name and name are explicitly provided', async () => {
+    const { toolUseContext } = await setupTeamSessionContext('active-team')
+    const spawnTeammateSpy = spyOn(spawnMultiAgent, 'spawnTeammate').mockResolvedValue({
+      data: {
+        staged: true,
+        plan_id: 'plan-1',
+        revision: 2,
+        teammate_id: '',
+        agent_id: '',
+        agent_type: 'general-purpose',
+        name: 'worker-2',
+        team_name: 'active-team',
+        tmux_session_name: '',
+        tmux_window_name: '',
+        tmux_pane_id: '',
+      },
+    })
+
+    const result = await AgentTool.call(
+      {
+        description: 'Add worker to team',
+        prompt: 'Join active-team.',
+        name: 'worker-2',
+        team_name: 'active-team',
+        subagent_type: GENERAL_PURPOSE_AGENT.agentType,
+      },
+      toolUseContext,
+      (async () => ({ behavior: 'allow' })) as never,
+      createAssistantMessage({ content: 'Spawn explicit teammate.' }),
+    )
+
+    expect(spawnTeammateSpy).toHaveBeenCalledTimes(1)
+    expect(result.data).toMatchObject({
+      status: 'teammate_staged',
+      name: 'worker-2',
+      team_name: 'active-team',
+    })
+  })
+
+  test('still blocks in-process teammates from spawning background subagents even when team_name is omitted', async () => {
+    const { toolUseContext } = await setupTeamSessionContext('active-team')
+    const teammateCtx = createTeammateContext({
+      agentId: 'worker@active-team',
+      agentName: 'worker',
+      teamName: 'active-team',
+      planModeRequired: false,
+      parentSessionId: 'lead-session',
+      abortController: new AbortController(),
+    })
+
+    await expect(
+      runWithTeammateContext(teammateCtx, () =>
+        AgentTool.call(
+          {
+            description: 'Background helper',
+            prompt: 'Run in background.',
+            subagent_type: GENERAL_PURPOSE_AGENT.agentType,
+            run_in_background: true,
+          },
+          toolUseContext,
+          (async () => ({ behavior: 'allow' })) as never,
+          createAssistantMessage({ content: 'Try background agent from in-process teammate.' }),
+        ),
+      ),
+    ).rejects.toThrow('In-process teammates cannot spawn background agents')
   })
 })
 

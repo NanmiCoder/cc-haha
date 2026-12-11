@@ -244,8 +244,8 @@ describe('AgentTeamsPlanCard', () => {
     await waitFor(() => expect(teamPlansApi.act).toHaveBeenCalled())
     expect(vi.mocked(teamPlansApi.act).mock.calls[0]!.slice(1)).toEqual(['return', expect.any(String), 'Split implementation and review'])
   })
-  it.each(['draft', 'review_pending', 'cancelled'] as const)('keeps Stop available for existing workers while the incremental plan is %s', async state => {
-    vi.mocked(teamPlansApi.get).mockResolvedValue({ plan: { ...fixture(), state, parentPlanId: 'previous-running-plan' } })
+  it('keeps Stop available for existing workers while a submitted incremental plan is review_pending', async () => {
+    vi.mocked(teamPlansApi.get).mockResolvedValue({ plan: { ...fixture(), state: 'review_pending', parentPlanId: 'previous-running-plan' } })
     const stop = vi.spyOn(useChatStore.getState(), 'stopGeneration').mockImplementation(() => {})
     try {
       await open()
@@ -256,6 +256,50 @@ describe('AgentTeamsPlanCard', () => {
     } finally {
       stop.mockRestore()
     }
+  })
+
+  it('lets a child draft plan be discarded without offering or calling stopGeneration, and hides the card once restored or cancelled (#2158)', async () => {
+    const childDraft = { ...fixture(), planId: 'child-draft', state: 'draft' as const, parentPlanId: 'previous-running-plan' }
+    vi.mocked(teamPlansApi.get).mockResolvedValue({ plan: childDraft })
+    const stop = vi.spyOn(useChatStore.getState(), 'stopGeneration').mockImplementation(() => {})
+    try {
+      const { container } = render(<AgentTeamsPlanCard sessionId="session" />)
+      fireEvent.click(await screen.findByRole('button', { name: 'Review configuration' }))
+      expect(screen.queryByRole('button', { name: 'Stop team and main task' })).not.toBeInTheDocument()
+      const discardBtn = screen.getByTestId('team-plan-cancel-draft')
+      expect(discardBtn).toHaveTextContent('Discard draft')
+
+      vi.mocked(teamPlansApi.act).mockResolvedValue({
+        plan: { ...fixture(), planId: 'previous-running-plan', revision: 4, state: 'running' },
+      })
+      fireEvent.click(discardBtn)
+      await waitFor(() => expect(container).toBeEmptyDOMElement())
+      expect(vi.mocked(teamPlansApi.act).mock.calls[0]!.slice(1)).toEqual(['cancel', expect.any(String), undefined])
+      expect(stop).not.toHaveBeenCalled()
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    } finally {
+      stop.mockRestore()
+    }
+  })
+
+  it('lets a root draft plan be cancelled and dismisses the card (#2158)', async () => {
+    vi.mocked(teamPlansApi.get).mockResolvedValue({ plan: { ...fixture(), state: 'draft' } })
+    const { container } = render(<AgentTeamsPlanCard sessionId="session" />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Review configuration' }))
+    const cancelBtn = screen.getByTestId('team-plan-cancel-draft')
+    expect(cancelBtn).toHaveTextContent('Cancel team')
+    vi.mocked(teamPlansApi.act).mockResolvedValue({ plan: { ...fixture(), revision: 2, state: 'cancelled' } })
+    fireEvent.click(cancelBtn)
+    await waitFor(() => expect(container).toBeEmptyDOMElement())
+    expect(vi.mocked(teamPlansApi.act).mock.calls[0]!.slice(1)).toEqual(['cancel', expect.any(String), undefined])
+  })
+
+  it('hides a cancelled child plan card instead of leaving it permanently visible (#2158)', async () => {
+    vi.mocked(teamPlansApi.get).mockResolvedValue({ plan: { ...fixture(), state: 'cancelled', parentPlanId: 'previous-running-plan' } })
+    const { container } = render(<AgentTeamsPlanCard sessionId="session" />)
+    await waitFor(() => expect(useTeamPlanStore.getState().bySession.session?.plan?.state).toBe('cancelled'))
+    expect(container).toBeEmptyDOMElement()
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
   })
 
   it.each(['launching', 'running'] as const)('does not restore the pinned review for an already approved %s plan', async state => {

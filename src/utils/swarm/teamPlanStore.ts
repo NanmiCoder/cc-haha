@@ -256,3 +256,59 @@ export async function approveTeamPlan(teamName: string, identity: TeamPlanIdenti
     return { plan: next, committed: true }
   })
 }
+
+export async function cancelTeamPlan(
+  teamName: string,
+  identity: TeamPlanIdentity,
+  feedback?: string,
+): Promise<{ plan: TeamPlanRecord; cancelledPlan: TeamPlanRecord; restoredParent: boolean }> {
+  return locked(teamName, async () => {
+    const plan = await requireCurrent(teamName, identity)
+    if (plan.revision !== identity.expectedRevision) throw new TeamPlanError('Plan changed; refresh before continuing')
+    if (plan.state === 'running') throw new TeamPlanError('Use the running team stop control')
+
+    const now = Date.now()
+    const cancelledPlan: TeamPlanRecord = {
+      ...structuredClone(plan),
+      state: 'cancelled',
+      feedback,
+      revision: plan.revision + 1,
+      updatedAt: now,
+    }
+
+    // When discarding an unapproved or failed child plan whose archived parent
+    // plan is still running for the same incarnation, restore the archived
+    // parent plan back to plan.json so the running team stays addressable.
+    if (
+      plan.parentPlanId &&
+      (plan.state === 'draft' || plan.state === 'review_pending' || plan.state === 'launch_failed') &&
+      /^[a-f0-9-]{36}$/i.test(plan.parentPlanId)
+    ) {
+      const archivePath = join(getTeamDir(teamName), `plan-${plan.parentPlanId}.json`)
+      let archived: TeamPlanRecord | null = null
+      try {
+        archived = teamPlanRecordSchema.parse(JSON.parse(await readFile(archivePath, 'utf8')))
+      } catch {
+        archived = null
+      }
+      if (
+        archived &&
+        archived.planId === plan.parentPlanId &&
+        archived.sessionId === plan.sessionId &&
+        archived.teamName === plan.teamName &&
+        archived.incarnationId === plan.incarnationId &&
+        archived.state === 'running'
+      ) {
+        const restored: TeamPlanRecord = { ...archived, updatedAt: now }
+        validateTeamPlanGraph(restored)
+        await writePlan(restored)
+        await unlink(archivePath).catch(() => {})
+        return { plan: restored, cancelledPlan, restoredParent: true }
+      }
+    }
+
+    validateTeamPlanGraph(cancelledPlan)
+    await writePlan(cancelledPlan)
+    return { plan: cancelledPlan, cancelledPlan, restoredParent: false }
+  })
+}
