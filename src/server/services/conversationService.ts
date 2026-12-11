@@ -155,6 +155,12 @@ export const MAX_CAPTURED_SDK_TOTAL_BYTES = 512 * 1024
 const MAX_CAPTURED_SDK_DIAGNOSTIC_TEXT_BYTES = 4 * 1024
 const CONTROL_READY_POLL_MS = 50
 /**
+ * Short window after an unexpected SDK WebSocket disconnect to let a crashing
+ * CLI subprocess resolve `proc.exited` and drain stderr before falling back to
+ * a transport-disconnect rejection for in-flight control requests.
+ */
+const SDK_DISCONNECT_EXIT_GRACE_MS = 150
+/**
  * 记住多少条已处理的 SDK 消息 uuid，用来挡掉 CLI 重连时的重放。
  * CLI 侧重放缓冲是 DEFAULT_MAX_BUFFER_SIZE = 1000 条
  * （src/cli/transports/WebSocketTransport.ts），这里留一倍余量，
@@ -353,6 +359,12 @@ function networkRoutingFingerprint(
 type SessionProcess = {
   /** A terminating process cannot accept a late permission or user turn. */
   controlRevoked?: boolean
+  startedAt?: number
+  sdkConnectedAt?: number | null
+  lastSdkDisconnect?: { at: number; code?: number; reason?: string } | null
+  exitCode?: number | null
+  exitHandled?: Promise<void>
+  lastControlFailure?: ControlFailureDiagnostics
   runtimeSelection?: SessionRuntimeSelection
   proc: ReturnType<typeof Bun.spawn>
   antigravity?: AntigravityConversation
@@ -408,6 +420,37 @@ type SessionProcess = {
   promptSuggestionsEnabled?: boolean
   promptSuggestionGenerations?: Set<string>
   promptSuggestionExited?: boolean
+}
+
+export type ControlFailureDiagnostics = {
+  subtype: string
+  phase: 'wait_channel_ready' | 'before_send' | 'send' | 'wait_response' | 'sdk_disconnected'
+  channelWaitMs: number
+  responseWaitMs?: number
+  sdkConnected: boolean
+  sdkConnectedAt: number | null
+  lastSdkDisconnect: { at: number; code?: number; reason?: string } | null
+}
+
+export type SessionFailureDiagnostics = {
+  capturedOutput: string
+  stdoutLineCount: number
+  stderrLineCount: number
+  exitCode: number | null
+  pid: number | null
+  sdkConnected: boolean
+  sdkConnectedAt: number | null
+  sdkConnectElapsedMs: number | null
+  lastSdkDisconnect: { at: number; code?: number; reason?: string } | null
+  controlFailure: ControlFailureDiagnostics | null
+  sdkMessages: unknown[]
+}
+
+export type StopSessionFailureDiagnostic = {
+  eventType: string
+  summary: string
+  details?: Record<string, unknown>
+  onCaptured?: (snapshot: SessionFailureDiagnostics) => void
 }
 
 export type PendingPermissionRequest = {
@@ -1121,6 +1164,10 @@ export class ConversationService {
     })
     const session: SessionProcess = {
       proc,
+      startedAt: Date.now(),
+      sdkConnectedAt: null,
+      lastSdkDisconnect: null,
+      exitCode: null,
       teamWorker: options?.teamWorker,
       outputCallbacks: [],
       workDir: launchWorkDir,
@@ -1172,9 +1219,9 @@ export class ConversationService {
       this.readProcessOutputStream(sessionId, proc.stderr, 'stderr'),
     ]).then(() => undefined)
 
-    proc.exited.then((code) => {
-      void this.handleProcessExit(sessionId, proc, code)
-    })
+    session.exitHandled = proc.exited.then((code) =>
+      this.handleProcessExit(sessionId, proc, code),
+    )
 
     const STARTUP_GRACE_MS = 3000
     let startupGraceTimer: ReturnType<typeof setTimeout> | undefined
@@ -2590,19 +2637,23 @@ export class ConversationService {
     signal?: AbortSignal,
   ): Promise<void> {
     const startedAt = Date.now()
-
-    while (Date.now() - startedAt < timeoutMs) {
+    const checkReady = () => {
       if (signal?.aborted) throw controlRequestAbortReason(signal)
       const session = this.sessions.get(sessionId)
       if (!session || session.controlRevoked) {
         throw new Error('CLI session is not running')
       }
-      if (this.isControlChannelReady(session)) {
-        return
-      }
-      await waitForControlPoll(CONTROL_READY_POLL_MS, signal)
+      return this.isControlChannelReady(session)
     }
 
+    while (true) {
+      if (checkReady()) return
+      const remainingMs = timeoutMs - (Date.now() - startedAt)
+      if (remainingMs <= 0) break
+      await waitForControlPoll(Math.min(CONTROL_READY_POLL_MS, remainingMs), signal)
+    }
+
+    if (checkReady()) return
     throw new Error('Timed out waiting for CLI control channel to become ready')
   }
 
@@ -2706,8 +2757,25 @@ export class ConversationService {
       throw new AntigravityError('ANTIGRAVITY_UNSUPPORTED', 'This Claude Code action is unavailable in an Antigravity session.')
     }
 
-    const startedAt = Date.now()
-    await this.waitForControlChannelReady(sessionId, timeoutMs, signal)
+    const subtype = String(request.subtype ?? 'control')
+    const channelWaitStartedAt = Date.now()
+    try {
+      await this.waitForControlChannelReady(sessionId, timeoutMs, signal)
+    } catch (error) {
+      const current = this.sessions.get(sessionId)
+      if (current === activeSession) {
+        current.lastControlFailure = {
+          subtype,
+          phase: 'wait_channel_ready',
+          channelWaitMs: Date.now() - channelWaitStartedAt,
+          sdkConnected: Boolean(current.sdkSocket),
+          sdkConnectedAt: current.sdkConnectedAt ?? null,
+          lastSdkDisconnect: current.lastSdkDisconnect ?? null,
+        }
+      }
+      throw error
+    }
+    const channelWaitMs = Date.now() - channelWaitStartedAt
     const session = this.sessions.get(sessionId)
     if (!session) {
       throw new Error('CLI session is not running')
@@ -2728,7 +2796,10 @@ export class ConversationService {
       }
     }
     if (beforeSend && !await beforeSend()) throw new Error('Scheduled task changed before delivery')
-    const responseTimeoutMs = Math.max(1, timeoutMs - (Date.now() - startedAt))
+    // Keep the control-response timeout independent from how long the process
+    // took to connect its SDK WebSocket during cold startup.
+    const responseTimeoutMs = Math.max(1, timeoutMs)
+    const responseStartedAt = Date.now()
     const requestId = crypto.randomUUID()
     return new Promise((resolve, reject) => {
       let settled = false
@@ -2769,14 +2840,34 @@ export class ConversationService {
       }
 
       timeout = setTimeout(() => {
+        session.lastControlFailure = {
+          subtype,
+          phase: 'wait_response',
+          channelWaitMs,
+          responseWaitMs: Date.now() - responseStartedAt,
+          sdkConnected: Boolean(session.sdkSocket),
+          sdkConnectedAt: session.sdkConnectedAt ?? null,
+          lastSdkDisconnect: session.lastSdkDisconnect ?? null,
+        }
         finish(() => reject(new Error(
-          `Timed out waiting for ${String(request.subtype ?? 'control')} response`,
+          `Timed out waiting for ${subtype} response`,
         )))
       }, responseTimeoutMs)
       session.outputCallbacks.push(handleOutput)
       const pendingControlRequests = session.pendingControlRequests ?? new Map<string, (reason: Error) => void>()
       session.pendingControlRequests = pendingControlRequests
       pendingControlRequests.set(requestId, (reason) => {
+        if (reason.message.startsWith('CLI SDK connection closed')) {
+          session.lastControlFailure = {
+            subtype,
+            phase: 'sdk_disconnected',
+            channelWaitMs,
+            responseWaitMs: Date.now() - responseStartedAt,
+            sdkConnected: Boolean(session.sdkSocket),
+            sdkConnectedAt: session.sdkConnectedAt ?? null,
+            lastSdkDisconnect: session.lastSdkDisconnect ?? null,
+          }
+        }
         finish(() => reject(reason))
       })
       signal?.addEventListener('abort', handleAbort, { once: true })
@@ -2784,13 +2875,28 @@ export class ConversationService {
         handleAbort()
         return
       }
-      const sent = (!canSend || canSend()) && this.sessions.get(sessionId) === session && this.sendSdkMessage(sessionId, {
+      const allowed = (!canSend || canSend()) && this.sessions.get(sessionId) === session
+      const channelOpen = this.isControlChannelReady(session)
+      const sent = allowed && channelOpen && this.sendSdkMessage(sessionId, {
         type: 'control_request',
         request_id: requestId,
         request,
       })
       if (!sent) {
-        finish(() => reject(new Error('CLI session is not running')))
+        session.lastControlFailure = {
+          subtype,
+          phase: 'send',
+          channelWaitMs,
+          responseWaitMs: Date.now() - responseStartedAt,
+          sdkConnected: Boolean(session.sdkSocket),
+          sdkConnectedAt: session.sdkConnectedAt ?? null,
+          lastSdkDisconnect: session.lastSdkDisconnect ?? null,
+        }
+        finish(() => reject(new Error(
+          allowed && !channelOpen
+            ? this.buildSdkDisconnectMessage(session, session.lastSdkDisconnect)
+            : 'CLI session is not running',
+        )))
       }
     })
   }
@@ -2866,6 +2972,7 @@ export class ConversationService {
     if (!session || session.controlRevoked || session.antigravity) return false
 
     session.sdkSocket = socket
+    session.sdkConnectedAt = Date.now()
     session.resolveSdkAttached?.()
     session.resolveSdkAttached = null
     while (session.pendingOutbound.length > 0) {
@@ -2880,11 +2987,70 @@ export class ConversationService {
   detachSdkConnection(
     sessionId: string,
     socket: { send(data: string): void },
+    closeInfo?: { code?: number; reason?: string },
   ): void {
     const session = this.sessions.get(sessionId)
-    if (session?.sdkSocket === socket) {
-      session.sdkSocket = null
+    if (session?.sdkSocket !== socket) return
+    session.sdkSocket = null
+    const disconnectInfo = {
+      at: Date.now(),
+      ...(closeInfo?.code !== undefined ? { code: closeInfo.code } : {}),
+      ...(closeInfo?.reason ? { reason: closeInfo.reason } : {}),
     }
+    session.lastSdkDisconnect = disconnectInfo
+    if (session.controlRevoked) return
+    const pending = session.pendingControlRequests
+    if (!pending || pending.size === 0) return
+
+    const inflight = [...pending.entries()]
+    const rejectDisconnected = () => {
+      if (this.sessions.get(sessionId) !== session || session.controlRevoked) return
+      const error = new Error(this.buildSdkDisconnectMessage(session, disconnectInfo))
+      for (const [requestId, cancel] of inflight) {
+        if (pending.get(requestId) !== cancel) continue
+        pending.delete(requestId)
+        cancel(error)
+      }
+    }
+
+    const procExited = session.proc?.exited
+    if (!procExited || typeof procExited.then !== 'function') {
+      rejectDisconnected()
+      return
+    }
+
+    void (async () => {
+      let exited = false
+      let timer: ReturnType<typeof setTimeout> | undefined
+      try {
+        exited = await Promise.race([
+          procExited.then(() => true, () => true),
+          new Promise<boolean>((resolve) => {
+            timer = setTimeout(() => resolve(false), SDK_DISCONNECT_EXIT_GRACE_MS)
+            timer.unref?.()
+          }),
+        ])
+      } finally {
+        if (timer) clearTimeout(timer)
+      }
+      if (exited && session.exitHandled) {
+        await session.exitHandled.catch(() => undefined)
+      }
+      rejectDisconnected()
+    })()
+  }
+
+  private buildSdkDisconnectMessage(
+    session: SessionProcess,
+    disconnectInfo?: { code?: number; reason?: string } | null,
+  ): string {
+    const closeSuffix = disconnectInfo?.code !== undefined
+      ? ` (${disconnectInfo.code}${disconnectInfo.reason ? `: ${disconnectInfo.reason}` : ''})`
+      : ''
+    const captured = this.buildCapturedProcessOutputDetail(session)
+    return captured
+      ? `CLI SDK connection closed before the control request completed${closeSuffix}: ${captured}`
+      : `CLI SDK connection closed before the control request completed${closeSuffix}`
   }
 
   /**
@@ -3252,7 +3418,11 @@ export class ConversationService {
   async stopSessionAndWait(
     sessionId: string,
     timeoutMs = DESKTOP_CLI_GRACEFUL_SHUTDOWN_TIMEOUT_MS,
-    options?: { keepTeamWorkers?: boolean; requireExit?: boolean },
+    options?: {
+      keepTeamWorkers?: boolean
+      requireExit?: boolean
+      failureDiagnostic?: StopSessionFailureDiagnostic
+    },
   ): Promise<void> {
     const pending = this.sessionStopPromises.get(sessionId)
     if (pending) return pending
@@ -3267,7 +3437,11 @@ export class ConversationService {
   private async stopSessionAndWaitOnce(
     sessionId: string,
     timeoutMs: number,
-    options?: { keepTeamWorkers?: boolean; requireExit?: boolean },
+    options?: {
+      keepTeamWorkers?: boolean
+      requireExit?: boolean
+      failureDiagnostic?: StopSessionFailureDiagnostic
+    },
   ): Promise<void> {
     if (!options?.keepTeamWorkers) {
       for (const [childId, child] of this.sessions) {
@@ -3288,7 +3462,15 @@ export class ConversationService {
       session.antigravity.cancel()
       await session.antigravity.acp.closeSession(1_000)
     }
-    await this.stopProcessAndWait(sessionId, session, timeoutMs, options?.requireExit)
+    try {
+      await this.stopProcessAndWait(sessionId, session, timeoutMs, options?.requireExit)
+    } finally {
+      if (options?.failureDiagnostic) {
+        const snapshot = this.collectSessionFailureDiagnostics(session)
+        options.failureDiagnostic.onCaptured?.(snapshot)
+        this.recordControlledStopFailureDiagnostics(sessionId, session, options.failureDiagnostic, snapshot)
+      }
+    }
     await Promise.allSettled([
       session.antigravityBridge?.close(),
       session.antigravityBrowserUseBridge?.close(),
@@ -3299,6 +3481,72 @@ export class ConversationService {
         : []),
     ])
     if (this.sessions.get(sessionId) === session) this.sessions.delete(sessionId)
+  }
+
+  private collectSessionFailureDiagnostics(session: SessionProcess): SessionFailureDiagnostics {
+    const capturedOutput = this.buildCapturedProcessOutputDetail(session)
+    const sdkConnectedAt = session.sdkConnectedAt ?? null
+    const sdkConnectElapsedMs =
+      typeof session.startedAt === 'number' && typeof sdkConnectedAt === 'number'
+        ? Math.max(0, sdkConnectedAt - session.startedAt)
+        : null
+    return {
+      capturedOutput,
+      stdoutLineCount: session.stdoutLines?.length ?? 0,
+      stderrLineCount: session.stderrLines?.length ?? 0,
+      exitCode: session.exitCode ?? session.proc?.exitCode ?? null,
+      pid: typeof session.proc?.pid === 'number' ? session.proc.pid : null,
+      sdkConnected: sdkConnectedAt !== null || Boolean(session.sdkSocket),
+      sdkConnectedAt,
+      sdkConnectElapsedMs,
+      lastSdkDisconnect: session.lastSdkDisconnect ?? null,
+      controlFailure: session.lastControlFailure ?? null,
+      sdkMessages: this.summarizeSdkMessages(session.sdkMessages ?? []),
+    }
+  }
+
+  private recordControlledStopFailureDiagnostics(
+    sessionId: string,
+    session: SessionProcess,
+    failureDiagnostic: StopSessionFailureDiagnostic,
+    snapshot: SessionFailureDiagnostics,
+  ): void {
+    const controlPhase = snapshot.controlFailure?.phase ?? 'none'
+    const disconnectDesc = snapshot.lastSdkDisconnect
+      ? ` sdkDisconnectCode=${snapshot.lastSdkDisconnect.code ?? 'unknown'}`
+      : ''
+    const outputPreview = snapshot.capturedOutput
+      ? ` output=${this.redactProcessOutput(snapshot.capturedOutput.slice(0, 500).replace(/\s+/g, ' '))}`
+      : ' output=<empty>'
+    console.error(
+      `[ConversationService] ${failureDiagnostic.summary} ` +
+      `(session=${sessionId}, pid=${snapshot.pid ?? 'unknown'}, exitCode=${snapshot.exitCode ?? 'null'}, ` +
+      `sdkConnected=${snapshot.sdkConnected}, sdkConnectMs=${snapshot.sdkConnectElapsedMs ?? 'n/a'}, ` +
+      `controlPhase=${controlPhase}, channelWaitMs=${snapshot.controlFailure?.channelWaitMs ?? 'n/a'}, ` +
+      `responseWaitMs=${snapshot.controlFailure?.responseWaitMs ?? 'n/a'}${disconnectDesc}${outputPreview})`,
+    )
+    void diagnosticsService.recordEvent({
+      type: failureDiagnostic.eventType,
+      severity: 'error',
+      sessionId,
+      summary: failureDiagnostic.summary,
+      details: {
+        ...failureDiagnostic.details,
+        workDir: session.workDir,
+        permissionMode: session.permissionMode,
+        pid: snapshot.pid,
+        exitCode: snapshot.exitCode,
+        sdkConnected: snapshot.sdkConnected,
+        sdkConnectedAt: snapshot.sdkConnectedAt,
+        sdkConnectElapsedMs: snapshot.sdkConnectElapsedMs,
+        lastSdkDisconnect: snapshot.lastSdkDisconnect,
+        controlFailure: snapshot.controlFailure,
+        stdoutLineCount: snapshot.stdoutLineCount,
+        stderrLineCount: snapshot.stderrLineCount,
+        capturedOutput: snapshot.capturedOutput,
+        sdkMessages: snapshot.sdkMessages,
+      },
+    })
   }
 
   stopAllSessions(): void {
@@ -3549,7 +3797,10 @@ export class ConversationService {
     if (activeSession?.proc === proc) {
       // A confirmed-exit stop retains its map entry until the process leaves.
       // It is still an intentional stop, not a second crashed model turn.
-      if (activeSession.controlRevoked) return
+      if (activeSession.controlRevoked) {
+        activeSession.exitCode ??= code
+        return
+      }
       // A lead process that dies on its own (crash, OOM, provider SDK fault)
       // must not take its approved team with it: members are independent
       // processes, their messages queue in the lead's mailbox, and the next
