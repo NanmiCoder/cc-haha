@@ -130,6 +130,21 @@ describe('workspace browser guests', () => {
     expect(register).not.toHaveBeenCalled()
   })
 
+  it('rejects a late dom-ready if the guest was disposed after mounting', async () => {
+    registry.setWorkspaceBrowserGuestLayer(layer)
+    const register = vi.fn(async (_id: number) => {})
+    const ready = registry.ensureWorkspaceBrowserGuest('tab-a', register)
+    await settle()
+    const [webview] = webviews()
+    expect(webview).toBeDefined()
+
+    registry.disposeWorkspaceBrowserGuest('tab-a')
+    attach(webview!)
+
+    await expect(ready).rejects.toThrow('Browser page was closed before it attached')
+    expect(register).not.toHaveBeenCalled()
+  })
+
   it('attaches a queued guest to the replacement layer if the layer swaps before its attach microtask runs', async () => {
     registry.setWorkspaceBrowserGuestLayer(layer)
     const register = vi.fn(async (_id: number) => {})

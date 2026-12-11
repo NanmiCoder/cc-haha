@@ -303,42 +303,42 @@ function notifyOverlayHost(tabId: string, host: HTMLDivElement | null): void {
 function attachGuest(record: GuestRecord): Promise<number> {
   if (record.webContentsId !== null) return Promise.resolve(record.webContentsId)
   if (record.attach) return record.attach
-  const mount = (target: HTMLElement): Promise<number> => {
+  const mount = (target: HTMLElement) => new Promise<number>((resolve, reject) => {
     if (guests.get(record.tabId) !== record) {
-      return Promise.reject(new Error('Browser page was closed before it attached'))
+      reject(new Error('Browser page was closed before it attached'))
+      return
     }
     if (target !== layer) {
-      return waitForLayer().then(mount)
+      resolve(waitForLayer().then(mount))
+      return
     }
-    return new Promise<number>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        record.webview.removeEventListener('dom-ready', onReady)
-        reject(new Error('Browser page failed to attach'))
-      }, ATTACH_TIMEOUT_MS)
-      // Only now is a guest id readable; `did-attach` fires too early for it.
-      // `dom-ready` repeats on every navigation, so take the first one only.
-      function onReady() {
-        clearTimeout(timer)
-        record.webview.removeEventListener('dom-ready', onReady)
-        if (guests.get(record.tabId) !== record) {
-          reject(new Error('Browser page was closed before it attached'))
-          return
-        }
-        try {
-          const id = record.webview.getWebContentsId()
-          record.webContentsId = id
-          resolve(id)
-        } catch (error) {
-          reject(error instanceof Error ? error : new Error(String(error)))
-        }
+    const timer = setTimeout(() => {
+      record.webview.removeEventListener('dom-ready', onReady)
+      reject(new Error('Browser page failed to attach'))
+    }, ATTACH_TIMEOUT_MS)
+    // Only now is a guest id readable; `did-attach` fires too early for it.
+    // `dom-ready` repeats on every navigation, so take the first one only.
+    function onReady() {
+      clearTimeout(timer)
+      record.webview.removeEventListener('dom-ready', onReady)
+      if (guests.get(record.tabId) !== record) {
+        reject(new Error('Browser page was closed before it attached'))
+        return
       }
-      record.webview.addEventListener('dom-ready', onReady)
-      target.appendChild(record.slot)
-      record.mounted = true
-      notifyOverlayHost(record.tabId, record.overlayHost)
-      applyPlacement(record.tabId)
-    })
-  }
+      try {
+        const id = record.webview.getWebContentsId()
+        record.webContentsId = id
+        resolve(id)
+      } catch (error) {
+        reject(error instanceof Error ? error : new Error(String(error)))
+      }
+    }
+    record.webview.addEventListener('dom-ready', onReady)
+    target.appendChild(record.slot)
+    record.mounted = true
+    notifyOverlayHost(record.tabId, record.overlayHost)
+    applyPlacement(record.tabId)
+  })
   record.attach = waitForLayer().then(mount)
   return record.attach
 }
