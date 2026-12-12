@@ -133,6 +133,20 @@ cc-haha 是一个**桌面端 Claude Code 工作台**：多会话与全局搜索�
     </tr>
     <tr>
       <td align="center" valign="middle">
+        <a href="https://codeduo.ai/?utm_source=github&amp;utm_medium=sponsor&amp;utm_campaign=cc_haha_202612&amp;utm_content=readme">
+          <picture>
+            <source media="(prefers-color-scheme: dark)" srcset="docs/images/sponsors/codeduo-logo-white.png">
+            <source media="(prefers-color-scheme: light)" srcset="docs/images/sponsors/codeduo-logo-black.png">
+            <img src="docs/images/sponsors/codeduo-logo-black.png" width="180" alt="Code Duo">
+          </picture>
+        </a>
+      </td>
+      <td valign="middle">
+        感谢 <a href="https://codeduo.ai/?utm_source=github&amp;utm_medium=sponsor&amp;utm_campaign=cc_haha_202612&amp;utm_content=readme">Code Duo</a> 对本项目的赞助！Code Duo 是面向开发者和团队的 AI 模型接入平台，一个账户即可调用 Claude、GPT、Gemini、Grok、DeepSeek、Kimi 等主流模型，支持 CC Switch 一键导入。价格低至官方 1.2 折，按项目建密钥、设额度，每次调用的用量和费用逐条可查。添加客服即可领取 5 额度体验金，随意测试模型真实度。支持对公开票，欢迎企业合作。
+      </td>
+    </tr>
+    <tr>
+      <td align="center" valign="middle">
         <a href="https://www.zuiquanapi.com/"><b>最全 API<br>中转站导航</b></a>
       </td>
       <td valign="middle">
