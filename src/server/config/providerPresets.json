@@ -346,6 +346,39 @@
     }
   },
   {
+    "id": "codeduo",
+    "name": "Code Duo",
+    "baseUrl": "https://api.codeduo.ai",
+    "apiFormat": "anthropic",
+    "defaultModels": {
+      "main": "claude-opus-5-5",
+      "fable": "claude-fable-5-2",
+      "haiku": "claude-sonnet-5-5",
+      "sonnet": "claude-sonnet-5-5",
+      "opus": "claude-opus-5-5"
+    },
+    "needsApiKey": true,
+    "websiteUrl": "https://codeduo.ai",
+    "apiKeyUrl": "https://codeduo.ai/?utm_source=github&utm_medium=sponsor&utm_campaign=cc_haha_202612&utm_content=app",
+    "promoText": "Code Duo 面向开发者和团队提供 Claude、GPT、Gemini、Grok、DeepSeek、Kimi 等主流模型，价格低至官方 1.2 折，添加客服即可领取 5 额度体验金。",
+    "featured": true,
+    "isNew": true,
+    "authStrategy": "auth_token",
+    "defaultEnv": {},
+    "modelContextWindows": {
+      "claude-fable-5-2": 1000000,
+      "claude-fable-5-1": 1000000,
+      "claude-fable-5": 1000000,
+      "claude-opus-5-5": 1000000,
+      "claude-opus-5": 1000000,
+      "claude-opus-4-8": 1000000,
+      "claude-opus-4-7": 1000000,
+      "claude-sonnet-5-5": 1000000,
+      "claude-sonnet-5": 1000000,
+      "claude-sonnet-4-6": 200000
+    }
+  },
+  {
     "id": "atlascloud",
     "name": "Atlas Cloud",
     "baseUrl": "https://api.atlascloud.ai",

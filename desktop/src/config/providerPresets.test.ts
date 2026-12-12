@@ -126,9 +126,9 @@ describe('bundled provider presets', () => {
       .not.toContain(id)
   })
 
-  it('keeps active sponsors selectable with AruHub, Modelflare and ModelGo', () => {
+  it('keeps active sponsors selectable with AruHub, Modelflare, ModelGo and Code Duo', () => {
     expect(selectableProviderPresets(BUNDLED_PROVIDER_PRESETS).filter((preset) => preset.featured).map((preset) => preset.id))
-      .toEqual(['aruhub', 'modelflare', 'modelgo'])
+      .toEqual(['aruhub', 'modelflare', 'modelgo', 'codeduo'])
   })
 
   it('retires Atlas Cloud without removing what saved providers resolve from the preset', () => {
@@ -216,6 +216,39 @@ describe('bundled provider presets', () => {
     expect(preset && presetMatchesBaseUrl(preset, ' HTTPS://API.MODELGO.AI/ ')).toBe(true)
     expect(selectableProviderPresets(BUNDLED_PROVIDER_PRESETS).map((candidate) => candidate.id))
       .toContain('modelgo')
+  })
+
+  it('bundles Code Duo with its sponsor badges, signup link and hyphenated Claude defaults', () => {
+    const preset = BUNDLED_PROVIDER_PRESETS.find((candidate) => candidate.id === 'codeduo')
+
+    expect(preset).toMatchObject({
+      name: 'Code Duo',
+      baseUrl: 'https://api.codeduo.ai',
+      apiFormat: 'anthropic',
+      authStrategy: 'auth_token',
+      websiteUrl: 'https://codeduo.ai',
+      apiKeyUrl: 'https://codeduo.ai/?utm_source=github&utm_medium=sponsor&utm_campaign=cc_haha_202612&utm_content=app',
+      promoText: 'Code Duo 面向开发者和团队提供 Claude、GPT、Gemini、Grok、DeepSeek、Kimi 等主流模型，价格低至官方 1.2 折，添加客服即可领取 5 额度体验金。',
+      featured: true,
+      isNew: true,
+      needsApiKey: true,
+      defaultModels: {
+        main: 'claude-opus-5-5',
+        fable: 'claude-fable-5-2',
+        haiku: 'claude-sonnet-5-5',
+        sonnet: 'claude-sonnet-5-5',
+        opus: 'claude-opus-5-5',
+      },
+      modelContextWindows: {
+        'claude-fable-5-2': 1000000,
+        'claude-opus-5-5': 1000000,
+        'claude-sonnet-5-5': 1000000,
+        'claude-sonnet-4-6': 200000,
+      },
+    })
+    expect(preset && presetMatchesBaseUrl(preset, ' HTTPS://API.CODEDUO.AI/ ')).toBe(true)
+    expect(selectableProviderPresets(BUNDLED_PROVIDER_PRESETS).map((candidate) => candidate.id))
+      .toContain('codeduo')
   })
 
   it('retires ApiSmart without removing what saved providers resolve from the preset', () => {

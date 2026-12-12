@@ -417,6 +417,32 @@ describe('fetchProviderModels', () => {
     expect(authHeaderOf(calls[0])).toBe('Bearer mgk_offline_fixture')
   })
 
+  test('discovers hyphenated Claude model ids from the Code Duo preset root', async () => {
+    const preset = PROVIDER_PRESETS.find((candidate) => candidate.id === 'codeduo')!
+    stubFetchSequence([() => jsonResponse({
+      object: 'list',
+      data: [
+        { id: 'claude-sonnet-5-5', type: 'model', display_name: 'claude-sonnet-5-5' },
+        { id: 'claude-opus-5-5', type: 'model', display_name: 'claude-opus-5-5' },
+        { id: 'claude-fable-5-2', type: 'model', display_name: 'claude-fable-5-2' },
+      ],
+    })])
+
+    const result = await fetchProviderModels({ baseUrl: preset.baseUrl, apiKey: 'sk-codeduo-offline-fixture' })
+
+    expect(result).toEqual({
+      ok: true,
+      models: [
+        { id: 'claude-fable-5-2' },
+        { id: 'claude-opus-5-5' },
+        { id: 'claude-sonnet-5-5' },
+      ],
+      endpoint: 'https://api.codeduo.ai/v1/models',
+    })
+    expect(calls[0].url).toBe('https://api.codeduo.ai/v1/models')
+    expect(authHeaderOf(calls[0])).toBe('Bearer sk-codeduo-offline-fixture')
+  })
+
   test('accepts models[]/items[]/bare arrays and string entries', async () => {
     const payloads: unknown[] = [
       { models: ['b-model', 'a-model'] },

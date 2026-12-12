@@ -38,6 +38,7 @@ import {
 import aruhubLogo from '../../../../docs/images/sponsors/aruhub-logo.png'
 import modelflareLogo from '../../../../docs/images/sponsors/modelflare-logo.png'
 import modelgoLogo from '../../../../docs/images/sponsors/modelgo-logo.svg'
+import codeduoLogo from '../../../../docs/images/sponsors/codeduo-logo.svg'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { useProviderStore } from '../../stores/providerStore'
 import { useUIStore } from '../../stores/uiStore'
@@ -102,6 +103,7 @@ const SPONSOR_LOGOS: Record<string, string> = {
   aruhub: aruhubLogo,
   modelflare: modelflareLogo,
   modelgo: modelgoLogo,
+  codeduo: codeduoLogo,
 }
 
 /** Section label inside the provider dialog — the same 13px label as a settings section. */
