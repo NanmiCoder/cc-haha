@@ -469,6 +469,20 @@ describe('AssistantMessage file references', () => {
     expect(getWorkspaceFile).toHaveBeenCalledWith('s1', 'src/app.ts')
   })
 
+  it.each(['https://example.com:443/page?q=a%2Fb#heading', 'http://localhost:5173'])('copies the exact href on right-click for %s', async (href) => {
+    render(<AssistantMessage sessionId="s1" content={`[open](${href})`} />)
+    const link = screen.getByRole('link', { name: 'open' })
+    expect(link).toHaveAttribute('href', href)
+    fireEvent.contextMenu(link)
+
+    const copy = await screen.findByRole('menuitem', { name: 'openWith.copyLink' })
+    expect(screen.getByRole('menuitem', { name: 'openWith.inAppBrowser' })).toBeInTheDocument()
+    expect(screen.getByRole('menuitem', { name: 'openWith.systemBrowser' })).toBeInTheDocument()
+    expect(screen.getByRole('separator')).toBeInTheDocument()
+    fireEvent.click(copy)
+    expect(copyTextToClipboard).toHaveBeenCalledWith(href)
+  })
+
   it('leaves the native context menu alone when the target is not a reference', () => {
     render(<AssistantMessage sessionId="s1" content={'普通文字，没有路径'} isStreaming={false} />)
     const event = new MouseEvent('contextmenu', { bubbles: true, cancelable: true })

@@ -12,14 +12,12 @@ const BASE = 'http://127.0.0.1:4321'
 const SESSION = 's1'
 
 describe('openWithContextForHref', () => {
-  it('localhost href → {kind:"url", url}', () => {
-    const result = openWithContextForHref('http://localhost:5173/', { sessionId: SESSION, serverBaseUrl: BASE })
-    expect(result).toEqual({ kind: 'url', url: 'http://localhost:5173/' })
-  })
-
-  it('remote href → {kind:"url", url}', () => {
-    const result = openWithContextForHref('https://example.com/page', { sessionId: SESSION, serverBaseUrl: BASE })
-    expect(result).toEqual({ kind: 'url', url: 'https://example.com/page' })
+  it.each([
+    ['http://localhost:5173', 'http://localhost:5173/'],
+    ['https://example.com:443/page?q=a%2Fb#heading', 'https://example.com/page?q=a%2Fb#heading'],
+  ])('keeps the original href %s alongside the URL used to open it', (href, url) => {
+    const result = openWithContextForHref(href, { sessionId: SESSION, serverBaseUrl: BASE })
+    expect(result).toEqual({ kind: 'url', url, href })
   })
 
   it('relative previewable path with workDir → absolutePath resolved', () => {

@@ -79,6 +79,10 @@ export function AssistantOutputTargetCard({ target, sessionId, workDir }: Props)
       <button
         type="button"
         onClick={handleOpen}
+        onContextMenu={isLocalhost ? (event) => {
+          event.preventDefault()
+          handleOpenWith(event)
+        } : undefined}
         aria-label={t('assistantOutputs.openAria', { title: target.title })}
         className="flex min-w-0 flex-1 cursor-pointer items-center gap-3 px-3 py-2.5 text-left transition-colors hover:bg-[var(--color-surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)]"
       >

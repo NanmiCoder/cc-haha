@@ -1082,6 +1082,7 @@ export const zh: Record<TranslationKey, string> = {
   'openWith.revealIn.win32': '在檔案總管中顯示',
   'openWith.revealIn.linux': '在檔案管理員中顯示',
   'openWith.revealIn.default': '在檔案管理員中顯示',
+  'openWith.copyLink': '複製連結',
   'openWith.copyPath': '複製路徑',
   'openWith.copyFileContent': '複製檔案內容',
   'openWith.fileType.document': '文件',
