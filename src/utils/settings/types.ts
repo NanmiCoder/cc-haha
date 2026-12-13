@@ -712,6 +712,23 @@ export const SettingsSchema = lazySchema(() =>
         .string()
         .optional()
         .describe('Controls the output style for assistant responses'),
+      customSystemPrompt: z
+        .object({
+          mode: z
+            .enum(['off', 'append', 'replace'])
+            .optional()
+            .describe(
+              'How `text` relates to the default system prompt: replace it, append to it, or leave the prompt unchanged',
+            ),
+          text: z
+            .string()
+            .optional()
+            .describe('Text used for the custom system prompt'),
+        })
+        .optional()
+        .describe(
+          'Settings-level system prompt customization. Same semantics as --system-prompt (replace) and --append-system-prompt (append); an explicit CLI flag still wins.',
+        ),
       language: z
         .string()
         .optional()
