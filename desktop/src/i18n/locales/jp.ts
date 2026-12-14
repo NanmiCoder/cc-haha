@@ -5713,6 +5713,8 @@ export const jp: Record<TranslationKey, string> = {
   'serverConnection.formWorkDirPlaceholder': "/workspace または /home/ubuntu/projects",
   'serverConnection.capabilitiesTitle': "リモート接続時の動作について",
   'serverConnection.capabilitiesRemoteHint': "セッション実行、リモートフォルダ選択、添付アップロード、プロバイダー、MCP、スキル、定期タスク、IM ボットはリモート上で動作します。ローカル専用機能（内蔵ローカル端末、ローカル IDE で開く、Computer Use、ループバック OAuth）は自動的にリモート向け案内に切り替わります。",
+  'serverConnection.unknownTasksTitle': "ローカルタスクの状態が不明です",
+  'serverConnection.unknownTasksBody': "ローカルタスクの状態を確認できませんでした。停止すると、作業やモバイル接続が中断される可能性があります。ローカルを実行したまま切り替えますか？",
   'serverConnection.busyDialogTitle': "ローカルで実行中のタスクまたは外出接続があります",
   'serverConnection.busyDialogBody': "現在 {tasks} 件のローカルタスクまたはモバイル接続が有効です。リモートへ切り替える際のローカルプロセスの扱いを選択してください。",
   'serverConnection.busyKeepLocal': "ローカルを維持して切替",
