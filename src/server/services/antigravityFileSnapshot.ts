@@ -281,12 +281,12 @@ function parseNulSeparatedPaths(raw: Buffer): string[] {
  * `headSha`. Paths absent from the returned map did not exist in `headSha`.
  * Returns `null` if git fails/times out so callers treat HEAD state as unknown.
  */
-async function readHeadTreeModes(
+async function readHeadTree(
   repoRoot: string,
   headSha: string,
   repoRelPaths: string[],
-): Promise<Map<string, string> | null> {
-  const modes = new Map<string, string>()
+): Promise<Map<string, { mode: string; oid: string }> | null> {
+  const entries = new Map<string, { mode: string; oid: string }>()
   for (let offset = 0; offset < repoRelPaths.length; offset += LS_TREE_CHUNK_SIZE) {
     const chunk = repoRelPaths.slice(offset, offset + LS_TREE_CHUNK_SIZE)
     const res = await runGitBytes(repoRoot, ['ls-tree', '-z', headSha, '--', ...chunk])
@@ -297,12 +297,24 @@ async function readHeadTreeModes(
       if (tab <= 0) continue
       const header = record.slice(0, tab)
       const filePath = record.slice(tab + 1)
-      const space = header.indexOf(' ')
-      if (space <= 0 || !filePath) continue
-      modes.set(filePath, header.slice(0, space))
+      const [mode, , oid] = header.split(' ')
+      if (mode && oid && filePath) entries.set(filePath, { mode, oid })
     }
   }
-  return modes
+  return entries
+}
+
+// A clean LF file need not have been checked out again since it was added.
+// cat-file --filters can synthesize CRLF for that file. Only use the LF form
+// if it is the exact Git blob, preserving literal CRLF and other filters.
+function alignHeadLineEndings(before: Buffer, after: Buffer, oid: string): Buffer {
+  if (!before.includes('\r\n') || !after.includes('\n') || after.includes('\r\n')) return before
+  const text = decodeStrictUtf8(before)
+  if (!text) return before
+  const lf = Buffer.from(text.replaceAll('\r\n', '\n'))
+  const hash = createHash(oid.length === 64 ? 'sha256' : 'sha1')
+    .update('blob ' + lf.length + '\0').update(lf).digest('hex')
+  return hash === oid ? lf : before
 }
 
 /**
@@ -758,12 +770,16 @@ export class AntigravityTurnFileTracker {
             }
           }
 
+          const toolOnlyPaths = new Set<string>()
           // Also check structured edit/write paths inside the repo that returned to
           // clean HEAD (no-op edit within the same turn) so we can suppress transcript fallback.
           for (const completedId of completedIdentities) {
             if (!isWithinDir(completedId, baseline.repoRoot)) continue
             const rel = normalizePosixPath(relative(baseline.repoRoot, completedId))
-            if (rel && !rel.startsWith('..')) candidates.add(rel)
+            if (rel && !rel.startsWith('..') && !candidates.has(rel)) {
+              toolOnlyPaths.add(rel)
+              candidates.add(rel)
+            }
           }
 
           const headUnchanged = postHead === baseline.headSha
@@ -776,16 +792,16 @@ export class AntigravityTurnFileTracker {
             pathsNeedingHeadLookup.push(repoRelPath)
           }
 
-          const headModes = baseline.headSha && pathsNeedingHeadLookup.length > 0
-            ? await readHeadTreeModes(baseline.repoRoot, baseline.headSha, pathsNeedingHeadLookup)
-            : new Map<string, string>()
+          const headTree = baseline.headSha && pathsNeedingHeadLookup.length > 0
+            ? await readHeadTree(baseline.repoRoot, baseline.headSha, pathsNeedingHeadLookup)
+            : new Map<string, { mode: string; oid: string }>()
 
           // Pre-fetch worktree-filtered HEAD contents (respects core.autocrlf / .gitattributes)
           // only for regular tracked blobs (100644/100755) with bounded concurrency.
           const headBlobs = new Map<string, Buffer | undefined>()
-          if (baseline.headSha && headModes) {
+          if (baseline.headSha && headTree) {
             const regularHeadPaths = pathsNeedingHeadLookup.filter((repoRelPath) => {
-              const mode = headModes.get(repoRelPath)
+              const mode = headTree.get(repoRelPath)?.mode
               return mode === '100644' || mode === '100755'
             })
             await runBounded(regularHeadPaths, CAT_FILE_CONCURRENCY, async (repoRelPath) => {
@@ -804,6 +820,10 @@ export class AntigravityTurnFileTracker {
             const inWorkDir = isWithinDir(canonicalAbsPath, canonicalWorkDir)
             if (!inWorkDir && !completedIdentities.has(canonicalAbsPath)) continue
 
+            const entry = headTree?.get(repoRelPath)
+            // An ignored file has no Git baseline. Leave it to the pending-tool
+            // pass below, which distinguishes an existing file from a creation.
+            if (!entry && toolOnlyPaths.has(repoRelPath)) continue
             let beforeBytes: Buffer | null | undefined
             if (baseline.dirtyBefore.has(repoRelPath)) {
               beforeBytes = baseline.dirtyBefore.get(repoRelPath)
@@ -811,13 +831,13 @@ export class AntigravityTurnFileTracker {
               beforeBytes = null
             } else if (headUnchanged && postDirty.get(repoRelPath) === '??') {
               beforeBytes = null
-            } else if (!headModes) {
+            } else if (!headTree) {
               // `git ls-tree` failed/timed out -> HEAD state unknown, skip rather than misreporting creation.
               beforeBytes = undefined
-            } else if (!headModes.has(repoRelPath)) {
+            } else if (!entry) {
               beforeBytes = null
             } else {
-              const mode = headModes.get(repoRelPath)
+              const mode = entry.mode
               if (mode !== '100644' && mode !== '100755') {
                 // Symlink (120000) or submodule (160000) in HEAD: skip safely.
                 beforeBytes = undefined
@@ -829,6 +849,9 @@ export class AntigravityTurnFileTracker {
 
             const afterBytes = await readSafeFileBytes(baseline.repoRoot, canonicalAbsPath)
             if (afterBytes === undefined) continue
+            if (entry && beforeBytes && afterBytes) {
+              beforeBytes = alignHeadLineEndings(beforeBytes, afterBytes, entry.oid)
+            }
             recordChange(canonicalAbsPath, beforeBytes, afterBytes)
           }
         }
