@@ -14,6 +14,7 @@ import { subagentsApi } from '../api/subagents'
 import { useTeamPlanStore } from './teamPlanStore'
 import { useTeamStore } from './teamStore'
 import { useSessionStore } from './sessionStore'
+import { useServerConnectionStore } from './serverConnectionStore'
 import { useCLITaskStore, type CLITaskSnapshot } from './cliTaskStore'
 import { useWorkflowStore } from './workflowStore'
 import { useSessionRuntimeStore } from './sessionRuntimeStore'
@@ -7221,11 +7222,15 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           useLivePreviewPipStore.getState().ingestComputerUseEvent(msg.preview, { turnActive })
         }
         break
-      case 'theme_state_updated':
+      case 'theme_state_updated': {
+        const { activeProfileId, switchGeneration } = useServerConnectionStore.getState()
         void import('./customThemeStore').then(({ useCustomThemeStore }) => {
+          const current = useServerConnectionStore.getState()
+          if (current.activeProfileId !== activeProfileId || current.switchGeneration !== switchGeneration) return
           useCustomThemeStore.getState().applySnapshot(msg.snapshot)
         })
         break
+      }
       case 'session_title_updated':
         useSessionStore.getState().updateSessionTitle(msg.sessionId, msg.title)
         useTabStore.getState().updateTabTitle(msg.sessionId, msg.title)

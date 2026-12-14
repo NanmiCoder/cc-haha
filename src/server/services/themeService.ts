@@ -384,9 +384,26 @@ export class ThemeService {
     return this.notifyListeners()
   }
 
+  private async allocateThemeId(seed: string): Promise<string> {
+    // Reserve filenames too: listThemes skips unreadable or malformed files.
+    await this.ensureDir()
+    const [files, themes] = await Promise.all([fs.readdir(this.getThemesDir()), this.listThemes()])
+    const occupied = new Set(files.map(file => file.toLowerCase()))
+    for (const theme of themes) occupied.add(`${theme.id}.json`)
+
+    // Truncation can leave a trailing hyphen that getThemePath would strip.
+    const base = normalizeThemeId(seed).replace(/-+$/, '')
+    let id = base
+    for (let n = 2; occupied.has(`${id}.json`); n++) {
+      const suffix = `-${n}`
+      id = `${base.slice(0, 48 - suffix.length).replace(/-+$/, '')}${suffix}`
+    }
+    return id
+  }
+
   async saveTheme(
     input: CustomThemeInput,
-    options?: { activate?: boolean; clearPreview?: boolean },
+    options?: { activate?: boolean; clearPreview?: boolean; preferredId?: string },
   ): Promise<{ theme: CustomThemeDefinition & { compiledTokens: Record<string, string>; contrast: ReturnType<typeof compileCustomTheme>['contrast'] }; snapshot: ThemeStateSnapshot }> {
     return this.enqueueWrite(async () => {
       const validation = validateThemeInput(input)
@@ -394,8 +411,11 @@ export class ThemeService {
         throw ApiError.badRequest(validation.errors.join('; '))
       }
 
-      const id = normalizeThemeId(input.id?.trim() || input.name)
-      const existing = await this.getTheme(id)
+      // Only an explicit edit target may replace a theme. Allocate names and
+      // imported manifest IDs inside the same write queue as the file write.
+      const target = input.id?.trim()
+      const id = target ? normalizeThemeId(target) : await this.allocateThemeId(options?.preferredId || input.name)
+      const existing = target ? await this.getTheme(id) : null
       const sanitizedVisuals = sanitizeCustomThemeVisuals(input.visuals)
       const compiled = compileCustomTheme({
         baseGround: input.baseGround,
