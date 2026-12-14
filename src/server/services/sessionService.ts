@@ -1375,6 +1375,12 @@ export class SessionService {
       return this.cloneSessionListSummary(await inFlight)
     }
 
+    // Share the read-only fallback with the reference picker and saved tabs
+    // outside the recent page. The gateway checks scope, mode and the full
+    // stat signature on each hit, so don't copy these rows into the file cache.
+    const compatible = this.localIndexGateway.getFileListSummary?.(filePath, stat)
+    if (compatible) return compatible
+
     const request = this.scanSessionListSummary(filePath, projectDir, stat)
     this.sessionListSummaryRequests.set(requestKey, request)
     try {
