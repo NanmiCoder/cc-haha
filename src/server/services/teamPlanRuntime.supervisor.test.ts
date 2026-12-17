@@ -1028,6 +1028,48 @@ test('ending a lead (/clear or deletion) stops its team and removes only its rev
   }
 }, 30_000)
 
+test('ending a lead leaves a same-name replacement and its tasks alone during worker shutdown', async () => {
+  const h = await startHarness(['reader'])
+  const runtime = await import('./teamPlanRuntime.js')
+  const { readTeamFile, writeTeamFileAsync } = await import('../../utils/swarm/teamHelpers.js')
+  const tasks = await import('../../utils/tasks.js')
+  const stop = h.service.stopSessionAndWait.bind(h.service)
+  let release!: () => void
+  const blocked = new Promise<void>(resolve => { release = resolve })
+  let stopping = false
+  const stopWorker = spyOn(h.service, 'stopSessionAndWait').mockImplementation(async (id, ...args) => {
+    if (id === h.memberIds.reader) {
+      stopping = true
+      await blocked
+    }
+    return stop(id, ...args)
+  })
+  const end = runtime.endTeamsForParent(h.parentId)
+  try {
+    await h.waitFor(() => stopping, 'original worker shutdown')
+    const roster = readTeamFile(h.teamName)!
+    const successor = { ...roster, createdAt: roster.createdAt + 1, members: [] }
+    const listId = tasks.getCanonicalTeamTaskListId(h.teamName)
+    let successorTask!: string
+    await tasks.withTaskListLifecycleLock(listId, async () => {
+      await tasks.beginTaskListLifecycle(listId, { teamName: h.teamName, createdAt: successor.createdAt, leadSessionId: h.parentId })
+      await writeTeamFileAsync(h.teamName, successor)
+      successorTask = await tasks.createTask(listId, { subject: 'Successor work', description: '', status: 'in_progress', blocks: [], blockedBy: [], metadata: { teamPlanId: h.planId } })
+    })
+    release()
+    await end
+    expect(h.service.hasSession(h.memberIds.reader!)).toBe(false)
+    expect(readTeamFile(h.teamName)).toEqual(successor)
+    expect(await tasks.getTask(listId, successorTask)).toMatchObject({ subject: 'Successor work', metadata: { teamPlanId: h.planId } })
+    expect((await tasks.getTask(listId, successorTask))?.metadata?.teamRuntimeInterrupted).toBeUndefined()
+  } finally {
+    release()
+    await end.catch(() => {})
+    stopWorker.mockRestore()
+    await h.cleanup()
+  }
+}, 30_000)
+
 test('a newly unblocked task wakes its idle owner once', async () => {
   const { setTeamRuntimeTimingForTests } = await import('./teamPlanRuntime.js')
   setTeamRuntimeTimingForTests({ unblockedTaskWakeDelayMs: 0 })

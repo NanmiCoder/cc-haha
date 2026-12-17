@@ -5,6 +5,9 @@ import { z } from 'zod/v4'
 import { teamPlanRuntimeSchema, type TeamPlanAction, type TeamPlanIdentity, type TeamPlanRecord } from '../../shared/teamPlan.js'
 import { approveTeamPlan, cancelTeamPlan, findTeamPlanForSession, mutateTeamPlan, readTeamPlan, replaceTeamPlan, TeamPlanError } from '../../utils/swarm/teamPlanStore.js'
 import { resolvePresetProviderRuntime } from '../../utils/swarm/teamPlanPresetRuntime.js'
+import { readTeamFile } from '../../utils/swarm/teamHelpers.js'
+import { teamControlIdentity } from '../../utils/swarm/teamRuntimeControlStore.js'
+import { getCanonicalTeamTaskListId, withTaskListLifecycleLock } from '../../utils/tasks.js'
 
 const identitySchema = z.object({
   sessionId: z.string().min(1), planId: z.string().min(1), incarnationId: z.string().min(1), expectedRevision: z.number().int().positive(),
@@ -173,13 +176,27 @@ export class TeamPlanService {
       this.approving.delete(current.planId)
     }
   }
-  /**
-   * `cancel` ends a team no member joined (a plan under review, or a launch that
-   * failed before any member started) together with its plan; `end` ends an
-   * interrupted team whose members did start. Either leaves nothing behind that
-   * would still read as a team in progress.
-   */
+  private async end(teamName: string, action: TeamPlanAction): Promise<TeamPlanRecord> {
+    const plan = await withTaskListLifecycleLock(getCanonicalTeamTaskListId(teamName), async () => {
+      const current = await readTeamPlan(teamName)
+      const roster = readTeamFile(teamName)
+      if (!current || !roster || teamControlIdentity(roster).incarnationId !== action.incarnationId ||
+          current.planId !== action.planId || current.sessionId !== action.sessionId || current.incarnationId !== action.incarnationId || current.revision !== action.expectedRevision) {
+        throw new TeamPlanError('Plan changed; refresh before continuing')
+      }
+      if (current.state !== 'interrupted') throw new TeamPlanError('Only an interrupted team can be ended')
+      // Cleanup removes the plan on success. Leave it untouched until then so
+      // a cleanup failure can be retried using the same action and revision.
+      if (!await this.runtime.end?.(current)) throw new TeamPlanError('Plan changed; refresh before continuing')
+      return { ...current, state: 'cancelled' as const, feedback: action.feedback, revision: current.revision + 1, updatedAt: Date.now() }
+    })
+    try { await this.runtime.notifyLeader?.(plan, 'ended') } catch { /* The team is already gone. */ }
+    return plan
+  }
+
+  /** Cancel removes an unstarted team; End removes an interrupted team. */
   async action(teamName: string, kind: 'return' | 'cancel' | 'retry' | 'end', action: TeamPlanAction): Promise<TeamPlanRecord> {
+    if (kind === 'end') return this.end(teamName, action)
     if (kind === 'retry') {
       const plan = await mutateTeamPlan(teamName, action, current => {
         if (current.state !== 'launch_failed') throw new TeamPlanError('Only failed launches can retry')
@@ -201,22 +218,14 @@ export class TeamPlanService {
       return plan
     }
     const plan = await mutateTeamPlan(teamName, action, current => {
-      if (kind === 'return' && current.state !== 'draft' && current.state !== 'review_pending') throw new TeamPlanError('Only a pending plan can return to planning')
-      if (kind === 'end' && current.state !== 'interrupted') throw new TeamPlanError('Only an interrupted team can be ended')
-      return { ...current, state: kind === 'return' ? 'draft' : 'cancelled', feedback: action.feedback }
+      if (current.state !== 'draft' && current.state !== 'review_pending') throw new TeamPlanError('Only a pending plan can return to planning')
+      return { ...current, state: 'draft', feedback: action.feedback }
     })
-    let notice: TeamPlanLeaderNotice = kind === 'return' ? 'returned' : 'cancelled'
-    if (kind === 'end') {
-      await this.runtime.end?.(plan)
-      notice = 'ended'
-    }
     try {
-      await this.runtime.notifyLeader?.(plan, notice)
+      await this.runtime.notifyLeader?.(plan, 'returned')
     } catch (error) {
       // The control transition already committed. Preserve the delivery failure
-      // on the durable draft instead of inviting a duplicate control action; a
-      // removed team has no record left to keep it on.
-      if (notice === 'ended') return plan
+      // on the durable draft instead of inviting a duplicate control action.
       return mutateTeamPlan(teamName, { ...plan, expectedRevision: plan.revision }, current => ({ ...current, controlDeliveryError: error instanceof Error ? error.message : String(error) }))
     }
     return plan

@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { migrationMaintenance } from '../migrationMaintenance.js'
+import { readdirSync } from 'node:fs'
 import { readdir, readFile, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { isValidTeamMemberName, teamPlanRecordSchema, type TeamPlanRecord, type TeamPlanMember, type TeamPlanTask } from '../../shared/teamPlan.js'
@@ -16,7 +17,7 @@ import { readTeamPlan, findTeamPlanForSession, mutateTeamPlan, setRunningMemberR
 import { cleanupTeamDirectories, getTeamDir, mutateTeamFileAsync, readTeamFile, type TeamFile } from '../../utils/swarm/teamHelpers.js'
 import { getTeamsDir as getTeamsDirectory } from '../../utils/envUtils.js'
 import { TEAM_LEAD_NAME } from '../../utils/swarm/constants.js'
-import { createTask, deleteTask, listTasks, updateTask, withTaskListLifecycleLock, getCanonicalTeamTaskListId, type Task } from '../../utils/tasks.js'
+import { createTask, deleteTask, listTasks, updateTask, withTaskListLifecycleLock, getCanonicalTeamTaskListId, readTaskListLifecycleState, type Task, type TaskListLifecycleToken } from '../../utils/tasks.js'
 import { parseMemberCommand } from '../../utils/swarm/memberCommand.js'
 import { readUnreadMessages, readMailboxHistory, markMessagesAsReadByPredicate, writeToMailbox, createIdleNotification, formatTeammateMessages, isShutdownRequest, type TeammateMessage } from '../../utils/teammateMailbox.js'
 import { formatTeammateAutoContinuePrompt, isTransientTurnFailure, summarizeTurnFailure, TEAMMATE_AUTO_CONTINUE_DELAYS_MS } from '../../utils/swarm/turnFailure.js'
@@ -1279,9 +1280,9 @@ export async function changeTeamMemberRuntime(
   return { agentId, name, model: resolved.runtime.modelId, providerId: resolved.runtime.providerId === CLAUDE_OFFICIAL_PROVIDER_ID ? null : resolved.runtime.providerId, providerName: resolved.providerName }
 }
 
-export function stopTeamPlanRuntime(planId: string): Promise<void> {
+export function stopTeamPlanRuntime(planId: string, expectedLifecycle?: TaskListLifecycleToken): Promise<void> {
   if (!launches.has(planId)) return Promise.resolve()
-  const operation = stopTeamPlanRuntimeOnce(planId)
+  const operation = stopTeamPlanRuntimeOnce(planId, expectedLifecycle)
   stoppingOperations.add(operation)
   void operation.finally(() => {
     stoppingOperations.delete(operation)
@@ -1290,7 +1291,7 @@ export function stopTeamPlanRuntime(planId: string): Promise<void> {
   return operation
 }
 
-async function stopTeamPlanRuntimeOnce(planId: string): Promise<void> {
+async function stopTeamPlanRuntimeOnce(planId: string, expectedLifecycle?: TaskListLifecycleToken): Promise<void> {
   const launch = launches.get(planId)
   if (!launch) return
   launch.stopped = true
@@ -1298,9 +1299,16 @@ async function stopTeamPlanRuntimeOnce(planId: string): Promise<void> {
   if (launch.timer) clearInterval(launch.timer)
   for (const worker of launch.workers.values()) cancelAutoContinue(worker)
   launches.delete(planId)
-  await Promise.allSettled(launch.children.map(id => conversationService.stopSessionAndWait(id)))
+  if (expectedLifecycle) {
+    await Promise.all(launch.children.map(id => conversationService.stopSessionAndWait(id, undefined, { keepTeamWorkers: true, requireExit: true })))
+    await Promise.all([...launch.workers.values()].map(worker => worker.starting))
+  } else {
+    await Promise.allSettled(launch.children.map(id => conversationService.stopSessionAndWait(id)))
+  }
   const plan = launch.plan
-  await withTaskListLifecycleLock(getCanonicalTeamTaskListId(plan.teamName), async () => {
+  const listId = getCanonicalTeamTaskListId(plan.teamName)
+  await withTaskListLifecycleLock(listId, async () => {
+    if (expectedLifecycle && !await matchesTeamLifecycle(listId, expectedLifecycle)) return
     const team = readTeamFile(plan.teamName)
     if (!team || incarnationOf(team) !== plan.incarnationId) return
     await mutateTeamFileAsync(plan.teamName, current => {
@@ -1310,7 +1318,13 @@ async function stopTeamPlanRuntimeOnce(planId: string): Promise<void> {
         return launch.released ? [{ ...member, isActive: false, terminated: true }] : []
       }) }
     })
-    if (launch.released) return
+    if (launch.released) {
+      const tasks = await listTasks(getCanonicalTeamTaskListId(plan.teamName))
+      for (const task of tasks.filter(task => task.metadata?.teamPlanId === plan.planId && task.status === 'in_progress')) {
+        await updateTask(getCanonicalTeamTaskListId(plan.teamName), task.id, { metadata: { ...task.metadata, teamRuntimeInterrupted: true } })
+      }
+      return
+    }
     // Nothing started, so the team goes back to how it was before approval.
     // Tasks left behind read as work in progress, and a plan revised before it
     // is approved again would leave them unfinished for good.
@@ -1325,12 +1339,6 @@ async function stopTeamPlanRuntimeOnce(planId: string): Promise<void> {
         .catch(error => console.error('[TeamPlanRuntime] cannot reset runtime control of a launch that did not start', error))
     }
   })
-  if (launch.released) {
-    const tasks = await listTasks(getCanonicalTeamTaskListId(plan.teamName))
-    for (const task of tasks.filter(task => task.metadata?.teamPlanId === plan.planId && task.status === 'in_progress')) {
-      await updateTask(getCanonicalTeamTaskListId(plan.teamName), task.id, { metadata: { ...task.metadata, teamRuntimeInterrupted: true } })
-    }
-  }
 }
 
 export async function launchTeamPlanRuntime(plan: TeamPlanRecord): Promise<{ memberIds: Record<string, string> }> {
@@ -1693,18 +1701,66 @@ export async function stopTeamPlanRuntimesForParent(parentSessionId: string, opt
  * longer deletes them on exit because a desktop lead process restarts often.
  */
 export async function endTeamsForParent(parentSessionId: string): Promise<void> {
-  await stopTeamPlanRuntimesForParent(parentSessionId)
-  let names: string[] = []
+  let names: string[]
   try {
-    names = await readdir(getTeamsDirectory())
-  } catch {
-    return
+    names = readdirSync(getTeamsDirectory())
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
+    throw error
   }
-  for (const name of names) {
-    const team = readTeamFile(name)
-    if (!team || team.leadSessionId !== parentSessionId || !team.reviewRequired) continue
-    await cleanupTeamDirectories(name).catch(error => console.error(`[TeamPlanRuntime] cannot remove ended team ${name}`, error))
+  const teams = names.map(name => readTeamFile(name))
+    .filter((team): team is TeamFile => !!team?.reviewRequired && team.leadSessionId === parentSessionId)
+  await Promise.all(teams.map(team => endCapturedTeam(team, parentSessionId)))
+}
+
+async function matchesTeamLifecycle(listId: string, expected: TaskListLifecycleToken): Promise<boolean> {
+  const { activeIdentity, generation } = await readTaskListLifecycleState(listId)
+  return generation === expected.generation && (!activeIdentity || (
+    activeIdentity.teamName === expected.identity.teamName &&
+    activeIdentity.createdAt === expected.identity.createdAt &&
+    activeIdentity.leadSessionId === expected.identity.leadSessionId
+  ))
+}
+
+async function endCapturedTeam(team: TeamFile, leadSessionId: string, unlessStarted = false): Promise<boolean> {
+  const { name, createdAt } = team
+  const incarnationId = incarnationOf(team)
+  const listId = getCanonicalTeamTaskListId(name)
+  const owners = () => getTeamRuntimeLaunches(leadSessionId, name).filter(owner => owner.plan.incarnationId === incarnationId)
+  const capture = await withTaskListLifecycleLock(listId, async () => {
+    const { generation, activeIdentity } = await readTaskListLifecycleState(listId)
+    const current = readTeamFile(name)
+    if (!current || incarnationOf(current) !== incarnationId || (activeIdentity && (
+      activeIdentity.teamName !== name || activeIdentity.createdAt !== createdAt || activeIdentity.leadSessionId !== leadSessionId
+    ))) return
+    if (unlessStarted && current.members.some(member => member.agentId !== current.leadAgentId)) return
+    return {
+      lifecycle: { generation, identity: { teamName: name, createdAt, leadSessionId } },
+      sessionIds: current.members.flatMap(member => member.agentId !== current.leadAgentId &&
+        member.backendType === 'process' && member.sessionId && member.sessionId !== leadSessionId ? [member.sessionId] : []),
+    }
+  })
+  if (!capture) return false
+  const { lifecycle, sessionIds } = capture
+  const owned = owners()
+  const workers = new Set(owned.flatMap(launch => launch.children))
+  await Promise.all([
+    ...owned.map(launch => stopTeamPlanRuntime(launch.plan.planId, lifecycle)),
+    ...sessionIds.filter(id => !workers.has(id)).map(id => conversationService.stopSessionAndWait(id, undefined, { keepTeamWorkers: true, requireExit: true })),
+  ])
+  const ended = await withTaskListLifecycleLock(listId, async () => {
+    if (!await matchesTeamLifecycle(listId, lifecycle)) return false
+    const current = readTeamFile(name)
+    if (current && incarnationOf(current) !== incarnationId) return false
+    await Promise.all(owners().map(launch => stopTeamPlanRuntime(launch.plan.planId, lifecycle)))
+    await cleanupTeamDirectories(name, lifecycle)
+    return true
+  })
+  if (ended && conversationService.hasSession(leadSessionId)) {
+    await conversationService.requestControl(leadSessionId, { subtype: 'team_runtime_ended', team_name: name, created_at: createdAt })
+      .catch(error => console.error(`[TeamPlanRuntime] the lead could not drop ended team ${name}`, error))
   }
+  return ended
 }
 
 /**
@@ -1718,16 +1774,7 @@ export async function endTeamsForParent(parentSessionId: string): Promise<void> 
 export async function endTeamOfPlan(plan: TeamPlanRecord, options: { unlessStarted?: boolean } = {}): Promise<boolean> {
   const team = readTeamFile(plan.teamName)
   if (!team || team.leadSessionId !== plan.sessionId || incarnationOf(team) !== plan.incarnationId) return false
-  if (options.unlessStarted && team.members.some(member => member.agentId !== team.leadAgentId)) return false
-  for (const [planId, launch] of [...launches]) {
-    if (launch.parentId === plan.sessionId && launch.plan.teamName === plan.teamName) await stopTeamPlanRuntime(planId)
-  }
-  await cleanupTeamDirectories(plan.teamName)
-  if (conversationService.hasSession(plan.sessionId)) {
-    await conversationService.requestControl(plan.sessionId, { subtype: 'team_runtime_ended', team_name: plan.teamName })
-      .catch(error => console.error(`[TeamPlanRuntime] the lead could not drop ended team ${plan.teamName}`, error))
-  }
-  return true
+  return endCapturedTeam(team, plan.sessionId, options.unlessStarted)
 }
 
 // Restarts of a lead (and of the server itself) must find the hooks in place

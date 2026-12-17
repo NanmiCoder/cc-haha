@@ -131,7 +131,7 @@ describe('ending a team at the user\'s request', () => {
       expect(readTeamFile('review')).toBeNull()
       expect(await readTeamPlan('review')).toBeNull()
       expect(await listTasks(getCanonicalTeamTaskListId('review'))).toEqual([])
-      expect(controls).toEqual([{ subtype: 'team_runtime_ended', team_name: 'review' }])
+      expect(controls).toEqual([{ subtype: 'team_runtime_ended', team_name: 'review', created_at: 1 }])
     } finally {
       hasSession.mockRestore()
       control.mockRestore()

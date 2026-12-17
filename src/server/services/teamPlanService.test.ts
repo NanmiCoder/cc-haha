@@ -263,6 +263,40 @@ test('only an interrupted team can be ended, and ending removes it', async () =>
   expect(notices).toEqual(['ended'])
 })
 
+test('failed End leaves the interrupted action retryable at the same revision', async () => {
+  const { getTeamDir } = await import('../../utils/swarm/teamHelpers.js')
+  const notices: string[] = []
+  let attempts = 0
+  const service = new TeamPlanService({
+    validate: async plan => plan,
+    launch: async () => { throw Object.assign(new Error('release interrupted'), { executionStarted: true }) },
+    stop: async () => {},
+    end: async () => {
+      if (++attempts === 1) throw new Error('task cleanup failed')
+      await rm(getTeamDir('review'), { recursive: true })
+      return true
+    },
+    notifyLeader: async (_plan, kind) => { notices.push(kind) },
+  })
+  const pending = await ready()
+  await service.approve('review', identity(pending))
+  const interrupted = await settle('interrupted')
+  const action = identity(interrupted)
+  await expect(service.action('review', 'end', action)).rejects.toThrow('task cleanup failed')
+  expect(await readTeamPlan('review')).toEqual(interrupted)
+  expect(notices).toEqual([])
+  await expect(service.action('review', 'end', { ...action, expectedRevision: action.expectedRevision - 1 })).rejects.toThrow('Plan changed')
+
+  const concurrent = await Promise.allSettled([
+    service.action('review', 'end', action),
+    service.action('review', 'end', action),
+  ])
+  expect(concurrent.map(result => result.status).sort()).toEqual(['fulfilled', 'rejected'])
+  expect(attempts).toBe(2)
+  expect(await readTeamPlan('review')).toBeNull()
+  expect(notices).toEqual(['ended'])
+})
+
 test('partial execution failure and lost running process cannot replay approved work', async () => {
   const plan = await ready()
   const service = new TeamPlanService({ validate: async item => item, launch: async () => { throw Object.assign(new Error('release interrupted'), { executionStarted: true }) }, stop: async () => {} })
