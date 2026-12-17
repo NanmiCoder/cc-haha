@@ -224,12 +224,14 @@ export async function writePermissionRequest(
   const lockFilePath = join(lockDir, '.lock')
   await writeFile(lockFilePath, '', 'utf-8')
 
-  let release: (() => Promise<void>) | undefined
+  let release: lockfile.GuardedLock | undefined
   try {
-    release = await lockfile.lock(lockFilePath)
+    release = await lockfile.lockGuarded(lockFilePath)
 
     // Write the request file
+    release.assertHeld()
     await writeFile(pendingPath, jsonStringify(request, null, 2), 'utf-8')
+    release.assertHeld()
 
     logForDebugging(
       `[PermissionSync] Wrote pending request ${request.id} from ${request.workerName} for ${request.toolName}`,
@@ -376,9 +378,9 @@ export async function resolvePermission(
 
   await writeFile(lockFilePath, '', 'utf-8')
 
-  let release: (() => Promise<void>) | undefined
+  let release: lockfile.GuardedLock | undefined
   try {
-    release = await lockfile.lock(lockFilePath)
+    release = await lockfile.lockGuarded(lockFilePath)
 
     // Read the pending request
     let content: string
@@ -417,6 +419,7 @@ export async function resolvePermission(
     }
 
     // Write to resolved directory
+    release.assertHeld()
     await writeFile(
       resolvedPath,
       jsonStringify(resolvedRequest, null, 2),
@@ -424,7 +427,9 @@ export async function resolvePermission(
     )
 
     // Remove from pending directory
+    release.assertHeld()
     await unlink(pendingPath)
+    release.assertHeld()
 
     logForDebugging(
       `[PermissionSync] Resolved request ${requestId} with ${resolution.decision}`,

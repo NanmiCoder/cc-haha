@@ -10,7 +10,7 @@ export class TeamPlanError extends Error {
   constructor(message: string, public status = 409) { super(message) }
 }
 const planPath = (name: string) => join(getTeamDir(name), 'plan.json')
-const locked = <T>(name: string, run: () => Promise<T>) => withTaskListLifecycleLock(getCanonicalTeamTaskListId(name), run)
+const locked = <T>(name: string, run: (assertHeld: () => void) => Promise<T>) => withTaskListLifecycleLock(getCanonicalTeamTaskListId(name), run)
 
 async function incarnation(teamName: string, sessionId: string): Promise<string> {
   const team = await readTeamFileAsync(teamName)
@@ -30,11 +30,12 @@ export async function readTeamPlan(teamName: string): Promise<TeamPlanRecord | n
   return parsed.data
 }
 
-async function writePlan(plan: TeamPlanRecord, path = planPath(plan.teamName)): Promise<void> {
+async function writePlan(plan: TeamPlanRecord, assertHeld: () => void, path = planPath(plan.teamName)): Promise<void> {
   await mkdir(getTeamDir(plan.teamName), { recursive: true })
   const temp = `${path}.${randomUUID()}.tmp`
   try {
     await writeFile(temp, JSON.stringify(teamPlanRecordSchema.parse(plan), null, 2))
+    assertHeld()
     await rename(temp, path)
   } finally { await unlink(temp).catch(() => {}) }
 }
@@ -66,14 +67,14 @@ export function validateTeamPlanGraph(plan: Pick<TeamPlanRecord, 'members' | 'ta
 }
 
 export async function ensureTeamDraft(teamName: string, sessionId: string, leaderRuntime: TeamPlanRuntime, initial: TeamPlanPatch & { workDir?: string } = {}): Promise<TeamPlanRecord> {
-  return locked(teamName, async () => {
+  return locked(teamName, async assertHeld => {
     const incarnationId = await incarnation(teamName, sessionId)
     const existing = await readTeamPlan(teamName)
     if (existing && existing.incarnationId === incarnationId) return existing
     const now = Date.now()
     const plan = teamPlanRecordSchema.parse({ schemaVersion: 1, planId: randomUUID(), sessionId, teamName, incarnationId, revision: 1, state: 'draft', workDir: initial.workDir ?? process.cwd(), leaderRuntime, agentCatalog: initial.agentCatalog, members: initial.members ?? [], tasks: initial.tasks ?? [], createdAt: now, updatedAt: now })
     validateTeamPlanGraph(plan)
-    await writePlan(plan)
+    await writePlan(plan, assertHeld)
     return plan
   })
 }
@@ -85,14 +86,14 @@ async function requireCurrent(teamName: string, identity: TeamPlanIdentity): Pro
 }
 
 export async function mutateTeamPlan(teamName: string, identity: TeamPlanIdentity, update: (plan: TeamPlanRecord) => Promise<TeamPlanRecord> | TeamPlanRecord): Promise<TeamPlanRecord> {
-  return locked(teamName, async () => {
+  return locked(teamName, async assertHeld => {
     const plan = await requireCurrent(teamName, identity)
     if (plan.revision !== identity.expectedRevision) throw new TeamPlanError('Plan changed; refresh before continuing')
     const next = await update(structuredClone(plan))
     next.revision = plan.revision + 1
     next.updatedAt = Date.now()
     validateTeamPlanGraph(next)
-    await writePlan(next)
+    await writePlan(next, assertHeld)
     return next
   })
 }
@@ -129,13 +130,13 @@ export function submitTeamPlan(teamName: string, identity: TeamPlanIdentity, pat
   })
 }
 export async function stageMember(teamName: string, member: TeamPlanMember): Promise<TeamPlanRecord> {
-  return locked(teamName, async () => {
+  return locked(teamName, async assertHeld => {
     let plan = await readTeamPlan(teamName)
     if (!plan) throw new TeamPlanError('Create the team draft first')
     await requireCurrent(teamName, { ...plan, expectedRevision: plan.revision })
     if (await isTeamExecutionApproved(teamName, member.name)) throw new TeamPlanError(`A running team already has member ${member.name}. Give it more work with SendMessage instead; a stopped member restarts from its saved conversation when messaged.`)
     if (plan.state === 'running') {
-      await writeFile(join(getTeamDir(teamName), `plan-${plan.planId}.json`), JSON.stringify(plan, null, 2))
+      await writePlan(plan, assertHeld, join(getTeamDir(teamName), `plan-${plan.planId}.json`))
       plan = { ...plan, parentPlanId: plan.planId, planId: randomUUID(), revision: 0, state: 'draft', members: [], tasks: [], approvedSnapshot: undefined, launch: undefined }
     }
     if (plan.state !== 'draft' && plan.state !== 'review_pending') throw new TeamPlanError('Plan is not editable')
@@ -148,7 +149,7 @@ export async function stageMember(teamName: string, member: TeamPlanMember): Pro
     plan.revision++
     plan.updatedAt = Date.now()
     validateTeamPlanGraph(plan)
-    await writePlan(plan)
+    await writePlan(plan, assertHeld)
     return plan
   })
 }
@@ -159,7 +160,7 @@ export async function stageMember(teamName: string, member: TeamPlanMember): Pro
  * to an earlier plan of the team, archived when members were added later.
  */
 export async function setRunningMemberRuntime(teamName: string, planId: string, memberId: string, runtime: TeamPlanRuntime, providerName: string): Promise<TeamPlanRecord> {
-  return locked(teamName, async () => {
+  return locked(teamName, async assertHeld => {
     const current = await readTeamPlan(teamName)
     let plan = current?.planId === planId ? current : null
     let path = planPath(teamName)
@@ -182,7 +183,7 @@ export async function setRunningMemberRuntime(teamName: string, planId: string, 
       revision: plan.revision + 1,
       updatedAt: Date.now(),
     }
-    await writePlan(next, path)
+    await writePlan(next, assertHeld, path)
     return next
   })
 }
@@ -244,7 +245,7 @@ export async function isTeamExecutionApproved(teamName: string, memberName?: str
 
 export async function approveTeamPlan(teamName: string, identity: TeamPlanIdentity, requestId: string, validated: TeamPlanRecord): Promise<{ plan: TeamPlanRecord; committed: boolean }> {
   if (!requestId.trim()) throw new TeamPlanError('requestId is required', 400)
-  return locked(teamName, async () => {
+  return locked(teamName, async assertHeld => {
     const plan = await requireCurrent(teamName, identity)
     if (plan.approvedSnapshot?.requestId === requestId) return { plan, committed: false }
     if (plan.revision !== identity.expectedRevision || validated.revision !== plan.revision) throw new TeamPlanError('Plan changed; review it again')
@@ -252,7 +253,7 @@ export async function approveTeamPlan(teamName: string, identity: TeamPlanIdenti
     validateTeamPlanGraph(validated, true)
     const now = Date.now()
     const next: TeamPlanRecord = { ...plan, members: validated.members, state: 'launching', revision: plan.revision + 1, updatedAt: now, approvedSnapshot: { revision: plan.revision, members: structuredClone(validated.members), tasks: structuredClone(plan.tasks), leaderRuntime: structuredClone(plan.leaderRuntime), approvedAt: now, requestId }, launch: { ...plan.launch, status: 'pending' } }
-    await writePlan(next)
+    await writePlan(next, assertHeld)
     return { plan: next, committed: true }
   })
 }
@@ -262,7 +263,7 @@ export async function cancelTeamPlan(
   identity: TeamPlanIdentity,
   feedback?: string,
 ): Promise<{ plan: TeamPlanRecord; cancelledPlan: TeamPlanRecord; restoredParent: boolean }> {
-  return locked(teamName, async () => {
+  return locked(teamName, async assertHeld => {
     const plan = await requireCurrent(teamName, identity)
     if (plan.revision !== identity.expectedRevision) throw new TeamPlanError('Plan changed; refresh before continuing')
     if (plan.state === 'running') throw new TeamPlanError('Use the running team stop control')
@@ -301,14 +302,15 @@ export async function cancelTeamPlan(
       ) {
         const restored: TeamPlanRecord = { ...archived, updatedAt: now }
         validateTeamPlanGraph(restored)
-        await writePlan(restored)
+        await writePlan(restored, assertHeld)
+        assertHeld()
         await unlink(archivePath).catch(() => {})
         return { plan: restored, cancelledPlan, restoredParent: true }
       }
     }
 
     validateTeamPlanGraph(cancelledPlan)
-    await writePlan(cancelledPlan)
+    await writePlan(cancelledPlan, assertHeld)
     return { plan: cancelledPlan, cancelledPlan, restoredParent: false }
   })
 }
