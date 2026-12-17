@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 
-import { applyUpstreamHeaders, resolveUpstreamHeaders } from './upstreamHeaders.js'
+import { applyUpstreamHeaders, probeClientHeaders, probeSystemBlocks, resolveUpstreamHeaders } from './upstreamHeaders.js'
 
 const OPENCODE_GO_HEADERS = {
   'User-Agent': 'cc-haha/$VERSION',
@@ -120,4 +120,27 @@ describe('applyUpstreamHeaders', () => {
     }
   })
 
+})
+
+describe('probeClientHeaders', () => {
+  test('identifies as the CLI and lets a preset replace the identity', () => {
+    const headers = probeClientHeaders()
+    expect(headers['User-Agent']).toMatch(/^claude-cli\//)
+    expect(headers['x-app']).toBe('cli')
+
+    // A preset that deliberately names its own client must still win; the
+    // case-insensitive replace is what prevents sending both values.
+    const merged = applyUpstreamHeaders(headers, { 'user-agent': 'preset/1' })
+    expect(merged['User-Agent']).toBeUndefined()
+    expect(merged['user-agent']).toBe('preset/1')
+  })
+})
+
+describe('probeSystemBlocks', () => {
+  test('carries the plain CLI system prefix', () => {
+    const blocks = probeSystemBlocks()
+    expect(blocks).toHaveLength(1)
+    expect(blocks[0].type).toBe('text')
+    expect(blocks[0].text).toContain('Claude Code')
+  })
 })

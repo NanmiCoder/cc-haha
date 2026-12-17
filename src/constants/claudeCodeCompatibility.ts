@@ -18,6 +18,15 @@ export const CLAUDE_CODE_BILLING_HEADER_PREFIX = 'x-anthropic-billing-header:'
  */
 export const CLAUDE_CODE_WIRE_ENTRYPOINT = 'cli'
 
+/**
+ * The system block that names the client at the head of every CLI request (see
+ * getCLISyspromptPrefix). Gateways that only serve Claude Code look for one of
+ * these in the body as well as for the User-Agent.
+ */
+export const CLAUDE_CODE_SYSPROMPT_PREFIX = `You are Claude Code, Anthropic's official CLI for Claude.`
+export const CLAUDE_AGENT_SDK_CLAUDE_CODE_PRESET_PREFIX = `You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.`
+export const CLAUDE_AGENT_SDK_SYSPROMPT_PREFIX = `You are a Claude agent, built on Anthropic's Claude Agent SDK.`
+
 export function formatClaudeCodeBillingHeader(options: {
   fingerprint: string
   entrypoint?: string
