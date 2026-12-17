@@ -111,7 +111,7 @@ The most common failure is a **white background**. A white-backed image becomes 
 
 Custom pet packages live in `${CLAUDE_CONFIG_DIR:-~/.claude}/cc-haha/pets`, and there's an **Open folder** button at the bottom of the settings page. Each pet gets its own subdirectory containing `pet.json` and its images.
 
-There's no delete button in the UI yet. To remove one: select a built-in pet first, click **Open folder**, delete only that pet's subdirectory, then click **Refresh** back in settings. Don't delete the whole `pets` or `cc-haha` directory.
+To delete one, click **Delete** on its card under **Your pets** in settings and confirm: the pet's subdirectory is removed entirely and cannot be recovered. If the deleted pet is the one currently selected, the app first switches you back to the first built-in pet automatically. To remove one by hand instead: select a built-in pet first, click **Open folder**, delete only that pet's subdirectory, then click **Refresh** back in settings. Don't delete the whole `pets` or `cc-haha` directory.
 
 A hand-edited `pet.json` or a swapped image may fail validation; invalid packages are skipped and reported in the settings page.
 
