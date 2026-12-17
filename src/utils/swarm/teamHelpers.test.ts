@@ -27,8 +27,10 @@ import { ensureTeamDraft, readTeamPlan, replaceTeamPlan, stageMember } from './t
 import { ensureTeamRuntimeControl, mutateTeamRuntimeControl, readTeamRuntimeControl, teamControlIdentity } from './teamRuntimeControlStore.js'
 import {
   createPermissionRequest,
+  pollForResponse,
   readPendingPermissions,
   readResolvedPermission,
+  removeWorkerResponse,
   resolvePermission,
   writePermissionRequest,
 } from './permissionSync.js'
@@ -326,16 +328,16 @@ test('losing the permission lock leaves the request pending', async () => {
   })
 })
 
-for (const stage of ['pending', 'resolved'] as const) {
-  test(`permission decision stays consistent when the lock is lost after the move to ${stage}`, async () => {
+for (const stage of ['pending', 'resolved', 'consumed'] as const) {
+  test(`permission decision stays consistent on retry after lock loss: ${stage}`, async () => {
     await withTeamFixture(async teamName => {
       const request = createPermissionRequest({
         teamName, workerId: 'worker-0', workerName: 'worker-0',
         toolName: 'Read', toolUseId: 'read-1', input: { file: 'original' }, description: 'Read file',
       })
       await writePermissionRequest(request)
-      const target = join(getTeamDir(teamName), 'permissions', stage, `${request.id}.json`)
-      const published = stage === 'resolved'
+      const published = stage !== 'pending'
+      const target = join(getTeamDir(teamName), 'permissions', published ? 'resolved' : 'pending', `${request.id}.json`)
       const move = fs.rename
       const lease = interruptibleLock()
       const interrupt = spyOn(fs, 'rename').mockImplementation(async (from, to) => {
@@ -360,11 +362,22 @@ for (const stage of ['pending', 'resolved'] as const) {
         expect(pending[0]?.resolvedBy).toBeUndefined()
         expect(await readResolvedPermission(request.id, teamName)).toBeNull()
       }
+      if (stage === 'consumed') {
+        expect(await pollForResponse(request.id, request.workerName, teamName)).toMatchObject({
+          decision: 'approved', updatedInput: { file: 'edited' },
+        })
+        await removeWorkerResponse(request.id, request.workerName, teamName)
+        expect(await readResolvedPermission(request.id, teamName)).toBeNull()
+      }
       expect(await resolvePermission(request.id, { decision: 'rejected', resolvedBy: 'worker' }, teamName)).toBe(!published)
-      const final = await readResolvedPermission(request.id, teamName)
-      expect(final?.status).toBe(published ? 'approved' : 'rejected')
-      expect(final?.updatedInput).toEqual(published ? { file: 'edited' } : undefined)
       expect(await readPendingPermissions(teamName)).toEqual([])
+      const final = await readResolvedPermission(request.id, teamName)
+      if (stage === 'consumed') {
+        expect(final).toBeNull()
+      } else {
+        expect(final?.status).toBe(published ? 'approved' : 'rejected')
+        expect(final?.updatedInput).toEqual(published ? { file: 'edited' } : undefined)
+      }
     })
   })
 }
