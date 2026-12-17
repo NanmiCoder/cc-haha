@@ -1793,6 +1793,33 @@ describe('TeamService', () => {
     }
   })
 
+  it('lets team control writes proceed while a workbench archive is being saved', async () => {
+    const name = 'workbench-archive-lock'
+    const leadSessionId = 'archive-lock-lead'
+    await writeTeamConfig(name, makeTeamConfig({ name, leadSessionId }))
+    const entered = Promise.withResolvers<TeamWorkbenchSnapshot>()
+    const barrier = Promise.withResolvers<void>()
+    const internals = service as unknown as {
+      archiveWorkbenchSnapshotInternal(snapshot: TeamWorkbenchSnapshot): Promise<unknown>
+    }
+    const saveArchive = internals.archiveWorkbenchSnapshotInternal.bind(service)
+    const archive = spyOn(internals, 'archiveWorkbenchSnapshotInternal').mockImplementation(async snapshot => {
+      entered.resolve(snapshot)
+      await barrier.promise
+      return saveArchive(snapshot)
+    })
+    const workbench = service.getWorkbench(name)
+    try {
+      const { team } = await entered.promise
+      const { ensureTeamRuntimeControl } = await import('../../utils/swarm/teamRuntimeControlStore.js')
+      const identity = { leadSessionId, incarnationId: team.incarnationId }
+      expect(await ensureTeamRuntimeControl(name, identity, 'archive-lock-owner')).toMatchObject({ status: 'paused' })
+    } finally {
+      barrier.resolve()
+      try { await workbench } finally { archive.mockRestore() }
+    }
+  })
+
   it('persists a terminal lifecycle receipt and rejects stale same-name cleanup and writes', async () => {
     const directoryName = 'my-lifecycle-team'
     const canonicalName = 'My Lifecycle Team'

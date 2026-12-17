@@ -1922,7 +1922,7 @@ export class TeamService {
       if (!snapshot) throw ApiError.notFound(`Team not found: ${name}`)
       return { snapshot, archive: null }
     }
-    return withTaskListLifecycleLock(getCanonicalTeamTaskListId(name), async () => {
+    const snapshot = await withTaskListLifecycleLock(getCanonicalTeamTaskListId(name), async () => {
       const config = await this.loadTeamConfig(name)
       const taskListId = getCanonicalTeamTaskListId(config.name)
       const discoveredTeam = await this.getTeam(name)
@@ -1960,9 +1960,11 @@ export class TeamService {
         tasks,
         messages,
       }
-      const archive = await this.archiveWorkbenchSnapshotInternal(snapshot)
-      return { snapshot, archive }
+      return snapshot
     })
+    // Reuse the archived document without holding the control lock during its write.
+    const archive = await this.archiveWorkbenchSnapshotInternal(snapshot)
+    return { snapshot, archive }
   }
 
   /**
