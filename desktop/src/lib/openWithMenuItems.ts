@@ -12,6 +12,7 @@ import { sessionsApi } from '../api/sessions'
 import type { OpenTarget } from '../stores/openTargetStore'
 import { workspaceOpen } from './workspace/openTarget'
 import { useOpenTargetStore } from '../stores/openTargetStore'
+import { useUIStore } from '../stores/uiStore'
 import { reportOpenFailure } from './systemFileOpen'
 import { getSideChatWorkDir, resolveWorkspaceSessionId } from './sideChatSessions'
 import type { PreviewLinkTarget } from './previewLinkRouter'
@@ -63,8 +64,6 @@ export function openWithMenuDeps(
     ...(useOpenTargetStore.getState().editorTargetId
       ? { preferredEditorTargetId: useOpenTargetStore.getState().editorTargetId ?? undefined }
       : {}),
-    // A URL context has no path and no readable contents, so the copy entries are
-    // left out entirely rather than shown disabled.
     ...(ctx.kind === 'file'
       ? {
           ...(omitCopyPath
@@ -82,7 +81,13 @@ export function openWithMenuDeps(
             })().catch(() => {})
           },
         }
-      : {}),
+      : {
+          copyLink: (href: string) => {
+            void copyTextToClipboard(href).then((copied) => {
+              if (!copied) useUIStore.getState().addToast({ type: 'error', message: t('common.copyFailed') })
+            })
+          },
+        }),
     t,
   }
 }

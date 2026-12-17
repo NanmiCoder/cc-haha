@@ -43,8 +43,9 @@ export function openWithContextForHref(
   opts: { sessionId: string; serverBaseUrl: string; workDir?: string },
 ): OpenWithContext | null {
   const c = classifyPreviewLink(href)
-  if ((c.kind === 'browser-localhost' || c.kind === 'remote') && c.url) {
-    return { kind: 'url', url: c.url }
+  if (typeof href === 'string' && (c.kind === 'browser-localhost' || c.kind === 'remote') && c.url) {
+    // 打开时沿用分类后的 URL，复制时保留链接原文。
+    return { kind: 'url', url: c.url, href }
   }
   if (c.kind === 'file-preview' && c.path) {
     return { kind: 'file', absolutePath: resolveAbsoluteOpenPath(c.path, opts.workDir), relPath: c.path, previewable: true }

@@ -1,10 +1,13 @@
+import { OpenWithMenu } from '@/components/composite/OpenWithMenu'
 import { Button } from '@/components/ui/Button'
+import { buildOpenWithMenuItemsForHref } from '@/lib/openWithMenuItems'
+import type { OpenWithItem } from '@/lib/openWithItems'
 import { openSessionSource, sessionSourceTitle } from '@/lib/sessionNavigation'
-import { memo, useCallback, useMemo } from 'react'
+import { memo, useCallback, useMemo, useState } from 'react'
 import type { MouseEvent as ReactMouseEvent, ReactNode } from 'react'
 import { Box, Puzzle, SquareSlash, UsersRound } from 'lucide-react'
 import type { UIAttachment } from '../../types/chat'
-import { useTranslation } from '../../i18n'
+import { useTranslation, type TranslationKey } from '../../i18n'
 import { isAntigravitySwarmRequest, stripAgentTeamRequest } from '../../lib/agentTeamRequest'
 import { stripBrowserUseRequest } from '../../lib/browserUseRequest'
 import { openPreviewLink } from '../../lib/openPreviewLink'
@@ -83,6 +86,7 @@ export const UserMessage = memo(function UserMessage({
   renderMarkdown = false,
 }: Props) {
   const t = useTranslation()
+  const [openWith, setOpenWith] = useState<{ items: OpenWithItem[]; anchor: DOMRect } | null>(null)
   const hasText = content.trim().length > 0
   const actionBarEditAction = useMemo<MessageEditAction | undefined>(
     () => editAction
@@ -126,6 +130,23 @@ export const UserMessage = memo(function UserMessage({
     },
     [sessionId],
   )
+
+  const handleLinkContextMenu = useCallback((event: ReactMouseEvent<HTMLDivElement>) => {
+    if (!sessionId) return
+    const link = (event.target as HTMLElement).closest<HTMLAnchorElement>('a[href]')
+    if (!link) return
+    const href = link.getAttribute('href')
+    if (!href || !/^https?:\/\//i.test(href)) return
+
+    event.preventDefault()
+    const anchor = link.getBoundingClientRect()
+    void buildOpenWithMenuItemsForHref(href, {
+      sessionId,
+      t: (key, vars) => t(key as TranslationKey, vars),
+    }).then((items) => {
+      if (items.length > 0) setOpenWith({ items, anchor })
+    })
+  }, [sessionId, t])
 
   const renderText = (text: string, key: number): ReactNode[] =>
     splitTextByUrls(text).map((segment, index) =>
@@ -304,6 +325,7 @@ export const UserMessage = memo(function UserMessage({
             return (
               <div
                 data-message-body="user"
+                onContextMenu={!actionMenu.enabled ? handleLinkContextMenu : undefined}
                 className={[
                   'min-w-0 max-w-full rounded-[var(--radius-xl)] rounded-br-[var(--radius-xs)] bg-[var(--color-surface-user-msg)] px-4 py-2.5 chat-reading-text text-[var(--color-text-primary)]',
                   shouldRenderMarkdown ? 'break-words' : 'whitespace-pre-wrap break-words',
@@ -339,6 +361,9 @@ export const UserMessage = memo(function UserMessage({
             placement="overlay"
             timestamp={timestamp}
           />
+        )}
+        {openWith && (
+          <OpenWithMenu items={openWith.items} anchor={openWith.anchor} onClose={() => setOpenWith(null)} />
         )}
         {actionMenu.sheet}
       </div>

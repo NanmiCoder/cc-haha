@@ -30,6 +30,9 @@ vi.mock('../../stores/openTargetStore', () => ({
 
 const openPreviewFn = vi.hoisted(() => vi.fn().mockResolvedValue(undefined))
 
+const copyTextToClipboard = vi.hoisted(() => vi.fn().mockResolvedValue(true))
+vi.mock('../../lib/clipboard', () => ({ copyTextToClipboard }))
+
 const reportOpenFailure = vi.hoisted(() => vi.fn())
 vi.mock('../../lib/systemFileOpen', async (orig) => ({
   ...(await orig<Record<string, unknown>>()),
@@ -92,6 +95,7 @@ const spacedWindowsTarget: AssistantOutputTarget = {
 }
 
 afterEach(() => {
+  copyTextToClipboard.mockClear()
   reportOpenFailure.mockReset()
   openBrowser.mockReset()
   ensureTargets.mockReset().mockResolvedValue(undefined)
@@ -122,6 +126,19 @@ describe('AssistantOutputTargetCard', () => {
     // subtitle equals the title for localhost, so the URL renders exactly once.
     expect(screen.getAllByText('http://localhost:5173/')).toHaveLength(1)
     expect(screen.getByText('assistantOutputs.kind.localhost')).toBeInTheDocument()
+  })
+
+  it.each(['right-click', 'Open with'])('copies the localhost card href via %s', async (entry) => {
+    const href = 'http://localhost:5173'
+    render(<AssistantOutputTargetCard target={{ ...localhostTarget, href }} sessionId="s1" />)
+    if (entry === 'right-click') {
+      fireEvent.contextMenu(screen.getByRole('button', { name: 'assistantOutputs.openAria' }))
+    } else {
+      fireEvent.click(screen.getByRole('button', { name: 'openWith.title' }))
+    }
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'openWith.copyLink' }))
+    expect(copyTextToClipboard).toHaveBeenCalledWith(href)
+    expect(openBrowser).not.toHaveBeenCalled()
   })
 
   it('renders an Office artifact with its concrete document type', () => {
