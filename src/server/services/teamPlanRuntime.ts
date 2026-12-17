@@ -3,8 +3,9 @@ import { migrationMaintenance } from '../migrationMaintenance.js'
 import { readdirSync } from 'node:fs'
 import { readdir, readFile, stat } from 'node:fs/promises'
 import { join } from 'node:path'
-import { isValidTeamMemberName, teamPlanRecordSchema, type TeamPlanRecord, type TeamPlanMember, type TeamPlanTask } from '../../shared/teamPlan.js'
+import { isValidTeamMemberName, teamPlanRecordSchema, type TeamPlanAction, type TeamPlanRecord, type TeamPlanMember, type TeamPlanTask } from '../../shared/teamPlan.js'
 import { conversationService } from './conversationService.js'
+import { sessionService } from './sessionService.js'
 import type { TeamPlanLeaderNotice } from './teamPlanService.js'
 import { teamLaunchFailedNotice, teamLaunchedNotice, teamPlanNotice, teamStoppedNotice } from '../../utils/swarm/teamLeadNotice.js'
 import { ProviderService } from './providerService.js'
@@ -13,7 +14,7 @@ import { normalizeExplicitClaudeOfficialModelId } from './claudeOfficialRuntime.
 import { getModelReasoningCapabilityOverride, isModelReasoningEffort, normalizeModelReasoningEffort } from '../../shared/modelReasoning.js'
 import { getPresetDefaultEnv, getPresetReasoningProviderKind } from './providerRuntimeEnv.js'
 import { validateTeamPlanPresetSource } from '../../utils/swarm/teamPlanPresetSource.js'
-import { readTeamPlan, findTeamPlanForSession, mutateTeamPlan, setRunningMemberRuntime, TeamPlanError } from '../../utils/swarm/teamPlanStore.js'
+import { readTeamPlan, findTeamPlanForSession, mutateTeamPlan, setRunningMemberRuntime, TeamPlanError, validateTeamPlanGraph } from '../../utils/swarm/teamPlanStore.js'
 import { cleanupTeamDirectories, getTeamDir, mutateTeamFileAsync, readTeamFile, type TeamFile } from '../../utils/swarm/teamHelpers.js'
 import { getTeamsDir as getTeamsDirectory } from '../../utils/envUtils.js'
 import { TEAM_LEAD_NAME } from '../../utils/swarm/constants.js'
@@ -23,6 +24,7 @@ import { readUnreadMessages, readMailboxHistory, markMessagesAsReadByPredicate, 
 import { formatTeammateAutoContinuePrompt, isTransientTurnFailure, summarizeTurnFailure, TEAMMATE_AUTO_CONTINUE_DELAYS_MS } from '../../utils/swarm/turnFailure.js'
 import { getClaudeAgentModelFamily } from '../../utils/model/agentModelRouting.js'
 import { getCanonicalName } from '../../utils/model/model.js'
+import { logForDebugging } from '../../utils/debug.js'
 import { powerActivityClock } from './powerActivityClock.js'
 import { teamService } from './teamService.js'
 import { deleteTeamRuntimeControlIfUnstarted, ensureTeamRuntimeControl, mutateTeamRuntimeControl, readTeamRuntimeControl, teamControlIdentity } from '../../utils/swarm/teamRuntimeControlStore.js'
@@ -1232,6 +1234,10 @@ function ensureRuntimeHooks(): void {
 
 export type TeamMemberRuntimeChange = { providerId: string | null; modelId: string; effortLevel?: string }
 
+export function isReviewedTeamWorker(team: TeamFile, entry: MemberEntry): boolean {
+  return entry.agentId !== team.leadAgentId && (entry.planMemberId !== undefined || (team.reviewRequired === true && entry.backendType === 'process'))
+}
+
 /** Saving a paused member changes its approved runtime, never its process. */
 export async function changeTeamMemberRuntime(
   teamName: string,
@@ -1493,28 +1499,80 @@ export async function quiesceTeamPlanRuntimesForMigration(): Promise<void> {
   }
 }
 
-/**
- * Rebuild the supervisor for an approved team whose server-side owner was lost
- * (server or app restart). Members start dormant and restart from their own
- * transcripts as soon as the lead or the user messages them.
- */
+const recoveries = new Map<string, { plan: TeamPlanRecord; operation: Promise<TeamPlanRecord | null> }>()
+
+export function isTeamPlanRecoveryPending(team: { teamName: string; incarnationId: string }): boolean {
+  return [...recoveries.values()].some(({ plan }) => plan.teamName === team.teamName && plan.incarnationId === team.incarnationId)
+}
+
+export async function recoverTeamPlanRuntime(plan: TeamPlanRecord, action: TeamPlanAction): Promise<TeamPlanRecord> {
+  if (recoveries.has(plan.planId)) throw new TeamPlanError('Team recovery is already in progress')
+  const recovery = migrationMaintenance.track(restoreTeamPlanRuntime(plan, action))
+  recoveries.set(plan.planId, { plan, operation: recovery })
+  try {
+    const restored = await recovery
+    if (!restored) throw new TeamPlanError('The original team could not be restored', 422)
+    return restored
+  } finally {
+    recoveries.delete(plan.planId)
+  }
+}
+
 export async function rehydrateTeamPlanRuntime(plan: TeamPlanRecord): Promise<boolean> {
-  if (migrationMaintenance.isActive) return false
-  if (plan.state !== 'running' || !plan.approvedSnapshot || launches.has(plan.planId)) return launches.has(plan.planId)
+  if (plan.state !== 'running') return false
+  return Boolean(await (recoveries.get(plan.planId)?.operation ?? restoreTeamPlanRuntime(plan)))
+}
+
+function reviewedWorkerEntry(team: TeamFile, plan: TeamPlanRecord, member: TeamPlanMember): MemberEntry | undefined {
+  const savedId = plan.launch?.memberIds?.[member.id]
+  return team.members.find(entry => entry.agentId !== team.leadAgentId && entry.name === member.name &&
+    entry.backendType === 'process' && entry.sessionId &&
+    (savedId ? entry.sessionId === savedId && (entry.planMemberId === undefined || entry.planMemberId === member.id) : entry.planMemberId === member.id))
+}
+
+async function canRestoreReviewedWorker(entry: MemberEntry): Promise<boolean> {
+  // A worker still waiting for its first assignment has no conversation yet.
+  const id = entry.sessionId!
+  return entry.awaitingDependencies === true || conversationService.hasSession(id) || !!await sessionService.findSessionFile(id)
+}
+
+// Rebuild the supervisor without starting member processes or sending work.
+async function restoreTeamPlanRuntime(plan: TeamPlanRecord, action?: TeamPlanAction, strict = false): Promise<TeamPlanRecord | null> {
+  if (migrationMaintenance.isActive) {
+    if (action) throw new TeamPlanError('Team recovery is temporarily unavailable', 503)
+    return null
+  }
+  if (!plan.approvedSnapshot) return null
+  const existing = launches.get(plan.planId)
+  if (!action && !strict && existing) return plan
   const team = readTeamFile(plan.teamName)
-  if (!team || team.leadSessionId !== plan.sessionId || incarnationOf(team) !== plan.incarnationId) return false
-  const hasOwner = getTeamRuntimeLaunches(plan.sessionId, plan.teamName).some(owner => owner.running)
-  const priorControl = await readTeamRuntimeControl(plan.teamName, teamControlIdentity(team))
+  if (!team || team.leadSessionId !== plan.sessionId || incarnationOf(team) !== plan.incarnationId) return null
+  if (action && !plan.approvedSnapshot.members.every(member => reviewedWorkerEntry(team, plan, member))) return null
+  if (existing?.running && strict && existing.workers.size === plan.approvedSnapshot.members.length &&
+      plan.approvedSnapshot.members.every(member => {
+        const known = existing.workers.get(member.id)
+        return known?.member.name === member.name && known.sessionId === reviewedWorkerEntry(team, plan, member)?.sessionId
+      })) return plan
+  const identity = teamControlIdentity(team)
+  const priorControl = await readTeamRuntimeControl(plan.teamName, identity)
+  const hasOwner = getTeamRuntimeLaunches(plan.sessionId, plan.teamName).some(owner => owner.running && owner.plan.incarnationId === plan.incarnationId)
+  if (action && hasOwner && priorControl?.status !== 'paused') throw new TeamPlanError('Pause the team before recovering its members')
   const pausedByUser = priorControl?.status === 'paused' || priorControl?.status === 'pausing'
-  const control = await ensureTeamRuntimeControl(plan.teamName, teamControlIdentity(team), teamRuntimeOwnerId, { recoverOwner: !hasOwner })
-  const memberIds = plan.launch?.memberIds ?? {}
+  const control = await ensureTeamRuntimeControl(plan.teamName, identity, teamRuntimeOwnerId, { recoverOwner: !hasOwner })
   const workers = new Map<string, WorkerRuntime>()
   let taskMapping: Record<string, string> | undefined
   for (const member of plan.approvedSnapshot.members) {
-    const sessionId = memberIds[member.id] ?? team.members.find(entry => entry.planMemberId === member.id && entry.backendType === 'process')?.sessionId
-    if (!sessionId) continue
-    const entry = team.members.find(candidate => candidate.sessionId === sessionId)
-    if (!entry) continue
+    const entry = reviewedWorkerEntry(team, plan, member)
+    if (!entry?.sessionId) {
+      if (strict) return null
+      continue
+    }
+    const sessionId = entry.sessionId
+    const known = existing?.workers.get(member.id)
+    if (known?.sessionId === sessionId) {
+      workers.set(member.id, known)
+      continue
+    }
     const worker: WorkerRuntime = { member, sessionId, stoppedByUser: pausedByUser, released: true, autoContinueAttempts: 0, restartHistory: [], restartsExhausted: false, wokenForTaskIds: new Set() }
     // The restart ended a member that was still at work. Nothing wakes it by
     // itself, and the lead would wait for its report: the user's next message
@@ -1532,52 +1590,159 @@ export async function rehydrateTeamPlanRuntime(plan: TeamPlanRecord): Promise<bo
     }
     workers.set(member.id, worker)
   }
-  if (workers.size === 0) return false
-  // Another start may have re-owned the team while the task list was read.
-  if (launches.has(plan.planId)) return true
+  if (workers.size === 0) return null
+  const bySession = new Map([...workers.values()].map(worker => [worker.sessionId, worker.member]))
+  const syncRoster = () => mutateTeamFileAsync(plan.teamName, current => {
+    if (incarnationOf(current) !== plan.incarnationId) return
+    return { ...current, members: current.members.map(entry => {
+      const { sessionId } = entry
+      if (!sessionId) return entry
+      const member = bySession.get(sessionId)
+      if (!member) return entry
+      const next = { ...entry, model: member.runtime.modelId, providerId: member.runtime.providerId, providerName: member.providerName, effortLevel: member.runtime.effortLevel }
+      return !conversationService.hasSession(sessionId) ? { ...next, isActive: false, terminated: true } : next
+    }) }
+  })
+  const pausedAt = control.pausedAt ?? control.updatedAt
+  // Do not publish recovery until stale commands are out of the live inboxes.
+  const restoredPlan = action ? await mutateTeamPlan(plan.teamName, action, async current => {
+    const latest = await readTeamRuntimeControl(plan.teamName, identity)
+    if (latest?.status !== 'paused' || latest.revision !== control.revision) throw new TeamPlanError('Team control changed; refresh before continuing')
+    const roster = readTeamFile(plan.teamName)
+    if (!roster || incarnationOf(roster) !== plan.incarnationId) throw new TeamPlanError('The original team could not be restored', 422)
+    for (const member of plan.approvedSnapshot!.members) {
+      const entry = reviewedWorkerEntry(roster, plan, member)
+      if (!entry || entry.sessionId !== workers.get(member.id)?.sessionId || !await canRestoreReviewedWorker(entry)) {
+        throw new TeamPlanError('The original team could not be restored', 422)
+      }
+    }
+    await clearObsoleteTeamCommands(plan.teamName, workers.values(), pausedAt)
+    await syncRoster()
+    return { ...current, state: 'running', launch: { ...current.launch, status: 'running', error: undefined } }
+  }) : plan
+  if (strict) await syncRoster()
+  const registered = launches.get(plan.planId)
+  if (registered) {
+    if (strict && registered.running && registered.plan.incarnationId === plan.incarnationId) {
+      for (const [id, worker] of workers) {
+        if (!registered.workers.has(id)) registered.workers.set(id, worker)
+      }
+      registered.children = [...new Set([...registered.children, ...bySession.keys()])]
+    }
+    return restoredPlan
+  }
   ensureRuntimeHooks()
   const launch: TeamLaunch = {
-    parentId: plan.sessionId, plan, createdAt: team.createdAt, released: true, running: true,
-    ...(control.status !== 'running' ? { pausedAt: control.pausedAt ?? Date.now() } : {}),
-    children: [...workers.values()].map(worker => worker.sessionId), workers, supervising: false, stopped: false,
+    parentId: plan.sessionId, plan: restoredPlan, createdAt: team.createdAt, released: true, running: true,
+    ...(control.status !== 'running' ? { pausedAt } : {}),
+    children: [...bySession.keys()], workers, supervising: false, stopped: false,
     permissionMode: conversationService.getSessionPermissionMode(plan.sessionId), createdTaskIds: [],
   }
   launches.set(plan.planId, launch)
-  await mutateTeamFileAsync(plan.teamName, current => {
-    if (incarnationOf(current) !== plan.incarnationId) return
-    const sessions = new Set(launch.children)
-    return { ...current, members: current.members.map(entry => {
-      if (!entry.sessionId || !sessions.has(entry.sessionId)) return entry
-      const member = [...workers.values()].find(worker => worker.sessionId === entry.sessionId)!.member
-      const next = { ...entry, model: member.runtime.modelId, providerId: member.runtime.providerId, providerName: member.providerName, effortLevel: member.runtime.effortLevel }
-      return !conversationService.hasSession(entry.sessionId) ? { ...next, isActive: false, terminated: true } : next
-    }) }
-  }).catch(() => undefined)
+  if (!action && !strict) await syncRoster().catch(error => {
+    logForDebugging(`[TeamPlanRuntime] Could not refresh roster for ${plan.planId}: ${error}`, { level: 'warn' })
+  })
   startSupervisor(launch)
-  return true
+  return restoredPlan
+}
+
+async function readArchivedTeamPlans(current: TeamPlanRecord): Promise<TeamPlanRecord[]> {
+  const dir = getTeamDir(current.teamName)
+  const plans: TeamPlanRecord[] = []
+  for (const file of await readdir(dir)) {
+    if (!/^plan-[a-f0-9-]{36}\.json$/i.test(file)) continue
+    try {
+      const plan = teamPlanRecordSchema.parse(JSON.parse(await readFile(join(dir, file), 'utf8')))
+      if (plan.teamName === current.teamName && plan.sessionId === current.sessionId && plan.incarnationId === current.incarnationId &&
+          file === `plan-${plan.planId}.json` && plan.planId !== current.planId) plans.push(plan)
+    } catch {
+      // Resume checks required archives against the parent links and roster.
+    }
+  }
+  return plans
+}
+
+/** Validate the named team even when a view already restored some of its workers. */
+export async function restoreReviewedTeamForResume(team: TeamFile): Promise<TeamLaunch[]> {
+  const identity = teamControlIdentity(team)
+  const incomplete = () => new TeamPlanError('Could not restore all team members. Try again.', 503)
+  const current = await readTeamPlan(team.name)
+  if (!current || current.teamName !== team.name || current.sessionId !== identity.leadSessionId || current.incarnationId !== identity.incarnationId) throw incomplete()
+  const plans = new Map([current, ...await readArchivedTeamPlans(current)].map(plan => [plan.planId, plan]))
+  const parents = new Set<string>()
+  for (let id = current.parentPlanId; id !== undefined;) {
+    const parent = plans.get(id)
+    if (id === current.planId || !parent || parent.state !== 'running' || parents.has(id)) throw incomplete()
+    parents.add(id)
+    id = parent.parentPlanId
+  }
+  const running = [...plans.values()].filter(plan => plan.state === 'running' && (
+    plan.planId === current.planId || parents.has(plan.planId) ||
+    plan.approvedSnapshot?.members.some(member => reviewedWorkerEntry(team, plan, member))
+  ))
+  const expected = new Map<string, Map<string, MemberEntry>>()
+  const rosterEntries = new Set<MemberEntry>()
+  const sessions = new Set<string>()
+  for (const plan of running) {
+    const approved = plan.approvedSnapshot
+    if (!approved) throw incomplete()
+    try {
+      validateTeamPlanGraph(approved, true)
+    } catch (error) {
+      if (!(error instanceof TeamPlanError)) throw error
+      throw incomplete()
+    }
+    const entries = new Map<string, MemberEntry>()
+    for (const member of approved.members) {
+      const entry = reviewedWorkerEntry(team, plan, member)
+      if (!entry?.sessionId || !member.agentSnapshot || sessions.has(entry.sessionId) || entries.has(member.id)) throw incomplete()
+      sessions.add(entry.sessionId)
+      rosterEntries.add(entry)
+      entries.set(member.id, entry)
+    }
+    if (Object.keys(plan.launch?.memberIds ?? {}).some(id => !entries.has(id))) throw incomplete()
+    expected.set(plan.planId, entries)
+  }
+  if (team.members.some(entry => isReviewedTeamWorker(team, entry) && !rosterEntries.has(entry))) throw incomplete()
+  for (const entry of rosterEntries) {
+    if (!await canRestoreReviewedWorker(entry)) throw incomplete()
+  }
+
+  for (const plan of running) {
+    if (recoveries.has(plan.planId) || !await restoreTeamPlanRuntime(plan, undefined, true)) throw incomplete()
+  }
+  const owners = getTeamRuntimeLaunches(identity.leadSessionId, team.name).filter(owner => owner.running && owner.plan.incarnationId === identity.incarnationId)
+  if (owners.length !== expected.size || owners.some(owner => {
+    const entries = expected.get(owner.plan.planId)
+    return !entries || entries.size !== owner.workers.size || [...owner.workers].some(([id, worker]) => {
+      const entry = entries.get(id)
+      return !entry || worker.member.name !== entry.name || worker.sessionId !== entry.sessionId
+    })
+  })) throw incomplete()
+  return owners
 }
 
 /** Restore every approved launch (current and archived parent plans) of a lead's team. */
-export async function rehydrateTeamPlanRuntimesForSession(sessionId: string): Promise<boolean> {
-  const current = await findTeamPlanForSession(sessionId)
-  if (!current) return false
-  const plans: TeamPlanRecord[] = [current]
-  try {
-    for (const file of await readdir(getTeamDir(current.teamName))) {
-      if (!/^plan-[a-f0-9-]{36}\.json$/i.test(file)) continue
-      try {
-        const archived = teamPlanRecordSchema.parse(JSON.parse(await readFile(join(getTeamDir(current.teamName), file), 'utf8')))
-        if (archived.incarnationId === current.incarnationId && archived.sessionId === sessionId) plans.push(archived)
-      } catch {
-        // An unreadable archive cannot be restored; the live plan still can.
-      }
-    }
-  } catch {
-    // No team directory: nothing to restore.
+export async function rehydrateTeamPlanRuntimesForSession(
+  sessionId: string,
+  { teamName, allowPartialArchives = false }: { teamName?: string; allowPartialArchives?: boolean } = {},
+): Promise<boolean> {
+  const current = teamName ? await readTeamPlan(teamName) : await findTeamPlanForSession(sessionId)
+  if (!current || current.sessionId !== sessionId || (teamName && current.teamName !== teamName)) return false
+  let archives: TeamPlanRecord[] = []
+  try { archives = await readArchivedTeamPlans(current) }
+  catch (error) {
+    if (!allowPartialArchives && (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    logForDebugging(`[TeamPlanRuntime] Could not read archives for ${current.teamName}: ${error}`, { level: 'warn' })
   }
-  let restored = false
-  for (const plan of plans) {
-    if (plan.state === 'running' && await rehydrateTeamPlanRuntime(plan)) restored = true
+  let restored = await rehydrateTeamPlanRuntime(current)
+  for (const plan of archives) {
+    try {
+      if (await rehydrateTeamPlanRuntime(plan)) restored = true
+    } catch (error) {
+      if (!allowPartialArchives) throw error
+      logForDebugging(`[TeamPlanRuntime] Could not restore archived plan ${plan.planId}: ${error}`, { level: 'warn' })
+    }
   }
   return restored
 }

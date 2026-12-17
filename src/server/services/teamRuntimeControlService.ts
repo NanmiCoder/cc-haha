@@ -2,9 +2,10 @@ import { type TeamRuntimeControlAction, type TeamRuntimeControlIdentity, type Te
 import { ensureTeamRuntimeControl, mutateTeamRuntimeControl, readTeamRuntimeControl, teamControlIdentity } from '../../utils/swarm/teamRuntimeControlStore.js'
 import { TeamPlanError } from '../../utils/swarm/teamPlanStore.js'
 import { mutateTeamFileAsync, readTeamFile } from '../../utils/swarm/teamHelpers.js'
-import { getCanonicalTeamTaskListId, listTasks, type Task } from '../../utils/tasks.js'
+import { getCanonicalTeamTaskListId, listTasks, withTaskListLifecycleLock, type Task } from '../../utils/tasks.js'
+import { logForDebugging } from '../../utils/debug.js'
 import { conversationService } from './conversationService.js'
-import { clearObsoleteTeamCommands, getTeamRuntimeLaunches, holdTeamRuntimeLaunch, rehydrateTeamPlanRuntimesForSession, recordTeamRuntimeMemberFailure, resumeTeamRuntimeMember, teamRuntimeOwnerId, validateTeamRuntimeMember, waitForTeamRuntimeLeadReady, type TeamLaunch, type WorkerRuntime } from './teamPlanRuntime.js'
+import { clearObsoleteTeamCommands, getTeamRuntimeLaunches, holdTeamRuntimeLaunch, isTeamPlanRecoveryPending, rehydrateTeamPlanRuntimesForSession, recordTeamRuntimeMemberFailure, restoreReviewedTeamForResume, resumeTeamRuntimeMember, teamRuntimeOwnerId, validateTeamRuntimeMember, waitForTeamRuntimeLeadReady, type TeamLaunch, type WorkerRuntime } from './teamPlanRuntime.js'
 
 type ControlledTeam = {
   name: string
@@ -23,13 +24,14 @@ function readyFor(name: string, tasks: Task[]): boolean {
 async function loadControlledTeam(
   name: string,
   identity: TeamRuntimeControlIdentity,
-  { preferExistingControl = false } = {},
+  { forResume = false, preferExistingControl = false } = {},
 ): Promise<ControlledTeam | null> {
   const team = readTeamFile(name)
   const actual = team && teamControlIdentity(team)
   if (!team || actual?.leadSessionId !== identity.leadSessionId || actual.incarnationId !== identity.incarnationId) throw new TeamPlanError('Team identity changed; refresh before continuing')
-  await rehydrateTeamPlanRuntimesForSession(identity.leadSessionId)
-  const owners = getTeamRuntimeLaunches(identity.leadSessionId, name).filter(owner => owner.running && owner.plan.incarnationId === identity.incarnationId)
+  if (!forResume) await rehydrateTeamPlanRuntimesForSession(identity.leadSessionId, { teamName: name, allowPartialArchives: true })
+  const owners = forResume ? await restoreReviewedTeamForResume(team)
+    : getTeamRuntimeLaunches(identity.leadSessionId, name).filter(owner => owner.running && owner.plan.incarnationId === identity.incarnationId)
   if (owners.length === 0) return null
   const current = preferExistingControl ? await readTeamRuntimeControl(name, identity) : null
   const control = current?.ownerId === teamRuntimeOwnerId
@@ -145,7 +147,15 @@ export function resumeReviewedTeam(
 }
 
 async function resumeOnce(name: string, action: TeamRuntimeControlAction, startLeader: (sessionId: string) => Promise<void>): Promise<TeamRuntimeControlView> {
-  const team = await loadControlledTeam(name, action)
+  const listId = getCanonicalTeamTaskListId(name)
+  const { team, tasks } = await withTaskListLifecycleLock(listId, async () => {
+    const tasks = await listTasks(listId, { strict: true }).catch(error => {
+      logForDebugging(`[TeamRuntimeControl] Could not read tasks for ${name}: ${error}`, { level: 'warn' })
+      throw new TeamPlanError('Could not load team tasks. Try again.', 503)
+    })
+    const team = await loadControlledTeam(name, action, { forResume: true })
+    return { team, tasks }
+  })
   if (!team) throw new TeamPlanError('No reviewed process team can resume here', 404)
   const previous = team.control
   const replay = previous.resume?.requestId === action.requestId
@@ -155,7 +165,6 @@ async function resumeOnce(name: string, action: TeamRuntimeControlAction, startL
   const pauseError = team.owners.find(owner => owner.controlError)?.controlError
   if (pauseError) throw new TeamPlanError(pauseError)
   if (!['paused', 'partial'].includes(previous.status) || team.owners.some(owner => owner.pausePending || owner.controlResuming)) throw new TeamPlanError('Wait for the team to finish stopping before resuming')
-  const tasks = await listTasks(getCanonicalTeamTaskListId(name))
   const roster = readTeamFile(name)
   const continuation = replay || (previous.status === 'partial' && previous.resume?.epoch === previous.epoch)
   const previousKey = previous.resume && JSON.stringify([action.incarnationId, previous.epoch, previous.resume.requestId])
@@ -174,7 +183,10 @@ async function resumeOnce(name: string, action: TeamRuntimeControlAction, startL
   const sequences = team.owners.map(owner => [owner, owner.controlSequence ?? 0] as const)
   const fresh = () => sequences.every(([owner, sequence]) => !owner.stopped && (owner.controlSequence ?? 0) === sequence && !owner.pausePending)
   const begun = await mutateTeamRuntimeControl(name, { ...team.identity, expectedRevision: previous.revision }, async current => {
-    if (!fresh()) throw new TeamPlanError('Team control changed; the newer pause takes precedence')
+    if (!fresh() || isTeamPlanRecoveryPending({ teamName: name, incarnationId: action.incarnationId }) ||
+        getTeamRuntimeLaunches(action.leadSessionId, name).some(owner => owner.running && owner.plan.incarnationId === action.incarnationId && !team.owners.includes(owner))) {
+      throw new TeamPlanError('Team changed during recovery; refresh before resuming')
+    }
     await clearObsoleteTeamCommands(name, membersOf(team).map(({ worker }) => worker), current.pausedAt ?? current.updatedAt)
     if (!fresh()) throw new TeamPlanError('Team control changed; the newer pause takes precedence')
     return {

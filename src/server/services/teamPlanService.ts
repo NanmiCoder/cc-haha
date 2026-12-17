@@ -2,7 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { ApiError } from '../middleware/errorHandler.js'
 import { sessionService } from './sessionService.js'
 import { z } from 'zod/v4'
-import { teamPlanRuntimeSchema, type TeamPlanAction, type TeamPlanIdentity, type TeamPlanRecord } from '../../shared/teamPlan.js'
+import { canRecoverTeamPlan, TEAM_PLAN_OWNER_LOST, teamPlanRuntimeSchema, type TeamPlanAction, type TeamPlanIdentity, type TeamPlanRecord } from '../../shared/teamPlan.js'
 import { approveTeamPlan, cancelTeamPlan, findTeamPlanForSession, mutateTeamPlan, readTeamPlan, replaceTeamPlan, TeamPlanError } from '../../utils/swarm/teamPlanStore.js'
 import { resolvePresetProviderRuntime } from '../../utils/swarm/teamPlanPresetRuntime.js'
 import { readTeamFile } from '../../utils/swarm/teamHelpers.js'
@@ -100,7 +100,7 @@ export class TeamPlanService {
       await this.runtime.rehydrate?.(plan).catch(() => false)
       // Restoring an archived launch can fail after the current one is owned.
       if (await this.runtime.isRunning(plan.planId)) return plan
-      return markLostOwner('interrupted', 'The worker runtime was interrupted. Started work will not be replayed.')
+      return markLostOwner('interrupted', TEAM_PLAN_OWNER_LOST)
     }
     return plan
   }
@@ -176,6 +176,16 @@ export class TeamPlanService {
       this.approving.delete(current.planId)
     }
   }
+  private async recover(teamName: string, action: TeamPlanAction): Promise<TeamPlanRecord> {
+    const interrupted = await readTeamPlan(teamName)
+    if (!interrupted || interrupted.planId !== action.planId || interrupted.sessionId !== action.sessionId || interrupted.incarnationId !== action.incarnationId || interrupted.revision !== action.expectedRevision) {
+      throw new TeamPlanError('Plan changed; refresh before continuing')
+    }
+    if (!canRecoverTeamPlan(interrupted)) throw new TeamPlanError('This team cannot be recovered')
+    const { recoverTeamPlanRuntime } = await import('./teamPlanRuntime.js')
+    return recoverTeamPlanRuntime(interrupted, action)
+  }
+
   private async end(teamName: string, action: TeamPlanAction): Promise<TeamPlanRecord> {
     const plan = await withTaskListLifecycleLock(getCanonicalTeamTaskListId(teamName), async () => {
       const current = await readTeamPlan(teamName)
@@ -195,7 +205,8 @@ export class TeamPlanService {
   }
 
   /** Cancel removes an unstarted team; End removes an interrupted team. */
-  async action(teamName: string, kind: 'return' | 'cancel' | 'retry' | 'end', action: TeamPlanAction): Promise<TeamPlanRecord> {
+  async action(teamName: string, kind: 'return' | 'cancel' | 'retry' | 'recover' | 'end', action: TeamPlanAction): Promise<TeamPlanRecord> {
+    if (kind === 'recover') return this.recover(teamName, action)
     if (kind === 'end') return this.end(teamName, action)
     if (kind === 'retry') {
       const plan = await mutateTeamPlan(teamName, action, current => {

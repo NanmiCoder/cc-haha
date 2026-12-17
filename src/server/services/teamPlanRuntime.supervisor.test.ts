@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
 import { AsyncResource } from 'node:async_hooks'
 import { createHash } from 'node:crypto'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { TeamPlanRecord } from '../../shared/teamPlan.js'
@@ -769,6 +769,101 @@ test('a team whose owner was lost is rehydrated dormant and its members restart 
   }
 }, 30_000)
 
+test('an interrupted team recovers its original members and tasks without starting work until resume', async () => {
+  const h = await startHarness(['reader', 'done'])
+  try {
+    const { handleTeamsApi } = await import('../api/teams.js')
+    const { teamPlanService } = await import('./teamPlanService.js')
+    const runtime = await import('./teamPlanRuntime.js')
+    const { readTeamFile, writeTeamFileAsync } = await import('../../utils/swarm/teamHelpers.js')
+    const { listTasks, updateTask, getCanonicalTeamTaskListId } = await import('../../utils/tasks.js')
+    const post = (action: 'recover' | 'end', plan: TeamPlanRecord, expectedRevision = plan.revision) => {
+      const { planId, sessionId, incarnationId } = plan
+      const path = `/api/teams/${h.teamName}/plan/${action}`
+      const request = new Request(`http://localhost${path}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ planId, sessionId, incarnationId, expectedRevision, requestId: action }),
+      })
+      return handleTeamsApi(request, new URL(request.url), path.slice(1).split('/'))
+    }
+    await waitForInitialReports(h)
+    const listId = getCanonicalTeamTaskListId(h.teamName)
+    const done = (await listTasks(listId)).find(task => task.owner === 'done')!
+    await updateTask(listId, done.id, { status: 'completed' })
+    const tasks = await listTasks(listId)
+    const before = await reviewedPlan(h)
+    const roster = readTeamFile(h.teamName)!
+    runtime.forgetTeamPlanRuntimesForTests()
+    for (const id of Object.values(h.memberIds)) await h.service.sendMessage(id, 'FIXTURE_SHUTDOWN')
+    await h.waitFor(() => Object.values(h.memberIds).every(id => !h.service.hasSession(id)), 'original member processes exit')
+    const requestsBefore = h.requests.length
+    const leadRequestsBefore = h.leadRequests.length
+    const startsBefore = (await h.runtimeEvents()).filter(event => event.type === 'process-start')
+
+    // The first read cannot adopt the team while the roster is unavailable.
+    await writeTeamFileAsync(h.teamName, { ...roster, members: [] })
+    const interrupted = (await teamPlanService.getForSession(h.parentId))!
+    expect(interrupted.state).toBe('interrupted')
+    await writeTeamFileAsync(h.teamName, { ...roster, members: roster.members.filter(member => member.name !== 'done') })
+    expect((await post('recover', interrupted)).status).toBe(422)
+    expect(await reviewedPlan(h)).toEqual(interrupted)
+    expect(runtime.isTeamPlanRuntimeActive(h.planId)).toBe(false)
+    await writeTeamFileAsync(h.teamName, roster)
+    const { sessionService } = await import('./sessionService.js')
+    const { filePath } = (await sessionService.findSessionFile(h.memberIds.reader!))!
+    const history = await readFile(filePath, 'utf8')
+    await rm(filePath)
+    expect((await post('recover', interrupted)).status).toBe(422)
+    expect(await reviewedPlan(h)).toEqual(interrupted)
+    expect(runtime.isTeamPlanRuntimeActive(h.planId)).toBe(false)
+    expect((await h.runtimeEvents()).filter(event => event.type === 'process-start')).toEqual(startsBefore)
+    await writeFile(filePath, history)
+    expect((await post('recover', interrupted, interrupted.revision - 1)).status).toBe(409)
+    const mailbox = await import('../../utils/teammateMailbox.js')
+    const controlStore = await import('../../utils/swarm/teamRuntimeControlStore.js')
+    const paused = (await controlStore.readTeamRuntimeControl(h.teamName, controlStore.teamControlIdentity(roster)))!
+    const timestamp = new Date(paused.pausedAt! - 1).toISOString()
+    await mailbox.writeToMailbox('reader', { from: 'user', text: 'An instruction queued before recovery', timestamp }, h.teamName)
+    await mailbox.writeToMailbox('reader', { from: 'user', text: '/compact', timestamp }, h.teamName)
+    const clear = spyOn(mailbox, 'markMessagesAsReadByPredicate').mockResolvedValueOnce(false)
+    try {
+      expect((await post('recover', interrupted)).status).toBe(503)
+      expect(await reviewedPlan(h)).toEqual(interrupted)
+      expect(runtime.isTeamPlanRuntimeActive(h.planId)).toBe(false)
+      expect((await mailbox.readUnreadMessages('reader', h.teamName)).map(message => message.text)).toContain('/compact')
+    } finally {
+      clear.mockRestore()
+    }
+
+    const response = await post('recover', interrupted)
+    expect(response.status).toBe(200)
+    const { plan: recovered } = await response.json() as { plan: TeamPlanRecord }
+    expect(recovered).toMatchObject({ planId: before.planId, sessionId: before.sessionId, incarnationId: before.incarnationId, revision: interrupted.revision + 1, state: 'running', approvedSnapshot: before.approvedSnapshot, launch: before.launch })
+    expect((await post('end', interrupted)).status).toBe(409)
+    expect((await teamPlanService.getForSession(h.parentId))?.state).toBe('running')
+    expect(await runtimeControl(h)).toMatchObject({ status: 'paused', resumeEligibleCount: 1 })
+    expect(await listTasks(listId)).toEqual(tasks)
+    for (const [name, sessionId] of Object.entries(h.memberIds)) {
+      expect(await h.teamMember(name)).toMatchObject({ sessionId, isActive: false, terminated: true })
+      expect(h.service.hasSession(sessionId)).toBe(false)
+    }
+    expect(h.requests).toHaveLength(requestsBefore)
+    expect(h.leadRequests).toHaveLength(leadRequestsBefore)
+    expect((await h.runtimeEvents()).filter(event => event.type === 'process-start')).toEqual(startsBefore)
+
+    expect((await resumeReviewedTeam(h)).status).toBe('running')
+    await h.waitFor(() => h.requests.length === requestsBefore + 1, 'original reader continues its unfinished task')
+    const readerTask = tasks.find(task => task.owner === 'reader')!
+    expect(h.requests.at(-1)).toMatchObject({ agent: 'reader', resumed: h.memberIds.reader })
+    expect(h.requests.at(-1)!.prompt).toContain(`#${readerTask.id} ${readerTask.subject}`)
+    expect(h.requests.at(-1)!.prompt).toContain('An instruction queued before recovery')
+    expect(h.requests.at(-1)!.prompt).not.toContain('/compact')
+    expect(h.service.hasSession(h.memberIds.done!)).toBe(false)
+  } finally {
+    await h.cleanup()
+  }
+}, 30_000)
+
 test("after a server restart, the user's next message tells the lead which members the restart stopped, once", async () => {
   const h = await startHarness(['reader', 'writer'])
   try {
@@ -1210,7 +1305,7 @@ test('after a Stop, a member that has not started yet starts once the team runs 
   }
 }, 30_000)
 
-test('a member still waiting after a server restart gets its approved instructions once a task is ready', async () => {
+test.each(['server restart', 'explicit Recover'])('a member still waiting after %s gets its approved instructions once a task is ready', async recovery => {
   const h = await startDependentTeam()
   try {
     const runtime = await import('./teamPlanRuntime.js')
@@ -1219,7 +1314,21 @@ test('a member still waiting after a server restart gets its approved instructio
     await h.service.stopSessionAndWait(h.memberIds.recon!, 1000, { requireExit: true })
     await h.service.stopSessionAndWait(h.memberIds.analyst!, 1000, { requireExit: true })
     runtime.forgetTeamPlanRuntimesForTests()
-    expect(await runtime.rehydrateTeamPlanRuntimesForSession(h.parentId)).toBe(true)
+    if (recovery === 'explicit Recover') {
+      const { writeTeamFileAsync, readTeamFile } = await import('../../utils/swarm/teamHelpers.js')
+      const { teamPlanService } = await import('./teamPlanService.js')
+      const { sessionService } = await import('./sessionService.js')
+      expect(await sessionService.findSessionFile(h.memberIds.analyst!)).toBeNull()
+      const roster = readTeamFile(h.teamName)!
+      await writeTeamFileAsync(h.teamName, { ...roster, members: [] })
+      const interrupted = (await teamPlanService.getForSession(h.parentId))!
+      expect(interrupted.state).toBe('interrupted')
+      await writeTeamFileAsync(h.teamName, roster)
+      const recovered = await teamPlanService.action(h.teamName, 'recover', { ...interrupted, expectedRevision: interrupted.revision, requestId: 'recover' })
+      expect(recovered.state).toBe('running')
+    } else {
+      expect(await runtime.rehydrateTeamPlanRuntimesForSession(h.parentId)).toBe(true)
+    }
     await new Promise(resolve => setTimeout(resolve, 600))
     expect(h.analystBriefs()).toHaveLength(0)
 
@@ -1550,6 +1659,99 @@ test('paused runtime controls save a model without starting a CLI, then explicit
   }
 }, 30_000)
 
+test.each(['missing archive', 'truncated archive', 'empty approval', 'empty approved tasks', 'unknown approved dependency', 'wrong process', 'missing member', 'missing transcript', 'partial owner'])(
+  'resume waits for the original roster and approvals after %s', async defect => {
+    const h = await startHarness(['reader', 'writer', 'reviewer'], { planGroups: [['reader', 'writer'], ['reviewer']] })
+    try {
+      const runtime = await import('./teamPlanRuntime.js')
+      const { getTeamDir, readTeamFile, writeTeamFileAsync } = await import('../../utils/swarm/teamHelpers.js')
+      await waitForInitialReports(h)
+      await pauseReviewedTeam(h)
+      await h.service.stopSessionAndWait(h.parentId, 1000, { keepTeamWorkers: true, requireExit: true })
+      runtime.forgetTeamPlanRuntimesForTests()
+      const roster = readTeamFile(h.teamName)!
+      const archive = h.plans[0]!
+      const path = join(getTeamDir(h.teamName), `plan-${archive.planId}.json`)
+      if (defect === 'missing archive') await rm(path)
+      if (defect === 'truncated archive') await writeFile(path, '{')
+      if (defect === 'empty approval') await writeFile(path, JSON.stringify({ ...archive, approvedSnapshot: { ...archive.approvedSnapshot, members: [] } }))
+      if (defect === 'empty approved tasks' || defect === 'unknown approved dependency') {
+        const approved = archive.approvedSnapshot!
+        const tasks = defect === 'empty approved tasks' ? [] : approved.tasks.map(task => ({ ...task, dependencies: ['missing-task'] }))
+        await writeFile(path, JSON.stringify({ ...archive, approvedSnapshot: { ...approved, tasks } }))
+      }
+      if (defect === 'wrong process') await writeTeamFileAsync(h.teamName, { ...roster, members: roster.members.map(member => member.name === 'reader' ? { ...member, backendType: 'in-process' } : member) })
+      if (defect === 'missing member' || defect === 'partial owner') await writeTeamFileAsync(h.teamName, { ...roster, members: roster.members.filter(member => member.name !== 'reader') })
+      let missingTranscript: { filePath: string; content: string } | undefined
+      if (defect === 'missing transcript') {
+        const { sessionService } = await import('./sessionService.js')
+        const { filePath } = (await sessionService.findSessionFile(h.memberIds.reader!))!
+        missingTranscript = { filePath, content: await readFile(filePath, 'utf8') }
+        await rm(filePath)
+      }
+      const visible = await runtimeControl(h)
+      expect(visible.members.map(member => member.name)).toContain('reviewer')
+      if (defect === 'partial owner') await writeTeamFileAsync(h.teamName, roster)
+      const before = await h.runtimeEvents()
+      const action = { leadSessionId: h.parentId, incarnationId: h.incarnationId, expectedRevision: visible.revision, requestId: crypto.randomUUID() }
+      if (defect !== 'partial owner') {
+        await expect(resumeReviewedTeam(h, action)).rejects.toThrow('Could not restore')
+        expect((await runtimeControl(h)).revision).toBe(visible.revision)
+        expect(await h.runtimeEvents()).toEqual(before)
+        await writeTeamFileAsync(h.teamName, roster)
+        await writeFile(path, JSON.stringify(archive))
+        if (missingTranscript) await writeFile(missingTranscript.filePath, missingTranscript.content)
+      }
+      expect((await resumeReviewedTeam(h, action)).status).toBe('running')
+      for (const [name, id] of Object.entries(h.memberIds)) {
+        await h.waitFor(() => h.memberRequests(name).some(request => request.resumed === id), `${name} resumes its original conversation`)
+      }
+    } finally {
+      await h.cleanup()
+    }
+  }, 30_000,
+)
+
+test('resume waits for unreadable task lists and accepts an empty list once repaired', async () => {
+  const h = await startHarness(['reader'])
+  try {
+    const { getCanonicalTeamTaskListId, getTaskPath, getTasksDir, listTasks } = await import('../../utils/tasks.js')
+    const listId = getCanonicalTeamTaskListId(h.teamName)
+    const path = getTaskPath(listId, (await listTasks(listId))[0]!.id)
+    const dir = getTasksDir(listId)
+    await waitForInitialReports(h)
+    await pauseReviewedTeam(h)
+    await h.service.stopSessionAndWait(h.parentId, 1000, { keepTeamWorkers: true, requireExit: true })
+    const action = await resumeAction(h)
+    const before = await runtimeControl(h)
+    const events = await h.runtimeEvents()
+    const rejects = async () => {
+      await expect(resumeReviewedTeam(h, action)).rejects.toThrow('Could not load team tasks')
+      expect(await runtimeControl(h)).toMatchObject({ status: 'paused', revision: before.revision, epoch: before.epoch })
+      expect(await h.runtimeEvents()).toEqual(events)
+      expect(h.service.hasSession(h.parentId)).toBe(false)
+    }
+
+    await writeFile(path, '{')
+    await rejects()
+    const savedDir = `${dir}-fixture`
+    await rename(dir, savedDir)
+    try {
+      await writeFile(dir, 'not a directory')
+      await rejects()
+    } finally {
+      await rm(dir, { force: true })
+      await rename(savedDir, dir)
+    }
+    await rm(path)
+    expect(await resumeReviewedTeam(h, action)).toMatchObject({ status: 'running', resumeEligibleCount: 0 })
+    expect((await h.runtimeEvents()).filter(event => event.type === 'process-start' && event.sessionId === h.memberIds.reader)).toEqual(
+      events.filter(event => event.type === 'process-start' && event.sessionId === h.memberIds.reader),
+    )
+  } finally {
+    await h.cleanup()
+  }
+}, 30_000)
 
 test('resume clears pre-Stop commands on current and archived workers, preserving news across relaunch', async () => {
   const h = await startHarness(['reader', 'writer'], { planGroups: [['reader'], ['writer']] })
