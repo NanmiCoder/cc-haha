@@ -1770,22 +1770,22 @@ describe('Settings > General tab', () => {
 
     fireEvent.click(screen.getByText('General'))
 
-    for (const [tabName, label] of [
-      ['Agent', 'Enable thinking mode'],
-      ['Agent', 'Enable Auto-dream'],
-      ['Network & Data', 'Collect agent traces'],
-      ['Desktop', 'Enable system notifications'],
-      ['Network & Data', 'Skip WebFetch domain preflight'],
+    // Inactive panels stay mounted. Visit each tab once and query its visible controls.
+    const tabs = within(screen.getByTestId('general-settings-tablist'))
+    for (const [tabName, labels] of [
+      ['Agent', ['Enable thinking mode', 'Enable Auto-dream']],
+      ['Network & Data', ['Collect agent traces', 'Skip WebFetch domain preflight']],
+      ['Desktop', ['Enable system notifications']],
     ] as const) {
-      fireEvent.click(screen.getByRole('tab', { name: tabName }))
-      // One control per setting, announced as a switch under the same words
-      // the row shows — the hand-rolled checkbox rows these replaced each
-      // stretched an invisible input over the whole card.
-      const toggle = screen.getByRole('switch', { name: label })
-      expect(screen.getByLabelText(label)).toBe(toggle)
-      const row = toggle.closest('.min-h-\\[52px\\]') as HTMLElement | null
-      expect(row).not.toBeNull()
-      expect(within(row!).getByText(label)).toBeVisible()
+      fireEvent.click(tabs.getByRole('tab', { name: tabName }))
+      const panel = within(screen.getByRole('tabpanel', { name: tabName }))
+      for (const label of labels) {
+        const toggle = panel.getByRole('switch', { name: label })
+        expect(panel.getByLabelText(label)).toBe(toggle)
+        const row = toggle.closest('.min-h-\\[52px\\]') as HTMLElement | null
+        expect(row).not.toBeNull()
+        expect(within(row!).getByText(label)).toBeVisible()
+      }
     }
   })
 
