@@ -3,6 +3,8 @@ import { copyFile, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { teamRuntimeControlRecordSchema, type TeamRuntimeControlIdentity, type TeamRuntimeControlRecord } from '../../shared/teamRuntimeControl.js'
+import { getErrnoCode } from '../errors.js'
+import { sleep } from '../sleep.js'
 import { getCanonicalTeamTaskListId, withTaskListLifecycleLock } from '../tasks.js'
 import { getTeamDir, readTeamFile, type TeamFile } from './teamHelpers.js'
 import { TeamPlanError } from './teamPlanStore.js'
@@ -63,8 +65,17 @@ async function writeControl(name: string, value: TeamRuntimeControlRecord): Prom
   const temporary = `${path}.${randomUUID()}.tmp`
   try {
     await writeFile(temporary, JSON.stringify(parsed, null, 2))
-    requireTeam(name, parsed)
-    await rename(temporary, path)
+    for (let attempt = 0; ; attempt++) {
+      requireTeam(name, parsed)
+      try {
+        await rename(temporary, path)
+        break
+      } catch (error) {
+        // A Windows reader can briefly block replacement. Keep the last control in place.
+        if (process.platform !== 'win32' || attempt >= 5 || !['EPERM', 'EACCES', 'EBUSY'].includes(getErrnoCode(error) ?? '')) throw error
+        await sleep(10 * (attempt + 1))
+      }
+    }
   } finally { await unlink(temporary).catch(() => {}) }
   return parsed
 }
