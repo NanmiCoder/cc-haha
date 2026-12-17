@@ -506,6 +506,18 @@ describe('electron desktop host', () => {
     expect(subscribe).toHaveBeenCalledWith(ELECTRON_EVENT_CHANNELS.petVisibilityChanged, handler)
   })
 
+  it('routes custom pet removal through the pets IPC channel', async () => {
+    const invoke = vi.fn().mockResolvedValue({ id: 'custom:moon-cat' })
+    const host = createElectronHost({
+      invoke,
+      subscribe: vi.fn(),
+    })
+
+    await expect(host.pets.remove('custom:moon-cat')).resolves.toEqual({ id: 'custom:moon-cat' })
+
+    expect(invoke).toHaveBeenCalledWith(ELECTRON_IPC_CHANNELS.petsRemove, 'custom:moon-cat')
+  })
+
   it('acknowledges handled notification actions through a diagnostics IPC channel', async () => {
     const invoke = vi.fn().mockResolvedValue(true)
     const payload = { target: { type: 'session', sessionId: 'session-1' } }

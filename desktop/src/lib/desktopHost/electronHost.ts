@@ -162,6 +162,7 @@ export function createElectronHost(bridge: ElectronHostBridge): DesktopHost {
       createFromAtlas: input => invoke(ELECTRON_IPC_CHANNELS.petsCreateFromAtlas, input),
       pickSourceSheet: input => invoke(ELECTRON_IPC_CHANNELS.petsPickSourceSheet, input),
       createFromAtlasBytes: input => invoke(ELECTRON_IPC_CHANNELS.petsCreateFromAtlasBytes, input),
+      remove: id => invoke(ELECTRON_IPC_CHANNELS.petsRemove, id),
       openFolder: () => invoke(ELECTRON_IPC_CHANNELS.petsOpenFolder),
       show: () => invoke(ELECTRON_IPC_CHANNELS.petsShow),
       hide: () => invoke(ELECTRON_IPC_CHANNELS.petsHide),
