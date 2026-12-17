@@ -620,16 +620,33 @@ function appendWorkbenchSnapshot(
   timeline: TeamWorkbenchTimeline | undefined,
   snapshot: TeamWorkbenchSnapshot,
 ): TeamWorkbenchTimeline {
-  const previous = timeline?.snapshots.at(-1)
-  if (previous?.version === snapshot.version) {
-    return { ...timeline!, source: 'live', loading: false, error: null }
+  const history = timeline?.snapshots ?? []
+  const previous = history.at(-1)
+  if (timeline && previous?.version === snapshot.version) {
+    const { stoppedWorkerIds } = snapshot
+    const changed = !sameStringArray(previous.stoppedWorkerIds ?? [], stoppedWorkerIds ?? [])
+    return {
+      ...timeline,
+      snapshots: changed
+        ? [...history.slice(0, -1), { ...previous, stoppedWorkerIds }]
+        : history,
+      source: 'live',
+      loading: false,
+      error: null,
+    }
   }
+
   const deduped = shareSnapshotPayloadReferences(snapshot, previous)
-  const snapshots = boundWorkbenchSnapshots([...(timeline?.snapshots ?? []), deduped])
+  const snapshots = [...history, deduped]
+  // Stopped workers are live process state, not part of the replay frame.
+  if (previous?.stoppedWorkerIds) {
+    const { stoppedWorkerIds: _, ...frame } = previous
+    snapshots[snapshots.length - 2] = frame
+  }
   return {
     teamName: snapshot.team.name,
     source: 'live',
-    snapshots,
+    snapshots: boundWorkbenchSnapshots(snapshots),
     loading: false,
     error: null,
   }
@@ -2681,6 +2698,7 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
           ...latest,
           version: `${latest.version}:deleted`,
           generatedAt: deletedAt,
+          stoppedWorkerIds: undefined,
           deletedAt,
           team: {
             ...latest.team,

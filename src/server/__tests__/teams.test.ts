@@ -14,6 +14,7 @@ import {
   teamIncarnationId,
 } from '../services/teamService.js'
 import type { TeamWorkbenchSnapshot } from '../services/teamService.js'
+import { conversationService } from '../services/conversationService.js'
 import { sessionService, type MessageEntry } from '../services/sessionService.js'
 import * as lockfile from '../../utils/lockfile.js'
 import { getSessionCreatedTeams } from '../../bootstrap/state.js'
@@ -1218,6 +1219,53 @@ describe('TeamService', () => {
 
     const unchanged = await service.getWorkbench('workbench-team')
     expect(unchanged.version).toBe(snapshot.version)
+  })
+
+  it('reports a missing reviewed worker even with a live lead, without rewriting workbench history', async () => {
+    const name = 'interrupted-workers'
+    const leadSessionId = 'interrupted-lead'
+    const config = makeTeamConfig({ name, leadSessionId })
+    const worker = { ...config.members[1]!, backendType: 'process', planMemberId: 'worker-plan-id', isActive: true }
+    const waiting = { ...worker, agentId: 'waiting', name: 'Waiting', sessionId: 'waiting-session', planMemberId: 'waiting-plan-id', isActive: false, awaitingDependencies: true }
+    const external = { ...config.members[1]!, agentId: 'external', name: 'External', sessionId: 'external-session', backendType: 'tmux', isActive: true }
+    const configPath = await writeTeamConfig(name, { ...config, members: [config.members[0], worker, waiting, external] })
+    const hasSession = spyOn(conversationService, 'hasSession').mockImplementation(id => id === leadSessionId || id === worker.sessionId)
+    try {
+      const active = await service.getWorkbench(name)
+      expect(active.stoppedWorkerIds).toBeUndefined()
+      expect(active.team.members[1]).toMatchObject({ status: 'running', activity: 'active' })
+
+      hasSession.mockImplementation(id => id === leadSessionId)
+      const stopped = await service.getWorkbench(name)
+      expect(stopped.stoppedWorkerIds).toEqual([worker.agentId])
+      expect(stopped.team.members).toEqual(active.team.members)
+      expect(stopped.version).toBe(active.version)
+      const current = await service.getWorkbenchForSession(leadSessionId)
+      expect(current?.source).toBe('live')
+      expect(current?.snapshots.at(-1)?.stoppedWorkerIds).toEqual([worker.agentId])
+      expect(current?.snapshots.at(-1)?.team.members[1]?.activity).toBe('active')
+      expect(JSON.parse(await fs.readFile(configPath, 'utf8')).members[1]).toEqual(worker)
+
+      let restarting = true
+      service.setWorkerStartingCheck((teamName, incarnationId, id) => restarting && teamName === name && incarnationId === active.team.incarnationId && id === worker.sessionId)
+      expect((await service.getWorkbench(name)).stoppedWorkerIds).toBeUndefined()
+      restarting = false
+      hasSession.mockImplementation(id => id === leadSessionId || id === worker.sessionId)
+      const resumed = await service.getWorkbenchForSession(leadSessionId)
+      expect(resumed?.source).toBe('live')
+      expect(resumed?.snapshots).toHaveLength(1)
+      expect(resumed?.snapshots[0]?.version).toBe(active.version)
+      expect(resumed?.snapshots[0]?.team.members[1]).toMatchObject({ status: 'running', activity: 'active' })
+      expect(resumed?.snapshots[0]?.stoppedWorkerIds).toBeUndefined()
+
+      await fs.unlink(configPath)
+      const archive = await service.getWorkbenchForSession(leadSessionId)
+      expect(archive?.source).toBe('archive')
+      expect(archive?.snapshots.at(-1)?.stoppedWorkerIds).toBeUndefined()
+      expect(archive?.snapshots.at(-1)?.team.members[1]?.activity).toBe('active')
+    } finally {
+      hasSession.mockRestore()
+    }
   })
 
   it('reopens an archived workbench by lead session after CLI team cleanup', async () => {
