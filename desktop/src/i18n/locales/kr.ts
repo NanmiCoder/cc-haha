@@ -9,6 +9,7 @@ export const kr: Record<TranslationKey, string> = {
   "agentTeams.runtime.paused": "팀 일시 중지됨",
   "agentTeams.runtime.resuming": "팀을 재개하는 중…",
   "agentTeams.runtime.partial": "팀 확인이 필요합니다",
+  "agentTeams.runtime.memberUnavailable": "{name} 멤버를 복구하지 못했습니다.",
   "agentTeams.runtime.eligible": "재개 가능한 멤버: {count}",
   "agentTeams.runtime.edit": "멤버 모델 편집",
   "agentTeams.runtime.pause": "팀과 메인 작업 일시 중지",

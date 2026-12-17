@@ -1659,6 +1659,49 @@ test('paused runtime controls save a model without starting a CLI, then explicit
   }
 }, 30_000)
 
+test('partial archive recovery keeps the original roster and only edits stopped, restored members', async () => {
+  const h = await startHarness(['reader', 'writer'], { planGroups: [['reader'], ['writer']] })
+  try {
+    await waitForInitialReports(h)
+    const runtime = await import('./teamPlanRuntime.js')
+    const { getTeamDir } = await import('../../utils/swarm/teamHelpers.js')
+    const path = join(getTeamDir(h.teamName), `plan-${h.planId}.json`)
+    const archive = await readFile(path, 'utf8')
+    await writeFile(path, '{')
+    runtime.forgetTeamPlanRuntimesForTests()
+
+    const current = await runtimeControl(h)
+    expect(current).toMatchObject({ status: 'partial', resumeEligibleCount: 0 })
+    expect(current.members).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: 'reader', sessionId: h.memberIds.reader, status: 'unavailable', modelEditable: false }),
+      expect.objectContaining({ name: 'writer', sessionId: h.memberIds.writer, modelEditable: false }),
+    ]))
+    // A missing supervisor must not make a still-running original CLI editable.
+    await h.service.stopSessionAndWait(h.memberIds.writer!, undefined, { keepTeamWorkers: true, requireExit: true })
+    const change = { providerId: h.providerId, modelId: 'opus' }
+    await expect(saveMemberRuntime(h, 'writer', change)).rejects.toThrow('wait for every member to stop')
+    await h.service.stopSessionAndWait(h.memberIds.reader!, undefined, { keepTeamWorkers: true, requireExit: true })
+
+    const before = await h.runtimeEvents()
+    const ready = await runtimeControl(h)
+    expect(ready.members.find(member => member.name === 'writer')?.modelEditable).toBe(true)
+    await expect(saveMemberRuntime(h, 'reader', change)).rejects.toThrow('Member identity changed')
+    expect(await saveMemberRuntime(h, 'writer', change)).toMatchObject({ model: 'capable' })
+    const action = await resumeAction(h)
+    await expect(resumeReviewedTeam(h, action)).rejects.toThrow('Could not restore all team members')
+    expect(await h.runtimeEvents()).toEqual(before)
+
+    await writeFile(path, archive)
+    const restored = await runtimeControl(h)
+    expect(restored).toMatchObject({ status: 'paused', revision: action.expectedRevision })
+    expect(restored.members.map(member => member.name).sort()).toEqual(['reader', 'writer'])
+    expect((await resumeReviewedTeam(h, action)).status).toBe('running')
+    await h.waitFor(() => h.memberRequests('writer').some(request => request.resumed === h.memberIds.writer && request.model === 'capable'), 'writer resumes its original conversation on the saved model')
+  } finally {
+    await h.cleanup()
+  }
+}, 30_000)
+
 test.each(['missing archive', 'truncated archive', 'empty approval', 'empty approved tasks', 'unknown approved dependency', 'wrong process', 'missing member', 'missing transcript', 'partial owner'])(
   'resume waits for the original roster and approvals after %s', async defect => {
     const h = await startHarness(['reader', 'writer', 'reviewer'], { planGroups: [['reader', 'writer'], ['reviewer']] })

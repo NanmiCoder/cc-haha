@@ -1238,6 +1238,13 @@ export function isReviewedTeamWorker(team: TeamFile, entry: MemberEntry): boolea
   return entry.agentId !== team.leadAgentId && (entry.planMemberId !== undefined || (team.reviewRequired === true && entry.backendType === 'process'))
 }
 
+export function reviewedTeamMembersStopped(team: TeamFile, owners: TeamLaunch[]): boolean {
+  // Check the roster too: a bad archive can leave a live process without an owner.
+  return !owners.some(owner => owner.pausePending || owner.controlResuming || owner.controlError ||
+    [...owner.workers.values()].some(worker => worker.starting || conversationService.hasSession(worker.sessionId))) &&
+    !team.members.some(entry => isReviewedTeamWorker(team, entry) && (!entry.sessionId || conversationService.hasSession(entry.sessionId)))
+}
+
 /** Saving a paused member changes its approved runtime, never its process. */
 export async function changeTeamMemberRuntime(
   teamName: string,
@@ -1248,7 +1255,7 @@ export async function changeTeamMemberRuntime(
   const team = readTeamFile(teamName)
   const actual = team && teamControlIdentity(team)
   if (!team || actual?.leadSessionId !== identity.leadSessionId || actual.incarnationId !== identity.incarnationId) throw new TeamPlanError('Team identity changed; refresh before saving')
-  await rehydrateTeamPlanRuntimesForSession(identity.leadSessionId)
+  await rehydrateTeamPlanRuntimesForSession(identity.leadSessionId, { teamName, allowPartialArchives: true })
   const name = agentId.includes('@') ? agentId.slice(0, agentId.lastIndexOf('@')) : agentId
   if (agentId.includes('@') && agentId !== `${name}@${teamName}`) throw new TeamPlanError('Member identity changed')
   const owners = getTeamRuntimeLaunches(identity.leadSessionId, teamName).filter(owner => owner.running && owner.plan.incarnationId === identity.incarnationId)
@@ -1262,10 +1269,12 @@ export async function changeTeamMemberRuntime(
   try { resolved = await resolveMemberRuntime({ ...worker.member, runtime: requested }) }
   catch (error) { throw new TeamPlanError(error instanceof Error ? error.message : String(error), 400) }
   await withTaskListLifecycleLock(getCanonicalTeamTaskListId(teamName), async () => {
-    const entry = readTeamFile(teamName)?.members.find(member => member.name === name && member.sessionId === identity.sessionId && member.planMemberId === worker.member.id)
+    const roster = readTeamFile(teamName)
+    const entry = roster?.members.find(member => member.name === name && member.sessionId === identity.sessionId && member.planMemberId === worker.member.id)
     const control = await readTeamRuntimeControl(teamName, identity)
-    if (!entry || !control || control.revision !== identity.expectedRevision) throw new TeamPlanError('Team control changed; refresh before saving')
-    if (control.status !== 'paused' || owners.some(owner => owner.pausePending || owner.controlResuming || [...owner.workers.values()].some(member => member.starting || conversationService.hasSession(member.sessionId)))) throw new TeamPlanError('Pause the team and wait for every member to stop before changing a model')
+    if (!roster || !entry || !control || launch.stopped || control.revision !== identity.expectedRevision) throw new TeamPlanError('Team control changed; refresh before saving')
+    const currentOwners = getTeamRuntimeLaunches(identity.leadSessionId, teamName).filter(owner => owner.plan.incarnationId === identity.incarnationId)
+    if (control.status !== 'paused' || !reviewedTeamMembersStopped(roster, currentOwners)) throw new TeamPlanError('Pause the team and wait for every member to stop before changing a model')
     // Reserve the revision before writing either snapshot. A failed/interrupted
     // save cannot leave an old client revision valid for a second mutation.
     await mutateTeamRuntimeControl(teamName, { ...identity, expectedRevision: control.revision }, current => ({ ...current }))

@@ -9,6 +9,7 @@ export const zh: Record<TranslationKey, string> = {
   "agentTeams.runtime.paused": "團隊已暫停",
   "agentTeams.runtime.resuming": "正在恢復團隊…",
   "agentTeams.runtime.partial": "團隊需要處理",
+  "agentTeams.runtime.memberUnavailable": "未能恢復成員 {name}。",
   "agentTeams.runtime.eligible": "可恢復成員：{count}",
   "agentTeams.runtime.edit": "編輯成員模型",
   "agentTeams.runtime.pause": "暫停團隊與主工作",

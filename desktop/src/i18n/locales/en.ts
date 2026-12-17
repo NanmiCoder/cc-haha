@@ -7,6 +7,7 @@ export const en = {
   "agentTeams.runtime.paused": "Team paused",
   "agentTeams.runtime.resuming": "Resuming team…",
   "agentTeams.runtime.partial": "Team needs attention",
+  "agentTeams.runtime.memberUnavailable": "Couldn't restore {name}.",
   "agentTeams.runtime.eligible": "Ready to resume: {count}",
   "agentTeams.runtime.edit": "Edit member models",
   "agentTeams.runtime.pause": "Pause team and main task",

@@ -9,6 +9,7 @@ export const jp: Record<TranslationKey, string> = {
   "agentTeams.runtime.paused": "チームは一時停止中",
   "agentTeams.runtime.resuming": "チームを再開中…",
   "agentTeams.runtime.partial": "チームの確認が必要です",
+  "agentTeams.runtime.memberUnavailable": "{name} を復元できませんでした。",
   "agentTeams.runtime.eligible": "再開可能なメンバー：{count}",
   "agentTeams.runtime.edit": "メンバーのモデルを編集",
   "agentTeams.runtime.pause": "チームとメインタスクを一時停止",

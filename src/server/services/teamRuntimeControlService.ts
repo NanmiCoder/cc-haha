@@ -5,7 +5,7 @@ import { mutateTeamFileAsync, readTeamFile } from '../../utils/swarm/teamHelpers
 import { getCanonicalTeamTaskListId, listTasks, withTaskListLifecycleLock, type Task } from '../../utils/tasks.js'
 import { logForDebugging } from '../../utils/debug.js'
 import { conversationService } from './conversationService.js'
-import { clearObsoleteTeamCommands, getTeamRuntimeLaunches, holdTeamRuntimeLaunch, isTeamPlanRecoveryPending, rehydrateTeamPlanRuntimesForSession, recordTeamRuntimeMemberFailure, restoreReviewedTeamForResume, resumeTeamRuntimeMember, teamRuntimeOwnerId, validateTeamRuntimeMember, waitForTeamRuntimeLeadReady, type TeamLaunch, type WorkerRuntime } from './teamPlanRuntime.js'
+import { clearObsoleteTeamCommands, getTeamRuntimeLaunches, holdTeamRuntimeLaunch, isReviewedTeamWorker, isTeamPlanRecoveryPending, rehydrateTeamPlanRuntimesForSession, recordTeamRuntimeMemberFailure, restoreReviewedTeamForResume, resumeTeamRuntimeMember, reviewedTeamMembersStopped, teamRuntimeOwnerId, validateTeamRuntimeMember, waitForTeamRuntimeLeadReady, type TeamLaunch, type WorkerRuntime } from './teamPlanRuntime.js'
 
 type ControlledTeam = {
   name: string
@@ -51,25 +51,37 @@ async function view(team: ControlledTeam): Promise<TeamRuntimeControlView> {
   const roster = readTeamFile(team.name)
   const actual = roster && teamControlIdentity(roster)
   if (!roster || actual?.incarnationId !== team.identity.incarnationId || actual.leadSessionId !== team.identity.leadSessionId) throw new TeamPlanError('Team identity changed')
+  const owners = getTeamRuntimeLaunches(team.identity.leadSessionId, team.name).filter(owner => owner.plan.incarnationId === team.identity.incarnationId)
+  const modelEditable = current.status === 'paused' && reviewedTeamMembersStopped(roster, owners)
+  const workersBySession = new Map(membersOf(team).map(pair => [pair.worker.sessionId, pair]))
   let resumeEligibleCount = 0
-  const members: TeamRuntimeControlView['members'] = membersOf(team).map(({ owner, worker }) => {
-    const entry = roster.members.find(member => member.sessionId === worker.sessionId)
-    const open = tasks.some(task => task.owner === worker.member.name && task.status !== 'completed')
-    const ready = readyFor(worker.member.name, tasks)
+  const members: TeamRuntimeControlView['members'] = roster.members.filter(entry => isReviewedTeamWorker(roster, entry)).map(entry => {
+    const { agentId, name, sessionId, planMemberId } = entry
+    const owned = sessionId && workersBySession.get(sessionId)
+    if (!owned || owned.worker.member.name !== name || (planMemberId !== undefined && planMemberId !== owned.worker.member.id)) {
+      return { agentId, name, sessionId, memberId: planMemberId, status: 'unavailable', modelEditable: false }
+    }
+    const { owner, worker } = owned
+    const open = tasks.some(task => task.owner === name && task.status !== 'completed')
+    const ready = readyFor(name, tasks)
     const alreadyAdmitted = current.status === 'partial' && current.resume?.epoch === current.epoch && current.resume.startedSessionIds.includes(worker.sessionId)
-    if (ready && !entry?.isActive && !alreadyAdmitted) resumeEligibleCount++
+    if (ready && !entry.isActive && !alreadyAdmitted) resumeEligibleCount++
     const error = current.memberErrors?.[worker.sessionId]
     return {
-      agentId: `${worker.member.name}@${team.name}`, sessionId: worker.sessionId, planId: owner.plan.planId, memberId: worker.member.id, name: worker.member.name,
+      agentId, name, sessionId, planId: owner.plan.planId, memberId: worker.member.id,
       status: error ? 'failed' : !open ? 'completed' : !ready ? 'waiting' : conversationService.hasSession(worker.sessionId) ? 'running' : 'paused',
+      modelEditable: modelEditable && planMemberId === worker.member.id,
       ...(error ? { error } : {}),
     }
   })
-  const pauseError = team.owners.find(owner => owner.controlError)?.controlError
+  const pauseError = owners.find(owner => owner.controlError)?.controlError
+  const incomplete = members.some(member => member.status === 'unavailable')
+  const status = owners.some(owner => owner.pausePending) ? 'pausing'
+    : pauseError || (incomplete && current.status !== 'pausing' && current.status !== 'resuming') ? 'partial' : current.status
   return {
-    schemaVersion: 1, teamName: team.name, ...team.identity, revision: current.revision, epoch: current.epoch,
-    status: pauseError ? 'partial' : team.owners.some(owner => owner.pausePending) && current.status === 'running' ? 'pausing' : current.status,
-    updatedAt: current.updatedAt, ...((pauseError || current.error) ? { error: pauseError || current.error } : {}), members, resumeEligibleCount,
+    schemaVersion: 1, teamName: team.name, ...team.identity, revision: current.revision, epoch: current.epoch, status,
+    updatedAt: current.updatedAt, ...((pauseError || current.error) ? { error: pauseError || current.error } : {}), members,
+    resumeEligibleCount: incomplete ? 0 : resumeEligibleCount,
   }
 }
 
