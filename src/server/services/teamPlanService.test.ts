@@ -318,7 +318,7 @@ test('launch transitions preserve future persisted launch metadata', async () =>
   expect(interrupted?.state).toBe('interrupted')
 })
 
-test('a running team whose owner was lost is re-owned instead of being marked interrupted', async () => {
+test.each([false, true])('keeps a restored running team even when archive recovery fails: %s', async archiveFailed => {
   const plan = await ready()
   const service = new TeamPlanService({ validate: async item => item, launch: async () => ({ memberIds: { worker: 'fixture-child' } }), stop: async () => {} })
   await service.approve('review', identity(plan))
@@ -328,7 +328,12 @@ test('a running team whose owner was lost is re-owned instead of being marked in
   const restarted = new TeamPlanService({
     validate: async item => item, launch: async () => ({ memberIds: {} }), stop: async () => {},
     isRunning: () => owned,
-    rehydrate: async item => { rehydrated.push(item.planId); owned = true; return true },
+    rehydrate: async item => {
+      rehydrated.push(item.planId)
+      owned = true
+      if (archiveFailed) throw new Error('Archived launch unavailable')
+      return true
+    },
   })
   expect((await restarted.getForSession('session'))?.state).toBe('running')
   expect(rehydrated).toHaveLength(1)

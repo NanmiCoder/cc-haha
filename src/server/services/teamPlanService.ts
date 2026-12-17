@@ -94,7 +94,9 @@ export class TeamPlanService {
     if (plan?.state === 'running' && this.runtime.isRunning && !await this.runtime.isRunning(plan.planId)) {
       // A server or app restart lost the in-memory owner, not the team: members
       // keep their transcripts and resume when messaged.
-      if (this.runtime.rehydrate && await this.runtime.rehydrate(plan).catch(() => false) && await this.runtime.isRunning(plan.planId)) return plan
+      await this.runtime.rehydrate?.(plan).catch(() => false)
+      // Restoring an archived launch can fail after the current one is owned.
+      if (await this.runtime.isRunning(plan.planId)) return plan
       return markLostOwner('interrupted', 'The worker runtime was interrupted. Started work will not be replayed.')
     }
     return plan
