@@ -789,6 +789,8 @@ async function getSessionMessages(req: Request, sessionId: string, url: URL): Pr
     // `mode=full` returns the whole transcript up to the reader's byte budget in
     // one response so the desktop timeline never stitches pages together.
     full: mode === 'full',
+    // Opt in only for continuation requests assembling a complete transcript.
+    largeBatch: Boolean(cursor) && media !== 'ref' && url.searchParams.get('batch') === 'large',
     // Remote clients fetch tool images by reference instead of inline base64.
     mediaRefs: media === 'ref',
     signal: req.signal,

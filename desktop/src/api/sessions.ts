@@ -668,7 +668,7 @@ export const sessionsApi = {
       if (options?.signal?.aborted) throw options.signal.reason ?? new DOMException('Aborted', 'AbortError')
       if (seen.has(cursor)) throw new Error('Session history cursor did not advance')
       seen.add(cursor)
-      const query: URLSearchParams = new URLSearchParams({ cursor })
+      const query: URLSearchParams = new URLSearchParams({ cursor, batch: 'large' })
       const older: SessionHistoryPage = await api.get<SessionHistoryPage>(`/api/sessions/${sessionId}/messages?${query}`, options)
       if (options?.signal?.aborted) throw options.signal.reason ?? new DOMException('Aborted', 'AbortError')
       if (!older.page || older.page.sourceVersion !== newest.page.sourceVersion) {
