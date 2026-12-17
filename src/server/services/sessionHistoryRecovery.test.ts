@@ -1,5 +1,5 @@
-import { afterEach, beforeEach, expect, test } from 'bun:test'
-import { mkdtemp, mkdir, writeFile, appendFile, rm } from 'node:fs/promises'
+import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
+import { mkdtemp, mkdir, writeFile, appendFile, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { SessionService } from './sessionService.js'
@@ -24,6 +24,27 @@ afterEach(async () => {
   if (configBefore === undefined) delete process.env.CLAUDE_CONFIG_DIR
   else process.env.CLAUDE_CONFIG_DIR = configBefore
   await rm(directory, { recursive: true, force: true })
+})
+
+test('history pages recover after clearing a cached transcript in place', async () => {
+  await writeFile(file, [
+    { type: 'session-meta', workDir: directory },
+    entry('user', 'old-user', 'x'.repeat(2048)),
+    entry('assistant', 'old-reply', 'old history'),
+  ].map(value => JSON.stringify(value)).join('\n') + '\n')
+  const before = await stat(file, { bigint: true })
+  expect((await service.getSessionHistoryPage(id)).messages.map(message => message.id)).toEqual(['old-user', 'old-reply'])
+
+  await service.clearSessionTranscript(id, directory)
+  await service.appendAiTitle(id, 'cleared session')
+  const after = await stat(file, { bigint: true })
+  expect(after.ino).toBe(before.ino)
+  expect(after.size < before.size).toBe(true)
+  expect((await service.getSessionHistoryPage(id)).messages).toEqual([])
+  expect((await service.getSessionHistoryPage(id)).page.contextScanBytes).toBe(0)
+
+  await appendFile(file, JSON.stringify(entry('user', 'new-user', '继续新会话')) + '\n')
+  expect((await service.getSessionHistoryPage(id)).messages.map(message => message.id)).toEqual(['new-user'])
 })
 
 test('recovery retains goal and todo evidence outside the visible tail, including dismissal boundary and exact usage deduplication', async () => {
