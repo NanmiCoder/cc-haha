@@ -3,10 +3,8 @@ import { ensureTeamRuntimeControl, mutateTeamRuntimeControl, readTeamRuntimeCont
 import { TeamPlanError } from '../../utils/swarm/teamPlanStore.js'
 import { mutateTeamFileAsync, readTeamFile } from '../../utils/swarm/teamHelpers.js'
 import { getCanonicalTeamTaskListId, listTasks, type Task } from '../../utils/tasks.js'
-import { markMessagesAsReadByPredicate } from '../../utils/teammateMailbox.js'
-import { parseMemberCommand } from '../../utils/swarm/memberCommand.js'
 import { conversationService } from './conversationService.js'
-import { getTeamRuntimeLaunches, holdTeamRuntimeLaunch, rehydrateTeamPlanRuntimesForSession, recordTeamRuntimeMemberFailure, resumeTeamRuntimeMember, teamRuntimeOwnerId, validateTeamRuntimeMember, waitForTeamRuntimeLeadReady, type TeamLaunch, type WorkerRuntime } from './teamPlanRuntime.js'
+import { clearObsoleteTeamCommands, getTeamRuntimeLaunches, holdTeamRuntimeLaunch, rehydrateTeamPlanRuntimesForSession, recordTeamRuntimeMemberFailure, resumeTeamRuntimeMember, teamRuntimeOwnerId, validateTeamRuntimeMember, waitForTeamRuntimeLeadReady, type TeamLaunch, type WorkerRuntime } from './teamPlanRuntime.js'
 
 type ControlledTeam = {
   name: string
@@ -98,7 +96,7 @@ export async function pauseReviewedTeamsForParent(parentId: string): Promise<voi
         try {
           await worker.starting
           await conversationService.stopSessionAndWait(worker.sessionId, undefined, { requireExit: true })
-          await markMessagesAsReadByPredicate(worker.member.name, message => message.from === 'user' && Date.parse(message.timestamp) < pausedAt && parseMemberCommand(message.text) !== null, name)
+          await clearObsoleteTeamCommands(name, [worker], pausedAt)
         } catch (error) {
           errors[worker.sessionId] = error instanceof Error ? error.message : String(error)
         }
@@ -175,10 +173,15 @@ async function resumeOnce(name: string, action: TeamRuntimeControlAction, startL
   // A Stop during that write must not be mistaken for our starting epoch.
   const sequences = team.owners.map(owner => [owner, owner.controlSequence ?? 0] as const)
   const fresh = () => sequences.every(([owner, sequence]) => !owner.stopped && (owner.controlSequence ?? 0) === sequence && !owner.pausePending)
-  const begun = await mutateTeamRuntimeControl(name, { ...team.identity, expectedRevision: previous.revision }, current => ({
-    ...current, status: 'resuming', epoch: continuation ? current.epoch : current.epoch + 1, error: undefined,
-    resume: { ...current.resume, requestId: action.requestId, epoch: continuation ? current.epoch : current.epoch + 1, createdAt: at, eligibleSessionIds: eligible, startedSessionIds: [...carried] },
-  }))
+  const begun = await mutateTeamRuntimeControl(name, { ...team.identity, expectedRevision: previous.revision }, async current => {
+    if (!fresh()) throw new TeamPlanError('Team control changed; the newer pause takes precedence')
+    await clearObsoleteTeamCommands(name, membersOf(team).map(({ worker }) => worker), current.pausedAt ?? current.updatedAt)
+    if (!fresh()) throw new TeamPlanError('Team control changed; the newer pause takes precedence')
+    return {
+      ...current, status: 'resuming', epoch: continuation ? current.epoch : current.epoch + 1, error: undefined,
+      resume: { ...current.resume, requestId: action.requestId, epoch: continuation ? current.epoch : current.epoch + 1, createdAt: at, eligibleSessionIds: eligible, startedSessionIds: [...carried] },
+    }
+  })
   const resumeKey = JSON.stringify([action.incarnationId, begun.epoch, action.requestId])
   const delivered = new Set([...begun.resume!.startedSessionIds, ...membersOf(team).filter(({ worker }) => worker.explicitResumeKey === resumeKey).map(({ worker }) => worker.sessionId)])
   if (!fresh()) throw new TeamPlanError('Team control changed; the newer pause takes precedence')

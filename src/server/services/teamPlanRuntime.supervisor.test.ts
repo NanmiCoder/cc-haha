@@ -1508,6 +1508,41 @@ test('paused runtime controls save a model without starting a CLI, then explicit
   }
 }, 30_000)
 
+
+test('resume clears pre-Stop commands on current and archived workers, preserving news across relaunch', async () => {
+  const h = await startHarness(['reader', 'writer'], { planGroups: [['reader'], ['writer']] })
+  try {
+    const runtime = await import('./teamPlanRuntime.js')
+    const { writeToMailbox, readUnreadMessages } = await import('../../utils/teammateMailbox.js')
+    const store = await import('../../utils/swarm/teamRuntimeControlStore.js')
+    await waitForInitialReports(h)
+    await pauseReviewedTeam(h)
+    await h.service.stopSessionAndWait(h.parentId, 1000, { keepTeamWorkers: true, requireExit: true })
+    const identity = { leadSessionId: h.parentId, incarnationId: h.incarnationId }
+    const paused = (await store.readTeamRuntimeControl(h.teamName, identity))!
+    runtime.forgetTeamPlanRuntimesForTests()
+    for (const name of ['reader', 'writer']) {
+      const old = new Date(paused.pausedAt! - 1).toISOString()
+      await writeToMailbox(name, { from: 'user', text: '/old-command', timestamp: old }, h.teamName)
+      await writeToMailbox(name, { from: 'user', text: 'Keep this note', timestamp: old }, h.teamName)
+    }
+    // The restart must not make a command issued after Stop obsolete.
+    await writeToMailbox('reader', { from: 'user', text: '/compact', timestamp: new Date(paused.pausedAt! + 1).toISOString() }, h.teamName)
+    await runtimeControl(h)
+    expect((await store.readTeamRuntimeControl(h.teamName, identity))?.pausedAt).toBe(paused.pausedAt)
+    await h.waitFor(() => h.memberRequests('reader').some(request => request.resumed === h.memberIds.reader && request.prompt.includes('/compact')), 'new archived-worker command after relaunch')
+    await h.waitFor(async () => (await h.teamMember('reader'))?.isActive === false, 'archived-worker command finished')
+    expect((await resumeReviewedTeam(h)).status).toBe('running')
+    for (const name of ['reader', 'writer']) {
+      await h.waitFor(() => h.memberRequests(name).some(request => request.prompt.includes('Keep this note')), `${name} receives its held note`)
+      expect(h.memberRequests(name).some(request => request.prompt.includes('/old-command'))).toBe(false)
+      expect((await readUnreadMessages(name, h.teamName)).some(message => message.text === '/old-command')).toBe(false)
+    }
+  } finally {
+    await h.cleanup()
+  }
+}, 30_000)
+
 test('paused runtime controls save an archived member provider without changing the current approval', async () => {
   const h = await startHarness(['reader', 'writer'], { planGroups: [['reader'], ['writer']] })
   try {

@@ -783,6 +783,21 @@ function isUserCommand(message: TeammateMessage): boolean {
   return message.from === 'user' && parseMemberCommand(message.text) !== null
 }
 
+function isObsoleteUserCommand(message: TeammateMessage, pausedAt: number): boolean {
+  return isUserCommand(message) && Date.parse(message.timestamp) < pausedAt
+}
+
+export async function clearObsoleteTeamCommands(
+  teamName: string,
+  workers: Iterable<WorkerRuntime>,
+  pausedAt: number,
+): Promise<void> {
+  const cleared = await Promise.all([...workers].map(({ member }) => markMessagesAsReadByPredicate(
+    member.name, message => isObsoleteUserCommand(message, pausedAt), teamName,
+  )))
+  if (cleared.includes(false)) throw new TeamPlanError('Could not clear earlier team commands. Try again.', 503)
+}
+
 /** Whether this supervisor pass leaves these messages in the inbox (the rules in superviseLaunch). */
 function isHeldThisPass(launch: TeamLaunch, worker: WorkerRuntime, messages: TeammateMessage[], leadAlive: boolean): boolean {
   if (launch.pausedAt !== undefined && !hasPausedLaunchResumeMessage(launch, messages)) return true
@@ -871,7 +886,10 @@ async function superviseLaunch(launch: TeamLaunch): Promise<void> {
     // CLI would fold that message into the command's turn and its outcome
     // would never reach the lead.
     if (worker.commandTurnPending) continue
-    const unread = await readUnreadMessages(worker.member.name, launch.plan.teamName)
+    const pausedAt = launch.pausedAt
+    const unread = (await readUnreadMessages(worker.member.name, launch.plan.teamName)).filter(message =>
+      pausedAt === undefined || !isObsoleteUserCommand(message, pausedAt),
+    )
     if ((launch.controlSequence ?? 0) !== passSequence || launch.pausePending || launch.controlResuming) return
     // The command runs on the member's next idle turn, after what is ahead of
     // it in the inbox unless this pass holds that back anyway (a stopped team,
@@ -889,13 +907,12 @@ async function superviseLaunch(launch: TeamLaunch): Promise<void> {
       continue
     }
     const messages = commandAt === -1 ? unread : unread.slice(0, commandAt)
-    if (launch.pausedAt) {
+    if (pausedAt !== undefined) {
       // Only a new instruction resumes a paused team: the user's own message to
       // a member, or the lead's once the user has spoken to it again.
       if (!hasPausedLaunchResumeMessage(launch, messages)) continue
-      const sequence = launch.controlSequence ?? 0
-      await markSelectiveTeamResume(launch)
-      if ((launch.controlSequence ?? 0) !== sequence || launch.pausePending) return
+      const fresh = () => !launch.stopped && (launch.controlSequence ?? 0) === passSequence && !launch.pausePending && !launch.controlResuming
+      if (!await markSelectiveTeamResume(launch, pausedAt, fresh) || !fresh()) return
       launch.pausedAt = undefined
       launch.resumeAllowedAt = undefined
       powerActivityClock.changed()
@@ -1083,13 +1100,23 @@ export async function noteLeadUserMessage(parentSessionId: string): Promise<void
 }
 
 /** Ordinary new messages retain selective wake semantics; they never run bulk resume. */
-async function markSelectiveTeamResume(launch: TeamLaunch): Promise<void> {
+async function markSelectiveTeamResume(launch: TeamLaunch, pausedAt: number, fresh: () => boolean): Promise<boolean> {
+  const name = launch.plan.teamName
   const identity = { leadSessionId: launch.parentId, incarnationId: launch.plan.incarnationId }
-  const current = await readTeamRuntimeControl(launch.plan.teamName, identity)
-  if (!current || current.status === 'pausing' || current.status === 'resuming') throw new TeamPlanError('Team is still stopping or resuming')
-  await mutateTeamRuntimeControl(launch.plan.teamName, { ...identity, expectedEpoch: current.epoch }, control => ({
-    ...control, status: 'partial', epoch: control.epoch + 1, error: undefined,
-  }))
+  return withTaskListLifecycleLock(getCanonicalTeamTaskListId(name), async () => {
+    if (!fresh()) return false
+    const current = await readTeamRuntimeControl(name, identity)
+    if (!current || current.status === 'pausing' || current.status === 'resuming') return false
+    const workers = getTeamRuntimeLaunches(launch.parentId, name)
+      .filter(owner => owner.plan.incarnationId === identity.incarnationId)
+      .flatMap(owner => [...owner.workers.values()])
+    await clearObsoleteTeamCommands(name, workers, current.pausedAt ?? pausedAt)
+    if (!fresh()) return false
+    await mutateTeamRuntimeControl(name, { ...identity, expectedEpoch: current.epoch }, control => fresh()
+      ? { ...control, status: 'partial', epoch: control.epoch + 1, error: undefined }
+      : undefined)
+    return true
+  })
 }
 
 export function holdTeamRuntimeLaunch(launch: TeamLaunch): void {

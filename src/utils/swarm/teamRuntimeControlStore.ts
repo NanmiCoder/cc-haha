@@ -97,7 +97,9 @@ export async function ensureTeamRuntimeControl(
         })
       }
       if (current.ownerId === ownerId && !options.recoverOwner) return current
-      return writeControl(name, { ...current, ownerId, status: 'paused', epoch: current.epoch + 1, revision: current.revision + 1, pausedAt: Date.now(), updatedAt: Date.now(), error: undefined, memberErrors: undefined })
+      const now = Date.now()
+      const pausedAt = current.status === 'running' ? now : current.pausedAt ?? now
+      return writeControl(name, { ...current, ownerId, status: 'paused', epoch: current.epoch + 1, revision: current.revision + 1, pausedAt, updatedAt: now, error: undefined, memberErrors: undefined })
     }
     if (!options.approvedLaunch) {
       for (const file of ['config.json', 'plan.json']) {
