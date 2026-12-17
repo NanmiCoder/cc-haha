@@ -411,6 +411,52 @@ describe('MessageList nested tool calls', () => {
   })
 
 
+  it('loads earlier team member messages without losing a concurrent tail update', async () => {
+    const member = { agentId: 'worker@history-team', name: 'worker', role: 'worker', status: 'idle' as const }
+    const team = { name: 'history-team', leadSessionId: 'history-lead', members: [member] }
+    const id = `team-member:${member.agentId}`
+    useTeamStore.setState({ memberTeamBySession: { [id]: team } })
+    const row = (messageId: string, content: string) => ({
+      id: messageId, type: 'assistant', content, timestamp: '2026-01-01T00:00:00Z',
+    })
+    const page = { nextCursor: 'before-1', hasMore: true, historyComplete: false, sourceVersion: 'v1', scannedBytes: 1024, omittedOversizedEntries: 0 }
+    let finishPoll!: () => void
+    const fetchMock = vi.spyOn(globalThis, 'fetch')
+      .mockRejectedValue(new Error('Unexpected fetch'))
+      .mockResolvedValueOnce(Response.json({ messages: [row('initial', 'Recent member message')], signature: 'v1', cursor: 'tail-1', afterOrdinal: -1, historyPage: page }))
+      .mockImplementationOnce(() => new Promise(resolve => {
+        finishPoll = () => resolve(Response.json({ messages: [row('new', 'New member reply')], signature: 'v2', cursor: 'tail-2', afterOrdinal: -1 }))
+      }))
+      .mockResolvedValueOnce(Response.json({ messages: [row('old', 'Earlier member message')], signature: 'v2', cursor: 'tail-2', afterOrdinal: -1, historyPage: { ...page, nextCursor: 'before-2' } }))
+      .mockResolvedValueOnce(Response.json({ messages: [], signature: 'v2', cursor: 'tail-2', afterOrdinal: -1 }))
+
+    const { refreshMemberSession } = useTeamStore.getState()
+    await refreshMemberSession(id)
+    render(<MessageList sessionId={id} />)
+    expect(screen.getByText('Recent member message')).toBeTruthy()
+    const poll = refreshMemberSession(id)
+    fireEvent.click(screen.getByRole('button', { name: 'Load earlier messages' }))
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    await act(async () => { finishPoll(); await poll })
+    expect(await screen.findByText('Earlier member message')).toBeTruthy()
+    expect(useChatStore.getState().sessions[id]?.messages.map(message => message.id)).toEqual(['old', 'initial', 'new'])
+
+    await act(async () => { await refreshMemberSession(id) })
+    const path = '/api/teams/history-team/members/worker%40history-team/transcript'
+    const incremental = { incremental: 'true', leadSessionId: team.leadSessionId }
+    const latest = { ...incremental, signature: 'v2', cursor: 'tail-2', afterOrdinal: '-1' }
+    expect(fetchMock.mock.calls.map(([input, init]) => {
+      const url = new URL(String(input))
+      return [init?.method, url.pathname, Object.fromEntries(url.searchParams)]
+    })).toEqual([
+      ['GET', path, incremental],
+      ['GET', path, { ...incremental, signature: 'v1', cursor: 'tail-1', afterOrdinal: '-1' }],
+      ['GET', path, { ...latest, before: 'before-1' }],
+      ['GET', path, latest],
+    ])
+    expect(useChatStore.getState().sessions[id]?.historyPage?.nextCursor).toBe('before-2')
+  })
+
   it('does not render internal recovery state as a history banner', () => {
     useChatStore.setState({ sessions: { [ACTIVE_TAB]: makeSessionState({ historyWindowed: true, historyRecoveryStatus: 'incomplete' }) } })
     render(<MessageList />)

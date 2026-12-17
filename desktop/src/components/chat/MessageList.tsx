@@ -2489,6 +2489,12 @@ export function MessageList({
     resolvedSessionId ? s.getTeamByMemberSessionId(resolvedSessionId) : null
   ))
   const isMemberSession = Boolean(memberSessionTeam)
+  const refreshMemberSession = useTeamStore((s) => s.refreshMemberSession)
+  const loadEarlierMessages = () => {
+    if (!resolvedSessionId) return
+    if (isMemberSession) void refreshMemberSession(resolvedSessionId, 'older')
+    else void loadOlderHistory(resolvedSessionId)
+  }
   const isAgentRunTab = useTabStore((s) => s.tabs.some((tab) => (
     tab.sessionId === resolvedSessionId &&
     (tab.type === 'subagent' || tab.type === 'team-member')
@@ -4340,10 +4346,10 @@ export function MessageList({
               ) : sessionState.historyError ? (
                 <>
                   <span role="alert" className="text-[var(--color-text-secondary)]">{t('chat.history.loadFailed')}</span>
-                  <Button variant="ghost" size="xs" onClick={() => resolvedSessionId && void loadOlderHistory(resolvedSessionId)}>{t('chat.history.retry')}</Button>
+                  <Button variant="ghost" size="xs" onClick={loadEarlierMessages}>{t('chat.history.retry')}</Button>
                 </>
               ) : (
-                <Button variant="ghost" size="xs" onClick={() => resolvedSessionId && void loadOlderHistory(resolvedSessionId)}>{t('chat.history.loadMore')}</Button>
+                <Button variant="ghost" size="xs" onClick={loadEarlierMessages}>{t('chat.history.loadMore')}</Button>
               )}
             </div>
           ) : null}

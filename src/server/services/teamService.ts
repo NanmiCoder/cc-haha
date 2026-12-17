@@ -1,4 +1,5 @@
 import { readLegacyTranscriptFiles } from './legacyTranscriptBudget.js'
+import { readBoundedHistoryPage, type HistoryPageInfo } from './boundedSessionHistory.js'
 /**
  * TeamService — 读取 CLI 生成的 Agent Teams 配置
  *
@@ -223,6 +224,8 @@ export type TeamTranscriptPage = {
   signature: string
   cursor: string
   afterOrdinal: number
+  /** Included on the newest or an earlier page, never on a tail delta. */
+  historyPage?: HistoryPageInfo
   reset?: boolean
 }
 
@@ -235,12 +238,17 @@ export type TeamTaskAnchor = {
 }
 
 export type TeamTranscriptPageOptions = {
+  incremental?: boolean
+  before?: string
+  signal?: AbortSignal
   signature?: string
   cursor?: string
   afterOrdinal?: number
   leadSessionId?: string
   incarnationId?: string
 }
+
+const MEMBER_HISTORY_CURSOR_PREFIX = 'history:'
 
 type TranscriptCursor = {
   version: 2
@@ -1798,6 +1806,7 @@ export class TeamService {
         signature: 'missing',
         cursor: encodeTranscriptCursor(cursorForBuffer(Buffer.alloc(0), null, 0, -1)),
         afterOrdinal: -1,
+        ...(options.cursor?.startsWith(MEMBER_HISTORY_CURSOR_PREFIX) ? { reset: true } : {}),
       }
     }
 
@@ -1807,13 +1816,22 @@ export class TeamService {
           ownerAgentIds: [transcriptOwnerAgentId],
         }
       : { ownerAgentIds: [] }
+    // Continue an existing window even if the index has caught up since the last poll.
+    if (options.incremental && options.cursor?.startsWith(MEMBER_HISTORY_CURSOR_PREFIX)) {
+      return this.readWindowedTranscriptPage(transcriptPath, options, projection)
+    }
     const indexed = await this.readIndexedTranscriptPage(
       transcriptPath,
       options,
       projection,
     )
     if (indexed) return indexed
-    return this.parseTranscriptFilePage(transcriptPath, options, projection)
+    try {
+      return await this.parseTranscriptFilePage(transcriptPath, options, projection)
+    } catch (error) {
+      if (!options.incremental || !(error instanceof ApiError) || error.code !== 'TEAM_TRANSCRIPT_TOO_LARGE') throw error
+      return this.readWindowedTranscriptPage(transcriptPath, options, projection)
+    }
   }
 
   hasPendingMemberMessages(): boolean {
@@ -3270,6 +3288,54 @@ export class TeamService {
     }
   }
 
+  private projectTranscriptEntries(
+    entries: Record<string, unknown>[],
+    projection: TranscriptFragmentProjection,
+  ): Pick<TeamTranscriptPage, 'messages' | 'ownerAgentIds' | 'taskNotifications' | 'taskAnchors'> {
+    const messages: TranscriptMessage[] = []
+    const notifications = new Map<string, SessionTaskNotification>()
+    for (const entry of entries) {
+      const message = this.transcriptMessageFromEntry(entry, projection.ownerAgentId)
+      if (message) messages.push(message)
+      const notification = taskNotificationFromEntry(entry, projection.ownerAgentId)
+      if (notification) notifications.set(notification.toolUseId, notification)
+    }
+    return {
+      messages,
+      ownerAgentIds: projection.ownerAgentIds ?? [],
+      taskNotifications: [...notifications.values()],
+      taskAnchors: messages.flatMap(taskAnchorsFromMessage),
+    }
+  }
+
+  private async readWindowedTranscriptPage(
+    filePath: string,
+    options: TeamTranscriptPageOptions,
+    projection: TranscriptFragmentProjection,
+  ): Promise<TeamTranscriptPage> {
+    const hasTail = options.cursor?.startsWith(MEMBER_HISTORY_CURSOR_PREFIX) === true
+    const tail = hasTail ? options.cursor!.slice(MEMBER_HISTORY_CURSOR_PREFIX.length) : undefined
+    const before = hasTail ? options.before : undefined
+    let cursor = before || tail || undefined
+    const { entries, page } = await readBoundedHistoryPage(filePath, { cursor, signal: options.signal }).catch(error => {
+      if (!cursor || !(error instanceof ApiError) || error.code !== 'HISTORY_CHANGED') throw error
+      cursor = undefined
+      return readBoundedHistoryPage(filePath, { signal: options.signal })
+    })
+    const older = Boolean(before && cursor)
+    // A large unfinished last line may temporarily prevent the reader from
+    // issuing a follow cursor. Don't replace the loaded pages while unchanged.
+    const unchanged = !cursor && !before && tail === '' && options.signature === page.sourceVersion
+    return {
+      ...this.projectTranscriptEntries(unchanged ? [] : entries.map(({ entry }) => entry), projection),
+      signature: older ? options.signature ?? page.sourceVersion : page.sourceVersion,
+      cursor: older ? options.cursor! : MEMBER_HISTORY_CURSOR_PREFIX + (page.tailCursor ?? ''),
+      afterOrdinal: -1,
+      ...(older || (!cursor && !unchanged) ? { historyPage: page } : {}),
+      ...(!cursor && !unchanged && (options.cursor || options.signature) ? { reset: true } : {}),
+    }
+  }
+
   private async readIndexedTranscriptPage(
     filePath: string,
     options: TeamTranscriptPageOptions,
@@ -3357,14 +3423,6 @@ export class TeamService {
       const statAfterRead = await fs.stat(filePath)
       if (!sameTranscriptFileSnapshot(currentStat, statAfterRead)) return null
 
-      const messages = result.entries
-        .map(entry => this.transcriptMessageFromEntry(entry, projection.ownerAgentId))
-        .filter((message): message is TranscriptMessage => message !== null)
-      const taskNotifications = new Map<string, SessionTaskNotification>()
-      for (const entry of result.entries) {
-        const notification = taskNotificationFromEntry(entry, projection.ownerAgentId)
-        if (notification) taskNotifications.set(notification.toolUseId, notification)
-      }
       const cursor = encodeTranscriptCursor({
         version: 2,
         size: fingerprint.size,
@@ -3375,9 +3433,7 @@ export class TeamService {
         afterOrdinal: currentAfterOrdinal,
       })
       return {
-        messages,
-        ownerAgentIds: projection.ownerAgentIds ?? [],
-        taskNotifications: [...taskNotifications.values()],
+        ...this.projectTranscriptEntries(result.entries, projection),
         signature,
         cursor,
         afterOrdinal: currentAfterOrdinal,

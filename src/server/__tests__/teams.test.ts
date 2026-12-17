@@ -4305,6 +4305,8 @@ describe('TeamService', () => {
     const lineLengths = transcriptEntries.map(entry => (
       Buffer.byteLength(`${JSON.stringify(entry)}\n`)
     ))
+    // Large non-message records must not bypass a ready index on incremental reads.
+    await fs.appendFile(filePath, JSON.stringify({ type: 'progress', padding: 'x'.repeat(8 * 1024 * 1024) }) + '\n')
     const stat = await fs.stat(filePath)
     const fingerprint = serializeSourceFingerprint({
       size: stat.size,
@@ -4349,7 +4351,7 @@ describe('TeamService', () => {
       },
     })
 
-    const page = await indexedService.getMemberTranscriptPage('indexed-team', 'agent-lead')
+    const page = await indexedService.getMemberTranscriptPage('indexed-team', 'agent-lead', { incremental: true })
 
     expect(page.messages.map(message => message.id)).toEqual(['u1'])
     expect(page.taskNotifications).toEqual([{
@@ -4360,7 +4362,7 @@ describe('TeamService', () => {
       timestamp: '2026-01-01T00:02:00.000Z',
     }])
     expect(page.afterOrdinal).toBe(1)
-    expect(selectedBytes).toBe(stat.size)
+    expect(selectedBytes).toBe(lineLengths[0]! + lineLengths[1]!)
   })
 
   it('rejects an indexed page changed during an empty targeted read and resets from canonical data', async () => {
@@ -5637,6 +5639,49 @@ describe('Teams API', () => {
     expect(legacyBody.messages.map(message => message.id)).toEqual(['x1', 'b1', 'x2'])
     expect(legacyBody.taskNotifications).toEqual([])
     expect(legacyBody.taskAnchors).toEqual([])
+  })
+
+  it('pages a member transcript above the legacy read limit and follows new writes', async () => {
+    await writeTeamConfig('long-member-team', makeTeamConfig({ name: 'long-member-team' }))
+    const timestamp = '2026-01-01T00:01:00.000Z'
+    const row = (uuid: string, content: string) => ({
+      type: 'user', uuid, message: { role: 'user', content }, timestamp,
+    })
+    const bigText = 'x'.repeat(128 * 1024)
+    const filePath = await writeTranscriptFile('-tmp-project', 'session-worker-001', [
+      row('first', 'Start'),
+      ...Array.from({ length: 65 }, (_, i) => row(`large-${i}`, bigText)),
+      row('latest', 'Latest'),
+    ])
+    const endpoint = `${baseUrl}/api/teams/long-member-team/members/agent-worker/transcript`
+    const read = async (params: Record<string, string> = {}) => {
+      const res = await fetch(`${endpoint}?${new URLSearchParams({ incremental: 'true', ...params })}`)
+      expect(res.status).toBe(200)
+      return await res.json() as import('../services/teamService.js').TeamTranscriptPage
+    }
+
+    const legacy = await fetch(endpoint)
+    expect(legacy.status).toBe(413)
+    await legacy.text()
+    const newest = await read()
+    expect(newest.messages.map(message => message.id)).toEqual(['large-64', 'latest'])
+    expect(newest.historyPage?.nextCursor).toBeString()
+
+    await fs.appendFile(filePath, `${JSON.stringify(row('appended', 'Follow-up'))}\n`)
+    const older = await read({ cursor: newest.cursor, before: newest.historyPage!.nextCursor! })
+    expect(older.messages.map(message => message.id)).toEqual(['large-63'])
+    expect(older.cursor).toBe(newest.cursor)
+    expect(older.historyPage?.nextCursor).toBeString()
+    const appended = await read({ cursor: older.cursor })
+    expect(appended.messages.map(message => message.id)).toEqual(['appended'])
+    expect(appended.historyPage).toBeUndefined()
+    expect((await read({ cursor: appended.cursor })).messages).toEqual([])
+
+    await fs.writeFile(filePath, `${JSON.stringify(row('rewritten', 'New history'))}\n`)
+    const reset = await read({ cursor: appended.cursor, before: older.historyPage!.nextCursor! })
+    expect(reset.reset).toBe(true)
+    expect(reset.messages.map(message => message.id)).toEqual(['rewritten'])
+    expect(reset.historyPage?.nextCursor).toBeNull()
   })
 
   it('GET /api/teams/:name/members/:id/transcript should 404 for unknown member', async () => {

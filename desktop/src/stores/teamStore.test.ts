@@ -443,6 +443,66 @@ describe('teamStore incremental transcript polling', () => {
     ).toEqual(['slow-message', 'next-message'])
   })
 
+  it.each(['active stream', 'history mutation'])('replaces obsolete durable rows on reset during a %s', async (race) => {
+    vi.useFakeTimers()
+    const timestamp = '2026-01-01T00:00:00.000Z'
+    const cursor = { signature: 'old-signature', cursor: 'old-cursor', afterOrdinal: 1 }
+    const replacement = {
+      reset: true,
+      signature: 'new-signature', cursor: 'new-cursor', afterOrdinal: 0,
+      messages: [{ id: 'replacement', type: 'assistant', content: 'Replacement answer', timestamp }],
+    }
+    const reset = deferred<typeof replacement>()
+    getMemberTranscriptMock.mockResolvedValueOnce({
+      ...cursor,
+      messages: [
+        { id: 'obsolete', type: 'assistant', content: 'Obsolete answer', timestamp },
+        {
+          id: 'old-call', type: 'assistant', timestamp,
+          content: [{ type: 'tool_use', id: 'reused-tool', name: 'Read', input: {} }],
+        },
+      ],
+    })
+    useTeamStore.setState({ activeTeam: {
+      name: 'reset-team',
+      members: [{ agentId: 'reset-worker', role: 'worker', status: 'running', activity: 'active' }],
+    } })
+    const sessionId = memberSessionId('reset-worker')
+    const { refreshMemberSession } = useTeamStore.getState()
+    await refreshMemberSession(sessionId)
+    const oldToolId = useChatStore.getState().sessions[sessionId]!.messages.find(message => message.type === 'tool_use')!.id
+
+    if (race === 'active stream') {
+      useChatStore.getState().applyBoundedUpdate(({ sessions }) => ({
+        sessions: { ...sessions, [sessionId]: { ...sessions[sessionId]!, agentStreamRevision: 1 } },
+      }))
+      // A poll during the stream must not turn unchanged durable rows into live rows.
+      getMemberTranscriptMock.mockResolvedValueOnce({ ...cursor, messages: [] })
+      await refreshMemberSession(sessionId)
+    }
+    getMemberTranscriptMock.mockReturnValueOnce(reset.promise)
+    const refresh = refreshMemberSession(sessionId)
+    const pending = userMessage('pending-send', 'Follow-up', Date.parse(timestamp), true)
+    useChatStore.getState().applyBoundedUpdate(({ sessions }) => ({
+      sessions: { ...sessions, [sessionId]: {
+        ...sessions[sessionId]!,
+        messages: [...sessions[sessionId]!.messages, pending],
+        historyMutationEpoch: race === 'history mutation' ? 1 : 0,
+      } },
+    }))
+    useChatStore.getState().handleServerMessage(sessionId, {
+      type: 'content_start', blockType: 'tool_use', toolName: 'Read', toolUseId: 'reused-tool',
+    })
+    reset.resolve(replacement)
+    await refresh
+
+    expect(useChatStore.getState().sessions[sessionId]?.messages).toEqual([
+      expect.objectContaining({ id: 'replacement' }),
+      pending,
+      expect.objectContaining({ id: oldToolId, toolUseId: 'reused-tool', isPending: true }),
+    ])
+  })
+
   it('does not let a deleted team transcript overwrite a same-name recreation', async () => {
     const oldTranscript = deferred<any>()
     getMemberTranscriptMock
