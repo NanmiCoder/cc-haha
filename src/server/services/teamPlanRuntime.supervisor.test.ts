@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
+import { AsyncResource } from 'node:async_hooks'
 import { createHash } from 'node:crypto'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -1468,6 +1469,15 @@ test('paused runtime controls save a model without starting a CLI, then explicit
   try {
     await waitForInitialReports(h)
     const paused = await pauseReviewedTeam(h)
+    const { getCanonicalTeamTaskListId, withTaskListLifecycleLock } = await import('../../utils/tasks.js')
+    const refresh = new AsyncResource('team-control-refresh')
+    try {
+      await withTaskListLifecycleLock(getCanonicalTeamTaskListId(h.teamName), async () => {
+        expect(await refresh.runInAsyncScope(() => runtimeControl(h))).toEqual(paused)
+      })
+    } finally {
+      refresh.emitDestroy()
+    }
     const approvedBefore = (await reviewedPlan(h)).approvedSnapshot!
     const before = h.memberRequests('reader').length
     const leadBefore = h.leadRequests.length

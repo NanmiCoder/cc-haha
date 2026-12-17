@@ -22,14 +22,21 @@ function readyFor(name: string, tasks: Task[]): boolean {
   return tasks.some(task => task.owner === name && task.status !== 'completed' && task.blockedBy.every(id => !unfinished.has(id)))
 }
 
-async function loadControlledTeam(name: string, identity: TeamRuntimeControlIdentity): Promise<ControlledTeam | null> {
+async function loadControlledTeam(
+  name: string,
+  identity: TeamRuntimeControlIdentity,
+  { preferExistingControl = false } = {},
+): Promise<ControlledTeam | null> {
   const team = readTeamFile(name)
   const actual = team && teamControlIdentity(team)
   if (!team || actual?.leadSessionId !== identity.leadSessionId || actual.incarnationId !== identity.incarnationId) throw new TeamPlanError('Team identity changed; refresh before continuing')
   await rehydrateTeamPlanRuntimesForSession(identity.leadSessionId)
   const owners = getTeamRuntimeLaunches(identity.leadSessionId, name).filter(owner => owner.running && owner.plan.incarnationId === identity.incarnationId)
   if (owners.length === 0) return null
-  const control = await ensureTeamRuntimeControl(name, identity, teamRuntimeOwnerId)
+  const current = preferExistingControl ? await readTeamRuntimeControl(name, identity) : null
+  const control = current?.ownerId === teamRuntimeOwnerId
+    ? current
+    : await ensureTeamRuntimeControl(name, identity, teamRuntimeOwnerId)
   return { name, identity: { leadSessionId: identity.leadSessionId, incarnationId: identity.incarnationId }, createdAt: team.createdAt, owners, control }
 }
 
@@ -67,7 +74,7 @@ async function view(team: ControlledTeam): Promise<TeamRuntimeControlView> {
 }
 
 export async function getTeamRuntimeControlView(name: string, identity: TeamRuntimeControlIdentity): Promise<TeamRuntimeControlView | null> {
-  const team = await loadControlledTeam(name, identity)
+  const team = await loadControlledTeam(name, identity, { preferExistingControl: true })
   return team ? view(team) : null
 }
 
