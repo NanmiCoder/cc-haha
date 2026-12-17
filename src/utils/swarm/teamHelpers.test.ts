@@ -326,6 +326,49 @@ test('losing the permission lock leaves the request pending', async () => {
   })
 })
 
+for (const stage of ['pending', 'resolved'] as const) {
+  test(`permission decision stays consistent when the lock is lost after the move to ${stage}`, async () => {
+    await withTeamFixture(async teamName => {
+      const request = createPermissionRequest({
+        teamName, workerId: 'worker-0', workerName: 'worker-0',
+        toolName: 'Read', toolUseId: 'read-1', input: { file: 'original' }, description: 'Read file',
+      })
+      await writePermissionRequest(request)
+      const target = join(getTeamDir(teamName), 'permissions', stage, `${request.id}.json`)
+      const published = stage === 'resolved'
+      const move = fs.rename
+      const lease = interruptibleLock()
+      const interrupt = spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+        await move(from, to)
+        if (to === target) lease.lose()
+      })
+      try {
+        expect(await resolvePermission(request.id, {
+          decision: 'approved', resolvedBy: 'leader', updatedInput: { file: 'edited' },
+        }, teamName)).toBe(published)
+      } finally {
+        interrupt.mockRestore()
+        lease.restore()
+      }
+      const pending = await readPendingPermissions(teamName)
+      if (published) {
+        expect(pending).toEqual([])
+      } else {
+        expect(pending).toHaveLength(1)
+        expect(pending[0]).toMatchObject({ id: request.id, status: 'pending', input: request.input })
+        expect(pending[0]?.updatedInput).toBeUndefined()
+        expect(pending[0]?.resolvedBy).toBeUndefined()
+        expect(await readResolvedPermission(request.id, teamName)).toBeNull()
+      }
+      expect(await resolvePermission(request.id, { decision: 'rejected', resolvedBy: 'worker' }, teamName)).toBe(!published)
+      const final = await readResolvedPermission(request.id, teamName)
+      expect(final?.status).toBe(published ? 'approved' : 'rejected')
+      expect(final?.updatedInput).toEqual(published ? { file: 'edited' } : undefined)
+      expect(await readPendingPermissions(teamName)).toEqual([])
+    })
+  })
+}
+
 test('readers see the complete old config while a replacement is being written', async () => {
   await withTeamFixture(async (teamName, initial) => {
     const originalWrite = fs.writeFile

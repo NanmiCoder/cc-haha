@@ -18,7 +18,8 @@
  * 6. Worker polls mailbox for responses and continues execution
  */
 
-import { mkdir, readdir, readFile, unlink, writeFile } from 'fs/promises'
+import { randomUUID } from 'node:crypto'
+import { mkdir, readdir, readFile, rename, unlink, writeFile } from 'fs/promises'
 import { join } from 'path'
 import { z } from 'zod/v4'
 import { logForDebugging } from '../debug.js'
@@ -290,7 +291,18 @@ export async function readPendingPermissions(
           jsonParse(content),
         )
         if (parsed.success) {
-          return parsed.data
+          const request = parsed.data
+          // A resolver may have staged a decision but lost the lease before moving it to resolved/.
+          if (request.status === 'pending') return request
+          return {
+            ...request,
+            status: 'pending' as const,
+            resolvedBy: undefined,
+            resolvedAt: undefined,
+            feedback: undefined,
+            updatedInput: undefined,
+            permissionUpdates: undefined,
+          }
         }
         logForDebugging(
           `[PermissionSync] Invalid request file ${file}: ${parsed.error.message}`,
@@ -418,18 +430,17 @@ export async function resolvePermission(
       permissionUpdates: resolution.permissionUpdates,
     }
 
-    // Write to resolved directory
+    // The move out of pending/ publishes the decision and removes the request in one operation.
+    const staged = `${pendingPath}.${randomUUID()}.tmp`
+    try {
+      await writeFile(staged, jsonStringify(resolvedRequest, null, 2), 'utf-8')
+      release.assertHeld()
+      await rename(staged, pendingPath)
+    } finally {
+      await unlink(staged).catch(error => { if (getErrnoCode(error) !== 'ENOENT') throw error })
+    }
     release.assertHeld()
-    await writeFile(
-      resolvedPath,
-      jsonStringify(resolvedRequest, null, 2),
-      'utf-8',
-    )
-
-    // Remove from pending directory
-    release.assertHeld()
-    await unlink(pendingPath)
-    release.assertHeld()
+    await rename(pendingPath, resolvedPath)
 
     logForDebugging(
       `[PermissionSync] Resolved request ${requestId} with ${resolution.decision}`,
