@@ -197,6 +197,8 @@ export type UserSettings = {
   theme?: ThemeMode
   chatSendBehavior?: ChatSendBehavior
   outputStyle?: string
+  /** Settings-level system prompt; mirrors --system-prompt (replace) and --append-system-prompt (append). */
+  customSystemPrompt?: import('../../../src/shared/customSystemPromptSettings').CustomSystemPromptSettings
   skipWebFetchPreflight?: boolean
   desktopNotificationsEnabled?: boolean
   autoUpdateEnabled?: boolean

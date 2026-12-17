@@ -320,12 +320,14 @@ Coordinator System Prompt  ← Coordinator mode only
 Agent System Prompt        ← agentDefinition.getSystemPrompt()
   ↓                          - proactive mode: appended to default
   ↓                          - otherwise: replaces default
-Custom System Prompt       ← --system-prompt argument
+Custom System Prompt       ← --system-prompt argument, or the "replace" setting
   ↓
 Default System Prompt      ← Standard Claude Code prompt
   ↓
-Append System Prompt       ← Appended to the end
+Append System Prompt       ← Appended to the end; the "append" setting lands after every other append segment
 ```
+
+The settings-level prompt is merged into these two layers at process start; an explicit CLI argument wins. See `src/utils/settings/customSystemPrompt.ts`.
 
 **Agent-specific system prompt enhancement**:
 
