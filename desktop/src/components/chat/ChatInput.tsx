@@ -500,7 +500,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     composerRef,
     draft: input,
     blocked: composerDisabled,
-    contextKey: visible ? activeTabId : null,
+    contextKey: visible && !questionPending ? activeTabId : null,
     // Called from an effect, after this render has declared `handleSubmit`;
     // it is the same path Enter takes, queueing behind a running turn.
     onSubmit: () => { void handleSubmit() },
@@ -2548,7 +2548,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
                   onSelectComplete={focusComposerAfterModelSelect}
                 />
               )}
-              <VoiceInputButton dictation={dictation} blocked={composerDisabled} mobile={isMobileComposer} />
+              {!questionPending && <VoiceInputButton dictation={dictation} blocked={composerDisabled} mobile={isMobileComposer} />}
               {!isMemberSession && activeTabId && (
                 <PromptOptimizeButton
                   controller={promptOptimize}
