@@ -390,7 +390,7 @@
       "opus": "deepseek-ai/deepseek-v4-pro"
     },
     "needsApiKey": true,
-    "websiteUrl": "https://www.atlascloud.ai",
+    "websiteUrl": "https://www.atlascloud.ai?utm_source=github&utm_medium=link&utm_campaign=cc-haha",
     "deprecated": true,
     "authStrategy": "api_key",
     "modelContextWindows": {
