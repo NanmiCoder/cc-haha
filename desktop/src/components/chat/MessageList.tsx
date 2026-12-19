@@ -85,7 +85,7 @@ import {
   listRunningSubagentTasks,
 } from '../../lib/backgroundTasks'
 import { useActivityPanelStore } from '../../stores/activityPanelStore'
-import { buildTurnCompletionByMessageId, type TurnCompletion } from '../../lib/turnCompletion'
+import { buildTurnCompletionByMessageId, buildTurnReplyTextByMessageId, type TurnCompletion } from '../../lib/turnCompletion'
 import type { TurnOutputEvidence } from '../../lib/assistantOutputTargets'
 import { isTouchH5Document } from '../../lib/touchH5'
 import { findChatRenderTarget } from '../../lib/trajectory/chatTarget'
@@ -3133,6 +3133,10 @@ export function MessageList({
     () => buildTurnCompletionByMessageId(deferredMessages, { turnActive: chatState !== 'idle' }),
     [deferredMessages, chatState],
   )
+  const turnReplyTextByMessageId = useMemo(
+    () => buildTurnReplyTextByMessageId(deferredMessages),
+    [deferredMessages],
+  )
   const latestTurnCompletionMessageId = useMemo(() => {
     for (let i = renderItems.length - 1; i >= 0; i -= 1) {
       const candidate = renderItems[i]
@@ -4213,6 +4217,7 @@ export function MessageList({
               turnOutputEvidence={changedFilesByRenderIndex.get(index) ?? (turnEvidenceUnavailable ? UNKNOWN_TURN_OUTPUT_EVIDENCE : undefined)}
               isTurnOutputOwner={turnOutputOwnerIndexes.has(index)}
               turnCompletion={turnCompletionByMessageId.get(item.message.id)}
+              turnReplyText={turnReplyTextByMessageId.get(item.message.id)}
               isLatestTurn={item.message.id === latestTurnCompletionMessageId}
               consecutiveUserBefore={
                 item.message.type === 'user_text' && !item.message.teammateFrom && !item.message.scheduledTask
@@ -4539,6 +4544,7 @@ export const MessageBlock = memo(function MessageBlock({
   turnOutputEvidence,
   isTurnOutputOwner,
   turnCompletion,
+  turnReplyText,
   isLatestTurn = true,
   consecutiveUserBefore = false,
   consecutiveUserAfter = false,
@@ -4564,6 +4570,8 @@ export const MessageBlock = memo(function MessageBlock({
   turnOutputEvidence?: TurnOutputEvidence
   isTurnOutputOwner?: boolean
   turnCompletion?: TurnCompletion
+  /** Full reply text of this turn: every prose segment joined, for copy. */
+  turnReplyText?: string
   isLatestTurn?: boolean
   consecutiveUserBefore?: boolean
   consecutiveUserAfter?: boolean
@@ -4627,6 +4635,7 @@ export const MessageBlock = memo(function MessageBlock({
         >
           <AssistantMessage
             content={message.content}
+            turnReplyText={turnReplyText}
             branchAction={branchAction}
             sessionId={sessionId ?? undefined}
             turnChangedFiles={turnChangedFiles}
