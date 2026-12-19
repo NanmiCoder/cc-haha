@@ -16,6 +16,7 @@ import * as os from 'os'
 import * as crypto from 'node:crypto'
 import { ApiError } from '../middleware/errorHandler.js'
 import { readTeamTranscriptProjection } from './teamTranscriptProjection.js'
+import { conversationService } from './conversationService.js'
 import { readMemberFailure } from '../../utils/swarm/turnFailure.js'
 import { unescapeXmlAttr } from '../../utils/xml.js'
 import {
@@ -168,7 +169,14 @@ export type TeamWorkbenchSnapshot = {
   team: TeamDetail
   tasks: TaskInfo[]
   messages: TeamWorkbenchMessage[]
+  /** Runtime status for the current view; never written to replay history. */
+  stoppedWorkerIds?: string[]
   deletedAt?: string
+}
+
+function withStoppedWorkers(snapshot: TeamWorkbenchSnapshot, stoppedWorkerIds: string[]): TeamWorkbenchSnapshot {
+  if (stoppedWorkerIds.length === 0) return snapshot
+  return { ...snapshot, stoppedWorkerIds }
 }
 
 export type TeamWorkbenchSessionTimeline = {
@@ -1395,6 +1403,8 @@ type TeamFileRaw = {
     worktreePath?: string
     sessionId?: string
     backendType?: string
+    planMemberId?: string
+    awaitingDependencies?: boolean
     isActive?: boolean
     terminated?: boolean
     lastError?: string
@@ -1404,6 +1414,8 @@ type TeamFileRaw = {
 }
 
 // ─── Service ───────────────────────────────────────────────────────────────
+
+type WorkerStartingCheck = (teamName: string, incarnationId: string, sessionId: string) => boolean
 
 export class TeamService {
   private readonly sessionLocator: Pick<typeof sessionService, 'findSessionFile'>
@@ -1421,6 +1433,7 @@ export class TeamService {
     taskListRevision?: number
   }>()
   private pendingMemberMessages = 0
+  private workerStartingCheck?: WorkerStartingCheck
 
   constructor(options: {
     sessionLocator?: Pick<typeof sessionService, 'findSessionFile'>
@@ -1440,6 +1453,27 @@ export class TeamService {
     this.localIndexGateway = options.localIndexGateway ?? localIndexCoordinator
     this.targetedEntryReader = options.targetedEntryReader ?? readSessionEntriesByLocator
     this.archiveBudgets = resolveArchiveBudgets(options.archiveBudgets)
+  }
+
+  /** Live process liveness for reviewed cc-haha workers; never persisted in archives. */
+  getStoppedWorkerIds(
+    teamName: string,
+    incarnationId: string,
+    config: Pick<TeamFileRaw, 'leadAgentId' | 'leadSessionId' | 'members'>,
+  ): string[] {
+    if (!config.leadSessionId || !Array.isArray(config.members)) return []
+    return config.members.filter(member => (
+      member.agentId !== config.leadAgentId && member.backendType === 'process' && member.planMemberId
+      && member.sessionId && member.terminated !== true
+      && !(member.awaitingDependencies && member.isActive !== true)
+      && !conversationService.hasSession(member.sessionId)
+      && !this.workerStartingCheck?.(teamName, incarnationId, member.sessionId)
+    )).map(member => member.agentId)
+  }
+
+  /** The supervisor knows when a member is restarting but its CLI is not yet registered. */
+  setWorkerStartingCheck(check: WorkerStartingCheck): void {
+    this.workerStartingCheck = check
   }
 
   private async resolveAntigravitySession(
@@ -1940,7 +1974,7 @@ export class TeamService {
       if (!snapshot) throw ApiError.notFound(`Team not found: ${name}`)
       return { snapshot, archive: null }
     }
-    return withTaskListLifecycleLock(getCanonicalTeamTaskListId(name), async () => {
+    const { snapshot, stoppedWorkerIds } = await withTaskListLifecycleLock(getCanonicalTeamTaskListId(name), async () => {
       const config = await this.loadTeamConfig(name)
       const taskListId = getCanonicalTeamTaskListId(config.name)
       const discoveredTeam = await this.getTeam(name)
@@ -1978,9 +2012,14 @@ export class TeamService {
         tasks,
         messages,
       }
-      const archive = await this.archiveWorkbenchSnapshotInternal(snapshot)
-      return { snapshot, archive }
+      // Only reviewed cc-haha process workers are tracked by ConversationService.
+      // A live lead does not tell us whether any of its workers have restarted.
+      const stoppedWorkerIds = this.getStoppedWorkerIds(team.name, team.incarnationId, config)
+      return { snapshot, stoppedWorkerIds }
     })
+    // Reuse the archived document without holding the control lock during its write.
+    const archive = await this.archiveWorkbenchSnapshotInternal(snapshot)
+    return { snapshot: withStoppedWorkers(snapshot, stoppedWorkerIds), archive }
   }
 
   /**
@@ -2009,17 +2048,17 @@ export class TeamService {
     }
 
     const liveTeams = await this.listTeams()
-    const liveIncarnations = new Set<string>()
+    const liveIncarnations = new Map<string, string[]>()
     let archive: TeamWorkbenchArchiveDocument | null | undefined
     for (const summary of liveTeams) {
       try {
         const team = await this.getTeam(summary.name)
         if (team.leadSessionId !== sessionId) continue
         const result = await this.getWorkbenchWithArchive(team.name)
-        liveIncarnations.add(result.snapshot.team.incarnationId)
-        if (result.archive && result.archive.sessionId === sessionId) {
-          archive = result.archive
-        }
+        const { snapshot } = result
+        if (snapshot.team.leadSessionId !== sessionId) continue
+        liveIncarnations.set(snapshot.team.incarnationId, snapshot.stoppedWorkerIds ?? [])
+        if (result.archive) archive = result.archive
       } catch {
         // Another CLI process can remove a team between list and detail reads.
       }
@@ -2060,15 +2099,17 @@ export class TeamService {
       archived = this.archiveEntryForLookup(archive, lookup)
     }
     if (archived) {
+      const snapshots = boundHydratedWorkbenchSnapshots(archived.snapshots, this.archiveBudgets.timelineResponseMaxBytes)
+      const latest = snapshots.at(-1)
+      const stoppedWorkerIds = latest && !latest.deletedAt ? liveIncarnations.get(archived.incarnationId) : undefined
       return {
         sessionId,
         teamName: archived.teamName,
         incarnationId: archived.incarnationId,
-        snapshots: boundHydratedWorkbenchSnapshots(
-          archived.snapshots,
-          this.archiveBudgets.timelineResponseMaxBytes,
-        ),
-        source: liveIncarnations.has(archived.incarnationId) ? 'live' : 'archive',
+        snapshots: stoppedWorkerIds?.length && latest
+          ? [...snapshots.slice(0, -1), withStoppedWorkers(latest, stoppedWorkerIds)]
+          : snapshots,
+        source: stoppedWorkerIds ? 'live' : 'archive',
       }
     }
 

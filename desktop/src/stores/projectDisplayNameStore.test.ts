@@ -174,4 +174,26 @@ describe('projectDisplayNameStore', () => {
     await expect(reset).resolves.toBeUndefined()
     expect(updateProjectDisplayName).toHaveBeenCalledWith(projectKey, null)
   })
+
+  it('falls back to a normalized Windows path match while preferring exact keys and keeping POSIX case-sensitive', () => {
+    const hydrationRevision = captureProjectDisplayNameHydrationRevision()
+    hydrateProjectDisplayNames({
+      'd:\\ai-game2': 'AI Game Lower',
+      '\\\\Server\\Share\\Repo': 'Shared Repo',
+      '/users/a/repo': 'Lower POSIX',
+    }, hydrationRevision)
+
+    expect(resolveProjectDisplayName('D:\\AI-Game2')).toBe('AI Game Lower')
+    expect(resolveProjectDisplayName('d:/AI-game2/')).toBe('AI Game Lower')
+    expect(resolveProjectDisplayName('//server/share/repo')).toBe('Shared Repo')
+    expect(resolveProjectDisplayName('/Users/A/repo')).toBeNull()
+
+    const exactRevision = captureProjectDisplayNameHydrationRevision()
+    hydrateProjectDisplayNames({
+      'd:\\ai-game2': 'AI Game Lower',
+      'D:\\AI-Game2': 'AI Game Exact',
+    }, exactRevision)
+    expect(resolveProjectDisplayName('D:\\AI-Game2')).toBe('AI Game Exact')
+    expect(resolveProjectDisplayName('d:\\ai-game2')).toBe('AI Game Lower')
+  })
 })

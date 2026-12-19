@@ -3939,7 +3939,7 @@ describe('MessageList nested tool calls', () => {
     expect(within(dialog).queryByText(/\{"results"/)).toBeNull()
   })
 
-  it('renders copy controls for user messages and scopes assistant copy to a single reply', async () => {
+  it('renders copy controls for user messages and copies the whole turn reply', async () => {
     const writeText = vi.fn().mockResolvedValue(undefined)
     Object.assign(navigator, {
       clipboard: {
@@ -3986,13 +3986,12 @@ describe('MessageList nested tool calls', () => {
 
     fireEvent.click(replyCopies[0]!)
 
+    // A turn's prose is split into segments by the tool runs between them, and
+    // the reader copying "the reply" wants the whole answer — not just the
+    // paragraph that happened to land after the last tool call.
     await waitFor(() => {
-      expect(writeText).toHaveBeenCalledWith('再看 desktop 前后端边界。')
+      expect(writeText).toHaveBeenCalledWith('先看 CLI 和服务端入口。\n\n再看 desktop 前后端边界。')
     })
-    // Still that reply alone, never the turn's replies glued together.
-    expect(writeText).not.toHaveBeenCalledWith(
-      '先看 CLI 和服务端入口。\n再看 desktop 前后端边界。'
-    )
   })
 
   it('leaves a mid-turn reply with no action bar to reserve space for', () => {

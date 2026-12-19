@@ -194,6 +194,28 @@ describe('session messages HTTP surface', () => {
     } finally { full.mockRestore() }
   })
 
+  it('batches full-history continuations without changing ordinary or media pages', async () => {
+    const sessionId = await seedSessionWithSubagent()
+    const filePath = path.join(tmpDir, 'projects', '-tmp-http-invariant', `${sessionId}.jsonl`)
+    const content = 'x'.repeat(256 * 1024)
+    const rows = Array.from({ length: 16 }, (_, n) => JSON.stringify({
+      type: 'assistant', uuid: `batch-${n}`, timestamp: '2026-01-02T00:00:00Z', message: { role: 'assistant', content },
+    }))
+    await fs.appendFile(filePath, rows.join('\n') + '\n')
+    const read = async (params: Record<string, string>) => {
+      const response = await api('GET', `/api/sessions/${sessionId}/messages?${new URLSearchParams(params)}`)
+      expect(response.status).toBe(200)
+      return await response.json() as { messages: { id: string }[]; page: { nextCursor: string } }
+    }
+    const { page: { nextCursor: cursor } } = await read({ batch: 'large' })
+    expect((await read({ cursor })).messages.map(m => m.id)).toEqual(['batch-14'])
+    expect((await read({ cursor, batch: 'large', media: 'ref' })).messages).toHaveLength(1)
+    const older = await read({ cursor, batch: 'large' })
+    expect(older.messages.map(m => m.id)).toEqual(['batch-8', 'batch-9', 'batch-10', 'batch-11', 'batch-12', 'batch-13', 'batch-14'])
+    const next = await read({ cursor: older.page.nextCursor, batch: 'large' })
+    expect(next.messages.at(-1)?.id).toBe('batch-7')
+  })
+
   it('rejects oversized automatic checkpoint previews before canonical history loading', async () => {
     const sessionId = await seedSessionWithSubagent()
     const filePath = path.join(tmpDir, 'projects', '-tmp-http-invariant', `${sessionId}.jsonl`)

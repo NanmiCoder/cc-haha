@@ -7,6 +7,8 @@ import { useUIStore } from '../../stores/uiStore'
 import { useSessionStore } from '../../stores/sessionStore'
 import { useLivePreviewPipStore } from '../../stores/livePreviewPipStore'
 import { useServerConnectionStore } from '../../stores/serverConnectionStore'
+import { useCustomThemeStore } from '../../stores/customThemeStore'
+import { paintCustomThemeOverlay } from '../../theme/customThemeRuntime'
 import {
   hydrateProjectDisplayNames,
   resolveProjectDisplayName,
@@ -960,6 +962,95 @@ describe('AppShell boot flow', () => {
     } finally {
       document.documentElement.removeAttribute('data-touch-h5')
       useLivePreviewPipStore.getState().reset()
+    }
+  })
+
+  it('renders the corner mascot above the main content wrapper on session/settings tabs and keeps hideCornerMascot gating', async () => {
+    mocks.tabState.tabs = [
+      { sessionId: 'sess-1', title: 'Session 1', type: 'session', status: 'idle' },
+      { sessionId: 'market-1', title: 'Market', type: 'market', status: 'idle' },
+    ]
+    mocks.tabState.activeTabId = 'sess-1'
+    act(() => {
+      paintCustomThemeOverlay({
+        id: 'app-shell-mascot-layer',
+        baseGround: 'dark',
+        windowBackground: '#1B1316',
+        compiledTokens: { '--cc-bg': '#1B1316' },
+        visuals: {
+          wallpaper: { source: 'starlight-study', scope: 'canvas', opacity: 0.24 },
+          mascot: { assetId: 'claude-fable', placement: 'corner', opacity: 0.36, scale: 'md' },
+        },
+      }, { persistCache: false, notifyHost: false })
+    })
+
+    try {
+      const { rerender } = render(<AppShell />)
+      const contentArea = await screen.findByRole('main')
+      const wallpaper = screen.getByTestId('theme-wallpaper-ambient-canvas')
+      const mascot = screen.getByTestId('theme-mascot-corner')
+      const contentWrapper = contentArea.querySelector('.relative.z-\\[3\\]')
+      expect(contentWrapper).not.toBeNull()
+      const parseZ = (className: string) => {
+        const bracketMatch = /\bz-\[(\d+)\]/.exec(className)
+        if (bracketMatch) return Number(bracketMatch[1])
+        const plainMatch = /\bz-(\d+)\b/.exec(className)
+        return plainMatch ? Number(plainMatch[1]) : 0
+      }
+      expect(parseZ(wallpaper.className)).toBe(0)
+      expect(parseZ(mascot.className)).toBeGreaterThan(parseZ(contentWrapper!.className))
+      expect(mascot.className).toContain('pointer-events-none')
+
+      // Switching to a non-session, non-settings tab preserves hideCornerMascot gating.
+      mocks.tabState.activeTabId = 'market-1'
+      rerender(<AppShell />)
+      expect(screen.queryByTestId('theme-mascot-corner')).toBeNull()
+    } finally {
+      mocks.tabState.tabs = []
+      mocks.tabState.activeTabId = null
+      act(() => {
+        paintCustomThemeOverlay(null, { persistCache: false, notifyHost: false })
+      })
+    }
+  })
+
+  it('refetches custom themes on focus and visible visibilitychange while skipping hidden state', async () => {
+    const loadThemesSpy = vi.spyOn(useCustomThemeStore.getState(), 'loadThemes').mockResolvedValue()
+    const visibilityDescriptor = Object.getOwnPropertyDescriptor(document, 'visibilityState')
+    const setVisibility = (value: DocumentVisibilityState) => {
+      Object.defineProperty(document, 'visibilityState', {
+        configurable: true,
+        get: () => value,
+      })
+    }
+
+    try {
+      setVisibility('visible')
+      render(<AppShell />)
+      await screen.findByText('sidebar loaded')
+      loadThemesSpy.mockClear()
+
+      window.dispatchEvent(new Event('focus'))
+      expect(loadThemesSpy).toHaveBeenCalledTimes(1)
+
+      document.dispatchEvent(new Event('visibilitychange'))
+      expect(loadThemesSpy).toHaveBeenCalledTimes(2)
+
+      setVisibility('hidden')
+      window.dispatchEvent(new Event('focus'))
+      document.dispatchEvent(new Event('visibilitychange'))
+      expect(loadThemesSpy).toHaveBeenCalledTimes(2)
+
+      setVisibility('visible')
+      useCustomThemeStore.setState({ loading: true })
+      window.dispatchEvent(new Event('focus'))
+      expect(loadThemesSpy).toHaveBeenCalledTimes(2)
+    } finally {
+      useCustomThemeStore.setState({ loading: false })
+      loadThemesSpy.mockRestore()
+      if (visibilityDescriptor) {
+        Object.defineProperty(document, 'visibilityState', visibilityDescriptor)
+      }
     }
   })
 })

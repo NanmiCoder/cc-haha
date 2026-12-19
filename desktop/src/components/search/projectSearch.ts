@@ -2,6 +2,7 @@ import type { SessionListItem } from '../../types/session'
 import {
   getSessionProjectKey,
   normalizePathForCompare,
+  normalizePathKey,
   projectTitle,
 } from '../layout/sidebarTaskGroups'
 
@@ -39,23 +40,36 @@ export function buildSearchableProjects(
   displayNameForProject: (projectKey: string) => string | null,
 ): SearchableProject[] {
   const activeByKey = new Map<string, SessionListItem[]>()
+  const fallbackKeyByCompareKey = new Map<string, string>()
 
   for (const session of sessions) {
     if (session.archived) continue
-    const key = getSessionProjectKey(session)
-    const list = activeByKey.get(key)
+    const rawKey = getSessionProjectKey(session)
+    const compareKey = normalizePathKey(rawKey)
+    if (!fallbackKeyByCompareKey.has(compareKey)) fallbackKeyByCompareKey.set(compareKey, rawKey)
+    const list = activeByKey.get(compareKey)
     if (list) list.push(session)
-    else activeByKey.set(key, [session])
+    else activeByKey.set(compareKey, [session])
   }
 
-  const allKeys = new Set<string>(activeByKey.keys())
+  const sessionTotalsByCompareKey = new Map<string, number>()
+  for (const [root, count] of Object.entries(projectSessionTotals)) {
+    const compareKey = normalizePathKey(root)
+    sessionTotalsByCompareKey.set(compareKey, (sessionTotalsByCompareKey.get(compareKey) ?? 0) + count)
+  }
+
+  const archivedTotalsByCompareKey = new Map<string, number>()
   for (const [root, count] of Object.entries(projectArchivedTotals)) {
-    if (count > 0) allKeys.add(root)
+    const compareKey = normalizePathKey(root)
+    archivedTotalsByCompareKey.set(compareKey, (archivedTotalsByCompareKey.get(compareKey) ?? 0) + count)
+    if (count > 0 && !fallbackKeyByCompareKey.has(compareKey)) {
+      fallbackKeyByCompareKey.set(compareKey, root)
+    }
   }
 
   const projects: SearchableProject[] = []
-  for (const key of allKeys) {
-    const items = activeByKey.get(key) ?? []
+  for (const [compareKey, fallbackKey] of fallbackKeyByCompareKey) {
+    const items = activeByKey.get(compareKey) ?? []
     let latestSession: SessionListItem | null = null
     let latestTime = -1
     for (const item of items) {
@@ -66,14 +80,15 @@ export function buildSearchableProjects(
       }
     }
 
+    const key = latestSession ? getSessionProjectKey(latestSession) : fallbackKey
     const rawRoot = latestSession?.projectRoot || latestSession?.workDir || (key === 'unknown' ? '' : key)
     const defaultTitle = projectTitle(rawRoot || key)
     const title = displayNameForProject(key) || defaultTitle
     const normalizedPath = rawRoot ? normalizePathForCompare(rawRoot) : ''
     const subtitle = rawRoot ? compactProjectPath(rawRoot) : null
     const workDir = rawRoot || latestSession?.workDir || null
-    const sessionCount = items.length > 0 ? (projectSessionTotals[key] ?? items.length) : 0
-    const archivedCount = projectArchivedTotals[key] ?? 0
+    const sessionCount = items.length > 0 ? (sessionTotalsByCompareKey.get(compareKey) ?? items.length) : 0
+    const archivedCount = archivedTotalsByCompareKey.get(compareKey) ?? 0
 
     projects.push({
       key,

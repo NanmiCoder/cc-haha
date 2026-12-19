@@ -91,6 +91,7 @@ export type TeamWorkbenchSnapshot = {
   team: TeamDetail
   tasks: TeamWorkbenchTask[]
   messages: TeamWorkbenchMessage[]
+  stoppedWorkerIds?: string[]
   deletedAt?: string
 }
 
