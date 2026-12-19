@@ -27,9 +27,38 @@ const TIME_GROUP_ORDER: readonly SidebarTaskGroupId[] = [
 ]
 
 const DAY_MS = 24 * 60 * 60 * 1000
+const WINDOWS_DRIVE_PATH_PATTERN = /^[a-zA-Z]:(?:\/|$)/
+const WINDOWS_UNC_PATH_PATTERN = /^\/\/[^/]/
 
 export function getSessionProjectKey(session: SessionListItem): string {
   return session.projectRoot || session.workDir || session.projectPath || 'unknown'
+}
+
+export function isWindowsPathLike(pathLike: string): boolean {
+  const withSlashes = pathLike.replace(/\\/g, '/')
+  return WINDOWS_DRIVE_PATH_PATTERN.test(withSlashes) || WINDOWS_UNC_PATH_PATTERN.test(withSlashes)
+}
+
+/**
+ * Canonical comparison key for project paths. Unifies separators, strips
+ * trailing slashes while preserving drive roots as `d:/` so `D:\` and `d:/`
+ * compare equal, and lowercases only Windows drive and UNC paths using
+ * ASCII/en-US semantics. POSIX paths remain case-sensitive.
+ */
+export function normalizePathKey(pathLike: string): string {
+  const withSlashes = pathLike.replace(/\\/g, '/')
+  const isUnc = WINDOWS_UNC_PATH_PATTERN.test(withSlashes)
+  const isWindowsPath = WINDOWS_DRIVE_PATH_PATTERN.test(withSlashes) || isUnc
+  if (!isWindowsPath) return normalizePathForCompare(pathLike)
+  let normalized = withSlashes.replace(/\/{2,}/g, '/')
+  if (isUnc && !normalized.startsWith('//')) normalized = `/${normalized}`
+  normalized = normalized.replace(/\/+$/, '')
+  if (/^[a-zA-Z]:$/.test(normalized)) normalized = `${normalized}/`
+  return normalized.toLocaleLowerCase('en-US')
+}
+
+export function getSessionProjectCompareKey(session: SessionListItem): string {
+  return normalizePathKey(getSessionProjectKey(session))
 }
 
 export function projectTitle(pathLike: string | null | undefined): string {
