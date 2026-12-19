@@ -462,6 +462,7 @@ export async function createTask(
 export async function getTask(
   taskListId: string,
   taskId: string,
+  { strict = false } = {},
 ): Promise<Task | null> {
   const path = getTaskPath(taskListId, taskId)
   try {
@@ -484,6 +485,7 @@ export async function getTask(
     }
     const parsed = TaskSchema().safeParse(data)
     if (!parsed.success) {
+      if (strict) throw parsed.error
       logForDebugging(
         `[Tasks] Task ${taskId} failed schema validation: ${parsed.error.message}`,
       )
@@ -491,6 +493,7 @@ export async function getTask(
     }
     return parsed.data
   } catch (e) {
+    if (strict) throw e
     const code = getErrnoCode(e)
     if (code === 'ENOENT') {
       return null
@@ -782,18 +785,19 @@ export async function deleteTask(
   return (await deleteTaskWithCommit(taskListId, taskId)).deleted
 }
 
-export async function listTasks(taskListId: string): Promise<Task[]> {
+export async function listTasks(taskListId: string, { strict = false } = {}): Promise<Task[]> {
   const dir = getTasksDir(taskListId)
   let files: string[]
   try {
     files = await readdir(dir)
-  } catch {
+  } catch (error) {
+    if (strict && getErrnoCode(error) !== 'ENOENT') throw error
     return []
   }
   const taskIds = files
     .filter(f => f.endsWith('.json'))
     .map(f => f.replace('.json', ''))
-  const results = await Promise.all(taskIds.map(id => getTask(taskListId, id)))
+  const results = await Promise.all(taskIds.map(id => getTask(taskListId, id, { strict })))
   return results.filter((t): t is Task => t !== null)
 }
 

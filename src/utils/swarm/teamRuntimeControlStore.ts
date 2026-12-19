@@ -3,6 +3,8 @@ import { copyFile, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { teamRuntimeControlRecordSchema, type TeamRuntimeControlIdentity, type TeamRuntimeControlRecord } from '../../shared/teamRuntimeControl.js'
+import { getErrnoCode } from '../errors.js'
+import { sleep } from '../sleep.js'
 import { getCanonicalTeamTaskListId, withTaskListLifecycleLock } from '../tasks.js'
 import { getTeamDir, readTeamFile, type TeamFile } from './teamHelpers.js'
 import { TeamPlanError } from './teamPlanStore.js'
@@ -63,9 +65,18 @@ async function writeControl(name: string, value: TeamRuntimeControlRecord, asser
   const temporary = `${path}.${randomUUID()}.tmp`
   try {
     await writeFile(temporary, JSON.stringify(parsed, null, 2))
-    requireTeam(name, parsed)
-    assertHeld()
-    await rename(temporary, path)
+    for (let attempt = 0; ; attempt++) {
+      requireTeam(name, parsed)
+      try {
+        assertHeld()
+        await rename(temporary, path)
+        break
+      } catch (error) {
+        // A Windows reader can briefly block replacement. Keep the last control in place.
+        if (process.platform !== 'win32' || attempt >= 5 || !['EPERM', 'EACCES', 'EBUSY'].includes(getErrnoCode(error) ?? '')) throw error
+        await sleep(10 * (attempt + 1))
+      }
+    }
   } finally { await unlink(temporary).catch(() => {}) }
   return parsed
 }
@@ -98,7 +109,9 @@ export async function ensureTeamRuntimeControl(
         }, assertHeld)
       }
       if (current.ownerId === ownerId && !options.recoverOwner) return current
-      return writeControl(name, { ...current, ownerId, status: 'paused', epoch: current.epoch + 1, revision: current.revision + 1, pausedAt: Date.now(), updatedAt: Date.now(), error: undefined, memberErrors: undefined }, assertHeld)
+      const now = Date.now()
+      const pausedAt = current.status === 'running' ? now : current.pausedAt ?? now
+      return writeControl(name, { ...current, ownerId, status: 'paused', epoch: current.epoch + 1, revision: current.revision + 1, pausedAt, updatedAt: now, error: undefined, memberErrors: undefined }, assertHeld)
     }
     if (!options.approvedLaunch) {
       for (const file of ['config.json', 'plan.json']) {

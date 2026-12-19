@@ -85,7 +85,7 @@ export async function handleTeamsApi(
           signal: req.signal,
         }) })
       }
-      if (action === 'return' || action === 'cancel' || action === 'retry' || action === 'end') return Response.json({ plan: await teamPlanService.action(teamName, action, parsed.data) })
+      if (action === 'return' || action === 'cancel' || action === 'retry' || action === 'recover' || action === 'end') return Response.json({ plan: await teamPlanService.action(teamName, action, parsed.data) })
       throw ApiError.badRequest('Unknown team plan action')
     }
 
