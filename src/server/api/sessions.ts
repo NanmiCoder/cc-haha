@@ -2003,8 +2003,21 @@ function chooseRicherUsage(
     : currentUsage
 }
 
-function sameResolvedPath(left: string | null | undefined, right: string | null | undefined): boolean {
+function isWindowsPathLike(filePath: string): boolean {
+  return /^[a-zA-Z]:(?:[\\/]|$)/.test(filePath) || /^[\\/]{2}[^\\/]/.test(filePath)
+}
+
+export function sameResolvedPath(
+  left: string | null | undefined,
+  right: string | null | undefined,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
   if (!left || !right) return false
+  if (platform === 'win32' || (isWindowsPathLike(left) && isWindowsPathLike(right))) {
+    const normalizedLeft = path.win32.resolve(normalizeDriveRootPathForPlatform(left, 'win32')).toLowerCase()
+    const normalizedRight = path.win32.resolve(normalizeDriveRootPathForPlatform(right, 'win32')).toLowerCase()
+    return normalizedLeft === normalizedRight
+  }
   return path.resolve(left) === path.resolve(right)
 }
 
@@ -2022,11 +2035,12 @@ async function runGitInfoCommand(workDir: string, args: string[]): Promise<strin
   let timeout: ReturnType<typeof setTimeout> | null = null
 
   try {
-    proc = Bun.spawn(['git', ...args], {
+    proc = Bun.spawn(['git', '-c', 'core.fsmonitor=false', ...args], {
       cwd: workDir,
       stdin: 'ignore',
       stdout: 'pipe',
       stderr: 'ignore',
+      env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
       windowsHide: true,
     })
 
@@ -2195,6 +2209,35 @@ async function getSessionsGitPrStatus(req: Request): Promise<Response> {
   return Response.json({ statuses }, { headers: { 'Cache-Control': 'no-store' } })
 }
 
+type GitWorkDirInfo = {
+  rawGitBranch: string | null
+  remote: string | null
+  statusText: string | null
+}
+
+const gitInfoInFlight = new Map<string, Promise<GitWorkDirInfo>>()
+
+function readGitWorkDirInfo(workDir: string): Promise<GitWorkDirInfo> {
+  const key = path.resolve(workDir)
+  const existing = gitInfoInFlight.get(key)
+  if (existing) return existing
+  const pending = Promise.all([
+    // `branch --show-current` reports the live branch on normal and unborn checkouts,
+    // empty stdout (`''`) on detached HEAD, and `null` when git fails or times out.
+    runGitInfoCommand(workDir, ['branch', '--show-current']),
+    runGitInfoCommand(workDir, ['remote', 'get-url', 'origin']),
+    runGitInfoCommand(workDir, ['status', '--porcelain']),
+  ])
+    .then(([rawGitBranch, remote, statusText]) => ({ rawGitBranch, remote, statusText }))
+    .finally(() => {
+      if (gitInfoInFlight.get(key) === pending) {
+        gitInfoInFlight.delete(key)
+      }
+    })
+  gitInfoInFlight.set(key, pending)
+  return pending
+}
+
 async function getGitInfo(sessionId: string): Promise<Response> {
   const workDir = conversationService.getSessionWorkDir(sessionId) || await sessionService.getSessionWorkDir(sessionId)
   if (!workDir) {
@@ -2227,9 +2270,7 @@ async function getGitInfo(sessionId: string): Promise<Response> {
   }
 
   try {
-    // `branch --show-current` reports the live branch on normal and unborn checkouts,
-    // empty stdout (`''`) on detached HEAD, and `null` when git fails or times out.
-    const rawGitBranch = await runGitInfoCommand(workDir, ['branch', '--show-current'])
+    const { rawGitBranch, remote, statusText } = await readGitWorkDirInfo(workDir)
     const isDetachedHead = rawGitBranch === ''
     const gitBranch = rawGitBranch || null
 
@@ -2250,12 +2291,7 @@ async function getGitInfo(sessionId: string): Promise<Response> {
       branch = gitBranch
     }
 
-    // Get repo name from remote or directory
-    const remote = await runGitInfoCommand(workDir, ['remote', 'get-url', 'origin'])
     const repoName = repoNameFromRemote(remote) || repoNameFromWorkDir(workDir)
-
-    // Get short status
-    const statusText = await runGitInfoCommand(workDir, ['-c', 'core.fsmonitor=false', 'status', '--porcelain'])
     const changedFiles = statusText?.split('\n').filter(Boolean).length ?? 0
 
     return Response.json({
