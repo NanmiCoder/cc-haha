@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest'
 import type { SessionListItem } from '../../types/session'
 import {
   buildSidebarTaskGroups,
+  getSessionProjectCompareKey,
+  getSessionProjectKey,
   getSessionWorkspaceLabel,
   getSessionWorktreeName,
   isSameOrChildPath,
@@ -367,5 +369,57 @@ describe('getSessionWorktreeName', () => {
       projectRoot: '/Users/dev/work/alpha',
       workDir: '/Users/dev/work/alpha',
     }))).toBeNull()
+  })
+})
+
+describe('normalizePathKey', () => {
+  it('folds Windows drive and path casing while unifying separators and trailing slashes', () => {
+    expect(normalizePathKey('D:\\AI-Game2')).toBe('d:/ai-game2')
+    expect(normalizePathKey('d:\\ai-game2\\')).toBe('d:/ai-game2')
+    expect(normalizePathKey('d:/AI-Game2///')).toBe('d:/ai-game2')
+    expect(normalizePathKey('D:\\\\AI-Game2')).toBe('d:/ai-game2')
+    expect(normalizePathKey('D:\\')).toBe('d:/')
+    expect(normalizePathKey('d:/')).toBe('d:/')
+    expect(normalizePathKey('D:')).toBe('d:/')
+  })
+
+  it('folds Windows UNC paths while keeping the leading double slash', () => {
+    expect(normalizePathKey('\\\\Server\\Share\\AI-Game2\\')).toBe('//server/share/ai-game2')
+    expect(normalizePathKey('//server/share/ai-game2')).toBe('//server/share/ai-game2')
+  })
+
+  it('keeps POSIX paths case-sensitive', () => {
+    expect(normalizePathKey('/Users/A/repo')).toBe('/Users/A/repo')
+    expect(normalizePathKey('/users/a/repo')).toBe('/users/a/repo')
+    expect(normalizePathKey('/Users/A/repo/')).toBe('/Users/A/repo')
+    expect(normalizePathKey('/Users/A/repo')).not.toBe(normalizePathKey('/users/a/repo'))
+  })
+})
+
+describe('getSessionProjectCompareKey', () => {
+  it('matches mixed-case Windows sessions while getSessionProjectKey preserves original display case', () => {
+    const upper = makeSession({
+      id: 'upper',
+      projectRoot: 'D:\\AI-Game2',
+      workDir: 'D:\\AI-Game2',
+    })
+    const lower = makeSession({
+      id: 'lower',
+      projectRoot: 'd:\\ai-game2',
+      workDir: 'd:\\ai-game2',
+    })
+
+    expect(getSessionProjectKey(upper)).toBe('D:\\AI-Game2')
+    expect(getSessionProjectKey(lower)).toBe('d:\\ai-game2')
+    expect(getSessionProjectCompareKey(upper)).toBe('d:/ai-game2')
+    expect(getSessionProjectCompareKey(lower)).toBe('d:/ai-game2')
+  })
+
+  it('keeps differently cased POSIX sessions distinct', () => {
+    const upper = makeSession({ id: 'upper', projectRoot: '/Users/A/repo', workDir: '/Users/A/repo' })
+    const lower = makeSession({ id: 'lower', projectRoot: '/users/a/repo', workDir: '/users/a/repo' })
+
+    expect(getSessionProjectCompareKey(upper)).toBe('/Users/A/repo')
+    expect(getSessionProjectCompareKey(lower)).toBe('/users/a/repo')
   })
 })
