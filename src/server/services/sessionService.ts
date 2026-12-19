@@ -21,7 +21,7 @@ import { recoverBoundedSessionHistory, type SessionHistoryRecovery } from './ses
 
 import { readScheduledTaskMetadata, scheduledTaskDisplayText, type ScheduledTaskMetadata } from '../../utils/scheduledTaskMessage.js'
 import { streamSessionMetadata } from './sessionMetadataReader.js'
-import { HISTORY_SEMANTIC_RECORD_BYTES, HISTORY_PAGE_BYTES, displayPreview, readBoundedHistoryPage, streamBoundedHistory, withHistoryReadBudget, type HistoryPageInfo } from './boundedSessionHistory.js'
+import { HISTORY_SEMANTIC_RECORD_BYTES, HISTORY_PAGE_BYTES, HISTORY_PAGE_BUDGET_MAX, displayPreview, readBoundedHistoryPage, streamBoundedHistory, withHistoryReadBudget, type HistoryPageInfo } from './boundedSessionHistory.js'
 import { measureEntryWithMediaRefs, projectMessageMedia } from './toolImageMedia.js'
 import { constants, createReadStream, createWriteStream, type Stats } from 'node:fs'
 import { createHash } from 'node:crypto'
@@ -5074,6 +5074,7 @@ export class SessionService {
 
   async getSessionHistoryPage(sessionId: string, options: {
     cursor?: string; limit?: number; signal?: AbortSignal; full?: boolean; projectContext?: boolean
+    largeBatch?: boolean
     /** Replace tool-result image bytes with references and page by the projected size. */
     mediaRefs?: boolean
   } = {}): Promise<{
@@ -5095,7 +5096,11 @@ export class SessionService {
       throw ApiError.notFound(`Session not found: ${sessionId}`)
     }
     const mediaRefs = options.mediaRefs === true && !options.full
-    const result = await readBoundedHistoryPage(found.filePath, mediaRefs ? { ...options, measure: measureEntryWithMediaRefs } : options)
+    const result = await readBoundedHistoryPage(found.filePath, {
+      ...options,
+      budget: options.largeBatch ? HISTORY_PAGE_BUDGET_MAX : undefined,
+      measure: mediaRefs ? measureEntryWithMediaRefs : undefined,
+    })
     // A referenced-session read only needs the records on this page. Building
     // the ownership index scans the transcript from the start, which is what
     // stalls the shared server while a model pages backward.

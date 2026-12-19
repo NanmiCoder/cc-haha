@@ -1,4 +1,5 @@
 import { readLegacyTranscriptFiles } from './legacyTranscriptBudget.js'
+import { readBoundedHistoryPage, type HistoryPageInfo } from './boundedSessionHistory.js'
 /**
  * TeamService — 读取 CLI 生成的 Agent Teams 配置
  *
@@ -15,6 +16,7 @@ import * as os from 'os'
 import * as crypto from 'node:crypto'
 import { ApiError } from '../middleware/errorHandler.js'
 import { readTeamTranscriptProjection } from './teamTranscriptProjection.js'
+import { conversationService } from './conversationService.js'
 import { readMemberFailure } from '../../utils/swarm/turnFailure.js'
 import { unescapeXmlAttr } from '../../utils/xml.js'
 import {
@@ -167,7 +169,14 @@ export type TeamWorkbenchSnapshot = {
   team: TeamDetail
   tasks: TaskInfo[]
   messages: TeamWorkbenchMessage[]
+  /** Runtime status for the current view; never written to replay history. */
+  stoppedWorkerIds?: string[]
   deletedAt?: string
+}
+
+function withStoppedWorkers(snapshot: TeamWorkbenchSnapshot, stoppedWorkerIds: string[]): TeamWorkbenchSnapshot {
+  if (stoppedWorkerIds.length === 0) return snapshot
+  return { ...snapshot, stoppedWorkerIds }
 }
 
 export type TeamWorkbenchSessionTimeline = {
@@ -223,6 +232,8 @@ export type TeamTranscriptPage = {
   signature: string
   cursor: string
   afterOrdinal: number
+  /** Included on the newest or an earlier page, never on a tail delta. */
+  historyPage?: HistoryPageInfo
   reset?: boolean
 }
 
@@ -235,12 +246,17 @@ export type TeamTaskAnchor = {
 }
 
 export type TeamTranscriptPageOptions = {
+  incremental?: boolean
+  before?: string
+  signal?: AbortSignal
   signature?: string
   cursor?: string
   afterOrdinal?: number
   leadSessionId?: string
   incarnationId?: string
 }
+
+const MEMBER_HISTORY_CURSOR_PREFIX = 'history:'
 
 type TranscriptCursor = {
   version: 2
@@ -1387,6 +1403,8 @@ type TeamFileRaw = {
     worktreePath?: string
     sessionId?: string
     backendType?: string
+    planMemberId?: string
+    awaitingDependencies?: boolean
     isActive?: boolean
     terminated?: boolean
     lastError?: string
@@ -1396,6 +1414,8 @@ type TeamFileRaw = {
 }
 
 // ─── Service ───────────────────────────────────────────────────────────────
+
+type WorkerStartingCheck = (teamName: string, incarnationId: string, sessionId: string) => boolean
 
 export class TeamService {
   private readonly sessionLocator: Pick<typeof sessionService, 'findSessionFile'>
@@ -1413,6 +1433,7 @@ export class TeamService {
     taskListRevision?: number
   }>()
   private pendingMemberMessages = 0
+  private workerStartingCheck?: WorkerStartingCheck
 
   constructor(options: {
     sessionLocator?: Pick<typeof sessionService, 'findSessionFile'>
@@ -1432,6 +1453,27 @@ export class TeamService {
     this.localIndexGateway = options.localIndexGateway ?? localIndexCoordinator
     this.targetedEntryReader = options.targetedEntryReader ?? readSessionEntriesByLocator
     this.archiveBudgets = resolveArchiveBudgets(options.archiveBudgets)
+  }
+
+  /** Live process liveness for reviewed cc-haha workers; never persisted in archives. */
+  getStoppedWorkerIds(
+    teamName: string,
+    incarnationId: string,
+    config: Pick<TeamFileRaw, 'leadAgentId' | 'leadSessionId' | 'members'>,
+  ): string[] {
+    if (!config.leadSessionId || !Array.isArray(config.members)) return []
+    return config.members.filter(member => (
+      member.agentId !== config.leadAgentId && member.backendType === 'process' && member.planMemberId
+      && member.sessionId && member.terminated !== true
+      && !(member.awaitingDependencies && member.isActive !== true)
+      && !conversationService.hasSession(member.sessionId)
+      && !this.workerStartingCheck?.(teamName, incarnationId, member.sessionId)
+    )).map(member => member.agentId)
+  }
+
+  /** The supervisor knows when a member is restarting but its CLI is not yet registered. */
+  setWorkerStartingCheck(check: WorkerStartingCheck): void {
+    this.workerStartingCheck = check
   }
 
   private async resolveAntigravitySession(
@@ -1798,6 +1840,7 @@ export class TeamService {
         signature: 'missing',
         cursor: encodeTranscriptCursor(cursorForBuffer(Buffer.alloc(0), null, 0, -1)),
         afterOrdinal: -1,
+        ...(options.cursor?.startsWith(MEMBER_HISTORY_CURSOR_PREFIX) ? { reset: true } : {}),
       }
     }
 
@@ -1807,13 +1850,22 @@ export class TeamService {
           ownerAgentIds: [transcriptOwnerAgentId],
         }
       : { ownerAgentIds: [] }
+    // Continue an existing window even if the index has caught up since the last poll.
+    if (options.incremental && options.cursor?.startsWith(MEMBER_HISTORY_CURSOR_PREFIX)) {
+      return this.readWindowedTranscriptPage(transcriptPath, options, projection)
+    }
     const indexed = await this.readIndexedTranscriptPage(
       transcriptPath,
       options,
       projection,
     )
     if (indexed) return indexed
-    return this.parseTranscriptFilePage(transcriptPath, options, projection)
+    try {
+      return await this.parseTranscriptFilePage(transcriptPath, options, projection)
+    } catch (error) {
+      if (!options.incremental || !(error instanceof ApiError) || error.code !== 'TEAM_TRANSCRIPT_TOO_LARGE') throw error
+      return this.readWindowedTranscriptPage(transcriptPath, options, projection)
+    }
   }
 
   hasPendingMemberMessages(): boolean {
@@ -1922,7 +1974,7 @@ export class TeamService {
       if (!snapshot) throw ApiError.notFound(`Team not found: ${name}`)
       return { snapshot, archive: null }
     }
-    return withTaskListLifecycleLock(getCanonicalTeamTaskListId(name), async () => {
+    const { snapshot, stoppedWorkerIds } = await withTaskListLifecycleLock(getCanonicalTeamTaskListId(name), async () => {
       const config = await this.loadTeamConfig(name)
       const taskListId = getCanonicalTeamTaskListId(config.name)
       const discoveredTeam = await this.getTeam(name)
@@ -1960,9 +2012,14 @@ export class TeamService {
         tasks,
         messages,
       }
-      const archive = await this.archiveWorkbenchSnapshotInternal(snapshot)
-      return { snapshot, archive }
+      // Only reviewed cc-haha process workers are tracked by ConversationService.
+      // A live lead does not tell us whether any of its workers have restarted.
+      const stoppedWorkerIds = this.getStoppedWorkerIds(team.name, team.incarnationId, config)
+      return { snapshot, stoppedWorkerIds }
     })
+    // Reuse the archived document without holding the control lock during its write.
+    const archive = await this.archiveWorkbenchSnapshotInternal(snapshot)
+    return { snapshot: withStoppedWorkers(snapshot, stoppedWorkerIds), archive }
   }
 
   /**
@@ -1991,17 +2048,17 @@ export class TeamService {
     }
 
     const liveTeams = await this.listTeams()
-    const liveIncarnations = new Set<string>()
+    const liveIncarnations = new Map<string, string[]>()
     let archive: TeamWorkbenchArchiveDocument | null | undefined
     for (const summary of liveTeams) {
       try {
         const team = await this.getTeam(summary.name)
         if (team.leadSessionId !== sessionId) continue
         const result = await this.getWorkbenchWithArchive(team.name)
-        liveIncarnations.add(result.snapshot.team.incarnationId)
-        if (result.archive && result.archive.sessionId === sessionId) {
-          archive = result.archive
-        }
+        const { snapshot } = result
+        if (snapshot.team.leadSessionId !== sessionId) continue
+        liveIncarnations.set(snapshot.team.incarnationId, snapshot.stoppedWorkerIds ?? [])
+        if (result.archive) archive = result.archive
       } catch {
         // Another CLI process can remove a team between list and detail reads.
       }
@@ -2042,15 +2099,17 @@ export class TeamService {
       archived = this.archiveEntryForLookup(archive, lookup)
     }
     if (archived) {
+      const snapshots = boundHydratedWorkbenchSnapshots(archived.snapshots, this.archiveBudgets.timelineResponseMaxBytes)
+      const latest = snapshots.at(-1)
+      const stoppedWorkerIds = latest && !latest.deletedAt ? liveIncarnations.get(archived.incarnationId) : undefined
       return {
         sessionId,
         teamName: archived.teamName,
         incarnationId: archived.incarnationId,
-        snapshots: boundHydratedWorkbenchSnapshots(
-          archived.snapshots,
-          this.archiveBudgets.timelineResponseMaxBytes,
-        ),
-        source: liveIncarnations.has(archived.incarnationId) ? 'live' : 'archive',
+        snapshots: stoppedWorkerIds?.length && latest
+          ? [...snapshots.slice(0, -1), withStoppedWorkers(latest, stoppedWorkerIds)]
+          : snapshots,
+        source: stoppedWorkerIds ? 'live' : 'archive',
       }
     }
 
@@ -3270,6 +3329,54 @@ export class TeamService {
     }
   }
 
+  private projectTranscriptEntries(
+    entries: Record<string, unknown>[],
+    projection: TranscriptFragmentProjection,
+  ): Pick<TeamTranscriptPage, 'messages' | 'ownerAgentIds' | 'taskNotifications' | 'taskAnchors'> {
+    const messages: TranscriptMessage[] = []
+    const notifications = new Map<string, SessionTaskNotification>()
+    for (const entry of entries) {
+      const message = this.transcriptMessageFromEntry(entry, projection.ownerAgentId)
+      if (message) messages.push(message)
+      const notification = taskNotificationFromEntry(entry, projection.ownerAgentId)
+      if (notification) notifications.set(notification.toolUseId, notification)
+    }
+    return {
+      messages,
+      ownerAgentIds: projection.ownerAgentIds ?? [],
+      taskNotifications: [...notifications.values()],
+      taskAnchors: messages.flatMap(taskAnchorsFromMessage),
+    }
+  }
+
+  private async readWindowedTranscriptPage(
+    filePath: string,
+    options: TeamTranscriptPageOptions,
+    projection: TranscriptFragmentProjection,
+  ): Promise<TeamTranscriptPage> {
+    const hasTail = options.cursor?.startsWith(MEMBER_HISTORY_CURSOR_PREFIX) === true
+    const tail = hasTail ? options.cursor!.slice(MEMBER_HISTORY_CURSOR_PREFIX.length) : undefined
+    const before = hasTail ? options.before : undefined
+    let cursor = before || tail || undefined
+    const { entries, page } = await readBoundedHistoryPage(filePath, { cursor, signal: options.signal }).catch(error => {
+      if (!cursor || !(error instanceof ApiError) || error.code !== 'HISTORY_CHANGED') throw error
+      cursor = undefined
+      return readBoundedHistoryPage(filePath, { signal: options.signal })
+    })
+    const older = Boolean(before && cursor)
+    // A large unfinished last line may temporarily prevent the reader from
+    // issuing a follow cursor. Don't replace the loaded pages while unchanged.
+    const unchanged = !cursor && !before && tail === '' && options.signature === page.sourceVersion
+    return {
+      ...this.projectTranscriptEntries(unchanged ? [] : entries.map(({ entry }) => entry), projection),
+      signature: older ? options.signature ?? page.sourceVersion : page.sourceVersion,
+      cursor: older ? options.cursor! : MEMBER_HISTORY_CURSOR_PREFIX + (page.tailCursor ?? ''),
+      afterOrdinal: -1,
+      ...(older || (!cursor && !unchanged) ? { historyPage: page } : {}),
+      ...(!cursor && !unchanged && (options.cursor || options.signature) ? { reset: true } : {}),
+    }
+  }
+
   private async readIndexedTranscriptPage(
     filePath: string,
     options: TeamTranscriptPageOptions,
@@ -3357,14 +3464,6 @@ export class TeamService {
       const statAfterRead = await fs.stat(filePath)
       if (!sameTranscriptFileSnapshot(currentStat, statAfterRead)) return null
 
-      const messages = result.entries
-        .map(entry => this.transcriptMessageFromEntry(entry, projection.ownerAgentId))
-        .filter((message): message is TranscriptMessage => message !== null)
-      const taskNotifications = new Map<string, SessionTaskNotification>()
-      for (const entry of result.entries) {
-        const notification = taskNotificationFromEntry(entry, projection.ownerAgentId)
-        if (notification) taskNotifications.set(notification.toolUseId, notification)
-      }
       const cursor = encodeTranscriptCursor({
         version: 2,
         size: fingerprint.size,
@@ -3375,9 +3474,7 @@ export class TeamService {
         afterOrdinal: currentAfterOrdinal,
       })
       return {
-        messages,
-        ownerAgentIds: projection.ownerAgentIds ?? [],
-        taskNotifications: [...taskNotifications.values()],
+        ...this.projectTranscriptEntries(result.entries, projection),
         signature,
         cursor,
         afterOrdinal: currentAfterOrdinal,

@@ -58,7 +58,7 @@ export async function readTeamRuntimeControl(name: string, identity: TeamRuntime
   }
 }
 
-async function writeControl(name: string, value: TeamRuntimeControlRecord): Promise<TeamRuntimeControlRecord> {
+async function writeControl(name: string, value: TeamRuntimeControlRecord, assertHeld: () => void): Promise<TeamRuntimeControlRecord> {
   const parsed = teamRuntimeControlRecordSchema.parse(value)
   requireTeam(name, parsed)
   const path = controlPath(name)
@@ -68,6 +68,7 @@ async function writeControl(name: string, value: TeamRuntimeControlRecord): Prom
     for (let attempt = 0; ; attempt++) {
       requireTeam(name, parsed)
       try {
+        assertHeld()
         await rename(temporary, path)
         break
       } catch (error) {
@@ -91,7 +92,7 @@ export async function ensureTeamRuntimeControl(
   ownerId: string,
   options: { approvedLaunch?: boolean; recoverOwner?: boolean } = {},
 ): Promise<TeamRuntimeControlRecord> {
-  return withTaskListLifecycleLock(getCanonicalTeamTaskListId(name), async () => {
+  return withTaskListLifecycleLock(getCanonicalTeamTaskListId(name), async assertHeld => {
     const team = requireTeam(name, identity)
     const current = await readTeamRuntimeControl(name, identity)
     if (current) {
@@ -105,24 +106,25 @@ export async function ensureTeamRuntimeControl(
           epoch: current.epoch + 1,
           revision: current.revision + 1,
           updatedAt: Date.now(),
-        })
+        }, assertHeld)
       }
       if (current.ownerId === ownerId && !options.recoverOwner) return current
       const now = Date.now()
       const pausedAt = current.status === 'running' ? now : current.pausedAt ?? now
-      return writeControl(name, { ...current, ownerId, status: 'paused', epoch: current.epoch + 1, revision: current.revision + 1, pausedAt, updatedAt: now, error: undefined, memberErrors: undefined })
+      return writeControl(name, { ...current, ownerId, status: 'paused', epoch: current.epoch + 1, revision: current.revision + 1, pausedAt, updatedAt: now, error: undefined, memberErrors: undefined }, assertHeld)
     }
     if (!options.approvedLaunch) {
       for (const file of ['config.json', 'plan.json']) {
         const path = join(getTeamDir(name), file)
         // COPYFILE_EXCL preserves the first pre-migration original on replay.
+        assertHeld()
         await copyFile(path, `${path}.bak-before-runtime-control-v1`, 1).catch(error => {
           if (!['ENOENT', 'EEXIST'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error
         })
       }
     }
     const now = Date.now()
-    return writeControl(name, { schemaVersion: 1, teamName: name, ...identity, ownerId, revision: 1, epoch: options.approvedLaunch ? 0 : 1, status: options.approvedLaunch ? 'running' : 'paused', updatedAt: now, ...(options.approvedLaunch ? {} : { pausedAt: now }) })
+    return writeControl(name, { schemaVersion: 1, teamName: name, ...identity, ownerId, revision: 1, epoch: options.approvedLaunch ? 0 : 1, status: options.approvedLaunch ? 'running' : 'paused', updatedAt: now, ...(options.approvedLaunch ? {} : { pausedAt: now }) }, assertHeld)
   })
 }
 
@@ -135,12 +137,13 @@ export async function deleteTeamRuntimeControlIfUnstarted(
   name: string,
   identity: TeamRuntimeControlIdentity,
 ): Promise<boolean> {
-  return withTaskListLifecycleLock(getCanonicalTeamTaskListId(name), async () => {
+  return withTaskListLifecycleLock(getCanonicalTeamTaskListId(name), async assertHeld => {
     const team = requireTeam(name, identity)
     if (hasStartedTeamMembers(team)) return false
     const current = await readTeamRuntimeControl(name, identity)
     if (!current) return false
     try {
+      assertHeld()
       await unlink(controlPath(name))
       return true
     } catch (error) {
@@ -156,12 +159,12 @@ export async function mutateTeamRuntimeControl(
   identity: TeamRuntimeControlIdentity & { expectedRevision?: number; expectedEpoch?: number },
   update: (current: TeamRuntimeControlRecord) => Promise<TeamRuntimeControlRecord | undefined> | TeamRuntimeControlRecord | undefined,
 ): Promise<TeamRuntimeControlRecord> {
-  return withTaskListLifecycleLock(getCanonicalTeamTaskListId(name), async () => {
+  return withTaskListLifecycleLock(getCanonicalTeamTaskListId(name), async assertHeld => {
     const current = await readTeamRuntimeControl(name, identity)
     if (!current) throw new TeamPlanError('Team runtime control is unavailable; refresh before continuing')
     if ((identity.expectedRevision !== undefined && current.revision !== identity.expectedRevision) || (identity.expectedEpoch !== undefined && current.epoch !== identity.expectedEpoch)) throw new TeamPlanError('Team control changed; refresh before continuing')
     const next = await update(structuredClone(current))
     if (!next) return current
-    return writeControl(name, { ...next, revision: current.revision + 1, updatedAt: Date.now() })
+    return writeControl(name, { ...next, revision: current.revision + 1, updatedAt: Date.now() }, assertHeld)
   })
 }

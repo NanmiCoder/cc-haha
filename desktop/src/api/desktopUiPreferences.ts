@@ -216,7 +216,15 @@ async function uploadProfileAvatar(file: File): Promise<{ ok: true; preferences:
   })
 
   if (!res.ok) {
-    const body = await res.json().catch(() => res.text())
+    const rawText = await res.text()
+    let body: unknown = rawText
+    if (rawText.trim().length > 0) {
+      try {
+        body = JSON.parse(rawText)
+      } catch {
+        body = rawText
+      }
+    }
     throw new ApiError(res.status, body)
   }
 

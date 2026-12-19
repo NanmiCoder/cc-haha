@@ -1216,6 +1216,10 @@ let hooksInstalled = false
 function ensureRuntimeHooks(): void {
   if (hooksInstalled) return
   hooksInstalled = true
+  teamService.setWorkerStartingCheck((teamName, incarnationId, sessionId) =>
+    [...launches.values()].some(launch => !launch.stopped && launch.plan.teamName === teamName && launch.plan.incarnationId === incarnationId &&
+      [...launch.workers.values()].some(worker => worker.sessionId === sessionId && worker.starting)),
+  )
   conversationService.addTeamRuntimeListener({
     leadInterrupted: pauseLaunchesForLead,
     sessionStarted: (sessionId, { isTeamWorker }) => {

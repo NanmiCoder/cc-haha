@@ -521,8 +521,8 @@ describe('full session history assembly', () => {
     expect(result.page).toMatchObject({ nextCursor: null, hasMore: false, historyComplete: true, scannedBytes: 30 })
     expect(fetchMock.mock.calls.map(call => call[0])).toEqual([
       'http://127.0.0.1:3456/api/sessions/fixture/messages?mode=full',
-      'http://127.0.0.1:3456/api/sessions/fixture/messages?cursor=middle',
-      'http://127.0.0.1:3456/api/sessions/fixture/messages?cursor=oldest',
+      'http://127.0.0.1:3456/api/sessions/fixture/messages?cursor=middle&batch=large',
+      'http://127.0.0.1:3456/api/sessions/fixture/messages?cursor=oldest&batch=large',
     ])
   })
 

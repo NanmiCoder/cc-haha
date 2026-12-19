@@ -133,6 +133,9 @@ export async function handleTeamsApi(
           ? undefined
           : Number.parseInt(rawAfterOrdinal, 10)
         const page = await teamService.getMemberTranscriptPage(teamName, agentId, {
+          incremental: true,
+          before: url.searchParams.get('before') || undefined,
+          signal: req.signal,
           leadSessionId: url.searchParams.get('leadSessionId') || undefined,
           incarnationId: url.searchParams.get('incarnationId') || undefined,
           signature: url.searchParams.get('signature') || undefined,
