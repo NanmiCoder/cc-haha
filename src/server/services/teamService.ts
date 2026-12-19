@@ -1447,6 +1447,22 @@ export class TeamService {
     this.archiveBudgets = resolveArchiveBudgets(options.archiveBudgets)
   }
 
+  /** Live process liveness for reviewed cc-haha workers; never persisted in archives. */
+  getStoppedWorkerIds(
+    teamName: string,
+    incarnationId: string,
+    config: Pick<TeamFileRaw, 'leadAgentId' | 'leadSessionId' | 'members'>,
+  ): string[] {
+    if (!config.leadSessionId || !Array.isArray(config.members)) return []
+    return config.members.filter(member => (
+      member.agentId !== config.leadAgentId && member.backendType === 'process' && member.planMemberId
+      && member.sessionId && member.terminated !== true
+      && !(member.awaitingDependencies && member.isActive !== true)
+      && !conversationService.hasSession(member.sessionId)
+      && !this.workerStartingCheck?.(teamName, incarnationId, member.sessionId)
+    )).map(member => member.agentId)
+  }
+
   /** The supervisor knows when a member is restarting but its CLI is not yet registered. */
   setWorkerStartingCheck(check: WorkerStartingCheck): void {
     this.workerStartingCheck = check
@@ -1980,14 +1996,7 @@ export class TeamService {
       }
       // Only reviewed cc-haha process workers are tracked by ConversationService.
       // A live lead does not tell us whether any of its workers have restarted.
-      if (!config.leadSessionId) return { snapshot, stoppedWorkerIds: [] }
-      const stoppedWorkerIds = config.members.filter(member => (
-        member.agentId !== config.leadAgentId && member.backendType === 'process' && member.planMemberId
-        && member.sessionId && member.terminated !== true
-        && !(member.awaitingDependencies && member.isActive !== true)
-        && !conversationService.hasSession(member.sessionId)
-        && !this.workerStartingCheck?.(team.name, team.incarnationId, member.sessionId)
-      )).map(member => member.agentId)
+      const stoppedWorkerIds = this.getStoppedWorkerIds(team.name, team.incarnationId, config)
       return { snapshot, stoppedWorkerIds }
     })
     // Reuse the archived document without holding the control lock during its write.
