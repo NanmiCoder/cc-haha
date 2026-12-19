@@ -1567,7 +1567,6 @@ async function restoreTeamPlanRuntime(plan: TeamPlanRecord, action?: TeamPlanAct
   const hasOwner = getTeamRuntimeLaunches(plan.sessionId, plan.teamName).some(owner => owner.running && owner.plan.incarnationId === plan.incarnationId)
   if (action && hasOwner && priorControl?.status !== 'paused') throw new TeamPlanError('Pause the team before recovering its members')
   const pausedByUser = priorControl?.status === 'paused' || priorControl?.status === 'pausing'
-  const control = await ensureTeamRuntimeControl(plan.teamName, identity, teamRuntimeOwnerId, { recoverOwner: !hasOwner })
   const workers = new Map<string, WorkerRuntime>()
   let taskMapping: Record<string, string> | undefined
   for (const member of plan.approvedSnapshot.members) {
@@ -1600,6 +1599,8 @@ async function restoreTeamPlanRuntime(plan: TeamPlanRecord, action?: TeamPlanAct
     workers.set(member.id, worker)
   }
   if (workers.size === 0) return null
+  // Do not mutate runtime-control.json before explicit recover passes validation.
+  let control = action ? priorControl : await ensureTeamRuntimeControl(plan.teamName, identity, teamRuntimeOwnerId, { recoverOwner: !hasOwner })
   const bySession = new Map([...workers.values()].map(worker => [worker.sessionId, worker.member]))
   const syncRoster = () => mutateTeamFileAsync(plan.teamName, current => {
     if (incarnationOf(current) !== plan.incarnationId) return
@@ -1612,11 +1613,17 @@ async function restoreTeamPlanRuntime(plan: TeamPlanRecord, action?: TeamPlanAct
       return !conversationService.hasSession(sessionId) ? { ...next, isActive: false, terminated: true } : next
     }) }
   })
-  const pausedAt = control.pausedAt ?? control.updatedAt
+  let pausedAt = control ? (control.pausedAt ?? control.updatedAt) : undefined
   // Do not publish recovery until stale commands are out of the live inboxes.
   const restoredPlan = action ? await mutateTeamPlan(plan.teamName, action, async current => {
     const latest = await readTeamRuntimeControl(plan.teamName, identity)
-    if (latest?.status !== 'paused' || latest.revision !== control.revision) throw new TeamPlanError('Team control changed; refresh before continuing')
+    const stillHasOwner = getTeamRuntimeLaunches(plan.sessionId, plan.teamName).some(owner => owner.running && owner.plan.incarnationId === plan.incarnationId)
+    if (latest?.revision !== priorControl?.revision || latest?.status !== priorControl?.status) {
+      throw new TeamPlanError('Team control changed; refresh before continuing')
+    }
+    if (stillHasOwner && latest?.status !== 'paused') {
+      throw new TeamPlanError('Pause the team before recovering its members')
+    }
     const roster = readTeamFile(plan.teamName)
     if (!roster || incarnationOf(roster) !== plan.incarnationId) throw new TeamPlanError('The original team could not be restored', 422)
     for (const member of plan.approvedSnapshot!.members) {
@@ -1625,7 +1632,10 @@ async function restoreTeamPlanRuntime(plan: TeamPlanRecord, action?: TeamPlanAct
         throw new TeamPlanError('The original team could not be restored', 422)
       }
     }
-    await clearObsoleteTeamCommands(plan.teamName, workers.values(), pausedAt)
+    const clearBefore = latest ? (latest.status === 'running' ? Date.now() : latest.pausedAt ?? latest.updatedAt) : Date.now()
+    await clearObsoleteTeamCommands(plan.teamName, workers.values(), clearBefore)
+    control = await ensureTeamRuntimeControl(plan.teamName, identity, teamRuntimeOwnerId, { recoverOwner: !stillHasOwner })
+    pausedAt = control.pausedAt ?? control.updatedAt
     await syncRoster()
     return { ...current, state: 'running', launch: { ...current.launch, status: 'running', error: undefined } }
   }) : plan
@@ -1643,7 +1653,7 @@ async function restoreTeamPlanRuntime(plan: TeamPlanRecord, action?: TeamPlanAct
   ensureRuntimeHooks()
   const launch: TeamLaunch = {
     parentId: plan.sessionId, plan: restoredPlan, createdAt: team.createdAt, released: true, running: true,
-    ...(control.status !== 'running' ? { pausedAt } : {}),
+    ...(control!.status !== 'running' ? { pausedAt } : {}),
     children: [...bySession.keys()], workers, supervising: false, stopped: false,
     permissionMode: conversationService.getSessionPermissionMode(plan.sessionId), createdTaskIds: [],
   }
@@ -1896,12 +1906,18 @@ async function matchesTeamLifecycle(listId: string, expected: TaskListLifecycleT
   ))
 }
 
-async function endCapturedTeam(team: TeamFile, leadSessionId: string, unlessStarted = false): Promise<boolean> {
+async function endCapturedTeam(
+  team: TeamFile,
+  leadSessionId: string,
+  unlessStarted = false,
+  assertCanEnd?: () => Promise<void>,
+): Promise<boolean> {
   const { name, createdAt } = team
   const incarnationId = incarnationOf(team)
   const listId = getCanonicalTeamTaskListId(name)
   const owners = () => getTeamRuntimeLaunches(leadSessionId, name).filter(owner => owner.plan.incarnationId === incarnationId)
   const capture = await withTaskListLifecycleLock(listId, async () => {
+    await assertCanEnd?.()
     const { generation, activeIdentity } = await readTaskListLifecycleState(listId)
     const current = readTeamFile(name)
     if (!current || incarnationOf(current) !== incarnationId || (activeIdentity && (
@@ -1916,20 +1932,34 @@ async function endCapturedTeam(team: TeamFile, leadSessionId: string, unlessStar
   })
   if (!capture) return false
   const { lifecycle, sessionIds } = capture
-  const owned = owners()
-  const workers = new Set(owned.flatMap(launch => launch.children))
-  await Promise.all([
-    ...owned.map(launch => stopTeamPlanRuntime(launch.plan.planId, lifecycle)),
-    ...sessionIds.filter(id => !workers.has(id)).map(id => conversationService.stopSessionAndWait(id, undefined, { keepTeamWorkers: true, requireExit: true })),
-  ])
-  const ended = await withTaskListLifecycleLock(listId, async () => {
-    if (!await matchesTeamLifecycle(listId, lifecycle)) return false
-    const current = readTeamFile(name)
-    if (current && incarnationOf(current) !== incarnationId) return false
-    await Promise.all(owners().map(launch => stopTeamPlanRuntime(launch.plan.planId, lifecycle)))
-    await cleanupTeamDirectories(name, lifecycle)
-    return true
-  })
+  let pendingOwners = owners()
+  let pendingSessionIds = sessionIds
+  let ended = false
+  for (let attempt = 0; ; attempt++) {
+    const workers = new Set(pendingOwners.flatMap(launch => launch.children))
+    await Promise.all([
+      ...pendingOwners.map(launch => stopTeamPlanRuntime(launch.plan.planId, lifecycle)),
+      ...pendingSessionIds.filter(id => !workers.has(id)).map(id => conversationService.stopSessionAndWait(id, undefined, { keepTeamWorkers: true, requireExit: true })),
+    ])
+    const result = await withTaskListLifecycleLock(listId, async () => {
+      if (!await matchesTeamLifecycle(listId, lifecycle)) return { status: 'aborted' as const }
+      const current = readTeamFile(name)
+      if (current && incarnationOf(current) !== incarnationId) return { status: 'aborted' as const }
+      await assertCanEnd?.()
+      const late = owners()
+      if (late.length > 0) return { status: 'retry' as const, late }
+      await cleanupTeamDirectories(name, lifecycle)
+      return { status: 'ended' as const }
+    })
+    if (result.status === 'aborted') break
+    if (result.status === 'ended') {
+      ended = true
+      break
+    }
+    if (attempt >= 4) throw new Error(`Team workers kept starting while ending ${name}`)
+    pendingOwners = result.late
+    pendingSessionIds = []
+  }
   if (ended && conversationService.hasSession(leadSessionId)) {
     await conversationService.requestControl(leadSessionId, { subtype: 'team_runtime_ended', team_name: name, created_at: createdAt })
       .catch(error => console.error(`[TeamPlanRuntime] the lead could not drop ended team ${name}`, error))
@@ -1945,10 +1975,13 @@ async function endCapturedTeam(team: TeamFile, leadSessionId: string, unlessStar
  * a team that any member already joined (one a follow-up plan was adding to)
  * is left as it is.
  */
-export async function endTeamOfPlan(plan: TeamPlanRecord, options: { unlessStarted?: boolean } = {}): Promise<boolean> {
+export async function endTeamOfPlan(
+  plan: TeamPlanRecord,
+  options: { unlessStarted?: boolean; assertCanEnd?: () => Promise<void> } = {},
+): Promise<boolean> {
   const team = readTeamFile(plan.teamName)
   if (!team || team.leadSessionId !== plan.sessionId || incarnationOf(team) !== plan.incarnationId) return false
-  return endCapturedTeam(team, plan.sessionId, options.unlessStarted)
+  return endCapturedTeam(team, plan.sessionId, options.unlessStarted, options.assertCanEnd)
 }
 
 // Restarts of a lead (and of the server itself) must find the hooks in place

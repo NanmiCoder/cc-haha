@@ -64,6 +64,7 @@ export class TeamPlanService {
   private launches = new Map<string, Promise<void>>()
   /** Approvals whose plan may already read `launching` before its launch is registered. */
   private approving = new Set<string>()
+  private ending = new Set<string>()
   constructor(private runtime: TeamPlanRuntimeAdapter = defaultRuntime) {}
   hasActiveOperations(): boolean { return this.approving.size > 0 || this.launches.size > 0 }
   async getForSession(sessionId: string): Promise<TeamPlanRecord | null> {
@@ -187,21 +188,32 @@ export class TeamPlanService {
   }
 
   private async end(teamName: string, action: TeamPlanAction): Promise<TeamPlanRecord> {
-    const plan = await withTaskListLifecycleLock(getCanonicalTeamTaskListId(teamName), async () => {
-      const current = await readTeamPlan(teamName)
-      const roster = readTeamFile(teamName)
-      if (!current || !roster || teamControlIdentity(roster).incarnationId !== action.incarnationId ||
-          current.planId !== action.planId || current.sessionId !== action.sessionId || current.incarnationId !== action.incarnationId || current.revision !== action.expectedRevision) {
-        throw new TeamPlanError('Plan changed; refresh before continuing')
+    if (this.ending.has(teamName)) throw new TeamPlanError('Plan changed; refresh before continuing')
+    this.ending.add(teamName)
+    try {
+      const assertCanEnd = async () => {
+        const current = await readTeamPlan(teamName)
+        const roster = readTeamFile(teamName)
+        if (!current || !roster || teamControlIdentity(roster).incarnationId !== action.incarnationId ||
+            current.planId !== action.planId || current.sessionId !== action.sessionId || current.incarnationId !== action.incarnationId || current.revision !== action.expectedRevision) {
+          throw new TeamPlanError('Plan changed; refresh before continuing')
+        }
+        if (current.state !== 'interrupted') throw new TeamPlanError('Only an interrupted team can be ended')
+        return current
       }
-      if (current.state !== 'interrupted') throw new TeamPlanError('Only an interrupted team can be ended')
+      const current = await withTaskListLifecycleLock(getCanonicalTeamTaskListId(teamName), assertCanEnd)
       // Cleanup removes the plan on success. Leave it untouched until then so
       // a cleanup failure can be retried using the same action and revision.
-      if (!await this.runtime.end?.(current)) throw new TeamPlanError('Plan changed; refresh before continuing')
-      return { ...current, state: 'cancelled' as const, feedback: action.feedback, revision: current.revision + 1, updatedAt: Date.now() }
-    })
-    try { await this.runtime.notifyLeader?.(plan, 'ended') } catch { /* The team is already gone. */ }
-    return plan
+      const ended = this.runtime === defaultRuntime
+        ? await (await import('./teamPlanRuntime.js')).endTeamOfPlan(current, { assertCanEnd: async () => { await assertCanEnd() } })
+        : await this.runtime.end?.(current)
+      if (!ended) throw new TeamPlanError('Plan changed; refresh before continuing')
+      const plan = { ...current, state: 'cancelled' as const, feedback: action.feedback, revision: current.revision + 1, updatedAt: Date.now() }
+      try { await this.runtime.notifyLeader?.(plan, 'ended') } catch { /* The team is already gone. */ }
+      return plan
+    } finally {
+      this.ending.delete(teamName)
+    }
   }
 
   /** Cancel removes an unstarted team; End removes an interrupted team. */
