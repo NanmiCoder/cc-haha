@@ -40,16 +40,22 @@ export function isWindowsPathLike(pathLike: string): boolean {
 }
 
 /**
- * Canonical comparison key for project paths. Unifies separators, strips
- * trailing slashes while preserving drive roots as `d:/` so `D:\` and `d:/`
- * compare equal, and lowercases only Windows drive and UNC paths using
- * ASCII/en-US semantics. POSIX paths remain case-sensitive.
+ * Canonical comparison key for project paths. Unifies `\` to `/`, collapses
+ * duplicate internal slashes on Windows paths while preserving leading `//`
+ * for UNC paths, strips trailing slashes while keeping POSIX root as `/` and
+ * Windows drive roots as `d:/`, and lowercases only Windows drive and UNC paths
+ * using ASCII/en-US semantics. Keep `normalizePathForCompare` when display
+ * casing must be preserved.
  */
 export function normalizePathKey(pathLike: string): string {
   const withSlashes = pathLike.replace(/\\/g, '/')
   const isUnc = WINDOWS_UNC_PATH_PATTERN.test(withSlashes)
   const isWindowsPath = WINDOWS_DRIVE_PATH_PATTERN.test(withSlashes) || isUnc
-  if (!isWindowsPath) return normalizePathForCompare(pathLike)
+  if (!isWindowsPath) {
+    const normalized = normalizePathForCompare(pathLike)
+    if (!normalized) return /^\/+$/.test(pathLike) ? '/' : ''
+    return normalized
+  }
   let normalized = withSlashes.replace(/\/{2,}/g, '/')
   if (isUnc && !normalized.startsWith('//')) normalized = `/${normalized}`
   normalized = normalized.replace(/\/+$/, '')
@@ -86,15 +92,17 @@ function stripPrivateAlias(pathLike: string): string {
 }
 
 export function isSameOrChildPath(childPath: string, parentPath: string): boolean {
-  const child = stripPrivateAlias(normalizePathForCompare(childPath))
-  const parent = stripPrivateAlias(normalizePathForCompare(parentPath))
-  return child === parent || child.startsWith(`${parent}/`)
+  const child = stripPrivateAlias(normalizePathKey(childPath))
+  const parent = stripPrivateAlias(normalizePathKey(parentPath))
+  if (!child || !parent) return false
+  const prefix = parent.endsWith('/') ? parent : `${parent}/`
+  return child === parent || child.startsWith(prefix)
 }
 
 export function isWorktreeSession(session: SessionListItem): boolean {
   if (!session.workDir) return false
   if (/[\\/]\.claude[\\/]worktrees[\\/]/.test(session.workDir)) return true
-  if (!session.projectRoot || session.workDir === session.projectRoot) return false
+  if (!session.projectRoot || normalizePathKey(session.workDir) === normalizePathKey(session.projectRoot)) return false
   return !isSameOrChildPath(session.workDir, session.projectRoot)
 }
 
