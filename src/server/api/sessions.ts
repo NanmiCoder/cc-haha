@@ -2001,8 +2001,21 @@ function chooseRicherUsage(
     : currentUsage
 }
 
-function sameResolvedPath(left: string | null | undefined, right: string | null | undefined): boolean {
+function isWindowsPathLike(filePath: string): boolean {
+  return /^[a-zA-Z]:(?:[\\/]|$)/.test(filePath) || /^[\\/]{2}[^\\/]/.test(filePath)
+}
+
+export function sameResolvedPath(
+  left: string | null | undefined,
+  right: string | null | undefined,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
   if (!left || !right) return false
+  if (platform === 'win32' || (isWindowsPathLike(left) && isWindowsPathLike(right))) {
+    const normalizedLeft = path.win32.resolve(normalizeDriveRootPathForPlatform(left, 'win32')).toLowerCase()
+    const normalizedRight = path.win32.resolve(normalizeDriveRootPathForPlatform(right, 'win32')).toLowerCase()
+    return normalizedLeft === normalizedRight
+  }
   return path.resolve(left) === path.resolve(right)
 }
 

@@ -4,7 +4,10 @@ import {
   buildSidebarTaskGroups,
   getSessionWorkspaceLabel,
   getSessionWorktreeName,
+  isSameOrChildPath,
   isWorktreeSession,
+  normalizePathForCompare,
+  normalizePathKey,
   type SidebarTaskGroupId,
 } from './sidebarTaskGroups'
 
@@ -204,6 +207,38 @@ describe('getSessionWorkspaceLabel', () => {
   })
 })
 
+describe('normalizePathKey', () => {
+  it('folds Windows drive and UNC path casing while normalizing slashes and trailing separators', () => {
+    expect(normalizePathKey('D:\\work\\demo\\')).toBe('d:/work/demo')
+    expect(normalizePathKey('d:/work/demo')).toBe('d:/work/demo')
+    expect(normalizePathKey('D:\\')).toBe('d:/')
+    expect(normalizePathKey('d:/')).toBe('d:/')
+    expect(normalizePathKey('D:')).toBe('d:/')
+    expect(normalizePathKey('\\\\SERVER\\Share\\Repo\\')).toBe('//server/share/repo')
+    expect(normalizePathKey('//server/share/repo')).toBe('//server/share/repo')
+  })
+
+  it('preserves POSIX path casing and root slash while normalizePathForCompare keeps display casing', () => {
+    expect(normalizePathKey('/Users/A/repo/')).toBe('/Users/A/repo')
+    expect(normalizePathKey('/users/a/repo')).toBe('/users/a/repo')
+    expect(normalizePathKey('/')).toBe('/')
+    expect(normalizePathKey('///Foo/Bar')).toBe('///Foo/Bar')
+    expect(normalizePathKey('foo:Bar')).toBe('foo:Bar')
+    expect(normalizePathForCompare('D:\\Work\\Demo\\')).toBe('D:/Work/Demo')
+  })
+
+  it('handles root, child, sibling, and empty comparisons in isSameOrChildPath', () => {
+    expect(isSameOrChildPath('D:\\work\\demo', 'd:/work/demo')).toBe(true)
+    expect(isSameOrChildPath('D:\\work\\demo\\sub', 'd:/work/demo')).toBe(true)
+    expect(isSameOrChildPath('D:\\work\\demo', 'd:/')).toBe(true)
+    expect(isSameOrChildPath('d:/', 'D:\\')).toBe(true)
+    expect(isSameOrChildPath('D:\\work\\demo-wt', 'd:/work/demo')).toBe(false)
+    expect(isSameOrChildPath('/Users/A/repo', '/users/a/repo')).toBe(false)
+    expect(isSameOrChildPath('/var/folders/x/T/proj', '/private/var/folders/x/T/proj')).toBe(true)
+    expect(isSameOrChildPath('/foo', '')).toBe(false)
+  })
+})
+
 describe('isWorktreeSession', () => {
   it('flags a .claude/worktrees checkout', () => {
     expect(isWorktreeSession(makeSession({
@@ -253,6 +288,58 @@ describe('isWorktreeSession', () => {
       id: 'a',
       projectRoot: '/private/var/folders/x/T/proj',
       workDir: '/var/folders/x/T/proj-feature',
+    }))).toBe(true)
+  })
+
+  it('does not flag a Windows session when only drive or path casing and slashes differ', () => {
+    expect(isWorktreeSession(makeSession({
+      id: 'win-root-case',
+      projectRoot: 'd:/work/demo',
+      workDir: 'D:\\work\\demo',
+    }))).toBe(false)
+    expect(isWorktreeSession(makeSession({
+      id: 'win-drive-root',
+      projectRoot: 'd:/',
+      workDir: 'D:\\',
+    }))).toBe(false)
+    expect(isWorktreeSession(makeSession({
+      id: 'win-drive-sub',
+      projectRoot: 'd:/',
+      workDir: 'D:\\work\\demo',
+    }))).toBe(false)
+    expect(isWorktreeSession(makeSession({
+      id: 'win-unc-case',
+      projectRoot: '//server/share/repo',
+      workDir: '\\\\SERVER\\Share\\Repo\\',
+    }))).toBe(false)
+  })
+
+  it('does not flag a Windows subdirectory when drive or path casing differs', () => {
+    expect(isWorktreeSession(makeSession({
+      id: 'win-sub',
+      projectRoot: 'd:/work/demo',
+      workDir: 'D:\\work\\demo\\sub',
+    }))).toBe(false)
+  })
+
+  it('still flags Windows sibling checkouts and .claude/worktrees paths', () => {
+    expect(isWorktreeSession(makeSession({
+      id: 'win-sibling',
+      projectRoot: 'd:/work/demo',
+      workDir: 'D:\\work\\demo-wt',
+    }))).toBe(true)
+    expect(isWorktreeSession(makeSession({
+      id: 'win-worktree',
+      projectRoot: 'd:/work/demo',
+      workDir: 'D:\\work\\demo\\.claude\\worktrees\\feat',
+    }))).toBe(true)
+  })
+
+  it('keeps POSIX paths case-sensitive', () => {
+    expect(isWorktreeSession(makeSession({
+      id: 'posix-case',
+      projectRoot: '/users/a/repo',
+      workDir: '/Users/A/repo',
     }))).toBe(true)
   })
 })

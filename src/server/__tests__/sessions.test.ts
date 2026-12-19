@@ -8,6 +8,7 @@ import { execFileSync } from 'node:child_process'
 import * as path from 'node:path'
 import * as os from 'node:os'
 import { SessionService, sessionService } from '../services/sessionService.js'
+import { sameResolvedPath } from '../api/sessions.js'
 import { DesktopUiPreferencesService } from '../services/desktopUiPreferencesService.js'
 import {
   createRepositoryBranch,
@@ -11423,4 +11424,25 @@ describe('Sessions API', () => {
     expect((await sessionService.getSessionMessages(sessionId)).map(message => message.id)).toEqual(beforeMessages.slice(0, secondIndex).map(message => message.id))
   })
 
+})
+
+describe('sameResolvedPath', () => {
+  it('compares Windows drive and UNC paths case-insensitively across separator styles', () => {
+    expect(sameResolvedPath('D:\\work\\demo', 'd:/work/demo', 'linux')).toBe(true)
+    expect(sameResolvedPath('D:\\work\\demo\\', 'd:/work/demo', 'darwin')).toBe(true)
+    expect(sameResolvedPath('D:\\', 'd:/', 'linux')).toBe(true)
+    expect(sameResolvedPath('D:', 'd:/', 'linux')).toBe(true)
+    expect(sameResolvedPath('\\\\SERVER\\Share\\Repo\\', '//server/share/repo', 'linux')).toBe(true)
+    expect(sameResolvedPath('D:\\work\\demo\\sub', 'd:/work/demo', 'linux')).toBe(false)
+    expect(sameResolvedPath('D:\\work\\demo-wt', 'd:/work/demo', 'linux')).toBe(false)
+    expect(sameResolvedPath('foo/Bar', 'foo/bar', 'win32')).toBe(true)
+  })
+
+  it('keeps POSIX paths case-sensitive and rejects missing paths', () => {
+    expect(sameResolvedPath('/Users/A/repo', '/users/a/repo', 'darwin')).toBe(false)
+    expect(sameResolvedPath('/Users/A/repo', '/users/a/repo', 'linux')).toBe(false)
+    expect(sameResolvedPath('/Users/A/repo/', '/Users/A/repo', 'linux')).toBe(true)
+    expect(sameResolvedPath(null, 'd:/work/demo', 'linux')).toBe(false)
+    expect(sameResolvedPath('d:/work/demo', undefined, 'linux')).toBe(false)
+  })
 })
