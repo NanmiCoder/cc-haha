@@ -1963,6 +1963,14 @@ body > :not(#root, [role="tooltip"]) * {
   }
 }
 
+/* Compact chat columns keep an opaque surface fill on standard themes, but
+   must stay transparent when a custom wallpaper is active so `#content-area`'s
+   wallpaper shows through. Declared outside `@layer components` so it beats
+   Tailwind's `@layer utilities` `bg-[var(--color-surface)]`. */
+html[data-custom-wallpaper="true"] #content-area .v6c-main-canvas .session-chat-column-compact {
+  background: transparent;
+}
+
 /* Reduced transparency (the OS setting, or the app's own
    `html[data-reduced-transparency="true"]` switch): every glass surface
    becomes its opaque ground and drops its blur. */

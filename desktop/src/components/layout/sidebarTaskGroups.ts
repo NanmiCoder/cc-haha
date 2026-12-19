@@ -27,9 +27,44 @@ const TIME_GROUP_ORDER: readonly SidebarTaskGroupId[] = [
 ]
 
 const DAY_MS = 24 * 60 * 60 * 1000
+const WINDOWS_DRIVE_PATH_PATTERN = /^[a-zA-Z]:(?:\/|$)/
+const WINDOWS_UNC_PATH_PATTERN = /^\/\/[^/]/
 
 export function getSessionProjectKey(session: SessionListItem): string {
   return session.projectRoot || session.workDir || session.projectPath || 'unknown'
+}
+
+export function isWindowsPathLike(pathLike: string): boolean {
+  const withSlashes = pathLike.replace(/\\/g, '/')
+  return WINDOWS_DRIVE_PATH_PATTERN.test(withSlashes) || WINDOWS_UNC_PATH_PATTERN.test(withSlashes)
+}
+
+/**
+ * Canonical comparison key for project paths. Unifies `\` to `/`, collapses
+ * duplicate internal slashes on Windows paths while preserving leading `//`
+ * for UNC paths, strips trailing slashes while keeping POSIX root as `/` and
+ * Windows drive roots as `d:/`, and lowercases only Windows drive and UNC paths
+ * using ASCII/en-US semantics. Keep `normalizePathForCompare` when display
+ * casing must be preserved.
+ */
+export function normalizePathKey(pathLike: string): string {
+  const withSlashes = pathLike.replace(/\\/g, '/')
+  const isUnc = WINDOWS_UNC_PATH_PATTERN.test(withSlashes)
+  const isWindowsPath = WINDOWS_DRIVE_PATH_PATTERN.test(withSlashes) || isUnc
+  if (!isWindowsPath) {
+    const normalized = normalizePathForCompare(pathLike)
+    if (!normalized) return /^\/+$/.test(pathLike) ? '/' : ''
+    return normalized
+  }
+  let normalized = withSlashes.replace(/\/{2,}/g, '/')
+  if (isUnc && !normalized.startsWith('//')) normalized = `/${normalized}`
+  normalized = normalized.replace(/\/+$/, '')
+  if (/^[a-zA-Z]:$/.test(normalized)) normalized = `${normalized}/`
+  return normalized.toLocaleLowerCase('en-US')
+}
+
+export function getSessionProjectCompareKey(session: SessionListItem): string {
+  return normalizePathKey(getSessionProjectKey(session))
 }
 
 export function projectTitle(pathLike: string | null | undefined): string {
@@ -43,26 +78,6 @@ export function projectTitle(pathLike: string | null | undefined): string {
 
 export function normalizePathForCompare(pathLike: string): string {
   return pathLike.replace(/\\/g, '/').replace(/\/+$/, '')
-}
-
-/**
- * Case-folded comparison key for Windows drive and UNC paths while leaving
- * POSIX paths case-sensitive. Keep `normalizePathForCompare` when display
- * casing must be preserved.
- */
-export function normalizePathKey(pathLike: string): string {
-  const normalized = normalizePathForCompare(pathLike)
-  if (!normalized) {
-    return /^\/+$/.test(pathLike) ? '/' : ''
-  }
-  if (/^[a-zA-Z]:(?:\/|$)/.test(normalized)) {
-    const withRootSlash = /^[a-zA-Z]:$/.test(normalized) ? `${normalized}/` : normalized
-    return withRootSlash.toLowerCase()
-  }
-  if (/^\/\/[^/]/.test(normalized)) {
-    return normalized.toLowerCase()
-  }
-  return normalized
 }
 
 /**

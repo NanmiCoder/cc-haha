@@ -915,6 +915,33 @@ describe('V6C Calm Liquid Glass contract', () => {
     expect(getThemeBlock('.v6c-send-btn')).toContain('box-shadow: var(--v6c-send-shadow);')
   })
 
+  it('clears the compact chat column surface background outside @layer components when a custom wallpaper is active', () => {
+    const selector = 'html[data-custom-wallpaper="true"] #content-area .v6c-main-canvas .session-chat-column-compact'
+    const rule = getThemeBlock(selector)
+    expect(rule).toContain('background: transparent;')
+
+    // Must sit outside `@layer components` so it overrides Tailwind v4's
+    // `@layer utilities` `bg-[var(--color-surface)]` on compact chat columns.
+    const ruleIndex = normalizedCss.indexOf(`${selector} {`)
+    const lastLayerStart = normalizedCss.lastIndexOf('@layer components {', ruleIndex)
+    if (lastLayerStart >= 0) {
+      const layerBodyStart = normalizedCss.indexOf('{', lastLayerStart)
+      let depth = 0
+      let layerEnd = -1
+      for (let index = layerBodyStart; index < normalizedCss.length; index += 1) {
+        if (normalizedCss[index] === '{') depth += 1
+        if (normalizedCss[index] === '}') {
+          depth -= 1
+          if (depth === 0) {
+            layerEnd = index
+            break
+          }
+        }
+      }
+      expect(ruleIndex).toBeGreaterThan(layerEnd)
+    }
+  })
+
   it('drops every glass surface to an opaque fill under reduced transparency', () => {
     const media = getThemeBlock('@media (prefers-reduced-transparency: reduce)')
     for (const selector of ['.glass-panel', '.surface-glass', '.dropdown-glass', '.dialog-panel', '.composer-glass', '.v6c-glass-card', '.v6c-sidebar-glass']) {
