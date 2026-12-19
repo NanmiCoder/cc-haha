@@ -240,6 +240,77 @@ describe('logical project session history', () => {
     ]) expect((await sidebarRequest(params)).status).toBe(400)
   })
 
+  it('overlays runtime metadata from the unread tail of a pending source, refreshed off the request path', async () => {
+    const row = await seed(0)
+    const indexedBytes = (await fs.stat(row.transcriptPath)).size
+    let progress: { state: 'ready' | 'pending' | 'degraded'; indexedBytes: number } = { state: 'pending', indexedBytes }
+    const index: LocalIndexGateway = { ...gateway([row], 'on'), getSourceProgress: () => progress }
+    const service = new SessionService(index)
+    const internals = service as unknown as { overlayRefreshSettled: () => Promise<void> }
+    const append = (entry: Record<string, unknown>) =>
+      fs.appendFile(row.transcriptPath, JSON.stringify({ type: 'session-meta', ...entry }) + '\n')
+    // A hydrate only ever queues a refresh and returns the index's current
+    // runtime; it never folds the tail itself. Settle the background queue,
+    // then hydrate again to observe what it folded.
+    const runtime = async () => {
+      await service.listSessions()
+      await internals.overlayRefreshSettled()
+      const [session] = (await service.listSessions()).sessions
+      return [session?.runtimeProviderId, session?.runtimeModelId, session?.effortLevel]
+    }
+
+    expect(await runtime()).toEqual(['fixture', 'fixture-model', undefined])
+    await append({ runtimeProviderId: 'tail', runtimeModelId: 'tail-model', effortLevel: 'max' })
+    expect(await runtime()).toEqual(['tail', 'tail-model', 'max'])
+    await append({ runtimeProviderId: 'newer', runtimeModelId: 'newer-model' })
+    expect(await runtime()).toEqual(['newer', 'newer-model', undefined])
+    progress = { state: 'ready', indexedBytes }
+    expect(await runtime()).toEqual(['fixture', 'fixture-model', undefined])
+  })
+
+  it('never blocks a hydrate on the tail fold, and folds pending sources one at a time', async () => {
+    const rowA = await seed(0)
+    const rowB = await seed(1)
+    const indexedBytesByPath = new Map([
+      [rowA.transcriptPath, (await fs.stat(rowA.transcriptPath)).size],
+      [rowB.transcriptPath, (await fs.stat(rowB.transcriptPath)).size],
+    ])
+    await fs.appendFile(rowA.transcriptPath, JSON.stringify({ type: 'session-meta', runtimeProviderId: 'tail-a', runtimeModelId: 'tail-a-model' }) + '\n')
+    await fs.appendFile(rowB.transcriptPath, JSON.stringify({ type: 'session-meta', runtimeProviderId: 'tail-b', runtimeModelId: 'tail-b-model' }) + '\n')
+    const index: LocalIndexGateway = {
+      ...gateway([rowA, rowB], 'on'),
+      getSourceProgress: (filePath: string) => ({ state: 'pending' as const, indexedBytes: indexedBytesByPath.get(filePath)! }),
+    }
+    const service = new SessionService(index)
+    const internals = service as unknown as {
+      refreshUnindexedRuntimeOverlay: (filePath: string, base: unknown) => Promise<unknown>
+      overlayRefreshSettled: () => Promise<void>
+    }
+    let concurrent = 0
+    let maxConcurrent = 0
+    const original = internals.refreshUnindexedRuntimeOverlay.bind(service)
+    const spy = spyOn(internals, 'refreshUnindexedRuntimeOverlay').mockImplementation(async (filePath: string, base: unknown) => {
+      concurrent += 1
+      maxConcurrent = Math.max(maxConcurrent, concurrent)
+      try {
+        return await original(filePath, base)
+      } finally {
+        concurrent -= 1
+      }
+    })
+    try {
+      // The first hydrate must not wait on the fold: it still sees the
+      // index's known runtime, not what is sitting in the unread tail.
+      const first = (await service.listSessions()).sessions
+      expect(first.map(session => session.runtimeProviderId).sort()).toEqual(['fixture', 'fixture'])
+      await internals.overlayRefreshSettled()
+      expect(maxConcurrent).toBe(1)
+      const second = (await service.listSessions()).sessions
+      expect(second.find(session => session.id === rowA.id)?.runtimeProviderId).toBe('tail-a')
+      expect(second.find(session => session.id === rowB.id)?.runtimeProviderId).toBe('tail-b')
+    } finally { spy.mockRestore() }
+  })
+
   it.each(['off', 'on', 'shadow'] as const)('groups root, external and removed worktree transcripts in %s mode', async (mode) => {
     const rows = [
       await seed(0),
