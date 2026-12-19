@@ -34,6 +34,82 @@ import { isDesktopRuntime } from '@/lib/desktopRuntime'
 import { isTouchH5Document } from '@/lib/touchH5'
 import { isDarkTheme, type PermissionMode, type ThemeMode } from '@/types/settings'
 
+export const THEME_STATE_BROADCAST_CHANNEL = 'cc-haha-theme-state'
+
+type ThemeStateBroadcastMessage = {
+  type: 'theme_state_snapshot'
+  snapshot: ThemeStateSnapshot
+}
+
+function isThemeStateSnapshot(value: unknown): value is ThemeStateSnapshot {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const candidate = value as Partial<ThemeStateSnapshot>
+  return (
+    Array.isArray(candidate.themes) &&
+    Boolean(candidate.state && typeof candidate.state === 'object' && !Array.isArray(candidate.state)) &&
+    typeof candidate.revision === 'number' &&
+    Number.isFinite(candidate.revision) &&
+    typeof candidate.canUndoPreview === 'boolean' &&
+    (candidate.preview === null || (typeof candidate.preview === 'object' && !Array.isArray(candidate.preview)))
+  )
+}
+
+let sharedBroadcastChannel: BroadcastChannel | null = null
+let sharedBroadcastRefs = 0
+
+function ensureSharedBroadcastChannel(): BroadcastChannel | null {
+  if (typeof BroadcastChannel === 'undefined') return null
+  if (sharedBroadcastChannel) return sharedBroadcastChannel
+  try {
+    const channel = new BroadcastChannel(THEME_STATE_BROADCAST_CHANNEL)
+    channel.onmessage = (event: MessageEvent<unknown>) => {
+      const data = event.data as Partial<ThemeStateBroadcastMessage> | null | undefined
+      if (!data || typeof data !== 'object' || data.type !== 'theme_state_snapshot') return
+      if (!isThemeStateSnapshot(data.snapshot)) return
+      useCustomThemeStore.getState().applySnapshot(data.snapshot, { broadcast: false })
+    }
+    sharedBroadcastChannel = channel
+    return channel
+  } catch {
+    return null
+  }
+}
+
+function postThemeStateBroadcast(snapshot: ThemeStateSnapshot): void {
+  if (snapshot.revision <= 0) return
+  const channel = ensureSharedBroadcastChannel()
+  if (!channel) return
+  try {
+    const message: ThemeStateBroadcastMessage = {
+      type: 'theme_state_snapshot',
+      snapshot,
+    }
+    channel.postMessage(message)
+  } catch {
+    // BroadcastChannel unavailable or closed
+  }
+}
+
+export function attachThemeStateBroadcastSync(): () => void {
+  if (typeof BroadcastChannel === 'undefined') return () => {}
+  sharedBroadcastRefs += 1
+  ensureSharedBroadcastChannel()
+  let released = false
+  return () => {
+    if (released) return
+    released = true
+    sharedBroadcastRefs = Math.max(0, sharedBroadcastRefs - 1)
+    if (sharedBroadcastRefs === 0 && sharedBroadcastChannel) {
+      try {
+        sharedBroadcastChannel.close()
+      } catch {
+        // Ignore close errors
+      }
+      sharedBroadcastChannel = null
+    }
+  }
+}
+
 const DEFAULT_ACTIVE_STATE: CustomThemeActiveState = {
   schemaVersion: 1,
   activeCustomThemeId: null,
@@ -59,7 +135,7 @@ type CustomThemeStore = {
 
   loadThemes: () => Promise<void>
   uploadThemeAsset: (file: File) => Promise<UploadedThemeAsset>
-  applySnapshot: (snapshot: ThemeStateSnapshot) => void
+  applySnapshot: (snapshot: ThemeStateSnapshot, options?: { broadcast?: boolean }) => void
   syncAppliedOverlay: () => void
   setPreviewEnabled: (enabled: boolean) => void
   openStudio: (options?: {
@@ -330,7 +406,7 @@ export const useCustomThemeStore = create<CustomThemeStore>((set, get) => ({
     return asset
   },
 
-  applySnapshot: (snapshot) => {
+  applySnapshot: (snapshot, options) => {
     const prev = get()
     // Ignore stale out-of-order responses and deduplicate multi-socket WS fan-out.
     if (prev.loaded && prev.revision > 0 && snapshot.revision <= prev.revision) {
@@ -357,6 +433,9 @@ export const useCustomThemeStore = create<CustomThemeStore>((set, get) => ({
       preview: snapshot.preview,
       previewEnabled: nextPreviewEnabled,
     })
+    if (options?.broadcast !== false) {
+      postThemeStateBroadcast(snapshot)
+    }
   },
 
   syncAppliedOverlay: () => {

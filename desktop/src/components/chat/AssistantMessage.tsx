@@ -43,6 +43,13 @@ import type { PreviewLinkTarget } from '@/lib/previewLinkRouter'
 
 type Props = {
   content: string
+  /**
+   * Full reply text of this turn — every prose segment joined — when this
+   * message closes the turn. Copy should hand over the whole answer, not
+   * just the last segment after the final tool call; absent on mid-turn
+   * segments, which copy themselves.
+   */
+  turnReplyText?: string
   isStreaming?: boolean
   branchAction?: MessageBranchAction
   sessionId?: string
@@ -85,6 +92,7 @@ function audioPathComparisonKey(raw: string, workDir?: string | null): string | 
 
 export const AssistantMessage = memo(function AssistantMessage({
   content,
+  turnReplyText,
   isStreaming,
   branchAction,
   sessionId,
@@ -263,7 +271,7 @@ export const AssistantMessage = memo(function AssistantMessage({
   // On a phone any finished reply can be held for copy and select; branching
   // stays with the reply that closes a turn, as on the desktop bar.
   const actionMenu = useMessageActionMenu({
-    copyText: isStreaming ? undefined : content,
+    copyText: isStreaming ? undefined : turnReplyText ?? content,
     branchAction: showTurnCompletion ? branchAction : undefined,
   })
 
@@ -372,7 +380,7 @@ export const AssistantMessage = memo(function AssistantMessage({
         */}
         {showTurnCompletion && (
           <MessageActionBar
-            copyText={actionMenu.enabled ? undefined : content}
+            copyText={actionMenu.enabled ? undefined : turnReplyText ?? content}
             copyLabel={t('chat.copyReply')}
             branchAction={actionMenu.enabled ? undefined : branchAction}
             align="start"

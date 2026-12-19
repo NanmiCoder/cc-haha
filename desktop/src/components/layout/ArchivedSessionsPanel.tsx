@@ -17,7 +17,7 @@ import { useTabStore } from '@/stores/tabStore'
 import { useUIStore } from '@/stores/uiStore'
 import type { SessionListItem } from '@/types/session'
 import { SidebarMenuItem } from './SidebarMenuItem'
-import { getSessionProjectKey, projectTitle } from './sidebarTaskGroups'
+import { getSessionProjectKey, normalizePathKey, projectTitle } from './sidebarTaskGroups'
 
 type Props = {
   /** Limits the list to one project; omitted, every project's archive shows. */
@@ -172,17 +172,29 @@ function ArchivedSessionList({ projectRoot, onBack }: Props) {
     })
   }
 
+  const archivedTotalsByCompareKey = useMemo(() => {
+    const totals = new Map<string, number>()
+    for (const [root, count] of Object.entries(projectArchivedTotals)) {
+      const compareKey = normalizePathKey(root)
+      totals.set(compareKey, (totals.get(compareKey) ?? 0) + count)
+    }
+    return totals
+  }, [projectArchivedTotals])
+
   // Across all projects, rows group under their project in server order.
   const groups = useMemo(() => {
-    const byProject = new Map<string, SessionListItem[]>()
+    const byProject = new Map<string, { key: string; sessions: SessionListItem[] }>()
     for (const session of page.sessions) {
-      const key = projectRoot ?? getSessionProjectKey(session)
-      byProject.set(key, [...byProject.get(key) ?? [], session])
+      const rawKey = projectRoot ?? getSessionProjectKey(session)
+      const compareKey = normalizePathKey(rawKey)
+      const existing = byProject.get(compareKey)
+      if (existing) existing.sessions.push(session)
+      else byProject.set(compareKey, { key: rawKey, sessions: [session] })
     }
-    return [...byProject.entries()].map(([key, sessions]) => ({ key, sessions }))
+    return [...byProject.values()]
   }, [page.sessions, projectRoot])
 
-  const total = projectRoot ? projectArchivedTotals[projectRoot] : page.total
+  const total = projectRoot ? archivedTotalsByCompareKey.get(normalizePathKey(projectRoot)) : page.total
   const hasError = loadError || restoreError
   const showInitialLoading = loading && page.sessions.length === 0
 
@@ -222,14 +234,16 @@ function ArchivedSessionList({ projectRoot, onBack }: Props) {
       )}
 
       <div className="mt-px" aria-busy={loading}>
-        {groups.map((group) => (
+        {groups.map((group) => {
+          const groupTotal = archivedTotalsByCompareKey.get(normalizePathKey(group.key)) ?? 0
+          return (
           <section key={group.key} className="mb-2.5" aria-label={projectRoot ? undefined : titleForProject(group.key)}>
             {!projectRoot && (
               <div className="flex h-7 items-center gap-2 px-2" title={group.key}>
                 <Folder size={16} strokeWidth={ICON_STROKE} className="flex-shrink-0 text-[var(--color-text-tertiary)]" aria-hidden="true" />
                 <span className="min-w-0 flex-1 truncate text-[12px] font-semibold text-[var(--color-text-secondary)]">{titleForProject(group.key)}</span>
-                {(projectArchivedTotals[group.key] ?? 0) > 0 && (
-                  <span className="flex-shrink-0 text-[11px] font-medium tabular-nums text-[var(--color-text-tertiary)]">{projectArchivedTotals[group.key]}</span>
+                {groupTotal > 0 && (
+                  <span className="flex-shrink-0 text-[11px] font-medium tabular-nums text-[var(--color-text-tertiary)]">{groupTotal}</span>
                 )}
               </div>
             )}
@@ -282,7 +296,8 @@ function ArchivedSessionList({ projectRoot, onBack }: Props) {
               )
             })}
           </section>
-        ))}
+          )
+        })}
       </div>
 
       {showInitialLoading && (
