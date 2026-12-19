@@ -22,7 +22,7 @@ import {
   writeTeamFileAsync,
 } from './teamHelpers.js'
 import * as lockfile from '../lockfile.js'
-import { beginTaskListLifecycle, createTask, getCanonicalTeamTaskListId, getTask, getTaskPath, getTasksDir, readTaskListLifecycleState, updateTaskAtomically, withTaskListLifecycleLock } from '../tasks.js'
+import { beginTaskListLifecycle, claimTask, createTask, getCanonicalTeamTaskListId, getTask, getTaskPath, getTasksDir, readTaskListLifecycleState, updateTaskAtomically, withTaskListLifecycleLock } from '../tasks.js'
 import { ensureTeamDraft, readTeamPlan, replaceTeamPlan, stageMember } from './teamPlanStore.js'
 import { ensureTeamRuntimeControl, mutateTeamRuntimeControl, readTeamRuntimeControl, teamControlIdentity } from './teamRuntimeControlStore.js'
 import {
@@ -304,6 +304,49 @@ test('a lost lifecycle lease leaves runtime control untouched and the same edit 
     expect(await readTeamRuntimeControl(teamName, identity)).toMatchObject({ status: 'paused', revision: control.revision + 1 })
   })
 })
+
+for (const checkAgentBusy of [false, true] as const) {
+  test(`claimTask propagates ECOMPROMISED instead of task_not_found (checkAgentBusy=${checkAgentBusy})`, async () => {
+    await withTeamFixture(async teamName => {
+      const taskListId = getCanonicalTeamTaskListId(teamName)
+      const taskId = await createTask(taskListId, {
+        subject: 'Claim under lock loss', description: '', activeForm: '', status: 'pending', blocks: [], blockedBy: [],
+      })
+      const taskPath = getTaskPath(taskListId, taskId)
+      const original = await fs.readFile(taskPath, 'utf8')
+      const originalLock = properLockfile.lock.bind(properLockfile)
+      const lostCallbacks: Array<(err: Error) => void> = []
+      const realReleases: Array<() => Promise<void>> = []
+      const lockSpy = spyOn(properLockfile, 'lock').mockImplementation(async (path, options) => {
+        const release = await originalLock(path, options)
+        if (options?.onCompromised && String(path).startsWith(getTasksDir(taskListId))) {
+          lostCallbacks.push(options.onCompromised)
+          realReleases.push(release)
+        }
+        return release
+      })
+      const originalWrite = fs.writeFile
+      const writeSpy = spyOn(fs, 'writeFile').mockImplementation(async (path, data, options) => {
+        await originalWrite(path, data, options)
+        if (String(path).includes('.revision.')) {
+          for (const cb of lostCallbacks) cb(lostLock)
+        }
+      })
+      try {
+        await expect(claimTask(taskListId, taskId, 'worker-0', { checkAgentBusy })).rejects.toBe(lostLock)
+        expect(await fs.readFile(taskPath, 'utf8')).toBe(original)
+      } finally {
+        writeSpy.mockRestore()
+        lockSpy.mockRestore()
+        for (const release of realReleases.reverse()) await release().catch(() => {})
+      }
+      expect(await claimTask(taskListId, taskId, 'worker-0', { checkAgentBusy })).toMatchObject({
+        success: true,
+        task: { id: taskId, owner: 'worker-0' },
+      })
+    })
+  })
+}
 
 test('losing the permission lock leaves the request pending', async () => {
   await withTeamFixture(async teamName => {

@@ -1286,6 +1286,7 @@ export async function claimTask(
       : task
     return { success: true, task: updated! }
   } catch (error) {
+    if (getErrnoCode(error) === 'ECOMPROMISED') throw error
     logForDebugging(
       `[Tasks] Failed to claim task ${taskId}: ${errorMessage(error)}`,
     )
@@ -1379,6 +1380,7 @@ async function claimTaskWithBusyCheck(
       ? { success: true, task: updated }
       : { success: false, reason: 'task_not_found' }
   } catch (error) {
+    if (getErrnoCode(error) === 'ECOMPROMISED') throw error
     logForDebugging(
       `[Tasks] Failed to claim task ${taskId} with busy check: ${errorMessage(error)}`,
     )
