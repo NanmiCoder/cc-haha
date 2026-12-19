@@ -1841,6 +1841,25 @@ describe('teamStore workbench timeline', () => {
     })
   })
 
+  it('refreshes stopped workers without adding a replay frame', async () => {
+    const frame = workbench('v1', 'in_progress')
+    const stoppedWorkerIds = ['worker@team-workbench']
+    getWorkbenchMock
+      .mockResolvedValueOnce(frame)
+      .mockResolvedValueOnce({ ...frame, stoppedWorkerIds })
+      .mockResolvedValueOnce(frame)
+
+    await useTeamStore.getState().fetchWorkbench('team-workbench')
+    await useTeamStore.getState().fetchWorkbench('team-workbench')
+    expect(useTeamStore.getState().workbenchesBySession['lead-session']?.snapshots)
+      .toMatchObject([{ version: 'v1', stoppedWorkerIds }])
+
+    await useTeamStore.getState().fetchWorkbench('team-workbench')
+    const snapshots = useTeamStore.getState().workbenchesBySession['lead-session']?.snapshots
+    expect(snapshots).toHaveLength(1)
+    expect(snapshots?.[0]?.stoppedWorkerIds).toBeUndefined()
+  })
+
   it('deduplicates unchanged snapshots and appends a durable disbanded tombstone', async () => {
     getWorkbenchMock
       .mockResolvedValueOnce(workbench('v1', 'completed'))
