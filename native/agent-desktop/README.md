@@ -163,7 +163,7 @@ cargo clippy "${HOST_PKGS[@]}" --all-targets -- -D warnings
 ```
 
 On Windows, replace `agent-desktop-macos` in that list with `agent-desktop-windows`; on Linux, with `agent-desktop-linux`.
-[CONTRIBUTING.md](CONTRIBUTING.md) lists every gate. Build from source: [docs/install.md](docs/install.md#from-source).
+[CONTRIBUTING.md](../../CONTRIBUTING.md) lists every gate. Build from source: [docs/install.md](docs/install.md#from-source).
 
 ## Documentation
 
@@ -175,7 +175,7 @@ On Windows, replace `agent-desktop-macos` in that list with `agent-desktop-windo
 | Learn what differs on one OS | [macOS](skills/agent-desktop-macos/), [Windows](skills/agent-desktop-windows/), [Linux](skills/agent-desktop-linux/) |
 | Call the C library | [skills/agent-desktop-ffi/](skills/agent-desktop-ffi/) |
 | Look up the vocabulary: refs, snapshots, sessions | [CONCEPTS.md](CONCEPTS.md) |
-| Contribute and pass the gates | [CONTRIBUTING.md](CONTRIBUTING.md) |
+| Contribute and pass the gates | [CONTRIBUTING.md](../../CONTRIBUTING.md) |
 | Read the engineering rules | [AGENTS.md](AGENTS.md) |
 | Learn from past bugs and lessons | [docs/solutions/](docs/solutions/) |
 | Find answers to common questions | [docs/faq.md](docs/faq.md) |
