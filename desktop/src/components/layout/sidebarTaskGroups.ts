@@ -46,6 +46,26 @@ export function normalizePathForCompare(pathLike: string): string {
 }
 
 /**
+ * Case-folded comparison key for Windows drive and UNC paths while leaving
+ * POSIX paths case-sensitive. Keep `normalizePathForCompare` when display
+ * casing must be preserved.
+ */
+export function normalizePathKey(pathLike: string): string {
+  const normalized = normalizePathForCompare(pathLike)
+  if (!normalized) {
+    return /^\/+$/.test(pathLike) ? '/' : ''
+  }
+  if (/^[a-zA-Z]:(?:\/|$)/.test(normalized)) {
+    const withRootSlash = /^[a-zA-Z]:$/.test(normalized) ? `${normalized}/` : normalized
+    return withRootSlash.toLowerCase()
+  }
+  if (/^\/\/[^/]/.test(normalized)) {
+    return normalized.toLowerCase()
+  }
+  return normalized
+}
+
+/**
  * macOS exposes `/var`, `/tmp` and `/etc` through symlinks into `/private`, and
  * the two halves of a session can disagree about which spelling they carry:
  * the project root is resolved through git (real path), the work dir is kept
@@ -57,15 +77,17 @@ function stripPrivateAlias(pathLike: string): string {
 }
 
 export function isSameOrChildPath(childPath: string, parentPath: string): boolean {
-  const child = stripPrivateAlias(normalizePathForCompare(childPath))
-  const parent = stripPrivateAlias(normalizePathForCompare(parentPath))
-  return child === parent || child.startsWith(`${parent}/`)
+  const child = stripPrivateAlias(normalizePathKey(childPath))
+  const parent = stripPrivateAlias(normalizePathKey(parentPath))
+  if (!child || !parent) return false
+  const prefix = parent.endsWith('/') ? parent : `${parent}/`
+  return child === parent || child.startsWith(prefix)
 }
 
 export function isWorktreeSession(session: SessionListItem): boolean {
   if (!session.workDir) return false
   if (/[\\/]\.claude[\\/]worktrees[\\/]/.test(session.workDir)) return true
-  if (!session.projectRoot || session.workDir === session.projectRoot) return false
+  if (!session.projectRoot || normalizePathKey(session.workDir) === normalizePathKey(session.projectRoot)) return false
   return !isSameOrChildPath(session.workDir, session.projectRoot)
 }
 
