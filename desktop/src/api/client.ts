@@ -199,7 +199,22 @@ async function request<T>(method: string, path: string, body?: unknown, options?
       res = await fetchOnce()
     }
     if (!res.ok) {
-      const errorBody = await res.json().catch(() => res.text())
+      const responseReadStartedAt = monotonicNow()
+      let rawText: string
+      try {
+        rawText = await res.text()
+      } finally {
+        timing.responseReadMs += monotonicNow() - responseReadStartedAt
+      }
+      timing.responseChars = rawText.length
+      let errorBody: unknown = rawText
+      if (rawText.trim().length > 0) {
+        try {
+          errorBody = JSON.parse(rawText)
+        } catch {
+          errorBody = rawText
+        }
+      }
       throw new ApiError(res.status, errorBody)
     }
 
