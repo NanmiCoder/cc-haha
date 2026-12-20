@@ -124,6 +124,10 @@ class FakeHttpClient {
     return this.projects
   }
 
+  async listRecentProjectsWithScope() {
+    return { projects: this.projects, outOfScopeCount: 0 }
+  }
+
   async listSessions() {
     return { sessions: this.sessions, total: this.sessions.length }
   }

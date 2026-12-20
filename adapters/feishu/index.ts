@@ -29,6 +29,7 @@ import { SessionStore } from '../common/session-store.js'
 import { deliverImPermissionPrompt, syncImPermissionState } from '../common/permission-sync.js'
 import { SessionSelectionController } from '../common/session-selection.js'
 import { type RecentProject } from '../common/http-client.js'
+import { formatEmptyProjectListReply, formatProjectListScopeFooter } from '../common/project-scope.js'
 import { createAdapterClient } from '../common/adapter-client.js'
 import {
   formatProjectSelectionOutcome,
@@ -707,10 +708,10 @@ async function createSessionForChat(chatId: string, workDir: string): Promise<bo
 async function showProjectPicker(chatId: string): Promise<void> {
   sessionSelectionController.clear(chatId)
   try {
-    const projects = await projectSelectionController.listProjects(chatId)
+    const { projects, outOfScopeCount } = await projectSelectionController.listProjectsWithScope(chatId)
     if (projects.length === 0) {
       await sendText(chatId,
-        `没有找到最近的项目。发送 /new 会使用默认工作目录：${defaultWorkDir}\n也可以发送 /new /path/to/project 指定项目。`)
+        formatEmptyProjectListReply(defaultWorkDir, outOfScopeCount))
       return
     }
     const cardId = await sendCard(chatId, buildProjectPickerCard(projects))
@@ -719,7 +720,8 @@ async function showProjectPicker(chatId: string): Promise<void> {
       const lines = projects.slice(0, 10).map((p, i) =>
         `${i + 1}. **${p.projectName}**${p.branch ? ` (${p.branch})` : ''}\n   ${p.realPath}`
       )
-      await sendText(chatId, `选择项目（回复编号）：\n\n${lines.join('\n\n')}\n\n💡 下次可直接 /new <编号、名称或绝对路径> 快速新建会话`)
+      const footer = formatProjectListScopeFooter(outOfScopeCount) ?? ''
+      await sendText(chatId, `选择项目（回复编号）：\n\n${lines.join('\n\n')}\n\n💡 下次可直接 /new <编号、名称或绝对路径> 快速新建会话${footer}`)
     }
   } catch (err) {
     await sendText(chatId, `❌ 无法获取项目列表: ${err instanceof Error ? err.message : String(err)}`)
