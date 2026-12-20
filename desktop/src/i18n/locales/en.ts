@@ -3920,6 +3920,8 @@ Row 9, all 8 cells: continuing from straight down, turning left through lower-le
   'tool.imageGenerationEditFailed': 'Image editing failed',
   'tool.imageGenerationMissing': 'The provider did not return this image',
   'tool.generatedImageAlt': 'Generated image {index}',
+  'tool.mcpVisualOpenLink': 'Open page',
+  'tool.mcpVisualUntitled': 'Untitled',
   'tool.stopped': 'Stopped',
   'tool.readFileContents': 'Read file contents',
   'tool.createFile': 'Create file',

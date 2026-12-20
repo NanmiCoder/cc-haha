@@ -3918,6 +3918,8 @@ export const zh: Record<TranslationKey, string> = {
   'tool.imageGenerationEditFailed': '图片编辑失败',
   'tool.imageGenerationMissing': '服务商没有返回这张图片',
   'tool.generatedImageAlt': '生成的第 {index} 张图片',
+  'tool.mcpVisualOpenLink': '打开页面',
+  'tool.mcpVisualUntitled': '未命名',
   'tool.stopped': '已停止',
   'tool.readFileContents': '读取文件内容',
   'tool.createFile': '创建文件',
