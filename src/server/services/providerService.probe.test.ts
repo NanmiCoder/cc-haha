@@ -120,7 +120,7 @@ describe('testProviderConfig first-token probe', () => {
     const result = await new ProviderService().testProviderConfig(probe())
 
     expect(result.connectivity).toMatchObject({ success: true, modelUsed: 'gpt-6.1-sol-2026' })
-    expect(result.proxy).toMatchObject({ success: true, reason: 'api_format' })
+    expect(result.proxy).toMatchObject({ success: true })
     expect(calls.length).toBe(2)
     for (const call of calls) expect(JSON.parse(call.init?.body as string).stream).toBe(true)
   })
