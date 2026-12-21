@@ -1339,7 +1339,9 @@ describe('sessionStore', () => {
       .mockReturnValueOnce(slow.promise)
       .mockReturnValueOnce(fast.promise)
 
+    deleteMock.mockResolvedValue({ ok: true })
     const first = useSessionStore.getState().fetchSessions()
+    await useSessionStore.getState().deleteSession('unrelated-session')
     const second = useSessionStore.getState().fetchSessions()
 
     fast.resolve({
@@ -1476,7 +1478,9 @@ describe('sessionStore', () => {
     }>()
     listMock.mockReturnValueOnce(slow.promise).mockReturnValueOnce(fast.promise)
 
+    deleteMock.mockResolvedValue({ ok: true })
     const first = useSessionStore.getState().fetchSessions()
+    await useSessionStore.getState().deleteSession('unrelated-session')
     const second = useSessionStore.getState().fetchSessions()
 
     fast.resolve({
@@ -1539,11 +1543,13 @@ describe('sessionStore', () => {
 
   it('sends lean at creation and retains the server profile after refresh', async () => {
     createMock.mockResolvedValue({ sessionId: 'lean-session' })
-    listMock.mockImplementation(() => new Promise(() => {}))
+    const initialRefresh = createDeferred<{ sessions: SessionListItem[]; total: number }>()
+    listMock.mockReturnValueOnce(initialRefresh.promise)
     await useSessionStore.getState().createSession('/workspace/repo', { agentProfile: 'lean' })
     expect(createMock).toHaveBeenCalledWith({ workDir: '/workspace/repo', agentProfile: 'lean' })
     const created = useSessionStore.getState().sessions.find(s => s.id === 'lean-session')!
     expect(created.agentProfile).toBe('lean')
+    initialRefresh.resolve({ sessions: [created], total: 1 })
     listMock.mockResolvedValue({ sessions: [created], total: 1 })
     await useSessionStore.getState().fetchSessions()
     expect(useSessionStore.getState().sessions[0]?.agentProfile).toBe('lean')
@@ -1957,5 +1963,93 @@ describe('sessionStore', () => {
       beforeModifiedAt: regular2.modifiedAt,
       beforeId: regular2.id,
     })
+  })
+
+  it('coalesces concurrent fetchSessions calls with matching project and pinSyncGeneration (#2235)', async () => {
+    const pending = createDeferred<{ sessions: SessionListItem[]; total: number }>()
+    listMock.mockReturnValueOnce(pending.promise)
+
+    const p1 = useSessionStore.getState().fetchSessions()
+    const p2 = useSessionStore.getState().fetchSessions()
+    const p3 = useSessionStore.getState().fetchSessions()
+    expect(p2).toBe(p1)
+    expect(p3).toBe(p1)
+    expect(listMock).toHaveBeenCalledTimes(1)
+
+    pending.resolve({ sessions: [makeSession('shared-1', '2026-12-21T00:00:00.000Z')], total: 1 })
+    await Promise.all([p1, p2, p3])
+    expect(useSessionStore.getState().sessions.map((s) => s.id)).toEqual(['shared-1'])
+
+    // Separate project scope runs independently.
+    const otherProject = createDeferred<{ sessions: SessionListItem[]; total: number }>()
+    const sidebar = createDeferred<{ sessions: SessionListItem[]; total: number }>()
+    listMock.mockReturnValueOnce(sidebar.promise).mockReturnValueOnce(otherProject.promise)
+    const s1 = useSessionStore.getState().fetchSessions()
+    const s2 = useSessionStore.getState().fetchSessions('/workspace/other')
+    expect(listMock).toHaveBeenCalledTimes(3)
+    sidebar.resolve({ sessions: [], total: 0 })
+    otherProject.resolve({ sessions: [], total: 0 })
+    await Promise.all([s1, s2])
+  })
+
+  it('runs at most one trailing refresh when mutations occur mid-flight (#2235)', async () => {
+    const first = createDeferred<{ sessions: SessionListItem[]; total: number }>()
+    const trailing = createDeferred<{ sessions: SessionListItem[]; total: number }>()
+    listMock
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(trailing.promise)
+    createMock
+      .mockResolvedValueOnce({ sessionId: 'created-1', workDir: '/workspace/project' })
+      .mockResolvedValueOnce({ sessionId: 'created-2', workDir: '/workspace/project' })
+    branchMock.mockResolvedValueOnce({
+      sessionId: 'branched-1',
+      title: 'Branched',
+      workDir: '/workspace/project',
+      messageCount: 1,
+    })
+
+    const initial = useSessionStore.getState().fetchSessions()
+    await useSessionStore.getState().createSession('/workspace/project')
+    await useSessionStore.getState().createSession('/workspace/project')
+    await useSessionStore.getState().branchSession('created-1', 'msg-1')
+    expect(listMock).toHaveBeenCalledTimes(1)
+
+    first.resolve({ sessions: [], total: 0 })
+    await vi.waitFor(() => expect(listMock).toHaveBeenCalledTimes(2))
+
+    trailing.resolve({ sessions: [makeSession('created-2', '2026-12-21T00:00:00.000Z')], total: 1 })
+    await initial
+    expect(listMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('tracks consecutive refresh failures and 409 error codes, resetting on success or server switch (#2235)', async () => {
+    const conflict = new ApiError(409, {
+      error: 'PROJECT_HISTORY_CHANGED',
+      message: 'Project history changed during loading; retry',
+    })
+    listMock
+      .mockRejectedValueOnce(conflict)
+      .mockRejectedValueOnce(conflict)
+      .mockResolvedValueOnce({ sessions: [], total: 0 })
+
+    await useSessionStore.getState().fetchSessions()
+    expect(useSessionStore.getState().consecutiveRefreshFailures).toBe(1)
+    expect(useSessionStore.getState().lastRefreshErrorCode).toBe('PROJECT_HISTORY_CHANGED')
+
+    await useSessionStore.getState().fetchSessions()
+    expect(useSessionStore.getState().consecutiveRefreshFailures).toBe(2)
+    expect(useSessionStore.getState().lastRefreshErrorCode).toBe('PROJECT_HISTORY_CHANGED')
+
+    await useSessionStore.getState().fetchSessions()
+    expect(useSessionStore.getState().consecutiveRefreshFailures).toBe(0)
+    expect(useSessionStore.getState().lastRefreshErrorCode).toBeNull()
+
+    listMock.mockRejectedValueOnce(conflict)
+    await useSessionStore.getState().fetchSessions()
+    expect(useSessionStore.getState().consecutiveRefreshFailures).toBe(1)
+
+    useSessionStore.getState().resetForServerSwitch()
+    expect(useSessionStore.getState().consecutiveRefreshFailures).toBe(0)
+    expect(useSessionStore.getState().lastRefreshErrorCode).toBeNull()
   })
 })

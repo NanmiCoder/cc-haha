@@ -40,7 +40,7 @@ import {
   isBuiltInAgent,
   parseAgentsFromJson,
 } from 'src/tools/AgentTool/loadAgentsDir.js'
-import type { Message, NormalizedUserMessage } from 'src/types/message.js'
+import type { Message, MessageOrigin, NormalizedUserMessage } from 'src/types/message.js'
 import type { QueuedCommand } from 'src/types/textInputTypes.js'
 import {
   dequeue,
@@ -724,6 +724,61 @@ export function joinPromptValues(values: PromptValue[]): PromptValue {
     return values.join('\n')
   }
   return values.flatMap(toBlocks)
+}
+
+export type BatchSegment = {
+  prompt: PromptValue
+  uuid?: string
+  isMeta?: boolean
+  isSynthetic?: boolean
+  origin?: MessageOrigin
+  commands: QueuedCommand[]
+}
+
+function originKey(origin: MessageOrigin | undefined): string {
+  if (origin === undefined) return 'null'
+  return JSON.stringify(origin, (_key, value) => {
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      return Object.keys(value)
+        .sort()
+        .reduce<Record<string, unknown>>((acc, key) => {
+          acc[key] = (value as Record<string, unknown>)[key]
+          return acc
+        }, {})
+    }
+    return value
+  })
+}
+
+/**
+ * Partition a batched slice of prompt commands into contiguous runs sharing
+ * `(Boolean(isSynthetic), origin)` so human prompts and synthetic host notices
+ * share a single LLM turn without fusing into one transcript record.
+ */
+export function partitionBatchSegments(batch: QueuedCommand[]): BatchSegment[] {
+  const segments: BatchSegment[] = []
+  for (const item of batch) {
+    const synthetic = Boolean(item.isSynthetic)
+    const key = `${synthetic}:${originKey(item.origin)}`
+    const prev = segments.at(-1)
+    if (prev && `${Boolean(prev.isSynthetic)}:${originKey(prev.origin)}` === key) {
+      prev.commands.push(item)
+    } else {
+      segments.push({
+        prompt: item.value,
+        uuid: item.uuid,
+        isMeta: item.isMeta,
+        ...(synthetic ? { isSynthetic: true } : {}),
+        origin: item.origin,
+        commands: [item],
+      })
+    }
+  }
+  for (const seg of segments) {
+    seg.prompt = joinPromptValues(seg.commands.map(c => c.value))
+    seg.uuid = seg.commands.findLast(c => c.uuid)?.uuid ?? seg.uuid
+  }
+  return segments
 }
 
 /**
@@ -2761,18 +2816,30 @@ function runHeadlessStreaming(
           // side effects or orphanedPermission state, so they process singly.
           // Prompt commands greedily collect followers with matching workload.
           const batch: QueuedCommand[] = [command]
+          let segments: BatchSegment[] = []
           if (!mail && command.mode === 'prompt') {
             while (canBatchWith(command, peek(isMainThread))) {
               batch.push(dequeue(isMainThread)!)
             }
-            if (batch.length > 1) {
+            segments = partitionBatchSegments(batch)
+            const primary = segments[0]!
+            if (primary.commands.length > 1) {
               command = {
                 ...command,
-                value: joinPromptValues(batch.map(c => c.value)),
-                uuid: batch.findLast(c => c.uuid)?.uuid ?? command.uuid,
+                value: primary.prompt,
+                uuid: primary.uuid,
               }
             }
           }
+          const extraPrompts = segments.length > 1
+            ? segments.slice(1).map(({ prompt, uuid, isMeta, isSynthetic, origin }) => ({
+                prompt,
+                uuid,
+                isMeta,
+                ...(isSynthetic ? { isSynthetic: true } : {}),
+                origin,
+              }))
+            : undefined
           const batchUuids = batch.map(c => c.uuid).filter(u => u !== undefined)
           // A host notice can batch with the user's next message; the turn is
           // still the user's when any batched command was typed by them.
@@ -2782,22 +2849,26 @@ function runHeadlessStreaming(
           // local slash commands that never reached the model.
           const cacheSafeParamsAtTurnStart = getLastCacheSafeParams()
 
-          // QueryEngine will emit a replay for command.uuid (the last uuid in
-          // the batch) via its messagesToAck path. Emit replays here for the
-          // rest so consumers that track per-uuid delivery (clank's
-          // asyncMessages footer, CCR) see an ack for every message they sent,
-          // not just the one that survived the merge.
-          if (options.replayUserMessages && batch.length > 1) {
-            for (const c of batch) {
-              if (c.uuid && c.uuid !== command.uuid) {
-                output.enqueue({
-                  type: 'user',
-                  message: { role: 'user', content: c.value },
-                  session_id: getSessionId(),
-                  parent_tool_use_id: null,
-                  uuid: c.uuid,
-                  isReplay: true,
-                } satisfies SDKUserMessageReplay)
+          // QueryEngine will emit a replay for each segment's surviving uuid
+          // via its messagesToAck path. Emit replays here only for commands
+          // absorbed inside a segment so consumers that track per-uuid delivery
+          // (clank's asyncMessages footer, CCR) see an ack for every message
+          // they sent without duplicating extraPrompts.
+          if (options.replayUserMessages && segments.length > 0) {
+            for (const seg of segments) {
+              if (seg.commands.length <= 1) continue
+              for (const c of seg.commands) {
+                if (c.uuid && c.uuid !== seg.uuid) {
+                  output.enqueue({
+                    type: 'user',
+                    message: { role: 'user', content: c.value },
+                    session_id: getSessionId(),
+                    parent_tool_use_id: null,
+                    uuid: c.uuid,
+                    isReplay: true,
+                    ...(c.isSynthetic ? { isSynthetic: true } : {}),
+                  } satisfies SDKUserMessageReplay)
+                }
               }
             }
           }
@@ -2950,9 +3021,11 @@ function runHeadlessStreaming(
               prompt: input,
               promptUuid: cmd.uuid,
               isMeta: cmd.isMeta,
+              ...(cmd.isSynthetic ? { isSynthetic: true } : {}),
               // Same derivation as handlePromptSubmit: a task notification that
               // starts its own turn is not the user's input.
               origin: cmd.origin ?? (cmd.mode === 'task-notification' ? ({ kind: 'task-notification' } as const) : undefined),
+              ...(extraPrompts ? { extraPrompts } : {}),
               cwd: cwd(),
               tools: allTools,
               verbose: options.verbose,
