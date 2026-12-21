@@ -123,12 +123,16 @@ This project is maintained in the author's spare time. Corporate or individual s
     </tr>
     <tr>
       <td align="center" valign="middle">
-        <a href="https://www.dynadot.com/zh/market?utm_source=github&amp;utm_medium=display&amp;utm_campaign=dm&amp;drefid=5638">
-          <img src="docs/images/sponsors/dynadot-logo.png" width="180" alt="Dynadot">
+        <a href="https://codeduo.ai/?utm_source=github&amp;utm_medium=sponsor&amp;utm_campaign=cc_haha_202612&amp;utm_content=readme">
+          <picture>
+            <source media="(prefers-color-scheme: dark)" srcset="docs/images/sponsors/codeduo-logo-white.png">
+            <source media="(prefers-color-scheme: light)" srcset="docs/images/sponsors/codeduo-logo-black.png">
+            <img src="docs/images/sponsors/codeduo-logo-black.png" width="180" alt="Code Duo">
+          </picture>
         </a>
       </td>
       <td valign="middle">
-        Dynadot is an ICANN-accredited domain registrar, ranks among the world's top five registrars by domains under management, and is a leading international domain marketplace. It offers quality domain-focused services, including domain registration, trading, management, business email, and website building. All users can access a variety of domain promotions and submit domain backorder requests for free. Visit the <a href="https://www.dynadot.com/zh/market?utm_source=github&amp;utm_medium=display&amp;utm_campaign=dm&amp;drefid=5638">Dynadot domain marketplace</a>, featuring a wide selection of domains, low commissions, installment payments, and no-reserve listings, to find your ideal domain.
+        Thanks to <a href="https://codeduo.ai/?utm_source=github&amp;utm_medium=sponsor&amp;utm_campaign=cc_haha_202612&amp;utm_content=readme">Code Duo</a> for sponsoring this project! Code Duo is an AI model access platform for developers and teams: one account gives you access to leading models including Claude, GPT, Gemini, Grok, DeepSeek, and Kimi, with one-click CC Switch import. Pricing starts as low as 12% of official rates, with per-project API keys, quota limits, and itemized usage and cost tracking for every call. Contact support to claim 5 trial credits and freely test model authenticity. Corporate invoicing is supported, and enterprise partnerships are welcome.
       </td>
     </tr>
     <tr>

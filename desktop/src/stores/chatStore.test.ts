@@ -212,6 +212,8 @@ import { runsForOwner, runsForSession, useWorkflowStore } from './workflowStore'
 import {
   mapHistoryMessagesToUiMessages,
   appendReplayedUserMessage,
+  mergeBackgroundAgentTaskRecords,
+  mergeReconstructedRunActivity,
   registerAgentRunSession,
   reconstructAgentNotifications,
   reconstructRunActivityFromTranscript,
@@ -7057,7 +7059,7 @@ describe('chatStore history mapping', () => {
       prewarm: false,
       applyRuntimeSelection: false,
     })
-    const reload = useChatStore.getState().reloadHistory(TEST_SESSION_ID)
+    const reload = useChatStore.getState().reloadHistory(TEST_SESSION_ID, { messages: [] })
     const onConnectionState = connectionStateHandlers.get(TEST_SESSION_ID)
     onConnectionState?.('connected')
     onConnectionState?.('reconnecting')
@@ -17540,9 +17542,122 @@ describe('chatStore activity state survival across reload paths', () => {
     // Activity previews are trimmed; the original large fields are not
     // preserved in the bounded projection.
     expect(session.backgroundAgentTasks?.task?.prompt?.length ?? 0).toBeLessThan(raw.length)
+    expect(session.backgroundAgentTasks?.task?.truncatedFields).toEqual({ prompt: true, result: true, summary: true })
     expect(session.agentTaskNotifications?.tool?.result?.length ?? 0).toBeLessThan(raw.length)
+    expect(session.agentTaskNotifications?.tool?.result?.endsWith('…')).toBe(true)
+    expect(session.agentTaskNotifications?.tool?.truncatedFields).toEqual({ result: true, summary: true })
     expect(task.result).toHaveLength(2_000_000)
     expect(permission.input.command).toHaveLength(2_000_000)
+  })
+
+  it('preserves 75 subagent reports untruncated in a single session and marks evicted notifications across 20 sessions (#2156)', () => {
+    const report = `${'# Report\n\n'}${'detail line\n'.repeat(105)}`
+    const singleNotifications = Object.fromEntries(Array.from({ length: 75 }, (_, index) => [
+      `tool-${index}`,
+      {
+        taskId: `task-${index}`,
+        toolUseId: `tool-${index}`,
+        status: 'completed' as const,
+        summary: `Task ${index} completed`,
+        result: report,
+      },
+    ]))
+    useChatStore.getState().applyBoundedUpdate(() => ({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({ agentTaskNotifications: singleNotifications }),
+      },
+    }))
+    const single = useChatStore.getState().sessions[TEST_SESSION_ID]!
+    expect(single.agentTaskNotificationsEvicted).toBeUndefined()
+    expect(single.agentTaskNotifications['tool-0']?.result).toBe(report)
+    expect(single.agentTaskNotifications['tool-0']?.truncatedFields).toBeUndefined()
+
+    const twentySessions = Object.fromEntries(Array.from({ length: 20 }, (_, sessionIndex) => {
+      const notifications = Object.fromEntries(Array.from({ length: 150 }, (_, index) => [
+        `tool-${index}`,
+        {
+          taskId: `task-${index}`,
+          toolUseId: `tool-${index}`,
+          status: 'completed' as const,
+          summary: `Task ${index} completed`,
+          result: report,
+          timestamp: new Date(index + 1).toISOString(),
+        },
+      ]))
+      return [`s-${sessionIndex}`, makeSession({ agentTaskNotifications: notifications })]
+    }))
+    useChatStore.getState().applyBoundedUpdate(() => ({ sessions: twentySessions }))
+    const crowded = useChatStore.getState().sessions['s-0']!
+    // terminalLimit = floor(4000 / (2 * 20)) = 100 -> 50 oldest evicted
+    expect(Object.keys(crowded.agentTaskNotifications)).toHaveLength(100)
+    expect(crowded.agentTaskNotificationsEvicted).toBe(true)
+    expect(crowded.agentTaskNotifications['tool-149']?.truncatedFields?.result).toBe(true)
+    expect(crowded.agentTaskNotifications['tool-149']?.result?.endsWith('…')).toBe(true)
+
+    useChatStore.getState().handleServerMessage('s-0', {
+      type: 'system_notification',
+      subtype: 'session_cleared',
+    })
+    const cleared = useChatStore.getState().sessions['s-0']!
+    expect(cleared.agentTaskNotifications).toEqual({})
+    expect(cleared.agentTaskNotificationsEvicted).toBe(false)
+  })
+
+  it('recovers untruncated notification text when merging restored history over a previously truncated in-memory copy (#2156)', () => {
+    const fullResult = 'Full untruncated markdown report recovered from disk.'
+    const merged = mergeReconstructedRunActivity(
+      {
+        agentTaskNotifications: {
+          'tool-1': {
+            taskId: 'task-1',
+            toolUseId: 'tool-1',
+            status: 'completed',
+            result: 'Full untruncated…',
+            truncatedFields: { result: true },
+          },
+        },
+        backgroundAgentTasks: {},
+      },
+      {
+        agentTaskNotifications: {
+          'tool-1': {
+            taskId: 'task-1',
+            toolUseId: 'tool-1',
+            status: 'completed',
+            result: fullResult,
+          },
+        },
+        backgroundAgentTasks: {},
+      },
+      { preferCurrent: true },
+    )
+    expect(merged.agentTaskNotifications['tool-1']?.result).toBe(fullResult)
+    expect(merged.agentTaskNotifications['tool-1']?.truncatedFields).toBeUndefined()
+
+    const preservedTask = mergeBackgroundAgentTaskRecords(
+      {
+        'task-1': {
+          taskId: 'task-1',
+          toolUseId: 'tool-1',
+          status: 'running',
+          prompt: 'trimmed prompt…',
+          truncatedFields: { prompt: true },
+          startedAt: 1,
+          updatedAt: 2,
+        },
+      },
+      {
+        'task-1': {
+          taskId: 'task-1',
+          toolUseId: 'tool-1',
+          status: 'running',
+          lastToolName: 'Read',
+          startedAt: 1,
+          updatedAt: 3,
+        },
+      },
+    )
+    expect(preservedTask['task-1']?.truncatedFields).toEqual({ prompt: true })
   })
 
   it('shares a terminal activity count budget across twenty sessions without dropping active lifecycles', () => {
@@ -17606,18 +17721,93 @@ describe('chatStore activity state survival across reload paths', () => {
     expect(useChatStore.getState().sessions[TEST_SESSION_ID]).toBeUndefined()
   })
 
-  it('aborts a superseded authoritative history reload', async () => {
+  it('coalesces concurrent unguarded best-effort history reloads at the same mutation epoch', async () => {
     let firstSignal: AbortSignal | undefined
-    vi.mocked(sessionsApi.getFullHistory).mockImplementationOnce((_id, options) => new Promise((_resolve, reject) => {
+    let resolveFirst!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory).mockReset()
+    vi.mocked(sessionsApi.getFullHistory).mockImplementationOnce((_id, options) => new Promise((resolve) => {
       firstSignal = options?.signal
-      firstSignal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')))
+      resolveFirst = resolve
     }))
     useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession() } })
     const first = useChatStore.getState().reloadHistory(TEST_SESSION_ID)
     const second = useChatStore.getState().reloadHistory(TEST_SESSION_ID)
-    expect(firstSignal?.aborted).toBe(true)
+    expect(firstSignal?.aborted).toBe(false)
+    expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(1)
+    resolveFirst({ messages: [] })
     await Promise.all([first, second])
     expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+  })
+
+  it('aborts a superseded reload when historyMutationEpoch advances or requireApplied is set', async () => {
+    let firstSignal: AbortSignal | undefined
+    vi.mocked(sessionsApi.getFullHistory).mockReset()
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockImplementationOnce((_id, options) => new Promise((_resolve, reject) => {
+        firstSignal = options?.signal
+        firstSignal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')))
+      }))
+      .mockResolvedValueOnce({ messages: [] })
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({ historyMutationEpoch: 0 }) } })
+    const first = useChatStore.getState().reloadHistory(TEST_SESSION_ID)
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({ historyMutationEpoch: 1 }) } })
+    const second = useChatStore.getState().reloadHistory(TEST_SESSION_ID)
+    expect(firstSignal?.aborted).toBe(true)
+    expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(2)
+    await Promise.all([first, second])
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+  })
+
+  it('joins an in-flight loadHistory from reloadHistory at the same lifecycle and mutation epoch', async () => {
+    let resolveLoad!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory).mockReset()
+    vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(new Promise((resolve) => {
+      resolveLoad = resolve
+    }))
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({ historyMutationEpoch: 2 }) } })
+    const load = useChatStore.getState().loadHistory(TEST_SESSION_ID)
+    const reload = useChatStore.getState().reloadHistory(TEST_SESSION_ID)
+    expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(1)
+    resolveLoad({ messages: [] })
+    await Promise.all([load, reload])
+    expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(1)
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+  })
+
+  it('queues a post-mutation reload instead of joining loadHistory when historyMutationEpoch changed', async () => {
+    let resolveLoad!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory).mockReset()
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockReturnValueOnce(new Promise((resolve) => {
+        resolveLoad = resolve
+      }))
+      .mockResolvedValueOnce({ messages: [] })
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({ historyMutationEpoch: 0 }) } })
+    const load = useChatStore.getState().loadHistory(TEST_SESSION_ID)
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({ historyMutationEpoch: 1 }) } })
+    const reload = useChatStore.getState().reloadHistory(TEST_SESSION_ID)
+    expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(1)
+    resolveLoad({ messages: [] })
+    await Promise.all([load, reload])
+    expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not join an in-flight unguarded reload when guard is supplied', async () => {
+    let firstSignal: AbortSignal | undefined
+    vi.mocked(sessionsApi.getFullHistory).mockReset()
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockImplementationOnce((_id, options) => new Promise((_resolve, reject) => {
+        firstSignal = options?.signal
+        firstSignal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')))
+      }))
+      .mockResolvedValueOnce({ messages: [] })
+    const session = makeSession({ chatState: 'idle', messages: [] })
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: session } })
+    const first = useChatStore.getState().reloadHistory(TEST_SESSION_ID)
+    const guarded = useChatStore.getState().reloadHistory(TEST_SESSION_ID, { messages: session.messages })
+    expect(firstSignal?.aborted).toBe(true)
+    await Promise.all([first, guarded])
+    expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(2)
   })
 
   it('applies a cold history response against the latest optimistic user turn', async () => {
@@ -17671,7 +17861,7 @@ describe('chatStore activity state survival across reload paths', () => {
     })
 
     const initialLoad = useChatStore.getState().loadHistory(TEST_SESSION_ID)
-    const reload = useChatStore.getState().reloadHistory(TEST_SESSION_ID)
+    const reload = useChatStore.getState().reloadHistory(TEST_SESSION_ID, { messages: [] })
     resolveInitial({
       messages: [{
         id: 'pending-cold-history',
@@ -17712,7 +17902,7 @@ describe('chatStore activity state survival across reload paths', () => {
     })
 
     const initialLoad = useChatStore.getState().loadHistory(TEST_SESSION_ID)
-    const reload = useChatStore.getState().reloadHistory(TEST_SESSION_ID)
+    const reload = useChatStore.getState().reloadHistory(TEST_SESSION_ID, { messages: [] })
     resolveInitial({
       messages: [
         {
@@ -17781,7 +17971,7 @@ describe('chatStore activity state survival across reload paths', () => {
     })
 
     const initialLoad = useChatStore.getState().loadHistory(TEST_SESSION_ID)
-    const reload = useChatStore.getState().reloadHistory(TEST_SESSION_ID)
+    const reload = useChatStore.getState().reloadHistory(TEST_SESSION_ID, { messages: [] })
     resolveInitial({
       messages: [{
         id: 'pending-cold-todo',

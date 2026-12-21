@@ -409,6 +409,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
   const activeProviderId = useProviderStore((state) => state.activeId)
   const antigravity = useProviderStore((state) => state.antigravity)
   const antigravityEnabled = useProviderStore((state) => state.antigravityEnabled)
+  const hasLoadedProviders = useProviderStore((state) => state.hasLoadedProviders)
   const discoverAntigravity = useProviderStore((state) => state.discoverAntigravity)
   // The draft follows the default from Settings until a mode is picked in this
   // draft. It stays mounted while Settings is open, so a copy taken at mount
@@ -417,12 +418,18 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
   const lastPluginReloadSummary = usePluginStore((state) => state.lastReloadSummary)
   const draftRuntimeSelection = useSessionRuntimeStore((state) => state.selections[DRAFT_RUNTIME_SELECTION_KEY])
   const antigravityAvailable = Boolean(antigravity && antigravity.status !== 'not_installed' && antigravityEnabled)
+  // Before the initial provider list resolves, `antigravity` is still undefined.
+  // Keep a persisted Antigravity engine/draft intact instead of demoting to
+  // `cc-haha` and clearing `__draft__` during cold start.
+  const antigravityPending = !hasLoadedProviders && antigravity === undefined && antigravityEnabled
   const [selectedEngine, setSelectedEngine] = useState<ComposerEngine>(() =>
-    draftRuntimeSelection?.providerId === ANTIGRAVITY_ACP_PROVIDER_ID
-      ? 'antigravity'
+    draftRuntimeSelection
+      ? draftRuntimeSelection.providerId === ANTIGRAVITY_ACP_PROVIDER_ID
+        ? 'antigravity'
+        : 'cc-haha'
       : readLastComposerEngine(),
   )
-  const engine: ComposerEngine = antigravityAvailable ? selectedEngine : 'cc-haha'
+  const engine: ComposerEngine = (antigravityAvailable || antigravityPending) ? selectedEngine : 'cc-haha'
   const isAntigravity = engine === 'antigravity'
   const draftPermissionMode = pickedPermissionMode ?? defaultPermissionMode
   const lastStandardSelectionRef = useRef<RuntimeSelection | null>(
@@ -436,6 +443,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
     }
   }, [draftRuntimeSelection])
   useEffect(() => {
+    if (antigravityPending) return
     const runtimeStore = useSessionRuntimeStore.getState()
     const current = runtimeStore.selections[DRAFT_RUNTIME_SELECTION_KEY]
     if (isAntigravity) {
@@ -470,7 +478,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
         runtimeStore.clearSelection(DRAFT_RUNTIME_SELECTION_KEY)
       }
     }
-  }, [antigravity, discoverAntigravity, isAntigravity, selectedAgentProfile])
+  }, [antigravity, antigravityPending, discoverAntigravity, isAntigravity, selectedAgentProfile])
   const referenceProviderId = mentionProviderId(draftRuntimeSelection)
   const referenceContext = `${workDir}\0${referenceProviderId ?? ''}\0${agentProfile}`
   const referenceCurrent = referenceState?.context === referenceContext ? referenceState : null

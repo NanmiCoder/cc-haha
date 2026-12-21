@@ -18,7 +18,6 @@ import {
   resolveModelCosts,
   usageRecordKey,
   type PricedTokens,
-  type UsageIncrement,
   type UsageLedger,
 } from './usageAccounting.js'
 import { jsonParse } from './slowOperations.js'
@@ -275,6 +274,34 @@ async function processSessionFiles(
     : undefined
   // Track parent sessions that already recorded a shot count (dedup across subagents)
   const sessionsWithShotCount = new Set<string>()
+  // Deduplicate billable usage records across ALL transcripts in this scan, not just within a
+  // single file. Forked subagents such as `agent-acompact-*.jsonl` copy the parent's full
+  // message history with identical (message.id, requestId) pairs; keeping one shared ledger
+  // ensures each API reply is counted once at its per-field maximum regardless of how many
+  // transcripts contain it, matching the local SQLite activity index.
+  const usageLedger: UsageLedger = new Map()
+  const keyedUsageRecords = new Map<
+    string,
+    {
+      date: string
+      model: string
+      speed: string | undefined
+      tokens: Required<PricedTokens>
+    }
+  >()
+  const unkeyedModelBuckets = new Map<
+    string,
+    {
+      date: string
+      model: string
+      inputTokens: number
+      outputTokens: number
+      cacheReadInputTokens: number
+      cacheCreationInputTokens: number
+      webSearchRequests: number
+      costUSD: number
+    }
+  >()
 
   const getDailyActivity = (date: string): DailyActivity => {
     let activity = dailyActivityMap.get(date)
@@ -474,28 +501,6 @@ async function processSessionFiles(
         hourCounts.set(hour, (hourCounts.get(hour) || 0) + 1)
       }
 
-      // One assistant reply is written as one JSONL line per content block, each carrying a usage
-      // object that may be zero/partial until the last line. Each field is counted at the largest
-      // value any line reported, billing only the excess. Scoped per transcript, matching how the
-      // local index reducer keys its own deduplication, so both paths produce identical totals.
-      const usageLedger: UsageLedger = new Map()
-      const claimUsage = (
-        message: TranscriptMessage,
-        tokens: PricedTokens,
-        suffix = '',
-      ): UsageIncrement | null => {
-        const record = message as unknown as Record<string, unknown>
-        const identity = {
-          version: record.version,
-          sessionId: record.sessionId,
-          requestId: record.requestId,
-          messageId: (message.message as { id?: unknown } | undefined)?.id,
-          forkedFrom: record.forkedFrom,
-        }
-        if (!isBillableUsageRecord(identity)) return null
-        return claimUsageIncrement(usageLedger, usageRecordKey(identity, suffix), tokens)
-      }
-
       // Process messages for tool usage and model stats
       for (const message of mainMessages) {
         const messageDateKey = getMessageDateKey(message)
@@ -548,69 +553,184 @@ async function processSessionFiles(
               continue
             }
 
+            const record = message as unknown as Record<string, unknown>
+            const identity = {
+              version: record.version,
+              sessionId: record.sessionId,
+              requestId: record.requestId,
+              messageId: (message.message as { id?: unknown } | undefined)?.id,
+              forkedFrom: record.forkedFrom,
+            }
+            if (!isBillableUsageRecord(identity)) {
+              continue
+            }
+
             const webSearchRequests =
               (usage as UsageLike).server_tool_use?.web_search_requests || 0
-            const increment = claimUsage(message, {
+            const tokens: PricedTokens = {
               inputTokens: usage.input_tokens || 0,
               outputTokens: usage.output_tokens || 0,
               cacheReadInputTokens: usage.cache_read_input_tokens || 0,
               cacheCreationInputTokens: cacheCreationTokens(usage),
               webSearchRequests,
-            })
-            if (!increment || (increment.isEmpty && increment.previous)) {
-              continue
             }
-
-            if (!modelUsageAgg[model]) {
-              modelUsageAgg[model] = {
-                inputTokens: 0,
-                outputTokens: 0,
-                cacheReadInputTokens: 0,
-                cacheCreationInputTokens: 0,
-                webSearchRequests: 0,
-                costUSD: 0,
-                contextWindow: 0,
-                maxOutputTokens: 0,
-              }
-            }
-
-            const { delta, total, previous } = increment
-            modelUsageAgg[model]!.inputTokens += delta.inputTokens
-            modelUsageAgg[model]!.outputTokens += delta.outputTokens
-            modelUsageAgg[model]!.cacheReadInputTokens +=
-              delta.cacheReadInputTokens
-            modelUsageAgg[model]!.cacheCreationInputTokens +=
-              delta.cacheCreationInputTokens
-            modelUsageAgg[model]!.webSearchRequests += delta.webSearchRequests
-
-            // A model with no published rates (every third-party provider) contributes tokens but
-            // no dollars — a null must never be folded in as a zero. Priced on the reply's running
-            // total and billed as the difference, so a prompt-length tier is decided by the whole
-            // prompt rather than by whichever fragment arrived last.
             const speed = (usage as UsageLike).speed
-            const totalCost = estimateCostUSD(model, total, speed)
-            if (totalCost !== null) {
-              const previousCost = previous
-                ? estimateCostUSD(model, previous, speed)
-                : 0
-              modelUsageAgg[model]!.costUSD += totalCost - (previousCost ?? 0)
-            }
+            const key = usageRecordKey(identity)
+            const increment = claimUsageIncrement(usageLedger, key, tokens)
 
-            // Track daily tokens per model
-            const totalTokens =
-              delta.inputTokens +
-              delta.outputTokens +
-              delta.cacheReadInputTokens +
-              delta.cacheCreationInputTokens
-            if (totalTokens > 0) {
-              const tokenDateKey = messageDateKey
-              const dayTokens = dailyModelTokensMap.get(tokenDateKey) || {}
-              dayTokens[model] = (dayTokens[model] || 0) + totalTokens
-              dailyModelTokensMap.set(tokenDateKey, dayTokens)
+            if (key !== null) {
+              const existing = keyedUsageRecords.get(key)
+              if (!existing) {
+                keyedUsageRecords.set(key, {
+                  date: messageDateKey,
+                  model,
+                  speed,
+                  tokens: increment.total,
+                })
+              } else {
+                existing.tokens = increment.total
+                if (messageDateKey < existing.date) existing.date = messageDateKey
+                if (model < existing.model) existing.model = model
+                if (speed && (!existing.speed || speed > existing.speed)) {
+                  existing.speed = speed
+                }
+              }
+            } else {
+              const bucketKey = `${messageDateKey}\0${model}`
+              let bucket = unkeyedModelBuckets.get(bucketKey)
+              if (!bucket) {
+                bucket = {
+                  date: messageDateKey,
+                  model,
+                  inputTokens: 0,
+                  outputTokens: 0,
+                  cacheReadInputTokens: 0,
+                  cacheCreationInputTokens: 0,
+                  webSearchRequests: 0,
+                  costUSD: 0,
+                }
+                unkeyedModelBuckets.set(bucketKey, bucket)
+              }
+              bucket.inputTokens += increment.delta.inputTokens
+              bucket.outputTokens += increment.delta.outputTokens
+              bucket.cacheReadInputTokens += increment.delta.cacheReadInputTokens
+              bucket.cacheCreationInputTokens += increment.delta.cacheCreationInputTokens
+              bucket.webSearchRequests += increment.delta.webSearchRequests
+              const recordCost = estimateCostUSD(model, increment.total, speed)
+              if (recordCost !== null) {
+                bucket.costUSD += recordCost
+              }
             }
           }
         }
       }
+    }
+  }
+
+  // Finalize deduplicated keyed records and unkeyed buckets in deterministic (date, model) order
+  // so direct scan and the local SQLite activity index produce identical totals and dollars.
+  const dailyModelBuckets = new Map<
+    string,
+    {
+      date: string
+      model: string
+      inputTokens: number
+      outputTokens: number
+      cacheReadInputTokens: number
+      cacheCreationInputTokens: number
+      webSearchRequests: number
+      costUSD: number
+    }
+  >()
+  const getDailyModelBucket = (date: string, model: string) => {
+    const bucketKey = `${date}\0${model}`
+    let bucket = dailyModelBuckets.get(bucketKey)
+    if (!bucket) {
+      bucket = {
+        date,
+        model,
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheReadInputTokens: 0,
+        cacheCreationInputTokens: 0,
+        webSearchRequests: 0,
+        costUSD: 0,
+      }
+      dailyModelBuckets.set(bucketKey, bucket)
+    }
+    return bucket
+  }
+
+  const sortedKeyedEntries = Array.from(keyedUsageRecords.entries()).sort(
+    ([leftKey], [rightKey]) => (leftKey < rightKey ? -1 : leftKey > rightKey ? 1 : 0),
+  )
+  for (const [, entry] of sortedKeyedEntries) {
+    const bucket = getDailyModelBucket(entry.date, entry.model)
+    bucket.inputTokens += entry.tokens.inputTokens
+    bucket.outputTokens += entry.tokens.outputTokens
+    bucket.cacheReadInputTokens += entry.tokens.cacheReadInputTokens
+    bucket.cacheCreationInputTokens += entry.tokens.cacheCreationInputTokens
+    bucket.webSearchRequests += entry.tokens.webSearchRequests
+    // A model with no published rates (every third-party provider) contributes tokens but
+    // no dollars — a null must never be folded in as a zero.
+    const totalCost = estimateCostUSD(entry.model, entry.tokens, entry.speed)
+    if (totalCost !== null) {
+      bucket.costUSD += totalCost
+    }
+  }
+
+  for (const entry of unkeyedModelBuckets.values()) {
+    const bucket = getDailyModelBucket(entry.date, entry.model)
+    bucket.inputTokens += entry.inputTokens
+    bucket.outputTokens += entry.outputTokens
+    bucket.cacheReadInputTokens += entry.cacheReadInputTokens
+    bucket.cacheCreationInputTokens += entry.cacheCreationInputTokens
+    bucket.webSearchRequests += entry.webSearchRequests
+    bucket.costUSD += entry.costUSD
+  }
+
+  const sortedDailyModelBuckets = Array.from(dailyModelBuckets.values()).sort(
+    (left, right) =>
+      left.date < right.date
+        ? -1
+        : left.date > right.date
+          ? 1
+          : left.model < right.model
+            ? -1
+            : left.model > right.model
+              ? 1
+              : 0,
+  )
+  for (const bucket of sortedDailyModelBuckets) {
+    if (!modelUsageAgg[bucket.model]) {
+      modelUsageAgg[bucket.model] = {
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheReadInputTokens: 0,
+        cacheCreationInputTokens: 0,
+        webSearchRequests: 0,
+        costUSD: 0,
+        contextWindow: 0,
+        maxOutputTokens: 0,
+      }
+    }
+    modelUsageAgg[bucket.model]!.inputTokens += bucket.inputTokens
+    modelUsageAgg[bucket.model]!.outputTokens += bucket.outputTokens
+    modelUsageAgg[bucket.model]!.cacheReadInputTokens += bucket.cacheReadInputTokens
+    modelUsageAgg[bucket.model]!.cacheCreationInputTokens += bucket.cacheCreationInputTokens
+    modelUsageAgg[bucket.model]!.webSearchRequests += bucket.webSearchRequests
+    modelUsageAgg[bucket.model]!.costUSD += bucket.costUSD
+
+    // Track daily tokens per model
+    const totalTokens =
+      bucket.inputTokens +
+      bucket.outputTokens +
+      bucket.cacheReadInputTokens +
+      bucket.cacheCreationInputTokens
+    if (totalTokens > 0) {
+      const dayTokens = dailyModelTokensMap.get(bucket.date) || {}
+      dayTokens[bucket.model] = (dayTokens[bucket.model] || 0) + totalTokens
+      dailyModelTokensMap.set(bucket.date, dayTokens)
     }
   }
 

@@ -37,10 +37,10 @@ export function TokenDayCard({ day, locale, onClose, style }: Props) {
       role="group"
       aria-labelledby={headingId}
       data-testid="stream-day-card"
-      className="dropdown-glass popover-motion absolute top-2 z-[var(--z-raised)] rounded-[var(--radius-xl)] p-4"
+      className="dropdown-glass popover-motion absolute top-2 z-[var(--z-raised)] max-w-full overflow-hidden rounded-[var(--radius-xl)] p-4"
       style={style}
     >
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex min-w-0 items-center justify-between gap-2">
         <div id={headingId} className="min-w-0 truncate text-[13px] font-medium text-[var(--color-text-primary)]">
           {formatDayHeading(day.date, locale)}
         </div>
@@ -69,11 +69,11 @@ export function TokenDayCard({ day, locale, onClose, style }: Props) {
           style={{ left: `${Math.min(day.average / day.peak, 1) * 100}%` }}
         />
       </div>
-      <div className="mt-1.5 flex items-center justify-between gap-2 font-mono text-[11px] tabular-nums text-[var(--color-text-tertiary)]">
-        <span>
+      <div className="mt-1.5 flex min-w-0 items-center justify-between gap-2 font-mono text-[11px] tabular-nums text-[var(--color-text-tertiary)]">
+        <span className="min-w-0 truncate">
           {t('settings.activity.day.rankOfPeak', { rank: day.rank, percent: formatShare(day.total, day.peak, locale) })}
         </span>
-        <span className="text-[var(--color-brand)]">
+        <span className="shrink-0 whitespace-nowrap text-[var(--color-brand)]">
           {t('settings.activity.day.average', { amount: formatTokenAmount(day.average, locale).text })}
         </span>
       </div>
@@ -87,15 +87,15 @@ export function TokenDayCard({ day, locale, onClose, style }: Props) {
           />
         ))}
       </div>
-      <ul className="mt-2.5 grid gap-1.5">
+      <ul className="mt-2.5 grid grid-cols-[minmax(0,1fr)] gap-1.5">
         {day.models.map((model) => (
-          <li key={model.id} className="flex items-center gap-2 text-xs leading-4">
+          <li key={model.id} className="flex min-w-0 items-center gap-2 text-xs leading-4">
             <span aria-hidden="true" className="h-2 w-2 shrink-0 rounded-full" style={{ background: seriesColor(model.series) }} />
             <span className="min-w-0 flex-1 truncate text-[var(--color-text-secondary)]">
               {model.foldedCount ? t('settings.activity.moreModels', { count: model.foldedCount }) : model.label}
             </span>
-            <span className="font-medium tabular-nums text-[var(--color-text-primary)]">{formatTokenAmount(model.tokens, locale).text}</span>
-            <span className="w-9 text-right font-mono text-[11px] text-[var(--color-text-tertiary)]">{formatShare(model.tokens, day.total, locale)}</span>
+            <span className="shrink-0 whitespace-nowrap font-medium tabular-nums text-[var(--color-text-primary)]">{formatTokenAmount(model.tokens, locale).text}</span>
+            <span className="min-w-9 shrink-0 whitespace-nowrap text-right font-mono text-[11px] tabular-nums text-[var(--color-text-tertiary)]">{formatShare(model.tokens, day.total, locale)}</span>
           </li>
         ))}
       </ul>
@@ -104,7 +104,7 @@ export function TokenDayCard({ day, locale, onClose, style }: Props) {
         {stats.map((stat) => (
           <div key={stat.label} className="min-w-0">
             <dt className="truncate text-[11px] text-[var(--color-text-tertiary)]">{stat.label}</dt>
-            <dd className="m-0 mt-0.5 text-[15px] font-medium tabular-nums text-[var(--color-text-primary)]">{count.format(stat.value)}</dd>
+            <dd className="m-0 mt-0.5 truncate text-[15px] font-medium tabular-nums text-[var(--color-text-primary)]">{count.format(stat.value)}</dd>
           </div>
         ))}
       </dl>

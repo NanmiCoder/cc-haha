@@ -8,6 +8,7 @@ import { execFileSync } from 'node:child_process'
 import * as path from 'node:path'
 import * as os from 'node:os'
 import { SessionService, sessionService } from '../services/sessionService.js'
+import { sameResolvedPath } from '../api/sessions.js'
 import { DesktopUiPreferencesService } from '../services/desktopUiPreferencesService.js'
 import {
   createRepositoryBranch,
@@ -5641,6 +5642,81 @@ describe('Sessions API', () => {
       } else {
         process.env.CC_HAHA_GIT_INFO_TIMEOUT_MS = oldTimeout
       }
+    }
+  })
+
+  it('GET /api/sessions/:id/git-info passes GIT_OPTIONAL_LOCKS=0 and -c core.fsmonitor=false to all git commands and coalesces concurrent requests (#2198)', async () => {
+    const workDir = await createCleanGitRepo(tmpDir)
+    const resolvedWorkDir = await fs.realpath(workDir)
+    const { sessionId } = await sessionService.createSession(workDir)
+    const realSpawn = Bun.spawn
+    const recorded: Array<{ cmd: string[]; optionalLocks: string | undefined }> = []
+    let releaseWave!: () => void
+    const waveGate = new Promise<void>(resolve => { releaseWave = resolve })
+    let holdWave = true
+    const timer = setTimeout(() => releaseWave(), 60)
+
+    const spawnSpy = spyOn(Bun, 'spawn').mockImplementation(((cmd: string[], opts?: Parameters<typeof Bun.spawn>[1]) => {
+      if (Array.isArray(cmd) && cmd[0] === 'git' && opts && typeof opts === 'object' && 'cwd' in opts && opts.cwd === resolvedWorkDir) {
+        const env = (opts as { env?: Record<string, string | undefined> }).env
+        recorded.push({ cmd: [...cmd], optionalLocks: env?.GIT_OPTIONAL_LOCKS })
+        if (holdWave) {
+          const proc = realSpawn(cmd, opts as never)
+          const outputPromise = new Response(proc.stdout as ReadableStream<Uint8Array>).arrayBuffer()
+          const delayedStdout = new ReadableStream<Uint8Array>({
+            async start(controller) {
+              const bytes = new Uint8Array(await outputPromise)
+              await waveGate
+              controller.enqueue(bytes)
+              controller.close()
+            },
+          })
+          return {
+            stdout: delayedStdout,
+            exited: Promise.all([waveGate, proc.exited]).then(([, code]) => code),
+            kill: (...args: unknown[]) => (proc.kill as (...a: unknown[]) => void)(...args),
+          } as unknown as ReturnType<typeof Bun.spawn>
+        }
+      }
+      return realSpawn(cmd as never, opts as never)
+    }) as typeof Bun.spawn)
+
+    try {
+      const [res1, res2] = await Promise.all([
+        fetch(`${baseUrl}/api/sessions/${sessionId}/git-info`),
+        fetch(`${baseUrl}/api/sessions/${sessionId}/git-info`),
+      ])
+      expect(res1.status).toBe(200)
+      expect(res2.status).toBe(200)
+      const [body1, body2] = await Promise.all([
+        res1.json() as Promise<{ branch: string | null; changedFiles: number }>,
+        res2.json() as Promise<{ branch: string | null; changedFiles: number }>,
+      ])
+      expect(body1.branch).toBe('main')
+      expect(body2.branch).toBe('main')
+      expect(body1.changedFiles).toBe(0)
+      expect(body2.changedFiles).toBe(0)
+
+      expect(recorded).toHaveLength(3)
+      for (const entry of recorded) {
+        expect(entry.optionalLocks).toBe('0')
+        expect(entry.cmd.slice(0, 3)).toEqual(['git', '-c', 'core.fsmonitor=false'])
+      }
+      expect(recorded.map(entry => entry.cmd.slice(3).join(' ')).sort()).toEqual([
+        'branch --show-current',
+        'remote get-url origin',
+        'status --porcelain',
+      ])
+
+      // In-flight entry must be cleared in finally so a subsequent request refreshes from git.
+      holdWave = false
+      const res3 = await fetch(`${baseUrl}/api/sessions/${sessionId}/git-info`)
+      expect(res3.status).toBe(200)
+      expect(recorded).toHaveLength(6)
+    } finally {
+      clearTimeout(timer)
+      releaseWave()
+      spawnSpy.mockRestore()
     }
   })
 
@@ -11348,4 +11424,25 @@ describe('Sessions API', () => {
     expect((await sessionService.getSessionMessages(sessionId)).map(message => message.id)).toEqual(beforeMessages.slice(0, secondIndex).map(message => message.id))
   })
 
+})
+
+describe('sameResolvedPath', () => {
+  it('compares Windows drive and UNC paths case-insensitively across separator styles', () => {
+    expect(sameResolvedPath('D:\\work\\demo', 'd:/work/demo', 'linux')).toBe(true)
+    expect(sameResolvedPath('D:\\work\\demo\\', 'd:/work/demo', 'darwin')).toBe(true)
+    expect(sameResolvedPath('D:\\', 'd:/', 'linux')).toBe(true)
+    expect(sameResolvedPath('D:', 'd:/', 'linux')).toBe(true)
+    expect(sameResolvedPath('\\\\SERVER\\Share\\Repo\\', '//server/share/repo', 'linux')).toBe(true)
+    expect(sameResolvedPath('D:\\work\\demo\\sub', 'd:/work/demo', 'linux')).toBe(false)
+    expect(sameResolvedPath('D:\\work\\demo-wt', 'd:/work/demo', 'linux')).toBe(false)
+    expect(sameResolvedPath('foo/Bar', 'foo/bar', 'win32')).toBe(true)
+  })
+
+  it('keeps POSIX paths case-sensitive and rejects missing paths', () => {
+    expect(sameResolvedPath('/Users/A/repo', '/users/a/repo', 'darwin')).toBe(false)
+    expect(sameResolvedPath('/Users/A/repo', '/users/a/repo', 'linux')).toBe(false)
+    expect(sameResolvedPath('/Users/A/repo/', '/Users/A/repo', 'linux')).toBe(true)
+    expect(sameResolvedPath(null, 'd:/work/demo', 'linux')).toBe(false)
+    expect(sameResolvedPath('d:/work/demo', undefined, 'linux')).toBe(false)
+  })
 })

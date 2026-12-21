@@ -32,6 +32,7 @@ import { ElectronServerRuntime } from './services/serverRuntime'
 import {
   ServerProfileManager,
   configureMainRendererCsp,
+  getLocalSwitchConfirmation,
 } from './services/serverProfiles'
 import {
   readLocalProvidersForSync,
@@ -438,20 +439,9 @@ async function handleSwitchServerProfile(options: ServerSwitchOptions): Promise<
       publicState === 'online' ||
       publicState === 'reconnecting' ||
       Boolean(hostTunnelStatus?.running || hostTunnelStatus?.starting)
-    const preview = await getServerRuntime()
-      .getMigrationPreview()
-      .catch(() => ({ activeTasks: 0, externalProcesses: 0 }))
-    const activeTasks = preview.activeTasks
-
-    if (policy === 'auto' && (publicAccessActive || activeTasks > 0)) {
-      return {
-        status: 'confirm_local_busy',
-        busy: {
-          localRunning: true,
-          activeTasks,
-          publicAccessActive,
-        },
-      }
+    if (policy === 'auto') {
+      const busy = await getLocalSwitchConfirmation(publicAccessActive, () => getServerRuntime().getMigrationPreview())
+      if (busy) return { status: 'confirm_local_busy', busy }
     }
 
     await publicAccessManager?.stop().catch(() => {})
@@ -459,7 +449,7 @@ async function handleSwitchServerProfile(options: ServerSwitchOptions): Promise<
     await serverRuntime?.stopAllAndWait()
   }
 
-  manager.setActiveProfileId(targetId)
+  if (manager.getActiveProfileId() !== targetId) manager.setActiveProfileId(targetId)
   const state = manager.getState(isLocalSidecarRunning())
   broadcastServerProfileChanged()
 
@@ -1111,7 +1101,8 @@ function registerIpcHandlers() {
       payload as ServerProfileSaveInput,
       isLocalSidecarRunning(),
     )
-    broadcastServerProfileChanged()
+    // The saving renderer applies active edits together with its connection.
+    if (result.profile.id !== result.state.activeProfileId) broadcastServerProfileChanged()
     return result
   })
   registerHandler(ELECTRON_IPC_CHANNELS.serverProfilesDelete, async (_event, payload) => {

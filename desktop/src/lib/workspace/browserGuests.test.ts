@@ -73,6 +73,100 @@ describe('workspace browser guests', () => {
     expect(register).toHaveBeenCalledTimes(1)
   })
 
+  it('reuses an in-flight guest across synchronous ensure calls before its attach microtask runs', async () => {
+    registry.setWorkspaceBrowserGuestLayer(layer)
+    const firstRegister = vi.fn(async (_id: number) => {})
+    const secondRegister = vi.fn(async (_id: number) => {})
+
+    // Second caller (e.g. newly mounted WorkspaceBrowserTab effect) arrives
+    // before `waitForLayer().then(...)` appends the first slot to `layer`.
+    const first = registry.ensureWorkspaceBrowserGuest('tab-a', firstRegister)
+    const second = registry.ensureWorkspaceBrowserGuest('tab-a', secondRegister)
+    expect(second).toBe(first)
+
+    await settle()
+    expect(webviews()).toHaveLength(1)
+
+    const id = attach(webviews()[0]!)
+    await expect(Promise.all([first, second])).resolves.toEqual([undefined, undefined])
+    expect(firstRegister).toHaveBeenCalledTimes(1)
+    expect(firstRegister).toHaveBeenCalledWith(id)
+    expect(secondRegister).not.toHaveBeenCalled()
+    expect(registry.isWorkspaceBrowserGuestRegistered('tab-a')).toBe(true)
+  })
+
+  it('reuses an in-flight guest across concurrent ensure calls before the layer mounts', async () => {
+    const firstRegister = vi.fn(async (_id: number) => {})
+    const secondRegister = vi.fn(async (_id: number) => {})
+
+    const first = registry.ensureWorkspaceBrowserGuest('tab-a', firstRegister)
+    const second = registry.ensureWorkspaceBrowserGuest('tab-a', secondRegister)
+    expect(second).toBe(first)
+
+    await settle()
+    expect(webviews()).toHaveLength(0)
+
+    registry.setWorkspaceBrowserGuestLayer(layer)
+    await settle()
+    expect(webviews()).toHaveLength(1)
+
+    const id = attach(webviews()[0]!)
+    await expect(Promise.all([first, second])).resolves.toEqual([undefined, undefined])
+    expect(firstRegister).toHaveBeenCalledTimes(1)
+    expect(firstRegister).toHaveBeenCalledWith(id)
+    expect(secondRegister).not.toHaveBeenCalled()
+    expect(registry.isWorkspaceBrowserGuestRegistered('tab-a')).toBe(true)
+  })
+
+  it('rejects a pending guest if explicitly disposed before it mounts', async () => {
+    registry.setWorkspaceBrowserGuestLayer(layer)
+    const register = vi.fn(async (_id: number) => {})
+    const ready = registry.ensureWorkspaceBrowserGuest('tab-a', register)
+
+    registry.disposeWorkspaceBrowserGuest('tab-a')
+
+    await expect(ready).rejects.toThrow('Browser page was closed before it attached')
+    expect(webviews()).toHaveLength(0)
+    expect(register).not.toHaveBeenCalled()
+  })
+
+  it('rejects a late dom-ready if the guest was disposed after mounting', async () => {
+    registry.setWorkspaceBrowserGuestLayer(layer)
+    const register = vi.fn(async (_id: number) => {})
+    const ready = registry.ensureWorkspaceBrowserGuest('tab-a', register)
+    await settle()
+    const [webview] = webviews()
+    expect(webview).toBeDefined()
+
+    registry.disposeWorkspaceBrowserGuest('tab-a')
+    attach(webview!)
+
+    await expect(ready).rejects.toThrow('Browser page was closed before it attached')
+    expect(register).not.toHaveBeenCalled()
+  })
+
+  it('attaches a queued guest to the replacement layer if the layer swaps before its attach microtask runs', async () => {
+    registry.setWorkspaceBrowserGuestLayer(layer)
+    const register = vi.fn(async (_id: number) => {})
+    const ready = registry.ensureWorkspaceBrowserGuest('tab-a', register)
+
+    layer.remove()
+    const next = document.createElement('div')
+    document.body.appendChild(next)
+    registry.setWorkspaceBrowserGuestLayer(next)
+
+    await settle()
+    expect(layer.querySelectorAll('webview')).toHaveLength(0)
+    const rebuilt = Array.from(next.querySelectorAll<HTMLElement>('webview'))
+    expect(rebuilt).toHaveLength(1)
+
+    const id = attach(rebuilt[0]!)
+    await ready
+    expect(register).toHaveBeenCalledTimes(1)
+    expect(register).toHaveBeenCalledWith(id)
+    expect(registry.isWorkspaceBrowserGuestRegistered('tab-a')).toBe(true)
+  })
+
   it('reads the guest id only once the page is ready, and only the first time', async () => {
     registry.setWorkspaceBrowserGuestLayer(layer)
     const register = vi.fn(async (_id: number) => {})
@@ -250,6 +344,34 @@ describe('workspace browser guests', () => {
     expect(rebuilt).not.toBe(old)
     attach(rebuilt as HTMLElement)
     await again
+    expect(registry.isWorkspaceBrowserGuestRegistered('tab-a')).toBe(true)
+  })
+
+  it('rebuilds a page detached with an old layer even if dom-ready had not fired yet', async () => {
+    vi.useFakeTimers()
+    registry.setWorkspaceBrowserGuestLayer(layer)
+    const first = registry.ensureWorkspaceBrowserGuest('tab-a', async () => {})
+    first.catch(() => {})
+    await settle()
+    const stale = webviews()[0]!
+    expect(stale.isConnected).toBe(true)
+
+    layer.remove()
+    const next = document.createElement('div')
+    document.body.appendChild(next)
+    registry.setWorkspaceBrowserGuestLayer(next)
+
+    const register = vi.fn(async (_id: number) => {})
+    const rebuiltPromise = registry.ensureWorkspaceBrowserGuest('tab-a', register)
+    await settle()
+    const rebuilt = Array.from(next.querySelectorAll<HTMLElement>('webview'))
+    expect(rebuilt).toHaveLength(1)
+    expect(rebuilt[0]).not.toBe(stale)
+
+    const id = attach(rebuilt[0]!)
+    await rebuiltPromise
+    expect(register).toHaveBeenCalledTimes(1)
+    expect(register).toHaveBeenCalledWith(id)
     expect(registry.isWorkspaceBrowserGuestRegistered('tab-a')).toBe(true)
   })
 

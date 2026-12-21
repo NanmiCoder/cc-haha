@@ -6,7 +6,7 @@ import { isSideChatSession } from '@/lib/sideChatSessions'
 import { CHAT_HISTORY_CACHE_BYTES, historyCacheBytes } from '../lib/chatHistoryCache'
 import { normalizeSessionReferences, splitSessionReferenceContext } from '@/lib/sessionReferences'
 import { create } from 'zustand'
-import { boundActivityText, CHAT_TERMINAL_ACTIVITY_MAX_PER_SESSION, CHAT_TERMINAL_ACTIVITY_MAX_TOTAL } from '../lib/chatHistoryBudget'
+import { boundActivityText, CHAT_TERMINAL_ACTIVITY_MAX_PER_SESSION, CHAT_TERMINAL_ACTIVITY_MAX_TOTAL, didBoundActivityEvict } from '../lib/chatHistoryBudget'
 import { wsManager } from '../api/websocket'
 import { sessionsApi, type SessionHistoryPage } from '../api/sessions'
 import { ApiError, ApiResponseParseError } from '../api/client'
@@ -286,6 +286,8 @@ export type PerSessionState = {
   streamingFallback?: StreamingFallbackState | null
   slashCommands: SlashCommandOption[]
   agentTaskNotifications: Record<string, AgentTaskNotification>
+  /** True once in-memory terminal-count bounding evicted at least one notification for this session. */
+  agentTaskNotificationsEvicted?: boolean
   backgroundAgentTasks?: Record<string, BackgroundAgentTask>
   stoppingBackgroundTaskIds?: Record<string, boolean>
   pendingBackgroundTaskStopFailures?: Record<string, string>
@@ -3063,6 +3065,17 @@ async function recoverSessionHistory(sessionId: string, sourceVersion: string): 
 type HistoryLoadInFlight = {
   controller: AbortController
   lifecycleGeneration: number
+  startedMutationEpoch: number
+  promise: Promise<void>
+}
+
+type HistoryReloadInFlight = {
+  controller: AbortController
+  lifecycleGeneration: number
+  startedMutationEpoch: number
+  guarded: boolean
+  requireApplied: boolean
+  preserveLiveMessages: boolean
   promise: Promise<void>
 }
 
@@ -3117,6 +3130,7 @@ async function fetchOlderHistoryPage(sessionId: string, cursor: string, signal: 
 }
 
 const historyReloadControllers = new Map<string, AbortController>()
+const historyReloadsInFlight = new Map<string, HistoryReloadInFlight>()
 const historyReloadGenerations = new Map<string, number>()
 const historyReloadCompletionGenerations = new Map<string, number>()
 const historyLifecycleGenerations = new Map<string, number>()
@@ -3136,6 +3150,7 @@ function advanceHistoryLifecycle(sessionId: string): number {
   historyLoadsInFlight.delete(sessionId)
   historyReloadControllers.get(sessionId)?.abort()
   historyReloadControllers.delete(sessionId)
+  historyReloadsInFlight.delete(sessionId)
   historyRecoveryControllers.get(sessionId)?.abort()
   historyRecoveryControllers.delete(sessionId)
   historyPageControllers.get(sessionId)?.abort()
@@ -3574,9 +3589,19 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         const activityBudget = Math.floor(budget / 8)
         const tasks = boundActivityText(session.backgroundAgentTasks, activityBudget, terminalLimit)
         const notifications = boundActivityText(session.agentTaskNotifications, activityBudget, terminalLimit)!
-        if (tasks === session.backgroundAgentTasks && notifications === session.agentTaskNotifications) continue
+        const evicted = Boolean(session.agentTaskNotificationsEvicted || didBoundActivityEvict(notifications))
+        if (
+          tasks === session.backgroundAgentTasks &&
+          notifications === session.agentTaskNotifications &&
+          evicted === Boolean(session.agentTaskNotificationsEvicted)
+        ) continue
         if (sessions === patch.sessions) sessions = { ...sessions }
-        sessions[id] = { ...session, backgroundAgentTasks: tasks, agentTaskNotifications: notifications }
+        sessions[id] = {
+          ...session,
+          backgroundAgentTasks: tasks,
+          agentTaskNotifications: notifications,
+          ...(evicted ? { agentTaskNotificationsEvicted: true } : {}),
+        }
       }
       // Bound the aggregate across tabs. Evict oldest-inserted idle caches;
       // re-entry uses the ordinary cold history path on the existing
@@ -4795,6 +4820,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
                   discardBaselineMessages && historyComplete,
                 ),
                 agentTaskNotifications,
+                ...(discardBaselineMessages && historyComplete ? { agentTaskNotificationsEvicted: false } : {}),
                 backgroundAgentTasks,
                 tokenUsage: nextTokenUsage,
                 ...reconcilePendingBackgroundTaskStopFailures(
@@ -4884,6 +4910,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
                 discardBaselineMessages && historyComplete,
               ),
               agentTaskNotifications,
+              ...(discardBaselineMessages && historyComplete ? { agentTaskNotificationsEvicted: false } : {}),
               backgroundAgentTasks,
               tokenUsage: nextTokenUsage,
               ...reconcilePendingBackgroundTaskStopFailures(
@@ -4987,7 +5014,12 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       }
     })()
 
-    historyLoadsInFlight.set(sessionId, { lifecycleGeneration, promise: load, controller })
+    historyLoadsInFlight.set(sessionId, {
+      lifecycleGeneration,
+      startedMutationEpoch: requestedMutationEpoch,
+      promise: load,
+      controller,
+    })
     return load
   },
 
@@ -5001,20 +5033,46 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       if (options?.requireApplied) throw new Error('History reload was not applied')
     }
     if (isSideChatSession(sessionId)) return skipReload()
+    const lifecycleGeneration = currentHistoryLifecycle(sessionId)
+    const sessionAtReloadStart = get().sessions[sessionId]
+    const requestedMutationEpoch = sessionAtReloadStart?.historyMutationEpoch ?? 0
+    const preserveLiveMessages = Boolean(options?.preserveLiveMessages)
+    const requireApplied = Boolean(options?.requireApplied)
+    const guarded = Boolean(guard)
+    if (!requireApplied && !guarded) {
+      const existingReload = historyReloadsInFlight.get(sessionId)
+      if (
+        existingReload &&
+        existingReload.lifecycleGeneration === lifecycleGeneration &&
+        existingReload.startedMutationEpoch === requestedMutationEpoch &&
+        !existingReload.requireApplied &&
+        !existingReload.guarded &&
+        existingReload.preserveLiveMessages === preserveLiveMessages
+      ) {
+        return existingReload.promise
+      }
+      const existingLoad = historyLoadsInFlight.get(sessionId)
+      if (
+        existingLoad &&
+        existingLoad.lifecycleGeneration === lifecycleGeneration &&
+        existingLoad.startedMutationEpoch === requestedMutationEpoch
+      ) {
+        return existingLoad.promise
+      }
+    }
     if (historyPageControllers.has(sessionId)) {
       historyPageControllers.get(sessionId)?.abort()
       historyPageControllers.delete(sessionId)
       set((state) => ({ sessions: updateSessionIn(state.sessions, sessionId, () => ({ historyPageLoading: false })) }))
     }
-    const lifecycleGeneration = currentHistoryLifecycle(sessionId)
     const reloadGeneration = (historyReloadGenerations.get(sessionId) ?? 0) + 1
     historyReloadGenerations.set(sessionId, reloadGeneration)
     historyReloadControllers.get(sessionId)?.abort()
     const controller = new AbortController()
     historyReloadControllers.set(sessionId, controller)
+    let reloadPromise!: Promise<void>
+    reloadPromise = (async () => {
     try {
-      const sessionAtReloadStart = get().sessions[sessionId]
-      const requestedMutationEpoch = sessionAtReloadStart?.historyMutationEpoch ?? 0
       const pendingLoad = historyLoadsInFlight.get(sessionId)
       if (pendingLoad?.lifecycleGeneration === lifecycleGeneration) {
         await pendingLoad.promise
@@ -5283,7 +5341,19 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       if (options?.requireApplied) throw error
     } finally {
       if (historyReloadControllers.get(sessionId) === controller) historyReloadControllers.delete(sessionId)
+      if (historyReloadsInFlight.get(sessionId)?.promise === reloadPromise) historyReloadsInFlight.delete(sessionId)
     }
+    })()
+    historyReloadsInFlight.set(sessionId, {
+      controller,
+      lifecycleGeneration,
+      startedMutationEpoch: requestedMutationEpoch,
+      guarded,
+      requireApplied,
+      preserveLiveMessages,
+      promise: reloadPromise,
+    })
+    return reloadPromise
   },
 
   queueComposerPrefill: (sessionId, prefill, options) => {
@@ -7335,6 +7405,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             backgroundAgentTasks: {},
             stoppingBackgroundTaskIds: {},
             agentTaskNotifications: {},
+            agentTaskNotificationsEvicted: false,
             pendingBackgroundTaskStopFailures: {},
             stopAllSubagentsRequested: false,
             awaitingStopIdle: false,
@@ -8171,6 +8242,13 @@ function upsertBackgroundAgentTask(
     (existing.status !== 'running' && event.status === 'running') ||
     (existing.status !== 'running' && event.status !== 'running' && hasTerminalTaskPayloadChanged(existing, event))
   ))
+  const nextTruncatedFields: NonNullable<BackgroundAgentTask['truncatedFields']> = {}
+  for (const field of ['prompt', 'result', 'summary', 'description'] as const) {
+    const cameFromEvent = event[field] !== undefined
+    if (cameFromEvent ? event.truncatedFields?.[field] : existing?.truncatedFields?.[field]) {
+      nextTruncatedFields[field] = true
+    }
+  }
   return {
     ...next,
     [event.taskId]: {
@@ -8189,6 +8267,7 @@ function upsertBackgroundAgentTask(
       usage: event.usage ?? existing?.usage,
       startedAt: startsNewLifecycle ? now : existing?.startedAt ?? now,
       updatedAt: now,
+      ...(Object.keys(nextTruncatedFields).length > 0 ? { truncatedFields: nextTruncatedFields } : {}),
     },
   }
 }
@@ -8539,6 +8618,19 @@ function mergeAgentTaskNotificationRecords(
   backgroundTasks: Record<string, BackgroundAgentTask>,
 ): Record<string, AgentTaskNotification> {
   const merged = { ...restored, ...current }
+  for (const [toolUseId, existing] of Object.entries(current)) {
+    const restoredEntry = restored[toolUseId]
+    if (
+      existing.truncatedFields &&
+      restoredEntry &&
+      !restoredEntry.truncatedFields &&
+      restoredEntry.taskId === existing.taskId &&
+      restoredEntry.status === existing.status
+    ) {
+      const { truncatedFields: _dropped, ...base } = existing
+      merged[toolUseId] = { ...base, ...restoredEntry }
+    }
+  }
   const survivingWorkflowTaskByRunId = new Map<string, string>()
   for (const task of Object.values(backgroundTasks)) {
     if (task.workflowRunId) {

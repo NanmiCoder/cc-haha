@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { getDefaultBaseUrl, setAuthToken, setBaseUrl } from './client'
+import { ApiError, getDefaultBaseUrl, setAuthToken, setBaseUrl } from './client'
 import { desktopUiPreferencesApi, getProfileAvatarUrl } from './desktopUiPreferences'
 
 const preferences = {
@@ -260,5 +260,33 @@ describe('desktopUiPreferencesApi', () => {
       'http://127.0.0.1:49237/api/desktop-ui/preferences/profile/avatar?v=2026-05-30T15%3A37%3A51.649Z',
     )
     expect(getProfileAvatarUrl(null)).toBe('http://127.0.0.1:49237/api/desktop-ui/preferences/profile/avatar')
+  })
+
+  it('preserves status and raw body when avatar upload returns non-JSON or truncated JSON errors', async () => {
+    setBaseUrl('http://127.0.0.1:49237')
+    const html = '<html><body>502 Bad Gateway</body></html>'
+    const truncated = '{"message":"upload interrupted'
+    vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(html, {
+        status: 502,
+        headers: { 'Content-Type': 'text/html' },
+      }))
+      .mockResolvedValueOnce(new Response(truncated, {
+        status: 500,
+        headers: { 'Content-Type': 'application/json' },
+      }))
+
+    const file = new File(['bad'], 'avatar.png', { type: 'image/png' })
+    const htmlError = await desktopUiPreferencesApi.uploadProfileAvatar(file).catch((err: unknown) => err)
+    expect(htmlError).toBeInstanceOf(ApiError)
+    expect((htmlError as ApiError).status).toBe(502)
+    expect((htmlError as ApiError).body).toBe(html)
+    expect((htmlError as ApiError).message).toBe(html)
+
+    const truncatedError = await desktopUiPreferencesApi.uploadProfileAvatar(file).catch((err: unknown) => err)
+    expect(truncatedError).toBeInstanceOf(ApiError)
+    expect((truncatedError as ApiError).status).toBe(500)
+    expect((truncatedError as ApiError).body).toBe(truncated)
+    expect((truncatedError as ApiError).message).toBe(truncated)
   })
 })

@@ -682,6 +682,128 @@ describe('useWorkspaceBrowserEventBridge', () => {
 })
 
 describe('useBrowserUseEventBridge', () => {
+  it('completes the first ensure-tab cleanly while WorkspaceBrowserTab mounts concurrently for the new tab', async () => {
+    let listener: ((event: BrowserUseHostEvent) => void) | null = null
+    const reportTabReady = vi.fn().mockResolvedValue(undefined)
+    mocks.isWorkspaceBrowserAvailable.mockReturnValue(true)
+    vi.stubGlobal('ResizeObserver', class {
+      observe() {}
+      disconnect() {}
+      unobserve() {}
+    })
+    window.desktopHost = {
+      ...browserHost,
+      kind: 'electron',
+      isDesktop: true,
+      browserUse: {
+        ...browserHost.browserUse,
+        reportTabReady,
+        onEvent: async (handler) => {
+          listener = handler
+          return () => { listener = null }
+        },
+      },
+    }
+    try {
+      useTabStore.setState({
+        tabs: [{ sessionId: SESSION, title: 'Session A', type: 'session', status: 'idle' }],
+        activeTabId: SESSION,
+      })
+      useWorkspaceStore.setState({ bySession: {} })
+
+      // Mount both the live WorkspaceSurface (which will mount WorkspaceBrowserTab
+      // as soon as openTarget adds the tab) and the Browser Use event bridge.
+      renderSurface()
+      renderHook(() => useBrowserUseEventBridge())
+      await waitFor(() => expect(listener).not.toBeNull())
+
+      // Regression anchor (#2150): ensure-tab opens the first browser tab and calls
+      // ensureWorkspaceBrowserGuest before its attach microtask flushes; React then
+      // mounts WorkspaceBrowserTab whose effect calls ensureWorkspaceBrowserGuest
+      // for the same tabId. Both must share the single guest instead of dropping
+      // the first one with "Browser page was closed before it attached".
+      act(() => {
+        listener!({
+          type: 'ensure-tab',
+          requestId: 'req-first-empty-session',
+          sessionId: SESSION,
+          url: 'https://panel.local/?t=one-time-token',
+        })
+      })
+
+      await waitFor(() => {
+        expect(reportTabReady).toHaveBeenCalledWith(expect.objectContaining({
+          requestId: 'req-first-empty-session',
+          ok: true,
+        }))
+      })
+
+      const browserTabs = useWorkspaceStore.getState().getTabs(SESSION, 'side').filter((tab) => tab.kind === 'browser')
+      expect(browserTabs).toHaveLength(1)
+      const createdTab = browserTabs[0] as WorkspaceBrowserTab
+      expect(reportTabReady).toHaveBeenCalledTimes(1)
+      expect(reportTabReady).toHaveBeenCalledWith({
+        requestId: 'req-first-empty-session',
+        tabId: createdTab.browserTabId,
+        ok: true,
+      })
+      expect(mocks.workspaceBrowserHost.create).toHaveBeenCalledTimes(1)
+      expect(mocks.workspaceBrowserHost.create).toHaveBeenCalledWith(
+        createdTab.browserTabId,
+        expect.objectContaining({
+          sessionId: SESSION,
+          storageId: createdTab.storageId,
+          url: 'https://panel.local/?t=one-time-token',
+        }),
+      )
+      expect(mocks.workspaceBrowserHost.navigate).not.toHaveBeenCalled()
+      expect(document.querySelectorAll('webview')).toHaveLength(1)
+      expect(createdTab.loadError).toBeNull()
+      await waitFor(() => {
+        expect(screen.getByTestId('workspace-browser-address')).toBeEnabled()
+      })
+
+      // A follow-up `BrowserTabs(open)` (`createNew: true`, no URL) also mounts a
+      // new WorkspaceBrowserTab concurrently and must attach without racing.
+      act(() => {
+        listener!({
+          type: 'ensure-tab',
+          requestId: 'req-open-blank',
+          sessionId: SESSION,
+          createNew: true,
+        })
+      })
+
+      await waitFor(() => {
+        expect(reportTabReady).toHaveBeenCalledWith(expect.objectContaining({
+          requestId: 'req-open-blank',
+          ok: true,
+        }))
+      })
+
+      const tabsAfterOpen = useWorkspaceStore.getState().getTabs(SESSION, 'side').filter((tab) => tab.kind === 'browser')
+      expect(tabsAfterOpen).toHaveLength(2)
+      const secondTab = tabsAfterOpen[1] as WorkspaceBrowserTab
+      expect(reportTabReady).toHaveBeenLastCalledWith({
+        requestId: 'req-open-blank',
+        tabId: secondTab.browserTabId,
+        ok: true,
+      })
+      expect(mocks.workspaceBrowserHost.create).toHaveBeenCalledTimes(2)
+      expect(mocks.workspaceBrowserHost.create).toHaveBeenLastCalledWith(
+        secondTab.browserTabId,
+        expect.objectContaining({
+          sessionId: SESSION,
+          storageId: secondTab.storageId,
+        }),
+      )
+      expect(document.querySelectorAll('webview')).toHaveLength(2)
+      expect(secondTab.loadError).toBeNull()
+    } finally {
+      Reflect.deleteProperty(window, 'desktopHost')
+    }
+  })
+
   it('resolves ensure-tab by sessionId even while Settings is active and honors createNew=true', async () => {
     let listener: ((event: BrowserUseHostEvent) => void) | null = null
     const reportTabReady = vi.fn().mockResolvedValue(undefined)

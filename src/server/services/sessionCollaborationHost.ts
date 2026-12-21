@@ -107,7 +107,7 @@ function getSessionCollaborationOwner(): CollaborationOwner {
           signal?.throwIfAborted()
           const details = new Map(sessionService.getSessionSuggestionMetadata(content.sessions.map(item => item.sessionId)).map(item => [item.id, item]))
           const normalized = needle.toLowerCase()
-          const seen = new Set<string>()
+          const seen = new Set(metadata.sessions.map(session => session.id))
           const bodyOnly = content.sessions.flatMap(item => {
             const detail = details.get(item.sessionId)
             // The metadata page is authoritative for title/project matches;

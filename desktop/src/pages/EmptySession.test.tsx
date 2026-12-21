@@ -3218,6 +3218,77 @@ describe('EmptySession', () => {
       expect(screen.queryByRole('radiogroup', { name: 'Agent engine' })).not.toBeInTheDocument()
     })
 
+    it('preserves Antigravity engine lock and persisted antigravity-acp draft on cold start before providers load (#2117)', () => {
+      window.localStorage.setItem('cc-haha-composer-engine', 'antigravity')
+      useSessionRuntimeStore.getState().setSelection(DRAFT_RUNTIME_SELECTION_KEY, {
+        providerId: 'antigravity-acp',
+        modelId: 'gemini-3.8-pro',
+        effortLevel: 'high',
+      })
+      useProviderStore.setState({
+        providers: [],
+        activeId: null,
+        hasLoadedProviders: false,
+        antigravity: undefined,
+        antigravityEnabled: true,
+      })
+
+      render(<EmptySession />)
+
+      expect(screen.getByTestId('model-selector')).toHaveAttribute('data-locked-provider-id', 'antigravity-acp')
+      expect(useSessionRuntimeStore.getState().selections[DRAFT_RUNTIME_SELECTION_KEY]).toEqual({
+        providerId: 'antigravity-acp',
+        modelId: 'gemini-3.8-pro',
+        effortLevel: 'high',
+      })
+
+      // Once providers finish loading with Antigravity ready, the draft stays intact and switcher appears.
+      act(() => {
+        useProviderStore.setState({
+          hasLoadedProviders: true,
+          antigravity: readyAntigravity,
+        })
+      })
+
+      expect(screen.getByTestId('model-selector')).toHaveAttribute('data-locked-provider-id', 'antigravity-acp')
+      expect(useSessionRuntimeStore.getState().selections[DRAFT_RUNTIME_SELECTION_KEY]).toEqual({
+        providerId: 'antigravity-acp',
+        modelId: 'gemini-3.8-pro',
+        effortLevel: 'high',
+      })
+      const switcher = screen.getByRole('radiogroup', { name: 'Agent engine' })
+      expect(within(switcher).getByRole('radio', { name: 'Antigravity' })).toBeChecked()
+    })
+
+    it('demotes back to cc-haha and clears stale antigravity-acp draft once providers confirm Antigravity is not installed (#2117)', () => {
+      window.localStorage.setItem('cc-haha-composer-engine', 'antigravity')
+      useSessionRuntimeStore.getState().setSelection(DRAFT_RUNTIME_SELECTION_KEY, {
+        providerId: 'antigravity-acp',
+        modelId: 'gemini-3.8-pro',
+        effortLevel: 'high',
+      })
+      useProviderStore.setState({
+        providers: [],
+        activeId: null,
+        hasLoadedProviders: false,
+        antigravity: undefined,
+        antigravityEnabled: true,
+      })
+
+      render(<EmptySession />)
+      expect(screen.getByTestId('model-selector')).toHaveAttribute('data-locked-provider-id', 'antigravity-acp')
+
+      act(() => {
+        useProviderStore.setState({
+          hasLoadedProviders: true,
+          antigravity: { id: 'antigravity-acp', kind: 'acp', status: 'not_installed', models: [] },
+        })
+      })
+
+      expect(screen.getByTestId('model-selector')).toHaveAttribute('data-locked-provider-id', '')
+      expect(useSessionRuntimeStore.getState().selections[DRAFT_RUNTIME_SELECTION_KEY]).toBeUndefined()
+    })
+
     it('switches to Antigravity on desktop, isolates model/permission/slash controls, supports isolated worktree, and launches with antigravity-acp', async () => {
       useProviderStore.setState({
         antigravity: readyAntigravity,

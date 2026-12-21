@@ -47,7 +47,7 @@ const { getSessionId, setIsInteractive, getIsInteractive } = await import(
   '../bootstrap/state.js'
 )
 const mailbox = await import('../utils/teammateMailbox.js')
-const { readTeamFile, writeTeamFileAsync } = await import('../utils/swarm/teamHelpers.js')
+const { getTeamDir, readTeamFile, writeTeamFileAsync } = await import('../utils/swarm/teamHelpers.js')
 const { ensureTeamRuntimeControl, teamControlIdentity } = await import('../utils/swarm/teamRuntimeControlStore.js')
 const tasks = await import('../utils/tasks.js')
 
@@ -382,6 +382,48 @@ test('a paused team is not reminded while the host holds its lead', async () => 
   }
 }, 30_000)
 
+test('a delayed End leaves the same-name successor attached to the lead', async () => {
+  const team = 'same-name-successor'
+  await setWorker(team, { isActive: false }, getSessionId())
+  const original = readTeamFile(team)!
+  const successor = { ...original, createdAt: original.createdAt + 1 }
+  await writeTeamFileAsync(team, successor)
+  const lead = startLead(team, false)
+  try {
+    await lead.control('team_runtime_snapshot', { team_name: team, created_at: successor.createdAt })
+    expect(lead.teamName()).toBe(team)
+    await lead.control('team_runtime_ended', { team_name: team, created_at: original.createdAt })
+    await lead.control('team_runtime_ended', { team_name: team })
+    expect(lead.teamName()).toBe(team)
+    rmSync(getTeamDir(team), { recursive: true, force: true })
+    await lead.control('team_runtime_ended', { team_name: team, created_at: original.createdAt })
+    expect(lead.teamName()).toBe(team)
+    await lead.control('team_runtime_ended', { team_name: team, created_at: successor.createdAt })
+    expect(lead.teamName()).toBeUndefined()
+  } finally {
+    await lead.close()
+  }
+}, 30_000)
+
+test('a matching End detaches the old lead after another lead creates a same-name team', async () => {
+  const team = 'same-name-new-lead'
+  await setWorker(team, { isActive: false }, getSessionId())
+  const original = readTeamFile(team)!
+  const lead = startLead(team, false)
+  try {
+    await lead.control('team_runtime_snapshot', { team_name: team, created_at: original.createdAt })
+    expect(lead.teamName()).toBe(team)
+    rmSync(getTeamDir(team), { recursive: true, force: true })
+    const successor = { ...original, createdAt: original.createdAt + 1, leadSessionId: 'other-lead' }
+    await writeTeamFileAsync(team, successor)
+    await lead.control('team_runtime_ended', { team_name: team, created_at: original.createdAt })
+    expect(lead.teamName()).toBeUndefined()
+    expect(readTeamFile(team)).toEqual(successor)
+  } finally {
+    await lead.close()
+  }
+}, 30_000)
+
 test('a lead lets go of a team the host ended, and only that team', async () => {
   const team = 'host-ended-team'
   await finishedTeam(team)
@@ -389,6 +431,7 @@ test('a lead lets go of a team the host ended, and only that team', async () => 
   try {
     await lead.control('team_runtime_ended', { team_name: 'another-team' })
     expect(lead.teamName()).toBe(team)
+    rmSync(getTeamDir(team), { recursive: true, force: true })
     await lead.control('team_runtime_ended', { team_name: team })
     expect(lead.teamName()).toBeUndefined()
   } finally {

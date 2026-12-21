@@ -45,7 +45,7 @@ cc-haha 自己不带模型，它只是那个替你干活的壳。装完之后第
 内置预设（按弹窗里的排列）：
 
 - **DeepSeek** · **Zhipu GLM** · **Kimi** · **MiniMax** — 国内主流模型厂商，接口地址是各家的 Anthropic 兼容端点。
-- **AruHub** · **Modelflare** · **ModelGo** · **OpenCode Go** · **OpenRouter** — 聚合或中转平台：一个密钥调多家模型，部分平台按模型路由不同协议。
+- **AruHub** · **Modelflare** · **ModelGo** · **Code Duo** · **OpenCode Go** · **OpenRouter** — 聚合或中转平台：一个密钥调多家模型，部分平台按模型路由不同协议。
 - **Magpie** — 本机多模型网关，见下文「Magpie」一节。
 - **LM Studio** · **Ollama** — 本地模型，见下一节。
 - **Custom** — 上面都没有，自己填。
