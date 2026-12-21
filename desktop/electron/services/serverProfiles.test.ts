@@ -1,10 +1,10 @@
 // @vitest-environment node
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import fs, { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { LOCAL_SERVER_PROFILE_ID } from '../../src/lib/desktopHost/serverProfileConfiguration'
-import { ServerProfileManager, type SecretCipher } from './serverProfiles'
+import { getLocalSwitchConfirmation, ServerProfileManager, type SecretCipher } from './serverProfiles'
 
 const tempDirs: string[] = []
 
@@ -23,9 +23,29 @@ const xorCipher: SecretCipher = {
 }
 
 afterEach(() => {
+  vi.restoreAllMocks()
   for (const dir of tempDirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+describe('automatic local runtime shutdown', () => {
+  it('requires confirmation on failed or incomplete task checks', async () => {
+    expect(await getLocalSwitchConfirmation(false, async () => { throw new Error('timeout') }))
+      .toEqual({ localRunning: true, activeTasks: null, publicAccessActive: false })
+    for (const activeTasks of [NaN, -1, 1.5]) {
+      expect(await getLocalSwitchConfirmation(false, async () => ({ activeTasks })))
+        .toMatchObject({ activeTasks: null })
+    }
+  })
+
+  it('permits automatic shutdown only when the runtime is known to be idle', async () => {
+    const idle = async () => ({ activeTasks: 0 })
+    expect(await getLocalSwitchConfirmation(false, idle)).toBeNull()
+    expect(await getLocalSwitchConfirmation(true, idle)).toMatchObject({ publicAccessActive: true })
+    expect(await getLocalSwitchConfirmation(false, async () => ({ activeTasks: 2 })))
+      .toMatchObject({ activeTasks: 2 })
+  })
 })
 
 describe('ServerProfileManager persistence & connection validation', () => {
@@ -73,6 +93,70 @@ describe('ServerProfileManager persistence & connection validation', () => {
     if (process.platform !== 'win32') {
       expect(statSync(file).mode & 0o777).toBe(0o600)
     }
+  })
+
+  it('retains migrated profiles when startup write-back fails and saves them on the next edit', () => {
+    const directory = makeTempDir()
+    const file = path.join(directory, 'server-profiles.json')
+    const legacy = JSON.stringify({
+      activeProfileId: 'old',
+      futureField: true,
+      profiles: [{ id: 'old', name: 'Old', baseUrl: 'https://old.example.test', token: 'fixture-token' }],
+    })
+    writeFileSync(file, legacy)
+    vi.spyOn(fs, 'renameSync').mockImplementationOnce(() => { throw new Error('disk full') })
+
+    const manager = new ServerProfileManager({ directory, cipher: xorCipher })
+    expect(readFileSync(file, 'utf8')).toBe(legacy)
+    expect(manager.getActiveRemoteConnection()?.token).toBe('fixture-token')
+    manager.saveProfile({ id: 'new', name: 'New', baseUrl: 'https://new.example.test' }, false)
+
+    const saved = readFileSync(file, 'utf8')
+    expect(saved).not.toContain('fixture-token')
+    expect(JSON.parse(saved)).toMatchObject({ futureField: true, profiles: [{ id: 'old' }, { id: 'new' }] })
+    const reopened = new ServerProfileManager({ directory, cipher: xorCipher })
+    expect(reopened.getActiveRemoteConnection()?.token).toBe('fixture-token')
+  })
+
+  it.each(['read error', 'invalid JSON', 'invalid profiles'])('protects the original file on %s', (failure) => {
+    const directory = makeTempDir()
+    const file = path.join(directory, 'server-profiles.json')
+    const original = failure === 'invalid JSON'
+      ? '{"profiles":'
+      : JSON.stringify({ futureField: true, profiles: failure === 'invalid profiles' ? {} : [] })
+    writeFileSync(file, original)
+    if (failure === 'read error') {
+      vi.spyOn(fs, 'readFileSync').mockImplementationOnce(() => {
+        throw Object.assign(new Error('access denied'), { code: 'EACCES' })
+      })
+    }
+
+    const manager = new ServerProfileManager({ directory, cipher: xorCipher })
+    expect(manager.getActiveMode()).toBe('local')
+    expect(() => manager.saveProfile({ name: 'New', baseUrl: 'https://new.example.test' }, true)).toThrow('server-profiles.json')
+    expect(() => manager.setActiveProfileId(LOCAL_SERVER_PROFILE_ID)).toThrow('server-profiles.json')
+    expect(manager.listRemoteServerUrls()).toEqual([])
+    expect(readFileSync(file, 'utf8')).toBe(original)
+  })
+
+  it('publishes edits, switches, metadata and deletions only after the file replacement succeeds', () => {
+    const directory = makeTempDir()
+    const manager = new ServerProfileManager({ directory, cipher: xorCipher })
+    const input = { id: 'old', name: 'Old', baseUrl: 'https://old.example.test', token: 'fixture-token' }
+    manager.saveProfile(input, false)
+    manager.setActiveProfileId(input.id)
+    const before = manager.getState(false)
+    vi.spyOn(fs, 'renameSync').mockImplementation(() => { throw new Error('disk full') })
+
+    expect(() => manager.saveProfile({ ...input, token: 'changed-token' }, false)).toThrow('disk full')
+    expect(manager.getActiveRemoteConnection()?.token).toBe(input.token)
+    expect(() => manager.setActiveProfileId(LOCAL_SERVER_PROFILE_ID)).toThrow('disk full')
+    expect(manager.getState(false)).toEqual(before)
+    manager.recordConnectionMetadata(input.id, { host: 'changed-host' })
+    expect(manager.getState(false)).toEqual(before)
+    expect(() => manager.deleteProfile(input.id)).toThrow('disk full')
+    expect(manager.getState(false)).toEqual(before)
+    expect(new ServerProfileManager({ directory, cipher: xorCipher }).getState(false)).toEqual(before)
   })
 
   it('saves, switches, updates without overwriting omitted token, and falls back to local when active profile is deleted', () => {
