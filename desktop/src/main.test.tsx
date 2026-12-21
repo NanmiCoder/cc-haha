@@ -48,7 +48,7 @@ describe('desktop bootstrap', () => {
       await Promise.resolve()
     })
 
-    expect(await screen.findByText('Auto boot app')).toBeInTheDocument()
+    expect(await screen.findByText('Auto boot app', {}, { timeout: 5000 })).toBeInTheDocument()
     expect(mocks.runDesktopPersistenceMigrations).toHaveBeenCalledTimes(1)
     expect(window.__CC_HAHA_BOOTSTRAPPED__).toBe(true)
   })

@@ -1218,6 +1218,28 @@ describe('ProviderService', () => {
       expect(env.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBeUndefined()
     })
 
+    test('updating active provider should set, update, and clear auto compact percent', async () => {
+      const svc = new ProviderService()
+      const added = await svc.addProvider(sampleInput({ autoCompactPercent: 40 }))
+      await svc.activateProvider(added.id)
+
+      let settings = await readSettings()
+      let env = settings.env as Record<string, string>
+      expect(env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE).toBe('40')
+
+      await svc.updateProvider(added.id, { autoCompactPercent: 65 })
+
+      settings = await readSettings()
+      env = settings.env as Record<string, string>
+      expect(env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE).toBe('65')
+
+      await svc.updateProvider(added.id, { autoCompactPercent: null })
+
+      settings = await readSettings()
+      env = settings.env as Record<string, string>
+      expect(env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE).toBeUndefined()
+    })
+
     test('should normalize empty model mappings before syncing settings', async () => {
       const svc = new ProviderService()
       const provider = await svc.addProvider(sampleInput({
@@ -4818,6 +4840,183 @@ describe('OpenRouter preset request contract (offline fixtures)', () => {
       expect(calls[0].headers.get('x-api-key')).toBeNull()
       expect(calls[0].headers.get('anthropic-version')).toBe('2023-06-01')
       expect(calls[0].body).toMatchObject({ model: 'anthropic/claude-sonnet-5.5', max_tokens: 16 })
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+  })
+})
+
+describe('ModelGo preset request contract (offline fixtures)', () => {
+  beforeEach(setup)
+  afterEach(teardown)
+
+  const apiKey = 'mgk_offline_fixture'
+
+  async function loadPreset() {
+    const { PROVIDER_PRESETS } = await import('../config/providerPresets.js')
+    const preset = PROVIDER_PRESETS.find(item => item.id === 'modelgo')
+    expect(preset).toBeDefined()
+    return preset!
+  }
+
+  test('activation configures the CLI for a direct Bearer connection with dotted Claude models', async () => {
+    const preset = await loadPreset()
+    const create = makeRequest('POST', '/api/providers', {
+      presetId: preset.id,
+      name: preset.name,
+      baseUrl: preset.baseUrl,
+      apiFormat: preset.apiFormat,
+      apiKey,
+      models: preset.defaultModels,
+    })
+    const created = await handleProvidersApi(create.req, create.url, create.segments)
+    expect(created.status).toBe(201)
+    const { provider } = await created.json()
+
+    const activate = makeRequest('POST', `/api/providers/${provider.id}/activate`)
+    const activated = await handleProvidersApi(activate.req, activate.url, activate.segments)
+    expect(activated.status).toBe(200)
+
+    const env = (await readSettings()).env as Record<string, string>
+    expect(env.ANTHROPIC_BASE_URL).toBe('https://api.modelgo.ai')
+    expect(env.ANTHROPIC_BASE_URL).not.toContain('127.0.0.1')
+    expect(env.ANTHROPIC_AUTH_TOKEN).toBe(apiKey)
+    expect(env.ANTHROPIC_API_KEY).toBe('')
+    expect(env.ANTHROPIC_MODEL).toBe('claude-opus-5.5')
+    expect(env.ANTHROPIC_DEFAULT_FABLE_MODEL).toBe('claude-fable-5.2')
+    expect(env.ANTHROPIC_DEFAULT_OPUS_MODEL).toBe('claude-opus-5.5')
+    expect(env.ANTHROPIC_DEFAULT_SONNET_MODEL).toBe('claude-sonnet-5.5')
+    expect(env.ANTHROPIC_DEFAULT_HAIKU_MODEL).toBe('claude-sonnet-5.5')
+    expect(JSON.parse(env.CLAUDE_CODE_MODEL_CONTEXT_WINDOWS)).toMatchObject({
+      'claude-fable-5.2': 1000000,
+      'claude-opus-5.5': 1000000,
+      'claude-sonnet-5.5': 1000000,
+    })
+  })
+
+  test('the connectivity probe reaches /v1/messages over Bearer and stops after one request', async () => {
+    const preset = await loadPreset()
+    const originalFetch = globalThis.fetch
+    const calls: Array<{ url: string; headers: Headers; body: any }> = []
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      calls.push({
+        url: String(input),
+        headers: new Headers(init?.headers),
+        body: JSON.parse(String(init?.body)),
+      })
+      return Response.json({
+        id: 'msg-offline', type: 'message', role: 'assistant', model: preset.defaultModels.main,
+        stop_reason: 'end_turn', content: [{ type: 'text', text: 'ok' }],
+        usage: { input_tokens: 3, output_tokens: 1 },
+      })
+    }) as typeof fetch
+    try {
+      const result = await new ProviderService().testProviderConfig({
+        presetId: preset.id,
+        baseUrl: preset.baseUrl,
+        apiKey,
+        modelId: preset.defaultModels.main,
+        apiFormat: preset.apiFormat,
+        authStrategy: preset.authStrategy,
+      })
+      expect(result.connectivity.success).toBe(true)
+      expect(result.connectivity.modelUsed).toBe('claude-opus-5.5')
+      expect(result.proxy).toBeUndefined()
+      expect(calls).toHaveLength(1)
+      expect(calls[0].url).toBe('https://api.modelgo.ai/v1/messages')
+      expect(calls[0].headers.get('authorization')).toBe(`Bearer ${apiKey}`)
+      expect(calls[0].headers.get('x-api-key')).toBeNull()
+      expect(calls[0].headers.get('anthropic-version')).toBe('2023-06-01')
+      expect(calls[0].body).toMatchObject({ model: 'claude-opus-5.5', max_tokens: 16 })
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+  })
+})
+
+describe('Code Duo preset request contract (offline fixtures)', () => {
+  beforeEach(setup)
+  afterEach(teardown)
+
+  const apiKey = 'sk-codeduo-offline-fixture'
+
+  async function loadPreset() {
+    const { PROVIDER_PRESETS } = await import('../config/providerPresets.js')
+    const preset = PROVIDER_PRESETS.find(item => item.id === 'codeduo')
+    expect(preset).toBeDefined()
+    return preset!
+  }
+
+  test('activation configures the CLI for a direct Bearer connection with hyphenated Claude models', async () => {
+    const preset = await loadPreset()
+    const create = makeRequest('POST', '/api/providers', {
+      presetId: preset.id,
+      name: preset.name,
+      baseUrl: preset.baseUrl,
+      apiFormat: preset.apiFormat,
+      apiKey,
+      models: preset.defaultModels,
+    })
+    const created = await handleProvidersApi(create.req, create.url, create.segments)
+    expect(created.status).toBe(201)
+    const { provider } = await created.json()
+
+    const activate = makeRequest('POST', `/api/providers/${provider.id}/activate`)
+    const activated = await handleProvidersApi(activate.req, activate.url, activate.segments)
+    expect(activated.status).toBe(200)
+
+    const env = (await readSettings()).env as Record<string, string>
+    expect(env.ANTHROPIC_BASE_URL).toBe('https://api.codeduo.ai')
+    expect(env.ANTHROPIC_BASE_URL).not.toContain('127.0.0.1')
+    expect(env.ANTHROPIC_AUTH_TOKEN).toBe(apiKey)
+    expect(env.ANTHROPIC_API_KEY).toBe('')
+    expect(env.ANTHROPIC_MODEL).toBe('claude-opus-5-5')
+    expect(env.ANTHROPIC_DEFAULT_FABLE_MODEL).toBe('claude-fable-5-2')
+    expect(env.ANTHROPIC_DEFAULT_OPUS_MODEL).toBe('claude-opus-5-5')
+    expect(env.ANTHROPIC_DEFAULT_SONNET_MODEL).toBe('claude-sonnet-5-5')
+    expect(env.ANTHROPIC_DEFAULT_HAIKU_MODEL).toBe('claude-sonnet-5-5')
+    expect(JSON.parse(env.CLAUDE_CODE_MODEL_CONTEXT_WINDOWS)).toMatchObject({
+      'claude-fable-5-2': 1000000,
+      'claude-opus-5-5': 1000000,
+      'claude-sonnet-5-5': 1000000,
+      'claude-sonnet-4-6': 200000,
+    })
+  })
+
+  test('the connectivity probe reaches /v1/messages over Bearer and stops after one request', async () => {
+    const preset = await loadPreset()
+    const originalFetch = globalThis.fetch
+    const calls: Array<{ url: string; headers: Headers; body: any }> = []
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      calls.push({
+        url: String(input),
+        headers: new Headers(init?.headers),
+        body: JSON.parse(String(init?.body)),
+      })
+      return Response.json({
+        id: 'msg-offline', type: 'message', role: 'assistant', model: preset.defaultModels.main,
+        stop_reason: 'end_turn', content: [{ type: 'text', text: 'ok' }],
+        usage: { input_tokens: 3, output_tokens: 1 },
+      })
+    }) as typeof fetch
+    try {
+      const result = await new ProviderService().testProviderConfig({
+        presetId: preset.id,
+        baseUrl: preset.baseUrl,
+        apiKey,
+        modelId: preset.defaultModels.main,
+        apiFormat: preset.apiFormat,
+        authStrategy: preset.authStrategy,
+      })
+      expect(result.connectivity.success).toBe(true)
+      expect(result.connectivity.modelUsed).toBe('claude-opus-5-5')
+      expect(result.proxy).toBeUndefined()
+      expect(calls).toHaveLength(1)
+      expect(calls[0].url).toBe('https://api.codeduo.ai/v1/messages')
+      expect(calls[0].headers.get('authorization')).toBe(`Bearer ${apiKey}`)
+      expect(calls[0].headers.get('x-api-key')).toBeNull()
+      expect(calls[0].headers.get('anthropic-version')).toBe('2023-06-01')
+      expect(calls[0].body).toMatchObject({ model: 'claude-opus-5-5', max_tokens: 16 })
     } finally {
       globalThis.fetch = originalFetch
     }

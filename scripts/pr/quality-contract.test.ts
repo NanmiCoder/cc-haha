@@ -1,5 +1,155 @@
 import { describe, expect, test } from 'bun:test'
-import { readFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { dirname, posix, resolve } from 'node:path'
+
+const SKIP_SCAN_DIRS = new Set([
+  '.git',
+  '.claude',
+  '.agent-teams',
+  '.issue-router',
+  'artifacts',
+  'build-artifacts',
+  'coverage',
+  'dist',
+  'electron-dist',
+  'node_modules',
+  'target',
+])
+
+const WORKSPACE_PACKAGE_DIRS = ['desktop', 'site', 'mobile', 'adapters'] as const
+
+const CHECKED_FILE_EXT = /\.(?:ts|tsx|js|jsx|mjs|cjs|json|md|yml|yaml|css|html|sh|rs|swift|py)$/
+
+const GENERATED_OR_RUNTIME_PREFIXES = [
+  'artifacts/',
+  '.issue-router/',
+  'src/generated/',
+  'dist/',
+]
+
+function loadScripts(packageJsonPath: string): Set<string> {
+  if (!existsSync(packageJsonPath)) return new Set()
+  const parsed = JSON.parse(readFileSync(packageJsonPath, 'utf8')) as {
+    scripts?: Record<string, string>
+  }
+  return new Set(Object.keys(parsed.scripts ?? {}))
+}
+
+function discoverSelfAuthoredAgentDocs(rootDir: string): string[] {
+  const found: string[] = []
+
+  function walk(relativeDir: string) {
+    const absDir = relativeDir ? resolve(rootDir, relativeDir) : rootDir
+    for (const entry of readdirSync(absDir, { withFileTypes: true })) {
+      const rel = relativeDir ? `${relativeDir}/${entry.name}` : entry.name
+      if (rel === 'native/agent-desktop') continue
+      if (entry.isSymbolicLink()) continue
+      if (entry.isDirectory()) {
+        if (SKIP_SCAN_DIRS.has(entry.name)) continue
+        walk(rel)
+        continue
+      }
+      if (!entry.isFile()) continue
+      if (
+        entry.name === 'AGENTS.md' ||
+        rel === '.github/copilot-instructions.md' ||
+        /^\.agents\/workflows\/[^/]+\.md$/.test(rel) ||
+        /^\.agents\/skills\/[^/]+\/SKILL\.md$/.test(rel)
+      ) {
+        found.push(rel)
+      }
+    }
+  }
+
+  walk('')
+  return found.sort()
+}
+
+function resolutionBasesForDoc(docRelPath: string): string[] {
+  const bases = new Set<string>(['.', dirname(docRelPath)])
+  const topDir = docRelPath.split('/')[0]
+  if (topDir && topDir !== docRelPath) bases.add(topDir)
+  if (docRelPath.startsWith('desktop/')) {
+    bases.add('desktop')
+    bases.add('desktop/src')
+    bases.add('desktop/src/components')
+  }
+  if (docRelPath.startsWith('.github/')) {
+    bases.add('.github/workflows')
+  }
+  return [...bases]
+}
+
+function findStaleAgentDocReferences(docRelPath: string, content: string, rootDir: string): string[] {
+  const issues: string[] = []
+  const docDir = dirname(docRelPath)
+  const rootScripts = loadScripts(resolve(rootDir, 'package.json'))
+  const workspaceScripts = new Map<string, Set<string>>(
+    WORKSPACE_PACKAGE_DIRS.map((dir) => [dir, loadScripts(resolve(rootDir, dir, 'package.json'))]),
+  )
+
+  for (const match of content.matchAll(/\[[^\]]+\]\(([^)\s]+)\)/g)) {
+    const rawTarget = match[1]
+    if (!rawTarget || /^(?:https?:|mailto:|#)/.test(rawTarget)) continue
+    const cleanTarget = rawTarget.split(/[?#]/)[0]
+    if (!cleanTarget) continue
+    const resolved = resolve(rootDir, docDir, cleanTarget)
+    if (!existsSync(resolved)) {
+      issues.push(`${docRelPath}: broken markdown link (${rawTarget})`)
+    }
+  }
+
+  const enclosingWorkspace = WORKSPACE_PACKAGE_DIRS.find((dir) => docRelPath.startsWith(`${dir}/`))
+  for (const match of content.matchAll(
+    /(?:cd\s+([A-Za-z0-9_.-]+)\s*(?:&&|\n)\s*)?(?:(bun|npm)\s+(?:--prefix\s+([A-Za-z0-9_.-]+)\s+)?run\s+(?:--[a-zA-Z0-9=_-]+\s+)*([a-zA-Z0-9:_-]+))/g,
+  )) {
+    const [, cdDir, tool, prefixDir, scriptName] = match
+    if (!scriptName || scriptName.startsWith('-')) continue
+    const explicitDir = prefixDir ?? cdDir
+    if (explicitDir && workspaceScripts.has(explicitDir)) {
+      if (!workspaceScripts.get(explicitDir)!.has(scriptName)) {
+        issues.push(`${docRelPath}: unknown script "${tool} run ${scriptName}" in ${explicitDir}/package.json`)
+      }
+      continue
+    }
+    const inRoot = rootScripts.has(scriptName)
+    const inWorkspace = enclosingWorkspace ? workspaceScripts.get(enclosingWorkspace)!.has(scriptName) : false
+    if (!inRoot && !inWorkspace) {
+      issues.push(`${docRelPath}: unknown script "${tool} run ${scriptName}"`)
+    }
+  }
+
+  const bases = resolutionBasesForDoc(docRelPath)
+  const seenPaths = new Set<string>()
+  for (const match of content.matchAll(/`([^`\n]+)`/g)) {
+    const raw = match[1].trim()
+    if (!raw || seenPaths.has(raw)) continue
+    seenPaths.add(raw)
+    if (
+      raw.includes(' ') ||
+      raw.startsWith('~') ||
+      raw.startsWith('/') ||
+      raw.startsWith('@/') ||
+      raw.startsWith('http') ||
+      raw.includes('*') ||
+      raw.includes('<') ||
+      raw.includes('{') ||
+      raw.includes('..') ||
+      raw.includes('#')
+    ) {
+      continue
+    }
+    if (!raw.includes('/') || !CHECKED_FILE_EXT.test(raw)) continue
+    const normalized = posix.normalize(raw)
+    if (GENERATED_OR_RUNTIME_PREFIXES.some((prefix) => normalized.startsWith(prefix))) continue
+    const exists = bases.some((base) => existsSync(resolve(rootDir, base, normalized)))
+    if (!exists) {
+      issues.push(`${docRelPath}: missing referenced file (${raw})`)
+    }
+  }
+
+  return issues
+}
 
 describe('feature quality contract', () => {
   test('keeps root agent guidance small, high-signal, and layered', () => {
@@ -206,5 +356,43 @@ describe('feature quality contract', () => {
     expect(instructions).toContain('Provider/auth/runtime-env/model-window/proxy changes require offline `bun run check:provider-contract`')
     expect(instructions).toContain('Live smoke is trusted-maintainer evidence only and requires explicit authorization')
     expect(instructions).toContain('include changed files, tests added, commands actually run with pass/fail counts')
+  })
+
+  test('keeps links, scripts, and file paths valid across all self-authored agent instructions', () => {
+    const rootDir = process.cwd()
+    const docs = discoverSelfAuthoredAgentDocs(rootDir)
+
+    expect(docs).toContain('AGENTS.md')
+    expect(docs).toContain('site/AGENTS.md')
+    expect(docs).toContain('mobile/AGENTS.md')
+    expect(docs).toContain('desktop/src/components/AGENTS.md')
+    expect(docs).toContain('.github/copilot-instructions.md')
+    expect(docs).toContain('.agents/workflows/issue-router.md')
+    expect(docs).toContain('.agents/skills/release-announcement/SKILL.md')
+    expect(docs).not.toContain('native/agent-desktop/AGENTS.md')
+
+    const stale = docs.flatMap((doc) =>
+      findStaleAgentDocReferences(doc, readFileSync(resolve(rootDir, doc), 'utf8'), rootDir),
+    )
+    expect(stale).toEqual([])
+  })
+
+  test('detects broken links, unknown scripts, and missing file paths in agent instructions', () => {
+    const rootDir = process.cwd()
+    const brokenSample = [
+      'See [missing guide](docs/does-not-exist.md) before editing.',
+      'Run `bun run check:nonexistent-lane` or `cd desktop && bun run missing-desktop-script`.',
+      'Inspect `scripts/pr/missing-policy-file.ts` for routing.',
+      'Keep runtime outputs under `artifacts/tmp/example.json` and valid `scripts/pr/change-policy.ts`.',
+    ].join('\n')
+
+    const findings = findStaleAgentDocReferences('AGENTS.md', brokenSample, rootDir)
+
+    expect(findings).toEqual([
+      'AGENTS.md: broken markdown link (docs/does-not-exist.md)',
+      'AGENTS.md: unknown script "bun run check:nonexistent-lane"',
+      'AGENTS.md: unknown script "bun run missing-desktop-script" in desktop/package.json',
+      'AGENTS.md: missing referenced file (scripts/pr/missing-policy-file.ts)',
+    ])
   })
 })

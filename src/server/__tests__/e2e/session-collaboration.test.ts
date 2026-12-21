@@ -1,5 +1,5 @@
 import { expect, spyOn, test } from 'bun:test'
-import { mkdtemp, mkdir, rm } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -16,16 +16,28 @@ async function eventually<T>(read: () => Promise<T>, ready: (value: T) => boolea
   throw new Error(`${label}: ${JSON.stringify(value!)}`)
 }
 
-test('desktop host dispatches independent sessions, exchanges messages, exposes history and stops the group', async () => {
+async function collaborationSandbox(overrides: Record<string, string> = {}) {
   const home = await mkdtemp(join(tmpdir(), 'session-collaboration-e2e-'))
   const original = { ...process.env }
   const env = createSandboxedTestEnvironment(home, {
-    CLAUDE_CLI_PATH: fileURLToPath(new URL('../fixtures/mock-sdk-cli.ts', import.meta.url)),
-    CC_HAHA_DISABLE_TERMINAL_SHELL_ENV: '1', MOCK_SDK_STREAM_DELAY_MS: '100',
-    DISABLE_TELEMETRY: '1', DISABLE_ERROR_REPORTING: '1', DISABLE_AUTOUPDATER: '1',
+    DISABLE_TELEMETRY: '1', DISABLE_ERROR_REPORTING: '1', DISABLE_AUTOUPDATER: '1', ...overrides,
   })
   for (const key of Object.keys(process.env)) delete process.env[key]
   Object.assign(process.env, env)
+  return {
+    home, configDir: env.CLAUDE_CONFIG_DIR!,
+    async cleanup() {
+      for (const key of Object.keys(process.env)) delete process.env[key]
+      Object.assign(process.env, original)
+      await rm(home, { recursive: true, force: true })
+    },
+  }
+}
+
+test('desktop host dispatches independent sessions, exchanges messages, exposes history and stops the group', async () => {
+  const { home, cleanup } = await collaborationSandbox({
+    CLAUDE_CLI_PATH: fileURLToPath(new URL('../fixtures/mock-sdk-cli.ts', import.meta.url)), MOCK_SDK_STREAM_DELAY_MS: '100',
+  })
   let server: ReturnType<typeof Bun.serve> | undefined
   let socket: WebSocket | undefined
   let shutdown: (() => Promise<void>) | undefined
@@ -139,8 +151,55 @@ test('desktop host dispatches independent sessions, exchanges messages, exposes 
     socket?.close()
     await shutdown?.()
     server?.stop(true)
-    for (const key of Object.keys(process.env)) delete process.env[key]
-    Object.assign(process.env, original)
-    await rm(home, { recursive: true, force: true })
+    await cleanup()
   }
 }, 30_000)
+
+test('delegation polling quarantines a zero-filled store once and the same host can persist new work', async () => {
+  const { home, configDir, cleanup } = await collaborationSandbox()
+  const directory = join(configDir, 'cc-haha', 'session-collaboration')
+  const statePath = join(directory, 'state.json')
+  const original = Buffer.alloc(612)
+  let server: ReturnType<typeof Bun.serve> | undefined
+  let shutdown: (() => Promise<void>) | undefined
+  try {
+    await mkdir(directory, { recursive: true })
+    await writeFile(statePath, original)
+    const runtime = await import('../../index.js')
+    const { diagnosticsService } = await import('../../services/diagnosticsService.js')
+    shutdown = runtime.stopServerRuntimeForShutdown
+    server = runtime.startServer(0, '127.0.0.1')
+    const base = `http://127.0.0.1:${server.port}`
+    const created = await fetch(`${base}/api/sessions`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ workDir: home }) })
+    expect(created.ok).toBe(true)
+    const { sessionId } = await created.json()
+    const route = `/api/session-collaboration/${sessionId}/delegation`
+    const poll = () => fetch(base + route)
+    const responses = await Promise.all([poll(), poll()])
+    responses.push(await poll())
+    expect(responses.map(r => r.status)).toEqual([200, 200, 200])
+    const snapshots = await Promise.all(responses.map(r => r.json()))
+    const backup = snapshots[0].stateResetBackup
+    expect(backup).toMatch(/^state\.json\.corrupt-/)
+    for (const snapshot of snapshots) {
+      expect(snapshot).toMatchObject({ stateResetBackup: backup, batches: [], status: { revision: 0, members: [], messages: [] } })
+    }
+    // Polling alone must not create a replacement file (or another backup).
+    expect(await readdir(directory)).toEqual([backup])
+    expect(await readFile(join(directory, backup))).toEqual(original)
+    await diagnosticsService.drainForMigration()
+    const events = (await readFile(diagnosticsService.getDiagnosticsPath(), 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+    expect(events.filter(e => e.type === 'session_collaboration_state_reset')).toHaveLength(1)
+    expect(events.filter(e => e.type === 'api_request_failed' && e.details?.path === route)).toHaveLength(0)
+
+    const stopped = await fetch(`${base}/api/session-collaboration/${sessionId}/stop`, { method: 'POST' })
+    expect(stopped.status).toBe(200)
+    expect(JSON.parse(await readFile(statePath, 'utf8')).members[sessionId].stopped).toBe(true)
+    expect((await (await poll()).json()).status.members).toMatchObject([{ sessionId, stopped: true }])
+    expect(await readFile(join(directory, backup))).toEqual(original)
+  } finally {
+    await shutdown?.()
+    server?.stop(true)
+    await cleanup()
+  }
+})

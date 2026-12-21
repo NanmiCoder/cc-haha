@@ -449,3 +449,97 @@ test('UI immediate change answers before running sessions are stopped and restar
   await until(() => service.listModelChanges('root'), changes => changes[0]?.state === 'applied')
   expect(applied).toEqual([child.sessionId])
 })
+
+test('propose, updateBatch and confirmBatch forward workDir and worktreeMode and guard created entries', async () => {
+  const createCalls: Array<{ workDir?: string; worktreeMode?: string }> = []
+  deps.sessions.create = async (_caller, createInput) => {
+    createCalls.push({ workDir: createInput.workDir, worktreeMode: createInput.worktreeMode })
+    return { sessionId: `child-${++created}`, workDir: createInput.workDir ?? '/repo' }
+  }
+  const proposal = await service.propose('root', {
+    requestId: 'wt-batch',
+    sessions: [
+      { id: 'review', prompt: 'Review diff', workDir: '/repo-ui', worktreeMode: 'direct' },
+      { id: 'refactor', prompt: 'Try refactor', worktreeMode: 'new' },
+    ],
+  })
+  expect(proposal.sessions.map(item => ({ id: item.id, workDir: item.workDir, worktreeMode: item.worktreeMode }))).toEqual([
+    { id: 'review', workDir: '/repo-ui', worktreeMode: 'direct' },
+    { id: 'refactor', workDir: undefined, worktreeMode: 'new' },
+  ])
+
+  const updated = await service.updateBatch('root', proposal.id, proposal.revision, [
+    { id: 'review', workDir: null, worktreeMode: 'direct' },
+    { id: 'refactor', workDir: '/repo-exp', worktreeMode: 'direct' },
+  ])
+  expect(updated.sessions.map(item => ({ id: item.id, workDir: item.workDir, worktreeMode: item.worktreeMode }))).toEqual([
+    { id: 'review', workDir: undefined, worktreeMode: 'direct' },
+    { id: 'refactor', workDir: '/repo-exp', worktreeMode: 'direct' },
+  ])
+
+  const launched = await service.confirmBatch('root', updated.id, updated.revision)
+  expect(launched.state).toBe('launched')
+  expect(createCalls).toEqual([
+    { workDir: undefined, worktreeMode: 'direct' },
+    { workDir: '/repo-exp', worktreeMode: 'direct' },
+  ])
+  const runtimes = await service.getMemberRuntimes('root')
+  expect(runtimes.map(item => ({ sessionId: item.sessionId, workDir: item.workDir }))).toEqual([
+    { sessionId: 'child-1', workDir: '/repo' },
+    { sessionId: 'child-2', workDir: '/repo-exp' },
+  ])
+
+  // An entry that already created its session during a partial failure cannot change workspace.
+  let failSecond = true
+  deps.sessions.create = async (_caller, createInput) => {
+    if (failSecond && createInput.prompt === 'second') throw new Error('disk full')
+    return { sessionId: `child-${++created}`, workDir: createInput.workDir ?? '/repo' }
+  }
+  const partial = await service.propose('root', { requestId: 'partial-wt', sessions: [{ id: 'a', prompt: 'first' }, { id: 'b', prompt: 'second' }] })
+  const failed = await service.confirmBatch('root', partial.id, partial.revision)
+  expect(failed.state).toBe('failed')
+  await expect(service.updateBatch('root', failed.id, failed.revision, [{ id: 'a', worktreeMode: 'new' }])).rejects.toThrow('Workspace cannot be changed')
+  const editedSecond = await service.updateBatch('root', failed.id, failed.revision, [{ id: 'b', worktreeMode: 'new' }])
+  expect(editedSecond.sessions.find(item => item.id === 'b')?.worktreeMode).toBe('new')
+})
+
+test('migration of legacy persisted batch and member fixtures loads without worktreeMode or workDir and falls back cleanly', async () => {
+  const createCalls: Array<{ workDir?: string; worktreeMode?: string }> = []
+  deps.sessions.create = async (_caller, createInput) => {
+    createCalls.push({ workDir: createInput.workDir, worktreeMode: createInput.worktreeMode })
+    return { sessionId: `child-${++created}`, workDir: '/repo' }
+  }
+  deps.sessions.workDir = async id => (id === 'legacy-child' ? '/repo' : null)
+  await writeFile(deps.statePath, JSON.stringify({
+    version: 1,
+    revision: 3,
+    futureField: { preserve: true },
+    members: {
+      root: { sessionId: 'root', rootSessionId: 'root', parentSessionId: null, state: 'idle', stopped: false },
+      'legacy-child': { sessionId: 'legacy-child', rootSessionId: 'root', parentSessionId: 'root', state: 'running', stopped: false },
+    },
+    messages: [],
+    batches: {
+      'root:legacy': {
+        id: 'root:legacy',
+        callerSessionId: 'root',
+        requestId: 'legacy',
+        revision: 1,
+        state: 'review',
+        stopEpoch: 0,
+        input: '{}',
+        sessions: [{ id: '1', prompt: 'Legacy review', runtime }],
+      },
+    },
+  }))
+  service = new SessionCollaborationService(deps)
+  const runtimes = await service.getMemberRuntimes('root')
+  expect(runtimes).toEqual([expect.objectContaining({ sessionId: 'legacy-child', workDir: '/repo' })])
+
+  const [batch] = await service.listBatches('root')
+  expect(batch?.sessions[0]?.worktreeMode).toBeUndefined()
+  const launched = await service.confirmBatch('root', batch!.id, batch!.revision)
+  expect(launched.state).toBe('launched')
+  expect(createCalls).toEqual([{ workDir: undefined, worktreeMode: undefined }])
+  expect(JSON.parse(await readFile(deps.statePath, 'utf8')).futureField).toEqual({ preserve: true })
+})

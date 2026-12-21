@@ -130,6 +130,7 @@ The computer's proxy handles its connection to Cloudflare; it does not enable a 
 |---|---|
 | Connection keeps waiting or reports a network error | The computer's network, saved proxy mode, and proxy availability; restart the connection after changing settings |
 | Proxy connection failed | Proxy address, port, credentials, and whether it allows Cloudflare connections; provider-specific proxy settings are separate from the global network proxy |
+| Proxy connected but the TLS handshake failed | The proxy sniffs TLS and rewrites the target by domain (v2rayN/xray sniffing, Clash sniffer, and similar). The connector's TLS to the edge uses `h2.cftunnel.com`, which has no public DNS record, so a rewritten target fails the handshake. Set sniffing to `routeOnly` or turn it off, and route `*.argotunnel.com:7844` directly, then retry |
 | Cloudflare rejected the Tunnel Token | The token belongs to another tunnel, was rotated, or the tunnel was deleted. Click **Add a replica** on the tunnel's page and paste the new command |
 | Stuck on Waiting for a Cloudflare route | Add a Published application in the tunnel's Routes whose Service URL matches the local address in cc-haha. Also check that you pasted the command for the same tunnel |
 | Fixed domain fails | Whether DNS for the HTTPS hostname has taken effect, and whether the computer's network and proxy work |

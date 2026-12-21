@@ -6,7 +6,7 @@ import { SearchService } from './searchService.js'
 import { SettingsService } from './settingsService.js'
 import { conversationService } from './conversationService.js'
 import { getRepositoryContext } from './repositoryLaunchService.js'
-import { SessionCollaborationService } from './sessionCollaborationService.js'
+import { BlankCollaborationStateError, SessionCollaborationService } from './sessionCollaborationService.js'
 import { registerSessionTurnAdmissionGuard, observeSessionTurns, type SessionTurnEvent } from './sessionTurnEvents.js'
 import { getSessionTurnState, isSessionTurnStopped, stopSessionTurn, submitSessionTurn, sendToSession } from '../ws/handler.js'
 import { listSessionModels, resolveSessionRuntime, validateSessionRuntime, type SessionRuntimeInput } from './sessionModelCatalog.js'
@@ -22,11 +22,21 @@ export async function resolveCollaborationRuntime(callerSessionId: string, input
   return resolveSessionRuntime(input, inherited ? await getCollaborationRuntime(callerSessionId) : { providerId: null, modelId: '' })
 }
 
+/** Resolve a session's effective execution workspace, preferring any planned/active isolated worktree over the parent placeholder dir. */
+async function resolveEffectiveSessionWorkDir(sessionId: string, fallbackWorkDir?: string): Promise<string | null> {
+  const launchInfo = await sessionService.getSessionLaunchInfo(sessionId)
+  return launchInfo?.worktreeSession?.worktreePath
+    ?? launchInfo?.repository?.worktreePath
+    ?? launchInfo?.workDir
+    ?? fallbackWorkDir
+    ?? await sessionService.getSessionWorkDir(sessionId)
+}
+
 const searchService = new SearchService()
 const settingsService = new SettingsService()
 
 let endpoint = { serverHost: '127.0.0.1', serverPort: 0 }
-type CollaborationOwner = { path: string; service: SessionCollaborationService; ready: Promise<void>; loaded: boolean; recovery?: Promise<void>; recovering: boolean }
+type CollaborationOwner = { path: string; service: SessionCollaborationService; inspection: Promise<void>; loaded: boolean; recovery?: Promise<void>; recovering: boolean }
 let current: CollaborationOwner | undefined
 let unsubscribe: (() => void) | undefined
 let pendingTurnEvents = 0
@@ -42,7 +52,7 @@ export function configureSessionCollaborationHost(serverHost: string, serverPort
   unsubscribe?.()
   // A scheduled task may finish before the first renderer/session access.
   // Read persisted decisions now, including in migration validation mode.
-  void getSessionCollaborationOwner().ready.catch(error => console.error('[SessionCollaboration] State load failed', error))
+  getSessionCollaborationOwner()
   let eventTail: Promise<void> = Promise.resolve()
   const removeGuard = registerSessionTurnAdmissionGuard(async (sessionId, canAdmit) => {
     // Previously emitted lifecycle events belong before this new reservation.
@@ -97,7 +107,7 @@ function getSessionCollaborationOwner(): CollaborationOwner {
           signal?.throwIfAborted()
           const details = new Map(sessionService.getSessionSuggestionMetadata(content.sessions.map(item => item.sessionId)).map(item => [item.id, item]))
           const normalized = needle.toLowerCase()
-          const seen = new Set<string>()
+          const seen = new Set(metadata.sessions.map(session => session.id))
           const bodyOnly = content.sessions.flatMap(item => {
             const detail = details.get(item.sessionId)
             // The metadata page is authoritative for title/project matches;
@@ -116,6 +126,8 @@ function getSessionCollaborationOwner(): CollaborationOwner {
             indexUnavailable: content.indexUnavailable,
           }
         },
+        listByIds: (sessionIds, options) => sessionService.listSessionMetadataByIds(sessionIds, options),
+        referencedSessionIds: (sessionId, signal) => sessionService.getSessionReferencedIds(sessionId, signal),
         read: (sessionId, options) => sessionService.getSessionHistoryPage(sessionId, { ...options, projectContext: false }),
         exists: async sessionId => Boolean(await sessionService.getSessionSummary(sessionId)),
         existsForPower: sessionId => sessionService.hasSessionStrict(sessionId),
@@ -134,6 +146,24 @@ function getSessionCollaborationOwner(): CollaborationOwner {
           return titles
         },
         teamMemberIdentities: listLeadTeamMemberIdentities,
+        workDir: sessionId => resolveEffectiveSessionWorkDir(sessionId),
+        async workspaceContext(callerSessionId) {
+          const workDir = await sessionService.getSessionWorkDir(callerSessionId)
+          if (!workDir) return { workDir: null, isGitRepo: false, worktrees: [] }
+          const repository = await getRepositoryContext(workDir, { worktreesOnly: true })
+          if (repository.state === 'ok') {
+            return {
+              workDir: repository.workDir,
+              isGitRepo: true,
+              worktrees: repository.worktrees,
+            }
+          }
+          return {
+            workDir: repository.workDir || workDir,
+            isGitRepo: false,
+            worktrees: [],
+          }
+        },
         async create(callerSessionId, input) {
           const workDir = input.workDir ?? await sessionService.getSessionWorkDir(callerSessionId)
           if (!workDir) throw new ApiError(409, 'The source session working directory is unavailable', 'SESSION_WORKSPACE_UNAVAILABLE')
@@ -145,13 +175,17 @@ function getSessionCollaborationOwner(): CollaborationOwner {
           const selection = input.runtime
             ? await validateSessionRuntime(input.runtime)
             : await resolveCollaborationRuntime(callerSessionId, input)
-          const created = await sessionService.createSession(workDir, repository.state === 'ok' ? { worktree: true } : undefined, permissionMode)
+          const useNewWorktree = repository.state === 'ok' && input.worktreeMode === 'new'
+          const created = await sessionService.createSession(workDir, useNewWorktree ? { worktree: true } : undefined, permissionMode)
           await sessionService.appendSessionMetadata(created.sessionId, {
             workDir: created.workDir, customTitle: input.title ?? input.prompt.slice(0, 80),
             permissionMode, runtimeProviderId: selection.providerId,
             runtimeModelId: selection.modelId, effortLevel: selection.effortLevel, openAIFastMode: selection.openAIFastMode ?? false,
           })
-          return created
+          const effectiveWorkDir = useNewWorktree
+            ? (await resolveEffectiveSessionWorkDir(created.sessionId, created.workDir)) ?? created.workDir
+            : created.workDir
+          return { ...created, workDir: effectiveWorkDir }
         },
       },
       runtime: {
@@ -185,29 +219,48 @@ function getSessionCollaborationOwner(): CollaborationOwner {
         async stop(sessionId) { stopSessionTurn(sessionId) },
       },
     })
-    const owner: CollaborationOwner = { path, service, ready: Promise.resolve(), loaded: false, recovering: false }
+    const owner: CollaborationOwner = { path, service, inspection: Promise.resolve(), loaded: false, recovering: false }
     current = owner
     powerActivityClock.changed()
-    owner.ready = service.loadForPowerActivity().then(() => {
-      owner.loaded = true
-      if (current === owner) powerActivityClock.changed()
+    owner.inspection = inspectForPower(owner).catch(error => {
+      // Keep power busy. Normal access retries from disk and can quarantine a blank file.
+      if (!(error instanceof BlankCollaborationStateError)) console.error('[SessionCollaboration] State load failed', error)
     })
   }
   return current
 }
 
+async function inspectForPower(owner: CollaborationOwner): Promise<void> {
+  await owner.service.loadForPowerActivity()
+  owner.loaded = true
+  if (current === owner) powerActivityClock.changed()
+}
+
+async function recoverOwner(owner: CollaborationOwner): Promise<void> {
+  owner.recovering = true
+  powerActivityClock.changed()
+  try {
+    await owner.service.recover()
+    owner.loaded = true
+  } catch (error) {
+    owner.loaded = false
+    owner.recovery = undefined
+    throw error
+  } finally {
+    owner.recovering = false
+    if (current === owner) powerActivityClock.changed()
+  }
+}
+
 export async function getSessionCollaborationService(): Promise<SessionCollaborationService> {
   const owner = getSessionCollaborationOwner()
-  await owner.ready
+  await owner.inspection
   // Validation may inspect the loaded state but must not rewrite it. Normal
   // API/admission access owns recovery, and migration drain waits for its writes.
-  if (!migrationMaintenance.isActive && !owner.recovery) {
-    owner.recovering = true
-    powerActivityClock.changed()
-    owner.recovery = migrationMaintenance.track(owner.service.recover().then(() => {
-      owner.recovering = false
-      if (current === owner) powerActivityClock.changed()
-    }))
+  if (migrationMaintenance.isActive) {
+    if (!owner.loaded && !owner.recovery) await inspectForPower(owner)
+  } else if (!owner.recovery) {
+    owner.recovery = migrationMaintenance.track(recoverOwner(owner))
   }
   await owner.recovery
   return owner.service

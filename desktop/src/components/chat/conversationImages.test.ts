@@ -81,4 +81,41 @@ describe('collectConversationImages', () => {
       { src: '', name: 'result.png', path, inline },
     ])
   })
+
+  it('collects Antigravity file:// and relative Markdown image links without duplicating inline Markdown images', () => {
+    const artifactPath = '/Users/nanmi/.gemini/antigravity-cli/brain/c35ad68f/shanghai_bund_v3.jpg'
+    const images = collectConversationImages([
+      assistant([
+        `- [shanghai_bund_v3.jpg](file://${artifactPath})`,
+        '- [poster.jpg](outputs/poster.jpg)',
+        '![inline](file:///Users/nanmi/inline.png)',
+        '![rel](outputs/inline-rel.png)',
+      ].join('\n')),
+    ], context)
+
+    expect(images).toEqual([
+      { src: `${context.baseUrl}/api/filesystem/file?path=${encodeURIComponent('/Users/nanmi/inline.png')}`, name: 'inline.png', path: '/Users/nanmi/inline.png' },
+      { src: `${context.baseUrl}/preview-fs/gallery-session/outputs/inline-rel.png`, name: 'inline-rel.png', path: '/tmp/project/outputs/inline-rel.png' },
+      { src: localImageFileUrl(artifactPath), name: 'shanghai_bund_v3.jpg', path: artifactPath },
+      { src: `${context.baseUrl}/preview-fs/gallery-session/outputs/poster.jpg`, name: 'poster.jpg', path: '/tmp/project/outputs/poster.jpg' },
+    ])
+  })
+
+  it('preserves percent/hash filenames and percent-encoded Windows drive file:// URLs without double decoding or duplication', () => {
+    const images = collectConversationImages([
+      assistant([
+        '[100%](outputs/100%25.png)',
+        '[v1](outputs/v%231.png)',
+        '![win](file:///C%3A/Users/me/poster.jpg)',
+        '[![badge](outputs/badge.png)](https://example.com)',
+      ].join('\n')),
+    ], context)
+
+    expect(images).toEqual([
+      { src: `${context.baseUrl}/api/filesystem/file?path=${encodeURIComponent('C:/Users/me/poster.jpg')}`, name: 'poster.jpg', path: 'C:/Users/me/poster.jpg' },
+      { src: `${context.baseUrl}/preview-fs/gallery-session/outputs/badge.png`, name: 'badge.png', path: '/tmp/project/outputs/badge.png' },
+      { src: `${context.baseUrl}/preview-fs/gallery-session/outputs/100%25.png`, name: '100%', path: '/tmp/project/outputs/100%.png' },
+      { src: `${context.baseUrl}/preview-fs/gallery-session/outputs/v%231.png`, name: 'v1', path: '/tmp/project/outputs/v#1.png' },
+    ])
+  })
 })

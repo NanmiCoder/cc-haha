@@ -1,7 +1,7 @@
 import { ApiError } from '../middleware/errorHandler.js'
 
 export function splitSessionReferenceContext(text: string): { content: string; sessionReferences?: { sessionId: string }[] } {
-  const match = /\n\n<session_references>\n[^\n]*\n(\[[^\n]*\])\n<\/session_references>$/.exec(text)
+  const match = /(?:^|\n\n)<session_references>\n[^\n]*\n(\[[^\n]*\])\n<\/session_references>$/.exec(text)
   if (!match) return { content: text }
   try {
     const references: unknown = JSON.parse(match[1]!)

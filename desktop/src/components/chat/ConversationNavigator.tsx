@@ -151,7 +151,7 @@ export function ConversationNavigator({
       data-testid="conversation-navigator"
       data-mode={mode}
       aria-label={t('chat.conversationNavigator.label')}
-      className={`absolute top-1/2 z-30 flex max-h-[64%] -translate-y-1/2 flex-col overflow-visible ${modeStyles.position}`}
+      className={`absolute top-1/2 z-[var(--z-nav)] flex max-h-[64%] -translate-y-1/2 flex-col overflow-visible ${modeStyles.position}`}
     >
       <div
         className={`conversation-navigation-scroll flex max-h-full flex-col items-start gap-px overflow-y-auto overflow-x-hidden py-1.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden ${modeStyles.lane}`}
@@ -233,7 +233,7 @@ export function ConversationNavigator({
           id="conversation-navigation-preview"
           data-testid="conversation-navigation-preview"
           role="tooltip"
-          className="dropdown-glass popover-motion fixed z-[var(--z-tooltip)] w-[min(320px,calc(100vw-88px))] -translate-y-1/2 rounded-[var(--radius-lg)] px-3.5 py-2.5 text-left"
+          className="dropdown-glass popover-motion fixed z-[var(--z-tooltip)] w-[min(320px,calc(100vw-88px))] -translate-y-1/2 rounded-[var(--radius-xl)] px-3.5 py-2.5 text-left"
           style={{ left: previewPosition.left, top: previewPosition.top }}
         >
           <div className="mb-1 text-[11px] font-medium tabular-nums text-[var(--color-text-tertiary)]">

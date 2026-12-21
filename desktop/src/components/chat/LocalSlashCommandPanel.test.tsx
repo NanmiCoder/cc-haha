@@ -142,6 +142,16 @@ describe('LocalSlashCommandPanel', () => {
     expect(sessionsApiMock.getInspection).toHaveBeenCalledTimes(3)
   })
 
+  it.each(['transcript', 'current_process'] as const)('renders %s usage durations in milliseconds', async (source) => {
+    sessionsApiMock.getInspection.mockResolvedValue({
+      ...baseInspection,
+      usage: { source, totalDuration: 125_500, totalAPIDuration: 340, models: [] },
+    })
+    render(<LocalSlashCommandPanel command="cost" sessionId="session-1" onClose={vi.fn()} />)
+    expect(await screen.findByText('2m 06s')).toBeInTheDocument()
+    expect(screen.getByText(source === 'transcript' ? '0ms' : '340ms')).toBeInTheDocument()
+  })
+
   it('discards in-flight inspection results when switching tabs or sessions', async () => {
     let resolveOldUsage!: (value: SessionInspectionResponse) => void
     let resolveOldContext!: (value: SessionInspectionResponse) => void

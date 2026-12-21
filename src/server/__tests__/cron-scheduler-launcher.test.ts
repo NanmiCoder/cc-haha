@@ -250,6 +250,29 @@ describe('cron scheduler launcher resolution', () => {
     ])
   })
 
+  it('enables TRANSCRIPT_CLASSIFIER and POWERSHELL_AUTO_MODE in source bun fallback', async () => {
+    const sourceRoot = path.join(tmpDir, 'source')
+    await createSourceRoot(sourceRoot)
+
+    const args = buildCronCliArgs(['--print'], {
+      cliPath: '',
+      execPath: path.join(tmpDir, 'bun'),
+      cwd: sourceRoot,
+      moduleDir: path.join(tmpDir, 'missing-module'),
+      env: {},
+    })
+
+    expect(args).toEqual([
+      'bun',
+      '--feature=TRANSCRIPT_CLASSIFIER',
+      '--feature=POWERSHELL_AUTO_MODE',
+      '--preload',
+      path.join(sourceRoot, 'preload.ts'),
+      path.join(sourceRoot, 'src', 'entrypoints', 'cli.tsx'),
+      '--print',
+    ])
+  })
+
   it('builds hidden CLI spawn options for scheduled task subprocesses', () => {
     const env = { CLAUDECODE: '1' }
 
@@ -449,6 +472,7 @@ describe('cron scheduler launcher resolution', () => {
     expect(env.CC_HAHA_LOCAL_ACCESS_TOKEN).toBe('desktop-local-secret')
     expect(env.CLAUDE_CODE_ATTRIBUTION_HEADER).toBe('0')
     expect(env.CLAUDE_CODE_ENTRYPOINT).toBe('sdk-cli')
+    expect(env.CC_HAHA_TRANSCRIPT_ENTRYPOINT).toBe('claude-desktop')
   })
 
   unixOnly('executeTask applies direct, system, and manual network settings to the sidecar', async () => {

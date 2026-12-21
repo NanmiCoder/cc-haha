@@ -48,6 +48,7 @@ export type TeamMember = {
 
 export type TeamDetail = {
   name: string
+  description?: string
   incarnationId?: string
   leadAgentId?: string
   leadSessionId?: string
@@ -90,6 +91,7 @@ export type TeamWorkbenchSnapshot = {
   team: TeamDetail
   tasks: TeamWorkbenchTask[]
   messages: TeamWorkbenchMessage[]
+  stoppedWorkerIds?: string[]
   deletedAt?: string
 }
 

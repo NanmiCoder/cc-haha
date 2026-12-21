@@ -12,10 +12,14 @@
 
 import { z } from 'zod'
 import { hahaOAuthService } from '../services/hahaOAuthService.js'
+import { parseOAuthCallbackInput } from '../services/oauthCallbackParser.js'
 import { ApiError, errorResponse } from '../middleware/errorHandler.js'
 
 const StartRequestSchema = z.object({
-  serverPort: z.number().int().positive(),
+  serverPort: z.number().int().positive().optional(),
+  manual: z.boolean().optional(),
+}).refine((data) => data.manual === true || typeof data.serverPort === 'number', {
+  message: 'serverPort (positive integer) required unless manual=true',
 })
 
 function html(body: string): Response {
@@ -46,10 +50,36 @@ export async function handleHahaOAuthApi(
       }
       const session = hahaOAuthService.startSession({
         serverPort: parsed.data.serverPort,
+        manual: parsed.data.manual === true,
       })
       return Response.json({
         authorizeUrl: session.authorizeUrl,
         state: session.state,
+        manual: session.isManual,
+      })
+    }
+
+    if (action === 'complete' && req.method === 'POST') {
+      let body: unknown
+      try {
+        body = await req.json()
+      } catch {
+        throw ApiError.badRequest('Invalid JSON body')
+      }
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        throw ApiError.badRequest('JSON object body required')
+      }
+      const parsed = parseOAuthCallbackInput(body as Record<string, unknown>)
+      if (!parsed) {
+        throw ApiError.badRequest('Valid authorization code and state (or pasted code#state / callback URL) required')
+      }
+      const tokens = await hahaOAuthService.completeSession(parsed.code, parsed.state)
+      return Response.json({
+        ok: true,
+        loggedIn: true,
+        expiresAt: tokens.expiresAt,
+        scopes: tokens.scopes,
+        subscriptionType: tokens.subscriptionType,
       })
     }
 
@@ -111,7 +141,7 @@ function renderCallbackPage(success: boolean, errorMsg: string | null): string {
     return `<!doctype html>
 <html><head><meta charset="utf-8"><title>Login Success</title>
 <style>body{font-family:-apple-system,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#fafafa;color:#333}.card{text-align:center;padding:40px;background:white;border-radius:12px;box-shadow:0 4px 16px rgba(0,0,0,.06)}h1{color:#16a34a;margin:0 0 12px}p{color:#666}</style>
-</head><body><div class="card"><h1>✓ Login Successful</h1><p>You can close this window and return to Claude Code Haha.</p></div>
+</head><body><div class="card"><h1>✓ Login Successful</h1><p>You can close this window and return to cc-haha.</p></div>
 <script>setTimeout(() => window.close(), 1500)</script>
 </body></html>`
   }

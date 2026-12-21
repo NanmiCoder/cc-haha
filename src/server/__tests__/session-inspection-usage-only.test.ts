@@ -39,6 +39,8 @@ const usageSnapshot = {
   totalAPIDuration: 42_000,
   totalDecodeDuration: 12_000,
   totalTtftDuration: 3_000,
+  totalTtftCount: 2,
+  lastTtftDuration: 1_200,
   totalDuration: 600,
   totalLinesAdded: 0,
   totalLinesRemoved: 0,

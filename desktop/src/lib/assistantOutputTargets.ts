@@ -38,6 +38,8 @@ export type AssistantOutputTarget = {
   normalizedPath?: string
   confidence: 'high'
   source: AssistantOutputTargetSource
+  /** True for `![alt](...)` Markdown image embeds that MarkdownRenderer already renders inline. */
+  isMarkdownImage?: boolean
   /**
    * Other names a bare prose mention may really be (`报告v2.docx` for `v2.docx`),
    * longest first, in the same directory. Text cannot choose between them; the
@@ -224,6 +226,7 @@ export function collectAssistantOutputMentions(
       normalizedPath: fileTarget.normalizedPath,
       confidence: 'high',
       source: 'markdown-link',
+      ...(match.isImage ? { isMarkdownImage: true } : {}),
     }, createFileKey(fileTarget), match.start, filePath)
   }
 
@@ -800,6 +803,13 @@ function extractMarkdownLinks(content: string): MarkdownLinkMatch[] {
       continue
     }
 
+    // Linked image syntax (`[![badge](img.png)](url)`) has an inner `[` before
+    // the first `]`; skip the outer `[` so the loop parses the inner `![badge](img.png)`
+    // with `isImage: true`.
+    if (content.slice(index + 1, labelEnd).includes('[')) {
+      continue
+    }
+
     const destinationEnd = findMarkdownDestinationEnd(content, labelEnd + 2)
 
     if (destinationEnd === -1) {
@@ -969,14 +979,14 @@ function extractDirectoryTreeFileMatchesFromBlock(block: FencedCodeBlock): Direc
       continue
     }
 
-    const entryMatch = line.match(/^(\s*)(?:[│|]\s*)*[├└]──\s+(.+?)\s*$/u)
+    const entryMatch = line.match(/^([ \t│|]*)[├└]──\s+(.+?)\s*$/u)
     if (!entryMatch) {
       offset += line.length
       continue
     }
 
     const rawPrefix = entryMatch[1] ?? ''
-    const level = Math.floor(rawPrefix.replace(/[│|]/g, ' ').length / 4)
+    const level = Math.floor(rawPrefix.length / 4)
     const entryName = stripTreeEntryComment(entryMatch[2] ?? '')
 
     if (!entryName || entryName === '.' || entryName === '..') {

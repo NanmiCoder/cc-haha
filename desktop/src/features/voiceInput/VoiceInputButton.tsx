@@ -90,7 +90,10 @@ export function VoiceInputButton({ dictation, blocked = false, mobile = false }:
       : t('voice.composer.needsModel')
 
   return (
-    <div data-testid="voice-input" className="relative flex shrink-0 items-center">
+    // Intentionally omit `relative`: the composer card (`composer-glass relative`)
+    // is the containing block so voice notices float cleanly above the card
+    // instead of covering the dictated text inside the editor.
+    <div data-testid="voice-input" className="flex shrink-0 items-center">
       <IconButton
         icon={<Mic size={mobile ? 20 : 16} strokeWidth={1.75} aria-hidden="true" />}
         label={label}
@@ -136,7 +139,7 @@ export function VoiceInputButton({ dictation, blocked = false, mobile = false }:
           data-testid="voice-input-pending"
           className={[
             'dropdown-glass popover-motion absolute bottom-full right-0 z-[var(--z-popover)] mb-2 flex w-72 max-w-[calc(100vw-2rem)] flex-col gap-2',
-            'rounded-[var(--radius-lg)] p-3',
+            'rounded-[var(--radius-xl)] p-3',
           ].join(' ')}
         >
           <p className="text-xs text-[var(--color-text-tertiary)]">{t('voice.composer.pendingHint')}</p>

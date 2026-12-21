@@ -8,42 +8,84 @@ function Probe() {
   return <div data-testid="viewport-state">{isMobile ? 'mobile' : 'desktop'}</div>
 }
 
-function createMatchMediaController(initialMatches = false, legacy = false) {
-  let matches = initialMatches
-  const listeners = new Set<(event: MediaQueryListEvent) => void>()
+type QueryState = Record<string, boolean>
+
+function createMatchMediaController(initialMatches: boolean | QueryState = false, legacy = false) {
+  const state: QueryState = typeof initialMatches === 'boolean'
+    ? {
+        '(max-width: 767px)': initialMatches,
+        '(pointer: coarse)': false,
+        '(pointer: fine)': false,
+      }
+    : { ...initialMatches }
+  const listenersByQuery = new Map<string, Set<(event: MediaQueryListEvent) => void>>()
+  const getSet = (query: string) => {
+    let set = listenersByQuery.get(query)
+    if (!set) {
+      set = new Set()
+      listenersByQuery.set(query, set)
+    }
+    return set
+  }
+
   const addListener = vi.fn((listener: (event: MediaQueryListEvent) => void) => {
-    listeners.add(listener)
+    getSet('__legacy__').add(listener)
   })
   const removeListener = vi.fn((listener: (event: MediaQueryListEvent) => void) => {
-    listeners.delete(listener)
+    getSet('__legacy__').delete(listener)
   })
 
-  const matchMedia = vi.fn().mockImplementation((query: string) => ({
-    matches,
-    media: query,
-    onchange: null,
-    addEventListener: legacy ? undefined : vi.fn((type: string, listener: (event: MediaQueryListEvent) => void) => {
-      if (type === 'change') listeners.add(listener)
-    }),
-    removeEventListener: legacy ? undefined : vi.fn((type: string, listener: (event: MediaQueryListEvent) => void) => {
-      if (type === 'change') listeners.delete(listener)
-    }),
-    addListener,
-    removeListener,
-    dispatchEvent: vi.fn(),
-  }))
+  const matchMedia = vi.fn().mockImplementation((query: string) => {
+    const queryListeners = getSet(query)
+    return {
+      get matches() {
+        return Boolean(state[query])
+      },
+      media: query,
+      onchange: null,
+      addEventListener: legacy ? undefined : vi.fn((type: string, listener: (event: MediaQueryListEvent) => void) => {
+        if (type === 'change') queryListeners.add(listener)
+      }),
+      removeEventListener: legacy ? undefined : vi.fn((type: string, listener: (event: MediaQueryListEvent) => void) => {
+        if (type === 'change') queryListeners.delete(listener)
+      }),
+      addListener: (listener: (event: MediaQueryListEvent) => void) => {
+        queryListeners.add(listener)
+        addListener(listener)
+      },
+      removeListener: (listener: (event: MediaQueryListEvent) => void) => {
+        queryListeners.delete(listener)
+        removeListener(listener)
+      },
+      dispatchEvent: vi.fn(),
+    }
+  })
 
   return {
     matchMedia,
     addListener,
     removeListener,
-    emit(nextMatches: boolean) {
-      matches = nextMatches
-      const event = { matches: nextMatches, media: '(max-width: 767px)' } as MediaQueryListEvent
-      listeners.forEach((listener) => listener(event))
+    emit(nextMatches: boolean, query = '(max-width: 767px)') {
+      state[query] = nextMatches
+      const event = { matches: nextMatches, media: query } as MediaQueryListEvent
+      getSet(query).forEach((listener) => listener(event))
+    },
+    emitAll(updates: QueryState) {
+      for (const [query, nextMatches] of Object.entries(updates)) {
+        state[query] = nextMatches
+      }
+      for (const [query, nextMatches] of Object.entries(updates)) {
+        const event = { matches: nextMatches, media: query } as MediaQueryListEvent
+        getSet(query).forEach((listener) => listener(event))
+      }
     },
     getListenerCount() {
-      return listeners.size
+      let total = 0
+      for (const [query, set] of listenersByQuery) {
+        if (query === '__legacy__') continue
+        total += set.size
+      }
+      return total
     },
   }
 }
@@ -53,6 +95,7 @@ describe('useMobileViewport', () => {
 
   afterEach(() => {
     cleanup()
+    document.documentElement.removeAttribute('data-touch-h5')
     if (originalMatchMedia) {
       window.matchMedia = originalMatchMedia
     } else {
@@ -68,7 +111,7 @@ describe('useMobileViewport', () => {
     expect(screen.getByTestId('viewport-state')).toHaveTextContent('desktop')
   })
 
-  it('tracks viewport changes and removes the listener on cleanup', () => {
+  it('tracks viewport and pointer changes and removes all listeners on cleanup', () => {
     const controller = createMatchMediaController(false)
     window.matchMedia = controller.matchMedia as typeof window.matchMedia
 
@@ -76,7 +119,9 @@ describe('useMobileViewport', () => {
 
     expect(screen.getByTestId('viewport-state')).toHaveTextContent('desktop')
     expect(controller.matchMedia).toHaveBeenCalledWith('(max-width: 767px)')
-    expect(controller.getListenerCount()).toBe(1)
+    expect(controller.matchMedia).toHaveBeenCalledWith('(pointer: coarse)')
+    expect(controller.matchMedia).toHaveBeenCalledWith('(pointer: fine)')
+    expect(controller.getListenerCount()).toBe(3)
 
     act(() => {
       controller.emit(true)
@@ -104,7 +149,7 @@ describe('useMobileViewport', () => {
 
     const { unmount } = render(<Probe />)
 
-    expect(controller.addListener).toHaveBeenCalledTimes(1)
+    expect(controller.addListener).toHaveBeenCalledTimes(3)
 
     act(() => {
       controller.emit(true)
@@ -114,7 +159,7 @@ describe('useMobileViewport', () => {
 
     unmount()
 
-    expect(controller.removeListener).toHaveBeenCalledTimes(1)
+    expect(controller.removeListener).toHaveBeenCalledTimes(3)
     expect(controller.getListenerCount()).toBe(0)
   })
 
@@ -123,11 +168,31 @@ describe('useMobileViewport', () => {
     window.matchMedia = controller.matchMedia as typeof window.matchMedia
     document.documentElement.setAttribute('data-touch-h5', 'true')
 
-    try {
-      render(<Probe />)
-      expect(screen.getByTestId('viewport-state')).toHaveTextContent('mobile')
-    } finally {
-      document.documentElement.removeAttribute('data-touch-h5')
-    }
+    render(<Probe />)
+    expect(screen.getByTestId('viewport-state')).toHaveTextContent('mobile')
+  })
+
+  it('reacts to 2-in-1 / tablet pointer dock and undock transitions dynamically', () => {
+    const controller = createMatchMediaController({
+      '(max-width: 767px)': false,
+      '(pointer: coarse)': false,
+      '(pointer: fine)': true,
+    })
+    window.matchMedia = controller.matchMedia as typeof window.matchMedia
+
+    render(<Probe />)
+    expect(screen.getByTestId('viewport-state')).toHaveTextContent('desktop')
+
+    // Detaching keyboard switches primary pointer to coarse touch.
+    act(() => {
+      controller.emitAll({ '(pointer: coarse)': true, '(pointer: fine)': false })
+    })
+    expect(screen.getByTestId('viewport-state')).toHaveTextContent('mobile')
+
+    // Re-docking keyboard/trackpad returns primary pointer to fine mouse.
+    act(() => {
+      controller.emitAll({ '(pointer: coarse)': false, '(pointer: fine)': true })
+    })
+    expect(screen.getByTestId('viewport-state')).toHaveTextContent('desktop')
   })
 })

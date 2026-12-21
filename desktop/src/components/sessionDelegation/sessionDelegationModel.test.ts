@@ -2,8 +2,13 @@ import { describe, expect, it } from 'vitest'
 import type { SessionDelegationSnapshot } from '@/api/sessionCollaboration'
 import {
   buildDelegatedSessionRows,
+  buildWorkspaceOptions,
   delegationChangeSummaries,
   delegationDecisionBatches,
+  isolateWorkspaceDraft,
+  parseWorkspaceOption,
+  sharedDirectEntryKeys,
+  workspaceOptionValue,
 } from './sessionDelegationModel'
 
 const deepseek = { providerId: 'deepseek', modelId: 'deepseek-flash[1m]' }
@@ -108,4 +113,90 @@ it('keeps only unfinished changes and decision batches for the surfaces that sho
   expect(delegationDecisionBatches(snapshot)).toEqual([])
   snapshot.batches[0]!.state = 'review'
   expect(delegationDecisionBatches(snapshot).map(batch => batch.id)).toEqual(['batch'])
+})
+
+describe('workspace options and shared-directory concurrency detection', () => {
+  const t = ((key: string, params?: Record<string, string | number>) => {
+    if (key === 'delegation.workspaceCurrentBranch') return `Current workspace (${params?.branch})`
+    if (key === 'delegation.workspaceCurrent') return 'Current workspace'
+    if (key === 'delegation.workspaceNewWorktree') return 'New temporary worktree'
+    return key
+  }) as unknown as Parameters<typeof buildWorkspaceOptions>[2]
+
+  const workspace = {
+    workDir: '/repo/main',
+    isGitRepo: true,
+    worktrees: [
+      { path: '/repo/main', branch: 'main', current: true },
+      { path: '/repo/feat-ui', branch: 'feat/ui', current: false },
+      { path: '/repo/docs', branch: 'docs', current: false },
+    ],
+  }
+
+  it('builds current, existing worktree, custom path, and new temporary worktree options', () => {
+    expect(buildWorkspaceOptions(workspace, {}, t)).toEqual([
+      { value: 'current', label: 'Current workspace (main)' },
+      { value: 'worktree:/repo/feat-ui', label: 'feat/ui · feat-ui' },
+      { value: 'worktree:/repo/docs', label: 'docs · docs' },
+      { value: 'new', label: 'New temporary worktree' },
+    ])
+    expect(buildWorkspaceOptions(workspace, { workDir: '/other/custom' }, t)).toContainEqual({
+      value: 'worktree:/other/custom',
+      label: '/other/custom',
+    })
+    // Switching away from an original custom path keeps it selectable in the same dialog session.
+    expect(buildWorkspaceOptions(workspace, { workDir: '/other/custom' }, t, { workDir: null, worktreeMode: 'direct' })).toContainEqual({
+      value: 'worktree:/other/custom',
+      label: '/other/custom',
+    })
+    expect(buildWorkspaceOptions({ workDir: '/plain', isGitRepo: false, worktrees: [] }, {}, t)).toEqual([
+      { value: 'current', label: 'Current workspace' },
+    ])
+  })
+
+  it('preserves linked worktree base on one-click isolation and refuses to redirect external paths', () => {
+    expect(isolateWorkspaceDraft({}, workspace)).toEqual({ workDir: null, worktreeMode: 'new' })
+    expect(isolateWorkspaceDraft({ workDir: '/repo/feat-ui' }, workspace)).toEqual({ workDir: '/repo/feat-ui', worktreeMode: 'new' })
+    expect(isolateWorkspaceDraft({ workDir: '/other/external-repo' }, workspace)).toBeNull()
+  })
+
+  it('round-trips workspace option values and drafts', () => {
+    expect(workspaceOptionValue({}, workspace)).toBe('current')
+    expect(workspaceOptionValue({ workDir: '/repo/main/' }, workspace)).toBe('current')
+    expect(workspaceOptionValue({ workDir: '/repo/feat-ui', worktreeMode: 'direct' }, workspace)).toBe('worktree:/repo/feat-ui')
+    expect(workspaceOptionValue({ worktreeMode: 'new' }, workspace)).toBe('new')
+    expect(parseWorkspaceOption('current')).toEqual({ workDir: null, worktreeMode: 'direct' })
+    expect(parseWorkspaceOption('worktree:/repo/feat-ui')).toEqual({ workDir: '/repo/feat-ui', worktreeMode: 'direct' })
+    expect(parseWorkspaceOption('new')).toEqual({ workDir: null, worktreeMode: 'new' })
+  })
+
+  it('detects shared direct directories within a batch and against active child sessions', () => {
+    const batch = {
+      id: 'batch',
+      requestId: 'r',
+      callerSessionId: 'parent',
+      revision: 1,
+      state: 'review' as const,
+      sessions: [
+        { id: 'a', prompt: 'A', runtime: deepseek },
+        { id: 'b', prompt: 'B', runtime: minimax },
+      ],
+    }
+    const snapshot: SessionDelegationSnapshot = { batches: [batch], models: [], changes: [], workspace, sessions: [] }
+    expect(sharedDirectEntryKeys(snapshot, batch)).toEqual(['batch:a', 'batch:b'])
+
+    // Moving one task to another worktree or a new temporary worktree clears the conflict.
+    expect(sharedDirectEntryKeys(snapshot, batch, { 'batch:b': { workDir: '/repo/feat-ui', worktreeMode: 'direct' } })).toEqual([])
+    expect(sharedDirectEntryKeys(snapshot, batch, { 'batch:b': { workDir: null, worktreeMode: 'new' } })).toEqual([])
+
+    // An active child session running in /repo/feat-ui conflicts with a waiting direct task targeting /repo/feat-ui.
+    const withActiveChild: SessionDelegationSnapshot = {
+      ...snapshot,
+      sessions: [
+        { sessionId: 'running-child', runtime: deepseek, state: 'running', paused: false, workDir: '/repo/feat-ui' },
+        { sessionId: 'done-child', runtime: deepseek, state: 'completed', paused: false, workDir: '/repo/main' },
+      ],
+    }
+    expect(sharedDirectEntryKeys(withActiveChild, batch, { 'batch:b': { workDir: '/repo/feat-ui', worktreeMode: 'direct' } })).toEqual(['batch:b'])
+  })
 })

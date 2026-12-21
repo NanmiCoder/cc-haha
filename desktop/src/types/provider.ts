@@ -1,5 +1,65 @@
 // desktop/src/types/provider.ts
 
+import type { ANTIGRAVITY_ACP_PROVIDER_ID } from '../constants/antigravityAcp'
+import type { ReasoningEffortLevel } from './settings'
+
+export type AntigravityStatusState = 'not_installed' | 'unchecked' | 'ready' | 'login_required' | 'error'
+
+export type AntigravityModelInfo = {
+  id: string
+  name: string
+  supportedReasoningEfforts?: ReasoningEffortLevel[]
+  defaultReasoningEffort?: ReasoningEffortLevel
+}
+
+export type AntigravityTierInfo = {
+  id?: string
+  name?: string
+}
+
+export type AntigravityAccountInfo = {
+  email?: string
+  name?: string
+  authMethod?: string
+  fingerprint?: string
+}
+
+/** Discovered through the local server (`agy acp`), never a saved API provider. */
+export type AntigravityStatus = {
+  id: typeof ANTIGRAVITY_ACP_PROVIDER_ID
+  kind: 'acp'
+  status: AntigravityStatusState
+  models: AntigravityModelInfo[]
+  currentModelId?: string
+  currentEffortLevel?: ReasoningEffortLevel
+  version?: string
+  tier?: AntigravityTierInfo
+  account?: AntigravityAccountInfo
+}
+
+export type AntigravityUpdateCheckResult = {
+  status: 'up_to_date' | 'update_available' | 'not_installed' | 'error'
+  currentVersion?: string
+  latestVersion?: string
+  checkedAt: string
+  changelogUrl: string
+  error?: string
+}
+
+export type AntigravityUpdateResult = {
+  ok: boolean
+  previousVersion?: string
+  currentVersion?: string
+  antigravity: AntigravityStatus
+  error?: string
+}
+
+export type AntigravityLoginStartResult = {
+  flowId: string
+  authorizationUrl: string
+  expiresAt: string
+}
+
 export type ApiFormat =
   | 'anthropic'
   | 'openai_chat'
@@ -82,6 +142,7 @@ export type SavedProvider = {
   models: ModelMapping
   model1mSupport?: Model1mSupport
   autoCompactWindow?: number
+  autoCompactPercent?: number
   modelContextWindows?: ModelContextWindows
   modelMaxOutputTokens?: Record<string, number>
   toolSearchEnabled?: boolean
@@ -104,6 +165,7 @@ export type CreateProviderInput = {
   models: ModelMapping
   model1mSupport?: Model1mSupport
   autoCompactWindow?: number
+  autoCompactPercent?: number
   modelContextWindows?: ModelContextWindows
   modelMaxOutputTokens?: Record<string, number>
   toolSearchEnabled?: boolean
@@ -125,6 +187,7 @@ export type UpdateProviderInput = {
   models?: ModelMapping
   model1mSupport?: Model1mSupport | null
   autoCompactWindow?: number | null
+  autoCompactPercent?: number | null
   modelContextWindows?: ModelContextWindows | null
   modelMaxOutputTokens?: Record<string, number> | null
   toolSearchEnabled?: boolean

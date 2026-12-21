@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useId, useState } from 'react'
 import { ChevronDown, UsersRound } from 'lucide-react'
 import { ModelSelector } from '@/components/controls/ModelSelector'
 import { Badge, StatusDot, type Tone } from '@/components/ui/Badge'
@@ -19,7 +19,7 @@ import { getBundledPresetReasoningProviderKind } from '@/config/providerPresets'
 import { getProviderModelCapabilityOverride } from '@/lib/runtimeSelection'
 import type { ReasoningEffortLevel } from '@/types/settings'
 import { normalizeModelReasoningEffort } from '../../../../src/shared/modelReasoning'
-import { isValidTeamMemberName, type TeamPlanRecord, type TeamPlanRuntime, type TeamPlanMember } from '../../../../src/shared/teamPlan'
+import { canRecoverTeamPlan, isValidTeamMemberName, type TeamPlanRecord, type TeamPlanRuntime, type TeamPlanMember } from '../../../../src/shared/teamPlan'
 
 function selection(runtime: TeamPlanRuntime): RuntimeSelection {
   return {
@@ -49,38 +49,109 @@ const STATE_TONE: Record<TeamPlanRecord['state'], Tone> = {
   interrupted: 'neutral',
 }
 
+const STATE_RING: Partial<Record<TeamPlanRecord['state'], string>> = {
+  draft: 'v6c-ring-running',
+  review_pending: 'v6c-ring-waiting',
+  launching: 'v6c-ring-running',
+  running: 'v6c-ring-running',
+  launch_failed: 'v6c-ring-error',
+}
+
 const CHEVRON = <ChevronDown size={14} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-tertiary)]" />
+
+const PLAN_POLL_BASE_MS = 2_000
+const PLAN_POLL_MAX_BACKOFF_MS = 30_000
 
 /** Durable plan review is independent of a running chat turn or permission request. */
 export function AgentTeamsPlanCard({ sessionId }: { sessionId: string }) {
   const t = useTranslation()
   const entry = useTeamPlanStore(state => state.bySession[sessionId])
-  const { refresh, beginEdit, edit, discard, reapply, save, act } = useTeamPlanStore()
+  const refresh = useTeamPlanStore(state => state.refresh)
+  const beginEdit = useTeamPlanStore(state => state.beginEdit)
+  const edit = useTeamPlanStore(state => state.edit)
+  const discard = useTeamPlanStore(state => state.discard)
+  const reapply = useTeamPlanStore(state => state.reapply)
+  const save = useTeamPlanStore(state => state.save)
+  const act = useTeamPlanStore(state => state.act)
   const providers = useProviderStore(state => state.providers)
   const [open, setOpen] = useState(false)
   const [selected, setSelected] = useState<string[]>([])
   const [activeMemberId, setActiveMemberId] = useState<string | null>(null)
   const [feedback, setFeedback] = useState('')
   const [stoppingPlanId, setStoppingPlanId] = useState<string | null>(null)
+  const recoveryErrorId = useId()
   const currentLeaderSelection = useSessionRuntimeStore(state => state.selections[sessionId])
   const plan = entry?.plan
 
   useEffect(() => {
-    void refresh(sessionId)
-    const interval = window.setInterval(() => void refresh(sessionId), 2000)
-    return () => window.clearInterval(interval)
+    let cancelled = false
+    let timer: number | null = null
+    let consecutiveFailures = 0
+
+    const clearTimer = () => {
+      if (timer !== null) {
+        window.clearTimeout(timer)
+        timer = null
+      }
+    }
+
+    const scheduleNext = () => {
+      if (cancelled) return
+      clearTimer()
+      const delay = consecutiveFailures === 0
+        ? PLAN_POLL_BASE_MS
+        : Math.min(PLAN_POLL_MAX_BACKOFF_MS, PLAN_POLL_BASE_MS * 2 ** Math.min(consecutiveFailures, 4))
+      timer = window.setTimeout(() => {
+        timer = null
+        void tick()
+      }, delay)
+    }
+
+    const tick = async () => {
+      if (cancelled) return
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        scheduleNext()
+        return
+      }
+      await refresh(sessionId)
+      if (cancelled) return
+      const hasError = Boolean(useTeamPlanStore.getState().bySession[sessionId]?.error)
+      consecutiveFailures = hasError ? consecutiveFailures + 1 : 0
+      scheduleNext()
+    }
+
+    const onVisibilityChange = () => {
+      if (cancelled || document.visibilityState === 'hidden') return
+      consecutiveFailures = 0
+      clearTimer()
+      void tick()
+    }
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange)
+    }
+    void tick()
+
+    return () => {
+      cancelled = true
+      clearTimer()
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange)
+      }
+    }
   }, [refresh, sessionId])
 
   const approved = plan?.state === 'launching' || plan?.state === 'running'
+  const dismissed = plan?.state === 'cancelled'
   useEffect(() => {
-    if (approved) setOpen(false)
-  }, [approved])
+    if (approved || dismissed) setOpen(false)
+  }, [approved, dismissed])
 
   // Keep polling for failed launches and subsequent reviews, but release the
   // composer once approval has handed control to the running team, or once the
-  // user cancelled a team's plan: nothing is left on it to decide. A cancelled
-  // addition to a running team keeps the card for that team's Stop.
-  if (!plan || approved || (plan.state === 'cancelled' && !plan.parentPlanId)) return null
+  // plan (including an incremental child plan) has been cancelled: running
+  // teams have dedicated pause/resume controls in the workbench.
+  if (!plan || approved || dismissed) return null
   const leaderRuntime = currentLeaderSelection ? runtimeFor(currentLeaderSelection) : plan.leaderRuntime
   const agents = Object.entries(plan.agentCatalog ?? {}).map(([agentType, definition]) => ({ agentType, ...definition }))
   const draft = entry.draft
@@ -91,7 +162,7 @@ export function AgentTeamsPlanCard({ sessionId }: { sessionId: string }) {
   const hasUnassignedTasks = tasks.some(task => !members.some(member => member.id === task.ownerId))
   const invalidNames = members.filter(member => !isValidTeamMemberName(member.name)).map(member => member.name)
   const presetChanged = members.some(member => plan.members.find(previous => previous.id === member.id)?.agentType !== member.agentType)
-  const canStop = Boolean(plan.parentPlanId)
+  const canStop = Boolean(plan.parentPlanId) && plan.state !== 'draft' && plan.state !== 'cancelled'
   const editable = plan.state === 'review_pending' && !entry.busy && !entry.conflict
   const runtimeName = (runtime: TeamPlanRuntime) => {
     const provider = runtime.providerId === CLAUDE_OFFICIAL_PROVIDER_ID
@@ -140,9 +211,10 @@ export function AgentTeamsPlanCard({ sessionId }: { sessionId: string }) {
   }[plan.state]
 
   const stateTone = STATE_TONE[plan.state]
+  const stateRing = STATE_RING[plan.state]
 
   return (
-    <section aria-label={t('teamPlan.title')} className="@container min-w-0 max-w-full rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container)] shadow-[var(--bevel-surface-rest)]">
+    <section aria-label={t('teamPlan.title')} className={`@container v6c-glass-card min-w-0 max-w-full rounded-[var(--radius-lg)] border border-[var(--color-border)]${stateRing ? ` ${stateRing}` : ''}`}>
       <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3">
         <UsersRound size={16} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-tertiary)]" />
         <div className="min-w-0 flex-1 basis-40">
@@ -163,6 +235,9 @@ export function AgentTeamsPlanCard({ sessionId }: { sessionId: string }) {
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <Button variant="ghost" disabled={entry.busy} onClick={() => setOpen(false)}>{t('teamPlan.close')}</Button>
+            {plan.state === 'draft' && (
+              <Button data-testid="team-plan-cancel-draft" variant="ghost" disabled={entry.busy || entry.conflict} onClick={() => void act(sessionId, 'cancel')}>{plan.parentPlanId ? t('teamPlan.discardDraft') : t('teamPlan.cancel')}</Button>
+            )}
             {plan.state === 'review_pending' && <>
               <Button variant="ghost" disabled={!editable} onClick={() => void act(sessionId, 'cancel')}>{t('teamPlan.cancel')}</Button>
               <Button data-testid="team-plan-approve" disabled={!editable || presetChanged || hasUnassignedTasks || invalidNames.length > 0} loading={entry.busy} onClick={() => void act(sessionId, 'approve')}>{t('teamPlan.approve')}</Button>
@@ -177,6 +252,7 @@ export function AgentTeamsPlanCard({ sessionId }: { sessionId: string }) {
               <Button disabled={entry.busy} onClick={() => void act(sessionId, 'retry')}>{t('teamPlan.retry')}</Button>
             </>}
             {plan.state === 'interrupted' && <Button data-testid="team-plan-end" variant="danger-outline" disabled={entry.busy} onClick={() => void act(sessionId, 'end')}>{t('teamPlan.end')}</Button>}
+            {canRecoverTeamPlan(plan) && <Button disabled={entry.busy} aria-describedby={entry.recoveryError ? recoveryErrorId : undefined} onClick={() => void act(sessionId, 'recover')}>{t('teamPlan.recover')}</Button>}
           </div>
         </div>
       )}>
@@ -189,10 +265,12 @@ export function AgentTeamsPlanCard({ sessionId }: { sessionId: string }) {
             <Badge tone={stateTone} size="sm">{stateLabel}</Badge>
           </div>
           {/* A member that crashed while starting reports its own output, line by line. */}
-          {plan.launch?.error && <p role="alert" data-testid="team-plan-launch-error" className="scrollbar-autohide mb-4 max-h-48 overflow-y-auto whitespace-pre-wrap text-sm text-[var(--color-error)]">{plan.launch.error}</p>}
-          {entry.error && <p role="alert" className="mb-4 text-sm text-[var(--color-error)]">{entry.error}</p>}
+          {plan.launch?.error && !canRecoverTeamPlan(plan) && <p role="alert" data-testid="team-plan-launch-error" className="scrollbar-autohide mb-4 max-h-48 overflow-y-auto whitespace-pre-wrap text-sm text-[var(--color-error)]">{plan.launch.error}</p>}
+          {entry.recoveryError ? (
+            <p id={recoveryErrorId} role="alert" className="mb-4 text-sm text-[var(--color-error)]">{t(entry.recoveryError === 'unavailable' ? 'teamPlan.recoverUnavailable' : 'teamPlan.recoverFailed')}</p>
+          ) : entry.error && <p role="alert" className="mb-4 text-sm text-[var(--color-error)]">{entry.error}</p>}
           {plan.state === 'review_pending' && invalidNames.length > 0 && <p role="alert" className="mb-4 text-sm text-[var(--color-error)]">{t('teamPlan.invalidMemberNames', { names: invalidNames.join(', ') })}</p>}
-          {entry.conflict && <div role="alert" className="mb-4 space-y-2 rounded-[var(--radius-md)] bg-[var(--color-warning-container)] p-3 text-[var(--color-on-warning-container)]">
+          {entry.conflict && <div role="alert" className="v6c-ring-waiting mb-4 space-y-2 rounded-[var(--radius-card-inner)] bg-[var(--color-warning-container)] p-3 text-[var(--color-on-warning-container)]">
             <p>{t('teamPlan.conflict')}</p>
             <div className="flex flex-wrap gap-2">
               <Button variant="secondary" onClick={() => discard(sessionId)}>{t('teamPlan.reload')}</Button>
@@ -206,9 +284,9 @@ export function AgentTeamsPlanCard({ sessionId }: { sessionId: string }) {
                 {plan.state === 'review_pending' && <Checkbox size="sm" label={t('teamPlan.selectAll')} labelHidden checked={members.length > 0 && members.every(member => selected.includes(member.id))} indeterminate={selected.length > 0 && !members.every(member => selected.includes(member.id))} disabled={!editable} onChange={event => setSelected(event.target.checked ? members.map(member => member.id) : [])} />}
               </div>
               <nav aria-label={t('teamPlan.roster')} className="grid min-w-0 gap-1.5">
-                {members.map((member, index) => <div key={member.id} className={`team-plan-member flex min-w-0 items-center gap-2 rounded-[var(--radius-md)] p-2 ${member.id === activeMember?.id ? 'bg-[var(--color-surface-selected)]' : ''}`}>
+                {members.map((member, index) => <div key={member.id} className={`team-plan-member flex min-w-0 items-center gap-2 rounded-[var(--radius-card-inner)] p-2 ${member.id === activeMember?.id ? 'v6c-row-highlight' : ''}`}>
                   {plan.state === 'review_pending' && <Checkbox label={member.name} labelHidden size="sm" disabled={!editable} checked={selected.includes(member.id)} onChange={event => setSelected(ids => event.target.checked ? [...ids, member.id] : ids.filter(id => id !== member.id))} />}
-                  <button type="button" aria-label={t('teamPlan.configureMember', { name: member.name })} aria-current={member.id === activeMember?.id ? 'true' : undefined} onClick={() => setActiveMemberId(member.id)} className="flex min-w-0 flex-1 items-start gap-3 rounded-[var(--radius-sm)] py-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]">
+                  <button type="button" aria-label={t('teamPlan.configureMember', { name: member.name })} aria-current={member.id === activeMember?.id ? 'true' : undefined} onClick={() => setActiveMemberId(member.id)} className="flex min-w-0 flex-1 items-start gap-3 rounded-[var(--radius-control)] py-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]">
                     <span aria-hidden="true" className={`mt-0.5 font-mono text-[11px] ${member.id === activeMember?.id ? 'text-[var(--color-brand)]' : 'text-[var(--color-text-tertiary)]'}`}>{String(index + 1).padStart(2, '0')}</span>
                     <span className="min-w-0 flex-1">
                       <span className="block truncate text-sm font-medium text-[var(--color-text-primary)]">{member.name}</span>
@@ -221,7 +299,7 @@ export function AgentTeamsPlanCard({ sessionId }: { sessionId: string }) {
                 <p className="text-xs leading-relaxed text-[var(--color-text-secondary)]">{t('teamPlan.leader')}: {runtimeName(leaderRuntime)}</p>
               </div>
               {plan.state === 'review_pending' && <div className="mt-4 space-y-3">
-                {selected.length > 0 && <div className="team-plan-batch space-y-3 rounded-[var(--radius-md)] bg-[var(--color-surface-container)] p-3">
+                {selected.length > 0 && <div className="team-plan-batch v6c-glass-card space-y-3 rounded-[var(--radius-card-inner)] border border-[var(--color-border)] p-3">
                   <p className="text-xs font-medium text-[var(--color-text-primary)]">{t('teamPlan.selectedCount', { count: selected.length })}</p>
                   <ModelSelector appearance="field" fluid effortEditable ariaLabel={t('teamPlan.batch')} runtimeSelection={selection(members.find(member => selected.includes(member.id))?.runtime ?? leaderRuntime)} onRuntimeSelectionChange={batchRuntime} onEffortChange={batchEffort} disabled={!editable} />
                   <Button block size="base" variant="ghost" disabled={!editable} onClick={() => batchRuntime(selection(leaderRuntime))}>{t('teamPlan.followLeader')}</Button>

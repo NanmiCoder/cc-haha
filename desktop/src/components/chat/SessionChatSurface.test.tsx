@@ -67,7 +67,18 @@ describe('SessionChatSurface', () => {
     expect(screen.getByTestId('session-chat-column')).toHaveClass(
       'min-w-[400px]',
       'bg-[var(--color-surface)]',
+      'session-chat-column-compact',
     )
     expect(screen.getByText('Workbench')).toBeInTheDocument()
+  })
+
+  it('omits the compact wallpaper transparency hook class outside compact mode', () => {
+    render(
+      <SessionChatSurface surfaceKind="main" isMobileLayout={false}>
+        <div>Conversation</div>
+      </SessionChatSurface>,
+    )
+
+    expect(screen.getByTestId('session-chat-column')).not.toHaveClass('session-chat-column-compact')
   })
 })

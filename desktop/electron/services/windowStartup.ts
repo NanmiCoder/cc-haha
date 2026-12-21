@@ -3,6 +3,8 @@ export type MainWindowStartupOptions = {
   beforeReveal: () => void
   reveal: () => void
   onLoadFailure: (error: unknown) => void
+  /** Keep the main window hidden after a successful hidden login launch. */
+  startHidden?: boolean
 }
 
 export type MainWindowStartupResult =
@@ -14,6 +16,7 @@ export async function loadAndRevealMainWindow({
   beforeReveal,
   reveal,
   onLoadFailure,
+  startHidden = false,
 }: MainWindowStartupOptions): Promise<MainWindowStartupResult> {
   let loaded = true
   let loadError: unknown
@@ -24,8 +27,10 @@ export async function loadAndRevealMainWindow({
     loadError = error
   }
 
-  beforeReveal()
-  reveal()
+  if (!startHidden || !loaded) {
+    beforeReveal()
+    reveal()
+  }
 
   if (!loaded) {
     onLoadFailure(loadError)

@@ -1,6 +1,13 @@
 import { api } from './client'
 import type { McpServerRecord, McpReconnectResult, McpToggleResult, McpUpsertPayload, McpProjectSharingSnapshot, McpProjectSharingPayload, McpProjectSharingResult } from '../types/mcp'
 
+export type McpAuthorizeStatus = {
+  status: 'idle' | 'pending' | 'authorizing' | 'awaiting-authorization' | 'authorized' | 'connected' | 'failed' | 'error'
+  authUrl?: string
+  error?: string
+  server?: McpServerRecord
+}
+
 export const mcpApi = {
   list: (cwd?: string) => {
     const query = cwd ? `?cwd=${encodeURIComponent(cwd)}` : ''
@@ -65,5 +72,22 @@ export const mcpApi = {
       ...(cwd ? { cwd } : {}),
       ...(sessionId ? { sessionId } : {}),
     })
+  },
+
+  startMcpAuthorize: (name: string, cwd?: string, sessionId?: string) => {
+    return api.post<McpAuthorizeStatus>(`/api/mcp/${encodeURIComponent(name)}/authorize`, {
+      ...(cwd ? { cwd } : {}),
+      ...(sessionId ? { sessionId } : {}),
+    })
+  },
+
+  getMcpAuthorizeStatus: (name: string, cwd?: string) => {
+    const query = cwd ? `?cwd=${encodeURIComponent(cwd)}` : ''
+    return api.get<McpAuthorizeStatus>(`/api/mcp/${encodeURIComponent(name)}/authorize${query}`)
+  },
+
+  cancelMcpAuthorize: (name: string, cwd?: string) => {
+    const query = cwd ? `?cwd=${encodeURIComponent(cwd)}` : ''
+    return api.delete<McpAuthorizeStatus>(`/api/mcp/${encodeURIComponent(name)}/authorize${query}`)
   },
 }

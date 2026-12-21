@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs'
-import { basename } from 'node:path'
+import path, { basename } from 'node:path'
 import { matchWorkspaceShortcut } from '../../src/lib/workspace/shortcuts'
 import type {
   PreviewBrowserControlsMessage,
@@ -17,6 +17,11 @@ import { isHttpUrl } from './navigationGuards'
 import { normalizePreviewUrl, resolvePreviewScriptPath } from './preview'
 import { normalizeZoomFactor } from './zoom'
 import { WorkspaceBrowserMenuController, type WorkspaceBrowserMenuFactory } from './workspaceBrowserMenu'
+import {
+  DebuggerLeaseManager,
+  type CdpEventNotice,
+  type WorkspaceBrowserDebuggerLike,
+} from './workspaceBrowserCdp'
 
 export type { WorkspaceBrowserCaptureKind, WorkspaceBrowserEvent, WorkspaceBrowserFindOptions }
 export { WORKSPACE_BROWSER_PARTITION } from '../../src/lib/workspace/browserGuestContract'
@@ -35,11 +40,129 @@ const VIEWPORT_CAPTURE_TIMEOUT_MS = 5_000
 /** Visit log bound. The native back/forward stack is unaffected by this cap. */
 const MAX_HISTORY_ENTRIES = 200
 
-type WorkspaceBrowserDebuggerLike = {
-  isAttached(): boolean
-  attach(protocolVersion?: string): void
-  detach(): void
-  sendCommand(method: string, commandParams?: Record<string, unknown>): Promise<unknown>
+/**
+ * Default background guest resource guards.
+ *
+ * Every `<webview>` guest shares Chromium's single NetworkService process and
+ * Electron main's IO thread with the desktop app itself, so a single runaway or
+ * leaked background page can starve every desktop API request into timeouts.
+ */
+const DEFAULT_MAX_BACKGROUND_PAGES = 4
+const DEFAULT_BACKGROUND_IDLE_EVICT_MS = 10 * 60_000
+const DEFAULT_HEALTH_CHECK_INTERVAL_MS = 15_000
+const DEFAULT_HIDDEN_MEMORY_LIMIT_KB = 1_536 * 1024 // 1.5 GiB
+const DEFAULT_ACTIVE_MEMORY_LIMIT_KB = 3_072 * 1024 // 3.0 GiB
+const DEFAULT_HARD_MEMORY_LIMIT_KB = 4_096 * 1024 // 4.0 GiB (immediate terminate)
+const DEFAULT_HIDDEN_CPU_LIMIT_PERCENT = 120
+const DEFAULT_MEMORY_STRIKE_THRESHOLD = 2
+const DEFAULT_CPU_STRIKE_THRESHOLD = 3
+
+export type WorkspaceBrowserProcessMetric = {
+  pid: number
+  cpu?: { percentCPUUsage?: number }
+  memory?: { workingSetSize?: number, privateBytes?: number }
+}
+
+export type WorkspaceBrowserPageInfo = {
+  tabId: string
+  sessionId?: string
+  url: string
+  title: string
+  visible: boolean
+  zoomFactor: number
+  appZoomFactor: number
+}
+
+export type WorkspaceBrowserPageClosedEvent = {
+  tabId: string
+  reason: 'closed' | 'crashed'
+}
+
+export type WorkspaceBrowserInternalPorts = {
+  /** Local cc-haha server port: `/api/*` is blocked while `/preview-fs/*` and `/local-file/*` remain allowed. */
+  serverPort?: number | null
+  /** Internal loopback-only bridge/proxy ports blocked unconditionally for browser guests. */
+  blockedPorts?: number[]
+}
+
+const CLOUD_METADATA_HOSTS = new Set([
+  '169.254.169.254',
+  '169.254.170.2',
+  '100.100.100.200',
+  'fd00:ec2::254',
+  '::ffff:169.254.169.254',
+  '::ffff:a9fe:a9fe',
+  '::ffff:169.254.170.2',
+  '::ffff:a9fe:aa02',
+  '::ffff:100.100.100.200',
+  '::ffff:6464:64c8',
+  'metadata.google.internal',
+  'metadata.goog',
+])
+
+function isLoopbackHost(hostname: string): boolean {
+  if (
+    hostname === 'localhost'
+    || hostname.endsWith('.localhost')
+    || hostname === '127.0.0.1'
+    || hostname === '::1'
+    || hostname === '::ffff:127.0.0.1'
+    || hostname === '::ffff:7f00:1'
+    || hostname === '0.0.0.0'
+    || hostname === '::'
+  ) {
+    return true
+  }
+  if (/^127(?:\.\d{1,3}){3}$/.test(hostname)) return true
+  if (/^::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(hostname)) return true
+  return false
+}
+
+function normalizeUrlPathnameForGuard(pathname: string): string {
+  let decoded = pathname
+  try {
+    decoded = decodeURIComponent(pathname)
+  } catch {
+    decoded = pathname
+  }
+  return path.posix.normalize(decoded.replace(/\/+/g, '/')).toLowerCase()
+}
+
+/**
+ * Defense-in-depth SSRF navigation guard for `<webview>` guests (`will-navigate`,
+ * `will-redirect`, `setWindowOpenHandler`, `navigate`, and `create`).
+ *
+ * Blocks non-HTTP(S) schemes, cloud metadata endpoints, internal loopback
+ * bridge/proxy ports, and the local server's `/api/*` endpoints while still
+ * allowing legitimate `/preview-fs/*`, `/local-file/*`, and normal localhost
+ * developer servers.
+ */
+export function isAllowedWorkspaceBrowserNavigationUrl(
+  rawUrl: string,
+  internalPorts?: WorkspaceBrowserInternalPorts,
+): boolean {
+  if (!isHttpUrl(rawUrl)) return false
+  let parsed: URL
+  try {
+    parsed = new URL(rawUrl)
+  } catch {
+    return false
+  }
+  const hostname = parsed.hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '').toLowerCase()
+  if (!hostname) return false
+  if (CLOUD_METADATA_HOSTS.has(hostname)) return false
+
+  if (isLoopbackHost(hostname) && internalPorts) {
+    const port = parsed.port ? Number(parsed.port) : (parsed.protocol === 'https:' ? 443 : 80)
+    if (internalPorts.blockedPorts?.includes(port)) return false
+    if (internalPorts.serverPort && port === internalPorts.serverPort) {
+      const normalizedPath = normalizeUrlPathnameForGuard(parsed.pathname)
+      if (normalizedPath === '/api' || normalizedPath.startsWith('/api/')) {
+        return false
+      }
+    }
+  }
+  return true
 }
 
 export type WorkspaceBrowserDownloadItemLike = {
@@ -113,7 +236,7 @@ export type WorkspaceBrowserWebContentsLike = {
     handler: (event: unknown, result: { activeMatchOrdinal: number, matches: number }) => void,
   ): unknown
   on(
-    event: 'will-navigate',
+    event: 'will-navigate' | 'will-redirect',
     handler: (event: { preventDefault: () => void }, url: string) => void,
   ): unknown
   on(event: 'destroyed', handler: () => void): unknown
@@ -124,6 +247,9 @@ export type WorkspaceBrowserWebContentsLike = {
   goForward?(): void
   setZoomFactor?(factor: number): void
   getZoomFactor?(): number
+  setBackgroundThrottling?(allowed: boolean): void
+  getOSProcessId?(): number
+  forcefullyCrashRenderer?(): void
   capturePage?(): Promise<{ toDataURL(): string }>
   printToPDF?(options: Record<string, unknown>): Promise<Uint8Array>
   debugger?: WorkspaceBrowserDebuggerLike
@@ -136,11 +262,13 @@ export type WorkspaceBrowserWebContentsLike = {
 export type WorkspaceBrowserParentWindowLike = {
   webContents?: {
     isDestroyed?(): boolean
+    getZoomFactor?(): number
   }
   isDestroyed?(): boolean
 }
 
 export type WorkspaceBrowserCreateOptions = {
+  sessionId?: string
   storageId: string
   url?: string
   /** The `<webview>` guest the renderer created for this page. */
@@ -167,10 +295,47 @@ export type ElectronWorkspaceBrowserServiceOptions = {
   defer?: (task: () => void) => void
   /** Bounds a viewport capture; a hidden guest otherwise stalls for ~30s. */
   captureTimeoutMs?: number
+  /** Reads the host app's zoom factor for coordinate mapping (`Z_page / Z_app`). */
+  getAppZoomFactor?: () => number
+  /** Optional idle grace period (ms) before detaching an unused CDP debugger. */
+  cdpIdleGraceMs?: number
+  /** Optional inactivity timeout (ms) before detaching an idle held CDP lease. */
+  cdpLeaseInactivityTimeoutMs?: number
+  /** Optional listener for CDP events forwarded from attached browser guests. */
+  onCdpEvent?: (event: CdpEventNotice) => void
+  /** Optional resolver for internal loopback ports blocked from guest navigation. */
+  getInternalPorts?: () => WorkspaceBrowserInternalPorts
+  /** Clock override for deterministic tests. */
+  now?: () => number
+  /** Maximum live hidden, non-agent-controlled pages kept warm before LRU eviction (`0` disables). */
+  maxBackgroundPages?: number
+  /** Idle duration (ms) before a hidden, non-agent-controlled page is suspended (`0` disables). */
+  backgroundIdleEvictMs?: number
+  /** Periodic interval (ms) for runaway guest checks and idle eviction (`0` disables timer). */
+  healthCheckIntervalMs?: number
+  /** Sustained memory limit (KB) for hidden guests before termination (`0` disables). */
+  hiddenMemoryLimitKb?: number
+  /** Sustained memory limit (KB) for visible/active guests before termination (`0` disables). */
+  activeMemoryLimitKb?: number
+  /** Immediate termination memory ceiling (KB) for any guest (`0` disables). */
+  hardMemoryLimitKb?: number
+  /** Sustained CPU percent limit for hidden guests before termination (`0` disables). */
+  hiddenCpuLimitPercent?: number
+  /** Consecutive samples over soft memory limit before termination. */
+  memoryStrikeThreshold?: number
+  /** Consecutive samples over hidden CPU limit before termination. */
+  cpuStrikeThreshold?: number
+  /** Reads OS process metrics (wired to `app.getAppMetrics()` in Electron main). */
+  getProcessMetrics?: () => WorkspaceBrowserProcessMetric[]
+  /** Returns the main window renderer PID so the watchdog can never touch it. */
+  getHostProcessId?: () => number | null
+  /** Optional diagnostic sink for resource-guard terminations. */
+  onDiagnostic?: (message: string) => void
 }
 
 type WorkspaceBrowserPage = {
   tabId: string
+  sessionId?: string
   storageId: string
   webContents: WorkspaceBrowserWebContentsLike
   /** Whether the renderer currently shows this page. Only it can take input. */
@@ -184,6 +349,7 @@ type WorkspaceBrowserPage = {
   persistentPicker: Extract<HostMessage, { type: 'enter-picker' }> | null
   pickerGeneration: number
   supportsPickerGeneration: boolean
+  agentControlActive: boolean
   closed: boolean
   history: WorkspaceBrowserHistoryEntry[]
   fullCapture: Promise<string> | null
@@ -192,6 +358,11 @@ type WorkspaceBrowserPage = {
   navigationUrl: string
   navigationOutcome: 'idle' | 'pending' | 'succeeded' | 'failed'
   navigationCommitted: boolean
+  lastActiveAt: number
+  hiddenSince: number | null
+  activeDownloads: number
+  memoryStrikes: number
+  cpuStrikes: number
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -247,6 +418,25 @@ export class ElectronWorkspaceBrowserService {
   private readonly platform: NodeJS.Platform
   private readonly defer: (task: () => void) => void
   private readonly captureTimeoutMs: number
+  private readonly readAppZoomFactor?: () => number
+  private readonly readInternalPorts?: () => WorkspaceBrowserInternalPorts
+  private readonly now: () => number
+  private readonly maxBackgroundPages: number
+  private readonly backgroundIdleEvictMs: number
+  private readonly healthCheckIntervalMs: number
+  private readonly hiddenMemoryLimitKb: number
+  private readonly activeMemoryLimitKb: number
+  private readonly hardMemoryLimitKb: number
+  private readonly hiddenCpuLimitPercent: number
+  private readonly memoryStrikeThreshold: number
+  private readonly cpuStrikeThreshold: number
+  private readonly getProcessMetrics?: () => WorkspaceBrowserProcessMetric[]
+  private readonly getHostProcessId?: () => number | null
+  private readonly onDiagnostic?: (message: string) => void
+  private healthMonitorTimer: ReturnType<typeof setInterval> | null = null
+  private readonly cdp: DebuggerLeaseManager
+  private cdpEventHandler: ((event: CdpEventNotice) => void) | null
+  private readonly pageClosedListeners = new Set<(event: WorkspaceBrowserPageClosedEvent) => void>()
   private readonly pages = new Map<string, WorkspaceBrowserPage>()
   private readonly hookedSessions = new Set<WorkspaceBrowserSessionLike>()
   /**
@@ -267,7 +457,103 @@ export class ElectronWorkspaceBrowserService {
     this.platform = options.platform ?? process.platform
     this.defer = options.defer ?? (task => { setImmediate(task) })
     this.captureTimeoutMs = options.captureTimeoutMs ?? VIEWPORT_CAPTURE_TIMEOUT_MS
+    this.readAppZoomFactor = options.getAppZoomFactor
+    this.readInternalPorts = options.getInternalPorts
+    this.now = options.now ?? (() => Date.now())
+    this.maxBackgroundPages = options.maxBackgroundPages ?? DEFAULT_MAX_BACKGROUND_PAGES
+    this.backgroundIdleEvictMs = options.backgroundIdleEvictMs ?? DEFAULT_BACKGROUND_IDLE_EVICT_MS
+    this.healthCheckIntervalMs = options.healthCheckIntervalMs ?? DEFAULT_HEALTH_CHECK_INTERVAL_MS
+    this.hiddenMemoryLimitKb = options.hiddenMemoryLimitKb ?? DEFAULT_HIDDEN_MEMORY_LIMIT_KB
+    this.activeMemoryLimitKb = options.activeMemoryLimitKb ?? DEFAULT_ACTIVE_MEMORY_LIMIT_KB
+    this.hardMemoryLimitKb = options.hardMemoryLimitKb ?? DEFAULT_HARD_MEMORY_LIMIT_KB
+    this.hiddenCpuLimitPercent = options.hiddenCpuLimitPercent ?? DEFAULT_HIDDEN_CPU_LIMIT_PERCENT
+    this.memoryStrikeThreshold = Math.max(1, options.memoryStrikeThreshold ?? DEFAULT_MEMORY_STRIKE_THRESHOLD)
+    this.cpuStrikeThreshold = Math.max(1, options.cpuStrikeThreshold ?? DEFAULT_CPU_STRIKE_THRESHOLD)
+    this.getProcessMetrics = options.getProcessMetrics
+    this.getHostProcessId = options.getHostProcessId
+    this.onDiagnostic = options.onDiagnostic
+    this.cdpEventHandler = options.onCdpEvent ?? null
+    this.cdp = new DebuggerLeaseManager({
+      resolveWebContents: tabId => {
+        const page = this.pages.get(tabId)
+        if (!page || page.closed) return null
+        return page.webContents
+      },
+      idleGraceMs: options.cdpIdleGraceMs,
+      leaseInactivityTimeoutMs: options.cdpLeaseInactivityTimeoutMs,
+      onEvent: event => this.cdpEventHandler?.(event),
+    })
     if (options.menuFactory) this.menu = new WorkspaceBrowserMenuController(options.menuFactory)
+  }
+
+  getCdpManager(): DebuggerLeaseManager {
+    return this.cdp
+  }
+
+  setCdpEventHandler(handler: ((event: CdpEventNotice) => void) | null): void {
+    this.cdpEventHandler = handler
+  }
+
+  onPageClosed(listener: (event: WorkspaceBrowserPageClosedEvent) => void): () => void {
+    this.pageClosedListeners.add(listener)
+    return () => {
+      this.pageClosedListeners.delete(listener)
+    }
+  }
+
+  getPageZoomFactor(tabId: string): number {
+    const page = this.requirePage(tabId)
+    const nativeZoom = page.webContents.getZoomFactor?.()
+    if (nativeZoom !== undefined && Number.isFinite(nativeZoom) && nativeZoom > 0) {
+      page.zoomFactor = nativeZoom
+      return nativeZoom
+    }
+    return Number.isFinite(page.zoomFactor) && page.zoomFactor > 0 ? page.zoomFactor : 1
+  }
+
+  getAppZoomFactor(): number {
+    const raw = this.readAppZoomFactor?.() ?? this.parent?.webContents?.getZoomFactor?.()
+    return raw !== undefined && Number.isFinite(raw) && raw > 0 ? raw : 1
+  }
+
+  listPages(options?: { sessionId?: string }): WorkspaceBrowserPageInfo[] {
+    const appZoomFactor = this.getAppZoomFactor()
+    const filterSessionId = options?.sessionId?.trim() || undefined
+    const result: WorkspaceBrowserPageInfo[] = []
+    for (const page of this.pages.values()) {
+      if (page.closed || page.webContents.isDestroyed?.()) continue
+      if (filterSessionId && page.sessionId !== filterSessionId) continue
+      result.push(this.toPageInfo(page, appZoomFactor))
+    }
+    return result
+  }
+
+  getPageInfo(tabId: string): WorkspaceBrowserPageInfo | null {
+    const page = this.pages.get(tabId)
+    if (!page || page.closed || page.webContents.isDestroyed?.()) return null
+    return this.toPageInfo(page, this.getAppZoomFactor())
+  }
+
+  async setAgentControlActive(tabId: string, active: boolean): Promise<void> {
+    const page = this.pages.get(tabId)
+    if (!page || page.closed || page.webContents.isDestroyed?.()) return
+    page.agentControlActive = active
+    page.lastActiveAt = this.now()
+    if (active) {
+      page.hiddenSince = null
+      page.cpuStrikes = 0
+      page.webContents.setBackgroundThrottling?.(false)
+    } else {
+      page.webContents.setBackgroundThrottling?.(true)
+      if (!page.presented) page.hiddenSince ??= this.now()
+    }
+    if (active && (page.pickerArmed || page.persistentPicker !== null)) {
+      page.pickerArmed = false
+      page.persistentPicker = null
+      page.pickerGeneration += 1
+      this.emitState(page)
+    }
+    await this.syncAgentControlState(page)
   }
 
   async create(
@@ -278,8 +564,12 @@ export class ElectronWorkspaceBrowserService {
     // Validate before anything is registered: a throw after `openPage` would
     // leave a page this service can neither address nor release.
     const url = options.url ? normalizePreviewUrl(options.url) : null
+    if (url && !this.isNavigationUrlAllowed(url)) {
+      throw new Error('navigation to restricted internal or metadata url is blocked')
+    }
     const webContents = this.resolveGuest(options.webContentsId)
 
+    const sessionId = options.sessionId?.trim() || undefined
     this.parent = parent
     const existing = this.pages.get(tabId)
     if (existing) {
@@ -290,13 +580,16 @@ export class ElectronWorkspaceBrowserService {
       if (existing.webContents !== webContents) {
         throw new Error(`workspace browser tab already has a live page: ${tabId}`)
       }
+      if (sessionId && !existing.sessionId) {
+        existing.sessionId = sessionId
+      }
       this.emitState(existing)
       return
     }
     const owner = this.findPageByWebContents(webContents)
     if (owner) throw new Error(`workspace browser guest already belongs to ${owner.tabId}`)
 
-    const page = this.openPage(tabId, options.storageId, webContents)
+    const page = this.openPage(tabId, options.storageId, webContents, sessionId)
     // Resolving means "registered": the renderer may now send visibility,
     // Stop and navigation. The first load is an ordinary navigation, so its
     // failure reaches the tab as a `failed` event like any other — answering
@@ -311,10 +604,14 @@ export class ElectronWorkspaceBrowserService {
 
   async navigate(tabId: string, url: string): Promise<void> {
     const page = this.requirePage(tabId)
+    const normalized = normalizePreviewUrl(url)
+    if (!this.isNavigationUrlAllowed(normalized)) {
+      throw new Error('navigation to restricted internal or metadata url is blocked')
+    }
     page.pickerArmed = false
     page.persistentPicker = null
     page.pickerGeneration += 1
-    await page.webContents.loadURL(normalizePreviewUrl(url))
+    await page.webContents.loadURL(normalized)
   }
 
   async showMenu(
@@ -375,11 +672,23 @@ export class ElectronWorkspaceBrowserService {
     // Only hide is an idempotent teardown; showing a missing page is still an error.
     if (!visible && !this.pages.has(tabId)) return
     const page = this.requirePage(tabId)
+    const wasPresented = page.presented
     page.presented = visible
     if (!visible) {
+      if (wasPresented) page.lastActiveAt = this.now()
+      if (!page.agentControlActive) {
+        page.hiddenSince ??= this.now()
+        page.webContents.setBackgroundThrottling?.(true)
+      }
       this.menu?.cancel(page.tabId)
+      this.evictExcessBackgroundPages(page.tabId)
       return
     }
+    page.hiddenSince = null
+    page.lastActiveAt = this.now()
+    page.cpuStrikes = 0
+    page.memoryStrikes = 0
+    page.webContents.setBackgroundThrottling?.(!page.agentControlActive)
     // Chromium may have changed this page's zoom while it was off screen (a
     // same-host page zoomed); the controls it shows must read the real value.
     this.emitState(page)
@@ -441,6 +750,12 @@ export class ElectronWorkspaceBrowserService {
     }
     if (isHostPickerMessage(payload)) {
       if (!controls || (controls.type !== 'enter-picker' && controls.type !== 'exit-picker')) return
+      if (controls.type === 'enter-picker' && page.agentControlActive) {
+        page.pickerArmed = false
+        page.persistentPicker = null
+        this.emitState(page)
+        return
+      }
       page.pickerGeneration += 1
       page.pickerArmed = controls.type === 'enter-picker'
       page.persistentPicker = controls.type === 'enter-picker' && controls.persistent ? controls : null
@@ -496,15 +811,91 @@ export class ElectronWorkspaceBrowserService {
     this.pages.delete(tabId)
     page.closed = true
     this.menu?.cancel(page.tabId)
+    this.cdp.handleTabClosed(page.tabId, 'closed')
+    this.notifyPageClosed(page.tabId, 'closed')
     if (!page.webContents.isDestroyed?.()) {
       page.webContents.close?.()
     }
+    if (this.pages.size === 0) this.stopHealthMonitor()
   }
 
   closeAll(): void {
+    this.stopHealthMonitor()
     this.menu?.cancel()
     for (const tabId of [...this.pages.keys()]) this.close(tabId)
+    this.cdp.disposeAll()
     this.parent = null
+  }
+
+  /**
+   * Inspects live workspace browser guests for runaway memory/CPU usage and
+   * reclaims idle or excess background guests so a misbehaving page can never
+   * starve Chromium's shared NetworkService or Electron main's IO thread.
+   */
+  runHealthCheck(): void {
+    if (this.pages.size === 0) {
+      this.stopHealthMonitor()
+      return
+    }
+    if (this.getProcessMetrics) {
+      let metrics: WorkspaceBrowserProcessMetric[] = []
+      try {
+        metrics = this.getProcessMetrics()
+      } catch {
+        metrics = []
+      }
+      const metricsByPid = new Map<number, WorkspaceBrowserProcessMetric>()
+      for (const metric of metrics) {
+        if (typeof metric?.pid === 'number' && metric.pid > 0) {
+          metricsByPid.set(metric.pid, metric)
+        }
+      }
+      const hostPid = this.getHostProcessId?.() ?? null
+      for (const page of [...this.pages.values()]) {
+        if (page.closed || page.webContents.isDestroyed?.()) continue
+        const pid = page.webContents.getOSProcessId?.()
+        if (!pid || pid <= 0 || (hostPid !== null && pid === hostPid)) continue
+        const metric = metricsByPid.get(pid)
+        if (!metric) {
+          page.memoryStrikes = 0
+          page.cpuStrikes = 0
+          continue
+        }
+        const memoryKb = Math.max(metric.memory?.privateBytes ?? 0, metric.memory?.workingSetSize ?? 0)
+        const cpuPercent = metric.cpu?.percentCPUUsage ?? 0
+        const isBackground = !page.presented && !page.agentControlActive
+        const softMemoryLimitKb = isBackground ? this.hiddenMemoryLimitKb : this.activeMemoryLimitKb
+
+        if (this.hardMemoryLimitKb > 0 && memoryKb >= this.hardMemoryLimitKb) {
+          this.terminateRunawayPage(page, { pid, memoryKb, cpuPercent, cause: 'hard-memory' })
+          continue
+        }
+
+        if (softMemoryLimitKb > 0 && memoryKb >= softMemoryLimitKb) {
+          page.memoryStrikes += 1
+        } else {
+          page.memoryStrikes = 0
+        }
+
+        if (isBackground && this.hiddenCpuLimitPercent > 0 && cpuPercent >= this.hiddenCpuLimitPercent) {
+          page.cpuStrikes += 1
+        } else {
+          page.cpuStrikes = 0
+        }
+
+        if (page.memoryStrikes >= this.memoryStrikeThreshold) {
+          this.terminateRunawayPage(page, { pid, memoryKb, cpuPercent, cause: 'memory' })
+          continue
+        }
+        if (page.cpuStrikes >= this.cpuStrikeThreshold) {
+          this.terminateRunawayPage(page, { pid, memoryKb, cpuPercent, cause: 'cpu' })
+        }
+      }
+    }
+
+    this.evictIdleBackgroundPages()
+    this.evictExcessBackgroundPages()
+    if (this.pages.size === 0) this.stopHealthMonitor()
   }
 
   /**
@@ -522,9 +913,12 @@ export class ElectronWorkspaceBrowserService {
     tabId: string,
     storageId: string,
     webContents: WorkspaceBrowserWebContentsLike,
+    sessionId?: string,
   ): WorkspaceBrowserPage {
+    const now = this.now()
     const page: WorkspaceBrowserPage = {
       tabId,
+      ...(sessionId ? { sessionId } : {}),
       storageId,
       webContents,
       presented: false,
@@ -536,6 +930,7 @@ export class ElectronWorkspaceBrowserService {
       persistentPicker: null,
       pickerGeneration: 0,
       supportsPickerGeneration: false,
+      agentControlActive: false,
       closed: false,
       history: [],
       fullCapture: null,
@@ -544,13 +939,21 @@ export class ElectronWorkspaceBrowserService {
       navigationUrl: '',
       navigationOutcome: 'idle',
       navigationCommitted: false,
+      lastActiveAt: now,
+      hiddenSince: now,
+      activeDownloads: 0,
+      memoryStrikes: 0,
+      cpuStrikes: 0,
     }
     this.pages.set(tabId, page)
+    webContents.setBackgroundThrottling?.(true)
     this.installPageListeners(page)
     this.hookSession(webContents.session)
     // The guest attached at its embedder's zoom; a page starts at 100% or at
     // whatever its host was last zoomed to, exactly as a fresh native page did.
     this.restoreNavigationZoom(page)
+    this.ensureHealthMonitor()
+    this.evictExcessBackgroundPages(tabId)
     return page
   }
 
@@ -560,11 +963,14 @@ export class ElectronWorkspaceBrowserService {
     // Popups become tabs in this window instead of native child windows, which
     // would escape the workspace and the preload/permission boundary with it.
     webContents.setWindowOpenHandler(({ url }) => {
-      if (isHttpUrl(url)) this.emitFor(page, { type: 'new-window', tabId: page.tabId, url })
+      if (this.isNavigationUrlAllowed(url)) this.emitFor(page, { type: 'new-window', tabId: page.tabId, url })
       return { action: 'deny' }
     })
     webContents.on('will-navigate', (event, url) => {
-      if (!isHttpUrl(url)) event.preventDefault()
+      if (!this.isNavigationUrlAllowed(url)) event.preventDefault()
+    })
+    webContents.on('will-redirect', (event, url) => {
+      if (!this.isNavigationUrlAllowed(url)) event.preventDefault()
     })
     webContents.on('destroyed', () => {
       // A guest dies with its element. Unless the tab closed it, the renderer
@@ -574,7 +980,10 @@ export class ElectronWorkspaceBrowserService {
       this.pages.delete(page.tabId)
       page.closed = true
       this.menu?.cancel(page.tabId)
+      this.cdp.handleTabClosed(page.tabId, 'closed')
+      this.notifyPageClosed(page.tabId, 'closed')
       this.emit({ type: 'destroyed', tabId: page.tabId, reason: 'closed' })
+      if (this.pages.size === 0) this.stopHealthMonitor()
     })
 
     webContents.on('before-input-event', (event, input) => {
@@ -669,6 +1078,8 @@ export class ElectronWorkspaceBrowserService {
       })
     })
     webContents.on('render-process-gone', () => {
+      this.cdp.handleTabClosed(page.tabId, 'crashed')
+      this.notifyPageClosed(page.tabId, 'crashed')
       this.emitFor(page, { type: 'destroyed', tabId: page.tabId, reason: 'crashed' })
     })
     webContents.on('found-in-page', (_event, result) => {
@@ -704,8 +1115,17 @@ export class ElectronWorkspaceBrowserService {
           },
         })
       }
+      let downloadSettled = false
+      page.activeDownloads += 1
+      const onDone = () => {
+        if (!downloadSettled) {
+          downloadSettled = true
+          page.activeDownloads = Math.max(0, page.activeDownloads - 1)
+        }
+        report()
+      }
       item.on('updated', report)
-      item.on('done', report)
+      item.on('done', onDone)
       report()
     })
   }
@@ -811,6 +1231,19 @@ export class ElectronWorkspaceBrowserService {
     if (navigationId !== page.navigationId) return
     page.controlsSignature = null
     await this.syncBrowserControls(page)
+    if (page.agentControlActive) {
+      await this.syncAgentControlState(page)
+    }
+  }
+
+  private async syncAgentControlState(page: WorkspaceBrowserPage): Promise<void> {
+    if (page.closed || page.webContents.isDestroyed?.()) return
+    const raw = JSON.stringify({ v: 1, type: 'agent-control-state', active: page.agentControlActive })
+    try {
+      await page.webContents.executeJavaScript(`globalThis.__PREVIEW_BRIDGE__?.handleHostRaw(${JSON.stringify(raw)})`)
+    } catch {
+      // The page may navigate while agent control state is synced.
+    }
   }
 
   private async syncBrowserControls(page: WorkspaceBrowserPage): Promise<void> {
@@ -866,17 +1299,10 @@ export class ElectronWorkspaceBrowserService {
   }
 
   private async captureFullPageDataUrlOnce(page: WorkspaceBrowserPage): Promise<string> {
-    const debuggerApi = page.webContents.debugger
-    if (!debuggerApi) throw new Error('full browser capture unavailable')
+    if (!page.webContents.debugger) throw new Error('full browser capture unavailable')
 
-    let attachedHere = false
-    try {
-      if (!debuggerApi.isAttached()) {
-        debuggerApi.attach('1.3')
-        attachedHere = true
-      }
-
-      const metrics = await debuggerApi.sendCommand('Page.getLayoutMetrics')
+    return await this.cdp.withLease(page.tabId, async send => {
+      const metrics = await send('Page.getLayoutMetrics')
       if (!isPlainRecord(metrics)) throw new Error('invalid full capture layout metrics')
       const contentSize = isPlainRecord(metrics.cssContentSize)
         ? metrics.cssContentSize
@@ -896,7 +1322,7 @@ export class ElectronWorkspaceBrowserService {
         throw new Error(`full capture exceeds safety limit: ${width}x${height}`)
       }
 
-      const screenshot = await debuggerApi.sendCommand('Page.captureScreenshot', {
+      const screenshot = await send('Page.captureScreenshot', {
         format: 'png',
         fromSurface: true,
         captureBeyondViewport: true,
@@ -906,15 +1332,7 @@ export class ElectronWorkspaceBrowserService {
         throw new Error('invalid full capture screenshot data')
       }
       return `data:image/png;base64,${screenshot.data}`
-    } finally {
-      if (attachedHere) {
-        try {
-          if (debuggerApi.isAttached()) debuggerApi.detach()
-        } catch {
-          // The page may close while a full-page capture is in flight.
-        }
-      }
-    }
+    })
   }
 
   /**
@@ -992,6 +1410,133 @@ export class ElectronWorkspaceBrowserService {
   private nextDownloadId(): string {
     this.downloadSequence += 1
     return `wbd-${this.downloadSequence}`
+  }
+
+  private isNavigationUrlAllowed(url: string): boolean {
+    return isAllowedWorkspaceBrowserNavigationUrl(url, this.readInternalPorts?.())
+  }
+
+  private toPageInfo(page: WorkspaceBrowserPage, appZoomFactor: number): WorkspaceBrowserPageInfo {
+    const webContents = page.webContents
+    const blank = webContents.getURL() === WORKSPACE_BROWSER_INITIAL_SRC
+    return {
+      tabId: page.tabId,
+      ...(page.sessionId ? { sessionId: page.sessionId } : {}),
+      url: blank ? '' : webContents.getURL(),
+      title: blank ? '' : webContents.getTitle(),
+      visible: page.presented,
+      zoomFactor: this.getPageZoomFactor(page.tabId),
+      appZoomFactor,
+    }
+  }
+
+  private notifyPageClosed(tabId: string, reason: 'closed' | 'crashed'): void {
+    for (const listener of [...this.pageClosedListeners]) {
+      try {
+        listener({ tabId, reason })
+      } catch {
+        // Isolate subscriber errors from tab cleanup.
+      }
+    }
+  }
+
+  private ensureHealthMonitor(): void {
+    if (this.healthMonitorTimer !== null || this.healthCheckIntervalMs <= 0) return
+    this.healthMonitorTimer = setInterval(() => {
+      this.runHealthCheck()
+    }, this.healthCheckIntervalMs)
+    this.healthMonitorTimer.unref?.()
+  }
+
+  private stopHealthMonitor(): void {
+    if (this.healthMonitorTimer !== null) {
+      clearInterval(this.healthMonitorTimer)
+      this.healthMonitorTimer = null
+    }
+  }
+
+  private isEligibleForBackgroundEviction(page: WorkspaceBrowserPage): boolean {
+    return (
+      !page.closed &&
+      !page.presented &&
+      !page.agentControlActive &&
+      page.activeDownloads === 0 &&
+      this.cdp.getLeaseCount(page.tabId) === 0
+    )
+  }
+
+  private evictIdleBackgroundPages(): void {
+    if (this.backgroundIdleEvictMs <= 0) return
+    const now = this.now()
+    for (const page of [...this.pages.values()]) {
+      if (!this.isEligibleForBackgroundEviction(page)) continue
+      if (page.hiddenSince === null) continue
+      if (now - page.hiddenSince >= this.backgroundIdleEvictMs) {
+        this.suspendBackgroundPage(page)
+      }
+    }
+  }
+
+  private evictExcessBackgroundPages(protectedTabId?: string): void {
+    if (this.maxBackgroundPages <= 0) return
+    const hiddenPages = [...this.pages.values()].filter(page => !page.closed && !page.presented)
+    const excessCount = hiddenPages.length - this.maxBackgroundPages
+    if (excessCount <= 0) return
+    const eligible = hiddenPages
+      .filter(page => page.tabId !== protectedTabId && this.isEligibleForBackgroundEviction(page))
+      .sort((a, b) => a.lastActiveAt - b.lastActiveAt)
+    for (let i = 0; i < excessCount && i < eligible.length; i += 1) {
+      const victim = eligible[i]
+      if (victim) this.suspendBackgroundPage(victim)
+    }
+  }
+
+  private suspendBackgroundPage(page: WorkspaceBrowserPage): void {
+    if (page.closed || this.pages.get(page.tabId) !== page) return
+    this.pages.delete(page.tabId)
+    page.closed = true
+    this.menu?.cancel(page.tabId)
+    this.cdp.handleTabClosed(page.tabId, 'closed')
+    this.notifyPageClosed(page.tabId, 'closed')
+    this.emit({ type: 'destroyed', tabId: page.tabId, reason: 'suspended' })
+    try {
+      if (!page.webContents.isDestroyed?.()) page.webContents.close?.()
+    } catch {
+      // Best-effort teardown
+    }
+  }
+
+  private terminateRunawayPage(
+    page: WorkspaceBrowserPage,
+    detail: { pid: number, memoryKb: number, cpuPercent: number, cause: 'memory' | 'hard-memory' | 'cpu' },
+  ): void {
+    if (page.closed || this.pages.get(page.tabId) !== page) return
+    let urlOrigin = ''
+    try {
+      const rawUrl = page.webContents.getURL()
+      urlOrigin = rawUrl ? new URL(rawUrl).origin : ''
+    } catch {
+      urlOrigin = ''
+    }
+    this.pages.delete(page.tabId)
+    page.closed = true
+    this.menu?.cancel(page.tabId)
+    this.cdp.handleTabClosed(page.tabId, 'crashed')
+    this.notifyPageClosed(page.tabId, 'crashed')
+    this.emit({ type: 'destroyed', tabId: page.tabId, reason: 'resource-limit' })
+    const memoryMiB = Math.round(detail.memoryKb / 1024)
+    const cpuRounded = Math.round(detail.cpuPercent * 10) / 10
+    this.onDiagnostic?.(
+      `[workspace-browser] Terminated runaway guest tab=${page.tabId} pid=${detail.pid} cause=${detail.cause} memoryMiB=${memoryMiB} cpu=${cpuRounded}% origin=${urlOrigin || 'unknown'}`,
+    )
+    try {
+      if (!page.webContents.isDestroyed?.()) {
+        page.webContents.forcefullyCrashRenderer?.()
+        page.webContents.close?.()
+      }
+    } catch {
+      // Best-effort termination
+    }
   }
 
   private requirePage(tabId: string): WorkspaceBrowserPage {

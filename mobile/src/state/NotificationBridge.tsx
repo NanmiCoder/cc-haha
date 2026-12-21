@@ -16,21 +16,41 @@ import {
 } from '../core/notifications'
 import { NotificationFallback } from '../core/notificationFallback'
 import { foregroundTransitions } from '../core/appVisibility'
-import { applyHostUrlUpdate } from '../core/hostRelocator'
+import { verifyHostUrlUpdate } from '../core/hostRelocator'
+import type { Host } from '../core/types'
+
+function notificationDate(notification: Pick<Notifications.Notification, 'date'>): number {
+  return typeof notification.date === 'number' && Number.isFinite(notification.date) ? notification.date : 0
+}
 
 /**
  * Applies a computer's new-address notification (verified with that computer's
  * credential) and clears it from the notification center once it is handled.
+ * Notifications older than the latest already-applied one for the same host are
+ * dismissed without regressing the host's URL.
  */
 async function applyHostUrlNotification(
-  request: Notifications.NotificationRequest,
-  target: Parameters<typeof applyHostUrlUpdate>[1]
+  notification: Pick<Notifications.Notification, 'date' | 'request'>,
+  target: { hosts: readonly Host[]; credential(id: string): Promise<string | null>; relocate(id: string, url: string): Promise<void> },
+  appliedDates: Map<string, number>,
 ) {
-  const update = hostUrlUpdate(request)
+  const update = hostUrlUpdate(notification.request)
   if (!update) return
-  const result = await applyHostUrlUpdate(update, target).catch(() => 'ignored' as const)
-  if (result !== 'ignored')
-    await Notifications.dismissNotificationAsync(request.identifier).catch(() => {})
+  const verified = await verifyHostUrlUpdate(update, target).catch(() => null)
+  if (!verified) return
+  const date = notificationDate(notification)
+  const latestDate = appliedDates.get(verified.host.id)
+  if (latestDate === undefined || date >= latestDate) {
+    try {
+      if (verified.url !== verified.host.url) {
+        await target.relocate(verified.host.id, verified.url)
+      }
+    } catch {
+      return
+    }
+    appliedDates.set(verified.host.id, date)
+  }
+  await Notifications.dismissNotificationAsync(notification.request.identifier).catch(() => {})
 }
 
 /** System buttons always open the app and revalidate the exact pending request. */
@@ -46,6 +66,12 @@ export function NotificationBridge() {
   const push = usePushRegistration(snapshot?.hostId)
   const fallback = useRef(new NotificationFallback())
   const handled = useRef(new Set<string>())
+  const hostsRef = useRef(registry.hosts)
+  const appliedHostUrlDate = useRef(new Map<string, number>())
+  const hostUrlQueue = useRef(Promise.resolve())
+  useEffect(() => {
+    hostsRef.current = registry.hosts
+  }, [registry.hosts])
   useEffect(() => {
     if (Platform.OS === 'web') return
     Notifications.setNotificationHandler({
@@ -103,7 +129,14 @@ export function NotificationBridge() {
         const key = `${request.identifier}:${response.actionIdentifier}`
         if (!handled.current.has(key)) {
           handled.current.add(key)
-          void applyHostUrlNotification(request, { hosts: registry.hosts, credential, relocate })
+          const notification = response.notification
+          hostUrlQueue.current = hostUrlQueue.current.then(() =>
+            applyHostUrlNotification(
+              notification,
+              { hosts: hostsRef.current, credential, relocate },
+              appliedHostUrlDate.current,
+            )
+          )
         }
         Notifications.clearLastNotificationResponse()
         return
@@ -136,26 +169,37 @@ export function NotificationBridge() {
   // and for any still in the notification center at launch or on coming back.
   useEffect(() => {
     if (Platform.OS === 'web' || !ready) return
-    const target = { hosts: registry.hosts, credential, relocate }
-    const sweep = async () => {
-      const presented = await Notifications.getPresentedNotificationsAsync().catch(() => [])
-      // Oldest first, so the newest address is the one that stays.
-      for (const notification of [...presented].sort((a, b) => a.date - b.date))
-        await applyHostUrlNotification(notification.request, target)
+    const sweep = () => {
+      hostUrlQueue.current = hostUrlQueue.current.then(async () => {
+        const presented = await Notifications.getPresentedNotificationsAsync().catch(() => [])
+        // Newest first so the latest address wins and older ones are dismissed without regressing the URL.
+        for (const notification of [...presented].sort((a, b) => notificationDate(b) - notificationDate(a)))
+          await applyHostUrlNotification(
+            notification,
+            { hosts: hostsRef.current, credential, relocate },
+            appliedHostUrlDate.current,
+          )
+      })
     }
     const received = Notifications.addNotificationReceivedListener((notification) => {
-      void applyHostUrlNotification(notification.request, target)
+      hostUrlQueue.current = hostUrlQueue.current.then(() =>
+        applyHostUrlNotification(
+          notification,
+          { hosts: hostsRef.current, credential, relocate },
+          appliedHostUrlDate.current,
+        )
+      )
     })
     const transition = foregroundTransitions(AppState.currentState)
     const listener = AppState.addEventListener('change', (state) => {
-      if (transition(state) === 'returned') void sweep()
+      if (transition(state) === 'returned') sweep()
     })
-    void sweep()
+    sweep()
     return () => {
       received.remove()
       listener.remove()
     }
-  }, [ready, registry.hosts, credential, relocate])
+  }, [ready, credential, relocate])
   useEffect(() => {
     if (
       Platform.OS === 'web' ||

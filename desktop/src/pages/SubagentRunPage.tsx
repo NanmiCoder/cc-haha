@@ -16,6 +16,7 @@ import { SessionActivityButton } from '../components/activity/SessionActivityBut
 import { SessionActivityPanel, type OpenSubagentPayload } from '../components/activity/SessionActivityPanel'
 import {
   buildSessionActivityModel,
+  hasRunningSessionActivity,
   hasVisibleSessionActivity,
 } from '../components/activity/sessionActivityModel'
 import { taskOwnedByMember } from '../components/agentTeams/agentTeamsModel'
@@ -24,6 +25,7 @@ import { Badge, type Tone as BadgeTone } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
 import { IconButton } from '@/components/ui/IconButton'
 import { useTranslation, type TranslationKey } from '../i18n'
+import { isUncertainRunningWorkflow } from '../types/workflow'
 import {
   createDefaultSessionState,
   mapHistoryMessagesToUiMessages,
@@ -116,6 +118,7 @@ export function SubagentRunPage({
       if (!event || event.type !== 'workflow_agent') continue
       if (event.state === 'error') return 'failed'
       if (event.state === 'done') return 'completed'
+      if (isUncertainRunningWorkflow(run)) return 'unknown'
       return 'running'
     }
     return undefined
@@ -755,6 +758,7 @@ function AgentSessionView({
     workflowRuns,
   ])
   const hasVisibleActivity = hasVisibleSessionActivity(activityModel)
+  const hasRunningActivity = hasRunningSessionActivity(activityModel)
   const openActivityPanel = useActivityPanelStore((state) => state.open)
   const autoOpenedActivitySessionRef = useRef<string | null>(null)
   useEffect(() => {
@@ -861,6 +865,7 @@ function AgentSessionView({
               <Badge
                 tone="neutral"
                 size="xs"
+                pill={false}
                 bordered
                 mono
                 title={t('subagentRun.model')}
@@ -873,6 +878,7 @@ function AgentSessionView({
               <Badge
                 tone="neutral"
                 size="xs"
+                pill={false}
                 bordered
                 title={t('model.effort')}
                 aria-label={`${t('model.effort')}: ${runEffort}`}
@@ -884,7 +890,9 @@ function AgentSessionView({
         )}
         actions={(
           <>
-            {hasVisibleActivity ? <SessionActivityButton sessionId={sessionId} /> : null}
+            {hasVisibleActivity ? (
+              <SessionActivityButton sessionId={sessionId} hasRunningActivity={hasRunningActivity} />
+            ) : null}
             <IconButton
               icon={<RefreshCw size={16} strokeWidth={1.75} aria-hidden="true" className={loading ? 'animate-spin' : undefined} />}
               label={refreshLabel}
@@ -912,7 +920,7 @@ function AgentSessionView({
         <div role="status" className="flex flex-1 items-center justify-center text-sm text-[var(--color-text-tertiary)]">{loadingLabel}</div>
       ) : null}
       {error ? (
-        <div role="alert" className="mx-auto mt-4 w-[calc(100%-40px)] max-w-[var(--chat-content-max-width)] rounded-[var(--radius-md)] bg-[var(--color-error-container)] px-3 py-2 text-[13px] text-[var(--color-on-error-container)]">
+        <div role="alert" className="v6c-glass-card v6c-ring-error mx-auto mt-4 w-[calc(100%-40px)] max-w-[var(--chat-content-max-width)] rounded-[var(--radius-lg)] bg-[var(--color-error-container)] px-3 py-2 text-[13px] text-[var(--color-on-error-container)]">
           {error}
         </div>
       ) : null}
@@ -923,6 +931,7 @@ function AgentSessionView({
             mobileLayout={isMobileLayout}
             onOpenAgentRun={handleOpenSubagent}
             resolveAgentActivityTarget={resolveAgentActivityTarget}
+            renderUserPromptsAsMarkdown
           />
         </div>
       ) : null}
@@ -970,7 +979,7 @@ function effortLabel(effort: string | null, t: TranslationFn): string {
 
 function StatusBadge({ status, t }: { status: SubagentRunStatus; t: TranslationFn }) {
   return (
-    <Badge tone={statusTone(status)} size="xs" bordered>
+    <Badge tone={statusTone(status)} size="xs" pill={false} bordered>
       {getSubagentStatusLabel(status, t)}
     </Badge>
   )
@@ -1034,14 +1043,37 @@ function buildSubagentConversationMessages(data: SubagentRunResponse): UIMessage
     })
   }
 
-  const resultText = (data.result || data.summary)?.trim()
-  if (transcriptMessages.length === 0 && resultText) {
+  const explicitResult = data.result?.trim()
+  const fallbackResultText = (explicitResult || data.summary)?.trim()
+  if (transcriptMessages.length === 0 && fallbackResultText) {
     messages.push({
       id: `subagent-result-message-${data.toolUseId}`,
       type: 'assistant_text',
-      content: resultText,
+      content: fallbackResultText,
       timestamp: baseTimestamp,
     })
+  } else if (explicitResult) {
+    // Antigravity subagents report their full Markdown report via `send_message`
+    // (or `post_message` for Swarm workers) while their trailing assistant text
+    // is often only a brief confirmation. Surface the full report as a readable
+    // assistant Markdown message when it is not already rendered verbatim.
+    const reportedViaMessageTool = transcriptMessages.some((message) => (
+      message.type === 'tool_use' &&
+      (message.toolName === 'send_message' || message.toolName === 'post_message')
+    ))
+    const normalizedResult = normalizedText(explicitResult)
+    const alreadyInAssistantText = transcriptMessages.some((message) => (
+      message.type === 'assistant_text' &&
+      normalizedText(message.content) === normalizedResult
+    ))
+    if (reportedViaMessageTool && !alreadyInAssistantText) {
+      messages.push({
+        id: `subagent-result-message-${data.toolUseId}`,
+        type: 'assistant_text',
+        content: explicitResult,
+        timestamp: baseTimestamp + 1,
+      })
+    }
   }
 
   return messages

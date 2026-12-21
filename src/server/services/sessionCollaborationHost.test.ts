@@ -60,6 +60,37 @@ test('collaboration startup stays read-only throughout migration validation', as
   }
 })
 
+test('migration validation leaves a zero-filled store untouched and activation reads the current file', async () => {
+  const previous = process.env.CLAUDE_CONFIG_DIR
+  process.env.CLAUDE_CONFIG_DIR = directory
+  const stateDirectory = join(directory, 'cc-haha', 'session-collaboration')
+  await mkdir(stateDirectory, { recursive: true })
+  const statePath = join(stateDirectory, 'state.json')
+  const blank = Buffer.alloc(612)
+  await writeFile(statePath, blank)
+  migrationMaintenance.beginValidation()
+  const dispose = configureSessionCollaborationHost('127.0.0.1', 1234)
+  try {
+    await expect(getSessionCollaborationService()).rejects.toThrow()
+    expect(hasSessionCollaborationPowerActivity()).toBe(true)
+    expect(await readdir(stateDirectory)).toEqual(['state.json'])
+    expect(await readFile(statePath)).toEqual(blank)
+    // A restored file must not be quarantined on the strength of the old observation.
+    const restored = JSON.stringify({ members: {}, messages: [], revision: 5 })
+    await writeFile(statePath, restored)
+    migrationMaintenance.activateValidation()
+    const service = await getSessionCollaborationService()
+    expect((await service.status()).revision).toBe(5)
+    expect(await readFile(statePath, 'utf8')).toBe(restored)
+    expect(await readdir(stateDirectory)).toEqual(['state.json'])
+  } finally {
+    dispose()
+    migrationMaintenance.resetForTests()
+    if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR
+    else process.env.CLAUDE_CONFIG_DIR = previous
+  }
+})
+
 test.each(['single', 'batch'] as const)('successful %s deletion cancels the deleted caller’s unreachable review', async mode => {
   const previous = process.env.CLAUDE_CONFIG_DIR
   process.env.CLAUDE_CONFIG_DIR = directory
@@ -280,12 +311,17 @@ test('host startup owns persisted review readiness before the first UI or sessio
   }
 })
 
-test('an unreadable collaboration store keeps startup power readiness unavailable', async () => {
+test.each([
+  '{broken\0',
+  '{"version":2,"members":{},"messages":[]}',
+  '{"version":1,"members":{},"messages":[],"batches":{"incomplete":null}}',
+])('preserves unreadable collaboration data and retries after manual repair: %j', async contents => {
   const previous = process.env.CLAUDE_CONFIG_DIR
   process.env.CLAUDE_CONFIG_DIR = directory
   const stateDirectory = join(directory, 'cc-haha', 'session-collaboration')
   await mkdir(stateDirectory, { recursive: true })
-  await writeFile(join(stateDirectory, 'state.json'), '{broken')
+  const statePath = join(stateDirectory, 'state.json')
+  await writeFile(statePath, contents)
   const error = spyOn(console, 'error').mockImplementation(() => {})
   const dispose = configureSessionCollaborationHost('127.0.0.1', 1234)
   try {
@@ -294,6 +330,16 @@ test('an unreadable collaboration store keeps startup power readiness unavailabl
     const { getPowerActivitySnapshot } = await import('./powerActivityRuntime.js')
     expect((await getPowerActivitySnapshot()).busy).toBe(true)
     expect(error).toHaveBeenCalled()
+    expect(await readFile(statePath, 'utf8')).toBe(contents)
+    expect(await readdir(stateDirectory)).toEqual(['state.json'])
+
+    const repaired = '\uFEFF' + JSON.stringify({ version: 1, revision: 9, members: {}, messages: [] })
+    await writeFile(statePath, repaired)
+    const service = await getSessionCollaborationService()
+    expect((await service.status()).revision).toBe(9)
+    expect(hasSessionCollaborationPowerActivity()).toBe(false)
+    expect(await readFile(statePath, 'utf8')).toBe(repaired)
+    expect(await readdir(stateDirectory)).toEqual(['state.json'])
   } finally {
     dispose()
     mock.restore()
@@ -305,8 +351,16 @@ test('an unreadable collaboration store keeps startup power readiness unavailabl
 test('user input reopens the inbox only after the shared admission commits to a ready CLI', async () => {
   let ready = false
   const delivered: CollaborationMessage[] = []
+  const statePath = join(directory, 'state.json')
+  await writeFile(statePath, JSON.stringify({
+    version: 1, revision: 0, messages: [],
+    members: {
+      sender: { sessionId: 'sender', rootSessionId: 'sender', parentSessionId: null, state: 'idle', stopped: false },
+      target: { sessionId: 'target', rootSessionId: 'sender', parentSessionId: 'sender', state: 'idle', stopped: false },
+    },
+  }))
   const service = new SessionCollaborationService({
-    statePath: join(directory, 'state.json'),
+    statePath,
     sessions: { exists: async () => true, list: async () => [], read: async () => [], create: async () => ({ sessionId: 'unused' }) },
     runtime: {
       getState: () => 'running', start: async () => { throw new Error('Should inject into the user turn') }, stop: async () => {},
@@ -324,8 +378,16 @@ test('user input reopens the inbox only after the shared admission commits to a 
 })
 
 test('terminal failure does not claim an accepted message was consumed', async () => {
+  const statePath = join(directory, 'state.json')
+  await writeFile(statePath, JSON.stringify({
+    version: 1, revision: 0, messages: [],
+    members: {
+      sender: { sessionId: 'sender', rootSessionId: 'sender', parentSessionId: null, state: 'idle', stopped: false },
+      target: { sessionId: 'target', rootSessionId: 'sender', parentSessionId: 'sender', state: 'idle', stopped: false },
+    },
+  }))
   const service = new SessionCollaborationService({
-    statePath: join(directory, 'state.json'),
+    statePath,
     sessions: { exists: async () => true, list: async () => [], read: async () => [], create: async () => ({ sessionId: 'unused' }) },
     runtime: { start: async () => {}, enqueue: async () => {}, stop: async () => {} },
   })
@@ -441,7 +503,7 @@ test('a full metadata page skips transcript search and returns immediately from 
     const result = await service.candidates('修复')
     expect(result.sessions.map(item => item.sessionId)).toEqual(sessions.map(item => item.id))
     expect(metadata).toHaveBeenCalledWith('修复', expect.objectContaining({ limit: 30, offset: 0, signal: undefined }))
-    expect(await service.list({ query: '修复' })).toMatchObject({ total: 20_000, totalIsLowerBound: true, truncated: true })
+    expect(await service.list({ callerSessionId: 'isolated-caller', query: '修复' })).toEqual({ sessions: [], total: 0 })
     expect(list).not.toHaveBeenCalled()
     expect(fullText).not.toHaveBeenCalled()
     expect(suggestions).not.toHaveBeenCalled()
@@ -490,7 +552,7 @@ test('content suggestions fill metadata pages without duplicate metadata hits or
   const title = { id: 'title', title: 'Project match', workDir: '/fixture', projectPath: '修复-project', modifiedAt: 'now' }
   const body = { id: 'body', title: 'Older discussion', workDir: '/fixture', projectPath: 'project', modifiedAt: 'before' }
   spyOn(sessionService, 'searchSessionMetadata').mockImplementation(async (_query, options) => ({ sessions: options?.offset ? [] : [title], total: 1 }))
-  spyOn(sessionService, 'getSessionSuggestionMetadata').mockReturnValue([title, body])
+  const indexed = spyOn(sessionService, 'getSessionSuggestionMetadata').mockReturnValue([title, body])
   const fullText = spyOn(SearchService.prototype, 'searchSessions').mockRejectedValue(new Error('Must not scan files'))
   spyOn(SearchService.prototype, 'searchSessionSuggestions').mockResolvedValue({
     sessions: [title, body, body].map(item => ({ sessionId: item.id, projectPath: item.projectPath, modifiedAt: item.modifiedAt, ownerTranscriptPath: `/fixture/${item.id}.jsonl` })),
@@ -499,8 +561,12 @@ test('content suggestions fill metadata pages without duplicate metadata hits or
   try {
     const service = await getSessionCollaborationService()
     expect((await service.candidates('修复')).sessions.map(item => item.sessionId)).toEqual(['title', 'body'])
-    expect((await service.list({ query: '修复', offset: 1, limit: 1 }) as any).sessions.map((item: any) => item.id)).toEqual(['body'])
-    expect((await service.list({ query: '修复', offset: 2, limit: 1 }) as any).sessions).toEqual([])
+    // File-mode metadata already supplied the title, even when the index
+    // cannot enrich any of the content matches.
+    indexed.mockReturnValue([])
+    expect((await service.candidates('修复')).sessions.map(item => [item.sessionId, item.title]))
+      .toEqual([['title', title.title], ['body', body.id]])
+    expect(await service.list({ callerSessionId: 'isolated-caller', query: '修复', offset: 0, limit: 5 })).toEqual({ sessions: [], total: 0 })
     expect(fullText).not.toHaveBeenCalled()
   } finally {
     dispose(); mock.restore()
@@ -570,3 +636,89 @@ for (const savedMode of ['plan', undefined]) {
     }
   })
 }
+
+test('host defaults to direct workspace reuse in git repos and creates isolated worktrees only for worktreeMode=new', async () => {
+  const previous = process.env.CLAUDE_CONFIG_DIR
+  process.env.CLAUDE_CONFIG_DIR = directory
+  const handler = await import('../ws/handler.js')
+  const catalog = await import('./sessionModelCatalog.js')
+  const { SettingsService } = await import('./settingsService.js')
+  const repository = await import('./repositoryLaunchService.js')
+  const dispose = configureSessionCollaborationHost('127.0.0.1', 1234)
+  const runtime = { providerId: 'fixture-provider', modelId: 'fixture-model' }
+  const existingWorktree = join(directory, 'frontend-wt')
+  const plannedWorktree = join(directory, '.claude', 'worktrees', 'desktop-isolated-3')
+  spyOn(catalog, 'resolveSessionRuntime').mockResolvedValue(runtime)
+  spyOn(catalog, 'validateSessionRuntime').mockImplementation(async value => value)
+  spyOn(sessionService, 'getSessionSummary').mockResolvedValue({ id: 'source' } as never)
+  spyOn(sessionService, 'getSessionWorkDir').mockResolvedValue(directory)
+  spyOn(sessionService, 'getSessionLaunchInfo').mockImplementation(async id => {
+    if (id === 'child-3') {
+      return {
+        workDir: directory,
+        permissionMode: 'default',
+        repository: { worktree: true, worktreePath: plannedWorktree },
+      } as never
+    }
+    return { workDir: directory, permissionMode: 'default' } as never
+  })
+  spyOn(SettingsService.prototype, 'getPermissionMode').mockResolvedValue('default')
+  const repoContext = spyOn(repository, 'getRepositoryContext').mockImplementation(async targetDir => ({
+    state: 'ok',
+    workDir: targetDir,
+    repoRoot: directory,
+    repoName: 'fixture',
+    currentBranch: 'main',
+    defaultBranch: 'main',
+    headCommit: 'abc123',
+    dirty: true,
+    branches: [],
+    worktrees: [
+      { path: directory, branch: 'main', current: true },
+      { path: existingWorktree, branch: 'feat/ui', current: false },
+    ],
+  }))
+  let childCount = 0
+  // Mirrors real sessionService.createSession: deferred isolated worktrees return
+  // the parent workDir here while storing the planned worktreePath on launchInfo.repository.
+  const create = spyOn(sessionService, 'createSession').mockImplementation(async (workDir) => ({
+    sessionId: `child-${++childCount}`,
+    workDir,
+  }) as never)
+  const metadata = spyOn(sessionService, 'appendSessionMetadata').mockResolvedValue(undefined)
+  spyOn(handler, 'submitSessionTurn').mockResolvedValue({ status: 'queued' } as never)
+  try {
+    const service = await getSessionCollaborationService()
+
+    // Default (omitted worktreeMode) reuses the parent workspace directly.
+    await service.create('source', { prompt: 'Read uncommitted diff', requestId: 'default-direct', runtime })
+    expect(create).toHaveBeenNthCalledWith(1, directory, undefined, 'default')
+
+    // Explicit direct on an existing worktree path enters that worktree without nesting.
+    await service.create('source', { prompt: 'Inspect frontend', requestId: 'existing-wt', workDir: existingWorktree, worktreeMode: 'direct', runtime })
+    expect(create).toHaveBeenNthCalledWith(2, existingWorktree, undefined, 'default')
+
+    // Explicit new creates an isolated temporary worktree and tracks its planned worktreePath,
+    // while keeping the placeholder session metadata anchored on created.workDir.
+    const isolated = await service.create('source', { prompt: 'Try refactor', requestId: 'isolated-new', worktreeMode: 'new', runtime })
+    expect(create).toHaveBeenNthCalledWith(3, directory, { worktree: true }, 'default')
+    expect(metadata).toHaveBeenLastCalledWith('child-3', expect.objectContaining({ workDir: directory }))
+    expect(isolated.workDir).toBe(plannedWorktree)
+    expect((await service.getMemberRuntimes('source')).find(item => item.sessionId === 'child-3')?.workDir).toBe(plannedWorktree)
+
+    // Workspace context exposes discovered worktrees using the lightweight worktreesOnly query.
+    expect(await service.getWorkspaceContext('source')).toEqual({
+      workDir: directory,
+      isGitRepo: true,
+      worktrees: [
+        { path: directory, branch: 'main', current: true },
+        { path: existingWorktree, branch: 'feat/ui', current: false },
+      ],
+    })
+    expect(repoContext).toHaveBeenLastCalledWith(directory, { worktreesOnly: true })
+  } finally {
+    dispose(); handler.__resetWebSocketHandlerStateForTests(); mock.restore()
+    if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR
+    else process.env.CLAUDE_CONFIG_DIR = previous
+  }
+})

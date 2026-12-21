@@ -96,7 +96,7 @@ describe('bundled provider presets', () => {
     expect(shengsuanyun?.featured).toBeUndefined()
     const selectableIds = selectableProviderPresets(BUNDLED_PROVIDER_PRESETS).map((p) => p.id)
     expect(selectableIds).not.toContain('shengsuanyun')
-    expect(selectableIds).toContain('atlascloud')
+    expect(selectableIds).not.toContain('atlascloud')
     expect(selectableIds).toContain('custom')
   })
 
@@ -126,9 +126,24 @@ describe('bundled provider presets', () => {
       .not.toContain(id)
   })
 
-  it('keeps active sponsors selectable with Modelflare between AruHub and Atlas Cloud', () => {
+  it('keeps active sponsors selectable with AruHub, Modelflare, ModelGo and Code Duo', () => {
     expect(selectableProviderPresets(BUNDLED_PROVIDER_PRESETS).filter((preset) => preset.featured).map((preset) => preset.id))
-      .toEqual(['aruhub', 'modelflare', 'atlascloud'])
+      .toEqual(['aruhub', 'modelflare', 'modelgo', 'codeduo'])
+  })
+
+  it('retires Atlas Cloud without removing what saved providers resolve from the preset', () => {
+    const preset = BUNDLED_PROVIDER_PRESETS.find((candidate) => candidate.id === 'atlascloud')
+
+    expect(preset?.deprecated).toBe(true)
+    expect(preset?.apiKeyUrl).toBeUndefined()
+    expect(preset?.promoText).toBeUndefined()
+    expect(preset?.featured).toBeUndefined()
+    expect(preset?.baseUrl).toBe('https://api.atlascloud.ai')
+    expect(preset?.apiFormat).toBe('openai_chat')
+    expect(preset?.authStrategy).toBe('api_key')
+    expect(preset?.modelContextWindows?.['deepseek-ai/deepseek-v4-pro']).toBe(1000000)
+    expect(selectableProviderPresets(BUNDLED_PROVIDER_PRESETS).map((candidate) => candidate.id))
+      .not.toContain('atlascloud')
   })
 
   it('updates AruHub to its published Claude 5.5 IDs while keeping the Haiku fallback', () => {
@@ -169,6 +184,71 @@ describe('bundled provider presets', () => {
     expect(preset && presetMatchesBaseUrl(preset, ' HTTPS://MODELFLARE.DEV/ ')).toBe(true)
     expect(selectableProviderPresets(BUNDLED_PROVIDER_PRESETS).map((candidate) => candidate.id))
       .toContain('modelflare')
+  })
+
+  it('bundles ModelGo with its sponsor badges, console link and dotted Claude defaults', () => {
+    const preset = BUNDLED_PROVIDER_PRESETS.find((candidate) => candidate.id === 'modelgo')
+
+    expect(preset).toMatchObject({
+      name: 'ModelGo',
+      baseUrl: 'https://api.modelgo.ai',
+      apiFormat: 'anthropic',
+      authStrategy: 'auth_token',
+      websiteUrl: 'https://modelgo.ai',
+      apiKeyUrl: 'https://modelgo.ai/?utm_source=cc-haha&utm_medium=sponsorship&utm_content=app&campaign_id=cc-haha&ad_group_id=app',
+      promoText: '通过 cc-haha 链接注册 ModelGo 并充值最高可享25美元赠金',
+      featured: true,
+      isNew: true,
+      needsApiKey: true,
+      defaultModels: {
+        main: 'claude-opus-5.5',
+        fable: 'claude-fable-5.2',
+        haiku: 'claude-sonnet-5.5',
+        sonnet: 'claude-sonnet-5.5',
+        opus: 'claude-opus-5.5',
+      },
+      modelContextWindows: {
+        'claude-fable-5.2': 1000000,
+        'claude-opus-5.5': 1000000,
+        'claude-sonnet-5.5': 1000000,
+      },
+    })
+    expect(preset && presetMatchesBaseUrl(preset, ' HTTPS://API.MODELGO.AI/ ')).toBe(true)
+    expect(selectableProviderPresets(BUNDLED_PROVIDER_PRESETS).map((candidate) => candidate.id))
+      .toContain('modelgo')
+  })
+
+  it('bundles Code Duo with its sponsor badges, signup link and hyphenated Claude defaults', () => {
+    const preset = BUNDLED_PROVIDER_PRESETS.find((candidate) => candidate.id === 'codeduo')
+
+    expect(preset).toMatchObject({
+      name: 'Code Duo',
+      baseUrl: 'https://api.codeduo.ai',
+      apiFormat: 'anthropic',
+      authStrategy: 'auth_token',
+      websiteUrl: 'https://codeduo.ai',
+      apiKeyUrl: 'https://codeduo.ai/?utm_source=github&utm_medium=sponsor&utm_campaign=cc_haha_202612&utm_content=app',
+      promoText: 'Code Duo 面向开发者和团队提供 Claude、GPT、Gemini、Grok、DeepSeek、Kimi 等主流模型，价格低至官方 1.2 折，添加客服即可领取 5 额度体验金。',
+      featured: true,
+      isNew: true,
+      needsApiKey: true,
+      defaultModels: {
+        main: 'claude-opus-5-5',
+        fable: 'claude-fable-5-2',
+        haiku: 'claude-sonnet-5-5',
+        sonnet: 'claude-sonnet-5-5',
+        opus: 'claude-opus-5-5',
+      },
+      modelContextWindows: {
+        'claude-fable-5-2': 1000000,
+        'claude-opus-5-5': 1000000,
+        'claude-sonnet-5-5': 1000000,
+        'claude-sonnet-4-6': 200000,
+      },
+    })
+    expect(preset && presetMatchesBaseUrl(preset, ' HTTPS://API.CODEDUO.AI/ ')).toBe(true)
+    expect(selectableProviderPresets(BUNDLED_PROVIDER_PRESETS).map((candidate) => candidate.id))
+      .toContain('codeduo')
   })
 
   it('retires ApiSmart without removing what saved providers resolve from the preset', () => {

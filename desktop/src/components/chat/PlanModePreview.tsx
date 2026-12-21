@@ -1,7 +1,8 @@
-import { useState } from 'react'
+import { useCallback, useLayoutEffect, useRef, useState } from 'react'
 import { ChevronDown, ChevronUp, FileText, ShieldCheck } from 'lucide-react'
 import { MarkdownRenderer } from '../markdown/MarkdownRenderer'
 import { useTranslation } from '../../i18n'
+import { useScrollEdgeFade } from '@/hooks/useScrollEdgeFade'
 import type { PermissionUpdate } from '../../types/chat'
 import { PLAN_REJECTION_MESSAGE, PLAN_REJECTION_WITH_REASON_PREFIX } from '../../../../src/constants/messages'
 
@@ -61,6 +62,19 @@ export function PlanPreviewCard({
   const isLongPlan = planLines.length > PLAN_COLLAPSE_LINE_THRESHOLD || trimmedPlan.length > PLAN_COLLAPSE_CHAR_THRESHOLD
   const [expanded, setExpanded] = useState(false)
   const isCollapsedPreview = isLongPlan && !expanded
+  const contentRef = useRef<HTMLDivElement | null>(null)
+  const { ref: planScrollFadeRef, fadeProps: planScrollFadeProps } = useScrollEdgeFade<HTMLDivElement>({
+    enabled: !isCollapsedPreview,
+  })
+  const setContentNode = useCallback((node: HTMLDivElement | null) => {
+    contentRef.current = node
+    planScrollFadeRef(node)
+  }, [planScrollFadeRef])
+  useLayoutEffect(() => {
+    if (isCollapsedPreview && contentRef.current) {
+      contentRef.current.scrollTop = 0
+    }
+  }, [isCollapsedPreview])
   const hiddenLineCount = Math.max(1, planLines.length - PLAN_COLLAPSE_LINE_THRESHOLD)
 
   // `embedded` is the plan inside the approval card, which already supplies
@@ -72,7 +86,7 @@ export function PlanPreviewCard({
       data-testid="plan-preview-card"
       className={embedded
         ? 'min-w-0'
-        : 'overflow-hidden rounded-[var(--radius-2xl)] border border-[var(--color-border)] bg-[var(--color-surface-container)] shadow-[var(--shadow-card)]'}
+        : 'v6c-glass-card overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-border)]'}
     >
       <div className={`flex min-w-0 items-center gap-2 ${embedded ? 'pb-2' : 'border-b border-[var(--color-border)] px-4 py-3'}`}>
         <FileText size={14} strokeWidth={1.75} className="shrink-0 text-[var(--color-text-tertiary)]" aria-hidden="true" />
@@ -88,6 +102,8 @@ export function PlanPreviewCard({
 
       <div className="relative">
         <div
+          ref={setContentNode}
+          {...planScrollFadeProps}
           className={[
             isCollapsedPreview
               ? 'max-h-[260px] overflow-hidden'

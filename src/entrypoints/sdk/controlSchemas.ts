@@ -244,6 +244,10 @@ export const SDKControlGetSessionUsageResponseSchema = lazySchema(() =>
       costDisplay: z.string(),
       hasUnknownModelCost: z.boolean(),
       totalAPIDuration: z.number(),
+      totalDecodeDuration: z.number().optional(),
+      totalTtftDuration: z.number().optional(),
+      totalTtftCount: z.number().optional(),
+      lastTtftDuration: z.number().nullable().optional(),
       totalDuration: z.number(),
       totalLinesAdded: z.number(),
       totalLinesRemoved: z.number(),
@@ -681,7 +685,7 @@ export const SDKControlElicitationResponseSchema = lazySchema(() =>
 export const SDKControlRequestInnerSchema = lazySchema(() =>
   z.union([
     z.object({ subtype: z.literal('team_runtime_snapshot'), team_name: z.string().min(1), created_at: z.number() }),
-    z.object({ subtype: z.literal('team_runtime_ended'), team_name: z.string().min(1) }),
+    z.object({ subtype: z.literal('team_runtime_ended'), team_name: z.string().min(1), created_at: z.number().optional() }),
     z.object({ subtype: z.literal('team_plan_pause') }),
     z.object({ subtype: z.literal('team_runtime_resume'), team_name: z.string().min(1), created_at: z.number(), incarnation_id: z.string().min(1), epoch: z.number().int().positive(), request_id: z.string().min(1) }),
     sessionMessageInputSchema,

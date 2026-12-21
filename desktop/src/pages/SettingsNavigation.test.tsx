@@ -189,6 +189,16 @@ describe('Settings section navigation', () => {
     expect(rail).not.toHaveClass('bg-transparent')
   })
 
+  it('marks only the active navigation item with a neutral highlight and no left accent bar', () => {
+    render(<Settings />)
+
+    const activeItem = screen.getByRole('button', { name: 'Model Settings', current: 'page' })
+    const inactiveItem = screen.getByRole('button', { name: 'General' })
+    expect(activeItem).toHaveClass('v6c-row-highlight', 'rounded-[var(--radius-control)]', 'px-2.5')
+    expect(activeItem).not.toHaveClass('v6c-active-bar')
+    expect(inactiveItem).not.toHaveClass('v6c-active-bar', 'v6c-row-highlight')
+  })
+
   it('ignores the / search shortcut while a nested modal dialog is open on top of inline Settings', () => {
     render(<Settings />)
 
@@ -215,5 +225,40 @@ describe('Settings section navigation', () => {
     } finally {
       nestedDialog.remove()
     }
+  })
+
+  it('shows 操作电脑 in Chinese settings navigation and keeps it searchable by Chinese and English terms', () => {
+    useSettingsStore.setState({ locale: 'zh' })
+    render(<Settings />)
+
+    expect(screen.getByRole('button', { name: '操作电脑' })).toBeInTheDocument()
+
+    const search = screen.getByTestId('settings-nav-search')
+    fireEvent.change(search, { target: { value: '操作电脑' } })
+    expect(screen.getByRole('button', { name: '操作电脑' })).toBeInTheDocument()
+
+    fireEvent.change(search, { target: { value: 'computer use' } })
+    expect(screen.getByRole('button', { name: '操作电脑' })).toBeInTheDocument()
+  })
+
+  it('exposes the Server & Cloud entry in settings navigation, supports keyword search, and renders its panel when selected', async () => {
+    useUIStore.setState({ activeSettingsTab: 'serverConnection', pendingSettingsTab: null })
+    render(<Settings />)
+
+    expect(screen.getByRole('button', { name: 'Server & Cloud', current: 'page' })).toBeInTheDocument()
+    expect(screen.getByTestId('server-connection-settings')).toBeInTheDocument()
+    expect(useUIStore.getState().activeSettingsTab).toBe('serverConnection')
+
+    const search = screen.getByTestId('settings-nav-search')
+    fireEvent.change(search, { target: { value: 'ubuntu' } })
+    expect(screen.getByRole('button', { name: 'Server & Cloud' })).toBeInTheDocument()
+
+    useUIStore.setState({ activeSettingsTab: 'providers', pendingSettingsTab: null })
+    act(() => useUIStore.getState().setPendingSettingsTab('serverConnection'))
+    await waitFor(() => {
+      expect(useUIStore.getState().pendingSettingsTab).toBeNull()
+    })
+    expect(useUIStore.getState().activeSettingsTab).toBe('serverConnection')
+    expect(screen.getByTestId('server-connection-settings')).toBeInTheDocument()
   })
 })

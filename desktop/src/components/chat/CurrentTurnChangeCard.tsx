@@ -16,9 +16,18 @@ import { shouldOfferStaticHtmlPreview } from '../../lib/htmlPreviewPolicy'
 import { getServerBaseUrl } from '../../lib/desktopRuntime'
 import { useOpenTargetStore } from '../../stores/openTargetStore'
 import { workspaceOpen } from '../../lib/workspace/openTarget'
-import { isDelimitedTextFile, isWorkspaceDocumentFile, isWorkspacePreviewableFile } from '../../lib/fileCapabilities'
+import {
+  fileExtension,
+  isDelimitedTextFile,
+  isWorkspaceAudioFile,
+  isWorkspaceDocumentFile,
+  isWorkspaceImageFile,
+  isWorkspacePreviewableFile,
+  isWorkspaceVideoFile,
+} from '../../lib/fileCapabilities'
 import { openLocalFileWithSystem, reportOpenFailure } from '../../lib/systemFileOpen'
 import { useMobileViewport } from '../../hooks/useMobileViewport'
+import { useScrollEdgeFade } from '@/hooks/useScrollEdgeFade'
 import { isDesktopRuntime } from '../../lib/desktopRuntime'
 import { MobileTurnDiffSheet } from './MobileTurnDiffSheet'
 
@@ -29,6 +38,7 @@ type CurrentTurnChangeCardProps = {
   error: string | null
   isUndoing: boolean
   undoDisabled?: boolean
+  showUndo?: boolean
   isLatest: boolean
   expanded: boolean
   onExpandedChange: (expanded: boolean) => void
@@ -49,6 +59,7 @@ export function CurrentTurnChangeCard({
   error,
   isUndoing,
   undoDisabled,
+  showUndo = true,
   isLatest,
   onUndo,
   expanded,
@@ -63,6 +74,7 @@ export function CurrentTurnChangeCard({
   // change to it opens full height in a sheet instead.
   const isMobile = useMobileViewport() && !isDesktopRuntime()
   const [diffPath, setDiffPath] = useState<string | null>(null)
+  const filesScrollFade = useScrollEdgeFade<HTMLDivElement>()
 
   const files = useMemo<ChangedFileEntry[]>(
     () => checkpoint.code.filesChanged
@@ -83,7 +95,7 @@ export function CurrentTurnChangeCard({
   // shell command may have touched files no checkpoint captured. Say so instead
   // of withholding the undo — the listed files are still exactly reversible.
   const unverifiedChangeSources = checkpoint.unverifiedChangeSources ?? []
-  const hasUnverifiedChanges = restoreAvailable && unverifiedChangeSources.length > 0
+  const hasUnverifiedChanges = showUndo && restoreAvailable && unverifiedChangeSources.length > 0
 
   const openChangedFile = useCallback((event: ReactMouseEvent<HTMLButtonElement>, fileEntry: ChangedFileEntry) => {
     if (isMobile) {
@@ -111,11 +123,16 @@ export function CurrentTurnChangeCard({
       workspaceOpen.file(sessionId, fileEntry.displayPath, { origin })
       return
     }
-    // A document has no line diff: the turn's recorded change for it is empty, so
-    // the review view would open onto nothing. What was asked for is the document.
-    // Delimited text is the exception: it is a document to the viewer but still text
-    // to the checkpoint, so its diff is real.
-    if (isWorkspaceDocumentFile(fileEntry.displayPath) && !isDelimitedTextFile(fileEntry.displayPath)) {
+    // Binary documents, raster images, videos, and audio have no line diff: the
+    // turn's recorded diff for them is empty, so open the file preview directly.
+    // Delimited text (.csv/.tsv) and .svg stay text-diffable in the review view.
+    const isBinaryRasterImage = isWorkspaceImageFile(fileEntry.displayPath) && fileExtension(fileEntry.displayPath) !== 'svg'
+    if (
+      (isWorkspaceDocumentFile(fileEntry.displayPath) && !isDelimitedTextFile(fileEntry.displayPath))
+      || isBinaryRasterImage
+      || isWorkspaceVideoFile(fileEntry.displayPath)
+      || isWorkspaceAudioFile(fileEntry.displayPath)
+    ) {
       workspaceOpen.file(sessionId, fileEntry.displayPath, { origin })
       return
     }
@@ -185,13 +202,13 @@ export function CurrentTurnChangeCard({
       // Follows the message it belongs to inside the same rail box, so it takes a
       // top margin and no width of its own — `max-w-[900px]` here would have
       // overflowed the column once the rail indented it.
-      className="mt-2.5 w-full overflow-x-clip rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container)] shadow-[var(--shadow-card)]"
+      className="mt-2.5 w-full overflow-x-clip rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)]"
       aria-label={cardLabel}
     >
-      {/* One sticky 40px line. The disclosure's hit area is stretched over the
+      {/* One sticky 36px line. The disclosure's hit area is stretched over the
           whole row (its ::after), so the trailing chevron toggles too; the undo
           button is lifted above that layer to keep its own click. */}
-      <div className={`sticky top-0 z-[var(--z-sticky)] flex h-10 items-center gap-2 bg-[var(--color-surface-container)] pl-3 pr-2 ${expanded || hasUnverifiedChanges || Boolean(error) ? 'rounded-t-[var(--radius-lg)]' : 'rounded-[var(--radius-lg)]'}`}>
+      <div className={`sticky top-0 z-[var(--z-sticky)] flex h-9 items-center gap-2 bg-[var(--color-surface-container-lowest)] pl-3 pr-2 ${expanded || hasUnverifiedChanges || Boolean(error) ? 'rounded-t-[var(--radius-lg)]' : 'rounded-[var(--radius-lg)]'}`}>
         <button
           type="button"
           data-chat-disclosure="true"
@@ -215,20 +232,22 @@ export function CurrentTurnChangeCard({
           </span>
         </button>
 
-        {/* 无法恢复文件时，仍可选择只回退对话。 */}
-        <Button
-          variant="secondary"
-          size="xs"
-          loading={isUndoing}
-          disabled={undoDisabled}
-          onClick={onUndo}
-          aria-label={undoAria}
-          title={subtitle}
-          className="relative shrink-0"
-          icon={<Undo2 size={13} strokeWidth={1.75} aria-hidden="true" />}
-        >
-          {isUndoing ? t('chat.turnChangesUndoing') : undoLabel}
-        </Button>
+        {/* 无法恢复文件时，仍可选择只回退对话；不支持回滚的运行时仅展示只读文件变更卡片。 */}
+        {showUndo && (
+          <Button
+            variant="secondary"
+            size="xs"
+            loading={isUndoing}
+            disabled={undoDisabled}
+            onClick={onUndo}
+            aria-label={undoAria}
+            title={subtitle}
+            className="relative shrink-0"
+            icon={<Undo2 size={13} strokeWidth={1.75} aria-hidden="true" />}
+          >
+            {isUndoing ? t('chat.turnChangesUndoing') : undoLabel}
+          </Button>
+        )}
         <ChevronRight
           size={14}
           strokeWidth={1.75}
@@ -247,7 +266,7 @@ export function CurrentTurnChangeCard({
       )}
 
       <div id={filesId} hidden={!expanded}>
-        {expanded && <div className="scrollbar-autohide scroll-edge-fade max-h-[320px] overflow-y-auto border-t border-[var(--color-border)] py-1">
+        {expanded && <div ref={filesScrollFade.ref} {...filesScrollFade.fadeProps} className="scrollbar-autohide scroll-edge-fade max-h-[320px] overflow-y-auto border-t border-[var(--color-border)] py-1">
           {visibleFiles.map((fileEntry) => {
             const fileName = fileEntry.displayPath.split('/').pop() || fileEntry.displayPath
             const directory = fileEntry.displayPath.slice(0, fileEntry.displayPath.length - fileName.length)
@@ -267,7 +286,7 @@ export function CurrentTurnChangeCard({
                     { path: fileEntry.displayPath },
                   )}
                   title={fileEntry.displayPath}
-                  className="flex h-full min-w-0 flex-1 items-center gap-2 rounded-[var(--radius-sm)] px-1.5 text-left transition-colors hover:bg-[var(--color-surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)]"
+                  className="flex h-full min-w-0 flex-1 items-center gap-2 rounded-[var(--radius-card-inner)] px-1.5 text-left transition-colors hover:bg-[var(--color-surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)]"
                 >
                   <FileTypeIcon path={fileEntry.displayPath} size={14} />
                   <span className="min-w-0 flex-1 truncate font-mono text-xs text-[var(--color-text-tertiary)]">

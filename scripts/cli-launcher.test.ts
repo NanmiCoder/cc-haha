@@ -3,13 +3,13 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
-test('source CLI launcher runs through Bun without requiring Bash', async () => {
+test.each(['cc-haha', 'claude-haha'])('source CLI launcher (%s) runs through Bun without requiring Bash', async (scriptName) => {
   const configDir = await mkdtemp(path.join(tmpdir(), 'cc-haha-cli-launcher-'))
   const repoRoot = path.resolve(import.meta.dir, '..')
 
   try {
     const child = Bun.spawn(
-      [process.execPath, 'run', 'claude-haha', '--version'],
+      [process.execPath, 'run', scriptName, '--version'],
       {
         cwd: repoRoot,
         env: {

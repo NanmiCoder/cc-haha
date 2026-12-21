@@ -1,6 +1,7 @@
 import { SessionToolLinks, SESSION_TOOL_NAMES } from '@/components/chat/SessionToolLinks'
-import { memo, useMemo, useState, type ReactNode } from 'react'
+import { memo, useLayoutEffect, useMemo, useState, type HTMLAttributes, type ReactNode } from 'react'
 import { getDisclosure, setDisclosure } from '../../lib/disclosureMemory'
+import { useScrollEdgeFade } from '@/hooks/useScrollEdgeFade'
 import {
   ChevronRight,
   Circle,
@@ -13,7 +14,7 @@ import {
   Copy,
   LoaderCircle,
 } from 'lucide-react'
-import { activitySegmentIcon } from './activityGroupModel'
+import { activitySegmentIcon, type ToolErrorSeverity } from './activityGroupModel'
 import { CodeViewer } from './CodeViewer'
 import { DiffViewer } from './DiffViewer'
 import { TerminalChrome } from './TerminalChrome'
@@ -21,6 +22,7 @@ import {
   countDiffLines,
   countReadLines,
   formatCountLabel,
+  formatDetailedToolTarget,
   hasToolVerb,
   parseSearchResult,
   parseShellExitCode,
@@ -35,6 +37,7 @@ import { toolResultImagesFor } from '@/lib/toolResultContent'
 import { useTranslation } from '../../i18n'
 import type { TranslationKey } from '../../i18n'
 import { InlineImageGallery } from './InlineImageGallery'
+import { MarkdownRenderer } from '../markdown/MarkdownRenderer'
 import { ToolResultImages } from './ToolResultImages'
 import { ImageGenerationBlock } from './ImageGenerationBlock'
 import { isImageGenerationToolName } from './imageGenerationTools'
@@ -62,12 +65,14 @@ export type ToolCallChrome = 'card' | 'row'
  * waiting on the user is amber, failed is red. Done and idle stay neutral —
  * a finished step should not compete with the one still in flight.
  */
-export type ToolRowStatus = 'idle' | 'running' | 'waiting' | 'done' | 'error' | 'stopped'
+export type ToolRowStatus = 'idle' | 'running' | 'waiting' | 'done' | 'error' | 'recovered' | 'stopped'
 
 type Props = {
   toolName: string
   input: unknown
   result?: { content: unknown; isError: boolean } | null
+  /** Distinguishes self-recovered intermediate tool failures from blocking ones. */
+  errorSeverity?: ToolErrorSeverity
   agentTaskNotification?: AgentTaskNotification
   compact?: boolean
   chrome?: ToolCallChrome
@@ -90,6 +95,12 @@ type Props = {
    * so a transcript replayed after a crash never spins forever.
    */
   running?: boolean
+  /**
+   * When true (Detailed activity display mode), surfaces fuller tool targets
+   * on the collapsed row (parent paths, Read line ranges, shell commands beside
+   * their descriptions, search scopes, active TodoWrite item).
+   */
+  detailed?: boolean
 }
 
 const WRITER_PREVIEW_MAX_LINES = 120
@@ -113,6 +124,52 @@ const SHELL_ECHOED_INPUT_KEYS = new Set(['command', 'description'])
 const SHELL_OUTPUT_COLLAPSED_LINES = 12
 
 const SEARCH_TOOL_NAMES = new Set(['Grep', 'Glob'])
+
+type AgentMessagePayload = {
+  message: string
+  messageKey: string
+  recipient?: string
+}
+
+function extractAgentMessagePayload(
+  toolName: string,
+  obj: Record<string, unknown>,
+): AgentMessagePayload | null {
+  if (toolName === 'send_message' && typeof obj.Message === 'string' && obj.Message.trim()) {
+    return {
+      message: obj.Message,
+      messageKey: 'Message',
+      recipient: typeof obj.Recipient === 'string' && obj.Recipient.trim() ? obj.Recipient.trim() : undefined,
+    }
+  }
+  if (toolName === 'post_message' && typeof obj.text === 'string' && obj.text.trim()) {
+    return {
+      message: obj.text,
+      messageKey: 'text',
+      recipient: typeof obj.to === 'string' && obj.to.trim() ? obj.to.trim() : undefined,
+    }
+  }
+  if (toolName === 'SendMessage') {
+    const messageKey = typeof obj.message === 'string' && obj.message.trim()
+      ? 'message'
+      : typeof obj.content === 'string' && obj.content.trim()
+        ? 'content'
+        : null
+    if (messageKey) {
+      const recipient = typeof obj.to === 'string' && obj.to.trim()
+        ? obj.to.trim()
+        : typeof obj.recipient === 'string' && obj.recipient.trim()
+          ? obj.recipient.trim()
+          : undefined
+      return {
+        message: obj[messageKey] as string,
+        messageKey,
+        recipient,
+      }
+    }
+  }
+  return null
+}
 
 export function isShellTool(toolName: string): boolean {
   return SHELL_TOOL_NAMES.has(toolName)
@@ -169,11 +226,12 @@ type ContentStats = {
   windowed?: boolean
 }
 
-export const ToolCallBlock = memo(function ToolCallBlock({ toolName, input, result, compact = false, chrome = 'card', isPending = false, status, partialInput, defaultExpanded = false, durationMs, disclosureKey, toolUseId, navigationHighlighted = false, awaitingApproval = false, running }: Props) {
+export const ToolCallBlock = memo(function ToolCallBlock({ toolName, input, result, errorSeverity, compact = false, chrome = 'card', isPending = false, status, partialInput, defaultExpanded = false, durationMs, disclosureKey, toolUseId, navigationHighlighted = false, awaitingApproval = false, running, detailed = false }: Props) {
   const isRow = chrome === 'row'
   const isExitPlanTool = isExitPlanModeTool(toolName)
   const isEnterPlanTool = isEnterPlanModeTool(toolName)
-  const [localExpanded, setLocalExpanded] = useState(defaultExpanded || isExitPlanTool)
+  // Pending ExitPlanMode stays expanded for active user review; settled plans default collapsed.
+  const [localExpanded, setLocalExpanded] = useState(defaultExpanded || (isExitPlanTool && !result))
   const expanded = disclosureKey ? (getDisclosure(disclosureKey) ?? localExpanded) : localExpanded
   const setExpanded = (next: boolean | ((value: boolean) => boolean)) => {
     const resolved = typeof next === 'function' ? next(expanded) : next
@@ -182,7 +240,7 @@ export const ToolCallBlock = memo(function ToolCallBlock({ toolName, input, resu
   }
   const t = useTranslation()
   const obj = input && typeof input === 'object' ? (input as Record<string, unknown>) : {}
-  const target = getToolTarget(toolName, obj)
+  const target = detailed ? formatDetailedToolTarget(toolName, obj) : getToolTarget(toolName, obj)
   const outputSummary = getToolResultSummary(
     toolName,
     result?.content,
@@ -203,19 +261,24 @@ export const ToolCallBlock = memo(function ToolCallBlock({ toolName, input, resu
   const pendingTitle = pendingSummary
     ? (liveStatsSummary ? `${pendingSummary} · ${liveStatsSummary}` : pendingSummary)
     : undefined
-  const rowStatus: ToolRowStatus = result?.isError
+  const effectiveErrorSeverity: ToolErrorSeverity = !result?.isError
+    ? 'none'
+    : (errorSeverity ?? 'blocking')
+  const rowStatus: ToolRowStatus = effectiveErrorSeverity === 'blocking'
     ? 'error'
-    : result
-      ? 'done'
-      : stoppedSummary
-        ? 'stopped'
-        : awaitingApproval
-          ? 'waiting'
-          // Input still streaming is live by definition; past that, only an
-          // owner that knows the turn is live may call a resultless step running.
-          : (running || Boolean(pendingSummary))
-            ? 'running'
-            : 'idle'
+    : effectiveErrorSeverity === 'recovered'
+      ? 'recovered'
+      : result
+        ? 'done'
+        : stoppedSummary
+          ? 'stopped'
+          : awaitingApproval
+            ? 'waiting'
+            // Input still streaming is live by definition; past that, only an
+            // owner that knows the turn is live may call a resultless step running.
+            : (running || Boolean(pendingSummary))
+              ? 'running'
+              : 'idle'
   // The text extractors below skip image blocks; this is what gives them a thumbnail.
   const toolImages = useMemo(
     () => toolResultImagesFor({ toolName, input, content: result?.content }),
@@ -226,8 +289,8 @@ export const ToolCallBlock = memo(function ToolCallBlock({ toolName, input, resu
     : ''
 
   const preview = useMemo(
-    () => renderPreview(toolName, obj, result, t, durationSummary),
-    [durationSummary, obj, result, toolName, t],
+    () => renderPreview(toolName, obj, result, t, durationSummary, effectiveErrorSeverity),
+    [durationSummary, effectiveErrorSeverity, obj, result, toolName, t],
   )
   const details = useMemo(
     () => renderDetails(toolName, obj, t, isPending ? partialInput : undefined),
@@ -246,7 +309,8 @@ export const ToolCallBlock = memo(function ToolCallBlock({ toolName, input, resu
     typeof obj.prompt === 'string' ||
     typeof obj.subagent_type === 'string'
   )
-  const expandable = hasEditPreview || hasWritePreview || hasShellCommand || hasTodoList || hasResultDetails || hasAgentInputDetails || Boolean(isPending && partialInput)
+  const hasAgentMessagePreview = extractAgentMessagePayload(toolName, obj) !== null
+  const expandable = hasEditPreview || hasWritePreview || hasShellCommand || hasTodoList || hasResultDetails || hasAgentInputDetails || hasAgentMessagePreview || Boolean(isPending && partialInput)
   // A shell call the model described names itself by that description: it
   // already leads with the action ("运行 validators 单测"), so a verb in front of
   // it only stutters, and the pipeline it stands for truncates into noise. The
@@ -265,6 +329,7 @@ export const ToolCallBlock = memo(function ToolCallBlock({ toolName, input, resu
     return (
       <EnterPlanModeToolCallBlock
         result={result}
+        errorSeverity={effectiveErrorSeverity}
         compact={compact}
         isPending={isPending}
       />
@@ -335,7 +400,7 @@ export const ToolCallBlock = memo(function ToolCallBlock({ toolName, input, resu
             labelKind === 'toolName'
               ? `${target.text ? 'max-w-[40%] shrink-0' : 'min-w-0'} truncate font-mono text-[12px] font-medium text-[var(--color-text-secondary)] transition-colors group-hover/toolhead:text-[var(--color-text-primary)]`
               : labelKind === 'description'
-                ? 'min-w-0 truncate text-[13px] font-medium text-[var(--color-text-secondary)] transition-colors group-hover/toolhead:text-[var(--color-text-primary)]'
+                ? `${target.text ? 'max-w-[50%] shrink-0' : 'min-w-0'} truncate text-[13px] font-medium text-[var(--color-text-secondary)] transition-colors group-hover/toolhead:text-[var(--color-text-primary)]`
                 : 'shrink-0 text-[13px] font-medium text-[var(--color-text-secondary)] transition-colors group-hover/toolhead:text-[var(--color-text-primary)]'
           }
         >
@@ -391,20 +456,20 @@ export const ToolCallBlock = memo(function ToolCallBlock({ toolName, input, resu
     />
   ) : null
 
+  // Only pending user decisions get a highlight ring; routine running or
+  // intermediate/recovered tool errors stay completely borderless and calm.
+  const rowRingClass = rowStatus === 'waiting' ? 'v6c-ring-waiting' : ''
+
   if (isRow) {
     return (
       <div
         data-tool-call-chrome="row"
         data-tool-use-id={toolUseId}
         data-tool-status={rowStatus}
-        className={`rounded-[var(--radius-sm)]${navigationHighlighted ? ' chat-tool-navigation-target' : ''}`}
+        data-tool-error-severity={effectiveErrorSeverity !== 'none' ? effectiveErrorSeverity : undefined}
+        className={`min-w-0 rounded-[var(--radius-sm)] ${rowRingClass}${navigationHighlighted ? ' chat-tool-navigation-target' : ''}`}
       >
-        <div
-          className={[
-            'flex min-h-6 items-center gap-1 py-0.5',
-            rowStatus === 'running' ? 'border-b border-[var(--color-info-container)]' : '',
-          ].filter(Boolean).join(' ')}
-        >
+        <div className="flex min-h-7 items-center gap-1 px-1 py-0.5">
           <ToolNode toolName={toolName} status={rowStatus} />
           <div
             className={`group/toolhead relative flex min-w-0 flex-1 items-center gap-1.5 self-stretch rounded-[var(--radius-sm)] pl-1 pr-1 transition-colors ${
@@ -426,8 +491,8 @@ export const ToolCallBlock = memo(function ToolCallBlock({ toolName, input, resu
         {expandable && expanded && (
           <div
             data-tool-call-details="inline"
-            data-tool-output-error={result?.isError ? 'true' : undefined}
-            className="space-y-2 pb-2 pl-7 pt-1"
+            data-tool-output-error={effectiveErrorSeverity === 'blocking' ? 'true' : undefined}
+            className="min-w-0 space-y-2 pb-2 pl-7 pr-1 pt-1"
           >
             {preview}
             {details}
@@ -442,15 +507,17 @@ export const ToolCallBlock = memo(function ToolCallBlock({ toolName, input, resu
       data-tool-call-chrome="card"
       data-tool-use-id={toolUseId}
       data-tool-status={rowStatus}
-      className={`overflow-hidden rounded-[var(--radius-sm)] ${
-        compact ? 'mb-0' : 'mb-1'
+      data-tool-error-severity={effectiveErrorSeverity !== 'none' ? effectiveErrorSeverity : undefined}
+      className={`min-w-0 overflow-hidden rounded-[var(--radius-lg)] bg-[var(--color-surface-container-lowest)] ${
+        rowRingClass || 'border border-[var(--color-border)]'
+      } ${
+        compact ? 'mb-0' : 'mb-1.5'
       }${navigationHighlighted ? ' chat-tool-navigation-target' : ''}`}
     >
       <div
         className={[
-          'group/toolhead relative -mx-1.5 flex min-h-6 w-[calc(100%+0.75rem)] items-center gap-1.5 rounded-[var(--radius-sm)] px-1.5 py-0.5 transition-colors',
+          'group/toolhead relative flex min-h-9 w-full items-center gap-1.5 rounded-[var(--radius-lg)] px-3 py-1 transition-colors',
           expandable ? 'hover:bg-[var(--color-surface-hover)]' : '',
-          rowStatus === 'running' ? 'border-b border-[var(--color-info-container)]' : '',
         ].filter(Boolean).join(' ')}
       >
         {head}
@@ -463,8 +530,8 @@ export const ToolCallBlock = memo(function ToolCallBlock({ toolName, input, resu
       {expandable && expanded && (
         <div
           data-tool-call-details="panel"
-          data-tool-output-error={result?.isError ? 'true' : undefined}
-          className="space-y-2 pb-2.5 pl-7 pt-1.5"
+          data-tool-output-error={effectiveErrorSeverity === 'blocking' ? 'true' : undefined}
+          className="min-w-0 space-y-2 border-t border-[var(--color-border)] px-3 pb-3 pt-2.5"
         >
           {preview}
           {details}
@@ -492,9 +559,10 @@ const NODE_TONE: Record<ToolRowStatus, string> = {
   idle: 'bg-[var(--color-surface)] text-[var(--color-text-tertiary)]',
   done: 'bg-[var(--color-surface)] text-[var(--color-text-tertiary)]',
   stopped: 'bg-[var(--color-surface)] text-[var(--color-text-tertiary)]',
-  running: 'bg-[var(--color-surface)] text-[var(--color-info)]',
+  recovered: 'bg-[var(--color-surface)] text-[var(--color-text-tertiary)]',
+  running: 'bg-[var(--color-surface)] text-[var(--color-text-tertiary)]',
   waiting: 'rounded-[var(--radius-sm)] border border-[var(--color-warning)] bg-[var(--color-warning-container)] text-[var(--color-on-warning-container)]',
-  error: 'rounded-[var(--radius-sm)] bg-[var(--color-error-container)] text-[var(--color-on-error-container)]',
+  error: 'bg-[var(--color-surface)] text-[var(--color-error)]',
 }
 
 /** Cap-aligned 24px icon column for standalone borderless worklog rows. */
@@ -502,11 +570,9 @@ function CardToolIcon({ toolName, status }: { toolName: string; status: ToolRowS
   const Icon = status === 'running' ? LoaderCircle : activitySegmentIcon(toolName)
   const tone = status === 'error'
     ? 'text-[var(--color-error)]'
-    : status === 'running'
-      ? 'text-[var(--color-info)]'
-      : status === 'waiting'
-        ? 'text-[var(--color-warning)]'
-        : 'text-[var(--color-text-tertiary)]'
+    : status === 'waiting'
+      ? 'text-[var(--color-warning)]'
+      : 'text-[var(--color-text-tertiary)]'
   return (
     <span aria-hidden="true" className="flex h-6 w-6 shrink-0 items-center justify-center">
       <Icon
@@ -547,7 +613,7 @@ function ToolRowMeta({
 
   if (pendingSummary) {
     return (
-      <span className="animate-stepped-pulse inline-flex min-w-0 max-w-[58%] shrink-0 items-center gap-1 text-[12px] text-[var(--color-info)]">
+      <span className="codex-shimmer-text inline-flex min-w-0 max-w-[58%] shrink-0 items-center gap-1 text-[12px] text-[var(--color-text-tertiary)]">
         <span className="truncate">{pendingSummary}</span>
         {liveStatsSummary ? (
           <>
@@ -562,7 +628,7 @@ function ToolRowMeta({
   if (stoppedSummary) {
     return (
       <span className="inline-flex shrink-0 items-center gap-1 text-[12px] text-[var(--color-text-tertiary)]">
-        <CircleStop size={12} strokeWidth={2} aria-hidden="true" />
+        <CircleStop size={12} strokeWidth={1.75} aria-hidden="true" />
         {stoppedSummary}
       </span>
     )
@@ -571,7 +637,7 @@ function ToolRowMeta({
   if (rowStatus === 'waiting') {
     return (
       <span className="inline-flex shrink-0 items-center gap-1 text-[12px] font-medium text-[var(--color-on-warning-container)]">
-        <CirclePause size={12} strokeWidth={2} aria-hidden="true" />
+        <CirclePause size={12} strokeWidth={1.75} aria-hidden="true" />
         {t('permission.awaitingApproval')}
       </span>
     )
@@ -586,9 +652,24 @@ function ToolRowMeta({
   }
 
   if (result.isError) {
+    if (rowStatus === 'recovered') {
+      // Codex pattern: intermediate self-recovered errors stay quiet monochrome
+      // tertiary text — zero red badge, zero alert icon.
+      const exitCode = isShellTool(toolName)
+        ? parseShellExitCode(extractTextContent(result.content) ?? '', true)
+        : null
+      const quietLabel = exitCode !== null
+        ? t('tool.exitCode', { code: exitCode })
+        : outputSummary
+      return quietLabel ? (
+        <span className="min-w-0 shrink truncate text-[12px] text-[var(--color-text-tertiary)]">
+          {quietLabel}
+        </span>
+      ) : null
+    }
     return outputSummary ? (
       <span className="inline-flex min-w-0 shrink items-center gap-1 text-[12px] text-[var(--color-error)]">
-        <CircleX size={12} strokeWidth={2} className="shrink-0" aria-hidden="true" />
+        <CircleX size={12} strokeWidth={1.75} className="shrink-0" aria-hidden="true" />
         <span className="min-w-0 truncate">{outputSummary}</span>
       </span>
     ) : null
@@ -668,15 +749,18 @@ function formatSearchSummary(parsed: GrepResult, t: Translate): string {
 
 function EnterPlanModeToolCallBlock({
   result,
+  errorSeverity,
   compact,
   isPending,
 }: {
   result?: { content: unknown; isError: boolean } | null
+  errorSeverity: ToolErrorSeverity
   compact: boolean
   isPending: boolean
 }) {
   const t = useTranslation()
-  const errorText = result?.isError ? extractTextContent(result.content) : null
+  const isBlockingError = errorSeverity === 'blocking'
+  const errorText = isBlockingError && result?.isError ? extractTextContent(result.content) : null
 
   return (
     <div className={compact ? 'mb-0' : 'mb-1'}>
@@ -688,19 +772,18 @@ function EnterPlanModeToolCallBlock({
           {t('settings.permissions.plan')}
         </span>
         {isPending ? (
-          <span className="animate-stepped-pulse inline-flex shrink-0 items-center gap-1 text-[12px] text-[var(--color-info)]">
-            <LoaderCircle size={12} strokeWidth={1.75} className="animate-spin" aria-hidden="true" />
+          <span className="codex-shimmer-text inline-flex shrink-0 items-center gap-1 text-[12px] text-[var(--color-text-tertiary)]">
             {t('tool.preparingTool')}
           </span>
         ) : null}
-        {result?.isError ? (
+        {isBlockingError ? (
           <CircleX size={14} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-error)]" />
         ) : null}
       </div>
 
-      {result?.isError && errorText ? (
+      {isBlockingError && result?.isError && errorText ? (
         <div className="pb-2 pl-7 pt-1">
-          {renderResultOutput(result, errorText, t)}
+          {renderResultOutput(result, errorText, t, errorSeverity)}
         </div>
       ) : null}
     </div>
@@ -738,14 +821,15 @@ function PlanToolCallBlock({
   const hasRawResult = Boolean(result && extractTextContent(result.content))
 
   return (
-    <div className={`overflow-hidden rounded-[var(--radius-2xl)] border border-[var(--color-border)] bg-[var(--color-surface-container)] shadow-[var(--shadow-card)] ${
+    <div className={`overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] ${
       compact ? 'mb-0' : 'mb-2'
     }`}>
       <button
         type="button"
+        data-chat-disclosure="true"
         onClick={onToggle}
         aria-expanded={expanded}
-        className="flex min-h-10 w-full items-center gap-2 px-3.5 text-left transition-colors hover:bg-[var(--color-surface-hover)] focus:outline-none focus-visible:shadow-[var(--shadow-focus-ring)]"
+        className="flex min-h-9 w-full items-center gap-2 px-3 text-left transition-colors hover:bg-[var(--color-surface-hover)] focus:outline-none focus-visible:shadow-[var(--shadow-focus-ring)]"
       >
         <ClipboardList size={14} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-tertiary)]" />
         <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-[var(--color-text-primary)]">
@@ -757,8 +841,7 @@ function PlanToolCallBlock({
           </span>
         ) : null}
         {isPending ? (
-          <span className="animate-stepped-pulse inline-flex shrink-0 items-center gap-1 text-[12px] text-[var(--color-info)]">
-            <LoaderCircle size={12} strokeWidth={1.75} className="animate-spin" aria-hidden="true" />
+          <span className="codex-shimmer-text inline-flex shrink-0 items-center gap-1 text-[12px] text-[var(--color-text-tertiary)]">
             {t('tool.preparingTool')}
           </span>
         ) : null}
@@ -784,7 +867,7 @@ function PlanToolCallBlock({
             />
           ) : null}
           {result?.isError && hasRawResult ? (
-            renderResultOutput(result, extractTextContent(result.content) ?? '', t)
+            renderResultOutput(result, extractTextContent(result.content) ?? '', t, 'blocking')
           ) : null}
         </div>
       ) : null}
@@ -800,8 +883,8 @@ function DetailCopyButton({ text, t }: { text: string; t?: Translate }) {
       text={text}
       label={label}
       copiedLabel={t?.('common.copied') ?? 'Copied'}
-      displayLabel={<><Copy size={12} strokeWidth={2} aria-hidden="true" />{label}</>}
-      displayCopiedLabel={<><CircleCheck size={12} strokeWidth={2} aria-hidden="true" />{t?.('common.copied') ?? 'Copied'}</>}
+      displayLabel={<><Copy size={12} strokeWidth={1.75} aria-hidden="true" />{label}</>}
+      displayCopiedLabel={<><CircleCheck size={12} strokeWidth={1.75} aria-hidden="true" />{t?.('common.copied') ?? 'Copied'}</>}
       className="inline-flex h-6 shrink-0 items-center gap-1 rounded-[var(--radius-sm)] px-1.5 text-[11px] text-[var(--color-text-tertiary)] transition-colors hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)] focus:outline-none focus-visible:shadow-[var(--shadow-focus-ring)]"
     />
   )
@@ -829,6 +912,7 @@ function renderPreview(
   result?: { content: unknown; isError: boolean } | null,
   t?: Translate,
   durationSummary = '',
+  errorSeverity: ToolErrorSeverity = 'none',
 ) {
   const filePath = typeof obj.file_path === 'string' ? obj.file_path : 'file'
   // Must match the terminal-block condition below exactly. When they diverged, a
@@ -838,7 +922,7 @@ function renderPreview(
   const shellCommand = isShellTool(toolName) && typeof obj.command === 'string' ? obj.command : null
   const echoesInTerminal = shellCommand !== null
   const resultText = getVisibleResultText(toolName, result, echoesInTerminal)
-  const resultOutput = result && resultText ? renderResultOutput(result, resultText, t) : null
+  const resultOutput = result && resultText ? renderResultOutput(result, resultText, t, errorSeverity) : null
 
   if (toolName === 'Edit' && typeof obj.old_string === 'string' && typeof obj.new_string === 'string') {
     return (
@@ -868,6 +952,7 @@ function renderPreview(
         command={shellCommand}
         result={result ?? null}
         durationSummary={durationSummary}
+        errorSeverity={errorSeverity}
       />
     )
   }
@@ -896,6 +981,32 @@ function renderPreview(
         />
       )
     }
+  }
+
+  const agentMessage = extractAgentMessagePayload(toolName, obj)
+  if (agentMessage) {
+    const headLabel = agentMessage.recipient
+      ? `${toolName} · ${agentMessage.recipient}`
+      : toolName
+    return (
+      <>
+        <DetailBlock>
+          <DetailHead label={headLabel}>
+            <DetailCopyButton text={agentMessage.message} t={t} />
+          </DetailHead>
+          <ScrollFadeDiv
+            data-agent-message-markdown=""
+            className="scrollbar-autohide scroll-edge-fade max-h-[420px] overflow-y-auto px-3 py-2.5"
+          >
+            <MarkdownRenderer
+              content={agentMessage.message}
+              className="chat-reading-markdown [&>:first-child]:mt-0 [&>:last-child]:mb-0"
+            />
+          </ScrollFadeDiv>
+        </DetailBlock>
+        {resultOutput}
+      </>
+    )
   }
 
   return resultOutput
@@ -939,28 +1050,40 @@ function ShellTerminal({
   command,
   result,
   durationSummary,
+  errorSeverity,
 }: {
   toolName: string
   command: string
   result: { content: unknown; isError: boolean } | null
   durationSummary: string
+  errorSeverity: ToolErrorSeverity
 }) {
   const [expanded, setExpanded] = useState(false)
   const t = useTranslation()
   const isError = Boolean(result?.isError)
+  const isBlockingError = isError && errorSeverity === 'blocking'
   const resolved = useMemo(
     () => (result ? resolveShellOutputKind(result.content, toolName) : null),
     [result, toolName],
   )
-  // Errors are never windowed. #625 deliberately made full tool error output
-  // visible; putting failures behind a 12-line window would quietly undo that.
-  // Successes get the window because they are the bulk of the transcript.
+  // Unrecovered blocking errors show full output; recovered intermediate
+  // errors and successes use the 12-line window so transient failures never
+  // flood the transcript.
   const output = useMemo(
-    () => prepareShellOutput(resolved?.kind === 'text' ? resolved.text : '', expanded || isError),
-    [resolved, expanded, isError],
+    () => prepareShellOutput(resolved?.kind === 'text' ? resolved.text : '', expanded || isBlockingError),
+    [resolved, expanded, isBlockingError],
   )
-  const showToggle = output.collapsible && !isError
+  const {
+    ref: outputScrollFadeRef,
+    fadeProps: outputScrollFadeProps,
+    sync: syncOutputScrollFade,
+  } = useScrollEdgeFade<HTMLPreElement>()
+  useLayoutEffect(() => {
+    syncOutputScrollFade()
+  }, [output.visible, syncOutputScrollFade])
+  const showToggle = output.collapsible && !isBlockingError
   const exitCode = result ? parseShellExitCode(extractTextContent(result.content) ?? '', isError) : null
+  const exitLabel = exitCode === null ? t('agentStatus.failed') : t('tool.exitCode', { code: exitCode })
 
   return (
     <TerminalChrome
@@ -968,12 +1091,21 @@ function ShellTerminal({
       meta={(
         <>
           {result ? (
-            <Badge
-              tone={isError ? 'danger' : 'success'}
-              data-shell-exit={exitCode ?? 'error'}
-            >
-              {exitCode === null ? t('agentStatus.failed') : t('tool.exitCode', { code: exitCode })}
-            </Badge>
+            isBlockingError ? (
+              <Badge
+                tone="danger"
+                data-shell-exit={exitCode ?? 'error'}
+              >
+                {exitLabel}
+              </Badge>
+            ) : !isError ? (
+              <Badge
+                tone="success"
+                data-shell-exit={exitCode ?? 'error'}
+              >
+                {exitLabel}
+              </Badge>
+            ) : null
           ) : null}
           {durationSummary ? (
             <span className="font-mono text-[11px] tabular-nums text-[var(--color-text-tertiary)]">{durationSummary}</span>
@@ -982,8 +1114,11 @@ function ShellTerminal({
         </>
       )}
     >
-      <div className="px-3.5 pb-3 pt-2.5 font-mono text-[12px] leading-[1.65]">
-        <div className="whitespace-pre-wrap break-words text-[var(--color-code-fg)]">
+      <div className="min-w-0 px-3.5 pb-3 pt-2.5 font-mono text-[12px] leading-[1.65]">
+        <div
+          data-shell-command=""
+          className="min-w-0 whitespace-pre-wrap break-words wrap-anywhere text-[var(--color-code-fg)]"
+        >
           <span aria-hidden="true" className="mr-2 select-none text-[var(--color-brand)]">$</span>
           {command}
         </div>
@@ -993,12 +1128,14 @@ function ShellTerminal({
           <>
             {/* Commands that emit image paths (screenshots, plots) still get a
                 gallery, as the generic result box used to provide. */}
-            <InlineImageGallery text={output.full} />
+            <InlineImageGallery text={output.full} deduplicateMarkdownImages={false} />
             <pre
+              ref={outputScrollFadeRef}
+              {...outputScrollFadeProps}
               data-shell-output=""
               tabIndex={0}
-              className={`scrollbar-autohide scroll-edge-fade mt-1.5 max-h-[420px] overflow-auto whitespace-pre-wrap break-words font-mono text-[12px] leading-[1.65] focus:outline-none focus-visible:shadow-[var(--shadow-focus-ring)] ${
-                isError ? 'text-[var(--color-error)]' : 'text-[var(--color-code-fg)]'
+              className={`scrollbar-autohide scroll-edge-fade mt-1.5 max-h-[420px] min-w-0 overflow-auto whitespace-pre-wrap break-words wrap-anywhere font-mono text-[12px] leading-[1.65] focus:outline-none focus-visible:shadow-[var(--shadow-focus-ring)] ${
+                isBlockingError ? 'text-[var(--color-error)]' : 'text-[var(--color-code-fg)]'
               }`}
             >
               {output.visible}
@@ -1010,6 +1147,16 @@ function ShellTerminal({
           </div>
         )}
       </div>
+      {result && isError && !isBlockingError ? (
+        <div className="flex items-center gap-2 px-3 pb-1.5 pt-0.5 text-[12px] text-[var(--color-text-tertiary)]">
+          <span
+            data-shell-exit={exitCode ?? 'error'}
+            className="ml-auto font-mono text-[11px] tabular-nums"
+          >
+            {exitLabel}
+          </span>
+        </div>
+      ) : null}
       {showToggle ? (
         <button
           type="button"
@@ -1039,9 +1186,12 @@ function SearchResultView({
   const matcher = useMemo(() => buildSearchMatcher(pattern, caseInsensitive), [caseInsensitive, pattern])
   const rows = result.rows.slice(0, SEARCH_RESULT_MAX_ROWS)
   const hidden = result.rows.length - rows.length
+  const scrollFade = useScrollEdgeFade<HTMLDivElement>()
 
   return (
     <div
+      ref={scrollFade.ref}
+      {...scrollFade.fadeProps}
       data-search-result=""
       className="scrollbar-autohide scroll-edge-fade max-h-[340px] divide-y divide-[var(--color-border)] overflow-auto rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] font-mono text-[12px] leading-[1.6]"
     >
@@ -1272,11 +1422,29 @@ export function formatDuration(durationMs: number): string {
  * way. The block wraps CodeViewer's borderless `embedded` chrome rather than its
  * card chrome: one edge, one head, one copy action per block (#1177).
  */
+function ScrollFadeDiv({ children, ...props }: HTMLAttributes<HTMLDivElement>) {
+  const scrollFade = useScrollEdgeFade<HTMLDivElement>()
+  return (
+    <div ref={scrollFade.ref} {...scrollFade.fadeProps} {...props}>
+      {children}
+    </div>
+  )
+}
+
+function ScrollFadePre({ children, ...props }: HTMLAttributes<HTMLPreElement>) {
+  const scrollFade = useScrollEdgeFade<HTMLPreElement>()
+  return (
+    <pre ref={scrollFade.ref} {...scrollFade.fadeProps} {...props}>
+      {children}
+    </pre>
+  )
+}
+
 function DetailBlock({ children }: { children: ReactNode }) {
   return (
     <div
       data-tool-detail-surface="block"
-      className="overflow-hidden rounded-[var(--radius-md)] border border-[var(--color-border)]"
+      className="min-w-0 overflow-hidden rounded-[var(--radius-md)] border border-[var(--color-border)]"
     >
       {children}
     </div>
@@ -1287,26 +1455,37 @@ function renderResultOutput(
   result: { content: unknown; isError: boolean },
   text: string,
   t?: Translate,
+  errorSeverity: ToolErrorSeverity = 'none',
 ) {
-  const label = result.isError
+  const isBlockingError = result.isError && errorSeverity === 'blocking'
+  const label = isBlockingError
     ? t?.('tool.errorOutput') ?? 'Error Output'
     : t?.('tool.toolOutput') ?? 'Tool Output'
 
   return (
     <>
-      <InlineImageGallery text={text} />
-      {result.isError ? (
+      <InlineImageGallery text={text} deduplicateMarkdownImages={false} />
+      {isBlockingError ? (
         <div
           data-tool-detail-surface="error"
-          className="overflow-hidden rounded-[var(--radius-md)] bg-[var(--color-error-container)]"
+          className="min-w-0 overflow-hidden rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-error-container)]"
         >
           <DetailHead label={label} tone="error">
             <DetailCopyButton text={text} t={t} />
           </DetailHead>
-          <pre className="scrollbar-autohide scroll-edge-fade max-h-[420px] overflow-auto whitespace-pre-wrap break-words px-3 py-2 font-mono text-[12px] leading-[1.6] text-[var(--color-on-error-container)]">
+          <ScrollFadePre className="scrollbar-autohide scroll-edge-fade max-h-[420px] min-w-0 overflow-auto whitespace-pre-wrap break-words wrap-anywhere px-3 py-2 font-mono text-[12px] leading-[1.6] text-[var(--color-on-error-container)]">
             {text}
-          </pre>
+          </ScrollFadePre>
         </div>
+      ) : result.isError ? (
+        <DetailBlock>
+          <DetailHead label={label}>
+            <DetailCopyButton text={text} t={t} />
+          </DetailHead>
+          <ScrollFadePre className="scrollbar-autohide scroll-edge-fade max-h-[300px] min-w-0 overflow-auto whitespace-pre-wrap break-words wrap-anywhere bg-[var(--color-code-bg)] px-3 py-2 font-mono text-[12px] leading-[1.6] text-[var(--color-text-secondary)]">
+            {text}
+          </ScrollFadePre>
+        </DetailBlock>
       ) : (
         <DetailBlock>
           <CodeViewer code={text} language="plaintext" maxLines={18} chrome="embedded" label={label} />
@@ -1346,7 +1525,12 @@ function renderDetails(
   // the *remaining* keys keeps timeout / run_in_background visible without
   // re-printing the command — an all-or-nothing suppression put the command
   // back on screen for the ~20% of real calls that carry a `timeout`.
-  const displayed = isShellTool(toolName) ? omitKeys(obj, SHELL_ECHOED_INPUT_KEYS) : obj
+  const agentMessage = extractAgentMessagePayload(toolName, obj)
+  const displayed = isShellTool(toolName)
+    ? omitKeys(obj, SHELL_ECHOED_INPUT_KEYS)
+    : agentMessage
+      ? omitKeys(obj, new Set([agentMessage.messageKey]))
+      : obj
   if (Object.keys(displayed).length === 0) {
     return null
   }
@@ -1544,16 +1728,16 @@ function renderWriterPreview(
   return (
     <div
       data-tool-detail-surface="block"
-      className="overflow-hidden rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-code-bg)]"
+      className="min-w-0 overflow-hidden rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-code-bg)]"
     >
       <div className="bg-[var(--color-surface-container)]">
         <DetailHead label={t?.('tool.writerPreview') ?? 'Writer'}>
           <span className="shrink-0 pr-1.5 font-mono text-[11px] tabular-nums">{statsSummary}</span>
         </DetailHead>
       </div>
-      <pre className="scrollbar-autohide scroll-edge-fade max-h-[420px] overflow-auto whitespace-pre-wrap break-words px-3 py-2 font-mono text-[12px] leading-[1.6] text-[var(--color-code-fg)]">
+      <ScrollFadePre className="scrollbar-autohide scroll-edge-fade max-h-[420px] min-w-0 overflow-auto whitespace-pre-wrap break-words wrap-anywhere px-3 py-2 font-mono text-[12px] leading-[1.6] text-[var(--color-code-fg)]">
         {visibleContent}
-      </pre>
+      </ScrollFadePre>
     </div>
   )
 }

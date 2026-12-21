@@ -8,15 +8,20 @@ export const GLOBAL_ENTRIES: RemoteCatalogEntry[] = [
     "category": "office",
     "description": "检索客户对话、联系人和帮助中心资料。",
     "example": "查找最近客户反馈中的常见问题并汇总。",
-    "requirements": "目前仅支持美国托管工作区；需要具有联系人、对话和文章权限的访问令牌。",
+    "requirements": "目前仅支持美国托管工作区；默认通过浏览器 OAuth 授权，也支持切换到访问令牌接入。",
     "source": "https://developers.intercom.com/docs/guides/mcp",
     "endpoint": "https://mcp.intercom.com/mcp",
     "auth": {
+      "type": "oauth"
+    },
+    "alternateAuth": {
       "type": "api-key",
       "in": "header",
       "name": "Authorization",
       "prefix": "Bearer "
     },
+    "credentialUrl": "https://app.intercom.com/a/apps/_/developer-hub",
+    "credentialHint": "Intercom Developer Hub → 选择应用 → Configure → Authentication 获取 Access Token。",
     "region": "global"
   },
   {
@@ -25,15 +30,21 @@ export const GLOBAL_ENTRIES: RemoteCatalogEntry[] = [
     "category": "data",
     "description": "查看数据库项目、分支与开发数据结构。",
     "example": "查看 Neon 开发项目的数据库结构，不修改数据。",
-    "requirements": "需要 Neon API Key 和项目权限；官方建议优先用于开发和测试数据库。",
+    "requirements": "默认通过浏览器 OAuth 授权，也支持切换 Neon API Key；官方建议优先用于开发和测试数据库。",
     "source": "https://neon.com/docs/ai/neon-mcp-server",
     "endpoint": "https://mcp.neon.tech/mcp",
     "auth": {
+      "type": "oauth"
+    },
+    "alternateAuth": {
       "type": "api-key",
       "in": "header",
       "name": "Authorization",
       "prefix": "Bearer "
     },
+    "credentialUrl": "https://console.neon.tech/app/settings#api-keys",
+    "credentialHint": "Neon 控制台 → Account Settings → API Keys → Create new API key。",
+    "apiKeyPlaceholder": "napi_...",
     "region": "global"
   },
   {
@@ -42,15 +53,21 @@ export const GLOBAL_ENTRIES: RemoteCatalogEntry[] = [
     "category": "development",
     "description": "查询和管理网站、网络及云开发资源。",
     "example": "查看我的 Cloudflare 资源并汇总当前配置。",
-    "requirements": "需要用户或账户 API Token；按所需资源授予权限，部署和配置变更需明确任务授权。",
+    "requirements": "默认通过浏览器 OAuth 授权，也支持切换受限 API Token；部署和配置变更需明确任务授权。",
     "source": "https://developers.cloudflare.com/agents/model-context-protocol/cloudflare/servers-for-cloudflare/",
     "endpoint": "https://mcp.cloudflare.com/mcp",
     "auth": {
+      "type": "oauth"
+    },
+    "alternateAuth": {
       "type": "api-key",
       "in": "header",
       "name": "Authorization",
       "prefix": "Bearer "
     },
+    "credentialUrl": "https://dash.cloudflare.com/profile/api-tokens",
+    "credentialHint": "Cloudflare 控制台 → My Profile → API Tokens → Create Token，按所需资源授予权限。",
+    "apiKeyPlaceholder": "Cloudflare API Token",
     "region": "global"
   },
   {
@@ -59,15 +76,22 @@ export const GLOBAL_ENTRIES: RemoteCatalogEntry[] = [
     "category": "search",
     "description": "搜索网页、提取页面并整理研究资料。",
     "example": "搜索关于浏览器自动化的技术资料并保留来源。",
-    "requirements": "需要 Firecrawl API Key；调用按账户额度计费，密钥通过安全请求头发送。",
+    "requirements": "默认通过浏览器 OAuth 授权，也支持切换 Firecrawl API Key；调用按账户额度计费。",
     "source": "https://github.com/firecrawl/firecrawl-mcp-server",
     "endpoint": "https://mcp.firecrawl.dev/v2/mcp",
     "auth": {
+      "type": "oauth",
+      "endpoint": "https://mcp.firecrawl.dev/v2/mcp-oauth"
+    },
+    "alternateAuth": {
       "type": "api-key",
       "in": "header",
       "name": "Authorization",
       "prefix": "Bearer "
     },
+    "credentialUrl": "https://www.firecrawl.dev/app/api-keys",
+    "credentialHint": "Firecrawl 控制台 → API Keys 页面复制或新建密钥。",
+    "apiKeyPlaceholder": "fc-...",
     "region": "global"
   },
   {
@@ -118,15 +142,22 @@ export const GLOBAL_ENTRIES: RemoteCatalogEntry[] = [
     "category": "development",
     "description": "查看部署服务、数据库、运行日志与指标。",
     "example": "查看 Render 服务最近的运行日志并总结异常。",
-    "requirements": "需要 Render API Key；先指定工作区。密钥可访问本人所属工作区，部署等写操作需明确任务授权。",
+    "requirements": "默认通过浏览器 OAuth 授权，也支持切换 Render API Key；部署等写操作需明确任务授权。",
     "source": "https://render.com/docs/mcp-server",
     "endpoint": "https://mcp.render.com/mcp",
     "auth": {
+      "type": "oauth",
+      "clientId": "claude"
+    },
+    "alternateAuth": {
       "type": "api-key",
       "in": "header",
       "name": "Authorization",
       "prefix": "Bearer "
     },
+    "credentialUrl": "https://dashboard.render.com/u/settings#api-keys",
+    "credentialHint": "Render 控制台 → Account Settings → API Keys → Create API Key。",
+    "apiKeyPlaceholder": "rnd_...",
     "region": "global"
   },
   {

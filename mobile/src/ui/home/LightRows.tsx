@@ -4,7 +4,11 @@ import { LinearGradient } from 'expo-linear-gradient'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { Text } from '../Text'
 import { Icon, IconButton, Mono, StatusGlyph, useColors, type StatusKind } from '../kit'
+import { radius } from '../palette'
+import { useTheme } from '../theme'
 import { relativeLabel, type DashboardRow } from '../../core/dashboard'
+import { formatGitPrBadge, getSessionWorktreeInfo, type SessionGitPrStatus } from '../../core/gitPr'
+import { GitPrBadge } from '../chat/GitPrSheet'
 import { pendingWhileOffline } from './homeModel'
 import {
   projectBadge,
@@ -17,9 +21,6 @@ import {
   type RowState,
 } from './homeList'
 import { Elapsed, TimeLabel, useNow } from './parts'
-
-const floatShadow = (hair: string) =>
-  `0 1px 2px rgba(28,25,23,0.06), 0 4px 14px rgba(28,25,23,0.09), 0 0 0 1px ${hair}`
 
 const glyphOf: Record<RowState, StatusKind> = {
   waiting: 'attention',
@@ -62,7 +63,7 @@ export function FloatButton({
   dotColor?: string
   children: ReactNode
 }) {
-  const colors = useColors()
+  const { colors, shadows } = useTheme()
   return (
     <Pressable
       accessibilityRole="button"
@@ -74,8 +75,8 @@ export function FloatButton({
         width: 44,
         height: 44,
         borderRadius: 22,
-        backgroundColor: colors.card,
-        boxShadow: floatShadow(colors.hair),
+        backgroundColor: colors.cardRaised,
+        boxShadow: shadows.floating,
         alignItems: 'center',
         justifyContent: 'center',
         opacity: disabled ? 0.4 : pressed ? 0.7 : 1,
@@ -132,7 +133,7 @@ export function FilterPills<T extends string>({
             style={({ pressed }) => ({
               height: 40,
               paddingHorizontal: 14,
-              borderRadius: 20,
+              borderRadius: radius.control,
               flexDirection: 'row',
               alignItems: 'center',
               gap: 6,
@@ -192,11 +193,13 @@ export function SectionTitle({ children, bottom = 6 }: { children: string; botto
 export function RecentRow({
   row,
   background,
+  gitPr,
   onPress,
 }: {
   row: DashboardRow
   /** 这个会话正在跑的后台任务数；未知时不显示。 */
   background?: number
+  gitPr?: SessionGitPrStatus
   onPress?(): void
 }) {
   const colors = useColors()
@@ -204,6 +207,9 @@ export function RecentRow({
   const now = useNow(30000, rowState(row) === 'stalled')
   const state = rowState(row)
   const line = recentLine(row, now)
+  const worktree = getSessionWorktreeInfo(row.session)
+  const gitBadge = formatGitPrBadge(gitPr, { isWorktree: Boolean(worktree) })
+  const hasGitMetadata = Boolean(worktree || (gitBadge && gitPr))
   const Sub = line.mono ? Mono : Text
   const body = (
     <>
@@ -227,6 +233,11 @@ export function RecentRow({
         >
           {line.text}
         </Sub>
+        {hasGitMetadata ? (
+          <View style={{ marginTop: 2 }}>
+            <GitPrBadge status={gitPr} worktree={worktree} compact />
+          </View>
+        ) : null}
       </View>
       {state === 'running' || state === 'stalled' ? (
         <View style={{ alignItems: 'flex-end', gap: 2 }}>
@@ -254,7 +265,7 @@ export function RecentRow({
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={[title(row), words, line.text].filter(Boolean).join('，')}
+      accessibilityLabel={[title(row), words, line.text, worktree ? 'worktree' : null, gitBadge?.label ?? worktree?.name].filter(Boolean).join('，')}
       onPress={onPress}
       style={({ pressed }) => [base, pressed && { backgroundColor: colors.fill }]}
     >
@@ -300,11 +311,13 @@ export function OfflineRow({ row }: { row: DashboardRow }) {
 /** 项目头：文件夹 + 项目名（点开/收起），折叠时右侧提示有人在等/在跑，最右是在此项目新任务。 */
 export function ProjectHeader({
   group,
+  gitPr,
   canStart,
   onToggle,
   onNewTask,
 }: {
   group: ProjectGroup
+  gitPr?: SessionGitPrStatus | null
   canStart: boolean
   onToggle(): void
   onNewTask(): void
@@ -312,49 +325,57 @@ export function ProjectHeader({
   const colors = useColors()
   const toneColor = useTone()
   const badge = group.expanded ? null : projectBadge(group)
+  const gitBadge = formatGitPrBadge(gitPr, { isWorktree: false, scope: 'project' })
   return (
-    <View style={{ height: 48, flexDirection: 'row', alignItems: 'center', marginHorizontal: -16, paddingLeft: 16, paddingRight: 4 }}>
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={`${group.name}，${group.total} 个任务${badge ? `，${badge.text}` : ''}`}
-        accessibilityState={group.expandable ? { expanded: group.expanded } : undefined}
-        disabled={!group.expandable}
-        onPress={onToggle}
-        style={({ pressed }) => ({
-          flex: 1,
-          minWidth: 0,
-          height: 48,
-          flexDirection: 'row',
-          alignItems: 'center',
-          gap: 12,
-          opacity: pressed ? 0.6 : 1,
-        })}
-      >
-        <View style={{ width: 22, alignItems: 'center' }}>
-          <Icon name="folder" size={22} color={colors.ink2} />
+    <View style={{ marginHorizontal: -16 }}>
+      <View style={{ height: 48, flexDirection: 'row', alignItems: 'center', paddingLeft: 16, paddingRight: 4 }}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={[`${group.name}，${group.total} 个任务`, badge?.text, gitBadge?.label].filter(Boolean).join('，')}
+          accessibilityState={group.expandable ? { expanded: group.expanded } : undefined}
+          disabled={!group.expandable}
+          onPress={onToggle}
+          style={({ pressed }) => ({
+            flex: 1,
+            minWidth: 0,
+            height: 48,
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 12,
+            opacity: pressed ? 0.6 : 1,
+          })}
+        >
+          <View style={{ width: 22, alignItems: 'center' }}>
+            <Icon name="folder" size={22} color={colors.ink2} />
+          </View>
+          <Text numberOfLines={1} style={{ flexShrink: 1, fontSize: 16, fontWeight: '600', color: colors.ink }}>
+            {group.name}
+          </Text>
+          {badge ? (
+            <Text style={{ marginLeft: 'auto', paddingRight: 2, fontSize: 13, color: toneColor(badge.tone) }}>
+              {badge.text}
+            </Text>
+          ) : (
+            <Text style={{ marginLeft: 'auto', paddingRight: 2, fontSize: 13, color: colors.ink3 }}>
+              {`${group.total} 个任务`}
+            </Text>
+          )}
+        </Pressable>
+        <IconButton
+          icon="compose"
+          label={`在 ${group.name} 新任务`}
+          color={colors.ink2}
+          iconSize={20}
+          strokeWidth={1.75}
+          disabled={!canStart}
+          onPress={onNewTask}
+        />
+      </View>
+      {gitBadge && gitPr ? (
+        <View style={{ paddingLeft: 50, paddingRight: 16, paddingBottom: 6, marginTop: -4 }}>
+          <GitPrBadge status={gitPr} scope="project" compact />
         </View>
-        <Text numberOfLines={1} style={{ flexShrink: 1, fontSize: 16, fontWeight: '600', color: colors.ink }}>
-          {group.name}
-        </Text>
-        {badge ? (
-          <Text style={{ marginLeft: 'auto', paddingRight: 2, fontSize: 13, color: toneColor(badge.tone) }}>
-            {badge.text}
-          </Text>
-        ) : (
-          <Text style={{ marginLeft: 'auto', paddingRight: 2, fontSize: 13, color: colors.ink3 }}>
-            {`${group.total} 个任务`}
-          </Text>
-        )}
-      </Pressable>
-      <IconButton
-        icon="compose"
-        label={`在 ${group.name} 新任务`}
-        color={colors.ink2}
-        iconSize={20}
-        strokeWidth={1.75}
-        disabled={!canStart}
-        onPress={onNewTask}
-      />
+      ) : null}
     </View>
   )
 }
@@ -362,28 +383,33 @@ export function ProjectHeader({
 /** 项目下缩进的会话行：只有标题，需要说话的状态在右侧用文字，运行中走秒，其余是相对时间。 */
 export function ProjectSessionRow({
   row,
+  gitPr,
   onPress,
 }: {
   row: DashboardRow
+  gitPr?: SessionGitPrStatus
   onPress(): void
 }) {
   const colors = useColors()
   const toneColor = useTone()
   const state = rowState(row)
   const trailing = projectTrailing(row)
+  const worktree = getSessionWorktreeInfo(row.session)
+  const gitBadge = formatGitPrBadge(gitPr, { isWorktree: Boolean(worktree) })
+  const hasGitMetadata = Boolean(worktree || (gitBadge && gitPr))
   const lit = state === 'waiting' || state === 'running' || state === 'stalled' || state === 'failed'
   const words = stateWords(state)
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={[title(row), words].filter(Boolean).join('，')}
+      accessibilityLabel={[title(row), words, worktree ? 'worktree' : null, gitBadge?.label ?? worktree?.name].filter(Boolean).join('，')}
       onPress={onPress}
       style={({ pressed }) => ({
         minHeight: 44,
         flexDirection: 'row',
         alignItems: 'center',
         gap: 12,
-        paddingVertical: 0,
+        paddingVertical: hasGitMetadata ? 6 : 0,
         paddingLeft: 16,
         paddingRight: 16,
         marginHorizontal: -16,
@@ -394,9 +420,12 @@ export function ProjectSessionRow({
       <View style={{ width: 22, alignItems: 'center' }}>
         {lit ? <StatusGlyph status={glyphOf[state]} /> : null}
       </View>
-      <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontSize: 15, color: colors.ink }}>
-        {title(row)}
-      </Text>
+      <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+        <Text numberOfLines={1} style={{ fontSize: 15, color: colors.ink }}>
+          {title(row)}
+        </Text>
+        {hasGitMetadata ? <GitPrBadge status={gitPr} worktree={worktree} compact /> : null}
+      </View>
       {trailing ? (
         <Text style={{ fontSize: 13, color: toneColor(trailing.tone) }}>{trailing.text}</Text>
       ) : state === 'running' && row.activity?.startedAt ? (
@@ -438,7 +467,7 @@ export function FloatingComposer({
   disabled?: boolean
   onPress(): void
 }) {
-  const colors = useColors()
+  const { colors, shadows } = useTheme()
   const insets = useSafeAreaInsets()
   return (
     <View
@@ -459,9 +488,9 @@ export function FloatingComposer({
         onPress={onPress}
         style={({ pressed }) => ({
           minHeight: 56,
-          borderRadius: 22,
-          backgroundColor: colors.card,
-          boxShadow: `0 1px 2px rgba(28,25,23,0.05), 0 6px 20px rgba(28,25,23,0.10), 0 0 0 1px ${colors.hair}`,
+          borderRadius: radius.composer,
+          backgroundColor: colors.cardRaised,
+          boxShadow: shadows.composer,
           flexDirection: 'row',
           alignItems: 'center',
           gap: 8,
@@ -477,7 +506,7 @@ export function FloatingComposer({
           style={{
             width: 36,
             height: 36,
-            borderRadius: 18,
+            borderRadius: radius.key,
             backgroundColor: colors.btn,
             alignItems: 'center',
             justifyContent: 'center',

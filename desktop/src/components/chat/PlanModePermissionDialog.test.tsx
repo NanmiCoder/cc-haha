@@ -291,9 +291,11 @@ describe('plan mode permission UI', () => {
     )
 
     expect(container.textContent).toContain('Plan approved')
+    expect(container.textContent).toContain('/tmp/claude-plan.md')
+    // Settled ExitPlanMode cards default collapsed until the reader expands them.
+    fireEvent.click(container.querySelector('[data-chat-disclosure="true"]')!)
     expect(container.textContent).toContain('Release checklist')
     expect(container.textContent).toContain('Update the desktop plan modal.')
-    expect(container.textContent).toContain('/tmp/claude-plan.md')
     expect(container.textContent).not.toContain('Tool Output')
   })
 
@@ -310,6 +312,7 @@ describe('plan mode permission UI', () => {
     )
 
     expect(container.textContent).toContain('Plan rejected')
+    fireEvent.click(container.querySelector('[data-chat-disclosure="true"]')!)
     expect(container.textContent).toContain('Tool permission request failed: AbortError')
     expect(container.textContent).not.toContain("Claude's plan")
     expect(container.textContent).not.toContain('No plan content available.')
@@ -381,8 +384,10 @@ describe('plan mode permission UI', () => {
     )
 
     // The chip shows the planning model by default and no staged badge.
-    expect(screen.getByTestId('plan-execution-model').textContent).toContain('deepseek-v4-pro')
-    expect(screen.getByTestId('plan-execution-model').textContent).not.toContain('applies on submit')
+    const executionModelWrapper = screen.getByTestId('plan-execution-model')
+    expect(executionModelWrapper.className).toContain('rounded-[var(--radius-control)]')
+    expect(executionModelWrapper.textContent).toContain('deepseek-v4-pro')
+    expect(executionModelWrapper.textContent).not.toContain('applies on submit')
     expect(screen.getByText('Execution model')).toBeTruthy()
 
     fireEvent.click(screen.getByRole('button', { name: 'Execution model' }))
@@ -390,7 +395,7 @@ describe('plan mode permission UI', () => {
       expect(screen.getByTestId('model-selector-dropdown')).toBeTruthy()
     })
     // Anchored so the official catalog's "Sonnet 5.5" is not also matched.
-    fireEvent.click(screen.getByRole('button', { name: /^Sonnet 5(?![.\d])/ }))
+    fireEvent.click(screen.getByRole('option', { name: /^Sonnet 5(?![.\d])/ }))
 
     await waitFor(() => {
       expect(screen.getByTestId('plan-execution-model').textContent).toContain('applies on submit')
@@ -435,14 +440,16 @@ describe('plan mode permission UI', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Execution model' }))
     await screen.findByTestId('model-selector-dropdown')
-    fireEvent.click(screen.getByRole('button', { name: /^Sonnet 5(?![.\d])/ }))
+    fireEvent.click(screen.getByRole('option', { name: /^Sonnet 5(?![.\d])/ }))
     fireEvent.click(screen.getByRole('button', { name: 'Approve plan' }))
     const store = useChatStore.getState()
     act(() => store.handleServerMessage('session-1', {
       type: 'error', code, message: 'The execution model is unavailable.', permissionRequestId,
     }))
 
-    expect(screen.getByRole('alert').textContent).toContain('The execution model is unavailable.')
+    const alert = screen.getByRole('alert')
+    expect(alert.textContent).toContain('The execution model is unavailable.')
+    expect(alert.className).toContain('text-[var(--color-error)]')
     expect(useChatStore.getState().sessions['session-1']?.chatState).toBe('permission_pending')
     expect(useSessionRuntimeStore.getState().selections['session-1']).toEqual(previousSelection)
 
@@ -470,7 +477,7 @@ describe('plan mode permission UI', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Execution model' }))
     await screen.findByTestId('model-selector-dropdown')
-    expect(screen.queryByRole('button', { name: /^Sonnet 5(?![.\d])/ })).toBeNull()
+    expect(screen.queryByRole('option', { name: /^Sonnet 5(?![.\d])/ })).toBeNull()
     expect(screen.getByTestId('model-selector-dropdown').textContent).toContain('deepseek-v4-pro')
   })
 
@@ -517,7 +524,7 @@ describe('plan mode permission UI', () => {
     await waitFor(() => {
       expect(screen.getByTestId('model-selector-dropdown')).toBeTruthy()
     })
-    fireEvent.click(screen.getByRole('button', { name: /^Sonnet 5(?![.\d])/ }))
+    fireEvent.click(screen.getByRole('option', { name: /^Sonnet 5(?![.\d])/ }))
 
     await waitFor(() => {
       expect(screen.getByTestId('plan-execution-model').textContent).toContain('Sonnet 5')
@@ -568,7 +575,7 @@ describe('plan mode permission UI', () => {
     await waitFor(() => {
       expect(screen.getByTestId('model-selector-dropdown')).toBeTruthy()
     })
-    fireEvent.click(screen.getByRole('button', { name: /^Sonnet 5(?![.\d])/ }))
+    fireEvent.click(screen.getByRole('option', { name: /^Sonnet 5(?![.\d])/ }))
     await waitFor(() => {
       expect(screen.getByTestId('plan-execution-model').textContent).toContain('applies on submit')
     })
@@ -610,7 +617,7 @@ describe('plan mode permission UI', () => {
     await waitFor(() => {
       expect(screen.getByTestId('model-selector-dropdown')).toBeTruthy()
     })
-    fireEvent.click(screen.getByRole('button', { name: /^Sonnet 5(?![.\d])/ }))
+    fireEvent.click(screen.getByRole('option', { name: /^Sonnet 5(?![.\d])/ }))
     await waitFor(() => {
       expect(screen.getByTestId('plan-execution-model').textContent).toContain('applies on submit')
     })
@@ -620,7 +627,7 @@ describe('plan mode permission UI', () => {
     await waitFor(() => {
       expect(screen.getByTestId('model-selector-dropdown')).toBeTruthy()
     })
-    fireEvent.click(screen.getByRole('button', { name: /Opus 4\.8/ }))
+    fireEvent.click(screen.getByRole('option', { name: /Opus 4\.8/ }))
 
     await waitFor(() => {
       expect(screen.getByTestId('plan-execution-model').textContent).not.toContain('applies on submit')
@@ -807,5 +814,53 @@ describe('plan mode permission UI', () => {
       platformSpy.mockRestore()
       userAgentSpy.mockRestore()
     }
+  })
+
+  it('toggles PlanModePreview edge-fade dynamically across collapse/expand and resets scrollTop on collapse (#2084)', () => {
+    const longPlan = Array.from({ length: 24 }, (_, idx) => `- Step ${idx + 1}: verify plan rendering`).join('\n')
+    const { container } = render(
+      <PermissionDialog
+        sessionId="session-1"
+        requestId="perm-plan"
+        toolName="ExitPlanMode"
+        input={{ plan: longPlan, planFilePath: '/tmp/long-plan.md' }}
+      />,
+    )
+
+    const card = container.querySelector<HTMLElement>('[data-testid="plan-preview-card"]')!
+    const scrollBox = card.querySelector<HTMLElement>('[data-fade-top]')!
+    let scrollTop = 0
+    let clientHeight = 260
+    let scrollHeight = 800
+    Object.defineProperty(scrollBox, 'clientHeight', { configurable: true, get: () => clientHeight })
+    Object.defineProperty(scrollBox, 'scrollHeight', { configurable: true, get: () => scrollHeight })
+    Object.defineProperty(scrollBox, 'scrollTop', {
+      configurable: true,
+      get: () => scrollTop,
+      set: (value: number) => { scrollTop = value },
+    })
+
+    // Collapsed preview keeps explicit "false" fade attributes and omits scroll-edge-fade.
+    expect(scrollBox.getAttribute('data-fade-top')).toBe('false')
+    expect(scrollBox.getAttribute('data-fade-bottom')).toBe('false')
+    expect(scrollBox.className).not.toContain('scroll-edge-fade')
+
+    // Expanding enables dynamic edge-fade measurement.
+    clientHeight = 520
+    fireEvent.click(card.querySelector<HTMLButtonElement>('[data-plan-expand-toggle="true"]')!)
+    expect(scrollBox.className).toContain('scroll-edge-fade')
+    expect(scrollBox.getAttribute('data-fade-top')).toBe('false')
+    expect(scrollBox.getAttribute('data-fade-bottom')).toBe('true')
+
+    scrollTop = 180
+    fireEvent.scroll(scrollBox)
+    expect(scrollBox.getAttribute('data-fade-top')).toBe('true')
+    expect(scrollBox.getAttribute('data-fade-bottom')).toBe('true')
+
+    // Re-collapsing disables fades and resets scrollTop to 0 so the plan top is not clipped.
+    fireEvent.click(card.querySelector<HTMLButtonElement>('[data-plan-expand-toggle="true"]')!)
+    expect(scrollTop).toBe(0)
+    expect(scrollBox.getAttribute('data-fade-top')).toBe('false')
+    expect(scrollBox.getAttribute('data-fade-bottom')).toBe('false')
   })
 })

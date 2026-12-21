@@ -6,6 +6,7 @@ type Props = {
   open: boolean
   loading?: boolean
   platform: 'darwin' | 'win32' | 'linux'
+  remoteHostName?: string
   onClose: () => void
   onConfirm: () => void | Promise<void>
 }
@@ -14,6 +15,7 @@ export function ComputerUseEnableDialog({
   open,
   loading = false,
   platform,
+  remoteHostName,
   onClose,
   onConfirm,
 }: Props) {
@@ -30,7 +32,11 @@ export function ComputerUseEnableDialog({
         <div className="space-y-4 text-[13px] leading-[1.6] text-[var(--color-text-secondary)]">
           <div className="flex items-start gap-2.5 rounded-[var(--radius-md)] bg-[var(--color-warning-container)] px-3 py-2.5 text-[var(--color-on-warning-container)]">
             <TriangleAlert size={16} strokeWidth={1.75} aria-hidden="true" className="mt-0.5 shrink-0 text-[var(--color-warning)]" />
-            <p className="font-medium">{t('settings.computerUse.enableRiskSummary')}</p>
+            <p className="font-medium">
+              {remoteHostName
+                ? t('serverConnection.remoteComputerUseConsentBanner', { host: remoteHostName })
+                : t('settings.computerUse.enableRiskSummary')}
+            </p>
           </div>
           <ul className="list-disc space-y-1.5 pl-5">
             <li>{t('settings.computerUse.enableRiskScreen')}</li>

@@ -91,6 +91,7 @@ export function VoiceRecordingTrace({ getLevel, height, levelLabel, ...clock }: 
 
 type VoiceRecordingBarProps = {
   dictation: ComposerDictation
+  showSend?: boolean
   /** 44px touch targets, matching the composer's other mobile controls. */
   mobile?: boolean
 }
@@ -108,7 +109,7 @@ const keepCaret = (event: MouseEvent) => event.preventDefault()
  * `idle`, keeping those controls mounted and hidden so their own state (an open
  * model menu, a fetched context size) survives the recording.
  */
-export function VoiceRecordingBar({ dictation, mobile = false }: VoiceRecordingBarProps) {
+export function VoiceRecordingBar({ dictation, mobile = false, showSend = true }: VoiceRecordingBarProps) {
   const t = useTranslation()
   const { phase, startedAt, limitSeconds, sendRequested, getLevel, focusComposer } = dictation
   const barRef = useRef<HTMLDivElement>(null)
@@ -234,20 +235,22 @@ export function VoiceRecordingBar({ dictation, mobile = false }: VoiceRecordingB
       />
       {/* The composer's send key, so it reads as "send" without a word next to
           it; it only differs in waiting for the text first. */}
-      <Button
-        variant="accent"
-        size="base"
-        shape="circle"
-        loading={transcribing && sendRequested}
-        // Nothing has been recorded until the microphone opens.
-        disabled={starting}
-        aria-label={t('voice.composer.sendNow')}
-        title={t('voice.composer.sendNow')}
-        onMouseDown={keepCaret}
-        onClick={dictation.stopAndSend}
-        className={`shrink-0 motion-safe:enabled:hover:scale-105 ${mobile ? 'h-11 w-11' : ''}`}
-        icon={<ArrowUp size={mobile ? 18 : 16} strokeWidth={2} aria-hidden="true" />}
-      />
+      {showSend && (
+        <Button
+          variant="accent"
+          size="md"
+          shape="key"
+          loading={transcribing && sendRequested}
+          // Nothing has been recorded until the microphone opens.
+          disabled={starting}
+          aria-label={t('voice.composer.sendNow')}
+          title={t('voice.composer.sendNow')}
+          onMouseDown={keepCaret}
+          onClick={dictation.stopAndSend}
+          className={`shrink-0 ${mobile ? 'h-11 w-11' : ''}`}
+          icon={<ArrowUp size={mobile ? 18 : 16} strokeWidth={1.75} aria-hidden="true" />}
+        />
+      )}
     </div>
   )
 }

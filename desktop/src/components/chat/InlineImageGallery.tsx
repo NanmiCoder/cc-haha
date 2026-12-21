@@ -12,15 +12,53 @@ import {
   extractMarkdownImageSources,
 } from '../../lib/assistantOutputTargets'
 import { isAbsoluteLocalPath, previewFsUrl } from '../../lib/handlePreviewLink'
+import { normalizeMarkdownImageDestination } from '../../lib/markdownImages'
 import { getServerBaseUrl } from '../../lib/desktopRuntime'
 import { resolveAbsoluteOpenPath } from '../../lib/systemFileOpen'
 import { useDiskConfirmedTargets } from '../../hooks/useDiskConfirmedTargets'
 
 const IMAGE_EXTENSIONS = /\.(png|jpe?g|gif|webp|svg|bmp|avif|ico)$/i
+const DISALLOWED_DECODED_PATH_CHARS = /[\x00-\x1f\x7f*?{$]/
 
 /**
- * Extracts absolute image file paths from text content.
- * Matches paths like /Users/.../image.png, /tmp/output.jpg, etc.
+ * Decode a local `file://` image URL (including `file://localhost/...`,
+ * percent-encoded spaces/CJK, and Windows `file:///C:/...`) into a local path.
+ * Rejects remote hosts, malformed escapes, control characters (e.g. printf
+ * `%03d`), and glob/template placeholders.
+ */
+function parseFileImageUrl(rawUrl: string): string | null {
+  let parsed: URL
+  try {
+    parsed = new URL(rawUrl.trim().replaceAll(' ', '%20'))
+  } catch {
+    return null
+  }
+  if (parsed.protocol !== 'file:') return null
+  if (parsed.hostname && parsed.hostname.toLowerCase() !== 'localhost') return null
+
+  let decoded: string
+  try {
+    decoded = decodeURIComponent(parsed.pathname)
+  } catch {
+    return null
+  }
+  // Reject UNC / network-share paths (`file:////host/share/a.png`, `file:///\\host\share\a.png`).
+  if (!decoded || decoded.startsWith('//') || /^\/?\\\\/.test(decoded)) {
+    return null
+  }
+  // Strip the leading `/` before a Windows drive letter AFTER percent-decoding
+  // so both `file:///C:/...` and `file:///C%3A/...` normalize to `C:/...`.
+  const localPath = decoded.replace(/^\/(?=[A-Za-z]:[\\/])/, '')
+  if (!localPath || DISALLOWED_DECODED_PATH_CHARS.test(localPath) || !IMAGE_EXTENSIONS.test(localPath)) {
+    return null
+  }
+  return localPath
+}
+
+/**
+ * Extracts absolute image file paths (and local `file://` image URLs) from text
+ * content. Matches paths like `/Users/.../image.png`, `/tmp/output.jpg`, and
+ * `file:///Users/.../image.jpg` (such as Antigravity Markdown artifact links).
  *
  * Wildcards (`*`, `?`) and substitutions (`{name}`, `${id}`, `$NAME`, `%03d`)
  * are not path characters: the character that opens one ends the match. A path
@@ -30,18 +68,23 @@ const IMAGE_EXTENSIONS = /\.(png|jpe?g|gif|webp|svg|bmp|avif|ico)$/i
  * directories use them (`app/[slug]/opengraph-image.png`).
  */
 export function extractImagePaths(text: string): string[] {
-  // Match absolute paths ending with image extensions
-  // Handles paths that may be wrapped in backticks, quotes, or standalone
-  const regex = /(?:^|[\s`"'(])(\/?(?:[A-Za-z]:[\\/]|\/)[^\s`"')<>*?{$%]+\.(?:png|jpe?g|gif|webp|svg|bmp|avif|ico))/gim
+  // Match angle-bracketed file:// URLs, standard file:// URLs, or plain absolute
+  // paths ending with image extensions in document order.
+  const regex = /<(file:\/\/[^<>\r\n]+?\.(?:png|jpe?g|gif|webp|svg|bmp|avif|ico))(?:[?#][^<>\r\n]*)?>|(?:^|[\s`"'(])(file:\/\/[^\s`"')<>?*{$]+\.(?:png|jpe?g|gif|webp|svg|bmp|avif|ico))(?!\.[A-Za-z0-9_])(?![A-Za-z0-9_])|(?:^|[\s`"'(])(\/?(?:[A-Za-z]:[\\/]|\/)[^\s`"')<>*?{$%]+\.(?:png|jpe?g|gif|webp|svg|bmp|avif|ico))/gim
   const paths: string[] = []
   const seen = new Set<string>()
 
   let match: RegExpExecArray | null
   while ((match = regex.exec(text)) !== null) {
-    const p = match[1]!.trim()
-    if (!seen.has(p) && IMAGE_EXTENSIONS.test(p)) {
-      seen.add(p)
-      paths.push(p)
+    const fileUrlMatch = match[1] ?? match[2]
+    const rawPath = fileUrlMatch ? parseFileImageUrl(fileUrlMatch) : match[3]?.trim() ?? null
+    // Reject UNC network share paths (`//host/share/img.png` or `\\host\share\img.png`).
+    if (!rawPath || rawPath.startsWith('//') || rawPath.startsWith('\\\\')) {
+      continue
+    }
+    if (!seen.has(rawPath) && IMAGE_EXTENSIONS.test(rawPath)) {
+      seen.add(rawPath)
+      paths.push(rawPath)
     }
   }
 
@@ -49,18 +92,20 @@ export function extractImagePaths(text: string): string[] {
 }
 
 function fileName(filePath: string): string {
-  return filePath.split('/').pop() || filePath
+  return filePath.split(/[\\/]/).pop() || filePath
 }
 
 function normalizeImageReference(value: string): string {
-  const withoutSuffix = value.trim().split('#')[0]!.split('?')[0]!
+  const withoutScheme = normalizeMarkdownImageDestination(value).trim()
+  const withoutSuffix = withoutScheme.split('#')[0]!.split('?')[0]!
   let decoded = withoutSuffix
   try {
     decoded = decodeURIComponent(withoutSuffix)
   } catch {
     // Keep malformed escapes comparable without turning them into a URL.
   }
-  return decoded.replaceAll('\\', '/').replace(/^\.\//, '')
+  const slashed = decoded.replaceAll('\\', '/').replace(/^\.\//, '')
+  return /^\/([A-Za-z]:\/)/.test(slashed) ? slashed.slice(1) : slashed
 }
 
 type GalleryImage = {
@@ -83,9 +128,23 @@ type Props = {
   changedFiles?: string[]
   /** ImageGen outputs already have a dedicated placeholder/result card. */
   suppressManagedGeneratedImages?: boolean
+  /**
+   * Skip `![alt](...)` Markdown image embeds when a sibling MarkdownRenderer
+   * already renders them inline (default `true`). Pass `false` on surfaces
+   * without a local-image-resolving MarkdownRenderer (tool outputs, fallback modals).
+   */
+  deduplicateMarkdownImages?: boolean
 }
 
-export function InlineImageGallery({ text, sessionId, workDir, mentions, changedFiles, suppressManagedGeneratedImages = false }: Props) {
+export function InlineImageGallery({
+  text,
+  sessionId,
+  workDir,
+  mentions,
+  changedFiles,
+  suppressManagedGeneratedImages = false,
+  deduplicateMarkdownImages = true,
+}: Props) {
   const t = useTranslation()
   const [activeIndex, setActiveIndex] = useState<number | null>(null)
   const [failureState, setFailureState] = useState(() => ({
@@ -101,8 +160,10 @@ export function InlineImageGallery({ text, sessionId, workDir, mentions, changed
   const failedSources = failureState.failed
 
   const markdownImageSources = useMemo(
-    () => new Set(extractMarkdownImageSources(text).map(normalizeImageReference)),
-    [text],
+    () => (deduplicateMarkdownImages
+      ? new Set(extractMarkdownImageSources(text).map(normalizeImageReference))
+      : new Set<string>()),
+    [deduplicateMarkdownImages, text],
   )
 
   // Absolute paths are explicitly written out in the prose (not guessed), and the
@@ -133,12 +194,13 @@ export function InlineImageGallery({ text, sessionId, workDir, mentions, changed
     }).filter(
       (target) => (
         target.kind === 'image' &&
-        target.source !== 'markdown-link' &&
+        (!deduplicateMarkdownImages || !target.isMarkdownImage) &&
         !markdownImageSources.has(normalizeImageReference(target.href)) &&
-        !markdownImageSources.has(normalizeImageReference(target.normalizedPath ?? ''))
+        !markdownImageSources.has(normalizeImageReference(target.normalizedPath ?? '')) &&
+        (!suppressManagedGeneratedImages || !isManagedGeneratedImagePath(target.normalizedPath ?? target.href))
       ),
     )
-    : [], [changedFileEvidence, mentions, markdownImageSources, sessionId, text, workDir])
+    : [], [changedFileEvidence, deduplicateMarkdownImages, mentions, markdownImageSources, sessionId, suppressManagedGeneratedImages, text, workDir])
   // `截图保存为1.png` may be `1.png` saved by a glued verb, or one CJK name; the
   // workspace listing settles which, as it does for the output cards.
   const relativeTargets = useDiskConfirmedTargets(sessionId, extractedRelativeTargets)
@@ -193,7 +255,7 @@ export function InlineImageGallery({ text, sessionId, workDir, mentions, changed
     <>
       <div className="mt-3 space-y-2">
         <div className="flex items-center gap-1.5 text-xs text-[var(--color-text-tertiary)]">
-          <ImageIcon size={12} strokeWidth={2} aria-hidden="true" />
+          <ImageIcon size={12} strokeWidth={1.75} aria-hidden="true" />
           {t(visibleImages.length === 1 ? 'chat.imageCountOne' : 'chat.imageCountOther', { count: visibleImages.length })}
         </div>
         <div className={`grid gap-2 ${visibleImages.length === 1 ? 'grid-cols-1' : 'grid-cols-2'}`}>

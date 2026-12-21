@@ -5,12 +5,14 @@ import type { MouseEvent as ReactMouseEvent, ReactNode } from 'react'
 import { Box, Puzzle, SquareSlash, UsersRound } from 'lucide-react'
 import type { UIAttachment } from '../../types/chat'
 import { useTranslation } from '../../i18n'
-import { stripAgentTeamRequest } from '../../lib/agentTeamRequest'
+import { isAntigravitySwarmRequest, stripAgentTeamRequest } from '../../lib/agentTeamRequest'
+import { stripBrowserUseRequest } from '../../lib/browserUseRequest'
 import { openPreviewLink } from '../../lib/openPreviewLink'
 import { splitTextByUrls } from '../../lib/urlBoundary'
 import { hasCapabilitySentence, parseUserMessageSegments } from '../../lib/userMessageCapabilities'
 import { capabilityKey, useCapabilityCatalogStore } from '../../stores/capabilityCatalogStore'
 import { extractRestoredUserDisplay } from '../../stores/chatStore'
+import { BrowserUseTargetPill } from '@/components/browser-use/BrowserUseEnableDialog'
 import { AgentTeamChip } from './AgentTeamChip'
 import { AttachmentGallery } from './AttachmentGallery'
 import { MessageActionBar, type MessageBranchAction, type MessageEditAction } from './MessageActionBar'
@@ -58,6 +60,8 @@ type Props = {
   /** Adjacent user messages tighten their facing right-hand corners into a cohesive stack. */
   consecutiveBefore?: boolean
   consecutiveAfter?: boolean
+  /** Render agent-dispatched task prompts (e.g. SubAgent run views) as Markdown. */
+  renderMarkdown?: boolean
 }
 
 export const UserMessage = memo(function UserMessage({
@@ -76,6 +80,7 @@ export const UserMessage = memo(function UserMessage({
   teammateAccent,
   consecutiveBefore = false,
   consecutiveAfter = false,
+  renderMarkdown = false,
 }: Props) {
   const t = useTranslation()
   const hasText = content.trim().length > 0
@@ -99,12 +104,16 @@ export const UserMessage = memo(function UserMessage({
   // paths have to stay exactly as typed. Teammate traffic is rendered separately
   // below because agent-to-agent messages intentionally use Markdown.
   const display = useMemo(() => {
-    const agentTeam = modelContent ? stripAgentTeamRequest(modelContent).requested : false
+    const agentTeam = modelContent
+      ? (stripAgentTeamRequest(modelContent).requested || (isAntigravitySwarmRequest(modelContent) && !isAntigravitySwarmRequest(content)))
+      : false
+    const browserRequest = modelContent ? stripBrowserUseRequest(modelContent) : null
+    const browserUse = browserRequest?.requested ? (browserRequest.target ?? 'auto') : null
     // A live bubble shows the composer's `@Label` projection; the model text
     // carries the capability itself, so read pills from it when it has them.
     const restored = modelContent ? extractRestoredUserDisplay(modelContent).content.trim() : ''
     const text = restored && hasCapabilitySentence(restored) ? restored : content
-    return { agentTeam, segments: parseUserMessageSegments(text) }
+    return { agentTeam, browserUse, segments: parseUserMessageSegments(text) }
   }, [content, modelContent])
   const catalog = useCapabilityCatalogStore((state) => state.entries)
 
@@ -198,7 +207,7 @@ export const UserMessage = memo(function UserMessage({
                 />
               </span>
             ) : (
-              <UsersRound size={12} strokeWidth={2} aria-hidden="true" className="shrink-0 text-[var(--color-text-tertiary)]" />
+              <UsersRound size={12} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-tertiary)]" />
             )}
             <span className="min-w-0 truncate font-mono font-medium text-[var(--color-text-secondary)]">
               {teammateFrom}
@@ -213,7 +222,7 @@ export const UserMessage = memo(function UserMessage({
             {hasText && (
               <div
                 data-message-body="teammate"
-                className="min-w-0 max-w-full rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] px-3.5 py-2.5 chat-reading-text text-[var(--color-text-primary)]"
+                className="min-w-0 max-w-full rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container)] px-3.5 py-2.5 chat-reading-text text-[var(--color-text-primary)]"
                 style={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}
               >
                 <MarkdownRenderer
@@ -276,27 +285,48 @@ export const UserMessage = memo(function UserMessage({
           {sessionReferences?.length ? <div className="flex max-w-full flex-wrap gap-1" aria-label={t('chat.referenceSessions')}>
             {sessionReferences.map(reference => <Button key={reference.sessionId} size="sm" variant="ghost" onClick={() => openSessionSource(reference.sessionId)}>{t('chat.openReferencedSession', { id: sessionSourceTitle(reference.sessionId) })}</Button>)}
           </div> : null}
-          {display.agentTeam ? <AgentTeamChip /> : null}
+          {(display.agentTeam || display.browserUse) ? (
+            <div className="flex max-w-full flex-wrap justify-end gap-1.5">
+              {display.agentTeam ? <AgentTeamChip /> : null}
+              {display.browserUse ? <BrowserUseTargetPill target={display.browserUse} /> : null}
+            </div>
+          ) : null}
           {attachments && attachments.length > 0 && (
             <AttachmentGallery attachments={attachments} variant="message" />
           )}
 
-          {hasText && (
-            <div
-              data-message-body="user"
-              className={[
-                'min-w-0 max-w-full rounded-[var(--radius-2xl)] bg-[var(--color-surface-user-msg)] px-4 py-2.5 chat-reading-text text-[var(--color-text-primary)] whitespace-pre-wrap break-words',
-                consecutiveBefore ? 'rounded-tr-[var(--radius-sm)]' : '',
-                consecutiveAfter ? 'rounded-br-[var(--radius-sm)]' : '',
-              ].filter(Boolean).join(' ')}
-              style={{
-                overflowWrap: 'anywhere',
-                wordBreak: 'break-word',
-              }}
-            >
-              {body}
-            </div>
-          )}
+          {hasText && (() => {
+            const shouldRenderMarkdown =
+              renderMarkdown &&
+              !display.agentTeam &&
+              !display.browserUse &&
+              display.segments.every((segment) => segment.type === 'text')
+            return (
+              <div
+                data-message-body="user"
+                className={[
+                  'min-w-0 max-w-full rounded-[var(--radius-xl)] rounded-br-[var(--radius-xs)] bg-[var(--color-surface-user-msg)] px-4 py-2.5 chat-reading-text text-[var(--color-text-primary)]',
+                  shouldRenderMarkdown ? 'break-words' : 'whitespace-pre-wrap break-words',
+                  consecutiveBefore ? 'rounded-tr-[var(--radius-sm)]' : '',
+                  consecutiveAfter ? 'rounded-br-[var(--radius-xs)]' : '',
+                ].filter(Boolean).join(' ')}
+                style={{
+                  overflowWrap: 'anywhere',
+                  wordBreak: 'break-word',
+                }}
+              >
+                {shouldRenderMarkdown ? (
+                  <MarkdownRenderer
+                    content={content}
+                    onLinkClick={sessionId ? handleLinkClick : undefined}
+                    className="chat-reading-markdown [&>:first-child]:mt-0 [&>:last-child]:mb-0"
+                  />
+                ) : (
+                  body
+                )}
+              </div>
+            )
+          })()}
         </div>
 
         {(hasText || actionBarEditAction) && !actionMenu.enabled && (

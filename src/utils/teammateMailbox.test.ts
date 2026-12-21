@@ -568,3 +568,12 @@ test('a cancelled mailbox consumer returns only its owned identities without dup
   expect(await unreadTexts()).toEqual(['owned report', 'newer report'])
   expect((await readMailboxHistory(LEAD, TEAM)).filter(message => message.text === 'owned report')).toHaveLength(1)
 })
+
+test('returning claimed messages after the team inbox is deleted is a no-op instead of throwing ENOENT', async () => {
+  await send(LEAD, 'worker', 'in-flight report', 1)
+  const unread = await readUnreadMessages(LEAD, TEAM)
+  const claimed = (await claimMailboxMessages(LEAD, TEAM, unread))!
+  expect(claimed).toHaveLength(1)
+  await rm(join(configDir, 'teams', TEAM), { recursive: true, force: true })
+  await expect(returnClaimedMailboxMessages(LEAD, TEAM, claimed)).resolves.toBeUndefined()
+})

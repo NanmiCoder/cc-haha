@@ -1,10 +1,15 @@
 import { describe, expect, test } from 'bun:test'
 import {
+  classifyMarkdownLink,
+  collectEmbeddedImagePaths,
+  extractLocalImageRefs,
   fitColumnWidths,
   MARKDOWN_LIMIT,
   naturalColumnWidths,
   parseInline,
   parseMarkdown,
+  parseMarkdownStreaming,
+  sessionMediaImageUrl,
   TABLE_MAX_COLUMN,
   TABLE_MIN_COLUMN,
   textWidthUnits,
@@ -76,6 +81,129 @@ describe('chat markdown', () => {
       { type: 'bold', text: '通过' },
       { type: 'text', text: '了 * 和 `' },
     ])
+  })
+
+  test('parses standalone images, links, italic, strike, callouts and nested lists', () => {
+    const md = [
+      '刷新 [live-activity-motion-lab.html](file:///Users/nanmi/.gemini/antigravity-cli/brain/c1/scratch/live-activity-motion-lab.html) 完成：',
+      '',
+      '![浅色主题 5 套方案同屏对比](/Users/nanmi/.gemini/antigravity-cli/brain/c1/screenshots/01-light-all-5-variants.png)',
+      '',
+      '> [!WARNING]',
+      '> 注意 *斜体* 与 ~~旧方案~~，见 [文档](https://example.com/docs)',
+      '',
+      '- 外层项',
+      '  - 内层子项',
+    ].join('\n')
+    const blocks = parseMarkdown(md)
+    expect(blocks).toEqual([
+      {
+        type: 'paragraph',
+        text: '刷新 [live-activity-motion-lab.html](file:///Users/nanmi/.gemini/antigravity-cli/brain/c1/scratch/live-activity-motion-lab.html) 完成：',
+      },
+      {
+        type: 'image',
+        alt: '浅色主题 5 套方案同屏对比',
+        src: '/Users/nanmi/.gemini/antigravity-cli/brain/c1/screenshots/01-light-all-5-variants.png',
+      },
+      {
+        type: 'callout',
+        tone: 'warning',
+        text: '注意 *斜体* 与 ~~旧方案~~，见 [文档](https://example.com/docs)',
+      },
+      {
+        type: 'list',
+        ordered: false,
+        items: [
+          { marker: '•', text: '外层项' },
+          { marker: '•', text: '内层子项', indent: 1 },
+        ],
+      },
+    ])
+    expect(parseInline('注意 *斜体* 与 ~~旧方案~~，见 [文档](https://example.com/docs)')).toEqual([
+      { type: 'text', text: '注意 ' },
+      { type: 'italic', text: '斜体' },
+      { type: 'text', text: ' 与 ' },
+      { type: 'strike', text: '旧方案' },
+      { type: 'text', text: '，见 ' },
+      { type: 'link', text: '文档', href: 'https://example.com/docs' },
+    ])
+    // Antigravity 常见链接形态：括号包裹链接、加粗链接、代码包裹文件链接
+    expect(
+      parseInline(
+        'Issue [#12](https://github.com/NanmiCoder/VibeBar/issues/12)，CI ([run 48052800521](https://github.com/NanmiCoder/VibeBar/actions/runs/48052800521))，**[PR #14](https://github.com/NanmiCoder/VibeBar/pull/14)**，[`pty_quota.rs`](file:///Users/nanmi/src/pty_quota.rs)'
+      )
+    ).toEqual([
+      { type: 'text', text: 'Issue ' },
+      { type: 'link', text: '#12', href: 'https://github.com/NanmiCoder/VibeBar/issues/12' },
+      { type: 'text', text: '，CI (' },
+      { type: 'link', text: 'run 48052800521', href: 'https://github.com/NanmiCoder/VibeBar/actions/runs/48052800521' },
+      { type: 'text', text: ')，' },
+      { type: 'link', text: 'PR #14', href: 'https://github.com/NanmiCoder/VibeBar/pull/14', bold: true },
+      { type: 'text', text: '，' },
+      { type: 'link', text: 'pty_quota.rs', href: 'file:///Users/nanmi/src/pty_quota.rs', code: true },
+    ])
+  })
+
+  test('classifies web, local image, and local file links while rejecting unsafe schemes', () => {
+    expect(classifyMarkdownLink('https://example.com/a')).toEqual({ kind: 'web', url: 'https://example.com/a' })
+    expect(classifyMarkdownLink('file:///Users/nanmi/brain/01.png')).toEqual({
+      kind: 'local-image',
+      path: '/Users/nanmi/brain/01.png',
+      name: '01.png',
+    })
+    expect(classifyMarkdownLink('file:///Users/nanmi/brain/demo.html')).toEqual({
+      kind: 'local-file',
+      path: '/Users/nanmi/brain/demo.html',
+      name: 'demo.html',
+    })
+    expect(classifyMarkdownLink('javascript:alert(1)')).toEqual({ kind: 'other' })
+    expect(sessionMediaImageUrl('s-1', '/Users/nanmi/shot.svg')).toBeNull()
+    expect(sessionMediaImageUrl('s-1', '/Users/nanmi/shot.png')).toBe(
+      '/api/sessions/s-1/media-image?path=%2FUsers%2Fnanmi%2Fshot.png'
+    )
+    // Literal `%` and `%2520` filenames must survive cleanly without throwing URIError.
+    expect(sessionMediaImageUrl('s-1', '/Users/nanmi/100%_pass.png')).toBe(
+      '/api/sessions/s-1/media-image?path=%2FUsers%2Fnanmi%2F100%25_pass.png'
+    )
+    expect(sessionMediaImageUrl('s-1', '~/Pictures/a%2520b.png')).toBe(
+      '/api/sessions/s-1/media-image?path=~%2FPictures%2Fa%2520b.png'
+    )
+  })
+
+  test('extracts linked local images while deduplicating ![]() and skipping fenced/inline code examples', () => {
+    const text = [
+      '[01-light.png](file:///Users/nanmi/brain/01-light.png)',
+      '![图1](/Users/nanmi/brain/01-light.png)',
+      '[02-dark.png](file:///Users/nanmi/brain/02-dark.png)',
+      '示例 `fetch("/public/inline-code.png")` 不算真实截图。',
+      '```ts',
+      'const hero = "/assets/code-block.png"',
+      '```',
+    ].join('\n\n')
+    const embedded = collectEmbeddedImagePaths(parseMarkdown(text))
+    const refs = extractLocalImageRefs(text, 's-1', embedded)
+    expect(refs).toEqual([
+      {
+        path: '/Users/nanmi/brain/02-dark.png',
+        name: '02-dark.png',
+        url: '/api/sessions/s-1/media-image?path=%2FUsers%2Fnanmi%2Fbrain%2F02-dark.png',
+      },
+    ])
+  })
+
+  test('incremental streaming parser matches full parseMarkdown, reuses settled blocks, and preserves loose lists', () => {
+    const part1 = Array.from({ length: 25 }, (_, i) => `第 ${i} 段较长的内容用于触发增量分段解析。`).join('\n\n') + '\n\n正在输出'
+    const part2 = `${part1}的末尾`
+    const first = parseMarkdownStreaming(part1)
+    const second = parseMarkdownStreaming(part2, first.cache)
+    expect(first.cache.settledBlocks.length).toBeGreaterThan(0)
+    expect(second.blocks).toEqual(parseMarkdown(part2))
+    expect(second.cache.settledBlocks).toBe(first.cache.settledBlocks)
+
+    // Loose list (blank lines between items) must not split into separate list blocks while streaming.
+    const loose = `${'前置说明。'.repeat(90)}\n\n- 第一项\n\n- 第二项\n\n- 第三项`
+    expect(parseMarkdownStreaming(loose).blocks).toEqual(parseMarkdown(loose))
   })
 })
 

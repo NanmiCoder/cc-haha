@@ -14,10 +14,12 @@ import { useSessionRuntimeStore } from '../../stores/sessionRuntimeStore'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { useProviderStore } from '../../stores/providerStore'
 import { useTranslation } from '../../i18n'
+import { useScrollEdgeFade } from '@/hooks/useScrollEdgeFade'
 import { Badge, StatusDot } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
 import { Kbd } from '@/components/ui/Kbd'
 import { ModelSelector } from '../controls/ModelSelector'
+import { ANTIGRAVITY_ACP_PROVIDER_ID } from '../../constants/antigravityAcp'
 import { isSideChatSession } from '@/lib/sideChatSessions'
 import { detectPlatform } from '@/lib/workspace/shortcuts'
 import { resolveDefaultRuntimeSelection } from '../../lib/runtimeSelection'
@@ -42,6 +44,10 @@ type Props = {
   input: unknown
   description?: string
   displayName?: string
+  antigravityToolName?: string
+  subagentName?: string
+  supportsAllowAlways?: boolean
+  allowAlwaysLabel?: string
   /**
    * While the request waits, draw one marker line instead of the card. The
    * phone answers it from the approval bar in the composer's place.
@@ -49,44 +55,106 @@ type Props = {
   markerWhenPending?: boolean
 }
 
-/** Card shell shared by the permission and plan-approval cards (「素」). */
+/** Frosted glass card shell shared by the permission and plan-approval cards (V6C). */
 const PENDING_CARD =
-  'mb-4 overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-outline)] border-l-2 border-l-[var(--color-warning)] bg-[var(--color-surface-container)] shadow-[var(--shadow-card)]'
+  'v6c-glass-card v6c-ring-waiting mb-4 overflow-hidden rounded-[var(--radius-lg)] backdrop-blur-[var(--glass-blur)]'
 
 /** A request that has been answered collapses to one quiet line. */
 const RESOLVED_ROW =
-  'mb-4 flex min-h-9 min-w-0 items-center gap-2 rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] py-1.5 pl-3 pr-2 text-[13px] text-[var(--color-text-secondary)]'
+  'v6c-glass-card mb-4 flex min-h-9 min-w-0 items-center gap-2 rounded-[var(--radius-lg)] border border-[var(--color-border)] py-1.5 pl-3 pr-2 text-[13px] text-[var(--color-text-secondary)]'
 
 /** Sunken inset for commands, paths and raw input inside the card. */
 const INSET_BLOCK =
-  'rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-code-bg)] px-3 py-2.5 font-mono text-xs leading-[1.6] text-[var(--color-code-fg)]'
+  'rounded-[var(--radius-card-inner)] border border-[var(--color-border)] bg-[var(--color-code-bg)] px-3 py-2.5 font-mono text-xs leading-[1.6] text-[var(--color-code-fg)]'
 
-function renderPermissionPreview(toolName: string, input: unknown) {
+function PermissionCommandPreview({ command }: { command: string }) {
+  const scrollFade = useScrollEdgeFade<HTMLDivElement>()
+  return (
+    <div
+      ref={scrollFade.ref}
+      {...scrollFade.fadeProps}
+      className={`scrollbar-autohide scroll-edge-fade max-h-[240px] min-w-0 overflow-auto ${INSET_BLOCK}`}
+    >
+      <pre className="min-w-0 whitespace-pre-wrap break-words wrap-anywhere font-mono">
+        <span className="select-none text-[var(--color-brand)]">$ </span>{command}
+      </pre>
+    </div>
+  )
+}
+
+function renderPermissionPreview(toolName: string, input: unknown, antigravityToolName?: string) {
   const obj = (input && typeof input === 'object') ? input as Record<string, unknown> : {}
-  const filePath = typeof obj.file_path === 'string' ? obj.file_path : 'file'
+  const filePath = typeof obj.file_path === 'string'
+    ? obj.file_path
+    : typeof obj.Path === 'string'
+      ? obj.Path
+      : typeof obj.TargetFile === 'string'
+        ? obj.TargetFile
+        : typeof obj.path === 'string'
+          ? obj.path
+          : 'file'
+  const effectiveTool = antigravityToolName ?? toolName
+  const isAntigravityEdit =
+    effectiveTool === 'edit_file' ||
+    effectiveTool === 'replace_file_content' ||
+    effectiveTool === 'multi_replace_file_content'
+  const isAntigravityWrite = effectiveTool === 'write_file' || effectiveTool === 'write_to_file'
+  const isAntigravityCommand = effectiveTool === 'run_command'
 
-  if (toolName === 'Edit' && typeof obj.old_string === 'string' && typeof obj.new_string === 'string') {
-    return <DiffViewer filePath={filePath} oldString={obj.old_string} newString={obj.new_string} />
+  const oldText = typeof obj.old_string === 'string'
+    ? obj.old_string
+    : typeof obj.Target === 'string'
+      ? obj.Target
+      : typeof obj.TargetContent === 'string'
+        ? obj.TargetContent
+        : undefined
+  const newText = typeof obj.new_string === 'string'
+    ? obj.new_string
+    : typeof obj.Replacement === 'string'
+      ? obj.Replacement
+      : typeof obj.ReplacementContent === 'string'
+        ? obj.ReplacementContent
+        : undefined
+  if ((toolName === 'Edit' || isAntigravityEdit || Boolean(antigravityToolName)) && oldText !== undefined && newText !== undefined) {
+    return <DiffViewer filePath={filePath} oldString={oldText} newString={newText} />
   }
 
-  if (toolName === 'Write' && typeof obj.content === 'string') {
-    return <DiffViewer filePath={filePath} oldString="" newString={obj.content} />
+  const writeContent = typeof obj.content === 'string'
+    ? obj.content
+    : typeof obj.Content === 'string'
+      ? obj.Content
+      : typeof obj.CodeContent === 'string'
+        ? obj.CodeContent
+        : undefined
+  if ((toolName === 'Write' || isAntigravityWrite) && writeContent !== undefined) {
+    return <DiffViewer filePath={filePath} oldString="" newString={writeContent} />
   }
 
-  if (toolName === 'Bash' && typeof obj.command === 'string') {
-    return (
-      <div className={`scrollbar-autohide scroll-edge-fade max-h-[240px] overflow-auto ${INSET_BLOCK}`}>
-        <pre className="whitespace-pre-wrap break-words font-mono">
-          <span className="select-none text-[var(--color-brand)]">$ </span>{obj.command}
-        </pre>
-      </div>
-    )
+  const command = typeof obj.command === 'string'
+    ? obj.command
+    : typeof obj.CommandLine === 'string'
+      ? obj.CommandLine
+      : undefined
+  if ((toolName === 'Bash' || isAntigravityCommand) && command !== undefined) {
+    return <PermissionCommandPreview command={command} />
   }
 
   return null
 }
 
-export function PermissionDialog({ sessionId, requestId, toolName, input, description, displayName, markerWhenPending = false }: Props) {
+export function PermissionDialog({
+  sessionId,
+  requestId,
+  toolName,
+  input,
+  description,
+  displayName,
+  antigravityToolName,
+  subagentName,
+  supportsAllowAlways,
+  allowAlwaysLabel,
+  markerWhenPending = false,
+}: Props) {
   const respondToPermission = useChatStore((s) => s.respondToPermission)
   const activeTabId = useTabStore((s) => s.activeTabId)
   const targetSessionId = sessionId ?? activeTabId
@@ -97,6 +165,7 @@ export function PermissionDialog({ sessionId, requestId, toolName, input, descri
   const submitShortcut = detectPlatform() === 'mac' ? '⌘↵' : 'Ctrl+↵'
   const isPending = Boolean(pendingPermission)
   const [showRaw, setShowRaw] = useState(false)
+  const rawInputScrollFade = useScrollEdgeFade<HTMLPreElement>()
 
   if (isExitPlanModeTool(toolName)) {
     return (
@@ -113,13 +182,28 @@ export function PermissionDialog({ sessionId, requestId, toolName, input, descri
     )
   }
 
-  const ToolIcon = PERMISSION_TOOL_ICONS[toolName] ?? Shield
+  const effectiveDisplayName = displayName ?? pendingPermission?.displayName
+  const effectiveDescription = description ?? pendingPermission?.description
+  const effectiveAntigravityToolName = antigravityToolName ?? pendingPermission?.antigravityToolName
+  const effectiveSubagentName = subagentName ?? pendingPermission?.subagentName
+  const inputSupportsAllowAlways =
+    input && typeof input === 'object' && !Array.isArray(input)
+      ? (input as { supportsAllowAlways?: unknown }).supportsAllowAlways
+      : undefined
+  const allowAlways =
+    (supportsAllowAlways ?? pendingPermission?.supportsAllowAlways) !== false &&
+    inputSupportsAllowAlways !== false
+  const effectiveAllowAlwaysLabel =
+    (allowAlwaysLabel ?? pendingPermission?.allowAlwaysLabel)?.trim() || t('permission.allowForSession')
+  const ToolIcon = PERMISSION_TOOL_ICONS[toolName]
+    ?? (effectiveAntigravityToolName ? PERMISSION_TOOL_ICONS[effectiveAntigravityToolName] : undefined)
+    ?? Shield
   const details = extractToolDetails(toolName, input, t)
   const rawInput = typeof input === 'string' ? input : JSON.stringify(input, null, 2)
-  const preview = renderPermissionPreview(toolName, input)
-  const title = getPermissionTitle(toolName, input, t, displayName)
+  const preview = renderPermissionPreview(toolName, input, effectiveAntigravityToolName)
+  const title = getPermissionTitle(toolName, input, t, effectiveDisplayName, effectiveAntigravityToolName)
   const allowRawToggle = !preview
-  const permissionContext = (details.primary || description || toolName).slice(0, 160)
+  const permissionContext = (details.primary || effectiveDescription || toolName).slice(0, 160)
 
   if (isPending && markerWhenPending) {
     return <PendingDecisionMarker title={title} />
@@ -130,12 +214,17 @@ export function PermissionDialog({ sessionId, requestId, toolName, input, descri
       <div role="group" aria-label={`${title}: ${permissionContext}`} className={RESOLVED_ROW}>
         <ToolIcon aria-hidden="true" size={14} strokeWidth={1.75} className="shrink-0 text-[var(--color-text-tertiary)]" />
         <span className="min-w-0 flex-1 truncate">{title}</span>
+        {effectiveSubagentName ? (
+          <Badge tone="info" pill={false} data-testid="permission-subagent-badge" className="shrink-0">
+            {t('permission.fromSubagent', { name: effectiveSubagentName })}
+          </Badge>
+        ) : null}
         {details.primary ? (
           <span className="hidden min-w-0 max-w-[45%] truncate font-mono text-xs text-[var(--color-text-tertiary)] sm:block" title={details.primary}>
             {details.primary}
           </span>
         ) : null}
-        <Badge icon={<Check aria-hidden="true" size={12} strokeWidth={2} />}>
+        <Badge pill={false} icon={<Check aria-hidden="true" size={12} strokeWidth={1.75} />}>
           {t('permission.responded')}
         </Badge>
       </div>
@@ -160,19 +249,27 @@ export function PermissionDialog({ sessionId, requestId, toolName, input, descri
     >
       {/* Header: icon block, title over context, "awaiting" pill. */}
       <div className="flex items-start gap-3 px-4 pb-3 pt-3.5">
-        <div className="flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-[var(--radius-md)] bg-[var(--color-warning-container)] text-[var(--color-on-warning-container)]">
+        <div className="flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-[var(--radius-control)] bg-[var(--color-warning-container)] text-[var(--color-on-warning-container)]">
           <ToolIcon aria-hidden="true" size={16} strokeWidth={1.75} />
         </div>
         <div className="min-w-0 flex-1">
-          <div className="text-sm font-semibold leading-[1.4] text-[var(--color-text-primary)]">
-            {title}
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-sm font-semibold leading-[1.4] text-[var(--color-text-primary)]">
+              {title}
+            </span>
+            {effectiveSubagentName ? (
+              <Badge tone="info" pill={false} data-testid="permission-subagent-badge" className="shrink-0">
+                {t('permission.fromSubagent', { name: effectiveSubagentName })}
+              </Badge>
+            ) : null}
           </div>
-          {description && (
-            <p className="mt-0.5 truncate text-xs text-[var(--color-text-tertiary)]">{description}</p>
+          {effectiveDescription && (
+            <p className="mt-0.5 truncate text-xs text-[var(--color-text-tertiary)]">{effectiveDescription}</p>
           )}
         </div>
         <Badge
           tone="warning"
+          pill={false}
           icon={<StatusDot tone="warning" pulse />}
           className="shrink-0"
         >
@@ -184,8 +281,8 @@ export function PermissionDialog({ sessionId, requestId, toolName, input, descri
       <div className="px-4">
         {preview ? (
           <div className="space-y-2">
-            {details.primary && toolName !== 'Bash' ? (
-              <div className="flex items-center gap-2 rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-surface-container-low)] px-3 py-2 font-mono text-xs text-[var(--color-text-secondary)]">
+            {details.primary && toolName !== 'Bash' && toolName !== 'run_command' && effectiveAntigravityToolName !== 'run_command' ? (
+              <div className="flex items-center gap-2 rounded-[var(--radius-card-inner)] border border-[var(--color-border)] bg-[var(--color-surface-container-low)] px-3 py-2 font-mono text-xs text-[var(--color-text-secondary)]">
                 <Folder aria-hidden="true" size={14} strokeWidth={1.75} className="shrink-0 text-[var(--color-text-tertiary)]" />
                 <span className="truncate">{details.primary}</span>
               </div>
@@ -193,7 +290,7 @@ export function PermissionDialog({ sessionId, requestId, toolName, input, descri
             {preview}
           </div>
         ) : details.primary ? (
-          <div className="flex items-center gap-2 rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-surface-container-low)] px-3 py-2 font-mono text-xs text-[var(--color-text-secondary)]">
+          <div className="flex items-center gap-2 rounded-[var(--radius-card-inner)] border border-[var(--color-border)] bg-[var(--color-surface-container-low)] px-3 py-2 font-mono text-xs text-[var(--color-text-secondary)]">
             {toolName === 'Glob' || toolName === 'Grep'
               ? <Search aria-hidden="true" size={14} strokeWidth={1.75} className="shrink-0 text-[var(--color-text-tertiary)]" />
               : <Folder aria-hidden="true" size={14} strokeWidth={1.75} className="shrink-0 text-[var(--color-text-tertiary)]" />}
@@ -202,7 +299,7 @@ export function PermissionDialog({ sessionId, requestId, toolName, input, descri
         ) : null}
 
         {/* Secondary detail */}
-        {details.secondary && (
+        {details.secondary && details.secondary.trim() !== effectiveDescription?.trim() && (
           <p className="mt-2 text-xs text-[var(--color-text-tertiary)]">{details.secondary}</p>
         )}
 
@@ -221,7 +318,11 @@ export function PermissionDialog({ sessionId, requestId, toolName, input, descri
         )}
 
         {allowRawToggle && showRaw && (
-          <pre className={`scrollbar-autohide scroll-edge-fade mt-1.5 max-h-[220px] overflow-auto whitespace-pre-wrap break-words ${INSET_BLOCK}`}>
+          <pre
+            ref={rawInputScrollFade.ref}
+            {...rawInputScrollFade.fadeProps}
+            className={`scrollbar-autohide scroll-edge-fade mt-1.5 max-h-[220px] min-w-0 overflow-auto whitespace-pre-wrap break-words wrap-anywhere ${INSET_BLOCK}`}
+          >
             {rawInput}
           </pre>
         )}
@@ -238,14 +339,18 @@ export function PermissionDialog({ sessionId, requestId, toolName, input, descri
           <span>{t('permission.allow')}</span>
           <Kbd size="xs" appearance="inverse" aria-hidden="true" className="ml-0.5 opacity-85">{submitShortcut}</Kbd>
         </Button>
-        <Button
-          variant="secondary"
-          size="base"
-          aria-label={`${t('permission.allowForSession')}: ${permissionContext}`}
-          onClick={() => targetSessionId && respondToPermission(targetSessionId, requestId, true, { rule: 'always' })}
-        >
-          {t('permission.allowForSession')}
-        </Button>
+        {allowAlways ? (
+          <Button
+            variant="secondary"
+            size="base"
+            className="max-w-full"
+            title={effectiveAllowAlwaysLabel}
+            aria-label={`${effectiveAllowAlwaysLabel}: ${permissionContext}`}
+            onClick={() => targetSessionId && respondToPermission(targetSessionId, requestId, true, { rule: 'always' })}
+          >
+            <span className="truncate">{effectiveAllowAlwaysLabel}</span>
+          </Button>
+        ) : null}
         <div className="flex-1" />
         <Button
           variant="ghost"
@@ -301,6 +406,7 @@ function ExitPlanModePermissionDialog({
     providers,
     currentModel?.id,
   )
+  const isAntigravity = currentRuntime.providerId === ANTIGRAVITY_ACP_PROVIDER_ID
   const preview = extractPlanPreview(input)
   const permissionUpdates = buildPromptPermissionUpdates(preview.allowedPrompts)
   const trimmedFeedback = feedback.trim()
@@ -364,7 +470,7 @@ function ExitPlanModePermissionDialog({
       <div className={RESOLVED_ROW}>
         <ListChecks aria-hidden="true" size={14} strokeWidth={1.75} className="shrink-0 text-[var(--color-text-tertiary)]" />
         <span className="min-w-0 flex-1 truncate">{t('permission.planReadyTitle')}</span>
-        <Badge icon={<Check aria-hidden="true" size={12} strokeWidth={2} />}>
+        <Badge pill={false} icon={<Check aria-hidden="true" size={12} strokeWidth={1.75} />}>
           {t('permission.responded')}
         </Badge>
       </div>
@@ -399,6 +505,7 @@ function ExitPlanModePermissionDialog({
         </span>
         <Badge
           tone="warning"
+          pill={false}
           icon={<StatusDot tone="warning" pulse />}
           className="shrink-0"
         >
@@ -425,14 +532,14 @@ function ExitPlanModePermissionDialog({
           placeholder={t('permission.planFeedbackPlaceholder')}
           rows={3}
           disabled={submittingRuntime}
-          className="scrollbar-autohide min-h-[72px] w-full resize-y rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-surface-container-low)] px-3 py-2.5 text-[13px] text-[var(--color-text-primary)] outline-none transition-colors placeholder:text-[var(--color-text-tertiary)] focus:border-[var(--color-outline)] focus:bg-[var(--color-surface-container-lowest)]"
+          className="v6c-field scrollbar-autohide min-h-[72px] w-full resize-y rounded-[var(--radius-card-inner)] border border-[var(--color-border)] px-3 py-2.5 text-[13px] text-[var(--color-text-primary)] outline-none transition-colors placeholder:text-[var(--color-text-tertiary)] focus:border-[var(--color-outline)]"
         />
         <div className="flex items-center justify-between gap-3">
           <span className="shrink-0 text-xs text-[var(--color-text-tertiary)]">
             {t('permission.planExecutionModel')}
           </span>
           <div
-            className={`flex min-w-0 items-center gap-1.5 rounded-[var(--radius-sm)] ${
+            className={`flex min-w-0 items-center gap-1.5 rounded-[var(--radius-control)] ${
               executionRuntime ? 'bg-[var(--color-surface-container)] pr-2' : ''
             }`}
             data-testid="plan-execution-model"
@@ -441,7 +548,11 @@ function ExitPlanModePermissionDialog({
               compact
               ariaLabel={t('permission.planExecutionModel')}
               runtimeSelection={executionRuntime ?? currentRuntime}
-              lockedProviderId={sessionId && isSideChatSession(sessionId) ? currentRuntime.providerId : undefined}
+              lockedProviderId={isAntigravity
+                ? ANTIGRAVITY_ACP_PROVIDER_ID
+                : sessionId && isSideChatSession(sessionId)
+                  ? currentRuntime.providerId
+                  : undefined}
               disabled={submittingRuntime}
               onRuntimeSelectionChange={handleExecutionRuntimeChange}
             />
@@ -453,7 +564,7 @@ function ExitPlanModePermissionDialog({
           </div>
         </div>
         {runtimeError && (
-          <p id={errorId} role="alert" className="text-xs text-[var(--color-text-secondary)]">{runtimeError}</p>
+          <p id={errorId} role="alert" className="text-xs text-[var(--color-error)]">{runtimeError}</p>
         )}
       </div>
 
@@ -477,15 +588,17 @@ function ExitPlanModePermissionDialog({
         >
           {t('permission.planApproveAcceptEdits')}
         </Button>
-        <Button
-          variant="danger-ghost"
-          size="base"
-          disabled={submittingRuntime}
-          aria-describedby={runtimeError ? errorId : undefined}
-          onClick={() => approveWithMode('bypassPermissions')}
-        >
-          {t('permission.planApproveBypass')}
-        </Button>
+        {!isAntigravity ? (
+          <Button
+            variant="danger-ghost"
+            size="base"
+            disabled={submittingRuntime}
+            aria-describedby={runtimeError ? errorId : undefined}
+            onClick={() => approveWithMode('bypassPermissions')}
+          >
+            {t('permission.planApproveBypass')}
+          </Button>
+        ) : null}
         <div className="flex-1" />
         <Button
           variant="ghost"

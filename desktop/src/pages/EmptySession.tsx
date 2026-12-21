@@ -6,10 +6,14 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useDismissable } from '@/hooks/useDismissable'
 import { ArrowUp, Cpu, Feather, Plus, ShieldCheck } from 'lucide-react'
 import { BrandSeal } from '@/components/composite/BrandSeal'
+import { ThemeHeroMascot } from '@/features/themeDiy/ThemeVisualBackdrop'
+import { useAppliedCustomThemeVisuals } from '@/features/themeDiy/themeVisualAssets'
+import { ModelBrandIcon } from '@/components/composite/ModelBrandIcon'
 import { NewSessionStarter } from '@/components/layout/NewSessionStarter'
 import { projectTitle } from '@/components/layout/sidebarTaskGroups'
 import { resolveProjectDisplayName } from '../stores/projectDisplayNameStore'
 import { Button } from '@/components/ui/Button'
+import { SegmentedControl } from '@/components/ui/SegmentedControl'
 import { ApiError, rawRecordDiagnosticEvent } from '../api/client'
 import { agentsApi } from '../api/agents'
 import { providersApi } from '../api/providers'
@@ -48,8 +52,24 @@ import {
   buildDeepSeekAccountProvider,
 } from '../constants/deepseekAccountProvider'
 import { CLAUDE_OFFICIAL_PROVIDER_ID, OPENAI_OFFICIAL_PROVIDER_ID } from '../constants/openaiOfficialProvider'
+import {
+  ANTIGRAVITY_ACP_DEFAULT_MODEL_ID,
+  ANTIGRAVITY_ACP_LOGIN_COMMAND,
+  ANTIGRAVITY_ACP_PERMISSION_MODES,
+  ANTIGRAVITY_ACP_PROVIDER_ID,
+  ANTIGRAVITY_DRAFT_SLASH_COMMANDS,
+  ANTIGRAVITY_HOST_UI_SLASH_COMMANDS,
+} from '../constants/antigravityAcp'
+import {
+  readAntigravityLastSelection,
+  readLastComposerEngine,
+  writeAntigravityLastSelection,
+  writeLastComposerEngine,
+  type ComposerEngine,
+} from '../lib/antigravityPreferences'
 import { isDesktopRuntime } from '../lib/desktopRuntime'
-import { getSessionBrowsablePath } from '../lib/sessionWorkspace'
+import { isTouchH5Document } from '../lib/touchH5'
+import { getSessionBrowsablePath, getSessionSeedWorkDir } from '../lib/sessionWorkspace'
 import {
   normalizeRuntimeSelection,
   resolveActiveProviderRuntimeSelection,
@@ -57,6 +77,7 @@ import {
 import {
   filesToComposerAttachments,
   getDataTransferFiles,
+  rememberDesktopImagePreview,
   selectNativeFileAttachments,
   type ComposerAttachment,
 } from '../lib/composerAttachments'
@@ -85,18 +106,30 @@ import {
 } from '../components/chat/composerUtils'
 import { ComposerCapabilityMenu } from '@/components/chat/ComposerCapabilityMenu'
 import { MobileComposerSheet, type MobileComposerSetting } from '@/components/chat/MobileComposerSheet'
+import { PromptOptimizeButton } from '@/components/chat/PromptOptimizeButton'
+import { isOptimizablePrompt, usePromptOptimize } from '@/components/chat/usePromptOptimize'
 import { useCapabilityMenu } from '@/components/chat/useCapabilityMenu'
 import { AgentProfileChip } from '@/components/chat/AgentProfileChip'
 import { AgentTeamChip } from '@/components/chat/AgentTeamChip'
 import { ComputerUseEnableDialog } from '@/components/computer-use/ComputerUseEnableDialog'
+import { BrowserUseEnableDialog, BrowserUseTargetPill } from '@/components/browser-use/BrowserUseEnableDialog'
+import { RemoteBrowserLiveViewModal } from '@/components/browser-use/RemoteBrowserLiveViewModal'
 import { AgentTeamsCostDialog } from '@/components/agentTeams/AgentTeamsCostDialog'
-import { withAgentTeamRequest } from '@/lib/agentTeamRequest'
+import {
+  isAntigravitySwarmRequest,
+  isLeadingSlashCommand,
+  withAgentTeamRequest,
+  withAntigravitySwarmRequest,
+} from '@/lib/agentTeamRequest'
+import { withBrowserUseRequest } from '@/lib/browserUseRequest'
 import { executeFastSlashCommand } from '@/lib/fastModeCommand'
 import { recordRecentSkills } from '@/lib/recentSkills'
 import { formatBytes } from '@/lib/formatBytes'
 import { checkUserMessageBudget } from '@/lib/userMessageBudget'
+import { primeCompletionSound } from '@/lib/completionSound'
 import type { AttachmentRef, UIAttachment } from '../types/chat'
-import type { SavedProvider } from '../types/provider'
+import type { AntigravityStatus, SavedProvider } from '../types/provider'
+import type { RuntimeSelection } from '../types/runtime'
 import type { PermissionMode } from '../types/settings'
 import type { SlashCommandOption } from '../components/chat/composerUtils'
 import { useComposerDictation } from '@/features/voiceInput/useComposerDictation'
@@ -114,6 +147,7 @@ function toUIAttachment(attachment: Attachment): UIAttachment {
     name: attachment.name,
     path: attachment.path,
     data: attachment.data,
+    ...(attachment.previewUrl ? { previewUrl: attachment.previewUrl } : {}),
     mimeType: attachment.mimeType,
     isDirectory: attachment.isDirectory,
     lineStart: attachment.lineStart,
@@ -174,8 +208,53 @@ function resolveProviderName(providerId: string | null, providers: SavedProvider
       return t('settings.providers.grokOfficialName')
     case DEEPSEEK_ACCOUNT_PROVIDER_ID:
       return t('settings.providers.deepseekAccountName')
+    case ANTIGRAVITY_ACP_PROVIDER_ID:
+      return t('settings.providers.antigravity.name')
     default:
       return providers.find((provider) => provider.id === providerId)?.name ?? providerId
+  }
+}
+
+function resolveAntigravityDraftSelection(antigravity: AntigravityStatus | undefined): RuntimeSelection {
+  const saved = readAntigravityLastSelection()
+  const models = antigravity?.models ?? []
+  const savedModel = saved ? models.find((model) => model.id === saved.modelId) : undefined
+  const currentModel = antigravity?.currentModelId
+    ? models.find((model) => model.id === antigravity.currentModelId)
+    : undefined
+  const chosenModel = savedModel ?? currentModel ?? models[0]
+  const modelId = savedModel?.id
+    ?? (models.length === 0 && saved?.modelId ? saved.modelId : undefined)
+    ?? chosenModel?.id
+    ?? antigravity?.currentModelId
+    ?? ANTIGRAVITY_ACP_DEFAULT_MODEL_ID
+  const matchesSavedModel = Boolean(saved?.modelId && saved.modelId === modelId)
+  const matchesCurrentModel = Boolean(antigravity?.currentModelId && chosenModel?.id === antigravity.currentModelId)
+  const supportedEfforts = chosenModel?.supportedReasoningEfforts
+  let effortLevel: RuntimeSelection['effortLevel']
+  if (Array.isArray(supportedEfforts)) {
+    if (supportedEfforts.length > 0) {
+      const candidates: Array<RuntimeSelection['effortLevel']> = [
+        matchesSavedModel ? saved?.effortLevel : undefined,
+        matchesCurrentModel ? antigravity?.currentEffortLevel : undefined,
+        chosenModel?.defaultReasoningEffort,
+        supportedEfforts[0],
+      ]
+      effortLevel = candidates.find((candidate): candidate is NonNullable<RuntimeSelection['effortLevel']> =>
+        candidate !== undefined && supportedEfforts.includes(candidate),
+      )
+    }
+  } else {
+    effortLevel = (matchesSavedModel ? saved?.effortLevel : undefined)
+      ?? (matchesCurrentModel ? antigravity?.currentEffortLevel : undefined)
+      ?? chosenModel?.defaultReasoningEffort
+      ?? antigravity?.currentEffortLevel
+      ?? 'medium'
+  }
+  return {
+    providerId: ANTIGRAVITY_ACP_PROVIDER_ID,
+    modelId,
+    ...(effortLevel ? { effortLevel } : {}),
   }
 }
 
@@ -204,6 +283,8 @@ type EmptySessionProps = {
 export function EmptySession({ initialWorkDir = '', visible = true, draftRevision }: EmptySessionProps = {}) {
   const t = useTranslation()
   const leanModeEnabled = useSettingsStore((state) => state.leanModeEnabled)
+  const agentTeamsEnabled = useSettingsStore((state) => state.agentTeamsEnabled)
+  const agentTeamsDefaultForNewSessions = useSettingsStore((state) => state.agentTeamsDefaultForNewSessions)
   const [selectedAgentProfile, setAgentProfile] = useState<AgentProfile>('standard')
   const agentProfile = leanModeEnabled ? selectedAgentProfile : 'standard'
   useEffect(() => {
@@ -218,17 +299,26 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
   const [input, setInput] = useState('')
   const [mentions, setMentions] = useState<ComposerMention[]>([])
   const [referenceDetail, setReferenceDetail] = useState<ComposerMention | null>(null)
+  const [remoteLiveViewOpen, setRemoteLiveViewOpen] = useState(false)
   const [referenceOptionId, setReferenceOptionId] = useState<string | undefined>()
   const [referenceState, setReferenceState] = useState<{ context: string, items: ComposerReferenceCandidate[], loading: boolean, error: boolean } | null>(null)
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [workDir, setWorkDir] = useState(initialWorkDir)
   const [selectedBranch, setSelectedBranch] = useState<string | null>(null)
+  const [branchAutomatic, setBranchAutomatic] = useState(false)
+  const branchAutomaticRef = useRef(false)
+  const handleBranchAutomaticChange = useCallback((automatic: boolean) => {
+    branchAutomaticRef.current = automatic
+    setBranchAutomatic(automatic)
+  }, [])
   const [useWorktree, setUseWorktree] = useState(false)
   // Same rule as picking a folder: hold Send until its repository is read.
   const [repositoryLaunchReady, setRepositoryLaunchReady] = useState(!initialWorkDir)
   const applyWorkDir = (nextWorkDir: string) => {
     setWorkDir(nextWorkDir)
     setSelectedBranch(null)
+    branchAutomaticRef.current = false
+    setBranchAutomatic(false)
     setUseWorktree(false)
     setRepositoryLaunchReady(!nextWorkDir)
   }
@@ -236,9 +326,15 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
   // its seed. Follow it in place: a remount would drop the mode and permission
   // picked here. Our own folder picks write the same value back, a no-op.
   const [followedWorkDir, setFollowedWorkDir] = useState(initialWorkDir)
+  const [draftScopeNonce, setDraftScopeNonce] = useState(0)
   if (draftRevision !== undefined && followedWorkDir !== initialWorkDir) {
     setFollowedWorkDir(initialWorkDir)
-    if (initialWorkDir !== workDir) applyWorkDir(initialWorkDir)
+    if (initialWorkDir !== workDir) {
+      applyWorkDir(initialWorkDir)
+      // An external "New session" move to another project starts a fresh blank
+      // draft, so clear any per-draft Agent Team disarm carried from the prior project.
+      setDraftScopeNonce((nonce) => nonce + 1)
+    }
   }
   const [attachments, setAttachments] = useState<Attachment[]>([])
   const [plusMenuOpen, setPlusMenuOpen] = useState(false)
@@ -253,20 +349,35 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
   const [slashSelectedIndex, setSlashSelectedIndex] = useState(0)
   const [slashCommandState, setSlashCommandState] = useState<{
     cwd: string | null
+    providerId: string | null
     commands: SlashCommandOption[]
-  }>({ cwd: null, commands: [] })
+  }>({ cwd: null, providerId: null, commands: [] })
   const slashCommands = slashCommandState.commands
   const slashCommandsCwd = slashCommandState.cwd
+  const slashCommandsProviderId = slashCommandState.providerId
   const [agentSlashCommands, setAgentSlashCommands] = useState<SlashCommandOption[]>([])
   const composerRef = useRef<MentionComposerHandle>(null)
+  // Touch-H5 raises the soft keyboard when the composer regains focus; a model
+  // pick there should close the sheet and leave the keyboard alone.
+  const focusComposerAfterModelSelect = useCallback(() => {
+    if (!visible || isSubmitting || isTouchH5Document()) return
+    composerRef.current?.focus()
+  }, [isSubmitting, visible])
   const materializingRef = useRef<{
     revision: number | undefined
-    promise: Promise<{ sessionId: string, ownedDraft: boolean } | null>
+    promise: Promise<{
+      sessionId: string
+      ownedDraft: boolean
+      launchBranch: string | null
+      launchBranchAutomatic: boolean
+      launchUseWorktree: boolean
+    } | null>
   } | null>(null)
   const workspaceRequestInFlightRef = useRef(new Set<number>())
   const runSubmittingRef = useRef(false)
   const draftComposerRef = useRef({ input, attachments, mentions })
   draftComposerRef.current = { input, attachments, mentions }
+  const draftAgentTeamRef = useRef({ armed: false, isLean: false })
   const workspaceRequestAttemptRef = useRef(new Map<number, number>())
   const [materializationAttempt, setMaterializationAttempt] = useState(0)
   const composerContainerRef = useRef<HTMLDivElement>(null)
@@ -296,13 +407,78 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
   const defaultPermissionMode = useSettingsStore((state) => state.permissionMode)
   const providers = useProviderStore((state) => state.providers)
   const activeProviderId = useProviderStore((state) => state.activeId)
+  const antigravity = useProviderStore((state) => state.antigravity)
+  const antigravityEnabled = useProviderStore((state) => state.antigravityEnabled)
+  const hasLoadedProviders = useProviderStore((state) => state.hasLoadedProviders)
+  const discoverAntigravity = useProviderStore((state) => state.discoverAntigravity)
   // The draft follows the default from Settings until a mode is picked in this
   // draft. It stays mounted while Settings is open, so a copy taken at mount
   // would launch the next session in a mode the user had already turned off.
   const [pickedPermissionMode, setDraftPermissionMode] = useState<PermissionMode | null>(null)
-  const draftPermissionMode = pickedPermissionMode ?? defaultPermissionMode
   const lastPluginReloadSummary = usePluginStore((state) => state.lastReloadSummary)
   const draftRuntimeSelection = useSessionRuntimeStore((state) => state.selections[DRAFT_RUNTIME_SELECTION_KEY])
+  const antigravityAvailable = Boolean(antigravity && antigravity.status !== 'not_installed' && antigravityEnabled)
+  // Before the initial provider list resolves, `antigravity` is still undefined.
+  // Keep a persisted Antigravity engine/draft intact instead of demoting to
+  // `cc-haha` and clearing `__draft__` during cold start.
+  const antigravityPending = !hasLoadedProviders && antigravity === undefined && antigravityEnabled
+  const [selectedEngine, setSelectedEngine] = useState<ComposerEngine>(() =>
+    draftRuntimeSelection
+      ? draftRuntimeSelection.providerId === ANTIGRAVITY_ACP_PROVIDER_ID
+        ? 'antigravity'
+        : 'cc-haha'
+      : readLastComposerEngine(),
+  )
+  const engine: ComposerEngine = (antigravityAvailable || antigravityPending) ? selectedEngine : 'cc-haha'
+  const isAntigravity = engine === 'antigravity'
+  const draftPermissionMode = pickedPermissionMode ?? defaultPermissionMode
+  const lastStandardSelectionRef = useRef<RuntimeSelection | null>(
+    draftRuntimeSelection && draftRuntimeSelection.providerId !== ANTIGRAVITY_ACP_PROVIDER_ID
+      ? draftRuntimeSelection
+      : null,
+  )
+  useEffect(() => {
+    if (draftRuntimeSelection && draftRuntimeSelection.providerId !== ANTIGRAVITY_ACP_PROVIDER_ID) {
+      lastStandardSelectionRef.current = draftRuntimeSelection
+    }
+  }, [draftRuntimeSelection])
+  useEffect(() => {
+    if (antigravityPending) return
+    const runtimeStore = useSessionRuntimeStore.getState()
+    const current = runtimeStore.selections[DRAFT_RUNTIME_SELECTION_KEY]
+    if (isAntigravity) {
+      const hasDiscoveredAntigravityModel = Boolean(
+        antigravity && (
+          antigravity.models.length > 0 ||
+          (antigravity.currentModelId && antigravity.currentModelId !== ANTIGRAVITY_ACP_DEFAULT_MODEL_ID)
+        ),
+      )
+      const shouldUpgradePlaceholder =
+        current?.providerId === ANTIGRAVITY_ACP_PROVIDER_ID &&
+        current.modelId === ANTIGRAVITY_ACP_DEFAULT_MODEL_ID &&
+        hasDiscoveredAntigravityModel
+      if (current?.providerId !== ANTIGRAVITY_ACP_PROVIDER_ID || shouldUpgradePlaceholder) {
+        const nextSelection = resolveAntigravityDraftSelection(antigravity)
+        if (
+          current?.providerId !== nextSelection.providerId ||
+          current?.modelId !== nextSelection.modelId ||
+          current?.effortLevel !== nextSelection.effortLevel
+        ) {
+          runtimeStore.setSelection(DRAFT_RUNTIME_SELECTION_KEY, nextSelection)
+        }
+      }
+      if (selectedAgentProfile === 'lean') setAgentProfile('standard')
+      if (antigravity?.status === 'unchecked' && typeof providersApi.discoverAntigravity === 'function') {
+        void discoverAntigravity().catch(() => {})
+      }
+    } else if (current?.providerId === ANTIGRAVITY_ACP_PROVIDER_ID) {
+      if (lastStandardSelectionRef.current) {
+        runtimeStore.setSelection(DRAFT_RUNTIME_SELECTION_KEY, lastStandardSelectionRef.current)
+      } else {
+        runtimeStore.clearSelection(DRAFT_RUNTIME_SELECTION_KEY)
+      }
+    }
+  }, [antigravity, antigravityPending, discoverAntigravity, isAntigravity, selectedAgentProfile])
   const referenceProviderId = mentionProviderId(draftRuntimeSelection)
   const referenceContext = `${workDir}\0${referenceProviderId ?? ''}\0${agentProfile}`
   const referenceCurrent = referenceState?.context === referenceContext ? referenceState : null
@@ -374,17 +550,86 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
     },
   })
 
+  const applyOptimizedDraft = useCallback((
+    text: string,
+    nextMentions: ComposerMention[],
+    options?: { flash?: boolean },
+  ) => {
+    promptHistory.resetHistory()
+    draftComposerRef.current = {
+      ...draftComposerRef.current,
+      input: text,
+      mentions: nextMentions,
+    }
+    if (composerRef.current) {
+      composerRef.current.replaceContentWithHistory(text, nextMentions, options)
+    } else {
+      setInput(text)
+      setMentions(nextMentions)
+    }
+    setSlashMenuOpen(false)
+    setFileSearchOpen(false)
+    setAtFilter('')
+    setAtCursorPos(-1)
+    requestAnimationFrame(() => {
+      if (visible) composerRef.current?.focus()
+    })
+  }, [promptHistory.resetHistory, visible])
+
+  const getPromptOptimizeDraft = useCallback(
+    () => ({
+      text: draftComposerRef.current.input,
+      mentions: draftComposerRef.current.mentions,
+    }),
+    [],
+  )
+
+  const getPromptOptimizeDraftContext = useCallback(() => {
+    const selection = isAntigravity
+      ? (draftRuntimeSelection?.providerId === ANTIGRAVITY_ACP_PROVIDER_ID
+          ? draftRuntimeSelection
+          : { providerId: ANTIGRAVITY_ACP_PROVIDER_ID, modelId: antigravity?.currentModelId })
+      : (draftRuntimeSelection && draftRuntimeSelection.providerId !== ANTIGRAVITY_ACP_PROVIDER_ID
+          ? draftRuntimeSelection
+          : undefined)
+    return {
+      ...(workDir ? { workDir } : {}),
+      ...(selection
+        ? {
+            providerId: selection.providerId,
+            ...(selection.modelId ? { modelId: selection.modelId } : {}),
+          }
+        : {}),
+    }
+  }, [antigravity?.currentModelId, draftRuntimeSelection, isAntigravity, workDir])
+
+  const promptOptimize = usePromptOptimize({
+    sessionId: null,
+    draftContextKey: String(draftRevision ?? 0),
+    getDraftContext: getPromptOptimizeDraftContext,
+    disabled: isSubmitting || dictationLive,
+    getDraft: getPromptOptimizeDraft,
+    applyDraft: applyOptimizedDraft,
+  })
+
+  const canOptimizePrompt =
+    !isSubmitting &&
+    !dictationLive &&
+    isOptimizablePrompt(input)
+
   useEffect(() => {
     if (visible) composerRef.current?.focus()
     else {
       promptHistory.resetHistory()
+      promptOptimize.cancel()
       setPlusMenuOpen(false)
       setSlashMenuOpen(false)
       setFileSearchOpen(false)
       setReferenceDetail(null)
       setLocalSlashPanel(null)
+      setRemoteLiveViewOpen(false)
     }
-  }, [promptHistory.resetHistory, visible])
+  }, [promptHistory.resetHistory, promptOptimize.cancel, visible])
 
   useDismissable({
     // On a phone the + opens a sheet that closes itself; see ChatInput.
@@ -417,6 +662,8 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
       return target instanceof Node && menu.contains(target)
     },
   })
+
+  const antigravityDiscoveryStatus = isAntigravity ? (antigravity?.status ?? null) : null
 
   useEffect(() => {
     let cancelled = false
@@ -457,37 +704,47 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
         }
       })
 
+    const providerId = isAntigravity ? ANTIGRAVITY_ACP_PROVIDER_ID : null
     const loadFromSkillsFallback = () =>
       skillsApi.list(cwd).then(({ skills }) => mapSkillsToSlashCommands(skills))
 
     const loadPromise =
       typeof skillsApi.commands === 'function'
-        ? skillsApi.commands(cwd).then(
+        ? (isAntigravity
+            ? skillsApi.commands(cwd, undefined, ANTIGRAVITY_ACP_PROVIDER_ID)
+            : skillsApi.commands(cwd)
+          ).then(
             ({ commands }) => sanitizeSlashCommands(commands),
             (error) => {
-              if (error instanceof ApiError && error.status === 400) {
+              if (!isAntigravity && error instanceof ApiError && error.status === 400) {
                 return loadFromSkillsFallback()
               }
               throw error
             },
           )
-        : loadFromSkillsFallback()
+        : isAntigravity
+          ? Promise.resolve([])
+          : loadFromSkillsFallback()
 
     loadPromise
       .then((commands) => {
         if (cancelled) return
-        setSlashCommandState({ cwd: workDir, commands })
+        setSlashCommandState({ cwd: workDir, providerId, commands })
       })
       .catch(() => {
         if (!cancelled) {
-          setSlashCommandState((prev) => (prev.cwd === workDir ? prev : { cwd: workDir, commands: [] }))
+          setSlashCommandState((prev) =>
+            prev.cwd === workDir && prev.providerId === providerId
+              ? prev
+              : { cwd: workDir, providerId, commands: [] },
+          )
         }
       })
 
     return () => {
       cancelled = true
     }
-  }, [workDir, lastPluginReloadSummary, referencesVersion])
+  }, [workDir, isAntigravity, antigravityDiscoveryStatus, lastPluginReloadSummary, referencesVersion])
 
   useEffect(() => {
     let cancelled = false
@@ -524,12 +781,39 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
     return names
   }, [composerReferences, referenceCurrent?.loading])
   const listedLeanNames = useMemo(() => new Set([
-    ...(slashCommandsCwd === workDir ? slashCommands : []).filter(command => command.leanCompatible !== false).map(command => command.name),
+    ...(slashCommandsCwd === workDir && slashCommandsProviderId === null ? slashCommands : []).filter(command => command.leanCompatible !== false).map(command => command.name),
     ...referenceNames,
-  ]), [slashCommands, slashCommandsCwd, workDir, referenceNames])
+  ]), [slashCommands, slashCommandsCwd, slashCommandsProviderId, workDir, referenceNames])
 
   const allSlashCommands = useMemo(() => {
-    const commands = appendAgentSlashCommands(mergeSlashCommands(slashCommandsCwd === workDir ? slashCommands : [], getLocalizedFallbackCommands(t)), agentSlashCommands)
+    if (isAntigravity) {
+      const localized = new Map(getLocalizedFallbackCommands(t).map((cmd) => [cmd.name, cmd.description]))
+      const draftBuiltIns: SlashCommandOption[] = ANTIGRAVITY_DRAFT_SLASH_COMMANDS.map((cmd) => ({
+        name: cmd.name,
+        description: localized.get(cmd.name) ?? cmd.description,
+        kind: 'command',
+      }))
+      const agySkills =
+        slashCommandsCwd === workDir && slashCommandsProviderId === ANTIGRAVITY_ACP_PROVIDER_ID
+          ? slashCommands
+          : []
+      const seen = new Set(draftBuiltIns.map((cmd) => cmd.name.toLowerCase()))
+      const merged = [...draftBuiltIns]
+      for (const skill of agySkills) {
+        const key = skill.name.toLowerCase()
+        if (seen.has(key)) continue
+        seen.add(key)
+        merged.push({ ...skill, kind: skill.kind ?? 'skill' })
+      }
+      return merged
+    }
+    const commands = appendAgentSlashCommands(
+      mergeSlashCommands(
+        slashCommandsCwd === workDir && slashCommandsProviderId === null ? slashCommands : [],
+        getLocalizedFallbackCommands(t),
+      ),
+      agentSlashCommands,
+    )
     const names = new Set(commands.map(command => command.name.toLowerCase()))
     for (const reference of composerReferences) {
       const name = reference.kind === 'plugin' ? reference.id : reference.name
@@ -538,7 +822,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
       commands.push({ name, description: reference.description, kind: reference.kind })
     }
     return commands.filter(command => isComposerSlashCommandVisible(command) && (!isLean || isLeanSlashCommand(command, listedLeanNames)))
-  }, [agentSlashCommands, slashCommands, slashCommandsCwd, workDir, composerReferences, listedLeanNames, isLean, t])
+  }, [agentSlashCommands, slashCommands, slashCommandsCwd, slashCommandsProviderId, workDir, composerReferences, listedLeanNames, isLean, isAntigravity, t])
 
   const handleWorkDirChange = (newWorkDir: string) => {
     applyWorkDir(newWorkDir)
@@ -562,8 +846,8 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
   }, [draftRevision, hasUnsentContent])
 
   const filteredCommandGroups = useMemo(() => {
-    return groupSlashCommands(filterSlashCommands(allSlashCommands, slashFilter))
-  }, [allSlashCommands, slashFilter])
+    return groupSlashCommands(filterSlashCommands(allSlashCommands, slashFilter, { showAllWhenEmpty: isAntigravity }))
+  }, [allSlashCommands, isAntigravity, slashFilter])
   const filteredCommands = filteredCommandGroups.ordered
   const isSlashMenuVisible = slashMenuOpen && filteredCommands.length > 0
 
@@ -583,6 +867,12 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
   }, [slashFilter])
 
   useEffect(() => {
+    setSlashSelectedIndex((prev) =>
+      filteredCommands.length === 0 ? 0 : Math.min(prev, filteredCommands.length - 1),
+    )
+  }, [filteredCommands.length])
+
+  useEffect(() => {
     const activeItem = slashMenuOpen ? slashItemRefs.current[slashSelectedIndex] : null
     if (activeItem && typeof activeItem.scrollIntoView === 'function') {
       activeItem.scrollIntoView({ block: 'nearest' })
@@ -598,26 +888,86 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
    * only when this call still owns it, so a late response cannot discard a
    * newer draft.
    */
-  const createDraftSession = useCallback(async (): Promise<{ sessionId: string, ownedDraft: boolean } | null> => {
+  const createDraftSession = useCallback(async (): Promise<{
+    sessionId: string
+    ownedDraft: boolean
+    launchBranch: string | null
+    launchBranchAutomatic: boolean
+    launchUseWorktree: boolean
+  } | null> => {
     const runtimeStore = useSessionRuntimeStore.getState()
     const explicitDraftSelection = runtimeStore.selections[DRAFT_RUNTIME_SELECTION_KEY]
     const submittedDraft = useUIStore.getState().newSessionDraft
     const ownsDraft = () => mounted.current && useUIStore.getState().newSessionDraft?.revision === submittedDraft?.revision
 
     try {
+      // Pick up external providers.json changes (for example Magpie Connect,
+      // model switch, or Disconnect) before checking credentials and resolving
+      // the default provider for this new session.
+      if (!isAntigravity && !explicitDraftSelection) {
+        await useProviderStore.getState().syncExternalChanges?.()
+      }
+      const latestProviderState = useProviderStore.getState()
+      const latestSettingsState = useSettingsStore.getState()
+      const resolvedActiveProviderId = latestProviderState.activeId
+      const resolvedProviders = latestProviderState.providers
+      const resolvedActiveProviderName = latestSettingsState.activeProviderName
+      const resolvedCurrentModel = latestSettingsState.currentModel
+
       // A model picked in this draft runs on its own provider, whatever the
       // global default is, so that provider's credentials are the ones to check.
       // Without a pick the server keeps judging the global default.
-      const authStatus = explicitDraftSelection
-        ? await providersApi.authStatus(explicitDraftSelection.providerId ?? CLAUDE_OFFICIAL_PROVIDER_ID)
-        : await providersApi.authStatus()
+      let authStatus = isAntigravity
+        ? await providersApi.authStatus(ANTIGRAVITY_ACP_PROVIDER_ID)
+        : explicitDraftSelection
+          ? await providersApi.authStatus(explicitDraftSelection.providerId ?? CLAUDE_OFFICIAL_PROVIDER_ID)
+          : await providersApi.authStatus()
+      if (isAntigravity && !authStatus.hasAuth) {
+        let antigravityAuthState = authStatus.antigravityStatus ?? authStatus.localAgentStatus
+        let antigravityError: string | undefined
+        if (antigravityAuthState === 'unchecked' && typeof discoverAntigravity === 'function') {
+          try {
+            const discovered = await discoverAntigravity()
+            if (discovered) {
+              antigravityAuthState = discovered.status
+              if (discovered.status === 'ready') {
+                authStatus = { ...authStatus, hasAuth: true, antigravityStatus: 'ready', localAgentStatus: 'ready' }
+              }
+            }
+          } catch (error) {
+            antigravityAuthState = 'error'
+            antigravityError = error instanceof Error ? error.message : String(error)
+          }
+        }
+        if (!authStatus.hasAuth) {
+          if (antigravityAuthState === 'login_required') {
+            addToast({
+              type: 'warning',
+              message: t('settings.providers.antigravity.status.login_required', { command: ANTIGRAVITY_ACP_LOGIN_COMMAND }),
+            })
+          } else if (antigravityAuthState === 'not_installed') {
+            addToast({
+              type: 'warning',
+              message: t('settings.providers.antigravity.status.not_installed'),
+            })
+          } else {
+            addToast({
+              type: 'warning',
+              message: antigravityError || t('settings.providers.antigravity.status.error'),
+            })
+          }
+          useUIStore.getState().setPendingSettingsTab('providers')
+          useTabStore.getState().openTab(SETTINGS_TAB_ID, t('sidebar.settings'), 'settings')
+          return null
+        }
+      }
       if (!authStatus.hasAuth) {
         const providerName = resolveProviderName(
-          explicitDraftSelection ? explicitDraftSelection.providerId : activeProviderId,
-          providers,
+          explicitDraftSelection ? explicitDraftSelection.providerId : resolvedActiveProviderId,
+          resolvedProviders,
           t,
         )
-        const modelName = explicitDraftSelection?.modelId ?? currentModel?.name ?? currentModel?.id
+        const modelName = explicitDraftSelection?.modelId ?? resolvedCurrentModel?.name ?? resolvedCurrentModel?.id
         addToast({
           type: 'warning',
           message: modelName
@@ -632,15 +982,15 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
       const defaultActiveProviderSelection = explicitDraftSelection
         ? null
         : resolveActiveProviderRuntimeSelection(
-          activeProviderId,
-          activeProviderName,
-          providers,
-          currentModel?.id,
+          resolvedActiveProviderId,
+          resolvedActiveProviderName,
+          resolvedProviders,
+          resolvedCurrentModel?.id,
         )
       // The DeepSeek account provider is built in, so it is not in the saved
       // list, but it resolves effort exactly like a saved DeepSeek provider.
       const activeCustomProvider = defaultActiveProviderSelection
-        ? providers.find((provider) => provider.id === defaultActiveProviderSelection.providerId) ??
+        ? resolvedProviders.find((provider) => provider.id === defaultActiveProviderSelection.providerId) ??
           (defaultActiveProviderSelection.providerId === DEEPSEEK_ACCOUNT_PROVIDER_ID
             ? buildDeepSeekAccountProvider()
             : undefined)
@@ -662,23 +1012,29 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
           : defaultActiveProviderSelection
       const claudeOAuthRuntimeSelection = !explicitDraftSelection &&
         authStatus.source === 'claude-oauth' &&
-        activeProviderId === null &&
-        currentModel?.id
+        resolvedActiveProviderId === null &&
+        resolvedCurrentModel?.id
         ? {
             providerId: null,
-            modelId: currentModel.id,
+            modelId: resolvedCurrentModel.id,
             effortLevel,
           }
         : undefined
-      const runtimeSelection = explicitDraftSelection
-        ?? defaultRuntimeSelection
-        ?? claudeOAuthRuntimeSelection
+      const runtimeSelection = isAntigravity
+        ? (explicitDraftSelection?.providerId === ANTIGRAVITY_ACP_PROVIDER_ID &&
+            (explicitDraftSelection.modelId !== ANTIGRAVITY_ACP_DEFAULT_MODEL_ID || !antigravity?.models.length)
+            ? explicitDraftSelection
+            : resolveAntigravityDraftSelection(antigravity))
+        : (explicitDraftSelection
+            ?? defaultRuntimeSelection
+            ?? claudeOAuthRuntimeSelection)
       // The draft may have waited for hours. A branch chosen for the user is
       // decided again now, against the checkout as it is: the server switches
       // to any launch branch that is not the current one.
       const launchBranch = selectedBranch && repositoryLaunchRef.current
         ? await repositoryLaunchRef.current.resolveLaunchBranch()
         : selectedBranch
+      const launchBranchAutomatic = Boolean(launchBranch) && branchAutomaticRef.current
       const sessionId = await createSession(
         workDir || undefined,
         {
@@ -686,7 +1042,13 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
             ? { repository: { branch: launchBranch, worktree: useWorktree } }
             : {}),
           permissionMode: draftPermissionMode,
-          ...(isLean ? { agentProfile } : {}),
+          ...(isLean && !isAntigravity ? { agentProfile } : {}),
+          ...(isAntigravity ? {
+            launchProviderId: ANTIGRAVITY_ACP_PROVIDER_ID,
+            providerId: ANTIGRAVITY_ACP_PROVIDER_ID,
+            modelId: runtimeSelection?.modelId ?? ANTIGRAVITY_ACP_DEFAULT_MODEL_ID,
+            ...(runtimeSelection?.effortLevel ? { effortLevel: runtimeSelection.effortLevel } : {}),
+          } : {}),
         },
       )
       if (runtimeSelection) {
@@ -701,7 +1063,13 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
           useUIStore.setState({ newSessionDraft: null })
         }
       }
-      return { sessionId, ownedDraft }
+      return {
+        sessionId,
+        ownedDraft,
+        launchBranch,
+        launchBranchAutomatic,
+        launchUseWorktree: useWorktree,
+      }
     } catch (error) {
       addToast({
         type: 'error',
@@ -714,11 +1082,13 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
     activeProviderName,
     addToast,
     agentProfile,
+    antigravity,
     createSession,
     currentModel?.id,
     currentModel?.name,
     draftPermissionMode,
     effortLevel,
+    isAntigravity,
     isLean,
     providers,
     selectedBranch,
@@ -750,6 +1120,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
   const handleSubmit = async () => {
     const text = input.trim()
     if (!canSubmit || !visible) return
+    promptOptimize.notifyDraftChanged()
     if (isLean && isUnsupportedLeanSlashInput(text, [...allSlashCommands, ...slashCommands, ...getLocalizedFallbackCommands(t)], listedLeanNames)) {
       addToast({ type: 'info', message: t('agentProfile.draftCommandUnavailable') })
       return
@@ -760,7 +1131,11 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
       return
     }
 
-    const slashUiAction = text.startsWith('/') ? resolveSlashUiAction(text.slice(1)) : null
+    const rawSlashUiAction = text.startsWith('/') ? resolveSlashUiAction(text.slice(1)) : null
+    const slashCommandName = text.startsWith('/') ? text.slice(1).trim().split(/\s+/)[0]?.toLowerCase() ?? '' : ''
+    const slashUiAction = isAntigravity && !ANTIGRAVITY_HOST_UI_SLASH_COMMANDS.has(slashCommandName)
+      ? null
+      : rawSlashUiAction
     if (slashUiAction?.type === 'panel') {
       promptHistory.recordSubmission({ text: input, mentions })
       setLocalSlashPanel(slashUiAction.command as LocalSlashCommandName)
@@ -812,19 +1187,33 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
 
     const submittedTabId = useTabStore.getState().activeTabId
     const serializedText = (composerRef.current?.getModelContent() ?? input).trim()
-    const attachmentPayload: AttachmentRef[] = attachments.map((attachment) => ({
-      type: attachment.type,
-      name: attachment.name,
-      path: attachment.path,
-      data: attachment.data,
-      mimeType: attachment.mimeType,
-    }))
+    const attachmentPayload: AttachmentRef[] = attachments.map((attachment) => {
+      if (attachment.type === 'image' && attachment.path && attachment.previewUrl && !attachment.data) {
+        rememberDesktopImagePreview(attachment.path, attachment.previewUrl)
+      }
+      return {
+        type: attachment.type,
+        name: attachment.name,
+        path: attachment.path,
+        data: attachment.data,
+        mimeType: attachment.mimeType,
+      }
+    })
     // Inline @-mentions go out as the `@"absolute path"` text the CLI parses,
     // serialized from the live document; the bubble keeps the pill text.
-    // Agent Team armed in the + menu: the model gets the team instruction,
-    // the bubble keeps what the user typed.
-    const sendAsTeam = capabilityMenu.agentTeamArmed
-    const contentForModel = sendAsTeam ? withAgentTeamRequest(serializedText) : serializedText
+    // Agent Team / Browser Use armed in the + menu: the model gets the
+    // instruction block, the bubble keeps what the user typed plus the chip.
+    // Never wrap leading slash commands (`/clear`, `/init`, `/plan`, etc.) so
+    // server/CLI/Antigravity command dispatch still sees the command verbatim.
+    const isSlashCommandInput = isLeadingSlashCommand(serializedText)
+    const sendAsBrowserUse = capabilityMenu.browserUse.armed
+    const sendAsTeam = capabilityMenu.agentTeamArmed && !isSlashCommandInput
+    const contentWithBrowser = sendAsBrowserUse
+      ? withBrowserUseRequest(serializedText, capabilityMenu.browserUse.preferredTarget)
+      : serializedText
+    const contentForModel = sendAsTeam
+      ? (isAntigravity ? withAntigravitySwarmRequest(contentWithBrowser) : withAgentTeamRequest(contentWithBrowser))
+      : contentWithBrowser
     // The local server drops a frame over its input budget by closing the
     // socket, and the client would only reconnect: the first turn, with its
     // pasted screenshots inlined as data URLs, would vanish without a trace.
@@ -837,6 +1226,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
       })
       return
     }
+    primeCompletionSound()
     setIsSubmitting(true)
     runSubmittingRef.current = true
     setMaterializationAttempt((attempt) => attempt + 1)
@@ -844,6 +1234,17 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
       const materialized = await materializeDraftSession()
       if (!materialized) return
       const { sessionId, ownedDraft } = materialized
+      const sentFirstMessage = Boolean(serializedText || attachmentPayload.length > 0)
+      if (!sentFirstMessage && workDir) {
+        const createdSession = useSessionStore.getState().sessions.find((session) => session.id === sessionId)
+        const launchWorkDir = getSessionSeedWorkDir(createdSession) || workDir
+        useChatStore.getState().setRepositoryLaunchDraft(sessionId, {
+          workDir: launchWorkDir,
+          branch: materialized.launchBranch,
+          useWorktree: materialized.launchUseWorktree,
+          branchAutomatic: materialized.launchBranchAutomatic,
+        })
+      }
       if (ownedDraft) {
         if (useTabStore.getState().activeTabId === submittedTabId) {
           setActiveView('code')
@@ -854,8 +1255,18 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
         useSessionStore.getState().setActiveSession(activeTab?.type === 'session' ? activeTab.sessionId : null)
       }
       connectToSession(sessionId)
-      if (serializedText || attachmentPayload.length > 0) {
+      if (sentFirstMessage) {
         sendMessage(sessionId, contentForModel, attachmentPayload, { displayContent: text })
+      } else {
+        const expectedDefaultTeamArmed =
+          agentTeamsEnabled && agentTeamsDefaultForNewSessions && !isLean
+        if (capabilityMenu.agentTeamArmed !== expectedDefaultTeamArmed) {
+          useChatStore.getState().queueComposerPrefill(sessionId, {
+            text: '',
+            mode: 'replace',
+            agentTeamArmed: capabilityMenu.agentTeamArmed,
+          })
+        }
       }
       if (text) {
         const createdSession = useSessionStore.getState().sessions.find((session) => session.id === sessionId)
@@ -871,7 +1282,13 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
         promptHistory.resetHistory()
       }
       recordRecentSkills(mentions.flatMap(mention => mention.kind === 'skill' && mention.id ? [mention.id] : []))
-      if (sendAsTeam) capabilityMenu.disarmAgentTeam()
+      const shouldDisarmTeam = sendAsTeam || (
+        capabilityMenu.agentTeamArmed &&
+        isAntigravity &&
+        isAntigravitySwarmRequest(serializedText)
+      )
+      if (shouldDisarmTeam && sentFirstMessage) capabilityMenu.disarmAgentTeam()
+      if (sendAsBrowserUse) capabilityMenu.browserUse.disarm()
       setInput('')
       setMentions([])
       setAttachments([])
@@ -915,6 +1332,16 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
         }
 
         const { sessionId } = materialized
+        const createdSession = useSessionStore.getState().sessions.find((session) => session.id === sessionId)
+        if (!runAlreadySubmitting && draftWorkDir) {
+          const launchWorkDir = getSessionSeedWorkDir(createdSession) || draftWorkDir
+          useChatStore.getState().setRepositoryLaunchDraft(sessionId, {
+            workDir: launchWorkDir,
+            branch: materialized.launchBranch,
+            useWorktree: materialized.launchUseWorktree,
+            branchAutomatic: materialized.launchBranchAutomatic,
+          })
+        }
         const activeTabId = useTabStore.getState().activeTabId
         if (activeTabId === request.originatingTabId && useUIStore.getState().activeView === request.originatingView) {
           setActiveView('code')
@@ -922,18 +1349,27 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
         useTabStore.getState().openTab(sessionId, t('sidebar.newSession'))
         if (activeTabId !== request.originatingTabId && activeTabId !== sessionId) useTabStore.getState().setActiveTab(activeTabId)
         connectToSession(sessionId)
-        // The editor stays usable during creation; carry its latest content.
+        // The editor stays usable during creation; carry its latest content and any explicit team override.
         const { input: draftText, attachments: draftAttachments, mentions: draftMentions } = draftComposerRef.current
-        if (!runAlreadySubmitting && (draftText || draftAttachments.length > 0 || draftMentions.length > 0)) {
+        const latestSettings = useSettingsStore.getState()
+        const expectedDefaultTeamArmed =
+          latestSettings.agentTeamsEnabled &&
+          latestSettings.agentTeamsDefaultForNewSessions &&
+          !draftAgentTeamRef.current.isLean
+        const carriedAgentTeamArmed =
+          draftAgentTeamRef.current.armed !== expectedDefaultTeamArmed
+            ? draftAgentTeamRef.current.armed
+            : undefined
+        if (!runAlreadySubmitting && (draftText || draftAttachments.length > 0 || draftMentions.length > 0 || carriedAgentTeamArmed !== undefined)) {
           useChatStore.getState().queueComposerPrefill(sessionId, {
             text: draftText,
             attachments: draftAttachments.map(toUIAttachment),
             mentions: draftMentions,
+            ...(carriedAgentTeamArmed !== undefined ? { agentTeamArmed: carriedAgentTeamArmed } : {}),
             mode: 'replace',
           })
         }
 
-        const createdSession = useSessionStore.getState().sessions.find((session) => session.id === sessionId)
         const bottomCwd = getSessionBrowsablePath(createdSession) ?? draftWorkDir
         const workspace = useWorkspaceStore.getState()
         if (request.action === 'toggle-side') {
@@ -976,6 +1412,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
 
   const handleComposerChange = (value: string, nextMentions: ComposerMention[]) => {
     promptHistory.resetHistory()
+    promptOptimize.notifyDraftChanged()
     draftComposerRef.current = {
       ...draftComposerRef.current,
       input: value,
@@ -1057,11 +1494,11 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
         return true
       }
       if (event.key === 'Enter' || event.key === 'Tab') {
-        const selected = filteredCommands[slashSelectedIndex]
+        const selected = filteredCommands[slashSelectedIndex] ?? filteredCommands[0]
         if (
           event.key === 'Enter' &&
           exactSlashCommand &&
-          !composerReferences.some(item => item.kind === selected?.kind && (item.id === selected?.name || item.name === selected?.name)) &&
+          (isAntigravity || !composerReferences.some(item => item.kind === selected?.kind && (item.id === selected?.name || item.name === selected?.name))) &&
           selected?.name.toLowerCase() === exactSlashCommand.name.toLowerCase() &&
           slashFilter.trim().toLowerCase() === exactSlashCommand.name.toLowerCase() &&
           shouldSubmitOnEnter(event, chatSendBehavior)
@@ -1079,6 +1516,12 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
         setSlashMenuOpen(false)
         return true
       }
+    }
+
+    if (promptOptimize.isOptimizing && event.key === 'Escape' && !slashMenuOpen && !fileSearchOpen) {
+      event.preventDefault()
+      promptOptimize.cancel()
+      return true
     }
 
     if (
@@ -1188,10 +1631,11 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
 
   const selectSlashCommand = (command: string) => {
     promptHistory.resetHistory()
+    promptOptimize.notifyDraftChanged()
     const cursorPos = composerRef.current?.getSelectionOffsets().start ?? input.length
     const option = allSlashCommands.find(item => item.name === command)
     let nextCursor: number
-    const reference = (option?.kind === 'skill' || option?.kind === 'plugin')
+    const reference = !isAntigravity && (option?.kind === 'skill' || option?.kind === 'plugin')
       ? composerReferences.find(item => item.kind === option.kind && (item.id === command || item.name === command))
       : undefined
     if (reference) {
@@ -1217,6 +1661,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
 
   const insertSlashCommand = () => {
     promptHistory.resetHistory()
+    promptOptimize.notifyDraftChanged()
     const cursorPos = composerRef.current?.getSelectionOffsets().start ?? input.length
     const replacement = insertSlashTrigger(input, cursorPos)
     setInput(replacement.value)
@@ -1231,6 +1676,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
 
   const insertSelectedFileMention = (mention: NewComposerMention) => {
     promptHistory.resetHistory()
+    promptOptimize.notifyDraftChanged()
     const cursorPos = composerRef.current?.getSelectionOffsets().start ?? input.length
     const inserted = insertMentionIntoText(input, mentions, cursorPos, cursorPos, mention)
     setInput(inserted.text)
@@ -1265,7 +1711,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
         onSelect: () => openFromComposerSheet(() => modelSelectorRef.current?.open()),
       },
       // The mode has no chip on a phone's toolbar: it covered the "+".
-      ...(leanModeEnabled ? [{
+      ...(leanModeEnabled && !isAntigravity ? [{
         key: 'agentProfile',
         icon: <Feather size={16} strokeWidth={1.75} aria-hidden="true" />,
         label: t('agentProfile.label'),
@@ -1291,6 +1737,8 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
       // opened rightwards from it ran past the card and the window edge.
       menuAlign={isMobileComposer ? 'left' : 'right'}
       lean={isLean}
+      antigravity={isAntigravity}
+      allowedModes={isAntigravity ? ANTIGRAVITY_ACP_PERMISSION_MODES : undefined}
       value={draftPermissionMode}
       onChange={setDraftPermissionMode}
     />
@@ -1301,8 +1749,12 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
     cwd: workDir,
     references: composerReferences,
     lean: isLean,
+    antigravity: isAntigravity,
+    defaultAgentTeamArmed: agentTeamsDefaultForNewSessions,
+    agentTeamScopeKey: `empty:${draftRevision ?? 'standalone'}:${draftScopeNonce}`,
+    agentTeamDraftEmpty: !hasUnsentContent,
     // While the conversation is being created the mode is fixed, as it will be after.
-    agentProfile: leanModeEnabled && !isMobileComposer
+    agentProfile: leanModeEnabled && !isMobileComposer && !isAntigravity
       ? { value: agentProfile, onChange: isSubmitting ? undefined : changeAgentProfile }
       : undefined,
     handlers: {
@@ -1335,6 +1787,55 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
       onClose: () => setPlusMenuOpen(false),
     },
   })
+  draftAgentTeamRef.current = { armed: capabilityMenu.agentTeamArmed, isLean }
+
+  const handleEngineChange = (nextEngine: ComposerEngine) => {
+    if (nextEngine === engine || isSubmitting) return
+    setSelectedEngine(nextEngine)
+    writeLastComposerEngine(nextEngine)
+    const runtimeStore = useSessionRuntimeStore.getState()
+    if (nextEngine === 'antigravity') {
+      setUseWorktree(false)
+      if (selectedAgentProfile === 'lean') setAgentProfile('standard')
+      runtimeStore.setSelection(DRAFT_RUNTIME_SELECTION_KEY, resolveAntigravityDraftSelection(antigravity))
+      if (antigravity?.status === 'unchecked' && typeof providersApi.discoverAntigravity === 'function') {
+        void discoverAntigravity().catch(() => {})
+      }
+      return
+    }
+    const current = runtimeStore.selections[DRAFT_RUNTIME_SELECTION_KEY]
+    if (current?.providerId === ANTIGRAVITY_ACP_PROVIDER_ID) {
+      writeAntigravityLastSelection({
+        modelId: current.modelId,
+        ...(current.effortLevel ? { effortLevel: current.effortLevel } : {}),
+      })
+    }
+    if (lastStandardSelectionRef.current) {
+      runtimeStore.setSelection(DRAFT_RUNTIME_SELECTION_KEY, lastStandardSelectionRef.current)
+    } else {
+      runtimeStore.clearSelection(DRAFT_RUNTIME_SELECTION_KEY)
+    }
+  }
+
+  const engineSwitcher = antigravityAvailable ? (
+    <div data-testid="composer-engine-switcher" className="shrink-0">
+      <SegmentedControl
+        size="sm"
+        label={t('empty.engineSwitcher.label')}
+        value={engine}
+        onChange={handleEngineChange}
+        items={[
+          { value: 'cc-haha', label: 'cc-haha', disabled: isSubmitting },
+          {
+            value: 'antigravity',
+            label: t('settings.providers.antigravity.name'),
+            icon: <ModelBrandIcon providerId={ANTIGRAVITY_ACP_PROVIDER_ID} size={12} />,
+            disabled: isSubmitting,
+          },
+        ]}
+      />
+    </div>
+  ) : null
 
   const heroProject = workDir ? (resolveProjectDisplayName(workDir) ?? projectTitle(workDir)) : null
   // A draft already typed is kept: the suggestion goes on a new line.
@@ -1348,12 +1849,26 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
     })
   }
 
+  const appliedThemeVisuals = useAppliedCustomThemeVisuals()
+  const hasHeroMascot = Boolean(
+    appliedThemeVisuals?.mascot &&
+    (appliedThemeVisuals.mascot.placement === undefined ||
+      appliedThemeVisuals.mascot.placement === 'hero' ||
+      appliedThemeVisuals.mascot.placement === 'both'),
+  )
   const heroBlock = (
     <div
       data-testid="empty-session-hero"
       className={`flex flex-col items-center gap-2.5 text-center ${isMobileComposer ? 'max-w-[300px]' : 'mb-7 max-w-[600px]'}`}
     >
-      <BrandSeal size={isMobileComposer ? 'md' : 'lg'} />
+      {hasHeroMascot ? (
+        <ThemeHeroMascot
+          compact={isMobileComposer}
+          fallback={<BrandSeal size={isMobileComposer ? 'md' : 'lg'} />}
+        />
+      ) : (
+        <BrandSeal size={isMobileComposer ? 'md' : 'lg'} />
+      )}
       <h1
         className={`mt-2 font-semibold leading-[1.3] tracking-tight text-[var(--color-text-primary)] ${
           isMobileComposer ? 'text-[22px]' : 'text-[26px]'
@@ -1364,7 +1879,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
           : t('empty.heroTitleNoProject')}
       </h1>
       <p className="text-[14px] leading-6 text-[var(--color-text-tertiary)]">
-        {t('empty.heroSubtitle')}
+        {t(isAntigravity ? 'empty.heroSubtitleAntigravity' : 'empty.heroSubtitle')}
       </p>
     </div>
   )
@@ -1382,9 +1897,9 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
         <div
           ref={panelRef}
           data-testid="empty-session-composer-panel"
-          // Kept identical to ChatInput's floating studio card:
-          // `.composer-glass` + `--radius-2xl` (16px) + crisp `--color-brand` focus ring.
-          className={`composer-glass relative z-[var(--z-raised)] flex flex-col overflow-visible rounded-[var(--radius-2xl)] p-2 transition-[border-color,box-shadow] duration-150 ease-out focus-within:border-[var(--color-brand)] focus-within:ring-2 focus-within:ring-[var(--color-brand-soft)] ${isDragActive ? 'composer-drop-target-active' : ''}`}
+          // Kept identical to ChatInput's floating V6C studio card:
+          // `.composer-glass` + `--radius-2xl` (16px) + calm `--color-outline` focus edge.
+          className={`composer-glass relative z-[var(--z-raised)] flex flex-col overflow-visible rounded-[var(--radius-2xl)] p-2 transition-[border-color,box-shadow] duration-150 ease-out focus-within:border-[var(--color-outline)] ${isDragActive ? 'composer-drop-target-active' : ''}`}
           {...dragHandlers}
         >
           {isDragActive && (
@@ -1456,7 +1971,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
                 id={slashMenuId}
                 groups={filteredCommandGroups}
                 isSearching={Boolean(slashFilter.trim())}
-                references={composerReferences}
+                references={isAntigravity ? EMPTY_COMPOSER_REFERENCES : composerReferences}
                 selectedIndex={slashSelectedIndex}
                 itemRefs={slashItemRefs}
                 onSelect={selectSlashCommand}
@@ -1502,6 +2017,27 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
               />
             </div>
 
+            {isMobileComposer && !dictationLive && (capabilityMenu.agentTeamArmed || capabilityMenu.browserUse.armed) ? (
+              <div
+                data-testid="empty-session-mobile-chips"
+                className="flex flex-wrap items-center gap-1.5 pt-1.5"
+              >
+                {capabilityMenu.agentTeamArmed ? (
+                  <AgentTeamChip touch onRemove={capabilityMenu.disarmAgentTeam} />
+                ) : null}
+                {capabilityMenu.browserUse.armed ? (
+                  <BrowserUseTargetPill
+                    target={capabilityMenu.browserUse.preferredTarget}
+                    remoteHostName={capabilityMenu.browserUse.remoteOnly ? capabilityMenu.browserUse.remoteHostName : undefined}
+                    onOpenLiveView={capabilityMenu.browserUse.remoteOnly ? () => setRemoteLiveViewOpen(true) : undefined}
+                    onChange={capabilityMenu.browserUse.remoteOnly ? undefined : capabilityMenu.browserUse.setPreferredTarget}
+                    onRemove={capabilityMenu.browserUse.disarm}
+                    touch
+                  />
+                ) : null}
+              </div>
+            ) : null}
+
             <div
               data-testid="empty-session-toolbar"
               className={`flex min-w-0 items-center justify-between pt-1.5 ${
@@ -1519,8 +2055,8 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
                     aria-label={t('chat.composerTools')}
                     aria-haspopup="menu"
                     aria-expanded={plusMenuOpen}
-                    className={`inline-flex items-center justify-center rounded-[var(--radius-sm)] text-[var(--color-text-tertiary)] transition-colors hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] ${
-                      plusMenuOpen ? 'bg-[var(--color-surface-hover)] text-[var(--color-text-primary)]' : ''
+                    className={`v6c-pressable inline-flex items-center justify-center rounded-[var(--radius-card-inner)] text-[var(--color-text-tertiary)] transition-colors hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] ${
+                      plusMenuOpen ? 'v6c-raised text-[var(--color-text-primary)]' : ''
                     } ${isMobileComposer ? 'h-11 w-11' : 'h-7 w-7'}`}
                   >
                     <Plus size={isMobileComposer ? 18 : 16} strokeWidth={1.75} aria-hidden="true" />
@@ -1553,11 +2089,22 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
                     />
                   )}
                   <ComputerUseEnableDialog {...capabilityMenu.computerUseConsent} />
+                  <BrowserUseEnableDialog {...capabilityMenu.browserUseConsent} />
                   <AgentTeamsCostDialog allowDismiss {...capabilityMenu.agentTeamsNotice} />
                 </div>
 
-                {capabilityMenu.agentTeamArmed ? (
-                  <AgentTeamChip touch={isMobileComposer} onRemove={capabilityMenu.disarmAgentTeam} />
+                {!isMobileComposer && capabilityMenu.agentTeamArmed ? (
+                  <AgentTeamChip onRemove={capabilityMenu.disarmAgentTeam} />
+                ) : null}
+
+                {!isMobileComposer && capabilityMenu.browserUse.armed ? (
+                  <BrowserUseTargetPill
+                    target={capabilityMenu.browserUse.preferredTarget}
+                    remoteHostName={capabilityMenu.browserUse.remoteOnly ? capabilityMenu.browserUse.remoteHostName : undefined}
+                    onOpenLiveView={capabilityMenu.browserUse.remoteOnly ? () => setRemoteLiveViewOpen(true) : undefined}
+                    onChange={capabilityMenu.browserUse.remoteOnly ? undefined : capabilityMenu.browserUse.setPreferredTarget}
+                    onRemove={capabilityMenu.browserUse.disarm}
+                  />
                 ) : null}
 
                 {isLean && !isMobileComposer ? (
@@ -1574,32 +2121,48 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
                 hidden={dictationLive}
                 className="flex min-w-0 flex-1 items-center justify-end gap-1"
               >
-                {leanModeEnabled && isMobileComposer && <AgentProfileControl
+                {leanModeEnabled && isMobileComposer && !isAntigravity && <AgentProfileControl
                   ref={agentProfileRef}
                   value={agentProfile}
-                  onChange={changeAgentProfile}
+                  onChange={(profile) => {
+                    if (profile === 'lean') {
+                      if (capabilityMenu.agentTeamArmed) {
+                        capabilityMenu.disarmAgentTeam()
+                        addToast({ type: 'info', message: t('agentProfile.teamReset') })
+                      }
+                      if (capabilityMenu.browserUse.armed) {
+                        capabilityMenu.browserUse.disarm()
+                      }
+                    }
+                    changeAgentProfile(profile)
+                  }}
                   disabled={isSubmitting}
                 />}
                 {!isMobileComposer ? permissionSelector : null}
                 <ModelSelector
                   ref={modelSelectorRef}
                   runtimeKey={DRAFT_RUNTIME_SELECTION_KEY}
+                  lockedProviderId={isAntigravity ? ANTIGRAVITY_ACP_PROVIDER_ID : undefined}
                   disabled={isSubmitting}
                   compact={isMobileComposer}
-                  permissionModeLabel={t(PERMISSION_MODE_LABEL_KEYS[draftPermissionMode])}
-                  onOpenPermissions={() => permissionSelectorRef.current?.open()}
+                  onSelectComplete={focusComposerAfterModelSelect}
                 />
                 <VoiceInputButton dictation={dictation} blocked={isSubmitting} mobile={isMobileComposer} />
+                <PromptOptimizeButton
+                  controller={promptOptimize}
+                  canOptimize={canOptimizePrompt}
+                  mobile={isMobileComposer}
+                />
                 <Button
                   variant="accent"
-                  size="base"
-                  shape="circle"
+                  size="md"
+                  shape="key"
                   onClick={handleSubmit}
                   disabled={!canSubmit}
                   aria-label={t('common.run')}
                   title={t('common.run')}
-                  className={`shrink-0 motion-safe:enabled:hover:scale-[1.03] motion-safe:enabled:active:scale-[0.98] ${isMobileComposer ? 'h-11 w-11' : ''}`}
-                  icon={<ArrowUp data-icon="send" size={isMobileComposer ? 18 : 16} strokeWidth={2} aria-hidden="true" />}
+                  className={`shrink-0 ${isMobileComposer ? 'h-11 w-11' : ''}`}
+                  icon={<ArrowUp data-icon="send" size={isMobileComposer ? 18 : 16} strokeWidth={1.75} aria-hidden="true" />}
                 />
               </div>
             </div>
@@ -1619,6 +2182,8 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
               onWorkDirChange={handleWorkDirChange}
               branch={selectedBranch}
               onBranchChange={setSelectedBranch}
+              branchAutomatic={branchAutomatic}
+              onBranchAutomaticChange={handleBranchAutomaticChange}
               useWorktree={useWorktree}
               onUseWorktreeChange={setUseWorktree}
               onLaunchReadyChange={setRepositoryLaunchReady}
@@ -1626,6 +2191,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
               visible={visible}
               placement="toolbar"
             />
+            {engineSwitcher}
           </div>
         )}
       </div>
@@ -1637,22 +2203,25 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
     // viewport-clamped top inset so typing multiline drafts or toggling
     // attachments never jumps the hero upward. On a phone the composer stays
     // docked to the bottom above the keyboard and the project stays at the top.
-    <div className="relative flex flex-1 flex-col overflow-hidden bg-[var(--color-surface)]">
+    <div className="v6c-main-canvas relative flex flex-1 flex-col overflow-hidden">
       {isMobileComposer ? (
         <>
-          <div data-testid="empty-session-mobile-launch" className="flex shrink-0 justify-center px-4 pt-1">
+          <div data-testid="empty-session-mobile-launch" className="flex shrink-0 flex-wrap items-center justify-center gap-2 px-4 pt-1">
             <RepositoryLaunchControls
               ref={repositoryLaunchRef}
               workDir={workDir}
               onWorkDirChange={handleWorkDirChange}
               branch={selectedBranch}
               onBranchChange={setSelectedBranch}
+              branchAutomatic={branchAutomatic}
+              onBranchAutomaticChange={handleBranchAutomaticChange}
               useWorktree={useWorktree}
               onUseWorktreeChange={setUseWorktree}
               onLaunchReadyChange={setRepositoryLaunchReady}
               disabled={isSubmitting}
               visible={visible}
             />
+            {engineSwitcher}
           </div>
           <div className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-hidden px-6 pb-[230px] pt-6 text-center">
             {heroBlock}
@@ -1674,6 +2243,12 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
       )}
 
       <ComposerReferenceDetail mention={referenceDetail} onClose={() => setReferenceDetail(null)} />
+      {remoteLiveViewOpen ? (
+        <RemoteBrowserLiveViewModal
+          open={remoteLiveViewOpen}
+          onClose={() => setRemoteLiveViewOpen(false)}
+        />
+      ) : null}
       <input ref={fileInputRef} type="file" multiple className="hidden" onChange={handleFileSelect} />
     </div>
   )

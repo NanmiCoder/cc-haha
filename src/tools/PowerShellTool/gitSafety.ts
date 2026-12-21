@@ -9,7 +9,10 @@
 
 import { basename, posix, resolve, sep } from 'path'
 import { getCwd } from '../../utils/cwd.js'
-import { PS_TOKENIZER_DASH_CHARS } from '../../utils/powershell/parser.js'
+import {
+  PS_TOKENIZER_DASH_CHARS,
+  stripPowerShellOuterQuotes,
+} from '../../utils/powershell/parser.js'
 
 /**
  * If a normalized path starts with `../<cwd-basename>/`, it re-enters cwd
@@ -53,7 +56,7 @@ function normalizeGitPathArg(arg: string): string {
     const c = s.indexOf(':', 1)
     if (c > 0) s = s.slice(c + 1)
   }
-  s = s.replace(/^['"]|['"]$/g, '')
+  s = stripPowerShellOuterQuotes(s)
   s = s.replace(/`/g, '')
   // PS provider-qualified path: FileSystem::hooks/pre-commit → hooks/pre-commit
   // Also handles fully-qualified form: Microsoft.PowerShell.Core\FileSystem::path

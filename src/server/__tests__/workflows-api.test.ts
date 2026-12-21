@@ -29,6 +29,7 @@ import { createWorkflowHarness } from '../../utils/workflows/harness.js'
 import { WorkflowJournal } from '../../utils/workflows/journal.js'
 import type { WorkflowProgressEvent } from '../../utils/workflows/types.js'
 import { handleWorkflowsApi } from '../api/workflows.js'
+import { getSubagentRunByAgentId } from '../services/subagentRunService.js'
 import { sessionService } from '../services/sessionService.js'
 
 let tmpHome: string
@@ -961,6 +962,199 @@ describe('Workflows API', () => {
     })
     expect(response.status).toBe(400)
     expect(await fs.readFile(outside, 'utf8')).toBe('// pre-existing\n')
+  })
+
+  it('degrades gracefully with truncated and incomplete flags when reconstruction exceeds budget', async () => {
+    const sessionId = '99999999-2222-3333-4444-555555555555'
+    const projectDir = path.join(
+      tmpHome,
+      'claude',
+      'projects',
+      '-tmp-project',
+    )
+    const runDir = path.join(projectDir, sessionId, 'workflows')
+    const largeJournalDir = path.join(projectDir, sessionId, 'subagents', 'workflows', 'wf_large-001')
+    await fs.mkdir(runDir, { recursive: true })
+    await fs.mkdir(largeJournalDir, { recursive: true })
+
+    // Create >10,000 lifecycle entries in the transcript so projection hits its cap.
+    const oldLaunch = JSON.stringify({
+      timestamp: '2026-08-10T00:00:00.000Z',
+      toolUseResult: {
+        runId: 'wf_oldest-000',
+        taskId: 'task-oldest',
+        workflowName: 'old-flow',
+        taskType: 'local_workflow',
+        status: 'async_launched',
+      },
+    }) + '\n'
+    const filler = JSON.stringify({
+      timestamp: '2026-08-10T00:01:00.000Z',
+      type: 'cc-haha-task-notification',
+      taskNotification: { taskId: 'task-filler', status: 'completed' },
+    }) + '\n'
+    const recentLaunch = JSON.stringify({
+      timestamp: '2026-08-10T01:00:00.000Z',
+      toolUseResult: {
+        runId: 'wf_large-001',
+        taskId: 'task-large',
+        workflowName: 'recent-flow',
+        taskType: 'local_workflow',
+        status: 'async_launched',
+      },
+    }) + '\n'
+    const healthyLaunch = JSON.stringify({
+      timestamp: '2026-08-10T01:05:00.000Z',
+      toolUseResult: {
+        runId: 'wf_healthy-002',
+        taskId: 'task-healthy',
+        workflowName: 'healthy-flow',
+        taskType: 'local_workflow',
+        status: 'async_launched',
+      },
+    }) + '\n'
+    const healthyTerminal = JSON.stringify({
+      timestamp: '2026-08-10T01:06:00.000Z',
+      type: 'cc-haha-task-notification',
+      taskNotification: {
+        taskId: 'task-healthy',
+        status: 'completed',
+        timestamp: '2026-08-10T01:06:00.000Z',
+      },
+    }) + '\n'
+    await fs.writeFile(
+      path.join(projectDir, `${sessionId}.jsonl`),
+      oldLaunch + filler.repeat(10_005) + recentLaunch + healthyLaunch + healthyTerminal,
+      'utf8',
+    )
+    await fs.writeFile(path.join(runDir, 'recent-flow.wf_large-001.js'), VALID_SCRIPT, 'utf8')
+    await fs.writeFile(path.join(runDir, 'healthy-flow.wf_healthy-002.js'), VALID_SCRIPT, 'utf8')
+    // Also give wf_large-001 a journal >1MB so per-run journal budget triggers `incomplete`.
+    const bigLine = JSON.stringify({ type: 'started', agentId: 'a1', pad: 'x'.repeat(2048) }) + '\n'
+    await fs.writeFile(
+      path.join(largeJournalDir, 'journal.jsonl'),
+      bigLine.repeat(600),
+      'utf8',
+    )
+
+    const response = await call(`/api/workflows/session-runs/${sessionId}`)
+    expect(response.status).toBe(200)
+    const body = (await response.json()) as {
+      runs: Array<{ runId: string; status: string; incomplete?: boolean; statusUncertain?: boolean }>
+      truncated?: boolean
+    }
+    expect(body.truncated).toBe(true)
+    expect(body.runs.some(run => run.runId === 'wf_oldest-000')).toBe(false)
+    const recent = body.runs.find(run => run.runId === 'wf_large-001')
+    expect(recent).toBeDefined()
+    expect(recent?.status).toBe('running')
+    expect(recent?.incomplete).toBe(true)
+    expect(recent?.statusUncertain).toBe(true)
+    const healthy = body.runs.find(run => run.runId === 'wf_healthy-002')
+    expect(healthy).toBeDefined()
+    expect(healthy?.status).toBe('completed')
+    expect(healthy?.incomplete).toBeUndefined()
+
+    // Opening a subagent of an uncertain incomplete run must report 'unknown', not 'running'.
+    const subagentsDir = path.join(projectDir, sessionId, 'subagents')
+    await fs.mkdir(subagentsDir, { recursive: true })
+    await fs.writeFile(
+      path.join(subagentsDir, 'agent-a1.meta.json'),
+      JSON.stringify({
+        description: 'Large Run Agent',
+        workflow: { runId: 'wf_large-001', name: 'recent-flow', phaseIndex: 1, agentIndex: 1 },
+      }),
+      'utf8',
+    )
+    await fs.writeFile(
+      path.join(subagentsDir, 'agent-a1.jsonl'),
+      JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'hi' }] } }) + '\n',
+      'utf8',
+    )
+    const subagentRun = await getSubagentRunByAgentId(sessionId, 'a1')
+    expect(subagentRun?.status).toBe('unknown')
+
+    const listResponse = await call(`/api/workflows/runs?sessionId=${sessionId}`)
+    expect(listResponse.status).toBe(200)
+    const listBody = (await listResponse.json()) as {
+      runs: Array<{ runId: string; status: string }>
+    }
+    expect(listBody.runs.find(run => run.runId === 'wf_large-001')?.status).toBe('unknown')
+    expect(listBody.runs.find(run => run.runId === 'wf_healthy-002')?.status).toBe('completed')
+  })
+
+  it('bounds oversized modern sidecars, directory journals, and >50 runs without misclassifying confirmed running workflows', async () => {
+    const sessionId = 'session-per-run-bounds'
+    const projectDir = path.join(tmpHome, 'claude', 'projects', '-tmp-project')
+    const subagentsDir = path.join(projectDir, sessionId, 'subagents')
+    const dirJournalPath = path.join(subagentsDir, 'workflows', 'wf_active-001', 'journal.jsonl')
+    await fs.mkdir(dirJournalPath, { recursive: true })
+
+    // Non-truncated session with an active running workflow whose modern sidecar exceeds 256KB
+    // and whose journal path is unexpectedly a directory.
+    const launchLine = JSON.stringify({
+      timestamp: '2026-08-10T02:00:00.000Z',
+      toolUseResult: {
+        runId: 'wf_active-001',
+        taskId: 'task-active-1',
+        workflowName: 'active-flow',
+        taskType: 'local_workflow',
+        status: 'async_launched',
+      },
+    }) + '\n'
+    await fs.writeFile(path.join(projectDir, `${sessionId}.jsonl`), launchLine, 'utf8')
+    await fs.writeFile(
+      path.join(subagentsDir, 'agent-huge.meta.json'),
+      JSON.stringify({
+        workflow: { runId: 'wf_active-001', name: 'active-flow', phaseIndex: 1, agentIndex: 1 },
+        description: 'x'.repeat(300 * 1024),
+      }),
+      'utf8',
+    )
+
+    const activeRes = await call(`/api/workflows/session-runs/${sessionId}`)
+    expect(activeRes.status).toBe(200)
+    const activeBody = (await activeRes.json()) as {
+      runs: Array<{ runId: string; status: string; incomplete?: boolean; statusUncertain?: boolean }>
+      truncated?: boolean
+    }
+    expect(activeBody.truncated).toBe(false)
+    expect(activeBody.runs[0]).toMatchObject({
+      runId: 'wf_active-001',
+      status: 'running',
+      incomplete: true,
+      statusUncertain: false,
+    })
+
+    // Exceeding MAX_RECONSTRUCTED_RUNS (50) keeps the newest 50 runs and sets truncated=true.
+    const manySession = 'session-many-runs'
+    const lines: string[] = []
+    for (let i = 1; i <= 55; i++) {
+      const ts = new Date(Date.UTC(2026, 7, 10, 0, i, 0)).toISOString()
+      lines.push(
+        JSON.stringify({
+          timestamp: ts,
+          toolUseResult: {
+            runId: `wf_many-${String(i).padStart(3, '0')}`,
+            taskId: `task-many-${i}`,
+            workflowName: 'many-flow',
+            taskType: 'local_workflow',
+            status: 'async_launched',
+          },
+        }),
+      )
+    }
+    await fs.writeFile(path.join(projectDir, `${manySession}.jsonl`), lines.join('\n') + '\n', 'utf8')
+    const manyRes = await call(`/api/workflows/session-runs/${manySession}`)
+    expect(manyRes.status).toBe(200)
+    const manyBody = (await manyRes.json()) as {
+      runs: Array<{ runId: string }>
+      truncated?: boolean
+    }
+    expect(manyBody.truncated).toBe(true)
+    expect(manyBody.runs).toHaveLength(50)
+    expect(manyBody.runs[0]?.runId).toBe('wf_many-055')
+    expect(manyBody.runs.at(-1)?.runId).toBe('wf_many-006')
   })
 
   it('403s every route when workflows are disabled', async () => {

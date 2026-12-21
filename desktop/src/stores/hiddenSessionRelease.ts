@@ -2,7 +2,15 @@ import type { StoreApi } from 'zustand'
 import { wsManager } from '../api/websocket'
 import { hasRunningBackgroundTasks } from '../lib/backgroundTasks'
 import { isSideChatSession } from '../lib/sideChatSessions'
+import {
+  areTeamMembersAllStopped,
+  isAntigravitySwarmTeamName,
+  isTeamPlanTerminal,
+  isTeamRunning,
+} from '../lib/teamRunning'
+import { useCustomThemeStore } from './customThemeStore'
 import { useTabStore, type Tab } from './tabStore'
+import { useTeamPlanStore } from './teamPlanStore'
 import { useTeamStore } from './teamStore'
 import { isRecoveringSessionCompletion, type PerSessionState } from './chatStore'
 
@@ -29,6 +37,15 @@ function shownTabs(scope: SessionDisplayScope): Tab[] {
   return tabs.filter((tab) => tab.sessionId === activeTabId)
 }
 
+function isActiveEphemeralSideSession(sessionId: string): boolean {
+  if (!isSideChatSession(sessionId)) return false
+  if (sessionId.startsWith('side-theme-')) {
+    const themeStore = useCustomThemeStore.getState()
+    return themeStore.studioOpen && themeStore.diySessionId === sessionId
+  }
+  return true
+}
+
 function isShown(sessionId: string, scope: SessionDisplayScope): boolean {
   return shownTabs(scope).some((tab) => tabReferences(tab).includes(sessionId))
 }
@@ -52,6 +69,50 @@ export function hasForegroundWork(session: PerSessionState): boolean {
 export function isCliStillWorking(session: PerSessionState): boolean {
   if (session.cliRunState) return session.cliRunState === 'running'
   return hasRunningBackgroundTasks(session.backgroundAgentTasks)
+}
+
+/**
+ * Whether a terminal plan applies to the currently active team rather than an
+ * older team/incarnation or a child member-addition plan (`parentPlanId`) whose
+ * cancellation/failure leaves the parent team running.
+ */
+function planTerminatesActiveTeam(
+  plan: { state: string; teamName?: string; incarnationId?: string; parentPlanId?: string } | null | undefined,
+  activeTeamName: string,
+  activeIncarnationId: string | undefined,
+): boolean {
+  if (!isTeamPlanTerminal(plan) || !plan || plan.parentPlanId) return false
+  if (plan.teamName && plan.teamName !== activeTeamName) return false
+  if (plan.incarnationId && activeIncarnationId && plan.incarnationId !== activeIncarnationId) {
+    return false
+  }
+  return true
+}
+
+/**
+ * Whether a hidden session still needs its lead socket for team coordination.
+ * Stopped/completed teams and idle Antigravity Swarms keep their team name on
+ * disk (and in `teamNameBySession`), so checking `teamNameBySession` blindly
+ * would hold the socket open forever once work is paused or finished.
+ */
+function hasActiveHiddenTeam(sessionId: string): boolean {
+  const teamState = useTeamStore.getState()
+  const plan = useTeamPlanStore.getState().bySession[sessionId]?.plan
+  const latest = teamState.workbenchesBySession[sessionId]?.snapshots.at(-1)
+  if (isTeamRunning(plan, latest)) return true
+  const activeTeamName = teamState.teamNameBySession[sessionId]
+  if (!activeTeamName) return false
+  const activeIncarnationId = (
+    latest && latest.team.name === activeTeamName ? latest.team.incarnationId : undefined
+  )
+    ?? teamState.teams.find((entry) => entry.name === activeTeamName)?.incarnationId
+    ?? (teamState.activeTeam?.name === activeTeamName ? teamState.activeTeam.incarnationId : undefined)
+  const terminatedByPlan = planTerminatesActiveTeam(plan, activeTeamName, activeIncarnationId)
+  if (!latest || latest.team.name !== activeTeamName) return !terminatedByPlan
+  if (latest.deletedAt) return false
+  if (isAntigravitySwarmTeamName(latest.team.name)) return false
+  if (terminatedByPlan) return false
+  return !areTeamMembersAllStopped(latest.team)
 }
 
 /**
@@ -82,13 +143,17 @@ export function installHiddenSessionRelease(
     if (
       !session ||
       isShown(sessionId, scope) ||
-      isSideChatSession(sessionId) ||
+      isActiveEphemeralSideSession(sessionId) ||
       !wsManager.getConnectedSessionIds().includes(sessionId) ||
       hasForegroundWork(session) ||
       isRecoveringSessionCompletion(sessionId) ||
       isCliStillWorking(session) ||
-      useTeamStore.getState().teamNameBySession[sessionId]
+      hasActiveHiddenTeam(sessionId)
     ) return
+    if (sessionId.startsWith('side-theme-')) {
+      void useCustomThemeStore.getState().disposeDiySession()
+      return
+    }
     const stillOpen = isShown(sessionId, 'open-tabs')
     disconnectSession(sessionId, stillOpen ? { keepTranscript: true } : undefined)
   }
@@ -120,9 +185,35 @@ export function installHiddenSessionRelease(
     }
   })
   const unsubscribeTeams = useTeamStore.subscribe((state, previous) => {
-    if (state.teamNameBySession === previous.teamNameBySession) return
+    if (
+      state.teamNameBySession === previous.teamNameBySession &&
+      state.workbenchesBySession === previous.workbenchesBySession
+    ) return
     for (const sessionId in previous.teamNameBySession) {
-      if (!state.teamNameBySession[sessionId]) schedule(sessionId)
+      if (!state.teamNameBySession[sessionId] && !isShown(sessionId, scope)) schedule(sessionId)
+    }
+    if (state.workbenchesBySession !== previous.workbenchesBySession) {
+      const workbenchSessionIds = new Set([
+        ...Object.keys(previous.workbenchesBySession),
+        ...Object.keys(state.workbenchesBySession),
+      ])
+      for (const sessionId of workbenchSessionIds) {
+        if (
+          state.workbenchesBySession[sessionId] !== previous.workbenchesBySession[sessionId] &&
+          !isShown(sessionId, scope)
+        ) {
+          schedule(sessionId)
+        }
+      }
+    }
+  })
+  const unsubscribeTeamPlans = useTeamPlanStore.subscribe((state, previous) => {
+    if (state.bySession === previous.bySession) return
+    const sessionIds = new Set([...Object.keys(previous.bySession), ...Object.keys(state.bySession)])
+    for (const sessionId of sessionIds) {
+      if (state.bySession[sessionId] !== previous.bySession[sessionId] && !isShown(sessionId, scope)) {
+        schedule(sessionId)
+      }
     }
   })
   // Sessions already off screen when this starts, e.g. after the window
@@ -136,5 +227,6 @@ export function installHiddenSessionRelease(
     unsubscribeChat()
     unsubscribeTabs()
     unsubscribeTeams()
+    unsubscribeTeamPlans()
   }
 }

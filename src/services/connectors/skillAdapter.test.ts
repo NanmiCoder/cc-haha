@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import { mkdtemp, readFile, rm, writeFile, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { downloadVerified } from './managedRuntime.js'
 import { createSkillBundleAdapter, readSkillBundleFiles } from './skillAdapter.js'
 import type { ConnectorDefinition, SkillBundleRecipe } from './types.js'
 
@@ -18,10 +19,14 @@ test('downloads pinned allowlisted files and verifies locally without login or e
   const urls: string[] = []
   const adapter = createSkillBundleAdapter(definition, path, recipe, async sources => { urls.push(...sources); return bytes })
   const installation = await adapter.prepare(new AbortController().signal, () => {})
-  expect(urls).toEqual([`https://raw.githubusercontent.com/example/skills/${'a'.repeat(40)}/skills/fixture/SKILL.md`])
+  expect(urls).toEqual([
+    `https://raw.githubusercontent.com/example/skills/${'a'.repeat(40)}/skills/fixture/SKILL.md`,
+    `https://cdn.jsdelivr.net/gh/example/skills@${'a'.repeat(40)}/skills/fixture/SKILL.md`,
+    `https://fastly.jsdelivr.net/gh/example/skills@${'a'.repeat(40)}/skills/fixture/SKILL.md`,
+  ])
   expect(await adapter.check(installation, new AbortController().signal)).toEqual({ authenticated: true, verification: 'local' })
   await adapter.prepare(new AbortController().signal, () => {})
-  expect(urls).toHaveLength(1)
+  expect(urls).toHaveLength(3)
   await adapter.deactivate()
   expect(await readSkillBundleFiles(recipe, installation.directory)).toHaveLength(1)
   const protectedPath = join(path, 'credentials.json')
@@ -55,4 +60,85 @@ test('rejects traversal, duplicate targets, unpinned sources and symlinked insta
   await rm(file)
   await symlink(external, file)
   await expect(adapter.check(installation, new AbortController().signal)).rejects.toThrow('Invalid skill bundle member')
+})
+
+test('falls back to SHA-256-verified jsDelivr mirror when raw.githubusercontent.com is unavailable', async () => {
+  const path = await root()
+  const attempted: string[] = []
+  const origFetch = globalThis.fetch
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    attempted.push(url)
+    if (url.startsWith('https://raw.githubusercontent.com/')) {
+      throw new Error('ECONNRESET')
+    }
+    if (url.startsWith('https://cdn.jsdelivr.net/gh/')) {
+      return new Response(bytes, { status: 200 })
+    }
+    return new Response('unexpected', { status: 500 })
+  }) as typeof fetch
+
+  try {
+    const adapter = createSkillBundleAdapter(definition, path, recipe, downloadVerified)
+    const installation = await adapter.prepare(new AbortController().signal, () => {})
+    expect(attempted).toEqual([
+      `https://raw.githubusercontent.com/example/skills/${'a'.repeat(40)}/skills/fixture/SKILL.md`,
+      `https://cdn.jsdelivr.net/gh/example/skills@${'a'.repeat(40)}/skills/fixture/SKILL.md`,
+    ])
+    expect(await adapter.check(installation, new AbortController().signal)).toEqual({
+      authenticated: true,
+      verification: 'local',
+    })
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})
+
+test('promotes working fallback mirror to sticky first choice across multi-file skill bundles', async () => {
+  const path = await root()
+  const bytesA = bytes
+  const bytesB = Buffer.from('# Reference Guide\n')
+  const bytesC = Buffer.from('console.log("helper")\n')
+  const multiRecipe: SkillBundleRecipe = {
+    ...recipe,
+    files: [
+      { source: 'skills/fixture/SKILL.md', target: 'skills/fixture/SKILL.md', integrity: `sha256-${createHash('sha256').update(bytesA).digest('hex')}` },
+      { source: 'skills/fixture/reference.md', target: 'skills/fixture/reference.md', integrity: `sha256-${createHash('sha256').update(bytesB).digest('hex')}` },
+      { source: 'skills/fixture/helper.js', target: 'skills/fixture/helper.js', integrity: `sha256-${createHash('sha256').update(bytesC).digest('hex')}` },
+    ],
+  }
+  const byFile = new Map<string, Buffer>([
+    ['SKILL.md', bytesA],
+    ['reference.md', bytesB],
+    ['helper.js', bytesC],
+  ])
+  const attempted: string[] = []
+  const origFetch = globalThis.fetch
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    attempted.push(url)
+    if (url.startsWith('https://raw.githubusercontent.com/')) {
+      throw new Error('ECONNRESET')
+    }
+    if (url.startsWith('https://cdn.jsdelivr.net/gh/')) {
+      const fileName = url.split('/').pop()!
+      return new Response(byFile.get(fileName)!, { status: 200 })
+    }
+    return new Response('unexpected', { status: 500 })
+  }) as typeof fetch
+
+  try {
+    const adapter = createSkillBundleAdapter(definition, path, multiRecipe, downloadVerified)
+    const installation = await adapter.prepare(new AbortController().signal, () => {})
+    expect(await readSkillBundleFiles(multiRecipe, installation.directory)).toHaveLength(3)
+    // raw.githubusercontent.com is tried ONLY once (on file 1); files 2 and 3 go straight to cdn.jsdelivr.net!
+    expect(attempted).toEqual([
+      `https://raw.githubusercontent.com/example/skills/${'a'.repeat(40)}/skills/fixture/SKILL.md`,
+      `https://cdn.jsdelivr.net/gh/example/skills@${'a'.repeat(40)}/skills/fixture/SKILL.md`,
+      `https://cdn.jsdelivr.net/gh/example/skills@${'a'.repeat(40)}/skills/fixture/reference.md`,
+      `https://cdn.jsdelivr.net/gh/example/skills@${'a'.repeat(40)}/skills/fixture/helper.js`,
+    ])
+  } finally {
+    globalThis.fetch = origFetch
+  }
 })
