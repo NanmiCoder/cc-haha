@@ -11,6 +11,7 @@ import {
   clearTraceCaptureStateForTests,
   createTraceCallId,
   createTraceBodySnapshot,
+  drainTraceCaptureForTests,
   getTraceCaptureDiagnosticsForTests,
   readResponseTraceSnapshot,
   setTraceAppendBeforeWriteHookForTests,
@@ -21,6 +22,8 @@ import {
 } from '../services/traceCaptureService.js'
 import { sessionService } from '../services/sessionService.js'
 import { createDumpPromptsFetch } from '../../services/api/dumpPrompts.js'
+import { buildOpenAICodexFetch } from '../../services/openaiAuth/fetch.js'
+import { clearOpenAIOAuthTokenCache } from '../../services/openaiAuth/storage.js'
 import { getTraceIndexDatabasePath } from '../services/localIndex/traceDatabase.js'
 
 let tmpDir: string
@@ -64,6 +67,26 @@ afterEach(async () => {
 })
 
 describe('trace capture service', () => {
+  test('reads legacy metadata without protocol summaries alongside additive diagnostic metadata', async () => {
+    const common = {
+      sessionId: 'protocol-metadata-upgrade', source: 'proxy' as const,
+      startedAt: '2026-06-09T08:00:00.000Z', completedAt: '2026-06-09T08:00:01.000Z',
+      request: { body: { model: 'fixture' } }, response: { status: 200, body: { ok: true } },
+    }
+    await traceCaptureService.recordCall({ ...common, id: 'legacy', metadata: { phase: 'upstream_fetch_completed', futureField: 'preserve' } })
+    const protocolTrace = {
+      version: 1, protocol: 'openai_chat', transport: 'eof',
+      termination: { finishReason: 'length' },
+      usage: { completion_tokens: 64 },
+      outputBudget: { field: 'max_completion_tokens', effective: 64, source: 'explicit', wireFields: { max_completion_tokens: 64 } },
+    }
+    await traceCaptureService.recordCall({ ...common, id: 'current', metadata: { phase: 'upstream_fetch_completed', protocolTrace } })
+    clearTraceCaptureStateForTests()
+    const trace = await traceCaptureService.getSessionTrace(common.sessionId)
+    expect(trace.calls.find(call => call.id === 'legacy')?.metadata).toEqual({ phase: 'upstream_fetch_completed', futureField: 'preserve' })
+    expect(trace.calls.find(call => call.id === 'current')?.metadata?.protocolTrace).toEqual(protocolTrace)
+  })
+
   test('keeps a queued trace append and projection in the scope captured by its caller', async () => {
     const root = tmpDir
     const scopeA = path.join(root, 'scope-a')
@@ -665,6 +688,9 @@ describe('trace capture service', () => {
     const trace = await traceCaptureService.getSessionTrace('session-corrupt')
 
     expect(trace.calls.map((call) => call.id)).toEqual(['call-valid'])
+    // Pre-semantic JSONL remains readable; the desktop falls back to parsing
+    // its complete raw body and retains the legacy path for truncated bodies.
+    expect(trace.calls[0].request.semantic).toBeUndefined()
     expect(trace.events.map((event) => event.id)).toEqual(['event-valid'])
     expect(trace.summary.apiCalls).toBe(1)
   })
@@ -803,6 +829,52 @@ describe('trace capture service', () => {
       else process.env.CC_HAHA_TRACE_PROVIDER_NAME = originalProviderName
       if (originalProviderFormat === undefined) delete process.env.CC_HAHA_TRACE_PROVIDER_FORMAT
       else process.env.CC_HAHA_TRACE_PROVIDER_FORMAT = originalProviderFormat
+    }
+  })
+
+  test('audits trusted OAuth plaintext while the actual transport receives zstd bytes', async () => {
+    const originalFetch = globalThis.fetch
+    const overrides = { CC_HAHA_TRACE_API_CALLS: '1', OPENAI_CODEX_OAUTH_FILE: path.join(tmpDir, 'oauth-fixture.json'), CC_HAHA_OPENAI_REQUEST_COMPRESSION: 'true' }
+    const prior = Object.fromEntries(Object.keys(overrides).map(key => [key, process.env[key]]))
+    Object.assign(process.env, overrides)
+    clearOpenAIOAuthTokenCache()
+    await fs.writeFile(overrides.OPENAI_CODEX_OAUTH_FILE, JSON.stringify({ accessToken: 'fake-access-audit', refreshToken: 'fake-refresh-audit', expiresAt: Date.now() + 3600000 }))
+    let wireBytes = 0
+    let plainBody = ''
+    try {
+      globalThis.fetch = (async (_input, init) => {
+        expect(new Headers(init?.headers).get('content-encoding')).toBe('zstd')
+        expect(init?.body).toBeInstanceOf(Uint8Array)
+        wireBytes = (init!.body as Uint8Array).byteLength
+        plainBody = Buffer.from(await Bun.zstdDecompress(init!.body as Uint8Array)).toString('utf8')
+        return Response.json({ id: 'resp_zstd_audit', object: 'response', model: 'gpt-6-astra', status: 'completed', output: [] })
+      }) as typeof fetch
+      const traced = createDumpPromptsFetch('zstd-audit', { traceSessionId: 'session-zstd-audit' })
+      const codex = buildOpenAICodexFetch(traced, 'test')
+      await (await codex('https://api.anthropic.com/v1/messages', {
+        method: 'POST', headers: { 'X-Claude-Code-Session-Id': 'fixture-root' },
+        body: JSON.stringify({ model: 'gpt-6-astra', max_tokens: 16, messages: [{ role: 'user', content: 'Audit 中文 '.repeat(1000) }] }),
+      })).text()
+      const trace = await waitForTrace(
+        'session-zstd-audit',
+        snapshot => Boolean(snapshot.calls[0]?.response)
+          && snapshot.events.some((event) => event.phase === 'api_call_completed'),
+      )
+      expect(trace.calls).toHaveLength(1)
+      const call = trace.calls[0]
+      expect(call.request.headers['content-encoding']).toBe('zstd')
+      expect(call.request.body.preview).toContain('Audit 中文')
+      expect(call.request.semantic?.request).toMatchObject({ model: 'gpt-6-astra', prompt_cache_key: 'fixture-root' })
+      expect(call.metadata).toMatchObject({ requestEncoding: 'zstd', requestPlainBytes: Buffer.byteLength(plainBody), requestWireBytes: wireBytes })
+      expect(wireBytes).toBeLessThan(Buffer.byteLength(plainBody))
+      expect(JSON.stringify(trace)).not.toContain('fake-access-audit')
+    } finally {
+      globalThis.fetch = originalFetch
+      for (const key of Object.keys(overrides)) {
+        if (prior[key] === undefined) delete process.env[key]
+        else process.env[key] = prior[key]
+      }
+      clearOpenAIOAuthTokenCache()
     }
   })
 
@@ -1020,13 +1092,17 @@ describe('trace capture service', () => {
       await new Promise((resolve) => setTimeout(resolve, 20))
       abortController.abort()
 
+      // The aborted event is written after the call record; wait for it so the
+      // write does not outlive the test and land in a removed temp dir.
       const trace = await waitForTrace(
         'session-direct-abort-bare',
-        (snapshot) => snapshot.calls[0]?.status === 'error',
+        (snapshot) => snapshot.calls[0]?.status === 'error'
+          && snapshot.events.some((event) => event.phase === 'api_call_aborted'),
       )
       expect(trace.calls[0].status).toBe('error')
       expect(trace.calls[0].error?.name).toBe('AbortError')
       expect(trace.calls[0].metadata).toMatchObject({ phase: 'api_call_aborted', aborted: true })
+      expect(trace.events.map((event) => event.phase)).toEqual(['api_call_started', 'api_call_aborted'])
     } finally {
       globalThis.fetch = originalFetch
       if (originalTraceEnv === undefined) delete process.env.CC_HAHA_TRACE_API_CALLS
@@ -1270,7 +1346,54 @@ describe('session trace API', () => {
     expect(body.events).toEqual([])
   })
 
-  test('trims call body previews in the session trace list response without touching stored data', async () => {
+  test('streams original trace bytes, rejects oversized detail, and validates overview offsets', async () => {
+    const sessionId = 'route-resource-bounds'
+    const traceDir = path.join(tmpDir, 'cc-haha', 'traces')
+    await fs.mkdir(traceDir, { recursive: true })
+    const raw = Buffer.from(JSON.stringify({ type: 'call', record: {
+      id: 'huge-call', sessionId, source: 'proxy', startedAt: '2026-01-01T00:00:00Z',
+      request: { method: 'POST', url: 'https://example.test', headers: {}, body: {
+        contentType: 'text', bytes: 3 * 1024 * 1024, sha256: '', truncated: false, preview: '字'.repeat(1024 * 1024),
+      } },
+    } }) + '\n')
+    const filePath = path.join(traceDir, `${sessionId}.jsonl`)
+    await fs.writeFile(filePath, raw)
+    const rawRequest = new Request(`http://localhost:3456/api/sessions/${sessionId}/trace/raw`)
+    const download = await handleApiRequest(rawRequest, new URL(rawRequest.url))
+    expect(download.status).toBe(200)
+    expect(download.headers.get('content-disposition')).toContain('attachment')
+    expect(Buffer.from(await download.arrayBuffer())).toEqual(raw)
+    const detailRequest = new Request(`http://localhost:3456/api/sessions/${sessionId}/trace/calls/huge-call`)
+    const detail = await handleApiRequest(detailRequest, new URL(detailRequest.url))
+    expect(detail.status).toBe(413)
+    expect(await detail.json()).toMatchObject({ error: 'TRACE_RECORD_TOO_LARGE' })
+    for (const offset of ['-1', '1.5', 'Infinity', '9007199254740992']) {
+      const request = new Request(`http://localhost:3456/api/sessions/${sessionId}/trace?offset=${offset}`)
+      expect((await handleApiRequest(request, new URL(request.url))).status).toBe(400)
+    }
+    expect(await fs.readFile(filePath)).toEqual(raw)
+  })
+
+  test('reports an invalid trace directory as a configuration error instead of an opaque 500', async () => {
+    const original = process.env.CC_HAHA_TRACE_DIR
+    process.env.CC_HAHA_TRACE_DIR = 'relative/traces'
+    try {
+      for (const route of ['/api/traces', '/api/traces/settings']) {
+        const request = new Request(`http://localhost:3456${route}`)
+        const response = await handleApiRequest(request, new URL(request.url))
+        expect(response.status).toBe(400)
+        expect(await response.json()).toMatchObject({
+          error: 'TRACE_INVALID_STORAGE_DIR',
+          message: expect.stringContaining('absolute directory path'),
+        })
+      }
+    } finally {
+      if (original === undefined) delete process.env.CC_HAHA_TRACE_DIR
+      else process.env.CC_HAHA_TRACE_DIR = original
+    }
+  })
+
+  test('serves the session trace overview from the index without rereading the JSONL', async () => {
     const recorded = await traceCaptureService.recordCall({
       sessionId: 'session-trim-api',
       source: 'anthropic',
@@ -1296,35 +1419,153 @@ describe('session trace API', () => {
         },
       },
     })
+    const stored = await traceCaptureService.getSessionTrace('session-trim-api')
+    expect(stored.calls[0].request.body.preview.length).toBeGreaterThan(2048)
 
+    clearTraceCaptureStateForTests()
     const req = new Request('http://localhost:3456/api/sessions/session-trim-api/trace')
     const res = await handleApiRequest(req, new URL(req.url))
     const body = await res.json() as {
+      summary: { apiCalls: number; totalInputTokens: number; totalOutputTokens: number }
       calls: Array<{
+        id: string
+        status?: string
         usage?: { inputTokens: number; outputTokens: number }
-        request: { body: { preview: string; truncated: boolean; bytes: number; sha256: string } }
-        response?: { body: { preview: string; truncated: boolean; bytes: number; sha256: string } }
+        request: {
+          body: { preview: string; truncated: boolean; bytes: number; sha256: string }
+          semantic?: unknown
+        }
+        response?: { status: number; body: { preview: string; bytes: number } }
       }>
     }
 
     expect(res.status).toBe(200)
     expect(body.calls).toHaveLength(1)
-    expect(body.calls[0].request.body.preview.length).toBe(2048)
-    expect(body.calls[0].request.body.truncated).toBe(true)
-    expect(body.calls[0].response?.body.preview.length).toBe(2048)
-    expect(body.calls[0].response?.body.truncated).toBe(true)
-    expect(body.calls[0].usage).toEqual({ inputTokens: 10, outputTokens: 20 })
-
-    const stored = await traceCaptureService.getSessionTrace('session-trim-api')
-    expect(stored.calls[0].request.body.preview.length).toBeGreaterThan(2048)
-    expect(stored.calls[0].request.body.truncated).toBe(false)
-    expect(stored.calls[0].response?.body.preview.length).toBeGreaterThan(2048)
-    expect(stored.calls[0].response?.body.truncated).toBe(false)
+    // Shells carry identity, timing, status and body sizes — never the body
+    // itself. The detail pane fetches one full call at a time.
+    expect(body.calls[0].id).toBe(recorded!.id)
+    expect(body.calls[0].status).toBe('ok')
+    expect(body.calls[0].request.body.preview).toBe('')
     expect(body.calls[0].request.body.bytes).toBe(stored.calls[0].request.body.bytes)
-    expect(body.calls[0].request.body.sha256).toBe(stored.calls[0].request.body.sha256)
+    expect(body.calls[0].request.body.truncated).toBe(true)
+    expect(body.calls[0].request.semantic).toBeUndefined()
+    expect(body.calls[0].response?.status).toBe(200)
     expect(body.calls[0].response?.body.bytes).toBe(stored.calls[0].response?.body.bytes)
-    expect(body.calls[0].response?.body.sha256).toBe(stored.calls[0].response?.body.sha256)
-    expect(recorded).not.toBeNull()
+    expect(body.calls[0].usage).toEqual({ inputTokens: 10, outputTokens: 20 })
+    expect(body.summary).toMatchObject({
+      apiCalls: 1,
+      totalInputTokens: 10,
+      totalOutputTokens: 20,
+    })
+    expect(getTraceCaptureDiagnosticsForTests().fullJsonlBytesRead).toBe(0)
+  })
+
+  test('serves the session trace overview for a cold giant file with a one-time index rebuild', async () => {
+    const sessionId = 'session-cold-overview'
+    const traceDir = path.join(tmpDir, 'cc-haha', 'traces')
+    await fs.mkdir(traceDir, { recursive: true })
+    const callLine = JSON.stringify({
+      type: 'call',
+      record: {
+        id: 'cold-call',
+        sessionId,
+        source: 'proxy',
+        model: 'gpt-5.5',
+        status: 'ok',
+        startedAt: '2026-06-09T08:00:00.000Z',
+        completedAt: '2026-06-09T08:00:01.000Z',
+        durationMs: 1000,
+        request: {
+          method: 'POST',
+          url: 'https://api.example.test/v1/messages',
+          headers: {},
+          body: {
+            contentType: 'json',
+            bytes: 5000,
+            sha256: 'a'.repeat(64),
+            preview: 'x'.repeat(5000),
+            truncated: false,
+          },
+        },
+        response: {
+          status: 200,
+          headers: {},
+          body: {
+            contentType: 'json',
+            bytes: 3000,
+            sha256: 'b'.repeat(64),
+            preview: JSON.stringify({ usage: { input_tokens: 3, output_tokens: 4 } }),
+            truncated: false,
+          },
+        },
+      },
+    })
+    await fs.writeFile(path.join(traceDir, `${sessionId}.jsonl`), `${callLine}\n`)
+
+    const first = await traceCaptureService.getSessionTraceOverview(sessionId)
+    expect(first.calls).toHaveLength(1)
+    expect(first.calls[0].request.body.preview).toBe('')
+    expect(first.calls[0].request.body.bytes).toBe(5000)
+    expect(first.calls[0].response?.status).toBe(200)
+    expect(first.calls[0].usage).toEqual({ inputTokens: 3, outputTokens: 4 })
+    expect(first.summary).toMatchObject({ apiCalls: 1, totalInputTokens: 3 })
+
+    // The second read comes straight from the index.
+    clearTraceCaptureStateForTests()
+    const second = await traceCaptureService.getSessionTraceOverview(sessionId)
+    expect(second.calls[0].id).toBe('cold-call')
+    expect(second.summary.apiCalls).toBe(1)
+    expect(getTraceCaptureDiagnosticsForTests().fullJsonlBytesRead).toBe(0)
+  })
+
+  test('lists trace sessions from the index and backfills unindexed files in the background', async () => {
+    await traceCaptureService.recordCall({
+      sessionId: 'session-list-indexed',
+      source: 'proxy',
+      model: 'gpt-5.5',
+      startedAt: '2026-06-09T08:00:00.000Z',
+      completedAt: '2026-06-09T08:00:00.015Z',
+      durationMs: 15,
+      request: { body: { model: 'gpt-5.5' } },
+      response: { status: 200, body: { ok: true } },
+    })
+    // An unindexed JSONL: present on disk, absent from the index.
+    const traceDir = path.join(tmpDir, 'cc-haha', 'traces')
+    const coldSessionId = 'session-list-cold'
+    await fs.writeFile(
+      path.join(traceDir, `${coldSessionId}.jsonl`),
+      `${JSON.stringify({
+        type: 'call',
+        record: {
+          id: 'cold-list-call',
+          sessionId: coldSessionId,
+          source: 'proxy',
+          status: 'ok',
+          startedAt: '2026-06-09T08:00:00.000Z',
+          completedAt: '2026-06-09T08:00:01.000Z',
+          request: {
+            method: 'POST',
+            url: 'https://api.example.test/v1/messages',
+            headers: {},
+            body: { contentType: 'json', bytes: 12, sha256: 'c'.repeat(64), preview: '{}', truncated: false },
+          },
+        },
+      })}\n`,
+    )
+
+    clearTraceCaptureStateForTests()
+    const firstList = await traceCaptureService.listSessionTraces()
+    const indexedRow = firstList.traces.find(row => row.sessionId === 'session-list-indexed')
+    const coldRow = firstList.traces.find(row => row.sessionId === coldSessionId)
+    expect(indexedRow?.summary.apiCalls).toBe(1)
+    // The unindexed row is served immediately with an empty summary...
+    expect(coldRow?.summary.apiCalls).toBe(0)
+    // ...and the request path read no full JSONL for either row.
+    expect(getTraceCaptureDiagnosticsForTests().fullJsonlBytesRead).toBe(0)
+
+    await drainTraceCaptureForTests()
+    const secondList = await traceCaptureService.listSessionTraces()
+    expect(secondList.traces.find(row => row.sessionId === coldSessionId)?.summary.apiCalls).toBe(1)
   })
 
   test('returns the full untrimmed call record from the trace call detail endpoint', async () => {
@@ -1359,7 +1600,7 @@ describe('session trace API', () => {
       call: {
         id: string
         usage?: { inputTokens: number; outputTokens: number }
-        request: { body: { preview: string; truncated: boolean } }
+        request: { body: { preview: string; truncated: boolean }; semantic?: { version: number } }
       }
     }
 
@@ -1368,6 +1609,7 @@ describe('session trace API', () => {
     expect(body.call.request.body.preview.length).toBeGreaterThan(2048)
     expect(body.call.request.body.truncated).toBe(false)
     expect(body.call.request.body.preview).toContain('full detail please')
+    expect(body.call.request.semantic?.version).toBe(1)
     expect(body.call.usage).toEqual({ inputTokens: 64, outputTokens: 16 })
   })
 
@@ -1809,6 +2051,57 @@ describe('trace read cache', () => {
     }
   })
 
+  test('rebuilds cold trace summaries with bounded reads instead of hydrating the whole file', async () => {
+    const sessionId = 'session-streamed-projection'
+    const traceDir = path.join(tmpDir, 'cc-haha', 'traces')
+    const filePath = path.join(traceDir, `${sessionId}.jsonl`)
+    await fs.mkdir(traceDir, { recursive: true })
+    // Each UTF-8 record crosses chunk boundaries; the final version of call-a
+    // must win without changing its first insertion order.
+    const first = buildTraceCallLine('call-a', sessionId, '中文'.repeat(100_000))
+    const second = buildTraceCallLine('call-b', sessionId, 'x'.repeat(300_000))
+    const final = buildTraceCallLine('call-a', sessionId, 'updated')
+    await fs.writeFile(filePath, first + second + final + '{"incomplete":')
+    clearTraceCaptureStateForTests()
+    const originalOpen = mutableFs.open.bind(mutableFs)
+    let fullFileReads = 0
+    const readLengths: number[] = []
+    const openSpy = spyOn(mutableFs, 'open').mockImplementation(async (...args) => {
+      const handle = await originalOpen(...args)
+      if (String(args[0]) !== filePath) return handle
+      return new Proxy(handle, {
+        get(target, property) {
+          if (property === 'readFile') {
+            return async (...readArgs: Parameters<typeof target.readFile>) => {
+              fullFileReads += 1
+              return target.readFile(...readArgs)
+            }
+          }
+          if (property === 'read') {
+            return async (buffer: Uint8Array, offset: number, length: number, position: number) => {
+              readLengths.push(length)
+              return target.read(buffer, offset, length, position)
+            }
+          }
+          const value = Reflect.get(target, property, target)
+          return typeof value === 'function' ? value.bind(target) : value
+        },
+      })
+    })
+    try {
+      const overview = await traceCaptureService.getSessionTraceOverview(sessionId)
+      expect(overview.summary.apiCalls).toBe(2)
+      expect(overview.calls.map(call => call.id)).toEqual(['call-a', 'call-b'])
+      expect(fullFileReads).toBe(0)
+      expect(readLengths.length).toBeGreaterThan(3)
+      expect(Math.max(...readLengths)).toBeLessThanOrEqual(256 * 1024)
+      const call = await traceCaptureService.getSessionTraceCall(sessionId, 'call-a')
+      expect(call?.request.body.preview).toContain('updated')
+    } finally {
+      openSpy.mockRestore()
+    }
+  })
+
   test('projects an external append from the stored boundary without rereading the prefix', async () => {
     const traceDir = path.join(tmpDir, 'cc-haha', 'traces')
     const filePath = path.join(traceDir, 'session-projection-external-append.jsonl')
@@ -1824,7 +2117,11 @@ describe('trace read cache', () => {
       'small',
     )
     await fs.writeFile(filePath, prefix)
-    expect((await traceCaptureService.listSessionTraces()).traces[0].summary.apiCalls).toBe(1)
+    // The list endpoint never projects on the request path; the detail
+    // overview does it synchronously.
+    expect((await traceCaptureService.getSessionTraceOverview(
+      'session-projection-external-append',
+    )).summary.apiCalls).toBe(1)
     clearTraceCaptureStateForTests()
 
     await fs.appendFile(filePath, appended)
@@ -1870,7 +2167,9 @@ describe('trace read cache', () => {
     expect(Buffer.byteLength(oldLine)).toBe(Buffer.byteLength(newLine))
 
     await fs.writeFile(filePath, prefix)
-    expect((await traceCaptureService.listSessionTraces()).traces[0].summary.apiCalls).toBe(1)
+    expect((await traceCaptureService.getSessionTraceOverview(
+      'session-projection-append-race',
+    )).summary.apiCalls).toBe(1)
     clearTraceCaptureStateForTests()
 
     await fs.appendFile(filePath, oldLine)
@@ -1920,6 +2219,43 @@ describe('trace read cache', () => {
 
       expect(rewroteAfterRangeRead).toBe(true)
       expect(list.traces[0].summary.models).toEqual([{ model: 'model-new', calls: 1 }])
+    } finally {
+      openSpy.mockRestore()
+    }
+  })
+
+  test.skipIf(process.platform === 'win32')('rebuilds when an append target is replaced after change detection with identical sampled windows', async () => {
+    const sessionId = 'session-append-replaced-inode'
+    const dir = path.join(tmpDir, 'cc-haha', 'traces')
+    const filePath = path.join(dir, `${sessionId}.jsonl`)
+    await fs.mkdir(dir, { recursive: true })
+    const middle = JSON.parse(buildTraceCallLine('middle', sessionId))
+    middle.record.model = 'model-old'
+    const original = buildTraceCallLine('first', sessionId, 'x'.repeat(100_000))
+      + JSON.stringify(middle) + '\n'
+      + buildTraceCallLine('last', sessionId, 'x'.repeat(100_000))
+    await fs.writeFile(filePath, original)
+    await traceCaptureService.getSessionTraceOverview(sessionId)
+    const append = buildTraceCallLine('appended', sessionId)
+    await fs.appendFile(filePath, append)
+    const replacementPath = `${filePath}.replacement`
+    await fs.writeFile(replacementPath, original.replace('model-old', 'model-new') + append)
+    const originalOpen = mutableFs.open.bind(mutableFs)
+    let opens = 0
+    let replaced = false
+    const openSpy = spyOn(mutableFs, 'open').mockImplementation(async (...args) => {
+      if (String(args[0]) === filePath && ++opens === 1) {
+        await fs.rename(replacementPath, filePath)
+        replaced = true
+      }
+      return originalOpen(...args)
+    })
+    try {
+      const overview = await traceCaptureService.getSessionTraceOverview(sessionId)
+      expect(replaced).toBe(true)
+      expect(overview.summary.models).toContainEqual({ model: 'model-new', calls: 1 })
+      expect(overview.summary.models).not.toContainEqual({ model: 'model-old', calls: 1 })
+      expect(overview.calls).toHaveLength(4)
     } finally {
       openSpy.mockRestore()
     }
@@ -1978,16 +2314,12 @@ describe('trace read cache', () => {
 
     await fs.writeFile(filePath, original)
     await fs.utimes(filePath, fixedTime, fixedTime)
-    const initial = (await traceCaptureService.listSessionTraces({
-      sessionIds: [sessionId],
-    })).traces[0]!.summary.models
+    const initial = (await traceCaptureService.getSessionTraceOverview(sessionId)).summary.models
     await new Promise(resolve => setTimeout(resolve, 5))
     await fs.writeFile(filePath, rewritten)
     await fs.utimes(filePath, fixedTime, fixedTime)
 
-    const projected = (await traceCaptureService.listSessionTraces({
-      sessionIds: [sessionId],
-    })).traces[0]!.summary.models
+    const projected = (await traceCaptureService.getSessionTraceOverview(sessionId)).summary.models
     process.env.CC_HAHA_LOCAL_INDEX = 'off'
     const canonical = (await traceCaptureService.listSessionTraces({
       sessionIds: [sessionId],
@@ -2027,9 +2359,7 @@ describe('trace read cache', () => {
       await fs.utimes(filePath, fixedTime, fixedTime)
     })
 
-    const projected = (await traceCaptureService.listSessionTraces({
-      sessionIds: [sessionId],
-    })).traces[0]!.summary.models
+    const projected = (await traceCaptureService.getSessionTraceOverview(sessionId)).summary.models
     process.env.CC_HAHA_LOCAL_INDEX = 'off'
     const canonical = (await traceCaptureService.listSessionTraces({
       sessionIds: [sessionId],
@@ -2049,13 +2379,15 @@ describe('trace read cache', () => {
     expect(Buffer.byteLength(lineA)).toBe(Buffer.byteLength(lineB))
 
     await fs.writeFile(filePath, `${lineA}${buildTraceCallLine('call-ccc', 'session-projection-rewrite')}`)
-    const initial = await traceCaptureService.listSessionTraces()
-    expect(initial.traces[0].summary.apiCalls).toBe(2)
+    expect((await traceCaptureService.getSessionTraceOverview(
+      'session-projection-rewrite',
+    )).summary.apiCalls).toBe(2)
     const initialRevision = await traceCaptureService.getSessionTraceRevision('session-projection-rewrite')
 
     await fs.writeFile(filePath, lineB)
     const later = new Date('2026-06-09T08:01:00.000Z')
     await fs.utimes(filePath, later, later)
+    await traceCaptureService.getSessionTraceOverview('session-projection-rewrite')
     const rewritten = await traceCaptureService.listSessionTraces()
     const rewrittenRevision = await traceCaptureService.getSessionTraceRevision('session-projection-rewrite')
 
@@ -2073,10 +2405,16 @@ describe('trace read cache', () => {
     const lineB = buildTraceCallLine('call-tail-b', 'session-projection-tail')
 
     await fs.writeFile(filePath, `${lineA}{"type":"call"`)
-    expect((await traceCaptureService.listSessionTraces()).traces[0].summary.apiCalls).toBe(1)
+    expect((await traceCaptureService.getSessionTraceOverview(
+      'session-projection-tail',
+    )).summary.apiCalls).toBe(1)
     clearTraceCaptureStateForTests()
 
     await fs.appendFile(filePath, `\n${lineB}`)
+    // The list only schedules the projection; the serialized background queue
+    // runs it, and the next list serves it.
+    await traceCaptureService.listSessionTraces()
+    await drainTraceCaptureForTests()
     const afterAppend = await traceCaptureService.listSessionTraces()
     expect(afterAppend.traces[0].summary.apiCalls).toBe(2)
     const diagnostics = getTraceCaptureDiagnosticsForTests() as Record<string, number>
@@ -2086,7 +2424,7 @@ describe('trace read cache', () => {
     )
   })
 
-  test('falls back to canonical JSONL when the independent trace database is corrupt', async () => {
+  test('keeps the trace list cheap when the index is corrupt and still reads the canonical trace detail', async () => {
     await traceCaptureService.recordCall({
       id: 'call-corrupt-index',
       sessionId: 'session-corrupt-index',
@@ -2103,7 +2441,10 @@ describe('trace read cache', () => {
     const list = await traceCaptureService.listSessionTraces()
     const trace = await traceCaptureService.getSessionTrace('session-corrupt-index')
 
-    expect(list.traces[0].summary.apiCalls).toBe(1)
+    // A broken index must never push the list back into full JSONL reads; the
+    // row degrades to an empty summary until the backfill can rebuild. The
+    // per-session detail read stays canonical and keeps working.
+    expect(list.traces[0].summary.apiCalls).toBe(0)
     expect(trace.calls.map(call => call.id)).toEqual(['call-corrupt-index'])
   })
 
@@ -2176,8 +2517,10 @@ describe('trace read cache', () => {
     const duringCooldown = await traceCaptureService.listSessionTraces({
       sessionIds: ['session-busy-open'],
     })
-    expect(first.traces[0]?.summary.apiCalls).toBe(1)
-    expect(duringCooldown.traces[0]?.summary.apiCalls).toBe(1)
+    // With the index locked away, list rows degrade to empty summaries instead
+    // of falling back to full JSONL reads on the request path.
+    expect(first.traces[0]?.summary.apiCalls).toBe(0)
+    expect(duringCooldown.traces[0]?.summary.apiCalls).toBe(0)
     expect(elapsedMs).toBeLessThan(250)
 
     process.env.CC_HAHA_LOCAL_INDEX = 'off'
@@ -2225,20 +2568,23 @@ describe('trace read cache', () => {
       })}\n`,
     )
 
+    const fullReadsBefore = getTraceCaptureDiagnosticsForTests().fullJsonlBytesRead
     const fallback = await traceCaptureService.listSessionTraces({
       sessionIds: ['session-busy-operation'],
     })
     writer.exec('ROLLBACK')
     writer.close()
-    expect(fallback.traces[0]?.summary.apiCalls).toBe(2)
+    // The index is locked by the external writer: the row serves the last
+    // projected (stale) summary and the backfill fails into cooldown — the
+    // request path never falls back to a full JSONL read.
+    expect(fallback.traces[0]?.summary.apiCalls).toBe(1)
+    expect(getTraceCaptureDiagnosticsForTests().fullJsonlBytesRead).toBe(fullReadsBefore)
 
-    const duringCooldown = await traceCaptureService.listSessionTraces({
-      sessionIds: ['session-busy-operation'],
-    })
-    expect(duringCooldown.traces[0]?.summary.apiCalls).toBe(2)
     process.env.CC_HAHA_LOCAL_INDEX = 'off'
     await traceCaptureService.listSessionTraces({ sessionIds: ['session-busy-operation'] })
     process.env.CC_HAHA_LOCAL_INDEX = 'on'
+    await traceCaptureService.listSessionTraces({ sessionIds: ['session-busy-operation'] })
+    await drainTraceCaptureForTests()
     const recovered = await traceCaptureService.listSessionTraces({
       sessionIds: ['session-busy-operation'],
     })
@@ -2397,9 +2743,11 @@ describe('trace read cache', () => {
     for (const suffix of ['', '-wal', '-shm']) {
       await fs.rm(`${getTraceIndexDatabasePath()}${suffix}`, { force: true })
     }
-    const projected = (await traceCaptureService.listSessionTraces({
-      sessionIds: ['session-rebuild-lww-order'],
-    })).traces[0]!.summary
+    // The detail overview rebuilds synchronously; the list then serves the
+    // rebuilt projection.
+    const projected = (await traceCaptureService.getSessionTraceOverview(
+      'session-rebuild-lww-order',
+    )).summary
     process.env.CC_HAHA_LOCAL_INDEX = 'off'
     const canonical = (await traceCaptureService.listSessionTraces({
       sessionIds: ['session-rebuild-lww-order'],

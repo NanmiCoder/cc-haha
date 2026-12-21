@@ -1,5 +1,11 @@
-export type StreamWatchdogAbortReason = 'idle' | 'max_duration'
-export type StreamWatchdogErrorCode = 'STREAM_IDLE_TIMEOUT' | 'STREAM_MAX_DURATION'
+export type StreamWatchdogAbortReason =
+  | 'idle'
+  | 'max_duration'
+  | 'tool_input_duration'
+export type StreamWatchdogErrorCode =
+  | 'STREAM_IDLE_TIMEOUT'
+  | 'STREAM_MAX_DURATION'
+  | 'STREAM_TOOL_INPUT_DURATION'
 export type StreamWatchdogPhase =
   | 'before_first_event'
   | 'before_content'
@@ -121,6 +127,9 @@ function buildMessage(
   if (reason === 'max_duration') {
     return `Stream max duration exceeded - no completion received after ${seconds} (${formatDetails(snapshot)})`
   }
+  if (reason === 'tool_input_duration') {
+    return `Tool input generation exceeded ${seconds} - aborting incomplete tool call (${formatDetails(snapshot)})`
+  }
 
   switch (snapshot.phase) {
     case 'before_first_event':
@@ -140,19 +149,27 @@ export class StreamWatchdogTimeoutError extends Error {
     readonly reason: StreamWatchdogAbortReason,
     readonly timeoutMs: number,
     readonly streamSnapshot: StreamWatchdogSnapshot,
+    readonly stalledToolInputProgressed = false,
   ) {
     super(buildMessage(reason, timeoutMs, streamSnapshot))
     this.name = 'StreamWatchdogTimeoutError'
     this.code = reason === 'max_duration'
       ? 'STREAM_MAX_DURATION'
-      : 'STREAM_IDLE_TIMEOUT'
+      : reason === 'tool_input_duration'
+        ? 'STREAM_TOOL_INPUT_DURATION'
+        : 'STREAM_IDLE_TIMEOUT'
     this.phase = streamSnapshot.phase
   }
 
+  /**
+   * Default watchdog recovery re-sends idle stalls. Provider-specific
+   * policies may opt into tool-input recovery inside the commit boundary.
+   * A completed local tool_use does not block it — the commit buffer holds
+   * that block until the response completes, so the tool has not run.
+   */
   safeToRetryStream(): boolean {
     return (
       this.reason === 'idle' &&
-      !this.streamSnapshot.localToolUseCompleted &&
       !this.streamSnapshot.serverToolUseStarted
     )
   }
@@ -288,8 +305,9 @@ class StreamWatchdogState {
   createTimeoutError(
     reason: StreamWatchdogAbortReason,
     timeoutMs: number,
+    stalledToolInputProgressed?: boolean,
   ): StreamWatchdogTimeoutError {
-    return new StreamWatchdogTimeoutError(reason, timeoutMs, this.snapshot())
+    return new StreamWatchdogTimeoutError(reason, timeoutMs, this.snapshot(), stalledToolInputProgressed)
   }
 }
 

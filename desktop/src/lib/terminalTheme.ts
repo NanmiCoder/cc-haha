@@ -38,26 +38,26 @@ export type TerminalPalette = {
  * Mirrors the dark theme so a terminal never renders as transparent-on-black.
  */
 const FALLBACK: TerminalPalette = {
-  background: '#121212',
-  foreground: '#D7D2D0',
-  cursor: '#FFB59F',
-  cursorAccent: '#121212',
-  selectionBackground: '#5F4A40',
-  black: '#1F1F1F',
-  red: '#FF6D67',
-  green: '#7EF18A',
-  yellow: '#F8C55F',
-  blue: '#77A8FF',
-  magenta: '#D699FF',
-  cyan: '#61D6D6',
-  white: '#D7D2D0',
-  brightBlack: '#8F8683',
-  brightRed: '#FF8A85',
-  brightGreen: '#9FF7A7',
-  brightYellow: '#FFDD7A',
-  brightBlue: '#A6C5FF',
-  brightMagenta: '#E3B8FF',
-  brightCyan: '#8CEEEE',
+  background: '#181818',
+  foreground: '#DFDFDF',
+  cursor: '#DFDFDF',
+  cursorAccent: '#181818',
+  selectionBackground: '#16273A',
+  black: '#181818',
+  red: '#F67576',
+  green: '#85DF7B',
+  yellow: '#F2B84B',
+  blue: '#6DCBF4',
+  magenta: '#C18CFF',
+  cyan: '#67D4D4',
+  white: '#DFDFDF',
+  brightBlack: '#969696',
+  brightRed: '#FF8A8B',
+  brightGreen: '#9CE893',
+  brightYellow: '#FFD06B',
+  brightBlue: '#8FD8FA',
+  brightMagenta: '#D1A6FF',
+  brightCyan: '#8AE3E3',
   brightWhite: '#FFFFFF',
 }
 
@@ -102,4 +102,27 @@ export function readTerminalPalette(root?: HTMLElement): TerminalPalette {
     if (value) palette[slot] = value
   }
   return palette
+}
+
+export const DEFAULT_TERMINAL_FONT_SIZE = 13
+export const MIN_TERMINAL_FONT_SIZE = 8
+export const MAX_TERMINAL_FONT_SIZE = 32
+
+export function normalizeTerminalFontSize(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value)
+    ? Math.round(Math.min(MAX_TERMINAL_FONT_SIZE, Math.max(MIN_TERMINAL_FONT_SIZE, value)))
+    : DEFAULT_TERMINAL_FONT_SIZE
+}
+
+/** Resolve CSS tokens and retain fallbacks for unavailable fonts or missing glyphs. */
+export function readTerminalFontFamily(fontFamily = '', root?: HTMLElement): string {
+  const element = root ?? (typeof document === 'undefined' ? null : document.documentElement)
+  const fallback = "'SFMono-Regular', Consolas, monospace"
+  const font = element && typeof getComputedStyle === 'function'
+    ? getComputedStyle(element).getPropertyValue('--font-mono').trim()
+    : ''
+  const defaults = font && !font.includes('var(') ? font : fallback
+  const custom = fontFamily.trim()
+  // Treat the input as one family name, including spaces, quotes or commas.
+  return custom ? `${JSON.stringify(custom)}, ${defaults}` : defaults
 }

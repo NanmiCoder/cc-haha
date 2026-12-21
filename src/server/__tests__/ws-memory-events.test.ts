@@ -7,6 +7,7 @@ import {
   translateCliMessage,
 } from '../ws/handler.js'
 import { parseSlashCommand } from '../../utils/slashCommandParsing.js'
+import { ASK_USER_QUESTION_CLARIFY_MESSAGE } from '../../constants/messages.js'
 
 afterEach(() => {
   __resetWebSocketHandlerStateForTests()
@@ -104,6 +105,25 @@ describe('WebSocket memory events', () => {
         type: 'error',
         message: 'API Error: Stream max duration exceeded - no completion received after 600s (last event: text_delta)',
         code: 'STREAM_MAX_DURATION',
+      },
+    ])
+
+    expect(translateCliMessage({
+      type: 'assistant',
+      error: 'server_error',
+      isApiErrorMessage: true,
+      message: {
+        role: 'assistant',
+        content: [{
+          type: 'text',
+          text: 'API Error: Tool input generation exceeded 120s - aborting incomplete tool call (last event: input_json_delta)',
+        }],
+      },
+    }, 'session-1')).toEqual([
+      {
+        type: 'error',
+        message: 'API Error: Tool input generation exceeded 120s - aborting incomplete tool call (last event: input_json_delta)',
+        code: 'STREAM_TOOL_INPUT_DURATION',
       },
     ])
   })
@@ -218,6 +238,169 @@ describe('WebSocket AskUserQuestion events', () => {
       },
     ])
   })
+
+  it('forwards structured AskUserQuestion answers from snake_case live CLI tool_use_result metadata', () => {
+    expect(translateCliMessage({
+      type: 'user',
+      message: {
+        role: 'user',
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'ask-snake-1',
+            content: 'User has answered your questions: "Pick one?"="A". You can now continue with the user\'s answers in mind.',
+          },
+        ],
+      },
+      tool_use_result: {
+        questions: [{ question: 'Pick one?', options: [{ label: 'A' }] }],
+        answers: { 'Pick one?': 'A' },
+      },
+    }, 'session-1')).toEqual([
+      {
+        type: 'tool_result',
+        toolUseId: 'ask-snake-1',
+        content: {
+          questions: [{ question: 'Pick one?', options: [{ label: 'A' }] }],
+          answers: { 'Pick one?': 'A' },
+        },
+        isError: false,
+        parentToolUseId: undefined,
+      },
+    ])
+  })
+
+  it('forwards AskUserQuestion annotations and sibling image attachments from CLI tool_result messages', () => {
+    expect(translateCliMessage({
+      type: 'user',
+      message: {
+        role: 'user',
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'ask-2',
+            content: 'User has answered your questions: "Pick one?"="A" user notes: Prefer dark mode.',
+          },
+          {
+            type: 'image',
+            source: { type: 'base64', media_type: 'image/png', data: 'aGVsbG8=' },
+          },
+          {
+            type: 'text',
+            text: '[Image source: /tmp/uploads/session-1/uuid-mockup.png]',
+          },
+        ],
+      },
+      toolUseResult: {
+        questions: [{ question: 'Pick one?', options: [{ label: 'A' }] }],
+        answers: { 'Pick one?': 'A' },
+        annotations: { 'Pick one?': { notes: 'Prefer dark mode.' } },
+      },
+    }, 'session-1')).toEqual([
+      {
+        type: 'tool_result',
+        toolUseId: 'ask-2',
+        content: {
+          questions: [{ question: 'Pick one?', options: [{ label: 'A' }] }],
+          answers: { 'Pick one?': 'A' },
+          annotations: { 'Pick one?': { notes: 'Prefer dark mode.' } },
+          attachments: [
+            {
+              type: 'image',
+              name: 'uuid-mockup.png',
+              path: '/tmp/uploads/session-1/uuid-mockup.png',
+              mimeType: 'image/png',
+            },
+          ],
+        },
+        isError: false,
+        parentToolUseId: undefined,
+      },
+    ])
+  })
+
+  it('normalizes denied AskUserQuestion clarify handoffs with sibling image attachments and path-only fallbacks', () => {
+    const clarifyText = `${ASK_USER_QUESTION_CLARIFY_MESSAGE}\n\n    Questions asked:\n- "Pick one?"\n  Answer: A\n  Attached images: ref.png`
+
+    expect(translateCliMessage({
+      type: 'user',
+      message: {
+        role: 'user',
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'ask-deny-1',
+            is_error: true,
+            content: clarifyText,
+          },
+          {
+            type: 'image',
+            source: { type: 'base64', media_type: 'image/png', data: 'aGVsbG8=' },
+          },
+          {
+            type: 'text',
+            text: '[Image source: /tmp/uploads/session-1/ref.png]',
+          },
+        ],
+      },
+    }, 'session-1')).toEqual([
+      {
+        type: 'tool_result',
+        toolUseId: 'ask-deny-1',
+        content: {
+          handedOff: true,
+          message: clarifyText,
+          attachments: [
+            {
+              type: 'image',
+              name: 'ref.png',
+              path: '/tmp/uploads/session-1/ref.png',
+              mimeType: 'image/png',
+            },
+          ],
+        },
+        isError: true,
+        parentToolUseId: undefined,
+      },
+    ])
+
+    expect(translateCliMessage({
+      type: 'user',
+      message: {
+        role: 'user',
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'ask-path-only',
+            is_error: true,
+            content: clarifyText,
+          },
+          {
+            type: 'text',
+            text: '[Image source: /tmp/uploads/session-1/fallback-shot.png]',
+          },
+        ],
+      },
+    }, 'session-1')).toEqual([
+      {
+        type: 'tool_result',
+        toolUseId: 'ask-path-only',
+        content: {
+          handedOff: true,
+          message: clarifyText,
+          attachments: [
+            {
+              type: 'image',
+              name: 'fallback-shot.png',
+              path: '/tmp/uploads/session-1/fallback-shot.png',
+            },
+          ],
+        },
+        isError: true,
+        parentToolUseId: undefined,
+      },
+    ])
+  })
 })
 
 describe('WebSocket queued user replay events', () => {
@@ -270,6 +453,20 @@ describe('WebSocket compact events', () => {
         type: 'status',
         state: 'compacting',
         verb: 'Compacting conversation',
+      },
+    ])
+
+    expect(translateCliMessage({
+      type: 'system',
+      subtype: 'status',
+      status: 'compacting',
+      compact_progress: { output_chars: 3214 },
+    }, 'session-1')).toEqual([
+      {
+        type: 'status',
+        state: 'compacting',
+        verb: 'Compacting conversation',
+        compactProgress: { outputChars: 3214 },
       },
     ])
 
@@ -1316,5 +1513,28 @@ describe('WebSocket stream event translation', () => {
         parentToolUseId: undefined,
       },
     ])
+  })
+})
+
+
+it('forwards retry diagnostic detail and provider request id', () => {
+  expect(translateCliMessage({ type: 'system', subtype: 'api_retry', attempt: 2, max_retries: 10,
+    retry_delay_ms: 500, error_status: null, error: 'connection_error',
+    error_message: 'ECONNRESET: socket hang up', request_id: 'req-fixture',
+  }, 'retry-diagnostics')).toEqual([{ type: 'api_retry', attempt: 2, maxRetries: 10,
+    retryDelayMs: 500, errorStatus: null, errorType: 'connection_error',
+    errorMessage: 'ECONNRESET: socket hang up', requestId: 'req-fixture',
+  }])
+})
+
+it('keeps quoted credential suffixes redacted when forwarding retry diagnostics', () => {
+  const [message] = translateCliMessage({
+    type: 'system', subtype: 'api_retry', attempt: 1, max_retries: 10,
+    retry_delay_ms: 500, error_status: null, error: 'connection_error',
+    error_message: 'Proxy rejected password="correct horse battery staple"; {"api_key":"fixture,key,with,commas"}',
+  }, 'retry-quoted-credentials')
+  expect(message).toMatchObject({
+    type: 'api_retry',
+    errorMessage: 'Proxy rejected password="[REDACTED]"; {"api_key":"[REDACTED]"}',
   })
 })

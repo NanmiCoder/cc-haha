@@ -2,34 +2,42 @@
 
 export type PermissionMode = 'default' | 'acceptEdits' | 'auto' | 'plan' | 'bypassPermissions' | 'dontAsk'
 
-export type EffortLevel = 'low' | 'medium' | 'high' | 'max'
-export type ReasoningEffortLevel = EffortLevel | 'xhigh'
+export type EffortLevel = 'low' | 'medium' | 'high' | 'xhigh' | 'max'
+export type ReasoningEffortLevel = EffortLevel
 /**
- * The six 「纸 · 墨 · 印」 palettes, in the order the appearance picker shows
- * them: four paper grounds, then two ink ones. Each name matches a
- * `[data-theme]` block in theme/globals.css.
+ * The two canonical Direction C (Warm Editorial Studio) palettes: pure white
+ * light and matte charcoal dark. Each name matches a `[data-theme]` block in
+ * theme/globals.css.
  *
- * `light` was the pre-redesign key for the warm workspace; it migrates to
- * `warm-classic` (see lib/persistenceMigrations.ts).
+ * Legacy themes (`light`, `paper`, `warm-classic`, `celadon` -> `white`;
+ * `ink-blue`, `neutral-dark` -> `dark`) are forward-migrated in
+ * `normalizeThemeMode()`, `theme/systemAppearance.ts`, `index.html`, and
+ * `lib/persistenceMigrations.ts`.
  */
-export const THEME_MODES = ['white', 'paper', 'warm-classic', 'celadon', 'dark', 'ink-blue'] as const
+export const THEME_MODES = ['white', 'dark'] as const
 export type ThemeMode = (typeof THEME_MODES)[number]
 
-/** The two themes on a dark ground. Drives `color-scheme` and Mermaid. */
-export const DARK_THEME_MODES = ['dark', 'ink-blue'] as const
+/** The dark palette. Drives `color-scheme` and Mermaid. */
+export const DARK_THEME_MODES = ['dark'] as const
 export type DarkThemeMode = (typeof DARK_THEME_MODES)[number]
 
-/**
- * The four paper grounds. Following the system only yields a dark/light
- * signal, so each half carries its own preference — these are the values the
- * light half can resolve to.
- */
-export const LIGHT_THEME_MODES = ['white', 'paper', 'warm-classic', 'celadon'] as const
+/** The light palette. */
+export const LIGHT_THEME_MODES = ['white'] as const
 export type LightThemeMode = (typeof LIGHT_THEME_MODES)[number]
+
+/** Forward-migration map for retired theme keys. */
+export const LEGACY_THEME_MIGRATIONS: Readonly<Record<string, ThemeMode>> = {
+  light: 'white',
+  paper: 'white',
+  'warm-classic': 'white',
+  celadon: 'white',
+  'ink-blue': 'dark',
+  'neutral-dark': 'dark',
+}
 
 /**
  * Every palette belongs to exactly one half. This fails to compile if a
- * seventh theme is added without deciding which ground it sits on — the
+ * new theme is added without deciding which ground it sits on — the
  * appearance switch would otherwise silently never resolve to it.
  */
 const _everyThemeHasAGround: ThemeMode extends LightThemeMode | DarkThemeMode ? true : never = true
@@ -37,6 +45,13 @@ void _everyThemeHasAGround
 
 export function isThemeMode(value: unknown): value is ThemeMode {
   return typeof value === 'string' && (THEME_MODES as readonly string[]).includes(value)
+}
+
+/** Resolves current and legacy persisted theme keys into the 2-theme system. */
+export function normalizeThemeMode(value: unknown): ThemeMode | null {
+  if (typeof value !== 'string') return null
+  if (isThemeMode(value)) return value
+  return LEGACY_THEME_MIGRATIONS[value] ?? null
 }
 
 export function isDarkTheme(theme: ThemeMode): boolean {
@@ -51,7 +66,7 @@ export function isDarkThemeMode(value: unknown): value is DarkThemeMode {
   return typeof value === 'string' && (DARK_THEME_MODES as readonly string[]).includes(value)
 }
 
-export type WebSearchMode = 'auto' | 'anthropic' | 'tavily' | 'brave' | 'disabled'
+export type WebSearchMode = 'auto' | 'anthropic' | 'tavily' | 'brave' | 'deepseek' | 'disabled'
 
 export type ChatSendBehavior = 'enter' | 'modifierEnter'
 
@@ -81,6 +96,7 @@ export type WebSearchSettings = {
   mode?: WebSearchMode
   tavilyApiKey?: string
   braveApiKey?: string
+  deepseekApiKey?: string
 }
 
 export type UpdateProxyMode = 'system' | 'manual'
@@ -136,6 +152,9 @@ export type DesktopTerminalStartupShell =
 export type DesktopTerminalSettings = {
   startupShell: DesktopTerminalStartupShell
   customShellPath: string
+  /** An installed font family name; empty keeps the built-in monospace stack. */
+  fontFamily: string
+  fontSize: number
 }
 
 export type ModelInfo = {
@@ -143,8 +162,15 @@ export type ModelInfo = {
   name: string
   description: string
   context: string
+  /** Highest window a user may set for this model; absent when no cap is known. */
+  maxContext?: string
   defaultReasoningEffort?: ReasoningEffortLevel
   supportedReasoningEfforts?: ReasoningEffortLevel[]
+}
+
+/** 缺省或 null 表示不限；配置上限时必须使用正安全整数。 */
+export function isMaxConcurrentSubagents(value: unknown): value is number | null {
+  return value === null || (typeof value === 'number' && Number.isSafeInteger(value) && value > 0)
 }
 
 export type UserSettings = {
@@ -152,8 +178,20 @@ export type UserSettings = {
   modelContext?: string
   effort?: EffortLevel
   alwaysThinkingEnabled?: boolean
+  /** Claude fast mode (persisted in ~/.claude/settings.json as fastMode; null clears it). */
+  fastMode?: boolean | null
   workflowKeywordTriggerEnabled?: boolean
+  /** Desktop composer next-prompt suggestions; absent means off (opt-in, costs tokens). */
+  nextPromptSuggestionsEnabled?: boolean
+  leanModeEnabled?: boolean
+  includeCyberRiskInstruction?: boolean
+  agentTeamsEnabled?: boolean
+  /** Automatically arm Agent Teams in new sessions; absent means off (opt-in). */
+  agentTeamsDefaultForNewSessions?: boolean
+  /** 同一会话的普通前台/后台 SubAgent 并发上限，缺省或 null 表示不限。 */
+  maxConcurrentSubagents?: number | null
   autoDreamEnabled?: boolean
+  autoQuestion?: import('../../../src/shared/autoQuestionSettings').AutoQuestionSettings
   skipAutoPermissionPrompt?: boolean
   permissionMode?: PermissionMode
   theme?: ThemeMode
@@ -161,6 +199,7 @@ export type UserSettings = {
   outputStyle?: string
   skipWebFetchPreflight?: boolean
   desktopNotificationsEnabled?: boolean
+  autoUpdateEnabled?: boolean
   webSearch?: WebSearchSettings
   updateProxy?: Partial<UpdateProxySettings>
   network?: {
@@ -169,7 +208,22 @@ export type UserSettings = {
   }
   language?: string
   desktopTerminal?: Partial<DesktopTerminalSettings>
+  /** Days to keep transcripts. 0 disables session persistence entirely. */
+  cleanupPeriodDays?: number
+  /** Max output tokens escalation mode; absent means 'auto' (follow GrowthBook). */
+  maxOutputTokensEscalationMode?: 'auto' | 'enabled' | 'disabled'
+  /** Non-persisted read hint naming General settings hydrated from cc-haha/settings.json fallback. */
+  ccHahaFallbackKeys?: Array<'effort' | 'language'>
   [key: string]: unknown
+}
+
+export type SessionCleanupResult = {
+  ok: true
+  days: number
+  dryRun: boolean
+  /** Transcript / tool-result files matched by the cleanup. */
+  files: number
+  errors: number
 }
 
 export type AppMode = 'default' | 'portable'

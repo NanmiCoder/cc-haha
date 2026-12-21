@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { RefreshCw } from 'lucide-react'
+import { CopyButton } from '@/components/ui/CopyButton'
 import { Badge } from '@/components/ui/Badge'
 import { useChatStore } from '../../stores/chatStore'
 import { useTabStore } from '../../stores/tabStore'
@@ -42,8 +43,12 @@ function formatRetrySeconds(ms: number): number {
   return Math.max(0, Math.ceil(ms / 1000))
 }
 
+const HUMAN_READABLE_RETRY_THRESHOLD_MS = 60_000
+const ESCALATED_RETRY_DELAY_MS = 30_000
+const ESCALATED_RETRY_ATTEMPT = 3
+
 function formatErrorType(errorType: string | undefined): string | null {
-  if (!errorType) return null
+  if (!errorType || errorType === 'unknown') return null
   return errorType
     .replace(/[_-]+/g, ' ')
     .replace(/\s+/g, ' ')
@@ -74,65 +79,122 @@ export function StreamingIndicator() {
 
   if (apiRetry) {
     const remainingMs = Math.max(0, apiRetry.retryDelayMs - (now - apiRetry.receivedAt))
-    const statusText = apiRetry.errorStatus !== null
+    const httpStatusText = apiRetry.errorStatus !== null
       ? t('chat.retry.httpStatus', { status: apiRetry.errorStatus })
-      : formatErrorType(apiRetry.errorType) ?? t('chat.retry.networkError')
-    const detailText = apiRetry.errorMessage?.trim()
+      : null
+    const statusText = apiRetry.errorType === 'rate_limit'
+      ? [t('chat.retry.rateLimit'), httpStatusText].filter(Boolean).join(' · ')
+      : httpStatusText ?? (apiRetry.errorType === 'connection_error'
+        ? t('chat.retry.networkError')
+        : formatErrorType(apiRetry.errorType)) ?? t('chat.retry.interrupted')
+    const detailText = apiRetry.errorMessage?.trim() || t('chat.retry.missingReason')
+    const diagnostics = [
+      `${t('chat.retry.session')}: ${activeTabId}`,
+      `${t('chat.retry.time')}: ${new Date(apiRetry.receivedAt).toISOString()}`,
+      t('chat.retry.attempt', { attempt: apiRetry.attempt, max: apiRetry.maxRetries }),
+      statusText,
+      apiRetry.errorType,
+      apiRetry.requestId ? `${t('chat.retry.requestId')}: ${apiRetry.requestId}` : null,
+      detailText,
+    ].filter(Boolean).join('\n')
+    const waitText = remainingMs <= 0
+      ? t('chat.retry.retrying')
+      : remainingMs >= HUMAN_READABLE_RETRY_THRESHOLD_MS
+        ? t('chat.retry.waitingLong', {
+            duration: formatDurationSeconds(remainingMs / 1000, t, 1),
+          })
+        : t('chat.retry.waiting', { seconds: formatRetrySeconds(remainingMs) })
+
+    const isEscalatedRetry =
+      apiRetry.errorType === 'rate_limit' ||
+      apiRetry.attempt >= ESCALATED_RETRY_ATTEMPT ||
+      apiRetry.retryDelayMs >= ESCALATED_RETRY_DELAY_MS
+
+    if (!isEscalatedRetry) {
+      // Early short transient retry: calm muted inline status instead of a loud
+      // warning banner, while keeping full diagnostics one click away.
+      return (
+        <div
+          data-testid="api-retry-indicator"
+          data-retry-tone="quiet"
+          role="status"
+          aria-live="polite"
+          className="mb-1 flex w-full flex-wrap items-center gap-x-2 gap-y-1 py-0.5 text-[13px] text-[var(--color-text-tertiary)]"
+        >
+          <span className="codex-shimmer-text font-medium">{t('chat.retry.title')}</span>
+          <span className="font-mono text-[11px] tabular-nums">
+            {t('chat.retry.attempt', { attempt: apiRetry.attempt, max: apiRetry.maxRetries })}
+          </span>
+          <span className="font-mono text-[11px] tabular-nums">{statusText}</span>
+          <span className="text-[12px] tabular-nums">{waitText}</span>
+          <details className="w-full min-w-0 text-xs">
+            <summary className="cursor-pointer rounded-[var(--radius-sm)] text-[var(--color-text-tertiary)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]">
+              {t('chat.retry.details')}
+            </summary>
+            <pre className="scrollbar-autohide mt-2 max-h-48 overflow-auto whitespace-pre-wrap break-words font-mono text-[11px] text-[var(--color-text-secondary)]">{diagnostics}</pre>
+            <p className="mt-2 text-[var(--color-text-tertiary)]">{t('chat.retry.historyHint')}</p>
+            <CopyButton
+              text={diagnostics}
+              label={t('chat.retry.copyDiagnostics')}
+              copiedLabel={t('common.copied')}
+              className="mt-2 rounded-[var(--radius-sm)] border border-[var(--color-border)] px-2 py-1 text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]"
+            />
+          </details>
+        </div>
+      )
+    }
 
     return (
       <div
         data-testid="api-retry-indicator"
+        data-retry-tone="escalated"
         role="status"
         aria-live="polite"
-        className="mb-2 flex w-full max-w-[min(720px,100%)] flex-wrap items-center gap-2 rounded-[var(--radius-md)] border border-[var(--color-warning)] bg-[var(--color-warning-container)] px-3 py-2 text-xs text-[var(--color-on-warning-container)] shadow-[var(--shadow-card)]"
+        className="mb-2 flex w-full flex-wrap items-center gap-2 rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-warning-container)] px-3 py-2 text-xs text-[var(--color-on-warning-container)]"
       >
-        <RefreshCw size={14} strokeWidth={2.2} className="shrink-0 animate-spin text-[var(--color-warning)]" aria-hidden="true" />
+        <RefreshCw size={14} strokeWidth={1.75} className="shrink-0 animate-spin" aria-hidden="true" />
         <span className="font-medium">{t('chat.retry.title')}</span>
-        {/*
-          Neutral rather than `tone="warning"`: these chips sit on the warning
-          container itself, so a warning-tinted chip would disappear into it,
-          and the warning accent as foreground on that fill measures 2.66:1 in
-          the light theme (see components/AGENTS.md §3.2).
-        */}
         <Badge mono pill={false} bordered className="leading-none">
           {t('chat.retry.attempt', { attempt: apiRetry.attempt, max: apiRetry.maxRetries })}
         </Badge>
         <Badge mono pill={false} bordered className="leading-none">
           {statusText}
         </Badge>
-        <span>
-          {remainingMs > 0
-            ? t('chat.retry.waiting', { seconds: formatRetrySeconds(remainingMs) })
-            : t('chat.retry.retrying')}
-        </span>
-        {detailText && (
-          <span className="min-w-0 max-w-full truncate opacity-80" title={detailText}>
-            {detailText}
-          </span>
-        )}
+        <span>{waitText}</span>
+        <details className="w-full min-w-0">
+          <summary className="cursor-pointer rounded-[var(--radius-sm)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]">
+            {t('chat.retry.details')}
+          </summary>
+          <pre className="scrollbar-autohide mt-2 max-h-48 overflow-auto whitespace-pre-wrap break-words font-mono text-[11px]">{diagnostics}</pre>
+          <p className="mt-2">{t('chat.retry.historyHint')}</p>
+          <CopyButton
+            text={diagnostics}
+            label={t('chat.retry.copyDiagnostics')}
+            copiedLabel={t('common.copied')}
+            className="mt-2 rounded-[var(--radius-sm)] border border-current px-2 py-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]"
+          />
+        </details>
       </div>
     )
   }
 
   if (streamingFallback) {
     // 预期内的降级等待（非错误）：非流式响应一次性返回，期间无增量输出。
-    // 用中性样式的轻提示 + 回合计时，与 api_retry 的警示横幅区分开。
     return (
       <div
         data-testid="streaming-fallback-indicator"
         role="status"
         aria-live="polite"
-        className="flex w-fit items-center gap-[9px] py-1 text-[13.5px] text-[var(--color-text-secondary)]"
+        className="flex min-h-6 w-fit max-w-full flex-wrap items-center gap-x-1.5 py-0.5 text-[13px] text-[var(--color-text-secondary)]"
       >
-        <RefreshCw size={13} strokeWidth={2.2} className="shrink-0 animate-spin text-[var(--color-text-secondary)]" aria-hidden="true" />
-        <span className="font-medium text-[var(--color-text-primary)]">
+        <span className="codex-shimmer-text font-medium">
           {t('chat.fallback.title')}
         </span>
-        <span className="text-[12.5px] text-[var(--color-text-tertiary)]">
+        <span className="text-xs text-[var(--color-text-tertiary)]">
           {t('chat.fallback.detail')}
         </span>
         {elapsedSeconds > 0 && (
-          <span className="text-[12.5px] text-[var(--color-text-tertiary)]">
+          <span className={STATUS_META_CLASS}>
             {formatDurationSeconds(elapsedSeconds, t)}
           </span>
         )}
@@ -147,20 +209,16 @@ export function StreamingIndicator() {
       data-testid="turn-status-indicator"
       role="status"
       aria-live="polite"
-      // Bare line, not a pill: it now sits at the end of the live turn rail, and
-      // the rail already says "still going". A bordered chip here would read as
-      // a second, competing status object next to the one that is lit.
-      className="flex w-fit items-center gap-[9px] py-1 text-[13.5px] text-[var(--color-text-secondary)]"
+      className="flex min-h-6 w-fit max-w-full items-center gap-1.5 py-0.5 text-[13px] text-[var(--color-text-tertiary)]"
     >
-      <span className="animate-pulse-dot text-[var(--color-brand)]" aria-hidden="true">✦</span>
-      <span className="font-medium text-[var(--color-text-primary)]">{verb}...</span>
+      <span className="codex-shimmer-text min-w-0 truncate font-medium">{verb}...</span>
       {elapsedSeconds > 0 && (
-        <span>{formatDurationSeconds(elapsedSeconds, t)}</span>
+        <span className={STATUS_META_CLASS}>{formatDurationSeconds(elapsedSeconds, t)}</span>
       )}
       {streamingTokens > 0 && (
         <>
-          <span aria-hidden="true">·</span>
-          <span className="font-mono text-[12.5px]">
+          <span aria-hidden="true" className="h-[3px] w-[3px] shrink-0 rounded-full bg-[var(--color-text-tertiary)]" />
+          <span className={STATUS_META_CLASS}>
             ↓ {t('common.tokens', { count: formatTokenCount(streamingTokens) })}
           </span>
         </>
@@ -168,3 +226,6 @@ export function StreamingIndicator() {
     </div>
   )
 }
+
+/** Elapsed time and token count: small, monospaced, steady-width digits. */
+const STATUS_META_CLASS = 'shrink-0 whitespace-nowrap font-mono text-[11px] tabular-nums text-[var(--color-text-tertiary)]'

@@ -328,46 +328,41 @@ export const SettingsSchema = lazySchema(() =>
         .int()
         .optional()
         .describe(
-          'Number of days to retain chat transcripts (default: 30). Setting to 0 disables session persistence entirely: no transcripts are written and existing transcripts are deleted at startup.',
+          'Number of days to retain chat transcripts (default: 365). Setting to 0 disables session persistence entirely: no transcripts are written and existing transcripts are deleted.',
         ),
       env: EnvironmentVariablesSchema()
         .optional()
         .describe('Environment variables to set for Claude Code sessions'),
-      // Attribution for commits and PRs
+      // Retired: commit/PR attribution is no longer injected. Kept as
+      // deprecated accept-and-ignore fields so existing settings files stay
+      // schema-valid — validateSettingsFileContent() parses with .strict(),
+      // and an unknown key there disables the settings edit guard entirely.
+      // See the BACKWARD COMPATIBILITY NOTICE above.
       attribution: z
         .object({
-          commit: z
-            .string()
-            .optional()
-            .describe(
-              'Attribution text for git commits, including any trailers. ' +
-                'Empty string hides attribution.',
-            ),
-          pr: z
-            .string()
-            .optional()
-            .describe(
-              'Attribution text for pull request descriptions. ' +
-                'Empty string hides attribution.',
-            ),
+          commit: z.string().optional(),
+          pr: z.string().optional(),
         })
         .optional()
-        .describe(
-          'Customize attribution text for commits and PRs. ' +
-            'Each field defaults to the standard Claude Code attribution if not set.',
-        ),
+        .describe('Deprecated: ignored. Commit and PR attribution is no longer added.'),
       includeCoAuthoredBy: z
         .boolean()
         .optional()
-        .describe(
-          'Deprecated: Use attribution instead. ' +
-            "Whether to include Claude's co-authored by attribution in commits and PRs (defaults to true)",
-        ),
+        .describe('Deprecated: ignored. Commit and PR attribution is no longer added.'),
       includeGitInstructions: z
         .boolean()
         .optional()
         .describe(
           "Include built-in commit and PR workflow instructions in Claude's system prompt (default: true)",
+        ),
+      includeCyberRiskInstruction: z
+        .boolean()
+        .optional()
+        // A malformed value here must not invalidate the whole settings file:
+        // parseSettingsFileUncached drops every setting when the schema throws.
+        .catch(undefined)
+        .describe(
+          'Include the Anthropic cyber-risk safety instruction and file-read malware reminder for third-party providers (default: true). Claude official OAuth accounts keep them unless overridden by CLAUDE_CODE_DISABLE_CYBER_RISK_INSTRUCTION.',
         ),
       permissions: PermissionsSchema()
         .optional()
@@ -476,12 +471,48 @@ export const SettingsSchema = lazySchema(() =>
           'Explicitly enable dynamic workflows. Only consulted when they are not ' +
             'disabled; `disableWorkflows` and CLAUDE_CODE_DISABLE_WORKFLOWS win.',
         ),
+      maxConcurrentSubagents: z
+        .number()
+        .int()
+        .positive()
+        .max(Number.MAX_SAFE_INTEGER)
+        .nullable()
+        .optional()
+        .describe('Maximum concurrent ordinary subagents in one CLI process. Missing or null means unlimited.'),
+      leanModeEnabled: z
+        .boolean()
+        .optional()
+        .describe('Show the Standard / Lean selector for new desktop chats. Default: false. Existing sessions keep their profile.'),
+      agentTeamsEnabled: z
+        .boolean()
+        .optional()
+        .describe('Enable Agent Teams for new cc-haha managed sessions. Overrides the legacy team environment setting.'),
+      agentTeamsDefaultForNewSessions: z
+        .boolean()
+        .optional()
+        .describe('Desktop: automatically arm Agent Teams in new sessions. Default: false.'),
       workflowKeywordTriggerEnabled: z
         .boolean()
         .optional()
         .describe(
           'Enable the "ultracode" keyword trigger: including the keyword in a prompt ' +
             'opts that turn into the Workflow tool. Set to false to disable the trigger. Default: true.',
+        ),
+      nextPromptSuggestionsEnabled: z
+        .boolean()
+        .optional()
+        .describe(
+          'Desktop: show a predicted next prompt in the empty composer after each reply ' +
+            '(one extra model request per turn). Default: false.',
+        ),
+      maxOutputTokensEscalationMode: z
+        .enum(['auto', 'enabled', 'disabled'])
+        .optional()
+        .describe(
+          'Controls the native output budget cap (up to 8k) and model-bounded retry (up to 64k). ' +
+            'auto = follow GrowthBook remote flag (tengu_otk_slot_v1). ' +
+            'enabled = opt in on supported routes, preserving explicit budgets. ' +
+            'disabled = use model defaults. Continuation recovery remains available in all modes.',
         ),
       workflowSizeGuideline: z
         .enum(['unrestricted', 'small', 'medium', 'large'])
@@ -696,15 +727,19 @@ export const SettingsSchema = lazySchema(() =>
       webSearch: z
         .object({
           mode: z
-            .enum(['auto', 'anthropic', 'tavily', 'brave', 'disabled'])
+            .enum(['auto', 'anthropic', 'tavily', 'brave', 'deepseek', 'disabled'])
             .optional()
             .describe(
-              'WebSearch backend selection. auto uses native Claude web search for Claude model names, then Tavily, then Brave.',
+              'WebSearch backend selection. auto uses supported native search (Claude or official DeepSeek Anthropic endpoint), then Tavily, Brave, DeepSeek.',
             ),
           tavilyApiKey: z
             .string()
             .optional()
             .describe('Tavily API key for WebSearch fallback'),
+          deepseekApiKey: z
+            .string()
+            .optional()
+            .describe('DeepSeek API key for the standalone Search API'),
           braveApiKey: z
             .string()
             .optional()
@@ -813,6 +848,8 @@ export const SettingsSchema = lazySchema(() =>
               // Any non-empty string, matching the Markdown `model` frontmatter
               // parser — third-party model IDs are not aliases.
               model: z.string().trim().min(1).optional().catch(undefined),
+              // Saved cc-haha provider id that serves `model` for this agent.
+              provider: z.string().trim().min(1).optional().catch(undefined),
               // Agent-level effort takes the full level set, unlike the
               // session-level `effortLevel` above. Levels are inlined rather
               // than imported from utils/effort.js: that module reads settings,
@@ -837,7 +874,7 @@ export const SettingsSchema = lazySchema(() =>
         // parseSettingsFileUncached drops every setting when the schema throws.
         .catch(undefined)
         .describe(
-          'Per-agent model/effort overrides for built-in agents. Keys are the ' +
+          'Per-agent model/provider/effort overrides for built-in agents. Keys are the ' +
             'agentType as spawned (e.g. "Explore"), case-sensitive. Other ' +
             'built-in fields stay read-only.',
         ),

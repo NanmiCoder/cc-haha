@@ -9,17 +9,27 @@ order: 3
 
 A subagent is a copy of Claude sent off with one clearly scoped job. It works in its own context and reports back only the conclusion.
 
-The point is that your main conversation doesn't get flooded. Ask "find every call site of `validateUser` in this repo" and, if the main agent searches itself, dozens of files end up in the context window. Delegate it and all that comes back is the list.
+A subagent can keep an independent investigation's intermediate work in its own context, then return conclusions and evidence to the main conversation. Investigating a module's authentication flow can be delegated; finding call sites of `validateUser` usually takes one targeted search and does not need a subagent.
 
 ## When to delegate
 
-- **Questions that require reading a lot of files** — finding usages, untangling dependencies, counting where a pattern occurs.
-- **Independent work that can run in parallel** — frontend, backend, and tests at the same time.
-- **The same thing from several angles** — several agents each reviewing the same code.
+- **An investigation that can stand on its own** — it requires multiple files and has a clear question, scope, and expected evidence.
+- **Independent work that can run in parallel** — such as separate frontend and backend investigations. For edits, assign file ownership and let the main agent integrate and verify the result.
+- **An independent review with a specific focus** — such as separate checks of permission boundaries and session recovery, instead of repeating an entire review without a distinct purpose.
 
-Conversely: if you already know the file and the line, just say so. No need for the detour.
+Delegation also costs startup time, context transfer, and integration. The main agent should usually handle simple searches, small edits with a known location, or short tasks whose result is needed before anything else can proceed.
 
 Delegated agents appear under **SubAgents** in the Activity panel with their tool activity streaming live. Open one to read its full transcript and final result. Background agents work the same way — you don't have to wait for them to finish to see what they're doing.
+
+## Pause a team and change member models
+
+For desktop Agent Teams started through human approval, the team workbench can pause work and change member runtimes while keeping the original team, member conversations, tasks and message history.
+
+1. Click **Pause team and main task** and wait for **Team paused**. If stopping partially fails, follow the displayed error and pause again to confirm every member has stopped.
+2. Click **Edit member models** to choose each member's provider, model and reasoning effort, or select several members to edit together. Saving keeps the team paused and starts no CLI or model request. Change the main conversation's model separately.
+3. Click **Resume team** to resume the displayed number of members with unfinished, dependency-ready tasks. Members waiting on dependencies continue when those tasks become ready. Completed members and members with no remaining work are not rerun. A count of zero still lets the main conversation resume collecting reports. Partial failures show their causes and can be retried.
+
+After an application restart, the original team stays paused until a new action. New messages to the main conversation or a member retain their existing coordination behavior. Use **Resume team** when you want all eligible members to resume reliably.
 
 ## Built-in agents
 
@@ -38,7 +48,7 @@ You can name one directly ("use Explore to find…") or let Claude decide who to
 
 ## Seeing what's installed
 
-![Settings → Agents: the agent browser grouped by source](../../images/app/en/settings-agents.webp)
+![Settings → Agents: the agent browser grouped by source (Chinese interface)](../../images/app/en/settings-agents.webp)
 
 Open **Settings → Agents**. Three cards at the top show total agents, how many are active, and how many sources are in play. Below that, agents are grouped by source in a fixed order:
 
@@ -76,7 +86,7 @@ If you create a user agent with the same name (a hand-written file with `name: E
 
 ## Writing your own
 
-![The Create Agent dialog: scope, model, effort, tools, system prompt](../../images/app/en/agent-create.webp)
+![The Create Agent dialog: scope, model, effort, tools, system prompt (Chinese interface)](../../images/app/en/agent-create.webp)
 
 Click **Create Agent** in the top right. The fields:
 

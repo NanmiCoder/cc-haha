@@ -1,11 +1,15 @@
+import { isLeanCompatibleSkill } from '../../utils/agentProfile.js'
 /**
  * Skills REST API
  *
  * GET /api/skills              — List all installed skills (metadata only)
  * GET /api/skills/detail       — Full skill data (tree + files)
  *       ?source=user&name=xxx
+ * GET /api/skills/commands     — Draft slash commands (?cwd=&agentProfile=lean)
+ * GET /api/skills/mentions     — Composer @ candidates (?cwd=&providerId=)
  */
 
+import * as os from 'os'
 import * as path from 'path'
 import * as fs from 'fs/promises'
 import { parseFrontmatter } from '../../utils/frontmatterParser.js'
@@ -17,12 +21,21 @@ import {
   type SkillRoot,
   type SkillRootFlavor,
 } from '../../skills/skillRoots.js'
+import { walkProjectDirsUpToHome } from '../../utils/markdownConfigLoader.js'
 import { clearInstalledPluginsCache } from '../../utils/plugins/installedPluginsManager.js'
-import { clearPluginCache, loadAllPlugins, loadAllPluginsCacheOnly } from '../../utils/plugins/pluginLoader.js'
-import { getSkillDirCommands } from '../../skills/loadSkillsDir.js'
+import {
+  isWithinPluginRoot,
+  loadPluginCommandsFromEnabledPlugins,
+} from '../../utils/plugins/loadPluginCommands.js'
+import { loadActivePluginsForProject } from '../../utils/plugins/pluginLoader.js'
+import { clearSkillCaches, getSkillDirCommands } from '../../skills/loadSkillsDir.js'
 import { resetSettingsCache } from '../../utils/settings/settingsCache.js'
 import type { LoadedPlugin } from '../../types/plugin.js'
 import { ApiError, errorResponse } from '../middleware/errorHandler.js'
+import {
+  ANTIGRAVITY_PROVIDER_ID,
+  getAntigravityDiscoveredCommands,
+} from '../services/antigravityAcp.js'
 import { readMarketMeta } from '../services/market/marketService.js'
 
 // ─── Types ───────────────────────────────────────────────────────────────────
@@ -37,7 +50,10 @@ type SkillMeta = {
    * cross-client `.agents/skills`. Absent for plugin skills.
    */
   rootFlavor?: SkillRootFlavor
+  context?: string
   userInvocable: boolean
+  /** Whether a lean session can run it (`isLeanCompatibleSkill`): a skill that forks a subagent cannot. */
+  leanCompatible?: boolean
   version?: string
   contentLength: number
   hasDirectory: boolean
@@ -118,13 +134,16 @@ async function loadSkillMeta(
         ?.trim() ||
       'No description'
 
+    const context = typeof frontmatter.context === 'string' ? frontmatter.context : undefined
     return {
       name: skillName,
       displayName: (frontmatter.name as string) || undefined,
       description,
       source,
       rootFlavor,
+      context,
       userInvocable: frontmatter['user-invocable'] !== false,
+      leanCompatible: isLeanCompatibleSkill({ type: 'prompt', context, source }),
       version: frontmatter.version != null ? String(frontmatter.version) : undefined,
       contentLength: raw.length,
       hasDirectory: true,
@@ -297,54 +316,114 @@ export type SkillSlashCommand = {
   name: string
   description: string
   argumentHint?: string
-  kind: 'command' | 'skill'
+  kind?: 'command' | 'skill'
   source?: SkillSource
+  leanCompatible?: boolean
 }
 
-async function collectLegacySlashCommands(cwd: string): Promise<SkillSlashCommand[]> {
+function resetExternalSkillAndPluginCaches(): void {
+  resetSettingsCache()
+  clearInstalledPluginsCache()
+  clearSkillCaches()
+}
+
+async function loadEnabledPluginsForCwd(cwd: string): Promise<LoadedPlugin[]> {
+  try {
+    return (await loadActivePluginsForProject(cwd)).enabled
+  } catch {
+    return []
+  }
+}
+
+async function collectLegacySlashCommands(
+  cwd: string,
+  lean = false,
+): Promise<Array<{ command: SkillSlashCommand; leanCompatible: boolean }>> {
   const commands = await getSkillDirCommands(cwd)
   return commands
     .filter((command) =>
+      (!lean || isLeanCompatibleSkill(command)) &&
       command.type === 'prompt' &&
       command.loadedFrom === 'commands_DEPRECATED' &&
       command.userInvocable !== false &&
       !command.isHidden)
-    .map((command) => ({
-      name: command.name,
-      description: command.description || '',
-      ...(command.argumentHint ? { argumentHint: command.argumentHint } : {}),
-      kind: 'command' as const,
-    }))
+    .map((command) => {
+      const leanCompatible = isLeanCompatibleSkill(command)
+      const argumentHint =
+        typeof command.argumentHint === 'string' && command.argumentHint.trim()
+          ? command.argumentHint.trim()
+          : undefined
+      return {
+        command: {
+          name: command.name,
+          description: command.description || '',
+          ...(argumentHint ? { argumentHint } : {}),
+          kind: 'command' as const,
+          ...(!lean && !leanCompatible ? { leanCompatible: false } : {}),
+        },
+        leanCompatible,
+      }
+    })
+}
+
+async function collectPluginSlashCommands(
+  enabledPlugins: LoadedPlugin[],
+  lean = false,
+): Promise<Array<{ command: SkillSlashCommand; leanCompatible: boolean }>> {
+  if (enabledPlugins.length === 0) return []
+  const commands = await loadPluginCommandsFromEnabledPlugins(enabledPlugins)
+  return commands
+    .filter(
+      (command) =>
+        (!lean || isLeanCompatibleSkill(command)) &&
+        command.type === 'prompt' &&
+        command.userInvocable !== false &&
+        !command.isHidden &&
+        command.isEnabled?.() !== false,
+    )
+    .map((command) => {
+      const leanCompatible = isLeanCompatibleSkill(command)
+      const argumentHint =
+        typeof command.argumentHint === 'string' && command.argumentHint.trim()
+          ? command.argumentHint.trim()
+          : undefined
+      return {
+        command: {
+          name: command.name,
+          description: command.description || '',
+          ...(argumentHint ? { argumentHint } : {}),
+          kind: command.loadedFrom === 'plugin' ? ('skill' as const) : ('command' as const),
+          source: 'plugin' as const,
+          ...(!lean && !leanCompatible ? { leanCompatible: false } : {}),
+        },
+        leanCompatible,
+      }
+    })
 }
 
 function buildPluginSkillName(pluginName: string, skillDir: string): string {
   return `${pluginName}:${path.basename(skillDir)}`
 }
 
-async function collectPluginSkillDirectories(): Promise<Map<string, PluginSkillLocation>> {
+async function collectPluginSkillDirectories(
+  cwd?: string,
+  preloadedPlugins?: LoadedPlugin[],
+): Promise<Map<string, PluginSkillLocation>> {
   const locations = new Map<string, PluginSkillLocation>()
 
   let enabledPlugins: LoadedPlugin[]
-  try {
-    resetSettingsCache()
-    clearInstalledPluginsCache()
-    clearPluginCache('skills-api-external-plugin-state')
-
-    const result = await loadAllPluginsCacheOnly()
-    if (result.errors.some((error) => error.type === 'plugin-cache-miss')) {
-      enabledPlugins = (await loadAllPlugins()).enabled
-    } else {
-      enabledPlugins = result.enabled
-    }
-  } catch {
-    return locations
+  if (preloadedPlugins) {
+    enabledPlugins = preloadedPlugins
+  } else {
+    resetExternalSkillAndPluginCaches()
+    enabledPlugins = await loadEnabledPluginsForCwd(cwd ?? getCwd())
   }
 
   for (const plugin of enabledPlugins) {
     const candidateRoots = [plugin.skillsPath, ...(plugin.skillsPaths ?? [])]
 
     for (const root of candidateRoots) {
-      if (!root) continue
+      if (!root || !isWithinPluginRoot(plugin.path, root)) continue
 
       const directSkillFile = path.join(root, 'SKILL.md')
       try {
@@ -390,8 +469,11 @@ async function collectPluginSkillDirectories(): Promise<Map<string, PluginSkillL
   return locations
 }
 
-async function collectPluginSkills(): Promise<SkillMeta[]> {
-  const locations = await collectPluginSkillDirectories()
+async function collectPluginSkills(
+  cwd?: string,
+  preloadedPlugins?: LoadedPlugin[],
+): Promise<SkillMeta[]> {
+  const locations = await collectPluginSkillDirectories(cwd, preloadedPlugins)
   const skills: SkillMeta[] = []
 
   for (const [name, location] of locations) {
@@ -409,11 +491,20 @@ async function collectPluginSkills(): Promise<SkillMeta[]> {
   return skills
 }
 
-async function collectAllSkills(cwd?: string): Promise<SkillMeta[]> {
+async function collectAllSkills(
+  cwd?: string,
+  options?: { preloadedPlugins?: LoadedPlugin[]; skipCacheReset?: boolean },
+): Promise<SkillMeta[]> {
+  const resolvedCwd = cwd ?? getCwd()
+  if (!options?.skipCacheReset) {
+    resetExternalSkillAndPluginCaches()
+  }
+  const enabledPlugins =
+    options?.preloadedPlugins ?? (await loadEnabledPluginsForCwd(resolvedCwd))
   const [userSkills, projectSkills, pluginSkills] = await Promise.all([
     collectSkillsFromRoots(getUserSkillRoots(), 'user'),
-    collectSkillsFromRoots(getProjectSkillRoots(cwd ?? getCwd()), 'project'),
-    collectPluginSkills(),
+    collectSkillsFromRoots(getProjectSkillRoots(resolvedCwd), 'project'),
+    collectPluginSkills(resolvedCwd, enabledPlugins),
   ])
 
   const skills = [...userSkills, ...projectSkills, ...pluginSkills]
@@ -426,18 +517,99 @@ export async function collectUserSkillNames(): Promise<Set<string>> {
   return new Set(skills.map((skill) => skill.name))
 }
 
-export async function listSkillSlashCommands(cwd?: string): Promise<SkillSlashCommand[]> {
+/**
+ * Built-ins and bundled skills, shaped like the slash-command list.
+ *
+ * These exist only inside the binary, so no amount of directory scanning finds
+ * them. Loaded on first use rather than at module scope: pulling in the command
+ * graph costs a few hundred milliseconds, and a server that never serves a
+ * slash-command request should not pay it.
+ */
+async function collectCompiledInSlashCommands(
+  lean: boolean,
+): Promise<Array<{ command: SkillSlashCommand; leanCompatible: boolean }>> {
+  try {
+    const [{ getCompiledInCommands }, { supportsHeadlessSlashCommand }] =
+      await Promise.all([
+        import('../../commands.js'),
+        import('../../commands/headless.js'),
+      ])
+    return getCompiledInCommands()
+      .filter(
+        command =>
+          command.userInvocable !== false &&
+          // The session this list stands in for runs the CLI headlessly, so a
+          // command it could not execute must not be offered.
+          supportsHeadlessSlashCommand(command) &&
+          // The desktop runs whatever a lean list offers. This process cannot
+          // apply the runtime's local-command table to another session's
+          // profile, so lean keeps compatible skills only; the desktop offers
+          // the local built-ins lean keeps from its mirror of that table.
+          (!lean || isLeanCompatibleSkill(command)),
+      )
+      .map(command => {
+        const leanCompatible = isLeanCompatibleSkill(command)
+        const argumentHint =
+          typeof command.argumentHint === 'string' && command.argumentHint.trim()
+            ? command.argumentHint.trim()
+            : undefined
+        return {
+          command: {
+            name: command.name,
+            description: command.description || '',
+            ...(argumentHint ? { argumentHint } : {}),
+            ...(!lean && !leanCompatible ? { leanCompatible: false } : {}),
+          },
+          leanCompatible,
+        }
+      })
+  } catch (error) {
+    // A fallback that throws would blank the whole slash menu, so degrade to
+    // disk-only skills — the behaviour this function was added to improve on.
+    // It must be loud, though: the failure mode is a menu that is quietly
+    // missing entries, which reads as "that command does not exist".
+    console.warn(
+      `[skills] built-in slash commands unavailable, listing disk skills only: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    )
+    return []
+  }
+}
+
+export async function listSkillSlashCommands(
+  cwd?: string,
+  options: {
+    /**
+     * Include the commands compiled into the binary. Only correct while no CLI
+     * has spoken for the session: this process evaluates each command's
+     * availability against its own state, which is close to the CLI's but not
+     * identical, so once the real list arrives it must win outright rather than
+     * be topped up with guesses.
+     */
+    includeCompiledIn?: boolean
+    agentProfile?: 'lean'
+  } = {},
+): Promise<SkillSlashCommand[]> {
   const requestedCwd = cwd || getCwd()
-  const [skills, legacyCommands] = await Promise.all([
-    collectAllSkills(requestedCwd),
-    collectLegacySlashCommands(requestedCwd),
+  const lean = options.agentProfile === 'lean'
+  resetExternalSkillAndPluginCaches()
+  const enabledPlugins = await loadEnabledPluginsForCwd(requestedCwd)
+
+  const [skills, pluginCommands, legacyCommands, compiledInCommands] = await Promise.all([
+    collectAllSkills(requestedCwd, { preloadedPlugins: enabledPlugins, skipCacheReset: true }),
+    collectPluginSlashCommands(enabledPlugins, lean),
+    collectLegacySlashCommands(requestedCwd, lean),
+    options.includeCompiledIn === false
+      ? Promise.resolve([])
+      : collectCompiledInSlashCommands(lean),
   ])
 
   // Same precedence the CLI loader applies, so the composer menu and the
   // command it runs always come from one file. See outranksClaimedSkill.
   const byName = new Map<
     string,
-    { command: SkillSlashCommand; flavor: SkillRootFlavor | undefined }
+    { command: SkillSlashCommand; flavor: SkillRootFlavor | undefined; leanCompatible?: boolean }
   >()
 
   for (const skill of skills) {
@@ -449,26 +621,198 @@ export async function listSkillSlashCommands(cwd?: string): Promise<SkillSlashCo
     ) {
       continue
     }
+    const leanCompatible = isLeanCompatibleSkill({
+      type: 'prompt',
+      context: skill.context,
+      source: skill.source,
+    })
     byName.set(skill.name, {
       command: {
         name: skill.name,
         description: skill.description || '',
         kind: 'skill',
         source: skill.source,
+        ...(!lean && !leanCompatible ? { leanCompatible: false } : {}),
       },
       flavor: skill.rootFlavor,
+      leanCompatible,
     })
   }
 
-  for (const command of legacyCommands) {
-    if (!byName.has(command.name)) {
-      byName.set(command.name, { command, flavor: undefined })
+  for (const entry of legacyCommands) {
+    if (!byName.has(entry.command.name)) {
+      byName.set(entry.command.name, {
+        command: entry.command,
+        flavor: undefined,
+        leanCompatible: entry.leanCompatible,
+      })
+    }
+  }
+
+  for (const entry of pluginCommands) {
+    if (!byName.has(entry.command.name)) {
+      byName.set(entry.command.name, {
+        command: entry.command,
+        flavor: undefined,
+        leanCompatible: entry.leanCompatible,
+      })
+    }
+  }
+
+  // Last, and only to fill gaps: a same-named skill on disk is what the CLI
+  // would actually run, so it keeps the entry.
+  for (const entry of compiledInCommands) {
+    if (!byName.has(entry.command.name)) {
+      byName.set(entry.command.name, {
+        command: entry.command,
+        flavor: undefined,
+        leanCompatible: entry.leanCompatible,
+      })
     }
   }
 
   return [...byName.values()]
+    .filter(claim => !lean || claim.leanCompatible !== false)
     .map(claim => claim.command)
     .sort((a, b) => a.name.localeCompare(b.name))
+}
+
+const ANTIGRAVITY_BUILTIN_COMMAND_NAMES = new Set([
+  'swarm',
+  'plan',
+  'boost',
+  'teamwork',
+  'goal',
+  'grill-me',
+  'compact',
+  'browser',
+  'schedule',
+  'learn',
+  'model',
+  'config',
+  'settings',
+  'clear',
+])
+
+const ANTIGRAVITY_PROJECT_SKILL_SUBDIRS = [
+  ['.agents', 'skills'],
+  ['.agent', 'skills'],
+  ['_agents', 'skills'],
+  ['_agent', 'skills'],
+] as const
+
+async function readAntigravitySkillEntry(
+  skillDir: string,
+  fallbackName: string,
+  source: 'user' | 'project',
+): Promise<SkillSlashCommand | null> {
+  let raw: string
+  let skillFile = path.join(skillDir, 'SKILL.md')
+  try {
+    raw = await fs.readFile(skillFile, 'utf-8')
+  } catch {
+    skillFile = path.join(skillDir, 'skill.md')
+    try {
+      raw = await fs.readFile(skillFile, 'utf-8')
+    } catch {
+      return null
+    }
+  }
+
+  const { frontmatter, body } = normalizeFrontmatter(raw, skillFile)
+  if (frontmatter['user-invocable'] === false || frontmatter['disable-slash-command'] === true) {
+    return null
+  }
+
+  const rawName = typeof frontmatter.name === 'string' ? frontmatter.name.trim() : ''
+  const name = rawName || fallbackName
+  if (!name) return null
+
+  const rawDescription = typeof frontmatter.description === 'string' ? frontmatter.description.trim() : ''
+  const description =
+    rawDescription ||
+    body
+      .split('\n')
+      .find((line) => line.trim().length > 0)
+      ?.trim() ||
+    ''
+
+  return {
+    name,
+    description,
+    kind: 'skill',
+    source,
+  }
+}
+
+/**
+ * Discover Antigravity skills from AGY's own project and user customization roots
+ * (plus any global/builtin skills captured during `discoverAntigravity`), without
+ * pulling in Claude-only `.claude/skills`, plugins, or compiled-in Claude commands.
+ */
+function resolveAntigravityHomeDir(): string {
+  const fromEnv =
+    process.platform === 'win32' ? process.env.USERPROFILE : process.env.HOME
+  const home = fromEnv !== undefined && fromEnv !== '' ? fromEnv : os.homedir()
+  return path.resolve(home).normalize('NFC')
+}
+
+export async function listAntigravitySkillSlashCommands(
+  cwd?: string,
+): Promise<SkillSlashCommand[]> {
+  const requestedCwd = cwd || getCwd()
+  const homeDir = resolveAntigravityHomeDir()
+
+  const roots: Array<{ path: string; source: 'project' | 'user' }> = []
+  for (const dir of walkProjectDirsUpToHome(requestedCwd)) {
+    for (const parts of ANTIGRAVITY_PROJECT_SKILL_SUBDIRS) {
+      roots.push({ path: path.join(dir, ...parts), source: 'project' })
+    }
+  }
+  roots.push(
+    { path: path.join(homeDir, '.gemini', 'antigravity-cli', 'skills'), source: 'user' },
+    { path: path.join(homeDir, '.gemini', 'config', 'skills'), source: 'user' },
+    { path: path.join(homeDir, '.agents', 'skills'), source: 'user' },
+  )
+
+  const byLowerName = new Map<string, SkillSlashCommand>()
+  for (const root of roots) {
+    let entries: import('fs').Dirent[]
+    try {
+      entries = await fs.readdir(root.path, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name))
+    for (const entry of entries) {
+      if ((!entry.isDirectory() && !entry.isSymbolicLink()) || entry.name.startsWith('.')) {
+        continue
+      }
+      const skill = await readAntigravitySkillEntry(
+        path.join(root.path, entry.name),
+        entry.name,
+        root.source,
+      )
+      if (!skill) continue
+      const key = skill.name.toLowerCase()
+      if (ANTIGRAVITY_BUILTIN_COMMAND_NAMES.has(key) || byLowerName.has(key)) continue
+      byLowerName.set(key, skill)
+    }
+  }
+
+  for (const command of getAntigravityDiscoveredCommands()) {
+    const key = command.name.toLowerCase()
+    if (ANTIGRAVITY_BUILTIN_COMMAND_NAMES.has(key) || byLowerName.has(key)) continue
+    byLowerName.set(key, {
+      name: command.name,
+      description: command.description || '',
+      ...(command.argumentHint ? { argumentHint: command.argumentHint } : {}),
+      kind: 'skill',
+      source: 'user',
+    })
+  }
+
+  return [...byLowerName.values()].sort((a, b) => a.name.localeCompare(b.name))
 }
 
 // ─── Router ──────────────────────────────────────────────────────────────────
@@ -479,15 +823,44 @@ export async function handleSkillsApi(
   segments: string[],
 ): Promise<Response> {
   try {
+    const sub = segments[2]
+
+    if (req.method === 'POST' && sub === 'upload') {
+      return await uploadSkill(req)
+    }
+
+    if (req.method === 'DELETE' && sub && segments.length === 3) {
+      return await deleteUserSkill(decodeURIComponent(sub))
+    }
+
     if (req.method !== 'GET') {
       throw new ApiError(405, `Method ${req.method} not allowed`, 'METHOD_NOT_ALLOWED')
     }
 
-    const sub = segments[2]
-
     switch (sub) {
       case undefined:
         return await listSkills(url)
+      case 'commands': {
+        const cwd = getRequestedCwd(url)
+        if (!path.isAbsolute(cwd) || cwd.includes('\0')) throw ApiError.badRequest('cwd must be an absolute directory path')
+        const directory = await fs.stat(cwd).catch(() => null)
+        if (!directory?.isDirectory()) throw ApiError.badRequest('cwd must be an existing directory')
+        if (url.searchParams.get('providerId') === ANTIGRAVITY_PROVIDER_ID) {
+          return Response.json({ commands: await listAntigravitySkillSlashCommands(cwd) })
+        }
+        const lean = url.searchParams.get('agentProfile') === 'lean'
+        return Response.json({ commands: await listSkillSlashCommands(cwd, {
+          includeCompiledIn: !lean,
+          agentProfile: lean ? 'lean' : undefined,
+        }) })
+      }
+      case 'mentions': {
+        const { listCapabilityMentions } = await import('../services/capabilityMentionService.js')
+        return Response.json(await listCapabilityMentions(url.searchParams.get('cwd') || getCwd(), {
+          providerId: url.searchParams.get('providerId') || undefined,
+          agentProfile: url.searchParams.get('agentProfile') === 'lean' ? 'lean' : undefined,
+        }))
+      }
       case 'detail':
         return await getSkillDetail(url)
       default:
@@ -525,7 +898,7 @@ async function getSkillDetail(url: URL): Promise<Response> {
 
   const cwd = getRequestedCwd(url)
   const pluginLocations =
-    source === 'plugin' ? await collectPluginSkillDirectories() : null
+    source === 'plugin' ? await collectPluginSkillDirectories(cwd) : null
 
   const pluginLocation = pluginLocations?.get(name)
   const resolved =
@@ -560,4 +933,174 @@ async function getSkillDetail(url: URL): Promise<Response> {
   return Response.json({
     detail: { meta, tree, files, skillRoot: skillDir, marketMeta },
   })
+}
+
+const MAX_UPLOAD_FILES = 200
+const MAX_UPLOAD_FILE_BYTES = 5 * 1024 * 1024 // 5 MB
+const MAX_UPLOAD_TOTAL_BYTES = 20 * 1024 * 1024 // 20 MB
+const VALID_SKILL_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
+
+function getClaudeSkillsRoot(): string {
+  const configDir = process.env.CLAUDE_CONFIG_DIR?.trim() || path.join(os.homedir(), '.claude')
+  return path.join(configDir, 'skills')
+}
+
+function normalizeUploadRelativePath(rawPath: string): string | null {
+  if (!rawPath || typeof rawPath !== 'string' || rawPath.includes('\0')) return null
+  const slashNormalized = rawPath.replace(/\\/g, '/').replace(/^\/+/, '')
+  if (!slashNormalized || slashNormalized.endsWith('/')) return null
+  const segments = slashNormalized.split('/')
+  for (const seg of segments) {
+    if (!seg || seg === '.' || seg === '..' || /[\u0000-\u001f\u007f]/.test(seg)) {
+      return null
+    }
+  }
+  return segments.join('/')
+}
+
+async function uploadSkill(req: Request): Promise<Response> {
+  let body: unknown
+  try {
+    body = await req.json()
+  } catch {
+    throw ApiError.badRequest('Invalid JSON body')
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    throw ApiError.badRequest('JSON object body required')
+  }
+  const payload = body as Record<string, unknown>
+  const name = typeof payload.name === 'string' ? payload.name.trim() : ''
+  if (!name || !VALID_SKILL_NAME_RE.test(name) || name === '.' || name === '..') {
+    throw ApiError.badRequest('Invalid skill name. Use letters, digits, ".", "_" or "-".')
+  }
+  const conflictStrategy = payload.conflictStrategy === 'overwrite' ? 'overwrite' : 'skip'
+  const rawFiles = payload.files
+  if (!Array.isArray(rawFiles) || rawFiles.length === 0) {
+    throw ApiError.badRequest('files array must contain at least SKILL.md')
+  }
+  if (rawFiles.length > MAX_UPLOAD_FILES) {
+    throw ApiError.badRequest(`Too many files in skill (max ${MAX_UPLOAD_FILES})`)
+  }
+
+  const decodedFiles: Array<{ relPath: string; buffer: Buffer; executable: boolean }> = []
+  const seenPaths = new Set<string>()
+  let totalBytes = 0
+  let hasEntrySkillMd = false
+
+  for (const item of rawFiles) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw ApiError.badRequest('Each file entry must be an object')
+    }
+    const rec = item as Record<string, unknown>
+    const relPath = normalizeUploadRelativePath(String(rec.path ?? ''))
+    if (!relPath) {
+      throw ApiError.badRequest(`Invalid relative file path: ${String(rec.path ?? '')}`)
+    }
+    if (seenPaths.has(relPath)) {
+      throw ApiError.badRequest(`Duplicate file path: ${relPath}`)
+    }
+    seenPaths.add(relPath)
+
+    if (typeof rec.contentBase64 !== 'string') {
+      throw ApiError.badRequest(`Missing contentBase64 for ${relPath}`)
+    }
+    const buffer = Buffer.from(rec.contentBase64, 'base64')
+    if (buffer.byteLength > MAX_UPLOAD_FILE_BYTES) {
+      throw ApiError.badRequest(`File ${relPath} exceeds ${MAX_UPLOAD_FILE_BYTES} bytes limit`)
+    }
+    totalBytes += buffer.byteLength
+    if (totalBytes > MAX_UPLOAD_TOTAL_BYTES) {
+      throw ApiError.badRequest(`Skill upload exceeds ${MAX_UPLOAD_TOTAL_BYTES} bytes total limit`)
+    }
+    if (relPath === 'SKILL.md' || relPath === 'skill.md') {
+      hasEntrySkillMd = true
+    }
+    // Normalize lowercase top-level `skill.md` (common on case-insensitive macOS/Windows)
+    // to canonical uppercase `SKILL.md` so case-sensitive Linux servers always load it.
+    const normalizedRelPath = relPath === 'skill.md' ? 'SKILL.md' : relPath
+    if (decodedFiles.some((f) => f.relPath === normalizedRelPath)) {
+      continue
+    }
+    decodedFiles.push({
+      relPath: normalizedRelPath,
+      buffer,
+      executable: rec.executable === true,
+    })
+  }
+
+  if (!hasEntrySkillMd) {
+    throw ApiError.badRequest('Skill upload must include a top-level SKILL.md')
+  }
+
+  const skillsRoot = getClaudeSkillsRoot()
+  await fs.mkdir(skillsRoot, { recursive: true })
+  const resolvedRoot = path.resolve(skillsRoot)
+  const targetDir = path.resolve(skillsRoot, name)
+  if (path.dirname(targetDir) !== resolvedRoot) {
+    throw ApiError.badRequest('Invalid skill target path')
+  }
+
+  const existingStat = await fs.lstat(targetDir).catch(() => null)
+  if (existingStat && conflictStrategy === 'skip') {
+    return Response.json({
+      ok: true,
+      status: 'skipped',
+      name,
+      reason: 'already_exists',
+    })
+  }
+
+  const stagingDir = path.join(skillsRoot, `.upload-staging-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`)
+  try {
+    await fs.mkdir(stagingDir, { recursive: true })
+    for (const file of decodedFiles) {
+      const destPath = path.resolve(stagingDir, file.relPath)
+      if (!destPath.startsWith(`${path.resolve(stagingDir)}${path.sep}`)) {
+        throw ApiError.badRequest(`Unsafe file path: ${file.relPath}`)
+      }
+      await fs.mkdir(path.dirname(destPath), { recursive: true })
+      await fs.writeFile(destPath, file.buffer, { mode: file.executable ? 0o755 : 0o644 })
+      if (file.executable) {
+        await fs.chmod(destPath, 0o755).catch(() => undefined)
+      }
+    }
+
+    if (existingStat) {
+      await fs.rm(targetDir, { recursive: true, force: true })
+    }
+    await fs.rename(stagingDir, targetDir)
+    clearSkillCaches()
+
+    return Response.json({
+      ok: true,
+      status: existingStat ? 'overwritten' : 'uploaded',
+      name,
+      fileCount: decodedFiles.length,
+      totalBytes,
+    }, { status: existingStat ? 200 : 201 })
+  } catch (error) {
+    await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => undefined)
+    throw error
+  }
+}
+
+async function deleteUserSkill(name: string): Promise<Response> {
+  if (!name || !VALID_SKILL_NAME_RE.test(name) || name === '.' || name === '..') {
+    throw ApiError.badRequest('Invalid skill name')
+  }
+  const skillsRoot = getClaudeSkillsRoot()
+  const resolvedRoot = path.resolve(skillsRoot)
+  const targetDir = path.resolve(skillsRoot, name)
+  if (path.dirname(targetDir) !== resolvedRoot) {
+    throw ApiError.badRequest('Invalid skill target path')
+  }
+
+  const stat = await fs.lstat(targetDir).catch(() => null)
+  if (!stat) {
+    throw ApiError.notFound(`User skill not found: ${name}`)
+  }
+
+  await fs.rm(targetDir, { recursive: true, force: true })
+  clearSkillCaches()
+  return Response.json({ ok: true, deleted: name })
 }

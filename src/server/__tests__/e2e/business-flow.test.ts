@@ -279,11 +279,12 @@ describe('Business Flow: Agent Management', () => {
       systemPrompt: 'You are a security expert. Focus on OWASP top 10.',
       color: 'red',
     })
-    expect(status).toBe(201)
+    // Asserting on the pair prints the server's error body when creation fails.
+    expect({ status, data }).toMatchObject({ status: 201 })
   })
 
   it('should create a second agent', async () => {
-    const { status } = await api('POST', '/api/agents', {
+    const { status, data } = await api('POST', '/api/agents', {
       scope: 'user',
       name: 'test-writer',
       description: 'Writes unit tests',
@@ -291,7 +292,7 @@ describe('Business Flow: Agent Management', () => {
       tools: ['Read', 'Write', 'Bash'],
       systemPrompt: 'Write focused unit tests for the requested behavior.',
     })
-    expect(status).toBe(201)
+    expect({ status, data }).toMatchObject({ status: 201 })
   })
 
   it('should list both created agents through the shared loader', async () => {
@@ -374,17 +375,23 @@ describe('Business Flow: Models & Effort', () => {
 
   it('should return available fallback models', async () => {
     const { data } = await api('GET', '/api/models')
-    expect(data.models.length).toBe(4)
+    expect(data.models.length).toBe(10)
     const names = data.models.map((m: any) => m.name)
+    expect(names).toContain('Fable 5.2')
+    expect(names).toContain('Fable 5.1')
     expect(names).toContain('Fable 5')
+    expect(names).toContain('Opus 5.5')
+    expect(names).toContain('Opus 5')
     expect(names).toContain('Opus 4.8')
+    expect(names).toContain('Sonnet 5.5')
     expect(names).toContain('Sonnet 5')
+    expect(names).toContain('Haiku 5.5')
     expect(names).toContain('Haiku 4.5')
   })
 
   it('should default to Opus model', async () => {
     const { data } = await api('GET', '/api/models/current')
-    expect(data.model.id).toBe('claude-opus-4-8')
+    expect(data.model.id).toBe('claude-opus-5-5')
   })
 
   it('should switch to Opus 4.8', async () => {
@@ -396,6 +403,58 @@ describe('Business Flow: Models & Effort', () => {
     const { data } = await api('GET', '/api/models/current')
     expect(data.model.id).toBe('claude-opus-4-8')
     expect(data.model.name).toBe('Opus 4.8')
+  })
+
+  it('should select Fable 5.2 with its reasoning catalog intact', async () => {
+    const { status } = await api('PUT', '/api/models/current', {
+      modelId: 'claude-fable-5-2',
+    })
+    expect(status).toBe(200)
+    const { data } = await api('GET', '/api/models/current')
+    expect(data.model).toMatchObject({
+      id: 'claude-fable-5-2', name: 'Fable 5.2', context: '1m',
+      defaultReasoningEffort: 'medium',
+      supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+    })
+  })
+
+  it('should select Fable 5.1 with its reasoning catalog intact', async () => {
+    const { status } = await api('PUT', '/api/models/current', {
+      modelId: 'claude-fable-5-1',
+    })
+    expect(status).toBe(200)
+    const { data } = await api('GET', '/api/models/current')
+    expect(data.model).toMatchObject({
+      id: 'claude-fable-5-1', name: 'Fable 5.1', context: '1m',
+      defaultReasoningEffort: 'high',
+      supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+    })
+  })
+
+  it('should select Opus 5.5 with its reasoning catalog intact', async () => {
+    const { status } = await api('PUT', '/api/models/current', {
+      modelId: 'claude-opus-5-5',
+    })
+    expect(status).toBe(200)
+    const { data } = await api('GET', '/api/models/current')
+    expect(data.model).toMatchObject({
+      id: 'claude-opus-5-5', name: 'Opus 5.5', context: '1m',
+      defaultReasoningEffort: 'medium',
+      supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+    })
+  })
+
+  it('should select Opus 5 with its reasoning catalog intact', async () => {
+    const { status } = await api('PUT', '/api/models/current', {
+      modelId: 'claude-opus-5',
+    })
+    expect(status).toBe(200)
+    const { data } = await api('GET', '/api/models/current')
+    expect(data.model).toMatchObject({
+      id: 'claude-opus-5', name: 'Opus 5', context: '1m',
+      defaultReasoningEffort: 'high',
+      supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+    })
   })
 
   it('should switch to Haiku 4.5', async () => {
@@ -414,10 +473,10 @@ describe('Business Flow: Models & Effort', () => {
     expect(status).toBe(400)
   })
 
-  it('should default effort to max', async () => {
+  it('should default effort to low', async () => {
     const { data } = await api('GET', '/api/effort')
-    expect(data.level).toBe('max')
-    expect(data.available).toEqual(['low', 'medium', 'high', 'max'])
+    expect(data.level).toBe('low')
+    expect(data.available).toEqual(['low', 'medium', 'high', 'xhigh', 'max'])
   })
 
   it('should set effort to max', async () => {

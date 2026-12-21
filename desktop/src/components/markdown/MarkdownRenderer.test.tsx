@@ -16,7 +16,7 @@ vi.mock('../chat/MermaidRenderer', () => ({
   ),
 }))
 
-import { MarkdownRenderer, __markdownParseCacheInternals } from './MarkdownRenderer'
+import { MarkdownRenderer, __markdownParseCacheInternals, extractResolvedMarkdownImageSources } from './MarkdownRenderer'
 import { CODE_LINK_CLASS } from '../../lib/markdownAutolink'
 import { useSettingsStore } from '../../stores/settingsStore'
 
@@ -100,7 +100,12 @@ describe('MarkdownRenderer', () => {
     const root = container.firstChild as HTMLDivElement
     expect(root).toBeInTheDocument()
     expect(root.className).toContain('prose-code:text-[var(--color-code-fg)]')
-    expect(root.className).toContain('prose-code:bg-[var(--color-code-bg)]')
+    // A sunken 6px V6C inline-code chip: regular weight, shared
+    // `surface-container` fill, `--radius-sm` and no outline.
+    expect(root.className).toContain('prose-code:bg-[var(--color-surface-container)]')
+    expect(root.className).toContain('prose-code:font-normal')
+    expect(root.className).toContain('prose-code:rounded-[var(--radius-sm)]')
+    expect(root.className).not.toContain('prose-code:border')
     expect(root.className).not.toContain('prose-code:text-[var(--color-primary-fixed)]')
     expect(screen.getByText('claude-sonnet-4-6')).toBeInTheDocument()
   })
@@ -280,10 +285,7 @@ describe('MarkdownRenderer', () => {
       />,
     )
 
-    const images = Array.from(container.querySelectorAll('img'))
-    expect(images).toHaveLength(3)
-    expect(images.every((image) => !image.hasAttribute('src'))).toBe(true)
-    expect(images.every((image) => !image.hasAttribute('srcset'))).toBe(true)
+    expect(container.querySelectorAll('img, source')).toHaveLength(0)
   })
 
   it('preserves local in-memory image sources in markdown', () => {
@@ -335,9 +337,8 @@ describe('MarkdownRenderer', () => {
     )
 
     const images = Array.from(container.querySelectorAll('img'))
-    expect(images).toHaveLength(2)
+    expect(images).toHaveLength(1)
     expect(images[0]!.getAttribute('src')).toBe('resolved:keep.png')
-    expect(images[1]!.hasAttribute('src')).toBe(false)
   })
 
   it('strips style tags from assistant text before injecting markdown html', () => {
@@ -391,7 +392,7 @@ describe('MarkdownRenderer', () => {
     fireEvent.click(screen.getByRole('link', { name: 'Manual' }))
 
     expect(onLinkClick).toHaveBeenCalledWith(
-      'notes/manual.md',
+      { path: 'notes/manual.md' },
       expect.objectContaining({ type: 'click' }),
     )
   })
@@ -432,6 +433,155 @@ describe('MarkdownRenderer', () => {
         value: originalClipboard,
       })
     }
+  })
+})
+
+describe('MarkdownRenderer local image destinations', () => {
+  // These are the shapes a model writes for a picture on disk. DOMPurify used to drop
+  // the src of the first two (a `file:` scheme; `C:` read as a scheme), so the image
+  // lost its source before the resolver ever saw it.
+  function seenByResolver(markdown: string): string[] {
+    const seen: string[] = []
+    render(
+      <MarkdownRenderer
+        content={markdown}
+        resolveImageSrc={(src) => {
+          seen.push(src)
+          return `resolved:${src}`
+        }}
+      />,
+    )
+    return seen
+  }
+
+  it.each([
+    ['a file:// URL with a drive letter', '![chart](file:///C:/Users/me/chart.png)', '/C:/Users/me/chart.png'],
+    ['a file:// URL', '![chart](file:///Users/me/chart.png)', '/Users/me/chart.png'],
+    ['a Windows path with backslashes', '![chart](C:\\Users\\me\\chart.png)', '/C:/Users/me/chart.png'],
+    ['a Windows path with slashes', '![chart](C:/Users/me/chart.png)', '/C:/Users/me/chart.png'],
+    // Markdown reads `\.` and `\_` as escapes, but here the backslash is the separator.
+    ['a Windows path through a hidden folder', '![chart](C:\\Users\\me\\.claude\\chart.png)', '/C:/Users/me/.claude/chart.png'],
+    ['a Windows path through an underscored folder', '![chart](C:\\Users\\me\\_out\\chart.png)', '/C:/Users/me/_out/chart.png'],
+    // The renderer escapes the space, as for any destination; the resolver decodes it.
+    ['a Windows path in angle brackets, which may hold spaces and parentheses', '![chart](<C:\\Users\\me\\(new) pics\\chart.png>)', '/C:/Users/me/(new)%20pics/chart.png'],
+    ['a home-relative path', '![chart](~/Pictures/chart.png)', '~/Pictures/chart.png'],
+    ['an absolute POSIX path', '![chart](/Users/me/chart.png)', '/Users/me/chart.png'],
+    ['a relative path', '![chart](figures/chart.png)', 'figures/chart.png'],
+  ])('hands the resolver %s', (_label, markdown, expected) => {
+    expect(seenByResolver(markdown)).toEqual([expected])
+  })
+
+  it('keeps a percent-escaped name as written, for the resolver to decode', () => {
+    expect(seenByResolver('![chart](file:///Users/me/My%20Pics/chart.png)')).toEqual(['/Users/me/My%20Pics/chart.png'])
+  })
+
+  it('still strips a file:// URL that names no local root, and a script scheme', () => {
+    const seen = seenByResolver([
+      '![unc](file://server/share/chart.png)',
+      '![script](javascript:alert(1))',
+    ].join('\n\n'))
+
+    expect(seen).toEqual([])
+  })
+
+  it('does not rewrite a raw HTML image, which the author did not write as Markdown', () => {
+    expect(seenByResolver('<img alt="raw" src="file:///Users/me/chart.png">')).toEqual([])
+  })
+})
+
+describe('MarkdownRenderer image clicks', () => {
+  const TWO_IMAGES = '![one](data:image/png;base64,AAAA)\n\n![two](blob:https://desktop.invalid/2)'
+
+  it('reports the image that was clicked, with every image in the text and its place among them', () => {
+    const onImageClick = vi.fn()
+    const { container } = render(<MarkdownRenderer content={TWO_IMAGES} onImageClick={onImageClick} />)
+
+    fireEvent.click(container.querySelectorAll('img')[1]!)
+
+    expect(onImageClick).toHaveBeenCalledExactlyOnceWith({
+      images: [
+        { src: 'data:image/png;base64,AAAA', alt: 'one' },
+        { src: 'blob:https://desktop.invalid/2', alt: 'two' },
+      ],
+      index: 1,
+    })
+  })
+
+  it('counts the images across code blocks, which split the text into parts', () => {
+    const onImageClick = vi.fn()
+    const { container } = render(
+      <MarkdownRenderer
+        content={'![one](data:image/png;base64,AAAA)\n\n```js\nconst x = 1\n```\n\n![two](blob:https://desktop.invalid/2)'}
+        onImageClick={onImageClick}
+      />,
+    )
+
+    fireEvent.click(container.querySelectorAll('img')[1]!)
+
+    expect(onImageClick.mock.calls[0]![0]).toMatchObject({ index: 1 })
+    expect(onImageClick.mock.calls[0]![0].images).toHaveLength(2)
+  })
+
+  it('reports the resolved source, since that is the one that loads', () => {
+    const onImageClick = vi.fn()
+    const { container } = render(
+      <MarkdownRenderer content="![chart](figures/chart.png)" resolveImageSrc={(src) => `http://127.0.0.1:3456/${src}`} onImageClick={onImageClick} />,
+    )
+
+    fireEvent.click(container.querySelector('img')!)
+
+    expect(onImageClick.mock.calls[0]![0].images).toEqual([{ src: 'http://127.0.0.1:3456/figures/chart.png', alt: 'chart' }])
+  })
+
+  it('leaves an image inside a link to the link', () => {
+    const onImageClick = vi.fn()
+    const onLinkClick = vi.fn(() => false)
+    const { container } = render(
+      <MarkdownRenderer
+        content="[![badge](data:image/png;base64,AAAA)](https://example.com)"
+        onImageClick={onImageClick}
+        onLinkClick={onLinkClick}
+      />,
+    )
+
+    fireEvent.click(container.querySelector('img')!)
+
+    expect(onImageClick).not.toHaveBeenCalled()
+    expect(onLinkClick).toHaveBeenCalledTimes(1)
+  })
+
+  it('ignores a picture that has lost its source: there is nothing to show', () => {
+    const onImageClick = vi.fn()
+    const { container } = render(<MarkdownRenderer content={TWO_IMAGES} onImageClick={onImageClick} />)
+    const [first] = Array.from(container.querySelectorAll('img'))
+    first!.removeAttribute('src')
+
+    fireEvent.click(first!)
+
+    expect(onImageClick).not.toHaveBeenCalled()
+  })
+
+  it('ignores a click that is not on an image', () => {
+    const onImageClick = vi.fn()
+    render(<MarkdownRenderer content={`words\n\n${TWO_IMAGES}`} onImageClick={onImageClick} />)
+
+    fireEvent.click(screen.getByText('words'))
+
+    expect(onImageClick).not.toHaveBeenCalled()
+  })
+
+  it('does nothing about an image click when nobody asked to hear about it', () => {
+    const { container } = render(<MarkdownRenderer content={TWO_IMAGES} />)
+
+    expect(() => fireEvent.click(container.querySelector('img')!)).not.toThrow()
+  })
+
+  it('shows the zoom cursor on images only when a click will be handled', () => {
+    const { container, rerender } = render(<MarkdownRenderer content={TWO_IMAGES} />)
+    expect(container.firstElementChild!.className).not.toContain('cursor-zoom-in')
+
+    rerender(<MarkdownRenderer content={TWO_IMAGES} onImageClick={() => undefined} />)
+    expect(container.firstElementChild!.className).toContain('[&_img]:cursor-zoom-in')
   })
 })
 
@@ -569,5 +719,117 @@ describe('MarkdownRenderer bare-URL autolink', () => {
     const root = container.firstChild as HTMLDivElement
     expect(root.className).toContain(`[&_a.${CODE_LINK_CLASS}]:no-underline`)
     expect(container.querySelector('a')?.className).toContain(CODE_LINK_CLASS)
+  })
+})
+
+describe('MarkdownRenderer inline audio', () => {
+  it('routes Markdown image syntax with audio extensions to an inline audio player instead of <img>', () => {
+    const onImageClick = vi.fn()
+    const seen: string[] = []
+    const { container } = render(
+      <MarkdownRenderer
+        content={'![飞机坠毁音效](N:/project/outputs/sfx/plane-crash.wav)\n\n![cover](outputs/cover.png)'}
+        resolveImageSrc={(src) => `img:${src}`}
+        resolveAudioSrc={(src) => {
+          seen.push(src)
+          return `audio:${src}`
+        }}
+        onImageClick={onImageClick}
+      />,
+    )
+
+    expect(seen).toEqual(['/N:/project/outputs/sfx/plane-crash.wav'])
+    const audio = container.querySelector('audio')!
+    expect(audio).toBeInTheDocument()
+    expect(audio).toHaveAttribute('src', 'audio:/N:/project/outputs/sfx/plane-crash.wav')
+    expect(audio).toHaveAttribute('controls')
+    expect(audio).toHaveAttribute('preload', 'metadata')
+    expect(audio).toHaveAttribute('aria-label', '飞机坠毁音效')
+    expect(container.querySelectorAll('img')).toHaveLength(1)
+
+    fireEvent.click(audio)
+    expect(onImageClick).not.toHaveBeenCalled()
+    expect(
+      extractResolvedMarkdownImageSources(
+        '![飞机坠毁音效](N:/project/outputs/sfx/plane-crash.wav)\n\n![cover](outputs/cover.png)',
+        (src) => `img:${src}`,
+      ),
+    ).toEqual(['img:outputs/cover.png'])
+  })
+
+  it('normalizes raw HTML <audio> and <source> local file/Windows paths, strips autoplay, and keeps safe data URIs', () => {
+    const { container } = render(
+      <MarkdownRenderer
+        content={[
+          '<audio controls autoplay src="file:///N:/project/outputs/sfx/crash.wav"></audio>',
+          '<audio controls src="N:\\project\\outputs\\sfx\\boom.mp3"></audio>',
+          '<audio controls><source src="outputs/sfx/take.flac" type="audio/flac"></audio>',
+          '<audio controls src="data:audio/mpeg;base64,SUQz"></audio>',
+        ].join('\n\n')}
+        resolveAudioSrc={(src) => (src.startsWith('data:') ? src : `resolved:${src}`)}
+      />,
+    )
+
+    const audios = Array.from(container.querySelectorAll('audio'))
+    expect(audios.map((el) => el.getAttribute('src'))).toEqual([
+      'resolved:/N:/project/outputs/sfx/crash.wav',
+      'resolved:/N:/project/outputs/sfx/boom.mp3',
+      'resolved:outputs/sfx/take.flac',
+      'data:audio/mpeg;base64,SUQz',
+    ])
+    for (const audio of audios) {
+      expect(audio).toHaveAttribute('controls')
+      expect(audio).toHaveAttribute('preload', 'metadata')
+      expect(audio).not.toHaveAttribute('autoplay')
+    }
+  })
+
+  it('strips untrusted or unresolved <audio> tags and ignores raw HTML data-md-audio portal claims', () => {
+    const { container } = render(
+      <MarkdownRenderer
+        content={[
+          '<span data-md-audio="">spoof</span>',
+          '![remote](https://attacker.example/track.mp3)',
+          '<audio controls src="https://attacker.example/raw.wav"></audio>',
+          '<audio controls src="outputs/local.wav"></audio>',
+          '![valid](data:audio/mpeg;base64,SUQz)',
+        ].join('\n\n')}
+      />,
+    )
+
+    expect(container.querySelectorAll('audio')).toHaveLength(1)
+    expect(container.querySelectorAll('[data-md-audio]')).toHaveLength(1)
+    expect(screen.getByText('spoof')).toBeInTheDocument()
+  })
+
+  it('allows safe inline data:audio base64 sources even without resolveAudioSrc', () => {
+    const { container } = render(
+      <MarkdownRenderer
+        content={'![inline](data:audio/mpeg;base64,SUQz)\n\n<audio controls src="data:audio/wav;base64,UklGRg=="></audio>'}
+      />,
+    )
+
+    expect(Array.from(container.querySelectorAll('audio')).map((el) => el.getAttribute('src'))).toEqual([
+      'data:audio/mpeg;base64,SUQz',
+      'data:audio/wav;base64,UklGRg==',
+    ])
+  })
+
+  it('strips inline Markdown formatting from audio alt text and keeps audio card clicks from navigating a surrounding link', () => {
+    const onLinkClick = vi.fn()
+    const { container } = render(
+      <MarkdownRenderer
+        content={'[![**Take 1** — *dry*](outputs/sfx/take1.wav)](https://example.com)'}
+        resolveAudioSrc={(src) => `resolved:${src}`}
+        onLinkClick={onLinkClick}
+      />,
+    )
+
+    const audio = container.querySelector('audio')!
+    expect(audio).toHaveAttribute('aria-label', 'Take 1 — dry')
+    expect(screen.getByText('Take 1 — dry')).toBeVisible()
+
+    fireEvent.click(container.querySelector('[data-md-audio-card]')!)
+    expect(onLinkClick).not.toHaveBeenCalled()
   })
 })

@@ -1,4 +1,5 @@
 import { feature } from 'bun:bundle';
+import { getAgentModelSetting } from './builtInAgentOverrides.js'
 import * as React from 'react';
 import { buildTool, type ToolDef, toolMatchesName } from 'src/Tool.js';
 import type { Message as MessageType, NormalizedUserMessage } from 'src/types/message.js';
@@ -15,7 +16,9 @@ import { completeAgentTask as completeAsyncAgent, createActivityDescriptionResol
 import { checkRemoteAgentEligibility, formatPreconditionError, getRemoteTaskSessionUrl, registerRemoteAgentTask } from '../../tasks/RemoteAgentTask/RemoteAgentTask.js';
 import { assembleToolPool } from '../../tools.js';
 import { asAgentId } from '../../types/ids.js';
+import { createAbortController } from '../../utils/abortController.js';
 import { runWithAgentContext } from '../../utils/agentContext.js';
+import { getAgentProfile } from '../../utils/agentProfile.js'
 import { isAgentSwarmsEnabled } from '../../utils/agentSwarmsEnabled.js';
 import { getCwd, runWithCwdOverride } from '../../utils/cwd.js';
 import { logForDebugging } from '../../utils/debug.js';
@@ -40,7 +43,7 @@ import { isInProcessTeammate } from '../../utils/teammateContext.js';
 import { teleportToRemote } from '../../utils/teleport.js';
 import { getAssistantMessageContentLength } from '../../utils/tokens.js';
 import { createAgentId } from '../../utils/uuid.js';
-import { createAgentWorktree, hasWorktreeChanges, removeAgentWorktree } from '../../utils/worktree.js';
+import { createAgentWorktreeIfSupported, hasWorktreeChanges, removeAgentWorktree } from '../../utils/worktree.js';
 import { BASH_TOOL_NAME } from '../BashTool/toolName.js';
 import { BackgroundHint } from '../BashTool/UI.js';
 import { FILE_READ_TOOL_NAME } from '../FileReadTool/prompt.js';
@@ -53,7 +56,9 @@ import { buildForkedMessages, buildWorktreeNotice, FORK_AGENT, isForkSubagentEna
 import type { AgentDefinition } from './loadAgentsDir.js';
 import { filterAgentsByMcpRequirements, hasRequiredMcpServers, isBuiltInAgent } from './loadAgentsDir.js';
 import { getPrompt } from './prompt.js';
+import { getAgentDefinitionsForProfile } from './leanAgents.js'
 import { runAgent } from './runAgent.js';
+import { reserveSubagentSlot } from './subagentConcurrency.js';
 import { renderGroupedAgentToolUse, renderToolResultMessage, renderToolUseErrorMessage, renderToolUseMessage, renderToolUseProgressMessage, renderToolUseRejectedMessage, renderToolUseTag, userFacingName, userFacingNameBackgroundColor } from './UI.js';
 
 /* eslint-disable @typescript-eslint/no-require-imports */
@@ -84,7 +89,7 @@ const baseInputSchema = lazySchema(() => z.object({
   description: z.string().describe('A short (3-5 word) description of the task'),
   prompt: z.string().describe('The task for the agent to perform'),
   subagent_type: z.string().optional().describe('The type of specialized agent to use for this task'),
-  model: z.enum(['fable', 'sonnet', 'opus', 'haiku']).optional().describe("Optional model override for this agent. Takes precedence over the agent definition's model frontmatter. If omitted, uses the agent definition's model, or inherits from the parent."),
+  model: z.enum(['fable', 'sonnet', 'opus', 'haiku']).optional().describe("Optional Claude model tier override. In a Claude session, takes precedence over the agent definition's model frontmatter. For non-Claude models on Anthropic-compatible providers, uses the configured agent model or inherits the parent's selected model instead."),
   run_in_background: z.boolean().optional().describe('Set to true to run this agent in the background. You will be notified when it completes.')
 }));
 
@@ -108,7 +113,7 @@ const fullInputSchema = lazySchema(() => {
 // (field type collapses to `unknown`). The ternary return produces a union
 // type, but call() destructures via the explicit AgentToolInput type below
 // which always includes all optional fields.
-export const inputSchema = lazySchema(() => {
+const standardInputSchema = lazySchema(() => {
   const schema = feature('KAIROS') ? fullInputSchema() : fullInputSchema().omit({
     cwd: true
   });
@@ -124,6 +129,16 @@ export const inputSchema = lazySchema(() => {
     run_in_background: true
   }) : schema;
 });
+const leanInputSchema = lazySchema(() => {
+  const schema = baseInputSchema().extend({
+    subagent_type: z.enum(['general-purpose', 'Explore']).optional().describe('general-purpose for implementation or research; Explore for read-only research'),
+    name: z.string().optional().describe('Short name for addressing this subagent with SendMessage'),
+  }).strict()
+  return isBackgroundTasksDisabled ? schema.omit({ run_in_background: true }) : schema
+})
+export function inputSchema() {
+  return getAgentProfile() === 'lean' ? leanInputSchema() : standardInputSchema()
+}
 type InputSchema = ReturnType<typeof inputSchema>;
 
 // Explicit type widens the schema inference to always include all optional
@@ -160,7 +175,12 @@ type Output = z.input<OutputSchema>;
 // Private type for teammate spawn results - excluded from exported schema for dead code elimination
 // The 'teammate_spawned' status string is only included when ENABLE_AGENT_SWARMS is true
 type TeammateSpawnedOutput = {
-  status: 'teammate_spawned';
+  status: 'teammate_spawned' | 'teammate_staged';
+  // Set when a review-required team recorded the member in its draft plan
+  // instead of starting it (status 'teammate_staged').
+  plan_id?: string;
+  revision?: number;
+  message?: string;
   prompt: string;
   teammate_id: string;
   agent_id: string;
@@ -216,7 +236,7 @@ export const AgentTool = buildTool({
     }
 
     // Filter agents: first by MCP requirements, then by permission rules
-    const agentsWithMcpRequirementsMet = filterAgentsByMcpRequirements(agents, mcpServersWithTools);
+    const agentsWithMcpRequirementsMet = filterAgentsByMcpRequirements(getAgentDefinitionsForProfile(agents), mcpServersWithTools);
     const filteredAgents = filterDeniedAgents(agentsWithMcpRequirementsMet, toolPermissionContext, AGENT_TOOL_NAME);
 
     // Use inline env check instead of coordinatorModule to avoid circular
@@ -254,34 +274,39 @@ export const AgentTool = buildTool({
 
     // Get app state for permission mode and agent filtering
     const appState = toolUseContext.getAppState();
+    const lean = getAgentProfile() === 'lean'
+    if (lean && (team_name?.trim() || spawnMode || isolation || cwd)) {
+      throw new Error('Lean mode supports ordinary subagents only; team, permission-mode, isolation, and cwd overrides are unavailable.')
+    }
     const permissionMode = appState.toolPermissionContext.mode;
     // In-process teammates get a no-op setAppState; setAppStateForTasks
     // reaches the root store so task registration/progress/kill stay visible.
     const rootSetAppState = toolUseContext.setAppStateForTasks ?? toolUseContext.setAppState;
 
     // Check if user is trying to use agent teams without access
-    if (team_name && !isAgentSwarmsEnabled()) {
+    if (team_name?.trim() && !isAgentSwarmsEnabled()) {
       throw new Error('Agent Teams is not yet available on your plan.');
     }
 
-    // Teammates (in-process or tmux) passing `name` would trigger spawnTeammate()
+    // Teammates (in-process or tmux) passing `team_name` + `name` would trigger spawnTeammate()
     // below, but TeamFile.members is a flat array with one leadAgentId — nested
     // teammates land in the roster with no provenance and confuse the lead.
-    const teamName = resolveTeamName({
+    const teamName = lean ? undefined : resolveTeamName({
       team_name
-    }, appState);
+    });
+    const activeTeamName = lean ? undefined : (teamName ?? (isAgentSwarmsEnabled() ? appState.teamContext?.teamName : undefined));
     if (isTeammate() && teamName && name) {
       throw new Error('Teammates cannot spawn other teammates — the team roster is flat. To spawn a subagent instead, omit the `name` parameter.');
     }
     // In-process teammates cannot spawn background agents (their lifecycle is
     // tied to the leader's process). Tmux teammates are separate processes and
     // can manage their own background agents.
-    if (isInProcessTeammate() && teamName && run_in_background === true) {
+    if (isInProcessTeammate() && activeTeamName && run_in_background === true) {
       throw new Error('In-process teammates cannot spawn background agents. Use run_in_background=false for synchronous subagents.');
     }
 
     // Check if this is a multi-agent spawn request
-    // Spawn is triggered when team_name is set (from param or context) and name is provided
+    // Spawn is triggered only when team_name is explicitly set and name is provided
     if (teamName && name) {
       assertAgentTeamExists(teamName, readTeamFile(teamName));
       // Set agent definition color for grouped UI display before spawning
@@ -296,7 +321,7 @@ export const AgentTool = buildTool({
         team_name: teamName,
         use_splitpane: true,
         plan_mode_required: spawnMode === 'plan',
-        model: model ?? agentDef?.model,
+        model,
         agent_type: subagent_type,
         invokingRequestId: assistantMessage?.requestId
       }, toolUseContext);
@@ -306,7 +331,7 @@ export const AgentTool = buildTool({
       // Cast through unknown because TeammateSpawnedOutput is intentionally
       // not part of the exported Output union (for dead code elimination purposes).
       const spawnResult: TeammateSpawnedOutput = {
-        status: 'teammate_spawned' as const,
+        status: result.data.staged ? 'teammate_staged' : 'teammate_spawned',
         prompt,
         ...result.data
       };
@@ -317,11 +342,20 @@ export const AgentTool = buildTool({
       };
     }
 
+    // 在异步准备和 worktree 副作用前预留名额；后台生命周期接管后自行释放。
+    // 未移交时由 using 保证返回、错误和取消都会释放，保留同步路径的 return await。
+    const releaseSubagentSlot = reserveSubagentSlot();
+    let slotTransferred = false;
+    using _subagentSlot = {
+      [Symbol.dispose]: () => {
+        if (!slotTransferred) releaseSubagentSlot();
+      }
+    };
     // Fork subagent experiment routing:
     // - subagent_type set: use it (explicit wins)
     // - subagent_type omitted, gate on: fork path (undefined)
     // - subagent_type omitted, gate off: default general-purpose
-    const effectiveType = subagent_type ?? (isForkSubagentEnabled() ? undefined : GENERAL_PURPOSE_AGENT.agentType);
+    const effectiveType = subagent_type ?? (!lean && isForkSubagentEnabled() ? undefined : GENERAL_PURPOSE_AGENT.agentType);
     const isForkPath = effectiveType === undefined;
     let selectedAgent: AgentDefinition;
     if (isForkPath) {
@@ -337,7 +371,7 @@ export const AgentTool = buildTool({
       selectedAgent = FORK_AGENT;
     } else {
       // Filter agents to exclude those denied via Agent(AgentName) syntax
-      const allAgents = toolUseContext.options.agentDefinitions.activeAgents;
+      const allAgents = getAgentDefinitionsForProfile(toolUseContext.options.agentDefinitions.activeAgents);
       const {
         allowedAgentTypes
       } = toolUseContext.options.agentDefinitions;
@@ -360,7 +394,7 @@ export const AgentTool = buildTool({
     // Same lifecycle constraint as the run_in_background guard above, but for
     // agent definitions that force background via `background: true`. Checked
     // here because selectedAgent is only now resolved.
-    if (isInProcessTeammate() && teamName && selectedAgent.background === true) {
+    if (isInProcessTeammate() && activeTeamName && selectedAgent.background === true) {
       throw new Error(`In-process teammates cannot spawn background agents. Agent '${selectedAgent.agentType}' has background: true in its definition.`);
     }
 
@@ -417,7 +451,13 @@ export const AgentTool = buildTool({
     }
 
     // Resolve agent params for logging (these are already resolved in runAgent)
-    const resolvedAgentModel = getAgentModel(selectedAgent.model, toolUseContext.options.mainLoopModel, isForkPath ? undefined : model, permissionMode);
+    // A pinned provider owns the model (see runAgent); the system prompt and
+    // metadata must name that model, not the session's.
+    const resolvedAgentModel = selectedAgent.provider ? (await (await import('../../utils/model/agentProviderRoute.js')).resolveAgentProviderRoute({
+      agentType: selectedAgent.agentType,
+      providerId: selectedAgent.provider,
+      model: selectedAgent.model
+    })).model : getAgentModel(getAgentModelSetting(selectedAgent, toolUseContext.options.mainLoopModel), toolUseContext.options.mainLoopModel, isForkPath ? undefined : model, permissionMode);
     logEvent('tengu_agent_tool_selected', {
       agent_type: selectedAgent.agentType as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
       model: resolvedAgentModel as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -512,7 +552,7 @@ export const AgentTool = buildTool({
         });
       }
       promptMessages = buildForkedMessages(prompt, assistantMessage);
-    } else {
+    } else if (!lean) {
       try {
         const additionalWorkingDirectories = Array.from(appState.toolPermissionContext.additionalWorkingDirectories.keys());
 
@@ -540,6 +580,8 @@ export const AgentTool = buildTool({
       promptMessages = [createUserMessage({
         content: prompt
       })];
+    } else {
+      promptMessages = [createUserMessage({ content: prompt, origin: { kind: 'coordinator' } })]
     }
     const metadata = {
       prompt,
@@ -589,9 +631,17 @@ export const AgentTool = buildTool({
       gitRoot?: string;
       hookBased?: boolean;
     } | null = null;
+    // Isolation degrades instead of failing: a workspace with no git repo and
+    // no WorktreeCreate hook has no worktree to hand out, and refusing to
+    // spawn the agent over that leaves the caller with nothing at all. The
+    // agent runs in the workspace directory; the reason travels back in the
+    // result so the caller never reports an isolation that didn't happen.
+    let worktreeIsolationSkipped: string | undefined;
     if (effectiveIsolation === 'worktree') {
       const slug = `agent-${earlyAgentId.slice(0, 8)}`;
-      worktreeInfo = await createAgentWorktree(slug);
+      const attempt = await createAgentWorktreeIfSupported(slug);
+      worktreeInfo = attempt.worktree ?? null;
+      worktreeIsolationSkipped = attempt.unavailableReason;
     }
 
     // Fork + worktree: inject a notice telling the child to translate paths
@@ -694,6 +744,14 @@ export const AgentTool = buildTool({
         worktreeBranch
       };
     };
+    const registerAgentName = (agentId: string) => {
+      if (!name) return
+      rootSetAppState(prev => {
+        const next = new Map(prev.agentNameRegistry)
+        next.set(name, asAgentId(agentId))
+        return { ...prev, agentNameRegistry: next }
+      })
+    }
     if (shouldRunAsync) {
       const asyncAgentId = earlyAgentId;
       const agentBackgroundTask = registerAsyncAgent({
@@ -709,19 +767,9 @@ export const AgentTool = buildTool({
         ownerAgentId: toolUseContext.agentId
       });
 
-      // Register name → agentId for SendMessage routing. Post-registerAsyncAgent
-      // so we don't leave a stale entry if spawn fails. Sync agents skipped —
-      // coordinator is blocked, so SendMessage routing doesn't apply.
-      if (name) {
-        rootSetAppState(prev => {
-          const next = new Map(prev.agentNameRegistry);
-          next.set(name, asAgentId(asyncAgentId));
-          return {
-            ...prev,
-            agentNameRegistry: next
-          };
-        });
-      }
+      // Register only after task creation succeeds so a failed spawn cannot
+      // replace an existing SendMessage address.
+      registerAgentName(asyncAgentId)
 
       // Wrap async agent execution in agent context for analytics attribution
       const asyncAgentContext = {
@@ -742,7 +790,7 @@ export const AgentTool = buildTool({
       // invocation time — when this `void` fires — and survives every await
       // inside. No capture/restore needed; the detached closure sees the
       // parent turn's workload automatically, isolated from its finally.
-      void runWithAgentContext(asyncAgentContext, () => wrapWithCwd(() => runAsyncAgentLifecycle({
+      const asyncLifecycle = runWithAgentContext(asyncAgentContext, () => wrapWithCwd(() => runAsyncAgentLifecycle({
         taskId: agentBackgroundTask.agentId,
         abortController: agentBackgroundTask.abortController!,
         makeStream: onCacheSafeParams => runAgent({
@@ -765,6 +813,10 @@ export const AgentTool = buildTool({
         getWorktreeResult: cleanupWorktreeIfNeeded,
         ownerAgentId: toolUseContext.agentId
       })));
+      slotTransferred = true;
+      void asyncLifecycle.finally(releaseSubagentSlot).catch(error => {
+        logForDebugging(`Async agent lifecycle failed: ${errorMessage(error)}`);
+      });
       const canReadOutputFile = toolUseContext.options.tools.some(t => toolMatchesName(t, FILE_READ_TOOL_NAME) || toolMatchesName(t, BASH_TOOL_NAME));
       return {
         data: {
@@ -774,7 +826,10 @@ export const AgentTool = buildTool({
           description: description,
           prompt: prompt,
           outputFile: getTaskOutputPath(agentBackgroundTask.agentId),
-          canReadOutputFile
+          canReadOutputFile,
+          ...(worktreeIsolationSkipped ? {
+            worktreeIsolationSkipped
+          } : {})
         }
       };
     } else {
@@ -797,7 +852,7 @@ export const AgentTool = buildTool({
 
       // Wrap entire sync agent execution in context for analytics attribution
       // and optionally in a worktree cwd override for filesystem isolation
-      return runWithAgentContext(syncAgentContext, () => wrapWithCwd(async () => {
+      return await runWithAgentContext(syncAgentContext, () => wrapWithCwd(async () => {
         const agentMessages: MessageType[] = [];
         const agentStartTime = Date.now();
         const syncTracker = createProgressTracker();
@@ -852,19 +907,38 @@ export const AgentTool = buildTool({
         let backgroundHintShown = false;
         // Track if the agent was backgrounded (cleanup handled by backgrounded finally)
         let wasBackgrounded = false;
-        // Per-scope stop function — NOT shared with the backgrounded closure.
-        // idempotent: startAgentSummarization's stop() checks `stopped` flag.
+        // 摘要器跟随同一个执行流；转后台后由后台生命周期负责停止。
         let stopForegroundSummarization: (() => void) | undefined;
         // const capture for sound type narrowing inside the callback below
         const summaryTaskId = foregroundTaskId;
+
+        // 前台跟随父回合取消；后台仍使用同一个控制器，显式停止任务也能终止原查询。
+        const foregroundTask = foregroundTaskId ? toolUseContext.getAppState().tasks[foregroundTaskId] : undefined;
+        const agentAbortController = isLocalAgentTask(foregroundTask)
+          ? foregroundTask.abortController!
+          : createAbortController();
+        const isBackgrounded = () => {
+          const task = foregroundTaskId ? toolUseContext.getAppState().tasks[foregroundTaskId] : undefined;
+          return isLocalAgentTask(task) && task.isBackgrounded;
+        };
+        const abortFromParent = () => {
+          if (!isBackgrounded()) agentAbortController.abort(toolUseContext.abortController.signal.reason);
+        };
+        toolUseContext.abortController.signal.addEventListener('abort', abortFromParent, { once: true });
+        if (toolUseContext.abortController.signal.aborted) abortFromParent();
+        using _parentAbortListener = {
+          [Symbol.dispose]: () => toolUseContext.abortController.signal.removeEventListener('abort', abortFromParent)
+        };
 
         // Get async iterator for the agent
         const agentIterator = runAgent({
           ...runAgentParams,
           override: {
             ...runAgentParams.override,
-            agentId: syncAgentId
+            agentId: syncAgentId,
+            abortController: agentAbortController
           },
+          isBackgrounded,
           onCacheSafeParams: summaryTaskId && getSdkAgentProgressSummariesEnabled() ? (params: CacheSafeParams) => {
             const {
               stop
@@ -917,43 +991,24 @@ export const AgentTool = buildTool({
                 // Capture the taskId for use in the async callback
                 const backgroundedTaskId = foregroundTaskId;
                 wasBackgrounded = true;
-                // Stop foreground summarization; the backgrounded closure
-                // below owns its own independent stop function.
-                stopForegroundSummarization?.();
+                toolUseContext.abortController.signal.removeEventListener('abort', abortFromParent);
+                if (lean) registerAgentName(syncAgentId)
 
                 // Workload: inherited via ALS at `void` invocation time,
                 // same as the async-from-start path above.
                 // Continue agent in background and return async result
                 void runWithAgentContext(syncAgentContext, async () => {
-                  let stopBackgroundedSummarization: (() => void) | undefined;
                   try {
-                    // Clean up the foreground iterator so its finally block runs
-                    // (releases MCP connections, session hooks, prompt cache tracking, etc.)
-                    // Timeout prevents blocking if MCP server cleanup hangs.
-                    // .catch() prevents unhandled rejection if timeout wins the race.
-                    await Promise.race([agentIterator.return(undefined).catch(() => {}), sleep(1000)]);
                     // Initialize progress tracking from existing messages
                     const tracker = createProgressTracker();
                     const resolveActivity2 = createActivityDescriptionResolver(toolUseContext.options.tools);
                     for (const existingMsg of agentMessages) {
                       updateProgressFromMessage(tracker, existingMsg, resolveActivity2, toolUseContext.options.tools);
                     }
-                    for await (const msg of runAgent({
-                      ...runAgentParams,
-                      isAsync: true,
-                      // Agent is now running in background
-                      override: {
-                        ...runAgentParams.override,
-                        agentId: asAgentId(backgroundedTaskId),
-                        abortController: task.abortController
-                      },
-                      onCacheSafeParams: getSdkAgentProgressSummariesEnabled() ? (params: CacheSafeParams) => {
-                        const {
-                          stop
-                        } = startAgentSummarization(backgroundedTaskId, asAgentId(backgroundedTaskId), params, rootSetAppState);
-                        stopBackgroundedSummarization = stop;
-                      } : undefined
-                    })) {
+                    // 同时接管原迭代器和已发出的 next，避免丢消息、重复执行或提前释放名额。
+                    let result = await nextMessagePromise;
+                    while (!result.done) {
+                      const msg = result.value;
                       agentMessages.push(msg);
 
                       // Track progress for backgrounded agents
@@ -969,6 +1024,7 @@ export const AgentTool = buildTool({
                       if (lastToolName) {
                         emitTaskProgress(tracker, backgroundedTaskId, toolUseContext.toolUseId, description, startTime, lastToolName, toolUseContext.agentId);
                       }
+                      result = await agentIterator.next();
                     }
                     const agentResult = finalizeAgentTool(agentMessages, backgroundedTaskId, metadata);
 
@@ -1046,13 +1102,16 @@ export const AgentTool = buildTool({
                     });
                     void cleanupWorktreeIfNeeded().catch(cleanupError => logForDebugging(`Backgrounded sync agent post-failure cleanup failed: ${errorMessage(cleanupError)}`));
                   } finally {
-                    stopBackgroundedSummarization?.();
+                    await agentIterator.return(undefined).catch(error => logForDebugging(`Backgrounded agent iterator cleanup failed: ${errorMessage(error)}`));
+                    releaseSubagentSlot();
+                    stopForegroundSummarization?.();
                     clearInvokedSkillsForAgent(syncAgentId);
                     clearDumpState(syncAgentId);
                     // Note: worktree cleanup is done before enqueueAgentNotification
                     // in both try and catch paths so we can include worktree info
                   }
                 });
+                slotTransferred = true;
 
                 // Return async_launched result immediately
                 const canReadOutputFile = toolUseContext.options.tools.some(t => toolMatchesName(t, FILE_READ_TOOL_NAME) || toolMatchesName(t, BASH_TOOL_NAME));
@@ -1064,7 +1123,10 @@ export const AgentTool = buildTool({
                     description: description,
                     prompt: prompt,
                     outputFile: getTaskOutputPath(backgroundedTaskId),
-                    canReadOutputFile
+                    canReadOutputFile,
+                    ...(worktreeIsolationSkipped ? {
+                      worktreeIsolationSkipped
+                    } : {})
                   }
                 };
               }
@@ -1171,10 +1233,8 @@ export const AgentTool = buildTool({
             toolUseContext.setToolJSX(null);
           }
 
-          // Stop foreground summarization. Idempotent — if already stopped at
-          // the backgrounding transition, this is a no-op. The backgrounded
-          // closure owns a separate stop function (stopBackgroundedSummarization).
-          stopForegroundSummarization?.();
+          // 转后台后由继续消费原流的生命周期清理。
+          if (!wasBackgrounded) stopForegroundSummarization?.();
 
           // Unregister foreground task if agent completed without being backgrounded
           if (foregroundTaskId) {
@@ -1202,8 +1262,8 @@ export const AgentTool = buildTool({
             }
           }
 
-          // Clean up scoped skills so they don't accumulate in the global map
-          clearInvokedSkillsForAgent(syncAgentId);
+          // 转后台后保留仍在执行的技能作用域，由后台 finally 清理。
+          if (!wasBackgrounded) clearInvokedSkillsForAgent(syncAgentId);
 
           // Clean up dumpState entry for this agent to prevent unbounded growth
           // Skip if backgrounded — the backgrounded agent's finally handles cleanup
@@ -1269,12 +1329,21 @@ export const AgentTool = buildTool({
             }, ...agentResult.content];
           }
         }
+        // Lean foreground agents can be continued from their transcript.
+        // Publish the name only after success; errors and cancellation must
+        // not replace a previously usable address with an incomplete run.
+        if (lean && !syncAgentError && !agentAbortController.signal.aborted) {
+          registerAgentName(syncAgentId)
+        }
         return {
           data: {
             status: 'completed' as const,
             prompt,
             ...agentResult,
-            ...worktreeResult
+            ...worktreeResult,
+            ...(worktreeIsolationSkipped ? {
+              worktreeIsolationSkipped
+            } : {})
           }
         };
       }));
@@ -1317,6 +1386,25 @@ export const AgentTool = buildTool({
   mapToolResultToToolResultBlockParam(data, toolUseID) {
     // Multi-agent spawn result
     const internalData = data as InternalOutput;
+    // A review-required team records the member in its draft plan instead of
+    // starting it. The lead needs that guidance and the draft revision to submit
+    // the plan with TeamPlan; reaching the fallthrough below reported
+    // "Unexpected agent tool result status" and left the draft unsubmitted (#1856).
+    if (typeof internalData === 'object' && internalData !== null && 'status' in internalData && internalData.status === 'teammate_staged') {
+      const staged = internalData as TeammateSpawnedOutput;
+      const lines = [staged.message ?? 'Member recorded in the team draft, NOT started. Complete all members and tasks, then submit the whole plan with TeamPlan. Only human confirmation starts execution.', `name: ${staged.name}`];
+      if (staged.team_name) lines.push(`team_name: ${staged.team_name}`);
+      if (staged.plan_id) lines.push(`plan_id: ${staged.plan_id}`);
+      if (typeof staged.revision === 'number') lines.push(`revision: ${staged.revision} (use it as TeamPlan expected_revision)`);
+      return {
+        tool_use_id: toolUseID,
+        type: 'tool_result',
+        content: [{
+          type: 'text',
+          text: lines.join('\n')
+        }]
+      };
+    }
     if (typeof internalData === 'object' && internalData !== null && 'status' in internalData && internalData.status === 'teammate_spawned') {
       const spawnData = internalData as TeammateSpawnedOutput;
       return {
@@ -1347,7 +1435,9 @@ The agent is now running and will receive instructions via mailbox.`
       const prefix = `Async agent launched successfully.\nagentId: ${data.agentId} (internal ID - do not mention to user. Use SendMessage with to: '${data.agentId}' to continue this agent.)\nThe agent is working in the background. You will be notified automatically when it completes.`;
       const stopGuidance = `Do not stop this agent just because you have enough partial output. Stop it only if the user asks to cancel it, or if it is clearly runaway, harmful, duplicative, or no longer useful.`;
       const instructions = data.canReadOutputFile ? `Do not duplicate this agent's work — avoid working with the same files or topics it is using. Work on non-overlapping tasks, or briefly tell the user what you launched and end your response.\n${stopGuidance}\noutput_file: ${data.outputFile}\nIf asked, you can check progress before completion by using ${FILE_READ_TOOL_NAME} or ${BASH_TOOL_NAME} tail on the output file.` : `Briefly tell the user what you launched and end your response. Do not generate any other text — agent results will arrive in a subsequent message.\n${stopGuidance}`;
-      const text = `${prefix}\n${instructions}`;
+      const skipped = (data as Record<string, unknown>).worktreeIsolationSkipped;
+      const isolationNote = skipped ? `\nworktree isolation was skipped (${skipped}); the agent runs in the workspace directory.` : '';
+      const text = `${prefix}${isolationNote}\n${instructions}`;
       return {
         tool_use_id: toolUseID,
         type: 'tool_result',
@@ -1359,7 +1449,10 @@ The agent is now running and will receive instructions via mailbox.`
     }
     if (data.status === 'completed') {
       const worktreeData = data as Record<string, unknown>;
-      const worktreeInfoText = worktreeData.worktreePath ? `\nworktreePath: ${worktreeData.worktreePath}\nworktreeBranch: ${worktreeData.worktreeBranch}` : '';
+      // Requested isolation that couldn't be provisioned counts as worktree
+      // info: it keeps the trailer alive for one-shot built-ins below, and
+      // stops the caller from reporting changes as isolated when they aren't.
+      const worktreeInfoText = worktreeData.worktreePath ? `\nworktreePath: ${worktreeData.worktreePath}\nworktreeBranch: ${worktreeData.worktreeBranch}` : worktreeData.worktreeIsolationSkipped ? `\nworktree isolation was skipped (${worktreeData.worktreeIsolationSkipped}); the agent ran in the workspace directory.` : '';
       // If the subagent completes with no content, the tool_result is just the
       // agentId/usage trailer below — a metadata-only block at the prompt tail.
       // Some models read that as "nothing to act on" and end their turn
@@ -1368,12 +1461,13 @@ The agent is now running and will receive instructions via mailbox.`
         type: 'text' as const,
         text: '(Subagent completed but returned no output.)'
       }];
-      // One-shot built-ins (Explore, Plan) are never continued via SendMessage
-      // — the agentId hint and <usage> block are dead weight (~135 chars ×
+      // Standard-mode one-shot built-ins (Explore, Plan) omit the agentId
+      // hint and <usage> block as dead weight (~135 chars ×
       // 34M Explore runs/week ≈ 1-2 Gtok/week). Telemetry doesn't parse this
       // block (it uses logEvent in finalizeAgentTool), so dropping is safe.
+      // Lean Explore supports SendMessage follow-ups and needs its address.
       // agentType is optional for resume compat — missing means show trailer.
-      if (data.agentType && ONE_SHOT_BUILTIN_AGENT_TYPES.has(data.agentType) && !worktreeInfoText) {
+      if (getAgentProfile() !== 'lean' && data.agentType && ONE_SHOT_BUILTIN_AGENT_TYPES.has(data.agentType) && !worktreeInfoText) {
         return {
           tool_use_id: toolUseID,
           type: 'tool_result',
@@ -1405,17 +1499,18 @@ duration_ms: ${data.totalDurationMs}</usage>`
   renderToolUseErrorMessage,
   renderGroupedToolUse: renderGroupedAgentToolUse
 } satisfies ToolDef<InputSchema, Output, Progress>);
-function resolveTeamName(input: {
+// buildTool spreads the definition; retain profile selection until schema use.
+Object.defineProperty(AgentTool, 'inputSchema', { get: inputSchema, enumerable: true, configurable: true })
+export function resolveTeamName(input: {
   team_name?: string;
-}, appState: {
-  teamContext?: {
-    teamName: string;
-  };
 }): string | undefined {
   if (!isAgentSwarmsEnabled()) return undefined;
   // Some function-calling models serialize omitted optional strings as "".
-  // Preserve ordinary-subagent behavior instead of treating that as a team.
-  return input.team_name || appState.teamContext?.teamName;
+  // Preserve ordinary-subagent behavior instead of treating that as a team,
+  // and require explicit team_name so named ordinary subagents inside a team
+  // session are not misrouted into spawnTeammate().
+  const explicitTeamName = input.team_name?.trim();
+  return explicitTeamName ? explicitTeamName : undefined;
 }
 
 export function assertAgentTeamExists(teamName: string, teamFile: TeamFile | null): void {

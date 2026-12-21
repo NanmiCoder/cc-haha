@@ -1,13 +1,19 @@
 import { CodeViewer } from './CodeViewer'
-import { memo, useState } from 'react'
+import { memo, useMemo, useState } from 'react'
+import { ChevronRight } from 'lucide-react'
 import { useTranslation } from '../../i18n'
+import { getDisclosure, setDisclosure } from '../../lib/disclosureMemory'
+import { extractToolResultImages } from '../../lib/toolResultContent'
 import { InlineImageGallery } from './InlineImageGallery'
+import { ToolResultImages } from './ToolResultImages'
 
 type Props = {
   content: unknown
   isError: boolean
   toolName?: string
   standalone?: boolean
+  /** Stable key that survives virtualized row unmount/remount. */
+  disclosureKey?: string
 }
 
 /**
@@ -15,79 +21,80 @@ type Props = {
  * inline within ToolCallBlock (i.e., when the tool_use and tool_result
  * are NOT grouped together by MessageList).
  */
-export const ToolResultBlock = memo(function ToolResultBlock({ content, isError, toolName, standalone = true }: Props) {
-  const [expanded, setExpanded] = useState(false)
+export const ToolResultBlock = memo(function ToolResultBlock({ content, isError, toolName, standalone = true, disclosureKey }: Props) {
+  const [localExpanded, setLocalExpanded] = useState(false)
+  const expanded = disclosureKey ? (getDisclosure(disclosureKey) ?? localExpanded) : localExpanded
   const t = useTranslation()
+  const toolImages = useMemo(() => extractToolResultImages(content), [content])
 
   // Don't render standalone if this result is already rendered inline
   if (!standalone) return null
 
   const text = extractText(content)
-  const preview = text.slice(0, 200)
-  const hasMore = text.length > 200
+  const hasImages = toolImages.images.length > 0 || toolImages.dropped > 0
+  const hasText = text.trim().length > 0
 
   return (
-    <div className={`overflow-hidden rounded-[var(--radius-lg)] border ${
-      isError
-        ? 'border-[var(--color-error)]'
-        : 'border-[var(--color-border)]'
-    }`}>
-      {/* Status header */}
+    <div data-tool-result-error={isError ? 'true' : undefined}>
       <button
         type="button"
-        onClick={() => setExpanded((value) => !value)}
-        className={`flex w-full items-center justify-between px-3 py-2 text-left text-[10px] font-bold uppercase tracking-wider ${
-        isError
-          ? 'bg-[var(--color-error-container)] text-[var(--color-on-error-container)]'
-          : 'bg-[var(--color-surface-container-high)] text-[var(--color-text-tertiary)]'
-      }`}
+        data-chat-disclosure="true"
+        aria-expanded={hasText ? expanded : undefined}
+        onClick={() => {
+          if (!hasText) return
+          const next = !expanded
+          setLocalExpanded(next)
+          if (disclosureKey) setDisclosure(disclosureKey, next)
+        }}
+        className="codex-work-row group/result inline-flex min-h-6 max-w-full items-center gap-1.5 rounded-[var(--radius-sm)] py-0.5 text-left text-[13px] text-[var(--color-text-tertiary)] transition-colors hover:text-[var(--color-text-primary)] focus:outline-none focus-visible:shadow-[var(--shadow-focus-ring)]"
       >
-        <span className="flex items-center gap-1.5">
-          <span className="material-symbols-outlined text-[12px]">
-            {isError ? 'error' : 'check_circle'}
-          </span>
+        <span className="min-w-0 truncate">
           {toolName ? t('tool.result', { toolName }) : t('tool.resultGeneric')}
         </span>
-        <span className={`px-2 py-0.5 rounded-full text-[9px] ${
-          isError
-            ? 'bg-[var(--color-error-container)] text-[var(--color-on-error-container)]'
-            : 'bg-[var(--color-diff-added-bg)] text-[var(--color-diff-added-text)]'
-        }`}>
-          {isError ? t('tool.error') : t('tool.success')}
-        </span>
+        {isError ? (
+          <span className="shrink-0 text-[12px] text-[var(--color-text-tertiary)]">
+            {t('agentStatus.failed')}
+          </span>
+        ) : null}
+        {hasText ? (
+          <ChevronRight
+            size={14}
+            strokeWidth={1.75}
+            aria-hidden="true"
+            className={`shrink-0 opacity-60 transition-transform duration-150 group-hover/result:opacity-100 ${expanded ? 'rotate-90' : ''}`}
+          />
+        ) : null}
       </button>
 
+      {/* Pictures the tool returned as image blocks */}
+      {hasImages ? (
+        <ToolResultImages
+          images={toolImages.images}
+          omitted={toolImages.dropped}
+          toolName={toolName}
+          className="py-1.5"
+        />
+      ) : null}
+
       {/* Inline image gallery from detected paths */}
-      <InlineImageGallery text={text} />
+      <InlineImageGallery text={text} deduplicateMarkdownImages={false} />
 
-      {/* Content */}
-      {expanded ? (
-        isError ? (
-          <div className="bg-[var(--color-error-container)] px-3 py-2.5 font-mono text-[11px] leading-[1.5] whitespace-pre-wrap break-words text-[var(--color-on-error-container)]">
-            {text}
-          </div>
-        ) : (
-          <CodeViewer
-            code={text}
-            language="plaintext"
-            maxLines={12}
-          />
-        )
-      ) : (
-        <div className="bg-[var(--color-surface-container-lowest)] px-3 py-2 font-mono text-[10px] leading-[1.35] text-[var(--color-text-tertiary)]">
-          {preview}
-          {hasMore ? '…' : ''}
+      {expanded && hasText ? (
+        <div className="mt-1 min-w-0 overflow-hidden rounded-[var(--radius-md)] border border-[var(--color-border)]">
+          {isError ? (
+            <pre className="scrollbar-autohide max-h-[300px] min-w-0 overflow-auto whitespace-pre-wrap break-words wrap-anywhere bg-[var(--color-code-bg)] px-3 py-2 font-mono text-[12px] leading-[1.6] text-[var(--color-text-secondary)]">
+              {text}
+            </pre>
+          ) : (
+            <CodeViewer
+              code={text}
+              language="plaintext"
+              maxLines={12}
+              chrome="embedded"
+            />
+          )}
         </div>
-      )}
-
-      {hasMore && (
-        <button
-          onClick={() => setExpanded((value) => !value)}
-          className="w-full py-1 text-[10px] font-medium text-[var(--color-text-accent)] hover:underline bg-[var(--color-surface-container-low)] border-t border-[var(--color-border)]"
-        >
-          {expanded ? t('tool.showLess') : t('tool.showMore', { count: text.length - 200 })}
-        </button>
-      )}
+      ) : null}
     </div>
   )
 })

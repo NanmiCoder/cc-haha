@@ -14,8 +14,18 @@
  * permissively and then trimmed, while a path segment is an *allow* list. Prose
  * punctuation, brackets and whitespace simply are not path characters, so a
  * sentence can never leak into a path the way it leaked into an href in #1145.
- * CJK letters ARE allowed — `文档/说明.md` is a real file — while CJK
- * punctuation is not.
+ *
+ * CJK letters are the one place the two entry points disagree on purpose. The
+ * prose scanner excludes them (`修改了lib/foo.ts` must match from `lib`, not
+ * from `修`), while {@link parseFilePathRef} — an href we generated ourselves,
+ * a backtick-quoted span — accepts them, because `README-拍摄大纲.md` is a real
+ * file the turn really wrote and its delimiter is the span, not the sentence.
+ * When the ASCII match is recognisably the tail of a CJK name (`测试文档1.docx`),
+ * the prose scanner widens it to the whole token — see
+ * {@link widenAcrossUnicodeLetters}. A name with no ASCII part at all
+ * (`开题报告.docx`) reads exactly like prose about formats, so it is never linked
+ * here; {@link findUnicodeExtensionNames} offers it to callers that check the disk.
+ * CJK *punctuation* is excluded in both — it is sentence material either way.
  */
 
 import { trimTrailingPunctuation } from './urlBoundary'
@@ -36,7 +46,10 @@ export const LINKABLE_FILE_EXTENSIONS: ReadonlySet<string> = new Set([
   'json', 'jsonc', 'json5', 'yml', 'yaml', 'toml', 'ini', 'cfg', 'conf',
   'xml', 'plist', 'entitlements', 'properties', 'lock', 'csv', 'tsv',
   // docs
-  'md', 'markdown', 'mdx', 'txt', 'rst', 'adoc', 'tex', 'log',
+  'md', 'markdown', 'mdx', 'txt', 'rst', 'adoc', 'tex', 'log', 'pdf',
+  'doc', 'docx', 'docm', 'odt', 'rtf', 'pages',
+  'xls', 'xlsx', 'xlsm', 'ods', 'numbers',
+  'ppt', 'pptx', 'pptm', 'odp', 'key',
   // scripts
   'sh', 'bash', 'zsh', 'fish', 'ps1', 'psm1', 'bat', 'cmd',
   // languages
@@ -47,7 +60,10 @@ export const LINKABLE_FILE_EXTENSIONS: ReadonlySet<string> = new Set([
   'c', 'cc', 'cpp', 'cxx', 'h', 'hh', 'hpp', 'm', 'mm', 's',
   // assets
   'png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'avif', 'bmp', 'ico',
-  'mp4', 'webm', 'mov', 'm4v', 'pdf',
+  'mp3', 'wav', 'm4a', 'flac', 'aac', 'ogg', 'opus',
+  'mp4', 'webm', 'mov', 'm4v', 'mkv', 'avi',
+  // archives
+  'zip', '7z', 'rar', 'tar', 'gz', 'tgz', 'bz2', 'xz',
   // vcs / build artifacts worth opening
   'patch', 'diff', 'snap', 'map',
 ])
@@ -83,24 +99,34 @@ const LINKABLE_DOTFILES: ReadonlySet<string> = new Set([
 ])
 
 /**
- * Characters allowed inside one path segment.
+ * Characters allowed inside one path segment *while scanning prose*.
  *
  * Deliberately absent: whitespace, quotes, brackets, `:`/`#` (they open the line
  * suffix), `,`/`;`, and every full-width mark — those are the sentence, not the
  * path.
  *
- * CJK is absent on purpose too, which costs us `文档/说明.md`. Allowing it would
- * mean `修改了lib/foo.ts` — Chinese runs into a path with no space, constantly —
- * matches from `修` and drags the verb into the path. That is #1145's failure
- * mode pointed the other way, and a CJK *filename* is far rarer than CJK prose
- * sitting flush against an ASCII path.
+ * CJK is absent here on purpose: allowing it would mean `修改了lib/foo.ts` —
+ * Chinese runs into a path with no space, constantly — matches from `修` and
+ * drags the verb into the path. That is #1145's failure mode pointed the other
+ * way, and in *prose* a CJK filename is far rarer than CJK sitting flush
+ * against an ASCII path. Whole-string references use FULLREF_SEGMENT instead.
  */
-const SEGMENT_CHARS = String.raw`\w.\-@+`
+const SEGMENT_CHARS = String.raw`\w.\-@+%`
 const SEGMENT = `[${SEGMENT_CHARS}]+`
 /** A path cannot begin mid-token: `ftp://x.com/a/b.ts` must not yield `x.com/a/b.ts`. */
 const CONTINUES_PATH_RE = new RegExp(`[${SEGMENT_CHARS}/\\\\:]`)
 const SEPARATOR = String.raw`[\/\\]`
 const PREFIX = String.raw`(?:~${SEPARATOR}|\.{1,2}${SEPARATOR}|${SEPARATOR}|[A-Za-z]:${SEPARATOR})`
+
+/**
+ * Segment characters for a reference that is *already known to be one* — an
+ * href the app itself generated, or a backtick-quoted code span. The delimiter
+ * is the markdown, not the sentence, so the prose-bleed concern above does not
+ * apply and Unicode letters/digits are allowed: `README-拍摄大纲.md` and
+ * `文档/说明.md` are real files a turn really writes, and rejecting them made
+ * their output cards and "Open with" menus silently dead.
+ */
+const FULLREF_SEGMENT = String.raw`[\p{L}\p{N}_.\-@+%]+`
 
 /**
  * `path:42`, `path:42:8`, `path#L42`, `path#L42-L60`, `path:L42`.
@@ -115,6 +141,22 @@ const FILE_PATH_SOURCE =
 
 const ANCHORED_FILE_PATH_RE = new RegExp(`^${FILE_PATH_SOURCE}`)
 const FILE_PATH_SCAN_RE = new RegExp(FILE_PATH_SOURCE, 'g')
+
+const FULLREF_PATH_SOURCE =
+  `(?:${PREFIX})?(?:${FULLREF_SEGMENT}${SEPARATOR})*${FULLREF_SEGMENT}(?:${LINE_SUFFIX})?`
+
+const ANCHORED_FULLREF_PATH_RE = new RegExp(`^${FULLREF_PATH_SOURCE}`, 'u')
+
+/**
+ * Segment characters for a link destination: everything a Windows or POSIX
+ * filename may contain, minus `:` and `#`, which open the line suffix.
+ */
+const HREF_SEGMENT = String.raw`[^\\/:*?"<>|#\p{Cc}]+`
+
+const ANCHORED_HREF_PATH_RE = new RegExp(
+  `^(?:${PREFIX})?(?:${HREF_SEGMENT}${SEPARATOR})*${HREF_SEGMENT}(?:${LINE_SUFFIX})?$`,
+  'u',
+)
 
 export type FilePathRef = {
   /** Exactly what the prose said, line suffix included. Used for "copy path". */
@@ -197,8 +239,8 @@ function buildRef(raw: string, match: RegExpExecArray): FilePathRef | null {
  * `见 lib/foo.ts。` yields `lib/foo.ts` — but only after the trim, because
  * `foo.ts.` must not lose the `.ts` that makes it a file.
  */
-export function matchFilePath(src: string): FilePathRef | null {
-  const match = ANCHORED_FILE_PATH_RE.exec(src)
+function matchPath(src: string, anchoredRe: RegExp): FilePathRef | null {
+  const match = anchoredRe.exec(src)
   if (!match) return null
 
   const trimmed = trimTrailingPunctuation(match[0])
@@ -206,10 +248,14 @@ export function matchFilePath(src: string): FilePathRef | null {
 
   // Re-run against the trimmed text so the captured line suffix belongs to what
   // we actually return (`foo.ts:42.` must not report a line of `42.`).
-  const reMatch = ANCHORED_FILE_PATH_RE.exec(trimmed)
+  const reMatch = anchoredRe.exec(trimmed)
   if (!reMatch || reMatch[0] !== trimmed) return null
 
   return buildRef(trimmed, reMatch)
+}
+
+export function matchFilePath(src: string): FilePathRef | null {
+  return matchPath(src, ANCHORED_FILE_PATH_RE)
 }
 
 /**
@@ -284,15 +330,19 @@ export function splitTextByFilePaths(text: string): FilePathSegment[] {
       continue
     }
 
-    if (start > cursor) {
-      segments.push({ type: 'text', value: text.slice(cursor, start) })
+    const widened = 'url' in found ? null : widenAcrossUnicodeLetters(text, start, found, cursor)
+    const pathStart = widened?.start ?? start
+    const ref = widened?.ref ?? found
+
+    if (pathStart > cursor) {
+      segments.push({ type: 'text', value: text.slice(cursor, pathStart) })
     }
     segments.push(
-      'url' in found
-        ? { type: 'github', value: found.raw, ref: found }
-        : { type: 'path', value: found.raw, ref: found },
+      'url' in ref
+        ? { type: 'github', value: ref.raw, ref }
+        : { type: 'path', value: ref.raw, ref },
     )
-    cursor = start + found.raw.length
+    cursor = pathStart + ref.raw.length
     FILE_PATH_SCAN_RE.lastIndex = cursor
   }
 
@@ -303,18 +353,156 @@ export function splitTextByFilePaths(text: string): FilePathSegment[] {
   return segments
 }
 
+const UNICODE_LETTER_RE = /[^\x00-\x7F]/
+const IS_UNICODE_WORD_RE = /[\p{L}\p{N}]/u
+const TOKEN_CHAR_RE = /[\p{L}\p{N}_.\-@+%/\\~]/u
+
+/**
+ * The ASCII scan stops at the first CJK letter, so a match flush against one is
+ * either a path glued to a CJK verb (`修改了lib/foo.ts`, keep it) or the ASCII
+ * tail of a CJK name (`测试文档1.docx` → `1.docx`, #1423). A tail is recognisable:
+ * it opens with a digit or symbol, sits in a later segment of the token
+ * (`资料/测试文档v1.docx`), or is a lone `/name` cut from a relative path
+ * (`资料/report.docx`). Then the whole whitespace/punctuation-bounded token is
+ * read with the Unicode segment set, and used only if it is one linkable path
+ * ending exactly where the ASCII match did.
+ *
+ * A verb glued to a name that opens with an ASCII letter (`报告v2.docx`) stays
+ * ambiguous with `修改了foo.ts`, and is left as the ASCII match.
+ */
+function widenAcrossUnicodeLetters(
+  text: string,
+  start: number,
+  found: FilePathRef,
+  floor: number,
+): { start: number; ref: FilePathRef } | null {
+  const previous = start > 0 ? text.charAt(start - 1) : ''
+  if (!UNICODE_LETTER_RE.test(previous) || !IS_UNICODE_WORD_RE.test(previous)) return null
+
+  let tokenStart = start
+  while (tokenStart > floor && TOKEN_CHAR_RE.test(text.charAt(tokenStart - 1))) tokenStart -= 1
+  // A drive root: `:` is not a token character, but `D:` opens the path.
+  if (
+    tokenStart - 2 >= floor
+    && text.charAt(tokenStart - 1) === ':'
+    && /[A-Za-z]/.test(text.charAt(tokenStart - 2))
+    && (tokenStart - 2 === floor || !TOKEN_CHAR_RE.test(text.charAt(tokenStart - 3)))
+  ) {
+    tokenStart -= 2
+  }
+
+  const leading = text.slice(tokenStart, start)
+  const rooted = /^(?:~|\.{1,2})?[\\/]|^[A-Za-z]:[\\/]/.test(leading)
+  const startsAtSeparator = /^[\\/]/.test(found.raw)
+  const isTail = rooted
+    || /[\\/]/.test(leading)
+    || /^[\d_.\-@+]/.test(found.raw)
+    || (startsAtSeparator && (found.path.match(/[\\/]/g)?.length ?? 0) === 1)
+  if (!isTail) return null
+
+  const end = start + found.raw.length
+  const ref = parseFilePathRef(text.slice(tokenStart, end))
+  return ref && ref.raw.length === end - tokenStart ? { start: tokenStart, ref } : null
+}
+
+export type UnicodeExtensionName = { start: number; end: number; ref: FilePathRef }
+
+/**
+ * Names made only of non-ASCII letters and an extension: `开题报告.docx`.
+ *
+ * The prose scan never links these, because their text is the same as prose
+ * about formats — `只支持后缀为.docx的文件`, `另存为.pdf格式`. They are returned
+ * for a caller that can confirm them against the disk before showing anything.
+ * A name with an ASCII part in front of the dot (`测试文档1.docx`) is the prose
+ * scan's to read.
+ */
+export function findUnicodeExtensionNames(text: string): UnicodeExtensionName[] {
+  const names: UnicodeExtensionName[] = []
+  let floor = 0
+
+  for (const match of text.matchAll(/\.[A-Za-z0-9]+(?![A-Za-z0-9_])/g)) {
+    const start = match.index ?? 0
+    if (start < floor) continue
+    const previous = start > 0 ? text.charAt(start - 1) : ''
+    if (!UNICODE_LETTER_RE.test(previous) || !IS_UNICODE_WORD_RE.test(previous)) continue
+
+    const widened = widenAcrossUnicodeLetters(text, start, { raw: match[0], path: match[0] }, floor)
+    if (!widened || 'url' in widened.ref) continue
+    const end = widened.start + widened.ref.raw.length
+    names.push({ start: widened.start, end, ref: widened.ref })
+    floor = end
+  }
+
+  return names
+}
+
+const CANDIDATE_STOP_RE = /[\n\r|`*"'<>:：,，.。;；、!！?？“”‘’「」『』《》\[\]\\/]/
+const CANDIDATE_REACH = 60
+
+/**
+ * Every name a bare file mention in prose may really be, longest first, for a
+ * caller that can check them against the disk.
+ *
+ * Text alone cannot settle `报告v2.docx` (verb glued to `v2.docx`, or one CJK
+ * name?), `测试文档1.docx和测试文档2.docx` (where does the second start?) or
+ * `毕业设计（论文）任务书 张三.docx` (spaces and full-width brackets are sentence
+ * material in the scan). So this widens leftwards across spaces and brackets up
+ * to a sentence mark, a line, `floor` or {@link CANDIDATE_REACH} characters, and
+ * trims rightwards at each CJK boundary inside the name. The extension never
+ * moves, and the mention itself (`start`..`end`) is not listed.
+ */
+export function bareNameCandidates(text: string, start: number, end: number, floor: number): string[] {
+  const name = text.slice(start, end)
+  const dot = name.lastIndexOf('.')
+  if (dot <= 0 && !name.startsWith('.')) return []
+
+  let left = start
+  const reach = Math.max(floor, start - CANDIDATE_REACH)
+  while (left > reach && !CANDIDATE_STOP_RE.test(text.charAt(left - 1))) left -= 1
+
+  const candidates: string[] = []
+  for (let i = left; i < start; i += 1) {
+    if (!/\s/.test(text.charAt(i))) candidates.push(text.slice(i, end))
+  }
+  for (let i = start + 1; i < start + Math.max(dot, 0); i += 1) {
+    if (UNICODE_LETTER_RE.test(text.charAt(i - 1)) && !/\s/.test(text.charAt(i))) {
+      candidates.push(text.slice(i, end))
+    }
+  }
+  return candidates
+}
+
 /**
  * Parse a reference that is already known to be one — the href/data attribute
  * round-trip, and inline code spans.
  *
  * Unlike {@link matchFilePath} this requires the WHOLE value to be the path, so
- * `` `curl foo.ts` `` stays a command instead of becoming a link.
+ * `` `curl foo.ts` `` stays a command instead of becoming a link. And because
+ * the boundary is the markdown span rather than the sentence, it runs on the
+ * Unicode-tolerant FULLREF segment set: `` `README-拍摄大纲.md` `` is a file.
  */
 export function parseFilePathRef(value: string): FilePathRef | null {
   const trimmed = value.trim()
   if (!trimmed) return null
-  const ref = matchFilePath(trimmed)
+  const ref = matchPath(trimmed, ANCHORED_FULLREF_PATH_RE)
   return ref && ref.raw === trimmed ? ref : null
+}
+
+/**
+ * A link destination that is a file path — an href already chosen as a whole by
+ * a markdown link, an output card or the address bar.
+ *
+ * Nothing here can bleed into a sentence or a command, so a segment is anything
+ * a filename may hold: `D:/cchaha/cchaha d/记忆.md` and `报告 (1).docx` are real
+ * paths a turn writes, and with FULLREF's set their cards and "Open with" menus
+ * did nothing when clicked (#1556). Code spans keep {@link parseFilePathRef}:
+ * there a space still means `bun test a.test.ts` is a command.
+ */
+export function parseFileHref(value: string): FilePathRef | null {
+  const trimmed = value.trim()
+  if (!trimmed) return null
+  const match = ANCHORED_HREF_PATH_RE.exec(trimmed)
+  return match && match[0] === trimmed ? buildRef(trimmed, match) : null
 }
 
 /** True when `value` is nothing but a single file reference (used for inline code). */

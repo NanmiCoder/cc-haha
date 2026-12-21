@@ -1,10 +1,74 @@
 import { describe, expect, test } from 'bun:test'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { evaluateChangePolicy } from './change-policy'
+import { codeOwnerLogins, evaluateChangePolicy } from './change-policy'
+import { createSandboxedTestEnvironment } from './test-environment'
 
 describe('evaluateChangePolicy', () => {
+  test.each([
+    'scripts/issue-router/cli.ts',
+    'scripts/issue-router/store.ts',
+    'scripts/issue-router/git.ts',
+    'scripts/issue-router/persistence.test.ts',
+    'scripts/issue-router/fixtures/v1.sql',
+    '.agents/workflows/issue-router.md',
+  ])('keeps issue router behavior and its operating contract on policy and persistence checks: %s', (file) => {
+    const result = evaluateChangePolicy([file])
+    expect(result.checks.policy).toBe(true)
+    expect(result.checks.persistence).toBe(true)
+    expect(result.checks.desktop).toBe(false)
+    expect(result.checks.desktopNative).toBe(false)
+    expect(result.checks.server).toBe(false)
+    expect(result.checks.mobile).toBe(false)
+    expect(result.blocked).toBe(false)
+  })
+
+  test('runs issue router regressions in policy and migration tests in persistence checks', () => {
+    const { scripts } = JSON.parse(readFileSync('package.json', 'utf8'))
+    expect(scripts['issue-router']).toBe('bun --no-env-file run scripts/issue-router/cli.ts')
+    expect(scripts['check:issue-router']).toBe('bun --no-env-file test ./scripts/issue-router/')
+    for (const testFile of readdirSync('scripts/issue-router').filter((file) => file.endsWith('.test.ts'))) {
+      expect(scripts['check:policy'].split(/\s+/)).toContain(`./scripts/issue-router/${testFile}`)
+    }
+    const persistence = readFileSync('scripts/quality-gate/persistence-upgrade.ts', 'utf8')
+    expect(persistence).toContain("['bun', '--no-env-file', 'test', './scripts/issue-router/persistence.test.ts']")
+  })
+
+  test('validates mobile archive selection changes without desktop packaging', () => {
+    const result = evaluateChangePolicy(['.easignore'])
+    expect(result.areas).toEqual(['release'])
+    expect(result.checks.mobile).toBe(true)
+    expect(result.checks.policy).toBe(true)
+    expect(result.checks.desktop).toBe(false)
+    expect(result.checks.desktopNative).toBe(false)
+    expect(result.blocked).toBe(false)
+  })
+
+  test.each(['scripts/mobile-release.ts', 'scripts/mobile-release.test.ts', '.github/workflows/release-mobile.yml'])('routes mobile publishing changes through release policy: %s', file => {
+    const result = evaluateChangePolicy([file])
+    expect(result.areas).toContain('release')
+    expect(result.checks.policy).toBe(true)
+  })
+
+  test.each(['mobile/src/app/index.tsx', 'mobile/app.json', 'mobile/bun.lock', 'mobile/plugins/withPinnedWebSockets.js'])('selects mobile checks for %s without desktop packaging', (file) => {
+    const result = evaluateChangePolicy([file])
+    expect(result.areas).toEqual(['mobile'])
+    expect(result.checks.mobile).toBe(true)
+    expect(result.checks.desktop).toBe(false)
+    expect(result.checks.desktopNative).toBe(false)
+  })
+
+  test('selects mobile consumers of shared code without adding unrelated areas', () => {
+    const files = ['src/shared/modelReasoning.ts', 'src/shared/modelReasoning.test.ts']
+    expect(evaluateChangePolicy(files).checks.mobile).toBe(false)
+    const result = evaluateChangePolicy(files, [], ['mobile/src/core/runtimeCatalog.ts'])
+    expect(result.checks.mobile).toBe(true)
+    expect(result.areas).toEqual([])
+    expect(result.blocked).toBe(false)
+    expect(evaluateChangePolicy(['desktop/src/pages/Settings.tsx']).checks.mobile).toBe(false)
+  })
+
   test('blocks CLI core changes without an override label', () => {
     const result = evaluateChangePolicy([
       'src/commands/help.ts',
@@ -30,12 +94,57 @@ describe('evaluateChangePolicy', () => {
     expect(result.checks.server).toBe(true)
   })
 
+  test('lets a CODEOWNER change CLI core without the override label', () => {
+    const owners = codeOwnerLogins('# maintainers\n/src/utils/ @NanmiCoder\n/docs/ @org/docs-team\n')
+    const result = evaluateChangePolicy(
+      ['src/utils/context.ts', 'src/utils/__tests__/context.test.ts'],
+      [],
+      [],
+      { author: 'nanmicoder', codeOwners: owners },
+    )
+
+    expect(result.blocked).toBe(false)
+    expect(result.cliCoreOverride).toBe('codeowner-author')
+    expect(result.cliCoreFiles).toEqual(['src/utils/context.ts', 'src/utils/__tests__/context.test.ts'].sort())
+  })
+
+  test('still requires the label from an author who is not a CODEOWNER', () => {
+    const result = evaluateChangePolicy(
+      ['src/utils/context.ts', 'src/utils/__tests__/context.test.ts'],
+      [],
+      [],
+      { author: 'drive-by-contributor', codeOwners: ['nanmicoder'] },
+    )
+
+    expect(result.blocked).toBe(true)
+    expect(result.cliCoreOverride).toBeNull()
+    expect(result.blockingReasons[0]).toContain('allow-cli-core-change')
+  })
+
+  test('never treats a team handle as an individual CODEOWNER', () => {
+    expect(codeOwnerLogins('* @NanmiCoder @org/maintainers user@example.com\n# @commented')).toEqual(['nanmicoder'])
+    const result = evaluateChangePolicy(['src/utils/context.ts'], [], [], {
+      author: 'org/maintainers',
+      codeOwners: codeOwnerLogins('* @org/maintainers'),
+    })
+    expect(result.cliCoreOverride).toBeNull()
+  })
+
+  test('requires the label when the PR author is unknown', () => {
+    const result = evaluateChangePolicy(['src/utils/context.ts'], ['allow-missing-tests'], [], { codeOwners: ['nanmicoder'] })
+
+    expect(result.blocked).toBe(true)
+    expect(result.cliCoreOverride).toBeNull()
+    const labelled = evaluateChangePolicy(['src/utils/context.ts'], ['allow-cli-core-change', 'allow-missing-tests'])
+    expect(labelled.cliCoreOverride).toBe('label')
+  })
+
   test('keeps docs-only changes on the docs lane', () => {
     const result = evaluateChangePolicy([
       'docs/index.md',
       'site/src/App.tsx',
       'README.md',
-      'README.zh-CN.md',
+      'README.en.md',
     ])
 
     expect(result.blocked).toBe(false)
@@ -91,6 +200,20 @@ describe('evaluateChangePolicy', () => {
 
     expect(result.checks.desktop).toBe(false)
     expect(result.checks.desktopNative).toBe(true)
+  })
+
+  test.each([
+    'native/cu-helper/Sources/cu-helper/VirtualCursor.swift',
+    'native/cu-helper/Tests/CuHelperTests/VirtualCursorResourceTests.swift',
+    'native/cu-helper/Sources/cu-helper/Resources/LensSequence/frame_000.png',
+    'native/cu-helper/Package.swift',
+    'native/cu-helper/build.sh',
+  ])('requires the native and macOS Swift jobs for a standalone change to %s', file => {
+    const result = evaluateChangePolicy([file])
+    expect(result.areas).toEqual(['desktop'])
+    expect(result.checks.desktopNative).toBe(true)
+    expect(result.checks.desktop).toBe(false)
+    expect(result.blocked).toBe(false)
   })
 
   test('routes provider runtime changes to the offline provider contract', () => {
@@ -284,6 +407,96 @@ describe('evaluateChangePolicy', () => {
   })
 })
 
+describe('change-policy NUL-delimited Git paths', () => {
+  test.each(['src/utils/quote"scope.ts', 'src/utils/tab\tscope.ts', 'src/utils/line\nscope.ts'])(
+    'keeps %j intact and enforces its selected checks', async file => {
+      const dir = mkdtempSync(join(tmpdir(), 'change-policy-nul-'))
+      try {
+        const filesPath = join(dir, 'files.nul')
+        const outputPath = join(dir, 'github-output.txt')
+        writeFileSync(filesPath, `${file}\0`)
+        const proc = Bun.spawn([
+          process.execPath, '--no-env-file', 'run', 'scripts/pr/change-policy.ts',
+          '--files0', filesPath, '--no-dependency-graph',
+        ], {
+          cwd: process.cwd(), env: createSandboxedTestEnvironment(join(dir, 'home'), { GITHUB_OUTPUT: outputPath }),
+          stdout: 'pipe', stderr: 'pipe',
+        })
+        const stdout = await new Response(proc.stdout).text()
+        const stderr = await new Response(proc.stderr).text()
+        expect(await proc.exited, stderr).toBe(1)
+        expect(stdout).toContain(file)
+        const outputs = readFileSync(outputPath, 'utf8')
+        for (const check of ['server', 'agent_e2e', 'coverage']) {
+          expect(outputs).toContain(`${check}_checks=true`)
+        }
+        expect(outputs).toContain('blocked=true')
+        expect(outputs).toContain('CLI core changes require')
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
+      }
+    },
+  )
+
+  test.each(['src/utils/truncated.ts', 'src/utils/trailing.ts \0', 'src/utils/literal\\name.ts\0', '\0'])(
+    'fails closed for malformed or lossy Git path input %j', async input => {
+      const dir = mkdtempSync(join(tmpdir(), 'change-policy-invalid-nul-'))
+      try {
+        const filesPath = join(dir, 'files.nul')
+        const outputPath = join(dir, 'github-output.txt')
+        writeFileSync(filesPath, input)
+        const proc = Bun.spawn([
+          process.execPath, '--no-env-file', 'run', 'scripts/pr/change-policy.ts',
+          '--files0', filesPath, '--no-dependency-graph', '--plan-only',
+        ], {
+          cwd: process.cwd(), env: createSandboxedTestEnvironment(join(dir, 'home'), { GITHUB_OUTPUT: outputPath }),
+          stdout: 'pipe', stderr: 'pipe',
+        })
+        const stderr = await new Response(proc.stderr).text()
+        expect(await proc.exited, stderr).not.toBe(0)
+        expect(stderr).toContain('Invalid NUL-delimited Git paths')
+        expect(() => readFileSync(outputPath)).toThrow()
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
+      }
+    },
+  )
+})
+
+describe('change-policy CLI owner exemption', () => {
+  test('publishes the CODEOWNER exemption from the author and base CODEOWNERS files', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'change-policy-owner-'))
+    try {
+      const run = async (author: string) => {
+        const outputPath = join(dir, `github-output-${author}.txt`)
+        writeFileSync(join(dir, 'files.txt'), 'src/utils/context.ts\nsrc/utils/__tests__/context.test.ts\n')
+        writeFileSync(join(dir, 'labels.txt'), '')
+        writeFileSync(join(dir, 'author.txt'), `${author}\n`)
+        writeFileSync(join(dir, 'CODEOWNERS'), '/src/utils/ @NanmiCoder\n')
+        const proc = Bun.spawn([
+          'bun', 'run', 'scripts/pr/change-policy.ts',
+          '--files', join(dir, 'files.txt'),
+          '--labels-file', join(dir, 'labels.txt'),
+          '--author-file', join(dir, 'author.txt'),
+          '--codeowners-file', join(dir, 'CODEOWNERS'),
+          '--plan-only',
+        ], { cwd: process.cwd(), env: { ...process.env, GITHUB_OUTPUT: outputPath }, stdout: 'pipe', stderr: 'pipe' })
+        expect(await proc.exited).toBe(0)
+        return readFileSync(outputPath, 'utf8')
+      }
+
+      const owner = await run('NanmiCoder')
+      expect(owner).toContain('blocked=false')
+      expect(owner).toContain('cli_core_override=codeowner-author')
+      const outsider = await run('someone-else')
+      expect(outsider).toContain('blocked=true')
+      expect(outsider).toContain('cli_core_override=\n')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
 describe('evaluateChangePolicy dependent-file widening', () => {
   test('selects the desktop lane when a root change is imported by desktop code', () => {
     const pathOnly = evaluateChangePolicy(['src/shared/modelReasoning.ts'])
@@ -393,6 +606,30 @@ describe('evaluateChangePolicy dependent-file widening', () => {
       'adapters/telegram/formatting.ts',
       'adapters/telegram/__tests__/formatting.test.ts',
     ]).checks.agentFlow).toBe(false)
+  })
+
+  test('selects the mock-LLM agent lane for any runtime source change', () => {
+    // The lane runs the real CLI agent loop, so a change anywhere in the runtime can
+    // break it — not only the server/WebSocket paths the mock-CLI lane watches.
+    const toolChange = evaluateChangePolicy(['src/tools/BashTool/BashTool.tsx', 'src/tools/BashTool/BashTool.test.ts'])
+    expect(toolChange.checks.agentE2e).toBe(true)
+    expect(toolChange.checks.agentFlow).toBe(false)
+
+    for (const harness of [
+      'scripts/quality-gate/mock-llm/scriptedModel.ts',
+      'scripts/quality-gate/replay/replayServer.ts',
+      'scripts/quality-gate/replay/cassettes/replay-multi-tool.json',
+      'scripts/quality-gate/agent-flow/live.ts',
+      'scripts/quality-gate/sandbox.ts',
+      'bun.lock',
+    ]) {
+      expect(evaluateChangePolicy([harness]).checks.agentE2e, harness).toBe(true)
+    }
+
+    // Desktop-only, docs-only, and agent instruction edits stay out of it.
+    expect(evaluateChangePolicy(['desktop/src/pages/Settings.tsx', 'desktop/src/pages/Settings.test.tsx']).checks.agentE2e).toBe(false)
+    expect(evaluateChangePolicy(['docs/guide/install.md']).checks.agentE2e).toBe(false)
+    expect(evaluateChangePolicy(['src/AGENTS.md']).checks.agentE2e).toBe(false)
   })
 
   test('ignores dependents that are already part of the diff', () => {

@@ -1,8 +1,10 @@
-export type H5RequestKind = 'local-trusted' | 'internal-sdk' | 'h5-browser'
+export type H5RequestKind = 'local-trusted' | 'remote-desktop' | 'internal-sdk' | 'h5-browser'
 export type H5RequestContext = {
   clientAddress: string | null
+  trustedRendererOrigin?: string | null
   localAccessTokenConfigured?: boolean
   localAccessAuthorized?: boolean
+  remoteDesktopAuthorized?: boolean
   internalSdkAuthorized?: boolean
 }
 
@@ -74,6 +76,14 @@ function isLoopbackBrowserOrigin(origin: string): boolean {
   }
 
   return isLoopbackHost(parsed.hostname)
+}
+
+/** Accept only an explicitly configured loopback web origin from the dev launcher. */
+export function resolveTrustedRendererOrigin(value: string | undefined): string | null {
+  if (!value || !isLoopbackBrowserOrigin(value)) return null
+  const parsed = new URL(value)
+  if (parsed.username || parsed.password) return null
+  return parsed.origin
 }
 
 function pathnameDirectory(pathname: string): string {
@@ -187,6 +197,12 @@ function isLocalDesktopOrNavigationOrigin(
 ): boolean {
   if (!origin) return !isCrossSiteSubresource(request.headers)
   if (LOCAL_DESKTOP_ORIGINS.has(origin)) return true
+  // Chromium omits Authorization on CORS preflight. Exempt only the dev
+  // launcher's exact origin and only OPTIONS; real requests still need the
+  // desktop process credential, including the H5 control plane.
+  if (request.method === 'OPTIONS' &&
+    origin === context.trustedRendererOrigin &&
+    request.headers.has('Access-Control-Request-Method')) return true
 
   // A configured process credential distinguishes the Electron renderer from
   // arbitrary pages served by another loopback process. Keep tokenless
@@ -253,7 +269,9 @@ export function classifyH5Request(
   const origin = request.headers.get('Origin')
   const localTrusted = isLocalTrustedRequest(request, url, context, origin)
   if (isFilesystemCapabilityPath(url.pathname)) {
-    return localTrusted ? 'local-trusted' : 'h5-browser'
+    if (localTrusted) return 'local-trusted'
+    if (context.remoteDesktopAuthorized === true) return 'remote-desktop'
+    return 'h5-browser'
   }
 
   if (url.pathname.startsWith('/sdk/') && (localTrusted || context.internalSdkAuthorized)) {
@@ -262,6 +280,10 @@ export function classifyH5Request(
 
   if (localTrusted) {
     return 'local-trusted'
+  }
+
+  if (context.remoteDesktopAuthorized === true) {
+    return 'remote-desktop'
   }
 
   return 'h5-browser'
@@ -322,8 +344,41 @@ function isH5ProtectedCapabilityPath(pathname: string): boolean {
 }
 
 export function isH5AccessControlPath(pathname: string): boolean {
-  return pathname.startsWith('/api/h5-access') &&
-    pathname !== '/api/h5-access/verify'
+  const normalizedPath = normalizeApiPath(pathname)
+  return normalizedPath.startsWith('/api/h5-access') &&
+    normalizedPath !== '/api/h5-access/verify'
+}
+
+/**
+ * Endpoints that irreversibly destroy user data in a single request. The H5
+ * token is minted for a paired phone's convenience, not for bulk deletion, so
+ * these require the desktop process token even though they sit under the
+ * ordinary `/api` surface.
+ */
+const LOCAL_CREDENTIAL_ONLY_PATHS: ReadonlySet<string> = new Set([
+  '/api/settings/session-cleanup',
+  '/api/adapters/runtime/restart',
+  '/api/server-pair/create',
+  '/api/server-pair/status',
+  '/api/server-pair/cancel',
+])
+
+/**
+ * Compare paths the way the router routes them (`split('/').filter(Boolean)`)
+ * so `/x/y/`, `//x/y` and `/x/y` cannot slip past a gated endpoint by changing
+ * the URL shape — the handler still matches all three.
+ */
+function normalizeApiPath(pathname: string): string {
+  return `/${pathname.split('/').filter(Boolean).join('/')}`
+}
+
+export function isLocalCredentialOnlyPath(pathname: string): boolean {
+  const normalized = normalizeApiPath(pathname)
+  return (
+    LOCAL_CREDENTIAL_ONLY_PATHS.has(normalized) ||
+    normalized === '/api/server-auth' ||
+    normalized.startsWith('/api/server-auth/')
+  )
 }
 
 /**
@@ -334,13 +389,19 @@ export function isH5AccessControlPath(pathname: string): boolean {
  * same box must not be able to publish the user's sessions to the network.
  * This is the boundary `harden desktop request isolation` set out to protect,
  * and it is kept here instead of being applied to every local request.
+ *
+ * `LOCAL_CREDENTIAL_ONLY_PATHS` joins it for the same reason from the other
+ * direction: a stolen H5 token must not be able to wipe the machine's history.
  */
 export function requiresLocalAccessCredential(
   pathname: string,
   context: H5RequestContext,
 ): boolean {
+  if (context.remoteDesktopAuthorized === true) return false
   if (!context.localAccessTokenConfigured) return false
-  if (!isH5AccessControlPath(pathname)) return false
+  if (!isH5AccessControlPath(pathname) && !isLocalCredentialOnlyPath(pathname)) {
+    return false
+  }
   return context.localAccessAuthorized !== true
 }
 

@@ -1,6 +1,7 @@
 import { isInlineImagePath } from './attachmentImages'
 import { isDesktopRuntime } from './desktopRuntime'
 import { getDesktopHost } from './desktopHost'
+import { isRemoteServerMode } from './serverModeState'
 
 export type ComposerAttachment = {
   id: string
@@ -16,6 +17,7 @@ export type ComposerAttachment = {
   diffSide?: 'old' | 'new'
   hunkId?: string
   note?: string
+  referenceKind?: 'chat-selection'
   quote?: string
 }
 
@@ -46,6 +48,78 @@ export function pathsToComposerAttachments(filePaths: string[]): ComposerAttachm
     .map(pathToComposerAttachment)
 }
 
+const MAX_CACHED_DESKTOP_PREVIEWS = 128
+const desktopImagePreviewCache = new Map<string, string>()
+
+export function rememberDesktopImagePreview(filePath: string, previewUrl: string): void {
+  if (!filePath || !previewUrl) return
+  if (desktopImagePreviewCache.has(filePath)) {
+    desktopImagePreviewCache.delete(filePath)
+  } else if (desktopImagePreviewCache.size >= MAX_CACHED_DESKTOP_PREVIEWS) {
+    const oldestKey = desktopImagePreviewCache.keys().next().value
+    if (oldestKey !== undefined) desktopImagePreviewCache.delete(oldestKey)
+  }
+  desktopImagePreviewCache.set(filePath, previewUrl)
+}
+
+export function getCachedDesktopImagePreview(filePath: string | undefined): string | undefined {
+  if (!filePath || !isDesktopRuntime() || isRemoteServerMode()) return undefined
+  return desktopImagePreviewCache.get(filePath)
+}
+
+export function clearDesktopImagePreviewCache(): void {
+  desktopImagePreviewCache.clear()
+}
+
+export async function readDesktopImagePreview(filePath: string): Promise<string | null> {
+  const host = getDesktopHost()
+  if (!host.isDesktop || isRemoteServerMode() || !filePath) return null
+
+  const fresh = await host.files.readImagePreview(filePath).catch(() => null)
+  if (fresh) {
+    rememberDesktopImagePreview(filePath, fresh)
+    return fresh
+  }
+  return desktopImagePreviewCache.get(filePath) ?? null
+}
+
+type DesktopPreviewCandidate = {
+  type: 'image' | 'file'
+  path?: string
+  data?: string
+  previewUrl?: string
+}
+
+/**
+ * Fills `previewUrl` for path-only images by reading them in the desktop host.
+ *
+ * The gallery's server-backed preview only serves `$HOME`, the OS temp dir and
+ * app storage. Files the composer already accepted can live elsewhere (screenshot
+ * tools keep clipboard temp files under their own install dir), and a 403 there
+ * silently degraded the attachment to a filename chip. A small in-memory
+ * thumbnail sidesteps that allow-list and survives the source file being cleaned.
+ */
+export async function withDesktopImagePreviews<T extends DesktopPreviewCandidate>(
+  attachments: T[],
+): Promise<T[]> {
+  const host = getDesktopHost()
+  if (!host.isDesktop || isRemoteServerMode()) return attachments
+
+  return Promise.all(attachments.map(async (attachment) => {
+    if (attachment.type !== 'image' || attachment.data || !attachment.path) {
+      return attachment
+    }
+    if (attachment.previewUrl) {
+      if (/^data:image\//i.test(attachment.previewUrl)) {
+        rememberDesktopImagePreview(attachment.path, attachment.previewUrl)
+      }
+      return attachment
+    }
+    const previewUrl = await readDesktopImagePreview(attachment.path)
+    return previewUrl ? { ...attachment, previewUrl } : attachment
+  }))
+}
+
 export function dataTransferHasFiles(dataTransfer: DataTransfer): boolean {
   const types = Array.from(dataTransfer.types ?? [])
   const items = Array.from(dataTransfer.items ?? [])
@@ -70,9 +144,22 @@ export async function dataTransferToComposerAttachments(dataTransfer: DataTransf
   return filesToComposerAttachments(getDataTransferFiles(dataTransfer))
 }
 
+const SUPPORTED_INLINE_IMAGE_MIME_TYPES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/gif',
+  'image/webp',
+])
+
+export function isSupportedImageFile(file: Pick<File, 'type' | 'name'>): boolean {
+  const mime = file.type.trim().toLowerCase()
+  if (mime) return SUPPORTED_INLINE_IMAGE_MIME_TYPES.has(mime)
+  return isInlineImagePath(file.name)
+}
+
 export async function selectNativeFileAttachments(): Promise<ComposerAttachment[] | null> {
   const host = getDesktopHost()
-  if (!host.isDesktop || !host.capabilities.dialogs) return null
+  if (!host.isDesktop || !host.capabilities.dialogs || isRemoteServerMode()) return null
 
   try {
     const selected = await host.dialogs.open({
@@ -80,9 +167,28 @@ export async function selectNativeFileAttachments(): Promise<ComposerAttachment[
       directory: false,
     })
     const paths = normalizeDialogSelection(selected)
-    return pathsToComposerAttachments(paths)
+    return withDesktopImagePreviews(pathsToComposerAttachments(paths))
   } catch (error) {
     console.warn('[attachments] Native file picker failed; falling back to browser file input', error)
+    return null
+  }
+}
+
+export async function selectNativeImageAttachments(): Promise<ComposerAttachment[] | null> {
+  const host = getDesktopHost()
+  if (!host.isDesktop || !host.capabilities.dialogs || isRemoteServerMode()) return null
+
+  try {
+    const selected = await host.dialogs.open({
+      multiple: true,
+      directory: false,
+      filters: [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp'] }],
+    })
+    const paths = normalizeDialogSelection(selected)
+    const images = pathsToComposerAttachments(paths).filter((attachment) => attachment.type === 'image')
+    return withDesktopImagePreviews(images)
+  } catch (error) {
+    console.warn('[attachments] Native image picker failed; falling back to browser file input', error)
     return null
   }
 }
@@ -90,7 +196,9 @@ export async function selectNativeFileAttachments(): Promise<ComposerAttachment[
 export async function filesToComposerAttachments(files: FileList | File[]): Promise<ComposerAttachment[]> {
   const entries = Array.from(files)
   const attachments = await Promise.all(entries.map(fileToComposerAttachment))
-  return attachments.filter((attachment): attachment is ComposerAttachment => !!attachment)
+  return withDesktopImagePreviews(
+    attachments.filter((attachment): attachment is ComposerAttachment => !!attachment),
+  )
 }
 
 function normalizeDialogSelection(selected: string | string[] | null): string[] {
@@ -105,7 +213,7 @@ function getNativeFilePath(file: File): string | undefined {
 }
 
 async function fileToComposerAttachment(file: File): Promise<ComposerAttachment | null> {
-  const nativePath = isDesktopRuntime() ? getNativeFilePath(file) : undefined
+  const nativePath = isDesktopRuntime() && !isRemoteServerMode() ? getNativeFilePath(file) : undefined
   if (nativePath) {
     return pathToComposerAttachment(nativePath)
   }

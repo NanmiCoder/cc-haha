@@ -28,6 +28,7 @@ describe('resolveCors', () => {
         'Access-Control-Allow-Origin': 'https://example.com',
         'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
         'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+        'Access-Control-Expose-Headers': 'Server-Timing, X-Request-Id',
         'Access-Control-Max-Age': '86400',
         Vary: 'Origin',
       },
@@ -46,6 +47,7 @@ describe('resolveCors', () => {
       headers: {
         'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
         'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+        'Access-Control-Expose-Headers': 'Server-Timing, X-Request-Id',
         'Access-Control-Max-Age': '86400',
         Vary: 'Origin',
       },
@@ -65,6 +67,7 @@ describe('resolveCors', () => {
         'Access-Control-Allow-Origin': 'https://allowed.example.com',
         'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
         'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+        'Access-Control-Expose-Headers': 'Server-Timing, X-Request-Id',
         'Access-Control-Max-Age': '86400',
         Vary: 'Origin',
       },
@@ -154,5 +157,23 @@ describe('resolveCors', () => {
     expect(result.allowed).toBe(true)
     expect(result.rejected).toBe(false)
     expect(result.headers['Access-Control-Allow-Origin']).toBe('http://192.168.0.20:3456')
+  })
+
+  it('rejects Origin: null in H5 mode unless allowNullOrigin is explicitly granted for authenticated desktop callers', async () => {
+    const blocked = await resolveCors('null', 'http://192.168.0.20:3456', {
+      h5Enabled: true,
+      isOriginAllowed: async () => false,
+    })
+    expect(blocked.allowed).toBe(false)
+    expect(blocked.rejected).toBe(true)
+
+    const allowed = await resolveCors('null', 'http://192.168.0.20:3456', {
+      h5Enabled: true,
+      allowNullOrigin: true,
+      isOriginAllowed: async () => false,
+    })
+    expect(allowed.allowed).toBe(true)
+    expect(allowed.rejected).toBe(false)
+    expect(allowed.headers['Access-Control-Allow-Origin']).toBe('null')
   })
 })

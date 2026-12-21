@@ -1,8 +1,10 @@
 #!/usr/bin/env bun
 
-import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
-import { dirname, join, relative, resolve } from 'node:path'
+import { tmpdir } from 'node:os'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { createSandboxedTestEnvironment } from '../../pr/test-environment'
 
 export type PackageSmokePlatform = 'macos' | 'windows' | 'linux'
 export type PackageSmokeArch = 'x64' | 'arm64'
@@ -19,9 +21,12 @@ type InspectOptions = {
   arch?: PackageSmokeArch
   artifactsDir?: string
   requireMacosGatekeeper?: boolean
+  requireMacosComputerUseSigning?: boolean
+  maxLinuxGlibc?: string
   packageKind?: PackageKind
   commandRunner?: PackageSmokeCommandRunner
   hostPlatform?: string
+  hostArch?: string
 }
 
 export type PackageSmokeArgs = {
@@ -29,6 +34,8 @@ export type PackageSmokeArgs = {
   arch?: PackageSmokeArch
   artifactsDir?: string
   requireMacosGatekeeper?: boolean
+  requireMacosComputerUseSigning?: boolean
+  maxLinuxGlibc?: string
   packageKind?: PackageKind
 }
 
@@ -60,10 +67,17 @@ type PackageSmokeCommandResult = {
   stderr?: string
 }
 
-type PackageSmokeCommandRunner = (command: string, args: string[]) => PackageSmokeCommandResult
+type PackageSmokeCommandOptions = {
+  cwd: string
+  env: Record<string, string>
+  timeout: number
+  maxBuffer: number
+}
+
+type PackageSmokeCommandRunner = (command: string, args: string[], options?: PackageSmokeCommandOptions) => PackageSmokeCommandResult
 
 function usage() {
-  return 'Usage: bun run test:package-smoke --platform <macos|windows|linux> [--arch <x64|arm64>] [--package-kind <auto|dir|release>] [--artifacts-dir <path>] [--require-macos-gatekeeper]'
+  return 'Usage: bun run test:package-smoke --platform <macos|windows|linux> [--arch <x64|arm64>] [--package-kind <auto|dir|release>] [--artifacts-dir <path>] [--require-macos-gatekeeper] [--require-macos-computer-use-signing] [--max-linux-glibc <major.minor>]'
 }
 
 function readArgValue(argv: string[], index: number, flag: string) {
@@ -79,6 +93,8 @@ export function parsePackageSmokeArgs(argv: string[]): PackageSmokeArgs {
   let arch: PackageSmokeArch | undefined
   let artifactsDir: string | undefined
   let requireMacosGatekeeper = false
+  let requireMacosComputerUseSigning = false
+  let maxLinuxGlibc: string | undefined
   let packageKind: PackageKind = 'auto'
 
   for (let index = 0; index < argv.length; index += 1) {
@@ -126,6 +142,21 @@ export function parsePackageSmokeArgs(argv: string[]): PackageSmokeArgs {
       requireMacosGatekeeper = true
       continue
     }
+
+    if (arg === '--require-macos-computer-use-signing') {
+      requireMacosComputerUseSigning = true
+      continue
+    }
+
+    if (arg === '--max-linux-glibc') {
+      const value = readArgValue(argv, index, arg)
+      if (!/^\d+\.\d+$/.test(value)) {
+        throw new Error(`Unsupported --max-linux-glibc value: ${value}. Expected <major.minor>, for example 2.28.\n${usage()}`)
+      }
+      maxLinuxGlibc = value
+      index += 1
+      continue
+    }
   }
 
   if (!platform) {
@@ -137,6 +168,8 @@ export function parsePackageSmokeArgs(argv: string[]): PackageSmokeArgs {
     arch,
     artifactsDir,
     requireMacosGatekeeper,
+    requireMacosComputerUseSigning,
+    maxLinuxGlibc,
     packageKind,
   }
 }
@@ -195,6 +228,23 @@ function addBundledRipgrepLicenseChecks(
       `${platformLabel} ripgrep license (${fileName})`,
       join(licensesDir, fileName),
     )
+  }
+}
+
+function addNativeDesktopRuntimeChecks(
+  report: PackageSmokeReport,
+  rootDir: string,
+  sidecarDir: string,
+  platform: 'Windows' | 'Linux',
+) {
+  const binary = platform === 'Windows' ? 'agent-desktop.exe' : 'agent-desktop'
+  addPresenceCheck(report, rootDir, `${platform} native Computer Use binary`, join(sidecarDir, binary))
+  addPresenceCheck(report, rootDir, `${platform} native Computer Use manifest`, join(sidecarDir, 'agent-desktop-manifest.json'))
+  if (platform === 'Linux') {
+    addPresenceCheck(report, rootDir, 'Linux native Computer Use clipboard owner', join(sidecarDir, 'agent-desktop-linux-clipboard-owner'))
+  }
+  for (const file of ['LICENSE', 'NOTICE', 'THIRD-PARTY-NOTICES', 'UPSTREAM.json', 'PATCHES.md']) {
+    addPresenceCheck(report, rootDir, `${platform} native Computer Use license (${file})`, join(sidecarDir, 'agent-desktop-licenses', file))
   }
 }
 
@@ -272,6 +322,266 @@ function addMatchCheck(
     label,
     path: toRelative(rootDir, fallbackPath),
   })
+}
+
+type MachOArch = 'arm64' | 'x86_64'
+
+const MACHO_CPU_TYPES: Record<number, MachOArch> = {
+  [0x0100000c]: 'arm64',
+  [0x01000007]: 'x86_64',
+}
+
+export function parseMachOArchitectures(bytes: Uint8Array): MachOArch[] {
+  const buffer = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  if (buffer.length < 8) return []
+  const architectures = new Set<MachOArch>()
+  const addCpu = (value: number) => {
+    const arch = MACHO_CPU_TYPES[value >>> 0]
+    if (arch) architectures.add(arch)
+  }
+
+  const littleMagic = buffer.readUInt32LE(0)
+  const bigMagic = buffer.readUInt32BE(0)
+  if (littleMagic === 0xfeedface || littleMagic === 0xfeedfacf) {
+    addCpu(buffer.readUInt32LE(4))
+    return [...architectures]
+  }
+  if (bigMagic === 0xfeedface || bigMagic === 0xfeedfacf) {
+    addCpu(buffer.readUInt32BE(4))
+    return [...architectures]
+  }
+
+  const fat64 = bigMagic === 0xcafebabf || littleMagic === 0xcafebabf
+  const fat32 = bigMagic === 0xcafebabe || littleMagic === 0xcafebabe
+  if (!fat32 && !fat64) return []
+  const bigEndian = bigMagic === 0xcafebabe || bigMagic === 0xcafebabf
+  const readU32 = (offset: number) => bigEndian
+    ? buffer.readUInt32BE(offset)
+    : buffer.readUInt32LE(offset)
+  const count = readU32(4)
+  const stride = fat64 ? 32 : 20
+  for (let index = 0; index < count; index += 1) {
+    const offset = 8 + index * stride
+    if (offset + 4 > buffer.length) return []
+    addCpu(readU32(offset))
+  }
+  return [...architectures].sort()
+}
+
+function decodeMachOVersion(encoded: number): string {
+  const major = (encoded >>> 16) & 0xffff
+  const minor = (encoded >>> 8) & 0xff
+  const patch = encoded & 0xff
+  return patch > 0 ? `${major}.${minor}.${patch}` : `${major}.${minor}`
+}
+
+function parseThinMachOMinimumVersion(
+  buffer: Buffer,
+  start: number,
+  length: number,
+): string | null {
+  if (length < 28 || start < 0 || start + length > buffer.length) return null
+  const littleMagic = buffer.readUInt32LE(start)
+  const bigMagic = buffer.readUInt32BE(start)
+  const littleEndian = littleMagic === 0xfeedface || littleMagic === 0xfeedfacf
+  const bigEndian = bigMagic === 0xfeedface || bigMagic === 0xfeedfacf
+  if (!littleEndian && !bigEndian) return null
+  const readU32 = (offset: number) => littleEndian
+    ? buffer.readUInt32LE(offset)
+    : buffer.readUInt32BE(offset)
+  const is64Bit = (littleEndian ? littleMagic : bigMagic) === 0xfeedfacf
+  const commandCount = readU32(start + 16)
+  let cursor = start + (is64Bit ? 32 : 28)
+  const end = start + length
+  for (let index = 0; index < commandCount; index += 1) {
+    if (cursor + 8 > end) return null
+    const command = readU32(cursor)
+    const commandSize = readU32(cursor + 4)
+    if (commandSize < 8 || cursor + commandSize > end) return null
+    if (command === 0x32 && commandSize >= 24) {
+      // LC_BUILD_VERSION.minos
+      return decodeMachOVersion(readU32(cursor + 12))
+    }
+    if (command === 0x24 && commandSize >= 16) {
+      // Legacy LC_VERSION_MIN_MACOSX.version
+      return decodeMachOVersion(readU32(cursor + 8))
+    }
+    cursor += commandSize
+  }
+  return null
+}
+
+export function parseMachOMinimumMacosVersions(bytes: Uint8Array): string[] {
+  const buffer = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  if (buffer.length < 8) return []
+  const bigMagic = buffer.readUInt32BE(0)
+  const fat64 = bigMagic === 0xcafebabf || bigMagic === 0xbfbafeca
+  const fat32 = bigMagic === 0xcafebabe || bigMagic === 0xbebafeca
+  if (!fat32 && !fat64) {
+    const version = parseThinMachOMinimumVersion(buffer, 0, buffer.length)
+    return version ? [version] : []
+  }
+
+  const bigEndian = bigMagic === 0xcafebabe || bigMagic === 0xcafebabf
+  const readU32 = (offset: number) => bigEndian
+    ? buffer.readUInt32BE(offset)
+    : buffer.readUInt32LE(offset)
+  const readU64 = (offset: number) => Number(bigEndian
+    ? buffer.readBigUInt64BE(offset)
+    : buffer.readBigUInt64LE(offset))
+  const count = readU32(4)
+  const stride = fat64 ? 32 : 20
+  const versions = new Set<string>()
+  for (let index = 0; index < count; index += 1) {
+    const entry = 8 + index * stride
+    if (entry + stride > buffer.length) return []
+    const offset = fat64 ? readU64(entry + 8) : readU32(entry + 8)
+    const size = fat64 ? readU64(entry + 16) : readU32(entry + 12)
+    const version = parseThinMachOMinimumVersion(buffer, offset, size)
+    if (!version) return []
+    versions.add(version)
+  }
+  return [...versions].sort()
+}
+
+const ELF_MACHINES: Record<number, PackageSmokeArch> = {
+  0x3e: 'x64',
+  0xb7: 'arm64',
+}
+
+function parseElfArchitecture(bytes: Uint8Array): PackageSmokeArch | null {
+  const buffer = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  if (buffer.length < 20 || buffer.readUInt32BE(0) !== 0x7f454c46) return null
+  const machine = buffer[5] === 2 ? buffer.readUInt16BE(18) : buffer.readUInt16LE(18)
+  return ELF_MACHINES[machine] ?? null
+}
+
+const SHT_GNU_VERNEED = 0x6ffffffe
+
+function compareGlibcVersions(left: string, right: string) {
+  const leftParts = left.replace(/^GLIBC_/, '').split('.').map(Number)
+  const rightParts = right.replace(/^GLIBC_/, '').split('.').map(Number)
+  for (let index = 0; index < Math.max(leftParts.length, rightParts.length); index += 1) {
+    const difference = (leftParts[index] ?? 0) - (rightParts[index] ?? 0)
+    if (difference !== 0) return difference
+  }
+  return 0
+}
+
+// The GLIBC_x.y symbol versions a little-endian ELF64 object requires, read from
+// its version-needs section like `objdump -T`. Returns null when they cannot be read.
+export function parseElfGlibcVersions(bytes: Uint8Array): string[] | null {
+  const buffer = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  if (buffer.length < 64 || buffer.readUInt32BE(0) !== 0x7f454c46 || buffer[4] !== 2 || buffer[5] !== 1) return null
+  try {
+    const sectionTableOffset = Number(buffer.readBigUInt64LE(0x28))
+    const sectionHeaderSize = buffer.readUInt16LE(0x3a)
+    const sectionCount = buffer.readUInt16LE(0x3c)
+    const sectionAt = (index: number) => {
+      const header = sectionTableOffset + index * sectionHeaderSize
+      return {
+        type: buffer.readUInt32LE(header + 4),
+        offset: Number(buffer.readBigUInt64LE(header + 24)),
+        link: buffer.readUInt32LE(header + 40),
+      }
+    }
+    const readString = (offset: number) => {
+      const end = buffer.indexOf(0, offset)
+      if (end < 0) throw new RangeError('Unterminated ELF string')
+      return buffer.toString('latin1', offset, end)
+    }
+
+    let foundVersionNeeds = false
+    const versions = new Set<string>()
+    for (let index = 0; index < sectionCount; index += 1) {
+      const section = sectionAt(index)
+      if (section.type !== SHT_GNU_VERNEED) continue
+      foundVersionNeeds = true
+      const stringTableOffset = sectionAt(section.link).offset
+      // Elf64_Verneed { vn_version, vn_cnt, vn_file, vn_aux, vn_next }
+      for (let need = section.offset; ; ) {
+        let aux = need + buffer.readUInt32LE(need + 8)
+        for (let count = buffer.readUInt16LE(need + 2); count > 0; count -= 1) {
+          // Elf64_Vernaux { vna_hash, vna_flags, vna_other, vna_name, vna_next }
+          const name = readString(stringTableOffset + buffer.readUInt32LE(aux + 8))
+          if (/^GLIBC_\d+(?:\.\d+)*$/.test(name)) versions.add(name)
+          const nextAux = buffer.readUInt32LE(aux + 12)
+          if (nextAux === 0) break
+          aux += nextAux
+        }
+        const nextNeed = buffer.readUInt32LE(need + 12)
+        if (nextNeed === 0) break
+        need += nextNeed
+      }
+    }
+    return foundVersionNeeds ? [...versions].sort(compareGlibcVersions) : null
+  } catch {
+    return null
+  }
+}
+
+function addExactMachOArchitectureCheck(
+  report: PackageSmokeReport,
+  rootDir: string,
+  label: string,
+  targetPath: string,
+  expected: MachOArch,
+) {
+  const record = { label, path: toRelative(rootDir, targetPath) }
+  try {
+    const actual = parseMachOArchitectures(readFileSync(targetPath))
+    if (actual.length === 1 && actual[0] === expected) {
+      report.passedChecks.push(record)
+      return
+    }
+    report.notes.push(`${label} expected ${expected}, found ${actual.join(', ') || 'not Mach-O'}.`)
+  } catch (error) {
+    report.notes.push(`${label} could not be inspected: ${String(error)}`)
+  }
+  report.missingChecks.push(record)
+}
+
+function addHelperMinimumSystemCheck(
+  report: PackageSmokeReport,
+  rootDir: string,
+  infoPlistPath: string,
+) {
+  const label = 'macOS cu-helper minimum system version (14.4)'
+  const record = { label, path: toRelative(rootDir, infoPlistPath) }
+  try {
+    const plist = readFileSync(infoPlistPath, 'utf8')
+    const version = plist.match(
+      /<key>LSMinimumSystemVersion<\/key>\s*<string>([^<]+)<\/string>/,
+    )?.[1]?.trim()
+    if (version === '14.4') {
+      report.passedChecks.push(record)
+      return
+    }
+    report.notes.push(`${label} expected 14.4, found ${version ?? 'missing'}.`)
+  } catch (error) {
+    report.notes.push(`${label} could not be inspected: ${String(error)}`)
+  }
+  report.missingChecks.push(record)
+}
+
+function addHelperMachOMinimumSystemCheck(
+  report: PackageSmokeReport,
+  rootDir: string,
+  helperExecutable: string,
+) {
+  const label = 'macOS cu-helper Mach-O deployment target (14.4)'
+  const record = { label, path: toRelative(rootDir, helperExecutable) }
+  try {
+    const versions = parseMachOMinimumMacosVersions(readFileSync(helperExecutable))
+    if (versions.length > 0 && versions.every(version => version === '14.4')) {
+      report.passedChecks.push(record)
+      return
+    }
+    report.notes.push(`${label} expected 14.4, found ${versions.join(', ') || 'missing'}.`)
+  } catch (error) {
+    report.notes.push(`${label} could not be inspected: ${String(error)}`)
+  }
+  report.missingChecks.push(record)
 }
 
 function parseUpdateMetadataReferences(content: string) {
@@ -358,15 +668,109 @@ function collectDiagnosticLines(output: string, limit = 3) {
     .slice(0, limit)
 }
 
-function defaultCommandRunner(command: string, args: string[]): PackageSmokeCommandResult {
+function defaultCommandRunner(command: string, args: string[], options?: PackageSmokeCommandOptions): PackageSmokeCommandResult {
   const result = spawnSync(command, args, {
     encoding: 'utf8',
+    ...options,
   })
 
   return {
     status: result.status,
     stdout: result.stdout ?? '',
-    stderr: result.stderr ?? '',
+    stderr: result.error?.message ?? result.stderr ?? '',
+  }
+}
+
+function assertCursorResourcesContained(helperApp: string, directory: string) {
+  const app = realpathSync(helperApp)
+  const pending = [directory]
+  const visited = new Set<string>()
+  while (pending.length > 0) {
+    const target = pending.pop()!
+    const canonical = realpathSync(target)
+    const withinApp = relative(app, canonical)
+    if (isAbsolute(withinApp) || withinApp === '..' || normalizePath(withinApp).startsWith('../')) {
+      throw new Error(`cursor resource escapes the helper app: ${target}`)
+    }
+    if (visited.has(canonical)) continue
+    visited.add(canonical)
+    const entry = statSync(target)
+    if (entry.isDirectory()) pending.push(...readdirSync(target).map(name => join(target, name)))
+    else if (!entry.isFile()) throw new Error(`cursor resource is not a regular file: ${target}`)
+  }
+}
+
+function addMacosCursorResourceCheck(
+  report: PackageSmokeReport,
+  rootDir: string,
+  helperApp: string,
+  options: InspectOptions,
+) {
+  const sequenceRelative = 'Contents/Resources/cu-helper_cc-haha-computer-use.bundle/LensSequence'
+  const sourceDirectory = join(helperApp, sequenceRelative)
+  const structureLabel = 'macOS cu-helper cursor resource directory'
+  const executionLabel = 'macOS relocated cu-helper cursor resource execution'
+  const record = { label: executionLabel, path: toRelative(rootDir, helperApp) }
+  let probeRoot: string | undefined
+  try {
+    if (!statSync(sourceDirectory).isDirectory()) throw new Error('LensSequence is not a directory')
+    assertCursorResourcesContained(helperApp, sourceDirectory)
+    report.passedChecks.push({ label: structureLabel, path: toRelative(rootDir, sourceDirectory) })
+  } catch (error) {
+    report.missingChecks.push({ label: structureLabel, path: toRelative(rootDir, sourceDirectory) })
+    report.notes.push(`${structureLabel} failed: ${error instanceof Error ? error.message : String(error)}`)
+    return
+  }
+  if (report.hostPlatform !== 'macos') {
+    report.notes.push(`SKIPPED: ${executionLabel}; host platform is ${report.hostPlatform}.`)
+    return
+  }
+  const hostArch = options.hostArch ?? process.arch
+  const hostMachOArch = hostArch === 'x64' ? 'x86_64' : hostArch
+  const targetArch = report.arch === 'x64' ? 'x86_64' : report.arch
+  if (targetArch && targetArch !== hostMachOArch) {
+    report.notes.push(`SKIPPED: ${executionLabel}; target ${targetArch}, host ${hostMachOArch}. Only package structure was checked.`)
+    return
+  }
+  try {
+    const inner = 'Contents/MacOS/cc-haha-computer-use'
+    const architectures = parseMachOArchitectures(readFileSync(join(helperApp, inner)))
+    if (!architectures.includes(hostMachOArch as MachOArch)) {
+      if (architectures.length === 0) throw new Error('helper has no recognized Mach-O architecture')
+      report.notes.push(`SKIPPED: ${executionLabel}; binary ${architectures.join(',')}, host ${hostMachOArch}. Only package structure was checked.`)
+      return
+    }
+    probeRoot = mkdtempSync(join(tmpdir(), 'cc-haha-packaged-cursor-'))
+    const app = join(probeRoot, 'Relocated Helper.app')
+    cpSync(helperApp, app, { recursive: true, verbatimSymlinks: true })
+    assertCursorResourcesContained(app, join(app, sequenceRelative))
+    const expected = realpathSync(join(app, sequenceRelative))
+    const home = join(probeRoot, 'home')
+    mkdirSync(home)
+    const env = createSandboxedTestEnvironment(home, {
+      PATH: '/usr/bin:/bin:/usr/sbin:/sbin', CFFIXED_USER_HOME: home,
+    }, {})
+    const result = (options.commandRunner ?? defaultCommandRunner)(join(app, inner), ['--probe-cursor-resources'], {
+      cwd: probeRoot, env, timeout: 10_000, maxBuffer: 1024 * 1024,
+    })
+    if (result.status !== 0) throw new Error(`probe exited with status ${result.status}: ${result.stderr ?? ''}`)
+    const resources = JSON.parse(result.stdout ?? '') as Record<string, unknown>
+    if (!resources || typeof resources.resourceDirectory !== 'string'
+      || !isAbsolute(resources.resourceDirectory)
+      || realpathSync(resources.resourceDirectory) !== expected) {
+      throw new Error('probe did not load resources from the relocated final package')
+    }
+    if (!Number.isSafeInteger(resources.frameCount) || (resources.frameCount as number) < 0
+      || resources.proceduralFallback !== (resources.frameCount === 0)) {
+      throw new Error('probe returned invalid cursor frame/fallback diagnostics')
+    }
+    report.passedChecks.push(record)
+    report.notes.push(`${executionLabel}: executed ${hostMachOArch}, frames=${resources.frameCount}, proceduralFallback=${resources.proceduralFallback}. No GUI or input was requested.`)
+  } catch (error) {
+    report.missingChecks.push(record)
+    report.notes.push(`${executionLabel} failed: ${error instanceof Error ? error.message : String(error)}`)
+  } finally {
+    if (probeRoot) rmSync(probeRoot, { recursive: true, force: true })
   }
 }
 
@@ -409,6 +813,104 @@ function addCommandDiagnostics(
   }
 
   report.notes.push(`${label} exited with status ${status}: ${lines.join(' | ')}`)
+}
+
+type CodesignMetadata = {
+  identifier: string | null
+  authority: string | null
+  team: string | null
+  timestamp: string | null
+}
+
+export function parseCodesignMetadata(output: string): CodesignMetadata {
+  const first = (prefix: string) => output
+    .split(/\r?\n/)
+    .find(line => line.startsWith(prefix))
+    ?.slice(prefix.length)
+    .trim() ?? null
+  const team = first('TeamIdentifier=')
+  return {
+    identifier: first('Identifier='),
+    authority: first('Authority='),
+    team: team === 'not set' ? null : team,
+    timestamp: first('Timestamp='),
+  }
+}
+
+function addMacosComputerUseAttestationCheck(
+  report: PackageSmokeReport,
+  rootDir: string,
+  appBundle: string,
+  sidecar: string,
+  helperApp: string,
+  commandRunner: PackageSmokeCommandRunner,
+) {
+  const label = 'macOS Computer Use signing attestation chain'
+  const record = { label, path: toRelative(rootDir, helperApp) }
+  if (report.hostPlatform !== 'macos') {
+    report.notes.push(`${label} was requested but skipped because host platform is ${report.hostPlatform}.`)
+    return
+  }
+
+  const targets = [
+    { name: 'host', path: appBundle, identifier: 'com.claude-code-haha.desktop', deep: true },
+    { name: 'sidecar', path: sidecar, identifier: 'com.claude-code-haha.desktop.sidecar', deep: false },
+    { name: 'helper', path: helperApp, identifier: 'dev.cchaha.cu-helper', deep: true },
+  ] as const
+  const metadata: CodesignMetadata[] = []
+  for (const target of targets) {
+    const verifyArgs = ['--verify', ...(target.deep ? ['--deep'] : []), '--strict', '--verbose=2', target.path]
+    const verify = commandRunner('/usr/bin/codesign', verifyArgs)
+    if (verify.status !== 0) {
+      report.missingChecks.push(record)
+      addCommandDiagnostics(report, `${target.name} codesign verification`, verify)
+      return
+    }
+    const details = commandRunner('/usr/bin/codesign', ['-dv', '--verbose=4', target.path])
+    if (details.status !== 0) {
+      report.missingChecks.push(record)
+      addCommandDiagnostics(report, `${target.name} codesign details`, details)
+      return
+    }
+    const parsed = parseCodesignMetadata(`${details.stdout ?? ''}${details.stderr ?? ''}`)
+    if (
+      parsed.identifier !== target.identifier
+      || !parsed.authority?.startsWith('Developer ID Application:')
+      || !parsed.team
+      || !parsed.timestamp
+    ) {
+      report.missingChecks.push(record)
+      report.notes.push(
+        `${label} rejected ${target.name}: identifier=${parsed.identifier ?? 'missing'}, `
+        + `authority=${parsed.authority ?? 'missing'}, team=${parsed.team ?? 'missing'}, `
+        + `timestamp=${parsed.timestamp ? 'present' : 'missing'}.`,
+      )
+      return
+    }
+    metadata.push(parsed)
+  }
+
+  if (metadata.length !== targets.length) {
+    report.missingChecks.push(record)
+    report.notes.push(`${label} could not collect metadata for every required executable.`)
+    return
+  }
+  const [host, sidecarMetadata, helper] = metadata as [
+    CodesignMetadata,
+    CodesignMetadata,
+    CodesignMetadata,
+  ]
+  if (
+    host.authority !== sidecarMetadata.authority
+    || host.authority !== helper.authority
+    || host.team !== sidecarMetadata.team
+    || host.team !== helper.team
+  ) {
+    report.missingChecks.push(record)
+    report.notes.push(`${label} rejected mismatched Developer ID authority/team values.`)
+    return
+  }
+  report.passedChecks.push(record)
 }
 
 function addMacosGatekeeperCheck(
@@ -539,11 +1041,33 @@ function inspectMacosArtifacts(rootDir: string, report: PackageSmokeReport, opti
   const nodePtyDir = join(unpackedDir, 'node_modules', 'node-pty')
   const prebuildsDir = join(nodePtyDir, 'prebuilds')
   const sidecarDir = join(unpackedDir, 'src-tauri', 'binaries')
+  const helperApp = join(sidecarDir, 'cc-haha-computer-use.app')
+  const helperInfoPlist = join(helperApp, 'Contents', 'Info.plist')
+  const helperExecutable = join(helperApp, 'Contents', 'MacOS', 'cc-haha-computer-use')
+  const hostExecutable = join(contentsDir, 'MacOS', report.productName)
 
   addPresenceCheck(report, rootDir, 'macOS Info.plist', join(contentsDir, 'Info.plist'))
-  addPresenceCheck(report, rootDir, 'macOS app executable', join(contentsDir, 'MacOS', report.productName))
+  addPresenceCheck(report, rootDir, 'macOS app executable', hostExecutable)
+  // The host links Electron Framework, which in turn links the updater frameworks.
+  for (const name of ['Electron Framework', 'Squirrel', 'ReactiveObjC', 'Mantle']) {
+    const target = join(contentsDir, 'Frameworks', `${name}.framework`, name)
+    const record = { label: `macOS ${name} binary`, path: toRelative(rootDir, target) }
+    try {
+      const binary = statSync(target, { throwIfNoEntry: false })
+      if (binary?.isFile() && binary.size > 0) {
+        report.passedChecks.push(record)
+        continue
+      }
+    } catch (error) {
+      report.notes.push(`${record.label} could not be inspected: ${String(error)}`)
+    }
+    report.missingChecks.push(record)
+  }
   addPresenceCheck(report, rootDir, 'macOS app.asar', join(resourcesDir, 'app.asar'))
   addPresenceCheck(report, rootDir, 'macOS unpacked H5 shell', join(unpackedDir, 'dist', 'index.html'))
+  // Phones get the phone app the desktop build exports into dist/m (mobile/scripts/export-h5.ts).
+  addPresenceCheck(report, rootDir, 'macOS phone H5 app', join(unpackedDir, 'dist', 'm', 'index.html'))
+  addPresenceCheck(report, rootDir, 'macOS phone H5 marker', join(unpackedDir, 'dist', 'm', 'h5.json'))
   addInstalledUpdateMetadataCheck(
     report,
     rootDir,
@@ -552,13 +1076,11 @@ function inspectMacosArtifacts(rootDir: string, report: PackageSmokeReport, opti
     releaseMode,
   )
   addPresenceCheck(report, rootDir, 'macOS node-pty package.json', join(nodePtyDir, 'package.json'))
-  addMatchCheck(
-    report,
-    rootDir,
-    'macOS unpacked sidecar binary',
-    findMatches(sidecarDir, (candidate) => normalizePath(candidate).includes('/claude-sidecar-')),
-    sidecarDir,
-  )
+  addPresenceCheck(report, rootDir, 'macOS cu-helper app bundle', helperApp)
+  addPresenceCheck(report, rootDir, 'macOS cu-helper Info.plist', helperInfoPlist)
+  addPresenceCheck(report, rootDir, 'macOS cu-helper executable', helperExecutable)
+  addMacosCursorResourceCheck(report, rootDir, helperApp, options)
+  if (existsSync(helperInfoPlist)) addHelperMinimumSystemCheck(report, rootDir, helperInfoPlist)
   addBundledRipgrepLicenseChecks(report, rootDir, sidecarDir, 'macOS')
   addMatchCheck(
     report,
@@ -568,22 +1090,78 @@ function inspectMacosArtifacts(rootDir: string, report: PackageSmokeReport, opti
       normalizePath(candidate).endsWith(bundledRipgrepNeedle('macos'))),
     sidecarDir,
   )
-  addMatchCheck(
-    report,
-    rootDir,
-    'macOS node-pty native module',
-    findMatches(prebuildsDir, (candidate) => normalizePath(candidate).includes('/darwin-') && normalizePath(candidate).endsWith('/pty.node')),
-    prebuildsDir,
-  )
-  addMatchCheck(
-    report,
-    rootDir,
-    'macOS node-pty spawn-helper',
-    findMatches(prebuildsDir, (candidate) => normalizePath(candidate).includes('/darwin-') && normalizePath(candidate).endsWith('/spawn-helper')),
-    prebuildsDir,
-  )
+  if (report.arch) {
+    const expectedMachOArch: MachOArch = report.arch === 'arm64' ? 'arm64' : 'x86_64'
+    const targetTriple = report.arch === 'arm64'
+      ? 'aarch64-apple-darwin'
+      : 'x86_64-apple-darwin'
+    const nodePtyArch = report.arch === 'arm64' ? 'darwin-arm64' : 'darwin-x64'
+    const sidecar = join(sidecarDir, `claude-sidecar-${targetTriple}`)
+    const pty = join(prebuildsDir, nodePtyArch, 'pty.node')
+    const spawnHelper = join(prebuildsDir, nodePtyArch, 'spawn-helper')
+    addPresenceCheck(report, rootDir, `macOS ${report.arch} unpacked sidecar binary`, sidecar)
+    addPresenceCheck(report, rootDir, `macOS ${report.arch} node-pty native module`, pty)
+    addPresenceCheck(report, rootDir, `macOS ${report.arch} node-pty spawn-helper`, spawnHelper)
+    if (existsSync(helperExecutable)) {
+      addHelperMachOMinimumSystemCheck(report, rootDir, helperExecutable)
+    }
+    for (const [label, target] of [
+      ['app executable', hostExecutable],
+      ['sidecar', sidecar],
+      ['cu-helper', helperExecutable],
+      ['node-pty native module', pty],
+      ['node-pty spawn-helper', spawnHelper],
+    ] as const) {
+      if (existsSync(target)) {
+        addExactMachOArchitectureCheck(
+          report,
+          rootDir,
+          `macOS ${report.arch} ${label} Mach-O architecture`,
+          target,
+          expectedMachOArch,
+        )
+      }
+    }
+  } else {
+    addMatchCheck(
+      report,
+      rootDir,
+      'macOS unpacked sidecar binary',
+      findMatches(sidecarDir, (candidate) => normalizePath(candidate).includes('/claude-sidecar-')),
+      sidecarDir,
+    )
+    addMatchCheck(
+      report,
+      rootDir,
+      'macOS node-pty native module',
+      findMatches(prebuildsDir, (candidate) => normalizePath(candidate).includes('/darwin-') && normalizePath(candidate).endsWith('/pty.node')),
+      prebuildsDir,
+    )
+    addMatchCheck(
+      report,
+      rootDir,
+      'macOS node-pty spawn-helper',
+      findMatches(prebuildsDir, (candidate) => normalizePath(candidate).includes('/darwin-') && normalizePath(candidate).endsWith('/spawn-helper')),
+      prebuildsDir,
+    )
+  }
 
-  report.notes.push('No GUI launch was attempted. This command only inspects packaged bundle structure and key unpacked resources.')
+  report.notes.push('No GUI launch was attempted. Matching macOS helper architectures also run an input-free resource probe from a disposable copy of the final package.')
+  // Notarized releases imply the signing chain; signed-but-unnotarized
+  // development builds ask for it alone.
+  if ((options.requireMacosGatekeeper || options.requireMacosComputerUseSigning) && report.arch) {
+    const targetTriple = report.arch === 'arm64'
+      ? 'aarch64-apple-darwin'
+      : 'x86_64-apple-darwin'
+    addMacosComputerUseAttestationCheck(
+      report,
+      rootDir,
+      appBundle,
+      join(sidecarDir, `claude-sidecar-${targetTriple}`),
+      helperApp,
+      options.commandRunner ?? defaultCommandRunner,
+    )
+  }
   if (options.requireMacosGatekeeper) {
     addMacosGatekeeperCheck(report, rootDir, appBundle, options.commandRunner)
   } else if (report.hostPlatform === 'macos') {
@@ -607,7 +1185,7 @@ function inspectMacosArtifacts(rootDir: string, report: PackageSmokeReport, opti
   }
 }
 
-function inspectWindowsArtifacts(rootDir: string, report: PackageSmokeReport) {
+function inspectWindowsArtifacts(rootDir: string, report: PackageSmokeReport, options: InspectOptions) {
   const installers = findMatches(report.artifactsDir, (candidate) => {
     const normalized = normalizePath(candidate)
     return normalized.endsWith('.exe') && !isInsideWindowsUnpackedDir(normalized)
@@ -637,6 +1215,34 @@ function inspectWindowsArtifacts(rootDir: string, report: PackageSmokeReport) {
 
   if (unpackedDir) {
     const resourcesDir = join(unpackedDir, 'resources')
+    const executable = join(unpackedDir, `${report.productName}.exe`)
+    const shellIcon = join(resourcesDir, 'app-icon.ico')
+    const iconRecord = { label: 'Windows application and taskbar icons', path: toRelative(rootDir, executable) }
+    let iconProbeRoot: string | undefined
+    try {
+      const expectedIconPath = join(rootDir, 'desktop', 'src-tauri', 'icons', 'icon.ico')
+      const expectedIcon = readFileSync(expectedIconPath)
+      if (!readFileSync(shellIcon).equals(expectedIcon)) throw new Error('The taskbar ICO differs from the application ICO')
+      if (!existsSync(executable)) throw new Error('The Windows app executable is missing')
+      // Desktop packaging installs the builder's PE parser; the root-only
+      // policy lane must not import desktop dependencies while checking Linux.
+      iconProbeRoot = mkdtempSync(join(tmpdir(), 'cc-haha-windows-icon-'))
+      const result = (options.commandRunner ?? defaultCommandRunner)('bun', [
+        'run', join(rootDir, 'desktop', 'scripts', 'assert-windows-icon.ts'), executable, expectedIconPath,
+      ], {
+        cwd: rootDir,
+        env: createSandboxedTestEnvironment(iconProbeRoot, undefined, process.env),
+        timeout: 30_000,
+        maxBuffer: 1024 * 1024,
+      })
+      if (result.status !== 0) throw new Error(firstDiagnosticLine(result.stderr ?? '') ?? 'The Windows executable icon inspection failed')
+      report.passedChecks.push(iconRecord)
+    } catch (error) {
+      report.missingChecks.push(iconRecord)
+      report.notes.push(`Windows icon inspection failed: ${error instanceof Error ? error.message : String(error)}`)
+    } finally {
+      if (iconProbeRoot) rmSync(iconProbeRoot, { recursive: true, force: true })
+    }
     const unpackedResourcesDir = join(resourcesDir, 'app.asar.unpacked')
     const nodePtyDir = join(unpackedResourcesDir, 'node_modules', 'node-pty')
     const sidecarDir = join(unpackedResourcesDir, 'src-tauri', 'binaries')
@@ -677,6 +1283,7 @@ function inspectWindowsArtifacts(rootDir: string, report: PackageSmokeReport) {
       sidecarDir,
     )
     addBundledRipgrepLicenseChecks(report, rootDir, sidecarDir, 'Windows')
+    addNativeDesktopRuntimeChecks(report, rootDir, sidecarDir, 'Windows')
     addMatchCheck(
       report,
       rootDir,
@@ -726,7 +1333,65 @@ function findWindowsUnpackedDir(artifactsDir: string, arch?: 'x64' | 'arm64'): s
   return unpackedDirs[0]
 }
 
-function inspectLinuxArtifacts(rootDir: string, report: PackageSmokeReport) {
+// Mirrors node-pty's loadNativeModule() search order. node-pty publishes no
+// Linux prebuilds, so a Linux package must carry the module compiled during install.
+function addLinuxNodePtyNativeModuleCheck(
+  report: PackageSmokeReport,
+  rootDir: string,
+  nodePtyDir: string,
+  maxGlibc: string | undefined,
+) {
+  const label = report.arch ? `Linux ${report.arch} node-pty native module` : 'Linux node-pty native module'
+  const acceptedArchs: PackageSmokeArch[] = report.arch ? [report.arch] : ['x64', 'arm64']
+  const candidates = [
+    join(nodePtyDir, 'build', 'Release', 'pty.node'),
+    join(nodePtyDir, 'build', 'Debug', 'pty.node'),
+    ...acceptedArchs.map(arch => join(nodePtyDir, 'prebuilds', `linux-${arch}`, 'pty.node')),
+  ]
+  const rejected: string[] = []
+  for (const candidate of candidates) {
+    if (!existsSync(candidate)) continue
+    const arch = parseElfArchitecture(readFileSync(candidate))
+    if (arch && acceptedArchs.includes(arch)) {
+      report.passedChecks.push({ label, path: toRelative(rootDir, candidate) })
+      if (maxGlibc) addLinuxGlibcCeilingCheck(report, rootDir, label, candidate, maxGlibc)
+      return
+    }
+    rejected.push(`${toRelative(rootDir, candidate)} (${arch ? `ELF ${arch}` : 'not ELF'})`)
+  }
+  report.missingChecks.push({ label, path: toRelative(rootDir, candidates[0]) })
+  if (rejected.length > 0) {
+    report.notes.push(`${label} expected ELF ${acceptedArchs.join(' or ')}, found ${rejected.join(', ')}.`)
+  }
+}
+
+// pty.node binds to the build host's glibc symbol versions. A module built on a
+// newer distro loads on the build machine but not on older user systems.
+function addLinuxGlibcCeilingCheck(
+  report: PackageSmokeReport,
+  rootDir: string,
+  moduleLabel: string,
+  modulePath: string,
+  maxGlibc: string,
+) {
+  const label = `${moduleLabel} glibc requirement <= ${maxGlibc}`
+  const check = { label, path: toRelative(rootDir, modulePath) }
+  const versions = parseElfGlibcVersions(readFileSync(modulePath))
+  if (!versions) {
+    report.missingChecks.push(check)
+    report.notes.push(`${label} could not be verified: no readable GLIBC version requirements in ${check.path}.`)
+    return
+  }
+  const tooNew = versions.filter(version => compareGlibcVersions(version, maxGlibc) > 0)
+  if (tooNew.length > 0) {
+    report.missingChecks.push(check)
+    report.notes.push(`${label} failed: ${check.path} requires ${tooNew.join(', ')}.`)
+    return
+  }
+  report.passedChecks.push(check)
+}
+
+function inspectLinuxArtifacts(rootDir: string, report: PackageSmokeReport, options: InspectOptions) {
   const packagedArtifacts = findMatches(
     report.artifactsDir,
     (candidate) => candidate.endsWith('.AppImage')
@@ -796,6 +1461,7 @@ function inspectLinuxArtifacts(rootDir: string, report: PackageSmokeReport) {
       sidecarDir,
     )
     addBundledRipgrepLicenseChecks(report, rootDir, sidecarDir, 'Linux')
+    addNativeDesktopRuntimeChecks(report, rootDir, sidecarDir, 'Linux')
     addMatchCheck(
       report,
       rootDir,
@@ -804,13 +1470,7 @@ function inspectLinuxArtifacts(rootDir: string, report: PackageSmokeReport) {
         normalizePath(candidate).endsWith(bundledRipgrepNeedle('linux'))),
       sidecarDir,
     )
-    addMatchCheck(
-      report,
-      rootDir,
-      'Linux node-pty native module',
-      findMatches(nodePtyDir, (candidate) => normalizePath(candidate).endsWith('/pty.node') && (normalizePath(candidate).includes('/linux-') || normalizePath(candidate).includes('/Release/'))),
-      nodePtyDir,
-    )
+    addLinuxNodePtyNativeModuleCheck(report, rootDir, nodePtyDir, options.maxLinuxGlibc)
   } else {
     if (releaseMode) {
       report.missingChecks.push({
@@ -856,9 +1516,9 @@ export async function inspectPackagedArtifacts(rootDir: string, options: Inspect
   if (options.platform === 'macos') {
     inspectMacosArtifacts(resolvedRootDir, report, options)
   } else if (options.platform === 'windows') {
-    inspectWindowsArtifacts(resolvedRootDir, report)
+    inspectWindowsArtifacts(resolvedRootDir, report, options)
   } else {
-    inspectLinuxArtifacts(resolvedRootDir, report)
+    inspectLinuxArtifacts(resolvedRootDir, report, options)
   }
 
   report.passed = report.missingChecks.length === 0

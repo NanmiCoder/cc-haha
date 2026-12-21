@@ -1,11 +1,14 @@
 import { describe, expect, it } from 'vitest'
 import {
   AMBIGUOUS_STANDALONE_EXTENSIONS,
+  bareNameCandidates,
+  findUnicodeExtensionNames,
   LINKABLE_FILE_EXTENSIONS,
   isFilePathOnly,
   isLinkableFilePath,
   matchFilePath,
   matchGitHubRef,
+  parseFileHref,
   parseFilePathRef,
   splitTextByFilePaths,
 } from './filePathBoundary'
@@ -104,6 +107,91 @@ describe('splitTextByFilePaths', () => {
     ])
   })
 
+  describe('a CJK file name in prose (#1423)', () => {
+    const paths = (text: string) => splitTextByFilePaths(text)
+      .filter((s) => s.type === 'path')
+      .map((s) => s.value)
+
+    it.each([
+      ['已找到 测试文档1.docx 和 测试文档2.docx', ['测试文档1.docx', '测试文档2.docx']],
+      ['- 测试文档1.docx', ['测试文档1.docx']],
+      ['| 测试文档1.docx | 12KB |', ['测试文档1.docx']],
+      ['已生成：开题报告_v2.docx。', ['开题报告_v2.docx']],
+      ['见 资料/report.docx', ['资料/report.docx']],
+      ['改了 src/中文/a.ts:3', ['src/中文/a.ts:3']],
+      ['已找到 D:/资料/测试文档1.docx', ['D:/资料/测试文档1.docx']],
+      ['已找到 C:\\Users\\a\\Desktop\\测试文档1.docx', ['C:\\Users\\a\\Desktop\\测试文档1.docx']],
+      ['在 /Users/a/论文/开题报告4.pdf', ['/Users/a/论文/开题报告4.pdf']],
+    ])('keeps the whole name: %s', (text, expected) => {
+      expect(paths(text)).toEqual(expected)
+    })
+
+    it('still leaves a CJK verb glued to an ASCII name in the sentence', () => {
+      expect(paths('修改了foo.ts')).toEqual(['foo.ts'])
+      expect(paths('修改了/Users/a/foo.ts')).toEqual(['/Users/a/foo.ts'])
+    })
+
+    it('preserves the original text exactly', () => {
+      const text = '已找到 测试文档1.docx，以及 D:/资料/测试文档2.docx。'
+      expect(splitTextByFilePaths(text).map((s) => s.value).join('')).toBe(text)
+    })
+  })
+
+  it('links no name made only of CJK and an extension: prose about formats reads the same', () => {
+    // `开题报告.docx` and `后缀为.docx的文件` cannot be told apart by their text.
+    for (const text of ['已生成 开题报告.docx', '只支持后缀为.docx的文件', '把它另存为.pdf格式']) {
+      expect(splitTextByFilePaths(text).some((s) => s.type === 'path')).toBe(false)
+    }
+  })
+
+  describe('findUnicodeExtensionNames', () => {
+    const names = (text: string) => findUnicodeExtensionNames(text).map((match) => text.slice(match.start, match.end))
+
+    it('reads the whole token in front of the extension, for a caller that checks the disk', () => {
+      expect(names('已生成 开题报告.docx 和 摘要.pdf。')).toEqual(['开题报告.docx', '摘要.pdf'])
+      expect(names('只支持后缀为.docx的文件')).toEqual(['只支持后缀为.docx'])
+    })
+
+    it('leaves names the prose scan already reads, and non-file extensions', () => {
+      expect(names('见 测试文档1.docx、report.docx、Node.js、版本2.0')).toEqual([])
+    })
+  })
+
+  describe('bareNameCandidates', () => {
+    const at = (text: string, name: string) => {
+      const start = text.indexOf(name)
+      return bareNameCandidates(text, start, start + name.length, 0)
+    }
+
+    it('offers the longer names a space or full-width bracket may belong to', () => {
+      const text = '任务书在 毕业设计（论文）任务书 张三.docx 里'
+      expect(at(text, '三.docx')).toEqual(expect.arrayContaining([
+        '毕业设计（论文）任务书 张三.docx',
+        '任务书 张三.docx',
+        '张三.docx',
+      ]))
+    })
+
+    it('offers the shorter names at each CJK boundary of a glued token', () => {
+      const text = '已找到测试文档1.docx和测试文档2.docx'
+      const candidates = at(text, '已找到测试文档1.docx')
+      expect(candidates).toEqual(expect.arrayContaining(['测试文档1.docx', '1.docx']))
+      expect(candidates).not.toContain('已找到测试文档1.docx')
+    })
+
+    it('lists longer names first and never crosses a sentence mark, a line or the previous path', () => {
+      const text = '前一句。\n见：报告 v2.docx'
+      const candidates = at(text, 'v2.docx')
+      expect(candidates[0]).toBe('报告 v2.docx')
+      expect(candidates.every((name) => !/[。：\n]/.test(name))).toBe(true)
+      expect(bareNameCandidates('a.docx 报告v2.docx', 9, 16, 6)).toEqual(['报告v2.docx', '告v2.docx'])
+    })
+
+    it('does not trim inside an ASCII word', () => {
+      expect(at('见 report.docx', 'report.docx')).toEqual(['见 report.docx'])
+    })
+  })
+
   it('finds every path in a sentence', () => {
     const segments = splitTextByFilePaths('先看 a/b.ts:10，再看 c/d.py')
     expect(segments.filter((s) => s.type === 'path').map((s) => s.value)).toEqual(['a/b.ts:10', 'c/d.py'])
@@ -165,6 +253,29 @@ describe('parseFilePathRef / isFilePathOnly', () => {
     expect(isFilePathOnly('bun test src/a.test.ts')).toBe(false)
     expect(isFilePathOnly('rm -rf dist/')).toBe(false)
   })
+
+  it('round-trips a CJK filename a turn actually wrote', () => {
+    // Output cards and code spans carry real paths from disk; rejecting CJK here
+    // made the README-拍摄大纲.md card render yet die silently on click.
+    expect(parseFilePathRef('README-拍摄大纲.md')?.path).toBe('README-拍摄大纲.md')
+    expect(parseFilePathRef('文档/说明.md')?.path).toBe('文档/说明.md')
+    expect(parseFilePathRef('review-02-技术视角.md:12')).toMatchObject({
+      path: 'review-02-技术视角.md',
+      line: 12,
+    })
+  })
+
+  it('keeps CJK sentence punctuation out of the path', () => {
+    expect(parseFilePathRef('说明.md。')).toBeNull()
+  })
+
+  it('keeps a spaced code span a command, while the same text as an href is a path (#1556)', () => {
+    expect(parseFilePathRef('D:/cchaha/cchaha d/记忆.md')).toBeNull()
+    expect(parseFileHref('D:/cchaha/cchaha d/记忆.md')?.path).toBe('D:/cchaha/cchaha d/记忆.md')
+    expect(parseFileHref('src/My File.ts#L7')).toMatchObject({ path: 'src/My File.ts', line: 7 })
+    expect(parseFileHref('notes about plan')).toBeNull()
+    expect(parseFileHref('a.md?b')).toBeNull()
+  })
 })
 
 describe('isLinkableFilePath', () => {
@@ -188,5 +299,15 @@ describe('isLinkableFilePath', () => {
     // old PREVIEWABLE_EXT list.
     expect(isLinkableFilePath('.github/workflows/release-desktop.yml')).toBe(true)
     expect(isLinkableFilePath('scripts/windows-installer-smoke.ps1')).toBe(true)
+  })
+
+  it.each([
+    'reports/brief.docx',
+    'reports/budget.xlsx',
+    'reports/launch.pptx',
+    'exports/archive.zip',
+  ])('keeps generated attachment paths actionable: %s', (filePath) => {
+    expect(isLinkableFilePath(filePath)).toBe(true)
+    expect(parseFilePathRef(filePath)?.path).toBe(filePath)
   })
 })

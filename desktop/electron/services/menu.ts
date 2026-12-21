@@ -1,11 +1,23 @@
 import type { App, BrowserWindow, MenuItemConstructorOptions } from 'electron'
+import type { Locale } from '../../src/i18n/locale'
 import { ELECTRON_EVENT_CHANNELS } from '../ipc/channels'
 import { hideWindowSafely, toggleWindowFullScreen } from './windows'
 
 export type NativeMenuDestination = 'about' | 'settings'
 
+const COPY_IMAGE_LABEL: Record<Locale, string> = {
+  en: 'Copy Image',
+  zh: '复制图片',
+  'zh-TW': '複製圖片',
+  jp: '画像をコピー',
+  kr: '이미지 복사',
+}
+
 type RendererContextMenuParams = {
   isEditable: boolean
+  mediaType?: string
+  x?: number
+  y?: number
   selectionText: string
   editFlags: {
     canUndo: boolean
@@ -20,6 +32,7 @@ type RendererContextMenuParams = {
 type ApplicationMenuActions = {
   hide?: () => void
   close?: () => void
+  closeTab?: () => void
   toggleFullScreen?: () => void
 }
 
@@ -84,7 +97,8 @@ export function buildApplicationMenuTemplate(
       submenu: [
         { role: 'minimize' },
         { role: 'zoom' },
-        { label: 'Close Window', accelerator: 'CmdOrCtrl+W', click: () => actions.close?.() },
+        { label: 'Close Tab', accelerator: 'CmdOrCtrl+W', click: () => actions.closeTab?.() },
+        { label: 'Close Window', click: () => actions.close?.() },
       ],
     },
   ]
@@ -92,6 +106,7 @@ export function buildApplicationMenuTemplate(
 
 export function buildRendererContextMenuTemplate(
   params: RendererContextMenuParams,
+  options: { locale?: Locale; copyImageAt?: (x: number, y: number) => void } = {},
 ): MenuItemConstructorOptions[] {
   if (params.isEditable) {
     return [
@@ -110,15 +125,41 @@ export function buildRendererContextMenuTemplate(
     return [{ role: 'copy', enabled: params.editFlags.canCopy }]
   }
 
+  // Chromium offers no image copy of its own in Electron; `copyImageAt` hit-tests
+  // the point, so it also covers blob:/data: images the lightbox shows.
+  if (params.mediaType === 'image' && options.copyImageAt) {
+    const { x = 0, y = 0 } = params
+    const copyImageAt = options.copyImageAt
+    return [{
+      label: COPY_IMAGE_LABEL[options.locale ?? 'en'],
+      click: () => copyImageAt(x, y),
+    }]
+  }
+
   return []
 }
 
-export async function installRendererContextMenu(window: BrowserWindow) {
+export async function installRendererContextMenu(
+  window: BrowserWindow,
+  getLocale?: () => Locale,
+) {
   const { Menu } = await import('electron')
   window.webContents.on('context-menu', (_event, params) => {
-    const template = buildRendererContextMenuTemplate(params)
+    const template = buildRendererContextMenuTemplate(params, {
+      locale: getLocale?.(),
+      copyImageAt: (x, y) => {
+        if (!window.isDestroyed()) window.webContents.copyImageAt(x, y)
+      },
+    })
     if (template.length === 0 || window.isDestroyed()) return
     Menu.buildFromTemplate(template).popup({ window })
+  })
+  window.webContents.on('before-input-event', (_event, input) => {
+    // Let the renderer decide whether W belongs to its active tab or terminal.
+    // Preventing the key here would also suppress readline's Ctrl+W.
+    window.webContents.setIgnoreMenuShortcuts(
+      input.key.toLowerCase() === 'w' && (input.meta || input.control),
+    )
   })
 }
 
@@ -133,7 +174,7 @@ export async function installApplicationMenu(
     return
   }
 
-  const template = buildApplicationMenuTemplate(app.name || 'Claude Code Haha', destination => {
+  const template = buildApplicationMenuTemplate('cc-haha', destination => {
     getMainWindow()?.webContents.send(ELECTRON_EVENT_CHANNELS.nativeMenuNavigate, destination)
   }, platform, {
     hide: () => {
@@ -147,9 +188,14 @@ export async function installApplicationMenu(
     close: () => {
       getMainWindow()?.close()
     },
+    closeTab: () => {
+      getMainWindow()?.webContents.send(ELECTRON_EVENT_CHANNELS.workspaceBrowserEvent, {
+        type: 'shortcut', tabId: '', action: 'close-tab',
+      })
+    },
     toggleFullScreen: () => {
       const window = getMainWindow()
-      if (window) toggleWindowFullScreen(window, platform)
+      if (window) toggleWindowFullScreen(window)
     },
   })
   Menu.setApplicationMenu(Menu.buildFromTemplate(template))

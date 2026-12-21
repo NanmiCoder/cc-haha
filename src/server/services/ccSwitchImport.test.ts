@@ -14,7 +14,7 @@ import { handleProvidersApi } from '../api/providers.js'
 import { ProviderService } from './providerService.js'
 import { readCcSwitchProviders, scanCcSwitchProviders } from './ccSwitchImport.js'
 import type { CcSwitchCandidate } from './ccSwitchImport.js'
-import type { CreateProviderInput, SavedProvider } from '../types/provider.js'
+import type { CreateProviderInput, ProviderUsageScript, SavedProvider } from '../types/provider.js'
 
 // ─── Test helpers ─────────────────────────────────────────────────────────────
 
@@ -117,23 +117,27 @@ async function writeFixtureDb(rows: DbRow[], dir = ccSwitchDir): Promise<void> {
         is_current, in_failover_queue
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `)
-    for (const row of rows) {
-      insert.run(
-        row.id,
-        row.appType ?? 'claude',
-        row.name ?? row.id,
-        row.settingsConfig ?? JSON.stringify({ env: row.env ?? {} }),
-        'https://example.com',
-        'third_party',
-        row.createdAt ?? null,
-        row.sortIndex ?? null,
-        row.notes ?? null,
-        null,
-        null,
-        row.meta ?? null,
-        row.isCurrent ? 1 : 0,
-        0,
-      )
+    try {
+      for (const row of rows) {
+        insert.run(
+          row.id,
+          row.appType ?? 'claude',
+          row.name ?? row.id,
+          row.settingsConfig ?? JSON.stringify({ env: row.env ?? {} }),
+          'https://example.com',
+          'third_party',
+          row.createdAt ?? null,
+          row.sortIndex ?? null,
+          row.notes ?? null,
+          null,
+          null,
+          row.meta ?? null,
+          row.isCurrent ? 1 : 0,
+          0,
+        )
+      }
+    } finally {
+      insert.finalize()
     }
   } finally {
     db.close()
@@ -324,6 +328,28 @@ function claudeEnv(overrides?: Record<string, unknown>): Record<string, unknown>
   }
 }
 
+const USAGE_SCRIPT_TOKEN = 'usage-access-token-0123456789abcdef'
+const USAGE_SCRIPT_CODE =
+  '({ request: { url: "{{baseUrl}}/api/user/self", method: "GET" }, extractor: (r) => ({ remaining: r.data.quota / 500000, unit: "USD" }) })'
+
+/** A New API style `meta.usage_script`, as cc-switch saves it. */
+function usageScriptFixture(overrides?: Partial<ProviderUsageScript>): ProviderUsageScript {
+  return {
+    enabled: true,
+    language: 'javascript',
+    code: USAGE_SCRIPT_CODE,
+    timeout: 10,
+    templateType: 'newapi',
+    baseUrl: 'https://relay.example.com',
+    accessToken: USAGE_SCRIPT_TOKEN,
+    userId: '42',
+    autoQueryInterval: 15,
+    // A cc-switch template field cc-haha does not model.
+    codingPlanProvider: 'kimi',
+    ...overrides,
+  }
+}
+
 // =============================================================================
 // Store discovery
 // =============================================================================
@@ -370,6 +396,17 @@ describe('cc-switch store discovery', () => {
       'Delta',
       'Zeta',
     ])
+  })
+
+  test('releases the SQLite store after scanning', async () => {
+    await writeFixtureDb([
+      { id: 'releasable', name: 'Releasable', env: claudeEnv() },
+    ])
+
+    const result = await scanCcSwitchProviders()
+
+    expect(result.available).toBe(true)
+    await expect(fs.rm(ccSwitchDir, { recursive: true })).resolves.toBeUndefined()
   })
 
   test('reads claude-desktop rows alongside claude rows', async () => {
@@ -1047,6 +1084,7 @@ describe('cc-switch candidate mapping', () => {
     })
     expect(candidate.model1mSupport).toEqual({
       main: false,
+      fable: false,
       haiku: false,
       sonnet: false,
       opus: false,
@@ -1078,6 +1116,7 @@ describe('cc-switch candidate mapping', () => {
         ANTHROPIC_BASE_URL: 'https://api.example.com',
         ANTHROPIC_AUTH_TOKEN: FULL_KEY,
         ANTHROPIC_MODEL: 'gemini-3.6-flash-high[1M]',
+        ANTHROPIC_DEFAULT_FABLE_MODEL: 'gemini-3.6-pro:1m',
         ANTHROPIC_DEFAULT_HAIKU_MODEL: 'gemini-3.6-flash-lite',
         ANTHROPIC_DEFAULT_SONNET_MODEL: 'gemini-3.6-flash-high:1m',
         ANTHROPIC_DEFAULT_OPUS_MODEL: 'gemini-3.6-pro[1m]',
@@ -1088,12 +1127,14 @@ describe('cc-switch candidate mapping', () => {
 
     expect(candidate.models).toEqual({
       main: 'gemini-3.6-flash-high',
+      fable: 'gemini-3.6-pro',
       haiku: 'gemini-3.6-flash-lite',
       sonnet: 'gemini-3.6-flash-high',
       opus: 'gemini-3.6-pro',
     })
     expect(candidate.model1mSupport).toEqual({
       main: true,
+      fable: true,
       haiku: false,
       sonnet: true,
       opus: true,
@@ -1257,7 +1298,7 @@ describe('cc-switch candidate mapping', () => {
 
     expect(candidateById(candidates, 'claude:chat')).toMatchObject({ apiFormat: 'openai_chat', importable: true })
     expect(candidateById(candidates, 'claude:responses')).toMatchObject({ apiFormat: 'openai_responses', importable: true })
-    expect(candidateById(candidates, 'claude:gemini')).toMatchObject({ importable: false, skipReason: 'unsupported-format' })
+    expect(candidateById(candidates, 'claude:gemini')).toMatchObject({ apiFormat: 'gemini', importable: true })
     expect(candidateById(candidates, 'claude:unknown')).toMatchObject({ importable: false, skipReason: 'unsupported-format' })
     expect(candidateById(candidates, 'claude:no-meta')).toMatchObject({ apiFormat: 'anthropic', importable: true })
   })
@@ -1269,7 +1310,7 @@ describe('cc-switch candidate mapping', () => {
       { id: 'blank-url', sortIndex: 2, env: { ANTHROPIC_BASE_URL: '  ', ANTHROPIC_AUTH_TOKEN: FULL_KEY, ANTHROPIC_MODEL: 'm' } },
       { id: 'no-key', sortIndex: 3, env: { ANTHROPIC_BASE_URL: 'https://api.example.com', ANTHROPIC_AUTH_TOKEN: '', ANTHROPIC_MODEL: 'm' } },
       { id: 'no-model', sortIndex: 4, env: { ANTHROPIC_BASE_URL: 'https://api.example.com', ANTHROPIC_AUTH_TOKEN: FULL_KEY } },
-      { id: 'bad-format', sortIndex: 5, meta: JSON.stringify({ apiFormat: 'gemini_native' }), env: claudeEnv() },
+      { id: 'bad-format', sortIndex: 5, meta: JSON.stringify({ apiFormat: 'llamacpp' }), env: claudeEnv() },
     ])
 
     const candidates = await scanCandidates()
@@ -1307,6 +1348,34 @@ describe('cc-switch candidate mapping', () => {
     expect(candidateById(candidates, 'claude:minimax-cn').presetId).toBe('minimax')
     expect(candidateById(candidates, 'claude:minimax-global').presetId).toBe('minimax')
     expect(candidateById(candidates, 'claude:unknown').presetId).toBe('custom')
+  })
+
+  test('matches the OpenRouter preset from any spelling of its root URL', async () => {
+    await writeFixtureDb([
+      { id: 'or', sortIndex: 1, env: claudeEnv({ ANTHROPIC_BASE_URL: 'https://openrouter.ai/api' }) },
+      { id: 'or-trailing', sortIndex: 2, env: claudeEnv({ ANTHROPIC_BASE_URL: 'HTTPS://OPENROUTER.AI/API/' }) },
+      {
+        id: 'or-guide-shape', sortIndex: 3,
+        // OpenRouter's Claude Code guide ships exactly this credential pair, and
+        // cc-switch records which header carries the key in meta.
+        meta: JSON.stringify({ apiFormat: 'anthropic', apiKeyField: 'ANTHROPIC_AUTH_TOKEN' }),
+        env: claudeEnv({ ANTHROPIC_BASE_URL: 'https://openrouter.ai/api/', ANTHROPIC_API_KEY: '' }),
+      },
+    ])
+
+    const candidates = await scanCandidates()
+
+    for (const sourceId of ['claude:or', 'claude:or-trailing', 'claude:or-guide-shape']) {
+      const candidate = candidateById(candidates, sourceId)
+      expect(candidate.presetId, sourceId).toBe('openrouter')
+      expect(candidate.importable, sourceId).toBe(true)
+    }
+    // The preset's protocol and credential shape survive the import instead of
+    // being rewritten into a translated format or an x-api-key header.
+    expect(candidateById(candidates, 'claude:or-guide-shape')).toMatchObject({
+      apiFormat: 'anthropic',
+      authStrategy: 'auth_token',
+    })
   })
 
   test('carries range-checked context windows and boolean toggles into the provider input', async () => {
@@ -1543,6 +1612,81 @@ describe('cc-switch candidate mapping', () => {
 // REST API
 // =============================================================================
 
+describe('cc-switch usage scripts', () => {
+  beforeEach(setup)
+  afterEach(teardown)
+
+  test('carries meta.usage_script from the SQLite store as written, unknown fields included', async () => {
+    const script = usageScriptFixture()
+    await writeFixtureDb([{
+      id: 'relay',
+      name: 'Relay',
+      meta: JSON.stringify({ apiFormat: 'anthropic', usage_script: script }),
+      env: claudeEnv(),
+    }])
+
+    const [entry] = (await readCcSwitchProviders()).entries
+
+    expect(entry.createInput?.usageScript).toEqual(script)
+  })
+
+  test('reads meta.usage_script from the legacy JSON store, where meta is an object', async () => {
+    const script = usageScriptFixture({ enabled: false })
+    await writeLegacyConfig({
+      claude: {
+        providers: {
+          legacy: { id: 'legacy', name: 'Legacy', settingsConfig: { env: claudeEnv() }, meta: { usage_script: script } },
+        },
+      },
+    })
+
+    const scan = await readCcSwitchProviders()
+
+    expect(scan.source).toBe('json')
+    expect(scan.entries[0].createInput?.usageScript).toEqual(script)
+  })
+
+  test('imports the provider without a usage script that does not have cc-switch\'s shape', async () => {
+    await writeFixtureDb([
+      { id: 'wrong-types', sortIndex: 1, meta: JSON.stringify({ usage_script: { enabled: 'yes', code: 42 } }), env: claudeEnv() },
+      { id: 'not-an-object', sortIndex: 2, meta: JSON.stringify({ usage_script: 'return 1' }), env: claudeEnv() },
+      { id: 'no-script', sortIndex: 3, meta: JSON.stringify({ apiFormat: 'anthropic' }), env: claudeEnv() },
+      { id: 'no-meta', sortIndex: 4, env: claudeEnv() },
+    ])
+
+    const { entries } = await readCcSwitchProviders()
+
+    expect(entries.map((entry) => entry.candidate.sourceId)).toEqual([
+      'claude:wrong-types',
+      'claude:not-an-object',
+      'claude:no-script',
+      'claude:no-meta',
+    ])
+    for (const entry of entries) {
+      expect(entry.candidate.importable).toBe(true)
+      expect(entry.createInput).not.toBeNull()
+      expect(entry.createInput).not.toHaveProperty('usageScript')
+    }
+  })
+
+  test('the scan route never returns the usage script or its credentials', async () => {
+    await writeFixtureDb([{
+      id: 'relay',
+      name: 'Relay',
+      meta: JSON.stringify({ usage_script: usageScriptFixture() }),
+      env: claudeEnv(),
+    }])
+
+    const { status, body } = await callProvidersApi('GET', '/api/providers/cc-switch/scan')
+
+    expect(status).toBe(200)
+    const serialized = JSON.stringify(body)
+    expect(serialized).not.toContain(USAGE_SCRIPT_TOKEN)
+    expect(serialized).not.toContain('/api/user/self')
+    expect((body.candidates as CcSwitchCandidate[]).some((candidate) => 'usageScript' in candidate)).toBe(false)
+  })
+})
+
 describe('cc-switch REST routes', () => {
   beforeEach(setup)
   afterEach(teardown)
@@ -1625,7 +1769,98 @@ describe('cc-switch REST routes', () => {
       'claude-official',
       'openai-official',
       'grok-official',
+      'deepseek-account',
     ])
+  })
+
+  test('POST import preserves cc-switch meta.apiKeyField through provider testing', async () => {
+    await writeFixtureDb([{
+      id: 'explicit-api-key-header',
+      name: 'Explicit API Key Header',
+      meta: JSON.stringify({
+        apiFormat: 'anthropic',
+        apiKeyField: 'ANTHROPIC_API_KEY',
+      }),
+      // cc-switch treats meta.apiKeyField as the source of truth. Historical
+      // entries can still retain the credential under AUTH_TOKEN in settings.
+      env: claudeEnv({ ANTHROPIC_AUTH_TOKEN: FULL_KEY }),
+    }])
+
+    const { body } = await callProvidersApi('POST', '/api/providers/cc-switch/import', {
+      sourceIds: ['claude:explicit-api-key-header'],
+    })
+    const [imported] = body.imported as SavedProvider[]
+
+    const originalFetch = globalThis.fetch
+    const calls: Headers[] = []
+    globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      calls.push(new Headers(init?.headers))
+      return new Response(JSON.stringify({
+        type: 'message',
+        model: imported.models.main,
+        content: [],
+      }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }) as typeof fetch
+
+    try {
+      const result = await new ProviderService().testProvider(imported.id)
+
+      expect(result.connectivity.success).toBe(true)
+      expect(calls[0].get('x-api-key')).toBe(FULL_KEY)
+      expect(calls[0].get('authorization')).toBeNull()
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+  })
+
+  test('POST import persists the provider\'s usage script and keeps it through a later edit', async () => {
+    const script = usageScriptFixture()
+    await writeFixtureDb([
+      { id: 'scripted', sortIndex: 1, name: 'Scripted', meta: JSON.stringify({ usage_script: script }), env: claudeEnv() },
+      {
+        id: 'plain',
+        sortIndex: 2,
+        name: 'Plain',
+        env: claudeEnv({ ANTHROPIC_BASE_URL: 'https://api.plain.com' }),
+      },
+    ])
+
+    const { status, body } = await callProvidersApi('POST', '/api/providers/cc-switch/import', {
+      sourceIds: ['claude:scripted', 'claude:plain'],
+    })
+
+    expect(status).toBe(200)
+    const [scripted, plain] = body.imported as SavedProvider[]
+    expect(scripted.usageScript).toEqual(script)
+    expect(plain).not.toHaveProperty('usageScript')
+
+    // An edit from the provider form does not send the script, and must not drop it.
+    const edit = await callProvidersApi('PUT', `/api/providers/${scripted.id}`, { name: 'Renamed' })
+    expect(edit.status).toBe(200)
+    const persisted = (await readProvidersConfig()).providers as SavedProvider[]
+    expect(persisted.find((provider) => provider.id === scripted.id)).toMatchObject({
+      name: 'Renamed',
+      usageScript: script,
+    })
+    expect(persisted.find((provider) => provider.id === plain.id)).not.toHaveProperty('usageScript')
+  })
+
+  test('the public create route does not accept a usage script', async () => {
+    const { status, body } = await callProvidersApi('POST', '/api/providers', {
+      ...sampleProviderInput({ name: 'Created' }),
+      usageScript: usageScriptFixture(),
+    })
+
+    expect(status).toBe(201)
+    const created = body.provider as SavedProvider
+    expect(created.name).toBe('Created')
+    expect(created).not.toHaveProperty('usageScript')
+    const persisted = (await readProvidersConfig()).providers as SavedProvider[]
+    expect(persisted).toHaveLength(1)
+    expect(persisted[0]).not.toHaveProperty('usageScript')
   })
 
   test('POST /api/providers/cc-switch/import keeps previously saved providers', async () => {

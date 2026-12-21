@@ -19,10 +19,11 @@
     "baseUrl": "https://api.deepseek.com/anthropic",
     "apiFormat": "anthropic",
     "defaultModels": {
-      "main": "deepseek-v4-pro[1m]",
-      "haiku": "deepseek-v4-flash",
-      "sonnet": "deepseek-v4-pro[1m]",
-      "opus": "deepseek-v4-pro[1m]"
+      "main": "deepseek-flash[1m]",
+      "fable": "deepseek-flash[1m]",
+      "haiku": "deepseek-flash[1m]",
+      "sonnet": "deepseek-flash[1m]",
+      "opus": "deepseek-flash[1m]"
     },
     "needsApiKey": true,
     "websiteUrl": "https://platform.deepseek.com",
@@ -30,6 +31,8 @@
     "authStrategy": "auth_token",
     "defaultEnv": {},
     "modelContextWindows": {
+      "deepseek-flash[1m]": 1000000,
+      "deepseek-flash": 1000000,
       "deepseek-v4-pro[1m]": 1000000,
       "deepseek-v4-pro": 1000000,
       "deepseek-v4-flash": 1000000,
@@ -52,11 +55,12 @@
       }
     ],
     "apiFormat": "anthropic",
+    "reasoningProviderKind": "zhipu_standard_api",
     "defaultModels": {
-      "main": "glm-5.2[1m]",
-      "haiku": "glm-4.7",
-      "sonnet": "glm-5.2[1m]",
-      "opus": "glm-5.2[1m]"
+      "main": "glm-5.3[1m]",
+      "haiku": "glm-5.3-flash[1m]",
+      "sonnet": "glm-5.3[1m]",
+      "opus": "glm-5.3[1m]"
     },
     "needsApiKey": true,
     "websiteUrl": "https://open.bigmodel.cn",
@@ -65,6 +69,10 @@
     "authStrategy": "auth_token",
     "defaultEnv": {},
     "modelContextWindows": {
+      "glm-5.3[1m]": 1000000,
+      "glm-5.3": 1000000,
+      "glm-5.3-flash[1m]": 1000000,
+      "glm-5.3-flash": 1000000,
       "glm-5.2[1m]": 1000000,
       "glm-5.2": 1000000,
       "glm-5.1": 200000,
@@ -193,9 +201,7 @@
     },
     "needsApiKey": true,
     "websiteUrl": "https://www.xuanshuapi.com",
-    "apiKeyUrl": "https://www.xuanshuapi.com/register?aff=CC-HAHA&promo=CC-HAHA",
-    "promoText": "玄枢API 为 cc-haha 的用户提供了专属福利，通过此链接注册的新用户即赠 5 美元额度！",
-    "featured": true,
+    "deprecated": true,
     "authStrategy": "auth_token",
     "defaultEnv": {
       "CLAUDE_CODE_SUBAGENT_MODEL": "claude-sonnet-5"
@@ -222,9 +228,7 @@
     },
     "needsApiKey": true,
     "websiteUrl": "https://api.fenno.ai",
-    "apiKeyUrl": "https://api.fenno.ai/s/WD8c",
-    "promoText": "FennoAI 为 cc-haha 的用户提供了专属福利，通过此链接购买订阅，仅需 1.99 美元即可获得价值 50 美元的 Coding Plan 额度！",
-    "featured": true,
+    "deprecated": true,
     "authStrategy": "auth_token",
     "defaultEnv": {},
     "modelContextWindows": {
@@ -249,9 +253,7 @@
     },
     "needsApiKey": true,
     "websiteUrl": "https://www.qiniu.com/ai/models",
-    "apiKeyUrl": "https://s.qiniu.com/IZbyya",
-    "promoText": "七牛云 AI 为 cc-haha 的用户提供了专属福利，通过此链接注册，企业用户免费领 1200 万 Token，开发者免费领 300 万 Token！",
-    "featured": true,
+    "deprecated": true,
     "authStrategy": "auth_token",
     "defaultEnv": {},
     "modelContextWindows": {
@@ -262,6 +264,118 @@
       "moonshotai/kimi-k3": 262144,
       "moonshotai/kimi-k2.7-code": 262144,
       "minimax/minimax-m3": 1000000
+    }
+  },
+  {
+    "id": "aruhub",
+    "name": "AruHub",
+    "baseUrl": "https://agent.aruhub.com",
+    "apiFormat": "anthropic",
+    "defaultModels": {
+      "main": "claude-opus-5-5",
+      "haiku": "claude-sonnet-5-5",
+      "sonnet": "claude-sonnet-5-5",
+      "opus": "claude-opus-5-5"
+    },
+    "needsApiKey": true,
+    "websiteUrl": "https://aruhub.com",
+    "apiKeyUrl": "https://aruhub.com/sign-up?aff=Z54g",
+    "promoText": "AruHub 为 cc-haha 用户提供专属福利：通过「获取 API Key」链接注册即送 1 美元全模型通用额度，不限模型。支持 GPT、Claude，按量付费，适合持续 AI Coding。",
+    "featured": true,
+    "isNew": true,
+    "authStrategy": "api_key",
+    "defaultEnv": {},
+    "modelContextWindows": {
+      "claude-opus-5-5": 1000000,
+      "claude-sonnet-5-5": 1000000
+    }
+  },
+  {
+    "id": "modelflare",
+    "name": "Modelflare",
+    "baseUrl": "https://modelflare.dev",
+    "apiFormat": "anthropic",
+    "defaultModels": {
+      "main": "claude-opus-5-5",
+      "haiku": "claude-haiku-5-5",
+      "sonnet": "claude-sonnet-5-5",
+      "opus": "claude-opus-5-5"
+    },
+    "needsApiKey": true,
+    "websiteUrl": "https://modelflare.dev",
+    "apiKeyUrl": "https://modelflare.dev/sign-up?utm_source=github&utm_campaign=cchaha",
+    "promoText": "Modelflare 为 cc-haha 用户提供特惠：单笔充值 US$20 解锁 GPT 0.015 倍分组，US$50 解锁 Claude 0.03 倍分组。通过「获取 API Key」专属链接注册参与。",
+    "featured": true,
+    "isNew": true,
+    "authStrategy": "auth_token",
+    "defaultEnv": {},
+    "modelContextWindows": {
+      "claude-opus-5-5": 1000000,
+      "claude-sonnet-5-5": 1000000,
+      "claude-haiku-5-5": 1000000
+    }
+  },
+  {
+    "id": "modelgo",
+    "name": "ModelGo",
+    "baseUrl": "https://api.modelgo.ai",
+    "apiFormat": "anthropic",
+    "defaultModels": {
+      "main": "claude-opus-5.5",
+      "fable": "claude-fable-5.2",
+      "haiku": "claude-sonnet-5.5",
+      "sonnet": "claude-sonnet-5.5",
+      "opus": "claude-opus-5.5"
+    },
+    "needsApiKey": true,
+    "websiteUrl": "https://modelgo.ai",
+    "apiKeyUrl": "https://modelgo.ai/?utm_source=cc-haha&utm_medium=sponsorship&utm_content=app&campaign_id=cc-haha&ad_group_id=app",
+    "promoText": "通过 cc-haha 链接注册 ModelGo 并充值最高可享25美元赠金",
+    "featured": true,
+    "isNew": true,
+    "authStrategy": "auth_token",
+    "defaultEnv": {},
+    "modelContextWindows": {
+      "claude-fable-5.2": 1000000,
+      "claude-fable-5.1": 1000000,
+      "claude-fable-5": 1000000,
+      "claude-opus-5.5": 1000000,
+      "claude-opus-5": 1000000,
+      "claude-sonnet-5.5": 1000000,
+      "claude-sonnet-5": 1000000
+    }
+  },
+  {
+    "id": "codeduo",
+    "name": "Code Duo",
+    "baseUrl": "https://api.codeduo.ai",
+    "apiFormat": "anthropic",
+    "defaultModels": {
+      "main": "claude-opus-5-5",
+      "fable": "claude-fable-5-2",
+      "haiku": "claude-sonnet-5-5",
+      "sonnet": "claude-sonnet-5-5",
+      "opus": "claude-opus-5-5"
+    },
+    "needsApiKey": true,
+    "websiteUrl": "https://codeduo.ai",
+    "apiKeyUrl": "https://codeduo.ai/?utm_source=github&utm_medium=sponsor&utm_campaign=cc_haha_202612&utm_content=app",
+    "promoText": "Code Duo 面向开发者和团队提供 Claude、GPT、Gemini、Grok、DeepSeek、Kimi 等主流模型，价格低至官方 1.2 折，添加客服即可领取 5 额度体验金。",
+    "featured": true,
+    "isNew": true,
+    "authStrategy": "auth_token",
+    "defaultEnv": {},
+    "modelContextWindows": {
+      "claude-fable-5-2": 1000000,
+      "claude-fable-5-1": 1000000,
+      "claude-fable-5": 1000000,
+      "claude-opus-5-5": 1000000,
+      "claude-opus-5": 1000000,
+      "claude-opus-4-8": 1000000,
+      "claude-opus-4-7": 1000000,
+      "claude-sonnet-5-5": 1000000,
+      "claude-sonnet-5": 1000000,
+      "claude-sonnet-4-6": 200000
     }
   },
   {
@@ -277,11 +391,164 @@
     },
     "needsApiKey": true,
     "websiteUrl": "https://www.atlascloud.ai",
-    "apiKeyUrl": "https://www.atlascloud.ai/?utm_source=github&utm_medium=link&utm_campaign=cc-haha",
-    "featured": true,
+    "deprecated": true,
     "authStrategy": "api_key",
     "modelContextWindows": {
       "deepseek-ai/deepseek-v4-pro": 1000000
+    }
+  },
+  {
+    "id": "apismart",
+    "name": "ApiSmart",
+    "defaultImageGeneration": { "model": "doubao-seedream-5-0" },
+    "baseUrl": "https://gw.apismart.ai/v1",
+    "apiFormat": "openai_chat",
+    "defaultModels": {
+      "main": "deepseek-v4-pro-0813",
+      "haiku": "deepseek-v4-flash-0731-tem",
+      "sonnet": "deepseek-v4-pro-0813",
+      "opus": "deepseek-v4-pro-0813"
+    },
+    "needsApiKey": true,
+    "websiteUrl": "https://www.apismart.ai",
+    "deprecated": true,
+    "authStrategy": "api_key",
+    "modelContextWindows": {
+      "deepseek-v4-pro-0813": 1000000,
+      "deepseek-v4-flash-0731-tem": 1000000
+    }
+  },
+  {
+    "id": "opencode-go",
+    "name": "OpenCode Go",
+    "baseUrl": "https://opencode.ai/zen/go/v1",
+    "apiFormat": "openai_chat",
+    "defaultModels": {
+      "main": "glm-5.3",
+      "haiku": "glm-5.3-flash",
+      "sonnet": "glm-5.3",
+      "opus": "glm-5.3"
+    },
+    "needsApiKey": true,
+    "websiteUrl": "https://opencode.ai",
+    "apiKeyUrl": "https://opencode.ai/go?ref=3RK0WVVCGD",
+    "promoText": "订阅后填入 API Key，即可获取并选择模型。",
+    "authStrategy": "api_key",
+    "defaultEnv": {},
+    "modelApiFormats": [
+      {
+        "prefixes": [
+          "grok-",
+          "gpt-",
+          "muse-spark-"
+        ],
+        "apiFormat": "openai_responses"
+      },
+      {
+        "prefixes": [
+          "minimax-",
+          "qwen",
+          "union-alpha"
+        ],
+        "apiFormat": "anthropic"
+      },
+      {
+        "prefixes": [
+          "gemini-"
+        ],
+        "apiFormat": "gemini",
+        "baseUrl": "/inference/go/google/v1beta"
+      }
+    ],
+    "upstreamHeaders": {
+      "User-Agent": "cc-haha/$VERSION",
+      "x-opencode-session": "$SESSION_ID"
+    },
+    "modelContextWindows": {
+      "deepseek-v4-flash": 1000000,
+      "deepseek-v4-flash-vision-exp": 1000000,
+      "deepseek-v4-pro": 1000000,
+      "deepseek-v4.1-flash": 1000000,
+      "gemini-4-argon-contributor": 1048576,
+      "glm-5": 202752,
+      "glm-5.1": 202752,
+      "glm-5.2": 1000000,
+      "glm-5.3": 1000000,
+      "glm-5.3-flash": 1000000,
+      "gpt-5.6-luna": 1050000,
+      "grok-4.5": 500000,
+      "grok-4.6": 500000,
+      "hy3": 256000,
+      "hy4-preview": 1024000,
+      "kimi-k2.5": 262144,
+      "kimi-k2.6": 262144,
+      "kimi-k2.7-code": 262144,
+      "kimi-k3": 1048576,
+      "longcat-2.0": 1000000,
+      "mimo-v2-omni": 262144,
+      "mimo-v2-pro": 1048576,
+      "mimo-v2.5": 1000000,
+      "mimo-v2.5-pro": 1048576,
+      "minimax-m2.5": 204800,
+      "minimax-m2.7": 204800,
+      "minimax-m3": 1000000,
+      "muse-spark-1.2-contributor": 1048576,
+      "muse-spark-1.3-contributor": 1048576,
+      "qwen3.5-plus": 262144,
+      "qwen3.6-plus": 1000000,
+      "qwen3.7-max": 1000000,
+      "qwen3.7-plus": 1000000,
+      "qwen3.8-flash": 1000000,
+      "qwen3.8-max": 1000000,
+      "union-alpha": 262144
+    }
+  },
+  {
+    "id": "openrouter",
+    "name": "OpenRouter",
+    "baseUrl": "https://openrouter.ai/api",
+    "apiFormat": "anthropic",
+    "defaultModels": {
+      "main": "anthropic/claude-sonnet-5.5",
+      "haiku": "anthropic/claude-haiku-5.5",
+      "sonnet": "anthropic/claude-sonnet-5.5",
+      "opus": "anthropic/claude-opus-5.5"
+    },
+    "needsApiKey": true,
+    "websiteUrl": "https://openrouter.ai",
+    "apiKeyUrl": "https://openrouter.ai/settings/keys",
+    "isNew": true,
+    "authStrategy": "auth_token",
+    "defaultEnv": {},
+    "modelContextWindows": {
+      "anthropic/claude-haiku-5.5": 1000000,
+      "anthropic/claude-opus-5.5": 1000000,
+      "anthropic/claude-sonnet-5.5": 1000000,
+      "deepseek/deepseek-v4-pro": 1048576,
+      "deepseek/deepseek-v4.1-flash": 1048576,
+      "moonshotai/kimi-k3": 1048576,
+      "openai/gpt-5.6-luna": 1050000,
+      "x-ai/grok-4.7": 500000,
+      "z-ai/glm-5.3": 1048576
+    }
+  },
+  {
+    "id": "magpie",
+    "name": "Magpie",
+    "baseUrl": "http://127.0.0.1:3425",
+    "apiFormat": "anthropic",
+    "defaultModels": {
+      "main": "",
+      "haiku": "",
+      "sonnet": "",
+      "opus": ""
+    },
+    "needsApiKey": false,
+    "websiteUrl": "https://usemagpie.ai",
+    "promoText": "Magpie 是一个本机网关，把它里面配好的服务商、订阅和路由组转给 cc-haha 用，不用填密钥。",
+    "authStrategy": "auth_token_empty_api_key",
+    "defaultEnv": {
+      "ANTHROPIC_AUTH_TOKEN": "magpie-cc-haha"
     }
   },
   {

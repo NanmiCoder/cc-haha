@@ -1,7 +1,8 @@
-import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { mkdtemp } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { runDesktopUiTeamPlanSmoke, TEAM_SMOKE_MODEL, TEAM_SMOKE_PROVIDER } from './team-plan'
 import { buildMockToolPrompt } from '../agent-flow/scenarios'
 import { applyUserStateGuard, createQualityGateSandbox } from '../sandbox'
 import type { LaneResult } from '../types'
@@ -10,9 +11,16 @@ import {
   buildDesktopSmokeBrowserEnv,
   cleanupAgentBrowserSession,
   cleanupBrowserProfileProcesses,
+  DESKTOP_SMOKE_COMPOSER_SELECTOR,
+  DESKTOP_SMOKE_RUN_SELECTOR,
+  desktopSmokeAppUrl,
   getPort,
   pipeToFile,
+  resolveAgentBrowserExecutable,
+  resolveDesktopViteExecutable,
+  removeDesktopSmokeTree,
   runLoggedCommand,
+  stopDesktopSmokeProcess,
   waitForHttp,
 } from './execute'
 
@@ -32,10 +40,28 @@ const FIXTURE = 'scripts/quality-gate/agent-flow/fixtures/workspace'
 const MOCK_CLI = 'src/server/__tests__/fixtures/mock-sdk-cli.ts'
 const TARGET_FILE = 'ui-smoke-output.txt'
 const TARGET_CONTENT = 'written-through-the-desktop-ui'
+const SMOKE_PROVIDER_ID = 'desktop-ui-smoke-provider'
+const SMOKE_MODEL_ID = 'desktop-ui-smoke-model'
 
 /** Locale is pinned so the approval button label is stable across contributors. */
 export const DESKTOP_UI_SMOKE_LOCALE = 'en'
 export const DESKTOP_UI_SMOKE_ALLOW_SELECTOR = 'button[aria-label^="Allow: "]'
+
+/**
+ * The tab of a session stopped on a decision only the user can make.
+ * `data-attention` is set on the tab by TabBar; the strip is the only place it
+ * appears, so the selector is anchored there.
+ */
+export const DESKTOP_UI_SMOKE_ATTENTION_TAB = '[data-testid="tab-bar"] [data-attention="true"]'
+
+/**
+ * True while that tab carries the warning mark and has *not* also been given the
+ * running dot. A session parked on a permission card is "running" by chatState
+ * too, and the running dot said the one thing that is not true of it.
+ */
+export const DESKTOP_UI_SMOKE_ATTENTION_PROBE =
+  `(() => { const tab = document.querySelector('${DESKTOP_UI_SMOKE_ATTENTION_TAB}'); ` +
+  `return !!tab && !!tab.querySelector('[role="img"]') && !tab.querySelector('[aria-label="Session running"]') })()`
 
 export function buildDesktopUiSmokeBootstrap(sessionId: string) {
   return [
@@ -59,6 +85,33 @@ export function buildDesktopUiSmokePrompt(projectDir: string) {
       reply: `wrote ${TARGET_FILE}`,
     }),
   }
+}
+
+export function seedDesktopUiSmokeProvider(configDir: string) {
+  const ccHahaDir = join(configDir, 'cc-haha')
+  mkdirSync(ccHahaDir, { recursive: true })
+  writeFileSync(join(ccHahaDir, 'providers.json'), JSON.stringify({
+    activeId: SMOKE_PROVIDER_ID,
+    providers: [{
+      id: SMOKE_PROVIDER_ID,
+      presetId: 'custom',
+      name: 'Desktop UI Smoke (isolated)',
+      apiKey: 'desktop-ui-smoke-fake-key',
+      baseUrl: 'http://127.0.0.1:1',
+      apiFormat: 'anthropic',
+      runtimeKind: 'anthropic_compatible',
+      models: {
+        main: SMOKE_MODEL_ID,
+        haiku: SMOKE_MODEL_ID,
+        sonnet: SMOKE_MODEL_ID,
+        opus: SMOKE_MODEL_ID,
+      },
+    }, {
+      id: TEAM_SMOKE_PROVIDER, presetId: 'custom', name: 'Economy UI Smoke (isolated)', apiKey: 'fake-economy-key', baseUrl: 'http://127.0.0.1:2', apiFormat: 'anthropic',
+      models: { main: TEAM_SMOKE_MODEL, haiku: TEAM_SMOKE_MODEL, sonnet: TEAM_SMOKE_MODEL, opus: TEAM_SMOKE_MODEL },
+    }],
+    providerOrder: ['claude-official', 'openai-official', 'grok-official', SMOKE_PROVIDER_ID, TEAM_SMOKE_PROVIDER],
+  }, null, 2) + '\n')
 }
 
 async function pollUntil(
@@ -88,7 +141,14 @@ export function describeDesktopUiSmokePrerequisites(rootDir: string): string | n
   if (!existsSync(join(rootDir, 'desktop', 'node_modules', '.bin'))) {
     return 'desktop dependencies are not installed (run `bun install` in desktop/)'
   }
-  const probe = Bun.spawnSync(['agent-browser', '--version'], { stdout: 'pipe', stderr: 'pipe' })
+  if (!resolveDesktopViteExecutable(rootDir)) {
+    return 'desktop Vite executable is missing (reinstall desktop dependencies)'
+  }
+  const agentBrowserExecutable = resolveAgentBrowserExecutable()
+  if (!agentBrowserExecutable) {
+    return 'agent-browser is not installed (see https://github.com/anthropics/agent-browser)'
+  }
+  const probe = Bun.spawnSync([agentBrowserExecutable, '--version'], { stdout: 'pipe', stderr: 'pipe' })
   if (probe.exitCode !== 0) {
     return 'agent-browser is not installed (see https://github.com/anthropics/agent-browser)'
   }
@@ -127,7 +187,7 @@ export async function executeDeterministicDesktopSmoke(
   const serverPort = await getPort()
   const vitePort = await getPort()
   const baseUrl = `http://127.0.0.1:${serverPort}`
-  const appUrl = `http://127.0.0.1:${vitePort}`
+  const appUrl = desktopSmokeAppUrl(vitePort)
   const sessionName = `quality-gate-ui-${serverPort}-${vitePort}`
   const browserEnv = buildDesktopSmokeBrowserEnv(sessionName, browserProfileDir)
 
@@ -137,8 +197,10 @@ export async function executeDeterministicDesktopSmoke(
     envOverrides: {
       CLAUDE_CLI_PATH: resolve(rootDir, MOCK_CLI),
       CC_HAHA_DISABLE_TERMINAL_SHELL_ENV: '1',
+      MOCK_SDK_TEAM_WORKER_AUDIT: join(workRoot, 'team-worker-audit.jsonl'),
     },
   })
+  seedDesktopUiSmokeProvider(sandbox.configDir)
 
   const server = Bun.spawn(['bun', 'run', 'src/server/index.ts', '--host', '127.0.0.1', '--port', String(serverPort)], {
     cwd: rootDir,
@@ -149,13 +211,10 @@ export async function executeDeterministicDesktopSmoke(
   void pipeToFile(server.stdout, serverLogPath)
   void pipeToFile(server.stderr, serverLogPath)
 
-  const viteExecutable = join(
-    rootDir,
-    'desktop',
-    'node_modules',
-    '.bin',
-    process.platform === 'win32' ? 'vite.cmd' : 'vite',
-  )
+  const viteExecutable = resolveDesktopViteExecutable(rootDir)
+  if (!viteExecutable) {
+    throw new Error('desktop Vite executable disappeared after prerequisite checks')
+  }
   const vite = Bun.spawn([viteExecutable, '--host', '127.0.0.1', '--port', String(vitePort), '--strictPort'], {
     cwd: join(rootDir, 'desktop'),
     env: { ...process.env, VITE_DESKTOP_SERVER_URL: baseUrl },
@@ -197,10 +256,16 @@ export async function executeDeterministicDesktopSmoke(
     // The composer is a ProseMirror contenteditable (MentionComposer), not a
     // <textarea> — `[data-composer-editor]` is the attribute the editor sets on
     // its editable node and the same hook composerTestUtils drives.
-    await browserStep(['wait', '[data-composer-editor]'])
+    await browserStep(['wait', DESKTOP_SMOKE_COMPOSER_SELECTOR])
 
-    await browserStep(['fill', '[data-composer-editor]', prompt], { timeoutMs: 20_000 })
-    await browserStep(['press', 'Enter'], { timeoutMs: 15_000 })
+    // `type` drives the editor's input path so React and ProseMirror observe the
+    // same update as a person typing. `fill` can replace only the DOM text while
+    // leaving the editor state empty.
+    await browserStep(['type', DESKTOP_SMOKE_COMPOSER_SELECTOR, prompt], { timeoutMs: 20_000 })
+    // Click the visible Run control. A standalone `press Enter` command starts a
+    // separate agent-browser invocation and does not reliably preserve the
+    // contenteditable focus on Windows.
+    await browserStep(['click', DESKTOP_SMOKE_RUN_SELECTOR], { timeoutMs: 15_000 })
 
     // The permission dialog is the point of this lane: nothing may touch the
     // fixture until the real button is clicked.
@@ -213,7 +278,13 @@ export async function executeDeterministicDesktopSmoke(
       throw new Error('the tool wrote the fixture file before the permission dialog was answered')
     }
     await browserStep(['screenshot', join(artifactDir, 'permission-dialog.png')], { allowFailure: true })
+    // While the dialog is open the session's tab has to say the session is
+    // waiting on the person, not running, and has to stop saying it once the
+    // request is answered. A marker derived from anything but the open request
+    // gets one of those two wrong.
+    await browserStep(['wait', '--fn', DESKTOP_UI_SMOKE_ATTENTION_PROBE], { timeoutMs: 15_000 })
     await browserStep(['click', DESKTOP_UI_SMOKE_ALLOW_SELECTOR], { timeoutMs: 20_000 })
+    await browserStep(['wait', '--fn', `!document.querySelector('${DESKTOP_UI_SMOKE_ATTENTION_TAB}')`], { timeoutMs: 20_000 })
 
     await pollUntil(
       async () => existsSync(target) && readFileSync(target, 'utf8') === TARGET_CONTENT,
@@ -228,6 +299,8 @@ export async function executeDeterministicDesktopSmoke(
       throw new Error(`the UI never rendered the tool call for ${TARGET_FILE}`)
     }
     await browserStep(['screenshot', join(artifactDir, 'final.png')], { allowFailure: true })
+
+    await runDesktopUiTeamPlanSmoke({ configDir: sandbox.configDir, sessionId: session.sessionId, projectDir, baseUrl, artifactDir, auditPath: join(workRoot, 'team-worker-audit.jsonl'), browserStep })
 
     return applyUserStateGuard({
       id: resultId,
@@ -251,9 +324,11 @@ export async function executeDeterministicDesktopSmoke(
     await cleanupAgentBrowserSession(sessionName, browserLogPath)
     cleanupBrowserProfileProcesses(browserProfileDir, browserLogPath)
     appendFileSync(browserLogPath, `\n[quality-gate] Removed browser profile ${browserProfileDir}\n`)
-    server.kill()
-    vite.kill()
-    rmSync(workRoot, { recursive: true, force: true })
+    await Promise.all([
+      stopDesktopSmokeProcess(server, 'server', serverLogPath),
+      stopDesktopSmokeProcess(vite, 'Vite', viteLogPath),
+    ])
+    removeDesktopSmokeTree(workRoot)
     sandbox.cleanup()
   }
 }

@@ -37,15 +37,18 @@ export type PersistedWorktreeSession = {
 }
 
 export type SessionListSummary = {
+  isTeamWorker?: boolean
   title: string
   createdAt: string
   modifiedAt: string
   messageCount: number
   workDir: string | null
+  agentProfile?: 'standard' | 'lean'
   permissionMode?: string
   runtimeProviderId?: string | null
   runtimeModelId?: string
   effortLevel?: string
+  openAIFastMode?: boolean
   repository?: PersistedRepositorySession
   worktreeSession?: PersistedWorktreeSession | null
 }
@@ -94,6 +97,20 @@ export type ActivityNamedUsageProjection = {
   count: number
 }
 
+export type ActivityUsageRecordProjection = {
+  usageKey: string
+  isKeyed: boolean
+  date: string
+  model: string
+  speed: string | null
+  inputTokens: number
+  outputTokens: number
+  cacheReadInputTokens: number
+  cacheCreationInputTokens: number
+  webSearchRequests: number
+  costUSD: number
+}
+
 export type TranscriptActivityProjection = {
   isSubagent: boolean
   firstTimestamp: string | null
@@ -110,6 +127,7 @@ export type TranscriptActivityProjection = {
   shotCount: number | null
   daily: ActivityDailyProjection[]
   models: ActivityModelProjection[]
+  usageRecords: ActivityUsageRecordProjection[]
   tools: ActivityNamedUsageProjection[]
   skills: ActivityNamedUsageProjection[]
 }

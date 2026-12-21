@@ -6,44 +6,140 @@ import { buildOpenWithMenuItemsForHref } from '../../lib/openWithMenuItems'
 import { fileRefFromElement } from '../../lib/markdownAutolink'
 import type { OpenWithItem } from '../../lib/openWithItems'
 import { MessageActionBar, type MessageBranchAction } from './MessageActionBar'
+import { useMessageActionMenu } from './useMessageActionMenu'
 import { TurnCompletionStamp } from './TurnCompletionStamp'
 import type { TurnCompletion } from '../../lib/turnCompletion'
+import { ImageGalleryModal } from './ImageGalleryModal'
 import { InlineImageGallery } from './InlineImageGallery'
 import { InlineVideoGallery } from './InlineVideoGallery'
 import { AssistantOutputTargetCard } from './AssistantOutputTargetCard'
 import { openPreviewLink } from '../../lib/openPreviewLink'
-import { extractAssistantOutputTargets } from '../../lib/assistantOutputTargets'
-import { useWorkspacePanelStore } from '../../stores/workspacePanelStore'
+import {
+  collectAssistantOutputMentions,
+  extractMarkdownAudioSources,
+  resolveAssistantOutputMentions,
+  selectAssistantOutputTargets,
+  type TurnOutputEvidence,
+} from '@/lib/assistantOutputTargets'
+import { resolveAssistantFileHref } from '@/lib/assistantFileContext'
+import {
+  createAssistantMarkdownAudioResolver,
+  createAssistantMarkdownImageResolver,
+  localPathFromMarkdownImageUrl,
+  normalizeMarkdownImageDestination,
+} from '../../lib/markdownImages'
+import { isAbsoluteLocalPath } from '../../lib/handlePreviewLink'
+import type { MarkdownImageClick } from '../markdown/MarkdownRenderer'
+import { getServerBaseUrl } from '../../lib/desktopRuntime'
+import { isManagedGeneratedImagePath } from '../../lib/attachmentImages'
+import { useWorkspaceContentStore } from '../../stores/workspaceContentStore'
 import { useTranslation, type TranslationKey } from '../../i18n'
+import { useDiskConfirmedTargets } from '../../hooks/useDiskConfirmedTargets'
+import { useWorkspacePathAliases } from '@/hooks/useWorkspacePathAliases'
+import { useTurnWrittenTargets } from '../../hooks/useTurnWrittenTargets'
+import { createWorkspaceFileLinkVerifier } from '../../lib/workspaceFileStats'
+import { getSideChatWorkDir, resolveWorkspaceSessionId } from '@/lib/sideChatSessions'
+import type { PreviewLinkTarget } from '@/lib/previewLinkRouter'
 
 type Props = {
   content: string
+  /**
+   * Full reply text of this turn — every prose segment joined — when this
+   * message closes the turn. Copy should hand over the whole answer, not
+   * just the last segment after the final tool call; absent on mid-turn
+   * segments, which copy themselves.
+   */
+  turnReplyText?: string
   isStreaming?: boolean
   branchAction?: MessageBranchAction
   sessionId?: string
   /** This turn's real changed files (absolute), used to anchor output chips onto
    *  files that were actually written instead of guessing from the prose. */
   turnChangedFiles?: string[]
+  /**
+   * What the turn's checkpoint says it could have written. Absent while it is
+   * still loading, so no card is shown on a guess that the checkpoint then drops.
+   */
+  turnOutputEvidence?: TurnOutputEvidence
+  /** Only one assistant message per turn owns fallback cards for unmentioned changed files. */
+  isTurnOutputOwner?: boolean
   /** Set only on the last reply of a finished turn: when it ended and how long it took. */
   turnCompletion?: TurnCompletion
+  /** Latest turn keeps its closing action bar visible; earlier turns reveal on hover. */
+  isLatestTurn?: boolean
 }
 
 const MAX_CARDS = 3
 
-export const AssistantMessage = memo(function AssistantMessage({ content, isStreaming, branchAction, sessionId, turnChangedFiles, turnCompletion }: Props) {
+function audioPathComparisonKey(raw: string, workDir?: string | null): string | null {
+  const normalized = normalizeMarkdownImageDestination(raw).trim()
+  if (!normalized || /^(?:data:|blob:|https?:)/i.test(normalized)) return null
+  const withoutSuffix = normalized.split('#')[0]!.split('?')[0]!
+  let decoded = withoutSuffix
+  try {
+    decoded = decodeURIComponent(withoutSuffix)
+  } catch {
+    // Keep raw string comparable if percent-escape is malformed.
+  }
+  const slashed = decoded.replaceAll('\\', '/').replace(/^\.\//, '')
+  const unprefixed = /^\/([A-Za-z]:\/)/.test(slashed) ? slashed.slice(1) : slashed
+  const absolute = workDir && !isAbsoluteLocalPath(unprefixed) && !unprefixed.startsWith('~/')
+    ? `${workDir.replaceAll('\\', '/').replace(/\/+$/, '')}/${unprefixed.replace(/^\/+/, '')}`
+    : unprefixed
+  const isWindows = /^[A-Za-z]:\//.test(absolute)
+  return isWindows ? absolute.toLowerCase() : absolute
+}
+
+export const AssistantMessage = memo(function AssistantMessage({
+  content,
+  turnReplyText,
+  isStreaming,
+  branchAction,
+  sessionId,
+  turnChangedFiles,
+  turnOutputEvidence,
+  isTurnOutputOwner = true,
+  turnCompletion,
+}: Props) {
   const t = useTranslation()
-  const workDir = useWorkspacePanelStore((s) => (sessionId ? s.statusBySession[sessionId]?.workDir : undefined))
+  const workspaceSessionId = sessionId ? resolveWorkspaceSessionId(sessionId) : undefined
+  const workDir = useWorkspaceContentStore((s) => (
+    sessionId
+      ? (s.statusBySession[workspaceSessionId!]?.workDir ?? s.statusBySession[sessionId]?.workDir)
+      : undefined
+  )) ?? (sessionId ? getSideChatWorkDir(sessionId) : undefined)
+
+  const mentions = useMemo(() => isStreaming || !workspaceSessionId ? [] : collectAssistantOutputMentions(content, {
+    workDir, includeUnconfirmedNames: true,
+  }), [content, isStreaming, workspaceSessionId, workDir])
+  const mentionedPaths = useMemo(() => mentions.flatMap(({ path }) => path ? [path] : []), [mentions])
+  const { aliases, pending } = useWorkspacePathAliases(workspaceSessionId, workDir, mentionedPaths)
+  const resolvedMentions = useMemo(
+    () => resolveAssistantOutputMentions(mentions, aliases, pending, workDir),
+    [aliases, mentions, pending, workDir],
+  )
 
   const [openWith, setOpenWith] = useState<{ items: OpenWithItem[]; anchor: DOMRect } | null>(null)
+  const [viewer, setViewer] = useState<{ images: Array<{ src: string; name: string; path?: string }>; index: number } | null>(null)
 
   const handleLinkClick = useCallback(
-    (href: string, event: ReactMouseEvent<HTMLDivElement>): boolean => {
+    (href: PreviewLinkTarget, event: ReactMouseEvent<HTMLDivElement>): boolean => {
       if (!sessionId) return false
-      const handled = openPreviewLink(href, sessionId)
+      const handled = openPreviewLink(resolveAssistantFileHref(href, content, aliases), sessionId)
       if (handled) event.preventDefault()
       return handled
     },
-    [sessionId],
+    [aliases, content, sessionId],
+  )
+
+  // A reference guessed from a code span or prose links only once its file is
+  // known to exist, judged as the click would resolve it — so a name quoted from
+  // a commit message never looks openable.
+  const fileLinkVerifier = useMemo(
+    () => isStreaming || !workspaceSessionId
+      ? undefined
+      : createWorkspaceFileLinkVerifier(workspaceSessionId, (path) => resolveAssistantFileHref(path, content, aliases)),
+    [aliases, content, isStreaming, workspaceSessionId],
   )
 
   // Right-clicking a reference in the prose opens the same menu the output cards
@@ -60,7 +156,7 @@ export const AssistantMessage = memo(function AssistantMessage({ content, isStre
       event.preventDefault()
       const anchor = link!.getBoundingClientRect()
       void (async () => {
-        const items = await buildOpenWithMenuItemsForHref(href, {
+        const items = await buildOpenWithMenuItemsForHref(resolveAssistantFileHref(href, content, aliases), {
           sessionId,
           workDir,
           // Cast t: useTranslation takes TranslationKey, the builder takes string.
@@ -70,57 +166,159 @@ export const AssistantMessage = memo(function AssistantMessage({ content, isStre
         if (items.length > 0) setOpenWith({ items, anchor })
       })()
     },
-    [sessionId, t, workDir],
+    [aliases, content, sessionId, t, workDir],
   )
 
-  const outputTargets = useMemo(
+  const inlineAudioKeys = useMemo(() => {
+    if (isStreaming || !sessionId) return new Set<string>()
+    const keys = new Set<string>()
+    for (const raw of extractMarkdownAudioSources(content)) {
+      const directKey = audioPathComparisonKey(raw, workDir)
+      if (directKey) keys.add(directKey)
+      const trimmed = raw.trim().split('#')[0]!.split('?')[0]!
+      let decoded = trimmed
+      try {
+        decoded = decodeURIComponent(trimmed)
+      } catch {
+        // Keep raw form for alias lookup.
+      }
+      const aliased = aliases.get(raw) ?? aliases.get(decoded)
+      if (aliased) {
+        const aliasedKey = audioPathComparisonKey(aliased, workDir)
+        if (aliasedKey) keys.add(aliasedKey)
+      }
+    }
+    return keys
+  }, [aliases, content, isStreaming, sessionId, workDir])
+
+  const extractedTargets = useMemo(
     () =>
       isStreaming || !sessionId
         ? []
-        : // Image/video targets render inline (InlineImageGallery/InlineVideoGallery); never also as a card.
-          extractAssistantOutputTargets(content, { workDir, changedFiles: turnChangedFiles }).filter(
-            (target) => target.kind !== 'image' && target.kind !== 'video',
-          ),
-    [content, isStreaming, sessionId, workDir, turnChangedFiles],
+        : // Image/video targets render inline (InlineImageGallery/InlineVideoGallery);
+          // inline-embedded audio players (`![...](*.wav)` / `<audio>`) also own their UI.
+          selectAssistantOutputTargets(resolvedMentions, {
+            workDir,
+            changedFiles: turnChangedFiles,
+            includeChangedFileFallback: isTurnOutputOwner,
+            // Confirmed against the disk by useDiskConfirmedTargets before showing.
+            includeUnconfirmedNames: true,
+            // A card says the turn produced the file; until the checkpoint says
+            // what could have written one, nothing unproven is.
+            outputEvidence: { unlistedWrites: turnOutputEvidence?.unlistedWrites ?? false },
+          }).filter((target) => {
+            if (target.kind === 'image' || target.kind === 'video') return false
+            if (inlineAudioKeys.size > 0 && target.kind === 'file') {
+              const key = audioPathComparisonKey(target.normalizedPath ?? target.href, workDir)
+              if (key && inlineAudioKeys.has(key)) return false
+            }
+            return true
+          }),
+    [resolvedMentions, isStreaming, isTurnOutputOwner, sessionId, workDir, turnChangedFiles, turnOutputEvidence?.unlistedWrites, inlineAudioKeys],
   )
+  // A bare name the text could not bound is settled against the workspace listing,
+  // then a file no changed file accounts for must show it was written this turn.
+  const settledTargets = useDiskConfirmedTargets(workspaceSessionId, extractedTargets)
+  const outputTargets = useTurnWrittenTargets(workspaceSessionId, settledTargets, turnOutputEvidence?.startedAt)
+  const resolveAssistantImageSrc = useMemo(
+    () => {
+      if (isStreaming || !workspaceSessionId) return undefined
+      const resolveLocalImage = createAssistantMarkdownImageResolver({
+        baseUrl: getServerBaseUrl(),
+        sessionId: workspaceSessionId,
+        workDir,
+        aliases,
+      })
+      return (src: string) => isManagedGeneratedImagePath(src)
+        ? null
+        : resolveLocalImage(src)
+    },
+    [aliases, isStreaming, workspaceSessionId, workDir],
+  )
+  const resolveAssistantAudioSrc = useMemo(
+    () => (isStreaming || !workspaceSessionId
+      ? undefined
+      : createAssistantMarkdownAudioResolver({
+          baseUrl: getServerBaseUrl(),
+          sessionId: workspaceSessionId,
+          workDir,
+          aliases,
+        })),
+    [aliases, isStreaming, workspaceSessionId, workDir],
+  )
+
+  // A click on a picture in the prose opens it, and its neighbours in the reply, in
+  // the viewer. Use the resolved original URL so the viewer owns authenticated
+  // fallback loads independently of a row that virtual scrolling may unmount.
+  // File paths still have to pass the local-server URL validation.
+  const handleImageClick = useCallback(
+    ({ images, index }: MarkdownImageClick) => {
+      const baseUrl = getServerBaseUrl()
+      setViewer({
+        index,
+        images: images.map((image) => {
+          const src = image.originalSrc ?? image.src
+          const path = localPathFromMarkdownImageUrl(src, { baseUrl, workDir }) ?? undefined
+          const name = image.alt.trim() || path?.split(/[\\/]/).filter(Boolean).pop() || t('assistantOutputs.kind.image')
+          return { src, name, ...(path ? { path } : {}) }
+        }),
+      })
+    },
+    [t, workDir],
+  )
+
+  const showTurnCompletion = !isStreaming && Boolean(turnCompletion)
+  // On a phone any finished reply can be held for copy and select; branching
+  // stays with the reply that closes a turn, as on the desktop bar.
+  const actionMenu = useMessageActionMenu({
+    copyText: isStreaming ? undefined : turnReplyText ?? content,
+    branchAction: showTurnCompletion ? branchAction : undefined,
+  })
 
   if (!content.trim()) return null
 
   const documentLayout = shouldUseDocumentLayout(content)
-  const showTurnCompletion = !isStreaming && Boolean(turnCompletion)
 
   return (
     <div className="flex justify-start">
       <div
         data-message-shell="assistant"
         data-layout={documentLayout ? 'document' : 'bubble'}
+        {...actionMenu.pressProps}
         // Always the full column. A reply that hugs its text turns every short
         // answer into a differently-shaped block, so a scrolled transcript reads
         // as a ragged pile; one width makes the replies a single column the eye
         // can run down. The user bubble stays hugged — that asymmetry is what
         // says which side is speaking, so it does not need width to say it too.
-        className="group flex w-full min-w-0 max-w-full flex-col items-start"
+        className={`group flex w-full min-w-0 max-w-full flex-col items-start ${actionMenu.pressClassName}`}
       >
         <div
-          onContextMenu={sessionId ? handleContextMenu : undefined}
+          onContextMenu={sessionId && !actionMenu.enabled ? handleContextMenu : undefined}
           // No card. Left-aligned, full-column prose against the page is already
           // unmistakably the reply — the hugged, tinted bubble on the right is
           // what says who is speaking (see the note above), so a border here
           // repeats that at the cost of ~50px per reply and makes prose look
           // like the tool rows it sits between. The turn rail groups it now.
-          className="w-full text-[14.5px] text-[var(--color-text-primary)]"
+          className="w-full text-[var(--color-text-primary)]"
         >
           <MarkdownRenderer
+            key={`${sessionId ?? ''}|${workDir ?? ''}`}
+            className="chat-reading-markdown"
             content={content}
             variant={documentLayout ? 'document' : 'default'}
             streaming={isStreaming}
             onLinkClick={sessionId ? handleLinkClick : undefined}
+            resolveImageSrc={resolveAssistantImageSrc}
+            resolveAudioSrc={resolveAssistantAudioSrc}
+            onImageClick={resolveAssistantImageSrc ? handleImageClick : undefined}
+            fileLinkVerifier={fileLinkVerifier}
           />
           {!isStreaming && (
             <InlineImageGallery
               text={content}
-              sessionId={sessionId}
+              sessionId={workspaceSessionId}
               workDir={workDir}
+              mentions={resolvedMentions}
               changedFiles={turnChangedFiles}
               suppressManagedGeneratedImages
             />
@@ -128,20 +326,21 @@ export const AssistantMessage = memo(function AssistantMessage({ content, isStre
           {!isStreaming && (
             <InlineVideoGallery
               text={content}
-              sessionId={sessionId}
+              sessionId={workspaceSessionId}
               workDir={workDir}
+              mentions={resolvedMentions}
               changedFiles={turnChangedFiles}
             />
           )}
           {isStreaming && (
-            <span className="ml-0.5 inline-block h-4 w-0.5 animate-shimmer bg-[var(--color-brand)] align-text-bottom" />
+            <span className="ml-0.5 inline-block h-4 w-0.5 animate-stepped-pulse bg-[var(--color-brand)] align-text-bottom" />
           )}
         </div>
 
-        {!isStreaming && sessionId && outputTargets.length > 0 && (
+        {!isStreaming && workspaceSessionId && outputTargets.length > 0 && (
           <div className="mt-1 flex w-full flex-col gap-2">
             {outputTargets.slice(0, MAX_CARDS).map((target) => (
-              <AssistantOutputTargetCard key={target.id} target={target} sessionId={sessionId} workDir={workDir} />
+              <AssistantOutputTargetCard key={target.id} target={target} sessionId={workspaceSessionId} workDir={workDir} />
             ))}
             {outputTargets.length > MAX_CARDS && (
               <div className="px-1 text-xs text-[var(--color-text-tertiary)]">
@@ -159,6 +358,16 @@ export const AssistantMessage = memo(function AssistantMessage({ content, isStre
           />
         )}
 
+        {viewer && (
+          <ImageGalleryModal
+            open
+            images={viewer.images}
+            activeIndex={viewer.index}
+            onClose={() => setViewer(null)}
+            onSelect={(index) => setViewer((current) => (current ? { ...current, index } : current))}
+          />
+        )}
+
         {/*
           Only the reply that closes a turn gets this footer. A turn emits many
           intermediate replies ("checking the lint spread now") and nobody copies
@@ -171,14 +380,15 @@ export const AssistantMessage = memo(function AssistantMessage({ content, isStre
         */}
         {showTurnCompletion && (
           <MessageActionBar
-            copyText={content}
+            copyText={actionMenu.enabled ? undefined : turnReplyText ?? content}
             copyLabel={t('chat.copyReply')}
-            branchAction={branchAction}
+            branchAction={actionMenu.enabled ? undefined : branchAction}
             align="start"
-            alwaysVisible
+            alwaysVisible={actionMenu.enabled}
             metadata={<TurnCompletionStamp completion={turnCompletion!} />}
           />
         )}
+        {actionMenu.sheet}
       </div>
     </div>
   )

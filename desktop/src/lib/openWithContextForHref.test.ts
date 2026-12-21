@@ -27,6 +27,35 @@ describe('openWithContextForHref', () => {
     expect(result).toEqual({ kind: 'file', absolutePath: '/w/docs/a.md', relPath: 'docs/a.md', previewable: true })
   })
 
+  it('CJK filename href → file context, so the Open-with menu can build', () => {
+    // Used to return null: the ASCII-only path parser refused the name, the menu
+    // got zero items and the button looked dead.
+    const result = openWithContextForHref('README-拍摄大纲.md', { sessionId: SESSION, serverBaseUrl: BASE, workDir: '/w' })
+    expect(result).toEqual({ kind: 'file', absolutePath: '/w/README-拍摄大纲.md', relPath: 'README-拍摄大纲.md', previewable: true })
+  })
+
+  it('relative office document the workspace cannot draw, with workDir → actionable but not workspace-previewable', () => {
+    const result = openWithContextForHref('reports/brief.pptx', {
+      sessionId: SESSION,
+      serverBaseUrl: BASE,
+      workDir: '/w',
+    })
+    expect(result).toEqual({
+      kind: 'file',
+      absolutePath: '/w/reports/brief.pptx',
+      relPath: 'reports/brief.pptx',
+      previewable: false,
+    })
+  })
+
+  it.each(['reports/brief.pdf', 'reports/brief.docx', 'reports/budget.xlsx', 'reports/legacy.xls'])(
+    'relative document the workspace draws (%s), with workDir → workspace-previewable',
+    (href) => {
+      const result = openWithContextForHref(href, { sessionId: SESSION, serverBaseUrl: BASE, workDir: '/w' })
+      expect(result).toEqual({ kind: 'file', absolutePath: `/w/${href}`, relPath: href, previewable: true })
+    },
+  )
+
   it('absolute path in browser-file → inAppBrowserUrl via localFileUrl ($HOME-sandboxed route)', () => {
     const result = openWithContextForHref('/x/p.html', { sessionId: SESSION, serverBaseUrl: BASE })
     expect(result).toEqual({
@@ -56,13 +85,13 @@ describe('openWithContextForHref', () => {
     expect(result).toEqual({
       kind: 'file',
       absolutePath: '~/reports/a.html',
-      inAppBrowserUrl: previewFsUrl(BASE, SESSION, '~/reports/a.html'),
+      inAppBrowserUrl: localFileUrl(BASE, '~/reports/a.html'),
     })
   })
 
   it('Windows backslash tilde html path → absolutePath passed through', () => {
     const result = openWithContextForHref('~\\reports\\a.html', { sessionId: SESSION, serverBaseUrl: BASE, workDir: 'C:/w' })
-    expect(result).toMatchObject({ kind: 'file', absolutePath: '~\\reports\\a.html' })
+    expect(result).toMatchObject({ kind: 'file', absolutePath: '~\\reports\\a.html', inAppBrowserUrl: localFileUrl(BASE, '~/reports/a.html') })
   })
 
   it('tilde markdown path → absolutePath passed through in file-preview context', () => {
@@ -72,6 +101,20 @@ describe('openWithContextForHref', () => {
 })
 
 describe('openWithContextForWorkspaceFile', () => {
+  it('home-relative changed HTML uses the supplied absolute path outside the workspace', () => {
+    const result = openWithContextForWorkspaceFile('~/Desktop/page.html', '/home/me/Desktop/page.html', {
+      sessionId: SESSION,
+      serverBaseUrl: BASE,
+    })
+    expect(result).toEqual({
+      kind: 'file',
+      absolutePath: '/home/me/Desktop/page.html',
+      relPath: '~/Desktop/page.html',
+      previewable: true,
+      inAppBrowserUrl: localFileUrl(BASE, '/home/me/Desktop/page.html'),
+    })
+  })
+
   it('.md rel path → { kind:"file", absolutePath, relPath, previewable:true } with no inAppBrowserUrl', () => {
     const result = openWithContextForWorkspaceFile('README.md', '/w/proj/README.md', { sessionId: SESSION, serverBaseUrl: BASE })
     expect(result).toEqual({ kind: 'file', absolutePath: '/w/proj/README.md', relPath: 'README.md', previewable: true })

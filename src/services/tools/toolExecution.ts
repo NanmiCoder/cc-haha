@@ -86,6 +86,7 @@ import {
   stopSessionActivity,
 } from '../../utils/sessionActivity.js'
 import { jsonStringify } from '../../utils/slowOperations.js'
+import { isUnparsedToolInput } from '../../utils/unparsedToolInput.js'
 import { Stream } from '../../utils/stream.js'
 import { logOTelEvent } from '../../utils/telemetry/events.js'
 import {
@@ -341,6 +342,27 @@ export async function* runToolUse(
   toolUseContext: ToolUseContext,
 ): AsyncGenerator<MessageUpdateLazy, void> {
   const toolName = toolUse.name
+  if (isUnparsedToolInput(toolUse.input)) {
+    const { raw, len } = toolUse.input.__unparsedToolInput
+    const preview = raw.slice(0, 200)
+    const errorContent = `${toolName} was called with input that could not be parsed as JSON.\n` +
+      `You sent (first ${preview.length} of ${len} bytes): ${preview}\n` +
+      'Common causes: unescaped backslashes in file paths (use / or \\\\), unescaped control characters, or truncated output. Retry with valid JSON.'
+    yield {
+      message: createUserMessage({
+        content: [{
+          type: 'tool_result',
+          tool_use_id: toolUse.id,
+          is_error: true,
+          content: `<tool_use_error>InputValidationError: ${errorContent}</tool_use_error>`,
+        }],
+        toolUseResult: `InputValidationError: JSON parse failed (${len} bytes)`,
+        durationMs: 0,
+        sourceToolAssistantUUID: assistantMessage.uuid,
+      }),
+    }
+    return
+  }
   // First try to find in the available tools (what the model sees)
   let tool = findToolByName(toolUseContext.options.tools, toolName)
 
@@ -404,6 +426,7 @@ export async function* runToolUse(
           },
         ],
         toolUseResult: `Error: No such tool available: ${toolName}`,
+        durationMs: 0,
         sourceToolAssistantUUID: assistantMessage.uuid,
       }),
     }
@@ -446,6 +469,7 @@ export async function* runToolUse(
         message: createUserMessage({
           content: [content],
           toolUseResult: CANCEL_MESSAGE,
+          durationMs: 0,
           sourceToolAssistantUUID: assistantMessage.uuid,
         }),
       }
@@ -483,6 +507,7 @@ export async function* runToolUse(
           },
         ],
         toolUseResult: detailedError,
+        durationMs: 0,
         sourceToolAssistantUUID: assistantMessage.uuid,
       }),
     }
@@ -673,6 +698,7 @@ async function checkPermissionsAndCallTool(
             },
           ],
           toolUseResult: `InputValidationError: ${parsedInput.error.message}`,
+          durationMs: 0,
           sourceToolAssistantUUID: assistantMessage.uuid,
         }),
       },
@@ -680,11 +706,13 @@ async function checkPermissionsAndCallTool(
   }
 
   // Validate input values. Each tool has its own validation logic
+  const validationStartTime = Date.now()
   const isValidCall = await tool.validateInput?.(
     parsedInput.data,
     toolUseContext,
   )
   if (isValidCall?.result === false) {
+    const validationDurationMs = Math.max(0, Date.now() - validationStartTime)
     logForDebugging(
       `${tool.name} tool validation error: ${isValidCall.message?.slice(0, 200)}`,
     )
@@ -726,6 +754,7 @@ async function checkPermissionsAndCallTool(
             },
           ],
           toolUseResult: `Error: ${isValidCall.message}`,
+          durationMs: validationDurationMs,
           sourceToolAssistantUUID: assistantMessage.uuid,
         }),
       },
@@ -854,6 +883,7 @@ async function checkPermissionsAndCallTool(
           message: createUserMessage({
             content: [createToolResultStopMessage(toolUseID)],
             toolUseResult: `Error: ${stopReason}`,
+            durationMs: 0,
             sourceToolAssistantUUID: assistantMessage.uuid,
           }),
         })
@@ -1038,7 +1068,7 @@ async function checkPermissionsAndCallTool(
 
     // Add image blocks at top level (not inside tool_result, which rejects non-text with is_error)
     const rejectContentBlocks =
-      permissionDecision.behavior === 'ask'
+      'contentBlocks' in permissionDecision
         ? permissionDecision.contentBlocks
         : undefined
     if (rejectContentBlocks?.length) {
@@ -1066,6 +1096,7 @@ async function checkPermissionsAndCallTool(
         content: messageContent,
         imagePasteIds: rejectImageIds,
         toolUseResult: `Error: ${errorMessage}`,
+        durationMs: 0,
         sourceToolAssistantUUID: assistantMessage.uuid,
       }),
     })
@@ -1220,7 +1251,7 @@ async function checkPermissionsAndCallTool(
         })
       },
     )
-    const durationMs = Date.now() - startTime
+    const durationMs = Math.max(0, Date.now() - startTime)
     addToToolDuration(durationMs)
 
     // Log tool content/output as span event if enabled
@@ -1414,7 +1445,7 @@ async function checkPermissionsAndCallTool(
           )
         : await processToolResultBlock(tool, toolUseResult, toolUseID)
 
-      // Build content blocks - tool result first, then optional feedback
+      // Build content blocks - tool result first, then optional feedback.
       const contentBlocks: ContentBlockParam[] = [toolResultBlock]
       // Add accept feedback if user provided feedback when approving
       // (acceptFeedback only exists on PermissionAllowDecision, which is guaranteed here)
@@ -1461,6 +1492,7 @@ async function checkPermissionsAndCallTool(
             toolUseContext.agentId && !toolUseContext.preserveToolUseResults
               ? undefined
               : toolUseResult,
+          durationMs,
           mcpMeta: toolUseContext.agentId ? undefined : mcpMeta,
           sourceToolAssistantUUID: assistantMessage.uuid,
         }),
@@ -1587,7 +1619,7 @@ async function checkPermissionsAndCallTool(
     }
     return resultingMessages
   } catch (error) {
-    const durationMs = Date.now() - startTime
+    const durationMs = Math.max(0, Date.now() - startTime)
     addToToolDuration(durationMs)
 
     endToolExecutionSpan({
@@ -1724,6 +1756,7 @@ async function checkPermissionsAndCallTool(
             },
           ],
           toolUseResult: `Error: ${content}`,
+          durationMs,
           mcpMeta: toolUseContext.agentId
             ? undefined
             : error instanceof

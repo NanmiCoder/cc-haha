@@ -1,6 +1,7 @@
 /**
  * CORS middleware for desktop and temporary open H5 access.
  */
+import { setResponseHeaders } from './responseHeaders.js'
 
 export function corsHeaders(origin?: string | null): Record<string, string> {
   const allowedOrigin = origin || 'http://localhost:3000'
@@ -8,6 +9,7 @@ export function corsHeaders(origin?: string | null): Record<string, string> {
     'Access-Control-Allow-Origin': allowedOrigin,
     'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+    'Access-Control-Expose-Headers': 'Server-Timing, X-Request-Id',
     'Access-Control-Max-Age': '86400',
     Vary: 'Origin',
   }
@@ -17,6 +19,7 @@ function baseCorsHeaders(): Record<string, string> {
   return {
     'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+    'Access-Control-Expose-Headers': 'Server-Timing, X-Request-Id',
     'Access-Control-Max-Age': '86400',
     Vary: 'Origin',
   }
@@ -31,6 +34,7 @@ export type CorsResolution = {
 export type CorsResolutionOptions = {
   h5Enabled?: boolean
   isOriginAllowed?: (origin: string) => Promise<boolean>
+  allowNullOrigin?: boolean
 }
 
 const LOCAL_DESKTOP_ORIGINS = new Set(['file://'])
@@ -93,7 +97,7 @@ export async function resolveCors(
     }
   }
 
-  if (!options.h5Enabled || isLocalOrigin(origin)) {
+  if (!options.h5Enabled || isLocalOrigin(origin) || (options.allowNullOrigin === true && origin === 'null')) {
     return {
       allowed: true,
       rejected: false,
@@ -120,4 +124,9 @@ export async function resolveCors(
     rejected: true,
     headers: baseCorsHeaders(),
   }
+}
+
+/** Put the CORS headers on a response, keeping its body as it is (see {@link setResponseHeaders}). */
+export function withCors(response: Response, cors: CorsResolution): Response {
+  return setResponseHeaders(response, cors.headers)
 }

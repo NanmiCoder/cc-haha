@@ -1,4 +1,4 @@
-import { cloneElement, useCallback, useId, useRef, useState, type ReactElement, type ReactNode } from 'react'
+import { cloneElement, useCallback, useEffect, useId, useRef, useState, type ReactElement, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 
 import { useAnchoredPosition, type AnchoredPlacement } from '@/hooks/useAnchoredPosition'
@@ -16,6 +16,7 @@ export type TooltipProps = {
   delay?: number
   disabled?: boolean
   className?: string
+  appearance?: 'inverse' | 'surface'
 }
 
 /**
@@ -40,6 +41,7 @@ export function Tooltip({
   delay = 300,
   disabled = false,
   className,
+  appearance = 'inverse',
 }: TooltipProps) {
   const [open, setOpen] = useState(false)
   const anchorRef = useRef<HTMLElement | null>(null)
@@ -54,6 +56,19 @@ export function Tooltip({
     placement,
     offset: 6,
   })
+
+  // A trigger that does not forward its ref leaves anchorRef null, so the
+  // tooltip silently parks at 0,0 instead of anchoring to the control.
+  useEffect(() => {
+    if (!import.meta.env.DEV) return
+    if (open && !anchorRef.current) {
+      console.warn(
+        '[Tooltip] The trigger did not forward its ref. If it is a custom component, '
+        + 'wrap it in forwardRef and spread the remaining props onto its DOM node — '
+        + 'otherwise this tooltip cannot be anchored.',
+      )
+    }
+  }, [open])
 
   const cancelTimer = useCallback(() => {
     if (timerRef.current !== null) {
@@ -109,10 +124,10 @@ export function Tooltip({
           role="tooltip"
           style={{ ...style, zIndex: 'var(--z-tooltip)' }}
           className={cx(
-            'pointer-events-none max-w-xs rounded-[var(--radius-md)] px-2 py-1',
-            'bg-[var(--color-inverse-surface)] text-[var(--color-inverse-on-surface)]',
-            'text-xs leading-5 shadow-[var(--shadow-dropdown)]',
-            'animate-overlay-in',
+            'popover-motion pointer-events-none max-w-xs rounded-[var(--radius-control)] px-2 py-1',
+            appearance === 'surface'
+              ? 'dropdown-glass text-[var(--color-text-primary)] text-[13px] leading-5'
+              : 'border border-[var(--color-surface-glass-border)] bg-[var(--color-inverse-surface)] text-[var(--color-inverse-on-surface)] text-xs leading-5 shadow-[var(--shadow-dropdown-glass)]',
             className,
           )}
         >

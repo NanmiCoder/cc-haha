@@ -20,9 +20,11 @@ import {
   appendHostDiagnostic,
   buildSidecarEnv,
   clearProxyEnv,
+  ADAPTER_FLAGS,
   createAdapterPlan,
   createServerPlan,
   electronHostDiagnosticsFile,
+  formatStartupError,
   httpToWebSocketUrl,
   HOST_DIAGNOSTICS_BYTE_LIMIT,
   HOST_DIAGNOSTICS_LINE_LIMIT,
@@ -222,6 +224,33 @@ describe('Electron sidecar manager', () => {
     }
   })
 
+  // The flag list is the contract between this planner, the launcher's ADAPTERS
+  // table and the runtime's spawn loop; a platform missing from any one of them
+  // simply never starts.
+  it('plans a sidecar for every supported adapter flag', () => {
+    expect(ADAPTER_FLAGS).toEqual([
+      '--feishu',
+      '--telegram',
+      '--wechat',
+      '--dingtalk',
+      '--whatsapp',
+      '--wecom',
+      '--qq',
+      '--slack',
+    ])
+
+    for (const flag of ADAPTER_FLAGS) {
+      const plan = createAdapterPlan({
+        desktopRoot: '/app/desktop',
+        appRoot: '/app',
+        serverUrl: 'http://127.0.0.1:4567',
+        flag,
+        env: {},
+      })
+      expect(plan.args).toEqual(['adapters', '--app-root', '/app', flag])
+    }
+  })
+
   it('isolates the server from inherited proxy env and exposes only the dynamic bridge URL', () => {
     const baseEnv = {
       HTTP_PROXY: 'http://stale.example:8080',
@@ -279,6 +308,28 @@ describe('Electron sidecar manager', () => {
     expect(env.ALL_PROXY).toBe(bridgeUrl)
     expect(env.all_proxy).toBe(bridgeUrl)
     expect(env.NO_PROXY).toContain('127.0.0.1')
+  })
+
+  it.each([
+    ['NO_PROXY', '*'],
+    ['no_proxy', ' * '],
+    ['no_proxy', 'localhost,*'],
+    ['NO_PROXY', '* .corp.local'],
+  ] as const)('preserves standalone wildcard bypass for sidecar and adapter proxy environments (%s=%s)', (key, value) => {
+    const bridgeUrl = 'http://127.0.0.1:49123'
+    const baseEnv: NodeJS.ProcessEnv = {
+      HTTPS_PROXY: 'http://stale.example:8080',
+      [key]: value,
+    }
+
+    expect(clearProxyEnv(baseEnv)).toMatchObject({ NO_PROXY: '*', no_proxy: '*' })
+    expect(withSystemProxyBridgeEnv(baseEnv, bridgeUrl)).toMatchObject({ NO_PROXY: '*', no_proxy: '*' })
+    expect(withSystemProxyErrorEnv(baseEnv, new Error('bridge unavailable'))).toMatchObject({ NO_PROXY: '*', no_proxy: '*' })
+    expect(withAdapterProxyBridgeEnv(baseEnv, bridgeUrl)).toMatchObject({
+      HTTPS_PROXY: bridgeUrl,
+      NO_PROXY: '*',
+      no_proxy: '*',
+    })
   })
 
   it('keeps startup logs bounded', () => {
@@ -339,6 +390,30 @@ describe('Electron sidecar manager', () => {
       expect(lines[0]).toBe('line 6')
       if (process.platform !== 'win32') {
         expect(statSync(logPath).mode & 0o777).toBe(0o600)
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('redacts JSON and escaped multiline adapter credentials before writing the host log', () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'cc-haha-feishu-host-'))
+    const logPath = path.join(dir, 'electron-host.log')
+    const credentials = {
+      app_id: 'fixture-app-id', AppSecret: 'fixture-app-secret',
+      nested: { TOKEN: 'fixture-token', api_key: 'fixture-api-key', Password: 'fixture-password', Authorization: 'Basic fixture-auth' },
+    }
+    const json = JSON.stringify(credentials)
+    const error = `AxiosError: Request failed with status code 400\n  method: 'post', status: 400,\n  url: '/open-apis/auth/v3/tenant_access_token/internal',\n  data: ${JSON.stringify(json)}\n  at request (adapter.ts:42:7)`
+    try {
+      appendHostDiagnostic(logPath, `[claude-adapters:feishu] [stdout] ${json}`)
+      appendHostDiagnostic(logPath, `[claude-adapters:feishu] [stderr] ${error}`)
+      const contents = readFileSync(logPath, 'utf-8')
+      for (const secret of ['fixture-app-id', 'fixture-app-secret', 'fixture-token', 'fixture-api-key', 'fixture-password', 'fixture-auth']) {
+        expect(contents).not.toContain(secret)
+      }
+      for (const safe of ['[stdout]', '[stderr]', 'AxiosError', 'post', '400', '/open-apis/auth/v3/tenant_access_token/internal', 'adapter.ts:42:7']) {
+        expect(contents).toContain(safe)
       }
     } finally {
       rmSync(dir, { recursive: true, force: true })
@@ -593,6 +668,40 @@ describe('Electron sidecar manager', () => {
     })
   })
 
+  it.each(['EFTYPE', 'UNKNOWN'])('explains a sidecar that exists but cannot be executed after a broken install (%s)', code => {
+    const plan = {
+      command: 'C:\\Program Files\\Claude Code Haha\\resources\\claude-sidecar-x86_64-pc-windows-msvc.exe',
+      args: ['server', '--port', '49321'],
+      env: {},
+    }
+    const badExe = Object.assign(new Error(`spawn ${code}`), { code, syscall: 'spawn' })
+    const spawnFn = vi.fn(() => { throw badExe })
+
+    let thrown: unknown
+    try {
+      spawnSidecar(plan, { existsSyncFn: () => true, spawnFn: spawnFn as never })
+    } catch (error) {
+      thrown = error
+    }
+
+    expect(thrown).toBeInstanceOf(Error)
+    expect((thrown as Error).message).toContain(`Electron sidecar could not be executed (${code})`)
+    expect((thrown as Error).message).toContain(plan.command)
+    expect((thrown as Error).message).toContain('Reinstall cc-haha with the full installer')
+    expect((thrown as Error).cause).toBe(badExe)
+    expect(formatStartupError((thrown as Error).message, [])).not.toContain('timeout')
+  })
+
+  it('rethrows unrelated sidecar spawn failures unchanged', () => {
+    const plan = { command: '/app/claude-sidecar', args: ['server'], env: {} }
+    const failure = Object.assign(new Error('spawn ENOMEM'), { code: 'ENOMEM' })
+
+    expect(() => spawnSidecar(plan, {
+      existsSyncFn: () => true,
+      spawnFn: (() => { throw failure }) as never,
+    })).toThrow(failure)
+  })
+
   it('forwards a PowerShell shell choice to the sidecar only on Windows', () => {
     expect(windowsPowerShellOverride('pwsh.exe', 'win32')).toBe('pwsh.exe')
     expect(windowsPowerShellOverride('powershell.exe', 'win32')).toBe('powershell.exe')
@@ -728,12 +837,22 @@ describe('Electron sidecar manager', () => {
     const port = await listen(server)
 
     try {
+      // The port is open, so the failure is a busy event loop rather than a
+      // missing bind; the message has to say which one (#1746).
       await expect(waitForServer('127.0.0.1', port, 300)).rejects.toThrow(
-        /desktop server did not report healthy at http:\/\/127\.0\.0\.1:\d+\/health/,
+        /is listening on 127\.0\.0\.1:\d+ but did not answer/,
       )
     } finally {
       await close(server)
     }
+  })
+
+  it('reports a never-bound port as not listening instead of unhealthy', async () => {
+    const port = await reserveLocalPort('127.0.0.1')
+
+    await expect(waitForServer('127.0.0.1', port, 300)).rejects.toThrow(
+      /never started listening on 127\.0\.0\.1:\d+/,
+    )
   })
 
   it('isolates health probes from the shared HTTP connection pool', async () => {
@@ -755,5 +874,35 @@ describe('Electron sidecar manager', () => {
     } finally {
       await close(server)
     }
+  })
+})
+
+/**
+ * The adapter flag list lives in four places, in three languages: this module,
+ * the launcher's `ADAPTERS` table, the Electron spawn loop and the Tauri shell.
+ *
+ * The first two are type-checked against `AdapterFlag`, and the spawn loop is
+ * covered by the count assertions in `serverRuntime.test.ts`. The launcher
+ * table is only exercised by the opt-in compiled smoke, and `lib.rs` by nothing
+ * at all — a platform missing from either one simply never starts, with no
+ * failing test anywhere. Reading the sources is crude, but it is the only
+ * check that spans a TypeScript entrypoint and a Rust file.
+ */
+describe('adapter flag parity across the launch path', () => {
+  const repoRoot = path.resolve(import.meta.dirname, '../../..')
+
+  /** TypeScript quotes with `'`, Rust with `"`. */
+  const quoted = (source: string, flag: string) =>
+    source.includes(`'${flag}'`) || source.includes(`"${flag}"`)
+
+  it.each([
+    ['the sidecar launcher table', 'desktop/sidecars/claude-sidecar.ts'],
+    ['the Tauri shell spawn list', 'desktop/src-tauri/src/lib.rs'],
+    ['the Electron spawn loop', 'desktop/electron/services/serverRuntime.ts'],
+  ])('lists every adapter flag in %s', (_label, relativePath) => {
+    const source = readFileSync(path.join(repoRoot, relativePath), 'utf8')
+
+    const missing = ADAPTER_FLAGS.filter((flag) => !quoted(source, flag))
+    expect(missing).toEqual([])
   })
 })

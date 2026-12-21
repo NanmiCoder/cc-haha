@@ -1,17 +1,19 @@
 import type { UUID } from 'crypto'
 import { constants } from 'node:fs'
-import { access, lstat, mkdir, open, readFile, realpath, unlink, type FileHandle } from 'node:fs/promises'
+import { access, lstat, mkdir, open, realpath, unlink, type FileHandle } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, parse, relative, resolve } from 'node:path'
 import { createTwoFilesPatch, diffLines } from 'diff'
 import { ApiError } from '../middleware/errorHandler.js'
 import { recordedCommandIsReadOnly } from '../../tools/BashTool/readOnlyValidation.js'
+import { applyEditToFile } from '../../tools/FileEditTool/utils.js'
 import {
   type FileHistorySnapshot,
   readBackupFileSafely,
 } from '../../utils/fileHistory.js'
+import { ANTIGRAVITY_PROVIDER_ID } from './antigravityAcp.js'
 import { conversationService } from './conversationService.js'
 import { canonicalizeFilesystemAccessPath } from './filesystemAccessRoots.js'
-import { sessionService, type MessageEntry } from './sessionService.js'
+import { createTranscriptReadBudget, hasMalformedFileHistoryBefore, sessionService, type MessageEntry, type TranscriptReadBudget } from './sessionService.js'
 import {
   collectErroredToolUseIds,
   collectSuccessfulToolUseIds,
@@ -36,6 +38,7 @@ type RewindCodePreview = {
 type FileChangeStats = {
   insertions: number
   deletions: number
+  textComparable?: boolean
 }
 
 const fileChangeStats = Symbol('fileChangeStats')
@@ -53,6 +56,7 @@ type SnapshotTurnCodePreview = {
   preview: RewindCodePreview
   coveredPathIdentities: Set<string>
   restorablePathIdentities: Set<string>
+  unrestorablePathIdentities: Set<string>
   restoreAvailable: boolean
 }
 
@@ -83,12 +87,12 @@ type MergedTurnCodePreview = {
  * whose files cannot be restored — losing the ability to undo the code should
  * not also cost the user the ability to back out of the prompt.
  */
-export type SessionRewindMode = 'both' | 'conversation'
+export type SessionRewindMode = 'both' | 'conversation' | 'code'
 
 export function parseSessionRewindMode(value: unknown): SessionRewindMode {
   if (value === undefined || value === null) return 'both'
-  if (value === 'both' || value === 'conversation') return value
-  throw ApiError.badRequest(`Invalid rewind mode: expected 'both' or 'conversation'.`)
+  if (value === 'both' || value === 'conversation' || value === 'code') return value
+  throw ApiError.badRequest(`Invalid rewind mode: expected 'both', 'conversation' or 'code'.`)
 }
 
 export type RewindTargetSelector = {
@@ -127,6 +131,13 @@ export type SessionRewindExecuteResult = SessionRewindPreview & {
 export type SessionTurnCheckpointPreview = SessionRewindPreview & {
   workDir: string
   restoreAvailable: boolean
+  /**
+   * When the turn's prompt was recorded, in epoch ms on the server's clock.
+   * A file the checkpoint cannot see (a shell command wrote it) counts as this
+   * turn's output only if its mtime is not older; comparing two server times
+   * keeps a remote client's clock out of the decision.
+   */
+  startedAt?: number
 }
 
 export type SessionTurnCheckpointDiffResult = {
@@ -150,7 +161,12 @@ function normalizeDiffStats(diffStats: {
     insertions: diffStats?.insertions ?? 0,
     deletions: diffStats?.deletions ?? 0,
   }
-  if (diffStats?.fileStats) preview[fileChangeStats] = diffStats.fileStats
+  if (diffStats?.fileStats) {
+    preview[fileChangeStats] = diffStats.fileStats
+    if ([...diffStats.fileStats.values()].some(stats => stats.textComparable === false)) {
+      preview.reason = 'Some changed files cannot be compared as UTF-8 text.'
+    }
+  }
   return preview
 }
 
@@ -188,11 +204,38 @@ function assertExpectedPromptMatches(
   }
 }
 
+/**
+ * Checkpoints keep every turn's tool calls in memory but never read tool
+ * output, so the transcript is parsed without it. Measured on synthetic
+ * sessions: a 266 MB output-heavy source takes ~1.3 s and ~600 MB transient
+ * RSS; retained calls cost roughly 10x their bytes at peak. File-history
+ * snapshots are kept alongside and repeat every tracked file per turn, so they
+ * share the retained budget. It stays below HISTORY_FULL_BYTES, so history
+ * outlives a rejected preview.
+ */
+const CHECKPOINT_SOURCE_TRANSCRIPT_BYTES = 256 * 1024 * 1024
+const CHECKPOINT_RETAINED_TRANSCRIPT_BYTES = 24 * 1024 * 1024
+
+/** One per checkpoint request, shared by its message and snapshot reads. */
+function createCheckpointReadBudget(signal?: AbortSignal): TranscriptReadBudget {
+  return createTranscriptReadBudget({
+    maxSourceBytes: CHECKPOINT_SOURCE_TRANSCRIPT_BYTES,
+    maxRetainedBytes: CHECKPOINT_RETAINED_TRANSCRIPT_BYTES,
+    overBudgetError: new ApiError(
+      413,
+      'This transcript exceeds the full checkpoint preview budget. Chat history remains available in pages.',
+      'HISTORY_CHECKPOINT_PREVIEW_LIMIT',
+    ),
+    signal,
+  })
+}
+
 async function resolveRewindTarget(
   sessionId: string,
   selector: RewindTargetSelector,
+  loadedMessages?: MessageEntry[],
 ): Promise<RewindTarget> {
-  const activeMessages = await sessionService.getSessionMessages(sessionId)
+  const activeMessages = loadedMessages ?? await sessionService.getSessionMessages(sessionId)
   const userMessages = activeMessages.filter((message) => message.type === 'user')
 
   if (userMessages.length === 0) {
@@ -254,8 +297,9 @@ async function resolveRewindTarget(
 
 async function loadFileHistorySnapshots(
   sessionId: string,
+  budget?: TranscriptReadBudget,
 ): Promise<FileHistorySnapshot[] | null> {
-  const snapshots = await sessionService.getSessionFileHistorySnapshots(sessionId)
+  const snapshots = await sessionService.getSessionFileHistorySnapshots(sessionId, { budget })
   if (snapshots.length === 0) {
     return null
   }
@@ -309,7 +353,7 @@ function getBackupFileNameForTarget(
   targetSnapshot: FileHistorySnapshot,
 ): string | null | undefined {
   const targetBackup = targetSnapshot.trackedFileBackups[trackingPath]
-  if (targetBackup && 'backupFileName' in targetBackup) {
+  if (targetBackup && typeof targetBackup === 'object' && 'backupFileName' in targetBackup) {
     return targetBackup.backupFileName
   }
 
@@ -404,18 +448,34 @@ function normalizeUnverifiedChangeSources(sources: Iterable<string>): string[] {
   return [...new Set(sources)].sort().slice(0, MAX_UNVERIFIED_CHANGE_SOURCES)
 }
 
-async function readFileOrNull(filePath: string): Promise<string | null> {
+async function readCurrentFileBytes(filePath: string): Promise<Buffer | null | undefined> {
   try {
-    return await readFile(filePath, 'utf-8')
+    const state = await readRestorableFileState(filePath)
+    return state.exists ? state.content : null
   } catch {
-    return null
+    return undefined
   }
 }
 
-function countInsertedLines(content: string): number {
-  return diffLines('', content).reduce((total, change) => (
-    change.added ? total + (change.count || 0) : total
-  ), 0)
+function checkpointBytesMatch(before: Buffer | null, after: Buffer | null): boolean {
+  if (before === null || after === null) return before === after
+  return before.equals(after)
+}
+
+function checkpointText(content: Buffer | null | undefined, strictText = false): string | null | undefined {
+  if (content === null || content === undefined) return content
+  const text = content.toString('utf-8')
+  if (strictText && (content.includes(0) || !Buffer.from(text, 'utf-8').equals(content))) return undefined
+  return text
+}
+
+function countCheckpointByteDiffStats(before: Buffer | null, after: Buffer | null): FileChangeStats {
+  const beforeText = checkpointText(before, true)
+  const afterText = checkpointText(after, true)
+  if (beforeText === undefined || afterText === undefined) {
+    return { insertions: 0, deletions: 0, textComparable: false }
+  }
+  return countTurnDiffStats(beforeText, afterText)
 }
 
 function buildCheckpointDiff(
@@ -439,14 +499,16 @@ function buildCheckpointDiff(
   )
 }
 
-async function readBackupContent(
+async function readBackupBytes(
   sessionId: string,
   backupFileName: string | null | undefined,
-): Promise<string | null | undefined> {
+): Promise<Buffer | null | undefined> {
   if (backupFileName === undefined) return undefined
   if (backupFileName === null) return null
+  if (typeof backupFileName !== 'string') return undefined
   try {
-    return (await readBackupFileSafely(backupFileName, sessionId)).content.toString('utf-8')
+    const { content } = await readBackupFileSafely(backupFileName, sessionId)
+    return content
   } catch {
     return undefined
   }
@@ -475,20 +537,6 @@ function getTurnMessageRange(
     (message, index) => index > start && message.type === 'user',
   )
   return { start, end: nextUserIndex >= 0 ? nextUserIndex : activeMessages.length }
-}
-
-function hasCompletedTurn(
-  activeMessages: Awaited<ReturnType<typeof sessionService.getSessionMessages>>,
-  targetUserMessageId: string,
-): boolean {
-  const range = getTurnMessageRange(activeMessages, targetUserMessageId)
-  if (!range) return false
-  return activeMessages.slice(range.start + 1, range.end).some((message) =>
-    message.type === 'assistant' ||
-    message.type === 'tool_use' ||
-    message.type === 'tool_result' ||
-    message.type === 'error',
-  )
 }
 
 function getNextUserMessageId(
@@ -540,8 +588,8 @@ function pathsMatch(firstPath: string, secondPath: string): boolean {
     : first === second
 }
 
-function toFileIdentityPath(filePath: string): string {
-  const canonicalPath = canonicalizeFilesystemAccessPath(filePath)
+function toFileIdentityPath(filePath: string, frozen = false): string {
+  const canonicalPath = frozen ? resolve(filePath) : canonicalizeFilesystemAccessPath(filePath)
   return process.platform === 'win32' ? canonicalPath.toLowerCase() : canonicalPath
 }
 
@@ -799,6 +847,62 @@ function getToolUseIds(messages: MessageEntry[]): Set<string> {
   return ids
 }
 
+type IndexedTranscriptMessage = {
+  index: number
+  message: MessageEntry
+}
+
+type TranscriptTurnContext = {
+  activeMessageIndex: number
+  completed: boolean
+  messages: MessageEntry[]
+  userMessage: MessageEntry
+  userMessageIndex: number
+}
+
+function buildChildMessagesByParentToolUseId(
+  activeMessages: MessageEntry[],
+): Map<string, IndexedTranscriptMessage[]> {
+  // SubAgent entries sit outside the root turn slice. Index their ownership once
+  // so listing every turn does not rescan the complete transcript for each one.
+  const childMessagesByParentToolUseId = new Map<string, IndexedTranscriptMessage[]>()
+  for (const [index, message] of activeMessages.entries()) {
+    if (!message.parentToolUseId) continue
+    const existing = childMessagesByParentToolUseId.get(message.parentToolUseId)
+    const indexedMessage = { index, message }
+    if (existing) existing.push(indexedMessage)
+    else childMessagesByParentToolUseId.set(message.parentToolUseId, [indexedMessage])
+  }
+  return childMessagesByParentToolUseId
+}
+
+function collectReachableTranscriptMessages(
+  parentTurnMessages: MessageEntry[],
+  childMessagesByParentToolUseId: Map<string, IndexedTranscriptMessage[]>,
+): MessageEntry[] {
+  const pendingToolUseIds = [...getToolUseIds(parentTurnMessages)]
+  if (pendingToolUseIds.length === 0) return parentTurnMessages
+
+  const expandedToolUseIds = new Set<string>()
+  const includedMessageIds = new Set(parentTurnMessages.map((message) => message.id))
+  const childMessages: IndexedTranscriptMessage[] = []
+  for (let cursor = 0; cursor < pendingToolUseIds.length; cursor += 1) {
+    const toolUseId = pendingToolUseIds[cursor]!
+    if (expandedToolUseIds.has(toolUseId)) continue
+    expandedToolUseIds.add(toolUseId)
+
+    for (const indexedMessage of childMessagesByParentToolUseId.get(toolUseId) ?? []) {
+      if (includedMessageIds.has(indexedMessage.message.id)) continue
+      includedMessageIds.add(indexedMessage.message.id)
+      childMessages.push(indexedMessage)
+      pendingToolUseIds.push(...getToolUseIds([indexedMessage.message]))
+    }
+  }
+
+  childMessages.sort((left, right) => left.index - right.index)
+  return [...parentTurnMessages, ...childMessages.map(({ message }) => message)]
+}
+
 function getTranscriptTurnMessages(
   activeMessages: MessageEntry[],
   targetUserMessageId: string,
@@ -808,41 +912,49 @@ function getTranscriptTurnMessages(
 
   const rawTurnMessages = activeMessages.slice(range.start + 1, range.end)
   const parentTurnMessages = rawTurnMessages.filter((message) => !message.parentToolUseId)
-  const reachableToolUseIds = getToolUseIds(parentTurnMessages)
-  if (reachableToolUseIds.size === 0) return parentTurnMessages
-
-  const turnMessages = [...parentTurnMessages]
-  const includedIds = new Set(parentTurnMessages.map((message) => message.id))
-  let foundChildMessage = true
-  while (foundChildMessage) {
-    foundChildMessage = false
-    for (const message of activeMessages) {
-      if (
-        includedIds.has(message.id) ||
-        !message.parentToolUseId ||
-        !reachableToolUseIds.has(message.parentToolUseId)
-      ) {
-        continue
-      }
-
-      turnMessages.push(message)
-      includedIds.add(message.id)
-      for (const toolUseId of getToolUseIds([message])) {
-        reachableToolUseIds.add(toolUseId)
-      }
-      foundChildMessage = true
-    }
-  }
-
-  return turnMessages
+  return collectReachableTranscriptMessages(
+    parentTurnMessages,
+    buildChildMessagesByParentToolUseId(activeMessages),
+  )
 }
 
-function collectTranscriptTurnFileChanges(
+function buildTranscriptTurnContexts(
   activeMessages: MessageEntry[],
-  targetUserMessageId: string,
+): TranscriptTurnContext[] {
+  const userMessages = activeMessages.flatMap((message, activeMessageIndex) =>
+    message.type === 'user' ? [{ activeMessageIndex, message }] : [])
+  const childMessagesByParentToolUseId = buildChildMessagesByParentToolUseId(activeMessages)
+
+  return userMessages.map(({ activeMessageIndex, message: userMessage }, userMessageIndex) => {
+    const end = userMessages[userMessageIndex + 1]?.activeMessageIndex ?? activeMessages.length
+    const rawTurnMessages = activeMessages.slice(activeMessageIndex + 1, end)
+    const parentTurnMessages = rawTurnMessages.filter((message) => !message.parentToolUseId)
+    return {
+      activeMessageIndex,
+      // Child-agent transcript entries can be physically interleaved after a
+      // later root prompt. They belong to the parent tool's turn and must not
+      // make that later, still-unanswered prompt look safely rewindable.
+      completed: parentTurnMessages.some((message) =>
+        message.type === 'assistant' ||
+        message.type === 'tool_use' ||
+        message.type === 'tool_result' ||
+        message.type === 'error'
+      ),
+      messages: collectReachableTranscriptMessages(
+        parentTurnMessages,
+        childMessagesByParentToolUseId,
+      ),
+      userMessage,
+      userMessageIndex,
+    }
+  })
+}
+
+function collectTranscriptFileChanges(
+  turnMessages: MessageEntry[],
   baseDir: string,
+  frozen = false,
 ): TranscriptTurnFileEvidence {
-  const turnMessages = getTranscriptTurnMessages(activeMessages, targetUserMessageId)
   if (turnMessages.length === 0) {
     return { confirmedChanges: [], uncertainChanges: [], unverifiedChangeSources: [] }
   }
@@ -889,7 +1001,8 @@ function collectTranscriptTurnFileChanges(
       )
       if (extractedChanges.length === 0) unverifiedChangeSources.add(record.name)
 
-      for (const change of extractedChanges) {
+      for (const extracted of extractedChanges) {
+        const change = frozen ? { ...extracted, identityPath: toFileIdentityPath(extracted.absolutePath, true) } : extracted
         const existing = changes.get(change.identityPath)
         if (!existing) {
           changes.set(change.identityPath, change)
@@ -913,6 +1026,19 @@ function collectTranscriptTurnFileChanges(
     uncertainChanges: sortChanges(uncertainChanges),
     unverifiedChangeSources: normalizeUnverifiedChangeSources(unverifiedChangeSources),
   }
+}
+
+function collectTranscriptTurnFileChanges(
+  activeMessages: MessageEntry[],
+  targetUserMessageId: string,
+  baseDir: string,
+  frozen = false,
+): TranscriptTurnFileEvidence {
+  return collectTranscriptFileChanges(
+    getTranscriptTurnMessages(activeMessages, targetUserMessageId),
+    baseDir,
+    frozen,
+  )
 }
 
 function buildTranscriptTurnCodePreview(
@@ -964,12 +1090,22 @@ function mergeTurnCodePreviews(
   snapshotPreview: SnapshotTurnCodePreview | null,
   transcriptEvidence: TranscriptTurnFileEvidence,
   transcriptIntact: boolean,
+  frozen = false,
+  turnScopedSnapshots = false,
 ): MergedTurnCodePreview {
   const transcriptChanges = transcriptEvidence.confirmedChanges
   const transcriptPreview = buildTranscriptTurnCodePreview(transcriptChanges)
-  const checkpointPreview = snapshotPreview?.preview ?? null
+  const scopedSnapshotPreview = turnScopedSnapshots
+    ? snapshotPreview
+    : scopeSnapshotPreviewToTurn(
+      snapshotPreview,
+      transcriptEvidence,
+      transcriptIntact,
+      frozen,
+    )
+  const checkpointPreview = scopedSnapshotPreview?.preview ?? null
   const hasUncoveredUncertainChange = transcriptEvidence.uncertainChanges.some((change) =>
-    !snapshotPreview?.coveredPathIdentities.has(change.identityPath)
+    !scopedSnapshotPreview?.coveredPathIdentities.has(change.identityPath)
   )
   const unverifiedChangeSources = transcriptEvidence.unverifiedChangeSources
   const evidenceIncomplete = !transcriptIntact
@@ -986,20 +1122,20 @@ function mergeTurnCodePreviews(
     return {
       preview: checkpointPreview,
       unverifiedChangeSources,
-      restoreAvailable: (snapshotPreview?.restoreAvailable ?? false) &&
+      restoreAvailable: (scopedSnapshotPreview?.restoreAvailable ?? false) &&
         !hasUncoveredUncertainChange &&
         !evidenceIncomplete,
     }
   }
 
   const missingTranscriptChanges = transcriptChanges.filter((change) =>
-    !snapshotPreview?.coveredPathIdentities.has(change.identityPath)
+    !scopedSnapshotPreview?.coveredPathIdentities.has(change.identityPath)
   )
   if (missingTranscriptChanges.length === 0) {
     return {
       preview: checkpointPreview,
       unverifiedChangeSources,
-      restoreAvailable: (snapshotPreview?.restoreAvailable ?? false) &&
+      restoreAvailable: (scopedSnapshotPreview?.restoreAvailable ?? false) &&
         !hasUncoveredUncertainChange &&
         !evidenceIncomplete,
     }
@@ -1030,12 +1166,62 @@ function mergeTurnCodePreviews(
       fileStats: mergedFileStats,
     }),
     unverifiedChangeSources,
-    restoreAvailable: (snapshotPreview?.restoreAvailable ?? false) &&
+    restoreAvailable: (scopedSnapshotPreview?.restoreAvailable ?? false) &&
       missingTranscriptChanges.every((change) =>
-        snapshotPreview?.restorablePathIdentities.has(change.identityPath)
+        scopedSnapshotPreview?.restorablePathIdentities.has(change.identityPath)
       ) &&
       !hasUncoveredUncertainChange &&
       !evidenceIncomplete,
+  }
+}
+
+function scopeSnapshotPreviewToTurn(
+  snapshotPreview: SnapshotTurnCodePreview | null,
+  transcriptEvidence: TranscriptTurnFileEvidence,
+  transcriptIntact: boolean,
+  frozen = false,
+): SnapshotTurnCodePreview | null {
+  if (
+    !snapshotPreview ||
+    !transcriptIntact ||
+    transcriptEvidence.unverifiedChangeSources.length > 0
+  ) {
+    return snapshotPreview
+  }
+
+  const attributedPathIdentities = new Set([
+    ...transcriptEvidence.confirmedChanges,
+    ...transcriptEvidence.uncertainChanges,
+  ].map((change) => change.identityPath))
+  // Snapshot-only turns remain supported: without a structured mutation tool,
+  // the snapshot is the only evidence available. Once the transcript names the
+  // files this turn attempted to mutate, however, it is also the authoritative
+  // turn boundary. Cumulative providers can otherwise carry a pre-rewind backup
+  // forward and make an old file look newly created in the replacement turn.
+  if (attributedPathIdentities.size === 0) return snapshotPreview
+
+  const checkpointFileStats = snapshotPreview.preview[fileChangeStats] ?? new Map()
+  const scopedFileStats = new Map<string, FileChangeStats>()
+  const filesChanged = snapshotPreview.preview.filesChanged.filter((filePath) => {
+    const identityPath = toFileIdentityPath(filePath, frozen)
+    if (!attributedPathIdentities.has(identityPath)) return false
+    const stats = checkpointFileStats.get(identityPath)
+    if (stats) scopedFileStats.set(identityPath, stats)
+    return true
+  })
+  const scopedStats = [...scopedFileStats.values()]
+
+  return {
+    ...snapshotPreview,
+    preview: normalizeDiffStats({
+      filesChanged,
+      insertions: scopedStats.reduce((total, stats) => total + stats.insertions, 0),
+      deletions: scopedStats.reduce((total, stats) => total + stats.deletions, 0),
+      fileStats: scopedFileStats,
+    }),
+    restoreAvailable: [...attributedPathIdentities].every((identityPath) =>
+      !snapshotPreview.unrestorablePathIdentities.has(identityPath)
+    ),
   }
 }
 
@@ -1044,16 +1230,96 @@ function findTranscriptTurnDiff(
   targetUserMessageId: string,
   baseDir: string,
   requestedPath: string,
+  frozen = false,
 ): TranscriptFileChange | null {
   const { confirmedChanges: changes } = collectTranscriptTurnFileChanges(
     activeMessages,
     targetUserMessageId,
     baseDir,
+    frozen,
   )
   return changes.find((change) =>
     matchesCheckpointPath(requestedPath, change.path, baseDir) ||
     normalizeComparablePath(requestedPath) === normalizeComparablePath(change.absolutePath)
   ) ?? null
+}
+
+/** Memo for one checkpoint listing, where every turn revisits carried-forward paths. */
+type TurnScanCache = {
+  identityPath: Map<string, string>
+  backupReadable: Map<string, Promise<boolean>>
+  safeTrackedPath: Map<string, Promise<boolean>>
+}
+
+function createTurnScanCache(): TurnScanCache {
+  return { identityPath: new Map(), backupReadable: new Map(), safeTrackedPath: new Map() }
+}
+
+/** Each identity costs a realpath call; a listing resolves the same paths every turn. */
+function toScannedFileIdentityPath(
+  filePath: string,
+  frozen: boolean,
+  cache: TurnScanCache | undefined,
+): string {
+  const key = `${frozen}\0${filePath}`
+  const cached = cache?.identityPath.get(key)
+  if (cached !== undefined) return cached
+  const identityPath = toFileIdentityPath(filePath, frozen)
+  cache?.identityPath.set(key, identityPath)
+  return identityPath
+}
+
+type BackupNamesByIdentity = Map<string, Array<string | null | undefined>>
+
+/** Scanning the whole next snapshot for every tracked file is O(files²) per turn. */
+function indexSnapshotBackupsByIdentity(
+  snapshot: FileHistorySnapshot,
+  checkpointBaseDir: string,
+  frozen: boolean,
+  cache?: TurnScanCache,
+): BackupNamesByIdentity {
+  const index: BackupNamesByIdentity = new Map()
+  for (const [trackingPath, backup] of Object.entries(snapshot.trackedFileBackups)) {
+    const identityPath = toScannedFileIdentityPath(expandTrackingPath(checkpointBaseDir, trackingPath), frozen, cache)
+    const names = index.get(identityPath)
+    if (names) names.push(backup?.backupFileName)
+    else index.set(identityPath, [backup?.backupFileName])
+  }
+  return index
+}
+
+/** Aliases that disagree leave the next boundary unknown. */
+function resolveIndexedBackupFileName(
+  index: BackupNamesByIdentity,
+  identityPath: string,
+): string | null | undefined {
+  const names = index.get(identityPath) ?? []
+  return new Set(names).size === 1 ? names[0] : undefined
+}
+
+function isBackupReadable(
+  sessionId: string,
+  backupFileName: string,
+  cache: TurnScanCache | undefined,
+): Promise<boolean> {
+  const cached = cache?.backupReadable.get(backupFileName)
+  if (cached) return cached
+  const readable = readBackupBytes(sessionId, backupFileName).then((bytes) => bytes !== undefined)
+  cache?.backupReadable.set(backupFileName, readable)
+  return readable
+}
+
+function isSafeTrackedPathCached(
+  checkpointBaseDir: string,
+  trackingPath: string,
+  cache: TurnScanCache | undefined,
+): Promise<boolean> {
+  const key = `${checkpointBaseDir}\0${trackingPath}`
+  const cached = cache?.safeTrackedPath.get(key)
+  if (cached) return cached
+  const safe = isSafeTrackedPath(checkpointBaseDir, trackingPath)
+  cache?.safeTrackedPath.set(key, safe)
+  return safe
 }
 
 async function getTurnBoundaryContents(
@@ -1062,49 +1328,88 @@ async function getTurnBoundaryContents(
   trackingPath: string,
   targetSnapshot: FileHistorySnapshot,
   nextSnapshot: FileHistorySnapshot | null,
+  frozen = false,
+  nextBackupsByIdentity?: BackupNamesByIdentity,
+  preferCompletedBoundary = false,
 ): Promise<{
   beforeContent: string | null
   afterContent: string | null
   afterBoundaryAvailable: boolean
   restorePointAvailable: boolean
+  changed: boolean
+  textComparable: boolean
 }> {
   const targetBackup = targetSnapshot.trackedFileBackups[trackingPath]
   const absolutePath = expandTrackingPath(checkpointBaseDir, trackingPath)
-  const beforeContent = await readBackupContent(
-    sessionId,
-    targetBackup?.backupFileName,
-  )
-  const restorePointAvailable = targetBackup?.backupFileName === null ||
-    (typeof targetBackup?.backupFileName === 'string' && beforeContent !== null)
-
-  if (!nextSnapshot) {
-    return {
-      beforeContent: beforeContent ?? null,
-      afterContent: await readFileOrNull(absolutePath),
-      afterBoundaryAvailable: true,
-      restorePointAvailable,
-    }
+  const beforeBytes = await readBackupBytes(sessionId, targetBackup?.backupFileName)
+  const beforeContent = checkpointText(beforeBytes, frozen)
+  let afterBytes: Buffer | null | undefined
+  const hasCompletedBoundary =
+    Boolean(targetSnapshot.completedFileBackups) &&
+    Object.prototype.hasOwnProperty.call(targetSnapshot.completedFileBackups, trackingPath)
+  if (frozen && targetSnapshot.completedFileBackups) {
+    afterBytes = await readBackupBytes(sessionId, targetSnapshot.completedFileBackups[trackingPath]?.backupFileName)
+  } else if (preferCompletedBoundary && hasCompletedBoundary) {
+    afterBytes = await readBackupBytes(sessionId, targetSnapshot.completedFileBackups![trackingPath]?.backupFileName)
+  } else if (!nextSnapshot) {
+    if (!frozen) afterBytes = await readCurrentFileBytes(absolutePath)
+  } else {
+    const nextBackupFileName = resolveIndexedBackupFileName(
+      nextBackupsByIdentity ?? indexSnapshotBackupsByIdentity(nextSnapshot, checkpointBaseDir, frozen),
+      toFileIdentityPath(absolutePath, frozen),
+    )
+    afterBytes = nextBackupFileName !== undefined
+      ? await readBackupBytes(sessionId, nextBackupFileName)
+      : hasCompletedBoundary
+        ? await readBackupBytes(sessionId, targetSnapshot.completedFileBackups![trackingPath]?.backupFileName)
+        : undefined
   }
 
-  const identityPath = toFileIdentityPath(absolutePath)
-  const matchingNextBackups = Object.entries(nextSnapshot.trackedFileBackups)
-    .filter(([nextTrackingPath]) =>
-      toFileIdentityPath(expandTrackingPath(checkpointBaseDir, nextTrackingPath)) === identityPath
-    )
-    .map(([, backup]) => backup.backupFileName)
-  const distinctNextBackups = new Set(matchingNextBackups)
-  const nextBackupFileName = distinctNextBackups.size === 1
-    ? matchingNextBackups[0]
-    : undefined
-  const nextContent = await readBackupContent(sessionId, nextBackupFileName)
-  const afterBoundaryAvailable = distinctNextBackups.size === 1 && nextContent !== undefined
-
+  const afterContent = checkpointText(afterBytes, frozen)
+  const restorePointAvailable = beforeContent !== undefined &&
+    (frozen || nextSnapshot !== null || afterBytes !== undefined)
+  // An unreadable before backup (for example one removed by retention cleanup)
+  // is unknown, not absent: comparing it as a missing file would report every
+  // readable after state as created. Leave the path to transcript evidence.
+  const afterBoundaryAvailable = beforeContent !== undefined && afterContent !== undefined &&
+    (!frozen || restorePointAvailable)
+  const effectiveAfterBytes = afterBoundaryAvailable ? afterBytes : beforeBytes
   return {
     beforeContent: beforeContent ?? null,
-    afterContent: afterBoundaryAvailable ? nextContent ?? null : beforeContent ?? null,
+    afterContent: afterBoundaryAvailable ? afterContent ?? null : beforeContent ?? null,
     afterBoundaryAvailable,
     restorePointAvailable,
+    // Text is presentation only: distinct invalid UTF-8 bytes can decode to
+    // the same replacement character, while absence differs from an empty file.
+    changed: (!frozen && !nextSnapshot && afterBytes === undefined && beforeBytes !== undefined) ||
+      !checkpointBytesMatch(beforeBytes ?? null, effectiveAfterBytes ?? null),
+    textComparable: checkpointText(beforeBytes, true) !== undefined &&
+      checkpointText(effectiveAfterBytes, true) !== undefined,
   }
+}
+
+/** All recorded aliases of a frozen path must agree; live symlinks are irrelevant. */
+async function getFrozenTurnBoundaryContents(
+  sessionId: string,
+  checkpointBaseDir: string,
+  trackingPath: string,
+  targetSnapshot: FileHistorySnapshot,
+  nextSnapshot: FileHistorySnapshot | null,
+  nextBackupsByIdentity?: BackupNamesByIdentity,
+): Promise<Awaited<ReturnType<typeof getTurnBoundaryContents>>> {
+  const identity = toFileIdentityPath(expandTrackingPath(checkpointBaseDir, trackingPath), true)
+  const aliases = [...new Set([...Object.keys(targetSnapshot.trackedFileBackups), ...Object.keys(targetSnapshot.completedFileBackups ?? {})])].filter(candidate =>
+    toFileIdentityPath(expandTrackingPath(checkpointBaseDir, candidate), true) === identity)
+  let result: Awaited<ReturnType<typeof getTurnBoundaryContents>> | undefined
+  for (const alias of aliases) {
+    const boundary = await getTurnBoundaryContents(sessionId, checkpointBaseDir, alias, targetSnapshot, nextSnapshot, true, nextBackupsByIdentity)
+    if (!boundary.afterBoundaryAvailable) return boundary
+    if (result && (result.beforeContent !== boundary.beforeContent || result.afterContent !== boundary.afterContent)) {
+      return { ...result, afterBoundaryAvailable: false }
+    }
+    result = boundary
+  }
+  return result!
 }
 
 async function buildTurnCodePreview(
@@ -1112,10 +1417,18 @@ async function buildTurnCodePreview(
   checkpointBaseDir: string,
   targetSnapshot: FileHistorySnapshot,
   nextSnapshot: FileHistorySnapshot | null,
+  signal?: AbortSignal,
+  frozen = false,
+  scanCache?: TurnScanCache,
+  preferCompletedBoundary = false,
 ): Promise<SnapshotTurnCodePreview> {
   const trackedPaths = Object.keys(targetSnapshot.trackedFileBackups)
+  const nextBackupsByIdentity = nextSnapshot
+    ? indexSnapshotBackupsByIdentity(nextSnapshot, checkpointBaseDir, frozen, scanCache)
+    : undefined
   const coveredPathIdentities = new Set<string>()
   const restorablePathIdentities = new Set<string>()
+  const unrestorablePathIdentities = new Set<string>()
   const processedPathIdentities = new Set<string>()
   const backupByIdentity = new Map<string, string | null>()
   const statsByIdentity = new Map<string, FileChangeStats>()
@@ -1125,17 +1438,22 @@ async function buildTurnCodePreview(
   let restoreAvailable = true
 
   for (const trackingPath of trackedPaths) {
-    const identityPath = toFileIdentityPath(
+    signal?.throwIfAborted()
+    const identityPath = toScannedFileIdentityPath(
       expandTrackingPath(checkpointBaseDir, trackingPath),
+      frozen,
+      scanCache,
     )
     const targetBackupFileName = targetSnapshot.trackedFileBackups[trackingPath]
       ?.backupFileName
     if (targetBackupFileName === undefined) {
+      unrestorablePathIdentities.add(identityPath)
       restoreAvailable = false
       continue
     }
     if (backupByIdentity.has(identityPath)) {
       if (backupByIdentity.get(identityPath) !== targetBackupFileName) {
+        unrestorablePathIdentities.add(identityPath)
         restoreAvailable = false
       }
       continue
@@ -1144,31 +1462,71 @@ async function buildTurnCodePreview(
     if (processedPathIdentities.has(identityPath)) continue
     processedPathIdentities.add(identityPath)
 
+    // Snapshots carry every file tracked so far, so most entries point both
+    // boundaries at the same backup. Reading that one file twice can only find
+    // it unchanged; what remains to decide is whether it is readable and safe.
+    if (
+      !frozen &&
+      !preferCompletedBoundary &&
+      nextBackupsByIdentity &&
+      resolveIndexedBackupFileName(nextBackupsByIdentity, identityPath) === targetBackupFileName
+    ) {
+      const backupReadable = targetBackupFileName === null ||
+        await isBackupReadable(sessionId, targetBackupFileName, scanCache)
+      const safeTrackedPath = await isSafeTrackedPathCached(checkpointBaseDir, trackingPath, scanCache)
+      signal?.throwIfAborted()
+      if (backupReadable) coveredPathIdentities.add(identityPath)
+      if (backupReadable && safeTrackedPath) {
+        restorablePathIdentities.add(identityPath)
+      } else {
+        unrestorablePathIdentities.add(identityPath)
+        restoreAvailable = false
+      }
+      continue
+    }
+
     const {
       beforeContent,
       afterContent,
       afterBoundaryAvailable,
       restorePointAvailable,
-    } =
-      await getTurnBoundaryContents(
+      changed,
+      textComparable,
+    } = frozen
+      ? await getFrozenTurnBoundaryContents(
         sessionId,
         checkpointBaseDir,
         trackingPath,
         targetSnapshot,
         nextSnapshot,
+        nextBackupsByIdentity,
       )
-    const safeTrackedPath = await isSafeTrackedPath(checkpointBaseDir, trackingPath)
+      : await getTurnBoundaryContents(
+        sessionId,
+        checkpointBaseDir,
+        trackingPath,
+        targetSnapshot,
+        nextSnapshot,
+        false,
+        nextBackupsByIdentity,
+        preferCompletedBoundary,
+      )
+    const safeTrackedPath = await isSafeTrackedPathCached(checkpointBaseDir, trackingPath, scanCache)
+    signal?.throwIfAborted()
     if (restorePointAvailable && safeTrackedPath) {
       restorablePathIdentities.add(identityPath)
     }
     if (afterBoundaryAvailable) coveredPathIdentities.add(identityPath)
-    if (beforeContent === afterContent) continue
-
-    filesChanged.push(expandTrackingPath(checkpointBaseDir, trackingPath))
     if (!restorePointAvailable || !safeTrackedPath) {
+      unrestorablePathIdentities.add(identityPath)
       restoreAvailable = false
     }
-    const stats = countTurnDiffStats(beforeContent, afterContent)
+    if (!changed) continue
+
+    filesChanged.push(expandTrackingPath(checkpointBaseDir, trackingPath))
+    const stats: FileChangeStats = textComparable
+      ? countTurnDiffStats(beforeContent, afterContent)
+      : { insertions: 0, deletions: 0, textComparable: false }
     statsByIdentity.set(identityPath, stats)
     insertions += stats.insertions
     deletions += stats.deletions
@@ -1183,6 +1541,7 @@ async function buildTurnCodePreview(
     }),
     coveredPathIdentities,
     restorablePathIdentities,
+    unrestorablePathIdentities,
     restoreAvailable,
   }
 }
@@ -1316,20 +1675,29 @@ async function buildRestorePlan(
   checkpointBaseDir: string,
   snapshots: FileHistorySnapshot[],
   targetSnapshot: FileHistorySnapshot,
+  filesToRestore: string[],
+  checkWritable = true,
 ): Promise<RestorePlanEntry[]> {
   const plan: RestorePlanEntry[] = []
   const backupByIdentity = new Map<string, string | null>()
+  const restorePathIdentities = new Set(
+    filesToRestore.map((filePath) => toFileIdentityPath(filePath)),
+  )
 
   for (const trackingPath of collectTrackedPaths(snapshots)) {
+    const absolutePath = expandTrackingPath(checkpointBaseDir, trackingPath)
+    const identityPath = toFileIdentityPath(absolutePath)
+    if (!restorePathIdentities.has(identityPath)) continue
+
     const backupFileName = getBackupFileNameForTarget(
       trackingPath,
       snapshots,
       targetSnapshot,
     )
-    if (backupFileName === undefined) continue
+    if (backupFileName === undefined) {
+      throw ApiError.badRequest(`No restore point is available for tracked path: ${trackingPath}`)
+    }
 
-    const absolutePath = expandTrackingPath(checkpointBaseDir, trackingPath)
-    const identityPath = toFileIdentityPath(absolutePath)
     if (backupByIdentity.has(identityPath)) {
       if (backupByIdentity.get(identityPath) !== backupFileName) {
         throw ApiError.badRequest(`Conflicting checkpoints for tracked path: ${trackingPath}`)
@@ -1353,10 +1721,15 @@ async function buildRestorePlan(
       throw ApiError.badRequest(`Checkpoint backup is missing: ${backupFileName}`)
     }
     if (restorableFileStatesMatch(originalState, targetState)) continue
-    await assertRestoreTargetWritable(absolutePath, originalState, targetState)
+    if (checkWritable) await assertRestoreTargetWritable(absolutePath, originalState, targetState)
     plan.push({ trackingPath, absolutePath, originalState, targetState })
   }
 
+  for (const identityPath of restorePathIdentities) {
+    if (!backupByIdentity.has(identityPath)) {
+      throw ApiError.badRequest(`No restore point is available for changed path: ${identityPath}`)
+    }
+  }
   return plan
 }
 
@@ -1481,39 +1854,22 @@ async function buildCodePreview(
       continue
     }
 
-    if (backupFileName === null) {
-      const currentContent = await readFileOrNull(absolutePath)
-      if (currentContent !== null) {
-        filesChanged.push(absolutePath)
-        const fileInsertions = countInsertedLines(currentContent)
-        insertions += fileInsertions
-        statsByIdentity.set(identityPath, { insertions: fileInsertions, deletions: 0 })
-      }
-      continue
-    }
-
-    const [currentContent, backupContent] = await Promise.all([
-      readFileOrNull(absolutePath),
-      readBackupContent(sessionId, backupFileName),
+    const [currentBytes, backupBytes] = await Promise.all([
+      readCurrentFileBytes(absolutePath),
+      readBackupBytes(sessionId, backupFileName),
     ])
-    if (backupContent === null || backupContent === undefined) {
+    if (backupBytes === undefined || currentBytes === undefined) {
       restoreAvailable = false
       continue
     }
-    if (currentContent === backupContent) continue
+    if (checkpointBytesMatch(currentBytes, backupBytes)) continue
 
     filesChanged.push(absolutePath)
-    const fileStats = { insertions: 0, deletions: 0 }
-    for (const change of diffLines(currentContent ?? '', backupContent ?? '')) {
-      if (change.added) {
-        insertions += change.count || 0
-        fileStats.insertions += change.count || 0
-      }
-      if (change.removed) {
-        deletions += change.count || 0
-        fileStats.deletions += change.count || 0
-      }
-    }
+    const fileStats = backupBytes === null
+      ? countCheckpointByteDiffStats(backupBytes, currentBytes)
+      : countCheckpointByteDiffStats(currentBytes, backupBytes)
+    insertions += fileStats.insertions
+    deletions += fileStats.deletions
     statsByIdentity.set(identityPath, fileStats)
   }
 
@@ -1527,6 +1883,131 @@ async function buildCodePreview(
     }),
     restoreAvailable,
   }
+}
+
+function replayKnownTurnFileContent(
+  messages: MessageEntry[],
+  baseDir: string,
+  identity: string,
+  before: string | null | undefined,
+  frozen = false,
+): string | null | undefined {
+  let content = before
+  const successfulIds = collectSuccessfulToolUseIds(messages)
+  for (const message of messages) {
+    if (message.type !== 'tool_use' || !Array.isArray(message.content)) continue
+    for (const block of message.content) {
+      if (!block || typeof block !== 'object') continue
+      const tool = block as { type?: string; id?: string; name?: string; input?: Record<string, unknown> }
+      if (tool.type !== 'tool_use' || !tool.id || !successfulIds.has(tool.id) || !tool.name || !tool.input) continue
+      const changes = extractTranscriptChangesFromTool(tool.name, tool.input, message.cwd ?? baseDir)
+      if (!changes.some((change) => (frozen ? toFileIdentityPath(change.absolutePath, true) : change.identityPath) === identity)) continue
+      if (tool.name.toLowerCase() === 'write' && typeof tool.input.content === 'string') {
+        content = tool.input.content
+        continue
+      }
+      const edits = tool.name.toLowerCase() === 'edit'
+        ? [tool.input]
+        : tool.name.toLowerCase() === 'multiedit' && Array.isArray(tool.input.edits)
+          ? tool.input.edits
+          : null
+      if (!edits) {
+        content = undefined
+        continue
+      }
+      for (const edit of edits) {
+        if (!edit || typeof edit !== 'object' || typeof edit.old_string !== 'string' || typeof edit.new_string !== 'string') {
+          content = undefined
+          break
+        }
+        if (edit.old_string === '') {
+          content = edit.new_string
+          continue
+        }
+        // An unknown or ambiguous edit loses exact state, but a later complete
+        // Write can establish it again. Do not abandon the rest of the turn.
+        if (typeof content !== 'string' || !content.includes(edit.old_string) ||
+          (edit.replace_all !== true && content.indexOf(edit.old_string) !== content.lastIndexOf(edit.old_string))) {
+          content = undefined
+          break
+        }
+        content = applyEditToFile(content, edit.old_string, edit.new_string, edit.replace_all === true)
+      }
+    }
+  }
+  return content
+}
+
+/**
+ * Some resumed providers repeat an earlier turn's pre-edit backups in later
+ * snapshots. Those backups cannot be the later turn's before-state. Discard
+ * only entries we can trace to a nonzero earlier mutation with the same
+ * backup/version. Exact tool replay distinguishes stale backups from legitimate
+ * reuse after an edit was reverted; unknown and snapshot-only evidence stays intact.
+ * Use this view for both sides of a turn boundary, otherwise a carried backup
+ * also makes the original edit look like a zero-net change.
+ */
+async function scopeCarriedForwardSnapshots(
+  sessionId: string,
+  snapshots: FileHistorySnapshot[] | null,
+  activeMessages: MessageEntry[],
+  transcriptEvidenceComplete: boolean,
+  workDir: string,
+  frozen = false,
+): Promise<FileHistorySnapshot[] | null> {
+  if (!snapshots || !transcriptEvidenceComplete) return snapshots
+  const snapshotsByMessageId = new Map<string, FileHistorySnapshot>(
+    snapshots.map((snapshot) => [snapshot.messageId, snapshot]),
+  )
+  const attributedBackups = new Map<string, { backupFileName: string | null; version: number }>()
+  const scopedByMessageId = new Map<string, FileHistorySnapshot>()
+
+  for (const turn of buildTranscriptTurnContexts(activeMessages)) {
+    const baseDir = turn.userMessage.cwd ?? workDir
+    const evidence = collectTranscriptFileChanges(turn.messages, baseDir, frozen)
+    if (evidence.unverifiedChangeSources.length > 0) {
+      // Unknown writes break the attribution chain; do not infer their effects.
+      attributedBackups.clear()
+      continue
+    }
+    const snapshot = snapshotsByMessageId.get(turn.userMessage.id)
+    const attemptedPaths = new Set([
+      ...evidence.confirmedChanges,
+      ...evidence.uncertainChanges,
+    ].map((change) => change.identityPath))
+    const uncertainPaths = new Set(evidence.uncertainChanges.map((change) => change.identityPath))
+    const confirmedPaths = new Set(evidence.confirmedChanges.map((change) => change.identityPath))
+    for (const identity of attemptedPaths) attributedBackups.delete(identity)
+    const backups = { ...snapshot?.trackedFileBackups }
+    for (const [trackingPath, backup] of Object.entries(backups)) {
+      // Keep malformed keys for the frozen completeness check; they provide
+      // no trustworthy attribution and must never crash a checkpoint read.
+      if (!backup || typeof backup !== 'object' || Array.isArray(backup) ||
+        (backup.backupFileName !== null && typeof backup.backupFileName !== 'string')) continue
+      const identity = toFileIdentityPath(expandTrackingPath(baseDir, trackingPath), frozen)
+      const previous = attributedBackups.get(identity)
+      if (previous && previous.backupFileName === backup.backupFileName && previous.version === backup.version) {
+        if (!attemptedPaths.has(identity)) delete backups[trackingPath]
+      } else {
+        attributedBackups.delete(identity)
+      }
+      if (confirmedPaths.has(identity) && !uncertainPaths.has(identity)) {
+        attributedBackups.delete(identity)
+        const beforeBytes = await readBackupBytes(sessionId, backup.backupFileName)
+        if (beforeBytes !== undefined) {
+          // Full Write supplies exact UTF-8 output even when before is binary.
+          // Edit replay must never start from replacement-decoded before bytes.
+          const beforeText = checkpointText(beforeBytes, true)
+          const after = replayKnownTurnFileContent(turn.messages, baseDir, identity, beforeText, frozen)
+          if (after !== undefined && !checkpointBytesMatch(beforeBytes, after === null ? null : Buffer.from(after, 'utf-8'))) {
+            attributedBackups.set(identity, backup)
+          }
+        }
+      }
+    }
+    if (snapshot) scopedByMessageId.set(snapshot.messageId, { ...snapshot, trackedFileBackups: backups })
+  }
+  return snapshots.map((snapshot) => scopedByMessageId.get(snapshot.messageId) ?? snapshot)
 }
 
 async function buildTurnCheckpointState(
@@ -1550,27 +2031,159 @@ async function buildTurnCheckpointState(
   const nextSnapshot = nextUserMessageId && snapshots
     ? findTargetSnapshot(snapshots, nextUserMessageId)
     : null
-  const snapshotPreview = targetSnapshot
-    ? await buildTurnCodePreview(sessionId, checkpointBaseDir, targetSnapshot, nextSnapshot)
-    : null
-  const transcriptEvidence = collectTranscriptTurnFileChanges(
-    activeMessages,
-    target.targetUserMessageId,
+  return await buildTurnCheckpointStateFromContext(
+    sessionId,
+    transcriptEvidenceComplete,
+    target,
     checkpointBaseDir,
+    targetSnapshot,
+    nextSnapshot,
+    getTranscriptTurnMessages(activeMessages, target.targetUserMessageId),
+  )
+}
+
+async function buildTurnCheckpointStateFromContext(
+  sessionId: string,
+  transcriptEvidenceComplete: boolean,
+  target: RewindTarget,
+  checkpointBaseDir: string,
+  targetSnapshot: FileHistorySnapshot | null,
+  nextSnapshot: FileHistorySnapshot | null,
+  turnMessages: MessageEntry[],
+  signal?: AbortSignal,
+  frozen = false,
+  scanCache?: TurnScanCache,
+  turnScopedSnapshots = false,
+): Promise<SessionTurnCheckpointPreview> {
+  signal?.throwIfAborted()
+  const snapshotPreview = targetSnapshot
+    ? await buildTurnCodePreview(
+      sessionId,
+      checkpointBaseDir,
+      targetSnapshot,
+      nextSnapshot,
+      signal,
+      frozen,
+      scanCache,
+      turnScopedSnapshots,
+    )
+    : null
+  signal?.throwIfAborted()
+  const transcriptEvidence = collectTranscriptFileChanges(
+    turnMessages,
+    checkpointBaseDir,
+    frozen,
   )
   const { preview, restoreAvailable, unverifiedChangeSources } = mergeTurnCodePreviews(
     snapshotPreview,
     transcriptEvidence,
     transcriptEvidenceComplete,
+    frozen,
+    turnScopedSnapshots,
   )
 
+  // Snapshots accumulate paths from earlier turns. With intact, fully attributed
+  // mutation evidence, use the same turn scope as the file list: an expired
+  // backup for an unrelated carried path must not hide this turn's recorded
+  // diffs. Pending mutations remain in scope; unknown writes and snapshot-only
+  // evidence still require every recorded path. Restore validation separately
+  // checks the original, unscoped before map.
+  const attributedPathIdentities = transcriptEvidenceComplete &&
+    transcriptEvidence.confirmedChanges.length > 0 &&
+    transcriptEvidence.unverifiedChangeSources.length === 0
+    ? new Set([...transcriptEvidence.confirmedChanges, ...transcriptEvidence.uncertainChanges].map(change => change.identityPath))
+    : null
+  // Only an explicit recorded diff for the same path can cover a missing pair.
+  const transcriptDiffPaths = new Set(transcriptEvidence.confirmedChanges.filter(change => change.diff).map(change => change.identityPath))
+  const beforeMapMalformed = frozen && targetSnapshot !== null && hasMalformedFileHistoryBefore(targetSnapshot)
+  const recordedUnavailablePaths = frozen && targetSnapshot
+    ? [...new Set([...Object.keys(targetSnapshot.trackedFileBackups), ...Object.keys(targetSnapshot.completedFileBackups ?? {})])].filter(trackingPath => {
+      const identityPath = toFileIdentityPath(expandTrackingPath(checkpointBaseDir, trackingPath), true)
+      return !snapshotPreview?.coveredPathIdentities.has(identityPath) && !transcriptDiffPaths.has(identityPath)
+    })
+    : []
+  const unavailablePaths = recordedUnavailablePaths.filter(trackingPath =>
+    !attributedPathIdentities || attributedPathIdentities.has(toFileIdentityPath(expandTrackingPath(checkpointBaseDir, trackingPath), true))
+  ).map(trackingPath => toCheckpointResponsePath(trackingPath, checkpointBaseDir))
+  const boundaryUnavailable = beforeMapMalformed || unavailablePaths.length > 0
+  const missingEvidence = [...unavailablePaths, ...(beforeMapMalformed ? ['invalid before-file map'] : [])]
+  const restoreBoundaryUnavailable = beforeMapMalformed || recordedUnavailablePaths.length > 0
+  const restoreMissingEvidence = [...recordedUnavailablePaths.map(trackingPath => toCheckpointResponsePath(trackingPath, checkpointBaseDir)), ...(beforeMapMalformed ? ['invalid before-file map'] : [])]
   return buildTurnPreview(
     target,
-    preview,
+    boundaryUnavailable ? { ...preview, available: false, reason: `Recorded file history is incomplete for: ${missingEvidence.join(', ')}` } : preview,
     checkpointBaseDir,
-    restoreAvailable,
-    unverifiedChangeSources,
+    turnScopedSnapshots || restoreBoundaryUnavailable ? false : restoreAvailable,
+    restoreBoundaryUnavailable ? normalizeUnverifiedChangeSources([...unverifiedChangeSources, ...restoreMissingEvidence.map(filePath => `file-history:${filePath}`)]) : unverifiedChangeSources,
   )
+}
+
+async function findUnavailableRestorePoints(
+  sessionId: string,
+  snapshot: FileHistorySnapshot,
+  checkpointBaseDir: string,
+): Promise<string[]> {
+  const unavailable = new Set<string>()
+  if (hasMalformedFileHistoryBefore(snapshot)) unavailable.add('invalid before-file map')
+
+  // Validate the original recorded keys, before carried-forward entries are
+  // scoped out of the turn preview. Completion keys prove that a path needs a
+  // before-state; restoring that state does not require readable after bytes.
+  const trackedPaths = new Set([
+    ...Object.keys(snapshot.trackedFileBackups),
+    ...Object.keys(snapshot.completedFileBackups ?? {}),
+  ])
+  const backupByIdentity = new Map<string, string | null>()
+  for (const trackingPath of trackedPaths) {
+    const responsePath = toCheckpointResponsePath(trackingPath, checkpointBaseDir)
+    const backup = snapshot.trackedFileBackups[trackingPath]
+    if (!backup || typeof backup !== 'object' || Array.isArray(backup) ||
+      (backup.backupFileName !== null && typeof backup.backupFileName !== 'string')) {
+      unavailable.add(responsePath)
+      continue
+    }
+    const identityPath = toFileIdentityPath(expandTrackingPath(checkpointBaseDir, trackingPath))
+    if (backupByIdentity.has(identityPath) && backupByIdentity.get(identityPath) !== backup.backupFileName) {
+      unavailable.add(responsePath)
+      continue
+    }
+    backupByIdentity.set(identityPath, backup.backupFileName)
+    if (backup.backupFileName !== null) {
+      try {
+        // Restore is byte-preserving, including binary legacy backups.
+        await readBackupFileSafely(backup.backupFileName, sessionId)
+      } catch {
+        unavailable.add(responsePath)
+      }
+    }
+  }
+  return [...unavailable]
+}
+
+function buildRewindCodePreviewFromPlan(
+  preview: RewindCodePreview,
+  plan: RestorePlanEntry[],
+): RewindCodePreview {
+  const previousStats = preview[fileChangeStats] ?? new Map<string, FileChangeStats>()
+  const fileStats = new Map<string, FileChangeStats>()
+  for (const entry of plan) {
+    const identity = toFileIdentityPath(entry.absolutePath)
+    const byteStats = countCheckpointByteDiffStats(
+      entry.targetState.exists ? entry.targetState.content : null,
+      entry.originalState.exists ? entry.originalState.content : null,
+    )
+    const recordedStats = previousStats.get(identity)
+    fileStats.set(identity, byteStats.textComparable === false || recordedStats?.textComparable === false
+      ? byteStats
+      : recordedStats ?? byteStats)
+  }
+  const stats = [...fileStats.values()]
+  return normalizeDiffStats({
+    filesChanged: plan.map(entry => entry.absolutePath),
+    insertions: stats.reduce((total, entry) => total + entry.insertions, 0),
+    deletions: stats.reduce((total, entry) => total + entry.deletions, 0),
+    fileStats,
+  })
 }
 
 async function buildRewindTurnCheckpointState(
@@ -1581,19 +2194,23 @@ async function buildRewindTurnCheckpointState(
   workDir: string,
   target: RewindTarget,
 ): Promise<SessionTurnCheckpointPreview> {
+  const scopedSnapshots = await scopeCarriedForwardSnapshots(
+    sessionId, snapshots, activeMessages, transcriptEvidenceComplete, workDir,
+  )
   const userMessages = activeMessages.filter((message) => message.type === 'user')
   const checkpoints: SessionTurnCheckpointPreview[] = []
+  const unavailableRestorePoints = new Set<string>()
 
   for (let userMessageIndex = target.userMessageIndex;
     userMessageIndex < userMessages.length;
     userMessageIndex += 1) {
     const userMessage = userMessages[userMessageIndex]
     if (!userMessage) continue
-    checkpoints.push(await buildTurnCheckpointState(
+    const checkpoint = await buildTurnCheckpointState(
       sessionId,
       activeMessages,
       transcriptEvidenceComplete,
-      snapshots,
+      scopedSnapshots,
       workDir,
       {
         targetUserMessageId: userMessage.id,
@@ -1601,7 +2218,14 @@ async function buildRewindTurnCheckpointState(
         userMessageCount: userMessages.length,
         messagesRemoved: target.messagesRemoved,
       },
-    ))
+    )
+    checkpoints.push(checkpoint)
+    const snapshot = snapshots ? findTargetSnapshot(snapshots, userMessage.id) : null
+    if (snapshot) {
+      for (const unavailable of await findUnavailableRestorePoints(sessionId, snapshot, checkpoint.workDir)) {
+        unavailableRestorePoints.add(unavailable)
+      }
+    }
   }
 
   const [firstCheckpoint, ...laterCheckpoints] = checkpoints
@@ -1610,20 +2234,43 @@ async function buildRewindTurnCheckpointState(
       sessionId,
       activeMessages,
       transcriptEvidenceComplete,
-      snapshots,
+      scopedSnapshots,
       workDir,
       target,
     )
   }
+  let code = laterCheckpoints.reduce(
+    (preview, checkpoint) => mergeRewindCodePreview(preview, checkpoint.code),
+    firstCheckpoint.code,
+  )
+  const restorePointsComplete = unavailableRestorePoints.size === 0
+  let restoreAvailable = restorePointsComplete && checkpoints.every((checkpoint) => checkpoint.restoreAvailable)
+  const targetSnapshot = snapshots ? findTargetSnapshot(snapshots, target.targetUserMessageId) : null
+  if (restoreAvailable && code.available && snapshots && targetSnapshot) {
+    try {
+      // Turn boundaries identify candidates. The actual before/current byte
+      // states decide which candidates a rewind would write, including net
+      // no-ops across several turns. Execution repeats writable preflight.
+      const plan = await buildRestorePlan(sessionId, firstCheckpoint.workDir, snapshots, targetSnapshot, code.filesChanged, false)
+      code = buildRewindCodePreviewFromPlan(code, plan)
+    } catch {
+      restoreAvailable = false
+      code = { ...code, available: false, reason: 'The checkpoint could not be prepared safely.' }
+    }
+  }
   return {
     ...firstCheckpoint,
-    code: laterCheckpoints.reduce(
-      (preview, checkpoint) => mergeRewindCodePreview(preview, checkpoint.code),
-      firstCheckpoint.code,
-    ),
-    restoreAvailable: checkpoints.every((checkpoint) => checkpoint.restoreAvailable),
+    code: restorePointsComplete ? code : {
+      ...code,
+      available: false,
+      reason: `Recorded restore points are incomplete for: ${[...unavailableRestorePoints].join(', ')}`,
+    },
+    restoreAvailable,
     unverifiedChangeSources: normalizeUnverifiedChangeSources(
-      checkpoints.flatMap((checkpoint) => checkpoint.unverifiedChangeSources),
+      [
+        ...checkpoints.flatMap((checkpoint) => checkpoint.unverifiedChangeSources),
+        ...[...unavailableRestorePoints].map(filePath => `file-history:${filePath}`),
+      ],
     ),
   }
 }
@@ -1641,13 +2288,13 @@ function mergeRewindCodePreview(
   const missingPaths = turnPreview.filesChanged.filter((filePath) =>
     !knownPathIdentities.has(toFileIdentityPath(filePath))
   )
-  if (missingPaths.length === 0) return rewindPreview
-
   const turnFileStats = turnPreview[fileChangeStats] ?? new Map()
+  const mergedFileStats = new Map(rewindPreview[fileChangeStats] ?? [])
   let missingInsertions = 0
   let missingDeletions = 0
   for (const filePath of missingPaths) {
     const stats = turnFileStats.get(toFileIdentityPath(filePath))
+    if (stats) mergedFileStats.set(toFileIdentityPath(filePath), stats)
     missingInsertions += stats?.insertions ?? 0
     missingDeletions += stats?.deletions ?? 0
   }
@@ -1656,6 +2303,7 @@ function mergeRewindCodePreview(
     filesChanged: [...rewindPreview.filesChanged, ...missingPaths],
     insertions: rewindPreview.insertions + missingInsertions,
     deletions: rewindPreview.deletions + missingDeletions,
+    fileStats: mergedFileStats,
   })
 }
 
@@ -1689,6 +2337,7 @@ export async function previewSessionRewind(
     target,
   )
 
+  const hasTurnScopedPreview = turnCheckpoint.code.available || !turnCheckpoint.restoreAvailable
   return {
     target: {
       targetUserMessageId: target.targetUserMessageId,
@@ -1698,52 +2347,72 @@ export async function previewSessionRewind(
     conversation: {
       messagesRemoved: target.messagesRemoved,
     },
-    code: mergeRewindCodePreview(codePreview.preview, turnCheckpoint.code),
-    restoreAvailable: codePreview.restoreAvailable && turnCheckpoint.restoreAvailable,
+    code: hasTurnScopedPreview ? turnCheckpoint.code : codePreview.preview,
+    restoreAvailable: hasTurnScopedPreview
+      ? turnCheckpoint.restoreAvailable
+      : codePreview.restoreAvailable,
     unverifiedChangeSources: turnCheckpoint.unverifiedChangeSources,
   }
 }
 
 export async function listSessionTurnCheckpoints(
   sessionId: string,
+  signal?: AbortSignal,
+  frozen = false,
 ): Promise<SessionTurnCheckpointPreview[]> {
+  const budget = createCheckpointReadBudget(signal)
   const {
     messages: activeMessages,
     transcriptEvidenceComplete,
-  } = await sessionService.getSessionMessagesWithEvidence(sessionId)
-  const userMessages = activeMessages.filter((message) => message.type === 'user')
-  if (userMessages.length === 0) {
+  } = await sessionService.getSessionMessagesWithEvidence(sessionId, { omitToolOutputs: budget })
+  signal?.throwIfAborted()
+  const turns = buildTranscriptTurnContexts(activeMessages)
+  if (turns.length === 0) {
     return []
   }
 
   const workDir = await resolveSessionWorkDir(sessionId)
-  const snapshots = await loadFileHistorySnapshots(sessionId)
+  const isAntigravity = (await sessionService.getSessionLaunchInfo(sessionId))?.runtimeProviderId === ANTIGRAVITY_PROVIDER_ID
+  const snapshots = await scopeCarriedForwardSnapshots(
+    sessionId, await loadFileHistorySnapshots(sessionId, budget), activeMessages, transcriptEvidenceComplete, workDir, frozen,
+  )
+  signal?.throwIfAborted()
+  const snapshotByMessageId = new Map<string, FileHistorySnapshot>()
+  for (const snapshot of snapshots ?? []) {
+    snapshotByMessageId.set(snapshot.messageId, snapshot)
+  }
   const checkpoints: SessionTurnCheckpointPreview[] = []
+  const scanCache = createTurnScanCache()
 
-  for (const [userMessageIndex, userMessage] of userMessages.entries()) {
-    const activeMessageIndex = activeMessages.findIndex(
-      (message) => message.id === userMessage.id,
-    )
-    if (activeMessageIndex < 0) continue
-    if (!hasCompletedTurn(activeMessages, userMessage.id)) continue
+  for (const turn of turns) {
+    signal?.throwIfAborted()
+    if (!turn.completed) continue
 
     const target: RewindTarget = {
-      targetUserMessageId: userMessage.id,
-      userMessageIndex,
-      userMessageCount: userMessages.length,
-      messagesRemoved: activeMessages.length - activeMessageIndex,
+      targetUserMessageId: turn.userMessage.id,
+      userMessageIndex: turn.userMessageIndex,
+      userMessageCount: turns.length,
+      messagesRemoved: activeMessages.length - turn.activeMessageIndex,
     }
-    const checkpoint = await buildTurnCheckpointState(
+    const nextUserMessageId = turns[turn.userMessageIndex + 1]?.userMessage.id
+    // `getSessionMessagesWithEvidence` already preserved this entry's cwd. Using
+    // it here avoids reading and parsing the complete JSONL again for every turn.
+    const checkpoint = await buildTurnCheckpointStateFromContext(
       sessionId,
-      activeMessages,
       transcriptEvidenceComplete,
-      snapshots,
-      workDir,
       target,
+      turn.userMessage.cwd ?? workDir,
+      snapshotByMessageId.get(turn.userMessage.id) ?? null,
+      nextUserMessageId ? snapshotByMessageId.get(nextUserMessageId) ?? null : null,
+      turn.messages,
+      signal,
+      frozen,
+      scanCache,
+      isAntigravity,
     )
 
-    if (!checkpoint.code.available) continue
-    checkpoints.push(checkpoint)
+    const startedAt = Date.parse(turn.userMessage.timestamp)
+    checkpoints.push(Number.isFinite(startedAt) ? { ...checkpoint, startedAt } : checkpoint)
   }
 
   return checkpoints
@@ -1753,17 +2422,25 @@ export async function getSessionTurnCheckpointDiff(
   sessionId: string,
   selector: RewindTargetSelector,
   requestedPath: string,
+  frozen = false,
 ): Promise<SessionTurnCheckpointDiffResult> {
-  const target = await resolveRewindTarget(sessionId, selector)
+  const budget = createCheckpointReadBudget()
+  const { messages: activeMessages, transcriptEvidenceComplete } =
+    await sessionService.getSessionMessagesWithEvidence(sessionId, { omitToolOutputs: budget })
+  const target = await resolveRewindTarget(sessionId, selector, activeMessages)
+  if (frozen && ((selector.targetUserMessageId && selector.targetUserMessageId !== target.targetUserMessageId) || (selector.userMessageIndex !== undefined && selector.userMessageIndex !== target.userMessageIndex))) {
+    throw ApiError.badRequest('The recorded checkpoint identity no longer matches this turn')
+  }
   const workDir = await resolveSessionWorkDir(sessionId)
   const checkpointBaseDir = await resolveCheckpointBaseDir(
     sessionId,
     target.targetUserMessageId,
     workDir,
   )
-  const { messages: activeMessages } =
-    await sessionService.getSessionMessagesWithEvidence(sessionId)
-  const snapshots = await loadFileHistorySnapshots(sessionId)
+  const isAntigravity = (await sessionService.getSessionLaunchInfo(sessionId))?.runtimeProviderId === ANTIGRAVITY_PROVIDER_ID
+  const snapshots = await scopeCarriedForwardSnapshots(
+    sessionId, await loadFileHistorySnapshots(sessionId, budget), activeMessages, transcriptEvidenceComplete, workDir, frozen,
+  )
   const missingResult = {
     target: buildTurnPreview(
       target,
@@ -1784,6 +2461,7 @@ export async function getSessionTurnCheckpointDiff(
     target.targetUserMessageId,
     checkpointBaseDir,
     requestedPath,
+    frozen,
   )
   const transcriptResult = transcriptChange?.diff
     ? {
@@ -1813,6 +2491,7 @@ export async function getSessionTurnCheckpointDiff(
   for (const trackingPath of Object.keys(targetSnapshot.trackedFileBackups)) {
     const identityPath = toFileIdentityPath(
       expandTrackingPath(checkpointBaseDir, trackingPath),
+      frozen,
     )
     if (inspectedPathIdentities.has(identityPath)) continue
     inspectedPathIdentities.add(identityPath)
@@ -1823,14 +2502,25 @@ export async function getSessionTurnCheckpointDiff(
     const displayPath = toCheckpointResponsePath(trackingPath, checkpointBaseDir)
 
     try {
-      const { beforeContent, afterContent, afterBoundaryAvailable } =
-        await getTurnBoundaryContents(
-        sessionId,
-        checkpointBaseDir,
-        trackingPath,
-        targetSnapshot,
-        nextSnapshot,
-      )
+      const { beforeContent, afterContent, afterBoundaryAvailable, changed, textComparable } =
+        await (frozen
+          ? getFrozenTurnBoundaryContents(
+            sessionId,
+            checkpointBaseDir,
+            trackingPath,
+            targetSnapshot,
+            nextSnapshot,
+          )
+          : getTurnBoundaryContents(
+            sessionId,
+            checkpointBaseDir,
+            trackingPath,
+            targetSnapshot,
+            nextSnapshot,
+            false,
+            undefined,
+            isAntigravity,
+          ))
 
       if (!afterBoundaryAvailable) {
         return transcriptResult ?? {
@@ -1838,10 +2528,17 @@ export async function getSessionTurnCheckpointDiff(
           path: displayPath,
         }
       }
-      if (beforeContent === afterContent) {
+      if (!changed) {
         return {
           ...missingResult,
           path: displayPath,
+        }
+      }
+      if (!textComparable) {
+        return {
+          ...missingResult,
+          path: displayPath,
+          error: 'This file cannot be compared as UTF-8 text.',
         }
       }
 
@@ -1876,13 +2573,14 @@ export async function executeSessionRewind(
   sessionId: string,
   selector: RewindTargetSelector,
   mode: SessionRewindMode = 'both',
+  stopRuntime: () => Promise<void> = () => conversationService.stopSessionAndWait(sessionId, undefined, { requireExit: true }),
 ): Promise<SessionRewindExecuteResult> {
-  const restoreFiles = mode === 'both'
+  const restoreFiles = mode !== 'conversation'
   const selectedTarget = await resolveRewindTarget(sessionId, selector)
 
   // Stop and drain the runtime before the final completeness check. Otherwise
   // a late tool result or snapshot can land between validation and restore.
-  await conversationService.stopSessionAndWait(sessionId)
+  await stopRuntime()
 
   const target = await resolveRewindTarget(sessionId, {
     targetUserMessageId: selectedTarget.targetUserMessageId,
@@ -1917,12 +2615,13 @@ export async function executeSessionRewind(
     checkpointBaseDir,
     target.targetUserMessageId,
   )
-  if (restoreFiles && !codePreview.restoreAvailable) {
+  const hasTurnScopedPreview = turnCheckpoint.code.available || !turnCheckpoint.restoreAvailable
+  if (restoreFiles && !hasTurnScopedPreview && !codePreview.restoreAvailable) {
     throw ApiError.badRequest(
       'One or more tracked files cannot be safely restored from this checkpoint. No messages or files were changed.',
     )
   }
-  const preview = mergeRewindCodePreview(codePreview.preview, turnCheckpoint.code)
+  const preview = hasTurnScopedPreview ? turnCheckpoint.code : codePreview.preview
 
   let appliedRestorePlan: RestorePlanEntry[] = []
   if (restoreFiles && preview.available && snapshots) {
@@ -1936,6 +2635,7 @@ export async function executeSessionRewind(
         checkpointBaseDir,
         snapshots,
         targetSnapshot,
+        preview.filesChanged,
       )
     } catch (error) {
       if (error instanceof ApiError) throw error
@@ -1946,12 +2646,14 @@ export async function executeSessionRewind(
     await applyRestorePlan(checkpointBaseDir, appliedRestorePlan)
   }
 
-  let trimResult: Awaited<ReturnType<typeof sessionService.trimSessionMessagesFrom>>
+  let trimResult: Pick<Awaited<ReturnType<typeof sessionService.trimSessionMessagesFrom>>, 'removedCount' | 'removedMessageIds'> = { removedCount: 0, removedMessageIds: [] }
   try {
-    trimResult = await sessionService.trimSessionMessagesFrom(
-      sessionId,
-      target.targetUserMessageId,
-    )
+    if (mode !== 'code') {
+      trimResult = await sessionService.trimSessionMessagesFrom(
+        sessionId,
+        target.targetUserMessageId,
+      )
+    }
   } catch (error) {
     const rollbackErrors = await rollbackRestorePlan(
       checkpointBaseDir,
@@ -1980,7 +2682,9 @@ export async function executeSessionRewind(
     // For `both` this is necessarily true — we threw above otherwise. For
     // `conversation` it reports whether the files *could* have been restored,
     // so the caller can tell "user chose not to" from "we could not".
-    restoreAvailable: turnCheckpoint.restoreAvailable && codePreview.restoreAvailable,
+    restoreAvailable: hasTurnScopedPreview
+      ? turnCheckpoint.restoreAvailable
+      : codePreview.restoreAvailable,
     unverifiedChangeSources: turnCheckpoint.unverifiedChangeSources,
     mode,
   }

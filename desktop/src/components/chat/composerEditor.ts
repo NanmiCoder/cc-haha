@@ -6,12 +6,49 @@
  * on the plain-text projection from composerMentions.ts — these functions are
  * the only place that knows how the projection maps onto PM positions.
  */
-import { Node as PMNode, Schema } from 'prosemirror-model'
+import { Node as PMNode, Schema, type DOMOutputSpec } from 'prosemirror-model'
 import type { Command } from 'prosemirror-state'
 import type { ComposerMention } from '../../lib/composerMentions'
-import { findMentionRanges, mentionToken, tokenOccurrences } from '../../lib/composerMentions'
+import { findMentionRanges, mentionModelText, mentionToken, tokenOccurrences, safeMentionIcon } from '../../lib/composerMentions'
 
 export const AT_MENTION_NODE = 'atMention'
+
+const SVG_NS = 'http://www.w3.org/2000/svg'
+
+/**
+ * Path data of the lucide glyphs the mention pill shows (MessageSquare, Puzzle,
+ * Box, Folder, File). The pill is a ProseMirror node rendered through `toDOM`,
+ * not React, so the icon is emitted as a plain SVG with the same 24px grid and
+ * stroke the rest of the composer's lucide icons use.
+ */
+const MENTION_ICON_PATHS: Record<'session' | 'plugin' | 'skill' | 'directory' | 'file', string[]> = {
+  session: ['M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z'],
+  plugin: ['M15.39 4.39a1 1 0 0 0 1.68-.474 2.5 2.5 0 1 1 3.014 3.015 1 1 0 0 0-.474 1.68l1.683 1.682a2.414 2.414 0 0 1 0 3.414L19.61 15.39a1 1 0 0 1-1.68-.474 2.5 2.5 0 1 0-3.014 3.015 1 1 0 0 1 .474 1.68l-1.683 1.682a2.414 2.414 0 0 1-3.414 0L8.61 19.61a1 1 0 0 0-1.68.474 2.5 2.5 0 1 1-3.014-3.015 1 1 0 0 0 .474-1.68l-1.683-1.682a2.414 2.414 0 0 1 0-3.414L4.39 8.61a1 1 0 0 1 1.68.474 2.5 2.5 0 1 0 3.014-3.015 1 1 0 0 1-.474-1.68l1.683-1.682a2.414 2.414 0 0 1 3.414 0z'],
+  skill: ['M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z', 'm3.3 7 8.7 5 8.7-5', 'M12 22V12'],
+  directory: ['M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z'],
+  file: ['M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z', 'M14 2v4a2 2 0 0 0 2 2h4'],
+}
+
+function mentionIconSpec(glyph: keyof typeof MENTION_ICON_PATHS): DOMOutputSpec {
+  return [
+    `${SVG_NS} svg`,
+    {
+      class: 'composer-mention-icon',
+      'data-mention-glyph': glyph,
+      viewBox: '0 0 24 24',
+      width: '14',
+      height: '14',
+      fill: 'none',
+      stroke: 'currentColor',
+      'stroke-width': '1.75',
+      'stroke-linecap': 'round',
+      'stroke-linejoin': 'round',
+      'aria-hidden': 'true',
+      focusable: 'false',
+    },
+    ...MENTION_ICON_PATHS[glyph].map((d): DOMOutputSpec => [`${SVG_NS} path`, { d }]),
+  ]
+}
 
 export const composerSchema = new Schema({
   nodes: {
@@ -35,33 +72,42 @@ export const composerSchema = new Schema({
         label: { default: '' },
         path: { default: '' },
         isDirectory: { default: false },
+        kind: { default: null }, id: { default: null }, description: { default: null },
+        icon: { default: null }, modelText: { default: null },
       },
-      toDOM: (node) => [
-        'span',
-        {
-          class: node.attrs.isDirectory
-            ? 'composer-mention composer-mention--directory'
-            : 'composer-mention',
-          'data-mention-path': node.attrs.path as string,
-          'data-mention-label': node.attrs.label as string,
-          title: node.attrs.path as string,
-        },
-        ['span', {
-          class: 'material-symbols-outlined composer-mention-icon',
-          // The icon is decoration; the label already carries the meaning.
-          'aria-hidden': 'true',
-        }, node.attrs.isDirectory ? 'folder' : 'draft'],
-        `@${node.attrs.label as string}`,
-      ],
+      toDOM: (node): DOMOutputSpec => {
+        const kind = node.attrs.kind === 'skill' || node.attrs.kind === 'plugin' || node.attrs.kind === 'session' ? node.attrs.kind : undefined
+        const icon = safeMentionIcon(node.attrs.icon)
+        const attrs: Record<string, string | number> = {
+          class: `composer-mention${kind ? ` composer-mention--${kind}` : node.attrs.isDirectory ? ' composer-mention--directory' : ''}`,
+          'data-mention-path': node.attrs.path,
+          'data-mention-label': node.attrs.label,
+          title: kind ? node.attrs.description || node.attrs.label : node.attrs.path,
+        }
+        if (kind) {
+          Object.assign(attrs, { 'data-mention-kind': kind, 'data-mention-id': node.attrs.id || '',
+            'data-mention-description': node.attrs.description || '', 'data-mention-icon': icon || '',
+            'data-mention-model-text': node.attrs.modelText || '', role: 'button', tabindex: 0,
+            'aria-label': node.attrs.label, 'aria-haspopup': 'dialog' })
+        }
+        const symbol: DOMOutputSpec = icon
+          ? ['img', { class: 'composer-mention-brand-icon', src: `${import.meta.env.BASE_URL}${icon.slice(1)}`, alt: '', draggable: 'false' }]
+          : mentionIconSpec(kind ?? (node.attrs.isDirectory ? 'directory' : 'file'))
+        return ['span', attrs, symbol, `@${node.attrs.label as string}`]
+      },
       parseDOM: [
         {
           tag: 'span.composer-mention',
           getAttrs: (dom) => ({
-            // The ligature icon text pollutes textContent, so the label
-            // travels in its own attribute.
+            // The pill's text is decorated (the leading `@`, the icon), so
+            // the label travels in its own attribute.
             label: dom.getAttribute('data-mention-label') ?? '',
             path: dom.getAttribute('data-mention-path') ?? '',
             isDirectory: dom.classList.contains('composer-mention--directory'),
+            kind: ['skill', 'plugin', 'session'].includes(dom.getAttribute('data-mention-kind') || '') ? dom.getAttribute('data-mention-kind') : null,
+            id: dom.getAttribute('data-mention-id'), description: dom.getAttribute('data-mention-description'),
+            icon: safeMentionIcon(dom.getAttribute('data-mention-icon') || undefined) || null,
+            modelText: dom.getAttribute('data-mention-model-text'),
           }),
         },
       ],
@@ -95,6 +141,7 @@ export function buildComposerDoc(text: string, mentions: ComposerMention[]): PMN
         label: range.mention.label,
         path: range.mention.path,
         isDirectory: range.mention.isDirectory,
+        ...extensionMentionAttrs(range.mention),
       }))
       cursor = range.end - lineStart
       rangeIndex += 1
@@ -123,6 +170,7 @@ export function projectComposerDoc(doc: PMNode): { text: string; mentions: Compo
           label: inline.attrs.label as string,
           path: inline.attrs.path as string,
           isDirectory: inline.attrs.isDirectory as boolean,
+          ...extensionMentionAttrs(inline.attrs),
           tokenOrdinal: 0, // resolved below
         }
         atoms.push({ projectedStart: text.length, mention })
@@ -152,7 +200,12 @@ export function serializeComposerDoc(doc: PMNode): string {
     if (index > 0) text += '\n'
     block.forEach((inline) => {
       if (inline.type.name === AT_MENTION_NODE) {
-        text += `@"${inline.attrs.path as string}"`
+        text += mentionModelText({
+          kind: inline.attrs.kind as ComposerMention['kind'],
+          label: inline.attrs.label as string,
+          path: inline.attrs.path as string,
+          modelText: inline.attrs.modelText as string | undefined,
+        })
       } else if (inline.isText) {
         text += inline.text ?? ''
       }
@@ -263,4 +316,12 @@ export function deleteAdjacentMentionAtom(direction: 'backward' | 'forward'): Co
     }
     return true
   }
+}
+
+function extensionMentionAttrs(attrs: Record<string, unknown>): Partial<ComposerMention> {
+  if (attrs.kind !== 'skill' && attrs.kind !== 'plugin' && attrs.kind !== 'session') return {}
+  return { kind: attrs.kind, id: typeof attrs.id === 'string' ? attrs.id : undefined,
+    description: typeof attrs.description === 'string' ? attrs.description : undefined,
+    icon: safeMentionIcon(typeof attrs.icon === 'string' ? attrs.icon : undefined),
+    modelText: typeof attrs.modelText === 'string' ? attrs.modelText : undefined }
 }

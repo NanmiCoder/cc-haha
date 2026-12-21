@@ -4,8 +4,10 @@ import '@testing-library/jest-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { useSettingsStore } from '../stores/settingsStore'
 import { useUIStore } from '../stores/uiStore'
-import { destroyTerminalRuntime } from '../lib/terminalRuntime'
+import { destroyTerminalRuntime, getTerminalRuntime } from '../lib/terminalRuntime'
 import { browserHost } from '../lib/desktopHost/browserHost'
+import { useChatAppearanceStore } from '../stores/chatAppearanceStore'
+import { settingsApi } from '../api/settings'
 
 const terminalMocks = vi.hoisted(() => {
   const terminalInstance = {
@@ -14,11 +16,12 @@ const terminalMocks = vi.hoisted(() => {
     element: null as HTMLElement | null,
     // Real xterm terminals always expose `options`; the theme bridge assigns
     // `options.theme` when the app theme changes.
-    options: {} as { theme?: Record<string, string> },
+    options: {} as { theme?: Record<string, string>; fontFamily?: string; fontSize?: number },
     loadAddon: vi.fn(),
     open: vi.fn(),
     dispose: vi.fn(),
     onData: vi.fn(),
+    onTitleChange: vi.fn((_listener: (title: string) => void) => ({ dispose: vi.fn() })),
     write: vi.fn(),
     writeln: vi.fn(),
     clear: vi.fn(),
@@ -49,6 +52,8 @@ vi.mock('@xterm/xterm', () => ({
   Terminal: vi.fn(() => terminalMocks.terminalInstance),
 }))
 
+vi.mock('@xterm/addon-web-links', () => ({ WebLinksAddon: vi.fn() }))
+
 vi.mock('@xterm/addon-fit', () => ({
   FitAddon: vi.fn(() => terminalMocks.fitInstance),
 }))
@@ -69,6 +74,8 @@ vi.mock('../api/terminal', () => ({
 
 import { TerminalSettings } from './TerminalSettings'
 
+const realSetDesktopTerminal = useSettingsStore.getState().setDesktopTerminal
+
 describe('TerminalSettings', () => {
   beforeEach(() => {
     vi.restoreAllMocks()
@@ -77,6 +84,8 @@ describe('TerminalSettings', () => {
       desktopTerminal: {
         startupShell: 'system',
         customShellPath: '',
+        fontFamily: '',
+        fontSize: 13,
       },
       setDesktopTerminal: vi.fn().mockResolvedValue(undefined),
     })
@@ -124,6 +133,141 @@ describe('TerminalSettings', () => {
     vi.spyOn(navigator, 'platform', 'get').mockReturnValue('MacIntel')
   })
 
+  it('resolves typography and enables links without forcing history scroll', async () => {
+    terminalMocks.available = true
+    document.documentElement.style.setProperty('--font-mono', '"Test Mono", monospace')
+    render(<TerminalSettings />)
+    await waitFor(() => expect(terminalMocks.spawn).toHaveBeenCalled())
+    const { Terminal } = await import('@xterm/xterm')
+    expect(Terminal).toHaveBeenLastCalledWith(expect.objectContaining({
+      fontFamily: '"Test Mono", monospace', fontSize: 13, letterSpacing: 0, cursorStyle: 'bar',
+      scrollOnEraseInDisplay: false,
+    }))
+    const { WebLinksAddon } = await import('@xterm/addon-web-links')
+    expect(WebLinksAddon).toHaveBeenCalledWith(expect.any(Function))
+    const open = vi.spyOn(browserHost.shell, 'open').mockResolvedValue(undefined)
+    const handleLink = vi.mocked(WebLinksAddon).mock.calls.at(-1)![0]!
+    handleLink(new MouseEvent('click'), 'https://example.com/docs')
+    expect(open).toHaveBeenCalledWith('https://example.com/docs')
+    handleLink(new MouseEvent('click'), 'javascript:alert(1)')
+    expect(open).toHaveBeenCalledTimes(1)
+    document.documentElement.style.removeProperty('--font-mono')
+  })
+
+  it('exposes live title and restart to workspace chrome without a second toolbar', async () => {
+    terminalMocks.available = true
+    const { unmount } = render(<TerminalSettings runtimeId="chrome-bridge" compactHeader />)
+    await waitFor(() => expect(terminalMocks.spawn).toHaveBeenCalled())
+    expect(screen.queryByTestId('settings-terminal-toolbar')).not.toBeInTheDocument()
+    const runtime = getTerminalRuntime('chrome-bridge', 'idle')
+    act(() => terminalMocks.terminalInstance.onTitleChange.mock.calls.at(-1)?.[0]('project — zsh'))
+    expect(runtime.title).toBe('project — zsh')
+    await act(async () => { runtime.restart?.() })
+    expect(terminalMocks.spawn).toHaveBeenCalledTimes(2)
+    expect(runtime.title).toBe('')
+    unmount()
+    expect(runtime.restart).toBeNull()
+  })
+
+  it('offers independent terminal typography on macOS and saves through desktopTerminal', async () => {
+    const chatAppearance = useChatAppearanceStore.getState().appearance
+    const save = useSettingsStore.getState().setDesktopTerminal
+    render(<TerminalSettings showPreferences />)
+    fireEvent.change(screen.getByRole('textbox', { name: 'Terminal font family' }), {
+      target: { value: 'MesloLGS NF' },
+    })
+    fireEvent.change(screen.getByRole('slider', { name: 'Terminal font size' }), {
+      target: { value: '18' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Save font settings' }))
+    await waitFor(() => expect(save).toHaveBeenCalledWith({ fontFamily: 'MesloLGS NF', fontSize: 18 }))
+    expect(useChatAppearanceStore.getState().appearance).toEqual(chatAppearance)
+  })
+
+  it('starts with the saved font, hot-updates and refits without restarting the shell', async () => {
+    terminalMocks.available = true
+    useSettingsStore.setState({ desktopTerminal: {
+      startupShell: 'system', customShellPath: '', fontFamily: 'MesloLGS NF', fontSize: 16,
+    } })
+    document.documentElement.style.setProperty('--font-mono', '"Test Mono", monospace')
+    render(<TerminalSettings />)
+    const host = screen.getByTestId('settings-terminal-host')
+    Object.defineProperties(host, { clientWidth: { value: 800 }, clientHeight: { value: 400 } })
+    await waitFor(() => expect(terminalMocks.spawn).toHaveBeenCalledTimes(1))
+    const { Terminal } = await import('@xterm/xterm')
+    expect(Terminal).toHaveBeenLastCalledWith(expect.objectContaining({
+      fontFamily: '"MesloLGS NF", "Test Mono", monospace', fontSize: 16,
+    }))
+    terminalMocks.fitInstance.fit.mockClear()
+    terminalMocks.resize.mockClear()
+    act(() => useSettingsStore.setState({ desktopTerminal: {
+      startupShell: 'system', customShellPath: '', fontFamily: 'Hack Nerd Font Mono', fontSize: 20,
+    } }))
+    expect(terminalMocks.terminalInstance.options).toMatchObject({
+      fontFamily: '"Hack Nerd Font Mono", "Test Mono", monospace', fontSize: 20,
+    })
+    expect(terminalMocks.fitInstance.fit).toHaveBeenCalled()
+    expect(terminalMocks.resize).toHaveBeenCalledWith(7, 80, 24)
+    expect(terminalMocks.spawn).toHaveBeenCalledTimes(1)
+    expect(terminalMocks.kill).not.toHaveBeenCalled()
+    document.documentElement.style.removeProperty('--font-mono')
+  })
+
+  it('reports a failed font save and lets the user restore the defaults', async () => {
+    vi.mocked(useSettingsStore.getState().setDesktopTerminal).mockRejectedValueOnce(new Error('Could not save settings'))
+    render(<TerminalSettings showPreferences />)
+    fireEvent.change(screen.getByRole('textbox', { name: 'Terminal font family' }), { target: { value: 'Menlo' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save font settings' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not save settings')
+    expect(screen.queryByText('Font settings saved')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Reset font' }))
+    await waitFor(() => expect(useSettingsStore.getState().setDesktopTerminal).toHaveBeenLastCalledWith({ fontFamily: '', fontSize: 13 }))
+  })
+
+  it('keeps unsaved Windows shell edits when saving terminal typography', async () => {
+    vi.spyOn(navigator, 'platform', 'get').mockReturnValue('Win32')
+    vi.spyOn(settingsApi, 'updateUser').mockResolvedValue({ ok: true })
+    useSettingsStore.setState({
+      desktopTerminal: { startupShell: 'custom', customShellPath: 'C:\\old-shell.exe', fontFamily: '', fontSize: 13 },
+      setDesktopTerminal: realSetDesktopTerminal,
+    })
+    render(<TerminalSettings showPreferences />)
+    const shellPath = screen.getByRole('textbox', { name: 'Custom shell path' })
+    fireEvent.change(shellPath, { target: { value: 'C:\\new-shell.exe' } })
+    fireEvent.change(screen.getByRole('textbox', { name: 'Terminal font family' }), { target: { value: 'Menlo' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save font settings' }))
+    await screen.findByText('Font settings saved')
+    expect(shellPath).toHaveValue('C:\\new-shell.exe')
+    // Saving the independent shell form must also keep the persisted font.
+    fireEvent.click(screen.getByRole('button', { name: 'Save shell' }))
+    await waitFor(() => expect(settingsApi.updateUser).toHaveBeenLastCalledWith({ desktopTerminal: {
+      startupShell: 'custom', customShellPath: 'C:\\new-shell.exe', fontFamily: 'Menlo', fontSize: 13,
+    } }))
+  })
+
+  it('updates hidden terminal typography without shrinking its PTY and applies changes on reattach', async () => {
+    terminalMocks.available = true
+    const first = render(<TerminalSettings runtimeId="font-runtime" preserveOnUnmount active={false} />)
+    await waitFor(() => expect(terminalMocks.spawn).toHaveBeenCalledTimes(1))
+    terminalMocks.fitInstance.fit.mockClear()
+    terminalMocks.resize.mockClear()
+    act(() => useSettingsStore.setState({ desktopTerminal: {
+      startupShell: 'system', customShellPath: '', fontFamily: 'Menlo', fontSize: 18,
+    } }))
+    expect(terminalMocks.terminalInstance.options.fontSize).toBe(18)
+    expect(terminalMocks.resize).not.toHaveBeenCalled()
+    expect(terminalMocks.fitInstance.fit).not.toHaveBeenCalled()
+    first.unmount()
+    act(() => useSettingsStore.setState({ desktopTerminal: {
+      startupShell: 'system', customShellPath: '', fontFamily: '', fontSize: 13,
+    } }))
+    render(<TerminalSettings runtimeId="font-runtime" />)
+    expect(terminalMocks.terminalInstance.options.fontSize).toBe(13)
+    expect(terminalMocks.terminalInstance.options.fontFamily).not.toContain('Menlo')
+    expect(terminalMocks.spawn).toHaveBeenCalledTimes(1)
+    destroyTerminalRuntime('font-runtime')
+  })
+
   it('shows a desktop-runtime empty state outside Tauri', () => {
     render(<TerminalSettings />)
 
@@ -138,7 +282,7 @@ describe('TerminalSettings', () => {
     render(<TerminalSettings />)
 
     await waitFor(() => {
-      expect(terminalMocks.spawn).toHaveBeenCalledWith({ cols: 80, rows: 24 })
+      expect(terminalMocks.spawn).toHaveBeenCalledWith({ cols: 80, rows: 24, requestId: expect.any(String) })
     })
     expect(screen.getByText('/bin/zsh')).toBeInTheDocument()
     expect(screen.getByText('/Users/test')).toBeInTheDocument()
@@ -203,8 +347,22 @@ describe('TerminalSettings', () => {
     expect(toolbar.className).toContain('bg-[var(--color-terminal-header)]')
     const panel = toolbar.parentElement
     expect(panel?.className).toContain('bg-[var(--color-terminal-bg)]')
-    expect(panel?.className).toContain('rounded-[var(--radius-xl)]')
+    expect(panel?.className).toContain('rounded-[var(--radius-lg)]')
     expect(panel).toContainElement(screen.getByTestId('settings-terminal-frame'))
+  })
+
+  it('uses a flush workspace surface while keeping shell status and actions when docked', async () => {
+    terminalMocks.available = true
+    render(<TerminalSettings docked />)
+    await waitFor(() => expect(terminalMocks.spawn).toHaveBeenCalled())
+    const toolbar = screen.getByTestId('settings-terminal-toolbar')
+    expect(toolbar.querySelector('h2')).toBeNull()
+    expect(toolbar.parentElement?.className).not.toContain('rounded-')
+    expect(toolbar.parentElement?.className).not.toContain('shadow-')
+    expect(toolbar).toHaveTextContent('/bin/zsh')
+    expect(toolbar).toHaveTextContent('Running')
+    fireEvent.click(screen.getByRole('button', { name: 'Clear' }))
+    expect(terminalMocks.terminalInstance.clear).toHaveBeenCalled()
   })
 
   it('puts the cwd and shell in mono and keeps the status a bare dot', async () => {
@@ -217,6 +375,26 @@ describe('TerminalSettings', () => {
     expect(screen.getByText('/Users/test').className).toContain('truncate')
     expect(screen.getByText('/Users/test').parentElement?.className).toContain('font-mono')
     expect(screen.getByText('Running')).toBeInTheDocument()
+  })
+
+  it('names the settings page once, in its page header rather than the terminal toolbar', async () => {
+    terminalMocks.available = true
+
+    render(<TerminalSettings showPreferences />)
+
+    await waitFor(() => expect(terminalMocks.spawn).toHaveBeenCalled())
+    // One "Terminal" heading: the page header's. The toolbar keeps the cwd and
+    // status, and the setup guidance moves from the info tooltip to the
+    // page description.
+    expect(screen.getByRole('heading', { name: 'Terminal' })).toBeInTheDocument()
+    const toolbar = screen.getByTestId('settings-terminal-toolbar')
+    expect(toolbar.querySelector('h2')).toBeNull()
+    expect(toolbar).toHaveTextContent('/Users/test')
+    expect(screen.getByText(/plugin, skill, and MCP setup/)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Terminal setup help' })).not.toBeInTheDocument()
+    // A bordered panel, without the old lifted shadow.
+    expect(toolbar.parentElement?.className).toContain('border')
+    expect(toolbar.parentElement?.className).not.toContain('shadow-')
   })
 
   it('drops the ink chrome when there is no session to frame', () => {
@@ -295,8 +473,27 @@ describe('TerminalSettings', () => {
         cols: 80,
         rows: 24,
         cwd: '/tmp/current-project',
+        requestId: expect.any(String),
       })
     })
+  })
+
+  it('preserves output and exit delivered before the spawn IPC reply without reviving the process', async () => {
+    terminalMocks.available = true
+    terminalMocks.spawn.mockImplementation(async (input) => {
+      expect(input.requestId).toEqual(expect.any(String))
+      const output = terminalMocks.onOutput.mock.calls.at(-1)![0]
+      const exit = terminalMocks.onExit.mock.calls.at(-1)![0]
+      output({ session_id: 91, requestId: 'another-start', data: 'wrong terminal' })
+      output({ session_id: 7, requestId: input.requestId, data: 'startup prompt' })
+      exit({ session_id: 7, requestId: input.requestId, code: 0 })
+      return { session_id: 7, shell: '/bin/zsh', cwd: '/fixture' }
+    })
+    render(<TerminalSettings />)
+    await waitFor(() => expect(terminalMocks.terminalInstance.write).toHaveBeenCalledWith('startup prompt'))
+    expect(terminalMocks.terminalInstance.write).not.toHaveBeenCalledWith('wrong terminal')
+    expect(screen.getByText('Exited')).toBeInTheDocument()
+    expect(screen.queryByText('Running')).toBeNull()
   })
 
   it('writes matching terminal output events into xterm', async () => {
@@ -518,7 +715,7 @@ describe('TerminalSettings', () => {
     render(<TerminalSettings showPreferences />)
 
     await screen.findByPlaceholderText('Bash Path')
-    fireEvent.click(screen.getByText('folder_open').closest('button')!)
+    fireEvent.click(screen.getByRole('button', { name: 'Browse for a Bash executable' }))
 
     expect(await screen.findByDisplayValue('C:\\Program Files\\Git\\bin\\bash.exe')).toBeInTheDocument()
     expect(open).toHaveBeenCalledWith({

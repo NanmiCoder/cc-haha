@@ -130,6 +130,7 @@ export function* normalizeMessage(message: Message): Generator<SDKMessage> {
           session_id: getSessionId(),
           uuid: _.uuid,
           error: _.error,
+          ...(_.businessErrorCode ? { businessErrorCode: _.businessErrorCode } : {}),
         }
       }
       return
@@ -166,6 +167,7 @@ export function* normalizeMessage(message: Message): Generator<SDKMessage> {
                 tool_use_result: _.mcpMeta
                   ? { content: _.toolUseResult, ..._.mcpMeta }
                   : _.toolUseResult,
+                ...(_.durationMs !== undefined ? { durationMs: _.durationMs } : {}),
               }
               break
           }
@@ -229,6 +231,7 @@ export function* normalizeMessage(message: Message): Generator<SDKMessage> {
           tool_use_result: _.mcpMeta
             ? { content: _.toolUseResult, ..._.mcpMeta }
             : _.toolUseResult,
+          ...(_.durationMs !== undefined ? { durationMs: _.durationMs } : {}),
         }
       }
       return

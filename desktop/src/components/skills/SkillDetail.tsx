@@ -11,8 +11,8 @@ import { Button } from '@/components/ui/Button'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
 import { LoadingState } from '@/components/ui/LoadingState'
 
-export function SkillDetail() {
-  const { selectedSkill, selectedSkillReturnTab, isDetailLoading, clearSelection, fetchSkills } = useSkillStore()
+export function SkillDetail({ embedded = false }: { embedded?: boolean }) {
+  const { selectedSkill, selectedSkillReturnTab, selectedSkillContext, isDetailLoading, clearSelection, fetchSkills } = useSkillStore()
   const t = useTranslation()
   const [confirmUninstall, setConfirmUninstall] = useState(false)
   const [uninstalling, setUninstalling] = useState(false)
@@ -20,10 +20,10 @@ export function SkillDetail() {
   const handleBack = useCallback(() => {
     const returnTab = selectedSkillReturnTab
     clearSelection()
-    if (returnTab === 'plugins') {
+    if (!embedded && returnTab === 'plugins') {
       useUIStore.getState().setPendingSettingsTab('plugins')
     }
-  }, [selectedSkillReturnTab, clearSelection])
+  }, [selectedSkillReturnTab, clearSelection, embedded])
 
   const files = selectedSkill?.files ?? []
 
@@ -92,11 +92,13 @@ export function SkillDetail() {
       })
       setConfirmUninstall(false)
       clearSelection()
-      void fetchSkills()
+      void fetchSkills(selectedSkillContext || undefined)
       // Keep the market list in sync when it has this skill loaded.
       const market = useMarketStore.getState()
-      const detailCache = new Map(market.detailCache)
-      detailCache.delete(marketMeta.id)
+      // ClawHub entries are cached per owner, so drop every copy of this id.
+      const detailCache = new Map(
+        [...market.detailCache].filter(([, cached]) => cached.id !== marketMeta.id),
+      )
       useMarketStore.setState({
         detailCache,
         items: market.items.map((item) =>
@@ -118,10 +120,10 @@ export function SkillDetail() {
   const actions = marketMeta ? (
     <Button
       variant="danger-outline"
-      size="lg"
+      size="base"
       data-testid="local-skill-uninstall-button"
       loading={uninstalling}
-      icon={<Trash2 className="h-4 w-4" strokeWidth={1.5} aria-hidden="true" />}
+      icon={<Trash2 size={14} strokeWidth={1.75} aria-hidden="true" />}
       onClick={() => setConfirmUninstall(true)}
     >
       {uninstalling ? t('market.uninstall.uninstalling') : t('market.uninstall.action')}
@@ -131,6 +133,12 @@ export function SkillDetail() {
   return (
     <>
       <SkillDetailView
+        framed={!embedded}
+        banner={embedded && !marketMeta ? (
+          <p className="mt-4 text-xs leading-5 text-[var(--color-text-tertiary)]">
+            {t('extensions.managedSkillHint')}
+          </p>
+        ) : undefined}
         name={skillMeta.displayName || skillMeta.name}
         version={skillMeta.version}
         sourceLabel={t(`settings.skills.source.${skillMeta.source}`)}

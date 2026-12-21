@@ -4,6 +4,8 @@ import {
   addToTotalCostState,
   addToTotalLinesChanged,
   getCostCounter,
+  getLastTtftDuration,
+  getLiveTtftMetrics,
   getModelUsage,
   getSdkBetas,
   getSessionId,
@@ -13,11 +15,14 @@ import {
   getTotalCacheCreationInputTokens,
   getTotalCacheReadInputTokens,
   getTotalCostUSD,
+  getTotalDecodeDuration,
   getTotalDuration,
   getTotalInputTokens,
   getTotalLinesAdded,
   getTotalLinesRemoved,
   getTotalOutputTokens,
+  getTotalTtftCount,
+  getTotalTtftDuration,
   getTotalToolDuration,
   getTotalWebSearchRequests,
   getUsageForModel,
@@ -38,7 +43,7 @@ import {
   saveCurrentProjectConfig,
 } from './utils/config.js'
 import {
-  getContextWindowForModel,
+  getEffectiveModelContextWindow,
   getModelMaxOutputTokens,
 } from './utils/context.js'
 import { isFastModeEnabled } from './utils/fastMode.js'
@@ -73,6 +78,12 @@ export type SessionUsageSnapshot = {
   costDisplay: string
   hasUnknownModelCost: boolean
   totalAPIDuration: number
+  // Time the model spent emitting tokens, excluding prefill and tool execution. Zero when
+  // no streamed response reported a decode span (non-streaming fallback, aborted turn).
+  totalDecodeDuration: number
+  totalTtftDuration: number
+  totalTtftCount: number
+  lastTtftDuration: number | null
   totalDuration: number
   totalLinesAdded: number
   totalLinesRemoved: number
@@ -100,6 +111,10 @@ type StoredCostState = {
   totalCostUSD: number
   totalAPIDuration: number
   totalAPIDurationWithoutRetries: number
+  totalDecodeDuration: number
+  totalTtftDuration: number
+  totalTtftCount: number
+  lastTtftDuration: number | null
   totalToolDuration: number
   totalLinesAdded: number
   totalLinesRemoved: number
@@ -130,18 +145,43 @@ export function getStoredSessionCosts(
         model,
         {
           ...usage,
-          contextWindow: getContextWindowForModel(model, getSdkBetas()),
+          contextWindow: getEffectiveModelContextWindow(model, getSdkBetas()),
           maxOutputTokens: getModelMaxOutputTokens(model).default,
         },
       ]),
     )
   }
 
+  const totalTtftCount =
+    typeof projectConfig.lastTtftCount === 'number' &&
+    Number.isFinite(projectConfig.lastTtftCount) &&
+    projectConfig.lastTtftCount > 0
+      ? Math.floor(projectConfig.lastTtftCount)
+      : 0
+
   return {
     totalCostUSD: projectConfig.lastCost ?? 0,
     totalAPIDuration: projectConfig.lastAPIDuration ?? 0,
     totalAPIDurationWithoutRetries:
       projectConfig.lastAPIDurationWithoutRetries ?? 0,
+    totalDecodeDuration: projectConfig.lastDecodeDuration ?? 0,
+    // Legacy project configs stored cumulative TTFT without a sample count; drop the
+    // uncounted sum on restore so the next single request never divides history by 1.
+    totalTtftDuration:
+      totalTtftCount > 0 &&
+      typeof projectConfig.lastTtftDuration === 'number' &&
+      Number.isFinite(projectConfig.lastTtftDuration) &&
+      projectConfig.lastTtftDuration >= 0
+        ? projectConfig.lastTtftDuration
+        : 0,
+    totalTtftCount,
+    lastTtftDuration:
+      totalTtftCount > 0 &&
+      typeof projectConfig.lastTtftMs === 'number' &&
+      Number.isFinite(projectConfig.lastTtftMs) &&
+      projectConfig.lastTtftMs >= 0
+        ? projectConfig.lastTtftMs
+        : null,
     totalToolDuration: projectConfig.lastToolDuration ?? 0,
     totalLinesAdded: projectConfig.lastLinesAdded ?? 0,
     totalLinesRemoved: projectConfig.lastLinesRemoved ?? 0,
@@ -174,6 +214,12 @@ export function saveCurrentSessionCosts(fpsMetrics?: FpsMetrics): void {
     lastCost: getTotalCostUSD(),
     lastAPIDuration: getTotalAPIDuration(),
     lastAPIDurationWithoutRetries: getTotalAPIDurationWithoutRetries(),
+    lastDecodeDuration: getTotalDecodeDuration(),
+    lastTtftDuration: getTotalTtftDuration(),
+    lastTtftCount: getTotalTtftCount(),
+    // Explicitly overwrite with undefined when null so a session with no TTFT samples
+    // never inherits a prior session's lastTtftMs via `...current`.
+    lastTtftMs: getLastTtftDuration() ?? undefined,
     lastToolDuration: getTotalToolDuration(),
     lastDuration: getTotalDuration(),
     lastLinesAdded: getTotalLinesAdded(),
@@ -272,11 +318,23 @@ ${modelUsageDisplay}`,
 }
 
 export function getSessionUsageSnapshot(): SessionUsageSnapshot {
+  // Prefer request-only API duration over retry-inclusive duration so 429/529
+  // backoff sleeps do not artificially depress reported tokens/sec. Fall back
+  // to totalAPIDuration when restoring legacy snapshots without that field.
+  const apiDurationWithoutRetries = getTotalAPIDurationWithoutRetries()
+  const ttftMetrics = getLiveTtftMetrics()
   return {
     totalCostUSD: getTotalCostUSD(),
     costDisplay: formatCost(getTotalCostUSD()),
     hasUnknownModelCost: hasUnknownModelCost(),
-    totalAPIDuration: getTotalAPIDuration(),
+    totalAPIDuration:
+      apiDurationWithoutRetries > 0
+        ? apiDurationWithoutRetries
+        : getTotalAPIDuration(),
+    totalDecodeDuration: getTotalDecodeDuration(),
+    totalTtftDuration: ttftMetrics.totalTtftDuration,
+    totalTtftCount: ttftMetrics.totalTtftCount,
+    lastTtftDuration: ttftMetrics.lastTtftDuration,
     totalDuration: getTotalDuration(),
     totalLinesAdded: getTotalLinesAdded(),
     totalLinesRemoved: getTotalLinesRemoved(),
@@ -328,7 +386,7 @@ function addToTotalModelUsage(
   modelUsage.webSearchRequests +=
     usage.server_tool_use?.web_search_requests ?? 0
   modelUsage.costUSD += cost
-  modelUsage.contextWindow = getContextWindowForModel(model, getSdkBetas())
+  modelUsage.contextWindow = getEffectiveModelContextWindow(model, getSdkBetas())
   modelUsage.maxOutputTokens = getModelMaxOutputTokens(model).default
   return modelUsage
 }

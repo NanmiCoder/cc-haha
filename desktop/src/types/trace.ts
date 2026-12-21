@@ -22,11 +22,17 @@ export type TraceCallUsage = {
   cacheCreationInputTokens?: number
 }
 
+export type TraceRequestSemantic = {
+  version: 1
+  request: Record<string, unknown>
+}
+
 export type TraceCallRecord = {
   id: string
   sessionId: string
   source: 'anthropic' | 'proxy'
   querySource?: string
+  agentId?: string
   provider?: TraceProviderInfo
   model?: string
   status?: TraceCallStatus
@@ -40,6 +46,7 @@ export type TraceCallRecord = {
     url: string
     headers: Record<string, string>
     body: TraceBodySnapshot
+    semantic?: TraceRequestSemantic
   }
   response?: {
     status: number
@@ -81,6 +88,22 @@ export type TraceSessionSummary = {
 }
 
 export type TraceSession = {
+  window?: {
+    offset: number
+    limit: number
+    totalCalls: number
+    totalEvents: number
+    hasMore: boolean
+    revisionToken: string
+    state: 'ready' | 'indexing' | 'limited'
+    oversizedRecords: number
+    startByte: number
+    scannedBytes: number
+    fileBytes: number
+    recordLimit: number
+    recordBytesLimit: number
+    nextScanCursor?: string
+  }
   sessionId: string
   messageSignature?: string | null
   session?: {

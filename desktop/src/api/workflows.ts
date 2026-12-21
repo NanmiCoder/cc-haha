@@ -29,7 +29,7 @@ export const workflowsApi = {
 
   /** Finished runs for one session, rebuilt from what the CLI left on disk. */
   sessionRuns(sessionId: string) {
-    return api.get<{ runs: ReconstructedWorkflowRun[] }>(
+    return api.get<{ runs: ReconstructedWorkflowRun[]; truncated?: boolean }>(
       `/api/workflows/session-runs/${encodeURIComponent(sessionId)}`,
     )
   },

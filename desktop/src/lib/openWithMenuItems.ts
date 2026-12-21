@@ -10,9 +10,11 @@ import { getDesktopHost } from './desktopHost'
 import { copyTextToClipboard } from './clipboard'
 import { sessionsApi } from '../api/sessions'
 import type { OpenTarget } from '../stores/openTargetStore'
-import { useBrowserPanelStore } from '../stores/browserPanelStore'
+import { workspaceOpen } from './workspace/openTarget'
 import { useOpenTargetStore } from '../stores/openTargetStore'
-import { useWorkspacePanelStore } from '../stores/workspacePanelStore'
+import { reportOpenFailure } from './systemFileOpen'
+import { getSideChatWorkDir, resolveWorkspaceSessionId } from './sideChatSessions'
+import type { PreviewLinkTarget } from './previewLinkRouter'
 
 type Translate = (key: string, vars?: Record<string, string>) => string
 
@@ -43,17 +45,24 @@ export function openWithMenuDeps(
   ctx: OpenWithContext,
   { sessionId, t, omitCopyPath }: OpenWithMenuOptions,
 ): OpenWithDeps {
+  const workspaceSessionId = resolveWorkspaceSessionId(sessionId)
   return {
-    openInAppBrowser: (url) => useBrowserPanelStore.getState().open(sessionId, url),
+    openInAppBrowser: (url) => { workspaceOpen.browser(workspaceSessionId, url) },
     openSystem: (target) => {
       void getDesktopHost().shell.openPath(target).catch(() => window.open(target, '_blank'))
     },
     openWorkspacePreview: (relPath) => {
-      void useWorkspacePanelStore.getState().openPreview(sessionId, relPath, 'file')
+      workspaceOpen.file(workspaceSessionId, relPath)
     },
     openTarget: (id, absolutePath) => {
       void useOpenTargetStore.getState().openTarget(id, absolutePath)
     },
+    // Read at build time rather than passed down: every caller would otherwise
+    // have to remember to thread it, and the one that forgot would silently show
+    // a different editor than the settings page promises.
+    ...(useOpenTargetStore.getState().editorTargetId
+      ? { preferredEditorTargetId: useOpenTargetStore.getState().editorTargetId ?? undefined }
+      : {}),
     // A URL context has no path and no readable contents, so the copy entries are
     // left out entirely rather than shown disabled.
     ...(ctx.kind === 'file'
@@ -67,7 +76,7 @@ export function openWithMenuDeps(
               }),
           copyFileContent: (path: string) => {
             void (async () => {
-              const result = await sessionsApi.getWorkspaceFile(sessionId, path)
+              const result = await sessionsApi.getWorkspaceFile(workspaceSessionId, path)
               if (result.state !== 'ok' || typeof result.content !== 'string') return
               await copyTextToClipboard(result.content)
             })().catch(() => {})
@@ -92,16 +101,29 @@ export function buildOpenWithMenuItems(
  * resolving the open targets first.
  */
 export async function buildOpenWithMenuItemsForHref(
-  href: string,
+  href: PreviewLinkTarget,
   opts: OpenWithMenuOptions & { workDir?: string },
 ): Promise<OpenWithItem[]> {
+  const workspaceSessionId = resolveWorkspaceSessionId(opts.sessionId)
   const ctx = openWithContextForHref(href, {
-    sessionId: opts.sessionId,
+    sessionId: workspaceSessionId,
     serverBaseUrl: getServerBaseUrl(),
-    workDir: opts.workDir,
+    workDir: opts.workDir ?? getSideChatWorkDir(opts.sessionId),
   })
   if (!ctx) return []
 
-  await useOpenTargetStore.getState().ensureTargets()
-  return buildOpenWithMenuItems(ctx, useOpenTargetStore.getState().targets, opts)
+  if (ctx.kind !== 'file') return buildOpenWithMenuItems(ctx, [], opts)
+
+  let targets: OpenTarget[]
+  try {
+    targets = await useOpenTargetStore.getState().getTargetsForPath(ctx.absolutePath)
+  } catch {
+    // The server refuses a path that is not there, and this used to reject into a
+    // floating promise: the menu simply never opened, with nothing said. A
+    // reference the assistant wrote can outlive the file, so say which one and why
+    // rather than leaving the click looking broken.
+    reportOpenFailure(ctx.absolutePath)
+    return []
+  }
+  return buildOpenWithMenuItems(ctx, targets, opts)
 }

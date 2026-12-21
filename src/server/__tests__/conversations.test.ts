@@ -10,6 +10,7 @@ import * as fs from 'fs/promises'
 import { readFileSync } from 'node:fs'
 import * as path from 'path'
 import * as os from 'os'
+import { withResolvers } from '../../utils/withResolvers.js'
 import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import {
@@ -28,12 +29,14 @@ import {
   REJECT_MESSAGE_WITH_REASON_PREFIX,
 } from '../../constants/messages.js'
 import { SessionService, sessionService } from '../services/sessionService.js'
+import { HISTORY_SEMANTIC_RECORD_BYTES } from '../services/boundedSessionHistory.js'
 import { createRepositoryBranch } from '../services/repositoryLaunchService.js'
 import { ProviderService } from '../services/providerService.js'
 import { SettingsService } from '../services/settingsService.js'
 import { hahaOAuthService } from '../services/hahaOAuthService.js'
 import { resetTerminalShellEnvironmentCacheForTests } from '../../utils/terminalShellEnvironment.js'
 import * as openAIModelCatalog from '../../services/openaiAuth/modelCatalog.js'
+import * as titleService from '../services/titleService.js'
 
 async function rmWithRetry(targetPath: string): Promise<void> {
   const attempts = process.platform === 'win32' ? 5 : 1
@@ -771,6 +774,87 @@ describe('ConversationService', () => {
     expect(svc.getSessionPermissionMode(sessionId)).toBe('default')
   })
 
+  it('resolves setModel only after the CLI acks the set_model control request', async () => {
+    const svc = new ConversationService()
+    const sent: unknown[] = []
+    const sessionId = 'session-set-model'
+    ;(svc as any).sessions.set(sessionId, {
+      proc: null,
+      outputCallbacks: [],
+      workDir: process.cwd(),
+      permissionMode: 'default',
+      sdkToken: 'token',
+      sdkSocket: {
+        send(data: string) {
+          sent.push(JSON.parse(data))
+        },
+      },
+      pendingOutbound: [],
+      stderrLines: [],
+      sdkMessages: [],
+      pendingPermissionRequests: new Map(),
+    })
+
+    const change = svc.setModel(sessionId, 'deepseek-v4-flash')
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    expect(sent).toHaveLength(1)
+    expect(sent[0]).toMatchObject({
+      type: 'control_request',
+      request: {
+        subtype: 'set_model',
+        model: 'deepseek-v4-flash',
+      },
+    })
+
+    const requestId = (sent[0] as { request_id: string }).request_id
+    svc.handleSdkPayload(sessionId, `${JSON.stringify({
+      type: 'control_response',
+      response: {
+        subtype: 'success',
+        request_id: requestId,
+        response: {},
+      },
+    })}\n`)
+
+    await expect(change).resolves.toBe(true)
+  })
+
+  it('rejects setModel when the CLI reports a set_model error', async () => {
+    const svc = new ConversationService()
+    const sent: Array<{ request_id: string }> = []
+    const sessionId = 'session-set-model-rejected'
+    ;(svc as any).sessions.set(sessionId, {
+      proc: null,
+      outputCallbacks: [],
+      workDir: process.cwd(),
+      permissionMode: 'default',
+      sdkToken: 'token',
+      sdkSocket: {
+        send(data: string) {
+          sent.push(JSON.parse(data))
+        },
+      },
+      pendingOutbound: [],
+      stderrLines: [],
+      sdkMessages: [],
+      pendingPermissionRequests: new Map(),
+    })
+
+    const change = svc.setModel(sessionId, 'unknown-model')
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    svc.handleSdkPayload(sessionId, `${JSON.stringify({
+      type: 'control_response',
+      response: {
+        subtype: 'error',
+        request_id: sent[0]!.request_id,
+        error: 'model unavailable',
+      },
+    })}\n`)
+
+    await expect(change).rejects.toThrow('model unavailable')
+  })
+
   it('should not inject a desktop-specific ask override in default permission mode', () => {
     const svc = new ConversationService()
     expect((svc as any).getPermissionArgs('default', false)).toEqual([
@@ -1429,6 +1513,14 @@ describe('ConversationService', () => {
 
       expect(contextEstimate?.model).toBe('MiniMax-M3')
       expect(contextEstimate?.rawMaxTokens).toBe(1_000_000)
+
+      // No transcript append: provider edits alone must invalidate inspection data.
+      await providerService.updateProvider(provider.id, {
+        modelContextWindows: { 'MiniMax-M3': 64_000 },
+      })
+      const changed = await svc.getInspectionTranscriptSnapshot(sessionId)
+      expect(changed?.contextEstimate?.rawMaxTokens).toBe(64_000)
+      expect(changed?.usage?.models[0]?.contextWindow).toBe(64_000)
     } finally {
       if (previousConfigDir === undefined) {
         delete process.env.CLAUDE_CONFIG_DIR
@@ -1827,6 +1919,149 @@ describe('ConversationService', () => {
     }
   })
 
+  describe('transcript estimates for sessions whose recorded provider cannot supply the window (#1547)', () => {
+    async function estimateWindow(options: {
+      responseModel: string
+      runtimeProviderId: string | null
+      providerModels: Record<'main' | 'haiku' | 'sonnet' | 'opus', string>
+      modelContextWindows: Record<string, number>
+      inputTokens: number
+    }) {
+      const previousConfigDir = process.env.CLAUDE_CONFIG_DIR
+      const previousNodeEnv = process.env.NODE_ENV
+      const previousModelContextWindows = process.env.CLAUDE_CODE_MODEL_CONTEXT_WINDOWS
+      const tmpConfigDir = await fs.mkdtemp(path.join(os.tmpdir(), 'claude-transcript-1547-'))
+      const workDir = await fs.mkdtemp(path.join(os.tmpdir(), 'claude-workdir-1547-'))
+      process.env.CLAUDE_CONFIG_DIR = tmpConfigDir
+      process.env.NODE_ENV = 'development'
+      delete process.env.CLAUDE_CODE_MODEL_CONTEXT_WINDOWS
+
+      try {
+        const providerService = new ProviderService()
+        const provider = await providerService.addProvider({
+          presetId: 'custom',
+          name: 'DeepSeek',
+          apiKey: 'provider-key',
+          authStrategy: 'auth_token',
+          baseUrl: 'https://api.deepseek.com/anthropic',
+          apiFormat: 'anthropic',
+          models: options.providerModels,
+          modelContextWindows: options.modelContextWindows,
+        })
+        await providerService.activateProvider(provider.id)
+
+        const svc = new SessionService()
+        const { sessionId, workDir: sessionWorkDir } = await svc.createSession(workDir)
+        await svc.appendSessionMetadata(sessionId, {
+          workDir: sessionWorkDir,
+          runtimeProviderId: options.runtimeProviderId,
+          runtimeModelId: options.responseModel,
+        })
+        const found = await svc.findSessionFile(sessionId)
+        expect(found).not.toBeNull()
+        await fs.appendFile(found!.filePath, JSON.stringify({
+          type: 'assistant',
+          uuid: crypto.randomUUID(),
+          timestamp: '2026-10-13T12:00:00.000Z',
+          cwd: sessionWorkDir,
+          version: '999.0.0-test',
+          message: {
+            role: 'assistant',
+            model: options.responseModel,
+            content: [{ type: 'text', text: 'hello' }],
+            usage: { input_tokens: options.inputTokens, output_tokens: 20 },
+          },
+        }) + '\n')
+
+        return await svc.getTranscriptContextEstimate(sessionId)
+      } finally {
+        if (previousConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR
+        else process.env.CLAUDE_CONFIG_DIR = previousConfigDir
+        if (previousNodeEnv === undefined) delete process.env.NODE_ENV
+        else process.env.NODE_ENV = previousNodeEnv
+        if (previousModelContextWindows === undefined) delete process.env.CLAUDE_CODE_MODEL_CONTEXT_WINDOWS
+        else process.env.CLAUDE_CODE_MODEL_CONTEXT_WINDOWS = previousModelContextWindows
+        await fs.rm(tmpConfigDir, { recursive: true, force: true })
+        await fs.rm(workDir, { recursive: true, force: true })
+      }
+    }
+
+    const deepseekModels = {
+      main: 'deepseek-v4-flash-vision-exp',
+      haiku: 'deepseek-v4-flash',
+      sonnet: 'deepseek-v4-flash-vision-exp',
+      opus: 'deepseek-v4-pro',
+    }
+    const deepseekWindows = {
+      'deepseek-v4-flash-vision-exp': 1_048_576,
+      'deepseek-v4-flash': 1_048_576,
+      'deepseek-v4-pro': 1_048_576,
+    }
+
+    it('uses the active provider when the recorded provider id no longer exists', async () => {
+      const estimate = await estimateWindow({
+        responseModel: 'deepseek-v4-flash-vision-exp',
+        runtimeProviderId: 'deleted-provider-id',
+        providerModels: deepseekModels,
+        modelContextWindows: deepseekWindows,
+        inputTokens: 418_457,
+      })
+
+      expect(estimate?.rawMaxTokens).toBe(1_048_576)
+      // Not clamped to a 200K guess: the real prompt size is preserved.
+      expect(estimate?.totalTokens).toBeGreaterThan(400_000)
+      expect(estimate?.percentage).toBeLessThan(100)
+    })
+
+    it('infers the saved provider window for a non-Claude model recorded without a provider', async () => {
+      const estimate = await estimateWindow({
+        responseModel: 'deepseek-v4-flash-vision-exp',
+        runtimeProviderId: null,
+        providerModels: deepseekModels,
+        modelContextWindows: deepseekWindows,
+        inputTokens: 418_457,
+      })
+
+      expect(estimate?.rawMaxTokens).toBe(1_048_576)
+      expect(estimate?.totalTokens).toBeGreaterThan(400_000)
+    })
+
+    it('keeps the built-in window for a Claude model recorded as Claude Official', async () => {
+      const estimate = await estimateWindow({
+        responseModel: 'claude-sonnet-4-6',
+        runtimeProviderId: null,
+        providerModels: {
+          main: 'claude-sonnet-4-6',
+          haiku: 'claude-sonnet-4-6',
+          sonnet: 'claude-sonnet-4-6',
+          opus: 'claude-sonnet-4-6',
+        },
+        modelContextWindows: { 'claude-sonnet-4-6': 1_000_000 },
+        inputTokens: 1_000,
+      })
+
+      expect(estimate?.rawMaxTokens).toBe(200_000)
+    })
+
+    it('keeps the catalog window for an OpenAI model another provider configures differently', async () => {
+      const estimate = await estimateWindow({
+        responseModel: 'gpt-5.6-terra',
+        runtimeProviderId: null,
+        providerModels: {
+          main: 'gpt-5.6-terra',
+          haiku: 'gpt-5.6-terra',
+          sonnet: 'gpt-5.6-terra',
+          opus: 'gpt-5.6-terra',
+        },
+        modelContextWindows: { 'gpt-5.6-terra': 64_000 },
+        inputTokens: 1_000,
+      })
+
+      expect(estimate?.rawMaxTokens).not.toBe(64_000)
+      expect(estimate?.rawMaxTokens).toBeGreaterThan(200_000)
+    })
+  })
+
   it('should not report transcript context as full for low-trust media usage spikes', async () => {
     const previousConfigDir = process.env.CLAUDE_CONFIG_DIR
     const previousNodeEnv = process.env.NODE_ENV
@@ -1968,29 +2203,6 @@ describe('WebSocket Chat Integration', () => {
     }
   }
 
-  async function withMockInitDelay<T>(
-    delayMs: number | undefined,
-    callback: () => Promise<T>,
-  ): Promise<T> {
-    const previousDelay = process.env.MOCK_SDK_INIT_DELAY_MS
-
-    if (delayMs && delayMs > 0) {
-      process.env.MOCK_SDK_INIT_DELAY_MS = String(delayMs)
-    } else {
-      delete process.env.MOCK_SDK_INIT_DELAY_MS
-    }
-
-    try {
-      return await callback()
-    } finally {
-      if (previousDelay === undefined) {
-        delete process.env.MOCK_SDK_INIT_DELAY_MS
-      } else {
-        process.env.MOCK_SDK_INIT_DELAY_MS = previousDelay
-      }
-    }
-  }
-
   async function withMockStreamDelay<T>(
     delayMs: number | undefined,
     callback: () => Promise<T>,
@@ -2122,7 +2334,7 @@ describe('WebSocket Chat Integration', () => {
     return messages
   }
 
-  async function runTurnUntilComplete(sessionId: string, content: string): Promise<any[]> {
+  async function runTurnUntilComplete(sessionId: string, content: string, onMessage?: (message: any) => void): Promise<any[]> {
     const messages: any[] = []
     const ws = new WebSocket(`${wsUrl}/ws/${sessionId}`)
 
@@ -2135,6 +2347,7 @@ describe('WebSocket Chat Integration', () => {
       ws.onmessage = (e) => {
         const msg = JSON.parse(e.data as string)
         messages.push(msg)
+        onMessage?.(msg)
         if (msg.type === 'connected') {
           ws.send(JSON.stringify({ type: 'user_message', content }))
         }
@@ -2262,6 +2475,57 @@ describe('WebSocket Chat Integration', () => {
     expect(messages.some((m) => m.type === 'status' && m.state === 'idle')).toBe(true)
   })
 
+  it('preserves delayed initial and guide replays without resubmitting user input (#1360)', async () => {
+    const createRes = await fetch(`${baseUrl}/api/sessions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workDir: tmpDir }),
+    })
+    expect(createRes.status).toBe(201)
+    const { sessionId } = await createRes.json() as { sessionId: string }
+    const initial = 'MOCK_GUIDE_REPLAY original request'
+    const guide = 'Keep the answer concise'
+    const messages: any[] = []
+    const ws = new WebSocket(`${wsUrl}/ws/${sessionId}`)
+    let guideSent = false
+    await new Promise<void>((resolve, reject) => {
+      const finish = (error?: Error) => {
+        clearTimeout(timeout)
+        ws.close()
+        error ? reject(error) : resolve()
+      }
+      const timeout = setTimeout(() => finish(new Error('Timed out waiting for delayed guide replay')), 10000)
+      ws.onerror = () => finish(new Error('Guide replay WebSocket failed'))
+      ws.onmessage = (event) => {
+        const message = JSON.parse(event.data as string)
+        messages.push(message)
+        if (message.type === 'connected') ws.send(JSON.stringify({ type: 'user_message', content: initial }))
+        if (message.type === 'thinking' && !guideSent) {
+          guideSent = true
+          ws.send(JSON.stringify({ type: 'user_message', content: guide }))
+        }
+        if (message.type === 'error') finish(new Error(message.message))
+        if (message.type === 'message_complete') finish()
+      }
+    })
+    expect(guideSent).toBe(true)
+    expect(messages.filter(message => message.type === 'user_message_replay').map(message => message.content))
+      .toEqual([initial, guide])
+    expect(messages.findIndex(message => message.type === 'thinking'))
+      .toBeLessThan(messages.findIndex(message => message.type === 'user_message_replay'))
+    const reply = `GUIDE_REPLAY_RECEIVED ${JSON.stringify([initial, guide])}`
+    expect(messages.filter(message => message.type === 'content_delta').map(message => message.text).join(''))
+      .toBe(reply)
+    const transcript = await sessionService.findSessionFile(sessionId)
+    expect(transcript).toBeTruthy()
+    const entries = (await fs.readFile(transcript!.filePath, 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+    const userEntries = entries.filter(entry => entry.type === 'user')
+    expect(userEntries.map(entry => entry.message.content.filter((block: any) => block.type === 'text').map((block: any) => block.text).join(' ')))
+      .toEqual([initial, guide])
+    expect(entries.filter(entry => entry.type === 'assistant').map(entry => entry.message.content[0].text))
+      .toEqual([reply])
+  }, 15000)
+
   it('should send user_message and receive streamed SDK response', async () => {
     const messages: any[] = []
     const ws = new WebSocket(`${wsUrl}/ws/chat-test-3`)
@@ -2383,6 +2647,51 @@ describe('WebSocket Chat Integration', () => {
 
     expect(statusVerbs).toContain('Thinking')
     expect(statusVerbs).not.toContain('Creating worktree')
+  })
+
+  it('launches in place when a current-branch session enters a rebase conflict before its first turn', async () => {
+    const repoDir = await createCleanGitRepo()
+    // Create diverging edits on `upstream` and `main` so `git rebase upstream` stops in a conflict.
+    git(repoDir, 'checkout', '-b', 'upstream')
+    await fs.writeFile(path.join(repoDir, 'README.md'), 'upstream change\n')
+    git(repoDir, 'add', 'README.md')
+    git(repoDir, 'commit', '-m', 'upstream edit')
+    git(repoDir, 'checkout', 'main')
+    await fs.writeFile(path.join(repoDir, 'README.md'), 'local main change\n')
+    git(repoDir, 'add', 'README.md')
+    git(repoDir, 'commit', '-m', 'local edit')
+
+    // Session materialized while on `main` (e.g. opening the docked terminal on a new draft).
+    const { sessionId } = await sessionService.createSession(repoDir, {
+      branch: 'main',
+      worktree: false,
+    })
+
+    // User runs a conflicting rebase in the terminal before sending the first chat message.
+    expect(() => git(repoDir, 'rebase', 'upstream')).toThrow()
+    expect(git(repoDir, 'branch', '--show-current')).toBe('')
+
+    const messages = await runTurn(sessionId, 'Help me resolve this rebase conflict')
+    const types = messages.map((msg) => msg.type)
+    expect(types).not.toContain('error')
+    expect(types).toContain('message_complete')
+    // Must not abort or leave the in-progress rebase state.
+    expect(git(repoDir, 'branch', '--show-current')).toBe('')
+  })
+
+  it('does not revert a checkout switched in a terminal before the first turn of a current-branch session', async () => {
+    const repoDir = await createCleanGitRepo()
+    const { sessionId } = await sessionService.createSession(repoDir, {
+      branch: 'main',
+      worktree: false,
+    })
+
+    git(repoDir, 'switch', 'feature/rail')
+    expect(git(repoDir, 'branch', '--show-current')).toBe('feature/rail\n')
+
+    const messages = await runTurn(sessionId, 'Work on the switched branch')
+    expect(messages.map((msg) => msg.type)).toContain('message_complete')
+    expect(git(repoDir, 'branch', '--show-current')).toBe('feature/rail\n')
   })
 
   it('emits the derived session title before the first response completes', async () => {
@@ -2751,6 +3060,104 @@ describe('WebSocket Chat Integration', () => {
     expect(basicBody.context).toBeUndefined()
   })
 
+  it('keeps inspection status available after an oversized screenshot is recorded', async () => {
+    const workDir = await fs.realpath(await fs.mkdtemp(path.join(tmpDir, 'inspection-')))
+    const created = await fetch(`${baseUrl}/api/sessions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workDir, permissionMode: 'acceptEdits' }),
+    })
+    expect(created.status).toBe(201)
+    const { sessionId } = await created.json() as { sessionId: string }
+    await runTurn(sessionId, 'hello before inspection')
+
+    const transcript = await sessionService.findSessionFile(sessionId)
+    expect(transcript).not.toBeNull()
+    const image = {
+      type: 'image',
+      source: { type: 'base64', media_type: 'image/png', data: 'A'.repeat(HISTORY_SEMANTIC_RECORD_BYTES / 2) },
+    }
+    const screenshot = {
+      type: 'user',
+      uuid: crypto.randomUUID(),
+      message: {
+        role: 'user',
+        content: [{
+          type: 'tool_result',
+          tool_use_id: 'screenshot',
+          content: [image],
+        }],
+      },
+      toolUseResult: [image],
+      version: '9.9.9',
+    }
+    const reply = {
+      type: 'assistant',
+      uuid: crypto.randomUUID(),
+      message: { role: 'assistant', model: 'mock-opus', usage: { input_tokens: 50_000, output_tokens: 10 } },
+    }
+    await fs.appendFile(transcript!.filePath, `${JSON.stringify(screenshot)}\n${JSON.stringify(reply)}\n`)
+
+    const inspectionUrl = `${baseUrl}/api/sessions/${sessionId}/inspection`
+    const readStatus = async () => {
+      const snapshot = spyOn(sessionService, 'getInspectionTranscriptSnapshot')
+      try {
+        const response = await fetch(`${inspectionUrl}?statusOnly=1`)
+        expect(response.status).toBe(200)
+        expect(snapshot).not.toHaveBeenCalled()
+        const body = await response.json()
+        expect(body).not.toHaveProperty('usage')
+        expect(body).not.toHaveProperty('contextEstimate')
+        return body
+      } finally {
+        snapshot.mockRestore()
+      }
+    }
+    const control = spyOn(conversationService, 'requestControl')
+    try {
+      expect(await readStatus()).toMatchObject({
+        active: true,
+        status: { sessionId, workDir, model: 'mock-opus', contextWindow: expect.any(Number), mcpServers: [{ name: 'mock', status: 'connected' }] },
+      })
+      expect(control.mock.calls.map(([, request]) => request.subtype)).toEqual(['mcp_status'])
+    } finally {
+      control.mockRestore()
+    }
+
+    const live = await fetch(`${inspectionUrl}?includeContext=0`)
+    expect(live.status).toBe(200)
+    const liveBody = await live.json()
+    expect(liveBody).toMatchObject({
+      active: true,
+      status: { sessionId, workDir, model: 'mock-opus', mcpServers: [{ name: 'mock', status: 'connected' }] },
+      usage: { source: 'current_process', totalInputTokens: 27_000 },
+    })
+    expect(liveBody.errors).toEqual({})
+
+    const context = await fetch(`${inspectionUrl}?contextOnly=1`)
+    expect(context.status).toBe(200)
+    expect(await context.json()).toMatchObject({ context: { model: 'mock-opus', estimateOnly: true } })
+
+    await conversationService.stopSessionAndWait(sessionId)
+    expect(await readStatus()).toMatchObject({
+      active: false,
+      status: { sessionId, workDir, permissionMode: 'acceptEdits', model: 'mock-opus', version: '9.9.9' },
+    })
+    const stopped = await fetch(inspectionUrl)
+    expect(stopped.status).toBe(200)
+    const stoppedBody = await stopped.json()
+    expect(stoppedBody).toMatchObject({
+      active: false,
+      status: { sessionId, workDir, permissionMode: 'acceptEdits' },
+      errors: {
+        usage: expect.stringContaining('semantic read limit'),
+        context: expect.stringContaining('semantic read limit'),
+      },
+    })
+    expect(stoppedBody).not.toHaveProperty('usage')
+    expect(stoppedBody).not.toHaveProperty('contextEstimate')
+  })
+
   it('should expose context-only inspection without waiting on mcp status', async () => {
     await withMockMcpStatusDelay(2_000, async () => {
       const sessionId = `chat-context-only-${crypto.randomUUID()}`
@@ -2792,7 +3199,7 @@ describe('WebSocket Chat Integration', () => {
   })
 
   it('should return initial context for a prewarmed empty session on the first inspection request', async () => {
-    await withMockInitDelay(500, async () => {
+    await withMockInitMode('on_first_user', async () => {
       const createRes = await fetch(`${baseUrl}/api/sessions`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -2800,7 +3207,27 @@ describe('WebSocket Chat Integration', () => {
       })
       expect(createRes.status).toBe(201)
       const { sessionId } = await createRes.json() as { sessionId: string }
+      const sdkAttached = withResolvers<void>()
+      const inspectionStarted = withResolvers<void>()
+      const originalAttach = conversationService.attachSdkConnection.bind(conversationService)
+      const originalRequestControl = conversationService.requestControl.bind(conversationService)
+      let releaseSdkConnection: (() => void) | undefined
+      const attachSpy = spyOn(conversationService, 'attachSdkConnection').mockImplementation((id, socket) => {
+        if (id !== sessionId) return originalAttach(id, socket)
+        // Hold the real SDK transport until the first inspection is already waiting.
+        releaseSdkConnection = () => { originalAttach(id, socket) }
+        sdkAttached.resolve()
+        return true
+      })
+      const controlSpy = spyOn(conversationService, 'requestControl').mockImplementation((...args) => {
+        const result = originalRequestControl(...args)
+        if (args[0] === sessionId && args[1].subtype === 'get_context_usage') {
+          inspectionStarted.resolve()
+        }
+        return result
+      })
       const ws = new WebSocket(`${wsUrl}/ws/${sessionId}`)
+      const inspectionAbort = new AbortController()
 
       try {
         await new Promise<void>((resolve, reject) => {
@@ -2825,17 +3252,21 @@ describe('WebSocket Chat Integration', () => {
           }
         })
 
-        await waitUntil(
-          () => conversationService.hasSession(sessionId),
-          `prewarmed CLI process for ${sessionId}`,
-        )
+        await sdkAttached.promise
+        expect(conversationService.getSessionInitMessage(sessionId)).toBeNull()
 
         const startedAt = performance.now()
-        const res = await fetch(`${baseUrl}/api/sessions/${sessionId}/inspection?includeContext=1&contextOnly=1`)
+        const inspection = fetch(`${baseUrl}/api/sessions/${sessionId}/inspection?includeContext=1&contextOnly=1`, {
+          signal: inspectionAbort.signal,
+        })
+        await inspectionStarted.promise
+        releaseSdkConnection!()
+        const res = await inspection
         const elapsedMs = performance.now() - startedAt
         expect(res.status).toBe(200)
         const body = await res.json() as any
 
+        expect(conversationService.getSessionInitMessage(sessionId)).toBeNull()
         expect(body.context.model).toBe('mock-opus')
         expect(body.context.totalTokens).toBeGreaterThan(0)
         expect(body.context.percentage).toBe(13)
@@ -2843,6 +3274,9 @@ describe('WebSocket Chat Integration', () => {
         expect(body.errors).toEqual({})
         expect(elapsedMs).toBeLessThan(2_000)
       } finally {
+        inspectionAbort.abort()
+        attachSpy.mockRestore()
+        controlSpy.mockRestore()
         ws.close()
         conversationService.stopSession(sessionId)
       }
@@ -2884,9 +3318,19 @@ describe('WebSocket Chat Integration', () => {
   }, 15_000)
 
   it('should not add a CLI exit error after a reported SDK API error', async () => {
+    const sessionId = `chat-api-error-exit-${crypto.randomUUID()}`
     const messages = await runTurnUntilComplete(
-      `chat-api-error-exit-${crypto.randomUUID()}`,
+      sessionId,
       'trigger api error then exit',
+      (message) => {
+        if (message.type === 'error' && message.code === 'invalid_request') {
+          // Prove the error was reported before asking the fixture to exit.
+          // Transport flushing alone does not settle the async SDK handler.
+          void conversationService.requestControl(sessionId, {
+            subtype: 'mock_exit_after_api_error_ack',
+          }).catch(() => undefined)
+        }
+      },
     )
 
     const errors = messages.filter((m) => m.type === 'error')
@@ -2897,6 +3341,23 @@ describe('WebSocket Chat Integration', () => {
     })
     expect(messages.some((m) => m.type === 'message_complete')).toBe(true)
     expect(messages.at(-1)?.type).toBe('message_complete')
+  }, 15_000)
+
+  it('tells a caller waiting on a control request why the CLI exited', async () => {
+    const sessionId = `chat-control-exit-${crypto.randomUUID()}`
+    let rejection: Promise<string> | undefined
+    await runTurnUntilComplete(sessionId, 'hello', (message) => {
+      if (rejection || message.type === 'connected' || !conversationService.hasSession(sessionId)) return
+      rejection = conversationService.requestControl(sessionId, {
+        subtype: 'mock_exit_with_stderr', code: 3, stderr: 'Error: provider settings are unreadable',
+      }).then(() => 'resolved', (error: Error) => error.message)
+    })
+
+    expect(rejection).toBeDefined()
+    const reason = await rejection!
+    expect(reason).toContain('CLI session exited before the control request completed')
+    expect(reason).toContain('code 3')
+    expect(reason).toContain('Error: provider settings are unreadable')
   }, 15_000)
 
   it('should handle permission_response without error', async () => {
@@ -3374,6 +3835,8 @@ describe('WebSocket Chat Integration', () => {
       scopes: ['user:inference'],
       subscriptionType: 'pro',
     })
+    // Starting the CLI looks the account up through the profile endpoint.
+    hahaOAuthService.setFetchAccountUuidFn(async () => 'account-uuid-from-profile')
     const settingsService = new SettingsService()
     const previousSettings = await settingsService.getUserSettings()
     await settingsService.updateUserSettings({ model: 'opus[1m]' })
@@ -3414,17 +3877,18 @@ describe('WebSocket Chat Integration', () => {
         sessionId,
         options: {
           providerId: null,
-          model: 'claude-sonnet-5',
+          model: 'claude-sonnet-5-5',
         },
       })
       await expect(sessionService.getSessionLaunchInfo(sessionId)).resolves.toMatchObject({
         runtimeProviderId: null,
-        runtimeModelId: 'claude-sonnet-5',
+        runtimeModelId: 'claude-sonnet-5-5',
       })
     } finally {
       conversationService.startSession = originalStartSession
       conversationService.stopSession(sessionId)
       await hahaOAuthService.deleteTokens()
+      hahaOAuthService.setFetchAccountUuidFn()
       await fs.writeFile(
         path.join(tmpDir, 'settings.json'),
         JSON.stringify(previousSettings, null, 2),
@@ -3492,6 +3956,92 @@ describe('WebSocket Chat Integration', () => {
       conversationService.startSession = originalStartSession
       conversationService.stopSession(sessionId)
       await providerService.activateOfficial()
+    }
+  }, 20_000)
+
+  it('should normalize default and persisted GLM 5.3 standard API effort to max', async () => {
+    const providerService = new ProviderService()
+    const settingsService = new SettingsService()
+    const previousSettings = await settingsService.getUserSettings()
+    const provider = await providerService.addProvider({
+      presetId: 'zhipuglm',
+      name: `GLM 5.3 Default ${crypto.randomUUID()}`,
+      apiKey: 'key-glm-default',
+      authStrategy: 'auth_token',
+      baseUrl: 'https://open.bigmodel.cn/api/anthropic',
+      apiFormat: 'anthropic',
+      models: {
+        main: 'glm-5.3[1m]',
+        haiku: 'glm-5.3-flash[1m]',
+        sonnet: 'glm-5.3[1m]',
+        opus: 'glm-5.3[1m]',
+      },
+    })
+    await providerService.activateProvider(provider.id)
+    await settingsService.updateUserSettings({ effort: 'medium' })
+
+    const createRes = await fetch(`${baseUrl}/api/sessions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workDir: process.cwd() }),
+    })
+    expect(createRes.status).toBe(201)
+    const { sessionId } = await createRes.json() as { sessionId: string }
+    const persistedCreateRes = await fetch(`${baseUrl}/api/sessions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workDir: process.cwd() }),
+    })
+    expect(persistedCreateRes.status).toBe(201)
+    const { sessionId: persistedSessionId } = await persistedCreateRes.json() as { sessionId: string }
+    await sessionService.appendSessionMetadata(persistedSessionId, {
+      workDir: process.cwd(),
+      runtimeProviderId: provider.id,
+      runtimeModelId: 'glm-5.3-flash[1m]',
+      effortLevel: 'medium',
+    })
+    const originalStartSession = conversationService.startSession.bind(conversationService)
+    const startCalls: Array<{
+      options?: { model?: string; effort?: string; providerId?: string | null }
+    }> = []
+    conversationService.startSession = (async function patchedStartSession(
+      sid: string,
+      workDir: string,
+      sdkUrl: string,
+      options?: { permissionMode?: string; model?: string; effort?: string; thinking?: 'enabled' | 'adaptive' | 'disabled'; providerId?: string | null },
+    ) {
+      startCalls.push({ options })
+      return originalStartSession(sid, workDir, sdkUrl, options)
+    }) as typeof conversationService.startSession
+
+    try {
+      const messages = await runTurn(sessionId, 'use the GLM default effort')
+      const persistedMessages = await runTurn(
+        persistedSessionId,
+        'resume the old GLM effort selection',
+      )
+
+      expect(messages.some((message) => message.type === 'message_complete')).toBe(true)
+      expect(persistedMessages.some((message) => message.type === 'message_complete')).toBe(true)
+      expect(startCalls).toHaveLength(2)
+      expect(startCalls.map((call) => call.options)).toEqual([
+        expect.objectContaining({ providerId: provider.id, effort: 'max' }),
+        expect.objectContaining({
+          providerId: provider.id,
+          model: 'glm-5.3-flash[1m]',
+          effort: 'max',
+        }),
+      ])
+    } finally {
+      conversationService.startSession = originalStartSession
+      conversationService.stopSession(sessionId)
+      conversationService.stopSession(persistedSessionId)
+      await providerService.activateOfficial()
+      await fs.writeFile(
+        path.join(tmpDir, 'settings.json'),
+        JSON.stringify(previousSettings, null, 2),
+        'utf-8',
+      )
     }
   }, 20_000)
 
@@ -3754,6 +4304,20 @@ describe('WebSocket Chat Integration', () => {
 
     const originalStartSession = conversationService.startSession.bind(conversationService)
     const originalSendMessage = conversationService.sendMessage.bind(conversationService)
+    const originalStopSession = conversationService.stopSession.bind(conversationService)
+    const originalAppendMetadata = sessionService.appendSessionMetadata.bind(sessionService)
+    let firstStartPending = true
+    let stoppedDuringFirstStart = false
+    let markRuntimePersisted!: () => void
+    const runtimePersisted = new Promise<void>((resolve) => { markRuntimePersisted = resolve })
+    conversationService.stopSession = ((sid: string) => {
+      if (sid === sessionId && firstStartPending) stoppedDuringFirstStart = true
+      return originalStopSession(sid)
+    }) as typeof conversationService.stopSession
+    sessionService.appendSessionMetadata = (async (sid, metadata) => {
+      await originalAppendMetadata(sid, metadata)
+      if (sid === sessionId && metadata.runtimeModelId === 'first-turn-sonnet') markRuntimePersisted()
+    }) as typeof sessionService.appendSessionMetadata
     const startCalls: Array<{
       sessionId: string
       options: { permissionMode?: string; model?: string; effort?: string; providerId?: string | null } | undefined
@@ -3776,8 +4340,13 @@ describe('WebSocket Chat Integration', () => {
     ) {
       startCalls.push({ sessionId: sid, options })
       if (startCalls.length === 1) {
+        // Expose a registered process while the public startup promise is
+        // deliberately unresolved. hasSession alone must not admit a restart.
+        await originalStartSession(sid, workDir, sdkUrl, options)
         markFirstStart()
         await firstStartGate
+        firstStartPending = false
+        return
       }
       return originalStartSession(sid, workDir, sdkUrl, options)
     }) as typeof conversationService.startSession
@@ -3805,13 +4374,17 @@ describe('WebSocket Chat Integration', () => {
 
           if (msg.type === 'connected') {
             ws.send(JSON.stringify({ type: 'prewarm_session' }))
-            void firstStartEntered.then(() => {
+            void firstStartEntered.then(async () => {
               ws.send(JSON.stringify({ type: 'user_message', content: 'first turn while runtime changes' }))
               ws.send(JSON.stringify({
                 type: 'set_runtime_config',
                 providerId: provider.id,
                 modelId: 'first-turn-sonnet',
               }))
+              await runtimePersisted
+              // Drain the transition continuation after its controlled metadata
+              // write, without depending on a wall-clock delay or SDK timing.
+              await new Promise<void>((resolve) => setImmediate(resolve))
               releaseFirstStart()
             })
             return
@@ -3835,6 +4408,7 @@ describe('WebSocket Chat Integration', () => {
         }
       })
 
+      expect(stoppedDuringFirstStart).toBe(false)
       expect(startCalls).toHaveLength(2)
       expect(startCalls[0]).toMatchObject({ sessionId })
       expect(startCalls[0]?.options?.providerId).toBeNull()
@@ -3854,6 +4428,9 @@ describe('WebSocket Chat Integration', () => {
       ws.close()
       conversationService.startSession = originalStartSession
       conversationService.sendMessage = originalSendMessage
+      conversationService.stopSession = originalStopSession
+      sessionService.appendSessionMetadata = originalAppendMetadata
+      releaseFirstStart()
       conversationService.stopSession(sessionId)
     }
   }, 20_000)
@@ -4321,6 +4898,15 @@ describe('WebSocket Chat Integration', () => {
       const { sessionId } = await createRes.json() as { sessionId: string }
 
       const originalStartSession = conversationService.startSession.bind(conversationService)
+      let terminalSdkResultReceived = false
+      let restartedBeforeTerminalResult = false
+      const originalHandleSdkPayload = conversationService.handleSdkPayload.bind(conversationService)
+      const sdkPayloadSpy = spyOn(conversationService, 'handleSdkPayload').mockImplementation((sid, payload, options) => {
+        if (sid === sessionId && payload.split('\n').some((line) => {
+          try { return JSON.parse(line).type === 'result' } catch { return false }
+        })) terminalSdkResultReceived = true
+        originalHandleSdkPayload(sid, payload, options)
+      })
       const startCalls: Array<{
         sessionId: string
         options: { permissionMode?: string; model?: string; effort?: string; providerId?: string | null } | undefined
@@ -4332,6 +4918,7 @@ describe('WebSocket Chat Integration', () => {
         sdkUrl: string,
         options?: { permissionMode?: string; model?: string; effort?: string; thinking?: 'enabled' | 'adaptive' | 'disabled'; providerId?: string | null },
       ) {
+        if (startCalls.length > 0 && !terminalSdkResultReceived) restartedBeforeTerminalResult = true
         startCalls.push({ sessionId: sid, options })
         return originalStartSession(sid, workDir, sdkUrl, options)
       }) as typeof conversationService.startSession
@@ -4396,7 +4983,8 @@ describe('WebSocket Chat Integration', () => {
 
             if (msg.type === 'message_complete' && switchTriggered && !turnComplete) {
               turnComplete = true
-              expect(startCalls).toHaveLength(1)
+              // The server may already have restarted by the time this queued
+              // client event arrives; ordering is checked at SDK receipt above.
               return
             }
 
@@ -4413,6 +5001,7 @@ describe('WebSocket Chat Integration', () => {
           }
         })
 
+        expect(restartedBeforeTerminalResult).toBe(false)
         expect(startCalls).toHaveLength(2)
         expect(startCalls[0]).toMatchObject({
           sessionId,
@@ -4430,6 +5019,7 @@ describe('WebSocket Chat Integration', () => {
         })
       } finally {
         ws.close()
+        sdkPayloadSpy.mockRestore()
         conversationService.startSession = originalStartSession
         conversationService.stopSession(sessionId)
       }
@@ -4475,6 +5065,15 @@ describe('WebSocket Chat Integration', () => {
       const { sessionId } = await createRes.json() as { sessionId: string }
 
       const originalStartSession = conversationService.startSession.bind(conversationService)
+      let terminalSdkResultReceived = false
+      let restartedBeforeTerminalResult = false
+      const originalHandleSdkPayload = conversationService.handleSdkPayload.bind(conversationService)
+      const sdkPayloadSpy = spyOn(conversationService, 'handleSdkPayload').mockImplementation((sid, payload, options) => {
+        if (sid === sessionId && payload.split('\n').some((line) => {
+          try { return JSON.parse(line).type === 'result' } catch { return false }
+        })) terminalSdkResultReceived = true
+        originalHandleSdkPayload(sid, payload, options)
+      })
       const startCalls: Array<{
         sessionId: string
         options: { permissionMode?: string; model?: string; effort?: string; providerId?: string | null } | undefined
@@ -4486,6 +5085,7 @@ describe('WebSocket Chat Integration', () => {
         sdkUrl: string,
         options?: { permissionMode?: string; model?: string; effort?: string; thinking?: 'enabled' | 'adaptive' | 'disabled'; providerId?: string | null },
       ) {
+        if (startCalls.length > 0 && !terminalSdkResultReceived) restartedBeforeTerminalResult = true
         startCalls.push({ sessionId: sid, options })
         if (startCalls.length > 1) {
           throw new Error('deferred restart failed')
@@ -4534,7 +5134,8 @@ describe('WebSocket Chat Integration', () => {
 
             if (msg.type === 'message_complete' && switchTriggered && !turnComplete) {
               turnComplete = true
-              expect(startCalls).toHaveLength(1)
+              // The server may already have restarted by the time this queued
+              // client event arrives; ordering is checked at SDK receipt above.
               return
             }
 
@@ -4567,6 +5168,7 @@ describe('WebSocket Chat Integration', () => {
         expect(switchTriggered).toBe(true)
         expect(turnComplete).toBe(true)
         expect(restartError).toBe(true)
+        expect(restartedBeforeTerminalResult).toBe(false)
         expect(startCalls).toHaveLength(2)
         expect(startCalls[1]).toMatchObject({
           sessionId,
@@ -4577,14 +5179,17 @@ describe('WebSocket Chat Integration', () => {
         })
       } finally {
         ws.close()
+        sdkPayloadSpy.mockRestore()
         conversationService.startSession = originalStartSession
         conversationService.stopSession(sessionId)
       }
     })
   }, 20_000)
 
-  it('should defer bypass permission changes until the active turn completes without restarting', async () => {
-    await withMockStreamDelay(350, async () => {
+  it('should apply a permission change to the running CLI during an active turn', async () => {
+    // The switch must land while the turn is still streaming. 350ms left too
+    // little headroom on a busy CI runner, where the turn could finish first.
+    await withMockStreamDelay(1_500, async () => {
       await fetch(`${baseUrl}/api/permissions/mode`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
@@ -4616,15 +5221,14 @@ describe('WebSocket Chat Integration', () => {
       }) as typeof conversationService.startSession
 
       const ws = new WebSocket(`${wsUrl}/ws/${sessionId}`)
+      const events: string[] = []
       let switchTriggered = false
-      let turnComplete = false
-      let modeConfirmed = false
-      let deferredInspectionChecked = false
+      let midTurnInspectionMode: string | undefined
       try {
         await new Promise<void>((resolve, reject) => {
           const timeout = setTimeout(() => {
             ws.close()
-            reject(new Error(`Timed out waiting for active-turn permission switch for session ${sessionId}`))
+            reject(new Error(`Timed out waiting for active-turn permission switch for session ${sessionId}: ${events.join(',')}`))
           }, 10_000)
 
           ws.onmessage = async (event) => {
@@ -4649,46 +5253,28 @@ describe('WebSocket Chat Integration', () => {
               !switchTriggered
             ) {
               switchTriggered = true
+              events.push('switch_sent')
               ws.send(JSON.stringify({
                 type: 'set_permission_mode',
                 mode: 'bypassPermissions',
               }))
-              await new Promise((resolve) => setTimeout(resolve, 25))
-              const inspectionRes = await fetch(`${baseUrl}/api/sessions/${sessionId}/inspection?includeContext=0`)
-              if (!inspectionRes.ok) {
-                clearTimeout(timeout)
-                ws.close()
-                reject(new Error(`Inspection failed while permission switch was deferred: ${inspectionRes.status}`))
-                return
-              }
-              const inspectionBody = await inspectionRes.json() as { status?: { permissionMode?: string } }
-              deferredInspectionChecked = true
-              if (inspectionBody.status?.permissionMode !== 'default') {
-                clearTimeout(timeout)
-                ws.close()
-                reject(new Error(`Deferred permission switch was exposed before restart: ${inspectionBody.status?.permissionMode}`))
-                return
-              }
               return
             }
 
             if (msg.type === 'permission_mode_changed' && msg.mode === 'bypassPermissions') {
-              modeConfirmed = true
-              if (turnComplete) {
-                clearTimeout(timeout)
-                resolve()
+              events.push('mode_changed')
+              if (!events.includes('message_complete')) {
+                const inspectionRes = await fetch(`${baseUrl}/api/sessions/${sessionId}/inspection?includeContext=0`)
+                const inspectionBody = await inspectionRes.json() as { status?: { permissionMode?: string } }
+                midTurnInspectionMode = inspectionBody.status?.permissionMode
               }
               return
             }
 
-            if (msg.type === 'message_complete' && switchTriggered && !turnComplete) {
-              turnComplete = true
-              expect(startCalls).toHaveLength(1)
-              if (modeConfirmed) {
-                clearTimeout(timeout)
-                resolve()
-              }
-              return
+            if (msg.type === 'message_complete' && switchTriggered) {
+              events.push('message_complete')
+              clearTimeout(timeout)
+              resolve()
             }
           }
 
@@ -4698,10 +5284,10 @@ describe('WebSocket Chat Integration', () => {
           }
         })
 
-        expect(switchTriggered).toBe(true)
-        expect(turnComplete).toBe(true)
-        expect(modeConfirmed).toBe(true)
-        expect(deferredInspectionChecked).toBe(true)
+        // The running CLI confirmed the switch before the turn ended, so tool
+        // calls later in the same turn are checked under the new mode.
+        expect(events).toEqual(['switch_sent', 'mode_changed', 'message_complete'])
+        expect(midTurnInspectionMode).toBe('bypassPermissions')
         expect(startCalls).toHaveLength(1)
         expect(startCalls[0]).toMatchObject({
           sessionId,
@@ -4720,6 +5306,161 @@ describe('WebSocket Chat Integration', () => {
           body: JSON.stringify({ mode: 'default' }),
         })
       }
+    })
+  }, 20_000)
+
+  it('should defer a legacy bypass restart until the active turn completes', async () => {
+    await withMockPermissionModeBehavior('unavailable', async () => {
+      await withMockStreamDelay(1_500, async () => {
+        const createRes = await fetch(`${baseUrl}/api/sessions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ workDir: process.cwd(), permissionMode: 'default' }),
+        })
+        expect(createRes.status).toBe(201)
+        const { sessionId } = await createRes.json() as { sessionId: string }
+
+        const originalStartSession = conversationService.startSession.bind(conversationService)
+        const startModes: Array<string | undefined> = []
+        conversationService.startSession = (async function patchedStartSession(
+          sid: string,
+          workDir: string,
+          sdkUrl: string,
+          options?: { permissionMode?: string; model?: string; effort?: string; thinking?: 'enabled' | 'adaptive' | 'disabled'; providerId?: string | null },
+        ) {
+          startModes.push(options?.permissionMode)
+          return originalStartSession(sid, workDir, sdkUrl, options)
+        }) as typeof conversationService.startSession
+
+        const ws = new WebSocket(`${wsUrl}/ws/${sessionId}`)
+        const messages: any[] = []
+        let switchTriggered = false
+        let midTurnStartModes: Array<string | undefined> | undefined
+        try {
+          await new Promise<void>((resolve, reject) => {
+            const timeout = setTimeout(() => reject(new Error(`Timed out waiting for legacy turn ${sessionId}`)), 10_000)
+            ws.onmessage = (event) => {
+              const msg = JSON.parse(event.data as string)
+              messages.push(msg)
+              if (msg.type === 'connected') {
+                ws.send(JSON.stringify({ type: 'user_message', content: 'legacy active turn permission switch' }))
+                return
+              }
+              if (
+                msg.type === 'content_delta' &&
+                typeof msg.text === 'string' &&
+                msg.text.includes('legacy active turn permission switch') &&
+                !switchTriggered
+              ) {
+                switchTriggered = true
+                ws.send(JSON.stringify({ type: 'set_permission_mode', mode: 'bypassPermissions' }))
+                // The mock holds the turn open for 1.5s after this delta; an
+                // immediate restart would have started a second CLI by now.
+                setTimeout(() => {
+                  if (!messages.some((m) => m.type === 'message_complete')) midTurnStartModes = [...startModes]
+                }, 400)
+                return
+              }
+              if (msg.type === 'message_complete' && switchTriggered) {
+                clearTimeout(timeout)
+                resolve()
+              }
+            }
+            ws.onerror = () => {
+              clearTimeout(timeout)
+              reject(new Error(`WebSocket error for legacy turn ${sessionId}`))
+            }
+          })
+          await waitUntil(
+            () => messages.some((msg) =>
+              msg.type === 'permission_mode_changed' && msg.mode === 'bypassPermissions'
+            ),
+            `legacy bypass restart after the turn ${sessionId}`,
+          )
+
+          // Restarting mid-turn would have ended the turn the user was watching.
+          expect(midTurnStartModes).toEqual(['default'])
+          expect(startModes).toEqual(['default', 'bypassPermissions'])
+          expect(messages.some((msg) => msg.type === 'error')).toBe(false)
+          expect(conversationService.getSessionPermissionMode(sessionId)).toBe('bypassPermissions')
+        } finally {
+          ws.close()
+          conversationService.startSession = originalStartSession
+          conversationService.stopSession(sessionId)
+        }
+      })
+    })
+  }, 20_000)
+
+  it('should drop a deferred legacy bypass restart when the user switches back mid-turn', async () => {
+    await withMockPermissionModeBehavior('unavailable', async () => {
+      await withMockStreamDelay(1_500, async () => {
+        const createRes = await fetch(`${baseUrl}/api/sessions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ workDir: process.cwd(), permissionMode: 'default' }),
+        })
+        expect(createRes.status).toBe(201)
+        const { sessionId } = await createRes.json() as { sessionId: string }
+
+        const originalStartSession = conversationService.startSession.bind(conversationService)
+        const startModes: Array<string | undefined> = []
+        conversationService.startSession = (async function patchedStartSession(
+          sid: string,
+          workDir: string,
+          sdkUrl: string,
+          options?: { permissionMode?: string; model?: string; effort?: string; thinking?: 'enabled' | 'adaptive' | 'disabled'; providerId?: string | null },
+        ) {
+          startModes.push(options?.permissionMode)
+          return originalStartSession(sid, workDir, sdkUrl, options)
+        }) as typeof conversationService.startSession
+
+        const ws = new WebSocket(`${wsUrl}/ws/${sessionId}`)
+        const messages: any[] = []
+        let switchTriggered = false
+        try {
+          await new Promise<void>((resolve, reject) => {
+            const timeout = setTimeout(() => reject(new Error(`Timed out waiting for legacy turn ${sessionId}`)), 10_000)
+            ws.onmessage = (event) => {
+              const msg = JSON.parse(event.data as string)
+              messages.push(msg)
+              if (msg.type === 'connected') {
+                ws.send(JSON.stringify({ type: 'user_message', content: 'legacy switch back mid-turn' }))
+                return
+              }
+              if (
+                msg.type === 'content_delta' &&
+                typeof msg.text === 'string' &&
+                msg.text.includes('legacy switch back mid-turn') &&
+                !switchTriggered
+              ) {
+                switchTriggered = true
+                ws.send(JSON.stringify({ type: 'set_permission_mode', mode: 'bypassPermissions' }))
+                ws.send(JSON.stringify({ type: 'set_permission_mode', mode: 'default' }))
+                return
+              }
+              if (msg.type === 'message_complete' && switchTriggered) {
+                clearTimeout(timeout)
+                resolve()
+              }
+            }
+            ws.onerror = () => {
+              clearTimeout(timeout)
+              reject(new Error(`WebSocket error for legacy turn ${sessionId}`))
+            }
+          })
+          // Give a stale deferred restart the chance to run after the turn.
+          await new Promise((resolve) => setTimeout(resolve, 500))
+
+          expect(startModes).toEqual(['default'])
+          expect(messages.some((msg) => msg.type === 'permission_mode_changed' && msg.mode === 'bypassPermissions')).toBe(false)
+          expect(conversationService.getSessionPermissionMode(sessionId)).toBe('default')
+        } finally {
+          ws.close()
+          conversationService.startSession = originalStartSession
+          conversationService.stopSession(sessionId)
+        }
+      })
     })
   }, 20_000)
 
@@ -4997,6 +5738,96 @@ describe('WebSocket Chat Integration', () => {
       })
     }
   }, 20_000)
+
+  for (const stopDuringTitle of [false, true]) {
+    it(`should ${stopDuringTitle ? 'cancel startup' : 'finish the first turn'} after a pending placeholder title save`, async () => {
+      const createRes = await fetch(`${baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ workDir: process.cwd(), permissionMode: 'acceptEdits' }),
+      })
+      expect(createRes.status).toBe(201)
+      const { sessionId } = await createRes.json() as { sessionId: string }
+      const titleStarted = withResolvers<void>()
+      const releaseTitle = withResolvers<void>()
+      const titleFinished = withResolvers<void>()
+      let titlePending = false
+      let startupReadDuringTitle = false
+      let startupReads = 0
+      const originalSaveTitle = titleService.saveAiTitle
+      const originalWorkDir = sessionService.getSessionWorkDir.bind(sessionService)
+      const titleSpy = spyOn(titleService, 'saveAiTitle').mockImplementation(async (...args) => {
+        if (args[0] !== sessionId) return originalSaveTitle(...args)
+        titlePending = true
+        titleStarted.resolve()
+        try {
+          await releaseTitle.promise
+          return await originalSaveTitle(...args)
+        } finally {
+          titlePending = false
+          titleFinished.resolve()
+        }
+      })
+      const workDirSpy = spyOn(sessionService, 'getSessionWorkDir').mockImplementation(async (sid) => {
+        if (sid === sessionId) {
+          startupReads++
+          startupReadDuringTitle ||= titlePending
+        }
+        return originalWorkDir(sid)
+      })
+      const ws = new WebSocket(`${wsUrl}/ws/${sessionId}`)
+      const messages: any[] = []
+      const connected = withResolvers<void>()
+      ws.onmessage = (event) => {
+        const message = JSON.parse(event.data as string)
+        messages.push(message)
+        if (message.type === 'connected') connected.resolve()
+      }
+      try {
+        await connected.promise
+        ws.send(JSON.stringify({ type: 'user_message', content: 'first turn after permission switch' }))
+        await titleStarted.promise
+        if (stopDuringTitle) {
+          ws.send(JSON.stringify({ type: 'stop_generation' }))
+          await waitUntil(() => messages.some(message => message.type === 'status' && message.state === 'idle'), 'stop while saving placeholder title')
+        }
+        releaseTitle.resolve()
+        await titleFinished.promise
+        if (!stopDuringTitle) {
+          await waitUntil(() => messages.some(message => message.type === 'message_complete'), 'first turn after placeholder title save')
+          expect(conversationService.getSessionPermissionMode(sessionId)).toBe('acceptEdits')
+          expect(startupReads).toBeGreaterThan(0)
+        } else {
+          // Let the handler resume from the completed save before observing it.
+          await new Promise<void>(resolve => setImmediate(resolve))
+          expect(startupReads).toBe(0)
+          expect(conversationService.hasSession(sessionId)).toBe(false)
+        }
+        expect(startupReadDuringTitle).toBe(false)
+        expect(messages.filter(message => message.type === 'error')).toEqual([])
+      } finally {
+        releaseTitle.resolve()
+        ws.close()
+        titleSpy.mockRestore()
+        workDirSpy.mockRestore()
+        conversationService.stopSession(sessionId)
+      }
+    }, 20_000)
+  }
+
+  it('should finish the first turn when saving the placeholder title fails', async () => {
+    const sessionId = `title-save-failure-${crypto.randomUUID()}`
+    const titleSpy = spyOn(titleService, 'saveAiTitle').mockRejectedValue(new Error('fixture title write failed'))
+    try {
+      const messages = await runTurnUntilComplete(sessionId, 'continue despite a title write failure')
+      expect(titleSpy).toHaveBeenCalled()
+      expect(messages.some(message => message.type === 'message_complete')).toBe(true)
+      expect(messages.filter(message => message.type === 'error')).toEqual([])
+    } finally {
+      titleSpy.mockRestore()
+      conversationService.stopSession(sessionId)
+    }
+  })
 
   it('should switch from bypass permissions back to default without restarting', async () => {
     const createRes = await fetch(`${baseUrl}/api/sessions`, {
@@ -5392,14 +6223,23 @@ describe('WebSocket Chat Integration', () => {
     }
   }, 20_000)
 
-  it('should ignore stale persisted runtime provider ids when resuming old sessions', async () => {
+  it.each([[undefined, true], ['high', true], [undefined, false], ['high', false]] as const)(
+    'should recover a deleted runtime provider with saved effort %s (replayed %s) and acknowledge the effective runtime',
+    async (savedEffort, replaySelection) => {
     const providerService = new ProviderService()
+    const expectedModelId = savedEffort ? 'current-main[1m]' : 'current-main'
+    const settingsService = new SettingsService()
+    const previousSettings = await settingsService.getUserSettings()
+    const previousManagedSettings = await providerService.getManagedSettings()
+    await settingsService.updateUserSettings({ effort: 'medium' })
+    await providerService.updateManagedSettings({ model: undefined, modelContext: undefined })
     const activeProvider = await providerService.addProvider({
       presetId: 'custom',
       name: 'Current Valid Provider',
       apiKey: 'key-current-valid',
       baseUrl: 'http://127.0.0.1:1/anthropic',
       apiFormat: 'anthropic',
+      ...(savedEffort ? { model1mSupport: { main: true, haiku: false, sonnet: false, opus: false } } : {}),
       models: {
         main: 'current-main',
         haiku: 'current-haiku',
@@ -5418,6 +6258,12 @@ describe('WebSocket Chat Integration', () => {
     const { sessionId } = await createRes.json() as { sessionId: string }
 
     const staleProviderId = crypto.randomUUID()
+    await sessionService.appendSessionMetadata(sessionId, {
+      workDir: process.cwd(),
+      runtimeProviderId: staleProviderId,
+      runtimeModelId: 'stale-model',
+      ...(savedEffort ? { effortLevel: savedEffort } : {}),
+    })
     const originalStartSession = conversationService.startSession.bind(conversationService)
     const startCalls: Array<{
       sessionId: string
@@ -5448,11 +6294,15 @@ describe('WebSocket Chat Integration', () => {
           messages.push(msg)
 
           if (msg.type === 'connected') {
-            ws.send(JSON.stringify({
-              type: 'set_runtime_config',
-              providerId: staleProviderId,
-              modelId: 'stale-model',
-            }))
+            if (replaySelection) {
+              // A reconnect can replay the same saved selection more than once.
+              for (let replay = 0; replay < 2; replay++) ws.send(JSON.stringify({
+                type: 'set_runtime_config',
+                providerId: staleProviderId,
+                modelId: 'stale-model',
+                ...(savedEffort ? { effortLevel: savedEffort } : {}),
+              }))
+            }
             ws.send(JSON.stringify({ type: 'user_message', content: 'resume old session' }))
             return
           }
@@ -5482,15 +6332,82 @@ describe('WebSocket Chat Integration', () => {
         sessionId,
         options: {
           providerId: activeProvider.id,
+          model: expectedModelId,
+          effort: 'medium',
         },
       })
-      expect(startCalls[0]?.options?.model).not.toBe('stale-model')
+      if (replaySelection) expect(messages.filter((message) => message.type === 'runtime_config_applied')).toHaveLength(2)
+      if (replaySelection) expect(messages.find((message) => message.type === 'runtime_config_applied')).toMatchObject({
+        requestedConfig: {
+          providerId: staleProviderId,
+          modelId: 'stale-model',
+          ...(savedEffort ? { effortLevel: savedEffort } : {}),
+        },
+        providerId: activeProvider.id,
+        modelId: expectedModelId,
+        effortLevel: 'medium',
+      })
+      const launchInfo = await sessionService.getSessionLaunchInfo(sessionId)
+      expect(launchInfo).toMatchObject({
+        runtimeProviderId: activeProvider.id,
+        runtimeModelId: expectedModelId,
+        effortLevel: 'medium',
+      })
       expect(messages.some((msg) => msg.type === 'message_complete')).toBe(true)
     } finally {
       ws.close()
       conversationService.startSession = originalStartSession
       conversationService.stopSession(sessionId)
       await providerService.activateOfficial()
+      await providerService.deleteProvider(activeProvider.id)
+      await fs.writeFile(path.join(tmpDir, 'settings.json'), JSON.stringify(previousSettings), 'utf-8')
+      await providerService.updateManagedSettings({ model: undefined, modelContext: undefined, ...previousManagedSettings })
+    }
+  }, 20_000)
+
+  it('should normalize saved ChatGPT effort when the restored model no longer supports it', async () => {
+    const createRes = await fetch(`${baseUrl}/api/sessions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workDir: process.cwd() }),
+    })
+    expect(createRes.status).toBe(201)
+    const { sessionId } = await createRes.json() as { sessionId: string }
+    await sessionService.appendSessionMetadata(sessionId, {
+      workDir: process.cwd(),
+      runtimeProviderId: 'openai-official',
+      runtimeModelId: 'gpt-5.5',
+      effortLevel: 'max',
+    })
+    const originalStartSession = conversationService.startSession.bind(conversationService)
+    const startCalls: Array<{ options?: { model?: string; effort?: string; providerId?: string | null } }> = []
+    conversationService.startSession = (async function patchedStartSession(
+      sid: string,
+      workDir: string,
+      sdkUrl: string,
+      options?: { permissionMode?: string; model?: string; effort?: string; thinking?: 'enabled' | 'adaptive' | 'disabled'; providerId?: string | null },
+    ) {
+      startCalls.push({ options })
+      return originalStartSession(sid, workDir, sdkUrl, options)
+    }) as typeof conversationService.startSession
+
+    try {
+      const messages = await runTurn(sessionId, 'resume the saved ChatGPT runtime')
+      expect(messages.some((message) => message.type === 'message_complete')).toBe(true)
+      expect(startCalls).toHaveLength(1)
+      expect(startCalls[0]?.options).toMatchObject({
+        providerId: 'openai-official',
+        model: 'gpt-5.5',
+        effort: 'medium',
+      })
+      expect(await sessionService.getSessionLaunchInfo(sessionId)).toMatchObject({
+        runtimeProviderId: 'openai-official',
+        runtimeModelId: 'gpt-5.5',
+        effortLevel: 'medium',
+      })
+    } finally {
+      conversationService.startSession = originalStartSession
+      conversationService.stopSession(sessionId)
     }
   }, 20_000)
 
@@ -5530,8 +6447,8 @@ describe('WebSocket Chat Integration', () => {
         sessionId,
         options: {
           providerId: 'openai-official',
-          model: 'gpt-5.6-sol',
-          effort: 'low',
+          model: 'gpt-6-sol',
+          effort: 'medium',
         },
       })
       expect(startCalls[0]?.options?.thinking).toBeUndefined()
@@ -5759,7 +6676,7 @@ describe('WebSocket Chat Integration', () => {
     }
   }, 20_000)
 
-  it('should reject a reasoning effort that the selected ChatGPT model does not support', async () => {
+  it.each(['max', 'not-an-effort'])('should reject an explicitly requested ChatGPT effort %s that the selected model does not support', async (effortLevel) => {
     const sessionId = `chat-openai-invalid-effort-${crypto.randomUUID()}`
     await new Promise<void>((resolve, reject) => {
       const ws = new WebSocket(`${wsUrl}/ws/${sessionId}`)
@@ -5775,7 +6692,7 @@ describe('WebSocket Chat Integration', () => {
             type: 'set_runtime_config',
             providerId: 'openai-official',
             modelId: 'gpt-5.5',
-            effortLevel: 'max',
+            effortLevel,
           }))
         } else if (message.type === 'error') {
           clearTimeout(timeout)
@@ -5786,6 +6703,124 @@ describe('WebSocket Chat Integration', () => {
       }
       ws.onerror = () => reject(new Error('WebSocket failed for invalid OpenAI effort'))
     })
+  }, 10_000)
+
+  it.each([
+    { providerId: null, modelId: '', effortLevel: 'high' },
+    { providerId: null, modelId: 'mock-next', effortLevel: 'invalid' },
+    { providerId: 'openai-official', modelId: 'gpt-5.5', effortLevel: 'max' },
+  ])('does not send queued or subsequent user messages to the old runtime after rejected selection %j', async (invalidSelection) => {
+    const createRes = await fetch(`${baseUrl}/api/sessions`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workDir: process.cwd() }),
+    })
+    const { sessionId } = await createRes.json() as { sessionId: string }
+    let ws = new WebSocket(`${wsUrl}/ws/${sessionId}`)
+    const messages: any[] = []
+    ws.onmessage = event => messages.push(JSON.parse(String(event.data)))
+    const originalSendMessage = conversationService.sendMessage.bind(conversationService)
+    const sentContents: string[] = []
+    conversationService.sendMessage = (function (sid, content, attachments, options) {
+      if (sid === sessionId) sentContents.push(content)
+      return originalSendMessage(sid, content, attachments, options)
+    }) as typeof conversationService.sendMessage
+    const hasTurnOutcome = (since: number) => messages.slice(since).some(message =>
+      message.type === 'message_complete' || message.code === 'USER_TURN_FAILED')
+
+    try {
+      await waitUntil(() => messages.some(message => message.type === 'connected'), 'runtime rejection connection')
+      ws.send(JSON.stringify({ type: 'set_runtime_config', providerId: null, modelId: 'mock-old', effortLevel: 'high' }))
+      await waitUntil(() => messages.some(message => message.type === 'runtime_config_applied'), 'original runtime accepted')
+      ws.send(JSON.stringify({ type: 'user_message', content: 'warm original runtime' }))
+      await waitUntil(() => messages.some(message => message.type === 'message_complete'), 'original runtime completed')
+
+      for (const [index, content] of ['queued after invalid selection', 'retry while selection remains invalid'].entries()) {
+        const since = messages.length
+        if (index === 0) ws.send(JSON.stringify({ type: 'set_runtime_config', ...invalidSelection }))
+        ws.send(JSON.stringify({ type: 'user_message', content }))
+        await waitUntil(() => hasTurnOutcome(since), 'rejected runtime user turn settled')
+        expect(sentContents).toEqual(['warm original runtime'])
+        expect(messages.slice(since)).toContainEqual(expect.objectContaining({ type: 'error', code: 'USER_TURN_FAILED' }))
+        expect(messages.slice(since)).toContainEqual({ type: 'status', state: 'idle' })
+        expect(conversationService.hasSession(sessionId)).toBe(true)
+      }
+
+      ws.send(JSON.stringify({ type: 'set_runtime_config', providerId: null, modelId: 'mock-new', effortLevel: 'medium' }))
+      await waitUntil(() => messages.some(message => message.type === 'runtime_config_applied' && message.modelId === 'mock-new'), 'corrected runtime applied')
+      const since = messages.length
+      ws.send(JSON.stringify({ type: 'user_message', content: 'send with corrected runtime' }))
+      await waitUntil(() => hasTurnOutcome(since), 'corrected runtime user turn settled')
+      expect(messages.slice(since).some(message => message.type === 'message_complete')).toBe(true)
+      expect(sentContents).toEqual(['warm original runtime', 'send with corrected runtime'])
+      expect(await sessionService.getSessionLaunchInfo(sessionId)).toMatchObject({ runtimeModelId: 'mock-new', effortLevel: 'medium' })
+      const rejectedSince = messages.length
+      ws.send(JSON.stringify({ type: 'set_runtime_config', ...invalidSelection }))
+      await waitUntil(() => messages.slice(rejectedSince).some(message => message.code === 'RUNTIME_CONFIG_INVALID'), 'another rejected selection')
+      const { closeSessionConnection } = await import('../ws/handler.js')
+      closeSessionConnection(sessionId)
+      const reconnectSince = messages.length
+      ws = new WebSocket(`${wsUrl}/ws/${sessionId}`)
+      ws.onmessage = event => messages.push(JSON.parse(String(event.data)))
+      await waitUntil(() => messages.slice(reconnectSince).some(message => message.type === 'connected'), 'connection after cleanup')
+      ws.send(JSON.stringify({ type: 'user_message', content: 'send after session cleanup' }))
+      await waitUntil(() => hasTurnOutcome(reconnectSince), 'turn after cleanup settled')
+      expect(messages.slice(reconnectSince).some(message => message.type === 'message_complete')).toBe(true)
+      expect(sentContents).toEqual(['warm original runtime', 'send with corrected runtime', 'send after session cleanup'])
+    } finally {
+      ws.close()
+      conversationService.sendMessage = originalSendMessage
+      conversationService.stopSession(sessionId)
+    }
+  }, 20_000)
+
+  it('should reject unsupported GLM 5.3 standard API effort aliases', async () => {
+    const providerService = new ProviderService()
+    const provider = await providerService.addProvider({
+      presetId: 'zhipuglm',
+      name: `Zhipu GLM 5.3 ${crypto.randomUUID()}`,
+      apiKey: 'test-zhipu-key',
+      authStrategy: 'auth_token',
+      baseUrl: 'https://open.bigmodel.cn/api/anthropic',
+      apiFormat: 'anthropic',
+      models: {
+        main: 'glm-5.3-flash[1m]',
+        haiku: 'glm-5.3-flash[1m]',
+        sonnet: 'glm-5.3[1m]',
+        opus: 'glm-5.3[1m]',
+      },
+    })
+    const sessionId = `chat-glm-5-3-invalid-effort-${crypto.randomUUID()}`
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const ws = new WebSocket(`${wsUrl}/ws/${sessionId}`)
+        const timeout = setTimeout(() => {
+          ws.close()
+          reject(new Error('Timed out waiting for invalid GLM 5.3 effort rejection'))
+        }, 5_000)
+
+        ws.onmessage = (event) => {
+          const message = JSON.parse(event.data as string)
+          if (message.type === 'connected') {
+            ws.send(JSON.stringify({
+              type: 'set_runtime_config',
+              providerId: provider.id,
+              modelId: 'glm-5.3-flash[1m]',
+              effortLevel: 'medium',
+            }))
+          } else if (message.type === 'error') {
+            clearTimeout(timeout)
+            expect(message).toMatchObject({ code: 'RUNTIME_CONFIG_INVALID' })
+            ws.close()
+            resolve()
+          }
+        }
+        ws.onerror = () => reject(new Error('WebSocket failed for invalid GLM 5.3 effort'))
+      })
+    } finally {
+      conversationService.stopSession(sessionId)
+      await providerService.deleteProvider(provider.id)
+    }
   }, 10_000)
 
   it('should resume streaming to a reconnected client during an active turn', async () => {
@@ -5820,19 +6855,22 @@ describe('WebSocket Chat Integration', () => {
           firstMessages.push(msg)
 
           if (msg.type === 'connected') {
-            ws1.send(JSON.stringify({ type: 'user_message', content: 'resume after reconnect' }))
+            ws1.send(JSON.stringify({ type: 'user_message', content: 'MOCK_RECONNECT_GATE resume after reconnect' }))
             return
           }
 
           if (msg.type === 'thinking' && !reconnected) {
             reconnected = true
-            ws1.close()
-
-            setTimeout(() => {
+            ws1.onclose = () => {
               ws2 = new WebSocket(`${wsUrl}/ws/${sessionId}`)
               ws2.onmessage = (reconnectEvent) => {
                 const reconnectMsg = JSON.parse(reconnectEvent.data as string)
                 secondMessages.push(reconnectMsg)
+                if (reconnectMsg.type === 'connected') {
+                  void conversationService.requestControl(sessionId, {
+                    subtype: 'mock_release_reconnect_stream',
+                  }).catch(error => handleFailure(String(error)))
+                }
                 if (reconnectMsg.type === 'error') {
                   handleFailure(reconnectMsg.message)
                   return
@@ -5842,7 +6880,8 @@ describe('WebSocket Chat Integration', () => {
                 }
               }
               ws2.onerror = () => handleFailure(`WebSocket reconnect error for session ${sessionId}`)
-            }, 50)
+            }
+            ws1.close()
           }
         }
 
@@ -5936,6 +6975,7 @@ describe('WebSocket Chat Integration', () => {
         expect(reconnectMessages).toContainEqual({
           type: 'session_state',
           turnState: 'idle',
+          activeBackgroundTaskIds: [],
         })
         expect(reconnectMessages.some((message) => message.type === 'message_complete')).toBe(false)
       } finally {

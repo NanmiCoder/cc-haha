@@ -1,3 +1,5 @@
+import { filterAgentProfileTools, getAgentProfile, validateAgentProfileControlRequest, validateAgentProfileInitialize } from '../utils/agentProfile.js'
+import { createSessionMessageInbox, isPendingSessionMessage, sessionMessageUuid } from '../utils/sessionMessageInbox.js'
 // biome-ignore-all assist/source/organizeImports: ANT-ONLY import markers must not be reordered
 import { feature } from 'bun:bundle'
 import { readFile, stat } from 'fs/promises'
@@ -16,7 +18,7 @@ import {
 } from 'src/commands.js'
 import { createStreamlinedTransformer } from 'src/utils/streamlinedTransform.js'
 import { installStreamJsonStdoutGuard } from 'src/utils/streamJsonStdoutGuard.js'
-import type { ToolPermissionContext } from 'src/Tool.js'
+import type { SDKStatusDetail, ToolPermissionContext } from 'src/Tool.js'
 import type { ThinkingConfig } from 'src/utils/thinking.js'
 import { assembleToolPool, filterToolsByDenyRules } from 'src/tools.js'
 import uniqBy from 'lodash-es/uniqBy.js'
@@ -38,7 +40,7 @@ import {
   isBuiltInAgent,
   parseAgentsFromJson,
 } from 'src/tools/AgentTool/loadAgentsDir.js'
-import type { Message, NormalizedUserMessage } from 'src/types/message.js'
+import type { Message, MessageOrigin, NormalizedUserMessage } from 'src/types/message.js'
 import type { QueuedCommand } from 'src/types/textInputTypes.js'
 import {
   dequeue,
@@ -48,6 +50,7 @@ import {
   peek,
   subscribeToCommandQueue,
   getCommandsByMaxPriority,
+  getCommandQueue,
 } from 'src/utils/messageQueueManager.js'
 import { notifyCommandLifecycle } from 'src/utils/commandLifecycle.js'
 import {
@@ -68,6 +71,7 @@ import type { Stream } from 'src/utils/stream.js'
 import { EMPTY_USAGE } from 'src/services/api/logging.js'
 import {
   loadConversationForResume,
+  ResumeMessageNotFoundError,
   type TurnInterruptionState,
 } from 'src/utils/conversationRecovery.js'
 import type {
@@ -154,6 +158,7 @@ import {
   resolveAgentMessageToolUseContext,
 } from 'src/utils/queryContext.js'
 import { runSideQuestion } from 'src/utils/sideQuestion.js'
+import { runPromptOptimize } from 'src/utils/promptOptimize.js'
 import {
   processSessionStartHooks,
   processSetupHooks,
@@ -163,7 +168,7 @@ import {
   DEFAULT_OUTPUT_STYLE_NAME,
   getAllOutputStyles,
 } from 'src/constants/outputStyles.js'
-import { TEAMMATE_MESSAGE_TAG, TICK_TAG } from 'src/constants/xml.js'
+import { TICK_TAG } from 'src/constants/xml.js'
 import {
   getSettings_DEPRECATED,
   getSettingsWithSources,
@@ -171,10 +176,16 @@ import {
 import { settingsChangeDetector } from 'src/utils/settings/changeDetector.js'
 import { applySettingsChange } from 'src/utils/settings/applySettingsChange.js'
 import {
+  clearFastModeCooldown,
+  getFastModeState,
+  getFastModeUnavailableReason,
   isFastModeAvailable,
   isFastModeEnabled,
   isFastModeSupportedByModel,
-  getFastModeState,
+  onCooldownExpired,
+  onCooldownTriggered,
+  onFastModeOverageRejection,
+  onOrgFastModeChanged,
 } from 'src/utils/fastMode.js'
 import {
   isAutoModeGateEnabled,
@@ -184,12 +195,17 @@ import {
   transitionPermissionMode,
 } from 'src/utils/permissions/permissionSetup.js'
 import {
-  tryGenerateSuggestion,
+  isUserStartedCommand,
   logSuggestionOutcome,
-  logSuggestionSuppressed,
-  type PromptVariant,
 } from 'src/services/PromptSuggestion/promptSuggestion.js'
-import { getLastCacheSafeParams } from 'src/utils/forkedAgent.js'
+import {
+  createSdkSuggestionState,
+  setSdkPromptSuggestions,
+  startSdkPushSuggestion,
+  takeOwedSdkSuggestionContext,
+  takeSdkSuggestionContext,
+} from 'src/services/PromptSuggestion/sdkPushSuggestion.js'
+import { getLastCacheSafeParams, type CacheSafeParams } from 'src/utils/forkedAgent.js'
 import {
   isLocalAgentTask,
   queuePendingMessage,
@@ -217,7 +233,9 @@ import {
   resetSessionFilePointer,
   doesMessageExistInSession,
   findUnresolvedToolUse,
+  flushSessionStorage,
   recordAttributionSnapshot,
+  recordTranscript,
   saveAgentSetting,
   saveMode,
   saveAiGeneratedTitle,
@@ -234,8 +252,9 @@ import {
 } from 'src/services/mcp/client.js'
 import {
   filterMcpServersByPolicy,
+  filterMcpToolsByDisabledConnectors,
   getMcpConfigByName,
-  isMcpServerDisabled,
+  isMcpServerDisabledForExecution,
   setMcpServerEnabled,
 } from 'src/services/mcp/config.js'
 import {
@@ -256,6 +275,15 @@ import {
   ElicitRequestSchema,
   ElicitationCompleteNotificationSchema,
 } from '@modelcontextprotocol/sdk/types.js'
+import { disableStaleMcpReconnect } from './mcpReconnectState.js'
+import {
+  computerUsePermissionContext,
+  computerUseUnavailableMessage,
+  createComputerUseMcpRefresh,
+  readComputerUseRefreshConfiguration,
+} from './computerUseMcpRefresh.js'
+import { COMPUTER_USE_MCP_SERVER_NAME, isComputerUseMCPServer, isComputerUseRuntimeTool } from '../utils/computerUse/common.js'
+import { requiresComputerUse } from '../utils/computerUse/turnIntent.js'
 import { getMcpPrefix } from 'src/services/mcp/mcpStringUtils.js'
 import {
   commandBelongsToServer,
@@ -263,6 +291,7 @@ import {
 } from 'src/services/mcp/utils.js'
 import { setupVscodeSdkMcp } from 'src/services/mcp/vscodeSdkMcp.js'
 import { getAllMcpConfigs } from 'src/services/mcp/config.js'
+import { refreshGlobalConfigFromDisk } from 'src/utils/config.js'
 import {
   isQualifiedForGrove,
   checkGroveForNonInteractive,
@@ -271,9 +300,18 @@ import {
   toInternalMessages,
   toSDKRateLimitInfo,
 } from 'src/utils/messages/mappers.js'
-import { createModelSwitchBreadcrumbs } from 'src/utils/messages.js'
+import {
+  clearThreadGoalHook,
+  ensureThreadGoalHookFromTranscript,
+  getThreadGoal,
+} from 'src/goals/goalState.js'
+import {
+  createCommandInputMessage,
+  createModelSwitchBreadcrumbs,
+  createUserMessage,
+} from 'src/utils/messages.js'
 import { PrintPartialOutputTracker } from './partialOutput.js'
-import { collectContextData } from 'src/commands/context/context-noninteractive.js'
+import { collectContextData, collectContextSummary } from 'src/commands/context/context-noninteractive.js'
 import { getSessionUsageSnapshot } from 'src/cost-tracker.js'
 import { LOCAL_COMMAND_STDOUT_TAG } from 'src/constants/xml.js'
 import {
@@ -322,6 +360,7 @@ import {
 import {
   restoreAgentFromSession,
   restoreSessionStateFromLog,
+  restoreWorktreeForResume,
 } from 'src/utils/sessionRestore.js'
 import { SandboxManager } from 'src/utils/sandbox/sandbox-adapter.js'
 import {
@@ -336,7 +375,14 @@ import {
 import { asSessionId } from 'src/types/ids.js'
 import { jsonStringify } from '../utils/slowOperations.js'
 import { skillChangeDetector } from '../utils/skills/skillChangeDetector.js'
+import { invalidateComputerUseSkillGate } from '../utils/computerUse/skillGate.js'
+import {
+  invalidateBrowserUseConfigCache,
+  isBrowserUseEnabled,
+} from '../services/browserUse/config.js'
+import { isBrowserUseToolName } from '../tools/BrowserUseTool/index.js'
 import { getCommands, clearCommandsCache } from '../commands.js'
+import { filterCommandsForHeadlessMode } from '../commands/headless.js'
 import {
   isBareMode,
   isEnvTruthy,
@@ -351,16 +397,29 @@ import {
   hasWorkingInProcessTeammates,
   waitForTeammatesToBecomeIdle,
 } from '../utils/teammate.js'
+import { TEAM_LEAD_NAME } from '../utils/swarm/constants.js'
+import { formatTeamFinishedPrompt, SHUTDOWN_TEAM_PROMPT } from '../utils/swarm/teamShutdownPrompt.js'
 import {
   readUnreadMessages,
-  markMessagesAsRead,
+  claimMailboxMessages,
+  returnClaimedMailboxMessages,
+  formatTeammateMessages,
   isShutdownApproved,
+  type TeammateMessage,
 } from '../utils/teammateMailbox.js'
-import { removeTeammateFromTeamFile } from '../utils/swarm/teamHelpers.js'
-import { unassignTeammateTasks } from '../utils/tasks.js'
+import {
+  partitionLeadMailboxMessages,
+  resolveTeammatePermissionRequests,
+  takeLeadMailboxTurn,
+} from '../utils/swarm/printLeaderPermissionBridge.js'
+import { removeTeammateFromTeamFile, readTeamFile, getTeamFilePath, getRegisteredTeamLifecycle, unregisterTeamForSessionCleanup } from '../utils/swarm/teamHelpers.js'
+import { clearLeaderTeamName, setLeaderTeamName } from '../utils/tasks.js'
+import { clearTeammateColors } from '../utils/swarm/teammateLayoutManager.js'
+import { buildTeamRuntimeSnapshot, confirmTeamRuntimeResume, teamRuntimeSnapshotHoldsMail } from '../utils/swarm/teamRuntimeSnapshot.js'
+import { getCanonicalTeamTaskListId, listTasks, unassignTeammateTasks } from '../utils/tasks.js'
 import { getRunningTasks } from '../utils/task/framework.js'
 import { isBackgroundTask } from '../tasks/types.js'
-import { stopTask } from '../tasks/stopTask.js'
+import { stopTaskFromControlRequest } from '../tasks/stopTask.js'
 import {
   drainSdkEvents,
   setAgentRunMessageSink,
@@ -393,19 +452,236 @@ const extractMemoriesModule = feature('EXTRACT_MEMORIES')
   : null
 /* eslint-enable @typescript-eslint/no-require-imports */
 
-const SHUTDOWN_TEAM_PROMPT = `<system-reminder>
-You are running in non-interactive mode and cannot return a response to the user until your team is shut down.
+export function hasTeammatesRequiringShutdown(state: AppState): boolean {
+  if (hasActiveInProcessTeammates(state)) return true
+  const team = state.teamContext
+  if (!team) return false
+  for (const member of Object.values(team.teammates)) {
+    if (member.name === TEAM_LEAD_NAME) continue
+    return true
+  }
+  return false
+}
 
-You MUST shut down your team before preparing your final response:
-1. Use requestShutdown to ask each team member to shut down gracefully
-2. Wait for shutdown approvals
-3. Use the cleanup operation to clean up the team
-4. Only then provide your final response to the user
+export function hasRunningBackgroundAgentTasks(state: AppState): boolean {
+  return getRunningTasks(state).some(
+    t =>
+      (t.type === 'local_agent' || t.type === 'local_workflow') &&
+      isBackgroundTask(t),
+  )
+}
 
-The user cannot receive your response until the team is completely shut down.
-</system-reminder>
+export function hasPendingBackgroundAgentNotifications(state: AppState): boolean {
+  return Object.values(state.tasks ?? {}).some(t => {
+    if (t.type !== 'local_agent' && t.type !== 'local_workflow') {
+      return false
+    }
+    if (t.ownerAgentId) {
+      return false
+    }
+    if ('isBackgrounded' in t && t.isBackgrounded === false) {
+      return false
+    }
+    return (
+      t.status !== 'running' &&
+      t.status !== 'pending' &&
+      t.status !== 'paused' &&
+      t.notified === false
+    )
+  })
+}
 
-Shut down your team and prepare your final response for the user.`
+export function createShutdownTeamPrompt(): QueuedCommand {
+  return {
+    mode: 'prompt',
+    value: SHUTDOWN_TEAM_PROMPT,
+    uuid: randomUUID(),
+    isMeta: true,
+  }
+}
+
+/**
+ * Polls in a row whose batch could not be acknowledged before the batch is
+ * processed anyway: delivering twice beats never delivering.
+ */
+export const MAX_LEAD_MAILBOX_ACK_FAILURES = 5
+
+export type LeadMailboxPollState = {
+  revision: number
+  /** The unread mail left once the last teammate went away was drained. */
+  finalDrainDone: boolean
+  /** Consecutive polls whose batch could not be acknowledged. */
+  consecutiveAckFailures: number
+  /**
+   * The host paused the team (the desktop's Stop): teammate mail waits unread
+   * for the user's next message instead of starting lead turns nobody asked for.
+   */
+  held: boolean
+}
+
+export function createLeadMailboxPollState(): LeadMailboxPollState {
+  return { revision: 0, finalDrainDone: false, consecutiveAckFailures: 0, held: false }
+}
+
+/** A confirmed human intent also restarts a poll that already returned. */
+export function resumeLeadMailboxPoll(state: LeadMailboxPollState, run: () => Promise<void>): void {
+  Object.assign(state, createLeadMailboxPollState(), { revision: state.revision + 1 })
+  void run()
+}
+
+export function pauseLeadMailboxPoll(state: LeadMailboxPollState): void {
+  state.held = true
+  state.revision++
+}
+
+export type LeadMailboxPollStep =
+  | { kind: 'stop' }
+  | { kind: 'held' }
+  | { kind: 'idle' }
+  | { kind: 'retry' }
+  | { kind: 'batch'; messages: TeammateMessage[] }
+
+/**
+ * One poll of the team lead's inbox. The batch is claimed (acknowledged by
+ * identity) before it is handed out, so mail that lands after the read stays
+ * unread and a concurrent mid-turn attachment can never deliver the same
+ * message again. When no teammate remains, unread mail gets one final drain
+ * instead of being stranded.
+ */
+export async function takeLeadMailboxBatch(
+  state: LeadMailboxPollState,
+  options: { teamName: string | undefined; hasActiveTeammates: boolean; canPoll?: () => boolean },
+): Promise<LeadMailboxPollStep> {
+  const { teamName, hasActiveTeammates, canPoll } = options
+  const revision = state.revision
+  const fresh = () => !state.held && state.revision === revision && (canPoll?.() ?? true)
+  if (!fresh()) return { kind: 'held' }
+  const unread = await readUnreadMessages(TEAM_LEAD_NAME, teamName)
+  if (!fresh()) return { kind: 'held' }
+
+  if (hasActiveTeammates) state.finalDrainDone = false
+  if (unread.length === 0) {
+    state.consecutiveAckFailures = 0
+    state.finalDrainDone = false
+    return { kind: hasActiveTeammates ? 'idle' : 'stop' }
+  }
+  if (!hasActiveTeammates && state.finalDrainDone) return { kind: 'stop' }
+
+  const turn = takeLeadMailboxTurn(unread)
+  const candidates = [
+    ...turn.permissionRequests.map(({ message }) => message),
+    ...turn.sandboxPermissionRequests.map(({ message }) => message),
+    ...turn.remaining,
+  ]
+  const claimed = await claimMailboxMessages(TEAM_LEAD_NAME, teamName, candidates, fresh)
+  if (!fresh()) {
+    if (claimed) await returnClaimedMailboxMessages(TEAM_LEAD_NAME, teamName, claimed)
+    return { kind: 'held' }
+  }
+  if (claimed) {
+    state.consecutiveAckFailures = 0
+    state.finalDrainDone = !hasActiveTeammates && candidates.length === unread.length
+    if (claimed.length === 0) {
+      // Another consumer (a mid-turn attachment) took the whole batch.
+      return hasActiveTeammates ? { kind: 'idle' } : { kind: 'stop' }
+    }
+    return { kind: 'batch', messages: claimed }
+  }
+
+  state.consecutiveAckFailures += 1
+  if (
+    hasActiveTeammates &&
+    state.consecutiveAckFailures < MAX_LEAD_MAILBOX_ACK_FAILURES
+  ) {
+    logForDebugging(
+      `[print.ts] Could not mark ${unread.length} inbox message(s) read (${state.consecutiveAckFailures}/${MAX_LEAD_MAILBOX_ACK_FAILURES}); retrying next poll`,
+      { level: 'warn' },
+    )
+    return { kind: 'retry' }
+  }
+  logForDebugging(
+    `[print.ts] Could not mark ${unread.length} inbox message(s) read for ${state.consecutiveAckFailures} polls; processing the batch unmarked`,
+    { level: 'warn' },
+  )
+  if (!hasActiveTeammates) state.finalDrainDone = true
+  return { kind: 'batch', messages: candidates }
+}
+
+/**
+ * How long an approved team must stay finished before its lead is reminded.
+ * A member is marked idle a moment before its last report reaches the lead's
+ * inbox; reminding inside that gap would shut the team down unread.
+ */
+export const TEAM_FINISHED_SETTLE_MS = 3_000
+
+export type TeamFinishedReminderState = {
+  /** The finished state being watched, and when it was first seen. */
+  pending?: { signature: string; since: number }
+  /** The finished state the lead was already reminded about. */
+  remindedFor?: string
+}
+
+/**
+ * A non-interactive lead is told to shut its team down when its input closes.
+ * A desktop lead's input never closes, so a team it does not end by itself
+ * would stay in its finishing phase indefinitely, every member idle. Once an
+ * approved desktop team (`reviewRequired`) is finished -- every shared task
+ * completed, no member in a turn, and nothing unread in the lead's inbox --
+ * the lead is reminded once. Teammate mail after that (a member's report on
+ * more work, its shutdown approval) or a new task completing starts a new
+ * finished state, which earns a new reminder: a lead that stops after the
+ * members it shut down approve is still left to delete the team.
+ */
+export async function takeTeamFinishedPrompt(
+  state: TeamFinishedReminderState,
+  teamName: string | undefined,
+  now = Date.now(),
+): Promise<QueuedCommand | null> {
+  const team = teamName ? readTeamFile(teamName) : null
+  const members = team?.reviewRequired
+    ? team.members.filter(member => member.agentId !== team.leadAgentId)
+    : []
+  const working = members.some(member => (
+    member.terminated !== true &&
+    (member.isActive !== false || member.autoRetry !== undefined)
+  ))
+  const tasks = team && members.length > 0 && !working
+    ? (await listTasks(getCanonicalTeamTaskListId(team.name))).filter(
+        task => !task.metadata?._internal,
+      )
+    : []
+  if (
+    !team ||
+    tasks.length === 0 ||
+    tasks.some(task => task.status !== 'completed')
+  ) {
+    state.pending = undefined
+    return null
+  }
+
+  const signature = jsonStringify([
+    team.createdAt,
+    tasks.map(task => task.id).sort(),
+  ])
+  if (signature === state.remindedFor) return null
+  if (state.pending?.signature !== signature) {
+    state.pending = { signature, since: now }
+    return null
+  }
+  if (now - state.pending.since < TEAM_FINISHED_SETTLE_MS) return null
+
+  state.pending = undefined
+  state.remindedFor = signature
+  return {
+    mode: 'prompt',
+    value: formatTeamFinishedPrompt(
+      team.name,
+      members.filter(member => member.terminated !== true).map(member => member.name),
+    ),
+    uuid: randomUUID(),
+    isMeta: true,
+  }
+}
 
 // Track message UUIDs received during the current session runtime
 const MAX_RECEIVED_UUIDS = 10_000
@@ -450,6 +726,61 @@ export function joinPromptValues(values: PromptValue[]): PromptValue {
   return values.flatMap(toBlocks)
 }
 
+export type BatchSegment = {
+  prompt: PromptValue
+  uuid?: string
+  isMeta?: boolean
+  isSynthetic?: boolean
+  origin?: MessageOrigin
+  commands: QueuedCommand[]
+}
+
+function originKey(origin: MessageOrigin | undefined): string {
+  if (origin === undefined) return 'null'
+  return JSON.stringify(origin, (_key, value) => {
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      return Object.keys(value)
+        .sort()
+        .reduce<Record<string, unknown>>((acc, key) => {
+          acc[key] = (value as Record<string, unknown>)[key]
+          return acc
+        }, {})
+    }
+    return value
+  })
+}
+
+/**
+ * Partition a batched slice of prompt commands into contiguous runs sharing
+ * `(Boolean(isSynthetic), origin)` so human prompts and synthetic host notices
+ * share a single LLM turn without fusing into one transcript record.
+ */
+export function partitionBatchSegments(batch: QueuedCommand[]): BatchSegment[] {
+  const segments: BatchSegment[] = []
+  for (const item of batch) {
+    const synthetic = Boolean(item.isSynthetic)
+    const key = `${synthetic}:${originKey(item.origin)}`
+    const prev = segments.at(-1)
+    if (prev && `${Boolean(prev.isSynthetic)}:${originKey(prev.origin)}` === key) {
+      prev.commands.push(item)
+    } else {
+      segments.push({
+        prompt: item.value,
+        uuid: item.uuid,
+        isMeta: item.isMeta,
+        ...(synthetic ? { isSynthetic: true } : {}),
+        origin: item.origin,
+        commands: [item],
+      })
+    }
+  }
+  for (const seg of segments) {
+    seg.prompt = joinPromptValues(seg.commands.map(c => c.value))
+    seg.uuid = seg.commands.findLast(c => c.uuid)?.uuid ?? seg.uuid
+  }
+  return segments
+}
+
 /**
  * Whether `next` can be batched into the same ask() call as `head`. Only
  * prompt-mode commands batch, and only when the workload tag matches (so the
@@ -464,8 +795,12 @@ export function canBatchWith(
   return (
     next !== undefined &&
     next.mode === 'prompt' &&
+    !isPendingSessionMessage(head.uuid) &&
+    !isPendingSessionMessage(next.uuid) &&
     next.workload === head.workload &&
-    next.isMeta === head.isMeta
+    next.isMeta === head.isMeta &&
+    !requiresComputerUse(head) &&
+    !requiresComputerUse(next)
   )
 }
 
@@ -486,6 +821,7 @@ export async function runHeadless(
     jsonSchema: Record<string, unknown> | undefined
     permissionPromptToolName: string | undefined
     allowedTools: string[] | undefined
+    computerUse?: boolean
     thinkingConfig: ThinkingConfig | undefined
     maxTurns: number | undefined
     maxBudgetUsd: number | undefined
@@ -505,7 +841,7 @@ export async function runHeadless(
     workload: string | undefined
     setupTrigger?: 'init' | 'maintenance' | undefined
     sessionStartHooksPromise?: ReturnType<typeof processSessionStartHooks>
-    setSDKStatus?: (status: SDKStatus) => void
+    setSDKStatus?: (status: SDKStatus, detail?: SDKStatusDetail) => void
   },
 ): Promise<void> {
   if (
@@ -890,7 +1226,11 @@ export async function runHeadless(
     getAppState,
     setAppState,
     agents,
-    options,
+    {
+      ...options,
+      hostPermissionPromptAvailable:
+        effectivePermissionPromptToolName === 'stdio',
+    },
     turnInterruptionState,
   )) {
     partialOutputTracker.observe(message)
@@ -919,6 +1259,7 @@ export async function runHeadless(
           message.subtype === 'task_notification' ||
           message.subtype === 'task_started' ||
           message.subtype === 'task_progress' ||
+          message.subtype === 'prompt_suggestion_activity' ||
           message.subtype === 'post_turn_summary')
       ) &&
       message.type !== 'stream_event' &&
@@ -994,11 +1335,67 @@ export async function runHeadless(
   )
 }
 
+export function createPromptSuggestionActivityEmitter(structuredIO: StructuredIO) {
+  return (generationId: string, active: boolean) => structuredIO.outbound.enqueue({
+    type: 'system',
+    subtype: 'prompt_suggestion_activity',
+    generation_id: generationId,
+    active,
+    uuid: randomUUID(),
+    session_id: getSessionId(),
+  })
+}
+
 export function bindAgentRunMessageSink(structuredIO: StructuredIO): () => void {
   if (!(structuredIO instanceof RemoteIO)) return () => undefined
   return setAgentRunMessageSink(event => {
     structuredIO.outbound.enqueue(event)
   })
+}
+
+export function bindBackgroundTaskNotifications(structuredIO: StructuredIO) {
+  const output = structuredIO.outbound
+  // Task completion must reach clients even while the model is still working.
+  // Keep the notification queued for its normal model follow-up, and remember
+  // the queue object so consuming it later does not repeat the SDK bookend.
+  const publishedTaskNotifications = new WeakSet<QueuedCommand>()
+  const publishTaskNotification = (command: QueuedCommand) => {
+    if (
+      command.mode !== 'task-notification' ||
+      command.agentId !== undefined ||
+      publishedTaskNotifications.has(command)
+    ) return
+    const notification = parseTaskNotificationXml(
+      typeof command.value === 'string' ? command.value : '',
+    )
+    if (!notification.status) return
+    publishedTaskNotifications.add(command)
+    // A fast shell can finish before the query loop flushes its start event.
+    for (const event of drainSdkEvents()) output.enqueue(event)
+    output.enqueue({
+      type: 'system',
+      subtype: 'task_notification',
+      task_id: notification.taskId,
+      tool_use_id: notification.toolUseId,
+      status: notification.status,
+      output_file: notification.outputFile,
+      summary: notification.summary,
+      result: notification.result,
+      workflow_run_id: notification.workflowRunId,
+      usage: notification.usage,
+      session_id: getSessionId(),
+      uuid: randomUUID(),
+    })
+  }
+  const publishQueuedTaskNotifications = () => {
+    for (const command of getCommandQueue()) publishTaskNotification(command)
+  }
+  const unsubscribeTaskNotifications = subscribeToCommandQueue(
+    publishQueuedTaskNotifications,
+  )
+  publishQueuedTaskNotifications()
+
+  return { publish: publishTaskNotification, unsubscribe: unsubscribeTaskNotifications }
 }
 
 function runHeadlessStreaming(
@@ -1016,7 +1413,9 @@ function runHeadlessStreaming(
     verbose: boolean | undefined
     jsonSchema: Record<string, unknown> | undefined
     permissionPromptToolName: string | undefined
+    hostPermissionPromptAvailable?: boolean
     allowedTools: string[] | undefined
+    computerUse?: boolean
     thinkingConfig: ThinkingConfig | undefined
     maxTurns: number | undefined
     maxBudgetUsd: number | undefined
@@ -1029,7 +1428,7 @@ function runHeadlessStreaming(
     includePartialMessages?: boolean | undefined
     enableAuthStatus?: boolean | undefined
     agent?: string | undefined
-    setSDKStatus?: (status: SDKStatus) => void
+    setSDKStatus?: (status: SDKStatus, detail?: SDKStatusDetail) => void
     promptSuggestions?: boolean | undefined
     workload?: string | undefined
     outputFormat: string | undefined
@@ -1037,6 +1436,8 @@ function runHeadlessStreaming(
   turnInterruptionState?: TurnInterruptionState,
 ): AsyncIterable<StdoutMessage> {
   let running = false
+  let initialized = false
+  let hasRunOnce = false
   let runPhase:
     | 'draining_commands'
     | 'waiting_for_agents'
@@ -1044,13 +1445,99 @@ function runHeadlessStreaming(
     | 'finally_post_flush'
     | undefined
   let inputClosed = false
+  // EOF can still require team shutdown. Disposal starts only once terminal
+  // cleanup is chosen, so suspended polls cannot outlive this output stream.
+  let disposed = false
   let shutdownPromptInjected = false
+  const leadMailboxPoll = createLeadMailboxPollState()
+  let pollingLeadMailbox = false
+  const teamFinishedReminder: TeamFinishedReminderState = {}
   let heldBackResult: StdoutMessage | null = null
   const deferredAgentNotifications = new TaskNotificationFollowUpBatch()
+  // After a user-issued interrupt / team_plan_pause, suppress queued or late
+  // background task notifications from starting a new model turn until the
+  // next real user message arrives. Lifecycle events still publish normally.
+  let suppressBackgroundTaskFollowUp = false
+  let askInFlight = false
+  const pendingGoalClearedMessages: Message[] = []
   let abortController: AbortController | undefined
   // Same queue sendRequest() enqueues to — one FIFO for everything.
   const output = structuredIO.outbound
+  const sessionMessageInbox = createSessionMessageInbox(enqueue, receipt => {
+    output.enqueue({ type: 'system', subtype: 'session_message_receipt', ...receipt, source_uuid: sessionMessageUuid(receipt.message_id), session_id: getSessionId(), uuid: randomUUID() })
+  }, initialMessages)
   const removeAgentRunMessageSink = bindAgentRunMessageSink(structuredIO)
+
+  const {
+    publish: publishTaskNotification,
+    unsubscribe: unsubscribeTaskNotifications,
+  } = bindBackgroundTaskNotifications(structuredIO)
+
+  const cancelQueuedTaskNotifications = () => {
+    deferredAgentNotifications.clear()
+    const cancelled = dequeueAllMatching(
+      cmd =>
+        cmd.agentId === undefined &&
+        (cmd.mode === 'task-notification' ||
+          cmd.origin?.kind === 'task-notification'),
+    )
+    for (const cmd of cancelled) {
+      if (cmd.mode === 'task-notification') {
+        publishTaskNotification(cmd)
+      }
+      if (cmd.uuid) {
+        notifyCommandLifecycle(cmd.uuid, 'completed')
+      }
+    }
+  }
+
+  const persistPendingGoalClearedMessages = async () => {
+    if (pendingGoalClearedMessages.length === 0) return
+    const toPersist = pendingGoalClearedMessages.splice(0)
+    mutableMessages.push(...toPersist)
+    if (!isSessionPersistenceDisabled()) {
+      try {
+        await recordTranscript(mutableMessages)
+        await flushSessionStorage()
+      } catch (error) {
+        logError(error)
+      }
+    }
+  }
+
+  const clearGoalOnInterrupt = (): Message | null => {
+    const threadId = getSessionId()
+    const activeGoal =
+      getThreadGoal(threadId) ??
+      ensureThreadGoalHookFromTranscript({ setAppState }, threadId, mutableMessages)
+    const clearedGoal = clearThreadGoalHook({ setAppState }, threadId) ?? activeGoal
+    if (!clearedGoal) return null
+    const clearedContent = `<local-command-stdout>Goal cleared: ${clearedGoal.objective}</local-command-stdout>`
+    const clearedMessage = createCommandInputMessage(clearedContent)
+    output.enqueue({
+      type: 'system',
+      subtype: 'local_command_output',
+      content: clearedContent,
+      uuid: clearedMessage.uuid,
+      session_id: threadId,
+    } as StdoutMessage)
+    return clearedMessage
+  }
+
+  const recordGoalClearedMessage = async (clearedMessage: Message | null) => {
+    if (!clearedMessage) return
+    pendingGoalClearedMessages.push(clearedMessage)
+    if (!askInFlight) {
+      await persistPendingGoalClearedMessages()
+    }
+  }
+
+  const resumeBackgroundTaskFollowUp = () => {
+    if (suppressBackgroundTaskFollowUp) {
+      cancelQueuedTaskNotifications()
+      suppressBackgroundTaskFollowUp = false
+    }
+  }
 
   // Ctrl+C in -p mode: abort the in-flight query, then shut down gracefully.
   // gracefulShutdown persists session state and flushes analytics, with a
@@ -1110,33 +1597,7 @@ function runHeadlessStreaming(
   })
 
   // Prompt suggestion tracking (push model)
-  const suggestionState: {
-    abortController: AbortController | null
-    inflightPromise: Promise<void> | null
-    lastEmitted: {
-      text: string
-      emittedAt: number
-      promptId: PromptVariant
-      generationRequestId: string | null
-    } | null
-    pendingSuggestion: {
-      type: 'prompt_suggestion'
-      suggestion: string
-      uuid: UUID
-      session_id: string
-    } | null
-    pendingLastEmittedEntry: {
-      text: string
-      promptId: PromptVariant
-      generationRequestId: string | null
-    } | null
-  } = {
-    abortController: null,
-    inflightPromise: null,
-    lastEmitted: null,
-    pendingSuggestion: null,
-    pendingLastEmittedEntry: null,
-  }
+  const suggestionState = createSdkSuggestionState()
 
   // Set up AWS auth status listener if enabled
   let unsubscribeAuthStatus: (() => void) | undefined
@@ -1170,10 +1631,103 @@ function runHeadlessStreaming(
   }
   statusListeners.add(rateLimitListener)
 
+  let explicitFastModeOverride: boolean | undefined
+  const syncFastModeForModel = (model: string) => {
+    if (!isFastModeEnabled()) {
+      return
+    }
+    setAppState(prev => {
+      const s = prev.settings as Record<string, unknown>
+      const desiredFastMode =
+        explicitFastModeOverride ??
+        (s.fastMode === true && !s.fastModePerSessionOptIn)
+      const nextFastMode =
+        desiredFastMode &&
+        isFastModeAvailable() &&
+        isFastModeSupportedByModel(model)
+      return prev.fastMode === nextFastMode
+        ? prev
+        : { ...prev, fastMode: nextFastMode }
+    })
+  }
+
+  const unsubscribeOrgFastMode = onOrgFastModeChanged(orgEnabled => {
+    if (orgEnabled || disposed) {
+      return
+    }
+    explicitFastModeOverride = false
+    setAppState(prev => (prev.fastMode ? { ...prev, fastMode: false } : prev))
+    output.enqueue({
+      type: 'system',
+      subtype: 'fast_mode_status',
+      fast_mode_state: 'off',
+      reason: 'org_disabled',
+      message:
+        getFastModeUnavailableReason() ??
+        'Fast mode has been disabled by your organization',
+      uuid: randomUUID(),
+      session_id: getSessionId(),
+    })
+  })
+  const unsubscribeFastModeOverage = onFastModeOverageRejection(message => {
+    if (disposed) {
+      return
+    }
+    explicitFastModeOverride = false
+    setAppState(prev => (prev.fastMode ? { ...prev, fastMode: false } : prev))
+    output.enqueue({
+      type: 'system',
+      subtype: 'fast_mode_status',
+      fast_mode_state: 'off',
+      reason: 'overage_rejected',
+      message,
+      uuid: randomUUID(),
+      session_id: getSessionId(),
+    })
+  })
+  const unsubscribeFastModeCooldown = onCooldownTriggered((resetAt, reason) => {
+    if (disposed) {
+      return
+    }
+    const remainingSec = Math.max(1, Math.ceil((resetAt - Date.now()) / 1000))
+    const message =
+      reason === 'overloaded'
+        ? `Fast mode temporarily paused due to high load (resuming in ~${remainingSec}s)`
+        : `Fast mode rate limited (resuming in ~${remainingSec}s)`
+    output.enqueue({
+      type: 'system',
+      subtype: 'fast_mode_status',
+      fast_mode_state: 'cooldown',
+      reason,
+      reset_at: resetAt,
+      message,
+      uuid: randomUUID(),
+      session_id: getSessionId(),
+    })
+  })
+  const unsubscribeFastModeCooldownExpired = onCooldownExpired(() => {
+    if (disposed) {
+      return
+    }
+    output.enqueue({
+      type: 'system',
+      subtype: 'fast_mode_status',
+      fast_mode_state: getFastModeState(
+        getMainLoopModel(),
+        getAppState().fastMode,
+      ),
+      reason: 'cooldown_expired',
+      uuid: randomUUID(),
+      session_id: getSessionId(),
+    })
+  })
+
   // Messages for internal tracking, directly mutated by ask(). These messages
   // include Assistant, User, Attachment, and Progress messages.
   // TODO: Clean up this code to avoid passing around a mutable array.
   const mutableMessages: Message[] = initialMessages
+  const sideQuestionControllers = new Map<string, AbortController>()
+  const promptOptimizeControllers = new Map<string, AbortController>()
 
   // Seed the readFileState cache from the transcript (content the model saw,
   // with message timestamps) so getChangedFiles can detect external edits.
@@ -1455,12 +2009,24 @@ function runHeadlessStreaming(
 
       // Re-initialize all SDK MCP servers with current config
       const sdkSetup = await setupSdkMcpClients(
-        sdkMcpConfigs,
+        Object.fromEntries(Object.entries(sdkMcpConfigs).filter(([name]) =>
+          !isMcpServerDisabledForExecution(name),
+        )),
         (serverName, message) =>
           structuredIO.sendMcpMessage(serverName, message),
       )
-      sdkClients = sdkSetup.clients
-      sdkTools = sdkSetup.tools
+      const disabledSdkNames = new Set(sdkSetup.clients
+        .filter(client => isMcpServerDisabledForExecution(client.name))
+        .map(client => client.name))
+      sdkClients = sdkSetup.clients.map(client => {
+        if (!disabledSdkNames.has(client.name)) return client
+        if (client.type === 'connected') void client.cleanup()
+        return { name: client.name, type: 'disabled' as const, config: client.config }
+      })
+      sdkTools = sdkSetup.tools.filter(tool =>
+        !(tool.mcpInfo && disabledSdkNames.has(tool.mcpInfo.serverName)) &&
+        ![...disabledSdkNames].some(name => tool.name.startsWith(getMcpPrefix(name))),
+      )
 
       // Store SDK MCP tools in appState so subagents can access them via
       // assembleToolPool. Only tools are stored here — SDK clients are already
@@ -1499,22 +2065,72 @@ function runHeadlessStreaming(
     configs: {},
   }
 
+  const computerUseMcp = createComputerUseMcpRefresh({
+    readConfiguration: () => readComputerUseRefreshConfiguration(options.computerUse === true),
+    snapshot: () => ({
+      clients: uniqBy([...getAppState().mcp.clients, ...mcpClients], 'name'),
+      tools: getAppState().mcp.tools,
+    }),
+    connect: async (config, reconnect) => {
+      if (reconnect) return reconnectMcpServerImpl(COMPUTER_USE_MCP_SERVER_NAME, config)
+      const client = await connectToServer(COMPUTER_USE_MCP_SERVER_NAME, config)
+      return { client, tools: client.type === 'connected' ? await fetchToolsForClient(client) : [] }
+    },
+    retire: client => clearServerCache(COMPUTER_USE_MCP_SERVER_NAME, client.config),
+    publish: (client, currentTools, allowedTools) => {
+      // Startup and SDK pools can retain old objects after a configuration
+      // change. Keep one authoritative owner in AppState for this builtin.
+      mcpClients = mcpClients.filter(existing => !isComputerUseMCPServer(existing.name))
+      setAppState(prev => ({
+        ...prev,
+        toolPermissionContext: computerUsePermissionContext(prev.toolPermissionContext, allowedTools),
+        mcp: {
+          ...prev.mcp,
+          clients: [...prev.mcp.clients.filter(existing => !isComputerUseMCPServer(existing.name)), ...(client ? [client] : [])],
+          tools: [...prev.mcp.tools.filter(tool => !isComputerUseRuntimeTool(tool)), ...currentTools],
+        },
+      }))
+    },
+    onError: error => logForDebugging(`[Computer Use MCP] Refresh failed: ${errorMessage(error)}`),
+  })
+
+  let browserUseWasEnabled = isBrowserUseEnabled({ bypassCache: true })
+
   // Shared tool assembly for ask() and the get_context_usage control request.
   // Closes over the mutable sdkTools/dynamicMcpState bindings so both call
   // sites see late-connecting servers.
   const buildAllTools = (appState: AppState): Tools => {
+    invalidateBrowserUseConfigCache()
     const assembledTools = assembleToolPool(
       appState.toolPermissionContext,
-      appState.mcp.tools,
+      [...appState.mcp.tools.filter(tool => !isComputerUseRuntimeTool(tool)), ...computerUseMcp.tools()],
     )
     let allTools = uniqBy(
       mergeAndFilterTools(
-        [...tools, ...sdkTools, ...dynamicMcpState.tools],
+        [...tools, ...sdkTools, ...dynamicMcpState.tools].filter(
+          tool =>
+            !isComputerUseRuntimeTool(tool) && !isBrowserUseToolName(tool.name),
+        ),
         assembledTools,
         appState.toolPermissionContext.mode,
       ),
       'name',
     )
+    const serverNames = uniq([
+      ...[
+        ...mcpClients, ...sdkClients, ...dynamicMcpState.clients, ...appState.mcp.clients,
+      ].map(client => client.name),
+      ...allTools.flatMap(tool => tool.mcpInfo ? [tool.mcpInfo.serverName] : []),
+    ])
+    const disabledServers = new Set(
+      serverNames.filter(name => isMcpServerDisabledForExecution(name)),
+    )
+    const disabledPrefixes = [...disabledServers].map(getMcpPrefix)
+    allTools = allTools.filter(tool =>
+      !(tool.mcpInfo && disabledServers.has(tool.mcpInfo.serverName)) &&
+      !disabledPrefixes.some(prefix => tool.name.startsWith(prefix)),
+    )
+    allTools = filterMcpToolsByDisabledConnectors(allTools)
     if (options.permissionPromptToolName) {
       allTools = allTools.filter(
         tool => !toolMatchesName(tool, options.permissionPromptToolName!),
@@ -1527,7 +2143,7 @@ function runHeadlessStreaming(
         allTools = [...allTools, syntheticOutputResult.tool]
       }
     }
-    return allTools
+    return filterAgentProfileTools(allTools)
   }
 
   // Bridge handle for remote-control (SDK control message).
@@ -1578,6 +2194,7 @@ function runHeadlessStreaming(
 
   function applyMcpServerChanges(
     servers: Record<string, McpServerConfigForProcessTransport>,
+    options?: { reconcileStartupPlugins?: boolean },
   ): Promise<{
     response: SDKControlMcpSetServersResponse
     sdkServersChanged: boolean
@@ -1589,11 +2206,19 @@ function runHeadlessStreaming(
       sdkServersChanged: boolean
     }> => {
       const oldSdkClientNames = new Set(sdkClients.map(c => c.name))
+      const currentAppState = getAppState()
+      const baseDynamicState = options?.reconcileStartupPlugins
+        ? mergeStartupPluginMcpState(
+            dynamicMcpState,
+            uniqBy([...currentAppState.mcp.clients, ...mcpClients], 'name'),
+            uniqBy([...currentAppState.mcp.tools, ...tools], 'name'),
+          )
+        : dynamicMcpState
 
       const result = await handleMcpSetServers(
         servers,
         { configs: sdkMcpConfigs, clients: sdkClients, tools: sdkTools },
-        dynamicMcpState,
+        baseDynamicState,
         setAppState,
       )
 
@@ -1605,6 +2230,23 @@ function runHeadlessStreaming(
       sdkClients = result.newSdkState.clients
       sdkTools = result.newSdkState.tools
       dynamicMcpState = result.newDynamicState
+
+      // Drop startup snapshots for any server now managed or removed by
+      // reconcileMcpServers so buildAllTools() never resurrects stale tools
+      // after a plugin connector is deactivated, deleted, trust-stale, or edited.
+      const managedServerNames = new Set([
+        ...Object.keys(baseDynamicState.configs),
+        ...Object.keys(result.newDynamicState.configs),
+      ])
+      if (managedServerNames.size > 0) {
+        const pruned = pruneManagedStartupMcpState(
+          tools,
+          mcpClients,
+          managedServerNames,
+        )
+        tools = pruned.tools
+        mcpClients = pruned.clients
+      }
 
       // Keep appState.mcp.tools in sync so subagents can see SDK MCP tools.
       // Use both old and new SDK client names to remove stale tools.
@@ -1655,7 +2297,10 @@ function runHeadlessStreaming(
       ...currentMcpClients,
       ...sdkClients,
       ...dynamicMcpState.clients.filter(c => !existingNames.has(c.name)),
-    ].map(connection => {
+    ].map(current => {
+      const connection = isMcpServerDisabledForExecution(current.name)
+        ? { name: current.name, type: 'disabled' as const, config: current.config }
+        : current
       let config
       if (
         connection.config.type === 'sse' ||
@@ -1778,7 +2423,7 @@ function runHeadlessStreaming(
   const idleTimeout = createIdleTimeoutManager(() => !running)
 
   // Mutable commands and agents for hot reloading
-  let currentCommands = commands
+  let currentCommands = filterCommandsForHeadlessMode(commands)
   let currentAgents = agents
 
   // Clear all plugin-related caches, reload commands/agents/hooks.
@@ -1798,7 +2443,7 @@ function runHeadlessStreaming(
     // Headless-specific: currentCommands/currentAgents are local mutable refs
     // captured by the query loop (REPL uses AppState instead). getCommands is
     // fresh because refreshActivePlugins cleared its cache.
-    currentCommands = await getCommands(cwd())
+    currentCommands = filterCommandsForHeadlessMode(await getCommands(cwd()))
 
     // Preserve SDK-provided agents (--agents CLI flag or SDK initialize
     // control_request) — both inject via parseAgentsFromJson with
@@ -1842,7 +2487,9 @@ function runHeadlessStreaming(
       }
     }
     const { response, sdkServersChanged } =
-      await applyMcpServerChanges(supportedConfigs)
+      await applyMcpServerChanges(supportedConfigs, {
+        reconcileStartupPlugins: true,
+      })
     if (sdkServersChanged) {
       void updateSdkMcp()
     }
@@ -1855,7 +2502,7 @@ function runHeadlessStreaming(
   const unsubscribeSkillChanges = skillChangeDetector.subscribe(() => {
     clearCommandsCache()
     void getCommands(cwd()).then(newCommands => {
-      currentCommands = newCommands
+      currentCommands = filterCommandsForHeadlessMode(newCommands)
     })
   })
 
@@ -1886,19 +2533,193 @@ function runHeadlessStreaming(
         }
       : undefined
 
-  // Abort the current operation when a 'now' priority message arrives.
-  subscribeToCommandQueue(() => {
+  // Only main-thread commands (agentId===undefined) — subagent
+  // notifications are drained by the subagent's mid-turn gate in query.ts.
+  const isMainThread = (cmd: QueuedCommand) => cmd.agentId === undefined
+  const isActionableMainThread = (cmd: QueuedCommand) =>
+    cmd.agentId === undefined &&
+    (!suppressBackgroundTaskFollowUp ||
+      (cmd.mode !== 'task-notification' &&
+        cmd.origin?.kind !== 'task-notification'))
+  const LEAD_MAILBOX_POLL_INTERVAL_MS = 500
+
+  type LeadMailboxPollResult =
+    | { kind: 'stop' }
+    | { kind: 'held' }
+    | { kind: 'idle'; teamName: string; canDeliver: () => boolean }
+    | { kind: 'retry' }
+    | { kind: 'processed' }
+    | {
+        kind: 'deliver'
+        leadMail: {
+          teamName: string
+          revision: number
+          messages: TeammateMessage[]
+        }
+      }
+
+  const pollLeadMailboxOnce = async (
+    canPollBase: () => boolean,
+  ): Promise<LeadMailboxPollResult> => {
+    const refreshedState = getAppState()
+    const teamContext = refreshedState.teamContext
+    const teamName =
+      teamContext && isTeamLead(teamContext) ? teamContext.teamName : undefined
+    if (!teamName) return { kind: 'stop' }
+    const canPoll = () =>
+      canPollBase() && getAppState().teamContext?.teamName === teamName
+    const pollRevision = leadMailboxPoll.revision
+    const canDeliver = () =>
+      canPoll() &&
+      !leadMailboxPoll.held &&
+      leadMailboxPoll.revision === pollRevision
+    const step = await takeLeadMailboxBatch(leadMailboxPoll, {
+      teamName,
+      hasActiveTeammates: hasTeammatesRequiringShutdown(refreshedState),
+      canPoll,
+    })
+    if (!canDeliver()) {
+      if (step.kind === 'batch') {
+        leadMailboxPoll.finalDrainDone = false
+        await returnClaimedMailboxMessages(TEAM_LEAD_NAME, teamName, step.messages)
+      }
+      return { kind: 'held' }
+    }
+    if (step.kind === 'stop') {
+      logForDebugging('[print.ts] No more active teammates, stopping poll')
+      return { kind: 'stop' }
+    }
+    if (step.kind === 'idle') return { kind: 'idle', teamName, canDeliver }
+    if (step.kind !== 'batch') return { kind: step.kind }
+
+    const unread = step.messages
+    logForDebugging(
+      `[print.ts] Team-lead found ${unread.length} unread messages`,
+    )
+    // The team moved on; whatever finishes after the lead reads this
+    // settles afresh and earns its own reminder.
+    teamFinishedReminder.pending = undefined
+    teamFinishedReminder.remindedFor = undefined
+
+    const partitioned = partitionLeadMailboxMessages(unread)
+
+    if (
+      partitioned.permissionRequests.length > 0 ||
+      partitioned.sandboxPermissionRequests.length > 0
+    ) {
+      logForDebugging(
+        `[print.ts] Routing ${partitioned.permissionRequests.length} teammate permission request(s) and ${partitioned.sandboxPermissionRequests.length} sandbox request(s) to the host`,
+      )
+      void resolveTeammatePermissionRequests({
+        host: structuredIO,
+        canPromptHost: options.hostPermissionPromptAvailable === true,
+        teamName,
+        permissionRequests: partitioned.permissionRequests,
+        sandboxPermissionRequests: partitioned.sandboxPermissionRequests,
+      })
+    }
+
+    // Process shutdown_approved messages - remove teammates from team file
+    // This mirrors what useInboxPoller does in interactive mode (lines 546-606)
+    for (const m of partitioned.remaining) {
+      const shutdownApproval = isShutdownApproved(m.text)
+      if (shutdownApproval && teamName) {
+        const teammateToRemove = shutdownApproval.from
+        logForDebugging(
+          `[print.ts] Processing shutdown_approved from ${teammateToRemove}`,
+        )
+
+        // Find the teammate ID by name
+        const teammateId = refreshedState.teamContext?.teammates
+          ? Object.entries(refreshedState.teamContext.teammates).find(
+              ([, t]) => t.name === teammateToRemove,
+            )?.[0]
+          : undefined
+
+        if (teammateId) {
+          // Remove from team file
+          await removeTeammateFromTeamFile(teamName, {
+            agentId: teammateId,
+            name: teammateToRemove,
+          })
+          if (disposed) return { kind: 'held' }
+          logForDebugging(
+            `[print.ts] Removed ${teammateToRemove} from team file`,
+          )
+
+          // Unassign tasks owned by this teammate
+          await unassignTeammateTasks(
+            teamName,
+            teammateId,
+            teammateToRemove,
+            'shutdown',
+          )
+          if (disposed) return { kind: 'held' }
+
+          // Remove from teamContext in AppState
+          setAppState(prev => {
+            if (!prev.teamContext?.teammates) return prev
+            if (!(teammateId in prev.teamContext.teammates)) return prev
+            const { [teammateId]: _, ...remainingTeammates } =
+              prev.teamContext.teammates
+            return {
+              ...prev,
+              teamContext: {
+                ...prev.teamContext,
+                teammates: remainingTeammates,
+              },
+            }
+          })
+        }
+      }
+    }
+
+    if (partitioned.remaining.length === 0) {
+      return { kind: 'processed' }
+    }
+
+    if (!canDeliver()) {
+      leadMailboxPoll.finalDrainDone = false
+      await returnClaimedMailboxMessages(TEAM_LEAD_NAME, teamName, partitioned.remaining)
+      return { kind: 'held' }
+    }
+    return {
+      kind: 'deliver',
+      leadMail: {
+        teamName,
+        revision: pollRevision,
+        messages: partitioned.remaining,
+      },
+    }
+  }
+
+  // Abort the current operation when a 'now' priority message arrives, and
+  // wake an idle main session when a main-thread task-notification is queued.
+  const unsubscribeCommandQueue = subscribeToCommandQueue(() => {
     if (abortController && getCommandsByMaxPriority('now').length > 0) {
       abortController.abort('interrupt')
     }
+    if (
+      (initialized || hasRunOnce) &&
+      !running &&
+      !inputClosed &&
+      !disposed &&
+      !suppressBackgroundTaskFollowUp &&
+      getCommandQueue().some(
+        cmd => cmd.agentId === undefined && cmd.mode === 'task-notification',
+      )
+    ) {
+      void run()
+    }
   })
 
-  const run = async () => {
-    if (running) {
+  const run = async (leadMail?: { teamName: string; revision: number; messages: TeammateMessage[] }) => {
+    if (running || disposed) {
       return
     }
 
     running = true
+    hasRunOnce = true
     runPhase = undefined
     notifySessionStateChanged('running')
     idleTimeout.stop()
@@ -1948,22 +2769,39 @@ function runHeadlessStreaming(
       setupPluginHookHotReload()
     }
 
-    // Only main-thread commands (agentId===undefined) — subagent
-    // notifications are drained by the subagent's mid-turn gate in query.ts.
-    // Defined outside the try block so it's accessible in the post-finally
-    // queue re-checks at the bottom of run().
-    const isMainThread = (cmd: QueuedCommand) => cmd.agentId === undefined
-
     try {
       let command: QueuedCommand | undefined
       let waitingForAgents = false
+      let lastWaitingMailboxPollAt = 0
+      let lastWaitingMailboxRevision = -1
+      let waitingMailboxStopKey: string | undefined
+
+      const startPushSuggestion = (cacheSafeParams: CacheSafeParams) =>
+        startSdkPushSuggestion(suggestionState, {
+          cacheSafeParams,
+          messages: mutableMessages,
+          getAppState,
+          isResultHeld: () => heldBackResult !== null,
+          emit: message => output.enqueue(message),
+          onActivity: createPromptSuggestionActivityEmitter(structuredIO),
+        })
 
       // Extract command processing into a named function for the do-while pattern.
       // Drains the queue, batching consecutive prompt-mode commands into one
       // ask() call so messages that queued up during a long turn coalesce
       // into a single follow-up turn instead of N separate turns.
       const drainCommandQueue = async () => {
-        while ((command = dequeue(isMainThread))) {
+        while (true) {
+          // Mail starts its own turn. Never leave it in the SDK prompt queue,
+          // where Stop could miss it or batching could merge it with a command.
+          const mail = leadMail
+          leadMail = undefined
+          command = mail
+            ? { mode: 'prompt', value: formatTeammateMessages(mail.messages), uuid: randomUUID(), isSynthetic: true }
+            : dequeue(isMainThread)
+          if (!command) break
+          lastWaitingMailboxPollAt = 0
+          waitingMailboxStopKey = undefined
           if (
             command.mode !== 'prompt' &&
             command.mode !== 'orphaned-permission' &&
@@ -1978,36 +2816,59 @@ function runHeadlessStreaming(
           // side effects or orphanedPermission state, so they process singly.
           // Prompt commands greedily collect followers with matching workload.
           const batch: QueuedCommand[] = [command]
-          if (command.mode === 'prompt') {
+          let segments: BatchSegment[] = []
+          if (!mail && command.mode === 'prompt') {
             while (canBatchWith(command, peek(isMainThread))) {
               batch.push(dequeue(isMainThread)!)
             }
-            if (batch.length > 1) {
+            segments = partitionBatchSegments(batch)
+            const primary = segments[0]!
+            if (primary.commands.length > 1) {
               command = {
                 ...command,
-                value: joinPromptValues(batch.map(c => c.value)),
-                uuid: batch.findLast(c => c.uuid)?.uuid ?? command.uuid,
+                value: primary.prompt,
+                uuid: primary.uuid,
               }
             }
           }
+          const extraPrompts = segments.length > 1
+            ? segments.slice(1).map(({ prompt, uuid, isMeta, isSynthetic, origin }) => ({
+                prompt,
+                uuid,
+                isMeta,
+                ...(isSynthetic ? { isSynthetic: true } : {}),
+                origin,
+              }))
+            : undefined
           const batchUuids = batch.map(c => c.uuid).filter(u => u !== undefined)
+          // A host notice can batch with the user's next message; the turn is
+          // still the user's when any batched command was typed by them.
+          const userStartedTurn = batch.some(isUserStartedCommand)
+          // Stop hooks save a fresh fork context only when a turn finishes
+          // normally; compare against this to spot interrupted turns and
+          // local slash commands that never reached the model.
+          const cacheSafeParamsAtTurnStart = getLastCacheSafeParams()
 
-          // QueryEngine will emit a replay for command.uuid (the last uuid in
-          // the batch) via its messagesToAck path. Emit replays here for the
-          // rest so consumers that track per-uuid delivery (clank's
-          // asyncMessages footer, CCR) see an ack for every message they sent,
-          // not just the one that survived the merge.
-          if (options.replayUserMessages && batch.length > 1) {
-            for (const c of batch) {
-              if (c.uuid && c.uuid !== command.uuid) {
-                output.enqueue({
-                  type: 'user',
-                  message: { role: 'user', content: c.value },
-                  session_id: getSessionId(),
-                  parent_tool_use_id: null,
-                  uuid: c.uuid,
-                  isReplay: true,
-                } satisfies SDKUserMessageReplay)
+          // QueryEngine will emit a replay for each segment's surviving uuid
+          // via its messagesToAck path. Emit replays here only for commands
+          // absorbed inside a segment so consumers that track per-uuid delivery
+          // (clank's asyncMessages footer, CCR) see an ack for every message
+          // they sent without duplicating extraPrompts.
+          if (options.replayUserMessages && segments.length > 0) {
+            for (const seg of segments) {
+              if (seg.commands.length <= 1) continue
+              for (const c of seg.commands) {
+                if (c.uuid && c.uuid !== seg.uuid) {
+                  output.enqueue({
+                    type: 'user',
+                    message: { role: 'user', content: c.value },
+                    session_id: getSessionId(),
+                    parent_tool_use_id: null,
+                    uuid: c.uuid,
+                    isReplay: true,
+                    ...(c.isSynthetic ? { isSynthetic: true } : {}),
+                  } satisfies SDKUserMessageReplay)
+                }
               }
             }
           }
@@ -2016,11 +2877,31 @@ function runHeadlessStreaming(
           // per-server by main.tsx (mirrors useManageMCPConnections). Reading
           // fresh per-command means late-connecting servers are visible on the
           // next turn. registerElicitationHandlers is idempotent (tracking set).
+          // Settings can change after prewarm or any earlier turn. Reconcile
+          // the builtin before taking the per-query inventory, even when the
+          // config file did not exist when the CLI started watching skills.
+          const computerUseWasAvailable = computerUseMcp.tools().length > 0
+          await computerUseMcp.sync()
+          const computerUseChanged =
+            computerUseWasAvailable !== (computerUseMcp.tools().length > 0)
+          invalidateBrowserUseConfigCache()
+          const browserUseNowEnabled = isBrowserUseEnabled({ bypassCache: true })
+          const browserUseChanged = browserUseWasEnabled !== browserUseNowEnabled
+          browserUseWasEnabled = browserUseNowEnabled
+          if (computerUseChanged || browserUseChanged) {
+            // The config may have been created after skill watchers started;
+            // make both explicit Skill calls and the menu fresh in this turn.
+            if (computerUseChanged) {
+              invalidateComputerUseSkillGate()
+            }
+            clearCommandsCache()
+            currentCommands = filterCommandsForHeadlessMode(await getCommands(cwd()))
+          }
           const appState = getAppState()
           const allMcpClients = [
             ...appState.mcp.clients,
-            ...sdkClients,
-            ...dynamicMcpState.clients,
+            ...sdkClients.filter(client => !isComputerUseMCPServer(client.name)),
+            ...dynamicMcpState.clients.filter(client => !isComputerUseMCPServer(client.name)),
           ]
           registerElicitationHandlers(allMcpClients)
           // Channel handlers for servers allowlisted via --channels at
@@ -2033,6 +2914,12 @@ function runHeadlessStreaming(
           }
 
           const allTools = buildAllTools(appState)
+
+          if (mail && (leadMailboxPoll.held || leadMailboxPoll.revision !== mail.revision || peek(isActionableMainThread))) {
+            leadMailboxPoll.finalDrainDone = false
+            await returnClaimedMailboxMessages(TEAM_LEAD_NAME, mail.teamName, mail.messages)
+            continue
+          }
 
           for (const uuid of batchUuids) {
             notifyCommandLifecycle(uuid, 'started')
@@ -2047,28 +2934,12 @@ function runHeadlessStreaming(
               typeof command.value === 'string' ? command.value : ''
             const notification = parseTaskNotificationXml(notificationText)
 
-            // Only emit a task_notification SDK event when a <status> tag is
-            // present — that means this is a terminal notification (completed/
-            // failed/stopped). Stream events from enqueueStreamEvent carry no
-            // <status> (they're progress pings); emitting them here would
-            // default to 'completed' and falsely close the task for SDK
-            // consumers. Terminal bookends are now emitted directly via
-            // emitTaskTerminatedSdk, so skipping statusless events is safe.
-            if (notification.status) {
-              output.enqueue({
-                type: 'system',
-                subtype: 'task_notification',
-                task_id: notification.taskId,
-                tool_use_id: notification.toolUseId,
-                status: notification.status,
-                output_file: notification.outputFile,
-                summary: notification.summary,
-                result: notification.result,
-                workflow_run_id: notification.workflowRunId,
-                usage: notification.usage,
-                session_id: getSessionId(),
-                uuid: randomUUID(),
-              })
+            publishTaskNotification(command)
+            if (suppressBackgroundTaskFollowUp) {
+              for (const uuid of batchUuids) {
+                notifyCommandLifecycle(uuid, 'completed')
+              }
+              continue
             }
             if (
               !shouldForwardTaskNotificationToModel(notification, {
@@ -2096,6 +2967,9 @@ function runHeadlessStreaming(
           suggestionState.abortController = null
           suggestionState.pendingSuggestion = null
           suggestionState.pendingLastEmittedEntry = null
+          // A new message from the user replaces a prediction still owed to
+          // an earlier turn that was waiting on background agents.
+          if (userStartedTurn) suggestionState.deferredUntilAgentsSettle = false
           if (suggestionState.lastEmitted) {
             if (command.mode === 'prompt') {
               // SDK user messages enqueue ContentBlockParam[], not a plain string
@@ -2133,6 +3007,11 @@ function runHeadlessStreaming(
           // const-capture: TS loses `while ((command = dequeue()))` narrowing
           // inside the closure.
           const cmd = command
+          const requiredComputerUse = requiresComputerUse(cmd) && !isPendingSessionMessage(cmd.uuid)
+            ? { unavailableMessage: computerUseUnavailableMessage(computerUseMcp.unavailableReason()) }
+            : undefined
+          askInFlight = true
+          try {
           await runWithWorkload(cmd.workload ?? options.workload, async () => {
             for await (const message of ask({
               commands: uniqBy(
@@ -2142,6 +3021,11 @@ function runHeadlessStreaming(
               prompt: input,
               promptUuid: cmd.uuid,
               isMeta: cmd.isMeta,
+              ...(cmd.isSynthetic ? { isSynthetic: true } : {}),
+              // Same derivation as handlePromptSubmit: a task notification that
+              // starts its own turn is not the user's input.
+              origin: cmd.origin ?? (cmd.mode === 'task-notification' ? ({ kind: 'task-notification' } as const) : undefined),
+              ...(extraPrompts ? { extraPrompts } : {}),
               cwd: cwd(),
               tools: allTools,
               verbose: options.verbose,
@@ -2188,11 +3072,17 @@ function runHeadlessStreaming(
                 ),
               agents: currentAgents,
               orphanedPermission: cmd.orphanedPermission,
-              setSDKStatus: status => {
+              requiredComputerUse,
+              setSDKStatus: (status, detail) => {
                 output.enqueue({
                   type: 'system',
                   subtype: 'status',
                   status,
+                  ...(detail?.compactProgress && {
+                    compact_progress: {
+                      output_chars: detail.compactProgress.outputChars,
+                    },
+                  }),
                   session_id: getSessionId(),
                   uuid: randomUUID(),
                 })
@@ -2204,6 +3094,12 @@ function runHeadlessStreaming(
               forwardMessagesToBridge()
 
               if (message.type === 'result') {
+                // Persist any Goal cleared anchor queued during an in-flight
+                // interrupt AFTER QueryEngine has finished appending its own
+                // interruption message so parentUuid chains linearly with no fork.
+                askInFlight = false
+                await persistPendingGoalClearedMessages()
+
                 // Flush pending SDK events so they appear before result on the stream.
                 for (const event of drainSdkEvents()) {
                   output.enqueue(event)
@@ -2212,12 +3108,9 @@ function runHeadlessStreaming(
                 // Hold-back: don't emit result while background agents are running
                 const currentState = getAppState()
                 if (
-                  getRunningTasks(currentState).some(
-                    t =>
-                      (t.type === 'local_agent' ||
-                        t.type === 'local_workflow') &&
-                      isBackgroundTask(t),
-                  )
+                  !suppressBackgroundTaskFollowUp &&
+                  (hasRunningBackgroundAgentTasks(currentState) ||
+                    hasPendingBackgroundAgentNotifications(currentState))
                 ) {
                   heldBackResult = message
                 } else {
@@ -2234,6 +3127,10 @@ function runHeadlessStreaming(
               }
             }
           }) // end runWithWorkload
+          } finally {
+            askInFlight = false
+            await persistPendingGoalClearedMessages()
+          }
 
           for (const uuid of batchUuids) {
             notifyCommandLifecycle(uuid, 'completed')
@@ -2261,97 +3158,48 @@ function runHeadlessStreaming(
             )
           }
 
-          // Generate and emit prompt suggestion for SDK consumers
-          if (
-            options.promptSuggestions &&
-            !isEnvDefinedFalsy(process.env.CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION)
-          ) {
-            // TS narrows suggestionState to never in the while loop body;
-            // cast via unknown to reset narrowing.
-            const state = suggestionState as unknown as typeof suggestionState
-            state.abortController?.abort()
-            const localAbort = new AbortController()
-            suggestionState.abortController = localAbort
-
-            const cacheSafeParams = getLastCacheSafeParams()
-            if (!cacheSafeParams) {
-              logSuggestionSuppressed(
-                'sdk_no_params',
-                undefined,
-                undefined,
-                'sdk',
-              )
-            } else {
-              // Use a ref object so the IIFE's finally can compare against its own
-              // promise without a self-reference (which upsets TypeScript's flow analysis).
-              const ref: { promise: Promise<void> | null } = { promise: null }
-              ref.promise = (async () => {
-                try {
-                  const result = await tryGenerateSuggestion(
-                    localAbort,
-                    mutableMessages,
-                    getAppState,
-                    cacheSafeParams,
-                    'sdk',
-                  )
-                  if (!result || localAbort.signal.aborted) return
-                  const suggestionMsg = {
-                    type: 'prompt_suggestion' as const,
-                    suggestion: result.suggestion,
-                    uuid: randomUUID(),
-                    session_id: getSessionId(),
-                  }
-                  const lastEmittedEntry = {
-                    text: result.suggestion,
-                    emittedAt: Date.now(),
-                    promptId: result.promptId,
-                    generationRequestId: result.generationRequestId,
-                  }
-                  // Defer emission if the result is being held for background agents,
-                  // so that prompt_suggestion always arrives after result.
-                  // Only set lastEmitted when the suggestion is actually delivered
-                  // to the consumer; deferred suggestions may be discarded before
-                  // delivery if a new command arrives first.
-                  if (heldBackResult) {
-                    suggestionState.pendingSuggestion = suggestionMsg
-                    suggestionState.pendingLastEmittedEntry = {
-                      text: lastEmittedEntry.text,
-                      promptId: lastEmittedEntry.promptId,
-                      generationRequestId: lastEmittedEntry.generationRequestId,
-                    }
-                  } else {
-                    suggestionState.lastEmitted = lastEmittedEntry
-                    output.enqueue(suggestionMsg)
-                  }
-                } catch (error) {
-                  if (
-                    error instanceof Error &&
-                    (error.name === 'AbortError' ||
-                      error.name === 'APIUserAbortError')
-                  ) {
-                    logSuggestionSuppressed(
-                      'aborted',
-                      undefined,
-                      undefined,
-                      'sdk',
-                    )
-                    return
-                  }
-                  logError(toError(error))
-                } finally {
-                  if (suggestionState.inflightPromise === ref.promise) {
-                    suggestionState.inflightPromise = null
-                  }
-                }
-              })()
-              suggestionState.inflightPromise = ref.promise
-            }
-          }
+          // Generate and emit prompt suggestion for SDK consumers.
+          const suggestionContext = takeSdkSuggestionContext(suggestionState, {
+            enabled:
+              !!options.promptSuggestions &&
+              !isEnvDefinedFalsy(process.env.CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION),
+            userStartedTurn,
+            resultHeld: heldBackResult !== null,
+            cacheSafeParams: getLastCacheSafeParams(),
+            cacheSafeParamsAtTurnStart,
+          })
+          if (suggestionContext) startPushSuggestion(suggestionContext)
 
           // Log headless profiler metrics for this turn and start next turn
           logHeadlessProfilerTurn()
           logQueryProfileReport()
           headlessProfilerStartTurn()
+        }
+      }
+
+      const flushHeldBackResult = () => {
+        if (!heldBackResult) return
+        output.enqueue(heldBackResult)
+        heldBackResult = null
+        // Agents settled without a follow-up turn: predict for the finished
+        // user turn now that its result is out.
+        const owedContext = takeOwedSdkSuggestionContext(
+          suggestionState,
+          !!options.promptSuggestions,
+          getLastCacheSafeParams(),
+        )
+        if (owedContext) startPushSuggestion(owedContext)
+        if (suggestionState.pendingSuggestion) {
+          output.enqueue(suggestionState.pendingSuggestion)
+          // Now that the suggestion is actually delivered, record it for acceptance tracking
+          if (suggestionState.pendingLastEmittedEntry) {
+            suggestionState.lastEmitted = {
+              ...suggestionState.pendingLastEmittedEntry,
+              emittedAt: Date.now(),
+            }
+            suggestionState.pendingLastEmittedEntry = null
+          }
+          suggestionState.pendingSuggestion = null
         }
       }
 
@@ -2382,39 +3230,71 @@ function runHeadlessStreaming(
           const hasRunningBg = getRunningTasks(state).some(
             t => isBackgroundTask(t) && t.type !== 'in_process_teammate',
           )
+          const hasRunningBgAgents = hasRunningBackgroundAgentTasks(state)
+          const hasPendingBgAgents =
+            hasRunningBgAgents ||
+            (!suppressBackgroundTaskFollowUp &&
+              hasPendingBackgroundAgentNotifications(state))
           const hasMainThreadQueued = peek(isMainThread) !== undefined
-          const agentFollowUp = deferredAgentNotifications.takeIfSettled(hasRunningBg || hasMainThreadQueued)
+          const agentFollowUp = suppressBackgroundTaskFollowUp
+            ? undefined
+            : deferredAgentNotifications.takeIfSettled(hasPendingBgAgents || hasMainThreadQueued)
           if (agentFollowUp) {
-            enqueue({ mode: 'prompt', value: agentFollowUp, priority: 'later', isMeta: true })
+            enqueue({ mode: 'prompt', value: agentFollowUp, priority: 'later', isMeta: true, origin: { kind: 'task-notification' } })
+          } else if (heldBackResult && !hasPendingBgAgents && !hasMainThreadQueued) {
+            flushHeldBackResult()
           }
-          if (hasRunningBg || hasMainThreadQueued || agentFollowUp) {
+          if (hasRunningBg || hasPendingBgAgents || hasMainThreadQueued || agentFollowUp) {
             waitingForAgents = true
             if (!hasMainThreadQueued && !agentFollowUp) {
               runPhase = 'waiting_for_agents'
-              // No commands ready yet, wait for tasks to complete
-              await sleep(100)
+              let handledLeadMail = false
+              const teamContext = state.teamContext
+              const leadTeamName =
+                teamContext && isTeamLead(teamContext)
+                  ? teamContext.teamName
+                  : undefined
+              if (leadTeamName && !disposed && !leadMailboxPoll.held) {
+                const hasActiveTeammates = hasTeammatesRequiringShutdown(state)
+                const stopKey = `${leadTeamName}:${leadMailboxPoll.revision}`
+                const shouldPollNow =
+                  (hasActiveTeammates || waitingMailboxStopKey !== stopKey) &&
+                  (leadMailboxPoll.revision !== lastWaitingMailboxRevision ||
+                    Date.now() - lastWaitingMailboxPollAt >=
+                      LEAD_MAILBOX_POLL_INTERVAL_MS)
+                if (shouldPollNow) {
+                  lastWaitingMailboxPollAt = Date.now()
+                  lastWaitingMailboxRevision = leadMailboxPoll.revision
+                  const pollResult = await pollLeadMailboxOnce(
+                    () =>
+                      !disposed &&
+                      !askInFlight &&
+                      peek(isActionableMainThread) === undefined,
+                  )
+                  if (pollResult.kind === 'deliver') {
+                    leadMail = pollResult.leadMail
+                    waitingMailboxStopKey = undefined
+                    handledLeadMail = true
+                  } else if (pollResult.kind === 'processed') {
+                    lastWaitingMailboxPollAt = 0
+                    waitingMailboxStopKey = undefined
+                    handledLeadMail = true
+                  } else if (pollResult.kind === 'stop' && !hasActiveTeammates) {
+                    waitingMailboxStopKey = stopKey
+                  }
+                }
+              }
+              if (!handledLeadMail && peek(isMainThread) === undefined) {
+                // No commands ready yet, wait for tasks to complete
+                await sleep(100)
+              }
             }
             // Loop back to drain any newly queued commands
           }
         }
       } while (waitingForAgents)
 
-      if (heldBackResult) {
-        output.enqueue(heldBackResult)
-        heldBackResult = null
-        if (suggestionState.pendingSuggestion) {
-          output.enqueue(suggestionState.pendingSuggestion)
-          // Now that the suggestion is actually delivered, record it for acceptance tracking
-          if (suggestionState.pendingLastEmittedEntry) {
-            suggestionState.lastEmitted = {
-              ...suggestionState.pendingLastEmittedEntry,
-              emittedAt: Date.now(),
-            }
-            suggestionState.pendingLastEmittedEntry = null
-          }
-          suggestionState.pendingSuggestion = null
-        }
-      }
+      flushHeldBackResult()
     } catch (error) {
       // Emit error result message before shutting down
       // Write directly to structuredIO to ensure immediate delivery
@@ -2474,7 +3354,6 @@ function runHeadlessStreaming(
     ) {
       if (peek(isMainThread) === undefined && !inputClosed) {
         scheduleProactiveTick!()
-        return
       }
     }
 
@@ -2488,121 +3367,30 @@ function runHeadlessStreaming(
       return
     }
 
-    // Check for unread teammate messages and process them
-    // This mirrors what useInboxPoller does in interactive REPL mode
-    // Poll until no more messages (teammates may still be working)
-    {
-      const currentAppState = getAppState()
-      const teamContext = currentAppState.teamContext
-
-      if (teamContext && isTeamLead(teamContext)) {
-        const agentName = 'team-lead'
-
-        // Poll for messages while teammates are active
-        // This is needed because teammates may send messages while we're waiting
-        // Keep polling until the team is shut down
-        const POLL_INTERVAL_MS = 500
-
+    if (pollingLeadMailbox) return
+    const leadContext = getAppState().teamContext
+    if (leadContext && isTeamLead(leadContext)) {
+      pollingLeadMailbox = true
+      try {
         while (true) {
-          // Check if teammates are still active
-          const refreshedState = getAppState()
-          const hasActiveTeammates =
-            hasActiveInProcessTeammates(refreshedState) ||
-            (refreshedState.teamContext &&
-              Object.keys(refreshedState.teamContext.teammates).length > 0)
-
-          if (!hasActiveTeammates) {
-            logForDebugging(
-              '[print.ts] No more active teammates, stopping poll',
-            )
-            break
-          }
-
-          const unread = await readUnreadMessages(
-            agentName,
-            refreshedState.teamContext?.teamName,
+          if (disposed || running) return
+          const pollResult = await pollLeadMailboxOnce(
+            () =>
+              !disposed &&
+              !running &&
+              peek(isActionableMainThread) === undefined,
           )
-
-          if (unread.length > 0) {
-            logForDebugging(
-              `[print.ts] Team-lead found ${unread.length} unread messages`,
-            )
-
-            // Mark as read immediately to avoid duplicate processing
-            await markMessagesAsRead(
-              agentName,
-              refreshedState.teamContext?.teamName,
-            )
-
-            // Process shutdown_approved messages - remove teammates from team file
-            // This mirrors what useInboxPoller does in interactive mode (lines 546-606)
-            const teamName = refreshedState.teamContext?.teamName
-            for (const m of unread) {
-              const shutdownApproval = isShutdownApproved(m.text)
-              if (shutdownApproval && teamName) {
-                const teammateToRemove = shutdownApproval.from
-                logForDebugging(
-                  `[print.ts] Processing shutdown_approved from ${teammateToRemove}`,
-                )
-
-                // Find the teammate ID by name
-                const teammateId = refreshedState.teamContext?.teammates
-                  ? Object.entries(refreshedState.teamContext.teammates).find(
-                      ([, t]) => t.name === teammateToRemove,
-                    )?.[0]
-                  : undefined
-
-                if (teammateId) {
-                  // Remove from team file
-                  removeTeammateFromTeamFile(teamName, {
-                    agentId: teammateId,
-                    name: teammateToRemove,
-                  })
-                  logForDebugging(
-                    `[print.ts] Removed ${teammateToRemove} from team file`,
-                  )
-
-                  // Unassign tasks owned by this teammate
-                  await unassignTeammateTasks(
-                    teamName,
-                    teammateId,
-                    teammateToRemove,
-                    'shutdown',
-                  )
-
-                  // Remove from teamContext in AppState
-                  setAppState(prev => {
-                    if (!prev.teamContext?.teammates) return prev
-                    if (!(teammateId in prev.teamContext.teammates)) return prev
-                    const { [teammateId]: _, ...remainingTeammates } =
-                      prev.teamContext.teammates
-                    return {
-                      ...prev,
-                      teamContext: {
-                        ...prev.teamContext,
-                        teammates: remainingTeammates,
-                      },
-                    }
-                  })
-                }
-              }
-            }
-
-            // Format messages same as useInboxPoller
-            const formatted = unread
-              .map(
-                (m: { from: string; text: string; color?: string }) =>
-                  `<${TEAMMATE_MESSAGE_TAG} teammate_id="${m.from}"${m.color ? ` color="${m.color}"` : ''}>\n${m.text}\n</${TEAMMATE_MESSAGE_TAG}>`,
-              )
-              .join('\n\n')
-
-            // Enqueue and process
-            enqueue({
-              mode: 'prompt',
-              value: formatted,
-              uuid: randomUUID(),
-            })
-            void run()
+          if (disposed || running) return
+          if (pollResult.kind === 'held') {
+            if (leadMailboxPoll.held) break
+            if (peek(isActionableMainThread) !== undefined) { void run(); return }
+            continue
+          }
+          if (pollResult.kind === 'stop') break
+          if (pollResult.kind === 'retry') { await sleep(LEAD_MAILBOX_POLL_INTERVAL_MS); continue }
+          if (pollResult.kind === 'processed') continue
+          if (pollResult.kind === 'deliver') {
+            void run(pollResult.leadMail)
             return // run() will come back here after processing
           }
 
@@ -2613,18 +3401,32 @@ function runHeadlessStreaming(
             logForDebugging(
               '[print.ts] Input closed with active teammates, injecting shutdown prompt',
             )
-            enqueue({
-              mode: 'prompt',
-              value: SHUTDOWN_TEAM_PROMPT,
-              uuid: randomUUID(),
-            })
+            enqueue(createShutdownTeamPrompt())
+            void run()
+            return // run() will come back here after processing
+          }
+
+          // A desktop lead's input never closes: remind it once its approved
+          // team has finished instead.
+          const teamFinishedPrompt = await takeTeamFinishedPrompt(
+            teamFinishedReminder,
+            pollResult.teamName,
+          )
+          if (!pollResult.canDeliver()) continue
+          if (teamFinishedPrompt) {
+            logForDebugging(
+              '[print.ts] Approved team finished, reminding the lead to shut it down',
+            )
+            enqueue(teamFinishedPrompt)
             void run()
             return // run() will come back here after processing
           }
 
           // Wait and check again
-          await sleep(POLL_INTERVAL_MS)
+          await sleep(LEAD_MAILBOX_POLL_INTERVAL_MS)
         }
+      } finally {
+        pollingLeadMailbox = false
       }
     }
 
@@ -2639,26 +3441,16 @@ function runHeadlessStreaming(
 
         // Re-fetch state after potential wait
         const refreshedAppState = getAppState()
-        const refreshedTeamContext = refreshedAppState.teamContext
-        const hasTeamMembersNotCleanedUp =
-          refreshedTeamContext &&
-          Object.keys(refreshedTeamContext.teammates).length > 0
-
-        return (
-          hasTeamMembersNotCleanedUp ||
-          hasActiveInProcessTeammates(refreshedAppState)
-        )
+        return hasTeammatesRequiringShutdown(refreshedAppState)
       })()
+      if (disposed) return
 
       if (hasActiveSwarm) {
         // Team members are idle or pane-based - inject prompt to shut down team
-        enqueue({
-          mode: 'prompt',
-          value: SHUTDOWN_TEAM_PROMPT,
-          uuid: randomUUID(),
-        })
+        enqueue(createShutdownTeamPrompt())
         void run()
       } else {
+        disposed = true
         // Wait for any in-flight push suggestion before closing the output stream.
         if (suggestionState.inflightPromise) {
           await Promise.race([suggestionState.inflightPromise, sleep(5000)])
@@ -2669,7 +3461,14 @@ function runHeadlessStreaming(
         unsubscribeSkillChanges()
         unsubscribeAuthStatus?.()
         statusListeners.delete(rateLimitListener)
+        unsubscribeOrgFastMode()
+        unsubscribeFastModeOverage()
+        unsubscribeFastModeCooldown()
+        unsubscribeFastModeCooldownExpired()
+        unsubscribeCommandQueue()
+        unsubscribeTaskNotifications()
         removeAgentRunMessageSink()
+        sessionMessageInbox.dispose()
         output.done()
       }
     }
@@ -2806,7 +3605,6 @@ function runHeadlessStreaming(
   // The process is complete when the input stream completes and
   // the last generation of the queue has complete.
   void (async () => {
-    let initialized = false
     logForDiagnosticsNoPII('info', 'cli_message_loop_started')
     for await (const message of structuredIO.structuredInput) {
       // Non-user events are handled inline (no queue). started→completed in
@@ -2823,7 +3621,62 @@ function runHeadlessStreaming(
       }
 
       if (message.type === 'control_request') {
-        if (message.request.subtype === 'interrupt') {
+        if (message.request.subtype === 'enqueue_session_message' || message.request.subtype === 'enqueue_scheduled_task') {
+          try {
+            const deliveryUuid = sessionMessageUuid(message.request.message_id)
+            const persisted = !isPendingSessionMessage(deliveryUuid) && await doesMessageExistInSession(
+              getSessionId() as UUID,
+              deliveryUuid,
+            )
+            sendControlResponseSuccess(message, sessionMessageInbox.accept(message.request, persisted))
+            if (message.request.start_if_idle) void run()
+          } catch (error) {
+            sendControlResponseError(message, error instanceof Error ? error.message : String(error))
+          }
+        } else if (message.request.subtype === 'team_runtime_snapshot') {
+          try {
+            const team = readTeamFile(message.request.team_name)
+            const teamContext = buildTeamRuntimeSnapshot(team, message.request.created_at, getSessionId(), getTeamFilePath(message.request.team_name))
+            if (team && teamRuntimeSnapshotHoldsMail(team)) pauseLeadMailboxPoll(leadMailboxPoll)
+            setLeaderTeamName(teamContext.teamName)
+            setAppState(prev => ({ ...prev, teamContext }))
+            sendControlResponseSuccess(message)
+            if (!leadMailboxPoll.held) void run()
+          } catch (error) {
+            sendControlResponseError(message, error instanceof Error ? error.message : String(error))
+          }
+        } else if (message.request.subtype === 'team_runtime_resume') {
+          try {
+            const acknowledgement = confirmTeamRuntimeResume(readTeamFile(message.request.team_name), getSessionId(), message.request)
+            sendControlResponseSuccess(message, acknowledgement)
+            resumeLeadMailboxPoll(leadMailboxPoll, run)
+          } catch (error) {
+            sendControlResponseError(message, error instanceof Error ? error.message : String(error))
+          }
+        } else if (message.request.subtype === 'team_runtime_ended') {
+          // The host ended this team and removed its directories (the user
+          // cancelled or ended it). Let go of it as TeamDelete would, or the
+          // lead could never form another team in this session.
+          const { team_name: endedTeam, created_at: endedAt } = message.request
+          const context = getAppState().teamContext
+          const registered = getRegisteredTeamLifecycle(endedTeam)
+          const attachedAt = context?.createdAt ?? registered?.identity.createdAt
+          if (context?.teamName === endedTeam && (endedAt !== undefined && attachedAt !== undefined
+            ? endedAt === attachedAt
+            : !readTeamFile(endedTeam))) {
+            if (registered?.identity.createdAt === attachedAt) unregisterTeamForSessionCleanup(endedTeam, registered)
+            clearTeammateColors()
+            clearLeaderTeamName()
+            Object.assign(leadMailboxPoll, createLeadMailboxPollState(), { revision: leadMailboxPoll.revision + 1 })
+            setAppState(prev => ({ ...prev, teamContext: undefined, inbox: { messages: [] } }))
+          }
+          sendControlResponseSuccess(message)
+        } else if (message.request.subtype === 'interrupt' || message.request.subtype === 'team_plan_pause') {
+          suppressBackgroundTaskFollowUp = true
+          sessionMessageInbox.cancelQueued(dequeueAllMatching)
+          cancelQueuedTaskNotifications()
+          if (message.request.subtype === 'team_plan_pause') pauseLeadMailboxPoll(leadMailboxPoll)
+          const clearedMessage = clearGoalOnInterrupt()
           // Track escapes for attribution (ant-only feature)
           if (feature('COMMIT_ATTRIBUTION')) {
             setAppState(prev => ({
@@ -2834,6 +3687,8 @@ function runHeadlessStreaming(
               },
             }))
           }
+          // Abort immediately before any disk I/O so upstream cancellation and
+          // tool interruption are never delayed by transcript persistence.
           if (abortController) {
             abortController.abort()
           }
@@ -2841,8 +3696,14 @@ function runHeadlessStreaming(
           suggestionState.abortController = null
           suggestionState.lastEmitted = null
           suggestionState.pendingSuggestion = null
+          suggestionState.pendingLastEmittedEntry = null
+          suggestionState.deferredUntilAgentsSettle = false
+          await recordGoalClearedMessage(clearedMessage)
           sendControlResponseSuccess(message)
         } else if (message.request.subtype === 'end_session') {
+          suppressBackgroundTaskFollowUp = true
+          sessionMessageInbox.cancelQueued(dequeueAllMatching)
+          cancelQueuedTaskNotifications()
           logForDebugging(
             `[print.ts] end_session received, reason=${message.request.reason ?? 'unspecified'}`,
           )
@@ -2853,9 +3714,16 @@ function runHeadlessStreaming(
           suggestionState.abortController = null
           suggestionState.lastEmitted = null
           suggestionState.pendingSuggestion = null
+          suggestionState.pendingLastEmittedEntry = null
+          suggestionState.deferredUntilAgentsSettle = false
           sendControlResponseSuccess(message)
           break // exits for-await → falls through to inputClosed=true drain below
         } else if (message.request.subtype === 'initialize') {
+          const profileError = validateAgentProfileInitialize(message.request)
+          if (profileError) {
+            sendControlResponseError(message, profileError)
+            continue
+          }
           // SDK MCP server names from the initialize message
           // Populated by both browser and ProcessTransport sessions
           if (
@@ -2911,6 +3779,11 @@ function runHeadlessStreaming(
             void run()
           }
         } else if (message.request.subtype === 'set_permission_mode') {
+          const profileError = validateAgentProfileControlRequest(message.request.subtype, message.request)
+          if (profileError) {
+            sendControlResponseError(message, profileError)
+            continue
+          }
           const m = message.request // for typescript (TODO: use readonly types to avoid this)
           setAppState(prev => ({
             ...prev,
@@ -2933,10 +3806,32 @@ function runHeadlessStreaming(
               : requestedModel
           activeUserSpecifiedModel = model
           setMainLoopModelOverride(model)
+          syncFastModeForModel(model)
           notifySessionMetadataChanged({ model })
           injectModelSwitchBreadcrumbs(requestedModel, model)
 
           sendControlResponseSuccess(message)
+        } else if (message.request.subtype === 'set_prompt_suggestions') {
+          options.promptSuggestions = message.request.enabled
+          setSdkPromptSuggestions(suggestionState, message.request.enabled, setAppState)
+          sendControlResponseSuccess(message)
+        } else if (message.request.subtype === 'set_fast_mode') {
+          explicitFastModeOverride = message.request.enabled
+          if (message.request.enabled) {
+            clearFastModeCooldown()
+          }
+          const currentModel = getMainLoopModel()
+          const nextFastMode =
+            message.request.enabled &&
+            isFastModeAvailable() &&
+            isFastModeSupportedByModel(currentModel)
+          setAppState(prev => ({
+            ...prev,
+            fastMode: nextFastMode,
+          }))
+          sendControlResponseSuccess(message, {
+            fast_mode_state: getFastModeState(currentModel, nextFastMode),
+          })
         } else if (message.request.subtype === 'set_max_thinking_tokens') {
           if (message.request.max_thinking_tokens === null) {
             options.thinkingConfig = undefined
@@ -2957,17 +3852,32 @@ function runHeadlessStreaming(
           sendControlResponseSuccess(message, getSessionUsageSnapshot())
         } else if (message.request.subtype === 'get_context_usage') {
           try {
+            const mainLoopModel = getMainLoopModel()
+            const savedPrefix = getLastCacheSafeParams()
+            const cacheSafeParams = savedPrefix?.toolUseContext.getAppState === getAppState ? savedPrefix : null
+            const summary = message.request.summaryOnly
+              ? collectContextSummary({
+                  messages: mutableMessages,
+                  mainLoopModel,
+                  cacheSafeParams,
+                })
+              : null
+            if (summary) {
+              sendControlResponseSuccess(message, { ...summary })
+              continue
+            }
             const appState = getAppState()
             const data = await collectContextData({
               messages: mutableMessages,
               getAppState,
               options: {
-                mainLoopModel: getMainLoopModel(),
+                mainLoopModel,
                 tools: buildAllTools(appState),
                 agentDefinitions: appState.agentDefinitions,
                 customSystemPrompt: options.systemPrompt,
                 appendSystemPrompt: options.appendSystemPrompt,
                 estimateOnly: Boolean(message.request.estimateOnly),
+                cacheSafeParams,
               },
             })
             sendControlResponseSuccess(message, { ...data })
@@ -3051,6 +3961,11 @@ function runHeadlessStreaming(
           }
           sendControlResponseSuccess(message)
         } else if (message.request.subtype === 'mcp_set_servers') {
+          const profileError = validateAgentProfileControlRequest(message.request.subtype, message.request)
+          if (profileError) {
+            sendControlResponseError(message, profileError)
+            continue
+          }
           const { response, sdkServersChanged } = await applyMcpServerChanges(
             message.request.servers,
           )
@@ -3091,7 +4006,7 @@ function runHeadlessStreaming(
               loadAllPluginsCacheOnly(),
             ])
             if (cmdsR.status === 'fulfilled') {
-              currentCommands = cmdsR.value
+              currentCommands = filterCommandsForHeadlessMode(cmdsR.value)
             } else {
               logError(cmdsR.reason)
             }
@@ -3129,6 +4044,7 @@ function runHeadlessStreaming(
             sendControlResponseError(message, errorMessage(error))
           }
         } else if (message.request.subtype === 'mcp_reconnect') {
+          refreshGlobalConfigFromDisk()
           const currentAppState = getAppState()
           const { serverName } = message.request
           elicitationRegistered.delete(serverName)
@@ -3149,61 +4065,113 @@ function runHeadlessStreaming(
             sendControlResponseError(message, `Server not found: ${serverName}`)
           } else {
             const result = await reconnectMcpServerImpl(serverName, config)
-            // Update appState.mcp with the new client, tools, commands, and resources
-            const prefix = getMcpPrefix(serverName)
-            setAppState(prev => ({
-              ...prev,
-              mcp: {
-                ...prev.mcp,
-                clients: prev.mcp.clients.map(c =>
-                  c.name === serverName ? result.client : c,
-                ),
-                tools: [
-                  ...reject(prev.mcp.tools, t => t.name?.startsWith(prefix)),
-                  ...result.tools,
-                ],
-                commands: [
-                  ...reject(prev.mcp.commands, c =>
+            // If the server was disabled while the reconnect was in flight,
+            // close any fresh connection and keep the disabled state
+            if (isMcpServerDisabledForExecution(serverName)) {
+              if (result.client.type === 'connected') {
+                void result.client.cleanup()
+              }
+              const prefix = getMcpPrefix(serverName)
+              setAppState(prev => ({
+                ...prev,
+                mcp: {
+                  ...prev.mcp,
+                  clients: prev.mcp.clients.map(c =>
+                    c.name === serverName
+                      ? { name: serverName, type: 'disabled' as const, config }
+                      : c,
+                  ),
+                  tools: reject(prev.mcp.tools, t =>
+                    t.name?.startsWith(prefix),
+                  ),
+                  commands: reject(prev.mcp.commands, c =>
                     commandBelongsToServer(c, serverName),
                   ),
-                  ...result.commands,
+                  resources: omit(prev.mcp.resources, serverName),
+                },
+              }))
+              dynamicMcpState = {
+                ...dynamicMcpState,
+                clients: [
+                  ...dynamicMcpState.clients.filter(
+                    c => c.name !== serverName,
+                  ),
+                  { name: serverName, type: 'disabled' as const, config },
                 ],
-                resources:
-                  result.resources && result.resources.length > 0
-                    ? { ...prev.mcp.resources, [serverName]: result.resources }
-                    : omit(prev.mcp.resources, serverName),
-              },
-            }))
-            // Also update dynamicMcpState so run() picks up the new tools
-            // on the next turn (run() reads dynamicMcpState, not appState)
-            dynamicMcpState = {
-              ...dynamicMcpState,
-              clients: [
-                ...dynamicMcpState.clients.filter(c => c.name !== serverName),
-                result.client,
-              ],
-              tools: [
-                ...dynamicMcpState.tools.filter(
+                tools: dynamicMcpState.tools.filter(
                   t => !t.name?.startsWith(prefix),
                 ),
-                ...result.tools,
-              ],
-            }
-            if (result.client.type === 'connected') {
-              registerElicitationHandlers([result.client])
-              reregisterChannelHandlerAfterReconnect(result.client)
+              }
               sendControlResponseSuccess(message)
             } else {
-              const errorMessage =
-                result.client.type === 'failed'
-                  ? (result.client.error ?? 'Connection failed')
-                  : `Server status: ${result.client.type}`
-              sendControlResponseError(message, errorMessage)
+              // Update appState.mcp with the new client, tools, commands, and resources
+              const prefix = getMcpPrefix(serverName)
+              setAppState(prev => ({
+                ...prev,
+                mcp: {
+                  ...prev.mcp,
+                  clients: prev.mcp.clients.map(c =>
+                    c.name === serverName ? result.client : c,
+                  ),
+                  tools: [
+                    ...reject(prev.mcp.tools, t =>
+                      t.name?.startsWith(prefix),
+                    ),
+                    ...result.tools,
+                  ],
+                  commands: [
+                    ...reject(prev.mcp.commands, c =>
+                      commandBelongsToServer(c, serverName),
+                    ),
+                    ...result.commands,
+                  ],
+                  resources:
+                    result.resources && result.resources.length > 0
+                      ? {
+                          ...prev.mcp.resources,
+                          [serverName]: result.resources,
+                        }
+                      : omit(prev.mcp.resources, serverName),
+                },
+              }))
+              // Also update dynamicMcpState so run() picks up the new tools
+              // on the next turn (run() reads dynamicMcpState, not appState)
+              dynamicMcpState = {
+                ...dynamicMcpState,
+                clients: [
+                  ...dynamicMcpState.clients.filter(
+                    c => c.name !== serverName,
+                  ),
+                  result.client,
+                ],
+                tools: [
+                  ...dynamicMcpState.tools.filter(
+                    t => !t.name?.startsWith(prefix),
+                  ),
+                  ...result.tools,
+                ],
+              }
+              if (result.client.type === 'connected') {
+                registerElicitationHandlers([result.client])
+                reregisterChannelHandlerAfterReconnect(result.client)
+                sendControlResponseSuccess(message)
+              } else {
+                const errorMessage =
+                  result.client.type === 'failed'
+                    ? (result.client.error ?? 'Connection failed')
+                    : `Server status: ${result.client.type}`
+                sendControlResponseError(message, errorMessage)
+              }
             }
           }
         } else if (message.request.subtype === 'mcp_toggle') {
           const currentAppState = getAppState()
-          const { serverName, enabled } = message.request
+          const { serverName, alreadyPersisted } = message.request
+          // API requests already wrote project settings. A delayed control
+          // request must apply current state rather than undo a newer toggle.
+          const enabled = alreadyPersisted
+            ? !isMcpServerDisabledForExecution(serverName)
+            : message.request.enabled
           elicitationRegistered.delete(serverName)
           // Gate must match the client-lookup spread below (which
           // includes sdkClients and dynamicMcpState.clients). Same fix as
@@ -3217,79 +4185,119 @@ function runHeadlessStreaming(
               ?.config ??
             null
 
-          if (!config) {
-            sendControlResponseError(message, `Server not found: ${serverName}`)
-          } else if (!enabled) {
-            // Disabling: persist + disconnect (matches TUI toggleMcpServer behavior)
-            setMcpServerEnabled(serverName, false)
-            const client = [
-              ...mcpClients,
-              ...sdkClients,
-              ...dynamicMcpState.clients,
-              ...currentAppState.mcp.clients,
-            ].find(c => c.name === serverName)
-            if (client && client.type === 'connected') {
-              await clearServerCache(serverName, config)
-            }
-            // Update appState.mcp to reflect disabled status and remove tools/commands/resources
+          const markDisabled = (cfg: NonNullable<typeof config>) => {
             const prefix = getMcpPrefix(serverName)
+            const keepTool = (tool: Tool) =>
+              tool.mcpInfo?.serverName !== serverName && !tool.name?.startsWith(prefix)
+            tools = tools.filter(keepTool)
+            sdkTools = sdkTools.filter(keepTool)
+            const disabled = { name: serverName, type: 'disabled' as const, config: cfg }
+            mcpClients = mcpClients.map(client => client.name === serverName ? disabled : client)
+            sdkClients = sdkClients.map(client => client.name === serverName ? disabled : client)
+            dynamicMcpState = {
+              ...dynamicMcpState,
+              clients: [...dynamicMcpState.clients.filter(client => client.name !== serverName), disabled],
+              tools: dynamicMcpState.tools.filter(keepTool),
+            }
             setAppState(prev => ({
               ...prev,
               mcp: {
                 ...prev.mcp,
                 clients: prev.mcp.clients.map(c =>
                   c.name === serverName
-                    ? { name: serverName, type: 'disabled' as const, config }
+                    ? { name: serverName, type: 'disabled' as const, config: cfg }
                     : c,
                 ),
-                tools: reject(prev.mcp.tools, t => t.name?.startsWith(prefix)),
+                tools: prev.mcp.tools.filter(keepTool),
                 commands: reject(prev.mcp.commands, c =>
                   commandBelongsToServer(c, serverName),
                 ),
                 resources: omit(prev.mcp.resources, serverName),
               },
             }))
+          }
+
+          if (!config) {
+            sendControlResponseError(message, `Server not found: ${serverName}`)
+          } else if (!enabled) {
+            // Disabling: persist + disconnect (matches TUI toggleMcpServer behavior)
+            if (!alreadyPersisted) setMcpServerEnabled(serverName, false)
+            const sdkConnections = sdkClients.filter(client => client.name === serverName)
+            markDisabled(config)
+            // Pending transports also need invalidation: they may finish their
+            // handshake after the disabled state has already been published.
+            await Promise.all([
+              clearServerCache(serverName, config),
+              ...sdkConnections.map(client => client.type === 'connected' ? client.cleanup() : undefined),
+            ])
             sendControlResponseSuccess(message)
           } else {
             // Enabling: persist + reconnect
-            setMcpServerEnabled(serverName, true)
+            if (!alreadyPersisted) setMcpServerEnabled(serverName, true)
             const result = await reconnectMcpServerImpl(serverName, config)
-            // Update appState.mcp with the new client, tools, commands, and resources
-            // This ensures the LLM sees updated tools after enabling the server
-            const prefix = getMcpPrefix(serverName)
-            setAppState(prev => ({
-              ...prev,
-              mcp: {
-                ...prev.mcp,
-                clients: prev.mcp.clients.map(c =>
-                  c.name === serverName ? result.client : c,
-                ),
-                tools: [
-                  ...reject(prev.mcp.tools, t => t.name?.startsWith(prefix)),
-                  ...result.tools,
-                ],
-                commands: [
-                  ...reject(prev.mcp.commands, c =>
-                    commandBelongsToServer(c, serverName),
-                  ),
-                  ...result.commands,
-                ],
-                resources:
-                  result.resources && result.resources.length > 0
-                    ? { ...prev.mcp.resources, [serverName]: result.resources }
-                    : omit(prev.mcp.resources, serverName),
-              },
-            }))
-            if (result.client.type === 'connected') {
-              registerElicitationHandlers([result.client])
-              reregisterChannelHandlerAfterReconnect(result.client)
+            // If the server was disabled while the reconnect was in flight,
+            // close any fresh connection and keep the disabled state
+            if (isMcpServerDisabledForExecution(serverName)) {
+              if (result.client.type === 'connected') {
+                void result.client.cleanup()
+              }
+              markDisabled(config)
               sendControlResponseSuccess(message)
             } else {
-              const errorMessage =
-                result.client.type === 'failed'
-                  ? (result.client.error ?? 'Connection failed')
-                  : `Server status: ${result.client.type}`
-              sendControlResponseError(message, errorMessage)
+              // Update appState.mcp with the new client, tools, commands, and resources
+              // This ensures the LLM sees updated tools after enabling the server
+              const prefix = getMcpPrefix(serverName)
+              setAppState(prev => ({
+                ...prev,
+                mcp: {
+                  ...prev.mcp,
+                  clients: prev.mcp.clients.map(c =>
+                    c.name === serverName ? result.client : c,
+                  ),
+                  tools: [
+                    ...reject(prev.mcp.tools, t =>
+                      t.name?.startsWith(prefix),
+                    ),
+                    ...result.tools,
+                  ],
+                  commands: [
+                    ...reject(prev.mcp.commands, c =>
+                      commandBelongsToServer(c, serverName),
+                    ),
+                    ...result.commands,
+                  ],
+                  resources:
+                    result.resources && result.resources.length > 0
+                      ? {
+                          ...prev.mcp.resources,
+                          [serverName]: result.resources,
+                        }
+                      : omit(prev.mcp.resources, serverName),
+                },
+              }))
+              dynamicMcpState = {
+                ...dynamicMcpState,
+                clients: [...dynamicMcpState.clients.filter(client => client.name !== serverName), result.client],
+                tools: [
+                  ...dynamicMcpState.tools.filter(tool =>
+                    tool.mcpInfo?.serverName !== serverName && !tool.name?.startsWith(prefix),
+                  ),
+                  ...result.tools,
+                ],
+              }
+              mcpClients = mcpClients.map(client => client.name === serverName ? result.client : client)
+              sdkClients = sdkClients.map(client => client.name === serverName ? result.client : client)
+              if (result.client.type === 'connected') {
+                registerElicitationHandlers([result.client])
+                reregisterChannelHandlerAfterReconnect(result.client)
+                sendControlResponseSuccess(message)
+              } else {
+                const errorMessage =
+                  result.client.type === 'failed'
+                    ? (result.client.error ?? 'Connection failed')
+                    : `Server status: ${result.client.type}`
+                sendControlResponseError(message, errorMessage)
+              }
             }
           }
         } else if (message.request.subtype === 'channel_enable') {
@@ -3377,7 +4385,7 @@ function runHeadlessStreaming(
               const fullFlowPromise = oauthPromise
                 .then(async () => {
                   // Don't reconnect if the server was disabled during the OAuth flow
-                  if (isMcpServerDisabled(serverName)) {
+                  if (isMcpServerDisabledForExecution(serverName)) {
                     return
                   }
                   // Skip reconnect if the manual callback path was used —
@@ -3391,6 +4399,23 @@ function runHeadlessStreaming(
                     serverName,
                     config,
                   )
+                  // If the server was disabled while the reconnect was in
+                  // flight, close any fresh connection and keep the disabled
+                  // state
+                  if (isMcpServerDisabledForExecution(serverName)) {
+                    setAppState(prev => {
+                      const disabled = disableStaleMcpReconnect(
+                        serverName,
+                        config,
+                        result.client,
+                        prev.mcp,
+                        dynamicMcpState,
+                      )
+                      dynamicMcpState = disabled.dynamic
+                      return { ...prev, mcp: disabled.mcp }
+                    })
+                    return
+                  }
                   const prefix = getMcpPrefix(serverName)
                   setAppState(prev => ({
                     ...prev,
@@ -3745,6 +4770,7 @@ function runHeadlessStreaming(
           const newModel = getMainLoopModel()
           if (newModel !== prevModel) {
             activeUserSpecifiedModel = newModel
+            syncFastModeForModel(newModel)
             const modelArg = incoming.model ? String(incoming.model) : 'default'
             notifySessionMetadataChanged({ model: newModel })
             injectModelSwitchBreadcrumbs(modelArg, newModel)
@@ -3769,16 +4795,28 @@ function runHeadlessStreaming(
           })
         } else if (message.request.subtype === 'stop_task') {
           const { task_id: taskId } = message.request
-          try {
-            await stopTask(taskId, {
-              getAppState,
-              setAppState,
-            })
-            sendControlResponseSuccess(message, {})
-          } catch (error) {
-            sendControlResponseError(message, errorMessage(error))
+          const result = await stopTaskFromControlRequest(taskId, {
+            getAppState,
+            setAppState,
+          })
+          if (result.ok) {
+            // alreadyGone: the registry already evicted the task (it
+            // terminated earlier, or the process restarted). Tell the caller
+            // explicitly so it can converge its stale "running" entry instead
+            // of surfacing "No task found with ID" to the user.
+            sendControlResponseSuccess(
+              message,
+              result.alreadyGone ? { stopped: false, reason: 'not_found' } : {},
+            )
+          } else {
+            sendControlResponseError(message, result.message)
           }
         } else if (message.request.subtype === 'send_agent_message') {
+          const profileError = validateAgentProfileControlRequest(message.request.subtype, message.request)
+          if (profileError) {
+            sendControlResponseError(message, profileError)
+            continue
+          }
           const agentId = message.request.agent_id.trim()
           const content = message.request.content.trim()
           if (!agentId || !content) {
@@ -3793,7 +4831,12 @@ function runHeadlessStreaming(
               isLocalAgentTask(task) &&
               !isMainSessionTask(task)
             ) {
-              queuePendingMessage(agentId, content, setAppState)
+              queuePendingMessage(
+                agentId,
+                content,
+                setAppState,
+                getAgentProfile() === 'lean' ? [createUserMessage({ content, origin: { kind: 'human' } })] : undefined,
+              )
               sendControlResponseSuccess(message, {
                 agent_id: agentId,
                 delivery: 'queued',
@@ -3866,40 +4909,27 @@ function runHeadlessStreaming(
               sendControlResponseError(message, errorMessage(e))
             }
           })()
+        } else if (message.request.subtype === 'cancel_side_question') {
+          const controller = sideQuestionControllers.get(message.request.question_id)
+          controller?.abort(new Error('Side question cancelled'))
+          sendControlResponseSuccess(message, { cancelled: Boolean(controller) })
         } else if (message.request.subtype === 'side_question') {
-          // Same fire-and-forget pattern as generate_session_title above —
-          // the forked agent's API roundtrip must not block the stdin loop.
-          //
-          // The snapshot captured by stopHooks (for querySource === 'sdk')
-          // holds the exact systemPrompt/userContext/systemContext/messages
-          // sent on the last main-thread turn. Reusing them gives a byte-
-          // identical prefix → prompt cache hit.
-          //
-          // Fallback (resume before first turn completes — no snapshot yet):
-          // rebuild from scratch. buildSideQuestionFallbackParams mirrors
-          // QueryEngine.ts:ask()'s system prompt assembly (including
-          // --system-prompt / --append-system-prompt) so the rebuilt prefix
-          // matches in the common case. May still miss the cache for
-          // coordinator mode or memory-mechanics extras — acceptable, the
-          // alternative is the side question failing entirely.
-          const { question } = message.request
+          // Register synchronously so a following cancel request can find the
+          // fork even while fallback context is being assembled.
+          const { question, history, question_id } = message.request
+          const questionId = question_id ?? message.request_id
+          if (sideQuestionControllers.has(questionId)) {
+            sendControlResponseError(message, 'Side question already running')
+            continue
+          }
+          const controller = createAbortController()
+          sideQuestionControllers.set(questionId, controller)
+          const currentMessages = mutableMessages.slice()
           void (async () => {
             try {
               const saved = getLastCacheSafeParams()
               const cacheSafeParams = saved
-                ? {
-                    ...saved,
-                    // If the last turn was interrupted, the snapshot holds an
-                    // already-aborted controller; createChildAbortController in
-                    // createSubagentContext would propagate it and the fork
-                    // would die before sending a request. The controller is
-                    // not part of the cache key — swapping in a fresh one is
-                    // safe. Same guard as generate_session_title above.
-                    toolUseContext: {
-                      ...saved.toolUseContext,
-                      abortController: createAbortController(),
-                    },
-                  }
+                ? { ...saved, forkContextMessages: currentMessages }
                 : await buildSideQuestionFallbackParams({
                     tools: buildAllTools(getAppState()),
                     commands: currentCommands,
@@ -3908,7 +4938,7 @@ function runHeadlessStreaming(
                       ...sdkClients,
                       ...dynamicMcpState.clients,
                     ],
-                    messages: mutableMessages,
+                    messages: currentMessages,
                     readFileState,
                     getAppState,
                     setAppState,
@@ -3917,13 +4947,58 @@ function runHeadlessStreaming(
                     thinkingConfig: options.thinkingConfig,
                     agents: currentAgents,
                   })
-              const result = await runSideQuestion({
-                question,
-                cacheSafeParams,
-              })
+              const result = await runSideQuestion({ question, history, cacheSafeParams, signal: controller.signal })
               sendControlResponseSuccess(message, { response: result.response })
             } catch (e) {
               sendControlResponseError(message, errorMessage(e))
+            } finally {
+              sideQuestionControllers.delete(questionId)
+            }
+          })()
+        } else if (message.request.subtype === 'cancel_optimize_prompt') {
+          const controller = promptOptimizeControllers.get(message.request.request_id)
+          controller?.abort(new Error('Prompt optimization cancelled'))
+          sendControlResponseSuccess(message, { cancelled: Boolean(controller) })
+        } else if (message.request.subtype === 'optimize_prompt') {
+          // Register synchronously so a following cancel request can find the
+          // fork even while fallback context is being assembled.
+          const { prompt, request_id } = message.request
+          const optimizeId = request_id ?? message.request_id
+          if (promptOptimizeControllers.has(optimizeId)) {
+            sendControlResponseError(message, 'Prompt optimization already running')
+            continue
+          }
+          const controller = createAbortController()
+          promptOptimizeControllers.set(optimizeId, controller)
+          const currentMessages = mutableMessages.slice()
+          void (async () => {
+            try {
+              const saved = getLastCacheSafeParams()
+              const cacheSafeParams = saved
+                ? { ...saved, forkContextMessages: currentMessages }
+                : await buildSideQuestionFallbackParams({
+                    tools: buildAllTools(getAppState()),
+                    commands: currentCommands,
+                    mcpClients: [
+                      ...getAppState().mcp.clients,
+                      ...sdkClients,
+                      ...dynamicMcpState.clients,
+                    ],
+                    messages: currentMessages,
+                    readFileState,
+                    getAppState,
+                    setAppState,
+                    customSystemPrompt: options.systemPrompt,
+                    appendSystemPrompt: options.appendSystemPrompt,
+                    thinkingConfig: options.thinkingConfig,
+                    agents: currentAgents,
+                  })
+              const result = await runPromptOptimize({ prompt, cacheSafeParams, signal: controller.signal })
+              sendControlResponseSuccess(message, { optimizedPrompt: result.optimizedPrompt })
+            } catch (e) {
+              sendControlResponseError(message, errorMessage(e))
+            } finally {
+              promptOptimizeControllers.delete(optimizeId)
             }
           })()
         } else if (
@@ -3974,6 +5049,7 @@ function runHeadlessStreaming(
                     const fields = extractInboundMessageFields(msg)
                     if (!fields) return
                     const { content, uuid } = fields
+                    resumeBackgroundTaskFollowUp()
                     enqueue({
                       value: content,
                       mode: 'prompt' as const,
@@ -3989,13 +5065,18 @@ function runHeadlessStreaming(
                     structuredIO.injectControlResponse(response)
                   },
                   onInterrupt() {
+                    suppressBackgroundTaskFollowUp = true
+                    cancelQueuedTaskNotifications()
+                    const clearedMessage = clearGoalOnInterrupt()
                     abortController?.abort()
+                    void recordGoalClearedMessage(clearedMessage)
                   },
                   onSetModel(model) {
                     const resolved =
                       model === 'default' ? getDefaultMainLoopModel() : model
                     activeUserSpecifiedModel = resolved
                     setMainLoopModelOverride(resolved)
+                    syncFastModeForModel(resolved)
                   },
                   onSetMaxThinkingTokens(maxTokens) {
                     if (maxTokens === null) {
@@ -4153,6 +5234,14 @@ function runHeadlessStreaming(
         trackReceivedMessageUuid(message.uuid)
       }
 
+      // Only a human message ends a host pause; SDK notices can still arrive
+      // while the team is stopped.
+      if (!message.isSynthetic) {
+        leadMailboxPoll.held = false
+        leadMailboxPoll.finalDrainDone = false
+        leadMailboxPoll.revision++
+      }
+      resumeBackgroundTaskFollowUp()
       enqueue({
         mode: 'prompt' as const,
         // file_attachments rides the protobuf catchall from the web composer.
@@ -4160,6 +5249,7 @@ function runHeadlessStreaming(
         value: await resolveAndPrepend(message, message.message.content),
         uuid: message.uuid,
         priority: message.priority,
+        ...(message.isSynthetic ? { isSynthetic: true } : {}),
       })
       // Increment prompt count for attribution tracking and save snapshot
       // The snapshot persists promptCount so it survives compaction
@@ -4178,6 +5268,7 @@ function runHeadlessStreaming(
     inputClosed = true
     cronScheduler?.stop()
     if (!running) {
+      disposed = true
       // If a push-suggestion is in-flight, wait for it to emit before closing
       // the output stream (5 s safety timeout to prevent hanging).
       if (suggestionState.inflightPromise) {
@@ -4189,6 +5280,12 @@ function runHeadlessStreaming(
       unsubscribeSkillChanges()
       unsubscribeAuthStatus?.()
       statusListeners.delete(rateLimitListener)
+      unsubscribeOrgFastMode()
+      unsubscribeFastModeOverage()
+      unsubscribeFastModeCooldown()
+      unsubscribeFastModeCooldownExpired()
+      unsubscribeCommandQueue()
+      unsubscribeTaskNotifications()
       removeAgentRunMessageSink()
       output.done()
     }
@@ -4198,6 +5295,7 @@ function runHeadlessStreaming(
 }
 
 export { runHeadlessStreaming as __runHeadlessStreamingForTests }
+export { loadInitialMessages as __loadInitialMessagesForTests }
 
 /**
  * Creates a CanUseToolFn that incorporates a custom permission prompt tool.
@@ -5019,6 +6117,9 @@ async function loadInitialMessages(
             ? { ...result, worktreeSession: undefined }
             : result,
         )
+        // Cd back into the worktree the session was working in, as the
+        // interactive resume does (processResumedConversation).
+        if (!options.forkSession) restoreWorktreeForResume(result.worktreeSession)
 
         // Write mode entry for the resumed session
         if (feature('COORDINATOR_MODE') && coordinatorModeModule) {
@@ -5132,6 +6233,7 @@ async function loadInitialMessages(
       const result = await loadConversationForResume(
         parsedSessionId.sessionId,
         parsedSessionId.jsonlFile || undefined,
+        { resumeSessionAt: options.resumeSessionAt },
       )
 
       // hydrateFromCCRv2InternalEvents writes an empty transcript file for
@@ -5157,23 +6259,6 @@ async function loadInitialMessages(
           gracefulShutdownSync(1)
           return { messages: [] }
         }
-      }
-
-      // Handle resumeSessionAt feature
-      if (options.resumeSessionAt) {
-        const index = result.messages.findIndex(
-          m => m.uuid === options.resumeSessionAt,
-        )
-        if (index < 0) {
-          emitLoadError(
-            `No message found with message.uuid of: ${options.resumeSessionAt}`,
-            options.outputFormat,
-          )
-          gracefulShutdownSync(1)
-          return { messages: [] }
-        }
-
-        result.messages = index >= 0 ? result.messages.slice(0, index + 1) : []
       }
 
       // Match coordinator mode to the resumed session's mode
@@ -5219,6 +6304,9 @@ async function loadInitialMessages(
           ? { ...result, worktreeSession: undefined }
           : result,
       )
+      // Cd back into the worktree the session was working in, as the
+      // interactive resume does (processResumedConversation).
+      if (!options.forkSession) restoreWorktreeForResume(result.worktreeSession)
 
       // Write mode entry for the resumed session
       if (feature('COORDINATOR_MODE') && coordinatorModeModule) {
@@ -5233,6 +6321,11 @@ async function loadInitialMessages(
         agentSetting: result.agentSetting,
       }
     } catch (error) {
+      if (error instanceof ResumeMessageNotFoundError) {
+        emitLoadError(error.message, options.outputFormat)
+        gracefulShutdownSync(1)
+        return { messages: [] }
+      }
       logError(error)
       const errorMessage =
         error instanceof Error
@@ -5501,6 +6594,82 @@ export async function handleMcpSetServers(
 }
 
 /**
+ * Seeds startup-loaded plugin MCP servers (`plugin:*`) into DynamicMcpState
+ * before plugin reload reconciliation so disabling, deleting, or marking a
+ * connector trust-stale removes and cleans up its startup clients and tools.
+ */
+export function mergeStartupPluginMcpState(
+  currentState: DynamicMcpState,
+  startupClients: readonly MCPServerConnection[],
+  startupTools: readonly Tool[],
+): DynamicMcpState {
+  const configs: Record<string, ScopedMcpServerConfig> = {
+    ...currentState.configs,
+  }
+  const clients = [...currentState.clients]
+  const tools = [...currentState.tools]
+  const trackedNames = new Set(Object.keys(configs))
+  const trackedClients = new Set(clients.map(c => c.name))
+  const trackedTools = new Set(tools.map(t => t.name))
+
+  for (const client of startupClients) {
+    if (!client.name.startsWith('plugin:')) continue
+    if (trackedNames.has(client.name)) continue
+    const type = client.config.type
+    if (
+      type !== undefined &&
+      type !== 'stdio' &&
+      type !== 'sse' &&
+      type !== 'http'
+    ) {
+      continue
+    }
+    configs[client.name] = client.config
+    trackedNames.add(client.name)
+    if (!trackedClients.has(client.name)) {
+      clients.push(client)
+      trackedClients.add(client.name)
+    }
+    const prefix = getMcpPrefix(client.name)
+    for (const tool of startupTools) {
+      if (
+        (tool.mcpInfo?.serverName === client.name ||
+          tool.name.startsWith(prefix)) &&
+        !trackedTools.has(tool.name)
+      ) {
+        tools.push(tool)
+        trackedTools.add(tool.name)
+      }
+    }
+  }
+
+  return { clients, tools, configs }
+}
+
+/**
+ * Removes startup snapshot tools and clients for servers whose lifecycle is
+ * now owned (or removed) by DynamicMcpState.
+ */
+export function pruneManagedStartupMcpState(
+  startupTools: Tools,
+  startupClients: MCPServerConnection[],
+  managedServerNames: ReadonlySet<string>,
+): { tools: Tools; clients: MCPServerConnection[] } {
+  if (managedServerNames.size === 0) {
+    return { tools: startupTools, clients: startupClients }
+  }
+  const managedPrefixes = [...managedServerNames].map(getMcpPrefix)
+  return {
+    tools: startupTools.filter(
+      tool =>
+        !(tool.mcpInfo && managedServerNames.has(tool.mcpInfo.serverName)) &&
+        !managedPrefixes.some(prefix => tool.name.startsWith(prefix)),
+    ),
+    clients: startupClients.filter(client => !managedServerNames.has(client.name)),
+  }
+}
+
+/**
  * Reconciles the current set of dynamic MCP servers with a new desired state.
  * Handles additions, removals, and config changes.
  */
@@ -5524,6 +6693,10 @@ export async function reconcileMcpServers(
     const currentConfig = currentState.configs[name]
     const desiredConfigRaw = desiredConfigs[name]
     if (!currentConfig || !desiredConfigRaw) return true
+    // Reconnect servers that previously needed OAuth auth so newly-acquired
+    // tokens take effect on plugin reload even when the URL config is unchanged.
+    const currentClient = currentState.clients.find(c => c.name === name)
+    if (currentClient && currentClient.type === 'needs-auth') return true
     const desiredConfig = toScopedConfig(desiredConfigRaw)
     return !areMcpConfigsEqual(currentConfig, desiredConfig)
   })
@@ -5551,8 +6724,8 @@ export async function reconcileMcpServers(
       await clearServerCache(name, config)
     }
 
-    // Remove tools from this server
-    const prefix = `mcp__${name}__`
+    // Plugin identities contain colons; tools use the normalized MCP prefix.
+    const prefix = getMcpPrefix(name)
     newTools = newTools.filter(t => !t.name.startsWith(prefix))
 
     // Remove from clients list
@@ -5596,6 +6769,21 @@ export async function reconcileMcpServers(
     }
   }
 
+  // Refresh per-tool disablement overlays for unchanged connected servers
+  // so re-enabling or disabling individual connector tools hot-reloads in active sessions.
+  for (const name of toCheck) {
+    if (toReplace.includes(name)) continue
+    const client = newClients.find(c => c.name === name)
+    if (!client || client.type !== 'connected') continue
+    const prefix = getMcpPrefix(name)
+    try {
+      const refreshedTools = await fetchToolsForClient(client)
+      newTools = [...newTools.filter(t => !t.name.startsWith(prefix)), ...refreshedTools]
+    } catch (e) {
+      logError(e)
+    }
+  }
+
   // Build new configs
   const newConfigs: Record<string, ScopedMcpServerConfig> = {}
   for (const name of desiredNames) {
@@ -5622,7 +6810,10 @@ export async function reconcileMcpServers(
     // Remove old dynamic tools
     const nonDynamicTools = prev.mcp.tools.filter(t => {
       for (const serverName of allDynamicServerNames) {
-        if (t.name.startsWith(`mcp__${serverName}__`)) {
+        if (
+          t.mcpInfo?.serverName === serverName ||
+          t.name.startsWith(getMcpPrefix(serverName))
+        ) {
           return false
         }
       }
@@ -5634,12 +6825,25 @@ export async function reconcileMcpServers(
       return !allDynamicServerNames.has(c.name)
     })
 
+    const nextCommands =
+      removed.length > 0
+        ? prev.mcp.commands.filter(
+            c => !removed.some(name => commandBelongsToServer(c, name)),
+          )
+        : prev.mcp.commands
+    const nextResources =
+      removed.length > 0
+        ? omit(prev.mcp.resources, removed)
+        : prev.mcp.resources
+
     return {
       ...prev,
       mcp: {
         ...prev.mcp,
         tools: [...nonDynamicTools, ...newTools],
         clients: [...nonDynamicClients, ...newClients],
+        commands: nextCommands,
+        resources: nextResources,
       },
     }
   })

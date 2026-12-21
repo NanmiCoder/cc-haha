@@ -17,6 +17,7 @@ import type { LoadedPlugin } from '../../types/plugin.js'
 import { logForDebugging } from '../debug.js'
 import { logError } from '../log.js'
 import { getSecureStorage } from '../secureStorage/index.js'
+import { plainTextStorage } from '../secureStorage/plainTextStorage.js'
 import {
   getSettings_DEPRECATED,
   updateSettingsForSource,
@@ -27,13 +28,106 @@ import {
   validateUserConfig,
 } from './mcpbHandler.js'
 import { getPluginDataDir } from './pluginDirectories.js'
+import {
+  deletePluginSecrets,
+  readPluginSecrets,
+  writePluginSecrets,
+} from './pluginSecretStore.js'
 
 export type PluginOptionValues = UserConfigValues
-export type PluginOptionSchema = UserConfigSchema
+export type PluginOptionSchema = Record<
+  string,
+  UserConfigSchema[string] & {
+    options?: string[]
+    placeholder?: string
+  }
+>
+
+function canTouchSystemKeychainLegacy(): boolean {
+  // Never probe or mutate the user's real OS keychain when running inside a
+  // redirected CLAUDE_CONFIG_DIR or test environment.
+  return !process.env.CLAUDE_CONFIG_DIR && process.env.NODE_ENV !== 'test'
+}
+
+function readLegacyPluginSecrets(
+  pluginId: string,
+): { source: 'plaintext' | 'keychain'; secrets: Record<string, string> } | null {
+  const plainSecrets = plainTextStorage.read()?.pluginSecrets?.[pluginId]
+  if (plainSecrets && Object.keys(plainSecrets).length > 0) {
+    return { source: 'plaintext', secrets: plainSecrets }
+  }
+  if (canTouchSystemKeychainLegacy()) {
+    const keychainSecrets = getSecureStorage().read()?.pluginSecrets?.[pluginId]
+    if (keychainSecrets && Object.keys(keychainSecrets).length > 0) {
+      return { source: 'keychain', secrets: keychainSecrets }
+    }
+  }
+  return null
+}
+
+function removeLegacyPluginSecrets(
+  pluginId: string,
+  includeCompositePrefix = false,
+): void {
+  const prefix = `${pluginId}/`
+  const matches = (key: string) =>
+    key === pluginId || (includeCompositePrefix && key.startsWith(prefix))
+
+  const plainData = plainTextStorage.read()
+  if (plainData?.pluginSecrets) {
+    const surviving = Object.entries(plainData.pluginSecrets).filter(
+      ([k]) => !matches(k),
+    )
+    if (surviving.length !== Object.keys(plainData.pluginSecrets).length) {
+      plainTextStorage.update({
+        ...plainData,
+        pluginSecrets:
+          surviving.length > 0 ? Object.fromEntries(surviving) : undefined,
+      })
+    }
+  }
+
+  if (canTouchSystemKeychainLegacy()) {
+    const storage = getSecureStorage()
+    const existing = storage.read()
+    if (existing?.pluginSecrets) {
+      const surviving = Object.entries(existing.pluginSecrets).filter(
+        ([k]) => !matches(k),
+      )
+      if (surviving.length !== Object.keys(existing.pluginSecrets).length) {
+        const result = storage.update({
+          ...existing,
+          pluginSecrets:
+            surviving.length > 0 ? Object.fromEntries(surviving) : undefined,
+        })
+        if (!result.success) {
+          logForDebugging(
+            `removeLegacyPluginSecrets: failed to clear legacy pluginSecrets for ${pluginId} from keychain`,
+            { level: 'warn' },
+          )
+        }
+      }
+    }
+  }
+}
+
+function readSensitiveOptions(pluginId: string): Record<string, string> {
+  try {
+    const vaultSecrets = readPluginSecrets(pluginId)
+    if (vaultSecrets !== null) {
+      return vaultSecrets
+    }
+  } catch (error) {
+    logError(error instanceof Error ? error : new Error(String(error)))
+  }
+
+  const legacy = readLegacyPluginSecrets(pluginId)
+  return legacy?.secrets ?? {}
+}
 
 /**
  * Canonical storage key for a plugin's options in both `settings.pluginConfigs`
- * and `secureStorage.pluginSecrets`. Today this is `plugin.source` — always
+ * and per-plugin encrypted secret storage. Today this is `plugin.source` — always
  * `"${name}@${marketplace}"` (pluginLoader.ts:1400). `plugin.repository` is
  * a backward-compat alias that's set to the same string (1401); don't use it
  * for storage. UI code that manually constructs `` `${name}@${marketplace}` ``
@@ -47,10 +141,10 @@ export function getPluginStorageId(plugin: LoadedPlugin): string {
 
 /**
  * Load saved option values for a plugin, merging non-sensitive (from settings)
- * with sensitive (from secureStorage). SecureStorage wins on key collision.
+ * with sensitive (from per-plugin encrypted secret vault, with legacy
+ * secureStorage fallback). Secret store wins on key collision.
  *
- * Memoized per-pluginId because hooks can fire per-tool-call and each call
- * would otherwise do a settings read + keychain spawn. Cache cleared via
+ * Memoized per-pluginId because hooks can fire per-tool-call. Cache cleared via
  * `clearPluginOptionsCache` when settings change or plugins reload.
  */
 export const loadPluginOptions = memoize(
@@ -59,22 +153,64 @@ export const loadPluginOptions = memoize(
     const nonSensitive =
       settings.pluginConfigs?.[pluginId]?.options ?? ({} as PluginOptionValues)
 
-    // NOTE: storage.read() spawns `security find-generic-password` on macOS
-    // (~50-100ms, synchronous). Mitigated by the memoize above (per-pluginId,
-    // session-lifetime) + keychain's own 30s TTL cache — so one blocking spawn
-    // per session per plugin-with-options. /reload-plugins clears the memoize
-    // and the next hook/MCP-load after that eats a fresh spawn.
-    const storage = getSecureStorage()
-    const sensitive =
-      storage.read()?.pluginSecrets?.[pluginId] ??
-      ({} as Record<string, string>)
+    const sensitive = readSensitiveOptions(pluginId)
 
-    // secureStorage wins on collision — schema determines destination so
+    // Secret storage wins on collision — schema determines destination so
     // collision shouldn't happen, but if a user hand-edits settings.json we
     // trust the more secure source.
     return { ...nonSensitive, ...sensitive }
   },
 )
+
+/**
+ * Return the list of sensitive option keys currently stored for a plugin,
+ * without exposing plaintext secret values.
+ */
+export function listPluginSecretKeys(pluginId: string): string[] {
+  const sensitive = readSensitiveOptions(pluginId)
+  return Object.entries(sensitive)
+    .filter(([, value]) => typeof value === 'string' && value.length > 0)
+    .map(([key]) => key)
+    .sort()
+}
+
+/**
+ * Return non-sensitive configured values plus the key names (never values) of
+ * configured sensitive options. Safe to serialize in REST/UI responses.
+ */
+export function getPluginOptionSummary(
+  pluginId: string,
+  schema?: PluginOptionSchema,
+): {
+  configuredFields: Record<string, string | number | boolean>
+  configuredSecretKeys: string[]
+} {
+  const settings = getSettings_DEPRECATED()
+  const rawNonSensitive = settings.pluginConfigs?.[pluginId]?.options ?? {}
+  const configuredSecretKeys = new Set(listPluginSecretKeys(pluginId))
+  const configuredFields: Record<string, string | number | boolean> = {}
+
+  for (const [key, value] of Object.entries(rawNonSensitive)) {
+    if (schema?.[key]?.sensitive === true || configuredSecretKeys.has(key)) {
+      if (value !== undefined && value !== '') {
+        configuredSecretKeys.add(key)
+      }
+      continue
+    }
+    if (
+      typeof value === 'string' ||
+      typeof value === 'number' ||
+      typeof value === 'boolean'
+    ) {
+      configuredFields[key] = value
+    }
+  }
+
+  return {
+    configuredFields,
+    configuredSecretKeys: [...configuredSecretKeys].sort(),
+  }
+}
 
 export function clearPluginOptionsCache(): void {
   loadPluginOptions.cache?.clear?.()
@@ -82,8 +218,9 @@ export function clearPluginOptionsCache(): void {
 
 /**
  * Save option values, splitting by `schema[key].sensitive`. Non-sensitive go
- * to userSettings; sensitive go to secureStorage. Writes are skipped if nothing
- * in that category is present.
+ * to userSettings; sensitive go to the per-plugin encrypted secret vault
+ * (transparently migrating away from legacy shared secureStorage). Writes are
+ * skipped if nothing in that category is present.
  *
  * Clears the load cache on success so the next `loadPluginOptions` sees fresh.
  */
@@ -109,56 +246,67 @@ export function savePluginOptions(
   const sensitiveKeysInThisSave = new Set(Object.keys(sensitive))
   const nonSensitiveKeysInThisSave = new Set(Object.keys(nonSensitive))
 
-  // secureStorage FIRST — if keychain fails, throw before touching
-  // settings.json so old plaintext (if any) stays as fallback.
-  const storage = getSecureStorage()
-  const existingInSecureStorage =
-    storage.read()?.pluginSecrets?.[pluginId] ?? undefined
-  const secureScrubbed = existingInSecureStorage
+  // Secret vault FIRST — if encrypted write fails, throw before touching
+  // settings.json so old values stay intact as fallback.
+  let existingInVault: Record<string, string> | null = null
+  try {
+    existingInVault = readPluginSecrets(pluginId)
+  } catch {
+    existingInVault = null
+  }
+  const legacyEntry = readLegacyPluginSecrets(pluginId)
+  const existingSensitive =
+    existingInVault !== null
+      ? { ...(legacyEntry?.secrets ?? {}), ...existingInVault }
+      : legacyEntry?.secrets
+  const secureScrubbed = existingSensitive
     ? Object.fromEntries(
-        Object.entries(existingInSecureStorage).filter(
+        Object.entries(existingSensitive).filter(
           ([k]) => !nonSensitiveKeysInThisSave.has(k),
         ),
       )
     : undefined
-  const needSecureScrub =
+  const needSecureScrub = Boolean(
     secureScrubbed &&
-    existingInSecureStorage &&
-    Object.keys(secureScrubbed).length !==
-      Object.keys(existingInSecureStorage).length
-  if (Object.keys(sensitive).length > 0 || needSecureScrub) {
-    const existing = storage.read() ?? {}
-    if (!existing.pluginSecrets) {
-      existing.pluginSecrets = {}
-    }
-    existing.pluginSecrets[pluginId] = {
+      existingSensitive &&
+      Object.keys(secureScrubbed).length !==
+        Object.keys(existingSensitive).length,
+  )
+  const shouldMigrateLegacy = Boolean(legacyEntry)
+
+  if (
+    Object.keys(sensitive).length > 0 ||
+    needSecureScrub ||
+    shouldMigrateLegacy
+  ) {
+    const mergedSecrets: Record<string, string> = {
       ...secureScrubbed,
       ...sensitive,
     }
-    const result = storage.update(existing)
-    if (!result.success) {
-      const err = new Error(
-        `Failed to save sensitive plugin options for ${pluginId} to secure storage`,
-      )
+    try {
+      if (Object.keys(mergedSecrets).length > 0) {
+        writePluginSecrets(pluginId, mergedSecrets)
+      } else {
+        deletePluginSecrets(pluginId)
+      }
+    } catch (error) {
+      const err =
+        error instanceof Error
+          ? error
+          : new Error(
+              `Failed to save sensitive plugin options for ${pluginId} to encrypted secret vault`,
+            )
       logError(err)
       throw err
     }
-    if (result.warning) {
-      logForDebugging(`Plugin secrets save warning: ${result.warning}`, {
-        level: 'warn',
-      })
+
+    if (shouldMigrateLegacy) {
+      removeLegacyPluginSecrets(pluginId, false)
     }
   }
 
-  // settings.json AFTER secureStorage — scrub sensitive keys via explicit
+  // settings.json AFTER secret vault — scrub sensitive keys via explicit
   // undefined (mergeWith deletion pattern).
-  //
-  // TODO: getSettings_DEPRECATED returns MERGED settings across all scopes.
-  // Mutating that and writing to userSettings can leak project-scope
-  // pluginConfigs into ~/.claude/settings.json. Same pattern exists in
-  // saveMcpServerUserConfig. Safe today since pluginConfigs is only ever
-  // written here (user-scope), but will bite if we add project-scoped
-  // plugin options.
   const settings = getSettings_DEPRECATED()
   const existingInSettings = settings.pluginConfigs?.[pluginId]?.options ?? {}
   const keysToScrubFromSettings = Object.keys(existingInSettings).filter(k =>
@@ -178,6 +326,7 @@ export function savePluginOptions(
       keysToScrubFromSettings.map(k => [k, undefined]),
     ) as Record<string, undefined>
     settings.pluginConfigs[pluginId].options = {
+      ...existingInSettings,
       ...nonSensitive,
       ...scrubbed,
     } as PluginOptionValues
@@ -194,38 +343,14 @@ export function savePluginOptions(
 }
 
 /**
- * Delete all stored option values for a plugin — both the non-sensitive
- * `settings.pluginConfigs[pluginId]` entry and the sensitive
- * `secureStorage.pluginSecrets[pluginId]` entry.
- *
- * Call this when the LAST installation of a plugin is uninstalled (i.e.,
- * alongside `markPluginVersionOrphaned`). Don't call on every uninstall —
- * a plugin can be installed in multiple scopes and the user's config should
- * survive removing it from one scope while it remains in another.
- *
- * Best-effort: keychain write failure is logged but doesn't throw, since
- * the uninstall itself succeeded and we don't want to surface a confusing
- * "uninstall failed" message for a cleanup side-effect.
+ * Delete all stored option values for a plugin — the non-sensitive
+ * `settings.pluginConfigs[pluginId]` entry, the per-plugin encrypted secret
+ * file, and any legacy `secureStorage.pluginSecrets[pluginId]` entry.
  */
 export function deletePluginOptions(pluginId: string): void {
-  // Settings side — also wipes the legacy mcpServers sub-key (same story:
-  // orphaned on uninstall, never cleaned up before this PR).
-  //
-  // Use `undefined` (not `delete`) because `updateSettingsForSource` merges
-  // via `mergeWith` — absent keys are ignored, only `undefined` triggers
-  // removal. Cast is deliberate (CLAUDE.md's 10% case): adding z.undefined()
-  // to the schema instead (like enabledPlugins:466 does) leaks
-  // `| {[k: string]: unknown}` into the public SDK type, which subsumes the
-  // real object arm and kills excess-property checks for SDK consumers. The
-  // mergeWith-deletion contract is internal plumbing — it shouldn't shape
-  // the Zod schema. enabledPlugins gets away with it only because its other
-  // arms (string[] | boolean) are non-objects that stay distinct.
   const settings = getSettings_DEPRECATED()
   type PluginConfigs = NonNullable<typeof settings.pluginConfigs>
   if (settings.pluginConfigs?.[pluginId]) {
-    // Partial<Record<K,V>> = Record<K, V | undefined> — gives us the widening
-    // for the undefined value, and Partial-of-X overlaps with X so the cast
-    // is a narrowing TS accepts (same approach as marketplaceManager.ts:1795).
     const pluginConfigs: Partial<PluginConfigs> = { [pluginId]: undefined }
     const { error } = updateSettingsForSource('userSettings', {
       pluginConfigs: pluginConfigs as PluginConfigs,
@@ -238,36 +363,16 @@ export function deletePluginOptions(pluginId: string): void {
     }
   }
 
-  // Secure storage side — delete both the top-level pluginSecrets[pluginId]
-  // and any per-server composite keys `${pluginId}/${server}` (from
-  // saveMcpServerUserConfig's sensitive split). `/` prefix match is safe:
-  // plugin IDs are `name@marketplace`, never contain `/`, so
-  // startsWith(`${id}/`) can't false-positive on a different plugin.
-  const storage = getSecureStorage()
-  const existing = storage.read()
-  if (existing?.pluginSecrets) {
-    const prefix = `${pluginId}/`
-    const survivingEntries = Object.entries(existing.pluginSecrets).filter(
-      ([k]) => k !== pluginId && !k.startsWith(prefix),
+  try {
+    deletePluginSecrets(pluginId)
+  } catch (error) {
+    logForDebugging(
+      `deletePluginOptions: failed to remove encrypted secrets for ${pluginId}: ${String(error)}`,
+      { level: 'warn' },
     )
-    if (
-      survivingEntries.length !== Object.keys(existing.pluginSecrets).length
-    ) {
-      const result = storage.update({
-        ...existing,
-        pluginSecrets:
-          survivingEntries.length > 0
-            ? Object.fromEntries(survivingEntries)
-            : undefined,
-      })
-      if (!result.success) {
-        logForDebugging(
-          `deletePluginOptions: failed to clear pluginSecrets for ${pluginId} from keychain`,
-          { level: 'warn' },
-        )
-      }
-    }
   }
+
+  removeLegacyPluginSecrets(pluginId, true)
 
   clearPluginOptionsCache()
 }

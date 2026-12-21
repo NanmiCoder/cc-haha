@@ -27,6 +27,7 @@ import { createAbortController } from '../abortController.js'
 import { formatAgentId } from '../agentId.js'
 import { registerCleanup } from '../cleanupRegistry.js'
 import { logForDebugging } from '../debug.js'
+import type { PermissionMode } from '../permissions/PermissionMode.js'
 import { emitTaskTerminatedSdk } from '../sdkEventQueue.js'
 import { evictTaskOutput } from '../task/diskOutput.js'
 import {
@@ -35,12 +36,16 @@ import {
   STOPPED_DISPLAY_MS,
 } from '../task/framework.js'
 import { createTeammateContext } from '../teammateContext.js'
+import { clearMailbox } from '../teammateMailbox.js'
 import {
   isPerfettoTracingEnabled,
   registerAgent as registerPerfettoAgent,
   unregisterAgent as unregisterPerfettoAgent,
 } from '../telemetry/perfettoTracing.js'
+import { createAgentId } from '../uuid.js'
 import { removeMemberByAgentId } from './teamHelpers.js'
+import { isTeamReviewRequired } from './teamPlanPolicy.js'
+import { readTeamPlan } from './teamPlanStore.js'
 
 type SetAppStateFn = (updater: (prev: AppState) => AppState) => void
 
@@ -69,6 +74,11 @@ export type InProcessSpawnConfig = {
   planModeRequired: boolean
   /** Optional model override for this teammate */
   model?: string
+  /** Set when resuming a teammate: the agent id of its existing transcript.
+   * A fresh spawn gets a new one and starts with an empty inbox. */
+  resumableAgentId?: string
+  /** Permission mode to resume with; defaults from planModeRequired. */
+  permissionMode?: PermissionMode
 }
 
 /**
@@ -79,6 +89,8 @@ export type InProcessSpawnOutput = {
   success: boolean
   /** Full agent ID (format: "name@team") */
   agentId: string
+  /** Identity registered on the task, including its durable transcript id */
+  identity?: TeammateIdentity
   /** Task ID for tracking in AppState */
   taskId?: string
   /** AbortController for this teammate (linked to parent) */
@@ -107,6 +119,9 @@ export async function spawnInProcessTeammate(
 ): Promise<InProcessSpawnOutput> {
   const { name, teamName, prompt, color, planModeRequired, model } = config
   const { setAppState } = context
+  if (isTeamReviewRequired() || await readTeamPlan(teamName)) {
+    return { success: false, agentId: formatAgentId(name, teamName), error: 'Reviewed teams must start from the approved server snapshot, never the in-process backend.' }
+  }
 
   // Generate deterministic agent ID
   const agentId = formatAgentId(name, teamName)
@@ -117,6 +132,12 @@ export async function spawnInProcessTeammate(
   )
 
   try {
+    // A new teammate must not read mail left for an earlier one with this
+    // name; a resumed teammate keeps whatever arrived while it was stopped.
+    if (config.resumableAgentId === undefined) {
+      await clearMailbox(name, teamName)
+    }
+
     // Create independent AbortController for this teammate
     // Teammates should not be aborted when the leader's query is interrupted
     const abortController = createAbortController()
@@ -132,6 +153,7 @@ export async function spawnInProcessTeammate(
       color,
       planModeRequired,
       parentSessionId,
+      resumableAgentId: config.resumableAgentId ?? createAgentId(),
     }
 
     // Create teammate context for AsyncLocalStorage
@@ -170,7 +192,8 @@ export async function spawnInProcessTeammate(
       awaitingPlanApproval: false,
       spinnerVerb: sample(getSpinnerVerbs()),
       pastTenseVerb: sample(TURN_COMPLETION_VERBS),
-      permissionMode: planModeRequired ? 'plan' : 'default',
+      permissionMode:
+        config.permissionMode ?? (planModeRequired ? 'plan' : 'default'),
       isIdle: false,
       shutdownRequested: false,
       lastReportedToolCount: 0,
@@ -197,6 +220,7 @@ export async function spawnInProcessTeammate(
     return {
       success: true,
       agentId,
+      identity,
       taskId,
       abortController,
       teammateContext,
@@ -224,10 +248,10 @@ export async function spawnInProcessTeammate(
  * @param setAppState - AppState setter
  * @returns true if killed successfully
  */
-export function killInProcessTeammate(
+export async function killInProcessTeammate(
   taskId: string,
   setAppState: SetAppStateFn,
-): boolean {
+): Promise<boolean> {
   let killed = false
   let teamName: string | null = null
   let agentId: string | null = null
@@ -298,31 +322,35 @@ export function killInProcessTeammate(
     }
   })
 
-  // Remove from team file (outside state updater to avoid file I/O in callback)
-  if (teamName && agentId) {
-    removeMemberByAgentId(teamName, agentId)
-  }
+  try {
+    // Remove from team file (outside state updater to avoid file I/O in callback)
+    if (teamName && agentId) {
+      await removeMemberByAgentId(teamName, agentId)
+    }
+  } finally {
+    // The task is already stopped. Persistence failures must not suppress its
+    // terminal notification or resource cleanup; the original rejection propagates.
+    if (killed) {
+      void evictTaskOutput(taskId)
+      // notified:true was pre-set so no XML notification fires; close the SDK
+      // task_started bookend directly. The in-process runner's own
+      // completion/failure emit guards on status==='running' so it won't
+      // double-emit after seeing status:killed.
+      emitTaskTerminatedSdk(taskId, 'stopped', {
+        toolUseId,
+        summary: description,
+        ownerAgentId: agentId ?? undefined,
+      })
+      setTimeout(
+        evictTerminalTask.bind(null, taskId, setAppState),
+        STOPPED_DISPLAY_MS,
+      )
+    }
 
-  if (killed) {
-    void evictTaskOutput(taskId)
-    // notified:true was pre-set so no XML notification fires; close the SDK
-    // task_started bookend directly. The in-process runner's own
-    // completion/failure emit guards on status==='running' so it won't
-    // double-emit after seeing status:killed.
-    emitTaskTerminatedSdk(taskId, 'stopped', {
-      toolUseId,
-      summary: description,
-      ownerAgentId: agentId ?? undefined,
-    })
-    setTimeout(
-      evictTerminalTask.bind(null, taskId, setAppState),
-      STOPPED_DISPLAY_MS,
-    )
-  }
-
-  // Release perfetto agent registry entry
-  if (agentId) {
-    unregisterPerfettoAgent(agentId)
+    // Release perfetto agent registry entry
+    if (agentId) {
+      unregisterPerfettoAgent(agentId)
+    }
   }
 
   return killed

@@ -31,10 +31,12 @@ function getElectronMenuMocks() {
 function rendererContextMenuParams({
   isEditable = false,
   selectionText = '',
+  mediaType = 'none',
   editFlags = {},
 }: {
   isEditable?: boolean
   selectionText?: string
+  mediaType?: string
   editFlags?: Partial<{
     canUndo: boolean
     canRedo: boolean
@@ -47,6 +49,9 @@ function rendererContextMenuParams({
   return {
     isEditable,
     selectionText,
+    mediaType,
+    x: 120,
+    y: 80,
     editFlags: {
       canUndo: false,
       canRedo: false,
@@ -84,6 +89,55 @@ describe('Electron application menu service', () => {
     }))).toEqual([
       { role: 'copy', enabled: true },
     ])
+  })
+
+  it('offers Copy Image for images and copies the image under the pointer', () => {
+    const copyImageAt = vi.fn()
+    const template = buildRendererContextMenuTemplate(
+      rendererContextMenuParams({ mediaType: 'image' }),
+      { locale: 'zh', copyImageAt },
+    )
+
+    expect(template).toHaveLength(1)
+    expect(template[0]?.label).toBe('复制图片')
+    template[0]?.click?.({} as never, {} as never, {} as never)
+    expect(copyImageAt).toHaveBeenCalledWith(120, 80)
+  })
+
+  it('keeps image copy out of editable fields and non-image media', () => {
+    const copyImageAt = vi.fn()
+    expect(buildRendererContextMenuTemplate(
+      rendererContextMenuParams({ mediaType: 'video' }),
+      { copyImageAt },
+    )).toEqual([])
+    expect(buildRendererContextMenuTemplate(
+      rendererContextMenuParams({ isEditable: true, mediaType: 'image' }),
+      { copyImageAt },
+    ).map(item => item.role)).toContain('paste')
+  })
+
+  it('wires Copy Image to the window contents when the menu opens on an image', async () => {
+    const menuMocks = getElectronMenuMocks()
+    let contextMenuHandler: ((event: unknown, params: ReturnType<typeof rendererContextMenuParams>) => void) | undefined
+    const copyImageAt = vi.fn()
+    const window = {
+      isDestroyed: () => false,
+      webContents: {
+        copyImageAt,
+        on: vi.fn((event: string, handler: typeof contextMenuHandler) => {
+          if (event === 'context-menu') contextMenuHandler = handler
+        }),
+      },
+    }
+
+    await installRendererContextMenu(window as never, () => 'en')
+    contextMenuHandler?.({}, rendererContextMenuParams({ mediaType: 'image' }))
+
+    const template = menuMocks.buildFromTemplate.mock.calls[0]?.[0] as MenuItemConstructorOptions[]
+    expect(template[0]?.label).toBe('Copy Image')
+    template[0]?.click?.({} as never, {} as never, {} as never)
+    expect(copyImageAt).toHaveBeenCalledWith(120, 80)
+    expect(menuMocks.popup).toHaveBeenCalledWith({ window })
   })
 
   it('offers native editing actions for editable renderer fields', () => {
@@ -172,7 +226,7 @@ describe('Electron application menu service', () => {
     expect(hide).toHaveBeenCalledTimes(1)
   })
 
-  it('routes the Window close accelerator through the provided close action', () => {
+  it('keeps explicit window close separate from the tab accelerator', () => {
     const close = vi.fn()
     const template = buildApplicationMenuTemplate('Claude Code Haha', vi.fn(), 'darwin', { close })
     const closeItem = template
@@ -180,7 +234,7 @@ describe('Electron application menu service', () => {
       .find(item => item.label === 'Close Window')
 
     expect(closeItem).toBeDefined()
-    expect(closeItem?.accelerator).toBe('CmdOrCtrl+W')
+    expect(closeItem?.accelerator).toBeUndefined()
     closeItem?.click?.({} as never, {} as never, {} as never)
 
     expect(close).toHaveBeenCalledTimes(1)
@@ -283,7 +337,6 @@ describe('Electron application menu service', () => {
     const onceHandlers = new Map<string, (...args: never[]) => void>()
     const window = {
       isFullScreen: () => true,
-      isSimpleFullScreen: () => false,
       once: vi.fn((event: string, handler: (...args: never[]) => void) => {
         onceHandlers.set(event, handler)
       }),
@@ -303,7 +356,7 @@ describe('Electron application menu service', () => {
     const template = menuMocks.buildFromTemplate.mock.calls[0]?.[0] as MenuItemConstructorOptions[]
     const hideItem = template
       .flatMap(item => (item.submenu as MenuItemConstructorOptions[] | undefined) ?? [])
-      .find(item => item.label === 'Hide Claude Code Haha')
+      .find(item => item.label === 'Hide cc-haha')
 
     hideItem?.click?.({} as never, {} as never, {} as never)
     expect(window.setFullScreen).toHaveBeenCalledWith(false)
@@ -315,11 +368,11 @@ describe('Electron application menu service', () => {
     expect(appHide).toHaveBeenCalledTimes(1)
   })
 
-  it('installs fullscreen as simple fullscreen on macOS instead of native Spaces', async () => {
+  it('installs fullscreen as a native macOS fullscreen Space', async () => {
     const window = {
-      isSimpleFullScreen: () => false,
+      isSimpleFullScreen: vi.fn(),
       setSimpleFullScreen: vi.fn(),
-      isFullScreen: vi.fn(),
+      isFullScreen: () => false,
       setFullScreen: vi.fn(),
       webContents: { send: vi.fn() },
     }
@@ -337,7 +390,38 @@ describe('Electron application menu service', () => {
       .find(item => item.label === 'Toggle Full Screen')
 
     fullScreenItem?.click?.({} as never, {} as never, {} as never)
-    expect(window.setSimpleFullScreen).toHaveBeenCalledWith(true)
-    expect(window.setFullScreen).not.toHaveBeenCalled()
+    expect(window.setFullScreen).toHaveBeenCalledWith(true)
+    expect(window.setSimpleFullScreen).not.toHaveBeenCalled()
   })
+})
+
+
+it('routes the Close Tab accelerator to the workspace controller without closing the window', async () => {
+  const window = { close: vi.fn(), webContents: { send: vi.fn() } }
+  const mocks = getElectronMenuMocks()
+  mocks.buildFromTemplate.mockClear()
+  await installApplicationMenu({ name: 'Test App' } as never, () => window as never, 'darwin')
+  const template = mocks.buildFromTemplate.mock.calls[0]?.[0] as MenuItemConstructorOptions[]
+  const item = template.flatMap(item => (item.submenu as MenuItemConstructorOptions[] | undefined) ?? []).find(item => item.label === 'Close Tab')!
+  expect(item.accelerator).toBe('CmdOrCtrl+W')
+  item.click?.({} as never, {} as never, {} as never)
+  expect(window.webContents.send).toHaveBeenCalledWith(ELECTRON_EVENT_CHANNELS.workspaceBrowserEvent, { type: 'shortcut', tabId: '', action: 'close-tab' })
+  expect(window.close).not.toHaveBeenCalled()
+})
+
+it('lets renderer and terminal W keystrokes pass through without a competing menu accelerator', async () => {
+  const handlers = new Map<string, (event: unknown, input: unknown) => void>()
+  const window = {
+    webContents: {
+      on: (name: string, handler: (event: unknown, input: unknown) => void) => handlers.set(name, handler),
+      setIgnoreMenuShortcuts: vi.fn(),
+    },
+  }
+  await installRendererContextMenu(window as never)
+  const preventDefault = vi.fn()
+  handlers.get('before-input-event')!({ preventDefault }, { key: 'w', control: true, meta: false })
+  expect(window.webContents.setIgnoreMenuShortcuts).toHaveBeenLastCalledWith(true)
+  expect(preventDefault).not.toHaveBeenCalled()
+  handlers.get('before-input-event')!({ preventDefault }, { key: 'c', control: true, meta: false })
+  expect(window.webContents.setIgnoreMenuShortcuts).toHaveBeenLastCalledWith(false)
 })

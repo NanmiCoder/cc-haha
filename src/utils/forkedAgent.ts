@@ -10,6 +10,7 @@
 
 import type { UUID } from 'crypto'
 import { randomUUID } from 'crypto'
+import { getSessionId } from '../bootstrap/state.js'
 import type { PromptCommand } from '../commands.js'
 import type { QuerySource } from '../constants/querySource.js'
 import type { CanUseToolFn } from '../hooks/useCanUseTool.js'
@@ -23,7 +24,7 @@ import { EMPTY_USAGE, type NonNullableUsage } from '../services/api/logging.js'
 import type { ToolUseContext } from '../Tool.js'
 import type { AgentDefinition } from '../tools/AgentTool/loadAgentsDir.js'
 import type { AgentId } from '../types/ids.js'
-import type { Message } from '../types/message.js'
+import type { Message, StreamEvent } from '../types/message.js'
 import { createChildAbortController } from './abortController.js'
 import { logForDebugging } from './debug.js'
 import { cloneFileStateCache } from './fileStateCache.js'
@@ -41,6 +42,7 @@ import {
   type ContentReplacementState,
   cloneContentReplacementState,
 } from './toolResultStorage.js'
+import { isForkInheritedUsageRecord } from './usageAccounting.js'
 import { createAgentId } from './uuid.js'
 
 /**
@@ -105,6 +107,8 @@ export type ForkedAgentParams = {
   maxTurns?: number
   /** Optional callback invoked for each message as it arrives (for streaming UI) */
   onMessage?: (message: Message) => void
+  /** Optional callback for each raw stream event (for progress reporting) */
+  onStreamEvent?: (event: StreamEvent['event']) => void
   /** Skip sidechain transcript recording (e.g., for ephemeral work like speculation) */
   skipTranscript?: boolean
   /** Skip writing new prompt cache entries on the last message. For
@@ -285,6 +289,8 @@ export type SubagentContextOverrides = {
   readFileState?: ToolUseContext['readFileState']
   /** Override the abortController */
   abortController?: AbortController
+  /** Bound every API attempt of this fork (see ApiAttemptBudget) */
+  apiAttemptBudget?: ToolUseContext['apiAttemptBudget']
   /** Override the getAppState function */
   getAppState?: ToolUseContext['getAppState']
 
@@ -419,6 +425,7 @@ export function createSubagentContext(
 
     // AbortController
     abortController,
+    computerUseTurn: parentContext.computerUseTurn,
 
     // AppState access
     getAppState,
@@ -462,6 +469,7 @@ export function createSubagentContext(
     // Generate new agentId for subagents (each subagent should have its own ID)
     agentId: overrides?.agentId ?? createAgentId(),
     agentType: overrides?.agentType,
+    apiAttemptBudget: overrides?.apiAttemptBudget,
 
     // Create new query tracking chain for subagent with incremented depth
     queryTracking: {
@@ -501,6 +509,34 @@ export function createSubagentContext(
  * })
  * ```
  */
+/**
+ * Stamp inherited parent-thread messages with `forkedFrom` provenance before persisting them into
+ * a forked subagent sidechain transcript (such as `agent-acompact-*.jsonl`). Leaves the in-memory
+ * `forkContextMessages` and `query()` inputs untouched, preserves any existing `forkedFrom`
+ * marker, and keeps single-transcript readers from re-billing parent history under the subagent.
+ */
+export function tagInheritedForkMessages(
+  messages: readonly Message[],
+  parentSessionId: string,
+): Message[] {
+  if (!parentSessionId) return [...messages]
+  return messages.map(message => {
+    if (isForkInheritedUsageRecord(message as { forkedFrom?: unknown })) {
+      return message
+    }
+    if (typeof message.uuid !== 'string' || message.uuid.length === 0) {
+      return message
+    }
+    return {
+      ...message,
+      forkedFrom: {
+        sessionId: parentSessionId,
+        messageUuid: message.uuid,
+      },
+    } as Message
+  })
+}
+
 export async function runForkedAgent({
   promptMessages,
   cacheSafeParams,
@@ -511,6 +547,7 @@ export async function runForkedAgent({
   maxOutputTokens,
   maxTurns,
   onMessage,
+  onStreamEvent,
   skipTranscript,
   skipCacheWrite,
 }: ForkedAgentParams): Promise<ForkedAgentResult> {
@@ -543,10 +580,15 @@ export async function runForkedAgent({
   const agentId = skipTranscript ? undefined : createAgentId(forkLabel)
   let lastRecordedUuid: UUID | null = null
   if (agentId) {
-    await recordSidechainTranscript(initialMessages, agentId).catch(err =>
-      logForDebugging(
-        `Forked agent [${forkLabel}] failed to record initial transcript: ${err}`,
-      ),
+    const persistedInitialMessages: Message[] = [
+      ...tagInheritedForkMessages(forkContextMessages, getSessionId()),
+      ...promptMessages,
+    ]
+    await recordSidechainTranscript(persistedInitialMessages, agentId).catch(
+      err =>
+        logForDebugging(
+          `Forked agent [${forkLabel}] failed to record initial transcript: ${err}`,
+        ),
     )
     // Track the last recorded message UUID for parent chain continuity
     lastRecordedUuid =
@@ -571,6 +613,7 @@ export async function runForkedAgent({
     })) {
       // Extract real usage from message_delta stream events (final usage per API call)
       if (message.type === 'stream_event') {
+        onStreamEvent?.(message.event)
         if (
           'event' in message &&
           message.event?.type === 'message_delta' &&

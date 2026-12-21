@@ -140,6 +140,83 @@ describe('memoryStore request ownership', () => {
     })
   })
 
+  it('advances the saved revision without discarding edits made while saving', async () => {
+    const firstSave = deferred<{
+      ok: true
+      file: { path: string; updatedAt: string; bytes: number }
+    }>()
+    const secondSave = deferred<{
+      ok: true
+      file: { path: string; updatedAt: string; bytes: number }
+    }>()
+    memoryApiMock.saveFile.mockReturnValueOnce(firstSave.promise)
+    memoryApiMock.listFiles.mockResolvedValue({ files: [file('MEMORY.md')] })
+    useMemoryStore.setState({
+      projects: [project('demo')],
+      selectedProjectId: 'demo',
+      selectedFile: {
+        ...file('MEMORY.md'),
+        content: '# Original',
+      },
+      draftContent: '# First edit',
+    })
+
+    const firstRequest = useMemoryStore.getState().saveFile()
+    useMemoryStore.getState().updateDraft('# First edit\n\nContinued typing')
+    firstSave.resolve({
+      ok: true,
+      file: {
+        path: 'MEMORY.md',
+        updatedAt: '2026-07-24T00:01:00.000Z',
+        bytes: 12,
+      },
+    })
+
+    await expect(firstRequest).resolves.toBe(true)
+    expect(useMemoryStore.getState()).toMatchObject({
+      selectedFile: {
+        path: 'MEMORY.md',
+        content: '# First edit',
+        updatedAt: '2026-07-24T00:01:00.000Z',
+        bytes: 12,
+      },
+      draftContent: '# First edit\n\nContinued typing',
+      isSaving: false,
+      lastSavedAt: '2026-07-24T00:01:00.000Z',
+    })
+
+    memoryApiMock.saveFile.mockReturnValueOnce(secondSave.promise)
+    const secondRequest = useMemoryStore.getState().saveFile()
+    expect(memoryApiMock.saveFile).toHaveBeenLastCalledWith({
+      projectId: 'demo',
+      path: 'MEMORY.md',
+      content: '# First edit\n\nContinued typing',
+      expectedUpdatedAt: '2026-07-24T00:01:00.000Z',
+      expectedBytes: 12,
+    })
+    secondSave.resolve({
+      ok: true,
+      file: {
+        path: 'MEMORY.md',
+        updatedAt: '2026-07-24T00:02:00.000Z',
+        bytes: 30,
+      },
+    })
+
+    await expect(secondRequest).resolves.toBe(true)
+    expect(useMemoryStore.getState()).toMatchObject({
+      selectedFile: {
+        path: 'MEMORY.md',
+        content: '# First edit\n\nContinued typing',
+        updatedAt: '2026-07-24T00:02:00.000Z',
+        bytes: 30,
+      },
+      draftContent: '# First edit\n\nContinued typing',
+      isSaving: false,
+      lastSavedAt: '2026-07-24T00:02:00.000Z',
+    })
+  })
+
   it('serializes saves, sends the loaded revision, and does not cross project context', async () => {
     const save = deferred<{
       ok: true
@@ -187,5 +264,59 @@ describe('memoryStore request ownership', () => {
       isSaving: false,
       lastSavedAt: null,
     })
+  })
+})
+
+describe('memoryStore refresh', () => {
+  const opened = (content: string, updatedAt: string, bytes: number) => ({
+    file: { path: 'MEMORY.md', content, updatedAt, bytes },
+  })
+
+  beforeEach(() => {
+    // clearAllMocks keeps queued one-shot values; a test must not inherit them.
+    memoryApiMock.readFile.mockReset()
+    memoryApiMock.listFiles.mockReset()
+  })
+
+  it('re-reads the open file when the list is refreshed after it changed on disk', async () => {
+    useMemoryStore.setState({ projects: [project('demo')], selectedProjectId: 'demo' })
+    memoryApiMock.readFile.mockResolvedValueOnce(opened('# Before\n', '2026-07-24T00:00:00.000Z', 9))
+    await useMemoryStore.getState().openFile('demo', 'MEMORY.md')
+
+    // A session rewrote the file: the list reports the new revision and a read
+    // returns the new body.
+    memoryApiMock.listFiles.mockResolvedValueOnce({
+      files: [{ ...file('MEMORY.md'), bytes: 31, updatedAt: '2026-07-24T00:05:00.000Z' }],
+    })
+    memoryApiMock.readFile.mockResolvedValueOnce(
+      opened('# After\n\n- Written by a session\n', '2026-07-24T00:05:00.000Z', 31),
+    )
+
+    await useMemoryStore.getState().fetchFiles('demo', { reloadSelectedFile: true })
+
+    expect(memoryApiMock.readFile).toHaveBeenLastCalledWith('demo', 'MEMORY.md')
+    expect(useMemoryStore.getState()).toMatchObject({
+      selectedFile: {
+        path: 'MEMORY.md',
+        content: '# After\n\n- Written by a session\n',
+        updatedAt: '2026-07-24T00:05:00.000Z',
+        bytes: 31,
+      },
+      draftContent: '# After\n\n- Written by a session\n',
+      isLoadingFiles: false,
+      isLoadingFile: false,
+    })
+  })
+
+  it('keeps the loaded body when the list is reloaded without asking for it', async () => {
+    useMemoryStore.setState({ projects: [project('demo')], selectedProjectId: 'demo' })
+    memoryApiMock.readFile.mockResolvedValueOnce(opened('# Before\n', '2026-07-24T00:00:00.000Z', 9))
+    await useMemoryStore.getState().openFile('demo', 'MEMORY.md')
+    memoryApiMock.listFiles.mockResolvedValueOnce({ files: [file('MEMORY.md')] })
+
+    await useMemoryStore.getState().fetchFiles('demo')
+
+    expect(memoryApiMock.readFile).toHaveBeenCalledTimes(1)
+    expect(useMemoryStore.getState().selectedFile?.content).toBe('# Before\n')
   })
 })

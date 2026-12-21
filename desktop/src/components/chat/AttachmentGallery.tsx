@@ -1,15 +1,19 @@
-import { useMemo, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { MouseEvent as ReactMouseEvent } from 'react'
-import { ChevronDown, MessageSquare, X } from 'lucide-react'
+import { ChevronDown, Folder, MessageSquare, MousePointerClick, X } from 'lucide-react'
 import { useTranslation, type TranslationKey } from '../../i18n'
-import { attachmentImageSource } from '../../lib/attachmentImages'
+import { attachmentGallerySources, attachmentImageSource } from '../../lib/attachmentImages'
+import { getCachedDesktopImagePreview, readDesktopImagePreview } from '../../lib/composerAttachments'
 import { getDesktopHost } from '../../lib/desktopHost'
 import { isAbsoluteLocalPath } from '../../lib/handlePreviewLink'
 import { buildOpenWithItems, describeFileType, type OpenWithItem } from '../../lib/openWithItems'
+import { isRemoteServerMode } from '../../lib/serverModeState'
+import type { GalleryImage } from './conversationImageGallery'
 import { useOpenTargetStore } from '../../stores/openTargetStore'
 import { useUIStore } from '../../stores/uiStore'
 import { OpenWithMenu } from '@/components/composite/OpenWithMenu'
 import { Badge } from '@/components/ui/Badge'
+import { FileTypeIcon } from '@/components/ui/FileTypeIcon'
 import { IconButton } from '@/components/ui/IconButton'
 import { Tooltip } from '@/components/ui/Tooltip'
 import { ImageGalleryModal } from './ImageGalleryModal'
@@ -28,25 +32,26 @@ export type AttachmentPreview = {
   diffSide?: 'old' | 'new'
   hunkId?: string
   note?: string
+  referenceKind?: 'chat-selection'
   quote?: string
   selectionNumber?: number
 }
 
 const FILE_ICON_ACCENTS: Record<string, string> = {
-  picture_as_pdf: '#d14343',
-  docs: '#3f6ecf',
-  markdown: '#4d6b8a',
-  text_snippet: '#667085',
-  table_chart: '#24845b',
-  slideshow: '#c85b2b',
-  folder_zip: '#a46a17',
-  code: '#7656b5',
-  audio_file: '#ad477c',
-  video_file: '#6655b8',
-  html: '#c05d2c',
-  image: '#24899a',
-  folder: '#a46a17',
-  insert_drive_file: '#667085',
+  picture_as_pdf: 'var(--color-error)',
+  docs: 'var(--color-info)',
+  markdown: 'var(--color-code-property)',
+  text_snippet: 'var(--color-text-secondary)',
+  table_chart: 'var(--color-success)',
+  slideshow: 'var(--color-warning)',
+  folder_zip: 'var(--color-warning)',
+  code: 'var(--color-code-keyword)',
+  audio_file: 'var(--color-brand)',
+  video_file: 'var(--color-code-function)',
+  html: 'var(--color-warning)',
+  image: 'var(--color-tertiary)',
+  folder: 'var(--color-warning)',
+  insert_drive_file: 'var(--color-text-secondary)',
 }
 
 function fileIconAccent(icon: string): string {
@@ -66,17 +71,50 @@ export function AttachmentGallery({ attachments, variant = 'message', onRemove }
   // A path-backed preview can fail (file moved, or outside the paths the local
   // server is allowed to serve); those attachments fall back to the file card.
   const [unloadableImageSources, setUnloadableImageSources] = useState<ReadonlySet<string>>(() => new Set())
+  const [fallbackPreviewsByPath, setFallbackPreviewsByPath] = useState<ReadonlyMap<string, string>>(() => new Map())
+  const attemptedPreviewPathsRef = useRef<Set<string>>(new Set())
+  const mountedRef = useRef(true)
   const desktopHost = getDesktopHost()
 
-  const images = useMemo(
-    () =>
-      attachments.flatMap((attachment) => {
-        if (attachment.type !== 'image') return []
-        const src = attachmentImageSource(attachment)
-        if (!src || unloadableImageSources.has(src)) return []
-        return [{ src, name: attachment.name }]
-      }),
-    [attachments, unloadableImageSources],
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  const resolveEffectiveAttachment = useCallback((attachment: AttachmentPreview): AttachmentPreview => {
+    if (attachment.type !== 'image' || attachment.previewUrl || attachment.data || !attachment.path) {
+      return attachment
+    }
+    const fallback = fallbackPreviewsByPath.get(attachment.path) ?? getCachedDesktopImagePreview(attachment.path)
+    return fallback ? { ...attachment, previewUrl: fallback } : attachment
+  }, [fallbackPreviewsByPath])
+
+  const { images, imageIndexBySlot } = useMemo(() => {
+    const nextImages: GalleryImage[] = []
+    const nextIndexBySlot = new Map<number, number>()
+    attachments.forEach((attachment, slot) => {
+      if (attachment.type !== 'image') return
+      const sources = attachmentGallerySources(resolveEffectiveAttachment(attachment))
+      if (!sources || unloadableImageSources.has(sources.src)) return
+      nextIndexBySlot.set(slot, nextImages.length)
+      nextImages.push({
+        ...sources,
+        name: attachment.name,
+        ...(attachment.path ? { path: attachment.path } : {}),
+      })
+    })
+    return { images: nextImages, imageIndexBySlot: nextIndexBySlot }
+  }, [attachments, resolveEffectiveAttachment, unloadableImageSources])
+  // Keep the layout decision tied to the authored attachment set, not to
+  // transient load failures. Otherwise a two-image thumbnail row jumps to a
+  // large single-image layout when one source errors and falls back to a card.
+  const previewableImageCount = useMemo(
+    () => attachments.filter((attachment) => (
+      attachment.type === 'image' && Boolean(attachmentImageSource(resolveEffectiveAttachment(attachment)))
+    )).length,
+    [attachments, resolveEffectiveAttachment],
   )
 
   const markImageUnloadable = (src: string) => {
@@ -87,6 +125,61 @@ export function AttachmentGallery({ attachments, variant = 'message', onRemove }
       return next
     })
   }
+
+  const handleImageError = (attachment: AttachmentPreview, src: string) => {
+    markImageUnloadable(src)
+    const filePath = attachment.path
+    if (
+      desktopHost.isDesktop
+      && !isRemoteServerMode()
+      && !attachment.previewUrl
+      && !attachment.data
+      && filePath
+      && !fallbackPreviewsByPath.has(filePath)
+      && !attemptedPreviewPathsRef.current.has(filePath)
+    ) {
+      attemptedPreviewPathsRef.current.add(filePath)
+      void readDesktopImagePreview(filePath).then((previewUrl) => {
+        if (!mountedRef.current || !previewUrl) return
+        setFallbackPreviewsByPath((previous) => {
+          if (previous.get(filePath) === previewUrl) return previous
+          const next = new Map(previous)
+          next.set(filePath, previewUrl)
+          return next
+        })
+      })
+    }
+  }
+
+  // Past its height cap the composer tray scrolls, so a card added out of view
+  // would look as if the add did nothing. Scroll just far enough to show the
+  // newest one. Not always the last card: uploads are listed ahead of
+  // references. Every composer attachment carries an id.
+  const composerTrayRef = useRef<HTMLDivElement>(null)
+  // The gallery mounts only after the first attachment is added, so its first
+  // render must be compared with an empty tray rather than skipped.
+  const shownAttachmentIdsRef = useRef<ReadonlyArray<string | undefined>>([])
+  useLayoutEffect(() => {
+    const ids = attachments.map((attachment) => attachment.id)
+    const shown = shownAttachmentIdsRef.current
+    shownAttachmentIdsRef.current = ids
+    const tray = composerTrayRef.current
+    if (!tray) return
+    let addedIndex = -1
+    for (let index = ids.length - 1; index >= 0 && addedIndex < 0; index -= 1) {
+      if (ids[index] && !shown.includes(ids[index])) addedIndex = index
+    }
+    // Adding a reference that is already attached moves its card to the end.
+    if (addedIndex < 0 && ids.length === shown.length && ids[ids.length - 1] !== shown[shown.length - 1]) {
+      addedIndex = ids.length - 1
+    }
+    const card = tray.children[addedIndex]
+    if (!card) return
+    const trayBox = tray.getBoundingClientRect()
+    const cardBox = card.getBoundingClientRect()
+    if (cardBox.bottom > trayBox.bottom) tray.scrollTop += cardBox.bottom - trayBox.bottom
+    else if (cardBox.top < trayBox.top) tray.scrollTop -= trayBox.top - cardBox.top
+  }, [attachments])
 
   if (attachments.length === 0) return null
 
@@ -120,10 +213,10 @@ export function AttachmentGallery({ attachments, variant = 'message', onRemove }
     const triggerEl = event.currentTarget
     const anchor = triggerEl.getBoundingClientRect()
     void (async () => {
-      await useOpenTargetStore.getState().ensureTargets()
+      const targets = await useOpenTargetStore.getState().getTargetsForPath(attachment.path!)
       const items = buildOpenWithItems(
         { kind: 'file', absolutePath: attachment.path! },
-        useOpenTargetStore.getState().targets,
+        targets,
         {
           openInAppBrowser: () => {},
           openSystem: (path) => {
@@ -147,10 +240,11 @@ export function AttachmentGallery({ attachments, variant = 'message', onRemove }
         <div
           data-testid="preview-selection-batch"
           aria-label={t('attachments.selectionBatch', { count: attachments.length })}
-          className="grid w-full max-w-[520px] grid-cols-2 gap-px overflow-hidden rounded-[var(--radius-xl)] border border-[var(--color-border)] bg-[var(--color-border)] shadow-[var(--shadow-card)]"
+          className="grid w-full max-w-[520px] grid-cols-2 gap-px overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-border)]"
         >
           {attachments.map((attachment, index) => {
-            const src = attachmentImageSource(attachment)
+            const effective = resolveEffectiveAttachment(attachment)
+            const src = attachmentImageSource(effective)
             if (!src || unloadableImageSources.has(src)) return null
             const isLastOddItem = attachments.length % 2 === 1 && index === attachments.length - 1
             const note = attachment.note?.trim()
@@ -164,18 +258,18 @@ export function AttachmentGallery({ attachments, variant = 'message', onRemove }
                   name: attachment.name,
                 })}
                 title={note || attachment.name}
-                onClick={() => setActiveImageIndex(images.findIndex((image) => image.src === src))}
+                onClick={() => setActiveImageIndex(imageIndexBySlot.get(index) ?? null)}
                 className={[
                   'group/selection min-w-0 bg-[var(--color-surface-container-low)] text-left',
                   'focus-visible:relative focus-visible:z-[1] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)]',
                   isLastOddItem ? 'col-span-2' : '',
                 ].join(' ')}
               >
-                <span className="relative block h-28 overflow-hidden bg-[var(--color-surface)]">
+                <span className="relative block h-28 overflow-hidden bg-[var(--color-surface)] after:pointer-events-none after:absolute after:inset-0 after:ring-1 after:ring-inset after:ring-[var(--color-border)]">
                   <img
                     src={src}
                     alt=""
-                    onError={() => markImageUnloadable(src)}
+                    onError={() => handleImageError(attachment, src)}
                     className="h-full w-full object-cover transition-transform duration-150 group-hover/selection:scale-[1.015] motion-reduce:transition-none"
                   />
                   <Badge
@@ -190,7 +284,7 @@ export function AttachmentGallery({ attachments, variant = 'message', onRemove }
                   </Badge>
                 </span>
                 <span className="flex min-h-11 min-w-0 items-center gap-2 border-t border-[var(--color-border)] px-2.5 py-1.5">
-                  <span className="shrink-0 font-mono text-[11px] font-semibold text-[var(--color-text-secondary)]">
+                  <span className="shrink-0 font-mono text-[11px] font-medium text-[var(--color-text-secondary)]">
                     {attachment.name}
                   </span>
                   {note && (
@@ -204,9 +298,21 @@ export function AttachmentGallery({ attachments, variant = 'message', onRemove }
           })}
         </div>
       ) : (
-      <div className={isComposer ? 'flex flex-wrap items-center gap-2' : 'flex max-w-full flex-wrap justify-end gap-2'}>
+      // The composer's cards wrap, so without a cap every few references add a
+      // row and the composer grows until the transcript above it is gone
+      // (#1838). Two rows and part of a third stay in view; the rest scroll.
+      // `p-1` gives the image remove badges, which sit 4px outside their
+      // thumbnail, room inside the scroll box; `-m-1` keeps the cards in place.
+      <div
+        ref={isComposer ? composerTrayRef : undefined}
+        data-testid={isComposer ? 'composer-attachment-tray' : undefined}
+        className={isComposer
+          ? 'scrollbar-autohide -m-1 flex max-h-[min(188px,24dvh)] flex-wrap items-center gap-2 overflow-y-auto overscroll-contain p-1'
+          : 'flex max-w-full flex-wrap justify-end gap-2'}
+      >
         {attachments.map((attachment, index) => {
-          const imageSrc = attachment.type === 'image' ? attachmentImageSource(attachment) : undefined
+          const effective = resolveEffectiveAttachment(attachment)
+          const imageSrc = attachment.type === 'image' ? attachmentImageSource(effective) : undefined
 
           if (imageSrc && !unloadableImageSources.has(imageSrc)) {
             const src = imageSrc
@@ -220,21 +326,23 @@ export function AttachmentGallery({ attachments, variant = 'message', onRemove }
                 <button
                   type="button"
                   aria-label={t('attachments.open', { name: attachment.name })}
-                  onClick={() => setActiveImageIndex(images.findIndex((image) => image.src === src))}
+                  onClick={() => setActiveImageIndex(imageIndexBySlot.get(index) ?? null)}
                   className={
                     isComposer
-                      ? 'overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-low)]'
-                      : 'overflow-hidden rounded-[var(--radius-xl)] border border-[var(--color-border)] bg-[var(--color-surface-container-low)] text-left shadow-[var(--shadow-card)] transition-transform hover:scale-[1.01] motion-reduce:transition-none'
+                      ? 'relative overflow-hidden rounded-[var(--radius-card-inner)] bg-[var(--color-surface-container-low)] after:pointer-events-none after:absolute after:inset-0 after:rounded-[var(--radius-card-inner)] after:ring-1 after:ring-inset after:ring-[var(--color-border)]'
+                      : 'relative overflow-hidden rounded-[var(--radius-card-inner)] bg-[var(--color-surface-container-low)] text-left after:pointer-events-none after:absolute after:inset-0 after:rounded-[var(--radius-card-inner)] after:ring-1 after:ring-inset after:ring-[var(--color-border)] hover:after:ring-[var(--color-outline)] motion-reduce:transition-none'
                   }
                 >
                   <img
                     src={src}
                     alt={attachment.name}
-                    onError={() => markImageUnloadable(src)}
+                    onError={() => handleImageError(attachment, src)}
                     className={
                       isComposer
                         ? 'h-16 w-16 object-cover'
-                        : 'h-28 w-28 object-cover'
+                        : previewableImageCount === 1
+                          ? 'max-h-[340px] w-full max-w-[360px] object-cover'
+                          : 'h-28 w-28 object-cover'
                     }
                   />
                 </button>
@@ -247,7 +355,7 @@ export function AttachmentGallery({ attachments, variant = 'message', onRemove }
                     className="max-w-[min(340px,calc(100vw-3rem))] text-[13px]"
                     content={
                       <>
-                        <span className="block text-[11px] font-medium uppercase tracking-wide opacity-70">
+                        <span className="block text-[11px] font-medium opacity-70">
                           {t('attachments.selectionNoteTitle')}
                         </span>
                         <span className="mt-1 block whitespace-pre-wrap break-words">
@@ -261,16 +369,14 @@ export function AttachmentGallery({ attachments, variant = 'message', onRemove }
                       title={selectionNote}
                       tabIndex={0}
                       className={[
-                        'inline-flex h-7 max-w-[260px] items-center gap-1.5 rounded-full border',
+                        'inline-flex h-7 max-w-[260px] items-center gap-1.5 rounded-[var(--radius-sm)] border',
                         'border-[var(--color-border)] bg-[var(--color-surface-container-low)] px-2.5',
-                        'text-[12px] font-medium leading-none text-[var(--color-text-primary)] shadow-[var(--shadow-card)]',
+                        'text-[12px] font-medium leading-none text-[var(--color-text-primary)]',
                         'transition-colors hover:border-[var(--color-primary-fixed-dim)] hover:bg-[var(--color-surface-container)]',
                         'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] focus-visible:ring-offset-2',
                       ].join(' ')}
                     >
-                      <span className="material-symbols-outlined text-[15px] text-[var(--color-text-tertiary)]">
-                        ads_click
-                      </span>
+                      <MousePointerClick size={14} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-tertiary)]" />
                       <span className="min-w-0 truncate">{attachment.name}</span>
                     </span>
                   </Tooltip>
@@ -279,10 +385,10 @@ export function AttachmentGallery({ attachments, variant = 'message', onRemove }
                   <button
                     type="button"
                     onClick={() => onRemove(attachment.id!)}
-                    className="absolute -right-1 -top-1 flex h-5 w-5 items-center justify-center rounded-full bg-[var(--color-error)] text-[10px] text-[var(--color-on-error)] opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100"
+                    className="absolute -right-1 -top-1 flex h-5 w-5 items-center justify-center rounded-full bg-[var(--color-error)] text-[var(--color-on-error)] opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100"
                     aria-label={t('attachments.remove', { name: attachment.name })}
                   >
-                    ×
+                    <X size={12} strokeWidth={1.75} aria-hidden="true" />
                   </button>
                 )}
               </div>
@@ -308,7 +414,7 @@ export function AttachmentGallery({ attachments, variant = 'message', onRemove }
               <div
                 key={attachment.id || `${attachment.name}-${index}`}
                 data-testid="diff-comment-card"
-                className="group/diff-comment flex max-w-[min(420px,100%)] min-w-[240px] items-start gap-2 rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-surface-container-low)] px-2.5 py-2 text-left shadow-[var(--shadow-card)]"
+                className="group/diff-comment flex max-w-[min(420px,100%)] min-w-[240px] items-start gap-2 rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] px-2.5 py-2 text-left"
               >
                 <MessageSquare aria-hidden="true" size={15} className="mt-0.5 shrink-0 text-[var(--color-text-tertiary)]" />
                 <span className="min-w-0 flex-1">
@@ -344,9 +450,10 @@ export function AttachmentGallery({ attachments, variant = 'message', onRemove }
             : ''
           const quotePreview = attachment.quote?.trim().replace(/\s+/g, ' ')
           const hasQuotePreview = !!quotePreview
+          const note = attachment.note?.trim()
           const typeInfo = describeFileType(attachment.path || attachment.name)
           const fileIcon = attachment.isDirectory ? 'folder' : typeInfo.icon
-          const typeLabel = attachment.isDirectory
+          const typeLabel = attachment.referenceKind === 'chat-selection' ? t('chat.selectedText') : attachment.isDirectory
             ? t('openWith.fileType.file')
             : typeInfo.ext || t(typeInfo.categoryKey as TranslationKey)
           const canOpenLocally =
@@ -363,15 +470,22 @@ export function AttachmentGallery({ attachments, variant = 'message', onRemove }
                 className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[var(--radius-md)] bg-[var(--color-surface)] shadow-[inset_0_0_0_1px_var(--color-border)]"
                 style={{ color: fileIconAccent(fileIcon) }}
               >
-                <span className="material-symbols-outlined text-[19px]">{fileIcon}</span>
+                {attachment.isDirectory
+                  ? <Folder size={18} strokeWidth={1.75} aria-hidden="true" />
+                  : <FileTypeIcon path={attachment.path || attachment.name} size={20} />}
               </span>
               <span className="min-w-0 flex-1">
-                <span className="block min-w-0 max-w-[260px] truncate text-[13px] font-semibold leading-5 text-[var(--color-text-primary)]">
+                <span className="block min-w-0 max-w-[260px] truncate text-[13px] font-medium leading-5 text-[var(--color-text-primary)]">
                   {attachment.name}{lineLabel}
                 </span>
-                <span className="block truncate text-[10px] font-semibold uppercase leading-3 tracking-[0.08em] text-[var(--color-text-tertiary)]">
+                <span className="block truncate text-[11px] leading-4 text-[var(--color-text-tertiary)]">
                   {typeLabel}
                 </span>
+                {note && (
+                  <span className="mt-0.5 block max-w-[320px] whitespace-pre-wrap break-words text-[13px] leading-5 text-[var(--color-text-primary)]">
+                    {note}
+                  </span>
+                )}
                 {hasQuotePreview && (
                   <span className="mt-0.5 block max-w-[320px] truncate font-mono text-[11px] leading-4 text-[var(--color-text-tertiary)]">
                     {quotePreview}
@@ -387,7 +501,7 @@ export function AttachmentGallery({ attachments, variant = 'message', onRemove }
               data-file-extension={typeInfo.ext || undefined}
               className={[
                 'group/file inline-flex max-w-full min-w-[220px] items-stretch overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-border)]',
-                'bg-[var(--color-surface-container-low)] text-[var(--color-text-secondary)] shadow-[var(--shadow-card)]',
+                'bg-[var(--color-surface-container-lowest)] text-[var(--color-text-secondary)]',
                 'transition-colors hover:border-[var(--color-outline)] hover:bg-[var(--color-surface-container)]',
               ].join(' ')}
             >
@@ -407,7 +521,7 @@ export function AttachmentGallery({ attachments, variant = 'message', onRemove }
                 title={t('openWith.title')}
                 className="flex w-9 shrink-0 items-center justify-center border-l border-[var(--color-border)] text-[var(--color-text-tertiary)] transition-colors hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)]"
               >
-                <ChevronDown size={14} strokeWidth={2} aria-hidden="true" />
+                <ChevronDown size={14} strokeWidth={1.75} aria-hidden="true" />
               </button>
             </div>
           )
@@ -418,14 +532,13 @@ export function AttachmentGallery({ attachments, variant = 'message', onRemove }
               data-file-extension={typeInfo.ext || undefined}
               className={[
                 'group/file inline-flex max-w-full min-w-0 items-center gap-2.5 border border-[var(--color-border)]',
-                'rounded-[var(--radius-lg)] bg-[var(--color-surface-container-low)] px-2.5 py-1.5 text-[var(--color-text-secondary)]',
-                'shadow-[var(--shadow-card)]',
+                'rounded-[var(--radius-lg)] bg-[var(--color-surface-container-lowest)] px-2.5 py-1.5 text-[var(--color-text-secondary)]',
               ].join(' ')}
             >
               {fileVisual}
               {onRemove && attachment.id && (
                 <IconButton
-                  icon={<span className="material-symbols-outlined text-[17px]" aria-hidden="true">close</span>}
+                  icon={<X size={14} strokeWidth={1.75} aria-hidden="true" />}
                   label={t('attachments.remove', { name: attachment.name })}
                   size="2xs"
                   tone="muted"

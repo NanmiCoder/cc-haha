@@ -28,6 +28,7 @@ import { isEnvDefinedFalsy, isEnvTruthy } from './envUtils.js'
 import { getCanonicalName } from './model/model.js'
 import { get3PModelCapabilityOverride } from './model/modelSupportOverrides.js'
 import { getAPIProvider, isFirstPartyAnthropicBaseUrl } from './model/providers.js'
+import { readProviderEnv } from './model/providerEnvScope.js'
 import { getInitialSettings } from './settings/settings.js'
 
 /**
@@ -150,6 +151,7 @@ export function modelSupportsContextManagement(model: string): boolean {
     canonical.includes('claude-sonnet-5') ||
     canonical.includes('claude-opus-4') ||
     canonical.includes('claude-sonnet-4') ||
+    canonical.includes('claude-haiku-5') ||
     canonical.includes('claude-haiku-4')
   )
 }
@@ -172,8 +174,10 @@ export function modelSupportsStructuredOutputs(model: string): boolean {
     canonical.includes('claude-sonnet-4-5') ||
     canonical.includes('claude-opus-4-1') ||
     canonical.includes('claude-opus-4-5') ||
+    canonical.includes('claude-opus-5') ||
     canonical.includes('claude-opus-4-8') ||
     canonical.includes('claude-opus-4-7') ||
+    canonical.includes('claude-haiku-5-5') ||
     canonical.includes('claude-haiku-4-5')
   )
 }
@@ -245,7 +249,7 @@ export function shouldIncludeFirstPartyOnlyBetas(): boolean {
       isFirstPartyAnthropicBaseUrl() ||
       isClaudeAISubscriber()
     ) &&
-    !isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS)
+    !isEnvTruthy(readProviderEnv('CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS'))
   )
 }
 
@@ -258,8 +262,14 @@ export function shouldUseGlobalCacheScope(): boolean {
   return (
     getAPIProvider() === 'firstParty' &&
     (isFirstPartyAnthropicBaseUrl() || isClaudeAISubscriber()) &&
-    !isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS)
+    !isEnvTruthy(readProviderEnv('CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS'))
   )
+}
+
+function getEnvironmentBetas(): string[] {
+  return (process.env.ANTHROPIC_BETAS ?? '').split(',')
+    .map(beta => beta.trim())
+    .filter(Boolean)
 }
 
 export const getAllModelBetas = memoize((model: string): string[] => {
@@ -389,13 +399,7 @@ export const getAllModelBetas = memoize((model: string): string[] => {
 
   // If ANTHROPIC_BETAS is set, split it by commas and add to betaHeaders.
   // This is an explicit user opt-in, so honor it regardless of model.
-  if (process.env.ANTHROPIC_BETAS) {
-    betaHeaders.push(
-      ...process.env.ANTHROPIC_BETAS.split(',')
-        .map(_ => _.trim())
-        .filter(Boolean),
-    )
-  }
+  betaHeaders.push(...getEnvironmentBetas())
   return betaHeaders
 })
 
@@ -430,7 +434,14 @@ export function getMergedBetas(
   options?: { isAgenticQuery?: boolean },
 ): string[] {
   if (getAPIProvider() === 'firstParty' && !isFirstPartyAnthropicBaseUrl()) {
-    return []
+    // Third-party Anthropic relays may require explicitly selected features
+    // (e.g. 1M context). Keep those opt-ins without enabling first-party defaults.
+    return [...new Set([
+      ...(!isEnvTruthy(readProviderEnv('CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS')) && has1mContext(model)
+        ? [CONTEXT_1M_BETA_HEADER] : []),
+      ...getEnvironmentBetas(),
+      ...(getSdkBetas() ?? []),
+    ])]
   }
 
   const baseBetas = [...getModelBetas(model)]

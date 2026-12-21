@@ -59,6 +59,19 @@ afterEach(async () => {
 })
 
 describe('ConversationService attachment materialization', () => {
+  test('replays a managed image path after migration without needing the original root', async () => {
+    const originalRoot = path.join(tmpDir, 'absent-root')
+    const currentPath = path.join(tmpDir, 'uploads', 'old-session', 'fixture.png')
+    await fs.mkdir(path.dirname(currentPath), { recursive: true })
+    await fs.writeFile(currentPath, Buffer.from('original-image'))
+    await fs.mkdir(path.join(tmpDir, 'cc-haha'))
+    await fs.writeFile(path.join(tmpDir, 'cc-haha/storage-relocations.json'), JSON.stringify({ version: 1, previousRoots: [originalRoot] }))
+    const svc = new ConversationService()
+    const blocks = await (svc as any).buildUserContent('use this image', 'current-session', [{ type: 'image', path: path.join(originalRoot, 'uploads', 'old-session', 'fixture.png'), name: 'fixture.png' }])
+    expect(blocks.some((block: any) => block.type === 'image')).toBe(true)
+    expect(blocks.some((block: any) => block.type === 'text' && block.text.includes(path.join(tmpDir, 'uploads/current-session')))).toBe(true)
+  })
+
   test('inlines image data attachments without resizing when already within API limits', async () => {
     const svc = new ConversationService()
     const sent: unknown[] = []
@@ -183,14 +196,127 @@ describe('ConversationService attachment materialization', () => {
     expect(imageBlocks[0]?.source?.media_type).toBe('image/png')
     expect(imageBlocks[0]?.source?.data).toBe(original.toString('base64'))
   })
+
+  test('materializes permission attachments and forwards contentBlocks on allow and deny control responses', async () => {
+    const svc = new ConversationService()
+    const sent: unknown[] = []
+    const sessionId = 'session-permission-images'
+    const original = Buffer.from('ask-image-bytes')
+
+    ;(svc as any).sessions.set(sessionId, {
+      sdkSocket: {
+        send(data: string) {
+          sent.push(JSON.parse(data))
+        },
+      },
+      pendingOutbound: [],
+      pendingPermissionRequests: new Map([
+        ['req-allow', { toolName: 'AskUserQuestion', input: { questions: [] }, permissionSuggestions: [] }],
+        ['req-deny', { toolName: 'AskUserQuestion', input: { questions: [] }, permissionSuggestions: [] }],
+      ]),
+    })
+
+    const contentBlocks = await svc.materializePermissionAttachments(sessionId, [
+      {
+        type: 'image',
+        name: 'ui-reference.png',
+        mimeType: 'image/png',
+        data: `data:image/png;base64,${original.toString('base64')}`,
+      },
+    ])
+
+    expect(contentBlocks.some((block) => block.type === 'image')).toBe(true)
+    expect(contentBlocks.some((block) => block.type === 'text' && String(block.text).includes('source:'))).toBe(true)
+
+    expect(svc.respondToPermission(
+      sessionId,
+      'req-allow',
+      true,
+      undefined,
+      { answers: { 'Pick one?': 'Option A' }, annotations: { 'Pick one?': { notes: 'Match screenshot' } } },
+      undefined,
+      undefined,
+      false,
+      contentBlocks,
+    )).toBe(true)
+
+    expect(svc.respondToPermission(
+      sessionId,
+      'req-deny',
+      false,
+      undefined,
+      undefined,
+      '- "Pick one?"\n  Answer: Option A\n  Notes: Clarify spacing',
+      undefined,
+      false,
+      contentBlocks,
+    )).toBe(true)
+
+    expect(sent).toHaveLength(2)
+    expect(sent[0]).toMatchObject({
+      type: 'control_response',
+      response: {
+        request_id: 'req-allow',
+        response: {
+          behavior: 'allow',
+          updatedInput: {
+            answers: { 'Pick one?': 'Option A' },
+            annotations: { 'Pick one?': { notes: 'Match screenshot' } },
+          },
+          contentBlocks,
+        },
+      },
+    })
+    expect(sent[1]).toMatchObject({
+      type: 'control_response',
+      response: {
+        request_id: 'req-deny',
+        response: {
+          behavior: 'deny',
+          message: expect.stringContaining('Notes: Clarify spacing'),
+          contentBlocks,
+        },
+      },
+    })
+  })
+
+  test('emits [Image source: ...] metadata on permission path fallback and throws when no blocks materialize', async () => {
+    const svc = new ConversationService()
+    const sessionId = 'session-permission-fallback'
+    const original = createOversizedPngHeader()
+    imageProcessorShouldThrow = true
+
+    const fallbackBlocks = await svc.materializePermissionAttachments(sessionId, [
+      {
+        type: 'image',
+        name: 'oversized-ask.png',
+        mimeType: 'image/png',
+        data: `data:image/png;base64,${original.toString('base64')}`,
+      },
+    ])
+
+    expect(fallbackBlocks).toHaveLength(1)
+    expect(fallbackBlocks[0]?.type).toBe('text')
+    const fallbackText = String((fallbackBlocks[0] as { text?: string }).text ?? '')
+    expect(fallbackText).not.toContain('@"')
+    const stagedPath = fallbackText.match(/^\[Image source: (.+)\]$/)?.[1]
+    expect(stagedPath).toBeTruthy()
+    expect(await fs.readFile(stagedPath!)).toEqual(original)
+
+    await expect(svc.materializePermissionAttachments(sessionId, [
+      {
+        type: 'image',
+        name: 'empty.png',
+      },
+    ])).rejects.toThrow(/Failed to materialize/)
+  })
 })
 
 function createOversizedPngHeader(): Buffer {
   const buffer = Buffer.alloc(24)
-  buffer[0] = 0x89
-  buffer[1] = 0x50
-  buffer[2] = 0x4e
-  buffer[3] = 0x47
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(buffer)
+  buffer.writeUInt32BE(13, 8)
+  buffer.write('IHDR', 12, 'ascii')
   buffer.writeUInt32BE(9000, 16)
   buffer.writeUInt32BE(9000, 20)
   return buffer

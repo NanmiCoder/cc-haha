@@ -342,9 +342,9 @@ export function getServerKey(
 
 /**
  * True when we have probed this server before (OAuth discovery state is
- * stored) but hold no credentials to try. A connection attempt in this
- * state is guaranteed to 401 — the only way out is the user running
- * /mcp to authenticate.
+ * stored) but hold no credentials to try. Keep automatic batches from
+ * repeating unfinished OAuth discovery. An explicit successful connection
+ * clears this evidence when the server accepts another authentication method.
  */
 export function hasMcpDiscoveryButNoToken(
   serverName: string,
@@ -359,7 +359,48 @@ export function hasMcpDiscoveryButNoToken(
   }
   const serverKey = getServerKey(serverName, serverConfig)
   const entry = getSecureStorage().read()?.mcpOAuth?.[serverKey]
-  return entry !== undefined && !entry.accessToken && !entry.refreshToken
+  return entry?.discoveryState !== undefined && !entry.accessToken && !entry.refreshToken
+}
+
+/**
+ * True when stored OAuth credentials (or XAA silent re-auth) exist for this
+ * server configuration. Prevents anonymous-capable endpoints from passing an
+ * explicit OAuth check with zero tokens.
+ */
+export function hasStoredMcpOAuthTokens(
+  serverName: string,
+  serverConfig: McpSSEServerConfig | McpHTTPServerConfig,
+): boolean {
+  if (isXaaEnabled() && serverConfig.oauth?.xaa) {
+    return true
+  }
+  const serverKey = getServerKey(serverName, serverConfig)
+  const entry = getSecureStorage().read()?.mcpOAuth?.[serverKey]
+  return Boolean(entry?.accessToken || entry?.refreshToken)
+}
+
+/**
+ * A successful connection without OAuth tokens supersedes failed discovery.
+ * Remove only that regenerable evidence, preserving client registration,
+ * secrets, unknown fields, and credentials for every other configuration.
+ */
+export function clearMcpDiscoveryWithoutTokens(
+  serverName: string,
+  serverConfig: McpSSEServerConfig | McpHTTPServerConfig,
+): void {
+  const storage = getSecureStorage()
+  const data = storage.read()
+  const serverKey = getServerKey(serverName, serverConfig)
+  const entry = data?.mcpOAuth?.[serverKey]
+  if (!entry?.discoveryState || entry.accessToken || entry.refreshToken) return
+
+  storage.update({
+    ...data,
+    mcpOAuth: {
+      ...data.mcpOAuth,
+      [serverKey]: { ...entry, discoveryState: undefined },
+    },
+  })
 }
 
 /**
@@ -630,6 +671,41 @@ export function clearServerTokensFromLocalStorage(
     delete existingData.mcpOAuth[serverKey]
     storage.update(existingData)
     logMCPDebug(serverName, 'Cleared stored tokens')
+  }
+}
+
+/**
+ * Clears all stored OAuth tokens and client configs for every config-hash
+ * variant of a server name (`${serverName}|*`). Used when a custom connector
+ * is edited (changing endpoint/headers/auth) or deleted so prior tokens never
+ * leak under a previous config hash.
+ */
+export function clearAllServerOAuthStateByName(serverName: string): void {
+  const storage = getSecureStorage()
+  const existingData = storage.read()
+  if (!existingData) return
+
+  const prefix = `${serverName}|`
+  let changed = false
+  if (existingData.mcpOAuth) {
+    for (const key of Object.keys(existingData.mcpOAuth)) {
+      if (key.startsWith(prefix)) {
+        delete existingData.mcpOAuth[key]
+        changed = true
+      }
+    }
+  }
+  if (existingData.mcpOAuthClientConfig) {
+    for (const key of Object.keys(existingData.mcpOAuthClientConfig)) {
+      if (key.startsWith(prefix)) {
+        delete existingData.mcpOAuthClientConfig[key]
+        changed = true
+      }
+    }
+  }
+  if (changed) {
+    storage.update(existingData)
+    logMCPDebug(serverName, 'Cleared all stored OAuth state for server')
   }
 }
 
@@ -929,8 +1005,11 @@ export async function performMCPOAuthFlow(
       )
     }
   }
+  const configuredScope = serverConfig.oauth?.scopes?.length
+    ? serverConfig.oauth.scopes.join(' ')
+    : undefined
   const wwwAuthParams: WWWAuthenticateParams = {
-    scope: cachedStepUpScope,
+    scope: cachedStepUpScope ?? configuredScope,
     resourceMetadataUrl,
   }
 
@@ -1423,13 +1502,16 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
       token_endpoint_auth_method: 'none', // Public client
     }
 
-    // Include scope from metadata if available
-    const metadataScope = getScopeFromMetadata(this._metadata)
+    // Include configured OAuth scopes or discovered metadata scopes if available
+    const configuredScope = this.serverConfig.oauth?.scopes?.length
+      ? this.serverConfig.oauth.scopes.join(' ')
+      : undefined
+    const metadataScope = configuredScope || getScopeFromMetadata(this._metadata)
     if (metadataScope) {
       metadata.scope = metadataScope
       logMCPDebug(
         this.serverName,
-        `Using scope from metadata: ${metadata.scope}`,
+        `Using scope from ${configuredScope ? 'config' : 'metadata'}: ${metadata.scope}`,
       )
     }
 

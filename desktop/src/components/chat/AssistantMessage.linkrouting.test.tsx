@@ -3,8 +3,16 @@ import { fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 const { openBrowser } = vi.hoisted(() => ({ openBrowser: vi.fn() }))
-vi.mock('../../stores/browserPanelStore', () => ({
-  useBrowserPanelStore: { getState: () => ({ open: openBrowser }) },
+// The unified open entry point replaced the per-store `open` / `openPreview`
+// pair: every caller now names a target and the controller decides the tab.
+vi.mock('../../lib/workspace/openTarget', () => ({
+  workspaceOpen: {
+    file: (...args: unknown[]) => openPreviewFn(...args),
+    browser: (...args: unknown[]) => openBrowser(...args),
+    review: (...args: unknown[]) => openPreviewFn(...args),
+    terminal: vi.fn(),
+  },
+  openWorkspaceTarget: vi.fn(),
 }))
 vi.mock('../../lib/desktopRuntime', async (orig) => ({
   ...(await orig<Record<string, unknown>>()),
@@ -23,14 +31,6 @@ vi.mock('../../stores/openTargetStore', () => ({
 // Mock workspacePanelStore — usable both as a hook selector and via getState().
 // workDir is undefined (no active workspace) so relative paths resolve as-is.
 const openPreviewFn = vi.hoisted(() => vi.fn().mockResolvedValue(undefined))
-vi.mock('../../stores/workspacePanelStore', () => {
-  const state = { statusBySession: {} as Record<string, { workDir?: string } | undefined>, openPreview: openPreviewFn }
-  const useWorkspacePanelStore = Object.assign(
-    (selector: (s: typeof state) => unknown) => selector(state),
-    { getState: () => state },
-  )
-  return { useWorkspacePanelStore }
-})
 
 // Mock tauri shell (used by openSystem inside the card's open-with)
 const shellOpen = vi.hoisted(() => vi.fn().mockResolvedValue(undefined))
@@ -49,9 +49,13 @@ vi.mock('../../stores/settingsStore', () => ({
   }),
 }))
 
+import { sessionsApi } from '@/api/sessions'
+import { resetWorkspaceFileStatsForTests } from '@/lib/workspaceFileStats'
 import { AssistantMessage } from './AssistantMessage'
 
 afterEach(() => {
+  vi.restoreAllMocks()
+  resetWorkspaceFileStatsForTests()
   openBrowser.mockReset()
   ensureTargets.mockReset().mockResolvedValue(undefined)
   openTargetFn.mockReset()
@@ -144,6 +148,8 @@ describe('AssistantMessage output-target cards', () => {
         sessionId="s1"
         content={'见 [说明文档](docs/readme.md)'}
         isStreaming={false}
+        turnChangedFiles={['docs/readme.md']}
+        turnOutputEvidence={{ unlistedWrites: false }}
       />,
     )
     // Link text appears in both the bubble anchor and the card title; the badge is unique.
@@ -169,7 +175,49 @@ describe('AssistantMessage output-target cards', () => {
     expect(screen.queryByText('assistantOutputs.kind.image')).toBeNull()
   })
 
-  it('renders a relative video inline (a <video>) but NOT as a card', () => {
+  it('keeps a finalized Markdown image in the prose without a gallery duplicate', () => {
+    const { container, rerender } = render(
+      <AssistantMessage
+        sessionId="s1"
+        content={'![preview](outputs/foo/preview_frame.png "Rendered frame")'}
+        isStreaming
+      />,
+    )
+
+    expect(container.querySelectorAll('img')).toHaveLength(0)
+
+    rerender(
+      <AssistantMessage
+        sessionId="s1"
+        content={'![preview](outputs/foo/preview_frame.png "Rendered frame")'}
+        isStreaming={false}
+      />,
+    )
+
+    const images = Array.from(container.querySelectorAll('img'))
+    expect(images).toHaveLength(1)
+    expect(images[0]).toHaveAttribute(
+      'src',
+      'http://127.0.0.1:4321/preview-fs/s1/outputs/foo/preview_frame.png',
+    )
+    expect(container.querySelector('.markdown-prose')).toContainElement(images[0]!)
+    expect(container.querySelector('img:not([src])')).toBeNull()
+  })
+
+  it('does not leave image nodes for remote or loopback sources rejected by assistant Markdown', () => {
+    const { container } = render(
+      <AssistantMessage
+        sessionId="s1"
+        content={'![loopback](http://127.0.0.1:3456/status) ![remote](https://attacker.example/track.png)'}
+        isStreaming={false}
+      />,
+    )
+
+    expect(container.querySelectorAll('img')).toHaveLength(0)
+  })
+
+  it('renders a relative video as a clickable video card instead of an inline <video>', async () => {
+    vi.spyOn(sessionsApi, 'statWorkspaceFiles').mockResolvedValue({ files: [{ path: 'outputs/demo.mp4', state: 'file' }] })
     const { container } = render(
       <AssistantMessage
         sessionId="s1"
@@ -177,20 +225,17 @@ describe('AssistantMessage output-target cards', () => {
         isStreaming={false}
       />,
     )
-    // Video renders inline through InlineVideoGallery (workDir is undefined in this
-    // test's mock, so the relative path resolves as-is and is served via /preview-fs).
-    const video = container.querySelector('video') as HTMLVideoElement
-    expect(video).not.toBeNull()
-    expect(video.getAttribute('src')).toBe('http://127.0.0.1:4321/preview-fs/s1/outputs/demo.mp4')
-    // ...and is NOT duplicated as an output-target card (no extra open/copy controls).
+    expect(await screen.findByText('demo.mp4')).toBeVisible()
+    expect(container.querySelector('video')).toBeNull()
+    expect(screen.getByText('openWith.fileType.video')).toBeVisible()
     expect(screen.queryByText('assistantOutputs.kind.image')).toBeNull()
   })
 
-  it('treats an empty turnChangedFiles as no evidence and keeps legacy inline media', () => {
+  it('treats an empty turnChangedFiles as no evidence and keeps legacy media outputs', async () => {
+    vi.spyOn(sessionsApi, 'statWorkspaceFiles').mockResolvedValue({ files: [{ path: 'outputs/old.mp4', state: 'file' }] })
     // The checkpoint only sees TRACKED file changes — Bash-written files are
-    // invisible to it — so an empty list must not hide mentioned media. Broken
-    // references still self-hide via the <img>/<video> onError handlers.
-    const { container } = render(
+    // invisible to it — so an empty list must not hide mentioned media.
+    render(
       <AssistantMessage
         sessionId="s1"
         content={'旧图 /work/old.png、相对图 outputs/relative.png、旧视频 outputs/old.mp4'}
@@ -200,7 +245,7 @@ describe('AssistantMessage output-target cards', () => {
     )
 
     expect(screen.queryAllByRole('img')).toHaveLength(2)
-    expect(container.querySelector('video')).not.toBeNull()
+    expect(await screen.findByText('old.mp4')).toBeVisible()
   })
 
   it('still renders md/html/localhost cards when those references are present', () => {
@@ -213,6 +258,8 @@ describe('AssistantMessage output-target cards', () => {
           '页面 [首页](out/index.html)',
         ].join('\n')}
         isStreaming={false}
+        turnChangedFiles={['docs/readme.md', 'out/index.html']}
+        turnOutputEvidence={{ unlistedWrites: false }}
       />,
     )
     expect(screen.getByText('assistantOutputs.kind.localhost')).toBeInTheDocument()

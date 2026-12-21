@@ -15,7 +15,9 @@ import {
   type GrokTokenFetchOptions,
 } from '../../services/grokAuth/client.js'
 import type { GrokOAuthTokenResponse } from '../../services/grokAuth/types.js'
-import { logTokenRefreshFailure } from './oauthRefreshLog.js'
+import { clearGrokModelCatalogCache } from '../../services/grokAuth/modelCatalog.js'
+import { coordinateOAuthRefresh, oauthFileAuthority, oauthTokenIdentity, saveRefreshedOAuthFile } from '../../services/oauth/refresh-coordinator.js'
+import { ApiError } from '../middleware/errorHandler.js'
 import {
   getNetworkProxyUrl,
   loadNetworkSettings,
@@ -50,7 +52,7 @@ const CALLBACK_PATH = '/callback'
 
 export const GROK_OAUTH_SUCCESS_HTML = `<!doctype html><html><head><meta charset="utf-8"><title>Grok Login Success</title>
 <style>body{font-family:-apple-system,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#fafafa;color:#333}.card{text-align:center;padding:40px;background:white;border-radius:12px;box-shadow:0 4px 16px rgba(0,0,0,.06)}h1{color:#16a34a;margin:0 0 12px}p{color:#666}</style>
-</head><body><div class="card"><h1>✓ Grok Login Successful</h1><p>Authorization is complete. You can close this window and return to Claude Code Haha.</p></div><script>setTimeout(() => window.close(), 3000)</script></body></html>`
+</head><body><div class="card"><h1>✓ Grok Login Successful</h1><p>Authorization is complete. You can close this window and return to cc-haha.</p></div><script>setTimeout(() => window.close(), 3000)</script></body></html>`
 
 function renderErrorHtml(message: string): string {
   return `<!doctype html><html><head><meta charset="utf-8"><title>Grok Login Failed</title>
@@ -72,8 +74,24 @@ export function getHahaGrokOAuthFilePath(): string {
   return path.join(configDir, 'cc-haha', 'grok-oauth.json')
 }
 
+function isGrokUpstreamNetworkError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false
+  const rec = err as { name?: unknown; code?: unknown; message?: unknown; status?: unknown; cause?: unknown }
+  if (typeof rec.status === 'number') return false
+  const causeCode = rec.cause && typeof rec.cause === 'object' ? String((rec.cause as { code?: unknown }).code ?? '') : ''
+  const code = String(rec.code ?? '') || causeCode
+  if (/^(?:ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|EPIPE|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET|ERR_NETWORK)$/i.test(code)) {
+    return true
+  }
+  const name = String(rec.name ?? '')
+  const message = String(rec.message ?? '')
+  if (name === 'TimeoutError' || name === 'AbortError') return true
+  return /fetch failed|network|socket hang up|timed out|timeout|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|TLS|certificate/i.test(message)
+}
+
 export class HahaGrokOAuthService {
   private sessions = new Map<string, GrokOAuthSession>()
+  private inFlightStates = new Set<string>()
   private refreshFn: GrokRefreshFn = refreshGrokTokens
 
   setRefreshFn(fn: GrokRefreshFn): void {
@@ -109,15 +127,25 @@ export class HahaGrokOAuthService {
 
   async deleteTokens(): Promise<void> {
     await fs.rm(this.getOAuthFilePath(), { force: true })
+    clearGrokModelCatalogCache()
   }
 
-  async startSession(): Promise<GrokOAuthSession> {
+  async startSession(options: { manual?: boolean; redirectPort?: number } = {}): Promise<GrokOAuthSession> {
     this.dispose()
     const codeVerifier = generateGrokCodeVerifier()
     const state = generateGrokState()
     const nonce = generateGrokNonce()
-    const authCodeListener = new AuthCodeListener(CALLBACK_PATH)
-    const port = await authCodeListener.start(undefined, '127.0.0.1')
+    const manual = options.manual === true
+    let authCodeListener: AuthCodeListener | undefined
+    let port: number
+    if (manual) {
+      port = options.redirectPort && Number.isInteger(options.redirectPort) && options.redirectPort > 0
+        ? options.redirectPort
+        : 54545
+    } else {
+      authCodeListener = new AuthCodeListener(CALLBACK_PATH)
+      port = await authCodeListener.start(undefined, '127.0.0.1')
+    }
     const redirectUri = `http://127.0.0.1:${port}${CALLBACK_PATH}`
     const authorizeUrl = buildGrokAuthorizeUrl({ redirectUri, codeVerifier, state, nonce })
     const session: GrokOAuthSession = {
@@ -126,7 +154,7 @@ export class HahaGrokOAuthService {
       authorizeUrl,
       redirectUri,
       createdAt: Date.now(),
-      authCodeListener,
+      ...(authCodeListener ? { authCodeListener } : {}),
     }
     session.expiresTimer = setTimeout(() => {
       if (this.sessions.get(state) === session) {
@@ -136,7 +164,9 @@ export class HahaGrokOAuthService {
     }, SESSION_TTL_MS)
     session.expiresTimer.unref?.()
     this.sessions.set(state, session)
-    this.waitForDesktopCallback(session)
+    if (authCodeListener) {
+      this.waitForDesktopCallback(session)
+    }
     return session
   }
 
@@ -173,32 +203,65 @@ export class HahaGrokOAuthService {
     if (!session || Date.now() - session.createdAt > SESSION_TTL_MS) {
       throw new Error('Grok OAuth session not found or expired')
     }
-    this.sessions.delete(state)
-    const response = await exchangeGrokCodeForTokens({
-      code,
-      redirectUri: session.redirectUri,
-      codeVerifier: session.codeVerifier,
-      ...(await this.getTokenFetchOptions()),
-    })
-    const normalized = normalizeGrokTokens(response)
-    const tokens: StoredGrokOAuthTokens = {
-      accessToken: normalized.accessToken,
-      refreshToken: normalized.refreshToken,
-      expiresAt: normalized.expiresAt,
-      idToken: normalized.idToken ?? null,
-      email: normalized.email ?? null,
-      clientId: normalized.clientId ?? null,
+    if (this.inFlightStates.has(state)) {
+      throw new Error('Grok OAuth session completion is already in progress')
     }
-    await this.saveTokens(tokens)
-    return tokens
+    this.sessions.delete(state)
+    this.inFlightStates.add(state)
+
+    try {
+      let response: GrokOAuthTokenResponse
+      try {
+        response = await exchangeGrokCodeForTokens({
+          code,
+          redirectUri: session.redirectUri,
+          codeVerifier: session.codeVerifier,
+          ...(await this.getTokenFetchOptions()),
+        })
+      } catch (err) {
+        if (isGrokUpstreamNetworkError(err)) {
+          if (!session.authCodeListener && Date.now() - session.createdAt <= SESSION_TTL_MS) {
+            this.sessions.set(state, session)
+          }
+          const detail = err instanceof Error ? err.message : String(err)
+          throw new ApiError(
+            502,
+            `Unable to reach xAI/Grok authentication server from this host (${detail}). Check outbound network access or configure a server proxy in Settings -> Network, then retry.`,
+            'OAUTH_UPSTREAM_NETWORK_ERROR',
+          )
+        }
+        throw err
+      }
+      const normalized = normalizeGrokTokens(response)
+      const tokens: StoredGrokOAuthTokens = {
+        accessToken: normalized.accessToken,
+        refreshToken: normalized.refreshToken,
+        expiresAt: normalized.expiresAt,
+        idToken: normalized.idToken ?? null,
+        email: normalized.email ?? null,
+        clientId: normalized.clientId ?? null,
+      }
+      await this.saveTokens(tokens)
+      return tokens
+    } finally {
+      this.inFlightStates.delete(state)
+    }
   }
 
   async ensureFreshTokens(): Promise<StoredGrokOAuthTokens | null> {
+    const filePath = this.getOAuthFilePath()
     const tokens = await this.loadTokens()
+    if (this.getOAuthFilePath() !== filePath) throw new Error("OAuth credential store changed during refresh; retry the request")
     if (!tokens) return null
     if (tokens.expiresAt === null || !isGrokTokenExpired(tokens.expiresAt)) return tokens
     if (!tokens.refreshToken) return null
-    try {
+    await coordinateOAuthRefresh('grok', oauthFileAuthority(filePath), tokens, async (assertOwnership) => {
+      const current = await this.loadTokens()
+      if (this.getOAuthFilePath() !== filePath) throw new Error("OAuth credential store changed during refresh; retry the request")
+      if (oauthTokenIdentity(current) !== oauthTokenIdentity(tokens)) {
+        if (current && (current.expiresAt === null || !isGrokTokenExpired(current.expiresAt))) return
+        throw new Error("OAuth credentials changed during refresh; retry the request")
+      }
       const response = await this.refreshFn(tokens.refreshToken, await this.getTokenFetchOptions())
       const normalized = withRefreshedGrokAccessToken({
         accessToken: tokens.accessToken,
@@ -216,12 +279,13 @@ export class HahaGrokOAuthService {
         email: normalized.email ?? null,
         clientId: normalized.clientId ?? null,
       }
-      await this.saveTokens(updated)
-      return updated
-    } catch (error) {
-      logTokenRefreshFailure('[HahaGrokOAuthService]', error)
-      return null
-    }
+      if (this.getOAuthFilePath() !== filePath) throw new Error("OAuth credential store changed during refresh; retry the request")
+      assertOwnership()
+      saveRefreshedOAuthFile(filePath, tokens, updated)
+    })
+    const updated = await this.loadTokens()
+    if (this.getOAuthFilePath() !== filePath) throw new Error("OAuth credential store changed during refresh; retry the request")
+    return updated
   }
 
   dispose(): void {

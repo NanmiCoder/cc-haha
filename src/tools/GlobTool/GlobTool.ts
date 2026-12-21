@@ -8,13 +8,13 @@ import {
   suggestPathUnderCwd,
 } from '../../utils/file.js'
 import { getFsImplementation } from '../../utils/fsOperations.js'
-import { glob } from '../../utils/glob.js'
+import { glob, resolveGlobSearch } from '../../utils/glob.js'
 import { lazySchema } from '../../utils/lazySchema.js'
 import { expandPath, toRelativePath } from '../../utils/path.js'
 import { checkReadPermissionForTool } from '../../utils/permissions/filesystem.js'
 import type { PermissionDecision } from '../../utils/permissions/PermissionResult.js'
 import { matchWildcardPattern } from '../../utils/permissions/shellRuleMatching.js'
-import { DESCRIPTION, GLOB_TOOL_NAME } from './prompt.js'
+import { getDescription, GLOB_TOOL_NAME } from './prompt.js'
 import {
   getToolUseSummary,
   renderToolResultMessage,
@@ -59,7 +59,7 @@ export const GlobTool = buildTool({
   searchHint: 'find files by name pattern or wildcard',
   maxResultSizeChars: 100_000,
   async description() {
-    return DESCRIPTION
+    return getDescription()
   },
   userFacingName,
   getToolUseSummary,
@@ -85,8 +85,8 @@ export const GlobTool = buildTool({
   isSearchOrReadCommand() {
     return { isSearch: true, isRead: false }
   },
-  getPath({ path }): string {
-    return path ? expandPath(path) : getCwd()
+  getPath({ pattern, path }): string {
+    return resolveGlobSearch(pattern, path ? expandPath(path) : getCwd()).searchDir
   },
   async preparePermissionMatcher({ pattern }) {
     return rulePattern => matchWildcardPattern(rulePattern, pattern)
@@ -141,7 +141,7 @@ export const GlobTool = buildTool({
     )
   },
   async prompt() {
-    return DESCRIPTION
+    return getDescription()
   },
   renderToolUseMessage,
   renderToolUseErrorMessage,

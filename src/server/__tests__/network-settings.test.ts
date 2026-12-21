@@ -10,12 +10,16 @@ import {
   SYSTEM_PROXY_URL_ENV,
   getManualNetworkProxyUrl,
   buildNetworkEnvironment,
+  configureMcpHostProxy,
   getNetworkProxyFetchOptions,
   getNetworkProxyUrl,
   loadNetworkSettings,
   normalizeNetworkSettings,
 } from '../services/networkSettings.js'
+import { resolveMcpHostProxy } from '../../services/mcp/hostProxy.js'
+import { SettingsService } from '../services/settingsService.js'
 import { resetSettingsCache } from '../../utils/settings/settingsCache.js'
+import { getProxyFetchOptions, getWebSocketProxyUrl } from '../../utils/proxy.js'
 
 let tmpDir: string
 let originalConfigDir: string | undefined
@@ -64,7 +68,8 @@ describe('network settings', () => {
   beforeEach(setup)
   afterEach(teardown)
 
-  it('normalizes missing and legacy-invalid settings to the 600s system-proxy default', () => {
+  it('normalizes missing and legacy-invalid settings to the 1800s system-proxy default', () => {
+    expect(DEFAULT_AI_REQUEST_TIMEOUT_MS).toBe(1_800_000)
     expect(normalizeNetworkSettings({})).toEqual({
       aiRequestTimeoutMs: DEFAULT_AI_REQUEST_TIMEOUT_MS,
       proxy: {
@@ -191,7 +196,7 @@ describe('network settings', () => {
   it('clamps AI request timeouts and trims manual proxy URLs', () => {
     expect(normalizeNetworkSettings({
       network: {
-        aiRequestTimeoutMs: 9_999_999,
+        aiRequestTimeoutMs: Number.MAX_SAFE_INTEGER,
         proxy: {
           mode: 'manual',
           url: '  http://127.0.0.1:7890  ',
@@ -210,6 +215,22 @@ describe('network settings', () => {
         aiRequestTimeoutMs: 100,
       },
     }).aiRequestTimeoutMs).toBe(MIN_AI_REQUEST_TIMEOUT_MS)
+  })
+
+  it.each([14_400_000, 21_600_000, 2_147_483_000])('preserves a long request budget through save, reload, and provider environment (%i ms)', async timeoutMs => {
+    const service = new SettingsService()
+    await service.updateUserSettings({ network: { aiRequestTimeoutMs: timeoutMs } })
+    const settings = await loadNetworkSettings()
+
+    expect(settings.aiRequestTimeoutMs).toBe(timeoutMs)
+    expect(buildNetworkEnvironment(settings).API_TIMEOUT_MS).toBe(String(timeoutMs))
+  })
+
+  it('caps only at the largest whole-second budget that does not overflow JavaScript timers', () => {
+    expect(MAX_AI_REQUEST_TIMEOUT_MS).toBe(2_147_483_000)
+    expect(normalizeNetworkSettings({
+      network: { aiRequestTimeoutMs: 2_147_483_648 },
+    }).aiRequestTimeoutMs).toBe(2_147_483_000)
   })
 
   it('loads persisted user network settings for provider requests', async () => {
@@ -260,6 +281,34 @@ describe('network settings', () => {
     })
   })
 
+  it.each([
+    ['manual', 'NO_PROXY', '*'],
+    ['system', 'no_proxy', ' * '],
+    ['manual', 'no_proxy', 'localhost,*,.corp.local'],
+    ['system', 'NO_PROXY', '* localhost'],
+  ] as const)('preserves wildcard bypass when launching a %s proxy with %s=%s', (mode, key, value) => {
+    const proxyUrl = 'http://127.0.0.1:7890'
+    const settings = normalizeNetworkSettings({
+      network: { proxy: { mode, url: mode === 'manual' ? proxyUrl : '' } },
+    })
+    const launchedEnv = buildNetworkEnvironment(settings, {
+      [key]: value,
+      [SYSTEM_PROXY_URL_ENV]: proxyUrl,
+    })
+
+    // Exercise the same environment consumers used by the launched CLI.
+    for (const envKey of PROXY_ENV_KEYS) {
+      if (launchedEnv[envKey] !== undefined) process.env[envKey] = launchedEnv[envKey]
+    }
+    expect(getWebSocketProxyUrl('wss://remote.test/mcp')).toBeUndefined()
+    expect(getProxyFetchOptions({ targetUrl: 'https://remote.test/v1/messages' }).proxy).toBeUndefined()
+    expect(launchedEnv).toMatchObject({ NO_PROXY: '*', no_proxy: '*' })
+    expect(buildNetworkEnvironment(settings, {
+      ...launchedEnv,
+      [SYSTEM_PROXY_URL_ENV]: proxyUrl,
+    })).toMatchObject({ NO_PROXY: '*', no_proxy: '*' })
+  })
+
   it('preserves authenticated manual proxy URLs for provider requests', () => {
     const settings = normalizeNetworkSettings({
       network: {
@@ -284,6 +333,56 @@ describe('network settings', () => {
     process.env[SYSTEM_PROXY_URL_ENV] = 'http://system.example:8080'
     expect(getNetworkProxyFetchOptions(settings, 'https://api.example.com/v1/messages').proxy)
       .toBe('https://user:p%40ss@proxy.example.com:8443')
+  })
+
+  it('bypasses a failed system bridge for loopback while remote requests still fail closed', () => {
+    process.env[SYSTEM_PROXY_ERROR_ENV] = 'fixture bridge unavailable'
+    const settings = normalizeNetworkSettings({})
+    for (const target of ['http://127.0.0.1:3000/mcp', 'http://localhost:3000/mcp', 'http://[::1]:3000/mcp']) {
+      expect(() => getNetworkProxyFetchOptions(settings, target)).not.toThrow()
+    }
+    expect(() => getNetworkProxyFetchOptions(settings, 'https://remote.test/mcp')).toThrow('fixture bridge unavailable')
+  })
+
+  it('does not require a healthy bridge for explicitly bypassed targets', () => {
+    process.env[SYSTEM_PROXY_ERROR_ENV] = 'fixture bridge unavailable'
+    process.env.NO_PROXY = 'mcp.blocked.test:443,.internal.test'
+    const settings = normalizeNetworkSettings({})
+    expect(() => getNetworkProxyFetchOptions(settings, 'https://mcp.blocked.test/mcp')).not.toThrow()
+    expect(() => getNetworkProxyFetchOptions(settings, 'https://api.internal.test/mcp')).not.toThrow()
+    expect(() => getNetworkProxyFetchOptions(settings, 'https://mcp.blocked.test:8443/mcp')).toThrow('fixture bridge unavailable')
+    process.env.NO_PROXY = '*'
+    expect(() => getNetworkProxyFetchOptions(settings, 'https://remote.test/mcp')).not.toThrow()
+  })
+
+  it('routes the MCP connections the server opens itself by the saved network setting', async () => {
+    const saveProxy = (proxy: Record<string, string>) => fs.writeFile(
+      path.join(tmpDir, 'settings.json'),
+      JSON.stringify({ network: { proxy } }),
+      'utf-8',
+    )
+    process.env[SYSTEM_PROXY_URL_ENV] = 'http://127.0.0.1:7897'
+    const dispose = configureMcpHostProxy()
+    try {
+      // Default system mode uses the desktop host's bridge, not HTTPS_PROXY.
+      expect((await resolveMcpHostProxy('https://huggingface.co/mcp'))?.proxy).toBe('http://127.0.0.1:7897')
+      // A host decision of "direct" is still a decision: options without a proxy.
+      const loopback = await resolveMcpHostProxy('http://127.0.0.1:3000/mcp')
+      expect(loopback).toBeDefined()
+      expect(loopback?.proxy).toBe(false)
+
+      await saveProxy({ mode: 'manual', url: 'http://127.0.0.1:7890' })
+      expect((await resolveMcpHostProxy('https://huggingface.co/mcp'))?.proxy).toBe('http://127.0.0.1:7890')
+
+      await saveProxy({ mode: 'direct', url: '' })
+      const direct = await resolveMcpHostProxy('https://huggingface.co/mcp')
+      expect(direct).toBeDefined()
+      expect(direct?.proxy).toBe(false)
+    } finally {
+      dispose()
+    }
+    // Disposing restores the environment proxy of a plain CLI process.
+    expect(await resolveMcpHostProxy('https://huggingface.co/mcp')).toBeUndefined()
   })
 
   it('fails closed to direct when a corrupted manual setting has no URL', () => {

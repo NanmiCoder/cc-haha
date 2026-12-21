@@ -1,4 +1,7 @@
+import { getAgentProfile } from './utils/agentProfile.js'
+import { isPendingSessionMessage } from './utils/sessionMessageInbox.js'
 // biome-ignore-all assist/source/organizeImports: ANT-ONLY import markers must not be reordered
+import { OpenAICodexTurnState } from './services/openaiAuth/turnState.js'
 import type {
   ToolResultBlockParam,
   ToolUseBlock,
@@ -6,11 +9,20 @@ import type {
 import type { CanUseToolFn } from './hooks/useCanUseTool.js'
 import { FallbackTriggeredError } from './services/api/withRetry.js'
 import {
+  AUTOCOMPACT_THRASHING_MESSAGE,
   calculateTokenWarningState,
   isAutoCompactEnabled,
   type AutoCompactTrackingState,
 } from './services/compact/autoCompact.js'
 import { buildPostCompactMessages } from './services/compact/compact.js'
+import {
+  canRecoverFromPromptTooLong,
+  compactAfterPromptTooLong,
+  estimateRejectedRequestTokens,
+  getProviderContextLimit,
+  isRecoverableContextRejection,
+} from './services/compact/promptTooLongRecovery.js'
+import { rememberProviderContextLimit } from './utils/context.js'
 /* eslint-disable @typescript-eslint/no-require-imports */
 const reactiveCompact = feature('REACTIVE_COMPACT')
   ? (require('./services/compact/reactiveCompact.js') as typeof import('./services/compact/reactiveCompact.js'))
@@ -54,10 +66,10 @@ import {
   createToolUseSummaryMessage,
   createMicrocompactBoundaryMessage,
   stripSignatureBlocks,
-  stripSignatureBlocksAfterModelChange,
 } from './utils/messages.js'
 import { generateToolUseSummary } from './services/toolUseSummary/toolUseSummaryGenerator.js'
 import { prependUserContext, appendSystemContext } from './utils/api.js'
+import { recordUserContextSnapshot } from './services/api/promptSnapshot.js'
 import {
   createAttachmentMessage,
   filterDuplicateMemoryAttachments,
@@ -88,8 +100,7 @@ import {
   finalContextTokensFromLastResponse,
   tokenCountWithEstimation,
 } from './utils/tokens.js'
-import { ESCALATED_MAX_TOKENS } from './utils/context.js'
-import { getFeatureValue_CACHED_MAY_BE_STALE } from './services/analytics/growthbook.js'
+import { getOutputLimitRetryBudget } from './services/api/outputBudget.js'
 import { SLEEP_TOOL_NAME } from './tools/SleepTool/prompt.js'
 import { executePostSamplingHooks } from './utils/hooks/postSamplingHooks.js'
 import { executeStopFailureHooks } from './utils/hooks.js'
@@ -105,7 +116,10 @@ import { handleStopHooks } from './query/stopHooks.js'
 import { buildQueryConfig } from './query/config.js'
 import { productionDeps, type QueryDeps } from './query/deps.js'
 import type { Terminal, Continue } from './query/transitions.js'
+import { consumeTeamPlanTurnPause } from './utils/swarm/teamPlanTurnBoundary.js'
 import { feature } from 'bun:bundle'
+import { requiresComputerUse } from './utils/computerUse/turnIntent.js'
+import { isLockHeldLocally } from './utils/computerUse/computerUseLock.js'
 import {
   getCurrentTurnTokenBudget,
   getTurnOutputTokens,
@@ -123,7 +137,7 @@ const taskSummaryModule = feature('BG_SESSIONS')
   : null
 /* eslint-enable @typescript-eslint/no-require-imports */
 
-function* yieldMissingToolResultBlocks(
+export function* yieldMissingToolResultBlocks(
   assistantMessages: AssistantMessage[],
   errorMessage: string,
 ) {
@@ -145,6 +159,7 @@ function* yieldMissingToolResultBlocks(
           },
         ],
         toolUseResult: errorMessage,
+        durationMs: 0,
         sourceToolAssistantUUID: assistantMessage.uuid,
       })
     }
@@ -230,15 +245,26 @@ export async function* query(
   Terminal
 > {
   const consumedCommandUuids: string[] = []
-  const terminal = yield* queryLoop(params, consumedCommandUuids)
-  // Only reached if queryLoop returned normally. Skipped on throw (error
-  // propagates through yield*) and on .return() (Return completion closes
-  // both generators). This gives the same asymmetric started-without-completed
-  // signal as print.ts's drainCommandQueue when the turn fails.
-  for (const uuid of consumedCommandUuids) {
-    notifyCommandLifecycle(uuid, 'completed')
+  const turn = params.toolUseContext.agentId ? undefined : Symbol()
+  const toolUseContext = turn ? { ...params.toolUseContext, computerUseTurn: turn } : params.toolUseContext
+  try {
+    const terminal = yield* queryLoop({ ...params, toolUseContext }, consumedCommandUuids)
+    // A throw or .return() skips this notification, as in print.ts.
+    for (const uuid of consumedCommandUuids) {
+      notifyCommandLifecycle(uuid, 'completed')
+    }
+    return terminal
+  } finally {
+    // API failures, turn limits and iterator closure can bypass Stop hooks.
+    if (turn && isLockHeldLocally(turn)) {
+      try {
+        const { cleanupComputerUseAfterTurn } = await import('./utils/computerUse/cleanup.js')
+        await cleanupComputerUseAfterTurn(toolUseContext, { ownedTurn: turn })
+      } catch (error) {
+        logForDebugging(`Could not finish Computer Use cleanup: ${String(error)}`)
+      }
+    }
   }
-  return terminal
 }
 
 async function* queryLoop(
@@ -264,6 +290,9 @@ async function* queryLoop(
     skipCacheWrite,
   } = params
   const deps = params.deps ?? productionDeps()
+  // One object for the whole agentic turn, including tool continuations and
+  // retries. Never put server routing state on the reusable ToolUseContext.
+  using openAITurnState = new OpenAICodexTurnState(params.toolUseContext.abortController.signal)
 
   // Mutable cross-iteration state. The loop body destructures this at the top
   // of each iteration so reads stay bare-name (`messages`, `toolUseContext`).
@@ -292,6 +321,10 @@ async function* queryLoop(
   // trigger point. Loop-local (not on State) to avoid touching the 7 continue
   // sites.
   let taskBudgetRemaining: number | undefined = undefined
+
+  // A provider limit read from a prompt-too-long error, remembered once the
+  // compacted retry it led to is accepted (see promptTooLongRecovery.ts).
+  let pendingProviderContextLimit: { model: string, limit: number } | undefined
 
   // Snapshot immutable env/statsig/session state once at entry. See QueryConfig
   // for what's included and why feature() gates are intentionally excluded.
@@ -331,7 +364,7 @@ async function* queryLoop(
     // nothing in prod). Turn-0 user-input discovery still blocks in
     // userInputAttachments — that's the one signal where there's no prior
     // work to hide under.
-    const pendingSkillPrefetch = skillPrefetch?.startSkillDiscoveryPrefetch(
+    const pendingSkillPrefetch = getAgentProfile() === 'lean' ? undefined : skillPrefetch?.startSkillDiscoveryPrefetch(
       null,
       messages,
       toolUseContext,
@@ -454,7 +487,12 @@ async function* queryLoop(
     )
 
     queryCheckpoint('query_autocompact_start')
-    const { compactionResult, consecutiveFailures } = await deps.autocompact(
+    const {
+      compactionResult,
+      consecutiveFailures,
+      consecutiveRapidRefills,
+      rapidRefillBreakerTripped,
+    } = await deps.autocompact(
       messagesForQuery,
       toolUseContext,
       {
@@ -526,6 +564,7 @@ async function* queryLoop(
         turnId: deps.uuid(),
         turnCounter: 0,
         consecutiveFailures: 0,
+        consecutiveRapidRefills: consecutiveRapidRefills ?? 0,
       }
 
       const postCompactMessages = buildPostCompactMessages(compactionResult)
@@ -536,6 +575,17 @@ async function* queryLoop(
 
       // Continue on with the current query call using the post compact messages
       messagesForQuery = postCompactMessages
+    } else if (rapidRefillBreakerTripped) {
+      // Compaction keeps succeeding without freeing usable room (#1544).
+      // End the turn with an explanation instead of compacting every turn
+      // until the provider rejects the request; the next user turn starts a
+      // fresh tracking chain, so auto-compact is not disabled for the session.
+      yield createAssistantAPIErrorMessage({
+        content: AUTOCOMPACT_THRASHING_MESSAGE,
+        error: 'invalid_request',
+        businessErrorCode: BUSINESS_ERROR_CODES.AUTOCOMPACT_THRASHING,
+      })
+      return { reason: 'rapid_refill_breaker' }
     } else if (consecutiveFailures !== undefined) {
       // Autocompact failed — propagate failure count so the circuit breaker
       // can stop retrying on the next iteration.
@@ -579,7 +629,6 @@ async function* queryLoop(
         permissionMode === 'plan' &&
         doesMostRecentAssistantMessageExceed200k(messagesForQuery),
     })
-    messagesForQuery = stripSignatureBlocksAfterModelChange(messagesForQuery, currentModel)
 
     queryCheckpoint('query_setup_end')
 
@@ -593,6 +642,7 @@ async function* queryLoop(
       ? createDumpPromptsFetch(toolUseContext.agentId ?? config.sessionId, {
           traceSessionId: config.sessionId,
           querySource,
+          agentId: toolUseContext.agentId,
         })
       : undefined
 
@@ -632,6 +682,9 @@ async function* queryLoop(
     // it predates the experiment and is already the control-arm baseline.
     const mediaRecoveryEnabled =
       reactiveCompact?.isReactiveCompactEnabled() ?? false
+    // One compaction per overflow: a retry that is still too long surfaces.
+    const promptTooLongRecoveryEnabled =
+      !hasAttemptedReactiveCompact && canRecoverFromPromptTooLong(querySource)
     if (
       !compactionResult &&
       querySource !== 'compact' &&
@@ -656,6 +709,10 @@ async function* queryLoop(
     }
 
     let attemptWithFallback = true
+
+    // Desktop-only prompt snapshot of the user context prepended below
+    // (CLAUDE.md, currentDate, ...). Fire-and-forget; deduped per scope.
+    recordUserContextSnapshot({ userContext, agentId: toolUseContext.agentId })
 
     queryCheckpoint('query_api_loop_start')
     try {
@@ -699,11 +756,13 @@ async function* queryLoop(
                 c => c.type === 'pending',
               ),
               queryTracking,
+              openAITurnState,
               effortValue: appState.effortValue,
               effortValueOverridesEnv:
                 toolUseContext.options.effortValueOverridesEnv,
               advisorModel: appState.advisorModel,
               skipCacheWrite,
+              apiAttemptBudget: toolUseContext.apiAttemptBudget,
               agentId: toolUseContext.agentId,
               addNotification: toolUseContext.addNotification,
               ...(params.taskBudget && {
@@ -720,6 +779,7 @@ async function* queryLoop(
             // We could.. but then we'd have to merge assistant messages
             // with different ids and double up on full the tool_results
             if (streamingFallbackOccured) {
+              streamingFallbackOccured = false
               // Yield tombstones for orphaned messages so they're removed from UI and transcript.
               // These partial messages (especially thinking blocks) have invalid signatures
               // that would cause "thinking blocks cannot be modified" API errors.
@@ -827,6 +887,12 @@ async function* queryLoop(
             ) {
               withheld = true
             }
+            if (
+              promptTooLongRecoveryEnabled &&
+              isRecoverableContextRejection(message, messagesForQuery)
+            ) {
+              withheld = true
+            }
             if (isWithheldMaxOutputTokens(message)) {
               withheld = true
             }
@@ -930,6 +996,7 @@ async function* queryLoop(
 
             // Update tool use context with new model
             toolUseContext.options.mainLoopModel = fallbackModel
+            toolUseContext.options.refreshMainLoopModel = undefined
 
             // Thinking signatures are model-bound: replaying a protected-thinking
             // block (e.g. capybara) to an unprotected fallback (e.g. opus) 400s.
@@ -1070,6 +1137,23 @@ async function* queryLoop(
       }
     }
 
+    // The compacted retry was accepted, so the limit the provider stated is
+    // real: proactive auto-compact now fires below it instead of every later
+    // turn running into the same rejection.
+    if (
+      pendingProviderContextLimit &&
+      assistantMessages.some(message => !message.isApiErrorMessage)
+    ) {
+      rememberProviderContextLimit(
+        pendingProviderContextLimit.model,
+        pendingProviderContextLimit.limit,
+      )
+      logForDebugging(
+        `prompt-too-long: ${pendingProviderContextLimit.model} accepts at most ${pendingProviderContextLimit.limit} tokens; auto-compact follows that limit from now on`,
+      )
+      pendingProviderContextLimit = undefined
+    }
+
     if (!needsFollowUp) {
       const lastMessage = assistantMessages.at(-1)
 
@@ -1193,27 +1277,91 @@ async function* queryLoop(
         return { reason: 'prompt_too_long' }
       }
 
+      // The provider rejected the request as too long before auto-compact's
+      // threshold was reached. Compact what was sent and retry once; a retry
+      // that is still too long surfaces the error (the guard only resets when
+      // the turn moves on to its next tool round).
+      if (
+        promptTooLongRecoveryEnabled &&
+        lastMessage &&
+        isRecoverableContextRejection(lastMessage, messagesForQuery)
+      ) {
+        const rejectedCacheSafeParams = {
+          systemPrompt,
+          userContext,
+          systemContext,
+          toolUseContext,
+          forkContextMessages: messagesForQuery,
+        }
+        const rejectedRequestTokens = estimateRejectedRequestTokens(
+          messagesForQuery,
+          rejectedCacheSafeParams,
+        )
+        const compacted = await (
+          deps.compactAfterPromptTooLong ?? compactAfterPromptTooLong
+        )({
+          messages: messagesForQuery,
+          toolUseContext,
+          cacheSafeParams: rejectedCacheSafeParams,
+          querySource,
+        })
+        if (compacted) {
+          if (params.taskBudget) {
+            const preCompactContext =
+              finalContextTokensFromLastResponse(messagesForQuery)
+            taskBudgetRemaining = Math.max(
+              0,
+              (taskBudgetRemaining ?? params.taskBudget.total) -
+                preCompactContext,
+            )
+          }
+          const limit = getProviderContextLimit(
+            lastMessage,
+            rejectedRequestTokens,
+          )
+          pendingProviderContextLimit =
+            limit === undefined ? undefined : { model: currentModel, limit }
+          const postCompactMessages = buildPostCompactMessages(compacted)
+          for (const msg of postCompactMessages) {
+            yield msg
+          }
+          state = {
+            messages: postCompactMessages,
+            toolUseContext,
+            autoCompactTracking: undefined,
+            maxOutputTokensRecoveryCount,
+            hasAttemptedReactiveCompact: true,
+            maxOutputTokensOverride: undefined,
+            pendingToolUseSummary: undefined,
+            stopHookActive: undefined,
+            turnCount,
+            transition: { reason: 'reactive_compact_retry' },
+          }
+          continue
+        }
+        // Stopped while compacting: the turn ends the way any stop ends it.
+        if (toolUseContext.abortController.signal.aborted) {
+          if (toolUseContext.abortController.signal.reason !== 'interrupt') {
+            yield createUserInterruptionMessage({ toolUse: false })
+          }
+          return { reason: 'aborted_streaming' }
+        }
+        yield lastMessage
+        void executeStopFailureHooks(lastMessage, toolUseContext)
+        return { reason: 'prompt_too_long' }
+      }
+
       // Check for max_output_tokens and inject recovery message. The error
       // was withheld from the stream above; only surface it if recovery
       // exhausts.
       if (isWithheldMaxOutputTokens(lastMessage)) {
-        // Escalating retry: if we used the capped 8k default and hit the
-        // limit, retry the SAME request at 64k — no meta message, no
-        // multi-turn dance. This fires once per turn (guarded by the
-        // override check), then falls through to multi-turn recovery if
-        // 64k also hits the cap.
-        // 3P default: false (not validated on Bedrock/Vertex)
-        const capEnabled = getFeatureValue_CACHED_MAY_BE_STALE(
-          'tengu_otk_slot_v1',
-          false,
-        )
-        if (
-          capEnabled &&
-          maxOutputTokensOverride === undefined &&
-          !process.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS
-        ) {
+        // Only the actual capped request can authorize a clean replay. The
+        // API layer records a larger, model-bounded budget for native routes;
+        // transformed/omitted or explicit budgets use ordinary continuation.
+        const retryBudget = getOutputLimitRetryBudget(lastMessage)
+        if (retryBudget !== undefined && maxOutputTokensOverride === undefined) {
           logEvent('tengu_max_tokens_escalate', {
-            escalatedTo: ESCALATED_MAX_TOKENS,
+            escalatedTo: retryBudget,
           })
           const next: State = {
             messages: messagesForQuery,
@@ -1221,7 +1369,7 @@ async function* queryLoop(
             autoCompactTracking: tracking,
             maxOutputTokensRecoveryCount,
             hasAttemptedReactiveCompact,
-            maxOutputTokensOverride: ESCALATED_MAX_TOKENS,
+            maxOutputTokensOverride: retryBudget,
             pendingToolUseSummary: undefined,
             stopHookActive: undefined,
             turnCount,
@@ -1249,7 +1397,7 @@ async function* queryLoop(
             autoCompactTracking: tracking,
             maxOutputTokensRecoveryCount: maxOutputTokensRecoveryCount + 1,
             hasAttemptedReactiveCompact,
-            maxOutputTokensOverride: undefined,
+            maxOutputTokensOverride,
             pendingToolUseSummary: undefined,
             stopHookActive: undefined,
             turnCount,
@@ -1419,6 +1567,12 @@ async function* queryLoop(
     }
     queryCheckpoint('query_tool_execution_end')
 
+    // All tool results must be yielded before ending the planning turn. Do not
+    // ask the model (or a tool-summary model) to continue while humans review.
+    if (consumeTeamPlanTurnPause(toolUseContext.abortController)) {
+      return { reason: 'completed' }
+    }
+
     // Generate tool use summary after tool batch completes — passed to next recursive call
     let nextPendingToolUseSummary:
       | Promise<ToolUseSummaryMessage | null>
@@ -1582,6 +1736,9 @@ async function* queryLoop(
       sleepRan ? 'later' : 'next',
     ).filter(cmd => {
       if (isSlashCommand(cmd)) return false
+      // Explicit desktop requests need their own SDK turn and its refreshed
+      // Computer Use inventory. Do not merge them into a general-tool turn.
+      if (querySource === 'sdk' && requiresComputerUse(cmd)) return false
       if (isMainThread) return cmd.agentId === undefined
       // Subagents only drain task-notifications addressed to them — never
       // user prompts, even if someone stamps an agentId on one.
@@ -1596,6 +1753,10 @@ async function* queryLoop(
       [...messagesForQuery, ...assistantMessages, ...toolResults],
       querySource,
     )) {
+      // Stop may remove a peer command while attachment discovery is awaiting.
+      if (attachment.type === 'attachment' && attachment.attachment.type === 'queued_command' &&
+        attachment.attachment.origin?.kind === 'channel' && attachment.attachment.origin.server === 'session-collaboration' &&
+        !isPendingSessionMessage(attachment.attachment.source_uuid)) continue
       yield attachment
       toolResults.push(attachment)
     }
@@ -1676,6 +1837,21 @@ async function* queryLoop(
           options: {
             ...updatedToolUseContext.options,
             tools: refreshedTools,
+          },
+        }
+      }
+    }
+
+    // Refresh main-loop model between turns so mid-turn set_model switches
+    // (such as changing the model on an ExitPlanMode card) apply immediately.
+    if (updatedToolUseContext.options.refreshMainLoopModel) {
+      const refreshedModel = updatedToolUseContext.options.refreshMainLoopModel()
+      if (refreshedModel !== updatedToolUseContext.options.mainLoopModel) {
+        updatedToolUseContext = {
+          ...updatedToolUseContext,
+          options: {
+            ...updatedToolUseContext.options,
+            mainLoopModel: refreshedModel,
           },
         }
       }

@@ -1,38 +1,63 @@
 import { useState, useEffect, useRef, useMemo, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { Search, X } from 'lucide-react'
+import { Folder, MessageSquare, Search } from 'lucide-react'
 import { useTranslation, type TranslationKey } from '../../i18n'
 import { useSessionStore } from '../../stores/sessionStore'
 import { useTabStore } from '../../stores/tabStore'
+import { useUIStore } from '../../stores/uiStore'
+import { useSessionRuntimeStore } from '@/stores/sessionRuntimeStore'
+import {
+  resolveProjectDisplayName,
+  useProjectDisplayNameRevision,
+} from '@/stores/projectDisplayNameStore'
+import { sessionsApi } from '@/api/sessions'
 import { searchApi, type SessionSearchResult, type SessionMatch, type SessionMatchRole } from '../../api/search'
+import { projectTitle } from '@/components/layout/sidebarTaskGroups'
 import { Badge } from '@/components/ui/Badge'
-import { IconButton } from '@/components/ui/IconButton'
+import { Kbd } from '@/components/ui/Kbd'
 import { Spinner } from '@/components/ui/Spinner'
+import {
+  buildSearchableProjects,
+  searchProjects,
+  type HighlightRange,
+  type ProjectSearchMatch,
+} from './projectSearch'
 
 const DEBOUNCE_MS = 250
 const RECENT_LIMIT = 8
+const PROJECT_SEARCH_LIMIT = 12
 const SEARCH_LIMIT = 50
 const MATCH_PREVIEW_PER_SESSION = 3
+const OPEN_SUMMARY_TIMEOUT_MS = 5_000
 
 type Props = {
   open: boolean
   onClose: () => void
+  onSelectProject?: (projectKey: string) => void
 }
 
-/** A row in the result list — either a recent session (no matches) or a search hit. */
+/** A session row in the result list — either a recent session (no matches) or a search hit. */
 type Row = {
   sessionId: string
   title: string
   projectPath: string
+  projectRoot?: string | null
   workDir: string | null
   modifiedAt: string
   matchCount: number
   matches: SessionMatch[]
 }
 
-export function GlobalSearchModal({ open, onClose }: Props) {
+type SearchPaletteItem =
+  | { kind: 'project'; project: ProjectSearchMatch }
+  | { kind: 'session'; row: Row }
+
+export function GlobalSearchModal({ open, onClose, onSelectProject }: Props) {
   const t = useTranslation()
   const sessions = useSessionStore((s) => s.sessions)
+  const projectSessionTotals = useSessionStore((s) => s.projectSessionTotals)
+  const projectArchivedTotals = useSessionStore((s) => s.projectArchivedTotals)
+  const projectDisplayNameRevision = useProjectDisplayNameRevision()
 
   const [query, setQuery] = useState('')
   const [debouncedQuery, setDebouncedQuery] = useState('')
@@ -68,7 +93,10 @@ export function GlobalSearchModal({ open, onClose }: Props) {
     requestControllerRef.current = null
     requestIdRef.current += 1 // invalidate any in-flight request
     const id = requestAnimationFrame(() => inputRef.current?.focus())
-    return () => cancelAnimationFrame(id)
+    return () => {
+      cancelAnimationFrame(id)
+      requestControllerRef.current?.abort()
+    }
   }, [open])
 
   // Cancel stale work as soon as the visible query changes. Waiting for the
@@ -150,7 +178,23 @@ export function GlobalSearchModal({ open, onClose }: Props) {
     [sessions],
   )
 
+  const searchableProjects = useMemo(
+    () => buildSearchableProjects(
+      sessions,
+      projectSessionTotals,
+      projectArchivedTotals,
+      resolveProjectDisplayName,
+    ),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [sessions, projectSessionTotals, projectArchivedTotals, projectDisplayNameRevision],
+  )
+
   const isSearching = query.trim().length > 0
+
+  const matchedProjects = useMemo(
+    () => (isSearching ? searchProjects(searchableProjects, query, PROJECT_SEARCH_LIMIT) : []),
+    [isSearching, query, searchableProjects],
+  )
 
   const rows: Row[] = useMemo(() => {
     if (!isSearching) {
@@ -158,6 +202,7 @@ export function GlobalSearchModal({ open, onClose }: Props) {
         sessionId: s.id,
         title: s.title,
         projectPath: s.projectPath,
+        projectRoot: s.projectRoot,
         workDir: s.workDir,
         modifiedAt: s.modifiedAt,
         matchCount: 0,
@@ -175,36 +220,103 @@ export function GlobalSearchModal({ open, onClose }: Props) {
     }))
   }, [isSearching, recentSessions, results])
 
+  const items: SearchPaletteItem[] = useMemo(() => {
+    if (!isSearching) {
+      return rows.map((row) => ({ kind: 'session', row }))
+    }
+    return [
+      ...matchedProjects.map((project): SearchPaletteItem => ({ kind: 'project', project })),
+      ...rows.map((row): SearchPaletteItem => ({ kind: 'session', row })),
+    ]
+  }, [isSearching, matchedProjects, rows])
+
   // Keep the active row in view.
   useEffect(() => {
-    setActiveIndex((index) => rows.length === 0 ? 0 : Math.min(index, rows.length - 1))
-  }, [rows.length])
+    setActiveIndex((index) => items.length === 0 ? 0 : Math.min(index, items.length - 1))
+  }, [items.length])
 
   useEffect(() => {
     listRef.current
       ?.querySelector(`[data-index="${activeIndex}"]`)
-      ?.scrollIntoView({ block: 'nearest' })
+      ?.scrollIntoView?.({ block: 'nearest' })
   }, [activeIndex])
 
-  function openRow(row: Row) {
-    useTabStore.getState().openTab(row.sessionId, row.title)
+  function openProject(project: ProjectSearchMatch) {
+    requestControllerRef.current?.abort()
+    requestControllerRef.current = null
+    requestIdRef.current += 1
+    setLoading(false)
+    if (onSelectProject) {
+      onSelectProject(project.key)
+      onClose()
+      return
+    }
+    if (project.latestSession) {
+      useSessionStore.getState().openHistoricalSession(project.latestSession)
+      onClose()
+      return
+    }
+    if (project.workDir) {
+      useUIStore.getState().startNewSessionDraft(project.workDir)
+      useSessionStore.getState().setActiveSession(null)
+      useTabStore.getState().setActiveTab(null)
+    }
     onClose()
+  }
+
+  async function openRow(row: Row) {
+    requestControllerRef.current?.abort()
+    requestControllerRef.current = null
+    const requestId = ++requestIdRef.current
+    const session = useSessionStore.getState().sessions.find((item) => item.id === row.sessionId)
+    if (session) {
+      setLoading(false)
+      useSessionStore.getState().openHistoricalSession(session)
+      onClose()
+      return
+    }
+    // Search hits are not necessarily in the bounded sidebar list. Resolve
+    // their metadata before connecting, just like opening project history.
+    const controller = new AbortController()
+    requestControllerRef.current = controller
+    const runtimeSelections = useSessionRuntimeStore.getState().selections
+    const isCurrent = () => !controller.signal.aborted && requestId === requestIdRef.current
+    setLoading(true)
+    try {
+      const summary = await sessionsApi.getSummary(row.sessionId, { signal: controller.signal, timeout: OPEN_SUMMARY_TIMEOUT_MS })
+      if (!isCurrent()) return
+      useSessionStore.getState().openHistoricalSession(summary, runtimeSelections)
+      onClose()
+    } catch {
+      if (!isCurrent()) return
+      // A transient summary failure must not prevent opening the transcript
+      // or discard the title already supplied by the search result.
+      useTabStore.getState().openTab(row.sessionId, row.title)
+      onClose()
+    } finally {
+      if (requestControllerRef.current === controller) {
+        requestControllerRef.current = null
+        setLoading(false)
+      }
+    }
   }
 
   function handleKeyDown(e: React.KeyboardEvent<HTMLInputElement>) {
     if (isComposing || e.nativeEvent.isComposing) return
     if (e.key === 'ArrowDown') {
       e.preventDefault()
-      if (rows.length === 0) return
-      setActiveIndex((i) => Math.min(i + 1, rows.length - 1))
+      if (items.length === 0) return
+      setActiveIndex((i) => Math.min(i + 1, items.length - 1))
     } else if (e.key === 'ArrowUp') {
       e.preventDefault()
-      if (rows.length === 0) return
+      if (items.length === 0) return
       setActiveIndex((i) => Math.max(i - 1, 0))
     } else if (e.key === 'Enter') {
       e.preventDefault()
-      const row = rows[activeIndex]
-      if (row) openRow(row)
+      const item = items[activeIndex]
+      if (!item) return
+      if (item.kind === 'project') openProject(item.project)
+      else void openRow(item.row)
     } else if (e.key === 'Escape') {
       e.preventDefault()
       onClose()
@@ -216,51 +328,56 @@ export function GlobalSearchModal({ open, onClose }: Props) {
   return createPortal(
     <div className="fixed inset-0 z-[var(--z-dialog)] flex items-start justify-center pt-[12vh]">
       <div
-        className="absolute inset-0 bg-[var(--color-modal-scrim)] backdrop-blur-[2px] transition-opacity duration-200"
+        className="dialog-backdrop absolute inset-0 transition-opacity duration-200"
         onClick={onClose}
       />
 
+      {/* V6C command palette: frosted dialog-panel sheet (--radius-3xl), recessed
+          10px v6c-field search input, concentric 9px rows, and keycap legend footer. */}
       <div
-        className="animate-overlay-in relative z-10 flex max-h-[70vh] w-[640px] max-w-[calc(100vw-48px)] flex-col overflow-hidden rounded-[var(--radius-2xl)] border border-[var(--color-border)] bg-[var(--color-surface)] shadow-[var(--shadow-overlay)]"
+        className="dialog-panel animate-overlay-in relative flex max-h-[70vh] w-[620px] max-w-[calc(100vw-48px)] flex-col overflow-hidden rounded-[var(--radius-3xl)]"
         role="dialog"
         aria-modal="true"
         aria-label={t('search.global.placeholder')}
       >
         {/* Search input */}
-        <div className="flex items-center gap-3 border-b border-[var(--color-border)] px-[22px] py-[18px]">
-          <Search className="h-[17px] w-[17px] shrink-0 text-[var(--color-text-tertiary)]" aria-hidden="true" />
-          <input
-            ref={inputRef}
-            type="text"
-            value={query}
-            onCompositionStart={() => setIsComposing(true)}
-            onCompositionEnd={() => setIsComposing(false)}
-            onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={handleKeyDown}
-            placeholder={t('search.global.placeholder')}
-            aria-label={t('search.global.placeholder')}
-            className="min-w-0 flex-1 bg-transparent text-[16px] text-[var(--color-text-primary)] outline-none placeholder:text-[var(--color-text-tertiary)]"
-          />
-          {loading && <Spinner size={16} className="text-[var(--color-text-tertiary)]" />}
-          <IconButton
-            icon={<X className="h-4 w-4" aria-hidden="true" />}
-            label={t('search.global.close')}
-            size="sm"
-            shape="circle"
-            tone="secondary"
-            onClick={onClose}
-          />
+        <div className="shrink-0 border-b border-[var(--color-border)] p-2.5">
+          <div className="v6c-field flex h-10 items-center gap-2.5 rounded-[var(--radius-card-inner)] px-3 transition-[box-shadow] duration-150 focus-within:ring-2 focus-within:ring-[var(--color-border-focus)]">
+            <Search size={16} strokeWidth={1.75} className="shrink-0 text-[var(--color-text-tertiary)]" aria-hidden="true" />
+            <input
+              ref={inputRef}
+              type="text"
+              value={query}
+              onCompositionStart={() => setIsComposing(true)}
+              onCompositionEnd={() => setIsComposing(false)}
+              onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={handleKeyDown}
+              placeholder={t('search.global.placeholder')}
+              aria-label={t('search.global.placeholder')}
+              className="min-w-0 flex-1 bg-transparent text-[14px] text-[var(--color-text-primary)] outline-none placeholder:text-[var(--color-text-tertiary)]"
+            />
+            {loading && <Spinner size={14} className="text-[var(--color-text-tertiary)]" />}
+            {/* Esc closes from the keyboard; this is the same exit for the
+                pointer, drawn as the key it stands for. */}
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label={t('search.global.close')}
+              title={t('search.global.close')}
+              className="cursor-pointer rounded-[var(--radius-xs)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]"
+            >
+              <Kbd size="xs" appearance="subtle" className="transition-colors hover:border-[var(--color-outline)] hover:text-[var(--color-text-primary)]">
+                esc
+              </Kbd>
+            </button>
+          </div>
         </div>
 
         {/* Results */}
-        <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto px-2 py-2.5" role="listbox">
+        <div ref={listRef} className="scrollbar-autohide min-h-0 flex-1 overflow-y-auto px-[5px] py-1.5" role="listbox">
           {!isSearching ? (
             <>
-              {rows.length > 0 && (
-                <div className="px-4 py-1.5 text-[12px] text-[var(--color-text-tertiary)]">
-                  {t('search.global.recentTitle')}
-                </div>
-              )}
+              {rows.length > 0 && <SectionTitle>{t('search.global.recentTitle')}</SectionTitle>}
               {rows.map((row, i) => (
                 <ResultRow
                   key={row.sessionId}
@@ -273,54 +390,89 @@ export function GlobalSearchModal({ open, onClose }: Props) {
                 />
               ))}
             </>
-          ) : loading && results.length === 0 ? (
+          ) : matchedProjects.length === 0 && loading && results.length === 0 ? (
             <div className="px-4 py-8 text-center text-[13px] text-[var(--color-text-tertiary)]">
               {t('search.global.loading')}
             </div>
-          ) : error ? (
+          ) : matchedProjects.length === 0 && error ? (
             <div className="px-4 py-8 text-center text-[13px] text-[var(--color-error)]">
               {t('search.global.error')}
             </div>
-          ) : rows.length === 0 ? (
+          ) : matchedProjects.length === 0 && rows.length === 0 ? (
             <div className="px-4 py-8 text-center text-[13px] text-[var(--color-text-tertiary)]">
               {t('search.global.noResults')}
             </div>
           ) : (
             <>
-              {rows.map((row, i) => (
-                <ResultRow
-                  key={row.sessionId}
-                  row={row}
-                  index={i}
-                  active={i === activeIndex}
-                  onActivate={setActiveIndex}
-                  onOpen={openRow}
-                  t={t}
-                />
-              ))}
-              {truncated && (
-                <div className="px-4 py-2 text-center text-[12px] text-[var(--color-text-tertiary)]">
-                  {t('search.global.truncated', { count: SEARCH_LIMIT })}
-                </div>
+              {matchedProjects.length > 0 && (
+                <>
+                  <SectionTitle>{t('search.global.projectsTitle')}</SectionTitle>
+                  {matchedProjects.map((project, i) => (
+                    <ProjectRow
+                      key={project.key}
+                      project={project}
+                      index={i}
+                      active={i === activeIndex}
+                      onActivate={setActiveIndex}
+                      onSelect={openProject}
+                      t={t}
+                    />
+                  ))}
+                </>
+              )}
+              {rows.length > 0 && (
+                <>
+                  <SectionTitle>{t('search.global.chatsTitle')}</SectionTitle>
+                  {rows.map((row, i) => {
+                    const itemIndex = matchedProjects.length + i
+                    return (
+                      <ResultRow
+                        key={row.sessionId}
+                        row={row}
+                        index={itemIndex}
+                        active={itemIndex === activeIndex}
+                        onActivate={setActiveIndex}
+                        onOpen={openRow}
+                        t={t}
+                      />
+                    )
+                  })}
+                  {truncated && (
+                    <div className="px-4 py-2 text-center text-[12px] text-[var(--color-text-tertiary)]">
+                      {t('search.global.truncated', { count: SEARCH_LIMIT })}
+                    </div>
+                  )}
+                </>
+              )}
+              {matchedProjects.length > 0 && rows.length === 0 && loading && (
+                <>
+                  <SectionTitle>{t('search.global.chatsTitle')}</SectionTitle>
+                  <div className="px-4 py-3 text-[12px] text-[var(--color-text-tertiary)]">
+                    {t('search.global.loading')}
+                  </div>
+                </>
+              )}
+              {matchedProjects.length > 0 && rows.length === 0 && error && (
+                <>
+                  <SectionTitle>{t('search.global.chatsTitle')}</SectionTitle>
+                  <div className="px-4 py-3 text-[12px] text-[var(--color-error)]">
+                    {t('search.global.error')}
+                  </div>
+                </>
               )}
             </>
           )}
         </div>
 
         {/* Footer hints */}
-        <div className="flex items-center gap-3.5 border-t border-[var(--color-border)] px-[22px] py-3 text-[12px] text-[var(--color-text-tertiary)]">
-          <span className="flex items-center gap-1.5">
-            <Keycap>↑↓</Keycap>
-            {t('fileSearch.navigate')}
-          </span>
-          <span className="flex items-center gap-1.5">
-            <Keycap>Enter</Keycap>
-            {t('fileSearch.select')}
-          </span>
-          <span className="flex items-center gap-1.5">
-            <Keycap>Esc</Keycap>
-            {t('fileSearch.close')}
-          </span>
+        <div className="flex shrink-0 items-center gap-1 border-t border-[var(--color-border)] px-3.5 py-2.5 text-[11px] text-[var(--color-text-tertiary)]">
+          <Kbd size="xs" appearance="subtle">↑</Kbd>
+          <Kbd size="xs" appearance="subtle">↓</Kbd>
+          <span className="ml-0.5 mr-2.5">{t('fileSearch.navigate')}</span>
+          <Kbd size="xs" appearance="subtle">↵</Kbd>
+          <span className="ml-0.5 mr-2.5">{t('fileSearch.select')}</span>
+          <Kbd size="xs" appearance="subtle">esc</Kbd>
+          <span className="ml-0.5">{t('fileSearch.close')}</span>
         </div>
       </div>
     </div>,
@@ -328,11 +480,64 @@ export function GlobalSearchModal({ open, onClose }: Props) {
   )
 }
 
-function Keycap({ children }: { children: ReactNode }) {
+function SectionTitle({ children }: { children: ReactNode }) {
   return (
-    <kbd className="rounded-[var(--radius-sm)] border border-[var(--color-border)] bg-[var(--color-surface-container)] px-1.5 py-px font-mono text-[11px] font-medium text-[var(--color-text-secondary)]">
+    <div className="px-3 pb-1 pt-2 text-[11px] font-semibold text-[var(--color-text-tertiary)]">
       {children}
-    </kbd>
+    </div>
+  )
+}
+
+type ProjectRowProps = {
+  project: ProjectSearchMatch
+  index: number
+  active: boolean
+  onActivate: (index: number) => void
+  onSelect: (project: ProjectSearchMatch) => void
+  t: (key: TranslationKey, params?: Record<string, string | number>) => string
+}
+
+function ProjectRow({ project, index, active, onActivate, onSelect, t }: ProjectRowProps) {
+  const countLabel = project.sessionCount > 0
+    ? (project.sessionCount === 1
+      ? t('search.global.projectSessionCountOne')
+      : t('search.global.projectSessionCount', { count: project.sessionCount }))
+    : project.archivedCount > 0
+      ? t('search.global.projectArchivedOnly')
+      : ''
+
+  return (
+    <button
+      type="button"
+      data-index={index}
+      data-search-result-kind="project"
+      role="option"
+      aria-selected={active}
+      title={project.path || project.title}
+      onMouseEnter={() => onActivate(index)}
+      onClick={() => onSelect(project)}
+      className={`flex w-full flex-col rounded-[var(--radius-control)] px-2.5 text-left transition-[background-color,box-shadow] duration-150 ease-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)] ${
+        active ? 'v6c-row-highlight' : 'hover:bg-[var(--color-surface-hover)]'
+      }`}
+    >
+      <div className="flex h-9 w-full min-w-0 items-center gap-2.5">
+        <Folder size={14} strokeWidth={1.75} className="shrink-0 text-[var(--color-text-tertiary)]" aria-hidden="true" />
+        <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-[var(--color-text-primary)]">
+          {renderHighlighted(project.title, project.titleHighlights)}
+        </span>
+        {countLabel && (
+          <span className="shrink-0 text-[12px] tabular-nums text-[var(--color-text-tertiary)]">
+            {countLabel}
+          </span>
+        )}
+        {project.displayPath && (
+          <span className="max-w-[42%] shrink-0 truncate text-[12px] text-[var(--color-text-tertiary)]">
+            {renderHighlighted(project.displayPath, project.pathHighlights)}
+          </span>
+        )}
+        {active && <Kbd size="xs" appearance="subtle">↵</Kbd>}
+      </div>
+    </button>
   )
 }
 
@@ -346,6 +551,9 @@ type RowProps = {
 }
 
 function ResultRow({ row, index, active, onActivate, onOpen, t }: RowProps) {
+  const project = projectLabel(row)
+  const time = formatRelativeTime(row.modifiedAt, t)
+  const meta = [project, time].filter(Boolean).join(' · ')
   return (
     <button
       type="button"
@@ -354,35 +562,37 @@ function ResultRow({ row, index, active, onActivate, onOpen, t }: RowProps) {
       aria-selected={active}
       onMouseEnter={() => onActivate(index)}
       onClick={() => onOpen(row)}
-      className={`flex w-full flex-col gap-0.5 rounded-[var(--radius-md)] px-4 py-2.5 text-left transition-colors hover:bg-[var(--color-surface-hover)] focus-visible:outline-none ${
-        active ? 'bg-[var(--color-surface-hover)]' : ''
+      className={`flex w-full flex-col rounded-[var(--radius-control)] px-2.5 text-left transition-[background-color,box-shadow] duration-150 ease-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)] ${
+        active ? 'v6c-row-highlight' : 'hover:bg-[var(--color-surface-hover)]'
       }`}
     >
-      <div className="flex items-center gap-2">
-        <span className="min-w-0 flex-1 truncate text-[14.5px] font-medium text-[var(--color-text-primary)]">
+      <div className="flex h-9 w-full min-w-0 items-center gap-2.5">
+        <MessageSquare size={14} strokeWidth={1.75} className="shrink-0 text-[var(--color-text-tertiary)]" aria-hidden="true" />
+        <span className="min-w-0 flex-1 truncate text-[13px] text-[var(--color-text-primary)]">
           {row.title}
         </span>
-        <span className="shrink-0 text-[12px] tabular-nums text-[var(--color-text-tertiary)]">
-          {formatRelativeTime(row.modifiedAt, t)}
-        </span>
-      </div>
-      <div className="flex items-center gap-1.5 text-[12.5px] text-[var(--color-text-tertiary)]">
-        <span className="min-w-0 truncate">{projectLabel(row)}</span>
         {row.matchCount > 0 && (
-          <>
-            <span aria-hidden="true">·</span>
-            <span className="shrink-0">{t('search.global.matchCount', { count: row.matchCount })}</span>
-          </>
-        )}
-      </div>
-      {row.matches.slice(0, MATCH_PREVIEW_PER_SESSION).map((m, j) => (
-        <div key={`${m.lineNumber}-${j}`} className="mt-0.5 flex items-start gap-2">
-          <RoleBadge role={m.role} t={t} />
-          <span className="min-w-0 flex-1 truncate text-[12px] text-[var(--color-text-secondary)]">
-            {renderHighlighted(m.snippet, m.highlights)}
+          <span className="shrink-0 text-[12px] tabular-nums text-[var(--color-text-tertiary)]">
+            {t('search.global.matchCount', { count: row.matchCount })}
           </span>
+        )}
+        <span className="max-w-[45%] shrink-0 truncate text-[12px] tabular-nums text-[var(--color-text-tertiary)]">
+          {meta}
+        </span>
+        {active && <Kbd size="xs" appearance="subtle">↵</Kbd>}
+      </div>
+      {row.matches.length > 0 && (
+        <div className="-mt-1 flex w-full flex-col gap-1 pb-2 pl-6">
+          {row.matches.slice(0, MATCH_PREVIEW_PER_SESSION).map((m, j) => (
+            <div key={`${m.lineNumber}-${j}`} className="flex min-w-0 items-center gap-2">
+              <RoleBadge role={m.role} t={t} />
+              <span className="min-w-0 flex-1 truncate text-[12px] text-[var(--color-text-secondary)]">
+                {renderHighlighted(m.snippet, m.highlights)}
+              </span>
+            </div>
+          ))}
         </div>
-      ))}
+      )}
     </button>
   )
 }
@@ -395,8 +605,9 @@ function RoleBadge({
   t: (key: TranslationKey, params?: Record<string, string | number>) => string
 }) {
   const isUser = role === 'user'
+  // A speaker label, not a state: neutral either way, the words tell them apart.
   return (
-    <Badge tone={isUser ? 'brand' : 'neutral'} pill={false} className="mt-px leading-none">
+    <Badge tone="neutral" size="xs" pill={false} className="shrink-0 leading-none">
       {isUser ? t('search.global.roleUser') : t('search.global.roleAssistant')}
     </Badge>
   )
@@ -405,7 +616,7 @@ function RoleBadge({
 /** Wrap matched ranges of `snippet` in <mark> for highlighting. */
 function renderHighlighted(
   snippet: string,
-  highlights: Array<{ start: number; end: number }>,
+  highlights: HighlightRange[],
 ): ReactNode {
   if (!highlights.length) return snippet
   const parts: ReactNode[] = []
@@ -417,7 +628,7 @@ function renderHighlighted(
     parts.push(
       <mark
         key={`${start}-${end}`}
-        className="rounded-[var(--radius-sm)] bg-[var(--color-brand-soft)] px-0.5 text-[var(--color-on-brand-soft)]"
+        className="rounded-[var(--radius-xs)] bg-[var(--color-search-highlight)] px-px text-[var(--color-on-search-highlight)]"
       >
         {snippet.slice(start, end)}
       </mark>,
@@ -429,10 +640,9 @@ function renderHighlighted(
 }
 
 function projectLabel(row: Row): string {
-  const candidate = row.workDir || row.projectPath
+  const candidate = row.projectRoot || row.workDir || row.projectPath
   if (!candidate) return ''
-  const segments = candidate.split('/').filter(Boolean)
-  return segments[segments.length - 1] ?? candidate
+  return resolveProjectDisplayName(candidate) || projectTitle(candidate)
 }
 
 function formatRelativeTime(

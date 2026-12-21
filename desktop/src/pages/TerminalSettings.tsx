@@ -1,18 +1,29 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type WheelEvent } from 'react'
-import { Info } from 'lucide-react'
+import { ChevronDown, CircleAlert, Eraser, ExternalLink, FolderOpen, Info, Monitor, Plus, RotateCcw, SquareTerminal, X } from 'lucide-react'
 import { useTranslation, type TranslationKey } from '../i18n'
 import { terminalApi } from '../api/terminal'
 import { useSettingsStore } from '../stores/settingsStore'
 import { useUIStore } from '../stores/uiStore'
-import { readTerminalPalette } from '../lib/terminalTheme'
+import { useCustomThemeStore } from '../stores/customThemeStore'
+import { readTerminalPalette, readTerminalFontFamily } from '../lib/terminalTheme'
 import { Dropdown } from '@/components/ui/Dropdown'
 import { Input } from '@/components/ui/Input'
 import { Button } from '@/components/ui/Button'
 import { IconButton, type IconButtonSurface } from '@/components/ui/IconButton'
 import { EmptyState } from '@/components/ui/EmptyState'
 import { StatusDot, type Tone } from '@/components/ui/Badge'
+import {
+  SettingsBlock,
+  SettingsGroup,
+  SettingsPageHeader,
+  SettingsRow,
+  SettingsSection,
+} from '@/components/settings/SettingsSection'
 import type { DesktopTerminalStartupShell } from '../types/settings'
 import { getDesktopHost } from '../lib/desktopHost'
+import { copyTextToClipboard } from '@/lib/clipboard'
+import { useServerConnectionStore } from '../stores/serverConnectionStore'
+import { TerminalAppearanceSettings } from './settings/TerminalAppearanceSettings'
 import {
   attachTerminalRuntime,
   createLocalTerminalRuntimeId,
@@ -58,9 +69,17 @@ type TerminalSettingsProps = {
   testId?: string
   workspace?: boolean
   docked?: boolean
+  compactHeader?: boolean
   showPreferences?: boolean
   runtimeId?: string
   preserveOnUnmount?: boolean
+  /**
+   * Skip the implicit spawn on first mount, for a host that restores a terminal
+   * from disk. A restored shell must come back stopped and be started by the
+   * user — otherwise reopening the app silently spawns one process per terminal
+   * the user happened to have open when they quit.
+   */
+  autoStart?: boolean
 }
 
 export function TerminalSettings({
@@ -72,15 +91,25 @@ export function TerminalSettings({
   testId = 'settings-terminal-host',
   workspace = false,
   docked = false,
+  compactHeader = false,
   showPreferences = false,
   runtimeId,
   preserveOnUnmount = false,
+  autoStart = true,
 }: TerminalSettingsProps = {}) {
   const t = useTranslation()
   const theme = useUIStore((state) => state.theme)
+  const addToast = useUIStore((state) => state.addToast)
+  const remoteMode = useServerConnectionStore((state) => state.activeMode === 'remote')
+  const remoteHostname = useServerConnectionStore((state) => state.hostInfo?.hostname ?? null)
+  const customThemeOverlayRevision = useCustomThemeStore((state) => state.overlayRevision)
   const desktopTerminal = useSettingsStore((state) => state.desktopTerminal)
   const setDesktopTerminal = useSettingsStore((state) => state.setDesktopTerminal)
   const hostRef = useRef<HTMLDivElement | null>(null)
+  // Read through a ref so flipping `autoStart` later (the user pressing Start)
+  // does not re-run the lifecycle effect and spawn a second shell.
+  const autoStartRef = useRef(autoStart)
+  autoStartRef.current = autoStart
   const lifecycleVersionRef = useRef(0)
   const localRuntimeIdRef = useRef<string | null>(null)
   if (!localRuntimeIdRef.current) {
@@ -110,7 +139,7 @@ export function TerminalSettings({
   useEffect(() => {
     setStartupShell(desktopTerminal?.startupShell ?? 'system')
     setCustomShellPath(desktopTerminal?.customShellPath ?? '')
-  }, [desktopTerminal])
+  }, [desktopTerminal?.startupShell, desktopTerminal?.customShellPath])
 
   useEffect(() => {
     if (!preferencesSaved) return
@@ -147,6 +176,12 @@ export function TerminalSettings({
   ], [t])
 
   const resizeSession = useCallback(() => {
+    // A hidden host measures as 0x0, and fitting against that pushes a 2x1
+    // SIGWINCH to the PTY, reflowing whatever TUI is running inside it. The
+    // bottom dock stays mounted while hidden precisely so the terminal keeps
+    // its geometry, so this guard is what makes that safe.
+    const host = hostRef.current
+    if (host && (host.clientWidth === 0 || host.clientHeight === 0)) return
     const terminal = runtime.terminal
     const fit = runtime.fit
     const sessionId = runtime.nativeSessionId
@@ -177,13 +212,15 @@ export function TerminalSettings({
     const host = hostRef.current
     if (!host) return Promise.resolve()
 
+    const requestId = crypto.randomUUID()
+    let exitedDuringStart = false
     const startToken = runtime.startToken + 1
     runtime.startToken = startToken
     const isCurrentStart = () => isTerminalRuntimeCurrent(runtime) && runtime.startToken === startToken
 
     const startPromise = Promise.resolve().then(async () => {
       if (!isCurrentStart()) return
-      updateTerminalRuntime(runtime, { error: null, status: 'starting', shellInfo: null })
+      updateTerminalRuntime(runtime, { error: null, status: 'starting', shellInfo: null, title: '' })
 
       const existing = runtime.nativeSessionId
       if (existing) {
@@ -202,11 +239,13 @@ export function TerminalSettings({
       host.innerHTML = ''
 
       let TerminalModule: typeof import('@xterm/xterm')
+      let WebLinksAddonModule: typeof import('@xterm/addon-web-links')
       let FitAddonModule: typeof import('@xterm/addon-fit')
       try {
-        [TerminalModule, FitAddonModule] = await Promise.all([
+        [TerminalModule, FitAddonModule, WebLinksAddonModule] = await Promise.all([
           import('@xterm/xterm'),
           import('@xterm/addon-fit'),
+          import('@xterm/addon-web-links'),
         ])
       } catch (err) {
         if (isCurrentStart()) {
@@ -225,12 +264,19 @@ export function TerminalSettings({
       let exitUnlisten: (() => void) | null = null
 
       try {
+        // Read after lazy imports: preferences may change while xterm loads.
+        const preferences = useSettingsStore.getState().desktopTerminal
         terminal = new TerminalModule.Terminal({
           cursorBlink: true,
           convertEol: false,
-          fontFamily: "var(--font-mono), 'SFMono-Regular', Consolas, monospace",
-          fontSize: 12,
-          lineHeight: 1.25,
+          fontFamily: readTerminalFontFamily(preferences.fontFamily),
+          fontSize: preferences.fontSize,
+          letterSpacing: 0,
+          lineHeight: 1.2,
+          cursorStyle: 'bar',
+          // xterm preserves scrollback position while writing; erasing the
+          // display must not override a user reading earlier output either.
+          scrollOnEraseInDisplay: false,
           scrollback: 4000,
           theme: readTerminalPalette(),
         })
@@ -238,6 +284,13 @@ export function TerminalSettings({
         const activeTerminal = terminal
         const activeFit = fit
         activeTerminal.loadAddon(activeFit)
+        activeTerminal.loadAddon(new WebLinksAddonModule.WebLinksAddon((_event, uri) => {
+          // Use the same external-open boundary as other desktop surfaces.
+          if (/^https?:\/\//i.test(uri)) void getDesktopHost().shell.open(uri).catch(() => {})
+        }))
+        activeTerminal.onTitleChange((title) => {
+          if (isCurrentStart()) updateTerminalRuntime(runtime, { title })
+        })
         activeTerminal.open(host)
         if (!isCurrentStart()) {
           activeTerminal.dispose()
@@ -247,12 +300,15 @@ export function TerminalSettings({
         activeFit.fit()
 
         outputUnlisten = await terminalApi.onOutput((payload) => {
-          if (payload.session_id === runtime.nativeSessionId) {
+          if (!isCurrentStart()) return
+          if (payload.requestId === requestId || payload.session_id === runtime.nativeSessionId) {
             activeTerminal.write(payload.data)
           }
         })
         exitUnlisten = await terminalApi.onExit((payload) => {
-          if (payload.session_id !== runtime.nativeSessionId) return
+          if (!isCurrentStart()) return
+          if (payload.requestId !== requestId && payload.session_id !== runtime.nativeSessionId) return
+          exitedDuringStart = true
           updateTerminalRuntime(runtime, { status: 'exited' })
           const signal = payload.signal ? `, ${payload.signal}` : ''
           activeTerminal.writeln(`\r\n[process exited: ${payload.code}${signal}]`)
@@ -279,6 +335,7 @@ export function TerminalSettings({
         })
 
         const result = await terminalApi.spawn({
+          requestId,
           cols: activeTerminal.cols,
           rows: activeTerminal.rows,
           ...(cwd ? { cwd } : {}),
@@ -291,9 +348,9 @@ export function TerminalSettings({
           return
         }
         updateTerminalRuntime(runtime, {
-          nativeSessionId: result.session_id,
+          nativeSessionId: exitedDuringStart ? null : result.session_id,
           shellInfo: { shell: result.shell, cwd: result.cwd },
-          status: 'running',
+          status: exitedDuringStart ? 'exited' : 'running',
         })
         resizeSession()
       } catch (err) {
@@ -320,6 +377,19 @@ export function TerminalSettings({
   }, [cwd, resizeSession, runtime])
 
   useEffect(() => {
+    const restart = () => {
+      void startTerminal().then(() => {
+        const host = hostRef.current
+        if (host && host.clientWidth > 0 && host.clientHeight > 0) runtime.terminal?.focus()
+      })
+    }
+    updateTerminalRuntime(runtime, { restart })
+    return () => {
+      if (runtime.restart === restart) updateTerminalRuntime(runtime, { restart: null })
+    }
+  }, [runtime, startTerminal])
+
+  useEffect(() => {
     lifecycleVersionRef.current += 1
     const lifecycleVersion = lifecycleVersionRef.current
     if (!terminalApi.isAvailable()) return
@@ -334,7 +404,7 @@ export function TerminalSettings({
         attachTerminalRuntime(runtime, hostRef.current)
         resizeSession()
       })
-    } else {
+    } else if (autoStartRef.current) {
       void startTerminal()
     }
 
@@ -361,14 +431,23 @@ export function TerminalSettings({
     }
   }, [active, resizeSession])
 
-  // Repaint an already-running terminal when the app theme changes. The
-  // runtime outlives this component, so a terminal started under one theme
-  // would otherwise keep that palette for the rest of the session.
+  // Apply settings to running, newly created and reattached terminals. A
+  // typography change must not restart the shell or shrink a hidden PTY.
   useEffect(() => {
     const terminal = runtime.terminal
     if (!terminal) return
     terminal.options.theme = readTerminalPalette()
-  }, [runtime, theme])
+    terminal.options.fontFamily = readTerminalFontFamily(desktopTerminal.fontFamily)
+    terminal.options.fontSize = desktopTerminal.fontSize
+    resizeSession()
+  }, [runtime, runtime.terminal, theme, customThemeOverlayRevision, desktopTerminal.fontFamily, desktopTerminal.fontSize, resizeSession])
+
+  useEffect(() => {
+    const fonts = document.fonts
+    if (!fonts) return
+    fonts.addEventListener('loadingdone', resizeSession)
+    return () => fonts.removeEventListener('loadingdone', resizeSession)
+  }, [resizeSession])
 
   const clearTerminal = () => {
     runtime.terminal?.clear()
@@ -434,10 +513,15 @@ export function TerminalSettings({
     }
   }
 
-  // The ink panel is only drawn when there is a session behind it; the page
-  // tokens are inverted against the terminal ground, so anything sitting on it
-  // has to switch together.
-  const hasTerminalPanel = status !== 'unavailable'
+  // The terminal panel is only drawn when there is a session behind it; the
+  // terminal palette follows its own tokens, so anything sitting on it has to
+  // switch together.
+  const effectiveStatus: TerminalStatus = remoteMode ? 'unavailable' : status
+  const hasTerminalPanel = effectiveStatus !== 'unavailable'
+  // The Settings → Terminal page. The same component also backs the workspace
+  // terminal tab (`workspace`) and the docked bottom panel (`docked`), which own
+  // their own chrome, so the page header and width only apply here.
+  const settingsPage = showPreferences && !workspace && !docked
   const terminalHeaderTitleClass = hasTerminalPanel
     ? 'text-[var(--color-terminal-fg)]'
     : 'text-[var(--color-text-primary)]'
@@ -445,38 +529,48 @@ export function TerminalSettings({
     ? 'text-[var(--color-terminal-muted)]'
     : 'text-[var(--color-text-tertiary)]'
   const terminalHeaderSurface: IconButtonSurface = hasTerminalPanel ? 'terminal' : 'default'
+  const actionIconSize = docked ? 14 : 16
+  const selectedShell = shellItems.find((item) => item.value === startupShell)
 
   return (
-    <div className={`flex h-full flex-col overflow-hidden ${
+    <div className={
       docked
-        ? 'min-h-0 bg-[var(--color-surface-container-lowest)] px-3 py-1.5'
+        ? 'flex h-full min-h-0 flex-col overflow-hidden bg-[var(--color-surface-container-lowest)]'
         : workspace
-          ? 'min-h-0 bg-[var(--color-surface)] px-5 py-4'
-          : 'min-h-[min(720px,calc(100vh-8rem))]'
-    }`}>
+          ? 'flex h-full min-h-0 flex-col overflow-hidden bg-[var(--color-surface)] px-5 py-4'
+          : settingsPage
+            // Settings.tsx owns the page frame (width, gutters); this is just the column.
+            ? 'flex min-w-0 flex-col'
+            : 'flex h-full min-h-[min(720px,calc(100vh-8rem))] flex-col overflow-hidden'
+    }>
+      {settingsPage && (
+        <SettingsPageHeader
+          title={t('settings.terminal.title')}
+          description={t('settings.terminal.description')}
+        />
+      )}
+
       {error && (
-        <div className="mb-3 rounded-[var(--radius-md)] border border-[var(--color-error)] bg-[var(--color-error-container)] px-3 py-2 text-sm text-[var(--color-on-error-container)]">
-          {error}
+        <div className={`${settingsPage ? 'mt-6' : 'mb-3'} flex items-start gap-2 rounded-[var(--radius-md)] bg-[var(--color-error-container)] px-3 py-2 text-xs leading-[1.5] text-[var(--color-on-error-container)]`}>
+          <CircleAlert size={14} strokeWidth={1.75} aria-hidden="true" className="mt-px shrink-0" />
+          <span className="min-w-0 break-words">{error}</span>
         </div>
       )}
 
+      {showPreferences && <TerminalAppearanceSettings />}
+
       {showPreferences && isWindows && (
         <>
-          <div className="mb-4 rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-low)] p-4">
-            <div className="flex flex-col gap-3">
-              <div>
-                <h3 className="text-sm font-semibold text-[var(--color-text-primary)]" style={{ fontFamily: 'var(--font-headline)' }}>
-                  {t('settings.terminal.preferencesTitle')}
-                </h3>
-                <p className="mt-1 text-sm text-[var(--color-text-secondary)]">
-                  {t('settings.terminal.preferencesBody')}
-                </p>
-              </div>
-
-              <div className="flex flex-col gap-2">
-                <span className="text-sm font-medium text-[var(--color-text-primary)]">
-                  {t('settings.terminal.startupShell')}
-                </span>
+          <SettingsSection
+            title={t('settings.terminal.preferencesTitle')}
+            description={t('settings.terminal.preferencesBody')}
+          >
+            <SettingsGroup>
+              <SettingsRow
+                title={t('settings.terminal.startupShell')}
+                description={selectedShell?.description}
+                layout="inline"
+              >
                 <Dropdown<DesktopTerminalStartupShell>
                   items={shellItems}
                   value={startupShell}
@@ -485,117 +579,117 @@ export function TerminalSettings({
                     setPreferencesError(null)
                     setPreferencesSaved(false)
                   }}
-                  width="100%"
+                  width={300}
+                  align="right"
                   trigger={
                     // `flex-1` on the label, not `justify-between`: Button pins
                     // `justify-center`, and a className override of it would win
                     // or lose on stylesheet order rather than on class order.
-                    <Button variant="secondary" size="lg" block>
+                    <Button variant="secondary" size="base" className="w-[220px]">
                       <span className="flex-1 truncate text-left font-normal text-[var(--color-text-primary)]">
-                        {shellItems.find((item) => item.value === startupShell)?.label ?? startupShell}
+                        {selectedShell?.label ?? startupShell}
                       </span>
-                      <span className="material-symbols-outlined text-[18px] text-[var(--color-text-tertiary)]">expand_more</span>
+                      <ChevronDown size={14} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-tertiary)]" />
                     </Button>
                   }
                 />
-              </div>
+              </SettingsRow>
 
               {startupShell === 'custom' && (
-                <Input
-                  label={t('settings.terminal.customPath')}
-                  placeholder={t('settings.terminal.customPathPlaceholder')}
-                  value={customShellPath}
-                  onChange={(event) => {
-                    setCustomShellPath(event.target.value)
-                    setPreferencesError(null)
-                    setPreferencesSaved(false)
-                  }}
-                  error={preferencesError ?? undefined}
-                />
+                <SettingsBlock>
+                  <Input
+                    label={t('settings.terminal.customPath')}
+                    placeholder={t('settings.terminal.customPathPlaceholder')}
+                    value={customShellPath}
+                    size="md"
+                    className="font-mono"
+                    onChange={(event) => {
+                      setCustomShellPath(event.target.value)
+                      setPreferencesError(null)
+                      setPreferencesSaved(false)
+                    }}
+                    error={preferencesError ?? undefined}
+                  />
+                </SettingsBlock>
               )}
 
-              {preferencesError && startupShell !== 'custom' && (
-                <p className="text-xs text-[var(--color-error)]">{preferencesError}</p>
-              )}
-
-              <div className="flex flex-wrap items-center gap-3">
+              <SettingsBlock className="flex min-h-[52px] flex-wrap items-center justify-end gap-3">
+                {preferencesError && startupShell !== 'custom' && (
+                  <p className="mr-auto text-xs text-[var(--color-error)]">{preferencesError}</p>
+                )}
+                {preferencesSaved && (
+                  <span className="text-xs text-[var(--color-text-tertiary)]">
+                    {t('settings.terminal.saveShellSuccess')}
+                  </span>
+                )}
                 <Button
                   type="button"
-                  size="sm"
+                  size="base"
                   loading={preferencesSaving}
                   onClick={() => void savePreferences()}
                 >
                   {t('settings.terminal.saveShell')}
                 </Button>
-                {preferencesSaved && (
-                  <span className="text-xs text-[var(--color-text-secondary)]">
-                    {t('settings.terminal.saveShellSuccess')}
-                  </span>
-                )}
-              </div>
-            </div>
-          </div>
+              </SettingsBlock>
+            </SettingsGroup>
+          </SettingsSection>
           <BashPathSettings isTauri={terminalApi.isAvailable()} />
         </>
       )}
 
-      {/* One panel, header included. The handoff draws the terminal as a warm
-          ink window (§9); its title bar belongs on that ground, not floating
-          above it on the page ground as a second toolbar. Without a session
-          there is no window to draw, so the chrome falls back to page tokens
-          rather than framing an empty state in ink. */}
+      {/* The workspace already owns a tab strip; only standalone terminals need a frame. */}
       <div
-        className={`flex min-h-0 flex-1 flex-col overflow-hidden rounded-[var(--radius-xl)] border ${
-          hasTerminalPanel
-            ? 'border-[var(--color-terminal-border)] bg-[var(--color-terminal-bg)] shadow-[var(--shadow-card)]'
-            : 'border-[var(--color-border)] bg-[var(--color-surface-container-lowest)]'
-        }`}
+        className={[
+          'flex flex-col overflow-hidden',
+          settingsPage ? 'mt-7 h-[min(560px,calc(100vh-14rem))] min-h-[320px]' : 'min-h-0 flex-1',
+          docked ? '' : `rounded-[var(--radius-lg)] border ${hasTerminalPanel ? 'border-[var(--color-terminal-border)]' : 'border-[var(--color-border)]'}`,
+          hasTerminalPanel ? 'bg-[var(--color-terminal-bg)]' : 'bg-[var(--color-surface-container-lowest)]',
+        ].join(' ')}
       >
-        <div
+        {!compactHeader && <div
           data-testid="settings-terminal-toolbar"
-          className={`flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5 border-b px-3.5 ${
-            docked ? 'min-h-9 py-1.5' : 'min-h-11 py-2'
+          className={`flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5 border-b px-3 py-1.5 ${
+            docked ? 'min-h-9' : 'min-h-10'
           } ${
             hasTerminalPanel
               ? 'border-[var(--color-terminal-border)] bg-[var(--color-terminal-header)]'
               : 'border-[var(--color-border)] bg-[var(--color-surface-container-low)]'
           }`}
         >
-          <div className="flex min-w-0 flex-1 items-center gap-2.5">
-            <span className="flex shrink-0 items-center gap-1.5" aria-hidden="true">
-              <span className="h-2.5 w-2.5 rounded-full bg-[var(--color-terminal-danger)]" />
-              <span className="h-2.5 w-2.5 rounded-full bg-[var(--color-terminal-warning)]" />
-              <span className="h-2.5 w-2.5 rounded-full bg-[var(--color-terminal-accent)]" />
-            </span>
-            <h2
-              className={`${docked ? 'text-[12.5px]' : 'text-[13px]'} shrink-0 font-semibold ${terminalHeaderTitleClass}`}
-              style={{ fontFamily: 'var(--font-headline)' }}
-            >
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            {!docked && (
+              <SquareTerminal size={14} strokeWidth={1.75} aria-hidden="true" className={`shrink-0 ${terminalHeaderMetaClass}`} />
+            )}
+            {/* The settings page names the terminal in its page header already. */}
+            {!docked && !settingsPage && <h2 className={`shrink-0 text-[13px] font-medium ${terminalHeaderTitleClass}`}>
               {t('settings.terminal.title')}
-            </h2>
+            </h2>}
             {shellInfo && (
-              <div className={`flex min-w-0 items-center gap-1.5 font-mono text-[11.5px] ${terminalHeaderMetaClass}`}>
+              <div className={`flex min-w-0 items-center gap-1.5 font-mono text-[11px] ${terminalHeaderMetaClass}`}>
                 <span className="min-w-0 truncate">{shellInfo.cwd}</span>
                 <span className="shrink-0">·</span>
                 <span className="shrink-0">{shellInfo.shell}</span>
               </div>
             )}
-            <span className={`inline-flex shrink-0 items-center gap-1.5 text-[11.5px] ${terminalHeaderMetaClass}`}>
-              <StatusDot tone={STATUS_TONE[status]} pulse={status === 'running'} />
-              {t(STATUS_LABEL_KEYS[status])}
+            <span className={`inline-flex shrink-0 items-center gap-1.5 text-xs ${terminalHeaderMetaClass}`}>
+              <StatusDot tone={STATUS_TONE[effectiveStatus]} pulse={effectiveStatus === 'running'} />
+              {t(STATUS_LABEL_KEYS[effectiveStatus])}
             </span>
             {/* Info lives on the left: its tooltip is anchored to the icon's
                 left edge and opens down-right, so from here it always lands
-                inside the panel instead of being clipped by the right edge. */}
-            <span className="inline-flex shrink-0 items-center pl-1">
-              <TerminalHelpHint compact={docked} surface={terminalHeaderSurface} />
-            </span>
+                inside the panel instead of being clipped by the right edge.
+                The settings page shows the same guidance as its description. */}
+            {!settingsPage && (
+              <span className="inline-flex shrink-0 items-center">
+                <TerminalHelpHint compact={docked} surface={terminalHeaderSurface} />
+              </span>
+            )}
           </div>
 
           <div className="flex shrink-0 items-center gap-0.5">
             {onOpenInTab && (
               <IconButton
-                icon="open_in_new"
+                icon={<ExternalLink size={actionIconSize} strokeWidth={1.75} aria-hidden="true" />}
                 label={t('terminal.openInTab')}
                 size={docked ? 'sm' : 'md'}
                 tone="muted"
@@ -605,7 +699,7 @@ export function TerminalSettings({
             )}
             {onNewTerminal && (
               <IconButton
-                icon="add"
+                icon={<Plus size={actionIconSize} strokeWidth={1.75} aria-hidden="true" />}
                 label={t('terminal.newTab')}
                 size={docked ? 'sm' : 'md'}
                 tone="muted"
@@ -614,7 +708,7 @@ export function TerminalSettings({
               />
             )}
             <IconButton
-              icon="mop"
+              icon={<Eraser size={actionIconSize} strokeWidth={1.75} aria-hidden="true" />}
               label={t('settings.terminal.clear')}
               size={docked ? 'sm' : 'md'}
               tone="muted"
@@ -623,7 +717,7 @@ export function TerminalSettings({
               onClick={clearTerminal}
             />
             <IconButton
-              icon="restart_alt"
+              icon={<RotateCcw size={actionIconSize} strokeWidth={1.75} aria-hidden="true" />}
               label={t('settings.terminal.restart')}
               size={docked ? 'sm' : 'md'}
               tone="muted"
@@ -633,7 +727,7 @@ export function TerminalSettings({
             />
             {onClose && (
               <IconButton
-                icon="close"
+                icon={<X size={actionIconSize} strokeWidth={1.75} aria-hidden="true" />}
                 label={t('terminal.closePanel')}
                 showTooltip={false}
                 size={docked ? 'sm' : 'md'}
@@ -643,15 +737,38 @@ export function TerminalSettings({
               />
             )}
           </div>
-        </div>
+        </div>}
 
-        {status === 'unavailable' ? (
+        {compactHeader && status === 'starting' && (
+          <div role="status" className="px-3 py-1 text-xs text-[var(--color-terminal-muted)]">
+            {t(STATUS_LABEL_KEYS[status])}
+          </div>
+        )}
+
+        {effectiveStatus === 'unavailable' ? (
           <EmptyState
             className="flex-1"
             size="md"
-            icon={<span className="material-symbols-outlined text-[20px]" aria-hidden="true">desktop_windows</span>}
-            title={t('settings.terminal.unavailableTitle')}
-            description={t('settings.terminal.unavailableBody')}
+            variant="plain"
+            icon={<Monitor size={18} strokeWidth={1.75} aria-hidden="true" />}
+            title={remoteMode ? t('settings.terminal.remoteUnavailableTitle') : t('settings.terminal.unavailableTitle')}
+            description={remoteMode ? t('settings.terminal.remoteUnavailableBody') : t('settings.terminal.unavailableBody')}
+            action={
+              remoteMode && remoteHostname
+                ? {
+                    label: t('serverConnection.copySshCommand'),
+                    variant: 'secondary',
+                    onClick: () => {
+                      void copyTextToClipboard(`ssh ${remoteHostname}`).then((ok) => {
+                        addToast({
+                          type: ok ? 'success' : 'error',
+                          message: ok ? t('serverConnection.sshCopied') : t('common.copyFailed'),
+                        })
+                      })
+                    },
+                  }
+                : undefined
+            }
           />
         ) : (
           <div
@@ -760,7 +877,7 @@ function TerminalHelpHint({
           A native `title` would duplicate it and, per the a11y baseline, tooltips
           are wired with aria-describedby rather than becoming the accessible name. */}
       <IconButton
-        icon={<Info className={compact ? 'h-3.5 w-3.5' : 'h-4 w-4'} aria-hidden="true" strokeWidth={2.2} />}
+        icon={<Info size={compact ? 12 : 14} aria-hidden="true" strokeWidth={1.75} />}
         label={t('settings.terminal.infoLabel')}
         showTooltip={false}
         size={compact ? 'xs' : 'sm'}
@@ -777,7 +894,7 @@ function TerminalHelpHint({
       <span
         id={tooltipId}
         role="tooltip"
-        className={`${open ? 'visible opacity-100' : 'invisible opacity-0'} absolute left-0 top-full z-30 mt-2 w-[min(340px,calc(100vw-3rem))] rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-surface-container-high)] px-3 py-2 text-left text-xs leading-5 text-[var(--color-text-secondary)] shadow-[var(--shadow-dropdown)] transition-opacity group-hover:visible group-hover:opacity-100 group-focus-within:visible group-focus-within:opacity-100`}
+        className={`${open ? 'visible opacity-100' : 'invisible opacity-0'} dropdown-glass popover-motion absolute left-0 top-full z-[var(--z-tooltip)] mt-2 w-[min(340px,calc(100vw-3rem))] rounded-[var(--radius-control)] px-3 py-2 text-left text-xs leading-5 text-[var(--color-text-secondary)] transition-opacity group-hover:visible group-hover:opacity-100 group-focus-within:visible group-focus-within:opacity-100`}
       >
         {t('settings.terminal.description')}
       </span>
@@ -788,7 +905,7 @@ function TerminalHelpHint({
 const STATUS_TONE: Record<TerminalStatus, Tone> = {
   running: 'success',
   error: 'danger',
-  starting: 'warning',
+  starting: 'info',
   idle: 'neutral',
   exited: 'neutral',
   unavailable: 'neutral',
@@ -864,48 +981,51 @@ function BashPathSettings({ isTauri }: { isTauri: boolean }) {
   if (!isTauri) return null
 
   return (
-    <div className="mb-3 rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-surface-container-low)] px-4 py-3">
-      <label className="mb-1.5 block text-sm font-medium text-[var(--color-text-primary)]">
-        {t('settings.terminal.bashPathLabel')}
-      </label>
-      <p className="mb-2 text-xs text-[var(--color-text-tertiary)]">
-        {t('settings.terminal.bashPathDescription')}
-      </p>
-      <div className="flex gap-2">
-        <input
-          type="text"
-          value={bashPath || ''}
-          onChange={(e) => { setBashPath(e.target.value); setInvalid(false); setSaved(false) }}
-          placeholder={t('settings.terminal.bashPathLabel')}
-          className="flex-1 rounded-[var(--radius-sm)] border border-[var(--color-border)] bg-[var(--color-surface)] px-3 py-1.5 text-sm font-mono text-[var(--color-text-primary)] outline-none placeholder:text-[var(--color-text-tertiary)] focus:border-[var(--color-border-focus)]"
-        />
-        <IconButton
-          icon="folder_open"
-          label={t('settings.terminal.bashPathBrowse')}
-          showTooltip={false}
-          size="md"
-          tone="secondary"
-          bordered
-          className="w-10"
-          onClick={handleBrowse}
-        />
-        <Button variant="primary" size="base" onClick={handleSave} disabled={saving}>
-          {saved ? t('settings.terminal.bashPathSaved') : t('settings.terminal.bashPathSave')}
-        </Button>
-        <Button
-          variant="secondary"
-          size="base"
-          onClick={handleReset}
-          disabled={saving || bashPath === null}
-        >
-          {t('settings.terminal.bashPathReset')}
-        </Button>
-      </div>
-      {invalid && (
-        <p className="mt-1.5 text-xs text-[var(--color-error)]">
-          {t('settings.terminal.bashPathInvalid')}
-        </p>
-      )}
-    </div>
+    <SettingsSection
+      title={t('settings.terminal.bashPathLabel')}
+      description={t('settings.terminal.bashPathDescription')}
+    >
+      <SettingsGroup>
+        <SettingsBlock>
+          <div className="flex flex-wrap items-center gap-2">
+            <Input
+              type="text"
+              size="md"
+              containerClassName="min-w-[200px] flex-1"
+              className="font-mono"
+              aria-label={t('settings.terminal.bashPathLabel')}
+              value={bashPath || ''}
+              onChange={(e) => { setBashPath(e.target.value); setInvalid(false); setSaved(false) }}
+              placeholder={t('settings.terminal.bashPathLabel')}
+            />
+            <IconButton
+              icon={<FolderOpen size={16} strokeWidth={1.75} aria-hidden="true" />}
+              label={t('settings.terminal.bashPathBrowse')}
+              showTooltip={false}
+              size="md"
+              tone="secondary"
+              bordered
+              onClick={handleBrowse}
+            />
+            <Button variant="primary" size="base" onClick={handleSave} disabled={saving}>
+              {saved ? t('settings.terminal.bashPathSaved') : t('settings.terminal.bashPathSave')}
+            </Button>
+            <Button
+              variant="secondary"
+              size="base"
+              onClick={handleReset}
+              disabled={saving || bashPath === null}
+            >
+              {t('settings.terminal.bashPathReset')}
+            </Button>
+          </div>
+          {invalid && (
+            <p className="mt-2 text-xs text-[var(--color-error)]">
+              {t('settings.terminal.bashPathInvalid')}
+            </p>
+          )}
+        </SettingsBlock>
+      </SettingsGroup>
+    </SettingsSection>
   )
 }

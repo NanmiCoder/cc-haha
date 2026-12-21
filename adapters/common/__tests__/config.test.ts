@@ -347,14 +347,20 @@ describe('isAdapterConfigured', () => {
         feishu: { appId: 'id' },
         wechat: { accountId: 'account' },
         dingtalk: { clientId: 'client' },
+        wecom: { botId: 'bot' },
+        qq: { appId: 'app' },
+        slack: { botToken: 'xoxb-token' },
       },
       (configDir) => {
         const config = loadConfig({ configDir })
         expect(isAdapterConfigured(config, 'telegram')).toBe(true)
-        // appSecret / botToken / clientSecret are missing
+        // appSecret / botToken / clientSecret / secret / appSecret / appToken are missing
         expect(isAdapterConfigured(config, 'feishu')).toBe(false)
         expect(isAdapterConfigured(config, 'wechat')).toBe(false)
         expect(isAdapterConfigured(config, 'dingtalk')).toBe(false)
+        expect(isAdapterConfigured(config, 'wecom')).toBe(false)
+        expect(isAdapterConfigured(config, 'qq')).toBe(false)
+        expect(isAdapterConfigured(config, 'slack')).toBe(false)
       },
     )
   })
@@ -366,10 +372,13 @@ describe('isAdapterConfigured', () => {
         feishu: { appId: 'id', appSecret: 'secret' },
         wechat: { accountId: 'account', botToken: 'token' },
         dingtalk: { clientId: 'client', clientSecret: 'secret' },
+        wecom: { botId: 'bot', secret: 'secret' },
+        qq: { appId: 'app', appSecret: 'secret' },
+        slack: { botToken: 'xoxb-token', appToken: 'xapp-token' },
       },
       (configDir) => {
         const config = loadConfig({ configDir })
-        for (const platform of ['telegram', 'feishu', 'wechat', 'dingtalk'] as const) {
+        for (const platform of ['telegram', 'feishu', 'wechat', 'dingtalk', 'wecom', 'qq', 'slack'] as const) {
           expect(isAdapterConfigured(config, platform)).toBe(true)
         }
       },

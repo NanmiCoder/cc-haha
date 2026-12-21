@@ -2,10 +2,12 @@ import { dirname } from 'path'
 import {
   clearMcpClientConfig,
   clearServerTokensFromLocalStorage,
+  performMCPOAuthFlow,
 } from '../../services/mcp/auth.js'
 import {
   clearServerCache,
   connectToServer,
+  getServerCacheKey,
   reconnectMcpServerImpl,
 } from '../../services/mcp/client.js'
 import {
@@ -14,12 +16,16 @@ import {
   getAllMcpConfigs,
   getMcpConfigByName,
   isMcpServerDisabled,
+  isMcpServerDisabledForExecution,
+  parseMcpConfig,
   projectDirDeclaresMcpServers,
   registerCwdProjectIfDeclaresMcpServers,
+  resolveProjectMcpDirectorySync,
   removeMcpConfig,
   setMcpServerEnabled,
 } from '../../services/mcp/config.js'
 import { inspectMcpHostCommand } from '../services/mcpHostPreflight.js'
+import { listProjectMcpSelections, updateProjectMcpSelections, type ProjectMcpSelectionTarget } from '../../services/mcp/projectSharing.js'
 import type {
   ConfigScope,
   McpHTTPServerConfig,
@@ -34,6 +40,7 @@ import { getCwd, runWithCwdOverride } from '../../utils/cwd.js'
 import { normalizePathForConfigKey } from '../../utils/path.js'
 import { ApiError, errorResponse } from '../middleware/errorHandler.js'
 import { conversationService } from '../services/conversationService.js'
+import { sessionService } from '../services/sessionService.js'
 
 type McpEditableConfigDto =
   | {
@@ -72,6 +79,7 @@ type McpServerDto = {
   canToggle: boolean
   config: McpEditableConfigDto
   projectPath?: string
+  error?: string
 }
 
 type McpMutationBody = {
@@ -84,7 +92,7 @@ type McpMutationBody = {
 
 type McpSessionSyncDto = {
   applied: boolean
-  reason?: 'not_running' | 'different_project' | 'failed'
+  reason?: 'not_running' | 'different_project' | 'failed' | 'no_session' | 'lean_profile' | 'unsupported_runtime'
   error?: string
 }
 
@@ -92,6 +100,92 @@ type McpServerIdentity = {
   name: string
   scope: string
   projectPath?: string
+}
+
+type McpSessionAction =
+  | { subtype: 'mcp_reconnect'; serverName: string }
+  | { subtype: 'mcp_toggle'; serverName: string; enabled: boolean; alreadyPersisted: true }
+
+export type McpAuthorizeStatusDto = {
+  status: 'idle' | 'pending' | 'authorizing' | 'awaiting-authorization' | 'authorized' | 'connected' | 'failed' | 'error'
+  authUrl?: string
+  error?: string
+  server?: McpServerDto
+}
+
+type McpAuthorizeEntry = {
+  status: McpAuthorizeStatusDto['status']
+  authUrl?: string
+  error?: string
+  server?: McpServerDto
+  controller?: AbortController
+  updatedAt: number
+}
+
+type McpOAuthRunner = (
+  serverName: string,
+  serverConfig: McpSSEServerConfig | McpHTTPServerConfig,
+  onAuthorizationUrl: (url: string) => void,
+  abortSignal?: AbortSignal,
+  options?: { skipBrowserOpen?: boolean },
+) => Promise<void>
+
+const AUTHORIZE_STATE_TTL_MS = 10 * 60_000
+const AUTHORIZE_FLOW_TIMEOUT_MS = 300_000
+const AUTHORIZE_INITIAL_WAIT_MS = 250
+const mcpAuthorizeStates = new Map<string, McpAuthorizeEntry>()
+let mcpOAuthRunner: McpOAuthRunner = performMCPOAuthFlow
+
+function validateOAuthAuthorizationUrl(candidate: string): string {
+  let parsed: URL
+  try {
+    parsed = new URL(candidate)
+  } catch {
+    throw new Error('Invalid OAuth authorization URL returned by server')
+  }
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+    throw new Error('Invalid OAuth authorization URL returned by server')
+  }
+  return parsed.toString()
+}
+
+export function __setMcpOAuthRunnerForTests(runner?: McpOAuthRunner): void {
+  mcpOAuthRunner = runner ?? performMCPOAuthFlow
+  for (const entry of mcpAuthorizeStates.values()) {
+    entry.controller?.abort()
+  }
+  mcpAuthorizeStates.clear()
+}
+
+function getAuthorizeStateKey(name: string): string {
+  return JSON.stringify([getProjectPathForConfig(getCwd()), name])
+}
+
+function pruneExpiredAuthorizeStates(): void {
+  const now = Date.now()
+  for (const [key, entry] of mcpAuthorizeStates.entries()) {
+    if (!entry.controller && now - entry.updatedAt > AUTHORIZE_STATE_TTL_MS) {
+      mcpAuthorizeStates.delete(key)
+    }
+  }
+}
+
+function toAuthorizeStatusDto(entry?: McpAuthorizeEntry): McpAuthorizeStatusDto {
+  if (!entry) return { status: 'idle' }
+  return {
+    status: entry.status,
+    ...(entry.authUrl ? { authUrl: entry.authUrl } : {}),
+    ...(entry.error ? { error: entry.error } : {}),
+    ...(entry.server ? { server: entry.server } : {}),
+  }
+}
+
+function sanitizeOAuthError(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error)
+  if (!message || /bearer|token|secret|password|authorization/i.test(message)) {
+    return 'OAuth authorization failed. Verify the server OAuth settings and try again.'
+  }
+  return message.slice(0, 300)
 }
 
 const EDITABLE_SCOPES = new Set<ConfigScope>(['local', 'project', 'user'])
@@ -117,14 +211,23 @@ function parseScopeParam(value: string | null): ConfigScope {
   }
 }
 
-async function syncMcpToggleToSession(
+async function syncMcpActionToSession(
   sessionId: string | undefined,
   server: McpServerIdentity,
-  enabled: boolean,
-): Promise<McpSessionSyncDto | undefined> {
-  if (!sessionId) return undefined
+  action: McpSessionAction,
+): Promise<McpSessionSyncDto> {
+  if (!sessionId) return { applied: false, reason: 'no_session' }
   if (!conversationService.hasSession(sessionId)) {
     return { applied: false, reason: 'not_running' }
+  }
+  if (conversationService.isAntigravitySession?.(sessionId)) {
+    return { applied: false, reason: 'unsupported_runtime' }
+  }
+
+  const sessionCwd = conversationService.getSessionWorkDir(sessionId)
+  if (!sessionCwd || normalizePathForConfigKey(getProjectPathForConfig(sessionCwd)) !==
+    normalizePathForConfigKey(getProjectPathForConfig(getCwd()))) {
+    return { applied: false, reason: 'different_project' }
   }
 
   if (server.scope === 'local' || server.scope === 'project' || server.scope === 'user') {
@@ -141,14 +244,38 @@ async function syncMcpToggleToSession(
     }
   }
 
+  // A lean CLI has no MCP runtime; asking it would only come back as an
+  // error that the desktop reports as a failed chat sync.
+  const launchInfo = await sessionService.getSessionLaunchInfo(sessionId).catch(() => null)
+  if (!conversationService.hasSession(sessionId)) {
+    return { applied: false, reason: 'not_running' }
+  }
+  if (conversationService.isAntigravitySession?.(sessionId)) {
+    return { applied: false, reason: 'unsupported_runtime' }
+  }
+  if (launchInfo?.agentProfile === 'lean') return { applied: false, reason: 'lean_profile' }
+
   try {
     await conversationService.requestControl(
       sessionId,
-      { subtype: 'mcp_toggle', serverName: server.name, enabled },
+      action,
       120_000,
     )
     return { applied: true }
   } catch (error) {
+    // Stopping a session cancels pending controls before removing its runtime.
+    // That cancellation must not mask a successful sync in another session.
+    if (!conversationService.hasSession(sessionId)) {
+      return { applied: false, reason: 'not_running' }
+    }
+    if (
+      error &&
+      typeof error === 'object' &&
+      'code' in error &&
+      (error as { code?: unknown }).code === 'ANTIGRAVITY_UNSUPPORTED'
+    ) {
+      return { applied: false, reason: 'unsupported_runtime' }
+    }
     return {
       applied: false,
       reason: 'failed',
@@ -213,22 +340,28 @@ function describeServerConfigLocation(name: string, scope: ConfigScope): string 
   return describeMcpConfigFilePath(scope)
 }
 
-function describeServerProjectPath(name: string, scope: string): string | undefined {
+function describeServerProjectLocation(name: string, scope: string): { projectPath?: string; error?: string } {
   if (scope === 'project') {
     const configPath = findProjectMcpConfigPath(name)
-    return configPath ? normalizePathForConfigKey(dirname(configPath)) : undefined
+    if (!configPath) return {}
+    const directory = dirname(configPath)
+    try {
+      return { projectPath: resolveProjectMcpDirectorySync(directory) }
+    } catch (error) {
+      return { projectPath: directory, error: error instanceof Error ? error.message : 'Project directory is unavailable' }
+    }
   }
   if (scope === 'local') {
-    return normalizePathForConfigKey(getProjectPathForConfig(getCwd()))
+    return { projectPath: normalizePathForConfigKey(getProjectPathForConfig(getCwd())) }
   }
-  return undefined
+  return {}
 }
 
 function getServerIdentity(name: string, config: ScopedMcpServerConfig): McpServerIdentity {
   return {
     name,
     scope: config.scope,
-    projectPath: describeServerProjectPath(name, config.scope),
+    projectPath: describeServerProjectLocation(name, config.scope).projectPath,
   }
 }
 
@@ -334,9 +467,13 @@ async function inspectServerStatus(
     return hostPreflightStatus
   }
 
+  const cacheKey = getServerCacheKey(name, config)
+  let cachedProbe: ReturnType<typeof connectToServer> | undefined
   try {
-    const client = await connectToServer(name, config)
-    await clearServerCache(name, config).catch(() => {})
+    const connecting = connectToServer(name, config)
+    cachedProbe = connectToServer.cache?.get(cacheKey)
+    const client = await connecting
+    if (client.type === 'connected') await client.cleanup().catch(() => {})
 
     const status: McpServerDto['status'] =
       client.type === 'connected'
@@ -351,11 +488,16 @@ async function inspectServerStatus(
       statusDetail: 'error' in client ? client.error : undefined,
     }
   } catch (error) {
-    await clearServerCache(name, config).catch(() => {})
     return {
       status: 'failed',
       statusLabel: getStatusLabel('failed'),
       statusDetail: error instanceof Error ? error.message : String(error),
+    }
+  } finally {
+    // Failed probes must be retried, but a slow old probe may have been replaced
+    // by a reconnect. Check its cached promise immediately before detaching it.
+    if (cachedProbe && connectToServer.cache?.get(cacheKey) === cachedProbe) {
+      await clearServerCache(name, config).catch(() => {})
     }
   }
 }
@@ -365,7 +507,10 @@ function buildServerDto(
   config: ScopedMcpServerConfig,
   status: Pick<McpServerDto, 'status' | 'statusDetail' | 'statusLabel'>,
 ): McpServerDto {
-  const enabled = !isMcpServerDisabled(name)
+  const enabled = !isMcpServerDisabledForExecution(name)
+  if (!enabled) status = getInitialStatus(false)
+  const location = describeServerProjectLocation(name, config.scope)
+  if (location.error) status = { status: 'failed', statusLabel: getStatusLabel('failed'), statusDetail: location.error }
   const transport = config.type ?? 'stdio'
   const canEdit = EDITABLE_SCOPES.has(config.scope) && (transport === 'stdio' || transport === 'http' || transport === 'sse')
 
@@ -373,18 +518,18 @@ function buildServerDto(
     name,
     scope: config.scope,
     transport,
-    enabled: !isMcpServerDisabled(name),
+    enabled,
     status: status.status,
     statusLabel: status.statusLabel,
     statusDetail: status.statusDetail,
     configLocation: describeServerConfigLocation(name, config.scope),
     summary: getSummary(config),
-    canEdit,
-    canRemove: EDITABLE_SCOPES.has(config.scope),
-    canReconnect: enabled,
-    canToggle: true,
+    canEdit: canEdit && !location.error,
+    canRemove: EDITABLE_SCOPES.has(config.scope) && !location.error,
+    canReconnect: enabled && !location.error,
+    canToggle: !location.error,
     config: serializeEditableConfig(config),
-    projectPath: describeServerProjectPath(name, config.scope),
+    ...location,
   }
 }
 
@@ -548,6 +693,88 @@ async function assertHostPrerequisites(config: McpServerConfig) {
   }
 }
 
+async function checkProjectHostPrerequisites(name: string, config: McpServerConfig, cwd: string): Promise<boolean> {
+  if ((config.type ?? 'stdio') !== 'stdio') return true
+  return runWithCwdOverride(cwd, async () => {
+    try {
+      // Inspect the same expanded in-memory view used by runtime loading. The
+      // service keeps the separate raw configuration for the actual file write.
+      const parsed = parseMcpConfig({ configObject: { mcpServers: { [name]: config } }, expandVars: true, scope: 'project' })
+      const expanded = parsed.config?.mcpServers[name]
+      return !!expanded && await getHostPreflightStatus(expanded, true) === null
+    } catch {
+      // Expanded commands and environment values must not reach target errors.
+      return false
+    }
+  })
+}
+
+const PREFLIGHT_HARDCODED_DESKTOP_PATH_RE = /(?:^|[\s"'=])(?:\/Users\/|\/opt\/homebrew\/|\/Applications\/|[A-Za-z]:\\)/
+
+async function preflightServers(body: Record<string, unknown>): Promise<Response> {
+  const rawServers = body.servers
+  if (!Array.isArray(rawServers) || rawServers.length > 100) {
+    throw ApiError.badRequest('Missing or invalid "servers" array (max 100)')
+  }
+
+  const results: Array<{
+    name: string
+    ok: boolean
+    statusDetail?: string
+  }> = []
+
+  for (const entry of rawServers) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      continue
+    }
+    const rec = entry as Record<string, unknown>
+    const name = typeof rec.name === 'string' ? rec.name.trim() : ''
+    if (!name) continue
+    try {
+      const config = buildServerConfig(rec.config)
+      if ((config.type === 'http' || config.type === 'sse') && config.headersHelper) {
+        results.push({
+          name,
+          ok: false,
+          statusDetail: 'Uses a local headersHelper shell command that cannot be automatically verified on this server.',
+        })
+        continue
+      }
+      if ((config.type ?? 'stdio') === 'stdio') {
+        const stdioConfig = config as McpStdioServerConfig
+        const hasDesktopPathInArgs = (stdioConfig.args ?? []).some((arg) =>
+          PREFLIGHT_HARDCODED_DESKTOP_PATH_RE.test(arg),
+        )
+        const hasDesktopPathInEnv = Object.values(stdioConfig.env ?? {}).some((val) =>
+          PREFLIGHT_HARDCODED_DESKTOP_PATH_RE.test(val),
+        )
+        if (hasDesktopPathInArgs || hasDesktopPathInEnv) {
+          results.push({
+            name,
+            ok: false,
+            statusDetail: 'References a hardcoded desktop path in args or env that may not exist on this server.',
+          })
+          continue
+        }
+      }
+      const status = await getHostPreflightStatus(config, true)
+      results.push({
+        name,
+        ok: status === null,
+        ...(status?.statusDetail ? { statusDetail: status.statusDetail } : {}),
+      })
+    } catch (error) {
+      results.push({
+        name,
+        ok: false,
+        statusDetail: error instanceof Error ? error.message : String(error),
+      })
+    }
+  }
+
+  return Response.json({ results })
+}
+
 async function createServer(body: Record<string, unknown>): Promise<Response> {
   const name = typeof body.name === 'string' ? body.name.trim() : ''
   if (!name) {
@@ -574,6 +801,48 @@ async function createServer(body: Record<string, unknown>): Promise<Response> {
   }
 
   return Response.json({ server: serializeServerSnapshot(name, created) }, { status: 201 })
+}
+
+async function listServerProjects(name: string, url: URL): Promise<Response> {
+  const result = await listProjectMcpSelections(
+    name,
+    url.searchParams.getAll('projectPath'),
+    optionalString(url.searchParams.get('sourceCwd')),
+    url.searchParams.has('configHash') ? url.searchParams.getAll('configHash') : undefined,
+  )
+  return Response.json({
+    projects: result.projects,
+    ...(result.config ? { config: serializeEditableConfig({ ...result.config, scope: 'project' }) } : {}),
+    ...(result.sourceConfig ? { sourceConfig: result.sourceConfig } : {}),
+  })
+}
+
+async function updateServerProjects(name: string, body: Record<string, unknown>): Promise<Response> {
+  if (!Array.isArray(body.targets)) throw ApiError.badRequest('Missing or invalid project targets')
+  const targets = body.targets.map((entry): ProjectMcpSelectionTarget => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw ApiError.badRequest('Invalid project target')
+    const target = entry as Record<string, unknown>
+    if (typeof target.projectPath !== 'string' || typeof target.selected !== 'boolean' ||
+      !(target.expectedRevision === null || typeof target.expectedRevision === 'string')) {
+      throw ApiError.badRequest('Project targets require projectPath, selected and expectedRevision')
+    }
+    return { projectPath: target.projectPath, selected: target.selected, expectedRevision: target.expectedRevision }
+  })
+  if (!targets.length) return Response.json({ results: [] })
+  const config = buildServerConfig(body.config)
+  try {
+    const results = await updateProjectMcpSelections(
+      name,
+      config,
+      targets,
+      optionalString(body.sourceCwd),
+      body.sourceConfig,
+      (rawConfig, projectPath) => checkProjectHostPrerequisites(name, rawConfig, projectPath),
+    )
+    return Response.json({ results })
+  } catch {
+    throw ApiError.badRequest('MCP server name or configuration is not allowed')
+  }
 }
 
 async function updateServer(name: string, body: Record<string, unknown>): Promise<Response> {
@@ -648,6 +917,24 @@ async function deleteServer(name: string, url: URL): Promise<Response> {
   return Response.json({ ok: true })
 }
 
+// Serialize enable probes so a stale probe's cleanup cannot close the next
+// enable's connection. Persisting a disable never waits behind a slow probe.
+const enableProbeQueues = new Map<string, Promise<Response>>()
+
+async function syncMcpActionToSessions(
+  sessionId: string | undefined,
+  server: McpServerIdentity,
+  action: McpSessionAction,
+): Promise<McpSessionSyncDto> {
+  const sessionIds = [...new Set([
+    ...(sessionId ? [sessionId] : []),
+    ...conversationService.getActiveSessions(),
+  ])]
+  const results = await Promise.all(sessionIds.map(id => syncMcpActionToSession(id, server, action)))
+  const failure = results.find(result => result.reason === 'failed')
+  return failure ?? (sessionId ? results[sessionIds.indexOf(sessionId)]! : { applied: false, reason: 'no_session' })
+}
+
 async function toggleServer(name: string, sessionId?: string): Promise<Response> {
   const existing = await resolveServerForRuntimeAction(name)
   if (!existing) {
@@ -655,41 +942,36 @@ async function toggleServer(name: string, sessionId?: string): Promise<Response>
   }
 
   const serverIdentity = getServerIdentity(name, existing)
-  const enabled = isMcpServerDisabled(name)
+  const enabled = isMcpServerDisabledForExecution(name)
   setMcpServerEnabled(name, enabled)
-  const sessionSync = await syncMcpToggleToSession(sessionId, serverIdentity, enabled)
+  if (!enabled) await clearServerCache(name, existing).catch(() => {})
+  const sessionSync = await syncMcpActionToSessions(sessionId, serverIdentity, {
+    subtype: 'mcp_toggle', serverName: name, enabled, alreadyPersisted: true,
+  })
 
   if (!enabled) {
-    await clearServerCache(name, existing).catch(() => {})
     const updated = serializeServerSnapshot(name, existing)
-    return Response.json({ server: updated, ...(sessionSync ? { sessionSync } : {}) })
+    return Response.json({ server: updated, sessionSync })
   }
 
-  const hostPreflightStatus = await getHostPreflightStatus(existing, true)
-  if (hostPreflightStatus) {
+  const key = JSON.stringify([getProjectPathForConfig(getCwd()), name])
+  const previous = enableProbeQueues.get(key)
+  const next = (previous ?? Promise.resolve()).catch(() => {}).then(async () => {
+    if (isMcpServerDisabledForExecution(name)) {
+      return Response.json({ server: serializeServerSnapshot(name, existing), sessionSync })
+    }
     await clearServerCache(name, existing).catch(() => {})
-    return Response.json({
-      server: buildServerDto(name, existing, hostPreflightStatus),
-    })
-  }
-
-  const result = await reconnectMcpServerImpl(name, existing)
-  await clearServerCache(name, existing).catch(() => {})
-
-  const updated = await serializeServerWithLiveStatus(name, existing)
-  const statusDetail =
-    result.client.type === 'failed' && 'error' in result.client ? result.client.error : undefined
-
-  return Response.json({
-    server: {
-      ...updated,
-      ...(statusDetail ? { statusDetail } : {}),
-    },
-    ...(sessionSync ? { sessionSync } : {}),
+    const updated = await serializeServerWithLiveStatus(name, existing)
+    return Response.json({ server: updated, sessionSync })
   })
+  enableProbeQueues.set(key, next)
+  void next.finally(() => {
+    if (enableProbeQueues.get(key) === next) enableProbeQueues.delete(key)
+  }).catch(() => {})
+  return next
 }
 
-async function reconnectServer(name: string): Promise<Response> {
+async function reconnectServer(name: string, sessionId?: string): Promise<Response> {
   const existing = await resolveServerForRuntimeAction(name)
   if (!existing) {
     throw ApiError.notFound(`MCP server not found: ${name}`)
@@ -706,6 +988,12 @@ async function reconnectServer(name: string): Promise<Response> {
   const result = await reconnectMcpServerImpl(name, existing)
   await clearServerCache(name, existing).catch(() => {})
 
+  // The settings probe runs in the server process. Each active conversation
+  // owns a separate CLI connection and tool pool, so it must reconnect too.
+  const sessionSync = await syncMcpActionToSessions(sessionId, getServerIdentity(name, existing), {
+    subtype: 'mcp_reconnect', serverName: name,
+  })
+
   const server = await serializeServerWithLiveStatus(name, existing)
   const statusDetail =
     result.client.type === 'failed' && 'error' in result.client ? result.client.error : undefined
@@ -715,7 +1003,139 @@ async function reconnectServer(name: string): Promise<Response> {
       ...server,
       ...(statusDetail ? { statusDetail } : {}),
     },
+    sessionSync,
   })
+}
+
+async function startAuthorizeServer(name: string, sessionId?: string): Promise<Response> {
+  pruneExpiredAuthorizeStates()
+  const existing = await resolveServerForRuntimeAction(name)
+  if (!existing) {
+    throw ApiError.notFound(`MCP server not found: ${name}`)
+  }
+  if (existing.type !== 'http' && existing.type !== 'sse') {
+    throw ApiError.badRequest(`OAuth authorization is only supported for HTTP and SSE MCP servers (got "${existing.type ?? 'stdio'}")`)
+  }
+
+  const key = getAuthorizeStateKey(name)
+  const active = mcpAuthorizeStates.get(key)
+  if (
+    active &&
+    active.controller &&
+    (active.status === 'pending' || active.status === 'authorizing' || active.status === 'awaiting-authorization')
+  ) {
+    return Response.json(toAuthorizeStatusDto(active), { status: 202 })
+  }
+
+  const controller = new AbortController()
+  const entry: McpAuthorizeEntry = {
+    status: 'authorizing',
+    controller,
+    updatedAt: Date.now(),
+  }
+  mcpAuthorizeStates.set(key, entry)
+
+  const capturedCwd = getCwd()
+  const serverIdentity = getServerIdentity(name, existing)
+  let resolveInitialSignal!: () => void
+  const initialSignal = new Promise<void>((resolve) => {
+    resolveInitialSignal = resolve
+  })
+
+  const timeoutSignal = AbortSignal.timeout(AUTHORIZE_FLOW_TIMEOUT_MS)
+  const flowSignal = AbortSignal.any([controller.signal, timeoutSignal])
+
+  void (async () => {
+    try {
+      await mcpOAuthRunner(
+        name,
+        existing,
+        (authUrl) => {
+          if (mcpAuthorizeStates.get(key) !== entry) return
+          let validatedUrl: string
+          try {
+            validatedUrl = validateOAuthAuthorizationUrl(authUrl)
+          } catch (validationError) {
+            entry.controller = undefined
+            entry.authUrl = undefined
+            entry.status = 'failed'
+            entry.error = validationError instanceof Error ? validationError.message : 'Invalid OAuth authorization URL'
+            entry.updatedAt = Date.now()
+            controller.abort()
+            resolveInitialSignal()
+            return
+          }
+          entry.authUrl = validatedUrl
+          entry.status = 'awaiting-authorization'
+          entry.updatedAt = Date.now()
+          resolveInitialSignal()
+        },
+        flowSignal,
+        { skipBrowserOpen: true },
+      )
+      if (mcpAuthorizeStates.get(key) !== entry) return
+      entry.controller = undefined
+      entry.authUrl = undefined
+      await runWithCwdOverride(capturedCwd, async () => {
+        await clearServerCache(name, existing).catch(() => {})
+        await syncMcpActionToSessions(sessionId, serverIdentity, {
+          subtype: 'mcp_reconnect',
+          serverName: name,
+        }).catch(() => {})
+        const server = await serializeServerWithLiveStatus(name, existing).catch(() =>
+          serializeServerSnapshot(name, existing),
+        )
+        entry.server = server
+        entry.status = server.status === 'connected' ? 'connected' : 'authorized'
+        entry.updatedAt = Date.now()
+      })
+    } catch (error) {
+      if (mcpAuthorizeStates.get(key) !== entry) return
+      // Preserve a validation failure error already recorded by onAuthorizationUrl.
+      const alreadyFailed = entry.status === 'failed' && Boolean(entry.error)
+      entry.controller = undefined
+      entry.authUrl = undefined
+      entry.status = 'failed'
+      if (!alreadyFailed) {
+        entry.error = timeoutSignal.aborted
+          ? 'OAuth authorization timed out. Try again.'
+          : controller.signal.aborted
+            ? 'OAuth authorization was cancelled.'
+            : sanitizeOAuthError(error)
+      }
+      entry.updatedAt = Date.now()
+    } finally {
+      resolveInitialSignal()
+    }
+  })()
+
+  await Promise.race([
+    initialSignal,
+    new Promise<void>((resolve) => setTimeout(resolve, AUTHORIZE_INITIAL_WAIT_MS)),
+  ])
+
+  const statusCode = entry.status === 'connected' || entry.status === 'authorized' ? 200 : 202
+  return Response.json(toAuthorizeStatusDto(entry), { status: statusCode })
+}
+
+async function getAuthorizeServerStatus(name: string): Promise<Response> {
+  pruneExpiredAuthorizeStates()
+  const existing = await resolveServerForRuntimeAction(name)
+  if (!existing) {
+    throw ApiError.notFound(`MCP server not found: ${name}`)
+  }
+  const entry = mcpAuthorizeStates.get(getAuthorizeStateKey(name))
+  return Response.json(toAuthorizeStatusDto(entry))
+}
+
+async function cancelAuthorizeServer(name: string): Promise<Response> {
+  const key = getAuthorizeStateKey(name)
+  const entry = mcpAuthorizeStates.get(key)
+  // Delete BEFORE aborting so the rejected runner catch block sees
+  // `mcpAuthorizeStates.get(key) !== entry` and cannot clobber status back to 'failed'.
+  mcpAuthorizeStates.delete(key)
+  entry?.controller?.abort()
+  return Response.json({ status: 'idle' } satisfies McpAuthorizeStatusDto)
 }
 
 export async function handleMcpApi(
@@ -742,8 +1162,17 @@ export async function handleMcpApi(
         return listServers()
       }
 
+      if (serverName && action === 'projects') {
+        if (req.method === 'GET') return listServerProjects(serverName, url)
+        if (req.method === 'PUT') return updateServerProjects(serverName, body ?? {})
+      }
+
       if (req.method === 'GET' && serverName && action === 'status') {
         return getServerStatus(serverName)
+      }
+
+      if (req.method === 'POST' && serverName === 'preflight' && !action) {
+        return preflightServers(body ?? {})
       }
 
       if (req.method === 'POST' && !serverName) {
@@ -763,7 +1192,19 @@ export async function handleMcpApi(
       }
 
       if (req.method === 'POST' && serverName && action === 'reconnect') {
-        return reconnectServer(serverName)
+        return reconnectServer(serverName, optionalString(body?.sessionId))
+      }
+
+      if (serverName && action === 'authorize') {
+        if (req.method === 'POST') {
+          return startAuthorizeServer(serverName, optionalString(body?.sessionId))
+        }
+        if (req.method === 'GET') {
+          return getAuthorizeServerStatus(serverName)
+        }
+        if (req.method === 'DELETE') {
+          return cancelAuthorizeServer(serverName)
+        }
       }
 
       throw new ApiError(405, `Method ${req.method} not allowed`, 'METHOD_NOT_ALLOWED')

@@ -5,7 +5,6 @@ import type {
   DesktopHostUnlisten,
   NotificationPermissionState,
 } from './types'
-import { buildTraceWindowUrl } from '../traceLaunch'
 import { readBrowserLanguages } from '../../i18n/locale'
 
 const browserCapabilities: DesktopHostCapabilities = {
@@ -14,6 +13,7 @@ const browserCapabilities: DesktopHostCapabilities = {
   dialogs: false,
   notifications: false,
   previewWebview: false,
+  workspaceBrowser: false,
   shell: false,
   terminal: false,
   updates: false,
@@ -37,6 +37,25 @@ const defaultAppMode: AppModeConfig = {
 const defaultPermissionState: NotificationPermissionState = 'default'
 
 export const browserHost: DesktopHost = {
+  serverProfiles: {
+    async getState() { return unsupported('Server profile management') },
+    async save() { return unsupported('Server profile management') },
+    async delete() { return unsupported('Server profile management') },
+    async testConnection() { return unsupported('Server profile management') },
+    async claimPairing() { return unsupported('Server profile management') },
+    async switchProfile() { return unsupported('Server profile management') },
+    async stopLocalSidecar() { return unsupported('Server profile management') },
+    async onProfileChanged() { return noopUnlisten },
+  },
+  publicAccess: {
+    async getStatus() { return unsupported('Public access management') },
+    async configure() { return unsupported('Public access management') },
+    async start() { return unsupported('Public access management') },
+    async stop() { return unsupported('Public access management') },
+    async setAutoStart() { return unsupported('Public access management') },
+    async setP2PEnabled() { return unsupported('Public access management') },
+    async setKeepAwake() { return unsupported('Public access management') },
+  },
   kind: 'browser',
   isDesktop: false,
   capabilities: browserCapabilities,
@@ -64,10 +83,32 @@ export const browserHost: DesktopHost = {
     async onLocaleChanged() {
       return noopUnlisten
     },
+    async getLaunchAtLoginStatus() {
+      return {
+        supported: false,
+        openAtLogin: false,
+        openAsHidden: false,
+        openAsHiddenSupported: false,
+        requiresApproval: false,
+        reason: 'unsupported-platform',
+      }
+    },
+    async setLaunchAtLogin() {
+      unsupported('Launch at login')
+    },
   },
   commands: {
     async invoke() {
       unsupported('Native commands')
+    },
+  },
+  power: {
+    async getIdleActionState() { return unsupported('Power actions') },
+    async configureIdleAction() { return unsupported('Power actions') },
+    async cancelIdleAction() { return unsupported('Power actions') },
+    async onIdleActionState() { return noopUnlisten },
+    async setPreventSleepWhileRunning() {
+      unsupported('Preventing system sleep')
     },
   },
   clipboard: {
@@ -89,6 +130,9 @@ export const browserHost: DesktopHost = {
     getPathForFile(file) {
       const legacyPath = (file as File & { path?: unknown }).path
       return typeof legacyPath === 'string' ? legacyPath : ''
+    },
+    async readImagePreview() {
+      return null
     },
   },
   events: {
@@ -112,14 +156,8 @@ export const browserHost: DesktopHost = {
     async openPath() {
       unsupported('Opening system file paths')
     },
-  },
-  trace: {
-    async openWindow(sessionId) {
-      if (typeof window !== 'undefined') {
-        window.open(buildTraceWindowUrl(sessionId), '_blank', 'noopener,noreferrer')
-        return
-      }
-      unsupported('Opening trace windows')
+    async showItemInFolder() {
+      unsupported('Revealing system file paths')
     },
   },
   pets: {
@@ -172,6 +210,55 @@ export const browserHost: DesktopHost = {
       return noopUnlisten
     },
     async onVisibilityChanged() {
+      return noopUnlisten
+    },
+  },
+  usageWidget: {
+    async show() {
+      unsupported('Showing the floating usage widget')
+    },
+    async hide() {
+      unsupported('Hiding the floating usage widget')
+    },
+    async toggle() {
+      return false
+    },
+    async setCompact() {
+      return { compact: false, alwaysOnTop: true, snappedTop: false }
+    },
+    async setAlwaysOnTop() {
+      return { compact: false, alwaysOnTop: true, snappedTop: false }
+    },
+    async snapToTop() {
+      return { compact: true, alwaysOnTop: true, snappedTop: true }
+    },
+    async dragWindow() {
+      return { compact: false, alwaysOnTop: true, snappedTop: false }
+    },
+    async syncMenuBar() {
+      return
+    },
+    async focusMainWindow() {
+      unsupported('Focusing the main desktop window')
+    },
+    async openSettings() {
+      unsupported('Opening desktop settings')
+    },
+    async notifyPreferencesChanged() {
+      return
+    },
+    async getTheme() {
+      return typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)').matches
+        ? 'dark'
+        : 'white'
+    },
+    async onVisibilityChanged() {
+      return noopUnlisten
+    },
+    async onPreferencesChanged() {
+      return noopUnlisten
+    },
+    async onThemeChanged() {
       return noopUnlisten
     },
   },
@@ -248,6 +335,19 @@ export const browserHost: DesktopHost = {
     async isMaximized() {
       return false
     },
+    async openThemeDiyWindow() {
+      if (typeof window !== 'undefined') {
+        const url = new URL(window.location.href)
+        url.searchParams.set('themeDiyWindow', '1')
+        const popup = window.open(url.toString(), 'cc-haha-theme-diy', 'width=640,height=780')
+        if (!popup) {
+          throw new Error('Theme DIY popup window was blocked by the browser')
+        }
+        popup.focus?.()
+        return
+      }
+      unsupported('Opening standalone Theme DIY window')
+    },
     async onResized() {
       return noopUnlisten
     },
@@ -307,6 +407,38 @@ export const browserHost: DesktopHost = {
       return noopUnlisten
     },
   },
+  browser: {
+    // Unlike `preview`, these resolve instead of throwing. Callers reach the
+    // browser through `workspaceBrowserHost`, which already reports the missing
+    // capability and offers "open externally"; an extra rejection here would
+    // only surface as an unhandled error behind that fallback.
+    async create() {},
+    async navigate() {},
+    async goBack() {},
+    async goForward() {},
+    async reload() {},
+    async stop() {},
+    async setVisible() {},
+    async setZoom() {},
+    async find() {},
+    async stopFind() {},
+    async capture() {},
+    async message() {},
+    async printToPdf() {},
+    async showMenu() { return null },
+    async close() {},
+    async onEvent(): Promise<DesktopHostUnlisten> {
+      return noopUnlisten
+    },
+  },
+  browserUse: {
+    async reportTabReady() {},
+    async reportCursorArrived() {},
+    async sendUserAction() {},
+    async onEvent(): Promise<DesktopHostUnlisten> {
+      return noopUnlisten
+    },
+  },
   appMode: {
     async get() {
       return defaultAppMode
@@ -319,6 +451,13 @@ export const browserHost: DesktopHost = {
     },
     async restart() {
       unsupported('Desktop app restart')
+    },
+    migration: {
+      async prepare() { return unsupported('Data migration') },
+      async start() { unsupported('Data migration') },
+      async status() { return null },
+      async cancel() { unsupported('Data migration') },
+      async onProgress() { return noopUnlisten },
     },
   },
   adapters: {

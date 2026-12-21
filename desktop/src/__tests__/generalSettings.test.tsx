@@ -1,9 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import '@testing-library/jest-dom'
 
-import { Settings } from '../pages/Settings'
+import { DesktopSettings as Settings } from '../pages/Settings'
 import { useSettingsStore } from '../stores/settingsStore'
+import { useCompletionSoundStore } from '../stores/completionSoundStore'
+import { COMPLETION_SOUND_STORAGE_KEY } from '../lib/completionSound'
 import { useUIStore } from '../stores/uiStore'
 import { useUpdateStore } from '../stores/updateStore'
 import type { ProviderModelsResult, SavedProvider } from '../types/provider'
@@ -12,15 +14,26 @@ import type { AppMode, ChatSendBehavior, PermissionMode, ThemeMode, UpdateProxyS
 import { browserHost } from '../lib/desktopHost/browserHost'
 import { settingsApi } from '../api/settings'
 
-const MOCK_DELETE_PROVIDER = vi.fn()
-const MOCK_GET_SETTINGS = vi.fn()
-const MOCK_UPDATE_SETTINGS = vi.fn()
+// Hoisted like the other mocks: a store that imports the providers API at load
+// time runs the module factory below before plain top-level consts exist.
+const { MOCK_DELETE_PROVIDER, MOCK_GET_SETTINGS, MOCK_UPDATE_SETTINGS, MOCK_MAGPIE } = vi.hoisted(() => ({
+  MOCK_DELETE_PROVIDER: vi.fn(),
+  MOCK_GET_SETTINGS: vi.fn(),
+  MOCK_UPDATE_SETTINGS: vi.fn(),
+  MOCK_MAGPIE: vi.fn().mockResolvedValue({
+    status: { installed: false, running: false, baseUrl: 'http://127.0.0.1:3425' },
+    models: null,
+  }),
+}))
 const desktopNotificationsMock = vi.hoisted(() => ({
   getDesktopNotificationPermission: vi.fn(),
   getDesktopNotificationPlatform: vi.fn(),
   notifyDesktop: vi.fn(),
   requestDesktopNotificationPermission: vi.fn(),
   openDesktopNotificationSettings: vi.fn(),
+}))
+const completionSoundMock = vi.hoisted(() => ({
+  previewCompletionSound: vi.fn(),
 }))
 const clipboardMock = vi.hoisted(() => ({
   copyTextToClipboard: vi.fn(),
@@ -41,7 +54,7 @@ const providerStoreState = {
   hasLoadedProviders: true,
   presets: [] as ProviderPreset[],
   isLoading: false,
-  fetchProviders: vi.fn(),
+  fetchProviders: vi.fn().mockResolvedValue(undefined),
   deleteProvider: MOCK_DELETE_PROVIDER,
   activateProvider: vi.fn(),
   activateOfficial: vi.fn(),
@@ -82,17 +95,25 @@ vi.mock('../api/agents', () => ({
 }))
 
 vi.mock('../stores/providerStore', () => ({
-  useProviderStore: () => providerStoreState,
+  useProviderStore: Object.assign(() => providerStoreState, { getState: () => providerStoreState }),
 }))
 
 vi.mock('../api/providers', () => ({
   providersApi: {
     getSettings: MOCK_GET_SETTINGS,
     updateSettings: MOCK_UPDATE_SETTINGS,
+    magpie: MOCK_MAGPIE,
   },
 }))
 
 vi.mock('../lib/desktopNotifications', () => desktopNotificationsMock)
+vi.mock('../lib/completionSound', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../lib/completionSound')>()
+  return {
+    ...actual,
+    previewCompletionSound: completionSoundMock.previewCompletionSound,
+  }
+})
 vi.mock('@/lib/clipboard', () => clipboardMock)
 vi.mock('@tauri-apps/api/core', () => tauriCoreMock)
 vi.mock('@tauri-apps/plugin-dialog', () => tauriDialogMock)
@@ -107,12 +128,23 @@ vi.mock('../components/settings/ClaudeOfficialLogin', () => ({
   ClaudeOfficialLogin: () => <div data-testid="claude-official-login" />,
 }))
 
+vi.mock('../components/settings/OfficialProviderPlanUsage', () => ({
+  OfficialUsageToolbar: () => <div data-testid="official-usage-toolbar" />,
+  OfficialProviderPlanUsage: ({ providerId }: { providerId: string }) => (
+    <div data-testid={`official-plan-usage-${providerId}`} />
+  ),
+}))
+
 vi.mock('../components/settings/ChatGPTOfficialLogin', () => ({
   ChatGPTOfficialLogin: () => <div data-testid="chatgpt-official-login" />,
 }))
 
 vi.mock('../components/settings/GrokOfficialLogin', () => ({
   GrokOfficialLogin: () => <div data-testid="grok-official-login" />,
+}))
+
+vi.mock('../components/settings/OfficialProviderModelSettings', () => ({
+  OfficialProviderModelSettings: () => <div data-testid="official-provider-model-settings" />,
 }))
 
 vi.mock('../pages/AdapterSettings', () => ({
@@ -123,9 +155,6 @@ vi.mock('../pages/ActivitySettings', () => ({
   ActivitySettings: () => <div>Activity Settings Mock</div>,
 }))
 
-vi.mock('../pages/TraceList', () => ({
-  TraceList: () => <div>Trace List Mock</div>,
-}))
 
 vi.mock('../stores/agentStore', () => ({
   useAgentStore: () => ({
@@ -204,6 +233,10 @@ describe('Settings > General tab', () => {
     desktopNotificationsMock.notifyDesktop.mockResolvedValue(true)
     desktopNotificationsMock.requestDesktopNotificationPermission.mockResolvedValue('granted')
     desktopNotificationsMock.openDesktopNotificationSettings.mockResolvedValue(true)
+    completionSoundMock.previewCompletionSound.mockReset()
+    completionSoundMock.previewCompletionSound.mockResolvedValue(true)
+    localStorage.removeItem(COMPLETION_SOUND_STORAGE_KEY)
+    useCompletionSoundStore.setState({ enabled: false })
     clipboardMock.copyTextToClipboard.mockReset()
     clipboardMock.copyTextToClipboard.mockResolvedValue(true)
     tauriCoreMock.invoke.mockReset()
@@ -223,7 +256,7 @@ describe('Settings > General tab', () => {
     providerStoreState.hasLoadedProviders = true
     providerStoreState.presets = []
     providerStoreState.isLoading = false
-    providerStoreState.fetchProviders = vi.fn()
+    providerStoreState.fetchProviders = vi.fn().mockResolvedValue(undefined)
     providerStoreState.activateProvider = vi.fn()
     providerStoreState.activateOfficial = vi.fn()
     providerStoreState.testProvider = vi.fn()
@@ -237,21 +270,35 @@ describe('Settings > General tab', () => {
     useSettingsStore.setState({
       locale: 'en',
       permissionMode: 'default',
+      currentModel: {
+        id: 'claude-opus-4-8',
+        name: 'Opus 4.8',
+        description: 'Highest capability for long-running tasks',
+        context: '1m',
+        defaultReasoningEffort: 'high',
+        supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+      },
+      effortLevel: 'max',
       autoModeOptInAccepted: false,
       thinkingEnabled: true,
       workflowKeywordTriggerEnabled: true,
+      agentTeamsEnabled: true,
+      agentTeamsDefaultForNewSessions: false,
+      maxOutputTokensEscalationMode: 'auto',
       autoDreamEnabled: false,
       skipWebFetchPreflight: true,
       desktopNotificationsEnabled: true,
       traceCapture: { enabled: true, storageDir: '/Users/test/.claude/cc-haha/traces' },
       chatSendBehavior: 'enter',
       responseLanguage: '',
+      proxyManagedSettingsWarning: false,
       uiZoom: 1,
       webSearch: { mode: 'auto', tavilyApiKey: '', braveApiKey: '' },
       network: {
         aiRequestTimeoutMs: 120_000,
         proxy: { mode: 'direct', url: '' },
       },
+      cleanupPeriodDays: null,
       h5Access: {
         enabled: false,
         token: null,
@@ -282,6 +329,9 @@ describe('Settings > General tab', () => {
       }),
       setThinkingEnabled: vi.fn().mockImplementation(async (enabled: boolean) => {
         useSettingsStore.setState({ thinkingEnabled: enabled })
+      }),
+      setEffort: vi.fn().mockImplementation(async (effortLevel) => {
+        useSettingsStore.setState({ effortLevel })
       }),
       setAutoDreamEnabled: vi.fn().mockImplementation(async (enabled: boolean) => {
         useSettingsStore.setState({ autoDreamEnabled: enabled })
@@ -319,6 +369,9 @@ describe('Settings > General tab', () => {
       }),
       setNetwork: vi.fn().mockImplementation(async (network) => {
         useSettingsStore.setState({ network })
+      }),
+      setCleanupPeriodDays: vi.fn().mockImplementation(async (days: number) => {
+        useSettingsStore.setState({ cleanupPeriodDays: days })
       }),
       appMode: {
         mode: 'default',
@@ -386,6 +439,7 @@ describe('Settings > General tab', () => {
       // the follow-the-system cases turn it back on.
       followSystemTheme: false,
       lightTheme: 'white',
+      sidebarPosition: 'left',
     })
     useUpdateStore.setState({
       status: 'idle',
@@ -425,28 +479,35 @@ describe('Settings > General tab', () => {
     expect(screen.getByLabelText('Skip WebFetch domain preflight')).toBeInTheDocument()
   })
 
-  it('offers all six palettes, paper grounds before ink ones', () => {
+  it('offers only Light and Dark palettes in order', () => {
     render(<Settings />)
 
     fireEvent.click(screen.getByText('General'))
-    // The picker order is load-bearing: the four paper grounds come first, then
-    // the two ink ones, so the list reads light-to-dark rather than shuffled.
-    const order = ['Pure White', 'Paper', 'Warm Classic', 'Celadon', 'Ink Night', 'Ink Blue']
-      .map((name) => screen.getByRole('button', { name }))
+    const lightBtn = screen.getByRole('button', { name: 'Light' })
+    const darkBtn = screen.getByRole('button', { name: 'Dark' })
+    expect((lightBtn.compareDocumentPosition(darkBtn) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0).toBe(true)
 
-    for (const [index, chip] of order.slice(0, -1).entries()) {
-      const next = order[index + 1]!
-      expect(
-        (chip.compareDocumentPosition(next) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0,
-        `${order[index + 1]} should follow ${order[index]}`,
-      ).toBe(true)
+    for (const retired of ['Paper', 'Warm Classic', 'Celadon', 'Ink Blue', 'Neutral Dark']) {
+      expect(screen.queryByRole('button', { name: retired })).not.toBeInTheDocument()
     }
 
-    fireEvent.click(screen.getByRole('button', { name: 'Pure White' }))
+    fireEvent.click(lightBtn)
     expect(useSettingsStore.getState().setTheme).toHaveBeenCalledWith('white')
 
-    fireEvent.click(screen.getByRole('button', { name: 'Ink Blue' }))
-    expect(useSettingsStore.getState().setTheme).toHaveBeenCalledWith('ink-blue')
+    fireEvent.click(darkBtn)
+    expect(useSettingsStore.getState().setTheme).toHaveBeenCalledWith('dark')
+  })
+
+  it('marks the dark palette selected after choosing it', () => {
+    render(<Settings />)
+    fireEvent.click(screen.getByText('General'))
+
+    const darkBtn = screen.getByRole('button', { name: 'Dark' })
+    fireEvent.click(darkBtn)
+
+    expect(useSettingsStore.getState().setTheme).toHaveBeenCalledWith('dark')
+    expect(darkBtn).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('button', { name: 'Light' })).toHaveAttribute('aria-pressed', 'false')
   })
 
   it('gives the settings rail the handoff width and a rounded selected item', () => {
@@ -454,28 +515,40 @@ describe('Settings > General tab', () => {
     render(<Settings />)
 
     const activeItem = screen.getByRole('button', { name: 'General' })
-    // Selection is a rounded ground inside the rail, not a full-bleed band:
-    // the rail is padded, so a square highlight would touch the divider.
-    expect(activeItem.className).toContain('rounded-[var(--radius-md)]')
-    expect(activeItem.className).toContain('bg-[var(--color-surface-hover)]')
+    // Selection uses a neutral highlighted pill inside the padded paper rail,
+    // without a left accent bar or heavy full-bleed band.
+    expect(activeItem.className).toContain('rounded-[var(--radius-control)]')
+    expect(activeItem.className).toContain('v6c-row-highlight')
+    expect(activeItem.className).not.toContain('v6c-active-bar')
+    expect(activeItem.className).toContain('h-[30px]')
     expect(activeItem).toHaveAttribute('aria-current', 'page')
 
-    const rail = activeItem.parentElement?.parentElement
-    expect(rail?.className).toContain('w-[195px]')
-    expect(rail?.className).toContain('pl-3')
-    expect(rail?.className).toContain('pr-1')
-    expect(activeItem.className).toContain('pl-3')
-    expect(activeItem.className).toContain('pr-2')
+    const rail = screen.getByTestId('settings-navigation')
+    expect(rail).toContainElement(activeItem)
+    expect(rail.className).toContain('w-[216px]')
+    expect(rail.className).toContain('px-2.5')
+    // The rail opens with its own small title, and "About" sits apart below a rule.
+    expect(within(rail).getByText('Settings')).toBeInTheDocument()
+    const about = within(rail).getByRole('button', { name: 'About' })
+    const diagnostics = within(rail).getByRole('button', { name: 'Diagnostics' })
+    expect((diagnostics.compareDocumentPosition(about) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0).toBe(true)
   })
 
-  it('marks the pure white appearance theme as selected', () => {
+  it('titles each pane with its rail label', () => {
+    useUIStore.setState({ activeSettingsTab: 'general', pendingSettingsTab: null })
+    render(<Settings />)
+
+    expect(screen.getByRole('heading', { level: 2, name: 'General' })).toBeInTheDocument()
+  })
+
+  it('marks the light appearance theme as selected', () => {
     useUIStore.setState({ theme: 'white' })
     render(<Settings />)
 
     fireEvent.click(screen.getByText('General'))
 
-    expect(screen.getByRole('button', { name: 'Pure White' })).toHaveAttribute('aria-pressed', 'true')
-    expect(screen.getByRole('button', { name: 'Warm Classic' })).toHaveAttribute('aria-pressed', 'false')
+    expect(screen.getByRole('button', { name: 'Light' })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('button', { name: 'Dark' })).toHaveAttribute('aria-pressed', 'false')
   })
 
   it('offers a switch for following the system appearance', () => {
@@ -491,33 +564,60 @@ describe('Settings > General tab', () => {
     expect(useUIStore.getState().followSystemTheme).toBe(true)
   })
 
+  it('lets desktop users switch primary sidebar position between left and right and hides it on touch H5', () => {
+    render(<Settings />)
+
+    fireEvent.click(screen.getByText('General'))
+
+    const row = screen.getByTestId('sidebar-position-setting')
+    const leftOption = within(row).getByRole('radio', { name: 'Left' })
+    const rightOption = within(row).getByRole('radio', { name: 'Right' })
+    expect(leftOption).toHaveAttribute('aria-checked', 'true')
+    expect(rightOption).toHaveAttribute('aria-checked', 'false')
+
+    fireEvent.click(rightOption)
+    expect(useUIStore.getState().sidebarPosition).toBe('right')
+    expect(window.localStorage.getItem('cc-haha-sidebar-position')).toBe('right')
+    expect(rightOption).toHaveAttribute('aria-checked', 'true')
+
+    fireEvent.click(leftOption)
+    expect(useUIStore.getState().sidebarPosition).toBe('left')
+    expect(window.localStorage.getItem('cc-haha-sidebar-position')).toBe('left')
+
+    cleanup()
+    document.documentElement.setAttribute('data-touch-h5', 'true')
+    try {
+      render(<Settings />)
+      expect(screen.getByRole('heading', { name: 'General' })).toBeInTheDocument()
+      expect(screen.queryByTestId('sidebar-position-setting')).not.toBeInTheDocument()
+    } finally {
+      document.documentElement.removeAttribute('data-touch-h5')
+    }
+  })
+
   it('splits the picker into one row per ground while following the system', () => {
-    // The OS picks the ground; what is left to choose is the palette on each
-    // one, so both rows are offered rather than only the light half.
-    useUIStore.setState({ followSystemTheme: true, lightTheme: 'celadon', darkTheme: 'ink-blue', theme: 'ink-blue' })
+    useUIStore.setState({ followSystemTheme: true, lightTheme: 'white', darkTheme: 'dark', theme: 'dark' })
     render(<Settings />)
 
     fireEvent.click(screen.getByText('General'))
 
     expect(screen.getByText('Use in light mode')).toBeInTheDocument()
     expect(screen.getByText('Use in dark mode')).toBeInTheDocument()
-    for (const label of ['Pure White', 'Paper', 'Warm Classic', 'Celadon', 'Ink Night', 'Ink Blue']) {
-      expect(screen.getByRole('button', { name: label }), label).toBeInTheDocument()
-    }
+    expect(screen.getByRole('button', { name: 'Light' })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('button', { name: 'Dark' })).toHaveAttribute('aria-pressed', 'true')
   })
 
-  it('marks each ground preference rather than the applied palette', () => {
-    // Evening: the app is on ink-blue, but the light row is asking which
-    // palette to return to in the morning — that is warm classic, not ink-blue.
-    useUIStore.setState({ followSystemTheme: true, lightTheme: 'warm-classic', darkTheme: 'ink-blue', theme: 'ink-blue' })
+  it('keeps the theme swatches at preview size on a wide settings frame', () => {
     render(<Settings />)
-
     fireEvent.click(screen.getByText('General'))
+    expect(screen.getByRole('button', { name: 'Light' }).parentElement).toHaveClass('grid-cols-2', 'max-w-[600px]')
+    cleanup()
 
-    expect(screen.getByRole('button', { name: 'Warm Classic' })).toHaveAttribute('aria-pressed', 'true')
-    expect(screen.getByRole('button', { name: 'Ink Blue' })).toHaveAttribute('aria-pressed', 'true')
-    expect(screen.getByRole('button', { name: 'Pure White' })).toHaveAttribute('aria-pressed', 'false')
-    expect(screen.getByRole('button', { name: 'Ink Night' })).toHaveAttribute('aria-pressed', 'false')
+    useUIStore.setState({ followSystemTheme: true, lightTheme: 'white', darkTheme: 'dark', theme: 'dark', activeSettingsTab: 'general' })
+    render(<Settings />)
+    for (const label of ['Light', 'Dark']) {
+      expect(screen.getByRole('button', { name: label }).parentElement, label).toHaveClass('grid-cols-2', 'max-w-[600px]')
+    }
   })
 
   it('hides the light-half hint when not following the system', () => {
@@ -529,67 +629,113 @@ describe('Settings > General tab', () => {
   })
 
   it('highlights the theme on screen after the OS flipped it and the switch is released', () => {
-    // Going through the real transition, not a hand-set state: the OS turned
-    // dark during the session, then the user releases the switch to freeze it.
-    // The picker must point at the palette that is actually rendered.
     useUIStore.setState({
       followSystemTheme: true,
       lightTheme: 'white',
-      darkTheme: 'ink-blue',
+      darkTheme: 'dark',
       theme: 'white',
     })
     render(<Settings />)
     fireEvent.click(screen.getByText('General'))
 
     act(() => {
-      // Stand in for the OS flip the media-query listener would deliver.
-      useUIStore.setState({ theme: 'ink-blue' })
+      useUIStore.setState({ theme: 'dark' })
     })
     act(() => {
       useUIStore.getState().setFollowSystemTheme(false)
     })
 
-    expect(screen.getByRole('button', { name: 'Ink Blue' })).toHaveAttribute('aria-pressed', 'true')
-    expect(screen.getByRole('button', { name: 'Pure White' })).toHaveAttribute('aria-pressed', 'false')
+    expect(screen.getByRole('button', { name: 'Dark' })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('button', { name: 'Light' })).toHaveAttribute('aria-pressed', 'false')
   })
 
-  it('keeps UI zoom below system notifications because it is a secondary setting', () => {
+  const openGeneralCategory = (category: 'Appearance' | 'Workflow' | 'Agent' | 'Desktop' | 'Network & Data') => {
+    fireEvent.click(screen.getByText('General'))
+    fireEvent.click(screen.getByRole('tab', { name: category }))
+  }
+
+  const openAdvancedAgentDrawer = () => {
+    fireEvent.click(screen.getByRole('button', { name: 'Advanced & Experimental' }))
+  }
+
+  const openStorageDrawer = () => {
+    fireEvent.click(screen.getByRole('button', { name: 'Data Storage Location' }))
+  }
+
+  it('groups General settings into five category tabs with stable section order', () => {
     render(<Settings />)
 
     fireEvent.click(screen.getByText('General'))
 
-    const notificationsHeading = screen.getByRole('heading', { name: 'System Notifications' })
-    const uiZoomHeading = screen.getByRole('heading', { name: 'UI Zoom' })
-    const networkHeading = screen.getByRole('heading', { name: 'Network' })
-    const webFetchHeading = screen.getByRole('heading', { name: 'WebFetch Preflight' })
+    const assertHeadingOrder = (names: string[]) => {
+      const headings = names.map((name) => screen.getByRole('heading', { level: 3, name }))
+      for (const [index, heading] of headings.slice(0, -1).entries()) {
+        expect(
+          (heading.compareDocumentPosition(headings[index + 1]!) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0,
+          `${headings[index + 1]!.textContent} should follow ${heading.textContent}`,
+        ).toBe(true)
+      }
+    }
 
-    expect((notificationsHeading.compareDocumentPosition(uiZoomHeading) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0).toBe(true)
-    expect((uiZoomHeading.compareDocumentPosition(networkHeading) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0).toBe(true)
-    expect((networkHeading.compareDocumentPosition(webFetchHeading) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0).toBe(true)
+    // Appearance tab is active by default.
+    expect(screen.getByRole('tab', { name: 'Appearance' })).toHaveAttribute('aria-selected', 'true')
+    assertHeadingOrder(['Appearance', 'UI Zoom', 'Chat appearance'])
+
+    // Workflow tab groups language, chat input, tabs, and file opening.
+    fireEvent.click(screen.getByRole('tab', { name: 'Workflow' }))
+    assertHeadingOrder(['Language', 'Chat Input', 'Tabs', 'Files & Editor'])
+
+    // Agent tab separates core model/thinking, multi-agent automation, and collapsible advanced tuning.
+    fireEvent.click(screen.getByRole('tab', { name: 'Agent' }))
+    assertHeadingOrder(['Model & Thinking', 'Multi-Agent & Automation'])
+    const modelSection = screen.getByRole('heading', { name: 'Model & Thinking' }).closest('section')!
+    expect(within(modelSection).getByRole('switch', { name: 'Enable thinking mode' })).toBeInTheDocument()
+    const multiAgentSection = screen.getByRole('heading', { name: 'Multi-Agent & Automation' }).closest('section')!
+    for (const name of [
+      'Enable Ultracode keyword trigger',
+      'Enable Agent Teams',
+      'Enable Auto-dream',
+    ]) {
+      expect(within(multiAgentSection).getByRole('switch', { name })).toBeInTheDocument()
+    }
+    expect(screen.getByRole('button', { name: 'Advanced & Experimental' })).toHaveAttribute('aria-expanded', 'false')
+
+    // Desktop tab holds notifications and desktop behavior.
+    fireEvent.click(screen.getByRole('tab', { name: 'Desktop' }))
+    expect(screen.getByRole('heading', { level: 3, name: 'System Notifications' })).toBeInTheDocument()
+
+    // Network & Data tab holds network, WebSearch, trace, retention, and collapsible storage.
+    fireEvent.click(screen.getByRole('tab', { name: 'Network & Data' }))
+    assertHeadingOrder(['Network', 'WebSearch', 'Agent trace', 'Session History'])
+    const networkSection = screen.getByRole('heading', { name: 'Network' }).closest('section')!
+    expect(within(networkSection).getByRole('switch', { name: 'Skip WebFetch domain preflight' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Data Storage Location' })).toHaveAttribute('aria-expanded', 'false')
   })
 
   it('lets users choose Ctrl or Command Enter as the chat send shortcut', async () => {
     render(<Settings />)
 
-    fireEvent.click(screen.getByText('General'))
-    fireEvent.click(screen.getByRole('button', { name: /Ctrl\/Cmd\+Enter sends/i }))
+    openGeneralCategory('Workflow')
+    fireEvent.click(screen.getByRole('radio', { name: /Ctrl\/Cmd\+Enter sends/i }))
 
     await waitFor(() => {
       expect(useSettingsStore.getState().setChatSendBehavior).toHaveBeenCalledWith('modifierEnter')
     })
-    expect(screen.getByRole('button', { name: /Ctrl\/Cmd\+Enter sends/i })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('radio', { name: /Ctrl\/Cmd\+Enter sends/i })).toHaveAttribute('aria-checked', 'true')
+    expect(screen.getByRole('radio', { name: /^Enter sends/i })).toHaveAttribute('aria-checked', 'false')
   })
 
   it('saves provider network timeout and manual proxy from General settings', async () => {
     render(<Settings />)
 
-    fireEvent.click(screen.getByText('General'))
-    expect(screen.getByRole('button', { name: /Direct connection/i })).toHaveAttribute('aria-pressed', 'true')
-    expect(screen.getByRole('button', { name: /System proxy/i })).toBeInTheDocument()
+    openGeneralCategory('Network & Data')
+    expect(screen.getByRole('radio', { name: /Direct connection/i })).toHaveAttribute('aria-checked', 'true')
+    expect(screen.getByRole('radio', { name: /System proxy/i })).toBeInTheDocument()
 
-    fireEvent.click(screen.getByRole('button', { name: /^Manual proxy/i }))
+    fireEvent.click(screen.getByRole('radio', { name: /^Manual proxy/i }))
     const proxyInput = screen.getByLabelText('Proxy URL')
-    const saveButton = screen.getAllByRole('button', { name: 'Save' })[0]!
+    const networkSection = screen.getByRole('heading', { name: 'Network' }).closest('section')!
+    const saveButton = within(networkSection).getByRole('button', { name: 'Save' })
 
     expect(screen.getByText('Enter a proxy URL.')).toBeInTheDocument()
     expect(saveButton).toBeDisabled()
@@ -623,15 +769,35 @@ describe('Settings > General tab', () => {
     })
   })
 
+  it.each([14400, 43200, 2147483])('saves a long request timeout of %i seconds', async (seconds) => {
+    render(<Settings />)
+    openGeneralCategory('Network & Data')
+    const timeoutInput = screen.getByLabelText('AI request timeout')
+    fireEvent.change(timeoutInput, { target: { value: String(seconds) } })
+    fireEvent.blur(timeoutInput)
+    expect(timeoutInput).toHaveValue(seconds)
+    const networkSection = screen.getByRole('heading', { name: 'Network' }).closest('section')!
+    const saveButton = within(networkSection).getByRole('button', { name: 'Save' })
+    expect(saveButton).not.toBeDisabled()
+
+    await act(async () => {
+      fireEvent.click(saveButton)
+    })
+    expect(useSettingsStore.getState().setNetwork).toHaveBeenCalledWith(expect.objectContaining({
+      aiRequestTimeoutMs: seconds * 1000,
+    }))
+  })
+
   it('validates typed provider network timeout and supports precise step controls', () => {
     render(<Settings />)
 
-    fireEvent.click(screen.getByText('General'))
+    openGeneralCategory('Network & Data')
     const timeoutInput = screen.getByLabelText('AI request timeout')
-    const saveButton = screen.getAllByRole('button', { name: 'Save' })[0]!
+    const networkSection = screen.getByRole('heading', { name: 'Network' }).closest('section')!
+    const saveButton = within(networkSection).getByRole('button', { name: 'Save' })
 
-    fireEvent.change(timeoutInput, { target: { value: '2000' } })
-    expect(screen.getByText('Enter a whole number from 30 to 1800 seconds.')).toBeInTheDocument()
+    fireEvent.change(timeoutInput, { target: { value: '2147484' } })
+    expect(screen.getByText('Enter a whole number from 30 to 2147483 seconds.')).toBeInTheDocument()
     expect(saveButton).toBeDisabled()
 
     fireEvent.change(timeoutInput, { target: { value: '90' } })
@@ -644,22 +810,330 @@ describe('Settings > General tab', () => {
     expect(saveButton).not.toBeDisabled()
   })
 
+  it('previews session cleanup and only deletes after confirmation', async () => {
+    const cleanupSessions = vi
+      .spyOn(settingsApi, 'cleanupSessions')
+      .mockImplementation(async (days, dryRun = false) => ({
+        ok: true,
+        days,
+        dryRun,
+        files: 7,
+        errors: 0,
+      }))
+
+    try {
+      render(<Settings />)
+      openGeneralCategory('Network & Data')
+
+      const input = screen.getByLabelText('Keep session history for')
+      expect(input).toHaveValue(365)
+
+      const section = screen.getByRole('heading', { name: 'Session History' })
+        .closest('section') as HTMLElement
+      const saveButton = within(section).getByRole('button', { name: 'Save' })
+      expect(saveButton).toBeDisabled()
+
+      fireEvent.change(input, { target: { value: '90' } })
+      expect(saveButton).not.toBeDisabled()
+
+      await act(async () => {
+        fireEvent.click(saveButton)
+      })
+
+      expect(cleanupSessions).toHaveBeenCalledWith(90, true)
+      expect(useSettingsStore.getState().setCleanupPeriodDays).not.toHaveBeenCalled()
+
+      const dialog = screen.getByRole('dialog', { name: 'Change session history retention?' })
+      expect(within(dialog).getByText('7 files currently match this cutoff.')).toBeInTheDocument()
+      expect(
+        within(dialog).getByText(/Sessions older than 90 days will be permanently deleted/),
+      ).toBeInTheDocument()
+
+      await act(async () => {
+        fireEvent.click(within(dialog).getByRole('button', { name: 'Delete and save' }))
+      })
+
+      expect(useSettingsStore.getState().setCleanupPeriodDays).toHaveBeenCalledWith(90)
+      expect(cleanupSessions).toHaveBeenLastCalledWith(90)
+      expect(useSettingsStore.getState().cleanupPeriodDays).toBe(90)
+      expect(
+        screen.queryByRole('dialog', { name: 'Change session history retention?' }),
+      ).not.toBeInTheDocument()
+      expect(
+        useUIStore.getState().toasts[useUIStore.getState().toasts.length - 1],
+      ).toMatchObject({
+        type: 'success',
+        message: 'Retention updated. 7 old session files removed.',
+      })
+    } finally {
+      cleanupSessions.mockRestore()
+    }
+  })
+
+  it('cancelling the retention confirmation keeps the stored value', async () => {
+    const cleanupSessions = vi.spyOn(settingsApi, 'cleanupSessions').mockResolvedValue({
+      ok: true,
+      days: 0,
+      dryRun: true,
+      files: 3,
+      errors: 0,
+    })
+
+    try {
+      render(<Settings />)
+      openGeneralCategory('Network & Data')
+
+      const input = screen.getByLabelText('Keep session history for')
+      fireEvent.change(input, { target: { value: '0' } })
+
+      const section = screen.getByRole('heading', { name: 'Session History' })
+        .closest('section') as HTMLElement
+      await act(async () => {
+        fireEvent.click(within(section).getByRole('button', { name: 'Save' }))
+      })
+
+      const dialog = screen.getByRole('dialog', { name: 'Change session history retention?' })
+      expect(
+        within(dialog).getByText(/stops recording new session content and permanently deletes/),
+      ).toBeInTheDocument()
+
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }))
+
+      expect(useSettingsStore.getState().setCleanupPeriodDays).not.toHaveBeenCalled()
+      expect(cleanupSessions).toHaveBeenCalledTimes(1)
+      expect(input).toHaveValue(0)
+    } finally {
+      cleanupSessions.mockRestore()
+    }
+  })
+
+  it('surfaces a failed cleanup inside the dialog so the user can retry', async () => {
+    const cleanupSessions = vi
+      .spyOn(settingsApi, 'cleanupSessions')
+      .mockResolvedValueOnce({ ok: true, days: 90, dryRun: true, files: 4, errors: 0 })
+      .mockRejectedValueOnce(new Error('disk offline'))
+
+    try {
+      render(<Settings />)
+      openGeneralCategory('Network & Data')
+      fireEvent.change(screen.getByLabelText('Keep session history for'), {
+        target: { value: '90' },
+      })
+
+      const section = screen.getByRole('heading', { name: 'Session History' })
+        .closest('section') as HTMLElement
+      await act(async () => {
+        fireEvent.click(within(section).getByRole('button', { name: 'Save' }))
+      })
+
+      const dialog = screen.getByRole('dialog', { name: 'Change session history retention?' })
+      await act(async () => {
+        fireEvent.click(within(dialog).getByRole('button', { name: 'Delete and save' }))
+      })
+
+      // The error must be visible inside the modal (the card behind it is
+      // covered) and the dialog must stay open so confirming again retries.
+      expect(within(dialog).getByText('disk offline')).toBeInTheDocument()
+      expect(
+        screen.getByRole('dialog', { name: 'Change session history retention?' }),
+      ).toBeInTheDocument()
+    } finally {
+      cleanupSessions.mockRestore()
+    }
+  })
+
+  it('opens the confirmation only after the impact count is known', async () => {
+    let resolvePreview!: (value: Awaited<ReturnType<typeof settingsApi.cleanupSessions>>) => void
+    const previewPromise = new Promise<Awaited<ReturnType<typeof settingsApi.cleanupSessions>>>(
+      (resolve) => {
+        resolvePreview = resolve
+      },
+    )
+    const cleanupSessions = vi.spyOn(settingsApi, 'cleanupSessions').mockReturnValue(previewPromise)
+
+    try {
+      render(<Settings />)
+      openGeneralCategory('Network & Data')
+      fireEvent.change(screen.getByLabelText('Keep session history for'), {
+        target: { value: '90' },
+      })
+
+      const section = screen.getByRole('heading', { name: 'Session History' })
+        .closest('section') as HTMLElement
+      const saveButton = within(section).getByRole('button', { name: 'Save' })
+      fireEvent.click(saveButton)
+
+      // While the dry-run is in flight there is nothing to confirm yet.
+      expect(saveButton).toBeDisabled()
+      expect(
+        screen.queryByRole('dialog', { name: 'Change session history retention?' }),
+      ).not.toBeInTheDocument()
+
+      await act(async () => {
+        resolvePreview({ ok: true, days: 90, dryRun: true, files: 5, errors: 0 })
+      })
+
+      const dialog = screen.getByRole('dialog', { name: 'Change session history retention?' })
+      expect(within(dialog).getByText('5 files currently match this cutoff.')).toBeInTheDocument()
+      expect(useSettingsStore.getState().setCleanupPeriodDays).not.toHaveBeenCalled()
+    } finally {
+      cleanupSessions.mockRestore()
+    }
+  })
+
+  it('reports files it could not remove instead of a clean success', async () => {
+    const cleanupSessions = vi
+      .spyOn(settingsApi, 'cleanupSessions')
+      .mockImplementation(async (days, dryRun = false) => ({
+        ok: true,
+        days,
+        dryRun,
+        files: 6,
+        errors: dryRun ? 0 : 2,
+      }))
+
+    try {
+      render(<Settings />)
+      openGeneralCategory('Network & Data')
+      fireEvent.change(screen.getByLabelText('Keep session history for'), {
+        target: { value: '90' },
+      })
+
+      const section = screen.getByRole('heading', { name: 'Session History' })
+        .closest('section') as HTMLElement
+      await act(async () => {
+        fireEvent.click(within(section).getByRole('button', { name: 'Save' }))
+      })
+
+      const dialog = screen.getByRole('dialog', { name: 'Change session history retention?' })
+      await act(async () => {
+        fireEvent.click(within(dialog).getByRole('button', { name: 'Delete and save' }))
+      })
+
+      expect(
+        useUIStore.getState().toasts[useUIStore.getState().toasts.length - 1],
+      ).toMatchObject({
+        type: 'success',
+        message: 'Retention updated. 6 old session files removed, 2 could not be removed.',
+      })
+    } finally {
+      cleanupSessions.mockRestore()
+    }
+  })
+
+  it('confirms the value the dialog was opened with even if the store moves underneath', async () => {
+    // A failed save rolls the store back and the effect then resets the input
+    // behind the modal. The dialog must stay pinned to what the user saw, or
+    // the retry would silently apply the rolled-back value instead.
+    const cleanupSessions = vi
+      .spyOn(settingsApi, 'cleanupSessions')
+      .mockImplementation(async (days, dryRun = false) => ({
+        ok: true,
+        days,
+        dryRun,
+        files: 3,
+        errors: 0,
+      }))
+
+    try {
+      render(<Settings />)
+      openGeneralCategory('Network & Data')
+      fireEvent.change(screen.getByLabelText('Keep session history for'), {
+        target: { value: '90' },
+      })
+
+      const section = screen.getByRole('heading', { name: 'Session History' })
+        .closest('section') as HTMLElement
+      await act(async () => {
+        fireEvent.click(within(section).getByRole('button', { name: 'Save' }))
+      })
+
+      const dialog = screen.getByRole('dialog', { name: 'Change session history retention?' })
+      expect(
+        within(dialog).getByText(/Sessions older than 90 days will be permanently deleted/),
+      ).toBeInTheDocument()
+
+      await act(async () => {
+        useSettingsStore.setState({ cleanupPeriodDays: 365 })
+      })
+      // Precondition for the regression: the input behind the modal moved.
+      expect(screen.getByLabelText('Keep session history for')).toHaveValue(365)
+
+      await act(async () => {
+        fireEvent.click(within(dialog).getByRole('button', { name: 'Delete and save' }))
+      })
+
+      expect(useSettingsStore.getState().setCleanupPeriodDays).toHaveBeenLastCalledWith(90)
+      expect(cleanupSessions).toHaveBeenLastCalledWith(90)
+    } finally {
+      cleanupSessions.mockRestore()
+    }
+  })
+
+  it('hides the retention controls on a touch-H5 phone browser', () => {
+    document.documentElement.setAttribute('data-touch-h5', 'true')
+    try {
+      render(<Settings />)
+      openGeneralCategory('Network & Data')
+
+      expect(
+        screen.queryByRole('heading', { name: 'Session History' }),
+      ).not.toBeInTheDocument()
+    } finally {
+      document.documentElement.removeAttribute('data-touch-h5')
+    }
+  })
+
   it('keeps data storage at the bottom of General settings', () => {
     render(<Settings />)
 
-    fireEvent.click(screen.getByText('General'))
+    openGeneralCategory('Network & Data')
 
     const webSearchHeading = screen.getByRole('heading', { name: 'WebSearch' })
-    const storageHeading = screen.getByRole('heading', { name: 'Data Storage Location' })
+    const storageToggle = screen.getByRole('button', { name: 'Data Storage Location' })
 
-    expect((webSearchHeading.compareDocumentPosition(storageHeading) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0).toBe(true)
+    expect((webSearchHeading.compareDocumentPosition(storageToggle) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0).toBe(true)
+    expect(storageToggle).toHaveAttribute('aria-expanded', 'false')
+
+    fireEvent.click(storageToggle)
+    expect(storageToggle).toHaveAttribute('aria-expanded', 'true')
     expect(screen.getByText(/Windows, upgrades recover verified legacy app-adjacent data/)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Migrate Existing Data…' })).toBeInTheDocument()
+  })
+
+  it('blocks the existing directory-switch controls while a restored migration is running', async () => {
+    const host = window.desktopHost!
+    host.appMode = {
+      ...host.appMode,
+      migration: {
+        ...host.appMode.migration,
+        status: vi.fn().mockResolvedValue({
+          id: 'migration-fixture', sourceDir: '/fixture/original', targetDir: '/fixture/new',
+          stage: 'copying', files: 2, totalFiles: 4, bytes: 512, totalBytes: 1024, cancellable: true,
+        }),
+      },
+    }
+    render(<Settings />)
+    fireEvent.click(screen.getByText('General'))
+    await screen.findByRole('dialog', { name: 'Data migration in progress' })
+    // The child's status render precedes its effect that reports the busy state
+    // to General settings; observe the completed parent update as well.
+    await waitFor(() => {
+      expect(screen.getByTestId('general-tab-network')).toHaveAttribute('aria-selected', 'true')
+      expect(screen.getByTestId('general-storage-drawer').querySelector('button[aria-expanded="true"]')).toBeTruthy()
+    })
+    expect(screen.getByRole('button', { name: /Use system directory/ })).toBeDisabled()
+    expect(screen.getByLabelText('Custom data directory')).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Choose Folder' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Use This Folder and Restart' })).toBeDisabled()
+    expect(useSettingsStore.getState().setAppMode).not.toHaveBeenCalled()
   })
 
   it('lets desktop users choose a custom data directory and relaunch immediately', async () => {
     render(<Settings />)
 
-    fireEvent.click(screen.getByText('General'))
+    openGeneralCategory('Network & Data')
+    openStorageDrawer()
     fireEvent.click(screen.getByRole('button', { name: 'Choose Folder' }))
 
     await waitFor(() => {
@@ -689,7 +1163,8 @@ describe('Settings > General tab', () => {
 
     render(<Settings />)
 
-    fireEvent.click(screen.getByText('General'))
+    openGeneralCategory('Network & Data')
+    openStorageDrawer()
     fireEvent.click(screen.getByRole('button', { name: /Use system directory/ }))
 
     expect(screen.getByText(/Data in the custom directory is not deleted/)).toBeInTheDocument()
@@ -705,7 +1180,8 @@ describe('Settings > General tab', () => {
   it('requires an explicit custom directory and exposes no third default-custom choice', async () => {
     render(<Settings />)
 
-    fireEvent.click(screen.getByText('General'))
+    openGeneralCategory('Network & Data')
+    openStorageDrawer()
     const input = screen.getByLabelText('Custom data directory')
 
     fireEvent.change(input, { target: { value: '' } })
@@ -723,7 +1199,8 @@ describe('Settings > General tab', () => {
 
     render(<Settings />)
 
-    fireEvent.click(screen.getByText('General'))
+    openGeneralCategory('Network & Data')
+    openStorageDrawer()
     fireEvent.click(screen.getByRole('button', { name: 'Choose Folder' }))
 
     expect(await screen.findByText('Could not open the folder picker. Paste the folder path manually.')).toBeInTheDocument()
@@ -741,7 +1218,8 @@ describe('Settings > General tab', () => {
 
     render(<Settings />)
 
-    fireEvent.click(screen.getByText('General'))
+    openGeneralCategory('Network & Data')
+    openStorageDrawer()
     expect(screen.getByText(/The current directory is controlled by the CLAUDE_CONFIG_DIR environment variable/)).toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('button', { name: /Use system directory/ }))
@@ -756,7 +1234,8 @@ describe('Settings > General tab', () => {
   it('keeps mode switch confirmation cancelable before restart starts', async () => {
     render(<Settings />)
 
-    fireEvent.click(screen.getByText('General'))
+    openGeneralCategory('Network & Data')
+    openStorageDrawer()
     fireEvent.change(screen.getByLabelText('Custom data directory'), { target: { value: '/Users/test/custom-data' } })
     fireEvent.click(screen.getByRole('button', { name: 'Use This Folder and Restart' }))
     expect(screen.getByText('Switch data storage location?')).toBeInTheDocument()
@@ -774,7 +1253,8 @@ describe('Settings > General tab', () => {
 
     render(<Settings />)
 
-    fireEvent.click(screen.getByText('General'))
+    openGeneralCategory('Network & Data')
+    openStorageDrawer()
     fireEvent.change(screen.getByLabelText('Custom data directory'), { target: { value: '/Users/test/custom-data' } })
     fireEvent.click(screen.getByRole('button', { name: 'Use This Folder and Restart' }))
     fireEvent.click(screen.getByRole('button', { name: 'Save and Restart' }))
@@ -862,18 +1342,10 @@ describe('Settings > General tab', () => {
     expect(screen.getByText('Activity Settings Mock')).toBeInTheDocument()
   })
 
-  it('opens the Trace tab from Settings navigation between Token usage and Diagnostics', () => {
+  it('does not list a Trace section in Settings navigation', () => {
     render(<Settings />)
 
-    const usageTab = screen.getByText('Token usage')
-    const traceTab = screen.getByText('Trace')
-    const diagnosticsTab = screen.getByText('Diagnostics')
-    expect((usageTab.compareDocumentPosition(traceTab) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0).toBe(true)
-    expect((traceTab.compareDocumentPosition(diagnosticsTab) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0).toBe(true)
-
-    fireEvent.click(traceTab)
-
-    expect(screen.getByText('Trace List Mock')).toBeInTheDocument()
+    expect(screen.queryByText('Trace')).not.toBeInTheDocument()
   })
 
   it('lets the user disable WebFetch preflight skipping', () => {
@@ -899,13 +1371,48 @@ describe('Settings > General tab', () => {
     expect(useSettingsStore.getState().setThinkingEnabled).toHaveBeenCalledWith(false)
   })
 
+  it('sets the new-session effort through the current model capability profile', async () => {
+    useSettingsStore.setState({
+      currentModel: {
+        id: 'claude-sonnet-4-6',
+        name: 'Sonnet 4.6',
+        description: 'Balanced Claude model',
+        context: '1m',
+        defaultReasoningEffort: 'medium',
+        supportedReasoningEfforts: ['low', 'medium', 'high'],
+      },
+      // A default from another provider must not create a stop that this
+      // model cannot actually use. The visible value falls back to the
+      // model default until the user selects a supported level.
+      effortLevel: 'max',
+    })
+
+    render(<Settings />)
+    openGeneralCategory('Agent')
+
+    const trigger = screen.getByRole('button', { name: 'Default reasoning effort: Medium' })
+    fireEvent.click(trigger)
+
+    const slider = screen.getByRole('slider', { name: 'Default reasoning effort' })
+    expect(slider).toHaveAttribute('aria-valuemax', '2')
+    expect(slider).toHaveAttribute('aria-valuenow', '1')
+    expect(screen.getAllByTestId('reasoning-effort-stop')).toHaveLength(3)
+
+    fireEvent.keyDown(slider, { key: 'ArrowRight' })
+
+    await waitFor(() => {
+      expect(useSettingsStore.getState().setEffort).toHaveBeenCalledWith('high')
+    })
+    expect(useSettingsStore.getState().effortLevel).toBe('high')
+  })
+
   it('lets the user disable and restore the Ultracode keyword trigger', async () => {
     const updateUser = vi.spyOn(settingsApi, 'updateUser').mockResolvedValue({ ok: true })
 
     try {
       render(<Settings />)
 
-      fireEvent.click(screen.getByText('General'))
+      openGeneralCategory('Agent')
 
       const toggle = screen.getByRole('switch', { name: 'Enable Ultracode keyword trigger' })
       expect(toggle).toBeChecked()
@@ -926,10 +1433,193 @@ describe('Settings > General tab', () => {
     }
   })
 
+  it('saves Agent Teams changes and explains when they take effect', async () => {
+    const updateUser = vi.spyOn(settingsApi, 'updateUser').mockResolvedValue({ ok: true })
+    try {
+      render(<Settings />)
+      openGeneralCategory('Agent')
+      const toggle = screen.getByRole('switch', { name: 'Enable Agent Teams' })
+      expect(toggle).toBeChecked()
+      expect(screen.getByText('Applies to new sessions. Restart the app to apply changes to existing sessions.')).toBeVisible()
+
+      await act(async () => { fireEvent.click(toggle) })
+      expect(toggle).not.toBeChecked()
+      expect(updateUser).toHaveBeenLastCalledWith({ agentTeamsEnabled: false })
+      updateUser.mockClear()
+
+      // Turning it back on first explains the cost; nothing is saved until
+      // the user confirms, and cancelling leaves it off.
+      fireEvent.click(toggle)
+      const dialog = screen.getByRole('dialog')
+      expect(dialog).toHaveTextContent('Uses a lot of tokens')
+      expect(dialog).toHaveTextContent('Slower to finish')
+      expect(dialog).toHaveTextContent('Not suited to every task')
+      expect(within(dialog).queryByRole('checkbox')).not.toBeInTheDocument()
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }))
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+      expect(toggle).not.toBeChecked()
+      expect(updateUser).not.toHaveBeenCalled()
+
+      fireEvent.click(toggle)
+      await act(async () => {
+        fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Turn on anyway' }))
+      })
+      expect(toggle).toBeChecked()
+      expect(updateUser).toHaveBeenLastCalledWith({ agentTeamsEnabled: true })
+    } finally {
+      updateUser.mockRestore()
+    }
+  })
+
+  it('disables Agent Teams while saving and reports failure after rolling back', async () => {
+    let rejectSave!: (error: Error) => void
+    const updateUser = vi.spyOn(settingsApi, 'updateUser').mockImplementation(() => new Promise((_, reject) => {
+      rejectSave = reject
+    }))
+    try {
+      render(<Settings />)
+      openGeneralCategory('Agent')
+      const toggle = screen.getByRole('switch', { name: 'Enable Agent Teams' })
+      fireEvent.click(toggle)
+      expect(toggle).toBeDisabled()
+      expect(toggle).not.toBeChecked()
+      expect(updateUser).toHaveBeenCalledTimes(1)
+
+      await act(async () => { rejectSave(new Error('disk full')) })
+      expect(toggle).toBeEnabled()
+      expect(toggle).toBeChecked()
+      expect(useUIStore.getState().toasts.at(-1)).toMatchObject({
+        type: 'error',
+        message: 'Failed to save Agent Teams settings. Please try again.',
+      })
+    } finally {
+      updateUser.mockRestore()
+    }
+  })
+
+  it('confirms via AgentTeamsCostDialog before enabling default Agent Teams for new sessions and hides when disabled', async () => {
+    const updateUser = vi.spyOn(settingsApi, 'updateUser').mockResolvedValue({ ok: true })
+    try {
+      render(<Settings />)
+      openGeneralCategory('Agent')
+
+      const defaultToggle = screen.getByRole('switch', { name: 'Default to Agent Teams in new sessions' })
+      expect(defaultToggle).not.toBeChecked()
+
+      // Turning ON opens AgentTeamsCostDialog; cancelling leaves it off without saving.
+      fireEvent.click(defaultToggle)
+      const dialog = screen.getByRole('dialog')
+      expect(dialog).toHaveTextContent('Uses a lot of tokens')
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }))
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+      expect(defaultToggle).not.toBeChecked()
+      expect(updateUser).not.toHaveBeenCalled()
+
+      // Confirming saves true.
+      fireEvent.click(defaultToggle)
+      await act(async () => {
+        fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Turn on anyway' }))
+      })
+      expect(defaultToggle).toBeChecked()
+      expect(updateUser).toHaveBeenLastCalledWith({ agentTeamsDefaultForNewSessions: true })
+      updateUser.mockClear()
+
+      // Turning OFF saves immediately with no confirmation dialog.
+      await act(async () => {
+        fireEvent.click(defaultToggle)
+      })
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+      expect(defaultToggle).not.toBeChecked()
+      expect(updateUser).toHaveBeenLastCalledWith({ agentTeamsDefaultForNewSessions: false })
+
+      // Disabling Agent Teams hides the sub-setting row.
+      await act(async () => {
+        fireEvent.click(screen.getByRole('switch', { name: 'Enable Agent Teams' }))
+      })
+      expect(screen.queryByRole('switch', { name: 'Default to Agent Teams in new sessions' })).not.toBeInTheDocument()
+    } finally {
+      updateUser.mockRestore()
+    }
+  })
+
+  it('renders and saves the max output tokens escalation mode tri-state', async () => {
+    const updateUser = vi.spyOn(settingsApi, 'updateUser').mockResolvedValue({ ok: true })
+    try {
+      render(<Settings />)
+      openGeneralCategory('Agent')
+      openAdvancedAgentDrawer()
+
+      // Default is Auto
+      expect(screen.getByTestId('max-output-tokens-escalation-setting')).toBeVisible()
+      const radiogroup = screen.getByRole('radiogroup', { name: 'Max output tokens escalation' })
+      const autoBtn = within(radiogroup).getByRole('radio', { name: 'Auto' })
+      const enabledBtn = within(radiogroup).getByRole('radio', { name: 'Enabled' })
+      const disabledBtn = within(radiogroup).getByRole('radio', { name: 'Disabled' })
+      expect(autoBtn).toHaveAttribute('aria-checked', 'true')
+
+      // Each saved choice becomes available for the next change.
+      await act(async () => { fireEvent.click(enabledBtn) })
+      expect(enabledBtn).toHaveAttribute('aria-checked', 'true')
+      expect(updateUser).toHaveBeenLastCalledWith({ maxOutputTokensEscalationMode: 'enabled' })
+
+      await act(async () => { fireEvent.click(disabledBtn) })
+      expect(disabledBtn).toHaveAttribute('aria-checked', 'true')
+      expect(updateUser).toHaveBeenLastCalledWith({ maxOutputTokensEscalationMode: 'disabled' })
+
+      await act(async () => { fireEvent.click(autoBtn) })
+      expect(autoBtn).toHaveAttribute('aria-checked', 'true')
+      expect(updateUser).toHaveBeenLastCalledWith({ maxOutputTokensEscalationMode: 'auto' })
+    } finally {
+      updateUser.mockRestore()
+    }
+  })
+
+  it('blocks overlapping output escalation saves and restores the choice after a save failure', async () => {
+    let rejectSave!: (error: Error) => void
+    const updateUser = vi.spyOn(settingsApi, 'updateUser')
+      .mockImplementationOnce(() => new Promise((_, reject) => { rejectSave = reject }))
+      .mockResolvedValue({ ok: true })
+    try {
+      render(<Settings />)
+      openGeneralCategory('Agent')
+      openAdvancedAgentDrawer()
+      const radiogroup = screen.getByRole('radiogroup', { name: 'Max output tokens escalation' })
+      const autoBtn = within(radiogroup).getByRole('radio', { name: 'Auto' })
+      const enabledBtn = within(radiogroup).getByRole('radio', { name: 'Enabled' })
+      const disabledBtn = within(radiogroup).getByRole('radio', { name: 'Disabled' })
+
+      await act(async () => { fireEvent.click(enabledBtn) })
+      expect(enabledBtn).toHaveAttribute('aria-checked', 'true')
+      for (const button of within(radiogroup).getAllByRole('radio')) {
+        expect(button).toBeDisabled()
+      }
+      fireEvent.click(disabledBtn)
+      expect(updateUser).toHaveBeenCalledTimes(1)
+
+      await act(async () => { rejectSave(new Error('disk full')) })
+
+      expect(autoBtn).toHaveAttribute('aria-checked', 'true')
+      expect(useSettingsStore.getState().maxOutputTokensEscalationMode).toBe('auto')
+      for (const button of within(radiogroup).getAllByRole('radio')) {
+        expect(button).toBeEnabled()
+      }
+      expect(useUIStore.getState().toasts.at(-1)).toMatchObject({
+        type: 'error',
+        message: 'Could not save the output token escalation setting. Please try again.',
+      })
+
+      await act(async () => { fireEvent.click(disabledBtn) })
+      expect(disabledBtn).toHaveAttribute('aria-checked', 'true')
+      expect(updateUser).toHaveBeenLastCalledWith({ maxOutputTokensEscalationMode: 'disabled' })
+    } finally {
+      updateUser.mockRestore()
+    }
+  })
+
   it('lets the user choose a default permission mode for new sessions', async () => {
     render(<Settings />)
 
-    fireEvent.click(screen.getByText('General'))
+    openGeneralCategory('Agent')
     await act(async () => {
       await Promise.resolve()
     })
@@ -948,7 +1638,7 @@ describe('Settings > General tab', () => {
   it('confirms first use before saving Auto as the new-session default', async () => {
     render(<Settings />)
 
-    fireEvent.click(screen.getByText('General'))
+    openGeneralCategory('Agent')
     await act(async () => {
       await Promise.resolve()
     })
@@ -990,6 +1680,78 @@ describe('Settings > General tab', () => {
     expect(screen.getByLabelText('Enable Auto-dream')).toBeChecked()
   })
 
+  it('keeps next-message suggestions off by default and explains the token cost before enabling them', async () => {
+    useSettingsStore.setState({ nextPromptSuggestionsEnabled: false })
+    const updateUser = vi.spyOn(settingsApi, 'updateUser').mockResolvedValue({ ok: true })
+    try {
+      render(<Settings />)
+      openGeneralCategory('Workflow')
+
+      const inputSection = screen.getByRole('heading', { name: 'Chat Input' }).closest('section')!
+      const toggle = within(inputSection).getByRole('switch', { name: 'Next-message suggestions' })
+      expect(toggle).not.toBeChecked()
+
+      // Cancel leaves it off and saves nothing.
+      fireEvent.click(toggle)
+      let dialog = screen.getByRole('dialog', { name: 'Turn on next-message suggestions?' })
+      expect(within(dialog).getByText(/uses additional tokens on every turn/i)).toBeInTheDocument()
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }))
+      expect(screen.queryByRole('dialog', { name: 'Turn on next-message suggestions?' })).not.toBeInTheDocument()
+      expect(updateUser).not.toHaveBeenCalled()
+      expect(toggle).not.toBeChecked()
+
+      fireEvent.click(toggle)
+      dialog = screen.getByRole('dialog', { name: 'Turn on next-message suggestions?' })
+      await act(async () => {
+        fireEvent.click(within(dialog).getByRole('button', { name: 'Turn on' }))
+      })
+      expect(updateUser).toHaveBeenCalledWith({ nextPromptSuggestionsEnabled: true })
+      expect(useSettingsStore.getState().nextPromptSuggestionsEnabled).toBe(true)
+      expect(within(inputSection).getByRole('switch', { name: 'Next-message suggestions' })).toBeChecked()
+
+      // Turning it off needs no confirmation.
+      await act(async () => {
+        fireEvent.click(within(inputSection).getByRole('switch', { name: 'Next-message suggestions' }))
+      })
+      expect(screen.queryByRole('dialog', { name: 'Turn on next-message suggestions?' })).not.toBeInTheDocument()
+      expect(updateUser).toHaveBeenLastCalledWith({ nextPromptSuggestionsEnabled: false })
+      expect(useSettingsStore.getState().nextPromptSuggestionsEnabled).toBe(false)
+    } finally {
+      updateUser.mockRestore()
+      useSettingsStore.setState({ nextPromptSuggestionsEnabled: false })
+    }
+  })
+
+  it('keeps next-message suggestions off and reports it when saving the choice fails', async () => {
+    useSettingsStore.setState({ nextPromptSuggestionsEnabled: false })
+    const updateUser = vi.spyOn(settingsApi, 'updateUser').mockRejectedValue(new Error('disk full'))
+    try {
+      render(<Settings />)
+      openGeneralCategory('Workflow')
+      const inputSection = screen.getByRole('heading', { name: 'Chat Input' }).closest('section')!
+
+      fireEvent.click(within(inputSection).getByRole('switch', { name: 'Next-message suggestions' }))
+      const dialog = screen.getByRole('dialog', { name: 'Turn on next-message suggestions?' })
+      await act(async () => {
+        fireEvent.click(within(dialog).getByRole('button', { name: 'Turn on' }))
+      })
+      expect(useSettingsStore.getState().nextPromptSuggestionsEnabled).toBe(false)
+      expect(within(inputSection).getByRole('switch', { name: 'Next-message suggestions' })).not.toBeChecked()
+      expect(useUIStore.getState().toasts.at(-1)).toMatchObject({ type: 'error' })
+
+      // Turning it off can fail too: the switch stays on and the user is told.
+      useSettingsStore.setState({ nextPromptSuggestionsEnabled: true })
+      await act(async () => {
+        fireEvent.click(within(inputSection).getByRole('switch', { name: 'Next-message suggestions' }))
+      })
+      expect(useSettingsStore.getState().nextPromptSuggestionsEnabled).toBe(true)
+      expect(useUIStore.getState().toasts.at(-1)).toMatchObject({ type: 'error' })
+    } finally {
+      updateUser.mockRestore()
+      useSettingsStore.setState({ nextPromptSuggestionsEnabled: false })
+    }
+  })
+
   it('lets the user disable Auto-dream without a confirmation dialog', async () => {
     useSettingsStore.setState({ autoDreamEnabled: true })
     render(<Settings />)
@@ -1003,24 +1765,27 @@ describe('Settings > General tab', () => {
     expect(useSettingsStore.getState().setAutoDreamEnabled).toHaveBeenCalledWith(false)
   })
 
-  it('keeps General checkbox inputs anchored inside their visible rows', () => {
+  it('renders every General on/off setting as a named switch beside its visible title', () => {
     render(<Settings />)
 
     fireEvent.click(screen.getByText('General'))
 
-    for (const label of [
-      'Enable thinking mode',
-      'Enable Auto-dream',
-      'Collect agent traces',
-      'Enable system notifications',
-      'Skip WebFetch domain preflight',
-    ]) {
-      const toggle = screen.getByLabelText(label)
-      const row = toggle.closest('label') as HTMLElement | null
-      expect(toggle).toHaveClass('settings-checkbox-input')
-      expect(toggle).not.toHaveClass('sr-only')
+    for (const [tabName, label] of [
+      ['Agent', 'Enable thinking mode'],
+      ['Agent', 'Enable Auto-dream'],
+      ['Network & Data', 'Collect agent traces'],
+      ['Desktop', 'Enable system notifications'],
+      ['Network & Data', 'Skip WebFetch domain preflight'],
+    ] as const) {
+      fireEvent.click(screen.getByRole('tab', { name: tabName }))
+      // One control per setting, announced as a switch under the same words
+      // the row shows — the hand-rolled checkbox rows these replaced each
+      // stretched an invisible input over the whole card.
+      const toggle = screen.getByRole('switch', { name: label })
+      expect(screen.getByLabelText(label)).toBe(toggle)
+      const row = toggle.closest('.min-h-\\[52px\\]') as HTMLElement | null
       expect(row).not.toBeNull()
-      expect(row!).toHaveClass('relative')
+      expect(within(row!).getByText(label)).toBeVisible()
     }
   })
 
@@ -1040,10 +1805,24 @@ describe('Settings > General tab', () => {
     expect(screen.getByText('Message Sending')).toBeInTheDocument()
   })
 
-  it('uses the shared dropdown for response language', () => {
+  it('points the capture hint at the session Trajectory view instead of the removed trace list', async () => {
     render(<Settings />)
 
     fireEvent.click(screen.getByText('General'))
+    expect(screen.getByText(/switch to Raw request/)).toBeInTheDocument()
+
+    await act(async () => {
+      fireEvent.click(screen.getByLabelText('Collect agent traces'))
+    })
+
+    expect(screen.getByText(/Raw request in each session's Trajectory view/)).toBeInTheDocument()
+    expect(screen.queryByText(/trace list/i)).not.toBeInTheDocument()
+  })
+
+  it('uses the shared dropdown for response language', () => {
+    render(<Settings />)
+
+    openGeneralCategory('Workflow')
 
     expect(screen.queryByRole('combobox', { name: 'Response Language' })).not.toBeInTheDocument()
     expect(screen.queryByRole('radiogroup', { name: 'Response Language' })).not.toBeInTheDocument()
@@ -1083,7 +1862,7 @@ describe('Settings > General tab', () => {
       expect(desktopNotificationsMock.requestDesktopNotificationPermission).toHaveBeenCalledTimes(1)
     })
     expect(desktopNotificationsMock.notifyDesktop).toHaveBeenCalledWith({
-      title: 'Claude Code Haha notifications are enabled',
+      title: 'cc-haha notifications are enabled',
       body: 'Permission prompts and completed agent replies will now use system notifications.',
     })
   })
@@ -1111,7 +1890,7 @@ describe('Settings > General tab', () => {
     desktopNotificationsMock.requestDesktopNotificationPermission.mockResolvedValue('denied')
     render(<Settings />)
 
-    fireEvent.click(screen.getByText('General'))
+    openGeneralCategory('Desktop')
     await act(async () => {
       fireEvent.click(screen.getByLabelText('Enable system notifications'))
     })
@@ -1128,19 +1907,65 @@ describe('Settings > General tab', () => {
     expect(desktopNotificationsMock.openDesktopNotificationSettings).toHaveBeenCalledTimes(1)
   })
 
+  it('toggles task completion sound persistence and previews the chime via the Test button', () => {
+    render(<Settings />)
+
+    openGeneralCategory('Desktop')
+
+    const toggle = screen.getByRole('switch', { name: 'Task completion sound' })
+    expect(toggle).not.toBeChecked()
+    expect(screen.getByText('No sound will play when tasks finish.')).toBeInTheDocument()
+
+    const row = toggle.closest('.min-h-\\[52px\\]') as HTMLElement | null
+    expect(row).not.toBeNull()
+    const testButton = within(row!).getByRole('button', { name: 'Test' })
+
+    fireEvent.click(testButton)
+    expect(completionSoundMock.previewCompletionSound).toHaveBeenCalledTimes(1)
+    expect(toggle).not.toBeChecked()
+
+    fireEvent.click(toggle)
+    expect(toggle).toBeChecked()
+    expect(localStorage.getItem(COMPLETION_SOUND_STORAGE_KEY)).toBe('1')
+    expect(screen.getByText(/Play a gentle chime when an agent finishes replying/)).toBeInTheDocument()
+
+    fireEvent.click(toggle)
+    expect(toggle).not.toBeChecked()
+    expect(localStorage.getItem(COMPLETION_SOUND_STORAGE_KEY)).toBe('0')
+  })
+
+  it('starts phone onboarding with Cloudflare and keeps LAN advanced fields out of the first step', async () => {
+    useSettingsStore.setState({ h5Access: { enabled: true, token: 'onboarding-fixture-token', tokenPreview: 'onboarding…token', allowedOrigins: [], publicBaseUrl: 'http://192.168.1.10:3456', fixedPort: null, disconnectGraceSeconds: 30 } })
+    useUIStore.setState({ activeSettingsTab: 'h5Access' })
+    render(<Settings />)
+    expect(screen.getByRole('tab', { name: 'Away from home' })).toHaveAttribute('aria-selected', 'true')
+    fireEvent.click(screen.getByRole('tab', { name: 'Same Wi-Fi' }))
+    expect(screen.getByLabelText('Fixed port')).not.toBeVisible()
+    expect(await screen.findByAltText('H5 access QR code')).toBeVisible()
+    expect(screen.getByText('onboarding…token')).not.toBeVisible()
+    fireEvent.click(screen.getByText('Advanced connection settings'))
+    expect(screen.getByLabelText('Fixed port')).toBeVisible()
+    fireEvent.click(screen.getByRole('tab', { name: 'Away from home' }))
+    expect(screen.getByLabelText('Fixed port')).not.toBeVisible()
+    fireEvent.click(screen.getByRole('tab', { name: 'Same Wi-Fi' }))
+    expect(screen.getByLabelText('Fixed port')).toBeVisible()
+  })
+
   it('moves H5 access out of General into its own Settings tab', () => {
     render(<Settings />)
 
     fireEvent.click(screen.getByText('General'))
-    expect(screen.queryByRole('region', { name: 'H5 Access' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('region', { name: 'Phone connection' })).not.toBeInTheDocument()
 
-    const generalTab = screen.getByText('General')
-    const h5Tab = screen.getByText('H5 Access')
+    const generalTab = screen.getByRole('button', { name: 'General' })
+    const h5Tab = screen.getByRole('button', { name: 'Phone connection' })
     expect((generalTab.compareDocumentPosition(h5Tab) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0).toBe(true)
     fireEvent.click(h5Tab)
 
-    const section = screen.getByRole('region', { name: 'H5 Access' })
-    expect(within(section).getByLabelText('Enable H5 access')).not.toBeChecked()
+    const section = screen.getByRole('region', { name: 'Phone connection' })
+    fireEvent.click(within(section).getByRole('tab', { name: 'Same Wi-Fi' }))
+    fireEvent.click(within(section).getByText('Advanced connection settings'))
+    expect(within(section).getByLabelText('Enable local connection')).not.toBeChecked()
     expect(within(section).getByText('Disabled')).toBeInTheDocument()
     expect(within(section).queryByText('Token preview')).not.toBeInTheDocument()
     expect(within(section).queryByRole('button', { name: 'Regenerate token' })).not.toBeInTheDocument()
@@ -1161,15 +1986,17 @@ describe('Settings > General tab', () => {
     })
     render(<Settings />)
 
-    fireEvent.click(screen.getByText('H5 Access'))
-    const section = screen.getByRole('region', { name: 'H5 Access' })
+    fireEvent.click(screen.getByText('Phone connection'))
+    const section = screen.getByRole('region', { name: 'Phone connection' })
+    fireEvent.click(within(section).getByRole('tab', { name: 'Same Wi-Fi' }))
+    fireEvent.click(within(section).getByText('Advanced connection settings'))
 
-    fireEvent.click(within(section).getByLabelText('Enable H5 access'))
-    const dialog = screen.getByRole('dialog', { name: 'Enable LAN H5 access?' })
-    expect(within(dialog).getByText(/desktop H5 app on your LAN address and port/i)).toBeInTheDocument()
+    fireEvent.click(within(section).getByLabelText('Enable local connection'))
+    const dialog = screen.getByRole('dialog', { name: 'Enable local connection?' })
+    expect(within(dialog).getByText(/Anyone with the connection QR code or link/i)).toBeInTheDocument()
 
     await act(async () => {
-      fireEvent.click(within(dialog).getByRole('button', { name: 'Enable H5 access' }))
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Enable local connection' }))
     })
 
     expect(useSettingsStore.getState().enableH5Access).toHaveBeenCalledTimes(1)
@@ -1191,12 +2018,14 @@ describe('Settings > General tab', () => {
     })
     render(<Settings />)
 
-    fireEvent.click(screen.getByText('H5 Access'))
-    const section = screen.getByRole('region', { name: 'H5 Access' })
-    fireEvent.click(within(section).getByLabelText('Enable H5 access'))
+    fireEvent.click(screen.getByText('Phone connection'))
+    const section = screen.getByRole('region', { name: 'Phone connection' })
+    fireEvent.click(within(section).getByRole('tab', { name: 'Same Wi-Fi' }))
+    fireEvent.click(within(section).getByText('Advanced connection settings'))
+    fireEvent.click(within(section).getByLabelText('Enable local connection'))
 
     await act(async () => {
-      fireEvent.click(within(screen.getByRole('dialog', { name: 'Enable LAN H5 access?' })).getByRole('button', { name: 'Enable H5 access' }))
+      fireEvent.click(within(screen.getByRole('dialog', { name: 'Enable local connection?' })).getByRole('button', { name: 'Enable local connection' }))
     })
 
     await within(section).findByAltText('H5 access QR code')
@@ -1227,8 +2056,10 @@ describe('Settings > General tab', () => {
     })
     render(<Settings />)
 
-    fireEvent.click(screen.getByText('H5 Access'))
-    const section = screen.getByRole('region', { name: 'H5 Access' })
+    fireEvent.click(screen.getByText('Phone connection'))
+    const section = screen.getByRole('region', { name: 'Phone connection' })
+    fireEvent.click(within(section).getByRole('tab', { name: 'Same Wi-Fi' }))
+    fireEvent.click(within(section).getByText('Advanced connection settings'))
 
     expect(within(section).getByText('Generate a token to create the QR code.')).toBeInTheDocument()
     expect(within(section).getByText('Click Generate token to create a QR link that can be scanned.')).toBeInTheDocument()
@@ -1256,8 +2087,10 @@ describe('Settings > General tab', () => {
     })
     render(<Settings />)
 
-    fireEvent.click(screen.getByText('H5 Access'))
-    const section = screen.getByRole('region', { name: 'H5 Access' })
+    fireEvent.click(screen.getByText('Phone connection'))
+    const section = screen.getByRole('region', { name: 'Phone connection' })
+    fireEvent.click(within(section).getByRole('tab', { name: 'Same Wi-Fi' }))
+    fireEvent.click(within(section).getByText('Advanced connection settings'))
 
     // No enable/regenerate click this session: everything comes from the
     // persisted token, so a desktop restart no longer loses the QR code.
@@ -1282,8 +2115,10 @@ describe('Settings > General tab', () => {
     })
     render(<Settings />)
 
-    fireEvent.click(screen.getByText('H5 Access'))
-    const section = screen.getByRole('region', { name: 'H5 Access' })
+    fireEvent.click(screen.getByText('Phone connection'))
+    const section = screen.getByRole('region', { name: 'Phone connection' })
+    fireEvent.click(within(section).getByRole('tab', { name: 'Same Wi-Fi' }))
+    fireEvent.click(within(section).getByText('Advanced connection settings'))
     fireEvent.change(within(section).getByLabelText('Fixed port'), {
       target: { value: '28670' },
     })
@@ -1313,8 +2148,10 @@ describe('Settings > General tab', () => {
     })
     render(<Settings />)
 
-    fireEvent.click(screen.getByText('H5 Access'))
-    const section = screen.getByRole('region', { name: 'H5 Access' })
+    fireEvent.click(screen.getByText('Phone connection'))
+    const section = screen.getByRole('region', { name: 'Phone connection' })
+    fireEvent.click(within(section).getByRole('tab', { name: 'Same Wi-Fi' }))
+    fireEvent.click(within(section).getByText('Advanced connection settings'))
     fireEvent.change(within(section).getByLabelText('Fixed port'), {
       target: { value: '99' },
     })
@@ -1338,8 +2175,10 @@ describe('Settings > General tab', () => {
     })
     render(<Settings />)
 
-    fireEvent.click(screen.getByText('H5 Access'))
-    const section = screen.getByRole('region', { name: 'H5 Access' })
+    fireEvent.click(screen.getByText('Phone connection'))
+    const section = screen.getByRole('region', { name: 'Phone connection' })
+    fireEvent.click(within(section).getByRole('tab', { name: 'Same Wi-Fi' }))
+    fireEvent.click(within(section).getByText('Advanced connection settings'))
     fireEvent.change(within(section).getByLabelText('Fixed port'), {
       target: { value: '5061' },
     })
@@ -1362,8 +2201,10 @@ describe('Settings > General tab', () => {
     })
     render(<Settings />)
 
-    fireEvent.click(screen.getByText('H5 Access'))
-    const section = screen.getByRole('region', { name: 'H5 Access' })
+    fireEvent.click(screen.getByText('Phone connection'))
+    const section = screen.getByRole('region', { name: 'Phone connection' })
+    fireEvent.click(within(section).getByRole('tab', { name: 'Same Wi-Fi' }))
+    fireEvent.click(within(section).getByText('Advanced connection settings'))
     fireEvent.change(within(section).getByLabelText('Disconnect grace (sec)'), {
       target: { value: '600' },
     })
@@ -1393,8 +2234,10 @@ describe('Settings > General tab', () => {
     })
     render(<Settings />)
 
-    fireEvent.click(screen.getByText('H5 Access'))
-    const section = screen.getByRole('region', { name: 'H5 Access' })
+    fireEvent.click(screen.getByText('Phone connection'))
+    const section = screen.getByRole('region', { name: 'Phone connection' })
+    fireEvent.click(within(section).getByRole('tab', { name: 'Same Wi-Fi' }))
+    fireEvent.click(within(section).getByText('Advanced connection settings'))
     fireEvent.change(within(section).getByLabelText('Disconnect grace (sec)'), {
       target: { value: '2' },
     })
@@ -1426,8 +2269,10 @@ describe('Settings > General tab', () => {
     })
     render(<Settings />)
 
-    fireEvent.click(screen.getByText('H5 Access'))
-    const section = screen.getByRole('region', { name: 'H5 Access' })
+    fireEvent.click(screen.getByText('Phone connection'))
+    const section = screen.getByRole('region', { name: 'Phone connection' })
+    fireEvent.click(within(section).getByRole('tab', { name: 'Same Wi-Fi' }))
+    fireEvent.click(within(section).getByText('Advanced connection settings'))
 
     const note = within(section).getByTestId('h5-access-fixed-port-restart-note')
     expect(note.textContent).toContain('28670')
@@ -1448,12 +2293,14 @@ describe('Settings > General tab', () => {
     })
     render(<Settings />)
 
-    fireEvent.click(screen.getByText('H5 Access'))
-    const section = screen.getByRole('region', { name: 'H5 Access' })
-    fireEvent.click(within(section).getByLabelText('Enable H5 access'))
+    fireEvent.click(screen.getByText('Phone connection'))
+    const section = screen.getByRole('region', { name: 'Phone connection' })
+    fireEvent.click(within(section).getByRole('tab', { name: 'Same Wi-Fi' }))
+    fireEvent.click(within(section).getByText('Advanced connection settings'))
+    fireEvent.click(within(section).getByLabelText('Enable local connection'))
 
     await act(async () => {
-      fireEvent.click(within(screen.getByRole('dialog', { name: 'Enable LAN H5 access?' })).getByRole('button', { name: 'Enable H5 access' }))
+      fireEvent.click(within(screen.getByRole('dialog', { name: 'Enable local connection?' })).getByRole('button', { name: 'Enable local connection' }))
     })
 
     fireEvent.click(within(section).getByRole('button', { name: 'Show token' }))
@@ -1475,8 +2322,10 @@ describe('Settings > General tab', () => {
     })
     render(<Settings />)
 
-    fireEvent.click(screen.getByText('H5 Access'))
-    const section = screen.getByRole('region', { name: 'H5 Access' })
+    fireEvent.click(screen.getByText('Phone connection'))
+    const section = screen.getByRole('region', { name: 'Phone connection' })
+    fireEvent.click(within(section).getByRole('tab', { name: 'Same Wi-Fi' }))
+    fireEvent.click(within(section).getByText('Advanced connection settings'))
 
     expect(within(section).getByLabelText('Access host / IP')).toHaveValue('https://phone.example/app')
     await act(async () => {
@@ -1494,9 +2343,11 @@ describe('Settings > General tab', () => {
     useSettingsStore.setState({ h5AccessError: 'H5 unavailable' })
     render(<Settings />)
 
-    fireEvent.click(screen.getByText('H5 Access'))
+    fireEvent.click(screen.getByText('Phone connection'))
 
-    const section = screen.getByRole('region', { name: 'H5 Access' })
+    const section = screen.getByRole('region', { name: 'Phone connection' })
+    fireEvent.click(within(section).getByRole('tab', { name: 'Same Wi-Fi' }))
+    fireEvent.click(within(section).getByText('Advanced connection settings'))
     expect(within(section).getByText('H5 unavailable')).toBeInTheDocument()
   })
 
@@ -1514,9 +2365,11 @@ describe('Settings > General tab', () => {
     })
     render(<Settings />)
 
-    fireEvent.click(screen.getByText('H5 Access'))
+    fireEvent.click(screen.getByText('Phone connection'))
 
-    const section = screen.getByRole('region', { name: 'H5 Access' })
+    const section = screen.getByRole('region', { name: 'Phone connection' })
+    fireEvent.click(within(section).getByRole('tab', { name: 'Same Wi-Fi' }))
+    fireEvent.click(within(section).getByText('Advanced connection settings'))
     expect(within(section).getByLabelText('Current port')).toHaveValue('54064')
     fireEvent.change(within(section).getByLabelText('Access host / IP'), {
       target: { value: '192.168.1.100' },
@@ -1547,9 +2400,11 @@ describe('Settings > General tab', () => {
     })
     render(<Settings />)
 
-    fireEvent.click(screen.getByText('H5 Access'))
+    fireEvent.click(screen.getByText('Phone connection'))
 
-    const section = screen.getByRole('region', { name: 'H5 Access' })
+    const section = screen.getByRole('region', { name: 'Phone connection' })
+    fireEvent.click(within(section).getByRole('tab', { name: 'Same Wi-Fi' }))
+    fireEvent.click(within(section).getByText('Advanced connection settings'))
     fireEvent.change(within(section).getByLabelText('Access host / IP'), {
       target: { value: 'https://phone.example/app' },
     })
@@ -1585,9 +2440,11 @@ describe('Settings > General tab', () => {
       },
     })
     render(<Settings />)
-    fireEvent.click(screen.getByText('H5 Access'))
+    fireEvent.click(screen.getByText('Phone connection'))
 
-    const section = screen.getByRole('region', { name: 'H5 Access' })
+    const section = screen.getByRole('region', { name: 'Phone connection' })
+    fireEvent.click(within(section).getByRole('tab', { name: 'Same Wi-Fi' }))
+    fireEvent.click(within(section).getByText('Advanced connection settings'))
     const banner = within(section).getByTestId('h5-access-stale-host-banner')
     expect(banner).toBeInTheDocument()
     expect(banner.textContent).toContain('192.168.1.207')
@@ -1622,9 +2479,11 @@ describe('Settings > General tab', () => {
       },
     })
     render(<Settings />)
-    fireEvent.click(screen.getByText('H5 Access'))
+    fireEvent.click(screen.getByText('Phone connection'))
 
-    const section = screen.getByRole('region', { name: 'H5 Access' })
+    const section = screen.getByRole('region', { name: 'Phone connection' })
+    fireEvent.click(within(section).getByRole('tab', { name: 'Same Wi-Fi' }))
+    fireEvent.click(within(section).getByText('Advanced connection settings'))
     expect(within(section).getByTestId('h5-access-proxy-note')).toBeInTheDocument()
     expect(within(section).queryByTestId('h5-access-stale-host-banner')).toBeNull()
   })
@@ -1655,9 +2514,11 @@ describe('Settings > General tab', () => {
       }),
     })
     render(<Settings />)
-    fireEvent.click(screen.getByText('H5 Access'))
+    fireEvent.click(screen.getByText('Phone connection'))
 
-    const section = screen.getByRole('region', { name: 'H5 Access' })
+    const section = screen.getByRole('region', { name: 'Phone connection' })
+    fireEvent.click(within(section).getByRole('tab', { name: 'Same Wi-Fi' }))
+    fireEvent.click(within(section).getByText('Advanced connection settings'))
     fireEvent.change(within(section).getByLabelText('Access host / IP'), {
       target: { value: '10.255.255.254' },
     })
@@ -1671,14 +2532,15 @@ describe('Settings > General tab', () => {
   it('saves WebSearch fallback provider settings', () => {
     render(<Settings />)
 
-    fireEvent.click(screen.getByText('General'))
+    openGeneralCategory('Network & Data')
 
-    fireEvent.click(screen.getByRole('button', { name: 'Tavily' }))
+    fireEvent.click(screen.getByRole('radio', { name: 'Tavily' }))
     fireEvent.change(screen.getByLabelText('Tavily API key'), {
       target: { value: 'tvly-test-key' },
     })
-    const saveButtons = screen.getAllByRole('button', { name: 'Save' })
-    fireEvent.click(saveButtons[saveButtons.length - 1]!)
+    const webSearchSection = screen.getByRole('heading', { name: 'WebSearch' })
+      .closest('section') as HTMLElement
+    fireEvent.click(within(webSearchSection).getByRole('button', { name: 'Save' }))
 
     expect(useSettingsStore.getState().setWebSearch).toHaveBeenCalledWith({
       mode: 'tavily',
@@ -1687,11 +2549,37 @@ describe('Settings > General tab', () => {
     })
   })
 
+  it('saves the independent DeepSeek search key without changing other search keys', () => {
+    useSettingsStore.setState({
+      webSearch: { mode: 'auto', tavilyApiKey: 'tvly-existing', braveApiKey: 'brave-existing' },
+    })
+    render(<Settings />)
+    openGeneralCategory('Network & Data')
+    expect(screen.getByRole('radio', { name: 'Model native' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('radio', { name: 'DeepSeek' }))
+    const keyInput = screen.getByLabelText('DeepSeek API key')
+    expect(keyInput).toHaveValue('')
+    expect(keyInput).toHaveAttribute('type', 'password')
+    fireEvent.change(keyInput, { target: { value: 'sk-deepseek-fixture' } })
+    const section = screen.getByRole('heading', { name: 'WebSearch' }).closest('section') as HTMLElement
+    fireEvent.click(within(section).getByRole('button', { name: 'Save' }))
+    expect(useSettingsStore.getState().setWebSearch).toHaveBeenCalledWith({
+      mode: 'deepseek',
+      tavilyApiKey: 'tvly-existing',
+      braveApiKey: 'brave-existing',
+      deepseekApiKey: 'sk-deepseek-fixture',
+    })
+  })
+
   it('links to WebSearch provider API key dashboards', () => {
     render(<Settings />)
 
-    fireEvent.click(screen.getByText('General'))
+    openGeneralCategory('Network & Data')
 
+    expect(screen.getByRole('link', { name: 'Get DeepSeek API key' })).toHaveAttribute(
+      'href',
+      'https://platform.deepseek.com/api_keys',
+    )
     expect(screen.getByRole('link', { name: 'Get Tavily API key' })).toHaveAttribute(
       'href',
       'https://app.tavily.com/home',
@@ -1709,6 +2597,17 @@ describe('Settings > General tab', () => {
     expect(screen.getByText('Terminal')).toBeInTheDocument()
     expect(screen.getByText('MCP')).toBeInTheDocument()
     expect(screen.getByText('Plugins')).toBeInTheDocument()
+  })
+
+  it('warns when the user settings contain only a proxy-managed placeholder', async () => {
+    useSettingsStore.setState({ proxyManagedSettingsWarning: true })
+
+    render(<Settings />)
+    fireEvent.click(screen.getByRole('button', { name: 'General' }))
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Your user settings contain only a PROXY_MANAGED proxy placeholder',
+    )
   })
 })
 
@@ -1749,11 +2648,16 @@ describe('Settings > Providers tab', () => {
     render(<Settings />)
 
     const card = screen.getByTestId('provider-provider-1')
-    // 1.5px so the default row reads as chosen at a glance without the heavier
-    // ring the focus border gave it, which collided with the real focus ring.
-    expect(card.className).toContain('border-[1.5px]')
+    // A crisp terracotta-tinted hairline on the V6C glass card (no outer
+    // colored glow, and not the focus border which collided with the focus ring).
+    expect(card.className).toContain('v6c-glass-card')
     expect(card.className).toContain('border-[var(--color-primary-fixed-dim)]')
+    expect(card.className).not.toContain('shadow-[0_0_0_3px_var(--color-brand-soft)]')
     expect(card.className).not.toContain('border-[var(--color-border-focus)]')
+    // Only the default card carries the accent.
+    fireEvent.click(screen.getByRole('tab', { name: /Official sign-in/ }))
+    const other = screen.getByTestId('claude-official-provider')
+    expect(other.className).not.toContain('border-[var(--color-primary-fixed-dim)]')
   })
 
   it('does not query official OAuth status before providers finish loading', () => {
@@ -1782,8 +2686,12 @@ describe('Settings > Providers tab', () => {
     providerStoreState.hasLoadedProviders = true
 
     render(<Settings />)
+    // A fresh install opens on API Key; Claude Official is only the fallback default.
+    expect(screen.queryByTestId('claude-official-login')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('tab', { name: /Official sign-in/ }))
 
     expect(screen.getByTestId('claude-official-login')).toBeInTheDocument()
+    expect(screen.getByTestId('official-usage-toolbar')).toBeInTheDocument()
   })
 
   it('shows ChatGPT Official as the active built-in provider', () => {
@@ -1798,6 +2706,7 @@ describe('Settings > Providers tab', () => {
     expect(within(openAIProvider).getByText('Default')).toBeInTheDocument()
     expect(screen.getByTestId('chatgpt-official-login')).toBeInTheDocument()
     expect(screen.queryByTestId('claude-official-login')).not.toBeInTheDocument()
+    expect(within(screen.getByTestId('claude-official-provider')).getByTestId('official-plan-usage-claude-official')).toBeInTheDocument()
   })
 
   it('shows Grok Official as the active built-in provider', () => {
@@ -1812,18 +2721,21 @@ describe('Settings > Providers tab', () => {
     expect(screen.getByTestId('grok-official-login')).toBeInTheDocument()
   })
 
-  it('renders saved and official providers in the stored sortable order', () => {
+  const sortableRows = () => screen.getAllByRole('button', { name: 'Drag to reorder' })
+    .map((handle) => handle.closest('[data-testid]')?.getAttribute('data-testid'))
+
+  it('renders each tab in the stored sortable order', () => {
     providerStoreState.providerOrder = ['provider-1', 'openai-official', 'claude-official']
 
     render(<Settings />)
 
-    const rows = screen.getAllByRole('button', { name: 'Drag to reorder' })
-      .map((handle) => handle.closest('[data-testid]')?.getAttribute('data-testid'))
-    expect(rows).toEqual([
-      'provider-provider-1',
+    expect(sortableRows()).toEqual(['provider-provider-1'])
+    fireEvent.click(screen.getByRole('tab', { name: /Official sign-in/ }))
+    expect(sortableRows()).toEqual([
       'openai-official-provider',
       'claude-official-provider',
       'grok-official-provider',
+      'deepseek-account-provider',
     ])
   })
 
@@ -1832,13 +2744,13 @@ describe('Settings > Providers tab', () => {
 
     render(<Settings />)
 
-    const rows = screen.getAllByRole('button', { name: 'Drag to reorder' })
-      .map((handle) => handle.closest('[data-testid]')?.getAttribute('data-testid'))
-    expect(rows).toEqual([
-      'provider-provider-1',
+    expect(sortableRows()).toEqual(['provider-provider-1'])
+    fireEvent.click(screen.getByRole('tab', { name: /Official sign-in/ }))
+    expect(sortableRows()).toEqual([
       'claude-official-provider',
       'openai-official-provider',
       'grok-official-provider',
+      'deepseek-account-provider',
     ])
   })
 
@@ -1852,7 +2764,7 @@ describe('Settings > Providers tab', () => {
 
     expect(MOCK_DELETE_PROVIDER).not.toHaveBeenCalled()
     expect(screen.getByRole('dialog')).toBeInTheDocument()
-    expect(screen.getByText('Delete provider "MiniMax-M2.7-highspeed(openai)"? This cannot be undone.')).toBeInTheDocument()
+    expect(screen.getByText('Delete model configuration "MiniMax-M2.7-highspeed(openai)"? This cannot be undone.')).toBeInTheDocument()
 
     const dialog = screen.getByRole('dialog')
     await act(async () => {
@@ -1863,18 +2775,38 @@ describe('Settings > Providers tab', () => {
     expect(MOCK_DELETE_PROVIDER).toHaveBeenCalledWith('provider-1')
   })
 
+  it.each([
+    ['zh', '模型配置', '添加模型', '配置名称'],
+    ['zh-TW', '模型設定', '新增模型', '設定名稱'],
+    ['en', 'Model Settings', 'Add Model', 'Configuration name'],
+    ['jp', 'モデル設定', 'モデルを追加', '設定名'],
+    ['kr', '모델 설정', '모델 추가', '설정 이름'],
+  ] as const)('uses model terminology throughout settings in %s', (locale, menu, add, name) => {
+    useSettingsStore.setState({ locale })
+    render(<Settings />)
+
+    expect(screen.getByRole('button', { name: new RegExp(menu) })).toBeInTheDocument()
+    // The pane is titled with the rail label itself, so the two never disagree.
+    expect(screen.getByRole('heading', { level: 2, name: menu })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: new RegExp(add) }))
+
+    const dialog = screen.getByRole('dialog')
+    expect(within(dialog).getByRole('heading', { name: add })).toBeInTheDocument()
+    expect(within(dialog).getByLabelText(new RegExp(name))).toBeInTheDocument()
+  })
+
   it('keeps custom provider creation available when presets are unavailable', async () => {
     providerStoreState.presets = []
 
     render(<Settings />)
 
-    const addButton = screen.getByRole('button', { name: /Add Provider/i })
+    const addButton = screen.getByRole('button', { name: /Add Model/i })
     expect(addButton).toBeEnabled()
 
     fireEvent.click(addButton)
 
     const dialog = screen.getByRole('dialog')
-    expect(within(dialog).getByLabelText(/Name/i)).toHaveValue('Custom')
+    expect(within(dialog).getByLabelText(/Name/i)).toHaveValue('Custom API')
     expect(within(dialog).getByRole('textbox', { name: /Base URL/i })).toBeEnabled()
 
     const baseUrlInfo = within(dialog).getByRole('button', { name: 'Base URL help' })
@@ -1894,7 +2826,7 @@ describe('Settings > Providers tab', () => {
       providerStoreState.presets = [ZHIPU_REGIONAL_PRESET]
 
       render(<Settings />)
-      fireEvent.click(screen.getByRole('button', { name: /Add Provider/i }))
+      fireEvent.click(screen.getByRole('button', { name: /Add Model/i }))
 
       const dialog = screen.getByRole('dialog')
       await waitFor(() => expect(settleSettings).toBeTypeOf('function'))
@@ -1903,7 +2835,7 @@ describe('Settings > Providers tab', () => {
       const baseUrlInput = within(dialog).getByRole('textbox', { name: /Base URL/i })
       expect(baseUrlInput).toHaveValue('https://open.bigmodel.cn/api/anthropic')
       expect(within(dialog).getByRole('button', { name: /Get API Key/i })).toBeInTheDocument()
-      expect(within(dialog).getByText('Mainland China promotion')).toBeInTheDocument()
+      expect(within(dialog).getByRole('button', { name: 'Mainland China promotion' })).toBeInTheDocument()
 
       fireEvent.click(regionTrigger)
       fireEvent.click(within(dialog).getByRole('option', { name: /Global/ }))
@@ -1928,7 +2860,7 @@ describe('Settings > Providers tab', () => {
     providerStoreState.presets = [ZHIPU_REGIONAL_PRESET]
 
     render(<Settings />)
-    fireEvent.click(screen.getByRole('button', { name: /Add Provider/i }))
+    fireEvent.click(screen.getByRole('button', { name: /Add Model/i }))
 
     const dialog = screen.getByRole('dialog')
     await waitFor(() => expect(resolveSettings).toBeTypeOf('function'))
@@ -1979,7 +2911,7 @@ describe('Settings > Providers tab', () => {
 
     render(<Settings />)
 
-    fireEvent.click(screen.getByRole('button', { name: /Add Provider/i }))
+    fireEvent.click(screen.getByRole('button', { name: /Add Model/i }))
 
     const dialog = screen.getByRole('dialog')
     expect(within(dialog).queryByRole('combobox')).not.toBeInTheDocument()
@@ -1990,6 +2922,62 @@ describe('Settings > Providers tab', () => {
     // The panel is closed now; this finds the trigger, which reflects the pick.
     expect(within(dialog).getByRole('button', { name: /OpenAI Responses API \(proxy\)/i })).toBeInTheDocument()
     expect(within(dialog).getByText('Requests will be translated via the local proxy')).toBeInTheDocument()
+  })
+
+  it('uses the proxy in settings JSON and connection tests when nested tool media is unsupported', async () => {
+    providerStoreState.testConfig = vi.fn().mockResolvedValue({
+      connectivity: { success: true, latencyMs: 1 },
+      proxy: { success: true, latencyMs: 1 },
+    })
+    providerStoreState.presets = [{
+      id: 'custom',
+      name: 'Custom',
+      baseUrl: 'https://api.example.com/anthropic',
+      apiFormat: 'anthropic',
+      defaultModels: {
+        main: 'model-main',
+        haiku: '',
+        sonnet: '',
+        opus: '',
+      },
+      needsApiKey: true,
+      websiteUrl: '',
+    }]
+
+    render(<Settings />)
+    fireEvent.click(screen.getByRole('button', { name: /Add Model/i }))
+
+    const dialog = screen.getByRole('dialog')
+    const mediaSupport = within(dialog).getByRole('checkbox', { name: 'Preserve nested tool result media' })
+    expect(mediaSupport).toBeChecked()
+    fireEvent.click(mediaSupport)
+
+    const settingsTextarea = await waitFor(() => {
+      const textarea = dialog.querySelector('textarea') as HTMLTextAreaElement
+      const settings = JSON.parse(textarea.value) as {
+        env?: {
+          ANTHROPIC_API_KEY?: string
+          ANTHROPIC_AUTH_TOKEN?: string
+          ANTHROPIC_BASE_URL?: string
+        }
+      }
+      expect(settings.env?.ANTHROPIC_BASE_URL).toMatch(/\/proxy$/)
+      expect(settings.env?.ANTHROPIC_API_KEY).toBe('proxy-managed')
+      expect(settings.env?.ANTHROPIC_AUTH_TOKEN).toBeUndefined()
+      return textarea
+    })
+    expect(settingsTextarea.value).not.toContain('"ANTHROPIC_BASE_URL": "https://api.example.com/anthropic"')
+
+    fireEvent.change(within(dialog).getByPlaceholderText('sk-...'), { target: { value: 'sk-test' } })
+    fireEvent.click(within(dialog).getByRole('button', { name: /Test Connection/i }))
+
+    await waitFor(() => {
+      expect(providerStoreState.testConfig).toHaveBeenCalledWith(expect.objectContaining({
+        baseUrl: 'https://api.example.com/anthropic',
+        apiFormat: 'anthropic',
+        supportsNestedToolResultMedia: false,
+      }))
+    })
   })
 
   it('localizes the main model placeholder in the provider form', () => {
@@ -2013,7 +3001,7 @@ describe('Settings > Providers tab', () => {
 
     render(<Settings />)
 
-    fireEvent.click(screen.getByRole('button', { name: /添加服务商/i }))
+    fireEvent.click(screen.getByRole('button', { name: /添加模型/i }))
 
     const dialog = screen.getByRole('dialog')
     expect(within(dialog).getByPlaceholderText('例如： deepseek-v4-flash')).toBeInTheDocument()
@@ -2055,7 +3043,7 @@ describe('Settings > Providers tab', () => {
 
     render(<Settings />)
 
-    fireEvent.click(screen.getByRole('button', { name: /Add Provider|添加服务商/i }))
+    fireEvent.click(screen.getByRole('button', { name: /Add Model|添加模型/i }))
     const dialog = screen.getByRole('dialog')
     await waitFor(() => {
       const settingsTextarea = dialog.querySelector('textarea')
@@ -2120,7 +3108,7 @@ describe('Settings > Providers tab', () => {
 
     render(<Settings />)
 
-    fireEvent.click(screen.getByRole('button', { name: /Add Provider|添加服务商/i }))
+    fireEvent.click(screen.getByRole('button', { name: /Add Model|添加模型/i }))
     const dialog = screen.getByRole('dialog')
     const settingsTextarea = await waitFor(() => {
       const textarea = dialog.querySelector('textarea')
@@ -2209,7 +3197,7 @@ describe('Settings > Providers tab', () => {
 
     render(<Settings />)
 
-    fireEvent.click(screen.getByRole('button', { name: /Add Provider|添加服务商/i }))
+    fireEvent.click(screen.getByRole('button', { name: /Add Model|添加模型/i }))
     const dialog = screen.getByRole('dialog')
     await waitFor(() => {
       const settingsTextarea = dialog.querySelector('textarea')
@@ -2255,7 +3243,69 @@ describe('Settings > Providers tab', () => {
     })
   })
 
-  it('defaults Tool Search on and persists an explicit disable from the provider form', async () => {
+  it('omits the session default model from a new provider settings JSON', async () => {
+    MOCK_GET_SETTINGS.mockResolvedValue({
+      model: 'grok-4.7',
+      modelContext: '1m',
+      futureSetting: true,
+      env: { EXISTING_ENV: '1' },
+    })
+    providerStoreState.createProvider = vi.fn().mockResolvedValue({
+      id: 'provider-new',
+      presetId: 'custom',
+      name: 'Custom',
+      apiKey: 'sk-test',
+      baseUrl: 'https://api.example.com/anthropic',
+      apiFormat: 'anthropic',
+      models: {
+        main: 'custom-main',
+        haiku: 'custom-main',
+        sonnet: 'custom-main',
+        opus: 'custom-main',
+      },
+    })
+    providerStoreState.presets = [
+      {
+        id: 'custom',
+        name: 'Custom',
+        baseUrl: 'https://api.example.com/anthropic',
+        apiFormat: 'anthropic',
+        defaultModels: {
+          main: 'custom-main',
+          haiku: '',
+          sonnet: '',
+          opus: '',
+        },
+        needsApiKey: true,
+        websiteUrl: '',
+      },
+    ]
+
+    render(<Settings />)
+    fireEvent.click(screen.getByRole('button', { name: /Add Model/i }))
+    const dialog = screen.getByRole('dialog')
+    const settingsTextarea = await waitFor(() => {
+      const textarea = dialog.querySelector('textarea')
+      expect(textarea?.value).toContain('"EXISTING_ENV"')
+      return textarea as HTMLTextAreaElement
+    })
+    const displayed = JSON.parse(settingsTextarea.value) as Record<string, unknown>
+    expect(displayed).not.toHaveProperty('model')
+    expect(displayed).not.toHaveProperty('modelContext')
+    expect(displayed).toMatchObject({ futureSetting: true })
+
+    fireEvent.change(within(dialog).getByPlaceholderText('sk-...'), { target: { value: 'sk-test' } })
+    fireEvent.click(within(dialog).getByRole('button', { name: /Save|Add/i }))
+
+    await waitFor(() => {
+      expect(providerStoreState.createProvider).toHaveBeenCalled()
+    })
+    // A new provider is not the default yet, so its preview is not written over
+    // the settings the current default's sessions read (#1806).
+    expect(MOCK_UPDATE_SETTINGS).not.toHaveBeenCalled()
+  })
+
+  it('defaults Tool Search off and requires confirmation before persisting an explicit enable', async () => {
     MOCK_GET_SETTINGS.mockResolvedValue({ env: { EXISTING_ENV: '1' } })
     providerStoreState.createProvider = vi.fn().mockResolvedValue({
       id: 'provider-new',
@@ -2264,7 +3314,7 @@ describe('Settings > Providers tab', () => {
       apiKey: 'sk-test',
       baseUrl: 'https://api.example.com/anthropic',
       apiFormat: 'anthropic',
-      toolSearchEnabled: false,
+      toolSearchEnabled: true,
       models: {
         main: 'custom-main',
         haiku: 'custom-main',
@@ -2291,9 +3341,24 @@ describe('Settings > Providers tab', () => {
 
     render(<Settings />)
 
-    fireEvent.click(screen.getByRole('button', { name: /Add Provider/i }))
+    fireEvent.click(screen.getByRole('button', { name: /Add Model/i }))
     const dialog = screen.getByRole('dialog')
     const toolSearchCheckbox = within(dialog).getByRole('checkbox', { name: 'Enable Tool Search' })
+
+    expect(toolSearchCheckbox).not.toBeChecked()
+    await waitFor(() => {
+      expect(within(dialog).getByDisplayValue((value) => (
+        typeof value === 'string' && value.includes('"ENABLE_TOOL_SEARCH": "false"')
+      ))).toBeInTheDocument()
+    })
+
+    fireEvent.click(toolSearchCheckbox)
+    expect(toolSearchCheckbox).not.toBeChecked()
+
+    const confirmDialog = screen.getByRole('dialog', { name: 'Enable Tool Search?' })
+    expect(within(confirmDialog).getByText(/final LLM upstream or gateway explicitly supports/)).toBeInTheDocument()
+    expect(within(confirmDialog).getByText(/may return HTTP 400/)).toBeInTheDocument()
+    fireEvent.click(within(confirmDialog).getByRole('button', { name: 'Enable anyway' }))
 
     expect(toolSearchCheckbox).toBeChecked()
     await waitFor(() => {
@@ -2302,28 +3367,17 @@ describe('Settings > Providers tab', () => {
       ))).toBeInTheDocument()
     })
 
-    fireEvent.click(toolSearchCheckbox)
-    expect(toolSearchCheckbox).not.toBeChecked()
-    await waitFor(() => {
-      expect(within(dialog).getByDisplayValue((value) => (
-        typeof value === 'string' && value.includes('"ENABLE_TOOL_SEARCH": "false"')
-      ))).toBeInTheDocument()
-    })
-
     fireEvent.change(within(dialog).getByPlaceholderText('sk-...'), { target: { value: 'sk-test' } })
     fireEvent.click(within(dialog).getByRole('button', { name: /Save|Add/i }))
 
     await waitFor(() => {
       expect(providerStoreState.createProvider).toHaveBeenCalledWith(expect.objectContaining({
-        toolSearchEnabled: false,
+        toolSearchEnabled: true,
       }))
     })
-    expect(MOCK_UPDATE_SETTINGS).toHaveBeenCalledWith(expect.objectContaining({
-      env: expect.objectContaining({
-        EXISTING_ENV: '1',
-        ENABLE_TOOL_SEARCH: 'false',
-      }),
-    }))
+    // The flag is saved on the provider; the server writes ENABLE_TOOL_SEARCH
+    // when it becomes the default, not when it is added (#1806).
+    expect(MOCK_UPDATE_SETTINGS).not.toHaveBeenCalled()
   })
 
   it('defaults experimental beta headers on and persists a provider disable', async () => {
@@ -2362,9 +3416,13 @@ describe('Settings > Providers tab', () => {
 
     render(<Settings />)
 
-    fireEvent.click(screen.getByRole('button', { name: /Add Provider/i }))
+    fireEvent.click(screen.getByRole('button', { name: /Add Model/i }))
     const dialog = screen.getByRole('dialog')
     const disableBetasCheckbox = within(dialog).getByRole('checkbox', { name: 'Disable experimental beta headers' })
+    fireEvent.focus(within(dialog).getByRole('button', { name: 'Disable experimental beta headers' }))
+    expect(await screen.findByRole('tooltip')).toHaveTextContent(
+      /GPT and o-series models still receive the reasoning effort selected for the Session/i,
+    )
     const settingsTextarea = await waitFor(() => {
       const textarea = dialog.querySelector('textarea')
       expect(textarea?.value).toContain('"ANTHROPIC_MODEL"')
@@ -2388,12 +3446,8 @@ describe('Settings > Providers tab', () => {
         disableExperimentalBetas: true,
       }))
     })
-    expect(MOCK_UPDATE_SETTINGS).toHaveBeenCalledWith(expect.objectContaining({
-      env: expect.objectContaining({
-        EXISTING_ENV: '1',
-        CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS: '1',
-      }),
-    }))
+    // Saved on the provider; written to settings when it becomes the default (#1806).
+    expect(MOCK_UPDATE_SETTINGS).not.toHaveBeenCalled()
   })
 
   it('saves 1M model declarations for the main and role mappings', async () => {
@@ -2436,7 +3490,7 @@ describe('Settings > Providers tab', () => {
 
     render(<Settings />)
 
-    fireEvent.click(screen.getByRole('button', { name: /Add Provider|添加服务商/i }))
+    fireEvent.click(screen.getByRole('button', { name: /Add Model|添加模型/i }))
     const dialog = screen.getByRole('dialog')
     await waitFor(() => {
       const settingsTextarea = dialog.querySelector('textarea')
@@ -2458,6 +3512,7 @@ describe('Settings > Providers tab', () => {
       expect(providerStoreState.createProvider).toHaveBeenCalledWith(expect.objectContaining({
         model1mSupport: {
           main: true,
+          fable: false,
           haiku: false,
           sonnet: true,
           opus: false,
@@ -2467,15 +3522,90 @@ describe('Settings > Providers tab', () => {
         },
       }))
     })
-    expect(MOCK_UPDATE_SETTINGS).toHaveBeenCalledWith(expect.objectContaining({
-      env: expect.objectContaining({
-        ANTHROPIC_MODEL: 'claude-sonnet-4-6[1m]',
-        ANTHROPIC_DEFAULT_HAIKU_MODEL: 'claude-haiku-4-5',
-        ANTHROPIC_DEFAULT_SONNET_MODEL: 'claude-sonnet-4-6[1m]',
-        ANTHROPIC_DEFAULT_OPUS_MODEL: 'claude-opus-4-7',
-        CLAUDE_CODE_MODEL_CONTEXT_WINDOWS: '{"claude-sonnet-4-6":1000000}',
-      }),
-    }))
+    // The preview above shows the [1m] env the server writes once this provider
+    // is the default; adding it leaves the current default's settings alone (#1806).
+    expect(MOCK_UPDATE_SETTINGS).not.toHaveBeenCalled()
+  })
+
+  it('persists the Fable slot to its own env var with its own 1M marker', async () => {
+    providerStoreState.createProvider = vi.fn().mockResolvedValue({
+      id: 'provider-fable',
+      presetId: 'custom',
+      name: 'Custom',
+      apiKey: 'sk-test',
+      baseUrl: 'https://api.example.com/anthropic',
+      apiFormat: 'anthropic',
+      models: {
+        main: 'claude-sonnet-4-6',
+        fable: 'claude-fable-5',
+        haiku: 'claude-sonnet-4-6',
+        sonnet: 'claude-sonnet-4-6',
+        opus: 'claude-sonnet-4-6',
+      },
+      model1mSupport: {
+        main: false,
+        fable: true,
+        haiku: false,
+        sonnet: false,
+        opus: false,
+      },
+    })
+    providerStoreState.presets = [
+      {
+        id: 'custom',
+        name: 'Custom',
+        baseUrl: 'https://api.example.com/anthropic',
+        apiFormat: 'anthropic',
+        // Fable must be settable from the form, not only by hand-editing
+        // settings.json or importing a cc-switch profile.
+        defaultModels: {
+          main: 'claude-sonnet-4-6',
+          fable: 'claude-fable-5',
+          haiku: '',
+          sonnet: '',
+          opus: '',
+        },
+        needsApiKey: true,
+        websiteUrl: '',
+      },
+    ]
+
+    render(<Settings />)
+
+    fireEvent.click(screen.getByRole('button', { name: /Add Model|添加模型/i }))
+    const dialog = screen.getByRole('dialog')
+    await waitFor(() => {
+      const settingsTextarea = dialog.querySelector('textarea')
+      expect(settingsTextarea?.value).toContain('"ANTHROPIC_MODEL"')
+    })
+    fireEvent.change(within(dialog).getByPlaceholderText('sk-...'), { target: { value: 'sk-test' } })
+
+    // The slot is editable from the form rather than being carried invisibly.
+    // Queried by label because the input only takes the `combobox` role once a
+    // model list has been fetched.
+    const fableInput = within(dialog).getByLabelText(/Fable Model/i)
+    expect(fableInput).toHaveValue('claude-fable-5')
+    // Fable is the one slot that does not fall back to the main model, so it
+    // must not advertise "Same as main" the way the tier slots do.
+    expect(fableInput).toHaveAttribute('placeholder', 'Leave blank to let Claude Code choose')
+    expect(within(dialog).getByLabelText(/Haiku Model/i))
+      .toHaveAttribute('placeholder', 'Same as main')
+
+    fireEvent.click(within(dialog).getByRole('checkbox', { name: /1M support: fable/i }))
+    await waitFor(() => {
+      expect(dialog.querySelector('textarea')?.value).toContain('"ANTHROPIC_DEFAULT_FABLE_MODEL": "claude-fable-5[1m]"')
+    })
+    fireEvent.click(within(dialog).getByRole('button', { name: /Save|Add|保存|添加/i }))
+
+    await waitFor(() => {
+      expect(providerStoreState.createProvider).toHaveBeenCalledWith(expect.objectContaining({
+        models: expect.objectContaining({ fable: 'claude-fable-5' }),
+        model1mSupport: expect.objectContaining({ fable: true }),
+      }))
+    })
+    // The server writes ANTHROPIC_DEFAULT_FABLE_MODEL once this provider is the
+    // default; adding it leaves the current default's settings alone (#1806).
+    expect(MOCK_UPDATE_SETTINGS).not.toHaveBeenCalled()
   })
 
   it('hides the API key by default and reveals it from the eye button', () => {
@@ -2498,7 +3628,7 @@ describe('Settings > Providers tab', () => {
 
     render(<Settings />)
 
-    fireEvent.click(screen.getByRole('button', { name: /Add Provider/i }))
+    fireEvent.click(screen.getByRole('button', { name: /Add Model/i }))
 
     const dialog = screen.getByRole('dialog')
     const apiKeyInput = within(dialog).getByPlaceholderText('sk-...')
@@ -2536,7 +3666,7 @@ describe('Settings > Providers tab', () => {
 
     render(<Settings />)
 
-    fireEvent.click(screen.getByRole('button', { name: /Add Provider|添加服务商/i }))
+    fireEvent.click(screen.getByRole('button', { name: /Add Model|添加模型/i }))
     const dialog = screen.getByRole('dialog')
     await waitFor(() => {
       expect(dialog.querySelector('textarea')?.value).toContain('"ANTHROPIC_MODEL"')
@@ -2573,7 +3703,7 @@ describe('Settings > Providers tab', () => {
 
     render(<Settings />)
 
-    fireEvent.click(screen.getByRole('button', { name: /Add Provider|添加服务商/i }))
+    fireEvent.click(screen.getByRole('button', { name: /Add Model|添加模型/i }))
     const dialog = screen.getByRole('dialog')
     const fetchButton = within(dialog).getByRole('button', { name: /Fetch models|获取模型/i })
 
@@ -2605,7 +3735,7 @@ describe('Settings > Providers tab', () => {
       })
     })
     expect(await within(dialog).findByText(/Model list loaded \(2\)/i)).toBeInTheDocument()
-    expect(within(dialog).getAllByRole('button', { name: /from the fetched list/i })).toHaveLength(4)
+    expect(within(dialog).getAllByRole('button', { name: /from the fetched list/i })).toHaveLength(5)
 
     // The picker supplements the field; a model id that is not on the list must
     // still be typeable. Queried by role because the picker's own accessible
@@ -3034,10 +4164,10 @@ describe('Settings > About tab', () => {
     render(<Settings />)
 
     fireEvent.click(screen.getByRole('button', { name: /Advanced update proxy/i }))
-    expect(screen.getByRole('button', { name: /System proxy/i })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('radio', { name: /System proxy/i })).toHaveAttribute('aria-checked', 'true')
     expect(screen.getByText('This only affects app update checks and downloads.')).toBeInTheDocument()
 
-    fireEvent.click(screen.getByRole('button', { name: /Manual proxy/i }))
+    fireEvent.click(screen.getByRole('radio', { name: /Manual proxy/i }))
     const proxyInput = screen.getByLabelText('Proxy URL')
     const saveButton = screen.getByRole('button', { name: 'Save' })
 
@@ -3068,9 +4198,9 @@ describe('Settings > About tab', () => {
     render(<Settings />)
 
     fireEvent.click(screen.getByRole('button', { name: /Advanced update proxy/i }))
-    expect(screen.getByRole('button', { name: /Manual proxy/i })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('radio', { name: /Manual proxy/i })).toHaveAttribute('aria-checked', 'true')
 
-    fireEvent.click(screen.getByRole('button', { name: /System proxy/i }))
+    fireEvent.click(screen.getByRole('radio', { name: /System proxy/i }))
     const saveButton = screen.getByRole('button', { name: 'Save' })
 
     await act(async () => {

@@ -52,6 +52,13 @@ type State = {
   totalAPIDuration: number
   totalAPIDurationWithoutRetries: number
   totalToolDuration: number
+  // Generation-only timing: the span from the first emitted delta to the end of each API
+  // response, and the prefill wait that precedes it. See QueryEngine's per-turn accumulators.
+  totalDecodeDuration: number
+  totalTtftDuration: number
+  totalTtftCount: number
+  lastTtftDuration: number | null
+  inFlightTtftDuration: number | null
   turnHookDurationMs: number
   turnToolDurationMs: number
   turnClassifierDurationMs: number
@@ -285,6 +292,11 @@ function getInitialState(): State {
     totalAPIDuration: 0,
     totalAPIDurationWithoutRetries: 0,
     totalToolDuration: 0,
+    totalDecodeDuration: 0,
+    totalTtftDuration: 0,
+    totalTtftCount: 0,
+    lastTtftDuration: null,
+    inFlightTtftDuration: null,
     turnHookDurationMs: 0,
     turnToolDurationMs: 0,
     turnClassifierDurationMs: 0,
@@ -548,10 +560,85 @@ export function addToTotalDurationState(
   STATE.totalAPIDurationWithoutRetries += durationWithoutRetries
 }
 
+export function addToTotalGenerationDuration(
+  decodeDuration: number,
+  ttftDuration: number,
+  ttftCount?: number,
+): void {
+  STATE.totalDecodeDuration += decodeDuration
+  STATE.totalTtftDuration += ttftDuration
+  const count = ttftCount ?? (ttftDuration > 0 ? 1 : 0)
+  if (count > 0) {
+    STATE.totalTtftCount += count
+    if (count === 1) {
+      STATE.lastTtftDuration = ttftDuration
+    }
+  }
+}
+
+export function addToTotalDecodeDuration(decodeDuration: number): void {
+  STATE.totalDecodeDuration += decodeDuration
+}
+
+export function setInFlightTtftDuration(ttftDuration: number | null): void {
+  STATE.inFlightTtftDuration =
+    typeof ttftDuration === 'number' && Number.isFinite(ttftDuration) && ttftDuration >= 0
+      ? ttftDuration
+      : null
+}
+
+export function commitSessionTtft(ttftDuration: number): void {
+  if (!Number.isFinite(ttftDuration) || ttftDuration < 0) return
+  STATE.totalTtftDuration += ttftDuration
+  STATE.totalTtftCount += 1
+  STATE.lastTtftDuration = ttftDuration
+  STATE.inFlightTtftDuration = null
+}
+
+export function getTotalDecodeDuration(): number {
+  return STATE.totalDecodeDuration
+}
+
+export function getTotalTtftDuration(): number {
+  return STATE.totalTtftDuration
+}
+
+export function getTotalTtftCount(): number {
+  return STATE.totalTtftCount
+}
+
+export function getLastTtftDuration(): number | null {
+  return STATE.lastTtftDuration
+}
+
+export function getLiveTtftMetrics(): {
+  totalTtftDuration: number
+  totalTtftCount: number
+  lastTtftDuration: number | null
+} {
+  if (STATE.inFlightTtftDuration !== null) {
+    return {
+      totalTtftDuration: STATE.totalTtftDuration + STATE.inFlightTtftDuration,
+      totalTtftCount: STATE.totalTtftCount + 1,
+      lastTtftDuration: STATE.inFlightTtftDuration,
+    }
+  }
+  return {
+    totalTtftDuration: STATE.totalTtftDuration,
+    totalTtftCount: STATE.totalTtftCount,
+    lastTtftDuration: STATE.lastTtftDuration,
+  }
+}
+
 export function resetTotalDurationStateAndCost_FOR_TESTS_ONLY(): void {
   STATE.totalAPIDuration = 0
   STATE.totalAPIDurationWithoutRetries = 0
   STATE.totalCostUSD = 0
+  STATE.totalDecodeDuration = 0
+  STATE.totalTtftDuration = 0
+  STATE.totalTtftCount = 0
+  STATE.lastTtftDuration = null
+  STATE.inFlightTtftDuration = null
 }
 
 export function addToTotalCostState(
@@ -866,6 +953,11 @@ export function resetCostState(): void {
   STATE.totalAPIDuration = 0
   STATE.totalAPIDurationWithoutRetries = 0
   STATE.totalToolDuration = 0
+  STATE.totalDecodeDuration = 0
+  STATE.totalTtftDuration = 0
+  STATE.totalTtftCount = 0
+  STATE.lastTtftDuration = null
+  STATE.inFlightTtftDuration = null
   STATE.startTime = Date.now()
   STATE.totalLinesAdded = 0
   STATE.totalLinesRemoved = 0
@@ -882,6 +974,10 @@ export function setCostStateForRestore({
   totalCostUSD,
   totalAPIDuration,
   totalAPIDurationWithoutRetries,
+  totalDecodeDuration,
+  totalTtftDuration,
+  totalTtftCount = 0,
+  lastTtftDuration = null,
   totalToolDuration,
   totalLinesAdded,
   totalLinesRemoved,
@@ -891,6 +987,10 @@ export function setCostStateForRestore({
   totalCostUSD: number
   totalAPIDuration: number
   totalAPIDurationWithoutRetries: number
+  totalDecodeDuration: number
+  totalTtftDuration: number
+  totalTtftCount?: number
+  lastTtftDuration?: number | null
   totalToolDuration: number
   totalLinesAdded: number
   totalLinesRemoved: number
@@ -900,6 +1000,11 @@ export function setCostStateForRestore({
   STATE.totalCostUSD = totalCostUSD
   STATE.totalAPIDuration = totalAPIDuration
   STATE.totalAPIDurationWithoutRetries = totalAPIDurationWithoutRetries
+  STATE.totalDecodeDuration = totalDecodeDuration
+  STATE.totalTtftDuration = totalTtftDuration
+  STATE.totalTtftCount = totalTtftCount
+  STATE.lastTtftDuration = lastTtftDuration
+  STATE.inFlightTtftDuration = null
   STATE.totalToolDuration = totalToolDuration
   STATE.totalLinesAdded = totalLinesAdded
   STATE.totalLinesRemoved = totalLinesRemoved

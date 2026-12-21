@@ -1,13 +1,23 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { MessageEntry } from '../types/session'
+import type { AgentTaskNotification, UIMessage } from '../types/chat'
+import type { MessageEntry, SessionListItem } from '../types/session'
+import type { SessionHistoryPage } from '../api/sessions'
+import type { SavedProvider } from '../types/provider'
+import type { Tab } from './tabStore'
 import {
   buildMainSessionActivityModel,
   buildSessionActivityModel,
   hasVisibleSessionActivity,
 } from '../components/activity/sessionActivityModel'
 import { useSessionRuntimeStore } from './sessionRuntimeStore'
+import { useUIStore } from './uiStore'
+import { ASK_USER_QUESTION_CLARIFY_MESSAGE } from '../../../src/constants/messages'
+import { hasRunningBackgroundTasks } from '../lib/backgroundTasks'
+import { registerSideChatSession, unregisterSideChatSession } from '../lib/sideChatSessions'
 
 const {
+  refreshTeamPlanMock,
+  clearTeamPlanSessionMock,
   sendMock,
   getMemberBySessionIdMock,
   sendMessageToMemberMock,
@@ -15,25 +25,33 @@ const {
   handleTeamUpdateMock,
   handleTeamWorkbenchUpdatedMock,
   handleTeamDeletedMock,
+  clearTeamSessionStateMock,
   fetchTeamForSessionMock,
   fetchSessionTasksMock,
   clearTasksMock,
   setTasksFromTodosMock,
+  restoreTasksMock,
   markCompletedAndDismissedMock,
   resetCompletedTasksMock,
   refreshTasksMock,
   notifyDesktopMock,
+  playCompletionSoundMock,
   updateTabTitleMock,
   updateTabStatusMock,
   updateSessionTitleMock,
   updateSessionMessageCountMock,
   updateSessionPermissionModeMock,
+  clearLocallyCreatedEmptySessionMock,
   sessionStoreSnapshot,
   cliTaskStoreSnapshot,
   connectionStateHandlers,
   sendSubagentMessageMock,
   tabStoreSnapshot,
+  tabStoreListeners,
+  providerStoreSnapshot,
 } = vi.hoisted(() => ({
+  refreshTeamPlanMock: vi.fn(async () => {}),
+  clearTeamPlanSessionMock: vi.fn(),
   sendMock: vi.fn(),
   getMemberBySessionIdMock: vi.fn<(sessionId: string) => any>(() => null),
   sendMessageToMemberMock: vi.fn(async () => {}),
@@ -41,19 +59,23 @@ const {
   handleTeamUpdateMock: vi.fn(),
   handleTeamWorkbenchUpdatedMock: vi.fn(),
   handleTeamDeletedMock: vi.fn(),
+  clearTeamSessionStateMock: vi.fn(),
   fetchTeamForSessionMock: vi.fn(async () => {}),
   fetchSessionTasksMock: vi.fn(),
   clearTasksMock: vi.fn(),
   setTasksFromTodosMock: vi.fn(),
+  restoreTasksMock: vi.fn(),
   markCompletedAndDismissedMock: vi.fn(),
   resetCompletedTasksMock: vi.fn(async () => {}),
   refreshTasksMock: vi.fn(),
   notifyDesktopMock: vi.fn(),
+  playCompletionSoundMock: vi.fn(),
   updateTabTitleMock: vi.fn(),
   updateTabStatusMock: vi.fn(),
   updateSessionTitleMock: vi.fn(),
   updateSessionMessageCountMock: vi.fn(),
   updateSessionPermissionModeMock: vi.fn(),
+  clearLocallyCreatedEmptySessionMock: vi.fn(),
   sessionStoreSnapshot: {
     sessions: [] as Array<{
       id: string
@@ -72,11 +94,23 @@ const {
   },
   connectionStateHandlers: new Map<string, (state: 'connecting' | 'connected' | 'reconnecting' | 'disconnected') => void>(),
   sendSubagentMessageMock: vi.fn(async () => ({ ok: true })),
-  tabStoreSnapshot: { tabs: [] as Array<Record<string, unknown>> },
+  tabStoreSnapshot: { tabs: [] as Tab[], activeTabId: null as string | null },
+  tabStoreListeners: new Set<(state: any, previous: any) => void>(),
+  providerStoreSnapshot: { providers: [] as SavedProvider[], activeId: null as string | null, hasLoadedProviders: false },
+}))
+
+vi.mock('./teamPlanStore', () => ({ useTeamPlanStore: { getState: () => ({ refresh: refreshTeamPlanMock, clearSession: clearTeamPlanSessionMock }) } }))
+
+vi.mock('./providerStore', () => ({
+  useProviderStore: { getState: () => providerStoreSnapshot },
 }))
 
 vi.mock('../lib/desktopNotifications', () => ({
   notifyDesktop: notifyDesktopMock,
+}))
+
+vi.mock('../lib/completionSound', () => ({
+  playCompletionSound: playCompletionSoundMock,
 }))
 
 vi.mock('../api/websocket', () => ({
@@ -96,7 +130,9 @@ vi.mock('../api/websocket', () => ({
 
 vi.mock('../api/sessions', () => ({
   sessionsApi: {
-    getMessages: vi.fn(async () => ({ messages: [] })),
+    getFullHistory: vi.fn(async () => ({ messages: [] })),
+    getHistoryPage: vi.fn(async () => ({ messages: [] })),
+    getHistoryRecovery: vi.fn(async () => ({ status: 'incomplete', messages: [] })),
     getSlashCommands: vi.fn(async () => ({ commands: [] })),
   },
 }))
@@ -116,6 +152,7 @@ vi.mock('./teamStore', () => ({
       handleTeamUpdate: handleTeamUpdateMock,
       handleTeamWorkbenchUpdated: handleTeamWorkbenchUpdatedMock,
       handleTeamDeleted: handleTeamDeletedMock,
+      clearSessionState: clearTeamSessionStateMock,
       fetchTeamForSession: fetchTeamForSessionMock,
     }),
   },
@@ -125,9 +162,14 @@ vi.mock('./tabStore', () => ({
   useTabStore: {
     getState: () => ({
       tabs: tabStoreSnapshot.tabs,
+      activeTabId: tabStoreSnapshot.activeTabId,
       updateTabStatus: updateTabStatusMock,
       updateTabTitle: updateTabTitleMock,
     }),
+    subscribe: (listener: (state: any, previous: any) => void) => {
+      tabStoreListeners.add(listener)
+      return () => tabStoreListeners.delete(listener)
+    },
   },
 }))
 
@@ -138,6 +180,7 @@ vi.mock('./sessionStore', () => ({
       updateSessionTitle: updateSessionTitleMock,
       updateSessionMessageCount: updateSessionMessageCountMock,
       updateSessionPermissionMode: updateSessionPermissionModeMock,
+      clearLocallyCreatedEmptySession: clearLocallyCreatedEmptySessionMock,
     }),
   },
 }))
@@ -148,8 +191,11 @@ vi.mock('./cliTaskStore', () => ({
       fetchSessionTasks: fetchSessionTasksMock,
       tasks: cliTaskStoreSnapshot.tasks,
       sessionId: cliTaskStoreSnapshot.sessionId,
+      completedAndDismissed: false,
+      dismissedCompletionKey: null,
       clearTasks: clearTasksMock,
       setTasksFromTodos: setTasksFromTodosMock,
+      restoreTasks: restoreTasksMock,
       markCompletedAndDismissed: markCompletedAndDismissedMock,
       resetCompletedTasks: resetCompletedTasksMock,
       refreshTasks: refreshTasksMock,
@@ -158,11 +204,16 @@ vi.mock('./cliTaskStore', () => ({
 }))
 
 import { sessionsApi } from '../api/sessions'
+import { ApiResponseParseError } from '../api/client'
+import { t } from '../i18n'
 import type { ServerMessage } from '../types/chat'
 import { useSettingsStore } from './settingsStore'
 import { runsForOwner, runsForSession, useWorkflowStore } from './workflowStore'
 import {
   mapHistoryMessagesToUiMessages,
+  appendReplayedUserMessage,
+  mergeBackgroundAgentTaskRecords,
+  mergeReconstructedRunActivity,
   registerAgentRunSession,
   reconstructAgentNotifications,
   reconstructRunActivityFromTranscript,
@@ -180,6 +231,7 @@ function makeSession(overrides: Partial<PerSessionState> = {}): PerSessionState 
     chatState: 'streaming',
     connectionState: 'connected',
     historyStatus: 'idle',
+    historyHydrated: false,
     historyError: null,
     streamingText: '',
     streamingToolInput: '',
@@ -224,6 +276,21 @@ describe('stripGeneratedImageMetadataLines', () => {
 })
 
 describe('Agent Teams workbench invalidation', () => {
+  it('refreshes durable plans on reconnect and only accepts matching-session invalidation', () => {
+    refreshTeamPlanMock.mockClear()
+    useChatStore.getState().handleServerMessage('lead', { type: 'connected', sessionId: 'lead' })
+    useChatStore.getState().handleServerMessage('lead', {
+      type: 'team_plan_updated', sessionId: 'other', teamName: 'team', planId: 'plan', incarnationId: 'incarnation', revision: 2, state: 'review_pending',
+    })
+    expect(refreshTeamPlanMock).toHaveBeenCalledTimes(1)
+    expect(refreshTeamPlanMock).toHaveBeenCalledWith('lead', { force: true })
+    useChatStore.getState().handleServerMessage('lead', {
+      type: 'team_plan_updated', sessionId: 'lead', teamName: 'team', planId: 'plan', incarnationId: 'incarnation', revision: 3, state: 'review_pending',
+    })
+    expect(refreshTeamPlanMock).toHaveBeenCalledTimes(2)
+    expect(refreshTeamPlanMock).toHaveBeenLastCalledWith('lead', { force: true })
+  })
+
   it('binds team creation to the lead session before workbench hydration', () => {
     handleTeamCreatedMock.mockReset()
 
@@ -274,6 +341,29 @@ describe('Agent Teams workbench invalidation', () => {
     )
     expect(fetchTeamForSessionMock).toHaveBeenCalledWith('lead-session', { force: true })
   })
+
+  it('reconciles durable team plans on team_deleted and clears team session state on session_cleared', () => {
+    handleTeamDeletedMock.mockReset()
+    refreshTeamPlanMock.mockClear()
+    clearTeamPlanSessionMock.mockClear()
+    clearTeamSessionStateMock.mockClear()
+
+    useChatStore.getState().handleServerMessage('socket-session', {
+      type: 'team_deleted',
+      teamName: 'visual-team',
+      leadSessionId: 'lead-session',
+    })
+    expect(handleTeamDeletedMock).toHaveBeenCalledWith('visual-team', 'lead-session', undefined)
+    expect(refreshTeamPlanMock).toHaveBeenCalledWith('lead-session', { force: true })
+
+    useChatStore.getState().handleServerMessage('lead-session', {
+      type: 'system_notification',
+      subtype: 'session_cleared',
+      message: 'Conversation cleared',
+    })
+    expect(clearTeamPlanSessionMock).toHaveBeenCalledWith('lead-session')
+    expect(clearTeamSessionStateMock).toHaveBeenCalledWith('lead-session', { closeCompanionTabs: true })
+  })
 })
 
 describe('chatStore tool settlement', () => {
@@ -281,6 +371,7 @@ describe('chatStore tool settlement', () => {
     sendMock.mockReset()
     updateTabStatusMock.mockReset()
     notifyDesktopMock.mockReset()
+    playCompletionSoundMock.mockReset()
     localStorage.clear()
     useSettingsStore.setState({ locale: 'en' })
     useChatStore.setState({
@@ -346,6 +437,132 @@ describe('chatStore tool settlement', () => {
       status: 'stopped',
     })
     expect(session.chatState).toBe('idle')
+  })
+})
+
+describe('chatStore user message budget', () => {
+  beforeEach(() => {
+    sendMock.mockReset()
+    useSettingsStore.setState({ locale: 'en' })
+    useChatStore.setState({
+      ...initialState,
+      sessions: { [TEST_SESSION_ID]: makeSession({ chatState: 'idle' }) },
+    })
+  })
+
+  const pastedScreenshot = (name: string) => ({
+    type: 'image' as const,
+    name,
+    mimeType: 'image/png',
+    data: `data:image/png;base64,${'A'.repeat(9 * 1024 * 1024)}`,
+  })
+
+  it.each(['idle', 'thinking'] as const)('retains a queued image after editing makes its frame oversized while %s', (chatState) => {
+    const attachments = [{ type: 'image' as const, name: 'shot.png', data: `data:image/png;base64,${'A'.repeat(16 * 1024 * 1024 - 512)}` }]
+    const id = useChatStore.getState().queueUserMessage(TEST_SESSION_ID, { content: 'a', displayContent: 'a', attachments })
+    useChatStore.getState().updateQueuedUserMessage(TEST_SESSION_ID, id, 'new prompt '.repeat(256))
+    useChatStore.setState((state) => ({ sessions: { ...state.sessions, [TEST_SESSION_ID]: { ...state.sessions[TEST_SESSION_ID]!, chatState } } }))
+
+    useChatStore.getState().sendQueuedUserMessage(TEST_SESSION_ID, id)
+
+    expect(sendMock.mock.calls.length).toBe(0)
+    const session = useChatStore.getState().sessions[TEST_SESSION_ID]!
+    expect(session.queuedUserMessages).toHaveLength(1)
+    expect(session.queuedUserMessages![0]!.attachments?.[0]?.data?.length).toBe(attachments[0]!.data.length)
+    expect(session.chatState).toBe(chatState)
+    expect(session.messages).toEqual([expect.objectContaining({ code: 'MESSAGE_TOO_LARGE' })])
+  })
+
+  it('refuses a frame over the server budget with a visible error instead of losing the turn', () => {
+    // Two 4K screenshots pasted as bitmaps are ~13 MB of base64 each. The
+    // server closes the socket (1009) for a frame over 16 MiB and the client
+    // only reconnected, so the message disappeared without a trace.
+    const sent = useChatStore.getState().sendMessage(
+      TEST_SESSION_ID,
+      'what is wrong here',
+      [pastedScreenshot('one.png'), pastedScreenshot('two.png')],
+    )
+
+    expect(sent).toBe(false)
+    expect(sendMock).not.toHaveBeenCalled()
+    const session = useChatStore.getState().sessions[TEST_SESSION_ID]!
+    expect(session.chatState).toBe('idle')
+    expect(session.messages).toEqual([
+      expect.objectContaining({ type: 'error', code: 'MESSAGE_TOO_LARGE' }),
+    ])
+    expect((session.messages[0] as { message: string }).message).toContain('over the 16 MB limit')
+  })
+
+  it('sends a frame under the budget unchanged', () => {
+    const attachments = [{ type: 'image' as const, name: 'small.png', mimeType: 'image/png', data: 'data:image/png;base64,QUJD' }]
+    const sent = useChatStore.getState().sendMessage(TEST_SESSION_ID, 'what is this', attachments)
+
+    expect(sent).toBe(true)
+    expect(sendMock).toHaveBeenCalledWith(TEST_SESSION_ID, { type: 'user_message', content: 'what is this', attachments })
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.messages).toEqual([
+      expect.objectContaining({ type: 'user_text', content: 'what is this', awaitingReplay: true }),
+    ])
+  })
+})
+
+describe('chatStore prompt suggestions', () => {
+  beforeEach(() => {
+    sendMock.mockReset()
+    useSettingsStore.setState({ locale: 'en' })
+    useChatStore.setState({
+      ...initialState,
+      sessions: { [TEST_SESSION_ID]: makeSession({ chatState: 'idle' }) },
+    })
+  })
+
+  const suggestionOf = () => useChatStore.getState().sessions[TEST_SESSION_ID]?.promptSuggestion ?? null
+
+  it('keeps the suggestion for an idle composer until the user sends', () => {
+    const store = useChatStore.getState()
+    store.handleServerMessage(TEST_SESSION_ID, { type: 'prompt_suggestion', suggestion: 'run the tests' })
+    expect(suggestionOf()).toBe('run the tests')
+
+    // Idle housekeeping does not retire it.
+    store.handleServerMessage(TEST_SESSION_ID, { type: 'status', state: 'idle' })
+    expect(suggestionOf()).toBe('run the tests')
+
+    store.sendMessage(TEST_SESSION_ID, 'something else')
+    expect(suggestionOf()).toBeNull()
+  })
+
+  it('drops the suggestion when the next turn starts without a send from this composer', () => {
+    const store = useChatStore.getState()
+    store.handleServerMessage(TEST_SESSION_ID, { type: 'prompt_suggestion', suggestion: 'commit this' })
+    store.handleServerMessage(TEST_SESSION_ID, { type: 'status', state: 'thinking', verb: 'Thinking' })
+    expect(suggestionOf()).toBeNull()
+
+    // A late prediction for a turn that is already running is ignored.
+    store.handleServerMessage(TEST_SESSION_ID, { type: 'prompt_suggestion', suggestion: 'stale' })
+    expect(suggestionOf()).toBeNull()
+  })
+
+  it('drops the suggestion as soon as another client sends into the session', () => {
+    const store = useChatStore.getState()
+    store.handleServerMessage(TEST_SESSION_ID, { type: 'prompt_suggestion', suggestion: 'run the tests' })
+    // Only the sending socket gets `status: thinking`; this window sees the replay.
+    store.handleServerMessage(TEST_SESSION_ID, { type: 'user_message_replay', content: 'from my phone' })
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.chatState).toBe('idle')
+    expect(suggestionOf()).toBeNull()
+  })
+
+  it('clears on dismiss, stop, and clear', () => {
+    const store = useChatStore.getState()
+    store.handleServerMessage(TEST_SESSION_ID, { type: 'prompt_suggestion', suggestion: 'push it' })
+    store.dismissPromptSuggestion(TEST_SESSION_ID)
+    expect(suggestionOf()).toBeNull()
+
+    store.handleServerMessage(TEST_SESSION_ID, { type: 'prompt_suggestion', suggestion: 'push it' })
+    store.stopGeneration(TEST_SESSION_ID)
+    expect(suggestionOf()).toBeNull()
+
+    store.handleServerMessage(TEST_SESSION_ID, { type: 'prompt_suggestion', suggestion: 'push it' })
+    store.clearMessages(TEST_SESSION_ID)
+    expect(suggestionOf()).toBeNull()
   })
 })
 
@@ -459,7 +676,39 @@ describe('chatStore background agent activity interleaving', () => {
 })
 
 describe('chatStore history mapping', () => {
+  it('never replaces temporary side-chat messages with empty durable history', async () => {
+    const id = 'side-history-test'
+    registerSideChatSession(id, 'parent-history-test')
+    const messages: UIMessage[] = [{ id: 'side-answer', type: 'assistant_text', content: 'Retain this answer', timestamp: 1 }]
+    useChatStore.setState({ sessions: { [id]: { ...useChatStore.getState().getSession(id), messages } } })
+    await useChatStore.getState().loadHistory(id)
+    await useChatStore.getState().reloadHistory(id)
+    expect(sessionsApi.getFullHistory).not.toHaveBeenCalled()
+    expect(useChatStore.getState().sessions[id]?.messages).toEqual(messages)
+    expect(useChatStore.getState().sessions[id]?.historyStatus).toBe('ready')
+    unregisterSideChatSession(id)
+  })
+  it('loads side-chat skills without loading durable history and isolates permission acknowledgements', async () => {
+    const id = 'side-skills-test'
+    registerSideChatSession(id, 'main-skills-test')
+    const commands = [{ name: 'fixture-skill', description: 'A skill in this project' }]
+    vi.mocked(sessionsApi.getSlashCommands).mockResolvedValueOnce({ commands })
+    useChatStore.getState().connectToSession(id, { prewarm: false, applyRuntimeSelection: false })
+    await Promise.resolve()
+    expect(sessionsApi.getSlashCommands).toHaveBeenCalledWith(id)
+    expect(sessionsApi.getFullHistory).not.toHaveBeenCalled()
+    expect(useChatStore.getState().sessions[id]?.slashCommands).toEqual(commands)
+    useChatStore.getState().handleServerMessage(id, { type: 'permission_mode_changed', mode: 'plan' })
+    expect(useChatStore.getState().sessions[id]?.permissionMode).toBe('plan')
+    expect(useChatStore.getState().sessions['main-skills-test']).toBeUndefined()
+    useChatStore.getState().disconnectSession(id)
+    unregisterSideChatSession(id)
+  })
   beforeEach(() => {
+    providerStoreSnapshot.providers = []
+    providerStoreSnapshot.activeId = null
+    providerStoreSnapshot.hasLoadedProviders = false
+    useSettingsStore.setState({ currentModel: null, activeProviderName: null, effortLevel: 'max' })
     sendMock.mockReset()
     getMemberBySessionIdMock.mockReset()
     getMemberBySessionIdMock.mockReturnValue(null)
@@ -467,17 +716,20 @@ describe('chatStore history mapping', () => {
     fetchSessionTasksMock.mockReset()
     clearTasksMock.mockReset()
     setTasksFromTodosMock.mockReset()
+    restoreTasksMock.mockReset()
     markCompletedAndDismissedMock.mockReset()
     resetCompletedTasksMock.mockReset()
     refreshTasksMock.mockReset()
     notifyDesktopMock.mockReset()
+    playCompletionSoundMock.mockReset()
     updateTabTitleMock.mockReset()
     updateTabStatusMock.mockReset()
     updateSessionTitleMock.mockReset()
     updateSessionMessageCountMock.mockReset()
+    updateSessionPermissionModeMock.mockReset()
     connectionStateHandlers.clear()
-    vi.mocked(sessionsApi.getMessages).mockReset()
-    vi.mocked(sessionsApi.getMessages).mockResolvedValue({ messages: [] })
+    vi.mocked(sessionsApi.getFullHistory).mockReset()
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValue({ messages: [] })
     vi.mocked(sessionsApi.getSlashCommands).mockReset()
     vi.mocked(sessionsApi.getSlashCommands).mockResolvedValue({ commands: [] })
     sessionStoreSnapshot.sessions = []
@@ -492,6 +744,114 @@ describe('chatStore history mapping', () => {
       sessions: {},
     })
   })
+
+  it.each(['before', 'during', 'after'] as const)(
+    'restores an existing transcript when runtime selection fails %s history loading',
+    async (errorTiming) => {
+      let resolveHistory!: (value: { messages: MessageEntry[] }) => void
+      vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(new Promise((resolve) => {
+        resolveHistory = resolve
+      }))
+      useChatStore.setState({
+        sessions: {
+          [TEST_SESSION_ID]: makeSession({ chatState: 'idle' }),
+        },
+      })
+      const runtimeError: ServerMessage = {
+        type: 'error',
+        message: 'Runtime effort selection is invalid.',
+        code: 'RUNTIME_CONFIG_INVALID',
+      }
+      if (errorTiming === 'before') {
+        useChatStore.getState().handleServerMessage(TEST_SESSION_ID, runtimeError)
+      }
+      const historyLoad = useChatStore.getState().loadHistory(TEST_SESSION_ID)
+      if (errorTiming === 'during') {
+        useChatStore.getState().handleServerMessage(TEST_SESSION_ID, runtimeError)
+      }
+      resolveHistory({
+        messages: [
+          {
+            id: 'old-user',
+            type: 'user',
+            timestamp: '2026-07-01T00:00:00.000Z',
+            content: [{ type: 'text', text: 'Previously saved question' }],
+          },
+          {
+            id: 'old-assistant',
+            type: 'assistant',
+            timestamp: '2026-07-01T00:00:01.000Z',
+            content: [{ type: 'text', text: 'Previously saved answer' }],
+          },
+        ],
+      })
+      await historyLoad
+      if (errorTiming === 'after') {
+        useChatStore.getState().handleServerMessage(TEST_SESSION_ID, runtimeError)
+      }
+
+      const session = useChatStore.getState().sessions[TEST_SESSION_ID]
+      expect(session?.messages).toEqual([
+        expect.objectContaining({ type: 'user_text', content: 'Previously saved question' }),
+        expect.objectContaining({ type: 'assistant_text', content: 'Previously saved answer' }),
+        expect.objectContaining({ type: 'error', code: 'RUNTIME_CONFIG_INVALID' }),
+      ])
+      expect(session?.historyStatus).toBe('ready')
+    },
+  )
+
+  it.each(['streaming', 'permission_pending'] as const)(
+    'keeps the active %s turn intact when runtime selection is rejected',
+    (chatState) => {
+      const elapsedTimer = setInterval(() => {}, 1_000)
+      try {
+        useChatStore.setState({
+          sessions: {
+            [TEST_SESSION_ID]: makeSession({
+              chatState: 'streaming',
+              streamingText: 'Unfinished reply',
+              activeThinkingId: 'thinking-current',
+              elapsedTimer,
+              historyMutationEpoch: 3,
+            }),
+          },
+        })
+        if (chatState === 'permission_pending') {
+          useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+            type: 'permission_request',
+            requestId: 'permission-current',
+            toolName: 'Read',
+            toolUseId: 'tool-current',
+            input: { file_path: '/fixture/outside.txt' },
+          })
+        }
+        const before = useChatStore.getState().sessions[TEST_SESSION_ID]!
+        updateTabStatusMock.mockClear()
+
+        useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+          type: 'error',
+          message: 'Runtime effort selection is invalid.',
+          code: 'RUNTIME_CONFIG_INVALID',
+        })
+
+        const after = useChatStore.getState().sessions[TEST_SESSION_ID]!
+        expect(after.chatState).toBe(chatState)
+        expect(after.streamingText).toBe(before.streamingText)
+        expect(after.activeThinkingId).toBe(before.activeThinkingId)
+        expect(after.pendingPermission).toEqual(before.pendingPermission)
+        expect(after.pendingPermissions).toEqual(before.pendingPermissions)
+        expect(after.elapsedTimer).toBe(elapsedTimer)
+        expect(after.historyMutationEpoch).toBe(before.historyMutationEpoch)
+        expect(after.messages).toEqual([
+          ...before.messages,
+          expect.objectContaining({ type: 'error', code: 'RUNTIME_CONFIG_INVALID' }),
+        ])
+        expect(updateTabStatusMock).not.toHaveBeenCalledWith(TEST_SESSION_ID, 'error')
+      } finally {
+        clearInterval(elapsedTimer)
+      }
+    },
+  )
 
   it('does not prewarm an existing transcript when opening it for history review', () => {
     sessionStoreSnapshot.sessions = [{
@@ -525,6 +885,35 @@ describe('chatStore history mapping', () => {
     useChatStore.getState().connectToSession(TEST_SESSION_ID)
 
     expect(sendMock).toHaveBeenCalledWith(TEST_SESSION_ID, { type: 'prewarm_session' })
+  })
+
+  it('restores a provider error as an error rather than an assistant reply', () => {
+    const messages = [
+      { id: 'quota-error', type: 'assistant', timestamp: '2026-04-06T00:00:00.000Z', isApiErrorMessage: true, error: 'billing_error', content: [{ type: 'text', text: 'API Error: Go usage limit exceeded' }] },
+      { id: 'reply', type: 'assistant', timestamp: '2026-04-06T00:00:01.000Z', content: [{ type: 'text', text: 'A normal answer mentioning API Error.' }] },
+    ] as MessageEntry[]
+    expect(mapHistoryMessagesToUiMessages(messages)).toMatchObject([
+      { type: 'error', code: 'billing_error', message: 'API Error: Go usage limit exceeded' },
+      { type: 'assistant_text', content: 'A normal answer mentioning API Error.' },
+    ])
+  })
+
+  it('coalesces an error arriving during cold history without merging an older identical error', async () => {
+    let resolveHistory!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(new Promise(resolve => { resolveHistory = resolve }))
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({ messages: [], chatState: 'thinking' }) } })
+    const loading = useChatStore.getState().loadHistory(TEST_SESSION_ID)
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'error', code: 'billing_error', message: 'Go usage limit exceeded', transcriptMessageId: 'current-error',
+    })
+    resolveHistory({ messages: ['older-error', 'current-error'].map(id => ({
+      id, type: 'assistant', timestamp: '2026-04-06T00:00:00.000Z', isApiErrorMessage: true, error: 'billing_error',
+      content: [{ type: 'text', text: 'Go usage limit exceeded' }],
+    })) })
+    await loading
+    const errors = useChatStore.getState().sessions[TEST_SESSION_ID]?.messages.filter(message => message.type === 'error') ?? []
+    expect(errors).toHaveLength(2)
+    expect(errors.map(message => message.transcriptMessageId).sort()).toEqual(['current-error', 'older-error'])
   })
 
   it('preserves thinking blocks when restoring transcript history', () => {
@@ -562,6 +951,38 @@ describe('chatStore history mapping', () => {
     ])
     expect(mapped[2]).toMatchObject({ parentToolUseId: 'agent-1' })
     expect(mapped[3]).toMatchObject({ parentToolUseId: 'agent-1' })
+  })
+
+  it('keeps collaboration source metadata on user messages from history', () => {
+    const messages: MessageEntry[] = [
+      {
+        id: 'collab-1',
+        type: 'user',
+        timestamp: '2026-04-06T00:00:00.000Z',
+        content: '只读发现：#1335 未复现',
+        collaboration: { sourceSessionId: 'root-1', messageId: 'm-1' },
+      },
+    ]
+
+    const mapped = mapHistoryMessagesToUiMessages(messages)
+
+    expect(mapped).toHaveLength(1)
+    expect(mapped[0]).toMatchObject({
+      type: 'user_text',
+      content: '只读发现：#1335 未复现',
+      collaboration: { sourceSessionId: 'root-1', messageId: 'm-1' },
+    })
+  })
+
+  it('keeps collaboration source metadata on live replayed user messages', () => {
+    const mapped = appendReplayedUserMessage([], '发现两条线索', 1000, undefined, { sourceSessionId: 'root-1', messageId: 'm-2' })
+
+    expect(mapped).toHaveLength(1)
+    expect(mapped[0]).toMatchObject({
+      type: 'user_text',
+      content: '发现两条线索',
+      collaboration: { sourceSessionId: 'root-1', messageId: 'm-2' },
+    })
   })
 
   it('collapses replayed and blank thinking blocks from history mapping', () => {
@@ -683,6 +1104,24 @@ describe('chatStore history mapping', () => {
       toolUseId: 'ask-1',
       content: {
         answers: { 'Pick one?': 'A' },
+      },
+    })
+
+    const automaticallyAnswered = mapHistoryMessagesToUiMessages([
+      messages[0]!,
+      {
+        ...messages[1]!,
+        toolUseResult: {
+          ...messages[1]!.toolUseResult as Record<string, unknown>,
+          selectionSource: 'automatic',
+        },
+      },
+    ])
+    expect(automaticallyAnswered[1]).toMatchObject({
+      type: 'tool_result',
+      content: {
+        answers: { 'Pick one?': 'A' },
+        selectionSource: 'automatic',
       },
     })
   })
@@ -1272,7 +1711,7 @@ describe('chatStore history mapping', () => {
   })
 
   it('restores completed /goal state from transcript history after app restart', async () => {
-    vi.mocked(sessionsApi.getMessages).mockResolvedValueOnce({
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({
       messages: [
         {
           id: 'goal-command',
@@ -1330,7 +1769,7 @@ describe('chatStore history mapping', () => {
   })
 
   it('restores token usage from transcript history after reopening a session', async () => {
-    vi.mocked(sessionsApi.getMessages).mockResolvedValueOnce({
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({
       messages: [
         {
           id: 'user-1',
@@ -1373,7 +1812,7 @@ describe('chatStore history mapping', () => {
   })
 
   it('uses transcript terminal events to repair stale live goal and background task state', async () => {
-    vi.mocked(sessionsApi.getMessages).mockResolvedValueOnce({
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({
       messages: [
         {
           id: 'goal-command',
@@ -1408,6 +1847,7 @@ describe('chatStore history mapping', () => {
     useChatStore.setState({
       sessions: {
         [TEST_SESSION_ID]: makeSession({
+          historyHydrated: true,
           messages: [{ id: 'visible-message', type: 'assistant_text', content: 'already rendered', timestamp: 1 }],
           activeGoal: {
             action: 'created',
@@ -1458,7 +1898,7 @@ describe('chatStore history mapping', () => {
   })
 
   it('restores only root-run background activity from joined session history', async () => {
-    vi.mocked(sessionsApi.getMessages).mockResolvedValueOnce({
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({
       messages: [
         {
           id: 'root-shell-use',
@@ -1547,8 +1987,92 @@ describe('chatStore history mapping', () => {
       .toBeUndefined()
   })
 
+  it.each(['Bash:0', 'root-shell-task'])(
+    'restores a stopped shell on cold load with terminal toolUseId %s',
+    async (toolUseId) => {
+      vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({
+        messages: [
+          {
+            id: 'root-shell-use',
+            type: 'assistant',
+            timestamp: '2026-04-06T00:00:00.000Z',
+            content: [{
+              type: 'tool_use',
+              id: 'Bash:0',
+              name: 'Bash',
+              input: { command: 'bun test', run_in_background: true },
+            }],
+          },
+          {
+            id: 'root-shell-result',
+            type: 'tool_result',
+            timestamp: '2026-04-06T00:00:01.000Z',
+            content: [{
+              type: 'tool_result',
+              tool_use_id: 'Bash:0',
+              content: 'Command running in background with ID: root-shell-task',
+            }],
+          },
+        ],
+        taskNotifications: [
+          {
+            taskId: 'root-shell-task',
+            toolUseId,
+            status: 'stopped',
+            summary: 'Background task stopped',
+            timestamp: '2026-04-06T00:00:02.000Z',
+          },
+          {
+            taskId: 'root-shell-task',
+            toolUseId: 'unrelated-shell-tool',
+            status: 'failed',
+            summary: 'A task ID match must not override an unrelated real tool anchor',
+            timestamp: '2026-04-06T00:00:03.000Z',
+          },
+          {
+            taskId: 'root-shell-task',
+            toolUseId: 'root-shell-task',
+            ownerAgentId: 'child-agent',
+            status: 'failed',
+            summary: 'An owned child notification must not replace the root outcome',
+            timestamp: '2026-04-06T00:00:03.000Z',
+          },
+          {
+            taskId: 'unjoined-child-task',
+            toolUseId: 'unjoined-child-task',
+            status: 'stopped',
+            summary: 'An unowned task with no root transcript anchor must stay excluded',
+          },
+        ],
+      })
+      useChatStore.setState({
+        sessions: {
+          [TEST_SESSION_ID]: makeSession({ messages: [] }),
+        },
+      })
+
+      await useChatStore.getState().loadHistory(TEST_SESSION_ID)
+
+      const session = useChatStore.getState().sessions[TEST_SESSION_ID]
+      expect(session?.backgroundAgentTasks?.['root-shell-task']).toMatchObject({
+        taskId: 'root-shell-task',
+        toolUseId: 'Bash:0',
+        status: 'stopped',
+        summary: 'Background task stopped',
+      })
+      expect(session?.agentTaskNotifications?.['Bash:0']).toMatchObject({
+        taskId: 'root-shell-task',
+        toolUseId: 'Bash:0',
+        status: 'stopped',
+      })
+      expect(session?.agentTaskNotifications?.['root-shell-task']).toBeUndefined()
+      expect(session?.agentTaskNotifications?.['unrelated-shell-tool']).toBeUndefined()
+      expect(session?.backgroundAgentTasks?.['unjoined-child-task']).toBeUndefined()
+    },
+  )
+
   it('does not assign an unjoined child notification to the root run', async () => {
-    vi.mocked(sessionsApi.getMessages).mockResolvedValueOnce({
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({
       messages: [{
         id: 'root-agent-use',
         type: 'assistant',
@@ -1581,7 +2105,7 @@ describe('chatStore history mapping', () => {
   })
 
   it('uses persisted owner identity when root and child reuse the same tool id', async () => {
-    vi.mocked(sessionsApi.getMessages).mockResolvedValueOnce({
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({
       messages: [
         {
           id: 'root-shell-use',
@@ -1642,7 +2166,7 @@ describe('chatStore history mapping', () => {
   })
 
   function mockRestoredSubagentActivity() {
-    vi.mocked(sessionsApi.getMessages).mockResolvedValueOnce({
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({
       messages: [
         {
           id: 'restored-child-use',
@@ -1678,6 +2202,7 @@ describe('chatStore history mapping', () => {
     useChatStore.setState({
       sessions: {
         [TEST_SESSION_ID]: makeSession({
+          historyHydrated: true,
           messages: [
             {
               id: 'live-agent',
@@ -1769,8 +2294,1414 @@ describe('chatStore history mapping', () => {
       message.type === 'tool_result' && message.parentToolUseId === 'agent-parent')).toHaveLength(1)
   })
 
+  it('keeps restored history when live output arrives during the initial history load', async () => {
+    let resolveHistory!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(new Promise((resolve) => {
+      resolveHistory = resolve
+    }))
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({ messages: [], chatState: 'streaming' }),
+      },
+    })
+
+    const historyLoad = useChatStore.getState().loadHistory(TEST_SESSION_ID)
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledWith(TEST_SESSION_ID, expect.objectContaining({ signal: expect.any(AbortSignal) }))
+    })
+
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'thinking',
+      text: 'live progress while old messages are loading',
+      complete: true,
+    })
+    resolveHistory({
+      messages: [
+        {
+          id: 'restored-user',
+          type: 'user',
+          timestamp: '2026-08-31T00:00:00.000Z',
+          content: 'old prompt',
+        },
+        {
+          id: 'restored-assistant',
+          type: 'assistant',
+          timestamp: '2026-08-31T00:00:01.000Z',
+          content: [{ type: 'text', text: 'old answer' }],
+        },
+      ],
+    })
+    await historyLoad
+
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.messages).toMatchObject([
+      { type: 'user_text', content: 'old prompt' },
+      { type: 'assistant_text', content: 'old answer' },
+      { type: 'thinking', content: 'live progress while old messages are loading' },
+    ])
+    const timer = useChatStore.getState().sessions[TEST_SESSION_ID]?.elapsedTimer
+    if (timer) clearInterval(timer)
+  })
+
+  it.each([
+    ['stream retry', 'thinking'],
+    ['stream retry', 'none'],
+    ['stream retry', 'merged tool'],
+    ['stream retry', 'ambiguous tool'],
+    ['running snapshot', 'thinking'],
+    ['running snapshot', 'none'],
+    ['running snapshot', 'merged tool'],
+    ['running snapshot', 'ambiguous tool'],
+  ] as const)(
+    'preserves cold history through a %s when attempt output is %s',
+    async (reset, attemptOutput) => {
+      const sessionId = `cold-attempt-${reset}-${attemptOutput}`
+      let resolveHistory!: (value: { messages: MessageEntry[] }) => void
+      vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(new Promise((resolve) => {
+        resolveHistory = resolve
+      }))
+      useChatStore.getState().connectToSession(sessionId, { minimalBootstrap: true })
+      try {
+        const historyLoad = useChatStore.getState().loadHistory(sessionId)
+        useChatStore.getState().handleServerMessage(sessionId, {
+          type: 'status',
+          state: 'thinking',
+          attemptStart: true,
+        })
+        if (attemptOutput === 'thinking') {
+          useChatStore.getState().handleServerMessage(sessionId, {
+            type: 'thinking',
+            text: 'discard this failed attempt',
+            complete: true,
+          })
+        } else if (attemptOutput !== 'none') {
+          useChatStore.getState().handleServerMessage(sessionId, {
+            type: 'content_start',
+            blockType: 'tool_use',
+            toolUseId: 'attempt-tool',
+            toolName: 'Read',
+          })
+        }
+        const liveToolId = useChatStore.getState().getSession(sessionId).messages[0]?.id
+        const durableTools: MessageEntry[] = Array.from({
+          length: attemptOutput === 'merged tool' ? 1 : attemptOutput === 'ambiguous tool' ? 2 : 0,
+        }, (_, index) => ({
+          id: `restored-tool-${index}`,
+          type: 'assistant',
+          timestamp: '2026-08-31T00:00:02.000Z',
+          content: [{ type: 'tool_use', id: 'attempt-tool', name: 'Read', input: {} }],
+        }))
+        resolveHistory({ messages: [
+          {
+            id: 'restored-user',
+            type: 'user',
+            timestamp: '2026-08-31T00:00:00.000Z',
+            content: 'old prompt',
+          },
+          {
+            id: 'restored-assistant',
+            type: 'assistant',
+            timestamp: '2026-08-31T00:00:01.000Z',
+            content: [{ type: 'text', text: 'old answer' }],
+          },
+          ...durableTools,
+        ] })
+        await historyLoad
+        const hydratedMessages = useChatStore.getState().getSession(sessionId).messages
+        expect(hydratedMessages).toEqual(
+          expect.arrayContaining([expect.objectContaining({ content: 'old answer' })]),
+        )
+        if (attemptOutput === 'merged tool') {
+          const tools = hydratedMessages.filter((message) => message.type === 'tool_use')
+          expect(tools).toHaveLength(1)
+          expect(tools[0]?.id).not.toBe(liveToolId)
+        }
+        if (attemptOutput === 'none') {
+          useChatStore.getState().handleServerMessage(sessionId, {
+            type: 'thinking',
+            text: 'discard output received after hydration',
+            complete: true,
+          })
+        }
+
+        useChatStore.getState().handleServerMessage(sessionId, reset === 'stream retry'
+          ? { type: 'streaming_fallback', cause: 'stream_retry' }
+          : { type: 'session_state', turnState: 'running' })
+
+        expect(useChatStore.getState().getSession(sessionId).messages).toMatchObject([
+          { type: 'user_text', content: 'old prompt' },
+          { type: 'assistant_text', content: 'old answer' },
+          ...(attemptOutput === 'ambiguous tool'
+            ? [{ type: 'tool_use' }, { type: 'tool_use' }]
+            : []),
+        ])
+      } finally {
+        useChatStore.getState().disconnectSession(sessionId)
+      }
+    },
+  )
+
+  it('drops the tool calls a retried stream attempt finished streaming but never ran', () => {
+    const send = (message: ServerMessage) =>
+      useChatStore.getState().handleServerMessage(TEST_SESSION_ID, message)
+    const planBeforeAttempt = [{ id: '1', subject: 'Earlier plan', status: 'in_progress' }]
+    cliTaskStoreSnapshot.sessionId = TEST_SESSION_ID
+    cliTaskStoreSnapshot.tasks = planBeforeAttempt
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({
+          chatState: 'thinking',
+          messages: [
+            { id: 'user-1', type: 'user_text', content: 'Fix the build', timestamp: 1 },
+            {
+              id: 'earlier-read',
+              type: 'tool_use',
+              toolName: 'Read',
+              toolUseId: 'toolu_earlier_read',
+              input: { file_path: 'build.log' },
+              timestamp: 2,
+              isPending: false,
+            },
+            {
+              id: 'earlier-read-result',
+              type: 'tool_result',
+              toolUseId: 'toolu_earlier_read',
+              content: 'error TS2322',
+              isError: false,
+              timestamp: 3,
+            },
+            // From an earlier turn, before this attempt: never this retry's to drop.
+            {
+              id: 'earlier-unresolved',
+              type: 'tool_use',
+              toolName: 'Bash',
+              toolUseId: 'toolu_earlier_unresolved',
+              input: { command: 'ls' },
+              timestamp: 4,
+              isPending: false,
+            },
+          ],
+        }),
+      },
+    })
+
+    send({ type: 'status', state: 'thinking', attemptStart: true })
+    // The server completes a call at its block stop, before message_stop.
+    send({ type: 'content_start', blockType: 'tool_use', toolName: 'TodoWrite', toolUseId: 'toolu_ghost_todo' })
+    send({
+      type: 'tool_use_complete',
+      toolName: 'TodoWrite',
+      toolUseId: 'toolu_ghost_todo',
+      input: { todos: [{ content: 'Plan from the discarded attempt', status: 'in_progress' }] },
+    })
+    send({ type: 'content_start', blockType: 'tool_use', toolName: 'Bash', toolUseId: 'toolu_ghost_bash' })
+    send({
+      type: 'tool_use_complete',
+      toolName: 'Bash',
+      toolUseId: 'toolu_ghost_bash',
+      input: { command: 'npm run build' },
+    })
+    // A call that did run keeps its card, as does a sub-agent's call still
+    // running in the same window: only the root request is being retried.
+    send({ type: 'tool_use_complete', toolName: 'Grep', toolUseId: 'toolu_ran', input: { pattern: 'TS2322' } })
+    send({ type: 'tool_result', toolUseId: 'toolu_ran', content: 'src/a.ts', isError: false })
+    send({
+      type: 'tool_use_complete',
+      toolName: 'Read',
+      toolUseId: 'toolu_agent/toolu_child',
+      input: { file_path: 'src/a.ts' },
+      parentToolUseId: 'toolu_agent',
+    })
+    send({ type: 'content_start', blockType: 'tool_use', toolName: 'Edit', toolUseId: 'toolu_partial' })
+
+    send({ type: 'streaming_fallback', cause: 'stream_retry' })
+
+    const session = useChatStore.getState().sessions[TEST_SESSION_ID]
+    const toolCards = session?.messages
+      .filter((message): message is Extract<UIMessage, { type: 'tool_use' }> => message.type === 'tool_use')
+      .map((message) => message.toolUseId)
+    expect(toolCards).toEqual([
+      'toolu_earlier_read',
+      'toolu_earlier_unresolved',
+      'toolu_ran',
+      'toolu_agent/toolu_child',
+    ])
+    expect(session?.messages.filter((message) => message.type === 'tool_result')).toHaveLength(2)
+    expect(session?.chatState).toBe('thinking')
+    // The plan the discarded TodoWrite showed early is taken back.
+    expect(setTasksFromTodosMock).toHaveBeenCalledTimes(1)
+    expect(restoreTasksMock).toHaveBeenCalledWith({
+      sessionId: TEST_SESSION_ID,
+      tasks: planBeforeAttempt,
+      completedAndDismissed: false,
+      dismissedCompletionKey: null,
+    })
+  })
+
+  it('keeps a TodoWrite that ran when a later stream attempt is retried', () => {
+    const send = (message: ServerMessage) =>
+      useChatStore.getState().handleServerMessage(TEST_SESSION_ID, message)
+    cliTaskStoreSnapshot.sessionId = TEST_SESSION_ID
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({
+          chatState: 'thinking',
+          messages: [{ id: 'user-1', type: 'user_text', content: 'Plan the work', timestamp: 1 }],
+        }),
+      },
+    })
+
+    send({ type: 'status', state: 'thinking', attemptStart: true })
+    send({
+      type: 'tool_use_complete',
+      toolName: 'TodoWrite',
+      toolUseId: 'toolu_plan',
+      input: { todos: [{ content: 'Committed plan', status: 'in_progress' }] },
+    })
+    send({ type: 'tool_result', toolUseId: 'toolu_plan', content: 'Todos have been modified', isError: false })
+    send({ type: 'status', state: 'thinking', attemptStart: true })
+    send({ type: 'streaming_fallback', cause: 'stream_retry' })
+
+    expect(restoreTasksMock).not.toHaveBeenCalled()
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.messages
+      .filter((message) => message.type === 'tool_use')
+      .map((message) => message.type === 'tool_use' ? message.toolUseId : ''))
+      .toEqual(['toolu_plan'])
+  })
+
+  it('treats the first history load as cold when a live task arrived before it started', async () => {
+    const sessionId = 'cold-live-before-load'
+    let resolveHistory!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(new Promise((resolve) => {
+      resolveHistory = resolve
+    }))
+
+    useChatStore.getState().connectToSession(sessionId, {
+      minimalBootstrap: true,
+      prewarm: false,
+    })
+    useChatStore.getState().handleServerMessage(sessionId, {
+      type: 'system_notification',
+      subtype: 'task_started',
+      data: {
+        task_id: 'task-before-history',
+        tool_use_id: 'tool-before-history',
+        task_type: 'local_bash',
+        description: 'Started before the transcript was hydrated',
+      },
+    })
+
+    const historyLoad = useChatStore.getState().loadHistory(sessionId)
+    resolveHistory({
+      messages: [
+        {
+          id: 'restored-before-live-task-user',
+          type: 'user',
+          timestamp: '2026-08-31T00:00:00.000Z',
+          content: 'durable prompt before the live task',
+        },
+        {
+          id: 'restored-before-live-task-assistant',
+          type: 'assistant',
+          timestamp: '2026-08-31T00:00:01.000Z',
+          content: 'durable reply before the live task',
+        },
+      ],
+    })
+    await historyLoad
+
+    expect(useChatStore.getState().sessions[sessionId]?.messages).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          type: 'user_text',
+          content: 'durable prompt before the live task',
+        }),
+        expect.objectContaining({
+          type: 'assistant_text',
+          content: 'durable reply before the live task',
+        }),
+        expect.objectContaining({
+          type: 'background_task',
+          task: expect.objectContaining({ taskId: 'task-before-history' }),
+        }),
+      ]),
+    )
+  })
+
+  it('starts a fresh history request after disconnecting and recreating the same session id', async () => {
+    const sessionId = 'disconnect-recreate-load'
+    const historyResolvers: Array<(value: { messages: MessageEntry[] }) => void> = []
+    vi.mocked(sessionsApi.getFullHistory).mockImplementation(
+      () => new Promise((resolve) => { historyResolvers.push(resolve) }),
+    )
+
+    useChatStore.getState().connectToSession(sessionId, { prewarm: false })
+    expect(historyResolvers).toHaveLength(1)
+
+    useChatStore.getState().disconnectSession(sessionId)
+    useChatStore.getState().connectToSession(sessionId, { prewarm: false })
+    expect(historyResolvers).toHaveLength(2)
+
+    historyResolvers[1]!({
+      messages: [{
+        id: 'fresh-lifecycle-history',
+        type: 'assistant',
+        timestamp: '2026-08-31T00:00:01.000Z',
+        content: 'fresh lifecycle history',
+      }],
+    })
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[sessionId]?.historyStatus).toBe('ready')
+    })
+
+    historyResolvers[0]!({
+      messages: [{
+        id: 'stale-lifecycle-history',
+        type: 'assistant',
+        timestamp: '2026-08-31T00:00:00.000Z',
+        content: 'stale lifecycle history',
+      }],
+    })
+    await vi.waitFor(() => {
+      const assistantText = (useChatStore.getState().sessions[sessionId]?.messages ?? [])
+        .filter((message) => message.type === 'assistant_text')
+        .map((message) => message.content)
+      expect(assistantText).toEqual(['fresh lifecycle history'])
+    })
+  })
+
+  it('backfills transcript rows persisted while a hydrated session was disconnected', async () => {
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({
+      messages: [
+        {
+          id: 'persisted-before-disconnect',
+          type: 'assistant',
+          timestamp: '2026-08-31T00:00:00.000Z',
+          content: [{ type: 'text', text: 'already hydrated' }],
+        },
+        {
+          id: 'persisted-while-disconnected',
+          type: 'assistant',
+          timestamp: '2026-08-31T00:00:01.000Z',
+          content: [{ type: 'text', text: 'persisted while disconnected' }],
+        },
+      ],
+    })
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({
+          connectionState: 'disconnected',
+          historyStatus: 'ready',
+          historyHydrated: true,
+          messages: [{
+            id: 'persisted-before-disconnect',
+            type: 'assistant_text',
+            content: 'already hydrated',
+            transcriptMessageId: 'persisted-before-disconnect',
+            timestamp: 1,
+          }],
+        }),
+      },
+    })
+
+    useChatStore.getState().connectToSession(TEST_SESSION_ID)
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+
+    const session = useChatStore.getState().sessions[TEST_SESSION_ID]
+    expect(session?.messages.filter((message) => (
+      message.type === 'assistant_text' && message.content === 'already hydrated'
+    ))).toHaveLength(1)
+    expect(session?.messages).toContainEqual(expect.objectContaining({
+      type: 'assistant_text',
+      content: 'persisted while disconnected',
+    }))
+  })
+
+  it('ignores an old reload after disconnecting and recreating the same session id', async () => {
+    const sessionId = 'disconnect-recreate-reload'
+    const historyResolvers: Array<(value: { messages: MessageEntry[] }) => void> = []
+    vi.mocked(sessionsApi.getFullHistory).mockImplementation(
+      () => new Promise((resolve) => { historyResolvers.push(resolve) }),
+    )
+
+    useChatStore.getState().connectToSession(sessionId, {
+      minimalBootstrap: true,
+      prewarm: false,
+    })
+    const staleReload = useChatStore.getState().reloadHistory(sessionId)
+    expect(historyResolvers).toHaveLength(1)
+
+    useChatStore.getState().disconnectSession(sessionId)
+    useChatStore.getState().connectToSession(sessionId, { prewarm: false })
+    expect(historyResolvers).toHaveLength(2)
+
+    historyResolvers[1]!({
+      messages: [{
+        id: 'fresh-after-reload-lifecycle',
+        type: 'assistant',
+        timestamp: '2026-08-31T00:00:01.000Z',
+        content: 'fresh history after reconnect',
+      }],
+    })
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[sessionId]?.historyStatus).toBe('ready')
+    })
+
+    historyResolvers[0]!({
+      messages: [{
+        id: 'stale-reload-lifecycle',
+        type: 'assistant',
+        timestamp: '2026-08-31T00:00:00.000Z',
+        content: 'stale reload from old lifecycle',
+      }],
+    })
+    await staleReload
+
+    const assistantText = (useChatStore.getState().sessions[sessionId]?.messages ?? [])
+      .filter((message) => message.type === 'assistant_text')
+      .map((message) => message.content)
+    expect(assistantText).toEqual(['fresh history after reconnect'])
+  })
+
+  it('does not mistake an identical reply in a newer live turn for restored history', async () => {
+    let resolveHistory!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(new Promise((resolve) => {
+      resolveHistory = resolve
+    }))
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({ messages: [], chatState: 'streaming' }),
+      },
+    })
+
+    const historyLoad = useChatStore.getState().loadHistory(TEST_SESSION_ID)
+    const store = useChatStore.getState()
+    store.handleServerMessage(TEST_SESSION_ID, { type: 'content_start', blockType: 'text' })
+    store.handleServerMessage(TEST_SESSION_ID, { type: 'content_delta', text: 'Done.' })
+    store.handleServerMessage(TEST_SESSION_ID, {
+      type: 'thinking',
+      text: 'live work after the repeated reply',
+      complete: true,
+    })
+    resolveHistory({
+      messages: [
+        {
+          id: 'restored-old-user',
+          type: 'user',
+          timestamp: '2026-08-31T00:00:00.000Z',
+          content: 'old prompt',
+        },
+        {
+          id: 'restored-old-assistant',
+          type: 'assistant',
+          timestamp: '2026-08-31T00:00:01.000Z',
+          content: 'Done.',
+        },
+      ],
+    })
+    await historyLoad
+
+    const messages = useChatStore.getState().sessions[TEST_SESSION_ID]?.messages ?? []
+    const repeatedReplies = messages.filter((message) =>
+      message.type === 'assistant_text' && message.content === 'Done.')
+    expect(repeatedReplies).toHaveLength(2)
+    expect(repeatedReplies[0]).toMatchObject({
+      transcriptMessageId: 'restored-old-assistant',
+    })
+    expect(repeatedReplies[1]).not.toHaveProperty('transcriptMessageId')
+    expect(messages).toContainEqual(expect.objectContaining({
+      type: 'thinking',
+      content: 'live work after the repeated reply',
+    }))
+    const timer = useChatStore.getState().sessions[TEST_SESSION_ID]?.elapsedTimer
+    if (timer) clearInterval(timer)
+  })
+
+  it('does not mistake an identical completed reply for cold history loaded in parallel', async () => {
+    let resolveHistory!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(new Promise((resolve) => {
+      resolveHistory = resolve
+    }))
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({ messages: [], chatState: 'idle' }),
+      },
+    })
+
+    const historyLoad = useChatStore.getState().loadHistory(TEST_SESSION_ID)
+    const store = useChatStore.getState()
+    store.handleServerMessage(TEST_SESSION_ID, { type: 'content_start', blockType: 'text' })
+    store.handleServerMessage(TEST_SESSION_ID, { type: 'content_delta', text: 'Done.' })
+    store.handleServerMessage(TEST_SESSION_ID, {
+      type: 'message_complete',
+      usage: { input_tokens: 1, output_tokens: 1 },
+    })
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.chatState).toBe('idle')
+
+    resolveHistory({
+      messages: [
+        {
+          id: 'restored-old-user',
+          type: 'user',
+          timestamp: '2026-08-31T00:00:00.000Z',
+          content: 'old prompt',
+        },
+        {
+          id: 'restored-old-assistant',
+          type: 'assistant',
+          timestamp: '2026-08-31T00:00:01.000Z',
+          content: 'Done.',
+        },
+      ],
+    })
+    await historyLoad
+
+    const repeatedReplies = (
+      useChatStore.getState().sessions[TEST_SESSION_ID]?.messages ?? []
+    ).filter((message) => message.type === 'assistant_text' && message.content === 'Done.')
+    expect(repeatedReplies).toHaveLength(2)
+    expect(repeatedReplies[0]).toMatchObject({
+      transcriptMessageId: 'restored-old-assistant',
+    })
+    expect(repeatedReplies[1]).not.toHaveProperty('transcriptMessageId')
+  })
+
+  it('does not mistake an identical stopped reply for cold history loaded in parallel', async () => {
+    let resolveHistory!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(new Promise((resolve) => {
+      resolveHistory = resolve
+    }))
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({ messages: [], chatState: 'idle' }),
+      },
+    })
+
+    const historyLoad = useChatStore.getState().loadHistory(TEST_SESSION_ID)
+    const store = useChatStore.getState()
+    store.handleServerMessage(TEST_SESSION_ID, { type: 'content_start', blockType: 'text' })
+    store.handleServerMessage(TEST_SESSION_ID, { type: 'content_delta', text: 'Done.' })
+    store.stopGeneration(TEST_SESSION_ID)
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.chatState).toBe('idle')
+
+    resolveHistory({
+      messages: [
+        {
+          id: 'restored-old-user',
+          type: 'user',
+          timestamp: '2026-08-31T00:00:00.000Z',
+          content: 'old prompt',
+        },
+        {
+          id: 'restored-old-assistant',
+          type: 'assistant',
+          timestamp: '2026-08-31T00:00:01.000Z',
+          content: 'Done.',
+        },
+      ],
+    })
+    await historyLoad
+
+    const repeatedReplies = (
+      useChatStore.getState().sessions[TEST_SESSION_ID]?.messages ?? []
+    ).filter((message) => message.type === 'assistant_text' && message.content === 'Done.')
+    expect(repeatedReplies).toHaveLength(2)
+    expect(repeatedReplies[0]).toMatchObject({
+      transcriptMessageId: 'restored-old-assistant',
+    })
+    expect(repeatedReplies[1]).not.toHaveProperty('transcriptMessageId')
+  })
+
+  it('keeps newer live tool fields when cold history contains the same tool call', async () => {
+    let resolveHistory!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(new Promise((resolve) => {
+      resolveHistory = resolve
+    }))
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({ messages: [], chatState: 'tool_executing' }),
+      },
+    })
+
+    const historyLoad = useChatStore.getState().loadHistory(TEST_SESSION_ID)
+    const store = useChatStore.getState()
+    store.handleServerMessage(TEST_SESSION_ID, {
+      type: 'content_start',
+      blockType: 'tool_use',
+      toolName: 'Read',
+      toolUseId: 'tool-1',
+    })
+    store.handleServerMessage(TEST_SESSION_ID, {
+      type: 'tool_use_complete',
+      toolName: 'Read',
+      toolUseId: 'tool-1',
+      input: { path: 'new-path.ts' },
+    })
+    resolveHistory({
+      messages: [{
+        id: 'restored-tool',
+        type: 'assistant',
+        timestamp: '2026-08-31T00:00:00.000Z',
+        content: [{
+          type: 'tool_use',
+          id: 'tool-1',
+          name: 'Read',
+          input: { path: 'old-path.ts' },
+        }],
+      }],
+    })
+    await historyLoad
+
+    const tools = (useChatStore.getState().sessions[TEST_SESSION_ID]?.messages ?? [])
+      .filter((message) => message.type === 'tool_use')
+    expect(tools).toHaveLength(1)
+    expect(tools[0]).toMatchObject({
+      toolUseId: 'tool-1',
+      input: { path: 'new-path.ts' },
+      isPending: false,
+    })
+  })
+
+  it('keeps durable tool details when the live row is only a pending placeholder', async () => {
+    const sessionId = 'cold-pending-tool-overlay'
+    let resolveHistory!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(new Promise((resolve) => {
+      resolveHistory = resolve
+    }))
+    useChatStore.getState().connectToSession(sessionId, {
+      minimalBootstrap: true,
+      prewarm: false,
+    })
+
+    const historyLoad = useChatStore.getState().loadHistory(sessionId)
+    useChatStore.getState().handleServerMessage(sessionId, {
+      type: 'content_start',
+      blockType: 'tool_use',
+      toolUseId: 'tool-pending-placeholder',
+    })
+    resolveHistory({
+      messages: [{
+        id: 'restored-pending-tool',
+        type: 'assistant',
+        timestamp: '2026-08-31T00:00:00.000Z',
+        content: [{
+          type: 'tool_use',
+          id: 'tool-pending-placeholder',
+          name: 'Read',
+          input: { path: 'durable.ts', offset: 12 },
+        }],
+      }],
+    })
+    await historyLoad
+
+    const tools = (useChatStore.getState().sessions[sessionId]?.messages ?? [])
+      .filter((message) => message.type === 'tool_use')
+    expect(tools).toHaveLength(1)
+    expect(tools[0]).toMatchObject({
+      toolName: 'Read',
+      toolUseId: 'tool-pending-placeholder',
+      input: { path: 'durable.ts', offset: 12 },
+      isPending: true,
+    })
+  })
+
+  it('keeps every tool row when tool ids are empty', async () => {
+    const sessionId = 'cold-empty-tool-identities'
+    let resolveHistory!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(new Promise((resolve) => {
+      resolveHistory = resolve
+    }))
+    useChatStore.getState().connectToSession(sessionId, {
+      minimalBootstrap: true,
+      prewarm: false,
+    })
+
+    const historyLoad = useChatStore.getState().loadHistory(sessionId)
+    useChatStore.getState().handleServerMessage(sessionId, {
+      type: 'tool_use_complete',
+      toolName: 'Bash',
+      toolUseId: '',
+      input: { command: 'live' },
+    })
+    resolveHistory({
+      messages: [
+        {
+          id: 'restored-empty-tool-a',
+          type: 'assistant',
+          timestamp: '2026-08-31T00:00:00.000Z',
+          content: [{ type: 'tool_use', name: 'Read', input: { path: 'a.ts' } }],
+        },
+        {
+          id: 'restored-empty-tool-b',
+          type: 'assistant',
+          timestamp: '2026-08-31T00:00:01.000Z',
+          content: [{ type: 'tool_use', name: 'Read', input: { path: 'b.ts' } }],
+        },
+      ],
+    })
+    await historyLoad
+
+    const inputs = (useChatStore.getState().sessions[sessionId]?.messages ?? [])
+      .filter((message) => message.type === 'tool_use')
+      .map((message) => message.input)
+    expect(inputs).toEqual([
+      { path: 'a.ts' },
+      { path: 'b.ts' },
+      { command: 'live' },
+    ])
+  })
+
+  it('does not overlay a live tool row onto an ambiguous restored identity', async () => {
+    const sessionId = 'cold-ambiguous-tool-identities'
+    let resolveHistory!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(new Promise((resolve) => {
+      resolveHistory = resolve
+    }))
+    useChatStore.getState().connectToSession(sessionId, {
+      minimalBootstrap: true,
+      prewarm: false,
+    })
+
+    const historyLoad = useChatStore.getState().loadHistory(sessionId)
+    useChatStore.getState().handleServerMessage(sessionId, {
+      type: 'tool_use_complete',
+      toolName: 'Read',
+      toolUseId: 'shared-tool-id',
+      input: { source: 'live' },
+    })
+    resolveHistory({
+      messages: [
+        {
+          id: 'restored-shared-tool-a',
+          type: 'assistant',
+          timestamp: '2026-08-31T00:00:00.000Z',
+          content: [{
+            type: 'tool_use',
+            id: 'shared-tool-id',
+            name: 'Read',
+            input: { source: 'history-a' },
+          }],
+        },
+        {
+          id: 'restored-shared-tool-b',
+          type: 'assistant',
+          timestamp: '2026-08-31T00:00:01.000Z',
+          content: [{
+            type: 'tool_use',
+            id: 'shared-tool-id',
+            name: 'Read',
+            input: { source: 'history-b' },
+          }],
+        },
+      ],
+    })
+    await historyLoad
+
+    const sources = (useChatStore.getState().sessions[sessionId]?.messages ?? [])
+      .filter((message) => message.type === 'tool_use')
+      .map((message) => (message.input as { source: string }).source)
+    expect(sources).toEqual(['history-a', 'history-b', 'live'])
+  })
+
+  it('keeps a live goal event when cold history arrives', async () => {
+    let resolveHistory!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(new Promise((resolve) => {
+      resolveHistory = resolve
+    }))
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({ messages: [], chatState: 'streaming' }),
+      },
+    })
+
+    const historyLoad = useChatStore.getState().loadHistory(TEST_SESSION_ID)
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'system_notification',
+      subtype: 'goal_event',
+      message: 'Goal set: ship the smoke test',
+      data: {
+        action: 'created',
+        status: 'active',
+        objective: 'ship the smoke test',
+        budget: '500 / 2,000 tokens',
+        continuations: '1',
+      },
+    })
+    resolveHistory({
+      messages: [{
+        id: 'restored-goal',
+        type: 'system',
+        timestamp: '2026-08-31T00:00:00.000Z',
+        content: '<local-command-stdout>Goal set: ship the smoke test</local-command-stdout>',
+      }],
+    })
+    await historyLoad
+
+    const session = useChatStore.getState().sessions[TEST_SESSION_ID]
+    expect(session?.messages.filter((message) => message.type === 'goal_event')).toHaveLength(2)
+    expect(session?.messages).toContainEqual(expect.objectContaining({
+      type: 'goal_event',
+      action: 'created',
+      objective: 'ship the smoke test',
+      budget: '500 / 2,000 tokens',
+      continuations: '1',
+    }))
+    expect(session?.activeGoal).toMatchObject({
+      action: 'created',
+      status: 'active',
+      objective: 'ship the smoke test',
+      budget: '500 / 2,000 tokens',
+      continuations: '1',
+    })
+  })
+
+  it('does not revive a stale REST goal after a live goal clear during cold load', async () => {
+    let resolveHistory!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(new Promise((resolve) => {
+      resolveHistory = resolve
+    }))
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({
+          messages: [],
+          chatState: 'streaming',
+          activeGoal: {
+            action: 'created',
+            status: 'active',
+            objective: 'ship the smoke test',
+            updatedAt: 1,
+          },
+        }),
+      },
+    })
+
+    const historyLoad = useChatStore.getState().loadHistory(TEST_SESSION_ID)
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'system_notification',
+      subtype: 'goal_event',
+      message: 'Goal cleared.',
+      data: { action: 'cleared', status: 'cleared' },
+    })
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.activeGoal).toBeNull()
+    resolveHistory({
+      messages: [{
+        id: 'restored-stale-goal',
+        type: 'system',
+        timestamp: '2026-08-31T00:00:00.000Z',
+        content: '<local-command-stdout>Goal set: ship the smoke test</local-command-stdout>',
+      }],
+    })
+    await historyLoad
+
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.activeGoal).toBeNull()
+  })
+
+  it('keeps a live goal clear and its event when a stale reload returns', async () => {
+    let resolveHistory!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(new Promise((resolve) => {
+      resolveHistory = resolve
+    }))
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({
+          historyHydrated: true,
+          messages: [],
+          chatState: 'idle',
+          activeGoal: {
+            action: 'created',
+            status: 'active',
+            objective: 'ship the smoke test',
+            updatedAt: 1,
+          },
+        }),
+      },
+    })
+
+    const historyReload = useChatStore.getState().reloadHistory(TEST_SESSION_ID)
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'system_notification',
+      subtype: 'goal_event',
+      message: 'Goal cleared.',
+      data: { action: 'cleared', status: 'cleared' },
+    })
+    resolveHistory({
+      messages: [{
+        id: 'restored-stale-reload-goal',
+        type: 'system',
+        timestamp: '2026-08-31T00:00:00.000Z',
+        content: '<local-command-stdout>Goal set: ship the smoke test</local-command-stdout>',
+      }],
+    })
+    await historyReload
+
+    const session = useChatStore.getState().sessions[TEST_SESSION_ID]
+    expect(session?.activeGoal).toBeNull()
+    expect(session?.messages).toContainEqual(expect.objectContaining({
+      type: 'goal_event',
+      action: 'cleared',
+    }))
+  })
+
+  it('keeps a live goal message when a stale reload returns', async () => {
+    let resolveHistory!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(new Promise((resolve) => {
+      resolveHistory = resolve
+    }))
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({
+          historyHydrated: true,
+          messages: [],
+          chatState: 'idle',
+        }),
+      },
+    })
+
+    const historyReload = useChatStore.getState().reloadHistory(TEST_SESSION_ID)
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'system_notification',
+      subtype: 'goal_event',
+      message: 'No active goal.',
+      data: { action: 'message' },
+    })
+    resolveHistory({ messages: [] })
+    await historyReload
+
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.messages).toContainEqual(
+      expect.objectContaining({
+        type: 'goal_event',
+        action: 'message',
+        message: 'No active goal.',
+      }),
+    )
+  })
+
+  it('discards a stale warm history response after a live goal mutation', async () => {
+    let resolveHistory!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(new Promise((resolve) => {
+      resolveHistory = resolve
+    }))
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({
+          historyHydrated: true,
+          messages: [],
+          chatState: 'idle',
+          activeGoal: {
+            action: 'created',
+            status: 'active',
+            objective: 'old objective',
+            updatedAt: 1,
+          },
+        }),
+      },
+    })
+
+    const historyLoad = useChatStore.getState().loadHistory(TEST_SESSION_ID)
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'system_notification',
+      subtype: 'goal_event',
+      message: 'Goal replaced: new objective',
+      data: {
+        action: 'replaced',
+        status: 'active',
+        objective: 'new objective',
+      },
+    })
+    resolveHistory({
+      messages: [
+        {
+          id: 'restored-old-goal',
+          type: 'system',
+          timestamp: '2026-08-31T00:00:00.000Z',
+          content: '<local-command-stdout>Goal set: old objective</local-command-stdout>',
+        },
+        {
+          id: 'restored-old-goal-complete',
+          type: 'system',
+          timestamp: '2026-08-31T00:00:01.000Z',
+          content: '<local-command-stdout>Goal marked complete.</local-command-stdout>',
+        },
+      ],
+    })
+    await historyLoad
+
+    const session = useChatStore.getState().sessions[TEST_SESSION_ID]
+    expect(session?.historyStatus).toBe('idle')
+    expect(session?.activeGoal).toMatchObject({
+      action: 'replaced',
+      objective: 'new objective',
+    })
+    expect(session?.messages).not.toContainEqual(expect.objectContaining({
+      type: 'goal_event',
+      action: 'completed',
+    }))
+  })
+
+  it('applies restored history while task activity keeps mutating a cold load', async () => {
+    let resolveHistory!: (value: { messages: MessageEntry[] }) => void
+    const restoredHistory = {
+      messages: [{
+        id: 'restored-before-task',
+        type: 'assistant' as const,
+        timestamp: '2026-08-31T00:00:00.000Z',
+        content: [{ type: 'text', text: 'persisted before the task update' }],
+      }],
+    }
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockReturnValueOnce(new Promise((resolve) => {
+        resolveHistory = resolve
+      }))
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({ messages: [], chatState: 'idle' }),
+      },
+    })
+
+    const historyLoad = useChatStore.getState().loadHistory(TEST_SESSION_ID)
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledWith(TEST_SESSION_ID, expect.objectContaining({ signal: expect.any(AbortSignal) }))
+    })
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'system_notification',
+      subtype: 'task_started',
+      data: {
+        task_id: 'task-started-during-history',
+        tool_use_id: 'tool-started-during-history',
+        task_type: 'local_bash',
+        description: 'Review the history race',
+      },
+    })
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'system_notification',
+      subtype: 'task_progress',
+      data: {
+        task_id: 'task-started-during-history',
+        tool_use_id: 'tool-started-during-history',
+        summary: 'Still working while history returns',
+      },
+    })
+    resolveHistory(restoredHistory)
+    await historyLoad
+    expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(1)
+
+    const session = useChatStore.getState().sessions[TEST_SESSION_ID]
+    expect(session?.historyStatus).toBe('ready')
+    expect(session?.messages).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        type: 'assistant_text',
+        content: 'persisted before the task update',
+      }),
+      expect.objectContaining({
+        type: 'background_task',
+        task: expect.objectContaining({
+          taskId: 'task-started-during-history',
+          summary: 'Still working while history returns',
+        }),
+      }),
+    ]))
+  })
+
+  it('counts a multi-block reply once when restoring token usage from history', async () => {
+    // Three lines sharing a `usageKey` are one reply's content blocks. Summing per line would
+    // report 3x; this is the same inflation the server-side transcript readers dedupe away.
+    const blockLine = (usageKey: string) => ({
+      id: `line-${usageKey}`,
+      type: 'assistant' as const,
+      timestamp: '2026-08-31T00:00:00.000Z',
+      content: [{ type: 'text', text: 'block' }],
+      usage: { input_tokens: 100, output_tokens: 250, cache_read_input_tokens: 1_000 },
+      usageKey,
+    })
+    const distinctReply = {
+      id: 'line-second-reply',
+      type: 'assistant' as const,
+      timestamp: '2026-08-31T00:01:00.000Z',
+      content: [{ type: 'text', text: 'second' }],
+      usage: { input_tokens: 10, output_tokens: 70 },
+      usageKey: 'msg_second\0req_second',
+    }
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({
+      messages: [
+        blockLine('msg_first\0req_first'),
+        blockLine('msg_first\0req_first'),
+        blockLine('msg_first\0req_first'),
+        distinctReply,
+      ] as never,
+    })
+    useChatStore.setState({
+      sessions: { [TEST_SESSION_ID]: makeSession({ messages: [] }) },
+    })
+
+    await useChatStore.getState().loadHistory(TEST_SESSION_ID)
+
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.tokenUsage).toEqual({
+      input_tokens: 110,
+      output_tokens: 320,
+      cache_read_tokens: 1_000,
+    })
+  })
+
+  it('counts the final usage of a reply whose first content-block line carried zero output', async () => {
+    const line = (id: string, usage: MessageEntry['usage']) => ({
+      id,
+      type: 'assistant' as const,
+      timestamp: '2026-08-31T00:00:00.000Z',
+      content: [{ type: 'text', text: id }],
+      usage,
+      usageKey: 'msg_zero_first\0req_zero_first',
+    })
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({
+      messages: [
+        line('a1', { input_tokens: 100, output_tokens: 0, cache_read_input_tokens: 1_000 }),
+        line('a2', { input_tokens: 100, output_tokens: 5, cache_read_input_tokens: 1_000 }),
+        line('a3', { input_tokens: 100, output_tokens: 250, cache_read_input_tokens: 1_000 }),
+      ] as never,
+    })
+    useChatStore.setState({
+      sessions: { [TEST_SESSION_ID]: makeSession({ messages: [] }) },
+    })
+
+    await useChatStore.getState().loadHistory(TEST_SESSION_ID)
+
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.tokenUsage).toEqual({
+      input_tokens: 100,
+      output_tokens: 250,
+      cache_read_tokens: 1_000,
+    })
+  })
+
+  it('does not replace newer live token usage with a stale cold snapshot', async () => {
+    let resolveHistory!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(new Promise((resolve) => {
+      resolveHistory = resolve
+    }))
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({ messages: [], chatState: 'streaming' }),
+      },
+    })
+
+    const historyLoad = useChatStore.getState().loadHistory(TEST_SESSION_ID)
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'message_complete',
+      usage: { input_tokens: 500, output_tokens: 80 },
+    })
+    resolveHistory({
+      messages: [{
+        id: 'stale-usage-history',
+        type: 'assistant',
+        timestamp: '2026-08-31T00:00:00.000Z',
+        content: [{ type: 'text', text: 'older completed turn' }],
+        usage: { input_tokens: 10, output_tokens: 2 },
+      } as never],
+    })
+    await historyLoad
+
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.tokenUsage).toEqual({
+      input_tokens: 500,
+      output_tokens: 80,
+    })
+  })
+
+  it('does not replace equal-valued live token usage with a stale cold snapshot', async () => {
+    let resolveHistory!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(new Promise((resolve) => {
+      resolveHistory = resolve
+    }))
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({
+          messages: [],
+          chatState: 'streaming',
+          tokenUsage: { input_tokens: 500, output_tokens: 80 },
+        }),
+      },
+    })
+
+    const historyLoad = useChatStore.getState().loadHistory(TEST_SESSION_ID)
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'message_complete',
+      usage: { input_tokens: 500, output_tokens: 80 },
+    })
+    resolveHistory({
+      messages: [{
+        id: 'stale-equal-usage-history',
+        type: 'assistant',
+        timestamp: '2026-08-31T00:00:00.000Z',
+        content: [{ type: 'text', text: 'older completed turn' }],
+        usage: { input_tokens: 10, output_tokens: 2 },
+      } as never],
+    })
+    await historyLoad
+
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.tokenUsage).toEqual({
+      input_tokens: 500,
+      output_tokens: 80,
+    })
+  })
+
+  it('does not replace equal-valued live token usage with a stale reload snapshot', async () => {
+    let resolveHistory!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(new Promise((resolve) => {
+      resolveHistory = resolve
+    }))
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({
+          historyHydrated: true,
+          messages: [],
+          chatState: 'streaming',
+          tokenUsage: { input_tokens: 500, output_tokens: 80 },
+        }),
+      },
+    })
+
+    const historyReload = useChatStore.getState().reloadHistory(TEST_SESSION_ID)
+    useChatStore.setState((state) => ({
+      sessions: {
+        ...state.sessions,
+        [TEST_SESSION_ID]: {
+          ...state.sessions[TEST_SESSION_ID]!,
+          // Production message_complete writes a new usage object even when
+          // its counters happen to equal the previous turn (the ABA case).
+          tokenUsage: { input_tokens: 500, output_tokens: 80 },
+        },
+      },
+    }))
+    resolveHistory({
+      messages: [{
+        id: 'stale-equal-usage-reload',
+        type: 'assistant',
+        timestamp: '2026-08-31T00:00:00.000Z',
+        content: [{ type: 'text', text: 'older completed turn' }],
+        usage: { input_tokens: 10, output_tokens: 2 },
+      } as never],
+    })
+    await historyReload
+
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.tokenUsage).toEqual({
+      input_tokens: 500,
+      output_tokens: 80,
+    })
+  })
+
+  it('does not clear a newer live todo list with a stale cold snapshot', async () => {
+    let resolveHistory!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(new Promise((resolve) => {
+      resolveHistory = resolve
+    }))
+    cliTaskStoreSnapshot.sessionId = TEST_SESSION_ID
+    cliTaskStoreSnapshot.tasks = []
+    setTasksFromTodosMock.mockImplementationOnce((todos) => {
+      cliTaskStoreSnapshot.tasks = (todos as Array<{ content: string; status: string }>).map(
+        (todo, index) => ({
+          id: String(index + 1),
+          subject: todo.content,
+          status: todo.status,
+        }),
+      )
+    })
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({ messages: [], chatState: 'tool_executing' }),
+      },
+    })
+
+    const historyLoad = useChatStore.getState().loadHistory(TEST_SESSION_ID)
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'tool_use_complete',
+      toolName: 'TodoWrite',
+      toolUseId: 'todo-live-during-cold-load',
+      input: {
+        todos: [{ content: 'keep the live task', status: 'in_progress' }],
+      },
+    })
+    resolveHistory({ messages: [] })
+    await historyLoad
+
+    expect(setTasksFromTodosMock).toHaveBeenCalledTimes(1)
+    expect(setTasksFromTodosMock).toHaveBeenCalledWith(
+      [{ content: 'keep the live task', status: 'in_progress' }],
+      TEST_SESSION_ID,
+    )
+    expect(cliTaskStoreSnapshot.tasks).toEqual([
+      expect.objectContaining({ subject: 'keep the live task', status: 'in_progress' }),
+    ])
+  })
+
+  it('does not clear a newer live todo list with a stale reload snapshot', async () => {
+    let resolveHistory!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(new Promise((resolve) => {
+      resolveHistory = resolve
+    }))
+    cliTaskStoreSnapshot.sessionId = TEST_SESSION_ID
+    cliTaskStoreSnapshot.tasks = []
+    setTasksFromTodosMock.mockImplementation((todos, targetSessionId) => {
+      cliTaskStoreSnapshot.sessionId = targetSessionId ?? null
+      cliTaskStoreSnapshot.tasks = (
+        todos as Array<{ content: string; status: string }>
+      ).map((todo, index) => ({
+        id: String(index + 1),
+        subject: todo.content,
+        status: todo.status,
+      }))
+    })
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({
+          historyHydrated: true,
+          messages: [],
+          chatState: 'idle',
+        }),
+      },
+    })
+
+    const historyReload = useChatStore.getState().reloadHistory(TEST_SESSION_ID)
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'tool_use_complete',
+      toolName: 'TodoWrite',
+      toolUseId: 'todo-live-during-reload',
+      input: {
+        todos: [{ content: 'keep the live reload task', status: 'in_progress' }],
+      },
+    })
+    resolveHistory({
+      messages: [
+        {
+          id: 'stale-reload-task',
+          type: 'assistant',
+          timestamp: '2026-09-02T00:00:00.000Z',
+          content: [{
+            type: 'tool_use',
+            name: 'TaskCreate',
+            id: 'stale-reload-task-create',
+            input: { subject: 'stale completed task' },
+          }],
+        },
+        {
+          id: 'stale-reload-user-after-task',
+          type: 'user',
+          timestamp: '2026-09-02T00:00:01.000Z',
+          content: 'continue after stale task',
+        },
+      ],
+    })
+    await historyReload
+
+    expect(setTasksFromTodosMock).toHaveBeenCalledTimes(1)
+    expect(markCompletedAndDismissedMock).not.toHaveBeenCalled()
+    expect(cliTaskStoreSnapshot.tasks).toEqual([
+      expect.objectContaining({
+        subject: 'keep the live reload task',
+        status: 'in_progress',
+      }),
+    ])
+  })
+
   it('hydrates transcript ids for a just-completed live turn', async () => {
-    vi.mocked(sessionsApi.getMessages).mockResolvedValueOnce({
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({
       messages: [
         {
           id: 'transcript-user-1',
@@ -1841,7 +3772,7 @@ describe('chatStore history mapping', () => {
         },
       ],
     ).flat()
-    vi.mocked(sessionsApi.getMessages)
+    vi.mocked(sessionsApi.getFullHistory)
       .mockResolvedValueOnce({ messages: repeatedTurnHistory(1) })
       .mockResolvedValueOnce({ messages: repeatedTurnHistory(2) })
 
@@ -1862,7 +3793,7 @@ describe('chatStore history mapping', () => {
         usage: { input_tokens: 1, output_tokens: 2 },
       })
       await vi.waitFor(() => {
-        expect(sessionsApi.getMessages).toHaveBeenCalledTimes(expectedHistoryLoads)
+        expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(expectedHistoryLoads)
         expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
       })
     }
@@ -1933,16 +3864,40 @@ describe('chatStore history mapping', () => {
   // forwards a finished block. Concatenating the first is required; concatenating the
   // second glued words together on screen.
   describe('thinking blocks merge by granularity, not by content', () => {
-    it('concatenates stream fragments with nothing between them', () => {
-      useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({}) } })
-      const store = useChatStore.getState()
-      store.handleServerMessage(TEST_SESSION_ID, { type: 'thinking', text: 'plan the ' })
-      store.handleServerMessage(TEST_SESSION_ID, { type: 'thinking', text: 'fix' })
+    it('batches rapid stream fragments on a 50ms timer and concatenates them with nothing between', async () => {
+      vi.useFakeTimers()
+      try {
+        useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({}) } })
+        const store = useChatStore.getState()
+        const updates: string[] = []
+        let prevMessages = useChatStore.getState().sessions[TEST_SESSION_ID]?.messages
+        const unsubscribe = useChatStore.subscribe((state) => {
+          const messages = state.sessions[TEST_SESSION_ID]?.messages
+          if (messages === prevMessages) return
+          prevMessages = messages
+          const content = messages?.find((message) => message.type === 'thinking')?.content
+          if (content !== undefined) updates.push(content)
+        })
+        try {
+          store.handleServerMessage(TEST_SESSION_ID, { type: 'thinking', text: 'plan the ' })
+          store.handleServerMessage(TEST_SESSION_ID, { type: 'thinking', text: 'fix' })
+          store.handleServerMessage(TEST_SESSION_ID, { type: 'thinking', text: ' cleanly' })
 
-      const thinking = useChatStore.getState().sessions[TEST_SESSION_ID]?.messages
-        .filter((message) => message.type === 'thinking')
-      expect(thinking).toHaveLength(1)
-      expect(thinking?.[0]).toMatchObject({ content: 'plan the fix' })
+          // First chunk commits synchronously; subsequent chunks coalesce in one 50ms flush.
+          expect(updates).toEqual(['plan the '])
+          vi.advanceTimersByTime(50)
+
+          const thinking = useChatStore.getState().sessions[TEST_SESSION_ID]?.messages
+            .filter((message) => message.type === 'thinking')
+          expect(thinking).toHaveLength(1)
+          expect(thinking?.[0]).toMatchObject({ content: 'plan the fix cleanly' })
+          expect(updates).toEqual(['plan the ', 'plan the fix cleanly'])
+        } finally {
+          unsubscribe()
+        }
+      } finally {
+        vi.useRealTimers()
+      }
     })
 
     it('separates two finished blocks so their words do not run together', () => {
@@ -2051,7 +4006,7 @@ describe('chatStore history mapping', () => {
   })
 
   it('collapses duplicate assistant replies after transcript id hydration', async () => {
-    vi.mocked(sessionsApi.getMessages).mockResolvedValueOnce({
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({
       messages: [
         {
           id: 'transcript-user-1',
@@ -2071,6 +4026,7 @@ describe('chatStore history mapping', () => {
     useChatStore.setState({
       sessions: {
         [TEST_SESSION_ID]: makeSession({
+          historyHydrated: true,
           messages: [
             {
               id: 'live-user',
@@ -2116,7 +4072,7 @@ describe('chatStore history mapping', () => {
 
   it('retries transcript id hydration after the assistant message is persisted', async () => {
     vi.useFakeTimers()
-    vi.mocked(sessionsApi.getMessages)
+    vi.mocked(sessionsApi.getFullHistory)
       .mockResolvedValueOnce({
         messages: [
           {
@@ -2169,7 +4125,7 @@ describe('chatStore history mapping', () => {
     await Promise.resolve()
     await Promise.resolve()
 
-    expect(sessionsApi.getMessages).toHaveBeenCalledTimes(1)
+    expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(1)
     const firstHydrationMessages = useChatStore.getState().sessions[TEST_SESSION_ID]?.messages ?? []
     expect(firstHydrationMessages[0]).toMatchObject({
       type: 'user_text',
@@ -2182,7 +4138,7 @@ describe('chatStore history mapping', () => {
 
     await vi.advanceTimersByTimeAsync(750)
 
-    expect(sessionsApi.getMessages).toHaveBeenCalledTimes(2)
+    expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(2)
     const secondHydrationMessages = useChatStore.getState().sessions[TEST_SESSION_ID]?.messages ?? []
     expect(secondHydrationMessages[0]).toMatchObject({
       type: 'user_text',
@@ -2250,7 +4206,158 @@ describe('chatStore history mapping', () => {
     ])
   })
 
-  it('filters task-notification turns and resumes at the next real user message', () => {
+  it('hides the task-notification message but keeps every model reply that follows it', () => {
+    const notice = (taskId: string, toolUseId: string, name: string) =>
+      `<task-notification>\n<task-id>${taskId}</task-id>\n<tool-use-id>${toolUseId}</tool-use-id>\n<status>completed</status>\n<summary>Background command "Background sleep then write ${name}" completed (exit code 0)</summary>\n</task-notification>`
+    const messages: MessageEntry[] = [
+      { id: 'user-real-1', type: 'user', timestamp: '2026-09-29T06:41:00.000Z', content: '启动两个后台命令' },
+      {
+        id: 'assistant-dispatched',
+        type: 'assistant',
+        timestamp: '2026-09-29T06:41:03.000Z',
+        content: [{ type: 'text', text: '已派发' }],
+      },
+      { id: 'notice-alpha', type: 'user', timestamp: '2026-09-29T06:42:25.000Z', content: notice('bt1', 'call_alpha', 'alpha') },
+      {
+        id: 'assistant-alpha',
+        type: 'assistant',
+        timestamp: '2026-09-29T06:42:27.000Z',
+        content: [{ type: 'text', text: 'alpha 任务完成：ALPHA_DONE' }],
+      },
+      { id: 'notice-bravo', type: 'user', timestamp: '2026-09-29T06:43:55.000Z', content: notice('bt2', 'call_bravo', 'bravo') },
+      {
+        id: 'assistant-bravo',
+        type: 'assistant',
+        timestamp: '2026-09-29T06:43:57.000Z',
+        content: [{ type: 'text', text: 'bravo 任务完成：BRAVO_DONE' }],
+      },
+      { id: 'user-real-2', type: 'user', timestamp: '2026-09-29T06:50:00.000Z', content: '继续' },
+      {
+        id: 'assistant-real-2',
+        type: 'assistant',
+        timestamp: '2026-09-29T06:50:02.000Z',
+        content: [{ type: 'text', text: '好的' }],
+      },
+    ]
+
+    const mapped = mapHistoryMessagesToUiMessages(messages)
+
+    expect(mapped.map((message) => [message.type, 'content' in message ? message.content : undefined])).toEqual([
+      ['user_text', '启动两个后台命令'],
+      ['assistant_text', '已派发'],
+      ['assistant_text', 'alpha 任务完成：ALPHA_DONE'],
+      ['assistant_text', 'bravo 任务完成：BRAVO_DONE'],
+      ['user_text', '继续'],
+      ['assistant_text', '好的'],
+    ])
+    expect(JSON.stringify(mapped)).not.toContain('<task-notification>')
+  })
+
+  it('keeps thinking, tool calls and tool results the model produces after a task notification', () => {
+    const messages: MessageEntry[] = [
+      { id: 'user-real-1', type: 'user', timestamp: '2026-09-29T07:00:00.000Z', content: '构建项目' },
+      {
+        id: 'assistant-started',
+        type: 'assistant',
+        timestamp: '2026-09-29T07:00:01.000Z',
+        content: [{ type: 'text', text: '构建已在后台启动' }],
+      },
+      {
+        id: 'notice-build',
+        type: 'user',
+        timestamp: '2026-09-29T07:03:00.000Z',
+        content: '<task-notification>\n<task-id>build-task</task-id>\n<tool-use-id>toolu_build</tool-use-id>\n<status>failed</status>\n<summary>Background command "npm run build" failed with exit code 2</summary>\n</task-notification>',
+      },
+      {
+        id: 'assistant-thinking',
+        type: 'assistant',
+        timestamp: '2026-09-29T07:03:02.000Z',
+        content: [{ type: 'thinking', thinking: '构建失败，先看日志。' }],
+      },
+      {
+        id: 'assistant-tool',
+        type: 'tool_use',
+        timestamp: '2026-09-29T07:03:03.000Z',
+        content: [{ type: 'tool_use', id: 'toolu_fix_1', name: 'Bash', input: { command: 'tail -n 20 build.log' } }],
+      },
+      {
+        id: 'tool-result',
+        type: 'tool_result',
+        timestamp: '2026-09-29T07:03:04.000Z',
+        content: [{ type: 'tool_result', tool_use_id: 'toolu_fix_1', content: 'error TS2322: type mismatch' }],
+      },
+      {
+        id: 'assistant-fix',
+        type: 'assistant',
+        timestamp: '2026-09-29T07:03:06.000Z',
+        content: [{ type: 'text', text: '类型错误，正在修复。' }],
+      },
+    ]
+
+    const mapped = mapHistoryMessagesToUiMessages(messages)
+
+    expect(mapped.map((message) => message.type)).toEqual([
+      'user_text',
+      'assistant_text',
+      'thinking',
+      'tool_use',
+      'tool_result',
+      'assistant_text',
+    ])
+    expect(mapped[3]).toMatchObject({ toolUseId: 'toolu_fix_1', toolName: 'Bash' })
+    expect(mapped[4]).toMatchObject({ toolUseId: 'toolu_fix_1' })
+    expect(mapped[5]).toMatchObject({ content: '类型错误，正在修复。' })
+    expect(JSON.stringify(mapped)).not.toContain('<task-notification>')
+  })
+
+  it('keeps a notification follow-up turn that is stored as raw assistant and user transcript blocks', () => {
+    const messages: MessageEntry[] = [
+      {
+        id: 'notice-raw',
+        type: 'user',
+        timestamp: '2026-09-29T07:10:00.000Z',
+        content: '<task-notification>\n<task-id>raw-task</task-id>\n<tool-use-id>toolu_raw</tool-use-id>\n<status>completed</status>\n<summary>Background command completed</summary>\n</task-notification>',
+      },
+      {
+        id: 'assistant-raw',
+        type: 'assistant',
+        timestamp: '2026-09-29T07:10:02.000Z',
+        content: [
+          { type: 'thinking', thinking: '读取输出文件。' },
+          { type: 'text', text: '先看一下输出。' },
+          { type: 'tool_use', name: 'Read', id: 'toolu_read_1', input: { file_path: '/tmp/out.txt' } },
+        ],
+      },
+      {
+        id: 'user-tool-result',
+        type: 'user',
+        timestamp: '2026-09-29T07:10:03.000Z',
+        content: [{ type: 'tool_result', tool_use_id: 'toolu_read_1', content: 'all green' }],
+      },
+      {
+        id: 'assistant-raw-final',
+        type: 'assistant',
+        timestamp: '2026-09-29T07:10:04.000Z',
+        content: [{ type: 'text', text: '全部通过。' }],
+      },
+    ]
+
+    const mapped = mapHistoryMessagesToUiMessages(messages)
+
+    expect(mapped.map((message) => message.type)).toEqual([
+      'thinking',
+      'assistant_text',
+      'tool_use',
+      'tool_result',
+      'assistant_text',
+    ])
+    expect(mapped[4]).toMatchObject({ content: '全部通过。' })
+    expect(JSON.stringify(mapped)).not.toContain('<task-notification>')
+  })
+
+  it('keeps even a no-action reply to a stale task notification rather than hiding model output', () => {
+    // The transcript cannot tell a filler reply from a useful one, so it never
+    // guesses: only the injected notification prompt is hidden.
     const messages: MessageEntry[] = [
       {
         id: 'user-real-1',
@@ -2297,13 +4404,16 @@ describe('chatStore history mapping', () => {
         content: '项目创建好了',
       },
       {
+        type: 'assistant_text',
+        content: '旧后台任务通知，无需处理',
+      },
+      {
         id: 'user-real-2',
         type: 'user_text',
         content: '继续真实问题',
       },
     ])
     expect(JSON.stringify(mapped)).not.toContain('<task-notification>')
-    expect(JSON.stringify(mapped)).not.toContain('旧后台任务通知')
   })
 
   it('reconstructs task notifications from transcript XML before filtering it from UI', () => {
@@ -2385,6 +4495,85 @@ describe('chatStore history mapping', () => {
       lastToolName: undefined,
       usage: undefined,
     })
+  })
+
+  it('restores a background shell stopped by TaskStop when no notification was recorded', () => {
+    const shellStart = (toolUseId: string, taskId: string, minute: number): MessageEntry[] => [
+      {
+        id: `${toolUseId}-use`,
+        type: 'assistant',
+        timestamp: `2026-04-06T00:0${minute}:00.000Z`,
+        content: [{
+          type: 'tool_use',
+          id: toolUseId,
+          name: 'Bash',
+          input: { command: 'bun run dev', description: `Start ${taskId}`, run_in_background: true },
+        }],
+      },
+      {
+        id: `${toolUseId}-result`,
+        type: 'tool_result',
+        timestamp: `2026-04-06T00:0${minute}:01.000Z`,
+        content: [{
+          type: 'tool_result',
+          tool_use_id: toolUseId,
+          content: `Command running in background with ID: ${taskId}. Output is being written to: /tmp/${taskId}.output`,
+        }],
+      },
+    ]
+    const taskStop = (
+      toolUseId: string,
+      taskId: string,
+      minute: number,
+      isError = false,
+    ): MessageEntry[] => [
+      {
+        id: `${toolUseId}-use`,
+        type: 'assistant',
+        timestamp: `2026-04-06T00:0${minute}:00.000Z`,
+        content: [{ type: 'tool_use', id: toolUseId, name: 'TaskStop', input: { task_id: taskId } }],
+      },
+      {
+        id: `${toolUseId}-result`,
+        type: 'tool_result',
+        timestamp: `2026-04-06T00:0${minute}:01.000Z`,
+        content: [{
+          type: 'tool_result',
+          tool_use_id: toolUseId,
+          // The CLI records the stop as a JSON string and leaves no task-notification.
+          content: isError
+            ? 'No task found with ID: ' + taskId
+            : JSON.stringify({
+              message: `Successfully stopped task: ${taskId} (bun run dev)`,
+              task_id: taskId,
+              task_type: 'local_bash',
+              command: 'bun run dev',
+            }),
+          ...(isError ? { is_error: true } : {}),
+        }],
+      },
+    ]
+
+    const restored = reconstructRunActivityFromTranscript([
+      ...shellStart('shell-tool-stopped', 'stopped-task', 0),
+      ...shellStart('shell-tool-live', 'live-task', 1),
+      ...taskStop('stop-tool-1', 'stopped-task', 2),
+      ...taskStop('stop-tool-2', 'live-task', 3, true),
+      ...taskStop('stop-tool-3', 'unknown-task', 4),
+    ])
+
+    expect(restored.backgroundAgentTasks['stopped-task']).toMatchObject({
+      taskId: 'stopped-task',
+      toolUseId: 'shell-tool-stopped',
+      status: 'stopped',
+      description: 'Start stopped-task',
+      taskType: 'local_bash',
+    })
+    expect(restored.backgroundAgentTasks['live-task']?.status).toBe('running')
+    expect(restored.backgroundAgentTasks['unknown-task']).toBeUndefined()
+    expect(hasRunningBackgroundTasks({
+      'stopped-task': restored.backgroundAgentTasks['stopped-task']!,
+    })).toBe(false)
   })
 
   it('recognizes manually backgrounded PowerShell from structured tool output', () => {
@@ -2521,6 +4710,29 @@ describe('chatStore history mapping', () => {
     expect(mapped[2]).not.toHaveProperty('teammateFrom')
   })
 
+  it.each([false, true])('preserves mailbox envelopes when projecting a batch (blocks=%s)', (asBlocks) => {
+    const envelopes = [
+      '<teammate-message teammate_id="peer">peer note</teammate-message>',
+      '<teammate-message teammate_id="user">repeat</teammate-message>',
+      '<teammate-message teammate_id="user">repeat</teammate-message>',
+    ]
+    const content = envelopes.join('\n\n')
+    const mapped = mapHistoryMessagesToUiMessages([{
+      id: 'batch',
+      type: 'user',
+      timestamp: '2026-10-26T00:00:00.000Z',
+      content: asBlocks ? [{ type: 'text', text: content }] : content,
+    }], { includeTeammateMessages: true })
+
+    expect(mapped).toHaveLength(1)
+    expect(mapped[0]).toMatchObject({
+      type: 'user_text',
+      transcriptMessageId: 'batch',
+      modelContent: content,
+    })
+    expect(mapped[0]?.type === 'user_text' && mapped[0].content).not.toContain('<teammate-message')
+  })
+
   it('preserves source user ids when restoring array-content user prompts', () => {
     const messages: MessageEntry[] = [
       {
@@ -2571,6 +4783,29 @@ describe('chatStore history mapping', () => {
         }],
       },
     ])
+  })
+
+  it.each(['string', 'blocks', 'replay'])('restores path-only image references as previews through %s', (mode) => {
+    const path = '/private/tmp/uploads/screenshot.PNG'
+    const content = `@"${path}" @"/tmp/notes.md" 看这张图`
+    const mapped = mode === 'replay'
+      ? appendReplayedUserMessage([], content, 1)
+      : mapHistoryMessagesToUiMessages([{
+          id: 'path-image',
+          type: 'user',
+          timestamp: '2026-09-21T00:00:00.000Z',
+          content: mode === 'string' ? content : [{ type: 'text', text: content }],
+        }])
+
+    expect(mapped).toMatchObject([{
+      type: 'user_text',
+      content: '看这张图',
+      modelContent: content,
+      attachments: [
+        { type: 'image', name: 'screenshot.PNG', path },
+        { type: 'file', name: 'notes.md', path: '/tmp/notes.md' },
+      ],
+    }])
   })
 
   it('restores persisted workspace diff comments without exposing the model prompt', () => {
@@ -2880,7 +5115,7 @@ describe('chatStore history mapping', () => {
 
   it('hydrates TodoWrite history into the currently tracked task store only', async () => {
     const todos = [{ content: 'Session task', status: 'in_progress' }]
-    vi.mocked(sessionsApi.getMessages).mockResolvedValueOnce({
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({
       messages: [
         {
           id: 'assistant-todo',
@@ -2908,7 +5143,7 @@ describe('chatStore history mapping', () => {
 
   it('does not hydrate parent-linked SubAgent task history into the session task store', async () => {
     const childTodos = [{ content: 'SubAgent internal task', status: 'completed' }]
-    vi.mocked(sessionsApi.getMessages).mockResolvedValueOnce({
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({
       messages: [
         {
           id: 'child-todo',
@@ -2944,7 +5179,7 @@ describe('chatStore history mapping', () => {
   })
 
   it('marks history task completion dismissed when the user already continued', async () => {
-    vi.mocked(sessionsApi.getMessages).mockResolvedValueOnce({
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({
       messages: [
         {
           id: 'assistant-task',
@@ -2977,7 +5212,7 @@ describe('chatStore history mapping', () => {
 
   it('reloads history task state for the requested session', async () => {
     const todos = [{ content: 'Reloaded task', status: 'pending' }]
-    vi.mocked(sessionsApi.getMessages).mockResolvedValueOnce({
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({
       messages: [
         {
           id: 'assistant-todo',
@@ -3002,7 +5237,7 @@ describe('chatStore history mapping', () => {
   })
 
   it('clears reloaded task state after completed history is followed by a user turn', async () => {
-    vi.mocked(sessionsApi.getMessages).mockResolvedValueOnce({
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({
       messages: [
         {
           id: 'assistant-task',
@@ -3732,6 +5967,84 @@ describe('chatStore history mapping', () => {
     ])
   })
 
+  it('preserves existing and live slashCommands when initial connectToSession discovery fails', async () => {
+    const id = 'slash-failure-session'
+    const existingPluginCommand = {
+      name: 'nexuskit:nk-build',
+      description: 'Build with NexusKit',
+      kind: 'command' as const,
+      source: 'plugin' as const,
+    }
+    let rejectInitial!: (error: Error) => void
+    vi.mocked(sessionsApi.getSlashCommands)
+      .mockImplementationOnce(
+        () => new Promise((_resolve, reject) => { rejectInitial = reject }),
+      )
+      .mockResolvedValueOnce({
+        commands: [existingPluginCommand],
+      })
+    useChatStore.setState({
+      sessions: {
+        [id]: makeSession({
+          connectionState: 'disconnected',
+          slashCommands: [existingPluginCommand],
+        }),
+      },
+    })
+
+    useChatStore.getState().connectToSession(id, { prewarm: false, applyRuntimeSelection: false })
+    expect(useChatStore.getState().sessions[id]?.slashCommands).toEqual([existingPluginCommand])
+
+    rejectInitial(new Error('transient error'))
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    expect(useChatStore.getState().sessions[id]?.slashCommands).toEqual([existingPluginCommand])
+    useChatStore.getState().disconnectSession(id)
+  })
+
+  it('does not clobber live CLI slash_commands with a late initial getSlashCommands response', async () => {
+    const id = 'slash-race-session'
+    const staleInitialCommand = {
+      name: 'stale-only',
+      description: 'Pre-CLI fallback command',
+      kind: 'command' as const,
+    }
+    const liveCliCommand = {
+      name: 'nexuskit:nk-build',
+      description: 'Live CLI plugin command',
+      kind: 'command' as const,
+      source: 'plugin' as const,
+    }
+
+    let resolveInitial!: (value: { commands: typeof staleInitialCommand[] }) => void
+    vi.mocked(sessionsApi.getSlashCommands)
+      .mockImplementationOnce(
+        () => new Promise((resolve) => { resolveInitial = resolve }),
+      )
+      .mockResolvedValueOnce({
+        commands: [liveCliCommand],
+      })
+
+    useChatStore.getState().connectToSession(id, { prewarm: false, applyRuntimeSelection: false })
+
+    // Live CLI slash_commands event arrives while the initial HTTP discovery is still in flight.
+    useChatStore.getState().handleServerMessage(id, {
+      type: 'system_notification',
+      subtype: 'slash_commands',
+      data: [liveCliCommand],
+    })
+    await Promise.resolve()
+
+    expect(useChatStore.getState().sessions[id]?.slashCommands).toEqual([liveCliCommand])
+
+    // Now the stale pre-CLI request resolves late; it must not overwrite the live CLI list.
+    resolveInitial({ commands: [staleInitialCommand] })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    expect(useChatStore.getState().sessions[id]?.slashCommands).toEqual([liveCliCommand])
+    useChatStore.getState().disconnectSession(id)
+  })
+
   it('syncs live TodoWrite tool input into the task store for that session', () => {
     const todos = [{ content: 'Live todo', status: 'in_progress' }]
     useChatStore.setState({
@@ -3827,6 +6140,101 @@ describe('chatStore history mapping', () => {
     ])
   })
 
+  it('replays OAuth Fast and confirms both enabling and disabling without treating the old ack as current', () => {
+    const enabled = { providerId: 'openai-official', modelId: 'gpt-6-sol', effortLevel: 'high' as const, openAIFastMode: true }
+    useSessionRuntimeStore.getState().setSelection(TEST_SESSION_ID, enabled)
+    useChatStore.getState().connectToSession(TEST_SESSION_ID, { prewarm: false, minimalBootstrap: true })
+    expect(sendMock).toHaveBeenCalledWith(TEST_SESSION_ID, { type: 'set_runtime_config', ...enabled })
+
+    const disabled = { ...enabled, openAIFastMode: false }
+    useSessionRuntimeStore.getState().setSelection(TEST_SESSION_ID, disabled)
+    useChatStore.getState().setSessionRuntime(TEST_SESSION_ID, disabled)
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, { type: 'runtime_config_applied', ...enabled })
+    expect(useSessionRuntimeStore.getState().selections[TEST_SESSION_ID]).toEqual(disabled)
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, { type: 'runtime_config_applied', ...disabled })
+    expect(useSessionRuntimeStore.getState().selections[TEST_SESSION_ID]).toEqual(disabled)
+    expect(sendMock).toHaveBeenLastCalledWith(TEST_SESSION_ID, { type: 'set_runtime_config', ...disabled })
+  })
+
+  it.each(['reconnect', 'send'] as const)('recovers a removed provider before %s without replaying its stale model or effort', (action) => {
+    useSettingsStore.setState({ effortLevel: 'high' })
+    providerStoreSnapshot.hasLoadedProviders = true
+    providerStoreSnapshot.activeId = 'replacement'
+    providerStoreSnapshot.providers = [{
+      id: 'replacement', presetId: 'custom', name: 'Replacement', apiKey: 'fixture',
+      baseUrl: 'http://127.0.0.1:1', apiFormat: 'anthropic',
+      models: { main: 'current-model', haiku: '', sonnet: '', opus: '' },
+    }]
+    useSessionRuntimeStore.getState().setSelection(TEST_SESSION_ID, {
+      providerId: 'deleted-provider', modelId: 'old-model', effortLevel: 'max',
+    })
+    if (action === 'reconnect') {
+      useChatStore.getState().connectToSession(TEST_SESSION_ID, { prewarm: false, minimalBootstrap: true })
+    } else {
+      useChatStore.getState().sendMessage(TEST_SESSION_ID, 'continue')
+    }
+    const expected = { providerId: 'replacement', modelId: 'current-model', effortLevel: 'high' }
+    expect(sendMock.mock.calls[0]).toEqual([TEST_SESSION_ID, { type: 'set_runtime_config', ...expected }])
+    expect(useSessionRuntimeStore.getState().selections[TEST_SESSION_ID]).toEqual(expected)
+    if (action === 'send') {
+      expect(sendMock.mock.calls[1]).toEqual([TEST_SESSION_ID, { type: 'user_message', content: 'continue', attachments: undefined }])
+    }
+  })
+
+  it.each([true, false])('reconciles restored raw runtime models before reconnect and the next turn (1m=%s)', (enabled) => {
+    const model = 'deepseek-v4.1-flash-expires-on-0910'
+    providerStoreSnapshot.providers = [{
+      id: 'provider-1', presetId: 'custom', name: 'DeepSeek', apiKey: 'fixture',
+      baseUrl: 'http://127.0.0.1:1', apiFormat: 'anthropic',
+      models: { main: model, haiku: '', sonnet: '', opus: '' },
+      model1mSupport: { main: enabled, fable: false, haiku: false, sonnet: false, opus: false },
+    }]
+    const staleSelection = { providerId: 'provider-1', modelId: `${model}${enabled ? '' : '[1m]'}`, effortLevel: 'high' as const }
+    const expectedSelection = { ...staleSelection, modelId: `${model}${enabled ? '[1m]' : ''}` }
+    useSessionRuntimeStore.getState().setSelection(TEST_SESSION_ID, staleSelection)
+    useChatStore.getState().connectToSession(TEST_SESSION_ID, { prewarm: false, minimalBootstrap: true })
+    expect(sendMock).toHaveBeenCalledWith(TEST_SESSION_ID, { type: 'set_runtime_config', ...expectedSelection })
+
+    // An edit during a busy turn is deferred until the next user message.
+    useSessionRuntimeStore.getState().setSelection(TEST_SESSION_ID, staleSelection)
+    sendMock.mockClear()
+    useChatStore.getState().sendMessage(TEST_SESSION_ID, 'continue')
+    expect(sendMock.mock.calls.slice(0, 2)).toEqual([
+      [TEST_SESSION_ID, { type: 'set_runtime_config', ...expectedSelection }],
+      [TEST_SESSION_ID, { type: 'user_message', content: 'continue', attachments: undefined }],
+    ])
+    expect(useSessionRuntimeStore.getState().selections[TEST_SESSION_ID]).toEqual(expectedSelection)
+  })
+
+  it('pins current provider capabilities before sending an older implicit-default session', () => {
+    providerStoreSnapshot.activeId = 'provider-1'
+    providerStoreSnapshot.providers = [{
+      id: 'provider-1', presetId: 'custom', name: 'DeepSeek', apiKey: 'fixture',
+      baseUrl: 'http://127.0.0.1:1', apiFormat: 'anthropic',
+      models: { main: 'deepseek-v4.1', haiku: '', sonnet: '', opus: '' },
+      model1mSupport: { main: true, fable: false, haiku: false, sonnet: false, opus: false },
+    }]
+    useChatStore.getState().sendMessage(TEST_SESSION_ID, 'continue')
+    expect(sendMock.mock.calls.slice(0, 2)).toEqual([
+      [TEST_SESSION_ID, { type: 'set_runtime_config', providerId: 'provider-1', modelId: 'deepseek-v4.1[1m]', effortLevel: 'max' }],
+      [TEST_SESSION_ID, { type: 'user_message', content: 'continue', attachments: undefined }],
+    ])
+  })
+
+  it('sends an implicit old session with the non-main model and effort shown from settings', () => {
+    providerStoreSnapshot.activeId = 'provider-1'
+    providerStoreSnapshot.providers = [{
+      id: 'provider-1', presetId: 'zhipuglm', name: 'GLM', apiKey: 'fixture',
+      baseUrl: 'http://127.0.0.1:1', apiFormat: 'anthropic',
+      models: { main: 'glm-5.2', haiku: '', sonnet: 'glm-5.3', opus: '' },
+    }]
+    useSettingsStore.setState({ currentModel: { id: 'glm-5.3', name: 'GLM', context: '', description: '' }, effortLevel: 'high' })
+    useChatStore.getState().sendMessage(TEST_SESSION_ID, 'continue')
+    expect(sendMock.mock.calls[0]).toEqual([TEST_SESSION_ID, {
+      type: 'set_runtime_config', providerId: 'provider-1', modelId: 'glm-5.3', effortLevel: 'high',
+    }])
+  })
+
   it('does not prewarm unknown desktop sessions when connecting', () => {
     useChatStore.getState().connectToSession(TEST_SESSION_ID)
 
@@ -3892,11 +6300,1568 @@ describe('chatStore history mapping', () => {
     })
 
     expect(fetchSessionTasksMock).not.toHaveBeenCalled()
-    expect(sessionsApi.getMessages).not.toHaveBeenCalled()
+    expect(sessionsApi.getFullHistory).not.toHaveBeenCalled()
     expect(sessionsApi.getSlashCommands).not.toHaveBeenCalled()
+
+    const onConnectionState = connectionStateHandlers.get(TEST_SESSION_ID)
+    onConnectionState?.('reconnecting')
+    onConnectionState?.('connected')
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'session_state',
+      turnState: 'running',
+    })
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'message_complete',
+      usage: { input_tokens: 1, output_tokens: 1 },
+    })
+
+    expect(sessionsApi.getFullHistory).not.toHaveBeenCalled()
   })
 
-  it('blocks sends across reconnects until a fresh authoritative snapshot arrives', () => {
+  it('uses terminal backfill when a reconnected minimal client is promoted', async () => {
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({
+      messages: [{
+        id: 'durable-after-minimal-promotion',
+        type: 'assistant',
+        timestamp: '2026-09-02T00:00:00.000Z',
+        content: 'durable after minimal promotion',
+      }],
+    })
+    useChatStore.getState().connectToSession(TEST_SESSION_ID, {
+      prewarm: false,
+      applyRuntimeSelection: false,
+      minimalBootstrap: true,
+    })
+    useChatStore.setState((state) => ({
+      sessions: {
+        ...state.sessions,
+        [TEST_SESSION_ID]: {
+          ...state.sessions[TEST_SESSION_ID]!,
+          connectionState: 'connected',
+          chatState: 'thinking',
+          messages: [{
+            id: 'stale-minimal-reconnect-row',
+            type: 'assistant_text',
+            content: 'stale minimal reconnect row',
+            timestamp: 1,
+          }],
+          streamingText: 'stale minimal reconnect partial',
+        },
+      },
+    }))
+    const onConnectionState = connectionStateHandlers.get(TEST_SESSION_ID)
+
+    onConnectionState?.('reconnecting')
+    onConnectionState?.('connected')
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'session_state',
+      turnState: 'idle',
+    })
+    expect(sessionsApi.getFullHistory).not.toHaveBeenCalled()
+
+    useChatStore.getState().connectToSession(TEST_SESSION_ID, {
+      prewarm: false,
+      applyRuntimeSelection: false,
+    })
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(1)
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+
+    const messages = useChatStore.getState().sessions[TEST_SESSION_ID]?.messages ?? []
+    expect(messages).toContainEqual(expect.objectContaining({
+      type: 'assistant_text',
+      content: 'durable after minimal promotion',
+    }))
+    expect(messages).not.toContainEqual(expect.objectContaining({
+      content: 'stale minimal reconnect partial',
+    }))
+    expect(messages).not.toContainEqual(expect.objectContaining({
+      content: 'stale minimal reconnect row',
+    }))
+  })
+
+  it('keeps initial cold history when the first socket attempt fails and backfills the gap after sync', async () => {
+    let resolveInitialHistory!: (value: { messages: MessageEntry[] }) => void
+    let resolveReconnectHistory!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockReturnValueOnce(new Promise((resolve) => {
+        resolveInitialHistory = resolve
+      }))
+      .mockReturnValueOnce(new Promise((resolve) => {
+        resolveReconnectHistory = resolve
+      }))
+
+    useChatStore.getState().connectToSession(TEST_SESSION_ID, {
+      prewarm: false,
+      applyRuntimeSelection: false,
+    })
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(1)
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('loading')
+    })
+    const onConnectionState = connectionStateHandlers.get(TEST_SESSION_ID)
+    expect(onConnectionState).toBeTypeOf('function')
+
+    // The socket has never reached connected. Its first handshake failure must
+    // not invalidate the normal cold REST request that is already in flight.
+    onConnectionState?.('reconnecting')
+    resolveInitialHistory({
+      messages: [{
+        id: 'durable-before-first-ws-open',
+        type: 'assistant',
+        timestamp: '2026-09-02T00:00:00.000Z',
+        content: 'history must still hydrate',
+      }],
+    })
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.messages).toContainEqual(
+      expect.objectContaining({ content: 'history must still hydrate' }),
+    )
+
+    // The recovered transport still sends sync_state. That snapshot must start
+    // a second lossless request for rows persisted during the socket gap.
+    onConnectionState?.('connected')
+    // It can close again before the queued sync_state is delivered. The first
+    // gap marker must still win over this later connected -> reconnecting edge.
+    onConnectionState?.('reconnecting')
+    onConnectionState?.('connected')
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'session_state',
+      turnState: 'running',
+      activeBackgroundTaskIds: [],
+    })
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(2)
+    })
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'system_notification',
+      subtype: 'task_progress',
+      data: {
+        task_id: 'task-after-initial-gap',
+        tool_use_id: 'tool-after-initial-gap',
+        summary: 'live progress after the initial gap',
+      },
+    })
+    resolveReconnectHistory({
+      messages: [{
+        id: 'durable-during-initial-socket-gap',
+        type: 'assistant',
+        timestamp: '2026-09-02T00:00:01.000Z',
+        content: 'persisted while the first socket was unavailable',
+      }],
+    })
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+
+    const session = useChatStore.getState().sessions[TEST_SESSION_ID]
+    expect(session?.messages).toContainEqual(expect.objectContaining({
+      content: 'persisted while the first socket was unavailable',
+    }))
+    expect(session?.messages).toContainEqual(expect.objectContaining({
+      type: 'background_task',
+      task: expect.objectContaining({
+        taskId: 'task-after-initial-gap',
+        summary: 'live progress after the initial gap',
+      }),
+    }))
+    if (session?.elapsedTimer) clearInterval(session.elapsedTimer)
+  })
+
+  it('keeps initial cold REST after the socket connects and drops before hydration', async () => {
+    let resolveHistory!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(new Promise((resolve) => {
+      resolveHistory = resolve
+    }))
+
+    useChatStore.getState().connectToSession(TEST_SESSION_ID, {
+      prewarm: false,
+      applyRuntimeSelection: false,
+    })
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(1)
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('loading')
+    })
+    const onConnectionState = connectionStateHandlers.get(TEST_SESSION_ID)
+
+    onConnectionState?.('connected')
+    onConnectionState?.('reconnecting')
+    resolveHistory({
+      messages: [{
+        id: 'durable-before-early-drop',
+        type: 'assistant',
+        timestamp: '2026-09-02T00:00:00.000Z',
+        content: 'cold REST must remain useful',
+      }],
+    })
+
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.messages).toContainEqual(
+      expect.objectContaining({ content: 'cold REST must remain useful' }),
+    )
+  })
+
+  it('keeps user and error rows received before pre-hydration gap sync_state', async () => {
+    let resolveInitialHistory!: (value: { messages: MessageEntry[] }) => void
+    let resolveReconnectHistory!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockReturnValueOnce(new Promise((resolve) => {
+        resolveInitialHistory = resolve
+      }))
+      .mockReturnValueOnce(new Promise((resolve) => {
+        resolveReconnectHistory = resolve
+      }))
+
+    useChatStore.getState().connectToSession(TEST_SESSION_ID, {
+      prewarm: false,
+      applyRuntimeSelection: false,
+    })
+    const onConnectionState = connectionStateHandlers.get(TEST_SESSION_ID)
+    onConnectionState?.('reconnecting')
+    resolveInitialHistory({ messages: [] })
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+
+    onConnectionState?.('connected')
+    useChatStore.getState().sendMessage(TEST_SESSION_ID, '/clear foo')
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'error',
+      code: 'INVALID_COMMAND',
+      message: 'Usage: /clear',
+    })
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'session_state',
+      turnState: 'idle',
+    })
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(2)
+    })
+    resolveReconnectHistory({ messages: [] })
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+
+    const messages = useChatStore.getState().sessions[TEST_SESSION_ID]?.messages ?? []
+    expect(messages).toContainEqual(expect.objectContaining({
+      type: 'user_text',
+      content: '/clear foo',
+    }))
+    expect(messages).toContainEqual(expect.objectContaining({
+      type: 'error',
+      message: 'Usage: /clear',
+    }))
+  })
+
+  it('rebases an applied cold snapshot before the pre-hydration running backfill', async () => {
+    let resolveInitialHistory!: (value: { messages: MessageEntry[] }) => void
+    let resolveReconnectHistory!: (value: { messages: MessageEntry[] }) => void
+    const initialTodos = [{ content: 'old durable task', status: 'pending' }]
+    const latestTodos = [{ content: 'latest durable task', status: 'in_progress' }]
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockReturnValueOnce(new Promise((resolve) => {
+        resolveInitialHistory = resolve
+      }))
+      .mockReturnValueOnce(new Promise((resolve) => {
+        resolveReconnectHistory = resolve
+      }))
+    cliTaskStoreSnapshot.sessionId = TEST_SESSION_ID
+    cliTaskStoreSnapshot.tasks = []
+    setTasksFromTodosMock.mockImplementation((todos, targetSessionId) => {
+      cliTaskStoreSnapshot.sessionId = targetSessionId ?? null
+      cliTaskStoreSnapshot.tasks = (
+        todos as Array<{ content: string; status: string }>
+      ).map((todo, index) => ({
+        id: String(index + 1),
+        subject: todo.content,
+        status: todo.status,
+      }))
+    })
+
+    useChatStore.getState().connectToSession(TEST_SESSION_ID, {
+      prewarm: false,
+      applyRuntimeSelection: false,
+    })
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(1)
+    })
+    const onConnectionState = connectionStateHandlers.get(TEST_SESSION_ID)
+    onConnectionState?.('connected')
+    onConnectionState?.('reconnecting')
+    resolveInitialHistory({
+      messages: [
+        {
+          id: 'pre-hydration-old-tools',
+          type: 'assistant',
+          timestamp: '2026-09-02T00:00:00.000Z',
+          usage: { input_tokens: 10, output_tokens: 2 },
+          content: [
+            {
+              type: 'tool_use',
+              id: 'pre-hydration-read',
+              name: 'Read',
+              input: { file_path: 'old.ts' },
+            },
+            {
+              type: 'tool_use',
+              id: 'pre-hydration-todo',
+              name: 'TodoWrite',
+              input: { todos: initialTodos },
+            },
+          ],
+        },
+        {
+          id: 'pre-hydration-old-results',
+          type: 'user',
+          timestamp: '2026-09-02T00:00:01.000Z',
+          content: [
+            {
+              type: 'tool_result',
+              tool_use_id: 'pre-hydration-read',
+              content: 'old result',
+              is_error: false,
+            },
+            {
+              type: 'tool_result',
+              tool_use_id: 'pre-hydration-todo',
+              content: 'old todo result',
+              is_error: false,
+            },
+          ],
+        },
+      ],
+    })
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+    expect(cliTaskStoreSnapshot.tasks).toContainEqual(expect.objectContaining({
+      subject: 'old durable task',
+    }))
+
+    onConnectionState?.('connected')
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'session_state',
+      turnState: 'running',
+      activeBackgroundTaskIds: [],
+    })
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(2)
+    })
+    resolveReconnectHistory({
+      messages: [
+        {
+          id: 'pre-hydration-latest-tools',
+          type: 'assistant',
+          timestamp: '2026-09-02T00:00:02.000Z',
+          usage: { input_tokens: 20, output_tokens: 3 },
+          content: [
+            {
+              type: 'tool_use',
+              id: 'pre-hydration-read',
+              name: 'Read',
+              input: { file_path: 'latest.ts' },
+            },
+            {
+              type: 'tool_use',
+              id: 'pre-hydration-todo',
+              name: 'TodoWrite',
+              input: { todos: latestTodos },
+            },
+          ],
+        },
+        {
+          id: 'pre-hydration-latest-results',
+          type: 'user',
+          timestamp: '2026-09-02T00:00:03.000Z',
+          content: [
+            {
+              type: 'tool_result',
+              tool_use_id: 'pre-hydration-read',
+              content: 'latest result',
+              is_error: false,
+            },
+            {
+              type: 'tool_result',
+              tool_use_id: 'pre-hydration-todo',
+              content: 'latest todo result',
+              is_error: false,
+            },
+          ],
+        },
+      ],
+    })
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+
+    const session = useChatStore.getState().sessions[TEST_SESSION_ID]
+    const readTool = session?.messages.find((message) =>
+      message.type === 'tool_use' && message.toolUseId === 'pre-hydration-read')
+    expect(readTool).toMatchObject({
+      input: { file_path: 'latest.ts' },
+    })
+    expect(session?.messages).toContainEqual(expect.objectContaining({
+      type: 'tool_result',
+      toolUseId: 'pre-hydration-read',
+      content: 'latest result',
+    }))
+    expect(session?.tokenUsage).toEqual({ input_tokens: 20, output_tokens: 3 })
+    expect(cliTaskStoreSnapshot.tasks).toContainEqual(expect.objectContaining({
+      subject: 'latest durable task',
+      status: 'in_progress',
+    }))
+    expect(cliTaskStoreSnapshot.tasks).not.toContainEqual(expect.objectContaining({
+      subject: 'old durable task',
+    }))
+    if (session?.elapsedTimer) clearInterval(session.elapsedTimer)
+  })
+
+  it('keeps L2 tool payload when Stop only mutates an L1-restored tool status', async () => {
+    let resolveInitialHistory!: (value: { messages: MessageEntry[] }) => void
+    let resolveReconnectHistory!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockReturnValueOnce(new Promise((resolve) => {
+        resolveInitialHistory = resolve
+      }))
+      .mockReturnValueOnce(new Promise((resolve) => {
+        resolveReconnectHistory = resolve
+      }))
+
+    useChatStore.getState().connectToSession(TEST_SESSION_ID, {
+      prewarm: false,
+      applyRuntimeSelection: false,
+    })
+    const onConnectionState = connectionStateHandlers.get(TEST_SESSION_ID)
+    onConnectionState?.('connected')
+    onConnectionState?.('reconnecting')
+
+    // Deliberately omit tool_result so Stop copy-on-writes this L1 row while
+    // retaining the payload object that came from the older REST response.
+    resolveInitialHistory({
+      messages: [{
+        id: 'shared-tool-message',
+        type: 'assistant',
+        timestamp: '2026-09-02T00:00:00.000Z',
+        parentToolUseId: 'parent-old',
+        content: [{
+          type: 'tool_use',
+          id: 'tool-1',
+          original_tool_use_id: 'original-old',
+          name: 'unknown',
+          input: { file_path: 'old.ts' },
+        }],
+      }],
+    })
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+
+    onConnectionState?.('connected')
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'session_state',
+      turnState: 'running',
+      activeBackgroundTaskIds: [],
+    })
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(2)
+    })
+
+    useChatStore.getState().stopGeneration(TEST_SESSION_ID)
+    resolveReconnectHistory({
+      messages: [{
+        id: 'shared-tool-message',
+        type: 'assistant',
+        timestamp: '2026-09-02T00:00:01.000Z',
+        parentToolUseId: 'parent-latest',
+        content: [{
+          type: 'tool_use',
+          id: 'tool-1',
+          original_tool_use_id: 'original-latest',
+          name: 'Read',
+          input: { file_path: 'latest.ts' },
+        }],
+      }],
+    })
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+
+    const tool = useChatStore
+      .getState()
+      .sessions[TEST_SESSION_ID]
+      ?.messages.find((message) =>
+        message.type === 'tool_use' && message.toolUseId === 'tool-1')
+    expect(tool).toMatchObject({
+      toolName: 'Read',
+      originalToolUseId: 'original-latest',
+      parentToolUseId: 'parent-latest',
+      input: { file_path: 'latest.ts' },
+      isPending: false,
+      status: 'stopped',
+    })
+  })
+
+  it('separates inherited pending payload from an authoritative live completion over L2', async () => {
+    let resolveInitialHistory!: (value: { messages: MessageEntry[] }) => void
+    let resolveReconnectHistory!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockReturnValueOnce(new Promise((resolve) => {
+        resolveInitialHistory = resolve
+      }))
+      .mockReturnValueOnce(new Promise((resolve) => {
+        resolveReconnectHistory = resolve
+      }))
+
+    useChatStore.getState().connectToSession(TEST_SESSION_ID, {
+      prewarm: false,
+      applyRuntimeSelection: false,
+    })
+    const onConnectionState = connectionStateHandlers.get(TEST_SESSION_ID)
+    onConnectionState?.('connected')
+    onConnectionState?.('reconnecting')
+    resolveInitialHistory({
+      messages: [{
+        id: 'l1-content-start-tool',
+        type: 'assistant',
+        timestamp: '2026-09-02T00:00:00.000Z',
+        content: [{
+          type: 'tool_use',
+          id: 'content-start-tool',
+          name: 'Read',
+          input: { file_path: 'old.ts' },
+        }, {
+          type: 'tool_use',
+          id: 'complete-tool',
+          name: 'Write',
+          input: { file_path: 'old-complete.ts' },
+        }, {
+          type: 'tool_use',
+          id: 'ask-tool',
+          name: 'AskUserQuestion',
+          input: { questions: [{ question: 'old question' }] },
+        }],
+      }],
+    })
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+
+    onConnectionState?.('connected')
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'session_state',
+      turnState: 'running',
+      activeBackgroundTaskIds: [],
+    })
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(2)
+    })
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'content_start',
+      blockType: 'tool_use',
+      toolName: 'Read',
+      toolUseId: 'content-start-tool',
+    })
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'tool_use_complete',
+      toolName: 'Write',
+      toolUseId: 'complete-tool',
+      input: { file_path: 'live-complete.ts' },
+    })
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'content_start',
+      blockType: 'tool_use',
+      toolName: 'AskUserQuestion',
+      toolUseId: 'ask-tool',
+    })
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'content_delta',
+      toolInput: '{"placeholder":"streamed before permission"',
+    })
+    await vi.waitFor(() => {
+      expect(useChatStore
+        .getState()
+        .sessions[TEST_SESSION_ID]
+        ?.messages.find((message) =>
+          message.type === 'tool_use' && message.toolUseId === 'ask-tool'))
+        .toMatchObject({
+          partialInput: '{"placeholder":"streamed before permission"',
+        })
+    })
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'permission_request',
+      requestId: 'ask-permission',
+      toolName: 'AskUserQuestion',
+      toolUseId: 'ask-tool',
+      input: { questions: [{ question: 'live question' }] },
+    })
+
+    resolveReconnectHistory({
+      messages: [{
+        id: 'l2-content-start-tool',
+        type: 'assistant',
+        timestamp: '2026-09-02T00:00:01.000Z',
+        content: [{
+          type: 'tool_use',
+          id: 'content-start-tool',
+          name: 'Read',
+          input: { file_path: 'latest.ts' },
+        }, {
+          type: 'tool_use',
+          id: 'complete-tool',
+          name: 'Write',
+          input: { file_path: 'latest-complete.ts' },
+        }, {
+          type: 'tool_use',
+          id: 'ask-tool',
+          name: 'AskUserQuestion',
+          input: { questions: [{ question: 'durable question' }] },
+        }],
+      }],
+    })
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+
+    const session = useChatStore.getState().sessions[TEST_SESSION_ID]
+    expect(session?.messages).toContainEqual(expect.objectContaining({
+      type: 'tool_use',
+      toolUseId: 'content-start-tool',
+      input: { file_path: 'latest.ts' },
+      isPending: true,
+    }))
+    expect(session?.messages).toContainEqual(expect.objectContaining({
+      type: 'tool_use',
+      toolUseId: 'complete-tool',
+      input: { file_path: 'live-complete.ts' },
+      isPending: false,
+    }))
+    expect(session?.messages).toContainEqual(expect.objectContaining({
+      type: 'tool_use',
+      toolUseId: 'ask-tool',
+      input: { questions: [{ question: 'live question' }] },
+      isPending: false,
+      partialInput: undefined,
+    }))
+    if (session?.elapsedTimer) clearInterval(session.elapsedTimer)
+  })
+
+  it('applies only a live partial tool-input delta over the L2 durable payload', async () => {
+    let resolveInitialHistory!: (value: { messages: MessageEntry[] }) => void
+    let resolveReconnectHistory!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockReturnValueOnce(new Promise((resolve) => {
+        resolveInitialHistory = resolve
+      }))
+      .mockReturnValueOnce(new Promise((resolve) => {
+        resolveReconnectHistory = resolve
+      }))
+
+    useChatStore.getState().connectToSession(TEST_SESSION_ID, {
+      prewarm: false,
+      applyRuntimeSelection: false,
+    })
+    const onConnectionState = connectionStateHandlers.get(TEST_SESSION_ID)
+    onConnectionState?.('connected')
+    onConnectionState?.('reconnecting')
+    resolveInitialHistory({
+      messages: [{
+        id: 'l1-partial-tool',
+        type: 'assistant',
+        timestamp: '2026-09-02T00:00:00.000Z',
+        content: [{
+          type: 'tool_use',
+          id: 'partial-tool',
+          name: 'Read',
+          input: { file_path: 'old.ts', limit: 1 },
+        }],
+      }],
+    })
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+
+    onConnectionState?.('connected')
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'session_state',
+      turnState: 'running',
+      activeBackgroundTaskIds: [],
+    })
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(2)
+    })
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'content_start',
+      blockType: 'tool_use',
+      toolName: 'Read',
+      toolUseId: 'partial-tool',
+    })
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'content_delta',
+      toolInput: '{"file_path":"live.ts"',
+    })
+    await vi.waitFor(() => {
+      expect(useChatStore
+        .getState()
+        .sessions[TEST_SESSION_ID]
+        ?.messages.find((message) =>
+          message.type === 'tool_use' && message.toolUseId === 'partial-tool'))
+        .toMatchObject({ input: { file_path: 'live.ts', limit: 1 } })
+    })
+
+    resolveReconnectHistory({
+      messages: [{
+        id: 'l2-partial-tool',
+        type: 'assistant',
+        timestamp: '2026-09-02T00:00:01.000Z',
+        content: [{
+          type: 'tool_use',
+          id: 'partial-tool',
+          name: 'Read',
+          input: { file_path: 'latest.ts', limit: 2 },
+        }],
+      }],
+    })
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+
+    const session = useChatStore.getState().sessions[TEST_SESSION_ID]
+    expect(session?.messages).toContainEqual(expect.objectContaining({
+      type: 'tool_use',
+      toolUseId: 'partial-tool',
+      input: { file_path: 'live.ts', limit: 2 },
+      isPending: true,
+    }))
+    if (session?.elapsedTimer) clearInterval(session.elapsedTimer)
+  })
+
+  it('does not let a pre-gap reload completion cancel the recovered socket backfill', async () => {
+    let resolveInitialHistory!: (value: { messages: MessageEntry[] }) => void
+    let resolveReloadHistory!: (value: { messages: MessageEntry[] }) => void
+    let resolveReconnectHistory!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockReturnValueOnce(new Promise((resolve) => {
+        resolveInitialHistory = resolve
+      }))
+      .mockReturnValueOnce(new Promise((resolve) => {
+        resolveReloadHistory = resolve
+      }))
+      .mockReturnValueOnce(new Promise((resolve) => {
+        resolveReconnectHistory = resolve
+      }))
+
+    useChatStore.getState().connectToSession(TEST_SESSION_ID, {
+      prewarm: false,
+      applyRuntimeSelection: false,
+    })
+    const reload = useChatStore.getState().reloadHistory(TEST_SESSION_ID, { messages: [] })
+    const onConnectionState = connectionStateHandlers.get(TEST_SESSION_ID)
+    onConnectionState?.('connected')
+    onConnectionState?.('reconnecting')
+
+    resolveInitialHistory({
+      messages: [{
+        id: 'pre-gap-cold-row',
+        type: 'assistant',
+        timestamp: '2026-09-02T00:00:00.000Z',
+        content: 'initial cold row',
+      }],
+    })
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(2)
+    })
+    resolveReloadHistory({
+      messages: [{
+        id: 'pre-gap-reload-row',
+        type: 'assistant',
+        timestamp: '2026-09-02T00:00:01.000Z',
+        content: 'reload completed during the socket gap',
+      }],
+    })
+    await reload
+
+    onConnectionState?.('connected')
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'session_state',
+      turnState: 'running',
+      activeBackgroundTaskIds: [],
+    })
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(3)
+    })
+    resolveReconnectHistory({
+      messages: [{
+        id: 'recovered-gap-row',
+        type: 'assistant',
+        timestamp: '2026-09-02T00:00:02.000Z',
+        content: 'authoritative history after socket recovery',
+      }],
+    })
+
+    await vi.waitFor(() => {
+      const session = useChatStore.getState().sessions[TEST_SESSION_ID]
+      expect(session?.historyStatus).toBe('ready')
+      expect(session?.historyHydrated).toBe(true)
+    })
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.messages).toContainEqual(
+      expect.objectContaining({
+        content: 'authoritative history after socket recovery',
+      }),
+    )
+  })
+
+  it('keeps post-gap live state through a queued reload and recovered backfill', async () => {
+    let resolveInitialHistory!: (value: {
+      messages: MessageEntry[]
+      taskNotifications: AgentTaskNotification[]
+    }) => void
+    let resolveReloadHistory!: (value: {
+      messages: MessageEntry[]
+      taskNotifications: AgentTaskNotification[]
+    }) => void
+    let resolveReconnectHistory!: (value: {
+      messages: MessageEntry[]
+      taskNotifications: AgentTaskNotification[]
+    }) => void
+    const staleTodos = [{ content: 'stale queued-reload task', status: 'pending' }]
+    const liveTodos = [{ content: 'live queued-reload task', status: 'in_progress' }]
+    const staleNotification: AgentTaskNotification = {
+      taskId: 'queued-reload-agent-task',
+      toolUseId: 'queued-reload-agent-tool',
+      workflowRunId: 'queued-reload-workflow',
+      status: 'completed',
+      summary: 'stale completed attempt',
+    }
+    const staleSnapshot = {
+      messages: [
+        {
+          id: 'queued-reload-stale-goal',
+          type: 'system' as const,
+          timestamp: '2026-09-02T00:00:00.000Z',
+          content: '<local-command-stdout>Goal set: stale queued goal</local-command-stdout>',
+        },
+        {
+          id: 'queued-reload-stale-state',
+          type: 'assistant' as const,
+          timestamp: '2026-09-02T00:00:01.000Z',
+          usage: { input_tokens: 10, output_tokens: 2 },
+          content: [{
+            type: 'tool_use' as const,
+            id: 'queued-reload-live-todo',
+            name: 'TodoWrite',
+            input: { todos: staleTodos },
+          }],
+        },
+      ],
+      taskNotifications: [staleNotification],
+    }
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockReturnValueOnce(new Promise((resolve) => {
+        resolveInitialHistory = resolve
+      }))
+      .mockReturnValueOnce(new Promise((resolve) => {
+        resolveReloadHistory = resolve
+      }))
+      .mockReturnValueOnce(new Promise((resolve) => {
+        resolveReconnectHistory = resolve
+      }))
+    cliTaskStoreSnapshot.sessionId = TEST_SESSION_ID
+    cliTaskStoreSnapshot.tasks = []
+    setTasksFromTodosMock.mockImplementation((todos, targetSessionId) => {
+      cliTaskStoreSnapshot.sessionId = targetSessionId ?? null
+      cliTaskStoreSnapshot.tasks = (
+        todos as Array<{ content: string; status: string }>
+      ).map((todo, index) => ({
+        id: String(index + 1),
+        subject: todo.content,
+        status: todo.status,
+      }))
+    })
+
+    useChatStore.getState().connectToSession(TEST_SESSION_ID, {
+      prewarm: false,
+      applyRuntimeSelection: false,
+    })
+    useChatStore.setState((state) => ({
+      sessions: {
+        ...state.sessions,
+        [TEST_SESSION_ID]: {
+          ...state.sessions[TEST_SESSION_ID]!,
+          backgroundAgentTasks: {
+            [staleNotification.taskId]: {
+              ...staleNotification,
+              taskType: 'local_agent',
+              startedAt: 1,
+              updatedAt: 2,
+            },
+          },
+          agentTaskNotifications: {
+            [staleNotification.toolUseId]: staleNotification,
+          },
+        },
+      },
+    }))
+    const sessionBeforeReload = useChatStore.getState().sessions[TEST_SESSION_ID]!
+    const reload = useChatStore.getState().reloadHistory(TEST_SESSION_ID, {
+      messages: sessionBeforeReload.messages,
+      backgroundAgentTasks: sessionBeforeReload.backgroundAgentTasks,
+    })
+    const onConnectionState = connectionStateHandlers.get(TEST_SESSION_ID)
+    onConnectionState?.('connected')
+    onConnectionState?.('reconnecting')
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'system_notification',
+      subtype: 'goal_event',
+      message: 'Goal cleared.',
+      data: { action: 'cleared', status: 'cleared' },
+    })
+    useChatStore.setState((state) => ({
+      sessions: {
+        ...state.sessions,
+        [TEST_SESSION_ID]: {
+          ...state.sessions[TEST_SESSION_ID]!,
+          tokenUsage: { input_tokens: 500, output_tokens: 80 },
+        },
+      },
+    }))
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'tool_use_complete',
+      toolName: 'TodoWrite',
+      toolUseId: 'queued-reload-live-todo',
+      input: { todos: liveTodos },
+    })
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'system_notification',
+      subtype: 'task_started',
+      data: {
+        task_id: staleNotification.taskId,
+        tool_use_id: staleNotification.toolUseId,
+        workflow_run_id: staleNotification.workflowRunId,
+        task_type: 'local_agent',
+        summary: 'live restarted attempt',
+      },
+    })
+
+    resolveInitialHistory(staleSnapshot)
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(2)
+    })
+    resolveReloadHistory(staleSnapshot)
+    await reload
+
+    let session = useChatStore.getState().sessions[TEST_SESSION_ID]
+    expect(session?.activeGoal).toBeNull()
+    expect(session?.messages).toContainEqual(expect.objectContaining({
+      type: 'goal_event',
+      action: 'cleared',
+    }))
+    expect(session?.tokenUsage).toEqual({ input_tokens: 500, output_tokens: 80 })
+    expect(cliTaskStoreSnapshot.tasks).toContainEqual(expect.objectContaining({
+      subject: 'live queued-reload task',
+      status: 'in_progress',
+    }))
+    expect(session?.backgroundAgentTasks?.[staleNotification.taskId]).toMatchObject({
+      status: 'running',
+      summary: 'live restarted attempt',
+    })
+    expect(session?.agentTaskNotifications?.[staleNotification.toolUseId]).toBeUndefined()
+
+    onConnectionState?.('connected')
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'session_state',
+      turnState: 'running',
+    })
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(3)
+    })
+    resolveReconnectHistory(staleSnapshot)
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+
+    session = useChatStore.getState().sessions[TEST_SESSION_ID]
+    expect(session?.activeGoal).toBeNull()
+    expect(session?.messages).toContainEqual(expect.objectContaining({
+      type: 'goal_event',
+      action: 'cleared',
+    }))
+    expect(session?.tokenUsage).toEqual({ input_tokens: 500, output_tokens: 80 })
+    expect(cliTaskStoreSnapshot.tasks).toContainEqual(expect.objectContaining({
+      subject: 'live queued-reload task',
+      status: 'in_progress',
+    }))
+    expect(session?.backgroundAgentTasks?.[staleNotification.taskId]).toMatchObject({
+      status: 'running',
+      summary: 'live restarted attempt',
+    })
+    expect(session?.agentTaskNotifications?.[staleNotification.toolUseId]).toBeUndefined()
+    if (session?.elapsedTimer) clearInterval(session.elapsedTimer)
+  })
+
+  it('does not revive a terminal notification removed during a pre-hydration gap', async () => {
+    let resolveInitialHistory!: (value: {
+      messages: MessageEntry[]
+      taskNotifications: AgentTaskNotification[]
+    }) => void
+    let resolveReconnectHistory!: (value: {
+      messages: MessageEntry[]
+      taskNotifications: AgentTaskNotification[]
+    }) => void
+    const staleNotification: AgentTaskNotification = {
+      taskId: 'pre-gap-restarted-task',
+      toolUseId: 'pre-gap-restarted-tool',
+      workflowRunId: 'pre-gap-restarted-workflow',
+      status: 'completed',
+      summary: 'stale completed attempt',
+    }
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockReturnValueOnce(new Promise((resolve) => {
+        resolveInitialHistory = resolve
+      }))
+      .mockReturnValueOnce(new Promise((resolve) => {
+        resolveReconnectHistory = resolve
+      }))
+
+    useChatStore.getState().connectToSession(TEST_SESSION_ID, {
+      prewarm: false,
+      applyRuntimeSelection: false,
+    })
+    useChatStore.setState((state) => ({
+      sessions: {
+        ...state.sessions,
+        [TEST_SESSION_ID]: {
+          ...state.sessions[TEST_SESSION_ID]!,
+          backgroundAgentTasks: {
+            [staleNotification.taskId]: {
+              ...staleNotification,
+              taskType: 'local_agent',
+              startedAt: 1,
+              updatedAt: 2,
+            },
+          },
+          agentTaskNotifications: {
+            [staleNotification.toolUseId]: staleNotification,
+          },
+        },
+      },
+    }))
+    const onConnectionState = connectionStateHandlers.get(TEST_SESSION_ID)
+    onConnectionState?.('connected')
+    onConnectionState?.('reconnecting')
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'system_notification',
+      subtype: 'task_started',
+      data: {
+        task_id: staleNotification.taskId,
+        tool_use_id: staleNotification.toolUseId,
+        workflow_run_id: staleNotification.workflowRunId,
+        task_type: 'local_agent',
+        summary: 'live restarted attempt',
+      },
+    })
+
+    resolveInitialHistory({ messages: [], taskNotifications: [staleNotification] })
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+    let session = useChatStore.getState().sessions[TEST_SESSION_ID]
+    expect(session?.backgroundAgentTasks?.[staleNotification.taskId]).toMatchObject({
+      status: 'running',
+      summary: 'live restarted attempt',
+    })
+    expect(session?.agentTaskNotifications?.[staleNotification.toolUseId]).toBeUndefined()
+
+    onConnectionState?.('connected')
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'session_state',
+      turnState: 'running',
+    })
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(2)
+    })
+    resolveReconnectHistory({ messages: [], taskNotifications: [staleNotification] })
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+
+    session = useChatStore.getState().sessions[TEST_SESSION_ID]
+    expect(session?.backgroundAgentTasks?.[staleNotification.taskId]).toMatchObject({
+      status: 'running',
+      summary: 'live restarted attempt',
+    })
+    expect(session?.agentTaskNotifications?.[staleNotification.toolUseId]).toBeUndefined()
+    if (session?.elapsedTimer) clearInterval(session.elapsedTimer)
+  })
+
+  it('does not reopen a task completed during a pre-hydration gap', async () => {
+    let resolveInitialHistory!: (value: { messages: MessageEntry[] }) => void
+    let resolveReconnectHistory!: (value: { messages: MessageEntry[] }) => void
+    const staleRunningHistory: MessageEntry[] = [
+      {
+        id: 'pre-gap-stale-shell-use',
+        type: 'assistant',
+        timestamp: '2026-09-02T00:00:00.000Z',
+        content: [{
+          type: 'tool_use',
+          id: 'pre-gap-shell-tool',
+          name: 'Bash',
+          input: { command: 'sleep 10', run_in_background: true },
+        }],
+      },
+      {
+        id: 'pre-gap-stale-shell-result',
+        type: 'tool_result',
+        timestamp: '2026-09-02T00:00:01.000Z',
+        content: [{
+          type: 'tool_result',
+          tool_use_id: 'pre-gap-shell-tool',
+          content: 'Command running in background with ID: pre-gap-shell-task',
+        }],
+      },
+    ]
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockReturnValueOnce(new Promise((resolve) => {
+        resolveInitialHistory = resolve
+      }))
+      .mockReturnValueOnce(new Promise((resolve) => {
+        resolveReconnectHistory = resolve
+      }))
+
+    useChatStore.getState().connectToSession(TEST_SESSION_ID, {
+      prewarm: false,
+      applyRuntimeSelection: false,
+    })
+    useChatStore.setState((state) => ({
+      sessions: {
+        ...state.sessions,
+        [TEST_SESSION_ID]: {
+          ...state.sessions[TEST_SESSION_ID]!,
+          backgroundAgentTasks: {
+            'pre-gap-shell-task': {
+              taskId: 'pre-gap-shell-task',
+              toolUseId: 'pre-gap-shell-tool',
+              status: 'running',
+              taskType: 'local_bash',
+              description: 'sleep 10',
+              startedAt: 1,
+              updatedAt: 2,
+            },
+          },
+        },
+      },
+    }))
+    const onConnectionState = connectionStateHandlers.get(TEST_SESSION_ID)
+    onConnectionState?.('connected')
+    onConnectionState?.('reconnecting')
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'system_notification',
+      subtype: 'task_notification',
+      data: {
+        task_id: 'pre-gap-shell-task',
+        tool_use_id: 'pre-gap-shell-tool',
+        task_type: 'local_bash',
+        status: 'completed',
+        summary: 'live shell completion',
+      },
+    })
+
+    resolveInitialHistory({ messages: staleRunningHistory })
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+    let session = useChatStore.getState().sessions[TEST_SESSION_ID]
+    expect(session?.backgroundAgentTasks?.['pre-gap-shell-task']).toMatchObject({
+      status: 'completed',
+      summary: 'live shell completion',
+    })
+
+    onConnectionState?.('connected')
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'session_state',
+      turnState: 'running',
+    })
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(2)
+    })
+    resolveReconnectHistory({ messages: staleRunningHistory })
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+
+    session = useChatStore.getState().sessions[TEST_SESSION_ID]
+    expect(session?.backgroundAgentTasks?.['pre-gap-shell-task']).toMatchObject({
+      status: 'completed',
+      summary: 'live shell completion',
+    })
+    if (session?.elapsedTimer) clearInterval(session.elapsedTimer)
+  })
+
+  it('keeps post-gap goal token and Todo mutations across both pre-hydration loads', async () => {
+    let resolveInitialHistory!: (value: { messages: MessageEntry[] }) => void
+    let resolveReconnectHistory!: (value: { messages: MessageEntry[] }) => void
+    const staleTodos = [{ content: 'stale durable task', status: 'pending' }]
+    const liveTodos = [{ content: 'keep the live task', status: 'in_progress' }]
+    const staleHistory: { messages: MessageEntry[] } = {
+      messages: [
+        {
+          id: 'stale-pre-hydration-goal',
+          type: 'system',
+          timestamp: '2026-09-02T00:00:00.000Z',
+          content: '<local-command-stdout>Goal set: stale durable goal</local-command-stdout>',
+        },
+        {
+          id: 'stale-pre-hydration-state',
+          type: 'assistant',
+          timestamp: '2026-09-02T00:00:01.000Z',
+          usage: { input_tokens: 10, output_tokens: 2 },
+          content: [{
+            type: 'tool_use',
+            id: 'pre-hydration-live-todo',
+            name: 'TodoWrite',
+            input: { todos: staleTodos },
+          }],
+        },
+      ],
+    }
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockReturnValueOnce(new Promise((resolve) => {
+        resolveInitialHistory = resolve
+      }))
+      .mockReturnValueOnce(new Promise((resolve) => {
+        resolveReconnectHistory = resolve
+      }))
+    cliTaskStoreSnapshot.sessionId = TEST_SESSION_ID
+    cliTaskStoreSnapshot.tasks = []
+    setTasksFromTodosMock.mockImplementation((todos, targetSessionId) => {
+      cliTaskStoreSnapshot.sessionId = targetSessionId ?? null
+      cliTaskStoreSnapshot.tasks = (
+        todos as Array<{ content: string; status: string }>
+      ).map((todo, index) => ({
+        id: String(index + 1),
+        subject: todo.content,
+        status: todo.status,
+      }))
+    })
+
+    useChatStore.getState().connectToSession(TEST_SESSION_ID, {
+      prewarm: false,
+      applyRuntimeSelection: false,
+    })
+    const onConnectionState = connectionStateHandlers.get(TEST_SESSION_ID)
+    onConnectionState?.('connected')
+    onConnectionState?.('reconnecting')
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'system_notification',
+      subtype: 'goal_event',
+      message: 'Goal cleared.',
+      data: { action: 'cleared', status: 'cleared' },
+    })
+    useChatStore.setState((state) => ({
+      sessions: {
+        ...state.sessions,
+        [TEST_SESSION_ID]: {
+          ...state.sessions[TEST_SESSION_ID]!,
+          // Production usage events replace the object even for equal values.
+          tokenUsage: { input_tokens: 500, output_tokens: 80 },
+        },
+      },
+    }))
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'tool_use_complete',
+      toolName: 'TodoWrite',
+      toolUseId: 'pre-hydration-live-todo',
+      input: { todos: liveTodos },
+    })
+
+    resolveInitialHistory(staleHistory)
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+    onConnectionState?.('connected')
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'session_state',
+      turnState: 'running',
+      activeBackgroundTaskIds: [],
+    })
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(2)
+    })
+    resolveReconnectHistory(staleHistory)
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+
+    const session = useChatStore.getState().sessions[TEST_SESSION_ID]
+    expect(session?.activeGoal).toBeNull()
+    expect(session?.messages).toContainEqual(expect.objectContaining({
+      type: 'goal_event',
+      action: 'cleared',
+    }))
+    expect(session?.tokenUsage).toEqual({ input_tokens: 500, output_tokens: 80 })
+    expect(cliTaskStoreSnapshot.tasks).toContainEqual(expect.objectContaining({
+      subject: 'keep the live task',
+      status: 'in_progress',
+    }))
+    expect(cliTaskStoreSnapshot.tasks).not.toContainEqual(expect.objectContaining({
+      subject: 'stale durable task',
+    }))
+    if (session?.elapsedTimer) clearInterval(session.elapsedTimer)
+  })
+
+  it('lets the sync backfill replace an older pre-hydration request still in flight', async () => {
+    let resolveInitialHistory!: (value: { messages: MessageEntry[] }) => void
+    let resolveReconnectHistory!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockReturnValueOnce(new Promise((resolve) => {
+        resolveInitialHistory = resolve
+      }))
+      .mockReturnValueOnce(new Promise((resolve) => {
+        resolveReconnectHistory = resolve
+      }))
+
+    useChatStore.getState().connectToSession(TEST_SESSION_ID, {
+      prewarm: false,
+      applyRuntimeSelection: false,
+    })
+    const onConnectionState = connectionStateHandlers.get(TEST_SESSION_ID)
+    onConnectionState?.('connected')
+    onConnectionState?.('reconnecting')
+    onConnectionState?.('connected')
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'session_state',
+      turnState: 'running',
+      activeBackgroundTaskIds: [],
+    })
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(2)
+    })
+
+    resolveInitialHistory({
+      messages: [{
+        id: 'obsolete-pre-hydration-response',
+        type: 'assistant',
+        timestamp: '2026-09-02T00:00:00.000Z',
+        content: 'obsolete response must not apply',
+      }],
+    })
+    await Promise.resolve()
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('loading')
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.messages).not.toContainEqual(
+      expect.objectContaining({ content: 'obsolete response must not apply' }),
+    )
+
+    resolveReconnectHistory({
+      messages: [{
+        id: 'authoritative-pre-hydration-response',
+        type: 'assistant',
+        timestamp: '2026-09-02T00:00:01.000Z',
+        content: 'authoritative response applies',
+      }],
+    })
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+    const session = useChatStore.getState().sessions[TEST_SESSION_ID]
+    expect(session?.messages).toContainEqual(expect.objectContaining({
+      content: 'authoritative response applies',
+    }))
+    expect(session?.messages).not.toContainEqual(expect.objectContaining({
+      content: 'obsolete response must not apply',
+    }))
+    if (session?.elapsedTimer) clearInterval(session.elapsedTimer)
+  })
+
+  it('keeps a repeated normal reconnect gated until its pending sync arrives', async () => {
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValue({ messages: [] })
+    useChatStore.getState().connectToSession(TEST_SESSION_ID, {
+      prewarm: false,
+      applyRuntimeSelection: false,
+    })
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(1)
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+    const onConnectionState = connectionStateHandlers.get(TEST_SESSION_ID)
+    onConnectionState?.('connected')
+    onConnectionState?.('reconnecting')
+    onConnectionState?.('connected')
+    useChatStore.setState((state) => ({
+      sessions: {
+        ...state.sessions,
+        [TEST_SESSION_ID]: {
+          ...state.sessions[TEST_SESSION_ID]!,
+          streamingText: 'partial from the interrupted reconnect',
+          streamingToolInput: '{"stale":true}',
+        },
+      },
+    }))
+    onConnectionState?.('reconnecting')
+
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]).toMatchObject({
+      streamingText: '',
+      streamingToolInput: '',
+    })
+
+    useChatStore.getState().connectToSession(TEST_SESSION_ID, {
+      prewarm: false,
+      applyRuntimeSelection: false,
+    })
+    expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(1)
+
+    onConnectionState?.('connected')
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'session_state',
+      turnState: 'running',
+      activeBackgroundTaskIds: [],
+    })
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(2)
+    })
+    const timer = useChatStore.getState().sessions[TEST_SESSION_ID]?.elapsedTimer
+    if (timer) clearInterval(timer)
+  })
+
+  it('retries a failed cold REST while the first socket gap is still pending', async () => {
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockRejectedValueOnce(new Error('initial REST failed'))
+      .mockResolvedValueOnce({
+        messages: [{
+          id: 'durable-after-rest-retry',
+          type: 'assistant',
+          timestamp: '2026-09-02T00:00:00.000Z',
+          content: 'REST retry works before websocket recovery',
+        }],
+      })
+    useChatStore.getState().connectToSession(TEST_SESSION_ID, {
+      prewarm: false,
+      applyRuntimeSelection: false,
+    })
+    const onConnectionState = connectionStateHandlers.get(TEST_SESSION_ID)
+    onConnectionState?.('reconnecting')
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('error')
+    })
+
+    useChatStore.getState().connectToSession(TEST_SESSION_ID, {
+      prewarm: false,
+      applyRuntimeSelection: false,
+    })
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(2)
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.messages).toContainEqual(
+      expect.objectContaining({ content: 'REST retry works before websocket recovery' }),
+    )
+  })
+
+  it('still backfills the socket gap after a pre-hydration REST retry succeeds', async () => {
+    let resolveRetryHistory!: (value: { messages: MessageEntry[] }) => void
+    let resolveReconnectHistory!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockRejectedValueOnce(new Error('initial REST failed'))
+      .mockReturnValueOnce(new Promise((resolve) => {
+        resolveRetryHistory = resolve
+      }))
+      .mockReturnValueOnce(new Promise((resolve) => {
+        resolveReconnectHistory = resolve
+      }))
+
+    useChatStore.getState().connectToSession(TEST_SESSION_ID, {
+      prewarm: false,
+      applyRuntimeSelection: false,
+    })
+    const onConnectionState = connectionStateHandlers.get(TEST_SESSION_ID)
+    onConnectionState?.('reconnecting')
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('error')
+    })
+
+    useChatStore.getState().connectToSession(TEST_SESSION_ID, {
+      prewarm: false,
+      applyRuntimeSelection: false,
+    })
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(2)
+    })
+    resolveRetryHistory({
+      messages: [{
+        id: 'durable-after-pre-hydration-retry',
+        type: 'assistant',
+        timestamp: '2026-09-02T00:00:00.000Z',
+        content: 'retry response remains useful',
+      }],
+    })
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+
+    onConnectionState?.('connected')
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'session_state',
+      turnState: 'running',
+      activeBackgroundTaskIds: [],
+    })
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(3)
+    })
+    resolveReconnectHistory({
+      messages: [{
+        id: 'durable-after-recovered-socket-gap',
+        type: 'assistant',
+        timestamp: '2026-09-02T00:00:01.000Z',
+        content: 'sync backfill still runs after retry',
+      }],
+    })
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.messages).toContainEqual(
+      expect.objectContaining({ content: 'sync backfill still runs after retry' }),
+    )
+    const timer = useChatStore.getState().sessions[TEST_SESSION_ID]?.elapsedTimer
+    if (timer) clearInterval(timer)
+  })
+
+  it('starts cold REST when a minimal client is promoted during its first socket gap', async () => {
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({
+      messages: [{
+        id: 'durable-after-minimal-gap-promotion',
+        type: 'assistant',
+        timestamp: '2026-09-02T00:00:00.000Z',
+        content: 'minimal client promoted before websocket recovery',
+      }],
+    })
+    useChatStore.getState().connectToSession(TEST_SESSION_ID, {
+      prewarm: false,
+      applyRuntimeSelection: false,
+      minimalBootstrap: true,
+    })
+    const onConnectionState = connectionStateHandlers.get(TEST_SESSION_ID)
+    onConnectionState?.('reconnecting')
+    expect(sessionsApi.getFullHistory).not.toHaveBeenCalled()
+
+    useChatStore.getState().connectToSession(TEST_SESSION_ID, {
+      prewarm: false,
+      applyRuntimeSelection: false,
+    })
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(1)
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.messages).toContainEqual(
+      expect.objectContaining({
+        content: 'minimal client promoted before websocket recovery',
+      }),
+    )
+  })
+
+  it('resets reconnect snapshot readiness until a fresh authoritative snapshot arrives', () => {
     useChatStore.getState().connectToSession(TEST_SESSION_ID, {
       prewarm: false,
       applyRuntimeSelection: false,
@@ -3941,6 +7906,2003 @@ describe('chatStore history mapping', () => {
     expect(useChatStore.getState().sessions[TEST_SESSION_ID]).toMatchObject({
       connectionState: 'connected',
       connectionSnapshotReady: false,
+    })
+  })
+
+  it('losslessly backfills history after automatic reconnect while task progress continues', async () => {
+    let resolveHistory!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockResolvedValueOnce({ messages: [] })
+      .mockReturnValueOnce(new Promise((resolve) => {
+        resolveHistory = resolve
+      }))
+    useChatStore.getState().connectToSession(TEST_SESSION_ID, {
+      prewarm: false,
+      applyRuntimeSelection: false,
+    })
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(1)
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+    const onConnectionState = connectionStateHandlers.get(TEST_SESSION_ID)
+    expect(onConnectionState).toBeTypeOf('function')
+    useChatStore.setState((state) => ({
+      sessions: {
+        ...state.sessions,
+        [TEST_SESSION_ID]: {
+          ...state.sessions[TEST_SESSION_ID]!,
+          connectionState: 'connected',
+          historyStatus: 'ready',
+          historyHydrated: true,
+          messages: [{
+            id: 'cached-before-reconnect',
+            type: 'assistant_text',
+            content: 'cached before reconnect',
+            transcriptMessageId: 'cached-before-reconnect',
+            timestamp: 1,
+          }, {
+            id: 'current-user-before-reconnect',
+            type: 'user_text',
+            content: 'current prompt not durable yet',
+            timestamp: 2,
+          }],
+        },
+      },
+    }))
+
+    onConnectionState?.('reconnecting')
+    onConnectionState?.('reconnecting')
+    onConnectionState?.('connected')
+    useChatStore.getState().connectToSession(TEST_SESSION_ID, {
+      prewarm: false,
+      applyRuntimeSelection: false,
+    })
+    expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(1)
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'session_state',
+      turnState: 'running',
+    })
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(2)
+    })
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'system_notification',
+      subtype: 'task_progress',
+      data: {
+        task_id: 'running-task-after-reconnect',
+        tool_use_id: 'running-tool-after-reconnect',
+        summary: 'still running after reconnect',
+      },
+    })
+    resolveHistory({
+      messages: [{
+        id: 'persisted-while-websocket-offline',
+        type: 'assistant',
+        timestamp: '2026-09-02T00:00:00.000Z',
+        content: 'persisted while websocket was offline',
+      }],
+    })
+
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+    expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(2)
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.messages).toContainEqual(
+      expect.objectContaining({
+        type: 'assistant_text',
+        content: 'persisted while websocket was offline',
+      }),
+    )
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.messages).toContainEqual(
+      expect.objectContaining({
+        type: 'user_text',
+        content: 'current prompt not durable yet',
+      }),
+    )
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.messages).toContainEqual(
+      expect.objectContaining({
+        type: 'assistant_text',
+        content: 'cached before reconnect',
+      }),
+    )
+    const timer = useChatStore.getState().sessions[TEST_SESSION_ID]?.elapsedTimer
+    if (timer) clearInterval(timer)
+  })
+
+  it('accepts an explicit durable goal clear during a running reconnect', async () => {
+    let resolveHistory!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockResolvedValueOnce({ messages: [] })
+      .mockReturnValueOnce(new Promise((resolve) => {
+        resolveHistory = resolve
+      }))
+    useChatStore.getState().connectToSession(TEST_SESSION_ID, {
+      prewarm: false,
+      applyRuntimeSelection: false,
+    })
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+    useChatStore.setState((state) => ({
+      sessions: {
+        ...state.sessions,
+        [TEST_SESSION_ID]: {
+          ...state.sessions[TEST_SESSION_ID]!,
+          connectionState: 'connected',
+          chatState: 'thinking',
+          historyHydrated: true,
+          messages: [{
+            id: 'cached-old-goal-row',
+            type: 'goal_event',
+            action: 'created',
+            status: 'active',
+            objective: 'old goal',
+            timestamp: 1,
+          }],
+          activeGoal: {
+            action: 'created',
+            status: 'active',
+            objective: 'old goal',
+            updatedAt: 1,
+          },
+          activeGoalRevision: 5,
+        },
+      },
+    }))
+    const onConnectionState = connectionStateHandlers.get(TEST_SESSION_ID)
+
+    onConnectionState?.('reconnecting')
+    onConnectionState?.('connected')
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'session_state',
+      turnState: 'running',
+      activeBackgroundTaskIds: [],
+    })
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(2)
+    })
+    resolveHistory({
+      messages: [{
+        id: 'durable-old-goal-created',
+        type: 'system',
+        timestamp: '2026-09-02T00:00:00.000Z',
+        content: '<local-command-stdout>Goal set: old goal</local-command-stdout>',
+      }, {
+        id: 'durable-old-goal-cleared',
+        type: 'system',
+        timestamp: '2026-09-02T00:00:01.000Z',
+        content: '<local-command-stdout>Goal cleared.</local-command-stdout>',
+      }],
+    })
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+
+    const session = useChatStore.getState().sessions[TEST_SESSION_ID]
+    expect(session?.activeGoal).toBeNull()
+    expect(session?.messages).toContainEqual(expect.objectContaining({
+      type: 'goal_event',
+      action: 'cleared',
+    }))
+    expect(session?.messages).not.toContainEqual(expect.objectContaining({
+      id: 'cached-old-goal-row',
+    }))
+    if (session?.elapsedTimer) clearInterval(session.elapsedTimer)
+  })
+
+  it('preserves the cached goal during a running reconnect with no durable goal evidence', async () => {
+    let resolveHistory!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockResolvedValueOnce({ messages: [] })
+      .mockReturnValueOnce(new Promise((resolve) => {
+        resolveHistory = resolve
+      }))
+    useChatStore.getState().connectToSession(TEST_SESSION_ID, {
+      prewarm: false,
+      applyRuntimeSelection: false,
+    })
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+    useChatStore.setState((state) => ({
+      sessions: {
+        ...state.sessions,
+        [TEST_SESSION_ID]: {
+          ...state.sessions[TEST_SESSION_ID]!,
+          connectionState: 'connected',
+          chatState: 'thinking',
+          historyHydrated: true,
+          messages: [],
+          activeGoal: {
+            action: 'created',
+            status: 'active',
+            objective: 'cached goal without durable evidence',
+            updatedAt: 1,
+          },
+          activeGoalRevision: 5,
+        },
+      },
+    }))
+    const onConnectionState = connectionStateHandlers.get(TEST_SESSION_ID)
+
+    onConnectionState?.('reconnecting')
+    onConnectionState?.('connected')
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'session_state',
+      turnState: 'running',
+      activeBackgroundTaskIds: [],
+    })
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(2)
+    })
+    resolveHistory({
+      messages: [{
+        id: 'durable-without-goal-state',
+        type: 'assistant',
+        timestamp: '2026-09-02T00:00:00.000Z',
+        content: 'ordinary durable transcript',
+      }],
+    })
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.activeGoal).toMatchObject({
+      action: 'created',
+      objective: 'cached goal without durable evidence',
+    })
+    const timer = useChatStore.getState().sessions[TEST_SESSION_ID]?.elapsedTimer
+    if (timer) clearInterval(timer)
+  })
+
+  it('preserves live goal token and Todo mutations received before a running reconnect snapshot', async () => {
+    let resolveHistory!: (value: { messages: MessageEntry[] }) => void
+    const staleTodos = [{ content: 'stale REST todo', status: 'pending' }]
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockResolvedValueOnce({ messages: [] })
+      .mockReturnValueOnce(new Promise((resolve) => {
+        resolveHistory = resolve
+      }))
+    cliTaskStoreSnapshot.sessionId = TEST_SESSION_ID
+    cliTaskStoreSnapshot.tasks = [{
+      id: 'before-reconnect',
+      subject: 'before reconnect',
+      status: 'in_progress',
+    }]
+    useChatStore.getState().connectToSession(TEST_SESSION_ID, {
+      prewarm: false,
+      applyRuntimeSelection: false,
+    })
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(1)
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+    useChatStore.setState((state) => ({
+      sessions: {
+        ...state.sessions,
+        [TEST_SESSION_ID]: {
+          ...state.sessions[TEST_SESSION_ID]!,
+          connectionState: 'connected',
+          chatState: 'thinking',
+          historyHydrated: true,
+          activeGoal: {
+            action: 'created',
+            status: 'active',
+            objective: 'stale reconnect goal',
+            updatedAt: 1,
+          },
+          tokenUsage: { input_tokens: 500, output_tokens: 80 },
+        },
+      },
+    }))
+    const onConnectionState = connectionStateHandlers.get(TEST_SESSION_ID)
+
+    onConnectionState?.('reconnecting')
+    onConnectionState?.('connected')
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'system_notification',
+      subtype: 'goal_event',
+      message: 'Goal cleared.',
+      data: { action: 'cleared', status: 'cleared' },
+    })
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'message_complete',
+      usage: { input_tokens: 500, output_tokens: 80 },
+    })
+    cliTaskStoreSnapshot.tasks = [{
+      id: 'live-before-sync',
+      subject: 'live Todo before sync',
+      status: 'in_progress',
+    }]
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'session_state',
+      turnState: 'running',
+    })
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(2)
+    })
+    resolveHistory({
+      messages: [
+        {
+          id: 'stale-goal-before-running-sync',
+          type: 'system',
+          timestamp: '2026-09-02T00:00:00.000Z',
+          content: '<local-command-stdout>Goal set: stale reconnect goal</local-command-stdout>',
+        },
+        {
+          id: 'stale-state-before-running-sync',
+          type: 'assistant',
+          timestamp: '2026-09-02T00:00:01.000Z',
+          usage: { input_tokens: 10, output_tokens: 2 },
+          content: [{
+            type: 'tool_use',
+            id: 'stale-todo-before-running-sync',
+            name: 'TodoWrite',
+            input: { todos: staleTodos },
+          }],
+        },
+      ],
+    })
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+
+    const session = useChatStore.getState().sessions[TEST_SESSION_ID]
+    expect(session?.activeGoal).toBeNull()
+    expect(session?.tokenUsage).toEqual({ input_tokens: 500, output_tokens: 80 })
+    expect(setTasksFromTodosMock).not.toHaveBeenCalledWith(staleTodos, TEST_SESSION_ID)
+    expect(cliTaskStoreSnapshot.tasks).toEqual([
+      expect.objectContaining({ subject: 'live Todo before sync' }),
+    ])
+    if (session?.elapsedTimer) clearInterval(session.elapsedTimer)
+  })
+
+  it('accepts an empty durable transcript after an automatic idle reconnect', async () => {
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockResolvedValueOnce({ messages: [] })
+      .mockResolvedValueOnce({ messages: [] })
+    useChatStore.getState().connectToSession(TEST_SESSION_ID, {
+      prewarm: false,
+      applyRuntimeSelection: false,
+    })
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(1)
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+    useChatStore.setState((state) => ({
+      sessions: {
+        ...state.sessions,
+        [TEST_SESSION_ID]: {
+          ...state.sessions[TEST_SESSION_ID]!,
+          connectionState: 'connected',
+          chatState: 'idle',
+          historyHydrated: true,
+          tokenUsage: { input_tokens: 500, output_tokens: 80 },
+          messages: [{
+            id: 'cached-before-offline-clear',
+            type: 'assistant_text',
+            content: 'cleared while the renderer was offline',
+            timestamp: 1,
+          }],
+        },
+      },
+    }))
+    const onConnectionState = connectionStateHandlers.get(TEST_SESSION_ID)
+
+    onConnectionState?.('reconnecting')
+    onConnectionState?.('connected')
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'session_state',
+      turnState: 'idle',
+    })
+
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(2)
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.messages).toEqual([])
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.tokenUsage).toEqual({
+      input_tokens: 0,
+      output_tokens: 0,
+    })
+  })
+
+  it('clears stale background activity when an idle reconnect confirms an empty transcript', async () => {
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockResolvedValueOnce({ messages: [] })
+      .mockResolvedValueOnce({ messages: [] })
+    useChatStore.getState().connectToSession(TEST_SESSION_ID, {
+      prewarm: false,
+      applyRuntimeSelection: false,
+    })
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(1)
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+    const staleTask = {
+      taskId: 'stale-background-task',
+      toolUseId: 'stale-background-tool',
+      status: 'completed' as const,
+      summary: 'stale background result',
+      startedAt: 1,
+      updatedAt: 2,
+    }
+    useChatStore.setState((state) => ({
+      sessions: {
+        ...state.sessions,
+        [TEST_SESSION_ID]: {
+          ...state.sessions[TEST_SESSION_ID]!,
+          connectionState: 'connected',
+          chatState: 'idle',
+          historyHydrated: true,
+          messages: [{
+            id: 'stale-background-message',
+            type: 'background_task',
+            task: staleTask,
+            timestamp: 2,
+          }],
+          backgroundAgentTasks: { [staleTask.taskId]: staleTask },
+          agentTaskNotifications: {
+            [staleTask.toolUseId]: {
+              taskId: staleTask.taskId,
+              toolUseId: staleTask.toolUseId,
+              status: 'completed',
+              summary: staleTask.summary,
+            },
+          },
+        },
+      },
+    }))
+    const onConnectionState = connectionStateHandlers.get(TEST_SESSION_ID)
+
+    onConnectionState?.('reconnecting')
+    onConnectionState?.('connected')
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'session_state',
+      turnState: 'idle',
+      activeBackgroundTaskIds: [],
+    })
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+
+    const session = useChatStore.getState().sessions[TEST_SESSION_ID]
+    expect(session?.messages).toEqual([])
+    expect(session?.backgroundAgentTasks).toEqual({})
+    expect(session?.agentTaskNotifications).toEqual({})
+  })
+
+  it('keeps a cached background task that the reconnect snapshot confirms is active', async () => {
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockResolvedValueOnce({ messages: [] })
+      .mockResolvedValueOnce({ messages: [] })
+    useChatStore.getState().connectToSession(TEST_SESSION_ID, {
+      prewarm: false,
+      applyRuntimeSelection: false,
+    })
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+    const activeTask = {
+      taskId: 'snapshot-active-task',
+      toolUseId: 'snapshot-active-tool',
+      status: 'running' as const,
+      taskType: 'local_agent',
+      summary: 'still active after reconnect',
+      startedAt: 1,
+      updatedAt: 2,
+    }
+    useChatStore.setState((state) => ({
+      sessions: {
+        ...state.sessions,
+        [TEST_SESSION_ID]: {
+          ...state.sessions[TEST_SESSION_ID]!,
+          connectionState: 'connected',
+          chatState: 'idle',
+          historyHydrated: true,
+          backgroundAgentTasks: { [activeTask.taskId]: activeTask },
+        },
+      },
+    }))
+    const onConnectionState = connectionStateHandlers.get(TEST_SESSION_ID)
+
+    onConnectionState?.('reconnecting')
+    onConnectionState?.('connected')
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'session_state',
+      turnState: 'idle',
+      activeBackgroundTaskIds: [activeTask.taskId],
+    })
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+
+    expect(
+      useChatStore.getState().sessions[TEST_SESSION_ID]
+        ?.backgroundAgentTasks?.[activeTask.taskId],
+    ).toMatchObject({ status: 'running', summary: 'still active after reconnect' })
+  })
+
+  it('revives a cached terminal task when reconnect sync confirms it is active', async () => {
+    const staleNotification = {
+      taskId: 'snapshot-restarted-task',
+      toolUseId: 'snapshot-restarted-tool',
+      status: 'failed' as const,
+      summary: 'old lifecycle failed',
+      result: 'old terminal result',
+      outputFile: '/tmp/old-output.txt',
+      usage: { totalTokens: 123, toolUses: 4, durationMs: 5000 },
+    }
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockResolvedValueOnce({ messages: [] })
+      .mockResolvedValueOnce({ messages: [], taskNotifications: [staleNotification] })
+    useChatStore.getState().connectToSession(TEST_SESSION_ID, {
+      prewarm: false,
+      applyRuntimeSelection: false,
+    })
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+    useChatStore.setState((state) => ({
+      sessions: {
+        ...state.sessions,
+        [TEST_SESSION_ID]: {
+          ...state.sessions[TEST_SESSION_ID]!,
+          connectionState: 'connected',
+          chatState: 'idle',
+          historyHydrated: true,
+          backgroundAgentTasks: {
+            'snapshot-restarted-task': {
+              taskId: 'snapshot-restarted-task',
+              toolUseId: 'snapshot-restarted-tool',
+              status: 'failed',
+              description: 'review the reconnect path',
+              taskType: 'local_agent',
+              prompt: 'inspect the store',
+              summary: 'old lifecycle failed',
+              result: 'old terminal result',
+              lastToolName: 'Read',
+              outputFile: '/tmp/old-output.txt',
+              usage: { totalTokens: 123, toolUses: 4, durationMs: 5000 },
+              startedAt: 1,
+              updatedAt: 2,
+            },
+          },
+          agentTaskNotifications: {
+            'snapshot-restarted-tool': staleNotification,
+          },
+        },
+      },
+    }))
+    const onConnectionState = connectionStateHandlers.get(TEST_SESSION_ID)
+
+    onConnectionState?.('reconnecting')
+    onConnectionState?.('connected')
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'session_state',
+      turnState: 'idle',
+      activeBackgroundTaskIds: ['snapshot-restarted-task'],
+    })
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+
+    const session = useChatStore.getState().sessions[TEST_SESSION_ID]
+    const restarted = session?.backgroundAgentTasks?.['snapshot-restarted-task']
+    expect(restarted).toMatchObject({
+      status: 'running',
+      description: 'review the reconnect path',
+      taskType: 'local_agent',
+      prompt: 'inspect the store',
+    })
+    expect(restarted?.startedAt).toBeGreaterThan(2)
+    expect(restarted?.summary).toBeUndefined()
+    expect(restarted?.result).toBeUndefined()
+    expect(restarted?.lastToolName).toBeUndefined()
+    expect(restarted?.outputFile).toBeUndefined()
+    expect(restarted?.usage).toBeUndefined()
+    expect(session?.agentTaskNotifications?.['snapshot-restarted-tool']).toBeUndefined()
+    expect(session?.messages.find((message) =>
+      message.type === 'background_task' &&
+      message.task.taskId === 'snapshot-restarted-task')).toBeUndefined()
+  })
+
+  it('does not let stale REST mark a snapshot-inactive background task running again', async () => {
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockResolvedValueOnce({ messages: [] })
+      .mockResolvedValueOnce({
+        messages: [
+          {
+            id: 'stale-running-shell-use',
+            type: 'assistant',
+            timestamp: '2026-09-02T00:00:00.000Z',
+            content: [{
+              type: 'tool_use',
+              id: 'stale-running-shell-tool',
+              name: 'Bash',
+              input: { command: 'sleep 10', run_in_background: true },
+            }],
+          },
+          {
+            id: 'stale-running-shell-result',
+            type: 'tool_result',
+            timestamp: '2026-09-02T00:00:01.000Z',
+            content: [{
+              type: 'tool_result',
+              tool_use_id: 'stale-running-shell-tool',
+              content: 'Command running in background with ID: stale-running-shell-task',
+            }],
+          },
+        ],
+      })
+    useChatStore.getState().connectToSession(TEST_SESSION_ID, {
+      prewarm: false,
+      applyRuntimeSelection: false,
+    })
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+    useChatStore.setState((state) => ({
+      sessions: {
+        ...state.sessions,
+        [TEST_SESSION_ID]: {
+          ...state.sessions[TEST_SESSION_ID]!,
+          connectionState: 'connected',
+          chatState: 'idle',
+          historyHydrated: true,
+          backgroundAgentTasks: {
+            'stale-running-shell-task': {
+              taskId: 'stale-running-shell-task',
+              toolUseId: 'stale-running-shell-tool',
+              status: 'running',
+              taskType: 'shell',
+              summary: 'cached running shell',
+              startedAt: 1,
+              updatedAt: 2,
+            },
+          },
+        },
+      },
+    }))
+    const onConnectionState = connectionStateHandlers.get(TEST_SESSION_ID)
+
+    onConnectionState?.('reconnecting')
+    onConnectionState?.('connected')
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'session_state',
+      turnState: 'idle',
+      activeBackgroundTaskIds: [],
+    })
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+
+    expect(
+      useChatStore.getState().sessions[TEST_SESSION_ID]
+        ?.backgroundAgentTasks?.['stale-running-shell-task']?.status,
+    ).toBe('completed')
+  })
+
+  it('keeps an inactive background task settled during a running reconnect backfill', async () => {
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockResolvedValueOnce({ messages: [] })
+      .mockResolvedValueOnce({
+        messages: [
+          {
+            id: 'running-reconnect-stale-shell-use',
+            type: 'assistant',
+            timestamp: '2026-09-02T00:00:00.000Z',
+            content: [{
+              type: 'tool_use',
+              id: 'running-reconnect-stale-shell-tool',
+              name: 'Bash',
+              input: { command: 'sleep 10', run_in_background: true },
+            }],
+          },
+          {
+            id: 'running-reconnect-stale-shell-result',
+            type: 'tool_result',
+            timestamp: '2026-09-02T00:00:01.000Z',
+            content: [{
+              type: 'tool_result',
+              tool_use_id: 'running-reconnect-stale-shell-tool',
+              content: 'Command running in background with ID: running-reconnect-stale-shell-task',
+            }],
+          },
+        ],
+      })
+    useChatStore.getState().connectToSession(TEST_SESSION_ID, {
+      prewarm: false,
+      applyRuntimeSelection: false,
+    })
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+    useChatStore.setState((state) => ({
+      sessions: {
+        ...state.sessions,
+        [TEST_SESSION_ID]: {
+          ...state.sessions[TEST_SESSION_ID]!,
+          connectionState: 'connected',
+          chatState: 'thinking',
+          historyHydrated: true,
+          backgroundAgentTasks: {
+            'running-reconnect-stale-shell-task': {
+              taskId: 'running-reconnect-stale-shell-task',
+              toolUseId: 'running-reconnect-stale-shell-tool',
+              status: 'running',
+              taskType: 'shell',
+              summary: 'cached running shell',
+              startedAt: 1,
+              updatedAt: 2,
+            },
+          },
+        },
+      },
+    }))
+    const onConnectionState = connectionStateHandlers.get(TEST_SESSION_ID)
+
+    onConnectionState?.('reconnecting')
+    onConnectionState?.('connected')
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'session_state',
+      turnState: 'running',
+      activeBackgroundTaskIds: [],
+    })
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+
+    const session = useChatStore.getState().sessions[TEST_SESSION_ID]
+    expect(
+      session?.backgroundAgentTasks?.['running-reconnect-stale-shell-task']?.status,
+    ).toBe('completed')
+    if (session?.elapsedTimer) clearInterval(session.elapsedTimer)
+  })
+
+  it('keeps only post-boundary background activity during an empty terminal backfill', async () => {
+    let resolveHistory!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockResolvedValueOnce({ messages: [] })
+      .mockReturnValueOnce(new Promise((resolve) => {
+        resolveHistory = resolve
+      }))
+    useChatStore.getState().connectToSession(TEST_SESSION_ID, {
+      prewarm: false,
+      applyRuntimeSelection: false,
+    })
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+    const staleTask = {
+      taskId: 'stale-before-live-progress',
+      toolUseId: 'stale-tool-before-live-progress',
+      status: 'completed' as const,
+      summary: 'stale task A',
+      startedAt: 1,
+      updatedAt: 2,
+    }
+    useChatStore.setState((state) => ({
+      sessions: {
+        ...state.sessions,
+        [TEST_SESSION_ID]: {
+          ...state.sessions[TEST_SESSION_ID]!,
+          connectionState: 'connected',
+          chatState: 'idle',
+          historyHydrated: true,
+          backgroundAgentTasks: { [staleTask.taskId]: staleTask },
+          agentTaskNotifications: {
+            [staleTask.toolUseId]: {
+              taskId: staleTask.taskId,
+              toolUseId: staleTask.toolUseId,
+              status: 'completed',
+              summary: staleTask.summary,
+            },
+          },
+        },
+      },
+    }))
+    const onConnectionState = connectionStateHandlers.get(TEST_SESSION_ID)
+
+    onConnectionState?.('reconnecting')
+    onConnectionState?.('connected')
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'session_state',
+      turnState: 'idle',
+    })
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(2)
+    })
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'system_notification',
+      subtype: 'task_progress',
+      data: {
+        task_id: 'live-task-after-boundary',
+        tool_use_id: 'live-tool-after-boundary',
+        summary: 'live task B after boundary',
+      },
+    })
+    resolveHistory({ messages: [] })
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+
+    const tasks = useChatStore.getState().sessions[TEST_SESSION_ID]?.backgroundAgentTasks
+    expect(tasks?.[staleTask.taskId]).toBeUndefined()
+    expect(tasks?.['live-task-after-boundary']).toMatchObject({
+      status: 'running',
+      summary: 'live task B after boundary',
+    })
+  })
+
+  it('does not revive a stale terminal notification for a restarted live task', async () => {
+    const staleNotification = {
+      taskId: 'restarted-task',
+      toolUseId: 'restarted-tool',
+      status: 'completed' as const,
+      summary: 'old lifecycle completed',
+    }
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockResolvedValueOnce({ messages: [] })
+      .mockResolvedValueOnce({ messages: [], taskNotifications: [staleNotification] })
+    useChatStore.getState().connectToSession(TEST_SESSION_ID, {
+      prewarm: false,
+      applyRuntimeSelection: false,
+    })
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+    useChatStore.setState((state) => ({
+      sessions: {
+        ...state.sessions,
+        [TEST_SESSION_ID]: {
+          ...state.sessions[TEST_SESSION_ID]!,
+          connectionState: 'connected',
+          chatState: 'idle',
+          historyHydrated: true,
+          backgroundAgentTasks: {
+            'restarted-task': {
+              taskId: 'restarted-task',
+              toolUseId: 'restarted-tool',
+              status: 'completed',
+              taskType: 'local_agent',
+              summary: 'old lifecycle completed',
+              startedAt: 1,
+              updatedAt: 2,
+            },
+          },
+          agentTaskNotifications: { 'restarted-tool': staleNotification },
+        },
+      },
+    }))
+    const onConnectionState = connectionStateHandlers.get(TEST_SESSION_ID)
+
+    onConnectionState?.('reconnecting')
+    onConnectionState?.('connected')
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'system_notification',
+      subtype: 'task_started',
+      data: {
+        task_id: 'restarted-task',
+        tool_use_id: 'restarted-tool',
+        summary: 'new lifecycle running',
+      },
+    })
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'session_state',
+      turnState: 'idle',
+      activeBackgroundTaskIds: ['restarted-task'],
+    })
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+
+    const session = useChatStore.getState().sessions[TEST_SESSION_ID]
+    expect(session?.backgroundAgentTasks?.['restarted-task']).toMatchObject({
+      status: 'running',
+      summary: 'new lifecycle running',
+    })
+    expect(session?.agentTaskNotifications?.['restarted-tool']).toBeUndefined()
+  })
+
+  it('waits for the reconnect snapshot before reconciling a completed turn', async () => {
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockResolvedValueOnce({ messages: [] })
+      .mockResolvedValueOnce({ messages: [] })
+    useChatStore.getState().connectToSession(TEST_SESSION_ID, {
+      prewarm: false,
+      applyRuntimeSelection: false,
+    })
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(1)
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+    const onConnectionState = connectionStateHandlers.get(TEST_SESSION_ID)
+    // This case exercises a real automatic reconnect after the socket has
+    // opened once, rather than an initial connecting -> reconnecting failure.
+    onConnectionState?.('connected')
+    useChatStore.setState((state) => ({
+      sessions: {
+        ...state.sessions,
+        [TEST_SESSION_ID]: {
+          ...state.sessions[TEST_SESSION_ID]!,
+          chatState: 'thinking',
+          replaceHistoryOnCompletion: true,
+        },
+      },
+    }))
+
+    onConnectionState?.('reconnecting')
+    onConnectionState?.('connected')
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'message_complete',
+      usage: { input_tokens: 1, output_tokens: 1 },
+    })
+
+    expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(1)
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.awaitingReconnectSync).toBe(true)
+
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'session_state',
+      turnState: 'idle',
+    })
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(2)
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+  })
+
+  it('keeps user and error rows received between reconnect and sync_state', async () => {
+    let resolveHistory!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockResolvedValueOnce({ messages: [] })
+      .mockReturnValueOnce(new Promise((resolve) => {
+        resolveHistory = resolve
+      }))
+    useChatStore.getState().connectToSession(TEST_SESSION_ID, {
+      prewarm: false,
+      applyRuntimeSelection: false,
+    })
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(1)
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+    useChatStore.setState((state) => ({
+      sessions: {
+        ...state.sessions,
+        [TEST_SESSION_ID]: {
+          ...state.sessions[TEST_SESSION_ID]!,
+          connectionState: 'connected',
+          chatState: 'idle',
+          messages: [{
+            id: 'stale-before-reconnect',
+            type: 'assistant_text',
+            content: 'stale cached row before reconnect',
+            timestamp: 1,
+          }],
+          streamingText: 'stale buffer before reconnect',
+          historyHydrated: true,
+        },
+      },
+    }))
+    const onConnectionState = connectionStateHandlers.get(TEST_SESSION_ID)
+
+    onConnectionState?.('reconnecting')
+    onConnectionState?.('connected')
+    useChatStore.getState().sendMessage(TEST_SESSION_ID, '/clear foo')
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'error',
+      code: 'INVALID_COMMAND',
+      message: 'Usage: /clear',
+    })
+    useChatStore.setState((state) => ({
+      sessions: {
+        ...state.sessions,
+        [TEST_SESSION_ID]: {
+          ...state.sessions[TEST_SESSION_ID]!,
+          messages: [
+            ...state.sessions[TEST_SESSION_ID]!.messages,
+            {
+              id: 'pre-sync-assistant-transient',
+              type: 'assistant_text',
+              content: 'pre-sync assistant transient',
+              timestamp: 2,
+            },
+            {
+              id: 'pre-sync-thinking-transient',
+              type: 'thinking',
+              content: 'pre-sync thinking transient',
+              timestamp: 3,
+            },
+            {
+              id: 'pre-sync-tool-transient',
+              type: 'tool_use',
+              toolName: 'Read',
+              toolUseId: 'pre-sync-tool-transient',
+              input: {},
+              isPending: true,
+              timestamp: 4,
+            },
+          ],
+        },
+      },
+    }))
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'session_state',
+      turnState: 'idle',
+    })
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(2)
+    })
+    resolveHistory({ messages: [] })
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+
+    const messages = useChatStore.getState().sessions[TEST_SESSION_ID]?.messages ?? []
+    expect(messages).toContainEqual(expect.objectContaining({
+      type: 'user_text',
+      content: '/clear foo',
+    }))
+    expect(messages).toContainEqual(expect.objectContaining({
+      type: 'error',
+      message: 'Usage: /clear',
+    }))
+    expect(messages).not.toContainEqual(expect.objectContaining({
+      content: 'stale buffer before reconnect',
+    }))
+    expect(messages).not.toContainEqual(expect.objectContaining({
+      content: 'stale cached row before reconnect',
+    }))
+    expect(messages).not.toContainEqual(expect.objectContaining({
+      id: 'pre-sync-assistant-transient',
+    }))
+    expect(messages).not.toContainEqual(expect.objectContaining({
+      id: 'pre-sync-thinking-transient',
+    }))
+    expect(messages).not.toContainEqual(expect.objectContaining({
+      id: 'pre-sync-tool-transient',
+    }))
+  })
+
+  it('authoritatively reconciles a terminal automatic reconnect while SubAgent progress continues', async () => {
+    let resolveHistory!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockResolvedValueOnce({ messages: [] })
+      .mockReturnValueOnce(new Promise((resolve) => {
+        resolveHistory = resolve
+      }))
+    useChatStore.getState().connectToSession(TEST_SESSION_ID, {
+      prewarm: false,
+      applyRuntimeSelection: false,
+    })
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(1)
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+    const onConnectionState = connectionStateHandlers.get(TEST_SESSION_ID)
+    useChatStore.setState((state) => ({
+      sessions: {
+        ...state.sessions,
+        [TEST_SESSION_ID]: {
+          ...state.sessions[TEST_SESSION_ID]!,
+          connectionState: 'connected',
+          chatState: 'thinking',
+          streamingText: 'stale partial from before the disconnect',
+          streamAttemptStartIndex: 1,
+          historyStatus: 'ready',
+          historyHydrated: true,
+          messages: [
+            {
+              id: 'live-user-before-idle-reconnect',
+              type: 'user_text',
+              content: 'finish the foreground turn',
+              timestamp: 1,
+            },
+            {
+              id: 'stale-thinking-before-idle-reconnect',
+              type: 'thinking',
+              content: 'stale thought from before the disconnect',
+              timestamp: 2,
+            },
+            {
+              id: 'stale-tool-before-idle-reconnect',
+              type: 'tool_use',
+              toolName: 'Read',
+              toolUseId: 'foreground-tool-during-reconnect',
+              input: {},
+              isPending: true,
+              timestamp: 3,
+            },
+          ],
+          activeThinkingId: 'stale-thinking-before-idle-reconnect',
+          activeToolUseId: 'foreground-tool-during-reconnect',
+          activeToolName: 'Read',
+          backgroundAgentTasks: {
+            'agent-tool-idle-reconnect': {
+              taskId: 'agent-task-idle-reconnect',
+              toolUseId: 'agent-tool-idle-reconnect',
+              status: 'running',
+              taskType: 'local_agent',
+              description: 'Continue reviewing while the socket reconnects',
+              startedAt: 1,
+              updatedAt: 1,
+            },
+          },
+        },
+      },
+    }))
+
+    onConnectionState?.('reconnecting')
+    onConnectionState?.('connected')
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'permission_requests_snapshot', toolRequestIds: [], computerUseRequestIds: [], turnActive: false,
+    })
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'session_state',
+      turnState: 'idle',
+      activeBackgroundTaskIds: ['agent-task-idle-reconnect'],
+    })
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(2)
+    })
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'system_notification',
+      subtype: 'task_progress',
+      data: {
+        task_id: 'agent-task-idle-reconnect',
+        tool_use_id: 'agent-tool-idle-reconnect',
+        summary: 'still working after the reconnect',
+      },
+    })
+    resolveHistory({
+      messages: [
+        {
+          id: 'persisted-during-idle-reconnect',
+          type: 'assistant',
+          timestamp: '2026-09-02T00:00:00.000Z',
+          content: [
+            {
+              type: 'tool_use',
+              id: 'foreground-tool-during-reconnect',
+              name: 'Read',
+              input: { file_path: 'README.md' },
+            },
+            { type: 'text', text: 'persisted while the idle foreground was offline' },
+          ],
+        },
+        {
+          id: 'persisted-tool-result-during-idle-reconnect',
+          type: 'user',
+          timestamp: '2026-09-02T00:00:01.000Z',
+          content: [{
+            type: 'tool_result',
+            tool_use_id: 'foreground-tool-during-reconnect',
+            content: 'durable read result',
+            is_error: false,
+          }],
+        },
+      ],
+    })
+
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+    const messages = useChatStore.getState().sessions[TEST_SESSION_ID]?.messages ?? []
+    expect(useChatStore.getState().unreadCompletions.get(TEST_SESSION_ID)).toMatchObject({
+      transcriptId: 'persisted-during-idle-reconnect',
+    })
+    expect(messages).toContainEqual(
+      expect.objectContaining({
+        type: 'assistant_text',
+        content: 'persisted while the idle foreground was offline',
+      }),
+    )
+    expect(messages).not.toContainEqual(expect.objectContaining({
+      content: 'stale partial from before the disconnect',
+    }))
+    expect(messages).not.toContainEqual(expect.objectContaining({
+      id: 'stale-thinking-before-idle-reconnect',
+    }))
+    const restoredTool = messages.find((message) =>
+      message.type === 'tool_use' &&
+      message.toolUseId === 'foreground-tool-during-reconnect')
+    expect(restoredTool).toMatchObject({
+      type: 'tool_use',
+      toolName: 'Read',
+      input: { file_path: 'README.md' },
+    })
+    expect(restoredTool?.type === 'tool_use' ? restoredTool.isPending : true).not.toBe(true)
+    expect(restoredTool).not.toMatchObject({
+      status: 'stopped',
+    })
+    expect(messages).toContainEqual(expect.objectContaining({
+      type: 'tool_result',
+      toolUseId: 'foreground-tool-during-reconnect',
+      content: 'durable read result',
+      isError: false,
+    }))
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]).toMatchObject({
+      historyStatus: 'ready',
+      historyHydrated: true,
+      backgroundAgentTasks: {
+        'agent-task-idle-reconnect': expect.objectContaining({
+          status: 'running',
+          summary: 'still working after the reconnect',
+        }),
+      },
+    })
+  })
+
+  it('keeps a new foreground turn started during terminal reconnect backfill', async () => {
+    let resolveHistory!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockResolvedValueOnce({ messages: [] })
+      .mockReturnValueOnce(new Promise((resolve) => {
+        resolveHistory = resolve
+      }))
+    useChatStore.getState().connectToSession(TEST_SESSION_ID, {
+      prewarm: false,
+      applyRuntimeSelection: false,
+    })
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(1)
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+    const onConnectionState = connectionStateHandlers.get(TEST_SESSION_ID)
+    useChatStore.setState((state) => ({
+      sessions: {
+        ...state.sessions,
+        [TEST_SESSION_ID]: {
+          ...state.sessions[TEST_SESSION_ID]!,
+          connectionState: 'connected',
+          chatState: 'thinking',
+          streamingText: 'stale foreground partial',
+          historyStatus: 'ready',
+          historyHydrated: true,
+        },
+      },
+    }))
+
+    onConnectionState?.('reconnecting')
+    onConnectionState?.('connected')
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'session_state',
+      turnState: 'idle',
+    })
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(2)
+    })
+
+    useChatStore.getState().sendMessage(TEST_SESSION_ID, 'new turn after reconnect')
+    resolveHistory({
+      messages: [{
+        id: 'old-durable-reconnect-answer',
+        type: 'assistant',
+        timestamp: '2026-09-02T00:00:00.000Z',
+        content: 'old durable reconnect answer',
+      }],
+    })
+
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+    const session = useChatStore.getState().sessions[TEST_SESSION_ID]
+    expect(session?.chatState).toBe('thinking')
+    expect(session?.messages).toContainEqual(expect.objectContaining({
+      type: 'assistant_text',
+      content: 'old durable reconnect answer',
+    }))
+    expect(session?.messages).toContainEqual(expect.objectContaining({
+      type: 'user_text',
+      content: 'new turn after reconnect',
+    }))
+    expect(session?.messages).not.toContainEqual(expect.objectContaining({
+      content: 'stale foreground partial',
+    }))
+    if (session?.elapsedTimer) clearInterval(session.elapsedTimer)
+  })
+
+  it('reuses the original terminal reconnect boundary after a failed request', async () => {
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockRejectedValueOnce(new Error('temporary history failure'))
+      .mockResolvedValueOnce({
+        messages: [
+          {
+            id: 'stale-goal-after-terminal-retry',
+            type: 'system',
+            timestamp: '2026-09-02T00:00:00.000Z',
+            content: '<local-command-stdout>Goal set: stale retry goal</local-command-stdout>',
+          },
+          {
+            id: 'durable-after-terminal-retry',
+            type: 'assistant',
+            timestamp: '2026-09-02T00:00:01.000Z',
+            usage: { input_tokens: 10, output_tokens: 2 },
+            content: [
+              { type: 'text', text: 'durable after terminal retry' },
+              {
+                type: 'tool_use',
+                id: 'stale-retry-todos',
+                name: 'TodoWrite',
+                input: { todos: [{ content: 'stale retry task', status: 'pending' }] },
+              },
+            ],
+          },
+        ],
+      })
+    cliTaskStoreSnapshot.sessionId = TEST_SESSION_ID
+    cliTaskStoreSnapshot.tasks = []
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({
+          messages: [{
+            id: 'stale-terminal-baseline',
+            type: 'assistant_text',
+            content: 'stale terminal baseline',
+            timestamp: 1,
+          }],
+          chatState: 'idle',
+        }),
+      },
+    })
+
+    await useChatStore.getState().loadHistory(TEST_SESSION_ID, {
+      mode: 'terminal-reconnect',
+    })
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('error')
+
+    useChatStore.setState((state) => ({
+      sessions: {
+        ...state.sessions,
+        [TEST_SESSION_ID]: {
+          ...state.sessions[TEST_SESSION_ID]!,
+          messages: [
+            ...state.sessions[TEST_SESSION_ID]!.messages,
+            {
+              id: 'new-user-after-terminal-failure',
+              type: 'user_text',
+              content: 'keep me across the retry',
+              timestamp: 2,
+            },
+          ],
+          chatState: 'thinking',
+          activeGoal: null,
+          activeGoalRevision: (state.sessions[TEST_SESSION_ID]!.activeGoalRevision ?? 0) + 1,
+          tokenUsage: { input_tokens: 900, output_tokens: 90 },
+        },
+      },
+    }))
+    cliTaskStoreSnapshot.tasks = [{
+      id: 'live-after-failure',
+      subject: 'live task after terminal failure',
+      status: 'in_progress',
+    }]
+
+    await useChatStore.getState().loadHistory(TEST_SESSION_ID)
+
+    const session = useChatStore.getState().sessions[TEST_SESSION_ID]
+    expect(session?.messages).toContainEqual(expect.objectContaining({
+      type: 'assistant_text',
+      content: 'durable after terminal retry',
+    }))
+    expect(session?.messages).toContainEqual(expect.objectContaining({
+      id: 'new-user-after-terminal-failure',
+      content: 'keep me across the retry',
+    }))
+    expect(session?.messages).not.toContainEqual(expect.objectContaining({
+      id: 'stale-terminal-baseline',
+    }))
+    expect(session?.chatState).toBe('thinking')
+    expect(session?.activeGoal).toBeNull()
+    expect(session?.tokenUsage).toEqual({ input_tokens: 900, output_tokens: 90 })
+    expect(setTasksFromTodosMock).not.toHaveBeenCalled()
+  })
+
+  it('carries an unresolved terminal boundary into a later running reconnect', async () => {
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockResolvedValueOnce({ messages: [] })
+      .mockRejectedValueOnce(new Error('first terminal backfill failed'))
+      .mockResolvedValueOnce({
+        messages: [
+          {
+            id: 'stale-goal-on-second-reconnect',
+            type: 'system',
+            timestamp: '2026-09-02T00:00:00.000Z',
+            content: '<local-command-stdout>Goal set: stale second reconnect goal</local-command-stdout>',
+          },
+          {
+            id: 'durable-on-second-reconnect',
+            type: 'assistant',
+            timestamp: '2026-09-02T00:00:01.000Z',
+            usage: { input_tokens: 10, output_tokens: 2 },
+            content: [
+              { type: 'text', text: 'durable on second reconnect' },
+              {
+                type: 'tool_use',
+                id: 'live-tool-before-second-reconnect',
+                name: 'Read',
+                input: { file_path: 'README.md' },
+              },
+            ],
+          },
+          {
+            id: 'durable-result-on-second-reconnect',
+            type: 'user',
+            timestamp: '2026-09-02T00:00:02.000Z',
+            content: [{
+              type: 'tool_result',
+              tool_use_id: 'live-tool-before-second-reconnect',
+              content: 'durable result after second reconnect',
+              is_error: false,
+            }],
+          },
+        ],
+      })
+    useChatStore.getState().connectToSession(TEST_SESSION_ID, {
+      prewarm: false,
+      applyRuntimeSelection: false,
+    })
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(1)
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+    useChatStore.setState((state) => ({
+      sessions: {
+        ...state.sessions,
+        [TEST_SESSION_ID]: {
+          ...state.sessions[TEST_SESSION_ID]!,
+          connectionState: 'connected',
+          chatState: 'thinking',
+          messages: [
+            {
+              id: 'stale-thinking-before-failed-terminal-backfill',
+              type: 'thinking',
+              content: 'stale thought before failed terminal backfill',
+              timestamp: 1,
+            },
+            {
+              id: 'stale-tool-before-failed-terminal-backfill',
+              type: 'tool_use',
+              toolName: 'Read',
+              toolUseId: 'stale-tool-before-failed-terminal-backfill',
+              input: {},
+              isPending: true,
+              timestamp: 2,
+            },
+          ],
+          streamingText: 'stale before the failed reconnect',
+          historyHydrated: true,
+          activeGoal: {
+            action: 'created',
+            status: 'active',
+            objective: 'cached goal before reconnect',
+            updatedAt: 1,
+          },
+          tokenUsage: { input_tokens: 100, output_tokens: 20 },
+        },
+      },
+    }))
+    const onConnectionState = connectionStateHandlers.get(TEST_SESSION_ID)
+
+    onConnectionState?.('reconnecting')
+    onConnectionState?.('connected')
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'session_state',
+      turnState: 'idle',
+    })
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('error')
+    })
+
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'system_notification',
+      subtype: 'goal_event',
+      message: 'Goal cleared.',
+      data: { action: 'cleared', status: 'cleared' },
+    })
+    useChatStore.setState((state) => ({
+      sessions: {
+        ...state.sessions,
+        [TEST_SESSION_ID]: {
+          ...state.sessions[TEST_SESSION_ID]!,
+          tokenUsage: { input_tokens: 900, output_tokens: 90 },
+        },
+      },
+    }))
+    useChatStore.getState().sendMessage(
+      TEST_SESSION_ID,
+      'new turn after the failed terminal backfill',
+    )
+    useChatStore.setState((state) => ({
+      sessions: {
+        ...state.sessions,
+        [TEST_SESSION_ID]: {
+          ...state.sessions[TEST_SESSION_ID]!,
+          messages: [
+            ...state.sessions[TEST_SESSION_ID]!.messages,
+            {
+              id: 'live-assistant-before-second-reconnect',
+              type: 'assistant_text',
+              content: 'stale live partial before second reconnect',
+              timestamp: 3,
+            },
+            {
+              id: 'live-thinking-before-second-reconnect',
+              type: 'thinking',
+              content: 'stale live thinking before second reconnect',
+              timestamp: 4,
+            },
+            {
+              id: 'live-tool-row-before-second-reconnect',
+              type: 'tool_use',
+              toolName: 'Read',
+              toolUseId: 'live-tool-before-second-reconnect',
+              input: {},
+              isPending: true,
+              timestamp: 5,
+            },
+          ],
+          activeToolUseId: 'live-tool-before-second-reconnect',
+          activeToolName: 'Read',
+        },
+      },
+    }))
+
+    onConnectionState?.('reconnecting')
+    onConnectionState?.('connected')
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'session_state',
+      turnState: 'running',
+    })
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(3)
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+
+    const session = useChatStore.getState().sessions[TEST_SESSION_ID]
+    expect(session?.activeGoal).toBeNull()
+    expect(session?.tokenUsage).toEqual({ input_tokens: 900, output_tokens: 90 })
+    expect(session?.messages).toContainEqual(expect.objectContaining({
+      type: 'goal_event',
+      action: 'cleared',
+    }))
+    expect(session?.messages).toContainEqual(expect.objectContaining({
+      type: 'assistant_text',
+      content: 'durable on second reconnect',
+    }))
+    expect(session?.messages).toContainEqual(expect.objectContaining({
+      type: 'user_text',
+      content: 'new turn after the failed terminal backfill',
+    }))
+    expect(session?.messages).not.toContainEqual(expect.objectContaining({
+      id: 'stale-thinking-before-failed-terminal-backfill',
+    }))
+    expect(session?.messages).not.toContainEqual(expect.objectContaining({
+      id: 'stale-tool-before-failed-terminal-backfill',
+    }))
+    expect(session?.messages).not.toContainEqual(expect.objectContaining({
+      id: 'live-assistant-before-second-reconnect',
+    }))
+    expect(session?.messages).not.toContainEqual(expect.objectContaining({
+      id: 'live-thinking-before-second-reconnect',
+    }))
+    const restoredTool = session?.messages.find((message) =>
+      message.type === 'tool_use' &&
+      message.toolUseId === 'live-tool-before-second-reconnect')
+    expect(restoredTool).toMatchObject({
+      type: 'tool_use',
+      input: { file_path: 'README.md' },
+    })
+    expect(restoredTool?.type === 'tool_use' ? restoredTool.isPending : true).not.toBe(true)
+    expect(restoredTool).not.toMatchObject({ status: 'stopped' })
+    expect(session?.messages).toContainEqual(expect.objectContaining({
+      type: 'tool_result',
+      toolUseId: 'live-tool-before-second-reconnect',
+      content: 'durable result after second reconnect',
+    }))
+    expect(session?.messages).not.toContainEqual(expect.objectContaining({
+      content: 'stale before the failed reconnect',
+    }))
+    expect(session?.chatState).toBe('thinking')
+    if (session?.elapsedTimer) clearInterval(session.elapsedTimer)
+  })
+
+  it('uses the latest reconnect baseline for a later terminal snapshot', async () => {
+    const latestTodos = [{ content: 'latest durable todo', status: 'completed' }]
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockResolvedValueOnce({ messages: [] })
+      .mockRejectedValueOnce(new Error('first terminal backfill failed'))
+      .mockResolvedValueOnce({
+        messages: [
+          {
+            id: 'latest-durable-goal',
+            type: 'system',
+            timestamp: '2026-09-02T00:00:00.000Z',
+            content: '<local-command-stdout>Goal set: latest durable goal</local-command-stdout>',
+          },
+          {
+            id: 'latest-durable-state',
+            type: 'assistant',
+            timestamp: '2026-09-02T00:00:01.000Z',
+            usage: { input_tokens: 20, output_tokens: 3 },
+            content: [{
+              type: 'tool_use',
+              id: 'latest-durable-todos',
+              name: 'TodoWrite',
+              input: { todos: latestTodos },
+            }],
+          },
+        ],
+      })
+    cliTaskStoreSnapshot.sessionId = TEST_SESSION_ID
+    cliTaskStoreSnapshot.tasks = []
+    useChatStore.getState().connectToSession(TEST_SESSION_ID, {
+      prewarm: false,
+      applyRuntimeSelection: false,
+    })
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+    useChatStore.setState((state) => ({
+      sessions: {
+        ...state.sessions,
+        [TEST_SESSION_ID]: {
+          ...state.sessions[TEST_SESSION_ID]!,
+          connectionState: 'connected',
+          chatState: 'idle',
+          historyHydrated: true,
+          tokenUsage: { input_tokens: 1, output_tokens: 1 },
+        },
+      },
+    }))
+    const onConnectionState = connectionStateHandlers.get(TEST_SESSION_ID)
+
+    onConnectionState?.('reconnecting')
+    onConnectionState?.('connected')
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'session_state',
+      turnState: 'idle',
+    })
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('error')
+    })
+
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'system_notification',
+      subtype: 'goal_event',
+      message: 'Goal set: state from the first reconnect',
+      data: {
+        action: 'created',
+        status: 'active',
+        objective: 'state from the first reconnect',
+      },
+    })
+    useChatStore.setState((state) => ({
+      sessions: {
+        ...state.sessions,
+        [TEST_SESSION_ID]: {
+          ...state.sessions[TEST_SESSION_ID]!,
+          tokenUsage: { input_tokens: 500, output_tokens: 80 },
+        },
+      },
+    }))
+    cliTaskStoreSnapshot.tasks = [{
+      id: 'first-reconnect-todo',
+      subject: 'state from the first reconnect',
+      status: 'in_progress',
+    }]
+
+    onConnectionState?.('reconnecting')
+    onConnectionState?.('connected')
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'session_state',
+      turnState: 'idle',
+    })
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+
+    const session = useChatStore.getState().sessions[TEST_SESSION_ID]
+    expect(session?.activeGoal).toMatchObject({
+      action: 'created',
+      objective: 'latest durable goal',
+    })
+    expect(session?.tokenUsage).toEqual({ input_tokens: 20, output_tokens: 3 })
+    expect(setTasksFromTodosMock).toHaveBeenCalledWith(latestTodos, TEST_SESSION_ID)
+    expect(session?.messages).not.toContainEqual(expect.objectContaining({
+      type: 'goal_event',
+      objective: 'state from the first reconnect',
+    }))
+    expect(session?.messages).toContainEqual(expect.objectContaining({
+      type: 'goal_event',
+      objective: 'latest durable goal',
+    }))
+  })
+
+  it('promotes a failed terminal boundary before a later running reconnect', async () => {
+    const durableTodos = [{ content: 'durable after two failures', status: 'completed' }]
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockResolvedValueOnce({ messages: [] })
+      .mockRejectedValueOnce(new Error('first terminal backfill failed'))
+      .mockRejectedValueOnce(new Error('second terminal backfill failed'))
+      .mockResolvedValueOnce({
+        messages: [
+          {
+            id: 'durable-goal-after-two-failures',
+            type: 'system',
+            timestamp: '2026-09-02T00:00:00.000Z',
+            content: '<local-command-stdout>Goal set: durable after two failures</local-command-stdout>',
+          },
+          {
+            id: 'durable-state-after-two-failures',
+            type: 'assistant',
+            timestamp: '2026-09-02T00:00:01.000Z',
+            usage: { input_tokens: 30, output_tokens: 4 },
+            content: [{
+              type: 'tool_use',
+              id: 'durable-todos-after-two-failures',
+              name: 'TodoWrite',
+              input: { todos: durableTodos },
+            }],
+          },
+        ],
+      })
+    cliTaskStoreSnapshot.sessionId = TEST_SESSION_ID
+    cliTaskStoreSnapshot.tasks = []
+    useChatStore.getState().connectToSession(TEST_SESSION_ID, {
+      prewarm: false,
+      applyRuntimeSelection: false,
+    })
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+    useChatStore.setState((state) => ({
+      sessions: {
+        ...state.sessions,
+        [TEST_SESSION_ID]: {
+          ...state.sessions[TEST_SESSION_ID]!,
+          connectionState: 'connected',
+          chatState: 'idle',
+          historyHydrated: true,
+          tokenUsage: { input_tokens: 1, output_tokens: 1 },
+        },
+      },
+    }))
+    const onConnectionState = connectionStateHandlers.get(TEST_SESSION_ID)
+
+    onConnectionState?.('reconnecting')
+    onConnectionState?.('connected')
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'session_state',
+      turnState: 'idle',
+    })
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('error')
+    })
+
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'system_notification',
+      subtype: 'goal_event',
+      message: 'Goal set: state before the second terminal attempt',
+      data: {
+        action: 'created',
+        status: 'active',
+        objective: 'state before the second terminal attempt',
+      },
+    })
+    useChatStore.setState((state) => ({
+      sessions: {
+        ...state.sessions,
+        [TEST_SESSION_ID]: {
+          ...state.sessions[TEST_SESSION_ID]!,
+          tokenUsage: { input_tokens: 500, output_tokens: 80 },
+        },
+      },
+    }))
+    cliTaskStoreSnapshot.tasks = [{
+      id: 'todo-before-second-terminal-attempt',
+      subject: 'state before the second terminal attempt',
+      status: 'in_progress',
+    }]
+
+    onConnectionState?.('reconnecting')
+    onConnectionState?.('connected')
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'session_state',
+      turnState: 'idle',
+    })
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(3)
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('error')
+    })
+
+    onConnectionState?.('reconnecting')
+    onConnectionState?.('connected')
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'session_state',
+      turnState: 'running',
+    })
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(4)
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+
+    const session = useChatStore.getState().sessions[TEST_SESSION_ID]
+    expect(session?.activeGoal).toMatchObject({
+      action: 'created',
+      objective: 'durable after two failures',
+    })
+    expect(session?.tokenUsage).toEqual({ input_tokens: 30, output_tokens: 4 })
+    expect(setTasksFromTodosMock).toHaveBeenCalledWith(durableTodos, TEST_SESSION_ID)
+    expect(session?.messages).not.toContainEqual(expect.objectContaining({
+      type: 'goal_event',
+      objective: 'state before the second terminal attempt',
+    }))
+    if (session?.elapsedTimer) clearInterval(session.elapsedTimer)
+  })
+
+  it('preserves a same-id tool completion received during terminal backfill', async () => {
+    let resolveHistory!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockResolvedValueOnce({ messages: [] })
+      .mockReturnValueOnce(new Promise((resolve) => {
+        resolveHistory = resolve
+      }))
+    useChatStore.getState().connectToSession(TEST_SESSION_ID, {
+      prewarm: false,
+      applyRuntimeSelection: false,
+    })
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+    useChatStore.setState((state) => ({
+      sessions: {
+        ...state.sessions,
+        [TEST_SESSION_ID]: {
+          ...state.sessions[TEST_SESSION_ID]!,
+          connectionState: 'connected',
+          chatState: 'thinking',
+          historyHydrated: true,
+          messages: [{
+            id: 'baseline-tool-ui',
+            type: 'tool_use',
+            toolName: 'Read',
+            toolUseId: 'tool-1',
+            input: {},
+            isPending: true,
+            timestamp: 1,
+          }],
+          activeToolUseId: 'tool-1',
+          activeToolName: 'Read',
+        },
+      },
+    }))
+    const onConnectionState = connectionStateHandlers.get(TEST_SESSION_ID)
+
+    onConnectionState?.('reconnecting')
+    onConnectionState?.('connected')
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'session_state',
+      turnState: 'idle',
+      activeBackgroundTaskIds: [],
+    })
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(2)
+    })
+
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'tool_use_complete',
+      toolName: 'Read',
+      toolUseId: 'tool-1',
+      input: { file_path: 'new.ts' },
+    })
+    resolveHistory({ messages: [] })
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+    })
+
+    const tool = useChatStore.getState().sessions[TEST_SESSION_ID]?.messages.find(
+      (message) => message.id === 'baseline-tool-ui',
+    )
+    expect(tool).toMatchObject({
+      type: 'tool_use',
+      toolName: 'Read',
+      toolUseId: 'tool-1',
+      input: { file_path: 'new.ts' },
+      isPending: false,
+    })
+  })
+
+  it('uses terminal REST goal and Todo state when neither changed during backfill', async () => {
+    const restoredTodos = [{ content: 'offline task', status: 'completed' }]
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({
+      messages: [
+        {
+          id: 'durable-goal-cleared',
+          type: 'system',
+          timestamp: '2026-09-02T00:00:00.000Z',
+          content: '<local-command-stdout>Goal cleared.</local-command-stdout>',
+        },
+        {
+          id: 'durable-terminal-todos',
+          type: 'assistant',
+          timestamp: '2026-09-02T00:00:01.000Z',
+          content: [{
+            type: 'tool_use',
+            id: 'terminal-todo-write',
+            name: 'TodoWrite',
+            input: { todos: restoredTodos },
+          }],
+        },
+      ],
+    })
+    cliTaskStoreSnapshot.sessionId = TEST_SESSION_ID
+    cliTaskStoreSnapshot.tasks = [{
+      id: '1',
+      subject: 'offline task',
+      status: 'in_progress',
+    }]
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({
+          messages: [{
+            id: 'cached-goal-row',
+            type: 'goal_event',
+            action: 'created',
+            status: 'active',
+            objective: 'stale cached goal',
+            timestamp: 1,
+          }],
+          chatState: 'idle',
+          activeGoal: {
+            action: 'created',
+            status: 'active',
+            objective: 'stale cached goal',
+            updatedAt: 1,
+          },
+          tokenUsage: { input_tokens: 500, output_tokens: 80 },
+        }),
+      },
+    })
+
+    await useChatStore.getState().loadHistory(TEST_SESSION_ID, {
+      mode: 'terminal-reconnect',
+    })
+
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.activeGoal).toBeNull()
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.tokenUsage).toEqual({
+      input_tokens: 0,
+      output_tokens: 0,
+    })
+    expect(setTasksFromTodosMock).toHaveBeenCalledWith(restoredTodos, TEST_SESSION_ID)
+  })
+
+  it('clears stale token usage when terminal REST confirms an empty transcript', async () => {
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({ messages: [] })
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({
+          messages: [{
+            id: 'cached-before-offline-clear',
+            type: 'assistant_text',
+            content: 'cleared while offline',
+            timestamp: 1,
+          }],
+          chatState: 'idle',
+          tokenUsage: { input_tokens: 500, output_tokens: 80 },
+        }),
+      },
+    })
+
+    await useChatStore.getState().loadHistory(TEST_SESSION_ID, {
+      mode: 'terminal-reconnect',
+    })
+
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.messages).toEqual([])
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.tokenUsage).toEqual({
+      input_tokens: 0,
+      output_tokens: 0,
     })
   })
 
@@ -4006,9 +9968,66 @@ describe('chatStore history mapping', () => {
     useChatStore.getState().connectToSession(TEST_SESSION_ID)
     await Promise.resolve()
 
-    expect(sessionsApi.getMessages).toHaveBeenCalledWith(TEST_SESSION_ID)
+    expect(sessionsApi.getFullHistory).toHaveBeenCalledWith(TEST_SESSION_ID, expect.objectContaining({ signal: expect.any(AbortSignal) }))
     expect(sendMock).not.toHaveBeenCalledWith(TEST_SESSION_ID, { type: 'prewarm_session' })
   })
+
+  it('keeps the selected runtime on reconnect after stopping and receiving stale list metadata', () => {
+    useChatStore.setState({ sessions: {
+      [TEST_SESSION_ID]: makeSession({ chatState: 'streaming' }),
+    } })
+    const oldMetadata = {
+      id: TEST_SESSION_ID, runtimeProviderId: null, runtimeModelId: 'k3[1m]',
+    }
+    useSessionRuntimeStore.getState().syncFromSessions([oldMetadata as SessionListItem])
+    useChatStore.getState().stopGeneration(TEST_SESSION_ID)
+    const next = { providerId: null, modelId: 'deepseek-v4-flash' }
+    useSessionRuntimeStore.getState().setSelection(TEST_SESSION_ID, next)
+    useChatStore.getState().setSessionRuntime(TEST_SESSION_ID, next)
+    useSessionRuntimeStore.getState().syncFromSessions([oldMetadata as SessionListItem])
+    useChatStore.getState().disconnectSession(TEST_SESSION_ID)
+    sendMock.mockClear()
+    useChatStore.getState().connectToSession(TEST_SESSION_ID)
+
+    expect(sendMock).toHaveBeenCalledWith(TEST_SESSION_ID, { type: 'set_runtime_config', ...next })
+    expect(sendMock).not.toHaveBeenCalledWith(TEST_SESSION_ID, expect.objectContaining({ modelId: 'k3[1m]' }))
+  })
+
+  it.each(['before-send', 'after-send', 'after-confirmation'] as const)(
+    'keeps the new model when stopping, switching, and sending despite an old response arriving %s',
+    (arrival) => {
+      useChatStore.setState({ sessions: {
+        [TEST_SESSION_ID]: makeSession({ chatState: 'streaming' }),
+      } })
+      const runtime = useSessionRuntimeStore.getState()
+      const oldMetadata = {
+        id: TEST_SESSION_ID, runtimeProviderId: 'kimi-fixture', runtimeModelId: 'k3[1m]',
+      } as SessionListItem
+      runtime.syncFromSessions([oldMetadata])
+      sendMock.mockClear()
+      useChatStore.getState().stopGeneration(TEST_SESSION_ID)
+
+      const next = { providerId: 'deepseek-fixture', modelId: 'deepseek-v4-flash' }
+      runtime.setSelection(TEST_SESSION_ID, next)
+      useChatStore.getState().setSessionRuntime(TEST_SESSION_ID, next)
+      const pendingList = useSessionRuntimeStore.getState().selections
+      const deliverOldResponse = () => runtime.syncFromSessions([oldMetadata], pendingList)
+      if (arrival === 'before-send') deliverOldResponse()
+      useChatStore.getState().sendMessage(TEST_SESSION_ID, 'Continue with the selected model')
+      if (arrival === 'after-send') deliverOldResponse()
+      useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+        type: 'runtime_config_applied', ...next,
+      })
+      if (arrival === 'after-confirmation') deliverOldResponse()
+
+      expect(useSessionRuntimeStore.getState().selections[TEST_SESSION_ID]).toEqual(next)
+      expect(sendMock.mock.calls.map(([, message]) => message)).toEqual([
+        { type: 'stop_generation' },
+        { type: 'set_runtime_config', ...next },
+        { type: 'user_message', content: 'Continue with the selected model', attachments: undefined },
+      ])
+    },
+  )
 
   it('sends explicit runtime overrides over websocket', () => {
     useChatStore.getState().setSessionRuntime(TEST_SESSION_ID, {
@@ -4036,6 +10055,7 @@ describe('chatStore history mapping', () => {
         [TEST_SESSION_ID]: makeSession({ runtimeConfigReadyCount: 0 }),
       },
     })
+    const pendingRequest = useSessionRuntimeStore.getState().selections
 
     useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
       type: 'runtime_config_applied',
@@ -4052,6 +10072,53 @@ describe('chatStore history mapping', () => {
       effortLevel: 'high',
     })
     expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.runtimeConfigReadyCount).toBe(1)
+    const remote = {
+      id: TEST_SESSION_ID, runtimeProviderId: 'provider-a', runtimeModelId: 'model-a', effortLevel: 'high',
+    } as SessionListItem
+    useSessionRuntimeStore.getState().syncFromSessions([remote], pendingRequest)
+    expect(useSessionRuntimeStore.getState().selections[TEST_SESSION_ID]?.modelId).toBe('model-b')
+    useSessionRuntimeStore.getState().syncFromSessions([remote], useSessionRuntimeStore.getState().selections)
+    expect(useSessionRuntimeStore.getState().selections[TEST_SESSION_ID]?.modelId).toBe('model-a')
+  })
+
+  it('accepts a corrected runtime acknowledgement only for the matching restored choice', () => {
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({ runtimeConfigReadyCount: 0 }) } })
+    const requestedConfig = { providerId: 'deleted-provider', modelId: 'old-model', effortLevel: 'max' as const }
+    const applied = { providerId: 'replacement', modelId: 'current-model', effortLevel: 'high' as const }
+    useSessionRuntimeStore.getState().setSelection(TEST_SESSION_ID, requestedConfig)
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'error', code: 'RUNTIME_CONFIG_INVALID', message: 'Runtime effort selection is invalid.',
+    })
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'runtime_config_applied', ...applied, requestedConfig,
+    })
+    expect(useSessionRuntimeStore.getState().selections[TEST_SESSION_ID]).toEqual(applied)
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.runtimeConfigReadyCount).toBe(1)
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.messages).not.toEqual(expect.arrayContaining([
+      expect.objectContaining({ code: 'RUNTIME_CONFIG_INVALID' }),
+    ]))
+
+    const newChoice = { providerId: 'another-provider', modelId: 'my-selection' }
+    useSessionRuntimeStore.getState().setSelection(TEST_SESSION_ID, newChoice)
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'runtime_config_applied', ...applied, requestedConfig,
+    })
+    expect(useSessionRuntimeStore.getState().selections[TEST_SESSION_ID]).toEqual(newChoice)
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.runtimeConfigReadyCount).toBe(1)
+  })
+
+  it.each(['RUNTIME_CONFIG_INVALID', 'CLI_RESTART_FAILED'])('allows fresh metadata to correct a rejected selection (%s)', (code) => {
+    const runtime = useSessionRuntimeStore.getState()
+    runtime.setSelection(TEST_SESSION_ID, { providerId: null, modelId: 'rejected-model' })
+    const staleRequest = useSessionRuntimeStore.getState().selections
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'error', code, message: 'Fixture runtime switch failed',
+    })
+    const actual = { id: TEST_SESSION_ID, runtimeProviderId: null, runtimeModelId: 'k3' } as SessionListItem
+    runtime.syncFromSessions([actual], staleRequest)
+    expect(useSessionRuntimeStore.getState().selections[TEST_SESSION_ID]?.modelId).toBe('rejected-model')
+    runtime.syncFromSessions([actual], useSessionRuntimeStore.getState().selections)
+    expect(useSessionRuntimeStore.getState().selections[TEST_SESSION_ID]?.modelId).toBe('k3')
   })
 
   it('shows AskUserQuestion when permission arrives before the streamed tool block', () => {
@@ -4211,10 +10278,146 @@ describe('chatStore history mapping', () => {
       dedupeKey: 'permission:perm-ask-1',
       cooldownScope: 'permission-prompt',
       requestAttention: true,
-      title: 'Claude Code Haha 需要你的确认',
+      title: 'cc-haha 需要你的确认',
       body: 'AskUserQuestion 请求执行，正在等待允许。',
       target: { type: 'session', sessionId: TEST_SESSION_ID },
     })
+  })
+
+  it('ignores stale in-flight permission_request frames for an already-responded requestId on the same connection', () => {
+    const input = {
+      questions: [
+        {
+          question: 'Should we persist data?',
+          options: [{ label: 'No' }, { label: 'Yes' }],
+        },
+      ],
+    }
+    useChatStore.setState({
+      sessions: { [TEST_SESSION_ID]: makeSession({ connectionState: 'connected' }) },
+    })
+    const store = useChatStore.getState()
+
+    store.handleServerMessage(TEST_SESSION_ID, {
+      type: 'permission_request',
+      requestId: 'perm-race-1',
+      toolName: 'AskUserQuestion',
+      toolUseId: 'tool-race-1',
+      input,
+    })
+    notifyDesktopMock.mockClear()
+
+    expect(store.respondToPermission(TEST_SESSION_ID, 'perm-race-1', true, {
+      updatedInput: { ...input, answers: { 'Should we persist data?': 'Yes' } },
+    })).toBe(true)
+
+    store.handleServerMessage(TEST_SESSION_ID, {
+      type: 'permission_request',
+      requestId: 'perm-race-1',
+      toolName: 'AskUserQuestion',
+      toolUseId: 'tool-race-1',
+      input,
+      autoAnswerDeadline: null,
+    })
+
+    const session = useChatStore.getState().sessions[TEST_SESSION_ID]
+    expect(session?.pendingPermission).toBeNull()
+    expect(session?.pendingPermissions).toEqual({})
+    expect(session?.chatState).toBe('tool_executing')
+    expect(notifyDesktopMock).not.toHaveBeenCalled()
+  })
+
+  it('recovers a lost permission response on reconnect while still suppressing replays for responses queued while reconnecting', () => {
+    const input = {
+      questions: [{ question: 'Pick one?', options: [{ label: 'A' }, { label: 'B' }] }],
+    }
+    const store = useChatStore.getState()
+    store.connectToSession(TEST_SESSION_ID, { minimalBootstrap: true, prewarm: false })
+    const emitConnectionState = connectionStateHandlers.get(TEST_SESSION_ID)!
+
+    emitConnectionState('connected')
+    store.handleServerMessage(TEST_SESSION_ID, {
+      type: 'permission_request',
+      requestId: 'perm-lost',
+      toolName: 'AskUserQuestion',
+      toolUseId: 'tool-lost',
+      input,
+    })
+    store.setAskUserQuestionDraft(TEST_SESSION_ID, 'tool-lost', {
+      activeTab: 0,
+      selections: { 0: ['A'] },
+      freeTexts: {},
+      submitted: true,
+    })
+    store.respondToPermission(TEST_SESSION_ID, 'perm-lost', true, {
+      updatedInput: { ...input, answers: { 'Pick one?': 'A' } },
+    })
+
+    // Socket drops after sending on the old connection: clear responded guard
+    // so a genuine server replay recovers the unanswered prompt.
+    emitConnectionState('reconnecting')
+    emitConnectionState('connected')
+    store.handleServerMessage(TEST_SESSION_ID, {
+      type: 'permission_request',
+      requestId: 'perm-lost',
+      toolName: 'AskUserQuestion',
+      toolUseId: 'tool-lost',
+      input,
+    })
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.pendingPermissions?.['perm-lost']).toBeDefined()
+    expect(useChatStore.getState().askUserQuestionDrafts[TEST_SESSION_ID]?.['tool-lost']).toEqual({
+      activeTab: 0,
+      selections: { 0: ['A'] },
+      freeTexts: {},
+    })
+
+    // Now drop again and submit while already reconnecting (queued in wsManager):
+    // reconnect retries and server open() replay must not resurrect the card.
+    emitConnectionState('reconnecting')
+    store.respondToPermission(TEST_SESSION_ID, 'perm-lost', true, {
+      updatedInput: { ...input, answers: { 'Pick one?': 'A' } },
+    })
+    emitConnectionState('reconnecting')
+    emitConnectionState('connected')
+    store.handleServerMessage(TEST_SESSION_ID, {
+      type: 'permission_request',
+      requestId: 'perm-lost',
+      toolName: 'AskUserQuestion',
+      toolUseId: 'tool-lost',
+      input,
+    })
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.pendingPermissions).toEqual({})
+  })
+
+  it('clears AskUserQuestion drafts when tool_result arrives for toolUseId or originalToolUseId', () => {
+    useChatStore.setState({
+      sessions: { [TEST_SESSION_ID]: makeSession({ connectionState: 'connected' }) },
+      askUserQuestionDrafts: {
+        [TEST_SESSION_ID]: {
+          'tool-direct': { activeTab: 0, selections: { 0: ['A'] }, freeTexts: {}, submitted: true },
+          'tool-sub-orig': { activeTab: 0, selections: { 0: ['B'] }, freeTexts: {}, submitted: true },
+        },
+      },
+    })
+    const store = useChatStore.getState()
+
+    store.handleServerMessage(TEST_SESSION_ID, {
+      type: 'tool_result',
+      toolUseId: 'tool-direct',
+      content: { questions: [], answers: { 'Q?': 'A' } },
+      isError: false,
+    })
+    store.handleServerMessage(TEST_SESSION_ID, {
+      type: 'tool_result',
+      toolUseId: 'agent-1/tool-sub-orig',
+      originalToolUseId: 'tool-sub-orig',
+      parentToolUseId: 'agent-1',
+      content: { questions: [], answers: { 'Q?': 'B' } },
+      isError: false,
+    })
+
+    expect(useChatStore.getState().askUserQuestionDrafts[TEST_SESSION_ID]?.['tool-direct']).toBeUndefined()
+    expect(useChatStore.getState().askUserQuestionDrafts[TEST_SESSION_ID]?.['tool-sub-orig']).toBeUndefined()
   })
 
   it('keeps concurrent permission requests independently pending until each is answered', () => {
@@ -4284,13 +10487,38 @@ describe('chatStore history mapping', () => {
     expect(session?.chatState).toBe('tool_executing')
   })
 
-  it('removes replayed or cancelled requests when the server resolves them', () => {
+  it('keeps teammate displayName on the lead-session permission prompt', () => {
     useChatStore.setState({
-      sessions: {
-        [TEST_SESSION_ID]: makeSession(),
-      },
+      sessions: { [TEST_SESSION_ID]: makeSession() },
     })
+
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'permission_request',
+      requestId: 'perm-teammate-1',
+      toolName: 'Bash',
+      toolUseId: 'tool-teammate-1',
+      input: { command: 'ls' },
+      description: 'list files',
+      displayName: 'researcher',
+    })
+
+    const session = useChatStore.getState().sessions[TEST_SESSION_ID]
+    expect(session?.pendingPermission).toEqual(expect.objectContaining({
+      requestId: 'perm-teammate-1',
+      displayName: 'researcher',
+    }))
+    expect(session?.messages).toContainEqual(expect.objectContaining({
+      type: 'permission_request',
+      requestId: 'perm-teammate-1',
+      displayName: 'researcher',
+    }))
+  })
+
+  it('removes replayed or cancelled requests when the server resolves them', () => {
     const store = useChatStore.getState()
+    store.connectToSession(TEST_SESSION_ID, { minimalBootstrap: true, prewarm: false })
+    const emitConnectionState = connectionStateHandlers.get(TEST_SESSION_ID)!
+    emitConnectionState('connected')
     const sendPermission = (requestId: string) => {
       store.handleServerMessage(TEST_SESSION_ID, {
         type: 'permission_request',
@@ -4304,6 +10532,10 @@ describe('chatStore history mapping', () => {
     sendPermission('perm-read-1')
     sendPermission('perm-read-2')
     store.respondToPermission(TEST_SESSION_ID, 'perm-read-2', true)
+    // Simulate a dropped socket where the server replays perm-read-2 on reconnect
+    // before another client / late response resolves it.
+    emitConnectionState('reconnecting')
+    emitConnectionState('connected')
     sendPermission('perm-read-2')
 
     let session = useChatStore.getState().sessions[TEST_SESSION_ID]
@@ -4417,6 +10649,143 @@ describe('chatStore history mapping', () => {
 
       expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.chatState).toBe(chatState)
     }
+  })
+
+  it('starts the elapsed timer and marks the tab running when tool_result, content_start, thinking, or active permission snapshots resume work', () => {
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({
+          chatState: 'tool_executing',
+          activeToolUseId: 'tool-1',
+          elapsedTimer: null,
+          messages: [
+            {
+              id: 'msg-tool-1',
+              type: 'tool_use',
+              toolUseId: 'tool-1',
+              toolName: 'Bash',
+              input: { command: 'echo hi' },
+              timestamp: 1000,
+            },
+          ],
+        }),
+      },
+    })
+    updateTabStatusMock.mockClear()
+
+    // tool_result transitioning back to thinking starts elapsedTimer and updates tab status to running.
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'tool_result',
+      toolUseId: 'tool-1',
+      content: 'hi',
+      isError: false,
+    })
+    let session = useChatStore.getState().sessions[TEST_SESSION_ID]
+    expect(session?.chatState).toBe('thinking')
+    expect(session?.elapsedTimer).not.toBeNull()
+    expect(updateTabStatusMock).toHaveBeenCalledWith(TEST_SESSION_ID, 'running')
+
+    // Reconnect snapshot with turnActive: true from idle also starts elapsedTimer and marks tab running.
+    if (session?.elapsedTimer !== null && session?.elapsedTimer !== undefined) {
+      window.clearInterval(session.elapsedTimer)
+    }
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({ chatState: 'idle', elapsedTimer: null, cliRunState: 'running' }),
+      },
+    })
+    updateTabStatusMock.mockClear()
+
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'permission_requests_snapshot',
+      toolRequestIds: [],
+      computerUseRequestIds: [],
+      turnActive: true,
+    })
+    session = useChatStore.getState().sessions[TEST_SESSION_ID]
+    expect(session?.chatState).toBe('thinking')
+    expect(session?.elapsedTimer).not.toBeNull()
+    expect(updateTabStatusMock).toHaveBeenCalledWith(TEST_SESSION_ID, 'running')
+
+    // Idle snapshot with no running background tasks clears stale cliRunState back to idle.
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'permission_requests_snapshot',
+      toolRequestIds: [],
+      computerUseRequestIds: [],
+      turnActive: false,
+    })
+    session = useChatStore.getState().sessions[TEST_SESSION_ID]
+    expect(session?.chatState).toBe('idle')
+    expect(session?.cliRunState).toBe('idle')
+    expect(session?.elapsedTimer).toBeNull()
+
+    // content_start and thinking also ensure tab status is running.
+    updateTabStatusMock.mockClear()
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'thinking',
+      text: 'Reasoning...',
+    })
+    expect(updateTabStatusMock).toHaveBeenCalledWith(TEST_SESSION_ID, 'running')
+
+    // session_cleared resets cliRunState so cleared sessions do not linger as running.
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({ chatState: 'idle', cliRunState: 'running' }),
+      },
+    })
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'system_notification',
+      subtype: 'session_cleared',
+      message: '',
+    })
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.cliRunState).toBeUndefined()
+
+    // Idle session_state clears stale cliRunState when no background tasks are running.
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({ chatState: 'thinking', cliRunState: 'running' }),
+      },
+    })
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'session_state',
+      turnState: 'idle',
+      activeBackgroundTaskIds: [],
+    })
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.cliRunState).toBe('idle')
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.chatState).toBe('idle')
+
+    // stopGeneration immediately clears cliRunState when no background tasks are running,
+    // and preserves cliRunState when a background task is still running.
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({ chatState: 'streaming', cliRunState: 'running' }),
+      },
+    })
+    useChatStore.getState().stopGeneration(TEST_SESSION_ID)
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.chatState).toBe('idle')
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.cliRunState).toBe('idle')
+
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({
+          chatState: 'streaming',
+          cliRunState: 'running',
+          backgroundAgentTasks: {
+            'bg-1': {
+              taskId: 'bg-1',
+              toolUseId: 'tu-bg-1',
+              description: 'Running command',
+              taskType: 'local_bash',
+              status: 'running',
+              startedAt: 1000,
+              updatedAt: 1000,
+            },
+          },
+        }),
+      },
+    })
+    useChatStore.getState().stopGeneration(TEST_SESSION_ID)
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.cliRunState).toBe('running')
   })
 
   it('keeps generic and Computer Use permissions pending in either arrival order', () => {
@@ -4634,19 +11003,29 @@ describe('chatStore history mapping', () => {
     expect(updateSessionPermissionModeMock).toHaveBeenCalledWith('session-1', 'acceptEdits')
   })
 
-  it('does not send permission mode updates while the session turn is active', () => {
+  it('sends permission mode updates while the session turn is running', () => {
     useChatStore.setState({
       sessions: {
-        'session-1': makeSession({ chatState: 'thinking' }),
+        'session-1': makeSession({ chatState: 'tool_executing', permissionMode: 'default' }),
       },
     })
 
-    useChatStore.getState().setSessionPermissionMode('session-1', 'acceptEdits')
+    useChatStore.getState().setSessionPermissionMode('session-1', 'bypassPermissions')
 
-    expect(sendMock).not.toHaveBeenCalledWith('session-1', {
+    expect(sendMock).toHaveBeenCalledWith('session-1', {
       type: 'set_permission_mode',
-      mode: 'acceptEdits',
+      mode: 'bypassPermissions',
     })
+    // The selector follows the server's confirmation, not the request.
+    expect(useChatStore.getState().sessions['session-1']?.permissionMode).toBe('default')
+
+    useChatStore.getState().handleServerMessage('session-1', {
+      type: 'permission_mode_changed',
+      mode: 'bypassPermissions',
+    })
+
+    expect(useChatStore.getState().sessions['session-1']?.permissionMode).toBe('bypassPermissions')
+    expect(useChatStore.getState().sessions['session-1']?.chatState).toBe('tool_executing')
   })
 
   it('mirrors CLI permission-mode broadcasts locally without echoing back to the server', () => {
@@ -4678,6 +11057,161 @@ describe('chatStore history mapping', () => {
 
     expect(updateSessionPermissionModeMock).toHaveBeenCalledWith(TEST_SESSION_ID, 'auto')
     expect(sendMock).not.toHaveBeenCalled()
+  })
+
+  it('tracks pending applying/deferred permission transitions, preserves newer targets across stale broadcasts, and rolls back on rejection without ending an active turn', () => {
+    sendMock.mockReset()
+    updateSessionPermissionModeMock.mockReset()
+    useUIStore.setState({ toasts: [] })
+
+    useChatStore.setState({
+      sessions: {
+        'session-pending': makeSession({ chatState: 'streaming', permissionMode: 'plan' }),
+      },
+    })
+
+    // 1. Clicking Turbo records pending applying state while keeping authoritative permissionMode on 'plan'
+    useChatStore.getState().setSessionPermissionMode('session-pending', 'bypassPermissions')
+    expect(sendMock).toHaveBeenCalledWith('session-pending', {
+      type: 'set_permission_mode',
+      mode: 'bypassPermissions',
+    })
+    expect(useChatStore.getState().sessions['session-pending']?.permissionMode).toBe('plan')
+    expect(useChatStore.getState().sessions['session-pending']?.pendingPermissionMode).toMatchObject({
+      target: 'bypassPermissions',
+      status: 'applying',
+    })
+
+    // 2. A stale earlier permission_mode_changed does not clear a newer applying target
+    useChatStore.getState().handleServerMessage('session-pending', {
+      type: 'permission_mode_changed',
+      mode: 'default',
+    })
+    expect(useChatStore.getState().sessions['session-pending']?.permissionMode).toBe('default')
+    expect(useChatStore.getState().sessions['session-pending']?.pendingPermissionMode?.target).toBe('bypassPermissions')
+
+    // 3. Matching confirmation settles permissionMode and clears pending state
+    useChatStore.getState().handleServerMessage('session-pending', {
+      type: 'permission_mode_changed',
+      mode: 'bypassPermissions',
+    })
+    expect(useChatStore.getState().sessions['session-pending']?.permissionMode).toBe('bypassPermissions')
+    expect(useChatStore.getState().sessions['session-pending']?.pendingPermissionMode).toBeNull()
+
+    // 4. Server-sent permission_mode_pending marks transition as deferred until turn ends
+    useChatStore.getState().handleServerMessage('session-pending', {
+      type: 'permission_mode_pending',
+      mode: 'plan',
+      reason: 'after_turn',
+    })
+    expect(useChatStore.getState().sessions['session-pending']?.permissionMode).toBe('bypassPermissions')
+    expect(useChatStore.getState().sessions['session-pending']?.pendingPermissionMode).toMatchObject({
+      target: 'plan',
+      status: 'deferred',
+    })
+
+    // 5. Permission rejection clears pending state, preserves active streaming turn, and raises an error toast
+    useChatStore.getState().handleServerMessage('session-pending', {
+      type: 'error',
+      code: 'PERMISSION_MODE_CHANGE_FAILED',
+      message: 'Failed to set permission mode: simulated rejection',
+    })
+    expect(useChatStore.getState().sessions['session-pending']?.pendingPermissionMode).toBeNull()
+    expect(useChatStore.getState().sessions['session-pending']?.chatState).toBe('streaming')
+    expect(useChatStore.getState().sessions['session-pending']?.permissionMode).toBe('bypassPermissions')
+    expect(useUIStore.getState().toasts.some((toast) => toast.message.includes('simulated rejection'))).toBe(true)
+  })
+
+  it('clears pendingPermissionMode when the session disconnects', () => {
+    useChatStore.setState({
+      sessions: {
+        'session-dc': makeSession({
+          chatState: 'idle',
+          connectionState: 'connected',
+          permissionMode: 'plan',
+          pendingPermissionMode: { target: 'bypassPermissions', status: 'applying', requestedAt: Date.now() },
+        }),
+      },
+    })
+
+    useChatStore.getState().disconnectSession('session-dc', { keepTranscript: true })
+    expect(useChatStore.getState().sessions['session-dc']?.pendingPermissionMode).toBeNull()
+  })
+
+  it('reverts applying pendingPermissionMode with an error toast when the server does not acknowledge within 15s', () => {
+    vi.useFakeTimers()
+    try {
+      sendMock.mockReset()
+      useUIStore.setState({ toasts: [] })
+      useChatStore.setState({
+        sessions: {
+          'session-timeout': makeSession({ chatState: 'idle', permissionMode: 'bypassPermissions' }),
+        },
+      })
+
+      useChatStore.getState().setSessionPermissionMode('session-timeout', 'plan')
+      expect(useChatStore.getState().sessions['session-timeout']?.pendingPermissionMode).toMatchObject({
+        target: 'plan',
+        status: 'applying',
+      })
+
+      vi.advanceTimersByTime(15_000)
+
+      expect(useChatStore.getState().sessions['session-timeout']?.pendingPermissionMode).toBeNull()
+      expect(useChatStore.getState().sessions['session-timeout']?.permissionMode).toBe('bypassPermissions')
+      expect(useUIStore.getState().toasts.some((toast) => toast.type === 'error')).toBe(true)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('only intercepts permission-scoped ANTIGRAVITY_UNSUPPORTED errors and clears pendingPermissionMode on session_cleared', () => {
+    useUIStore.setState({ toasts: [] })
+    useChatStore.setState({
+      sessions: {
+        'session-scope': makeSession({
+          chatState: 'streaming',
+          permissionMode: 'default',
+          pendingPermissionMode: { target: 'plan', status: 'deferred', requestedAt: Date.now() },
+        }),
+      },
+    })
+
+    // Permission-scoped ANTIGRAVITY_UNSUPPORTED clears pendingPermissionMode while keeping active turn running
+    useChatStore.getState().handleServerMessage('session-scope', {
+      type: 'error',
+      code: 'ANTIGRAVITY_UNSUPPORTED',
+      scope: 'permission_mode',
+      message: 'Permission mode "dontAsk" is not supported by Antigravity.',
+    })
+    expect(useChatStore.getState().sessions['session-scope']?.pendingPermissionMode).toBeNull()
+    expect(useChatStore.getState().sessions['session-scope']?.chatState).toBe('streaming')
+
+    // Re-arm deferred, then send an UNRELATED ANTIGRAVITY_UNSUPPORTED (no scope) — must follow fatal error path
+    useChatStore.getState().handleServerMessage('session-scope', {
+      type: 'permission_mode_pending',
+      mode: 'plan',
+      reason: 'after_turn',
+    })
+    useChatStore.getState().handleServerMessage('session-scope', {
+      type: 'error',
+      code: 'ANTIGRAVITY_UNSUPPORTED',
+      message: 'Images are not supported by this Antigravity CLI.',
+    })
+    expect(useChatStore.getState().sessions['session-scope']?.chatState).toBe('idle')
+
+    // session_cleared also clears pendingPermissionMode
+    useChatStore.getState().handleServerMessage('session-scope', {
+      type: 'permission_mode_pending',
+      mode: 'plan',
+      reason: 'after_turn',
+    })
+    expect(useChatStore.getState().sessions['session-scope']?.pendingPermissionMode?.target).toBe('plan')
+    useChatStore.getState().handleServerMessage('session-scope', {
+      type: 'system_notification',
+      subtype: 'session_cleared',
+    })
+    expect(useChatStore.getState().sessions['session-scope']?.pendingPermissionMode).toBeNull()
   })
 
   it('replaces a resumed workflow across the Activity stores by stable run id', () => {
@@ -4879,7 +11413,7 @@ describe('chatStore history mapping', () => {
 
   it('restores only the latest terminal attempt for one workflow run', async () => {
     const runId = 'wf_restored-resume'
-    vi.mocked(sessionsApi.getMessages).mockResolvedValueOnce({
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({
       messages: [],
       taskNotifications: [
         {
@@ -4935,7 +11469,7 @@ describe('chatStore history mapping', () => {
 
   it('does not restore an old workflow output over a newer live attempt', async () => {
     const runId = 'wf_restore-race'
-    vi.mocked(sessionsApi.getMessages).mockResolvedValueOnce({
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({
       messages: [],
       taskNotifications: [{
         taskId: 'workflow-task-old',
@@ -5985,7 +12519,7 @@ describe('chatStore history mapping', () => {
   })
 
   it('replays a cold reconnect stop failure after task history hydrates', async () => {
-    vi.mocked(sessionsApi.getMessages).mockResolvedValueOnce({
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({
       messages: [],
       taskNotifications: [],
     })
@@ -6041,7 +12575,7 @@ describe('chatStore history mapping', () => {
 
   it('surfaces a cold reconnect stop failure when task history fails to load', async () => {
     let rejectHistory!: (error: Error) => void
-    vi.mocked(sessionsApi.getMessages).mockReturnValueOnce(new Promise((_resolve, reject) => {
+    vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(new Promise((_resolve, reject) => {
       rejectHistory = reject
     }))
     useChatStore.setState({
@@ -6075,9 +12609,9 @@ describe('chatStore history mapping', () => {
     })
   })
 
-  it('does not leave history loading after a failed stale request', async () => {
+  it('surfaces a failed cold request without discarding a concurrent live turn', async () => {
     let rejectHistory!: (error: Error) => void
-    vi.mocked(sessionsApi.getMessages).mockReturnValueOnce(new Promise((_resolve, reject) => {
+    vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(new Promise((_resolve, reject) => {
       rejectHistory = reject
     }))
     useChatStore.setState({
@@ -6097,18 +12631,40 @@ describe('chatStore history mapping', () => {
     await historyLoad
 
     const session = useChatStore.getState().sessions[TEST_SESSION_ID]
-    expect(session?.historyStatus).toBe('idle')
-    expect(session?.historyError).toBeNull()
+    expect(session?.historyStatus).toBe('error')
+    expect(session?.historyError).toBe('Stale history failed')
     expect(session?.messages).toContainEqual(expect.objectContaining({
       type: 'user_text',
       content: 'A newer externally started turn',
     }))
   })
 
+  it('explains an oversized history response instead of a bare parse error', async () => {
+    vi.mocked(sessionsApi.getFullHistory).mockRejectedValueOnce(
+      new ApiResponseParseError({
+        bytes: 541_817_705,
+        readChars: 0,
+        contentType: 'application/json',
+      }),
+    )
+    useChatStore.setState({
+      sessions: { [TEST_SESSION_ID]: makeSession({ chatState: 'idle' }) },
+    })
+
+    await useChatStore.getState().loadHistory(TEST_SESSION_ID)
+
+    const session = useChatStore.getState().sessions[TEST_SESSION_ID]
+    expect(session?.historyStatus).toBe('error')
+    // Chromium turns a body past its string limit into an empty string, so the
+    // raw failure reads "Unexpected end of JSON input" — which tells nobody
+    // anything. Say what happened instead.
+    expect(session?.historyError).toBe(t('session.historyTooLarge'))
+  })
+
   it('flushes a cached stop failure when a task start makes history stale', async () => {
     let resolveHistory!: (value: { messages: MessageEntry[]; taskNotifications: [] }) => void
     let resolveReload!: (value: { messages: MessageEntry[]; taskNotifications: [] }) => void
-    vi.mocked(sessionsApi.getMessages)
+    vi.mocked(sessionsApi.getFullHistory)
       .mockReturnValueOnce(new Promise((resolve) => {
         resolveHistory = resolve
       }))
@@ -6149,7 +12705,7 @@ describe('chatStore history mapping', () => {
     await historyLoad
 
     await vi.waitFor(() => {
-      expect(sessionsApi.getMessages).toHaveBeenCalledTimes(2)
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(2)
     })
     resolveReload({
       messages: [{
@@ -6163,7 +12719,7 @@ describe('chatStore history mapping', () => {
     await new Promise((resolve) => setTimeout(resolve, 0))
 
     const session = useChatStore.getState().sessions[TEST_SESSION_ID]
-    expect(session?.historyStatus).toBe('idle')
+    expect(session?.historyStatus).toBe('ready')
     expect(session?.pendingBackgroundTaskStopFailures).toEqual({})
     expect(session?.backgroundAgentTasks?.['agent-task-cold-order']?.status).toBe('running')
     expect(session?.messages.at(-1)).toMatchObject({
@@ -6261,7 +12817,7 @@ describe('chatStore history mapping', () => {
         timestamp: string
       }>
     }) => void
-    vi.mocked(sessionsApi.getMessages).mockReturnValueOnce(new Promise((resolve) => {
+    vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(new Promise((resolve) => {
       resolveHistory = resolve
     }))
     useChatStore.setState({
@@ -6321,6 +12877,56 @@ describe('chatStore history mapping', () => {
     expect(session?.backgroundAgentTasks).toEqual({})
     expect(session?.agentTaskNotifications).toEqual({})
     expect(session?.historyStatus).toBe('ready')
+  })
+
+  it('settles history state when clearMessages invalidates an in-flight load', async () => {
+    let resolveHistory!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(new Promise((resolve) => {
+      resolveHistory = resolve
+    }))
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({
+          historyStatus: 'idle',
+          historyHydrated: false,
+          historyError: 'old error',
+          messages: [{
+            id: 'message-before-local-clear',
+            type: 'assistant_text',
+            content: 'clear this message',
+            timestamp: 1,
+          }],
+        }),
+      },
+    })
+
+    const historyLoad = useChatStore.getState().loadHistory(TEST_SESSION_ID)
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('loading')
+    useChatStore.getState().clearMessages(TEST_SESSION_ID)
+
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]).toMatchObject({
+      messages: [],
+      historyStatus: 'ready',
+      historyHydrated: true,
+      historyError: null,
+    })
+
+    resolveHistory({
+      messages: [{
+        id: 'stale-after-local-clear',
+        type: 'assistant',
+        timestamp: '2026-09-02T00:00:00.000Z',
+        content: 'must not return after local clear',
+      }],
+    })
+    await historyLoad
+
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]).toMatchObject({
+      messages: [],
+      historyStatus: 'ready',
+      historyHydrated: true,
+      historyError: null,
+    })
   })
 
   it('clears local message state for only the requested session', () => {
@@ -6642,6 +13248,68 @@ describe('chatStore history mapping', () => {
     expect(updateTabStatusMock).toHaveBeenLastCalledWith(TEST_SESSION_ID, 'running')
   })
 
+  it('carries live compaction progress on the tail divider without losing its start time', () => {
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(1_000_000)
+      useChatStore.setState({
+        sessions: {
+          [TEST_SESSION_ID]: makeSession({
+            chatState: 'thinking',
+            messages: [{ id: 'old-user', type: 'user_text', content: 'old context', timestamp: 1 }],
+          }),
+        },
+      })
+      const store = useChatStore.getState()
+      const tailDivider = () => {
+        const messages = useChatStore.getState().sessions[TEST_SESSION_ID]?.messages ?? []
+        const dividers = messages.filter((message) => message.type === 'compact_summary')
+        expect(dividers).toHaveLength(messages.length - 1)
+        return messages[messages.length - 1]
+      }
+
+      store.handleServerMessage(TEST_SESSION_ID, { type: 'status', state: 'compacting', verb: 'Compacting conversation' })
+      expect(tailDivider()).toEqual(expect.objectContaining({ type: 'compact_summary', phase: 'compacting', timestamp: 1_000_000 }))
+      expect(tailDivider()).not.toHaveProperty('outputChars')
+
+      vi.setSystemTime(1_005_000)
+      store.handleServerMessage(TEST_SESSION_ID, {
+        type: 'status', state: 'compacting', verb: 'Compacting conversation', compactProgress: { outputChars: 1_200 },
+      })
+      expect(tailDivider()).toMatchObject({ phase: 'compacting', outputChars: 1_200, timestamp: 1_000_000 })
+
+      // The 30s CLI keep-alive re-sends a bare compacting status; it must not
+      // wipe the progress already shown.
+      vi.setSystemTime(1_030_000)
+      store.handleServerMessage(TEST_SESSION_ID, { type: 'status', state: 'compacting', verb: 'Compacting conversation' })
+      expect(tailDivider()).toMatchObject({ phase: 'compacting', outputChars: 1_200, timestamp: 1_000_000 })
+
+      store.handleServerMessage(TEST_SESSION_ID, {
+        type: 'status', state: 'compacting', verb: 'Compacting conversation', compactProgress: { outputChars: 3_400 },
+      })
+      expect(tailDivider()).toMatchObject({ outputChars: 3_400, timestamp: 1_000_000 })
+
+      store.handleServerMessage(TEST_SESSION_ID, {
+        type: 'system_notification', subtype: 'compact_boundary', message: 'Context compacted', data: { trigger: 'auto' },
+      })
+      expect(tailDivider()).toMatchObject({ phase: 'complete', trigger: 'auto', timestamp: 1_000_000 })
+      expect(tailDivider()).not.toHaveProperty('outputChars')
+
+      // A later compaction gets its own divider and start time, with no
+      // leftover progress from the finished one.
+      vi.setSystemTime(2_000_000)
+      store.handleServerMessage(TEST_SESSION_ID, { type: 'status', state: 'compacting', verb: 'Compacting conversation' })
+      const messages = useChatStore.getState().sessions[TEST_SESSION_ID]?.messages ?? []
+      expect(messages).toHaveLength(3)
+      expect(messages[1]).toMatchObject({ type: 'compact_summary', phase: 'complete', timestamp: 1_000_000 })
+      expect(messages[2]).toMatchObject({ type: 'compact_summary', phase: 'compacting', timestamp: 2_000_000 })
+      expect(messages[2]).not.toHaveProperty('outputChars')
+    } finally {
+      useChatStore.getState().handleServerMessage(TEST_SESSION_ID, { type: 'status', state: 'idle' })
+      vi.useRealTimers()
+    }
+  })
+
   it('starts an elapsed timer when a reconnected session reports running status', () => {
     vi.useFakeTimers()
 
@@ -6677,8 +13345,8 @@ describe('chatStore history mapping', () => {
   })
 
   it('reloads authoritative history when a reconnect finds the turn already idle', async () => {
-    vi.mocked(sessionsApi.getMessages).mockClear()
-    vi.mocked(sessionsApi.getMessages).mockResolvedValueOnce({
+    vi.mocked(sessionsApi.getFullHistory).mockClear()
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({
       messages: [
         {
           id: 'completed-assistant',
@@ -6712,7 +13380,7 @@ describe('chatStore history mapping', () => {
       )
     })
     const session = useChatStore.getState().sessions[TEST_SESSION_ID]
-    expect(sessionsApi.getMessages).toHaveBeenCalledWith(TEST_SESSION_ID)
+    expect(sessionsApi.getFullHistory).toHaveBeenCalledWith(TEST_SESSION_ID, expect.objectContaining({ signal: expect.any(AbortSignal) }))
     expect(session?.streamingText).toBe('')
     expect(session?.messages).toContainEqual(expect.objectContaining({
       type: 'assistant_text',
@@ -6721,8 +13389,8 @@ describe('chatStore history mapping', () => {
   })
 
   it('reconciles a persisted stopped SubAgent after its terminal event was missed offline', async () => {
-    vi.mocked(sessionsApi.getMessages).mockClear()
-    vi.mocked(sessionsApi.getMessages).mockResolvedValueOnce({
+    vi.mocked(sessionsApi.getFullHistory).mockClear()
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({
       messages: [],
       taskNotifications: [
         {
@@ -6757,6 +13425,7 @@ describe('chatStore history mapping', () => {
     useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
       type: 'session_state',
       turnState: 'idle',
+      activeBackgroundTaskIds: [],
     })
 
     await vi.waitFor(() => {
@@ -6765,13 +13434,13 @@ describe('chatStore history mapping', () => {
           ?.backgroundAgentTasks?.['agent-task-1']?.status,
       ).toBe('stopped')
     })
-    expect(sessionsApi.getMessages).toHaveBeenCalledWith(TEST_SESSION_ID)
+    expect(sessionsApi.getFullHistory).toHaveBeenCalledWith(TEST_SESSION_ID, expect.objectContaining({ signal: expect.any(AbortSignal) }))
     expect(updateTabStatusMock).toHaveBeenLastCalledWith(TEST_SESSION_ID, 'idle')
   })
 
   it('keeps a genuinely running SubAgent when idle reconnect history has no terminal event', async () => {
-    vi.mocked(sessionsApi.getMessages).mockClear()
-    vi.mocked(sessionsApi.getMessages).mockResolvedValueOnce({
+    vi.mocked(sessionsApi.getFullHistory).mockClear()
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({
       messages: [],
       taskNotifications: [],
     })
@@ -6797,10 +13466,11 @@ describe('chatStore history mapping', () => {
     useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
       type: 'session_state',
       turnState: 'idle',
+      activeBackgroundTaskIds: ['agent-task-1'],
     })
 
     await vi.waitFor(() => {
-      expect(sessionsApi.getMessages).toHaveBeenCalledWith(TEST_SESSION_ID)
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledWith(TEST_SESSION_ID, expect.objectContaining({ signal: expect.any(AbortSignal) }))
       expect(updateTabStatusMock).toHaveBeenLastCalledWith(TEST_SESSION_ID, 'running')
     })
     expect(
@@ -6809,9 +13479,91 @@ describe('chatStore history mapping', () => {
     ).toBe('running')
   })
 
+  it('settles a stale H5 SubAgent when reconnect says no background task is still active', async () => {
+    vi.mocked(sessionsApi.getFullHistory).mockClear()
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({
+      messages: [],
+      taskNotifications: [],
+    })
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({
+          chatState: 'idle',
+          backgroundAgentTasks: {
+            'agent-task-missed-terminal': {
+              taskId: 'agent-task-missed-terminal',
+              toolUseId: 'agent-tool-missed-terminal',
+              status: 'running',
+              taskType: 'local_agent',
+              description: 'Finished while H5 was offline',
+              startedAt: 1,
+              updatedAt: 2,
+            },
+          },
+        }),
+      },
+    })
+
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'session_state',
+      turnState: 'idle',
+      activeBackgroundTaskIds: [],
+    })
+
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledWith(TEST_SESSION_ID, expect.objectContaining({ signal: expect.any(AbortSignal) }))
+      expect(updateTabStatusMock).toHaveBeenLastCalledWith(TEST_SESSION_ID, 'idle')
+    })
+    expect(
+      useChatStore.getState().sessions[TEST_SESSION_ID]
+        ?.backgroundAgentTasks?.['agent-task-missed-terminal']?.status,
+    ).toBe('completed')
+  })
+
+  it('settles a stale background Bash task when reconnect reports no active process', async () => {
+    vi.mocked(sessionsApi.getFullHistory).mockClear()
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({
+      messages: [],
+      taskNotifications: [],
+    })
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({
+          chatState: 'idle',
+          backgroundAgentTasks: {
+            bqngtpsp2: {
+              taskId: 'bqngtpsp2',
+              toolUseId: 'bash-tool-1',
+              status: 'running',
+              taskType: 'shell',
+              description: 'Background Bash command',
+              startedAt: 1,
+              updatedAt: 2,
+            },
+          },
+        }),
+      },
+    })
+
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'session_state',
+      turnState: 'idle',
+      activeBackgroundTaskIds: [],
+    })
+
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledWith(TEST_SESSION_ID, expect.objectContaining({ signal: expect.any(AbortSignal) }))
+      expect(updateTabStatusMock).toHaveBeenLastCalledWith(TEST_SESSION_ID, 'idle')
+    })
+    expect(
+      useChatStore.getState().sessions[TEST_SESSION_ID]
+        ?.backgroundAgentTasks?.bqngtpsp2?.status,
+    ).toBe('completed')
+  })
+
   it('does not let an older persisted terminal overwrite a new lifecycle with the same Agent id', async () => {
-    vi.mocked(sessionsApi.getMessages).mockClear()
-    vi.mocked(sessionsApi.getMessages).mockResolvedValueOnce({
+    vi.mocked(sessionsApi.getFullHistory).mockClear()
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({
       messages: [],
       taskNotifications: [
         {
@@ -6849,7 +13601,7 @@ describe('chatStore history mapping', () => {
     })
 
     await vi.waitFor(() => {
-      expect(sessionsApi.getMessages).toHaveBeenCalledWith(TEST_SESSION_ID)
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledWith(TEST_SESSION_ID, expect.objectContaining({ signal: expect.any(AbortSignal) }))
       expect(updateTabStatusMock).toHaveBeenLastCalledWith(TEST_SESSION_ID, 'running')
     })
     expect(
@@ -6860,8 +13612,8 @@ describe('chatStore history mapping', () => {
 
   it('lets fresh reconnect reconciliation follow an older in-flight history load', async () => {
     let resolveOlderHistory!: (value: { messages: MessageEntry[]; taskNotifications: [] }) => void
-    vi.mocked(sessionsApi.getMessages).mockClear()
-    vi.mocked(sessionsApi.getMessages)
+    vi.mocked(sessionsApi.getFullHistory).mockClear()
+    vi.mocked(sessionsApi.getFullHistory)
       .mockReturnValueOnce(new Promise((resolve) => {
         resolveOlderHistory = resolve
       }))
@@ -6897,7 +13649,7 @@ describe('chatStore history mapping', () => {
 
     const olderLoad = useChatStore.getState().loadHistory(TEST_SESSION_ID)
     await vi.waitFor(() => {
-      expect(sessionsApi.getMessages).toHaveBeenCalledTimes(1)
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(1)
     })
     useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
       type: 'session_state',
@@ -6907,7 +13659,7 @@ describe('chatStore history mapping', () => {
     await olderLoad
 
     await vi.waitFor(() => {
-      expect(sessionsApi.getMessages).toHaveBeenCalledTimes(2)
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(2)
       expect(
         useChatStore.getState().sessions[TEST_SESSION_ID]
           ?.backgroundAgentTasks?.['agent-task-history-order']?.status,
@@ -6918,7 +13670,7 @@ describe('chatStore history mapping', () => {
   it('does not let an older concurrent reload overwrite the latest history snapshot', async () => {
     let resolveOlderReload!: (value: { messages: MessageEntry[]; taskNotifications: [] }) => void
     let resolveLatestReload!: (value: { messages: MessageEntry[]; taskNotifications: [] }) => void
-    vi.mocked(sessionsApi.getMessages)
+    vi.mocked(sessionsApi.getFullHistory)
       .mockReturnValueOnce(new Promise((resolve) => {
         resolveOlderReload = resolve
       }))
@@ -6952,7 +13704,7 @@ describe('chatStore history mapping', () => {
       turnState: 'idle',
     })
     await vi.waitFor(() => {
-      expect(sessionsApi.getMessages).toHaveBeenCalledTimes(2)
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(2)
     })
 
     resolveLatestReload({
@@ -7006,7 +13758,7 @@ describe('chatStore history mapping', () => {
         timestamp: string
       }>
     }) => void
-    vi.mocked(sessionsApi.getMessages).mockReturnValueOnce(new Promise((resolve) => {
+    vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(new Promise((resolve) => {
       resolveHistory = resolve
     }))
     useChatStore.setState({
@@ -7035,7 +13787,7 @@ describe('chatStore history mapping', () => {
       turnState: 'idle',
     })
     await vi.waitFor(() => {
-      expect(sessionsApi.getMessages).toHaveBeenCalledWith(TEST_SESSION_ID)
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledWith(TEST_SESSION_ID, expect.objectContaining({ signal: expect.any(AbortSignal) }))
     })
     useChatStore.getState().sendMessage(TEST_SESSION_ID, 'new turn')
 
@@ -7066,7 +13818,7 @@ describe('chatStore history mapping', () => {
 
   it('does not let delayed idle reconciliation overwrite an externally completed turn', async () => {
     let resolveHistory!: (value: { messages: MessageEntry[]; taskNotifications: [] }) => void
-    vi.mocked(sessionsApi.getMessages).mockReturnValueOnce(new Promise((resolve) => {
+    vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(new Promise((resolve) => {
       resolveHistory = resolve
     }))
     useChatStore.setState({
@@ -7084,7 +13836,7 @@ describe('chatStore history mapping', () => {
       turnState: 'idle',
     })
     await vi.waitFor(() => {
-      expect(sessionsApi.getMessages).toHaveBeenCalledTimes(1)
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(1)
     })
 
     useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
@@ -7136,7 +13888,7 @@ describe('chatStore history mapping', () => {
 
   it('protects a live completion from reconciliation started after its user replay', async () => {
     let resolveHistory!: (value: { messages: MessageEntry[]; taskNotifications: [] }) => void
-    vi.mocked(sessionsApi.getMessages).mockReturnValueOnce(new Promise((resolve) => {
+    vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(new Promise((resolve) => {
       resolveHistory = resolve
     }))
     useChatStore.setState({
@@ -7166,7 +13918,7 @@ describe('chatStore history mapping', () => {
       turnState: 'idle',
     })
     await vi.waitFor(() => {
-      expect(sessionsApi.getMessages).toHaveBeenCalledTimes(1)
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(1)
     })
 
     useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
@@ -7209,7 +13961,7 @@ describe('chatStore history mapping', () => {
 
   it('does not let delayed idle reconciliation overwrite a live API error', async () => {
     let resolveHistory!: (value: { messages: MessageEntry[]; taskNotifications: [] }) => void
-    vi.mocked(sessionsApi.getMessages).mockReturnValueOnce(new Promise((resolve) => {
+    vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(new Promise((resolve) => {
       resolveHistory = resolve
     }))
     useChatStore.setState({
@@ -7226,7 +13978,7 @@ describe('chatStore history mapping', () => {
       turnState: 'idle',
     })
     await vi.waitFor(() => {
-      expect(sessionsApi.getMessages).toHaveBeenCalledTimes(1)
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(1)
     })
     useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
       type: 'error',
@@ -7260,7 +14012,7 @@ describe('chatStore history mapping', () => {
 
   it('does not let delayed idle reconciliation overwrite a known stop failure', async () => {
     let resolveHistory!: (value: { messages: MessageEntry[]; taskNotifications: [] }) => void
-    vi.mocked(sessionsApi.getMessages).mockReturnValueOnce(new Promise((resolve) => {
+    vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(new Promise((resolve) => {
       resolveHistory = resolve
     }))
     useChatStore.setState({
@@ -7288,7 +14040,7 @@ describe('chatStore history mapping', () => {
       turnState: 'idle',
     })
     await vi.waitFor(() => {
-      expect(sessionsApi.getMessages).toHaveBeenCalledTimes(1)
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(1)
     })
     useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
       type: 'background_task_stop_failed',
@@ -7322,7 +14074,7 @@ describe('chatStore history mapping', () => {
 
   it('does not let delayed idle reconciliation discard a newly started Agent', async () => {
     let resolveHistory!: (value: { messages: MessageEntry[]; taskNotifications: [] }) => void
-    vi.mocked(sessionsApi.getMessages).mockReturnValueOnce(new Promise((resolve) => {
+    vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(new Promise((resolve) => {
       resolveHistory = resolve
     }))
     useChatStore.setState({
@@ -7339,7 +14091,7 @@ describe('chatStore history mapping', () => {
       turnState: 'idle',
     })
     await vi.waitFor(() => {
-      expect(sessionsApi.getMessages).toHaveBeenCalledTimes(1)
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(1)
     })
     useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
       type: 'system_notification',
@@ -7369,7 +14121,7 @@ describe('chatStore history mapping', () => {
 
   it('does not let delayed idle reconciliation discard a terminal Agent notification', async () => {
     let resolveHistory!: (value: { messages: MessageEntry[]; taskNotifications: [] }) => void
-    vi.mocked(sessionsApi.getMessages).mockReturnValueOnce(new Promise((resolve) => {
+    vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(new Promise((resolve) => {
       resolveHistory = resolve
     }))
     useChatStore.setState({
@@ -7397,7 +14149,7 @@ describe('chatStore history mapping', () => {
       turnState: 'idle',
     })
     await vi.waitFor(() => {
-      expect(sessionsApi.getMessages).toHaveBeenCalledTimes(1)
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(1)
     })
     useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
       type: 'system_notification',
@@ -7432,7 +14184,7 @@ describe('chatStore history mapping', () => {
 
   it('does not let delayed reconnect history overwrite a newly sent turn', async () => {
     let resolveHistory!: (value: { messages: MessageEntry[] }) => void
-    vi.mocked(sessionsApi.getMessages).mockReturnValueOnce(new Promise((resolve) => {
+    vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(new Promise((resolve) => {
       resolveHistory = resolve
     }))
     useChatStore.setState({
@@ -7450,7 +14202,7 @@ describe('chatStore history mapping', () => {
       turnState: 'idle',
     })
     await vi.waitFor(() => {
-      expect(sessionsApi.getMessages).toHaveBeenCalledWith(TEST_SESSION_ID)
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledWith(TEST_SESSION_ID, expect.objectContaining({ signal: expect.any(AbortSignal) }))
     })
     useChatStore.getState().sendMessage(TEST_SESSION_ID, 'new turn')
 
@@ -7478,8 +14230,8 @@ describe('chatStore history mapping', () => {
   })
 
   it('keeps the turn running but discards stale partials when reconnect reconciliation says running', async () => {
-    vi.mocked(sessionsApi.getMessages).mockClear()
-    vi.mocked(sessionsApi.getMessages).mockResolvedValueOnce({ messages: [] })
+    vi.mocked(sessionsApi.getFullHistory).mockClear()
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({ messages: [] })
     useChatStore.setState({
       sessions: {
         [TEST_SESSION_ID]: makeSession({
@@ -7496,7 +14248,7 @@ describe('chatStore history mapping', () => {
       turnState: 'running',
     })
     await vi.waitFor(() => {
-      expect(sessionsApi.getMessages).toHaveBeenCalledWith(TEST_SESSION_ID)
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledWith(TEST_SESSION_ID, expect.objectContaining({ signal: expect.any(AbortSignal) }))
     })
 
     expect(useChatStore.getState().sessions[TEST_SESSION_ID]).toMatchObject({
@@ -7508,8 +14260,8 @@ describe('chatStore history mapping', () => {
   })
 
   it('replaces orphan thinking with authoritative history when a reconnected turn completes', async () => {
-    vi.mocked(sessionsApi.getMessages).mockClear()
-    vi.mocked(sessionsApi.getMessages).mockResolvedValue({
+    vi.mocked(sessionsApi.getFullHistory).mockClear()
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValue({
       messages: [
         {
           id: 'persisted-user',
@@ -7542,8 +14294,8 @@ describe('chatStore history mapping', () => {
       expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.messages).toHaveLength(2)
     })
 
-    // The task_notification that should suppress this output arrived while
-    // the renderer was disconnected, so only the late follow-up is observed.
+    // Whatever started this turn (a task_notification, for example) arrived
+    // while the renderer was disconnected, so only its late thinking is observed.
     useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
       type: 'thinking',
       text: 'orphan background follow-up thinking',
@@ -7565,7 +14317,7 @@ describe('chatStore history mapping', () => {
         expect.objectContaining({ type: 'thinking' }),
       )
     })
-    expect(sessionsApi.getMessages).toHaveBeenCalledTimes(2)
+    expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(2)
   })
 
   it('keeps the tab running for background agents when reconnect reconciliation finds the foreground idle', () => {
@@ -7772,7 +14524,213 @@ describe('chatStore history mapping', () => {
     ]))
   })
 
-  it('suppresses assistant output for a task-notification-only follow-up turn', () => {
+  it('shows the model reply to a background command completion as soon as its turn ends, and keeps it after the transcript reload', async () => {
+    // Replays a callback turn captured from a real desktop server (issue #1389):
+    // the task_notification lands while the session is idle, then the CLI starts
+    // a follow-up turn on its own and answers it. Nothing here comes from the user.
+    const send = (message: ServerMessage) =>
+      useChatStore.getState().handleServerMessage(TEST_SESSION_ID, message)
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValue({
+      messages: [
+        {
+          id: 'user-1',
+          type: 'user',
+          timestamp: '2026-09-29T06:41:00.000Z',
+          content: 'Start the background commands',
+        },
+        {
+          id: 'assistant-dispatched',
+          type: 'assistant',
+          timestamp: '2026-09-29T06:41:03.000Z',
+          content: [{ type: 'text', text: '已派发' }],
+        },
+        {
+          id: 'assistant-callback',
+          type: 'assistant',
+          timestamp: '2026-09-29T06:42:29.000Z',
+          content: [{ type: 'text', text: 'alpha 任务完成：ALPHA_DONE' }],
+        },
+      ],
+    })
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({
+          chatState: 'idle',
+          messages: [
+            { id: 'user-1', type: 'user_text', content: 'Start the background commands', timestamp: 1 },
+            { id: 'assistant-dispatched', type: 'assistant_text', content: '已派发', timestamp: 2 },
+          ],
+        }),
+      },
+    })
+
+    send({
+      type: 'system_notification',
+      subtype: 'task_notification',
+      data: {
+        type: 'system',
+        subtype: 'task_notification',
+        task_id: 'bt1uz0yz1',
+        tool_use_id: 'call_00_ddp9AzDwk9lWwuLP9pom8301',
+        status: 'completed',
+        output_file: '/tmp/bt1uz0yz1.output',
+        summary: 'Background command "Background sleep 25 then write alpha" completed (exit code 0)',
+      },
+    })
+    send({
+      type: 'system_notification',
+      subtype: 'init',
+      message: 'Model: deepseek-flash[1m]',
+      data: { model: 'deepseek-flash[1m]' },
+    })
+    send({
+      type: 'system_notification',
+      subtype: 'slash_commands',
+      data: [{ name: 'update-config', description: 'Configure the harness' }],
+    })
+    send({ type: 'status', state: 'thinking', attemptStart: true })
+    send({ type: 'status', state: 'thinking', verb: 'Thinking' })
+    send({ type: 'content_start', blockType: 'text' })
+    for (const text of ['alpha', ' ', '任务', '完成', '：', 'AL', 'P', 'HA', '_D', 'ONE']) {
+      send({ type: 'content_delta', text })
+    }
+    send({
+      type: 'message_complete',
+      usage: { input_tokens: 249, output_tokens: 11, cache_read_tokens: 30592 },
+      timing: { duration_ms: 500, duration_api_ms: 3026, ttft_ms: 0, decode_ms: 0 },
+    })
+
+    // The reply must not wait for a transcript round trip to become visible.
+    const live = useChatStore.getState().sessions[TEST_SESSION_ID]
+    expect(live?.chatState).toBe('idle')
+    expect(live?.messages).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: 'assistant_text', content: 'alpha 任务完成：ALPHA_DONE' }),
+      expect.objectContaining({
+        type: 'background_task',
+        task: expect.objectContaining({ taskId: 'bt1uz0yz1', status: 'completed' }),
+      }),
+    ]))
+    // The desktop notification previews the same reply the transcript shows.
+    expect(notifyDesktopMock).toHaveBeenCalledWith(expect.objectContaining({
+      title: 'cc-haha 已完成回复',
+      body: expect.stringContaining('alpha 任务完成'),
+    }))
+
+    // The authoritative reload carries the same reply and must not duplicate it.
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalled()
+      const settled = useChatStore.getState().sessions[TEST_SESSION_ID]
+      expect(settled?.historyStatus).toBe('ready')
+      expect(settled?.messages.filter((message) => message.type === 'assistant_text')
+        .map((message) => message.type === 'assistant_text' ? message.content : ''))
+        .toEqual(['已派发', 'alpha 任务完成：ALPHA_DONE'])
+    })
+  })
+
+  it('shows the thinking and tool work the model performs in response to a background task notification', async () => {
+    const send = (message: ServerMessage) =>
+      useChatStore.getState().handleServerMessage(TEST_SESSION_ID, message)
+    const notification = [
+      '<task-notification>',
+      '<task-id>build-task</task-id>',
+      '<tool-use-id>toolu_build</tool-use-id>',
+      '<status>failed</status>',
+      '<summary>Background command "npm run build" failed with exit code 2</summary>',
+      '</task-notification>',
+    ].join('\n')
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValue({
+      messages: [
+        { id: 'user-1', type: 'user', timestamp: '2026-09-29T07:00:00.000Z', content: 'Build the project' },
+        {
+          id: 'assistant-started',
+          type: 'assistant',
+          timestamp: '2026-09-29T07:00:01.000Z',
+          content: [{ type: 'text', text: 'Build started in the background' }],
+        },
+        { id: 'notification-user', type: 'user', timestamp: '2026-09-29T07:03:00.000Z', content: notification },
+        {
+          id: 'assistant-thinking',
+          type: 'assistant',
+          timestamp: '2026-09-29T07:03:02.000Z',
+          content: [{ type: 'thinking', thinking: 'The build failed, so I will read its log.' }],
+        },
+        {
+          id: 'assistant-tool',
+          type: 'tool_use',
+          timestamp: '2026-09-29T07:03:03.000Z',
+          content: [{ type: 'tool_use', id: 'toolu_fix_1', name: 'Bash', input: { command: 'tail -n 20 build.log' } }],
+        },
+        {
+          id: 'tool-result',
+          type: 'tool_result',
+          timestamp: '2026-09-29T07:03:04.000Z',
+          content: [{ type: 'tool_result', tool_use_id: 'toolu_fix_1', content: 'error TS2322: type mismatch' }],
+        },
+        {
+          id: 'assistant-fix',
+          type: 'assistant',
+          timestamp: '2026-09-29T07:03:06.000Z',
+          content: [{ type: 'text', text: 'The build fails on a type error; fixing it now.' }],
+        },
+      ],
+    })
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({
+          chatState: 'idle',
+          messages: [
+            { id: 'user-1', type: 'user_text', content: 'Build the project', timestamp: 1 },
+            { id: 'assistant-started', type: 'assistant_text', content: 'Build started in the background', timestamp: 2 },
+          ],
+        }),
+      },
+    })
+
+    send({
+      type: 'system_notification',
+      subtype: 'task_notification',
+      data: {
+        task_id: 'build-task',
+        tool_use_id: 'toolu_build',
+        status: 'failed',
+        summary: 'Background command "npm run build" failed with exit code 2',
+      },
+    })
+    send({ type: 'status', state: 'thinking', attemptStart: true })
+    send({ type: 'thinking', text: 'The build failed, so I will read its log.' })
+    send({ type: 'content_start', blockType: 'tool_use', toolName: 'Bash', toolUseId: 'toolu_fix_1' })
+    send({
+      type: 'tool_use_complete',
+      toolName: 'Bash',
+      toolUseId: 'toolu_fix_1',
+      input: { command: 'tail -n 20 build.log' },
+    })
+    send({ type: 'tool_result', toolUseId: 'toolu_fix_1', content: 'error TS2322: type mismatch', isError: false })
+    send({ type: 'content_start', blockType: 'text' })
+    send({ type: 'content_delta', text: 'The build fails on a type error; fixing it now.' })
+    send({ type: 'message_complete', usage: { input_tokens: 40, output_tokens: 22 } })
+
+    const expectFollowUpWork = (messages: UIMessage[] | undefined) => {
+      expect(messages).toEqual(expect.arrayContaining([
+        expect.objectContaining({ type: 'thinking', content: 'The build failed, so I will read its log.' }),
+        expect.objectContaining({ type: 'tool_use', toolUseId: 'toolu_fix_1', toolName: 'Bash' }),
+        expect.objectContaining({ type: 'tool_result', toolUseId: 'toolu_fix_1' }),
+        expect.objectContaining({ type: 'assistant_text', content: 'The build fails on a type error; fixing it now.' }),
+      ]))
+    }
+    expectFollowUpWork(useChatStore.getState().sessions[TEST_SESSION_ID]?.messages)
+
+    await vi.waitFor(() => {
+      const settled = useChatStore.getState().sessions[TEST_SESSION_ID]
+      expect(settled?.historyStatus).toBe('ready')
+      expectFollowUpWork(settled?.messages)
+      expect(JSON.stringify(settled?.messages)).not.toContain('<task-notification>')
+    })
+  })
+
+  it('shows the thinking and reply of a follow-up turn started only by a task notification', () => {
+    // Even a reply that says "nothing more to add" is model output: the store
+    // cannot tell it from a useful one, so it never hides it.
     useChatStore.setState({
       sessions: {
         [TEST_SESSION_ID]: makeSession({
@@ -7820,17 +14778,20 @@ describe('chatStore history mapping', () => {
           status: 'completed',
         },
       },
+      {
+        type: 'thinking',
+        content: "The earlier monitoring command has already been handled by subsequent work, so there's nothing more to add here.",
+      },
+      {
+        type: 'assistant_text',
+        content: '那是早前的监控命令收尾通知，已被后续的多核压测取代，无需处理。交付已全部完成并验证通过。',
+      },
     ])
-    expect(session?.messages).not.toEqual(expect.arrayContaining([
-      expect.objectContaining({ type: 'thinking' }),
-      expect.objectContaining({ type: 'assistant_text' }),
-      expect.objectContaining({ type: 'system', content: 'Completed in 11m 58s' }),
-    ]))
     expect(session?.chatState).toBe('idle')
     expect(updateTabStatusMock).toHaveBeenLastCalledWith(TEST_SESSION_ID, 'idle')
   })
 
-  it('does not suppress foreground skill output when a background task completes', () => {
+  it('keeps foreground skill output visible when a background task completes mid-turn', () => {
     useChatStore.setState({
       sessions: {
         [TEST_SESSION_ID]: makeSession({
@@ -7874,8 +14835,6 @@ describe('chatStore history mapping', () => {
         summary: 'Older background task completed',
       },
     })
-
-    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.suppressNextTaskNotificationResponse).not.toBe(true)
 
     useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
       type: 'content_start',
@@ -7963,6 +14922,8 @@ describe('chatStore history mapping', () => {
       retryDelayMs: 2500,
       errorStatus: 503,
       errorType: 'server_error',
+      errorMessage: 'Upstream service unavailable',
+      requestId: 'req-retry-123',
     })
 
     const retryingSession = useChatStore.getState().sessions[TEST_SESSION_ID]
@@ -7974,6 +14935,8 @@ describe('chatStore history mapping', () => {
       retryDelayMs: 2500,
       errorStatus: 503,
       errorType: 'server_error',
+      errorMessage: 'Upstream service unavailable',
+      requestId: 'req-retry-123',
     })
     expect(updateTabStatusMock).toHaveBeenLastCalledWith(TEST_SESSION_ID, 'running')
 
@@ -8491,7 +15454,7 @@ describe('chatStore history mapping', () => {
       dedupeKey: 'computer-use-permission:cu-1',
       cooldownScope: 'permission-prompt',
       requestAttention: true,
-      title: 'Claude Code Haha 需要你的确认',
+      title: 'cc-haha 需要你的确认',
       body: 'Open Finder and inspect a file',
       target: { type: 'session', sessionId: TEST_SESSION_ID },
     })
@@ -8716,6 +15679,53 @@ describe('chatStore history mapping', () => {
     ])
   })
 
+  it.each([
+    ['Use TypeScript', 'Keep the toolbar compact'],
+    ['Use TypeScript', 'Build the editor'],
+    ['Use TypeScript', 'Use TypeScript'],
+    ['Build the editor', 'Build the editor'],
+  ])('reconciles the delayed initial replay across guides %s / %s without resending', (...guides) => {
+    const initial = 'Build the editor'
+    useChatStore.setState({ sessions: {
+      [TEST_SESSION_ID]: makeSession({ chatState: 'idle' }),
+    } })
+    useChatStore.getState().sendMessage(TEST_SESSION_ID, initial)
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'thinking', text: 'Planning the editor',
+    })
+    for (const content of guides) {
+      const id = useChatStore.getState().queueUserMessage(TEST_SESSION_ID, {
+        content, displayContent: content,
+      })
+      useChatStore.getState().sendQueuedUserMessage(TEST_SESSION_ID, id)
+    }
+    const sentBeforeReplay = sendMock.mock.calls.length
+    for (const content of [initial, ...guides]) {
+      useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+        type: 'user_message_replay', content,
+      })
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.messages
+        .filter(message => message.type === 'user_text').map(message => message.content))
+        .toEqual([initial, ...guides])
+    }
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.messages
+      .filter(message => message.type === 'user_text' && message.optimisticQueued)).toEqual([])
+    expect(sendMock.mock.calls).toHaveLength(sentBeforeReplay)
+    expect(sendMock.mock.calls.filter(([, message]) => message.type === 'user_message')
+      .map(([, message]) => message.content)).toEqual([initial, ...guides])
+  })
+
+  it('does not suppress a new replay just because an older turn has the same text', () => {
+    const messages: UIMessage[] = [
+      { id: 'old', type: 'user_text', content: 'Try again', timestamp: 1 },
+      { id: 'current', type: 'user_text', content: 'Change direction', timestamp: 2 },
+      { id: 'guide', type: 'user_text', content: 'Keep it small', timestamp: 3, optimisticQueued: true },
+    ]
+    expect(appendReplayedUserMessage(messages, 'Try again', 4)
+      .filter(message => message.type === 'user_text').map(message => message.content))
+      .toEqual(['Try again', 'Change direction', 'Keep it small', 'Try again'])
+  })
+
   it('does not duplicate a slash-command prompt when the replay normalizes extra spaces', () => {
     // The composer keeps the raw input (`/ego-browser␣␣https://…` — two spaces
     // after the command name). The CLI preserves them inside <command-args>,
@@ -8902,6 +15912,43 @@ describe('chatStore history mapping', () => {
     ])
   })
 
+  it.each(['simple', 'detailed'] as const)('reconciles a delayed image guide replay after history hydration (%s metadata)', async (metadataStyle) => {
+    // A guide is persisted before the CLI's first assistant record triggers its
+    // replay ACK. History can therefore restore the image metadata first.
+    const prompt = '造桥这块儿有闪烁的情况'
+    const metadata = ['first.png', 'second.png'].map((name) => metadataStyle === 'simple'
+      ? `[Image: source: /tmp/fixture-uploads/${name}]`
+      : `[Image: source: /tmp/fixture-uploads/${name}, original 1024x768, displayed at 512x384. Multiply coordinates by 2 to map to original image.]`)
+    const persistedGuide: MessageEntry = {
+      id: 'persisted-image-guide',
+      type: 'user',
+      timestamp: '2026-10-23T07:27:42.922Z',
+      content: [
+        { type: 'text', text: prompt },
+        { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AAAA' } },
+        { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'BBBB' } },
+        ...metadata.map(text => ({ type: 'text', text })),
+      ],
+    }
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({ chatState: 'thinking' }) } })
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({ messages: [persistedGuide] })
+    await useChatStore.getState().loadHistory(TEST_SESSION_ID)
+    const hydrated = useChatStore.getState().sessions[TEST_SESSION_ID]!.messages[0]!
+    expect(hydrated).toMatchObject({ content: prompt, modelContent: [prompt, ...metadata].join('\n') })
+
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'tool_use_complete', toolUseId: 'inspect-bridge', toolName: 'Bash', input: { command: 'ls bridge-lab' },
+    })
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'user_message_replay', content: [prompt, ...metadata].join('\n'),
+    })
+
+    const messages = useChatStore.getState().sessions[TEST_SESSION_ID]!.messages
+    expect(messages.filter(message => message.type === 'user_text')).toEqual([hydrated])
+    expect(messages.map(message => message.type)).toEqual(['user_text', 'tool_use'])
+    expect(sendMock).not.toHaveBeenCalled()
+  })
+
   it('dedupes a path-backed image after the server inlines it into replay content', () => {
     const prompt = '检查这张截图'
     const imagePath = 'C:\\Users\\tester\\Desktop\\screen.png'
@@ -9077,6 +16124,7 @@ describe('chatStore history mapping', () => {
     expect(useChatStore.getState().sessions['session-a']?.streamingText).toBe('')
     expect(useChatStore.getState().sessions['session-a']?.messages).toMatchObject([
       { type: 'assistant_text', content: 'A-only response' },
+      { type: 'system', content: 'Stopped' },
     ])
     expect(useChatStore.getState().sessions['session-b']?.streamingText).toBe('')
 
@@ -9312,13 +16360,16 @@ describe('chatStore history mapping', () => {
 
     expect(notifyDesktopMock).toHaveBeenCalledWith(expect.objectContaining({
       cooldownScope: 'agent-completion',
-      title: 'Claude Code Haha 已完成回复',
+      title: 'cc-haha 已完成回复',
       body: '结果 修复完成 bun test 已通过',
       target: { type: 'session', sessionId: TEST_SESSION_ID },
     }))
     expect(notifyDesktopMock.mock.calls[0]?.[0].dedupeKey).toMatch(
       /^agent-completion:test-session-1:msg-/,
     )
+    expect(playCompletionSoundMock).toHaveBeenCalledWith({
+      dedupeKey: notifyDesktopMock.mock.calls[0]?.[0].dedupeKey,
+    })
 
     vi.runOnlyPendingTimers()
     vi.useRealTimers()
@@ -9355,6 +16406,7 @@ describe('chatStore history mapping', () => {
     })
 
     expect(notifyDesktopMock).not.toHaveBeenCalled()
+    expect(playCompletionSoundMock).not.toHaveBeenCalled()
   })
 
   it('does not notify when a completion arrives after the session is already idle', () => {
@@ -9388,6 +16440,238 @@ describe('chatStore history mapping', () => {
     })
 
     expect(notifyDesktopMock).not.toHaveBeenCalled()
+    expect(playCompletionSoundMock).not.toHaveBeenCalled()
+  })
+
+  it('does not play completion sound on user-stopped turns, scheduled-task turns, or history loads', async () => {
+    // 1. User-stopped turn (awaitingStopIdle = true)
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({
+          chatState: 'streaming',
+          awaitingStopIdle: true,
+          streamingText: 'partial reply before stop',
+        }),
+      },
+    })
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'message_complete',
+      usage: { input_tokens: 1, output_tokens: 1 },
+    })
+    expect(playCompletionSoundMock).not.toHaveBeenCalled()
+
+    // 2. Scheduled-task turn (handled by useScheduledTaskDesktopNotifications instead)
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({
+          chatState: 'streaming',
+          scheduledTaskTurn: true,
+          streamingText: 'scheduled task output',
+        }),
+      },
+    })
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'message_complete',
+      usage: { input_tokens: 1, output_tokens: 1 },
+    })
+    expect(playCompletionSoundMock).not.toHaveBeenCalled()
+
+    // 3. History load never triggers completion sound
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({
+      messages: [
+        { id: 'hist-user-1', type: 'user', content: 'hi', timestamp: '2026-12-03T08:00:00.000Z' },
+        { id: 'hist-assistant-1', type: 'assistant', content: 'hello', timestamp: '2026-12-03T08:00:01.000Z' },
+      ],
+    })
+    await useChatStore.getState().loadHistory(TEST_SESSION_ID)
+    expect(playCompletionSoundMock).not.toHaveBeenCalled()
+  })
+
+  it('plays completion sound for tool-only turns, mid-turn flushed replies, and alt-less image replies', () => {
+    // 1. Tool-only turn ending with no trailing assistant text, even after a follow-up attemptStart advances streamAttemptStartIndex.
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({
+          chatState: 'tool_executing',
+          messages: [
+            { id: 'u-tool', type: 'user_text', content: 'Run tests', timestamp: 1 },
+            { id: 't-bash', type: 'tool_use', toolName: 'Bash', toolUseId: 'tu-1', input: { command: 'echo ok' }, timestamp: 2 },
+            { id: 'tr-bash', type: 'tool_result', toolUseId: 'tu-1', content: 'ok', isError: false, timestamp: 3 },
+          ],
+          streamingText: '',
+        }),
+      },
+    })
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'status',
+      state: 'thinking',
+      attemptStart: true,
+    })
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'message_complete',
+      usage: { input_tokens: 1, output_tokens: 1 },
+    })
+    expect(notifyDesktopMock).not.toHaveBeenCalled()
+    expect(playCompletionSoundMock).toHaveBeenCalledWith({
+      dedupeKey: `agent-completion:${TEST_SESSION_ID}:t-bash`,
+    })
+    playCompletionSoundMock.mockReset()
+
+    // 2. Reply already flushed mid-turn via status flushStream: true.
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({
+          chatState: 'streaming',
+          messages: [
+            { id: 'u-flushed', type: 'user_text', content: 'Explain', timestamp: 3 },
+          ],
+          streamingText: 'Flushed mid-turn explanation',
+        }),
+      },
+    })
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'status',
+      state: 'thinking',
+      flushStream: true,
+    })
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'message_complete',
+      usage: { input_tokens: 1, output_tokens: 1 },
+    })
+    expect(playCompletionSoundMock).toHaveBeenCalledWith({
+      dedupeKey: expect.stringMatching(new RegExp(`^agent-completion:${TEST_SESSION_ID}:msg-`)),
+    })
+    playCompletionSoundMock.mockReset()
+
+    // 3. Alt-less Markdown image reply (desktop text preview is empty, but turn produced output).
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({
+          chatState: 'streaming',
+          messages: [
+            { id: 'u-img', type: 'user_text', content: 'Plot chart', timestamp: 4 },
+          ],
+          streamingText: '![](/tmp/chart.png)',
+        }),
+      },
+    })
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'message_complete',
+      usage: { input_tokens: 1, output_tokens: 1 },
+    })
+    expect(notifyDesktopMock).not.toHaveBeenCalled()
+    expect(playCompletionSoundMock).toHaveBeenCalledWith({
+      dedupeKey: expect.stringMatching(new RegExp(`^agent-completion:${TEST_SESSION_ID}:msg-`)),
+    })
+  })
+
+  it('does not play completion sound when a remote-stopped turn has only delegated teammate permissions pending', () => {
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({
+          chatState: 'permission_pending',
+          restoreIdleAfterPermissions: false,
+          messages: [
+            { id: 'u-del', type: 'user_text', content: 'Coordinate teammates', timestamp: 1 },
+            { id: 't-del', type: 'tool_use', toolName: 'Bash', toolUseId: 'tu-del', input: { command: 'ls' }, timestamp: 2 },
+          ],
+          pendingPermission: {
+            requestId: 'perm-del-1',
+            toolName: 'Bash',
+            toolUseId: 'tu-del-sub',
+            input: { command: 'echo hi' },
+            subagentName: 'worker-1',
+          },
+          pendingPermissions: {
+            'perm-del-1': {
+              requestId: 'perm-del-1',
+              toolName: 'Bash',
+              toolUseId: 'tu-del-sub',
+              input: { command: 'echo hi' },
+              subagentName: 'worker-1',
+            },
+          },
+        }),
+      },
+    })
+
+    // Another client stops the turn: server broadcasts status idle while delegated permission remains pending.
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'status',
+      state: 'idle',
+    })
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.chatState).toBe('permission_pending')
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.restoreIdleAfterPermissions).toBe(true)
+
+    // Interrupted CLI then emits message_complete; must NOT fire a false completion chime.
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'message_complete',
+      usage: { input_tokens: 1, output_tokens: 1 },
+    })
+    expect(playCompletionSoundMock).not.toHaveBeenCalled()
+  })
+
+  it('still plays completion sound when a turn finishes while an unconsumed optimisticQueued guide message is pending', () => {
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({
+          chatState: 'streaming',
+          messages: [
+            { id: 'u-main', type: 'user_text', content: 'Refactor auth', timestamp: 1 },
+            { id: 'a-flushed', type: 'assistant_text', content: 'Done refactoring auth.', timestamp: 2 },
+            { id: 'u-guide', type: 'user_text', content: 'Also update tests', timestamp: 3, optimisticQueued: true },
+          ],
+          streamingText: '',
+        }),
+      },
+    })
+
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'message_complete',
+      usage: { input_tokens: 1, output_tokens: 1 },
+    })
+    expect(playCompletionSoundMock).toHaveBeenCalledWith({
+      dedupeKey: `agent-completion:${TEST_SESSION_ID}:a-flushed`,
+    })
+  })
+
+  it('clears locallyCreatedEmptySession and confirmedEmptyHistory on user_message_replay and failed loadHistory', async () => {
+    clearLocallyCreatedEmptySessionMock.mockClear()
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({
+          messages: [],
+          chatState: 'idle',
+          historyHydrated: true,
+          historyStatus: 'ready',
+          confirmedEmptyHistory: true,
+        }),
+      },
+    })
+
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'user_message_replay',
+      content: 'Started from H5 phone',
+    })
+    expect(clearLocallyCreatedEmptySessionMock).toHaveBeenCalledWith(TEST_SESSION_ID)
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.confirmedEmptyHistory).toBe(false)
+
+    // Failed loadHistory also clears confirmedEmptyHistory so error-state sessions never falsely look confirmed empty.
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({
+          messages: [],
+          chatState: 'idle',
+          historyHydrated: false,
+          historyStatus: 'idle',
+          confirmedEmptyHistory: true,
+        }),
+      },
+    })
+    vi.mocked(sessionsApi.getFullHistory).mockRejectedValueOnce(new Error('network down'))
+    await useChatStore.getState().loadHistory(TEST_SESSION_ID)
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('error')
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.confirmedEmptyHistory).toBe(false)
   })
 
   it('sends Computer Use approval payloads back over websocket', () => {
@@ -9510,7 +16794,9 @@ describe('chatStore history mapping', () => {
     const subagentSessionId = '__subagent__parent-session__tool-agent-1'
     tabStoreSnapshot.tabs = [{
       sessionId: subagentSessionId,
+      title: 'Subagent',
       type: 'subagent',
+      status: 'idle',
       sourceSessionId: 'parent-session',
       subagentToolUseId: 'tool-agent-1',
       subagentTaskId: 'agent-1',
@@ -9769,12 +17055,13 @@ describe('chatStore wake replay of a finished thinking turn', () => {
   beforeEach(async () => {
     sendMock.mockReset()
     notifyDesktopMock.mockReset()
+    playCompletionSoundMock.mockReset()
     updateTabStatusMock.mockReset()
     getMemberBySessionIdMock.mockReset()
     getMemberBySessionIdMock.mockReturnValue(null)
     connectionStateHandlers.clear()
-    vi.mocked(sessionsApi.getMessages).mockReset()
-    vi.mocked(sessionsApi.getMessages).mockResolvedValue({ messages: buildFinishedTurnHistory() })
+    vi.mocked(sessionsApi.getFullHistory).mockReset()
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValue({ messages: buildFinishedTurnHistory() })
     localStorage.clear()
     useSettingsStore.setState({ locale: 'en' })
     useChatStore.setState({
@@ -9892,8 +17179,10 @@ describe('chatStore activity state survival across reload paths', () => {
     markCompletedAndDismissedMock.mockReset()
     updateTabStatusMock.mockReset()
     connectionStateHandlers.clear()
-    vi.mocked(sessionsApi.getMessages).mockReset()
-    vi.mocked(sessionsApi.getMessages).mockResolvedValue({ messages: [] })
+    vi.mocked(sessionsApi.getHistoryPage).mockReset()
+    vi.mocked(sessionsApi.getHistoryPage).mockResolvedValue({ messages: [] })
+    vi.mocked(sessionsApi.getFullHistory).mockReset()
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValue({ messages: [] })
     vi.mocked(sessionsApi.getSlashCommands).mockReset()
     vi.mocked(sessionsApi.getSlashCommands).mockResolvedValue({ commands: [] })
     sessionStoreSnapshot.sessions = []
@@ -9927,7 +17216,7 @@ describe('chatStore activity state survival across reload paths', () => {
   })
 
   it('reloadHistory still lets transcript terminal state reconcile a stopped task', async () => {
-    vi.mocked(sessionsApi.getMessages).mockResolvedValueOnce({
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({
       messages: [],
       taskNotifications: [
         {
@@ -9985,54 +17274,1829 @@ describe('chatStore activity state survival across reload paths', () => {
     expect(session?.agentTaskNotifications).toEqual(notifications)
   })
 
-  it('retries a history load aborted by a concurrent task mutation when messages are empty', async () => {
+  it.each(['loadHistory', 'reloadHistory'] as const)('keeps stopped live output and tool context when %s omits oversized records', async (method) => {
+    useChatStore.getState().disconnectSession(TEST_SESSION_ID)
+    const original: UIMessage[] = [
+      { id: 'user', type: 'user_text', content: 'Read the file', timestamp: 1 },
+      { id: 'tool', type: 'tool_use', toolUseId: 'read-1', toolName: 'Read', input: { file_path: '/fixture/large.txt' }, isPending: false, timestamp: 2 },
+      { id: 'result', type: 'tool_result', toolUseId: 'read-1', content: 'file contents', isError: false, timestamp: 3 },
+    ]
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({
+      messages: original, historyHydrated: true, historyStatus: 'ready',
+      chatState: 'thinking', streamingText: 'Partial answer before stop',
+    }) } })
+    useChatStore.getState().stopGeneration(TEST_SESSION_ID)
+    const stopped = useChatStore.getState().sessions[TEST_SESSION_ID]!.messages
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({
+      messages: [{ id: 'result', type: 'user', timestamp: new Date(3).toISOString(), content: [{ type: 'tool_result', tool_use_id: 'read-1', content: 'file contents' }] }],
+      page: { nextCursor: null, hasMore: false, historyComplete: false, sourceVersion: 'oversized-fixture', scannedBytes: 10_000_000, omittedOversizedEntries: 1 },
+    })
+
+    await useChatStore.getState()[method](TEST_SESSION_ID)
+
+    const session = useChatStore.getState().sessions[TEST_SESSION_ID]!
+    expect(session.chatState).toBe('idle')
+    expect(session.messages.map(message => message.type)).toEqual(stopped.map(message => message.type))
+    expect(session.messages).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: 'user_text', content: 'Read the file' }),
+      expect.objectContaining({ type: 'tool_use', toolUseId: 'read-1', toolName: 'Read' }),
+      expect.objectContaining({ type: 'assistant_text', content: 'Partial answer before stop' }),
+    ]))
+    expect(session.historyPage?.nextCursor).toBeNull()
+    expect(session.historyWindowed).toBe(true)
+  })
+
+  it('does not duplicate stopped text when repeatedly reloading incomplete history', async () => {
+    useChatStore.getState().disconnectSession(TEST_SESSION_ID)
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({
+      historyHydrated: true, historyStatus: 'ready', chatState: 'thinking', streamingText: 'Stopped answer',
+      messages: [{ id: 'user-live', type: 'user_text', content: 'Continue', timestamp: 1 }],
+    }) } })
+    useChatStore.getState().stopGeneration(TEST_SESSION_ID)
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValue({
+      messages: [
+        { id: 'user-disk', type: 'user', content: 'Continue', timestamp: new Date(1).toISOString() },
+        { id: 'answer-disk', type: 'assistant', content: 'Stopped answer', timestamp: new Date(2).toISOString() },
+        { id: 'stop-disk', type: 'system', content: { subtype: 'generation_stopped' }, timestamp: new Date(3).toISOString() },
+      ],
+      page: { nextCursor: null, hasMore: false, historyComplete: false, sourceVersion: 'omitted-earlier-tool', scannedBytes: 10, omittedOversizedEntries: 1 },
+    })
+    await useChatStore.getState().reloadHistory(TEST_SESSION_ID)
+    await useChatStore.getState().reloadHistory(TEST_SESSION_ID)
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]!.messages).toMatchObject([
+      { type: 'user_text', content: 'Continue', transcriptMessageId: 'user-disk' },
+      { type: 'assistant_text', content: 'Stopped answer', transcriptMessageId: 'answer-disk' },
+      { type: 'system', content: 'Stopped', transcriptMessageId: 'stop-disk' },
+    ])
+  })
+
+  it('restores partial streamed text and the stopped state after reopening the session', async () => {
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({
+      chatState: 'streaming',
+      streamingText: '0001\n0002\n',
+      messages: [{ id: 'live-user', type: 'user_text', content: 'Count to 1000', timestamp: 1 }],
+    }) } })
+
+    useChatStore.getState().stopGeneration(TEST_SESSION_ID)
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.messages).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: 'assistant_text', content: '0001\n0002\n' }),
+      expect.objectContaining({ type: 'system', content: 'Stopped' }),
+    ]))
+
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({ messages: [
+      { id: 'disk-user', type: 'user', content: 'Count to 1000', timestamp: new Date(1).toISOString() },
+      { id: 'disk-partial', type: 'assistant', content: '0001\n0002\n', timestamp: new Date(2).toISOString() },
+      { id: 'disk-stop', type: 'system', content: { subtype: 'generation_stopped' }, timestamp: new Date(3).toISOString() },
+    ] })
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({ messages: [] }) } })
+
+    await useChatStore.getState().loadHistory(TEST_SESSION_ID)
+
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.messages).toMatchObject([
+      { type: 'user_text', content: 'Count to 1000' },
+      { type: 'assistant_text', content: '0001\n0002\n', transcriptMessageId: 'disk-partial' },
+      { type: 'system', content: 'Stopped', transcriptMessageId: 'disk-stop' },
+    ])
+  })
+
+  it('shows a bounded page immediately and restores state independently without treating the tail as authoritative', async () => {
+    const page = { nextCursor: 'older', hasMore: true, historyComplete: false, sourceVersion: 'v1', scannedBytes: 1024, omittedOversizedEntries: 0 }
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({ messages: [{ id: 'tail', type: 'assistant', content: 'recent', timestamp: '2026-01-01T00:00:00Z' }], page })
+    let resolveRecovery!: (value: Awaited<ReturnType<typeof sessionsApi.getHistoryRecovery>>) => void
+    vi.mocked(sessionsApi.getHistoryRecovery).mockReturnValueOnce(new Promise((resolve) => { resolveRecovery = resolve }))
+    const usage = { input_tokens: 321, output_tokens: 123 }
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({ tokenUsage: usage }) } })
+    await useChatStore.getState().loadHistory(TEST_SESSION_ID)
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.messages).toEqual(expect.arrayContaining([expect.objectContaining({ content: 'recent' })]))
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.tokenUsage).toBe(usage)
+    expect(setTasksFromTodosMock).not.toHaveBeenCalled()
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyRecoveryStatus).toBe('loading')
+    resolveRecovery({ status: 'ready', sourceVersion: 'v1', omittedRecords: 0, messages: [], tokenUsage: { input_tokens: 999, output_tokens: 888 } })
+    await vi.waitFor(() => expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyRecoveryStatus).toBe('ready'))
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.tokenUsage).toEqual({ input_tokens: 999, output_tokens: 888 })
+  })
+
+  it('cancels stale background recovery before an authoritative history reload', async () => {
+    const page = { nextCursor: 'older', hasMore: true, historyComplete: false, sourceVersion: 'v1', scannedBytes: 10, omittedOversizedEntries: 0 }
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({ messages: [], page })
+    let resolveRecovery!: (value: Awaited<ReturnType<typeof sessionsApi.getHistoryRecovery>>) => void
+    let signal: AbortSignal | undefined
+    vi.mocked(sessionsApi.getHistoryRecovery).mockImplementationOnce((_id, options) => {
+      signal = options?.signal
+      return new Promise((resolve) => { resolveRecovery = resolve })
+    })
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession() } })
+    await useChatStore.getState().loadHistory(TEST_SESSION_ID)
+    await useChatStore.getState().reloadHistory(TEST_SESSION_ID)
+    expect(signal?.aborted).toBe(true)
+    resolveRecovery({ status: 'ready', sourceVersion: 'v1', messages: [], tokenUsage: { input_tokens: 999, output_tokens: 999 }, omittedRecords: 0 })
+    await Promise.resolve()
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.tokenUsage).toEqual({ input_tokens: 0, output_tokens: 0 })
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyRecoveryStatus).toBe('ready')
+  })
+
+  it('restores complete recovery fields from a newer append without clearing incomplete fields', async () => {
+    const page = { nextCursor: 'older', hasMore: true, historyComplete: false, sourceVersion: '1:2:10:1', scannedBytes: 10, omittedOversizedEntries: 0 }
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({ messages: [], page })
+    vi.mocked(sessionsApi.getHistoryRecovery).mockResolvedValueOnce({
+      status: 'incomplete', sourceVersion: '1:2:20:2', omittedRecords: 1, messages: [],
+      completeness: { usage: true, goal: false, todos: false, activity: false },
+      tokenUsage: { input_tokens: 999, output_tokens: 888 },
+    })
+    const goal = { action: 'created' as const, objective: 'Preserve live goal', updatedAt: 1 }
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({ activeGoal: goal }) } })
+    await useChatStore.getState().loadHistory(TEST_SESSION_ID)
+    await vi.waitFor(() => expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyRecoveryStatus).toBe('incomplete'))
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.tokenUsage).toEqual({ input_tokens: 999, output_tokens: 888 })
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.activeGoal).toBe(goal)
+    expect(setTasksFromTodosMock).not.toHaveBeenCalled()
+  })
+
+  it('prepends an older page into the single mounted timeline without touching live rows', async () => {
+    const live = [{ id: 'live', type: 'assistant_text' as const, content: 'Live', timestamp: 1 }]
+    const page = { nextCursor: 'older', hasMore: true, historyComplete: false, sourceVersion: 'v1', scannedBytes: 1024, omittedOversizedEntries: 0 }
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({ messages: live, chatState: 'thinking', historyPage: page }) } })
+    vi.mocked(sessionsApi.getHistoryPage).mockResolvedValueOnce({
+      messages: [{ id: 'old', type: 'user', content: 'old page', timestamp: '2020-01-01T00:00:00Z' }],
+      page: { nextCursor: null, previousCursor: null, hasMore: false, historyComplete: true, sourceVersion: 'v1', scannedBytes: 2048, omittedOversizedEntries: 0 },
+    })
+    await useChatStore.getState().loadOlderHistory(TEST_SESSION_ID)
+    const current = useChatStore.getState().sessions[TEST_SESSION_ID]
+    // The older row is mounted ahead of the live rows in one array; no separate
+    // browse window, no tail eviction, no seam between pages.
+    expect(current?.messages.map(message => message.id)).toEqual(['old', 'live'])
+    expect(current?.chatState).toBe('thinking')
+    expect(current?.historyPage?.nextCursor).toBeNull()
+    expect(current?.historyWindowed).toBe(false)
+  })
+
+  it('keeps historyWindowed until every older page is loaded', async () => {
+    const page = { nextCursor: 'older', hasMore: true, historyComplete: false, sourceVersion: 'v1', scannedBytes: 1024, omittedOversizedEntries: 0 }
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({ messages: [], historyPage: page }) } })
+    vi.mocked(sessionsApi.getHistoryPage).mockResolvedValueOnce({
+      messages: [{ id: 'old', type: 'user', content: 'old page', timestamp: '2020-01-01T00:00:00Z' }],
+      page: { nextCursor: 'older-2', previousCursor: null, hasMore: true, historyComplete: false, sourceVersion: 'v1', scannedBytes: 2048, omittedOversizedEntries: 0 },
+    })
+    await useChatStore.getState().loadOlderHistory(TEST_SESSION_ID)
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyWindowed).toBe(true)
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyPage?.nextCursor).toBe('older-2')
+  })
+
+  it('does not request an older page twice while one is in flight', async () => {
+    const page = { nextCursor: 'older', hasMore: true, historyComplete: false, sourceVersion: 'v1', scannedBytes: 1024, omittedOversizedEntries: 0 }
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({ historyPage: page }) } })
+    let resolvePage: ((value: SessionHistoryPage) => void) | undefined
+    vi.mocked(sessionsApi.getHistoryPage).mockReturnValueOnce(new Promise<SessionHistoryPage>((resolve) => { resolvePage = resolve }))
+    const first = useChatStore.getState().loadOlderHistory(TEST_SESSION_ID)
+    const second = useChatStore.getState().loadOlderHistory(TEST_SESSION_ID)
+    resolvePage?.({ messages: [], page: { nextCursor: null, previousCursor: null, hasMore: false, historyComplete: true, sourceVersion: 'v1', scannedBytes: 2048, omittedOversizedEntries: 0 } })
+    await Promise.all([first, second])
+    expect(vi.mocked(sessionsApi.getHistoryPage)).toHaveBeenCalledTimes(1)
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyPageLoading).toBe(false)
+  })
+
+
+
+  it('keeps complete user payloads through send and repeated replay', () => {
+    const content = 'start ' + 'x'.repeat(40_000) + ' final requirement'
+    const data = 'data:image/png;base64,' + 'A'.repeat(60_000)
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession() } })
+    useChatStore.getState().sendMessage(TEST_SESSION_ID, content, [
+      { type: 'image', name: 'image.png', data, mimeType: 'image/png' },
+      { type: 'file', name: 'notes.md', path: '/tmp/notes.md' },
+    ])
+    for (let index = 0; index < 3; index++) {
+      useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+        type: 'user_message_replay', content: `@"/tmp/notes.md" ${content}`,
+      })
+    }
+    const users = useChatStore.getState().sessions[TEST_SESSION_ID]!.messages.filter(message => message.type === 'user_text')
+    expect(users).toHaveLength(1)
+    expect(users[0]).toMatchObject({
+      content,
+      attachments: [
+        { type: 'image', name: 'image.png', data, mimeType: 'image/png' },
+        { type: 'file', name: 'notes.md', path: '/tmp/notes.md' },
+      ],
+    })
+  })
+
+  it('preserves both sides of a completed large Edit tool', () => {
+    const input = { file_path: '/tmp/file.ts', old_string: 'old line\n'.repeat(5000), new_string: 'fixed' }
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession() } })
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, { type: 'tool_use_complete', toolName: 'Edit', toolUseId: 'large-edit', input })
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]!.messages).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: 'tool_use', toolUseId: 'large-edit', input }),
+    ]))
+  })
+
+  it('keeps the complete long streaming reply through completion and canonical history reconciliation', async () => {
     vi.useFakeTimers()
     try {
-      let resolveFirstFetch!: (value: { messages: MessageEntry[] }) => void
-      vi.mocked(sessionsApi.getMessages)
-        .mockImplementationOnce(
-          () => new Promise((resolve) => { resolveFirstFetch = resolve }),
-        )
-        .mockResolvedValueOnce({
-          messages: [
-            {
-              id: 'assistant-1',
-              type: 'assistant',
-              timestamp: '2026-04-06T00:00:00.000Z',
-              content: [{ type: 'text', text: '恢复的历史' }],
-            } as never,
-          ],
-        })
-      useChatStore.setState({
-        sessions: {
-          [TEST_SESSION_ID]: makeSession({ chatState: 'idle', messages: [] }),
-        },
-      })
-
-      const loadPromise = useChatStore.getState().loadHistory(TEST_SESSION_ID)
-      useChatStore.setState((state) => ({
-        sessions: {
-          ...state.sessions,
-          [TEST_SESSION_ID]: {
-            ...state.sessions[TEST_SESSION_ID],
-            historyMutationEpoch: 1,
-          } as never,
-        },
-      }))
-      resolveFirstFetch({ messages: [] })
-      await loadPromise
-
-      // The stale fetch was discarded; the retry must repopulate on its own.
-      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.messages).toHaveLength(0)
-
-      await vi.advanceTimersByTimeAsync(200)
-      await vi.runAllTimersAsync()
-
-      const session = useChatStore.getState().sessions[TEST_SESSION_ID]
-      expect(session?.historyStatus).toBe('ready')
-      expect(session?.messages.some((message) => message.type === 'assistant_text')).toBe(true)
+      const content = 'HEAD_SENTINEL' + 'm'.repeat(70_000) + 'TAIL_SENTINEL'
+      const canonical: MessageEntry[] = [
+        { id: 'user-long', type: 'user', content: 'write', timestamp: new Date(1).toISOString() },
+        { id: 'assistant-long', type: 'assistant', content, timestamp: new Date(2).toISOString() },
+      ]
+      vi.mocked(sessionsApi.getFullHistory).mockResolvedValue({ messages: canonical, page: {
+        nextCursor: null, hasMore: false, historyComplete: true, sourceVersion: 'long-fixture', scannedBytes: 71_000, omittedOversizedEntries: 0,
+      } })
+      useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({
+        historyHydrated: true, historyStatus: 'ready',
+        messages: [{ id: 'user-long', type: 'user_text', content: 'write', transcriptMessageId: 'user-long', timestamp: 1 }],
+      }) } })
+      const store = useChatStore.getState()
+      store.handleServerMessage(TEST_SESSION_ID, { type: 'content_start', blockType: 'text' })
+      store.handleServerMessage(TEST_SESSION_ID, { type: 'content_delta', text: content })
+      await vi.advanceTimersByTimeAsync(51)
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]!.streamingText).toBe(content)
+      store.handleServerMessage(TEST_SESSION_ID, { type: 'message_complete', usage: { input_tokens: 1, output_tokens: 1 } })
+      await vi.advanceTimersByTimeAsync(801)
+      const replies = useChatStore.getState().sessions[TEST_SESSION_ID]!.messages.filter(message => message.type === 'assistant_text')
+      expect(replies).toHaveLength(1)
+      expect(replies[0]).toMatchObject({ content, transcriptMessageId: 'assistant-long' })
     } finally {
+      vi.clearAllTimers()
       vi.useRealTimers()
     }
+  })
+
+  it('trims activity text without changing task control state, permission input, or mounted history', () => {
+    const raw = 'x'.repeat(2_000_000)
+    const task = { taskId: 'task', toolUseId: 'tool', status: 'running' as const, startedAt: 1, updatedAt: 2, prompt: raw, result: raw, summary: raw }
+    const permission = { requestId: 'permission', toolName: 'Bash', input: { command: raw } }
+    const messageRows = Array.from({ length: 600 }, (_, row) => ({ id: String(row), type: 'assistant_text' as const, content: 'x'.repeat(30_000), timestamp: row }))
+    useChatStore.getState().applyBoundedUpdate(() => ({ sessions: { [TEST_SESSION_ID]: makeSession({
+      messages: messageRows,
+      backgroundAgentTasks: { task },
+      agentTaskNotifications: { tool: { taskId: 'task', toolUseId: 'tool', status: 'completed', result: raw, summary: raw } },
+      pendingPermission: permission,
+    }) } }))
+    const session = useChatStore.getState().sessions[TEST_SESSION_ID]!
+    // Transcript rows are never evicted from the middle of a mounted timeline;
+    // the per-session budget only trims the activity projections.
+    expect(session.messages).toBe(messageRows)
+    expect(session.messages.length).toBe(600)
+    expect(session.backgroundAgentTasks?.task).toMatchObject({ taskId: 'task', toolUseId: 'tool', status: 'running', startedAt: 1, updatedAt: 2 })
+    expect(session.pendingPermission).toBe(permission)
+    // Activity previews are trimmed; the original large fields are not
+    // preserved in the bounded projection.
+    expect(session.backgroundAgentTasks?.task?.prompt?.length ?? 0).toBeLessThan(raw.length)
+    expect(session.backgroundAgentTasks?.task?.truncatedFields).toEqual({ prompt: true, result: true, summary: true })
+    expect(session.agentTaskNotifications?.tool?.result?.length ?? 0).toBeLessThan(raw.length)
+    expect(session.agentTaskNotifications?.tool?.result?.endsWith('…')).toBe(true)
+    expect(session.agentTaskNotifications?.tool?.truncatedFields).toEqual({ result: true, summary: true })
+    expect(task.result).toHaveLength(2_000_000)
+    expect(permission.input.command).toHaveLength(2_000_000)
+  })
+
+  it('preserves 75 subagent reports untruncated in a single session and marks evicted notifications across 20 sessions (#2156)', () => {
+    const report = `${'# Report\n\n'}${'detail line\n'.repeat(105)}`
+    const singleNotifications = Object.fromEntries(Array.from({ length: 75 }, (_, index) => [
+      `tool-${index}`,
+      {
+        taskId: `task-${index}`,
+        toolUseId: `tool-${index}`,
+        status: 'completed' as const,
+        summary: `Task ${index} completed`,
+        result: report,
+      },
+    ]))
+    useChatStore.getState().applyBoundedUpdate(() => ({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({ agentTaskNotifications: singleNotifications }),
+      },
+    }))
+    const single = useChatStore.getState().sessions[TEST_SESSION_ID]!
+    expect(single.agentTaskNotificationsEvicted).toBeUndefined()
+    expect(single.agentTaskNotifications['tool-0']?.result).toBe(report)
+    expect(single.agentTaskNotifications['tool-0']?.truncatedFields).toBeUndefined()
+
+    const twentySessions = Object.fromEntries(Array.from({ length: 20 }, (_, sessionIndex) => {
+      const notifications = Object.fromEntries(Array.from({ length: 150 }, (_, index) => [
+        `tool-${index}`,
+        {
+          taskId: `task-${index}`,
+          toolUseId: `tool-${index}`,
+          status: 'completed' as const,
+          summary: `Task ${index} completed`,
+          result: report,
+          timestamp: new Date(index + 1).toISOString(),
+        },
+      ]))
+      return [`s-${sessionIndex}`, makeSession({ agentTaskNotifications: notifications })]
+    }))
+    useChatStore.getState().applyBoundedUpdate(() => ({ sessions: twentySessions }))
+    const crowded = useChatStore.getState().sessions['s-0']!
+    // terminalLimit = floor(4000 / (2 * 20)) = 100 -> 50 oldest evicted
+    expect(Object.keys(crowded.agentTaskNotifications)).toHaveLength(100)
+    expect(crowded.agentTaskNotificationsEvicted).toBe(true)
+    expect(crowded.agentTaskNotifications['tool-149']?.truncatedFields?.result).toBe(true)
+    expect(crowded.agentTaskNotifications['tool-149']?.result?.endsWith('…')).toBe(true)
+
+    useChatStore.getState().handleServerMessage('s-0', {
+      type: 'system_notification',
+      subtype: 'session_cleared',
+    })
+    const cleared = useChatStore.getState().sessions['s-0']!
+    expect(cleared.agentTaskNotifications).toEqual({})
+    expect(cleared.agentTaskNotificationsEvicted).toBe(false)
+  })
+
+  it('recovers untruncated notification text when merging restored history over a previously truncated in-memory copy (#2156)', () => {
+    const fullResult = 'Full untruncated markdown report recovered from disk.'
+    const merged = mergeReconstructedRunActivity(
+      {
+        agentTaskNotifications: {
+          'tool-1': {
+            taskId: 'task-1',
+            toolUseId: 'tool-1',
+            status: 'completed',
+            result: 'Full untruncated…',
+            truncatedFields: { result: true },
+          },
+        },
+        backgroundAgentTasks: {},
+      },
+      {
+        agentTaskNotifications: {
+          'tool-1': {
+            taskId: 'task-1',
+            toolUseId: 'tool-1',
+            status: 'completed',
+            result: fullResult,
+          },
+        },
+        backgroundAgentTasks: {},
+      },
+      { preferCurrent: true },
+    )
+    expect(merged.agentTaskNotifications['tool-1']?.result).toBe(fullResult)
+    expect(merged.agentTaskNotifications['tool-1']?.truncatedFields).toBeUndefined()
+
+    const preservedTask = mergeBackgroundAgentTaskRecords(
+      {
+        'task-1': {
+          taskId: 'task-1',
+          toolUseId: 'tool-1',
+          status: 'running',
+          prompt: 'trimmed prompt…',
+          truncatedFields: { prompt: true },
+          startedAt: 1,
+          updatedAt: 2,
+        },
+      },
+      {
+        'task-1': {
+          taskId: 'task-1',
+          toolUseId: 'tool-1',
+          status: 'running',
+          lastToolName: 'Read',
+          startedAt: 1,
+          updatedAt: 3,
+        },
+      },
+    )
+    expect(preservedTask['task-1']?.truncatedFields).toEqual({ prompt: true })
+  })
+
+  it('shares a terminal activity count budget across twenty sessions without dropping active lifecycles', () => {
+    const sessions = Object.fromEntries(Array.from({ length: 20 }, (_, sessionIndex) => {
+      const tasks = Object.fromEntries(Array.from({ length: 700 }, (_, index) => [String(index), { taskId: String(index), toolUseId: String(index), status: 'completed' as const, startedAt: index, updatedAt: index }]))
+      const notifications = Object.fromEntries(Array.from({ length: 700 }, (_, index) => [String(index), { taskId: String(index), toolUseId: String(index), status: 'completed' as const, timestamp: new Date(index).toISOString() }]))
+      return [String(sessionIndex), makeSession({ backgroundAgentTasks: { ...tasks, active: { taskId: 'active', status: 'running', startedAt: 0, updatedAt: 0 } }, agentTaskNotifications: notifications })]
+    }))
+    useChatStore.getState().applyBoundedUpdate(() => ({ sessions }))
+    let terminalCount = 0
+    for (const session of Object.values(useChatStore.getState().sessions)) {
+      expect(session.backgroundAgentTasks?.active?.status).toBe('running')
+      expect(session.backgroundAgentTasks?.['699']?.status).toBe('completed')
+      expect(session.agentTaskNotifications['699']?.status).toBe('completed')
+      terminalCount += Object.values(session.backgroundAgentTasks ?? {}).filter((task) => task.status !== 'running').length
+      terminalCount += Object.keys(session.agentTaskNotifications).length
+    }
+    expect(terminalCount).toBe(4000)
+    const before = useChatStore.getState().sessions['0']!
+    useChatStore.getState().handleServerMessage('0', { type: 'content_delta', text: 'live text' })
+    expect(useChatStore.getState().sessions['0']?.backgroundAgentTasks).toBe(before.backgroundAgentTasks)
+    expect(useChatStore.getState().sessions['0']?.agentTaskNotifications).toBe(before.agentTaskNotifications)
+  })
+
+  it('keeps every running session mounted timeline intact', () => {
+    // Running sessions never have rows evicted from under their timeline; the
+    // display budget only trims dormant idle tabs, never anything live.
+    const sessions = Object.fromEntries(Array.from({ length: 20 }, (_, sessionIndex) => [
+      `budget-${sessionIndex}`,
+      makeSession({ chatState: 'thinking', messages: Array.from({ length: 60 }, (_, index) => ({ id: `${sessionIndex}-${index}`, type: 'assistant_text', content: 'x'.repeat(30_000), timestamp: index })) }),
+    ]))
+    useChatStore.setState({ sessions })
+    useChatStore.getState().handleServerMessage('budget-0', { type: 'status', state: 'thinking', verb: 'Working' })
+    const retained = Object.values(useChatStore.getState().sessions)
+    expect(retained.every((session) => session.chatState === 'thinking')).toBe(true)
+    expect(retained.every((session) => session.messages.length === 60)).toBe(true)
+  })
+
+  it('keeps the live timeline whole while a turn is in flight', () => {
+    const rows = Array.from({ length: 2000 }, (_, index) => ({ id: String(index), type: 'assistant_text' as const, content: 'old', timestamp: index }))
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({ messages: rows, chatState: 'thinking' }) } })
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, { type: 'status', state: 'thinking', verb: 'Working' })
+    const session = useChatStore.getState().sessions[TEST_SESSION_ID]
+    expect(session?.messages).toBe(rows)
+    expect(session?.historyWindowed).toBeUndefined()
+    expect(session?.chatState).toBe('thinking')
+  })
+
+  it('aborts a pending history download on disconnect', async () => {
+    let requestSignal: AbortSignal | undefined
+    vi.mocked(sessionsApi.getFullHistory).mockImplementationOnce((_id, options) => new Promise((_resolve, reject) => {
+      requestSignal = options?.signal
+      requestSignal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')))
+    }))
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession() } })
+    const pending = useChatStore.getState().loadHistory(TEST_SESSION_ID)
+    expect(requestSignal?.aborted).toBe(false)
+    useChatStore.getState().disconnectSession(TEST_SESSION_ID)
+    expect(requestSignal?.aborted).toBe(true)
+    await pending
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]).toBeUndefined()
+  })
+
+  it('coalesces concurrent unguarded best-effort history reloads at the same mutation epoch', async () => {
+    let firstSignal: AbortSignal | undefined
+    let resolveFirst!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory).mockReset()
+    vi.mocked(sessionsApi.getFullHistory).mockImplementationOnce((_id, options) => new Promise((resolve) => {
+      firstSignal = options?.signal
+      resolveFirst = resolve
+    }))
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession() } })
+    const first = useChatStore.getState().reloadHistory(TEST_SESSION_ID)
+    const second = useChatStore.getState().reloadHistory(TEST_SESSION_ID)
+    expect(firstSignal?.aborted).toBe(false)
+    expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(1)
+    resolveFirst({ messages: [] })
+    await Promise.all([first, second])
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+  })
+
+  it('aborts a superseded reload when historyMutationEpoch advances or requireApplied is set', async () => {
+    let firstSignal: AbortSignal | undefined
+    vi.mocked(sessionsApi.getFullHistory).mockReset()
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockImplementationOnce((_id, options) => new Promise((_resolve, reject) => {
+        firstSignal = options?.signal
+        firstSignal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')))
+      }))
+      .mockResolvedValueOnce({ messages: [] })
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({ historyMutationEpoch: 0 }) } })
+    const first = useChatStore.getState().reloadHistory(TEST_SESSION_ID)
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({ historyMutationEpoch: 1 }) } })
+    const second = useChatStore.getState().reloadHistory(TEST_SESSION_ID)
+    expect(firstSignal?.aborted).toBe(true)
+    expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(2)
+    await Promise.all([first, second])
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+  })
+
+  it('joins an in-flight loadHistory from reloadHistory at the same lifecycle and mutation epoch', async () => {
+    let resolveLoad!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory).mockReset()
+    vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(new Promise((resolve) => {
+      resolveLoad = resolve
+    }))
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({ historyMutationEpoch: 2 }) } })
+    const load = useChatStore.getState().loadHistory(TEST_SESSION_ID)
+    const reload = useChatStore.getState().reloadHistory(TEST_SESSION_ID)
+    expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(1)
+    resolveLoad({ messages: [] })
+    await Promise.all([load, reload])
+    expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(1)
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+  })
+
+  it('queues a post-mutation reload instead of joining loadHistory when historyMutationEpoch changed', async () => {
+    let resolveLoad!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory).mockReset()
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockReturnValueOnce(new Promise((resolve) => {
+        resolveLoad = resolve
+      }))
+      .mockResolvedValueOnce({ messages: [] })
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({ historyMutationEpoch: 0 }) } })
+    const load = useChatStore.getState().loadHistory(TEST_SESSION_ID)
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({ historyMutationEpoch: 1 }) } })
+    const reload = useChatStore.getState().reloadHistory(TEST_SESSION_ID)
+    expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(1)
+    resolveLoad({ messages: [] })
+    await Promise.all([load, reload])
+    expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not join an in-flight unguarded reload when guard is supplied', async () => {
+    let firstSignal: AbortSignal | undefined
+    vi.mocked(sessionsApi.getFullHistory).mockReset()
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockImplementationOnce((_id, options) => new Promise((_resolve, reject) => {
+        firstSignal = options?.signal
+        firstSignal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')))
+      }))
+      .mockResolvedValueOnce({ messages: [] })
+    const session = makeSession({ chatState: 'idle', messages: [] })
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: session } })
+    const first = useChatStore.getState().reloadHistory(TEST_SESSION_ID)
+    const guarded = useChatStore.getState().reloadHistory(TEST_SESSION_ID, { messages: session.messages })
+    expect(firstSignal?.aborted).toBe(true)
+    await Promise.all([first, guarded])
+    expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(2)
+  })
+
+  it('applies a cold history response against the latest optimistic user turn', async () => {
+    let resolveHistory!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(new Promise((resolve) => {
+      resolveHistory = resolve
+    }))
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({ chatState: 'idle', messages: [] }),
+      },
+    })
+
+    const loadPromise = useChatStore.getState().loadHistory(TEST_SESSION_ID)
+    useChatStore.getState().sendMessage(TEST_SESSION_ID, 'new live prompt')
+    resolveHistory({
+      messages: [{
+        id: 'assistant-before-live-prompt',
+        type: 'assistant',
+        timestamp: '2026-04-06T00:00:00.000Z',
+        content: [{ type: 'text', text: 'restored before the new prompt' }],
+      } as never],
+    })
+    await loadPromise
+
+    const session = useChatStore.getState().sessions[TEST_SESSION_ID]
+    expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(1)
+    expect(session?.historyStatus).toBe('ready')
+    expect(session?.messages).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        type: 'assistant_text',
+        content: 'restored before the new prompt',
+      }),
+      expect.objectContaining({
+        type: 'user_text',
+        content: 'new live prompt',
+      }),
+    ]))
+  })
+
+  it('keeps a pending cold load when a reload started behind it fails', async () => {
+    let resolveInitial!: (value: { messages: MessageEntry[] }) => void
+    let rejectReload!: (error: Error) => void
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockReturnValueOnce(new Promise((resolve) => { resolveInitial = resolve }))
+      .mockReturnValueOnce(new Promise((_resolve, reject) => { rejectReload = reject }))
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({ chatState: 'idle', messages: [] }),
+      },
+    })
+
+    const initialLoad = useChatStore.getState().loadHistory(TEST_SESSION_ID)
+    const reload = useChatStore.getState().reloadHistory(TEST_SESSION_ID, { messages: [] })
+    resolveInitial({
+      messages: [{
+        id: 'pending-cold-history',
+        type: 'assistant',
+        timestamp: '2026-08-31T00:00:00.000Z',
+        content: [{ type: 'text', text: 'keep the successful pending load' }],
+      } as never],
+    })
+    await initialLoad
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(2)
+    })
+    rejectReload(new Error('authoritative reload failed'))
+    await reload
+
+    const session = useChatStore.getState().sessions[TEST_SESSION_ID]
+    expect(session?.historyStatus).toBe('ready')
+    expect(session?.messages).toContainEqual(expect.objectContaining({
+      type: 'assistant_text',
+      content: 'keep the successful pending load',
+    }))
+  })
+
+  it('captures reload token and goal baselines after a pending cold load', async () => {
+    let resolveInitial!: (value: { messages: MessageEntry[] }) => void
+    let resolveReload!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockReturnValueOnce(new Promise((resolve) => { resolveInitial = resolve }))
+      .mockReturnValueOnce(new Promise((resolve) => { resolveReload = resolve }))
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({
+          chatState: 'idle',
+          messages: [],
+          tokenUsage: { input_tokens: 0, output_tokens: 0 },
+        }),
+      },
+    })
+
+    const initialLoad = useChatStore.getState().loadHistory(TEST_SESSION_ID)
+    const reload = useChatStore.getState().reloadHistory(TEST_SESSION_ID, { messages: [] })
+    resolveInitial({
+      messages: [
+        {
+          id: 'pending-cold-goal',
+          type: 'system',
+          timestamp: '2026-08-31T00:00:00.000Z',
+          content: '<local-command-stdout>Goal set: stale pending goal</local-command-stdout>',
+        },
+        {
+          id: 'pending-cold-usage',
+          type: 'assistant',
+          timestamp: '2026-08-31T00:00:01.000Z',
+          content: 'pending cold response',
+          usage: { input_tokens: 10, output_tokens: 2 },
+        },
+      ],
+    })
+    await initialLoad
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(2)
+    })
+    resolveReload({
+      messages: [{
+        id: 'newer-reload-usage',
+        type: 'assistant',
+        timestamp: '2026-08-31T00:00:02.000Z',
+        content: 'newer reload response',
+        usage: { input_tokens: 20, output_tokens: 4 },
+      }],
+    })
+    await reload
+
+    const session = useChatStore.getState().sessions[TEST_SESSION_ID]
+    expect(session?.tokenUsage).toEqual({ input_tokens: 20, output_tokens: 4 })
+    expect(session?.activeGoal).toBeNull()
+    expect(session?.messages).not.toContainEqual(expect.objectContaining({
+      type: 'goal_event',
+      objective: 'stale pending goal',
+    }))
+  })
+
+  it('captures the reload Todo baseline after a pending cold load', async () => {
+    let resolveInitial!: (value: { messages: MessageEntry[] }) => void
+    let resolveReload!: (value: { messages: MessageEntry[] }) => void
+    const initialTodos = [{ content: 'Todo from pending cold load', status: 'pending' }]
+    const reloadedTodos = [{ content: 'Todo from queued reload', status: 'in_progress' }]
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockReturnValueOnce(new Promise((resolve) => { resolveInitial = resolve }))
+      .mockReturnValueOnce(new Promise((resolve) => { resolveReload = resolve }))
+    cliTaskStoreSnapshot.sessionId = TEST_SESSION_ID
+    cliTaskStoreSnapshot.tasks = []
+    setTasksFromTodosMock.mockImplementation((todos, targetSessionId) => {
+      if (targetSessionId !== cliTaskStoreSnapshot.sessionId) return
+      cliTaskStoreSnapshot.tasks = (
+        todos as Array<{ content: string; status: string }>
+      ).map((todo, index) => ({
+        id: String(index + 1),
+        subject: todo.content,
+        status: todo.status,
+      }))
+    })
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({ chatState: 'idle', messages: [] }),
+      },
+    })
+
+    const initialLoad = useChatStore.getState().loadHistory(TEST_SESSION_ID)
+    const reload = useChatStore.getState().reloadHistory(TEST_SESSION_ID, { messages: [] })
+    resolveInitial({
+      messages: [{
+        id: 'pending-cold-todo',
+        type: 'assistant',
+        timestamp: '2026-08-31T00:00:00.000Z',
+        content: [{
+          type: 'tool_use',
+          name: 'TodoWrite',
+          id: 'pending-cold-todo-write',
+          input: { todos: initialTodos },
+        }],
+      }],
+    })
+    await initialLoad
+    await vi.waitFor(() => {
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(2)
+    })
+    resolveReload({
+      messages: [{
+        id: 'queued-reload-todo',
+        type: 'assistant',
+        timestamp: '2026-08-31T00:00:01.000Z',
+        content: [{
+          type: 'tool_use',
+          name: 'TodoWrite',
+          id: 'queued-reload-todo-write',
+          input: { todos: reloadedTodos },
+        }],
+      }],
+    })
+    await reload
+
+    expect(setTasksFromTodosMock).toHaveBeenNthCalledWith(
+      1,
+      initialTodos,
+      TEST_SESSION_ID,
+    )
+    expect(setTasksFromTodosMock).toHaveBeenNthCalledWith(
+      2,
+      reloadedTodos,
+      TEST_SESSION_ID,
+    )
+    expect(cliTaskStoreSnapshot.tasks).toEqual([
+      expect.objectContaining({
+        subject: 'Todo from queued reload',
+        status: 'in_progress',
+      }),
+    ])
+  })
+
+  it('keeps a successful reload when an older cold snapshot returns later', async () => {
+    let resolveReload!: (value: { messages: MessageEntry[] }) => void
+    let resolveColdLoad!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockReturnValueOnce(new Promise((resolve) => { resolveReload = resolve }))
+      .mockReturnValueOnce(new Promise((resolve) => { resolveColdLoad = resolve }))
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({ chatState: 'idle', messages: [] }),
+      },
+    })
+
+    const reload = useChatStore.getState().reloadHistory(TEST_SESSION_ID)
+    const coldLoad = useChatStore.getState().loadHistory(TEST_SESSION_ID)
+    expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(2)
+
+    resolveReload({
+      messages: [{
+        id: 'authoritative-reload',
+        type: 'assistant',
+        timestamp: '2026-09-02T00:00:00.000Z',
+        content: [{ type: 'text', text: 'authoritative reload' }],
+      } as never],
+    })
+    await reload
+
+    resolveColdLoad({
+      messages: [{
+        id: 'stale-cold-snapshot',
+        type: 'assistant',
+        timestamp: '2026-09-01T00:00:00.000Z',
+        content: [{ type: 'text', text: 'stale cold snapshot' }],
+      } as never],
+    })
+    await coldLoad
+
+    const session = useChatStore.getState().sessions[TEST_SESSION_ID]
+    expect(session?.historyStatus).toBe('ready')
+    expect(session?.messages).toContainEqual(expect.objectContaining({
+      type: 'assistant_text',
+      content: 'authoritative reload',
+    }))
+    expect(session?.messages).not.toContainEqual(expect.objectContaining({
+      type: 'assistant_text',
+      content: 'stale cold snapshot',
+    }))
+  })
+
+})
+
+describe('chatStore AskUserQuestion drafts', () => {
+  beforeEach(() => {
+    sendMock.mockReset()
+    connectionStateHandlers.clear()
+    vi.mocked(sessionsApi.getFullHistory).mockReset()
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValue({ messages: [] })
+    vi.mocked(sessionsApi.getSlashCommands).mockReset()
+    vi.mocked(sessionsApi.getSlashCommands).mockResolvedValue({ commands: [] })
+    useChatStore.setState({ ...initialState, sessions: {}, askUserQuestionDrafts: {} })
+  })
+
+  it('keeps a filled draft and drops the entry once it is empty again', () => {
+    const store = useChatStore.getState()
+    store.setAskUserQuestionDraft('session-drafts', 'tool-1', {
+      activeTab: 1,
+      selections: { 0: ['Yes'] },
+      freeTexts: { 1: 'custom' },
+    })
+    expect(useChatStore.getState().askUserQuestionDrafts['session-drafts']?.['tool-1'])
+      .toMatchObject({ activeTab: 1, freeTexts: { 1: 'custom' } })
+
+    store.clearAskUserQuestionDraft('session-drafts', 'tool-1')
+    expect(useChatStore.getState().askUserQuestionDrafts['session-drafts']?.['tool-1'])
+      .toBeUndefined()
+
+    // The card writes on every mount, including an empty one: that must not
+    // leave an entry behind for every question the user never answered.
+    store.setAskUserQuestionDraft('session-drafts', 'tool-2', {
+      activeTab: 0,
+      selections: {},
+      freeTexts: {},
+    })
+    expect(useChatStore.getState().askUserQuestionDrafts['session-drafts']?.['tool-2'])
+      .toBeUndefined()
+  })
+
+  it('drops a session\'s drafts when the session goes away', () => {
+    const store = useChatStore.getState()
+    store.setAskUserQuestionDraft(TEST_SESSION_ID, 'tool-1', {
+      activeTab: 0,
+      selections: { 0: ['Yes'] },
+      freeTexts: {},
+    })
+
+    store.disconnectSession(TEST_SESSION_ID)
+
+    expect(useChatStore.getState().askUserQuestionDrafts[TEST_SESSION_ID]).toBeUndefined()
+  })
+
+  it('retains image-only AskUserQuestion drafts and restores AskUserQuestion annotations and sibling images from history', () => {
+    const store = useChatStore.getState()
+    store.setAskUserQuestionDraft('session-drafts', 'tool-img', {
+      activeTab: 0,
+      selections: {},
+      freeTexts: {},
+      images: {
+        0: [{ id: 'img-1', type: 'image', name: 'shot.png', data: 'data:image/png;base64,aGVsbG8=' }],
+      },
+    })
+    expect(useChatStore.getState().askUserQuestionDrafts['session-drafts']?.['tool-img']?.images?.[0]).toHaveLength(1)
+
+    const mapped = mapHistoryMessagesToUiMessages([
+      {
+        id: 'u-ask-1',
+        type: 'user',
+        timestamp: '2026-11-21T00:00:00Z',
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'ask-tool-1',
+            content: 'User has answered your questions: "Which layout?"="Compact" user notes: Match screenshot.',
+          },
+          {
+            type: 'image',
+            source: { type: 'base64', media_type: 'image/png', data: 'aGVsbG8=' },
+          },
+          {
+            type: 'text',
+            text: '[Image source: /tmp/uploads/session-1/shot.png]',
+          },
+        ],
+        toolUseResult: {
+          questions: [{ question: 'Which layout?', options: [{ label: 'Compact' }] }],
+          answers: { 'Which layout?': 'Compact' },
+          annotations: { 'Which layout?': { notes: 'Match screenshot.' } },
+        },
+      },
+    ])
+
+    expect(mapped).toHaveLength(1)
+    expect(mapped[0]).toMatchObject({
+      type: 'tool_result',
+      toolUseId: 'ask-tool-1',
+      content: {
+        questions: [{ question: 'Which layout?', options: [{ label: 'Compact' }] }],
+        answers: { 'Which layout?': 'Compact' },
+        annotations: { 'Which layout?': { notes: 'Match screenshot.' } },
+        attachments: [
+          {
+            type: 'image',
+            name: 'shot.png',
+            path: '/tmp/uploads/session-1/shot.png',
+            mimeType: 'image/png',
+          },
+        ],
+      },
+    })
+  })
+
+  it('absorbs sibling images and path-only fallbacks onto denied AskUserQuestion clarify tool_results without emitting user_text bubbles', () => {
+    const clarifyText = `${ASK_USER_QUESTION_CLARIFY_MESSAGE}\n\n    Questions asked:\n- "Which layout?"\n  Answer: Compact`
+
+    const mappedWithImage = mapHistoryMessagesToUiMessages([
+      {
+        id: 'u-ask-deny-1',
+        type: 'user',
+        timestamp: '2026-11-21T00:01:00Z',
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'ask-deny-tool-1',
+            is_error: true,
+            content: clarifyText,
+          },
+          {
+            type: 'image',
+            source: { type: 'base64', media_type: 'image/png', data: 'aGVsbG8=' },
+          },
+          {
+            type: 'text',
+            text: '[Image source: /tmp/uploads/session-1/clarify-shot.png]',
+          },
+        ],
+      },
+    ])
+
+    expect(mappedWithImage).toHaveLength(1)
+    expect(mappedWithImage[0]).toMatchObject({
+      type: 'tool_result',
+      toolUseId: 'ask-deny-tool-1',
+      isError: true,
+      content: {
+        handedOff: true,
+        message: clarifyText,
+        attachments: [
+          {
+            type: 'image',
+            name: 'clarify-shot.png',
+            path: '/tmp/uploads/session-1/clarify-shot.png',
+            mimeType: 'image/png',
+          },
+        ],
+      },
+    })
+
+    const mappedPathOnly = mapHistoryMessagesToUiMessages([
+      {
+        id: 'u-ask-deny-path',
+        type: 'user',
+        timestamp: '2026-11-21T00:02:00Z',
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'ask-deny-tool-2',
+            is_error: true,
+            content: clarifyText,
+          },
+          {
+            type: 'text',
+            text: '[Image source: /tmp/uploads/session-1/oversized-fallback.png]',
+          },
+        ],
+      },
+    ])
+
+    expect(mappedPathOnly).toHaveLength(1)
+    expect(mappedPathOnly[0]).toMatchObject({
+      type: 'tool_result',
+      toolUseId: 'ask-deny-tool-2',
+      isError: true,
+      content: {
+        handedOff: true,
+        message: clarifyText,
+        attachments: [
+          {
+            type: 'image',
+            name: 'oversized-fallback.png',
+            path: '/tmp/uploads/session-1/oversized-fallback.png',
+          },
+        ],
+      },
+    })
+  })
+
+  it('restores pendingPermission and clears submitted/handedOff flags on ATTACHMENT_PROCESSING_FAILED', async () => {
+    const request = {
+      requestId: 'perm-img-fail',
+      toolName: 'AskUserQuestion',
+      toolUseId: 'tool-img-fail',
+      input: { questions: [{ question: 'Pick one?', options: [{ label: 'A' }] }] },
+    }
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({
+          chatState: 'permission_pending',
+          pendingPermission: request,
+          pendingPermissions: { [request.requestId]: request },
+        }),
+      },
+      askUserQuestionDrafts: {
+        [TEST_SESSION_ID]: {
+          'tool-img-fail': {
+            activeTab: 0,
+            selections: { 0: ['A'] },
+            freeTexts: { 0: 'Keep this note' },
+            images: {
+              0: [{ id: 'img-1', type: 'image', name: 'shot.png', data: 'data:image/png;base64,aGVsbG8=' }],
+            },
+            submitted: true,
+          },
+        },
+      },
+    })
+    useUIStore.setState({ toasts: [] })
+
+    const accepted = useChatStore.getState().respondToPermission(
+      TEST_SESSION_ID,
+      request.requestId,
+      true,
+      {
+        updatedInput: { answers: { 'Pick one?': 'A' } },
+        attachments: [{ type: 'image', name: 'shot.png', mimeType: 'image/png', data: 'data:image/png;base64,aGVsbG8=' }],
+      },
+    )
+    expect(accepted).toBe(true)
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.pendingPermission).toBeNull()
+
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'error',
+      code: 'ATTACHMENT_PROCESSING_FAILED',
+      message: 'Failed to process attached images',
+      permissionRequestId: request.requestId,
+    })
+
+    const session = useChatStore.getState().sessions[TEST_SESSION_ID]!
+    expect(session.pendingPermission).toEqual(request)
+    expect(session.pendingPermissions?.[request.requestId]).toEqual(request)
+    expect(session.chatState).toBe('permission_pending')
+    const draft = useChatStore.getState().askUserQuestionDrafts[TEST_SESSION_ID]?.['tool-img-fail']
+    expect(draft?.submitted).toBeUndefined()
+    expect(draft?.handedOff).toBeUndefined()
+    expect(draft?.freeTexts[0]).toBe('Keep this note')
+    await vi.waitFor(() => {
+      expect(useUIStore.getState().toasts.some((toast) =>
+        toast.type === 'error' && toast.message.includes('Failed to process attached images'),
+      )).toBe(true)
+    })
+  })
+})
+
+it('restores reference sources from both structured history and older server-enveloped messages', () => {
+  const envelope = 'Use @Review\n\n<session_references>\nRead referenced history first.\n[{"sessionId":"prior"}]\n</session_references>'
+  const mapped = mapHistoryMessagesToUiMessages([
+    { id: 'old', type: 'user', content: envelope, timestamp: '2026-09-20T00:00:00Z' },
+    { id: 'new', type: 'user', content: 'Use @Review', sessionReferences: [{ sessionId: 'prior' }], timestamp: '2026-09-20T00:00:01Z' },
+  ])
+  expect(mapped).toEqual([
+    expect.objectContaining({ type: 'user_text', content: 'Use @Review', sessionReferences: [{ sessionId: 'prior' }] }),
+    expect.objectContaining({ type: 'user_text', content: 'Use @Review', sessionReferences: [{ sessionId: 'prior' }] }),
+  ])
+})
+
+describe('chatStore inactive complete-page retention', () => {
+  let activeSessionId = 'image-cache-0'
+  let restoreTabState = () => {}
+  let imageData: string
+  const page = { nextCursor: null, hasMore: false, historyComplete: true, sourceVersion: 'cache-fixture', scannedBytes: 1_000_000, omittedOversizedEntries: 0 }
+  const imageSessions = () => Object.fromEntries(Array.from({ length: 20 }, (_, index) => {
+    const id = `image-cache-${index}`
+    const messages: UIMessage[] = [{ id: `${id}-user`, type: 'user_text', content: 'Inspect', timestamp: 1,
+      attachments: Array.from({ length: 3 }, (_, imageIndex) => ({ type: 'image' as const, name: `${imageIndex}.png`, data: imageData, mimeType: 'image/png' })),
+    }]
+    return [id, makeSession({ chatState: 'idle', historyStatus: 'ready', historyHydrated: true, messages, historyPage: page })]
+  }))
+
+  beforeEach(async () => {
+    const { readFileSync } = await import('node:fs')
+    imageData = `data:image/png;base64,${readFileSync('src/assets/pets/action-sheet-guide.zh.png').toString('base64')}`
+    const { useTabStore } = await import('./tabStore')
+    tabStoreSnapshot.tabs = []
+    tabStoreSnapshot.activeTabId = null
+    const tabState = useTabStore.getState()
+    activeSessionId = 'image-cache-0'
+    const spy = vi.spyOn(useTabStore, 'getState').mockImplementation(() => ({ ...tabState, tabs: tabStoreSnapshot.tabs, activeTabId: activeSessionId }))
+    restoreTabState = () => spy.mockRestore()
+    getMemberBySessionIdMock.mockReturnValue(null)
+    vi.mocked(sessionsApi.getFullHistory).mockReset()
+    vi.mocked(sessionsApi.getSlashCommands).mockResolvedValue({ commands: [] })
+    useChatStore.setState({ ...initialState, sessions: {} })
+  })
+
+  afterEach(() => {
+    restoreTabState()
+    tabStoreSnapshot.tabs = []
+    tabStoreSnapshot.activeTabId = null
+    useChatStore.setState({ ...initialState, sessions: {} })
+  })
+
+  it('keeps the last open chat history when a settings or other page takes focus', () => {
+    const sessions = imageSessions()
+    const recentId = 'image-cache-4'
+    for (const [id, session] of Object.entries(sessions)) {
+      useChatStore.getState().markHistoryRowsDurable(id, session.messages)
+    }
+    const sessionTab: Tab = { sessionId: recentId, type: 'session', title: 'Recent', status: 'idle' }
+    const settingsTab: Tab = { sessionId: '__settings__', type: 'settings', title: 'Settings', status: 'idle' }
+    const marketTab: Tab = { sessionId: '__market__', type: 'market', title: 'Market', status: 'idle' }
+    const previous = { tabs: [sessionTab], activeTabId: recentId }
+    const settings = { tabs: [sessionTab, settingsTab], activeTabId: settingsTab.sessionId }
+    tabStoreSnapshot.tabs = settings.tabs
+    activeSessionId = settings.activeTabId
+    for (const listener of tabStoreListeners) listener(settings, previous)
+
+    useChatStore.getState().applyBoundedUpdate(() => ({ sessions }))
+    expect(useChatStore.getState().sessions[recentId]!.messages).toHaveLength(1)
+    expect(useChatStore.getState().sessions['image-cache-0']!.messages).toHaveLength(0)
+
+    const market = { tabs: [...settings.tabs, marketTab], activeTabId: marketTab.sessionId }
+    tabStoreSnapshot.tabs = market.tabs
+    activeSessionId = market.activeTabId
+    for (const listener of tabStoreListeners) listener(market, settings)
+    useChatStore.getState().applyBoundedUpdate(state => ({ sessions: { ...state.sessions } }))
+    expect(useChatStore.getState().sessions[recentId]!.messages).toHaveLength(1)
+
+    const closed = { tabs: [settingsTab, marketTab], activeTabId: marketTab.sessionId }
+    tabStoreSnapshot.tabs = closed.tabs
+    for (const listener of tabStoreListeners) listener(closed, market)
+    for (const [id, session] of Object.entries(sessions)) {
+      useChatStore.getState().markHistoryRowsDurable(id, session.messages)
+    }
+    useChatStore.getState().applyBoundedUpdate(() => ({ sessions }))
+    expect(useChatStore.getState().sessions[recentId]!.messages).toHaveLength(0)
+  })
+
+  it('keeps live rows intact while an idle-tab eviction would drop durable pages', () => {
+    // Live rows that have not yet been persisted are not eligible for the
+    // durable eviction set, so a tab holding them stays mounted whole.
+    const live: UIMessage[] = Array.from({ length: 4 }, (_, index) => ({ id: `live-${index}`, type: 'assistant_text', content: 'x'.repeat(200_000), timestamp: index }))
+    useChatStore.getState().applyBoundedUpdate(() => ({ sessions: { [activeSessionId]: makeSession({
+      chatState: 'idle', historyHydrated: true, historyStatus: 'ready', messages: live,
+    }) } }))
+    const session = useChatStore.getState().sessions[activeSessionId]!
+    expect(session.messages.map(message => message.id)).toEqual(['live-0', 'live-1', 'live-2', 'live-3'])
+  })
+
+  it('evicts idle page caches across 20 image sessions and cold-loads one again without disconnecting', async () => {
+    const sessions = imageSessions()
+    sessions['image-cache-1']!.chatState = 'thinking'
+    sessions['image-cache-2']!.pendingPermission = { requestId: 'permission', toolName: 'Bash', input: { command: 'test' } }
+    sessions['image-cache-3']!.backgroundAgentTasks = { running: { taskId: 'running', status: 'running', startedAt: 1, updatedAt: 1 } }
+    // Direct fixtures bypass loadHistory, so register their rows as durable
+    // the same way the cold-load path would before eviction can exercise them.
+    for (const [id, session] of Object.entries(sessions)) {
+      useChatStore.getState().markHistoryRowsDurable(id, session.messages)
+    }
+    useChatStore.getState().applyBoundedUpdate(() => ({ sessions }))
+    const retained = useChatStore.getState().sessions
+    const retainedCharacters = Object.values(retained).reduce((sum, session) => sum + [...new Set(
+      session.messages,
+    )].reduce((count, message) => count + (message.type === 'user_text' ? message.attachments?.reduce((bytes, attachment) => bytes + (attachment.data?.length ?? 0), 0) ?? 0 : 0), 0), 0)
+    expect(retainedCharacters * 2).toBeLessThanOrEqual(16 * 1024 * 1024)
+    for (const index of [0, 1, 2, 3]) expect(retained[`image-cache-${index}`]!.messages).toHaveLength(1)
+    expect(retained['image-cache-2']!.pendingPermission).toBe(sessions['image-cache-2']!.pendingPermission)
+    expect(retained['image-cache-3']!.backgroundAgentTasks).toBe(sessions['image-cache-3']!.backgroundAgentTasks)
+    const evictedId = Object.keys(retained).find(id => retained[id]!.messages.length === 0)!
+    expect(retained[evictedId]).toMatchObject({ historyHydrated: false, historyStatus: 'idle', connectionState: 'connected' })
+    expect(retained[evictedId]!.historyPage).toBeUndefined()
+
+    activeSessionId = evictedId
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({ messages: [{ id: `${evictedId}-user`, type: 'user', timestamp: new Date(1).toISOString(), content: [
+      { type: 'text', text: 'Inspect' },
+      ...Array.from({ length: 3 }, () => ({ type: 'image', source: { type: 'base64', media_type: 'image/png', data: imageData.split(',')[1] } })),
+    ] }], page })
+    const { wsManager } = await import('../api/websocket')
+    const disconnectCalls = vi.mocked(wsManager.disconnect).mock.calls.length
+    useChatStore.getState().connectToSession(evictedId)
+    await vi.waitFor(() => expect(useChatStore.getState().sessions[evictedId]!.historyHydrated).toBe(true))
+    expect(vi.mocked(wsManager.disconnect).mock.calls).toHaveLength(disconnectCalls)
+    expect(useChatStore.getState().sessions[evictedId]!.messages).toEqual([
+      expect.objectContaining({ type: 'user_text', attachments: expect.arrayContaining([expect.objectContaining({ data: imageData })]) }),
+    ])
+    useChatStore.getState().applyBoundedUpdate(state => ({ sessions: { ...state.sessions } }))
+    expect(useChatStore.getState().sessions[evictedId]!.historyHydrated).toBe(true)
+  })
+
+  it('does not evict a just-completed background reply before its transcript catches up', async () => {
+    vi.useFakeTimers()
+    try {
+      const sessions = imageSessions()
+      for (const session of Object.values(sessions)) session.chatState = 'thinking'
+      const id = 'image-cache-19'
+      sessions[id]!.streamingText = 'Completed but not yet persisted'
+      useChatStore.setState({ sessions })
+      vi.mocked(sessionsApi.getFullHistory).mockImplementationOnce(async () => {
+        // Completion marks idle before starting the HTTP refresh. The prior
+        // historyHydrated flag does not prove this new live row is durable.
+        expect(useChatStore.getState().sessions[id]!.messages).toEqual(expect.arrayContaining([
+          expect.objectContaining({ type: 'assistant_text', content: 'Completed but not yet persisted' }),
+        ]))
+        return { messages: [{ id: `${id}-user`, type: 'user', content: 'Inspect', timestamp: new Date(1).toISOString() }], page }
+      })
+      useChatStore.getState().handleServerMessage(id, { type: 'message_complete', usage: { input_tokens: 1, output_tokens: 1 } })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(useChatStore.getState().sessions[id]!.messages).toEqual(expect.arrayContaining([
+        expect.objectContaining({ type: 'assistant_text', content: 'Completed but not yet persisted' }),
+      ]))
+      expect(useChatStore.getState().sessions[id]!.connectionState).toBe('connected')
+    } finally {
+      vi.clearAllTimers()
+      vi.useRealTimers()
+    }
+  })
+})
+
+// Edit-and-resend must not send on a swallowed error or an obsolete response:
+// the old turn has already been removed from the server transcript.
+describe('chatStore strict history reload', () => {
+  const sessionId = 'strict-history-reload'
+  const strict = { requireApplied: true }
+  const oldMessages: UIMessage[] = [
+    { id: 'rewound-user', type: 'user_text', content: 'Removed prompt', timestamp: 1 },
+    { id: 'rewound-reply', type: 'assistant_text', content: 'Removed reply', timestamp: 2 },
+  ]
+
+  beforeEach(() => {
+    vi.mocked(sessionsApi.getFullHistory).mockReset()
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValue({ messages: [] })
+    useChatStore.setState({
+      ...initialState,
+      sessions: { [sessionId]: makeSession({ chatState: 'idle', historyHydrated: true, messages: oldMessages }) },
+    })
+  })
+
+  it('rejects a failed fetch instead of treating stale messages as refreshed', async () => {
+    const failure = new Error('History unavailable after rewind')
+    vi.mocked(sessionsApi.getFullHistory).mockRejectedValueOnce(failure)
+    await expect(useChatStore.getState().reloadHistory(sessionId, undefined, strict)).rejects.toBe(failure)
+    expect(useChatStore.getState().sessions[sessionId]?.messages).toBe(oldMessages)
+  })
+
+  it('keeps best-effort reload failures compatible for existing callers', async () => {
+    vi.mocked(sessionsApi.getFullHistory).mockRejectedValueOnce(new Error('History unavailable'))
+    await expect(useChatStore.getState().reloadHistory(sessionId)).resolves.toBeUndefined()
+    expect(useChatStore.getState().sessions[sessionId]?.messages).toBe(oldMessages)
+  })
+
+  it('resolves once complete authoritative history replaces the removed turn', async () => {
+    await expect(useChatStore.getState().reloadHistory(sessionId, undefined, strict)).resolves.toBeUndefined()
+    expect(useChatStore.getState().sessions[sessionId]?.messages).toEqual([])
+    expect(useChatStore.getState().sessions[sessionId]?.historyStatus).toBe('ready')
+  })
+
+  it('rejects a superseded response even when the transport ignores abort', async () => {
+    let resolveFirst!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(new Promise((resolve) => { resolveFirst = resolve }))
+    const rejected = expect(useChatStore.getState().reloadHistory(sessionId, undefined, strict)).rejects.toThrow('History reload was not applied')
+    await useChatStore.getState().reloadHistory(sessionId)
+    resolveFirst({ messages: [{ id: 'stale', type: 'user', content: 'Stale', timestamp: '2026-10-03T00:00:00Z' }] })
+    await rejected
+    expect(useChatStore.getState().sessions[sessionId]?.messages).toEqual([])
+  })
+
+  it('rejects a response for a disconnected session without recreating it', async () => {
+    let resolveHistory!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(new Promise((resolve) => { resolveHistory = resolve }))
+    const rejected = expect(useChatStore.getState().reloadHistory(sessionId, undefined, strict)).rejects.toThrow('History reload was not applied')
+    useChatStore.getState().disconnectSession(sessionId)
+    resolveHistory({ messages: [] })
+    await rejected
+    expect(useChatStore.getState().sessions[sessionId]).toBeUndefined()
+  })
+
+  it('rejects a guarded reload when a live prompt changes the conversation', async () => {
+    let resolveHistory!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(new Promise((resolve) => { resolveHistory = resolve }))
+    const rejected = expect(useChatStore.getState().reloadHistory(sessionId, { messages: oldMessages }, strict)).rejects.toThrow('History reload was not applied')
+    useChatStore.getState().handleServerMessage(sessionId, { type: 'user_message_replay', content: 'Competing prompt' })
+    const liveMessages = useChatStore.getState().sessions[sessionId]?.messages
+    resolveHistory({ messages: [] })
+    await rejected
+    expect(useChatStore.getState().sessions[sessionId]?.messages).toBe(liveMessages)
+    expect(liveMessages).toContainEqual(expect.objectContaining({ content: 'Competing prompt' }))
+  })
+
+  it('rejects incomplete history instead of retaining removed rows as authoritative', async () => {
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({ messages: [], page: {
+      nextCursor: 'older', hasMore: true, historyComplete: false,
+      sourceVersion: 'version', scannedBytes: 2, omittedOversizedEntries: 1,
+    } })
+    await expect(useChatStore.getState().reloadHistory(sessionId, undefined, strict)).rejects.toThrow('History reload was not applied')
+    expect(useChatStore.getState().sessions[sessionId]?.messages).toBe(oldMessages)
+  })
+})
+
+describe('chatStore composer prefill references', () => {
+  const sessionId = 'prefill-references'
+
+  beforeEach(() => {
+    useChatStore.setState({ ...initialState, sessions: { [sessionId]: makeSession({ chatState: 'idle' }) } })
+  })
+
+  it('retains session context with an edited prompt handed to the composer', () => {
+    const sessionReferences = [{ sessionId: 'referenced-session' }]
+    useChatStore.getState().queueComposerPrefill(sessionId, { text: 'Edited prompt', sessionReferences })
+    expect(useChatStore.getState().sessions[sessionId]?.composerPrefill).toMatchObject({
+      text: 'Edited prompt', sessionReferences,
+    })
+  })
+
+  it('keeps the existing prefill shape when no session references were supplied', () => {
+    useChatStore.getState().queueComposerPrefill(sessionId, { text: 'Existing prefill' })
+    expect(useChatStore.getState().sessions[sessionId]?.composerPrefill).not.toHaveProperty('sessionReferences')
+  })
+})
+
+
+// A completed rewind must retain its edit even when the source tab was closed
+// while the API call was pending; delayed ordinary prefills must stay ignored.
+describe('chatStore closed-session edit recovery', () => {
+  const sessionId = 'closed-edit-recovery'
+  const prefill = {
+    text: 'Recovered edit',
+    attachments: [{ type: 'file' as const, name: 'app.ts', path: '/repo/app.ts' }],
+    sessionReferences: [{ sessionId: 'context-session' }],
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    useChatStore.setState({ ...initialState, sessions: {} })
+  })
+
+  it('ignores a normal delayed prefill for a missing session', () => {
+    useChatStore.getState().queueComposerPrefill(sessionId, prefill)
+    expect(useChatStore.getState().sessions[sessionId]).toBeUndefined()
+  })
+
+  it('retains an explicitly recovered edit without opening a socket or sending it', async () => {
+    const { wsManager } = await import('../api/websocket')
+    useChatStore.getState().queueComposerPrefill(sessionId, prefill, { restoreMissingSession: true })
+    expect(useChatStore.getState().sessions[sessionId]).toMatchObject({
+      connectionState: 'disconnected', chatState: 'idle', messages: [], composerPrefill: prefill,
+    })
+    expect(wsManager.connect).not.toHaveBeenCalled()
+    expect(wsManager.send).not.toHaveBeenCalled()
+    expect(sessionsApi.getFullHistory).not.toHaveBeenCalled()
+  })
+
+  it('preserves the recovered prefill when the user reopens its disconnected session', () => {
+    useChatStore.setState({ sessions: { [sessionId]: makeSession({ connectionState: 'disconnected', chatState: 'idle' }) } })
+    useChatStore.getState().queueComposerPrefill(sessionId, prefill)
+    const recovered = useChatStore.getState().sessions[sessionId]?.composerPrefill
+    useChatStore.getState().connectToSession(sessionId, { minimalBootstrap: true, prewarm: false, applyRuntimeSelection: false })
+    expect(useChatStore.getState().sessions[sessionId]?.composerPrefill).toBe(recovered)
+    expect(useChatStore.getState().sessions[sessionId]?.connectionState).toBe('connecting')
+    expect(sessionsApi.getFullHistory).not.toHaveBeenCalled()
+    expect(sendMock).not.toHaveBeenCalled()
+  })
+})
+
+describe('chatStore streamed turn against its durable copy (#1476)', () => {
+  const sessionId = 'streamed-turn-durable-copy'
+  const THINKING = 'This is a large change (72 files, 14k insertions).'
+  const REPLY = 'Context gathered. Setting up the loop.'
+
+  beforeEach(() => {
+    sendMock.mockReset()
+    vi.mocked(sessionsApi.getFullHistory).mockReset()
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValue({ messages: [] })
+    useChatStore.setState({ ...initialState, sessions: {} })
+  })
+
+  afterEach(() => {
+    const timer = useChatStore.getState().sessions[sessionId]?.elapsedTimer
+    if (timer) clearInterval(timer)
+    useChatStore.setState({ ...initialState, sessions: {} })
+  })
+
+  const send = (message: ServerMessage) => useChatStore.getState().handleServerMessage(sessionId, message)
+  const timeline = () => (useChatStore.getState().sessions[sessionId]?.messages ?? []).map((message) =>
+    message.type === 'thinking' || message.type === 'assistant_text' || message.type === 'user_text'
+      ? `${message.type}: ${message.content}`
+      : message.type)
+
+  // DeepSeek-style tokenization streams the gap between words as its own delta.
+  async function streamTurn() {
+    send({ type: 'thinking', text: 'This is a large change (72 files,' })
+    send({ type: 'thinking', text: ' ' })
+    send({ type: 'thinking', text: '14k insertions).' })
+    send({ type: 'content_start', blockType: 'tool_use', toolName: 'Bash', toolUseId: 'toolu_status' })
+    send({ type: 'tool_use_complete', toolName: 'Bash', toolUseId: 'toolu_status', input: { command: 'git status' } })
+    send({ type: 'tool_result', toolUseId: 'toolu_status', content: 'clean', isError: false })
+    send({ type: 'content_start', blockType: 'text' })
+    send({ type: 'content_delta', text: REPLY })
+    await new Promise((resolve) => setTimeout(resolve, 80))
+    send({ type: 'message_complete', usage: { input_tokens: 1, output_tokens: 1 } })
+  }
+
+  // The CLI persists each block when it completes, after its first live delta.
+  function durableTurn(): MessageEntry[] {
+    const at = (offset: number) => new Date(Date.now() + offset).toISOString()
+    return [
+      { id: 'durable-user', type: 'user', timestamp: at(-60_000), content: 'review it' },
+      { id: 'durable-thinking', type: 'assistant', timestamp: at(1_000), content: [{ type: 'thinking', thinking: THINKING }] },
+      { id: 'durable-tool', type: 'assistant', timestamp: at(2_000), content: [{ type: 'tool_use', id: 'toolu_status', name: 'Bash', input: { command: 'git status' } }] },
+      { id: 'durable-result', type: 'user', timestamp: at(3_000), content: [{ type: 'tool_result', tool_use_id: 'toolu_status', content: 'clean' }] },
+      { id: 'durable-reply', type: 'assistant', timestamp: at(4_000), content: [{ type: 'text', text: REPLY }] },
+    ]
+  }
+
+  const expectedTimeline = [
+    'user_text: review it',
+    `thinking: ${THINKING}`,
+    'tool_use',
+    'tool_result',
+    `assistant_text: ${REPLY}`,
+  ]
+
+  function touchLiveMessages() {
+    useChatStore.setState((state) => ({
+      sessions: {
+        ...state.sessions,
+        [sessionId]: { ...state.sessions[sessionId]!, messages: [...state.sessions[sessionId]!.messages] },
+      },
+    }))
+  }
+
+  it('keeps whitespace-only thinking deltas that continue a streaming block', () => {
+    useChatStore.setState({ sessions: { [sessionId]: makeSession({ chatState: 'thinking' }) } })
+
+    send({ type: 'thinking', text: '\n\n' })
+    send({ type: 'thinking', text: 'first' })
+    send({ type: 'thinking', text: '\n\n' })
+    send({ type: 'thinking', text: 'second' })
+    send({ type: 'thinking', text: '  ', complete: true })
+
+    expect(useChatStore.getState().sessions[sessionId]?.messages).toMatchObject([
+      { type: 'thinking', content: 'first\n\nsecond' },
+    ])
+  })
+
+  it('does not duplicate the streamed turn when completion runs a cold history load', async () => {
+    useChatStore.setState({ sessions: { [sessionId]: makeSession({
+      chatState: 'thinking',
+      historyHydrated: false,
+      historyStatus: 'error',
+      messages: [{ id: 'live-user', type: 'user_text', content: 'review it', timestamp: Date.now() - 60_000 }],
+    }) } })
+    let resolveHistory!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(new Promise((resolve) => {
+      resolveHistory = resolve
+    }))
+
+    await streamTurn()
+    // Live activity (for example a background agent row) lands while REST is
+    // in flight, so the cold merge cannot hydrate transcript ids first.
+    touchLiveMessages()
+    resolveHistory({ messages: durableTurn() })
+    await vi.waitFor(() => expect(useChatStore.getState().sessions[sessionId]?.historyHydrated).toBe(true))
+
+    expect(timeline()).toEqual(expectedTimeline)
+  })
+
+  it('does not duplicate the streamed turn when a bounded reload merges it', async () => {
+    useChatStore.setState({ sessions: { [sessionId]: makeSession({
+      chatState: 'thinking',
+      historyHydrated: true,
+      historyStatus: 'ready',
+      messages: [{ id: 'live-user', type: 'user_text', content: 'review it', timestamp: Date.now() - 60_000, transcriptMessageId: 'durable-user' }],
+    }) } })
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({ messages: durableTurn() })
+    await streamTurn()
+    await vi.waitFor(() => expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(1))
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    let resolveHistory!: (value: SessionHistoryPage) => void
+    vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(new Promise((resolve) => {
+      resolveHistory = resolve
+    }))
+    const session = useChatStore.getState().sessions[sessionId]!
+    const reload = useChatStore.getState().reloadHistory(sessionId, {
+      messages: session.messages,
+      backgroundAgentTasks: session.backgroundAgentTasks,
+    })
+    await vi.waitFor(() => expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(2))
+    // An oversized tool result was omitted, so the page is not authoritative.
+    resolveHistory({
+      messages: durableTurn(),
+      page: {
+        historyComplete: false,
+        omittedOversizedEntries: 1,
+        contentTruncated: false,
+        nextCursor: null,
+        hasMore: false,
+      },
+    } as SessionHistoryPage)
+    await reload
+
+    expect(timeline()).toEqual(expectedTimeline)
+  })
+
+  it('keeps an identical reply to a newer live prompt beside the durable one', async () => {
+    const now = Date.now()
+    useChatStore.setState({ sessions: { [sessionId]: makeSession({
+      chatState: 'idle',
+      historyHydrated: false,
+      historyStatus: 'error',
+      messages: [
+        { id: 'live-tool', type: 'tool_use', toolName: 'Bash', toolUseId: 'toolu_status', input: {}, timestamp: now - 3_000 },
+        { id: 'live-result', type: 'tool_result', toolUseId: 'toolu_status', content: 'clean', isError: false, timestamp: now - 2_000 },
+        { id: 'live-again', type: 'user_text', content: 'again', timestamp: now - 1_000 },
+        { id: 'live-done', type: 'assistant_text', content: 'Done.', timestamp: now },
+      ],
+    }) } })
+    let resolveHistory!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(new Promise((resolve) => {
+      resolveHistory = resolve
+    }))
+
+    const load = useChatStore.getState().loadHistory(sessionId)
+    touchLiveMessages()
+    const at = (offset: number) => new Date(now + offset).toISOString()
+    resolveHistory({ messages: [
+      { id: 'durable-user', type: 'user', timestamp: at(-5_000), content: 'review it' },
+      { id: 'durable-tool', type: 'assistant', timestamp: at(-3_000), content: [{ type: 'tool_use', id: 'toolu_status', name: 'Bash', input: {} }] },
+      { id: 'durable-result', type: 'user', timestamp: at(-2_000), content: [{ type: 'tool_result', tool_use_id: 'toolu_status', content: 'clean' }] },
+      { id: 'durable-done', type: 'assistant', timestamp: at(-1_500), content: [{ type: 'text', text: 'Done.' }] },
+    ] })
+    await load
+
+    expect(timeline()).toEqual([
+      'user_text: review it',
+      'tool_use',
+      'tool_result',
+      'assistant_text: Done.',
+      'user_text: again',
+      'assistant_text: Done.',
+    ])
+  })
+})
+
+describe('chatStore discardUnconfirmedUserMessage', () => {
+  const sessionId = 'discard-unconfirmed'
+  const lost: UIMessage = { id: 'lost', type: 'user_text', content: 'Build a pgae', awaitingReplay: true, timestamp: 1 }
+
+  function seed(messages: UIMessage[], chatState: 'idle' | 'thinking' = 'idle') {
+    useChatStore.setState({ ...initialState, sessions: { [sessionId]: makeSession({ chatState, messages }) } })
+  }
+  const messageIds = () => useChatStore.getState().sessions[sessionId]!.messages.map((message) => message.id)
+
+  it('removes the unacknowledged prompt together with the markers that followed it', () => {
+    seed([
+      { id: 'earlier', type: 'user_text', content: 'Hi', transcriptMessageId: 't0', timestamp: 0 },
+      { id: 'earlier-reply', type: 'assistant_text', content: 'Hello', timestamp: 0 },
+      lost,
+      { id: 'stopped', type: 'system', content: 'Stopped', generationStopped: true, timestamp: 2 },
+    ])
+    expect(useChatStore.getState().discardUnconfirmedUserMessage(sessionId, 'lost')).toBe(true)
+    expect(messageIds()).toEqual(['earlier', 'earlier-reply'])
+  })
+
+  it.each([
+    ['acknowledged by the CLI', [{ ...lost, awaitingReplay: undefined } as UIMessage]],
+    ['already in the transcript', [{ ...lost, transcriptMessageId: 't1' } as UIMessage]],
+    ['answered by the model', [lost, { id: 'reply', type: 'assistant_text', content: 'Hi', timestamp: 2 } as UIMessage]],
+    ['followed by another turn', [lost, { id: 'next', type: 'user_text', content: 'Next', timestamp: 2 } as UIMessage]],
+  ])('leaves a prompt that is %s untouched', (_name, messages) => {
+    seed(messages)
+    const before = messageIds()
+    expect(useChatStore.getState().discardUnconfirmedUserMessage(sessionId, 'lost')).toBe(false)
+    expect(messageIds()).toEqual(before)
+  })
+
+  it('does nothing while the session is running or for an unknown message', () => {
+    seed([lost], 'thinking')
+    expect(useChatStore.getState().discardUnconfirmedUserMessage(sessionId, 'lost')).toBe(false)
+    seed([lost])
+    expect(useChatStore.getState().discardUnconfirmedUserMessage(sessionId, 'missing')).toBe(false)
+    expect(messageIds()).toEqual(['lost'])
+  })
+})
+
+describe('chatStore background-continue notice (#1674)', () => {
+  const sessionId = 'background-continue-notice'
+  // Frames below are copied from a real desktop server + CLI run (DeepSeek
+  // Flash): a run_in_background Bash command finished after the turn ended.
+  const SHELL_SUMMARY = 'Background command "Sleep 20s then print BG_DONE_7731" completed (exit code 0)'
+  const REPLY = '后台任务已完成（退出码 0），输出为 `BG_DONE_7731`。'
+
+  beforeEach(() => {
+    vi.mocked(sessionsApi.getFullHistory).mockReset()
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValue({ messages: [] })
+    useChatStore.setState({ ...initialState, sessions: {} })
+  })
+
+  afterEach(() => {
+    const timer = useChatStore.getState().sessions[sessionId]?.elapsedTimer
+    if (timer) clearInterval(timer)
+    useChatStore.setState({ ...initialState, sessions: {} })
+  })
+
+  const send = (message: ServerMessage) => useChatStore.getState().handleServerMessage(sessionId, message)
+  const messages = () => useChatStore.getState().sessions[sessionId]?.messages ?? []
+  const notices = () => messages().filter((message) =>
+    message.type === 'system' && message.backgroundContinueTaskIds !== undefined)
+  const timeline = () => messages().map((message) =>
+    message.type === 'system' || message.type === 'thinking' || message.type === 'assistant_text' || message.type === 'user_text'
+      ? `${message.type}: ${message.content}`
+      : message.type)
+
+  function seedIdle(overrides: Partial<PerSessionState> = {}) {
+    useChatStore.setState({ sessions: { [sessionId]: makeSession({
+      chatState: 'idle',
+      historyHydrated: true,
+      historyStatus: 'ready',
+      messages: [
+        { id: 'user-1', type: 'user_text', content: 'start it in the background', timestamp: 1, transcriptMessageId: 'durable-user' },
+        { id: 'reply-1', type: 'assistant_text', content: '已在后台启动', timestamp: 2, transcriptMessageId: 'durable-started' },
+      ],
+      ...overrides,
+    }) } })
+  }
+
+  function startTask(taskId: string, taskType: string, description: string) {
+    send({
+      type: 'system_notification',
+      subtype: 'task_started',
+      message: description,
+      data: { type: 'system', subtype: 'task_started', task_id: taskId, tool_use_id: `call_${taskId}`, description, task_type: taskType },
+    })
+  }
+
+  function endTask(taskId: string, status: 'completed' | 'failed' | 'stopped', summary: string) {
+    send({
+      type: 'system_notification',
+      subtype: 'task_notification',
+      data: { type: 'system', subtype: 'task_notification', task_id: taskId, tool_use_id: `call_${taskId}`, status, output_file: '', summary },
+    })
+  }
+
+  // What the CLI streams when it re-enters the model on its own.
+  function cliStartedTurn(reply: string) {
+    send({ type: 'system_notification', subtype: 'init', message: 'Model: deepseek-flash', data: { model: 'deepseek-flash' } })
+    send({ type: 'status', state: 'thinking', attemptStart: true })
+    send({ type: 'status', state: 'thinking', verb: 'Thinking' })
+    send({ type: 'thinking', text: 'The background command completed.' })
+    send({ type: 'content_start', blockType: 'text' })
+    send({ type: 'content_delta', text: reply })
+    send({ type: 'message_complete', usage: { input_tokens: 212, output_tokens: 157 } })
+    send({ type: 'system_notification', subtype: 'session_state_changed', data: { type: 'system', subtype: 'session_state_changed', state: 'idle' } })
+  }
+
+  it('says which background task reopened an idle session, in the real frame order', async () => {
+    seedIdle()
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValue({ messages: [
+      { id: 'durable-user', type: 'user', timestamp: '2026-11-02T01:00:00.000Z', content: 'start it in the background' },
+      { id: 'durable-started', type: 'assistant', timestamp: '2026-11-02T01:00:01.000Z', content: [{ type: 'text', text: '已在后台启动' }] },
+      {
+        id: 'durable-notification',
+        type: 'system',
+        timestamp: '2026-11-02T01:00:21.000Z',
+        content: { subtype: 'background_continue', notifications: [{ taskId: 'ba2prl5qw', status: 'completed', summary: SHELL_SUMMARY }] },
+      },
+      { id: 'durable-thinking', type: 'assistant', timestamp: '2026-11-02T01:00:22.000Z', content: [{ type: 'thinking', thinking: 'The background command completed.' }] },
+      { id: 'durable-reply', type: 'assistant', timestamp: '2026-11-02T01:00:23.000Z', content: [{ type: 'text', text: REPLY }] },
+    ] })
+    startTask('ba2prl5qw', 'local_bash', 'Sleep 20s then print BG_DONE_7731')
+    endTask('ba2prl5qw', 'completed', SHELL_SUMMARY)
+    cliStartedTurn(REPLY)
+
+    const expected = [
+      'user_text: start it in the background',
+      'assistant_text: 已在后台启动',
+      `system: ${t('chat.backgroundContinue', { summary: SHELL_SUMMARY })}`,
+      'thinking: The background command completed.',
+      `assistant_text: ${REPLY}`,
+    ]
+    expect(timeline().filter((row) => row !== 'background_task')).toEqual(expected)
+    expect(useChatStore.getState().sessions[sessionId]?.pendingBackgroundContinue).toEqual([])
+
+    // The completion reload brings the transcript copy; one line remains.
+    await vi.waitFor(() => expect(sessionsApi.getFullHistory).toHaveBeenCalled())
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(timeline().filter((row) => row !== 'background_task')).toEqual(expected)
+  })
+
+  it('adds no notice to a turn the user started, even with a result pending', () => {
+    seedIdle()
+    startTask('agent-a', 'local_agent', 'Review API')
+    endTask('agent-a', 'completed', 'Agent "Review API" completed')
+
+    useChatStore.getState().sendMessage(sessionId, 'what did the agent find?')
+    send({ type: 'status', state: 'thinking', attemptStart: true })
+    send({ type: 'content_start', blockType: 'text' })
+    send({ type: 'content_delta', text: 'It found two issues.' })
+    send({ type: 'message_complete', usage: { input_tokens: 1, output_tokens: 1 } })
+
+    expect(notices()).toEqual([])
+  })
+
+  it('does not credit a stopped shell, whose result never reaches the model', () => {
+    seedIdle()
+    startTask('dev-server', 'local_bash', 'npm run dev')
+    // stopTask suppresses the shell notification and only emits this bookend.
+    endTask('dev-server', 'stopped', 'npm run dev')
+    startTask('tests', 'local_bash', 'npm test')
+    endTask('tests', 'completed', 'Background command "npm test" completed (exit code 0)')
+    cliStartedTurn('Tests pass.')
+
+    expect(notices()).toMatchObject([{
+      content: t('chat.backgroundContinue', { summary: 'Background command "npm test" completed (exit code 0)' }),
+      backgroundContinueTaskIds: ['tests'],
+    }])
+  })
+
+  it('credits a stopped agent, which still reports its partial result', () => {
+    seedIdle()
+    startTask('agent-b', 'local_agent', 'Review UI')
+    endTask('agent-b', 'stopped', 'Agent "Review UI" was stopped')
+    cliStartedTurn('The UI review stopped halfway; here is what it found.')
+
+    expect(notices()).toMatchObject([{ backgroundContinueTaskIds: ['agent-b'] }])
+  })
+
+  it('lets a result that ends mid-turn ride that turn instead of labelling a later one', () => {
+    seedIdle({ chatState: 'tool_executing' })
+    startTask('lint', 'local_bash', 'npm run lint')
+    endTask('lint', 'completed', 'Background command "npm run lint" completed (exit code 0)')
+    // The next attempt of the running turn carries the queued result.
+    send({ type: 'status', state: 'thinking', attemptStart: true })
+    send({ type: 'content_start', blockType: 'text' })
+    send({ type: 'content_delta', text: 'Lint is clean too.' })
+    send({ type: 'message_complete', usage: { input_tokens: 1, output_tokens: 1 } })
+    // Something else, such as a scheduled prompt, reopens the model later.
+    send({ type: 'status', state: 'thinking', attemptStart: true })
+
+    expect(notices()).toEqual([])
+  })
+
+  it('labels the next turn when a result lands after the last attempt of a turn', () => {
+    seedIdle({ chatState: 'streaming' })
+    startTask('build', 'local_bash', 'npm run build')
+    endTask('build', 'failed', 'Background command "npm run build" failed with exit code 2')
+    send({ type: 'message_complete', usage: { input_tokens: 1, output_tokens: 1 } })
+    cliStartedTurn('The build failed; reading the log.')
+
+    expect(notices()).toMatchObject([{ backgroundContinueTaskIds: ['build'] }])
+  })
+
+  it('withdraws the notice when the attempt turns out to be another client prompt', () => {
+    seedIdle()
+    startTask('agent-c', 'local_agent', 'Review docs')
+    endTask('agent-c', 'completed', 'Agent "Review docs" completed')
+    // A phone sends a prompt: this client sees the CLI attempt, then the replay.
+    send({ type: 'status', state: 'thinking', attemptStart: true })
+    expect(notices()).toHaveLength(1)
+    send({ type: 'user_message_replay', content: 'sent from my phone' })
+
+    expect(notices()).toEqual([])
+    expect(timeline()).toContain('user_text: sent from my phone')
+  })
+
+  it('maps the projected batch of settled agents to one notice listing each', () => {
+    const mapped = mapHistoryMessagesToUiMessages([
+      {
+        id: 'batch',
+        type: 'system',
+        timestamp: '2026-11-02T01:00:00.000Z',
+        content: {
+          subtype: 'background_continue',
+          notifications: [
+            { taskId: 'agent-a', status: 'completed', summary: 'Agent "Review API" completed' },
+            { taskId: 'agent-b', status: 'stopped', summary: 'Agent "Review UI" was stopped' },
+          ],
+        },
+      },
+      { id: 'reply', type: 'assistant', timestamp: '2026-11-02T01:00:01.000Z', content: [{ type: 'text', text: 'Both reviews are in.' }] },
+    ])
+
+    expect(mapped).toMatchObject([
+      {
+        id: 'batch',
+        type: 'system',
+        content: t('chat.backgroundContinue', { summary: 'Agent "Review API" completed · Agent "Review UI" was stopped' }),
+        backgroundContinueTaskIds: ['agent-a', 'agent-b'],
+        transcriptMessageId: 'batch',
+      },
+      { type: 'assistant_text', content: 'Both reviews are in.' },
+    ])
+  })
+
+  it('keeps one notice when a cold history load merges the live line with its transcript copy', async () => {
+    seedIdle({ historyHydrated: false, historyStatus: 'error' })
+    let resolveHistory!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(new Promise((resolve) => {
+      resolveHistory = resolve
+    }))
+    startTask('ba2prl5qw', 'local_bash', 'Sleep 20s then print BG_DONE_7731')
+    endTask('ba2prl5qw', 'completed', SHELL_SUMMARY)
+    cliStartedTurn(REPLY)
+    expect(notices()).toHaveLength(1)
+
+    resolveHistory({ messages: [
+      { id: 'durable-user', type: 'user', timestamp: new Date(Date.now() - 60_000).toISOString(), content: 'start it in the background' },
+      { id: 'durable-started', type: 'assistant', timestamp: new Date(Date.now() - 59_000).toISOString(), content: [{ type: 'text', text: '已在后台启动' }] },
+      {
+        id: 'durable-notification',
+        type: 'system',
+        timestamp: new Date(Date.now() - 2_000).toISOString(),
+        content: { subtype: 'background_continue', notifications: [{ taskId: 'ba2prl5qw', status: 'completed', summary: SHELL_SUMMARY }] },
+      },
+      { id: 'durable-thinking', type: 'assistant', timestamp: new Date(Date.now() - 1_000).toISOString(), content: [{ type: 'thinking', thinking: 'The background command completed.' }] },
+      { id: 'durable-reply', type: 'assistant', timestamp: new Date().toISOString(), content: [{ type: 'text', text: REPLY }] },
+    ] })
+    await vi.waitFor(() => expect(useChatStore.getState().sessions[sessionId]?.historyHydrated).toBe(true))
+
+    expect(notices()).toMatchObject([{ id: 'durable-notification', transcriptMessageId: 'durable-notification' }])
   })
 })

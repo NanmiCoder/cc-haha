@@ -1,6 +1,12 @@
 import { useCallback, useLayoutEffect, useState, type CSSProperties } from 'react'
 
-export type AnchoredPlacement = 'bottom-start' | 'bottom-end' | 'top-start' | 'top-end'
+export type AnchoredPlacement =
+  | 'bottom-start'
+  | 'bottom-end'
+  | 'top-start'
+  | 'top-end'
+  | 'right-start'
+  | 'left-start'
 
 export type AnchoredRect = Pick<DOMRect, 'top' | 'right' | 'bottom' | 'left'>
 
@@ -20,6 +26,15 @@ export type UseAnchoredPositionOptions = AnchorSource & {
   flip?: boolean
   /** Slide along the cross axis to stay inside the viewport. */
   shift?: boolean
+  /**
+   * Cap the overlay's height at the space available on the resolved side, so a
+   * list too long for the viewport scrolls instead of running off the screen.
+   *
+   * Opt-in: an overlay that is always short (a tooltip) gains nothing from a
+   * `max-height`, and one whose content is meant to size the box would be
+   * silently clipped by it.
+   */
+  clampHeight?: boolean
 }
 
 export type AnchoredPosition = {
@@ -54,10 +69,15 @@ export function useAnchoredPosition({
   viewportMargin = DEFAULT_MARGIN,
   flip = true,
   shift = true,
+  clampHeight = false,
 }: UseAnchoredPositionOptions): AnchoredPosition {
-  const [state, setState] = useState<{ top: number; left: number; placement: AnchoredPlacement; ready: boolean }>(
-    () => ({ top: 0, left: 0, placement, ready: false }),
-  )
+  const [state, setState] = useState<{
+    top: number
+    left: number
+    maxHeight: number | null
+    placement: AnchoredPlacement
+    ready: boolean
+  }>(() => ({ top: 0, left: 0, maxHeight: null, placement, ready: false }))
 
   const measure = useCallback(() => {
     const anchorBox = anchorRect ?? anchorRef?.current?.getBoundingClientRect()
@@ -68,41 +88,88 @@ export function useAnchoredPosition({
     const viewportWidth = window.innerWidth
     const viewportHeight = window.innerHeight
 
-    const wantsTop = placement.startsWith('top')
-    const wantsEnd = placement.endsWith('end')
-
     let resolved: AnchoredPlacement = placement
-    let top = wantsTop ? anchorBox.top - height - offset : anchorBox.bottom + offset
+    let top: number
+    let left: number
 
-    if (flip && height > 0) {
-      const overflowsBottom = !wantsTop && top + height > viewportHeight - viewportMargin
-      const overflowsTop = wantsTop && top < viewportMargin
-      if (overflowsBottom) {
-        const flipped = anchorBox.top - height - offset
-        if (flipped >= viewportMargin) {
-          top = flipped
-          resolved = (wantsEnd ? 'top-end' : 'top-start')
-        } else {
-          // Neither side fits; keep it on screen at the bottom edge.
-          top = Math.max(viewportMargin, viewportHeight - height - viewportMargin)
+    if (placement === 'right-start' || placement === 'left-start') {
+      const wantsLeft = placement === 'left-start'
+      left = wantsLeft ? anchorBox.left - width - offset : anchorBox.right + offset
+
+      if (flip && width > 0) {
+        const overflowsRight = !wantsLeft && left + width > viewportWidth - viewportMargin
+        const overflowsLeft = wantsLeft && left < viewportMargin
+        if (overflowsRight) {
+          const flipped = anchorBox.left - width - offset
+          if (flipped >= viewportMargin) {
+            left = flipped
+            resolved = 'left-start'
+          } else {
+            left = Math.max(viewportMargin, viewportWidth - width - viewportMargin)
+          }
+        } else if (overflowsLeft) {
+          const flipped = anchorBox.right + offset
+          if (flipped + width <= viewportWidth - viewportMargin) {
+            left = flipped
+            resolved = 'right-start'
+          } else {
+            left = viewportMargin
+          }
         }
-      } else if (overflowsTop) {
-        const flipped = anchorBox.bottom + offset
-        if (flipped + height <= viewportHeight - viewportMargin) {
-          top = flipped
-          resolved = (wantsEnd ? 'bottom-end' : 'bottom-start')
-        } else {
-          top = viewportMargin
+      }
+
+      if (shift && width > 0) {
+        left = Math.max(viewportMargin, Math.min(left, viewportWidth - width - viewportMargin))
+      }
+
+      top = anchorBox.top - 8
+      if (shift && height > 0) {
+        top = Math.max(viewportMargin, Math.min(top, viewportHeight - height - viewportMargin))
+      } else if (top < viewportMargin) {
+        top = viewportMargin
+      }
+    } else {
+      const wantsTop = placement.startsWith('top')
+      const wantsEnd = placement.endsWith('end')
+
+      top = wantsTop ? anchorBox.top - height - offset : anchorBox.bottom + offset
+
+      if (flip && height > 0) {
+        const overflowsBottom = !wantsTop && top + height > viewportHeight - viewportMargin
+        const overflowsTop = wantsTop && top < viewportMargin
+        if (overflowsBottom) {
+          const flipped = anchorBox.top - height - offset
+          if (flipped >= viewportMargin) {
+            top = flipped
+            resolved = (wantsEnd ? 'top-end' : 'top-start')
+          } else {
+            // Neither side fits; keep it on screen at the bottom edge.
+            top = Math.max(viewportMargin, viewportHeight - height - viewportMargin)
+          }
+        } else if (overflowsTop) {
+          const flipped = anchorBox.bottom + offset
+          if (flipped + height <= viewportHeight - viewportMargin) {
+            top = flipped
+            resolved = (wantsEnd ? 'bottom-end' : 'bottom-start')
+          } else {
+            top = viewportMargin
+          }
         }
+      }
+
+      left = wantsEnd ? anchorBox.right - width : anchorBox.left
+      if (shift && width > 0) {
+        left = Math.max(viewportMargin, Math.min(left, viewportWidth - width - viewportMargin))
       }
     }
 
-    let left = wantsEnd ? anchorBox.right - width : anchorBox.left
-    if (shift && width > 0) {
-      left = Math.max(viewportMargin, Math.min(left, viewportWidth - width - viewportMargin))
-    }
+    // Measured from where the overlay actually ended up, so a flip or an
+    // edge-clamp is already accounted for.
+    const maxHeight = clampHeight
+      ? Math.max(0, viewportHeight - viewportMargin - top)
+      : null
 
-    setState({ top, left, placement: resolved, ready: true })
+    setState({ top, left, maxHeight, placement: resolved, ready: true })
   }, [
     anchorRect?.top,
     anchorRect?.right,
@@ -115,11 +182,16 @@ export function useAnchoredPosition({
     viewportMargin,
     flip,
     shift,
+    clampHeight,
   ])
 
   useLayoutEffect(() => {
     if (!open) {
-      setState((previous) => (previous.ready ? { ...previous, ready: false } : previous))
+      setState((previous) => (
+        previous.ready || previous.maxHeight !== null
+          ? { ...previous, maxHeight: null, ready: false }
+          : previous
+      ))
       return
     }
     measure()
@@ -130,6 +202,7 @@ export function useAnchoredPosition({
       position: 'fixed',
       top: state.top,
       left: state.left,
+      ...(state.ready && state.maxHeight != null ? { maxHeight: state.maxHeight } : {}),
       visibility: state.ready ? 'visible' : 'hidden',
     },
     placement: state.placement,

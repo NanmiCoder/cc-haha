@@ -11,6 +11,13 @@
  */
 
 export type ComposerMention = {
+  /** Missing kind is a legacy file reference. Drafts remain backwards compatible. */
+  kind?: 'skill' | 'plugin' | 'session'
+  id?: string
+  description?: string
+  icon?: string
+  /** Server-authored invocation text; never serialize extensions as file paths. */
+  modelText?: string
   /** Display label inside the token, e.g. `MediaCrawlerPro-Python/` for a directory. */
   label: string
   /** Absolute filesystem path sent to the model. */
@@ -46,7 +53,10 @@ export function mentionsEqual(a: ComposerMention[], b: ComposerMention[]): boole
     return mention.label === other.label &&
       mention.path === other.path &&
       mention.isDirectory === other.isDirectory &&
-      mention.tokenOrdinal === other.tokenOrdinal
+      mention.tokenOrdinal === other.tokenOrdinal &&
+      mention.kind === other.kind && mention.id === other.id &&
+      mention.description === other.description && mention.icon === other.icon &&
+      mention.modelText === other.modelText
   })
 }
 
@@ -123,4 +133,77 @@ export function insertMentionIntoText(
     ],
     cursorPos: before.length + insertion.length,
   }
+}
+
+/** Only packaged icons are accepted in inline editor nodes and clipboard HTML. */
+export function safeMentionIcon(icon?: string): string | undefined {
+  return icon && /^\/connectors\/[a-z0-9-]+\.svg$/.test(icon) ? icon : undefined
+}
+
+export function composerReferenceToMention(reference: import('../types/composerReference').ComposerReferenceCandidate): NewComposerMention {
+  return {
+    kind: reference.kind, id: reference.id, label: reference.displayName || reference.name,
+    description: reference.description, icon: safeMentionIcon(reference.icon),
+    modelText: reference.modelText, path: '', isDirectory: false,
+  }
+}
+
+/**
+ * What a pill sends to the model: a skill or plugin its explicit invocation,
+ * a session its `@title`, a file the `@"absolute path"` form the CLI parses.
+ */
+export function mentionModelText(
+  mention: Pick<ComposerMention, 'kind' | 'label' | 'path' | 'modelText'>,
+): string {
+  if (mention.kind === 'session') return `@${mention.label}`
+  if (mention.kind === 'skill' || mention.kind === 'plugin') {
+    return mention.modelText || `Use ${mention.kind} ${JSON.stringify(mention.label)} for this request.`
+  }
+  return `@"${mention.path}"`
+}
+
+/** Only live structured pills grant a session reference; typed @text never does. */
+export function getSessionReferences(text: string, mentions: ComposerMention[]): Array<{ sessionId: string }> {
+  return [...new Set(findMentionRanges(text, mentions)
+    .filter(({ mention }) => mention.kind === 'session' && mention.id)
+    .map(({ mention }) => mention.id!))].map(sessionId => ({ sessionId }))
+}
+
+/**
+ * Re-match previous mention pills against rewritten text (e.g. after prompt
+ * optimization) so surviving `@label` tokens stay live pills even if the
+ * rewrite reordered sentences or dropped one mention.
+ */
+export function reconcileMentionsAfterRewrite(
+  text: string,
+  previousMentions: ComposerMention[],
+): ComposerMention[] {
+  if (previousMentions.length === 0 || text.length === 0) return []
+  const occurrenceCache = new Map<string, number[]>()
+  const usedRanges: Array<{ start: number; end: number }> = []
+  const matched: Array<{ start: number; mention: ComposerMention }> = []
+
+  const overlaps = (start: number, end: number) =>
+    usedRanges.some(range => start < range.end && end > range.start)
+
+  for (const mention of previousMentions) {
+    const token = mentionToken(mention)
+    let positions = occurrenceCache.get(token)
+    if (!positions) {
+      positions = tokenOccurrences(text, token)
+      occurrenceCache.set(token, positions)
+    }
+    const chosen = positions.find(pos => !overlaps(pos, pos + token.length))
+    if (chosen === undefined) continue
+    usedRanges.push({ start: chosen, end: chosen + token.length })
+    matched.push({ start: chosen, mention })
+  }
+
+  matched.sort((a, b) => a.start - b.start)
+  return matched.map(({ start, mention }) => {
+    const token = mentionToken(mention)
+    const positions = occurrenceCache.get(token) ?? []
+    const tokenOrdinal = positions.filter(pos => pos < start).length
+    return { ...mention, tokenOrdinal }
+  })
 }

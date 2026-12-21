@@ -17,7 +17,7 @@ First, one check: make sure you're on the latest stable build from [GitHub Relea
 
 **Why** — The file isn't damaged. macOS quarantines downloads and refuses to launch anything without an Apple signature, but words the error as "damaged", which sends everyone down the wrong path.
 
-**What to do** — Download `install-macos-unsigned.sh` from the same Release, put it in the same folder as the DMG, and run `bash install-macos-unsigned.sh`. Or, if the app is already in Applications, run `xattr -dr com.apple.quarantine "/Applications/Claude Code Haha.app"`. Full details in [Download and install](./install.md).
+**What to do** — Releases are signed and notarized, so this usually means an unsigned development build. Put the `install-macos-unsigned.sh` that ships with the build in the same folder as the DMG, and run `bash install-macos-unsigned.sh`. Or, if the app is already in Applications, run `xattr -dr com.apple.quarantine "/Applications/Claude Code Haha.app"`. Full details in [Download and install](./install.md).
 
 ### Windows shows a SmartScreen warning
 
@@ -33,7 +33,7 @@ First, one check: make sure you're on the latest stable build from [GitHub Relea
 
 1. Quit the main window, and quit the tray icon too.
 2. Give background processes a few seconds to exit.
-3. Still stuck? End any remaining Claude Code Haha processes in Task Manager.
+3. Still stuck? End any remaining cc-haha processes in Task Manager; installed versions may still show the legacy name `Claude Code Haha`.
 4. Run the installer again. **Don't** use "Run as administrator", and **don't** manually delete data from the old install directory.
 
 ### The Linux AppImage does nothing when I run it
@@ -46,7 +46,7 @@ First, one check: make sure you're on the latest stable build from [GitHub Relea
 
 ### Nothing happens when I launch it
 
-**Why** — Most often the wrong CPU architecture: `mac-x64` on Apple Silicon, or `win-x64` on ARM64 Windows.
+**Why** — Most often the wrong CPU architecture: `macOS-Intel` on Apple Silicon, or `Windows-x64` on ARM64 Windows.
 
 **What to do** — Re-check your architecture against [Download and install](./install.md) and reinstall the right package. An old version still running in the background can also block startup, so quit everything first.
 
@@ -150,24 +150,35 @@ For local models (LM Studio / Ollama), **do not append `/v1` to the base URL** �
 
 **Why** — The local server defaults to port `3456`. If something else already holds that port, the service moves elsewhere or fails to start.
 
-**What to do** — Open Settings → H5 Access and read "Current port" — it may have already moved, leaving your old QR code pointing at the wrong place. If you need a stable address (for a bookmark or a reverse proxy), set "Fixed port" on the same page, anywhere in 1024–65535. Port changes apply after restarting the app.
+**What to do** — Open Settings → Phone connection → Same Wi-Fi, expand "Advanced connection settings", and read "Current port" — it may have already moved, leaving your old QR code pointing at the wrong place. If you need a stable LAN address (for a bookmark or a reverse proxy), set "Fixed port" here, anywhere in 1024–65535. Port changes apply after restarting the app. This port is independent of the local gateway port used for Cloudflare remote connections.
 
 ## Phone won't connect
 
 **What you see** — Scanning the QR code opens nothing, or you get an unauthorized error.
 
-**Why** — Address, port, token, and network all have to line up. Any one of them being wrong breaks the connection.
+**Why** — Same-Wi-Fi connections use a LAN address and access token. Cloudflare remote connections use a public address and individual device pairing. First identify your connection method, then check its address, network, and authorization.
 
-**What to do** — Go through Settings → H5 Access:
+**What to do** — Open Settings → Phone connection and check the method you are using.
 
-1. Is H5 access actually switched on?
+### Same Wi-Fi
+
+1. Is "Enable local connection" actually switched on?
 2. Does "Access host / IP" still match your computer's current network interface? It changes when you switch Wi-Fi.
 3. Does the port in the QR code match "Current port"?
 4. Are the phone and computer on the same local network?
 5. Does your firewall allow that port?
 6. Has the token been regenerated? **The moment you regenerate it, every old QR code is dead.**
 
-If you changed the fixed port, restart the app. Full deployment guidance and security boundaries are in [Phone and IM handoff](../desktop/remote.md).
+If you changed the fixed port, restart the app and use the new QR code.
+
+### Cloudflare remote connection
+
+1. Does the desktop show "Connection ready"? For a network or proxy error, check the computer's network and Settings → General → Network proxy. Turn the connection off and on again after changing settings.
+2. Can the phone's current network open the assigned public hostname? Verification on the computer does not prove the phone's network can reach it. Turn off the phone's Wi-Fi and test over cellular data. Keep the computer running, online, and awake.
+3. Are you using the complete pairing link, such as `https://host/remote#pair=one-time-code`? The code lasts five minutes and works once. If it expired or was already used, click "Connect a phone" on the desktop to generate a new QR code, or copy a new pairing link. **Each newly created quick tunnel changes the address and requires another scan.**
+4. After the phone requests pairing, have you approved that device on the computer? Browser users should open the link in their usual browser. Authorization is not shared across browsers or private windows.
+
+Quick connection needs no account or domain; the desktop manages the connector. Fixed-domain setup, full instructions, and security boundaries are in [Phone and IM handoff](../desktop/remote.md).
 
 ### Does locking my phone kill a running task?
 
@@ -188,13 +199,24 @@ Scanning only binds the platform account; it doesn't authorize everyone who can 
 **What to do** — Open Settings → Computer Use and find the first item that isn't green:
 
 1. Is the toggle at the top on? (With it off, new sessions never get these tools at all.)
-2. Did the Python 3 check pass? If not, install it, or point "Python Interpreter Path" at one you already have — conda and pyenv both work.
-3. Are the virtual environment and dependencies ready and installed? If not, click "Install Environment".
+2. Does your page show the native runtime component or the Python compatibility path? macOS 14.4 and later prefer the native component; update or reinstall if it is missing. Install Python 3 or select an existing interpreter only when Python checks are shown.
+3. If the page shows virtual environment and dependency checks, make sure both are ready; otherwise click "Install Environment".
 4. On macOS, both "Accessibility Permission" and "Screen Recording Permission" must show as granted. Grant them under System Settings → Privacy & Security.
-5. **Restart Claude Code Haha after granting them.** System permissions don't apply to an already-running process.
-6. Is the app you want to control listed under "Authorized Apps"?
+5. **Restart cc-haha after granting them.** System permissions don't apply to an already-running process.
+6. Did you confirm the one-time Computer Use consent in the app? It covers all apps; also check that the target app is running and OS permissions are granted.
 
 Full details in [Computer Use](../desktop/computer-use.md).
+
+## Cloud server or Mac mini won't connect
+
+**What you see** — Pairing or testing in **Settings → Server & Cloud** times out, returns `401` / `403`, drops WebSockets repeatedly, or remote Browser Use fails to start.
+
+**What to do** — First verify you didn't paste a **Phone connection** (`17463`) URL into Desktop Server settings, then look up your symptom in the [Cloud Server Troubleshooting FAQ](../server/troubleshooting.md):
+
+- Timeouts, cloud firewalls, or private IPs: [Connection timed out](../server/troubleshooting.md#timeout)
+- 401 / 403, expired or locked pairing codes: [Auth and pairing errors](../server/troubleshooting.md#auth)
+- WebSocket drops or reverse proxy headers: [WebSocket disconnects](../server/troubleshooting.md#websocket)
+- Desktop and server out of sync: [Protocol version mismatch](../server/troubleshooting.md#version)
 
 ## Still stuck
 

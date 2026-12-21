@@ -63,6 +63,40 @@ describe('AdapterHttpClient', () => {
     expect(new Headers(init.headers).get('Authorization')).toBe('Bearer adapter-secret')
   })
 
+  it('acquires and releases local inbound activity with authenticated bounded requests', async () => {
+    client = new AdapterHttpClient('ws://127.0.0.1:3456', { localAccessToken: 'fixture-lease-token' })
+    const requests: RequestInit[] = []
+    globalThis.fetch = mock(async (url, init) => {
+      expect(String(url)).toBe('http://127.0.0.1:3456/api/sessions/power-activity-lease')
+      requests.push(init!)
+      return Response.json({ ok: true })
+    }) as unknown as typeof fetch
+    expect(await client.acquirePowerActivityLease('adapter:message')).toBe(true)
+    await client.releasePowerActivityLease('adapter:message')
+    expect(requests.map(init => JSON.parse(String(init.body)))).toEqual([
+      { leaseId: 'adapter:message', active: true }, { leaseId: 'adapter:message', active: false },
+    ])
+    for (const init of requests) {
+      expect(init.method).toBe('POST')
+      expect(init.redirect).toBe('error')
+      expect(init.signal).toBeInstanceOf(AbortSignal)
+      expect(new Headers(init.headers).get('Authorization')).toBe('Bearer fixture-lease-token')
+    }
+  })
+
+  it('only treats a 404 lease response as an older server', async () => {
+    globalThis.fetch = mock(async () => new Response(null, { status: 404 })) as unknown as typeof fetch
+    expect(await client.acquirePowerActivityLease('adapter:message')).toBe(false)
+    for (const status of [401, 403, 429, 500]) {
+      globalThis.fetch = mock(async () => new Response(null, { status })) as unknown as typeof fetch
+      await expect(client.acquirePowerActivityLease('adapter:message')).rejects.toThrow(`(${status})`)
+    }
+    globalThis.fetch = mock(async () => Response.json({ ok: false })) as unknown as typeof fetch
+    await expect(client.acquirePowerActivityLease('adapter:message')).rejects.toThrow('not acknowledged')
+    globalThis.fetch = mock(async () => { throw new Error('fixture connection lost') }) as unknown as typeof fetch
+    await expect(client.acquirePowerActivityLease('adapter:message')).rejects.toThrow('fixture connection lost')
+  })
+
   it('listRecentProjects calls GET /api/sessions/recent-projects', async () => {
     const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'im-root-'))
     const projectDir = fs.mkdtempSync(path.join(rootDir, 'project-'))
@@ -148,7 +182,9 @@ describe('AdapterHttpClient', () => {
         project: { projectName: 'allowed' },
       })
       await expect(client.matchProject('secret')).resolves.toEqual({})
-      await expect(client.matchProject(outsideDir)).resolves.toEqual({})
+      // An absolute path that exists but sits outside the boundary is a scope
+      // refusal, not "not found" — callers must be able to say why (#IM-SCOPE).
+      await expect(client.matchProject(outsideDir)).resolves.toEqual({ outOfScope: fs.realpathSync(outsideDir) })
     } finally {
       fs.rmSync(rootDir, { recursive: true, force: true })
       fs.rmSync(outsideDir, { recursive: true, force: true })
@@ -187,10 +223,41 @@ describe('AdapterHttpClient', () => {
 
       expect(result.project).toBeUndefined()
       expect(result.ambiguous).toBeUndefined()
+      // The path is real; the boundary is the reason. Callers turn this into
+      // the scope hint instead of the misleading "not found".
+      expect(result.outOfScope).toBe(fs.realpathSync(projectDir))
       expect((globalThis.fetch as any).mock.calls).toHaveLength(0)
     } finally {
       fs.rmSync(rootDir, { recursive: true, force: true })
       fs.rmSync(projectDir, { recursive: true, force: true })
+    }
+  })
+
+  it('listRecentProjectsWithScope reports how many projects the boundary dropped', async () => {
+    const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'im-root-'))
+    const allowedDir = fs.mkdtempSync(path.join(rootDir, 'allowed-'))
+    const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'im-out-'))
+    try {
+      client = new AdapterHttpClient('ws://127.0.0.1:3456', { allowedProjectRoots: [rootDir] })
+      globalThis.fetch = mock(() =>
+        Promise.resolve(Response.json({
+          projects: [
+            { projectName: 'allowed', realPath: allowedDir, sessionCount: 1 },
+            { projectName: 'secret-a', realPath: outsideDir, sessionCount: 2 },
+            { projectName: 'missing-root', realPath: path.join(outsideDir, 'ghost'), sessionCount: 0 },
+          ],
+        }))
+      ) as any
+
+      await expect(client.listRecentProjectsWithScope()).resolves.toEqual({
+        projects: [expect.objectContaining({ projectName: 'allowed' })],
+        outOfScopeCount: 2,
+      })
+      // The plain list keeps its shape for callers that do not need the count.
+      await expect(client.listRecentProjects()).resolves.toHaveLength(1)
+    } finally {
+      fs.rmSync(rootDir, { recursive: true, force: true })
+      fs.rmSync(outsideDir, { recursive: true, force: true })
     }
   })
 
@@ -219,6 +286,33 @@ describe('AdapterHttpClient', () => {
     )
   })
 
+  it('sessionExists accepts the server detail shape for an existing desktop worktree session', async () => {
+    const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'im-root-'))
+    const workDir = path.join(rootDir, '.claude', 'worktrees', 'existing-task')
+    fs.mkdirSync(workDir, { recursive: true })
+    try {
+      client = new AdapterHttpClient('ws://127.0.0.1:3456', { allowedProjectRoots: [rootDir] })
+      globalThis.fetch = mock(() => Promise.resolve(Response.json({
+        id: 'desktop-session',
+        title: 'Existing desktop task',
+        projectRoot: rootDir,
+        workDir,
+        workDirExists: true,
+        permissionMode: 'default',
+        messages: [{ role: 'user', content: 'Previous task context' }],
+      }))) as any
+
+      await expect(client.sessionExists('desktop-session')).resolves.toBe(true)
+
+      // A removed worktree must not be resumed in a different directory merely
+      // because its logical project still exists or a cached flag says it does.
+      fs.rmSync(workDir, { recursive: true, force: true })
+      await expect(client.sessionExists('desktop-session')).resolves.toBe(false)
+    } finally {
+      fs.rmSync(rootDir, { recursive: true, force: true })
+    }
+  })
+
   it('sessionExists rejects sessions outside the root or using bypassPermissions', async () => {
     const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'im-root-'))
     const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'outside-'))
@@ -227,10 +321,8 @@ describe('AdapterHttpClient', () => {
       globalThis.fetch = mock((url: string) => {
         const unsafe = url.endsWith('/outside')
         return Promise.resolve(Response.json({
-          status: {
-            workDir: unsafe ? outsideDir : rootDir,
-            permissionMode: unsafe ? 'default' : 'bypassPermissions',
-          },
+          workDir: unsafe ? outsideDir : rootDir,
+          permissionMode: unsafe ? 'default' : 'bypassPermissions',
         }))
       }) as any
 
@@ -322,10 +414,28 @@ describe('AdapterHttpClient', () => {
       const result = await client.listSessions({ project: rootDir, limit: 10, offset: 5 })
 
       expect(result.sessions.map((session) => session.id)).toEqual(['session-1'])
-      expect(result.total).toBe(1)
+      expect(result.total).toBe(2)
       expect((globalThis.fetch as any).mock.calls[0][0]).toBe(
         `http://127.0.0.1:3456/api/sessions?project=${encodeURIComponent(rootDir)}&limit=10&offset=5`,
       )
+    } finally {
+      fs.rmSync(rootDir, { recursive: true, force: true })
+    }
+  })
+
+  it('preserves server pagination when an entire page is filtered out', async () => {
+    const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'im-root-'))
+    try {
+      client = new AdapterHttpClient('ws://127.0.0.1:3456', { allowedProjectRoots: [rootDir] })
+      globalThis.fetch = mock(() => Promise.resolve(Response.json({
+        sessions: [{ id: 'unsafe-session', workDir: rootDir, permissionMode: 'bypassPermissions' }],
+        total: 6,
+      }))) as any
+
+      await expect(client.listSessions({ limit: 1, offset: 0 })).resolves.toEqual({
+        sessions: [],
+        total: 6,
+      })
     } finally {
       fs.rmSync(rootDir, { recursive: true, force: true })
     }
