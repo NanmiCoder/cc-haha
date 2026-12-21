@@ -5719,6 +5719,8 @@ export const kr: Record<TranslationKey, string> = {
   'serverConnection.formWorkDirPlaceholder': "/workspace 또는 /home/ubuntu/projects",
   'serverConnection.capabilitiesTitle': "원격 환경 안내",
   'serverConnection.capabilitiesRemoteHint': "세션 실행, 원격 디렉터리 탐색, 첨부 업로드, 공급자, MCP, 스킬, 예약 작업 및 원격 IM 봇이 원격 서버에서 실행됩니다. 로컬 전용 기능(로컬 내장 터미널, 로컬 IDE로 열기, Computer Use, 루프백 OAuth)은 원격 대체 안내로 자동 전환됩니다.",
+  'serverConnection.unknownTasksTitle': "로컬 작업 상태를 알 수 없음",
+  'serverConnection.unknownTasksBody': "로컬 작업 상태를 확인할 수 없습니다. 로컬 런타임을 중지하면 작업이나 모바일 연결이 끊길 수 있습니다. 계속 실행한 채 전환할까요?",
   'serverConnection.busyDialogTitle': "로컬 작업 또는 모바일 터널이 실행 중입니다",
   'serverConnection.busyDialogBody': "현재 {tasks}개의 로컬 작업 또는 모바일 연결이 활성 상태입니다. 원격 서버로 전환할 때 로컬 런타임을 어떻게 처리할까요?",
   'serverConnection.busyKeepLocal': "로컬 유지 후 전환",

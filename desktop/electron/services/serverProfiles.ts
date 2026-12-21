@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import type {
+  LocalRuntimeBusyState,
   ServerConnectionTestInput,
   ServerConnectionTestResult,
   ServerPairingClaimInput,
@@ -197,12 +198,30 @@ function buildLocalProfileSummary(): ServerProfileSummary {
   }
 }
 
+export async function getLocalSwitchConfirmation(
+  publicAccessActive: boolean,
+  readPreview: () => Promise<{ activeTasks: number }>,
+): Promise<LocalRuntimeBusyState | null> {
+  let activeTasks: number | null = null
+  try {
+    const preview = await readPreview()
+    if (Number.isSafeInteger(preview.activeTasks) && preview.activeTasks >= 0) {
+      activeTasks = preview.activeTasks
+    }
+  } catch {
+    // An unavailable task inventory must not authorize stopping the sidecar.
+  }
+  if (activeTasks === 0 && !publicAccessActive) return null
+  return { localRunning: true, activeTasks, publicAccessActive }
+}
+
 export class ServerProfileManager {
   private readonly file: string
   private readonly cipher?: SecretCipher
   private readonly fetchFn: typeof fetch
   private readonly now: () => number
   private settings: StoredServerProfilesSettings
+  private settingsReadFailed = false
 
   constructor(options: ServerProfileManagerOptions) {
     this.file = path.join(options.directory, SERVER_PROFILES_FILE)
@@ -213,22 +232,42 @@ export class ServerProfileManager {
   }
 
   private loadInitialSettings(): StoredServerProfilesSettings {
+    let raw: string
     try {
-      if (!fs.existsSync(this.file)) {
-        return migrateServerProfilesSettings({}, this.cipher)
+      raw = fs.readFileSync(this.file, 'utf8')
+    } catch (error) {
+      // Only a missing file permits creating a new store from the local fallback.
+      this.settingsReadFailed = !isRecord(error) || error.code !== 'ENOENT'
+      return migrateServerProfilesSettings({}, this.cipher)
+    }
+
+    let parsed: unknown
+    let migrated: StoredServerProfilesSettings
+    try {
+      parsed = JSON.parse(raw)
+      if (!isRecord(parsed) || (parsed.profiles !== undefined && !Array.isArray(parsed.profiles))) {
+        throw new Error('Invalid server profiles settings')
       }
-      const parsed: unknown = JSON.parse(fs.readFileSync(this.file, 'utf8'))
-      const migrated = migrateServerProfilesSettings(parsed, this.cipher)
+      migrated = migrateServerProfilesSettings(parsed, this.cipher)
+    } catch {
+      this.settingsReadFailed = true
+      return migrateServerProfilesSettings({}, this.cipher)
+    }
+
+    try {
       if (JSON.stringify(migrated) !== JSON.stringify(parsed)) {
         this.writeSettings(migrated)
       }
-      return migrated
     } catch {
-      return migrateServerProfilesSettings({}, this.cipher)
+      // Keep the valid migration in memory. The next successful edit persists it.
     }
+    return migrated
   }
 
   private writeSettings(next: StoredServerProfilesSettings): void {
+    if (this.settingsReadFailed) {
+      throw new Error('Could not load server-profiles.json. Check the file and restart before saving changes.')
+    }
     const dir = path.dirname(this.file)
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
     const temp = path.join(dir, `.${SERVER_PROFILES_FILE}.${randomUUID()}.tmp`)
@@ -241,9 +280,11 @@ export class ServerProfileManager {
         fs.closeSync(fd)
       }
       fs.renameSync(temp, this.file)
-    } finally {
+    } catch (error) {
       fs.rmSync(temp, { force: true })
+      throw error
     }
+    this.settings = next
   }
 
   getActiveProfileId(): string {
@@ -347,11 +388,10 @@ export class ServerProfileManager {
       nextProfiles.push(saved)
     }
 
-    this.settings = {
+    this.writeSettings({
       ...this.settings,
       profiles: nextProfiles,
-    }
-    this.writeSettings(this.settings)
+    })
     return {
       profile: toSummary(saved),
       state: this.getState(localSidecarRunning),
@@ -367,12 +407,11 @@ export class ServerProfileManager {
       return { deletedActive: false }
     }
     const deletedActive = this.settings.activeProfileId === id
-    this.settings = {
+    this.writeSettings({
       ...this.settings,
       activeProfileId: deletedActive ? LOCAL_SERVER_PROFILE_ID : this.settings.activeProfileId,
       profiles: this.settings.profiles.filter((entry) => entry.id !== id),
-    }
-    this.writeSettings(this.settings)
+    })
     return { deletedActive }
   }
 
@@ -380,11 +419,10 @@ export class ServerProfileManager {
     if (profileId !== LOCAL_SERVER_PROFILE_ID && !this.settings.profiles.some((entry) => entry.id === profileId)) {
       throw new Error(`Unknown server profile: ${profileId}`)
     }
-    this.settings = {
+    this.writeSettings({
       ...this.settings,
       activeProfileId: profileId,
-    }
-    this.writeSettings(this.settings)
+    })
   }
 
   recordConnectionMetadata(
@@ -403,12 +441,11 @@ export class ServerProfileManager {
     }
     const nextProfiles = [...this.settings.profiles]
     nextProfiles[index] = updated
-    this.settings = {
-      ...this.settings,
-      profiles: nextProfiles,
-    }
     try {
-      this.writeSettings(this.settings)
+      this.writeSettings({
+        ...this.settings,
+        profiles: nextProfiles,
+      })
     } catch {
       // Non-fatal metadata update
     }

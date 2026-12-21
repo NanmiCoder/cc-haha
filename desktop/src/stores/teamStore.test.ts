@@ -3120,4 +3120,46 @@ describe('teamStore execution provider snapshots', () => {
     expect(tightlyCapped.prio?.snapshots.length).toBeLessThan(3)
     expect(tightlyCapped.prio?.snapshots.at(-1)?.version).toBe('prio-v2')
   })
+
+  it('coalesces concurrent fetchWorkbench bursts into one active plus one dirty trailing refresh (#2235)', async () => {
+    useTeamStore.getState().clearTeam()
+    getWorkbenchMock.mockReset()
+    const first = deferred<TeamWorkbenchSnapshot>()
+    const second = deferred<TeamWorkbenchSnapshot>()
+    getWorkbenchMock
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise)
+
+    const p1 = useTeamStore.getState().fetchWorkbench('team-burst')
+    const p2 = useTeamStore.getState().fetchWorkbench('team-burst')
+    const p3 = useTeamStore.getState().fetchWorkbench('team-burst')
+    const p4 = useTeamStore.getState().fetchWorkbench('team-burst')
+    expect(getWorkbenchMock).toHaveBeenCalledTimes(1)
+
+    first.resolve(workbench('burst-v1', 'in_progress'))
+    await vi.waitFor(() => expect(getWorkbenchMock).toHaveBeenCalledTimes(2))
+
+    second.resolve(workbench('burst-v2', 'completed'))
+    await Promise.all([p1, p2, p3, p4])
+    expect(getWorkbenchMock).toHaveBeenCalledTimes(2)
+    expect(
+      useTeamStore.getState().workbenchesBySession['lead-session']?.snapshots.map((entry) => entry.version),
+    ).toEqual(['burst-v1', 'burst-v2'])
+  })
+
+  it('cancels a queued trailing workbench refresh when the team is deleted mid-flight (#2235)', async () => {
+    useTeamStore.getState().clearTeam()
+    getWorkbenchMock.mockReset()
+    const first = deferred<TeamWorkbenchSnapshot>()
+    getWorkbenchMock.mockReturnValueOnce(first.promise)
+
+    const p1 = useTeamStore.getState().fetchWorkbench('team-delete-mid')
+    const p2 = useTeamStore.getState().fetchWorkbench('team-delete-mid')
+    expect(getWorkbenchMock).toHaveBeenCalledTimes(1)
+
+    useTeamStore.getState().handleTeamDeleted('team-delete-mid', 'lead-session')
+    first.resolve(workbench('deleted-v1', 'completed'))
+    await Promise.all([p1, p2])
+    expect(getWorkbenchMock).toHaveBeenCalledTimes(1)
+  })
 })
