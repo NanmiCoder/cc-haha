@@ -9,6 +9,7 @@ import {
   _setSymlinkCapableForTest,
   appendTaskOutput,
   cleanupTaskOutput,
+  DiskTaskOutput,
   flushTaskOutput,
   getTaskOutput,
   getTaskOutputDir,
@@ -182,6 +183,21 @@ describe('initTaskOutputAsSymlink', () => {
     // Placeholder still exists so a path captured earlier stays valid.
     expect(statSync(join(getTaskOutputDir(), `${taskId}.output`)).size).toBe(0)
     await disk._clearOutputsForTest()
+  })
+})
+
+describe('DiskTaskOutput', () => {
+  test('bounds UTF-8 bytes including the marker even for a single oversized chunk', async () => {
+    const id = 'utf8-limit'
+    const output = new DiskTaskOutput(id, 128)
+    output.append('中'.repeat(80))
+    await output.flush()
+    const bytes = readFileSync(getTaskOutputPath(id))
+    expect(bytes.length).toBeLessThanOrEqual(128)
+    expect(bytes.toString()).toMatch(/^中+\n\[output truncated:[^\n]+\]\n$/)
+    output.append('more')
+    await output.flush()
+    expect(readFileSync(getTaskOutputPath(id))).toEqual(bytes)
   })
 })
 

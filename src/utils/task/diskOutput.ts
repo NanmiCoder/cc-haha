@@ -27,13 +27,9 @@ const O_NOFOLLOW = fsConstants.O_NOFOLLOW ?? 0
 
 const DEFAULT_MAX_READ_BYTES = 8 * 1024 * 1024 // 8MB
 
-/**
- * Disk cap for task output files. In file mode (bash), a watchdog polls
- * file size and kills the process. In pipe mode (hooks), DiskTaskOutput
- * drops chunks past this limit. Shared so both caps stay in sync.
- */
-export const MAX_TASK_OUTPUT_BYTES = 5 * 1024 * 1024 * 1024
-export const MAX_TASK_OUTPUT_BYTES_DISPLAY = '5GB'
+// Hard cap for a single streamed task log, including the truncation notice. Structured snapshots bypass this append queue.
+export const MAX_TASK_OUTPUT_BYTES = 64 * 1024 * 1024
+export const MAX_TASK_OUTPUT_BYTES_DISPLAY = `${MAX_TASK_OUTPUT_BYTES / 1024 / 1024} MiB`
 
 /**
  * Get the task output directory for this session.
@@ -129,30 +125,41 @@ function track<T>(p: Promise<T>): Promise<T> {
 export class DiskTaskOutput {
   #path: string
   #fileHandle: FileHandle | null = null
-  #queue: string[] = []
-  #bytesWritten = 0
+  #queue: Buffer[] = []
+  #remaining: number
+  readonly #marker: Buffer
   #capped = false
   #flushPromise: Promise<void> | null = null
   #flushResolve: (() => void) | null = null
 
-  constructor(taskId: string) {
+  constructor(taskId: string, maxBytes = MAX_TASK_OUTPUT_BYTES) {
     this.#path = getOwnedTaskOutputPath(taskId)
+    const limit = maxBytes === MAX_TASK_OUTPUT_BYTES ? MAX_TASK_OUTPUT_BYTES_DISPLAY : `${maxBytes} bytes`
+    this.#marker = Buffer.from(`\n[output truncated: ${limit} disk cap reached]\n`).subarray(0, maxBytes)
+    this.#remaining = maxBytes - this.#marker.length
   }
 
-  append(content: string): void {
-    if (this.#capped) {
-      return
-    }
-    // content.length (UTF-16 code units) undercounts UTF-8 bytes by at most ~3×.
-    // Acceptable for a coarse disk-fill guard — avoids re-scanning every chunk.
-    this.#bytesWritten += content.length
-    if (this.#bytesWritten > MAX_TASK_OUTPUT_BYTES) {
+  get capped(): boolean {
+    return this.#capped
+  }
+
+  get needsDrain(): boolean {
+    return this.#queue.length >= 16
+  }
+
+  append(content: string | Buffer): void {
+    if (this.#capped || !content.length) return
+    // Deduct actual bytes when enqueuing, not after the async write completes. The notice counts against the budget too.
+    const chunk = typeof content === 'string' ? Buffer.from(content) : content
+    if (chunk.length > this.#remaining) {
       this.#capped = true
-      this.#queue.push(
-        `\n[output truncated: exceeded ${MAX_TASK_OUTPUT_BYTES_DISPLAY} disk cap]\n`,
-      )
+      let end = this.#remaining
+      while (end > 0 && (chunk[end]! & 0xc0) === 0x80) end--
+      if (end) this.#queue.push(chunk.subarray(0, end))
+      this.#queue.push(this.#marker)
     } else {
-      this.#queue.push(content)
+      this.#remaining -= chunk.length
+      this.#queue.push(chunk)
     }
     if (!this.#flushPromise) {
       this.#flushPromise = new Promise<void>(resolve => {
@@ -219,21 +226,9 @@ export class DiskTaskOutput {
 
   /** Keep this in a separate method so that GC doesn't keep it alive for any longer than it should. */
   #queueToBuffers(): Buffer {
-    // Use .splice to in-place mutate the array, informing the GC it can free it.
-    const queue = this.#queue.splice(0, this.#queue.length)
-
-    let totalLength = 0
-    for (const str of queue) {
-      totalLength += Buffer.byteLength(str, 'utf8')
-    }
-
-    const buffer = Buffer.allocUnsafe(totalLength)
-    let offset = 0
-    for (const str of queue) {
-      offset += buffer.write(str, offset, 'utf8')
-    }
-
-    return buffer
+    const queue = this.#queue
+    this.#queue = []
+    return queue.length === 1 ? queue[0]! : Buffer.concat(queue)
   }
 
   async #drain(): Promise<void> {

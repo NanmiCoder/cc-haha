@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, spyOn, test } from 'bun:test'
 import type { ChildProcess } from 'child_process'
 import { EventEmitter } from 'events'
+import { readFile } from 'fs/promises'
+import { PassThrough } from 'stream'
 import type { AppState } from '../state/AppState.js'
 import { getDefaultAppState } from '../state/AppStateStore.js'
 import { killShellTasksForAgent, killTask } from '../tasks/LocalShellTask/killShellTasks.js'
@@ -15,8 +17,107 @@ import {
   WINDOWS_SHELL_TREE_KILL_TIMEOUT_MS,
   wrapSpawn,
 } from './ShellCommand.js'
-import { _resetTaskOutputDirForTest } from './task/diskOutput.js'
+import { _resetTaskOutputDirForTest, cleanupTaskOutput, initTaskOutput } from './task/diskOutput.js'
 import { TaskOutput } from './task/TaskOutput.js'
+
+describe('shell output file', () => {
+  const taskId = `shell-output-${process.pid}`
+
+  async function start(maxBytes = 256) {
+    await initTaskOutput(taskId)
+    const stdout = new PassThrough()
+    const stderr = new PassThrough()
+    const child = new EventEmitter() as ChildProcess
+    child.stdout = stdout
+    child.stderr = stderr
+    const output = new TaskOutput(taskId, null, true)
+    const cmd = wrapSpawn(child, new AbortController().signal, 5_000, output, false, maxBytes)
+    return { cmd, child, stdout, stderr, output }
+  }
+
+  afterEach(async () => {
+    await cleanupTaskOutput(taskId)
+    _resetTaskOutputDirForTest()
+  })
+
+  test('shares one byte cap across stdout, stderr and backgrounding, without waiting for a poll', async () => {
+    const { cmd, stdout, stderr, output } = await start()
+    try {
+      stdout.write('前'.repeat(50))
+      expect(cmd.background(taskId)).toBe(true)
+      stderr.write('错'.repeat(45))
+      expect(cmd.status).toBe('killed')
+      stdout.write('late'.repeat(1000))
+      const result = await cmd.result
+      expect(result).toMatchObject({ code: 137, interrupted: true, backgroundTaskId: taskId })
+      expect(result.stderr).toContain('output')
+      const bytes = await readFile(output.path)
+      expect(bytes.length).toBeLessThanOrEqual(256)
+      expect(bytes.toString()).toMatch(/^前{50}错+\n\[output truncated:[^\n]+\]\n$/)
+    } finally {
+      await cmd.kill()
+      cmd.cleanup()
+    }
+  })
+
+  test('keeps the foreground exit status and reports truncation without killing the command', async () => {
+    const { cmd, child, stdout, stderr } = await start()
+    try {
+      stdout.end(Buffer.alloc(1024, 65))
+      stderr.end('dropped')
+      expect(cmd.status).toBe('running')
+      child.emit('exit', 0, null)
+      const result = await cmd.result
+      expect(result.code).toBe(0)
+      expect(result.stderr).toContain('truncated')
+      expect(result.stdout).not.toContain('dropped')
+      expect(Buffer.byteLength(result.stdout)).toBe(256)
+    } finally {
+      cmd.cleanup()
+    }
+  })
+
+  test('flushes both streams including data delivered after exit before reading the result', async () => {
+    const { cmd, child, stdout, stderr } = await start()
+    try {
+      stdout.end('普通输出')
+      child.emit('exit', 0, null)
+      setImmediate(() => stderr.end('末尾'))
+      expect(await cmd.result).toMatchObject({ code: 0, stdout: '普通输出末尾', stderr: '' })
+    } finally {
+      cmd.cleanup()
+    }
+  })
+
+  test('settles if a descendant holds the pipes open and stops accepting writes after exit', async () => {
+    const { cmd, child, stdout, stderr, output } = await start()
+    try {
+      cmd.background(taskId)
+      stdout.write('before')
+      child.emit('exit', 0, null)
+      expect((await cmd.result).stdout).toBe('before')
+      expect(stdout.destroyed).toBe(true)
+      expect(stderr.destroyed).toBe(true)
+      expect(await readFile(output.path, 'utf8')).toBe('before')
+    } finally {
+      cmd.cleanup()
+    }
+  }, 2_000)
+
+  test('kill followed immediately by cleanup keeps accepted data and disconnects the writer', async () => {
+    const { cmd, stdout, stderr, output } = await start()
+    cmd.background(taskId)
+    stderr.write('last line')
+    const killed = cmd.kill()
+    stdout.write('too late')
+    cmd.cleanup()
+    await killed
+    expect((await cmd.result).code).toBe(137)
+    expect(stdout.destroyed).toBe(true)
+    expect(stderr.destroyed).toBe(true)
+    expect(await readFile(output.path, 'utf8')).toBe('last line')
+  })
+})
 
 describe('killDetachedProcessGroup', () => {
   const originalKill = process.kill
