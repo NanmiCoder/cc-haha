@@ -488,6 +488,68 @@ describe('AntigravityTurnFileTracker', () => {
     expect(snap).toBeNull()
   })
 
+  test('compares LF and CRLF worktree files under autocrlf without hiding literal CRLF changes', async () => {
+    const sessionId = crypto.randomUUID()
+    const repoDir = join(sandbox, 'eol')
+    await mkdir(repoDir)
+    await git(repoDir, ['init', '-b', 'main'])
+    await git(repoDir, ['config', 'core.autocrlf', 'true'])
+    await writeFile(join(repoDir, '.gitattributes'), 'literal.txt -text\n')
+    const lf = 'first\nsecond\nthird\n'
+    const crlf = lf.replaceAll('\n', '\r\n')
+    await writeFile(join(repoDir, 'lf.txt'), lf)
+    await writeFile(join(repoDir, 'crlf.txt'), crlf)
+    await writeFile(join(repoDir, 'literal.txt'), crlf)
+    await git(repoDir, ['add', '.'])
+    await git(repoDir, ['commit', '-m', 'initial'])
+
+    const tracker = new AntigravityTurnFileTracker(sessionId, repoDir)
+    await tracker.beginTurn(crypto.randomUUID())
+    tracker.recordCompletedToolPath('lf.txt')
+    expect(await tracker.completeTurn()).toMatchObject({ filesChanged: 0, insertions: 0, deletions: 0 })
+
+    await tracker.beginTurn(crypto.randomUUID())
+    await writeFile(join(repoDir, 'lf.txt'), lf.replace('second', 'edited'))
+    await writeFile(join(repoDir, 'crlf.txt'), crlf.replace('second', 'edited'))
+    expect(await tracker.completeTurn()).toMatchObject({ filesChanged: 2, insertions: 2, deletions: 2 })
+
+    await tracker.beginTurn(crypto.randomUUID())
+    await writeFile(join(repoDir, 'literal.txt'), lf)
+    expect(await tracker.completeTurn()).toMatchObject({ filesChanged: 1, insertions: 3, deletions: 3 })
+  })
+
+  test('uses pending tool bytes for ignored files before and after the initial commit', async () => {
+    const sessionId = crypto.randomUUID()
+    const repoDir = join(sandbox, 'ignored')
+    await mkdir(repoDir)
+    await git(repoDir, ['init', '-b', 'main'])
+    await writeFile(join(repoDir, '.gitignore'), '*.log\n')
+    const file = join(repoDir, 'scratch.log')
+    await writeFile(file, 'first\nsecond\n')
+    const tracker = new AntigravityTurnFileTracker(sessionId, repoDir)
+    await tracker.beginTurn(crypto.randomUUID())
+    tracker.recordPendingToolPath(file)
+    await writeFile(file, 'first\nedited\n')
+    tracker.recordCompletedToolPath(file)
+    expect(await tracker.completeTurn()).toMatchObject({ filesChanged: 1, insertions: 1, deletions: 1 })
+
+    await git(repoDir, ['add', '.gitignore'])
+    await git(repoDir, ['commit', '-m', 'ignore logs'])
+    await tracker.beginTurn(crypto.randomUUID())
+    tracker.recordPendingToolPath(file)
+    tracker.recordCompletedToolPath(file)
+    expect(await tracker.completeTurn()).toMatchObject({ filesChanged: 0, insertions: 0, deletions: 0 })
+
+    await tracker.beginTurn(crypto.randomUUID())
+    tracker.recordPendingToolPath(file)
+    await unlink(file)
+    tracker.recordCompletedToolPath(file)
+    tracker.recordPendingToolPath('new.log')
+    await writeFile(join(repoDir, 'new.log'), 'new\n')
+    tracker.recordCompletedToolPath('new.log')
+    expect(await tracker.completeTurn()).toMatchObject({ filesChanged: 2, insertions: 1, deletions: 2 })
+  })
+
   test('respects core.autocrlf=true via git cat-file --filters and skips HEAD symlinks and >4MB blobs (review P1 #3)', async () => {
     const sessionId = crypto.randomUUID()
     const repoDir = join(sandbox, `repo-git-edge-${sessionId}`)

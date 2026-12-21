@@ -35,7 +35,9 @@ test('internal Computer Use notes stay unpublished while their old URLs remain u
     for (const script of ['generate-docs-manifest.mjs', 'image-size.mjs', 'prepare-static-output.mjs']) {
       await fs.copyFile(path.join(siteDir, 'scripts', script), path.join(fixtureSite, 'scripts', script))
     }
-    await fs.copyFile(path.join(siteDir, 'src/content/docs.js'), path.join(fixtureSite, 'src/content/docs.js'))
+    for (const file of ['docs.js', 'docHeading.js']) {
+      await fs.copyFile(path.join(siteDir, 'src/content', file), path.join(fixtureSite, 'src/content', file))
+    }
     const shell = await fs.readFile(path.join(siteDir, 'index.html'), 'utf8')
     await fs.writeFile(path.join(fixtureSite, 'index.html'), shell)
     await fs.writeFile(path.join(fixtureSite, 'dist/index.html'), shell)

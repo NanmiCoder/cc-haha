@@ -14,7 +14,8 @@ import {
   paintCustomThemeOverlay,
   type CustomThemeOverlay,
 } from '@/theme/customThemeRuntime'
-import { THEME_BACKGROUNDS } from '@/theme/systemAppearance'
+import { getSystemAppearance, readStoredTheme, resolveAppliedTheme, THEME_BACKGROUNDS } from '@/theme/systemAppearance'
+import { useServerConnectionStore } from '@/stores/serverConnectionStore'
 import { applyTheme, useUIStore } from '@/stores/uiStore'
 import { useChatStore } from '@/stores/chatStore'
 import { useSideChatStore } from '@/stores/sideChatStore'
@@ -38,6 +39,7 @@ export const THEME_STATE_BROADCAST_CHANNEL = 'cc-haha-theme-state'
 
 type ThemeStateBroadcastMessage = {
   type: 'theme_state_snapshot'
+  serverProfileId: string
   snapshot: ThemeStateSnapshot
 }
 
@@ -65,6 +67,7 @@ function ensureSharedBroadcastChannel(): BroadcastChannel | null {
     channel.onmessage = (event: MessageEvent<unknown>) => {
       const data = event.data as Partial<ThemeStateBroadcastMessage> | null | undefined
       if (!data || typeof data !== 'object' || data.type !== 'theme_state_snapshot') return
+      if (typeof data.serverProfileId !== 'string' || data.serverProfileId !== useServerConnectionStore.getState().activeProfileId) return
       if (!isThemeStateSnapshot(data.snapshot)) return
       useCustomThemeStore.getState().applySnapshot(data.snapshot, { broadcast: false })
     }
@@ -82,6 +85,7 @@ function postThemeStateBroadcast(snapshot: ThemeStateSnapshot): void {
   try {
     const message: ThemeStateBroadcastMessage = {
       type: 'theme_state_snapshot',
+      serverProfileId: useServerConnectionStore.getState().activeProfileId,
       snapshot,
     }
     channel.postMessage(message)
@@ -211,12 +215,26 @@ function resolveEffectiveOverlay(store: {
   }
 }
 
+// A preview changes the rendered polarity in uiStore without persisting it.
+// Resolve the actual preference again before picking an overlay for that ground.
+function preferredTheme(): ThemeMode {
+  const ui = useUIStore.getState()
+  return resolveAppliedTheme({
+    followSystem: ui.followSystemTheme,
+    theme: readStoredTheme(),
+    lightTheme: ui.lightTheme,
+    darkTheme: ui.darkTheme,
+    systemAppearance: getSystemAppearance(),
+  })
+}
+
 function paintEffectiveTheme(store: {
   themes: CustomThemeItem[]
   state: CustomThemeActiveState
   preview: CustomThemeDraft | null
   previewEnabled: boolean
-}): void {
+}, restorePreference = false): void {
+  if (restorePreference) useUIStore.setState({ theme: preferredTheme() })
   const overlay = resolveEffectiveOverlay(store)
   if (overlay) {
     const expectedUiMode: ThemeMode = overlay.baseGround === 'dark' ? 'dark' : 'white'
@@ -233,7 +251,18 @@ function paintEffectiveTheme(store: {
   }
 }
 
+let themeServerGeneration = 0
 let creatingSessionPromise: Promise<string> | null = null
+
+function releaseLocalDiySession(sessionId: string) {
+  useChatStore.getState().disconnectSession(sessionId)
+  useSessionRuntimeStore.getState().clearSelection(sessionId)
+  unregisterSideChatSession(sessionId)
+  useSideChatStore.setState((state) => {
+    const { [sessionId]: _removed, ...entries } = state.entries
+    return { entries }
+  })
+}
 
 function resolveThemeDiyRuntimeSelection() {
   const settings = useSettingsStore.getState()
@@ -317,6 +346,7 @@ async function ensureDiySessionInternal(
   }
   if (creatingSessionPromise) return creatingSessionPromise
 
+  const generation = themeServerGeneration
   set({ diySessionLoading: true, diySessionError: null })
   creatingSessionPromise = (async () => {
     const selection = preferredSelection ?? resolveThemeDiyRuntimeSelection()
@@ -332,6 +362,7 @@ async function ensureDiySessionInternal(
       ...(selection.effortLevel ? { effortLevel: selection.effortLevel } : {}),
     })
 
+    if (generation !== themeServerGeneration) throw new DOMException('Server switched', 'AbortError')
     registerSideChatSession(created.sessionId, THEME_DIY_PARENT_SENTINEL, created.workDir)
     useSessionRuntimeStore.getState().setSelection(created.sessionId, { ...selection })
     useSideChatStore.setState((state) => ({
@@ -356,11 +387,11 @@ async function ensureDiySessionInternal(
   })()
     .catch((err) => {
       const message = err instanceof Error ? err.message : String(err)
-      set({ diySessionLoading: false, diySessionError: message })
+      if (generation === themeServerGeneration) set({ diySessionLoading: false, diySessionError: message })
       throw err
     })
     .finally(() => {
-      creatingSessionPromise = null
+      if (generation === themeServerGeneration) creatingSessionPromise = null
     })
 
   return creatingSessionPromise
@@ -384,22 +415,24 @@ export const useCustomThemeStore = create<CustomThemeStore>((set, get) => ({
 
   loadThemes: async () => {
     if (get().loading) return
+    const generation = themeServerGeneration
     set({ loading: true })
     try {
       const snapshot = await themesApi.getAll()
+      if (generation !== themeServerGeneration) return
       get().applySnapshot(snapshot)
-      set({
-        loaded: true,
-        loading: false,
-        ...(Array.isArray(snapshot.uploadedAssets) ? { uploadedAssets: snapshot.uploadedAssets } : {}),
-      })
+      if (Array.isArray(snapshot.uploadedAssets)) set({ uploadedAssets: snapshot.uploadedAssets })
     } catch {
-      set({ loading: false })
+      // Keep the last good snapshot on transient failures.
+    } finally {
+      if (generation === themeServerGeneration) set({ loading: false })
     }
   },
 
   uploadThemeAsset: async (file) => {
+    const generation = themeServerGeneration
     const { asset } = await themesApi.uploadAsset(file)
+    if (generation !== themeServerGeneration) throw new DOMException('Server switched', 'AbortError')
     set((s) => ({
       uploadedAssets: [asset, ...s.uploadedAssets.filter((item) => item.id !== asset.id)],
     }))
@@ -427,12 +460,7 @@ export const useCustomThemeStore = create<CustomThemeStore>((set, get) => ({
       loaded: true,
       overlayRevision: prev.overlayRevision + 1,
     })
-    paintEffectiveTheme({
-      themes: snapshot.themes,
-      state: snapshot.state,
-      preview: snapshot.preview,
-      previewEnabled: nextPreviewEnabled,
-    })
+    paintEffectiveTheme(get(), Boolean(prev.preview && prev.previewEnabled && !snapshot.preview))
     if (options?.broadcast !== false) {
       postThemeStateBroadcast(snapshot)
     }
@@ -446,13 +474,14 @@ export const useCustomThemeStore = create<CustomThemeStore>((set, get) => ({
   },
 
   setPreviewEnabled: (enabled) => {
+    const wasPreviewing = Boolean(get().preview && get().previewEnabled)
     set({ previewEnabled: enabled })
-    const current = get()
-    paintEffectiveTheme({ ...current, previewEnabled: enabled })
+    paintEffectiveTheme(get(), wasPreviewing && !enabled)
     set((s) => ({ overlayRevision: s.overlayRevision + 1 }))
   },
 
   openStudio: async (options) => {
+    const generation = themeServerGeneration
     const inStandaloneWindow = typeof window !== 'undefined' &&
       new URLSearchParams(window.location.search).get('themeDiyWindow') === '1'
     const isMobileH5 = !isDesktopRuntime() && (
@@ -489,7 +518,7 @@ export const useCustomThemeStore = create<CustomThemeStore>((set, get) => ({
             windowBackground: editTheme.windowBackground,
             ...(editTheme.visuals ? { visuals: editTheme.visuals } : {}),
           })
-          get().applySnapshot(snapshot)
+          if (generation === themeServerGeneration) get().applySnapshot(snapshot)
         } catch {
           // Continue opening studio even if loading edit preview failed
         }
@@ -513,7 +542,7 @@ export const useCustomThemeStore = create<CustomThemeStore>((set, get) => ({
       try {
         await openWindowPromise
         await previewPromise
-        if (get().studioOpen) {
+        if (generation === themeServerGeneration && get().studioOpen) {
           get().closeStudio()
         }
         return
@@ -525,10 +554,11 @@ export const useCustomThemeStore = create<CustomThemeStore>((set, get) => ({
       await seedEditPreview()
     }
 
+    if (generation !== themeServerGeneration) return
     set({ studioOpen: true })
     try {
       const sessionId = await ensureDiySessionInternal(get, set)
-      if (options?.initialPrompt?.trim()) {
+      if (generation === themeServerGeneration && options?.initialPrompt?.trim()) {
         useChatStore.getState().queueComposerPrefill(sessionId, {
           text: options.initialPrompt.trim(),
           mode: 'replace',
@@ -543,14 +573,8 @@ export const useCustomThemeStore = create<CustomThemeStore>((set, get) => ({
     const oldId = get().diySessionId
     if (!oldId) return
     set({ diySessionId: null })
+    releaseLocalDiySession(oldId)
     await themesApi.closeDiySession(oldId).catch(() => undefined)
-    useChatStore.getState().disconnectSession(oldId)
-    useSessionRuntimeStore.getState().clearSelection(oldId)
-    unregisterSideChatSession(oldId)
-    useSideChatStore.setState((state) => {
-      const { [oldId]: _removed, ...entries } = state.entries
-      return { entries }
-    })
   },
 
   closeStudio: () => {
@@ -566,6 +590,7 @@ export const useCustomThemeStore = create<CustomThemeStore>((set, get) => ({
   },
 
   resetDiySession: async () => {
+    const generation = themeServerGeneration
     const currentId = get().diySessionId
     const preserved = currentId ? useSessionRuntimeStore.getState().selections[currentId] : undefined
     const preservedPermissionMode = currentId
@@ -573,6 +598,7 @@ export const useCustomThemeStore = create<CustomThemeStore>((set, get) => ({
           useSideChatStore.getState().entries[currentId]?.permissionMode)
       : undefined
     await get().disposeDiySession()
+    if (generation !== themeServerGeneration) return
     await ensureDiySessionInternal(
       get,
       set,
@@ -588,17 +614,20 @@ export const useCustomThemeStore = create<CustomThemeStore>((set, get) => ({
   },
 
   undoPreview: async () => {
+    const generation = themeServerGeneration
     const { snapshot } = await themesApi.undoPreview()
-    get().applySnapshot(snapshot)
+    if (generation === themeServerGeneration) get().applySnapshot(snapshot)
   },
 
   commitPreview: async (name, description) => {
+    const generation = themeServerGeneration
     const { theme, snapshot } = await themesApi.commitPreview({ name, description, activate: true })
+    if (generation !== themeServerGeneration) return null
     const ui = useUIStore.getState()
     const savedMode: ThemeMode = theme.baseGround === 'dark' ? 'dark' : 'white'
     // If following OS polarity and user explicitly saved a theme of the opposite ground,
     // switch off follow-system so the newly saved theme stays visible on screen.
-    if (ui.followSystemTheme && ui.theme !== savedMode) {
+    if (ui.followSystemTheme && preferredTheme() !== savedMode) {
       ui.setFollowSystemTheme(false)
       ui.setTheme(savedMode)
     }
@@ -607,11 +636,13 @@ export const useCustomThemeStore = create<CustomThemeStore>((set, get) => ({
   },
 
   clearPreview: async () => {
+    const generation = themeServerGeneration
     const { snapshot } = await themesApi.clearPreview()
-    get().applySnapshot(snapshot)
+    if (generation === themeServerGeneration) get().applySnapshot(snapshot)
   },
 
   selectCustomTheme: async (themeId, scope) => {
+    const generation = themeServerGeneration
     const theme = get().themes.find((item) => item.id === themeId)
     if (!theme) return
     const baseMode: ThemeMode = theme.baseGround === 'dark' ? 'dark' : 'white'
@@ -626,10 +657,11 @@ export const useCustomThemeStore = create<CustomThemeStore>((set, get) => ({
       scope: effectiveScope,
       clearPreview: true,
     })
-    get().applySnapshot(snapshot)
+    if (generation === themeServerGeneration) get().applySnapshot(snapshot)
   },
 
   selectBuiltinTheme: async (mode) => {
+    const generation = themeServerGeneration
     const ui = useUIStore.getState()
     const scope = ui.followSystemTheme ? (isDarkTheme(mode) ? 'dark' : 'light') : 'active'
     // Synchronously clear any active custom stylesheet before repainting built-in theme
@@ -641,18 +673,21 @@ export const useCustomThemeStore = create<CustomThemeStore>((set, get) => ({
         scope,
         clearPreview: true,
       })
-      get().applySnapshot(snapshot)
+      if (generation === themeServerGeneration) get().applySnapshot(snapshot)
     } catch {
+      if (generation !== themeServerGeneration) return
       applyTheme(mode, ui.followSystemTheme, ui.lightTheme, ui.darkTheme)
     }
   },
 
   deleteCustomTheme: async (themeId) => {
+    const generation = themeServerGeneration
     const { snapshot } = await themesApi.deleteTheme(themeId)
-    get().applySnapshot(snapshot)
+    if (generation === themeServerGeneration) get().applySnapshot(snapshot)
   },
 
   importThemeJson: async (rawJson) => {
+    const generation = themeServerGeneration
     const parsed = JSON.parse(rawJson) as Record<string, unknown>
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       throw new Error('Invalid theme JSON format')
@@ -693,11 +728,13 @@ export const useCustomThemeStore = create<CustomThemeStore>((set, get) => ({
       ...(visuals ? { visuals } : {}),
       activate: true,
     })
+    if (generation !== themeServerGeneration) throw new DOMException('Server switched', 'AbortError')
     get().applySnapshot(snapshot)
     return theme
   },
 
   previewBuiltinSkin: async (skinId, locale) => {
+    const generation = themeServerGeneration
     const preset = getBuiltinThemeSkin(skinId)
     if (!preset) return
     const useEnglish = locale === 'en'
@@ -710,11 +747,13 @@ export const useCustomThemeStore = create<CustomThemeStore>((set, get) => ({
       windowBackground: preset.windowBackground,
       visuals: preset.visuals,
     })
+    if (generation !== themeServerGeneration) return
     set({ previewEnabled: true })
     get().applySnapshot(snapshot)
   },
 
   applyBuiltinSkin: async (skinId, scope = 'active', locale) => {
+    const generation = themeServerGeneration
     const preset = getBuiltinThemeSkin(skinId)
     if (!preset) return
     const existing = get().themes.find((item) => item.id === preset.id)
@@ -733,6 +772,7 @@ export const useCustomThemeStore = create<CustomThemeStore>((set, get) => ({
       visuals: preset.visuals,
       activate: scope === 'active',
     })
+    if (generation !== themeServerGeneration) return
     get().applySnapshot(snapshot)
     if (scope !== 'active') {
       await get().selectCustomTheme(theme.id, scope)
@@ -747,7 +787,9 @@ export const useCustomThemeStore = create<CustomThemeStore>((set, get) => ({
   },
 
   importThemePack: async (file, options) => {
+    const generation = themeServerGeneration
     const { theme, snapshot } = await themesApi.importSkinPack(file, options)
+    if (generation !== themeServerGeneration) throw new DOMException('Server switched', 'AbortError')
     const ui = useUIStore.getState()
     const importedMode: ThemeMode = theme.baseGround === 'dark' ? 'dark' : 'white'
     if (options?.activate !== false && ui.followSystemTheme && ui.theme !== importedMode) {
@@ -758,3 +800,17 @@ export const useCustomThemeStore = create<CustomThemeStore>((set, get) => ({
     return theme
   },
 }))
+
+// Revisions are local to one server. Invalidate requests immediately on profile
+// changes, including a switch back to the same profile before a response arrives.
+useServerConnectionStore.subscribe((current, previous) => {
+  if (current.activeProfileId === previous.activeProfileId && current.switchGeneration === previous.switchGeneration) return
+  themeServerGeneration += 1
+  creatingSessionPromise = null
+  // The API already targets the new server. Only release the old local resources.
+  const { diySessionId, overlayRevision } = useCustomThemeStore.getState()
+  if (diySessionId) releaseLocalDiySession(diySessionId)
+  const initial = useCustomThemeStore.getInitialState()
+  useCustomThemeStore.setState({ ...initial, overlayRevision: overlayRevision + 1 })
+  paintEffectiveTheme(initial, true)
+})

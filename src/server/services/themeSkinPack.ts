@@ -25,7 +25,6 @@ import {
 import {
   CUSTOM_THEME_SCHEMA_VERSION,
   compileCustomTheme,
-  normalizeThemeId,
   validateThemeInput,
   type ContrastAuditReport,
   type CustomThemeDefinition,
@@ -389,9 +388,6 @@ function extractCoreThemeFields(parsed: Record<string, unknown>, nameOverride?: 
   return {
     id: trimmedIdOverride || (renamedByUser ? undefined : manifestId),
     idOverride: trimmedIdOverride,
-    manifestId,
-    manifestName,
-    nameOverride: trimmedNameOverride,
     name,
     description: typeof parsed.description === 'string' ? parsed.description.trim() : undefined,
     baseGround: parsed.baseGround as ThemeBaseGround,
@@ -402,32 +398,6 @@ function extractCoreThemeFields(parsed: Record<string, unknown>, nameOverride?: 
       ? parsed.visuals as Record<string, unknown>
       : undefined,
   }
-}
-
-async function resolveUniqueImportThemeId(
-  core: ReturnType<typeof extractCoreThemeFields>,
-  service: ThemeService,
-): Promise<string> {
-  if (core.idOverride) {
-    return normalizeThemeId(core.idOverride)
-  }
-  const renamedByUser = Boolean(core.nameOverride && core.nameOverride !== core.manifestName)
-  const baseCandidate = normalizeThemeId(
-    renamedByUser ? core.name : (core.manifestId || core.name),
-  )
-  const existingIds = new Set((await service.listThemes()).map((item) => item.id))
-  if (!existingIds.has(baseCandidate)) {
-    return baseCandidate
-  }
-  for (let suffix = 2; suffix < 1000; suffix += 1) {
-    const suffixText = `-${suffix}`
-    const maxPrefix = Math.max(1, 48 - suffixText.length)
-    const candidate = `${baseCandidate.slice(0, maxPrefix).replace(/-+$/g, '')}${suffixText}`
-    if (!existingIds.has(candidate)) {
-      return candidate
-    }
-  }
-  return normalizeThemeId(`${baseCandidate.slice(0, 38)}-${Date.now().toString(36)}`)
 }
 
 async function resolveBundledVisualAssets(
@@ -625,10 +595,8 @@ export async function importSkinPack(
     service,
   )
 
-  const targetId = await resolveUniqueImportThemeId(core, service)
-
   const validation = validateThemeInput({
-    id: targetId,
+    id: core.id,
     name: core.name,
     description: core.description,
     baseGround: core.baseGround,
@@ -676,7 +644,7 @@ export async function importSkinPack(
 
     const { theme, snapshot } = await service.saveTheme(
       {
-        id: targetId,
+        id: core.idOverride,
         name: core.name,
         description: core.description,
         baseGround: core.baseGround,
@@ -685,7 +653,7 @@ export async function importSkinPack(
         windowBackground: core.windowBackground,
         visuals: finalVisuals,
       },
-      { activate: options?.activate !== false },
+      { activate: options?.activate !== false, preferredId: core.id },
     )
 
     return {
