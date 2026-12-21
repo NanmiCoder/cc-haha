@@ -8,6 +8,7 @@ if (typeof (vi as HoistedVi).hoisted !== 'function') {
 const mocks = vi.hoisted(() => ({
   getWorkspaceFile: vi.fn(),
   getWorkspaceTree: vi.fn(),
+  getWorkspaceMeta: vi.fn(),
   getWorkspaceStatus: vi.fn(),
 }))
 
@@ -15,11 +16,18 @@ vi.mock('../api/sessions', () => ({
   sessionsApi: {
     getWorkspaceFile: mocks.getWorkspaceFile,
     getWorkspaceTree: mocks.getWorkspaceTree,
+    getWorkspaceMeta: mocks.getWorkspaceMeta,
     getWorkspaceStatus: mocks.getWorkspaceStatus,
   },
 }))
 
-import { useWorkspaceContentStore } from './workspaceContentStore'
+import {
+  documentBlobKey,
+  fetchDocumentBlob,
+  peekDocumentBlob,
+  resetDocumentBlobCacheForTests,
+} from '../lib/workspace/documentBlobCache'
+import { useWorkspaceContentStore, workspaceFileKey } from './workspaceContentStore'
 
 function deferred<T>() {
   let resolve!: (value: T) => void
@@ -48,10 +56,25 @@ beforeEach(() => {
   })
   mocks.getWorkspaceFile.mockReset()
   mocks.getWorkspaceTree.mockReset()
+  mocks.getWorkspaceMeta.mockReset()
   mocks.getWorkspaceStatus.mockReset()
 })
 
 describe('file content', () => {
+  it('shares an in-flight file read with ordinary callers', async () => {
+    const pending = deferred<unknown>()
+    mocks.getWorkspaceFile.mockReturnValue(pending.promise)
+    const first = store().loadFile(SESSION, 'a.ts')
+    let joined = false
+    const second = store().loadFile(SESSION, 'a.ts').then(() => { joined = true })
+    await Promise.resolve()
+    expect(joined).toBe(false)
+    expect(mocks.getWorkspaceFile).toHaveBeenCalledTimes(1)
+    pending.resolve({ state: 'ok', path: 'a.ts', content: 'first response' })
+    await Promise.all([first, second])
+    expect(store().getFile(SESSION, 'a.ts')?.content).toBe('first response')
+  })
+
   it('reads a file once and serves the cache afterwards', async () => {
     mocks.getWorkspaceFile.mockResolvedValue({ state: 'ok', path: 'a.ts', content: 'x', language: 'ts', size: 1 })
 
@@ -111,6 +134,32 @@ describe('file content', () => {
 })
 
 describe('tree', () => {
+  it('shares an in-flight tree read with ordinary callers', async () => {
+    const pending = deferred<unknown>()
+    mocks.getWorkspaceTree.mockReturnValue(pending.promise)
+    const first = store().loadTree(SESSION, 'src')
+    let joined = false
+    const second = store().loadTree(SESSION, 'src').then(() => { joined = true })
+    await Promise.resolve()
+    expect(joined).toBe(false)
+    expect(mocks.getWorkspaceTree).toHaveBeenCalledTimes(1)
+    pending.resolve({ state: 'ok', path: 'src', entries: [] })
+    await Promise.all([first, second])
+    expect(store().getTree(SESSION, 'src')?.state).toBe('ok')
+  })
+
+  it.each(['rejection', 'error response'])('retries a %s when a directory is collapsed and reopened', async (failure) => {
+    if (failure === 'rejection') mocks.getWorkspaceTree.mockRejectedValueOnce(new Error('offline'))
+    else mocks.getWorkspaceTree.mockResolvedValueOnce({ state: 'error', path: 'src', entries: [], error: 'offline' })
+    mocks.getWorkspaceTree.mockResolvedValueOnce({ state: 'ok', path: 'src', entries: [] })
+    await store().toggleDirectory(SESSION, 'src')
+    expect(store().getTree(SESSION, 'src')?.state).toBe('error')
+    await store().toggleDirectory(SESSION, 'src')
+    await store().toggleDirectory(SESSION, 'src')
+    expect(mocks.getWorkspaceTree).toHaveBeenCalledTimes(2)
+    expect(store().getTree(SESSION, 'src')?.state).toBe('ok')
+  })
+
   it('expands a directory and loads it once', async () => {
     mocks.getWorkspaceTree.mockResolvedValue({ state: 'ok', path: 'src', entries: [] })
 
@@ -134,6 +183,40 @@ describe('tree', () => {
 })
 
 describe('invalidation', () => {
+  it('notifies searches for an accepted watch refresh with no cached tree and keeps revisions task scoped', async () => {
+    const signal = new AbortController().signal
+    await store().refreshWatchedPaths(SESSION, ['src/new.ts'], ['src'], signal)
+    expect(store().watchRevisionBySession[SESSION]).toBe(1)
+    expect(store().treeByKey).toEqual({})
+    await store().refreshWatchedPaths('session-b', ['other.ts'], [''], signal)
+    expect(store().watchRevisionBySession[SESSION]).toBe(1)
+    expect(store().watchRevisionBySession['session-b']).toBe(1)
+    store().clearSession(SESSION)
+    expect(store().watchRevisionBySession[SESSION]).toBeUndefined()
+    expect(store().watchRevisionBySession['session-b']).toBe(1)
+  })
+
+  it('does not increment aborted watch revisions or recreate them after an in-flight task release', async () => {
+    const abort = new AbortController()
+    abort.abort()
+    await store().refreshWatchedPaths(SESSION, ['src/a.ts'], ['src'], abort.signal)
+    expect(store().watchRevisionBySession[SESSION]).toBeUndefined()
+    mocks.getWorkspaceFile.mockResolvedValueOnce({ state: 'ok', path: 'src/a.ts', content: 'before', language: 'ts', size: 6 })
+    await store().loadFile(SESSION, 'src/a.ts')
+    const pending = deferred<unknown>()
+    mocks.getWorkspaceFile.mockReturnValueOnce(pending.promise)
+    const active = new AbortController()
+    const refresh = store().refreshWatchedPaths(SESSION, ['src/a.ts'], ['src'], active.signal)
+    expect(store().watchRevisionBySession[SESSION]).toBe(1)
+    active.abort()
+    store().clearSession(SESSION)
+    pending.resolve({ state: 'ok', path: 'src/a.ts', content: 'late', language: 'ts', size: 4 })
+    await refresh
+    await store().refreshWatchedPaths(SESSION, ['src/a.ts'], ['src'], active.signal)
+    expect(store().watchRevisionBySession[SESSION]).toBeUndefined()
+    expect(store().getFile(SESSION, 'src/a.ts')).toBeUndefined()
+  })
+
   it.each([
     { name: 'coarse-only', paths: [], directories: ['src'] },
     { name: 'mixed', paths: ['other/b.ts'], directories: ['src', 'other'] },
@@ -280,6 +363,46 @@ describe('invalidation', () => {
 })
 
 describe('session lifetime', () => {
+  it.each(['file', 'tree'] as const)('does not let an old %s request replace or release a reopened session request', async (kind) => {
+    const firstResult = deferred<unknown>()
+    const nextResult = deferred<unknown>()
+    const api = kind === 'file' ? mocks.getWorkspaceFile : mocks.getWorkspaceTree
+    const load = () => kind === 'file'
+      ? store().loadFile(SESSION, 'src')
+      : store().loadTree(SESSION, 'src')
+    api.mockReturnValueOnce(firstResult.promise).mockReturnValueOnce(nextResult.promise)
+    const first = load()
+    store().clearSession(SESSION)
+    const second = load()
+    firstResult.resolve({ state: 'ok', path: 'src', content: 'stale', entries: [] })
+    await first
+    expect(kind === 'file' ? store().getFile(SESSION, 'src')?.content : store().getTree(SESSION, 'src')).toBeUndefined()
+    const joined = load()
+    expect(api).toHaveBeenCalledTimes(2)
+    nextResult.resolve({ state: 'ok', path: 'src', content: 'fresh', entries: [] })
+    await Promise.all([second, joined])
+    expect(kind === 'file' ? store().getFile(SESSION, 'src')?.state : store().getTree(SESSION, 'src')?.state).toBe('ok')
+  })
+
+  it.each(['file', 'tree'] as const)('restarts a cancelled %s load without joining the abandoned request', async (kind) => {
+    const abandoned = deferred<unknown>()
+    const api = kind === 'file' ? mocks.getWorkspaceFile : mocks.getWorkspaceTree
+    const load = (signal?: AbortSignal) => kind === 'file'
+      ? store().loadFile(SESSION, 'src', { signal })
+      : store().loadTree(SESSION, 'src', { signal })
+    api.mockReturnValueOnce(abandoned.promise).mockResolvedValueOnce({ state: 'ok', path: 'src', content: 'fresh', entries: [] })
+    const abort = new AbortController()
+    const first = load(abort.signal)
+    abort.abort()
+    await load()
+    abandoned.resolve({ state: 'ok', path: 'src', content: 'stale', entries: [] })
+    await first
+    expect(api).toHaveBeenCalledTimes(2)
+    expect(kind === 'file' ? store().getFile(SESSION, 'src')?.state : store().getTree(SESSION, 'src')?.state).toBe('ok')
+    if (kind === 'file') expect(store().getFile(SESSION, 'src')?.content).toBe('fresh')
+    else expect(store().isTreeLoading(SESSION, 'src')).toBe(false)
+  })
+
   it('drops only the closed session', async () => {
     mocks.getWorkspaceFile.mockResolvedValue({ state: 'ok', path: 'a.ts', content: 'x', language: 'ts', size: 1 })
     await store().loadFile(SESSION, 'a.ts')
@@ -291,28 +414,41 @@ describe('session lifetime', () => {
     expect(store().getFile('session-b', 'a.ts')).toMatchObject({ state: 'ok' })
   })
 
-  it('probes the Git status once so the launcher can explain itself', async () => {
-    mocks.getWorkspaceStatus.mockResolvedValue({
+  it('probes lightweight workspace metadata once so the launcher can explain itself without calling heavy getWorkspaceStatus', async () => {
+    mocks.getWorkspaceMeta.mockResolvedValue({
       state: 'ok', workDir: '/repo', repoName: null, branch: null, isGitRepo: false, changedFiles: [],
     })
 
     await store().loadStatus(SESSION)
     await store().loadStatus(SESSION)
 
-    expect(mocks.getWorkspaceStatus).toHaveBeenCalledTimes(1)
+    expect(mocks.getWorkspaceMeta).toHaveBeenCalledTimes(1)
+    expect(mocks.getWorkspaceStatus).not.toHaveBeenCalled()
     expect(useWorkspaceContentStore.getState().statusBySession[SESSION]).toMatchObject({ isGitRepo: false })
   })
 
   it('leaves the launcher alone when the status probe fails', async () => {
-    mocks.getWorkspaceStatus.mockRejectedValue(new Error('offline'))
+    mocks.getWorkspaceMeta.mockRejectedValue(new Error('offline'))
     await store().loadStatus(SESSION)
     expect(useWorkspaceContentStore.getState().statusBySession[SESSION]).toBeUndefined()
   })
 })
 
 describe('status probe', () => {
+  it('does not share a status probe with a file named status', async () => {
+    const pending = deferred<unknown>()
+    mocks.getWorkspaceMeta.mockReturnValueOnce(pending.promise)
+    mocks.getWorkspaceFile.mockResolvedValueOnce({ state: 'ok', path: 'status', content: 'file' })
+    const probe = store().loadStatus(SESSION)
+    await store().loadFile(SESSION, 'status')
+    expect(store().getFile(SESSION, 'status')?.content).toBe('file')
+    pending.resolve({ state: 'ok', workDir: '/repo', changedFiles: [] })
+    await probe
+    expect(store().statusBySession[SESSION]?.state).toBe('ok')
+  })
+
   it('does not re-request after a failure on every remount', async () => {
-    mocks.getWorkspaceStatus.mockRejectedValue(new Error('offline'))
+    mocks.getWorkspaceMeta.mockRejectedValue(new Error('offline'))
 
     await store().loadStatus(SESSION)
     await store().loadStatus(SESSION)
@@ -320,21 +456,177 @@ describe('status probe', () => {
 
     // A failed probe caches nothing, so guarding only the *result* would fire a
     // fresh request every time the file tab mounted.
-    expect(mocks.getWorkspaceStatus).toHaveBeenCalledTimes(1)
+    expect(mocks.getWorkspaceMeta).toHaveBeenCalledTimes(1)
   })
 
   it('retries when the caller explicitly forces it', async () => {
-    mocks.getWorkspaceStatus.mockRejectedValue(new Error('offline'))
+    mocks.getWorkspaceMeta.mockRejectedValue(new Error('offline'))
     await store().loadStatus(SESSION)
     await store().loadStatus(SESSION, { force: true })
-    expect(mocks.getWorkspaceStatus).toHaveBeenCalledTimes(2)
+    expect(mocks.getWorkspaceMeta).toHaveBeenCalledTimes(2)
   })
 
   it('probes again for a session that was closed and reopened', async () => {
-    mocks.getWorkspaceStatus.mockRejectedValue(new Error('offline'))
+    mocks.getWorkspaceMeta.mockRejectedValue(new Error('offline'))
     await store().loadStatus(SESSION)
     store().clearSession(SESSION)
     await store().loadStatus(SESSION)
-    expect(mocks.getWorkspaceStatus).toHaveBeenCalledTimes(2)
+    expect(mocks.getWorkspaceMeta).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not force-refetch git status or metadata during watch refreshes', async () => {
+    mocks.getWorkspaceMeta.mockResolvedValue({
+      state: 'ok', workDir: '/repo', repoName: 'repo', branch: 'main', isGitRepo: true, changedFiles: [],
+    })
+    await store().loadStatus(SESSION)
+    mocks.getWorkspaceMeta.mockClear()
+
+    await store().refreshWatchedPaths(SESSION, ['src/a.ts'], ['src'], new AbortController().signal)
+
+    expect(mocks.getWorkspaceStatus).not.toHaveBeenCalled()
+    expect(mocks.getWorkspaceMeta).not.toHaveBeenCalled()
+  })
+})
+
+describe('document previews', () => {
+  it('carries a document type and its version, and no payload, into the entry', async () => {
+    mocks.getWorkspaceFile.mockResolvedValue({
+      state: 'ok',
+      path: 'out/thesis.pdf',
+      previewType: 'pdf',
+      mimeType: 'application/pdf',
+      language: 'pdf',
+      size: 5,
+      version: '1759140000000-5',
+    })
+
+    await store().loadFile(SESSION, 'out/thesis.pdf')
+
+    expect(store().getFile(SESSION, 'out/thesis.pdf')).toMatchObject({
+      state: 'ok',
+      previewType: 'pdf',
+      version: '1759140000000-5',
+      mimeType: 'application/pdf',
+    })
+    expect(store().getFile(SESSION, 'out/thesis.pdf')?.content).toBeUndefined()
+  })
+
+  it('picks up a new version on a forced reload, which is what tells a viewer to fetch again', async () => {
+    mocks.getWorkspaceFile.mockResolvedValueOnce({ state: 'ok', path: 'a.docx', previewType: 'docx', language: 'docx', size: 5, version: 'v1' })
+    mocks.getWorkspaceFile.mockResolvedValueOnce({ state: 'ok', path: 'a.docx', previewType: 'docx', language: 'docx', size: 7, version: 'v2' })
+
+    await store().loadFile(SESSION, 'a.docx')
+    await store().loadFile(SESSION, 'a.docx', { force: true })
+
+    expect(store().getFile(SESSION, 'a.docx')?.version).toBe('v2')
+  })
+
+  it('reports too_large for a document with its metadata intact, so the panel can still offer the file', async () => {
+    mocks.getWorkspaceFile.mockResolvedValue({ state: 'too_large', path: 'big.xlsx', previewType: 'xlsx', language: 'xlsx', size: 99, version: 'v' })
+
+    await store().loadFile(SESSION, 'big.xlsx')
+
+    expect(store().getFile(SESSION, 'big.xlsx')).toMatchObject({ state: 'too_large', previewType: 'xlsx', size: 99 })
+  })
+})
+
+describe('file view state', () => {
+  it('keeps the zoom when only the scroll position is written', () => {
+    store().setFileZoom(SESSION, 'a.pdf', 1.5)
+
+    store().setFileView(SESSION, 'a.pdf', { scrollTop: 120, scrollLeft: 4 })
+
+    // The scroll handlers write only the scroll fields: replacing would silently
+    // reset a zoom the reader chose.
+    expect(store().fileViewByKey[workspaceFileKey(SESSION, 'a.pdf')]).toEqual({ scrollTop: 120, scrollLeft: 4, zoom: 1.5 })
+  })
+
+  it('keeps the scroll position when the zoom changes', () => {
+    store().setFileView(SESSION, 'a.pdf', { scrollTop: 120, scrollLeft: 4, revealNonce: 3 })
+
+    store().setFileZoom(SESSION, 'a.pdf', 2)
+
+    expect(store().fileViewByKey[workspaceFileKey(SESSION, 'a.pdf')]).toEqual({
+      scrollTop: 120,
+      scrollLeft: 4,
+      revealNonce: 3,
+      zoom: 2,
+    })
+  })
+
+  it('starts a view at the origin when the first thing recorded is a zoom', () => {
+    store().setFileZoom(SESSION, 'a.pdf', 0.5)
+
+    expect(store().fileViewByKey[workspaceFileKey(SESSION, 'a.pdf')]).toEqual({ scrollTop: 0, scrollLeft: 0, zoom: 0.5 })
+  })
+
+  it('does not create an entry just to record the default zoom', () => {
+    store().setFileZoom(SESSION, 'a.pdf', undefined)
+
+    expect(store().fileViewByKey[workspaceFileKey(SESSION, 'a.pdf')]).toBeUndefined()
+  })
+
+  it('clears a stored zoom without disturbing the scroll position', () => {
+    store().setFileView(SESSION, 'a.pdf', { scrollTop: 9, scrollLeft: 1 })
+    store().setFileZoom(SESSION, 'a.pdf', 3)
+
+    store().setFileZoom(SESSION, 'a.pdf', undefined)
+
+    expect(store().fileViewByKey[workspaceFileKey(SESSION, 'a.pdf')]).toEqual({ scrollTop: 9, scrollLeft: 1, zoom: undefined })
+  })
+
+  it('remembers the worksheet a workbook was left on, beside its scroll position and zoom', () => {
+    store().setFileView(SESSION, 'a.xlsx', { scrollTop: 30, scrollLeft: 2 })
+    store().setFileZoom(SESSION, 'a.xlsx', 1.25)
+
+    store().setFileSheet(SESSION, 'a.xlsx', '结果')
+
+    expect(store().fileViewByKey[workspaceFileKey(SESSION, 'a.xlsx')]).toEqual({ scrollTop: 30, scrollLeft: 2, zoom: 1.25, sheet: '结果' })
+  })
+
+  it('starts a view at the origin when the first thing recorded is a worksheet', () => {
+    store().setFileSheet(SESSION, 'a.xlsx', 'Second')
+
+    expect(store().fileViewByKey[workspaceFileKey(SESSION, 'a.xlsx')]).toEqual({ scrollTop: 0, scrollLeft: 0, sheet: 'Second' })
+  })
+
+  it('keeps the worksheet when only the scroll position is written', () => {
+    store().setFileSheet(SESSION, 'a.xlsx', 'Second')
+
+    store().setFileView(SESSION, 'a.xlsx', { scrollTop: 77, scrollLeft: 0 })
+
+    expect(store().fileViewByKey[workspaceFileKey(SESSION, 'a.xlsx')]?.sheet).toBe('Second')
+  })
+
+  it('gives a file and its view the same key however they are read', () => {
+    expect(workspaceFileKey('s', 'a/b.pdf')).toBe('s::a/b.pdf')
+  })
+})
+
+describe('held document bytes', () => {
+  const held = (session: string, path: string) =>
+    peekDocumentBlob(documentBlobKey(session, path, 'v1'))
+
+  beforeEach(async () => {
+    resetDocumentBlobCacheForTests()
+    for (const [session, path] of [[SESSION, 'a.pdf'], [SESSION, 'b.pdf'], ['session-b', 'a.pdf']] as const) {
+      await fetchDocumentBlob(session, path, 'v1', async () => new Blob(['x']))
+    }
+  })
+
+  it('lets go of a file the workspace forgets', () => {
+    store().forgetFile(SESSION, 'a.pdf')
+
+    expect(held(SESSION, 'a.pdf')).toBeUndefined()
+    expect(held(SESSION, 'b.pdf')).toBeDefined()
+    expect(held('session-b', 'a.pdf')).toBeDefined()
+  })
+
+  it('lets go of everything a closed session held, and nothing another session held', () => {
+    store().clearSession(SESSION)
+
+    expect(held(SESSION, 'a.pdf')).toBeUndefined()
+    expect(held(SESSION, 'b.pdf')).toBeUndefined()
+    expect(held('session-b', 'a.pdf')).toBeDefined()
   })
 })

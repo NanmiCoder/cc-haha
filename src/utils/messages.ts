@@ -37,7 +37,9 @@ import {
 import { OUTPUT_STYLE_CONFIG } from '../constants/outputStyles.js'
 import {
   type BusinessErrorCode,
+  BUSINESS_ERROR_CODES,
   BUSINESS_ERROR_MEDIA_BLOCK_TYPES,
+  LEGACY_REQUEST_TOO_LARGE_ERROR_MESSAGES,
 } from '../constants/businessErrors.js'
 import { isAutoMemoryEnabled } from '../memdir/paths.js'
 import {
@@ -50,7 +52,6 @@ import {
   getPdfInvalidErrorMessage,
   getPdfPasswordProtectedErrorMessage,
   getPdfTooLargeErrorMessage,
-  getRequestTooLargeErrorMessage,
 } from '../services/api/errors.js'
 import type { AnyObject, Progress } from '../Tool.js'
 import { isConnectorTextBlock } from '../types/connectorText.js'
@@ -101,6 +102,7 @@ import { quote } from './bash/shellQuote.js'
 import { formatNumber, formatTokens } from './format.js'
 import { getPewterLedgerVariant } from './planModeV2.js'
 import { jsonStringify } from './slowOperations.js'
+import { addTaskNotificationModelGuidance } from './taskNotificationPolicy.js'
 
 // Hook attachments that have a hookName field (excludes HookPermissionDecisionAttachment)
 type HookAttachmentWithName = Exclude<
@@ -496,6 +498,7 @@ export function createUserMessage({
   isCompactSummary,
   summarizeMetadata,
   toolUseResult,
+  durationMs,
   mcpMeta,
   uuid,
   timestamp,
@@ -510,6 +513,8 @@ export function createUserMessage({
   isVirtual?: true
   isCompactSummary?: true
   toolUseResult?: unknown // Matches tool's `Output` type
+  /** Actual tool execution duration in ms (excludes streaming buffer, queue wait, and permission dialog wait). */
+  durationMs?: number
   /** MCP protocol metadata to pass through to SDK consumers (never sent to model) */
   mcpMeta?: {
     _meta?: Record<string, unknown>
@@ -544,6 +549,7 @@ export function createUserMessage({
     uuid: (uuid as UUID | undefined) || randomUUID(),
     timestamp: timestamp ?? new Date().toISOString(),
     toolUseResult,
+    ...(durationMs !== undefined ? { durationMs } : {}),
     mcpMeta,
     imagePasteIds,
     sourceToolAssistantUUID,
@@ -828,6 +834,10 @@ export function normalizeMessages(messages: Message[]): NormalizedMessage[] {
         }
         isNewChain = isNewChain || message.message.content.length > 1
         let imageIndex = 0
+        const singleToolResultDurationMs =
+          message.message.content.filter(block => block.type === 'tool_result').length === 1
+            ? message.durationMs
+            : undefined
         return message.message.content.map((_, index) => {
           const isImage = _.type === 'image'
           // For image content blocks, extract just the ID for this image
@@ -840,6 +850,7 @@ export function normalizeMessages(messages: Message[]): NormalizedMessage[] {
             ...createUserMessage({
               content: [_],
               toolUseResult: message.toolUseResult,
+              durationMs: _.type === 'tool_result' ? singleToolResultDurationMs : undefined,
               mcpMeta: message.mcpMeta,
               isMeta: message.isMeta,
               isVisibleInTranscriptOnly: message.isVisibleInTranscriptOnly,
@@ -2020,10 +2031,119 @@ function relocateToolReferenceSiblings(
   return result
 }
 
+/**
+ * Replaces image and document blocks with short text markers, including media
+ * nested in tool_result content. Markers (rather than removal) keep turn
+ * structure and tool_use/tool_result pairing valid, and let the model see that
+ * media was there. Returns the same object when there is nothing to replace.
+ *
+ * Only user messages carry media; assistant messages hold text, tool_use and
+ * thinking blocks. `markers` picks the block types to replace and their text;
+ * by default both images and documents are replaced.
+ */
+export function replaceMediaWithPlaceholders(
+  message: UserMessage,
+  markers: { image?: string; document?: string } = {
+    image: '[image]',
+    document: '[document]',
+  },
+): UserMessage {
+  const content = message.message.content
+  if (!Array.isArray(content)) {
+    return message
+  }
+
+  const markerFor = (type: string) =>
+    type === 'image' || type === 'document' ? markers[type] : undefined
+
+  let hasMediaBlock = false
+  const newContent = content.flatMap(block => {
+    const marker = markerFor(block.type)
+    if (marker !== undefined) {
+      hasMediaBlock = true
+      return [{ type: 'text' as const, text: marker }]
+    }
+    // Also replace media nested inside tool_result content arrays
+    if (block.type === 'tool_result' && Array.isArray(block.content)) {
+      let toolHasMedia = false
+      const newToolContent = block.content.map(item => {
+        const itemMarker = markerFor(item.type)
+        if (itemMarker !== undefined) {
+          toolHasMedia = true
+          return { type: 'text' as const, text: itemMarker }
+        }
+        return item
+      })
+      if (toolHasMedia) {
+        hasMediaBlock = true
+        return [{ ...block, content: newToolContent }]
+      }
+    }
+    return [block]
+  })
+
+  if (!hasMediaBlock) {
+    return message
+  }
+
+  return {
+    ...message,
+    message: {
+      ...message.message,
+      content: newContent,
+    },
+  } as UserMessage
+}
+
+// Legacy transcripts predate businessErrorCode and only carry the wording.
+function isRequestTooLargeAnchor(
+  message: AssistantMessage,
+  errorText: string | undefined,
+): boolean {
+  if (typeof message.businessErrorCode === 'string') {
+    return message.businessErrorCode === BUSINESS_ERROR_CODES.REQUEST_TOO_LARGE
+  }
+  return (
+    errorText !== undefined &&
+    LEGACY_REQUEST_TOO_LARGE_ERROR_MESSAGES.includes(errorText)
+  )
+}
+
+function prepareTaskNotificationForAPI(message: UserMessage): UserMessage {
+  if (message.origin?.kind !== 'task-notification') return message
+  const content = addTaskNotificationModelGuidance(message.message.content)
+  return content === message.message.content
+    ? message
+    : { ...message, message: { ...message.message, content } }
+}
+
+function isBackgroundTaskNotification(message: Message): boolean {
+  let content: unknown
+  if (message.type === 'user' && message.origin?.kind === 'task-notification') {
+    content = message.message.content
+  } else if (
+    message.type === 'attachment' && message.attachment?.type === 'queued_command' &&
+    (message.attachment.origin?.kind === 'task-notification' ||
+      (!message.attachment.origin && message.attachment.commandMode === 'task-notification'))
+  ) {
+    content = message.attachment.prompt
+  } else {
+    return false
+  }
+  // The queue mode is also used for hook and cancellation instructions.
+  // Only lifecycle XML should receive the background-result guidance.
+  return typeof content === 'string'
+    ? content.includes('<task-notification>')
+    : Array.isArray(content) && content.some(block =>
+      block !== null && typeof block === 'object' && block.type === 'text' &&
+      typeof block.text === 'string' && block.text.includes('<task-notification>'))
+}
+
 export function normalizeMessagesForAPI(
   messages: Message[],
   tools: Tools = [],
   currentModel?: string,
+  mapImageInput?: (source: Message, message: UserMessage) => UserMessage,
 ): (UserMessage | AssistantMessage)[] {
   // Build set of available tool names for filtering unavailable tool references
   const availableToolNames = new Set(tools.map(t => t.name))
@@ -2034,6 +2154,9 @@ export function normalizeMessagesForAPI(
   const reorderedMessages = reorderAttachmentsForAPI(messages).filter(
     m => !((m.type === 'user' || m.type === 'assistant') && m.isVirtual),
   )
+  // One instruction covers all results in this request. Keep it next to the
+  // newest internal update rather than adding another copy for every old task.
+  const latestTaskNotification = reorderedMessages.findLast(isBackgroundTaskNotification)
 
   // Build a fallback map from legacy error text → which block types to strip
   // from the preceding user message. New synthetic errors use stable
@@ -2044,12 +2167,18 @@ export function normalizeMessagesForAPI(
     [getPdfInvalidErrorMessage()]: new Set(['document']),
     [getImageTooLargeErrorMessage()]: new Set(['image']),
     [getImageUnsupportedErrorMessage()]: new Set(['image']),
-    [getRequestTooLargeErrorMessage()]: new Set(['document', 'image']),
   }
 
   // Walk the reordered messages to build a targeted strip map:
   // userMessageUUID → set of block types to strip from that message.
   const stripTargets = new Map<string, Set<string>>()
+  // Index of the last request-too-large anchor. Unlike the rejections above it
+  // says nothing about which block was at fault: the whole conversation was over
+  // an upstream byte limit. So media is dropped from everything the failed
+  // request carried, not just the turn before the anchor. It carries no
+  // sourceModel on purpose: a byte limit belongs to the provider or relay, so
+  // it must survive a model switch.
+  let mediaStrippedThrough = -1
   for (let i = 0; i < reorderedMessages.length; i++) {
     const msg = reorderedMessages[i]!
     if (!isSyntheticApiErrorMessage(msg)) {
@@ -2068,6 +2197,17 @@ export function normalizeMessagesForAPI(
     ) {
       continue
     }
+    const errorText =
+      Array.isArray(msg.message.content) &&
+      msg.message.content[0]?.type === 'text'
+        ? msg.message.content[0].text
+        : undefined
+    if (isRequestTooLargeAnchor(msg, errorText)) {
+      // Anchors are visited in order, so the last one wins.
+      mediaStrippedThrough = i
+      continue
+    }
+
     let blockTypesToStrip: Set<string> | undefined
     const blockTypesFromCode =
       typeof msg.businessErrorCode === 'string'
@@ -2078,11 +2218,6 @@ export function normalizeMessagesForAPI(
     }
 
     // Determine which legacy text error this is.
-    const errorText =
-      Array.isArray(msg.message.content) &&
-      msg.message.content[0]?.type === 'text'
-        ? msg.message.content[0].text
-        : undefined
     if (!blockTypesToStrip && errorText) {
       blockTypesToStrip = errorToBlockTypes[errorText]
     }
@@ -2111,6 +2246,16 @@ export function normalizeMessagesForAPI(
       }
       // Stop if we hit an assistant message or any other non-user message.
       break
+    }
+  }
+
+  // Identity rather than uuid: attachment-derived messages (an @-mentioned
+  // image) are rebuilt on every normalization, so they have no stable uuid.
+  const mediaStripped = new Set<Message>()
+  for (let i = 0; i < mediaStrippedThrough; i++) {
+    const candidate = reorderedMessages[i]!
+    if (candidate.type === 'user' || candidate.type === 'attachment') {
+      mediaStripped.add(candidate)
     }
   }
 
@@ -2173,9 +2318,16 @@ export function normalizeMessagesForAPI(
             )
           }
 
+          // Before the merge below: the rejected turn and the retry become
+          // adjacent once the synthetic error is filtered out, and only the
+          // rejected part may lose its media.
+          if (mediaStripped.has(message)) {
+            normalizedMessage = replaceMediaWithPlaceholders(normalizedMessage)
+          }
+
           // Strip document/image blocks from the specific user message that
-          // preceded a PDF/image/request-too-large error, to prevent re-sending
-          // the problematic content on every subsequent API call.
+          // preceded a PDF/image error, to prevent re-sending the problematic
+          // content on every subsequent API call.
           const typesToStrip = stripTargets.get(normalizedMessage.uuid)
           if (typesToStrip) {
             const content = normalizedMessage.message.content
@@ -2246,6 +2398,11 @@ export function normalizeMessagesForAPI(
               }
             }
           }
+
+          if (message === latestTaskNotification) {
+            normalizedMessage = prepareTaskNotificationForAPI(normalizedMessage)
+          }
+          normalizedMessage = mapImageInput?.(message, normalizedMessage) ?? normalizedMessage
 
           // If the last message is also a user message, merge them
           const lastMessage = last(result)
@@ -2357,11 +2514,18 @@ export function normalizeMessagesForAPI(
             )
             return
           }
-          const attachmentMessage = checkStatsigFeatureGate_CACHED_MAY_BE_STALE(
+          if (message === latestTaskNotification) {
+            rawAttachmentMessage = rawAttachmentMessage.map(prepareTaskNotificationForAPI)
+          }
+          const keptAttachmentMessage = mediaStripped.has(message)
+            ? rawAttachmentMessage.map(m => replaceMediaWithPlaceholders(m))
+            : rawAttachmentMessage
+          let attachmentMessage = checkStatsigFeatureGate_CACHED_MAY_BE_STALE(
             'tengu_chair_sermon',
           )
-            ? rawAttachmentMessage.map(ensureSystemReminderWrap)
-            : rawAttachmentMessage
+            ? keptAttachmentMessage.map(ensureSystemReminderWrap)
+            : keptAttachmentMessage
+          if (mapImageInput) attachmentMessage = attachmentMessage.map(m => mapImageInput(message, m))
 
           // If the last message is also a user message, merge them
           const lastMessage = last(result)
@@ -3149,6 +3313,15 @@ export function handleMessageFromStream(
         }))
       }
     }
+    // A mid-stream re-send discards the failed attempt; its half-streamed tool
+    // calls never ran and must not linger until the retry's message_stop.
+    if (
+      message.type === 'system' &&
+      message.subtype === 'streaming_fallback' &&
+      message.cause === 'stream_retry'
+    ) {
+      onStreamingToolUses(() => [])
+    }
     // Clear streaming text NOW so the render can switch displayedMessages
     // from deferredMessages to messages in the same batch, making the
     // transition from streaming text → final message atomic (no gap, no duplication).
@@ -3162,10 +3335,8 @@ export function handleMessageFromStream(
     return
   }
 
-  if (message.event.type === 'message_start') {
-    if (message.ttftMs != null) {
-      onApiMetrics?.({ ttftMs: message.ttftMs })
-    }
+  if (message.ttftMs != null) {
+    onApiMetrics?.({ ttftMs: message.ttftMs })
   }
 
   if (message.event.type === 'message_stop') {
@@ -4834,7 +5005,7 @@ export function createSystemStreamingFallbackMessage(
     subtype: 'streaming_fallback',
     level: 'info',
     content: cause === 'stream_retry'
-      ? 'Provider stream stalled before a tool side effect; retrying safely'
+      ? 'Provider stream was interrupted before any tool ran; retrying safely'
       : `Streaming request failed (${cause.replace(/_/g, ' ')}); retrying in non-streaming mode`,
     cause,
     timestamp: new Date().toISOString(),
@@ -5301,9 +5472,13 @@ export function filterOrphanedThinkingOnlyMessages(
  * Strip signature-bearing blocks (thinking, redacted_thinking, connector_text)
  * from all assistant messages. Their signatures are bound to the API key that
  * generated them; after a credential change (e.g. /login) they're invalid and
- * the API rejects them with a 400.
+ * the API rejects them with a 400. `shouldStrip` limits the strip to some
+ * assistant messages; by default every one is stripped.
  */
-export function stripSignatureBlocks(messages: Message[]): Message[] {
+export function stripSignatureBlocks(
+  messages: Message[],
+  shouldStrip: (msg: AssistantMessage) => boolean = () => true,
+): Message[] {
   let changed = false
   const result = messages.map(msg => {
     if (msg.type !== 'assistant') return msg
@@ -5318,7 +5493,7 @@ export function stripSignatureBlocks(messages: Message[]): Message[] {
       }
       return true
     })
-    if (filtered.length === content.length) return msg
+    if (filtered.length === content.length || !shouldStrip(msg)) return msg
 
     // Strip to [] even for thinking-only messages. Streaming yields each
     // content block as a separate same-id AssistantMessage (claude.ts:2150),
@@ -5341,30 +5516,32 @@ export function stripSignatureBlocks(messages: Message[]): Message[] {
 /**
  * Protected thinking signatures are model-bound. When a resumed session moves
  * to another model, replaying those blocks can either fail signature validation
- * or send a block type the new provider does not implement. Keep the transcript
- * intact and clean only the in-memory request history.
+ * or send a block type the new provider does not implement. Decide per message:
+ * once the new model has produced thinking of its own, the older model's blocks
+ * are still in history and must keep being removed. Keep the transcript intact
+ * and clean only the in-memory request history.
  */
 export function stripSignatureBlocksAfterModelChange(
   messages: Message[],
   currentModel: string,
 ): Message[] {
-  const signatureSource = messages.findLast(msg => (
-    msg.type === 'assistant' &&
-    msg.message.model !== SYNTHETIC_MODEL &&
-    msg.message.content.some(isThinkingBlock)
-  ))
-  if (signatureSource?.type !== 'assistant' || !signatureSource.message.model) {
-    return messages
+  const normalized = new Map<string, string>()
+  const normalize = (model: string) => {
+    let value = normalized.get(model)
+    if (value === undefined) {
+      value = normalizeModelStringForAPI(parseUserSpecifiedModel(model))
+        .trim()
+        .toLowerCase()
+      normalized.set(model, value)
+    }
+    return value
   }
+  const target = normalize(currentModel)
 
-  const normalize = (model: string) => normalizeModelStringForAPI(
-    parseUserSpecifiedModel(model),
-  ).trim().toLowerCase()
-
-  if (normalize(signatureSource.message.model) === normalize(currentModel)) {
-    return messages
-  }
-  return stripSignatureBlocks(messages)
+  return stripSignatureBlocks(messages, msg => {
+    const model = msg.message.model
+    return !!model && model !== SYNTHETIC_MODEL && normalize(model) !== target
+  })
 }
 
 /**

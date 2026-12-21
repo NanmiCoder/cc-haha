@@ -6,7 +6,8 @@ import type { LoadedPlugin, PluginError } from '../../types/plugin.js'
 import * as optionStorage from '../../utils/plugins/pluginOptionsStorage.js'
 import { extractMcpServersFromPlugins, getPluginMcpServers } from '../../utils/plugins/mcpPluginIntegration.js'
 import { REMOTE_RECIPES } from './remoteCatalog.js'
-import { buildRemotePlugin, createRemoteConnectorBridge, saveRemoteApiKey, type RemoteConnectorDependencies, type RemoteConnectorRecipe } from './remoteConnector.js'
+import { buildRemotePlugin, createRemoteConnectorBridge, getAvailableRemoteAuthModes, resolveRemoteRecipe, saveRemoteApiKey, type RemoteConnectorDependencies, type RemoteConnectorRecipe } from './remoteConnector.js'
+import { McpConnectionError } from '../mcp/connectionErrors.js'
 
 type Call = { kind: string, name: string, config?: unknown }
 const signal = () => new AbortController().signal
@@ -130,7 +131,8 @@ function runtimeContract(recipe: RemoteConnectorRecipe) {
     await bridge.removeCredentials()
     expect(f.options[recipe.pluginId]).toBeUndefined()
     expect(f.options[f.otherId]).toEqual({ apiKey: 'unrelated-fixture-key' })
-    expect(f.calls.filter(call => call.kind === 'clear-oauth')).toHaveLength(recipe.auth.type === 'oauth' ? 1 : 0)
+    const supportsOAuth = recipe.auth.type === 'oauth' || recipe.alternateAuth?.type === 'oauth'
+    expect(f.calls.filter(call => call.kind === 'clear-oauth')).toHaveLength(supportsOAuth ? 1 : 0)
     expect(await getPluginMcpServers({ ...plugin, enabled: false }, errors)).toBeUndefined()
   })
 
@@ -143,10 +145,10 @@ function runtimeContract(recipe: RemoteConnectorRecipe) {
     expect(await bridge.check(signal())).toEqual({ authenticated: false, verification: 'remote', toolCount: 0 })
     for (const status of ['connected', 'failed', 'disabled'] as const) {
       f.dependencies.probe = async () => ({ status, toolCount: 0 })
-      await expect(bridge.check(signal())).rejects.toThrow('Unable to connect')
+      await expect(bridge.check(signal())).rejects.toThrow(new McpConnectionError('discovery').message)
     }
     f.dependencies.probe = async () => { throw new Error('transport failed: fake-private-key') }
-    await expect(bridge.check(signal())).rejects.toThrow('Remote connector connection or tool discovery failed')
+    await expect(bridge.check(signal())).rejects.toThrow(new McpConnectionError('discovery').message)
     const count = f.calls.length
     const controller = new AbortController()
     controller.abort()
@@ -156,7 +158,28 @@ function runtimeContract(recipe: RemoteConnectorRecipe) {
 }
 
 describe('every remote catalog recipe obeys the shared runtime contract', () => {
-  for (const recipe of REMOTE_RECIPES) runtimeContract(recipe)
+  for (const recipe of REMOTE_RECIPES) {
+    runtimeContract(recipe)
+    if (recipe.alternateAuth) {
+      const alt = resolveRemoteRecipe(recipe, recipe.alternateAuth.type)
+      test(`${recipe.id} (${alt.auth.type} alternate): builds isolated alternate plugin and clears both auth modes on removal`, async () => {
+        const f = fixture()
+        expect(getAvailableRemoteAuthModes(recipe)).toEqual([recipe.auth.type, recipe.alternateAuth!.type])
+        const bridge = createRemoteConnectorBridge(recipe, f.dependencies, alt.auth.type)
+        if (alt.auth.type === 'api-key') {
+          expect(bridge.isConfigured()).toBe(false)
+          saveRemoteApiKey(recipe, 'alt-secret-key', f.dependencies, 'api-key')
+          expect(bridge.isConfigured()).toBe(true)
+        }
+        await bridge.authenticate(signal(), () => {})
+        expect(await bridge.check(signal())).toEqual({ authenticated: true, verification: 'remote', toolCount: 2 })
+        await bridge.removeCredentials()
+        expect(f.options[recipe.pluginId]).toBeUndefined()
+        const supportsOAuth = recipe.auth.type === 'oauth' || recipe.alternateAuth?.type === 'oauth'
+        expect(f.calls.filter(call => call.kind === 'clear-oauth')).toHaveLength(supportsOAuth ? 1 : 0)
+      })
+    }
+  }
 })
 
 // Currently all catalog entries use HTTP. Retain explicit SSE coverage for

@@ -5,6 +5,7 @@ import { promises as fs } from 'fs'
 import { dirname, join } from 'path'
 import { getSessionId } from 'src/bootstrap/state.js'
 import { getClaudeConfigHomeDir } from '../../utils/envUtils.js'
+import { readProviderEnv } from '../../utils/model/providerEnvScope.js'
 import { jsonParse, jsonStringify } from '../../utils/slowOperations.js'
 import {
   captureResponseTraceSnapshot,
@@ -16,6 +17,9 @@ import {
 import type { TraceBodySnapshot, TraceProviderInfo, TraceResponseCapture } from './traceCapture.js'
 
 const TRACE_SESSION_HEADER = 'x-claude-code-session-id'
+const TRACE_ROOT_SESSION_HEADER = 'x-cc-haha-trace-session-id'
+const TRACE_AGENT_ID_HEADER = 'x-cc-haha-trace-agent-id'
+const TRACE_QUERY_SOURCE_HEADER = 'x-cc-haha-trace-query-source'
 
 function hashString(str: string): string {
   return createHash('sha256').update(str).digest('hex')
@@ -73,9 +77,9 @@ function isLocalProviderProxyUrl(value: string): boolean {
 }
 
 function getTraceProviderFromEnv(): TraceProviderInfo | undefined {
-  const id = process.env.CC_HAHA_TRACE_PROVIDER_ID?.trim()
-  const name = process.env.CC_HAHA_TRACE_PROVIDER_NAME?.trim()
-  const format = process.env.CC_HAHA_TRACE_PROVIDER_FORMAT?.trim()
+  const id = readProviderEnv('CC_HAHA_TRACE_PROVIDER_ID')?.trim()
+  const name = readProviderEnv('CC_HAHA_TRACE_PROVIDER_NAME')?.trim()
+  const format = readProviderEnv('CC_HAHA_TRACE_PROVIDER_FORMAT')?.trim()
   if (!id && !name && !format) return undefined
 
   return {
@@ -223,11 +227,13 @@ export function createDumpPromptsFetch(
   options?: {
     traceSessionId?: string
     querySource?: string
+    agentId?: string
   },
 ): ClientOptions['fetch'] {
   const filePath = getDumpPromptsPath(agentIdOrSessionId)
   const traceEnabled = shouldCaptureApiTrace()
   const traceSessionId = options?.traceSessionId ?? agentIdOrSessionId
+  const traceAgentId = options?.agentId?.trim() || undefined
 
   return async (input: RequestInfo | URL, init?: RequestInit) => {
     const state = dumpState.get(agentIdOrSessionId) ?? {
@@ -271,6 +277,15 @@ export function createDumpPromptsFetch(
             if (!headers.has(TRACE_SESSION_HEADER)) {
               headers.set(TRACE_SESSION_HEADER, traceSessionId)
             }
+            if (traceSessionId && !headers.has(TRACE_ROOT_SESSION_HEADER)) {
+              headers.set(TRACE_ROOT_SESSION_HEADER, traceSessionId)
+            }
+            if (traceAgentId && !headers.has(TRACE_AGENT_ID_HEADER)) {
+              headers.set(TRACE_AGENT_ID_HEADER, traceAgentId)
+            }
+            if (options?.querySource && !headers.has(TRACE_QUERY_SOURCE_HEADER)) {
+              headers.set(TRACE_QUERY_SOURCE_HEADER, options.querySource)
+            }
             return headers
           })(),
         }
@@ -296,6 +311,7 @@ export function createDumpPromptsFetch(
         sessionId: traceSessionId,
         source: 'anthropic',
         querySource: options?.querySource,
+        ...(traceAgentId ? { agentId: traceAgentId } : {}),
         provider: traceProvider,
         model: traceModel,
         status: 'pending',
@@ -341,6 +357,7 @@ export function createDumpPromptsFetch(
           sessionId: traceSessionId,
           source: 'anthropic',
           querySource: options?.querySource,
+          ...(traceAgentId ? { agentId: traceAgentId } : {}),
           provider: traceProvider,
           model: traceModel,
           status: 'error',
@@ -390,6 +407,7 @@ export function createDumpPromptsFetch(
           sessionId: traceSessionId,
           source: 'anthropic' as const,
           querySource: options?.querySource,
+          ...(traceAgentId ? { agentId: traceAgentId } : {}),
           provider: traceProvider,
           model: traceModel,
           startedAt: timestamp,

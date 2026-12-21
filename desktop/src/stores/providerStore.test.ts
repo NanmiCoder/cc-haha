@@ -9,6 +9,7 @@ const {
   setSelectionMock,
   settingsSetModelMock,
   settingsFetchAllMock,
+  settingsRefreshModelStateMock,
 } = vi.hoisted(() => ({
   providersApiMock: {
     list: vi.fn(),
@@ -28,6 +29,8 @@ const {
     scanCcSwitch: vi.fn(),
     importCcSwitch: vi.fn(),
     fetchModels: vi.fn(),
+    discoverAntigravity: vi.fn(),
+    magpie: vi.fn(),
   },
   chatStoreState: {
     sessions: {} as Record<string, { connectionState: string; chatState: string }>,
@@ -41,6 +44,7 @@ const {
   setSelectionMock: vi.fn(),
   settingsSetModelMock: vi.fn(),
   settingsFetchAllMock: vi.fn(),
+  settingsRefreshModelStateMock: vi.fn(),
 }))
 
 vi.mock('../api/providers', () => ({
@@ -70,6 +74,7 @@ vi.mock('./settingsStore', () => ({
     getState: () => ({
       setModel: settingsSetModelMock,
       fetchAll: settingsFetchAllMock,
+      refreshModelState: settingsRefreshModelStateMock,
     }),
   },
 }))
@@ -114,7 +119,9 @@ describe('providerStore runtime refresh', () => {
         ? { main: 'gpt-6-astra', haiku: 'gpt-6-luna', sonnet: 'gpt-6-sol', opus: 'gpt-6-astra' }
         : id === 'grok-official'
           ? { main: 'grok-4.7-fast', haiku: 'grok-4.7-mini', sonnet: 'grok-4.7-fast', opus: 'grok-4.7' }
-          : { main: 'claude-sonnet-5', haiku: 'claude-haiku-4-5', sonnet: 'claude-sonnet-5', opus: 'claude-opus-5-5' },
+          : id === 'deepseek-account'
+            ? { main: 'deepseek-v4-pro[1m]', haiku: 'deepseek-v4-flash', sonnet: 'deepseek-v4-pro[1m]', opus: 'deepseek-v4-pro[1m]' }
+            : { main: 'claude-sonnet-5', haiku: 'claude-haiku-4-5', sonnet: 'claude-sonnet-5', opus: 'claude-opus-5-5' },
     }))
   })
 
@@ -219,6 +226,20 @@ describe('providerStore runtime refresh', () => {
     expect(setSelectionMock).toHaveBeenCalledWith('restored', { providerId: provider.id, modelId: 'model-main[1m]' })
   })
 
+  it('keeps the saved DeepSeek account mapping from the providers list', async () => {
+    const saved = { main: 'deepseek-flash', haiku: 'deepseek-flash', sonnet: 'deepseek-v4-pro', opus: 'deepseek-v4-pro' }
+    providersApiMock.list.mockResolvedValue({ providers: [], activeId: null, deepSeekAccountModels: saved })
+    const { useProviderStore } = await import('./providerStore')
+
+    await useProviderStore.getState().fetchProviders()
+    expect(useProviderStore.getState().deepSeekAccountModels).toEqual(saved)
+
+    // An older server without the field leaves the known mapping in place.
+    providersApiMock.list.mockResolvedValue({ providers: [], activeId: null })
+    await useProviderStore.getState().fetchProviders()
+    expect(useProviderStore.getState().deepSeekAccountModels).toEqual(saved)
+  })
+
   it('restores the configured OpenAI model when activating built-in ChatGPT Official', async () => {
     providersApiMock.activate.mockResolvedValue({ ok: true })
     providersApiMock.list.mockResolvedValue({
@@ -242,6 +263,28 @@ describe('providerStore runtime refresh', () => {
 
     expect(settingsSetModelMock).toHaveBeenCalledWith('grok-4.7-fast')
     expect(settingsFetchAllMock).toHaveBeenCalled()
+  })
+
+  it('restores the configured DeepSeek model when activating the built-in DeepSeek Account', async () => {
+    providersApiMock.activate.mockResolvedValue({ ok: true })
+    providersApiMock.list.mockResolvedValue({ providers: [], activeId: 'deepseek-account' })
+
+    const { useProviderStore } = await import('./providerStore')
+    await useProviderStore.getState().activateProvider('deepseek-account')
+
+    expect(providersApiMock.getOfficialModels).toHaveBeenCalledWith('deepseek-account')
+    expect(settingsSetModelMock).toHaveBeenCalledWith('deepseek-v4-pro[1m]')
+    expect(settingsFetchAllMock).toHaveBeenCalled()
+  })
+
+  it('keeps the built-in DeepSeek Account in the display order when the server order omits it', async () => {
+    providersApiMock.list.mockResolvedValue({ providers: [], activeId: null })
+
+    const { useProviderStore } = await import('./providerStore')
+    expect(useProviderStore.getInitialState().providerOrder).toContain('deepseek-account')
+    await useProviderStore.getState().fetchProviders()
+
+    expect(useProviderStore.getState().providerOrder).toContain('deepseek-account')
   })
 
   it('restores the configured Claude model when activating Claude Official', async () => {
@@ -279,10 +322,27 @@ describe('providerStore runtime refresh', () => {
     })
 
     const { useProviderStore } = await import('./providerStore')
+    useProviderStore.setState({ providers: [makeProvider()], activeId: provider.id })
     await useProviderStore.getState().updateProvider(provider.id, { models: provider.models })
 
     expect(settingsSetModelMock).toHaveBeenCalledWith('model-flash')
     expect(settingsFetchAllMock).toHaveBeenCalled()
+  })
+
+  it.each(['name', 'other slot'])('keeps the picker model when saving %s with an unchanged main mapping', async (change) => {
+    const previous = makeProvider()
+    const provider = change === 'name'
+      ? { ...previous, name: 'Renamed provider' }
+      : { ...previous, models: { ...previous.models, haiku: 'new-small' } }
+    providersApiMock.update.mockResolvedValue({ provider })
+    providersApiMock.list.mockResolvedValue({ providers: [provider], activeId: provider.id })
+    const { useProviderStore } = await import('./providerStore')
+    useProviderStore.setState({ providers: [previous], activeId: previous.id })
+
+    await useProviderStore.getState().updateProvider(provider.id, { name: provider.name, models: provider.models })
+
+    expect(settingsSetModelMock).not.toHaveBeenCalled()
+    expect(settingsFetchAllMock).not.toHaveBeenCalled()
   })
 })
 
@@ -326,21 +386,68 @@ describe('providerStore reorderProviders', () => {
     const b = makeProvider({ id: 'b', name: 'B' })
     providersApiMock.reorder.mockResolvedValue({
       providers: [b, a],
-      providerOrder: ['openai-official', 'b', 'claude-official', 'a', 'grok-official'],
+      providerOrder: ['openai-official', 'b', 'claude-official', 'a', 'grok-official', 'deepseek-account'],
     })
 
     const { useProviderStore } = await import('./providerStore')
     useProviderStore.setState({
       providers: [a, b],
-      providerOrder: ['a', 'b', 'claude-official', 'openai-official', 'grok-official'],
+      providerOrder: ['a', 'b', 'claude-official', 'openai-official', 'grok-official', 'deepseek-account'],
       activeId: null,
     })
 
-    await useProviderStore.getState().reorderProviders(['openai-official', 'b', 'claude-official', 'a', 'grok-official'])
+    const reordered = ['openai-official', 'b', 'claude-official', 'a', 'grok-official', 'deepseek-account']
+    await useProviderStore.getState().reorderProviders(reordered)
 
-    expect(providersApiMock.reorder).toHaveBeenCalledWith(['openai-official', 'b', 'claude-official', 'a', 'grok-official'])
-    expect(useProviderStore.getState().providerOrder).toEqual(['openai-official', 'b', 'claude-official', 'a', 'grok-official'])
+    expect(providersApiMock.reorder).toHaveBeenCalledWith(reordered)
+    expect(useProviderStore.getState().providerOrder).toEqual(reordered)
     expect(useProviderStore.getState().providers.map((p) => p.id)).toEqual(['b', 'a'])
+  })
+
+  it('keeps the dragged order and active provider after settings refetches the list', async () => {
+    const a = makeProvider({ id: 'a', name: 'A' })
+    const b = makeProvider({ id: 'b', name: 'B' })
+    const draggedOrder = ['openai-official', 'b', 'claude-official', 'a', 'grok-official', 'deepseek-account']
+    providersApiMock.reorder.mockResolvedValue({ providers: [b, a], providerOrder: draggedOrder })
+    providersApiMock.list.mockResolvedValue({ providers: [b, a], activeId: a.id, providerOrder: draggedOrder })
+
+    const { useProviderStore } = await import('./providerStore')
+    useProviderStore.setState({
+      providers: [a, b],
+      providerOrder: ['a', 'b', 'claude-official', 'openai-official', 'grok-official', 'deepseek-account'],
+      activeId: a.id,
+    })
+
+    await useProviderStore.getState().reorderProviders(draggedOrder)
+    expect(providersApiMock.reorder).toHaveBeenCalledWith(draggedOrder)
+    expect(useProviderStore.getState().activeId).toBe(a.id)
+    // Closing and reopening Settings mounts the page and calls fetchProviders again.
+    await useProviderStore.getState().fetchProviders()
+
+    expect(useProviderStore.getState().providerOrder).toEqual(draggedOrder)
+    expect(useProviderStore.getState().providers.map((p) => p.id)).toEqual(['b', 'a'])
+    expect(useProviderStore.getState().activeId).toBe(a.id)
+  })
+
+  it('falls back to saved providers plus built-ins when an older server omits providerOrder', async () => {
+    const a = makeProvider({ id: 'a', name: 'A' })
+    const b = makeProvider({ id: 'b', name: 'B' })
+    providersApiMock.list.mockResolvedValue({ providers: [b, a], activeId: a.id })
+
+    const { useProviderStore } = await import('./providerStore')
+    useProviderStore.setState({
+      providers: [],
+      providerOrder: ['openai-official', 'claude-official', 'grok-official', 'deepseek-account'],
+      activeId: null,
+    })
+
+    await useProviderStore.getState().fetchProviders()
+
+    expect(useProviderStore.getState().providerOrder).toEqual([
+      'b', 'a', 'claude-official', 'openai-official', 'grok-official', 'deepseek-account',
+    ])
+    expect(useProviderStore.getState().providers.map((p) => p.id)).toEqual(['b', 'a'])
+    expect(useProviderStore.getState().activeId).toBe(a.id)
   })
 
   it('rolls back to the previous order when the request fails', async () => {
@@ -479,5 +586,249 @@ describe('providerStore fetchModels', () => {
     })
 
     expect(result).toEqual(expect.objectContaining({ ok: false, errorCode: 'auth-failed' }))
+  })
+})
+
+describe('providerStore Antigravity ACP status', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    window.localStorage.clear()
+    providersApiMock.list.mockResolvedValue({ providers: [], activeId: null })
+  })
+
+  it('pre-warms Antigravity discovery on fetchProviders and caches discovered models for instant cold-start hydration', async () => {
+    const initial = {
+      id: 'antigravity-acp' as const,
+      kind: 'acp' as const,
+      status: 'unchecked' as const,
+      models: [],
+    }
+    const discovered = {
+      id: 'antigravity-acp' as const,
+      kind: 'acp' as const,
+      status: 'ready' as const,
+      models: [
+        { id: 'gemini-3.8-pro', name: 'Gemini 3.8 Pro', supportedReasoningEfforts: ['low', 'high'], defaultReasoningEffort: 'high' },
+        { id: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash', supportedReasoningEfforts: ['low', 'medium', 'high'], defaultReasoningEffort: 'medium' },
+      ],
+      currentModelId: 'gemini-3.8-pro',
+      currentEffortLevel: 'high' as const,
+      version: '1.5.18',
+    }
+    let resolveDiscover: (value: { antigravity: typeof discovered }) => void = () => {}
+    providersApiMock.list.mockResolvedValue({ providers: [], activeId: null, antigravity: initial })
+    providersApiMock.discoverAntigravity.mockReturnValue(
+      new Promise((resolve) => { resolveDiscover = resolve }),
+    )
+
+    const { useProviderStore } = await import('./providerStore')
+    useProviderStore.setState({ antigravity: undefined, antigravityEnabled: true, antigravityDiscovering: false })
+    await useProviderStore.getState().fetchProviders()
+    expect(providersApiMock.discoverAntigravity).toHaveBeenCalledTimes(1)
+    expect(useProviderStore.getState().antigravityDiscovering).toBe(true)
+
+    // Calling discoverAntigravity again while in flight reuses the single pending request.
+    const joined = useProviderStore.getState().discoverAntigravity()
+    expect(providersApiMock.discoverAntigravity).toHaveBeenCalledTimes(1)
+
+    resolveDiscover({ antigravity: discovered })
+    const result = await joined
+    expect(result).toEqual(discovered)
+    expect(useProviderStore.getState().antigravity).toEqual(discovered)
+    expect(useProviderStore.getState().antigravityDiscovering).toBe(false)
+
+    // On a subsequent cold start when /api/providers returns unchecked with empty models,
+    // the cached catalog is hydrated immediately so ModelSelector shows all models right away.
+    let resolveColdRefresh: (value: { antigravity: typeof discovered }) => void = () => {}
+    providersApiMock.discoverAntigravity.mockReturnValue(
+      new Promise((resolve) => { resolveColdRefresh = resolve }),
+    )
+    useProviderStore.setState({ antigravity: undefined, hasLoadedProviders: false })
+    await useProviderStore.getState().fetchProviders()
+    expect(useProviderStore.getState().antigravity?.models).toEqual(discovered.models)
+    expect(useProviderStore.getState().antigravity?.currentModelId).toBe('gemini-3.8-pro')
+    resolveColdRefresh({ antigravity: discovered })
+    await Promise.resolve()
+  })
+
+  it('does not overwrite a fresher discoverAntigravity result with an earlier stale list() response', async () => {
+    let resolveList: (value: unknown) => void = () => {}
+    providersApiMock.list.mockReturnValue(new Promise((resolve) => { resolveList = resolve }))
+    const discovered = {
+      id: 'antigravity-acp' as const,
+      kind: 'acp' as const,
+      status: 'ready' as const,
+      models: [{ id: 'gemini-3.8-pro', name: 'Gemini 3.8 Pro' }],
+    }
+    providersApiMock.discoverAntigravity.mockResolvedValue({ antigravity: discovered })
+
+    const { useProviderStore } = await import('./providerStore')
+    const fetchPromise = useProviderStore.getState().fetchProviders()
+    await useProviderStore.getState().discoverAntigravity()
+    resolveList({
+      providers: [],
+      activeId: null,
+      antigravity: { id: 'antigravity-acp', kind: 'acp', status: 'unchecked', models: [] },
+    })
+    await fetchPromise
+
+    expect(useProviderStore.getState().antigravity).toEqual(discovered)
+  })
+
+  it('persists antigravityEnabled via setAntigravityEnabled', async () => {
+    const { useProviderStore } = await import('./providerStore')
+    useProviderStore.getState().setAntigravityEnabled(false)
+    expect(useProviderStore.getState().antigravityEnabled).toBe(false)
+    expect(window.localStorage.getItem('cc-haha-antigravity-enabled')).toBe('0')
+
+    useProviderStore.getState().setAntigravityEnabled(true)
+    expect(useProviderStore.getState().antigravityEnabled).toBe(true)
+    expect(window.localStorage.getItem('cc-haha-antigravity-enabled')).toBe('1')
+  })
+
+  it('auto-rediscovers Antigravity on syncExternalChanges when an external account switch invalidates status to unchecked and lets force refresh supersede an in-flight probe', async () => {
+    const accountA = {
+      id: 'antigravity-acp' as const,
+      kind: 'acp' as const,
+      status: 'ready' as const,
+      models: [{ id: 'claude-opus-5-5', name: 'Claude Opus 5.5' }],
+      tier: { id: 'pro', name: 'Google AI Pro' },
+      account: { email: 'alice@example.com', authMethod: 'consumer', fingerprint: '1111aaaa' },
+    }
+    const accountBUnchecked = {
+      id: 'antigravity-acp' as const,
+      kind: 'acp' as const,
+      status: 'unchecked' as const,
+      models: [],
+      account: { email: 'bob@example.com', authMethod: 'consumer', fingerprint: '2222bbbb' },
+    }
+    const accountBReady = {
+      id: 'antigravity-acp' as const,
+      kind: 'acp' as const,
+      status: 'ready' as const,
+      models: [{ id: 'claude-opus-5-5', name: 'Claude Opus 5.5' }],
+      tier: { id: 'ultra', name: 'Google AI Ultra' },
+      account: { email: 'bob@example.com', authMethod: 'consumer', fingerprint: '2222bbbb' },
+    }
+
+    let resolveAuto: (value: { antigravity: typeof accountA }) => void = () => {}
+    providersApiMock.list.mockResolvedValue({ providers: [], activeId: null, antigravity: accountBUnchecked })
+    providersApiMock.discoverAntigravity
+      .mockReturnValueOnce(new Promise((resolve) => { resolveAuto = resolve }))
+      .mockResolvedValueOnce({ antigravity: accountBReady })
+
+    const { useProviderStore } = await import('./providerStore')
+    useProviderStore.setState({ antigravity: accountA, antigravityEnabled: true, hasLoadedProviders: true })
+
+    await useProviderStore.getState().syncExternalChanges()
+    expect(providersApiMock.discoverAntigravity).toHaveBeenCalledTimes(1)
+    expect(providersApiMock.discoverAntigravity).toHaveBeenLastCalledWith()
+
+    // A manual force refresh bypasses the in-flight probe and wins even if the older probe settles later.
+    const forced = await useProviderStore.getState().discoverAntigravity({ force: true })
+    expect(providersApiMock.discoverAntigravity).toHaveBeenCalledTimes(2)
+    expect(providersApiMock.discoverAntigravity).toHaveBeenLastCalledWith({ force: true })
+    expect(forced).toEqual(accountBReady)
+    expect(useProviderStore.getState().antigravity).toEqual(accountBReady)
+
+    resolveAuto({ antigravity: accountA })
+    await Promise.resolve()
+    expect(useProviderStore.getState().antigravity).toEqual(accountBReady)
+  })
+})
+
+describe('providerStore Magpie live sync and session model preservation', () => {
+  beforeEach(async () => {
+    vi.clearAllMocks()
+    chatStoreState.sessions = {}
+    runtimeStoreState.selections = {}
+    providersApiMock.magpie.mockResolvedValue({
+      status: { installed: true, running: true, baseUrl: 'http://127.0.0.1:3425' },
+      models: [],
+    })
+    const { useMagpieStore } = await import('./magpieStore')
+    useMagpieStore.setState({ state: null, loading: false })
+  })
+
+  it('preserves non-slot Magpie catalog models across cold-start fetchProviders and updateProvider', async () => {
+    const magpie = makeProvider({
+      id: 'magpie',
+      presetId: 'magpie',
+      name: 'Magpie',
+      apiKey: '',
+      baseUrl: 'http://127.0.0.1:3425',
+      models: { main: 'deepseek/pro', haiku: 'deepseek/pro', sonnet: 'deepseek/pro', opus: 'deepseek/pro' },
+      modelContextWindows: { 'openai/gpt-5.4': 400_000, 'claude/claude-opus-5-5': 1_000_000 },
+    })
+    providersApiMock.list.mockResolvedValue({ providers: [magpie], activeId: 'magpie' })
+    providersApiMock.update.mockResolvedValue({ provider: { ...magpie, autoCompactWindow: 272_000 } })
+
+    // Session 1 runs a Magpie catalog model in modelContextWindows; Session 2 runs an Ollama model not in limits.
+    runtimeStoreState.selections = {
+      'session-1': { providerId: 'magpie', modelId: 'claude/claude-opus-5-5[1m]' },
+      'session-2': { providerId: 'magpie', modelId: 'ollama/qwen3.6:27b' },
+    }
+    chatStoreState.sessions = {
+      'session-1': { connectionState: 'connected', chatState: 'idle' },
+      'session-2': { connectionState: 'connected', chatState: 'idle' },
+    }
+
+    const { useProviderStore } = await import('./providerStore')
+    useProviderStore.setState({ providers: [], activeId: null, hasLoadedProviders: false })
+    await useProviderStore.getState().fetchProviders()
+
+    // Cold start must not reset either session back to deepseek/pro.
+    expect(setSelectionMock).not.toHaveBeenCalled()
+    expect(setSessionRuntimeMock).not.toHaveBeenCalled()
+
+    // With live Magpie catalog loaded, saving an unrelated edit still keeps catalog models intact.
+    const { useMagpieStore } = await import('./magpieStore')
+    useMagpieStore.setState({
+      state: {
+        status: { installed: true, running: true, baseUrl: 'http://127.0.0.1:3425' },
+        models: [
+          { id: 'deepseek/pro', runtimeId: 'deepseek/pro', displayName: 'DeepSeek Pro', provider: 'deepseek', isGroup: false, reasoningEfforts: [] },
+          { id: 'claude/claude-opus-5-5', runtimeId: 'claude/claude-opus-5-5[1m]', displayName: 'Claude Opus 5.5', provider: 'claude', isGroup: false, contextWindow: 1_000_000, reasoningEfforts: [] },
+          { id: 'ollama/qwen3.6:27b', runtimeId: 'ollama/qwen3.6:27b', displayName: 'Qwen3.6 27B', provider: 'ollama', isGroup: false, reasoningEfforts: [] },
+        ],
+      },
+    })
+
+    await useProviderStore.getState().updateProvider('magpie', { autoCompactWindow: 272_000 })
+    expect(setSelectionMock).toHaveBeenCalledWith('session-1', { providerId: 'magpie', modelId: 'claude/claude-opus-5-5[1m]' })
+    expect(setSelectionMock).toHaveBeenCalledWith('session-2', { providerId: 'magpie', modelId: 'ollama/qwen3.6:27b' })
+  })
+
+  it('syncExternalChanges picks up external Magpie Connect/Switch/Disconnect and refreshes model state', async () => {
+    const glm = makeProvider({ id: 'glm', name: 'GLM', models: { main: 'glm-5.1', haiku: 'glm-5.1', sonnet: 'glm-5.1', opus: 'glm-5.1' } })
+    const magpieA = makeProvider({ id: 'magpie', presetId: 'magpie', name: 'Magpie', models: { main: 'deepseek/pro', haiku: 'deepseek/pro', sonnet: 'deepseek/pro', opus: 'deepseek/pro' } })
+    const magpieB = makeProvider({ id: 'magpie', presetId: 'magpie', name: 'Magpie', models: { main: 'kimi/kimi-k3', haiku: 'kimi/kimi-k3', sonnet: 'kimi/kimi-k3', opus: 'kimi/kimi-k3' } })
+
+    const { useProviderStore } = await import('./providerStore')
+    useProviderStore.setState({ providers: [glm], activeId: 'glm', hasLoadedProviders: true })
+
+    // No external change -> does not trigger model refresh.
+    providersApiMock.list.mockResolvedValueOnce({ providers: [glm], activeId: 'glm' })
+    expect(await useProviderStore.getState().syncExternalChanges()).toBe(false)
+    expect(settingsRefreshModelStateMock).not.toHaveBeenCalled()
+
+    // External Magpie Connect -> updates store, refreshes settings model state and Magpie catalog.
+    providersApiMock.list.mockResolvedValueOnce({ providers: [glm, magpieA], activeId: 'magpie' })
+    expect(await useProviderStore.getState().syncExternalChanges()).toBe(true)
+    expect(useProviderStore.getState().activeId).toBe('magpie')
+    expect(settingsRefreshModelStateMock).toHaveBeenCalledTimes(1)
+    expect(providersApiMock.magpie).toHaveBeenCalledTimes(1)
+
+    // External Magpie model switch -> updates main model and refreshes model state.
+    providersApiMock.list.mockResolvedValueOnce({ providers: [glm, magpieB], activeId: 'magpie' })
+    expect(await useProviderStore.getState().syncExternalChanges()).toBe(true)
+    expect(useProviderStore.getState().providers.find((p) => p.id === 'magpie')?.models.main).toBe('kimi/kimi-k3')
+    expect(settingsRefreshModelStateMock).toHaveBeenCalledTimes(2)
+
+    // External Magpie Disconnect -> restores activeId back to glm.
+    providersApiMock.list.mockResolvedValueOnce({ providers: [glm], activeId: 'glm' })
+    expect(await useProviderStore.getState().syncExternalChanges()).toBe(true)
+    expect(useProviderStore.getState().activeId).toBe('glm')
+    expect(settingsRefreshModelStateMock).toHaveBeenCalledTimes(3)
   })
 })

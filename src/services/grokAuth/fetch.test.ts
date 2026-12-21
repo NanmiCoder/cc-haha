@@ -5,7 +5,9 @@ import * as path from 'path'
 import {
   buildGrokFetch,
   GROK_CLI_API_ENDPOINT,
+  GROK_CLI_MIN_VERSION,
   GROK_CLI_VERSION,
+  buildGrokUserAgent,
 } from './fetch.js'
 import { GROK_OAUTH_FILE_ENV_KEY } from './storage.js'
 import { GROK_OAUTH_TOKEN_ENDPOINT } from './client.js'
@@ -74,7 +76,9 @@ describe('Grok Responses fetch adapter', () => {
     expect(call?.headers.get('X-XAI-Token-Auth')).toBe('xai-grok-cli')
     expect(call?.headers.get('x-grok-client-version')).toBe(GROK_CLI_VERSION)
     expect(call?.headers.get('x-grok-client-mode')).toBe('interactive')
-    expect(call?.headers.get('User-Agent')).toBe(`xai-grok-workspace/${GROK_CLI_VERSION}`)
+    expect(call?.headers.get('User-Agent')).toBe(buildGrokUserAgent())
+    expect(call?.headers.get('x-grok-client-identifier')).toBe('grok-pager')
+    expect(call?.headers.get('x-authenticateresponse')).toBe('authenticate-response')
     expect(call?.headers.get('x-grok-model-override')).toBe('grok-4.5')
     expect(call?.body.model).toBe('grok-4.5')
     expect(call?.body.reasoning).toEqual({ effort: 'high' })
@@ -269,6 +273,43 @@ describe('Grok Responses fetch adapter', () => {
       accessToken: 'new-access',
       refreshToken: 'new-refresh',
     })
+  })
+
+  test('a late 401 from a concurrent request reuses the already rotated access token', async () => {
+    let oldRequests = 0
+    let refreshCalls = 0
+    let bothStarted!: () => void
+    let releaseLate!: () => void
+    const started = new Promise<void>(resolve => { bothStarted = resolve })
+    const late = new Promise<void>(resolve => { releaseLate = resolve })
+    const fetchOverride: typeof fetch = async (input, init) => {
+      if (String(input) === GROK_OAUTH_TOKEN_ENDPOINT) {
+        refreshCalls++
+        return Response.json({ access_token: 'new-access', refresh_token: 'new-refresh', expires_in: 3600 })
+      }
+      if (new Headers(init?.headers).get('Authorization') === 'Bearer access') {
+        if (++oldRequests === 1) await started
+        else { bothStarted(); await late }
+        return new Response('expired', { status: 401 })
+      }
+      return new Response('event: response.completed\ndata: {"response":{"id":"resp_retry","object":"response","created_at":1,"model":"grok-4.5","status":"completed","output":[]}}\n\n', {
+        headers: { 'Content-Type': 'text/event-stream' },
+      })
+    }
+    const wrapped = buildGrokFetch(fetchOverride, 'test')
+    const request = () => wrapped('https://api.anthropic.com/v1/messages', {
+      method: 'POST', body: JSON.stringify({ model: 'grok-4.5', max_tokens: 64, messages: [{ role: 'user', content: 'hello' }] }),
+    })
+    const first = request()
+    const second = request()
+    // The request that reaches the old-token endpoint first can vary with file I/O.
+    try {
+      expect((await Promise.race([first, second])).status).toBe(200)
+    } finally {
+      releaseLate()
+    }
+    expect((await Promise.all([first, second])).every(response => response.status === 200)).toBe(true)
+    expect(refreshCalls).toBe(1)
   })
 
   // Every turn of one conversation must land on the same cache entry, or the
@@ -466,3 +507,17 @@ function liveModel(
     ...overrides,
   }
 }
+
+describe('grok CLI identity', () => {
+  test('advertised version meets the gateway minimum (426 otherwise)', () => {
+    const parse = (v: string) => v.split('.').map(Number)
+    const [a, b] = [parse(GROK_CLI_VERSION), parse(GROK_CLI_MIN_VERSION)]
+    expect(a[0] - b[0] || a[1] - b[1] || a[2] - b[2]).toBeGreaterThanOrEqual(0)
+  })
+
+  test('user agent follows the official interactive format per platform', () => {
+    expect(buildGrokUserAgent('1.0.46', 'darwin', 'arm64')).toBe('grok-pager/1.0.46 grok-shell/1.0.46 (macos; aarch64)')
+    expect(buildGrokUserAgent('1.0.46', 'linux', 'x64')).toBe('grok-pager/1.0.46 grok-shell/1.0.46 (linux; x86_64)')
+    expect(buildGrokUserAgent('1.0.46', 'win32', 'x64')).toBe('grok-pager/1.0.46 grok-shell/1.0.46 (windows; x86_64)')
+  })
+})

@@ -4,7 +4,10 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { handleSessionsApi } from '../api/sessions.js'
 import { SessionService } from '../services/sessionService.js'
-import type { IndexedSessionRow, LocalIndexGateway } from '../services/localIndex/sessionIndex.js'
+import { createLocalIndexCoordinator } from '../services/localIndex/coordinator.js'
+import { openLocalIndexDatabase, type LocalIndexWriteOperation } from '../services/localIndex/database.js'
+import { createSessionIndex, type IndexedSessionRow, type LocalIndexGateway } from '../services/localIndex/sessionIndex.js'
+import { createSessionProjector } from '../services/localIndex/sessionProjector.js'
 import type { LocalIndexMode, LocalIndexStatus } from '../services/localIndex/types.js'
 import { sanitizePath } from '../../utils/sessionStoragePortable.js'
 
@@ -60,12 +63,138 @@ function request(params: Record<string, string>, method = 'GET') {
   return handleSessionsApi(new Request(url, { method }), url, ['api', 'sessions', 'project-history'])
 }
 
+function recentRequest(params: Record<string, string> = {}, method = 'GET') {
+  const url = new URL(`http://127.0.0.1/api/sessions/recent-history?${new URLSearchParams(params)}`)
+  return handleSessionsApi(new Request(url, { method }), url, ['api', 'sessions', 'recent-history'])
+}
+
 function sidebarRequest(params: Record<string, string>) {
   const url = new URL(`http://127.0.0.1/api/sessions?${new URLSearchParams(params)}`)
   return handleSessionsApi(new Request(url), url, ['api', 'sessions'])
 }
 
+async function newerIndex(rows: IndexedSessionRow[], customize: (db: LocalIndexWriteOperation) => void) {
+  const databasePath = path.join(configDir, 'cc-haha', 'db', 'index-v1.sqlite')
+  const database = openLocalIndexDatabase({ path: databasePath, scope: configDir })
+  try {
+    const index = createSessionIndex(database)
+    const projector = createSessionProjector({ database, index, scope: configDir, parserVersion: 18 })
+    for (const row of rows) {
+      await projector.projectSource({
+        path: row.transcriptPath, sessionId: row.id, projectPath: row.projectPath,
+        fallbackCreatedAt: row.createdAt, fallbackModifiedAt: row.modifiedAt,
+        fallbackWorkDir: row.workDir, modifiedAtMs: Date.parse(row.modifiedAt),
+      })
+    }
+    database.write(db => {
+      db.exec('ALTER TABLE sessions ADD COLUMN session_kind TEXT; PRAGMA user_version = 10')
+      customize(db)
+    })
+  } finally { database.close() }
+  const clock = { now: 0 }
+  const log: string[] = []
+  const coordinator = createLocalIndexCoordinator({
+    resolveMode: () => ({ mode: 'on', warningCode: null }),
+    resolveScope: () => configDir,
+    resolveDatabasePath: () => databasePath,
+    now: () => clock.now,
+    log: line => log.push(line),
+  })
+  const service = new SessionService(coordinator)
+  const internals = service as unknown as { scanSessionListSummary: (file: string, ...args: unknown[]) => Promise<unknown> }
+  const scan = spyOn(internals, 'scanSessionListSummary')
+  return { service, coordinator, databasePath, clock, log, scan }
+}
+
 describe('logical project session history', () => {
+  it('reuses only unchanged file summaries for sidebar, reference search and tab restore with a newer additive index', async () => {
+    const rows = await Promise.all([0, 1, 2, 3, 4].map(n => seed(n)))
+    const { service, coordinator, databasePath, clock, log, scan } = await newerIndex(rows, db => {
+      db.run('UPDATE source_files SET prefix_hash = ? WHERE path = ?', 'unknown', rows[4]!.transcriptPath)
+    })
+    const before = await fs.readFile(databasePath)
+    await fs.appendFile(rows[1]!.transcriptPath, JSON.stringify({ type: 'custom-title', customTitle: 'Updated' }) + '\n')
+    await fs.unlink(rows[2]!.transcriptPath)
+    const added = await seed(5)
+    try {
+      await coordinator.start()
+      await coordinator.start()
+      expect(coordinator.getPublicStatus()).toMatchObject({ state: 'degraded', lastErrorCode: 'SCHEMA_UNSUPPORTED' })
+      const [sidebar, tabs] = await Promise.all([service.listProjectPreviews(), service.listSessions({ limit: 200 })])
+      for (const result of [sidebar, tabs]) {
+        expect(result.sessions.map(row => row.title)).toEqual(['History 0', 'Updated', 'History 3', 'History 4', 'History 5'])
+        expect(result.total).toBe(5)
+      }
+      expect(scan.mock.calls.map(call => call[0]).sort()).toEqual([rows[1]!.transcriptPath, rows[4]!.transcriptPath, added.transcriptPath].sort())
+      expect(log.filter(line => line.startsWith('opening '))).toHaveLength(1)
+      expect(coordinator.isSessionScopeReady()).toBe(false)
+      expect(coordinator.getSessionEntryLocators?.(rows[0]!.transcriptPath)).toBeNull()
+      // An older saved tab outside the first page and the time-limited picker
+      // must not start another transcript pass after startup.
+      scan.mockClear()
+      expect((await service.listSessions({ limit: 1 })).sessions.map(row => row.id)).toEqual([idFor(0)])
+      expect((await service.getSessionSummary(idFor(3)))?.title).toBe('History 3')
+      expect((await service.searchSessionMetadata(idFor(0))).sessions.map(row => row.id)).toEqual([idFor(0)])
+      expect(scan).not.toHaveBeenCalled()
+      clock.now += 5001
+      await coordinator.start()
+      expect(log.filter(line => line.startsWith('opening '))).toHaveLength(2)
+      await fs.appendFile(rows[0]!.transcriptPath, JSON.stringify({ type: 'custom-title', customTitle: 'Changed later' }) + '\n')
+      expect((await service.searchSessionMetadata('Changed later')).sessions.map(row => row.id)).toEqual([idFor(0)])
+      expect(scan.mock.calls.map(call => call[0])).toEqual([rows[0]!.transcriptPath])
+    } finally {
+      scan.mockRestore()
+      await coordinator.stop()
+    }
+    expect((await fs.readFile(databasePath)).equals(before)).toBe(true)
+  })
+
+  it('falls back per file when newer index rows contain invalid workspace or search metadata', async () => {
+    const rows = await Promise.all([0, 1, 2, 3, 4].map(n => seed(n)))
+    const { service, coordinator, scan } = await newerIndex(rows, db => {
+      db.run('UPDATE sessions SET repository_json = ? WHERE session_id = ?', '{"repoRoot":42}', idFor(1))
+      db.run('UPDATE sessions SET worktree_session_json = ? WHERE session_id = ?', '{"originalCwd":[]}', idFor(2))
+      db.run('UPDATE sessions SET repository_json = ? WHERE session_id = ?', '{', idFor(3))
+      db.run('UPDATE sessions SET title = ? WHERE session_id = ?', new Uint8Array([1]), idFor(4))
+    })
+    try {
+      await coordinator.start()
+      for (const result of [await service.listProjectPreviews(), await service.listSessions()]) {
+        expect(result.sessions.map(item => item.title)).toEqual(rows.map(row => row.title))
+        expect(result.sessions.every(item => item.projectRoot === projectRoot)).toBe(true)
+      }
+      expect((await service.searchSessionMetadata('History')).total).toBe(rows.length)
+      expect(scan.mock.calls.map(call => call[0]).sort()).toEqual(rows.slice(1).map(row => row.transcriptPath).sort())
+    } finally {
+      scan.mockRestore()
+      await coordinator.stop()
+    }
+  })
+
+  it('ignores a stale projected title after an external title clear in an existing newer index', async () => {
+    const rows = await Promise.all([0, 1].map(n => seed(n)))
+    const title = (customTitle: string) => JSON.stringify({ type: 'custom-title', customTitle }) + '\n'
+    const staleTitle = 'Cleared custom title'
+    await fs.appendFile(rows[0]!.transcriptPath, title(staleTitle) + title(''))
+    await fs.appendFile(rows[1]!.transcriptPath, title('Kept'))
+    const { service, coordinator, scan } = await newerIndex(rows, db => {
+      // Simulate an already persisted projection from a writer that ignored empty titles.
+      db.run('UPDATE sessions SET title = ? WHERE session_id = ?', staleTitle, idFor(0))
+    })
+    try {
+      await coordinator.start()
+      for (const result of [await service.listProjectPreviews(), await service.listSessions()]) {
+        expect(result.sessions.map(row => row.title)).toEqual(['History 0', 'Kept'])
+      }
+      expect((await service.getSessionSummary(idFor(0)))?.title).toBe('History 0')
+      expect((await service.searchSessionMetadata(staleTitle)).total).toBe(0)
+      expect(scan.mock.calls.map(call => call[0])).toEqual([rows[0]!.transcriptPath])
+    } finally {
+      scan.mockRestore()
+      await coordinator.stop()
+    }
+  })
+
   it('hydrates only a bounded preview for every logical project', async () => {
     const anotherRoot = path.join(configDir, 'another-project')
     const rows = await Promise.all([
@@ -177,6 +306,45 @@ describe('logical project session history', () => {
     } finally { readIndex.mockRestore() }
   })
 
+  it('serves sidebar previews from a degraded index and reads only the failed transcripts from disk', async () => {
+    const rows = await Promise.all([0, 1, 2, 3].map(n => seed(n)))
+    // Row 1's index row is stale (its transcript was rewritten after its last
+    // successful projection); row 2 never reached the index.
+    const indexed = [rows[0]!, { ...rows[1]!, title: 'Stale 1', modifiedAt: '2030-01-01T00:00:00.000Z' }, rows[3]!]
+    const failedPaths = [rows[1]!.transcriptPath, rows[2]!.transcriptPath]
+    const index: LocalIndexGateway = {
+      ...gateway(indexed, 'on', 'degraded'),
+      getSourceScopedFailurePaths: () => failedPaths,
+    }
+    const service = new SessionService(index)
+    const readIndex = spyOn(index, 'listSessions')
+    const internals = service as unknown as { scanSessionListSummary: (filePath: string, ...args: unknown[]) => Promise<unknown> }
+    const scan = spyOn(internals, 'scanSessionListSummary')
+    try {
+      const preview = await service.listProjectPreviews(6)
+      expect(preview.sessions.map(session => [session.id, session.title])).toEqual(
+        rows.map((row, n) => [row.id, `History ${n}`]),
+      )
+      expect(preview.projects).toEqual([{ projectRoot, total: 4 }])
+      expect(readIndex).toHaveBeenCalled()
+      expect(scan.mock.calls.map(call => call[0]).sort()).toEqual([...failedPaths].sort())
+    } finally { readIndex.mockRestore(); scan.mockRestore() }
+  })
+
+  it('keeps scanning files for a degraded index whose failure is not tied to one transcript', async () => {
+    const rows = await Promise.all([0, 1, 2].map(n => seed(n)))
+    const index: LocalIndexGateway = {
+      ...gateway(rows.slice(0, 1), 'on', 'degraded'),
+      getSourceScopedFailurePaths: () => null,
+    }
+    const readIndex = spyOn(index, 'listSessions')
+    try {
+      const page = await new SessionService(index).listProjectHistory({ projectRoot })
+      expect(page.sessions.map(session => session.id)).toEqual(rows.map(row => row.id))
+      expect(readIndex).not.toHaveBeenCalled()
+    } finally { readIndex.mockRestore() }
+  })
+
   it('keeps building project history on indexed rows instead of scanning every JSONL', async () => {
     const rows = await Promise.all([0, 1, 2].map(n => seed(n)))
     const index = gateway(rows.slice(0, 1), 'on', 'building')
@@ -188,6 +356,18 @@ describe('logical project session history', () => {
       expect(page.sessions.map(session => session.id)).toEqual([rows[0]!.id])
       expect(scan).not.toHaveBeenCalled()
     } finally { scan.mockRestore() }
+  })
+
+  it('shows the first indexed row on the next sidebar poll before the sweep finishes', async () => {
+    let now = 0
+    const rows: IndexedSessionRow[] = []
+    const index = gateway(rows, 'on', 'building')
+    const service = new SessionService(index, { now: () => now })
+    expect((await service.listProjectPreviews()).sessions).toEqual([])
+    rows.push(await seed(0))
+    // lastUpdatedAt only changes at the end of the sweep.
+    now += 1500
+    expect((await service.listProjectPreviews()).sessions.map(row => row.id)).toEqual([idFor(0)])
   })
 
   it('discards a catalog built across a metadata mutation from another service', async () => {
@@ -284,5 +464,235 @@ describe('logical project session history', () => {
       await service.listProjectHistory({ projectRoot, limit: 1 })
       expect(roots).toHaveBeenCalledTimes(3)
     } finally { roots.mockRestore() }
+  })
+})
+
+it('refreshes indexed history and resolves parent and child rows separately after project registration', async () => {
+  const child = path.join(projectRoot, 'projects', '输入法')
+  await fs.mkdir(path.join(projectRoot, '.git'), { recursive: true })
+  await fs.mkdir(child, { recursive: true })
+  const rows = [await seed(900), await seed(901, { root: child }), await seed(902, { root: child })]
+  for (const row of rows) row.repository = { requestedWorkDir: row.workDir!, repoRoot: projectRoot, branch: 'fixture', worktree: false, baseRef: 'main' }
+  const service = new SessionService(gateway(rows, 'on'))
+  expect((await service.listProjectHistory({ projectRoot })).sessions).toHaveLength(3)
+  const { DesktopUiPreferencesService } = await import('../services/desktopUiPreferencesService.js')
+  await new DesktopUiPreferencesService().updateProjectDirectories({ workDir: child, additionalDirectories: [], createProject: true })
+  expect((await service.listProjectHistory({ projectRoot })).sessions.map(session => session.id)).toEqual([idFor(900)])
+  expect((await service.listProjectHistory({ projectRoot: child })).sessions.map(session => session.id)).toEqual([idFor(901), idFor(902)])
+  expect((await service.listProjectPreviews()).projects).toEqual([{ projectRoot, total: 1 }, { projectRoot: child, total: 2 }])
+})
+
+describe('pinned session preview hydration', () => {
+  it('always hydrates non-archived pinned sessions older than perProjectLimit without duplicating recent ones or including archived pins', async () => {
+    const rows = await Promise.all(Array.from({ length: 10 }, (_, n) => seed(n)))
+    const { DesktopUiPreferencesService } = await import('../services/desktopUiPreferencesService.js')
+    const { writeSessionArchive } = await import('../../utils/sessionArchiveStore.js')
+    const prefs = new DesktopUiPreferencesService()
+    // Pin #1 (inside top-2), #3 (inside limit*2 fallback tail but past limit),
+    // #8 (far past limit*2), and #9 (pinned + archived).
+    await prefs.updateSidebarPreferences({
+      pinnedSessions: [idFor(8), idFor(3), idFor(1), idFor(9)],
+    })
+    writeSessionArchive(configDir, idFor(9), true)
+
+    const service = new SessionService(gateway(rows, 'on'))
+    const internals = service as unknown as { hydrateIndexedSession: (...args: unknown[]) => Promise<unknown> }
+    const hydrate = spyOn(internals, 'hydrateIndexedSession')
+    try {
+      const preview = await service.listProjectPreviews(2)
+      // Pinned rows do not consume the per-project unpinned preview budget:
+      // unpinned top-2 are #0 and #2, plus non-archived pinned #1, #3, #8.
+      expect(preview.sessions.map(session => session.id)).toEqual([
+        idFor(0), idFor(1), idFor(2), idFor(3), idFor(8),
+      ])
+      expect(preview.projects).toEqual([
+        { projectRoot, total: 9, archivedTotal: 1 },
+      ])
+      expect(preview.total).toBe(9)
+      expect(hydrate).toHaveBeenCalledTimes(5)
+
+      // Updating pinnedSessions invalidates immediately on the next preview call without rebuilding catalog.
+      await prefs.updateSidebarPreferences({
+        pinnedSessions: [idFor(7)],
+      })
+      const updated = await service.listProjectPreviews(2)
+      expect(updated.sessions.map(session => session.id)).toEqual([
+        idFor(0), idFor(1), idFor(7),
+      ])
+    } finally {
+      hydrate.mockRestore()
+    }
+  })
+
+  it('keeps perProjectLimit unpinned sessions hydrated even when all newest sessions in a project are pinned', async () => {
+    const rows = await Promise.all(Array.from({ length: 14 }, (_, n) => seed(n)))
+    const { DesktopUiPreferencesService } = await import('../services/desktopUiPreferencesService.js')
+    await new DesktopUiPreferencesService().updateSidebarPreferences({
+      pinnedSessions: [idFor(0), idFor(1), idFor(2), idFor(3), idFor(4), idFor(5)],
+    })
+
+    const service = new SessionService(gateway(rows, 'on'))
+    const preview = await service.listProjectPreviews(6)
+
+    // 6 pinned (#0..#5) + 6 newest unpinned (#6..#11), never starving the project list.
+    expect(preview.sessions.map(session => session.id)).toEqual(
+      Array.from({ length: 12 }, (_, n) => idFor(n)),
+    )
+    expect(preview.projects).toEqual([{ projectRoot, total: 14 }])
+    expect(preview.total).toBe(14)
+  })
+
+  it('retries preview hydration when pinned sessions change mid-flight', async () => {
+    const rows = await Promise.all(Array.from({ length: 8 }, (_, n) => seed(n)))
+    const { DesktopUiPreferencesService } = await import('../services/desktopUiPreferencesService.js')
+    const prefs = new DesktopUiPreferencesService()
+    await prefs.updateSidebarPreferences({ pinnedSessions: [idFor(6)] })
+
+    const service = new SessionService(gateway(rows, 'on'))
+    const internals = service as unknown as {
+      hydrateIndexedSession: (row: IndexedSessionRow, ...args: unknown[]) => Promise<unknown>
+    }
+    const original = internals.hydrateIndexedSession.bind(service)
+    let mutated = false
+    const hydrate = spyOn(internals, 'hydrateIndexedSession').mockImplementation(async (row, ...rest) => {
+      if (!mutated && row.id === idFor(6)) {
+        mutated = true
+        await prefs.updateSidebarPreferences({ pinnedSessions: [idFor(7)] })
+      }
+      return original(row, ...rest)
+    })
+    try {
+      const preview = await service.listProjectPreviews(2)
+      expect(preview.sessions.map(session => session.id)).toEqual([
+        idFor(0), idFor(1), idFor(7),
+      ])
+    } finally {
+      hydrate.mockRestore()
+    }
+  })
+
+  it('always hydrates non-archived alwaysIncludeIds without consuming perProjectLimit or duplicating rows', async () => {
+    const rows = await Promise.all(Array.from({ length: 10 }, (_, n) => seed(n)))
+    const { writeSessionArchive } = await import('../../utils/sessionArchiveStore.js')
+    writeSessionArchive(configDir, idFor(9), true)
+
+    const service = new SessionService(gateway(rows, 'on'))
+    const preview = await service.listProjectPreviews(2, {
+      alwaysIncludeIds: new Set([idFor(0), idFor(7), idFor(9)]),
+    })
+
+    // #0 is already in top-2 (no duplicate), #1 stays in top-2, #7 is hydrated past limit,
+    // and archived #9 is excluded from active sidebar previews.
+    expect(preview.sessions.map(session => session.id)).toEqual([
+      idFor(0), idFor(1), idFor(7),
+    ])
+    expect(preview.projects).toEqual([
+      { projectRoot, total: 9, archivedTotal: 1 },
+    ])
+  })
+
+  it('includes live active sessions older than perProjectLimit in GET /api/sessions?view=sidebar', async () => {
+    await Promise.all(Array.from({ length: 8 }, (_, n) => seed(n)))
+    const { __markActiveTurnForTests, __resetWebSocketHandlerStateForTests } = await import('../ws/handler.js')
+    __markActiveTurnForTests(idFor(7))
+    try {
+      const response = await sidebarRequest({ view: 'sidebar', perProjectLimit: '2' })
+      expect(response.status).toBe(200)
+      const body = await response.json() as { sessions: Array<{ id: string }>; liveSessionIds?: string[] }
+      const ids = body.sessions.map(session => session.id)
+      expect(ids).toContain(idFor(0))
+      expect(ids).toContain(idFor(1))
+      expect(ids).toContain(idFor(7))
+      expect(ids.filter(id => id === idFor(7))).toHaveLength(1)
+      expect(body.liveSessionIds).toContain(idFor(7))
+    } finally {
+      __resetWebSocketHandlerStateForTests()
+    }
+  })
+})
+
+describe('global recent session history', () => {
+  it('paginates sessions across multiple projects in global reverse-chronological order and isolates archived rows', async () => {
+    const anotherRoot = path.join(configDir, 'another-project')
+    await fs.mkdir(anotherRoot, { recursive: true })
+    const rows = await Promise.all([
+      seed(0, { root: projectRoot }),
+      seed(1, { root: anotherRoot }),
+      seed(2, { root: projectRoot }),
+      seed(3, { root: projectRoot }),
+      seed(4, { root: anotherRoot }),
+      seed(5, { root: projectRoot }),
+    ])
+    const { writeSessionArchive } = await import('../../utils/sessionArchiveStore.js')
+    writeSessionArchive(configDir, idFor(3), true)
+
+    const service = new SessionService(gateway(rows, 'on'))
+    const first = await service.listRecentHistory({ limit: 2 })
+    expect(first.sessions.map(session => session.id)).toEqual([idFor(0), idFor(1)])
+    expect(first.nextCursor).toBeTruthy()
+
+    const second = await service.listRecentHistory({ limit: 2, cursor: first.nextCursor! })
+    expect(second.sessions.map(session => session.id)).toEqual([idFor(2), idFor(4)])
+    expect(second.nextCursor).toBeTruthy()
+
+    const third = await service.listRecentHistory({ limit: 2, cursor: second.nextCursor! })
+    expect(third.sessions.map(session => session.id)).toEqual([idFor(5)])
+    expect(third.nextCursor).toBeNull()
+
+    const archived = await service.listRecentHistory({ limit: 10, archived: true })
+    expect(archived.sessions.map(session => session.id)).toEqual([idFor(3)])
+    expect(archived.nextCursor).toBeNull()
+  })
+
+  it('rejects expired and cross-view cursors and validates GET /api/sessions/recent-history', async () => {
+    let now = 0
+    const rows = await Promise.all([0, 1, 2].map(n => seed(n)))
+    const service = new SessionService(gateway(rows, 'off'), { now: () => now })
+
+    const recentFirst = await service.listRecentHistory({ limit: 1 })
+    const projectFirst = await service.listProjectHistory({ projectRoot, limit: 1 })
+
+    // Cross-view cursor isolation: project cursor rejected by recent-history and vice versa.
+    await expect(service.listRecentHistory({ cursor: projectFirst.nextCursor! })).rejects.toMatchObject({ statusCode: 400 })
+    await expect(service.listProjectHistory({ projectRoot, cursor: recentFirst.nextCursor! })).rejects.toMatchObject({ statusCode: 400 })
+
+    // Snapshot TTL expiry returns 409.
+    now = 300_001
+    await expect(service.listRecentHistory({ cursor: recentFirst.nextCursor! })).rejects.toMatchObject({ statusCode: 409 })
+
+    // HTTP route validation, clamping, and method enforcement.
+    const ok = await recentRequest({ limit: '2' })
+    expect(ok.status).toBe(200)
+    const page1 = await ok.json() as { sessions: Array<{ id: string }>; nextCursor: string | null }
+    expect(page1.sessions.map(session => session.id)).toEqual([idFor(0), idFor(1)])
+    expect(page1.nextCursor).toBeTruthy()
+
+    const ok2 = await recentRequest({ limit: '2', cursor: page1.nextCursor! })
+    expect(ok2.status).toBe(200)
+    const page2 = await ok2.json() as { sessions: Array<{ id: string }>; nextCursor: string | null }
+    expect(page2.sessions.map(session => session.id)).toEqual([idFor(2)])
+    expect(page2.nextCursor).toBeNull()
+
+    // Boundary resume (beforeModifiedAt + beforeId) skips already-loaded pages on a fresh snapshot.
+    const resumed = await recentRequest({
+      limit: '2',
+      beforeModifiedAt: rows[1]!.modifiedAt,
+      beforeId: idFor(1),
+    })
+    expect(resumed.status).toBe(200)
+    const resumedBody = await resumed.json() as { sessions: Array<{ id: string }>; nextCursor: string | null }
+    expect(resumedBody.sessions.map(session => session.id)).toEqual([idFor(2)])
+    expect(resumedBody.nextCursor).toBeNull()
+
+    for (const params of [
+      { limit: '-1' },
+      { limit: '2junk' },
+      { cursor: 'not-a-cursor' },
+      { beforeId: idFor(0) },
+      { cursor: page1.nextCursor!, beforeModifiedAt: rows[0]!.modifiedAt, beforeId: idFor(0) },
+    ]) {
+      expect((await recentRequest(params)).status).toBe(400)
+    }
+    expect((await recentRequest({}, 'POST')).status).toBe(405)
   })
 })

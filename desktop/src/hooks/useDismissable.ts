@@ -84,6 +84,26 @@ export function useDismissable({
       onDismiss('escape')
     }
 
+    // Snapshot scroll offsets of ancestor containers at open time. Clicking or
+    // focusing a trigger near the edge of a scrollable modal body can adjust
+    // `scrollTop` during pointerdown and flush the queued async `scroll` event
+    // on the next frame — after the overlay has already anchored at the new
+    // coordinates. Ignore that stale scroll event when the ancestor has not
+    // moved since the overlay opened.
+    const ancestorScroll = new Map<HTMLElement, { top: number; left: number }>()
+    if (closeOnViewportChange) {
+      const roots = [...refs.map((ref) => ref.current), triggerRef?.current]
+      for (const root of roots) {
+        let node = root?.parentElement ?? null
+        while (node) {
+          if (!ancestorScroll.has(node)) {
+            ancestorScroll.set(node, { top: node.scrollTop, left: node.scrollLeft })
+          }
+          node = node.parentElement
+        }
+      }
+    }
+
     // Scrolling *the overlay* is not a viewport change. The listener is on
     // capture (nested scroll containers do not bubble), so without this an
     // overlay tall enough to need its own scrollbar closes the instant the user
@@ -93,11 +113,33 @@ export function useDismissable({
       // so the containment check has to be guarded rather than cast into place.
       const target = nativeEvent.target
       if (target instanceof Node && refs.some((ref) => ref.current?.contains(target))) return
+      if (target instanceof HTMLElement) {
+        const initial = ancestorScroll.get(target)
+        if (initial && target.scrollTop === initial.top && target.scrollLeft === initial.left) return
+      }
       onDismiss('scroll')
     }
     const handleResize = () => onDismiss('resize')
 
+    // A page inside a `<webview>` or `<iframe>` never reports its pointer
+    // events to this document: clicking into it only takes focus away from
+    // the window. Focus landing in embedded content outside the overlay is
+    // that same outside click. Read after the blur settles — Chromium blurs
+    // the window before it moves `activeElement` onto the frame.
+    let blurTimer: ReturnType<typeof setTimeout> | undefined
+    const handleWindowBlur = () => {
+      clearTimeout(blurTimer)
+      blurTimer = setTimeout(() => {
+        const active = document.activeElement
+        if (!active || (active.tagName !== 'WEBVIEW' && active.tagName !== 'IFRAME')) return
+        if (refs.some((ref) => ref.current?.contains(active))) return
+        if (triggerRef?.current?.contains(active)) return
+        onDismiss('outside')
+      }, 0)
+    }
+
     document.addEventListener(event, handlePointer, capture)
+    window.addEventListener('blur', handleWindowBlur)
     if (closeOnEscape) document.addEventListener('keydown', handleKey, stopEscapePropagation)
     if (closeOnViewportChange) {
       // Capture on scroll: scroll events from nested containers do not bubble.
@@ -106,6 +148,8 @@ export function useDismissable({
     }
 
     return () => {
+      clearTimeout(blurTimer)
+      window.removeEventListener('blur', handleWindowBlur)
       document.removeEventListener(event, handlePointer, capture)
       document.removeEventListener('keydown', handleKey, stopEscapePropagation)
       window.removeEventListener('scroll', handleScroll, true)

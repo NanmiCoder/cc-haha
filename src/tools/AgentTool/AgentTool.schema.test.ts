@@ -21,6 +21,8 @@ import {
   readTeamFile,
   type TeamFile,
 } from '../../utils/swarm/teamHelpers.js'
+import * as spawnMultiAgent from '../shared/spawnMultiAgent.js'
+import { createTeammateContext, runWithTeammateContext } from '../../utils/teammateContext.js'
 import * as agentToolUtils from './agentToolUtils.js'
 import { AgentTool, assertAgentTeamExists, inputSchema } from './AgentTool.js'
 import { GENERAL_PURPOSE_AGENT } from './built-in/generalPurposeAgent.js'
@@ -91,6 +93,176 @@ describe('AgentTool model schema', () => {
   })
 })
 
+describe('AgentTool ordinary subagents with name inside an active team session (#2158)', () => {
+  const prevSwarmsEnv = process.env.CC_HAHA_AGENT_TEAMS_ENABLED
+
+  beforeEach(() => {
+    process.env.CC_HAHA_AGENT_TEAMS_ENABLED = '1'
+  })
+
+  afterEach(() => {
+    if (prevSwarmsEnv === undefined) {
+      delete process.env.CC_HAHA_AGENT_TEAMS_ENABLED
+    } else {
+      process.env.CC_HAHA_AGENT_TEAMS_ENABLED = prevSwarmsEnv
+    }
+  })
+
+  async function setupTeamSessionContext(teamName: string) {
+    const teamFilePath = getTeamFilePath(teamName)
+    await mkdir(dirname(teamFilePath), { recursive: true })
+    await writeFile(teamFilePath, JSON.stringify({
+      name: teamName,
+      createdAt: Date.now(),
+      leadAgentId: `team-lead@${teamName}`,
+      members: [],
+    }))
+    let appState = {
+      ...getDefaultAppState(),
+      agentDefinitions: {
+        activeAgents: [GENERAL_PURPOSE_AGENT],
+        allAgents: [GENERAL_PURPOSE_AGENT],
+      },
+      teamContext: {
+        teamName,
+        teamFilePath,
+        leadAgentId: `team-lead@${teamName}`,
+        teammates: {},
+      },
+    }
+    const toolUseContext = {
+      options: {
+        mainLoopModel: 'sonnet',
+        tools: [],
+        mcpClients: [],
+        agentDefinitions: appState.agentDefinitions,
+      },
+      getAppState: () => appState,
+      setAppState: (update: (prev: typeof appState) => typeof appState) => {
+        appState = update(appState)
+      },
+      messages: [],
+      toolUseId: 'toolu_named_subagent',
+    } as unknown as ToolUseContext
+    return { toolUseContext, getAppState: () => appState }
+  }
+
+  test.each([undefined, '', '   '])('runs a named Agent call without explicit team_name (%p) as an ordinary subagent instead of spawning a teammate', async (omittedTeamName) => {
+    const { toolUseContext, getAppState } = await setupTeamSessionContext('active-team')
+    const spawnTeammateSpy = spyOn(spawnMultiAgent, 'spawnTeammate').mockResolvedValue({
+      data: {
+        staged: true,
+        teammate_id: '',
+        agent_id: '',
+        agent_type: 'general-purpose',
+        name: 'audit-skills',
+        team_name: 'active-team',
+        tmux_session_name: '',
+        tmux_window_name: '',
+        tmux_pane_id: '',
+      },
+    })
+    spyOn(localAgentTask, 'registerAsyncAgent').mockImplementation(params => ({
+      agentId: params.agentId ?? 'ordinary-subagent-1',
+      abortController: new AbortController(),
+    }) as never)
+    spyOn(agentToolUtils, 'runAsyncAgentLifecycle').mockResolvedValue(undefined)
+    spyOn(runAgentModule, 'runAgent').mockImplementation(
+      (async function* () {}) as typeof runAgentModule.runAgent,
+    )
+
+    const result = await AgentTool.call(
+      {
+        description: 'Audit skills paths',
+        prompt: 'Inspect skill paths.',
+        name: 'audit-skills',
+        team_name: omittedTeamName,
+        subagent_type: GENERAL_PURPOSE_AGENT.agentType,
+        run_in_background: true,
+      },
+      toolUseContext,
+      (async () => ({ behavior: 'allow' })) as never,
+      createAssistantMessage({ content: 'Launch named ordinary subagent.' }),
+    )
+
+    expect(spawnTeammateSpy).not.toHaveBeenCalled()
+    expect(result.data).toMatchObject({
+      isAsync: true,
+      status: 'async_launched',
+    })
+    const launchedId = (result.data as { agentId: string }).agentId
+    expect(launchedId).toBeTruthy()
+    expect(getAppState().agentNameRegistry.get('audit-skills')).toBe(launchedId)
+  })
+
+  test('still spawns a teammate when both team_name and name are explicitly provided', async () => {
+    const { toolUseContext } = await setupTeamSessionContext('active-team')
+    const spawnTeammateSpy = spyOn(spawnMultiAgent, 'spawnTeammate').mockResolvedValue({
+      data: {
+        staged: true,
+        plan_id: 'plan-1',
+        revision: 2,
+        teammate_id: '',
+        agent_id: '',
+        agent_type: 'general-purpose',
+        name: 'worker-2',
+        team_name: 'active-team',
+        tmux_session_name: '',
+        tmux_window_name: '',
+        tmux_pane_id: '',
+      },
+    })
+
+    const result = await AgentTool.call(
+      {
+        description: 'Add worker to team',
+        prompt: 'Join active-team.',
+        name: 'worker-2',
+        team_name: 'active-team',
+        subagent_type: GENERAL_PURPOSE_AGENT.agentType,
+      },
+      toolUseContext,
+      (async () => ({ behavior: 'allow' })) as never,
+      createAssistantMessage({ content: 'Spawn explicit teammate.' }),
+    )
+
+    expect(spawnTeammateSpy).toHaveBeenCalledTimes(1)
+    expect(result.data).toMatchObject({
+      status: 'teammate_staged',
+      name: 'worker-2',
+      team_name: 'active-team',
+    })
+  })
+
+  test('still blocks in-process teammates from spawning background subagents even when team_name is omitted', async () => {
+    const { toolUseContext } = await setupTeamSessionContext('active-team')
+    const teammateCtx = createTeammateContext({
+      agentId: 'worker@active-team',
+      agentName: 'worker',
+      teamName: 'active-team',
+      planModeRequired: false,
+      parentSessionId: 'lead-session',
+      abortController: new AbortController(),
+    })
+
+    await expect(
+      runWithTeammateContext(teammateCtx, () =>
+        AgentTool.call(
+          {
+            description: 'Background helper',
+            prompt: 'Run in background.',
+            subagent_type: GENERAL_PURPOSE_AGENT.agentType,
+            run_in_background: true,
+          },
+          toolUseContext,
+          (async () => ({ behavior: 'allow' })) as never,
+          createAssistantMessage({ content: 'Try background agent from in-process teammate.' }),
+        ),
+      ),
+    ).rejects.toThrow('In-process teammates cannot spawn background agents')
+  })
+})
+
 describe('AgentTool team spawn preflight', () => {
   test('rejects a missing team without leaving a phantom config', async () => {
     await expect(mutateTeamFileAsync('missing-team', () => {})).rejects.toThrow(
@@ -130,6 +302,75 @@ describe('AgentTool team spawn preflight', () => {
     expect(JSON.parse(await readFile(teamFilePath, 'utf-8')).description).toBe(
       'updated',
     )
+  })
+})
+
+describe('AgentTool members staged for team review (#1856)', () => {
+  const STAGING_MESSAGE =
+    'Member recorded in the team draft, NOT started. Complete all members and tasks, then submit the whole plan with TeamPlan. Only human confirmation starts execution.'
+  // The shape spawnTeammate returns when a review-required team records the
+  // member in its draft plan instead of starting it.
+  const staged = {
+    status: 'teammate_staged',
+    prompt: 'Fix the touch gesture arbitration bugs.',
+    staged: true,
+    plan_id: 'plan-follow-up',
+    revision: 3,
+    message: STAGING_MESSAGE,
+    teammate_id: '',
+    agent_id: '',
+    agent_type: 'general-purpose',
+    name: 'fix-touch',
+    team_name: 'inkbook',
+    model: 'deepseek-v4-flash',
+    tmux_session_name: '',
+    tmux_window_name: '',
+    tmux_pane_id: '',
+  }
+
+  test('hands the lead the staging guidance and draft revision instead of failing the call', () => {
+    const rendered = AgentTool.mapToolResultToToolResultBlockParam(
+      staged as never,
+      'toolu_staged_member',
+    )
+
+    expect(rendered).toEqual({
+      tool_use_id: 'toolu_staged_member',
+      type: 'tool_result',
+      content: [{
+        type: 'text',
+        text: [
+          STAGING_MESSAGE,
+          'name: fix-touch',
+          'team_name: inkbook',
+          'plan_id: plan-follow-up',
+          'revision: 3 (use it as TeamPlan expected_revision)',
+        ].join('\n'),
+      }],
+    })
+  })
+
+  test('still reports a started teammate as spawned', () => {
+    const rendered = AgentTool.mapToolResultToToolResultBlockParam(
+      { ...staged, status: 'teammate_spawned', staged: undefined, teammate_id: 'fix-touch@inkbook' } as never,
+      'toolu_spawned_member',
+    )
+
+    expect(JSON.stringify(rendered)).toContain('Spawned successfully.')
+    expect(JSON.stringify(rendered)).not.toContain('NOT started')
+  })
+
+  test('missing optional staged metadata keeps recovery guidance without inventing a revision', () => {
+    const rendered = AgentTool.mapToolResultToToolResultBlockParam(
+      { ...staged, message: undefined, team_name: undefined, plan_id: undefined, revision: undefined } as never,
+      'toolu_staged_fallback',
+    )
+    const text = JSON.stringify(rendered)
+    expect(text).toContain(STAGING_MESSAGE)
+    expect(text).toContain('name: fix-touch')
+    expect(text).not.toContain('undefined')
+    expect(text).not.toContain('plan_id:')
+    expect(text).not.toContain('revision:')
   })
 })
 

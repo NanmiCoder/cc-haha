@@ -8,12 +8,15 @@ import { execFileSync } from 'node:child_process'
 import * as path from 'node:path'
 import * as os from 'node:os'
 import { SessionService, sessionService } from '../services/sessionService.js'
+import { sameResolvedPath } from '../api/sessions.js'
+import { DesktopUiPreferencesService } from '../services/desktopUiPreferencesService.js'
 import {
   createRepositoryBranch,
   getRepositoryContext,
   prepareSessionWorkspace,
 } from '../services/repositoryLaunchService.js'
 import { conversationService } from '../services/conversationService.js'
+import * as boundedSessionHistory from '../services/boundedSessionHistory.js'
 import { clearCommandsCache } from '../../commands.js'
 import { parseJSONL } from '../../utils/json.js'
 import { formatSessionCollaborationPrompt } from '../../utils/sessionCollaborationEnvelope.js'
@@ -22,7 +25,11 @@ import { sanitizePath } from '../../utils/sessionStoragePortable.js'
 import { clearInstalledPluginsCache } from '../../utils/plugins/installedPluginsManager.js'
 import { clearPluginCache } from '../../utils/plugins/pluginLoader.js'
 import { resetSettingsCache } from '../../utils/settings/settingsCache.js'
-import { updateSessionSlashCommands } from '../ws/handler.js'
+import {
+  __markActiveTurnForTests,
+  __resetWebSocketHandlerStateForTests,
+  updateSessionSlashCommands,
+} from '../ws/handler.js'
 import { reduceTranscript } from '../services/localIndex/transcriptReducer.js'
 import { openLocalIndexDatabase } from '../services/localIndex/database.js'
 import { readSessionEntriesByLocator } from '../services/localIndex/sessionEntries.js'
@@ -576,6 +583,39 @@ describe('SessionService', () => {
     await expect(fs.access(collaborationTranscript)).resolves.toBeNull()
   })
 
+  it('keeps the live transcript when another project directory name reaches the same file', async () => {
+    // At system/init the CLI has not flushed the turn yet, so its own file is
+    // still metadata-only. Reaching it through a second directory name must not
+    // make it look like a stray placeholder.
+    const sessionId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+    const transcript = await writeSessionFile('-tmp-worktree', sessionId, [
+      makeSnapshotEntry(),
+      { type: 'session-meta', isMeta: true, workDir: '/tmp/worktree', timestamp: '2026-01-01T00:00:00.000Z' },
+    ])
+    const aliasDir = path.join(tmpDir, 'projects', '-tmp-alias')
+    await fs.mkdir(aliasDir, { recursive: true })
+    await fs.link(transcript, path.join(aliasDir, `${sessionId}.jsonl`))
+
+    expect(await service.deletePlaceholderSessionFiles(sessionId, '/tmp/worktree')).toBe(0)
+    await expect(fs.access(transcript)).resolves.toBeNull()
+  })
+
+  it('keeps the live transcript when the project directory differs only by case on a case-insensitive file system', async () => {
+    const sessionId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+    // Windows and default macOS volumes resolve both spellings to one folder;
+    // readdir reports the spelling it was created with.
+    const transcript = await writeSessionFile('-tmp-Worktree', sessionId, [
+      makeSnapshotEntry(),
+      { type: 'session-meta', isMeta: true, workDir: '/tmp/Worktree', timestamp: '2026-01-01T00:00:00.000Z' },
+    ])
+    const caseInsensitive = await fs.access(path.join(tmpDir, 'projects', '-tmp-worktree', `${sessionId}.jsonl`))
+      .then(() => true, () => false)
+    if (!caseInsensitive) return
+
+    expect(await service.deletePlaceholderSessionFiles(sessionId, '/tmp/worktree')).toBe(0)
+    await expect(fs.access(transcript)).resolves.toBeNull()
+  })
+
   it('prefers a transcript with an oversized turn over a newer metadata-only placeholder', async () => {
     const sessionId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
     const transcript = await writeSessionFile('-tmp-large-transcript', sessionId, [
@@ -584,6 +624,64 @@ describe('SessionService', () => {
     await writeSessionFile('-tmp-large-placeholder', sessionId, [makeSnapshotEntry()])
 
     expect((await service.findSessionFile(sessionId))?.filePath).toBe(transcript)
+  })
+
+  // Every session route resolves its file first. Reading the whole transcript
+  // here made each history page of a long session cost a full parse, so a
+  // 2,500-message session reopened in quadratic time.
+  describe('session file lookup cost', () => {
+    const sessionId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+
+    function countDeliveredRecords() {
+      const delivered = new Map<string, number>()
+      const original = boundedSessionHistory.streamBoundedHistory
+      const spy = spyOn(boundedSessionHistory, 'streamBoundedHistory').mockImplementation(
+        (filePath, onEntry, signal, options) => original(filePath, (...args) => {
+          delivered.set(filePath, (delivered.get(filePath) ?? 0) + 1)
+          onEntry(...args)
+        }, signal, options),
+      )
+      return { delivered, spy }
+    }
+
+    it('resolves a lone transcript without reading its records', async () => {
+      const transcript = await writeSessionFile('-tmp-lone', sessionId, [
+        makeSnapshotEntry(),
+        ...Array.from({ length: 50 }, (_, n) => makeUserEntry(`turn ${n}`)),
+      ])
+      const { delivered, spy } = countDeliveredRecords()
+      try {
+        expect((await service.findSessionFile(sessionId))?.filePath).toBe(transcript)
+        expect(delivered.size).toBe(0)
+      } finally { spy.mockRestore() }
+    })
+
+    it('stops reading a candidate at its first conversation record', async () => {
+      const transcript = await writeSessionFile('-tmp-long-worktree', sessionId, [
+        makeSnapshotEntry(),
+        makeUserEntry('first turn'),
+        ...Array.from({ length: 200 }, (_, n) => makeAssistantEntry(`reply ${n}`)),
+      ])
+      const placeholder = await writeSessionFile('-tmp-newer-placeholder', sessionId, [makeSnapshotEntry()])
+      const later = new Date(Date.now() + 60_000)
+      await fs.utimes(placeholder, later, later)
+      const { delivered, spy } = countDeliveredRecords()
+      try {
+        expect((await service.findSessionFile(sessionId))?.filePath).toBe(transcript)
+        expect(delivered.get(transcript)).toBe(2)
+        expect(delivered.get(placeholder)).toBe(1)
+      } finally { spy.mockRestore() }
+    })
+
+    it('still recognizes a conversation on a final line without a newline', async () => {
+      const transcript = await writeSessionFile('-tmp-unterminated', sessionId, [makeSnapshotEntry()])
+      await fs.appendFile(transcript, JSON.stringify(makeUserEntry('last turn')))
+      const placeholder = await writeSessionFile('-tmp-unterminated-placeholder', sessionId, [makeSnapshotEntry()])
+      const later = new Date(Date.now() + 60_000)
+      await fs.utimes(placeholder, later, later)
+
+      expect((await service.findSessionFile(sessionId))?.filePath).toBe(transcript)
+    })
   })
 
   it('should return empty list when no sessions exist', async () => {
@@ -929,6 +1027,7 @@ describe('SessionService', () => {
 
     expect(scanned).toEqual(reduced.summary)
     expect(scanned).toEqual({
+      agentProfile: 'standard',
       title: 'Canonical parity title',
       createdAt: '2026-07-01T01:00:00.000Z',
       modifiedAt: '2026-07-01T02:05:00.000Z',
@@ -1246,7 +1345,7 @@ describe('SessionService', () => {
     ))).toBe(true)
   })
 
-  it('should not coalesce in-flight session list scans across config scopes', async () => {
+  it.each([false, true])('should not coalesce in-flight session list scans across config scopes (archived=%s)', async (archived) => {
     const scopeRoot = path.join(tmpDir, 'session-list-request-scopes')
     const firstConfigDir = path.join(scopeRoot, 'first')
     const secondConfigDir = path.join(scopeRoot, 'second')
@@ -1269,6 +1368,17 @@ describe('SessionService', () => {
       '24300001-bbbb-cccc-dddd-eeeeeeeeeeee',
       'Second in-flight scope',
     )
+    if (archived) {
+      for (const [configDir, id] of [
+        [firstConfigDir, '24300000-bbbb-cccc-dddd-eeeeeeeeeeee'],
+        [secondConfigDir, '24300001-bbbb-cccc-dddd-eeeeeeeeeeee'],
+      ] as const) {
+        await fs.mkdir(path.join(configDir, 'cc-haha'), { recursive: true })
+        await fs.writeFile(path.join(configDir, 'cc-haha', 'session-archives.json'), JSON.stringify({
+          schemaVersion: 1, sessions: { [id]: { archived: true } },
+        }))
+      }
+    }
 
     const serviceWithSpy = service as unknown as {
       scanSessionListSummary: (...args: unknown[]) => Promise<unknown>
@@ -1291,10 +1401,10 @@ describe('SessionService', () => {
     }
 
     process.env.CLAUDE_CONFIG_DIR = firstConfigDir
-    const firstScopeRequest = service.listSessions({ limit: 10, offset: 0 })
+    const firstScopeRequest = service.listSessions({ limit: 10, offset: 0, archived })
     await firstScanStarted
     process.env.CLAUDE_CONFIG_DIR = secondConfigDir
-    const secondScopeRequest = service.listSessions({ limit: 10, offset: 0 })
+    const secondScopeRequest = service.listSessions({ limit: 10, offset: 0, archived })
     await new Promise(resolve => setTimeout(resolve, 10))
     releaseFirstScan()
 
@@ -1601,6 +1711,18 @@ describe('SessionService', () => {
 
     const messages = await service.getSessionMessages(sessionId)
     expect(messages).toHaveLength(2)
+  })
+
+  it('preserves API error identity and provider details when reading transcript history', async () => {
+    const sessionId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+    await writeSessionFile('-tmp-project', sessionId, [
+      makeSnapshotEntry(),
+      { ...makeAssistantEntry('API Error: Go usage limit exceeded'), isApiErrorMessage: true, error: 'billing_error' },
+      makeAssistantEntry('A normal answer mentioning API Error.'),
+    ])
+    const messages = await service.getSessionMessages(sessionId)
+    expect(messages[0]).toMatchObject({ type: 'assistant', isApiErrorMessage: true, error: 'billing_error' })
+    expect(messages[1]).not.toHaveProperty('isApiErrorMessage')
   })
 
   it('preserves structured toolUseResult metadata for AskUserQuestion answers', async () => {
@@ -2223,7 +2345,7 @@ describe('SessionService', () => {
     ])
   })
 
-  it('should hide task-notification turns and their automatic responses from history', async () => {
+  it('should project the task-notification turn as a status and keep everything the assistant does after it', async () => {
     const sessionId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
     const firstUserId = crypto.randomUUID()
     const firstAssistantId = crypto.randomUUID()
@@ -2253,7 +2375,7 @@ describe('SessionService', () => {
         parentUuid: firstAssistantId,
       },
       {
-        ...makeAssistantEntry('旧后台任务通知，无需处理', taskNotificationId),
+        ...makeAssistantEntry('后台命令跑完了，我来重启服务', taskNotificationId),
         uuid: taskAssistantId,
       },
       {
@@ -2279,7 +2401,7 @@ describe('SessionService', () => {
         timestamp: '2026-01-01T00:03:00.000Z',
       },
       {
-        ...makeAssistantEntry('后台任务触发的工具调用完成', taskToolResultId),
+        ...makeAssistantEntry('服务已重启', taskToolResultId),
         uuid: taskAfterToolId,
       },
       {
@@ -2298,13 +2420,27 @@ describe('SessionService', () => {
     expect(messages.map((message) => message.id)).toEqual([
       firstUserId,
       firstAssistantId,
+      taskNotificationId,
+      taskAssistantId,
+      taskToolUseMessageId,
+      taskToolResultId,
+      taskAfterToolId,
       realFollowUpId,
       realAssistantId,
     ])
+    expect(messages[2]).toEqual({
+      id: taskNotificationId,
+      type: 'system',
+      content: {
+        subtype: 'background_continue',
+        notifications: [{ taskId: 'bg-1', status: 'completed', summary: 'Background command completed' }],
+      },
+      timestamp: '2026-01-01T00:01:00.000Z',
+    })
     expect(JSON.stringify(messages)).not.toContain('<task-notification>')
-    expect(JSON.stringify(messages)).not.toContain('旧后台任务通知')
-    expect(JSON.stringify(messages)).not.toContain('server restarted')
-    expect(JSON.stringify(messages)).not.toContain('后台任务触发的工具调用完成')
+    expect(JSON.stringify(messages)).toContain('后台命令跑完了，我来重启服务')
+    expect(JSON.stringify(messages)).toContain('server restarted')
+    expect(JSON.stringify(messages)).toContain('服务已重启')
     expect(taskNotifications).toEqual([
       {
         taskId: 'bg-1',
@@ -2314,6 +2450,126 @@ describe('SessionService', () => {
         timestamp: '2026-01-01T00:01:00.000Z',
       },
     ])
+  })
+
+  it('keeps the model reply to a background-task notification and hides only the notification itself (#1389)', async () => {
+    // Shapes copied from a real desktop session: a background shell finished, the CLI queued a
+    // <task-notification> user turn, and DeepSeek answered it with an (empty) thinking block plus text.
+    const sessionId = 'bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee'
+    const userId = crypto.randomUUID()
+    const dispatchedId = crypto.randomUUID()
+    const notificationId = crypto.randomUUID()
+    const thinkingId = crypto.randomUUID()
+    const replyId = crypto.randomUUID()
+    const secondNotificationId = crypto.randomUUID()
+    const secondReplyId = crypto.randomUUID()
+    const notification = (taskId: string) => [
+      '<task-notification>',
+      `<task-id>${taskId}</task-id>`,
+      `<tool-use-id>call_${taskId}</tool-use-id>`,
+      `<output-file>/tmp/${taskId}.output</output-file>`,
+      '<status>completed</status>',
+      `<summary>Background command "sleep then write ${taskId}" completed (exit code 0)</summary>`,
+      '</task-notification>',
+    ].join('\n')
+
+    await writeSessionFile('-tmp-notification-reply', sessionId, [
+      makeSnapshotEntry(),
+      { ...makeUserEntry('start two background commands', userId), parentUuid: null },
+      { ...makeAssistantEntry('dispatched', userId), uuid: dispatchedId },
+      {
+        type: 'cc-haha-task-notification',
+        isMeta: true,
+        taskNotification: {
+          taskId: 'alpha',
+          toolUseId: 'call_alpha',
+          status: 'completed',
+          summary: 'Background command "sleep then write alpha" completed (exit code 0)',
+          timestamp: '2026-01-01T00:03:00.000Z',
+        },
+        timestamp: '2026-01-01T00:03:00.000Z',
+      },
+      { ...makeUserEntry(notification('alpha'), notificationId), parentUuid: dispatchedId },
+      {
+        ...makeAssistantEntry('', notificationId),
+        uuid: thinkingId,
+        message: {
+          role: 'assistant',
+          model: 'deepseek-flash',
+          id: 'msg_thinking_alpha',
+          content: [{ type: 'thinking', thinking: '', signature: 'sig' }],
+        },
+      },
+      { ...makeAssistantEntry('alpha finished: ALPHA_DONE', thinkingId), uuid: replyId },
+      { ...makeUserEntry(notification('bravo'), secondNotificationId), parentUuid: replyId },
+      { ...makeAssistantEntry('bravo finished: BRAVO_DONE', secondNotificationId), uuid: secondReplyId },
+    ])
+
+    const messages = await service.getSessionMessages(sessionId)
+    const rendered = JSON.stringify(messages)
+
+    expect(rendered).not.toContain('<task-notification>')
+    expect(rendered).toContain('alpha finished: ALPHA_DONE')
+    expect(rendered).toContain('bravo finished: BRAVO_DONE')
+    expect(messages.map((message) => message.id)).toEqual(expect.arrayContaining([
+      userId,
+      dispatchedId,
+      replyId,
+      secondReplyId,
+    ]))
+    // The cards for the finished tasks still come from the notification data, not from the hidden message.
+    expect((await service.getSessionTaskNotifications(sessionId)).map((item) => item.taskId)).toEqual(
+      expect.arrayContaining(['alpha', 'bravo']),
+    )
+  })
+
+  it('projects the isMeta batch of settled agents as one status listing every agent', async () => {
+    // print.ts joins settled local_agent notifications into one isMeta prompt.
+    const sessionId = 'cccccccc-bbbb-4ccc-8ddd-eeeeeeeeeeee'
+    const userId = crypto.randomUUID()
+    const dispatchedId = crypto.randomUUID()
+    const batchId = crypto.randomUUID()
+    const replyId = crypto.randomUUID()
+    const notification = (taskId: string, status: string, summary: string) => [
+      '<task-notification>',
+      `<task-id>${taskId}</task-id>`,
+      `<tool-use-id>call_${taskId}</tool-use-id>`,
+      '<task-type>local_agent</task-type>',
+      `<status>${status}</status>`,
+      `<summary>${summary}</summary>`,
+      '<result>long agent report</result>',
+      '</task-notification>',
+    ].join('\n')
+
+    await writeSessionFile('-tmp-agent-batch', sessionId, [
+      makeSnapshotEntry(),
+      { ...makeUserEntry('review in parallel', userId), parentUuid: null },
+      { ...makeAssistantEntry('two agents started', userId), uuid: dispatchedId },
+      {
+        ...makeUserEntry([
+          notification('agent-a', 'completed', 'Agent "Review API" completed'),
+          notification('agent-b', 'killed', 'Agent "Review UI" was stopped'),
+        ].join('\n'), batchId),
+        isMeta: true,
+        parentUuid: dispatchedId,
+      },
+      { ...makeAssistantEntry('both reviews are in', batchId), uuid: replyId },
+    ])
+
+    const messages = await service.getSessionMessages(sessionId)
+
+    expect(messages.map((message) => message.id)).toEqual([userId, dispatchedId, batchId, replyId])
+    expect(messages[2]).toMatchObject({
+      type: 'system',
+      content: {
+        subtype: 'background_continue',
+        notifications: [
+          { taskId: 'agent-a', status: 'completed', summary: 'Agent "Review API" completed' },
+          { taskId: 'agent-b', status: 'stopped', summary: 'Agent "Review UI" was stopped' },
+        ],
+      },
+    })
+    expect(JSON.stringify(messages)).not.toContain('long agent report')
   })
 
   it('uses bounded locators for snapshots and task notifications with safe fallback', async () => {
@@ -2416,7 +2672,10 @@ describe('SessionService', () => {
       serveWrongEmptyFingerprint = false
 
       const callsBeforeFullHistory = locatorCalls
-      expect(await indexedService.getSessionMessages(sessionId)).toHaveLength(0)
+      expect((await indexedService.getSessionMessages(sessionId)).map(message => message.id)).toEqual([
+        'task-notification-locator',
+        expect.any(String),
+      ])
       expect(locatorCalls).toBe(callsBeforeFullHistory)
 
       mode = 'shadow'
@@ -2704,6 +2963,63 @@ describe('SessionService', () => {
 
     await service.clearSessionTranscript(sessionId, workDir, 'auto')
     expect((await service.getSessionLaunchInfo(sessionId))?.permissionMode).toBe('auto')
+  })
+
+  it('keeps exactly the effective runtime selection across clear, so effort reset to auto stays auto', async () => {
+    type RuntimeMetadata = Parameters<SessionService['appendSessionMetadata']>[1]
+    const histories: Array<{ name: string, appends: Array<Omit<RuntimeMetadata, 'workDir'>> }> = [
+      // Choosing auto writes a complete selection without an effort override.
+      { name: 'high then auto', appends: [
+        { runtimeProviderId: 'provider-a', runtimeModelId: 'model-a', effortLevel: 'high', openAIFastMode: false },
+        { runtimeProviderId: 'provider-a', runtimeModelId: 'model-a', openAIFastMode: false },
+      ] },
+      { name: 'auto then max', appends: [
+        { runtimeProviderId: 'provider-a', runtimeModelId: 'model-a', openAIFastMode: false },
+        { runtimeProviderId: 'provider-a', runtimeModelId: 'model-a', effortLevel: 'max', openAIFastMode: false },
+      ] },
+      { name: 'Fast on, then another provider', appends: [
+        { runtimeProviderId: 'openai-official', runtimeModelId: 'gpt-fixture', effortLevel: 'xhigh', openAIFastMode: true },
+        { runtimeProviderId: null, runtimeModelId: 'claude-fixture', openAIFastMode: false },
+      ] },
+      { name: 'partial patches keep earlier values', appends: [
+        { runtimeProviderId: 'provider-a', runtimeModelId: 'model-a', effortLevel: 'low', openAIFastMode: false },
+        { permissionMode: 'acceptEdits' },
+        { runtimeModelId: 'model-b' },
+      ] },
+    ]
+    const runtimeOf = (info: Awaited<ReturnType<SessionService['getSessionLaunchInfo']>> | SessionListSummary | null | undefined) => ({
+      runtimeProviderId: info?.runtimeProviderId,
+      runtimeModelId: info?.runtimeModelId,
+      effortLevel: info?.effortLevel,
+      openAIFastMode: info?.openAIFastMode,
+    })
+
+    for (const history of histories) {
+      const requestedWorkDir = path.join(tmpDir, `clear-runtime-${history.name.replace(/\W+/g, '-')}`)
+      await fs.mkdir(requestedWorkDir, { recursive: true })
+      const { sessionId, workDir } = await service.createSession(requestedWorkDir, undefined, 'default')
+      for (const metadata of history.appends) await service.appendSessionMetadata(sessionId, { workDir, ...metadata })
+      const info = await service.getSessionLaunchInfo(sessionId)
+      await fs.appendFile(info!.filePath, JSON.stringify({ type: 'session-meta', futureExtension: { keep: history.name } }) + '\n')
+      const before = runtimeOf(await new SessionService().getSessionLaunchInfo(sessionId))
+
+      await service.clearSessionTranscript(sessionId, workDir, 'default')
+
+      const after = await new SessionService().getSessionLaunchInfo(sessionId)
+      expect({ history: history.name, runtime: runtimeOf(after) }).toEqual({ history: history.name, runtime: before })
+      const lines = (await fs.readFile(after!.filePath, 'utf8')).trim().split('\n')
+      const metas = lines.map(line => JSON.parse(line)).filter(entry => entry.type === 'session-meta')
+      expect(metas).toHaveLength(1)
+      expect(metas[0]).toMatchObject({ agentProfile: 'standard', futureExtension: { keep: history.name } })
+      // The local index reducer behind the session list reads the same selection.
+      let byteStart = 0
+      const reduced = reduceTranscript(lines.map((line) => {
+        const chunk = { text: `${line}\n`, byteStart, completeLine: true }
+        byteStart += Buffer.byteLength(chunk.text)
+        return chunk
+      }))
+      expect({ history: history.name, runtime: runtimeOf(reduced.summary) }).toEqual({ history: history.name, runtime: before })
+    }
   })
 
   it('should expose the latest runtime selection in the session list', async () => {
@@ -3739,6 +4055,78 @@ describe('SessionService', () => {
         totalOutputTokens: 5,
       })
   })
+
+  it('shows the provider fallback window as the context window of a session without a running CLI', async () => {
+    // deepseek-v4-flash is 1M in the built-in table. Capping the provider's
+    // fallback window lowers compaction, and the window shown has to follow.
+    const sessionId = crypto.randomUUID()
+    const workDir = path.join(tmpDir, 'context-window-cap')
+    const userId = crypto.randomUUID()
+    const assistant = makeAssistantEntry('reply', userId, { input_tokens: 1200, output_tokens: 80 })
+    ;(assistant.message as { model: string }).model = 'deepseek-v4-flash'
+    await writeSessionFile(sanitizePath(workDir), sessionId, [
+      { ...makeUserEntry('hello', userId), sessionId },
+      { ...assistant, sessionId },
+    ])
+
+    const providerService = (service as unknown as {
+      providerService: {
+        listProviders: () => Promise<unknown>
+        getProviderRuntimeEnv: (id: string) => Promise<Record<string, string> | null>
+      }
+    }).providerService
+    // The snapshot cache is keyed on the saved providers, so the capped state
+    // has to be visible there as it is when the user saves the setting.
+    let autoCompactWindow: number | undefined
+    spyOn(providerService, 'listProviders').mockImplementation(async () => ({
+      activeId: 'cap-provider',
+      providers: [{ id: 'cap-provider', models: {}, autoCompactWindow }],
+    }))
+    spyOn(providerService, 'getProviderRuntimeEnv').mockImplementation(async () => (
+      autoCompactWindow === undefined
+        ? {}
+        : { CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(autoCompactWindow) }
+    ))
+
+    const uncapped = await service.getInspectionTranscriptSnapshot(sessionId)
+    expect(uncapped?.contextEstimate?.rawMaxTokens).toBe(1_000_000)
+
+    autoCompactWindow = 200_000
+    const capped = await service.getInspectionTranscriptSnapshot(sessionId)
+    expect(capped?.contextEstimate?.rawMaxTokens).toBe(200_000)
+  })
+
+  it('caps a session whose recorded provider was deleted with the provider it now runs on', async () => {
+    // A resumed session is relaunched on the active provider when the recorded
+    // one is gone, so the window shown must use the active provider's cap.
+    const sessionId = crypto.randomUUID()
+    const workDir = path.join(tmpDir, 'context-window-deleted-provider')
+    const userId = crypto.randomUUID()
+    const assistant = makeAssistantEntry('reply', userId, { input_tokens: 1200, output_tokens: 80 })
+    ;(assistant.message as { model: string }).model = 'deepseek-v4-flash'
+    await writeSessionFile(sanitizePath(workDir), sessionId, [
+      { ...makeSessionMetaEntry(workDir), sessionId, runtimeProviderId: 'deleted-provider' },
+      { ...makeUserEntry('hello', userId), sessionId },
+      { ...assistant, sessionId },
+    ])
+
+    const providerService = (service as unknown as {
+      providerService: {
+        listProviders: () => Promise<unknown>
+        getProviderRuntimeEnv: (id: string) => Promise<Record<string, string> | null>
+      }
+    }).providerService
+    spyOn(providerService, 'listProviders').mockImplementation(async () => ({
+      activeId: 'active-provider',
+      providers: [{ id: 'active-provider', models: {}, autoCompactWindow: 200_000 }],
+    }))
+    spyOn(providerService, 'getProviderRuntimeEnv').mockImplementation(async (id: string) => (
+      id === 'active-provider' ? { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '200000' } : null
+    ))
+
+    const snapshot = await service.getInspectionTranscriptSnapshot(sessionId)
+    expect(snapshot?.contextEstimate?.rawMaxTokens).toBe(200_000)
+  })
 })
 
 // ============================================================================
@@ -3938,6 +4326,84 @@ describe('Sessions API', () => {
     )
   })
 
+  it('POST /api/sessions accepts Antigravity with additional directories, modelId, effortLevel, and isolated worktree', async () => {
+    const workDir = await fs.realpath(await fs.mkdtemp(path.join(tmpDir, 'agy-project-')))
+    const extraDir = await fs.realpath(await fs.mkdtemp(path.join(tmpDir, 'agy-extra-')))
+    const preferences = new DesktopUiPreferencesService()
+    await preferences.updateProjectDirectories({ workDir, additionalDirectories: [extraDir] })
+
+    const nonGitWorktree = await fetch(`${baseUrl}/api/sessions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workDir, providerId: 'antigravity-acp', useWorktree: true }),
+    })
+    expect(nonGitWorktree.status).toBe(400)
+    expect(await nonGitWorktree.json()).toMatchObject({ error: 'REPOSITORY_NOT_GIT' })
+
+    const gitRepo = await fs.realpath(await fs.mkdtemp(path.join(tmpDir, 'agy-git-project-')))
+    git(gitRepo, 'init', '-b', 'main')
+    git(gitRepo, 'config', 'user.email', 'test@example.com')
+    git(gitRepo, 'config', 'user.name', 'Test User')
+    await fs.writeFile(path.join(gitRepo, 'README.md'), 'hello\n', 'utf-8')
+    git(gitRepo, 'add', 'README.md')
+    git(gitRepo, 'commit', '-m', 'init')
+
+    const acceptedWorktree = await fetch(`${baseUrl}/api/sessions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        workDir: gitRepo,
+        providerId: 'antigravity-acp',
+        modelId: 'gemini-3.8-flash',
+        useWorktree: true,
+      }),
+    })
+    expect(acceptedWorktree.status).toBe(201)
+    const { sessionId: worktreeSessionId } = await acceptedWorktree.json() as { sessionId: string }
+    const worktreeLaunchInfo = await sessionService.getSessionLaunchInfo(worktreeSessionId)
+    expect(worktreeLaunchInfo?.runtimeProviderId).toBe('antigravity-acp')
+    expect(worktreeLaunchInfo?.workDir).toBe(gitRepo)
+    expect(worktreeLaunchInfo?.repository).toMatchObject({
+      repoRoot: gitRepo,
+      branch: 'main',
+      worktree: true,
+    })
+
+    const rejectedNonString = await fetch(`${baseUrl}/api/sessions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workDir, launchProviderId: { id: 'antigravity-acp' } }),
+    })
+    expect(rejectedNonString.status).toBe(400)
+    expect(await rejectedNonString.json()).toMatchObject({ error: 'BAD_REQUEST' })
+
+    const accepted = await fetch(`${baseUrl}/api/sessions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        workDir,
+        providerId: 'antigravity-acp',
+        modelId: 'gemini-3.8-flash',
+        effortLevel: 'low',
+        permissionMode: 'acceptEdits',
+      }),
+    })
+    expect(accepted.status).toBe(201)
+    const { sessionId } = await accepted.json() as { sessionId: string }
+    const launchInfo = await sessionService.getSessionLaunchInfo(sessionId)
+    expect(launchInfo?.runtimeProviderId).toBe('antigravity-acp')
+    expect(launchInfo?.runtimeModelId).toBe('gemini-3.8-flash')
+    expect(launchInfo?.effortLevel).toBe('low')
+    expect(launchInfo?.permissionMode).toBe('acceptEdits')
+    expect(launchInfo?.additionalDirectories).toEqual([extraDir])
+
+    // Antigravity slash-commands endpoint returns authoritative session commands without Claude fallbacks
+    updateSessionSlashCommands(sessionId, [{ name: 'swarm', description: 'Run swarm' }], { notifyClient: false })
+    const slashRes = await fetch(`${baseUrl}/api/sessions/${sessionId}/slash-commands`)
+    expect(slashRes.status).toBe(200)
+    expect(await slashRes.json()).toEqual({ commands: [{ name: 'swarm', description: 'Run swarm' }] })
+  })
+
   it('POST /api/sessions should reject an unknown permission mode', async () => {
     const res = await fetch(`${baseUrl}/api/sessions`, {
       method: 'POST',
@@ -4006,6 +4472,54 @@ describe('Sessions API', () => {
       blockLine(),
       blockLine(),
       blockLine(),
+    ])
+
+    const res = await fetch(`${baseUrl}/api/sessions/${sessionId}/inspection?includeContext=0`)
+    expect(res.status).toBe(200)
+    const body = await res.json() as {
+      usage?: {
+        totalInputTokens: number
+        totalOutputTokens: number
+        totalCacheReadInputTokens: number
+        totalCacheCreationInputTokens: number
+      }
+    }
+
+    expect(body.usage?.totalInputTokens).toBe(100)
+    expect(body.usage?.totalOutputTokens).toBe(250)
+    expect(body.usage?.totalCacheReadInputTokens).toBe(1_000)
+    expect(body.usage?.totalCacheCreationInputTokens).toBe(20)
+  })
+
+  it('counts the final usage of a reply whose first content-block line carried zero output', async () => {
+    const workDir = await fs.mkdtemp(path.join(tmpDir, 'api-session-usage-zero-first-'))
+    const sessionId = '33333333-4444-5555-6666-777777777777'
+    const projectDir = '-tmp-api-session-usage-zero-first'
+    // The first line of a reply can be written before the final usage is known; only a later
+    // line carries the real output tokens. Keeping the first line recorded such replies as ~0.
+    const blockLine = (usage: Record<string, number>) => ({
+      parentUuid: null,
+      isSidechain: false,
+      type: 'assistant',
+      message: {
+        model: 'claude-opus-4-7',
+        id: 'msg_zero_first_reply',
+        type: 'message',
+        role: 'assistant',
+        content: [{ type: 'text', text: 'block' }],
+        usage,
+      },
+      uuid: crypto.randomUUID(),
+      timestamp: '2026-01-01T00:02:00.000Z',
+      sessionId,
+      cwd: workDir,
+    })
+    await writeSessionFile(projectDir, sessionId, [
+      makeSessionMetaEntry(workDir),
+      makeUserEntry('go', crypto.randomUUID()),
+      blockLine({ input_tokens: 100, output_tokens: 0, cache_read_input_tokens: 1_000 }),
+      blockLine({ input_tokens: 100, output_tokens: 5, cache_read_input_tokens: 1_000 }),
+      blockLine({ input_tokens: 100, output_tokens: 250, cache_read_input_tokens: 1_000, cache_creation_input_tokens: 20 }),
     ])
 
     const res = await fetch(`${baseUrl}/api/sessions/${sessionId}/inspection?includeContext=0`)
@@ -4304,7 +4818,7 @@ describe('Sessions API', () => {
         '<task-notification>\n<task-id>bg-1</task-id>\n<tool-use-id>toolu_bg</tool-use-id>\n<status>failed</status>\n<summary>Background command failed &amp; stopped</summary>\n<result>Stack trace &amp; failed assertion</result>\n<output-file>C:\\Temp\\bg.output</output-file>\n</task-notification>',
         crypto.randomUUID(),
       ),
-      makeAssistantEntry('internal task response'),
+      makeAssistantEntry('the background command failed, investigating'),
     ])
 
     const res = await fetch(`${baseUrl}/api/sessions/${sessionId}/messages`)
@@ -4314,10 +4828,21 @@ describe('Sessions API', () => {
       messages: unknown[]
       taskNotifications: unknown[]
     }
-    expect(body.messages).toHaveLength(2)
+    expect(body.messages).toHaveLength(4)
     expect(body.messages[1]).toMatchObject({
       type: 'assistant',
       usage: { input_tokens: 1234, output_tokens: 56 },
+    })
+    expect(body.messages[2]).toMatchObject({
+      type: 'system',
+      content: {
+        subtype: 'background_continue',
+        notifications: [{ taskId: 'bg-1', status: 'failed', summary: 'Background command failed & stopped' }],
+      },
+    })
+    expect(body.messages[3]).toMatchObject({
+      type: 'assistant',
+      content: [{ type: 'text', text: 'the background command failed, investigating' }],
     })
     expect(JSON.stringify(body.messages)).not.toContain('<task-notification>')
     expect(body.taskNotifications).toEqual([
@@ -4403,7 +4928,7 @@ describe('Sessions API', () => {
       },
       {
         type: 'assistant',
-        message: { role: 'assistant', content: 'Internal notification response' },
+        message: { role: 'assistant', content: 'Child shell stopped, continuing the review' },
         uuid: crypto.randomUUID(),
         timestamp: '2026-01-01T00:00:07.000Z',
       },
@@ -4430,9 +4955,16 @@ describe('Sessions API', () => {
       prompt: 'Read session routes',
       source: 'subagent-jsonl',
     })
-    expect(body.messages).toHaveLength(2)
+    expect(body.messages).toHaveLength(4)
+    expect(body.messages[2]).toMatchObject({
+      type: 'system',
+      content: {
+        subtype: 'background_continue',
+        notifications: [{ taskId: 'child-shell-task', status: 'stopped', summary: 'Child shell stopped' }],
+      },
+    })
     expect(JSON.stringify(body.messages)).not.toContain('<task-notification>')
-    expect(JSON.stringify(body.messages)).not.toContain('Internal notification response')
+    expect(JSON.stringify(body.messages)).toContain('Child shell stopped, continuing the review')
     expect(body.taskNotifications).toEqual([{
       taskId: 'child-shell-task',
       toolUseId: 'child-shell.call',
@@ -4654,7 +5186,7 @@ describe('Sessions API', () => {
     }
   })
 
-  it('GET /api/sessions/:id/git-info should keep the session launch branch stable', async () => {
+  it('GET /api/sessions/:id/git-info should report the live checked-out branch in a regular checkout', async () => {
     const workDir = await createCleanGitRepo(tmpDir)
     const { sessionId } = await sessionService.createSession(
       workDir,
@@ -4670,7 +5202,225 @@ describe('Sessions API', () => {
 
       const body = (await res.json()) as { branch: string | null; workDir: string }
       expect(body.workDir).toBe(workDir)
-      expect(body.branch).toBe('feature/rail')
+      expect(body.branch).toBe('main')
+    } finally {
+      sessionsMap.delete(sessionId)
+    }
+  })
+
+  it('GET /api/sessions/:id/git-info should track master -> dev_xxxx, detached HEAD, and unborn branches in regular sessions', async () => {
+    const workDir = path.join(tmpDir, `repo-master-${Date.now()}`)
+    await fs.mkdir(workDir, { recursive: true })
+    git(workDir, 'init', '--initial-branch', 'master')
+    git(workDir, 'config', 'user.email', 'sessions-api@example.com')
+    git(workDir, 'config', 'user.name', 'Sessions API')
+
+    // Unborn branch before the first commit still reports its live symbolic branch.
+    const { sessionId: unbornSessionId } = await sessionService.createSession(workDir)
+    const unbornRes = await fetch(`${baseUrl}/api/sessions/${unbornSessionId}/git-info`)
+    expect(unbornRes.status).toBe(200)
+    expect(((await unbornRes.json()) as { branch: string | null }).branch).toBe('master')
+
+    await fs.writeFile(path.join(workDir, 'README.md'), 'master\n')
+    git(workDir, 'add', 'README.md')
+    git(workDir, 'commit', '-m', 'initial')
+    git(workDir, 'checkout', '-b', 'dev_xxxx')
+    git(workDir, 'checkout', 'master')
+
+    const { sessionId } = await sessionService.createSession(
+      workDir,
+      { branch: 'master', worktree: false },
+    )
+    const launchInfo = await sessionService.getSessionLaunchInfo(sessionId)
+    expect(launchInfo?.filePath).toBeTruthy()
+    await fs.appendFile(
+      launchInfo!.filePath,
+      `${JSON.stringify(makeUserEntry('Edit on master'))}\n`,
+      'utf-8',
+    )
+
+    git(workDir, 'switch', 'dev_xxxx')
+    const switchedRes = await fetch(`${baseUrl}/api/sessions/${sessionId}/git-info`)
+    expect(switchedRes.status).toBe(200)
+    expect(((await switchedRes.json()) as { branch: string | null }).branch).toBe('dev_xxxx')
+
+    git(workDir, 'switch', '--detach')
+    const detachedRes = await fetch(`${baseUrl}/api/sessions/${sessionId}/git-info`)
+    expect(detachedRes.status).toBe(200)
+    expect(((await detachedRes.json()) as { branch: string | null }).branch).toBeNull()
+
+    const nonGitDir = await fs.mkdtemp(path.join(tmpDir, 'plain-dir-'))
+    const { sessionId: nonGitSessionId } = await sessionService.createSession(nonGitDir)
+    const nonGitRes = await fetch(`${baseUrl}/api/sessions/${nonGitSessionId}/git-info`)
+    expect(nonGitRes.status).toBe(200)
+    expect(await nonGitRes.json()).toMatchObject({
+      branch: null,
+      workDir: await fs.realpath(nonGitDir),
+      worktree: null,
+    })
+  })
+
+  it('GET /api/sessions/:id/git-info should keep the planned launch branch before an isolated worktree materializes', async () => {
+    const workDir = await createCleanGitRepo(tmpDir)
+    const { sessionId } = await sessionService.createSession(
+      workDir,
+      { branch: 'feature/rail', worktree: true },
+    )
+
+    // Source checkout remains on `main` until the first turn materializes the worktree.
+    expect(git(workDir, 'branch', '--show-current')).toBe('main\n')
+
+    const res = await fetch(`${baseUrl}/api/sessions/${sessionId}/git-info`)
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as {
+      branch: string | null
+      worktree: { enabled: boolean; path: string | null } | null
+      pendingLaunch?: { branch: string; worktree: boolean } | null
+    }
+    expect(body.branch).toBe('feature/rail')
+    expect(body.worktree?.enabled).toBe(true)
+    expect(body.worktree?.path).toBeNull()
+    expect(body.pendingLaunch).toEqual({ branch: 'feature/rail', worktree: true })
+  })
+
+  it('GET /api/sessions/:id/git-info reports pendingLaunch only for unstarted sessions with a deferred repository launch', async () => {
+    const workDir = await createCleanGitRepo(tmpDir)
+
+    // Same current branch without worktree isolation: no deferred launch directive.
+    const { sessionId: currentBranchSessionId } = await sessionService.createSession(
+      workDir,
+      { branch: 'main', worktree: false },
+    )
+    const currentRes = await fetch(`${baseUrl}/api/sessions/${currentBranchSessionId}/git-info`)
+    expect(currentRes.status).toBe(200)
+    const currentBody = (await currentRes.json()) as { pendingLaunch?: { branch: string; worktree: boolean } | null }
+    expect(currentBody.pendingLaunch).toBeUndefined()
+
+    // Non-current branch without worktree isolation: reports pendingLaunch until the first turn starts.
+    const { sessionId: deferredSwitchSessionId } = await sessionService.createSession(
+      workDir,
+      { branch: 'feature/rail', worktree: false },
+    )
+    const deferredRes = await fetch(`${baseUrl}/api/sessions/${deferredSwitchSessionId}/git-info`)
+    expect(deferredRes.status).toBe(200)
+    const deferredBody = (await deferredRes.json()) as { pendingLaunch?: { branch: string; worktree: boolean } | null }
+    expect(deferredBody.pendingLaunch).toEqual({ branch: 'feature/rail', worktree: false })
+
+    const launchInfo = await sessionService.getSessionLaunchInfo(deferredSwitchSessionId)
+    await fs.appendFile(
+      launchInfo!.filePath,
+      `${JSON.stringify(makeUserEntry('First message written'))}\n`,
+      'utf-8',
+    )
+    const startedRes = await fetch(`${baseUrl}/api/sessions/${deferredSwitchSessionId}/git-info`)
+    expect(startedRes.status).toBe(200)
+    const startedBody = (await startedRes.json()) as { pendingLaunch?: { branch: string; worktree: boolean } | null }
+    expect(startedBody.pendingLaunch).toBeUndefined()
+  })
+
+  it('GET /api/sessions/:id/git-info should report a custom branch switched inside a materialized worktree and clear after ExitWorktree', async () => {
+    const workDir = await createCleanGitRepo(tmpDir)
+    const { sessionId } = await sessionService.createSession(
+      workDir,
+      { branch: 'feature/rail', worktree: true },
+    )
+    const launchInfo = await sessionService.getSessionLaunchInfo(sessionId)
+    const repository = launchInfo?.repository
+    const activeWorktree = repository!.worktreePath!
+    git(workDir, 'worktree', 'add', '-b', repository!.worktreeBranch!, activeWorktree, 'feature/rail')
+
+    const sessionsMap = (conversationService as any).sessions as Map<string, { workDir: string }>
+    sessionsMap.set(sessionId, { workDir: activeWorktree })
+    try {
+      git(activeWorktree, 'switch', '-c', 'feat/custom')
+      const customRes = await fetch(`${baseUrl}/api/sessions/${sessionId}/git-info`)
+      expect(customRes.status).toBe(200)
+      const customBody = (await customRes.json()) as { branch: string | null; worktree: { enabled: boolean } | null }
+      expect(customBody.branch).toBe('feat/custom')
+      expect(customBody.worktree?.enabled).toBe(true)
+
+      await fs.appendFile(
+        launchInfo!.filePath,
+        [
+          JSON.stringify(makeUserEntry('Exited worktree')),
+          JSON.stringify({ type: 'worktree-state', sessionId, worktreeSession: null }),
+        ].join('\n') + '\n',
+        'utf-8',
+      )
+      const canonicalSource = await fs.realpath(workDir)
+      sessionsMap.set(sessionId, { workDir: canonicalSource })
+      git(workDir, 'switch', 'feature/rail')
+
+      const exitedRes = await fetch(`${baseUrl}/api/sessions/${sessionId}/git-info`)
+      expect(exitedRes.status).toBe(200)
+      const exitedBody = (await exitedRes.json()) as { branch: string | null; worktree: unknown }
+      expect(exitedBody.branch).toBe('feature/rail')
+      expect(exitedBody.worktree).toBeNull()
+    } finally {
+      sessionsMap.delete(sessionId)
+    }
+  })
+
+  it('GET /api/sessions/:id/git-info should prefer CLI originalBranch over stale regular-launch branch and distinguish detached HEAD from git failure inside a worktree', async () => {
+    const workDir = await createCleanGitRepo(tmpDir)
+    git(workDir, 'checkout', '-b', 'dev_xxxx')
+    git(workDir, 'checkout', 'main')
+
+    // Regular session launched on `main` (`worktree: false`), switched to `dev_xxxx`, then entered a CLI worktree.
+    const { sessionId } = await sessionService.createSession(
+      workDir,
+      { branch: 'main', worktree: false },
+    )
+    const initialLaunchInfo = await sessionService.getSessionLaunchInfo(sessionId)
+    const canonicalSource = await fs.realpath(workDir)
+    git(workDir, 'switch', 'dev_xxxx')
+
+    const enteredWorktree = path.join(canonicalSource, '.claude', 'worktrees', 'agent-dev-worktree')
+    git(workDir, 'worktree', 'add', '-b', 'worktree-agent-dev-worktree', enteredWorktree, 'dev_xxxx')
+    await fs.appendFile(
+      initialLaunchInfo!.filePath,
+      [
+        JSON.stringify(makeUserEntry('Switched to dev_xxxx and entering worktree')),
+        JSON.stringify(makeWorktreeStateEntry(sessionId, enteredWorktree, {
+          originalCwd: canonicalSource,
+          worktreeName: 'agent-dev-worktree',
+          worktreeBranch: 'worktree-agent-dev-worktree',
+          originalBranch: 'dev_xxxx',
+        })),
+      ].join('\n') + '\n',
+      'utf-8',
+    )
+
+    const sessionsMap = (conversationService as any).sessions as Map<string, { workDir: string }>
+    sessionsMap.set(sessionId, { workDir: enteredWorktree })
+    try {
+      const enteredRes = await fetch(`${baseUrl}/api/sessions/${sessionId}/git-info`)
+      expect(enteredRes.status).toBe(200)
+      const enteredBody = (await enteredRes.json()) as { branch: string | null; worktree: { enabled: boolean } | null }
+      expect(enteredBody.branch).toBe('dev_xxxx')
+      expect(enteredBody.worktree?.enabled).toBe(true)
+
+      // Detached HEAD inside a materialized worktree reports `branch: null` instead of falling back to `sessionBranch`.
+      git(enteredWorktree, 'switch', '--detach')
+      const detachedRes = await fetch(`${baseUrl}/api/sessions/${sessionId}/git-info`)
+      expect(detachedRes.status).toBe(200)
+      const detachedBody = (await detachedRes.json()) as { branch: string | null; worktree: { enabled: boolean } | null }
+      expect(detachedBody.branch).toBeNull()
+      expect(detachedBody.worktree?.enabled).toBe(true)
+
+      // Git command failure (`rawGitBranch === null`) still falls back to `sessionBranch` inside the materialized worktree.
+      const spawnSpy = spyOn(Bun, 'spawn').mockImplementation((() => {
+        throw new Error('git unavailable')
+      }) as unknown as typeof Bun.spawn)
+      try {
+        const fallbackRes = await fetch(`${baseUrl}/api/sessions/${sessionId}/git-info`)
+        expect(fallbackRes.status).toBe(200)
+        const fallbackBody = (await fallbackRes.json()) as { branch: string | null; worktree: { enabled: boolean } | null }
+        expect(fallbackBody.branch).toBe('dev_xxxx')
+        expect(fallbackBody.worktree?.enabled).toBe(true)
+      } finally {
+        spawnSpy.mockRestore()
+      }
     } finally {
       sessionsMap.delete(sessionId)
     }
@@ -4892,6 +5642,81 @@ describe('Sessions API', () => {
       } else {
         process.env.CC_HAHA_GIT_INFO_TIMEOUT_MS = oldTimeout
       }
+    }
+  })
+
+  it('GET /api/sessions/:id/git-info passes GIT_OPTIONAL_LOCKS=0 and -c core.fsmonitor=false to all git commands and coalesces concurrent requests (#2198)', async () => {
+    const workDir = await createCleanGitRepo(tmpDir)
+    const resolvedWorkDir = await fs.realpath(workDir)
+    const { sessionId } = await sessionService.createSession(workDir)
+    const realSpawn = Bun.spawn
+    const recorded: Array<{ cmd: string[]; optionalLocks: string | undefined }> = []
+    let releaseWave!: () => void
+    const waveGate = new Promise<void>(resolve => { releaseWave = resolve })
+    let holdWave = true
+    const timer = setTimeout(() => releaseWave(), 60)
+
+    const spawnSpy = spyOn(Bun, 'spawn').mockImplementation(((cmd: string[], opts?: Parameters<typeof Bun.spawn>[1]) => {
+      if (Array.isArray(cmd) && cmd[0] === 'git' && opts && typeof opts === 'object' && 'cwd' in opts && opts.cwd === resolvedWorkDir) {
+        const env = (opts as { env?: Record<string, string | undefined> }).env
+        recorded.push({ cmd: [...cmd], optionalLocks: env?.GIT_OPTIONAL_LOCKS })
+        if (holdWave) {
+          const proc = realSpawn(cmd, opts as never)
+          const outputPromise = new Response(proc.stdout as ReadableStream<Uint8Array>).arrayBuffer()
+          const delayedStdout = new ReadableStream<Uint8Array>({
+            async start(controller) {
+              const bytes = new Uint8Array(await outputPromise)
+              await waveGate
+              controller.enqueue(bytes)
+              controller.close()
+            },
+          })
+          return {
+            stdout: delayedStdout,
+            exited: Promise.all([waveGate, proc.exited]).then(([, code]) => code),
+            kill: (...args: unknown[]) => (proc.kill as (...a: unknown[]) => void)(...args),
+          } as unknown as ReturnType<typeof Bun.spawn>
+        }
+      }
+      return realSpawn(cmd as never, opts as never)
+    }) as typeof Bun.spawn)
+
+    try {
+      const [res1, res2] = await Promise.all([
+        fetch(`${baseUrl}/api/sessions/${sessionId}/git-info`),
+        fetch(`${baseUrl}/api/sessions/${sessionId}/git-info`),
+      ])
+      expect(res1.status).toBe(200)
+      expect(res2.status).toBe(200)
+      const [body1, body2] = await Promise.all([
+        res1.json() as Promise<{ branch: string | null; changedFiles: number }>,
+        res2.json() as Promise<{ branch: string | null; changedFiles: number }>,
+      ])
+      expect(body1.branch).toBe('main')
+      expect(body2.branch).toBe('main')
+      expect(body1.changedFiles).toBe(0)
+      expect(body2.changedFiles).toBe(0)
+
+      expect(recorded).toHaveLength(3)
+      for (const entry of recorded) {
+        expect(entry.optionalLocks).toBe('0')
+        expect(entry.cmd.slice(0, 3)).toEqual(['git', '-c', 'core.fsmonitor=false'])
+      }
+      expect(recorded.map(entry => entry.cmd.slice(3).join(' ')).sort()).toEqual([
+        'branch --show-current',
+        'remote get-url origin',
+        'status --porcelain',
+      ])
+
+      // In-flight entry must be cleared in finally so a subsequent request refreshes from git.
+      holdWave = false
+      const res3 = await fetch(`${baseUrl}/api/sessions/${sessionId}/git-info`)
+      expect(res3.status).toBe(200)
+      expect(recorded).toHaveLength(6)
+    } finally {
+      clearTimeout(timer)
+      releaseWave()
+      spawnSpy.mockRestore()
     }
   })
 
@@ -5347,6 +6172,126 @@ describe('Sessions API', () => {
     )
   })
 
+  it('GET /api/sessions/:id/slash-commands should include enabled plugin manifest commands before CLI init', async () => {
+    const sessionId = 'aaaaaaaa-bbbb-cccc-dddd-fffffffffff0'
+    const workDir = path.join(tmpDir, 'workspace', 'app')
+    const marketplaceRoot = path.join(tmpDir, 'nexuskit-marketplace')
+    const cachedPluginRoot = path.join(tmpDir, 'plugins', 'cache', 'nexuskit-skills', 'nexuskit', '0.4.0')
+    const pluginsDir = path.join(tmpDir, 'plugins')
+    const marketplaceFile = path.join(
+      marketplaceRoot,
+      '.claude-plugin',
+      'marketplace.json',
+    )
+
+    await fs.mkdir(path.join(cachedPluginRoot, '.claude-plugin'), { recursive: true })
+    await fs.mkdir(path.join(cachedPluginRoot, '.claude', 'commands'), { recursive: true })
+    await fs.mkdir(path.dirname(marketplaceFile), { recursive: true })
+    await fs.mkdir(pluginsDir, { recursive: true })
+    await fs.mkdir(workDir, { recursive: true })
+
+    await fs.writeFile(
+      path.join(cachedPluginRoot, '.claude-plugin', 'plugin.json'),
+      JSON.stringify({
+        name: 'nexuskit',
+        version: '0.4.0',
+        description: 'NexusKit commands',
+        commands: ['./.claude/commands'],
+      }),
+      'utf-8',
+    )
+    await fs.writeFile(
+      path.join(cachedPluginRoot, '.claude', 'commands', 'nk-build.md'),
+      [
+        '---',
+        'description: Build with NexusKit',
+        'argument-hint: <app>',
+        '---',
+        '',
+        'Build the target app.',
+      ].join('\n'),
+      'utf-8',
+    )
+    await fs.writeFile(
+      marketplaceFile,
+      JSON.stringify({
+        name: 'nexuskit-skills',
+        owner: { name: 'NexusKit' },
+        plugins: [
+          {
+            name: 'nexuskit',
+            source: { source: 'github', repo: 'nexuskit/nexuskit-skills' },
+            version: '0.4.0',
+          },
+        ],
+      }),
+      'utf-8',
+    )
+    await fs.writeFile(
+      path.join(pluginsDir, 'known_marketplaces.json'),
+      JSON.stringify({
+        'nexuskit-skills': {
+          source: { source: 'github', repo: 'nexuskit/nexuskit-skills' },
+          installLocation: marketplaceRoot,
+          lastUpdated: new Date(0).toISOString(),
+        },
+      }),
+      'utf-8',
+    )
+    await fs.writeFile(
+      path.join(pluginsDir, 'installed_plugins.json'),
+      JSON.stringify({
+        version: 2,
+        plugins: {
+          'nexuskit@nexuskit-skills': [
+            {
+              scope: 'user',
+              installPath: cachedPluginRoot,
+              version: '0.4.0',
+              installedAt: new Date(0).toISOString(),
+              lastUpdated: new Date(0).toISOString(),
+            },
+          ],
+        },
+      }),
+      'utf-8',
+    )
+    await fs.writeFile(
+      path.join(tmpDir, 'settings.json'),
+      JSON.stringify({
+        enabledPlugins: {
+          'nexuskit@nexuskit-skills': true,
+        },
+      }),
+      'utf-8',
+    )
+
+    resetSettingsCache()
+    clearPluginCache('sessions-api-plugin-commands')
+    clearCommandsCache()
+    await writeSessionFile('-tmp-api-test', sessionId, [
+      makeSnapshotEntry(),
+      makeSessionMetaEntry(workDir),
+    ])
+
+    const res = await fetch(`${baseUrl}/api/sessions/${sessionId}/slash-commands`)
+    expect(res.status).toBe(200)
+
+    const body = (await res.json()) as {
+      commands: Array<{ name: string; description: string; argumentHint?: string; kind?: string; source?: string }>
+    }
+
+    expect(body.commands).toContainEqual(
+      expect.objectContaining({
+        name: 'nexuskit:nk-build',
+        description: 'Build with NexusKit',
+        argumentHint: '<app>',
+        kind: 'command',
+        source: 'plugin',
+      }),
+    )
+  })
+
   it('GET /api/sessions/:id/workspace/status|tree|search|file|diff should return workspace data', async () => {
     const workDir = await createWorkspaceApiGitRepo(tmpDir)
     const { sessionId } = await service.createSession(workDir)
@@ -5552,6 +6497,22 @@ describe('Sessions API', () => {
       language: 'typescript',
       content: 'export const answer = 2\n',
     })
+
+    const statQuery = new URLSearchParams()
+    for (const statPath of ['src/app.ts', 'out/missing.docx', '../escape.docx']) statQuery.append('path', statPath)
+    const statRes = await fetch(`${baseUrl}/api/sessions/${sessionId}/workspace/stat?${statQuery}`)
+    expect(statRes.status).toBe(200)
+    expect(await statRes.json()).toEqual({
+      files: [
+        { path: 'src/app.ts', state: 'file', mtimeMs: expect.any(Number) },
+        { path: 'out/missing.docx', state: 'missing' },
+        { path: '../escape.docx', state: 'unavailable' },
+      ],
+    })
+    expect((await fetch(`${baseUrl}/api/sessions/${sessionId}/workspace/stat`)).status).toBe(400)
+    const tooMany = new URLSearchParams()
+    for (let index = 0; index < 21; index += 1) tooMany.append('path', `out/${index}.docx`)
+    expect((await fetch(`${baseUrl}/api/sessions/${sessionId}/workspace/stat?${tooMany}`)).status).toBe(400)
 
     const imageRes = await fetch(
       `${baseUrl}/api/sessions/${sessionId}/workspace/file?path=${encodeURIComponent('assets/pixel.png')}`,
@@ -6057,6 +7018,58 @@ describe('Sessions API', () => {
     expect(launchInfo!.transcriptMessageCount).toBe(0)
   })
 
+  it('POST /api/sessions/:id/rewind keeps hidden entries the remaining conversation is chained through', async () => {
+    const sessionId = 'aaaaaaaa-bbbb-cccc-dddd-111111111111'
+    const ids = Array.from({ length: 9 }, () => crypto.randomUUID())
+    const [firstUser, skillPrompt, firstReply, interrupted, sentinel, resumed, resumedReply, target, targetReply] = ids
+    const chained = (entry: Record<string, unknown>, uuid: string, parentUuid: string | null) => ({
+      ...entry,
+      uuid,
+      parentUuid,
+      sessionId,
+    })
+    const filePath = await writeSessionFile('-tmp-api-rewind-hidden-chain', sessionId, [
+      makeSnapshotEntry(),
+      chained(makeUserEntry('first prompt'), firstUser, null),
+      // Hidden from history: a skill body and the sentinel a resumed CLI writes
+      // after an interrupted turn. Later messages are chained through both.
+      chained({ ...makeUserEntry('Base directory for this skill: /skills/demo'), isMeta: true }, skillPrompt, firstUser),
+      chained(makeAssistantEntry('first reply'), firstReply, skillPrompt),
+      chained(makeUserEntry('second prompt'), interrupted, firstReply),
+      chained({
+        ...makeAssistantEntry('No response requested.'),
+        message: { model: '<synthetic>', id: 'msg_synthetic', type: 'message', role: 'assistant', content: [{ type: 'text', text: 'No response requested.' }] },
+      }, sentinel, interrupted),
+      chained(makeUserEntry('continue'), resumed, sentinel),
+      chained(makeAssistantEntry('continued reply'), resumedReply, resumed),
+      chained(makeUserEntry('prompt to edit and resend'), target, resumedReply),
+      chained(makeAssistantEntry('reply being rewound'), targetReply, target),
+    ])
+
+    const executeRes = await fetch(`${baseUrl}/api/sessions/${sessionId}/rewind`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        userMessageIndex: 3,
+        targetUserMessageId: target,
+        expectedContent: 'prompt to edit and resend',
+      }),
+    })
+    expect(executeRes.status).toBe(200)
+    const executeBody = await executeRes.json() as {
+      conversation: { removedMessageIds: string[] }
+    }
+    expect(executeBody.conversation.removedMessageIds).toEqual([target, targetReply])
+
+    // What --resume rebuilds from the rewritten file must still reach the start.
+    const { loadTranscriptFile, buildConversationChain } = await import('../../utils/sessionStorage.js')
+    const loaded = await loadTranscriptFile(filePath)
+    const chain = buildConversationChain(loaded.messages, loaded.messages.get(resumedReply as never)!)
+    expect(chain.map((message) => message.uuid)).toEqual(ids.slice(0, 7))
+    expect(loaded.messages.has(target as never)).toBe(false)
+    expect(loaded.messages.has(targetReply as never)).toBe(false)
+  })
+
   it('POST /api/sessions/:id/rewind should target the selected message id instead of a shifted visible index', async () => {
     const sessionId = 'aaaaaaaa-bbbb-cccc-dddd-ffffffffffff'
     const firstUserId = crypto.randomUUID()
@@ -6151,9 +7164,9 @@ describe('Sessions API', () => {
     ])
   })
 
-  it('POST /api/sessions/:id/rewind should restore a single edited file', async () => {
-    const sessionId = 'bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee'
-    const workDir = path.join(tmpDir, 'single-file-fixture')
+  it.each(['both', 'code'] as const)('POST /api/sessions/:id/rewind restores a single file in %s mode', async (mode) => {
+    const sessionId = crypto.randomUUID()
+    const workDir = path.join(tmpDir, `single-file-fixture-${mode}`)
     const targetFile = path.join(workDir, 'src', 'app.js')
     const userId = crypto.randomUUID()
     const assistantId = crypto.randomUUID()
@@ -6206,7 +7219,7 @@ describe('Sessions API', () => {
     const executeRes = await fetch(`${baseUrl}/api/sessions/${sessionId}/rewind`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ userMessageIndex: 0 }),
+      body: JSON.stringify({ userMessageIndex: 0, mode }),
     })
     expect(executeRes.status).toBe(200)
     expect(await fs.readFile(targetFile, 'utf-8')).toBe(
@@ -6214,7 +7227,10 @@ describe('Sessions API', () => {
     )
 
     const remainingMessages = await service.getSessionMessages(sessionId)
-    expect(remainingMessages).toHaveLength(0)
+    expect(remainingMessages.map(message => message.id)).toEqual(mode === 'code' ? [userId, assistantId] : [])
+    const result = await executeRes.json() as { conversation: { messagesRemoved: number }; mode: string }
+    expect(result.mode).toBe(mode)
+    expect(result.conversation.messagesRemoved).toBe(mode === 'code' ? 0 : 2)
   })
 
   it('POST /api/sessions/:id/rewind should reject unsafe tracked paths before any partial restore', async () => {
@@ -6735,6 +7751,8 @@ describe('Sessions API', () => {
     }
 
     expect(body.checkpoints).toHaveLength(3)
+    // When each prompt was recorded: the client asks the disk for files written since.
+    const PROMPT_RECORDED_AT = Date.parse('2026-01-01T00:01:00.000Z')
     expect(body.checkpoints).toEqual([
       {
         target: {
@@ -6752,6 +7770,7 @@ describe('Sessions API', () => {
         workDir: fixture.workDir,
         restoreAvailable: true,
         unverifiedChangeSources: [],
+        startedAt: PROMPT_RECORDED_AT,
       },
       {
         target: {
@@ -6769,6 +7788,7 @@ describe('Sessions API', () => {
         workDir: fixture.workDir,
         restoreAvailable: true,
         unverifiedChangeSources: [],
+        startedAt: PROMPT_RECORDED_AT,
       },
       {
         target: {
@@ -6786,6 +7806,7 @@ describe('Sessions API', () => {
         workDir: fixture.workDir,
         restoreAvailable: true,
         unverifiedChangeSources: [],
+        startedAt: PROMPT_RECORDED_AT,
       },
     ])
   })
@@ -9168,7 +10189,7 @@ describe('Sessions API', () => {
 
     const badRes = await fetch(`${baseUrl}/api/sessions/${sessionId}/rewind`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ targetUserMessageId: userId, mode: 'code' }),
+      body: JSON.stringify({ targetUserMessageId: userId, mode: 'unknown' }),
     })
     expect(badRes.status).toBe(400)
 
@@ -9728,7 +10749,7 @@ describe('Sessions API', () => {
     expect(body.activityState).toBe('idle')
   })
 
-  it('POST /api/sessions/:id/chat should queue a message', async () => {
+  it('POST /api/sessions/:id/chat rejects unimplemented delivery without leaving running activity', async () => {
     const sessionId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
     await writeSessionFile('-tmp-api-test', sessionId, [
       makeSnapshotEntry(),
@@ -9740,18 +10761,17 @@ describe('Sessions API', () => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ content: 'New question' }),
     })
-    expect(res.status).toBe(202)
+    expect(res.status).toBe(501)
 
-    const body = (await res.json()) as { messageId: string; status: string }
-    expect(body.status).toBe('queued')
-    expect(body.messageId).toBeTruthy()
+    const body = (await res.json()) as { error: string; message: string }
+    expect(body.error).toBe('REST_CHAT_NOT_IMPLEMENTED')
+    expect(body.message).toContain('WebSocket')
+    expect(body).not.toHaveProperty('messageId')
 
     const statusRes = await fetch(`${baseUrl}/api/sessions/${sessionId}/chat/status`)
     const status = (await statusRes.json()) as { state: string; activityState: string }
-    expect(status.state).toBe('thinking')
-    expect(status.activityState).toBe('running')
-
-    await fetch(`${baseUrl}/api/sessions/${sessionId}/chat/stop`, { method: 'POST' })
+    expect(status.state).toBe('idle')
+    expect(status.activityState).toBe('idle')
   })
 
   it('POST /api/sessions/:id/chat/stop should reset state to idle', async () => {
@@ -9766,6 +10786,31 @@ describe('Sessions API', () => {
     const status = (await statusRes.json()) as { state: string; activityState: string }
     expect(status.state).toBe('idle')
     expect(status.activityState).toBe('idle')
+  })
+
+  it('POST /api/sessions/:id/chat/stop interrupts a live CLI turn immediately without waiting for WebSocket handshake (#1917)', async () => {
+    const sessionId = 'bbbbbbbb-1917-cccc-dddd-eeeeeeeeeeee'
+    __markActiveTurnForTests(sessionId)
+    const hasSessionSpy = spyOn(conversationService, 'hasSession').mockImplementation((id) => id === sessionId)
+    const sendInterruptSpy = spyOn(conversationService, 'sendInterrupt').mockReturnValue(true)
+
+    try {
+      const beforeRes = await fetch(`${baseUrl}/api/sessions/${sessionId}/chat/status`)
+      expect(((await beforeRes.json()) as { activityState: string }).activityState).toBe('running')
+
+      const res = await fetch(`${baseUrl}/api/sessions/${sessionId}/chat/stop`, {
+        method: 'POST',
+      })
+      expect(res.status).toBe(200)
+      expect(sendInterruptSpy).toHaveBeenCalledWith(sessionId)
+
+      const afterRes = await fetch(`${baseUrl}/api/sessions/${sessionId}/chat/status`)
+      expect(((await afterRes.json()) as { activityState: string }).activityState).toBe('idle')
+    } finally {
+      hasSessionSpy.mockRestore()
+      sendInterruptSpy.mockRestore()
+      __resetWebSocketHandlerStateForTests()
+    }
   })
 
   it('frozen review never uses current bytes for the latest legacy turn', async () => {
@@ -10379,4 +11424,25 @@ describe('Sessions API', () => {
     expect((await sessionService.getSessionMessages(sessionId)).map(message => message.id)).toEqual(beforeMessages.slice(0, secondIndex).map(message => message.id))
   })
 
+})
+
+describe('sameResolvedPath', () => {
+  it('compares Windows drive and UNC paths case-insensitively across separator styles', () => {
+    expect(sameResolvedPath('D:\\work\\demo', 'd:/work/demo', 'linux')).toBe(true)
+    expect(sameResolvedPath('D:\\work\\demo\\', 'd:/work/demo', 'darwin')).toBe(true)
+    expect(sameResolvedPath('D:\\', 'd:/', 'linux')).toBe(true)
+    expect(sameResolvedPath('D:', 'd:/', 'linux')).toBe(true)
+    expect(sameResolvedPath('\\\\SERVER\\Share\\Repo\\', '//server/share/repo', 'linux')).toBe(true)
+    expect(sameResolvedPath('D:\\work\\demo\\sub', 'd:/work/demo', 'linux')).toBe(false)
+    expect(sameResolvedPath('D:\\work\\demo-wt', 'd:/work/demo', 'linux')).toBe(false)
+    expect(sameResolvedPath('foo/Bar', 'foo/bar', 'win32')).toBe(true)
+  })
+
+  it('keeps POSIX paths case-sensitive and rejects missing paths', () => {
+    expect(sameResolvedPath('/Users/A/repo', '/users/a/repo', 'darwin')).toBe(false)
+    expect(sameResolvedPath('/Users/A/repo', '/users/a/repo', 'linux')).toBe(false)
+    expect(sameResolvedPath('/Users/A/repo/', '/Users/A/repo', 'linux')).toBe(true)
+    expect(sameResolvedPath(null, 'd:/work/demo', 'linux')).toBe(false)
+    expect(sameResolvedPath('d:/work/demo', undefined, 'linux')).toBe(false)
+  })
 })

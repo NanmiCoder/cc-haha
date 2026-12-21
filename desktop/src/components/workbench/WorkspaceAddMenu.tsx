@@ -4,7 +4,6 @@ import { useAnchoredPosition } from '@/hooks/useAnchoredPosition'
 import { useDismissable } from '@/hooks/useDismissable'
 import { useTranslation } from '@/i18n'
 import type { WorkspaceDock, WorkspaceTabKind } from '@/lib/workspace/types'
-import { useSuppressBrowserOverlay } from '@/stores/overlayStore'
 import { useMenuKeyboard } from './menuKeyboard'
 import { WorkspaceLauncher } from './WorkspaceLauncher'
 
@@ -14,17 +13,18 @@ export type WorkspaceAddMenuProps = {
   dock: WorkspaceDock
   initialFocus?: 'first' | 'last'
   reviewUnavailableReason?: string | null
+  sideChatAvailable?: boolean
+  remoteBrowserAvailable?: boolean
   onSelect: (kind: WorkspaceTabKind) => void
   onClose: () => void
 }
 
 /** The empty dock owns a launcher; the + button owns a menu over its current content. */
 export function WorkspaceAddMenu({
-  id, anchorRef, dock, initialFocus, reviewUnavailableReason, onSelect, onClose,
+  id, anchorRef, dock, initialFocus, reviewUnavailableReason, sideChatAvailable, remoteBrowserAvailable, onSelect, onClose,
 }: WorkspaceAddMenuProps) {
   const t = useTranslation()
   const menuRef = useRef<HTMLDivElement>(null)
-  useSuppressBrowserOverlay({ preserveSnapshot: true })
   const position = useAnchoredPosition({
     open: true, anchorRef, floatingRef: menuRef,
     placement: 'bottom-start', offset: 1, viewportMargin: 6, clampHeight: true,
@@ -57,9 +57,9 @@ export function WorkspaceAddMenu({
       data-placement={position.placement}
       onKeyDown={onKeyDown}
       style={position.style}
-      className="z-[var(--z-dropdown)] w-[280px] max-w-[calc(100vw-12px)] overflow-y-auto rounded-[16px] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] p-1 shadow-[var(--shadow-card)]"
+      className="dropdown-glass popover-motion z-[var(--z-dropdown)] w-[260px] max-w-[calc(100vw-12px)] overflow-y-auto rounded-[var(--radius-xl)] p-[5px]"
     >
-      <WorkspaceLauncher variant="menu" dock={dock} onSelect={onSelect} reviewUnavailableReason={reviewUnavailableReason} />
+      <WorkspaceLauncher variant="menu" dock={dock} onSelect={onSelect} reviewUnavailableReason={reviewUnavailableReason} sideChatAvailable={sideChatAvailable} remoteBrowserAvailable={remoteBrowserAvailable} />
     </div>,
     document.body,
   )

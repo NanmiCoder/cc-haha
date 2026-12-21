@@ -13,6 +13,8 @@ import {
   __setDaemonSocketForTests,
   CU_HELPER_PROTOCOL_VERSION,
   callDaemon,
+  configureDaemonPreview,
+  subscribeDaemonPreviewEvents,
   DaemonCommandTimeoutError,
   DaemonCommandResultUnknownError,
   DaemonUnavailableError,
@@ -689,5 +691,142 @@ describe('cu-helper stale daemon reaping', () => {
       '/runtime/cu-helper.daemon.200.sock',
       '/runtime/cu-helper.daemon.200.sock.pid',
     ])
+  })
+})
+
+describe('cu-helper daemon live preview negotiation', () => {
+  test('negotiates preview_configure when preview was requested before startup and forwards preview_frame events', async () => {
+    const socket = new FakeSocket()
+    const events: unknown[] = []
+    const unsub = subscribeDaemonPreviewEvents(ev => { events.push(ev) })
+
+    try {
+      // Request preview before any daemon exists: records desiredPreviewEnabled without launching.
+      expect(await configureDaemonPreview(true)).toBe(false)
+      expect(__daemonStartCountForTests()).toBe(0)
+
+      __setDaemonSocketForTests(socket as never, 1_000)
+      const negotiatePromise = __negotiateDaemonProtocolForTests()
+
+      await waitForWriteCount(socket, 1)
+      const pingReq = JSON.parse(socket.writes[0]!)
+      expect(pingReq.cmd).toBe('ping')
+      reply(socket, 0, {
+        ok: true,
+        result: {
+          protocolVersion: CU_HELPER_PROTOCOL_VERSION,
+          supportsAbsoluteDeadlines: true,
+          supportsTurnEnd: true,
+          supportsLivePreview: true,
+        },
+      })
+
+      await waitForWriteCount(socket, 2)
+      const cfgReq = JSON.parse(socket.writes[1]!)
+      expect(cfgReq.cmd).toBe('preview_configure')
+      expect(cfgReq.payload).toEqual({ enabled: true })
+      reply(socket, 1, { ok: true, result: true })
+
+      await negotiatePromise
+
+      // Unsolicited preview_frame pushed by cu-helper reaches subscribers.
+      socket.emit('data', Buffer.from(`${JSON.stringify({
+        event: 'preview_frame',
+        data: '/9j/LIVE',
+        mimeType: 'image/jpeg',
+        width: 640,
+        height: 400,
+        sequence: 1,
+        appName: 'Notes',
+        bundleId: 'com.apple.Notes',
+      })}\n`))
+
+      expect(events).toEqual([
+        expect.objectContaining({
+          event: 'preview_frame',
+          data: '/9j/LIVE',
+          appName: 'Notes',
+          bundleId: 'com.apple.Notes',
+        }),
+      ])
+
+      // Disabling preview sends preview_configure { enabled: false }.
+      const disablePromise = configureDaemonPreview(false)
+      await waitForWriteCount(socket, 3)
+      const disableReq = JSON.parse(socket.writes[2]!)
+      expect(disableReq.cmd).toBe('preview_configure')
+      expect(disableReq.payload).toEqual({ enabled: false })
+      reply(socket, 2, { ok: true, result: false })
+      expect(await disablePromise).toBe(false)
+    } finally {
+      unsub()
+    }
+  })
+
+  test('preserves pre-startup clarity options through negotiation and reconciles updated preview options', async () => {
+    const socket = new FakeSocket()
+
+    // Request high-clarity preview before daemon exists.
+    expect(
+      await configureDaemonPreview(true, {
+        intervalMs: 150,
+        maxWidth: 1_280,
+        jpegQuality: 0.8,
+      }),
+    ).toBe(false)
+
+    __setDaemonSocketForTests(socket as never, 1_000)
+    const negotiatePromise = __negotiateDaemonProtocolForTests()
+
+    await waitForWriteCount(socket, 1)
+    reply(socket, 0, {
+      ok: true,
+      result: {
+        protocolVersion: CU_HELPER_PROTOCOL_VERSION,
+        supportsAbsoluteDeadlines: true,
+        supportsTurnEnd: true,
+        supportsLivePreview: true,
+      },
+    })
+
+    await waitForWriteCount(socket, 2)
+    const cfgReq = JSON.parse(socket.writes[1]!)
+    expect(cfgReq.cmd).toBe('preview_configure')
+    expect(cfgReq.payload).toEqual({
+      enabled: true,
+      intervalMs: 150,
+      maxWidth: 1_280,
+      jpegQuality: 0.8,
+    })
+    reply(socket, 1, { ok: true, result: true })
+    await negotiatePromise
+
+    // Re-calling with identical options is an idempotent no-op.
+    expect(
+      await configureDaemonPreview(true, {
+        intervalMs: 150,
+        maxWidth: 1_280,
+        jpegQuality: 0.8,
+      }),
+    ).toBe(true)
+    expect(socket.writes).toHaveLength(2)
+
+    // Updating clarity options mid-session dispatches a fresh preview_configure.
+    const updatePromise = configureDaemonPreview(true, {
+      intervalMs: 120,
+      maxWidth: 960,
+      jpegQuality: 0.85,
+    })
+    await waitForWriteCount(socket, 3)
+    const updateReq = JSON.parse(socket.writes[2]!)
+    expect(updateReq.cmd).toBe('preview_configure')
+    expect(updateReq.payload).toEqual({
+      enabled: true,
+      intervalMs: 120,
+      maxWidth: 960,
+      jpegQuality: 0.85,
+    })
+    reply(socket, 2, { ok: true, result: true })
+    expect(await updatePromise).toBe(true)
   })
 })

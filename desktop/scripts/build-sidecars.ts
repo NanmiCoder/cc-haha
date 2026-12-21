@@ -1,5 +1,8 @@
 import { chmod, copyFile, mkdir, readFile, writeFile } from 'node:fs/promises'
 import path from 'node:path'
+import { assertPreparedCloudflared } from './prepare-cloudflared'
+import { assertWindowsConsoleSubsystem } from './assert-windows-console-subsystem'
+import { buildNativeAgentDesktop } from './native-agent-desktop'
 import {
   getBundledRipgrepName,
   stageRipgrepLicenses,
@@ -36,6 +39,10 @@ const targetTriple =
 
 const bunTarget = mapTargetTripleToBun(targetTriple)
 
+// Dependency preparation is explicit in release/local packaging entry points.
+// Required native checks must never fetch executables from the public network.
+await assertPreparedCloudflared({ desktopRoot, targetTriple })
+
 // 编译前先扫一遍 src/ 把所有缺失的 ant-internal 模块在磁盘上 stub 出来。
 // 见 desktop/scripts/scan-missing-imports.ts。
 console.log('[build-sidecars] scanning for missing imports...')
@@ -51,6 +58,7 @@ if (scanExit !== 0) {
 await mkdir(binariesDir, { recursive: true })
 await stageRipgrepLicenses(binariesDir)
 await stageHostRipgrepForOfflineBuild()
+await buildNativeAgentDesktop({ repoRoot, binariesDir, targetTriple })
 
 // 单一合并 sidecar：server / cli 共享一份 bun runtime + 共享依赖代码。
 // 调用方（Electron sidecar manager / legacy Tauri host / conversationService）
@@ -65,8 +73,7 @@ await compileExecutable({
 console.log(`[build-sidecars] Built desktop sidecar for ${targetTriple} (${bunTarget})`)
 
 // macOS-only: build + bundle the native `cu-helper` Computer Use binary.
-// On Windows/Linux this is skipped entirely so the Python helper path is
-// preserved (helperBridge.ts routes non-darwin → python). We do NOT ad-hoc
+// Windows/Linux use the vendored agent-desktop CLI staged above. We do NOT ad-hoc
 // re-sign cu-helper here: native/cu-helper/build.sh already signs it with a
 // STABLE identity + hardened runtime, and re-signing would rotate its TCC
 // identity, dropping the user's Accessibility + Screen Recording grants.
@@ -200,7 +207,7 @@ async function compileExecutable({
 }) {
   const result = await Bun.build({
     entrypoints: [entrypoint],
-    features: ['TRANSCRIPT_CLASSIFIER'],
+    features: ['TRANSCRIPT_CLASSIFIER', 'POWERSHELL_AUTO_MODE'],
     // minify whitespace + identifiers + dead-code 大概能省 5-15% 的二进制大小，
     // 代价是 stack trace 里的函数名变成短名 —— 终端用户场景可接受。
     minify: { whitespace: true, identifiers: true, syntax: true },
@@ -239,11 +246,12 @@ async function compileExecutable({
       outfile: outfileBase,
       autoloadTsconfig: true,
       autoloadPackageJson: true,
+      // No hideConsole: it makes a GUI-subsystem binary, and the sidecar must
+      // stay a console program (see assert-windows-console-subsystem.ts).
       windows: {
         title: productName,
         publisher: 'Claude Code',
         description: productName,
-        hideConsole: true,
       },
     },
   })
@@ -255,6 +263,11 @@ async function compileExecutable({
 
   const outputPath = result.outputs[0]?.path ?? outfileBase
   console.log(`[build-sidecars] ${productName} -> ${outputPath}`)
+
+  if (bunTarget.startsWith('bun-windows-')) {
+    const header = new Uint8Array(await Bun.file(outputPath).slice(0, 4096).arrayBuffer())
+    assertWindowsConsoleSubsystem(header, productName)
+  }
 
   // macOS Apple System Policy (ASP) requires valid code signatures on all
   // executables. Bun-compiled binaries ship with an invalid/empty signature

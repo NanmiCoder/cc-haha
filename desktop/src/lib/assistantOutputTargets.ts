@@ -1,7 +1,19 @@
 import { resolveAssistantFileHref } from './assistantFileContext'
 import { trimTrailingPunctuation } from './urlBoundary'
-import { isLinkableFilePath, splitTextByFilePaths } from './filePathBoundary'
+import {
+  bareNameCandidates,
+  findUnicodeExtensionNames,
+  isLinkableFilePath,
+  parseFilePathRef,
+  splitTextByFilePaths,
+} from './filePathBoundary'
 import { isGeneratedArtifactFile, isOutputResourceFile, isShellProducedDeliverable } from './fileCapabilities'
+import {
+  isLocalAudioName,
+  isMarkdownAudioDestination,
+  normalizeMarkdownImageDestination,
+} from './markdownImages'
+import { classifyPreviewLink } from './previewLinkRouter'
 
 export type AssistantOutputTargetKind =
   | 'local-html'
@@ -26,6 +38,32 @@ export type AssistantOutputTarget = {
   normalizedPath?: string
   confidence: 'high'
   source: AssistantOutputTargetSource
+  /** True for `![alt](...)` Markdown image embeds that MarkdownRenderer already renders inline. */
+  isMarkdownImage?: boolean
+  /**
+   * Other names a bare prose mention may really be (`报告v2.docx` for `v2.docx`),
+   * longest first, in the same directory. Text cannot choose between them; the
+   * changed files or the disk can — see {@link useDiskConfirmedTargets}.
+   */
+  nameCandidates?: string[]
+  /** Not to be shown until a changed file or the disk confirms one of its names. */
+  awaitsConfirmation?: boolean
+  /**
+   * Named, but no changed file shows the turn wrote it. Not to be shown as an
+   * output until the disk does — see {@link useTurnWrittenTargets}.
+   */
+  awaitsTurnWrite?: boolean
+}
+
+/** What a turn's checkpoint says about the files it could have produced. */
+export type TurnOutputEvidence = {
+  /**
+   * The turn ran a tool whose writes the changed files may not list (a writing
+   * shell command, an MCP tool). False means the changed files are the whole story.
+   */
+  unlistedWrites: boolean
+  /** When the turn's prompt was recorded, epoch ms on the server's clock. */
+  startedAt?: number
 }
 
 export type ExtractAssistantOutputTargetOptions = {
@@ -48,6 +86,22 @@ export type ExtractAssistantOutputTargetOptions = {
    * did not mention them. Reconciliation still runs when false. Defaults to true.
    */
   includeChangedFileFallback?: boolean
+  /**
+   * Also return names made only of CJK and an extension (`开题报告.docx`), marked
+   * {@link AssistantOutputTarget.awaitsConfirmation}. Their text reads the same
+   * as prose about formats (`后缀为.docx的文件`), so only a caller that confirms
+   * them against the disk before showing them should ask. Defaults to false.
+   */
+  includeUnconfirmedNames?: boolean
+  /**
+   * Return only what the turn produced, for a caller presenting results as its
+   * outputs. A mentioned file no changed file accounts for is dropped when the
+   * turn could not have written it unseen, and otherwise marked
+   * {@link AssistantOutputTarget.awaitsTurnWrite} for the disk to prove. A file
+   * the reply merely talks about (a name quoted from a commit message) is not an
+   * output. Omitted → every mention counts, as the inline galleries want.
+   */
+  outputEvidence?: Pick<TurnOutputEvidence, 'unlistedWrites'>
 }
 
 type FileTargetMatch = {
@@ -60,7 +114,9 @@ type LocalhostTargetMatch = {
   href: string
 }
 
-type CandidateTarget = {
+export type AssistantOutputMention = {
+  /** Parsed disk path before normalization, so explicit paths keep their identity. */
+  path?: string
   key: string
   position: number
   order: number
@@ -97,19 +153,25 @@ export function extractAssistantOutputTargets(
   content: string,
   options: ExtractAssistantOutputTargetOptions = {},
 ): AssistantOutputTarget[] {
+  const mentions = collectAssistantOutputMentions(content, options)
+  return selectAssistantOutputTargets(mentions, options)
+}
+
+export function collectAssistantOutputMentions(
+  content: string,
+  options: Pick<ExtractAssistantOutputTargetOptions, 'workDir' | 'includeUnconfirmedNames'>,
+): AssistantOutputMention[] {
   const workDir = options.workDir ? resolveFilePath(options.workDir) : null
-  const limit = options.limit ?? 6
-  const candidates: CandidateTarget[] = []
-  const results: AssistantOutputTarget[] = []
-  const seen = new Set<string>()
+  const candidates: AssistantOutputMention[] = []
   const markdownLinks = extractMarkdownLinks(content)
   const codeBlocks = extractFencedCodeBlocks(content)
   let order = 0
 
-  const queueTarget = (target: AssistantOutputTarget, key: string, position: number) => {
+  const queueTarget = (target: AssistantOutputTarget, key: string, position: number, path?: string) => {
     candidates.push({
       key,
       position,
+      path,
       order,
       target,
     })
@@ -120,13 +182,20 @@ export function extractAssistantOutputTargets(
     const authoredTitle = match.title
     const href = resolveAssistantFileHref(match.href, content)
     const localhostTarget = toLocalhostTarget(href)
-    const fileTarget = toWorkspaceFileTarget(href, workDir)
+    const parsedHref = classifyPreviewLink(match.href)
+    const filePath = parsedHref.path && !match.href.startsWith('file://')
+      ? resolveAssistantFileHref({ path: parsedHref.path }, content).path
+      : href
+    const fileTarget = toWorkspaceFileTarget(filePath, workDir)
 
     if (isInCodeBlock(match.start, codeBlocks)) {
       continue
     }
 
-    if (!authoredTitle && !(match.isImage && fileTarget?.kind === 'image')) {
+    // Keep audio embeds in mentions so useWorkspacePathAliases can probe and
+    // repair workspace-prefixed paths (e.g. `project/outputs/clip.wav`); the
+    // message component suppresses duplicate output cards for inline players.
+    if (!authoredTitle && !(match.isImage && (fileTarget?.kind === 'image' || isLocalAudioName(filePath)))) {
       continue
     }
 
@@ -157,7 +226,8 @@ export function extractAssistantOutputTargets(
       normalizedPath: fileTarget.normalizedPath,
       confidence: 'high',
       source: 'markdown-link',
-    }, createFileKey(fileTarget), match.start)
+      ...(match.isImage ? { isMarkdownImage: true } : {}),
+    }, createFileKey(fileTarget), match.start, filePath)
   }
 
   for (const match of content.matchAll(localhostUrlPattern)) {
@@ -203,31 +273,20 @@ export function extractAssistantOutputTargets(
       normalizedPath: fileTarget.normalizedPath,
       confidence: 'high',
       source: 'plain-path',
-    }, createFileKey(fileTarget), treeMatch.position)
+    }, createFileKey(fileTarget), treeMatch.position, treeMatch.href)
   }
 
-  let plainTextPosition = 0
-  for (const segment of splitTextByFilePaths(content)) {
-    const position = plainTextPosition
-    plainTextPosition += segment.value.length
-
-    if (segment.type !== 'path') {
-      continue
-    }
-
-    if (isInMarkdownLink(position, markdownLinks)) {
-      continue
-    }
-
-    if (isInCodeBlock(position, codeBlocks)) {
-      continue
-    }
-
-    const href = resolveAssistantFileHref(segment.ref.path, content)
+  const queuePlainPath = (
+    path: string,
+    position: number,
+    nameCandidates?: string[],
+    awaitsConfirmation = false,
+  ) => {
+    const href = resolveAssistantFileHref(path, content)
     const fileTarget = toWorkspaceFileTarget(href, workDir)
 
     if (!fileTarget) {
-      continue
+      return
     }
 
     queueTarget({
@@ -239,7 +298,69 @@ export function extractAssistantOutputTargets(
       normalizedPath: fileTarget.normalizedPath,
       confidence: 'high',
       source: 'plain-path',
-    }, createFileKey(fileTarget), position)
+      ...(nameCandidates?.length ? { nameCandidates } : {}),
+      ...(awaitsConfirmation ? { awaitsConfirmation } : {}),
+    }, createFileKey(fileTarget), position, href)
+  }
+
+  // A code span is bounded by its backticks, not by the sentence, so a name in
+  // one is read whole — CJK included, as the rendered chip does. The prose scan
+  // below leaves CJK out on purpose (`修改了lib/foo.ts` must not swallow the
+  // verb), and run over `开题报告2.docx` it kept only `2.docx`.
+  const codeSpans = extractInlineCodeSpans(content, codeBlocks)
+  for (const span of codeSpans) {
+    if (!span.ref || isInMarkdownLink(span.start, markdownLinks)) {
+      continue
+    }
+
+    queuePlainPath(span.ref.path, span.start)
+  }
+
+  let plainTextPosition = 0
+  let previousPathEnd = 0
+  const pathRanges: Array<{ start: number; end: number }> = []
+  for (const segment of splitTextByFilePaths(content)) {
+    const position = plainTextPosition
+    plainTextPosition += segment.value.length
+
+    if (segment.type !== 'path') {
+      continue
+    }
+    const floor = previousPathEnd
+    previousPathEnd = position + segment.value.length
+    pathRanges.push({ start: position, end: previousPathEnd })
+
+    if (isInMarkdownLink(position, markdownLinks)) {
+      continue
+    }
+
+    if (isInCodeBlock(position, codeBlocks)) {
+      continue
+    }
+
+    if (codeSpans.some((span) => position >= span.start && position < span.end)) {
+      continue
+    }
+
+    // Only a bare name is ambiguous at its edges; a path with a directory is not.
+    const nameCandidates = /[\\/]/.test(segment.ref.path)
+      ? undefined
+      : bareNameCandidates(content, position, position + segment.ref.path.length, floor)
+    queuePlainPath(segment.ref.path, position, nameCandidates)
+  }
+
+  if (options.includeUnconfirmedNames) {
+    const overlaps = (start: number, end: number) => [...pathRanges, ...codeSpans]
+      .some((range) => start < range.end && end > range.start)
+    for (const name of findUnicodeExtensionNames(content)) {
+      if (overlaps(name.start, name.end)) continue
+      if (isInMarkdownLink(name.start, markdownLinks) || isInCodeBlock(name.start, codeBlocks)) continue
+
+      const nameCandidates = /[\\/]/.test(name.ref.path)
+        ? undefined
+        : bareNameCandidates(content, name.start, name.start + name.ref.path.length, 0)
+      queuePlainPath(name.ref.path, name.start, nameCandidates, true)
+    }
   }
 
   candidates.sort((left, right) => {
@@ -250,14 +371,50 @@ export function extractAssistantOutputTargets(
     return left.order - right.order
   })
 
-  for (const candidate of candidates) {
-    if (options.changedFiles === undefined && results.length >= limit) {
-      break
-    }
-    if (seen.has(candidate.key)) {
-      continue
-    }
+  return candidates
+}
 
+/** Use the same confirmed identity for the player, file card, and its open actions. */
+export function resolveAssistantOutputMentions(
+  mentions: AssistantOutputMention[],
+  aliases: ReadonlyMap<string, string>,
+  pending: ReadonlySet<string>,
+  workDir?: string,
+): AssistantOutputMention[] {
+  if (!aliases.size && !pending.size) return mentions
+  return mentions.flatMap((mention) => {
+    if (!mention.path) return [mention]
+    if (pending.has(mention.path)) return []
+    const corrected = aliases.get(mention.path)
+    if (!corrected) return [mention]
+    const target = mention.target
+    return [{
+      ...mention,
+      key: `file:${target.kind}:${corrected}`,
+      target: {
+        ...target,
+        id: createId(target.kind, corrected),
+        // Preserve the confirmed identity through changed-file reconciliation.
+        href: workDir ? resolveFilePath(corrected, workDir) : corrected,
+        normalizedPath: corrected,
+        subtitle: corrected,
+      },
+    }]
+  })
+}
+
+export function selectAssistantOutputTargets(
+  mentions: AssistantOutputMention[],
+  options: ExtractAssistantOutputTargetOptions,
+): AssistantOutputTarget[] {
+  const limit = options.limit ?? 6
+  const workDir = options.workDir ? resolveFilePath(options.workDir) : null
+  const results: AssistantOutputTarget[] = []
+  const seen = new Set<string>()
+  for (const candidate of mentions) {
+    if (options.changedFiles === undefined && results.length >= limit) break
+    if (candidate.target.awaitsConfirmation && !options.includeUnconfirmedNames) continue
+    if (seen.has(candidate.key)) continue
     seen.add(candidate.key)
     results.push(candidate.target)
   }
@@ -269,7 +426,16 @@ export function extractAssistantOutputTargets(
       workDir,
       limit,
       options.includeChangedFileFallback !== false,
+      options.outputEvidence,
     )
+  }
+
+  // Without a checkpoint nothing vouches for any file; each one must be proven.
+  const evidence = options.outputEvidence
+  if (evidence) {
+    return results.flatMap((target) => target.kind === 'localhost-url'
+      ? [target]
+      : evidence.unlistedWrites ? [{ ...target, awaitsTurnWrite: true }] : [])
   }
 
   return results
@@ -281,6 +447,57 @@ export function extractMarkdownImageSources(content: string): string[] {
   return extractMarkdownLinks(content)
     .filter((match) => match.isImage && !isInCodeBlock(match.start, codeBlocks))
     .map((match) => match.href)
+}
+
+const HTML_AUDIO_BLOCK_RE = /<audio\b[^>]*>[\s\S]*?<\/audio>|<audio\b[^>]*>/gi
+const HTML_TAG_SRC_RE = /\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i
+const HTML_SOURCE_TAG_RE = /<source\b[^>]*>/gi
+
+/**
+ * Local audio sources rendered inline by MarkdownRenderer — both `![label](clip.wav)`
+ * embeds and raw `<audio>` / `<audio><source>` tags outside code blocks/spans — so
+ * callers can suppress duplicate output cards without hiding audio mentions from
+ * workspace-alias resolution.
+ */
+export function extractMarkdownAudioSources(content: string): string[] {
+  const codeBlocks = extractFencedCodeBlocks(content)
+  const codeSpans = extractInlineCodeSpans(content, codeBlocks)
+  const sources: string[] = []
+
+  for (const match of extractMarkdownLinks(content)) {
+    if (!match.isImage || isInCodeBlock(match.start, codeBlocks)) continue
+    const normalized = normalizeMarkdownImageDestination(match.href)
+    if (isMarkdownAudioDestination(normalized)) {
+      sources.push(match.href)
+    }
+  }
+
+  if (/<audio\b/i.test(content)) {
+    for (const match of content.matchAll(HTML_AUDIO_BLOCK_RE)) {
+      const start = match.index ?? 0
+      if (isInCodeBlock(start, codeBlocks)) continue
+      if (codeSpans.some((span) => start >= span.start && start < span.end)) continue
+      const block = match[0]
+      const openEnd = block.indexOf('>')
+      const openTag = openEnd === -1 ? block : block.slice(0, openEnd + 1)
+      const directSrc = HTML_TAG_SRC_RE.exec(openTag)
+      const audioSrc = directSrc?.[1] ?? directSrc?.[2] ?? directSrc?.[3]
+      if (audioSrc && isMarkdownAudioDestination(normalizeMarkdownImageDestination(audioSrc))) {
+        sources.push(audioSrc)
+        continue
+      }
+      for (const sourceTag of block.matchAll(HTML_SOURCE_TAG_RE)) {
+        const nestedSrc = HTML_TAG_SRC_RE.exec(sourceTag[0])
+        const candidate = nestedSrc?.[1] ?? nestedSrc?.[2] ?? nestedSrc?.[3]
+        if (candidate && isMarkdownAudioDestination(normalizeMarkdownImageDestination(candidate))) {
+          sources.push(candidate)
+          break
+        }
+      }
+    }
+  }
+
+  return sources
 }
 
 /**
@@ -332,6 +549,7 @@ function reconcileTargetsWithChangedFiles(
   workDir: string | null,
   limit: number,
   includeChangedFileFallback: boolean,
+  outputEvidence?: Pick<TurnOutputEvidence, 'unlistedWrites'>,
 ): AssistantOutputTarget[] {
   if (limit <= 0) return []
 
@@ -347,9 +565,21 @@ function reconcileTargetsWithChangedFiles(
 
     const mentioned = target.normalizedPath ?? target.href
     // An authored absolute path (including an explicit prose root) is identity,
-    // not a basename hint. A checkpoint cannot disprove a shell-created output.
+    // not a basename hint: it matches only the very same changed file. A
+    // checkpoint cannot disprove a shell-created output.
+    // normalizedPath is already decoded and may be workspace-relative. Rebuild
+    // identity from it, never from the original URL-encoded authored href.
     const explicitPath = isAbsoluteFilePath(target.href)
-    const match = explicitPath ? null : matchChangedFile(mentioned, changedFiles)
+      ? resolveFilePath(mentioned, workDir ?? '/')
+      : null
+    // The longer reading of an ambiguous name wins when the turn really wrote it
+    // (`报告v2.docx`, not the `v2.docx` the prose scan settled on).
+    const match = explicitPath
+      ? findSameChangedFile(explicitPath, changedFiles)
+      : [...(target.nameCandidates ?? []), mentioned]
+        .sort((left, right) => getBasename(right).length - getBasename(left).length)
+        .map((name) => matchChangedFile(name, changedFiles))
+        .find(Boolean) ?? null
     // Checkpoints record editing tools, not arbitrary shell output. Explicit
     // identities and document/media deliverables survive absent evidence; bare
     // source-like mentions still need corroboration to avoid resource-strip noise.
@@ -357,9 +587,14 @@ function reconcileTargetsWithChangedFiles(
       && target.kind !== 'video' && !/\.(?:mp3|wav|m4a|flac|aac|ogg|opus)$/i.test(mentioned)) {
       continue
     }
+    // That exemption exists for writes the checkpoint cannot see. A turn that ran
+    // nothing able to make one has no unseen output; the name is only quoted.
+    if (!match && outputEvidence && !outputEvidence.unlistedWrites) {
+      continue
+    }
 
     const corrected = explicitPath
-      ? resolveFilePath(target.href)
+      ? explicitPath
       : match
         ? correctedChangedFilePath(match, workDir)
         : correctedChangedFilePath(anchorToChangedDirectory(mentioned, changedFiles), workDir)
@@ -370,12 +605,18 @@ function reconcileTargetsWithChangedFiles(
     }
     seen.add(key)
 
+    const { nameCandidates, awaitsConfirmation, ...rest } = target
     out.push({
-      ...target,
+      ...rest,
       id: createId(target.kind, corrected),
+      ...(target.source === 'plain-path' ? { title: getBasename(corrected) } : {}),
       href: corrected,
       normalizedPath: corrected,
       subtitle: corrected,
+      // A changed-file match is settled; only an unmatched guess stays open.
+      ...(!match && nameCandidates ? { nameCandidates } : {}),
+      ...(!match && awaitsConfirmation ? { awaitsConfirmation } : {}),
+      ...(!match && outputEvidence ? { awaitsTurnWrite: true } : {}),
     })
     if (out.length >= limit) break
   }
@@ -408,6 +649,11 @@ function reconcileTargetsWithChangedFiles(
   }
 
   return out
+}
+
+function findSameChangedFile(absolutePath: string, changedFiles: string[]): string | null {
+  const identity = absolutePath.toLowerCase()
+  return changedFiles.find((file) => resolveFilePath(file).toLowerCase() === identity) ?? null
 }
 
 /**
@@ -532,7 +778,8 @@ function isExternalUrl(candidate: string): boolean {
   return /^[a-z][a-z0-9+.-]*:\/\//i.test(candidate)
 }
 
-function isWithinWorkDir(candidatePath: string, workDir: string): boolean {
+/** Whether an absolute path sits inside `workDir` (drive-letter and case aware). */
+export function isWithinWorkDir(candidatePath: string, workDir: string): boolean {
   const relativePath = relativeFilePath(workDir, candidatePath)
 
   return relativePath === '' || (!relativePath.startsWith('..') && !isAbsoluteFilePath(relativePath))
@@ -553,6 +800,13 @@ function extractMarkdownLinks(content: string): MarkdownLinkMatch[] {
     const labelEnd = content.indexOf(']', index + 1)
 
     if (labelEnd === -1 || content[labelEnd + 1] !== '(') {
+      continue
+    }
+
+    // Linked image syntax (`[![badge](img.png)](url)`) has an inner `[` before
+    // the first `]`; skip the outer `[` so the loop parses the inner `![badge](img.png)`
+    // with `isImage: true`.
+    if (content.slice(index + 1, labelEnd).includes('[')) {
       continue
     }
 
@@ -626,6 +880,29 @@ function normalizeMarkdownDestination(destination: string): string {
   }
 
   return trimTrailingPunctuation(normalized)
+}
+
+type InlineCodeSpan = {
+  start: number
+  end: number
+  ref: ReturnType<typeof parseFilePathRef>
+}
+
+/** Keep every span's bounds so the prose scan cannot turn part of its content into a file. */
+function extractInlineCodeSpans(content: string, codeBlocks: FencedCodeBlock[]): InlineCodeSpan[] {
+  const spans: InlineCodeSpan[] = []
+
+  for (const match of content.matchAll(/(?<!`)`([^`\n]+)`(?!`)/g)) {
+    const start = match.index ?? 0
+    if (isInCodeBlock(start, codeBlocks)) {
+      continue
+    }
+
+    const ref = parseFilePathRef(match[1] ?? '')
+    spans.push({ start, end: start + match[0].length, ref })
+  }
+
+  return spans
 }
 
 function isInMarkdownLink(position: number, markdownLinks: MarkdownLinkMatch[]): boolean {

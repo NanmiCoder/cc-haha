@@ -7,7 +7,12 @@ import type {
 } from '../../types/team'
 
 export type WorkbenchTaskState = 'blocked' | 'open' | 'running' | 'completed'
-export type WorkbenchPhase = 'forming' | 'running' | 'finishing' | 'completed'
+/**
+ * `ended` is a team that is gone before all of its tasks were completed.
+ * `interrupted` comes from the team's plan, not its tasks: its launch was cut
+ * off, nothing resumes it, and it waits for the user to end it.
+ */
+export type WorkbenchPhase = 'forming' | 'running' | 'finishing' | 'completed' | 'ended' | 'interrupted'
 export type MemberAvatarKey =
   | 'team-lead'
   | 'server-engineer'
@@ -216,7 +221,14 @@ export function snapshotWithHistoricalMembers(
         }
       }
       const [currentMember] = remaining.splice(currentIndex, 1)
-      const merged = { ...historicalMember, ...currentMember! }
+      const merged = {
+        ...historicalMember,
+        ...currentMember!,
+        // A frame records its failure state by omission once it clears, so an
+        // earlier frame's failure must not outlive the recovery.
+        lastError: currentMember!.lastError,
+        autoRetry: currentMember!.autoRetry,
+      }
       // A later frame can land with `model: undefined`, which would clobber a
       // model already learned from an earlier snapshot. Restore the historical
       // model when the incoming member has no model of its own.
@@ -269,7 +281,7 @@ export function resolveTeamMemberIdentity(
   return { member, isLead }
 }
 
-export type MemberWorkState = 'working' | 'idle' | 'stopped' | 'exited' | 'error'
+export type MemberWorkState = 'working' | 'idle' | 'retrying' | 'stopped' | 'exited' | 'error'
 
 /**
  * What the member itself is doing, which is never what its tasks say. A task
@@ -280,19 +292,61 @@ export type MemberWorkState = 'working' | 'idle' | 'stopped' | 'exited' | 'error
  *
  * The lead has no runner writing turn markers for it, so its caller supplies
  * whether its session is streaming.
+ *
+ * Only `exited` is final. A stopped, retrying or failed member is still on the
+ * team, and a message is what brings it back.
  */
 export function getMemberWorkState(
   member: TeamMember,
   options: { isLead?: boolean; leadIsStreaming?: boolean } = {},
 ): MemberWorkState {
   if (member.status === 'completed' || member.activity === 'exited') return 'exited'
-  if (member.status === 'error') return 'error'
-  if (options.isLead) return options.leadIsStreaming ? 'working' : 'idle'
+  if (options.isLead && options.leadIsStreaming !== undefined) {
+    if (member.status === 'error') return 'error'
+    return options.leadIsStreaming ? 'working' : 'idle'
+  }
+  // A live turn outranks the failure record: the runtime keeps the reason the
+  // previous turn failed until the turn a message started succeeds.
   if (member.activity === 'active') return 'working'
+  // With its process gone, a scheduled retry will never fire and the failure
+  // only explains why it stopped; a message is what restarts it.
+  if (member.activity === 'stopped') return 'stopped'
+  if (member.autoRetry) return 'retrying'
+  if (member.status === 'error') return 'error'
   if (member.activity === 'idle') return 'idle'
   // `unknown` means the backend records no turn markers and left no transcript
   // to date, so fall back to the coarser roster status.
   return member.status === 'running' ? 'working' : 'idle'
+}
+
+/**
+ * Whether the member's last turn failed because its conversation outgrew the
+ * model's context. A message alone resends the same oversized prompt; `/compact`
+ * in its own conversation is what lets it continue.
+ */
+export function memberHitContextLimit(member: Pick<TeamMember, 'lastError'>): boolean {
+  return /prompt is too long/i.test(member.lastError ?? '')
+}
+
+export type StalledTaskOwnerState = Extract<MemberWorkState, 'stopped' | 'error' | 'retrying'>
+
+/**
+ * Why a task still marked in progress is not moving: its owner was stopped,
+ * failed, or waits for an automatic retry. Only the member updates its own
+ * task, so the list keeps saying `in_progress`, and the board would animate
+ * work nobody is doing.
+ */
+export function stalledTaskOwnerState(
+  task: TeamWorkbenchTask,
+  snapshot: TeamWorkbenchSnapshot,
+): StalledTaskOwnerState | undefined {
+  if (task.status !== 'in_progress' || snapshot.deletedAt) return undefined
+  const owner = inferTaskOwner(task, snapshot)
+  if (!owner) return undefined
+  const { member, isLead } = resolveTeamMemberIdentity(snapshot.team, owner.identity)
+  if (isLead || !snapshot.team.members.includes(member)) return undefined
+  const state = getMemberWorkState(member)
+  return state === 'stopped' || state === 'error' || state === 'retrying' ? state : undefined
 }
 
 export type TaskOwnerAttribution = {
@@ -314,6 +368,10 @@ export function inferTaskOwner(
 ): TaskOwnerAttribution | undefined {
   const owner = task.owner?.trim()
   if (owner) return { identity: owner, inferred: false }
+  // TaskUpdate persists an explicit empty owner when an assignment is cleared.
+  // Old mailbox envelopes must not undo that decision; only a missing field
+  // permits reconstructing ownership from legacy task records.
+  if (task.owner !== undefined) return undefined
 
   // Messages are stored in send order. A task can be reassigned before it is
   // completed, so the last matching envelope is the only one that describes
@@ -449,20 +507,18 @@ export function layoutWorkbenchTasks(
   }
 }
 
-function memberNames(member: TeamMember): string[] {
-  return [
-    member.agentId,
-    member.agentId.split('@')[0] ?? '',
-    member.name ?? '',
-  ].filter(Boolean)
-}
-
 export function taskOwnedByMember(
   task: TeamWorkbenchTask,
   member: TeamMember,
+  snapshot?: TeamWorkbenchSnapshot,
 ): boolean {
-  if (!task.owner) return false
-  return memberNames(member).includes(task.owner)
+  const owner = snapshot ? inferTaskOwner(task, snapshot)?.identity : task.owner
+  if (!owner?.trim()) return false
+  const memberAliases = [
+    ...identityAliases(member.agentId),
+    ...(member.name ? identityAliases(member.name) : []),
+  ]
+  return identityAliases(owner).some(alias => memberAliases.includes(alias))
 }
 
 export function runningTaskForMember(
@@ -492,7 +548,7 @@ export function currentTaskForMember(
   const selected = snapshots[selectedIndex]
   if (!selected) return undefined
   const running = selected.tasks.filter((task) => (
-    task.status === 'in_progress' && taskOwnedByMember(task, member)
+    task.status === 'in_progress' && taskOwnedByMember(task, member, selected)
   ))
   if (running.length <= 1) return running[0]
 
@@ -517,8 +573,22 @@ export function currentTaskForMember(
     running[running.length - 1]
 }
 
+/**
+ * A team removed before any member joined it (the user cancelled a plan under
+ * review or a launch that failed) never ran, so it has no run to report.
+ */
+export function endedBeforeAnyMemberJoined(snapshot: TeamWorkbenchSnapshot): boolean {
+  return Boolean(snapshot.deletedAt) &&
+    snapshot.team.members.every((member) => member.agentId === snapshot.team.leadAgentId)
+}
+
+/** How a team that is gone ended: with its work done, or before that. */
+export function endedPhase(snapshot: TeamWorkbenchSnapshot): WorkbenchPhase {
+  return snapshot.tasks.every((task) => task.status === 'completed') ? 'completed' : 'ended'
+}
+
 export function getWorkbenchPhase(snapshot: TeamWorkbenchSnapshot): WorkbenchPhase {
-  if (snapshot.deletedAt) return 'completed'
+  if (snapshot.deletedAt) return endedPhase(snapshot)
   if (snapshot.tasks.length === 0) return 'forming'
   if (snapshot.tasks.every((task) => task.status === 'completed')) return 'finishing'
   return 'running'

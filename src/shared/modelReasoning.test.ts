@@ -20,7 +20,7 @@ describe('model reasoning capability pass-through', () => {
       'mimo-v2.5-pro[1m]',
       'future-model',
     ]
-    const apiFormats = ['anthropic', 'openai_chat', 'openai_responses'] as const
+    const apiFormats = ['anthropic', 'openai_chat', 'openai_responses', 'gemini'] as const
     const efforts = ['low', 'medium', 'high', 'xhigh', 'max'] as const
 
     for (const modelId of modelIds) {
@@ -35,11 +35,27 @@ describe('model reasoning capability pass-through', () => {
     }
   })
 
+  test('treats the DeepSeek account route\'s V4.1 Flash id as a DeepSeek V4 model', () => {
+    // The account route names V4.1 Flash `deepseek-flash`; without it the
+    // model loses thinking, effort and reasoning round-tripping.
+    expect(resolveModelReasoningProfile('deepseek-flash', 'anthropic')?.family).toBe('deepseek-v4')
+    expect(resolveModelReasoningProfile('deepseek-flash', 'openai_chat')?.family).toBe('deepseek-v4')
+    expect(getClaudeCodeModelCapabilities('deepseek-flash', 'anthropic')).toBe(
+      getClaudeCodeModelCapabilities('deepseek-v4-flash', 'anthropic'),
+    )
+  })
+
   test('enables the current Claude Code effort capabilities for compatible models', () => {
     expect(getClaudeCodeModelCapabilities('MiniMax-M3', 'anthropic')).toBe(
       'thinking,effort,adaptive_thinking,xhigh_effort,max_effort',
     )
     expect(getClaudeCodeModelCapabilities('gpt-5.6-sol', 'openai_responses')).toBe(
+      'thinking,effort,adaptive_thinking,xhigh_effort,max_effort',
+    )
+    expect(getClaudeCodeModelCapabilities('devin/gemini-4-neon', 'gemini')).toBe(
+      'thinking,effort,adaptive_thinking,xhigh_effort,max_effort',
+    )
+    expect(getClaudeCodeModelCapabilities('gemini-2.5-pro', 'gemini')).toBe(
       'thinking,effort,adaptive_thinking,xhigh_effort,max_effort',
     )
   })

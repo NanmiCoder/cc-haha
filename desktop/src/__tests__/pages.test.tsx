@@ -7,6 +7,14 @@ import { skillsApi } from '../api/skills'
 import { mcpApi } from '../api/mcp'
 import { sessionsApi } from '../api/sessions'
 import { useUIStore } from '../stores/uiStore'
+import { useContextUsageStore } from '../stores/contextUsageStore'
+
+vi.mock('@/api/promptHistory', () => ({
+  promptHistoryApi: {
+    list: vi.fn(async () => ({ entries: [] })),
+    append: vi.fn(async () => ({ ok: true })),
+  },
+}))
 
 vi.mock('../api/skills', () => ({
   skillsApi: {
@@ -74,6 +82,7 @@ vi.mock('../api/sessions', async (importOriginal) => {
 
 // Import all pages
 import { EmptySession } from '../pages/EmptySession'
+import { clearComposerPromptHistoryCacheForTesting } from '@/hooks/useComposerPromptHistory'
 import { getComposerElement, setComposerText } from '../components/chat/composerTestUtils'
 import { ActiveSession } from '../pages/ActiveSession'
 import { ScheduledTasks } from '../pages/ScheduledTasks'
@@ -91,6 +100,8 @@ import { useTabStore } from '../stores/tabStore'
 import { useTaskStore } from '../stores/taskStore'
 
 beforeEach(() => {
+  clearComposerPromptHistoryCacheForTesting()
+  useContextUsageStore.setState({ bySession: {} })
   useSettingsStore.setState({ locale: 'en' })
   useProviderStore.setState({
     providers: [],
@@ -185,15 +196,18 @@ describe('Content-only pages render without errors', () => {
       await Promise.resolve()
     })
     expect(container.querySelector('[data-composer-editor]')).toBeInTheDocument()
-    expect(container.innerHTML).toContain('New session')
+    // The 「素」 new-session hero asks what to work on (with or without a project).
+    expect(container.innerHTML).toMatch(/What should we work on/)
     expect(container.innerHTML).toContain('Ask anything')
   })
 
-  it('EmptySession shows draft context usage before a session is created', async () => {
+  it('EmptySession draws no context usage before a session is created', async () => {
     render(<EmptySession />)
 
-    const indicator = await screen.findByLabelText('Context usage not calculated')
-    expect(indicator).toHaveTextContent('--')
+    // A draft has no reading: no "--" ring on the toolbar, and nothing is inspected.
+    expect(await screen.findByRole('button', { name: /^Run$/ })).toBeInTheDocument()
+    expect(screen.queryByTestId('context-usage-indicator')).not.toBeInTheDocument()
+    expect(screen.queryByLabelText('Context usage not calculated')).not.toBeInTheDocument()
     expect(vi.mocked(sessionsApi.getInspection)).not.toHaveBeenCalled()
   })
 
@@ -243,8 +257,8 @@ describe('Content-only pages render without errors', () => {
       await Promise.resolve()
     })
     expect(screen.getByText('Add files or photos')).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('option', { name: 'More tools' }))
-    expect(screen.getByText('Slash commands')).toBeInTheDocument()
+    expect(screen.getByRole('option', { name: /Slash commands/ })).toBeInTheDocument()
+    expect(screen.queryByRole('option', { name: 'More tools' })).not.toBeInTheDocument()
   })
 
   it('ActiveSession renders with chat components', () => {
@@ -274,8 +288,8 @@ describe('Content-only pages render without errors', () => {
       },
     })
     const { container } = render(<ActiveSession />)
-    // With empty messages, the hero is shown
-    expect(container.innerHTML).toContain('New session')
+    // With empty messages, the new-session hero is shown
+    expect(container.innerHTML).toMatch(/What should we work on/)
     // ChatInput renders the ProseMirror composer
     const composer = container.querySelector('[data-composer-editor]')
     expect(composer).toBeInTheDocument()
@@ -636,6 +650,9 @@ describe('Content-only pages render without errors', () => {
     expect(screen.getByText('Slash commands')).toBeInTheDocument()
     expect(screen.getByText('/compact')).toBeInTheDocument()
     expect(screen.getByText('/cost')).toBeInTheDocument()
+    // 14 extras + 9 ungrouped fallback commands, minus `/btw` (a blank session
+    // has nothing to fork) and the 12 listed under "More".
+    expect(screen.queryByText('/btw')).not.toBeInTheDocument()
     expect(screen.getByText('10 more commands available. Type / to search the full command list.')).toBeInTheDocument()
 
     resetPageStores()
@@ -692,8 +709,15 @@ describe('Content-only pages render without errors', () => {
 
     expect(sendMessage).not.toHaveBeenCalled()
     expect(await screen.findByText('Session inspector')).toBeInTheDocument()
-    expect(vi.mocked(sessionsApi.getInspection)).toHaveBeenCalledWith(SESSION_ID, { includeContext: false })
-    expect(container.innerHTML).toContain('bg-[var(--color-inspector-surface)]')
+    expect(vi.mocked(sessionsApi.getInspection)).toHaveBeenCalledWith(SESSION_ID, {
+      statusOnly: true,
+      signal: expect.any(AbortSignal),
+    })
+    // The inspector is a token-colored frosted glass popover card, not the old hex-tinted sheet.
+    expect(screen.getByText('Session inspector').closest('.absolute')).toHaveClass(
+      'dropdown-glass',
+      'popover-motion',
+    )
     expect(container.innerHTML).not.toContain('bg-[#fbfaf6]')
     expect(container.innerHTML).not.toContain('bg-[#f4f2ed]')
     expect(container.innerHTML).not.toContain('border-[#d8b3a8]')
@@ -774,6 +798,13 @@ describe('Content-only pages render without errors', () => {
 
     const indicator = await screen.findByLabelText('Context usage 42%')
     expect(indicator).toBeInTheDocument()
+    expect(vi.mocked(sessionsApi.getInspection)).toHaveBeenCalledWith(SESSION_ID, {
+      includeContext: true,
+      contextOnly: true,
+      summaryOnly: true,
+      timeout: 6_000,
+      signal: expect.any(AbortSignal),
+    })
     fireEvent.click(indicator)
     // Desktop non-compact: details live in a body portal, not the chat column.
     const popover = await screen.findByTestId('context-usage-popover')
@@ -781,7 +812,9 @@ describe('Content-only pages render without errors', () => {
     expect(vi.mocked(sessionsApi.getInspection)).toHaveBeenCalledWith(SESSION_ID, {
       includeContext: true,
       contextOnly: true,
+      summaryOnly: false,
       timeout: 30_000,
+      signal: expect.any(AbortSignal),
     })
 
     resetPageStores()
@@ -835,7 +868,9 @@ describe('Content-only pages render without errors', () => {
 
     const indicator = await screen.findByLabelText('Context usage loading')
     expect(indicator).toHaveTextContent('--')
-    expect(indicator).toHaveClass('h-8')
+    // Same 28px box as the loaded indicator, so the toolbar does not shift when
+    // the first context reading arrives.
+    expect(indicator).toHaveClass('h-7')
 
     resetPageStores()
   })
@@ -1329,12 +1364,12 @@ describe('AppShell layout renders chrome', () => {
 })
 
 describe('Design system compliance', () => {
-  it('Pages use Material Symbols Outlined icons', () => {
+  it('Pages draw their icons from lucide, never Material Symbols ligatures', () => {
     const pages = [EmptySession]
     for (const Page of pages) {
       const { container, unmount } = render(<Page />)
-      const icons = container.querySelectorAll('.material-symbols-outlined')
-      expect(icons.length).toBeGreaterThan(0)
+      expect(container.querySelectorAll('svg.lucide').length).toBeGreaterThan(0)
+      expect(container.querySelector('.material-symbols-outlined')).toBeNull()
       unmount()
     }
   })

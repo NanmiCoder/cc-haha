@@ -2,8 +2,20 @@ import {
   sessionService,
   type MessageEntry,
   type MessageUsage,
+  type SessionLaunchInfo,
   type SessionTaskNotification,
 } from './sessionService.js'
+import { conversationService } from './conversationService.js'
+import {
+  ANTIGRAVITY_PROVIDER_ID,
+  hasAntigravityTruncationMarker,
+  isSafeAntigravityId,
+  readAntigravityParentSubagentSpawns,
+  readAntigravitySubagentRegistry,
+  readAntigravityTranscript,
+  repairTruncatedAntigravityJsonString,
+  type AntigravitySubagentRecord,
+} from './antigravityTranscriptAdapter.js'
 import { workflowService } from './workflowService.js'
 
 export type SubagentRunStatus = 'running' | 'completed' | 'failed' | 'stopped' | 'unknown'
@@ -46,6 +58,13 @@ export type SubagentRunResponse = {
   activityComplete?: boolean
   updatedAt?: string
   source: SubagentRunSource
+  /** The model that served the run's newest answer. Absent until it answers. */
+  model?: string
+  /**
+   * Effort level the run launched with, from its metadata sidecar. `null`
+   * means the model's own default; absent when the sidecar predates it.
+   */
+  effort?: string | null
   /**
    * Whether a follow-up message can still reach this agent. A one-shot
    * subagent is dispatched, answers once, and is done — resuming it would
@@ -66,6 +85,10 @@ export type SubagentRunResolution = {
   hasResult: boolean
   isAsyncLaunch: boolean
   isError: boolean
+  role?: string
+  typeName?: string
+  isAntigravitySubagent?: boolean
+  antigravitySpawnOrdinal?: number
 }
 
 type ContentBlock = {
@@ -278,7 +301,47 @@ function textFromContent(content: unknown): string {
 }
 
 function extractAgentId(text: string): string | null {
-  return text.match(/(?:^|\n)\s*(?:agentId|agent_id):\s*([A-Za-z0-9_@.-]+)/)?.[1] ?? null
+  return text.match(/(?:^|\n)\s*(?:agentId|agent_id|conversationId|conversation_id):\s*([A-Za-z0-9_@.-]+)/)?.[1]
+    ?? text.match(/"(?:conversationId|conversation_id)"\s*:\s*"([A-Za-z0-9_-]+)"/)?.[1]
+    ?? null
+}
+
+function isAntigravitySubagentToolName(name: unknown): boolean {
+  return name === 'invoke_subagent' || name === 'Antigravity: Run invoke_subagent'
+}
+
+function extractChildIdFromAntigravityToolRef(toolRef: string): string | null {
+  const colonIdx = toolRef.indexOf(':call_')
+  if (colonIdx <= 0) return null
+  const prefix = toolRef.slice(0, colonIdx)
+  return isSafeAntigravityId(prefix) ? prefix : null
+}
+
+type AntigravitySessionHint = {
+  isAntigravity: boolean
+  nativeSessionId?: string
+}
+
+async function readAntigravitySessionHint(sessionId: string): Promise<AntigravitySessionHint> {
+  if (typeof sessionService.getSessionLaunchInfo !== 'function') {
+    return { isAntigravity: false }
+  }
+  const launchInfo = await sessionService.getSessionLaunchInfo(sessionId).catch(() => null)
+  if (!launchInfo) return { isAntigravity: false }
+  const isAntigravity = launchInfo.runtimeProviderId === ANTIGRAVITY_PROVIDER_ID
+  const extended = launchInfo as SessionLaunchInfo & {
+    nativeSessionId?: unknown
+    antigravitySessionId?: unknown
+  }
+  const rawNativeId = typeof extended.nativeSessionId === 'string' && extended.nativeSessionId.trim()
+    ? extended.nativeSessionId.trim()
+    : typeof extended.antigravitySessionId === 'string' && extended.antigravitySessionId.trim()
+      ? extended.antigravitySessionId.trim()
+      : undefined
+  return {
+    isAntigravity,
+    ...(rawNativeId && isSafeAntigravityId(rawNativeId) ? { nativeSessionId: rawNativeId } : {}),
+  }
 }
 
 function normalizeAgentIdHint(value: string | undefined): string | undefined {
@@ -327,8 +390,11 @@ export function parseCanonicalNestedAgentToolRef(
 }
 
 function isAsyncAgentLaunchResult(text: string): boolean {
-  return text.includes('Async agent launched successfully.') &&
-    text.includes('The agent is working in the background.')
+  return (
+    (text.includes('Async agent launched successfully.') &&
+      text.includes('The agent is working in the background.')) ||
+    text.includes('Created the following subagent:')
+  )
 }
 
 function cleanedAgentResultText(text: string): string | undefined {
@@ -431,6 +497,43 @@ function latestTimestamp(...values: Array<string | undefined>): string | undefin
   return latest
 }
 
+// The CLI's placeholder for messages it made up itself (interrupts, errors).
+const SYNTHETIC_MODEL = '<synthetic>'
+
+/**
+ * The model behind the newest answer. Assistant messages carry whatever the
+ * provider actually served, which is the only record of the model a run that
+ * inherited its parent's resolved to.
+ */
+function latestServedModel(messages: MessageEntry[]): string | undefined {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const model = messages[index]?.model
+    if (typeof model === 'string' && model && model !== SYNTHETIC_MODEL) return model
+  }
+  return undefined
+}
+
+async function recordedRunEffort(
+  sessionId: string,
+  agentId: string | null,
+): Promise<{ effort?: string | null }> {
+  if (!agentId) return {}
+  const metadata = await sessionService.getSubagentMetadata(sessionId, agentId)
+  if (!isRecord(metadata)) return {}
+  if (metadata.effort === null) return { effort: null }
+  return typeof metadata.effort === 'string' && /^[a-z]{1,16}$/.test(metadata.effort)
+    ? { effort: metadata.effort }
+    : {}
+}
+
+function runRuntimeFields(
+  messages: MessageEntry[],
+  recorded: { effort?: string | null },
+): Pick<SubagentRunResponse, 'model' | 'effort'> {
+  const model = latestServedModel(messages)
+  return { ...(model ? { model } : {}), ...recorded }
+}
+
 function stringField(value: unknown): string | undefined {
   return typeof value === 'string' && value.length > 0 ? value : undefined
 }
@@ -449,19 +552,48 @@ export function resolveSubagentRunFromMessages(
   let hasResult = false
   let isAsyncLaunch = false
   let isError = false
+  let role: string | undefined
+  let typeName: string | undefined
+  let isAntigravitySubagent = false
+  let antigravitySpawnOrdinal: number | undefined
+  const seenSpawnsByKey = new Map<string, number>()
 
   for (const entry of messages) {
     for (const block of contentBlocks(contentFromMessage(entry))) {
-      if (
-        block.type === 'tool_use' &&
-        block.name === 'Agent' &&
-        block.id === toolUseId
-      ) {
-        foundAgentToolUse = true
-        updatedAt = latestTimestamp(updatedAt, entry.timestamp)
+      const isAgyTool = block.type === 'tool_use' && isAntigravitySubagentToolName(block.name)
+      const isStandardAgentTool = block.type === 'tool_use' && block.name === 'Agent'
+      if (isAgyTool || isStandardAgentTool) {
         const input = isRecord(block.input) ? block.input : {}
-        description = stringField(input.description) ?? description
-        prompt = stringField(input.prompt) ?? prompt
+        const inputRole = stringField(input.Role) ?? stringField(input.role)
+        const inputTypeName = stringField(input.TypeName) ?? stringField(input.typeName)
+        const isAgyMarked = isAgyTool || input.antigravityToolName === 'invoke_subagent' || Boolean(inputTypeName)
+        const spawnKey = `${inputTypeName ?? ''}\u0000${inputRole ?? ''}`
+        if (block.id !== toolUseId) {
+          if (isAgyMarked) {
+            seenSpawnsByKey.set(spawnKey, (seenSpawnsByKey.get(spawnKey) ?? 0) + 1)
+          }
+        } else {
+          foundAgentToolUse = true
+          updatedAt = latestTimestamp(updatedAt, entry.timestamp)
+          const inputConvId = stringField(input.conversationId)
+            ?? stringField(input.conversation_id)
+            ?? stringField(input.agentId)
+            ?? stringField(input.agent_id)
+          if (inputRole) role = inputRole
+          if (inputTypeName) typeName = inputTypeName
+          if (inputConvId && !agentId) agentId = inputConvId
+          if (isAgyMarked || inputConvId) {
+            isAntigravitySubagent = true
+            antigravitySpawnOrdinal = seenSpawnsByKey.get(spawnKey) ?? 0
+          }
+          description = stringField(input.description)
+            ?? inputRole
+            ?? inputTypeName
+            ?? description
+          prompt = stringField(input.prompt)
+            ?? stringField(input.Prompt)
+            ?? prompt
+        }
       }
 
       if (block.type === 'tool_result' && block.tool_use_id === toolUseId) {
@@ -469,7 +601,13 @@ export function resolveSubagentRunFromMessages(
         isError = block.is_error === true || isError
         updatedAt = latestTimestamp(updatedAt, entry.timestamp)
         const text = textFromContent(block.content)
-        agentId = extractAgentId(text) ?? agentId
+        const extracted = extractAgentId(text)
+        if (extracted) {
+          agentId = extracted
+          if (/"(?:conversationId|conversation_id)"/.test(text) || /conversationId\s*:/.test(text)) {
+            isAntigravitySubagent = true
+          }
+        }
         isAsyncLaunch = isAsyncAgentLaunchResult(text) || isAsyncLaunch
         result = cleanedAgentResultText(text) ?? result
         usage = mergeUsage(extractUsage(text), usage)
@@ -489,6 +627,10 @@ export function resolveSubagentRunFromMessages(
     hasResult,
     isAsyncLaunch,
     isError,
+    ...(role ? { role } : {}),
+    ...(typeName ? { typeName } : {}),
+    ...(isAntigravitySubagent ? { isAntigravitySubagent: true } : {}),
+    ...(antigravitySpawnOrdinal !== undefined ? { antigravitySpawnOrdinal } : {}),
   }
 }
 
@@ -516,6 +658,7 @@ function statusFromResolution(
 async function resolveTranscript(
   sessionId: string,
   candidates: Array<string | null | undefined>,
+  signal?: AbortSignal,
 ): Promise<{
   agentId: string | null
   messages: MessageEntry[]
@@ -524,10 +667,11 @@ async function resolveTranscript(
 }> {
   const seen = new Set<string>()
   for (const candidate of candidates) {
+    signal?.throwIfAborted()
     const agentId = normalizeAgentIdHint(candidate ?? undefined)
     if (!agentId || seen.has(agentId)) continue
     seen.add(agentId)
-    const transcript = await sessionService.getSubagentTranscript(sessionId, agentId, { bounded: true })
+    const transcript = await sessionService.getSubagentTranscript(sessionId, agentId, { bounded: true, signal })
     if (transcript.messages.length > 0 || transcript.taskNotifications.length > 0 || transcript.historyComplete === false) {
       return { agentId, ...transcript }
     }
@@ -540,6 +684,7 @@ async function resolveRunFromToolRef(
   rootMessages: MessageEntry[],
   toolRef: string,
   rootComplete = true,
+  signal?: AbortSignal,
 ): Promise<{
   historyComplete: boolean
   resolution: SubagentRunResolution
@@ -572,7 +717,7 @@ async function resolveRunFromToolRef(
     const parentTranscript = await sessionService.getSubagentTranscript(
       sessionId,
       strictParentAgentId,
-      { bounded: true, toolUseId: nestedRef.leafToolUseId },
+      { bounded: true, toolUseId: nestedRef.leafToolUseId, signal },
     )
     const nestedResolution = resolveSubagentRunFromMessages(
       parentTranscript.messages,
@@ -600,7 +745,7 @@ async function resolveRunFromToolRef(
   const fragments = await sessionService.getSubagentTranscriptFragmentsByAgentType(
     sessionId,
     teammateName,
-    { bounded: true, toolUseId: nestedRef.leafToolUseId },
+    { bounded: true, toolUseId: nestedRef.leafToolUseId, signal },
   )
   for (let index = fragments.length - 1; index >= 0; index -= 1) {
     const fragment = fragments[index]!
@@ -646,6 +791,210 @@ function notificationForToolRef(
   return undefined
 }
 
+function deriveAntigravitySubagentStatus(
+  resolution: SubagentRunResolution | null,
+  notification: SessionTaskNotification | undefined,
+  transcriptStatus: 'running' | 'completed' | 'failed' | 'unknown',
+  hasFinalResult: boolean,
+  registryState: string | undefined,
+  lastStepIsToolError = false,
+): SubagentRunStatus {
+  if (resolution?.isError) return 'failed'
+  if (notification?.status) return notification.status
+  if (transcriptStatus === 'failed') {
+    // A mid-run tool error (GENERIC ERROR) while the subagent is still ALIVE
+    // is recoverable on the next planner turn; do not lock the run as failed.
+    if (lastStepIsToolError && registryState === 'SUBAGENT_STATE_ALIVE') return 'running'
+    return 'failed'
+  }
+  if (transcriptStatus === 'running') return 'running'
+  if (transcriptStatus === 'completed' && hasFinalResult) return 'completed'
+  if (registryState === 'SUBAGENT_STATE_KILLED') return 'stopped'
+  if (registryState === 'SUBAGENT_STATE_ALIVE') return 'running'
+  if (resolution?.hasResult && !resolution.isAsyncLaunch) return 'completed'
+  if (transcriptStatus === 'completed') return 'completed'
+  return 'unknown'
+}
+
+async function resolveAntigravityChildFromParent(
+  nativeSessionId: string,
+  resolution: SubagentRunResolution,
+  options: { appDataDir?: string; signal?: AbortSignal },
+): Promise<{ conversationId: string | null; registryRecord?: AntigravitySubagentRecord }> {
+  const registry = await readAntigravitySubagentRegistry(nativeSessionId, options)
+  const nonSwarmRecords = registry.filter(
+    (record) => !(record.typeName === 'worker' && record.role?.startsWith('Swarm Worker')),
+  )
+  const candidates = nonSwarmRecords.length > 0 ? nonSwarmRecords : registry
+
+  // 1. Check parent Antigravity transcript.jsonl for exact prompt / role / typeName match
+  const spawns = await readAntigravityParentSubagentSpawns(nativeSessionId, options)
+  if (spawns.length > 0) {
+    const ordinal = resolution.antigravitySpawnOrdinal ?? 0
+    const matchingPromptSpawns = resolution.prompt
+      ? spawns.filter((spawn) => spawn.prompt === resolution.prompt)
+      : []
+    const exactPrompt = matchingPromptSpawns.length > 0
+      ? (matchingPromptSpawns[ordinal] ?? matchingPromptSpawns[0])
+      : undefined
+    if (exactPrompt) {
+      return {
+        conversationId: exactPrompt.conversationId,
+        registryRecord: registry.find((r) => r.conversationId === exactPrompt.conversationId),
+      }
+    }
+    const matchingSpawns = spawns.filter((spawn) => (
+      (!resolution.role || spawn.role === resolution.role)
+      && (!resolution.typeName || spawn.typeName === resolution.typeName)
+    ))
+    const pickedSpawn = matchingSpawns[ordinal] ?? matchingSpawns[0]
+    if (pickedSpawn) {
+      return {
+        conversationId: pickedSpawn.conversationId,
+        registryRecord: registry.find((r) => r.conversationId === pickedSpawn.conversationId),
+      }
+    }
+  }
+
+  // 2. Match against authoritative .system_generated/subagents/*.json registry
+  if (candidates.length > 0) {
+    const byRoleAndType = candidates.filter((record) => (
+      (!resolution.role || record.role === resolution.role)
+      && (!resolution.typeName || record.typeName === resolution.typeName)
+    ))
+    const ordinal = resolution.antigravitySpawnOrdinal ?? 0
+    if (byRoleAndType.length > 0) {
+      const picked = byRoleAndType[ordinal] ?? byRoleAndType[0]!
+      return { conversationId: picked.conversationId, registryRecord: picked }
+    }
+    if (resolution.typeName) {
+      const byType = candidates.filter((record) => record.typeName === resolution.typeName)
+      if (byType.length > 0) {
+        const picked = byType[ordinal] ?? byType[0]!
+        return { conversationId: picked.conversationId, registryRecord: picked }
+      }
+    }
+    if (candidates.length === 1) {
+      return { conversationId: candidates[0]!.conversationId, registryRecord: candidates[0] }
+    }
+  }
+
+  return { conversationId: null }
+}
+
+async function buildAntigravitySubagentResponse(params: {
+  sessionId: string
+  toolUseId: string
+  conversationId: string | null
+  resolution: SubagentRunResolution | null
+  notification?: SessionTaskNotification
+  safeLiveTaskId?: string
+  registryRecord?: AntigravitySubagentRecord
+  rootHistoryComplete: boolean
+  appDataDir?: string
+  signal?: AbortSignal
+}): Promise<SubagentRunResponse | null> {
+  const {
+    sessionId,
+    toolUseId,
+    conversationId,
+    resolution,
+    notification,
+    safeLiveTaskId,
+    registryRecord,
+    rootHistoryComplete,
+    appDataDir,
+    signal,
+  } = params
+
+  const transcript = conversationId
+    ? await readAntigravityTranscript(conversationId, { appDataDir, signal })
+    : null
+
+  if (!resolution && !transcript?.exists && !registryRecord) {
+    return null
+  }
+
+  const transcriptMessages = transcript?.messages ?? []
+  const activity = conversationId && transcriptMessages.length > 0
+    ? projectSubagentActivityFragment({
+        agentId: conversationId,
+        messages: transcriptMessages,
+        taskNotifications: [],
+      })
+    : { messages: transcriptMessages, taskNotifications: [] }
+  const truncated = truncateSubagentMessages(activity.messages)
+  const historyComplete = rootHistoryComplete && (transcript?.historyComplete !== false)
+  const transcriptUsage = transcript?.usage
+    ? normalizeUsage({
+        inputTokens: transcript.usage.inputTokens,
+        outputTokens: transcript.usage.outputTokens,
+        totalTokens: transcript.usage.totalTokens,
+      })
+    : undefined
+  const usage = mergeUsage(resolution?.usage, transcriptUsage)
+  const status = deriveAntigravitySubagentStatus(
+    resolution,
+    notification,
+    transcript?.status ?? 'unknown',
+    Boolean(transcript?.finalResult),
+    registryRecord?.state,
+    transcript?.lastStepIsToolError === true,
+  )
+  const updatedAt = latestTimestamp(
+    resolution?.updatedAt,
+    notification?.timestamp,
+    transcript?.updatedAt,
+  )
+  const model = transcript?.model ?? latestServedModel(transcriptMessages)
+  const description = resolution?.description
+    ?? registryRecord?.role
+    ?? registryRecord?.typeName
+  const rawNotificationResult = notification?.result
+  const notificationResult = rawNotificationResult
+    ? (repairTruncatedAntigravityJsonString(rawNotificationResult) ?? rawNotificationResult)
+    : undefined
+  const notificationWasTruncated = Boolean(
+    notificationResult && hasAntigravityTruncationMarker(notificationResult),
+  )
+  const result = (notificationWasTruncated ? transcript?.finalResult : undefined)
+    ?? notificationResult
+    ?? (resolution?.isAsyncLaunch ? undefined : resolution?.result)
+    ?? transcript?.finalResult
+
+  return {
+    sessionId,
+    toolUseId,
+    agentId: conversationId,
+    ...(notification?.taskId || safeLiveTaskId
+      ? { taskId: notification?.taskId || safeLiveTaskId }
+      : {}),
+    status,
+    ...(description ? { description } : {}),
+    ...(resolution?.prompt ? { prompt: resolution.prompt } : {}),
+    ...(notification?.summary ? { summary: notification.summary } : {}),
+    ...(result ? { result } : {}),
+    ...(notification?.outputFile ? { outputFile: notification.outputFile } : {}),
+    ...(usage ? { usage } : {}),
+    messages: truncated.messages,
+    ...(truncated.truncated ? { activityMessages: activity.messages } : {}),
+    taskNotifications: [],
+    activityTaskNotifications: activity.taskNotifications,
+    truncated: truncated.truncated || !historyComplete || (transcript?.truncated === true),
+    historyComplete,
+    activityComplete: historyComplete,
+    ...(updatedAt ? { updatedAt } : {}),
+    source: transcript?.exists && transcriptMessages.length > 0
+      ? 'subagent-jsonl'
+      : safeLiveTaskId
+        ? 'live-task'
+        : 'session-history',
+    ...(model ? { model } : {}),
+    ...(transcript?.effort ? { effort: transcript.effort } : {}),
+    canSendMessage: false,
+  }
+}
+
 /**
  * Read a subagent run straight from its transcript.
  *
@@ -659,11 +1008,35 @@ function notificationForToolRef(
 export async function getSubagentRunByAgentId(
   sessionId: string,
   agentId: string,
+  options: { signal?: AbortSignal; appDataDir?: string } = {},
 ): Promise<SubagentRunResponse | null> {
+  const signal = options.signal
+  signal?.throwIfAborted()
   const normalized = normalizeAgentIdHint(agentId)
   if (!normalized) return null
 
-  const transcript = await resolveTranscript(sessionId, [normalized])
+  const antigravityHint = await readAntigravitySessionHint(sessionId)
+  if (antigravityHint.isAntigravity) {
+    const registry = antigravityHint.nativeSessionId
+      ? await readAntigravitySubagentRegistry(antigravityHint.nativeSessionId, {
+          appDataDir: options.appDataDir,
+          signal,
+        })
+      : []
+    const registryRecord = registry.find((record) => record.conversationId === normalized)
+    return buildAntigravitySubagentResponse({
+      sessionId,
+      toolUseId: normalized,
+      conversationId: normalized,
+      resolution: null,
+      registryRecord,
+      rootHistoryComplete: true,
+      appDataDir: options.appDataDir,
+      signal,
+    })
+  }
+
+  const transcript = await resolveTranscript(sessionId, [normalized], signal)
   if (!transcript.agentId) return null
 
   const messages = transcript.messages
@@ -685,6 +1058,9 @@ export async function getSubagentRunByAgentId(
   const workflowState = await workflowService
     .getAgentRunState(sessionId, transcript.agentId)
     .catch(() => null)
+  const workflowRunStatusUncertain =
+    workflowState?.run.status === 'running' &&
+    (workflowState.run.statusUncertain ?? workflowState.run.incomplete === true)
   const status: SubagentRunStatus = workflowState
     ? workflowState.agent.state === 'done'
       ? 'completed'
@@ -692,7 +1068,9 @@ export async function getSubagentRunByAgentId(
         ? 'stopped'
         : workflowState.agent.state === 'error' || workflowState.run.status === 'failed'
           ? 'failed'
-          : 'running'
+          : workflowRunStatusUncertain
+            ? 'unknown'
+            : 'running'
     : transcript.historyComplete === false ? 'unknown' : 'completed'
 
   return {
@@ -712,24 +1090,114 @@ export async function getSubagentRunByAgentId(
     activityComplete: transcript.historyComplete !== false,
     ...(updatedAt ? { updatedAt } : {}),
     source: 'subagent-jsonl',
+    ...runRuntimeFields(messages, await recordedRunEffort(sessionId, transcript.agentId)),
     // A workflow agent answers once into its script and is gone; there is no
     // inbox a follow-up could reach.
     canSendMessage: false,
   }
 }
 
+function countPriorAntigravitySiblingSpawns(
+  liveMessages: MessageEntryLike[],
+  toolUseId: string,
+  spawnKey: string,
+  diskPriorIds?: string[],
+): number {
+  const priorIds = new Set<string>()
+  for (const id of diskPriorIds ?? []) {
+    if (id !== toolUseId) priorIds.add(id)
+  }
+  for (const entry of liveMessages) {
+    for (const block of contentBlocks(contentFromMessage(entry))) {
+      if (block.type !== 'tool_use' || typeof block.id !== 'string') continue
+      if (block.id === toolUseId) return priorIds.size
+      const isAgyTool = isAntigravitySubagentToolName(block.name)
+      const isStandardAgentTool = block.name === 'Agent'
+      if (!isAgyTool && !isStandardAgentTool) continue
+      const input = isRecord(block.input) ? block.input : {}
+      const inputTypeName = stringField(input.TypeName) ?? stringField(input.typeName)
+      const inputRole = stringField(input.Role) ?? stringField(input.role)
+      const isAgyMarked = isAgyTool || input.antigravityToolName === 'invoke_subagent' || Boolean(inputTypeName)
+      if (!isAgyMarked) continue
+      const key = `${inputTypeName ?? ''}\u0000${inputRole ?? ''}`
+      if (key === spawnKey) priorIds.add(block.id)
+    }
+  }
+  return priorIds.size
+}
+
 export async function getSubagentRunByTool(
   sessionId: string,
   toolUseId: string,
   liveTaskId?: string,
+  options: { signal?: AbortSignal; appDataDir?: string } = {},
 ): Promise<SubagentRunResponse | null> {
+  const signal = options.signal
+  signal?.throwIfAborted()
   // Only the root-level `Agent` tool call is resolved here — its child
   // transcript is read separately below. Pulling the merged view instead would
   // re-materialize every linked subagent on each card open.
-  const parentLookup = await sessionService.getSubagentRunLookup(sessionId, toolUseId)
+  const parentLookup = await sessionService.getSubagentRunLookup(sessionId, toolUseId, undefined, signal)
   const { messages: parentMessages, taskNotifications } = parentLookup
-  const resolvedToolRef = await resolveRunFromToolRef(sessionId, parentMessages, toolUseId, parentLookup.historyComplete !== false)
-  if (!resolvedToolRef) return null
+  let resolvedToolRef = await resolveRunFromToolRef(sessionId, parentMessages, toolUseId, parentLookup.historyComplete !== false, signal)
+  const antigravityHint = await readAntigravitySessionHint(sessionId)
+  const childIdFromToolRef = extractChildIdFromAntigravityToolRef(toolUseId)
+  if (resolvedToolRef && parentLookup.antigravitySpawnOrdinal !== undefined) {
+    resolvedToolRef = {
+      ...resolvedToolRef,
+      resolution: {
+        ...resolvedToolRef.resolution,
+        antigravitySpawnOrdinal: parentLookup.antigravitySpawnOrdinal,
+      },
+    }
+  }
+  if (!resolvedToolRef && antigravityHint.isAntigravity && typeof conversationService.getRecentSdkMessages === 'function') {
+    const liveMessages = conversationService.getRecentSdkMessages(sessionId) as MessageEntryLike[]
+    if (liveMessages.length > 0) {
+      const liveResolution = resolveSubagentRunFromMessages(liveMessages, toolUseId)
+      if (liveResolution) {
+        const spawnKey = `${liveResolution.typeName ?? ''}\u0000${liveResolution.role ?? ''}`
+        const ordinal = countPriorAntigravitySiblingSpawns(
+          liveMessages,
+          toolUseId,
+          spawnKey,
+          parentLookup.antigravitySpawnsByKey?.[spawnKey],
+        )
+        resolvedToolRef = {
+          historyComplete: parentLookup.historyComplete !== false,
+          resolution: {
+            ...liveResolution,
+            isAntigravitySubagent: true,
+            antigravitySpawnOrdinal: ordinal,
+          },
+          lookupToolUseId: toolUseId,
+          expectedOwnerAgentId: null,
+        }
+      }
+    }
+  }
+  if (!resolvedToolRef) {
+    if (antigravityHint.isAntigravity && childIdFromToolRef) {
+      const registry = antigravityHint.nativeSessionId
+        ? await readAntigravitySubagentRegistry(antigravityHint.nativeSessionId, {
+            appDataDir: options.appDataDir,
+            signal,
+          })
+        : []
+      return buildAntigravitySubagentResponse({
+        sessionId,
+        toolUseId,
+        conversationId: childIdFromToolRef,
+        resolution: null,
+        safeLiveTaskId: normalizeAgentIdHint(liveTaskId),
+        registryRecord: registry.find((record) => record.conversationId === childIdFromToolRef),
+        rootHistoryComplete: parentLookup.historyComplete !== false,
+        appDataDir: options.appDataDir,
+        signal,
+      })
+    }
+    return null
+  }
   const { resolution, lookupToolUseId, expectedOwnerAgentId } = resolvedToolRef
 
   const notification = notificationForToolRef(
@@ -738,35 +1206,84 @@ export async function getSubagentRunByTool(
     expectedOwnerAgentId,
   )
   const safeLiveTaskId = normalizeAgentIdHint(liveTaskId)
+
+  if (antigravityHint.isAntigravity || resolution.isAntigravitySubagent) {
+    const directCandidates = [
+      resolution.agentId,
+      childIdFromToolRef,
+      safeLiveTaskId && safeLiveTaskId !== toolUseId ? safeLiveTaskId : undefined,
+      notification?.taskId && notification.taskId !== toolUseId ? notification.taskId : undefined,
+    ]
+    let childConversationId: string | null = directCandidates.find(
+      (candidate): candidate is string => isSafeAntigravityId(candidate),
+    ) ?? null
+    let registryRecord: AntigravitySubagentRecord | undefined
+
+    if (antigravityHint.nativeSessionId) {
+      if (childConversationId) {
+        const registry = await readAntigravitySubagentRegistry(antigravityHint.nativeSessionId, {
+          appDataDir: options.appDataDir,
+          signal,
+        })
+        registryRecord = registry.find((record) => record.conversationId === childConversationId)
+      } else {
+        const discovered = await resolveAntigravityChildFromParent(
+          antigravityHint.nativeSessionId,
+          resolution,
+          { appDataDir: options.appDataDir, signal },
+        )
+        childConversationId = discovered.conversationId
+        registryRecord = discovered.registryRecord
+      }
+    }
+
+    return buildAntigravitySubagentResponse({
+      sessionId,
+      toolUseId,
+      conversationId: childConversationId,
+      resolution,
+      notification,
+      safeLiveTaskId,
+      registryRecord,
+      rootHistoryComplete: resolvedToolRef.historyComplete,
+      appDataDir: options.appDataDir,
+      signal,
+    })
+  }
   const teammateName = resolution.agentId?.includes('@')
     ? resolution.agentId.split('@')[0]
     : undefined
   const teammateFragments = teammateName
-    ? await sessionService.getSubagentTranscriptFragmentsByAgentType(sessionId, teammateName, { bounded: true })
+    ? await sessionService.getSubagentTranscriptFragmentsByAgentType(sessionId, teammateName, { bounded: true, signal })
     : []
-  // Sidecar metadata is written before the agent starts, so it is the only
-  // hint that exists while the run is still streaming. The other candidates
-  // are all recovered from the completion result.
-  const metadataAgentId = normalizeAgentIdHint(
-    (await sessionService.findSubagentAgentIdByToolUseId(
-      sessionId,
-      lookupToolUseId,
-      expectedOwnerAgentId,
-    )) ?? undefined,
-  )
-  const transcript = teammateFragments.length > 0
+  let transcript = teammateFragments.length > 0
     ? {
         historyComplete: teammateFragments.every(fragment => fragment.historyComplete !== false),
         agentId: teammateFragments[teammateFragments.length - 1]!.agentId,
         messages: mergeTeammateTranscriptFragments(teammateFragments),
         taskNotifications: mergeTeammateTranscriptTaskNotifications(teammateFragments),
       }
-    : await resolveTranscript(sessionId, [
-        metadataAgentId,
-        resolution.agentId,
-        safeLiveTaskId,
-        notification?.taskId,
-      ])
+    : await resolveTranscript(
+        sessionId,
+        [resolution.agentId, safeLiveTaskId, notification?.taskId],
+        signal,
+      )
+  // Sidecar metadata is written before the agent starts, so it is the only
+  // hint that exists while the run is still streaming. Skip the full directory
+  // scan once direct candidates or teammate fragments already resolved a run.
+  const metadataAgentId = transcript.agentId
+    ? undefined
+    : normalizeAgentIdHint(
+        (await sessionService.findSubagentAgentIdByToolUseId(
+          sessionId,
+          lookupToolUseId,
+          expectedOwnerAgentId,
+          signal,
+        )) ?? undefined,
+      )
+  if (!transcript.agentId && metadataAgentId) {
+    transcript = await resolveTranscript(sessionId, [metadataAgentId], signal)
+  }
   const activity = teammateFragments.length > 0
     ? mergeTeammateActivityFragments(teammateFragments)
     : transcript.agentId
@@ -837,6 +1354,7 @@ export async function getSubagentRunByTool(
       : safeLiveTaskId
         ? 'live-task'
         : 'session-history',
+    ...runRuntimeFields(transcriptMessages, await recordedRunEffort(sessionId, resolvedAgentId)),
     canSendMessage,
   }
 }

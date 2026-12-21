@@ -44,12 +44,14 @@ const exitAfterOpenMs = Number(process.env.MOCK_SDK_EXIT_AFTER_OPEN_MS || '0')
 const exitAfterFirstUserMs = Number(process.env.MOCK_SDK_EXIT_AFTER_FIRST_USER_MS || '0')
 const mcpStatusDelayMs = Number(process.env.MOCK_SDK_MCP_STATUS_DELAY_MS || '0')
 const permissionModeBehavior = process.env.MOCK_SDK_PERMISSION_MODE_BEHAVIOR || 'confirm'
+let promptSuggestionsEnabled = false
 const resumeTranscriptPath = process.env.MOCK_SDK_RESUME_TRANSCRIPT_PATH
 const resumeUpstreamUrl = process.env.MOCK_SDK_RESUME_UPSTREAM_URL
 let initSent = false
 let firstUserExitScheduled = false
 let releaseReconnectStream: (() => void) | undefined
 const sideQuestions = new Map<string, { requestId: string; timer: ReturnType<typeof setTimeout> }>()
+const promptOptimizations = new Map<string, { requestId: string; timer: ReturnType<typeof setTimeout> }>()
 let guideReplayInitial: any | undefined
 let guideReplayInputs: string[] = []
 
@@ -357,6 +359,10 @@ async function drainCollaboration() {
       record.status = 'consumed'
       emit(ws, { type: 'system', subtype: 'session_message_receipt', message_id: input.message_id, source_uuid: collaborationUuid(input.message_id), status: 'consumed', duplicate: false, session_id: sessionId, uuid: crypto.randomUUID() })
       emit(ws, { type: 'stream_event', event: { type: 'message_start' }, session_id: sessionId })
+      // The same explicit stream gate also holds independent-session turns.
+      if (input.text.startsWith('MOCK_RECONNECT_GATE ')) {
+        await new Promise<void>(resolve => { releaseReconnectStream = resolve })
+      }
       if (streamDelayMs > 0) await delay(streamDelayMs)
       if (epoch !== collaborationEpoch) break
       const reply = `Echo: ${input.text}`
@@ -430,6 +436,29 @@ ws.addEventListener('message', (event) => {
         emit(ws, { type: 'control_response', response: { subtype: 'success', request_id: parsed.request_id, response: { cancelled: Boolean(pending) } }, session_id: sessionId })
         continue
       }
+      if (parsed.type === 'control_request' && parsed.request?.subtype === 'optimize_prompt') {
+        const { request_id: optimizeId, prompt } = parsed.request
+        const key = optimizeId ?? parsed.request_id
+        const timer = setTimeout(() => {
+          promptOptimizations.delete(key)
+          emit(ws, { type: 'control_response', response: {
+            subtype: 'success', request_id: parsed.request_id,
+            response: { optimizedPrompt: `Optimized: ${prompt} (main ${normalRunning ? 'running' : 'idle'})` },
+          }, session_id: sessionId })
+        }, typeof prompt === 'string' && prompt.startsWith('MOCK_SLOW') ? 30_000 : 100)
+        promptOptimizations.set(key, { requestId: parsed.request_id, timer })
+        continue
+      }
+      if (parsed.type === 'control_request' && parsed.request?.subtype === 'cancel_optimize_prompt') {
+        const pending = promptOptimizations.get(parsed.request.request_id)
+        if (pending) {
+          clearTimeout(pending.timer)
+          promptOptimizations.delete(parsed.request.request_id)
+          emit(ws, { type: 'control_response', response: { subtype: 'error', request_id: pending.requestId, error: 'Prompt optimization cancelled' }, session_id: sessionId })
+        }
+        emit(ws, { type: 'control_response', response: { subtype: 'success', request_id: parsed.request_id, response: { cancelled: Boolean(pending) } }, session_id: sessionId })
+        continue
+      }
       if (parsed.type === 'control_request' && parsed.request?.subtype === 'mock_release_reconnect_stream') {
         releaseReconnectStream?.()
         releaseReconnectStream = undefined
@@ -439,6 +468,11 @@ ws.addEventListener('message', (event) => {
 
       if (parsed.type === 'control_request' && parsed.request?.subtype === 'mock_exit_after_api_error_ack') {
         process.exit(1)
+      }
+      // Dies the way a crashing CLI does: a reason on stderr, no response.
+      if (parsed.type === 'control_request' && parsed.request?.subtype === 'mock_exit_with_stderr') {
+        process.stderr.write(`${parsed.request.stderr}\n`, () => process.exit(parsed.request.code))
+        continue
       }
 
       if (parsed.type === 'control_request' && parsed.request?.subtype === 'enqueue_session_message') {
@@ -455,6 +489,9 @@ ws.addEventListener('message', (event) => {
       }
 
       if (parsed.type === 'user') {
+        if (process.env.MOCK_SDK_PROMPT_SUGGESTIONS_LOG) {
+          await appendFile(process.env.MOCK_SDK_PROMPT_SUGGESTIONS_LOG, `${JSON.stringify({ sessionId, userMessageSynthetic: parsed.isSynthetic === true })}\n`)
+        }
         auditTeamWorker('release')
         sendInit()
         if (await handleGuideReplay(parsed)) continue
@@ -598,6 +635,9 @@ ws.addEventListener('message', (event) => {
           usage: { input_tokens: 3, output_tokens: 2 },
           session_id: sessionId,
         })
+        if (promptSuggestionsEnabled) {
+          emit(ws, { type: 'prompt_suggestion', suggestion: `Next after ${text}`, uuid: crypto.randomUUID(), session_id: sessionId })
+        }
         } finally { normalRunning = false; void drainCollaboration() }
       }
 
@@ -616,7 +656,15 @@ ws.addEventListener('message', (event) => {
         }
       }
 
-      if (parsed.type === 'control_request' && ['set_model', 'team_runtime_snapshot'].includes(parsed.request?.subtype)) {
+      if (parsed.type === 'control_request' && parsed.request?.subtype === 'set_prompt_suggestions') {
+        promptSuggestionsEnabled = parsed.request.enabled === true
+        if (process.env.MOCK_SDK_PROMPT_SUGGESTIONS_LOG) {
+          await appendFile(process.env.MOCK_SDK_PROMPT_SUGGESTIONS_LOG, `${JSON.stringify({ sessionId, enabled: promptSuggestionsEnabled })}\n`)
+        }
+        emit(ws, { type: 'control_response', response: { subtype: 'success', request_id: parsed.request_id, response: {} }, session_id: sessionId })
+        continue
+      }
+      if (parsed.type === 'control_request' && ['set_model', 'team_runtime_snapshot', 'team_runtime_ended'].includes(parsed.request?.subtype)) {
         emit(ws, { type: 'control_response', response: { subtype: 'success', request_id: parsed.request_id, response: {} }, session_id: sessionId })
         continue
       }

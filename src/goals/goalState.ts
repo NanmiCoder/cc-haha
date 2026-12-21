@@ -7,6 +7,10 @@ import type { ToolUseContext } from '../Tool.js'
 import type { Message } from '../types/message.js'
 import { shouldSkipHookDueToTrust } from '../utils/hooks.js'
 import {
+  INTERRUPT_MESSAGE,
+  INTERRUPT_MESSAGE_FOR_TOOL_USE,
+} from '../utils/messages.js'
+import {
   addSessionHook,
   removeSessionHook,
 } from '../utils/hooks/sessionHooks.js'
@@ -172,6 +176,17 @@ function findActiveGoalObjective(messages: Message[]): string | null {
     const text = messageToText(message)
     if (!text) continue
 
+    const trimmedText = text.trim()
+    if (
+      message.type === 'user' &&
+      (trimmedText === INTERRUPT_MESSAGE ||
+        trimmedText === INTERRUPT_MESSAGE_FOR_TOOL_USE)
+    ) {
+      activeObjective = null
+      pendingGoalCommand = false
+      continue
+    }
+
     const commandName = readXmlTag(text, COMMAND_NAME_TAG)
     if (commandName) {
       pendingGoalCommand = commandName.replace(/^\//, '') === 'goal'
@@ -230,6 +245,7 @@ function looksLikeGoalStatusOutput(output: string): boolean {
   return (
     trimmed.startsWith('Goal set:') ||
     trimmed.startsWith('Goal continuing:') ||
+    trimmed.startsWith('Goal waiting for teammates:') ||
     trimmed.startsWith('Goal cleared:') ||
     trimmed === 'Goal cleared.' ||
     trimmed === 'Goal marked complete.' ||

@@ -1,3 +1,4 @@
+import { adapterMigrationLifecycle, registerAdapterShutdown } from '../common/migration-lifecycle.js'
 /**
  * Telegram Adapter for Claude Code Desktop
  *
@@ -9,7 +10,6 @@ import { Bot, InlineKeyboard, type Context } from 'grammy'
 import * as path from 'node:path'
 import { WsBridge, type ServerMessage } from '../common/ws-bridge.js'
 import { MessageDedup } from '../common/message-dedup.js'
-import { enqueue } from '../common/chat-queue.js'
 import { loadConfig } from '../common/config.js'
 import {
   formatImStatus,
@@ -28,9 +28,10 @@ import {
 } from '../common/permission.js'
 import { SessionStore } from '../common/session-store.js'
 import { createAdapterClient } from '../common/adapter-client.js'
+import { formatEmptyProjectListReply, formatOutOfScopePathReply, formatProjectListScopeFooter } from '../common/project-scope.js'
 import { restoreStoredSessionBinding, SESSION_RECONNECT_NOTICE, type SessionRestoreResult } from '../common/session-recovery.js'
 import { SessionSelectionController } from '../common/session-selection.js'
-import { syncImPermissionState } from '../common/permission-sync.js'
+import { deliverImPermissionPrompt, syncImPermissionState } from '../common/permission-sync.js'
 import { isAllowedUser, tryPair } from '../common/pairing.js'
 import { TelegramMediaService } from './media.js'
 import { AttachmentStore } from '../common/attachment/attachment-store.js'
@@ -51,11 +52,18 @@ if (!config.telegram.botToken) {
 }
 
 export const bot = new Bot(config.telegram.botToken)
+bot.use((_ctx, next) => adapterMigrationLifecycle.isQuiescing ? Promise.resolve() : adapterMigrationLifecycle.track(next()))
 const bridge = new WsBridge(config.serverUrl, 'tg')
 const streamDelivery = new TelegramStreamDelivery(bot.api)
 const dedup = new MessageDedup()
 const sessionStore = new SessionStore()
-const { httpClient, defaultWorkDir } = createAdapterClient(config, config.telegram)
+const { httpClient, defaultWorkDir, enqueue } = createAdapterClient(config, config.telegram)
+bot.use((ctx, next) => {
+  if (!ctx.from || ctx.chat?.type !== 'private' || !isAllowedUser('telegram', ctx.from.id)) return next()
+  const identity = ctx.callbackQuery?.id ? `callback:${ctx.callbackQuery.id}` : `message:${ctx.chat.id}:${ctx.message?.message_id}`
+  if (!dedup.tryRecord(`telegram:power:${identity}`)) return Promise.resolve()
+  return enqueue(String(ctx.chat.id), async () => { await next() })
+})
 const attachmentStore = new AttachmentStore()
 const media = new TelegramMediaService(bot, attachmentStore)
 
@@ -265,10 +273,9 @@ async function showProjectPicker(chatId: string): Promise<void> {
   pendingProjectSelection.delete(chatId)
   const numericChatId = Number(chatId)
   try {
-    const projects = await httpClient.listRecentProjects()
+    const { projects, outOfScopeCount } = await httpClient.listRecentProjectsWithScope()
     if (projects.length === 0) {
-      await bot.api.sendMessage(numericChatId,
-        `没有找到最近的项目。发送 /new 会使用默认工作目录：${defaultWorkDir}\n也可以发送 /new /path/to/project 指定项目。`)
+      await bot.api.sendMessage(numericChatId, formatEmptyProjectListReply(defaultWorkDir, outOfScopeCount))
       return
     }
 
@@ -277,7 +284,7 @@ async function showProjectPicker(chatId: string): Promise<void> {
     )
     pendingProjectSelection.set(chatId, true)
     await bot.api.sendMessage(numericChatId,
-      `选择项目（回复编号）：\n\n${lines.join('\n\n')}\n\n💡 下次可直接 /new <编号、名称或绝对路径> 快速新建会话`)
+      `选择项目（回复编号）：\n\n${lines.join('\n\n')}\n\n💡 下次可直接 /new <编号、名称或绝对路径> 快速新建会话${formatProjectListScopeFooter(outOfScopeCount) ?? ''}`)
   } catch (err) {
     await bot.api.sendMessage(numericChatId,
       `❌ 无法获取项目列表: ${err instanceof Error ? err.message : String(err)}`)
@@ -371,18 +378,15 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
       break
 
     case 'permission_request': {
-      runtime.pendingPermissionCount += 1
-      runtime.state = 'permission_pending'
-      const pending = pendingPermissions.get(chatId) ?? new Set<string>()
-      pending.add(msg.requestId)
-      pendingPermissions.set(chatId, pending)
-      const text = `${formatPermissionRequest(msg.toolName, msg.input, msg.requestId)}\n\n${formatPermissionInstructions(msg.requestId)}`
-      const keyboard = new InlineKeyboard()
-        .text('✅ 允许', `permit:${msg.requestId}:yes`)
-        .text('♾️ 永久允许', `permit:${msg.requestId}:always`)
-        .row()
-        .text('❌ 拒绝', `permit:${msg.requestId}:no`)
-      await bot.api.sendMessage(numericChatId, text, { reply_markup: keyboard })
+      await deliverImPermissionPrompt(chatId, msg.requestId, runtime, pendingPermissions, async () => {
+        const text = `${formatPermissionRequest(msg.toolName, msg.input, msg.requestId)}\n\n${formatPermissionInstructions(msg.requestId)}`
+        const keyboard = new InlineKeyboard()
+          .text('✅ 允许', `permit:${msg.requestId}:yes`)
+          .text('♾️ 永久允许', `permit:${msg.requestId}:always`)
+          .row()
+          .text('❌ 拒绝', `permit:${msg.requestId}:no`)
+        await bot.api.sendMessage(numericChatId, text, { reply_markup: keyboard })
+      })
       break
     }
 
@@ -396,7 +400,9 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
     case 'error':
       runtime.state = 'idle'
       runtime.verb = undefined
+      streamDelivery.clear(chatId)
       accumulatedThinkingText.delete(chatId)
+      tgImageWatchers.delete(chatId)
       // Auto-recover from stale thinking block signatures by creating a fresh session.
       // This happens when the API key or provider changed since the session was created.
       if (msg.message && /Invalid.*signature.*thinking/i.test(msg.message)) {
@@ -455,7 +461,7 @@ async function startNewSession(chatId: string, query?: string): Promise<void> {
 
   if (query) {
     try {
-      const { project, ambiguous } = await httpClient.matchProject(query)
+      const { project, ambiguous, outOfScope } = await httpClient.matchProject(query)
       if (project) {
         const ok = await createSessionForChat(chatId, project.realPath)
         if (ok) {
@@ -467,6 +473,10 @@ async function startNewSession(chatId: string, query?: string): Promise<void> {
       if (ambiguous) {
         const list = ambiguous.map((p, i) => `${i + 1}. ${p.projectName} — ${p.realPath}`).join('\n')
         await bot.api.sendMessage(numericChatId, `匹配到多个项目，请更精确：\n\n${list}`)
+        return
+      }
+      if (outOfScope) {
+        await bot.api.sendMessage(numericChatId, formatOutOfScopePathReply(outOfScope))
         return
       }
       await bot.api.sendMessage(numericChatId, `未找到匹配 "${query}" 的项目。发送 /projects 查看完整列表。`)
@@ -491,7 +501,7 @@ const isAuthorizedTelegramUser = (userId: number) => isAllowedUser('telegram', u
 
 registerAuthorizedTelegramCommand(bot, 'stop', isAuthorizedTelegramUser, (ctx) => {
   const chatId = String(ctx.chat!.id)
-  void (async () => {
+  return adapterMigrationLifecycle.track((async () => {
     const result = await ensureExistingSession(chatId)
     if (result.status !== 'restored') {
       await ctx.reply(result.status === 'unavailable' ? SESSION_RECONNECT_NOTICE : formatImStatus(null))
@@ -499,7 +509,7 @@ registerAuthorizedTelegramCommand(bot, 'stop', isAuthorizedTelegramUser, (ctx) =
     }
     bridge.sendStopGeneration(chatId)
     await ctx.reply('⏹ 已发送停止信号。')
-  })()
+  })())
 })
 
 registerAuthorizedTelegramCommand(bot, 'status', isAuthorizedTelegramUser, async (ctx) => {
@@ -509,7 +519,7 @@ registerAuthorizedTelegramCommand(bot, 'status', isAuthorizedTelegramUser, async
 
 registerAuthorizedTelegramCommand(bot, 'clear', isAuthorizedTelegramUser, (ctx) => {
   const chatId = String(ctx.chat!.id)
-  void (async () => {
+  return adapterMigrationLifecycle.track((async () => {
     const result = await ensureExistingSession(chatId)
     if (result.status !== 'restored') {
       await ctx.reply(result.status === 'unavailable' ? SESSION_RECONNECT_NOTICE : formatImStatus(null))
@@ -523,7 +533,7 @@ registerAuthorizedTelegramCommand(bot, 'clear', isAuthorizedTelegramUser, (ctx) 
     }
     getRuntimeState(chatId).state = 'thinking'
     await ctx.reply('🧹 已清空当前会话上下文。')
-  })()
+  })())
 })
 
 for (const command of ['allow', 'always', 'allow-always', 'deny'] as const) {
@@ -539,6 +549,7 @@ async function routeUserMessage(
   ctx: Context,
   text: string,
   attachments: AttachmentRef[],
+  loadAttachments?: () => Promise<AttachmentRef[]>,
 ): Promise<void> {
   if (!ctx.from || ctx.chat?.type !== 'private') return
   const chatId = String(ctx.chat.id)
@@ -562,6 +573,7 @@ async function routeUserMessage(
     ctx.message?.photo || ctx.message?.document || ctx.message?.video || ctx.message?.audio || ctx.message?.voice,
   )
   await enqueue(chatId, async () => {
+    if (loadAttachments) attachments = await loadAttachments()
     const permissionDecision = !hasAttachments
       ? parsePermissionCommand(text, pendingPermissions.get(chatId))
       : null
@@ -673,17 +685,20 @@ bot.on(
   ['message:photo', 'message:document', 'message:video', 'message:audio', 'message:voice'],
   async (ctx) => {
     const caption = ctx.message.caption ?? ''
-    const { attachments, rejections } = await collectAttachmentsFromCtx(ctx)
-    for (const r of rejections) {
-      await ctx.reply(r).catch(() => {})
-    }
-    if (attachments.length === 0 && !caption.trim()) return
-    await routeUserMessage(ctx, caption, attachments)
+    await routeUserMessage(ctx, caption, [], async () => {
+      const { attachments, rejections } = await collectAttachmentsFromCtx(ctx)
+      for (const rejection of rejections) await ctx.reply(rejection).catch(() => {})
+      return attachments
+    })
   },
 )
 
 bot.on('callback_query:data', async (ctx) => {
   if (!ctx.from || ctx.chat?.type !== 'private') return
+  if (!isAllowedUser('telegram', ctx.from.id)) {
+    await ctx.answerCallbackQuery('未授权')
+    return
+  }
   if (!dedup.tryRecord(`telegram:callback:${ctx.callbackQuery.id}`)) return
   const data = ctx.callbackQuery.data
   await enqueue(String(ctx.chat.id), async () => {
@@ -714,10 +729,11 @@ export function startTelegramAdapter(): void {
   })
   void syncTelegramBotCommands(bot.api).then(() => console.log('[Telegram] Command menu synced')).catch((err) => console.warn('[Telegram] Command menu sync failed:', err instanceof Error ? err.message : err))
   void bot.start({ onStart: () => console.log('[Telegram] Bot is running!') })
-  process.once('SIGINT', () => {
+  registerAdapterShutdown(async () => {
     console.log('[Telegram] Shutting down...')
-    stopTelegramAdapter()
-    process.exit(0)
+    if (bot.isRunning()) await bot.stop()
+    bridge.destroy()
+    dedup.destroy()
   })
 }
 

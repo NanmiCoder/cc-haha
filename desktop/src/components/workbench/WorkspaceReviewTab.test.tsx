@@ -907,11 +907,54 @@ it('routes a review comment to its task with comparison, line and side identity'
 it('switches between unified and split diff without rereading or changing the snapshot', async () => {
   reviewApi.getStatus.mockResolvedValue(status({ files: [file(MODIFIED)] }))
   await renderReview()
-  fireEvent.click(screen.getByRole('button', { name: 'Split diff' }))
+  fireEvent.click(screen.getByRole('radio', { name: 'Split diff' }))
   expect(screen.getByTestId(`diff-surface-${MODIFIED}`)).toHaveAttribute('data-mode', 'split')
-  fireEvent.click(screen.getByRole('button', { name: 'Unified diff' }))
+  fireEvent.click(screen.getByRole('radio', { name: 'Unified diff' }))
   expect(screen.getByTestId(`diff-surface-${MODIFIED}`)).toHaveAttribute('data-mode', 'unified')
+  expect(screen.getByRole('radio', { name: 'Unified diff' })).toHaveAttribute('aria-checked', 'true')
+  expect(screen.getByRole('radiogroup', { name: 'Diff layout' })).toBeInTheDocument()
   expect(reviewApi.getStatus).toHaveBeenCalledTimes(1)
+})
+
+describe('change summary marks', () => {
+  it('counts the changed files next to the totals', async () => {
+    await renderReview()
+    expect(await screen.findByTestId('workspace-review-file-count')).toHaveTextContent('3 files')
+  })
+
+  it('letters each changed file by what Git did to it', async () => {
+    reviewApi.getStatus.mockResolvedValue(status({
+      files: [
+        file(MODIFIED),
+        file(STAGED_FILE, { staged: true, unstaged: false }),
+        file(UNTRACKED, { status: 'untracked' }),
+        file('src/added.ts', { status: 'added', staged: true, unstaged: false }),
+        file('src/gone.ts', { status: 'deleted' }),
+      ],
+    }))
+    await renderReview()
+
+    const letter = (path: string) => screen.getByTestId(`workspace-review-status-${path}`)
+    expect(await screen.findByTestId(`workspace-review-status-${MODIFIED}`)).toHaveTextContent('M')
+    expect(letter(STAGED_FILE)).toHaveTextContent('S')
+    expect(letter(UNTRACKED)).toHaveTextContent('U')
+    expect(letter('src/added.ts')).toHaveTextContent('A')
+    expect(letter('src/gone.ts')).toHaveTextContent('D')
+    // Additions read green and edits amber, whatever the theme.
+    expect(letter('src/added.ts').className).toContain('text-[var(--color-success)]')
+    expect(letter(MODIFIED).className).toContain('text-[var(--color-warning)]')
+    expect(letter('src/gone.ts').className).toContain('text-[var(--color-error)]')
+  })
+
+  it('badges an untracked file and a newly added one on their cards', async () => {
+    reviewApi.getStatus.mockResolvedValue(status({
+      files: [file(UNTRACKED, { status: 'untracked' }), file('src/added.ts', { status: 'added', staged: true, unstaged: false })],
+    }))
+    await renderReview()
+
+    expect(within(await screen.findByTestId(`workspace-review-section-${UNTRACKED}`)).getByText('Untracked')).toBeInTheDocument()
+    expect(within(screen.getByTestId('workspace-review-section-src/added.ts')).getByText('New file')).toBeInTheDocument()
+  })
 })
 
 describe('review content parity', () => {
@@ -983,6 +1026,59 @@ describe('review content parity', () => {
     const toolbar = screen.getByTestId('workspace-review-toolbar')
     expect(toolbar.parentElement).toContainElement(screen.getByTestId('workspace-tree-sidebar'))
     expect(toolbar.nextElementSibling).toContainElement(screen.getByTestId('workspace-tree-sidebar'))
-    expect(screen.getByTestId('workspace-review-bulk-bar')).toHaveClass('absolute', 'rounded-full')
+    expect(screen.getByTestId('workspace-review-bulk-bar')).toHaveClass('absolute', 'dropdown-glass', 'rounded-[var(--radius-xl)]')
+  })
+
+  it('locates a faraway file inside a virtualized review list without mounting every section', async () => {
+    const files = Array.from({ length: 240 }, (_, index) =>
+      file(`dir-${String(Math.floor(index / 20)).padStart(2, '0')}/f-${String(index).padStart(3, '0')}.ts`),
+    )
+    const targetPath = files[220]!.path
+    reviewApi.getStatus.mockResolvedValue(status({ files, untracked: [] }))
+    const view = await renderReview({ path: targetPath })
+
+    expect(view.container.querySelectorAll('section[data-testid^="workspace-review-section-"]').length).toBeLessThan(80)
+    expect(await screen.findByTestId(`workspace-review-section-${targetPath}`)).toBeInTheDocument()
+    expect(scrollIntoView).toHaveBeenCalled()
+  })
+
+  it('does not churn IntersectionObserver observe/unobserve on mounted cards while scrolling a virtualized review', async () => {
+    const observeCalls = new Map<Element, number>()
+    const unobserveCalls = new Map<Element, number>()
+    class TrackingIntersectionObserver {
+      observe(element: Element) {
+        observeCalls.set(element, (observeCalls.get(element) ?? 0) + 1)
+      }
+      unobserve(element: Element) {
+        unobserveCalls.set(element, (unobserveCalls.get(element) ?? 0) + 1)
+      }
+      disconnect() {}
+    }
+    vi.stubGlobal('IntersectionObserver', TrackingIntersectionObserver)
+
+    try {
+      const files = Array.from({ length: 120 }, (_, index) =>
+        file(`dir-${String(Math.floor(index / 20)).padStart(2, '0')}/f-${String(index).padStart(3, '0')}.ts`),
+      )
+      reviewApi.getStatus.mockResolvedValue(status({ files, untracked: [] }))
+      const view = await renderReview()
+
+      const firstSection = await screen.findByTestId(`workspace-review-section-${files[0]!.path}`)
+      const scrollContainer = firstSection.parentElement!
+      expect(observeCalls.get(firstSection)).toBe(1)
+      expect(unobserveCalls.get(firstSection) ?? 0).toBe(0)
+
+      // Small scrolls that keep the first section mounted must not re-observe or unobserve it.
+      for (const scrollTop of [40, 80, 120]) {
+        scrollContainer.scrollTop = scrollTop
+        fireEvent.scroll(scrollContainer)
+      }
+
+      expect(observeCalls.get(firstSection)).toBe(1)
+      expect(unobserveCalls.get(firstSection) ?? 0).toBe(0)
+      expect(view.container.querySelectorAll('section[data-testid^="workspace-review-section-"]').length).toBeLessThan(80)
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })

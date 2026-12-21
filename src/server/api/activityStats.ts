@@ -8,10 +8,17 @@ import { getClaudeConfigHomeDir } from '../../utils/envUtils.js'
 import { loadStatsCache } from '../../utils/statsCache.js'
 import { logForDebugging } from '../../utils/debug.js'
 import { ApiError, errorResponse } from '../middleware/errorHandler.js'
+import {
+  aggregateAntigravityActivityStats,
+  mergeActivityStats,
+} from '../services/antigravityTokenUsage.js'
 import { localIndexCoordinator } from '../services/localIndex/coordinator.js'
 import type { LocalIndexGateway } from '../services/localIndex/sessionIndex.js'
 
+export type ActivityStatsSource = 'all' | 'claude' | 'antigravity'
+
 const VALID_RANGES = new Set<StatsDateRange>(['7d', '30d', 'all'])
+const VALID_SOURCES = new Set<ActivityStatsSource>(['all', 'claude', 'antigravity'])
 const fallbackInFlight = new Map<string, Promise<ClaudeCodeStats>>()
 
 async function hasComputedStatsCache(): Promise<boolean> {
@@ -84,9 +91,41 @@ export async function aggregateActivityStatsForMode(
   return fileStats
 }
 
+export async function aggregateActivityStatsForSource(
+  range: StatsDateRange,
+  source: ActivityStatsSource,
+  now: Date,
+  options: {
+    gateway?: LocalIndexGateway
+    cacheProbe?: () => Promise<boolean>
+    antigravityHomeDir?: string
+    antigravityRoots?: string[]
+  } = {},
+): Promise<ClaudeCodeStats> {
+  if (source === 'claude') {
+    return aggregateActivityStatsForMode(range, now, options.gateway, options.cacheProbe)
+  }
+  if (source === 'antigravity') {
+    return aggregateAntigravityActivityStats(range, {
+      now,
+      homeDir: options.antigravityHomeDir,
+      roots: options.antigravityRoots,
+    })
+  }
+  const [claudeStats, antigravityStats] = await Promise.all([
+    aggregateActivityStatsForMode(range, now, options.gateway, options.cacheProbe),
+    aggregateAntigravityActivityStats(range, {
+      now,
+      homeDir: options.antigravityHomeDir,
+      roots: options.antigravityRoots,
+    }),
+  ])
+  return mergeActivityStats(claudeStats, antigravityStats, now)
+}
+
 export async function handleActivityStatsApi(
   req: Request,
-  _url: URL,
+  url: URL,
   segments: string[],
 ): Promise<Response> {
   try {
@@ -96,12 +135,16 @@ export async function handleActivityStatsApi(
 
     const requestedRange = segments[2]
     const range: StatsDateRange = requestedRange === undefined ? 'all' : parseRange(requestedRange)
+    const requestedSource = url.searchParams.get('source')
+    const source: ActivityStatsSource =
+      requestedSource === null || requestedSource === '' ? 'all' : parseSource(requestedSource)
     const now = new Date()
-    const stats = await aggregateActivityStatsForMode(range, now)
+    const stats = await aggregateActivityStatsForSource(range, source, now)
 
     return Response.json({
       stats,
       range,
+      source,
       generatedAt: now.toISOString(),
     })
   } catch (error) {
@@ -115,6 +158,14 @@ function parseRange(range: string): StatsDateRange {
   }
 
   throw ApiError.badRequest(`Unknown activity stats range: ${range}`)
+}
+
+function parseSource(source: string): ActivityStatsSource {
+  if (VALID_SOURCES.has(source as ActivityStatsSource)) {
+    return source as ActivityStatsSource
+  }
+
+  throw ApiError.badRequest(`Unknown activity stats source: ${source}`)
 }
 
 function methodNotAllowed(method: string): ApiError {

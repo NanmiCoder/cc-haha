@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
+import { areStorageWritesFrozen } from './storageMaintenance'
 import type { App, BrowserWindow, BrowserWindowConstructorOptions, Display } from 'electron'
 
 export const WINDOW_STATE_FILE = 'window-state.json'
@@ -7,6 +8,10 @@ export const DEFAULT_WINDOW_WIDTH = 1280
 export const DEFAULT_WINDOW_HEIGHT = 820
 export const MIN_WINDOW_WIDTH = 960
 export const MIN_WINDOW_HEIGHT = 640
+// Match the 52px desktop topbar height; native macOS traffic lights stay 14pt tall at any zoom.
+export const MACOS_WORKSPACE_TOPBAR_HEIGHT = 52
+export const MACOS_WINDOW_BUTTON_RADIUS = 7
+export const MACOS_TRAFFIC_LIGHT_X = 16
 const MIN_VISIBLE_PIXELS = 80
 const failedWindowStateWritePaths = new Set<string>()
 
@@ -24,7 +29,7 @@ export type WindowCreateBounds =
   & Pick<StoredWindowState, 'width' | 'height'>
 export type WindowChromeOptions = Pick<
   BrowserWindowConstructorOptions,
-  'autoHideMenuBar' | 'frame' | 'fullscreenable' | 'titleBarStyle'
+  'autoHideMenuBar' | 'frame' | 'fullscreenable' | 'titleBarStyle' | 'trafficLightPosition'
 >
 
 export function windowStatePath(app: App, env: NodeJS.ProcessEnv = process.env): string {
@@ -118,7 +123,7 @@ export function writeWindowState(
   state: StoredWindowState,
   env: NodeJS.ProcessEnv = process.env,
 ) {
-  if (!isPersistableWindowState(state)) return
+  if (areStorageWritesFrozen() || !isPersistableWindowState(state)) return
   const statePath = windowStatePath(app, env)
   try {
     mkdirSync(path.dirname(statePath), { recursive: true })
@@ -136,7 +141,9 @@ export function captureWindowState(window: BrowserWindow): StoredWindowState | n
   // quitAndInstall/quit can emit late move/resize/close events on an already
   // torn-down native window; touching it then throws "Object has been destroyed".
   if (window.isDestroyed()) return null
-  if (window.isMinimized()) return null
+  // A fullscreen window reports the screen as its bounds; saving them would
+  // reopen the app as a screen-sized window instead of its normal frame.
+  if (window.isMinimized() || window.isFullScreen()) return null
   const bounds = window.getBounds()
   const state = {
     x: bounds.x,
@@ -154,13 +161,57 @@ export function windowOptionsFromState(state: StoredWindowState | null): WindowC
     : { width: DEFAULT_WINDOW_WIDTH, height: DEFAULT_WINDOW_HEIGHT }
 }
 
+export function computeMacosTrafficLightPosition(zoomFactor = 1): { x: number; y: number } {
+  const safeZoom = Number.isFinite(zoomFactor) && zoomFactor > 0 ? zoomFactor : 1
+  return {
+    x: MACOS_TRAFFIC_LIGHT_X,
+    y: Math.max(
+      0,
+      Math.round((MACOS_WORKSPACE_TOPBAR_HEIGHT * safeZoom) / 2 - MACOS_WINDOW_BUTTON_RADIUS),
+    ),
+  }
+}
+
+export function syncMacosWindowButtons(
+  window: BrowserWindow,
+  platform: NodeJS.Platform = process.platform,
+  zoomFactor?: number,
+): void {
+  if (platform !== 'darwin') return
+  if (window.isDestroyed()) return
+  if (typeof window.isFullScreen === 'function' && window.isFullScreen()) return
+  if (typeof window.setWindowButtonPosition !== 'function') return
+
+  const resolvedZoom = zoomFactor ?? (
+    window.webContents && !window.webContents.isDestroyed?.()
+      ? window.webContents.getZoomFactor?.()
+      : undefined
+  )
+  window.setWindowButtonPosition(computeMacosTrafficLightPosition(resolvedZoom))
+}
+
+export function installMacosWindowButtonsSync(
+  window: BrowserWindow,
+  platform: NodeJS.Platform = process.platform,
+): void {
+  if (platform !== 'darwin') return
+  syncMacosWindowButtons(window, platform)
+  window.on('leave-full-screen', () => syncMacosWindowButtons(window, platform))
+  window.webContents.on('did-finish-load', () => syncMacosWindowButtons(window, platform))
+  window.webContents.on('zoom-changed', () => syncMacosWindowButtons(window, platform))
+}
+
 export function windowChromeOptionsForPlatform(
   platform: NodeJS.Platform = process.platform,
 ): WindowChromeOptions {
   if (platform === 'darwin') {
+    // The green button and ⌃⌘F enter a native fullscreen Space, like any Mac
+    // app. hideWindowSafely leaves that Space before hiding, which is what
+    // keeps a hidden window from stranding a black Space behind.
     return {
       titleBarStyle: 'hiddenInset',
-      fullscreenable: false,
+      trafficLightPosition: computeMacosTrafficLightPosition(1),
+      fullscreenable: true,
     }
   }
 
@@ -188,13 +239,6 @@ export function saveWindowState(app: App, window: BrowserWindow) {
 }
 
 export function hideWindowSafely(window: BrowserWindow, afterHide?: () => void) {
-  if (window.isSimpleFullScreen()) {
-    window.setSimpleFullScreen(false)
-    window.hide()
-    afterHide?.()
-    return
-  }
-
   if (!window.isFullScreen()) {
     window.hide()
     afterHide?.()
@@ -210,12 +254,25 @@ export function hideWindowSafely(window: BrowserWindow, afterHide?: () => void) 
   window.setFullScreen(false)
 }
 
-export function toggleWindowFullScreen(window: BrowserWindow, platform = process.platform) {
-  if (platform === 'darwin') {
-    window.setSimpleFullScreen(!window.isSimpleFullScreen())
-    return
-  }
+export function toggleWindowFullScreen(window: BrowserWindow) {
   window.setFullScreen(!window.isFullScreen())
+}
+
+/**
+ * Windows runs without an application menu, so F11 has no accelerator to
+ * reach. macOS and Linux keep theirs on the View menu.
+ */
+export function installFullScreenKey(
+  window: BrowserWindow,
+  platform: NodeJS.Platform = process.platform,
+) {
+  if (platform !== 'win32') return
+  window.webContents.on('before-input-event', (event, input) => {
+    if (input.type !== 'keyDown' || input.key !== 'F11' || input.isAutoRepeat) return
+    if (input.alt || input.control || input.meta || input.shift) return
+    event.preventDefault()
+    toggleWindowFullScreen(window)
+  })
 }
 
 type MacOsWindowVisibilityApp = {
@@ -240,6 +297,7 @@ export function refreshWindowsDragHitTest(
   const timer = setTimeout(() => {
     if (
       window.isDestroyed()
+      || (typeof window.isVisible === 'function' && !window.isVisible())
       || window.isMinimized()
       || window.isMaximized()
       || window.isFullScreen()

@@ -54,4 +54,43 @@ describe('Electron main window startup', () => {
     expect(reveal).toHaveBeenCalledTimes(1)
     expect(onLoadFailure).toHaveBeenCalledWith(undefined)
   })
+
+  it('keeps the main window hidden on a successful hidden login launch', async () => {
+    const beforeReveal = vi.fn()
+    const reveal = vi.fn()
+    const onLoadFailure = vi.fn()
+
+    const result = await loadAndRevealMainWindow({
+      load: async () => {},
+      beforeReveal,
+      reveal,
+      onLoadFailure,
+      startHidden: true,
+    })
+
+    expect(result).toEqual({ loaded: true })
+    expect(beforeReveal).not.toHaveBeenCalled()
+    expect(reveal).not.toHaveBeenCalled()
+    expect(onLoadFailure).not.toHaveBeenCalled()
+  })
+
+  it('still reveals the main window on load failure even when started hidden', async () => {
+    const beforeReveal = vi.fn()
+    const reveal = vi.fn()
+    const onLoadFailure = vi.fn()
+    const failure = new Error('renderer crash')
+
+    const result = await loadAndRevealMainWindow({
+      load: async () => { throw failure },
+      beforeReveal,
+      reveal,
+      onLoadFailure,
+      startHidden: true,
+    })
+
+    expect(result).toEqual({ loaded: false, error: failure })
+    expect(beforeReveal).toHaveBeenCalledTimes(1)
+    expect(reveal).toHaveBeenCalledTimes(1)
+    expect(onLoadFailure).toHaveBeenCalledWith(failure)
+  })
 })

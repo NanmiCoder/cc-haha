@@ -57,6 +57,30 @@ function assistant(timestamp: string, extra: Record<string, unknown> = {}) {
 }
 
 describe('reduceTranscript', () => {
+  it('clears a previous custom title on an explicit empty string in both full and appended history', () => {
+    const entries = [
+      user('First message', birthtime),
+      { type: 'ai-title', aiTitle: 'Generated title' },
+      { type: 'custom-title', customTitle: 'Old title' },
+    ]
+    const first = reduceTranscript(completeChunks(entries), initialProjection())
+    expect(first.summary.title).toBe('Old title')
+    const clear = { type: 'custom-title', customTitle: '' }
+    expect(reduceTranscript(completeChunks([clear], first.indexedBytes), first).summary.title).toBe('Generated title')
+    expect(reduceTranscript(completeChunks([...entries, clear]), initialProjection()).summary.title).toBe('Generated title')
+  })
+
+  it('preserves Fast mode across old partial metadata and applies explicit false incrementally', () => {
+    const old = { type: 'session-meta', runtimeProviderId: 'openai-official', runtimeModelId: 'future-model' }
+    const enabled = { type: 'session-meta', openAIFastMode: true }
+    const disabled = { type: 'session-meta', openAIFastMode: false }
+    const first = reduceTranscript(completeChunks([old, enabled]), initialProjection())
+    expect(first.summary.openAIFastMode).toBe(true)
+    const next = reduceTranscript(completeChunks([disabled], first.indexedBytes), first)
+    expect(next.summary.openAIFastMode).toBe(false)
+    expect(reduceTranscript(completeChunks([old, enabled, disabled]), initialProjection()).summary.openAIFastMode).toBe(false)
+  })
+
   it('clears inherited effort on full runtime replacements in complete and incremental projections', () => {
     const oldSelection = { type: 'session-meta', runtimeProviderId: 'old-provider', runtimeModelId: 'old-model', effortLevel: 'high' }
     const replacement = { type: 'session-meta', runtimeProviderId: 'new-provider', runtimeModelId: 'new-model' }
@@ -134,6 +158,7 @@ describe('reduceTranscript', () => {
     const result = reduceTranscript(chunks, initialProjection())
 
     expect(result.summary).toEqual({
+      agentProfile: 'standard',
       title: 'Pinned title',
       createdAt: '2026-01-01T00:00:00.000Z',
       modifiedAt: '2026-01-01T00:02:00.000Z',
@@ -398,6 +423,7 @@ describe('reduceTranscript', () => {
     const result = reduceTranscript(chunks, initialProjection())
 
     expect(result.summary).toEqual({
+      agentProfile: 'standard',
       title: 'Untitled Session',
       createdAt: birthtime,
       modifiedAt: mtime,
@@ -483,6 +509,69 @@ describe('reduceTranscript activity usage', () => {
     // The tool calls themselves are real and must still all be counted — only usage deduplicates.
     expect(result.activity?.daily[0]?.toolCallCount).toBe(10)
     expect(result.activity?.daily[0]?.messageCount).toBe(12)
+  })
+
+  it('counts the final usage of a reply whose first content-block line was written with zero output', () => {
+    // Real transcripts hold replies whose first line carries a zero/partial usage and whose last
+    // line carries the final numbers. "First line wins" recorded such replies as ~0 output tokens.
+    const lines = assistantBlockLines({
+      messageId: 'msg_zero_first',
+      requestId: 'req_zero_first',
+      timestamp: '2026-01-01T10:00:00.000Z',
+      usage: STANDARD_USAGE,
+      blocks: [
+        { type: 'thinking', thinking: 'planning' },
+        { type: 'text', text: 'here goes' },
+        { type: 'tool_use', id: 'toolu_a', name: 'Bash', input: {} },
+      ],
+    })
+    const partial = [
+      { input_tokens: 1000, output_tokens: 0, cache_read_input_tokens: 50_000, cache_creation_input_tokens: 0 },
+      { input_tokens: 1000, output_tokens: 3, cache_read_input_tokens: 50_000, cache_creation_input_tokens: 300 },
+      STANDARD_USAGE,
+    ]
+    lines.forEach((line, index) => { line.message.usage = partial[index]! })
+
+    const result = reduceTranscript(completeChunks(lines), initialProjection())
+    const expected = reduceTranscript(completeChunks(assistantBlockLines({
+      messageId: 'msg_zero_first',
+      requestId: 'req_zero_first',
+      timestamp: '2026-01-01T10:00:00.000Z',
+      usage: STANDARD_USAGE,
+      blocks: [{ type: 'text', text: 'one line' }],
+    })), initialProjection())
+
+    expect(modelTotals(result)).toEqual([{
+      model: 'claude-opus-5',
+      inputTokens: 1000,
+      outputTokens: 200,
+      cacheReadInputTokens: 50_000,
+      cacheCreationInputTokens: 300,
+    }])
+    // Dollars follow the reply's final figure, not the sum of its fragments' tiers.
+    expect(result.activity?.models[0]?.costUSD).toBeCloseTo(expected.activity!.models[0]!.costUSD, 10)
+  })
+
+  it('keeps the ledger across an incremental read of a reply split over two chunks', () => {
+    const lines = assistantBlockLines({
+      messageId: 'msg_split',
+      requestId: 'req_split',
+      timestamp: '2026-01-01T10:00:00.000Z',
+      usage: STANDARD_USAGE,
+      blocks: [{ type: 'text', text: 'first block' }, { type: 'text', text: 'last block' }],
+    })
+    lines[0]!.message.usage = { ...STANDARD_USAGE, output_tokens: 0 }
+
+    const first = reduceTranscript(completeChunks([lines[0]!]), initialProjection())
+    const second = reduceTranscript(completeChunks([lines[1]!], first.indexedBytes), first)
+
+    expect(modelTotals(second)).toEqual([{
+      model: 'claude-opus-5',
+      inputTokens: 1000,
+      outputTokens: 200,
+      cacheReadInputTokens: 50_000,
+      cacheCreationInputTokens: 300,
+    }])
   })
 
   it('counts a genuinely new reply separately', () => {
@@ -732,5 +821,74 @@ describe('reduceTranscript activity usage', () => {
 
     expect(first.activity?.activeDurationMs).toBe(5 * 60 * 1000)
     expect(second.activity?.activeDurationMs).toBe(11 * 60 * 1000)
+  })
+
+  it('emits keyed and unkeyed usageRecords across incremental reads including advisor iterations', () => {
+    const lines = assistantBlockLines({
+      messageId: 'msg_rec',
+      requestId: 'req_rec',
+      timestamp: '2026-01-01T10:00:00.000Z',
+      usage: {
+        ...STANDARD_USAGE,
+        iterations: [
+          {
+            type: 'advisor_message',
+            model: 'claude-opus-4-8',
+            input_tokens: 400,
+            output_tokens: 20,
+          },
+        ],
+      },
+      blocks: [
+        { type: 'text', text: 'first' },
+        { type: 'text', text: 'final' },
+      ],
+    })
+    lines[0]!.message.usage = { ...STANDARD_USAGE, output_tokens: 0 }
+    const unkeyed = {
+      type: 'assistant',
+      timestamp: '2026-01-01T10:05:00.000Z',
+      message: {
+        role: 'assistant',
+        model: 'claude-sonnet-5',
+        content: [{ type: 'text', text: 'anon' }],
+        usage: { input_tokens: 10, output_tokens: 5 },
+      },
+    }
+
+    const first = reduceTranscript(completeChunks([lines[0]!]), initialProjection())
+    const second = reduceTranscript(
+      completeChunks([lines[1]!, unkeyed], first.indexedBytes),
+      first,
+    )
+
+    expect(second.activity?.usageRecords).toEqual([
+      expect.objectContaining({
+        usageKey: 'msg_rec\0req_rec',
+        isKeyed: true,
+        date: '2026-01-01',
+        model: 'claude-opus-5',
+        inputTokens: 1000,
+        outputTokens: 200,
+        cacheReadInputTokens: 50_000,
+        cacheCreationInputTokens: 300,
+      }),
+      expect.objectContaining({
+        usageKey: 'msg_rec\0req_rec\0advisor:0',
+        isKeyed: true,
+        date: '2026-01-01',
+        model: 'claude-opus-4-8',
+        inputTokens: 400,
+        outputTokens: 20,
+      }),
+      expect.objectContaining({
+        usageKey: '2026-01-01\0claude-sonnet-5',
+        isKeyed: false,
+        date: '2026-01-01',
+        model: 'claude-sonnet-5',
+        inputTokens: 10,
+        outputTokens: 5,
+      }),
+    ])
   })
 })

@@ -1,6 +1,7 @@
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 import type { AdapterHttpClient, RecentProject, SessionListItem } from './http-client.js'
+import { formatOutOfScopePathReply, formatProjectScopeHint } from './project-scope.js'
 import type { SessionStore } from './session-store.js'
 import type { ServerMessage, WsBridge } from './ws-bridge.js'
 
@@ -14,7 +15,7 @@ export type SessionRestoreDeps = {
 }
 
 export type SessionSelectionDeps = SessionRestoreDeps & {
-  httpClient: Pick<AdapterHttpClient, 'sessionExists' | 'listRecentProjects' | 'matchProject' | 'listSessions'>
+  httpClient: Pick<AdapterHttpClient, 'sessionExists' | 'listRecentProjectsWithScope' | 'matchProject' | 'listSessions'>
   sendNotice: (chatId: string, text: string) => Promise<void>
   clearProjectSelection: (chatId: string) => void
   now?: () => number
@@ -183,11 +184,20 @@ export class SessionSelectionController {
   }
 
   private async open(chatId: string, query?: string): Promise<void> {
-    if (query === 'projects') return this.openProjects(chatId, await this.deps.httpClient.listRecentProjects())
+    if (query === 'projects') {
+      const { projects, outOfScopeCount } = await this.deps.httpClient.listRecentProjectsWithScope()
+      return this.openProjects(chatId, projects, outOfScopeCount)
+    }
     if (query) {
-      const { project, ambiguous } = await this.deps.httpClient.matchProject(query)
+      const { project, ambiguous, outOfScope } = await this.deps.httpClient.matchProject(query)
       if (project) return this.openProject(chatId, project.realPath)
       if (ambiguous?.length) return this.openProjects(chatId, ambiguous)
+      // A real directory the boundary refuses must not read as "not found":
+      // the path exists, the user's own scope config is the reason.
+      if (outOfScope) {
+        await this.deps.sendNotice(chatId, formatOutOfScopePathReply(outOfScope))
+        return
+      }
       await this.deps.sendNotice(chatId, `未找到项目“${oneLine(query)}”。发送 /sessions projects 选择项目，或 /sessions <绝对路径>。`)
       return
     }
@@ -199,12 +209,16 @@ export class SessionSelectionController {
       const active = sessions.find((session) => session.id === current.sessionId)
       return this.openProject(chatId, active?.projectRoot || current.workDir, sessions)
     }
-    await this.openProjects(chatId, await this.deps.httpClient.listRecentProjects())
+    const { projects, outOfScopeCount } = await this.deps.httpClient.listRecentProjectsWithScope()
+    return this.openProjects(chatId, projects, outOfScopeCount)
   }
 
-  private async openProjects(chatId: string, projects: RecentProject[]): Promise<void> {
+  private async openProjects(chatId: string, projects: RecentProject[], outOfScopeCount = 0): Promise<void> {
     if (!projects.length) {
-      await this.deps.sendNotice(chatId, '没有可访问的历史项目。发送 /new 新建会话，或 /sessions <项目绝对路径> 查找旧会话。')
+      const reason = outOfScopeCount > 0
+        ? `找到 ${outOfScopeCount} 个项目，但都在 IM 允许的项目范围之外。${formatProjectScopeHint()}`
+        : '没有可访问的历史项目。发送 /new 新建会话，或 /sessions <项目绝对路径> 查找旧会话。'
+      await this.deps.sendNotice(chatId, reason)
       return
     }
     const picker: Picker = { kind: 'projects', projects, page: 0, expiresAt: this.now() + SESSION_SELECTION_TTL_MS }

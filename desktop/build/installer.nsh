@@ -1,9 +1,11 @@
 !include "LogicLib.nsh"
 !include "getProcessInfo.nsh"
+!include "${BUILD_RESOURCES_DIR}\check-install-processes.nsh"
 !define /ifndef INSTALL_REGISTRY_KEY "Software\${APP_GUID}"
 !define /ifndef UNINSTALL_REGISTRY_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${UNINSTALL_APP_KEY}"
 Var pid
 Var ccHahaProcessDiagnostic
+Var ccHahaProcessHelperWriteBlocked
 
 !ifndef BUILD_UNINSTALLER
 Var ccHahaRecoveryDone
@@ -284,6 +286,17 @@ FunctionEnd
 !macroend
 !endif
 
+; electron-builder's IS_POWERSHELL_AVAILABLE runs Get-ExecutionPolicy in
+; Windows PowerShell 5.1. When setup inherits a PowerShell 7 PSModulePath (it
+; was started from pwsh, or by an app or tool running in pwsh), 5.1 tries to
+; load PowerShell 7's Microsoft.PowerShell.Security, the command fails, and
+; setup treats PowerShell as unavailable. The tasklist fallback then cannot see
+; executable paths and tells the user to close the running app manually.
+; Removing the variable lets every PowerShell child build its own default path.
+!macro CcHahaUseDefaultPowerShellModulePath
+  System::Call 'kernel32::SetEnvironmentVariable(w "PSModulePath", p 0)'
+!macroend
+
 !macro CcHahaFindInstallProcess _FILE _RETURN
   ${If} $IsPowerShellAvailable == 0
     nsExec::ExecToStack '"$PowerShellPath" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\check-install-processes.ps1" -InstallDir "$INSTDIR" -ProcessName "${_FILE}" -Action Find -InstallerPid "$pid" -InstallerParentPid "$1"'
@@ -292,22 +305,34 @@ FunctionEnd
     ${If} $ccHahaProcessDiagnostic != ""
       DetailPrint "$ccHahaProcessDiagnostic"
     ${EndIf}
-  ${Else}
+    ; The helper only exits 0 (found or failed closed) or 1 (nothing found).
+    ; Anything else means it never ran, e.g. a security tool removed it.
+    ${If} ${_RETURN} != 0
+    ${AndIf} ${_RETURN} != 1
+      DetailPrint "PowerShell process helper did not run (result: ${_RETURN}); using the tasklist fallback."
+      StrCpy $IsPowerShellAvailable 1
+    ${EndIf}
+  ${EndIf}
+  ${If} $IsPowerShellAvailable != 0
     Delete "$PLUGINSDIR\cc-haha-processes.csv"
-    !ifdef INSTALL_MODE_PER_ALL_USERS
-      nsExec::Exec '"$CmdPath" /D /C tasklist /FO CSV /NH > "$PLUGINSDIR\cc-haha-processes.csv"'
-    !else
-      nsExec::Exec '"$CmdPath" /D /C tasklist /FI "USERNAME eq %USERNAME%" /FO CSV /NH > "$PLUGINSDIR\cc-haha-processes.csv"'
-    !endif
+    ; No USERNAME filter: it makes tasklist look up the owner of every process,
+    ; and that lookup can block forever, which froze setup and the silent
+    ; uninstaller with no message. Image names are all this fallback matches; a
+    ; same-named process of another user only makes it block setup with the
+    ; close-manually message, the fail-closed direction. The timeout turns any
+    ; other stall into the enumeration-failed message below: nsExec then pushes
+    ; "timeout" (or "error") instead of an exit code, so the result checks must
+    ; stay string tests (== / !=); an integer test reads those words as 0.
+    nsExec::Exec /TIMEOUT=30000 '"$CmdPath" /D /C tasklist /FO CSV /NH > "$PLUGINSDIR\cc-haha-processes.csv"'
     Pop ${_RETURN}
     ${If} ${_RETURN} != 0
       StrCpy $ccHahaProcessDiagnostic "PowerShell unavailable and tasklist process enumeration failed (exit code ${_RETURN}); blocking setup."
       StrCpy ${_RETURN} 0
     ${Else}
-      nsExec::Exec '"$SYSDIR\findstr.exe" /I /L /C:"${_FILE}" /C:"claude-sidecar-x86_64-pc-windows-msvc.exe" /C:"claude-sidecar-aarch64-pc-windows-msvc.exe" /C:"claude-sidecar.exe" /C:"OpenConsole.exe" /C:"winpty-agent.exe" /C:"rg.exe" "$PLUGINSDIR\cc-haha-processes.csv"'
+      nsExec::Exec /TIMEOUT=30000 '"$SYSDIR\findstr.exe" /I /L /C:"${_FILE}" /C:"claude-sidecar-x86_64-pc-windows-msvc.exe" /C:"claude-sidecar-aarch64-pc-windows-msvc.exe" /C:"claude-sidecar.exe" /C:"OpenConsole.exe" /C:"winpty-agent.exe" /C:"rg.exe" "$PLUGINSDIR\cc-haha-processes.csv"'
       Pop ${_RETURN}
       ${If} ${_RETURN} == 0
-        StrCpy $ccHahaProcessDiagnostic "PowerShell unavailable; the main app, a known sidecar, or a bundled terminal/search helper is running with an unknown path. Close it manually."
+        StrCpy $ccHahaProcessDiagnostic "PowerShell unavailable; the main app, a known sidecar, or a bundled terminal/search helper is running with an unknown path, possibly in another user's session. Close it manually."
       ${ElseIf} ${_RETURN} == 1
         StrCpy $ccHahaProcessDiagnostic "PowerShell unavailable; exact-image fallback found no main app, known sidecar, or bundled terminal/search helper. Differently named child processes cannot be attributed without path data."
       ${Else}
@@ -343,8 +368,21 @@ FunctionEnd
 
 !macro customCheckAppRunning
   InitPluginsDir
-  File /oname=$PLUGINSDIR\check-install-processes.ps1 "${BUILD_RESOURCES_DIR}\check-install-processes.ps1"
+  !insertmacro CcHahaUseDefaultPowerShellModulePath
   !insertmacro IS_POWERSHELL_AVAILABLE
+  ${If} $IsPowerShellAvailable == 0
+    ; `File` aborts setup when a security tool blocks the .ps1 write (#1486);
+    ; a failed FileWrite falls back to the tasklist path instead.
+    !insertmacro CcHahaWriteInstallProcessHelper "$PLUGINSDIR\check-install-processes.ps1" $ccHahaProcessHelperWriteBlocked
+    ; IfErrors consumes the flag. The writer returns an explicit status so an
+    ; existing but locked file cannot mask an open or partial-write failure.
+    ${If} $ccHahaProcessHelperWriteBlocked == "1"
+    ${OrIfNot} ${FileExists} "$PLUGINSDIR\check-install-processes.ps1"
+      DetailPrint "Could not write the PowerShell process helper (often blocked by security software); using the tasklist fallback."
+      StrCpy $IsPowerShellAvailable 1
+      StrCpy $ccHahaProcessHelperWriteBlocked "1"
+    ${EndIf}
+  ${EndIf}
   StrCpy $ccHahaProcessDiagnostic ""
   ${GetProcessInfo} 0 $pid $1 $2 $3 $4
   ${If} $3 != "${APP_EXECUTABLE_FILENAME}"
@@ -410,6 +448,36 @@ FunctionEnd
     Abort
   FunctionEnd
   Page custom CcHahaRecoveryBeforeInstall
+!macroend
+
+; Installed 0.6.x and older uninstallers still extract the process helper with
+; `File`, so a security tool that blocks the .ps1 write makes them abort in
+; un.onInit before touching any file (#1486). electron-builder would then quit
+; and strand the user on the old version. Only when this installer saw the
+; same block itself, install over the old files; exit code 22 (the old
+; uninstaller found the app running) and every other failure stay fatal.
+!macro CcHahaHandleOldUninstallerResult
+  ${If} $R0 != 0
+  ${AndIf} $R0 != 22
+  ${AndIf} $ccHahaProcessHelperWriteBlocked == "1"
+    DetailPrint `Old uninstaller exited with code $R0 and this installer could not write its helper script either (security software); installing over the existing files.`
+  ${ElseIf} $R0 != 22
+  ${AndIf} ${Errors}
+    DetailPrint `Uninstall was not successful. Not able to launch uninstaller!`
+  ${ElseIf} $R0 != 0
+    MessageBox MB_OK|MB_ICONEXCLAMATION "$(uninstallFailed): $R0" /SD IDOK
+    DetailPrint `Uninstall was not successful. Uninstaller error code: $R0.`
+    SetErrorLevel 2
+    Quit
+  ${EndIf}
+!macroend
+
+!macro customUnInstallCheck
+  !insertmacro CcHahaHandleOldUninstallerResult
+!macroend
+
+!macro customUnInstallCheckCurrentUser
+  !insertmacro CcHahaHandleOldUninstallerResult
 !macroend
 
 !macro customInit

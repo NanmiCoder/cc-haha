@@ -1,4 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react'
+import { useUIStore } from '@/stores/uiStore'
 import { useTabStore } from '../../stores/tabStore'
 import { EmptySession } from '../../pages/EmptySession'
 import { ActiveSession } from '../../pages/ActiveSession'
@@ -6,13 +7,26 @@ import { ScheduledTasks } from '../../pages/ScheduledTasks'
 import { ExtensionMarket } from '@/pages/ExtensionMarket'
 import { Settings } from '../../pages/Settings'
 import { TerminalSettings } from '../../pages/TerminalSettings'
-import { TraceList } from '../../pages/TraceList'
-import { TraceSession } from '../../pages/TraceSession'
 import { SubagentRunPage, TeamMemberRunPage } from '../../pages/SubagentRunPage'
 import { AgentTeamsWorkbenchTab } from '../agentTeams/AgentTeamsWorkbenchTab'
-import { returnToTraceList } from '../../lib/traceNavigation'
+import { WorkspaceBrowserGuestLayer } from '../workbench/WorkspaceBrowserGuestLayer'
+import {
+  useBrowserUseEventBridge,
+  useWorkspaceBrowserEventBridge,
+} from '../workbench/WorkspaceSurface'
 
-export function ContentRouter() {
+type ContentRouterProps = {
+  /**
+   * What shows when no tab is active. The desktop shows the new-session page;
+   * the phone shows its session list with the new-task composer under it.
+   */
+  homePage?: ReactNode
+}
+
+export function ContentRouter({ homePage }: ContentRouterProps = {}) {
+  useBrowserUseEventBridge()
+  useWorkspaceBrowserEventBridge(!homePage)
+  const newSessionDraft = useUIStore(s => s.newSessionDraft)
   const activeTabId = useTabStore((s) => s.activeTabId)
   const tabs = useTabStore((s) => s.tabs)
   const activeTabType = tabs.find((t) => t.sessionId === activeTabId)?.type
@@ -41,23 +55,29 @@ export function ContentRouter() {
     store.closeTab(legacy.sessionId)
   }, [activeTabId, activeTabType, tabs])
 
+  const draftVisible = !activeTabId || !activeTabType
+  // The retained draft is the desktop's new-session page. A shell with a home
+  // of its own (the phone's session list, the tablet's new-task page) starts
+  // tasks its own way, and a desktop draft left over from a wider window must
+  // not cover that home.
+  const retainsDraft = !homePage
+  const draft = retainsDraft ? newSessionDraft : null
+  useEffect(() => {
+    // The initial desktop composer needs the same retained draft as Cmd+N.
+    if (draftVisible && retainsDraft && !newSessionDraft) {
+      useUIStore.getState().startNewSessionDraft()
+    }
+  }, [draftVisible, retainsDraft, newSessionDraft])
+
   let page: ReactNode = null
   if (!activeTabId || !activeTabType) {
-    page = <EmptySession />
+    page = draft ? null : homePage ?? <EmptySession />
   } else if (activeTabType === 'settings') {
     page = <Settings />
   } else if (activeTabType === 'scheduled') {
     page = <ScheduledTasks />
   } else if (activeTabType === 'connectors' || activeTabType === 'market') {
     page = <ExtensionMarket />
-  } else if (activeTabType === 'trace') {
-    const traceTabId = activeTabId
-    const traceSessionId = tabs.find((t) => t.sessionId === traceTabId)?.traceSessionId
-    page = traceSessionId
-      ? <TraceSession sessionId={traceSessionId} onBack={() => returnToTraceList(traceTabId)} />
-      : <EmptySession />
-  } else if (activeTabType === 'traces') {
-    page = <TraceList />
   } else if (activeTabType === 'subagent') {
     const subagentTab = tabs.find((t) => t.sessionId === activeTabId)
     page = subagentTab?.sourceSessionId && subagentTab.subagentToolUseId
@@ -97,20 +117,39 @@ export function ContentRouter() {
 
   return (
     <div className="relative min-h-0 flex-1 overflow-hidden">
-      {retainedSessionId && (
-        <div
-          aria-hidden={!activeSessionId}
-          {...(activeSessionId ? {} : { inert: '' })}
-          data-testid="session-tab-panel"
-          className={`absolute inset-0 flex min-h-0 flex-col overflow-hidden ${
-            activeSessionId ? 'z-10 opacity-100' : 'pointer-events-none z-0 opacity-0'
-          }`}
-        >
+      {/*
+        Always rendered, even with no task to retain: the browser page layer
+        inside it must outlive every task switch, because a page whose element
+        is removed is destroyed and one that is moved reloads.
+      */}
+      <div
+        aria-hidden={!activeSessionId}
+        {...(activeSessionId ? {} : { inert: '' })}
+        data-testid="session-tab-panel"
+        className={`absolute inset-0 flex min-h-0 flex-col overflow-hidden ${
+          activeSessionId ? 'z-[var(--z-raised)] opacity-100' : 'pointer-events-none z-0 opacity-0'
+        }`}
+      >
+        {retainedSessionId ? (
           <ActiveSession sessionId={retainedSessionId} active={Boolean(activeSessionId)} />
+        ) : null}
+        <WorkspaceBrowserGuestLayer />
+      </div>
+      {draft && (
+        <div
+          hidden={!draftVisible}
+          aria-hidden={!draftVisible}
+          {...(draftVisible ? {} : { inert: '' })}
+          data-testid="new-session-draft-panel"
+          className={draftVisible ? 'absolute inset-0 z-[var(--z-raised)] flex min-h-0 flex-col overflow-hidden' : 'hidden'}
+        >
+          {/* Keyed by revision only: moving an empty draft to another project
+              changes `initialWorkDir` and the composer follows it in place. */}
+          <EmptySession key={draft.revision} draftRevision={draft.revision} initialWorkDir={draft.workDir} visible={draftVisible} />
         </div>
       )}
       {page && (
-        <div className="absolute inset-0 z-10 flex min-h-0 flex-col overflow-hidden">
+        <div className="absolute inset-0 z-[var(--z-raised)] flex min-h-0 flex-col overflow-hidden">
           {page}
         </div>
       )}
@@ -121,9 +160,10 @@ export function ContentRouter() {
           <div
             key={tab.sessionId}
             aria-hidden={!visible}
+            {...(visible ? {} : { inert: '' })}
             data-testid={`terminal-tab-panel-${tab.sessionId}`}
             className={`absolute inset-0 flex min-h-0 flex-col overflow-hidden ${
-              visible ? 'z-20 opacity-100' : 'pointer-events-none z-0 opacity-0'
+              visible ? 'z-[var(--z-sticky)] opacity-100' : 'pointer-events-none z-0 opacity-0'
             }`}
           >
             <TerminalSettings

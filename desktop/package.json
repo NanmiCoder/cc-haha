@@ -1,8 +1,8 @@
 {
   "name": "claude-code-desktop",
   "private": true,
-  "version": "0.6.7",
-  "description": "Desktop coding agent workbench for Claude Code Haha.",
+  "version": "0.9.6",
+  "description": "Desktop coding agent workbench for cc-haha.",
   "homepage": "https://github.com/NanmiCoder/cc-haha",
   "author": {
     "name": "NanmiCoder",
@@ -21,10 +21,8 @@
       "node_modules/@img/**",
       "node_modules/detect-libc/**",
       "node_modules/semver/**",
-      "src-tauri/binaries/**",
-      "node_modules/@ngrok/**"
+      "src-tauri/binaries/**"
     ],
-    "artifactName": "Claude-Code-Haha-${version}-${os}-${arch}.${ext}",
     "npmRebuild": false,
     "directories": {
       "output": "build-artifacts/electron"
@@ -33,11 +31,11 @@
       "dist/**",
       "electron-dist/**",
       "node_modules/node-pty/**",
+      "dist/m/assets/node_modules/**",
       "src-tauri/binaries/**",
       "src-tauri/icons/**",
       "src-tauri/resources/preview-agent.js",
-      "package.json",
-      "node_modules/@ngrok/**"
+      "package.json"
     ],
     "mac": {
       "category": "public.app-category.developer-tools",
@@ -48,6 +46,9 @@
       "icon": "src-tauri/icons/icon.icns",
       "hardenedRuntime": true,
       "gatekeeperAssess": false,
+      "extendInfo": {
+        "NSMicrophoneUsageDescription": "仅在你点击听写按钮后使用麦克风录音，用于把语音转成文字。Microphone is used only after you click dictation, to turn speech into text."
+      },
       "entitlements": "build/entitlements.mac.plist",
       "entitlementsInherit": "build/entitlements.mac.inherit.plist",
       "signIgnore": [
@@ -56,16 +57,27 @@
         "cc-haha-computer-use\\.app",
         "claude-sidecar-[^/]+$"
       ],
-      "notarize": true
+      "notarize": true,
+      "artifactName": "Claude-Code-Haha-${version}-macOS-${arch}-update.${ext}"
+    },
+    "dmg": {
+      "artifactName": "Claude-Code-Haha-${version}-macOS-${arch}.${ext}"
     },
     "win": {
       "target": "nsis",
-      "icon": "src-tauri/icons/icon.ico"
+      "icon": "src-tauri/icons/icon.ico",
+      "extraResources": [
+        {
+          "from": "src-tauri/icons/icon.ico",
+          "to": "app-icon.ico"
+        }
+      ]
     },
     "nsis": {
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
-      "include": "build/installer.nsh"
+      "include": "build/installer.nsh",
+      "artifactName": "Claude-Code-Haha-${version}-Windows-${arch}-Setup.${ext}"
     },
     "linux": {
       "target": [
@@ -74,7 +86,8 @@
       ],
       "icon": "src-tauri/icons",
       "category": "Development",
-      "maintainer": "NanmiCoder <relakkes@gmail.com>"
+      "maintainer": "NanmiCoder <relakkes@gmail.com>",
+      "artifactName": "Claude-Code-Haha-${version}-Linux-${arch}.${ext}"
     },
     "publish": [
       {
@@ -86,22 +99,24 @@
   },
   "scripts": {
     "dev": "vite",
-    "build": "bun run build:preview-agent && node ./node_modules/typescript/bin/tsc -b && node ./node_modules/vite/bin/vite.js build",
+    "build": "bun run build:preview-agent && node ./node_modules/typescript/bin/tsc -b && node ./node_modules/vite/bin/vite.js build && bun run build:h5-mobile",
+    "build:h5-mobile": "bun ../mobile/scripts/export-h5.ts ./dist/m",
     "prepare:node-pty": "bun run ./scripts/prepare-node-pty.ts",
-    "build:electron": "bun run prepare:node-pty && bun build ./electron/main.ts --outfile ./electron-dist/main.cjs --target node --format cjs --external electron --external node-pty --external @ngrok/ngrok && bun build ./electron/preload.ts --outfile ./electron-dist/preload.cjs --target node --format cjs --external electron && bun build ./electron/pet-preload.ts --outfile ./electron-dist/pet-preload.cjs --target node --format cjs --external electron && bun build ./electron/preview-preload.ts --outfile ./electron-dist/preview-preload.cjs --target node --format cjs --external electron",
+    "build:electron": "bun run prepare:node-pty && bun build ./electron/main.ts --outfile ./electron-dist/main.cjs --target node --format cjs --external electron --external node-pty && bun build ./electron/preload.ts --outfile ./electron-dist/preload.cjs --target node --format cjs --external electron && bun build ./electron/pet-preload.ts --outfile ./electron-dist/pet-preload.cjs --target node --format cjs --external electron && bun build ./electron/usage-widget-preload.ts --outfile ./electron-dist/usage-widget-preload.cjs --target node --format cjs --external electron && bun build ./electron/preview-preload.ts --outfile ./electron-dist/preview-preload.cjs --target node --format cjs --external electron && bun build ./electron/p2p/hostPage.ts --outfile ./electron-dist/p2p-host.js --target browser --format iife",
     "build:preview-agent": "bun run ./scripts/build-preview-agent.ts",
     "prepare:ripgrep": "bun run ./scripts/prepare-ripgrep.ts",
+    "prepare:cloudflared": "bun run ./scripts/prepare-cloudflared.ts",
     "build:sidecars": "bun run ./scripts/build-sidecars.ts",
-    "test:compiled-sidecar-smoke": "CC_HAHA_RUN_COMPILED_SIDECAR_SMOKE=1 bun run test -- --run scripts/build-sidecars.test.ts scripts/image-processor-packaging.test.ts",
+    "test:compiled-sidecar-smoke": "CC_HAHA_RUN_COMPILED_SIDECAR_SMOKE=1 bun run test -- --run scripts/build-sidecars.test.ts scripts/image-processor-packaging.test.ts scripts/prepare-cloudflared.test.ts",
     "clean:electron-output": "bun run ./scripts/clean-electron-output.ts",
     "build:macos-arm64": "bash ./scripts/build-macos-arm64.sh",
     "build:windows-x64": "powershell -ExecutionPolicy Bypass -File ./scripts/build-windows-x64.ps1",
     "test:windows-storage-recovery": "powershell -NoLogo -NoProfile -ExecutionPolicy Bypass -File ./build/recover-legacy-install-data.ps1 -SelfTest",
     "build:linux-x64": "bash ./scripts/build-linux.sh",
     "build:linux-arm64": "LINUX_ARCH=arm64 bash ./scripts/build-linux.sh",
-    "electron:dev": "bun run build:electron && bun run ./scripts/electron-dev.ts",
+    "electron:dev": "bun run build:preview-agent && bun run build:electron && bun run ./scripts/electron-dev.ts",
     "electron:build": "bun run build:sidecars && bun run build && bun run build:electron",
-    "electron:package": "bun run clean:electron-output && bun run electron:build && node ./node_modules/electron-builder/out/cli/cli.js --publish never",
+    "electron:package": "bun run prepare:cloudflared && bun run clean:electron-output && bun run electron:build && node ./node_modules/electron-builder/out/cli/cli.js --publish never",
     "electron:package:dir": "bun run clean:electron-output && bun run electron:build && node ./node_modules/electron-builder/out/cli/cli.js --dir --publish never",
     "check:electron": "node ./node_modules/typescript/bin/tsc -p electron/tsconfig.json && bun test ./electron && bun run build:electron",
     "preview": "vite preview",
@@ -113,7 +128,7 @@
     "@dnd-kit/core": "^6.3.1",
     "@dnd-kit/sortable": "^10.0.0",
     "@dnd-kit/utilities": "^3.2.2",
-    "@ngrok/ngrok": "^1.7.0",
+    "@lobehub/icons-static-svg": "^1.106.0",
     "@tailwindcss/typography": "^0.5.19",
     "@types/dompurify": "^3.2.0",
     "@xterm/addon-fit": "^0.11.0",
@@ -138,6 +153,7 @@
     "react": "^18.3.1",
     "react-diff-viewer-continued": "^4.2.0",
     "react-dom": "^18.3.1",
+    "react-file-icon": "^1.6.0",
     "react-shiki": "^0.9.2",
     "sharp": "0.34.5",
     "shiki": "^4.0.2",
@@ -151,17 +167,25 @@
     "@types/node": "^25.9.1",
     "@types/react": "^18.3.18",
     "@types/react-dom": "^18.3.5",
+    "@types/react-file-icon": "^1.0.5",
     "@typescript-eslint/parser": "^8",
     "@vitejs/plugin-react": "^6.0.1",
     "@vitest/coverage-v8": "3.2.4",
+    "docx-preview": "0.4.1",
     "electron": "^42.4.0",
     "electron-builder": "^26.8.1",
     "eslint": "^9",
     "eslint-plugin-react-hooks": "^5",
+    "fflate": "^0.8.3",
     "jsdom": "^25.0.1",
+    "pdfjs-dist": "6.3.289",
     "tailwindcss": "^4.0.0",
     "typescript": "^5.9.3",
     "vite": "^8.0.10",
-    "vitest": "^3.0.4"
-  }
+    "vitest": "^3.0.4",
+    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
+  },
+  "trustedDependencies": [
+    "node-pty"
+  ]
 }

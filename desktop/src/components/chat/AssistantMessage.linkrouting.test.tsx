@@ -49,9 +49,13 @@ vi.mock('../../stores/settingsStore', () => ({
   }),
 }))
 
+import { sessionsApi } from '@/api/sessions'
+import { resetWorkspaceFileStatsForTests } from '@/lib/workspaceFileStats'
 import { AssistantMessage } from './AssistantMessage'
 
 afterEach(() => {
+  vi.restoreAllMocks()
+  resetWorkspaceFileStatsForTests()
   openBrowser.mockReset()
   ensureTargets.mockReset().mockResolvedValue(undefined)
   openTargetFn.mockReset()
@@ -144,6 +148,8 @@ describe('AssistantMessage output-target cards', () => {
         sessionId="s1"
         content={'见 [说明文档](docs/readme.md)'}
         isStreaming={false}
+        turnChangedFiles={['docs/readme.md']}
+        turnOutputEvidence={{ unlistedWrites: false }}
       />,
     )
     // Link text appears in both the bubble anchor and the card title; the badge is unique.
@@ -210,7 +216,8 @@ describe('AssistantMessage output-target cards', () => {
     expect(container.querySelectorAll('img')).toHaveLength(0)
   })
 
-  it('renders a relative video inline (a <video>) but NOT as a card', () => {
+  it('renders a relative video as a clickable video card instead of an inline <video>', async () => {
+    vi.spyOn(sessionsApi, 'statWorkspaceFiles').mockResolvedValue({ files: [{ path: 'outputs/demo.mp4', state: 'file' }] })
     const { container } = render(
       <AssistantMessage
         sessionId="s1"
@@ -218,20 +225,17 @@ describe('AssistantMessage output-target cards', () => {
         isStreaming={false}
       />,
     )
-    // Video renders inline through InlineVideoGallery (workDir is undefined in this
-    // test's mock, so the relative path resolves as-is and is served via /preview-fs).
-    const video = container.querySelector('video') as HTMLVideoElement
-    expect(video).not.toBeNull()
-    expect(video.getAttribute('src')).toBe('http://127.0.0.1:4321/preview-fs/s1/outputs/demo.mp4')
-    // ...and is NOT duplicated as an output-target card (no extra open/copy controls).
+    expect(await screen.findByText('demo.mp4')).toBeVisible()
+    expect(container.querySelector('video')).toBeNull()
+    expect(screen.getByText('openWith.fileType.video')).toBeVisible()
     expect(screen.queryByText('assistantOutputs.kind.image')).toBeNull()
   })
 
-  it('treats an empty turnChangedFiles as no evidence and keeps legacy inline media', () => {
+  it('treats an empty turnChangedFiles as no evidence and keeps legacy media outputs', async () => {
+    vi.spyOn(sessionsApi, 'statWorkspaceFiles').mockResolvedValue({ files: [{ path: 'outputs/old.mp4', state: 'file' }] })
     // The checkpoint only sees TRACKED file changes — Bash-written files are
-    // invisible to it — so an empty list must not hide mentioned media. Broken
-    // references still self-hide via the <img>/<video> onError handlers.
-    const { container } = render(
+    // invisible to it — so an empty list must not hide mentioned media.
+    render(
       <AssistantMessage
         sessionId="s1"
         content={'旧图 /work/old.png、相对图 outputs/relative.png、旧视频 outputs/old.mp4'}
@@ -241,7 +245,7 @@ describe('AssistantMessage output-target cards', () => {
     )
 
     expect(screen.queryAllByRole('img')).toHaveLength(2)
-    expect(container.querySelector('video')).not.toBeNull()
+    expect(await screen.findByText('old.mp4')).toBeVisible()
   })
 
   it('still renders md/html/localhost cards when those references are present', () => {
@@ -254,6 +258,8 @@ describe('AssistantMessage output-target cards', () => {
           '页面 [首页](out/index.html)',
         ].join('\n')}
         isStreaming={false}
+        turnChangedFiles={['docs/readme.md', 'out/index.html']}
+        turnOutputEvidence={{ unlistedWrites: false }}
       />,
     )
     expect(screen.getByText('assistantOutputs.kind.localhost')).toBeInTheDocument()

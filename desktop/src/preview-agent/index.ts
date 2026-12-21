@@ -4,6 +4,7 @@ import { createPicker } from './picker'
 import { buildElementMetadata } from './metadata'
 import { createEditBubble, type EditBubbleCopy } from './editBubble'
 import { createZoomControls } from './zoomControls'
+import { afterNextPaint } from './paint'
 
 ;(() => {
   ;(window as unknown as { __PREVIEW_AGENT__?: boolean }).__PREVIEW_AGENT__ = true
@@ -24,7 +25,13 @@ import { createZoomControls } from './zoomControls'
   previewWindow.__PREVIEW_BRIDGE__ = bridge
   previewWindow.__PREVIEW_AGENT_CAPTURE__ = captureToDataUrl
   const zoomControls = createZoomControls(action => bridge.send({ type: 'browser-zoom', action }))
-  previewWindow.__PREVIEW_AGENT_SET_CHROME_HIDDEN__ = (hidden: boolean) => zoomControls.setCaptureSuppressed(hidden)
+  // The host awaits this before a native capture, so hiding resolves only once
+  // the page has painted without its chrome, the closed edit bubble and with
+  // the selection annotation in place.
+  previewWindow.__PREVIEW_AGENT_SET_CHROME_HIDDEN__ = (hidden: boolean) => {
+    zoomControls.setCaptureSuppressed(hidden)
+    return hidden ? afterNextPaint() : undefined
+  }
   bridge.on('browser-controls', message => zoomControls.update(message))
   window.addEventListener('pagehide', () => zoomControls.destroy())
   window.addEventListener('pageshow', () => zoomControls.restore())
@@ -34,6 +41,7 @@ import { createZoomControls } from './zoomControls'
   let selectionOverlayId: number | null = null
   let selectionCaptureSequence = 0
   let pickerOn = false
+  let agentControlActive = false
   let activeBubble: { destroy: () => void; revert: () => void } | null = null
   const updateChromeSuppression = () => {
     zoomControls.setSuppressed(pickerOn || activeBubble !== null || selectionOverlayCleanup !== null || (persistentPicker && !temporarilyBrowsing))
@@ -132,6 +140,10 @@ import { createZoomControls } from './zoomControls'
 
   bridge.on('enter-picker', (message) => {
     if (!acceptPickerCommand(message.generation)) return
+    if (agentControlActive) {
+      teardown('host')
+      return
+    }
     activeBubble?.revert()
     closePicker()
     persistentPicker = message.persistent === true
@@ -145,6 +157,17 @@ import { createZoomControls } from './zoomControls'
   bridge.on('exit-picker', (message) => {
     if (!acceptPickerCommand(message.generation)) return
     teardown('host')
+  })
+  bridge.on('agent-control-state', (message) => {
+    agentControlActive = message.active
+    zoomControls.setAgentSuppressed(agentControlActive)
+    if (agentControlActive && (pickerOn || activeBubble !== null || persistentPicker || temporarilyBrowsing)) {
+      // Force-exit picker without touching `queuedReverts`, preserving any
+      // queued selection draft the user built before AI took control.
+      teardown('host')
+    } else {
+      updateChromeSuppression()
+    }
   })
   bridge.on('undo-selection', (message) => {
     queuedReverts.get(message.itemId)?.()
@@ -162,14 +185,14 @@ import { createZoomControls } from './zoomControls'
   })
 
   document.addEventListener('mousemove', (e) => {
-    if (!pickerOn) return
+    if (agentControlActive || !pickerOn) return
     if (zoomControls.ownsTarget(e.composedPath())) return
     const t = e.target
     if (t instanceof Element) picker.hover(t)
   }, true)
 
   document.addEventListener('click', (e) => {
-    if (!pickerOn || activeBubble) return
+    if (agentControlActive || !pickerOn || activeBubble) return
     if (zoomControls.ownsTarget(e.composedPath())) return
     e.preventDefault(); e.stopPropagation()
     picker.select()
@@ -197,6 +220,7 @@ import { createZoomControls } from './zoomControls'
       },
       mode: pickerMode,
       copy: pickerCopy,
+      pointer: { x: e.clientX, y: e.clientY },
     })
     updateChromeSuppression()
   }, true)

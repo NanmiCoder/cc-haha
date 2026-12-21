@@ -1,4 +1,5 @@
 import { getDesktopHost } from '../lib/desktopHost'
+import { isRemoteServerMode } from '../lib/serverModeState'
 
 export type TerminalSpawnResult = {
   session_id: number
@@ -30,7 +31,7 @@ function getTerminalHost() {
 }
 
 export const terminalApi = {
-  isAvailable: () => getDesktopHost().capabilities.terminal,
+  isAvailable: () => getDesktopHost().capabilities.terminal && !isRemoteServerMode(),
 
   spawn(input: { cols: number; rows: number; cwd?: string; requestId?: string }) {
     const host = getTerminalHost()

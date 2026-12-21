@@ -24,11 +24,14 @@ describe('buildOpenAICodexFetch', () => {
   let originalTokenFile: string | undefined
   let originalReasoningEffort: string | undefined
   let originalCompression: string | undefined
+  let originalFastMode: string | undefined
 
   beforeEach(async () => {
     tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'openai-codex-fetch-'))
     originalTokenFile = process.env.OPENAI_CODEX_OAUTH_FILE
     originalCompression = process.env.CC_HAHA_OPENAI_REQUEST_COMPRESSION
+    originalFastMode = process.env.CC_HAHA_OPENAI_FAST_MODE
+    delete process.env.CC_HAHA_OPENAI_FAST_MODE
     delete process.env.CC_HAHA_OPENAI_REQUEST_COMPRESSION
     originalReasoningEffort = process.env[OPENAI_CODEX_REASONING_EFFORT_ENV_KEY]
     delete process.env[OPENAI_CODEX_REASONING_EFFORT_ENV_KEY]
@@ -48,6 +51,8 @@ describe('buildOpenAICodexFetch', () => {
   })
 
   afterEach(async () => {
+    if (originalFastMode === undefined) delete process.env.CC_HAHA_OPENAI_FAST_MODE
+    else process.env.CC_HAHA_OPENAI_FAST_MODE = originalFastMode
     if (originalCompression === undefined) delete process.env.CC_HAHA_OPENAI_REQUEST_COMPRESSION
     else process.env.CC_HAHA_OPENAI_REQUEST_COMPRESSION = originalCompression
     if (originalTokenFile === undefined) {
@@ -62,6 +67,27 @@ describe('buildOpenAICodexFetch', () => {
     }
     clearOpenAIOAuthTokenCache()
     await fs.rm(tmpDir, { recursive: true, force: true })
+  })
+
+  test('only explicit Fast mode adds priority to OAuth Responses wire for unknown models', async () => {
+    const bodies: Record<string, any>[] = []
+    const fetcher = buildOpenAICodexFetch(async (_input, init) => {
+      bodies.push(readWireBody(init))
+      return Response.json({ id: 'fixture', status: 'completed', output: [] })
+    }, 'test')!
+    const request = () => fetcher('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      body: JSON.stringify({ model: 'future-codex-model', max_tokens: 64, messages: [{ role: 'user', content: 'Hi' }] }),
+    })
+    await request()
+    process.env.CC_HAHA_OPENAI_FAST_MODE = '1'
+    await request()
+    process.env.CC_HAHA_OPENAI_FAST_MODE = '0'
+    await request()
+    expect(bodies.map(body => body.service_tier)).toEqual([undefined, 'priority', undefined])
+    expect(bodies.map(body => body.model)).toEqual(['future-codex-model', 'future-codex-model', 'future-codex-model'])
+    expect(bodies[0]).not.toHaveProperty('service_tier')
+    expect(bodies[2]).not.toHaveProperty('service_tier')
   })
 
   test('preserves a structured policy rejection even when upstream wraps it in HTTP 503', async () => {
@@ -162,6 +188,36 @@ describe('buildOpenAICodexFetch', () => {
       model: 'gpt-5.5',
       content: [{ type: 'text', text: 'ok' }],
     })
+  })
+
+  test('routes GPT-6.1 Sol unchanged with its default low effort through Codex OAuth', async () => {
+    const calls: Array<{ url: string; body: Record<string, unknown> }> = []
+    const codexFetch = buildOpenAICodexFetch(async (input, init) => {
+      calls.push({ url: String(input), body: readWireBody(init) })
+      return Response.json({
+        id: 'resp_sol_61',
+        object: 'response',
+        model: 'gpt-6.1-sol',
+        status: 'completed',
+        output: [],
+      })
+    }, 'test')
+
+    const response = await codexFetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      body: JSON.stringify({
+        model: 'gpt-6.1-sol',
+        max_tokens: 64,
+        messages: [{ role: 'user', content: 'Say ok' }],
+      }),
+    })
+
+    expect(response.status).toBe(200)
+    await response.text()
+    expect(calls).toHaveLength(1)
+    expect(calls[0].url).toBe(OPENAI_CODEX_API_ENDPOINT)
+    expect(calls[0].body.model).toBe('gpt-6.1-sol')
+    expect(calls[0].body.reasoning).toEqual({ effort: 'low' })
   })
 
   test('preserves optional Computer Use parameters in the final Codex OAuth request', async () => {

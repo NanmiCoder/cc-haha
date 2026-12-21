@@ -16,6 +16,7 @@ import { SessionActivityButton } from '../components/activity/SessionActivityBut
 import { SessionActivityPanel, type OpenSubagentPayload } from '../components/activity/SessionActivityPanel'
 import {
   buildSessionActivityModel,
+  hasRunningSessionActivity,
   hasVisibleSessionActivity,
 } from '../components/activity/sessionActivityModel'
 import { taskOwnedByMember } from '../components/agentTeams/agentTeamsModel'
@@ -23,13 +24,15 @@ import type { TeamTaskAnchor } from '../api/teams'
 import { Badge, type Tone as BadgeTone } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
 import { IconButton } from '@/components/ui/IconButton'
-import { useTranslation } from '../i18n'
+import { useTranslation, type TranslationKey } from '../i18n'
+import { isUncertainRunningWorkflow } from '../types/workflow'
 import {
   createDefaultSessionState,
   mapHistoryMessagesToUiMessages,
   mergeReconstructedRunActivity,
   registerAgentRunSession,
   reconstructRunActivityFromTranscript,
+  settleAgentRunSession,
   useChatStore,
 } from '../stores/chatStore'
 import { SUBAGENT_TAB_PREFIX, useTabStore } from '../stores/tabStore'
@@ -71,18 +74,30 @@ export function SubagentRunPage({
   title: string
 }) {
   const t = useTranslation()
-  const [data, setData] = useState<SubagentRunResponse | null>(null)
-  const [responseActivityEpoch, setResponseActivityEpoch] = useState(0)
-  const [responseStreamRevision, setResponseStreamRevision] = useState(0)
+  const [response, setResponse] = useState<{
+    tabId: string
+    data: SubagentRunResponse
+    activityEpoch: number
+    streamRevision: number
+    workflowStatusAtRequest: SubagentRunStatus | undefined
+  } | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const requestIdRef = useRef(0)
+  const abortControllerRef = useRef<AbortController | null>(null)
+  const workflowAgentStatusRef = useRef<SubagentRunStatus | undefined>(undefined)
   const tabId = useTabStore((state) => {
     const activeTab = state.tabs.find((tab) => tab.sessionId === state.activeTabId)
     return activeTab?.type === 'subagent' && activeTab.subagentToolUseId === toolUseId
       ? activeTab.sessionId
       : `${SUBAGENT_TAB_PREFIX}${sourceSessionId}__${toolUseId}`
   })
+  // A reused page retains state while switching tabs. Stream revisions are
+  // local to each session, so another tab's data must not reach its consumers.
+  const currentResponse = response?.tabId === tabId ? response : null
+  const data = currentResponse?.data ?? null
+  const responseActivityEpoch = currentResponse?.activityEpoch ?? 0
+  const responseStreamRevision = currentResponse?.streamRevision ?? 0
   const discoveredTaskId = useChatStore((state) => {
     const session = state.sessions[sourceSessionId]
     const liveTask = Object.values(session?.backgroundAgentTasks ?? {})
@@ -103,11 +118,13 @@ export function SubagentRunPage({
       if (!event || event.type !== 'workflow_agent') continue
       if (event.state === 'error') return 'failed'
       if (event.state === 'done') return 'completed'
+      if (isUncertainRunningWorkflow(run)) return 'unknown'
       return 'running'
     }
     return undefined
   })
   const effectiveStatus = workflowAgentStatus ?? data?.status
+  workflowAgentStatusRef.current = workflowAgentStatus
   const teamSnapshot = useTeamStore((state) => (
     state.workbenchesBySession[sourceSessionId]?.snapshots.at(-1)
   ))
@@ -171,46 +188,88 @@ export function SubagentRunPage({
     store.returnFromSubagent(returningTabId)
   }
 
+  const hasActiveLiveStream = useChatStore((state) => {
+    const session = state.sessions[tabId]
+    return Boolean(
+      session &&
+      (session.chatState !== 'idle' || (session.agentStreamRevision ?? 0) > 0),
+    )
+  })
+  const isTerminalStatus = (status: SubagentRunStatus | undefined) =>
+    status === 'completed' || status === 'failed' || status === 'stopped'
+  // Only stop polling once the persisted snapshot itself was fetched at or
+  // after the terminal workflow status — a live WS completion must still get
+  // one final poll to pull the last persisted tool calls and answer.
+  const hasFreshTerminalWorkflowSnapshot = workflowAgentStatus === undefined ||
+    currentResponse?.workflowStatusAtRequest === workflowAgentStatus
+  const isTerminalStaticRun = data !== null &&
+    !error &&
+    data.canSendMessage !== true &&
+    isTerminalStatus(data.status) &&
+    isTerminalStatus(effectiveStatus) &&
+    hasFreshTerminalWorkflowSnapshot &&
+    data.historyComplete !== false &&
+    data.activityComplete !== false &&
+    !hasActiveLiveStream
+
   const load = useCallback(async (options?: { resetData?: boolean }) => {
+    abortControllerRef.current?.abort()
+    const controller = new AbortController()
+    abortControllerRef.current = controller
     const requestId = requestIdRef.current + 1
     requestIdRef.current = requestId
     const requestedSession = useChatStore.getState().sessions[tabId]
     const requestedActivityEpoch = requestedSession?.historyMutationEpoch ?? 0
     const requestedStreamRevision = requestedSession?.agentStreamRevision ?? 0
+    const requestedWorkflowStatus = workflowAgentStatusRef.current
     setLoading(true)
     setError(null)
-    if (options?.resetData) setData(null)
+    if (options?.resetData) setResponse(null)
     try {
       // A workflow agent has no parent Agent tool call, so it is addressed by
       // agent id. Everything downstream of this line is identical.
       const nextData = isAgentIdRef(toolUseId)
-        ? await subagentsApi.getRunByAgent(sourceSessionId, readAgentIdRef(toolUseId))
-        : await subagentsApi.getRunByTool(sourceSessionId, toolUseId, resolvedTaskId)
+        ? await subagentsApi.getRunByAgent(sourceSessionId, readAgentIdRef(toolUseId), { signal: controller.signal })
+        : await subagentsApi.getRunByTool(sourceSessionId, toolUseId, resolvedTaskId, { signal: controller.signal })
       if (requestIdRef.current !== requestId) return
-      setData(nextData)
-      setResponseActivityEpoch(requestedActivityEpoch)
-      setResponseStreamRevision(requestedStreamRevision)
+      setResponse({
+        tabId,
+        data: nextData,
+        activityEpoch: requestedActivityEpoch,
+        streamRevision: requestedStreamRevision,
+        workflowStatusAtRequest: requestedWorkflowStatus,
+      })
     } catch (err) {
-      if (requestIdRef.current !== requestId) return
+      if (requestIdRef.current !== requestId || controller.signal.aborted) return
       setError(err instanceof Error ? err.message : String(err))
     } finally {
       if (requestIdRef.current !== requestId) return
+      if (abortControllerRef.current === controller) abortControllerRef.current = null
       setLoading(false)
     }
   }, [resolvedTaskId, sourceSessionId, tabId, toolUseId])
 
   useEffect(() => {
     void load({ resetData: true })
+    return () => {
+      abortControllerRef.current?.abort()
+    }
   }, [load])
 
   useEffect(() => {
-    if (loading) return
+    if (loading || isTerminalStaticRun) return
     const timer = window.setTimeout(() => void load(), LIVE_RUN_REFRESH_MS)
     return () => window.clearTimeout(timer)
-  }, [data?.updatedAt, load, loading])
+  }, [data?.updatedAt, isTerminalStaticRun, load, loading])
 
   useEffect(() => {
     if (!data) return
+    // A teammate's completed launch still has a live inbox; it is not the
+    // terminal of that member's current turn.
+    const isTerminal = data.canSendMessage !== true && (
+      effectiveStatus === 'completed' || effectiveStatus === 'failed' || effectiveStatus === 'stopped'
+    )
+    if (isTerminal) settleAgentRunSession(tabId, responseStreamRevision)
     const transcriptMessages = buildSubagentConversationMessages(data)
     const runActivity = reconstructRunActivityFromTranscript(
       data.activityMessages ?? data.messages,
@@ -239,8 +298,10 @@ export function SubagentRunPage({
         preferCurrent: (existing.historyMutationEpoch ?? 0) !== responseActivityEpoch,
       })
       const currentStreamRevision = existing.agentStreamRevision ?? 0
+      // A reconnect can miss the stream's idle event. A fresh durable terminal
+      // settles that stream; an older poll must still preserve a newer turn.
       const preserveLiveConversation = currentStreamRevision > 0 && (
-        existing.chatState !== 'idle' ||
+        (existing.chatState !== 'idle' && !isTerminal) ||
         currentStreamRevision !== responseStreamRevision
       )
       return {
@@ -322,6 +383,8 @@ export function SubagentRunPage({
       activityMessages={activityProjectionMessages}
       title={title}
       status={effectiveStatus}
+      model={data?.model}
+      effort={data?.effort}
       identity={`${sourceSessionId} / ${toolUseId}`}
       details={data ? (
         <>
@@ -580,6 +643,8 @@ function AgentSessionView({
   activityMessages,
   title,
   status,
+  model,
+  effort,
   identity,
   details,
   backLabel,
@@ -608,6 +673,10 @@ function AgentSessionView({
   activityMessages?: UIMessage[]
   title: string
   status?: SubagentRunStatus
+  /** The run's served model as the server read it; live stream text names none. */
+  model?: string
+  /** Launch effort; `null` is the model's default, `undefined` unknown. */
+  effort?: string | null
   identity: string
   details?: ReactNode
   backLabel: string
@@ -626,7 +695,9 @@ function AgentSessionView({
   const t = useTranslation()
   const isMobileLayout = useMobileViewport() && !isDesktopRuntime()
   const sessionState = useChatStore((state) => state.sessions[sessionId])
-  const runModel = useMemo(() => latestRunModel(sessionState?.messages), [sessionState?.messages])
+  const liveRunModel = useMemo(() => latestRunModel(sessionState?.messages), [sessionState?.messages])
+  const runModel = model ?? liveRunModel
+  const runEffort = effort === undefined ? undefined : effortLabel(effort, t)
   const isActivityPanelOpen = useActivityPanelStore((state) => state.isOpen(sessionId))
   const closeActivityPanel = useActivityPanelStore((state) => state.close)
   const dismissBackgroundTaskKeys = useActivityPanelStore((state) => state.dismissBackgroundTaskKeys)
@@ -687,6 +758,7 @@ function AgentSessionView({
     workflowRuns,
   ])
   const hasVisibleActivity = hasVisibleSessionActivity(activityModel)
+  const hasRunningActivity = hasRunningSessionActivity(activityModel)
   const openActivityPanel = useActivityPanelStore((state) => state.open)
   const autoOpenedActivitySessionRef = useRef<string | null>(null)
   useEffect(() => {
@@ -770,15 +842,18 @@ function AgentSessionView({
       ) : null}
     >
       <SessionChatHeader
+        mobileLayout={isMobileLayout}
         title={title}
         compact={isMobileLayout}
-        leading={(
+        // On a phone the shell's top bar already carries Back (and the system
+        // back gesture drives it); a second one here said the same thing twice.
+        leading={isMobileLayout ? undefined : (
           <Button
             variant="ghost"
-            size="base"
+            size="sm"
             onClick={onBack}
-            icon={<ArrowLeft size={15} strokeWidth={2} aria-hidden="true" />}
-            className="shrink-0"
+            icon={<ArrowLeft size={14} strokeWidth={1.75} aria-hidden="true" />}
+            className="mt-px shrink-0"
           >
             {backLabel}
           </Button>
@@ -790,6 +865,7 @@ function AgentSessionView({
               <Badge
                 tone="neutral"
                 size="xs"
+                pill={false}
                 bordered
                 mono
                 title={t('subagentRun.model')}
@@ -798,16 +874,30 @@ function AgentSessionView({
                 {runModel}
               </Badge>
             ) : null}
+            {runEffort ? (
+              <Badge
+                tone="neutral"
+                size="xs"
+                pill={false}
+                bordered
+                title={t('model.effort')}
+                aria-label={`${t('model.effort')}: ${runEffort}`}
+              >
+                {t('model.effort')} {runEffort}
+              </Badge>
+            ) : null}
           </>
         )}
         actions={(
           <>
-            {hasVisibleActivity ? <SessionActivityButton sessionId={sessionId} /> : null}
+            {hasVisibleActivity ? (
+              <SessionActivityButton sessionId={sessionId} hasRunningActivity={hasRunningActivity} />
+            ) : null}
             <IconButton
-              icon={<RefreshCw size={15} strokeWidth={2.2} aria-hidden="true" className={loading ? 'animate-spin' : undefined} />}
+              icon={<RefreshCw size={16} strokeWidth={1.75} aria-hidden="true" className={loading ? 'animate-spin' : undefined} />}
               label={refreshLabel}
               showTooltip={false}
-              size="md"
+              size="sm"
               tone="muted"
               onClick={onRefresh}
               disabled={loading}
@@ -820,7 +910,7 @@ function AgentSessionView({
         }]}
       >
         {details ? (
-          <p className="mt-1 flex min-w-0 flex-wrap gap-x-2 text-[11px] text-[var(--color-text-tertiary)]">
+          <p className="mt-1 flex min-w-0 flex-wrap gap-x-2 text-xs text-[var(--color-text-tertiary)]">
             {details}
           </p>
         ) : null}
@@ -830,7 +920,7 @@ function AgentSessionView({
         <div role="status" className="flex flex-1 items-center justify-center text-sm text-[var(--color-text-tertiary)]">{loadingLabel}</div>
       ) : null}
       {error ? (
-        <div role="alert" className="mx-5 mt-4 rounded-[var(--radius-md)] border border-[var(--color-error)] bg-[var(--color-error-container)] px-3 py-2 text-sm text-[var(--color-on-error-container)]">
+        <div role="alert" className="v6c-glass-card v6c-ring-error mx-auto mt-4 w-[calc(100%-40px)] max-w-[var(--chat-content-max-width)] rounded-[var(--radius-lg)] bg-[var(--color-error-container)] px-3 py-2 text-[13px] text-[var(--color-on-error-container)]">
           {error}
         </div>
       ) : null}
@@ -841,6 +931,7 @@ function AgentSessionView({
             mobileLayout={isMobileLayout}
             onOpenAgentRun={handleOpenSubagent}
             resolveAgentActivityTarget={resolveAgentActivityTarget}
+            renderUserPromptsAsMarkdown
           />
         </div>
       ) : null}
@@ -848,7 +939,7 @@ function AgentSessionView({
       {ready && !canSendMessage ? (
         <p
           data-testid={readOnlyTestId}
-          className="shrink-0 border-t border-[var(--color-border)] px-5 py-3 text-center text-[11.5px] text-[var(--color-text-tertiary)]"
+          className="shrink-0 border-t border-[var(--color-border)] px-5 py-3 text-center text-xs text-[var(--color-text-tertiary)]"
         >
           {readOnlyLabel}
         </p>
@@ -873,9 +964,22 @@ function latestRunModel(messages: UIMessage[] | undefined): string | undefined {
   return undefined
 }
 
+const EFFORT_LABEL_KEYS: Record<string, TranslationKey> = {
+  low: 'settings.general.effort.low',
+  medium: 'settings.general.effort.medium',
+  high: 'settings.general.effort.high',
+  xhigh: 'settings.general.effort.xhigh',
+  max: 'settings.general.effort.max',
+}
+
+function effortLabel(effort: string | null, t: TranslationFn): string {
+  if (effort === null) return t('model.effortUnset')
+  return Object.hasOwn(EFFORT_LABEL_KEYS, effort) ? t(EFFORT_LABEL_KEYS[effort]!) : effort
+}
+
 function StatusBadge({ status, t }: { status: SubagentRunStatus; t: TranslationFn }) {
   return (
-    <Badge tone={statusTone(status)} size="xs" bordered>
+    <Badge tone={statusTone(status)} size="xs" pill={false} bordered>
       {getSubagentStatusLabel(status, t)}
     </Badge>
   )
@@ -884,7 +988,8 @@ function StatusBadge({ status, t }: { status: SubagentRunStatus; t: TranslationF
 function statusTone(status: SubagentRunStatus): BadgeTone {
   if (status === 'completed') return 'success'
   if (status === 'failed' || status === 'stopped') return 'danger'
-  if (status === 'running') return 'brand'
+  // Running is a state, and states are never the brand colour (spec §1).
+  if (status === 'running') return 'info'
   return 'neutral'
 }
 
@@ -938,14 +1043,37 @@ function buildSubagentConversationMessages(data: SubagentRunResponse): UIMessage
     })
   }
 
-  const resultText = (data.result || data.summary)?.trim()
-  if (transcriptMessages.length === 0 && resultText) {
+  const explicitResult = data.result?.trim()
+  const fallbackResultText = (explicitResult || data.summary)?.trim()
+  if (transcriptMessages.length === 0 && fallbackResultText) {
     messages.push({
       id: `subagent-result-message-${data.toolUseId}`,
       type: 'assistant_text',
-      content: resultText,
+      content: fallbackResultText,
       timestamp: baseTimestamp,
     })
+  } else if (explicitResult) {
+    // Antigravity subagents report their full Markdown report via `send_message`
+    // (or `post_message` for Swarm workers) while their trailing assistant text
+    // is often only a brief confirmation. Surface the full report as a readable
+    // assistant Markdown message when it is not already rendered verbatim.
+    const reportedViaMessageTool = transcriptMessages.some((message) => (
+      message.type === 'tool_use' &&
+      (message.toolName === 'send_message' || message.toolName === 'post_message')
+    ))
+    const normalizedResult = normalizedText(explicitResult)
+    const alreadyInAssistantText = transcriptMessages.some((message) => (
+      message.type === 'assistant_text' &&
+      normalizedText(message.content) === normalizedResult
+    ))
+    if (reportedViaMessageTool && !alreadyInAssistantText) {
+      messages.push({
+        id: `subagent-result-message-${data.toolUseId}`,
+        type: 'assistant_text',
+        content: explicitResult,
+        timestamp: baseTimestamp + 1,
+      })
+    }
   }
 
   return messages

@@ -23,6 +23,8 @@ export const teamPlanAgentSnapshotSchema = z.object({
   ]).optional(),
   description: z.string().optional(),
   model: z.string().optional(),
+  /** Saved provider the preset pins for `model`. */
+  provider: z.string().optional(),
   permissionMode: z.string().optional(),
   skills: z.array(z.string()).optional(),
   memory: z.string().optional(),
@@ -91,3 +93,14 @@ export type TeamPlanRecord = z.infer<typeof teamPlanRecordSchema>
 export type TeamPlanIdentity = Pick<TeamPlanRecord, 'planId' | 'sessionId' | 'incarnationId'> & { expectedRevision: number }
 export type TeamPlanPatch = Partial<Pick<TeamPlanRecord, 'members' | 'tasks' | 'leaderRuntime' | 'feedback' | 'agentCatalog'>>
 export type TeamPlanAction = TeamPlanIdentity & { requestId: string; feedback?: string }
+
+export const TEAM_PLAN_OWNER_LOST = 'The worker runtime was interrupted. Started work will not be replayed.'
+
+export function canRecoverTeamPlan(plan: TeamPlanRecord): boolean {
+  if (plan.state !== 'interrupted' || plan.launch?.error !== TEAM_PLAN_OWNER_LOST) return false
+  const members = plan.approvedSnapshot?.members
+  const sessions = plan.launch.memberIds
+  if (!members?.length || !sessions) return false
+  const ids = members.map(member => sessions[member.id])
+  return ids.every(Boolean) && new Set(ids).size === ids.length
+}

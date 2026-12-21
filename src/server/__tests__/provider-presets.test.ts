@@ -12,6 +12,19 @@ import { resolveUpstreamHeaders } from '../proxy/upstreamHeaders.js'
 let tmpDir: string
 let originalConfigDir: string | undefined
 
+test.each(['gemini_native', 'xai_images'] as const)('keeps a preset image protocol %s through runtime configuration', protocol => {
+  const preset = ProviderPresetSchema.parse({
+    ...PROVIDER_PRESETS.find(p => p.id === 'apismart')!,
+    id: 'native-image-fixture', defaultImageGeneration: { model: 'fixture-image-alias', protocol },
+  })
+  const env = buildProviderManagedEnv({
+    id: 'fixture', name: 'Fixture', presetId: preset.id, apiKey: 'fake-key',
+    baseUrl: preset.baseUrl, apiFormat: preset.apiFormat, models: preset.defaultModels,
+    imageGeneration: preset.defaultImageGeneration,
+  })
+  expect(env.CC_HAHA_IMAGE_PROTOCOL).toBe(protocol)
+})
+
 beforeEach(async () => {
   tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'provider-presets-test-'))
   originalConfigDir = process.env.CLAUDE_CONFIG_DIR
@@ -44,6 +57,34 @@ function makeRequest(
 }
 
 describe('provider presets API', () => {
+  test('exposes Flash with 1M in every DeepSeek slot and carries it into the runtime', async () => {
+    const { req, url, segments } = makeRequest('GET', '/api/providers/presets')
+    const response = await handleProvidersApi(req, url, segments)
+    const { presets } = await response.json()
+    const preset = presets.find((entry: { id: string }) => entry.id === 'deepseek')
+    expect(preset.defaultModels).toEqual({
+      main: 'deepseek-flash[1m]',
+      fable: 'deepseek-flash[1m]',
+      haiku: 'deepseek-flash[1m]',
+      sonnet: 'deepseek-flash[1m]',
+      opus: 'deepseek-flash[1m]',
+    })
+    const env = buildProviderManagedEnv({
+      id: 'deepseek-test', presetId: preset.id, name: preset.name,
+      baseUrl: preset.baseUrl, apiFormat: preset.apiFormat,
+      authStrategy: preset.authStrategy, apiKey: 'fake-deepseek-key',
+      models: preset.defaultModels,
+    })
+    for (const key of [
+      'ANTHROPIC_MODEL', 'ANTHROPIC_DEFAULT_FABLE_MODEL',
+      'ANTHROPIC_DEFAULT_HAIKU_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL',
+      'ANTHROPIC_DEFAULT_OPUS_MODEL',
+    ]) {
+      expect(env[key]).toBe('deepseek-flash[1m]')
+    }
+    expect(JSON.parse(env.CLAUDE_CODE_MODEL_CONTEXT_WINDOWS)['deepseek-flash']).toBe(1_000_000)
+  })
+
   test('exposes AruHub first among sponsors with signup copy and the new badge', async () => {
     const { req, url, segments } = makeRequest('GET', '/api/providers/presets')
     const response = await handleProvidersApi(req, url, segments)
@@ -51,13 +92,13 @@ describe('provider presets API', () => {
     const sponsors = presets.filter((preset: { featured?: boolean }) => preset.featured)
     expect(sponsors[0]).toMatchObject({
       id: 'aruhub',
-      baseUrl: 'https://direct.aruhub.com:8443',
+      baseUrl: 'https://agent.aruhub.com',
       apiFormat: 'anthropic',
       authStrategy: 'api_key',
       apiKeyUrl: 'https://aruhub.com/sign-up?aff=Z54g',
       isNew: true,
       needsApiKey: true,
-      defaultModels: { main: 'claude-opus-5', haiku: 'claude-sonnet-5', sonnet: 'claude-sonnet-5', opus: 'claude-opus-5' },
+      defaultModels: { main: 'claude-opus-5-5', haiku: 'claude-sonnet-5-5', sonnet: 'claude-sonnet-5-5', opus: 'claude-opus-5-5' },
     })
     expect(sponsors[0].promoText).toContain('注册即送 1 美元全模型通用额度')
     const preset = PROVIDER_PRESETS.find((candidate) => candidate.id === 'aruhub')!
@@ -67,17 +108,194 @@ describe('provider presets API', () => {
       authStrategy: preset.authStrategy, apiKey: 'fake-aruhub-key',
       models: preset.defaultModels,
     })).toMatchObject({
-      ANTHROPIC_MODEL: 'claude-opus-5',
-      ANTHROPIC_DEFAULT_OPUS_MODEL: 'claude-opus-5',
-      ANTHROPIC_DEFAULT_SONNET_MODEL: 'claude-sonnet-5',
-      // This gateway has no Haiku; use its supported Sonnet for background work.
-      ANTHROPIC_DEFAULT_HAIKU_MODEL: 'claude-sonnet-5',
+      ANTHROPIC_MODEL: 'claude-opus-5-5',
+      ANTHROPIC_DEFAULT_OPUS_MODEL: 'claude-opus-5-5',
+      ANTHROPIC_DEFAULT_SONNET_MODEL: 'claude-sonnet-5-5',
+      // AruHub's public catalog lists no Haiku; keep Sonnet for background work.
+      ANTHROPIC_DEFAULT_HAIKU_MODEL: 'claude-sonnet-5-5',
+    })
+  })
+
+  test('exposes Modelflare second among sponsors with its new badge and Claude 5.5 defaults', async () => {
+    const { req, url, segments } = makeRequest('GET', '/api/providers/presets')
+    const response = await handleProvidersApi(req, url, segments)
+    expect(response.status).toBe(200)
+    const { presets } = await response.json()
+    const sponsors = presets.filter((preset: { featured?: boolean }) => preset.featured)
+    expect(sponsors.map((preset: { id: string }) => preset.id))
+      .toEqual(['aruhub', 'modelflare', 'modelgo', 'codeduo'])
+    expect(sponsors[1]).toMatchObject({
+      id: 'modelflare',
+      name: 'Modelflare',
+      baseUrl: 'https://modelflare.dev',
+      apiFormat: 'anthropic',
+      authStrategy: 'auth_token',
+      apiKeyUrl: 'https://modelflare.dev/sign-up?utm_source=github&utm_campaign=cchaha',
+      featured: true,
+      isNew: true,
+      needsApiKey: true,
+      defaultModels: {
+        main: 'claude-opus-5-5',
+        haiku: 'claude-haiku-5-5',
+        sonnet: 'claude-sonnet-5-5',
+        opus: 'claude-opus-5-5',
+      },
+      modelContextWindows: {
+        'claude-opus-5-5': 1000000,
+        'claude-sonnet-5-5': 1000000,
+        'claude-haiku-5-5': 1000000,
+      },
+    })
+
+    const preset = PROVIDER_PRESETS.find((candidate) => candidate.id === 'modelflare')!
+    const env = buildProviderManagedEnv({
+      id: 'modelflare-test', presetId: preset.id, name: preset.name,
+      baseUrl: preset.baseUrl, apiFormat: preset.apiFormat,
+      authStrategy: preset.authStrategy, apiKey: 'fake-modelflare-key',
+      models: preset.defaultModels,
+    })
+    expect(env).toMatchObject({
+      ANTHROPIC_BASE_URL: 'https://modelflare.dev',
+      ANTHROPIC_AUTH_TOKEN: 'fake-modelflare-key',
+      ANTHROPIC_MODEL: 'claude-opus-5-5',
+      ANTHROPIC_DEFAULT_OPUS_MODEL: 'claude-opus-5-5',
+      ANTHROPIC_DEFAULT_SONNET_MODEL: 'claude-sonnet-5-5',
+      ANTHROPIC_DEFAULT_HAIKU_MODEL: 'claude-haiku-5-5',
+    })
+    // Token-only providers clear an inherited x-api-key credential explicitly.
+    expect(env.ANTHROPIC_API_KEY).toBe('')
+    expect(JSON.parse(env.CLAUDE_CODE_MODEL_CONTEXT_WINDOWS!)).toMatchObject({
+      'claude-opus-5-5': 1000000,
+      'claude-sonnet-5-5': 1000000,
+      'claude-haiku-5-5': 1000000,
+    })
+  })
+
+  test('exposes ModelGo third among sponsors with its new badge and dotted Claude defaults', async () => {
+    const { req, url, segments } = makeRequest('GET', '/api/providers/presets')
+    const response = await handleProvidersApi(req, url, segments)
+    expect(response.status).toBe(200)
+    const { presets } = await response.json()
+    const sponsors = presets.filter((preset: { featured?: boolean }) => preset.featured)
+    expect(sponsors.map((preset: { id: string }) => preset.id))
+      .toEqual(['aruhub', 'modelflare', 'modelgo', 'codeduo'])
+    expect(sponsors[2]).toMatchObject({
+      id: 'modelgo',
+      name: 'ModelGo',
+      baseUrl: 'https://api.modelgo.ai',
+      apiFormat: 'anthropic',
+      authStrategy: 'auth_token',
+      websiteUrl: 'https://modelgo.ai',
+      apiKeyUrl: 'https://modelgo.ai/?utm_source=cc-haha&utm_medium=sponsorship&utm_content=app&campaign_id=cc-haha&ad_group_id=app',
+      promoText: '通过 cc-haha 链接注册 ModelGo 并充值最高可享25美元赠金',
+      featured: true,
+      isNew: true,
+      needsApiKey: true,
+      defaultModels: {
+        main: 'claude-opus-5.5',
+        fable: 'claude-fable-5.2',
+        haiku: 'claude-sonnet-5.5',
+        sonnet: 'claude-sonnet-5.5',
+        opus: 'claude-opus-5.5',
+      },
+      modelContextWindows: {
+        'claude-fable-5.2': 1000000,
+        'claude-opus-5.5': 1000000,
+        'claude-sonnet-5.5': 1000000,
+      },
+    })
+
+    const preset = PROVIDER_PRESETS.find((candidate) => candidate.id === 'modelgo')!
+    expect(providerNeedsProxy(preset.apiFormat, undefined)).toBe(false)
+    const env = buildProviderManagedEnv({
+      id: 'modelgo-test', presetId: preset.id, name: preset.name,
+      baseUrl: preset.baseUrl, apiFormat: preset.apiFormat,
+      authStrategy: preset.authStrategy, apiKey: 'fake-modelgo-key',
+      models: preset.defaultModels,
+    })
+    expect(env).toMatchObject({
+      ANTHROPIC_BASE_URL: 'https://api.modelgo.ai',
+      ANTHROPIC_AUTH_TOKEN: 'fake-modelgo-key',
+      ANTHROPIC_MODEL: 'claude-opus-5.5',
+      ANTHROPIC_DEFAULT_FABLE_MODEL: 'claude-fable-5.2',
+      ANTHROPIC_DEFAULT_OPUS_MODEL: 'claude-opus-5.5',
+      ANTHROPIC_DEFAULT_SONNET_MODEL: 'claude-sonnet-5.5',
+      // ModelGo's catalog lists no Haiku; keep Sonnet for background work.
+      ANTHROPIC_DEFAULT_HAIKU_MODEL: 'claude-sonnet-5.5',
+    })
+    expect(env.ANTHROPIC_API_KEY).toBe('')
+    expect(JSON.parse(env.CLAUDE_CODE_MODEL_CONTEXT_WINDOWS!)).toMatchObject({
+      'claude-fable-5.2': 1000000,
+      'claude-opus-5.5': 1000000,
+      'claude-sonnet-5.5': 1000000,
+    })
+  })
+
+  test('exposes Code Duo fourth among sponsors with its new badge and direct Anthropic defaults', async () => {
+    const { req, url, segments } = makeRequest('GET', '/api/providers/presets')
+    const response = await handleProvidersApi(req, url, segments)
+    expect(response.status).toBe(200)
+    const { presets } = await response.json()
+    const sponsors = presets.filter((preset: { featured?: boolean }) => preset.featured)
+    expect(sponsors.map((preset: { id: string }) => preset.id))
+      .toEqual(['aruhub', 'modelflare', 'modelgo', 'codeduo'])
+    expect(sponsors[3]).toMatchObject({
+      id: 'codeduo',
+      name: 'Code Duo',
+      baseUrl: 'https://api.codeduo.ai',
+      apiFormat: 'anthropic',
+      authStrategy: 'auth_token',
+      websiteUrl: 'https://codeduo.ai',
+      apiKeyUrl: 'https://codeduo.ai/?utm_source=github&utm_medium=sponsor&utm_campaign=cc_haha_202612&utm_content=app',
+      promoText: 'Code Duo 面向开发者和团队提供 Claude、GPT、Gemini、Grok、DeepSeek、Kimi 等主流模型，价格低至官方 1.2 折，添加客服即可领取 5 额度体验金。',
+      featured: true,
+      isNew: true,
+      needsApiKey: true,
+      defaultModels: {
+        main: 'claude-opus-5-5',
+        fable: 'claude-fable-5-2',
+        haiku: 'claude-sonnet-5-5',
+        sonnet: 'claude-sonnet-5-5',
+        opus: 'claude-opus-5-5',
+      },
+      modelContextWindows: {
+        'claude-fable-5-2': 1000000,
+        'claude-opus-5-5': 1000000,
+        'claude-sonnet-5-5': 1000000,
+        'claude-sonnet-4-6': 200000,
+      },
+    })
+
+    const preset = PROVIDER_PRESETS.find((candidate) => candidate.id === 'codeduo')!
+    expect(providerNeedsProxy(preset.apiFormat, undefined)).toBe(false)
+    const env = buildProviderManagedEnv({
+      id: 'codeduo-test', presetId: preset.id, name: preset.name,
+      baseUrl: preset.baseUrl, apiFormat: preset.apiFormat,
+      authStrategy: preset.authStrategy, apiKey: 'fake-codeduo-key',
+      models: preset.defaultModels,
+    })
+    expect(env).toMatchObject({
+      ANTHROPIC_BASE_URL: 'https://api.codeduo.ai',
+      ANTHROPIC_AUTH_TOKEN: 'fake-codeduo-key',
+      ANTHROPIC_MODEL: 'claude-opus-5-5',
+      ANTHROPIC_DEFAULT_FABLE_MODEL: 'claude-fable-5-2',
+      ANTHROPIC_DEFAULT_OPUS_MODEL: 'claude-opus-5-5',
+      ANTHROPIC_DEFAULT_SONNET_MODEL: 'claude-sonnet-5-5',
+      // Code Duo's Claude group serves no Haiku model; keep Sonnet for background work.
+      ANTHROPIC_DEFAULT_HAIKU_MODEL: 'claude-sonnet-5-5',
+    })
+    expect(env.ANTHROPIC_API_KEY).toBe('')
+    expect(JSON.parse(env.CLAUDE_CODE_MODEL_CONTEXT_WINDOWS!)).toMatchObject({
+      'claude-fable-5-2': 1000000,
+      'claude-opus-5-5': 1000000,
+      'claude-sonnet-5-5': 1000000,
+      'claude-sonnet-4-6': 200000,
     })
   })
 
   // ApiSmart /v1/models and live calls verified these exact IDs on 2026-09-09.
   // The unsuffixed names in its docs return 503 provider_not_available.
-  test('exposes ApiSmart with its live-verified Chat Completions defaults and sponsor link', async () => {
+  test('keeps retired ApiSmart resolvable with its live-verified Chat Completions defaults but off the sponsor row', async () => {
     const { req, url, segments } = makeRequest('GET', '/api/providers/presets')
     const response = await handleProvidersApi(req, url, segments)
     const { presets } = await response.json()
@@ -94,10 +312,15 @@ describe('provider presets API', () => {
         sonnet: 'deepseek-v4-pro-0813',
         opus: 'deepseek-v4-pro-0813',
       },
-      apiKeyUrl: 'https://www.apismart.ai',
       websiteUrl: 'https://www.apismart.ai',
-      featured: true,
+      deprecated: true,
     })
+    const apismart = presets.find((preset: { id: string }) => preset.id === 'apismart')
+    expect(apismart.apiKeyUrl).toBeUndefined()
+    expect(apismart.promoText).toBeUndefined()
+    expect(apismart.featured).toBeUndefined()
+    expect(presets.filter((preset: { featured?: boolean }) => preset.featured).map((preset: { id: string }) => preset.id))
+      .not.toContain('apismart')
   })
 
   test('GET /api/providers/presets returns the configured presets', async () => {
@@ -113,7 +336,22 @@ describe('provider presets API', () => {
     expect(PROVIDER_PRESETS.some((preset) => preset.id === 'custom')).toBe(true)
   })
 
+  test('Magpie connects straight to its local gateway under cc-haha\'s own key', () => {
+    const magpie = PROVIDER_PRESETS.find((preset) => preset.id === 'magpie')
+    expect(magpie).toMatchObject({
+      baseUrl: 'http://127.0.0.1:3425',
+      apiFormat: 'anthropic',
+      needsApiKey: false,
+      authStrategy: 'auth_token_empty_api_key',
+      // Not the bare `magpie` key: with it, Magpie counts our claude-cli
+      // requests as Claude Code's and redirects claude-* ids to its tiers.
+      defaultEnv: { ANTHROPIC_AUTH_TOKEN: 'magpie-cc-haha' },
+    })
+    expect(magpie?.modelApiFormats).toBeUndefined()
+  })
+
   test('local Anthropic-compatible presets appear immediately before custom', () => {
+    expect(PROVIDER_PRESETS.at(-4)?.id).toBe('magpie')
     expect(PROVIDER_PRESETS.at(-3)?.id).toBe('lmstudio')
     expect(PROVIDER_PRESETS.at(-2)?.id).toBe('ollama')
     expect(PROVIDER_PRESETS.at(-1)?.id).toBe('custom')
@@ -141,10 +379,10 @@ describe('provider presets API', () => {
     expect(ollama?.authStrategy).toBe('auth_token_empty_api_key')
     expect(ollama?.defaultModels.main).toBe('qwen3.6:27b')
     expect(deepseek?.authStrategy).toBe('auth_token')
-    expect(deepseek?.defaultModels.main).toBe('deepseek-v4-pro[1m]')
-    expect(deepseek?.defaultModels.haiku).toBe('deepseek-v4-flash')
-    expect(deepseek?.defaultModels.sonnet).toBe('deepseek-v4-pro[1m]')
-    expect(deepseek?.defaultModels.opus).toBe('deepseek-v4-pro[1m]')
+    expect(deepseek?.defaultModels.main).toBe('deepseek-flash[1m]')
+    expect(deepseek?.defaultModels.haiku).toBe('deepseek-flash[1m]')
+    expect(deepseek?.defaultModels.sonnet).toBe('deepseek-flash[1m]')
+    expect(deepseek?.defaultModels.opus).toBe('deepseek-flash[1m]')
     expect(deepseek?.defaultEnv?.CC_HAHA_SEND_DISABLED_THINKING).toBeUndefined()
     expect(deepseek?.defaultEnv).toEqual({})
     expect(zhipu?.baseUrl).toBe('https://open.bigmodel.cn/api/anthropic')
@@ -295,10 +533,10 @@ describe('provider presets API', () => {
     expect(qiniuai?.modelContextWindows?.['deepseek/deepseek-v4-flash']).toBe(1000000)
     expect(qiniuai?.modelContextWindows?.['z-ai/glm-5.2']).toBe(1000000)
     expect(qiniuai?.modelContextWindows?.['moonshotai/kimi-k3']).toBe(262144)
-    expect(atlascloud?.apiKeyUrl).toBe(
-      'https://www.atlascloud.ai/?utm_source=github&utm_medium=link&utm_campaign=cc-haha',
-    )
-    expect(atlascloud?.featured).toBe(true)
+    expect(atlascloud?.deprecated).toBe(true)
+    expect(atlascloud?.apiKeyUrl).toBeUndefined()
+    expect(atlascloud?.promoText).toBeUndefined()
+    expect(atlascloud?.featured).toBeUndefined()
     expect(custom?.promoText).toBeUndefined()
     expect(custom?.authStrategy).toBe('auth_token')
     expect(custom?.defaultEnv).toBeUndefined()
@@ -417,6 +655,8 @@ describe('provider presets API', () => {
       expect(opencodeGo.modelApiFormats).toEqual([
         { prefixes: ['grok-', 'gpt-', 'muse-spark-'], apiFormat: 'openai_responses' },
         { prefixes: ['minimax-', 'qwen', 'union-alpha'], apiFormat: 'anthropic' },
+        // OpenCode Go serves Gemini only over Google generateContent, outside /zen/go/v1.
+        { prefixes: ['gemini-'], apiFormat: 'gemini', baseUrl: '/inference/go/google/v1beta' },
       ])
       // Everything else must fall through to the provider format rather than being
       // pinned by a rule, so the default only advertises what was verified.
@@ -445,6 +685,89 @@ describe('provider presets API', () => {
       const ids = PROVIDER_PRESETS.map((preset) => preset.id)
       expect(ids.indexOf('opencode-go')).toBeGreaterThan(-1)
       expect(ids.indexOf('opencode-go')).toBeLessThan(ids.indexOf('lmstudio'))
+    })
+  })
+
+  /**
+   * OpenRouter is a pure aggregation gateway: it speaks Anthropic Messages natively
+   * at its own root, so the preset must stay a direct connection (no local proxy,
+   * no per-model routing, no injected env) and let the user pick any namespaced
+   * model id from the live catalog.
+   */
+  describe('OpenRouter preset', () => {
+    const openrouter = PROVIDER_PRESETS.find((preset) => preset.id === 'openrouter')!
+
+    test('publishes a direct Anthropic-native preset with API key signup', () => {
+      expect(openrouter).toBeDefined()
+      expect(openrouter.name).toBe('OpenRouter')
+      expect(openrouter.baseUrl).toBe('https://openrouter.ai/api')
+      expect(openrouter.apiFormat).toBe('anthropic')
+      expect(openrouter.authStrategy).toBe('auth_token')
+      expect(openrouter.needsApiKey).toBe(true)
+      expect(openrouter.websiteUrl).toBe('https://openrouter.ai')
+      expect(openrouter.apiKeyUrl).toBe('https://openrouter.ai/settings/keys')
+      expect(openrouter.isNew).toBe(true)
+      expect(openrouter.deprecated).toBeUndefined()
+      // Claude Code appends /v1/messages itself; an /api/v1 base URL would 404.
+      expect(openrouter.baseUrl).not.toMatch(/\/v1$/)
+    })
+
+    test('stays out of the sponsor row and ships no proxy or routing rules', () => {
+      expect(openrouter.featured).toBeUndefined()
+      expect(openrouter.promoText).toBeUndefined()
+      expect(openrouter.modelApiFormats).toBeUndefined()
+      expect(openrouter.upstreamHeaders).toBeUndefined()
+      // An empty defaultEnv is deliberate: a preset-wide auto-compact window or
+      // subagent pin would be wrong for a catalog spanning many vendors (#1162).
+      expect(openrouter.defaultEnv).toEqual({})
+      expect(providerNeedsProxy(openrouter.apiFormat, undefined)).toBe(false)
+    })
+
+    test('connects straight to OpenRouter with the token and a cleared x-api-key', () => {
+      const env = buildProviderManagedEnv({
+        id: 'openrouter-test', presetId: openrouter.id, name: openrouter.name,
+        baseUrl: openrouter.baseUrl, apiFormat: openrouter.apiFormat,
+        authStrategy: openrouter.authStrategy, apiKey: 'sk-or-offline-fixture',
+        models: openrouter.defaultModels,
+      })
+      expect(env.ANTHROPIC_BASE_URL).toBe('https://openrouter.ai/api')
+      // anthropic-format presets that do not opt out of nested tool-result media
+      // bypass the loopback proxy entirely.
+      expect(env.ANTHROPIC_BASE_URL).not.toContain('127.0.0.1')
+      expect(env.ANTHROPIC_AUTH_TOKEN).toBe('sk-or-offline-fixture')
+      expect(env.ANTHROPIC_API_KEY).toBe('')
+      expect(env.ANTHROPIC_MODEL).toBe('anthropic/claude-sonnet-5.5')
+      expect(env.ANTHROPIC_DEFAULT_OPUS_MODEL).toBe('anthropic/claude-opus-5.5')
+      expect(env.ANTHROPIC_DEFAULT_SONNET_MODEL).toBe('anthropic/claude-sonnet-5.5')
+      expect(env.ANTHROPIC_DEFAULT_HAIKU_MODEL).toBe('anthropic/claude-haiku-5.5')
+      expect(JSON.parse(env.CLAUDE_CODE_MODEL_CONTEXT_WINDOWS!)).toMatchObject({
+        'anthropic/claude-sonnet-5.5': 1000000,
+        'anthropic/claude-opus-5.5': 1000000,
+        'anthropic/claude-haiku-5.5': 1000000,
+      })
+      // A preset-wide timeout or compact window here would leak into every other
+      // provider through the managed-env erase list.
+      expect(env.API_TIMEOUT_MS).toBeUndefined()
+      expect(env.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBeUndefined()
+    })
+
+    test('publishes a context window for every model it offers as a default', () => {
+      for (const model of Object.values(openrouter.defaultModels)) {
+        // Ids carry the author/ namespace, so the built-in table alone cannot
+        // resolve them; the preset must carry the window itself.
+        expect(model).toContain('/')
+        expect(openrouter.modelContextWindows?.[model], model).toBeGreaterThan(0)
+      }
+    })
+
+    test('stays ordered before the local endpoints so the catalog layout is stable', () => {
+      const ids = PROVIDER_PRESETS.map((preset) => preset.id)
+      expect(ids.indexOf('openrouter')).toBeGreaterThan(-1)
+      expect(ids.indexOf('openrouter')).toBeLessThan(ids.indexOf('magpie'))
+      expect(PROVIDER_PRESETS.at(-4)?.id).toBe('magpie')
+      expect(PROVIDER_PRESETS.at(-3)?.id).toBe('lmstudio')
+      expect(PROVIDER_PRESETS.at(-2)?.id).toBe('ollama')
+      expect(PROVIDER_PRESETS.at(-1)?.id).toBe('custom')
     })
   })
 

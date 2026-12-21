@@ -11,16 +11,20 @@ import { getGlobalConfig } from '../../utils/config.js'
 import { execFileNoThrowWithCwd } from '../../utils/execFileNoThrow.js'
 import { findGitRoot, gitExe } from '../../utils/git.js'
 import { ripGrep } from '../../utils/ripgrep.js'
+import { expandTilde } from '../../utils/permissions/pathValidation.js'
 import { getInitialSettings } from '../../utils/settings/settings.js'
+import { activeStorageRoot, resolveRelocatedAttachmentPath } from '../../utils/storageRelocations.js'
 import {
   canonicalizeFilesystemAccessPath,
   isWithinRegisteredFilesystemRoot,
 } from '../services/filesystemAccessRoots.js'
 import { canonicalizeExistingFilesystemPath } from '../services/filesystemPathSecurity.js'
+import { getDiscoverableWorkspaceRoots } from '../services/serverRuntimeMode.js'
 import {
   isSameOrInsidePathForPlatform,
   normalizeDriveRootPathForPlatform,
 } from '../services/windowsDrivePath.js'
+import { serveFileWithRange } from './previewFs.js'
 
 export type FilesystemEntry = {
   name: string
@@ -62,6 +66,7 @@ type SearchIgnoreContext = {
 
 const IMAGE_MIME_TYPES: Record<string, string> = {
   '.png': 'image/png',
+  '.apng': 'image/apng',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
   '.gif': 'image/gif',
@@ -70,6 +75,16 @@ const IMAGE_MIME_TYPES: Record<string, string> = {
   '.bmp': 'image/bmp',
   '.ico': 'image/x-icon',
   '.avif': 'image/avif',
+}
+
+const AUDIO_MIME_TYPES: Record<string, string> = {
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.m4a': 'audio/mp4',
+  '.ogg': 'audio/ogg',
+  '.flac': 'audio/flac',
+  '.aac': 'audio/aac',
+  '.opus': 'audio/ogg',
 }
 
 function isWithinRoot(targetPath: string, rootPath: string): boolean {
@@ -84,8 +99,9 @@ export function isAllowedFilesystemPath(targetPath: string): boolean {
   const resolvedPath = canonicalizeFilesystemAccessPath(targetPath)
   const homeDir = canonicalizeFilesystemAccessPath(os.homedir())
   const temporaryDir = canonicalizeFilesystemAccessPath('/tmp')
+  const storageRoot = canonicalizeFilesystemAccessPath(activeStorageRoot())
 
-  if (isWithinRoot(resolvedPath, homeDir) || isWithinRoot(resolvedPath, temporaryDir)) {
+  if (isWithinRoot(resolvedPath, homeDir) || isWithinRoot(resolvedPath, temporaryDir) || isWithinRoot(resolvedPath, storageRoot)) {
     return true
   }
 
@@ -101,25 +117,67 @@ export function isAllowedFilesystemPath(targetPath: string): boolean {
   return false
 }
 
-export async function handleFilesystemRoute(pathname: string, url: URL, signal?: AbortSignal): Promise<Response> {
+export async function handleFilesystemRoute(
+  pathname: string,
+  url: URL,
+  signal?: AbortSignal,
+  reqHeaders?: Headers,
+  req?: Request,
+): Promise<Response> {
   if (pathname === '/api/filesystem/browse') {
     return handleBrowse(url, signal)
   }
 
+  if (pathname === '/api/filesystem/mkdir' && req?.method === 'POST') {
+    return handleMkdir(req)
+  }
+
   if (pathname === '/api/filesystem/file') {
-    return handleServeFile(url)
+    return handleServeFile(url, reqHeaders)
   }
 
   return new Response(JSON.stringify({ error: 'Not found' }), { status: 404 })
 }
 
-async function handleServeFile(url: URL): Promise<Response> {
+async function handleMkdir(req: Request): Promise<Response> {
+  let body: unknown
+  try {
+    body = await req.json()
+  } catch {
+    return json({ error: 'Invalid JSON body' }, 400)
+  }
+  const rawPath = body && typeof body === 'object' && 'path' in body && typeof (body as { path?: unknown }).path === 'string'
+    ? (body as { path: string }).path.trim()
+    : ''
+  if (!rawPath || rawPath.includes('\0')) {
+    return json({ error: 'Missing or invalid path' }, 400)
+  }
+  const resolvedPath = path.resolve(normalizeDriveRootPathForPlatform(expandTilde(rawPath)))
+  if (!isAllowedFilesystemPath(resolvedPath)) {
+    return json({ error: 'Access denied: path outside allowed directory' }, 403)
+  }
+  try {
+    await fs.promises.mkdir(resolvedPath, { recursive: true })
+    const canonicalPath = await canonicalizeExistingFilesystemPath(resolvedPath)
+    if (!canonicalPath || !isAllowedFilesystemPath(canonicalPath)) {
+      return json({ error: 'Access denied: path outside allowed directory' }, 403)
+    }
+    return json({ path: canonicalPath, created: true })
+  } catch (err) {
+    return json({ error: `Cannot create directory: ${err instanceof Error ? err.message : String(err)}` }, 500)
+  }
+}
+
+async function handleServeFile(url: URL, reqHeaders?: Headers): Promise<Response> {
   const filePath = url.searchParams.get('path')
   if (!filePath) {
     return json({ error: 'Missing path parameter' }, 400)
   }
 
-  const resolvedPath = path.resolve(normalizeDriveRootPathForPlatform(filePath))
+  // A model writes `~/Pictures/chart.png` as readily as an absolute path; the
+  // other local file routes expand the alias, and the allow-list below is applied
+  // to the expanded path.
+  const resolvedPath = resolveRelocatedAttachmentPath(path.resolve(normalizeDriveRootPathForPlatform(expandTilde(filePath))))
   const canonicalPath = await canonicalizeExistingFilesystemPath(resolvedPath)
   if (!canonicalPath) {
     if (!isAllowedFilesystemPath(resolvedPath)) {
@@ -132,6 +190,14 @@ async function handleServeFile(url: URL): Promise<Response> {
   }
 
   const ext = path.extname(canonicalPath).toLowerCase()
+  if (AUDIO_MIME_TYPES[ext]) {
+    // Stream audio directly from disk with HTTP byte-range support so seeking
+    // and duration metadata work for large lossless files (.wav/.flac) too.
+    return serveFileWithRange(canonicalPath, reqHeaders, {
+      'Cache-Control': 'private, no-cache',
+    })
+  }
+
   const mimeType = IMAGE_MIME_TYPES[ext]
 
   if (!mimeType) {
@@ -154,7 +220,10 @@ async function handleServeFile(url: URL): Promise<Response> {
       headers: {
         'Content-Type': mimeType,
         'Content-Length': String(stat.size),
-        'Cache-Control': 'private, max-age=3600',
+        // Revalidate every time. An hour of caching by URL meant a picture the agent
+        // regenerated under the same name (a chart it keeps refining) showed the old
+        // one until the cache expired.
+        'Cache-Control': 'private, no-cache',
       },
     })
   } catch {
@@ -212,6 +281,7 @@ async function handleBrowse(url: URL, requestSignal?: AbortSignal): Promise<Resp
       return json({
         currentPath: canonicalPath,
         parentPath: path.dirname(canonicalPath),
+        roots: getDiscoverableWorkspaceRoots(),
         entries: results,
         query: searchQuery,
       })
@@ -240,6 +310,7 @@ async function handleBrowse(url: URL, requestSignal?: AbortSignal): Promise<Resp
     return json({
       currentPath: canonicalPath,
       parentPath: path.dirname(canonicalPath),
+      roots: getDiscoverableWorkspaceRoots(),
       entries: entries_list,
     })
   } catch (err) {

@@ -3,6 +3,7 @@ import { sessionsApi } from '../api/sessions'
 import { ApiError } from '../api/client'
 import { useSessionRuntimeStore } from './sessionRuntimeStore'
 import { useSessionStore } from './sessionStore'
+import { useUIStore } from './uiStore'
 import { SETTINGS_TAB_ID, MARKET_TAB_ID, CONNECTORS_TAB_ID, useTabStore } from './tabStore'
 
 vi.mock('../api/sessions', () => ({
@@ -43,12 +44,27 @@ describe('tabStore', () => {
   })
 
   beforeEach(() => {
-    useTabStore.setState({ tabs: [], activeTabId: null })
+    vi.restoreAllMocks()
+    useUIStore.setState({ toasts: [] })
+    useTabStore.setState({ tabs: [], activeTabId: null, closedSessionTabs: [] })
     useSessionStore.setState({ ...initialSessionState, sessions: [], historicalSessionIds: new Set() })
     localStorage.clear()
     useSessionRuntimeStore.setState({ selections: {} })
     vi.mocked(sessionsApi.list).mockReset().mockResolvedValue({ sessions: [] } as never)
     vi.mocked(sessionsApi.getSummary).mockReset().mockRejectedValue(new ApiError(404, 'Session not found'))
+  })
+
+  it.each([undefined, 'lean'] as const)('restores legacy tabs with server-owned profile %s before activation', async (agentProfile) => {
+    const session = { ...historicalSummary(), ...(agentProfile ? { agentProfile } : {}) }
+    // Old tab fixtures contain no profile; the server is authoritative after a restart.
+    localStorage.setItem('cc-haha-open-tabs', JSON.stringify({ openTabs: [{ sessionId: session.id, title: session.title }], activeTabId: session.id }))
+    vi.mocked(sessionsApi.getSummary).mockResolvedValue(session)
+    await useTabStore.getState().restoreTabs()
+    const restored = useSessionStore.getState().sessions.find(item => item.id === session.id)
+    expect(restored?.agentProfile ?? 'standard').toBe(agentProfile ?? 'standard')
+    expect(useTabStore.getState().activeTabId).toBe(session.id)
+    useTabStore.getState().saveTabs()
+    expect(JSON.parse(localStorage.getItem('cc-haha-open-tabs')!).openTabs[0]).not.toHaveProperty('agentProfile')
   })
 
   it.each([false, true])('preserves a confirmed model switch during tab restoration (historical=%s)', async (historical) => {
@@ -67,6 +83,58 @@ describe('tabStore', () => {
     await restore
     expect(useSessionRuntimeStore.getState().selections[summary.id]).toEqual(next)
     expect(useTabStore.getState().activeTabId).toBe(summary.id)
+  })
+
+  it('starts with no tabs when restoring on launch is turned off, and keeps the saved tabs for later', async () => {
+    const summary = historicalSummary('session-left-open')
+    const saved = JSON.stringify({ openTabs: [{ sessionId: summary.id, title: summary.title, type: 'session' }], activeTabId: summary.id })
+    localStorage.setItem('cc-haha-open-tabs', saved)
+    localStorage.setItem('cc-haha-tab-behavior', JSON.stringify({ version: 1, sessionTabLimit: null, restoreOnLaunch: false }))
+    vi.mocked(sessionsApi.list).mockResolvedValue({ sessions: [summary], total: 1 } as never)
+
+    await useTabStore.getState().restoreTabs()
+
+    expect(useTabStore.getState().tabs).toEqual([])
+    expect(useTabStore.getState().activeTabId).toBeNull()
+    expect(sessionsApi.list).not.toHaveBeenCalled()
+    expect(localStorage.getItem('cc-haha-open-tabs')).toBe(saved)
+
+    // Turning it back on brings those tabs back on the next launch.
+    localStorage.setItem('cc-haha-tab-behavior', JSON.stringify({ version: 1, sessionTabLimit: null, restoreOnLaunch: true }))
+    await useTabStore.getState().restoreTabs()
+    expect(useTabStore.getState().tabs.map((tab) => tab.sessionId)).toEqual([summary.id])
+  })
+
+  it('remembers closed chat tabs, newest last, without duplicates or page tabs', () => {
+    useTabStore.getState().openTab('session-a', 'A')
+    useTabStore.getState().openTab('session-b', 'B')
+    useTabStore.getState().openTab(SETTINGS_TAB_ID, 'Settings', 'settings')
+    const terminalId = useTabStore.getState().openTerminalTab('/tmp')
+
+    useTabStore.getState().closeTab('session-a')
+    useTabStore.getState().closeTab(SETTINGS_TAB_ID)
+    useTabStore.getState().closeTab(terminalId)
+    useTabStore.getState().closeTab('session-b')
+    useTabStore.getState().openTab('session-a', 'A')
+    useTabStore.getState().closeTab('session-a')
+
+    expect(useTabStore.getState().closedSessionTabs).toEqual([
+      { sessionId: 'session-b', title: 'B' },
+      { sessionId: 'session-a', title: 'A' },
+    ])
+    expect(useTabStore.getState().takeClosedSessionTab()).toEqual({ sessionId: 'session-a', title: 'A' })
+    expect(useTabStore.getState().closedSessionTabs).toEqual([{ sessionId: 'session-b', title: 'B' }])
+  })
+
+  it('keeps only the ten most recently closed chat tabs', () => {
+    for (let index = 0; index < 12; index++) {
+      useTabStore.getState().openTab(`session-${index}`, `S${index}`)
+      useTabStore.getState().closeTab(`session-${index}`)
+    }
+    const closed = useTabStore.getState().closedSessionTabs.map((tab) => tab.sessionId)
+    expect(closed).toHaveLength(10)
+    expect(closed[0]).toBe('session-2')
+    expect(closed[9]).toBe('session-11')
   })
 
   it('refreshes an existing tab title when opening the same session again', () => {
@@ -309,13 +377,11 @@ describe('tabStore', () => {
     expect(useTabStore.getState().activeTabId).toBe(MARKET_TAB_ID)
   })
 
-  it('restores historical session and trace tabs by id with metadata ready before activation', async () => {
+  it('restores historical session tabs by id with metadata ready before activation', async () => {
     const historical = historicalSummary()
-    const traceId = `__trace__${historical.id}`
     localStorage.setItem('cc-haha-open-tabs', JSON.stringify({
       openTabs: [
         { sessionId: historical.id, title: 'Saved old title', type: 'session' },
-        { sessionId: traceId, title: 'Saved trace title', type: 'trace', traceSessionId: historical.id },
       ],
       activeTabId: historical.id,
     }))
@@ -344,16 +410,93 @@ describe('tabStore', () => {
     })
     expect(useTabStore.getState().tabs).toEqual([
       { sessionId: historical.id, title: historical.title, type: 'session', status: 'idle' },
-      { sessionId: traceId, title: historical.title, type: 'trace', status: 'idle', traceSessionId: historical.id },
     ])
 
     useTabStore.getState().closeTab(historical.id)
     await useSessionStore.getState().fetchSessions()
     expect(sessionsApi.list).toHaveBeenLastCalledWith({ view: 'sidebar', perProjectLimit: 6 })
-    expect(useSessionStore.getState().sessions).toEqual([historical])
-    useTabStore.getState().closeTab(traceId)
-    await useSessionStore.getState().fetchSessions()
     expect(useSessionStore.getState().sessions).toEqual([])
+  })
+
+  it('hydrates a restored session inside the recent page but outside the sidebar preview', async () => {
+    const restored = historicalSummary('restored-eighth-session')
+    const recent = Array.from({ length: 7 }, (_, index) => ({
+      ...historicalSummary(`newer-session-${index}`),
+      modifiedAt: '2026-08-01T00:00:00.000Z',
+    }))
+    useSessionStore.setState({ sessions: recent.slice(0, 6) })
+    localStorage.setItem('cc-haha-open-tabs', JSON.stringify({
+      openTabs: [{ sessionId: restored.id, title: 'Saved title', type: 'session' }],
+      activeTabId: restored.id,
+    }))
+    vi.mocked(sessionsApi.list)
+      .mockResolvedValueOnce({ sessions: [...recent, restored], total: 8 })
+      .mockResolvedValue({ sessions: recent.slice(0, 6), total: 8 })
+    let metadataAtActivation: unknown
+    const unsubscribe = useTabStore.subscribe((state) => {
+      if (state.activeTabId === restored.id) {
+        metadataAtActivation = useSessionStore.getState().sessions.find((session) => session.id === restored.id)
+      }
+    })
+    try {
+      await useTabStore.getState().restoreTabs()
+    } finally {
+      unsubscribe()
+    }
+
+    expect(metadataAtActivation).toEqual(restored)
+    expect(sessionsApi.getSummary).not.toHaveBeenCalled()
+    expect(useSessionStore.getState().historicalSessionIds).toEqual(new Set([restored.id]))
+    expect(useSessionStore.getState().sessions).not.toContainEqual(recent[6])
+    await useSessionStore.getState().fetchSessions()
+    expect(useSessionStore.getState().sessions).toContainEqual(restored)
+    expect(useTabStore.getState().tabs[0]?.title).toBe(restored.title)
+    useTabStore.getState().closeTab(restored.id)
+    await useSessionStore.getState().fetchSessions()
+    expect(useSessionStore.getState().sessions).not.toContainEqual(restored)
+  })
+
+  it('restores un-migrated retired Trace tabs as the traced session chat tab', async () => {
+    // Second guard behind persistenceMigrations: a schema-5 payload that
+    // reaches restore unchanged must not resurrect the removed Trace page.
+    const historical = historicalSummary()
+    localStorage.setItem('cc-haha-open-tabs', JSON.stringify({
+      openTabs: [
+        { sessionId: '__traces__', title: 'Traces', type: 'traces' },
+        { sessionId: `__trace__${historical.id}`, title: 'Saved trace title', type: 'trace', traceSessionId: historical.id },
+        { sessionId: historical.id, title: 'Saved chat title', type: 'session' },
+      ],
+      activeTabId: `__trace__${historical.id}`,
+    }))
+    vi.mocked(sessionsApi.list).mockResolvedValue({ sessions: [], total: 0 })
+    vi.mocked(sessionsApi.getSummary).mockResolvedValue(historical)
+
+    await useTabStore.getState().restoreTabs()
+
+    expect(sessionsApi.getSummary).toHaveBeenCalledExactlyOnceWith(historical.id)
+    expect(useTabStore.getState().tabs).toEqual([
+      { sessionId: historical.id, title: historical.title, type: 'session', status: 'idle' },
+    ])
+    expect(useTabStore.getState().activeTabId).toBe(historical.id)
+
+    useTabStore.getState().saveTabs()
+    expect(JSON.parse(localStorage.getItem('cc-haha-open-tabs')!)).toEqual({
+      openTabs: [{ sessionId: historical.id, title: historical.title, type: 'session' }],
+      activeTabId: historical.id,
+    })
+  })
+
+  it('clears the saved tabs when only the retired Trace list was open', async () => {
+    localStorage.setItem('cc-haha-open-tabs', JSON.stringify({
+      openTabs: [{ sessionId: '__traces__', title: 'Traces', type: 'traces' }],
+      activeTabId: '__traces__',
+    }))
+
+    await useTabStore.getState().restoreTabs()
+
+    expect(useTabStore.getState().tabs).toEqual([])
+    expect(sessionsApi.list).not.toHaveBeenCalled()
+    expect(localStorage.getItem('cc-haha-open-tabs')).toBeNull()
   })
 
   it('drops only tabs whose individual historical summary returns 404', async () => {
@@ -388,6 +531,51 @@ describe('tabStore', () => {
 
     expect(localStorage.getItem('cc-haha-open-tabs')).toBe(persisted)
     expect(useSessionStore.getState().sessions).toEqual([])
+    expect(useUIStore.getState().toasts[0]).toMatchObject({ type: 'error', action: { onClick: expect.any(Function) } })
+    vi.mocked(sessionsApi.getSummary).mockResolvedValueOnce(historicalSummary('history-offline'))
+    useUIStore.getState().toasts[0]!.action!.onClick()
+    await vi.waitFor(() => expect(useTabStore.getState().activeTabId).toBe('history-offline'))
+  })
+
+  it('retains the snapshot when every saved session is unavailable', async () => {
+    const saved = JSON.stringify({ openTabs: [{ sessionId: 'missing-all', title: 'Saved' }], activeTabId: 'missing-all' })
+    localStorage.setItem('cc-haha-open-tabs', saved)
+    await useTabStore.getState().restoreTabs()
+    expect(useTabStore.getState().tabs).toEqual([])
+    expect(localStorage.getItem('cc-haha-open-tabs')).toBe(saved)
+    expect(useUIStore.getState().toasts[0]).toMatchObject({ type: 'error', action: { onClick: expect.any(Function) } })
+    vi.mocked(sessionsApi.getSummary).mockResolvedValueOnce(historicalSummary('missing-all'))
+    await useTabStore.getState().restoreTabs()
+    expect(useTabStore.getState().activeTabId).toBe('missing-all')
+  })
+
+  it.each(['{broken', '{"openTabs":null}', '{"openTabs":[null]}'])('reports malformed saved data without deleting it: %s', async (saved) => {
+    localStorage.setItem('cc-haha-open-tabs', saved)
+    await useTabStore.getState().restoreTabs()
+    expect(localStorage.getItem('cc-haha-open-tabs')).toBe(saved)
+    expect(useUIStore.getState().toasts[0]?.type).toBe('error')
+  })
+
+  it('keeps saved tabs and offers retry when the recent session list is offline', async () => {
+    const saved = JSON.stringify({ openTabs: [{ sessionId: 'list-offline', title: 'Saved' }], activeTabId: 'list-offline' })
+    localStorage.setItem('cc-haha-open-tabs', saved)
+    vi.mocked(sessionsApi.list).mockRejectedValueOnce(new ApiError(503, 'offline'))
+    await useTabStore.getState().restoreTabs()
+    expect(localStorage.getItem('cc-haha-open-tabs')).toBe(saved)
+    expect(useUIStore.getState().toasts[0]).toMatchObject({ type: 'error', action: { onClick: expect.any(Function) } })
+  })
+
+  it('reports storage write failures and offers to retry saving current tabs', async () => {
+    useTabStore.getState().openTab('save-before', 'Before')
+    const saved = localStorage.getItem('cc-haha-open-tabs')
+    const write = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('quota exceeded') })
+    useTabStore.getState().openTab('save-after', 'After')
+    expect(localStorage.getItem('cc-haha-open-tabs')).toBe(saved)
+    expect(useTabStore.getState().activeTabId).toBe('save-after')
+    expect(useUIStore.getState().toasts[0]?.type).toBe('error')
+    write.mockRestore()
+    useUIStore.getState().toasts[0]!.action!.onClick()
+    expect(JSON.parse(localStorage.getItem('cc-haha-open-tabs')!).activeTabId).toBe('save-after')
   })
 
   it('does not activate or hydrate restored history after a user opens a tab during its lookup', async () => {

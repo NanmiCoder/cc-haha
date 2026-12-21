@@ -55,6 +55,7 @@ import { type MCPProgress, MCPTool } from '../../tools/MCPTool/MCPTool.js'
 import { createMcpAuthTool } from '../../tools/McpAuthTool/McpAuthTool.js'
 import { ReadMcpResourceTool } from '../../tools/ReadMcpResourceTool/ReadMcpResourceTool.js'
 import { createAbortController } from '../../utils/abortController.js'
+import { isAgentProfileMcpEnabled, LEAN_MCP_UNAVAILABLE } from '../../utils/agentProfile.js'
 import { count } from '../../utils/array.js'
 import {
   checkAndRefreshOAuthTokenIfNeeded,
@@ -133,9 +134,27 @@ import {
   wrapFetchWithStepUpDetection,
 } from './auth.js'
 import { markClaudeAiMcpConnected } from './claudeai.js'
-import { getAllMcpConfigs, isMcpServerDisabled, isMcpServerDisabledForExecution } from './config.js'
+import {
+  killWindowsProcessTree,
+  type WindowsProcessTreeKillDeps,
+} from '../../utils/windowsProcessTree.js'
+import {
+  filterMcpToolsByDisabledConnectors,
+  getAllMcpConfigs,
+  getConnectorDisabledMcpToolNames,
+  isMcpServerDisabled,
+  isMcpServerDisabledForExecution,
+  isMcpToolDisabledByConnectors,
+} from './config.js'
 import { getCwd, runWithCwdOverride } from '../../utils/cwd.js'
 import { getMcpServerHeaders } from './headersHelper.js'
+import { resolveMcpHostProxy } from './hostProxy.js'
+import {
+  classifyMcpConnectionError,
+  McpConnectionError,
+  McpConnectionErrorContext,
+  setMcpConnectionError,
+} from './connectionErrors.js'
 import { SdkControlClientTransport } from './SdkControlTransport.js'
 import type {
   ConnectedMCPServer,
@@ -625,6 +644,55 @@ export function notifyMcpConnectionClosed(name: string, client: Client): void {
   onMcpConnectionClosed?.(name, client)
 }
 
+type StdioProcessTreeKillOverrides = WindowsProcessTreeKillDeps & {
+  platform?: NodeJS.Platform
+}
+let stdioProcessTreeKillOverrides: StdioProcessTreeKillOverrides = {}
+
+/** Test seam: platform and taskkill spawn used to stop a stdio server's tree. */
+export function __setStdioProcessTreeKillForTests(
+  overrides: StdioProcessTreeKillOverrides = {},
+): void {
+  stdioProcessTreeKillOverrides = overrides
+}
+
+function stopsStdioServersAsProcessTree(): boolean {
+  return (stdioProcessTreeKillOverrides.platform ?? process.platform) === 'win32'
+}
+
+// Same absolute failsafe as the per-pid signal escalation it replaces.
+const STDIO_SERVER_TREE_STOP_BUDGET_MS = 600
+
+/**
+ * Windows only. 'stopped': taskkill ended the tree. 'failed': taskkill could
+ * not run or reported an error, so the caller terminates the pid directly.
+ * 'pending': still running when the budget ran out; the caller does not signal
+ * the pid itself, since that could cut the tree out from under taskkill. The
+ * client.close() that follows still ends the wrapper after the SDK's own
+ * grace, by which time taskkill has normally finished.
+ */
+async function stopWindowsStdioServerTree(
+  name: string,
+  pid: number,
+): Promise<'stopped' | 'failed' | 'pending'> {
+  logMCPDebug(name, 'Stopping MCP server process tree with taskkill')
+  let budgetTimer: ReturnType<typeof setTimeout> | undefined
+  const outcome = await Promise.race([
+    killWindowsProcessTree(pid, {
+      env: stdioProcessTreeKillOverrides.env,
+      spawn: stdioProcessTreeKillOverrides.spawn,
+    }).then(stopped => (stopped ? 'stopped' : 'failed') as 'stopped' | 'failed'),
+    new Promise<'pending'>(resolve => {
+      budgetTimer = setTimeout(resolve, STDIO_SERVER_TREE_STOP_BUDGET_MS, 'pending')
+    }),
+  ])
+  clearTimeout(budgetTimer)
+  if (outcome !== 'stopped') {
+    logMCPDebug(name, `taskkill did not stop the MCP server process tree (${outcome})`)
+  }
+  return outcome
+}
+
 function clearServerFetchCaches(name: string, connectionKey: string): void {
   const key = `${connectionKey}-connected`
   fetchToolsForClient.cache.delete(key)
@@ -632,6 +700,57 @@ function clearServerFetchCaches(name: string, connectionKey: string): void {
   fetchCommandsForClient.cache.delete(key)
   if (feature('MCP_SKILLS')) {
     fetchMcpSkillsForClient!.cache.delete(name)
+  }
+}
+
+const SAFE_MCP_LOG_HEADERS = new Set([
+  'user-agent',
+  'accept',
+  'content-type',
+  'mcp-protocol-version',
+  'cache-control',
+  'connection',
+  'accept-encoding',
+  'accept-language',
+])
+
+/**
+ * Redact all custom/sensitive headers before writing MCP transport debug logs.
+ * Only known non-secret transport headers keep their values; every other header
+ * (Authorization, X-Api-Key, X-Intranet-Key, Cookie, custom tokens, etc.) is
+ * replaced with `[REDACTED]`.
+ */
+export function redactMcpHeadersForLogging(
+  headers: Record<string, string> | undefined,
+): Record<string, string> | undefined {
+  if (!headers) return undefined
+  return mapValues(headers, (value, key) =>
+    SAFE_MCP_LOG_HEADERS.has(key.toLowerCase()) ? value : '[REDACTED]',
+  )
+}
+
+/**
+ * Strip embedded credentials, hash fragments, and query parameter values from
+ * an MCP server URL before writing it to debug logs so query-string API keys
+ * never leak to disk.
+ */
+export function sanitizeMcpUrlForLogging(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl)
+    parsed.username = ''
+    parsed.password = ''
+    parsed.hash = ''
+    if (parsed.search) {
+      const redactedParams: string[] = []
+      for (const [key] of parsed.searchParams) {
+        redactedParams.push(`${encodeURIComponent(key)}=[REDACTED]`)
+      }
+      parsed.search = ''
+      return `${parsed.toString()}?${redactedParams.join('&')}`
+    }
+    return parsed.toString()
+  } catch {
+    return rawUrl.replace(/[?#].*$/, '?[REDACTED]')
   }
 }
 
@@ -656,6 +775,7 @@ export function getServerCacheKey(
  * @returns A wrapped client (either connected or failed)
  */
 const connectionProjects = new WeakMap<object, string>()
+const remoteConnectionErrorContexts = new WeakMap<Client, McpConnectionErrorContext>()
 
 export function getMcpClientCacheKey(client: MCPServerConnection): string {
   const cwd = client.type === 'connected' ? connectionProjects.get(client.client) : undefined
@@ -678,8 +798,20 @@ const connectToServerMemoized = memoize(
     },
   ): Promise<MCPServerConnection> => {
     const connectStartTime = Date.now()
+    const connectionErrorContext = new McpConnectionErrorContext()
     const attempt: ConnectionAttempt = { key: getServerCacheKey(name, serverRef) }
     connectionAttempts.set(attempt.key, attempt)
+    // The connected client's cleanup is registered only once the handshake and
+    // setup finish. A CLI that shuts down before then (a runtime stopped while
+    // it starts, or one the server no longer recognises) must still stop the
+    // server process it spawned, or that process outlives it. Before the spawn
+    // there is nothing to cancel yet: retiring the attempt makes the
+    // superseded-attempt check refuse to spawn it at all.
+    const unregisterStartupCancel = registerCleanup(async () => {
+      if (attempt.cleanup) return
+      if (attempt.cancel) return attempt.cancel()
+      if (connectionAttempts.get(attempt.key) === attempt) connectionAttempts.delete(attempt.key)
+    })
     let inProcessServer:
       | { connect(t: Transport): Promise<void>; close(): Promise<void> }
       | undefined
@@ -697,6 +829,11 @@ const connectToServerMemoized = memoize(
         // Get combined headers (static + dynamic)
         const combinedHeaders = await getMcpServerHeaders(name, serverRef)
 
+        // A host such as the desktop server has no proxy variables and passes
+        // its network setting instead; it applies to every request below.
+        const hostProxyOptions = await resolveMcpHostProxy(serverRef.url)
+        const proxyRoute = (hostProxyOptions ?? getProxyFetchOptions()).proxy ? 'proxy' : 'network'
+
         // Use the auth provider with SSEClientTransport
         const transportOptions: SSEClientTransportOptions = {
           authProvider,
@@ -704,7 +841,10 @@ const connectToServerMemoized = memoize(
           // Step-up detection wraps innermost so the 403 is seen before the
           // SDK's handler calls auth() → tokens().
           fetch: wrapFetchWithTimeout(
-            wrapFetchWithStepUpDetection(createFetchWithInit(), authProvider),
+            wrapFetchWithStepUpDetection(
+              connectionErrorContext.wrapFetch(createFetchWithInit(undefined, hostProxyOptions), proxyRoute),
+              authProvider,
+            ),
           ),
           requestInit: {
             headers: {
@@ -728,9 +868,9 @@ const connectToServerMemoized = memoize(
               authHeaders.Authorization = `Bearer ${tokens.access_token}`
             }
 
-            const proxyOptions = getProxyFetchOptions()
+            const proxyOptions = hostProxyOptions ?? getProxyFetchOptions()
             // eslint-disable-next-line eslint-plugin-n/no-unsupported-features/node-builtins
-            return fetch(url, {
+            return connectionErrorContext.wrapFetch(fetch, proxyOptions.proxy ? 'proxy' : 'network')(url, {
               ...init,
               ...proxyOptions,
               headers: {
@@ -750,7 +890,7 @@ const connectToServerMemoized = memoize(
         )
         logMCPDebug(name, `SSE transport initialized, awaiting connection`)
       } else if (serverRef.type === 'sse-ide') {
-        logMCPDebug(name, `Setting up SSE-IDE transport to ${serverRef.url}`)
+        logMCPDebug(name, `Setting up SSE-IDE transport to ${sanitizeMcpUrlForLogging(serverRef.url)}`)
         // IDE servers don't need authentication
         // TODO: Use the auth token provided in the lockfile
         const proxyOptions = getProxyFetchOptions()
@@ -809,7 +949,7 @@ const connectToServerMemoized = memoize(
       } else if (serverRef.type === 'ws') {
         logMCPDebug(
           name,
-          `Initializing WebSocket transport to ${serverRef.url}`,
+          `Initializing WebSocket transport to ${sanitizeMcpUrlForLogging(serverRef.url)}`,
         )
 
         const combinedHeaders = await getMcpServerHeaders(name, serverRef)
@@ -823,15 +963,13 @@ const connectToServerMemoized = memoize(
           ...combinedHeaders,
         }
 
-        // Redact sensitive headers before logging
-        const wsHeadersForLogging = mapValues(wsHeaders, (value, key) =>
-          key.toLowerCase() === 'authorization' ? '[REDACTED]' : value,
-        )
+        // Redact all non-allowlisted headers and URL query values before logging
+        const wsHeadersForLogging = redactMcpHeadersForLogging(wsHeaders)
 
         logMCPDebug(
           name,
           `WebSocket transport options: ${jsonStringify({
-            url: serverRef.url,
+            url: sanitizeMcpUrlForLogging(serverRef.url),
             headers: wsHeadersForLogging,
             hasSessionAuth: !!sessionIngressToken,
           })}`,
@@ -856,7 +994,7 @@ const connectToServerMemoized = memoize(
         }
         transport = new WebSocketTransport(wsClient)
       } else if (serverRef.type === 'http') {
-        logMCPDebug(name, `Initializing HTTP transport to ${serverRef.url}`)
+        logMCPDebug(name, `Initializing HTTP transport to ${sanitizeMcpUrlForLogging(serverRef.url)}`)
         logMCPDebug(
           name,
           `Node version: ${process.version}, Platform: ${process.platform}`,
@@ -885,8 +1023,12 @@ const connectToServerMemoized = memoize(
         // get the ingress token. See PR #24454 discussion.
         const hasOAuthTokens = !!(await authProvider.tokens())
 
-        // Use the auth provider with StreamableHTTPClientTransport
-        const proxyOptions = getProxyFetchOptions()
+        // Use the auth provider with StreamableHTTPClientTransport.
+        // A host such as the desktop server has no proxy variables and passes
+        // its network setting instead. The SDK leaves requestInit off its GET
+        // stream, so the host proxy also goes on the base fetch.
+        const hostProxyOptions = await resolveMcpHostProxy(serverRef.url)
+        const proxyOptions = hostProxyOptions ?? getProxyFetchOptions()
         logMCPDebug(
           name,
           `Proxy options: ${proxyOptions.dispatcher ? 'custom dispatcher' : 'default'}`,
@@ -898,7 +1040,10 @@ const connectToServerMemoized = memoize(
           // Step-up detection wraps innermost so the 403 is seen before the
           // SDK's handler calls auth() → tokens().
           fetch: wrapFetchWithTimeout(
-            wrapFetchWithStepUpDetection(createFetchWithInit(), authProvider),
+            wrapFetchWithStepUpDetection(
+              connectionErrorContext.wrapFetch(createFetchWithInit(undefined, hostProxyOptions), proxyOptions.proxy ? 'proxy' : 'network'),
+              authProvider,
+            ),
           ),
           requestInit: {
             ...proxyOptions,
@@ -913,19 +1058,15 @@ const connectToServerMemoized = memoize(
           },
         }
 
-        // Redact sensitive headers before logging
-        const headersForLogging = transportOptions.requestInit?.headers
-          ? mapValues(
-              transportOptions.requestInit.headers as Record<string, string>,
-              (value, key) =>
-                key.toLowerCase() === 'authorization' ? '[REDACTED]' : value,
-            )
-          : undefined
+        // Redact all non-allowlisted headers and URL query values before logging
+        const headersForLogging = redactMcpHeadersForLogging(
+          transportOptions.requestInit?.headers as Record<string, string> | undefined,
+        )
 
         logMCPDebug(
           name,
           `HTTP transport options: ${jsonStringify({
-            url: serverRef.url,
+            url: sanitizeMcpUrlForLogging(serverRef.url),
             headers: headersForLogging,
             hasAuthProvider: !!authProvider,
             timeoutMs: MCP_REQUEST_TIMEOUT_MS,
@@ -1021,10 +1162,21 @@ const connectToServerMemoized = memoize(
           ? [[serverRef.command, ...serverRef.args].join(' ')]
           : serverRef.args
         const stdioEnv = await getMcpStdioEnvironment(serverRef.env)
+        let stdioCwd: string | undefined
+        if (serverRef.cwd !== undefined) {
+          const trimmedCwd = serverRef.cwd.trim()
+          if (/[\r\n\u0000]/.test(trimmedCwd)) {
+            throw new Error(`Invalid cwd configured for MCP stdio server "${name}"`)
+          }
+          if (trimmedCwd) {
+            stdioCwd = trimmedCwd
+          }
+        }
         transport = new StdioClientTransport({
           command: finalCommand,
           args: finalArgs,
           env: stdioEnv,
+          ...(stdioCwd ? { cwd: stdioCwd } : {}),
           stderr: 'pipe', // prevents error output from the MCP server from printing to the UI
         })
       } else {
@@ -1071,6 +1223,9 @@ const connectToServerMemoized = memoize(
           },
         },
       )
+      if (serverRef.type === 'http' || serverRef.type === 'sse') {
+        remoteConnectionErrorContexts.set(client, connectionErrorContext)
+      }
 
       // Add debug logging for client events if available
       if (serverRef.type === 'http') {
@@ -1096,7 +1251,7 @@ const connectToServerMemoized = memoize(
 
       // For HTTP transport, try a basic connectivity test first
       if (serverRef.type === 'http') {
-        logMCPDebug(name, `Testing basic HTTP connectivity to ${serverRef.url}`)
+        logMCPDebug(name, `Testing basic HTTP connectivity to ${sanitizeMcpUrlForLogging(serverRef.url)}`)
         try {
           const testUrl = new URL(serverRef.url)
           logMCPDebug(
@@ -1123,13 +1278,24 @@ const connectToServerMemoized = memoize(
           ? { name, type: 'disabled', config: serverRef }
           : { name, type: 'failed', config: serverRef, error: 'MCP connection superseded' }
       }
-      attempt.cancel = async () => {
+      // Both a disable (clearServerCache) and a shutdown can cancel the same
+      // attempt; the process is stopped once.
+      let cancelling: Promise<void> | undefined
+      attempt.cancel = () => cancelling ??= (async () => {
         if (transport instanceof StdioClientTransport && transport.pid) {
-          try { process.kill(transport.pid, 'SIGTERM') } catch { /* already exited */ }
+          const pid = transport.pid
+          // Same as a connected server: on Windows a signal would end only the
+          // cmd.exe wrapper and orphan the server under it.
+          const treeStop = stopsStdioServersAsProcessTree()
+            ? await stopWindowsStdioServerTree(name, pid)
+            : null
+          if (treeStop === null || treeStop === 'failed') {
+            try { process.kill(pid, 'SIGTERM') } catch { /* already exited */ }
+          }
         }
         await client.close().catch(() => {})
         await inProcessServer?.close().catch(() => {})
-      }
+      })()
       const connectPromise = client.connect(transport)
       const timeoutPromise = new Promise<never>((_, reject) => {
         const timeoutId = setTimeout(() => {
@@ -1138,15 +1304,17 @@ const connectToServerMemoized = memoize(
             name,
             `Connection timeout triggered after ${elapsed}ms (limit: ${getConnectionTimeoutMs()}ms)`,
           )
-          if (inProcessServer) {
-            inProcessServer.close().catch(() => {})
-          }
-          transport.close().catch(() => {})
+          // Not transport.close() alone: on Windows that ends only the cmd.exe
+          // wrapper of a server still starting (a slow first `npx -y`), and the
+          // server under it would keep running with nobody left to stop it.
+          void attempt.cancel?.()
           reject(
-            new TelemetrySafeError_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS(
-              `MCP server "${name}" connection timed out after ${getConnectionTimeoutMs()}ms`,
-              'MCP connection timeout',
-            ),
+            serverRef.type === 'http' || serverRef.type === 'sse'
+              ? new McpConnectionError('timeout')
+              : new TelemetrySafeError_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS(
+                  `MCP server "${name}" connection timed out after ${getConnectionTimeoutMs()}ms`,
+                  'MCP connection timeout',
+                ),
           )
         }, getConnectionTimeoutMs())
 
@@ -1179,7 +1347,7 @@ const connectToServerMemoized = memoize(
           logMCPDebug(
             name,
             `SSE Connection failed after ${elapsed}ms: ${jsonStringify({
-              url: serverRef.url,
+              url: sanitizeMcpUrlForLogging(serverRef.url),
               error: error.message,
               errorType: error.constructor.name,
               stack: error.stack,
@@ -1229,10 +1397,8 @@ const connectToServerMemoized = memoize(
             connectionDurationMs: elapsed,
           })
         }
-        if (inProcessServer) {
-          inProcessServer.close().catch(() => {})
-        }
-        transport.close().catch(() => {})
+        // Stops the whole stdio server tree on Windows, then closes the client.
+        void attempt.cancel?.()
         if (stderrOutput) {
           logMCPError(name, `Server stderr: ${stderrOutput}`)
         }
@@ -1240,8 +1406,7 @@ const connectToServerMemoized = memoize(
       }
 
       if (isMcpServerDisabledForExecution(name) || connectionAttempts.get(attempt.key) !== attempt) {
-        await client.close().catch(() => {})
-        await inProcessServer?.close().catch(() => {})
+        await attempt.cancel?.()
         return isMcpServerDisabledForExecution(name)
           ? { name, type: 'disabled', config: serverRef }
           : { name, type: 'failed', config: serverRef, error: 'MCP connection superseded' }
@@ -1513,12 +1678,23 @@ const connectToServerMemoized = memoize(
         // For stdio transports, explicitly terminate the child process with proper signals
         // NOTE: StdioClientTransport.close() only sends an abort signal, but many MCP servers
         // (especially Docker containers) need explicit SIGINT/SIGTERM signals to trigger graceful shutdown
-        if (serverRef.type === 'stdio') {
+        // A config without `type` is stdio too (the transport above was built from it).
+        if (serverRef.type === 'stdio' || !serverRef.type) {
           try {
             const stdioTransport = transport as StdioClientTransport
             const childPid = stdioTransport.pid
 
-            if (childPid) {
+            // Windows has no signals: every process.kill() below is a
+            // TerminateProcess on childPid alone. For `cmd /c npx …` that is
+            // cmd.exe, and the node server under it would be orphaned. Stop
+            // the whole tree instead; only a taskkill that could not run
+            // falls back to the per-pid escalation.
+            const windowsTreeStop =
+              childPid && stopsStdioServersAsProcessTree()
+                ? await stopWindowsStdioServerTree(name, childPid)
+                : null
+
+            if (childPid && (windowsTreeStop === null || windowsTreeStop === 'failed')) {
               logMCPDebug(name, 'Sending SIGINT to MCP server process')
 
               // First try SIGINT (like Ctrl+C)
@@ -1721,12 +1897,20 @@ const connectToServerMemoized = memoize(
       if (inProcessServer) {
         inProcessServer.close().catch(() => {})
       }
-      return {
+      const failure: MCPServerConnection = {
         name,
         type: 'failed' as const,
         config: serverRef,
         error: errorMessage(error),
       }
+      if (serverRef.type === 'http' || serverRef.type === 'sse') {
+        const safeError = connectionErrorContext.classify(error)
+        failure.error = safeError.message
+        setMcpConnectionError(failure, safeError)
+      }
+      return failure
+    } finally {
+      unregisterStartupCancel()
     }
   },
   getServerCacheKey,
@@ -1737,6 +1921,10 @@ const connectToServerMemoized = memoize(
 export const connectToServer = Object.assign(
   async (...args: Parameters<typeof connectToServerMemoized>): Promise<MCPServerConnection> => {
     const [name, config] = args
+    // Startup loads no MCP config for lean; this also covers later SDK/desktop
+    // controls (mcp_set_servers, toggle, reconnect, plugin reload): nothing is
+    // spawned, contacted or cached for a profile without an MCP runtime.
+    if (!isAgentProfileMcpEnabled()) return { name, config, type: 'failed', error: LEAN_MCP_UNAVAILABLE }
     if (isMcpServerDisabledForExecution(name)) return { name, config, type: 'disabled' }
     const pending = connectToServerMemoized(...args)
     let result = await pending
@@ -1874,8 +2062,8 @@ export function mcpToolInputToAutoClassifierInput(
     : toolName
 }
 
-export const fetchToolsForClient = memoizeWithLRU(
-  async (client: MCPServerConnection): Promise<Tool[]> => {
+const fetchToolsForClientUncached =
+  async (client: MCPServerConnection, strict = false): Promise<Tool[]> => {
     if (client.type !== 'connected') return []
 
     try {
@@ -1883,6 +2071,8 @@ export const fetchToolsForClient = memoizeWithLRU(
         return []
       }
 
+      const errorContext = remoteConnectionErrorContexts.get(client.client)
+      errorContext?.reset()
       const result = (await client.client.request(
         { method: 'tools/list' },
         ListToolsResultSchema,
@@ -1972,6 +2162,16 @@ export const fetchToolsForClient = memoizeWithLRU(
               parentMessage,
               onProgress?: ToolCallProgress<MCPProgress>,
             ) {
+              if (
+                isMcpToolDisabledByConnectors({
+                  name: skipPrefix ? tool.name : fullyQualifiedName,
+                  mcpInfo: { serverName: client.name, toolName: tool.name },
+                })
+              ) {
+                throw new Error(
+                  `MCP tool "${tool.name}" on server "${client.name}" is disabled in connector settings`,
+                )
+              }
               const toolUseId = extractToolUseId(parentMessage)
               const meta = toolUseId
                 ? { 'claudecode/toolUseId': toolUseId }
@@ -2124,12 +2324,68 @@ export const fetchToolsForClient = memoizeWithLRU(
         .filter(isIncludedMcpTool)
     } catch (error) {
       logMCPError(client.name, `Failed to fetch tools: ${errorMessage(error)}`)
+      if (strict) {
+        throw remoteConnectionErrorContexts.get(client.client)?.classify(error) ?? classifyMcpConnectionError(error)
+      }
       return []
     }
-  },
+  }
+
+// Normal CLI discovery caches the raw tool list per connected client and
+// applies connector per-tool disablement fresh on each read so toggling a tool
+// takes effect immediately (both disabling and re-enabling) without needing to
+// reconnect the server. Explicit connector checks (`fetchToolsForClientStrict`)
+// stay unfiltered so UI discovery still displays disabled tools to re-enable.
+const fetchRawToolsForClientCached = memoizeWithLRU(
+  (client: MCPServerConnection) => fetchToolsForClientUncached(client),
   getMcpClientCacheKey,
   MCP_FETCH_CACHE_SIZE,
 )
+
+const filteredToolsPromiseCache = new WeakMap<
+  Promise<Tool[]>,
+  { disabledKey: string; promise: Promise<Tool[]> }
+>()
+
+export const fetchToolsForClient = Object.assign(
+  (client: MCPServerConnection): Promise<Tool[]> => {
+    const rawPromise = fetchRawToolsForClientCached(client)
+    const disabledList = getConnectorDisabledMcpToolNames()
+    if (disabledList.length === 0) {
+      return rawPromise
+    }
+    const disabledKey = disabledList.join('\0')
+    const cached = filteredToolsPromiseCache.get(rawPromise)
+    if (cached && cached.disabledKey === disabledKey) {
+      return cached.promise
+    }
+    const promise = rawPromise.then(tools =>
+      filterMcpToolsByDisabledConnectors(tools, {
+        disabledToolNames: disabledList,
+      }),
+    )
+    filteredToolsPromiseCache.set(rawPromise, { disabledKey, promise })
+    return promise
+  },
+  { cache: fetchRawToolsForClientCached.cache },
+)
+
+export function clearMcpToolsCacheForServer(serverName?: string): void {
+  if (!serverName) {
+    fetchRawToolsForClientCached.cache.clear()
+    return
+  }
+  const needle = jsonStringify(serverName)
+  for (const key of [...fetchRawToolsForClientCached.cache.keys()]) {
+    if (key.includes(needle)) {
+      fetchRawToolsForClientCached.cache.delete(key)
+    }
+  }
+}
+
+export function fetchToolsForClientStrict(client: MCPServerConnection): Promise<Tool[]> {
+  return fetchToolsForClientUncached(client, true)
+}
 
 export const fetchResourcesForClient = memoizeWithLRU(
   async (client: MCPServerConnection): Promise<ServerResource[]> => {
@@ -3583,6 +3839,12 @@ export async function setupSdkMcpClients(
 }> {
   const clients: MCPServerConnection[] = []
   const tools: Tool[] = []
+  if (!isAgentProfileMcpEnabled()) {
+    for (const [name, config] of Object.entries(sdkMcpConfigs)) {
+      clients.push({ type: 'failed', name, config: { ...config, scope: 'dynamic' }, error: LEAN_MCP_UNAVAILABLE })
+    }
+    return { clients, tools }
+  }
 
   // Connect to all servers in parallel
   const results = await Promise.allSettled(
