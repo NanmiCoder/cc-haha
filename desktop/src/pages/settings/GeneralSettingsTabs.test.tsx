@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { browserHost } from '@/lib/desktopHost/browserHost'
 import * as desktopNotifications from '@/lib/desktopNotifications'
 import { DEFAULT_IDLE_POWER_SETTINGS } from '@/lib/idlePower'
+import { useLivePreviewPipStore } from '@/stores/livePreviewPipStore'
 import { useOpenTargetStore } from '@/stores/openTargetStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { useUIStore } from '@/stores/uiStore'
@@ -21,6 +22,7 @@ describe('GeneralSettings five-category tabs, collapsible drawers, and search', 
       fetchAppMode: async () => {},
     })
     useOpenTargetStore.setState({ targets: [], ensureTargets: async () => {} })
+    useLivePreviewPipStore.setState({ enabled: false, preferencesLoaded: true, saving: false })
     useUIStore.setState({ pendingGeneralSettingsCategory: null })
     vi.spyOn(desktopNotifications, 'getDesktopNotificationPermission').mockResolvedValue('granted')
   })
@@ -31,6 +33,7 @@ describe('GeneralSettings five-category tabs, collapsible drawers, and search', 
     Reflect.deleteProperty(window, 'desktopHost')
     useSettingsStore.setState(useSettingsStore.getInitialState(), true)
     useOpenTargetStore.setState(useOpenTargetStore.getInitialState(), true)
+    useLivePreviewPipStore.setState(useLivePreviewPipStore.getInitialState(), true)
     useUIStore.setState(useUIStore.getInitialState(), true)
   })
 
@@ -138,6 +141,10 @@ describe('GeneralSettings five-category tabs, collapsible drawers, and search', 
     // Searching visible Multi-Agent prose ("记忆") hits Multi-Agent & Automation.
     fireEvent.change(search, { target: { value: '记忆' } })
     expect(screen.getByRole('heading', { level: 3, name: /多 Agent 与自动化/ })).toHaveTextContent('Agent 行为')
+
+    // Searching the floating PiP setting hits Desktop & Notifications.
+    fireEvent.change(search, { target: { value: '实时操控小窗' } })
+    expect(screen.getByRole('heading', { level: 3, name: /实时操控小窗/ })).toHaveTextContent('桌面与提醒')
 
     // Zero matches renders only the EmptyState without a duplicate search banner.
     fireEvent.change(search, { target: { value: '完全不存在的配置项xyz' } })

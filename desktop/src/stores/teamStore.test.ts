@@ -1,6 +1,11 @@
 import { ApiError } from '../api/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
+  WORKBENCH_STORE_MAX_BYTES,
+  WORKBENCH_TIMELINE_MAX_BYTES,
+  boundWorkbenchesBySession,
+  boundWorkbenchSnapshots,
+  estimateWorkbenchSnapshotBytes,
   memberSessionId,
   memberReplySettlement,
   mergeMemberTranscriptDelta,
@@ -436,6 +441,66 @@ describe('teamStore incremental transcript polling', () => {
     expect(
       useChatStore.getState().sessions[sessionId]?.messages.map(message => message.id),
     ).toEqual(['slow-message', 'next-message'])
+  })
+
+  it.each(['active stream', 'history mutation'])('replaces obsolete durable rows on reset during a %s', async (race) => {
+    vi.useFakeTimers()
+    const timestamp = '2026-01-01T00:00:00.000Z'
+    const cursor = { signature: 'old-signature', cursor: 'old-cursor', afterOrdinal: 1 }
+    const replacement = {
+      reset: true,
+      signature: 'new-signature', cursor: 'new-cursor', afterOrdinal: 0,
+      messages: [{ id: 'replacement', type: 'assistant', content: 'Replacement answer', timestamp }],
+    }
+    const reset = deferred<typeof replacement>()
+    getMemberTranscriptMock.mockResolvedValueOnce({
+      ...cursor,
+      messages: [
+        { id: 'obsolete', type: 'assistant', content: 'Obsolete answer', timestamp },
+        {
+          id: 'old-call', type: 'assistant', timestamp,
+          content: [{ type: 'tool_use', id: 'reused-tool', name: 'Read', input: {} }],
+        },
+      ],
+    })
+    useTeamStore.setState({ activeTeam: {
+      name: 'reset-team',
+      members: [{ agentId: 'reset-worker', role: 'worker', status: 'running', activity: 'active' }],
+    } })
+    const sessionId = memberSessionId('reset-worker')
+    const { refreshMemberSession } = useTeamStore.getState()
+    await refreshMemberSession(sessionId)
+    const oldToolId = useChatStore.getState().sessions[sessionId]!.messages.find(message => message.type === 'tool_use')!.id
+
+    if (race === 'active stream') {
+      useChatStore.getState().applyBoundedUpdate(({ sessions }) => ({
+        sessions: { ...sessions, [sessionId]: { ...sessions[sessionId]!, agentStreamRevision: 1 } },
+      }))
+      // A poll during the stream must not turn unchanged durable rows into live rows.
+      getMemberTranscriptMock.mockResolvedValueOnce({ ...cursor, messages: [] })
+      await refreshMemberSession(sessionId)
+    }
+    getMemberTranscriptMock.mockReturnValueOnce(reset.promise)
+    const refresh = refreshMemberSession(sessionId)
+    const pending = userMessage('pending-send', 'Follow-up', Date.parse(timestamp), true)
+    useChatStore.getState().applyBoundedUpdate(({ sessions }) => ({
+      sessions: { ...sessions, [sessionId]: {
+        ...sessions[sessionId]!,
+        messages: [...sessions[sessionId]!.messages, pending],
+        historyMutationEpoch: race === 'history mutation' ? 1 : 0,
+      } },
+    }))
+    useChatStore.getState().handleServerMessage(sessionId, {
+      type: 'content_start', blockType: 'tool_use', toolName: 'Read', toolUseId: 'reused-tool',
+    })
+    reset.resolve(replacement)
+    await refresh
+
+    expect(useChatStore.getState().sessions[sessionId]?.messages).toEqual([
+      expect.objectContaining({ id: 'replacement' }),
+      pending,
+      expect.objectContaining({ id: oldToolId, toolUseId: 'reused-tool', isPending: true }),
+    ])
   })
 
   it('does not let a deleted team transcript overwrite a same-name recreation', async () => {
@@ -1836,6 +1901,25 @@ describe('teamStore workbench timeline', () => {
     })
   })
 
+  it('refreshes stopped workers without adding a replay frame', async () => {
+    const frame = workbench('v1', 'in_progress')
+    const stoppedWorkerIds = ['worker@team-workbench']
+    getWorkbenchMock
+      .mockResolvedValueOnce(frame)
+      .mockResolvedValueOnce({ ...frame, stoppedWorkerIds })
+      .mockResolvedValueOnce(frame)
+
+    await useTeamStore.getState().fetchWorkbench('team-workbench')
+    await useTeamStore.getState().fetchWorkbench('team-workbench')
+    expect(useTeamStore.getState().workbenchesBySession['lead-session']?.snapshots)
+      .toMatchObject([{ version: 'v1', stoppedWorkerIds }])
+
+    await useTeamStore.getState().fetchWorkbench('team-workbench')
+    const snapshots = useTeamStore.getState().workbenchesBySession['lead-session']?.snapshots
+    expect(snapshots).toHaveLength(1)
+    expect(snapshots?.[0]?.stoppedWorkerIds).toBeUndefined()
+  })
+
   it('deduplicates unchanged snapshots and appends a durable disbanded tombstone', async () => {
     getWorkbenchMock
       .mockResolvedValueOnce(workbench('v1', 'completed'))
@@ -2806,5 +2890,276 @@ describe('teamStore execution provider snapshots', () => {
     expect(useTeamStore.getState().memberColors.size).toBe(0)
     expect(useTeamRuntimeControlStore.getState().byTeam[keyA]).toBeUndefined()
     expect(useTeamRuntimeControlStore.getState().byTeam[keyB]).toBeDefined()
+  })
+
+  it('bounds workbench snapshot history by byte budget while keeping timeline scrubbing and latest frame intact', async () => {
+    const heavyText = 'x'.repeat(250_000)
+    const makeHeavySnapshot = (index: number, sessionId = 'lead-heavy'): TeamWorkbenchSnapshot => ({
+      version: `heavy-v${index}`,
+      generatedAt: new Date(1700000000000 + index * 1000).toISOString(),
+      team: {
+        name: 'heavy-team',
+        incarnationId: `inc-${sessionId}`,
+        leadAgentId: 'lead@heavy-team',
+        leadSessionId: sessionId,
+        createdAt: String(1700000000000),
+        members: [{ agentId: 'lead@heavy-team', name: 'Lead', role: 'lead', status: 'running' }],
+      },
+      tasks: [{
+        id: '1',
+        subject: 'Heavy task',
+        description: `Task state ${index}`,
+        status: index === 29 ? 'completed' : 'in_progress',
+        blocks: [],
+        blockedBy: [],
+        taskListId: 'heavy-team',
+      }],
+      messages: [
+        {
+          id: 'shared-seed',
+          from: 'lead',
+          to: 'worker',
+          recipients: ['worker'],
+          kind: 'direct',
+          text: heavyText,
+          timestamp: '2026-01-01T00:00:00.000Z',
+        },
+        {
+          id: `msg-${index}`,
+          from: 'worker',
+          to: 'lead',
+          recipients: ['lead'],
+          kind: 'direct',
+          text: heavyText,
+          timestamp: new Date(1700000000000 + index * 1000).toISOString(),
+        },
+      ],
+    })
+
+    const rawSnapshots = Array.from({ length: 30 }, (_, index) => makeHeavySnapshot(index))
+    // Direct helper check with explicit budget
+    const tightlyBounded = boundWorkbenchSnapshots(rawSnapshots, 200, 3 * 1024 * 1024)
+    expect(tightlyBounded.length).toBeGreaterThanOrEqual(2)
+    expect(tightlyBounded.length).toBeLessThan(rawSnapshots.length)
+    expect(tightlyBounded.at(-1)?.version).toBe('heavy-v29')
+    const retainedBytes = tightlyBounded.reduce((sum, snap) => sum + estimateWorkbenchSnapshotBytes(snap), 0)
+    expect(retainedBytes).toBeLessThanOrEqual(3 * 1024 * 1024)
+
+    // Store fetchTeamForSession check: bounds timeline bytes AND shares immutable message references across frames.
+    getWorkbenchForSessionMock.mockResolvedValueOnce({
+      sessionId: 'lead-heavy',
+      teamName: 'heavy-team',
+      incarnationId: 'inc-lead-heavy',
+      source: 'archive',
+      snapshots: rawSnapshots,
+    })
+    await useTeamStore.getState().fetchTeamForSession('lead-heavy')
+
+    const timeline = useTeamStore.getState().workbenchesBySession['lead-heavy']
+    expect(timeline).toBeDefined()
+    expect(timeline!.snapshots.length).toBeLessThan(rawSnapshots.length)
+    expect(timeline!.snapshots.length).toBeGreaterThanOrEqual(2)
+    expect(timeline!.snapshots.at(-1)?.version).toBe('heavy-v29')
+    const timelineBytes = timeline!.snapshots.reduce((sum, snap) => sum + estimateWorkbenchSnapshotBytes(snap), 0)
+    expect(timelineBytes).toBeLessThanOrEqual(WORKBENCH_TIMELINE_MAX_BYTES)
+    // Identical seed message objects are shared by reference across retained timeline frames.
+    expect(timeline!.snapshots[0]!.messages[0]).toBe(timeline!.snapshots.at(-1)!.messages[0])
+    // Timeline scrubbing works across the bounded window.
+    useTeamStore.getState().setWorkbenchHistoryIndex('lead-heavy', 0)
+    expect(useTeamStore.getState().workbenchHistoryIndexBySession['lead-heavy']).toBe(0)
+  })
+
+  it('shares message references during live fetchWorkbench updates and trims inactive sessions under store byte budget', async () => {
+    const chunk = 'y'.repeat(400_000)
+    const makeSessionSnapshot = (sessionId: string, index: number): TeamWorkbenchSnapshot => ({
+      version: `${sessionId}-v${index}`,
+      generatedAt: new Date(1700001000000 + index * 1000).toISOString(),
+      team: {
+        name: `team-${sessionId}`,
+        incarnationId: `inc-${sessionId}`,
+        leadAgentId: `lead@team-${sessionId}`,
+        leadSessionId: sessionId,
+        createdAt: String(1700001000000),
+        members: [{ agentId: `lead@team-${sessionId}`, name: 'Lead', role: 'lead', status: 'running' }],
+      },
+      tasks: [{
+        id: '1',
+        subject: 'Live task',
+        description: 'Stable description',
+        status: 'in_progress',
+        blocks: [],
+        blockedBy: [],
+        taskListId: `team-${sessionId}`,
+      }],
+      messages: [
+        {
+          id: `${sessionId}-shared`,
+          from: 'lead',
+          to: 'worker',
+          recipients: ['worker'],
+          kind: 'direct',
+          text: chunk,
+          timestamp: '2026-01-01T00:00:00.000Z',
+        },
+        {
+          id: `${sessionId}-step-${index}`,
+          from: 'worker',
+          to: 'lead',
+          recipients: ['lead'],
+          kind: 'direct',
+          text: chunk,
+          timestamp: new Date(1700001000000 + index * 1000).toISOString(),
+        },
+      ],
+    })
+
+    // Stream two live snapshots to verify reference sharing on identical messages & tasks.
+    getWorkbenchMock
+      .mockResolvedValueOnce(makeSessionSnapshot('live-ref', 0))
+      .mockResolvedValueOnce(makeSessionSnapshot('live-ref', 1))
+    await useTeamStore.getState().fetchWorkbench('team-live-ref')
+    await useTeamStore.getState().fetchWorkbench('team-live-ref')
+    const liveSnaps = useTeamStore.getState().workbenchesBySession['live-ref']?.snapshots ?? []
+    expect(liveSnaps).toHaveLength(2)
+    expect(liveSnaps[0]!.messages[0]).toBe(liveSnaps[1]!.messages[0])
+    expect(liveSnaps[0]!.tasks[0]).toBe(liveSnaps[1]!.tasks[0])
+
+    // Load multiple heavy sessions exceeding WORKBENCH_STORE_MAX_BYTES total:
+    // inactive sessions must trim down to [latest] while the newest active session retains history.
+    for (const sessionId of ['sess-1', 'sess-2', 'sess-3', 'sess-4', 'sess-5']) {
+      getWorkbenchForSessionMock.mockResolvedValueOnce({
+        sessionId,
+        teamName: `team-${sessionId}`,
+        incarnationId: `inc-${sessionId}`,
+        source: 'archive',
+        snapshots: Array.from({ length: 4 }, (_, idx) => makeSessionSnapshot(sessionId, idx)),
+      })
+      await useTeamStore.getState().fetchTeamForSession(sessionId)
+    }
+
+    const workbenches = useTeamStore.getState().workbenchesBySession
+    const totalStoreBytes = Object.values(workbenches).reduce((sum, timeline) => (
+      sum + (timeline?.snapshots.reduce((inner, snap) => inner + estimateWorkbenchSnapshotBytes(snap), 0) ?? 0)
+    ), 0)
+    expect(totalStoreBytes).toBeLessThanOrEqual(WORKBENCH_STORE_MAX_BYTES)
+    // Latest active session retains multi-frame history; older inactive sessions keep their latest snapshot.
+    expect(workbenches['sess-5']?.snapshots.length).toBeGreaterThanOrEqual(2)
+    expect(workbenches['sess-1']?.snapshots).toHaveLength(1)
+    expect(workbenches['sess-1']?.snapshots[0]?.version).toBe('sess-1-v3')
+
+    // Cover priority-session trimming when other sessions alone nearly fill maxTotalBytes,
+    // plus task/message diff branches (metadata, recipients/blocks changes, numeric/boolean fields).
+    const snapA: TeamWorkbenchSnapshot = {
+      ...makeSessionSnapshot('prio', 0),
+      tasks: [{
+        id: '1',
+        subject: 'Task A',
+        description: 'Desc',
+        status: 'in_progress',
+        blocks: ['2'],
+        blockedBy: [],
+        metadata: { retries: 1, done: false },
+        taskListId: 'team-prio',
+      }],
+    }
+    const snapB: TeamWorkbenchSnapshot = {
+      ...makeSessionSnapshot('prio', 1),
+      tasks: [{
+        id: '1',
+        subject: 'Task A',
+        description: 'Desc',
+        status: 'in_progress',
+        blocks: ['3'],
+        blockedBy: [],
+        metadata: { retries: 1, done: false },
+        taskListId: 'team-prio',
+      }],
+    }
+    const snapC: TeamWorkbenchSnapshot = {
+      ...makeSessionSnapshot('prio', 2),
+      tasks: [{
+        id: '1',
+        subject: 'Task A',
+        description: 'Desc',
+        status: 'in_progress',
+        blocks: ['3'],
+        blockedBy: [],
+        metadata: { retries: 1, done: false },
+        taskListId: 'team-prio',
+      }],
+      messages: [
+        {
+          ...makeSessionSnapshot('prio', 0).messages[0]!,
+          recipients: ['worker', 'reviewer'],
+        },
+      ],
+    }
+    getWorkbenchMock
+      .mockResolvedValueOnce(snapA)
+      .mockResolvedValueOnce(snapB)
+      .mockResolvedValueOnce(snapC)
+    await useTeamStore.getState().fetchWorkbench('team-prio')
+    await useTeamStore.getState().fetchWorkbench('team-prio')
+    await useTeamStore.getState().fetchWorkbench('team-prio')
+    const prioTimeline = useTeamStore.getState().workbenchesBySession['prio']!
+    expect(prioTimeline.snapshots).toHaveLength(3)
+    expect(prioTimeline.snapshots[0]!.tasks[0]).not.toBe(prioTimeline.snapshots[1]!.tasks[0])
+    expect(prioTimeline.snapshots[1]!.tasks[0]).toBe(prioTimeline.snapshots[2]!.tasks[0])
+
+    const singleBytes = estimateWorkbenchSnapshotBytes(snapA)
+    const tightlyCapped = boundWorkbenchesBySession(
+      {
+        other: { teamName: 'team-other', loading: false, error: null, snapshots: [snapA, snapB] },
+        prio: prioTimeline,
+        empty: undefined,
+      },
+      'prio',
+      Math.floor(singleBytes * 2.2),
+    )
+    expect(tightlyCapped.other?.snapshots).toHaveLength(1)
+    expect(tightlyCapped.prio?.snapshots.length).toBeLessThan(3)
+    expect(tightlyCapped.prio?.snapshots.at(-1)?.version).toBe('prio-v2')
+  })
+
+  it('coalesces concurrent fetchWorkbench bursts into one active plus one dirty trailing refresh (#2235)', async () => {
+    useTeamStore.getState().clearTeam()
+    getWorkbenchMock.mockReset()
+    const first = deferred<TeamWorkbenchSnapshot>()
+    const second = deferred<TeamWorkbenchSnapshot>()
+    getWorkbenchMock
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise)
+
+    const p1 = useTeamStore.getState().fetchWorkbench('team-burst')
+    const p2 = useTeamStore.getState().fetchWorkbench('team-burst')
+    const p3 = useTeamStore.getState().fetchWorkbench('team-burst')
+    const p4 = useTeamStore.getState().fetchWorkbench('team-burst')
+    expect(getWorkbenchMock).toHaveBeenCalledTimes(1)
+
+    first.resolve(workbench('burst-v1', 'in_progress'))
+    await vi.waitFor(() => expect(getWorkbenchMock).toHaveBeenCalledTimes(2))
+
+    second.resolve(workbench('burst-v2', 'completed'))
+    await Promise.all([p1, p2, p3, p4])
+    expect(getWorkbenchMock).toHaveBeenCalledTimes(2)
+    expect(
+      useTeamStore.getState().workbenchesBySession['lead-session']?.snapshots.map((entry) => entry.version),
+    ).toEqual(['burst-v1', 'burst-v2'])
+  })
+
+  it('cancels a queued trailing workbench refresh when the team is deleted mid-flight (#2235)', async () => {
+    useTeamStore.getState().clearTeam()
+    getWorkbenchMock.mockReset()
+    const first = deferred<TeamWorkbenchSnapshot>()
+    getWorkbenchMock.mockReturnValueOnce(first.promise)
+
+    const p1 = useTeamStore.getState().fetchWorkbench('team-delete-mid')
+    const p2 = useTeamStore.getState().fetchWorkbench('team-delete-mid')
+    expect(getWorkbenchMock).toHaveBeenCalledTimes(1)
+
+    useTeamStore.getState().handleTeamDeleted('team-delete-mid', 'lead-session')
+    first.resolve(workbench('deleted-v1', 'completed'))
+    await Promise.all([p1, p2])
+    expect(getWorkbenchMock).toHaveBeenCalledTimes(1)
   })
 })

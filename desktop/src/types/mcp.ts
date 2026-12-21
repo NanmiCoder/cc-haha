@@ -82,7 +82,7 @@ export type McpProjectSharingResult = {
 
 export type McpSessionSync = {
   applied: boolean
-  reason?: 'not_running' | 'different_project' | 'failed' | 'no_session' | 'lean_profile'
+  reason?: 'not_running' | 'different_project' | 'failed' | 'no_session' | 'lean_profile' | 'unsupported_runtime'
   error?: string
 }
 

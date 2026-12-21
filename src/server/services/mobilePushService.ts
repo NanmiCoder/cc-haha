@@ -82,8 +82,11 @@ function hasSuccessfulCompletion(activity: MobileActivity) {
     activity.terminalOutcome === 'completed' && typeof activity.completedAt === 'number' &&
     Number.isFinite(activity.completedAt) && activity.completedAt > 0
 }
+function decisionKey(activity: MobileActivity) {
+  return activity.requestId ?? activity.browserTakeover?.takeoverId ?? activity.decision ?? ''
+}
 export function pushEvent(previous: MobileActivity | undefined, current: MobileActivity): 'decision' | 'completed' | 'error' | undefined {
-  if (current.activityState === 'waiting' && (!previous || previous.activityState !== 'waiting' || previous.requestId !== current.requestId)) return 'decision'
+  if (current.activityState === 'waiting' && (!previous || previous.activityState !== 'waiting' || decisionKey(previous) !== decisionKey(current))) return 'decision'
   if (current.activityState === 'running' && current.stalled && !previous?.stalled) return 'error'
   if (current.activityState === 'failed' && previous && previous.activityState !== 'failed') return 'error'
   if (previous && hasSuccessfulCompletion(current) &&
@@ -114,7 +117,7 @@ export class MobilePushService {
   constructor(private deps: { transport: PushTransport; pull?: (token: string, ack: string | undefined, signal: AbortSignal) => Promise<PulledNotification[]>; activities(): MobileActivity[] | Promise<MobileActivity[]>; summary(id: string): Promise<{ title?: string } | null>; directory?: string; now?: () => number; addressChangeCooldownMs?: number }) {
     this.file = path.join(deps.directory ?? path.join(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'cc-haha'), 'mobile-push.json')
   }
-  private signature(activity: MobileActivity) { return `${activity.activityState}:${activity.requestId ?? ''}:${Boolean(activity.stalled)}:${activity.terminalOutcome ?? ''}:${activity.completedAt ?? ''}` }
+  private signature(activity: MobileActivity) { return `${activity.activityState}:${activity.requestId ?? ''}:${activity.decision ?? ''}:${activity.browserTakeover?.takeoverId ?? ''}:${Boolean(activity.stalled)}:${activity.terminalOutcome ?? ''}:${activity.completedAt ?? ''}` }
   private now() { return this.deps.now?.() ?? Date.now() }
   /**
    * `platforms`: this computer signs APNs / FCM itself. `providers`: relays that need
@@ -380,7 +383,7 @@ export class MobilePushService {
           if (latest ? this.signature(latest) !== signature : activity.activityState !== 'idle' || hasSuccessfulCompletion(activity)) { this.retries.delete(retryKey); continue }
           if (!this.active(registration) || !this.stored!.registrations.includes(registration)) continue
           const title = summary?.title?.slice(0, 100) || 'cc-haha 会话'
-          const data = { hostId: registration.hostId, sessionId: activity.id, ...(activity.requestId ? { requestId: activity.requestId } : {}), eventType: event ?? activity.activityState }
+          const data = { hostId: registration.hostId, sessionId: activity.id, ...(activity.requestId ? { requestId: activity.requestId } : {}), ...(activity.decision ? { decision: activity.decision } : {}), ...(activity.browserTakeover ? { takeoverId: activity.browserTakeover.takeoverId } : {}), eventType: event ?? activity.activityState }
           const tool = activity.activityState === 'waiting' && activity.requestId && activity.toolName && registration.preferences.decisions && !inQuietHours(registration, this.now()) && !(typeof activity.autoAnswerDeadline === 'number' && activity.autoAnswerDeadline <= this.now()) && !['AskUserQuestion', 'ExitPlanMode', 'ComputerUse'].includes(activity.toolName)
           // 隐私开关也管锁屏上的普通通知：只有 Bash 的 preview 是命令原文，其他工具的 preview 本来就是通用占位。
           const hideCommand = registration.delivery?.showCommand === false && activity.toolName === 'Bash'

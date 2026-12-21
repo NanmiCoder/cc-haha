@@ -32,8 +32,10 @@
  * - Error collection and reporting
  */
 
+import { lstatSync, realpathSync } from 'fs'
 import {
   copyFile,
+  lstat,
   readdir,
   readFile,
   readlink,
@@ -979,101 +981,16 @@ export async function cachePlugin(
     throw error
   }
 
-  const manifestPath = join(tempPath, '.claude-plugin', 'plugin.json')
-  const legacyManifestPath = join(tempPath, 'plugin.json')
+  const resolvedManifest = await resolvePluginManifestPath(tempPath)
   let manifest: PluginManifest
 
-  if (await pathExists(manifestPath)) {
-    try {
-      const content = await readFile(manifestPath, { encoding: 'utf-8' })
-      const parsed = jsonParse(content)
-      const result = PluginManifestSchema().safeParse(parsed)
-
-      if (result.success) {
-        manifest = result.data
-      } else {
-        // Manifest exists but is invalid - throw error
-        const errors = result.error.issues
-          .map(err => `${err.path.join('.')}: ${err.message}`)
-          .join(', ')
-
-        logForDebugging(`Invalid manifest at ${manifestPath}: ${errors}`, {
-          level: 'error',
-        })
-
-        throw new Error(
-          `Plugin has an invalid manifest file at ${manifestPath}. Validation errors: ${errors}`,
-        )
-      }
-    } catch (error) {
-      // Check if this is a validation error we just threw
-      if (
-        error instanceof Error &&
-        error.message.includes('invalid manifest file')
-      ) {
-        throw error
-      }
-
-      // JSON parse error
-      const errorMsg = errorMessage(error)
-      logForDebugging(
-        `Failed to parse manifest at ${manifestPath}: ${errorMsg}`,
-        {
-          level: 'error',
-        },
-      )
-
-      throw new Error(
-        `Plugin has a corrupt manifest file at ${manifestPath}. JSON parse error: ${errorMsg}`,
-      )
-    }
-  } else if (await pathExists(legacyManifestPath)) {
-    try {
-      const content = await readFile(legacyManifestPath, {
-        encoding: 'utf-8',
-      })
-      const parsed = jsonParse(content)
-      const result = PluginManifestSchema().safeParse(parsed)
-
-      if (result.success) {
-        manifest = result.data
-      } else {
-        // Manifest exists but is invalid - throw error
-        const errors = result.error.issues
-          .map(err => `${err.path.join('.')}: ${err.message}`)
-          .join(', ')
-
-        logForDebugging(
-          `Invalid legacy manifest at ${legacyManifestPath}: ${errors}`,
-          { level: 'error' },
-        )
-
-        throw new Error(
-          `Plugin has an invalid manifest file at ${legacyManifestPath}. Validation errors: ${errors}`,
-        )
-      }
-    } catch (error) {
-      // Check if this is a validation error we just threw
-      if (
-        error instanceof Error &&
-        error.message.includes('invalid manifest file')
-      ) {
-        throw error
-      }
-
-      // JSON parse error
-      const errorMsg = errorMessage(error)
-      logForDebugging(
-        `Failed to parse legacy manifest at ${legacyManifestPath}: ${errorMsg}`,
-        {
-          level: 'error',
-        },
-      )
-
-      throw new Error(
-        `Plugin has a corrupt manifest file at ${legacyManifestPath}. JSON parse error: ${errorMsg}`,
-      )
-    }
+  if (resolvedManifest) {
+    manifest = await loadPluginManifest(
+      resolvedManifest.manifestPath,
+      tempName,
+      typeof source === 'string' ? source : source.source,
+      resolvedManifest.format,
+    )
   } else {
     manifest = options?.manifest || {
       name: tempName,
@@ -1147,10 +1064,324 @@ export async function cachePlugin(
  * @returns A valid PluginManifest object (either loaded or default)
  * @throws Error if manifest exists but is invalid (corrupt JSON or schema validation failure)
  */
+export type PluginManifestFormat = 'claude' | 'agent-plugins' | 'codex' | 'cursor'
+
+const PORTABLE_MANIFEST_CANDIDATES: ReadonlyArray<{
+  rel: string
+  format: PluginManifestFormat
+}> = [
+  { rel: join('.claude-plugin', 'plugin.json'), format: 'claude' },
+  { rel: 'plugin.json', format: 'agent-plugins' },
+  { rel: join('.codex-plugin', 'plugin.json'), format: 'codex' },
+  { rel: join('.cursor-plugin', 'plugin.json'), format: 'cursor' },
+]
+
+function inferManifestFormatFromPath(manifestPath: string): PluginManifestFormat {
+  const normalized = manifestPath.replace(/\\/g, '/')
+  if (normalized.endsWith('/.claude-plugin/plugin.json')) return 'claude'
+  if (normalized.endsWith('/.codex-plugin/plugin.json')) return 'codex'
+  if (normalized.endsWith('/.cursor-plugin/plugin.json')) return 'cursor'
+  return 'agent-plugins'
+}
+
+async function assertFileWithinPluginRoot(
+  pluginPath: string,
+  relPath: string,
+  label: string,
+): Promise<string | null> {
+  const candidate = validatePathWithinBase(pluginPath, relPath)
+  let entryStat
+  try {
+    entryStat = await lstat(candidate)
+  } catch (error) {
+    if (isENOENT(error)) return null
+    throw error
+  }
+
+  const realRoot = await realpath(pluginPath)
+  let realCandidate: string
+  try {
+    realCandidate = await realpath(candidate)
+  } catch (error) {
+    if (entryStat.isSymbolicLink()) {
+      throw new Error(
+        `Security error: ${label} "${relPath}" is a broken or unsafe symlink outside plugin directory`,
+      )
+    }
+    throw error
+  }
+
+  const relFromRoot = relative(realRoot, realCandidate)
+  if (
+    !relFromRoot ||
+    relFromRoot === '.' ||
+    relFromRoot.startsWith('..') ||
+    !realCandidate.startsWith(realRoot + sep)
+  ) {
+    throw new Error(
+      `Security error: ${label} "${relPath}" escapes plugin directory via symlink`,
+    )
+  }
+
+  return candidate
+}
+
+function assertFileWithinPluginRootSync(
+  pluginPath: string,
+  relPath: string,
+  label: string,
+): string | null {
+  const candidate = validatePathWithinBase(pluginPath, relPath)
+  let entryStat
+  try {
+    entryStat = lstatSync(candidate)
+  } catch (error) {
+    if (isENOENT(error)) return null
+    throw error
+  }
+
+  const realRoot = realpathSync(pluginPath)
+  let realCandidate: string
+  try {
+    realCandidate = realpathSync(candidate)
+  } catch (error) {
+    if (entryStat.isSymbolicLink()) {
+      throw new Error(
+        `Security error: ${label} "${relPath}" is a broken or unsafe symlink outside plugin directory`,
+      )
+    }
+    throw error
+  }
+
+  const relFromRoot = relative(realRoot, realCandidate)
+  if (
+    !relFromRoot ||
+    relFromRoot === '.' ||
+    relFromRoot.startsWith('..') ||
+    !realCandidate.startsWith(realRoot + sep)
+  ) {
+    throw new Error(
+      `Security error: ${label} "${relPath}" escapes plugin directory via symlink`,
+    )
+  }
+
+  return candidate
+}
+
+/**
+ * Synchronous variant of `resolvePluginManifestPath` with identical priority
+ * order and lexical + realpath symlink containment enforcement.
+ */
+export function resolvePluginManifestPathSync(
+  pluginPath: string,
+): { manifestPath: string; format: PluginManifestFormat } | null {
+  for (const candidate of PORTABLE_MANIFEST_CANDIDATES) {
+    const safePath = assertFileWithinPluginRootSync(
+      pluginPath,
+      candidate.rel,
+      'plugin manifest',
+    )
+    if (safePath) {
+      return { manifestPath: safePath, format: candidate.format }
+    }
+  }
+  return null
+}
+
+/**
+ * Resolve a plugin's manifest path in priority order:
+ * 1. `.claude-plugin/plugin.json` (canonical Claude Code format)
+ * 2. `plugin.json` (portable agent-plugins.org v1 root format)
+ * 3. `.codex-plugin/plugin.json` (OpenAI Codex format)
+ * 4. `.cursor-plugin/plugin.json` (Cursor format)
+ *
+ * Enforces strict lexical + symlink realpath containment within `pluginPath`.
+ */
+export async function resolvePluginManifestPath(
+  pluginPath: string,
+): Promise<{ manifestPath: string; format: PluginManifestFormat } | null> {
+  for (const candidate of PORTABLE_MANIFEST_CANDIDATES) {
+    const safePath = await assertFileWithinPluginRoot(
+      pluginPath,
+      candidate.rel,
+      'plugin manifest',
+    )
+    if (safePath) {
+      return { manifestPath: safePath, format: candidate.format }
+    }
+  }
+  return null
+}
+
+function normalizePortableRelativePath(value: string): string {
+  const trimmed = value.trim()
+  if (
+    !trimmed ||
+    trimmed.startsWith('./') ||
+    trimmed.startsWith('/') ||
+    /^https?:\/\//i.test(trimmed) ||
+    trimmed.includes('..')
+  ) {
+    return value
+  }
+  return `./${trimmed}`
+}
+
+function normalizePortablePathSpec(spec: unknown): unknown {
+  if (typeof spec === 'string') {
+    return normalizePortableRelativePath(spec)
+  }
+  if (Array.isArray(spec)) {
+    return spec.map(item =>
+      typeof item === 'string' ? normalizePortableRelativePath(item) : item,
+    )
+  }
+  return spec
+}
+
+function normalizeInlineMcpServerMap(
+  value: unknown,
+): Record<string, unknown> | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return undefined
+  }
+  const source =
+    'mcpServers' in value &&
+    value.mcpServers &&
+    typeof value.mcpServers === 'object' &&
+    !Array.isArray(value.mcpServers)
+      ? (value.mcpServers as Record<string, unknown>)
+      : (value as Record<string, unknown>)
+
+  const out: Record<string, unknown> = {}
+  for (const [serverName, rawCfg] of Object.entries(source)) {
+    if (!rawCfg || typeof rawCfg !== 'object' || Array.isArray(rawCfg)) {
+      out[serverName] = rawCfg
+      continue
+    }
+    const cfg = { ...(rawCfg as Record<string, unknown>) }
+    if (cfg.type === 'streamable-http' || cfg.type === 'streamableHttp') {
+      cfg.type = 'http'
+    }
+    out[serverName] = cfg
+  }
+  return out
+}
+
+/**
+ * Normalize portable plugin manifests (`agent-plugins.org` v1 root `plugin.json`,
+ * `.codex-plugin/plugin.json`, `.cursor-plugin/plugin.json`) into the canonical
+ * `PluginManifestSchema` shape. Canonical `.claude-plugin/plugin.json` manifests
+ * are returned untouched.
+ */
+export function normalizePortablePluginManifest(
+  raw: unknown,
+  options: { fallbackName: string; format: PluginManifestFormat },
+): unknown {
+  if (
+    options.format === 'claude' ||
+    !raw ||
+    typeof raw !== 'object' ||
+    Array.isArray(raw)
+  ) {
+    return raw
+  }
+
+  const input = raw as Record<string, unknown>
+  const normalized: Record<string, unknown> = { ...input }
+
+  if (typeof normalized.name !== 'string' || !normalized.name.trim()) {
+    normalized.name = options.fallbackName
+  }
+
+  if (typeof normalized.author === 'string') {
+    const trimmed = normalized.author.trim()
+    if (trimmed) {
+      normalized.author = { name: trimmed }
+    } else {
+      delete normalized.author
+    }
+  }
+
+  for (const pathKey of [
+    'skills',
+    'commands',
+    'agents',
+    'hooks',
+    'outputStyles',
+    'workflows',
+    'lspServers',
+  ] as const) {
+    if (normalized[pathKey] !== undefined) {
+      normalized[pathKey] = normalizePortablePathSpec(normalized[pathKey])
+    }
+  }
+
+  if (normalized.mcpServers === undefined) {
+    const alias =
+      normalized.mcp ?? normalized.mcpConfig ?? normalized.mcp_servers
+    if (alias !== undefined) {
+      normalized.mcpServers = alias
+    }
+  }
+
+  if (typeof normalized.mcpServers === 'string') {
+    normalized.mcpServers = normalizePortableRelativePath(normalized.mcpServers)
+  } else if (Array.isArray(normalized.mcpServers)) {
+    normalized.mcpServers = normalized.mcpServers.map(entry => {
+      if (typeof entry === 'string') {
+        return normalizePortableRelativePath(entry)
+      }
+      return normalizeInlineMcpServerMap(entry) ?? entry
+    })
+  } else if (
+    normalized.mcpServers &&
+    typeof normalized.mcpServers === 'object'
+  ) {
+    normalized.mcpServers = normalizeInlineMcpServerMap(normalized.mcpServers)
+  }
+
+  if (
+    normalized.userConfig &&
+    typeof normalized.userConfig === 'object' &&
+    !Array.isArray(normalized.userConfig)
+  ) {
+    const cleanConfig: Record<string, unknown> = {}
+    for (const [key, rawField] of Object.entries(
+      normalized.userConfig as Record<string, unknown>,
+    )) {
+      if (!rawField || typeof rawField !== 'object' || Array.isArray(rawField)) {
+        cleanConfig[key] = rawField
+        continue
+      }
+      const field = rawField as Record<string, unknown>
+      const entry: Record<string, unknown> = {
+        type: field.type,
+        title: typeof field.title === 'string' && field.title ? field.title : key,
+        description:
+          typeof field.description === 'string' ? field.description : '',
+      }
+      if (field.required !== undefined) entry.required = field.required
+      if (field.default !== undefined) entry.default = field.default
+      if (field.multiple !== undefined) entry.multiple = field.multiple
+      if (field.sensitive !== undefined) entry.sensitive = field.sensitive
+      if (field.min !== undefined) entry.min = field.min
+      if (field.max !== undefined) entry.max = field.max
+      if (field.options !== undefined) entry.options = field.options
+      if (field.placeholder !== undefined) entry.placeholder = field.placeholder
+      cleanConfig[key] = entry
+    }
+    normalized.userConfig = cleanConfig
+  }
+
+  return normalized
+}
+
 export async function loadPluginManifest(
   manifestPath: string,
   pluginName: string,
   source: string,
+  format?: PluginManifestFormat,
 ): Promise<PluginManifest> {
   // Check if manifest file exists
   // If not, create a minimal manifest to allow plugin to function
@@ -1166,9 +1397,14 @@ export async function loadPluginManifest(
     // Read and parse the manifest JSON file
     const content = await readFile(manifestPath, { encoding: 'utf-8' })
     const parsedJson = jsonParse(content)
+    const effectiveFormat = format ?? inferManifestFormatFromPath(manifestPath)
+    const normalizedJson = normalizePortablePluginManifest(parsedJson, {
+      fallbackName: pluginName,
+      format: effectiveFormat,
+    })
 
     // Validate against the PluginManifest schema
-    const result = PluginManifestSchema().safeParse(parsedJson)
+    const result = PluginManifestSchema().safeParse(normalizedJson)
 
     if (result.success) {
       // Valid manifest - return the validated data
@@ -1385,9 +1621,50 @@ export async function createPluginFromPath(
   const errors: PluginError[] = []
 
   // Step 1: Load or create the plugin manifest
-  // This provides metadata about the plugin (name, version, etc.)
-  const manifestPath = join(pluginPath, '.claude-plugin', 'plugin.json')
-  const manifest = await loadPluginManifest(manifestPath, fallbackName, source)
+  // Supports .claude-plugin/plugin.json, portable agent-plugins.org v1 root
+  // plugin.json, .codex-plugin/plugin.json, and .cursor-plugin/plugin.json
+  // with strict symlink/path-containment enforcement.
+  const resolvedManifest = await resolvePluginManifestPath(pluginPath)
+  const manifestPath =
+    resolvedManifest?.manifestPath ??
+    join(pluginPath, '.claude-plugin', 'plugin.json')
+  const manifest = await loadPluginManifest(
+    manifestPath,
+    fallbackName,
+    source,
+    resolvedManifest?.format,
+  )
+
+  // Portable agent-plugins.org v1 / Codex / Cursor plugins may place MCP
+  // servers in root `mcp.json` rather than `.mcp.json`. Detect with strict
+  // symlink/path-containment checks when manifest.mcpServers is not set.
+  if (!manifest.mcpServers && !(await pathExists(join(pluginPath, '.mcp.json')))) {
+    const rootMcpPath = await assertFileWithinPluginRoot(
+      pluginPath,
+      'mcp.json',
+      'root mcp.json',
+    )
+    if (rootMcpPath) {
+      try {
+        const rawMcpContent = await readFile(rootMcpPath, { encoding: 'utf-8' })
+        const parsedMcp = jsonParse(rawMcpContent)
+        const normalizedServers = normalizeInlineMcpServerMap(parsedMcp)
+        const needsInlineNormalization = Boolean(
+          normalizedServers &&
+            Object.keys(normalizedServers).length > 0 &&
+            (rawMcpContent.includes('streamable-http') ||
+              rawMcpContent.includes('streamableHttp')),
+        )
+        if (needsInlineNormalization && normalizedServers) {
+          manifest.mcpServers = normalizedServers as PluginManifest['mcpServers']
+        } else {
+          manifest.mcpServers = './mcp.json'
+        }
+      } catch {
+        manifest.mcpServers = './mcp.json'
+      }
+    }
+  }
 
   // Step 2: Create the base plugin object
   // Start with required fields from manifest and parameters
@@ -2380,17 +2657,17 @@ async function loadPluginFromMarketplaceEntry(
     // Always copy local plugins to versioned cache
     try {
       // Try to load manifest from plugin directory to check for version field first
-      const manifestPath = join(
-        sourcePluginPath,
-        '.claude-plugin',
-        'plugin.json',
-      )
+      const resolvedSourceManifest = await resolvePluginManifestPath(sourcePluginPath)
+      const manifestPath =
+        resolvedSourceManifest?.manifestPath ??
+        join(sourcePluginPath, '.claude-plugin', 'plugin.json')
       let pluginManifest: PluginManifest | undefined
       try {
         pluginManifest = await loadPluginManifest(
           manifestPath,
           entry.name,
           entry.source,
+          resolvedSourceManifest?.format,
         )
       } catch {
         // Manifest loading failed - will fall back to provided version or git SHA
@@ -2579,9 +2856,11 @@ async function finishLoadingPluginFromPath(
 ): Promise<LoadedPlugin | null> {
   const errors: PluginError[] = []
 
-  // Check if plugin.json exists to determine if we should use marketplace manifest
-  const manifestPath = join(pluginPath, '.claude-plugin', 'plugin.json')
-  const hasManifest = await pathExists(manifestPath)
+  // Check if a supported plugin manifest exists (.claude-plugin/plugin.json,
+  // root plugin.json, .codex-plugin/plugin.json, .cursor-plugin/plugin.json)
+  // to determine if we should use marketplace manifest
+  const resolvedManifest = await resolvePluginManifestPath(pluginPath)
+  const hasManifest = resolvedManifest !== null
 
   const { plugin, errors: pluginErrors } = await createPluginFromPath(
     pluginPath,

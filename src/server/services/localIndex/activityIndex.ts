@@ -11,6 +11,7 @@ import {
   type SessionStats,
   type StatsDateRange,
 } from '../../../utils/stats.js'
+import { estimateCostUSD } from '../../../utils/usageAccounting.js'
 import type {
   LocalIndexDatabase,
   LocalIndexWriteOperation,
@@ -214,6 +215,7 @@ export function writeActivityProjection(
   operation.run('DELETE FROM activity_sessions WHERE transcript_path = ?', source.path)
   operation.run('DELETE FROM activity_daily WHERE transcript_path = ?', source.path)
   operation.run('DELETE FROM activity_daily_models WHERE transcript_path = ?', source.path)
+  operation.run('DELETE FROM activity_usage_records WHERE transcript_path = ?', source.path)
   operation.run('DELETE FROM activity_daily_tools WHERE transcript_path = ?', source.path)
   operation.run('DELETE FROM activity_daily_skills WHERE transcript_path = ?', source.path)
 
@@ -273,6 +275,27 @@ export function writeActivityProjection(
     model.costUSD,
     model.contextWindow,
     model.maxOutputTokens)
+  }
+  for (const record of activity.usageRecords) {
+    operation.run(`
+      INSERT INTO activity_usage_records (
+        transcript_path, usage_key, is_keyed, date, model, speed,
+        input_tokens, output_tokens, cache_read_input_tokens,
+        cache_creation_input_tokens, web_search_requests, cost_usd
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `,
+    source.path,
+    record.usageKey,
+    record.isKeyed ? 1 : 0,
+    record.date,
+    record.model,
+    record.speed,
+    record.inputTokens,
+    record.outputTokens,
+    record.cacheReadInputTokens,
+    record.cacheCreationInputTokens,
+    record.webSearchRequests,
+    record.costUSD)
   }
   for (const tool of activity.tools) {
     operation.run(`
@@ -406,10 +429,10 @@ export function createActivityIndex(
         'activity_daily.date',
         'activity_sources.mtime_ms',
       )
-      const modelRange = rangePredicate(
+      const usageRange = rangePredicate(
         range,
         now,
-        'activity_daily_models.date',
+        'activity_usage_records.date',
         'activity_sources.mtime_ms',
       )
       const sessionRange = rangePredicate(
@@ -446,6 +469,19 @@ export function createActivityIndex(
           toolCallCount: row.tool_call_count,
         }))
 
+        const mismatchCondition = `
+          COUNT(*) > 1 AND (
+            MIN(activity_usage_records.model) != MAX(activity_usage_records.model) OR
+            MIN(COALESCE(activity_usage_records.speed, '')) != MAX(COALESCE(activity_usage_records.speed, '')) OR
+            MIN(activity_usage_records.input_tokens) != MAX(activity_usage_records.input_tokens) OR
+            MIN(activity_usage_records.output_tokens) != MAX(activity_usage_records.output_tokens) OR
+            MIN(activity_usage_records.cache_read_input_tokens) != MAX(activity_usage_records.cache_read_input_tokens) OR
+            MIN(activity_usage_records.cache_creation_input_tokens) != MAX(activity_usage_records.cache_creation_input_tokens) OR
+            MIN(activity_usage_records.web_search_requests) != MAX(activity_usage_records.web_search_requests)
+          )
+        `
+        // Deduplicate keyed replies across transcripts by usage_key (taking per-field maxima),
+        // while keeping unkeyed records summed directly per transcript. Mirrors `stats.ts`.
         const modelRows = operation.all<{
           date: string
           model: string
@@ -455,26 +491,99 @@ export function createActivityIndex(
           cache_creation_input_tokens: number
           web_search_requests: number
           cost_usd: number
-          context_window: number
-          max_output_tokens: number
         }>(`
-          SELECT activity_daily_models.date AS date,
-            activity_daily_models.model AS model,
+          WITH deduped_keyed AS (
+            SELECT activity_usage_records.usage_key AS usage_key,
+              MIN(activity_usage_records.date) AS date,
+              MIN(activity_usage_records.model) AS model,
+              MAX(activity_usage_records.input_tokens) AS input_tokens,
+              MAX(activity_usage_records.output_tokens) AS output_tokens,
+              MAX(activity_usage_records.cache_read_input_tokens) AS cache_read_input_tokens,
+              MAX(activity_usage_records.cache_creation_input_tokens) AS cache_creation_input_tokens,
+              MAX(activity_usage_records.web_search_requests) AS web_search_requests,
+              MAX(activity_usage_records.cost_usd) AS cost_usd,
+              CASE WHEN ${mismatchCondition} THEN 1 ELSE 0 END AS needs_reprice
+            FROM activity_usage_records
+            JOIN activity_sources
+              ON activity_sources.path = activity_usage_records.transcript_path
+            ${usageRange.sql} AND activity_usage_records.is_keyed = 1
+            GROUP BY activity_usage_records.usage_key
+          )
+          SELECT date,
+            model,
             SUM(input_tokens) AS input_tokens,
             SUM(output_tokens) AS output_tokens,
             SUM(cache_read_input_tokens) AS cache_read_input_tokens,
             SUM(cache_creation_input_tokens) AS cache_creation_input_tokens,
             SUM(web_search_requests) AS web_search_requests,
-            SUM(cost_usd) AS cost_usd,
-            MAX(context_window) AS context_window,
-            MAX(max_output_tokens) AS max_output_tokens
-          FROM activity_daily_models
+            SUM(CASE WHEN needs_reprice = 0 THEN cost_usd ELSE 0 END) AS cost_usd
+          FROM (
+            SELECT date, model, input_tokens, output_tokens,
+              cache_read_input_tokens, cache_creation_input_tokens,
+              web_search_requests, cost_usd, needs_reprice
+            FROM deduped_keyed
+            UNION ALL
+            SELECT activity_usage_records.date AS date,
+              activity_usage_records.model AS model,
+              activity_usage_records.input_tokens AS input_tokens,
+              activity_usage_records.output_tokens AS output_tokens,
+              activity_usage_records.cache_read_input_tokens AS cache_read_input_tokens,
+              activity_usage_records.cache_creation_input_tokens AS cache_creation_input_tokens,
+              activity_usage_records.web_search_requests AS web_search_requests,
+              activity_usage_records.cost_usd AS cost_usd,
+              0 AS needs_reprice
+            FROM activity_usage_records
+            JOIN activity_sources
+              ON activity_sources.path = activity_usage_records.transcript_path
+            ${usageRange.sql} AND activity_usage_records.is_keyed = 0
+          )
+          GROUP BY date, model
+          ORDER BY date ASC, model ASC
+        `, ...usageRange.bindings, ...usageRange.bindings)
+
+        // When copies of the same reply across transcripts disagree on partial/full token fields
+        // (or model/speed), compute tiered pricing once from the merged per-field maximum.
+        const repricedRows = operation.all<{
+          date: string
+          model: string
+          speed: string | null
+          input_tokens: number
+          output_tokens: number
+          cache_read_input_tokens: number
+          cache_creation_input_tokens: number
+          web_search_requests: number
+        }>(`
+          SELECT MIN(activity_usage_records.date) AS date,
+            MIN(activity_usage_records.model) AS model,
+            MAX(activity_usage_records.speed) AS speed,
+            MAX(activity_usage_records.input_tokens) AS input_tokens,
+            MAX(activity_usage_records.output_tokens) AS output_tokens,
+            MAX(activity_usage_records.cache_read_input_tokens) AS cache_read_input_tokens,
+            MAX(activity_usage_records.cache_creation_input_tokens) AS cache_creation_input_tokens,
+            MAX(activity_usage_records.web_search_requests) AS web_search_requests
+          FROM activity_usage_records
           JOIN activity_sources
-            ON activity_sources.path = activity_daily_models.transcript_path
-          ${modelRange.sql}
-          GROUP BY activity_daily_models.date, activity_daily_models.model
-          ORDER BY activity_daily_models.date ASC, activity_daily_models.model ASC
-        `, ...modelRange.bindings)
+            ON activity_sources.path = activity_usage_records.transcript_path
+          ${usageRange.sql} AND activity_usage_records.is_keyed = 1
+          GROUP BY activity_usage_records.usage_key
+          HAVING ${mismatchCondition}
+          ORDER BY date ASC, model ASC, activity_usage_records.usage_key ASC
+        `, ...usageRange.bindings)
+        const repricedCostByDateModel = new Map<string, number>()
+        for (const row of repricedRows) {
+          const cost = estimateCostUSD(row.model, {
+            inputTokens: row.input_tokens,
+            outputTokens: row.output_tokens,
+            cacheReadInputTokens: row.cache_read_input_tokens,
+            cacheCreationInputTokens: row.cache_creation_input_tokens,
+            webSearchRequests: row.web_search_requests,
+          }, row.speed ?? undefined)
+          if (cost !== null) {
+            const key = `${row.date}\0${row.model}`
+            repricedCostByDateModel.set(key, (repricedCostByDateModel.get(key) ?? 0) + cost)
+          }
+        }
+
         const dailyTokensMap = new Map<string, Record<string, number>>()
         const modelUsage: Record<string, ModelUsage> = {}
         for (const row of modelRows) {
@@ -491,9 +600,8 @@ export function createActivityIndex(
           aggregate.cacheReadInputTokens += row.cache_read_input_tokens
           aggregate.cacheCreationInputTokens += row.cache_creation_input_tokens
           aggregate.webSearchRequests += row.web_search_requests
-          aggregate.costUSD += row.cost_usd
-          aggregate.contextWindow = Math.max(aggregate.contextWindow, row.context_window)
-          aggregate.maxOutputTokens = Math.max(aggregate.maxOutputTokens, row.max_output_tokens)
+          aggregate.costUSD += row.cost_usd +
+            (repricedCostByDateModel.get(`${row.date}\0${row.model}`) ?? 0)
           modelUsage[row.model] = aggregate
         }
         const dailyModelTokens: DailyModelTokens[] = [...dailyTokensMap]

@@ -212,6 +212,8 @@ import { runsForOwner, runsForSession, useWorkflowStore } from './workflowStore'
 import {
   mapHistoryMessagesToUiMessages,
   appendReplayedUserMessage,
+  mergeBackgroundAgentTaskRecords,
+  mergeReconstructedRunActivity,
   registerAgentRunSession,
   reconstructAgentNotifications,
   reconstructRunActivityFromTranscript,
@@ -7057,7 +7059,7 @@ describe('chatStore history mapping', () => {
       prewarm: false,
       applyRuntimeSelection: false,
     })
-    const reload = useChatStore.getState().reloadHistory(TEST_SESSION_ID)
+    const reload = useChatStore.getState().reloadHistory(TEST_SESSION_ID, { messages: [] })
     const onConnectionState = connectionStateHandlers.get(TEST_SESSION_ID)
     onConnectionState?.('connected')
     onConnectionState?.('reconnecting')
@@ -10649,6 +10651,143 @@ describe('chatStore history mapping', () => {
     }
   })
 
+  it('starts the elapsed timer and marks the tab running when tool_result, content_start, thinking, or active permission snapshots resume work', () => {
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({
+          chatState: 'tool_executing',
+          activeToolUseId: 'tool-1',
+          elapsedTimer: null,
+          messages: [
+            {
+              id: 'msg-tool-1',
+              type: 'tool_use',
+              toolUseId: 'tool-1',
+              toolName: 'Bash',
+              input: { command: 'echo hi' },
+              timestamp: 1000,
+            },
+          ],
+        }),
+      },
+    })
+    updateTabStatusMock.mockClear()
+
+    // tool_result transitioning back to thinking starts elapsedTimer and updates tab status to running.
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'tool_result',
+      toolUseId: 'tool-1',
+      content: 'hi',
+      isError: false,
+    })
+    let session = useChatStore.getState().sessions[TEST_SESSION_ID]
+    expect(session?.chatState).toBe('thinking')
+    expect(session?.elapsedTimer).not.toBeNull()
+    expect(updateTabStatusMock).toHaveBeenCalledWith(TEST_SESSION_ID, 'running')
+
+    // Reconnect snapshot with turnActive: true from idle also starts elapsedTimer and marks tab running.
+    if (session?.elapsedTimer !== null && session?.elapsedTimer !== undefined) {
+      window.clearInterval(session.elapsedTimer)
+    }
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({ chatState: 'idle', elapsedTimer: null, cliRunState: 'running' }),
+      },
+    })
+    updateTabStatusMock.mockClear()
+
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'permission_requests_snapshot',
+      toolRequestIds: [],
+      computerUseRequestIds: [],
+      turnActive: true,
+    })
+    session = useChatStore.getState().sessions[TEST_SESSION_ID]
+    expect(session?.chatState).toBe('thinking')
+    expect(session?.elapsedTimer).not.toBeNull()
+    expect(updateTabStatusMock).toHaveBeenCalledWith(TEST_SESSION_ID, 'running')
+
+    // Idle snapshot with no running background tasks clears stale cliRunState back to idle.
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'permission_requests_snapshot',
+      toolRequestIds: [],
+      computerUseRequestIds: [],
+      turnActive: false,
+    })
+    session = useChatStore.getState().sessions[TEST_SESSION_ID]
+    expect(session?.chatState).toBe('idle')
+    expect(session?.cliRunState).toBe('idle')
+    expect(session?.elapsedTimer).toBeNull()
+
+    // content_start and thinking also ensure tab status is running.
+    updateTabStatusMock.mockClear()
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'thinking',
+      text: 'Reasoning...',
+    })
+    expect(updateTabStatusMock).toHaveBeenCalledWith(TEST_SESSION_ID, 'running')
+
+    // session_cleared resets cliRunState so cleared sessions do not linger as running.
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({ chatState: 'idle', cliRunState: 'running' }),
+      },
+    })
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'system_notification',
+      subtype: 'session_cleared',
+      message: '',
+    })
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.cliRunState).toBeUndefined()
+
+    // Idle session_state clears stale cliRunState when no background tasks are running.
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({ chatState: 'thinking', cliRunState: 'running' }),
+      },
+    })
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'session_state',
+      turnState: 'idle',
+      activeBackgroundTaskIds: [],
+    })
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.cliRunState).toBe('idle')
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.chatState).toBe('idle')
+
+    // stopGeneration immediately clears cliRunState when no background tasks are running,
+    // and preserves cliRunState when a background task is still running.
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({ chatState: 'streaming', cliRunState: 'running' }),
+      },
+    })
+    useChatStore.getState().stopGeneration(TEST_SESSION_ID)
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.chatState).toBe('idle')
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.cliRunState).toBe('idle')
+
+    useChatStore.setState({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({
+          chatState: 'streaming',
+          cliRunState: 'running',
+          backgroundAgentTasks: {
+            'bg-1': {
+              taskId: 'bg-1',
+              toolUseId: 'tu-bg-1',
+              description: 'Running command',
+              taskType: 'local_bash',
+              status: 'running',
+              startedAt: 1000,
+              updatedAt: 1000,
+            },
+          },
+        }),
+      },
+    })
+    useChatStore.getState().stopGeneration(TEST_SESSION_ID)
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.cliRunState).toBe('running')
+  })
+
   it('keeps generic and Computer Use permissions pending in either arrival order', () => {
     const sendReadPermission = () => {
       useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
@@ -10918,6 +11057,161 @@ describe('chatStore history mapping', () => {
 
     expect(updateSessionPermissionModeMock).toHaveBeenCalledWith(TEST_SESSION_ID, 'auto')
     expect(sendMock).not.toHaveBeenCalled()
+  })
+
+  it('tracks pending applying/deferred permission transitions, preserves newer targets across stale broadcasts, and rolls back on rejection without ending an active turn', () => {
+    sendMock.mockReset()
+    updateSessionPermissionModeMock.mockReset()
+    useUIStore.setState({ toasts: [] })
+
+    useChatStore.setState({
+      sessions: {
+        'session-pending': makeSession({ chatState: 'streaming', permissionMode: 'plan' }),
+      },
+    })
+
+    // 1. Clicking Turbo records pending applying state while keeping authoritative permissionMode on 'plan'
+    useChatStore.getState().setSessionPermissionMode('session-pending', 'bypassPermissions')
+    expect(sendMock).toHaveBeenCalledWith('session-pending', {
+      type: 'set_permission_mode',
+      mode: 'bypassPermissions',
+    })
+    expect(useChatStore.getState().sessions['session-pending']?.permissionMode).toBe('plan')
+    expect(useChatStore.getState().sessions['session-pending']?.pendingPermissionMode).toMatchObject({
+      target: 'bypassPermissions',
+      status: 'applying',
+    })
+
+    // 2. A stale earlier permission_mode_changed does not clear a newer applying target
+    useChatStore.getState().handleServerMessage('session-pending', {
+      type: 'permission_mode_changed',
+      mode: 'default',
+    })
+    expect(useChatStore.getState().sessions['session-pending']?.permissionMode).toBe('default')
+    expect(useChatStore.getState().sessions['session-pending']?.pendingPermissionMode?.target).toBe('bypassPermissions')
+
+    // 3. Matching confirmation settles permissionMode and clears pending state
+    useChatStore.getState().handleServerMessage('session-pending', {
+      type: 'permission_mode_changed',
+      mode: 'bypassPermissions',
+    })
+    expect(useChatStore.getState().sessions['session-pending']?.permissionMode).toBe('bypassPermissions')
+    expect(useChatStore.getState().sessions['session-pending']?.pendingPermissionMode).toBeNull()
+
+    // 4. Server-sent permission_mode_pending marks transition as deferred until turn ends
+    useChatStore.getState().handleServerMessage('session-pending', {
+      type: 'permission_mode_pending',
+      mode: 'plan',
+      reason: 'after_turn',
+    })
+    expect(useChatStore.getState().sessions['session-pending']?.permissionMode).toBe('bypassPermissions')
+    expect(useChatStore.getState().sessions['session-pending']?.pendingPermissionMode).toMatchObject({
+      target: 'plan',
+      status: 'deferred',
+    })
+
+    // 5. Permission rejection clears pending state, preserves active streaming turn, and raises an error toast
+    useChatStore.getState().handleServerMessage('session-pending', {
+      type: 'error',
+      code: 'PERMISSION_MODE_CHANGE_FAILED',
+      message: 'Failed to set permission mode: simulated rejection',
+    })
+    expect(useChatStore.getState().sessions['session-pending']?.pendingPermissionMode).toBeNull()
+    expect(useChatStore.getState().sessions['session-pending']?.chatState).toBe('streaming')
+    expect(useChatStore.getState().sessions['session-pending']?.permissionMode).toBe('bypassPermissions')
+    expect(useUIStore.getState().toasts.some((toast) => toast.message.includes('simulated rejection'))).toBe(true)
+  })
+
+  it('clears pendingPermissionMode when the session disconnects', () => {
+    useChatStore.setState({
+      sessions: {
+        'session-dc': makeSession({
+          chatState: 'idle',
+          connectionState: 'connected',
+          permissionMode: 'plan',
+          pendingPermissionMode: { target: 'bypassPermissions', status: 'applying', requestedAt: Date.now() },
+        }),
+      },
+    })
+
+    useChatStore.getState().disconnectSession('session-dc', { keepTranscript: true })
+    expect(useChatStore.getState().sessions['session-dc']?.pendingPermissionMode).toBeNull()
+  })
+
+  it('reverts applying pendingPermissionMode with an error toast when the server does not acknowledge within 15s', () => {
+    vi.useFakeTimers()
+    try {
+      sendMock.mockReset()
+      useUIStore.setState({ toasts: [] })
+      useChatStore.setState({
+        sessions: {
+          'session-timeout': makeSession({ chatState: 'idle', permissionMode: 'bypassPermissions' }),
+        },
+      })
+
+      useChatStore.getState().setSessionPermissionMode('session-timeout', 'plan')
+      expect(useChatStore.getState().sessions['session-timeout']?.pendingPermissionMode).toMatchObject({
+        target: 'plan',
+        status: 'applying',
+      })
+
+      vi.advanceTimersByTime(15_000)
+
+      expect(useChatStore.getState().sessions['session-timeout']?.pendingPermissionMode).toBeNull()
+      expect(useChatStore.getState().sessions['session-timeout']?.permissionMode).toBe('bypassPermissions')
+      expect(useUIStore.getState().toasts.some((toast) => toast.type === 'error')).toBe(true)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('only intercepts permission-scoped ANTIGRAVITY_UNSUPPORTED errors and clears pendingPermissionMode on session_cleared', () => {
+    useUIStore.setState({ toasts: [] })
+    useChatStore.setState({
+      sessions: {
+        'session-scope': makeSession({
+          chatState: 'streaming',
+          permissionMode: 'default',
+          pendingPermissionMode: { target: 'plan', status: 'deferred', requestedAt: Date.now() },
+        }),
+      },
+    })
+
+    // Permission-scoped ANTIGRAVITY_UNSUPPORTED clears pendingPermissionMode while keeping active turn running
+    useChatStore.getState().handleServerMessage('session-scope', {
+      type: 'error',
+      code: 'ANTIGRAVITY_UNSUPPORTED',
+      scope: 'permission_mode',
+      message: 'Permission mode "dontAsk" is not supported by Antigravity.',
+    })
+    expect(useChatStore.getState().sessions['session-scope']?.pendingPermissionMode).toBeNull()
+    expect(useChatStore.getState().sessions['session-scope']?.chatState).toBe('streaming')
+
+    // Re-arm deferred, then send an UNRELATED ANTIGRAVITY_UNSUPPORTED (no scope) — must follow fatal error path
+    useChatStore.getState().handleServerMessage('session-scope', {
+      type: 'permission_mode_pending',
+      mode: 'plan',
+      reason: 'after_turn',
+    })
+    useChatStore.getState().handleServerMessage('session-scope', {
+      type: 'error',
+      code: 'ANTIGRAVITY_UNSUPPORTED',
+      message: 'Images are not supported by this Antigravity CLI.',
+    })
+    expect(useChatStore.getState().sessions['session-scope']?.chatState).toBe('idle')
+
+    // session_cleared also clears pendingPermissionMode
+    useChatStore.getState().handleServerMessage('session-scope', {
+      type: 'permission_mode_pending',
+      mode: 'plan',
+      reason: 'after_turn',
+    })
+    expect(useChatStore.getState().sessions['session-scope']?.pendingPermissionMode?.target).toBe('plan')
+    useChatStore.getState().handleServerMessage('session-scope', {
+      type: 'system_notification',
+      subtype: 'session_cleared',
+    })
+    expect(useChatStore.getState().sessions['session-scope']?.pendingPermissionMode).toBeNull()
   })
 
   it('replaces a resumed workflow across the Activity stores by stable run id', () => {
@@ -17248,9 +17542,122 @@ describe('chatStore activity state survival across reload paths', () => {
     // Activity previews are trimmed; the original large fields are not
     // preserved in the bounded projection.
     expect(session.backgroundAgentTasks?.task?.prompt?.length ?? 0).toBeLessThan(raw.length)
+    expect(session.backgroundAgentTasks?.task?.truncatedFields).toEqual({ prompt: true, result: true, summary: true })
     expect(session.agentTaskNotifications?.tool?.result?.length ?? 0).toBeLessThan(raw.length)
+    expect(session.agentTaskNotifications?.tool?.result?.endsWith('…')).toBe(true)
+    expect(session.agentTaskNotifications?.tool?.truncatedFields).toEqual({ result: true, summary: true })
     expect(task.result).toHaveLength(2_000_000)
     expect(permission.input.command).toHaveLength(2_000_000)
+  })
+
+  it('preserves 75 subagent reports untruncated in a single session and marks evicted notifications across 20 sessions (#2156)', () => {
+    const report = `${'# Report\n\n'}${'detail line\n'.repeat(105)}`
+    const singleNotifications = Object.fromEntries(Array.from({ length: 75 }, (_, index) => [
+      `tool-${index}`,
+      {
+        taskId: `task-${index}`,
+        toolUseId: `tool-${index}`,
+        status: 'completed' as const,
+        summary: `Task ${index} completed`,
+        result: report,
+      },
+    ]))
+    useChatStore.getState().applyBoundedUpdate(() => ({
+      sessions: {
+        [TEST_SESSION_ID]: makeSession({ agentTaskNotifications: singleNotifications }),
+      },
+    }))
+    const single = useChatStore.getState().sessions[TEST_SESSION_ID]!
+    expect(single.agentTaskNotificationsEvicted).toBeUndefined()
+    expect(single.agentTaskNotifications['tool-0']?.result).toBe(report)
+    expect(single.agentTaskNotifications['tool-0']?.truncatedFields).toBeUndefined()
+
+    const twentySessions = Object.fromEntries(Array.from({ length: 20 }, (_, sessionIndex) => {
+      const notifications = Object.fromEntries(Array.from({ length: 150 }, (_, index) => [
+        `tool-${index}`,
+        {
+          taskId: `task-${index}`,
+          toolUseId: `tool-${index}`,
+          status: 'completed' as const,
+          summary: `Task ${index} completed`,
+          result: report,
+          timestamp: new Date(index + 1).toISOString(),
+        },
+      ]))
+      return [`s-${sessionIndex}`, makeSession({ agentTaskNotifications: notifications })]
+    }))
+    useChatStore.getState().applyBoundedUpdate(() => ({ sessions: twentySessions }))
+    const crowded = useChatStore.getState().sessions['s-0']!
+    // terminalLimit = floor(4000 / (2 * 20)) = 100 -> 50 oldest evicted
+    expect(Object.keys(crowded.agentTaskNotifications)).toHaveLength(100)
+    expect(crowded.agentTaskNotificationsEvicted).toBe(true)
+    expect(crowded.agentTaskNotifications['tool-149']?.truncatedFields?.result).toBe(true)
+    expect(crowded.agentTaskNotifications['tool-149']?.result?.endsWith('…')).toBe(true)
+
+    useChatStore.getState().handleServerMessage('s-0', {
+      type: 'system_notification',
+      subtype: 'session_cleared',
+    })
+    const cleared = useChatStore.getState().sessions['s-0']!
+    expect(cleared.agentTaskNotifications).toEqual({})
+    expect(cleared.agentTaskNotificationsEvicted).toBe(false)
+  })
+
+  it('recovers untruncated notification text when merging restored history over a previously truncated in-memory copy (#2156)', () => {
+    const fullResult = 'Full untruncated markdown report recovered from disk.'
+    const merged = mergeReconstructedRunActivity(
+      {
+        agentTaskNotifications: {
+          'tool-1': {
+            taskId: 'task-1',
+            toolUseId: 'tool-1',
+            status: 'completed',
+            result: 'Full untruncated…',
+            truncatedFields: { result: true },
+          },
+        },
+        backgroundAgentTasks: {},
+      },
+      {
+        agentTaskNotifications: {
+          'tool-1': {
+            taskId: 'task-1',
+            toolUseId: 'tool-1',
+            status: 'completed',
+            result: fullResult,
+          },
+        },
+        backgroundAgentTasks: {},
+      },
+      { preferCurrent: true },
+    )
+    expect(merged.agentTaskNotifications['tool-1']?.result).toBe(fullResult)
+    expect(merged.agentTaskNotifications['tool-1']?.truncatedFields).toBeUndefined()
+
+    const preservedTask = mergeBackgroundAgentTaskRecords(
+      {
+        'task-1': {
+          taskId: 'task-1',
+          toolUseId: 'tool-1',
+          status: 'running',
+          prompt: 'trimmed prompt…',
+          truncatedFields: { prompt: true },
+          startedAt: 1,
+          updatedAt: 2,
+        },
+      },
+      {
+        'task-1': {
+          taskId: 'task-1',
+          toolUseId: 'tool-1',
+          status: 'running',
+          lastToolName: 'Read',
+          startedAt: 1,
+          updatedAt: 3,
+        },
+      },
+    )
+    expect(preservedTask['task-1']?.truncatedFields).toEqual({ prompt: true })
   })
 
   it('shares a terminal activity count budget across twenty sessions without dropping active lifecycles', () => {
@@ -17314,18 +17721,93 @@ describe('chatStore activity state survival across reload paths', () => {
     expect(useChatStore.getState().sessions[TEST_SESSION_ID]).toBeUndefined()
   })
 
-  it('aborts a superseded authoritative history reload', async () => {
+  it('coalesces concurrent unguarded best-effort history reloads at the same mutation epoch', async () => {
     let firstSignal: AbortSignal | undefined
-    vi.mocked(sessionsApi.getFullHistory).mockImplementationOnce((_id, options) => new Promise((_resolve, reject) => {
+    let resolveFirst!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory).mockReset()
+    vi.mocked(sessionsApi.getFullHistory).mockImplementationOnce((_id, options) => new Promise((resolve) => {
       firstSignal = options?.signal
-      firstSignal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')))
+      resolveFirst = resolve
     }))
     useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession() } })
     const first = useChatStore.getState().reloadHistory(TEST_SESSION_ID)
     const second = useChatStore.getState().reloadHistory(TEST_SESSION_ID)
-    expect(firstSignal?.aborted).toBe(true)
+    expect(firstSignal?.aborted).toBe(false)
+    expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(1)
+    resolveFirst({ messages: [] })
     await Promise.all([first, second])
     expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+  })
+
+  it('aborts a superseded reload when historyMutationEpoch advances or requireApplied is set', async () => {
+    let firstSignal: AbortSignal | undefined
+    vi.mocked(sessionsApi.getFullHistory).mockReset()
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockImplementationOnce((_id, options) => new Promise((_resolve, reject) => {
+        firstSignal = options?.signal
+        firstSignal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')))
+      }))
+      .mockResolvedValueOnce({ messages: [] })
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({ historyMutationEpoch: 0 }) } })
+    const first = useChatStore.getState().reloadHistory(TEST_SESSION_ID)
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({ historyMutationEpoch: 1 }) } })
+    const second = useChatStore.getState().reloadHistory(TEST_SESSION_ID)
+    expect(firstSignal?.aborted).toBe(true)
+    expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(2)
+    await Promise.all([first, second])
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+  })
+
+  it('joins an in-flight loadHistory from reloadHistory at the same lifecycle and mutation epoch', async () => {
+    let resolveLoad!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory).mockReset()
+    vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(new Promise((resolve) => {
+      resolveLoad = resolve
+    }))
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({ historyMutationEpoch: 2 }) } })
+    const load = useChatStore.getState().loadHistory(TEST_SESSION_ID)
+    const reload = useChatStore.getState().reloadHistory(TEST_SESSION_ID)
+    expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(1)
+    resolveLoad({ messages: [] })
+    await Promise.all([load, reload])
+    expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(1)
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.historyStatus).toBe('ready')
+  })
+
+  it('queues a post-mutation reload instead of joining loadHistory when historyMutationEpoch changed', async () => {
+    let resolveLoad!: (value: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory).mockReset()
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockReturnValueOnce(new Promise((resolve) => {
+        resolveLoad = resolve
+      }))
+      .mockResolvedValueOnce({ messages: [] })
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({ historyMutationEpoch: 0 }) } })
+    const load = useChatStore.getState().loadHistory(TEST_SESSION_ID)
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({ historyMutationEpoch: 1 }) } })
+    const reload = useChatStore.getState().reloadHistory(TEST_SESSION_ID)
+    expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(1)
+    resolveLoad({ messages: [] })
+    await Promise.all([load, reload])
+    expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not join an in-flight unguarded reload when guard is supplied', async () => {
+    let firstSignal: AbortSignal | undefined
+    vi.mocked(sessionsApi.getFullHistory).mockReset()
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockImplementationOnce((_id, options) => new Promise((_resolve, reject) => {
+        firstSignal = options?.signal
+        firstSignal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')))
+      }))
+      .mockResolvedValueOnce({ messages: [] })
+    const session = makeSession({ chatState: 'idle', messages: [] })
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: session } })
+    const first = useChatStore.getState().reloadHistory(TEST_SESSION_ID)
+    const guarded = useChatStore.getState().reloadHistory(TEST_SESSION_ID, { messages: session.messages })
+    expect(firstSignal?.aborted).toBe(true)
+    await Promise.all([first, guarded])
+    expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(2)
   })
 
   it('applies a cold history response against the latest optimistic user turn', async () => {
@@ -17379,7 +17861,7 @@ describe('chatStore activity state survival across reload paths', () => {
     })
 
     const initialLoad = useChatStore.getState().loadHistory(TEST_SESSION_ID)
-    const reload = useChatStore.getState().reloadHistory(TEST_SESSION_ID)
+    const reload = useChatStore.getState().reloadHistory(TEST_SESSION_ID, { messages: [] })
     resolveInitial({
       messages: [{
         id: 'pending-cold-history',
@@ -17420,7 +17902,7 @@ describe('chatStore activity state survival across reload paths', () => {
     })
 
     const initialLoad = useChatStore.getState().loadHistory(TEST_SESSION_ID)
-    const reload = useChatStore.getState().reloadHistory(TEST_SESSION_ID)
+    const reload = useChatStore.getState().reloadHistory(TEST_SESSION_ID, { messages: [] })
     resolveInitial({
       messages: [
         {
@@ -17489,7 +17971,7 @@ describe('chatStore activity state survival across reload paths', () => {
     })
 
     const initialLoad = useChatStore.getState().loadHistory(TEST_SESSION_ID)
-    const reload = useChatStore.getState().reloadHistory(TEST_SESSION_ID)
+    const reload = useChatStore.getState().reloadHistory(TEST_SESSION_ID, { messages: [] })
     resolveInitial({
       messages: [{
         id: 'pending-cold-todo',

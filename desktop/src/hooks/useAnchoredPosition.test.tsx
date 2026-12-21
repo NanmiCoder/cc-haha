@@ -317,4 +317,26 @@ describe('useAnchoredPosition', () => {
     expect(probe.getAttribute('data-ready')).toBe('false')
     expect(probe.getAttribute('data-visibility')).toBe('hidden')
   })
+
+  it('supports right-start and left-start horizontal placements with viewport flipping and vertical clamping', () => {
+    const rightSide = renderAnchored({
+      anchor: { top: 100, bottom: 120, left: 40, right: 270 },
+      floating: { width: 300, height: 200 },
+      placement: 'right-start',
+      offset: 10,
+    })
+    expect(rightSide.placement).toBe('right-start')
+    expect(rightSide.style.left).toBe(280)
+    expect(rightSide.style.top).toBe(92)
+
+    // Near the right viewport edge, right-start flips to left-start.
+    const flippedLeft = renderAnchored({
+      anchor: { top: 100, bottom: 120, left: 720, right: 950 },
+      floating: { width: 300, height: 200 },
+      placement: 'right-start',
+      offset: 10,
+    })
+    expect(flippedLeft.placement).toBe('left-start')
+    expect(flippedLeft.style.left).toBe(410)
+  })
 })

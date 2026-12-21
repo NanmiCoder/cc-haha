@@ -65,7 +65,7 @@ type SettingsNavEntry = {
 const ALL_SETTINGS_NAV: SettingsNavEntry[] = [
   { tab: 'providers', icon: Server, label: 'settings.tab.providers', keywords: ['model', 'api', 'key', 'provider', 'claude', 'openai', 'deepseek', 'proxy', '模型', '供应商', '接口'] },
   { tab: 'serverConnection', icon: Cloud, label: 'settings.tab.serverConnection', keywords: ['server', 'cloud', 'remote', 'ubuntu', 'linux', 'docker', 'ssh', '服务端', '云端', '远程', '服务器'] },
-  { tab: 'general', icon: SlidersHorizontal, label: 'settings.tab.general', keywords: ['theme', 'appearance', 'sidebar', 'layout', 'language', 'zoom', 'font', 'proxy', 'notification', 'storage', 'file', 'link', 'open', '主题', '外观', '侧边栏', '布局', '语言', '缩放', '代理', '通用', '文件', '打开方式'] },
+  { tab: 'general', icon: SlidersHorizontal, label: 'settings.tab.general', keywords: ['theme', 'appearance', 'sidebar', 'layout', 'language', 'zoom', 'font', 'proxy', 'notification', 'storage', 'file', 'link', 'open', 'pip', 'preview', 'live', '主题', '外观', '侧边栏', '布局', '语言', '缩放', '代理', '通用', '文件', '打开方式', '小窗', '画中画', '实时操控', '回放'] },
   { tab: 'voice', icon: Mic, label: 'settings.tab.voice', keywords: ['speech', 'microphone', 'asr', 'dictation', 'shortcut', 'vocabulary', '语音', '麦克风', '听写'] },
   { tab: 'h5Access', icon: QrCode, label: 'settings.tab.h5Access', keywords: ['phone', 'mobile', 'qr', 'remote', 'tunnel', 'h5', '手机', '远程', '扫码'] },
   { tab: 'adapters', icon: MessageSquare, label: 'settings.tab.adapters', keywords: ['im', 'wechat', 'feishu', 'lark', 'dingtalk', 'telegram', 'slack', 'discord', '微信', '飞书', '钉钉', '机器人'] },
@@ -321,9 +321,9 @@ function TabButton({ icon: Icon, label, active, onClick }: { icon: LucideIcon; l
       type="button"
       onClick={onClick}
       aria-current={active ? 'page' : undefined}
-      className={`flex h-[30px] w-full shrink-0 items-center gap-2.5 rounded-[var(--radius-control)] border pl-3 pr-2.5 text-left text-[13px] transition-[background-color,color,border-color,box-shadow] duration-150 ease-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] ${
+      className={`flex h-[30px] w-full shrink-0 items-center gap-2.5 rounded-[var(--radius-control)] border px-2.5 text-left text-[13px] transition-[background-color,color,border-color,box-shadow] duration-150 ease-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] ${
         active
-          ? 'v6c-active-bar v6c-raised border-transparent font-medium text-[var(--color-text-primary)]'
+          ? 'v6c-row-highlight border-transparent font-medium text-[var(--color-text-primary)]'
           : 'border-transparent text-[var(--color-text-secondary)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)]'
       }`}
     >
@@ -331,7 +331,7 @@ function TabButton({ icon: Icon, label, active, onClick }: { icon: LucideIcon; l
         size={15}
         strokeWidth={1.75}
         aria-hidden="true"
-        className={`shrink-0 ${active ? 'text-[var(--color-brand)]' : 'text-[var(--color-text-tertiary)]'}`}
+        className={`shrink-0 ${active ? 'text-[var(--color-text-primary)]' : 'text-[var(--color-text-tertiary)]'}`}
       />
       <span className="min-w-0 truncate">{label}</span>
     </button>

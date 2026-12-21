@@ -1,6 +1,6 @@
 import { forwardRef, useEffect, useLayoutEffect, useState, useCallback, useMemo, useRef } from 'react'
 import { createPortal } from 'react-dom'
-import { Archive, Bell, CalendarClock, Check, ChevronRight, Clock, Copy, Download, Ellipsis, Folder, FolderOpen, FolderPlus, ListChecks, Pencil, Pin, PinOff, Plus, RefreshCw, RotateCcw, Search, Settings, Smartphone, SquarePen, Store, Trash2, X } from 'lucide-react'
+import { Archive, Bell, CalendarClock, Check, ChevronRight, Clock, Copy, Download, Ellipsis, Folder, FolderOpen, FolderPlus, ListChecks, Pencil, Pin, PinOff, Plus, Puzzle, RefreshCw, RotateCcw, Search, Settings, Smartphone, SquarePen, Trash2, X } from 'lucide-react'
 import { releaseWorkspaceSession } from '../../lib/workspace/releaseSession'
 import { useSessionStore } from '../../stores/sessionStore'
 import { useUIStore, type SidebarPosition } from '../../stores/uiStore'
@@ -21,7 +21,21 @@ import { ProjectEditorModal, type ProjectEditorSubmission } from './ProjectEdito
 import { ServerEnvironmentSwitcher } from './ServerEnvironmentSwitcher'
 import { hasCustomWindowControls } from './WindowControls'
 import { SidebarSessionCard } from './SidebarSessionCard'
+import { SidebarGitPrPopover } from './SidebarGitPrPopover'
+import { SidebarProjectGitPrBar } from './SidebarProjectGitPrBar'
 import { SidebarTaskList } from './SidebarTaskList'
+import { useGitPrStatusStore } from '@/stores/gitPrStatusStore'
+import { useSidebarGitPrStatuses } from '@/hooks/useSidebarGitPrStatuses'
+import {
+  buildAddressReviewPrompt,
+  buildFixCiPrompt,
+  buildResolveConflictPrompt,
+  normalizeGitPrWorkDirKey,
+  pickPrimaryMainWorkspaceSession,
+  resolveProjectMainGitPrStatus,
+  selectSessionGitPrStatusesForFlatList,
+  type ProjectMainGitPrResolution,
+} from '@/lib/gitPrStatusPresentation'
 import { SIDEBAR_PROJECT_SESSION_PREVIEW_LIMIT } from '../../lib/sessionListPagination'
 import { ProjectSessionList, notifyProjectHistoryAtSidebarBottom } from '@/components/layout/ProjectSessionList'
 import { ArchivedSessionsPanel } from '@/components/layout/ArchivedSessionsPanel'
@@ -29,9 +43,13 @@ import { SidebarMenuItem } from '@/components/layout/SidebarMenuItem'
 import { ApiError } from '@/api/client'
 import {
   buildSidebarTaskGroups,
+  getSessionProjectCompareKey,
   getSessionProjectKey,
   getSessionWorkspaceLabel,
+  getSessionWorktreeName,
+  isWorktreeSession,
   normalizePathForCompare,
+  normalizePathKey,
   projectTitle,
 } from './sidebarTaskGroups'
 import type { SessionListItem } from '../../types/session'
@@ -58,6 +76,7 @@ import { detectPlatform } from '../../lib/workspace/shortcuts'
 import {
   buildSidebarProjectPreferences,
   hasSidebarProjectPreferences,
+  normalizeProjectKeyList,
   normalizeSidebarProjectPreferences,
   readCachedSidebarProjectPreferences,
   readStoredProjectCollapsed,
@@ -72,6 +91,7 @@ import {
   type SidebarProjectSortBy,
 } from './sidebarProjectPreferenceStorage'
 import { useSessionListAutoRefresh } from '../../hooks/useSessionListAutoRefresh'
+import { useLiveSessionActivity } from '../../hooks/useLiveSessionActivity'
 import { useSidebarTransition } from '../../hooks/useSidebarTransition'
 import { useTeamRunningSessionIds } from '@/hooks/useTeamRunningSessionIds'
 import { runSessionMarkdownAction, type SessionMarkdownActionMode } from '@/lib/sessionMarkdown'
@@ -81,7 +101,6 @@ import { useServerConnectionStore } from '../../stores/serverConnectionStore'
 
 const desktopHost = getDesktopHost()
 const isDesktopRuntime = desktopHost.isDesktop
-const isWindows = typeof navigator !== 'undefined' && /Win/.test(navigator.platform)
 const MOD_KEY = detectPlatform() === 'mac' ? '⌘' : 'Ctrl+'
 /** V6C raised glass active highlight on the frosted sidebar surface. */
 const SIDEBAR_ROW_RAISED =
@@ -143,6 +162,7 @@ export function Sidebar({
   const t = useTranslation()
   const sessions = useSessionStore((s) => s.sessions)
   const projectHistory = useSessionStore((s) => s.projectHistory)
+  const recentHistory = useSessionStore((s) => s.recentHistory)
   const projectSessionTotals = useSessionStore((s) => s.projectSessionTotals)
   const projectArchivedTotals = useSessionStore((s) => s.projectArchivedTotals)
   const isLoading = useSessionStore((s) => s.isLoading)
@@ -183,9 +203,18 @@ export function Sidebar({
   const runningChatSessionIds = useChatStore(useShallow((s) =>
     Object.keys(s.sessions).filter((sessionId) => {
       const sessionState = s.sessions[sessionId]!
-      return sessionState.chatState !== 'idle' || hasRunningBackgroundTasks(sessionState.backgroundAgentTasks)
+      return (
+        sessionState.chatState !== 'idle' ||
+        sessionState.isPreparingTurn === true ||
+        sessionState.cliRunState === 'running' ||
+        hasRunningBackgroundTasks(sessionState.backgroundAgentTasks)
+      )
     })))
+  const connectedChatSessionIds = useChatStore(useShallow((s) =>
+    Object.keys(s.sessions).filter((sessionId) => s.sessions[sessionId]?.connectionState === 'connected'),
+  ))
   const attentionSessionIdList = useChatStore(useShallow((s) => collectAttentionIds(s.sessions)))
+  const liveActivity = useLiveSessionActivity()
   const closeTab = useTabStore((s) => s.closeTab)
   const disconnectSession = useChatStore((s) => s.disconnectSession)
   const fileManagerPlatform = useOpenTargetStore((s) => (
@@ -207,10 +236,30 @@ export function Sidebar({
   const [lastSelectedSessionId, setLastSelectedSessionId] = useState<string | null>(null)
   const [expandedProjectKeys, setExpandedProjectKeys] = useState<Set<string>>(new Set())
   const [collapsedProjectKeys, setCollapsedProjectKeys] = useState<Set<string>>(() => readStoredProjectCollapsed())
+  const collapsedProjectCompareKeys = useMemo(
+    () => new Set([...collapsedProjectKeys].map(normalizePathKey)),
+    [collapsedProjectKeys],
+  )
   const [projectOrder, setProjectOrder] = useState<string[]>(() => readStoredProjectOrder())
-  const [pinnedProjectKeys, setPinnedProjectKeys] = useState<Set<string>>(() => readStoredProjectPins())
+  const [pinnedProjectKeys, setPinnedProjectKeys] = useState<string[]>(() => readStoredProjectPins())
+  const pinnedProjectCompareKeySet = useMemo(
+    () => new Set(pinnedProjectKeys.map(normalizePathKey)),
+    [pinnedProjectKeys],
+  )
   const pinnedSessionIds = useSessionStore((s) => s.pinnedSessionIds)
   const [hiddenProjectKeys, setHiddenProjectKeys] = useState<Set<string>>(() => readStoredProjectHidden())
+  const hiddenProjectCompareKeys = useMemo(
+    () => new Set([...hiddenProjectKeys].map(normalizePathKey)),
+    [hiddenProjectKeys],
+  )
+  const projectSessionTotalsByCompareKey = useMemo(() => {
+    const totals = new Map<string, number>()
+    for (const [key, count] of Object.entries(projectSessionTotals)) {
+      const compareKey = normalizePathKey(key)
+      totals.set(compareKey, (totals.get(compareKey) ?? 0) + count)
+    }
+    return totals
+  }, [projectSessionTotals])
   const [projectOrganization, setProjectOrganizationState] = useState<SidebarProjectOrganization>(() => readStoredProjectOrganization())
   const [projectSortBy, setProjectSortByState] = useState<SidebarProjectSortBy>(() => readStoredProjectSortBy())
   const [draggingProjectKey, setDraggingProjectKey] = useState<string | null>(null)
@@ -219,6 +268,27 @@ export function Sidebar({
   const [projectEditorError, setProjectEditorError] = useState<string | null>(null)
   const [projectEditorLoading, setProjectEditorLoading] = useState(false)
   const [highlightedProject, setHighlightedProject] = useState<{ key: string; nonce: number } | null>(null)
+  const [hoveredGitPr, setHoveredGitPr] = useState<
+    | {
+        kind: 'session'
+        sessionId: string
+        anchorRect: Pick<DOMRect, 'top' | 'right' | 'bottom' | 'left'>
+        pinned?: boolean
+      }
+    | {
+        kind: 'project'
+        projectKey: string
+        sessionId: string
+        title: string
+        anchorRect: Pick<DOMRect, 'top' | 'right' | 'bottom' | 'left'>
+        pinned?: boolean
+      }
+    | null
+  >(null)
+  const gitPrShowTimerRef = useRef<number | null>(null)
+  const gitPrHideTimerRef = useRef<number | null>(null)
+  const gitPrStatuses = useGitPrStatusStore((s) => s.statusesBySessionId)
+  const refreshingGitPrIds = useGitPrStatusStore((s) => s.refreshingSessionIds)
   const projectDisplayNameRevision = useProjectDisplayNameRevision()
   const suppressProjectClickRef = useRef<string | null>(null)
   const pendingLocateProjectKeyRef = useRef<string | null>(null)
@@ -237,7 +307,11 @@ export function Sidebar({
   }, [])
   const sessionScrollAreaRef = useRef<HTMLDivElement>(null)
   const pendingSessionScrollAnchorRef = useRef<SessionScrollAnchor | null>(null)
-  const refreshSessionsNow = useSessionListAutoRefresh(fetchSessions, indexBuilding)
+  const refreshSessionList = useCallback(async () => {
+    await fetchSessions()
+    return (useSessionStore.getState().consecutiveRefreshFailures ?? 0) === 0
+  }, [fetchSessions])
+  const refreshSessionsNow = useSessionListAutoRefresh(refreshSessionList, indexBuilding)
 
   useEffect(() => useSessionStore.subscribe((nextState, previousState) => {
     if (nextState.sessions === previousState.sessions) return
@@ -289,6 +363,7 @@ export function Sidebar({
     setProjectContextMenu(null)
     setProjectHeaderMenu(null)
     setProjectHeaderSubmenu(null)
+    setHoveredGitPr(null)
   }, [])
 
   const hasOpenSidebarMenu = contextMenu !== null || projectContextMenu !== null || projectHeaderMenu !== null || projectHeaderSubmenu !== null
@@ -341,7 +416,7 @@ export function Sidebar({
     if (pinnedSessionIds.length === 0) return []
     const visibleById = new Map<string, SessionListItem>()
     for (const session of filteredSessions) {
-      if (hiddenProjectKeys.size > 0 && hiddenProjectKeys.has(getSessionProjectKey(session))) continue
+      if (hiddenProjectCompareKeys.size > 0 && hiddenProjectCompareKeys.has(getSessionProjectCompareKey(session))) continue
       visibleById.set(session.id, session)
     }
     const ordered: SessionListItem[] = []
@@ -350,7 +425,7 @@ export function Sidebar({
       if (session) ordered.push(session)
     }
     return ordered
-  }, [filteredSessions, hiddenProjectKeys, pinnedSessionIds])
+  }, [filteredSessions, hiddenProjectCompareKeys, pinnedSessionIds])
   const visiblePinnedSessionIdSet = useMemo(
     () => new Set(visiblePinnedSessions.map((session) => session.id)),
     [visiblePinnedSessions],
@@ -369,18 +444,18 @@ export function Sidebar({
     [projectGroups, projectOrder, pinnedProjectKeys, projectOrganization, projectSortBy],
   )
   const visibleProjectGroups = useMemo(() => {
-    if (hiddenProjectKeys.size === 0) return orderedProjectGroups
+    if (hiddenProjectCompareKeys.size === 0) return orderedProjectGroups
     return orderedProjectGroups.filter((project) => (
-      !hiddenProjectKeys.has(project.key)
+      !hiddenProjectCompareKeys.has(normalizePathKey(project.key))
     ))
-  }, [hiddenProjectKeys, orderedProjectGroups])
+  }, [hiddenProjectCompareKeys, orderedProjectGroups])
   /**
    * 任务视图和「整理侧边栏 → 按时间顺序」是同一个状态：铃铛亮 ⟺ 组织方式是
    * `time`。这个选项本来就承诺按时间排，此前却仍旧按工作区分组，两个入口指向
    * 一份持久化偏好比再引入一个平行开关更省事，也不会有两处互相说不通的状态。
    */
   const isTaskView = projectOrganization === 'time'
-  const showInitialLoading = isLoading && sessions.length === 0
+  const showInitialLoading = (isLoading || (isTaskView && recentHistory.isLoading)) && sessions.length === 0
   const showRefreshLoading = showInitialLoading
   // Every index state is an implementation detail of how the list is loaded,
   // not something the user acts on. Even `degraded` only changes the source
@@ -398,21 +473,59 @@ export function Sidebar({
   // Merged into `runningSessionIds` so the row spinner, task-view grouping, and
   // single/batch archive guards stay consistent with the tab bar (#1524).
   const teamRunningSessionIds = useTeamRunningSessionIds()
-  const runningSessionIds = useMemo(() => {
-    const ids = new Set<string>()
+  const connectedChatSessionIdSet = useMemo(() => new Set(connectedChatSessionIds), [connectedChatSessionIds])
+  const { runningSessionIds, attentionSessionIds } = useMemo(() => {
+    const running = new Set<string>()
+    const attention = new Set<string>(attentionSessionIdList)
     for (const tab of tabs) {
-      if (tab.type === 'session' && tab.status === 'running') ids.add(tab.sessionId)
+      if (tab.type === 'session' && tab.status === 'running') running.add(tab.sessionId)
     }
-    for (const sessionId of runningChatSessionIds) ids.add(sessionId)
-    for (const sessionId of teamRunningSessionIds) ids.add(sessionId)
-    return ids
-  }, [runningChatSessionIds, tabs, teamRunningSessionIds])
-  // 停在权限请求上的会话在 `runningSessionIds` 里也算「没结束」，但它不是在
-  // 干活而是在等人。两个视图都要把这两种状态分开显示。
-  // 判定看挂起的请求记录而不是 `chatState`：`status` / `session_state` 消息会在
-  // 卡片还开着的时候把 chatState 改掉，按它判定会在有卡的会话上熄灯。tab 栏与
-  // 这里共用同一个 `sessionNeedsAttention`，不要各写各的。
-  const attentionSessionIds = useMemo(() => new Set(attentionSessionIdList), [attentionSessionIdList])
+    for (const sessionId of runningChatSessionIds) running.add(sessionId)
+    for (const sessionId of teamRunningSessionIds) running.add(sessionId)
+    // Merge server-reported live activity for sessions this renderer does not
+    // hold a connected socket to (restored unvisited tabs, backgrounded runs,
+    // detached Antigravity ACP wakeups, or sessions active in another window).
+    for (const [sessionId, state] of liveActivity) {
+      if (connectedChatSessionIdSet.has(sessionId)) continue
+      if (state === 'waiting') {
+        attention.add(sessionId)
+        running.add(sessionId)
+      } else {
+        running.add(sessionId)
+      }
+    }
+    return { runningSessionIds: running, attentionSessionIds: attention }
+  }, [attentionSessionIdList, connectedChatSessionIdSet, liveActivity, runningChatSessionIds, tabs, teamRunningSessionIds])
+  const lastMissingLiveFetchKeyRef = useRef('')
+  useEffect(() => {
+    if (liveActivity.size === 0) {
+      lastMissingLiveFetchKeyRef.current = ''
+      return
+    }
+    if (isLoading) return
+    const missingIds = [...liveActivity.keys()].filter((id) => !sessionsById.has(id)).sort()
+    if (missingIds.length === 0) {
+      lastMissingLiveFetchKeyRef.current = ''
+      return
+    }
+    const missingKey = missingIds.join(',')
+    if (lastMissingLiveFetchKeyRef.current === missingKey) return
+    lastMissingLiveFetchKeyRef.current = missingKey
+    void fetchSessions()
+  }, [fetchSessions, isLoading, liveActivity, sessionsById])
+  useEffect(() => {
+    if (!isTaskView || archiveView) return
+    if (!recentHistory.initialized && !recentHistory.isLoading && !recentHistory.error) {
+      void useSessionStore.getState().loadMoreRecentSessions()
+    }
+  }, [archiveView, isTaskView, recentHistory.error, recentHistory.initialized, recentHistory.isLoading])
+  useEffect(() => {
+    if (isTaskView) return
+    useSessionStore.getState().releaseRecentHistory()
+  }, [isTaskView])
+  useEffect(() => () => {
+    useSessionStore.getState().releaseRecentHistory()
+  }, [])
   // Row times ("10m ago") and the task view's day buckets read the clock. They
   // used to refresh as a side effect of re-rendering on every streamed token;
   // a minute tick keeps them current without that.
@@ -424,13 +537,13 @@ export function Sidebar({
   const taskGroups = useMemo(() => {
     if (!isTaskView) return []
     // 隐藏的项目在任务视图里也要隐藏，否则两个视图对「有哪些会话」说法不一致。
-    const visibleSessions = hiddenProjectKeys.size === 0
+    const visibleSessions = hiddenProjectCompareKeys.size === 0
       ? filteredSessions
-      : filteredSessions.filter((session) => !hiddenProjectKeys.has(getSessionProjectKey(session)))
+      : filteredSessions.filter((session) => !hiddenProjectCompareKeys.has(getSessionProjectCompareKey(session)))
     // `clockMinute` only schedules the regrouping; the buckets read the clock now.
     void clockMinute
     return buildSidebarTaskGroups(visibleSessions, runningSessionIds, Date.now(), pinnedSessionIds)
-  }, [clockMinute, filteredSessions, hiddenProjectKeys, isTaskView, pinnedSessionIds, runningSessionIds])
+  }, [clockMinute, filteredSessions, hiddenProjectCompareKeys, isTaskView, pinnedSessionIds, runningSessionIds])
   // Batch Shift+Click range selection must follow visual rendered order so
   // adjacent rows in the Pinned section or across projects never select
   // intermediate unpinned or hidden-project rows by timestamp.
@@ -440,7 +553,7 @@ export function Sidebar({
     }
     const ids = [...visiblePinnedSessionIds]
     for (const project of visibleProjectGroups) {
-      if (collapsedProjectKeys.has(project.key)) continue
+      if (collapsedProjectCompareKeys.has(normalizePathKey(project.key))) continue
       const unpinnedSessions = visiblePinnedSessionIdSet.size === 0
         ? project.sessions
         : project.sessions.filter((session) => !visiblePinnedSessionIdSet.has(session.id))
@@ -456,7 +569,7 @@ export function Sidebar({
   }, [
     activeTabId,
     attentionSessionIds,
-    collapsedProjectKeys,
+    collapsedProjectCompareKeys,
     expandedProjectKeys,
     isTaskView,
     taskGroups,
@@ -488,6 +601,188 @@ export function Sidebar({
     [pendingBatchDeleteSessionIds, sessionsById],
   )
   const expanded = sidebarOpen
+  const activeSessionTabId = useMemo(() => {
+    if (!activeTabId) return null
+    const current = tabs.find((tab) => tab.sessionId === activeTabId)
+    return current?.type === 'session' ? current.sessionId : null
+  }, [activeTabId, tabs])
+
+  const projectMainGitPrByKey = useMemo(() => {
+    if (isTaskView) return new Map<string, ProjectMainGitPrResolution<SessionListItem>>()
+    const resolved = new Map<string, ProjectMainGitPrResolution<SessionListItem>>()
+    for (const project of visibleProjectGroups) {
+      const entry = resolveProjectMainGitPrStatus(project.sessions, gitPrStatuses, {
+        projectWorkDir: project.workDir,
+        activeSessionId: activeTabId,
+        runningSessionIds,
+      })
+      if (entry) resolved.set(project.key, entry)
+    }
+    return resolved
+  }, [activeTabId, gitPrStatuses, isTaskView, runningSessionIds, visibleProjectGroups])
+
+  const coveredProjectMainWorkDirKeys = useMemo(() => {
+    const keys = new Set<string>()
+    for (const project of visibleProjectGroups) {
+      const entry = projectMainGitPrByKey.get(project.key)
+      if (!entry) continue
+      const statusDirKey = normalizeGitPrWorkDirKey(entry.status.workDir)
+      if (statusDirKey) keys.add(statusDirKey)
+      const projectDirKey = normalizeGitPrWorkDirKey(project.workDir)
+      if (projectDirKey) keys.add(projectDirKey)
+    }
+    return keys
+  }, [projectMainGitPrByKey, visibleProjectGroups])
+
+  const pinnedGitPrStatuses = useMemo(
+    () => (
+      isTaskView
+        ? {}
+        : selectSessionGitPrStatusesForFlatList(visiblePinnedSessions, gitPrStatuses, {
+            runningSessionIds,
+            excludedWorkDirKeys: coveredProjectMainWorkDirKeys,
+          })
+    ),
+    [coveredProjectMainWorkDirKeys, gitPrStatuses, isTaskView, runningSessionIds, visiblePinnedSessions],
+  )
+
+  const taskViewGitPrStatuses = useMemo(() => {
+    if (!isTaskView) return {}
+    const flatSessions = taskGroups.flatMap((group) => group.sessions)
+    return selectSessionGitPrStatusesForFlatList(flatSessions, gitPrStatuses, {
+      runningSessionIds,
+    })
+  }, [gitPrStatuses, isTaskView, runningSessionIds, taskGroups])
+
+  const gitPrTrackedSessionIds = useMemo(() => {
+    if (!expanded || archiveView) return []
+    if (isTaskView) return renderedSessionIds
+    const ids = [...renderedSessionIds]
+    const seen = new Set(ids)
+    for (const project of visibleProjectGroups) {
+      const primaryMainSession = pickPrimaryMainWorkspaceSession(project.sessions)
+      if (primaryMainSession && !seen.has(primaryMainSession.id)) {
+        seen.add(primaryMainSession.id)
+        ids.push(primaryMainSession.id)
+      }
+    }
+    return ids
+  }, [archiveView, expanded, isTaskView, renderedSessionIds, visibleProjectGroups])
+
+  useSidebarGitPrStatuses({
+    sessionIds: gitPrTrackedSessionIds,
+    activeSessionId: activeSessionTabId,
+    runningSessionIds,
+    enabled: (expanded && !archiveView) || Boolean(activeSessionTabId),
+  })
+
+  const clearGitPrHoverTimers = useCallback(() => {
+    if (gitPrShowTimerRef.current !== null) {
+      window.clearTimeout(gitPrShowTimerRef.current)
+      gitPrShowTimerRef.current = null
+    }
+    if (gitPrHideTimerRef.current !== null) {
+      window.clearTimeout(gitPrHideTimerRef.current)
+      gitPrHideTimerRef.current = null
+    }
+  }, [])
+
+  const handleGitPrDismiss = useCallback(() => {
+    clearGitPrHoverTimers()
+    setHoveredGitPr(null)
+  }, [clearGitPrHoverTimers])
+
+  useEffect(() => () => clearGitPrHoverTimers(), [clearGitPrHoverTimers])
+
+  useEffect(() => {
+    if (!expanded || hasOpenSidebarMenu) {
+      clearGitPrHoverTimers()
+      setHoveredGitPr(null)
+    }
+  }, [clearGitPrHoverTimers, expanded, hasOpenSidebarMenu])
+
+  const handleGitPrHoverStart = useCallback((session: SessionListItem, rect: DOMRect) => {
+    if (hasOpenSidebarMenu || isBatchMode) return
+    clearGitPrHoverTimers()
+    const anchorRect = { top: rect.top, right: rect.right, bottom: rect.bottom, left: rect.left }
+    gitPrShowTimerRef.current = window.setTimeout(() => {
+      setHoveredGitPr((current) => (
+        current?.pinned
+          ? current
+          : { kind: 'session', sessionId: session.id, anchorRect, pinned: false }
+      ))
+    }, 220)
+  }, [clearGitPrHoverTimers, hasOpenSidebarMenu, isBatchMode])
+
+  const handleGitPrHoverEnd = useCallback(() => {
+    clearGitPrHoverTimers()
+    gitPrHideTimerRef.current = window.setTimeout(() => {
+      setHoveredGitPr((current) => (current?.pinned ? current : null))
+    }, 160)
+  }, [clearGitPrHoverTimers])
+
+  const handleGitPrOpenPopover = useCallback((session: SessionListItem, rect: DOMRect) => {
+    if (hasOpenSidebarMenu || isBatchMode) return
+    clearGitPrHoverTimers()
+    const anchorRect = { top: rect.top, right: rect.right, bottom: rect.bottom, left: rect.left }
+    setHoveredGitPr((current) => (
+      current?.kind === 'session' && current.sessionId === session.id && current.pinned
+        ? null
+        : { kind: 'session', sessionId: session.id, anchorRect, pinned: true }
+    ))
+  }, [clearGitPrHoverTimers, hasOpenSidebarMenu, isBatchMode])
+
+  const handleProjectGitPrHoverStart = useCallback((
+    projectKey: string,
+    title: string,
+    sessionId: string,
+    rect: DOMRect,
+  ) => {
+    if (hasOpenSidebarMenu || isBatchMode) return
+    clearGitPrHoverTimers()
+    const anchorRect = { top: rect.top, right: rect.right, bottom: rect.bottom, left: rect.left }
+    gitPrShowTimerRef.current = window.setTimeout(() => {
+      setHoveredGitPr((current) => (
+        current?.pinned
+          ? current
+          : { kind: 'project', projectKey, title, sessionId, anchorRect, pinned: false }
+      ))
+    }, 220)
+  }, [clearGitPrHoverTimers, hasOpenSidebarMenu, isBatchMode])
+
+  const handleProjectGitPrOpenPopover = useCallback((
+    projectKey: string,
+    title: string,
+    sessionId: string,
+    rect: DOMRect,
+  ) => {
+    if (hasOpenSidebarMenu || isBatchMode) return
+    clearGitPrHoverTimers()
+    const anchorRect = { top: rect.top, right: rect.right, bottom: rect.bottom, left: rect.left }
+    setHoveredGitPr((current) => (
+      current?.kind === 'project' && current.projectKey === projectKey && current.pinned
+        ? null
+        : { kind: 'project', projectKey, title, sessionId, anchorRect, pinned: true }
+    ))
+  }, [clearGitPrHoverTimers, hasOpenSidebarMenu, isBatchMode])
+
+  const handleGitPrPopoverMouseEnter = useCallback(() => {
+    clearGitPrHoverTimers()
+  }, [clearGitPrHoverTimers])
+
+  const handleGitPrPromptAction = useCallback((sessionId: string, promptText: string | null) => {
+    if (!promptText) return
+    const targetSession = sessionsById.get(sessionId)
+    if (targetSession) {
+      useSessionStore.getState().openHistoricalSession(targetSession)
+    }
+    useChatStore.getState().connectToSession(sessionId)
+    useChatStore.getState().queueComposerPrefill(
+      sessionId,
+      { text: promptText, mode: 'append' },
+      { restoreMissingSession: true },
+    )
+  }, [sessionsById])
   // Only the packaged app has a version worth showing; the browser host
   // answers with a placeholder.
   const [appVersion, setAppVersion] = useState<string | null>(null)
@@ -511,7 +806,7 @@ export function Sidebar({
   ) => {
     const normalized = normalizeSidebarProjectPreferences(preferences)
     setProjectOrder(normalized.projectOrder)
-    setPinnedProjectKeys(new Set(normalized.pinnedProjects))
+    setPinnedProjectKeys(normalized.pinnedProjects)
     if (options?.authoritative) {
       useSessionStore.getState().hydratePinnedSessionsFromPreferences(normalized.pinnedSessions, {
         authoritative: true,
@@ -549,7 +844,7 @@ export function Sidebar({
     if (!workDir) return
     setHiddenProjectKeys((current) => {
       const next = new Set([...current].filter((projectKey) => exact
-        ? normalizePathForCompare(projectKey) !== normalizePathForCompare(workDir)
+        ? normalizePathKey(projectKey) !== normalizePathKey(workDir)
         : !projectPathMatches(projectKey, workDir)))
       if (next.size === current.size) return current
       persistSidebarProjectPreferences(buildSidebarProjectPreferences(
@@ -635,7 +930,7 @@ export function Sidebar({
   }, [isBatchMode])
 
   const handleProjectDragStart = useCallback((event: React.DragEvent, projectKey: string) => {
-    if (isBatchMode) {
+    if (isBatchMode || (!pinnedProjectCompareKeySet.has(normalizePathKey(projectKey)) && projectOrganization === 'project')) {
       event.preventDefault()
       return
     }
@@ -643,11 +938,17 @@ export function Sidebar({
     setDraggingProjectKey(projectKey)
     event.dataTransfer.effectAllowed = 'move'
     event.dataTransfer.setData('text/plain', projectKey)
-  }, [isBatchMode])
+  }, [isBatchMode, pinnedProjectCompareKeySet, projectOrganization])
 
   const handleProjectDragOver = useCallback((event: React.DragEvent<HTMLElement>, projectKey: string) => {
     const sourceProjectKey = draggingProjectKey || event.dataTransfer.getData('text/plain')
-    if (!sourceProjectKey || sourceProjectKey === projectKey) return
+    if (!sourceProjectKey || normalizePathKey(sourceProjectKey) === normalizePathKey(projectKey)) return
+    const sourcePinned = pinnedProjectCompareKeySet.has(normalizePathKey(sourceProjectKey))
+    const targetPinned = pinnedProjectCompareKeySet.has(normalizePathKey(projectKey))
+    if (sourcePinned !== targetPinned || (!sourcePinned && projectOrganization === 'project')) {
+      setProjectDropTarget((current) => (current ? null : current))
+      return
+    }
     event.preventDefault()
     event.dataTransfer.dropEffect = 'move'
     const position = getProjectDropPosition(event)
@@ -656,7 +957,7 @@ export function Sidebar({
         ? current
         : { key: projectKey, position }
     ))
-  }, [draggingProjectKey])
+  }, [draggingProjectKey, pinnedProjectCompareKeySet, projectOrganization])
 
   const clearProjectDragState = useCallback(() => {
     setDraggingProjectKey(null)
@@ -672,13 +973,47 @@ export function Sidebar({
     const dropPosition = projectDropTarget?.key === targetProjectKey
       ? projectDropTarget.position
       : getProjectDropPosition(event)
-    if (!sourceProjectKey || sourceProjectKey === targetProjectKey) {
+    if (!sourceProjectKey || normalizePathKey(sourceProjectKey) === normalizePathKey(targetProjectKey)) {
       clearProjectDragState()
       return
     }
 
+    const sourcePinned = pinnedProjectCompareKeySet.has(normalizePathKey(sourceProjectKey))
+    const targetPinned = pinnedProjectCompareKeySet.has(normalizePathKey(targetProjectKey))
+    if (sourcePinned !== targetPinned || (!sourcePinned && projectOrganization === 'project')) {
+      clearProjectDragState()
+      return
+    }
+
+    if (sourcePinned) {
+      const nextPinned = moveProjectKey(
+        pinnedProjectKeys,
+        sourceProjectKey,
+        targetProjectKey,
+        dropPosition,
+      )
+      const pinnedUnchanged = nextPinned.length === pinnedProjectKeys.length
+        && nextPinned.every((key, index) => key === pinnedProjectKeys[index])
+      if (!pinnedUnchanged) {
+        setPinnedProjectKeys(nextPinned)
+        persistSidebarProjectPreferences(buildSidebarProjectPreferences(
+          projectOrder,
+          nextPinned,
+          hiddenProjectKeys,
+          projectOrganization,
+          projectSortBy,
+          pinnedSessionIdsRef.current,
+        ))
+      }
+      clearProjectDragState()
+      return
+    }
+
+    const unpinnedProjectKeys = orderedProjectGroups
+      .filter((project) => !pinnedProjectCompareKeySet.has(normalizePathKey(project.key)))
+      .map((project) => project.key)
     const nextOrder = moveProjectKey(
-      orderedProjectGroups.map((project) => project.key),
+      unpinnedProjectKeys,
       sourceProjectKey,
       targetProjectKey,
       dropPosition,
@@ -686,7 +1021,7 @@ export function Sidebar({
     setProjectOrder(nextOrder)
     persistSidebarProjectPreferences(buildSidebarProjectPreferences(nextOrder, pinnedProjectKeys, hiddenProjectKeys, projectOrganization, projectSortBy, pinnedSessionIdsRef.current))
     clearProjectDragState()
-  }, [clearProjectDragState, draggingProjectKey, hiddenProjectKeys, orderedProjectGroups, persistSidebarProjectPreferences, pinnedProjectKeys, projectDropTarget, projectOrganization, projectSortBy])
+  }, [clearProjectDragState, draggingProjectKey, hiddenProjectKeys, orderedProjectGroups, persistSidebarProjectPreferences, pinnedProjectKeys, pinnedProjectCompareKeySet, projectDropTarget, projectOrder, projectOrganization, projectSortBy])
 
   const openDraftForWorkDir = useCallback((workDir?: string) => {
     // Do not allocate a standard server session before the user can choose
@@ -899,13 +1234,11 @@ export function Sidebar({
 
   const togglePinnedProject = useCallback((projectKey: string) => {
     setProjectContextMenu(null)
+    const targetCompareKey = normalizePathKey(projectKey)
     setPinnedProjectKeys((current) => {
-      const next = new Set(current)
-      if (next.has(projectKey)) {
-        next.delete(projectKey)
-      } else {
-        next.add(projectKey)
-      }
+      const next = current.some((key) => normalizePathKey(key) === targetCompareKey)
+        ? current.filter((key) => normalizePathKey(key) !== targetCompareKey)
+        : normalizeProjectKeyList([projectKey, ...current])
       persistSidebarProjectPreferences(buildSidebarProjectPreferences(projectOrder, next, hiddenProjectKeys, projectOrganization, projectSortBy, pinnedSessionIdsRef.current))
       return next
     })
@@ -930,13 +1263,19 @@ export function Sidebar({
   }, [persistSidebarProjectPreferences, pinnedProjectKeys, projectOrder, projectOrganization, projectSortBy])
 
   const toggleHiddenProject = useCallback((project: ProjectGroup) => {
-    const wasHidden = hiddenProjectKeys.has(project.key)
+    const targetCompareKey = normalizePathKey(project.key)
+    const wasHidden = hiddenProjectCompareKeys.has(targetCompareKey)
     setProjectContextMenu(null)
     setHiddenProjectKeys((current) => {
       const next = new Set(current)
-      if (next.has(project.key)) {
-        next.delete(project.key)
-      } else {
+      let removed = false
+      for (const key of current) {
+        if (normalizePathKey(key) === targetCompareKey) {
+          next.delete(key)
+          removed = true
+        }
+      }
+      if (!removed) {
         next.add(project.key)
       }
       persistSidebarProjectPreferences(buildSidebarProjectPreferences(projectOrder, pinnedProjectKeys, next, projectOrganization, projectSortBy, pinnedSessionIdsRef.current))
@@ -948,14 +1287,15 @@ export function Sidebar({
         message: t('sidebar.projectHidden', { project: project.title }),
       })
     }
-  }, [addToast, hiddenProjectKeys, persistSidebarProjectPreferences, pinnedProjectKeys, projectOrder, projectOrganization, projectSortBy, t])
+  }, [addToast, hiddenProjectCompareKeys, persistSidebarProjectPreferences, pinnedProjectKeys, projectOrder, projectOrganization, projectSortBy, t])
 
   const hideProjectFromSidebar = useCallback((project: ProjectGroup) => {
+    const targetCompareKey = normalizePathKey(project.key)
     setProjectContextMenu(null)
-    if (hiddenProjectKeys.has(project.key)) return
+    if (hiddenProjectCompareKeys.has(targetCompareKey)) return
 
     setHiddenProjectKeys((current) => {
-      if (current.has(project.key)) return current
+      if ([...current].some((key) => normalizePathKey(key) === targetCompareKey)) return current
       const next = new Set(current)
       next.add(project.key)
       persistSidebarProjectPreferences(buildSidebarProjectPreferences(projectOrder, pinnedProjectKeys, next, projectOrganization, projectSortBy, pinnedSessionIdsRef.current))
@@ -965,7 +1305,7 @@ export function Sidebar({
       type: 'info',
       message: t('sidebar.projectHidden', { project: project.title }),
     })
-  }, [addToast, hiddenProjectKeys, persistSidebarProjectPreferences, pinnedProjectKeys, projectOrder, projectOrganization, projectSortBy, t])
+  }, [addToast, hiddenProjectCompareKeys, persistSidebarProjectPreferences, pinnedProjectKeys, projectOrder, projectOrganization, projectSortBy, t])
 
   const copyRemoteProjectPath = useCallback(async (project: ProjectGroup) => {
     setProjectContextMenu(null)
@@ -1177,11 +1517,17 @@ export function Sidebar({
       suppressProjectClickRef.current = null
       return
     }
+    const targetCompareKey = normalizePathKey(projectKey)
     setCollapsedProjectKeys((current) => {
       const next = new Set(current)
-      if (next.has(projectKey)) {
-        next.delete(projectKey)
-      } else {
+      let removed = false
+      for (const key of current) {
+        if (normalizePathKey(key) === targetCompareKey) {
+          next.delete(key)
+          removed = true
+        }
+      }
+      if (!removed) {
         next.add(projectKey)
       }
       writeStoredProjectCollapsed(next)
@@ -1195,10 +1541,10 @@ export function Sidebar({
 
     const nextOrganization = isTaskView ? lastGroupedOrganizationRef.current : projectOrganization
     const nextOrder = isTaskView && nextOrganization === 'project' ? [] : projectOrder
-    const normalizedTarget = normalizePathForCompare(projectKey)
+    const normalizedTarget = normalizePathKey(projectKey)
     const nextHidden = new Set(
       [...hiddenProjectKeys].filter(
-        (key) => normalizePathForCompare(key) !== normalizedTarget,
+        (key) => normalizePathKey(key) !== normalizedTarget,
       ),
     )
     const organizationChanged = nextOrganization !== projectOrganization
@@ -1224,9 +1570,10 @@ export function Sidebar({
       ))
     }
 
-    if (collapsedProjectKeys.has(projectKey)) {
-      const nextCollapsed = new Set(collapsedProjectKeys)
-      nextCollapsed.delete(projectKey)
+    const nextCollapsed = new Set(
+      [...collapsedProjectKeys].filter((key) => normalizePathKey(key) !== normalizedTarget),
+    )
+    if (nextCollapsed.size !== collapsedProjectKeys.size) {
       setCollapsedProjectKeys(nextCollapsed)
       writeStoredProjectCollapsed(nextCollapsed)
     }
@@ -1242,7 +1589,7 @@ export function Sidebar({
       highlightProjectTimerRef.current = null
     }, 1800)
   }, [
-    collapsedProjectKeys,
+    collapsedProjectCompareKeys,
     hiddenProjectKeys,
     isTaskView,
     persistSidebarProjectPreferences,
@@ -1398,7 +1745,7 @@ export function Sidebar({
           onClick={() => {
             useTabStore.getState().openTab(MARKET_TAB_ID, t('sidebar.extensions'), 'market')
           }}
-          icon={<Store size={iconSize} strokeWidth={ICON_STROKE} aria-hidden="true" />}
+          icon={<Puzzle size={iconSize} strokeWidth={ICON_STROKE} aria-hidden="true" />}
         >
           {t('sidebar.extensions')}
         </NavItem>
@@ -1698,7 +2045,27 @@ export function Sidebar({
               autohide
               fadeTop
               fadeBottom
-              onScroll={(event) => notifyProjectHistoryAtSidebarBottom(event.currentTarget)}
+              onScroll={(event) => {
+                const el = event.currentTarget
+                if (isTaskView && !archiveView) {
+                  const history = useSessionStore.getState().recentHistory
+                  if (
+                    history.initialized &&
+                    history.hasMore &&
+                    !history.isLoading &&
+                    !history.error &&
+                    el.scrollHeight - el.clientHeight - el.scrollTop <= 96
+                  ) {
+                    void useSessionStore.getState().loadMoreRecentSessions()
+                  }
+                  return
+                }
+                notifyProjectHistoryAtSidebarBottom(el)
+              }}
+              onScrollCapture={() => {
+                clearGitPrHoverTimers()
+                setHoveredGitPr((current) => (current ? null : current))
+              }}
               data-testid="sidebar-session-scroll-area"
               className="sidebar-scroll-area group/sidebar-list min-h-0 flex-1 px-2 pb-16 pt-1"
             >
@@ -1729,7 +2096,7 @@ export function Sidebar({
                 <div className="px-2 py-4 text-center text-[12px] text-[var(--color-text-tertiary)]">
                   {t('common.loading')}
                 </div>
-              ) : filteredSessions.length === 0 && (isTaskView || visibleProjectGroups.length === 0) && (
+              ) : filteredSessions.length === 0 && !(isTaskView && recentHistory.error) && (isTaskView || visibleProjectGroups.length === 0) && (
                 <div className="px-2 py-2">
                   <EmptyState variant="inline" title={t('sidebar.noSessions')} />
                 </div>
@@ -1754,6 +2121,15 @@ export function Sidebar({
                   onSessionClick={handleSessionRowClick}
                   onSessionContextMenu={handleContextMenu}
                   onSessionOpenMenu={handleOpenSessionMenu}
+                  gitPrStatuses={taskViewGitPrStatuses}
+                  openGitPrSessionId={hoveredGitPr?.kind === 'session' ? hoveredGitPr.sessionId : null}
+                  onGitPrHoverStart={handleGitPrHoverStart}
+                  onGitPrHoverEnd={handleGitPrHoverEnd}
+                  onGitPrOpenPopover={handleGitPrOpenPopover}
+                  hasMore={recentHistory.initialized && recentHistory.hasMore}
+                  isLoadingMore={recentHistory.isLoading && !showInitialLoading}
+                  loadMoreError={recentHistory.error}
+                  onLoadMore={() => void useSessionStore.getState().loadMoreRecentSessions()}
                   t={t}
                 />
               ) : (
@@ -1826,6 +2202,11 @@ export function Sidebar({
                                   isRunning={runningSessionIds.has(session.id)}
                                   needsAttention={attentionSessionIds.has(session.id)}
                                   isBatchMode={isBatchMode}
+                                  gitPrStatus={pinnedGitPrStatuses[session.id] ?? null}
+                                  isGitPrPopoverOpen={hoveredGitPr?.kind === 'session' && hoveredGitPr.sessionId === session.id}
+                                  onGitPrHoverStart={handleGitPrHoverStart}
+                                  onGitPrHoverEnd={handleGitPrHoverEnd}
+                                  onGitPrOpenPopover={handleGitPrOpenPopover}
                                   onClick={handleSessionRowClick}
                                   onContextMenu={handleContextMenu}
                                   onOpenMenu={handleOpenSessionMenu}
@@ -1839,7 +2220,8 @@ export function Sidebar({
                     )
                   })()}
                   {visibleProjectGroups.map((project) => {
-                    const projectCollapsed = collapsedProjectKeys.has(project.key)
+                    const projectCompareKey = normalizePathKey(project.key)
+                    const projectCollapsed = collapsedProjectCompareKeys.has(projectCompareKey)
                     const sessionsExpanded = expandedProjectKeys.has(project.key)
                     const unpinnedSessions = visiblePinnedSessionIdSet.size === 0
                       ? project.sessions
@@ -1848,7 +2230,7 @@ export function Sidebar({
                       ? []
                       : getVisibleProjectSessions(unpinnedSessions, sessionsExpanded, activeTabId, attentionSessionIds)
                     const hiddenCount = unpinnedSessions.length - visibleItems.length
-                    const projectSessionTotal = projectSessionTotals[project.key]
+                    const projectSessionTotal = projectSessionTotalsByCompareKey.get(projectCompareKey)
                     // Kept in the list only by its archive: no session left to show.
                     const archiveOnly = project.sessions.length === 0 && !projectSessionTotal
                     const hasUnloadedSessions = projectSessionTotal === undefined
@@ -1861,10 +2243,15 @@ export function Sidebar({
                     const groupSelectedCount = groupIds.filter((id) => selectedSessionIds.has(id)).length
                 const history = projectHistory[project.key]
                 const isProjectDragging = draggingProjectKey === project.key
-                const isProjectPinned = pinnedProjectKeys.has(project.key)
+                const isProjectPinned = pinnedProjectCompareKeySet.has(projectCompareKey)
+                const canDragProject = !isBatchMode && (isProjectPinned || projectOrganization !== 'project')
                 const dropBefore = projectDropTarget?.key === project.key && projectDropTarget.position === 'before'
                 const dropAfter = projectDropTarget?.key === project.key && projectDropTarget.position === 'after'
-                const isHighlightedProject = highlightedProject?.key === project.key
+                const projectMainGitPr = projectMainGitPrByKey.get(project.key) ?? null
+                const isProjectGitPrPopoverOpen =
+                  hoveredGitPr?.kind === 'project' && hoveredGitPr.projectKey === project.key
+                const isHighlightedProject = highlightedProject !== null
+                  && normalizePathKey(highlightedProject.key) === projectCompareKey
                 return (
                   <section
                     key={project.key}
@@ -1886,15 +2273,15 @@ export function Sidebar({
                       <button
                         type="button"
                         data-sidebar-project-header
-                        draggable={!isBatchMode}
+                        draggable={canDragProject}
                         onDragStart={(event) => handleProjectDragStart(event, project.key)}
                         onDragEnd={clearProjectDragState}
                         onClick={() => toggleProjectCollapsed(project.key)}
                         data-state={projectCollapsed ? 'closed' : 'open'}
-                        className={`flex h-7 min-w-0 flex-1 cursor-grab items-center gap-2 rounded-[var(--radius-control)] text-left transition-colors active:cursor-grabbing hover:bg-[var(--color-sidebar-item-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] ${
+                        className={`flex h-7 min-w-0 flex-1 ${canDragProject ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'} items-center gap-2 rounded-[var(--radius-control)] px-2 text-left transition-colors hover:bg-[var(--color-sidebar-item-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] ${
                           isHighlightedProject
-                            ? 'v6c-raised v6c-active-bar pl-3 pr-2 text-[var(--color-text-primary)]'
-                            : 'px-2'
+                            ? 'v6c-raised text-[var(--color-text-primary)]'
+                            : ''
                         }`}
                         aria-expanded={!projectCollapsed}
                         aria-label={t(projectCollapsed ? 'sidebar.expandProject' : 'sidebar.collapseProject', { project: project.title })}
@@ -1979,6 +2366,29 @@ export function Sidebar({
                         )}
                       </div>
                     </div>
+                    {projectMainGitPr && (
+                      <SidebarProjectGitPrBar
+                        status={projectMainGitPr.status}
+                        isPopoverOpen={isProjectGitPrPopoverOpen}
+                        disabled={isBatchMode}
+                        onHoverStart={(rect) =>
+                          handleProjectGitPrHoverStart(
+                            project.key,
+                            project.title,
+                            projectMainGitPr.targetSession.id,
+                            rect,
+                          )}
+                        onHoverEnd={handleGitPrHoverEnd}
+                        onOpenPopover={(rect) =>
+                          handleProjectGitPrOpenPopover(
+                            project.key,
+                            project.title,
+                            projectMainGitPr.targetSession.id,
+                            rect,
+                          )}
+                        t={t}
+                      />
+                    )}
                     {!projectCollapsed && (
                       <div className="mt-px">
                         <ProjectSessionList
@@ -2024,6 +2434,11 @@ export function Sidebar({
                                   isRunning={runningSessionIds.has(session.id)}
                                   needsAttention={attentionSessionIds.has(session.id)}
                                   isBatchMode={isBatchMode}
+                                  gitPrStatus={isWorktreeSession(session) ? (gitPrStatuses[session.id] ?? null) : null}
+                                  isGitPrPopoverOpen={hoveredGitPr?.kind === 'session' && hoveredGitPr.sessionId === session.id}
+                                  onGitPrHoverStart={handleGitPrHoverStart}
+                                  onGitPrHoverEnd={handleGitPrHoverEnd}
+                                  onGitPrOpenPopover={handleGitPrOpenPopover}
                                   onClick={handleSessionRowClick}
                                   onContextMenu={handleContextMenu}
                                   onOpenMenu={handleOpenSessionMenu}
@@ -2168,6 +2583,66 @@ export function Sidebar({
         </div>
       )}
 
+      {hoveredGitPr && (() => {
+        if (hoveredGitPr.kind === 'project') {
+          const projectMain = projectMainGitPrByKey.get(hoveredGitPr.projectKey)
+          const targetSessionId = projectMain?.targetSession.id ?? hoveredGitPr.sessionId
+          const hoveredStatus = projectMain?.status ?? gitPrStatuses[targetSessionId]
+          if (!hoveredStatus) return null
+          return (
+            <SidebarGitPrPopover
+              open
+              sessionTitle={hoveredGitPr.title}
+              status={hoveredStatus}
+              worktree={null}
+              anchorRect={hoveredGitPr.anchorRect}
+              preferLeft={isRightSidebar}
+              isRefreshing={Boolean(refreshingGitPrIds[targetSessionId])}
+              canArchive={false}
+              onMouseEnter={handleGitPrPopoverMouseEnter}
+              onMouseLeave={handleGitPrHoverEnd}
+              onDismiss={handleGitPrDismiss}
+              onRefresh={() => void useGitPrStatusStore.getState().fetchStatuses([targetSessionId], { force: true })}
+              onFixCi={() => handleGitPrPromptAction(targetSessionId, buildFixCiPrompt(hoveredStatus, t))}
+              onResolveConflict={() => handleGitPrPromptAction(targetSessionId, buildResolveConflictPrompt(hoveredStatus, t))}
+              onAddressReview={() => handleGitPrPromptAction(targetSessionId, buildAddressReviewPrompt(hoveredStatus, t))}
+              t={t}
+            />
+          )
+        }
+        const hoveredSession = sessionsById.get(hoveredGitPr.sessionId)
+        const hoveredStatus = gitPrStatuses[hoveredGitPr.sessionId]
+        if (!hoveredSession || !hoveredStatus) return null
+        const canArchive = !runningSessionIds.has(hoveredSession.id) && !attentionSessionIds.has(hoveredSession.id)
+        const hoveredWorktree = isWorktreeSession(hoveredSession) && hoveredSession.workDir
+          ? {
+              name: getSessionWorktreeName(hoveredSession),
+              path: hoveredSession.workDir,
+            }
+          : null
+        return (
+          <SidebarGitPrPopover
+            open
+            sessionTitle={hoveredSession.title || t('tabs.untitled')}
+            status={hoveredStatus}
+            worktree={hoveredWorktree}
+            anchorRect={hoveredGitPr.anchorRect}
+            preferLeft={isRightSidebar}
+            isRefreshing={Boolean(refreshingGitPrIds[hoveredSession.id])}
+            canArchive={canArchive}
+            onMouseEnter={handleGitPrPopoverMouseEnter}
+            onMouseLeave={handleGitPrHoverEnd}
+            onDismiss={handleGitPrDismiss}
+            onRefresh={() => void useGitPrStatusStore.getState().fetchStatuses([hoveredSession.id], { force: true })}
+            onFixCi={() => handleGitPrPromptAction(hoveredSession.id, buildFixCiPrompt(hoveredStatus, t))}
+            onResolveConflict={() => handleGitPrPromptAction(hoveredSession.id, buildResolveConflictPrompt(hoveredStatus, t))}
+            onAddressReview={() => handleGitPrPromptAction(hoveredSession.id, buildAddressReviewPrompt(hoveredStatus, t))}
+            onArchiveSession={() => void handleArchive(hoveredSession.id)}
+            t={t}
+          />
+        )
+      })()}
+
       {contextMenu && createPortal(
         <div
           ref={sessionContextMenuRef}
@@ -2227,8 +2702,9 @@ export function Sidebar({
       {projectContextMenu && (() => {
         const project = orderedProjectGroups.find((group) => group.key === projectContextMenu.key)
         if (!project) return null
-        const pinned = pinnedProjectKeys.has(project.key)
-        const hidden = hiddenProjectKeys.has(project.key)
+        const projectCompareKey = normalizePathKey(project.key)
+        const pinned = pinnedProjectCompareKeySet.has(projectCompareKey)
+        const hidden = hiddenProjectCompareKeys.has(projectCompareKey)
         return createPortal(
           <div
             ref={projectContextMenuRef}
@@ -2688,20 +3164,30 @@ function groupByProject(
   displayNameForProject: (projectKey: string) => string | null,
   archivedTotals: Record<string, number>,
 ): ProjectGroup[] {
-  const groupsByKey = new Map<string, SessionListItem[]>()
+  const groupsByKey = new Map<string, { fallbackKey: string; sessions: SessionListItem[] }>()
   for (const session of sessions) {
-    const key = getSessionProjectKey(session)
-    const items = groupsByKey.get(key) ?? []
-    items.push(session)
-    groupsByKey.set(key, items)
+    const rawKey = getSessionProjectKey(session)
+    const compareKey = normalizePathKey(rawKey)
+    const entry = groupsByKey.get(compareKey)
+    if (entry) {
+      entry.sessions.push(session)
+    } else {
+      groupsByKey.set(compareKey, { fallbackKey: rawKey, sessions: [session] })
+    }
   }
   for (const [root, count] of Object.entries(archivedTotals)) {
-    if (count > 0 && !groupsByKey.has(root)) groupsByKey.set(root, [])
+    if (count > 0) {
+      const compareKey = normalizePathKey(root)
+      if (!groupsByKey.has(compareKey)) {
+        groupsByKey.set(compareKey, { fallbackKey: root, sessions: [] })
+      }
+    }
   }
 
-  const groups = [...groupsByKey.entries()].map(([key, items]) => {
+  const groups = [...groupsByKey.values()].map(({ fallbackKey, sessions: items }) => {
     const sortedSessions = [...items].sort((a, b) => compareSessionsByTimestamp(a, b, sortBy))
     const newest = sortedSessions[0]
+    const key = newest ? getSessionProjectKey(newest) : fallbackKey
     const projectRoot = newest?.projectRoot || newest?.workDir || key
     return {
       key,
@@ -2718,21 +3204,36 @@ function groupByProject(
 function applyProjectOrder(
   groups: ProjectGroup[],
   projectOrder: string[],
-  pinnedProjectKeys: Set<string>,
+  pinnedProjects: readonly string[],
   organization: SidebarProjectOrganization,
   sortBy: SidebarProjectSortBy,
 ): ProjectGroup[] {
-  const orderIndex = new Map(projectOrder.map((key, index) => [key, index]))
+  const pinnedIndex = new Map<string, number>()
+  for (const key of pinnedProjects) {
+    const compareKey = normalizePathKey(key)
+    if (!pinnedIndex.has(compareKey)) pinnedIndex.set(compareKey, pinnedIndex.size)
+  }
+  const orderIndex = new Map<string, number>()
+  for (const key of projectOrder) {
+    const compareKey = normalizePathKey(key)
+    if (!orderIndex.has(compareKey)) orderIndex.set(compareKey, orderIndex.size)
+  }
   return [...groups].sort((a, b) => {
-    const aPinned = pinnedProjectKeys.has(a.key)
-    const bPinned = pinnedProjectKeys.has(b.key)
-    if (aPinned !== bPinned) return aPinned ? -1 : 1
+    const aCompareKey = normalizePathKey(a.key)
+    const bCompareKey = normalizePathKey(b.key)
+    const aPinnedIndex = pinnedIndex.get(aCompareKey)
+    const bPinnedIndex = pinnedIndex.get(bCompareKey)
+    if (aPinnedIndex !== undefined && bPinnedIndex !== undefined) {
+      return aPinnedIndex - bPinnedIndex
+    }
+    if (aPinnedIndex !== undefined) return -1
+    if (bPinnedIndex !== undefined) return 1
     if (organization === 'project') {
       const titleOrder = a.title.localeCompare(b.title)
       return titleOrder || a.key.localeCompare(b.key)
     }
-    const aIndex = orderIndex.get(a.key)
-    const bIndex = orderIndex.get(b.key)
+    const aIndex = orderIndex.get(aCompareKey)
+    const bIndex = orderIndex.get(bCompareKey)
     if (aIndex !== undefined && bIndex !== undefined) return aIndex - bIndex
     if (aIndex !== undefined) return -1
     if (bIndex !== undefined) return 1
@@ -2746,8 +3247,10 @@ function moveProjectKey(
   targetKey: string,
   position: 'before' | 'after',
 ): string[] {
-  const withoutSource = projectKeys.filter((key) => key !== sourceKey)
-  const targetIndex = withoutSource.indexOf(targetKey)
+  const sourceCompareKey = normalizePathKey(sourceKey)
+  const targetCompareKey = normalizePathKey(targetKey)
+  const withoutSource = projectKeys.filter((key) => normalizePathKey(key) !== sourceCompareKey)
+  const targetIndex = withoutSource.findIndex((key) => normalizePathKey(key) === targetCompareKey)
   if (targetIndex < 0) return projectKeys
   const insertIndex = position === 'before' ? targetIndex : targetIndex + 1
   return [
@@ -2762,18 +3265,13 @@ function getProjectDropPosition(event: React.DragEvent<HTMLElement>): 'before' |
   return event.clientY <= rect.top + rect.height / 2 ? 'before' : 'after'
 }
 
-function normalizeProjectPathForComparison(value: string): string {
-  const normalized = value.replace(/\\/g, '/').replace(/\/+$/g, '') || value
-  return isWindows ? normalized.toLowerCase() : normalized
-}
-
 function isDriveRootComparisonPath(value: string): boolean {
-  return /^[a-z]:$/i.test(value)
+  return /^[a-z]:\/?$/i.test(value)
 }
 
 function projectPathMatches(projectKey: string, workDir: string): boolean {
-  const normalizedProjectKey = normalizeProjectPathForComparison(projectKey)
-  const normalizedWorkDir = normalizeProjectPathForComparison(workDir)
+  const normalizedProjectKey = normalizePathKey(projectKey)
+  const normalizedWorkDir = normalizePathKey(workDir)
 
   if (normalizedProjectKey === normalizedWorkDir) return true
   if (isDriveRootComparisonPath(normalizedProjectKey)) return false
@@ -2882,16 +3380,14 @@ function NavItem({
       className={`
         group/nav flex items-center text-[13px] transition-[background-color,color,box-shadow] duration-150
         focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] focus-visible:ring-offset-1 focus-visible:ring-offset-[var(--color-surface-sidebar)]
-        ${collapsed ? 'h-9 w-9 justify-center rounded-[var(--radius-control)] px-0 py-0' : 'h-[30px] w-full min-w-0 gap-2.5 rounded-[var(--radius-control)] pl-3 pr-2'}
+        ${collapsed ? 'h-9 w-9 justify-center rounded-[var(--radius-control)] px-0 py-0' : 'h-[30px] w-full min-w-0 gap-2.5 rounded-[var(--radius-control)] px-2'}
         ${active
-          ? `${SIDEBAR_ROW_RAISED}${collapsed ? '' : ' v6c-active-bar'} font-medium`
+          ? `${SIDEBAR_ROW_RAISED} font-medium`
           : 'text-[var(--color-text-secondary)] hover:bg-[var(--color-sidebar-item-hover)] hover:text-[var(--color-text-primary)]'
         }
       `}
     >
-      {/* Selected expanded nav carries the 3px terracotta leading bar via
-          `.v6c-active-bar`; on the collapsed icon rail the glyph carries it. */}
-      <span className={`flex h-4 w-4 flex-shrink-0 items-center justify-center ${active ? (collapsed ? 'text-[var(--color-brand)]' : 'text-[var(--color-text-primary)]') : 'text-[var(--color-text-tertiary)] group-hover/nav:text-[var(--color-text-secondary)]'}`}>
+      <span className={`flex h-4 w-4 flex-shrink-0 items-center justify-center ${active ? 'text-[var(--color-text-primary)]' : 'text-[var(--color-text-tertiary)] group-hover/nav:text-[var(--color-text-secondary)]'}`}>
         {icon}
       </span>
       <span className={`sidebar-copy min-w-0 flex-1 text-left ${collapsed ? 'sidebar-copy--hidden' : 'sidebar-copy--visible'}`}>

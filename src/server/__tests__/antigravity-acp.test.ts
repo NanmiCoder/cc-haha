@@ -11,12 +11,14 @@ import {
   acpModeToCcHahaPermissionMode,
   ccHahaPermissionModeToAcpMode,
   discoverAntigravity,
+  formatAntigravityAccountLabel,
   getAntigravityDiscoveredCommands,
   getAntigravityStatus,
   openAntigravityAcp,
   parseAntigravitySessionTitle,
+  readLocalAntigravityAuthSnapshot,
   resetAntigravityStatusForTests,
-  type AntigravityAcp,
+  AntigravityAcp,
 } from '../services/antigravityAcp.js'
 import { listAntigravitySkillSlashCommands } from '../api/skills.js'
 import {
@@ -27,6 +29,7 @@ import type { AntigravityBrowserUseBridge } from '../services/antigravityBrowser
 import type { AntigravityComputerUseBridge } from '../services/antigravityComputerUseBridge.js'
 import type { AntigravitySessionReferenceBridge } from '../services/antigravitySessionReferenceBridge.js'
 import { resolveSessionReferenceContext, splitSessionReferenceContext } from '../services/sessionReferenceContext.js'
+import { clearAuthorizedSessionReferences, recordAuthorizedSessionReferences } from '../services/sessionTurnEvents.js'
 import { invalidateBrowserUseConfigCache, saveBrowserUseConfig } from '../../services/browserUse/config.js'
 import { handleProvidersApi } from '../api/providers.js'
 import { startServer } from '../index.js'
@@ -91,6 +94,7 @@ let currentMode = 'default'
 let sessionId = mode === 'fresh' ? 'native-session-fresh-2' : 'native-session-1'
 let pendingPermission = null
 let activeSlowPrompt = null
+let swarmPermSeq = 0
 
 const buildConfigOptions = () => [
   {
@@ -311,6 +315,21 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
           reply(rpc.id, { stopReason: 'refusal' })
           break
         }
+        if (promptText.includes('[checkpoint-usage]')) {
+          // Matches real agy 1.5.27 CHECKPOINT summarization usage_update (pre-compact prompt + summary output).
+          update(sessionId, 'usage_update', { used: 512_967, size: 1_048_576 })
+          reply(rpc.id, {
+            stopReason: 'end_turn',
+            usage: {
+              inputTokens: 3_132,
+              cachedReadTokens: 506_292,
+              outputTokens: 3_543,
+              thoughtTokens: 65,
+              totalTokens: 512_967,
+            },
+          })
+          break
+        }
         // Matches real agy 1.5.18 silent /compact behavior: only usage_update + end_turn, zero text chunks.
         update(sessionId, 'usage_update', { used: 4200, size: 200000 })
         reply(rpc.id, { stopReason: 'end_turn', usage: { inputTokens: 0, outputTokens: 0 } })
@@ -369,6 +388,41 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
         update(sessionId, 'agent_message_chunk', { content: { type: 'text', text: 'Dedup done' } })
         update(sessionId, 'usage_update', { used: 4700, size: 200000 })
         reply(rpc.id, { stopReason: 'end_turn', usage: { inputTokens: 80, outputTokens: 20 } })
+        break
+      }
+      if (promptText.includes('[swarm-subagent-perm]')) {
+        swarmPermSeq += 1
+        const toolCallId = 'child-conv-t05:call_swarm_' + swarmPermSeq
+        const rpcPermId = 'perm-swarm-' + swarmPermSeq
+        const childCmd = {
+          sessionUpdate: 'tool_call',
+          toolCallId,
+          name: 'run_command',
+          rawInput: { CommandLine: 'ls -la', WaitMsBeforeAsync: 5000, toolSummary: 'List files' },
+          status: 'pending',
+          kind: 'execute',
+          title: 'ls -la',
+        }
+        update(sessionId, 'tool_call', childCmd)
+        pendingPermission = {
+          rpcId: rpcPermId,
+          promptId: rpc.id,
+          toolCallId,
+          toolName: 'run_command',
+        }
+        send({
+          id: rpcPermId,
+          method: 'session/request_permission',
+          params: {
+            sessionId,
+            toolCall: childCmd,
+            options: [
+              { optionId: 'allow_once_swarm', name: 'Allow once', kind: 'allow_once' },
+              { optionId: 'allow_always_swarm', name: 'Always allow ls', kind: 'allow_always' },
+              { optionId: 'reject_once_swarm', name: 'Deny', kind: 'reject_once' },
+            ],
+          },
+        })
         break
       }
       if (promptText.includes('[subagent-perm-pause]')) {
@@ -1108,9 +1162,20 @@ describe('Antigravity ACP server core & integration', () => {
       PATH: process.env.PATH,
       CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR,
       ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
+      CC_HAHA_ANTIGRAVITY_APP_DATA_DIR: process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR,
+      AGY_ADC_AUTH: process.env.AGY_ADC_AUTH,
+      GOOGLE_APPLICATION_CREDENTIALS: process.env.GOOGLE_APPLICATION_CREDENTIALS,
+      GOOGLE_CLOUD_PROJECT: process.env.GOOGLE_CLOUD_PROJECT,
+      GOOGLE_CLOUD_LOCATION: process.env.GOOGLE_CLOUD_LOCATION,
     }
     process.env.CLAUDE_CONFIG_DIR = join(sandboxDir, '.claude')
+    process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR = join(sandboxDir, '.gemini', 'antigravity-cli')
+    delete process.env.AGY_ADC_AUTH
+    delete process.env.GOOGLE_APPLICATION_CREDENTIALS
+    delete process.env.GOOGLE_CLOUD_PROJECT
+    delete process.env.GOOGLE_CLOUD_LOCATION
     await mkdir(process.env.CLAUDE_CONFIG_DIR, { recursive: true })
+    await mkdir(process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR, { recursive: true })
     resetAntigravityStatusForTests()
   })
 
@@ -1220,7 +1285,7 @@ describe('Antigravity ACP server core & integration', () => {
     })
   })
 
-  test('openAntigravityAcp passes additionalDirectories, mcpServers, systemPrompt.append, and enforces bypassPermissions launch guard', async () => {
+  test('openAntigravityAcp passes additionalDirectories, mcpServers, systemPrompt.append, and switches Turbo (bypassPermissions) in-process without --dangerously-skip-permissions', async () => {
     const fake = await installFakeAgy(sandboxDir, 'ready')
     process.env.PATH = `${fake.binDir}:/usr/bin:/bin`
     const workDir = join(sandboxDir, 'work')
@@ -1240,16 +1305,42 @@ describe('Antigravity ACP server core & integration', () => {
       expect(acp.modelId).toBe('gemini-3.8-flash')
       expect(acp.effortLevel).toBe('low')
       expect(acp.permissionMode).toBe('acceptEdits')
+      expect(acp.launchedWithBypassPermissions).toBe(false)
       expect(acp.initialAvailableCommands.map(c => c.name)).toEqual(['swarm', 'plan', 'boost'])
 
-      // Switching between supported modes works in-process
+      // Switching between all supported modes (including plan -> bypassPermissions -> default) works in-process
       await acp.setPermissionMode('auto')
       expect(acp.permissionMode).toBe('auto')
       await acp.setPermissionMode('plan')
       expect(acp.permissionMode).toBe('plan')
 
-      // Switching into bypassPermissions without launch flag MUST reject
-      await expect(acp.setPermissionMode('bypassPermissions')).rejects.toThrow('--dangerously-skip-permissions')
+      // Entering Turbo from plan resets underlying ACP mode to default and holds virtual bypassPermissions
+      await acp.setPermissionMode('bypassPermissions')
+      expect(acp.permissionMode).toBe('bypassPermissions')
+
+      // Switching model while in virtual Turbo must NOT downgrade permissionMode back to default
+      await acp.setModel('gemini-4-neon')
+      expect(acp.modelId).toBe('gemini-4-neon')
+      expect(acp.permissionMode).toBe('bypassPermissions')
+
+      // Leaving Turbo back to default succeeds in-process with zero extra mode RPC
+      const modeWritesBeforeLeave = (await fake.readWire()).filter(
+        w => w.method === 'session/set_config_option' && w.params?.configId === 'mode',
+      ).length
+      await acp.setPermissionMode('default')
+      expect(acp.permissionMode).toBe('default')
+      const modeWritesAfterLeave = (await fake.readWire()).filter(
+        w => w.method === 'session/set_config_option' && w.params?.configId === 'mode',
+      ).length
+      expect(modeWritesAfterLeave).toBe(modeWritesBeforeLeave)
+
+      // Agent-initiated non-default mode update (e.g. /plan) transitions out of virtual Turbo cleanly
+      await acp.setPermissionMode('bypassPermissions')
+      expect(acp.permissionMode).toBe('bypassPermissions')
+      expect(acp.applyObservedAcpMode('default')).toBeUndefined()
+      expect(acp.permissionMode).toBe('bypassPermissions')
+      expect(acp.applyObservedAcpMode('plan')).toBe('plan')
+      expect(acp.permissionMode).toBe('plan')
     } finally {
       acp.close()
       await acp.proc.exited
@@ -1265,10 +1356,11 @@ describe('Antigravity ACP server core & integration', () => {
       antigravity: { systemPrompt: { append: 'USE_CU_PROMPT' } },
     })
 
-    // Explicit bypassPermissions launch passes --dangerously-skip-permissions
+    // Explicit bypassPermissions launch also uses virtual Turbo (no --dangerously-skip-permissions argv)
+    // so leaving Turbo later never requires restarting the subprocess.
     const bypassAcp = await openAntigravityAcp(workDir, { permissionMode: 'bypassPermissions' })
     try {
-      expect(bypassAcp.launchedWithBypassPermissions).toBe(true)
+      expect(bypassAcp.launchedWithBypassPermissions).toBe(false)
       expect(bypassAcp.permissionMode).toBe('bypassPermissions')
     } finally {
       bypassAcp.close()
@@ -1276,7 +1368,7 @@ describe('Antigravity ACP server core & integration', () => {
     }
     const wireAfter = await fake.readWire()
     const bypassSpawn = wireAfter.filter(w => Array.isArray(w.argv)).at(-1)
-    expect(bypassSpawn?.argv).toEqual(['acp', '--process-per-session', '--dangerously-skip-permissions'])
+    expect(bypassSpawn?.argv).toEqual(['acp', '--process-per-session'])
   })
 
   test('projects Edit/Write/Bash previews, allow_always, invoke_subagent -> Agent with childId, and subagent permission attribution', async () => {
@@ -1974,7 +2066,7 @@ describe('Antigravity ACP server core & integration', () => {
     expect(fallbackCalls).toHaveLength(1)
   })
 
-  test('openAntigravityAcp rejects non-default mode when mode configOption is absent and bypassPermissions exit requires restart without set_config_option', async () => {
+  test('openAntigravityAcp rejects non-default mode when mode configOption is absent, allows in-process Turbo, and retains legacy launchedWithBypassPermissions exit guard', async () => {
     const fake = await installFakeAgy(sandboxDir, 'no-mode-config')
     process.env.PATH = `${fake.binDir}:/usr/bin:/bin`
     const workDir = join(sandboxDir, 'work-no-mode')
@@ -1994,12 +2086,13 @@ describe('Antigravity ACP server core & integration', () => {
       await defaultAcp.proc.exited
     }
 
-    // Leaving bypassPermissions on a bypassed process throws ANTIGRAVITY_BYPASS_EXIT_REQUIRES_RESTART without sending set_config_option
-    await writeFile(fake.modeFile, 'ready', 'utf8')
+    // Virtual bypassPermissions succeeds even without mode configOption and leaves cleanly to default
     const bypassAcp = await openAntigravityAcp(workDir, { permissionMode: 'bypassPermissions' })
     try {
-      await expect(bypassAcp.setPermissionMode('default')).rejects.toThrow(ANTIGRAVITY_BYPASS_EXIT_REQUIRES_RESTART)
-      await expect(bypassAcp.setPermissionMode('acceptEdits')).rejects.toThrow(ANTIGRAVITY_BYPASS_EXIT_REQUIRES_RESTART)
+      expect(bypassAcp.permissionMode).toBe('bypassPermissions')
+      await bypassAcp.setPermissionMode('default')
+      expect(bypassAcp.permissionMode).toBe('default')
+      await expect(bypassAcp.setPermissionMode('acceptEdits')).rejects.toMatchObject({ code: 'ANTIGRAVITY_UNSUPPORTED' })
       await expect(bypassAcp.setPermissionMode('dontAsk')).rejects.toMatchObject({ code: 'ANTIGRAVITY_UNSUPPORTED' })
     } finally {
       bypassAcp.close()
@@ -2007,6 +2100,81 @@ describe('Antigravity ACP server core & integration', () => {
     }
     const wire = await fake.readWire()
     expect(wire.filter(w => w.method === 'session/set_config_option' && w.params?.configId === 'mode')).toHaveLength(0)
+
+    // Defensive compatibility: a legacy process explicitly marked launchedWithBypassPermissions still refuses in-process exit
+    const rpcCalls: string[] = []
+    const legacyBypass = new AntigravityAcp(
+      {
+        request: async (method: string) => {
+          rpcCalls.push(method)
+          return {}
+        },
+      } as never,
+      {
+        sessionId: 'legacy-bypass-session',
+        modelId: 'gemini-4-neon',
+        effortLevel: 'high',
+        permissionMode: 'bypassPermissions',
+        launchedWithBypassPermissions: true,
+        supportsImages: true,
+        supportsHttpMcp: true,
+        supportsSystemPromptAppend: true,
+        supportsSessionClose: true,
+        supportsNativeFork: false,
+        authKey: 'test',
+        authEpoch: 0,
+        modeConfigId: 'mode',
+        availableModels: [],
+        availableEfforts: [],
+        availableModes: ['default', 'accept-edits', 'auto', 'plan'],
+        initialAvailableCommands: [],
+      },
+    )
+    await expect(legacyBypass.setPermissionMode('default')).rejects.toThrow(ANTIGRAVITY_BYPASS_EXIT_REQUIRES_RESTART)
+    await expect(legacyBypass.setPermissionMode('acceptEdits')).rejects.toThrow(ANTIGRAVITY_BYPASS_EXIT_REQUIRES_RESTART)
+    expect(rpcCalls).toHaveLength(0)
+
+    // Unknown initial ACP mode value (e.g. a future CLI mode 'review') must NOT be short-circuited as 'default'
+    const unknownRpcCalls: Array<{ method: string; params: Record<string, unknown> }> = []
+    const unknownModeAcp = new AntigravityAcp(
+      {
+        request: async (method: string, params: Record<string, unknown>) => {
+          unknownRpcCalls.push({ method, params })
+          return { configOptions: [{ id: 'mode', category: 'mode', type: 'select', currentValue: String(params.value) }] }
+        },
+      } as never,
+      {
+        sessionId: 'unknown-mode-session',
+        modelId: 'gemini-4-neon',
+        effortLevel: 'high',
+        permissionMode: 'default',
+        acpMode: 'review',
+        launchedWithBypassPermissions: false,
+        supportsImages: true,
+        supportsHttpMcp: true,
+        supportsSystemPromptAppend: true,
+        supportsSessionClose: true,
+        supportsNativeFork: false,
+        authKey: 'test',
+        authEpoch: 0,
+        modeConfigId: 'mode',
+        availableModels: [],
+        availableEfforts: [],
+        availableModes: ['default', 'accept-edits', 'auto', 'plan'],
+        initialAvailableCommands: [],
+      },
+    )
+    await unknownModeAcp.setPermissionMode('bypassPermissions')
+    expect(unknownModeAcp.permissionMode).toBe('bypassPermissions')
+    expect(unknownRpcCalls).toHaveLength(1)
+    expect(unknownRpcCalls[0]?.params).toMatchObject({ configId: 'mode', value: 'default' })
+
+    // Re-observing an unknown ACP mode also prevents a subsequent default switch from short-circuiting
+    expect(unknownModeAcp.applyObservedAcpMode('review')).toBeUndefined()
+    await unknownModeAcp.setPermissionMode('default')
+    expect(unknownModeAcp.permissionMode).toBe('default')
+    expect(unknownRpcCalls).toHaveLength(2)
+    expect(unknownRpcCalls[1]?.params).toMatchObject({ configId: 'mode', value: 'default' })
   })
 
   test('requestPermission merges prior tool_call fields for sparse permission payloads (CU auto-approve + Edit diff)', async () => {
@@ -2187,39 +2355,48 @@ describe('Antigravity ACP server core & integration', () => {
       expect(modelErr.code).toBe('ANTIGRAVITY_MODEL_UNAVAILABLE')
       expect(conversationService.getSessionRuntimeSelection(sessionId)?.modelId).toBe('gemini-3.8-flash')
 
-      // #4 Enter bypassPermissions -> restarts WITH --dangerously-skip-permissions & session/resume
+      // #4 Enter plan -> bypassPermissions (Turbo) stays IN-PROCESS on the same ACP PID (zero restart / resume)
+      const initialWire = await fake.readWire()
+      const initialSpawns = initialWire.filter(w => Array.isArray(w.argv))
+      expect(initialSpawns).toHaveLength(1)
+      const initialPid = initialSpawns[0]!.pid
+
+      const planEventsBeforeSwitch = received.filter(m => m.type === 'permission_mode_changed' && m.mode === 'plan').length
+      send({ type: 'set_permission_mode', mode: 'plan' })
+      await waitUntil(() => received.filter(m => m.type === 'permission_mode_changed' && m.mode === 'plan').length > planEventsBeforeSwitch)
+      // Give any duplicate in-flight current_mode_update a chance to surface and assert exactly one broadcast
+      await new Promise(resolve => setTimeout(resolve, 40))
+      expect(received.filter(m => m.type === 'permission_mode_changed' && m.mode === 'plan')).toHaveLength(planEventsBeforeSwitch + 1)
+
+      const defaultEventsBeforeTurbo = received.filter(m => m.type === 'permission_mode_changed' && m.mode === 'default').length
       send({ type: 'set_permission_mode', mode: 'bypassPermissions' })
       await waitUntil(() => received.some(m => m.type === 'permission_mode_changed' && m.mode === 'bypassPermissions'))
+      // Must NOT flash a transient 'default' mode broadcast while resetting ACP mode from plan -> default for virtual Turbo
+      expect(received.filter(m => m.type === 'permission_mode_changed' && m.mode === 'default')).toHaveLength(defaultEventsBeforeTurbo)
       let wire = await fake.readWire()
-      const enterBypassSpawn = wire.filter(w => Array.isArray(w.argv)).at(-1)
-      expect(enterBypassSpawn?.argv).toEqual(['acp', '--process-per-session', '--dangerously-skip-permissions'])
-      expect(wire.filter(w => w.method === 'session/resume').at(-1)?.params?.sessionId).toBe('native-session-1')
+      expect(wire.filter(w => Array.isArray(w.argv))).toHaveLength(1)
+      expect(wire.some(w => w.method === 'session/resume')).toBe(false)
 
-      // #4 Trigger a detached turn, then request leaving bypassPermissions while detached turn is active -> MUST defer until detached turn finishes!
+      // #4 Trigger a detached turn, then request leaving bypassPermissions while detached turn is active -> applies IN-PROCESS without killing or deferring the process!
       const completionsBeforeDetached = received.filter(m => m.type === 'message_complete').length
       send({ type: 'user_message', content: 'start [detached-after]' })
       await waitUntil(() => received.filter(m => m.type === 'message_complete').length > completionsBeforeDetached)
-      // Wait for detached turn to begin (getAntigravityTurnCompletion becomes active while activeUserTurns is empty)
       await waitUntil(() => conversationService.getAntigravityTurnCompletion(sessionId) !== undefined)
-      const spawnCountBeforeLeave = (await fake.readWire()).filter(w => Array.isArray(w.argv)).length
       send({ type: 'set_permission_mode', mode: 'default' })
-      // Should NOT have restarted immediately while detached turn is still running
-      await new Promise(resolve => setTimeout(resolve, 60))
-      expect((await fake.readWire()).filter(w => Array.isArray(w.argv)).length).toBe(spawnCountBeforeLeave)
-      // Once detached turn ends, deferred restart executes cleanly WITHOUT --dangerously-skip-permissions and with session/resume!
-      await waitUntil(() => received.some(m => m.type === 'permission_mode_changed' && m.mode === 'default'))
+      await waitUntil(() => received.filter(m => m.type === 'permission_mode_changed' && m.mode === 'default').length > defaultEventsBeforeTurbo)
+      // Wait for the detached turn to settle cleanly on the same subprocess
+      await waitUntil(() => conversationService.getAntigravityTurnCompletion(sessionId) === undefined)
       wire = await fake.readWire()
-      const leaveBypassSpawn = wire.filter(w => Array.isArray(w.argv)).at(-1)
-      expect(leaveBypassSpawn?.argv).toEqual(['acp', '--process-per-session'])
-      expect(wire.filter(w => w.method === 'session/resume').at(-1)?.params?.sessionId).toBe('native-session-1')
-      // Must never have sent set_config_option(mode) to the bypassed process!
-      const bypassPid = enterBypassSpawn!.pid
-      expect(wire.filter(w => w.pid === bypassPid && w.method === 'session/set_config_option' && w.params?.configId === 'mode')).toHaveLength(0)
+      expect(wire.filter(w => Array.isArray(w.argv))).toHaveLength(1)
+      expect(wire.filter(w => Array.isArray(w.argv))[0]?.pid).toBe(initialPid)
 
       // #12c steerAntigravitySwarmMember steers mid-turn while responding, returns busy while a permission prompt is pending, and routes + emits session_state_changed when idle
       const busyTurnDoneBefore = received.filter(m => m.type === 'message_complete').length
       send({ type: 'user_message', content: 'hold [slow-turn]' })
-      await waitUntil(() => conversationService.isAntigravityResponding(sessionId))
+      await waitUntil(() =>
+        conversationService.isAntigravityResponding(sessionId) &&
+        received.some(m => m.type === 'content_delta' && typeof m.text === 'string' && m.text.includes('Working...')),
+      )
       const midTurnSteerRes = await conversationService.steerAntigravitySwarmMember({
         teamName: 'agy-swarm-native-session-1',
         nativeSessionId: 'native-session-1',
@@ -2516,8 +2693,21 @@ describe('Antigravity ACP server core & integration', () => {
       // Context inspection reflects compacted token count
       const inspRes = await fetch(`${baseUrl}/api/sessions/${sessionId}/inspection?contextOnly=1&summaryOnly=1`)
       expect(inspRes.status).toBe(200)
-      const inspBody = await inspRes.json() as { context?: { totalTokens?: number } }
+      const inspBody = await inspRes.json() as { context?: { totalTokens?: number; percentage?: number } }
       expect(inspBody.context?.totalTokens).toBe(4200)
+
+      // Turn 2b: /compact when agy emits pre-compact CHECKPOINT summarization usage_update (512,967 / 1M = 49%)
+      // still drops Composer context inspection down to post-compact baseline + summary output (~3%).
+      const completionsBeforeCheckpointCompact = received.filter(m => m.type === 'message_complete').length
+      send({ type: 'user_message', content: '/compact [checkpoint-usage]' })
+      await waitUntil(() => received.filter(m => m.type === 'message_complete').length > completionsBeforeCheckpointCompact)
+      const checkpointInspRes = await fetch(`${baseUrl}/api/sessions/${sessionId}/inspection?contextOnly=1&summaryOnly=1`)
+      expect(checkpointInspRes.status).toBe(200)
+      const checkpointInspBody = await checkpointInspRes.json() as { context?: { totalTokens?: number; maxTokens?: number; percentage?: number } }
+      // baseline from Turn 1 (~24,000 - ceil(16 / 3.5) = 23,995) + responseOutput (3,543 - 65 = 3,478) = 27,473 (~3% of 1M, NOT 49%!)
+      expect(checkpointInspBody.context?.totalTokens).toBe(27_473)
+      expect(checkpointInspBody.context?.maxTokens).toBe(1_048_576)
+      expect(checkpointInspBody.context?.percentage).toBe(3)
 
       // Reload persistence: sessionService.getSessionMessages returns the compact boundary as a system message and omits raw '/compact' user entry
       const reloaded = await sessionService.getSessionMessages(sessionId)
@@ -2711,8 +2901,284 @@ describe('Antigravity ACP server core & integration', () => {
     expect(snapshot.totalAPIDuration).toBe(apiMs)
     expect(snapshot.totalDuration).toBe(totalMs)
     expect(snapshot.totalDecodeDuration as number).toBeGreaterThanOrEqual(35)
-    expect(snapshot.totalTtftDuration as number).toBeGreaterThanOrEqual(20)
+    // Both Step 1 (~35ms prefill) and Step 2 (~15ms prefill after Bash completed) are sampled,
+    // excluding the ~260ms permission + Bash tool wait.
+    expect(snapshot.totalTtftCount).toBe(2)
+    expect(snapshot.totalTtftDuration as number).toBeGreaterThanOrEqual(35)
+    expect(snapshot.totalTtftDuration as number).toBeLessThan(200)
+    expect(snapshot.lastTtftDuration as number).toBeGreaterThanOrEqual(8)
     expect((snapshot.models as Array<Record<string, unknown>>)[0]?.outputTokens).toBe(200)
+  })
+
+  test('exposes Antigravity ACP TTFT live mid-turn before output tokens settle and skips untimed detached chunks', async () => {
+    let onMessage: ((method: string, params: Record<string, unknown>, id?: number | string) => void) | undefined
+    let releasePrompt!: (result: Record<string, unknown>) => void
+    const promptHold = new Promise<Record<string, unknown>>(resolve => { releasePrompt = resolve })
+    let releaseFirstChunk!: () => void
+    const firstChunkSent = new Promise<void>(resolve => { releaseFirstChunk = resolve })
+
+    const fakeAcp = {
+      sessionId: 'native-ttft-live-1',
+      modelId: 'gemini-4-neon',
+      supportsImages: true,
+      isOpen: true,
+      initialAvailableCommands: [],
+      launchedWithBypassPermissions: false,
+      permissionMode: 'default' as const,
+      drained: Promise.resolve(),
+      set onMessage(fn: ((method: string, params: Record<string, unknown>, id?: number | string) => void) | undefined) {
+        onMessage = fn
+      },
+      get onMessage() {
+        return onMessage
+      },
+      async prompt() {
+        await new Promise(resolve => setTimeout(resolve, 45))
+        onMessage?.('session/update', {
+          sessionId: 'native-ttft-live-1',
+          update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Thinking...' } },
+        })
+        releaseFirstChunk()
+        return await promptHold
+      },
+      reply: () => true,
+      cancel: () => true,
+      end: () => {},
+      close: () => {},
+    }
+
+    const conv = new AntigravityConversation(
+      fakeAcp as unknown as ConstructorParameters<typeof AntigravityConversation>[0],
+      () => {},
+      async () => {},
+    )
+
+    expect(conv.send([{ type: 'text', text: 'Measure live TTFT' }], 'u-ttft-live-1')).toBe(true)
+    await firstChunkSent
+
+    // Even before prompt resolves or transcript flushes output tokens, TTFT is already final.
+    const liveSnap = conv.getSessionUsageSnapshot() as Record<string, unknown>
+    expect(liveSnap.totalTtftCount).toBe(1)
+    expect(liveSnap.totalTtftDuration as number).toBeGreaterThanOrEqual(30)
+    expect(liveSnap.lastTtftDuration).toBe(liveSnap.totalTtftDuration)
+
+    releasePrompt({ stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 50 } })
+    await conv.pendingTurnCompletion
+
+    const settledSnap = conv.getSessionUsageSnapshot() as Record<string, unknown>
+    expect(settledSnap.totalTtftCount).toBe(1)
+    expect(settledSnap.totalTtftDuration).toBe(liveSnap.totalTtftDuration)
+
+    // A detached background chunk arriving with no observed modelPhaseStart must NOT record a fake 0ms TTFT.
+    onMessage?.('session/update', {
+      sessionId: 'native-ttft-live-1',
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Detached note' } },
+    })
+    const afterDetached = conv.getSessionUsageSnapshot() as Record<string, unknown>
+    expect(afterDetached.totalTtftCount).toBe(1)
+    expect(afterDetached.totalTtftDuration).toBe(settledSnap.totalTtftDuration)
+  })
+
+  test('samples Antigravity ACP TTFT for pure tool-call steps without double-counting mixed steps', async () => {
+    let onMessage: ((method: string, params: Record<string, unknown>, id?: number | string) => void) | undefined
+
+    const fakeAcp = {
+      sessionId: 'native-ttft-tool-only-1',
+      modelId: 'gemini-4-neon',
+      supportsImages: true,
+      isOpen: true,
+      initialAvailableCommands: [],
+      launchedWithBypassPermissions: false,
+      permissionMode: 'default' as const,
+      drained: Promise.resolve(),
+      set onMessage(fn: ((method: string, params: Record<string, unknown>, id?: number | string) => void) | undefined) {
+        onMessage = fn
+      },
+      get onMessage() {
+        return onMessage
+      },
+      async prompt() {
+        // Step 1: pure tool call (no thinking or text chunk first) after ~40ms
+        await new Promise(resolve => setTimeout(resolve, 40))
+        onMessage?.('session/update', {
+          sessionId: 'native-ttft-tool-only-1',
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'call_read_1',
+            name: 'read_file',
+            status: 'in_progress',
+            rawInput: { Path: '/tmp/a.ts' },
+            title: 'Read a.ts',
+          },
+        })
+        await new Promise(resolve => setTimeout(resolve, 30))
+        onMessage?.('session/update', {
+          sessionId: 'native-ttft-tool-only-1',
+          update: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'call_read_1',
+            status: 'completed',
+            rawOutput: { content: 'ok' },
+          },
+        })
+        // Step 2: thought chunk after ~30ms followed immediately by tool_call (must count ONCE, not twice)
+        await new Promise(resolve => setTimeout(resolve, 30))
+        onMessage?.('session/update', {
+          sessionId: 'native-ttft-tool-only-1',
+          update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Editing...' } },
+        })
+        onMessage?.('session/update', {
+          sessionId: 'native-ttft-tool-only-1',
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'call_edit_2',
+            name: 'edit_file',
+            status: 'in_progress',
+            rawInput: { Path: '/tmp/a.ts' },
+            title: 'Edit a.ts',
+          },
+        })
+        await new Promise(resolve => setTimeout(resolve, 20))
+        onMessage?.('session/update', {
+          sessionId: 'native-ttft-tool-only-1',
+          update: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'call_edit_2',
+            status: 'completed',
+            rawOutput: { ok: true },
+          },
+        })
+        // Step 3: pure plan update after ~25ms
+        await new Promise(resolve => setTimeout(resolve, 25))
+        onMessage?.('session/update', {
+          sessionId: 'native-ttft-tool-only-1',
+          update: {
+            sessionUpdate: 'plan',
+            entries: [{ content: 'Verify', status: 'completed' }],
+          },
+        })
+        return { stopReason: 'end_turn', usage: { inputTokens: 200, outputTokens: 80 } }
+      },
+      reply: () => true,
+      cancel: () => true,
+      end: () => {},
+      close: () => {},
+    }
+
+    const conv = new AntigravityConversation(
+      fakeAcp as unknown as ConstructorParameters<typeof AntigravityConversation>[0],
+      () => {},
+      async () => {},
+    )
+
+    expect(conv.send([{ type: 'text', text: 'Tool only turn' }], 'u-tool-only-1')).toBe(true)
+    await conv.pendingTurnCompletion
+
+    const snap = conv.getSessionUsageSnapshot() as Record<string, unknown>
+    expect(snap.totalTtftCount).toBe(3)
+    expect(snap.totalTtftDuration as number).toBeGreaterThanOrEqual(65)
+    expect(snap.lastTtftDuration as number).toBeGreaterThanOrEqual(12)
+  })
+
+  test('does not let child subagent tool calls wake parent modelPhaseStart or pollute parent TTFT during waiting_subagent', async () => {
+    let onMessage: ((method: string, params: Record<string, unknown>, id?: number | string) => void) | undefined
+
+    const fakeAcp = {
+      sessionId: 'native-ttft-subagent-1',
+      modelId: 'gemini-4-neon',
+      supportsImages: true,
+      isOpen: true,
+      initialAvailableCommands: [],
+      launchedWithBypassPermissions: false,
+      permissionMode: 'default' as const,
+      drained: Promise.resolve(),
+      set onMessage(fn: ((method: string, params: Record<string, unknown>, id?: number | string) => void) | undefined) {
+        onMessage = fn
+      },
+      get onMessage() {
+        return onMessage
+      },
+      async prompt() {
+        // Parent step 1: ~25ms prefill -> thought -> invoke_subagent completes (launches async child)
+        await new Promise(resolve => setTimeout(resolve, 25))
+        onMessage?.('session/update', {
+          sessionId: 'native-ttft-subagent-1',
+          update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Delegating...' } },
+        })
+        onMessage?.('session/update', {
+          sessionId: 'native-ttft-subagent-1',
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'call_sub_invoke',
+            name: 'invoke_subagent',
+            status: 'in_progress',
+            rawInput: { TypeName: 'research', Role: 'Researcher', Prompt: 'Inspect' },
+            title: 'Researcher',
+          },
+        })
+        onMessage?.('session/update', {
+          sessionId: 'native-ttft-subagent-1',
+          update: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'call_sub_invoke',
+            status: 'completed',
+            rawOutput: { conversationId: 'child-conv-1' },
+          },
+        })
+        // Parent goes idle waiting for subagent (> subagentWaitFlushMs = 30ms)
+        await new Promise(resolve => setTimeout(resolve, 50))
+        // Child subagent runs a tool call (<childId>:<toolId>) while parent is still asleep
+        onMessage?.('session/update', {
+          sessionId: 'native-ttft-subagent-1',
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'child-conv-1:call_c1',
+            name: 'read_file',
+            status: 'in_progress',
+            rawInput: { Path: '/tmp/x.ts' },
+            title: 'Read x.ts',
+          },
+        })
+        await new Promise(resolve => setTimeout(resolve, 20))
+        onMessage?.('session/update', {
+          sessionId: 'native-ttft-subagent-1',
+          update: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'child-conv-1:call_c1',
+            status: 'completed',
+            rawOutput: { content: 'ok' },
+          },
+        })
+        // Child continues background reasoning for ~90ms before waking parent
+        await new Promise(resolve => setTimeout(resolve, 90))
+        onMessage?.('session/update', {
+          sessionId: 'native-ttft-subagent-1',
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Done.' } },
+        })
+        return { stopReason: 'end_turn', usage: { inputTokens: 300, outputTokens: 120 } }
+      },
+      reply: () => true,
+      cancel: () => true,
+      end: () => {},
+      close: () => {},
+    }
+
+    const conv = new AntigravityConversation(
+      fakeAcp as unknown as ConstructorParameters<typeof AntigravityConversation>[0],
+      () => {},
+      async () => {},
+      { subagentPollIntervalMs: 15, subagentWaitFlushMs: 30 },
+    )
+
+    expect(conv.send([{ type: 'text', text: 'Delegate to subagent' }], 'u-subagent-ttft-1')).toBe(true)
+    await conv.pendingTurnCompletion
+
+    const snap = conv.getSessionUsageSnapshot() as Record<string, unknown>
+    // Only parent step 1 (~25ms) should be sampled; the child's 90ms background work must NOT
+    // be recorded as a second parent TTFT.
+    expect(snap.totalTtftCount).toBe(1)
+    expect(snap.totalTtftDuration as number).toBeGreaterThanOrEqual(15)
+    expect(snap.totalTtftDuration as number).toBeLessThan(80)
   })
 
   test('context breakdown splits System & tools, MCP tools (Computer Use), and Messages using turn-1 baseline and read-only disk fallback for resumed sessions', async () => {
@@ -5430,6 +5896,13 @@ describe('Antigravity ACP server core & integration', () => {
       )
       expect(initialSparseEdit).toBeDefined()
 
+      // Stream a text chunk right before sparse Edit completes to verify flushChunk
+      // runs BEFORE the enriched tool_use (preventing duplicate text broadcast in ws/handler.ts).
+      onMessage?.('session/update', {
+        sessionId: 'native-incremental-1',
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '准备应用修改…' } },
+      })
+
       // Late completion arrives for sparse Edit -> persists enriched Edit with the SAME UUID
       onMessage?.('session/update', {
         sessionId: 'native-incremental-1',
@@ -5451,6 +5924,26 @@ describe('Antigravity ACP server core & integration', () => {
       )
       expect(editEntries.length).toBeGreaterThanOrEqual(2)
       expect(editEntries.at(-1)?.uuid).toBe(initialSparseEdit!.uuid)
+      // Live WS consumers must receive the flushed text BEFORE the enriched Edit tool_use
+      // so ws/handler.ts does not clear `unidentifiedStreamScopes` prematurely and duplicate text.
+      const flushedTextIdx = emitted.findLastIndex(e =>
+        e.type === 'assistant' &&
+        Array.isArray((e.message as { content?: unknown[] })?.content) &&
+        (e.message as { content: Array<Record<string, unknown>> }).content[0]?.text === '准备应用修改…',
+      )
+      const liveEnrichedEditIdx = emitted.findLastIndex(e =>
+        e.type === 'assistant' &&
+        Array.isArray((e.message as { content?: unknown[] })?.content) &&
+        (e.message as { content: Array<Record<string, unknown>> }).content[0]?.id === 'call_sparse_edit',
+      )
+      expect(flushedTextIdx).toBeGreaterThanOrEqual(0)
+      expect(liveEnrichedEditIdx).toBeGreaterThan(flushedTextIdx)
+      const liveEnrichedEdit = emitted[liveEnrichedEditIdx]
+      expect((liveEnrichedEdit?.message as { content: Array<{ input?: Record<string, unknown> }> })?.content[0]?.input).toMatchObject({
+        file_path: '/repo/app.ts',
+        old_string: 'old()',
+        new_string: 'new()',
+      })
 
       // 3. Streaming text that pauses > chunkIdleFlushMs persists a cumulative checkpoint
       //    under a stable UUID without emitting content_block_stop, then merges cleanly when resumed.
@@ -5491,11 +5984,9 @@ describe('Antigravity ACP server core & integration', () => {
         Array.isArray(m.content) &&
         m.content.some(b => typeof b === 'object' && b !== null && (b as Record<string, unknown>).type === 'text'),
       )
-      expect(assistantTextMsgs).toHaveLength(1)
-      expect((assistantTextMsgs[0]!.content as Array<Record<string, unknown>>)[0]).toMatchObject({
-        type: 'text',
-        text: 'Part 1\n```ts\nconst x = 1\n```',
-      })
+      expect(
+        assistantTextMsgs.map(m => (m.content as Array<{ text?: string }>)[0]?.text),
+      ).toEqual(['准备应用修改…', 'Part 1\n```ts\nconst x = 1\n```'])
       const editHistoryMsgs = history.messages.filter(m =>
         m.type === 'tool_use' &&
         Array.isArray(m.content) &&
@@ -6860,12 +7351,24 @@ describe('Antigravity ACP server core & integration', () => {
             params: { name: 'ReadSession', arguments: { sessionId: targetSessionId } },
           }),
         })
-        const json = await res.json() as { result: { content: Array<{ text: string }> } }
-        return json.result.content[0]!.text
+        const json = await res.json() as { result: { isError?: boolean; content: Array<{ text: string }> } }
+        return { isError: json.result.isError, text: json.result.content[0]!.text }
       }
 
-      expect(await callRead(2, claudeRef.sessionId)).toContain('Metrics server listens on port 9182.')
-      expect(await callRead(3, agyRef.sessionId)).toContain('We picked Valkey with LRU eviction.')
+      // Default session isolation: unreferenced sessions cannot be read before explicit @ reference
+      const unauthRead = await callRead(2, claudeRef.sessionId)
+      expect(unauthRead.isError).toBe(true)
+      expect(unauthRead.text).toContain('isolated by default')
+
+      // Once explicitly @-referenced by the user, both Claude Code and Antigravity sessions are readable
+      recordAuthorizedSessionReferences(mainSession.sessionId, [claudeRef.sessionId, agyRef.sessionId])
+      const claudeRead = await callRead(3, claudeRef.sessionId)
+      expect(claudeRead.isError).toBeUndefined()
+      expect(claudeRead.text).toContain('Metrics server listens on port 9182.')
+      const agyRead = await callRead(4, agyRef.sessionId)
+      expect(agyRead.isError).toBeUndefined()
+      expect(agyRead.text).toContain('We picked Valkey with LRU eviction.')
+      clearAuthorizedSessionReferences(mainSession.sessionId)
 
       // 2. Restart -> session/resume also injects cc-haha-session-reference MCP + systemPromptAppend
       await conversationService.stopSessionAndWait(mainSession.sessionId, undefined, { requireExit: true })
@@ -6935,6 +7438,1119 @@ describe('Antigravity ACP server core & integration', () => {
       await conversationService.stopAllSessionsAndWait(2_000)
     }
   }, 25_000)
+
+  test('readLocalAntigravityAuthSnapshot extracts non-secret identity, ignores access-token refreshes, and handles ADC and fingerprint fallbacks', async () => {
+    const appDir = process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR!
+    const tokenFile = join(appDir, 'antigravity-oauth-token')
+
+    // Missing file -> authKey 'none'
+    expect(readLocalAntigravityAuthSnapshot()).toEqual({ authKey: 'none' })
+
+    // Consumer OAuth token with id_token_email
+    await writeFile(tokenFile, JSON.stringify({
+      token: {
+        access_token: 'access-1',
+        token_type: 'Bearer',
+        refresh_token: 'refresh-alice',
+        expiry: '2026-12-07T22:40:00Z',
+      },
+      auth_method: 'consumer',
+      id_token_email: 'alice@example.com',
+      writer_id: 'writer-1',
+    }), 'utf8')
+
+    const snapA1 = readLocalAntigravityAuthSnapshot()
+    expect(snapA1.authKey).toMatch(/^oauth:[0-9a-f]{64}$/)
+    expect(snapA1.account?.email).toBe('alice@example.com')
+    expect(snapA1.account?.authMethod).toBe('consumer')
+    expect(snapA1.account?.fingerprint).toMatch(/^[0-9a-f]{8}$/)
+    expect(JSON.stringify(snapA1)).not.toContain('access-1')
+    expect(JSON.stringify(snapA1)).not.toContain('refresh-alice')
+    expect(formatAntigravityAccountLabel(snapA1.account)).toBe('alice@example.com')
+
+    // Routine access_token / expiry / writer_id refresh for the SAME account keeps identical authKey
+    await writeFile(tokenFile, JSON.stringify({
+      token: {
+        access_token: 'access-2-refreshed',
+        token_type: 'Bearer',
+        refresh_token: 'refresh-alice',
+        expiry: '2026-12-07T23:40:00Z',
+      },
+      auth_method: 'consumer',
+      id_token_email: 'alice@example.com',
+      writer_id: 'writer-2',
+    }), 'utf8')
+    const snapA2 = readLocalAntigravityAuthSnapshot()
+    expect(snapA2.authKey).toBe(snapA1.authKey)
+    expect(snapA2.account).toEqual(snapA1.account)
+
+    // Switching to Account B changes authKey and email
+    await writeFile(tokenFile, JSON.stringify({
+      token: {
+        access_token: 'access-bob',
+        token_type: 'Bearer',
+        refresh_token: 'refresh-bob',
+        expiry: '2026-12-07T23:40:00Z',
+      },
+      auth_method: 'consumer',
+      id_token_email: 'bob@example.com',
+      writer_id: 'writer-3',
+    }), 'utf8')
+    const snapB = readLocalAntigravityAuthSnapshot()
+    expect(snapB.authKey).not.toBe(snapA1.authKey)
+    expect(snapB.account?.email).toBe('bob@example.com')
+
+    // Token without id_token_email falls back to non-secret short fingerprint
+    await writeFile(tokenFile, JSON.stringify({
+      token: { refresh_token: 'refresh-no-email', access_token: 'access-no-email' },
+      auth_method: 'enterprise',
+    }), 'utf8')
+    const snapNoEmail = readLocalAntigravityAuthSnapshot()
+    expect(snapNoEmail.account?.email).toBeUndefined()
+    expect(snapNoEmail.account?.authMethod).toBe('enterprise')
+    expect(snapNoEmail.account?.fingerprint).toMatch(/^[0-9a-f]{8}$/)
+    expect(formatAntigravityAccountLabel(snapNoEmail.account)).toBe(`#${snapNoEmail.account!.fingerprint}`)
+
+    // ADC environment mode with service account JSON
+    const adcFile = join(sandboxDir, 'adc-sa.json')
+    await writeFile(adcFile, JSON.stringify({ client_email: 'ci-bot@my-project.iam.gserviceaccount.com' }), 'utf8')
+    const snapAdc = readLocalAntigravityAuthSnapshot({
+      AGY_ADC_AUTH: '1',
+      GOOGLE_APPLICATION_CREDENTIALS: adcFile,
+      GOOGLE_CLOUD_PROJECT: 'my-project',
+    })
+    expect(snapAdc.authKey).toMatch(/^adc:[0-9a-f]{64}$/)
+    expect(snapAdc.account?.email).toBe('ci-bot@my-project.iam.gserviceaccount.com')
+    expect(snapAdc.account?.authMethod).toBe('adc')
+    expect(formatAntigravityAccountLabel(snapAdc.account)).toBe('ci-bot@my-project.iam.gserviceaccount.com')
+  })
+
+  test('external Antigravity account switch invalidates cached status/tier, tags Account A quota error, and reconnects the same WS session onto Account B', async () => {
+    const appDir = process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR!
+    const tokenFile = join(appDir, 'antigravity-oauth-token')
+    const binDir = join(sandboxDir, 'account-switch-bin')
+    const wireFile = join(sandboxDir, 'account-switch-wire.jsonl')
+    const stateFile = join(sandboxDir, 'account-switch-state.json')
+    const workDir = join(sandboxDir, 'account-switch-work')
+    await mkdir(binDir, { recursive: true })
+    await mkdir(workDir, { recursive: true })
+
+    // Fake agy binary that captures the OAuth token ONCE at process startup (matching real agy acp --process-per-session):
+    // - Account A (alice@example.com): Google AI Pro tier, always returns Individual quota reached on session/prompt
+    // - Account B (bob@example.com): no tier (verifies stale tier from Account A never leaks!), replies with bound email
+    // - No token: returns -32000 Authentication required
+    const fakeScript = String.raw`#!${process.execPath}
+import { appendFileSync, readFileSync } from 'node:fs'
+import { createInterface } from 'node:readline'
+
+const wireFile = ${JSON.stringify(wireFile)}
+const stateFile = ${JSON.stringify(stateFile)}
+const tokenFile = ${JSON.stringify(tokenFile)}
+
+function readTokenEmail() {
+  try {
+    const parsed = JSON.parse(readFileSync(tokenFile, 'utf8'))
+    return typeof parsed?.id_token_email === 'string' ? parsed.id_token_email : null
+  } catch {
+    return null
+  }
+}
+
+function readState() {
+  try { return JSON.parse(readFileSync(stateFile, 'utf8')) } catch { return {} }
+}
+
+// Capture credentials ONCE at process start, just like real agy acp --process-per-session
+const boundEmail = readTokenEmail()
+const send = (frame) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n')
+const log = (entry) => appendFileSync(wireFile, JSON.stringify({ pid: process.pid, boundEmail, ...entry }) + '\n')
+
+for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
+  if (!line.trim()) continue
+  const rpc = JSON.parse(line)
+  log({ method: rpc.method, params: rpc.params })
+  if (rpc.method === 'initialize') {
+    send({
+      id: rpc.id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: 'Antigravity ACP Server', version: '1.5.26' },
+        agentCapabilities: {
+          sessionCapabilities: { resume: {}, close: {} },
+          mcpCapabilities: { http: true },
+          _meta: { antigravity: { tier: true, systemPrompt: { append: true } } },
+        },
+      },
+    })
+    continue
+  }
+  if (rpc.method === 'session/new' || rpc.method === 'session/resume') {
+    if (!boundEmail) {
+      send({ id: rpc.id, error: { code: -32000, message: 'Authentication required' } })
+      continue
+    }
+    const st = readState()
+    if (rpc.method === 'session/resume' && st.rejectResume) {
+      send({ id: rpc.id, error: { code: -32002, message: 'Session belongs to another account' } })
+      continue
+    }
+    const meta = boundEmail === 'alice@example.com'
+      ? { antigravity: { tier: { id: 'pro', name: 'Google AI Pro' } } }
+      : {}
+    send({
+      id: rpc.id,
+      result: {
+        sessionId: rpc.method === 'session/resume' ? rpc.params.sessionId : 'native-acct-switch-1',
+        ...(Object.keys(meta).length ? { _meta: meta } : {}),
+        configOptions: [
+          {
+            id: 'model',
+            category: 'model',
+            type: 'select',
+            currentValue: 'claude-opus-5-5',
+            options: [{ value: 'claude-opus-5-5', name: 'Claude Opus 5.5' }],
+          },
+          {
+            id: 'mode',
+            category: 'mode',
+            type: 'select',
+            currentValue: 'default',
+            options: [{ value: 'default', name: 'Default' }],
+          },
+        ],
+      },
+    })
+    continue
+  }
+  if (rpc.method === 'session/prompt') {
+    if (boundEmail === 'alice@example.com') {
+      send({
+        method: 'session/update',
+        params: {
+          sessionId: rpc.params.sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: {
+              type: 'text',
+              text: '\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h23m51s.\n',
+            },
+          },
+        },
+      })
+      send({ id: rpc.id, result: { stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 0 } } })
+      continue
+    }
+    send({
+      method: 'session/update',
+      params: {
+        sessionId: rpc.params.sessionId,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'Handled by ' + boundEmail },
+        },
+      },
+    })
+    send({ id: rpc.id, result: { stopReason: 'end_turn', usage: { inputTokens: 15, outputTokens: 8 } } })
+    continue
+  }
+  send({ id: rpc.id, result: {} })
+}
+`
+    const agyBin = join(binDir, 'agy')
+    await writeFile(agyBin, fakeScript, 'utf8')
+    await chmod(agyBin, 0o755)
+    await writeFile(stateFile, JSON.stringify({ rejectResume: false }), 'utf8')
+    process.env.PATH = `${binDir}:/usr/bin:/bin`
+
+    // 1. Sign in as Account A (alice@example.com) and discover status
+    await writeFile(tokenFile, JSON.stringify({
+      token: { access_token: 'tok-a1', refresh_token: 'ref-a', expiry: '2026-12-07T23:00:00Z' },
+      auth_method: 'consumer',
+      id_token_email: 'alice@example.com',
+      writer_id: 'w1',
+    }), 'utf8')
+
+    const statusA = await discoverAntigravity()
+    expect(statusA.status).toBe('ready')
+    expect(statusA.tier?.name).toBe('Google AI Pro')
+    expect(statusA.account?.email).toBe('alice@example.com')
+
+    // Routine access_token refresh for Account A must NOT invalidate cached ready status
+    await writeFile(tokenFile, JSON.stringify({
+      token: { access_token: 'tok-a2', refresh_token: 'ref-a', expiry: '2026-12-08T00:00:00Z' },
+      auth_method: 'consumer',
+      id_token_email: 'alice@example.com',
+      writer_id: 'w2',
+    }), 'utf8')
+    expect(getAntigravityStatus().status).toBe('ready')
+    expect(getAntigravityStatus().account?.email).toBe('alice@example.com')
+
+    // 2. Start a real WS session under Account A -> Turn 1 hits Account A's quota error (tagged with alice@example.com)
+    const server = startServer(0, '127.0.0.1')
+    const baseUrl = `http://127.0.0.1:${server.port}`
+    const wsBaseUrl = `ws://127.0.0.1:${server.port}`
+    let ws: WebSocket | undefined
+    try {
+      const createRes = await fetch(`${baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          workDir,
+          providerId: ANTIGRAVITY_PROVIDER_ID,
+          modelId: 'claude-opus-5-5',
+          permissionMode: 'default',
+        }),
+      })
+      expect(createRes.status).toBe(201)
+      const { sessionId } = await createRes.json() as { sessionId: string }
+
+      const received: ServerMessage[] = []
+      ws = new WebSocket(`${wsBaseUrl}/ws/${sessionId}`)
+      await new Promise<void>((resolve, reject) => {
+        ws!.onopen = () => resolve()
+        ws!.onerror = () => reject(new Error('WS failed to connect'))
+      })
+      ws.onmessage = (event) => {
+        received.push(JSON.parse(String(event.data)) as ServerMessage)
+      }
+      const send = (msg: ClientMessage) => ws!.send(JSON.stringify(msg))
+
+      send({ type: 'user_message', content: 'Turn 1 under Account A' })
+      await waitUntil(() => received.some(m => m.type === 'message_complete'))
+
+      const quotaErr = received.find(m => m.type === 'error' && m.code === 'ANTIGRAVITY_TURN_FAILED')
+      expect(quotaErr).toBeDefined()
+      expect((quotaErr as { message?: string }).message).toContain('Individual quota reached')
+      expect((quotaErr as { message?: string }).message).toContain('Account: alice@example.com')
+      expect(conversationService.needsAntigravityAccountRestart(sessionId)).toBe(false)
+
+      // Routine access_token refresh for Account A must NOT request a session restart
+      await writeFile(tokenFile, JSON.stringify({
+        token: { access_token: 'tok-a3', refresh_token: 'ref-a', expiry: '2026-12-08T01:00:00Z' },
+        auth_method: 'consumer',
+        id_token_email: 'alice@example.com',
+        writer_id: 'w3',
+      }), 'utf8')
+      expect(conversationService.needsAntigravityAccountRestart(sessionId)).toBe(false)
+
+      // 3. Externally switch to Account B (bob@example.com)
+      await writeFile(tokenFile, JSON.stringify({
+        token: { access_token: 'tok-b1', refresh_token: 'ref-b', expiry: '2026-12-08T02:00:00Z' },
+        auth_method: 'consumer',
+        id_token_email: 'bob@example.com',
+        writer_id: 'w4',
+      }), 'utf8')
+
+      // Status cache invalidates immediately and exposes Account B without Account A's stale tier
+      const afterSwitchCached = getAntigravityStatus()
+      expect(afterSwitchCached.status).toBe('unchecked')
+      expect(afterSwitchCached.tier).toBeUndefined()
+      expect(afterSwitchCached.account?.email).toBe('bob@example.com')
+
+      // Refresh status probes Account B and does NOT carry over Account A's Google AI Pro tier
+      const statusB = await discoverAntigravity({ force: true })
+      expect(statusB.status).toBe('ready')
+      expect(statusB.account?.email).toBe('bob@example.com')
+      expect(statusB.tier).toBeUndefined()
+
+      // Running idle session detects the account switch
+      expect(conversationService.needsAntigravityAccountRestart(sessionId)).toBe(true)
+
+      // 4. Send Turn 2 in the SAME session -> reconnects via session/resume under Account B!
+      const completesBeforeTurn2 = received.filter(m => m.type === 'message_complete').length
+      send({ type: 'user_message', content: 'Turn 2 under Account B' })
+      await waitUntil(() => received.filter(m => m.type === 'message_complete').length > completesBeforeTurn2)
+
+      expect(conversationService.needsAntigravityAccountRestart(sessionId)).toBe(false)
+      expect(conversationService.getAntigravitySessionAccount(sessionId)?.email).toBe('bob@example.com')
+
+      const switchNotice = received.find(
+        m => m.type === 'system_notification' && m.subtype === 'antigravity_account_switched',
+      ) as { data?: { previousAccount?: string; currentAccount?: string } } | undefined
+      expect(switchNotice?.data).toEqual({
+        previousAccount: 'alice@example.com',
+        currentAccount: 'bob@example.com',
+      })
+
+      const assistantReplies = received
+        .filter(m => m.type === 'content_delta' && typeof m.text === 'string')
+        .map(m => (m as { text: string }).text)
+        .join('')
+      expect(assistantReplies).toContain('Handled by bob@example.com')
+
+      const wireLines = (await readFile(wireFile, 'utf8'))
+        .trim()
+        .split('\n')
+        .map(line => JSON.parse(line) as { pid: number; boundEmail: string | null; method: string })
+      const turn1Prompt = wireLines.find(entry => entry.method === 'session/prompt' && entry.boundEmail === 'alice@example.com')
+      const turn2Resume = wireLines.find(entry => entry.method === 'session/resume' && entry.boundEmail === 'bob@example.com')
+      const turn2Prompt = wireLines.find(entry => entry.method === 'session/prompt' && entry.boundEmail === 'bob@example.com')
+      expect(turn1Prompt).toBeDefined()
+      expect(turn2Resume).toBeDefined()
+      expect(turn2Prompt).toBeDefined()
+      expect(turn2Prompt!.pid).not.toBe(turn1Prompt!.pid)
+
+      // 5. Switch to Account C when CLI rejects cross-account session/resume -> clear actionable error naming the switch
+      await writeFile(stateFile, JSON.stringify({ rejectResume: true }), 'utf8')
+      await writeFile(tokenFile, JSON.stringify({
+        token: { access_token: 'tok-c1', refresh_token: 'ref-c', expiry: '2026-12-08T03:00:00Z' },
+        auth_method: 'consumer',
+        id_token_email: 'carol@example.com',
+        writer_id: 'w5',
+      }), 'utf8')
+      expect(conversationService.needsAntigravityAccountRestart(sessionId)).toBe(true)
+
+      send({ type: 'user_message', content: 'Turn 3 with rejected resume' })
+      await waitUntil(() => received.some(m => m.type === 'error' && m.code === 'ANTIGRAVITY_RESUME_FAILED'))
+      const resumeErr = received.find(m => m.type === 'error' && m.code === 'ANTIGRAVITY_RESUME_FAILED') as { message?: string }
+      expect(resumeErr.message).toContain('bob@example.com')
+      expect(resumeErr.message).toContain('carol@example.com')
+      expect(resumeErr.message).toContain('Start a new chat')
+    } finally {
+      ws?.close()
+      await conversationService.stopAllSessionsAndWait(2_000)
+      server.stop(true)
+    }
+  }, 25_000)
+  test('bypassPermissions (Turbo) auto-approves non-interactive subagent permissions with allow_once while preserving interactive questions, allow_always safety, reject fallback, and file snapshots', async () => {
+    const workDir = join(sandboxDir, 'work-turbo-unit')
+    const appDataDir = join(sandboxDir, 'agy-appdata-turbo-unit')
+    const targetFile = join(workDir, 'edited.txt')
+    await mkdir(workDir, { recursive: true })
+    await writeFile(targetFile, 'before\n', 'utf8')
+    const swarmDir = join(appDataDir, 'brain', 'native-turbo-unit', '.system_generated', 'swarm')
+    await mkdir(swarmDir, { recursive: true })
+    await writeFile(join(swarmDir, 'members.json'), JSON.stringify({
+      members: {
+        't05-old-reduction': { conversation_id: 'child-conv-t05' },
+      },
+    }), 'utf8')
+
+    let onMessage: ((method: string, params: Record<string, unknown>, id?: number | string) => void) | undefined
+    const promptResolvers: Array<(value: Record<string, unknown>) => void> = []
+    const replies: Array<{ id: number | string; result?: Record<string, unknown>; errorCode?: number }> = []
+    const emitted: Record<string, unknown>[] = []
+    const appended: Record<string, unknown>[] = []
+
+    const unitAcp = {
+      sessionId: 'native-turbo-unit',
+      modelId: 'gemini-4-neon',
+      supportsImages: true,
+      supportsHttpMcp: true,
+      supportsSystemPromptAppend: true,
+      isOpen: true,
+      initialAvailableCommands: [],
+      launchedWithBypassPermissions: true,
+      permissionMode: 'bypassPermissions' as 'default' | 'bypassPermissions',
+      drained: Promise.resolve(),
+      set onMessage(fn: typeof onMessage) { onMessage = fn },
+      get onMessage() { return onMessage },
+      prompt: () => new Promise<Record<string, unknown>>(resolve => { promptResolvers.push(resolve) }),
+      reply: (id: number | string, result?: Record<string, unknown>, errorCode?: number) => {
+        replies.push({ id, result, errorCode })
+        return true
+      },
+      cancel: () => {
+        const resolve = promptResolvers.pop()
+        if (resolve) setTimeout(() => resolve({ stopReason: 'cancelled' }), 5)
+        return true
+      },
+      end: () => {},
+      close: () => {},
+    }
+
+    const conv = new AntigravityConversation(
+      unitAcp as unknown as ConstructorParameters<typeof AntigravityConversation>[0],
+      msg => emitted.push(msg),
+      async entries => { appended.push(...entries) },
+      {
+        sessionId: 'turbo-unit-session',
+        workDir,
+        antigravityAppDataDir: appDataDir,
+      },
+    )
+
+    expect(conv.send([{ type: 'text', text: 'Run swarm task in Turbo' }], 'u-turbo-1')).toBe(true)
+    await waitUntil(() => promptResolvers.length === 1)
+
+    // 1. Subagent run_command with both allow_once and allow_always auto-approves with allow_once ONLY
+    onMessage?.('session/request_permission', {
+      sessionId: 'native-turbo-unit',
+      toolCall: {
+        toolCallId: 'child-conv-t05:call_cmd_1',
+        name: 'run_command',
+        title: 'ls -la',
+        rawInput: { CommandLine: 'ls -la', toolSummary: 'List files' },
+        status: 'pending',
+      },
+      options: [
+        { optionId: 'allow_always_cmd', name: 'Always allow ls', kind: 'allow_always' },
+        { optionId: 'allow_once_cmd', name: 'Allow once', kind: 'allow_once' },
+        { optionId: 'reject_once_cmd', name: 'Deny', kind: 'reject_once' },
+      ],
+    }, 'perm-cmd-1')
+
+    expect(replies).toContainEqual({
+      id: 'perm-cmd-1',
+      result: { outcome: { outcome: 'selected', optionId: 'allow_once_cmd' } },
+      errorCode: undefined,
+    })
+    expect(emitted.filter(m => m.type === 'control_request')).toHaveLength(0)
+    const cmdToolUse = emitted.find(m => {
+      const blocks = (m.message as { content?: Array<Record<string, unknown>> } | undefined)?.content
+      return blocks?.some(b => b.type === 'tool_use' && b.id === 'child-conv-t05:call_cmd_1')
+    })
+    expect(cmdToolUse).toBeDefined()
+    expect(((cmdToolUse!.message as { content: Array<Record<string, unknown>> }).content)[0]!).toMatchObject({
+      name: 'Bash',
+      input: {
+        command: 'ls -la',
+        description: 'List files',
+      },
+    })
+    onMessage?.('session/update', {
+      sessionId: 'native-turbo-unit',
+      update: { sessionUpdate: 'tool_call_update', toolCallId: 'child-conv-t05:call_cmd_1', status: 'completed', rawOutput: { output: 'edited.txt' } },
+    })
+
+    // 2. Subagent edit_file after sparse tool_call auto-approves with allow_once AND records pre-edit file snapshot
+    onMessage?.('session/update', {
+      sessionId: 'native-turbo-unit',
+      update: {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'child-conv-t05:call_edit_1',
+        name: 'edit_file',
+        title: 'Edit edited.txt',
+        status: 'in_progress',
+      },
+    })
+    onMessage?.('session/request_permission', {
+      sessionId: 'native-turbo-unit',
+      toolCall: {
+        toolCallId: 'child-conv-t05:call_edit_1',
+        name: 'edit_file',
+        rawInput: { Path: targetFile, Target: 'before', Replacement: 'after' },
+        status: 'pending',
+      },
+      options: [
+        { optionId: 'allow_once_edit', name: 'Allow once', kind: 'allow_once' },
+        { optionId: 'allow_always_edit', name: 'Always allow edits', kind: 'allow_always' },
+        { optionId: 'reject_once_edit', name: 'Deny', kind: 'reject_once' },
+      ],
+    }, 'perm-edit-1')
+
+    expect(replies).toContainEqual({
+      id: 'perm-edit-1',
+      result: { outcome: { outcome: 'selected', optionId: 'allow_once_edit' } },
+      errorCode: undefined,
+    })
+    expect(emitted.filter(m => m.type === 'control_request')).toHaveLength(0)
+    await writeFile(targetFile, 'after\n', 'utf8')
+    onMessage?.('session/update', {
+      sessionId: 'native-turbo-unit',
+      update: { sessionUpdate: 'tool_call_update', toolCallId: 'child-conv-t05:call_edit_1', status: 'completed', rawOutput: {} },
+    })
+
+    // 3. Subagent interactive <childId>:interaction_* question MUST still prompt even in Turbo
+    onMessage?.('session/request_permission', {
+      sessionId: 'native-turbo-unit',
+      toolCall: {
+        toolCallId: 'child-conv-t05:interaction_q1',
+        title: 'Pick deploy target',
+        rawInput: { question: 'Pick deploy target' },
+        status: 'pending',
+      },
+      options: [
+        { optionId: 'opt_staging', name: 'Staging', kind: 'allow_once' },
+        { optionId: 'opt_prod', name: 'Production', kind: 'allow_once' },
+      ],
+    }, 'perm-inter-1')
+
+    const interactionReqs = emitted.filter(m => m.type === 'control_request') as Array<{ request_id: string; request: Record<string, unknown> }>
+    expect(interactionReqs).toHaveLength(1)
+    expect(interactionReqs[0]!.request.tool_name).toBe('AskUserQuestion')
+    expect(interactionReqs[0]!.request.subagent_name).toBe('t05-old-reduction')
+    expect(conv.respond(interactionReqs[0]!.request_id, true, { answers: { 'Pick deploy target': 'Staging' } })).toBe(true)
+    expect(replies).toContainEqual({
+      id: 'perm-inter-1',
+      result: { outcome: { outcome: 'selected', optionId: 'opt_staging' } },
+      errorCode: undefined,
+    })
+
+    // 4. Native elicitation/create question MUST still prompt in Turbo
+    onMessage?.('elicitation/create', {
+      sessionId: 'native-turbo-unit',
+      toolCallId: 'call_elicit_turbo',
+      mode: 'form',
+      message: 'The agent has a question.',
+      requestedSchema: {
+        type: 'object',
+        properties: {
+          q1: {
+            type: 'string',
+            title: 'Release channel',
+            oneOf: [
+              { const: 'beta', title: 'Beta' },
+              { const: 'stable', title: 'Stable' },
+            ],
+          },
+          q1_other: { type: 'string', title: 'Other' },
+        },
+        required: ['q1'],
+      },
+    }, 'elicit-turbo-1')
+    const afterElicitReqs = emitted.filter(m => m.type === 'control_request') as Array<{ request_id: string; request: Record<string, unknown> }>
+    expect(afterElicitReqs).toHaveLength(2)
+    expect(afterElicitReqs[1]!.request.tool_name).toBe('AskUserQuestion')
+    expect(conv.respond(afterElicitReqs[1]!.request_id, true, { answers: { 'Release channel': 'Beta' } })).toBe(true)
+    expect(replies).toContainEqual({
+      id: 'elicit-turbo-1',
+      result: { action: 'accept', content: { q1: 'beta' } },
+      errorCode: undefined,
+    })
+
+    // 5. Permission with ONLY allow_always (no allow_once) MUST NOT silently promote to persistent allow_always
+    onMessage?.('session/request_permission', {
+      sessionId: 'native-turbo-unit',
+      toolCall: {
+        toolCallId: 'child-conv-t05:call_perm_only_always',
+        name: 'run_command',
+        title: 'Persistent grant',
+        rawInput: { CommandLine: 'chmod +x script.sh' },
+        status: 'pending',
+      },
+      options: [
+        { optionId: 'allow_always_only', name: 'Always allow chmod', kind: 'allow_always' },
+        { optionId: 'reject_only', name: 'Deny', kind: 'reject_once' },
+      ],
+    }, 'perm-always-only')
+
+    const afterAlwaysOnlyReqs = emitted.filter(m => m.type === 'control_request') as Array<{ request_id: string; request: Record<string, unknown> }>
+    expect(afterAlwaysOnlyReqs).toHaveLength(3)
+    expect(afterAlwaysOnlyReqs[2]!.request.tool_name).toBe('Bash')
+    expect(afterAlwaysOnlyReqs[2]!.request.subagent_name).toBe('t05-old-reduction')
+    expect(replies.some(r => r.id === 'perm-always-only')).toBe(false)
+    expect(conv.respond(afterAlwaysOnlyReqs[2]!.request_id, false)).toBe(true)
+    expect(replies).toContainEqual({
+      id: 'perm-always-only',
+      result: { outcome: { outcome: 'selected', optionId: 'reject_only' } },
+      errorCode: undefined,
+    })
+
+    // 6. Permission with no allow options falls back to reject_once without emitting a card
+    onMessage?.('session/request_permission', {
+      sessionId: 'native-turbo-unit',
+      toolCall: {
+        toolCallId: 'child-conv-t05:call_reject_only',
+        name: 'run_command',
+        title: 'Blocked command',
+        rawInput: { CommandLine: 'rm -rf /' },
+        status: 'pending',
+      },
+      options: [
+        { optionId: 'reject_blocked', name: 'Deny', kind: 'reject_once' },
+      ],
+    }, 'perm-reject-only')
+    expect(emitted.filter(m => m.type === 'control_request')).toHaveLength(3)
+    expect(replies).toContainEqual({
+      id: 'perm-reject-only',
+      result: { outcome: { outcome: 'selected', optionId: 'reject_blocked' } },
+      errorCode: undefined,
+    })
+
+    // 7. Non-bypass mode still prompts for subagent commands
+    unitAcp.permissionMode = 'default'
+    onMessage?.('session/request_permission', {
+      sessionId: 'native-turbo-unit',
+      toolCall: {
+        toolCallId: 'child-conv-t05:call_cmd_default',
+        name: 'run_command',
+        title: 'grep foo',
+        rawInput: { CommandLine: 'grep foo .' },
+        status: 'pending',
+      },
+      options: [
+        { optionId: 'allow_once_default', name: 'Allow once', kind: 'allow_once' },
+        { optionId: 'reject_once_default', name: 'Deny', kind: 'reject_once' },
+      ],
+    }, 'perm-default-1')
+    const afterDefaultReqs = emitted.filter(m => m.type === 'control_request') as Array<{ request_id: string; request: Record<string, unknown> }>
+    expect(afterDefaultReqs).toHaveLength(4)
+    expect(afterDefaultReqs[3]!.request.tool_name).toBe('Bash')
+    expect(afterDefaultReqs[3]!.request.subagent_name).toBe('t05-old-reduction')
+    expect(conv.respond(afterDefaultReqs[3]!.request_id, true)).toBe(true)
+
+    promptResolvers.pop()?.({ stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 25 } })
+    await conv.pendingTurnCompletion
+
+    // Verify file-history-snapshot recorded the auto-approved sparse edit's pre-edit state
+    const snapshotEntry = appended.find(e => e.type === 'file-history-snapshot') as {
+      snapshot?: { trackedFileBackups?: Record<string, { backupFileName?: string | null }> }
+    } | undefined
+    expect(snapshotEntry).toBeDefined()
+    const backups = snapshotEntry?.snapshot?.trackedFileBackups ?? {}
+    expect(Object.keys(backups).some(key => key.endsWith('edited.txt'))).toBe(true)
+  })
+
+  test('WS Turbo (bypassPermissions) auto-approves subagent commands on initial launch and after mid-turn switch to Turbo, and restores approval prompts after leaving Turbo', async () => {
+    const fake = await installFakeAgy(sandboxDir, 'ready')
+    process.env.PATH = `${fake.binDir}:/usr/bin:/bin`
+    const workDir = join(sandboxDir, 'work-turbo-ws')
+    const appDataDir = join(sandboxDir, 'agy-appdata-turbo-ws')
+    const prevAppDataDir = process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR
+    process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR = appDataDir
+    await mkdir(workDir, { recursive: true })
+    const swarmDir = join(appDataDir, 'brain', 'native-session-1', '.system_generated', 'swarm')
+    await mkdir(swarmDir, { recursive: true })
+    await writeFile(join(swarmDir, 'members.json'), JSON.stringify({
+      members: {
+        't05-old-reduction': { conversation_id: 'child-conv-t05' },
+      },
+    }), 'utf8')
+
+    const server = startServer(0, '127.0.0.1')
+    const baseUrl = `http://127.0.0.1:${server.port}`
+    const wsBaseUrl = `ws://127.0.0.1:${server.port}`
+
+    let ws: WebSocket | undefined
+    try {
+      // 1. New Antigravity session created in Turbo (bypassPermissions)
+      const createRes = await fetch(`${baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          workDir,
+          providerId: ANTIGRAVITY_PROVIDER_ID,
+          modelId: ANTIGRAVITY_DEFAULT_MODEL,
+          permissionMode: 'bypassPermissions',
+        }),
+      })
+      expect(createRes.status).toBe(201)
+      const { sessionId } = await createRes.json() as { sessionId: string }
+
+      const received: ServerMessage[] = []
+      ws = new WebSocket(`${wsBaseUrl}/ws/${sessionId}`)
+      await new Promise<void>((resolve, reject) => {
+        ws!.onopen = () => resolve()
+        ws!.onerror = () => reject(new Error('WS failed to connect'))
+      })
+      ws.onmessage = (event) => {
+        received.push(JSON.parse(String(event.data)) as ServerMessage)
+      }
+      const send = (msg: ClientMessage) => ws!.send(JSON.stringify(msg))
+
+      // Turn 1 in Turbo: subagent run_command auto-approves with allow_once without emitting permission_request
+      send({ type: 'user_message', content: 'Run team worker [swarm-subagent-perm]' })
+      await waitUntil(() => received.some(m => m.type === 'message_complete'))
+
+      expect(received.filter(m => m.type === 'permission_request')).toHaveLength(0)
+      expect(received.some(m => m.type === 'tool_use_complete' && m.toolUseId === 'child-conv-t05:call_swarm_1')).toBe(true)
+      expect(received.some(m => m.type === 'tool_result' && m.toolUseId === 'child-conv-t05:call_swarm_1')).toBe(true)
+
+      const wireAfterTurn1 = await fake.readWire()
+      const initialSpawns = wireAfterTurn1.filter(w => Array.isArray(w.argv))
+      expect(initialSpawns).toHaveLength(1)
+      expect(initialSpawns[0]?.argv).toEqual(['acp', '--process-per-session'])
+      const initialPid = initialSpawns[0]!.pid
+      const firstPermReply = wireAfterTurn1.find(w => w.id === 'perm-swarm-1')
+      expect(firstPermReply?.result).toEqual({ outcome: { outcome: 'selected', optionId: 'allow_once_swarm' } })
+
+      // 2. Leave Turbo -> default applies IN-PROCESS (same PID, zero restart) and restores subagent approval card
+      send({ type: 'set_permission_mode', mode: 'default' })
+      await waitUntil(() => received.some(m => m.type === 'permission_mode_changed' && m.mode === 'default'))
+      expect((await fake.readWire()).filter(w => Array.isArray(w.argv))).toHaveLength(1)
+
+      const completionsBeforeDefault = received.filter(m => m.type === 'message_complete').length
+      send({ type: 'user_message', content: 'Run team worker in default [swarm-subagent-perm]' })
+      await waitUntil(() => received.some(m => m.type === 'permission_request'))
+
+      const defaultPerm = received.find(m => m.type === 'permission_request') as Extract<ServerMessage, { type: 'permission_request' }>
+      expect(defaultPerm.toolName).toBe('Bash')
+      expect(defaultPerm.subagentName).toBe('t05-old-reduction')
+
+      // 3. Mid-turn switch from default -> Turbo applies IMMEDIATELY in-process without restarting the subprocess,
+      // while the approval card already on screen remains pending until answered.
+      send({ type: 'set_permission_mode', mode: 'bypassPermissions' })
+      await waitUntil(() => received.some(m => m.type === 'permission_mode_changed' && m.mode === 'bypassPermissions'))
+      expect((await fake.readWire()).filter(w => Array.isArray(w.argv))).toHaveLength(1)
+
+      send({ type: 'permission_response', requestId: defaultPerm.requestId, allowed: true })
+      await waitUntil(() => received.filter(m => m.type === 'message_complete').length > completionsBeforeDefault)
+
+      // 4. Subsequent turn after switching back to Turbo auto-approves subagent commands on the SAME PID with zero new permission_request cards
+      const permCountBeforeTurbo2 = received.filter(m => m.type === 'permission_request').length
+      const completionsBeforeTurbo2 = received.filter(m => m.type === 'message_complete').length
+      send({ type: 'user_message', content: 'Run team worker after Turbo switch [swarm-subagent-perm]' })
+      await waitUntil(() => received.filter(m => m.type === 'message_complete').length > completionsBeforeTurbo2)
+
+      expect(received.filter(m => m.type === 'permission_request')).toHaveLength(permCountBeforeTurbo2)
+      const wireFinal = await fake.readWire()
+      expect(wireFinal.filter(w => Array.isArray(w.argv))).toHaveLength(1)
+      const permReplies = wireFinal.filter(w => w.pid === initialPid && w.id === 'perm-swarm-1')
+      expect(permReplies.at(-1)?.result).toEqual({ outcome: { outcome: 'selected', optionId: 'allow_once_swarm' } })
+    } finally {
+      ws?.close()
+      if (prevAppDataDir === undefined) delete process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR
+      else process.env.CC_HAHA_ANTIGRAVITY_APP_DATA_DIR = prevAppDataDir
+      await conversationService.stopAllSessionsAndWait(2_000)
+      server.stop(true)
+    }
+  }, 20_000)
+
+  test('current_mode_update while in virtual Turbo notifies onConfigOptionsUpdated so ConversationService stays synced even without WS clients', async () => {
+    let onMessage: ((method: string, params: Record<string, unknown>, id?: string | number) => void) | undefined
+    const acp = new AntigravityAcp(
+      {
+        set onMessage(handler: typeof onMessage) { onMessage = handler },
+        get onMessage() { return onMessage },
+        request: async () => ({}),
+        reply: () => {},
+        notify: () => true,
+        close: () => {},
+        end: () => {},
+        isOpen: true,
+        drained: Promise.resolve(),
+        proc: { exited: Promise.resolve(0) },
+      } as never,
+      {
+        sessionId: 'native-sync-1',
+        modelId: 'gemini-4-neon',
+        effortLevel: 'high',
+        permissionMode: 'bypassPermissions',
+        acpMode: 'default',
+        launchedWithBypassPermissions: false,
+        supportsImages: true,
+        supportsHttpMcp: true,
+        supportsSystemPromptAppend: true,
+        supportsSessionClose: true,
+        supportsNativeFork: false,
+        authKey: 'test',
+        authEpoch: 0,
+        modeConfigId: 'mode',
+        availableModels: [],
+        availableEfforts: [],
+        availableModes: ['default', 'accept-edits', 'auto', 'plan'],
+        initialAvailableCommands: [],
+      },
+    )
+    const configUpdates: Array<{ permissionMode?: string; runtimeChanged: boolean }> = []
+    const emitted: Array<Record<string, unknown>> = []
+    new AntigravityConversation(
+      acp,
+      msg => emitted.push(msg),
+      async () => {},
+      { onConfigOptionsUpdated: (cfg) => configUpdates.push(cfg) },
+    )
+
+    // Redundant default mode echo must NOT downgrade virtual Turbo
+    onMessage?.('session/update', {
+      sessionId: 'native-sync-1',
+      update: { sessionUpdate: 'current_mode_update', currentModeId: 'default' },
+    })
+    expect(acp.permissionMode).toBe('bypassPermissions')
+    expect(configUpdates).toHaveLength(0)
+
+    // Agent-initiated /plan updates acp.permissionMode, emits status, and invokes onConfigOptionsUpdated
+    onMessage?.('session/update', {
+      sessionId: 'native-sync-1',
+      update: { sessionUpdate: 'current_mode_update', currentModeId: 'plan' },
+    })
+    expect(acp.permissionMode).toBe('plan')
+    expect(emitted).toContainEqual({ type: 'system', subtype: 'status', status: null, permissionMode: 'plan' })
+    expect(configUpdates).toEqual([
+      expect.objectContaining({ permissionMode: 'plan', runtimeChanged: false }),
+    ])
+  })
+
+  test('manual /compact drops context usage when agy reports pre-compact CHECKPOINT summarization usage_update or omits usage_update, while preserving authoritative post-compact updates', async () => {
+    // Case 1: Real agy 1.5.27 behavior — Turn 1 establishes baseline (~26K), Turn 2 grows context to 49% (508,514 / 1,048,576),
+    // and /compact emits usage_update with the CHECKPOINT summarization call's totalTokens (512,967 = 49%!).
+    const createHarness = (options: {
+      sessionId?: string
+      initialContextUsage?: { used?: number; size?: number }
+      antigravityAppDataDir?: string
+      onPrompt: (prompt: Array<Record<string, unknown>>, notify: (update: Record<string, unknown>) => void) => Promise<Record<string, unknown>>
+    }) => {
+      let onMessage: ((method: string, params: Record<string, unknown>, id?: string | number) => void) | undefined
+      const nativeSessionId = options.sessionId ?? 'native-compact-ctx-1'
+      const notify = (update: Record<string, unknown>) => {
+        onMessage?.('session/update', { sessionId: nativeSessionId, update })
+      }
+      const acp = {
+        sessionId: nativeSessionId,
+        modelId: 'gemini-4-neon',
+        supportsImages: true,
+        isOpen: true,
+        initialAvailableCommands: [],
+        initialContextUsage: options.initialContextUsage,
+        launchedWithBypassPermissions: false,
+        permissionMode: 'default' as const,
+        drained: Promise.resolve(),
+        set onMessage(handler: typeof onMessage) { onMessage = handler },
+        get onMessage() { return onMessage },
+        prompt: (prompt: Array<Record<string, unknown>>) => options.onPrompt(prompt, notify),
+        reply: () => true,
+        cancel: () => true,
+        end: () => {},
+        close: () => {},
+      }
+      const emitted: Array<Record<string, unknown>> = []
+      const snapshotOnBoundary: Array<Record<string, unknown>> = []
+      const conv = new AntigravityConversation(
+        acp as unknown as ConstructorParameters<typeof AntigravityConversation>[0],
+        (msg) => {
+          emitted.push(msg)
+          if (msg.type === 'system' && msg.subtype === 'compact_boundary') {
+            snapshotOnBoundary.push(conv.getContextUsageSnapshot())
+          }
+        },
+        async () => {},
+        {
+          ...(options.antigravityAppDataDir ? { antigravityAppDataDir: options.antigravityAppDataDir } : {}),
+        },
+      )
+      return { conv, emitted, snapshotOnBoundary, notify }
+    }
+
+    let turnIndex = 0
+    const case1 = createHarness({
+      onPrompt: async (prompt, notify) => {
+        turnIndex += 1
+        const text = String(prompt[0]?.text ?? '')
+        if (turnIndex === 1) {
+          // Turn 1: initial baseline ~25,809 (25,814 - ceil(15/3.5)=5)
+          notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Initial reply' } })
+          notify({ sessionUpdate: 'usage_update', used: 25_814, size: 1_048_576 })
+          return { stopReason: 'end_turn', usage: { inputTokens: 25_814, outputTokens: 500, totalTokens: 26_314 } }
+        }
+        if (turnIndex === 2) {
+          // Turn 2: context grows to 49% (508,514 / 1,048,576)
+          notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Heavy analysis done' } })
+          notify({ sessionUpdate: 'usage_update', used: 508_514, size: 1_048_576 })
+          return {
+            stopReason: 'end_turn',
+            usage: { inputTokens: 2_406, cachedReadTokens: 505_181, outputTokens: 927, totalTokens: 508_514 },
+          }
+        }
+        if (text === '/compact') {
+          // Real agy 1.5.27 CHECKPOINT summarization usage_update & result.usage:
+          // input + cache_read = pre-compact 509,424; output = 3,543 (thought = 65, summary = 3,478) -> total = 512,967 (49%!)
+          notify({ sessionUpdate: 'usage_update', used: 512_967, size: 1_048_576 })
+          return {
+            stopReason: 'end_turn',
+            usage: {
+              inputTokens: 3_132,
+              cachedReadTokens: 506_292,
+              outputTokens: 3_543,
+              thoughtTokens: 65,
+              totalTokens: 512_967,
+            },
+          }
+        }
+        return { stopReason: 'end_turn', usage: { inputTokens: 0, outputTokens: 0 } }
+      },
+    })
+
+    expect(case1.conv.send([{ type: 'text', text: 'Start task here' }], 'u-1')).toBe(true)
+    await case1.conv.pendingTurnCompletion
+    expect(case1.conv.send([{ type: 'text', text: 'Do heavy analysis' }], 'u-2')).toBe(true)
+    await case1.conv.pendingTurnCompletion
+    expect(case1.conv.getContextUsageSnapshot()).toMatchObject({ totalTokens: 508_514, percentage: 48 })
+
+    expect(case1.conv.send([{ type: 'text', text: '/compact' }], 'u-3')).toBe(true)
+    await case1.conv.pendingTurnCompletion
+
+    // compact_boundary must preserve pre_tokens (508,514) AND context snapshot must ALREADY be compacted
+    // at the exact moment compact_boundary is emitted so the UI's forced refresh reads the new value.
+    const boundary = case1.emitted.find(m => m.type === 'system' && m.subtype === 'compact_boundary')
+    expect(boundary?.compact_metadata).toEqual({ trigger: 'manual', pre_tokens: 508_514 })
+    expect(case1.snapshotOnBoundary).toHaveLength(1)
+    // baseline (25,809) + responseOutput (3,543 - 65 = 3,478) = 29,287 (~3% of 1,048,576)
+    expect(case1.snapshotOnBoundary[0]).toMatchObject({
+      totalTokens: 29_287,
+      maxTokens: 1_048_576,
+      percentage: 3,
+    })
+    expect(case1.conv.getContextUsageSnapshot()).toMatchObject({
+      totalTokens: 29_287,
+      percentage: 3,
+    })
+
+    // Case 2: Fallback /compact where agy sends NO usage_update and zero prompt usage,
+    // but writes a CHECKPOINT step to native transcript.jsonl.
+    const appDataDir = join(sandboxDir, 'compact-fallback-agy')
+    const fallbackSessionId = 'native-compact-fallback-1'
+    const logsDir = join(appDataDir, 'brain', fallbackSessionId, '.system_generated', 'logs')
+    await mkdir(logsDir, { recursive: true })
+    const transcriptFile = join(logsDir, 'transcript.jsonl')
+    await writeFile(
+      transcriptFile,
+      [
+        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: 'Init' }),
+        JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-4-neon-xhigh', input_tokens: 24_002, output_tokens: 400 }),
+        JSON.stringify({ step_index: 50, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-4-neon-xhigh', input_tokens: 2_000, cache_read_tokens: 500_000, output_tokens: 800 }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+    const case2 = createHarness({
+      sessionId: fallbackSessionId,
+      antigravityAppDataDir: appDataDir,
+      initialContextUsage: { used: 502_800, size: 1_048_576 },
+      onPrompt: async () => {
+        await appendFile(
+          transcriptFile,
+          JSON.stringify({
+            step_index: 52,
+            source: 'SYSTEM',
+            type: 'CHECKPOINT',
+            status: 'DONE',
+            content: 'Summary '.repeat(500),
+          }) + '\n',
+          'utf8',
+        )
+        // Zero usage_update emitted!
+        return { stopReason: 'end_turn', usage: { inputTokens: 0, outputTokens: 0 } }
+      },
+    })
+    expect(case2.conv.getContextUsageSnapshot()).toMatchObject({ totalTokens: 502_800, percentage: 48 })
+    expect(case2.conv.send([{ type: 'text', text: '/compact' }], 'u-fb')).toBe(true)
+    await case2.conv.pendingTurnCompletion
+    // baseline (24,000) + ceil(4000 / 4 = 1000) = 25,000 -> 2%
+    expect(case2.conv.getContextUsageSnapshot()).toMatchObject({ totalTokens: 25_000, percentage: 2 })
+
+    // Case 3: `/compact <follow-up>` runs CHECKPOINT (stale 512,967) then answers with a real post-compact PLANNER_RESPONSE (33,299)
+    let case3Turn = 0
+    const case3 = createHarness({
+      sessionId: 'native-compact-followup-1',
+      onPrompt: async (_prompt, notify) => {
+        case3Turn += 1
+        if (case3Turn === 1) {
+          notify({ sessionUpdate: 'usage_update', used: 26_000, size: 1_048_576 })
+          return { stopReason: 'end_turn', usage: { inputTokens: 26_000, outputTokens: 200 } }
+        }
+        if (case3Turn === 2) {
+          notify({ sessionUpdate: 'usage_update', used: 508_514, size: 1_048_576 })
+          return { stopReason: 'end_turn', usage: { inputTokens: 2_406, cachedReadTokens: 505_181, outputTokens: 927 } }
+        }
+        // Compact + immediate answer
+        notify({ sessionUpdate: 'usage_update', used: 512_967, size: 1_048_576 })
+        notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Continuing after compact.' } })
+        notify({ sessionUpdate: 'usage_update', used: 33_299, size: 1_048_576 })
+        return {
+          stopReason: 'end_turn',
+          usage: { inputTokens: 35_680, cachedReadTokens: 506_292, outputTokens: 4_294, totalTokens: 546_266 },
+        }
+      },
+    })
+    expect(case3.conv.send([{ type: 'text', text: 'Hi' }], 'u-c3-1')).toBe(true)
+    await case3.conv.pendingTurnCompletion
+    expect(case3.conv.send([{ type: 'text', text: 'Grow' }], 'u-c3-2')).toBe(true)
+    await case3.conv.pendingTurnCompletion
+    expect(case3.conv.send([{ type: 'text', text: '/compact keep going' }], 'u-c3-3')).toBe(true)
+    await case3.conv.pendingTurnCompletion
+    expect(case3.conv.getContextUsageSnapshot()).toMatchObject({ totalTokens: 33_299, percentage: 3 })
+
+    // Case 4: Future agy that directly sends authoritative post-compact usage_update (30,500) alongside summarization result.usage (512,967)
+    let case4Turn = 0
+    const case4 = createHarness({
+      sessionId: 'native-compact-future-agy-1',
+      onPrompt: async (_prompt, notify) => {
+        case4Turn += 1
+        if (case4Turn === 1) {
+          notify({ sessionUpdate: 'usage_update', used: 26_000, size: 1_048_576 })
+          return { stopReason: 'end_turn', usage: { inputTokens: 26_000, outputTokens: 200 } }
+        }
+        if (case4Turn === 2) {
+          notify({ sessionUpdate: 'usage_update', used: 508_514, size: 1_048_576 })
+          return { stopReason: 'end_turn', usage: { inputTokens: 2_406, cachedReadTokens: 505_181, outputTokens: 927 } }
+        }
+        notify({ sessionUpdate: 'usage_update', used: 30_500, size: 1_048_576 })
+        return {
+          stopReason: 'end_turn',
+          usage: { inputTokens: 3_132, cachedReadTokens: 506_292, outputTokens: 3_543, thoughtTokens: 65, totalTokens: 512_967 },
+        }
+      },
+    })
+    expect(case4.conv.send([{ type: 'text', text: 'Hi' }], 'u-c4-1')).toBe(true)
+    await case4.conv.pendingTurnCompletion
+    expect(case4.conv.send([{ type: 'text', text: 'Grow' }], 'u-c4-2')).toBe(true)
+    await case4.conv.pendingTurnCompletion
+    expect(case4.conv.send([{ type: 'text', text: '/compact' }], 'u-c4-3')).toBe(true)
+    await case4.conv.pendingTurnCompletion
+    expect(case4.conv.getContextUsageSnapshot()).toMatchObject({ totalTokens: 30_500, percentage: 3 })
+
+    // Case 5: Mid-turn auto-compaction CHECKPOINT updates live context usage before the next PLANNER_RESPONSE finishes
+    const autoSessionId = 'native-auto-compact-live-1'
+    const autoLogsDir = join(appDataDir, 'brain', autoSessionId, '.system_generated', 'logs')
+    await mkdir(autoLogsDir, { recursive: true })
+    const autoTranscriptFile = join(autoLogsDir, 'transcript.jsonl')
+    await writeFile(
+      autoTranscriptFile,
+      [
+        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: 'Init' }),
+        JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-4-neon-xhigh', input_tokens: 25_811, output_tokens: 400 }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+    let resolveAutoTurn!: (v: Record<string, unknown>) => void
+    const case5 = createHarness({
+      sessionId: autoSessionId,
+      antigravityAppDataDir: appDataDir,
+      initialContextUsage: { used: 510_393, size: 1_048_576 },
+      onPrompt: () => new Promise(resolve => { resolveAutoTurn = resolve }),
+    })
+    expect(case5.conv.send([{ type: 'text', text: 'Continue long task' }], 'u-c5-1')).toBe(true)
+    // Simulate agy auto-compacting mid-turn: emits CHECKPOINT usage_update (523,349 = 50%) and flushes CHECKPOINT step to transcript.jsonl
+    case5.notify({ sessionUpdate: 'usage_update', used: 523_349, size: 1_048_576 })
+    await appendFile(
+      autoTranscriptFile,
+      JSON.stringify({
+        step_index: 703,
+        source: 'SYSTEM',
+        type: 'CHECKPOINT',
+        status: 'DONE',
+        input_tokens: 6_701,
+        cache_read_tokens: 509_129,
+        output_tokens: 7_519,
+        content: 'Auto compacted summary',
+      }) + '\n',
+      'utf8',
+    )
+    // Live poll while next PLANNER_RESPONSE is still thinking drops from 50% to ~3% (baseline 25,809 + 7,519 = 33,328)
+    expect(case5.conv.getContextUsageSnapshot()).toMatchObject({ totalTokens: 33_328, percentage: 3 })
+    // When the post-compact PLANNER_RESPONSE finishes, live usage_update snaps to exact 35,627
+    case5.notify({ sessionUpdate: 'usage_update', used: 35_627, size: 1_048_576 })
+    resolveAutoTurn({ stopReason: 'end_turn', usage: { inputTokens: 34_956, outputTokens: 671 } })
+    await case5.conv.pendingTurnCompletion
+    expect(case5.conv.getContextUsageSnapshot()).toMatchObject({ totalTokens: 35_627, percentage: 3 })
+
+    // Case 6: Resumed session ending on a CHECKPOINT where agy replays initialContextUsage=512,967 (49%)
+    const resumedSessionId = 'native-compact-resumed-1'
+    const resumedLogsDir = join(appDataDir, 'brain', resumedSessionId, '.system_generated', 'logs')
+    await mkdir(resumedLogsDir, { recursive: true })
+    await writeFile(
+      join(resumedLogsDir, 'transcript.jsonl'),
+      [
+        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: 'Init' }),
+        JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-4-neon-xhigh', input_tokens: 25_811, output_tokens: 400 }),
+        JSON.stringify({ step_index: 998, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-4-neon-xhigh', input_tokens: 2_406, cache_read_tokens: 505_181, output_tokens: 927 }),
+        JSON.stringify({ step_index: 1000, source: 'SYSTEM', type: 'CHECKPOINT', status: 'DONE', input_tokens: 3_132, cache_read_tokens: 506_292, output_tokens: 3_543, content: 'Summary' }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+    const case6 = createHarness({
+      sessionId: resumedSessionId,
+      antigravityAppDataDir: appDataDir,
+      initialContextUsage: { used: 512_967, size: 1_048_576 },
+      onPrompt: async () => ({ stopReason: 'end_turn' }),
+    })
+    // Reconciles stale replayed CHECKPOINT usage (49%) to baseline (25,809) + summary (3,543) = 29,352 (3%)
+    expect(case6.conv.getContextUsageSnapshot()).toMatchObject({
+      totalTokens: 29_352,
+      maxTokens: 1_048_576,
+      percentage: 3,
+    })
+  })
 })
 
 async function waitUntil(predicate: () => boolean | Promise<boolean>, timeoutMs = 8_000): Promise<void> {

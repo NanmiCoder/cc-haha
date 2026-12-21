@@ -1,4 +1,5 @@
 import { formatImHelp } from '../common/format.js'
+import { formatProjectScopeHint } from '../common/project-scope.js'
 import { listProjectSessionHistory, restoreSelectedSession } from '../common/session-selection.js'
 import { SESSION_RECONNECT_NOTICE, type SessionRestoreResult } from '../common/session-recovery.js'
 import type { SessionEntry } from '../common/session-store.js'
@@ -601,9 +602,12 @@ export function createTelegramCommandController(deps: TelegramCommandControllerD
     deps.clearOtherSelections(chatId)
     pendingSelections.delete(chatId)
     try {
-      const projects = await deps.httpClient.listRecentProjects()
+      const { projects, outOfScopeCount } = await deps.httpClient.listRecentProjectsWithScope()
       if (projects.length === 0) {
-        await deps.api.sendMessage(Number(chatId), '没有找到最近项目。请先发送 /new 创建会话。')
+        const reason = outOfScopeCount > 0
+          ? `找到 ${outOfScopeCount} 个项目，但都在 IM 允许的项目范围之外。${formatProjectScopeHint()}`
+          : '没有找到最近项目。请先发送 /new 创建会话。'
+        await deps.api.sendMessage(Number(chatId), reason)
         return
       }
 

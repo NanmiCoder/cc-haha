@@ -6,7 +6,7 @@ import {
 } from '../../utils/promptOptimize.js'
 import { ApiError } from '../middleware/errorHandler.js'
 import type { SavedProvider } from '../types/provider.js'
-import { ANTIGRAVITY_PROVIDER_ID } from './antigravityAcp.js'
+import { ANTIGRAVITY_PROVIDER_ID, AntigravityError } from './antigravityAcp.js'
 import { powerActivityClock } from './powerActivityClock.js'
 import {
   providerTextCompletion,
@@ -50,12 +50,35 @@ type Dependencies = {
     timeoutMs: number,
     signal?: AbortSignal,
   ) => Promise<Record<string, unknown>>
+  isAntigravitySession?: (sessionId: string) => Promise<boolean>
+  runAntigravity?: (options: {
+    sessionId: string
+    requestId: string
+    prompt: string
+    signal: AbortSignal
+    timeoutMs: number
+  }) => Promise<string>
+}
+
+export function mapAntigravityPromptOptimizeError(error: AntigravityError): ApiError {
+  switch (error.code) {
+    case 'ANTIGRAVITY_LOGIN_REQUIRED':
+      return new ApiError(401, error.message, error.code)
+    case 'ANTIGRAVITY_NOT_INSTALLED':
+    case 'ANTIGRAVITY_UNSUPPORTED':
+      return new ApiError(409, error.message, error.code)
+    case 'ANTIGRAVITY_MODEL_UNAVAILABLE':
+      return new ApiError(400, error.message, error.code)
+    default:
+      return new ApiError(502, error.message, error.code)
+  }
 }
 
 type Pending = {
   id: string
   controller: AbortController
   started: boolean
+  useControlCancel: boolean
   cancel?: Promise<void>
 }
 
@@ -84,7 +107,7 @@ export class PromptOptimizeService {
   private abort(sessionId: string, entry: Pending): Promise<void> {
     if (entry.cancel) return entry.cancel
     entry.controller.abort()
-    entry.cancel = entry.started
+    entry.cancel = entry.started && entry.useControlCancel
       ? this.dependencies
           .control(
             sessionId,
@@ -142,6 +165,7 @@ export class PromptOptimizeService {
       id: input.requestId,
       controller: new AbortController(),
       started: false,
+      useControlCancel: true,
     }
     this.pending.set(sessionId, entry)
     powerActivityClock.changed()
@@ -163,6 +187,46 @@ export class PromptOptimizeService {
     })
     try {
       if (signal.aborted) cancel()
+      const isAntigravity = this.dependencies.isAntigravitySession
+        ? await Promise.race([this.dependencies.isAntigravitySession(sessionId), aborted])
+        : false
+      if (entry.controller.signal.aborted) {
+        throw new Error('Prompt optimization aborted')
+      }
+
+      if (isAntigravity) {
+        if (!this.dependencies.runAntigravity) {
+          throw new ApiError(
+            409,
+            'Prompt optimization is unavailable in Antigravity sessions.',
+            'ANTIGRAVITY_UNSUPPORTED',
+          )
+        }
+        entry.useControlCancel = false
+        entry.started = true
+        const optimizedPrompt = await Promise.race([
+          this.dependencies.runAntigravity({
+            sessionId,
+            requestId: input.requestId,
+            prompt: input.prompt,
+            signal: entry.controller.signal,
+            timeoutMs: this.timeoutMs,
+          }),
+          aborted,
+        ])
+        if (entry.controller.signal.aborted) {
+          throw new Error('Prompt optimization aborted')
+        }
+        if (typeof optimizedPrompt !== 'string' || !optimizedPrompt.trim()) {
+          throw new Error('Model returned an empty optimized prompt')
+        }
+        powerActivityClock.completed()
+        return {
+          requestId: input.requestId,
+          optimizedPrompt,
+        }
+      }
+
       await Promise.race([this.dependencies.ensure(sessionId, url), aborted])
       if (entry.controller.signal.aborted) {
         throw new Error('Prompt optimization aborted')
@@ -206,6 +270,9 @@ export class PromptOptimizeService {
         )
       }
       if (error instanceof ApiError) throw error
+      if (error instanceof AntigravityError) {
+        throw mapAntigravityPromptOptimizeError(error)
+      }
       throw new ApiError(
         502,
         error instanceof Error ? error.message : 'Prompt optimization failed',
@@ -241,6 +308,14 @@ export type DraftPromptOptimizeRunnerDeps = {
     signal: AbortSignal
     timeoutMs: number
   }) => Promise<string>
+  runAntigravity?: (options: {
+    requestId: string
+    prompt: string
+    workDir?: string
+    modelId?: string
+    signal: AbortSignal
+    timeoutMs: number
+  }) => Promise<string>
 }
 
 export async function resolveAndRunDraftPromptOptimize(
@@ -251,11 +326,34 @@ export async function resolveAndRunDraftPromptOptimize(
   deps: DraftPromptOptimizeRunnerDeps,
 ): Promise<string> {
   if (input.providerId === ANTIGRAVITY_PROVIDER_ID) {
-    throw new ApiError(
-      409,
-      'Prompt optimization is unavailable in Antigravity sessions.',
-      'ANTIGRAVITY_UNSUPPORTED',
-    )
+    if (!deps.runAntigravity) {
+      throw new ApiError(
+        409,
+        'Prompt optimization is unavailable in Antigravity sessions.',
+        'ANTIGRAVITY_UNSUPPORTED',
+      )
+    }
+    try {
+      const optimized = await deps.runAntigravity({
+        requestId: input.requestId,
+        prompt: input.prompt,
+        ...(input.workDir ? { workDir: input.workDir } : {}),
+        ...(input.modelId ? { modelId: input.modelId } : {}),
+        signal,
+        timeoutMs,
+      })
+      const cleaned = cleanOptimizedPrompt(optimized)
+      if (!cleaned) {
+        throw new Error('Model returned an empty optimized prompt')
+      }
+      return cleaned
+    } catch (error) {
+      if (error instanceof ApiError) throw error
+      if (error instanceof AntigravityError) {
+        throw mapAntigravityPromptOptimizeError(error)
+      }
+      throw error
+    }
   }
 
   let provider: SavedProvider | null = null
@@ -466,6 +564,9 @@ export class DraftPromptOptimizeService {
         )
       }
       if (error instanceof ApiError) throw error
+      if (error instanceof AntigravityError) {
+        throw mapAntigravityPromptOptimizeError(error)
+      }
       throw new ApiError(
         502,
         error instanceof Error ? error.message : 'Prompt optimization failed',

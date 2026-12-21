@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test'
 import { SDKControlRequestInnerSchema } from '../../entrypoints/sdk/controlSchemas.js'
 import type { SavedProvider } from '../types/provider.js'
-import { ANTIGRAVITY_PROVIDER_ID } from './antigravityAcp.js'
+import { ANTIGRAVITY_PROVIDER_ID, AntigravityError } from './antigravityAcp.js'
 import {
   DraftPromptOptimizeService,
   PromptOptimizeService,
@@ -294,7 +294,47 @@ test('resolveAndRunDraftPromptOptimize routes saved providers, Claude Official, 
     },
   ])
 
-  // Antigravity is explicitly rejected with 409 ANTIGRAVITY_UNSUPPORTED.
+  // Antigravity draft optimization delegates to runAntigravity, cleans wrappers, and maps AntigravityError codes.
+  const agyDraftCalls: Array<{ requestId: string; prompt: string; workDir?: string; modelId?: string }> = []
+  const fromAntigravity = await resolveAndRunDraftPromptOptimize(
+    {
+      requestId: body.requestId,
+      prompt: 'fix login',
+      workDir: '/workspace/my-project',
+      providerId: ANTIGRAVITY_PROVIDER_ID,
+      modelId: 'gemini-4-neon',
+    },
+    draftUrl,
+    new AbortController().signal,
+    30_000,
+    {
+      providerLookup: {
+        listProviders: async () => ({ activeId: null }),
+        getProvider: async () => fixtureProvider,
+      },
+      runClaudeOfficial: async () => 'nope',
+      runAntigravity: async opts => {
+        agyDraftCalls.push({
+          requestId: opts.requestId,
+          prompt: opts.prompt,
+          workDir: opts.workDir,
+          modelId: opts.modelId,
+        })
+        return '<optimized_prompt>Fix the login validation flow.</optimized_prompt>'
+      },
+    },
+  )
+  expect(fromAntigravity).toBe('Fix the login validation flow.')
+  expect(agyDraftCalls).toEqual([
+    {
+      requestId: body.requestId,
+      prompt: 'fix login',
+      workDir: '/workspace/my-project',
+      modelId: 'gemini-4-neon',
+    },
+  ])
+
+  // Without a wired Antigravity runner, draft optimize rejects with 409 ANTIGRAVITY_UNSUPPORTED.
   await expect(
     resolveAndRunDraftPromptOptimize(
       {
@@ -314,6 +354,33 @@ test('resolveAndRunDraftPromptOptimize routes saved providers, Claude Official, 
       },
     ),
   ).rejects.toMatchObject({ statusCode: 409, code: 'ANTIGRAVITY_UNSUPPORTED' })
+
+  // Antigravity auth/installation/model errors map to expected HTTP status codes.
+  for (const [code, expectedStatus] of [
+    ['ANTIGRAVITY_LOGIN_REQUIRED', 401],
+    ['ANTIGRAVITY_NOT_INSTALLED', 409],
+    ['ANTIGRAVITY_MODEL_UNAVAILABLE', 400],
+    ['ANTIGRAVITY_TURN_FAILED', 502],
+  ] as const) {
+    await expect(
+      resolveAndRunDraftPromptOptimize(
+        { requestId: body.requestId, prompt: 'hello', providerId: ANTIGRAVITY_PROVIDER_ID },
+        draftUrl,
+        new AbortController().signal,
+        30_000,
+        {
+          providerLookup: {
+            listProviders: async () => ({ activeId: null }),
+            getProvider: async () => fixtureProvider,
+          },
+          runClaudeOfficial: async () => 'nope',
+          runAntigravity: async () => {
+            throw new AntigravityError(code, `err:${code}`)
+          },
+        },
+      ),
+    ).rejects.toMatchObject({ statusCode: expectedStatus, code })
+  }
 
   // Provider completion errors map to expected HTTP status codes.
   for (const [reason, expectedStatus] of [
@@ -339,4 +406,36 @@ test('resolveAndRunDraftPromptOptimize routes saved providers, Claude Official, 
       ),
     ).rejects.toMatchObject({ statusCode: expectedStatus })
   }
+})
+
+test('PromptOptimizeService bypasses Claude CLI control channel for Antigravity sessions and cancels cleanly', async () => {
+  const controlCalls: unknown[] = []
+  let release!: () => void
+  const service = new PromptOptimizeService({
+    ensure: async () => { controlCalls.push('ensure') },
+    control: async () => { controlCalls.push('control'); return {} },
+    isAntigravitySession: async () => true,
+    runAntigravity: async ({ prompt, signal }) => {
+      if (prompt === 'slow') {
+        await new Promise<void>(resolve => {
+          release = resolve
+          signal.addEventListener('abort', () => resolve(), { once: true })
+        })
+        return 'late'
+      }
+      return `AGY optimized: ${prompt}`
+    },
+  })
+
+  const ok = await service.optimize('agy-1', body, url, new AbortController().signal)
+  expect(ok).toEqual({ requestId: body.requestId, optimizedPrompt: 'AGY optimized: fix the login bug' })
+  expect(controlCalls).toEqual([])
+
+  const slowId = '55555555-5555-4555-8555-555555555555'
+  const pending = service.optimize('agy-1', { requestId: slowId, prompt: 'slow' }, url, new AbortController().signal)
+  await Bun.sleep(10)
+  expect(await service.cancel('agy-1', slowId)).toBe(true)
+  release()
+  await expect(pending).rejects.toMatchObject({ statusCode: 499, code: 'PROMPT_OPTIMIZE_CANCELLED' })
+  expect(controlCalls).toEqual([])
 })

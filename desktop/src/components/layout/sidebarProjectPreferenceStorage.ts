@@ -42,20 +42,20 @@ export function writeStoredProjectOrder(projectOrder: string[]): void {
   }
 }
 
-export function readStoredProjectPins(): Set<string> {
-  if (typeof localStorage === 'undefined') return new Set()
+export function readStoredProjectPins(): string[] {
+  if (typeof localStorage === 'undefined') return []
   try {
     const parsed = JSON.parse(localStorage.getItem(PROJECT_PINNED_STORAGE_KEY) ?? '[]')
-    return new Set(Array.isArray(parsed) ? parsed.filter((value): value is string => typeof value === 'string') : [])
+    return normalizeProjectKeyList(parsed)
   } catch {
-    return new Set()
+    return []
   }
 }
 
-export function writeStoredProjectPins(projectKeys: Set<string>): void {
+export function writeStoredProjectPins(projectKeys: readonly string[]): void {
   if (typeof localStorage === 'undefined') return
   try {
-    localStorage.setItem(PROJECT_PINNED_STORAGE_KEY, JSON.stringify([...projectKeys]))
+    localStorage.setItem(PROJECT_PINNED_STORAGE_KEY, JSON.stringify(normalizeProjectKeyList(projectKeys)))
   } catch {
     // Sidebar pinning is a UI preference; ignore storage failures.
   }
@@ -148,7 +148,7 @@ export function writeStoredProjectSortBy(sortBy: SidebarProjectSortBy): void {
 
 export function buildSidebarProjectPreferences(
   projectOrder: string[],
-  pinnedProjectKeys: Set<string>,
+  pinnedProjects: readonly string[],
   hiddenProjectKeys: Set<string>,
   projectOrganization: SidebarProjectOrganization,
   projectSortBy: SidebarProjectSortBy,
@@ -156,7 +156,7 @@ export function buildSidebarProjectPreferences(
 ): NormalizedSidebarProjectPreferences {
   return normalizeSidebarProjectPreferences({
     projectOrder,
-    pinnedProjects: [...pinnedProjectKeys],
+    pinnedProjects: [...pinnedProjects],
     pinnedSessions: [...pinnedSessions],
     hiddenProjects: [...hiddenProjectKeys],
     projectOrganization,
@@ -167,7 +167,7 @@ export function buildSidebarProjectPreferences(
 export function readCachedSidebarProjectPreferences(): NormalizedSidebarProjectPreferences {
   return {
     projectOrder: readStoredProjectOrder(),
-    pinnedProjects: [...readStoredProjectPins()],
+    pinnedProjects: readStoredProjectPins(),
     pinnedSessions: readStoredSessionPins(),
     hiddenProjects: [...readStoredProjectHidden()],
     projectOrganization: readStoredProjectOrganization(),
@@ -178,7 +178,7 @@ export function readCachedSidebarProjectPreferences(): NormalizedSidebarProjectP
 export function writeCachedSidebarProjectPreferences(preferences: SidebarProjectPreferences): void {
   const normalized = normalizeSidebarProjectPreferences(preferences)
   writeStoredProjectOrder(normalized.projectOrder)
-  writeStoredProjectPins(new Set(normalized.pinnedProjects))
+  writeStoredProjectPins(normalized.pinnedProjects)
   writeStoredSessionPins(normalized.pinnedSessions)
   writeStoredProjectHidden(new Set(normalized.hiddenProjects))
   writeStoredProjectOrganization(normalized.projectOrganization)

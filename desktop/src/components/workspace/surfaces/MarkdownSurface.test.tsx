@@ -84,6 +84,29 @@ describe('MarkdownSurface', () => {
     ])
   })
 
+  it('resolves relative HTML <img> tags when the document path is absolute inside or outside workDir', () => {
+    const { container } = renderSurface({
+      value: '<p align="center"><img src="./assets/readme/hero.png" width="100%" alt="hero banner"></p>',
+      path: '/work/README_ZH.md',
+      workDir: '/work',
+    })
+
+    expect(imageSources(container)).toEqual([
+      expect.stringContaining('/preview-fs/session-1/assets/readme/hero.png'),
+    ])
+    expect(imageSources(container)[0]).not.toContain('/preview-fs/session-1/work/')
+
+    const { container: outsideContainer } = renderSurface({
+      value: '<p align="center"><img src="./assets/shot.png" alt="outside shot"></p>',
+      path: '/Users/me/notes/README.md',
+      workDir: '/work',
+    })
+
+    expect(imageSources(outsideContainer)).toEqual([
+      expect.stringContaining('/local-file/Users/me/notes/assets/shot.png'),
+    ])
+  })
+
   it('rebuilds the resolver when the document changes so images follow the new file', () => {
     const { container, rerender } = renderSurface({
       value: '![shot](img/shot.png)',
@@ -173,6 +196,53 @@ describe('MarkdownSurface', () => {
 
     fireEvent.click(screen.getByRole('link', { name: 'cover' }))
     await waitFor(() => expect(openPreviewLink).toHaveBeenCalledWith('docs/img/hero.png', 'session-1'))
+  })
+
+  it('preserves the home prefix when walking relative links in a home-relative markdown document', () => {
+    renderSurface({
+      value: '[sibling](../other.md) and [parent](../../outside.md)',
+      path: '~/docs/guide.md',
+    })
+
+    fireEvent.click(screen.getByRole('link', { name: 'sibling' }))
+    expect(openPreviewLink).toHaveBeenCalledWith({ path: '~/other.md' }, 'session-1')
+
+    fireEvent.click(screen.getByRole('link', { name: 'parent' }))
+    expect(openPreviewLink).toHaveBeenCalledWith({ path: '~/../outside.md' }, 'session-1')
+  })
+
+  it('does not fall back to the session workDir for unprefixed relative links or code spans in outside-workspace docs', async () => {
+    // Regression anchor: an unprefixed `README.md` or `helper.ts` inside an
+    // outside-workspace or `~/...` document belongs to that document's folder,
+    // never to the unrelated session workspace root.
+    statWorkspaceFiles.mockImplementation(async (_sessionId, paths) => ({
+      files: paths.map((candidate) => ({
+        path: candidate,
+        state: candidate === 'README.md' ? 'file' as const : candidate.startsWith('~/') ? 'unavailable' as const : 'missing' as const,
+      })),
+    }))
+
+    renderSurface({
+      value: 'See [guide](README.md) and `helper.ts`.',
+      path: '~/docs/guide.md',
+      workDir: '/work',
+    })
+
+    const codeLink = await screen.findByRole('link', { name: 'helper.ts' })
+    expect(codeLink).toBeInTheDocument()
+    expect(statWorkspaceFiles).not.toHaveBeenCalledWith('session-1', expect.arrayContaining(['helper.ts']))
+
+    fireEvent.click(screen.getByRole('link', { name: 'guide' }))
+    expect(openPreviewLink).toHaveBeenCalledWith({ path: '~/docs/README.md' }, 'session-1')
+
+    openPreviewLink.mockClear()
+    const { container } = renderSurface({
+      value: 'Read [notes](README.md).',
+      path: '/Users/me/notes/docs/guide.md',
+      workDir: '/work',
+    })
+    fireEvent.click(container.querySelector('a')!)
+    expect(openPreviewLink).toHaveBeenCalledWith({ path: '/Users/me/notes/docs/README.md' }, 'session-1')
   })
 
   it('resolves repo-root inline code paths in nested docs and does not link missing example names', async () => {

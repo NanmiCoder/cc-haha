@@ -290,7 +290,7 @@ export type Toast = {
 }
 
 export type MarketTarget = {
-  section: 'plugins' | 'skills'
+  section: 'all' | 'connectors' | 'plugins' | 'skills'
   /** Open this connector's detail once the catalog loads. */
   connectorId?: string
 }

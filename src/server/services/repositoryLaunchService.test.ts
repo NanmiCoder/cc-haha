@@ -9,6 +9,7 @@ import {
   cleanupDesktopWorktree,
   getRepositoryContext,
   prepareSessionWorkspace,
+  resolveSessionWorkspaceLaunch,
 } from './repositoryLaunchService.js'
 
 const execFile = promisify(execFileCallback)
@@ -132,4 +133,46 @@ test('prepareSessionWorkspace records originalHeadCommit and cleanupDesktopWorkt
   await symlink(outside, join(main, '.claude', 'worktrees'))
   await cleanupDesktopWorktree(main, join(main, '.claude', 'worktrees', 'desktop-escaped-12345678'), 'worktree-desktop-main-12345678')
   await expect(access(escapedTarget)).resolves.toBeNull()
+})
+
+test('resolveSessionWorkspaceLaunch omits pending branch switch when already on the requested non-worktree branch', async () => {
+  fixture = await realpath(await mkdtemp(join(tmpdir(), 'repository-launch-current-branch-')))
+  const main = join(fixture, 'main')
+  await mkdir(main)
+  const git = async (...args: string[]) => execFile('git', args, {
+    cwd: main,
+    env: { ...process.env, GIT_CONFIG_GLOBAL: join(fixture!, 'empty-git-config'), GIT_CONFIG_NOSYSTEM: '1' },
+  })
+  await git('init', '--quiet', '--initial-branch=main')
+  await git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '--quiet', '-m', 'initial')
+  await git('branch', 'feature/other')
+
+  // Already checked out on `main` without worktree isolation: no deferred `git switch` should be persisted.
+  const sameBranch = await resolveSessionWorkspaceLaunch(main, { branch: 'main', worktree: false }, '12345678-aaaa-bbbb-cccc-1234567890ab')
+  expect(sameBranch).toEqual({ workDir: main })
+
+  // Switching to a different branch still plans a deferred non-worktree branch switch.
+  const differentBranch = await resolveSessionWorkspaceLaunch(main, { branch: 'feature/other', worktree: false }, '12345678-aaaa-bbbb-cccc-1234567890ab')
+  expect(differentBranch.repository).toMatchObject({
+    requestedWorkDir: main,
+    repoRoot: main,
+    branch: 'feature/other',
+    worktree: false,
+    baseRef: 'feature/other',
+  })
+
+  // Isolated worktree on the current branch still plans a managed worktree.
+  const isolated = await resolveSessionWorkspaceLaunch(main, { branch: 'main', worktree: true }, '12345678-aaaa-bbbb-cccc-1234567890ab')
+  expect(isolated.repository).toMatchObject({
+    branch: 'main',
+    worktree: true,
+  })
+
+  // Detached HEAD requesting an explicit branch still plans a deferred branch switch.
+  await git('switch', '--detach')
+  const fromDetached = await resolveSessionWorkspaceLaunch(main, { branch: 'main', worktree: false }, '12345678-aaaa-bbbb-cccc-1234567890ab')
+  expect(fromDetached.repository).toMatchObject({
+    branch: 'main',
+    worktree: false,
+  })
 })

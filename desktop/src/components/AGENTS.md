@@ -178,7 +178,7 @@ style={{ zIndex: 'var(--z-dialog)' }}
 - **不加 barrel `index.ts`。** 项目零先例，且会阻碍 tree-shaking。
 - **`content-visibility` 写进 CSS class，不要写内联 style** —— 内联会绕过针对触屏 H5 的关闭覆盖。
 - 同一份 bundle 服务 Electron 壳 / 桌面浏览器 / 手机 H5。触屏专属样式收敛在 `html[data-touch-h5]` 作用域下。
-- **会被浮层锚定的组件必须 `forwardRef`。** `Tooltip` 和 `Dropdown` 都会给 trigger 挂 ref；不转发 ref 的组件会让 tooltip 定位不到、下拉关闭后焦点丢失，且**只有一条 console 警告**，不会报错。
+- **会被浮层锚定的组件必须 `forwardRef`。** `Tooltip` 和 `Dropdown` 都会给 trigger 挂 ref；`ui/overlayRefContract.test.tsx` 在全 `desktop/src/` 静态检查所有传给 `Tooltip` / `Dropdown` 的自定义触发组件，并断言无缺失 ref 警告。
 
 ---
 

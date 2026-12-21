@@ -53,8 +53,9 @@ export const providersApi = {
     return api.get<ProvidersListResponse>('/api/providers')
   },
 
-  discoverAntigravity() {
-    return api.post<DiscoverAntigravityResponse>(`/api/providers/${ANTIGRAVITY_ACP_PROVIDER_ID}/discover`)
+  discoverAntigravity(options?: { force?: boolean }) {
+    const query = options?.force ? '?force=1' : ''
+    return api.post<DiscoverAntigravityResponse>(`/api/providers/${ANTIGRAVITY_ACP_PROVIDER_ID}/discover${query}`)
   },
 
   checkAntigravityUpdate(options?: { force?: boolean }) {

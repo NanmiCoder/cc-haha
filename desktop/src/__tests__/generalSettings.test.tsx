@@ -515,11 +515,11 @@ describe('Settings > General tab', () => {
     render(<Settings />)
 
     const activeItem = screen.getByRole('button', { name: 'General' })
-    // Selection uses the V6C 3px terracotta leading bar and raised glass fill
-    // inside the padded rail, not a heavy full-bleed band.
+    // Selection uses a neutral highlighted pill inside the padded paper rail,
+    // without a left accent bar or heavy full-bleed band.
     expect(activeItem.className).toContain('rounded-[var(--radius-control)]')
-    expect(activeItem.className).toContain('v6c-active-bar')
-    expect(activeItem.className).toContain('v6c-raised')
+    expect(activeItem.className).toContain('v6c-row-highlight')
+    expect(activeItem.className).not.toContain('v6c-active-bar')
     expect(activeItem.className).toContain('h-[30px]')
     expect(activeItem).toHaveAttribute('aria-current', 'page')
 

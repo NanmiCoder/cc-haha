@@ -45,7 +45,7 @@ With an API key in hand, this is the fastest route. Click "Add Provider", pick s
 The built-in presets, as they appear in the dialog:
 
 - **DeepSeek** · **Zhipu GLM** · **Kimi** · **MiniMax** — major Chinese model vendors; the base URLs point at each one's Anthropic-compatible endpoint.
-- **AruHub** · **Modelflare** · **ModelGo** · **OpenCode Go** · **OpenRouter** — aggregators and routing services: one key reaches multiple vendors, with some routing protocols per model.
+- **AruHub** · **Modelflare** · **ModelGo** · **Code Duo** · **OpenCode Go** · **OpenRouter** — aggregators and routing services: one key reaches multiple vendors, with some routing protocols per model.
 - **Magpie** — local multi-model gateway; see the "Magpie" section below.
 - **LM Studio** · **Ollama** — local models; see the next section.
 - **Custom** — anything not listed above.

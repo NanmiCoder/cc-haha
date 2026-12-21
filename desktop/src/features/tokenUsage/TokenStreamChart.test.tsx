@@ -285,4 +285,60 @@ describe('TokenStreamChart day detail', () => {
     fireEvent.mouseEnter(dayButton(OCT_16))
     expect(peak).toHaveStyle({ opacity: '1' })
   })
+
+  it('keeps long model names truncated and rightmost hover preview + pinned day card bounded inside a narrow frame', () => {
+    const longModels: RankedModel[] = [
+      { id: 'group/auto-deepseek-v4-1-flash', label: 'group/auto-deepseek-v4-1-flash', series: 1, total: 2_300_000_000, fresh: 0, cached: 0, costUSD: 0, unpriced: true },
+      { id: 'group/super-agent-with-very-long-name', label: 'group/super-agent-with-very-long-name', series: 2, total: 750_000_000, fresh: 0, cached: 0, costUSD: 0, unpriced: true },
+    ]
+    const narrowDays: DailyModelSeries[] = [
+      { date: '2026-10-13', total: 100_000_000, byModel: [100_000_000, 0], otherModels: [] },
+      { date: '2026-10-14', total: 200_000_000, byModel: [200_000_000, 0], otherModels: [] },
+      { date: '2026-10-15', total: 0, byModel: [0, 0], otherModels: [] },
+      { date: '2026-10-16', total: 500_000_000, byModel: [300_000_000, 200_000_000], otherModels: [] },
+      { date: '2026-10-17', total: 3_050_000_000, byModel: [2_300_000_000, 750_000_000], otherModels: [] },
+    ]
+    const clientWidthSpy = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(220)
+    try {
+      render(<TokenStreamChart days={narrowDays} models={longModels} activity={activity} locale="en" />)
+
+      // Hover the rightmost day even before offsetWidth is measured (0 in JSDOM): preview must clamp
+      // inside the 220px frame instead of positioning at anchorX + gap past the right edge.
+      fireEvent.mouseEnter(dayButton(OCT_17))
+      const hoverPreview = preview()
+      expect(hoverPreview).toHaveStyle({ left: '0px', maxWidth: '220px' })
+      expect(hoverPreview).toHaveClass('overflow-hidden')
+      const previewList = hoverPreview.querySelector('ul')
+      expect(previewList).toHaveClass('grid-cols-[minmax(0,1fr)]')
+      for (const row of Array.from(hoverPreview.querySelectorAll('li'))) {
+        expect(row).toHaveClass('min-w-0')
+        const spans = Array.from(row.querySelectorAll('span'))
+        expect(spans[1]).toHaveClass('min-w-0', 'flex-1', 'truncate')
+        expect(spans[2]).toHaveClass('shrink-0', 'whitespace-nowrap')
+      }
+
+      // Pin the rightmost day card: must fit the 220px frame with non-shrinking values and percentages.
+      fireEvent.click(dayButton(OCT_17))
+      const card = screen.getByTestId('stream-day-card')
+      expect(card).toHaveStyle({ left: '0px', width: '220px' })
+      expect(card).toHaveClass('overflow-hidden', 'max-w-full')
+      const cardList = card.querySelector('ul')
+      expect(cardList).toHaveClass('grid-cols-[minmax(0,1fr)]')
+      const cardRows = within(card).getAllByRole('listitem')
+      expect(cardRows).toHaveLength(2)
+      for (const row of cardRows) {
+        expect(row).toHaveClass('min-w-0')
+        const spans = Array.from(row.querySelectorAll('span'))
+        expect(spans[1]).toHaveClass('min-w-0', 'flex-1', 'truncate')
+        expect(spans[2]).toHaveClass('shrink-0', 'whitespace-nowrap')
+        expect(spans[3]).toHaveClass('shrink-0', 'whitespace-nowrap')
+      }
+      expect(cardRows[0]).toHaveTextContent('group/auto-deepseek-v4-1-flash')
+      expect(cardRows[0]).toHaveTextContent('2.3B')
+      expect(cardRows[0]).toHaveTextContent('75%')
+      expect(cardRows[1]).toHaveTextContent('25%')
+    } finally {
+      clientWidthSpy.mockRestore()
+    }
+  })
 })

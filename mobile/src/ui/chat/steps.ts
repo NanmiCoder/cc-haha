@@ -1,6 +1,7 @@
 import type { ChatItem, ToolImage } from '../../core/types'
 import type { DiffLine } from '../../core/operations'
 import type { IconName } from '../icons'
+import { extractLocalImageRefs } from './markdown'
 
 /** 摘要里的一段：“已读 3 个文件”。 */
 export type ActivitySegment = {
@@ -38,66 +39,149 @@ export type ChatRow =
       images?: NamedToolImage[]
     }
 
-export type NamedToolImage = { image: ToolImage; name: string }
+export type NamedToolImage = {
+  image: ToolImage
+  name: string
+  /** 启发式从文本猜测的图片路径：服务端返回 400/403/404 时静默隐藏，不展示破损重试卡片。 */
+  optional?: boolean
+}
 
-/** 工具结果里的图片，名字取自读取的文件。 */
-export function stepImages(item: ChatItem): NamedToolImage[] {
-  if (!item.images?.length) return []
-  const input = record(item.input)
-  const path = str(input?.file_path) ?? str(input?.path) ?? ''
-  const base = path.split(/[\\/]/).filter(Boolean).pop()
-  return item.images.map((image, index) => ({
-    image,
-    name: base ? (item.images!.length > 1 ? `${base} (${index + 1})` : base) : `图片 ${index + 1}`,
-  }))
+/** 工具结果里的图片：优先用工具返回的 image block，再补充文本输出里提到的本地截图路径。 */
+export function stepImages(item: ChatItem, sessionId?: string): NamedToolImage[] {
+  const out: NamedToolImage[] = []
+  if (item.images?.length) {
+    const input = record(item.input)
+    const path = str(input?.file_path) ?? str(input?.Path) ?? str(input?.path) ?? ''
+    const base = path.split(/[\\/]/).filter(Boolean).pop()
+    for (let index = 0; index < item.images.length; index++) {
+      out.push({
+        image: item.images[index]!,
+        name: base ? (item.images.length > 1 ? `${base} (${index + 1})` : base) : `图片 ${index + 1}`,
+      })
+    }
+  }
+  if (sessionId && item.type === 'tool' && item.text && !item.isError) {
+    const seenUrls = new Set(out.map((entry) => entry.image.url).filter(Boolean))
+    for (const ref of extractLocalImageRefs(item.text, sessionId, undefined, { stripCode: false })) {
+      if (seenUrls.has(ref.url)) continue
+      seenUrls.add(ref.url)
+      out.push({
+        image: { mimeType: 'image/png', url: ref.url, version: item.id },
+        name: ref.name,
+        optional: true,
+      })
+    }
+  }
+  return out
 }
 
 const isStep = (item: ChatItem) => item.type === 'tool' || item.type === 'thinking'
 
 const TASK_TOOLS = new Set(['TaskCreate', 'TaskUpdate', 'TaskList', 'TaskGet', 'TaskOutput', 'TaskStop'])
+const BROWSER_TOOLS = new Set([
+  'BrowserTabs',
+  'BrowserNavigate',
+  'BrowserSnapshot',
+  'BrowserAct',
+  'BrowserInspect',
+  'BrowserTakeover',
+])
+const COMPUTER_USE_TOOLS = new Set([
+  'mcp__cc-haha-computer-use__js',
+  'mcp__cc-haha-computer-use__js_reset',
+  'mcp__cc-haha-computer-use__desktop',
+])
+const SESSION_REF_TOOLS = new Set([
+  'ReadSession',
+  'ListSessions',
+  'mcp__cc-haha-session-reference__ReadSession',
+  'mcp__cc-haha-session-reference__ListSessions',
+])
+const AGENT_COORD_TOOLS = new Set([
+  'Task',
+  'Agent',
+  'invoke_subagent',
+  'define_subagent',
+  'manage_subagents',
+  'send_message',
+  'swarm',
+])
 
 const pathOf = (step: ChatItem) => {
   const input = stepInput(step)
-  return str(input?.file_path) ?? str(input?.notebook_path) ?? str(input?.path)
+  return (
+    str(input?.file_path) ??
+    str(input?.notebook_path) ??
+    str(input?.path) ??
+    str(input?.Path) ??
+    str(input?.TargetFile) ??
+    str(input?.AbsolutePath)
+  )
 }
 
 /** 一类工具的摘要：返回 [归类 key, 文案, 图标]。同一类里按文件去重计数。 */
 function classify(step: ChatItem): { key: string; icon: IconName; dedupe?: string } {
   if (step.type === 'thinking') return { key: 'thinking', icon: 'lightbulb' }
   const name = step.toolName ?? ''
+  if (BROWSER_TOOLS.has(name)) return { key: 'browser', icon: 'globe' }
+  if (COMPUTER_USE_TOOLS.has(name)) return { key: 'computer', icon: 'laptop' }
+  if (SESSION_REF_TOOLS.has(name)) return { key: 'session-ref', icon: 'clock' }
+  if (AGENT_COORD_TOOLS.has(name)) return { key: 'agent', icon: 'users' }
   switch (name) {
     case 'Read':
     case 'NotebookRead':
+    case 'read_file':
+    case 'view_file':
       return { key: 'read', icon: 'file', dedupe: pathOf(step) }
     case 'Write':
+    case 'write_file':
+    case 'write_to_file':
       return { key: 'write', icon: 'pencil', dedupe: pathOf(step) }
     case 'Edit':
     case 'MultiEdit':
     case 'NotebookEdit':
+    case 'edit_file':
+    case 'replace_file_content':
+    case 'multi_replace_file_content':
       return { key: 'edit', icon: 'pencil', dedupe: pathOf(step) }
     case 'Bash':
     case 'PowerShell':
+    case 'run_command':
       return { key: 'run', icon: 'terminal' }
     case 'Grep':
+    case 'grep_search':
+    case 'ToolSearch':
       return { key: 'search', icon: 'search' }
     case 'Glob':
     case 'LS':
+    case 'list_dir':
+    case 'find_by_name':
       return { key: 'find', icon: 'search' }
     case 'WebSearch':
+    case 'search_web':
       return { key: 'websearch', icon: 'globe' }
     case 'WebFetch':
       return { key: 'webfetch', icon: 'globe' }
-    case 'Task':
-    case 'Agent':
-      return { key: 'agent', icon: 'users' }
     case 'TodoWrite':
+    case 'update_steps':
       return { key: 'todo', icon: 'list-checks' }
     case 'ExitPlanMode':
       return { key: 'plan', icon: 'list-checks' }
     case 'AskUserQuestion':
+    case 'ask_question':
       return { key: 'ask', icon: 'info' }
+    case 'Skill':
+      return { key: 'skill', icon: 'layers' }
+    case 'run_workflow':
+      return { key: 'workflow', icon: 'play' }
+    case 'manage_task':
+      return { key: 'task', icon: 'activity' }
+    case 'schedule':
+      return { key: 'schedule', icon: 'clock' }
     default:
       if (TASK_TOOLS.has(name)) return { key: 'todo', icon: 'list-checks' }
+      if (name === 'Antigravity' || name.startsWith('Antigravity: '))
+        return { key: 'antigravity', icon: 'cpu' }
       // 同一个 MCP 服务的工具合成一类，不露出内部工具名。
       return { key: `tool:${/^mcp__(.+?)__/.exec(name)?.[1] ?? (name || '工具')}`, icon: 'cpu' }
   }
@@ -123,6 +207,12 @@ function segmentText(key: string, count: number): string {
       return count === 1 ? '搜索网页' : `搜索网页 ${count} 次`
     case 'webfetch':
       return `打开 ${count} 个网页`
+    case 'browser':
+      return count === 1 ? '操作浏览器' : `操作浏览器 ${count} 次`
+    case 'computer':
+      return count === 1 ? '操作电脑' : `操作电脑 ${count} 次`
+    case 'session-ref':
+      return count === 1 ? '读取历史会话' : `读取 ${count} 次历史会话`
     case 'agent':
       return `派出 ${count} 个子 Agent`
     case 'todo':
@@ -131,6 +221,16 @@ function segmentText(key: string, count: number): string {
       return '提交计划'
     case 'ask':
       return '提问'
+    case 'skill':
+      return count === 1 ? '使用技能' : `使用技能 ${count} 次`
+    case 'workflow':
+      return count === 1 ? '运行工作流' : `运行 ${count} 个工作流`
+    case 'task':
+      return count === 1 ? '管理后台任务' : `管理后台任务 ${count} 次`
+    case 'schedule':
+      return '设置定时任务'
+    case 'antigravity':
+      return count === 1 ? '执行 1 步操作' : `执行 ${count} 步操作`
     default: {
       const label = key.slice('tool:'.length)
       return count === 1 ? `调用 ${label}` : `调用 ${label} ${count} 次`
@@ -197,13 +297,50 @@ export function toggleGroupOpen<T extends GroupDisclosure>(ui: T, key: string, l
 /** done = 有结果；missing = 这一轮已经结束却没拿到结果（例如被停止）。 */
 export type StepState = 'running' | 'waiting' | 'background' | 'error' | 'done' | 'missing'
 
-/** 摘要行尾的状态：等批准 > 失败 > 后台进行中，颜色之外有文字。 */
-export function groupTail(states: readonly StepState[]): { text: string; tone: 'attn' | 'err' | 'run' } | null {
+/** 摘要行尾的状态：等批准 > 失败 > 后台进行中 > 进行中（收起运行中时），颜色之外有文字。 */
+export function groupTail(
+  states: readonly StepState[],
+  options?: { collapsedLive?: boolean }
+): { text: string; tone: 'attn' | 'err' | 'run' } | null {
   if (states.includes('waiting')) return { text: '等你批准', tone: 'attn' }
   const failed = states.filter((state) => state === 'error').length
   if (failed) return { text: failed === 1 ? '失败' : `${failed} 项失败`, tone: 'err' }
   if (states.includes('background')) return { text: '后台进行中', tone: 'run' }
+  if (options?.collapsedLive && states.includes('running')) return { text: '进行中', tone: 'run' }
   return null
+}
+
+export type LiveCascadeSnapshot = {
+  prev: ChatItem | null
+  curr: ChatItem
+  currState: StepState
+}
+
+/** 收起中的运行步骤组：取出最近已完成的一步（淡显）与当前正在跑的一步（高亮）。 */
+export function liveCascadeSteps(
+  steps: readonly ChatItem[],
+  stateOf: (step: ChatItem) => StepState
+): LiveCascadeSnapshot | null {
+  if (!steps.length) return null
+  let currIndex = -1
+  for (let index = steps.length - 1; index >= 0; index--) {
+    const state = stateOf(steps[index]!)
+    if (state === 'running' || state === 'waiting') {
+      currIndex = index
+      break
+    }
+  }
+  if (currIndex < 0) currIndex = steps.length - 1
+  const curr = steps[currIndex]!
+  let prev: ChatItem | null = null
+  for (let index = currIndex - 1; index >= 0; index--) {
+    const state = stateOf(steps[index]!)
+    if (state === 'done' || state === 'error') {
+      prev = steps[index]!
+      break
+    }
+  }
+  return { prev, curr, currState: stateOf(curr) }
 }
 
 /** 时长文案：45 秒 / 3 分 12 秒 / 1 小时 2 分；不到 1 秒返回空。 */
@@ -245,12 +382,18 @@ export function turnFoldLabel(
 type BaseRow = Exclude<ChatRow, { kind: 'turn' }>
 
 /**
- * 过程中的短说明（「接下来跑一遍测试」）可以折进「用时 ›」；较长的回复、表格或代码块是实质内容，
- * 即使后面还跟着别的工具调用（例如等后台任务）也不能被藏起来。
+ * 过程中的短说明（「接下来跑一遍测试」）可以折进「用时 ›」；较长的回复、表格、代码块或包含图片的内容是实质结果，
+ * 即使后面还跟着收尾工具调用（例如 TodoWrite / update_steps）也不能被藏起来。
  */
 export function isSubstantialReply(item: ChatItem): boolean {
   const text = item.text ?? ''
-  return text.trim().length > 160 || /^\s*\|.+\|\s*$/m.test(text) || text.includes('```')
+  return (
+    text.trim().length > 160 ||
+    /^\s*\|.+\|\s*$/m.test(text) ||
+    text.includes('```') ||
+    /!\[[^\]]*\]\([^)\n]+\)/.test(text) ||
+    /\[[^\]]+\]\((?:file:\/\/|\/|~\/|[A-Za-z]:[\\/])[^)\n]+\.(?:png|jpe?g|gif|webp|avif|bmp)(?:[?#][^)\n]*)?\)/i.test(text)
+  )
 }
 
 /**
@@ -261,7 +404,7 @@ export function isSubstantialReply(item: ChatItem): boolean {
 export function buildChatRows(
   items: readonly ChatItem[],
   turnActive: boolean,
-  options: { clock?: TurnClock } = {}
+  options: { clock?: TurnClock; sessionId?: string } = {}
 ): ChatRow[] {
   let lastUser = -1
   items.forEach((item, index) => {
@@ -331,7 +474,9 @@ export function buildChatRows(
       const key = `turn:${turn.find((entry) => folded.has(entry.row))?.row.key}`
       const turnItems = items.slice(turn[0].index, end < base.length ? base[end].index : items.length)
       const images = turn.flatMap((entry) =>
-        entry.row.kind === 'steps' && folded.has(entry.row) ? entry.row.steps.flatMap(stepImages) : []
+        entry.row.kind === 'steps' && folded.has(entry.row)
+          ? entry.row.steps.flatMap((step) => stepImages(step, options.sessionId))
+          : []
       )
       rows.push({
         kind: 'turn',
@@ -376,14 +521,43 @@ export function stepInput(item: ChatItem): Record<string, unknown> | null {
   }
 }
 
-/** 工作目录下的路径显示为相对路径，其余原样。 */
+/** 工作目录下的路径显示为相对路径，其余原样（兼容 Windows 盘符大小写差异）。 */
 export function relativePath(path: string, workDir?: string | null) {
   if (!workDir) return path
   const normalize = (value: string) => value.replace(/\\/g, '/').replace(/\/+$/, '')
   const base = normalize(workDir)
   const target = normalize(path)
-  if (base && target.startsWith(`${base}/`)) return target.slice(base.length + 1)
+  if (!base) return path
+  if (/^[A-Za-z]:\//.test(base) && /^[A-Za-z]:\//.test(target)) {
+    if (target.toLowerCase().startsWith(`${base.toLowerCase()}/`)) return target.slice(base.length + 1)
+    return path
+  }
+  if (target.startsWith(`${base}/`)) return target.slice(base.length + 1)
   return path
+}
+
+/**
+ * 从会话工作目录推断本机用户主目录前缀（`/Users/<name>`、`/home/<name>` 或 Windows `C:/Users/<name>`），
+ * 把 `~/...` 展开后再做工作区相对路径判定，避免工作区内的 `~/...` 路径被误判为「在工作区外」。
+ */
+export function resolveWorkspaceFilePath(targetPath: string, workDir?: string | null): string | null {
+  const trimmed = targetPath.trim()
+  if (!trimmed) return null
+  const isAbsolute = /^(?:~\/|\/|[A-Za-z]:[\\/])/.test(trimmed)
+  if (!isAbsolute) return trimmed.replace(/^\.\//, '')
+  if (!workDir) return null
+  let candidate = trimmed
+  if (trimmed.startsWith('~/')) {
+    const normalizedWorkDir = workDir.replace(/\\/g, '/')
+    const homeMatch = /^(?:\/(?:Users|home)\/[^/]+|[A-Za-z]:\/Users\/[^/]+)/i.exec(normalizedWorkDir)
+    if (!homeMatch) return null
+    candidate = `${homeMatch[0]}/${trimmed.slice(2)}`
+  }
+  const rel = relativePath(candidate, workDir)
+  if (rel !== candidate && !rel.startsWith('/') && !/^[A-Za-z]:[\\/]/.test(rel)) {
+    return rel
+  }
+  return null
 }
 
 const firstLine = (value: string) => value.trim().split('\n')[0] ?? ''
@@ -397,50 +571,208 @@ export type StepLabel = {
   removed?: number
 }
 
+const SENSITIVE_FIELD_RE = /pass(?:word|code)?|secret|token|pin|otp|cvv|cvc|credit.?card|密码|口令|验证码|密钥/i
+const RAW_REF_RE = /^@?e\d+$/i
+
+function cleanBrowserTarget(label: unknown): string {
+  if (typeof label !== 'string') return ''
+  const trimmed = label.trim()
+  return trimmed && !RAW_REF_RE.test(trimmed) ? trimmed : ''
+}
+
+function maskBrowserValue(value: string, sensitive?: boolean, label?: string): string {
+  if (sensitive || (label && SENSITIVE_FIELD_RE.test(label))) return '••••••'
+  return value
+}
+
+/** 把 BrowserAct 的步骤数组转成人类可读动作，隐藏 `@eN` 并打码敏感输入。 */
+export function describeBrowserActSteps(input: Record<string, unknown> | null): string[] {
+  const steps = Array.isArray(input?.steps) ? input.steps : []
+  if (!steps.length) return []
+  return steps.map((raw) => {
+    const step = record(raw) ?? {}
+    const action = str(step.action) ?? 'click'
+    const target = cleanBrowserTarget(step.label)
+    const rawValue = str(step.text) ?? str(step.value) ?? ''
+    const safeValue = rawValue ? maskBrowserValue(rawValue, step.sensitive === true, target) : ''
+    switch (action) {
+      case 'click':
+        return target ? `点击「${target}」` : '点击页面元素'
+      case 'dblclick':
+        return target ? `双击「${target}」` : '双击页面元素'
+      case 'fill':
+      case 'type':
+        return target
+          ? `在「${target}」输入 ${safeValue || '内容'}`
+          : `输入 ${safeValue || '内容'}`
+      case 'press':
+        return `按键 ${str(step.key) ?? ''}`.trim()
+      case 'select':
+        return target ? `选择「${target}」为 ${safeValue}` : `选择 ${safeValue}`.trim()
+      case 'hover':
+        return target ? `悬停在「${target}」` : '悬停页面元素'
+      case 'scroll':
+        return '滚动页面'
+      case 'wait':
+        return '等待页面'
+      case 'dialog':
+        return step.accept === false ? '取消页面弹窗' : '确认页面弹窗'
+      default:
+        return target ? `${action}「${target}」` : '页面交互'
+    }
+  })
+}
+
 export function describeStep(item: ChatItem, workDir?: string | null): StepLabel {
   if (item.type === 'thinking') return { verb: '思考过程', mono: false }
   const input = stepInput(item)
   const name = item.toolName ?? ''
-  const path = str(input?.file_path) ?? str(input?.notebook_path) ?? str(input?.path)
+  const path =
+    str(input?.file_path) ??
+    str(input?.notebook_path) ??
+    str(input?.path) ??
+    str(input?.Path) ??
+    str(input?.TargetFile) ??
+    str(input?.AbsolutePath)
   const file = path ? relativePath(path, workDir) : undefined
   switch (name) {
     case 'Read':
+    case 'read_file':
+    case 'view_file':
       return { verb: '读取', object: file, mono: true }
     case 'Edit':
-    case 'MultiEdit': {
+    case 'MultiEdit':
+    case 'edit_file':
+    case 'replace_file_content':
+    case 'multi_replace_file_content': {
       const counts = editCounts(input)
       return { verb: '编辑', object: file, mono: true, ...counts }
     }
     case 'Write':
     case 'NotebookEdit':
+    case 'write_file':
+    case 'write_to_file':
       return { verb: '写入', object: file, mono: true }
     case 'Bash':
-    case 'PowerShell': {
-      const command = str(input?.command)
+    case 'PowerShell':
+    case 'run_command': {
+      const command = str(input?.command) ?? str(input?.CommandLine)
       return { verb: '运行', object: command ? firstLine(command) : undefined, mono: true }
     }
     case 'Grep':
-      return { verb: '搜索', object: str(input?.pattern), mono: true }
+    case 'grep_search':
+      return { verb: '搜索', object: str(input?.pattern) ?? str(input?.Query), mono: true }
     case 'Glob':
-      return { verb: '查找', object: str(input?.pattern), mono: true }
+    case 'list_dir':
+    case 'find_by_name':
+      return { verb: '查找', object: str(input?.pattern) ?? str(input?.Pattern) ?? file, mono: true }
+    case 'ToolSearch':
+      return { verb: '查找工具', object: str(input?.query), mono: false }
     case 'WebFetch':
       return { verb: '打开', object: str(input?.url), mono: true }
     case 'WebSearch':
-      return { verb: '搜网页', object: str(input?.query), mono: false }
-    case 'Task':
-    case 'Agent':
+    case 'search_web':
+      return { verb: '搜网页', object: str(input?.query) ?? str(input?.Query), mono: false }
+    case 'BrowserNavigate': {
+      const action = str(input?.action) ?? 'goto'
+      if (action === 'back') return { verb: '浏览器后退', mono: false }
+      if (action === 'forward') return { verb: '浏览器前进', mono: false }
+      if (action === 'reload') return { verb: '刷新页面', mono: false }
+      const url = str(input?.url)
+      return { verb: '打开网页', object: url ? firstLine(url) : undefined, mono: true }
+    }
+    case 'BrowserSnapshot':
       return {
-        verb: '子 Agent',
-        object: str(input?.description) ?? str(input?.subagent_type),
+        verb: input?.screenshot ? '网页截图' : '读取页面',
+        object: input?.screenshot ? '结构与截图' : '页面结构',
         mono: false,
       }
-    case 'TodoWrite': {
-      const todos = Array.isArray(input?.todos) ? input.todos.length : undefined
-      return { verb: '更新待办', object: todos ? `${todos} 项` : undefined, mono: false }
+    case 'BrowserAct': {
+      const actions = describeBrowserActSteps(input)
+      return {
+        verb: '操作网页',
+        object: actions.length > 1 ? `${actions[0]} 等 ${actions.length} 步` : actions[0],
+        mono: false,
+      }
+    }
+    case 'BrowserInspect': {
+      const kind = str(input?.kind) ?? 'text'
+      const label =
+        kind === 'console'
+          ? '控制台日志'
+          : kind === 'network'
+            ? '网络请求'
+            : kind === 'eval'
+              ? '页面状态'
+              : '页面正文'
+      return { verb: '检查网页', object: label, mono: false }
+    }
+    case 'BrowserTabs': {
+      const action = str(input?.action) ?? 'list'
+      const url = str(input?.url)
+      if (action === 'open' || action === 'new')
+        return { verb: '新建标签', object: url ? firstLine(url) : undefined, mono: Boolean(url) }
+      if (action === 'close') return { verb: '关闭标签', mono: false }
+      if (action === 'switch' || action === 'focus') return { verb: '切换标签', mono: false }
+      return { verb: '查看标签页', mono: false }
+    }
+    case 'BrowserTakeover':
+      return { verb: '等待接管浏览器', object: str(input?.message) ?? str(input?.reason), mono: false }
+    case 'mcp__cc-haha-computer-use__js':
+    case 'mcp__cc-haha-computer-use__desktop': {
+      const code = str(input?.code)
+      const appMatch = code?.match(/getApp\(["']([^"']+)["']\)/)
+      return { verb: '操作电脑', object: appMatch?.[1] ?? str(input?.action), mono: false }
+    }
+    case 'mcp__cc-haha-computer-use__js_reset':
+      return { verb: '重置桌面会话', mono: false }
+    case 'ReadSession':
+    case 'mcp__cc-haha-session-reference__ReadSession':
+      return { verb: '读取历史会话', object: str(input?.sessionId), mono: true }
+    case 'ListSessions':
+    case 'mcp__cc-haha-session-reference__ListSessions':
+      return { verb: '列出历史会话', mono: false }
+    case 'Task':
+    case 'Agent':
+    case 'invoke_subagent':
+      return {
+        verb: '子 Agent',
+        object:
+          str(input?.description) ??
+          str(input?.Role) ??
+          str(input?.subagent_type) ??
+          str(input?.TypeName),
+        mono: false,
+      }
+    case 'define_subagent':
+      return { verb: '定义子 Agent', object: str(input?.Name), mono: true }
+    case 'manage_subagents':
+      return { verb: '管理子 Agent', object: str(input?.Action), mono: false }
+    case 'send_message':
+      return { verb: '发送消息', object: str(input?.Recipient), mono: true }
+    case 'swarm':
+      return { verb: '协作蜂群', object: str(input?.action) ?? str(input?.title), mono: false }
+    case 'run_workflow':
+      return { verb: '工作流', object: str(input?.Description), mono: false }
+    case 'manage_task':
+      return { verb: '后台任务', object: str(input?.Action), mono: false }
+    case 'schedule':
+      return { verb: '定时任务', object: str(input?.CronExpression) ?? str(input?.Prompt), mono: false }
+    case 'Skill':
+      return { verb: '使用技能', object: str(input?.skill) ?? str(input?.name), mono: true }
+    case 'TodoWrite':
+    case 'update_steps': {
+      const list = Array.isArray(input?.todos)
+        ? input.todos.length
+        : Array.isArray(input?.steps)
+          ? input.steps.length
+          : undefined
+      return { verb: '更新待办', object: list ? `${list} 项` : undefined, mono: false }
     }
     case 'ExitPlanMode':
       return { verb: '提交计划', mono: false }
-    case 'AskUserQuestion': {
+    case 'AskUserQuestion':
+    case 'ask_question': {
       const first = Array.isArray(input?.questions) ? input.questions[0] : undefined
       const question =
         first && typeof first === 'object' ? str((first as Record<string, unknown>).question) : undefined
@@ -450,13 +782,24 @@ export function describeStep(item: ChatItem, workDir?: string | null): StepLabel
       // MCP 工具名形如 mcp__server__tool，拆成“server · tool”，不直接露出内部名字。
       const mcp = /^mcp__(.+?)__(.+)$/.exec(name)
       if (mcp) return { verb: '调用', object: `${mcp[1]} · ${mcp[2]}`, mono: true }
+      const agyTitle = name.startsWith('Antigravity: ') ? name.slice('Antigravity: '.length).trim() : ''
       const object =
         file ??
         str(input?.command) ??
+        str(input?.CommandLine) ??
         str(input?.pattern) ??
         str(input?.url) ??
         str(input?.description) ??
+        str(input?.Description) ??
+        str(input?.toolSummary) ??
         str(input?.query)
+      if (agyTitle) {
+        return {
+          verb: '执行',
+          object: object ? `${agyTitle} · ${firstLine(object)}` : agyTitle,
+          mono: Boolean(file || str(input?.command) || str(input?.CommandLine) || str(input?.url)),
+        }
+      }
       return {
         verb: name || '工具',
         object: object ? firstLine(object) : undefined,
@@ -466,19 +809,28 @@ export function describeStep(item: ChatItem, workDir?: string | null): StepLabel
   }
 }
 
+function editEntries(input: Record<string, unknown> | null): Record<string, unknown>[] {
+  if (!input) return []
+  const list = Array.isArray(input.edits)
+    ? input.edits
+    : Array.isArray(input.Edits)
+      ? input.Edits
+      : Array.isArray(input.ReplacementChunks)
+        ? input.ReplacementChunks
+        : null
+  if (list) return list.map(record).filter((edit) => edit !== null)
+  return [input]
+}
+
 /** Edit / MultiEdit 的输入里能可靠算出的增删行数。 */
 export function editCounts(input: Record<string, unknown> | null) {
-  const edits = Array.isArray(input?.edits)
-    ? input.edits.map(record).filter((edit) => edit !== null)
-    : input
-      ? [input]
-      : []
+  const edits = editEntries(input)
   let added = 0
   let removed = 0
   let counted = false
   for (const edit of edits) {
-    const before = str(edit.old_string)
-    const after = str(edit.new_string)
+    const before = str(edit.old_string) ?? str(edit.Target) ?? str(edit.TargetContent)
+    const after = str(edit.new_string) ?? str(edit.Replacement) ?? str(edit.ReplacementContent)
     if (before === undefined || after === undefined) continue
     counted = true
     for (const line of lineDiff(before, after)) {
@@ -546,15 +898,11 @@ export function lineDiff(before: string, after: string): DiffLine[] {
 
 /** Edit / MultiEdit 展开后的差异：多处修改之间用分隔行标出。 */
 export function editDiff(input: Record<string, unknown> | null): DiffLine[] {
-  const edits = Array.isArray(input?.edits)
-    ? input.edits.map(record).filter((edit) => edit !== null)
-    : input
-      ? [input]
-      : []
+  const edits = editEntries(input)
   const lines: DiffLine[] = []
   edits.forEach((edit, index) => {
-    const before = str(edit.old_string)
-    const after = str(edit.new_string)
+    const before = str(edit.old_string) ?? str(edit.Target) ?? str(edit.TargetContent)
+    const after = str(edit.new_string) ?? str(edit.Replacement) ?? str(edit.ReplacementContent)
     if (before === undefined || after === undefined) return
     if (edits.length > 1) lines.push({ text: `第 ${index + 1} 处`, kind: 'hunk' })
     lines.push(...lineDiff(before, after))

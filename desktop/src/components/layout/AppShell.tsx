@@ -1,7 +1,7 @@
 import { TaskEditorHost } from '@/components/tasks/TaskEditorHost'
 import { ThemeDiyStudioHost } from '@/features/themeDiy/ThemeDiyStudioHost'
 import { ThemeVisualBackdrop } from '@/features/themeDiy/ThemeVisualBackdrop'
-import { useCustomThemeStore } from '@/stores/customThemeStore'
+import { attachThemeStateBroadcastSync, useCustomThemeStore } from '@/stores/customThemeStore'
 import { useScheduledTasksSync } from '@/hooks/useScheduledTasksSync'
 import { Monitor } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -45,6 +45,8 @@ import { useServerConnectionStore } from '../../stores/serverConnectionStore'
 import { useSessionStore } from '../../stores/sessionStore'
 import { useWorkspaceStore } from '../../stores/workspaceStore'
 import { useUsageSummaryStore } from '../../stores/usageSummaryStore'
+import { useLivePreviewPipStore } from '../../stores/livePreviewPipStore'
+import { canUseLivePreviewPip } from '../../lib/livePreviewPipCapability'
 import { useTranslation } from '../../i18n'
 import { H5ConnectionView } from './H5ConnectionView'
 import { MobileShell } from '../mobile/MobileShell'
@@ -186,6 +188,11 @@ export function AppShell() {
             if (preferences.usageWidget) {
               void useUsageSummaryStore.getState().hydratePreferences(preferences.usageWidget)
             }
+            if (canUseLivePreviewPip()) {
+              void useLivePreviewPipStore.getState().hydratePreferences(
+                preferences.livePreviewPip ?? { enabled: false },
+              )
+            }
             if (desktopRuntime && preferences.usageWidget?.floatingEnabled) {
               void getDesktopHost().usageWidget?.show({
                 compact: preferences.usageWidget.floatingCompact,
@@ -298,13 +305,21 @@ export function AppShell() {
     }
   }, [])
 
-  // Re-sync providers.json and active model when the user returns to the window
-  // after changing providers externally (e.g. connecting or switching in Magpie).
+  // Keep custom theme previews/selections synchronized across windows even when
+  // no session WebSocket is connected.
+  useEffect(() => attachThemeStateBroadcastSync(), [])
+
+  // Re-sync providers.json, active model, and custom themes when the user
+  // returns to the window after changes in another window or external tool.
   useEffect(() => {
     if (!ready) return
     const syncOnReturn = () => {
       if (document.visibilityState === 'hidden') return
       void useProviderStore.getState().syncExternalChanges?.()
+      const themeStore = useCustomThemeStore.getState()
+      if (!themeStore.loading) {
+        void themeStore.loadThemes?.()
+      }
     }
     window.addEventListener('focus', syncOnReturn)
     document.addEventListener('visibilitychange', syncOnReturn)

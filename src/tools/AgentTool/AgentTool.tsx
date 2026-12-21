@@ -275,7 +275,7 @@ export const AgentTool = buildTool({
     // Get app state for permission mode and agent filtering
     const appState = toolUseContext.getAppState();
     const lean = getAgentProfile() === 'lean'
-    if (lean && (team_name || spawnMode || isolation || cwd)) {
+    if (lean && (team_name?.trim() || spawnMode || isolation || cwd)) {
       throw new Error('Lean mode supports ordinary subagents only; team, permission-mode, isolation, and cwd overrides are unavailable.')
     }
     const permissionMode = appState.toolPermissionContext.mode;
@@ -284,28 +284,29 @@ export const AgentTool = buildTool({
     const rootSetAppState = toolUseContext.setAppStateForTasks ?? toolUseContext.setAppState;
 
     // Check if user is trying to use agent teams without access
-    if (team_name && !isAgentSwarmsEnabled()) {
+    if (team_name?.trim() && !isAgentSwarmsEnabled()) {
       throw new Error('Agent Teams is not yet available on your plan.');
     }
 
-    // Teammates (in-process or tmux) passing `name` would trigger spawnTeammate()
+    // Teammates (in-process or tmux) passing `team_name` + `name` would trigger spawnTeammate()
     // below, but TeamFile.members is a flat array with one leadAgentId — nested
     // teammates land in the roster with no provenance and confuse the lead.
     const teamName = lean ? undefined : resolveTeamName({
       team_name
-    }, appState);
+    });
+    const activeTeamName = lean ? undefined : (teamName ?? (isAgentSwarmsEnabled() ? appState.teamContext?.teamName : undefined));
     if (isTeammate() && teamName && name) {
       throw new Error('Teammates cannot spawn other teammates — the team roster is flat. To spawn a subagent instead, omit the `name` parameter.');
     }
     // In-process teammates cannot spawn background agents (their lifecycle is
     // tied to the leader's process). Tmux teammates are separate processes and
     // can manage their own background agents.
-    if (isInProcessTeammate() && teamName && run_in_background === true) {
+    if (isInProcessTeammate() && activeTeamName && run_in_background === true) {
       throw new Error('In-process teammates cannot spawn background agents. Use run_in_background=false for synchronous subagents.');
     }
 
     // Check if this is a multi-agent spawn request
-    // Spawn is triggered when team_name is set (from param or context) and name is provided
+    // Spawn is triggered only when team_name is explicitly set and name is provided
     if (teamName && name) {
       assertAgentTeamExists(teamName, readTeamFile(teamName));
       // Set agent definition color for grouped UI display before spawning
@@ -393,7 +394,7 @@ export const AgentTool = buildTool({
     // Same lifecycle constraint as the run_in_background guard above, but for
     // agent definitions that force background via `background: true`. Checked
     // here because selectedAgent is only now resolved.
-    if (isInProcessTeammate() && teamName && selectedAgent.background === true) {
+    if (isInProcessTeammate() && activeTeamName && selectedAgent.background === true) {
       throw new Error(`In-process teammates cannot spawn background agents. Agent '${selectedAgent.agentType}' has background: true in its definition.`);
     }
 
@@ -1500,17 +1501,16 @@ duration_ms: ${data.totalDurationMs}</usage>`
 } satisfies ToolDef<InputSchema, Output, Progress>);
 // buildTool spreads the definition; retain profile selection until schema use.
 Object.defineProperty(AgentTool, 'inputSchema', { get: inputSchema, enumerable: true, configurable: true })
-function resolveTeamName(input: {
+export function resolveTeamName(input: {
   team_name?: string;
-}, appState: {
-  teamContext?: {
-    teamName: string;
-  };
 }): string | undefined {
   if (!isAgentSwarmsEnabled()) return undefined;
   // Some function-calling models serialize omitted optional strings as "".
-  // Preserve ordinary-subagent behavior instead of treating that as a team.
-  return input.team_name || appState.teamContext?.teamName;
+  // Preserve ordinary-subagent behavior instead of treating that as a team,
+  // and require explicit team_name so named ordinary subagents inside a team
+  // session are not misrouted into spawnTeammate().
+  const explicitTeamName = input.team_name?.trim();
+  return explicitTeamName ? explicitTeamName : undefined;
 }
 
 export function assertAgentTeamExists(teamName: string, teamFile: TeamFile | null): void {

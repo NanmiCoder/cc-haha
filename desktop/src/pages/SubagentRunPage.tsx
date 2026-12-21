@@ -16,6 +16,7 @@ import { SessionActivityButton } from '../components/activity/SessionActivityBut
 import { SessionActivityPanel, type OpenSubagentPayload } from '../components/activity/SessionActivityPanel'
 import {
   buildSessionActivityModel,
+  hasRunningSessionActivity,
   hasVisibleSessionActivity,
 } from '../components/activity/sessionActivityModel'
 import { taskOwnedByMember } from '../components/agentTeams/agentTeamsModel'
@@ -757,6 +758,7 @@ function AgentSessionView({
     workflowRuns,
   ])
   const hasVisibleActivity = hasVisibleSessionActivity(activityModel)
+  const hasRunningActivity = hasRunningSessionActivity(activityModel)
   const openActivityPanel = useActivityPanelStore((state) => state.open)
   const autoOpenedActivitySessionRef = useRef<string | null>(null)
   useEffect(() => {
@@ -888,7 +890,9 @@ function AgentSessionView({
         )}
         actions={(
           <>
-            {hasVisibleActivity ? <SessionActivityButton sessionId={sessionId} /> : null}
+            {hasVisibleActivity ? (
+              <SessionActivityButton sessionId={sessionId} hasRunningActivity={hasRunningActivity} />
+            ) : null}
             <IconButton
               icon={<RefreshCw size={16} strokeWidth={1.75} aria-hidden="true" className={loading ? 'animate-spin' : undefined} />}
               label={refreshLabel}

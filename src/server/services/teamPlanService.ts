@@ -2,9 +2,12 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { ApiError } from '../middleware/errorHandler.js'
 import { sessionService } from './sessionService.js'
 import { z } from 'zod/v4'
-import { teamPlanRuntimeSchema, type TeamPlanAction, type TeamPlanIdentity, type TeamPlanRecord } from '../../shared/teamPlan.js'
-import { approveTeamPlan, findTeamPlanForSession, mutateTeamPlan, readTeamPlan, replaceTeamPlan, TeamPlanError } from '../../utils/swarm/teamPlanStore.js'
+import { canRecoverTeamPlan, TEAM_PLAN_OWNER_LOST, teamPlanRuntimeSchema, type TeamPlanAction, type TeamPlanIdentity, type TeamPlanRecord } from '../../shared/teamPlan.js'
+import { approveTeamPlan, cancelTeamPlan, findTeamPlanForSession, mutateTeamPlan, readTeamPlan, replaceTeamPlan, TeamPlanError } from '../../utils/swarm/teamPlanStore.js'
 import { resolvePresetProviderRuntime } from '../../utils/swarm/teamPlanPresetRuntime.js'
+import { readTeamFile } from '../../utils/swarm/teamHelpers.js'
+import { teamControlIdentity } from '../../utils/swarm/teamRuntimeControlStore.js'
+import { getCanonicalTeamTaskListId, withTaskListLifecycleLock } from '../../utils/tasks.js'
 
 const identitySchema = z.object({
   sessionId: z.string().min(1), planId: z.string().min(1), incarnationId: z.string().min(1), expectedRevision: z.number().int().positive(),
@@ -61,6 +64,7 @@ export class TeamPlanService {
   private launches = new Map<string, Promise<void>>()
   /** Approvals whose plan may already read `launching` before its launch is registered. */
   private approving = new Set<string>()
+  private ending = new Set<string>()
   constructor(private runtime: TeamPlanRuntimeAdapter = defaultRuntime) {}
   hasActiveOperations(): boolean { return this.approving.size > 0 || this.launches.size > 0 }
   async getForSession(sessionId: string): Promise<TeamPlanRecord | null> {
@@ -94,8 +98,10 @@ export class TeamPlanService {
     if (plan?.state === 'running' && this.runtime.isRunning && !await this.runtime.isRunning(plan.planId)) {
       // A server or app restart lost the in-memory owner, not the team: members
       // keep their transcripts and resume when messaged.
-      if (this.runtime.rehydrate && await this.runtime.rehydrate(plan).catch(() => false) && await this.runtime.isRunning(plan.planId)) return plan
-      return markLostOwner('interrupted', 'The worker runtime was interrupted. Started work will not be replayed.')
+      await this.runtime.rehydrate?.(plan).catch(() => false)
+      // Restoring an archived launch can fail after the current one is owned.
+      if (await this.runtime.isRunning(plan.planId)) return plan
+      return markLostOwner('interrupted', TEAM_PLAN_OWNER_LOST)
     }
     return plan
   }
@@ -171,13 +177,49 @@ export class TeamPlanService {
       this.approving.delete(current.planId)
     }
   }
-  /**
-   * `cancel` ends a team no member joined (a plan under review, or a launch that
-   * failed before any member started) together with its plan; `end` ends an
-   * interrupted team whose members did start. Either leaves nothing behind that
-   * would still read as a team in progress.
-   */
-  async action(teamName: string, kind: 'return' | 'cancel' | 'retry' | 'end', action: TeamPlanAction): Promise<TeamPlanRecord> {
+  private async recover(teamName: string, action: TeamPlanAction): Promise<TeamPlanRecord> {
+    const interrupted = await readTeamPlan(teamName)
+    if (!interrupted || interrupted.planId !== action.planId || interrupted.sessionId !== action.sessionId || interrupted.incarnationId !== action.incarnationId || interrupted.revision !== action.expectedRevision) {
+      throw new TeamPlanError('Plan changed; refresh before continuing')
+    }
+    if (!canRecoverTeamPlan(interrupted)) throw new TeamPlanError('This team cannot be recovered')
+    const { recoverTeamPlanRuntime } = await import('./teamPlanRuntime.js')
+    return recoverTeamPlanRuntime(interrupted, action)
+  }
+
+  private async end(teamName: string, action: TeamPlanAction): Promise<TeamPlanRecord> {
+    if (this.ending.has(teamName)) throw new TeamPlanError('Plan changed; refresh before continuing')
+    this.ending.add(teamName)
+    try {
+      const assertCanEnd = async () => {
+        const current = await readTeamPlan(teamName)
+        const roster = readTeamFile(teamName)
+        if (!current || !roster || teamControlIdentity(roster).incarnationId !== action.incarnationId ||
+            current.planId !== action.planId || current.sessionId !== action.sessionId || current.incarnationId !== action.incarnationId || current.revision !== action.expectedRevision) {
+          throw new TeamPlanError('Plan changed; refresh before continuing')
+        }
+        if (current.state !== 'interrupted') throw new TeamPlanError('Only an interrupted team can be ended')
+        return current
+      }
+      const current = await withTaskListLifecycleLock(getCanonicalTeamTaskListId(teamName), assertCanEnd)
+      // Cleanup removes the plan on success. Leave it untouched until then so
+      // a cleanup failure can be retried using the same action and revision.
+      const ended = this.runtime === defaultRuntime
+        ? await (await import('./teamPlanRuntime.js')).endTeamOfPlan(current, { assertCanEnd: async () => { await assertCanEnd() } })
+        : await this.runtime.end?.(current)
+      if (!ended) throw new TeamPlanError('Plan changed; refresh before continuing')
+      const plan = { ...current, state: 'cancelled' as const, feedback: action.feedback, revision: current.revision + 1, updatedAt: Date.now() }
+      try { await this.runtime.notifyLeader?.(plan, 'ended') } catch { /* The team is already gone. */ }
+      return plan
+    } finally {
+      this.ending.delete(teamName)
+    }
+  }
+
+  /** Cancel removes an unstarted team; End removes an interrupted team. */
+  async action(teamName: string, kind: 'return' | 'cancel' | 'retry' | 'recover' | 'end', action: TeamPlanAction): Promise<TeamPlanRecord> {
+    if (kind === 'recover') return this.recover(teamName, action)
+    if (kind === 'end') return this.end(teamName, action)
     if (kind === 'retry') {
       const plan = await mutateTeamPlan(teamName, action, current => {
         if (current.state !== 'launch_failed') throw new TeamPlanError('Only failed launches can retry')
@@ -185,28 +227,28 @@ export class TeamPlanService {
       })
       return plan
     }
-    const plan = await mutateTeamPlan(teamName, action, current => {
-      if (kind === 'return' && current.state !== 'draft' && current.state !== 'review_pending') throw new TeamPlanError('Only a pending plan can return to planning')
-      if (kind === 'cancel' && current.state === 'running') throw new TeamPlanError('Use the running team stop control')
-      if (kind === 'end' && current.state !== 'interrupted') throw new TeamPlanError('Only an interrupted team can be ended')
-      return { ...current, state: kind === 'return' ? 'draft' : 'cancelled', feedback: action.feedback }
-    })
-    let notice: TeamPlanLeaderNotice = kind === 'return' ? 'returned' : 'cancelled'
     if (kind === 'cancel') {
-      await this.runtime.stop(plan.planId)
-      if (await this.runtime.end?.(plan, { unlessStarted: true })) notice = 'removed'
+      const { plan, cancelledPlan, restoredParent } = await cancelTeamPlan(teamName, action, action.feedback)
+      let notice: TeamPlanLeaderNotice = 'cancelled'
+      await this.runtime.stop(cancelledPlan.planId)
+      if (!restoredParent && await this.runtime.end?.(cancelledPlan, { unlessStarted: true })) notice = 'removed'
+      try {
+        await this.runtime.notifyLeader?.(cancelledPlan, notice)
+      } catch (error) {
+        if (notice === 'removed' || restoredParent) return plan
+        return mutateTeamPlan(teamName, { ...plan, expectedRevision: plan.revision }, current => ({ ...current, controlDeliveryError: error instanceof Error ? error.message : String(error) }))
+      }
+      return plan
     }
-    if (kind === 'end') {
-      await this.runtime.end?.(plan)
-      notice = 'ended'
-    }
+    const plan = await mutateTeamPlan(teamName, action, current => {
+      if (current.state !== 'draft' && current.state !== 'review_pending') throw new TeamPlanError('Only a pending plan can return to planning')
+      return { ...current, state: 'draft', feedback: action.feedback }
+    })
     try {
-      await this.runtime.notifyLeader?.(plan, notice)
+      await this.runtime.notifyLeader?.(plan, 'returned')
     } catch (error) {
       // The control transition already committed. Preserve the delivery failure
-      // on the durable draft instead of inviting a duplicate control action; a
-      // removed team has no record left to keep it on.
-      if (notice === 'removed' || notice === 'ended') return plan
+      // on the durable draft instead of inviting a duplicate control action.
       return mutateTeamPlan(teamName, { ...plan, expectedRevision: plan.revision }, current => ({ ...current, controlDeliveryError: error instanceof Error ? error.message : String(error) }))
     }
     return plan

@@ -988,11 +988,10 @@ export async function* runAgent({
       ) {
         emitAgentRunMessage(agentRunRoute, { kind: 'message', message })
       }
-      // Forward subagent API request starts to parent's metrics display
+      // Forward subagent API first-token latency to parent's metrics display
       // so TTFT/OTPS update during subagent execution.
       if (
         message.type === 'stream_event' &&
-        message.event.type === 'message_start' &&
         message.ttftMs != null
       ) {
         toolUseContext.pushApiMetricsEntry?.(message.ttftMs)

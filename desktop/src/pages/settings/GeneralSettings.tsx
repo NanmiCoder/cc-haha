@@ -59,6 +59,7 @@ import { CyberRiskInstructionSettings } from './CyberRiskInstructionSettings'
 import { LaunchAtLoginSettings } from './LaunchAtLoginSettings'
 import { PreventSleepSettings } from './PreventSleepSettings'
 import { IdlePowerSettings } from './IdlePowerSettings'
+import { LivePreviewPipSettings } from './LivePreviewPipSettings'
 import { UsageWidgetSettings } from './UsageWidgetSettings'
 import { SettingsHelpTopic } from './SettingsHelpTopic'
 import { GeneralSettingsCollapsibleCard } from './GeneralSettingsCollapsibleCard'
@@ -1259,6 +1260,14 @@ export function GeneralSettings({ initialCategory = 'appearance' }: { initialCat
         t('usageWidget.settingsMenuBarDesc'),
         'usage widget floating snap menubar tray 订阅用量 小组件 悬浮窗 贴顶 吸附 顶栏 托盘',
       ]),
+      livePreviewPip: !isTouchH5 && matchSection([
+        t('settings.general.livePreviewPipTitle'),
+        t('settings.general.livePreviewPipDescription'),
+        t('settings.general.livePreviewPipEnabled'),
+        t('settings.general.livePreviewPipHintOn'),
+        t('settings.general.livePreviewPipHintOff'),
+        'live preview pip picture in picture computer use browser use replay 实时 操控 小窗 画中画 预览 回放 录屏',
+      ]),
       launchAtLogin: launchAtLoginVisible && matchSection([
         t('settings.general.launchAtLoginTitle'),
         t('settings.general.launchAtLoginEnabled'),
@@ -1337,7 +1346,7 @@ export function GeneralSettings({ initialCategory = 'appearance' }: { initialCat
     appearance: Number(sectionMatches.theme) + Number(sectionMatches.zoom) + Number(sectionMatches.chatAppearance),
     workflow: Number(sectionMatches.language) + Number(sectionMatches.input) + Number(sectionMatches.tabs) + Number(sectionMatches.files),
     agent: Number(sectionMatches.modelThinking) + Number(sectionMatches.multiAgent) + Number(sectionMatches.advancedAgent),
-    desktop: Number(sectionMatches.notifications) + Number(sectionMatches.usageWidget) + Number(sectionMatches.launchAtLogin) + Number(sectionMatches.preventSleep) + Number(sectionMatches.idlePower),
+    desktop: Number(sectionMatches.notifications) + Number(sectionMatches.usageWidget) + Number(sectionMatches.livePreviewPip) + Number(sectionMatches.launchAtLogin) + Number(sectionMatches.preventSleep) + Number(sectionMatches.idlePower),
     network: Number(sectionMatches.network) + Number(sectionMatches.webSearch) + Number(sectionMatches.trace) + Number(sectionMatches.retention) + Number(sectionMatches.storage),
   }
   const totalSearchMatches = Object.values(categoryMatchCounts).reduce((sum, count) => sum + count, 0)
@@ -2153,6 +2162,9 @@ export function GeneralSettings({ initialCategory = 'appearance' }: { initialCat
 
       <div hidden={isSearching && !sectionMatches.usageWidget}>
         <UsageWidgetSettings titleBadge={categoryBadge('desktop')} />
+      </div>
+      <div hidden={isSearching && !sectionMatches.livePreviewPip}>
+        <LivePreviewPipSettings titleBadge={categoryBadge('desktop')} />
       </div>
       <div hidden={isSearching && !sectionMatches.launchAtLogin}>
         <LaunchAtLoginSettings

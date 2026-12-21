@@ -14,8 +14,10 @@ describe('Telegram entrypoint session routing', () => {
   const envKeys = ['CLAUDE_CONFIG_DIR', 'TELEGRAM_BOT_TOKEN', 'ADAPTER_SERVER_URL', 'ADAPTER_ALLOWED_PROJECT_ROOTS', 'ADAPTER_DEFAULT_PROJECT_DIR', 'CLAUDE_ADAPTER_DEFAULT_WORK_DIR', 'CC_HAHA_LOCAL_ACCESS_TOKEN']
   const previousEnv = new Map<string, string | undefined>()
   let directory: string
+  let outsideProject: string
   let project: string
   let worktree: string
+  let recentProjectsOverride: Array<{ projectName: string; realPath: string; projectPath: string; branch?: string; sessionCount: number }> | undefined
   let entry: typeof import('../index.js')
   let server: ReturnType<typeof Bun.serve<{ sessionId: string }>>
   let store: SessionStore
@@ -80,6 +82,7 @@ describe('Telegram entrypoint session routing', () => {
   beforeAll(async () => {
     for (const key of envKeys) previousEnv.set(key, process.env[key])
     directory = realpathSync(mkdtempSync(join(tmpdir(), 'telegram-entry-')))
+    outsideProject = realpathSync(mkdtempSync(join(tmpdir(), 'telegram-outside-')))
     project = join(directory, 'repo')
     worktree = join(directory, 'repo-feature')
     mkdirSync(project)
@@ -100,7 +103,7 @@ describe('Telegram entrypoint session routing', () => {
           else activeLeases.delete(leaseId)
           return Response.json({ ok: true })
         }
-        if (url.pathname === '/api/sessions/recent-projects') return Response.json({ projects: [{ projectName: 'repo', realPath: project, projectPath: '-fixture-repo', branch: 'main', sessionCount: 3 }] })
+        if (url.pathname === '/api/sessions/recent-projects') return Response.json({ projects: recentProjectsOverride ?? [{ projectName: 'repo', realPath: project, projectPath: '-fixture-repo', branch: 'main', sessionCount: 3 }] })
         if (url.pathname === '/api/sessions' && request.method === 'POST') {
           const body = await request.json() as { workDir: string }
           const sessionId = `created-${nextId++}`
@@ -175,6 +178,7 @@ describe('Telegram entrypoint session routing', () => {
       else process.env[key] = value
     }
     if (directory) rmSync(directory, { recursive: true, force: true })
+    if (outsideProject) rmSync(outsideProject, { recursive: true, force: true })
   })
 
   it.each([false, true])('deduplicates pending permission delivery and preserves resolution (send fails=%s)', async (fail) => {
@@ -364,6 +368,26 @@ describe('Telegram entrypoint session routing', () => {
     expect(store.get('704')?.workDir).toBe(worktree)
     await text(704, '/new')
     expect(store.get('704')?.workDir).toBe(project)
+  })
+
+  it('surfaces out-of-scope projects in /projects and /new', async () => {
+    const inScope = { projectName: 'repo', realPath: project, projectPath: '-fixture-repo', branch: 'main', sessionCount: 3 }
+    const outOfScope = { projectName: 'outside', realPath: outsideProject, projectPath: '-outside', branch: 'main', sessionCount: 1 }
+    try {
+      recentProjectsOverride = [inScope, outOfScope]
+      await text(706, '/projects')
+      expect(texts(706).at(-1)).toContain('repo')
+      expect(texts(706).at(-1)).toContain('另有 1 个项目在 IM 允许的项目范围之外，未显示。')
+
+      recentProjectsOverride = [outOfScope]
+      await text(706, '/projects')
+      expect(texts(706).at(-1)).toContain('找到 1 个项目，但都在 IM 允许的项目范围之外')
+
+      await text(706, `/new ${outsideProject}`)
+      expect(texts(706).at(-1)).toContain(`路径存在，但不在 IM 允许的项目范围内：${outsideProject}`)
+    } finally {
+      recentProjectsOverride = undefined
+    }
   })
 
   it('keeps failed-download captions as conversation content and routes permission callbacks', async () => {

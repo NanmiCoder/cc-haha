@@ -106,6 +106,13 @@ export function isPublicBusinessPathAllowed(url: URL, method: string): boolean {
       (parts[2] === 'open-permission-card' && method === 'POST')
   }
   if (parts[1] === 'browser-use') return remoteBrowserUseRouteAllowed(parts, method)
+  if (parts[1] === 'prompt-optimize') {
+    return (parts.length === 2 && method === 'POST') || (parts.length === 3 && method === 'DELETE')
+  }
+  if (parts[1] === 'session-collaboration') {
+    return parts.length === 2 && method === 'GET' &&
+      [...url.searchParams.keys()].every(key => key === 'query' || key === 'limit' || key === 'offset')
+  }
   if (parts[1] === 'sessions' && parts[2] === 'mobile-push') return parts.length === 3 ? method === 'GET' || method === 'PUT' || method === 'DELETE' : parts.length === 4 && (method === 'DELETE' || ((parts[3] === 'test' || parts[3] === 'pull') && method === 'POST'))
   if (parts[1] === 'mobile-update') {
     if (url.pathname === '/api/mobile-update/android/latest') {

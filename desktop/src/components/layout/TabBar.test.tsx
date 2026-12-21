@@ -23,6 +23,7 @@ const openProjectMenuMock = vi.hoisted(() => ({
 }))
 const sessionsApiMock = vi.hoisted(() => ({
   delete: vi.fn(() => Promise.resolve()),
+  getLiveStatus: vi.fn(async () => ({ sessions: [] as Array<{ id: string; activityState: 'running' | 'waiting' }> })),
 }))
 const teamsApiMock = vi.hoisted(() => ({
   getWorkbenchForSession: vi.fn<() => Promise<TeamWorkbenchSessionTimeline>>(),
@@ -159,6 +160,7 @@ vi.mock('../../api/sessions', () => ({
     branch: vi.fn(),
     create: vi.fn(),
     delete: deleteSessionMock,
+    getLiveStatus: sessionsApiMock.getLiveStatus,
     list: vi.fn(),
     rename: vi.fn(),
   },
@@ -167,7 +169,7 @@ vi.mock('../../api/sessions', () => ({
 vi.mock('../../i18n', () => ({
   useTranslation: () => (key: string, params?: Record<string, string | number>) => {
     const translations: Record<string, string> = {
-      'sidebar.extensions': 'Extension Market',
+      'sidebar.extensions': 'Plugins',
       'sidebar.sessionNeedsAttention': 'Waiting for your approval',
       'tabs.close': 'Close',
       'tabs.closeOthers': 'Close Others',
@@ -292,6 +294,8 @@ describe('TabBar', () => {
     openProjectMenuMock.paths = []
     sessionsApiMock.delete.mockClear()
     sessionsApiMock.delete.mockResolvedValue(undefined)
+    sessionsApiMock.getLiveStatus.mockReset()
+    sessionsApiMock.getLiveStatus.mockResolvedValue({ sessions: [] })
     teamsApiMock.getWorkbenchForSession.mockReset()
     windowControlsMock.show = true
     vi.resetModules()
@@ -1280,6 +1284,89 @@ describe('TabBar', () => {
     expect(screen.queryByTestId('session-activity-badge')).not.toBeInTheDocument()
   })
 
+  it('shows a quiet running dot on the Activity button while a SubAgent runs and hides it when opened or settled', async () => {
+    const { TabBar } = await import('./TabBar')
+    const { useTabStore } = await import('../../stores/tabStore')
+    const { useChatStore } = await import('../../stores/chatStore')
+    const { useSessionStore } = await import('../../stores/sessionStore')
+    const { useActivityPanelStore } = await import('../../stores/activityPanelStore')
+
+    const sessionId = 'session-subagent-dot'
+    useActivityPanelStore.getState().close(sessionId)
+    useTabStore.setState({
+      tabs: [{ sessionId, title: 'SubAgent Session', type: 'session', status: 'idle' }],
+      activeTabId: sessionId,
+    })
+    useSessionStore.setState({
+      sessions: [{ id: sessionId, title: 'SubAgent Session', workDir: '/tmp/project', workDirExists: true }],
+    } as Partial<ReturnType<typeof useSessionStore.getState>>)
+    useChatStore.setState({
+      sessions: {
+        [sessionId]: {
+          ...makeChatSession('idle'),
+          backgroundAgentTasks: {
+            'agent-1': {
+              taskId: 'agent-1',
+              toolUseId: 'tu-agent-1',
+              taskType: 'local_agent',
+              status: 'running',
+              description: 'CC-Haha Codebase Researcher',
+              startedAt: 1000,
+              updatedAt: 1000,
+            },
+          },
+        },
+      },
+      disconnectSession: vi.fn(),
+    } as Partial<ReturnType<typeof useChatStore.getState>>)
+
+    await act(async () => {
+      render(<TabBar />)
+    })
+
+    const button = screen.getByRole('button', { name: /activity/i })
+    expect(button).toHaveAttribute('data-running', 'true')
+    expect(screen.getByTestId('session-activity-running-dot')).toBeInTheDocument()
+    expect(screen.queryByTestId('session-activity-badge')).not.toBeInTheDocument()
+
+    // Opening the Activity panel hides the running dot since the panel itself shows the live status.
+    act(() => {
+      useActivityPanelStore.getState().open(sessionId)
+    })
+    expect(screen.queryByTestId('session-activity-running-dot')).not.toBeInTheDocument()
+
+    // Closing while still running restores the dot.
+    act(() => {
+      useActivityPanelStore.getState().close(sessionId)
+    })
+    expect(screen.getByTestId('session-activity-running-dot')).toBeInTheDocument()
+
+    // Once the SubAgent finishes, the dot disappears without leaving any attention badge behind.
+    act(() => {
+      useChatStore.setState({
+        sessions: {
+          [sessionId]: {
+            ...makeChatSession('idle'),
+            backgroundAgentTasks: {
+              'agent-1': {
+                taskId: 'agent-1',
+                toolUseId: 'tu-agent-1',
+                taskType: 'local_agent',
+                status: 'completed',
+                description: 'CC-Haha Codebase Researcher',
+                startedAt: 1000,
+                updatedAt: 2000,
+              },
+            },
+          },
+        },
+      })
+    })
+    expect(screen.getByRole('button', { name: /activity/i })).toHaveAttribute('data-running', 'false')
+    expect(screen.queryByTestId('session-activity-running-dot')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('session-activity-badge')).not.toBeInTheDocument()
+  })
+
   it('drops the glyph from chat tabs but keeps it on the ones that are not chats', async () => {
     const { TabBar } = await import('./TabBar')
     const { useTabStore } = await import('../../stores/tabStore')
@@ -1309,7 +1396,7 @@ describe('TabBar', () => {
     const glyphOf = (title: string) => screen.getByText(title).previousElementSibling
     expect(glyphOf('Idle Session')?.querySelector('svg')).toBeNull()
     expect(glyphOf('Terminal')?.querySelector('[data-tab-type-icon="terminal"]')).toHaveClass('lucide-square-terminal')
-    expect(glyphOf('Extension Market')?.querySelector('[data-tab-type-icon="market"]')).toHaveClass('lucide-store')
+    expect(glyphOf('Plugins')?.querySelector('[data-tab-type-icon="market"]')).toHaveClass('lucide-puzzle')
     // Glyphs are svg now; no icon-font ligature text leaks into the title row.
     expect(glyphOf('Terminal')?.textContent).toBe('')
   })
@@ -1905,7 +1992,7 @@ describe('TabBar', () => {
     for (const [title, id] of [
       ['Localized Settings', '__settings__'],
       ['Terminal', '__terminal__1'],
-      ['Extension Market', '__market__'],
+      ['Plugins', '__market__'],
       ['Header session', 'header-session'],
     ] as const) {
       fireEvent.click(screen.getByText(title))
@@ -2757,7 +2844,7 @@ describe('TabBar', () => {
       render(<TabBar />)
     })
 
-    fireEvent.click(screen.getByLabelText('Close Extension Market'))
+    fireEvent.click(screen.getByLabelText('Close Plugins'))
 
     expect(disconnectSession).not.toHaveBeenCalled()
     expect(useTabStore.getState().tabs.map((tab) => tab.sessionId)).toEqual(['tab-1'])
@@ -4316,6 +4403,62 @@ describe('TabBar', () => {
           Reflect.deleteProperty(window.navigator, 'platform')
         }
       }
+    })
+
+    it('merges server live-status for unconnected tabs, respects connected socket state, and reflects cliRunState and isPreparingTurn', async () => {
+      const { TabBar } = await import('./TabBar')
+      const { useTabStore } = await import('../../stores/tabStore')
+      const { useChatStore } = await import('../../stores/chatStore')
+
+      sessionsApiMock.getLiveStatus.mockResolvedValue({
+        sessions: [
+          { id: 'tab-remote-running', activityState: 'running' },
+          { id: 'tab-remote-waiting', activityState: 'waiting' },
+          { id: 'tab-connected-idle', activityState: 'running' },
+        ],
+      })
+      useTabStore.setState({
+        tabs: [
+          { sessionId: 'tab-remote-running', title: 'Remote Running', type: 'session', status: 'idle' },
+          { sessionId: 'tab-remote-waiting', title: 'Remote Waiting', type: 'session', status: 'idle' },
+          { sessionId: 'tab-connected-idle', title: 'Connected Idle', type: 'session', status: 'idle' },
+          { sessionId: 'tab-cli-running', title: 'CLI Running', type: 'session', status: 'idle' },
+          { sessionId: 'tab-preparing', title: 'Preparing Turn', type: 'session', status: 'idle' },
+        ],
+        activeTabId: 'tab-connected-idle',
+      })
+      useChatStore.setState({
+        sessions: {
+          'tab-connected-idle': makeChatSession('idle', { connectionState: 'connected' }),
+          'tab-cli-running': makeChatSession('idle', { connectionState: 'connected', cliRunState: 'running' }),
+          'tab-preparing': makeChatSession('idle', { connectionState: 'connected', isPreparingTurn: true }),
+        },
+      } as Partial<ReturnType<typeof useChatStore.getState>>)
+
+      render(<TabBar />)
+
+      await waitFor(() => {
+        const remoteRunningTab = screen.getByText('Remote Running').closest('.tab-strip-item') as HTMLElement
+        expect(within(remoteRunningTab).getByLabelText('Session running')).toBeInTheDocument()
+      })
+
+      const remoteWaitingTab = screen.getByText('Remote Waiting').closest('.tab-strip-item') as HTMLElement
+      expect(remoteWaitingTab).toHaveAttribute('data-attention', 'true')
+
+      const connectedIdleTab = screen.getByText('Connected Idle').closest('.tab-strip-item') as HTMLElement
+      expect(within(connectedIdleTab).queryByLabelText('Session running')).not.toBeInTheDocument()
+
+      const cliRunningTab = screen.getByText('CLI Running').closest('.tab-strip-item') as HTMLElement
+      expect(within(cliRunningTab).getByLabelText('Session running')).toBeInTheDocument()
+
+      const preparingTab = screen.getByText('Preparing Turn').closest('.tab-strip-item') as HTMLElement
+      expect(within(preparingTab).getByLabelText('Session running')).toBeInTheDocument()
+
+      // Closing an unconnected live-status running tab opens the running-session confirmation dialog.
+      const remoteRunningTab = screen.getByText('Remote Running').closest('.tab-strip-item') as HTMLElement
+      fireEvent.click(within(remoteRunningTab).getByRole('button', { name: 'Close Remote Running' }))
+      expect(await screen.findByText('Session Running')).toBeInTheDocument()
+      expect(useTabStore.getState().tabs.some((tab) => tab.sessionId === 'tab-remote-running')).toBe(true)
     })
   })
 })
