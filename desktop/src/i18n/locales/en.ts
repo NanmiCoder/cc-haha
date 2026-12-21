@@ -5716,6 +5716,8 @@ Row 9, all 8 cells: continuing from straight down, turning left through lower-le
   'serverConnection.formWorkDirPlaceholder': "/workspace or /home/ubuntu/projects",
   'serverConnection.capabilitiesTitle': "Remote Environment Notes",
   'serverConnection.capabilitiesRemoteHint': " Agent sessions, remote directory browsing, inline file attachments, providers, MCP, skills, scheduled tasks, and remote IM bots run on the remote server. Local-only GUI features (embedded local terminal, Open With local IDE, Computer Use, loopback OAuth) automatically adapt with remote alternatives.",
+  'serverConnection.unknownTasksTitle': "Local task status unknown",
+  'serverConnection.unknownTasksBody': "Could not check local tasks. Stopping the local runtime may interrupt work or disconnect mobile clients. Keep it running while you switch?",
   'serverConnection.busyDialogTitle': "Local tasks or mobile tunnel are still active",
   'serverConnection.busyDialogBody': "This computer currently has {tasks} active local task(s) or an active Cloudflare mobile connection. How should the local runtime be handled while switching to the remote server?",
   'serverConnection.busyKeepLocal': "Keep local running & switch",

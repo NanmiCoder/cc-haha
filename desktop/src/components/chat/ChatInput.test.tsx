@@ -4903,6 +4903,21 @@ describe('ChatInput file mentions', () => {
       expect(screen.getByTestId('voice-input-pending-text')).toHaveTextContent('你好')
     })
 
+    it('yields the microphone to a pending question and restores it afterwards', () => {
+      render(<ChatInput />)
+      expect(screen.getByTestId('voice-input')).toBeVisible()
+      const session = useChatStore.getState().sessions[sessionId]!
+      act(() => useChatStore.setState({ sessions: {
+        [sessionId]: {
+          ...session, chatState: 'permission_pending',
+          pendingPermission: { requestId: 'ask', toolUseId: 'tool', toolName: 'AskUserQuestion', input: {} },
+        },
+      } }))
+      expect(screen.queryByTestId('voice-input')).toBeNull()
+      act(() => useChatStore.setState({ sessions: { [sessionId]: session } }))
+      expect(screen.getByTestId('voice-input')).toBeVisible()
+    })
+
     it('abandons the recording when the composer is hidden', async () => {
       const { rerender } = render(<ChatInput sessionId={sessionId} />)
       await act(async () => {

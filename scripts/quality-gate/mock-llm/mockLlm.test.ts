@@ -11,7 +11,8 @@ import { isExpectedRoutingCliExit } from './agentModelRouting'
 import { stagedPlanIdentity } from './teamReview'
 import { forwardProvenanceRequest } from './leanSkillProvenance'
 
-import { createMockOnlyRunners, MOCK_AGENT_SCENARIOS, toolResultsSentUpstream } from './scenarios'
+import { SessionSocket } from '../agent-flow/execute'
+import { createMockOnlyRunners, MOCK_AGENT_SCENARIOS, toolResultsSentUpstream, waitForCollaborationTool } from './scenarios'
 import {
   decideReply,
   GOOGLE_ADC_QUOTA_PROJECT_MESSAGE,
@@ -474,6 +475,28 @@ describe('mock-LLM scenario catalog', () => {
 
     const runners = createMockOnlyRunners([])
     for (const id of ids.filter((id) => id.startsWith('mock-'))) expect(typeof runners[id]).toBe('function')
+  })
+
+  test('a background completion cannot finish WaitSessions or supply its result', async () => {
+    const socket = new SessionSocket('http://localhost', 'sender')
+    const requests: RecordedRequest[] = []
+    socket.messages.push({ type: 'message_complete' })
+    const pending = waitForCollaborationTool(socket, 'WaitSessions', 0, 1000, requests, 0)
+    // Let the already buffered completion reach the waiter before the tool starts.
+    await Promise.resolve()
+    const expected = { type: 'tool_result', tool_use_id: 'wait', content: 'delivered' }
+    requests.push({
+      path: '/v1/messages', stream: true, receivedAt: 0, outcome: 'completed',
+      body: { messages: [{ role: 'user', content: [
+        expected, { type: 'tool_result', tool_use_id: 'other', content: 'unrelated' },
+      ] }] },
+    })
+    socket.messages.push(
+      { type: 'content_start', blockType: 'tool_use', toolName: 'WaitSessions', toolUseId: 'wait' },
+      { type: 'tool_result', toolUseId: 'wait' },
+      { type: 'message_complete' },
+    )
+    expect(await pending).toEqual(expected)
   })
 
   test('finds tool results the CLI sent upstream after a given request', () => {

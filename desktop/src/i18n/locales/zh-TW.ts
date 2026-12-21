@@ -5716,6 +5716,8 @@ export const zh: Record<TranslationKey, string> = {
   'serverConnection.formWorkDirPlaceholder': "/workspace 或 /home/ubuntu/projects",
   'serverConnection.capabilitiesTitle': "遠端執行能力說明",
   'serverConnection.capabilitiesRemoteHint': "工作階段執行、遠端目錄瀏覽、拖曳貼上檔案上傳、供應商、MCP、技能、排程任務與遠端 IM 機器人均直接在遠端伺服器執行；僅限本機桌面的能力（本機內嵌終端機、以本機 IDE 開啟、Computer Use、本機迴路 OAuth）會自動切換為遠端替代提示。",
+  'serverConnection.unknownTasksTitle': "本機任務狀態未知",
+  'serverConnection.unknownTasksBody': "無法確認本機是否有執行中的任務。停止本機背景處理程序可能會中斷任務或手機連線。切換時要讓本機繼續執行嗎？",
   'serverConnection.busyDialogTitle': "本機仍有執行中的任務或外出連線",
   'serverConnection.busyDialogBody': "偵測到本機目前有 {tasks} 個正在執行的任務或已開啟手機外出連線。切換至遠端伺服器時，希望如何處理本機背景處理程序？",
   'serverConnection.busyKeepLocal': "保持本機背景執行並切換",
